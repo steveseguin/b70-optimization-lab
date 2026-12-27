@@ -2,7 +2,7 @@
 
 [Intel Arc Pro B70 230 W](../../../../../../hardware/intel-b70-230w/README.md) / 1 GPU / qwen4exp / arcane
 
-These are conditional estimates. Check [validation.json](validation.json) for measured inference runs.
+Modeled with Arcane Lossless, FP16 KV. Inference validation is [unmeasured](validation.json).
 
 | Modeled metric | Value |
 | --- | ---: |
@@ -18,7 +18,17 @@ These are conditional estimates. Check [validation.json](validation.json) for me
 
 Arcane uses XeBit4 weights, a Q8 head and a host INT8 lookup table. Routing assumption is `half`. See [projection bytes](expert-weights.csv) and the [Arcane trace map](../../../../../../models/qwen4-35b-a3b/arcane-map.csv).
 
-Each full verification assumes 3 accepted drafts out of 7 proposals with a Q4_0 draft and shortlist head. [Vary acceptance and routing](acceptance.csv) before comparing a different yield.
+Each full verification assumes 3 accepted drafts out of 7 proposals with a Q4_0 draft and shortlist head. [Vary acceptance](acceptance.csv) before comparing a different yield.
+
+## Throughput assumptions
+
+| Scenario | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Resource ceiling | 24982.31 | 457.05 |
+| Scheduled stages | 17052.54 | 439.46 |
+| FP32 stress test | 3570.61 | 439.46 |
+
+The resource ceiling assumes perfect overlap between resources for the same work. The stress test moves matrix work to the FP32 vector units. See [per-resource times](bounds.json) and [delay sensitivity](sensitivity.csv).
 
 ## Largest stage groups
 

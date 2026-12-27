@@ -14,6 +14,7 @@
   "draft": null,
   "lookup": "b69cc1479cb361f2071f2276e79e2701a1063a338400c190dc91470ede5f52a4",
   "baselineId": null,
+  "mode": "Arcane Lossless, FP16 KV",
   "runtimeSource": "11caa64e509d2c7e5ef02a199d4d535da36f434b",
   "calibration": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
   "events": 65720,
@@ -23,16 +24,17 @@
     "hardware/intel-b70-230w/device.json": "0dfacd4ce5e29541e951d742d361e046ca1825cd82e9dc23cb6d4fe19f336121",
     "hardware/intel-b70-230w/measurements.json": "e9e48e8659e37c241cf01798ddce4f57d6194509329b536f6e78191965439e04",
     "models/qwen4-35b-a3b/metadata.json": "c46497aea5580cc550544be1294fb84575ce7986422ee8c28d8270cadc735c26",
-    "hardware/intel-b70-230w/probes.json": "ba6e30dc27684be6092f30f819f186acf056f626f4daee36e4933dce45b0d51e"
+    "hardware/intel-b70-230w/probes.json": "ca45d4e580f1fe3467e0a7d3392456757c9fc7b9a0e00caee86a02221664b5fe"
   },
   "filesSha256": {
     "profile.json": "8cc13fdbc3a7f7bfa54d2d90160b31ce3684ea5771c5017bf9c4444830b237b4",
+    "bounds.json": "f3341213f87d7f10ec218efb469f771974cea48ae5b98833e7ce5932a84fa9f1",
     "operations.csv": "d0e7b08d547192b4b1a85c71a5d631a4bd7ee3cfdd76f805198af6f01be733f8",
     "tensors.csv": "03c15bc13c171178fb8569c06df18bc5206fc5fdafff05e994bdc03e52f4d33f",
     "groups.csv": "ddfa537cf3f11058fcd60ad24cfdaf786cd414701b592db0f6a1f57f75ca5e1f",
     "memory.json": "3a5e93276144735f8b65bd5c3651d28df9190a7653373296c0d54310c361e152",
-    "sensitivity.csv": "9d709fa463847dc437b9ea34d77562d777eca7223da008435c9f966265f1cea0",
+    "sensitivity.csv": "1c19ae80b1fabb277a364be297fdf1b03bb41e455e8b9e9e378a8cea33eca311",
     "expert-weights.csv": "4bc8ad5d1f7a2ed984b2818b8e745dc25bba81d005af0dd8bcf8f4a444e8e212",
-    "PROFILE.md": "71b5f0a353a5c6fa644c660ad992e2e3a51ceb8f1c37f5ce417acb8b9cd1c47a"
+    "PROFILE.md": "848e0551faf95c9b2af93225263fb4214f7af15c9bdcd3136166c68497de64cd"
   }
 }

@@ -1,0 +1,43 @@
+{
+  "schema": "mlbottleneck.ideal-manifest.v1",
+  "profileId": "872c407a7c13ef116ba72f750b3003f0b8869bcbcea512943b15ef8b8f30791b",
+  "profilerVersion": "1.1.0",
+  "board": "intel-b70-230w",
+  "topology": "single-gpu",
+  "architecture": "muse-glimmer",
+  "implementation": "arcane",
+  "target": {
+    "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+    "filename": "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+    "bytes": 21777060128,
+    "sha256": "875403b2b9fa8764ad62953b323f196814361ef3067f50e645f329f31869cb54",
+    "hash": "2baed0ad0498ea4f1907432cf6c5a6f17c3234a246972636c80241a99381d9cb"
+  },
+  "draft": null,
+  "lookup": null,
+  "baselineId": null,
+  "mode": "Arcane Lossless, FP16 KV",
+  "runtimeSource": "79821b203d3827a050ae67029de819bcc25e1832",
+  "calibration": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
+  "events": 58156,
+  "steps": 143,
+  "inputsSha256": {
+    "topology/single-gpu.json": "2e512590c8e1c7c7e99bbe25b3480df10219419ea73c67f7b3e9dc4d025c7197",
+    "hardware/intel-b70-230w/device.json": "0dfacd4ce5e29541e951d742d361e046ca1825cd82e9dc23cb6d4fe19f336121",
+    "hardware/intel-b70-230w/measurements.json": "e9e48e8659e37c241cf01798ddce4f57d6194509329b536f6e78191965439e04",
+    "models/muse-glimmer-1-5-30b/metadata.json": "b92298b1629965bc75d3e1092c5f21b611fa75d55b5d22856b0273a6d9526a62",
+    "hardware/intel-b70-230w/probes.json": "ca45d4e580f1fe3467e0a7d3392456757c9fc7b9a0e00caee86a02221664b5fe"
+  },
+  "filesSha256": {
+    "profile.json": "5ef7bd4eb116b95bf45bcca42d891955c95b225e5395a642cf2a6e84977a89c5",
+    "bounds.json": "69218b1c20a7552dff39f8f1c9eb28367c6e2bb0c228cfabe4a33e9fec3d2b0d",
+    "operations.csv": "bbebc21f43c16a009e8c5ea180b49e8b50ac3f8b9df8fe85260228611044bcb6",
+    "tensors.csv": "ddee59b2ad5e701f9d52c21264664453f2ec94d56fe87979b6788c16c9b71973",
+    "groups.csv": "b445be1a8e1ddd55871066760b7dacc5821c49c416e3d55f018b4ddabb981c0d",
+    "memory.json": "fdc3cfaeb12afe09204d0aecaa4cc1b9d7736d8272826485c0a4038d06857c2e",
+    "sensitivity.csv": "59b5242567040981056df78d2ab7b01d058e2e37bf29ae2f93562ea350c27aea",
+    "contexts.csv": "0a0ab4283f9f6850979d1f76320863cfb4d9b9bf9020e05d0776a5de581e6974",
+    "PROFILE.md": "c2c2ca1befa48003c6d7e89d0a962c530bc10d51fc97641ff04a8b6fb2225848"
+  }
+}

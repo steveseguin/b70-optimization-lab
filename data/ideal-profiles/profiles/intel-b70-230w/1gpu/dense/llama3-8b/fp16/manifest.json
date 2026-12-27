@@ -14,6 +14,7 @@
   "draft": null,
   "lookup": null,
   "baselineId": null,
+  "mode": "Dense FP16, FP16 KV",
   "runtimeSource": null,
   "calibration": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
   "events": 33537,
@@ -23,15 +24,16 @@
     "hardware/intel-b70-230w/device.json": "0dfacd4ce5e29541e951d742d361e046ca1825cd82e9dc23cb6d4fe19f336121",
     "hardware/intel-b70-230w/measurements.json": "e9e48e8659e37c241cf01798ddce4f57d6194509329b536f6e78191965439e04",
     "models/llama3-8b/metadata.json": "182f68b93c7cc0f27f3bea90945eec6148936c05718e408b683f20b10cb83549",
-    "hardware/intel-b70-230w/probes.json": "ba6e30dc27684be6092f30f819f186acf056f626f4daee36e4933dce45b0d51e"
+    "hardware/intel-b70-230w/probes.json": "ca45d4e580f1fe3467e0a7d3392456757c9fc7b9a0e00caee86a02221664b5fe"
   },
   "filesSha256": {
     "profile.json": "8d61ac46d2ac1d61b04f9ba3e7fd52258d6b93a6813ecda04feb940c8ff62fd6",
+    "bounds.json": "49ca800ecc93bb7911e0ec0bd74fdad78aa3350ea9532318bf28ae4339d16984",
     "operations.csv": "324ab69cafcc2ecc142690130c7702550aa85fc88949d5feb58649251f84d423",
     "tensors.csv": "76c43a05f84470aece535a0cdf8f1c220519a06289f7ff25a10e45ad5bcb1d3d",
     "groups.csv": "7bbd3381171951a6b0f3f425cfd8f2209389648ea6d6be6c823c5dcf9b1d11d2",
     "memory.json": "fa1354750d556eabfaf0b3addf67bab9ca2a3334da727ba221f50d863c587542",
-    "sensitivity.csv": "c4396dd2cc9f216a188257a1d8420ed62b74c6b98ad1343aaae88b417c2c7d2d",
-    "PROFILE.md": "b74074eb489b8011f1bfbf32a3f6dd5f155dad06a287c1c057160acecc2c8256"
+    "sensitivity.csv": "e10b7ba22e6e0fdf138d661b0e9b112c93e9392ca0b35639deaef731fffe1be3",
+    "PROFILE.md": "0cb16b52c6357e43bb2dbfc9cd579b8546a4b78724280adbac53d86aab474160"
   }
 }

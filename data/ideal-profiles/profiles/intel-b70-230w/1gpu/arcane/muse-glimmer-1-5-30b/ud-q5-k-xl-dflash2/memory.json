@@ -1,0 +1,60 @@
+{
+  "ranks": [
+    {
+      "rank": 0,
+      "weights": 21763921920,
+      "kv": 436207616,
+      "state": 0,
+      "draft": 2022945792,
+      "lookup": 0,
+      "scratch": 54525952,
+      "peakOperation": "target/0/feedforward",
+      "peakWorkspace": {
+        "activations": 6815744,
+        "intermediates": 47710208,
+        "transfer": 0
+      },
+      "peakAt": {
+        "phase": "prefill",
+        "position": 0,
+        "startUs": 307.0174704459249
+      },
+      "peak": 24277601280
+    }
+  ],
+  "host": {
+    "lookup": 0,
+    "kv": 0,
+    "experts": 0,
+    "draft": 0
+  },
+  "arcane": null,
+  "draftBuffers": {
+    "ringBytes": 83886080,
+    "featureBytes": 68157440,
+    "hostMirror": 0
+  },
+  "reservedKV": 436207616,
+  "lookupWorkingSetUpperBytes": 0,
+  "lookupPages": {
+    "reservedBytes": 0,
+    "committedBytes": 0,
+    "workingSetUpperBytes": 0,
+    "pageBytes": 4096,
+    "assumption": "preloaded"
+  },
+  "loadStagingBytes": 1428883456,
+  "loadPolicy": "One runtime tensor staged in host RAM at a time",
+  "hostPeak": 0,
+  "peak": 24277601280,
+  "loadPeakHost": 1428883456,
+  "hostPeakOperation": "stage largest tensor",
+  "traffic": {
+    "minimumReads": 843881345024,
+    "modeledReadsAndWrites": 1122941132852,
+    "storageBytes": 0,
+    "measuredDRAM": null,
+    "scope": "Per-rank stages. Compulsory reads assume at most one cache capacity survives each boundary. Scratch and writes excluded from the floor."
+  },
+  "placementPolicy": "Reserve all weights, state, KV and peak scratch. Reuse scratch only across serialized operations."
+}

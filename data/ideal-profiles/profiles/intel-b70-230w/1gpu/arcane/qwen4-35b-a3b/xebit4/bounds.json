@@ -1,0 +1,36 @@
+{
+  "profileId": "a37932831f5dc1f867821302c23257bec52ce22681c5b02258c38e190fabec2d",
+  "mode": "Arcane Lossless, FP16 KV",
+  "limits": {
+    "prefill": {
+      "resourceUs": {
+        "gpu0/memory": 163179.9671749939,
+        "gpu0/matrix": 130925.9079345167,
+        "gpu0/vector": 25200.892204355492,
+        "link/host": 1167.3535,
+        "host/memory": 1181.696
+      },
+      "resourceFloorUs": 163179.9671749939,
+      "resourceTokS": 25101.12038205926,
+      "scheduledTokS": 17144.649353922152,
+      "fp32SerialUs": 1137750.8078875688,
+      "fp32ProxyTokS": 3600.0853364410546
+    },
+    "decode": {
+      "resourceUs": {
+        "gpu0/memory": 553785.5946331801,
+        "gpu0/matrix": 4839.071275248259,
+        "gpu0/vector": 14102.41471333022,
+        "link/host": 36.194798461914004,
+        "host/memory": 36.63949999999991
+      },
+      "resourceFloorUs": 553785.5946331801,
+      "resourceTokS": 229.33063126014147,
+      "scheduledTokS": 214.94685065857684,
+      "fp32SerialUs": 590843.7346760754,
+      "fp32ProxyTokS": 214.94685065862055
+    }
+  },
+  "expected": null,
+  "scope": "Resource ceilings use the scheduled work. FP32 is a stress assumption. Expected throughput requires independent runtime calibration."
+}

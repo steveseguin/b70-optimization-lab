@@ -1,0 +1,37 @@
+{
+  "profileId": "2dab3e8384ad73a089b6b46d7e08bb3f77ed756abf4be8f341c0c280b8289350",
+  "mode": "Arcane Lossless, FP16 KV",
+  "limits": {
+    "prefill": {
+      "resourceUs": {
+        "gpu0/memory": 163956.0443612506,
+        "gpu0/matrix": 132096.1987508654,
+        "gpu0/vector": 25202.725293955096,
+        "link/host": 1167.3535,
+        "host/memory": 1181.696
+      },
+      "resourceFloorUs": 163956.0443612506,
+      "resourceTokS": 24982.305568284675,
+      "scheduledTokS": 17052.54009646561,
+      "fp32SerialUs": 1147144.3117271673,
+      "fp32ProxyTokS": 3570.6056841557856
+    },
+    "decode": {
+      "resourceUs": {
+        "gpu0/memory": 277871.7146217448,
+        "gpu0/matrix": 10747.613942932567,
+        "gpu0/vector": 10388.675654674518,
+        "link/deviceToHost": 3.9239999999999977,
+        "host/memory": 105.69699999999999,
+        "link/host": 71.24960327148439
+      },
+      "resourceFloorUs": 277871.7146217448,
+      "resourceTokS": 457.0454397378294,
+      "scheduledTokS": 439.46154152909594,
+      "fp32SerialUs": 288990.0207379246,
+      "fp32ProxyTokS": 439.46154152904836
+    }
+  },
+  "expected": null,
+  "scope": "Resource ceilings use the scheduled work. FP32 is a stress assumption. Expected throughput requires independent runtime calibration."
+}

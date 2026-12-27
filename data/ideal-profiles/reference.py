@@ -143,8 +143,7 @@ def number(x):
     return type(x) in (float,int) and math.isfinite(x)
 
 
-def compare(path):
-    data=load(path)
+def comparison(data):
     ref=stage(data['case'],data['step'],data['operations'])
     check(ref['report_id']==data['report_id'],'Wrong model report ID')
     for k in ['run_id','build','device','trace_source']:
@@ -202,8 +201,30 @@ def compare(path):
         out['trace_span_minus_model_us']=span-planned
         out['span_over_model']=span/planned if planned else None
         out['logical_GB_s_over_union']=logical/(active*1000)
-    emit(out)
-    return 2 if missing else 0
+    return out
+
+
+def rank(paths):
+    identity = None
+    events, operations, rows = set(), set(), []
+    for path in paths:
+        data = load(path)
+        row = comparison(data)
+        check(row['status'] == 'mapped_by_operator', 'Unmatched range in '+str(path))
+        current = tuple(data[k] for k in ('report_id', 'run_id', 'device', 'build', 'trace_source'))
+        identity = identity or current
+        check(identity == current, 'Choose one run and clock for the ranking')
+        for item in data['launches']:
+            check(item['event_id'] not in events, 'Repeated trace event across ranges')
+            events.add(item['event_id'])
+        for op in row['operations']:
+            key = (row['step'], op)
+            check(key not in operations, 'Repeated stage across ranges')
+            operations.add(key)
+        row['active_minus_model_us'] = row['trace_union_us'] - row['model_stage_us']
+        rows.append(row)
+    rows.sort(key=lambda r: r['trace_span_minus_model_us'], reverse=True)
+    emit(dict(ranges=rows, scope='Ranked by excess elapsed time. Spans may overlap. Do not sum the gaps.'))
 
 
 def main():
@@ -223,6 +244,7 @@ def main():
     for key in 'MKN':
         p.add_argument(key,type=int)
     cmd.add_parser('compare').add_argument('file',type=Path)
+    cmd.add_parser('rank').add_argument('files',nargs='+',type=Path)
     a=parser.parse_args()
     if a.cmd=='expand':
         return expand(a.case,a.file)
@@ -231,7 +253,11 @@ def main():
     if a.cmd=='gemm':
         return gemm(a.dtype,a.M,a.K,a.N)
     if a.cmd=='compare':
-        return compare(a.file)
+        result=comparison(load(a.file))
+        emit(result)
+        return 2 if result['issues'] else 0
+    if a.cmd=='rank':
+        return rank(a.files)
     row=stage(a.case,a.step,a.operations)
     emit(row if a.cmd=='stage' else template(row))
 

@@ -12,6 +12,19 @@
       "probeSource": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6"
     }
   },
+  "systems": [
+    {
+      "case": "dsf41-1214",
+      "name": "DeepSeek V4.1 Flash 1214",
+      "implementation": "arcane",
+      "board": "b70-ep6",
+      "gpuCount": 6,
+      "path": "profiles/b70-ep6/6gpu/arcane/deepseek-v4-1-flash-1214/ud-iq2-xxs-mxfp8",
+      "model": "models/deepseek-v4-1-flash-1214/metadata.json",
+      "layout": "hardware/b70-ep6/layout.json",
+      "rateProxy": "hardware/intel-b70-230w/device.json"
+    }
+  ],
   "profiles": [
     {
       "profileId": "a37932831f5dc1f867821302c23257bec52ce22681c5b02258c38e190fabec2d",
@@ -46,7 +59,8 @@
         "routing": "half",
         "lookup": "INT8",
         "placement": "host"
-      }
+      },
+      "mode": "Arcane Lossless, FP16 KV"
     },
     {
       "profileId": "2dab3e8384ad73a089b6b46d7e08bb3f77ed756abf4be8f341c0c280b8289350",
@@ -88,7 +102,8 @@
         "draftFormat": "Q4_0",
         "draftHead": "shortlist",
         "draftPrefillSkip": false
-      }
+      },
+      "mode": "Arcane Lossless, FP16 KV"
     },
     {
       "profileId": "fd132c9233e59484d376e7e9337624bfb63cf0ca295ce292dd55cd3b9a271149",
@@ -120,7 +135,83 @@
         "sampling": "greedy",
         "cacheTokens": 0,
         "draftTokens": 0
-      }
+      },
+      "mode": "Dense FP16, FP16 KV"
+    },
+    {
+      "profileId": "872c407a7c13ef116ba72f750b3003f0b8869bcbcea512943b15ef8b8f30791b",
+      "name": "Muse Glimmer 1.5 30B plain",
+      "case": "muse",
+      "board": "intel-b70-230w",
+      "topology": "single-gpu",
+      "gpuCount": 1,
+      "strategy": "single",
+      "architecture": "muse-glimmer",
+      "implementation": "arcane",
+      "mode": "Arcane Lossless, FP16 KV",
+      "runtimeSource": "79821b203d3827a050ae67029de819bcc25e1832",
+      "model": "muse-glimmer-1-5-30b",
+      "variant": "ud-q5-k-xl",
+      "target": "models/muse-glimmer-1-5-30b/metadata.json",
+      "draft": null,
+      "workload": {
+        "runtime": "arcane",
+        "promptTokens": 4096,
+        "outputTokens": 128,
+        "batch": 1,
+        "chunk": 256,
+        "devices": 1,
+        "strategy": "single",
+        "context": 8192,
+        "quality": "reference",
+        "kv": "FP16",
+        "weights": "native",
+        "sampling": "greedy",
+        "cacheTokens": 0,
+        "draftTokens": 0
+      },
+      "path": "profiles/intel-b70-230w/1gpu/arcane/muse-glimmer-1-5-30b/ud-q5-k-xl"
+    },
+    {
+      "profileId": "ddeb2d22d65df27f0ab6ae119c34fff440724473ddd52115aa940511511441a9",
+      "name": "Muse Glimmer 1.5 30B DFlash-2",
+      "case": "muse-dflash",
+      "board": "intel-b70-230w",
+      "topology": "single-gpu",
+      "gpuCount": 1,
+      "strategy": "single",
+      "architecture": "muse-glimmer",
+      "implementation": "arcane",
+      "mode": "Arcane Lossless, FP16 KV",
+      "runtimeSource": "79821b203d3827a050ae67029de819bcc25e1832",
+      "model": "muse-glimmer-1-5-30b",
+      "variant": "ud-q5-k-xl-dflash2",
+      "target": "models/muse-glimmer-1-5-30b/metadata.json",
+      "draft": "models/muse-glimmer-1-5-30b-dflash2/metadata.json",
+      "workload": {
+        "runtime": "arcane",
+        "promptTokens": 4096,
+        "outputTokens": 128,
+        "batch": 1,
+        "chunk": 256,
+        "devices": 1,
+        "strategy": "single",
+        "context": 8192,
+        "quality": "reference",
+        "kv": "FP16",
+        "weights": "native",
+        "sampling": "greedy",
+        "cacheTokens": 0,
+        "draftTokens": 15,
+        "draftFormat": "Q4_K_M",
+        "draftHead": "full",
+        "accepted": [
+          3
+        ],
+        "draftPrefillSkip": true
+      },
+      "path": "profiles/intel-b70-230w/1gpu/arcane/muse-glimmer-1-5-30b/ud-q5-k-xl-dflash2",
+      "baselineId": "872c407a7c13ef116ba72f750b3003f0b8869bcbcea512943b15ef8b8f30791b"
     }
   ],
   "pending": [
@@ -132,5 +223,21 @@
       "gpuCount": 2,
       "requires": "Per-rank board identity, placement, directional peer transfers, host staging and collective measurements."
     }
-  ]
+  ],
+  "gguf": {
+    "muse15_30b": {
+      "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+      "filename": "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+      "bytes": 21777060128,
+      "sha256": "875403b2b9fa8764ad62953b323f196814361ef3067f50e645f329f31869cb54"
+    },
+    "muse15_dflash": {
+      "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+      "filename": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "bytes": 1883987232,
+      "sha256": "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"
+    }
+  }
 }

@@ -1,0 +1,52 @@
+{
+  "schema": "mlbottleneck.ideal-manifest.v1",
+  "profileId": "ddeb2d22d65df27f0ab6ae119c34fff440724473ddd52115aa940511511441a9",
+  "profilerVersion": "1.1.0",
+  "board": "intel-b70-230w",
+  "topology": "single-gpu",
+  "architecture": "muse-glimmer",
+  "implementation": "arcane",
+  "target": {
+    "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+    "filename": "Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+    "bytes": 21777060128,
+    "sha256": "875403b2b9fa8764ad62953b323f196814361ef3067f50e645f329f31869cb54",
+    "hash": "2baed0ad0498ea4f1907432cf6c5a6f17c3234a246972636c80241a99381d9cb"
+  },
+  "draft": {
+    "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+    "filename": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    "bytes": 1883987232,
+    "sha256": "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+    "hash": "a1a0d0f3d1f75998c795dfa1f89716d775ca222f6d0184cbc5bac56d956f2993"
+  },
+  "lookup": null,
+  "baselineId": "872c407a7c13ef116ba72f750b3003f0b8869bcbcea512943b15ef8b8f30791b",
+  "mode": "Arcane Lossless, FP16 KV",
+  "runtimeSource": "79821b203d3827a050ae67029de819bcc25e1832",
+  "calibration": "07fe07cc96c3bdec4935b31448e4c4d3f49387cfeb52255b7207583de69094e6",
+  "events": 21613,
+  "steps": 48,
+  "inputsSha256": {
+    "topology/single-gpu.json": "2e512590c8e1c7c7e99bbe25b3480df10219419ea73c67f7b3e9dc4d025c7197",
+    "hardware/intel-b70-230w/device.json": "0dfacd4ce5e29541e951d742d361e046ca1825cd82e9dc23cb6d4fe19f336121",
+    "hardware/intel-b70-230w/measurements.json": "e9e48e8659e37c241cf01798ddce4f57d6194509329b536f6e78191965439e04",
+    "models/muse-glimmer-1-5-30b/metadata.json": "b92298b1629965bc75d3e1092c5f21b611fa75d55b5d22856b0273a6d9526a62",
+    "models/muse-glimmer-1-5-30b-dflash2/metadata.json": "5dbdf4a1fccb6b406525d77657c2649e93d624bceeb2b5f0bb0e672b2e170700",
+    "hardware/intel-b70-230w/probes.json": "ca45d4e580f1fe3467e0a7d3392456757c9fc7b9a0e00caee86a02221664b5fe"
+  },
+  "filesSha256": {
+    "profile.json": "b8c6f74429e975f68b8bc6cc8e14fdc06e5128ef3af9f1c567f840d8efd46f2e",
+    "bounds.json": "e4543f30c51c5c71bacf0a65ca300f19512499c253077669a8ed8483d03d05eb",
+    "operations.csv": "ec89e2d48b7313e1c0e7ad2b512691296c593c4dbde9867654c54e94c84dc9ee",
+    "tensors.csv": "02d621b89e5831e83e9f5d6077352a339bb720d5cbb3b7c8200c089b8e802622",
+    "groups.csv": "f3caa4f8fe560041fcff1eacfeb01cc3f96a4e96f68e519a8bcd4091bbd1bef4",
+    "memory.json": "955eef23c27c173e9d5b0793be11e2f936462e27c2d9adaac6a67680265bd437",
+    "sensitivity.csv": "91dbecbf98ec1bafa25389a69f058d1ba9da6327fa669e2125147639fece5eaf",
+    "acceptance.csv": "9907b1ac4c92810c929f8733920909875fe82be17ac7f247db2a9fa87ae84957",
+    "contexts.csv": "92f48adc1ddd1ea095c3b0dbf5324b2832a4281af4bada3a6b5f10ea0cb4da56",
+    "PROFILE.md": "91fbb70a6c50d7b6e5650cf431210fe0185b8c8acfde109ef29124dba9aa6852"
+  }
+}

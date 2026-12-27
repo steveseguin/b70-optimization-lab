@@ -1,0 +1,32 @@
+{
+  "profileId": "fd132c9233e59484d376e7e9337624bfb63cf0ca295ce292dd55cd3b9a271149",
+  "mode": "Dense FP16, FP16 KV",
+  "limits": {
+    "prefill": {
+      "resourceUs": {
+        "gpu0/memory": 85598.5929313698,
+        "gpu0/vector": 2516.9294590901072,
+        "gpu0/matrix": 335557.3600568504
+      },
+      "resourceFloorUs": 335557.3600568504,
+      "resourceTokS": 12206.55687393074,
+      "scheduledTokS": 11843.652939242982,
+      "fp32SerialUs": 2703199.3445964605,
+      "fp32ProxyTokS": 1515.2415629974414
+    },
+    "decode": {
+      "resourceUs": {
+        "gpu0/memory": 3439865.6416427135,
+        "gpu0/vector": 138.77914776151144,
+        "gpu0/matrix": 11897.41186860155
+      },
+      "resourceFloorUs": 3439865.6416427135,
+      "resourceTokS": 36.9200466618664,
+      "scheduledTokS": 36.73612615452586,
+      "fp32SerialUs": 3457087.4312067246,
+      "fp32ProxyTokS": 36.73612615451545
+    }
+  },
+  "expected": null,
+  "scope": "Resource ceilings use the scheduled work. FP32 is a stress assumption. Expected throughput requires independent runtime calibration."
+}

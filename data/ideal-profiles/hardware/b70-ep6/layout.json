@@ -1,0 +1,126 @@
+{
+  "schema": "mlbottleneck.arcane-ep6.v1",
+  "source": "https://github.com/steveseguin/b70-optimization-lab/tree/2015d1891a62adf9ce5f84fc40775c9abc1aa93e",
+  "sources": [
+    "arcane/src/models/deepseek41_graph.hpp",
+    "arcane/src/models/deepseek41_dspark.hpp",
+    "arcane/include/runtime/dsv41_ep.hpp",
+    "arcane/src/models/deepseek41_engram.hpp"
+  ],
+  "hardware": "6 x Arc Pro B70, board variants and directed links require host inventory",
+  "owners": [
+    0,
+    8,
+    14,
+    20,
+    28,
+    32,
+    40
+  ],
+  "embedding": 4,
+  "head": 5,
+  "targetExperts": [
+    64,
+    64,
+    64,
+    64,
+    64,
+    64
+  ],
+  "draftExperts": [
+    22,
+    22,
+    21,
+    21,
+    21,
+    21
+  ],
+  "draftHeadRows": [
+    21504,
+    21504,
+    21504,
+    21504,
+    21504,
+    21760
+  ],
+  "mirrorSource": 20,
+  "mirrorDestinations": [
+    4,
+    5
+  ],
+  "modes": [
+    "lossless",
+    "balanced"
+  ],
+  "kv": "f16",
+  "slots": 1,
+  "context": 16384,
+  "prompt": 2048,
+  "generated": 32,
+  "spec": 5,
+  "blockBytes": 4096,
+  "assumptions": {
+    "peerGBs": 16,
+    "peerUs": 5,
+    "hostGBs": 16,
+    "hostUs": 10,
+    "sharedGBs": 32,
+    "randomReadIOPS": 200000,
+    "storageGBs": 3,
+    "readUs": 80,
+    "hitFraction": 0,
+    "pullBytes": 4,
+    "uploadBytes": 264,
+    "route": "direct"
+  },
+  "history": {
+    "results/deepseek41-wave30c.md": {
+      "ctx": 16384,
+      "spec": 5,
+      "slots": 1,
+      "kv": "f16",
+      "tpHead": true,
+      "prompt": 2048,
+      "gen": 32,
+      "balanced": {
+        "prefillTokS": 1922.47,
+        "generationTokS": 94.19,
+        "planGiB": [
+          28.663,
+          28.13,
+          28.258,
+          28.404,
+          28.229,
+          29.251
+        ],
+        "readyFreeGiB": [
+          3.736,
+          4.351,
+          4.223,
+          4.05,
+          4.258,
+          3.198
+        ]
+      },
+      "lossless": {
+        "prefillTokS": 365.73,
+        "generationTokS": 57.1
+      }
+    },
+    "results/deepseek41-wave38.md": {
+      "ctx": 32768,
+      "spec": 5,
+      "slots": 1,
+      "kv": "f16",
+      "hostCacheMB": 0,
+      "prompt": 4096,
+      "gen": 8,
+      "balanced": {
+        "fedTokS": 2665.85
+      },
+      "lossless": {
+        "fedTokS": 493.95
+      }
+    }
+  }
+}

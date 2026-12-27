@@ -1,0 +1,732 @@
+inventory,tensor_id,name,layer,role,tensor_group,file,offset_B,file_shape,file_dtype,file_B,logical_shape,runtime_shape_override,runtime_dtype,runtime_B,shared,packing_json
+target,0,output.weight,,head,root/head,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13138208,1x1x202048x6656,Q5_K,924571648,202048x6656,,Q5_K,924571648,false,"{""block"":256,""bytesPerBlock"":176}"
+target,1,output_norm.weight,,final mixing,root/final mixing,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,937709856,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,2,token_embd.weight,,embedding,root/embedding,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,937736480,1x1x202048x6656,Q8_0,1428883456,202048x6656,,Q8_0,1428883456,false,"{""block"":32,""bytesPerBlock"":34}"
+target,3,blk.0.attn_gate.weight,0,attention projections,0/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2366619936,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,4,blk.0.attn_k.weight,0,attention projections,0/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2388984096,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,5,blk.0.attn_k_norm.weight,0,attention projections,0/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2390794528,1x1x1x128,F32,512,128,,F32,512,false,
+target,6,blk.0.attn_norm.weight,0,attention input,0/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2390795040,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,7,blk.0.attn_output.weight,0,attention output,0/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2390821664,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,8,blk.0.attn_q.weight,0,attention projections,0/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2413185824,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,9,blk.0.attn_q_norm.weight,0,attention projections,0/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2442152736,1x1x1x128,F32,512,128,,F32,512,false,
+target,10,blk.0.attn_v.weight,0,attention projections,0/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2442153248,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,11,blk.0.ffn_down.weight,0,feedforward,0/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2443963680,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,12,blk.0.ffn_gate.weight,0,feedforward,0/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2552988960,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,13,blk.0.ffn_norm.weight,0,feedforward input,0/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2662014240,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,14,blk.0.ffn_up.weight,0,feedforward,0/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2662040864,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,15,blk.0.post_attention_norm.weight,0,attention output,0/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2771066144,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,16,blk.0.post_ffw_norm.weight,0,feedforward,0/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2771092768,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,17,blk.1.attn_gate.weight,1,attention projections,1/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2771119392,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,18,blk.1.attn_k.weight,1,attention projections,1/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2793483552,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,19,blk.1.attn_k_norm.weight,1,attention projections,1/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2795293984,1x1x1x128,F32,512,128,,F32,512,false,
+target,20,blk.1.attn_norm.weight,1,attention input,1/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2795294496,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,21,blk.1.attn_output.weight,1,attention output,1/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2795321120,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,22,blk.1.attn_q.weight,1,attention projections,1/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2817685280,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,23,blk.1.attn_q_norm.weight,1,attention projections,1/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2846652192,1x1x1x128,F32,512,128,,F32,512,false,
+target,24,blk.1.attn_v.weight,1,attention projections,1/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2846652704,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,25,blk.1.ffn_down.weight,1,feedforward,1/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2848463136,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,26,blk.1.ffn_gate.weight,1,feedforward,1/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,2957488416,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,27,blk.1.ffn_norm.weight,1,feedforward input,1/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3066513696,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,28,blk.1.ffn_up.weight,1,feedforward,1/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3066540320,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,29,blk.1.post_attention_norm.weight,1,attention output,1/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3175565600,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,30,blk.1.post_ffw_norm.weight,1,feedforward,1/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3175592224,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,31,blk.2.attn_gate.weight,2,attention projections,2/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3175618848,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,32,blk.2.attn_k.weight,2,attention projections,2/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3197983008,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,33,blk.2.attn_k_norm.weight,2,attention projections,2/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3199793440,1x1x1x128,F32,512,128,,F32,512,false,
+target,34,blk.2.attn_norm.weight,2,attention input,2/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3199793952,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,35,blk.2.attn_output.weight,2,attention output,2/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3199820576,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,36,blk.2.attn_q.weight,2,attention projections,2/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3222184736,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,37,blk.2.attn_q_norm.weight,2,attention projections,2/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3251151648,1x1x1x128,F32,512,128,,F32,512,false,
+target,38,blk.2.attn_v.weight,2,attention projections,2/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3251152160,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,39,blk.2.ffn_down.weight,2,feedforward,2/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3252962592,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,40,blk.2.ffn_gate.weight,2,feedforward,2/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3361987872,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,41,blk.2.ffn_norm.weight,2,feedforward input,2/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3471013152,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,42,blk.2.ffn_up.weight,2,feedforward,2/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3471039776,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,43,blk.2.post_attention_norm.weight,2,attention output,2/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3580065056,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,44,blk.2.post_ffw_norm.weight,2,feedforward,2/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3580091680,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,45,blk.3.attn_gate.weight,3,attention projections,3/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3580118304,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,46,blk.3.attn_k.weight,3,attention projections,3/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3602482464,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,47,blk.3.attn_k_norm.weight,3,attention projections,3/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3604292896,1x1x1x128,F32,512,128,,F32,512,false,
+target,48,blk.3.attn_norm.weight,3,attention input,3/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3604293408,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,49,blk.3.attn_output.weight,3,attention output,3/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3604320032,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,50,blk.3.attn_q.weight,3,attention projections,3/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3626684192,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,51,blk.3.attn_q_norm.weight,3,attention projections,3/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3655651104,1x1x1x128,F32,512,128,,F32,512,false,
+target,52,blk.3.attn_v.weight,3,attention projections,3/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3655651616,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,53,blk.3.ffn_down.weight,3,feedforward,3/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3657462048,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,54,blk.3.ffn_gate.weight,3,feedforward,3/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3766487328,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,55,blk.3.ffn_norm.weight,3,feedforward input,3/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3875512608,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,56,blk.3.ffn_up.weight,3,feedforward,3/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3875539232,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,57,blk.3.post_attention_norm.weight,3,attention output,3/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3984564512,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,58,blk.3.post_ffw_norm.weight,3,feedforward,3/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3984591136,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,59,blk.4.attn_gate.weight,4,attention projections,4/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,3984617760,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,60,blk.4.attn_k.weight,4,attention projections,4/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4006981920,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,61,blk.4.attn_k_norm.weight,4,attention projections,4/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4008792352,1x1x1x128,F32,512,128,,F32,512,false,
+target,62,blk.4.attn_norm.weight,4,attention input,4/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4008792864,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,63,blk.4.attn_output.weight,4,attention output,4/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4008819488,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,64,blk.4.attn_q.weight,4,attention projections,4/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4031183648,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,65,blk.4.attn_q_norm.weight,4,attention projections,4/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4060150560,1x1x1x128,F32,512,128,,F32,512,false,
+target,66,blk.4.attn_v.weight,4,attention projections,4/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4060151072,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,67,blk.4.ffn_down.weight,4,feedforward,4/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4061961504,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,68,blk.4.ffn_gate.weight,4,feedforward,4/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4170986784,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,69,blk.4.ffn_norm.weight,4,feedforward input,4/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4262360352,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,70,blk.4.ffn_up.weight,4,feedforward,4/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4262386976,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,71,blk.4.post_attention_norm.weight,4,attention output,4/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4353760544,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,72,blk.4.post_ffw_norm.weight,4,feedforward,4/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4353787168,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,73,blk.5.attn_gate.weight,5,attention projections,5/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4353813792,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,74,blk.5.attn_k.weight,5,attention projections,5/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4376177952,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,75,blk.5.attn_k_norm.weight,5,attention projections,5/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4377988384,1x1x1x128,F32,512,128,,F32,512,false,
+target,76,blk.5.attn_norm.weight,5,attention input,5/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4377988896,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,77,blk.5.attn_output.weight,5,attention output,5/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4378015520,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,78,blk.5.attn_q.weight,5,attention projections,5/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4400379680,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,79,blk.5.attn_q_norm.weight,5,attention projections,5/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4429346592,1x1x1x128,F32,512,128,,F32,512,false,
+target,80,blk.5.attn_v.weight,5,attention projections,5/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4429347104,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,81,blk.5.ffn_down.weight,5,feedforward,5/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4431157536,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,82,blk.5.ffn_gate.weight,5,feedforward,5/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4540182816,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,83,blk.5.ffn_norm.weight,5,feedforward input,5/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4631556384,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,84,blk.5.ffn_up.weight,5,feedforward,5/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4631583008,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,85,blk.5.post_attention_norm.weight,5,attention output,5/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4722956576,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,86,blk.5.post_ffw_norm.weight,5,feedforward,5/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4722983200,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,87,blk.6.attn_gate.weight,6,attention projections,6/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4723009824,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,88,blk.6.attn_k.weight,6,attention projections,6/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4745373984,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,89,blk.6.attn_k_norm.weight,6,attention projections,6/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4747184416,1x1x1x128,F32,512,128,,F32,512,false,
+target,90,blk.6.attn_norm.weight,6,attention input,6/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4747184928,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,91,blk.6.attn_output.weight,6,attention output,6/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4747211552,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,92,blk.6.attn_q.weight,6,attention projections,6/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4769575712,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,93,blk.6.attn_q_norm.weight,6,attention projections,6/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4798542624,1x1x1x128,F32,512,128,,F32,512,false,
+target,94,blk.6.attn_v.weight,6,attention projections,6/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4798543136,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,95,blk.6.ffn_down.weight,6,feedforward,6/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4800353568,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,96,blk.6.ffn_gate.weight,6,feedforward,6/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,4909378848,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,97,blk.6.ffn_norm.weight,6,feedforward input,6/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5000752416,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,98,blk.6.ffn_up.weight,6,feedforward,6/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5000779040,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,99,blk.6.post_attention_norm.weight,6,attention output,6/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5092152608,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,100,blk.6.post_ffw_norm.weight,6,feedforward,6/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5092179232,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,101,blk.7.attn_gate.weight,7,attention projections,7/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5092205856,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,102,blk.7.attn_k.weight,7,attention projections,7/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5114570016,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,103,blk.7.attn_k_norm.weight,7,attention projections,7/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5116380448,1x1x1x128,F32,512,128,,F32,512,false,
+target,104,blk.7.attn_norm.weight,7,attention input,7/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5116380960,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,105,blk.7.attn_output.weight,7,attention output,7/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5116407584,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,106,blk.7.attn_q.weight,7,attention projections,7/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5138771744,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,107,blk.7.attn_q_norm.weight,7,attention projections,7/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5167738656,1x1x1x128,F32,512,128,,F32,512,false,
+target,108,blk.7.attn_v.weight,7,attention projections,7/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5167739168,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,109,blk.7.ffn_down.weight,7,feedforward,7/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5169549600,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,110,blk.7.ffn_gate.weight,7,feedforward,7/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5278574880,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,111,blk.7.ffn_norm.weight,7,feedforward input,7/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5369948448,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,112,blk.7.ffn_up.weight,7,feedforward,7/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5369975072,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,113,blk.7.post_attention_norm.weight,7,attention output,7/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5461348640,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,114,blk.7.post_ffw_norm.weight,7,feedforward,7/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5461375264,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,115,blk.8.attn_gate.weight,8,attention projections,8/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5461401888,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,116,blk.8.attn_k.weight,8,attention projections,8/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5483766048,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,117,blk.8.attn_k_norm.weight,8,attention projections,8/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5485163808,1x1x1x128,F32,512,128,,F32,512,false,
+target,118,blk.8.attn_norm.weight,8,attention input,8/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5485164320,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,119,blk.8.attn_output.weight,8,attention output,8/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5485190944,1x1x6656x4096,Q8_0,28966912,6656x4096,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,120,blk.8.attn_q.weight,8,attention projections,8/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5514157856,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,121,blk.8.attn_q_norm.weight,8,attention projections,8/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5536522016,1x1x1x128,F32,512,128,,F32,512,false,
+target,122,blk.8.attn_v.weight,8,attention projections,8/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5536522528,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,123,blk.8.ffn_down.weight,8,feedforward,8/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5537920288,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,124,blk.8.ffn_gate.weight,8,feedforward,8/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5646945568,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,125,blk.8.ffn_norm.weight,8,feedforward input,8/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5738319136,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,126,blk.8.ffn_up.weight,8,feedforward,8/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5738345760,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,127,blk.8.post_attention_norm.weight,8,attention output,8/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5829719328,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,128,blk.8.post_ffw_norm.weight,8,feedforward,8/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5829745952,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,129,blk.9.attn_gate.weight,9,attention projections,9/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5829772576,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,130,blk.9.attn_k.weight,9,attention projections,9/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5852136736,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,131,blk.9.attn_k_norm.weight,9,attention projections,9/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5853534496,1x1x1x128,F32,512,128,,F32,512,false,
+target,132,blk.9.attn_norm.weight,9,attention input,9/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5853535008,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,133,blk.9.attn_output.weight,9,attention output,9/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5853561632,1x1x6656x4096,Q8_0,28966912,6656x4096,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,134,blk.9.attn_q.weight,9,attention projections,9/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5882528544,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,135,blk.9.attn_q_norm.weight,9,attention projections,9/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5904892704,1x1x1x128,F32,512,128,,F32,512,false,
+target,136,blk.9.attn_v.weight,9,attention projections,9/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5904893216,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,137,blk.9.ffn_down.weight,9,feedforward,9/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,5906290976,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,138,blk.9.ffn_gate.weight,9,feedforward,9/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6015316256,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,139,blk.9.ffn_norm.weight,9,feedforward input,9/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6106689824,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,140,blk.9.ffn_up.weight,9,feedforward,9/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6106716448,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,141,blk.9.post_attention_norm.weight,9,attention output,9/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6198090016,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,142,blk.9.post_ffw_norm.weight,9,feedforward,9/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6198116640,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,143,blk.10.attn_gate.weight,10,attention projections,10/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6198143264,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,144,blk.10.attn_k.weight,10,attention projections,10/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6220507424,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,145,blk.10.attn_k_norm.weight,10,attention projections,10/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6221905184,1x1x1x128,F32,512,128,,F32,512,false,
+target,146,blk.10.attn_norm.weight,10,attention input,10/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6221905696,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,147,blk.10.attn_output.weight,10,attention output,10/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6221932320,1x1x6656x4096,Q8_0,28966912,6656x4096,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,148,blk.10.attn_q.weight,10,attention projections,10/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6250899232,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,149,blk.10.attn_q_norm.weight,10,attention projections,10/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6273263392,1x1x1x128,F32,512,128,,F32,512,false,
+target,150,blk.10.attn_v.weight,10,attention projections,10/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6273263904,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,151,blk.10.ffn_down.weight,10,feedforward,10/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6274661664,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,152,blk.10.ffn_gate.weight,10,feedforward,10/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6383686944,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,153,blk.10.ffn_norm.weight,10,feedforward input,10/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6475060512,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,154,blk.10.ffn_up.weight,10,feedforward,10/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6475087136,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,155,blk.10.post_attention_norm.weight,10,attention output,10/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6566460704,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,156,blk.10.post_ffw_norm.weight,10,feedforward,10/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6566487328,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,157,blk.11.attn_gate.weight,11,attention projections,11/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6566513952,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,158,blk.11.attn_k.weight,11,attention projections,11/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6588878112,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,159,blk.11.attn_k_norm.weight,11,attention projections,11/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6590275872,1x1x1x128,F32,512,128,,F32,512,false,
+target,160,blk.11.attn_norm.weight,11,attention input,11/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6590276384,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,161,blk.11.attn_output.weight,11,attention output,11/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6590303008,1x1x6656x4096,Q8_0,28966912,6656x4096,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,162,blk.11.attn_q.weight,11,attention projections,11/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6619269920,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,163,blk.11.attn_q_norm.weight,11,attention projections,11/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6641634080,1x1x1x128,F32,512,128,,F32,512,false,
+target,164,blk.11.attn_v.weight,11,attention projections,11/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6641634592,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,165,blk.11.ffn_down.weight,11,feedforward,11/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6643032352,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,166,blk.11.ffn_gate.weight,11,feedforward,11/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6752057632,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,167,blk.11.ffn_norm.weight,11,feedforward input,11/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6843431200,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,168,blk.11.ffn_up.weight,11,feedforward,11/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6843457824,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,169,blk.11.post_attention_norm.weight,11,attention output,11/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6934831392,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,170,blk.11.post_ffw_norm.weight,11,feedforward,11/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6934858016,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,171,blk.12.attn_gate.weight,12,attention projections,12/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6934884640,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,172,blk.12.attn_k.weight,12,attention projections,12/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6957248800,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,173,blk.12.attn_k_norm.weight,12,attention projections,12/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6959059232,1x1x1x128,F32,512,128,,F32,512,false,
+target,174,blk.12.attn_norm.weight,12,attention input,12/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6959059744,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,175,blk.12.attn_output.weight,12,attention output,12/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6959086368,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,176,blk.12.attn_q.weight,12,attention projections,12/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,6981450528,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,177,blk.12.attn_q_norm.weight,12,attention projections,12/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7010417440,1x1x1x128,F32,512,128,,F32,512,false,
+target,178,blk.12.attn_v.weight,12,attention projections,12/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7010417952,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,179,blk.12.ffn_down.weight,12,feedforward,12/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7012228384,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,180,blk.12.ffn_gate.weight,12,feedforward,12/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7103601952,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,181,blk.12.ffn_norm.weight,12,feedforward input,12/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7212627232,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,182,blk.12.ffn_up.weight,12,feedforward,12/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7212653856,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,183,blk.12.post_attention_norm.weight,12,attention output,12/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7321679136,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,184,blk.12.post_ffw_norm.weight,12,feedforward,12/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7321705760,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,185,blk.13.attn_gate.weight,13,attention projections,13/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7321732384,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,186,blk.13.attn_k.weight,13,attention projections,13/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7344096544,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,187,blk.13.attn_k_norm.weight,13,attention projections,13/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7345906976,1x1x1x128,F32,512,128,,F32,512,false,
+target,188,blk.13.attn_norm.weight,13,attention input,13/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7345907488,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,189,blk.13.attn_output.weight,13,attention output,13/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7345934112,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,190,blk.13.attn_q.weight,13,attention projections,13/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7368298272,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,191,blk.13.attn_q_norm.weight,13,attention projections,13/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7397265184,1x1x1x128,F32,512,128,,F32,512,false,
+target,192,blk.13.attn_v.weight,13,attention projections,13/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7397265696,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,193,blk.13.ffn_down.weight,13,feedforward,13/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7399076128,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,194,blk.13.ffn_gate.weight,13,feedforward,13/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7490449696,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,195,blk.13.ffn_norm.weight,13,feedforward input,13/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7599474976,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,196,blk.13.ffn_up.weight,13,feedforward,13/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7599501600,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,197,blk.13.post_attention_norm.weight,13,attention output,13/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7708526880,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,198,blk.13.post_ffw_norm.weight,13,feedforward,13/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7708553504,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,199,blk.14.attn_gate.weight,14,attention projections,14/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7708580128,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,200,blk.14.attn_k.weight,14,attention projections,14/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7730944288,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,201,blk.14.attn_k_norm.weight,14,attention projections,14/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7732754720,1x1x1x128,F32,512,128,,F32,512,false,
+target,202,blk.14.attn_norm.weight,14,attention input,14/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7732755232,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,203,blk.14.attn_output.weight,14,attention output,14/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7732781856,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,204,blk.14.attn_q.weight,14,attention projections,14/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7755146016,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,205,blk.14.attn_q_norm.weight,14,attention projections,14/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7784112928,1x1x1x128,F32,512,128,,F32,512,false,
+target,206,blk.14.attn_v.weight,14,attention projections,14/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7784113440,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,207,blk.14.ffn_down.weight,14,feedforward,14/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7785923872,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,208,blk.14.ffn_gate.weight,14,feedforward,14/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7877297440,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,209,blk.14.ffn_norm.weight,14,feedforward input,14/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7986322720,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,210,blk.14.ffn_up.weight,14,feedforward,14/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,7986349344,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,211,blk.14.post_attention_norm.weight,14,attention output,14/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8095374624,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,212,blk.14.post_ffw_norm.weight,14,feedforward,14/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8095401248,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,213,blk.15.attn_gate.weight,15,attention projections,15/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8095427872,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,214,blk.15.attn_k.weight,15,attention projections,15/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8117792032,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,215,blk.15.attn_k_norm.weight,15,attention projections,15/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8119602464,1x1x1x128,F32,512,128,,F32,512,false,
+target,216,blk.15.attn_norm.weight,15,attention input,15/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8119602976,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,217,blk.15.attn_output.weight,15,attention output,15/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8119629600,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,218,blk.15.attn_q.weight,15,attention projections,15/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8141993760,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,219,blk.15.attn_q_norm.weight,15,attention projections,15/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8170960672,1x1x1x128,F32,512,128,,F32,512,false,
+target,220,blk.15.attn_v.weight,15,attention projections,15/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8170961184,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,221,blk.15.ffn_down.weight,15,feedforward,15/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8172771616,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,222,blk.15.ffn_gate.weight,15,feedforward,15/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8264145184,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,223,blk.15.ffn_norm.weight,15,feedforward input,15/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8373170464,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,224,blk.15.ffn_up.weight,15,feedforward,15/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8373197088,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,225,blk.15.post_attention_norm.weight,15,attention output,15/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8482222368,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,226,blk.15.post_ffw_norm.weight,15,feedforward,15/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8482248992,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,227,blk.16.attn_gate.weight,16,attention projections,16/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8482275616,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,228,blk.16.attn_k.weight,16,attention projections,16/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8501018912,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,229,blk.16.attn_k_norm.weight,16,attention projections,16/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8502829344,1x1x1x128,F32,512,128,,F32,512,false,
+target,230,blk.16.attn_norm.weight,16,attention input,16/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8502829856,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,231,blk.16.attn_output.weight,16,attention output,16/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8502856480,1x1x6656x4096,Q8_0,28966912,6656x4096,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,232,blk.16.attn_q.weight,16,attention projections,16/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8531823392,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,233,blk.16.attn_q_norm.weight,16,attention projections,16/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8560790304,1x1x1x128,F32,512,128,,F32,512,false,
+target,234,blk.16.attn_v.weight,16,attention projections,16/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8560790816,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,235,blk.16.ffn_down.weight,16,feedforward,16/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8562601248,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,236,blk.16.ffn_gate.weight,16,feedforward,16/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8671626528,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,237,blk.16.ffn_norm.weight,16,feedforward input,16/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8780651808,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,238,blk.16.ffn_up.weight,16,feedforward,16/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8780678432,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,239,blk.16.post_attention_norm.weight,16,attention output,16/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8889703712,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,240,blk.16.post_ffw_norm.weight,16,feedforward,16/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8889730336,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,241,blk.17.attn_gate.weight,17,attention projections,17/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8889756960,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,242,blk.17.attn_k.weight,17,attention projections,17/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8908500256,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,243,blk.17.attn_k_norm.weight,17,attention projections,17/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8910310688,1x1x1x128,F32,512,128,,F32,512,false,
+target,244,blk.17.attn_norm.weight,17,attention input,17/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8910311200,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,245,blk.17.attn_output.weight,17,attention output,17/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8910337824,1x1x6656x4096,Q8_0,28966912,6656x4096,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,246,blk.17.attn_q.weight,17,attention projections,17/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8939304736,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,247,blk.17.attn_q_norm.weight,17,attention projections,17/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8968271648,1x1x1x128,F32,512,128,,F32,512,false,
+target,248,blk.17.attn_v.weight,17,attention projections,17/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8968272160,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,249,blk.17.ffn_down.weight,17,feedforward,17/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,8970082592,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,250,blk.17.ffn_gate.weight,17,feedforward,17/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9079107872,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,251,blk.17.ffn_norm.weight,17,feedforward input,17/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9188133152,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,252,blk.17.ffn_up.weight,17,feedforward,17/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9188159776,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,253,blk.17.post_attention_norm.weight,17,attention output,17/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9297185056,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,254,blk.17.post_ffw_norm.weight,17,feedforward,17/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9297211680,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,255,blk.18.attn_gate.weight,18,attention projections,18/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9297238304,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,256,blk.18.attn_k.weight,18,attention projections,18/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9315981600,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,257,blk.18.attn_k_norm.weight,18,attention projections,18/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9317792032,1x1x1x128,F32,512,128,,F32,512,false,
+target,258,blk.18.attn_norm.weight,18,attention input,18/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9317792544,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,259,blk.18.attn_output.weight,18,attention output,18/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9317819168,1x1x6656x4096,Q8_0,28966912,6656x4096,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,260,blk.18.attn_q.weight,18,attention projections,18/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9346786080,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,261,blk.18.attn_q_norm.weight,18,attention projections,18/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9375752992,1x1x1x128,F32,512,128,,F32,512,false,
+target,262,blk.18.attn_v.weight,18,attention projections,18/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9375753504,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,263,blk.18.ffn_down.weight,18,feedforward,18/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9377563936,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,264,blk.18.ffn_gate.weight,18,feedforward,18/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9486589216,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,265,blk.18.ffn_norm.weight,18,feedforward input,18/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9595614496,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,266,blk.18.ffn_up.weight,18,feedforward,18/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9595641120,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,267,blk.18.post_attention_norm.weight,18,attention output,18/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9704666400,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,268,blk.18.post_ffw_norm.weight,18,feedforward,18/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9704693024,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,269,blk.19.attn_gate.weight,19,attention projections,19/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9704719648,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,270,blk.19.attn_k.weight,19,attention projections,19/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9723462944,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,271,blk.19.attn_k_norm.weight,19,attention projections,19/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9725273376,1x1x1x128,F32,512,128,,F32,512,false,
+target,272,blk.19.attn_norm.weight,19,attention input,19/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9725273888,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,273,blk.19.attn_output.weight,19,attention output,19/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9725300512,1x1x6656x4096,Q8_0,28966912,6656x4096,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,274,blk.19.attn_q.weight,19,attention projections,19/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9754267424,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,275,blk.19.attn_q_norm.weight,19,attention projections,19/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9783234336,1x1x1x128,F32,512,128,,F32,512,false,
+target,276,blk.19.attn_v.weight,19,attention projections,19/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9783234848,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,277,blk.19.ffn_down.weight,19,feedforward,19/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9785045280,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,278,blk.19.ffn_gate.weight,19,feedforward,19/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,9894070560,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,279,blk.19.ffn_norm.weight,19,feedforward input,19/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10003095840,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,280,blk.19.ffn_up.weight,19,feedforward,19/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10003122464,1x1x19968x6656,Q6_K,109025280,19968x6656,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,281,blk.19.post_attention_norm.weight,19,attention output,19/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10112147744,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,282,blk.19.post_ffw_norm.weight,19,feedforward,19/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10112174368,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,283,blk.20.attn_gate.weight,20,attention projections,20/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10112200992,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,284,blk.20.attn_k.weight,20,attention projections,20/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10141167904,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,285,blk.20.attn_k_norm.weight,20,attention projections,20/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10142978336,1x1x1x128,F32,512,128,,F32,512,false,
+target,286,blk.20.attn_norm.weight,20,attention input,20/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10142978848,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,287,blk.20.attn_output.weight,20,attention output,20/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10143005472,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,288,blk.20.attn_q.weight,20,attention projections,20/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10165369632,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,289,blk.20.attn_q_norm.weight,20,attention projections,20/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10194336544,1x1x1x128,F32,512,128,,F32,512,false,
+target,290,blk.20.attn_v.weight,20,attention projections,20/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10194337056,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,291,blk.20.ffn_down.weight,20,feedforward,20/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10196147488,1x1x6656x19968,Q8_0,141213696,6656x19968,,Q8_0,141213696,false,"{""block"":32,""bytesPerBlock"":34}"
+target,292,blk.20.ffn_gate.weight,20,feedforward,20/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10337361184,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,293,blk.20.ffn_norm.weight,20,feedforward input,20/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10428734752,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,294,blk.20.ffn_up.weight,20,feedforward,20/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10428761376,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,295,blk.20.post_attention_norm.weight,20,attention output,20/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10520134944,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,296,blk.20.post_ffw_norm.weight,20,feedforward,20/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10520161568,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,297,blk.21.attn_gate.weight,21,attention projections,21/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10520188192,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,298,blk.21.attn_k.weight,21,attention projections,21/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10549155104,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,299,blk.21.attn_k_norm.weight,21,attention projections,21/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10550965536,1x1x1x128,F32,512,128,,F32,512,false,
+target,300,blk.21.attn_norm.weight,21,attention input,21/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10550966048,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,301,blk.21.attn_output.weight,21,attention output,21/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10550992672,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,302,blk.21.attn_q.weight,21,attention projections,21/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10573356832,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,303,blk.21.attn_q_norm.weight,21,attention projections,21/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10602323744,1x1x1x128,F32,512,128,,F32,512,false,
+target,304,blk.21.attn_v.weight,21,attention projections,21/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10602324256,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,305,blk.21.ffn_down.weight,21,feedforward,21/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10604134688,1x1x6656x19968,Q8_0,141213696,6656x19968,,Q8_0,141213696,false,"{""block"":32,""bytesPerBlock"":34}"
+target,306,blk.21.ffn_gate.weight,21,feedforward,21/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10745348384,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,307,blk.21.ffn_norm.weight,21,feedforward input,21/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10836721952,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,308,blk.21.ffn_up.weight,21,feedforward,21/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10836748576,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,309,blk.21.post_attention_norm.weight,21,attention output,21/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10928122144,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,310,blk.21.post_ffw_norm.weight,21,feedforward,21/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10928148768,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,311,blk.22.attn_gate.weight,22,attention projections,22/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10928175392,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,312,blk.22.attn_k.weight,22,attention projections,22/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10957142304,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,313,blk.22.attn_k_norm.weight,22,attention projections,22/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10958952736,1x1x1x128,F32,512,128,,F32,512,false,
+target,314,blk.22.attn_norm.weight,22,attention input,22/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10958953248,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,315,blk.22.attn_output.weight,22,attention output,22/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10958979872,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,316,blk.22.attn_q.weight,22,attention projections,22/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,10981344032,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,317,blk.22.attn_q_norm.weight,22,attention projections,22/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11010310944,1x1x1x128,F32,512,128,,F32,512,false,
+target,318,blk.22.attn_v.weight,22,attention projections,22/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11010311456,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,319,blk.22.ffn_down.weight,22,feedforward,22/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11012121888,1x1x6656x19968,Q8_0,141213696,6656x19968,,Q8_0,141213696,false,"{""block"":32,""bytesPerBlock"":34}"
+target,320,blk.22.ffn_gate.weight,22,feedforward,22/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11153335584,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,321,blk.22.ffn_norm.weight,22,feedforward input,22/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11244709152,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,322,blk.22.ffn_up.weight,22,feedforward,22/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11244735776,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,323,blk.22.post_attention_norm.weight,22,attention output,22/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11336109344,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,324,blk.22.post_ffw_norm.weight,22,feedforward,22/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11336135968,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,325,blk.23.attn_gate.weight,23,attention projections,23/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11336162592,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,326,blk.23.attn_k.weight,23,attention projections,23/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11365129504,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,327,blk.23.attn_k_norm.weight,23,attention projections,23/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11366939936,1x1x1x128,F32,512,128,,F32,512,false,
+target,328,blk.23.attn_norm.weight,23,attention input,23/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11366940448,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,329,blk.23.attn_output.weight,23,attention output,23/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11366967072,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,330,blk.23.attn_q.weight,23,attention projections,23/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11389331232,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,331,blk.23.attn_q_norm.weight,23,attention projections,23/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11418298144,1x1x1x128,F32,512,128,,F32,512,false,
+target,332,blk.23.attn_v.weight,23,attention projections,23/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11418298656,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,333,blk.23.ffn_down.weight,23,feedforward,23/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11420109088,1x1x6656x19968,Q8_0,141213696,6656x19968,,Q8_0,141213696,false,"{""block"":32,""bytesPerBlock"":34}"
+target,334,blk.23.ffn_gate.weight,23,feedforward,23/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11561322784,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,335,blk.23.ffn_norm.weight,23,feedforward input,23/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11652696352,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,336,blk.23.ffn_up.weight,23,feedforward,23/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11652722976,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,337,blk.23.post_attention_norm.weight,23,attention output,23/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11744096544,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,338,blk.23.post_ffw_norm.weight,23,feedforward,23/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11744123168,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,339,blk.24.attn_gate.weight,24,attention projections,24/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11744149792,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,340,blk.24.attn_k.weight,24,attention projections,24/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11766513952,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,341,blk.24.attn_k_norm.weight,24,attention projections,24/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11768324384,1x1x1x128,F32,512,128,,F32,512,false,
+target,342,blk.24.attn_norm.weight,24,attention input,24/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11768324896,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,343,blk.24.attn_output.weight,24,attention output,24/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11768351520,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,344,blk.24.attn_q.weight,24,attention projections,24/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11790715680,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,345,blk.24.attn_q_norm.weight,24,attention projections,24/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11819682592,1x1x1x128,F32,512,128,,F32,512,false,
+target,346,blk.24.attn_v.weight,24,attention projections,24/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11819683104,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,347,blk.24.ffn_down.weight,24,feedforward,24/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11821493536,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,348,blk.24.ffn_gate.weight,24,feedforward,24/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,11930518816,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,349,blk.24.ffn_norm.weight,24,feedforward input,24/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12021892384,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,350,blk.24.ffn_up.weight,24,feedforward,24/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12021919008,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,351,blk.24.post_attention_norm.weight,24,attention output,24/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12113292576,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,352,blk.24.post_ffw_norm.weight,24,feedforward,24/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12113319200,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,353,blk.25.attn_gate.weight,25,attention projections,25/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12113345824,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,354,blk.25.attn_k.weight,25,attention projections,25/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12135709984,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,355,blk.25.attn_k_norm.weight,25,attention projections,25/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12137520416,1x1x1x128,F32,512,128,,F32,512,false,
+target,356,blk.25.attn_norm.weight,25,attention input,25/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12137520928,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,357,blk.25.attn_output.weight,25,attention output,25/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12137547552,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,358,blk.25.attn_q.weight,25,attention projections,25/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12159911712,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,359,blk.25.attn_q_norm.weight,25,attention projections,25/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12188878624,1x1x1x128,F32,512,128,,F32,512,false,
+target,360,blk.25.attn_v.weight,25,attention projections,25/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12188879136,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,361,blk.25.ffn_down.weight,25,feedforward,25/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12190689568,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,362,blk.25.ffn_gate.weight,25,feedforward,25/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12299714848,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,363,blk.25.ffn_norm.weight,25,feedforward input,25/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12391088416,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,364,blk.25.ffn_up.weight,25,feedforward,25/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12391115040,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,365,blk.25.post_attention_norm.weight,25,attention output,25/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12482488608,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,366,blk.25.post_ffw_norm.weight,25,feedforward,25/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12482515232,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,367,blk.26.attn_gate.weight,26,attention projections,26/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12482541856,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,368,blk.26.attn_k.weight,26,attention projections,26/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12504906016,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,369,blk.26.attn_k_norm.weight,26,attention projections,26/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12506716448,1x1x1x128,F32,512,128,,F32,512,false,
+target,370,blk.26.attn_norm.weight,26,attention input,26/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12506716960,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,371,blk.26.attn_output.weight,26,attention output,26/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12506743584,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,372,blk.26.attn_q.weight,26,attention projections,26/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12529107744,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,373,blk.26.attn_q_norm.weight,26,attention projections,26/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12558074656,1x1x1x128,F32,512,128,,F32,512,false,
+target,374,blk.26.attn_v.weight,26,attention projections,26/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12558075168,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,375,blk.26.ffn_down.weight,26,feedforward,26/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12559885600,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,376,blk.26.ffn_gate.weight,26,feedforward,26/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12668910880,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,377,blk.26.ffn_norm.weight,26,feedforward input,26/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12760284448,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,378,blk.26.ffn_up.weight,26,feedforward,26/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12760311072,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,379,blk.26.post_attention_norm.weight,26,attention output,26/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12851684640,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,380,blk.26.post_ffw_norm.weight,26,feedforward,26/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12851711264,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,381,blk.27.attn_gate.weight,27,attention projections,27/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12851737888,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,382,blk.27.attn_k.weight,27,attention projections,27/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12874102048,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,383,blk.27.attn_k_norm.weight,27,attention projections,27/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12875912480,1x1x1x128,F32,512,128,,F32,512,false,
+target,384,blk.27.attn_norm.weight,27,attention input,27/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12875912992,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,385,blk.27.attn_output.weight,27,attention output,27/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12875939616,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,386,blk.27.attn_q.weight,27,attention projections,27/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12898303776,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,387,blk.27.attn_q_norm.weight,27,attention projections,27/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12927270688,1x1x1x128,F32,512,128,,F32,512,false,
+target,388,blk.27.attn_v.weight,27,attention projections,27/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12927271200,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,389,blk.27.ffn_down.weight,27,feedforward,27/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,12929081632,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,390,blk.27.ffn_gate.weight,27,feedforward,27/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13038106912,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,391,blk.27.ffn_norm.weight,27,feedforward input,27/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13129480480,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,392,blk.27.ffn_up.weight,27,feedforward,27/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13129507104,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,393,blk.27.post_attention_norm.weight,27,attention output,27/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13220880672,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,394,blk.27.post_ffw_norm.weight,27,feedforward,27/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13220907296,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,395,blk.28.attn_gate.weight,28,attention projections,28/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13220933920,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,396,blk.28.attn_k.weight,28,attention projections,28/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13239677216,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,397,blk.28.attn_k_norm.weight,28,attention projections,28/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13241487648,1x1x1x128,F32,512,128,,F32,512,false,
+target,398,blk.28.attn_norm.weight,28,attention input,28/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13241488160,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,399,blk.28.attn_output.weight,28,attention output,28/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13241514784,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,400,blk.28.attn_q.weight,28,attention projections,28/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13263878944,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,401,blk.28.attn_q_norm.weight,28,attention projections,28/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13292845856,1x1x1x128,F32,512,128,,F32,512,false,
+target,402,blk.28.attn_v.weight,28,attention projections,28/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13292846368,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,403,blk.28.ffn_down.weight,28,feedforward,28/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13294656800,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,404,blk.28.ffn_gate.weight,28,feedforward,28/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13403682080,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,405,blk.28.ffn_norm.weight,28,feedforward input,28/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13495055648,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,406,blk.28.ffn_up.weight,28,feedforward,28/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13495082272,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,407,blk.28.post_attention_norm.weight,28,attention output,28/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13586455840,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,408,blk.28.post_ffw_norm.weight,28,feedforward,28/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13586482464,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,409,blk.29.attn_gate.weight,29,attention projections,29/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13586509088,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,410,blk.29.attn_k.weight,29,attention projections,29/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13605252384,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,411,blk.29.attn_k_norm.weight,29,attention projections,29/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13607062816,1x1x1x128,F32,512,128,,F32,512,false,
+target,412,blk.29.attn_norm.weight,29,attention input,29/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13607063328,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,413,blk.29.attn_output.weight,29,attention output,29/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13607089952,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,414,blk.29.attn_q.weight,29,attention projections,29/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13629454112,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,415,blk.29.attn_q_norm.weight,29,attention projections,29/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13658421024,1x1x1x128,F32,512,128,,F32,512,false,
+target,416,blk.29.attn_v.weight,29,attention projections,29/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13658421536,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,417,blk.29.ffn_down.weight,29,feedforward,29/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13660231968,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,418,blk.29.ffn_gate.weight,29,feedforward,29/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13769257248,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,419,blk.29.ffn_norm.weight,29,feedforward input,29/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13860630816,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,420,blk.29.ffn_up.weight,29,feedforward,29/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13860657440,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,421,blk.29.post_attention_norm.weight,29,attention output,29/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13952031008,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,422,blk.29.post_ffw_norm.weight,29,feedforward,29/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13952057632,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,423,blk.30.attn_gate.weight,30,attention projections,30/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13952084256,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,424,blk.30.attn_k.weight,30,attention projections,30/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13970827552,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,425,blk.30.attn_k_norm.weight,30,attention projections,30/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13972637984,1x1x1x128,F32,512,128,,F32,512,false,
+target,426,blk.30.attn_norm.weight,30,attention input,30/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13972638496,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,427,blk.30.attn_output.weight,30,attention output,30/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13972665120,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,428,blk.30.attn_q.weight,30,attention projections,30/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,13995029280,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,429,blk.30.attn_q_norm.weight,30,attention projections,30/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14023996192,1x1x1x128,F32,512,128,,F32,512,false,
+target,430,blk.30.attn_v.weight,30,attention projections,30/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14023996704,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,431,blk.30.ffn_down.weight,30,feedforward,30/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14025807136,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,432,blk.30.ffn_gate.weight,30,feedforward,30/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14134832416,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,433,blk.30.ffn_norm.weight,30,feedforward input,30/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14226205984,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,434,blk.30.ffn_up.weight,30,feedforward,30/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14226232608,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,435,blk.30.post_attention_norm.weight,30,attention output,30/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14317606176,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,436,blk.30.post_ffw_norm.weight,30,feedforward,30/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14317632800,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,437,blk.31.attn_gate.weight,31,attention projections,31/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14317659424,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,438,blk.31.attn_k.weight,31,attention projections,31/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14336402720,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,439,blk.31.attn_k_norm.weight,31,attention projections,31/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14338213152,1x1x1x128,F32,512,128,,F32,512,false,
+target,440,blk.31.attn_norm.weight,31,attention input,31/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14338213664,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,441,blk.31.attn_output.weight,31,attention output,31/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14338240288,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,442,blk.31.attn_q.weight,31,attention projections,31/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14360604448,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,443,blk.31.attn_q_norm.weight,31,attention projections,31/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14389571360,1x1x1x128,F32,512,128,,F32,512,false,
+target,444,blk.31.attn_v.weight,31,attention projections,31/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14389571872,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,445,blk.31.ffn_down.weight,31,feedforward,31/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14391382304,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,446,blk.31.ffn_gate.weight,31,feedforward,31/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14500407584,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,447,blk.31.ffn_norm.weight,31,feedforward input,31/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14591781152,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,448,blk.31.ffn_up.weight,31,feedforward,31/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14591807776,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,449,blk.31.post_attention_norm.weight,31,attention output,31/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14683181344,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,450,blk.31.post_ffw_norm.weight,31,feedforward,31/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14683207968,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,451,blk.32.attn_gate.weight,32,attention projections,32/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14683234592,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,452,blk.32.attn_k.weight,32,attention projections,32/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14705598752,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,453,blk.32.attn_k_norm.weight,32,attention projections,32/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14707409184,1x1x1x128,F32,512,128,,F32,512,false,
+target,454,blk.32.attn_norm.weight,32,attention input,32/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14707409696,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,455,blk.32.attn_output.weight,32,attention output,32/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14707436320,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,456,blk.32.attn_q.weight,32,attention projections,32/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14729800480,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,457,blk.32.attn_q_norm.weight,32,attention projections,32/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14758767392,1x1x1x128,F32,512,128,,F32,512,false,
+target,458,blk.32.attn_v.weight,32,attention projections,32/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14758767904,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,459,blk.32.ffn_down.weight,32,feedforward,32/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14760578336,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,460,blk.32.ffn_gate.weight,32,feedforward,32/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14869603616,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,461,blk.32.ffn_norm.weight,32,feedforward input,32/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14960977184,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,462,blk.32.ffn_up.weight,32,feedforward,32/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,14961003808,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,463,blk.32.post_attention_norm.weight,32,attention output,32/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15052377376,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,464,blk.32.post_ffw_norm.weight,32,feedforward,32/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15052404000,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,465,blk.33.attn_gate.weight,33,attention projections,33/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15052430624,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,466,blk.33.attn_k.weight,33,attention projections,33/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15074794784,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,467,blk.33.attn_k_norm.weight,33,attention projections,33/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15076605216,1x1x1x128,F32,512,128,,F32,512,false,
+target,468,blk.33.attn_norm.weight,33,attention input,33/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15076605728,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,469,blk.33.attn_output.weight,33,attention output,33/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15076632352,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,470,blk.33.attn_q.weight,33,attention projections,33/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15098996512,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,471,blk.33.attn_q_norm.weight,33,attention projections,33/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15127963424,1x1x1x128,F32,512,128,,F32,512,false,
+target,472,blk.33.attn_v.weight,33,attention projections,33/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15127963936,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,473,blk.33.ffn_down.weight,33,feedforward,33/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15129774368,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,474,blk.33.ffn_gate.weight,33,feedforward,33/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15238799648,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,475,blk.33.ffn_norm.weight,33,feedforward input,33/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15330173216,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,476,blk.33.ffn_up.weight,33,feedforward,33/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15330199840,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,477,blk.33.post_attention_norm.weight,33,attention output,33/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15421573408,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,478,blk.33.post_ffw_norm.weight,33,feedforward,33/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15421600032,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,479,blk.34.attn_gate.weight,34,attention projections,34/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15421626656,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,480,blk.34.attn_k.weight,34,attention projections,34/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15443990816,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,481,blk.34.attn_k_norm.weight,34,attention projections,34/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15445801248,1x1x1x128,F32,512,128,,F32,512,false,
+target,482,blk.34.attn_norm.weight,34,attention input,34/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15445801760,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,483,blk.34.attn_output.weight,34,attention output,34/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15445828384,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,484,blk.34.attn_q.weight,34,attention projections,34/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15468192544,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,485,blk.34.attn_q_norm.weight,34,attention projections,34/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15497159456,1x1x1x128,F32,512,128,,F32,512,false,
+target,486,blk.34.attn_v.weight,34,attention projections,34/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15497159968,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,487,blk.34.ffn_down.weight,34,feedforward,34/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15498970400,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,488,blk.34.ffn_gate.weight,34,feedforward,34/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15607995680,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,489,blk.34.ffn_norm.weight,34,feedforward input,34/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15699369248,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,490,blk.34.ffn_up.weight,34,feedforward,34/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15699395872,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,491,blk.34.post_attention_norm.weight,34,attention output,34/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15790769440,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,492,blk.34.post_ffw_norm.weight,34,feedforward,34/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15790796064,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,493,blk.35.attn_gate.weight,35,attention projections,35/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15790822688,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,494,blk.35.attn_k.weight,35,attention projections,35/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15813186848,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,495,blk.35.attn_k_norm.weight,35,attention projections,35/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15814997280,1x1x1x128,F32,512,128,,F32,512,false,
+target,496,blk.35.attn_norm.weight,35,attention input,35/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15814997792,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,497,blk.35.attn_output.weight,35,attention output,35/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15815024416,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,498,blk.35.attn_q.weight,35,attention projections,35/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15837388576,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,499,blk.35.attn_q_norm.weight,35,attention projections,35/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15866355488,1x1x1x128,F32,512,128,,F32,512,false,
+target,500,blk.35.attn_v.weight,35,attention projections,35/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15866356000,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,501,blk.35.ffn_down.weight,35,feedforward,35/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15868166432,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,502,blk.35.ffn_gate.weight,35,feedforward,35/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,15977191712,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,503,blk.35.ffn_norm.weight,35,feedforward input,35/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16068565280,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,504,blk.35.ffn_up.weight,35,feedforward,35/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16068591904,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,505,blk.35.post_attention_norm.weight,35,attention output,35/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16159965472,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,506,blk.35.post_ffw_norm.weight,35,feedforward,35/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16159992096,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,507,blk.36.attn_gate.weight,36,attention projections,36/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16160018720,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,508,blk.36.attn_k.weight,36,attention projections,36/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16182382880,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,509,blk.36.attn_k_norm.weight,36,attention projections,36/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16184193312,1x1x1x128,F32,512,128,,F32,512,false,
+target,510,blk.36.attn_norm.weight,36,attention input,36/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16184193824,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,511,blk.36.attn_output.weight,36,attention output,36/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16184220448,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,512,blk.36.attn_q.weight,36,attention projections,36/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16206584608,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,513,blk.36.attn_q_norm.weight,36,attention projections,36/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16235551520,1x1x1x128,F32,512,128,,F32,512,false,
+target,514,blk.36.attn_v.weight,36,attention projections,36/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16235552032,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,515,blk.36.ffn_down.weight,36,feedforward,36/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16237362464,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,516,blk.36.ffn_gate.weight,36,feedforward,36/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16346387744,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,517,blk.36.ffn_norm.weight,36,feedforward input,36/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16437761312,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,518,blk.36.ffn_up.weight,36,feedforward,36/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16437787936,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,519,blk.36.post_attention_norm.weight,36,attention output,36/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16529161504,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,520,blk.36.post_ffw_norm.weight,36,feedforward,36/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16529188128,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,521,blk.37.attn_gate.weight,37,attention projections,37/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16529214752,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,522,blk.37.attn_k.weight,37,attention projections,37/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16551578912,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,523,blk.37.attn_k_norm.weight,37,attention projections,37/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16553389344,1x1x1x128,F32,512,128,,F32,512,false,
+target,524,blk.37.attn_norm.weight,37,attention input,37/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16553389856,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,525,blk.37.attn_output.weight,37,attention output,37/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16553416480,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,526,blk.37.attn_q.weight,37,attention projections,37/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16575780640,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,527,blk.37.attn_q_norm.weight,37,attention projections,37/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16604747552,1x1x1x128,F32,512,128,,F32,512,false,
+target,528,blk.37.attn_v.weight,37,attention projections,37/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16604748064,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,529,blk.37.ffn_down.weight,37,feedforward,37/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16606558496,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,530,blk.37.ffn_gate.weight,37,feedforward,37/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16715583776,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,531,blk.37.ffn_norm.weight,37,feedforward input,37/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16806957344,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,532,blk.37.ffn_up.weight,37,feedforward,37/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16806983968,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,533,blk.37.post_attention_norm.weight,37,attention output,37/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16898357536,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,534,blk.37.post_ffw_norm.weight,37,feedforward,37/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16898384160,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,535,blk.38.attn_gate.weight,38,attention projections,38/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16898410784,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,536,blk.38.attn_k.weight,38,attention projections,38/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16920774944,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,537,blk.38.attn_k_norm.weight,38,attention projections,38/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16922585376,1x1x1x128,F32,512,128,,F32,512,false,
+target,538,blk.38.attn_norm.weight,38,attention input,38/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16922585888,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,539,blk.38.attn_output.weight,38,attention output,38/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16922612512,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,540,blk.38.attn_q.weight,38,attention projections,38/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16944976672,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,541,blk.38.attn_q_norm.weight,38,attention projections,38/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16973943584,1x1x1x128,F32,512,128,,F32,512,false,
+target,542,blk.38.attn_v.weight,38,attention projections,38/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16973944096,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,543,blk.38.ffn_down.weight,38,feedforward,38/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,16975754528,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,544,blk.38.ffn_gate.weight,38,feedforward,38/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17084779808,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,545,blk.38.ffn_norm.weight,38,feedforward input,38/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17176153376,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,546,blk.38.ffn_up.weight,38,feedforward,38/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17176180000,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,547,blk.38.post_attention_norm.weight,38,attention output,38/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17267553568,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,548,blk.38.post_ffw_norm.weight,38,feedforward,38/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17267580192,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,549,blk.39.attn_gate.weight,39,attention projections,39/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17267606816,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,550,blk.39.attn_k.weight,39,attention projections,39/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17289970976,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,551,blk.39.attn_k_norm.weight,39,attention projections,39/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17291781408,1x1x1x128,F32,512,128,,F32,512,false,
+target,552,blk.39.attn_norm.weight,39,attention input,39/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17291781920,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,553,blk.39.attn_output.weight,39,attention output,39/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17291808544,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,554,blk.39.attn_q.weight,39,attention projections,39/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17314172704,1x1x4096x6656,Q8_0,28966912,4096x6656,,Q8_0,28966912,false,"{""block"":32,""bytesPerBlock"":34}"
+target,555,blk.39.attn_q_norm.weight,39,attention projections,39/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17343139616,1x1x1x128,F32,512,128,,F32,512,false,
+target,556,blk.39.attn_v.weight,39,attention projections,39/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17343140128,1x1x256x6656,Q8_0,1810432,256x6656,,Q8_0,1810432,false,"{""block"":32,""bytesPerBlock"":34}"
+target,557,blk.39.ffn_down.weight,39,feedforward,39/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17344950560,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,558,blk.39.ffn_gate.weight,39,feedforward,39/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17453975840,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,559,blk.39.ffn_norm.weight,39,feedforward input,39/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17545349408,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,560,blk.39.ffn_up.weight,39,feedforward,39/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17545376032,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,561,blk.39.post_attention_norm.weight,39,attention output,39/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17636749600,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,562,blk.39.post_ffw_norm.weight,39,feedforward,39/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17636776224,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,563,blk.40.attn_gate.weight,40,attention projections,40/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17636802848,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,564,blk.40.attn_k.weight,40,attention projections,40/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17655546144,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,565,blk.40.attn_k_norm.weight,40,attention projections,40/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17656943904,1x1x1x128,F32,512,128,,F32,512,false,
+target,566,blk.40.attn_norm.weight,40,attention input,40/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17656944416,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,567,blk.40.attn_output.weight,40,attention output,40/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17656971040,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,568,blk.40.attn_q.weight,40,attention projections,40/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17679335200,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,569,blk.40.attn_q_norm.weight,40,attention projections,40/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17701699360,1x1x1x128,F32,512,128,,F32,512,false,
+target,570,blk.40.attn_v.weight,40,attention projections,40/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17701699872,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,571,blk.40.ffn_down.weight,40,feedforward,40/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17703097632,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,572,blk.40.ffn_gate.weight,40,feedforward,40/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17812122912,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,573,blk.40.ffn_norm.weight,40,feedforward input,40/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17903496480,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,574,blk.40.ffn_up.weight,40,feedforward,40/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17903523104,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,575,blk.40.post_attention_norm.weight,40,attention output,40/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17994896672,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,576,blk.40.post_ffw_norm.weight,40,feedforward,40/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17994923296,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,577,blk.41.attn_gate.weight,41,attention projections,41/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,17994949920,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,578,blk.41.attn_k.weight,41,attention projections,41/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18013693216,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,579,blk.41.attn_k_norm.weight,41,attention projections,41/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18015090976,1x1x1x128,F32,512,128,,F32,512,false,
+target,580,blk.41.attn_norm.weight,41,attention input,41/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18015091488,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,581,blk.41.attn_output.weight,41,attention output,41/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18015118112,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,582,blk.41.attn_q.weight,41,attention projections,41/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18037482272,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,583,blk.41.attn_q_norm.weight,41,attention projections,41/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18059846432,1x1x1x128,F32,512,128,,F32,512,false,
+target,584,blk.41.attn_v.weight,41,attention projections,41/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18059846944,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,585,blk.41.ffn_down.weight,41,feedforward,41/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18061244704,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,586,blk.41.ffn_gate.weight,41,feedforward,41/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18170269984,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,587,blk.41.ffn_norm.weight,41,feedforward input,41/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18261643552,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,588,blk.41.ffn_up.weight,41,feedforward,41/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18261670176,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,589,blk.41.post_attention_norm.weight,41,attention output,41/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18353043744,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,590,blk.41.post_ffw_norm.weight,41,feedforward,41/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18353070368,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,591,blk.42.attn_gate.weight,42,attention projections,42/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18353096992,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,592,blk.42.attn_k.weight,42,attention projections,42/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18371840288,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,593,blk.42.attn_k_norm.weight,42,attention projections,42/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18373238048,1x1x1x128,F32,512,128,,F32,512,false,
+target,594,blk.42.attn_norm.weight,42,attention input,42/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18373238560,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,595,blk.42.attn_output.weight,42,attention output,42/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18373265184,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,596,blk.42.attn_q.weight,42,attention projections,42/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18395629344,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,597,blk.42.attn_q_norm.weight,42,attention projections,42/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18417993504,1x1x1x128,F32,512,128,,F32,512,false,
+target,598,blk.42.attn_v.weight,42,attention projections,42/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18417994016,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,599,blk.42.ffn_down.weight,42,feedforward,42/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18419391776,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,600,blk.42.ffn_gate.weight,42,feedforward,42/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18528417056,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,601,blk.42.ffn_norm.weight,42,feedforward input,42/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18619790624,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,602,blk.42.ffn_up.weight,42,feedforward,42/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18619817248,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,603,blk.42.post_attention_norm.weight,42,attention output,42/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18711190816,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,604,blk.42.post_ffw_norm.weight,42,feedforward,42/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18711217440,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,605,blk.43.attn_gate.weight,43,attention projections,43/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18711244064,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,606,blk.43.attn_k.weight,43,attention projections,43/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18729987360,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,607,blk.43.attn_k_norm.weight,43,attention projections,43/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18731385120,1x1x1x128,F32,512,128,,F32,512,false,
+target,608,blk.43.attn_norm.weight,43,attention input,43/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18731385632,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,609,blk.43.attn_output.weight,43,attention output,43/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18731412256,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,610,blk.43.attn_q.weight,43,attention projections,43/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18753776416,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,611,blk.43.attn_q_norm.weight,43,attention projections,43/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18776140576,1x1x1x128,F32,512,128,,F32,512,false,
+target,612,blk.43.attn_v.weight,43,attention projections,43/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18776141088,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,613,blk.43.ffn_down.weight,43,feedforward,43/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18777538848,1x1x6656x19968,Q6_K,109025280,6656x19968,,Q6_K,109025280,false,"{""block"":256,""bytesPerBlock"":210}"
+target,614,blk.43.ffn_gate.weight,43,feedforward,43/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18886564128,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,615,blk.43.ffn_norm.weight,43,feedforward input,43/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18977937696,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,616,blk.43.ffn_up.weight,43,feedforward,43/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,18977964320,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,617,blk.43.post_attention_norm.weight,43,attention output,43/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19069337888,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,618,blk.43.post_ffw_norm.weight,43,feedforward,43/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19069364512,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,619,blk.44.attn_gate.weight,44,attention projections,44/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19069391136,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,620,blk.44.attn_k.weight,44,attention projections,44/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19091755296,1x1x256x6656,Q5_K,1171456,256x6656,,Q5_K,1171456,false,"{""block"":256,""bytesPerBlock"":176}"
+target,621,blk.44.attn_k_norm.weight,44,attention projections,44/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19092926752,1x1x1x128,F32,512,128,,F32,512,false,
+target,622,blk.44.attn_norm.weight,44,attention input,44/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19092927264,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,623,blk.44.attn_output.weight,44,attention output,44/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19092953888,1x1x6656x4096,Q5_K,18743296,6656x4096,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,624,blk.44.attn_q.weight,44,attention projections,44/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19111697184,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,625,blk.44.attn_q_norm.weight,44,attention projections,44/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19130440480,1x1x1x128,F32,512,128,,F32,512,false,
+target,626,blk.44.attn_v.weight,44,attention projections,44/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19130440992,1x1x256x6656,Q5_K,1171456,256x6656,,Q5_K,1171456,false,"{""block"":256,""bytesPerBlock"":176}"
+target,627,blk.44.ffn_down.weight,44,feedforward,44/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19131612448,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,628,blk.44.ffn_gate.weight,44,feedforward,44/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19222986016,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,629,blk.44.ffn_norm.weight,44,feedforward input,44/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19314359584,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,630,blk.44.ffn_up.weight,44,feedforward,44/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19314386208,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,631,blk.44.post_attention_norm.weight,44,attention output,44/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19405759776,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,632,blk.44.post_ffw_norm.weight,44,feedforward,44/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19405786400,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,633,blk.45.attn_gate.weight,45,attention projections,45/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19405813024,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,634,blk.45.attn_k.weight,45,attention projections,45/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19428177184,1x1x256x6656,Q5_K,1171456,256x6656,,Q5_K,1171456,false,"{""block"":256,""bytesPerBlock"":176}"
+target,635,blk.45.attn_k_norm.weight,45,attention projections,45/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19429348640,1x1x1x128,F32,512,128,,F32,512,false,
+target,636,blk.45.attn_norm.weight,45,attention input,45/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19429349152,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,637,blk.45.attn_output.weight,45,attention output,45/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19429375776,1x1x6656x4096,Q5_K,18743296,6656x4096,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,638,blk.45.attn_q.weight,45,attention projections,45/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19448119072,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,639,blk.45.attn_q_norm.weight,45,attention projections,45/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19466862368,1x1x1x128,F32,512,128,,F32,512,false,
+target,640,blk.45.attn_v.weight,45,attention projections,45/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19466862880,1x1x256x6656,Q5_K,1171456,256x6656,,Q5_K,1171456,false,"{""block"":256,""bytesPerBlock"":176}"
+target,641,blk.45.ffn_down.weight,45,feedforward,45/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19468034336,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,642,blk.45.ffn_gate.weight,45,feedforward,45/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19559407904,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,643,blk.45.ffn_norm.weight,45,feedforward input,45/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19650781472,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,644,blk.45.ffn_up.weight,45,feedforward,45/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19650808096,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,645,blk.45.post_attention_norm.weight,45,attention output,45/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19742181664,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,646,blk.45.post_ffw_norm.weight,45,feedforward,45/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19742208288,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,647,blk.46.attn_gate.weight,46,attention projections,46/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19742234912,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,648,blk.46.attn_k.weight,46,attention projections,46/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19764599072,1x1x256x6656,Q5_K,1171456,256x6656,,Q5_K,1171456,false,"{""block"":256,""bytesPerBlock"":176}"
+target,649,blk.46.attn_k_norm.weight,46,attention projections,46/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19765770528,1x1x1x128,F32,512,128,,F32,512,false,
+target,650,blk.46.attn_norm.weight,46,attention input,46/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19765771040,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,651,blk.46.attn_output.weight,46,attention output,46/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19765797664,1x1x6656x4096,Q5_K,18743296,6656x4096,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,652,blk.46.attn_q.weight,46,attention projections,46/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19784540960,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,653,blk.46.attn_q_norm.weight,46,attention projections,46/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19803284256,1x1x1x128,F32,512,128,,F32,512,false,
+target,654,blk.46.attn_v.weight,46,attention projections,46/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19803284768,1x1x256x6656,Q5_K,1171456,256x6656,,Q5_K,1171456,false,"{""block"":256,""bytesPerBlock"":176}"
+target,655,blk.46.ffn_down.weight,46,feedforward,46/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19804456224,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,656,blk.46.ffn_gate.weight,46,feedforward,46/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19895829792,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,657,blk.46.ffn_norm.weight,46,feedforward input,46/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19987203360,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,658,blk.46.ffn_up.weight,46,feedforward,46/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,19987229984,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,659,blk.46.post_attention_norm.weight,46,attention output,46/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20078603552,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,660,blk.46.post_ffw_norm.weight,46,feedforward,46/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20078630176,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,661,blk.47.attn_gate.weight,47,attention projections,47/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20078656800,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,662,blk.47.attn_k.weight,47,attention projections,47/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20101020960,1x1x256x6656,Q5_K,1171456,256x6656,,Q5_K,1171456,false,"{""block"":256,""bytesPerBlock"":176}"
+target,663,blk.47.attn_k_norm.weight,47,attention projections,47/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20102192416,1x1x1x128,F32,512,128,,F32,512,false,
+target,664,blk.47.attn_norm.weight,47,attention input,47/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20102192928,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,665,blk.47.attn_output.weight,47,attention output,47/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20102219552,1x1x6656x4096,Q5_K,18743296,6656x4096,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,666,blk.47.attn_q.weight,47,attention projections,47/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20120962848,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,667,blk.47.attn_q_norm.weight,47,attention projections,47/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20139706144,1x1x1x128,F32,512,128,,F32,512,false,
+target,668,blk.47.attn_v.weight,47,attention projections,47/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20139706656,1x1x256x6656,Q5_K,1171456,256x6656,,Q5_K,1171456,false,"{""block"":256,""bytesPerBlock"":176}"
+target,669,blk.47.ffn_down.weight,47,feedforward,47/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20140878112,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,670,blk.47.ffn_gate.weight,47,feedforward,47/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20232251680,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,671,blk.47.ffn_norm.weight,47,feedforward input,47/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20323625248,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,672,blk.47.ffn_up.weight,47,feedforward,47/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20323651872,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,673,blk.47.post_attention_norm.weight,47,attention output,47/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20415025440,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,674,blk.47.post_ffw_norm.weight,47,feedforward,47/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20415052064,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,675,blk.48.attn_gate.weight,48,attention projections,48/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20415078688,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,676,blk.48.attn_k.weight,48,attention projections,48/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20433821984,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,677,blk.48.attn_k_norm.weight,48,attention projections,48/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20435219744,1x1x1x128,F32,512,128,,F32,512,false,
+target,678,blk.48.attn_norm.weight,48,attention input,48/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20435220256,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,679,blk.48.attn_output.weight,48,attention output,48/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20435246880,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,680,blk.48.attn_q.weight,48,attention projections,48/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20457611040,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,681,blk.48.attn_q_norm.weight,48,attention projections,48/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20479975200,1x1x1x128,F32,512,128,,F32,512,false,
+target,682,blk.48.attn_v.weight,48,attention projections,48/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20479975712,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,683,blk.48.ffn_down.weight,48,feedforward,48/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20481373472,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,684,blk.48.ffn_gate.weight,48,feedforward,48/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20572747040,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,685,blk.48.ffn_norm.weight,48,feedforward input,48/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20664120608,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,686,blk.48.ffn_up.weight,48,feedforward,48/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20664147232,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,687,blk.48.post_attention_norm.weight,48,attention output,48/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20755520800,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,688,blk.48.post_ffw_norm.weight,48,feedforward,48/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20755547424,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,689,blk.49.attn_gate.weight,49,attention projections,49/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20755574048,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,690,blk.49.attn_k.weight,49,attention projections,49/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20774317344,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,691,blk.49.attn_k_norm.weight,49,attention projections,49/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20775715104,1x1x1x128,F32,512,128,,F32,512,false,
+target,692,blk.49.attn_norm.weight,49,attention input,49/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20775715616,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,693,blk.49.attn_output.weight,49,attention output,49/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20775742240,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,694,blk.49.attn_q.weight,49,attention projections,49/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20798106400,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,695,blk.49.attn_q_norm.weight,49,attention projections,49/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20820470560,1x1x1x128,F32,512,128,,F32,512,false,
+target,696,blk.49.attn_v.weight,49,attention projections,49/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20820471072,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,697,blk.49.ffn_down.weight,49,feedforward,49/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20821868832,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,698,blk.49.ffn_gate.weight,49,feedforward,49/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,20913242400,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,699,blk.49.ffn_norm.weight,49,feedforward input,49/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21004615968,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,700,blk.49.ffn_up.weight,49,feedforward,49/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21004642592,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,701,blk.49.post_attention_norm.weight,49,attention output,49/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21096016160,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,702,blk.49.post_ffw_norm.weight,49,feedforward,49/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21096042784,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,703,blk.50.attn_gate.weight,50,attention projections,50/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21096069408,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,704,blk.50.attn_k.weight,50,attention projections,50/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21114812704,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,705,blk.50.attn_k_norm.weight,50,attention projections,50/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21116210464,1x1x1x128,F32,512,128,,F32,512,false,
+target,706,blk.50.attn_norm.weight,50,attention input,50/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21116210976,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,707,blk.50.attn_output.weight,50,attention output,50/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21116237600,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,708,blk.50.attn_q.weight,50,attention projections,50/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21138601760,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,709,blk.50.attn_q_norm.weight,50,attention projections,50/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21160965920,1x1x1x128,F32,512,128,,F32,512,false,
+target,710,blk.50.attn_v.weight,50,attention projections,50/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21160966432,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,711,blk.50.ffn_down.weight,50,feedforward,50/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21162364192,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,712,blk.50.ffn_gate.weight,50,feedforward,50/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21253737760,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,713,blk.50.ffn_norm.weight,50,feedforward input,50/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21345111328,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,714,blk.50.ffn_up.weight,50,feedforward,50/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21345137952,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,715,blk.50.post_attention_norm.weight,50,attention output,50/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21436511520,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,716,blk.50.post_ffw_norm.weight,50,feedforward,50/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21436538144,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,717,blk.51.attn_gate.weight,51,attention projections,51/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21436564768,1x1x4096x6656,Q5_K,18743296,4096x6656,,Q5_K,18743296,false,"{""block"":256,""bytesPerBlock"":176}"
+target,718,blk.51.attn_k.weight,51,attention projections,51/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21455308064,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,719,blk.51.attn_k_norm.weight,51,attention projections,51/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21456705824,1x1x1x128,F32,512,128,,F32,512,false,
+target,720,blk.51.attn_norm.weight,51,attention input,51/attention input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21456706336,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,721,blk.51.attn_output.weight,51,attention output,51/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21456732960,1x1x6656x4096,Q6_K,22364160,6656x4096,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,722,blk.51.attn_q.weight,51,attention projections,51/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21479097120,1x1x4096x6656,Q6_K,22364160,4096x6656,,Q6_K,22364160,false,"{""block"":256,""bytesPerBlock"":210}"
+target,723,blk.51.attn_q_norm.weight,51,attention projections,51/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21501461280,1x1x1x128,F32,512,128,,F32,512,false,
+target,724,blk.51.attn_v.weight,51,attention projections,51/attention projections,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21501461792,1x1x256x6656,Q6_K,1397760,256x6656,,Q6_K,1397760,false,"{""block"":256,""bytesPerBlock"":210}"
+target,725,blk.51.ffn_down.weight,51,feedforward,51/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21502859552,1x1x6656x19968,Q5_K,91373568,6656x19968,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,726,blk.51.ffn_gate.weight,51,feedforward,51/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21594233120,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,727,blk.51.ffn_norm.weight,51,feedforward input,51/feedforward input,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21685606688,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,728,blk.51.ffn_up.weight,51,feedforward,51/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21685633312,1x1x19968x6656,Q5_K,91373568,19968x6656,,Q5_K,91373568,false,"{""block"":256,""bytesPerBlock"":176}"
+target,729,blk.51.post_attention_norm.weight,51,attention output,51/attention output,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21777006880,1x1x1x6656,F32,26624,6656,,F32,26624,false,
+target,730,blk.51.post_ffw_norm.weight,51,feedforward,51/feedforward,Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf,21777033504,1x1x1x6656,F32,26624,6656,,F32,26624,false,

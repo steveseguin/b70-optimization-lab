@@ -62,6 +62,8 @@ The [archived lab probes](../../historical/lab-probes.json) include a separate C
 
 ## Dense shape quick lookup
 
+The Muse sweep in `run_hw_calib.py` stopped at M=1,024. Its M=4,096 cells indicate an omitted test. M counts rows in one matrix operation, which can be much smaller than the prompt length.
+
 Median PyTorch event durations in microseconds for [M,K] times [K,N]. The family labels describe probe dimensions. The implementation uses dense inputs in the indicated dtype. A family name alone does not establish equivalence to an inference kernel.
 
 | Family | K | N | Dtype | M=1 | M=8 | M=16 | M=512 | M=1024 | M=4096 |
