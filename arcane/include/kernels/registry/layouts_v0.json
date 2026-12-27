@@ -1,0 +1,42 @@
+{
+  "schema": "arcane-xe-layout-registry-v0",
+  "status": "experimental",
+  "consumers": ["muse_glimmer"],
+  "arch": "xe2_bmg_g31",
+  "layout_id": "xetile16_v0",
+  "header": "arcane/include/kernels/registry/xetile16_v0.hpp",
+  "tile": [16, 256],
+  "tail_policy": "fail_closed_reject",
+  "extra_resident_vram_bytes": 0,
+  "host_mmap_safe": "pack_on_upload",
+  "temp_scratch": {
+    "fast_loader_cpu": { "device_bytes": 0, "host_bytes": 100667904, "formula": "3 * 32 MiB ring buffers + <= 4,608 B band_map" },
+    "convert_cpu_standalone": { "device_bytes": 0, "host_bytes": 9441792, "formula": "band_bytes (<= 9,437,184 B at Q4_K K=1<<20) + band_map (<= 4,608 B)" },
+    "convert_gpu_iqfast": { "device_bytes": 67113216, "host_bytes": 4352, "formula": "step*band*2 (<= 64 MiB) + dmap (<= 4,352 B at IQ4_XS)" },
+    "convert_gpu_k23fast": { "device_bytes": 33557952, "host_bytes": 3520, "formula": "step*band*2 (<= 32 MiB) + dmap (<= 3,520 B at Q3_K)" },
+    "convert_gpu_q4kraw": { "device_bytes": 33559040, "host_bytes": 4608, "formula": "step*band*2 (<= 32 MiB) + dmap (<= 4,608 B at Q4_K)" }
+  },
+  "buffer_contract": {
+    "writable_data_extent": "N * (K / 256) * block_bytes_per_256(t) bytes",
+    "aliasing": "caller scratch and data must not overlap",
+    "cpu_alignment": "byte-safe via memcpy; caller should pass valid non-null writable extent",
+    "gpu_alignment": "4-byte aligned data pointer; in-order SYCL queue required",
+    "cpu_failure_semantics": "fail closed before mutating data on invalid pointer/type/shape/undersized scratch or allocation failure",
+    "gpu_failure_semantics": "returns false without modifying data on precondition/allocation failure; if a device copy/kernel throws mid-loop, caller must discard/reload data"
+  },
+  "baseline_packed_sha256_ref": "arcane/include/kernels/registry/packed_bytes_v0_sha256.json",
+  "types": [
+    { "name": "IQ3_S",   "ggml_id": 21, "block_bytes_256": 110, "block_hw": 55, "dword_fields": 27, "tile_dw": 440, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
+    { "name": "IQ3_XXS", "ggml_id": 18, "block_bytes_256":  98, "block_hw": 49, "dword_fields": 24, "tile_dw": 392, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
+    { "name": "IQ2_S",   "ggml_id": 22, "block_bytes_256":  82, "block_hw": 41, "dword_fields": 20, "tile_dw": 328, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
+    { "name": "IQ4_XS",  "ggml_id": 23, "block_bytes_256": 136, "block_hw": 68, "dword_fields": 33, "tile_dw": 544, "hw_tail_rule": "field=0,1",        "consumer_path": "iqfast" },
+    { "name": "IQ2_XS",  "ggml_id": 17, "block_bytes_256":  74, "block_hw": 37, "dword_fields": 18, "tile_dw": 296, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
+    { "name": "IQ2_XXS", "ggml_id": 16, "block_bytes_256":  66, "block_hw": 33, "dword_fields": 16, "tile_dw": 264, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
+    { "name": "Q2_0",    "ggml_id": 42, "block_bytes_256":  72, "block_hw": 36, "dword_fields": 16, "tile_dw": 288, "hw_tail_rule": "field=0,9,18,27",  "consumer_path": "iqfast" },
+    { "name": "IQ1_M",   "ggml_id": 29, "block_bytes_256":  56, "block_hw": 28, "dword_fields": 14, "tile_dw": 224, "hw_tail_rule": "none",             "consumer_path": "iqfast" },
+    { "name": "IQ1_S",   "ggml_id": 19, "block_bytes_256":  50, "block_hw": 25, "dword_fields": 12, "tile_dw": 200, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
+    { "name": "Q3_K",    "ggml_id": 11, "block_bytes_256": 110, "block_hw": 55, "dword_fields": 27, "tile_dw": 440, "hw_tail_rule": "field=54",         "consumer_path": "k23fast" },
+    { "name": "Q2_K",    "ggml_id": 10, "block_bytes_256":  84, "block_hw": 42, "dword_fields": 21, "tile_dw": 336, "hw_tail_rule": "none",             "consumer_path": "k23fast" },
+    { "name": "Q4_K",    "ggml_id": 12, "block_bytes_256": 144, "block_hw": 72, "dword_fields": 36, "tile_dw": 576, "hw_tail_rule": "none",             "consumer_path": "q4kraw" }
+  ]
+}

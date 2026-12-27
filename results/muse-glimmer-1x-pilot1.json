@@ -1,0 +1,309 @@
+{
+  "wave": "pilot1-xetile16-v0",
+  "status": "experimental",
+  "layout_id": "xetile16_v0",
+  "consumers": [
+    "muse_glimmer"
+  ],
+  "models": {
+    "opus": "none(Wave-2AM)",
+    "kimi": "none(Wave-2AM/v2.7-prep)",
+    "astra": "gpt-6.3-astra(high-audit)",
+    "carbon": "pro(pilot1-scout,pilot1-audit)"
+  },
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "baseline_binary_sha256": "b9a5844c8d19c60976439cfa19b1c2d0f00937ead6cc83b0ec2433d558d16529",
+  "candidate_binary_sha256": "8f6b473bc39cd7b01f8c03af2ebbbbf96e0975bc04aacc32606620f4eeae5798",
+  "g0_validate": {
+    "ok": true,
+    "manifest": "arcane/include/kernels/registry/pilot1_g0_manifest.json",
+    "errors": []
+  },
+  "g1_isolation": {
+    "env_check_strict": {
+      "ok": true,
+      "scanned": 81,
+      "total_env_headers": 65,
+      "violations": [],
+      "stale_allowlist": []
+    },
+    "env_check_registry_only": {
+      "ok": true,
+      "scanned": 1,
+      "total_env_headers": 0,
+      "violations": []
+    },
+    "test_arcane_kernel_gate_py": "10/10 OK",
+    "test_xetile16_v0_registry_cpu": {
+      "checks": 612,
+      "fails": 0,
+      "asan_ubsan": "612/612",
+      "golden_sha256_vectors": "24/24"
+    },
+    "fwd_gate_sentinel": "FWD_GATE ok=111111",
+    "wiring_cpu_tests": {
+      "test_muse_2ak_iq_wiring_cpu": "170/170",
+      "test_muse_2al_k23_wiring_cpu": "681/681",
+      "test_muse_2am_wiring_cpu": "271/271"
+    }
+  },
+  "g2_proof": {
+    "packed_bytes_exact_match": "24/24",
+    "standalone_gpu_isa_diff": {
+      "iqfast": {
+        "spill_ok": true,
+        "isa_ok": true,
+        "identical": true,
+        "resources_match": true,
+        "diff_lines": 0
+      },
+      "k23fast": {
+        "spill_ok": true,
+        "isa_ok": true,
+        "identical": true,
+        "resources_match": true,
+        "diff_lines": 0
+      },
+      "q4kraw": {
+        "spill_ok": true,
+        "isa_ok": true,
+        "identical": true,
+        "resources_match": true,
+        "diff_lines": 0
+      }
+    },
+    "unified_zeinfo": {
+      "images": 64,
+      "kernels": 6162,
+      "spills": 19,
+      "private_kernels": 17,
+      "thread_buffer_kernels": 42,
+      "new_or_changed": []
+    },
+    "gpu_conversion_exception_policy": "returns false without mutating data on precondition/allocation failure; mid-loop device exception requires caller discard/reload",
+    "rollback_binary": "/tmp/pilot1_b70_engine.bak",
+    "e2e_fresh_process_abba_gsq_iq3_xxs_f16": {
+      "golden_shas": [
+        "a2e320edcb1c",
+        "81831be76784",
+        "c393a6c2e504",
+        "3ea5268c8b1f",
+        "e3e04cea2f5e"
+      ],
+      "mean_elapsed_s_old": 57.04,
+      "mean_elapsed_s_new": 57.1,
+      "elapsed_ratio_old_over_new": 0.9989,
+      "mean_load_s_old": 5.837,
+      "mean_load_s_new": 5.74,
+      "load_ratio_old_over_new": 1.0168,
+      "total_new_gpu_faults": 0,
+      "runs": {
+        "old1": {
+          "binary_sha256": "b9a5844c8d19c60976439cfa19b1c2d0f00937ead6cc83b0ec2433d558d16529",
+          "pass": true,
+          "df2_parity": true,
+          "total_new_gpu_faults": 0,
+          "load_s": 5.81,
+          "elapsed_s": 56.8,
+          "vram_gib": 12.29,
+          "load_phases": "target_raw=4.599s target_q8p=0.099s repack_kq=0.000s draft=0.000s total=4.712s (fast_load=on)",
+          "jobs": {
+            "code": {
+              "prefill_ms": 831.25,
+              "prefill_tok_s": 226.165,
+              "decode_ms": 7425.77,
+              "decode_tok_s": 34.475,
+              "sha12": "a2e320edcb1c"
+            },
+            "math": {
+              "prefill_ms": 865.46,
+              "prefill_tok_s": 235.713,
+              "decode_ms": 7394.14,
+              "decode_tok_s": 34.622,
+              "sha12": "81831be76784"
+            },
+            "prose": {
+              "prefill_ms": 783.79,
+              "prefill_tok_s": 229.653,
+              "decode_ms": 7420.51,
+              "decode_tok_s": 34.499,
+              "sha12": "c393a6c2e504"
+            },
+            "P2048_prose": {
+              "prefill_ms": 8649.85,
+              "prefill_tok_s": 236.767,
+              "decode_ms": 95.7,
+              "decode_tok_s": 41.797,
+              "sha12": "3ea5268c8b1f"
+            },
+            "P4096_prose": {
+              "prefill_ms": 17434.02,
+              "prefill_tok_s": 234.943,
+              "decode_ms": 32.69,
+              "decode_tok_s": 30.59,
+              "sha12": "e3e04cea2f5e"
+            }
+          }
+        },
+        "new1": {
+          "binary_sha256": "8f6b473bc39cd7b01f8c03af2ebbbbf96e0975bc04aacc32606620f4eeae5798",
+          "pass": true,
+          "df2_parity": true,
+          "total_new_gpu_faults": 0,
+          "load_s": 5.792,
+          "elapsed_s": 57.12,
+          "vram_gib": 12.29,
+          "load_phases": "target_raw=4.553s target_q8p=0.092s repack_kq=0.000s draft=0.000s total=4.657s (fast_load=on)",
+          "jobs": {
+            "code": {
+              "prefill_ms": 837.37,
+              "prefill_tok_s": 224.512,
+              "decode_ms": 7528.45,
+              "decode_tok_s": 34.004,
+              "sha12": "a2e320edcb1c"
+            },
+            "math": {
+              "prefill_ms": 877.1,
+              "prefill_tok_s": 232.585,
+              "decode_ms": 7451.54,
+              "decode_tok_s": 34.355,
+              "sha12": "81831be76784"
+            },
+            "prose": {
+              "prefill_ms": 785.96,
+              "prefill_tok_s": 229.019,
+              "decode_ms": 7469.82,
+              "decode_tok_s": 34.271,
+              "sha12": "c393a6c2e504"
+            },
+            "P2048_prose": {
+              "prefill_ms": 8694.79,
+              "prefill_tok_s": 235.543,
+              "decode_ms": 95.85,
+              "decode_tok_s": 41.732,
+              "sha12": "3ea5268c8b1f"
+            },
+            "P4096_prose": {
+              "prefill_ms": 17494.91,
+              "prefill_tok_s": 234.125,
+              "decode_ms": 32.79,
+              "decode_tok_s": 30.497,
+              "sha12": "e3e04cea2f5e"
+            }
+          }
+        },
+        "new2": {
+          "binary_sha256": "8f6b473bc39cd7b01f8c03af2ebbbbf96e0975bc04aacc32606620f4eeae5798",
+          "pass": true,
+          "df2_parity": true,
+          "total_new_gpu_faults": 0,
+          "load_s": 5.688,
+          "elapsed_s": 57.08,
+          "vram_gib": 12.29,
+          "load_phases": "target_raw=4.458s target_q8p=0.091s repack_kq=0.000s draft=0.000s total=4.561s (fast_load=on)",
+          "jobs": {
+            "code": {
+              "prefill_ms": 837.22,
+              "prefill_tok_s": 224.553,
+              "decode_ms": 7533.19,
+              "decode_tok_s": 33.983,
+              "sha12": "a2e320edcb1c"
+            },
+            "math": {
+              "prefill_ms": 875.98,
+              "prefill_tok_s": 232.882,
+              "decode_ms": 7471.2,
+              "decode_tok_s": 34.265,
+              "sha12": "81831be76784"
+            },
+            "prose": {
+              "prefill_ms": 789.45,
+              "prefill_tok_s": 228.007,
+              "decode_ms": 7464.17,
+              "decode_tok_s": 34.297,
+              "sha12": "c393a6c2e504"
+            },
+            "P2048_prose": {
+              "prefill_ms": 8710.69,
+              "prefill_tok_s": 235.113,
+              "decode_ms": 96.14,
+              "decode_tok_s": 41.606,
+              "sha12": "3ea5268c8b1f"
+            },
+            "P4096_prose": {
+              "prefill_ms": 17521.02,
+              "prefill_tok_s": 233.776,
+              "decode_ms": 32.86,
+              "decode_tok_s": 30.432,
+              "sha12": "e3e04cea2f5e"
+            }
+          }
+        },
+        "old2": {
+          "binary_sha256": "b9a5844c8d19c60976439cfa19b1c2d0f00937ead6cc83b0ec2433d558d16529",
+          "pass": true,
+          "df2_parity": true,
+          "total_new_gpu_faults": 0,
+          "load_s": 5.863,
+          "elapsed_s": 57.28,
+          "vram_gib": 12.29,
+          "load_phases": "target_raw=4.632s target_q8p=0.098s repack_kq=0.000s draft=0.000s total=4.741s (fast_load=on)",
+          "jobs": {
+            "code": {
+              "prefill_ms": 837.29,
+              "prefill_tok_s": 224.534,
+              "decode_ms": 7539.59,
+              "decode_tok_s": 33.954,
+              "sha12": "a2e320edcb1c"
+            },
+            "math": {
+              "prefill_ms": 875.52,
+              "prefill_tok_s": 233.004,
+              "decode_ms": 7468.02,
+              "decode_tok_s": 34.28,
+              "sha12": "81831be76784"
+            },
+            "prose": {
+              "prefill_ms": 789.75,
+              "prefill_tok_s": 227.92,
+              "decode_ms": 7476.98,
+              "decode_tok_s": 34.238,
+              "sha12": "c393a6c2e504"
+            },
+            "P2048_prose": {
+              "prefill_ms": 8716.85,
+              "prefill_tok_s": 234.947,
+              "decode_ms": 96.14,
+              "decode_tok_s": 41.606,
+              "sha12": "3ea5268c8b1f"
+            },
+            "P4096_prose": {
+              "prefill_ms": 17532.34,
+              "prefill_tok_s": 233.625,
+              "decode_ms": 33.03,
+              "decode_tok_s": 30.276,
+              "sha12": "e3e04cea2f5e"
+            }
+          }
+        }
+      }
+    }
+  },
+  "audits": {
+    "carbon_pro": {
+      "subagent_id": "afe1bbe2-8e8a-47c5-a340-1251c1ca7ec3",
+      "verdict": "PASS_WITH_FIXES",
+      "p0": 0,
+      "p1": 2,
+      "p2": 5,
+      "all_fixed": true
+    },
+    "codex_astra_63_high": {
+      "verdict": "PASS_WITH_FIXES",
+      "p0": 0,
+      "p1": 3,
+      "p2": 4,
+      "all_fixed_or_proven": true
+    }
+  }
+}

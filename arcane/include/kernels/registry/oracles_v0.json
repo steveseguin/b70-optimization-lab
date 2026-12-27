@@ -1,0 +1,122 @@
+{
+  "schema": "arcane-xe-oracle-registry-v0",
+  "status": "experimental",
+  "note": "Numerics namespace is intentionally independent of layout_id versioning (docs/intel-xe-kernel-blueprint.md §4.2).",
+  "oracles": [
+    {
+      "oracle_id": "xetile16_v0_gguf_bytes_identity",
+      "mode": "EXACT",
+      "reference_arithmetic_bound": true,
+      "reference": "Raw GGUF 16-row band halfwords; pack/unpack bijection unpack(pack(x)) == x",
+      "input_domain": "12 GGML types (IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS, IQ2_XS, IQ2_XXS, Q2_0, IQ1_M, IQ1_S, Q3_K, Q2_K, Q4_K); N>0, N%16==0, K>0, K%256==0, K<=1048576; arbitrary raw 16-bit halfword payloads",
+      "reduction_tree": "none (bijective halfword permutation)",
+      "denormals": "preserved bit-exact",
+      "signed_zero": "preserved bit-exact (-0.0f / -0.0h unchanged)",
+      "nan_policy": "bit_exact_raw_bytes_including_nan_and_neg_zero",
+      "fma_policy": "none_integer_halfword_permutation"
+    },
+    {
+      "oracle_id": "iqfast_exact_fp32",
+      "mode": "EXACT",
+      "reference_arithmetic_bound": true,
+      "reference": "iquant_detail::GemmKernel (Q2_0: Q20GemmKernel) for 8 IQ/Q2_0 types (excludes IQ4_XS)",
+      "input_domain": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, Q2_0, IQ1_M, IQ1_S; N>0, N%16==0, K>0, K%256==0, K<=1048576, 1<=M<=1048576; finite FP32 activations and GGUF weights (non-finite scale oracle tested separately)",
+      "reduction_tree": "16-lane K chains followed by 8-4-2-1 tree reduction",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "canonicalized_to_+0.0f",
+      "nan_policy": "nan_payload_not_promised",
+      "fma_policy": "fp32_fma_required_disabled_under_B70_NO_FMA"
+    },
+    {
+      "oracle_id": "iqfast_iq4xs_exact_prefill",
+      "mode": "EXACT",
+      "reference_arithmetic_bound": true,
+      "reference": "launch_gemm_typed<GGML_IQ4_XS, 8> (explicit vISA mul for products + accumulator esx::fma per muse_glimmer_iquant_fast.hpp:1249-1250)",
+      "input_domain": "IQ4_XS; N>0, N%16==0, K>0, K%256==0, K<=1048576, prefill/non-GEMV M; finite FP32 activations and GGUF weights",
+      "reduction_tree": "IQ4_XS 4-group x 2-lane rounded product sum + accumulator esx::fma",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "matches reference (no extra canonicalization beyond reference)",
+      "nan_policy": "nan_payload_not_promised",
+      "fma_policy": "explicit_visa_mul_for_products_plus_accumulator_fma"
+    },
+    {
+      "oracle_id": "iqfast_iq4xs_exact_gemv",
+      "mode": "EXACT",
+      "reference_arithmetic_bound": true,
+      "reference": "GemvIq4xsMrKernel (explicit vISA mul preventing VC mad contraction)",
+      "input_domain": "IQ4_XS; N>0, N%16==0, K>0, K%256==0, K<=1048576, decode/verify M; finite FP32 activations and GGUF weights",
+      "reduction_tree": "GemvIq4xsMrKernel lane/subgroup reduction",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "matches reference (no extra canonicalization beyond reference)",
+      "nan_policy": "nan_payload_not_promised",
+      "fma_policy": "explicit_visa_mul_no_fma_contraction"
+    },
+    {
+      "oracle_id": "k23fast_exact_fp32",
+      "mode": "EXACT",
+      "reference_arithmetic_bound": true,
+      "reference": "GemvMRKernel<GGML_Q3_K|GGML_Q2_K>",
+      "input_domain": "Q3_K, Q2_K; N>0, N%16==0, K>0, K%256==0, K<=1048576, 1<=M<=1048576; finite FP32 activations and GGUF weights",
+      "reduction_tree": "16-lane K chains followed by 8-4-2-1 tree reduction",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "canonicalized_to_+0.0f",
+      "nan_policy": "nan_payload_not_promised",
+      "fma_policy": "fp32_fma_required_disabled_under_B70_NO_FMA"
+    },
+    {
+      "oracle_id": "q4kraw_exact_fp32",
+      "mode": "EXACT",
+      "reference_arithmetic_bound": true,
+      "reference": "GemvMRKernel<GGML_Q4_K> (M<=7 or verify mode; XMX M>=8 differs outside verify)",
+      "input_domain": "Q4_K; N>0, N%16==0, K>0, K%256==0, K<=1048576, M<=7 or verify mode; finite FP32 activations and GGUF weights",
+      "reduction_tree": "16-lane K chains followed by 8-4-2-1 tree reduction",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "canonicalized_to_+0.0f",
+      "nan_policy": "nan_payload_not_promised",
+      "fma_policy": "fp32_fma_required_disabled_under_B70_NO_FMA"
+    },
+    {
+      "oracle_id": "iqfast_fast_dpas",
+      "mode": "LOSSY",
+      "reference": "iqfast_exact_fp32",
+      "input_domain": "9 IQ/Q2_0 types; unit-variance Gaussian + heavy-tail outlier test activations clamped to FP16 max 65504; M>=2 (MT=16 or MT=32 wide)",
+      "act_dtype": "fp16_clamped_65504",
+      "error_metric": "rel_l2",
+      "error_bound": 0.001,
+      "observed_max_rel_l2": {
+        "vs_exact_fp32": 0.000332,
+        "vs_fp64": 0.000345,
+        "source": "results/muse-glimmer-1x-wave2ak.md:68"
+      },
+      "called_lossless": false
+    },
+    {
+      "oracle_id": "k23fast_fast_dpas",
+      "mode": "LOSSY",
+      "reference": "k23fast_exact_fp32",
+      "input_domain": "Q3_K, Q2_K; unit-variance Gaussian + heavy-tail outlier test activations clamped to FP16 max 65504; M>=2 (Q3_K wide MT=32, Q2_K MT=16)",
+      "act_dtype": "fp16_clamped_65504",
+      "error_metric": "rel_l2",
+      "error_bound": 0.001,
+      "observed_max_rel_l2": {
+        "vs_exact_fp32": 0.000306,
+        "source": "results/muse-glimmer-1x-wave2al.md"
+      },
+      "called_lossless": false
+    },
+    {
+      "oracle_id": "q4kraw_fast_dpas",
+      "mode": "LOSSY",
+      "reference": "q4kraw_exact_fp32",
+      "input_domain": "Q4_K; unit-variance Gaussian + heavy-tail outlier test activations clamped to FP16 max 65504; M>=2 (MT=16 or MT=32 wide)",
+      "act_dtype": "fp16_clamped_65504",
+      "error_metric": "rel_l2",
+      "error_bound": 0.001,
+      "observed_max_rel_l2": {
+        "vs_exact_fp32": 0.000291,
+        "source": "results/muse-glimmer-1x-wave2am.md"
+      },
+      "called_lossless": false
+    }
+  ]
+}

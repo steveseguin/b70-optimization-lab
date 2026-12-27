@@ -21,6 +21,7 @@
 // its values are -1, 0 and 1, so SLM gets 2 bits of each, 4 KiB. Q2_0 has no grid. x is read with 2D block loads whose surface ends at row M, so the rows of a tile past M read as
 // zero and are not written. x must be 64-byte aligned, and y 16-byte aligned: es::block_store<float, 16> without an alignment property
 // assumes an OWORD boundary.
+#include "kernels/registry/xetile16_v0.hpp"
 #include "xe2_iquant_gguf.hpp"
 
 #include <algorithm>
@@ -59,8 +60,25 @@ inline constexpr bool supported_type(uint32_t t) {
     return t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_S || t == GGML_IQ4_XS || t == GGML_IQ2_XS || t == GGML_IQ2_XXS ||
            t == GGML_Q2_0 || t == GGML_IQ1_M || t == GGML_IQ1_S;
 }
+namespace xt16 = b70::kernels::registry::xetile16_v0;
+
+static_assert(GGML_IQ3_S == xt16::kGgmlIq3S && GGML_IQ3_XXS == xt16::kGgmlIq3Xxs &&
+              GGML_IQ2_S == xt16::kGgmlIq2S && GGML_IQ4_XS == xt16::kGgmlIq4Xs &&
+              GGML_IQ2_XS == xt16::kGgmlIq2Xs && GGML_IQ2_XXS == xt16::kGgmlIq2Xxs &&
+              GGML_Q2_0 == xt16::kGgmlQ20 && GGML_IQ1_M == xt16::kGgmlIq1M &&
+              GGML_IQ1_S == xt16::kGgmlIq1S);
+static_assert(iquant_detail::block_bytes(GGML_IQ3_S) == xt16::block_bytes_per_256(GGML_IQ3_S) &&
+              iquant_detail::block_bytes(GGML_IQ3_XXS) == xt16::block_bytes_per_256(GGML_IQ3_XXS) &&
+              iquant_detail::block_bytes(GGML_IQ2_S) == xt16::block_bytes_per_256(GGML_IQ2_S) &&
+              iquant_detail::block_bytes(GGML_IQ4_XS) == xt16::block_bytes_per_256(GGML_IQ4_XS) &&
+              iquant_detail::block_bytes(GGML_IQ2_XS) == xt16::block_bytes_per_256(GGML_IQ2_XS) &&
+              iquant_detail::block_bytes(GGML_IQ2_XXS) == xt16::block_bytes_per_256(GGML_IQ2_XXS) &&
+              iquant_detail::block_bytes(GGML_Q2_0) * 4 == xt16::block_bytes_per_256(GGML_Q2_0) &&
+              iquant_detail::block_bytes(GGML_IQ1_M) == xt16::block_bytes_per_256(GGML_IQ1_M) &&
+              iquant_detail::block_bytes(GGML_IQ1_S) == xt16::block_bytes_per_256(GGML_IQ1_S));
+
 inline constexpr bool valid_shape(uint32_t t, int N, int K) {
-    return supported_type(t) && N > 0 && N % 16 == 0 && K > 0 && K % 256 == 0 && K <= (1 << 20);
+    return supported_type(t) && xt16::valid_shape(t, N, K);
 }
 // Never in a B70_NO_FMA / INK_NO_FMA build: there mac() of the reference kernels rounds twice, and the exact kernels here use FMA.
 inline constexpr bool can_dispatch([[maybe_unused]] uint32_t t, [[maybe_unused]] int N, [[maybe_unused]] int K, [[maybe_unused]] int M) {
@@ -72,7 +90,7 @@ inline constexpr bool can_dispatch([[maybe_unused]] uint32_t t, [[maybe_unused]]
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Tile layout. A tile is dwords [d][row] (d counts the dword fields below) followed by halfwords [h][row].
+// Tile layout forwarded to kernels/registry/xetile16_v0.hpp (@status: experimental, Pilot #1).
 //   IQ3_S    dw 0-15 qs (ib, step), 16-23 signs (ib), 24-25 qh (ib / 4), 26 scales; hw d
 //   IQ3_XXS  dw 0-15 qs (ib, step), 16-23 scale and signs (ib);                     hw d
 //   IQ2_S    dw 0-7 qs (ib), 8-15 signs (ib), 16-17 qh (ib / 4), 18-19 scales;      hw d
@@ -83,83 +101,23 @@ inline constexpr bool can_dispatch([[maybe_unused]] uint32_t t, [[maybe_unused]]
 //   IQ1_S    dw 0-7 qs (ib), 8-11 qh (ib / 2);                                      hw d
 //   Q2_0     dw 0-15 codes (ib, step);                                              hw d of columns 0-63, 64-127, 128-191, 192-255
 // ---------------------------------------------------------------------------------------------------------------------
-// Halfwords of 256 columns of one row: a GGUF block, or four of Q2_0.
-inline constexpr size_t block_hw(uint32_t t) { return iquant_detail::block_bytes(t) / 2 * (t == GGML_Q2_0 ? 4 : 1); }
-inline constexpr size_t tile_dw(uint32_t t) { return block_hw(t) * 8; }
-inline constexpr size_t dword_fields(uint32_t t) {
-    switch (t) {
-        case GGML_IQ3_S:   return 27;
-        case GGML_IQ3_XXS: return 24;
-        case GGML_IQ2_S:   return 20;
-        case GGML_IQ2_XS:  return 18;
-        case GGML_IQ2_XXS:
-        case GGML_Q2_0:    return 16;
-        case GGML_IQ1_M:   return 14;
-        case GGML_IQ1_S:   return 12;
-        default:           return 33;
-    }
-}
-// First halfword, within the 256 columns, of dword field d.
-inline constexpr size_t raw_field(uint32_t t, size_t d) {
-    switch (t) {
-        case GGML_IQ3_S:   return d < 16 ? 1 + 2 * d : d < 24 ? 37 + 2 * (d - 16) : d < 26 ? 33 + 2 * (d - 24) : 53;
-        case GGML_IQ3_XXS:
-        case GGML_IQ2_S:
-        case GGML_IQ2_XS:
-        case GGML_IQ1_S:   return 1 + 2 * d;
-        case GGML_IQ2_XXS: return d < 8 ? 1 + 4 * d : 3 + 4 * (d - 8);
-        case GGML_IQ1_M:   return 2 * d;
-        case GGML_Q2_0:    return d / 4 * 9 + 1 + 2 * (d % 4);
-        default:           return d < 32 ? 4 + 2 * d : 2;
-    }
-}
-struct RawPos { size_t row, field; };
-// Where halfword i of a tile comes from.
-inline constexpr RawPos raw_pos(uint32_t t, size_t i) {
-    const size_t dws = dword_fields(t) * 32;
-    if (i < dws) return {(i % 32) / 2, raw_field(t, i / 32) + (i & 1)};
-    return {(i - dws) % 16, (i - dws) / 16 * (t == GGML_Q2_0 ? 9 : 1)};
-}
-inline constexpr bool bijective(uint32_t t) {
-    std::array<bool, 16 * 68> seen{};
-    const size_t n = 16 * block_hw(t);
-    for (size_t i = 0; i < n; ++i) {
-        const RawPos p = raw_pos(t, i);
-        if (p.row >= 16 || p.field >= block_hw(t) || seen[p.row * block_hw(t) + p.field]) return false;
-        seen[p.row * block_hw(t) + p.field] = true;
-    }
-    return true;
-}
+inline constexpr size_t block_hw(uint32_t t) { return supported_type(t) ? xt16::block_hw(t) : 0; }
+inline constexpr size_t tile_dw(uint32_t t) { return supported_type(t) ? xt16::tile_dw(t) : 0; }
+inline constexpr size_t dword_fields(uint32_t t) { return supported_type(t) ? xt16::dword_fields(t) : 0; }
+inline constexpr size_t raw_field(uint32_t t, size_t d) { return supported_type(t) ? xt16::raw_field(t, d) : xt16::kInvalidField; }
+using RawPos = xt16::RawPos;
+inline constexpr RawPos raw_pos(uint32_t t, size_t i) { return supported_type(t) ? xt16::raw_pos(t, i) : xt16::kInvalidRawPos; }
+inline constexpr bool bijective(uint32_t t) { return supported_type(t) && xt16::bijective(t); }
 static_assert(bijective(GGML_IQ3_S) && bijective(GGML_IQ3_XXS) && bijective(GGML_IQ2_S) && bijective(GGML_IQ4_XS));
 static_assert(bijective(GGML_IQ2_XS) && bijective(GGML_IQ2_XXS) && bijective(GGML_Q2_0) && bijective(GGML_IQ1_M) && bijective(GGML_IQ1_S));
 
-// Offset in the raw band, in halfwords, of halfword i of its first tile. Tile b adds b * block_hw.
 inline std::vector<uint32_t> band_map(uint32_t t, int K) {
-    const size_t row_hw = size_t(K / 256) * block_hw(t);
-    std::vector<uint32_t> map(16 * block_hw(t));
-    for (size_t i = 0; i < map.size(); ++i) {
-        const RawPos p = raw_pos(t, i);
-        map[i] = uint32_t(p.row * row_hw + p.field);
-    }
-    return map;
+    return supported_type(t) ? xt16::band_map(t, K) : std::vector<uint32_t>{};
 }
 
 template <bool Inverse>
 inline bool convert_cpu(uint32_t t, void* data, int N, int K) {
-    if (!data || !valid_shape(t, N, K)) return false;
-    const auto map = band_map(t, K);
-    const size_t bhw = block_hw(t), nb = size_t(K / 256), band = nb * map.size();
-    std::vector<uint16_t> tmp(band);
-    auto* p = static_cast<uint8_t*>(data);
-    for (int n = 0; n < N / 16; ++n, p += band * 2) {
-        std::memcpy(tmp.data(), p, band * 2);
-        for (size_t b = 0; b < nb; ++b)
-            for (size_t i = 0; i < map.size(); ++i) {
-                const size_t tiled = b * map.size() + i, raw = b * bhw + map[i];
-                std::memcpy(p + 2 * (Inverse ? raw : tiled), &tmp[Inverse ? tiled : raw], 2);
-            }
-    }
-    return true;
+    return supported_type(t) && xt16::convert_cpu<Inverse>(t, data, N, K);
 }
 inline bool permute_matrix_cpu(uint32_t t, void* data, int N, int K) { return convert_cpu<false>(t, data, N, K); }
 inline bool unpermute_matrix_cpu(uint32_t t, void* data, int N, int K) { return convert_cpu<true>(t, data, N, K); }

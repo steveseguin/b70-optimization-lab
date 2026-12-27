@@ -15,6 +15,7 @@
 // There are no lookup tables. x is read with 2D block loads that never touch a row from M on; rows of a tile past M are not written.
 // x must be 64-byte aligned, and y 16-byte aligned: es::block_store<float, 16> without an alignment property assumes an OWORD boundary.
 #include "gguf.hpp"
+#include "kernels/registry/xetile16_v0.hpp"
 
 #include <algorithm>
 #include <array>
@@ -45,8 +46,14 @@ inline bool env_q4k_raw_dpas_enabled() { return env_q4k_raw_fast_enabled() && en
 inline bool wide_dpas(int M) { return M >= 25 && !env_flag("B70_MUSE_IQ_DPAS_MT16", false); }
 
 inline constexpr bool supported_type(uint32_t t) { return t == GGML_Q4_K; }
+namespace xt16 = b70::kernels::registry::xetile16_v0;
+
+static_assert(GGML_Q4_K == xt16::kGgmlQ4K);
+static_assert(xt16::block_bytes_per_256(GGML_Q4_K) == 144);
+static_assert(xt16::block_hw(GGML_Q4_K) == 72);
+
 inline constexpr bool valid_shape(uint32_t t, int N, int K) {
-    return supported_type(t) && N > 0 && N % 16 == 0 && K > 0 && K % 256 == 0 && K <= (1 << 20);
+    return supported_type(t) && xt16::valid_shape(t, N, K);
 }
 // Never in a B70_NO_FMA / INK_NO_FMA build: there mac() of the reference kernels rounds twice, and the exact kernels here use FMA.
 inline constexpr bool can_dispatch([[maybe_unused]] uint32_t t, [[maybe_unused]] int N, [[maybe_unused]] int K, [[maybe_unused]] int M) {
@@ -58,59 +65,25 @@ inline constexpr bool can_dispatch([[maybe_unused]] uint32_t t, [[maybe_unused]]
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Tile layout: dwords [d][row].
+// Tile layout forwarded to kernels/registry/xetile16_v0.hpp (@status: experimental, Pilot #1).
 //   dw 0-31 qs, 32-34 scales, 35 d and dmin                       GGUF: d, dmin, scales[12], qs[128]
-// Column i has the low (i / 32 even) or high nibble of byte i / 64 * 32 + i % 32 of qs. Sub-block j of 32 columns has 6 bits of scale and 6
-// of min: j < 4 in the low bits of bytes j and j + 4 of scales; j >= 4 the low 4 in the nibbles of byte j + 4, the high 2 on top of bytes
-// j - 4 and j.
 // ---------------------------------------------------------------------------------------------------------------------
-inline constexpr size_t block_hw(uint32_t t) { return t == GGML_Q4_K ? 72 : 0; }
-inline constexpr size_t tile_dw(uint32_t t) { return block_hw(t) * 8; }
-// First halfword, within the block, of dword field d.
-inline constexpr size_t raw_field(size_t d) { return d < 32 ? 8 + 2 * d : d < 35 ? 2 + 2 * (d - 32) : 0; }
-struct RawPos { size_t row, field; };
-// Where halfword i of a tile comes from.
-inline constexpr RawPos raw_pos(size_t i) { return {(i % 32) / 2, raw_field(i / 32) + (i & 1)}; }
-inline constexpr bool bijective(uint32_t t) {
-    std::array<bool, 16 * 72> seen{};
-    const size_t n = 16 * block_hw(t);
-    for (size_t i = 0; i < n; ++i) {
-        const RawPos p = raw_pos(i);
-        if (p.row >= 16 || p.field >= block_hw(t) || seen[p.row * block_hw(t) + p.field]) return false;
-        seen[p.row * block_hw(t) + p.field] = true;
-    }
-    return n > 0;
-}
+inline constexpr size_t block_hw(uint32_t t) { return supported_type(t) ? xt16::block_hw(t) : 0; }
+inline constexpr size_t tile_dw(uint32_t t) { return supported_type(t) ? xt16::tile_dw(t) : 0; }
+inline constexpr size_t raw_field(size_t d) { return xt16::raw_field(GGML_Q4_K, d); }
+using RawPos = xt16::RawPos;
+inline constexpr RawPos raw_pos(size_t i) { return xt16::raw_pos(GGML_Q4_K, i); }
+inline constexpr bool bijective(uint32_t t) { return supported_type(t) && xt16::bijective(t); }
 static_assert(bijective(GGML_Q4_K));
 static_assert(tile_dw(GGML_Q4_K) == 576);
 
-// Offset in the raw band, in halfwords, of halfword i of its first tile. Tile b adds b * block_hw.
 inline std::vector<uint32_t> band_map(uint32_t t, int K) {
-    const size_t row_hw = size_t(K / 256) * block_hw(t);
-    std::vector<uint32_t> map(16 * block_hw(t));
-    for (size_t i = 0; i < map.size(); ++i) {
-        const RawPos p = raw_pos(i);
-        map[i] = uint32_t(p.row * row_hw + p.field);
-    }
-    return map;
+    return supported_type(t) ? xt16::band_map(t, K) : std::vector<uint32_t>{};
 }
 
 template <bool Inverse>
 inline bool convert_cpu(uint32_t t, void* data, int N, int K) {
-    if (!data || !valid_shape(t, N, K)) return false;
-    const auto map = band_map(t, K);
-    const size_t bhw = block_hw(t), nb = size_t(K / 256), band = nb * map.size();
-    std::vector<uint16_t> tmp(band);
-    auto* p = static_cast<uint8_t*>(data);
-    for (int n = 0; n < N / 16; ++n, p += band * 2) {
-        std::memcpy(tmp.data(), p, band * 2);
-        for (size_t b = 0; b < nb; ++b)
-            for (size_t i = 0; i < map.size(); ++i) {
-                const size_t tiled = b * map.size() + i, raw = b * bhw + map[i];
-                std::memcpy(p + 2 * (Inverse ? raw : tiled), &tmp[Inverse ? tiled : raw], 2);
-            }
-    }
-    return true;
+    return supported_type(t) && xt16::convert_cpu<Inverse>(t, data, N, K);
 }
 inline bool permute_matrix_cpu(uint32_t t, void* data, int N, int K) { return convert_cpu<false>(t, data, N, K); }
 inline bool unpermute_matrix_cpu(uint32_t t, void* data, int N, int K) { return convert_cpu<true>(t, data, N, K); }
