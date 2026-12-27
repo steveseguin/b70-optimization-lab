@@ -1,0 +1,642 @@
+{
+  "models": "Codex implementation and hardware checks",
+  "playbook": "no-change(existing per-kernel isolation, exact-token and paired timing protocols)",
+  "host": "Core Ultra 7 265K, Intel Graphics 8086:7d67, Windows 11, driver 32.0.101.9261, oneAPI 2026.2.1",
+  "quality": "1 GPU, 1 slot, 512 context, lossless, greedy, FP16 KV, no prefix restoration",
+  "base": "83f2c5d790",
+  "reference": "arcane/tests/xe_lpg_qwen4_reference.json",
+  "scope": "Standalone only. Host availability includes other processes. Mapped control measured only through load. Throughput from a single short sample is diagnostic.",
+  "mapped": {
+    "start": "2026-12-27T11:32:51.125090",
+    "stop": "2026-12-27T11:33:28.718513",
+    "rss_peak": 48762372096,
+    "private_peak": 24895389696,
+    "available_min": 598593536,
+    "rc": 0,
+    "measurements": [
+      "MEM phase=before layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=0 weight_payload=0 kv_f16=0 ple_state=0 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=49198104576 commit_avail=31583846400",
+      "MEM phase=head layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=707731456 weight_payload=707731456 kv_f16=0 ple_state=0 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=47661285376 commit_avail=30762250240",
+      "MEM phase=loading layer=0 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=1244689152 weight_payload=1244689152 kv_f16=0 ple_state=0 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=46577721344 commit_avail=30205440000",
+      "MEM phase=loading layer=3 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=2892124416 weight_payload=2890780928 kv_f16=1048576 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=43107110912 commit_avail=28396482560",
+      "MEM phase=loading layer=7 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=5034050048 weight_payload=5031657984 kv_f16=2097152 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=38611136512 commit_avail=26030735360",
+      "MEM phase=loading layer=11 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=7175975680 weight_payload=7172535040 kv_f16=3145728 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=33972740096 commit_avail=23519473664",
+      "MEM phase=loading layer=15 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=9317901312 weight_payload=9313412096 kv_f16=4194304 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=29464535040 commit_avail=21143371776",
+      "MEM phase=loading layer=19 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=11602433280 weight_payload=11596895488 kv_f16=5242880 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=24488861696 commit_avail=18446258176",
+      "MEM phase=loading layer=23 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=13886965248 weight_payload=13880378880 kv_f16=6291456 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=20626927616 commit_avail=16928747520",
+      "MEM phase=loading layer=27 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=16439932672 weight_payload=16432297728 kv_f16=7340032 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=15443472384 commit_avail=14286368768",
+      "MEM phase=loading layer=31 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=18992900096 weight_payload=18984216576 kv_f16=8388608 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=10237943808 commit_avail=11628216320",
+      "MEM phase=loading layer=35 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=21545867520 weight_payload=21536135424 kv_f16=9437184 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=5247967232 commit_avail=9044680704",
+      "MEM phase=loading layer=39 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24098834944 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=623759360 commit_avail=5755891712",
+      "MEM phase=trunk layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24098834944 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=623755264 commit_avail=5755891712",
+      "MEM phase=recurrent layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24164698624 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=65863680 scratch=0 host_total=68144553984 host_avail=553357312 commit_avail=5678964736",
+      "MEM phase=scratch layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24294183536 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=65863680 scratch=129484912 host_total=68144553984 host_avail=436387840 commit_avail=5584814080",
+      "MEM phase=ready layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24294183536 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=65863680 scratch=129484912 host_total=68144553984 host_avail=435486720 commit_avail=5583761408",
+      "LOAD_SECONDS 32.6949 VRAM_BYTES 24294183536"
+    ],
+    "answer": ""
+  },
+  "staged": {
+    "start": "2026-12-27T11:38:58.619287",
+    "stop": "2026-12-27T11:39:26.547068",
+    "rss_peak": 24915238912,
+    "private_peak": 25002237952,
+    "available_min": 27636760576,
+    "rc": 0,
+    "measurements": [
+      "MEM phase=before layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=0 weight_payload=0 kv_f16=0 ple_state=0 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=54593859584 commit_avail=36709974016",
+      "MEM phase=head layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=707731456 weight_payload=707731456 kv_f16=0 ple_state=0 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=53804519424 commit_avail=35905720320",
+      "MEM phase=loading layer=0 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=1244689152 weight_payload=1244689152 kv_f16=0 ple_state=0 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=53253820416 commit_avail=35370033152",
+      "MEM phase=loading layer=3 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=2892124416 weight_payload=2890780928 kv_f16=1048576 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=51535896576 commit_avail=33675223040",
+      "MEM phase=loading layer=7 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=5034050048 weight_payload=5031657984 kv_f16=2097152 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=49453113344 commit_avail=31629979648",
+      "MEM phase=loading layer=11 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=7175975680 weight_payload=7172535040 kv_f16=3145728 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=47023038464 commit_avail=29044097024",
+      "MEM phase=loading layer=15 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=9317901312 weight_payload=9313412096 kv_f16=4194304 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=45086334976 commit_avail=27202273280",
+      "MEM phase=loading layer=19 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=11602433280 weight_payload=11596895488 kv_f16=5242880 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=42582638592 commit_avail=24677212160",
+      "MEM phase=loading layer=23 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=13886965248 weight_payload=13880378880 kv_f16=6291456 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=40018874368 commit_avail=22097432576",
+      "MEM phase=loading layer=27 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=16439932672 weight_payload=16432297728 kv_f16=7340032 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=37177638912 commit_avail=19189104640",
+      "MEM phase=loading layer=31 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=18992900096 weight_payload=18984216576 kv_f16=8388608 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=34510209024 commit_avail=16373420032",
+      "MEM phase=loading layer=35 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=21545867520 weight_payload=21536135424 kv_f16=9437184 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=31640530944 commit_avail=13487251456",
+      "MEM phase=loading layer=39 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24098834944 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=28832493568 commit_avail=10689761280",
+      "MEM phase=trunk layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24098834944 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=0 scratch=0 host_total=68144553984 host_avail=28832493568 commit_avail=10689761280",
+      "MEM phase=recurrent layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24164698624 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=65863680 scratch=0 host_total=68144553984 host_avail=28757237760 commit_avail=10612326400",
+      "MEM phase=scratch layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24294183536 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=65863680 scratch=129484912 host_total=68144553984 host_avail=28650561536 commit_avail=10506756096",
+      "MEM phase=ready layer=-1 total=36039991296 limit=35503120384 max_alloc=4294959104 allocated=24294183536 weight_payload=24088054272 kv_f16=10485760 ple_state=294912 qsa_state=0 gdn_state=65863680 scratch=129484912 host_total=68144553984 host_avail=28650557440 commit_avail=10506756096",
+      "LOAD_SECONDS 16.4086 VRAM_BYTES 24294183536",
+      "INPUT 760 6511 314 9338 369",
+      "TTFT 2.48306 OUTPUT 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338",
+      "SECONDS 3.93779 DECODE_SECONDS 1.45477 VRAM_BYTES 24294183536",
+      "INPUT 760 1118 4097 9944 4947 513",
+      "TTFT 0.301995 OUTPUT 220 17 11 220 18 11 220 20 11 220 22 11 321 220 16 16",
+      "SECONDS 1.74069 DECODE_SECONDS 1.43876 VRAM_BYTES 24294183536",
+      "INPUT 727 9057 2007 1590 198 262 460",
+      "TTFT 0.334757 OUTPUT 830 348 830 1358 727 1822 4406 198 262 364 585 303 2020 7 16 15",
+      "SECONDS 1.79207 DECODE_SECONDS 1.45736 VRAM_BYTES 24294183536",
+      "INPUT 44712 220 24 2942 220 22 13 21134 440 279 1324 1132 13",
+      "TTFT 0.678878 OUTPUT 271 21 18 13 1061 369 264 6557 44896 2029 25 393 24 1088 14695 220",
+      "SECONDS 2.12686 DECODE_SECONDS 1.44803 VRAM_BYTES 24294183536"
+    ],
+    "answer": " Paris. The capital of France is not London. Therefore, the capital of France\n 2, 3, 5, 7, and 11\n x * x\n\n\ndef main():\n    for i in range(10\n\n\n63. This is a basic multiplication fact: $9 \\times \n"
+  },
+  "cpu_stock": {
+    "stats": {
+      "start": "2026-12-27T11:33:42.227230",
+      "stop": "2026-12-27T11:33:58.387964",
+      "rss_peak": 24666537984,
+      "private_peak": 8302403584,
+      "available_min": 29261389824,
+      "rc": 0
+    },
+    "tokens": [
+      "INPUT 760,6511,314,9338,369",
+      "TOKENS 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338",
+      "INPUT 760,1118,4097,9944,4947,513",
+      "TOKENS 220 17 11 220 18 11 220 20 11 220 22 11 321 220 16 16",
+      "INPUT 727,9057,2007,1590,198,262,460",
+      "TOKENS 830 348 830 271 727 1822 4406 198 262 364 585 303 2020 7 16 15",
+      "INPUT 44712,220,24,2942,220,22,13,21134,440,279,1324,1132,13",
+      "TOKENS 271 21 18 13 1061 369 264 6557 44896 2029 25 220 24 23985 220 22"
+    ]
+  },
+  "cpu_fp32": {
+    "stats": {
+      "start": "2026-12-27T11:50:12.111861",
+      "stop": "2026-12-27T11:50:33.281262",
+      "rss_peak": 13893021696,
+      "private_peak": 1041403904,
+      "available_min": 36104835072,
+      "rc": 0
+    },
+    "tokens": [
+      "INPUT 760,6511,314,9338,369",
+      "TOKENS 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338",
+      "INPUT 760,1118,4097,9944,4947,513",
+      "TOKENS 220 17 11 220 18 11 220 20 11 220 22 11 321 220 16 16",
+      "INPUT 727,9057,2007,1590,198,262,460",
+      "TOKENS 830 348 830 1358 727 1822 4406 198 262 364 585 303 2020 7 16 15",
+      "INPUT 44712,220,24,2942,220,22,13,21134,440,279,1324,1132,13",
+      "TOKENS 271 21 18 13 1061 369 264 6557 44896 2029 25 393 24 1088 14695 220"
+    ]
+  },
+  "cpu_fp32_batch_failed": {
+    "stats": {
+      "start": "2026-12-27T11:49:11.845501",
+      "stop": "2026-12-27T11:49:31.014465",
+      "rss_peak": 14517993472,
+      "private_peak": 1041096704,
+      "available_min": 38345162752,
+      "rc": 0
+    },
+    "tokens": [
+      "INPUT 760,6511,314,9338,369",
+      "TOKENS 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338",
+      "INPUT 760,1118,4097,9944,4947,513",
+      "TOKENS 220 17 11 220 18 11 220 20 11 220 22 11 321 220 16 16",
+      "INPUT 727,9057,2007,1590,198,262,460",
+      "TOKENS 830 348 830 1358 727 1822 4406 198 262 364 585 303 2020 7 16 15",
+      "INPUT 44712,220,24,2942,220,22,13,21134,440,279,1324,1132,13",
+      "TOKENS 99753 95839 95839 95839 95839 95839 95839 95839 95839 95839 95839 95839 95839 95839 95839 95839"
+    ]
+  },
+  "second_gpu": [
+    "LOAD_SECONDS 18.2447 VRAM_BYTES 24294183536",
+    "INPUT 760 6511 314 9338 369",
+    "TTFT 0.29081 OUTPUT 11751 13 561 6511 314 9338 369 524 6924 13 14833 11 279 6511 314 9338",
+    "SECONDS 1.77208 DECODE_SECONDS 1.48132 VRAM_BYTES 24294183536",
+    "INPUT 760 1118 4097 9944 4947 513",
+    "TTFT 0.306732 OUTPUT 220 17 11 220 18 11 220 20 11 220 22 11 321 220 16 16",
+    "SECONDS 1.78989 DECODE_SECONDS 1.4832 VRAM_BYTES 24294183536",
+    "INPUT 727 9057 2007 1590 198 262 460",
+    "TTFT 0.338119 OUTPUT 830 348 830 1358 727 1822 4406 198 262 364 585 303 2020 7 16 15",
+    "SECONDS 1.80155 DECODE_SECONDS 1.46347 VRAM_BYTES 24294183536",
+    "INPUT 44712 220 24 2942 220 22 13 21134 440 279 1324 1132 13",
+    "TTFT 0.496502 OUTPUT 271 21 18 13 1061 369 264 6557 44896 2029 25 393 24 1088 14695 220",
+    "SECONDS 1.96523 DECODE_SECONDS 1.46877 VRAM_BYTES 24294183536"
+  ],
+  "offline": {
+    "exe_sha256": "15b345272f8f382189061a9ecdeaca01d28750af615be80edd43981c5383a352",
+    "images": 1767,
+    "matrix_images": 214,
+    "device": "arl-s",
+    "list_only": false,
+    "required": [
+      "launch_gemm_typedILj0ELi8E",
+      "launch_moe_route.*handler",
+      "launch_moe_route.*PfEUl",
+      "MoeGateUpActScalarKernelILj12ELb0E",
+      "MoeGateUpActScalarKernelILj13ELb0E",
+      "MoeDownReduceScalarKernelILj13E",
+      "MoeDownReduceScalarKernelILj14E",
+      "launch_gemm_typedILj8ELi8ELb0E",
+      "launch_gemm_typedILj8ELi8ELb1E",
+      "launch_gemm_typedILj14ELi8E",
+      "launch_gemm_typedILj30ELi8E",
+      "launch_gemv_m1_r4ILj8E",
+      "launch_gqa_attn_kernelILb0ELi16ELb0E",
+      "GdnStepNormSigQwen4KernelILi128ELb0E",
+      "launch_gdn_step_qwen4_implILi128E",
+      "launch_gdn_beta_g_merged",
+      "launch_gated_rmsnorm_sigmoid_strided",
+      "launch_gemm_typedILj13ELi8E",
+      "GdnStepNormSigQwen4KernelILi128ELb1E",
+      "GdnPrefillSlm128Kernel",
+      "GdnPrefill128EsimdKernel",
+      "launch_hc_grouped_rmsnorm",
+      "launch_hc_pre_gated_mean",
+      "launch_hc_silu_scale_split",
+      "launch_hc_post_combine",
+      "launch_ple_gate_norm",
+      "launch_ple_dilated_conv1d_add_implILb0E",
+      "launch_swiglu",
+      "launch_add_sigmoid_gated_shexp",
+      "launch_argmax_val_batched",
+      "EmbedLookupKernel",
+      "launch_hc_init",
+      "launch_head_rmsnorm",
+      "launch_ropeE",
+      "launch_kv_write_f16",
+      "launch_mul_sigmoid_gate",
+      "launch_split_q_gate",
+      "QsaNormRopeKvWriteF16Kernel",
+      "QsaSplitNormRopeQ256Kernel",
+      "QsaPrepQkvF16Kernel",
+      "HcPostCombineAndNorm2048Kernel",
+      "Conv1dSiluL2NormSplitPrefillKernelILi128E",
+      "launch_conv1d_silu_l2norm_split_stridedILi128E"
+    ],
+    "compiled": 48,
+    "selected": [
+      {
+        "offset": 6856704,
+        "names": [
+          "_ZTSZZN3b7030launch_add_sigmoid_gated_shexpERN4sycl3_V15queueEPKfS5_S5_PfiiENKUlRNS1_7handlerEE_clES8_EUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "ca85a7e3f6ddf6300962157f05bce691172419ffb46174ef1a4fdbd6d1a3588d",
+        "returncode": 0
+      },
+      {
+        "offset": 6901568,
+        "names": [
+          "_ZTSZZN3b7025launch_hc_grouped_rmsnormERN4sycl3_V15queueEPKfS5_PfiiifENKUlRNS1_7handlerEE_clES8_EUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "9791540d69500ffc7007f377ce2d708d710ae9538863b7d4edca138f673f7d8f",
+        "returncode": 0
+      },
+      {
+        "offset": 6905952,
+        "names": [
+          "_ZTSZZN3b7025launch_hc_grouped_rmsnormERN4sycl3_V15queueEPKfS5_PfiiifENKUlRNS1_7handlerEE0_clES8_EUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "9217d0e85ff2f8c4e67fe948a4499290be67eea271cebb9556bf6c2240b12892",
+        "returncode": 0
+      },
+      {
+        "offset": 6908512,
+        "names": [
+          "_ZTSZZN3b7025launch_argmax_val_batchedERN4sycl3_V15queueEPKfiiiPiPfS7_S6_PKiENKUlRNS1_7handlerEE_clESB_EUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "c7aa3fb6d79418989bc8b20aa29821d98a7b4426f5b2f7f32df35cd61f5cf8eb",
+        "returncode": 0
+      },
+      {
+        "offset": 6911472,
+        "names": [
+          "_ZTSZZN3b7025launch_argmax_val_batchedERN4sycl3_V15queueEPKfiiiPiPfS7_S6_PKiENKUlRNS1_7handlerEE1_clESB_EUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "90cace4b393fd062985dfe3c84c7c52cd3e3d93e42afbc00702aa783284dfa42",
+        "returncode": 0
+      },
+      {
+        "offset": 6914672,
+        "names": [
+          "_ZTSZZN3b7025launch_argmax_val_batchedERN4sycl3_V15queueEPKfiiiPiPfS7_S6_PKiENKUlRNS1_7handlerEE0_clESB_EUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "69225d5a0517a12ad3380b3dd05007b4f86c3dc30c3d09e678a81f34075703bf",
+        "returncode": 0
+      },
+      {
+        "offset": 6950816,
+        "names": [
+          "_ZTSZZN3b7022launch_gqa_attn_kernelILb0ELi16ELb0EEEvRN4sycl3_V15queueEPKfPKNS2_6detail9half_impl4halfESB_PKaSB_SD_SB_PfiiPKiSG_iiiifiENKUlRNS2_7handlerEE_clESI_EUlNS2_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "549f4c3c2833c66705b1e100e485a458b86c029eeb594e95866419597db4c38c",
+        "returncode": 0
+      },
+      {
+        "offset": 6980656,
+        "names": [
+          "_ZTSZZN3b7020launch_ple_gate_normERN4sycl3_V15queueEPKfS5_S5_S5_S5_S5_PfS6_iiifENKUlRNS1_7handlerEE_clES8_EUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "0dace9368d1b1d37a06bf878cf7ca9f6305db09463d4a86392aabc38ef516ef5",
+        "returncode": 0
+      },
+      {
+        "offset": 6989680,
+        "names": [
+          "_ZTSZZN3b7016launch_moe_routeERN4sycl3_V15queueEPKfiiibbS5_PiPfENKUlRNS1_7handlerEE_clES9_EUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "47fed4d7be7d0892854de74b7280d9e8de91d6744d0c4cc95533c38927c2672c",
+        "returncode": 0
+      },
+      {
+        "offset": 7007200,
+        "names": [
+          "_ZTSZN3b7039launch_conv1d_silu_l2norm_split_stridedILi128EEEvRN4sycl3_V15queueEPKfiS6_PfS7_S7_S7_iiifS7_yiiEUlNS2_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "0b8c763a964f0e981872e1d50008bd4729f822c1260f1536d4ccbf32e5212b32",
+        "returncode": 0
+      },
+      {
+        "offset": 7101200,
+        "names": [
+          "_ZTSZN3b7036launch_gated_rmsnorm_sigmoid_stridedERN4sycl3_V15queueEPKfS5_iiS5_PfiiifEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "826816af24696972737dd02aa8e9c3ed84f37b4e363bf6477c218be899ca86cb",
+        "returncode": 0
+      },
+      {
+        "offset": 7120992,
+        "names": [
+          "_ZTSZN3b7034launch_ple_dilated_conv1d_add_implILb0EEEvRN4sycl3_V15queueEPKfS6_S6_PfS7_iiS7_iiNS_10DdTreePlanEEUlNS2_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "2235d5c229d986a24f51972bc46dc955b4e7a96bcbce31231f6fe6867bda27e8",
+        "returncode": 0
+      },
+      {
+        "offset": 7236832,
+        "names": [
+          "_ZTSZN3b7026launch_hc_silu_scale_splitERN4sycl3_V15queueEPKfPfS6_iiiEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "b2c3c41daa8ca5789c610ccb639570252f20f262ae859ec9bc5203ac08e1c270",
+        "returncode": 0
+      },
+      {
+        "offset": 7238368,
+        "names": [
+          "_ZTSZN3b7026launch_hc_silu_scale_splitERN4sycl3_V15queueEPKfPfS6_iiiEUlNS1_7nd_itemILi1EEEE0_"
+        ],
+        "matrix": [],
+        "sha256": "241b9810d7b9d77a1535ccab5cf023125969522b69e8ef7b8bf73fe6bc3af643",
+        "returncode": 0
+      },
+      {
+        "offset": 7246352,
+        "names": [
+          "_ZTSZN3b7026launch_gdn_step_qwen4_implILi128EEEvRN4sycl3_V15queueEPKfS6_S6_S6_S6_PfS7_iiiiS7_yiiS7_ijEUlNS2_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "e79b4bff0079345c567d2a71450f3529e21e46ddb61d9709f7aadc332a5b4068",
+        "returncode": 0
+      },
+      {
+        "offset": 7278496,
+        "names": [
+          "_ZTSZN3b7024launch_hc_pre_gated_meanERN4sycl3_V15queueEPKfS5_PfiiiPNS1_6detail9half_impl4halfEEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "9a272451395e79ff0f4eaf805eb0ce7a9edd8e001edbededacd243c500a476b9",
+        "returncode": 0
+      },
+      {
+        "offset": 7282192,
+        "names": [
+          "_ZTSZN3b7024launch_hc_pre_gated_meanERN4sycl3_V15queueEPKfS5_PfiiiPNS1_6detail9half_impl4halfEEUlNS1_7nd_itemILi1EEEE0_"
+        ],
+        "matrix": [],
+        "sha256": "ca64e87af2ac8865c16def4db42f50eb7fee8e9dae2fd0f622d74e5f441633fb",
+        "returncode": 0
+      },
+      {
+        "offset": 7284256,
+        "names": [
+          "_ZTSZN3b7024launch_gdn_beta_g_mergedERN4sycl3_V15queueEPKfS5_S5_PfS6_iiEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "d05fde3881c36d58cb0f3e94d5c34c37130d55f79c2376663fb9a921c8296434",
+        "returncode": 0
+      },
+      {
+        "offset": 7288832,
+        "names": [
+          "_ZTSZN3b7023launch_mul_sigmoid_gateERN4sycl3_V15queueEPfPKfyEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "882c1959fb702870d1f8df602b05410fd934e5b8ccda8f1eeedd4b5788d3b23f",
+        "returncode": 0
+      },
+      {
+        "offset": 7299344,
+        "names": [
+          "_ZTSZN3b7022launch_hc_post_combineERN4sycl3_V15queueEPfPKfS6_iiiEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "303cbd09012441371fe090851d08f86c31acec0f738083b2461c6ce9c1fcd8c5",
+        "returncode": 0
+      },
+      {
+        "offset": 7301952,
+        "names": [
+          "_ZTSZN3b7019launch_split_q_gateERN4sycl3_V15queueEPKfPfS6_iiiEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "617bfc2cf70c5fe15a401fabd41261a118f8f604263472f42203f60693339bbf",
+        "returncode": 0
+      },
+      {
+        "offset": 7303264,
+        "names": [
+          "_ZTSZN3b7019launch_kv_write_f16ERN4sycl3_V15queueEPKfS5_PNS1_6detail9half_impl4halfES9_iiiiEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "1121bf8cf7952bcba4333e8783ed9992c1b60e910ec0911c6c05e628cd444f91",
+        "returncode": 0
+      },
+      {
+        "offset": 7304672,
+        "names": [
+          "_ZTSZN3b7019launch_head_rmsnormERN4sycl3_V15queueEPfPKfiiifEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "36450c89aea37af1aaccc846b8f786e79f6013854ace38b0a735b37b98701781",
+        "returncode": 0
+      },
+      {
+        "offset": 7321072,
+        "names": [
+          "_ZTSZN3b7017launch_gemv_m1_r4ILj8EEEvRN4sycl3_V15queueEPKhPKfPfiiS8_bEUlNS2_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "abd0651d92a7c9fc32a3abb971be4c15795db07e73d6fcb69a26defcf14b91b4",
+        "returncode": 0
+      },
+      {
+        "offset": 7325712,
+        "names": [
+          "_ZTSZN3b7017launch_gemm_typedILj8ELi8ELb1EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "41c2e5cc50bc8db41670220c6a0e63b3d1cec3e74e58bac6646d5d74f1d9edf2",
+        "returncode": 0
+      },
+      {
+        "offset": 7330176,
+        "names": [
+          "_ZTSZN3b7017launch_gemm_typedILj8ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "1fd113896dd0c9f41c164d0fda1d76bc4b75a95c873d5684dbf19eb8fd6e6e61",
+        "returncode": 0
+      },
+      {
+        "offset": 7344144,
+        "names": [
+          "_ZTSZN3b7017launch_gemm_typedILj30ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "f9b0e7e4942a478c1de67e71de79cc9f3d9a97dacc255cc8b53293a71b1a17e1",
+        "returncode": 0
+      },
+      {
+        "offset": 7366608,
+        "names": [
+          "_ZTSZN3b7017launch_gemm_typedILj14ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "97ab35d98c9d54201f736deca6a70b60d89500f79a9ba502e07d9fb9eb4a5b9d",
+        "returncode": 0
+      },
+      {
+        "offset": 7373008,
+        "names": [
+          "_ZTSZN3b7017launch_gemm_typedILj13ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "0a5083e391544aa3e3f7dadab7b08bda9c8c4116a510e0e7392b5aef61d393a1",
+        "returncode": 0
+      },
+      {
+        "offset": 7393536,
+        "names": [
+          "_ZTSZN3b7017launch_gemm_typedILj0ELi8ELb0EQaaneT_LNS_8GGMLTypeE10EneT_LS1_11EEEvRN4sycl3_V15queueEPKhPKfPfiiiS9_bEUlNS3_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "f9f80facba51b7ec886da9dd3c71537d78a000473012a726d7847749ea264d8a",
+        "returncode": 0
+      },
+      {
+        "offset": 7402768,
+        "names": [
+          "_ZTSZN3b7016launch_moe_routeERN4sycl3_V15queueEPKfiiibbS5_PiPfEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "7adbcaac7d5594ef822020d09306ce9a6226993a83826a9cef4b7062103726a7",
+        "returncode": 0
+      },
+      {
+        "offset": 7414240,
+        "names": [
+          "_ZTSZN3b7014launch_hc_initERN4sycl3_V15queueEPKfPfiiiEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "385ce25cb7b4a09507a3940119d7d50abd6d5fffc756d1449465ee5244235378",
+        "returncode": 0
+      },
+      {
+        "offset": 7415328,
+        "names": [
+          "_ZTSZN3b7013launch_swigluERN4sycl3_V15queueEPKfS5_PfiibEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "fad2bc44eb5ce80137fbf962ae03ece4232180a7b68f5eeb8befa0071c704e89",
+        "returncode": 0
+      },
+      {
+        "offset": 7418272,
+        "names": [
+          "_ZTSZN3b7011launch_ropeERN4sycl3_V15queueEPfiiiiifbPKfjEUlNS1_7nd_itemILi1EEEE_"
+        ],
+        "matrix": [],
+        "sha256": "f6460feff51a5267865292820bf3ade97c3ca75df10b239f7df06034a07173f8",
+        "returncode": 0
+      },
+      {
+        "offset": 9787584,
+        "names": [
+          "_ZTSN3b7034Conv1dSiluL2NormSplitPrefillKernelILi128EEE"
+        ],
+        "matrix": [],
+        "sha256": "0472054df910e81628ce5f527f2fc2f6617560fd35186aa738d8a243f8f6ed94",
+        "returncode": 0
+      },
+      {
+        "offset": 10447856,
+        "names": [
+          "_ZTSN3b7030HcPostCombineAndNorm2048KernelE"
+        ],
+        "matrix": [],
+        "sha256": "76ea72aea8a0fbecf317ac269568702531110665ed615b263fea0fc3c0e9d130",
+        "returncode": 0
+      },
+      {
+        "offset": 13611552,
+        "names": [
+          "_ZTSN3b7027QsaNormRopeKvWriteF16KernelE"
+        ],
+        "matrix": [],
+        "sha256": "9317357be66a5b64bb420a368cf4c116cf240b04c7167e6367db8d003de1257f",
+        "returncode": 0
+      },
+      {
+        "offset": 14374064,
+        "names": [
+          "_ZTSN3b7026QsaSplitNormRopeQ256KernelE"
+        ],
+        "matrix": [],
+        "sha256": "08a3366ea5b657fe67586163ad125a33b722e95c45997db73ad5f66c5238a479",
+        "returncode": 0
+      },
+      {
+        "offset": 16535760,
+        "names": [
+          "_ZTSN3b7025MoeDownReduceScalarKernelILj14EEE"
+        ],
+        "matrix": [],
+        "sha256": "c8069511c02856950cf35044d741391fe9df252566758defc4556ec98b902e2c",
+        "returncode": 0
+      },
+      {
+        "offset": 16545072,
+        "names": [
+          "_ZTSN3b7025MoeDownReduceScalarKernelILj13EEE"
+        ],
+        "matrix": [],
+        "sha256": "b05328760e5c2a4910e0d92fc751bd56cf338b88af9108b0fd58fa5f61f73bb9",
+        "returncode": 0
+      },
+      {
+        "offset": 16794640,
+        "names": [
+          "_ZTSN3b7025GdnStepNormSigQwen4KernelILi128ELb1EEE"
+        ],
+        "matrix": [],
+        "sha256": "a324ca645549d1c1d2c5550932859d01ac91da3f374040f544becb6e0dfb4bb0",
+        "returncode": 0
+      },
+      {
+        "offset": 16808528,
+        "names": [
+          "_ZTSN3b7025GdnStepNormSigQwen4KernelILi128ELb0EEE"
+        ],
+        "matrix": [],
+        "sha256": "ebcbdcf7f65748cdd0eb73c2f682778135bcaf55bd3db88e8ebd7b431b51225f",
+        "returncode": 0
+      },
+      {
+        "offset": 17023152,
+        "names": [
+          "_ZTSN3b7024MoeGateUpActScalarKernelILj13ELb0EEE"
+        ],
+        "matrix": [],
+        "sha256": "bd051b2098d697c78e584463b8f9203ade337404e78d7e76ea3bc8ea26452411",
+        "returncode": 0
+      },
+      {
+        "offset": 17064432,
+        "names": [
+          "_ZTSN3b7024MoeGateUpActScalarKernelILj12ELb0EEE"
+        ],
+        "matrix": [],
+        "sha256": "b51299d84cce4bf63fe5ae39455142751228563e712a89300ae1829feaff9c21",
+        "returncode": 0
+      },
+      {
+        "offset": 17644016,
+        "names": [
+          "_ZTSN3b7024GdnPrefill128EsimdKernelE"
+        ],
+        "matrix": [],
+        "sha256": "11e15eb2400edca435b3fd49d14510c5baad150b15d24a5705b0d7f61a211186",
+        "returncode": 0
+      },
+      {
+        "offset": 22001024,
+        "names": [
+          "_ZTSN3b7022GdnPrefillSlm128KernelE"
+        ],
+        "matrix": [],
+        "sha256": "eb7577d2dadded204ace644163b5dfa5043d4fa2d0c5d60e9276f31c6a2af1cc",
+        "returncode": 0
+      },
+      {
+        "offset": 24529040,
+        "names": [
+          "_ZTSN3b7019QsaPrepQkvF16KernelE"
+        ],
+        "matrix": [],
+        "sha256": "7e2658da826707c11c589b95b0dd90163e5afa6ff55a410ffa997085ed39ae4d",
+        "returncode": 0
+      },
+      {
+        "offset": 28963168,
+        "names": [
+          "_ZTSN3b7017EmbedLookupKernelE"
+        ],
+        "matrix": [],
+        "sha256": "a63a9021b1bffa0f6394462ec1ac778ca477ef48d67cd7601291b4ff0bd106a8",
+        "returncode": 0
+      }
+    ],
+    "failures": []
+  }
+}

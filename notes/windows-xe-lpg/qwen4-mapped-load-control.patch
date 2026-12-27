@@ -1,0 +1,267 @@
+--- a/qwen4_xe1_probe.hpp
++++ b/qwen4_xe1_probe.hpp
+@@ -2135,39 +2135,6 @@
+     ProfAccum prof_wide_mtp{"wide_mtp", prof_on};
+     ProfAccum* active_prof = nullptr;
+
+-
+-    // Windows has no per-view release_pages. Read directly into the reusable
+-    // staging allocation to avoid faulting a second 24 GB of mapped weights.
+-    size_t probeStreamBytes = 0;
+-    DevWeight probeUpload(DeviceContext& d, const TensorInfo& ti,
+-                          std::vector<uint8_t>& stage, const MappedFile* mf) {
+-        if (!mf || !mf->data || mf != ti.file_ptr || !ti.host_ptr || stage.empty())
+-            throw std::runtime_error("Missing GGUF source or stage for " + ti.name);
+-        const auto ptr = reinterpret_cast<uintptr_t>(ti.host_ptr);
+-        const auto base = reinterpret_cast<uintptr_t>(mf->data);
+-        if (ptr < base || ptr - base > mf->size || ti.nbytes > mf->size - (ptr - base))
+-            throw std::runtime_error("GGUF read outside mapped file for " + ti.name);
+-        DevWeight w;
+-        w.type = ti.type;
+-        w.K = static_cast<int>(ti.ne[0]);
+-        w.N = static_cast<int>(ti.ne[1]);
+-        w.n_experts = (ti.n_dims >= 3 && ti.ne[2] > 1) ? static_cast<int>(ti.ne[2]) : 1;
+-        w.row_bytes = ggml_row_bytes(ti.type, ti.ne[0]);
+-        w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
+-        w.nbytes = ti.nbytes;
+-        w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
+-        const size_t cap = std::min(stage.size(), size_t{16} << 20);
+-        for (size_t off = 0; off < w.nbytes;) {
+-            const size_t n = std::min(cap, w.nbytes - off);
+-            mf->read_at(stage.data(), n, (ptr - base) + off);
+-            d.q.memcpy(w.ptr + off, stage.data(), n);
+-            d.q.wait_and_throw();  // No outstanding reader when reusing or freeing the buffer.
+-            off += n;
+-        }
+-        probeStreamBytes += w.nbytes;
+-        return w;
+-    }
+-
+     const MappedFile* release_if_last(const TensorInfo& ti, int r) const {
+         return r == tp - 1 ? ti.file_ptr : nullptr;
+     }
+@@ -2191,22 +2158,22 @@
+         const TensorInfo& n_ti = gguf.require(norm_n);
+         const TensorInfo& u_ti = gguf.require(u_n);
+         w.norm = upload_norm(r, n_ti, hf_layout);
+-        w.up   = probeUpload(devs[r], u_ti, stage, release_if_last(u_ti, r));
++        w.up   = devs[r].upload_weight(u_ti, stage, release_if_last(u_ti, r));
+         if (need_inject) {
+             if (const TensorInfo* di_ti = gguf.find(di_n)) {
+                 w.fused_down_inject = true;
+-                w.down_inject = probeUpload(devs[r], *di_ti, stage, release_if_last(*di_ti, r));
++                w.down_inject = devs[r].upload_weight(*di_ti, stage, release_if_last(*di_ti, r));
+             } else {
+                 const TensorInfo& d_ti = gguf.require(d_n);
+                 const TensorInfo& i_ti = gguf.require(inj_n);
+                 w.fused_down_inject = false;
+-                w.down   = probeUpload(devs[r], d_ti, stage, release_if_last(d_ti, r));
+-                w.inject = probeUpload(devs[r], i_ti, stage, release_if_last(i_ti, r));
++                w.down   = devs[r].upload_weight(d_ti, stage, release_if_last(d_ti, r));
++                w.inject = devs[r].upload_weight(i_ti, stage, release_if_last(i_ti, r));
+             }
+         } else {
+             const TensorInfo& d_ti = gguf.require(d_n);
+             w.fused_down_inject = false;
+-            w.down = probeUpload(devs[r], d_ti, stage, release_if_last(d_ti, r));
++            w.down = devs[r].upload_weight(d_ti, stage, release_if_last(d_ti, r));
+         }
+         return w;
+     }
+@@ -2569,7 +2536,7 @@
+             mtp_shortlist_in_vocab = qdf2::build_shortlist_membership(shortlist_ids.data(), shortlist_ids.size(), cfg.vocab_size);
+
+         for (int r = 0; r < tp; ++r) {
+-            ranks[r].tok_embd = probeUpload(devs[r], emb_ti, stage, release_if_last(emb_ti, r));
++            ranks[r].tok_embd = devs[r].upload_weight(emb_ti, stage, release_if_last(emb_ti, r));
+             if (use_mtp_shortlist) {
+                 ranks[r].mtp_v_start = (mtp_shortlist_size * r) / tp;
+                 int mv_end           = (mtp_shortlist_size * (r + 1)) / tp;
+@@ -2587,7 +2554,7 @@
+             int v_end         = (cfg.vocab_size * (r + 1)) / tp;
+             ranks[r].v_count  = v_end - ranks[r].v_start;
+             ranks[r].lm_head  = (tp == 1)
+-                ? probeUpload(devs[r], lm_ti, stage, release_if_last(lm_ti, r))
++                ? devs[r].upload_weight(lm_ti, stage, release_if_last(lm_ti, r))
+                 : devs[r].upload_weight_row_slice(lm_ti, ranks[r].v_start, ranks[r].v_count, stage, release_if_last(lm_ti, r));
+             ranks[r].hc_head  = load_hc_weights(gguf, stage, false, r, "output_hc_norm.weight", "", "output_hc_down.weight", "", "output_hc_up.weight", false);
+             ranks[r].layers.resize(total_layers_to_load);
+@@ -2675,7 +2642,6 @@
+ #endif
+
+         probeLoaded=devs.at(0).total_vram_bytes; probeMemory("trunk");
+-        std::fprintf(stderr, "STREAM_BYTES %zu CHUNK_BYTES %zu\n", probeStreamBytes, stage.size());
+         finish_init_runtime_buffers(total_layers_to_load);
+         attach_dflash();
+         ple_vram_init();
+@@ -2874,8 +2840,8 @@
+                 const TensorInfo& cv_ti = gguf.require(pre + "ple_conv1d.weight");
+                 for (int r = 0; r < tp; ++r) {
+                     auto& lw = ranks[r].layers[l];
+-                    lw.ple_key        = probeUpload(devs[r], pk_ti, stage, release_if_last(pk_ti, r));
+-                    lw.ple_value      = probeUpload(devs[r], pv_ti, stage, release_if_last(pv_ti, r));
++                    lw.ple_key        = devs[r].upload_weight(pk_ti, stage, release_if_last(pk_ti, r));
++                    lw.ple_value      = devs[r].upload_weight(pv_ti, stage, release_if_last(pv_ti, r));
+                     lw.ple_norm_key   = devs[r].upload_f32(nk_ti);
+                     lw.ple_norm_query = devs[r].upload_f32(nq_ti);
+                     lw.ple_norm_conv  = devs[r].upload_f32(nc_ti);
+@@ -2915,10 +2881,10 @@
+                     int kv_row0 = kv_head_start * cfg.head_dim;
+
+                     if (unsharded) {
+-                        lw.wq = probeUpload(devs[r], wq_ti, stage, release_if_last(wq_ti, r));
+-                        lw.wk = probeUpload(devs[r], wk_ti, stage, release_if_last(wk_ti, r));
+-                        lw.wv = probeUpload(devs[r], wv_ti, stage, release_if_last(wv_ti, r));
+-                        lw.wo = probeUpload(devs[r], wo_ti, stage, release_if_last(wo_ti, r));
++                        lw.wq = devs[r].upload_weight(wq_ti, stage, release_if_last(wq_ti, r));
++                        lw.wk = devs[r].upload_weight(wk_ti, stage, release_if_last(wk_ti, r));
++                        lw.wv = devs[r].upload_weight(wv_ti, stage, release_if_last(wv_ti, r));
++                        lw.wo = devs[r].upload_weight(wo_ti, stage, release_if_last(wo_ti, r));
+                     } else {
+                         lw.wq = devs[r].upload_weight_row_slice(wq_ti, r * 2 * q_dim_loc, 2 * q_dim_loc, stage, release_if_last(wq_ti, r));
+                         lw.wk = devs[r].upload_weight_row_slice(wk_ti, kv_row0, kv_dim_loc, stage, release_if_last(wk_ti, r));
+@@ -2937,8 +2903,8 @@
+                             lw.idx_k_proj = devs[r].upload_weight_row_slice(*iqk_ti, idx_n_head * idx_dim, idx_dim,
+                                                                           stage, release_if_last(*iqk_ti, r));
+                         } else {
+-                            lw.idx_q_proj = probeUpload(devs[r], *iqp_ti, stage, release_if_last(*iqp_ti, r));
+-                            lw.idx_k_proj = probeUpload(devs[r], *ikp_ti, stage, release_if_last(*ikp_ti, r));
++                            lw.idx_q_proj = devs[r].upload_weight(*iqp_ti, stage, release_if_last(*iqp_ti, r));
++                            lw.idx_k_proj = devs[r].upload_weight(*ikp_ti, stage, release_if_last(*ikp_ti, r));
+                         }
+                         lw.idx_q_norm = upload_norm(r, *iqn_ti, hf_layout);
+                         lw.idx_k_norm = upload_norm(r, *ikn_ti, hf_layout);
+@@ -2968,7 +2934,7 @@
+                     if (wqkvz_ti) {
+                         lw.fused_qkv_z = true;
+                         if (tp == 1) {
+-                            lw.wqkv_z = probeUpload(devs[r], *wqkvz_ti, stage, release_if_last(*wqkvz_ti, r));
++                            lw.wqkv_z = devs[r].upload_weight(*wqkvz_ti, stage, release_if_last(*wqkvz_ti, r));
+                         } else {
+                             size_t rb = ggml_row_bytes(wqkvz_ti->type, wqkvz_ti->ne[0]);
+                             DevWeight w;
+@@ -3009,8 +2975,8 @@
+                     } else {
+                         lw.fused_qkv_z = false;
+                         if (tp == 1) {
+-                            lw.wqkv    = probeUpload(devs[r], *wqkv_ti, stage, release_if_last(*wqkv_ti, r));
+-                            lw.wgate_z = probeUpload(devs[r], *wga_ti,  stage, release_if_last(*wga_ti, r));
++                            lw.wqkv    = devs[r].upload_weight(*wqkv_ti, stage, release_if_last(*wqkv_ti, r));
++                            lw.wgate_z = devs[r].upload_weight(*wga_ti,  stage, release_if_last(*wga_ti, r));
+                         } else {
+                             size_t rb = ggml_row_bytes(wqkv_ti->type, wqkv_ti->ne[0]);
+                             DevWeight w;
+@@ -3065,7 +3031,7 @@
+                     if (wba_ti) {
+                         lw.fused_ba = true;
+                         if (tp == 1) {
+-                            lw.w_ba = probeUpload(devs[r], *wba_ti, stage, release_if_last(*wba_ti, r));
++                            lw.w_ba = devs[r].upload_weight(*wba_ti, stage, release_if_last(*wba_ti, r));
+                         } else {
+                             size_t rb = ggml_row_bytes(wba_ti->type, wba_ti->ne[0]);
+                             DevWeight w;
+@@ -3097,8 +3063,8 @@
+                     } else {
+                         lw.fused_ba = false;
+                         if (tp == 1) {
+-                            lw.w_beta  = probeUpload(devs[r], *wb_ti, stage, release_if_last(*wb_ti, r));
+-                            lw.w_alpha = probeUpload(devs[r], *wa_ti, stage, release_if_last(*wa_ti, r));
++                            lw.w_beta  = devs[r].upload_weight(*wb_ti, stage, release_if_last(*wb_ti, r));
++                            lw.w_alpha = devs[r].upload_weight(*wa_ti, stage, release_if_last(*wa_ti, r));
+                         } else if (gdn_shard_qk) {
+                             auto upload_ba_grouped = [&](const TensorInfo& ti) -> DevWeight {
+                                 size_t rb = ggml_row_bytes(ti.type, ti.ne[0]);
+@@ -3128,7 +3094,7 @@
+                     }
+
+                     if (tp == 1) {
+-                        lw.ssm_out     = probeUpload(devs[r], wout_ti, stage, release_if_last(wout_ti, r));
++                        lw.ssm_out     = devs[r].upload_weight(wout_ti, stage, release_if_last(wout_ti, r));
+                         lw.ssm_conv1d  = devs[r].upload_f32(conv_ti);
+                         lw.ssm_a       = devs[r].upload_f32(sa_ti);
+                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti);
+@@ -3259,7 +3225,7 @@
+                     bool rtr_bf16 = false;
+                     lw.w_router = router_bf16_enabled
+                         ? devs[r].upload_weight_bf16_if_exact(*router_ti, stage, release_if_last(*router_ti, r), &rtr_bf16)
+-                        : probeUpload(devs[r], *router_ti, stage, release_if_last(*router_ti, r));
++                        : devs[r].upload_weight(*router_ti, stage, release_if_last(*router_ti, r));
+                     if (r == 0 && rtr_bf16) ++router_bf16_certified_layers;
+                     const int ep_idx = r / layer_ff_ways;
+                     const int ff_idx = r % layer_ff_ways;
+@@ -3272,7 +3238,7 @@
+                     if (gu_ti) {
+                         lw.fused_moe_gu = true;
+                         if (unsharded) {
+-                            lw.w_gate_exps = probeUpload(devs[r], *gu_ti, stage, release_if_last(*gu_ti, r));
++                            lw.w_gate_exps = devs[r].upload_weight(*gu_ti, stage, release_if_last(*gu_ti, r));
+                         } else if (layer_ff_ways == 1) {
+                             lw.w_gate_exps = devs[r].upload_weight_expert_slice(*gu_ti, exp0, layer_exp_local, stage, release_if_last(*gu_ti, r));
+                         } else {
+@@ -3282,8 +3248,8 @@
+                     } else {
+                         lw.fused_moe_gu = false;
+                         if (unsharded) {
+-                            lw.w_gate_exps = probeUpload(devs[r], *ge_ti, stage, release_if_last(*ge_ti, r));
+-                            lw.w_up_exps   = probeUpload(devs[r], *ue_ti, stage, release_if_last(*ue_ti, r));
++                            lw.w_gate_exps = devs[r].upload_weight(*ge_ti, stage, release_if_last(*ge_ti, r));
++                            lw.w_up_exps   = devs[r].upload_weight(*ue_ti, stage, release_if_last(*ue_ti, r));
+                         } else if (layer_ff_ways == 1) {
+                             lw.w_gate_exps = devs[r].upload_weight_expert_slice(*ge_ti, exp0, layer_exp_local, stage, release_if_last(*ge_ti, r));
+                             lw.w_up_exps   = devs[r].upload_weight_expert_slice(*ue_ti, exp0, layer_exp_local, stage, release_if_last(*ue_ti, r));
+@@ -3293,7 +3259,7 @@
+                         }
+                     }
+                     if (unsharded) {
+-                        lw.w_down_exps = probeUpload(devs[r], de_ti, stage, release_if_last(de_ti, r));
++                        lw.w_down_exps = devs[r].upload_weight(de_ti, stage, release_if_last(de_ti, r));
+                     } else if (layer_ff_ways == 1) {
+                         lw.w_down_exps = devs[r].upload_weight_expert_slice(de_ti, exp0, layer_exp_local, stage, release_if_last(de_ti, r));
+                     } else {
+@@ -3339,13 +3305,13 @@
+                                 lw.w_gate_shexp = devs[r].upload_weight_row_slice(*gs_ti, s_idx * sff_loc, sff_loc, stage, mf_gs);
+                                 lw.w_up_shexp   = devs[r].upload_weight_row_slice(*us_ti, s_idx * sff_loc, sff_loc, stage, mf_us);
+                             } else {
+-                                lw.w_gate_shexp = probeUpload(devs[r], *gs_ti, stage, mf_gs);
+-                                lw.w_up_shexp   = probeUpload(devs[r], *us_ti, stage, mf_us);
++                                lw.w_gate_shexp = devs[r].upload_weight(*gs_ti, stage, mf_gs);
++                                lw.w_up_shexp   = devs[r].upload_weight(*us_ti, stage, mf_us);
+                             }
+                             if (shexp_ways > 1) {
+                                 lw.w_down_shexp = devs[r].upload_weight_col_slice(*ds_ti, s_idx * sff_loc, sff_loc, stage, mf_ds);
+                             } else {
+-                                lw.w_down_shexp = probeUpload(devs[r], *ds_ti, stage, mf_ds);
++                                lw.w_down_shexp = devs[r].upload_weight(*ds_ti, stage, mf_ds);
+                             }
+                             if (gis_ti) {
+                                 uint64_t ne = 1;
+@@ -3366,9 +3332,9 @@
+                     auto& lw = ranks[r].layers[l];
+                     const bool unsharded = (tp == 1) || local_mtp_layer;
+                     if (unsharded) {
+-                        lw.wgate = probeUpload(devs[r], wg_ti, stage, release_if_last(wg_ti, r));
+-                        lw.wup   = probeUpload(devs[r], wu_ti, stage, release_if_last(wu_ti, r));
+-                        lw.wdown = probeUpload(devs[r], wd_ti, stage, release_if_last(wd_ti, r));
++                        lw.wgate = devs[r].upload_weight(wg_ti, stage, release_if_last(wg_ti, r));
++                        lw.wup   = devs[r].upload_weight(wu_ti, stage, release_if_last(wu_ti, r));
++                        lw.wdown = devs[r].upload_weight(wd_ti, stage, release_if_last(wd_ti, r));
+                     } else {
+                         lw.wgate = devs[r].upload_weight_row_slice(wg_ti, r * ff_local, ff_local, stage, release_if_last(wg_ti, r));
+                         lw.wup   = devs[r].upload_weight_row_slice(wu_ti, r * ff_local, ff_local, stage, release_if_last(wu_ti, r));
+@@ -3386,13 +3352,13 @@
+                 for (int r = 0; r < r_end; ++r) {
+                     auto& lw = ranks[r].layers[l];
+                     if (eh_ti) {
+-                        lw.mtp_eh_proj = probeUpload(devs[r], *eh_ti, stage, release_if_last(*eh_ti, r));
++                        lw.mtp_eh_proj = devs[r].upload_weight(*eh_ti, stage, release_if_last(*eh_ti, r));
+                     } else {
+                         const auto& emb = gguf.require(pre + "nextn.fc_embedding.weight");
+                         const auto& hid = gguf.require(pre + "nextn.fc_hidden.weight");
+                         lw.mtp_split_eh = true;
+-                        lw.mtp_fc_emb = probeUpload(devs[r], emb, stage, release_if_last(emb, r));
+-                        lw.mtp_fc_hid = probeUpload(devs[r], hid, stage, release_if_last(hid, r));
++                        lw.mtp_fc_emb = devs[r].upload_weight(emb, stage, release_if_last(emb, r));
++                        lw.mtp_fc_hid = devs[r].upload_weight(hid, stage, release_if_last(hid, r));
+                     }
+                     lw.mtp_enorm   = upload_norm(r, en_ti, hf_layout);
+                     lw.mtp_hnorm   = upload_norm(r, hn_ti, hf_layout);

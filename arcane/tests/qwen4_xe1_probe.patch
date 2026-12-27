@@ -1,0 +1,670 @@
+--- a/qwen4_xe1_probe.hpp
++++ b/qwen4_xe1_probe.hpp
+@@ -150,6 +150,10 @@
+ #include "tp_p2p_hc_fused.hpp"
+ #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
+ #include "xe2_gemv.hpp"
++#include "xe_lpg_qwen4_expert.hpp"
++#if !defined(_WIN32) || !defined(B70_XE_LPG) || !defined(B70_QWEN4_XE1_PROBE)
++#error "Temporary Qwen4 graph requires the Windows Xe-LPG probe"
++#endif
+ #include "xe2_ops.hpp"
+ #include "qwen4_wide_qsa.hpp"
+ #include "qwen4_wide_fast.hpp"
+@@ -1853,6 +1857,23 @@
+     int prefill_chunk_cap = MAX_PREFILL_CHUNK;
+     int prefill_mb_cap = MAX_PREFILL_CHUNK;
+     int raw_ring_cap = RAW_RING;
++
++    size_t probeKV = 0, probePLE = 0, probeQSA = 0, probeGDN = 0, probeLoaded = 0;
++    void probeMemory(const char* phase, int layer=-1) const {
++        const auto& d=devs.at(0);
++        MEMORYSTATUSEX m{};
++        m.dwLength=sizeof(m);
++        if(!GlobalMemoryStatusEx(&m)) throw std::runtime_error("GlobalMemoryStatusEx failed");
++        const size_t bytes=d.total_vram_bytes;
++        const size_t loaded=probeLoaded ? probeLoaded : bytes;
++        const size_t weights=loaded-probeKV-probePLE-probeQSA;
++        std::fprintf(stderr,"MEM phase=%s layer=%d total=%zu limit=%zu max_alloc=%zu allocated=%zu weight_payload=%zu kv_f16=%zu ple_state=%zu qsa_state=%zu gdn_state=%zu scratch=%zu host_total=%llu host_avail=%llu commit_avail=%llu\n",
++            phase,layer,d.total_mem(),d.vram_limit(),size_t(d.dev.get_info<sycl::info::device::max_mem_alloc_size>()),
++            bytes,weights,probeKV,probePLE,probeQSA,probeGDN,bytes-loaded-probeGDN,
++            m.ullTotalPhys,m.ullAvailPhys,m.ullAvailPageFile);
++        std::fflush(stderr);
++    }
++
+     bool router_bf16_enabled = true;
+     int router_bf16_certified_layers = 0;
+     int n_trunk = 40;
+@@ -2114,6 +2135,39 @@
+     ProfAccum prof_wide_mtp{"wide_mtp", prof_on};
+     ProfAccum* active_prof = nullptr;
+
++
++    // Windows has no per-view release_pages. Read directly into the reusable
++    // staging allocation to avoid faulting a second 24 GB of mapped weights.
++    size_t probeStreamBytes = 0;
++    DevWeight probeUpload(DeviceContext& d, const TensorInfo& ti,
++                          std::vector<uint8_t>& stage, const MappedFile* mf) {
++        if (!mf || !mf->data || mf != ti.file_ptr || !ti.host_ptr || stage.empty())
++            throw std::runtime_error("Missing GGUF source or stage for " + ti.name);
++        const auto ptr = reinterpret_cast<uintptr_t>(ti.host_ptr);
++        const auto base = reinterpret_cast<uintptr_t>(mf->data);
++        if (ptr < base || ptr - base > mf->size || ti.nbytes > mf->size - (ptr - base))
++            throw std::runtime_error("GGUF read outside mapped file for " + ti.name);
++        DevWeight w;
++        w.type = ti.type;
++        w.K = static_cast<int>(ti.ne[0]);
++        w.N = static_cast<int>(ti.ne[1]);
++        w.n_experts = (ti.n_dims >= 3 && ti.ne[2] > 1) ? static_cast<int>(ti.ne[2]) : 1;
++        w.row_bytes = ggml_row_bytes(ti.type, ti.ne[0]);
++        w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
++        w.nbytes = ti.nbytes;
++        w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
++        const size_t cap = std::min(stage.size(), size_t{16} << 20);
++        for (size_t off = 0; off < w.nbytes;) {
++            const size_t n = std::min(cap, w.nbytes - off);
++            mf->read_at(stage.data(), n, (ptr - base) + off);
++            d.q.memcpy(w.ptr + off, stage.data(), n);
++            d.q.wait_and_throw();  // No outstanding reader when reusing or freeing the buffer.
++            off += n;
++        }
++        probeStreamBytes += w.nbytes;
++        return w;
++    }
++
+     const MappedFile* release_if_last(const TensorInfo& ti, int r) const {
+         return r == tp - 1 ? ti.file_ptr : nullptr;
+     }
+@@ -2137,22 +2191,22 @@
+         const TensorInfo& n_ti = gguf.require(norm_n);
+         const TensorInfo& u_ti = gguf.require(u_n);
+         w.norm = upload_norm(r, n_ti, hf_layout);
+-        w.up   = devs[r].upload_weight(u_ti, stage, release_if_last(u_ti, r));
++        w.up   = probeUpload(devs[r], u_ti, stage, release_if_last(u_ti, r));
+         if (need_inject) {
+             if (const TensorInfo* di_ti = gguf.find(di_n)) {
+                 w.fused_down_inject = true;
+-                w.down_inject = devs[r].upload_weight(*di_ti, stage, release_if_last(*di_ti, r));
++                w.down_inject = probeUpload(devs[r], *di_ti, stage, release_if_last(*di_ti, r));
+             } else {
+                 const TensorInfo& d_ti = gguf.require(d_n);
+                 const TensorInfo& i_ti = gguf.require(inj_n);
+                 w.fused_down_inject = false;
+-                w.down   = devs[r].upload_weight(d_ti, stage, release_if_last(d_ti, r));
+-                w.inject = devs[r].upload_weight(i_ti, stage, release_if_last(i_ti, r));
++                w.down   = probeUpload(devs[r], d_ti, stage, release_if_last(d_ti, r));
++                w.inject = probeUpload(devs[r], i_ti, stage, release_if_last(i_ti, r));
+             }
+         } else {
+             const TensorInfo& d_ti = gguf.require(d_n);
+             w.fused_down_inject = false;
+-            w.down = devs[r].upload_weight(d_ti, stage, release_if_last(d_ti, r));
++            w.down = probeUpload(devs[r], d_ti, stage, release_if_last(d_ti, r));
+         }
+         return w;
+     }
+@@ -2164,7 +2218,11 @@
+           prof_on(b70_prof_enabled()),
+           prof_prefill("prefill", prof_on),
+           prof_decode("decode", prof_on) {
+-        if (tp != 1 && tp != 2 && tp != 4) {
++        if (tp != 1 || use_q8_kv || req_mtp_draft != 0 || num_slots != 1 || !req_dflash_dir.empty() ||
++            req_spec_k > 0 || req_mtp_adaptive.enabled || cfg.arch != "qwen4exp" || cfg.expert_count != 256 ||
++            cfg.n_embd != 2048 || cfg.expert_used_count != 8 || cfg.expert_ff_len != 512 || ctx_limit > 512)
++            throw std::invalid_argument("Xe1 probe: Qwen4-35B-A3B GGUF only, one slot, one GPU, FP16 KV, no draft, ctx <=512");
++        if (tp != 1) {
+             throw std::invalid_argument("Qwen4Graph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
+         }
+         if (!req_dflash_dir.empty() && num_slots < 1)
+@@ -2216,7 +2274,7 @@
+             mtp_drop_tail_min_d = 1;
+         }
+         configure_state_slabs();
+-        router_bf16_enabled = env_flag("B70_ROUTER_BF16", true);
++        router_bf16_enabled = false;
+         const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
+         use_mtp_shortlist = (((mtp_draft > 0 && has_mtp) || spec_max > 0) &&
+                              mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
+@@ -2417,6 +2475,7 @@
+             devs.emplace_back(gpus[c], c, want_discard_ev);
+         }
+         reconfigure_prefill_caps_for_devices();
++        probeMemory("before");
+         if (tp > 1) {
+             // Bind secondary copy queues directly to each card's hardware Blitter Copy Engine (BCS)
+             // via Level Zero immediate-command-list interop while primary devs[r].q stays on pure CCS
+@@ -2510,7 +2569,7 @@
+             mtp_shortlist_in_vocab = qdf2::build_shortlist_membership(shortlist_ids.data(), shortlist_ids.size(), cfg.vocab_size);
+
+         for (int r = 0; r < tp; ++r) {
+-            ranks[r].tok_embd = devs[r].upload_weight(emb_ti, stage, release_if_last(emb_ti, r));
++            ranks[r].tok_embd = probeUpload(devs[r], emb_ti, stage, release_if_last(emb_ti, r));
+             if (use_mtp_shortlist) {
+                 ranks[r].mtp_v_start = (mtp_shortlist_size * r) / tp;
+                 int mv_end           = (mtp_shortlist_size * (r + 1)) / tp;
+@@ -2528,13 +2587,14 @@
+             int v_end         = (cfg.vocab_size * (r + 1)) / tp;
+             ranks[r].v_count  = v_end - ranks[r].v_start;
+             ranks[r].lm_head  = (tp == 1)
+-                ? devs[r].upload_weight(lm_ti, stage, release_if_last(lm_ti, r))
++                ? probeUpload(devs[r], lm_ti, stage, release_if_last(lm_ti, r))
+                 : devs[r].upload_weight_row_slice(lm_ti, ranks[r].v_start, ranks[r].v_count, stage, release_if_last(lm_ti, r));
+             ranks[r].hc_head  = load_hc_weights(gguf, stage, false, r, "output_hc_norm.weight", "", "output_hc_down.weight", "", "output_hc_up.weight", false);
+             ranks[r].layers.resize(total_layers_to_load);
+         }
+
+         init_vmm_kv(total_layers_to_load);
++        probeMemory("head");
+         const bool external_mtp = !gguf.mtp_override.tensors.empty();
+         const int native_end = external_mtp ? std::min(n_trunk, total_layers_to_load) : total_layers_to_load;
+         load_canonical_layers(gguf, stage, 0, native_end, false);
+@@ -2542,6 +2602,9 @@
+             load_canonical_layers(gguf.mtp_override, stage, native_end, total_layers_to_load,
+                                   gguf.mtp_override.hf_layout);
+
++#if defined(B70_QWEN4_XE1_PROBE)
++        // Keep the original raw GGUF layouts throughout.
++#else
+         // Load-time lossless Q8_0 -> GGML_Q8_0_P planar repacking (0 extra permanent VRAM, ~10 ms total!)
+         if (env_flag("B70_Q8_PLANAR", true)) {
+             for (int r = 0; r < tp; ++r) {
+@@ -2609,11 +2672,15 @@
+                 }
+             }
+         }
+-
++#endif
++
++        probeLoaded=devs.at(0).total_vram_bytes; probeMemory("trunk");
++        std::fprintf(stderr, "STREAM_BYTES %zu CHUNK_BYTES %zu\n", probeStreamBytes, stage.size());
+         finish_init_runtime_buffers(total_layers_to_load);
+         attach_dflash();
+         ple_vram_init();
+         init_host_cache();
++        probeMemory("ready");
+     }
+
+     bool is_recurrent_layer(int l) const {
+@@ -2763,6 +2830,7 @@
+         } else if (!lw.k_f16) {
+             lw.k_f16 = devs[r].alloc_dev<sycl::half>(elems);
+             lw.v_f16 = devs[r].alloc_dev<sycl::half>(elems);
++            probeKV += elems * 2 * sizeof(sycl::half);
+         }
+     }
+
+@@ -2806,13 +2874,14 @@
+                 const TensorInfo& cv_ti = gguf.require(pre + "ple_conv1d.weight");
+                 for (int r = 0; r < tp; ++r) {
+                     auto& lw = ranks[r].layers[l];
+-                    lw.ple_key        = devs[r].upload_weight(pk_ti, stage, release_if_last(pk_ti, r));
+-                    lw.ple_value      = devs[r].upload_weight(pv_ti, stage, release_if_last(pv_ti, r));
++                    lw.ple_key        = probeUpload(devs[r], pk_ti, stage, release_if_last(pk_ti, r));
++                    lw.ple_value      = probeUpload(devs[r], pv_ti, stage, release_if_last(pv_ti, r));
+                     lw.ple_norm_key   = devs[r].upload_f32(nk_ti);
+                     lw.ple_norm_query = devs[r].upload_f32(nq_ti);
+                     lw.ple_norm_conv  = devs[r].upload_f32(nc_ti);
+                     lw.ple_conv1d     = devs[r].upload_f32(cv_ti);
+                     lw.ple_conv_state = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * hc_dim * 9);
++                    probePLE += size_t(state_slabs)*hc_dim*9*sizeof(float);
+                 }
+             }
+
+@@ -2846,10 +2915,10 @@
+                     int kv_row0 = kv_head_start * cfg.head_dim;
+
+                     if (unsharded) {
+-                        lw.wq = devs[r].upload_weight(wq_ti, stage, release_if_last(wq_ti, r));
+-                        lw.wk = devs[r].upload_weight(wk_ti, stage, release_if_last(wk_ti, r));
+-                        lw.wv = devs[r].upload_weight(wv_ti, stage, release_if_last(wv_ti, r));
+-                        lw.wo = devs[r].upload_weight(wo_ti, stage, release_if_last(wo_ti, r));
++                        lw.wq = probeUpload(devs[r], wq_ti, stage, release_if_last(wq_ti, r));
++                        lw.wk = probeUpload(devs[r], wk_ti, stage, release_if_last(wk_ti, r));
++                        lw.wv = probeUpload(devs[r], wv_ti, stage, release_if_last(wv_ti, r));
++                        lw.wo = probeUpload(devs[r], wo_ti, stage, release_if_last(wo_ti, r));
+                     } else {
+                         lw.wq = devs[r].upload_weight_row_slice(wq_ti, r * 2 * q_dim_loc, 2 * q_dim_loc, stage, release_if_last(wq_ti, r));
+                         lw.wk = devs[r].upload_weight_row_slice(wk_ti, kv_row0, kv_dim_loc, stage, release_if_last(wk_ti, r));
+@@ -2868,13 +2937,14 @@
+                             lw.idx_k_proj = devs[r].upload_weight_row_slice(*iqk_ti, idx_n_head * idx_dim, idx_dim,
+                                                                           stage, release_if_last(*iqk_ti, r));
+                         } else {
+-                            lw.idx_q_proj = devs[r].upload_weight(*iqp_ti, stage, release_if_last(*iqp_ti, r));
+-                            lw.idx_k_proj = devs[r].upload_weight(*ikp_ti, stage, release_if_last(*ikp_ti, r));
++                            lw.idx_q_proj = probeUpload(devs[r], *iqp_ti, stage, release_if_last(*iqp_ti, r));
++                            lw.idx_k_proj = probeUpload(devs[r], *ikp_ti, stage, release_if_last(*ikp_ti, r));
+                         }
+                         lw.idx_q_norm = upload_norm(r, *iqn_ti, hf_layout);
+                         lw.idx_k_norm = upload_norm(r, *ikn_ti, hf_layout);
+                         lw.idx_k_raw_ring = devs[r].alloc_dev<float>(static_cast<size_t>(raw_ring_cap) * idx_dim);
+                         lw.idx_k_pooled   = devs[r].alloc_dev<sycl::half>(static_cast<size_t>(max_blocks) * idx_dim);
++                        probeQSA += size_t(raw_ring_cap)*idx_dim*sizeof(float) + size_t(max_blocks)*idx_dim*sizeof(sycl::half);
+                     }
+                 }
+             } else {
+@@ -2898,7 +2968,7 @@
+                     if (wqkvz_ti) {
+                         lw.fused_qkv_z = true;
+                         if (tp == 1) {
+-                            lw.wqkv_z = devs[r].upload_weight(*wqkvz_ti, stage, release_if_last(*wqkvz_ti, r));
++                            lw.wqkv_z = probeUpload(devs[r], *wqkvz_ti, stage, release_if_last(*wqkvz_ti, r));
+                         } else {
+                             size_t rb = ggml_row_bytes(wqkvz_ti->type, wqkvz_ti->ne[0]);
+                             DevWeight w;
+@@ -2939,8 +3009,8 @@
+                     } else {
+                         lw.fused_qkv_z = false;
+                         if (tp == 1) {
+-                            lw.wqkv    = devs[r].upload_weight(*wqkv_ti, stage, release_if_last(*wqkv_ti, r));
+-                            lw.wgate_z = devs[r].upload_weight(*wga_ti,  stage, release_if_last(*wga_ti, r));
++                            lw.wqkv    = probeUpload(devs[r], *wqkv_ti, stage, release_if_last(*wqkv_ti, r));
++                            lw.wgate_z = probeUpload(devs[r], *wga_ti,  stage, release_if_last(*wga_ti, r));
+                         } else {
+                             size_t rb = ggml_row_bytes(wqkv_ti->type, wqkv_ti->ne[0]);
+                             DevWeight w;
+@@ -2995,7 +3065,7 @@
+                     if (wba_ti) {
+                         lw.fused_ba = true;
+                         if (tp == 1) {
+-                            lw.w_ba = devs[r].upload_weight(*wba_ti, stage, release_if_last(*wba_ti, r));
++                            lw.w_ba = probeUpload(devs[r], *wba_ti, stage, release_if_last(*wba_ti, r));
+                         } else {
+                             size_t rb = ggml_row_bytes(wba_ti->type, wba_ti->ne[0]);
+                             DevWeight w;
+@@ -3027,8 +3097,8 @@
+                     } else {
+                         lw.fused_ba = false;
+                         if (tp == 1) {
+-                            lw.w_beta  = devs[r].upload_weight(*wb_ti, stage, release_if_last(*wb_ti, r));
+-                            lw.w_alpha = devs[r].upload_weight(*wa_ti, stage, release_if_last(*wa_ti, r));
++                            lw.w_beta  = probeUpload(devs[r], *wb_ti, stage, release_if_last(*wb_ti, r));
++                            lw.w_alpha = probeUpload(devs[r], *wa_ti, stage, release_if_last(*wa_ti, r));
+                         } else if (gdn_shard_qk) {
+                             auto upload_ba_grouped = [&](const TensorInfo& ti) -> DevWeight {
+                                 size_t rb = ggml_row_bytes(ti.type, ti.ne[0]);
+@@ -3058,7 +3128,7 @@
+                     }
+
+                     if (tp == 1) {
+-                        lw.ssm_out     = devs[r].upload_weight(wout_ti, stage, release_if_last(wout_ti, r));
++                        lw.ssm_out     = probeUpload(devs[r], wout_ti, stage, release_if_last(wout_ti, r));
+                         lw.ssm_conv1d  = devs[r].upload_f32(conv_ti);
+                         lw.ssm_a       = devs[r].upload_f32(sa_ti);
+                         lw.ssm_dt_bias = devs[r].upload_f32(dt_ti);
+@@ -3189,7 +3259,7 @@
+                     bool rtr_bf16 = false;
+                     lw.w_router = router_bf16_enabled
+                         ? devs[r].upload_weight_bf16_if_exact(*router_ti, stage, release_if_last(*router_ti, r), &rtr_bf16)
+-                        : devs[r].upload_weight(*router_ti, stage, release_if_last(*router_ti, r));
++                        : probeUpload(devs[r], *router_ti, stage, release_if_last(*router_ti, r));
+                     if (r == 0 && rtr_bf16) ++router_bf16_certified_layers;
+                     const int ep_idx = r / layer_ff_ways;
+                     const int ff_idx = r % layer_ff_ways;
+@@ -3202,7 +3272,7 @@
+                     if (gu_ti) {
+                         lw.fused_moe_gu = true;
+                         if (unsharded) {
+-                            lw.w_gate_exps = devs[r].upload_weight(*gu_ti, stage, release_if_last(*gu_ti, r));
++                            lw.w_gate_exps = probeUpload(devs[r], *gu_ti, stage, release_if_last(*gu_ti, r));
+                         } else if (layer_ff_ways == 1) {
+                             lw.w_gate_exps = devs[r].upload_weight_expert_slice(*gu_ti, exp0, layer_exp_local, stage, release_if_last(*gu_ti, r));
+                         } else {
+@@ -3212,8 +3282,8 @@
+                     } else {
+                         lw.fused_moe_gu = false;
+                         if (unsharded) {
+-                            lw.w_gate_exps = devs[r].upload_weight(*ge_ti, stage, release_if_last(*ge_ti, r));
+-                            lw.w_up_exps   = devs[r].upload_weight(*ue_ti, stage, release_if_last(*ue_ti, r));
++                            lw.w_gate_exps = probeUpload(devs[r], *ge_ti, stage, release_if_last(*ge_ti, r));
++                            lw.w_up_exps   = probeUpload(devs[r], *ue_ti, stage, release_if_last(*ue_ti, r));
+                         } else if (layer_ff_ways == 1) {
+                             lw.w_gate_exps = devs[r].upload_weight_expert_slice(*ge_ti, exp0, layer_exp_local, stage, release_if_last(*ge_ti, r));
+                             lw.w_up_exps   = devs[r].upload_weight_expert_slice(*ue_ti, exp0, layer_exp_local, stage, release_if_last(*ue_ti, r));
+@@ -3223,7 +3293,7 @@
+                         }
+                     }
+                     if (unsharded) {
+-                        lw.w_down_exps = devs[r].upload_weight(de_ti, stage, release_if_last(de_ti, r));
++                        lw.w_down_exps = probeUpload(devs[r], de_ti, stage, release_if_last(de_ti, r));
+                     } else if (layer_ff_ways == 1) {
+                         lw.w_down_exps = devs[r].upload_weight_expert_slice(de_ti, exp0, layer_exp_local, stage, release_if_last(de_ti, r));
+                     } else {
+@@ -3269,13 +3339,13 @@
+                                 lw.w_gate_shexp = devs[r].upload_weight_row_slice(*gs_ti, s_idx * sff_loc, sff_loc, stage, mf_gs);
+                                 lw.w_up_shexp   = devs[r].upload_weight_row_slice(*us_ti, s_idx * sff_loc, sff_loc, stage, mf_us);
+                             } else {
+-                                lw.w_gate_shexp = devs[r].upload_weight(*gs_ti, stage, mf_gs);
+-                                lw.w_up_shexp   = devs[r].upload_weight(*us_ti, stage, mf_us);
++                                lw.w_gate_shexp = probeUpload(devs[r], *gs_ti, stage, mf_gs);
++                                lw.w_up_shexp   = probeUpload(devs[r], *us_ti, stage, mf_us);
+                             }
+                             if (shexp_ways > 1) {
+                                 lw.w_down_shexp = devs[r].upload_weight_col_slice(*ds_ti, s_idx * sff_loc, sff_loc, stage, mf_ds);
+                             } else {
+-                                lw.w_down_shexp = devs[r].upload_weight(*ds_ti, stage, mf_ds);
++                                lw.w_down_shexp = probeUpload(devs[r], *ds_ti, stage, mf_ds);
+                             }
+                             if (gis_ti) {
+                                 uint64_t ne = 1;
+@@ -3296,9 +3366,9 @@
+                     auto& lw = ranks[r].layers[l];
+                     const bool unsharded = (tp == 1) || local_mtp_layer;
+                     if (unsharded) {
+-                        lw.wgate = devs[r].upload_weight(wg_ti, stage, release_if_last(wg_ti, r));
+-                        lw.wup   = devs[r].upload_weight(wu_ti, stage, release_if_last(wu_ti, r));
+-                        lw.wdown = devs[r].upload_weight(wd_ti, stage, release_if_last(wd_ti, r));
++                        lw.wgate = probeUpload(devs[r], wg_ti, stage, release_if_last(wg_ti, r));
++                        lw.wup   = probeUpload(devs[r], wu_ti, stage, release_if_last(wu_ti, r));
++                        lw.wdown = probeUpload(devs[r], wd_ti, stage, release_if_last(wd_ti, r));
+                     } else {
+                         lw.wgate = devs[r].upload_weight_row_slice(wg_ti, r * ff_local, ff_local, stage, release_if_last(wg_ti, r));
+                         lw.wup   = devs[r].upload_weight_row_slice(wu_ti, r * ff_local, ff_local, stage, release_if_last(wu_ti, r));
+@@ -3316,13 +3386,13 @@
+                 for (int r = 0; r < r_end; ++r) {
+                     auto& lw = ranks[r].layers[l];
+                     if (eh_ti) {
+-                        lw.mtp_eh_proj = devs[r].upload_weight(*eh_ti, stage, release_if_last(*eh_ti, r));
++                        lw.mtp_eh_proj = probeUpload(devs[r], *eh_ti, stage, release_if_last(*eh_ti, r));
+                     } else {
+                         const auto& emb = gguf.require(pre + "nextn.fc_embedding.weight");
+                         const auto& hid = gguf.require(pre + "nextn.fc_hidden.weight");
+                         lw.mtp_split_eh = true;
+-                        lw.mtp_fc_emb = devs[r].upload_weight(emb, stage, release_if_last(emb, r));
+-                        lw.mtp_fc_hid = devs[r].upload_weight(hid, stage, release_if_last(hid, r));
++                        lw.mtp_fc_emb = probeUpload(devs[r], emb, stage, release_if_last(emb, r));
++                        lw.mtp_fc_hid = probeUpload(devs[r], hid, stage, release_if_last(hid, r));
+                     }
+                     lw.mtp_enorm   = upload_norm(r, en_ti, hf_layout);
+                     lw.mtp_hnorm   = upload_norm(r, hn_ti, hf_layout);
+@@ -3332,6 +3402,7 @@
+                                                      pre + "nextn.hc_head_up.weight", false);
+                 }
+             }
++            if ((l+1)%4==0 || l==0 || l+1==end_layer) probeMemory("loading", l);
+         }
+     }
+
+@@ -4617,9 +4688,11 @@
+             if (wide_spec_layout() && !devs[r].q.is_in_order())
+                 throw std::logic_error("Qwen4 wide speculation requires an in-order rank queue");
+             if (n_rec_layers > 0) {
++                const size_t probeStateStart=devs[r].total_vram_bytes;
+                 rk.d_conv_state_slab = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * conv_snap_stride);
+                 rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(
+                     gdn_storage.capacity_words(n_rec_layers, ssm_layer_elems, ssm_slabs_alloc));
++                probeGDN=devs[r].total_vram_bytes-probeStateStart; probeMemory("recurrent");
+                 if (wide_dcgdn_on || (wide_slots == 1 && (mtp_draft > 0 || spec_max > 0))) {
+                     rk.d_gdn_replay_buf = devs[r].alloc_dev<float>(static_cast<size_t>(n_rec_layers) * gdn_replay_layer_stride);
+                 }
+@@ -4771,6 +4844,10 @@
+             }
+         }
+         reset();
++        probeMemory("scratch");
++#if defined(B70_QWEN4_XE1_PROBE)
++        // No synthetic prewarm on the single-slot probe.
++#else
+         // Pre-load AOT device modules & pre-allocate XMX/MoE scratch pools across all TP ranks
+         // so the very first prompt does not pay serialized multi-card zeModuleCreate startup latency!
+         if (wide_slots == 1 && max_ctx >= 64 && env_flag("B70_PREWARM", true)) {
+@@ -4824,6 +4901,7 @@
+                 throw;
+             }
+         }
++#endif
+     }
+
+ public:
+@@ -5648,7 +5726,7 @@
+
+ public:
+     bool set_quality_mode(int mode, int topk_cfg, float delta_cfg) override {
+-        if (mode < 0 || mode > 2) return false;
++        if (mode != static_cast<int>(QualityMode::Lossless)) return false;
+         // Lossless needs FP16 KV (and, Wave-8G, no explicit BF16 decode wire); a mode change needs an empty
+         // sequence (no KV / GDN state yet, single or wide).
+         if (mode == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
+@@ -6349,9 +6427,7 @@
+             const int req_mb_cap = env_int("B70_TP_PIPE_MB_CAP", MAX_PREFILL_CHUNK_MB_TP);
+             prefill_mb_cap = std::max(MAX_PREFILL_CHUNK, std::min(req_mb_cap, std::min(MAX_PREFILL_CHUNK_MB_TP_CAP, prefill_chunk_cap)));
+         } else if (tp == 1 && wide_slots == 1) {
+-            const int def_1x = (max_ctx <= 16384) ? MAX_PREFILL_CHUNK_1X : 1024;
+-            const int req_1x = env_int("B70_PREFILL_CHUNK", def_1x);
+-            const int clamped = std::max(MAX_PREFILL_CHUNK, std::min(req_1x, MAX_PREFILL_CHUNK_1X));
++            constexpr int clamped=MAX_PREFILL_CHUNK;
+             prefill_chunk_cap = std::max(MAX_PREFILL_CHUNK, std::min(clamped, std::max(MAX_PREFILL_CHUNK, max_ctx)));
+             prefill_mb_cap = prefill_chunk_cap;
+         } else if (tp == 1 && wide_slots > 1) {
+@@ -6788,6 +6864,10 @@
+     static void launch_gemm(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
+                             int n, int k, int rows, const float* bias = nullptr, bool add = false,
+                             bool reuse = false, bool wide = false, bool allow_fp16 = true) {
++#if defined(B70_QWEN4_XE1_PROBE)
++        if (w.dense_dpas_repacked) throw std::logic_error("Xe1: packed dense weights");
++        ::b70::launch_gemm(q, w.type, w.ptr, x, y, n, k, rows, bias, add);
++#else
+         if (w.dense_dpas_repacked) {
+             launch_packed_dense(q, w, x, y, n, k, rows, bias, add);
+             return;
+@@ -6802,19 +6882,13 @@
+             ::b70::launch_gemm(q, w.type, w.ptr, x + size_t(off) * k, y + size_t(off) * n,
+                                n, k, count, bias, add, false, wide, fp16_pol);
+         }
++#endif
+     }
+
+     static void launch_gemm_normed_xmx(sycl::queue& q, const DenseWeight& w,
+                                        const float* x, float* y, int n, int k, int rows, bool reuse = false,
+                                        const float* bias = nullptr, bool add = false, bool allow_fp16 = true) {
+-        if (w.dense_dpas_repacked) {
+-            launch_packed_dense(q, w, x, y, n, k, rows, bias, add);
+-        } else if (tile_q6_verify(w.type, rows)) {
+-            launch_gemm(q, w, x, y, n, k, rows, bias, add, false, false, allow_fp16);
+-        } else {
+-            const std::optional<bool> fp16_pol = (w.type == GGML_IQ1_S) ? std::nullopt : std::optional<bool>(allow_fp16);
+-            ::b70::launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, n, k, rows, reuse, bias, add, fp16_pol);
+-        }
++        launch_gemm(q,w,x,y,n,k,rows,bias,add);
+     }
+
+     bool use_q8p_m8(int M, bool wide) const {
+@@ -7317,6 +7391,21 @@
+         const char* l_up   = prof_override ? prof_override : "hc_up";
+         const char* l_mean = prof_override ? prof_override : "hc_pre_mean";
+
++#if defined(B70_QWEN4_XE1_PROBE)
++        if (xn_format != HcXn::fp32 || wide || wide_mtp || full_rows) throw std::logic_error("Xe1: HC layout");
++        if (!skip_norm) launch_hc_grouped_rmsnorm(q,x_hc,hw.norm,hc_xn,M,hc,cfg.n_embd,cfg.rms_eps);
++        if (want_inject) {
++            if (!hw.fused_down_inject) throw std::logic_error("Xe1: expected fused HC down/inject");
++            launch_gemm(q,hw.down_inject,hc_xn,rk.d_hc_lo_inj,hc_lr+hc,hc_dim,M);
++            launch_hc_silu_scale_split(q,rk.d_hc_lo_inj,rk.d_hc_lo,hc_inj,M,hc_lr,hc);
++        } else {
++            launch_gemm(q,hw.down,hc_xn,rk.d_hc_lo,hc_lr,hc_dim,M);
++            launch_hc_silu_scale_split(q,rk.d_hc_lo,rk.d_hc_lo,nullptr,M,hc_lr,hc);
++        }
++        launch_gemm(q,hw.up,rk.d_hc_lo,rk.d_hc_gate,hc_dim,hc_lr,M);
++        launch_hc_pre_gated_mean(q,hc_xn,rk.d_hc_gate,cur_out,M,hc,cfg.n_embd,nullptr);
++        return CurPack::none;
++#else
+         if (xn_format != HcXn::fp32) {
+             const bool int8 = xn_format == HcXn::int8;
+             // Every other path below reads an FP32 Xn: never fall through.
+@@ -7723,6 +7812,7 @@
+             }
+             return cur_p16 ? CurPack::xmx_fp16 : CurPack::none;
+         }
++#endif
+     }
+
+     // Keep the chain indexer's pooling and normalization order. The first physical row of a block
+@@ -7785,6 +7875,9 @@
+     // projection as the unsharded launch, even when a rank owns only four rows.
+     static bool launch_qsa_idx_q_shard(sycl::queue& q, const DenseWeight& w, const float* x,
+                                        float* y, int n, int k, int rows, int M) {
++#if defined(B70_QWEN4_XE1_PROBE)
++        return false;
++#else
+         if (n != 512 || k != 2048) return false;
+         if (w.dense_dpas_repacked) {
+             launch_packed_dense(q, w, x, y, n, k, rows, nullptr, false);
+@@ -7819,6 +7912,7 @@
+             default: return false;
+         }
+         return true;
++#endif
+     }
+
+     // Flat prefill can target one wide slot: its conv / PLE slab and its SSM slab. Negative slabs
+@@ -8029,6 +8123,10 @@
+         // The indexer uses generic XMX scratch; the XeBit rotation is in a separate pool.
+         const bool xe_reuse = cur_pack == CurPack::xebit_rotated;
+         const bool q_reuse = !run_indexer && can_reuse_cur(cur_pack, lw.wq.type);
++#if defined(B70_QWEN4_XE1_PROBE)
++        const int Md = ::b70::dispatch_m(M);
++        {
++#else
+         static const bool esimd_qkv_on = env_flag("B70_ESIMD_DECODE", true);
+         const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
+         const bool can_fuse_qkv_bf16_esimd = (!kv_only) && esimd_qkv_on && (M >= 1) && (Md <= 4) &&
+@@ -8192,6 +8290,7 @@
+                 lw.wv.type, lw.wv.ptr, rk.d_v, kv_dim_loc,
+                 rk.d_cur, cfg.n_embd, M);
+         } else {
++#endif
+             if (!kv_only) {
+                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));
+                 launch_q8p_or_normed(q, lw.wq, rk.d_cur, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M, wide, q_reuse);
+@@ -8474,6 +8573,11 @@
+                 // own position selects with the legacy M = 1 arithmetic; it returns false (legacy below) when it
+                 // does not apply.
+                 // The fast kernels hard-code kHD-wide heads; any other head_dim takes the legacy path.
++#if defined(B70_QWEN4_XE1_PROBE)
++                if (tree || do_sparse) throw std::logic_error("Xe1: expected dense FP16 attention");
++                launch_gqa_attn_impl<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
++                    rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0, rk.d_qfull, rk.qfull_scratch_floats);
++#else
+                 const bool qsa_fast = (cfg.head_dim == ::b70::qsa_decode::kHD) && ::b70::qsa_decode::launch_qsa_decode_attn<false>(
+                     q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
+                     do_sparse ? rk.d_top_blocks : nullptr, rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
+@@ -8501,6 +8605,7 @@
+                                                 rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
+                                                 rk.d_qfull, rk.qfull_scratch_floats);
+                 }
++#endif
+             }
+         } else {
+             if (!fuse_qsa_pre_q8) {
+@@ -8679,6 +8784,9 @@
+                                   int hv_off, int hf_v_per_k, bool ssm_ring, size_t stride) {
+         auto& q = devs[r].q;
+         auto& rk = ranks[r];
++#if defined(B70_QWEN4_XE1_PROBE)
++        // Use the original sequential FP32 GDN prefill.
++#else
+         static const int policy = [] {
+             const char* s = std::getenv("B70_GDN_XMX_PREFILL");
+             if (!s || std::strcmp(s, "1") == 0) return 1;
+@@ -8740,6 +8848,7 @@
+         }
+         // The generic step tries XMX again for plain chunks. Go straight to the original
+         // sequential FP32 prefill in that case and preserve the ring/final-only step otherwise.
++#endif
+         static const bool chunk = env_flag("B70_GDN_CHUNK", true);
+         if (chunk && M >= 16 && !ssm_ring && !final_dst) {
+             launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, state, rk.d_gdn_out,
+@@ -8990,7 +9099,7 @@
+         const bool gdn_xe_fuse_dec = xe_gdn_out && (Md <= 7 || out_rot);
+         static const bool xmx_prefill_gdn = env_flag("B70_XMX_PREFILL", true);
+         const bool gdn_xe_fuse_prf = xe_gdn_out && !gdn_xe_fuse_dec && xmx_prefill_gdn;
+-        const bool fuse_step = !wide && can_gdn_fused_rank(r, M, save_snaps, use_dc, gdn_xe_fuse_dec, gdn_xe_fuse_prf);
++        constexpr bool fuse_step = false;
+         bool fuse_ba_step = false;
+         bool ba_done = false;
+ #ifndef B70_XE_LPG
+@@ -9008,6 +9117,10 @@
+ #endif
+         if (ba_done) {
+         } else if (lw.fused_ba) {
++#if defined(B70_QWEN4_XE1_PROBE)
++            launch_gemm(q, lw.w_ba, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
++            launch_gdn_beta_g_merged(q, rk.d_ba_raw, lw.ssm_dt_bias, lw.ssm_a, beta_buf, g_buf, M, hv_local);
++#else
+             static const int simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
+             static const bool esimd_decode_on = env_flag("B70_ESIMD_DECODE", true);
+             static const bool xmx_prefill_on = env_flag("B70_XMX_PREFILL", true);
+@@ -9056,6 +9169,7 @@
+                     launch_gdn_beta_g_merged(q, rk.d_ba_raw, lw.ssm_dt_bias, lw.ssm_a, beta_buf, g_buf, M, hv_local);
+                 }
+             }
++#endif
+         } else {
+             float* b_raw = rk.d_ba_raw;
+             float* a_raw = rk.d_ba_raw + static_cast<size_t>(M) * hv_local;
+@@ -9709,6 +9823,18 @@
+             const char* l_sgu = prof_override ? prof_override : "shexp_gate_up";
+             const char* l_sdn = prof_override ? prof_override : "shexp_down";
+             const char* l_sga = prof_override ? prof_override : "shexp_gate_add";
++#if defined(B70_QWEN4_XE1_PROBE)
++            if (wide || wide_mtp || cfg.is_xebit4_hf || cur_pack!=CurPack::none || quality_mode!=QualityMode::Lossless ||
++                e_lo!=0 || e_hi!=256 || lw.w_router.type!=GGML_F32 || lw.moe_layout.down!=MoeReader::Raw ||
++                (!lw.fused_moe_gu && lw.w_up_exps.type!=lw.w_gate_exps.type))
++                throw std::logic_error("Xe1: unsupported expert layout");
++            const int eff_top_k=moe_top_k();
++            launch_gemm(q,lw.w_router,rk.d_cur,rk.d_router_logits,cfg.expert_count,cfg.n_embd,M);
++            launch_moe_route(q,rk.d_router_logits,M,cfg.expert_count,eff_top_k,false,true,nullptr,rk.d_exp_ids,rk.d_exp_wts);
++            xe_lpg_qwen4::launch_ffn(q,lw.w_gate_exps.type,lw.w_down_exps.type,lw.w_gate_exps.ptr,
++                lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,lw.w_down_exps.ptr,rk.d_cur,rk.d_exp_ids,rk.d_exp_wts,
++                rk.d_moe_act,p_out,M,eff_top_k,l_ff,cfg.n_embd);
++#else
+             const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
+             const bool vmode = ::b70::verify_mode_on();
+             // Consume the HC pack before another operation can reuse its scratch.
+@@ -10410,6 +10536,7 @@
+                 }
+                 }
+             }
++#endif
+             if (cfg.expert_weights_scale != 1.0f) {
+                 const float sc = cfg.expert_weights_scale;
+                 const size_t cnt = static_cast<size_t>(M) * cfg.n_embd;
+@@ -10424,6 +10551,13 @@
+             }
+             if (lw.has_shexp) {
+                 const int sff = lw.fused_shexp_gu ? (lw.w_gate_shexp.N / 2) : lw.w_gate_shexp.N;
++#if defined(B70_QWEN4_XE1_PROBE)
++                launch_gemm(q, lw.w_gate_shexp, rk.d_cur, rk.d_gate, lw.fused_shexp_gu ? 2*sff : sff, cfg.n_embd, M);
++                if (!lw.fused_shexp_gu) launch_gemm(q,lw.w_up_shexp,rk.d_cur,rk.d_up,sff,cfg.n_embd,M);
++                launch_swiglu(q,rk.d_gate,lw.fused_shexp_gu ? nullptr : rk.d_up,rk.d_act,M,sff,lw.fused_shexp_gu);
++                launch_gemm(q,lw.w_down_shexp,rk.d_act,rk.d_shexp_out,cfg.n_embd,sff,M);
++                launch_add_sigmoid_gated_shexp(q,rk.d_cur,lw.w_gate_inp_shexp,rk.d_shexp_out,p_out,M,cfg.n_embd);
++#else
+                 static const bool esimd_decode_on = env_flag("B70_ESIMD_DECODE", true);
+                 const bool sgu_bf16_ok = (lw.w_gate_shexp.type == GGML_BF16 && (cfg.n_embd % 1024 == 0));
+                 const bool sgu_type_ok =
+@@ -10585,6 +10719,7 @@
+                         launch_add_sigmoid_gated_shexp(q, rk.d_cur, lw.w_gate_inp_shexp, rk.d_shexp_out, p_out, M, cfg.n_embd);
+                     }
+                 }
++#endif
+             }
+         } else {
+             const int d_ff = lw.wgate.N;
+@@ -12329,6 +12464,9 @@
+         };
+         auto acquire_hc_xn_p = [&](const HCWeights& next_hw) -> HcXnScratchFlat {
+             HcXnScratchFlat out;
++#if defined(B70_QWEN4_XE1_PROBE)
++        // No HC shadow activation packing.
++#else
+             // Only the vectorized E=2048 combine kernel writes the FP16 copy.
+             // Reserve the full 32-row input so the following typed down cannot
+             // reallocate P, including partial tiles. PLE breaks this handoff.
+@@ -12352,6 +12490,7 @@
+                 out.bf16 = dP;
+                 out.bf16_plane = plane;
+             }
++#endif
+             return out;
+         };
+         // Wave-26S: between two INT8 mixes the residual may stay packed as FP16 (qwen4_hc_res_fp16.hpp). Only
