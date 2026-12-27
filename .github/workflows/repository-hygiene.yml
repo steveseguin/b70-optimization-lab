@@ -1080,6 +1080,9 @@ jobs:
       - name: Test Qwen4-35B-A3B Wave-40 wide-verify FP16 XMX contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_qwen4_w40_cpu.py --require-track-a
+      - name: Test Qwen4-35B-A3B Wave-41 wide DC-GDN and batched GDN slab contracts on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_qwen4_w41_cpu.py --require-track-a
 
   windows-engine-pipe:
     runs-on: windows-latest

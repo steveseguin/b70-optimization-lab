@@ -1427,7 +1427,7 @@ public:
         // Each slot owns a contiguous ring sized at startup.
         float* d_conv_state_slab = nullptr; // [state_slabs, n_rec_layers, conv_dim_loc, 3]
         float* d_ssm_state_slab  = nullptr; // [wide_slots * n_ssm_slabs, n_rec_layers, hv_local, S, S]
-        float* d_gdn_replay_buf  = nullptr; // [n_rec_layers, MV_MAX * (2*qk_dim + v_dim_loc + 2*hv_local)] (DC-GDN / lazy-M2 replay)
+        float* d_gdn_replay_buf  = nullptr; // [n_rec_layers, gdn_replay_rows * (2*qk_dim + v_dim_loc + 2*hv_local)] (DC-GDN / lazy-M2 replay)
         int active_conv_slab = 0;
         int active_ssm_slab  = 0;
         int active_ple_slab  = 0;
@@ -1688,8 +1688,11 @@ public:
     int state_slabs = 1;
     // Wave-8B native DFlash-2 speculative decoding (--dflash <dir> --spec k). spec_max > 0 <=> drafter attached.
     int spec_max = 0;
-    int n_ssm_slabs = 1;        // SSM slabs used by save_snaps verify (2 with DC-GDN, else n_state_slabs)
+    int n_ssm_slabs = 1;        // SSM slabs per slot used by save_snaps verify (2 with DC-GDN, else n_state_slabs)
     bool dcgdn_on = false;      // Deferred-Commit GDN for M = 2..MV_MAX (DFlash only; B70_DCGDN=0 -> legacy ring)
+    // Wave-41A: the same slab pair per wide slot (DFlash or MTP; B70_WIDE_DCGDN=0 or B70_DCGDN=0 -> legacy ring).
+    bool wide_dcgdn_on = false;
+    bool deferred_gdn() const noexcept { return dcgdn_on || wide_dcgdn_on; }
     std::string dflash_dir;
     std::unique_ptr<qdf2::Qwen4DFlash2> df2;
     std::vector<int> df2_tap_of_layer;   // per trunk layer: tap slot 0..4 or -1
@@ -1856,6 +1859,7 @@ public:
     int n_rec_layers = 0;
     size_t conv_snap_stride = 0;
     size_t ssm_snap_stride = 0;  // elements per logical slab, independent of storage width
+    int gdn_replay_rows = 0;     // rows per sub-array of a layer's replay slice
     size_t gdn_replay_layer_stride = 0;
     int tp = 1;
     int cur_pos = 0;
@@ -2026,7 +2030,8 @@ public:
     // Host staging buffers, TPAllReduce, PLERowCache, PLEUringReader, & PLEAsyncPool MUST be declared BEFORE devs
     // so they always outlive every device queue (and ple_host_buf/ple_cache/ple_owned_file outlive ple_pool)!
     std::vector<std::vector<int32_t>> slot_token_history;
-    std::array<int, MAX_WIDE_MTP_SLOTS> slot_active_slab{};
+    std::array<int, MAX_WIDE_MTP_SLOTS> slot_active_slab{};   // conv / PLE ring, and the SSM ring without wide_dcgdn_on
+    std::array<int, MAX_WIDE_MTP_SLOTS> slot_ssm_slab{};      // wide_dcgdn_on: 0 or 1, the slot's committed SSM slab
     std::array<bool, MAX_WIDE_MTP_SLOTS> slot_has_mtp_h{};
     const bool wide_host_cache_on = env_flag("B70_QWEN4_WIDE_HOST_CACHE", true);
     std::vector<int> slot_lcp_target;
@@ -4366,8 +4371,8 @@ private:
     // The allocation and its stride survive O dflash 0 / O mtp 0 and precede attach_dflash().
     bool wide_spec_layout() const { return wide_slots > 1 && n_state_slabs > 1; }
 
-    // Conv/PLE state rings keep 1 + drafts slabs. The SSM state uses a 2-slab Deferred-Commit pair under DFlash
-    // (B70_DCGDN=1, default) and the legacy n_state_slabs ring otherwise.
+    // Conv/PLE state rings keep 1 + drafts slabs. The SSM state uses a 2-slab Deferred-Commit pair under DFlash and
+    // per wide speculative slot (B70_DCGDN=1, default) and the legacy n_state_slabs ring otherwise.
     void configure_state_slabs() {
         mtp_loaded_draft_cap = mtp_draft;
         const int nd = (mtp_draft > 0) ? mtp_draft : spec_max;
@@ -4375,7 +4380,26 @@ private:
         state_slabs = wide_slots * n_state_slabs;
         logit_batch_cap = std::max(logit_batch_cap, state_slabs);
         dcgdn_on = (wide_slots == 1 && spec_max > 0) && env_flag("B70_DCGDN", true);
-        n_ssm_slabs = dcgdn_on ? 2 : n_state_slabs;
+        wide_dcgdn_on = (wide_slots > 1 && n_state_slabs > 1 && wide_slots <= MAX_WIDE_MTP_SLOTS) &&
+                        env_flag("B70_DCGDN", true) && env_flag("B70_WIDE_DCGDN", true);
+        n_ssm_slabs = (dcgdn_on || wide_dcgdn_on) ? 2 : n_state_slabs;
+    }
+
+    // A slot's active SSM slab within its own n_ssm_slabs, and its index in d_ssm_state_slab.
+    int slot_ssm_active(int slot) const { return wide_dcgdn_on ? slot_ssm_slab[slot] : slot_active_slab[slot]; }
+    int slot_ssm_slab_idx(int slot) const {
+        return wide_spec_layout() ? slot * n_ssm_slabs + slot_ssm_active(slot) : slot;
+    }
+
+    // One recurrent layer's kept verify rows, gdn_replay_rows per sub-array.
+    struct GdnReplaySlice { float *q, *k, *v, *g, *beta; };
+    GdnReplaySlice gdn_replay_slice(const RankState& rk, const LayerShard& lw) const {
+        const size_t rows = static_cast<size_t>(gdn_replay_rows);
+        float* q = rk.d_gdn_replay_buf + static_cast<size_t>(lw.rec_idx) * gdn_replay_layer_stride;
+        float* k = q + rows * qk_dim;
+        float* v = k + rows * qk_dim;
+        float* g = v + rows * v_dim_loc;
+        return {q, k, v, g, g + rows * hv_local};
     }
 
     // Wave-8I: the drafter scores the compact MTP shortlist head and may widen off it (membership table present).
@@ -4531,7 +4555,7 @@ private:
         std::fprintf(stderr,
                      "[b70_engine] DFlash-2 attached: spec=%d dcgdn=%d ssm_slabs=%d state_slabs=%d lm_head=%s(%d/rank0) "
                      "verify_chunk=%d p_min=%.3f adaptive=%d tree_adapt=%d lookup_n=%d shortlist=%s ddtree=%s\n",
-                     spec_max, dcgdn_on ? 1 : 0, n_ssm_slabs, n_state_slabs,
+                     spec_max, deferred_gdn() ? 1 : 0, n_ssm_slabs, n_state_slabs,
                      (use_mtp_shortlist && ranks[0].mtp_v_count > 0)
                          ? (df2_mtp_widenable() ? "shortlist+widen" : "shortlist") : "full",
                      df2_lm_slice(0).v_cnt, ::b70::verify_chunk_width(), static_cast<double>(df2_pmin),
@@ -4566,10 +4590,12 @@ private:
         const size_t ssm_layer_elems  = static_cast<size_t>(hv_local) * S * S;
         conv_snap_stride = static_cast<size_t>(n_rec_layers) * conv_layer_elems;
         ssm_snap_stride  = static_cast<size_t>(n_rec_layers) * ssm_layer_elems;
-        // Per-layer replay slice for up to MV_MAX verify rows: Q[MV*qk] + K[MV*qk] + V[MV*v] + g[MV*hv] + beta[MV*hv].
-        // Lazy-M2 (MTP) uses the first two rows of each sub-array; DC-GDN (DFlash) uses up to MV_MAX rows.
-        gdn_replay_layer_stride = static_cast<size_t>(MV_MAX) * (2 * qk_dim + v_dim_loc + 2 * hv_local);
-        // SSM slabs: wide slots, the MTP ring (1 + drafts) or the single-slot DC-GDN pair (2).
+        // Per-layer replay slice for R verify rows: Q[R*qk] + K[R*qk] + V[R*v] + g[R*hv] + beta[R*hv]. Lazy-M2 (MTP)
+        // uses the first two rows of each sub-array, DC-GDN (DFlash) up to MV_MAX rows, wide DC-GDN every flattened
+        // verify row of all slots (a single sequence on a wide graph still verifies up to MV_MAX rows there).
+        gdn_replay_rows = wide_dcgdn_on ? std::max(wide_slots * n_state_slabs, MV_MAX) : MV_MAX;
+        gdn_replay_layer_stride = static_cast<size_t>(gdn_replay_rows) * (2 * qk_dim + v_dim_loc + 2 * hv_local);
+        // SSM slabs: wide slots, the MTP ring (1 + drafts) or the DC-GDN pair (2, per slot when wide).
         const size_t ssm_slabs_alloc = static_cast<size_t>(wide_slots * n_ssm_slabs);
 
         // Allocate activation scratch buffers per rank
@@ -4594,7 +4620,7 @@ private:
                 rk.d_conv_state_slab = devs[r].alloc_dev<float>(static_cast<size_t>(state_slabs) * conv_snap_stride);
                 rk.d_ssm_state_slab  = devs[r].alloc_dev<float>(
                     gdn_storage.capacity_words(n_rec_layers, ssm_layer_elems, ssm_slabs_alloc));
-                if (wide_slots == 1 && (mtp_draft > 0 || spec_max > 0)) {
+                if (wide_dcgdn_on || (wide_slots == 1 && (mtp_draft > 0 || spec_max > 0))) {
                     rk.d_gdn_replay_buf = devs[r].alloc_dev<float>(static_cast<size_t>(n_rec_layers) * gdn_replay_layer_stride);
                 }
                 // Wave-8X: B70_GDN_FUSED=0 builds no plan and allocates no counters. Counters: one row per configured
@@ -4849,6 +4875,7 @@ private:
         for (auto& h : slot_token_history) h.clear();
         reset_slot_checkpoints();
         slot_active_slab.fill(0);
+        slot_ssm_slab.fill(0);
         slot_has_mtp_h.fill(false);
         if (prof_on) {
             prof_prefill.reset_all();
@@ -6022,7 +6049,8 @@ private:
 
     template <class Fn>
     size_t visit_rank_snapshot_slices(int r, int pos, bool has_mtp_state, int df2_lo, int df2_hi,
-                                      bool capture_mode, Fn&& fn, int slot = 0, int state_slab = -1) {
+                                      bool capture_mode, Fn&& fn, int slot = 0, int state_slab = -1,
+                                      int ssm_slab = -1) {
         auto& rk = ranks[static_cast<size_t>(r)];
         const int layer_end = (has_mtp_state && rk.layers.size() > static_cast<size_t>(n_trunk))
             ? static_cast<int>(rk.layers.size()) : n_trunk;
@@ -6072,7 +6100,7 @@ private:
 
         if (n_rec_layers > 0) {
             const int c_slab = (state_slab >= 0) ? state_slab : (capture_mode ? rk.active_conv_slab : 0);
-            const int s_slab = (state_slab >= 0) ? state_slab : (capture_mode ? rk.active_ssm_slab : 0);
+            const int s_slab = (ssm_slab >= 0) ? ssm_slab : (capture_mode ? rk.active_ssm_slab : 0);
             emit(rk.d_conv_state_slab + static_cast<size_t>(c_slab) * conv_snap_stride,
                  conv_snap_stride * sizeof(float), false);
             emit(ssm_at(rk.d_ssm_state_slab, size_t(s_slab) * ssm_snap_stride),
@@ -6144,12 +6172,13 @@ private:
     bool save_slot_host_snapshot(int slot, int32_t next_tok, size_t protected_prefix_len) {
         if (!wide_host_cache_active() || slot < 0 || slot >= wide_slots) return false;
         const int state_slab = wide_spec_layout() ? slot * n_state_slabs + slot_active_slab[slot] : slot;
-        return save_host_snapshot(next_tok, protected_prefix_len, slot, state_slab);
+        return save_host_snapshot(next_tok, protected_prefix_len, slot, state_slab, slot_ssm_slab_idx(slot));
     }
 
-    // A negative slab selects the single-sequence active slabs. Both paths share
-    // the allocation-free sizing pass, budget check and exception-safe copy batch.
-    bool save_host_snapshot(int32_t next_tok, size_t protected_prefix_len = 0, int slot = 0, int state_slab = -1) {
+    // Negative slabs (always both) select the single-sequence active slabs. state_slab: conv and PLE. Both paths
+    // share the allocation-free sizing pass, budget check and exception-safe copy batch.
+    bool save_host_snapshot(int32_t next_tok, size_t protected_prefix_len = 0, int slot = 0, int state_slab = -1,
+                            int ssm_slab = -1) {
         if (state_slab < 0 && !host_cache_active()) return false;
         if (static_cast<size_t>(slot) >= slot_token_history.size()) return false;
         const auto& hist = slot_token_history[slot];
@@ -6165,8 +6194,9 @@ private:
 
         auto visit = [&](auto& graph, int r, auto fn) {
             if constexpr (requires { graph.visit_rank_snapshot_slices(r, pos, key.has_mtp, df2_lo, df2_hi,
-                                                                       true, fn, slot, state_slab); }) {
-                return graph.visit_rank_snapshot_slices(r, pos, key.has_mtp, df2_lo, df2_hi, true, fn, slot, state_slab);
+                                                                       true, fn, slot, state_slab, ssm_slab); }) {
+                return graph.visit_rank_snapshot_slices(r, pos, key.has_mtp, df2_lo, df2_hi, true, fn, slot,
+                                                        state_slab, ssm_slab);
             } else {
                 return graph.visit_rank_snapshot_slices(r, pos, key.has_mtp, df2_lo, df2_hi, true, fn);
             }
@@ -6220,7 +6250,7 @@ private:
         }
     }
 
-    void restore_snapshot_ranks(int slot, int state_slab, const HostCacheEntry& entry) {
+    void restore_snapshot_ranks(int slot, int state_slab, int ssm_slab, const HostCacheEntry& entry) {
         const int pos = static_cast<int>(entry.tokens.size());
         if (pos <= 0 || pos > slot_ctx || entry.rank_blobs.size() != static_cast<size_t>(tp)) {
             throw std::runtime_error("Qwen4: invalid cached prefix length or rank count");
@@ -6241,18 +6271,19 @@ private:
                     r, pos, entry.key.has_mtp, entry.df2_ring_lo, entry.df2_ring_hi, /*capture_mode=*/false,
                     [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
                         copy_slice_rank(r, /*to_dev=*/true, dev_ptr, src_base + off, bytes, is_vmm_kv);
-                    }, slot, state_slab);
+                    }, slot, state_slab, ssm_slab);
             });
         });
     }
 
     void restore_slot_host_snapshot(int slot, const HostCacheEntry& entry) {
         const bool spec = wide_spec_layout();
-        restore_snapshot_ranks(slot, spec ? slot * n_state_slabs : slot, entry);
+        restore_snapshot_ranks(slot, spec ? slot * n_state_slabs : slot, spec ? slot * n_ssm_slabs : slot, entry);
         slot_token_history[slot] = entry.tokens;
         // Non-speculative wide graphs can have more than MAX_WIDE_MTP_SLOTS.
         if (spec) {
             slot_active_slab[slot] = 0;
+            slot_ssm_slab[slot] = 0;
             slot_has_mtp_h[slot] = entry.key.has_mtp;
         }
         if (df2) {
@@ -6270,13 +6301,14 @@ private:
     }
 
     void restore_host_snapshot(const HostCacheEntry& entry) {
-        restore_snapshot_ranks(0, -1, entry);
+        restore_snapshot_ranks(0, -1, -1, entry);
         const int pos = static_cast<int>(entry.tokens.size());
         reset_picture_sequence();
         cur_pos = pos;
         mtp_pos = entry.key.has_mtp ? pos : 0;
         slot_token_history[0] = entry.tokens;
         slot_active_slab.fill(0);
+        slot_ssm_slab.fill(0);
         slot_has_mtp_h.fill(false);
         df2_slots[0] = {};
         df2_slots[0].valid_from = entry.df2_valid_from;
@@ -7789,12 +7821,14 @@ private:
         return true;
     }
 
-    // Flat prefill can target one wide slot. A negative slab keeps the rank's
-    // independent active indices (including single-sequence deferred commit).
+    // Flat prefill can target one wide slot: its conv / PLE slab and its SSM slab. Negative slabs
+    // keep the rank's independent active indices (including single-sequence deferred commit).
     struct SingleSlotTarget {
         int slot = 0;
         int state_slab = -1;
+        int ssm_slab = -1;
         int slab_or(int active) const { return state_slab < 0 ? active : state_slab; }
+        int ssm_slab_or(int active) const { return ssm_slab < 0 ? active : ssm_slab; }
     };
 
     void run_qsa_block_rank(int r, const LayerShard& lw, int M, int pos0,
@@ -7802,7 +7836,7 @@ private:
                             bool kv_only = false, CurPack cur_pack = CurPack::none,
                             float* partial_override = nullptr, int mtp_draft_j = -1,
                             int rope_delta = 0, const sycl::float2* mrope_cs_sn = nullptr,
-                            SingleSlotTarget target = {0, -1}) {
+                            SingleSlotTarget target = {0, -1, -1}) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -8692,8 +8726,10 @@ private:
     // Flattened verify rows are contiguous within each slot. Row zero is always
     // committed, so the existing ring kernels can replace the active slab with
     // that row, and write row j to (active + j) % ring without a state copy.
+    // base / size / active describe the conv and PLE ring. The SSM state has its own pair of indices:
+    // with wide_dcgdn_on only the last row's state is written (see gdn_spans.hpp).
     struct WideRing {
-        int first, rows, base, size, active;
+        int first, rows, base, size, active, ssm_base, ssm_active;
         bool fresh;
     };
 
@@ -8705,7 +8741,8 @@ private:
             int end = i + 1;
             while (end < M && slots[end] == slot) ++end;
             if (end - i > size) throw std::logic_error("Qwen4 wide verify exceeds slot state ring");
-            fn(WideRing{i, end - i, slot * size, size, slot_active_slab[slot], pos_arr[i] == 0});
+            fn(WideRing{i, end - i, slot * size, size, slot_active_slab[slot],
+                        slot * n_ssm_slabs, slot_ssm_active(slot), pos_arr[i] == 0});
             i = end;
         }
     }
@@ -8732,10 +8769,21 @@ private:
         a.z_col_offset = z_off;
         a.ssm_norm = lw.ssm_norm;
         a.state_f16 = gdn_state_f16();
-        a.ssm_state = ssm_layer(rk, lw, ring.base);
         a.ssm_snap_stride = ssm_snap_stride;
-        a.ssm_ring_n = ring.size;
-        a.ssm_ring_active = ring.active;
+        if (wide_dcgdn_on) {
+            a.ssm_state = ssm_layer(rk, lw, ring.ssm_base + ring.ssm_active);
+            if (ring.rows >= 2) {   // a one-row span is always committed: update the slab in place
+                const auto kept = gdn_replay_slice(rk, lw);
+                a.final_only_dst = ssm_layer(rk, lw, ring.ssm_base + (ring.ssm_active ^ 1));
+                a.q_store = kept.q + row * qk_dim;
+                a.k_store = kept.k + row * qk_dim;
+                a.v_store = kept.v + row * v_dim_loc;
+            }
+        } else {
+            a.ssm_state = ssm_layer(rk, lw, ring.ssm_base);
+            a.ssm_ring_n = n_ssm_slabs;
+            a.ssm_ring_active = ring.ssm_active;
+        }
         a.norm_out = rk.d_gdn_norm + row * v_dim_loc;
         if constexpr (HeadSize == 128) {
             if (lw.ssm_out.type == GGML_XEBIT4 && cfg.had_block == 128) {
@@ -8762,7 +8810,7 @@ private:
         auto a = wide_gdn_args<HeadSize>(r, lw, ring, g, beta, z, z_stride, z_off, in_stride);
         if (ring.fresh) {
             q.memset(a.conv_state + ring.active * conv_snap_stride, 0, size_t(conv_dim_loc) * 3 * sizeof(float));
-            q.memset(ssm_at(a.ssm_state, ring.active * ssm_snap_stride), 0, ssm_layer_size() * ssm_bytes());
+            q.memset(ssm_layer(rk, lw, ring.ssm_base + ring.ssm_active), 0, ssm_layer_size() * ssm_bytes());
         }
         const auto& plan = rk.gdn_fused_plan;
         if (gdn_fused_on && plan.fusable() && plan.S() == HeadSize &&
@@ -8770,15 +8818,15 @@ private:
             ::b70::gdn_fused::launch_step<HeadSize>(q, plan, a);
             return;
         }
-        float* qr = rk.d_gdn_q + row * qk_dim;
-        float* kr = rk.d_gdn_k + row * qk_dim;
-        float* vr = rk.d_gdn_v + row * v_dim_loc;
+        float* qr = a.q_store ? a.q_store : rk.d_gdn_q + row * qk_dim;
+        float* kr = a.k_store ? a.k_store : rk.d_gdn_k + row * qk_dim;
+        float* vr = a.v_store ? a.v_store : rk.d_gdn_v + row * v_dim_loc;
         launch_conv1d_silu_l2norm_split_strided<HeadSize>(q, a.qkvz_in, in_stride, a.conv_w, a.conv_state,
             qr, kr, vr, ring.rows, hk_local, hv_local, a.eps, nullptr, conv_snap_stride, ring.size, ring.active);
-        const auto work = load_gdn_work(r, a.ssm_state, nullptr, ring.active, ring.size);
+        const auto work = load_gdn_work(r, a.ssm_state, a.final_only_dst, a.ssm_ring_active, std::max(a.ssm_ring_n, 1));
         launch_gdn_step_norm_sig_qwen4_impl<HeadSize>(q, qr, kr, vr, a.g, a.beta, a.z_base, z_stride, z_off,
             a.ssm_norm, work.state, a.norm_out, ring.rows, hk_local, hv_local, gdn_shard_qk ? 0 : r * hv_local,
-            a.eps, nullptr, work.stride, ring.size, ring.active, nullptr, cfg.hf_gdn_grouped ? H_v / H_k : 0,
+            a.eps, nullptr, work.stride, a.ssm_ring_n, a.ssm_ring_active, work.final, cfg.hf_gdn_grouped ? H_v / H_k : 0,
             a.xebit4_signs, a.xebit4_sign_off);
         work.store(q, ring.rows);
     }
@@ -8786,7 +8834,7 @@ private:
     void run_gdn_block_rank(int r, const LayerShard& lw, int M, bool save_snaps, bool wide = false,
                             CurPack cur_pack = CurPack::none, float* partial_override = nullptr,
                             const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
-                            SingleSlotTarget target = {0, -1}) {
+                            SingleSlotTarget target = {0, -1, -1}) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -8799,9 +8847,10 @@ private:
         // S_M to the alternate SSM slab (final_only_dst). The active slab keeps S_0 untouched; commit either
         // flips the slab (all rows accepted) or replays the first k rows in place (replay_gdn_rank).
         // Legacy (B70_DCGDN=0 or plain --mtp): M == 2 with the state ring, exactly as before.
-        const bool use_dc = (!wide) && !wide_spec_layout() && save_snaps && (rk.d_gdn_replay_buf != nullptr) && (lw.rec_idx >= 0) &&
-                            (dcgdn_on ? (M >= 2 && M <= MV_MAX && n_ssm_slabs == 2)
-                                      : (M == 2 && n_state_slabs > 1));
+        // A single sequence on a wide graph uses slot 0's slab pair the same way (wide_dcgdn_on).
+        const bool use_dc = (!wide) && save_snaps && (rk.d_gdn_replay_buf != nullptr) && (lw.rec_idx >= 0) &&
+                            (deferred_gdn() ? (M >= 2 && M <= MV_MAX && n_ssm_slabs == 2)
+                                            : (!wide_spec_layout() && M == 2 && n_state_slabs > 1));
         if (save_snaps && !wide) rk.dc_used = use_dc;  // read by commit_or_rollback_recurrent_states_rank
         float* q_buf    = rk.d_gdn_q;
         float* k_buf    = rk.d_gdn_k;
@@ -8809,12 +8858,19 @@ private:
         float* g_buf    = rk.d_g;
         float* beta_buf = rk.d_beta;
         if (use_dc) {
-            float* rp = rk.d_gdn_replay_buf + static_cast<size_t>(lw.rec_idx) * gdn_replay_layer_stride;
-            q_buf    = rp;
-            k_buf    = q_buf + static_cast<size_t>(MV_MAX) * qk_dim;
-            v_buf    = k_buf + static_cast<size_t>(MV_MAX) * qk_dim;
-            g_buf    = v_buf + static_cast<size_t>(MV_MAX) * v_dim_loc;
-            beta_buf = g_buf + static_cast<size_t>(MV_MAX) * hv_local;
+            const auto kept = gdn_replay_slice(rk, lw);
+            q_buf    = kept.q;
+            k_buf    = kept.k;
+            v_buf    = kept.v;
+            g_buf    = kept.g;
+            beta_buf = kept.beta;
+        } else if (wide && wide_dcgdn_on) {
+            // The gates of every verify row go straight to the replay slice. The step stores Q/K/V of the spans that
+            // may need a replay (two rows or more) itself.
+            if (M > gdn_replay_rows) throw std::logic_error("Qwen4 wide verify exceeds the GDN replay rows");
+            const auto kept = gdn_replay_slice(rk, lw);
+            g_buf    = kept.g;
+            beta_buf = kept.beta;
         }
         const int Md = ::b70::dispatch_m(M);  // Wave-8B VerifyScope: kernel-family selection only
 
@@ -8993,16 +9049,34 @@ private:
         const bool conv_ring = (!wide) && save_snaps && (n_state_slabs > 1);
         const bool wide_ring = wide && wide_spec_layout();
         if (wide_ring) {
-            const double state_bytes = static_cast<double>(M) * (ssm_layer_size() * ssm_bytes() + conv_dim_loc * 3 * sizeof(float)) * 2;
+            // The ring writes every row's SSM state, the deferred pair one state per slot.
+            int ssm_writes = M;
+            if (wide_dcgdn_on) {
+                ssm_writes = 1;
+                for (int i = 1; i < M; ++i) ssm_writes += slots[i] != slots[i - 1];
+            }
+            const double state_bytes = 2.0 * (static_cast<double>(ssm_writes) * ssm_layer_size() * ssm_bytes() +
+                                              static_cast<double>(M) * conv_dim_loc * 3 * sizeof(float));
             ScopedProfSink _(pr, "gdn_step", state_bytes);
-            static const bool batch_on = env_flag("B70_M7_RING", false);
+            // Wave-41A: every slot in one launch, for both state layouts and widths. B70_WIDE_GDN_BATCH=0 launches once
+            // per slot; B70_M7_RING=1 is the older name of the same switch.
+            static const bool batch_on = [] {
+                if (std::getenv("B70_WIDE_GDN_BATCH")) return env_flag("B70_WIDE_GDN_BATCH", true);
+                if (std::getenv("B70_M7_RING")) return env_flag("B70_M7_RING", false);
+                return true;
+            }();
             auto batch = [&]<int HeadSize>() {
-                // M7 builds an FP32 step directly. Packed rings use launch_step below.
-                if (gdn_state_f16() || !batch_on || !gdn_fused_on || !rk.gdn_fused_plan.fusable() || M < 2) return false;
-                const WideRing origin{0, 1, 0, n_state_slabs, 0, false};
+                if (!batch_on || !gdn_fused_on || !rk.gdn_fused_plan.fusable()) return false;
+                const WideRing origin{0, 1, 0, n_state_slabs, 0, 0, 0, false};
                 auto base = wide_gdn_args<HeadSize>(r, lw, origin, g_buf, beta_buf, z_ptr, z_stride, z_off, in_stride);
-                return m7::gdn::try_launch<HeadSize>(q, rk.gdn_fused_plan, base, slots, pos_arr, M,
-                                                     slot_active_slab.data(), wide_slots);
+                if (wide_dcgdn_on) {
+                    const auto kept = gdn_replay_slice(rk, lw);
+                    base.q_store = kept.q;
+                    base.k_store = kept.k;
+                    base.v_store = kept.v;
+                }
+                return m7::gdn::try_launch<HeadSize>(q, rk.gdn_fused_plan, base, slots, pos_arr, M, slot_active_slab.data(),
+                                                     wide_dcgdn_on ? slot_ssm_slab.data() : nullptr, wide_slots);
             };
             if (!(S == 128 ? batch.template operator()<128>() : batch.template operator()<64>())) {
                 for_each_wide_ring(slots, pos_arr, M, [&](const WideRing& ring) {
@@ -9117,7 +9191,7 @@ private:
                     : (2.0 * ssm_state_bytes)) + (M <= 8 ? static_cast<double>(M) * v_dim_loc * 8.0 : 0.0);
                 const int hv_off = gdn_shard_qk ? 0 : (r * hv_local);
                 const int hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
-                auto* input = ssm_layer(rk, lw, ssm_ring ? 0 : target.slab_or(rk.active_ssm_slab));
+                auto* input = ssm_layer(rk, lw, ssm_ring ? 0 : target.ssm_slab_or(rk.active_ssm_slab));
                 auto* spare = use_dc ? ssm_layer(rk, lw, dcgdn_on ? (rk.active_ssm_slab ^ 1)
                                                                   : (rk.active_ssm_slab + 1) % n_ssm_slabs) : nullptr;
                 // The nested operator scopes account for the arithmetic. Record
@@ -9370,7 +9444,7 @@ private:
         a.z_col_offset = z_off;
         a.ssm_norm = lw.ssm_norm;
         a.state_f16 = gdn_state_f16();
-        a.ssm_state = ssm_layer(rk, lw, ssm_ring ? 0 : target.slab_or(rk.active_ssm_slab));
+        a.ssm_state = ssm_layer(rk, lw, ssm_ring ? 0 : target.ssm_slab_or(rk.active_ssm_slab));
         a.ssm_snap_stride = ssm_snap_stride;
         a.ssm_ring_n = ssm_ring ? n_ssm_slabs : 0;
         a.ssm_ring_active = rk.active_ssm_slab;
@@ -9402,7 +9476,7 @@ private:
             launch_gdn_fused_ba_step(q, plan, a, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a, cfg.n_embd,
                                      use_dc ? beta_buf : nullptr, use_dc ? g_buf : nullptr,
                                      rk.tree_active ? rk.d_gdn_tree_S : nullptr, rk.tree,
-                                     quality_mode != QualityMode::Lossless && gdn_fused_v2);
+                                     quality_mode != QualityMode::Lossless && gdn_fused_v2 && !wide_dcgdn_on);
         } else if (rk.tree_active) {
             if (S == 128) ::b70::gdn_fused::launch_step_tree<128>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
             else          ::b70::gdn_fused::launch_step_tree<64>(q, plan, a, rk.d_gdn_tree_S, rk.tree);
@@ -9455,13 +9529,14 @@ private:
 
     // DC-GDN partial-accept replay (Wave-8B; generalises the MTP=1 M=1 replay): the active SSM slab still
     // holds S_0, untouched by the verify (which wrote only S_M to the other slab). Feed the first k stored
-    // verify rows (q/k/v/g/beta, MV_MAX-strided slices) through the recurrence in place. Lossless mode
-    // uses the verify reduction order. Balanced and Speed can use the ESIMD reduction.
+    // verify rows (q/k/v/g/beta, gdn_replay_rows-strided slices) through the recurrence in place. Lossless mode
+    // uses the verify reduction order, as does a wide graph in every mode (its state must match the batched wide steps).
+    // Balanced and Speed can otherwise use the ESIMD reduction.
     // Wave-8I: row_map4 != 0 replays the verify rows of a DDTree path (step j reads stored row nibble j).
     void replay_gdn_rank(int r, int k, uint32_t row_map4 = 0u) {
         if (k <= 0) return;
         static const bool use_replay_esimd = env_flag("B70_GDN_REPLAY_ESIMD", true);
-        const bool lossless_mode = quality_mode == QualityMode::Lossless;
+        const bool lossless_mode = quality_mode == QualityMode::Lossless || wide_dcgdn_on;
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -9471,12 +9546,7 @@ private:
         for (int l = 0; l < n_trunk; ++l) {
             const auto& lw = rk.layers[l];
             if (!lw.is_recurrent) continue;
-            float* rp = rk.d_gdn_replay_buf + static_cast<size_t>(lw.rec_idx) * gdn_replay_layer_stride;
-            float* q_buf    = rp;
-            float* k_buf    = q_buf + static_cast<size_t>(MV_MAX) * qk_dim;
-            float* v_buf    = k_buf + static_cast<size_t>(MV_MAX) * qk_dim;
-            float* g_buf    = v_buf + static_cast<size_t>(MV_MAX) * v_dim_loc;
-            float* beta_buf = g_buf + static_cast<size_t>(MV_MAX) * hv_local;
+            const auto [q_buf, k_buf, v_buf, g_buf, beta_buf] = gdn_replay_slice(rk, lw);
             ScopedProfSink _(pr, "mtp_gdn_replay", 2.0 * ssm_state_bytes);
             const auto work = load_gdn_work(r, ssm_layer(rk, lw, rk.active_ssm_slab));
             float* ssm_ptr = work.state;
@@ -9493,6 +9563,37 @@ private:
                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4);
             }
             work.store(q, 1);
+        }
+    }
+
+    // Wave-41A: the replay of a wide deferred-commit verify. The active slab of a slot that kept only part of its rows
+    // still holds S_0: run its kept rows through the recurrence in place, one launch per layer for all such slots.
+    // Bit-identical to the state the ring layout stores for that row, in every quality mode.
+    void replay_wide_gdn_rank(int r, const int32_t* slots, const int* offsets, const int* accepted, int B) {
+        static_assert(MAX_WIDE_MTP_SLOTS <= m7::gdn::Batch::kMaxSpans && MAX_WIDE_SLOTS <= m7::gdn::Batch::kMaxTotalRows);
+        const auto spans = m7::gdn::replay_spans(slots, offsets, accepted, B, slot_ssm_slab.data());
+        if (spans.count == 0) return;
+        auto& rk = ranks[r];
+        ProfAccum* pr = prof_for_rank(r);
+        for (int l = 0; l < n_trunk; ++l) {
+            const auto& lw = rk.layers[l];
+            if (!lw.is_recurrent) continue;
+            const auto kept = gdn_replay_slice(rk, lw);
+            m7::gdn::ReplayArgs a;
+            a.k = kept.k;
+            a.v = kept.v;
+            a.g = kept.g;
+            a.beta = kept.beta;
+            a.ssm_state = ssm_layer(rk, lw);
+            a.ssm_snap_stride = ssm_snap_stride;
+            a.H_k = hk_local;
+            a.H_v = hv_local;
+            a.hv_offset = gdn_shard_qk ? 0 : (r * hv_local);
+            a.hf_v_per_k = cfg.hf_gdn_grouped ? (H_v / H_k) : 0;
+            a.state_f16 = gdn_state_f16();
+            ScopedProfSink _(pr, "mtp_gdn_replay", 2.0 * spans.count * static_cast<double>(ssm_layer_size()) * ssm_bytes());
+            if (S == 128) m7::gdn::launch_replay<128>(devs[r].q, a, spans);
+            else          m7::gdn::launch_replay<64>(devs[r].q, a, spans);
         }
     }
 
@@ -11464,7 +11565,7 @@ private:
     void run_mtp_layers_rank_impl(int r, const int32_t* tokens, const float* h_in_dev, int M, int mtp_pos0,
                                   bool compute_last_logit, int32_t* out_draft_tok, PreAttnArFn&& pre_attn_ar,
                                   ArgmaxProbResult* out_prob = nullptr, bool wide = false, int draft_j = -1,
-                                  const sycl::float2* mrope_cs_sn = nullptr, SingleSlotTarget target = {0, -1}) {
+                                  const sycl::float2* mrope_cs_sn = nullptr, SingleSlotTarget target = {0, -1, -1}) {
         if (M > MAX_PREFILL_CHUNK) throw std::length_error("Qwen4: MTP staging capacity exceeded");
         validate_token_ids(tokens, M, cfg.vocab_size);
         if (!wide) ensure_vmm_kv_rank(r, target.slot, mtp_pos0 + M); // wide draft/resync already staged by slot
@@ -12090,7 +12191,7 @@ private:
                                     bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false,
                                     bool retain_ple_upload = false, AfterInitFn after_init_hook = nullptr,
                                     const std::vector<PictureSpan>* picture_spans = nullptr,
-                                    SingleSlotTarget target = {0, -1}, int df2_skip = 0) {
+                                    SingleSlotTarget target = {0, -1, -1}, int df2_skip = 0) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
         ProfAccum* pr = prof_for_rank(r);
@@ -12546,7 +12647,7 @@ private:
                                const int32_t* slots = nullptr, const int32_t* pos_arr = nullptr,
                                bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false,
                                bool retain_ple_upload = false, const std::vector<PictureSpan>* picture_spans = nullptr,
-                               SingleSlotTarget target = {0, -1}, int df2_skip = 0) {
+                               SingleSlotTarget target = {0, -1, -1}, int df2_skip = 0) {
         run_trunk_layers_rank_impl(r, tokens, M, pos0, save_snaps, ple_rows, ple_already_prefetched,
                                    async_ple_inflight, []() noexcept {}, slots, pos_arr, wide, ple_row_start,
                                    skip_df2_tap, retain_ple_upload, nullptr, picture_spans, target, df2_skip);
@@ -12570,7 +12671,7 @@ private:
         if (n_rec_layers > 0) {
             if (rk.dc_used) {
                 rk.dc_used = false;
-                if (dcgdn_on) {
+                if (deferred_gdn()) {
                     if (k_accept == M_ver) rk.active_ssm_slab ^= 1;
                     else replay_gdn_rank(r, k_accept);
                 } else if (k_accept == 2) {          // legacy MTP=1 lazy-M2 (M_ver == 2)
@@ -12692,7 +12793,7 @@ private:
     // F/G and WC share the PLE staging lifetime, flat trunk, TP reductions and final-row head.
     int32_t run_prefill_chunk(const int32_t* tokens, int M, int pos0, bool compute_logits,
                               const std::vector<PictureSpan>* picture_spans, int df2_skip_rows,
-                              SingleSlotTarget target = {0, -1}) {
+                              SingleSlotTarget target = {0, -1, -1}) {
         const bool slot_prefill = target.state_slab >= 0;
         const bool skip_df2_tap = df2_skip_rows >= M;
         const int tap_start = slot_prefill ? df2_skip_rows : 0;
@@ -12882,7 +12983,7 @@ private:
     void wide_reset_slot(int slot, bool preserve_slab) {
         const bool reused = !slot_token_history[slot].empty();
         slot_token_history[slot].clear();
-        if (!preserve_slab) slot_active_slab[slot] = 0;
+        if (!preserve_slab) slot_active_slab[slot] = slot_ssm_slab[slot] = 0;
         slot_has_mtp_h[slot] = false;
         df2_slots[slot] = {};
         if (slot == 0) {
@@ -13165,6 +13266,7 @@ private:
         std::array<int32_t, MAX_WIDE_SLOTS> sync_tokens{}, sync_slots{}, sync_pos{};
         std::array<int, MAX_WIDE_SLOTS> prev_rows{};
         int count = 0;
+        if (wide_dcgdn_on && n_rec_layers > 0) replay_wide_gdn_rank(r, slots, offsets, accepted, B);
         if (df2) {
             if (wide_df2_batch_on && B >= 2 && B <= MAX_WIDE_MTP_SLOTS) {
                 std::array<qdf2::BatchInjectDesc, MAX_WIDE_MTP_SLOTS> inj{};
@@ -13222,7 +13324,10 @@ private:
             const int first = offsets[b], slot = slots[first], last = first + accepted[b];
             if (slot == 0) {
                 const int active = (slot_active_slab[0] + accepted[b]) % n_state_slabs;
-                rk.active_ple_slab = rk.active_conv_slab = rk.active_ssm_slab = active;
+                rk.active_ple_slab = rk.active_conv_slab = active;
+                // advance_wide_slots() moves slot_ssm_slab after every rank has committed.
+                rk.active_ssm_slab = wide_dcgdn_on
+                    ? m7::gdn::next_ssm_slab(slot_ssm_slab[0], offsets[b + 1] - first, 1 + accepted[b]) : active;
             }
             // In W every completed row usually belongs to the next physical slot.
             int end = b + 1;
@@ -13244,6 +13349,9 @@ private:
             if (offsets[b] == offsets[b + 1]) continue;
             const int first = offsets[b], slot = slots[first], pos = positions[first];
             slot_active_slab[slot] = (slot_active_slab[slot] + accepted[b]) % n_state_slabs;
+            // Full accept: S_M is in the spare slab. One row and partial accepts left the committed state in place.
+            const int M_s = offsets[b + 1] - first, k_s = 1 + accepted[b];
+            if (wide_dcgdn_on && M_s >= 2 && k_s == M_s) slot_ssm_slab[slot] ^= 1;
             slot_has_mtp_h[slot] = mtp_draft > 0;
             if (df2 && pos < df2_slots[slot].keep_from)
                 df2_slots[slot].valid_from = std::min(df2_slots[slot].keep_from, pos + accepted[b] + 1);
@@ -13344,8 +13452,10 @@ private:
         }
         slot_lcp_armed[slot] = false;
         const int state_slab = spec ? slot * n_state_slabs + slot_active_slab[slot] : slot;
+        const int ssm_slab = slot_ssm_slab_idx(slot);
         if (pos == 0) {
-            // GDN pools are [slab][recurrent layer][state]. PLE has a separate pool per layer.
+            // GDN pools are [slab][recurrent layer][state], with their own slab counts per slot.
+            // PLE has a separate pool per layer and shares the conv ring's index.
             const size_t slab = static_cast<size_t>(state_slab);
             const size_t ple_stride = static_cast<size_t>(hc_dim) * 9;
             for (int r = 0; r < tp; ++r) {
@@ -13353,7 +13463,7 @@ private:
                 auto& q = devs[r].q;
                 if (n_rec_layers > 0) {
                     q.memset(rk.d_conv_state_slab + slab * conv_snap_stride, 0, conv_snap_stride * sizeof(float));
-                    q.memset(ssm_at(rk.d_ssm_state_slab, slab * ssm_snap_stride), 0, ssm_snap_stride * ssm_bytes());
+                    q.memset(ssm_at(rk.d_ssm_state_slab, size_t(ssm_slab) * ssm_snap_stride), 0, ssm_snap_stride * ssm_bytes());
                 }
                 if (has_ple) {
                     for (int l = 0; l < n_trunk; ++l) {
@@ -13370,7 +13480,8 @@ private:
         {
             // Restore the decode wire before computing the same cache key as WR.
             PrefillWireGuard wire(in_prefill_chunk, true);
-            predicted = run_prefill_chunk(toks, rows, pos, !skip_head, nullptr, df2_skip, {slot, state_slab});
+            predicted = run_prefill_chunk(toks, rows, pos, !skip_head, nullptr, df2_skip,
+                                          SingleSlotTarget{slot, state_slab, ssm_slab});
         }
         auto& hist = slot_token_history[slot];
         hist.resize(static_cast<size_t>(pos));
@@ -14134,6 +14245,7 @@ public:
         if (wide_mtp_loaded()) {
             slot_has_mtp_h[0] = true;
             slot_active_slab[0] = ranks[0].active_conv_slab;
+            if (wide_dcgdn_on) slot_ssm_slab[0] = ranks[0].active_ssm_slab;
         }
         if (prompt_had_picture_) mrope_.plan_text(pos0);
         cur_pos = pos0 + final_k_accept;
@@ -14757,6 +14869,7 @@ private:
         }
 
         if (wide_spec_layout()) slot_active_slab[0] = ranks[0].active_conv_slab;
+        if (wide_dcgdn_on) slot_ssm_slab[0] = ranks[0].active_ssm_slab;
         if (prompt_had_picture_) mrope_.plan_text(pos0);
         cur_pos = pos0 + final_k;
         mtp_pos = cur_pos;
