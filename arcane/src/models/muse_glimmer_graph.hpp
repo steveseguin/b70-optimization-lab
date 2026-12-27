@@ -104,6 +104,12 @@ inline int bypass_proposal_cap(int cap, bool ddtree_active, bool ddtree_nodes_ex
     return (ddtree_active && ddtree_nodes_explicit && ddtree_nodes_cfg >= 1) ? std::min(cap, ddtree_nodes_cfg) : cap;
 }
 
+// Wave-2AJ Track A: Q8 K/V s8 DPAS eligibility. A Q4_K target opts in via B70_MUSE_Q8_KV_S8_Q4K;
+// B70_MUSE_Q8_KV_S8_DPAS=0 still disables it everywhere. Callers only invoke this on Q8_0 K/V paths.
+inline bool q8_kv_s8_eligible(bool dpas_env, bool target_all_q4k, bool allow_q4k) noexcept {
+    return dpas_env && (!target_all_q4k || allow_q4k);
+}
+
 inline bool bal_m16_reapply_needed(bool packed_m16, bool old_packed_m16,
                                    bool q4k_m16, bool old_q4k_m16) noexcept {
     return packed_m16 != old_packed_m16 || q4k_m16 != old_q4k_m16;
@@ -706,8 +712,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool gqa16_xmx_q8_ = gqa16_xmx_ && muse::env_auto_switch("B70_MUSE_GQA16_XMX_Q8");
     // Wave-2P, 1 (default) | 0: those two multiply the int8 values themselves (s8 DPAS). 0 keeps the FP16 products of Wave-2K.
     const bool q8_kv_s8_dpas_ = env_flag("B70_MUSE_Q8_KV_S8_DPAS", true);
-    // A pure Q4_K target keeps the FP16 products, whatever its kernels are.
-    bool q8_kv_s8_on() const noexcept { return q8_kv_s8_dpas_ && !target_all_q4k_; }
+    // Wave-2AJ: B70_MUSE_Q8_KV_S8_Q4K = 1 (default) | 0 keeps pure Q4_K targets on Wave-2K FP16 products.
+    const bool q8_kv_s8_q4k_ = env_flag("B70_MUSE_Q8_KV_S8_Q4K", true);
+    bool q8_kv_s8_on() const noexcept { return muse::q8_kv_s8_eligible(q8_kv_s8_dpas_, target_all_q4k_, q8_kv_s8_q4k_); }
     // Wave-2M, auto | 1 | 0. FA2_128_EXACT: prompt attention with FP16 K/V in Lossless, with the bits of the kernel it replaces, which
     // B70_FA_XMX=0 and B70_FA_XMX_EXT=0 turn off. DF2_FAST_DRAFT: in Lossless the drafter alone runs its Balanced kernels. The target
     // still checks every draft with the exact ones, so the tokens stay the same.
