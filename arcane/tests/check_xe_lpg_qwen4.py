@@ -59,7 +59,12 @@ def main():
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--chat-engine", type=Path,
                         help="Also test seven no-thinking chats formatted by this worker's CPU-only tokenizer")
+    parser.add_argument("--chunk-mib", type=int, choices=(1, 2, 4, 8, 16, 32, 64),
+                        help="Test this chunk size with a probe built using --staging-study")
+    parser.add_argument("--pipeline", action="store_true", help="Overlap reads and uploads (requires --chunk-mib)")
     args = parser.parse_args()
+    if args.pipeline and not args.chunk_mib:
+        parser.error("--pipeline requires --chunk-mib")
     data = json.loads(ORACLE.read_text(encoding="utf-8"))
     if args.log.exists():
         parser.error("Choose a new log")
@@ -74,6 +79,9 @@ def main():
     if args.chat_engine:
         chat_inputs(args.chat_engine.resolve(), args.model.resolve(), data["chats"], env)
         rows = rows + data["chats"]
+    if args.chunk_mib:
+        env["B70_XE_LPG_QWEN4_CHUNK_MIB"] = str(args.chunk_mib)
+        env["B70_XE_LPG_QWEN4_PIPELINE"] = str(int(args.pipeline))
     prompts = ["ids:" + ",".join(map(str, row["input"])) for row in rows]
     with args.log.open("xb") as stream:
         result = subprocess.run([args.probe.resolve(), args.model.resolve(), str(data["limit"]), *prompts],
@@ -81,6 +89,10 @@ def main():
     text = args.log.read_text(encoding="utf-8", errors="replace")
     print(text, file=sys.stderr)
     result.check_returncode()
+    if args.chunk_mib:
+        expected = f"STREAM_BYTES 23991738368 CHUNK_BYTES {args.chunk_mib << 20} PIPELINE {int(args.pipeline)}"
+        if expected not in text.splitlines():
+            raise ValueError("Staging configuration or uploaded byte count changed")
     compare(rows, text)
 
 

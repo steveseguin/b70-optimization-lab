@@ -22,17 +22,23 @@ BASE = "e05026103df89412b3384d071b6ab7c0f815ef2d202accbb18e3f38d49eef62d"
 GRAPH = "qwen4_xe1_probe.hpp"
 
 
-def prepare(root, scratch):
+def prepare(root, scratch, staging_study=False):
     raw = (root / "src/models/qwen4_graph.hpp").read_bytes().replace(b"\r\n", b"\n")
     if hashlib.sha256(raw).hexdigest() != BASE:
         raise SystemExit("The Qwen4 graph changed. Review and revalidate this experiment against the new source.")
     (scratch / GRAPH).write_bytes(raw)
-    patch = (HERE / "qwen4_xe1_probe.patch").read_bytes().replace(b"\r\n", b"\n")
-    subprocess.run(["git", "apply", "--no-index", "--whitespace=error-all", "--include=" + GRAPH, "-"],
-                   input=patch, cwd=scratch, check=True)
+    patches = ["qwen4_xe1_probe.patch"]
+    if staging_study:
+        patches.append("qwen4_xe1_staging.patch")
+    for name in patches:
+        patch = (HERE / name).read_bytes().replace(b"\r\n", b"\n")
+        subprocess.run(["git", "apply", "--no-index", "--whitespace=error-all", "--include=" + GRAPH, "-"],
+                       input=patch, cwd=scratch, check=True)
     generated = (scratch / GRAPH).read_bytes()
     if b"xe_lpg_qwen4::launch_ffn" not in generated or b"probeMemory" not in generated:
         raise SystemExit("Probe patch did not apply")
+    if (b"B70_XE_LPG_QWEN4_PIPELINE" in generated) != staging_study:
+        raise SystemExit("Unexpected staging configuration")
     print("Generated", GRAPH, hashlib.sha256(generated).hexdigest(), flush=True)
 
 
@@ -42,6 +48,8 @@ def main():
     parser.add_argument("--build-dir", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true", help="Check the source pin and patch only")
+    parser.add_argument("--staging-study", action="store_true",
+                        help="Allow chunk-size and double-buffer experiments in the private probe")
     args = parser.parse_args()
     root = args.arcane.resolve(strict=True)
     build = (args.build_dir or root / "build/windows-xe-lpg").resolve()
@@ -49,7 +57,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="qwen4-xe1-") as folder:
         scratch = Path(folder)
-        prepare(root, scratch)
+        prepare(root, scratch, args.staging_study)
         if args.prepare_only:
             shutil.copyfile(scratch / GRAPH, output / GRAPH)
             return

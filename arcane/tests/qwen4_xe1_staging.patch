@@ -1,0 +1,73 @@
+--- a/qwen4_xe1_probe.hpp
++++ b/qwen4_xe1_probe.hpp
+@@ -2139,6 +2139,15 @@
+     // Windows has no per-view release_pages. Read directly into the reusable
+     // staging allocation to avoid faulting a second 24 GB of mapped weights.
+     size_t probeStreamBytes = 0;
++    // Optional pipelined host staging. Only the scratch Windows probe sees these controls.
++    static size_t probeChunkBytes() {
++        const char* setting = std::getenv("B70_XE_LPG_QWEN4_CHUNK_MIB");
++        if (!setting) return size_t(16) << 20;
++        for (int size : {1, 2, 4, 8, 16, 32, 64})
++            if (std::to_string(size) == setting) return size_t(size) << 20;
++        throw std::invalid_argument("Use a 1, 2, 4, 8, 16, 32 or 64 MiB chunk");
++    }
++    static bool probePipeline() { return env_flag("B70_XE_LPG_QWEN4_PIPELINE", false); }
+     DevWeight probeUpload(DeviceContext& d, const TensorInfo& ti,
+                           std::vector<uint8_t>& stage, const MappedFile* mf) {
+         if (!mf || !mf->data || mf != ti.file_ptr || !ti.host_ptr || stage.empty())
+@@ -2156,13 +2165,37 @@
+         w.expert_bytes = w.row_bytes * static_cast<size_t>(w.N);
+         w.nbytes = ti.nbytes;
+         w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
+-        const size_t cap = std::min(stage.size(), size_t{16} << 20);
+-        for (size_t off = 0; off < w.nbytes;) {
+-            const size_t n = std::min(cap, w.nbytes - off);
+-            mf->read_at(stage.data(), n, (ptr - base) + off);
+-            d.q.memcpy(w.ptr + off, stage.data(), n);
+-            d.q.wait_and_throw();  // No outstanding reader when reusing or freeing the buffer.
+-            off += n;
++        const size_t cap = probeChunkBytes();
++        const size_t slots = probePipeline() ? 2 : 1;
++        if (stage.size() < cap * slots) stage.resize(cap * slots);
++        if (w.nbytes <= cap || slots == 1) {
++            for (size_t off = 0; off < w.nbytes;) {
++                const size_t n = std::min(cap, w.nbytes - off);
++                mf->read_at(stage.data(), n, (ptr - base) + off);
++                d.q.memcpy(w.ptr + off, stage.data(), n);
++                d.q.wait_and_throw();
++                off += n;
++            }
++        } else {
++            // Refill the other half while the previous copy is in flight.
++            // The same slot must not be overwritten until its own event has completed.
++            std::array<sycl::event, 2> copies;
++            try {
++                size_t issued = 0;
++                for (size_t off = 0; off < w.nbytes; ++issued) {
++                    const size_t i = issued % slots;
++                    if (issued >= slots) copies[i].wait_and_throw();
++                    uint8_t* buf = stage.data() + i * cap;
++                    const size_t n = std::min(cap, w.nbytes - off);
++                    mf->read_at(buf, n, (ptr - base) + off);
++                    copies[i] = d.q.memcpy(w.ptr + off, buf, n);
++                    off += n;
++                }
++                d.q.wait_and_throw();
++            } catch (...) {
++                d.q.wait();
++                throw;
++            }
+         }
+         probeStreamBytes += w.nbytes;
+         return w;
+@@ -2675,7 +2708,8 @@
+ #endif
+
+         probeLoaded=devs.at(0).total_vram_bytes; probeMemory("trunk");
+-        std::fprintf(stderr, "STREAM_BYTES %zu CHUNK_BYTES %zu\n", probeStreamBytes, stage.size());
++        std::fprintf(stderr, "STREAM_BYTES %zu CHUNK_BYTES %zu PIPELINE %d\n",
++                     probeStreamBytes, probeChunkBytes(), int(probePipeline()));
+         finish_init_runtime_buffers(total_layers_to_load);
+         attach_dflash();
+         ple_vram_init();
