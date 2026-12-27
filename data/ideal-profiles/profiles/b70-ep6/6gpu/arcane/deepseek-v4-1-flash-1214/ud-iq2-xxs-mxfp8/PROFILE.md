@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash 1214 on six B70s
 
+For a measured 2,048-token run, see the [stage gaps and optimization guide](../../../../../../../inference-results/README.md). The generic examples below use different chunk sizes and acceptance assumptions.
+
 Use [rank memory](ranks.csv) to check placement, [operations](operations.csv) to find expensive stages and [directed transfers](links.csv) to identify traffic to measure. Run these commands in `data/ideal-profiles` with Python 3.9+ and Node 22+. They work offline without weights.
 
 ```sh
@@ -33,15 +35,42 @@ The [pinned GGUF directory](../../../../../../models/deepseek-v4-1-flash-1214/me
 | Work at one slot, FP16 KV | Serial stages | Hide lookup and upload | Ideal resource overlap |
 | --- | ---: | ---: | ---: |
 | Plain decode, both modes | 64.43 | 65.53 | 273.56 |
-| DSpark decode, both modes | 156.76 | 166.31 | 457.75 |
-| Lossless prefill slice | 525.55 | 601.75 | 2,567.48 |
-| Balanced prefill slice | 719.10 | 869.80 | 2,567.48 |
+| DSpark decode, both modes | 156.76 | 166.30 | 457.75 |
+| Lossless prefill slice | 525.52 | 601.71 | 2,567.48 |
+| Balanced prefill slice | 719.03 | 869.71 | 2,567.48 |
 
 Decode starts after 2,048 tokens. The full-width DSpark case proposes five, verifies six target rows and commits four. [Sensitivity](sensitivity.csv) varies acceptance, prefix length, routing, staging, link speed, storage and host unpacking. Adaptive widths, trees and early exits require a trace. Prefill represents a final 128-row slice with a 1,920-token prefix. Do not multiply it into an end-to-end prompt time.
 
 [Per-rank work](usage.csv) counts each touched packed weight once per group, distinct experts up to shard capacity, FP16 KV reads and approximate matrix FLOPs. The spread case cycles assignments across ranks. The skew test sends all hits in a layer to one remote peer. The model budgets a pull per active peer row and one FP32 return per remote hit. Streams follow layer owners. Mirror and head traffic are payload estimates. Check actual coalescing, candidate counts, partial reductions and transfer precision against a trace.
 
 The [calculator](../../../../../../ep6.mjs) takes the slower of compute and read time per rank, the slowest rank per parallel group, then adds dependent groups. Balanced prefill allows matrix throughput. Decode and verification use the same vector proxy in both modes. The serial column adds link, host and random-read time. The next column overlaps lookup and upload with the rest. [Resource overlap](resources.csv) takes the largest resource total without layer dependencies. All three use the same traffic assumptions. They omit kernel gaps, dequantization, most elementwise work, contention outside the modeled fabric and runtime overhead.
+
+## Compare a complete request
+
+Run `node ep6.mjs sequence rates.local.json request.json result.json` with a fresh output path. This example models one slot with a fresh prompt, four fixed-width prefill chunks and full DSpark acceptance.
+
+```json
+{
+  "mode": "balanced",
+  "inputTokens": 2048,
+  "outputTokens": 32,
+  "prefillChunk": 512,
+  "rowCone": true,
+  "steps": [[6,6], [6,6], [6,6], [6,6], [6,6], [1,1]]
+}
+```
+
+Set `steps` to null for plain decode. For linear DSpark, provide each pair as [target rows verified including the anchor, tokens committed]. Prefill produces the first output. Five complete steps emit 30 more tokens. The final single row emits the 32nd token without drafting. Replace the example with actual widths and commits before comparing times. Use `rowCone: false` for full depth. Variable chunk ramps, empty drafts and branching trees need separate traces.
+
+The sequence model assumes resident weights, FP16 KV and standard Arcane mode settings. Balanced allows matrix execution during verification, FP16 expert pulls and FP16 returns except the first layer's FP32 return. Lossless and draft expert traffic use FP32. These mode assumptions replace the slice's pull-width setting. Each Markov column budgets another W2 read. Compute peaks and serialized transfers still give a scenario estimate.
+
+Compare `prefill.serialUs` to first-token time and `decode.serialUs` to the remaining generation time after converting units. For Arcane's cumulative log counters, sum both phases across all requests including warmups. `expertOutputBytes` matches the definition of `ep exchange`, which includes local outputs and excludes pulls. `remoteExpertBytes` estimates remote pulls and returns under even routing. Use a transfer trace for actual link utilization.
+
+## Rank stage gaps
+
+For a separate diagnostic run with `B70_DSV41_BLOCK_PROFILE=1`, keep the harness JSON beside its matching `.stderr.log`. Run `node ep6.mjs gaps rates.local.json request.json diag.json gaps.json`. Use the same fresh prompt and step schedule for warmup and every timed repetition. Check the actual step order against the request. The tool checks aggregate counters and compares the median warmed stage times with the modeled target work.
+
+Start with the largest positive `gapMs`. The stage timers combine prefill, verification and ordinary decode. Only the model splits those phases. Shared kernel costs are divided by bytes or FLOPs according to the limiting resource. Draft execution, tap injection and asynchronous disk service have separate budgets. Profiling adds waits and can disable overlap. Confirm a candidate improvement with unprofiled runs and exact output checks.
 
 ## Check on the host
 

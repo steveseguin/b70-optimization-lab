@@ -1,0 +1,42 @@
+name: Inference profiles
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['data/ideal-profiles/**', 'data/inference-results/**', '.github/workflows/inference-profiles.yml']
+  pull_request:
+    paths: ['data/ideal-profiles/**', 'data/inference-results/**', '.github/workflows/inference-profiles.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      UV_THREADPOOL_SIZE: '2'
+      NODE_OPTIONS: --v8-pool-size=2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            data/ideal-profiles
+            data/inference-results
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify evidence and regenerate budgets on CPU
+        working-directory: data/ideal-profiles
+        run: |
+          python3 -B reference.py verify
+          node ep6.mjs check
+          python3 -B feedback.py check ../inference-results
+          python3 -B feedback.py review ../inference-results "$RUNNER_TEMP/profiles" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inference-profiles
+          retention-days: 30
+          path: ${{ runner.temp }}/profiles

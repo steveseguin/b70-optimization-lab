@@ -47,6 +47,8 @@ For either type of record, enter `warmups`, `status` as `measured`, `profiled` a
 
 ## Check, group and contribute
 
+Use the [lab workflow](../inference-results/README.md) to automate Arcane EP6 collection, rebuild reports and submit data for forecast review. Other hardware can use the same packed records without an Arcane trace.
+
 ```sh
 python3 benchmark.py check run.json
 python3 benchmark.py pack run.json submissions

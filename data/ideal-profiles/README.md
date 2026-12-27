@@ -1,5 +1,7 @@
 # Ideal inference profiles
 
+Start with the [measured six-card gaps and per-layer budgets](../inference-results/README.md) to choose an optimization, rerun the benchmark or contribute a new result. See the [single-card hardware sweep](../inference-results/hardware/intel-b70-230w-20261227/README.md) for a separate bandwidth and launch cross-check.
+
 For **six B70s**, open [DeepSeek V4.1 Flash 1214](profiles/b70-ep6/6gpu/arcane/deepseek-v4-1-flash-1214/ud-iq2-xxs-mxfp8/PROFILE.md) for per-rank weights, expert traffic, NVMe reads and DSpark scenarios. To [measure a system or contribute results](MEASURE.md), use the same record format on any inference hardware.
 
 Choose a profile for the [Intel Arc Pro B70 at 230 W](hardware/intel-b70-230w/README.md). The board rates are measured. The table gives **modeled decode in tokens/s** and first-token latency. The last two columns add delay per logical stage to test sensitivity. Real kernels can fuse or split stages, so the empty-queue gap cannot be applied directly to a model.
