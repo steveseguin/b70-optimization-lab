@@ -1,0 +1,322 @@
+{
+  "wave": "Wave-2AG",
+  "date": "2026-12-27",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (BMG-G31, card 0, 32 GiB GDDR6)",
+  "engine": "arcane/build/b70_engine",
+  "draft": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+  "kv_default": "f16",
+  "ctx": 8192,
+  "models": "opus=claude-opus-5-6(impl) kimi=k3.2-flash(receipts) astra=gpt-6.3-astra(high-audit) carbon=pro(scout,audit)",
+  "playbook": "updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)",
+  "scope": {
+    "translation_unit": "muse_tu.o ONLY",
+    "modified_files": [
+      "arcane/src/models/muse_glimmer_graph.hpp",
+      "arcane/src/models/muse_glimmer_dflash.hpp (+7 lines GGML_Q2_0)",
+      "arcane/tests/test_muse_glimmer_stage1_cpu.cpp",
+      "arcane/tests/bench_muse_suite.py (extract_user_reply + audit P1/P2 fixes)"
+    ],
+    "summary": [
+      "Universal quant admission across heterogeneous GGUF mixes (Q5_K/Q4_K/Q6_K/Q2_0/I-quants) with clean Xe-LPG rejection of unsupported Q2_0",
+      "Drafter GGML_Q2_0 support (+7 lines in muse_glimmer_dflash.hpp) enabling GSQ-RCO-IQ3_XXS (Q2_0=8 tensors) DFlash2",
+      "B70_MUSE_TARGET_CONST_SM=1 default: precomputed constant FP32 s/m products (d*s and -(dmin*m)) in VNNI tile packing, 0-ULP exact, =0 rollback switch",
+      "bench_muse_suite.py extract_user_reply(): extracts final to=user<|message|> reply after to=self private reasoning before NIAH/toolcall grading"
+    ]
+  },
+  "binary": {
+    "sha256": "2e5dfa71f97f882547e8446d7719e9eda9cec9377541c72133310bb16ebcdeae",
+    "baseline_wave2af_sha256": "e8367faba9f8dc84524ff58edd98db0d46d839f61717b3f84fd6c5bb63a844c9",
+    "dual_installed_paths": [
+      "arcane/build/b70_engine",
+      "~/.local/bin/b70_engine"
+    ],
+    "BUILD_RC": 0,
+    "build_seconds": 695,
+    "tus_reused": "7/8 (muse_tu.o ONLY recompiled)"
+  },
+  "zeinfo": {
+    "sha256": "2e5dfa71f97f882547e8446d7719e9eda9cec9377541c72133310bb16ebcdeae",
+    "baseline_sha256": "e8367faba9f8dc84524ff58edd98db0d46d839f61717b3f84fd6c5bb63a844c9",
+    "images": 64,
+    "kernels": 6032,
+    "kernels_delta": 0,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 17,
+    "private_delta": 0,
+    "thread_buffer_kernels": 42,
+    "thread_buffer_delta": 0,
+    "new_or_changed": []
+  },
+  "audits": {
+    "carbon_pro": {
+      "id": "8110220f",
+      "verdict": "PASS_WITH_FIXES",
+      "cpp": "0 P0, 0 P1, 4 P2",
+      "bench_muse_suite_py": "5 P1 + P2s"
+    },
+    "codex_astra": {
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "verdict": "BLOCK",
+      "totals": "0 P0, 8 P1 (1 C++, 7 Python), 4 P2"
+    },
+    "disposition": {
+      "folded": "All Python P1/P2 fixes and C++ P2 fixes folded",
+      "const_sm_decision": "Planning decision kept B70_MUSE_TARGET_CONST_SM=1 default: precomputed FP32 d*s and -(dmin*m) products are 0-ULP exact (verified on UD-Q4_K_XL with df2_parity=True and O mode 0/1/0/2/0 all exact 0abe7f8786bb); B70_MUSE_TARGET_CONST_SM=0 rollback documented"
+    }
+  },
+  "tests": {
+    "stage1_cpu": {
+      "bmg": {
+        "pass": true,
+        "quants": ["UD-Q5_K_XL", "UD-Q4_K_XL", "GSQ-RCO-IQ3_XXS"]
+      },
+      "xe_lpg": {
+        "pass": true,
+        "admitted": "14 proj / 21 embed",
+        "rejected": ["GGML_Q2_0"]
+      },
+      "asan_ubsan": "PASS"
+    },
+    "test_muse_2ae_policy_bypass_cpu": "521/521 PASS",
+    "test_muse_2o_ddtree_graft_cpu": "3082/3082 PASS",
+    "icpx_fsyntax_only": {
+      "bmg_errors": 0,
+      "xe_lpg_errors": 0
+    }
+  },
+  "quants": {
+    "UD-Q5_K_XL": {
+      "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+      "model_bytes": 21777060128,
+      "vram_gib": {"plain": 20.81, "df2": 22.63},
+      "plain_load_s": 7.127,
+      "plain_load_phases": "target_raw=5.124s target_q8p=0.669s repack_kq=0.161s draft=0.000s total=5.967s (fast_load=on)",
+      "golden": {
+        "pass": true,
+        "df2_parity": true,
+        "expected_shas_matched": true,
+        "shas": {
+          "code": "dfddca5525e4",
+          "math": "6b8fa94bc693",
+          "prose": "2876ef1b54c0",
+          "P2048_prose": "72bbf20b2ce6",
+          "P4096_prose": "e3e04cea2f5e",
+          "df2_ll_math_g128": "41873888adcf"
+        },
+        "note": "6/6 SHAs exact (5 plain Lossless + 1 Lossless DF2 math g128); df2_parity checks exact token-ID prefix parity of DF2 Lossless (g128) against plain Lossless"
+      },
+      "plain_ll_prefill_tok_s": {
+        "code": 583.978,
+        "math": 718.335,
+        "prose": 660.744,
+        "P2048_prose": 838.42,
+        "P4096_prose": 820.365
+      },
+      "plain_ll_decode_tok_s": {
+        "code": 25.224,
+        "math": 25.244,
+        "prose": 25.244,
+        "P2048_prose": 31.939,
+        "P4096_prose": 23.441
+      },
+      "df2_ll_math_g128_decode_tok_s": 90.013,
+      "ood": {
+        "pass": true,
+        "overall_mean_tok_s": {"lossless": 55.514, "balanced": 128.584, "speed": 126.175},
+        "ood_subset_mean_tok_s": {"lossless": 55.595, "balanced": 129.797, "speed": 128.231}
+      },
+      "sampled": {
+        "pass": true,
+        "kv": "f16",
+        "balanced": {"mean_tok_s": 114.669, "distinct_2": 0.869},
+        "speed": {"mean_tok_s": 119.552, "distinct_2": 0.864}
+      },
+      "longctx_post_extract_user_reply": {
+        "source": "/tmp/w2ag_suite_q5_p2.json",
+        "pass": true,
+        "f16_lossless": [
+          {"ctx": 8192, "prefill_tok_s": 791.316, "decode_tok_s": 23.861, "niah_hit": true, "reply_preview": "BLUE-FALCON-7429"},
+          {"ctx": 32768, "prefill_tok_s": 746.069, "decode_tok_s": 21.703, "niah_hit": true, "reply_preview": "BLUE-FALCON-7429"}
+        ],
+        "q8_0_balanced_compressed_kv_lossy_labeled": [
+          {"ctx": 8192, "prefill_tok_s": 1957.373, "decode_tok_s": 24.662, "niah_hit": true, "reply_preview": "BLUE-FALCON-7429"},
+          {"ctx": 32768, "prefill_tok_s": 1786.646, "decode_tok_s": 24.084, "niah_hit": true, "reply_preview": "BLUE-FALCON-7429"}
+        ],
+        "niah_f16_hits": "4/4 across f16+q8_0 rows in p2 (2/2 f16 rows)"
+      },
+      "toolcall_post_extract_user_reply": {
+        "source": "/tmp/w2ag_suite_q5_p2.json",
+        "pass": true,
+        "json_valid": "6/6",
+        "schema_pass": "6/6",
+        "pre_fix_raw_grader": "json_valid=1/6 schema_pass=1/6 (grader read raw to=self reasoning prefix instead of to=user final answer)"
+      },
+      "section_status": "golden/ood/sampled PASS in run 1; longctx/toolcall PASS 4/4 + 6/6 in post-extract_user_reply run 2 (initial aggregate pass=false solely from pre-fix raw-reply toolcall grader)"
+    },
+    "UD-Q4_K_XL": {
+      "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+      "model_bytes": 15686273120,
+      "full_suite_pass": true,
+      "sections_pass": "5/5 PASS in one run",
+      "load_header_discovery": {
+        "quant_histogram": "Q4_K=418 (uniform Q4_K)",
+        "vnni_packed_matrices": 417,
+        "const_sm": 417,
+        "int8_dpas": "balanced p32, speed p256",
+        "plain_load_s": 4.88,
+        "df2_load_s": 10.9,
+        "suite_plain_a_load_s": 5.934,
+        "suite_df2_ll_load_s": 11.01
+      },
+      "vram_gib": {"plain": 14.37, "df2": 16.19},
+      "golden": {
+        "pass": true,
+        "df2_parity": true,
+        "shas": {
+          "code": "6c48b26035f1",
+          "math": "99a6573e921d",
+          "prose": "8696824e2324",
+          "P2048_prose": "0f095ae84a0d",
+          "P4096_prose": "e3e04cea2f5e",
+          "df2_ll_math_g128": "580691e9c241"
+        },
+        "note": "df2_parity=True (exact token-ID prefix parity vs plain Lossless); df2_ll_math_g128 text sha12 covers 128 tokens vs 256 for plain math"
+      },
+      "plain_ll_prefill_tok_s": {
+        "code": 612.119,
+        "math": 725.849,
+        "prose": 713.295,
+        "P2048_prose": 766.166,
+        "P4096_prose": 751.807
+      },
+      "plain_ll_decode_tok_s": {
+        "code": 36.024,
+        "math": 36.058,
+        "prose": 36.007,
+        "P2048_prose": 45.28,
+        "P4096_prose": 33.322
+      },
+      "df2_ll_math_g128_decode_tok_s": 67.301,
+      "ood": {
+        "pass": true,
+        "overall_mean_tok_s": {"lossless": 63.423, "balanced": 140.375, "speed": 171.192},
+        "ood_subset_mean_tok_s": {"lossless": 63.891, "balanced": 142.127, "speed": 174.369}
+      },
+      "sampled": {
+        "pass": true,
+        "kv": "f16",
+        "balanced": {"mean_tok_s": 132.029, "distinct_2": 0.874},
+        "speed": {"mean_tok_s": 146.0, "distinct_2": 0.874}
+      },
+      "longctx": {
+        "pass": true,
+        "f16_lossless": [
+          {"ctx": 8192, "prefill_tok_s": 735.261, "decode_tok_s": 33.15, "niah_hit": true, "reply_preview": "BLUE-FALCON-7429"},
+          {"ctx": 32768, "prefill_tok_s": 699.27, "decode_tok_s": 29.153, "niah_hit": true, "reply_preview": "BLUE-FALCON-7429"}
+        ],
+        "q8_0_balanced_compressed_kv_lossy_labeled": [
+          {"ctx": 8192, "prefill_tok_s": 1665.308, "decode_tok_s": 33.643, "niah_hit": true, "reply_preview": "BLUE-FALCON-7429"},
+          {"ctx": 32768, "prefill_tok_s": 1319.378, "decode_tok_s": 29.53, "niah_hit": true, "reply_preview": "BLUE-FALCON-7429"}
+        ]
+      },
+      "toolcall": {
+        "pass": true,
+        "json_valid": "6/6",
+        "schema_pass": "6/6"
+      }
+    },
+    "GSQ-RCO-IQ3_XXS": {
+      "model": "/home/steve/.local/share/b70/models/ISTA-DASLab--Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+      "tokenizer_ggml_pre": "llama4",
+      "quant_types_count": 14,
+      "quant_type_histogram": {
+        "BF16": 1,
+        "IQ1_M": 13,
+        "IQ1_S": 11,
+        "IQ2_S": 48,
+        "IQ2_XS": 22,
+        "IQ2_XXS": 19,
+        "IQ3_S": 65,
+        "IQ3_XXS": 61,
+        "IQ4_XS": 9,
+        "Q2_0": 8,
+        "Q2_K": 23,
+        "Q3_K": 30,
+        "Q4_K": 4,
+        "Q8_0": 104
+      },
+      "load_s_range": "2.65-5.77s",
+      "vram_gib": {"plain": 12.29, "df2": 14.11},
+      "plain_det": true,
+      "df2_parity": true,
+      "faults": 0,
+      "plain_ll_shas": {
+        "code": "f674b5accbd7",
+        "math": "5df2cb69ccca",
+        "prose": "ff7dd172c108"
+      },
+      "headline_decode_tok_s": {"plain_ll": 6.83, "df2_ll": 11.21, "df2_balanced_code": 7.96},
+      "arms_detail": {
+        "plain_ll_a": {"load_s": 4.523, "code_tok_s": 6.83, "math_tok_s": 6.827, "prose_tok_s": 6.828},
+        "plain_ll_b": {"load_s": 4.644, "code_tok_s": 6.824, "math_tok_s": 6.825, "prose_tok_s": 6.823},
+        "df2_ll": {"load_s": 5.609, "math_tok_s": 11.21, "math_sha12": "5df2cb69ccca", "note": "math sha12 matches plain Lossless 5df2cb69ccca"},
+        "df2_balanced": {"load_s": 5.688, "code_tok_s": 7.962, "math_tok_s": 11.231, "prose_tok_s": 6.338},
+        "df2_speed": {"load_s": 5.768, "code_tok_s": 7.883, "math_tok_s": 11.127, "prose_tok_s": 6.277}
+      }
+    }
+  },
+  "q4_extra": {
+    "source": "/tmp/w2ag_q4_extra.json",
+    "omode_ok": true,
+    "omode_sequence": "O mode 0/1/0/2/0",
+    "omode_sha12_all": "0abe7f8786bb",
+    "omode_decode_tok_s": {"0_m0": 35.43, "1_m1": 37.485, "2_m0": 35.535, "3_m2": 37.494, "4_m0": 35.599},
+    "shadow_head_noop_on_uniform_q4k_vnni_head": true,
+    "shadow_head": {
+      "balanced_mean_tok_s": {"sh0": 129.399, "sh1": 129.401, "sh2": 129.369},
+      "speed_mean_tok_s": {"sh0": 154.137, "sh1": 154.118, "sh2": 154.143},
+      "vram_gib": 16.19,
+      "load_s_range": "10.81-10.896s",
+      "explanation": "UD-Q4_K_XL uses a uniform Q4_K VNNI LM head, so B70_MUSE_DF2_SHADOW_HEAD=0/1/2 produces identical output and ~equal throughput (within noise)."
+    },
+    "faults": 0
+  },
+  "iq3_prof": {
+    "env": "B70_PROF=1",
+    "mode": "speed",
+    "wall_ms_per_step": 1004.445,
+    "tok_per_step": 7.88,
+    "buckets": {
+      "gate_up": {"ms": 495.4, "gb_s": 9.7, "pct_of_peak_bw": 1.6},
+      "down": {"ms": 312.0, "gb_s": 8.6},
+      "qkv_gate": {"ms": 98.1, "gb_s": 11.3},
+      "wo": {"ms": 59.0, "gb_s": 10.1},
+      "df2_head": {"ms": 25.9},
+      "head": {"ms": 6.2, "gb_s": 115.9}
+    },
+    "dram_floor_ms": 19.7,
+    "finding": "Generic I-quant fallback sustains only 8.6-11.3 GB/s (~1.6% of peak BW on gate_up). Massive ~30-40x Phase-4 Xe2 I-quant kernel upside vs ~19.7 ms DRAM floor."
+  },
+  "total_new_gpu_faults": 0,
+  "next_wave": {
+    "wave": "Wave-2AH",
+    "design_scout": "41797301 (complete)",
+    "targets": [
+      "GQA16 Q8 BK=16->32 + shared M=32 KV stream",
+      "FA2-128 Q8 i8Q",
+      "HostPrefixCache pinned double-buffered staging DMA",
+      "vision_epoch / evicted-picture lookup-leak fix"
+    ]
+  },
+  "raw_evidence_files": [
+    "/tmp/w2ag_suite_q5.json",
+    "/tmp/w2ag_suite_q5_p2.json",
+    "/tmp/w2ag_suite_q4.json",
+    "/tmp/w2ag_q4_extra.json",
+    "/tmp/w2ag_iq3_probe.json",
+    "/tmp/w2ag_zeinfo.log"
+  ]
+}

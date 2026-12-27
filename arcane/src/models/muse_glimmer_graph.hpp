@@ -12,6 +12,7 @@
 #include "muse_glimmer_int8_fast.hpp"
 #include "xe2_host_cache.hpp"
 #include "muse_glimmer_dflash.hpp"
+#include "xe2_gemv.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "pinned_host_store.hpp"
@@ -21,7 +22,6 @@
 #include <map>
 #include <memory>
 #include "device.hpp"
-#include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "gemma4_ple_ops.hpp"
 #include "muse_glimmer_fa2_128.hpp"
@@ -152,8 +152,34 @@ inline void validate_config(const ModelConfig& c) {
 
 // Validate every tensor before creating the device context. No dereference
 // of the mapped weight data here, so host-only tests exercise the same gate.
-inline bool muse_matrix_type_ok(uint32_t t) noexcept {
-    return t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_Q8_0;
+// Wave-2AG: the GGUF types that launch_gemm runs, so never a runtime layout (1008 and up).
+inline constexpr bool muse_matrix_type_ok(uint32_t t) noexcept {
+    switch (t) {
+        case GGML_Q4_0: case GGML_Q5_0: case GGML_Q8_0:
+        case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
+        case GGML_IQ4_NL: case GGML_IQ4_XS: case GGML_MXFP4: case GGML_F16: case GGML_BF16: case GGML_F32:
+            return true;
+        case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ2_XXS: case GGML_IQ2_XS: case GGML_IQ2_S:
+        case GGML_IQ3_XXS: case GGML_IQ3_S: case GGML_Q2_0:
+#ifndef B70_XE_LPG
+            return true;
+#else
+            return false;   // launch_gemm has no Xe-LPG kernel for them (Q2_0 runs via try_launch_iquant_gemm on BMG only)
+#endif
+        default: return false;
+    }
+}
+// token_embd is only ever read by launch_embed_lookup.
+inline constexpr bool muse_embed_type_ok(uint32_t t) noexcept { return is_embed_lookup_supported(t); }
+
+// The packer that gives the tiles of these Q4_K rows, or null: they stay raw. const_sm (B70_MUSE_TARGET_CONST_SM) also takes blocks
+// with one scale and one minimum code other than scale code 1. Their d is exact in FP32, but prompt chunks then run the tiles'
+// XMX / SIMT schedule and not that of launch_gemm on raw rows, which rounds in another order.
+using Q4kPack = bool (*)(const uint8_t*, int, int, uint8_t*);
+inline Q4kPack target_q4k_pack(const uint8_t* raw, int n, int k, bool const_sm) {
+    if (q4k_muse_vnni::uniform_rows(raw, n, k)) return q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni;
+    if (const_sm && df2::uniform_const_sm_rows(raw, n, k)) return df2::pack_const_sm_q4k_rows_to_vnni;
+    return nullptr;
 }
 
 inline size_t validate_weights(const GGUFFile& file) {
@@ -167,13 +193,15 @@ inline size_t validate_weights(const GGUFFile& file) {
     size_t bytes = 0;
     auto check = [&](const std::string& name, int k, int n = 0) {
         const auto& t = file.require(name + ".weight");
-        const bool type_ok = n ? muse_matrix_type_ok(t.type) : (t.type == GGML_F32);
+        const bool type_ok = !n ? t.type == GGML_F32 : name == "token_embd" ? muse_embed_type_ok(t.type) : muse_matrix_type_ok(t.type);
         const bool dims_ok = t.n_dims >= (n ? 2u : 1u) && t.n_dims <= 4u &&
                              t.ne[0] == uint64_t(k) &&
                              (n ? t.ne[1] == uint64_t(n) : t.ne[1] == 1) &&
                              t.ne[2] == 1 && t.ne[3] == 1;
-        if (!type_ok || !dims_ok)
-            throw std::invalid_argument("Muse: unexpected type or shape for " + t.name);
+        if (!type_ok || !dims_ok || t.ne[0] % ggml_block_elems(t.type))   // type_ok first: ggml_block_elems() throws on others
+            throw std::invalid_argument("Muse: unexpected type or shape for " + t.name +
+                                        (type_ok ? "" : std::string(" (unsupported type ") + ggml_type_name(t.type) +
+                                                            "=" + std::to_string(t.type) + ")"));
         const size_t expect = n ? ggml_row_bytes(t.type, k) * size_t(n) : size_t(k) * sizeof(float);
         if (t.nbytes != expect)
             throw std::invalid_argument("Muse: unexpected size for " + t.name);
@@ -246,13 +274,16 @@ inline size_t shard_bytes(const GGUFFile& file, const Layout& shard, int tp, int
     return total;
 }
 
-// B70_MUSE_HOST_EMBED: whether token_embd can stay in host memory. One card, and Q8_0 rows, of which a zeroed one reads as zeros.
-inline constexpr bool host_embed_ok(bool wanted, int tp, uint32_t type, int embd, size_t row_bytes) noexcept {
-    return wanted && tp == 1 && type == GGML_Q8_0 && embd > 0 && embd % 32 == 0 && row_bytes == size_t(embd / 32) * 34;
+// B70_MUSE_HOST_EMBED: whether token_embd can stay in host memory. One card, and whole rows of a type that
+// launch_embed_lookup reads. Only then may the ggml_ helpers be asked: they throw on others.
+inline bool host_embed_ok(bool wanted, int tp, uint32_t type, int embd, size_t row_bytes) noexcept {
+    return wanted && tp == 1 && embd > 0 && is_embed_lookup_supported(type) && size_t(embd) % ggml_block_elems(type) == 0 &&
+           row_bytes == ggml_row_bytes(type, uint64_t(embd));
 }
 // What it takes on the card instead: the rows of one chunk and their numbers.
 inline constexpr size_t host_embed_bytes(size_t row_bytes) noexcept { return size_t(kPrefill) * (row_bytes + sizeof(int32_t)); }
-// The rows of these tokens, one after the other. A token outside the table gives zeros.
+// The rows of these tokens, one after the other. A token outside the table gives zero bytes, which
+// some types read as -0.0f (Q4_0, Q6_K): lookup_host_embed() clears the floats of such a row.
 inline void gather_embed_rows(const uint8_t* table, size_t row_bytes, int vocab, const int32_t* ids, int rows, uint8_t* out) noexcept {
     for (int i = 0; i < rows; ++i) {
         uint8_t* const to = out + size_t(i) * row_bytes;
@@ -412,7 +443,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool uniform_q4k_ = false, uniform_prefill_ = false;
     // Every target matrix but the embedding is Q4_K in the file. uniform_q4k_ is narrower: B70_MUSE_UNIFORM_Q4K=0 and irregular blocks clear it.
     bool target_all_q4k_ = false;
-    size_t vnni_matrices_ = 0;
+    size_t vnni_matrices_ = 0, const_sm_matrices_ = 0;   // const_sm: those of vnni_matrices_ with a scale code other than 1
+    // Wave-2AG, B70_MUSE_TARGET_CONST_SM = 1 (default) | 0: also pack target Q4_K whose blocks have one scale and one minimum code of
+    // any value (target_q4k_pack()), as B70_MUSE_DFLASH_CONST_SM does for the drafter. 0 keeps them raw.
+    const bool target_const_sm_ = env_flag("B70_MUSE_TARGET_CONST_SM", true);
 #ifndef B70_XE_LPG
     int bf16x2_max_k_ = 0;
     const int vnni_min_m_ = env_int("B70_MUSE_VNNI_MIN_M", 5);
@@ -1487,15 +1521,17 @@ class MuseGlimmerGraph final : public ModelGraph {
         host_embed_row_ = 0;
         if (!env_flag("B70_MUSE_HOST_EMBED", false)) return;
         const auto& t = file.require("token_embd.weight");
-        host_embed_row_ = ggml_row_bytes(t.type, cfg_.n_embd);
+        host_embed_row_ = ggml_row_bytes(t.type, cfg_.n_embd);   // validate_weights() has checked type and shape
         host_embed_ = muse::host_embed_ok(true, tp_, t.type, cfg_.n_embd, host_embed_row_);
-        if (!host_embed_)
-            std::fprintf(stderr, "[Muse] warning: B70_MUSE_HOST_EMBED=1 needs one card and a Q8_0 token_embd; ignoring\n");
+        if (!host_embed_) {
+            host_embed_row_ = 0;
+            std::fprintf(stderr, "[Muse] warning: B70_MUSE_HOST_EMBED=1 needs one card; ignoring\n");
+        }
     }
     void load_host_embed(const GGUFFile& file, DeviceContext& d, Rank& a) {
         const auto& t = file.require("token_embd.weight");
         const size_t row = host_embed_row_, bytes = row * size_t(cfg_.vocab_size), chunk = size_t(2048) * row;
-        if (t.type != GGML_Q8_0 || t.ne[0] != size_t(cfg_.n_embd) || t.ne[1] != size_t(cfg_.vocab_size))
+        if (!muse::host_embed_ok(true, tp_, t.type, cfg_.n_embd, row) || t.nbytes != bytes || t.ne[0] != size_t(cfg_.n_embd) || t.ne[1] != size_t(cfg_.vocab_size))
             throw std::logic_error("Muse: unexpected shape of token_embd");
         auto* mf = t.file_ptr ? t.file_ptr : &file.file;
         host_embed_data_.clear();
@@ -1513,7 +1549,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         d.q.memcpy(host_embed_ids_, ids.data(), ids.size() * sizeof(int32_t)).wait_and_throw();
         a.embedding = DevWeight{};   // no pointer: every reader has to go through lookup_host_embed()
         a.embedding.type = t.type;
-        std::fprintf(stderr, "[Muse] token_embd: host_ram (-%.2f GiB VRAM)\n", double(bytes) / double(1u << 30));
+        std::fprintf(stderr, "[Muse] token_embd: %s host_ram (-%.2f GiB VRAM)\n", ggml_type_name(t.type), double(bytes) / double(1u << 30));
     }
     // launch_embed_lookup on the full table, for M tokens on the host.
     void lookup_host_embed(sycl::queue& q, const int32_t* ids, float* x, int M) {
@@ -1522,7 +1558,10 @@ class MuseGlimmerGraph final : public ModelGraph {
             const int step = std::min<int>(muse::kPrefill, M - r0);
             muse::gather_embed_rows(host_embed_data_.data(), host_embed_row_, cfg_.vocab_size, ids + r0, step, host_embed_tmp_.data());
             q.memcpy(host_embed_stage_, host_embed_tmp_.data(), size_t(step) * host_embed_row_).wait_and_throw();
-            launch_embed_lookup(q, GGML_Q8_0, host_embed_stage_, host_embed_ids_, x + size_t(r0) * E, step, E, 1.0f, InlineTokens8{});
+            float* const out = x + size_t(r0) * E;
+            launch_embed_lookup(q, ranks_[0].embedding.type, host_embed_stage_, host_embed_ids_, out, step, E, 1.0f, InlineTokens8{});
+            for (int i = 0; i < step; ++i)   // +0.0f in every type, as launch_embed_lookup gives for a token below 0
+                if (ids[r0 + i] < 0 || ids[r0 + i] >= cfg_.vocab_size) q.memset(out + size_t(i) * E, 0, size_t(E) * sizeof(float));
         }
     }
 
@@ -1541,8 +1580,11 @@ class MuseGlimmerGraph final : public ModelGraph {
         }
         bool all_q4k = true;
         size_t q4k_matrices = 0;
+        // allow_vnni is false for the embedding alone, which only launch_embed_lookup reads. Its blocks say nothing about the
+        // projections, so with target_const_sm_ they do not clear uniform_q4k_: in a constant s/m file they are raw with a scale code over 1.
         auto matrix = [&](const std::string& name, int start, int count, [[maybe_unused]] bool allow_vnni = true,
                           bool release = true) {
+            const bool check = invalid && (allow_vnni || !target_const_sm_);
             const auto& t = file.require(name + ".weight");
             if (allow_vnni) {
                 if (t.type == GGML_Q4_K) ++q4k_matrices;
@@ -1560,7 +1602,8 @@ class MuseGlimmerGraph final : public ModelGraph {
                 const size_t bytes = q4k_muse_vnni::packed_bytes(count, int(t.ne[0]));
                 // Check every header before committing VRAM. Each aligned chunk
                 // then packs independent 16-row tiles into one reusable buffer.
-                if (q4k_muse_vnni::uniform_rows(src, count, int(t.ne[0]))) {
+                if (const muse::Q4kPack pack = muse::target_q4k_pack(src, count, int(t.ne[0]), target_const_sm_)) {
+                    const bool const_sm = pack == muse::df2::pack_const_sm_q4k_rows_to_vnni;
                     MuseWeight w;
                     w.type = GGML_Q4_K; w.N = count; w.K = int(t.ne[0]);
                     // Logical bytes per row for accounting. Addressing uses complete 16-row tiles.
@@ -1569,8 +1612,9 @@ class MuseGlimmerGraph final : public ModelGraph {
                     w.ptr = d.alloc_dev<uint8_t>(bytes);
                     if (loader && loader->active()) {
                         loader->upload_q4k_vnni(w.ptr, src, count, w.K, raw_row, bytes / size_t(count),
-                                                q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni, mf, release);
+                                                pack, mf, release);
                         ++vnni_matrices_;
+                        const_sm_matrices_ += const_sm;
                         return w;
                     }
                     const int chunk = std::min(2048, count); // Both bounds and the tail are whole tiles.
@@ -1579,13 +1623,14 @@ class MuseGlimmerGraph final : public ModelGraph {
                     for (int row = 0; row < count; row += chunk) {
                         const int nr = std::min(chunk, count - row);
                         const auto* raw = src + size_t(row) * raw_row;
-                        if (!q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni(raw, nr, w.K, packed))
+                        if (!pack(raw, nr, w.K, packed))
                             throw std::runtime_error("Muse: Q4_K changed after uniformity scan for " + t.name);
                         d.q.memcpy(w.ptr + size_t(row) * w.row_bytes, packed,
                                    size_t(nr) * w.row_bytes).wait_and_throw();
                         if (release) mf->release_pages(raw, size_t(nr) * raw_row);
                     }
                     ++vnni_matrices_;
+                    const_sm_matrices_ += const_sm;
                     return w;
                 }
                 // Non-uniform blocks require the raw matrix. Preserve the
@@ -1607,12 +1652,12 @@ class MuseGlimmerGraph final : public ModelGraph {
                 w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
                 const uint8_t* src_rows = t.host_ptr + size_t(start) * row_bytes;
                 loader->upload_raw(w.ptr, src_rows, w.nbytes, mf, release);
-                if (invalid && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
+                if (check && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
                 return w;
             }
 #endif
             static_cast<DevWeight&>(w) = d.upload_weight_row_slice(t, start, count, stage, release ? mf : nullptr);
-            if (invalid && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
+            if (check && w.type == GGML_Q4_K) q4k_uniform::check(d.q, w, invalid);
             return w;
         };
 #ifndef B70_XE_LPG
@@ -1945,22 +1990,24 @@ public:
         }
 #endif
         {
-            size_t n_q4k = 0, n_q5k = 0, n_q6k = 0, n_q80 = 0;
+            // Every matrix by its type in the file. The F32 vectors (norms) do not count.
+            std::map<std::string, size_t> counts;
             for (const auto& [tname, t] : file.tensors) {
-                (void)tname;
-                if (t.type == GGML_F32) continue;
-                if (t.type == GGML_Q4_K) ++n_q4k;
-                else if (t.type == GGML_Q5_K) ++n_q5k;
-                else if (t.type == GGML_Q6_K) ++n_q6k;
-                else if (t.type == GGML_Q8_0) ++n_q80;
+                if (t.type == GGML_F32 && t.ne[1] <= 1) continue;
+                ++counts[ggml_type_name(t.type)];
             }
-            const bool mixed = (n_q5k + n_q6k + n_q80) > 0;
-            std::fprintf(stderr, "[Muse] Target weights: Q4_K=%zu Q5_K=%zu Q6_K=%zu Q8_0=%zu (%s)\n",
-                         n_q4k, n_q5k, n_q6k, n_q80, mixed ? "mixed" : (uniform_q4k_ ? "uniform Q4_K" : "generic Q4_K"));
+            const bool mixed = counts.size() > 1;
+            const std::string kind = mixed ? "mixed"
+                                           : (counts.size() == 1 && counts.begin()->first != "Q4_K"
+                                                  ? counts.begin()->first
+                                                  : (uniform_q4k_ ? "uniform Q4_K" : "generic Q4_K"));
+            std::string list;
+            for (const auto& [type, count] : counts) list += " " + type + "=" + std::to_string(count);
+            std::fprintf(stderr, "[Muse] Target weights:%s (%s)\n", list.c_str(), kind.c_str());
         }
         std::fprintf(stderr, "[Muse] Q4_K prefill: %s\n", uniform_prefill_ ? "uniform (verified)" : "generic");
-        std::fprintf(stderr, "[Muse] Q4_K decode: %s, VNNI packed matrices: %zu\n",
-                     uniform_q4k_ ? "uniform (verified)" : "generic", vnni_matrices_);
+        std::fprintf(stderr, "[Muse] Q4_K decode: %s, VNNI packed matrices: %zu, const s/m: %zu\n",
+                     uniform_q4k_ ? "uniform (verified)" : "generic", vnni_matrices_, const_sm_matrices_);
 #ifndef B70_XE_LPG
         if (int8_.on && uniform_q4k_ && vnni_matrices_ && quality_.xmx && quality_.bf16x2_dpas)
             std::fprintf(stderr, "[Muse] int8 DPAS: balanced %s, speed %s, lossless off; verify from M=%d, prefill %s\n",
@@ -3164,7 +3211,9 @@ private:
                     scratch.partials, dst, w.N, w.K, M, vnni_planes(), ks, same,
                     q4k_muse_vnni::vnni_streaming_for(w.N, w.K));
             }
-            if (prefill_xmx_enabled(M) && !verify_mode_on()) {
+            // Tiles are uniform whatever the other matrices are: without this, those of a mixed file read Balanced / Speed prompts in SIMT.
+            const bool tiles_xmx = target_const_sm_ && quality_.mode != QualityMode::Lossless && quality_.xmx && uniform_prefill_on_ && M >= 9;
+            if ((prefill_xmx_enabled(M) || tiles_xmx) && !verify_mode_on()) {
                 auto& scratch = bf16x2_scratch(queue, w.K);
                 const bool reuse = scratch.use.reuse_bf16(same_input && uniform_prefill_);
                 return muse::bf16_prefill_pieces(M, reuse, [&](int m0, int m, bool same) {
@@ -3200,7 +3249,16 @@ private:
             return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(
                 queue, w.ptr, src, dst, w.N, w.K, M, nullptr, false, same_input);
 #endif
-        launch_gemm(queue, w.type, w.ptr, src, dst, w.N, w.K, M);
+#ifndef B70_XE_LPG
+        if (w.type == GGML_Q2_0) {
+            if (!try_launch_iquant_gemm(queue, GGML_Q2_0, w.ptr, src, dst, w.N, w.K, M))
+                throw std::runtime_error("Muse: Q2_0 GEMM launch failed");
+            return;
+        }
+#endif
+        // Lossless keeps IQ3_S / IQ4_XS off the kernels that round the activations to one 16-bit plane (from 64 rows). No other type reads this.
+        launch_gemm(queue, w.type, w.ptr, src, dst, w.N, w.K, M, nullptr, false, false, false,
+                    quality_.mode == QualityMode::Lossless ? std::optional<bool>(false) : std::nullopt);
     }
 
     // The fused small kernels repeat each replaced kernel's arithmetic and

@@ -122,6 +122,13 @@ static void check_tiles(const uint8_t* raw, int n, int k, const Tile* tiles) {
         }
 }
 
+// B70_MUSE_TARGET_CONST_SM: which packer a target Q4_K matrix gets, null for raw.
+static void check_target_pack(const uint8_t* raw, int n, int k, bool unit, bool const_sm) {
+    const muse::Q4kPack one = q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni, any = muse::df2::pack_const_sm_q4k_rows_to_vnni;
+    CHECK(muse::target_q4k_pack(raw, n, k, false) == (unit ? one : nullptr));   // off: as before
+    CHECK(muse::target_q4k_pack(raw, n, k, true) == (unit ? one : const_sm ? any : nullptr));
+}
+
 static void check_const_sm_pack() {
     std::mt19937 rng(20261225);
     const uint16_t halves[] = {0x0000, 0x8000, 0x0001, 0x83ff, 0x0400, 0x3c00, 0x7bff, 0xfbff};
@@ -143,6 +150,7 @@ static void check_const_sm_pack() {
         CHECK(muse::df2::uniform_const_sm_rows(raw.data(), n, k));
         CHECK(muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), n, k, out));
         check_tiles(raw.data(), n, k, tiles.data());
+        check_target_pack(raw.data(), n, k, false, true);
         // Scale code 1: byte for byte what the packer of the INT4 release writes (finite factors).
         unit = raw;
         for (size_t i = 0; i < blocks; ++i) put_codes(&unit[i * 144 + 4], all_of(1), all_of(rng() % 64));
@@ -150,6 +158,7 @@ static void check_const_sm_pack() {
         CHECK(q4k_muse_vnni::pack_uniform_q4k_rows_to_vnni(unit.data(), n, k, out));
         CHECK(muse::df2::pack_const_sm_q4k_rows_to_vnni(unit.data(), n, k, out2));
         CHECK(!std::memcmp(out, out2, tiles.size() * sizeof(Tile)));
+        check_target_pack(unit.data(), n, k, true, true);
         // Reject non-finite FP16 d or dmin (+Inf, -Inf, qNaN, sNaN).
         for (uint16_t bad_h : {uint16_t(0x7c00), uint16_t(0xfc00), uint16_t(0x7e00), uint16_t(0x7c01)}) {
             for (size_t off : {size_t(0), size_t(2)}) {
@@ -164,6 +173,7 @@ static void check_const_sm_pack() {
         // One bit of one scale byte, in the first and the last block.
         for (size_t i : {size_t(0), blocks - 1}) {
             raw[i * 144 + 15] ^= 1;
+            check_target_pack(raw.data(), n, k, false, false);
             CHECK(!muse::df2::uniform_const_sm_rows(raw.data(), n, k));
             CHECK(!muse::df2::pack_const_sm_q4k_rows_to_vnni(raw.data(), n, k, out));
             raw[i * 144 + 15] ^= 1;
@@ -215,6 +225,145 @@ static void check_const_sm_draft() {
     }
     std::cerr << "MUSE_CONST_SM_OK " << path << ": " << matrices << " matrices, " << blocks << " blocks, " << unit
               << " of them with scale code 1 throughout\n";
+}
+
+// Wave-2AG: every type that launch_gemm and launch_embed_lookup both read, plus GGML_Q2_0 for BMG projections only.
+// Xe-LPG lacks IQ1/IQ2/IQ3 and Q2_0 projection kernels (14 projection types, 21 embedding types).
+constexpr uint32_t kAdmitted[] = {GGML_Q4_0, GGML_Q5_0, GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+    GGML_IQ1_S, GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S, GGML_IQ4_NL, GGML_IQ4_XS,
+    GGML_MXFP4, GGML_F16, GGML_BF16, GGML_F32};
+constexpr uint32_t kXeLpgUnsupported[] = {
+    GGML_IQ1_S, GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S};
+
+static constexpr bool matrix_expected(uint32_t t) noexcept {
+#ifndef B70_XE_LPG
+    if (t == GGML_Q2_0) return true;   // GSQ-RCO projections run via try_launch_iquant_gemm on BMG
+#endif
+    bool in_admitted = false;
+    for (uint32_t a : kAdmitted) if (a == t) { in_admitted = true; break; }
+    if (!in_admitted) return false;
+#ifdef B70_XE_LPG
+    for (uint32_t u : kXeLpgUnsupported) if (u == t) return false;
+#endif
+    return true;
+}
+
+static void check_types() {
+    for (uint32_t t = 0; t < 2048; ++t) {
+        const bool want_embed = std::find(std::begin(kAdmitted), std::end(kAdmitted), t) != std::end(kAdmitted);
+        const bool want_mat = matrix_expected(t);
+        CHECK(muse::muse_matrix_type_ok(t) == want_mat && muse::muse_embed_type_ok(t) == want_embed);
+    }
+    const int E = 6656;
+    for (uint32_t t : kAdmitted) {
+        const size_t row = ggml_row_bytes(t, E);
+        CHECK(muse::host_embed_ok(true, 1, t, E, row) && !muse::host_embed_ok(false, 1, t, E, row));
+        for (int tp : {2, 4}) CHECK(!muse::host_embed_ok(true, tp, t, E, row));
+        CHECK(!muse::host_embed_ok(true, 1, t, E, row + 1) && !muse::host_embed_ok(true, 1, t, E, 0) && !muse::host_embed_ok(true, 1, t, 0, 0));
+        if (const int block = int(ggml_block_elems(t)); block > 1)   // half a block more: ggml_row_bytes() would throw
+            CHECK(!muse::host_embed_ok(true, 1, t, E + block / 2, row));
+        // gather_embed_rows() gives zero bytes for a token outside the table: zero in every type, but not always +0.0f.
+        const std::vector<uint8_t> table(row, 0xff);
+        std::vector<uint8_t> got(3 * row, 1);
+        const int32_t ids[] = {-1, 0, 1};
+        muse::gather_embed_rows(table.data(), row, 1, ids, 3, got.data());
+        CHECK(std::equal(table.begin(), table.end(), got.begin() + row));
+        std::vector<float> x(E, 1.f);
+        for (size_t at : {size_t(0), 2 * row}) {
+            CHECK(std::all_of(got.begin() + at, got.begin() + at + row, [](uint8_t b) { return !b; }));
+            dequant_row(t, got.data() + at, x.data(), E);
+            CHECK(std::all_of(x.begin(), x.end(), [](float v) { return v == 0.f; }));
+        }
+        if (t == GGML_Q8_0) CHECK(!std::signbit(x[0]));
+        if (t == GGML_Q4_0 || t == GGML_Q6_K) CHECK(std::signbit(x[0]));   // why lookup_host_embed() clears the floats
+    }
+    for (uint32_t t : {GGML_Q2_0, GGML_Q4_1, GGML_Q8_0_P}) CHECK(!muse::host_embed_ok(true, 1, t, E, size_t(E) / 32 * 34));
+}
+
+static void set_type(TensorInfo& t, uint32_t type) {
+    t.type = type;
+    t.nbytes = ggml_row_bytes(type, t.ne[0]) * size_t(t.ne[1]);
+}
+
+// The descriptors of a target without its bytes, for the small fixture, which has none. validate_weights() reads no more.
+static void add_tensors(GGUFFile& file) {
+    const auto& c = file.cfg;
+    auto add = [&](const std::string& name, int k, int n = 0) {
+        TensorInfo t;
+        t.name = name + ".weight";
+        t.n_dims = n ? 2 : 1;
+        t.ne[0] = uint64_t(k);
+        if (n) t.ne[1] = uint64_t(n);
+        set_type(t, n ? GGML_Q4_K : GGML_F32);
+        file.tensors[t.name] = t;
+    };
+    const int E = c.n_embd, Q = c.n_heads * c.head_dim, KV = c.n_kv_heads * c.head_dim;
+    add("token_embd", E, c.vocab_size), add("output", E, c.vocab_size), add("output_norm", E);
+    for (int l = 0; l < c.n_layers; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        for (const char* norm : {"attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"}) add(p + norm, E);
+        for (const char* norm : {"attn_q_norm", "attn_k_norm"}) add(p + norm, c.head_dim);
+        for (const char* q : {"attn_q", "attn_gate"}) add(p + q, E, Q);
+        for (const char* kv : {"attn_k", "attn_v"}) add(p + kv, E, KV);
+        for (const char* f : {"ffn_gate", "ffn_up"}) add(p + f, E, c.n_ff);
+        add(p + "attn_output", Q, E), add(p + "ffn_down", c.n_ff, E);
+    }
+}
+
+static void check_admission(GGUFFile& file) {
+    const auto saved = file.tensors;
+    const auto rejected = [&] {
+        try { muse::validate_weights(file); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    const auto bytes = [&] { return muse::shard_bytes(file, muse::layout(file.cfg, 1, 0), 1, 0); };
+    const char* names[] = {"token_embd.weight", "output.weight", "blk.0.attn_k.weight", "blk.0.attn_output.weight",
+                           "blk.0.ffn_up.weight", "blk.51.ffn_down.weight"};
+    for (uint32_t t : kAdmitted) {
+        if (matrix_expected(t)) {
+            for (const char* name : names) set_type(file.tensors.at(name), t);
+            CHECK(muse::validate_weights(file) == bytes());
+            file.tensors.at(names[4]).nbytes -= 1;
+            CHECK(rejected());
+            file.tensors = saved;
+        } else {
+            // Xe-LPG: admitted on token_embd.weight, refused on projection matrices.
+            set_type(file.tensors.at(names[0]), t);
+            CHECK(muse::validate_weights(file) == bytes());
+            file.tensors = saved;
+            for (size_t i = 1; i < std::size(names); ++i) {
+                set_type(file.tensors.at(names[i]), t);
+                CHECK(rejected());
+                file.tensors = saved;
+            }
+        }
+    }
+    // GGML_Q2_0: always rejected on token_embd.weight; admitted on projections on BMG, rejected on Xe-LPG.
+    {
+        set_type(file.tensors.at(names[0]), GGML_Q2_0);
+        CHECK(rejected());
+        file.tensors = saved;
+        for (size_t i = 1; i < std::size(names); ++i) {
+            set_type(file.tensors.at(names[i]), GGML_Q2_0);
+#ifndef B70_XE_LPG
+            CHECK(muse::validate_weights(file) == bytes());
+#else
+            CHECK(rejected());
+#endif
+            file.tensors = saved;
+        }
+    }
+    for (uint32_t t : {GGML_Q4_1, GGML_Q8_K, GGML_NVFP4, GGML_Q8_0_P, GGML_Q4_0_P, GGML_Q4_K_P, GGML_XEBIT4})
+        for (const char* name : names) {
+            file.tensors.at(name).type = t;   // the size stays: the type alone must be refused, and as invalid_argument
+            CHECK(rejected());
+            file.tensors = saved;
+        }
+    // A norm is F32 and nothing else.
+    set_type(file.tensors.at("output_norm.weight"), GGML_BF16);
+    CHECK(rejected());
+    file.tensors = saved;
+    CHECK(!rejected());
 }
 
 static void check_layout(const ModelConfig& cfg) {
@@ -344,7 +493,7 @@ static void check_lookup() {
 }
 
 static void check_chat(const GGUFTokenizer& tok, bool real) {
-    CHECK(tok.is_muse_arch() && tok.pre_type == "inkling2" && tok.uses_gpt4o_pre());
+    CHECK(tok.is_muse_arch() && (tok.pre_type == "inkling2" || tok.pre_type == "llama4") && tok.uses_gpt4o_pre());
     CHECK(std::string_view(tok.native_text_chat_family()) == "muse-glimmer");
     CHECK(tok.add_bos && tok.bos_id == tok.token_id("<|begin_of_text|>"));
     const int eot = tok.token_id("<|eot|>"), eom = tok.token_id("<|eom|>");
@@ -396,11 +545,7 @@ int main(int argc, char** argv) try {
         // Mixed Q5_K / Q6_K / Q8_0 header check (UD-Q5_K_XL contract) + bad type / bad size rejection.
         {
             const auto saved = file.tensors;
-            auto set_type = [&](const std::string& name, uint32_t ty) {
-                auto& t = file.tensors.at(name);
-                t.type = ty;
-                t.nbytes = ggml_row_bytes(ty, int(t.ne[0])) * size_t(t.ne[1]);
-            };
+            auto set_type = [&](const std::string& name, uint32_t ty) { ::set_type(file.tensors.at(name), ty); };
             set_type("token_embd.weight", GGML_Q8_0);
             set_type("output.weight", GGML_Q5_K);
             set_type("blk.0.attn_q.weight", GGML_Q8_0);
@@ -415,13 +560,16 @@ int main(int argc, char** argv) try {
             try { muse::validate_weights(file); } catch (const std::invalid_argument&) { rej_sz = true; }
             CHECK(rej_sz);
             out_t.nbytes += 16;
-            // Unsupported type (Q2_K) must be rejected.
-            set_type("blk.0.ffn_up.weight", GGML_Q2_K);
-            bool rej_ty = false;
-            try { muse::validate_weights(file); } catch (const std::invalid_argument&) { rej_ty = true; }
-            CHECK(rej_ty);
+            // Types without a kernel, and runtime layouts, must be rejected.
+            for (uint32_t bad : {GGML_Q4_1, GGML_Q8_K, GGML_Q8_0_P, GGML_Q4_0_P}) {
+                file.tensors.at("blk.0.ffn_up.weight").type = bad;
+                bool rej_ty = false;
+                try { muse::validate_weights(file); } catch (const std::invalid_argument&) { rej_ty = true; }
+                CHECK(rej_ty);
+            }
             file.tensors = saved;
         }
+        check_admission(file);
         CHECK(file.cfg.bos_id == 200000 && file.cfg.eot_id == 200008 && file.cfg.eos_id == 200001);
         // Simulate a damaged final layer descriptor, without touching any mapped bytes.
         auto& gate = file.tensors.at("blk.51.attn_gate.weight");
@@ -432,7 +580,12 @@ int main(int argc, char** argv) try {
     } else {
         // The tiny CI tokenizer fixture has no embedding tensor to supply this dimension.
         file.cfg.vocab_size = static_cast<int>(file.meta_i.at("muse-glimmer.vocab_size"));
+        CHECK(file.tensors.empty());
+        add_tensors(file);
+        check_admission(file);
+        file.tensors.clear();
     }
+    check_types();
     check_q4k_headers();
     check_const_sm_headers();
     check_const_sm_pack();

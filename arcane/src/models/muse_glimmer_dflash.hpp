@@ -952,6 +952,13 @@ class Assistant : private History {
             return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(*p.q, w.ptr, src, dst, w.N, w.K, n);
         if (bf16_project(p, w, src, dst, n)) return;
 #endif
+#ifndef B70_XE_LPG
+        if (w.type == GGML_Q2_0) {
+            if (!try_launch_iquant_gemm(*p.q, GGML_Q2_0, w.ptr, src, dst, w.N, w.K, n))
+                throw std::runtime_error("Muse DF2: Q2_0 GEMM launch failed");
+            return;
+        }
+#endif
         launch_gemm(*p.q, w.type, w.ptr, src, dst, w.N, w.K, n);
     }
     // normed: after() already wrote the norm. True: the mixed rows are only in the int8 scratch, as the rounded rows that the
