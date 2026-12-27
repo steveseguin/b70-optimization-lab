@@ -24,7 +24,7 @@
 // The Wave-2P S8 launch takes v2 (B70_MUSE_FA2_Q8_S8_V2): fa2 and poison run both and want the same bits.
 // GQA16 S8 takes v2 (default B70_MUSE_GQA16_Q8_S8_V2, =0 rolls back to Wave-2P): gqa, q8_wide and poison check V2=1 vs V2=0 0-ULP.
 // -DB70_MUSE_2T_FA2_ONLY leaves the GQA16 groups out, for a quick build. -DB70_MUSE_2T_SWEEP adds the variants that lost to fa2v2 and bench_muse.
-// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|fa2v2|gqa|q8_wide|poison|bench_muse|bench|bench_gqa16_s8].
+// Flags: [--no-bench] [--rounds N] [--only refuse|fa2|fa2v2|fa2i8q|gqa|q8_wide|poison|bench_muse|bench_i8q|bench|bench_gqa16_s8].
 // Last line: GPU_MUSE_2P_Q8KV PASS checks=N failures=0 (or FAIL, exit 1).
 
 #define B70_MUSE_KQ_NO_EXACT 1
@@ -486,11 +486,11 @@ struct Rig {
         return std::vector<float>(all.begin(), all.begin() + nfloats);
     }
 
-    std::vector<float> fa2_s8(const mu::Fa2Q8Args& a, bool* took = nullptr, bool v2 = true, bool v3 = false) {
+    std::vector<float> fa2_s8(const mu::Fa2Q8Args& a, bool* took = nullptr, bool v2 = true, bool v3 = false, bool i8q = false) {
         prefill_out(out);
         mu::Fa2Q8Args b = a;
         b.out = out.p;
-        const bool ok = mu::try_launch_fa2_128_q8_s8(q, b, kHd, v2, v3);
+        const bool ok = mu::try_launch_fa2_128_q8_s8(q, b, kHd, v2, v3, i8q);
         if (took) *took = ok;
         auto res = finish(out, size_t(a.M) * a.n_heads * kHd);
         return ok ? res : std::vector<float>();
@@ -1478,6 +1478,103 @@ void q8_wide_tests(Rig& r) {
 
 #endif   // B70_MUSE_2T_FA2_ONLY
 
+// ---- Wave 2AH: Q as one signed byte (B70_MUSE_FA2_Q8_S8_I8Q) ------------------------------------------------------------
+// The accuracy is reported against the bar for a default of 1 (relL2 < 3e-3), which only the summary line judges: the switch is opt-in.
+void fa2_i8q_tests(Rig& r) {
+    constexpr int M = 512;
+    constexpr double kBar = 3.0e-3;
+    bool bar = true;
+    if (!std::getenv("B70_MUSE_FA2_Q8_S8_I8Q")) check(!mu::fa2_q8_s8_i8q_enabled(), "fa2_q8_s8_i8q_enabled() defaults false when unset");
+    for (int pos : {4096, 65536}) {
+        const Case c{kMuse, M, pos, 0, nullptr};
+        const HostCache hc = make_cache(kNormal, pos + M + 256, kMuse.KV);
+        const auto qs = make_queries(M, pos, kMuse.H, 1.0f);
+        std::vector<std::vector<int>> vis(M);
+        for (int m = 0; m < M; ++m) vis[m] = fa2_visible(c, m);
+        const std::vector<int> ridx = pick_rows(M, pos + M);
+        const mu::Fa2Q8Args a{r.x.p, r.k.p, r.v.p, r.ks.p, r.vs.p, r.out.p, M, pos, kMuse.H, kMuse.KV, 0, kScale};
+        // gain: the spread of the scores. outlier: dimension 5 of every query, so that the other codes of its group round to little.
+        for (const auto& [gain, outlier] : std::vector<std::pair<float, float>>{{1.0f, 1.0f}, {4.0f, 1.0f}, {1.0f, 30.0f}}) {
+            auto q2 = qs;
+            for (size_t i = 0; i < q2.size(); ++i) q2[i] *= gain * (i % kHd == 5 ? outlier : 1.0f);
+            r.upload(hc, q2);
+            const auto want = reference_rows(kMuse.H, kMuse.KV, q2, hc, vis, ridx, a.scale);
+            const auto v3 = r.fa2_s8(a, nullptr, true, true), i8 = r.fa2_s8(a, nullptr, true, true, true);
+            const Cmp e3 = compare_rows(v3, want, kMuse.H, ridx), e8 = compare_rows(i8, want, kMuse.H, ridx), d = compare_vec(i8, v3);
+            std::printf("NUM i8q pos=%d gain=%.0f outlier=%.0f relL2: V3=%.4e I8Q=%.4e I8Q_vs_V3=%.4e max_abs=%.4e\n", pos, gain, outlier,
+                        e3.rel, e8.rel, d.rel, e8.max_abs);
+            std::fflush(stdout);
+            check(e8.finite && all_finite(i8) && !same_values(i8, v3), "i8q finite and not V3 " + c.name());
+            bar &= e8.finite && e8.rel < kBar;
+        }
+        if (pos != 4096) continue;
+        r.upload(hc, qs);
+        const auto clean = r.fa2_s8(a, nullptr, true, true, true);
+        const auto same_kinds = [&](const std::vector<float>& x, const std::vector<float>& y) {
+            bool ok = x.size() == y.size();
+            for (size_t i = 0; ok && i < x.size(); ++i) ok = std::isnan(x[i]) == std::isnan(y[i]) && std::isinf(x[i]) == std::isinf(y[i]);
+            return ok;
+        };
+        // One value of Q of row 203, head 7: the other rows and heads keep their bits, NaN and Inf reach the output as in V3.
+        const float bad_q[] = {std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                               std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                               1e-38f, -0.0f};
+        for (const float v : bad_q) {
+            auto q2 = qs;
+            const size_t at = (size_t(203) * kMuse.H + 7) * kHd;
+            q2[at + 37] = v;
+            r.x.put(q2);
+            const auto got = r.fa2_s8(a, nullptr, true, true, true), v3 = r.fa2_s8(a, nullptr, true, true);
+            const std::string what = "i8q Q=" + std::to_string(v);
+            check(got.size() == clean.size() && v3.size() == clean.size(), what + " expected output sizes");
+            if (got.size() != clean.size() || v3.size() != clean.size()) continue;
+            check(same_kinds(got, v3), what + " NaN and Inf as V3");
+            if (!std::isfinite(v)) check(std::isnan(got[at]), what + " reaches its row as NaN");
+            auto rest = got;
+            std::copy_n(clean.begin() + at, kHd, rest.begin() + at);
+            check(std::memcmp(rest.data(), clean.data(), rest.size() * sizeof(float)) == 0, what + " 0 ULP on the other rows and heads");
+        }
+        // Complete all-zero and all-tiny (1e-38f) Q groups (exercise most <= 1e-30f path on full 32-elem group).
+        for (const float fill_v : {0.0f, 1e-38f}) {
+            auto q2 = qs;
+            const size_t at = (size_t(203) * kMuse.H + 7) * kHd;
+            std::fill_n(q2.begin() + at, kHd, fill_v);
+            r.x.put(q2);
+            const auto got = r.fa2_s8(a, nullptr, true, true, true), v3 = r.fa2_s8(a, nullptr, true, true);
+            const std::string what = "i8q full-group Q=" + std::to_string(fill_v);
+            check(got.size() == clean.size() && v3.size() == clean.size() && all_finite(got) && same_kinds(got, v3), what + " finite");
+            if (got.size() == clean.size()) {
+                auto rest = got;
+                std::copy_n(clean.begin() + at, kHd, rest.begin() + at);
+                check(std::memcmp(rest.data(), clean.data(), rest.size() * sizeof(float)) == 0, what + " 0 ULP on other rows/heads");
+            }
+        }
+        {   // the largest value of either sign: codes of +-127, never -128
+            auto q2 = qs;
+            for (size_t i = 0; i < q2.size(); ++i) q2[i] = (mix(uint32_t(i)) & 1u) ? 3.0f : -3.0f;
+            r.x.put(q2);
+            const auto got = r.fa2_s8(a, nullptr, true, true, true), v3 = r.fa2_s8(a, nullptr, true, true);
+            const Cmp d = compare_vec(got, v3);
+            check(d.finite && d.rel < 1e-4, "i8q +-max codes as V3 relL2=" + std::to_string(d.rel));
+        }
+        r.x.put(qs);
+        for (const half b : {std::numeric_limits<half>::infinity(), std::numeric_limits<half>::quiet_NaN(), half(-60000.0f), half(-0.5f)})
+            for (int kind = 0; kind < 2; ++kind) {
+                auto ks = hc.ks, vs = hc.vs;
+                for (int i = 0; i < kMuse.KV * 4; ++i) (kind ? vs : ks)[size_t(pos + 203) * kMuse.KV * 4 + i] = b;
+                r.ks.put(ks);
+                r.vs.put(vs);
+                const auto got = r.fa2_s8(a, nullptr, true, true, true), v3 = r.fa2_s8(a, nullptr, true, true);
+                const std::string what = std::string("i8q ") + (kind ? "V" : "K") + " scale=" + std::to_string(float(b));
+                check(got.size() == clean.size() && v3.size() == clean.size(), what + " expected output sizes");
+                if (got.size() != clean.size() || v3.size() != clean.size()) continue;
+                check(same_kinds(got, v3), what + " NaN and Inf as V3");
+                check(std::memcmp(got.data(), clean.data(), size_t(203) * kMuse.H * kHd * sizeof(float)) == 0, what + " 0 ULP on blind rows");
+            }
+    }
+    std::printf("I8Q default-on accuracy bar relL2 < %.0e: %s\n", kBar, bar ? "met" : "NOT met");
+}
+
 // ---- cold-DRAM ABBA benchmark --------------------------------------------------------------------------------------
 struct LayerBufs {
     std::unique_ptr<Buffer<int8_t>> k, v;
@@ -1591,7 +1688,7 @@ void bench_muse_tests(sycl::queue& q, int rounds) {
         std::vector<Arm> arms{
             {"V2=0", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, false, false)) throw std::runtime_error("bench V1 refused"); }},
             {"V2=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, false)) throw std::runtime_error("bench V2 refused"); }},
-            {"V3=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, true)) throw std::runtime_error("bench V3 refused"); }},
+            {"V3=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, true, false)) throw std::runtime_error("bench V3 refused"); }},
             {"f16-fa2", true, [&](int l) {
                  const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, M, pos, s.H, s.KV, 0, kScale};
                  if (!mu::try_launch_fa2_128(q, a, kHd)) throw std::runtime_error("bench f16 fa2 refused");
@@ -1671,6 +1768,32 @@ void bench_gqa16_s8_tests(sycl::queue& q, int rounds) {
 }
 #endif
 
+void bench_i8q_tests(sycl::queue& q, int rounds) {
+    std::printf("== bench_i8q (H=32 KV=2 M=512, cold-DRAM ABC-CBA, %d rounds) ==\n", rounds);
+    Buffer<uint8_t> flush(q, kFlushBytes);
+    constexpr int M = 512;
+    const Shape s = kMuse;
+    Layers lv(q, kBenchLayers, 131072 + M + 64, s.KV);
+    Buffer<float> x(q, size_t(M) * s.H * kHd), out(q, size_t(M) * s.H * kHd);
+    x.put(make_queries(M, 0, s.H, 1.0f));
+    for (int pos : {65536, 131072}) {
+        const auto launch = [&](int l, bool i8q) {
+            const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, M, pos, s.H, s.KV, 0, kScale};
+            if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true, true, i8q)) throw std::runtime_error("bench i8q refused");
+        };
+        std::vector<Arm> arms{
+            {"V3", false, [&](int l) { launch(l, false); }},
+            {"I8Q", false, [&](int l) { launch(l, true); }},
+            {"f16-fa2", true, [&](int l) {
+                 const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, M, pos, s.H, s.KV, 0, kScale};
+                 if (!mu::try_launch_fa2_128(q, a, kHd)) throw std::runtime_error("bench f16 fa2 refused");
+             }},
+        };
+        bench_abba(q, flush, "i8q M=512 pos=" + std::to_string(pos), arms, rounds, size_t(pos + M) * s.KV * (2 * kHd + 16),
+                   size_t(pos + M) * s.KV * (4 * kHd));
+    }
+}
+
 void bench_tests(sycl::queue& q, int rounds) {
     std::printf("== bench (cold-DRAM ABBA, 128 MiB flush before every sample, %d rounds) ==\n", rounds);
     Buffer<uint8_t> flush(q, kFlushBytes);
@@ -1693,7 +1816,7 @@ void bench_tests(sycl::queue& q, int rounds) {
                  }},
                 {"s8-v3", false, [&](int l) {
                      const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
-                     if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true, true)) throw std::runtime_error("bench s8 v3 fa2 refused");
+                     if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true, true, false)) throw std::runtime_error("bench s8 v3 fa2 refused");
                  }},
                 {"f16-fa2", true, [&](int l) {
                      const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
@@ -1793,7 +1916,7 @@ int main(int argc, char** argv) {
         }
         if (!o.only.empty()) {
             const std::vector<std::string> avail = {
-                "refuse", "fa2", "fa2v2", "poison", "bench_muse", "bench",
+                "refuse", "fa2", "fa2v2", "fa2i8q", "poison", "bench_muse", "bench_i8q", "bench",
 #ifndef B70_MUSE_2T_FA2_ONLY
                 "gqa", "q8_wide", "bench_gqa16_s8",
 #endif
@@ -1814,6 +1937,7 @@ int main(int argc, char** argv) {
         if (o.runs("refuse")) refuse_tests(q, r);
         if (o.runs("fa2")) fa2_tests(r);
         if (o.runs("fa2v2")) fa2v2_tests(r);
+        if (o.runs("fa2i8q")) fa2_i8q_tests(r);
 #ifndef B70_MUSE_2T_FA2_ONLY
         if (o.runs("gqa")) gqa_tests(r);
         if (o.runs("q8_wide")) q8_wide_tests(r);
@@ -1825,6 +1949,7 @@ int main(int argc, char** argv) {
 #endif
         }
         if (o.bench && o.runs("bench_muse")) bench_muse_tests(q, o.rounds);
+        if (o.bench && o.runs("bench_i8q")) bench_i8q_tests(q, o.rounds);
         if (o.bench && o.runs("bench")) bench_tests(q, o.rounds);
 #ifndef B70_MUSE_2T_FA2_ONLY
         if (o.bench && o.runs("bench_gqa16_s8")) bench_gqa16_s8_tests(q, o.rounds);

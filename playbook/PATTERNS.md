@@ -103,6 +103,13 @@ How to use: profile first to classify the active bottleneck, pick a pattern whos
 - **Known failure modes:** Plain-mode fallback retaining stale buffer bits after toggling fused attention off; unguarded pointer alignment on odd head dimensions.
 - **Example reference:** DeepSeek Wave-29M direct `FP16` `wq_b + RoPE → MLA` handoff (`CURRENT.md`); Qwen4 Wave-42 fallback bit-retention fix (`results/qwen4-wave42.md`).
 
+### Match Attention Quant Paths to Both Target-Quant Admission and Error Budget
+- **Mechanism:** Gate fast quantized attention sub-paths on the same predicate that enables their KV DPAS arithmetic (e.g. Q8 `s8` DPAS enabled only when target weights are admitted to the `s8` path, `q8_kv_s8_dpas_ && !target_all_q4k_`), and evaluate Q-quantization variants (`FA2-128 Q8 I8Q`, `kI8Q`) against both stage time and relative L2 error budget before choosing opt-in vs default.
+- **When it wins:** On Q8-KV Speed-mode prefill (`65K–131K`), packing Q to signed 8-bit alongside Q8 K/V cuts Q SLM per WG in half (`16 → 8 KiB`) and improves live prefill throughput (`+1.95%` at `65K`, `+3.19%` at `131K`, attention `-6.70%`) with full needle retrieval on that compressed-KV path.
+- **Preconditions / Cost:** Compressing Q raises numeric error (`relL2=7.4e-3` vs V3 `4.7e-3`, worse under outlier dimensions) even where the KV path is already compressed — keep such kernels behind an explicit default-off opt-in flag (and never on full-FP16 Lossless KV) unless the owner approves the lossy default. Also measure target-quant admission separately: uniform `target_all_q4k_` disabling Q8 `s8` DPAS caused a `1.58x` E2E `131K` prefill gap (`825` vs `1305 tok/s`) on identical hybrid KV layout.
+- **Known failure modes:** Benchmarking a Q8-attention variant with Q8 `s8` DPAS off (masking or faking its benefit); shipping a higher-`relL2` Q8 kernel as default because standalone microbenchmarks pass.
+- **Example reference:** Muse Wave-2AH `B70_MUSE_FA2_Q8_S8_I8Q` live ABBA and `target_all_q4k_` Q8 `s8` gating (`results/muse-glimmer-1x-wave2ah.md`).
+
 ## 5. Systems, Loading & 0-ULP Verification
 
 ### Register-Only or Direct-Ring Indexing Without Host Bounce Buffers
@@ -139,6 +146,13 @@ How to use: profile first to classify the active bottleneck, pick a pattern whos
 - **Preconditions / Cost:** Ship each feature behind its own env rollback switch; fail fast on kernel journal fault signatures; check new GPU fault counts are zero and golden SHAs match on all ABBA arms.
 - **Known failure modes:** Checking `spill_mem_size` alone misses per-thread memory buffers (`tb > 0` / `ptmb=True`) and private-memory promotion; standalone microbenchmark wins cancel out or invert live without bucket timers and rollback switches.
 - **Example reference:** Muse Wave-2AC/2AD/2AE receipts (`results/muse-glimmer-1x-wave2ad.md`, `results/muse-glimmer-1x-wave2ae.md`); Qwen4 Wave-40–42 raw ELF `PTMB` checks (`results/qwen4-wave40.md`, `results/qwen4-wave42.md`); model-based stage budgets in `data/inference-results/README.md`.
+
+### Modal-Epoch Key-Bit Partitioning, Range Sanitization and Aggregate Cache Telemetry
+- **Mechanism:** Pack a monotonically advancing modality/generation counter (e.g. `vision_epoch`) into reserved upper bits of a host prefix-cache key (`decode_wire_req` bits `[2..31]`, reserving `0` for text-only and preserving low format bits), and advance it when the vision projector changes instead of wiping the whole cache. Clear the cache only on counter wrap (`next_ep <= epoch`) to prevent aliasing, sanitize lookup tokens by their fixed reserved ID range (`[kPictureTokenId0, 1<<30)`) independent of evictable table residency, and compute oversize admission/warnings on the aggregate snapshot total (`rank0_total = target + df2`, plus per-rank sums) against the configured budget.
+- **When it wins:** Multimodal prefix caches where a new image must not collide with cached visual tokens, but must also not discard valid text-only prefix entries; and host-cache budget guards that must predict skip behavior accurately before allocating or saving multi-GiB snapshots.
+- **Preconditions / Cost:** Reserve and mask bits so epoch values never collide with existing flag bits; bound wrap handling with an explicit clear; route every token-history / bypass / draft-history lookup through the same range sanitizer (not an `is_picture()` check tied to current residency).
+- **Known failure modes:** Clearing the entire host cache on every `add_picture` (destroying warm text prefixes); checking oversize on individual planes rather than `target + df2` totals (silent under-budget warning or wasted `keep` work).
+- **Example reference:** Muse Wave-2AH `vision_epoch` bits `[2..31]` with wrap-only `hc_cache_.clear()`, 4 `sanitize_lookup_token` call sites fixed, and `rank0_total=954.3 MiB` oversize diagnostic at `B70_HOST_CACHE_MB=512` (`results/muse-glimmer-1x-wave2ah.md`).
 
 ## Cross-References
 - Silicon, cache, launch, PCIe and compiler ceilings for Xe2 / BMG-G31: [`playbook/hardware/intel-bmg-g31.md`](hardware/intel-bmg-g31.md).

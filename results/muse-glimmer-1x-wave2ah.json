@@ -1,0 +1,417 @@
+{
+  "wave": "2AH",
+  "date": "2026-12-27",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (BMG-G31, card 0, 0000:43:00.0, 32 GiB GDDR6)",
+  "models": "opus=claude-opus-5-6(track-a) kimi=k3.2-flash(track-b,receipts) astra=gpt-6.3-astra(high-audit) carbon=pro(scout,audit)",
+  "playbook": "updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)",
+  "scope": {
+    "tu_scope": "muse_tu.o ONLY (no deepseek41, no mla_moe_tu.o touched)",
+    "git_diff_stat": "4 files changed, 1173 insertions(+), 27 deletions(-)",
+    "modified_files": [
+      "arcane/src/models/muse_glimmer_fa2_128.hpp",
+      "arcane/src/models/muse_glimmer_graph.hpp",
+      "arcane/tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp",
+      "arcane/tests/test_muse_w24m_host_cache_cpu.cpp"
+    ]
+  },
+  "binary": {
+    "sha256": "5f2887543b5f58cec1c2108c48a24b8ce0a59008b650e31d1aede74be6df0a75",
+    "dual_installed": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "build2_rc": 0,
+    "build2_seconds": 703,
+    "tus_reused": "7/8",
+    "tu_recompiled": "muse_tu.o",
+    "baseline_pre_flip_sha256": "a46ba5556a418b336e1159a3feeef05b7eeb0a4d032d815f8e469718f8454b88",
+    "prior_wave_2ag_sha256": "2e5dfa71f97f882547e8446d7719e9eda9cec9377541c72133310bb16ebcdeae"
+  },
+  "zeinfo": {
+    "sha256": "5f2887543b5f58cec1c2108c48a24b8ce0a59008b650e31d1aede74be6df0a75",
+    "baseline_sha256": "a46ba5556a418b336e1159a3feeef05b7eeb0a4d032d815f8e469718f8454b88",
+    "images": 64,
+    "kernels": 6040,
+    "kernels_delta_vs_wave2ag": 8,
+    "wave2ag_kernels": 6032,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 17,
+    "private_delta": 0,
+    "thread_buffer_kernels": 42,
+    "thread_buffer_delta": 0,
+    "new_or_changed": [],
+    "candidate_kernel_codegen_track_a": "all 4 candidate kernels grf=128, spill=0, priv=0, ptmb=False; SLM per WG: BK32 85 KiB (was 45), I8Q 8 KiB (was 16)"
+  },
+  "postflip_smoke_q5": {
+    "model": "UD-Q5_K_XL",
+    "kv": "f16",
+    "total_new_gpu_faults": 0,
+    "new_gpu_faults": 0,
+    "golden_5_of_5": {
+      "code": "dfddca5525e4",
+      "math": "6b8fa94bc693",
+      "prose": "2876ef1b54c0",
+      "P2048_prose": "72bbf20b2ce6",
+      "P4096_prose": "e3e04cea2f5e"
+    },
+    "P2048_tok_s": 838.791,
+    "P4096_tok_s": 819.546,
+    "omode_sequence": [
+      0,
+      1,
+      0,
+      2,
+      0
+    ],
+    "omode_shas": {
+      "0_m0": "14e42e803951",
+      "1_m1": "14e42e803951",
+      "2_m0": "14e42e803951",
+      "3_m2": "14e42e803951",
+      "4_m0": "14e42e803951"
+    },
+    "hc_default_f16_32k": {
+      "default_pinned_stage": false,
+      "sha12": "e6a855768f8b",
+      "exact_0_ulp": true,
+      "restored": 31936,
+      "pf1_ms": 42899.74,
+      "pf2_ms": 438.99,
+      "restore_ms": 53.08,
+      "keep_ms_first": 223.96,
+      "keep_ms_second": 216.52
+    }
+  },
+  "hc_pinned_stage_abba": {
+    "env": "B70_MUSE_HC_PINNED_STAGE",
+    "default_change": "flipped true -> false at arcane/src/models/muse_glimmer_graph.hpp:1212 after live reversal",
+    "mechanism": "2x32 MiB (33554432 B chunk) pinned staging buffers over a pageable host backing ring; restricted to rank 0 (r == 0) for TP cross-context safety",
+    "abba_order": "0 -> 1 -> 1 -> 0 (fresh server process per arm)",
+    "q5_32k_f16_lossless": {
+      "model": "UD-Q5_K_XL",
+      "kv": "f16",
+      "snapshot_size_mib": 483.4,
+      "snapshot_bytes": 506920960,
+      "sha12_all_arms": "e6a855768f8b",
+      "s0": {
+        "restore_ms": [
+          53.17,
+          52.76
+        ],
+        "restore_ms_mean": 52.97,
+        "keep_ms": [
+          224.58,
+          230.44
+        ],
+        "keep_ms_mean": 227.51
+      },
+      "s1": {
+        "restore_ms": [
+          33.65,
+          33.24
+        ],
+        "restore_ms_mean": 33.45,
+        "keep_ms": [
+          241.86,
+          250.61
+        ],
+        "keep_ms_mean": 246.24
+      },
+      "comparison": {
+        "h2d_restore_speedup_s1_vs_s0": 1.58,
+        "d2h_keep_latency_change_s1_vs_s0_pct": 8.2
+      }
+    },
+    "q4_131k_q8_0_hybrid_speed": {
+      "model": "UD-Q4_K_XL",
+      "kv": "q8_0",
+      "mode": "speed",
+      "snapshot_size_mib": 954.3,
+      "snapshot_bytes": 1000696320,
+      "sha12_all_arms": "6b8346f939ec",
+      "s0": {
+        "restore_ms": [
+          68.05,
+          66.69
+        ],
+        "restore_ms_mean": 67.37,
+        "keep_ms": [
+          436.11,
+          431.8
+        ],
+        "keep_ms_mean": 433.96,
+        "pf2_ms": [
+          1318.94,
+          1320.38
+        ],
+        "pf2_ms_mean": 1319.66
+      },
+      "s1": {
+        "restore_ms": [
+          80.85,
+          80.29
+        ],
+        "restore_ms_mean": 80.57,
+        "keep_ms": [
+          475.09,
+          480.57
+        ],
+        "keep_ms_mean": 477.83,
+        "pf2_ms": [
+          1373.44,
+          1372.89
+        ],
+        "pf2_ms_mean": 1373.17
+      },
+      "comparison": {
+        "h2d_rate_change_pct": -19.6,
+        "h2d_restore_latency_change_pct": 19.6,
+        "d2h_rate_change_pct": -10.1,
+        "d2h_keep_latency_change_pct": 10.1,
+        "e2e_pf2_penalty_ms": 53.5
+      }
+    },
+    "oversize_telemetry": {
+      "env": "B70_HOST_CACHE_MB=512",
+      "fired_accurately": true,
+      "skips_oversize": 1,
+      "rank0_total_mib": 954.3,
+      "target_mib": 954.3,
+      "df2_mib": 0.0,
+      "warning_line": "[Muse] Host prefix cache oversize skip: rank0_total=954.3 MiB (target=954.3 MiB + df2=0.0 MiB), total=0.932 GiB exceeds B70_HOST_CACHE_MB=512; set B70_HOST_CACHE_MB>=1024 to cache it"
+    }
+  },
+  "fa2_q8_s8_i8q": {
+    "env": "B70_MUSE_FA2_Q8_S8_I8Q",
+    "default": 0,
+    "status": "kept opt-in (default 0)",
+    "opt_bit": "kI8Q = 4",
+    "slm_per_wg_kib": {
+      "v3": 16,
+      "i8q": 8
+    },
+    "accuracy": {
+      "relL2_i8q_normal": 7.4e-3,
+      "relL2_v3_normal": 4.7e-3,
+      "relL2_i8q_test_exact": 7.4574e-3,
+      "relL2_v3_test_exact": 4.6938e-3,
+      "relL2_bar": 0.003,
+      "relL2_i8q_4x_scores": "1.2e-2 to 1.5e-2",
+      "relL2_i8q_outlier_dim": "4.0e-2 to 5.6e-2",
+      "clamp_nan_inf_tests": "PASS"
+    },
+    "standalone_track_a": {
+      "65536": {
+        "v3_ms": 10.71,
+        "i8q_ms": 9.53,
+        "speedup": 1.123
+      },
+      "131072": {
+        "v3_ms": 21.72,
+        "i8q_ms": 19.27,
+        "speedup": 1.127
+      }
+    },
+    "live_abba_q5": {
+      "model": "UD-Q5_K_XL",
+      "attention_config": "K/V hybrid(39f16+13q8), FA2-128 prompt on (f16+q8) (lossless off), Q8 K/V s8 DPAS on",
+      "note_precision_scope": "Speed mode hybrid Q8 K/V s8 DPAS path (lossy KV / lossless off), not full-16-bit Lossless KV",
+      "new_gpu_faults": 0,
+      "niah_hits": "8/8 niah=True",
+      "niah_reply": "BLUE-FALCON-7429",
+      "65536": {
+        "f0_prefill_ms": [
+          41024.23,
+          41107.83
+        ],
+        "f0_prefill_ms_mean": 41066.03,
+        "f0_tok_s": [
+          1591.255,
+          1588.019
+        ],
+        "f1_prefill_ms": [
+          40271.71,
+          40289.26
+        ],
+        "f1_prefill_ms_mean": 40280.49,
+        "f1_tok_s": [
+          1620.989,
+          1620.283
+        ],
+        "delta_ms": -785.5,
+        "e2e_prefill_tok_s_speedup_pct": 1.95
+      },
+      "131072": {
+        "f0_prefill_ms": [
+          100242.15,
+          100246.67
+        ],
+        "f0_prefill_ms_mean": 100244.41,
+        "f0_tok_s": [
+          1305.0,
+          1304.941
+        ],
+        "f1_prefill_ms": [
+          97138.09,
+          97146.1
+        ],
+        "f1_prefill_ms_mean": 97142.1,
+        "f1_tok_s": [
+          1346.701,
+          1346.59
+        ],
+        "delta_ms": -3102.3,
+        "e2e_prefill_tok_s_speedup_pct": 3.19
+      },
+      "prof_131072_attention_ms_per_chunk": {
+        "f0": 162.69,
+        "f1": 151.793,
+        "delta_ms": -10.9,
+        "delta_pct": -6.7,
+        "share_of_prefill_f0_pct": 41.73,
+        "share_of_prefill_f1_pct": 40.19
+      }
+    },
+    "bonus_q5_vs_q4_131k_prefill": {
+      "q5_prefill_s": 100.2,
+      "q5_tok_s": 1305,
+      "q5_s8_dpas": "on",
+      "q4_prefill_s": 158.7,
+      "q4_tok_s": 825,
+      "q4_s8_dpas": "off (target_all_q4k_ = true disables q8_kv_s8_on())",
+      "q4_q5_time_ratio": 1.58
+    }
+  },
+  "vision_epoch_partitioning": {
+    "field": "HostCacheKey.decode_wire_req bits [2..31] (kVisionEpochShift=2, kVisionEpochMax=0x3fffffff; bit 0 = Megatron wire, bit 1 = hybrid K/V)",
+    "semantics": "0 = text-only entries; 1..0x3fffffff = image-bearing entries for one projector/vision generation",
+    "invalidation": "wrap-only hc_cache_.clear() when next_ep <= vision_epoch_; removes blunt add_picture whole-cache wipe",
+    "sanitize_lookup_token_call_sites_fixed": 4,
+    "picture_token_id_range": "[kPictureTokenId0, 1<<30) = [1<<29, 1<<30), independent of picture-cache residency (evicted picture IDs stay sanitized)"
+  },
+  "reverted_gqa16_q8_bk32": {
+    "env": "B70_MUSE_GQA16_Q8_BK32",
+    "status": "reverted from tree (gqa16_decode header unmodified vs HEAD)",
+    "needed_speedup_bar": 1.25,
+    "cold_dram_abba_3_rounds": {
+      "M16": {
+        "pos": [
+          131072,
+          262144,
+          524288
+        ],
+        "roles_us": [
+          513.95,
+          1067.03,
+          2138.95
+        ],
+        "bk32_us": [
+          537.83,
+          1109.39,
+          2218.59
+        ],
+        "speedups": [
+          0.956,
+          0.962,
+          0.964
+        ]
+      },
+      "M32": {
+        "pos": [
+          131072,
+          262144,
+          524288
+        ],
+        "roles_us": [
+          1160.26,
+          2350.61,
+          4653.27
+        ],
+        "bk32_us": [
+          1026.28,
+          2064.36,
+          4083.38
+        ],
+        "speedups": [
+          1.131,
+          1.139,
+          1.14
+        ]
+      },
+      "relL2_vs_fp64": "3.10e-4 to 3.48e-4"
+    },
+    "slm_kib_per_wg": {
+      "roles": 45,
+      "bk32": 85
+    },
+    "root_cause_diagnosis": {
+      "k_threads_share": "338 of 477 us = 70.9% (~71%) serial bottleneck",
+      "stagers_removed_probe": "523 vs 477 us (removing stager work gives no speedup)",
+      "m32_hot_vs_cold_32k_us": {
+        "hot": 282,
+        "cold": 276
+      },
+      "m32_registers_needed_bytes": 393216,
+      "m32_registers_note": "384 KiB for Q + accumulators of 32 rows = every register of 48 threads"
+    },
+    "track_a_tests": "GQA16 3551/3551 with BK32 off and on, plus 2649/2649 new BK32 tests"
+  },
+  "audits": {
+    "codex_astra_6_3_high": {
+      "verdict": "BLOCK",
+      "p0": 0,
+      "p1": 1,
+      "p2": 6,
+      "p1_detail": "Cross-context pinned USM on TP2/TP4 (staging buffers allocated on rank 0 context, submitted on all ranks); fixed by restricting pinned staging to r == 0 (muse_glimmer_graph.hpp:1547,1629)"
+    },
+    "carbon_pro": {
+      "commit": "196de074",
+      "verdict": "PASS_WITH_FIXES",
+      "p0": 0,
+      "p1": 1,
+      "p2": 5
+    },
+    "all_p1_and_clean_p2_folded": true
+  },
+  "tests": {
+    "test_muse_w24m_host_cache_cpu_o2": "PASS 42091/42091",
+    "test_muse_w24m_host_cache_cpu_asan_ubsan": "PASS 42091/42091",
+    "test_muse_2p_fa2i8q": "PASS 61/61",
+    "test_muse_glimmer_stage1_cpu_bmg": "PASS (MUSE_CPU_OK real)",
+    "test_muse_glimmer_stage1_cpu_xe_lpg": "PASS (MUSE_CPU_OK real)",
+    "icpx_syntax_only_bmg_errors": 0,
+    "icpx_syntax_only_xe_lpg_errors": 0
+  },
+  "raw_evidence_files": [
+    "/tmp/w2ah_postflip_smoke.json",
+    "/tmp/w2ah_i8q.json",
+    "/tmp/w2ah_zeinfo_diff2.json",
+    "/tmp/w2ah_live_logs/hc_f16_0_s0.log",
+    "/tmp/w2ah_live_logs/hc_f16_1_s1.log",
+    "/tmp/w2ah_live_logs/hc_f16_2_s1.log",
+    "/tmp/w2ah_live_logs/hc_f16_3_s0.log",
+    "/tmp/w2ah_live_logs/hc_q8_0_s0.log",
+    "/tmp/w2ah_live_logs/hc_q8_1_s1.log",
+    "/tmp/w2ah_live_logs/hc_q8_2_s1.log",
+    "/tmp/w2ah_live_logs/hc_q8_3_s0.log",
+    "/tmp/w2ah_live_logs/hc_q8_oversize.log",
+    "/tmp/w2ah_live_logs/i8q_q5_131072_prof_f0.log",
+    "/tmp/w2ah_live_logs/i8q_q5_131072_prof_f1.log",
+    "/tmp/w2ah_opus_tracka.log",
+    "/tmp/w2ah_astra_audit.log",
+    "/tmp/w2ah_build2.log"
+  ],
+  "next_wave": {
+    "wave": "Wave-2AI",
+    "scout": "a1242684 done",
+    "levers": [
+      "bal_m16_q4k",
+      "--sampled-top-k 0,64",
+      "mmproj-BF16 / Q8_0 + Vision DMA",
+      "cumulative xhigh Astra sweep",
+      "Arcane release"
+    ]
+  }
+}

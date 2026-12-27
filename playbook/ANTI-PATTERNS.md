@@ -48,6 +48,16 @@ Silicon ceilings referenced here (DRAM read/write ceilings, cache sizes, GRF/WG/
 - **Evidence:** `docs/XE2_BMG_HARDWARE_LAWS.md` compiler laws #2–4 (private memory promotion, `joint_matrix` struct `__spirv_AccessChain` failure, `1.40→2.22 ms` (`-37%`) K-loop barrier penalty, `1.35→1.71 ms` grid-swizzle regression).
 - **Re-open when:** Only if a newer IGC explicitly documents and demonstrates compile-time register promotion of runtime-indexed arrays / `joint_matrix` in aggregates — verified by `0` `private_mem_size` / `ptmb` in compiled output. K-loop barriers remain forbidden for GEMM inner loops regardless.
 
+### Small Pinned Staging Bounce Buffers Over a Pageable Host Ring
+- **Why it fails:** Allocating small pinned DMA staging buffers (e.g. `2×32 MiB`) on top of a pageable host backing ring inserts an extra CPU `memcpy` bounce per chunk. Even with staged DMA overlap and `r == 0` context safety, CPU copy serialization dominates once snapshots grow into large contiguous global KV planes: a `1.58x` small-chunk H2D gain (`52.97 → 33.45 ms` on `483.4 MiB` `32K f16`) inverts on a `954.3 MiB` `131K` hybrid snapshot into `-19.6%` H2D rate (`67.37 → 80.57 ms` restore latency) and `-10.1%` D2H rate (`433.96 → 477.83 ms` keep latency), plus `+53.5 ms` slower E2E restore prefill (`1319.66 → 1373.17 ms`).
+- **Evidence:** Muse Wave-2AH `B70_MUSE_HC_PINNED_STAGE` live `0→1→1→0` ABBA across fresh processes (bit-identical SHAs `e6a855768f8b` and `6b8346f939ec`, D2H on `32K` also `+8.2%` slower); default flipped `true → false` (`results/muse-glimmer-1x-wave2ah.md`).
+- **Re-open when:** The host backing ring itself is pinned/registered (or hugepage-backed) so DMA touches host memory directly without a CPU bounce `memcpy`, or staging bypasses large contiguous global planes by size threshold; either way re-proven on live ABBA for both `32K f16` and `131K` multi-hundred-MiB snapshots (and rank-0/context-local staging on TP>1).
+
+### Widening `BK` Past the SLM Occupancy Ceiling When `K`-Reduction Threads Hold Most Runtime
+- **Why it fails:** Widening `BK` (`BK=32` in `GQA16 Q8` decode) to speed up KV staging pushed SLM per work-group from `45 KiB` to `85 KiB` (crossing the `<=32 KiB/WG` occupancy law) while the true critical path was `16` K-reduction threads holding `338` of `477 us` (`~71%`) of total runtime. Removing stager work entirely gave no speedup (`523` vs `477 us`), and at `M=32` hot-L2 vs cold-DRAM times were identical (`282` vs `276 us` at `32K`) — proving memory staging was not the limiter. Standalone `M=16` regressed (`0.956x–0.964x` vs `Roles`), and widening rows to `M=32` (only `1.131x–1.140x`, below the `1.25x` bar) needs `384 KiB` of Q+accumulator registers per WG (every register of 48 threads).
+- **Evidence:** Muse Wave-2AH Track A cold-DRAM ABBA (3 rounds, `pos=131072/262144/524288`, `relL2` `3.1e-4–3.5e-4`, SLM `85 KiB`, codegen `grf=128, spill=0, priv=0, ptmb=False`); kernel reverted from tree (`results/muse-glimmer-1x-wave2ah.md`).
+- **Re-open when:** The K-reduction itself is parallelized/split across more threads (breaking the `71%` K-thread bottleneck) OR SLM per WG stays `<=32 KiB` with `ptmb=False`, and `M=16` beats `Roles` by `>=1.25x` standalone and in live card ABBA.
+
 ## Speculative Decoding & Policy Traps
 
 ### Static Frequency-Ranked Vocab Shortlist for the Drafter

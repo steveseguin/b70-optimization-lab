@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -342,7 +343,202 @@ inline size_t rank_snapshot_bytes(const ModelConfig& cfg, const Layout& shard, i
     return total;
 }
 // HostCacheKey::decode_wire_req. Bit 0: Megatron wire, bit 1: hybrid K/V, whose snapshots differ from those of all-Q8_0 K/V.
-inline constexpr int32_t key_bits(bool megatron, bool hybrid_kv) noexcept { return (megatron ? 1 : 0) | (hybrid_kv ? 2 : 0); }
+// Bits [2..31]: Muse vision_epoch (0 = text-only; 1..0x3fffffff = image-bearing for one projector generation).
+inline constexpr uint32_t kVisionEpochMax = 0x3fffffffu;
+inline constexpr uint32_t kVisionEpochShift = 2;
+
+inline constexpr uint32_t next_vision_epoch(uint32_t epoch) noexcept {
+    return (epoch == 0u || epoch >= kVisionEpochMax) ? 1u : epoch + 1u;
+}
+inline constexpr int32_t with_vision_epoch(int32_t base_wire, uint32_t vision_epoch) noexcept {
+    return static_cast<int32_t>((static_cast<uint32_t>(base_wire) & 3u) |
+                                ((vision_epoch & kVisionEpochMax) << kVisionEpochShift));
+}
+inline constexpr uint32_t vision_epoch_from_wire(int32_t wire) noexcept {
+    return (static_cast<uint32_t>(wire) >> kVisionEpochShift) & kVisionEpochMax;
+}
+inline constexpr int32_t key_bits(bool megatron, bool hybrid_kv, uint32_t vision_epoch = 0) noexcept {
+    const uint32_t low = (megatron ? 1u : 0u) | (hybrid_kv ? 2u : 0u);
+    return with_vision_epoch(static_cast<int32_t>(low), vision_epoch);
+}
+
+// Picture token range guard independent of picture-cache residency: evicted picture IDs stay sanitized.
+inline constexpr int32_t kPictureTokenId0 = 1 << 29;
+inline constexpr bool is_picture_token_range(int32_t t) noexcept {
+    return t >= kPictureTokenId0 && t < (1 << 30);
+}
+inline constexpr int32_t sanitize_lookup_token(int32_t t) noexcept {
+    return (t >= kPictureTokenId0 && t < (1 << 30)) ? -1 : t;
+}
+inline size_t first_picture_token(const int32_t* tokens, size_t n) noexcept {
+    if (!tokens) return n;
+    for (size_t i = 0; i < n; ++i)
+        if (is_picture_token_range(tokens[i])) return i;
+    return n;
+}
+inline size_t first_picture_token(const std::vector<int32_t>& tokens) noexcept {
+    return first_picture_token(tokens.data(), tokens.size());
+}
+
+struct HcTextFallbackPlan {
+    bool use_text = false;
+    size_t text_n = 0;
+    bool allow_exact_without_next = false;
+};
+inline bool hc_image_hit_usable(size_t best_len, size_t first_img) noexcept {
+    return best_len > first_img;
+}
+inline HcTextFallbackPlan plan_hc_text_fallback(size_t lookup_n, size_t first_img, size_t prompt_n,
+                                               bool sampling, bool have_image_hit) noexcept {
+    if (have_image_hit) return {};
+    const size_t text_n = (first_img < lookup_n) ? first_img : lookup_n;
+    return {text_n > 0, text_n, sampling || text_n < prompt_n};
+}
+
+// Pinned HC DMA staging plans: bulk global planes get one contiguous slice per chunk slot; SWA planes
+// pack many slices per chunk so all tiny copies share one DMA completion wait. Pure host data structures.
+inline constexpr size_t kHcStageBytes = size_t(32) << 20;
+
+struct HcStageSlice {
+    size_t piece = 0;
+    size_t piece_off = 0;
+    size_t host_off = 0;
+    size_t stage_off = 0;
+    size_t bytes = 0;
+};
+struct HcStageChunk {
+    size_t first_slice = 0;
+    size_t slice_count = 0;
+    size_t bytes = 0;
+};
+struct HcStagePlan {
+    size_t capacity = kHcStageBytes;
+    std::vector<HcStageChunk> chunks;
+    std::vector<HcStageSlice> slices;
+};
+
+template <class Span>
+inline HcStagePlan make_bulk_stage_plan(const std::vector<Span>& spans, size_t capacity = kHcStageBytes) {
+    if (capacity == 0) throw std::invalid_argument("Muse HC: zero staging capacity");
+    HcStagePlan plan;
+    plan.capacity = capacity;
+    plan.chunks.reserve(spans.size());
+    plan.slices.reserve(spans.size());
+    for (size_t pi = 0; pi < spans.size(); ++pi) {
+        const size_t h0 = spans[pi].host_off, total = spans[pi].bytes;
+        if (total > std::numeric_limits<size_t>::max() - h0)
+            throw std::overflow_error("Muse HC: bulk span host range overflow");
+        for (size_t off = 0; off < total;) {
+            const size_t n = std::min(capacity, total - off);
+            const size_t first = plan.slices.size();
+            plan.slices.push_back(HcStageSlice{pi, off, h0 + off, 0, n});
+            plan.chunks.push_back(HcStageChunk{first, 1, n});
+            off += n;
+        }
+    }
+    return plan;
+}
+
+template <class Span>
+inline HcStagePlan make_packed_stage_plan(const std::vector<Span>& spans, size_t capacity = kHcStageBytes) {
+    if (capacity == 0) throw std::invalid_argument("Muse HC: zero staging capacity");
+    HcStagePlan plan;
+    plan.capacity = capacity;
+    plan.slices.reserve(spans.size());
+    size_t cur_first = 0, cur_slices = 0, cur_used = 0;
+    auto flush = [&]() {
+        if (cur_slices != 0) {
+            plan.chunks.push_back(HcStageChunk{cur_first, cur_slices, cur_used});
+            cur_first = plan.slices.size();
+            cur_slices = 0;
+            cur_used = 0;
+        }
+    };
+    for (size_t pi = 0; pi < spans.size(); ++pi) {
+        const size_t h0 = spans[pi].host_off, total = spans[pi].bytes;
+        if (total > std::numeric_limits<size_t>::max() - h0)
+            throw std::overflow_error("Muse HC: packed span host range overflow");
+        for (size_t poff = 0; poff < total;) {
+            if (cur_used == capacity) flush();
+            const size_t n = std::min(capacity - cur_used, total - poff);
+            plan.slices.push_back(HcStageSlice{pi, poff, h0 + poff, cur_used, n});
+            ++cur_slices;
+            cur_used += n;
+            poff += n;
+            if (cur_used == capacity) flush();
+        }
+    }
+    flush();
+    return plan;
+}
+
+template <class Span>
+inline bool validate_stage_plan(const std::vector<Span>& spans, const HcStagePlan& plan) noexcept {
+    if (plan.capacity == 0 || (plan.slices.empty() != plan.chunks.empty())) return false;
+    size_t expect_first = 0;
+    for (const HcStageChunk& ch : plan.chunks) {
+        if (ch.slice_count == 0 || ch.first_slice != expect_first || ch.first_slice > plan.slices.size() ||
+            ch.slice_count > plan.slices.size() - ch.first_slice || ch.bytes == 0 || ch.bytes > plan.capacity)
+            return false;
+        size_t used = 0;
+        for (size_t j = 0; j < ch.slice_count; ++j) {
+            const HcStageSlice& sl = plan.slices[ch.first_slice + j];
+            if (sl.piece >= spans.size() || sl.bytes == 0 || sl.stage_off != used ||
+                used > ch.bytes || sl.bytes > ch.bytes - used)
+                return false;
+            const Span& sp = spans[sl.piece];
+            if (sl.piece_off > sp.bytes || sl.bytes > sp.bytes - sl.piece_off ||
+                sl.piece_off > std::numeric_limits<size_t>::max() - sp.host_off ||
+                sl.host_off != sp.host_off + sl.piece_off)
+                return false;
+            used += sl.bytes;
+        }
+        if (used != ch.bytes) return false;
+        expect_first += ch.slice_count;
+    }
+    return expect_first == plan.slices.size();
+}
+
+template <class Span>
+inline void check_stage_slice_bounds(const HcStagePlan& plan, const HcStageSlice& sl,
+                                    const std::vector<Span>& spans, size_t host_capacity) {
+    if (sl.bytes == 0 || sl.stage_off > plan.capacity || sl.bytes > plan.capacity - sl.stage_off ||
+        sl.host_off > host_capacity || sl.bytes > host_capacity - sl.host_off)
+        throw std::logic_error("Muse HC: staging slice capacity exceeded");
+    if (sl.piece >= spans.size() || sl.piece_off > spans[sl.piece].bytes ||
+        sl.bytes > spans[sl.piece].bytes - sl.piece_off)
+        throw std::logic_error("Muse HC: staging slice piece bounds exceeded");
+}
+
+template <class Span>
+inline void stage_chunk_from_host(const HcStagePlan& plan, size_t ci, uint8_t* stage, size_t stage_capacity,
+                                 const std::vector<Span>& spans, const uint8_t* src, size_t src_capacity) {
+    if (ci >= plan.chunks.size() || !stage || !src)
+        throw std::logic_error("Muse HC: invalid staging gather arguments");
+    const HcStageChunk& ch = plan.chunks[ci];
+    if (stage_capacity < plan.capacity)
+        throw std::logic_error("Muse HC: staging buffer smaller than plan capacity");
+    for (size_t j = 0; j < ch.slice_count; ++j) {
+        const HcStageSlice& sl = plan.slices[ch.first_slice + j];
+        check_stage_slice_bounds(plan, sl, spans, src_capacity);
+        std::memcpy(stage + sl.stage_off, src + sl.host_off, sl.bytes);
+    }
+}
+
+template <class Span>
+inline void stage_chunk_to_host(const HcStagePlan& plan, size_t ci, const uint8_t* stage, size_t stage_capacity,
+                               const std::vector<Span>& spans, uint8_t* dst, size_t dst_capacity) {
+    if (ci >= plan.chunks.size() || !stage || !dst)
+        throw std::logic_error("Muse HC: invalid staging scatter arguments");
+    const HcStageChunk& ch = plan.chunks[ci];
+    if (stage_capacity < plan.capacity)
+        throw std::logic_error("Muse HC: staging buffer smaller than plan capacity");
+    for (size_t j = 0; j < ch.slice_count; ++j) {
+        const HcStageSlice& sl = plan.slices[ch.first_slice + j];
+        check_stage_slice_bounds(plan, sl, spans, dst_capacity);
+        std::memcpy(dst + sl.host_off, stage + sl.stage_off, sl.bytes);
+    }
+}
 } // namespace hc_plan
 
 struct TreeDeviceMeta;
@@ -953,14 +1149,14 @@ class MuseGlimmerGraph final : public ModelGraph {
         record_df2_tokens(toks, count);
         if (pl_bypass_env_)   // every token, whatever graft_on() says: the entries stand for positions
             for (size_t i = 0; i < count; ++i)
-                pl_bypass_.record(muse::vision::sanitize_lookup_token(toks[i], is_picture(toks[i])));
+                pl_bypass_.record(muse::hc_plan::sanitize_lookup_token(toks[i]));
         if (!graft_on()) return;
         if (count > kDraftHist) toks += count - kDraftHist, count = kDraftHist;
         draft_hist_.reserve(2 * kDraftHist + 1);   // and the anchor in find_graft()
         if (draft_hist_.size() + count > 2 * kDraftHist)
             draft_hist_.erase(draft_hist_.begin(), draft_hist_.end() - std::ptrdiff_t(kDraftHist - count));
         for (size_t i = 0; i < count; ++i)
-            draft_hist_.push_back(muse::vision::sanitize_lookup_token(toks[i], is_picture(toks[i])));
+            draft_hist_.push_back(muse::hc_plan::sanitize_lookup_token(toks[i]));
     }
     void reset_draft_context() {
         reset_df2_bands();
@@ -1011,6 +1207,11 @@ class MuseGlimmerGraph final : public ModelGraph {
     } stats_;
     std::vector<int32_t> history_;
     HostPrefixCache hc_cache_;
+    uint32_t vision_epoch_ = 1;   // decode_wire_req bits [2..31]; 0 is reserved for text-only keys
+    bool hc_oversize_warned_ = false;
+    const bool hc_pinned_stage_env_ = env_flag("B70_MUSE_HC_PINNED_STAGE", false);
+    uint8_t* hc_stage_[2] = {nullptr, nullptr};   // lazy 2x32 MiB malloc_host on rank 0; never in DeviceContext::allocs
+    bool hc_stage_init_tried_ = false;
     bool hc_serve_mode_ = false, hc_logged_ = false, hc_warned_ = false, hc_hist_ok_ = true;
     const bool hc_stats_ = env_flag("B70_HOST_CACHE_STATS", false);
     std::vector<int32_t> hc_hist_;
@@ -1039,7 +1240,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     // The mode in the key also covers the int8 and XMX attention kernels: the target never runs them in Lossless, and the rest follows from
     // the mode and from B70_MUSE_INT8_*, B70_MUSE_FA2_128 and B70_MUSE_GQA16_XMX, which are fixed for the life of the graph and of this cache
     // in its memory. So is B70_MUSE_DF2_FAST_DRAFT, which changes the drafter's K/V only. B70_MUSE_FA2_128_EXACT changes no bit.
-    HostCacheKey hc_key() const noexcept {
+    HostCacheKey hc_key(uint32_t vision_epoch = 0) const noexcept {
         HostCacheKey k{};
         k.quality_mode = int(quality_.mode);
         k.q8_kv = quality_.q8_kv;
@@ -1052,6 +1253,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         k.decode_wire_req = muse::hc_plan::key_bits(gather_ && tp_megatron_active(), false);
 #endif
         k.decode_wire_req |= muse::hc_plan::key_bits(false, hybrid_kv_);
+        k.decode_wire_req = muse::hc_plan::with_vision_epoch(k.decode_wire_req, vision_epoch);
         return k;
     }
 
@@ -1150,12 +1352,141 @@ class MuseGlimmerGraph final : public ModelGraph {
             emit_plane(w.values, f16_row);
         }
     }
+    // Lazily allocate 2x32 MiB pinned host USM on rank 0's queue/context. Never registered in DeviceContext::allocs
+    // (0 B VRAM and no double free: device.hpp owns only its own device pointers). Non-copyable/non-movable graph owns them.
+    bool ensure_hc_stage() {
+        if (!hc_pinned_stage_env_ || devs_.empty()) return false;
+        if (hc_stage_[0] && hc_stage_[1]) return true;
+        if (hc_stage_init_tried_) return false;
+        hc_stage_init_tried_ = true;
+        const sycl::context ctx = devs_[0].q.get_context();
+        uint8_t* a = nullptr;
+        uint8_t* b = nullptr;
+        try {
+            a = sycl::malloc_host<uint8_t>(muse::hc_plan::kHcStageBytes, devs_[0].q);
+            if (a) b = sycl::malloc_host<uint8_t>(muse::hc_plan::kHcStageBytes, devs_[0].q);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Muse] HC pinned staging unavailable (%s); using direct q.memcpy\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[Muse] HC pinned staging unavailable (host allocation exception); using direct q.memcpy\n");
+        }
+        if (!a || !b) {
+            for (uint8_t* p : {a, b}) {
+                if (p) { try { sycl::free(p, ctx); } catch (...) {} }
+            }
+            return false;
+        }
+        hc_stage_[0] = a;
+        hc_stage_[1] = b;
+        return true;
+    }
+
+    struct HcIoPiece {
+        uint8_t* dev = nullptr;
+        uint8_t* dev_twin = nullptr;   // restore-only mirror destination; save never reads/writes it
+        size_t host_off = 0;
+        size_t bytes = 0;
+    };
+
+    void collect_hc_io_pieces(int r, int pos, bool restore, std::vector<HcIoPiece>& bulk,
+                              std::vector<HcIoPiece>& swa, size_t expected_target_bytes) {
+        bulk.clear();
+        swa.clear();
+        bulk.reserve(ranks_[size_t(r)].layers.size() * 2);
+        swa.reserve(ranks_[size_t(r)].layers.size() * 4);
+        size_t off = 0;
+        const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
+        for (const Layer& w : ranks_[size_t(r)].layers) {
+            const bool is_swa = w.plan.window > 0;
+            visit_layer_kv(w, layer_q8_kv(w.plan), pos, kv_dim, ring_.cap,
+                [&](uint8_t* primary, uint8_t* twin, size_t bytes) {
+                    if (bytes == 0) return;
+                    if (off > expected_target_bytes || bytes > expected_target_bytes - off)
+                        throw std::logic_error(restore ? "Muse HC: restore target size drift"
+                                                      : "Muse HC: snapshot target size drift");
+                    HcIoPiece piece{primary, restore ? twin : nullptr, off, bytes};
+                    (is_swa ? swa : bulk).push_back(piece);
+                    off += bytes;
+                });
+        }
+        if (off != expected_target_bytes)
+            throw std::logic_error(restore ? "Muse HC: restore target size drift"
+                                          : "Muse HC: snapshot target size drift");
+    }
+
+    // DeviceContext queues are in-order: the last submitted slice's event for a slot completes every
+    // slice of that chunk. Zero heap allocation here, so direct fallback never follows a partial DMA fault.
+    template <bool Restore, class HostPtr>
+    void run_hc_staged_plan(sycl::queue& q, const std::vector<HcIoPiece>& pieces,
+                            const muse::hc_plan::HcStagePlan& plan, HostPtr host_blob, size_t host_capacity) {
+        using namespace muse::hc_plan;
+        const size_t nc = plan.chunks.size();
+        if (!nc) return;
+        if (!host_blob || !hc_stage_[0] || !hc_stage_[1])
+            throw std::logic_error("Muse HC: null staging buffer");
+        sycl::event ev[2];
+        bool pending[2] = {false, false};
+        size_t next_drain = 0;
+        auto submit_dma = [&](size_t ci, int s) {
+            const HcStageChunk& ch = plan.chunks[ci];
+            for (size_t j = 0; j < ch.slice_count; ++j) {
+                const HcStageSlice& sl = plan.slices[ch.first_slice + j];
+                if (sl.piece >= pieces.size() || !pieces[sl.piece].dev ||
+                    sl.piece_off > pieces[sl.piece].bytes || sl.bytes > pieces[sl.piece].bytes - sl.piece_off ||
+                    sl.stage_off > kHcStageBytes || sl.bytes > kHcStageBytes - sl.stage_off)
+                    throw std::logic_error("Muse HC: staging DMA slice bounds exceeded");
+                uint8_t* const st = hc_stage_[s] + sl.stage_off;
+                uint8_t* const dp = pieces[sl.piece].dev + sl.piece_off;
+                if constexpr (Restore) {
+                    ev[s] = q.memcpy(dp, st, sl.bytes);
+                    if (pieces[sl.piece].dev_twin)
+                        ev[s] = q.memcpy(pieces[sl.piece].dev_twin + sl.piece_off, st, sl.bytes);
+                } else {
+                    ev[s] = q.memcpy(st, dp, sl.bytes);
+                }
+            }
+        };
+        if constexpr (Restore) {
+            // Overwrite of slot s waits only its own prior DMA; CPU gather into slot s overlaps slot s^1's H2D DMA.
+            for (size_t ci = 0; ci < nc; ++ci) {
+                const int s = int(ci & 1u);
+                if (pending[s]) { ev[s].wait_and_throw(); pending[s] = false; }
+                stage_chunk_from_host(plan, ci, hc_stage_[s], kHcStageBytes, pieces, host_blob, host_capacity);
+                submit_dma(ci, s);
+                pending[s] = true;
+            }
+            for (int s = 0; s < 2; ++s)
+                if (pending[s]) { ev[s].wait_and_throw(); pending[s] = false; }
+        } else {
+            // DMA chunk ci into slot s overlaps CPU scatter of chunk ci-1 from slot s^1; per-slot event wait (no queue-wide stall).
+            for (size_t ci = 0; ci < nc; ++ci) {
+                const int s = int(ci & 1u);
+                if (pending[s]) { ev[s].wait_and_throw(); pending[s] = false; }
+                submit_dma(ci, s);
+                pending[s] = true;
+                while (next_drain < ci) {
+                    const int ps = int(next_drain & 1u);
+                    if (pending[ps]) { ev[ps].wait_and_throw(); pending[ps] = false; }
+                    stage_chunk_to_host(plan, next_drain, hc_stage_[ps], kHcStageBytes, pieces, host_blob, host_capacity);
+                    ++next_drain;
+                }
+            }
+            while (next_drain < nc) {
+                const int ps = int(next_drain & 1u);
+                if (pending[ps]) { ev[ps].wait_and_throw(); pending[ps] = false; }
+                stage_chunk_to_host(plan, next_drain, hc_stage_[ps], kHcStageBytes, pieces, host_blob, host_capacity);
+                ++next_drain;
+            }
+        }
+    }
+
     bool save_host_snapshot(int32_t next_tok) {
         if (!hc_active() || !hc_hist_ok_ || pos_ <= 0 || pos_ > ctx_ ||
             size_t(pos_) < hc_cache_.min_tokens() || hc_hist_.size() != size_t(pos_))
             return false;
         if (assistant_ && assistant_->committed() != pos_) return false;
-        const HostCacheKey key = hc_key();
+        const bool image_bearing = muse::hc_plan::first_picture_token(hc_hist_) < hc_hist_.size();
+        const HostCacheKey key = hc_key(image_bearing ? vision_epoch_ : 0);
         std::vector<size_t> rank_target_bytes(size_t(tp_), 0);
         std::vector<size_t> rank_total_bytes(size_t(tp_), 0);
         size_t df2_bytes = 0, total = 0;
@@ -1170,19 +1501,77 @@ class MuseGlimmerGraph final : public ModelGraph {
                 rank_total_bytes[size_t(r)] = rb;
                 total += rb;
             }
+            const size_t budget = hc_cache_.max_bytes();
+            bool oversize = (total > budget);
+            size_t peak_bytes = total;
+            for (int r = 0; r < tp_; ++r) {
+                const size_t tb = rank_target_bytes[size_t(r)], rb = rank_total_bytes[size_t(r)];
+                if (tb > budget || rb > budget) oversize = true;
+                peak_bytes = std::max(peak_bytes, rb);
+            }
+            if (oversize && !hc_oversize_warned_) {
+                hc_oversize_warned_ = true;
+                size_t suggest_mb = 1024;
+                while (suggest_mb < (size_t(1) << 20) && (suggest_mb << 20) < peak_bytes) suggest_mb <<= 1;
+                std::fprintf(stderr,
+                             "[Muse] Host prefix cache oversize skip: rank0_total=%.1f MiB (target=%.1f MiB + df2=%.1f MiB), "
+                             "total=%.3f GiB exceeds B70_HOST_CACHE_MB=%zu; set B70_HOST_CACHE_MB>=%zu to cache it\n",
+                             double(rank_total_bytes[0]) / double(1u << 20),
+                             double(rank_target_bytes[0]) / double(1u << 20),
+                             double(df2_bytes) / double(1u << 20),
+                             double(total) / double(size_t(1) << 30),
+                             budget >> 20, suggest_mb);
+            }
             if (!hc_cache_.prepare_slot(key, hc_hist_.data(), hc_hist_.size(), total, next_tok)) return false;
             entry.key = key;
             entry.tokens = hc_hist_;
             entry.next_tok = next_tok;
             entry.df2_valid_from = assistant_ ? assistant_->valid_from() : 0;
             entry.rank_blobs.resize(size_t(tp_));
-            for (int r = 0; r < tp_; ++r) entry.rank_blobs[size_t(r)].resize(rank_total_bytes[size_t(r)]);
+            for (int r = 0; r < tp_; ++r) {
+                entry.rank_blobs[size_t(r)].resize(rank_total_bytes[size_t(r)]);
+                if (entry.rank_blobs[size_t(r)].count != rank_total_bytes[size_t(r)] ||
+                    (rank_total_bytes[size_t(r)] && !entry.rank_blobs[size_t(r)].data()))
+                    throw std::bad_alloc();
+            }
         } catch (const std::bad_alloc&) {
             return false;
         }
+        const bool use_stage = hc_pinned_stage_env_ && ensure_hc_stage();
         for (int r = 0; r < tp_; ++r) {
             auto& q = devs_[size_t(r)].q;
             uint8_t* dst = entry.rank_blobs[size_t(r)].data();
+            if (entry.rank_blobs[size_t(r)].count != rank_total_bytes[size_t(r)] || !dst)
+                throw std::logic_error("Muse HC: snapshot rank blob bounds mismatch");
+            bool staged_done = false;
+            if (use_stage && r == 0 && q.is_in_order() && !devs_[size_t(r)].discard_events) {
+                try {
+                    std::vector<HcIoPiece> bulk, swa;
+                    collect_hc_io_pieces(r, pos_, false, bulk, swa, rank_target_bytes[size_t(r)]);
+                    const auto bulk_plan = muse::hc_plan::make_bulk_stage_plan(bulk);
+                    const auto swa_plan = muse::hc_plan::make_packed_stage_plan(swa);
+                    if (!muse::hc_plan::validate_stage_plan(bulk, bulk_plan) ||
+                        !muse::hc_plan::validate_stage_plan(swa, swa_plan))
+                        throw std::logic_error("Muse HC: invalid save staging plan");
+                    with_host_cache_copy_batch(q, [&] {
+                        run_hc_staged_plan<false>(q, bulk, bulk_plan, dst, rank_target_bytes[size_t(r)]);
+                        run_hc_staged_plan<false>(q, swa, swa_plan, dst, rank_target_bytes[size_t(r)]);
+                    });
+                    staged_done = true;
+                } catch (const std::bad_alloc&) {
+                    // Clean recopy of the full target region into this rank's private blob below.
+                    staged_done = false;
+                }
+            }
+            if (staged_done) {
+                if (r == 0 && assistant_) {
+                    const size_t wrote = assistant_->save_host_cache(pos_, dst + rank_target_bytes[0]);
+                    if (wrote != df2_bytes)
+                        throw std::logic_error("Muse HC: snapshot DFlash-2 size drift");
+                }
+                continue;
+            }
+            // B70_MUSE_HC_PINNED_STAGE=0 (or unavailable staging) rollback: exact original direct q.memcpy path.
             size_t off = 0;
             with_host_cache_copy_batch(q, [&] {
                 const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
@@ -1220,7 +1609,8 @@ class MuseGlimmerGraph final : public ModelGraph {
         for (int r = 0; r < tp_; ++r) {
             const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos, quality_.q8_kv, false, 0, hybrid_kv_);
             const size_t expected = tb + (r == 0 ? df2_bytes : 0);
-            if (entry.rank_blobs[size_t(r)].count != expected)
+            if (entry.rank_blobs[size_t(r)].count != expected ||
+                (expected && !entry.rank_blobs[size_t(r)].data()))
                 throw std::runtime_error("Muse HC: snapshot layout mismatch");
             rank_target_bytes[size_t(r)] = tb;
         }
@@ -1231,9 +1621,43 @@ class MuseGlimmerGraph final : public ModelGraph {
         last_fused_head_ = false;
 #endif
         last_scores_ = 0;
+        const bool use_stage = hc_pinned_stage_env_ && ensure_hc_stage();
         for (int r = 0; r < tp_; ++r) {
             auto& q = devs_[size_t(r)].q;
             const uint8_t* src = entry.rank_blobs[size_t(r)].data();
+            bool staged_done = false;
+            if (use_stage && r == 0 && q.is_in_order() && !devs_[size_t(r)].discard_events) {
+                try {
+                    std::vector<HcIoPiece> bulk, swa;
+                    collect_hc_io_pieces(r, pos, true, bulk, swa, rank_target_bytes[size_t(r)]);
+                    const auto bulk_plan = muse::hc_plan::make_bulk_stage_plan(bulk);
+                    const auto swa_plan = muse::hc_plan::make_packed_stage_plan(swa);
+                    if (!muse::hc_plan::validate_stage_plan(bulk, bulk_plan) ||
+                        !muse::hc_plan::validate_stage_plan(swa, swa_plan))
+                        throw std::logic_error("Muse HC: invalid restore staging plan");
+                    with_host_cache_copy_batch(q, [&] {
+                        run_hc_staged_plan<true>(q, bulk, bulk_plan, src, rank_target_bytes[size_t(r)]);
+                        run_hc_staged_plan<true>(q, swa, swa_plan, src, rank_target_bytes[size_t(r)]);
+                        // Poison writes only non-live stale rows; safe after all live SWA rows (and twins) are restored.
+                        if (ring_.poison != gemma4_ring::PoisonOld::Off) {
+                            const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
+                            for (Layer& w : ranks_[size_t(r)].layers) {
+                                if (w.plan.window <= 0) continue;
+                                const bool lq8 = layer_q8_kv(w.plan);
+                                void* k_buf = lq8 ? static_cast<void*>(w.k_q8) : static_cast<void*>(w.keys);
+                                void* v_buf = lq8 ? static_cast<void*>(w.v_q8) : static_cast<void*>(w.values);
+                                gemma4_ring::launch_poison(q, ring_.poison, lq8, k_buf, v_buf,
+                                                           w.k_sc, w.v_sc, pos - 1, 1, w.plan.window, ring_.cap, kv_dim);
+                            }
+                        }
+                    });
+                    staged_done = true;
+                } catch (const std::bad_alloc&) {
+                    staged_done = false;
+                }
+            }
+            if (staged_done) continue;
+            // B70_MUSE_HC_PINNED_STAGE=0 (or unavailable staging) rollback: exact original direct q.memcpy path.
             size_t off = 0;
             with_host_cache_copy_batch(q, [&] {
                 const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
@@ -1270,7 +1694,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (lookup_k_) {
             history_.reserve(entry.tokens.size());
             for (int32_t t : entry.tokens)
-                history_.push_back(muse::vision::sanitize_lookup_token(t, is_picture(t)));
+                history_.push_back(muse::hc_plan::sanitize_lookup_token(t));
         }
 #ifndef B70_XE_LPG
         reset_draft_context();
@@ -1278,7 +1702,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     }
 
-    static constexpr int32_t kPictureId0 = 1 << 29;
+    static constexpr int32_t kPictureId0 = muse::hc_plan::kPictureTokenId0;
     struct Picture {
         std::vector<float> rows;
         std::array<uint8_t, 32> content{}, projector{};
@@ -2241,6 +2665,17 @@ public:
 
     ~MuseGlimmerGraph() override {
         try { prof_report(); } catch (...) {}
+        // Drain and free lazy pinned HC staging before devs_ (and their contexts) are torn down.
+        if (hc_stage_[0] || hc_stage_[1]) {
+            try { if (!devs_.empty()) devs_[0].q.wait(); } catch (...) {}
+            for (uint8_t*& buf : hc_stage_) {
+                if (!buf) continue;
+                try {
+                    if (!devs_.empty()) sycl::free(buf, devs_[0].q.get_context());
+                } catch (...) {}
+                buf = nullptr;
+            }
+        }
     }
 
     void set_serve_mode(bool serve) override {
@@ -2264,8 +2699,22 @@ public:
         size_t restored = 0;
         int32_t next_tok = -1;
         if (hc_active() && pos_ == 0 && lookup_n > 0) {
-            if (const HostCacheEntry* hit = hc_cache_.find_longest_prefix(
-                    hc_key(), tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/sampling)) {
+            const size_t first_img = muse::hc_plan::first_picture_token(tokens, n);
+            const HostCacheEntry* hit = nullptr;
+            if (first_img < lookup_n) {
+                hit = hc_cache_.find_longest_prefix(
+                    hc_key(vision_epoch_), tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/sampling);
+                if (hit && !muse::hc_plan::hc_image_hit_usable(hit->tokens.size(), first_img)) hit = nullptr;
+            }
+            if (!hit) {
+                const auto fb = muse::hc_plan::plan_hc_text_fallback(lookup_n, first_img, n, sampling,
+                                                                    /*have_image_hit=*/false);
+                if (fb.use_text) {
+                    hit = hc_cache_.find_longest_prefix(hc_key(0), tokens, fb.text_n, /*touch=*/true,
+                                                       /*allow_exact_without_next=*/fb.allow_exact_without_next);
+                }
+            }
+            if (hit) {
                 const double t0 = now_s();
                 try {
                     restore_host_snapshot(*hit);
@@ -2355,9 +2804,16 @@ public:
             held.rows.swap(rows);
             held.projector = projector;
             held.used = ++picture_clock_;
-            hc_cache_.clear();
-            hc_hist_.clear();
-            hc_hist_ok_ = false;
+            // Bump epoch (skips 0 on wrap) instead of clearing HC: text-only prefixes survive, stale
+            // image-bearing entries stay unreachable under the new epoch. Keep live history only if it
+            // has no old-projector picture embeddings already baked into its KV.
+            const uint32_t next_ep = muse::hc_plan::next_vision_epoch(vision_epoch_);
+            if (next_ep <= vision_epoch_) hc_cache_.clear();   // wrap-only clear prevents aliasing old epoch-1 entries
+            vision_epoch_ = next_ep;
+            if (muse::hc_plan::first_picture_token(hc_hist_) < hc_hist_.size()) {
+                hc_hist_.clear();
+                hc_hist_ok_ = false;
+            }
             reply = std::move(message);
             return;
         }
@@ -2747,7 +3203,7 @@ private:
         if (lookup_k_) {
             history_.reserve(history_.size() + n);
             for (int i = 0; i < n; ++i)
-                history_.push_back(muse::vision::sanitize_lookup_token(tokens[i], is_picture(tokens[i])));
+                history_.push_back(muse::hc_plan::sanitize_lookup_token(tokens[i]));
         }
 #ifndef B70_XE_LPG
         record_draft_context(tokens, size_t(n));

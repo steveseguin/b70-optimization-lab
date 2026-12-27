@@ -1239,6 +1239,43 @@ using q8s8::kQHalf;
 inline constexpr int kRowStep = 1;
 // Wave 2AB: explicit 16-wide paired SIMD folds across all 8 rows in softmax and V-quant (B70_MUSE_FA2_Q8_S8_V3=0 keeps V2).
 inline constexpr int kFold = 2;
+// Wave 2AH: Q as one signed byte per value, 127 steps per row and group, so one DPAS per 16 keys and group instead of two and half the SLM
+// (B70_MUSE_FA2_Q8_S8_I8Q=1; default off). Lossy next to V3: an error of a score grows with the scale of the scores.
+inline constexpr int kI8Q = 4;
+inline constexpr uint32_t kI8QThreadSlm = kGroups * kQHalf;    // [group][row][32]
+template <int OPT> inline constexpr uint32_t kThreadSlmOf = (OPT & kI8Q) ? kI8QThreadSlm : q8s8::kThreadSlm;
+
+// q8s8::store_q with one signed byte per value. A group with Inf or NaN has codes of 0 and a NaN step; no code is below -127.
+ESIMD_INLINE QSteps store_q_i8(const float* base, unsigned pitch, unsigned last, int m0, uint32_t slm, float scale) SYCL_ESIMD_FUNCTION {
+    namespace es = sycl::ext::intel::esimd;
+    namespace esx = sycl::ext::intel::experimental::esimd;
+    QSteps out;
+    #pragma unroll
+    for (int g = 0; g < kGroups; ++g) {
+        es::simd<float, 128> v[2];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) v[j] = esx::lsc_load_2d<float, 16, 8>(base, pitch, last, pitch, g * 32 + j * 16, m0);
+        es::simd<int8_t, 256> codes;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            es::simd<float, 32> x;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) x.template select<16, 1>(j * 16) = v[j].template select<16, 1>(r * 16);
+            const es::simd<float, 32> mag = es::abs(x);
+            const es::simd_mask<32> finite = mag <= std::numeric_limits<float>::max();
+            const bool ok = finite.all();
+            const float most = ok ? es::hmax<float>(mag) : 0.0f;
+            const bool live = most > q8s8::kTiny;
+            out.step[g][r] = !ok ? std::numeric_limits<float>::quiet_NaN() : live ? (most * (1.0f / 127.0f)) * scale : 0.0f;
+            x.merge(0.0f, !finite);                            // 0 * Inf is a NaN
+            x *= live ? 127.0f / most : 0.0f;
+            x = es::max<float>(es::min<float>(x, es::simd<float, 32>(127.0f)), es::simd<float, 32>(-127.0f)) + q8s8::kMagic;
+            codes.template select<32, 1>(r * 32) = x.template bit_cast_view<int8_t>().template select<32, 4>(0);
+        }
+        es::slm_block_store<int8_t, 256>(slm + uint32_t(g) * kQHalf, codes);
+    }
+    return out;
+}
 
 // The maximum or the sum of each of eight rows of 16.
 template <bool MAX>
@@ -1303,9 +1340,10 @@ ESIMD_INLINE void scores32(sycl::ext::intel::esimd::simd<float, 128> (&s)[2], co
     }
     s[0] = 0.0f, s[1] = 0.0f;
     const auto group = [&](int g) __attribute__((always_inline)) SYCL_ESIMD_FUNCTION {
-        const uint32_t at = slm + uint32_t(g) * 2u * kQHalf;
+        const uint32_t at = slm + uint32_t(g) * ((OPT & kI8Q) ? 1u : 2u) * kQHalf;
         const es::simd<int8_t, 256> high = es::slm_block_load<int8_t, 256>(at);
-        const es::simd<uint8_t, 256> low = es::slm_block_load<uint8_t, 256>(at + kQHalf);
+        es::simd<uint8_t, 256> low;
+        if constexpr ((OPT & kI8Q) == 0) low = es::slm_block_load<uint8_t, 256>(at + kQHalf);
         const es::simd<float, 8> qst = (OPT & kRowStep) ? q_step.step[0] : step_of(q_step, g);
         const auto load = [&](int h) __attribute__((always_inline)) SYCL_ESIMD_FUNCTION -> es::simd<int8_t, 512> {
             es::simd<uint32_t, 128> w = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
@@ -1314,6 +1352,7 @@ ESIMD_INLINE void scores32(sycl::ext::intel::esimd::simd<float, 128> (&s)[2], co
         };
         const auto dot = [&](const es::simd<int8_t, 512>& b) __attribute__((always_inline)) SYCL_ESIMD_FUNCTION -> es::simd<int32_t, 128> {
             es::simd<int32_t, 128> z = xmx::dpas<8, 8, int32_t>(b, high);
+            if constexpr ((OPT & kI8Q) != 0) return z;
             z <<= 8;
             return xmx::dpas<8, 8, int32_t>(z, b, low);
         };
@@ -1554,8 +1593,10 @@ struct EsimdFa2Attn128Q8S8V2Kernel {
     static constexpr int HD = 128, BK = q8s8::kKeys, DT = HD / 16, BQ = 8, GRF = 128;
     static_assert((H_WG == 8 || H_WG == 16) && (ROW == 0 || ROW == 16));
 #ifndef B70_MUSE_2T_SWEEP
-    static_assert(OPT == 0 || OPT == q8s8v2::kFold, "OPT other than 0/kFold requires B70_MUSE_2T_SWEEP");
+    static_assert(OPT == 0 || OPT == q8s8v2::kFold || OPT == (q8s8v2::kFold | q8s8v2::kI8Q), "other OPT require B70_MUSE_2T_SWEEP");
 #endif
+    static_assert((OPT & (q8s8v2::kRowStep | q8s8v2::kI8Q)) != (q8s8v2::kRowStep | q8s8v2::kI8Q),
+                  "kRowStep writes 2048 B/thread and overflows kI8QThreadSlm (1024 B/thread)");
     Fa2Q8Args a;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -1567,7 +1608,7 @@ struct EsimdFa2Attn128Q8S8V2Kernel {
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         namespace es = sycl::ext::intel::esimd;
         namespace esx = sycl::ext::intel::experimental::esimd;
-        es::slm_init<H_WG * q8s8::kThreadSlm>();
+        es::slm_init<H_WG * q8s8v2::kThreadSlmOf<OPT>>();
 
         // As in EsimdFa2Attn128Q8S8Kernel.
         const int blocks = (a.M + BQ - 1) / BQ;
@@ -1575,7 +1616,7 @@ struct EsimdFa2Attn128Q8S8V2Kernel {
         const int tid = int(it.get_local_id(0));
         const int qh = int(it.get_group(1)) * H_WG + tid;
         const int kvh = qh / (a.n_heads / a.n_kv_heads);
-        const uint32_t slm = uint32_t(tid) * q8s8::kThreadSlm;
+        const uint32_t slm = uint32_t(tid) * q8s8v2::kThreadSlmOf<OPT>;
 
         const es::simd<int32_t, BQ> rows(0, 1);
         es::simd<int32_t, BQ> hi = rows + (a.pos0 + m0);
@@ -1610,6 +1651,8 @@ struct EsimdFa2Attn128Q8S8V2Kernel {
         if constexpr ((OPT & q8s8v2::kRowStep) != 0) q_step = q8s8v2::store_q_by_row(a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M - 1), m0, slm, a.scale * kLog2e);
         else
 #endif
+        if constexpr ((OPT & q8s8v2::kI8Q) != 0) q_step = q8s8v2::store_q_i8(a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M - 1), m0, slm, a.scale * kLog2e);
+        else
             q_step = q8s8::store_q(a.Q + size_t(qh) * HD, q_pitch, unsigned(a.M - 1), m0, slm, a.scale * kLog2e);
 
         Run run;
@@ -1663,13 +1706,26 @@ inline bool fa2_q8_s8_v3_enabled() noexcept {
     return on;
 }
 
+// B70_MUSE_FA2_Q8_S8_I8Q=1: V3 with Q as one signed byte. Opt-in, and only where V2 and V3 are on.
+inline bool fa2_q8_s8_i8q_enabled() noexcept {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_FA2_Q8_S8_I8Q");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
 [[nodiscard]] inline bool try_launch_fa2_128_q8_s8(sycl::queue& q, const Fa2Q8Args& a, int head_dim,
-                                                   bool v2 = fa2_q8_s8_v2_enabled(), bool v3 = fa2_q8_s8_v3_enabled()) {
+                                                   bool v2 = fa2_q8_s8_v2_enabled(), bool v3 = fa2_q8_s8_v3_enabled(),
+                                                   bool i8q = fa2_q8_s8_i8q_enabled()) {
     if (!q.is_in_order() || !fa2_128_q8_ok(a, head_dim)) return false;
     if (!v2) submit_fa2_128_q8_s8<8>(q, a);
     else if (!v3) {
         if (a.n_kv_heads == 2) submit_fa2_128_q8_s8_v2<8, 16, 0>(q, a);   // groups of 16, all heads of a K/V head, are no faster
         else submit_fa2_128_q8_s8_v2<8, 0, 0>(q, a);
+    } else if (i8q) {
+        if (a.n_kv_heads == 2) submit_fa2_128_q8_s8_v2<8, 16, q8s8v2::kFold | q8s8v2::kI8Q>(q, a);
+        else submit_fa2_128_q8_s8_v2<8, 0, q8s8v2::kFold | q8s8v2::kI8Q>(q, a);
     } else {
         if (a.n_kv_heads == 2) submit_fa2_128_q8_s8_v2<8, 16, q8s8v2::kFold>(q, a);
         else submit_fa2_128_q8_s8_v2<8, 0, q8s8v2::kFold>(q, a);
