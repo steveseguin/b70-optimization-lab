@@ -1,0 +1,49 @@
+--- a/arcane/include/kernels/dpas/xe_lpg_muse_tiles.hpp
++++ b/arcane/include/kernels/dpas/xe_lpg_muse_tiles.hpp
+@@ -10,8 +10,7 @@
+ // The current Xe-LPG prompt projection pairs lane l with l+16 and adds
+ // four groups per block, without FMA. The existing uniform *decode* kernel
+ // has a different dot product. Retain the prefill order even for a tail of 1.
+-// Reuse each set of weight rows across a band of four token tiles. A whole
+-// 155-token prompt would leave 12 MB of activation rows live at K=19968.
++// Consecutive token tiles read the same weight rows before moving down N.
+ template<int T, int R>
+ struct Prompt {
+     const uint32_t* weights;
+@@ -20,19 +19,18 @@
+     int n, k, tokens;
+
+     static constexpr int wg = 8;
+-    static constexpr int band = 4;
+     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+         return sycl::ext::oneapi::experimental::properties{
+             sycl::ext::intel::experimental::grf_size<128>,
+             sycl::ext::oneapi::experimental::sub_group_size<16>};
+     }
+
+-    void operator()(sycl::nd_item<3> it) const {
++    void operator()(sycl::nd_item<2> it) const {
+         const auto sg = it.get_sub_group();
+         const int lane = int(sg.get_local_linear_id());
+-        const int row = (int(it.get_group(1)) * wg + int(sg.get_group_linear_id())) * R;
+-        const int first = (int(it.get_group(0)) * band + int(it.get_group(2))) * T;
+-        if (row >= n || first >= tokens) return; // caller checked n % R
++        const int row = (int(it.get_group(0)) * wg + int(sg.get_group_linear_id())) * R;
++        if (row >= n) return; // caller checked n % R
++        const int first = int(it.get_group(1)) * T;
+         const int blocks = k / 256;
+         const size_t stride = size_t(blocks) * 36;
+         const uint32_t* base = weights + size_t(row) * stride;
+@@ -94,11 +92,9 @@
+         return false;
+     auto run = [&]<int T>() {
+         constexpr int wg = Prompt<T, R>::wg;
+-        constexpr size_t band = Prompt<T, R>::band;
+         const size_t groups = (size_t(w.N) + wg * R - 1) / (wg * R);
+         const size_t tiles = (m + T - 1) / T;
+-        const sycl::range<3> grid{(tiles + band - 1) / band, groups * wg, std::min(tiles, band) * 16};
+-        prof_emit(q.parallel_for(sycl::nd_range<3>(grid, {1, wg, 16}),
++        prof_emit(q.parallel_for(sycl::nd_range<2>({groups * wg, tiles * 16}, {wg, 16}),
+                                  Prompt<T, R>{reinterpret_cast<const uint32_t*>(w.ptr), x, y, w.N, w.K, m}));
+     };
+     if (m <= 2) run.template operator()<2>();

@@ -13,6 +13,9 @@
 #include "xe2_host_cache.hpp"
 #include "muse_glimmer_dflash.hpp"
 #include "xe2_gemv.hpp"
+#if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+#include "xe_lpg_muse_tiles.hpp"
+#endif
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "pinned_host_store.hpp"
@@ -2591,6 +2594,11 @@ public:
             for (const auto& [type, count] : counts) list += " " + type + "=" + std::to_string(count);
             std::fprintf(stderr, "[Muse] Target weights:%s (%s)\n", list.c_str(), kind.c_str());
         }
+#if defined(_WIN32) && defined(B70_XE_LPG)
+        if (uniform_q4k_ && env_flag("B70_XE_LPG_MUSE_TILES", true))
+            std::fprintf(stderr, "[Muse] Q4_K prefill: verified Xe-LPG tiles for 16..256 rows, generic fallback\n");
+        else
+#endif
         std::fprintf(stderr, "[Muse] Q4_K prefill: %s\n", uniform_prefill_ ? "uniform (verified)" : "generic");
         std::fprintf(stderr, "[Muse] Q4_K decode: %s, VNNI packed matrices: %zu, const s/m: %zu\n",
                      uniform_q4k_ ? "uniform (verified)" : "generic", vnni_matrices_, const_sm_matrices_);
@@ -3933,6 +3941,12 @@ private:
                 throw std::runtime_error("Muse: Q2_0 GEMM launch failed");
             return;
         }
+#endif
+#if defined(_WIN32) && defined(B70_XE_LPG)
+        // Raw block headers were checked at load. Keep small prompts and verification on their original paths.
+        static const bool use_tiles = env_flag("B70_XE_LPG_MUSE_TILES", true);
+        if (use_tiles && M >= 16 && !verify_mode_on() &&
+            xe_lpg_muse::try_prefill<2>(queue, w, src, dst, M, uniform_q4k_)) return;
 #endif
         // Lossless keeps IQ3_S / IQ4_XS off the kernels that round the activations to one 16-bit plane (from 64 rows). No other type reads this.
         launch_gemm(queue, w.type, w.ptr, src, dst, w.N, w.K, M, nullptr, false, false, false,
