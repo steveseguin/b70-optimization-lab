@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 27, 2026 **Windows 11, Core Ultra 7 265K, Xe-LPG**. [Build and hardware checks](notes/windows-xe-lpg/2026-12-27-closeout.md). Dense Gemma 4 E4B and 12B Q8_0, unified 12B image input and Muse Glimmer 1.5 30B INT4 text ran locally. Four fresh processes matched 32, 32 and 33 IDs respectively with and without SIMD changes. Qwen2.5 and Qwen3 matched 153 reference IDs. Qwen4-35B remains unsupported on Xe-LPG. G31 Windows AOT, startup and CPU tokenizer passed. No B70 hardware or Linux GPU run here. No lab host deployment.
+  - models: Codex implementation and hardware checks, read-only Gemma and MoE reviews.
+  - playbook: no-change(existing exactness gates apply, platform instructions updated in the Windows guide)
+
 - Dec 27 (UTC) **Muse-1x Wave-2AF (`steve-b70s`, `1× Arc Pro B70` card 0 BMG-G31, `muse_tu.o` ONLY) — Quick Win A (`team_q5_v3` default `1 -> 0`: `P4096_prose` `788.2 -> 806.7/803.1 tok/s`, `P2048_prose` `806.4 -> 824.4/820.3`, `5/5` SHAs exact) + Quick Win B (`PL_BYPASS` default `0 -> 1`: `copy` Balanced **`+7.71%`**, Speed **`+2.48%`**, all modes `0-ULP` `9291a16f7cf8`) + opt-in full-vocab screened low-bit shadow head (`B70_MUSE_DF2_SHADOW_HEAD=0|1|2`, `B70_MUSE_DF2_SHADOW_BM`, `B70_MUSE_DF2_SHADOW_CAP`; OOD `+2.80–4.09%` with ZERO OOD collapse vs closed `TOPK=1`):**
   - models: opus=claude-opus-5-6(impl) kimi=k3.1-pro(proto)+k3.2-flash(runner,receipts) astra=gpt-6.3-astra(high-audit) carbon=pro(scout,audit)
   - playbook: updated(playbook/PATTERNS.md)

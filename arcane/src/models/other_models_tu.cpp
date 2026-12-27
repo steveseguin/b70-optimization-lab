@@ -6,7 +6,7 @@
 #include "model_factories.hpp"
 #include "dense_graph.hpp"
 #include "dense_prefix_ckpt.hpp"
-#include "gemma4_graph.hpp"   // Issue #385: also the Xe-LPG text-only dense Gemma 4 path
+#include "gemma4_graph.hpp"   // Issue #385: also the Xe-LPG dense Gemma 4 path
 
 #include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
 
@@ -61,26 +61,27 @@ std::unique_ptr<ModelGraphBase> make_dense_graph_with_ckpt_digest(const GGUFFile
 std::unique_ptr<ModelGraphBase> make_gemma4_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                               bool use_q8_kv, int num_slots) {
 #ifdef B70_XE_LPG
-    // Issue #385: text-only dense Gemma 4 (E4B / 12B class) on one card and one sequence. The handoff variables are
+    // Issue #385: dense Gemma 4 (E4B / 12B class) on one card and one sequence. The handoff variables are
     // read so an inherited value is reported instead of silently ignored, and cleared on every platform first.
     const auto env_set = [](const char* key) {
         const char* v = std::getenv(key);
         return v && *v;
     };
     const bool draft = env_set("B70_GEMMA4_MTP_DRAFT");
-    const bool vision = env_set("B70_GEMMA4_VISION_PATH");
+    const char* path = std::getenv("B70_GEMMA4_VISION_PATH");
+    const std::string vision = path ? path : "";
     clear_env_var("B70_GEMMA4_MTP_DRAFT");
     clear_env_var("B70_GEMMA4_MTP_K");
     clear_env_var("B70_GEMMA4_VISION_PATH");
     if (draft) throw std::invalid_argument("Xe-LPG does not support Gemma 4 MTP (--draft)");
-    if (vision)
-        throw std::invalid_argument("Xe-LPG Gemma 4 is text-only (--vision supports only lfm2 on Xe-LPG)");
     if (gguf.cfg.expert_count > 0 || cards.size() != 1 || num_slots != 1)
         throw std::invalid_argument("Xe-LPG Gemma 4 runs only dense (non-MoE) GGUFs on one GPU with --slots 1 (got " +
                                     std::to_string(gguf.cfg.expert_count) + " experts, " +
                                     std::to_string(cards.size()) + " GPUs, " + std::to_string(num_slots) +
                                     " slots)");
-    return std::make_unique<Gemma4Graph>(gguf, cards, ctx_limit, use_q8_kv, num_slots, false);
+    auto graph = std::make_unique<Gemma4Graph>(gguf, cards, ctx_limit, use_q8_kv, num_slots, false);
+    if (!vision.empty()) graph->attach_vision(vision);
+    return graph;
 #else
     // Wave-12A: the official gemma4-assistant MTP drafter. b70_engine sets these from --draft / --spec / --mtp.
     // Wave-13B: read (and cleared) before the target load, which needs to know whether TP > 1 keeps the drafter's

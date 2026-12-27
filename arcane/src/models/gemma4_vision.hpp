@@ -248,9 +248,16 @@ struct Project : KernelProperties {
     const float *x, *bias;
     float* y;
     int rows;
+#ifdef B70_XE_LPG
+    // Keep the 432-iteration patch dot product a runtime loop. The Windows
+    // driver can spend minutes compiling the fully specialized projection.
+    int cols = Patch ? patch_width : hidden;
+#endif
 
     void operator()(sycl::nd_item<1> it) const {
+#ifndef B70_XE_LPG
         constexpr int cols = Patch ? patch_width : hidden;
+#endif
         auto sg = it.get_sub_group();
         const int job = int(it.get_global_linear_id() / 16);
         const int lane = int(sg.get_local_linear_id());

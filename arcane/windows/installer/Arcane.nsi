@@ -45,6 +45,10 @@ Section "Arcane engine and tokenizer (x64)" Engine
   SetOutPath "$INSTDIR"
   File "${BIN}\arcane.exe"
   File "${BIN}\arcane_tokenizer.exe"
+  Delete "$INSTDIR\arcane-build-provenance.json"
+  !if /FileExists "${BIN}\arcane-build-provenance.json"
+    File "${BIN}\arcane-build-provenance.json"
+  !endif
   File "${BIN}\libmmd.dll"
   File "${BIN}\sycl9.dll"
   File "${BIN}\ur_win_proxy_loader.dll"
@@ -150,6 +154,7 @@ Section Uninstall
   ClearErrors
   Delete "$INSTDIR\arcane.exe"
   Delete "$INSTDIR\arcane_tokenizer.exe"
+  Delete "$INSTDIR\arcane-build-provenance.json"
   ${If} ${Errors}
     MessageBox MB_OK|MB_ICONSTOP "Close Arcane and run uninstall again." /SD IDOK
     Abort

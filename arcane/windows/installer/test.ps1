@@ -66,6 +66,11 @@ foreach ($action in 'preferences-off','uninstall') {
         }
         if ($action -eq 'preferences-off' -and $case.Name -eq 'normal') {
             if ((Get-TestUpdateCommand) -notlike "* check $Target 0.1.0") { throw 'Missing default update check' }
+            $metadata = 'arcane-build-provenance.json'
+            if ((Test-Path -LiteralPath "$Bin\$metadata") -and
+                (Get-FileHash -LiteralPath "$Bin\$metadata").Hash -ne (Get-FileHash -LiteralPath "$dest\$metadata").Hash) {
+                throw 'Installed engine capabilities differ from the staged build'
+            }
             python -B "$root\tests\check_windows_build.py" $dest $Model
             if ($LASTEXITCODE) { throw 'Installed engine check failed' }
             Invoke-SetupTest $setup

@@ -5873,7 +5873,14 @@ inline void launch_gemm_typed(
     }
 }
 
+#ifdef B70_XE_LPG
+// Full SIMD tiles can share a submission. A constant loop bound keeps the
+// eight accumulators register-indexable even with Windows driver JIT.
+template <uint32_t WType, int MAX_M, bool FullTiles = false>
+    requires (WType != GGML_Q2_K && WType != GGML_Q3_K)
+#else
 template <uint32_t WType, int MAX_M>
+#endif
 inline void launch_gemm_typed(
     sycl::queue& q,
     const uint8_t* W, const float* X, float* Y,
@@ -5894,6 +5901,23 @@ inline void launch_gemm_typed(
     const int n_blocks = K / static_cast<int>(ggml_block_elems(WType));
     const int num_wgs = (N + B70_WG_ROWS - 1) / B70_WG_ROWS;
 
+#ifdef B70_XE_LPG
+    const int rows = M;
+    const float* input = X;
+    float* output = Y;
+    const int tiles = FullTiles ? rows / MAX_M : 1;
+    prof_emit(q.parallel_for(
+        sycl::nd_range<1>(size_t(tiles) * num_wgs * B70_WG_ROWS * B70_SG, B70_WG_ROWS * B70_SG),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
+            const int group = int(it.get_group(0));
+            const int tile = FullTiles ? group / num_wgs : 0;
+            const int M = FullTiles ? MAX_M : rows;
+            const float* X = input + size_t(tile) * MAX_M * K;
+            float* Y = output + size_t(tile) * MAX_M * N;
+            auto sg = it.get_sub_group();
+            int lane = int(sg.get_local_linear_id());
+            int row = (group - tile * num_wgs) * B70_WG_ROWS + int(sg.get_group_linear_id());
+#else
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(num_wgs * B70_WG_ROWS * B70_SG, B70_WG_ROWS * B70_SG),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(B70_SG)]] {
@@ -5901,6 +5925,7 @@ inline void launch_gemm_typed(
             int sg_id = static_cast<int>(sg.get_group_linear_id());
             int lane  = static_cast<int>(sg.get_local_linear_id());
             int row   = static_cast<int>(it.get_group(0)) * B70_WG_ROWS + sg_id;
+#endif
             if (row >= N) return;
 
             const uint8_t* wrow = W + static_cast<size_t>(row) * row_bytes;
@@ -9666,9 +9691,22 @@ inline void launch_gemm(
 #ifdef B70_XE_LPG
     (void)reuse_p; (void)wide_fp32; (void)fp16_policy;
     // A SPIR-V module containing even unused DPAS kernels can fail JIT on Xe-LPG.
+    // Four output rows share each pair of activations. The lane assignment (l, l+16),
+    // block order, FP32 MAC and subgroup reduction match the tiled Q8_0 fallback.
+    static const bool q8_r4 = env_flag("B70_XE_LPG_Q8_R4", true);
+    if (wtype == GGML_Q8_0 && M == 1 && q8_r4)
+        return launch_gemv_m1_r4<GGML_Q8_0>(q, W, X, Y, N, K, bias, add_to_y);
     // Reuse the SIMD16 FP32 fallback for every row, including the prefill tail.
+    static const bool full_tiles = env_flag("B70_XE_LPG_FULL_TILES", true);
     auto run = [&]<uint32_t T>() {
-        for (int off = 0; off < M; off += 8)
+        int off = 0;
+        if constexpr (T == GGML_Q8_0 || T == GGML_Q4_K) {
+            if (full_tiles && M >= 8) {
+                off = M / 8 * 8;
+                launch_gemm_typed<T, 8, true>(q, W, X, Y, N, K, off, bias, add_to_y);
+            }
+        }
+        for (; off < M; off += 8)
             launch_gemm_typed<T, 8>(q, W, X + size_t(off) * K, Y + size_t(off) * N,
                                     N, K, std::min(8, M - off), bias, add_to_y);
     };

@@ -25,6 +25,7 @@
   #include <windows.h>
   #undef OUT
   #undef small
+  #undef near  // legacy Win16 macro collides with Qwen4 and Muse kernel locals
   #include <cstdio>
   #include <fcntl.h>
   #include <io.h>

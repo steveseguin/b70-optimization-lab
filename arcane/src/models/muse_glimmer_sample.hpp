@@ -31,6 +31,15 @@ inline constexpr uint32_t kNoTokenEnc = 0x7FFFFFFFu;    // a pick: no live logit
 inline constexpr uint32_t kOverflowBit = 0x80000000u;   // a tile count: the tile had more candidates than it kept
 inline constexpr uint32_t kMaxRows = 32, kWg = 256, kItems = 16, kTile = kWg * kItems, kMaxTiles = 256;
 
+// MSVC's <bit> uses x86 bit-scan intrinsics even when compiling a SPIR-V device image.
+inline int mass_width(uint64_t x) noexcept {
+#if defined(_WIN32) && defined(__SYCL_DEVICE_ONLY__)
+    return 64 - int(sycl::clz(x));
+#else
+    return std::bit_width(x);
+#endif
+}
+
 // sampler::top_p_target() without FP64: uint64_t(double(total) * double(top_p)), at least 1. Both roundings (total to 53 bits, the
 // product to 53 bits) are to nearest even. Where that conversion is undefined: NaN and negative products give 1, too large ones 2^64 - 1.
 inline uint64_t top_p_target_u64(uint64_t total, float top_p) noexcept {
@@ -42,7 +51,7 @@ inline uint64_t top_p_target_u64(uint64_t total, float top_p) noexcept {
     int exp = int(field ? field : 1u) - 150;
 
     uint64_t a = total;   // <= 2^53 after rounding
-    if (const int drop = std::bit_width(total) - 53; drop > 0) {
+    if (const int drop = mass_width(total) - 53; drop > 0) {
         const uint64_t rest = total & ((uint64_t(1) << drop) - 1), half = uint64_t(1) << (drop - 1);
         a = total >> drop;
         a += rest > half || (rest == half && (a & 1));
@@ -52,7 +61,7 @@ inline uint64_t top_p_target_u64(uint64_t total, float top_p) noexcept {
     const uint64_t low = (a & 0xFFFFFFFFu) * b, high = (a >> 32) * b + (low >> 32);
     uint64_t lo = (high << 32) | (low & 0xFFFFFFFFu);
     const uint64_t hi = high >> 32;
-    const int width = hi ? 64 + std::bit_width(hi) : std::bit_width(lo);
+    const int width = hi ? 64 + mass_width(hi) : mass_width(lo);
     if (const int drop = width - 53; drop > 0) {   // <= 25
         const uint64_t rest = lo & ((uint64_t(1) << drop) - 1), half = uint64_t(1) << (drop - 1);
         lo = (lo >> drop) | (hi << (64 - drop));
@@ -61,7 +70,7 @@ inline uint64_t top_p_target_u64(uint64_t total, float top_p) noexcept {
     }
     if (exp <= -64) return 1;
     if (exp < 0) lo >>= -exp;
-    else if (exp + std::bit_width(lo) > 64) return ~uint64_t(0);
+    else if (exp + mass_width(lo) > 64) return ~uint64_t(0);
     else lo <<= exp;
     return lo ? lo : 1;
 }
@@ -418,7 +427,12 @@ struct ResolveAndGumbelKernel {
             // Bitonic sort of the nc keys, one per lane, as in sampler::LocalTopKKernel. Lanes from `span` on only hold kNoCut.
             uint64_t key = sel.selected[tid];
             const auto sg = it.get_sub_group();
+#if defined(_WIN32) && defined(__SYCL_DEVICE_ONLY__)
+            // nc <= kWg. Match bit_ceil(0) and bit_ceil(1) without a full-width shift.
+            const uint32_t span = nc <= 1 ? 1u : 1u << (32 - sycl::clz(nc - 1u));
+#else
             const uint32_t span = std::bit_ceil(nc);
+#endif
             for (uint32_t width = 2; width <= span; width *= 2) {
                 for (uint32_t stride = width / 2; stride; stride /= 2) {
                     uint64_t other;

@@ -1723,11 +1723,11 @@ int main(int argc, char** argv) {
 #endif
 #ifdef B70_XE_LPG
             std::printf("Arcane Xe-LPG SIMD worker (experimental, one GPU, dense GGUF only)\n"
-                        "Architectures: llama, qwen2, qwen3, phi3, minicpm5, gemma4 (text-only dense E4B/12B; --slots 1),\n"
-                        "               lfm2 (dense LFM2 / LFM2-VL; --slots 1)\n"
+                        "Architectures: llama, qwen2, qwen3, phi3, minicpm5, gemma4 (dense E4B/12B; --slots 1),\n"
+                        "               lfm2 (dense LFM2 / LFM2-VL; --slots 1), muse-glimmer (text; --slots 1)\n"
                         "Usage: %s --model <file.gguf> [--card 0] [--ctx 8192] [--gen 64]\n"
                         "       --chat <message> | --prompt <text> | --tokens <ids> | --serve\n"
-                        "       [--vision <mmproj.gguf>]  (lfm2 LFM2-VL only on Xe-LPG)\n"
+                        "       [--vision <mmproj.gguf>]  (Gemma 4 12B gemma4uv or LFM2-VL on Xe-LPG)\n"
                         "       [--prefix-cache-dir <dir> [--prefix-cache-max-bytes <n>]]  (--serve: PC save|load <id>)\n"
                         "No MoE GGUFs and no speculative drafters (--draft, --dflash, --mtp, --spec) on Xe-LPG.\n",
                         command);
@@ -2455,9 +2455,8 @@ int main(int argc, char** argv) {
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
 #ifdef B70_XE_LPG
-        // Issue #417: the only Xe-LPG image encoder is the SIMT LFM2-VL one (Gemma 4 is text-only there).
-        if (detected_arch != "lfm2") {
-            std::fprintf(stderr, "ERROR: Xe-LPG --vision supports only dense lfm2 (LFM2-VL) GGUFs with a matching "
+        if (detected_arch != "gemma4" && detected_arch != "lfm2") {
+            std::fprintf(stderr, "ERROR: Xe-LPG --vision requires gemma4 (gemma4uv) or lfm2 (LFM2-VL) with a matching "
                                  "mmproj (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;

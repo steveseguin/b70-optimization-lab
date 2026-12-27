@@ -1241,7 +1241,11 @@ struct WideDirectH64Kernel {
     const float* kv;
     WideRings rings;
     // FP4: k.comp_base / k.comp_off lead to the slabs, whose latent scales start here.
-    [[no_unique_address]] std::conditional_t<FP4, size_t, None> scale_off{};
+    // Windows icx only honors this on the device. Kernel argument layouts must match.
+#ifndef _WIN32
+    [[no_unique_address]]
+#endif
+    std::conditional_t<FP4, size_t, None> scale_off{};
 
     struct Slot {
         const hf* ring;

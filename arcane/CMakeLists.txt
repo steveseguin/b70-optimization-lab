@@ -73,6 +73,7 @@ if(B70_XE_LPG)
     set(engine_sources
         src/models/other_models_tu.cpp
         src/models/lfm3_tu.cpp
+        src/models/muse_tu.cpp
         tools/b70_engine.cpp
     )
 endif()
@@ -88,9 +89,12 @@ set(sycl_flags -fsycl "-fsycl-targets=${B70_AOT_TARGET}" ${precise}
     -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
 target_compile_options(b70_engine PRIVATE ${host_flags} ${sycl_flags})
 set(device_split per_source)
-if(WIN32 AND NOT B70_XE_LPG)
-    # Windows IGC fails on a combined Xe2 matrix image.
+if(WIN32)
+    # IGC fails on combined Xe2 matrix images. On Xe-LPG a single image request
+    # otherwise compiles hundreds of unrelated kernels with the projector settings.
     set(device_split per_kernel)
+endif()
+if(WIN32 AND NOT B70_XE_LPG)
     # icx -fsycl omits the host CPU feature helpers used by TPAllReduce.
     target_link_libraries(b70_engine PRIVATE clang_rt.builtins-x86_64)
 endif()
@@ -159,4 +163,15 @@ inline ssize_t pwrite(int fd, const void* src, size_t n, int64_t off) {
     return done;
 }
 ]=])
+endif()
+
+if(B70_XE_LPG)
+    # Opt-in hardware test. Keep the production source manifest unchanged.
+    add_executable(test_xe_lpg_projection_gpu EXCLUDE_FROM_ALL tests/test_xe_lpg_projection_gpu.cpp)
+    set_target_properties(test_xe_lpg_projection_gpu PROPERTIES EXPORT_COMPILE_COMMANDS OFF)
+    target_include_directories(test_xe_lpg_projection_gpu PRIVATE $<TARGET_PROPERTY:b70_engine,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(test_xe_lpg_projection_gpu PRIVATE B70_XE_LPG=1)
+    target_compile_options(test_xe_lpg_projection_gpu PRIVATE ${host_flags} ${sycl_flags})
+    target_link_options(test_xe_lpg_projection_gpu PRIVATE ${sycl_flags} -fsycl-device-code-split=per_source)
+    target_link_libraries(test_xe_lpg_projection_gpu PRIVATE Threads::Threads)
 endif()

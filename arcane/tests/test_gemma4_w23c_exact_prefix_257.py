@@ -281,8 +281,8 @@ struct Gemma4GraphHost : public ModelGraph {
         Gemma4ProfSpan(sycl::queue&, void*, const char*) {}
     };
 
-#ifndef B70_XE_LPG
     bool vision_ = false;
+#ifndef B70_XE_LPG
     std::unique_ptr<MtpStandIn> mtp_;
     bool mtp_h_valid_ = false;
     bool spec_stats_ = false;
@@ -1071,6 +1071,7 @@ class Gemma4ExactPrefix257Test(unittest.TestCase):
                     self.assertNotIn("runtime error", run.stderr, f"{tag} UBSan error:\n{run.stderr[-4000:]}")
                     self.assertIn("PASS all_checks=6", run.stdout)
                     outputs.append(run.stdout)
+            self.assertEqual(len(outputs), len(BUILDS))
             self.assertEqual(outputs[0], outputs[2], "O2 and ASan/UBSan outputs differ")
 
 

@@ -75,17 +75,18 @@ for an example of boards that share an architecture but have different core coun
 
 On the Core Ultra 7 265K, select `-XeLpg` or configure CMake with
 `-DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64`. The [Windows validation](windows-port-and-validation-plan.md#xe-lpg-dense-worker)
-on this GPU covers Qwen2.5-0.5B Q8_0 and Qwen3-0.6B Q4_K_M. The following
-source paths still need Windows driver JIT and token checks. Both use a
-single GPU, `--slots 1` and FP16 KV.
+on this GPU covers Qwen2.5-0.5B Q8_0 and Qwen3-0.6B Q4_K_M. The December 27
+Windows runs also exercised Gemma 4 and Muse Glimmer with one GPU,
+`--slots 1` and FP16 KV. Qwen4-35B uses MoE and remains outside this build.
 
 | Experimental model | Xe-LPG scope | Exclusions |
 | --- | --- | --- |
-| #385 · Dense Gemma 4 E4B and 12B (`gemma4`) | Text-only inference with raw GGUF embeddings and projections, including E4B per-layer embeddings | MoE, MTP (`--draft`), `--vision` and tensor parallelism |
-| #417 · Dense LFM2 (`lfm2`) | Text or optional `--vision` with the pure SIMT LFM2-VL vision transformer (ViT) | `lfm2moe` and `lfm3` NVFP4 |
+| #385 · Dense Gemma 4 E4B and 12B (`gemma4`) | Q8_0 text on both models, plus image input on the unified 12B model with its Gemma4UV projector | E4B vision, MoE, MTP (`--draft`) and tensor parallelism |
+| Muse Glimmer 1.5 30B (`muse-glimmer`) | INT4 Q4_K text with low reasoning effort | Vision, drafting and multi-card serving |
+| #417 · Dense LFM2 (`lfm2`) | Text or optional `--vision` with the pure SIMT LFM2-VL vision transformer (ViT), pending hardware checks | `lfm2moe` and `lfm3` NVFP4 |
 
 The SIMD16 worker accepts raw `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`,
-`Q4_K`, `Q5_K` and `Q6_K` projection weights. Both graphs skip Xe2 planar
+`Q4_K`, `Q5_K` and `Q6_K` projection weights. Gemma and LFM2 skip Xe2 planar
 repacking. For the [image test](windows-port-and-validation-plan.md#gemma-4-and-lfm2-vl-on-xe-lpg),
 pair `LFM2-VL-1.6B-Q8_0.gguf` with `--serve --vision mmproj-LFM2-VL-1.6B-F16.gguf`.
 Expect `vision=1` on the `@@CAP` line before using `I` to register RGB pixels,

@@ -66,7 +66,8 @@ class BuildTests(unittest.TestCase):
     def test_xe_lpg_translation_units(self):
         cmake = (ARCANE / "CMakeLists.txt").read_text(encoding="utf-8")
         ps = (ARCANE / "scripts/build_windows.ps1").read_text(encoding="utf-8")
-        expected = ["src/models/other_models_tu.cpp", "src/models/lfm3_tu.cpp", "tools/b70_engine.cpp"]
+        expected = ["src/models/other_models_tu.cpp", "src/models/lfm3_tu.cpp",
+                    "src/models/muse_tu.cpp", "tools/b70_engine.cpp"]
         lpg = cmake.split("if(B70_XE_LPG)", 1)[1].split("add_executable(b70_engine", 1)[0]
         self.assertIn('B70_AOT_TARGET STREQUAL "spir64"', lpg)
         self.assertEqual(re.search(r"set\(engine_sources\s+([^)]+)\)", lpg)[1].split(), expected)
@@ -90,7 +91,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn("target_link_options(b70_engine PRIVATE ${sycl_flags} -fsycl-device-code-split=${device_split}", cmake)
         self.assertIn("set(device_split per_source)", cmake)
         win_xe2 = cmake.split("if(WIN32 AND NOT B70_XE_LPG)")[1].split("endif()")[0]
-        self.assertIn("set(device_split per_kernel)", win_xe2)
+        self.assertRegex(cmake, r"if\(WIN32\)\s*(?:#[^\n]*\s*)*set\(device_split per_kernel\)")
         self.assertIn("target_link_libraries(b70_engine PRIVATE clang_rt.builtins-x86_64)", win_xe2)
         self.assertIn("-DB70_AOT_TARGET=$B70_AOT_TARGET", ps)
 
@@ -174,24 +175,33 @@ class XeLpgTests(unittest.TestCase):
                 self.assertRegex(handoff, r"set_env_var\(\s*handoff\.key,\s*vision_path\.c_str\(\)")
                 self.assertIn('getenv("B70_LFM_VISION_PATH")', factory)
                 self.assertIn("attach_vision(", factory)
+                gemma = self.preprocess("src/models/other_models_tu.cpp", windows=windows)
+                self.assertIn('detected_arch != "gemma4" && detected_arch != "lfm2"', cli)
+                self.assertIn('"B70_GEMMA4_VISION_PATH"', handoff)
+                self.assertIn('getenv("B70_GEMMA4_VISION_PATH")', gemma)
+                self.assertIn("attach_vision(", gemma)
 
     def test_simd_graphs(self):
         engine = self.preprocess("src/engine.hpp")
         targets = engine.split("check_xe_lpg_target(", 1)[1].split("}", 1)[0]
-        for arch in ("gemma4", "lfm2"):
+        for arch in ("gemma4", "lfm2", "muse-glimmer"):
             self.assertIn(f'"{arch}"', targets)
-        for arch in ("lfm2moe", "lfm3"):
+        for arch in ("lfm2moe", "lfm3", "qwen4exp"):
             self.assertNotIn(f'"{arch}"', targets)
         self.assertIn("make_gemma4_graph(", engine)
+        self.assertIn("make_muse_glimmer_graph(", engine)
+        self.assertIn("cfg.expert_count > 0", engine)
         self.assertIn("make_lfm3_graph(", self.preprocess("src/models/other_models_tu.cpp"))
         gemma = self.preprocess("src/models/gemma4_graph.hpp")
         self.assertLess(gemma.index("cfg(checked_xe_lpg_config("), gemma.index("dev(open_devices("))
-        self.assertLess(gemma.index("Invalid Gemma4 token ID"), gemma.index("hc_glue::prefill("))
-        for name in ("supports_vision", "supports_mtp"):
-            self.assertRegex(gemma, rf"{name}\(\)\s*const\s*override\s*\{{\s*return false;")
-        for forbidden in ("gemma4_mtp.hpp", "gemma4_vision.hpp", "xe2_gemma4_moe_esimd.hpp",
-                          "xe2_q8p_dpas_m8.hpp", "xe2_f32_smalln.hpp", "Gemma4Mtp", "picture_swa",
-                          "forward_multimodal", "run_layers<true>", "launch_moe_ffn", "launch_moe_route"):
+        self.assertLess(gemma.index("forward_multimodal("), gemma.index("hc_glue::prefill("))
+        self.assertLess(gemma.index("Incomplete Gemma4 image span"), gemma.index("run_layers<true>"))
+        self.assertRegex(gemma, r"supports_mtp\(\)\s*const\s*override\s*\{\s*return false;")
+        for required in ("gemma4_vision.hpp", "picture_swa", "return bool(vision_)", "if (has_ple) throw"):
+            self.assertIn(required, gemma)
+        for forbidden in ("gemma4_mtp.hpp", "xe2_gemma4_moe_esimd.hpp",
+                          "xe2_q8p_dpas_m8.hpp", "xe2_f32_smalln.hpp", "Gemma4Mtp",
+                          "launch_moe_ffn", "launch_moe_route"):
             self.assertNotIn(forbidden, gemma)
         lfm = self.preprocess("src/models/lfm3_graph.hpp")
         self.assertRegex(lfm, r'cfg\.arch\s*!=\s*"lfm2"\s*\|\|\s*cfg\.expert_count')
@@ -404,9 +414,13 @@ class PackagingTests(unittest.TestCase):
         writer = build.split('throw "Empty executable $output"')[1].split("if ($StageRuntime)")[0]
         self.assertIn("if (!$TokenizerOnly) {", writer)
         for field in ("aot_target = $B70_AOT_TARGET", "xe_lpg = [bool]$XeLpg.IsPresent",
+                      "gemma4uv = $true", "muse_glimmer = $true",
                       "arcane_exe_sha256 = $exeHash", "ConvertTo-Json | Set-Content",
                       "Join-Path $BuildDir 'arcane-build-provenance.json'"):
             self.assertIn(field, writer)
+        installer = (INSTALLER / "Arcane.nsi").read_text(encoding="utf-8")
+        self.assertIn(r'File "${BIN}\arcane-build-provenance.json"', installer)
+        self.assertEqual(installer.count(r'Delete "$INSTDIR\arcane-build-provenance.json"'), 2)
         gate, compiler = package.split("& $csc ")
         hash_command = r'$exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath "{}\arcane.exe").Hash.ToLowerInvariant()'
         self.assertIn(hash_command.format("$BuildDir"), writer)

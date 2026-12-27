@@ -95,7 +95,11 @@ struct WideAttnSlotsN {
     const WideHalf* comp_rows_f16[N]{};
     int32_t pos[N]{}, prev[N]{};
     int32_t k_sel[N]{}, n_comp[N]{};
-    [[no_unique_address]] Fp4 fp4{};
+    // Windows icx only honors this on the device. Kernel argument layouts must match.
+#ifndef _WIN32
+    [[no_unique_address]]
+#endif
+    Fp4 fp4{};
 };
 
 template<int N, class Fp4 = NoFp4Slabs>
@@ -106,7 +110,10 @@ struct WideTopkSlotsN {
     int32_t* topk_out[N]{};
     int32_t pos[N]{}, n_comp[N]{};
     int32_t k_blk_in[N]{}, k_blk_out[N]{}, k_sel_out[N]{};
-    [[no_unique_address]] Fp4 fp4{};
+#ifndef _WIN32
+    [[no_unique_address]]
+#endif
+    Fp4 fp4{};
 };
 
 using WideAttnSlots = WideAttnSlotsN<kMaxWideSlots, WideFp4Slabs<kMaxWideSlots>>;
@@ -313,7 +320,10 @@ struct MlaArgsT {
     struct None {};
     std::conditional_t<FP4, const uint8_t*, const sycl::half*> comp[kKernelMaxSlots]{};
     int32_t pos[kKernelMaxSlots]{}, k_sel[kKernelMaxSlots]{};
-    [[no_unique_address]] std::conditional_t<FP4, size_t, None> scale_off{};   // of comp_scale in every slab
+#ifndef _WIN32
+    [[no_unique_address]]
+#endif
+    std::conditional_t<FP4, size_t, None> scale_off{};   // of comp_scale in every slab
     MlaArgsT() = default;
     MlaArgsT(const KernelWideAttnSlots& s, const KernelFp4Slabs& slabs) {
         for (int i = 0; i < kKernelMaxSlots; ++i) {

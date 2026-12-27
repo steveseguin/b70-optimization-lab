@@ -8,19 +8,19 @@ For a graphical setup wizard, see the [optional Windows installer](../arcane/win
 
 ## Validation status
 
-Tested December 12, 2026 on Windows 11 build 26200 with oneAPI 2026.2.1.
+Initial tests on December 12, 2026 used Windows 11 build 26200 and oneAPI 2026.2.1.
 The only Intel GPU on this host was a Core Ultra 7 265K iGPU (`8086:7D67`).
 
 | Windows build | Verified here | Still to verify |
 | --- | --- | --- |
-| B70 Xe2 (`intel_gpu_bmg_g31`) | All seven engine sources compiled, device linking succeeded, and the [startup and tokenizer check](../arcane/tests/check_windows_build.py) passed. | [Run one physical B70](#verify-one-card) and compare token IDs against Linux before testing multiple cards. |
+| B70 Xe2 (`intel_gpu_bmg_g31`) | All eight engine sources compiled on December 27, device linking succeeded, and the [startup and tokenizer check](../arcane/tests/check_windows_build.py) passed. | [Run one physical B70](#verify-one-card) and compare token IDs against Linux before testing multiple cards. |
 | Portable Xe2 (`spir64`) | Build, startup and CPU tokenization passed. | Driver compilation and inference on Xe2 hardware. |
-| [Xe-LPG](#xe-lpg-dense-worker) (`-XeLpg`) | GPU inference matched 153 reference token IDs across ten prompts on two small Qwen models. | Windows build, driver JIT and inference checks for [Gemma 4 and LFM2-VL](#gemma-4-and-lfm2-vl-on-xe-lpg). |
+| [Xe-LPG](#xe-lpg-dense-worker) (`-XeLpg`) | GPU inference matched 153 reference token IDs across ten prompts on two small Qwen models. On December 27 the worker also ran dense Gemma 4, 12B image input and Muse Glimmer INT4. | [LFM2-VL hardware checks](#gemma-4-and-lfm2-vl-on-xe-lpg). |
 
 **Impact on the Linux lab.** The [Linux build](../arcane/scripts/build.sh)
 keeps its G31 default, per-source kernel grouping and `b70_engine` executable.
-The [CMake build](../arcane/CMakeLists.txt) limits the per-kernel workaround
-and Clang CPU helper library to Windows Xe2. Xe-LPG requires explicit selection.
+The [CMake build](../arcane/CMakeLists.txt) uses per-kernel grouping on
+Windows and links the Clang CPU helper library only on Windows Xe2. Xe-LPG requires explicit selection.
 The Windows checks establish compatibility for the cases above. Linux B70
 performance and model qualification remain separate.
 
@@ -143,8 +143,9 @@ keep using a configured oneAPI shell. No DLLs are downloaded by the wrapper.
 The Windows Xe2 build compiles kernels separately to avoid an Intel compiler
 failure when processing a group of matrix kernels. This increases link time
 and binary size. On a machine with enough memory, `-Jobs 4 -LinkJobs 4`
-allows parallel compilation and linking. Linux and Xe-LPG keep the existing
-per-source setting.
+allows parallel compilation and linking. The Windows Xe-LPG build also splits
+kernels so a first image request can compile only the required operations.
+Linux keeps the existing per-source setting.
 
 ### Xe-LPG dense worker
 
@@ -166,8 +167,8 @@ python -B arcane/tests/check_xe_lpg.py $engine $model
 ```
 
 For CMake, set `-DB70_XE_LPG=ON -DB70_AOT_TARGET=spir64` in a fresh build
-directory. The Xe-LPG build uses three engine sources, `other_models_tu.cpp`,
-`lfm3_tu.cpp` and `b70_engine.cpp`. Use one GPU and FP16 KV. The first prompt
+directory. The Xe-LPG build uses four engine sources, `other_models_tu.cpp`,
+`lfm3_tu.cpp`, `muse_tu.cpp` and `b70_engine.cpp`. Use one GPU and FP16 KV. The first prompt
 can take several seconds while the driver compiles the kernels. MoE,
 Qwen3.5+, MTP and multi-card inference remain excluded.
 
@@ -182,24 +183,56 @@ seven of the ten complete sequences. Linux B70 parity remains untested.
 
 #### Gemma 4 and LFM2-VL on Xe-LPG
 
-Both paths are **experimental, with hardware validation pending**. The Qwen
+These paths are **experimental**. LFM2-VL still needs a hardware run. The Qwen
 reference IDs above cover only the two named Qwen files. Use the same `$engine`
 from the `-XeLpg` build, one GPU and `--slots 1`. Check that weights, FP16 KV,
 workspace and any projector fit the [shared memory budget](intel-gpu-support-matrix.md#adjust-for-real-memory).
 
-**#385 · Text-only dense Gemma 4 E4B and 12B** (`gemma4`). Set `$gemma` to the
+**#385 · Dense Gemma 4 E4B and 12B** (`gemma4`). Set `$gemma` to the
 local GGUF path and run each model separately. The [graph](../arcane/src/models/gemma4_graph.hpp)
 keeps the raw GGUF layout. Token embeddings and projections, including E4B
 per-layer embeddings, accept `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`,
 `Q4_K`, `Q5_K` and `Q6_K`. Each tensor must qualify even in a mixed-quant
-file. Gemma 4 MoE, MTP (`--draft`) and `--vision` are unavailable on Xe-LPG.
+file. Gemma 4 MoE and MTP (`--draft`) are unavailable on Xe-LPG.
 
 ```powershell
 & $engine --model $gemma --card 0 --slots 1 --ctx 512 --mode lossless --kv f16 --temp 0 --tokens '1,2,3' --gen 8
 ```
 
 Compare the generated IDs with a matching reference as in [Verify one card](#verify-one-card).
-With `--serve`, expect `vision=0` and `@@ERR no_vision` for an image request.
+For image input use the unified 12B model and its matching Gemma4UV projector.
+E4B has per-layer embeddings and supports text only. In Desktop, keep
+`arcane-build-provenance.json` next to the portable worker and the
+matching `mmproj-*.gguf` next to the model. Check for `vision=1` before
+sending images. The native Windows chat test identified solid red and blue
+384 × 384 images on driver `32.0.101.9261`.
+
+```powershell
+& $engine --model $gemma12 --card 0 --slots 1 --ctx 1024 --mode lossless --kv f16 --serve --vision $gemma12Projector
+```
+
+**Muse Glimmer 1.5 30B** (`muse-glimmer`). Tested text generation with
+`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`. The worker reported about 15 GiB
+at 512 tokens. Allow room for the prompt and internal reasoning. A short
+generation can finish before any answer appears. Vision and drafting
+are outside this Xe-LPG path.
+
+```powershell
+& $engine --model $muse --card 0 --slots 1 --ctx 512 --mode lossless --kv f16 --temp 0 --reasoning-effort low --chat 'What is 9 times 7? Answer with just the number.' --gen 192
+python -B arcane/tests/check_xe_lpg_models.py $engine --gemma $gemmaE4B $gemma12 --muse $muse
+```
+
+The [optional model check](../arcane/tests/check_xe_lpg_models.py) compares
+greedy IDs with the earlier SIMD loop in four fresh processes per model.
+`B70_XE_LPG_Q8_R4=0` disables four-row Q8_0 decode and
+`B70_XE_LPG_FULL_TILES=0` disables grouped Q8_0 and Q4_K prompt processing.
+Both switches affect only the Xe-LPG build. The [projection test](../arcane/tests/test_xe_lpg_projection_gpu.cpp)
+also checks individual float outputs, tails, bias and accumulation.
+
+```powershell
+cmake --build $bin --target test_xe_lpg_projection_gpu
+& (Join-Path $bin 'test_xe_lpg_projection_gpu.exe')
+```
 
 **#417 · Dense LFM2 with optional vision** (`lfm2`). For LFM2-VL, set `$models`
 to the directory holding this matching pair. The [vision transformer](../arcane/src/models/lfm3_vision.hpp)

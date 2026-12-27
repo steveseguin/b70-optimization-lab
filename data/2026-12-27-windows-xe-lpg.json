@@ -1,0 +1,301 @@
+{
+  "date": "2026-12-27",
+  "hardware": "Core Ultra 7 265K, Intel Graphics 8086:7d67, Xe-LPG, 64 CUs, 65536 bytes SLM, 64 GB system RAM",
+  "system": "Windows 11, driver 32.0.101.9261, oneAPI 2026.2.1",
+  "base": "cb9c34af78",
+  "sha256": {
+    "gemma-4-12B-it-Q8_0.gguf": "11907658f28eb70cd300f4678198ad462a358e64b2a2eadea3326a3f93a99363",
+    "gemma-4-E4B-it-Q8_0.gguf": "a2232a649523c36bf530f1dc3614eb8c800645c4227390381c8b05d4d6eee05a",
+    "mmproj-gemma-4-12B-it-Q8_0.gguf": "9895238e2300d875090d14ea7e141c3531744055bbf38008bf9049e18d3938fc",
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+    "development_arcane.exe": "3c3f3af07327d500dedf82292589d1cc4569410c0530c502bbb0e16e13317aa8",
+    "development_ArcaneDesktop.exe": "936ccfb6461ff7ac56d6f9d57b8716236d94bbf01983c9c0b22794094a70f03d",
+    "arcane.exe": "573f94fb94dd1c023df8da283c527f951210cac3e952bb697ccbc3f9b5fdf2e9",
+    "ArcaneDesktop.exe": "5fe073f529700934afef67a1bde36d3e5001db8ed64e4d6377c115ab0bccfd97",
+    "bmg_g31/arcane.exe": "1a989cceeec6c81c5ff8ad5b853beb4193834d858133d59c033e927c5c0e69e4"
+  },
+  "script": "arcane/tests/check_xe_lpg_models.py",
+  "settings": "one GPU, ctx 512, FP16 KV, lossless, greedy. Four fresh processes per comparison. Concurrent CPU compilation, diagnostic only. The runs array is from the per-source development build.",
+  "runs": [
+    {
+      "model": "gemma-4-E4B-it-Q8_0.gguf",
+      "overrides": {},
+      "prompt_tokens": 23,
+      "prefill_ms": 13325.41,
+      "prompt_tps": 1.7,
+      "generated_tokens": 3,
+      "decode_ms": 258.87,
+      "decode_tps": 7.73,
+      "ids": "236825,236800,106",
+      "text": "63"
+    },
+    {
+      "model": "gemma-4-E4B-it-Q8_0.gguf",
+      "overrides": {
+        "B70_XE_LPG_Q8_R4": "0",
+        "B70_XE_LPG_FULL_TILES": "0"
+      },
+      "prompt_tokens": 24,
+      "prefill_ms": 1579.3,
+      "prompt_tps": 15.2,
+      "generated_tokens": 32,
+      "decode_ms": 6184.24,
+      "decode_tps": 5.01,
+      "ids": "236832,236764,236743,236770,236812,236764,236743,236778,236770,236764,236743,236778,236828,236764,236743,236800,236810,236764,236743,236812,236778,236764,236743,236812,236819,236764,236743,236810,236825,236764,236743,236825",
+      "text": "7, 14, 21, 28, 35, 42, 49, 56, 6"
+    },
+    {
+      "model": "gemma-4-E4B-it-Q8_0.gguf",
+      "overrides": {
+        "B70_XE_LPG_Q8_R4": "1",
+        "B70_XE_LPG_FULL_TILES": "1"
+      },
+      "prompt_tokens": 24,
+      "prefill_ms": 807.95,
+      "prompt_tps": 29.7,
+      "generated_tokens": 32,
+      "decode_ms": 3963.94,
+      "decode_tps": 7.82,
+      "ids": "236832,236764,236743,236770,236812,236764,236743,236778,236770,236764,236743,236778,236828,236764,236743,236800,236810,236764,236743,236812,236778,236764,236743,236812,236819,236764,236743,236810,236825,236764,236743,236825",
+      "text": "7, 14, 21, 28, 35, 42, 49, 56, 6"
+    },
+    {
+      "model": "gemma-4-E4B-it-Q8_0.gguf",
+      "overrides": {
+        "B70_XE_LPG_Q8_R4": "1",
+        "B70_XE_LPG_FULL_TILES": "1"
+      },
+      "prompt_tokens": 24,
+      "prefill_ms": 800.55,
+      "prompt_tps": 30.0,
+      "generated_tokens": 32,
+      "decode_ms": 3985.21,
+      "decode_tps": 7.78,
+      "ids": "236832,236764,236743,236770,236812,236764,236743,236778,236770,236764,236743,236778,236828,236764,236743,236800,236810,236764,236743,236812,236778,236764,236743,236812,236819,236764,236743,236810,236825,236764,236743,236825",
+      "text": "7, 14, 21, 28, 35, 42, 49, 56, 6"
+    },
+    {
+      "model": "gemma-4-E4B-it-Q8_0.gguf",
+      "overrides": {
+        "B70_XE_LPG_Q8_R4": "0",
+        "B70_XE_LPG_FULL_TILES": "0"
+      },
+      "prompt_tokens": 24,
+      "prefill_ms": 1588.4,
+      "prompt_tps": 15.1,
+      "generated_tokens": 32,
+      "decode_ms": 6168.48,
+      "decode_tps": 5.03,
+      "ids": "236832,236764,236743,236770,236812,236764,236743,236778,236770,236764,236743,236778,236828,236764,236743,236800,236810,236764,236743,236812,236778,236764,236743,236812,236819,236764,236743,236810,236825,236764,236743,236825",
+      "text": "7, 14, 21, 28, 35, 42, 49, 56, 6"
+    },
+    {
+      "model": "gemma-4-12B-it-Q8_0.gguf",
+      "overrides": {},
+      "prompt_tokens": 23,
+      "prefill_ms": 2570.06,
+      "prompt_tps": 8.9,
+      "generated_tokens": 7,
+      "decode_ms": 1800.28,
+      "decode_tps": 3.33,
+      "ids": "100,45518,107,101,236825,236800,106",
+      "text": "thought\n63"
+    },
+    {
+      "model": "gemma-4-12B-it-Q8_0.gguf",
+      "overrides": {
+        "B70_XE_LPG_Q8_R4": "0",
+        "B70_XE_LPG_FULL_TILES": "0"
+      },
+      "prompt_tokens": 24,
+      "prefill_ms": 4132.94,
+      "prompt_tps": 5.8,
+      "generated_tokens": 32,
+      "decode_ms": 14094.11,
+      "decode_tps": 2.2,
+      "ids": "100,45518,107,101,236832,236764,236743,236770,236812,236764,236743,236778,236770,236764,236743,236778,236828,236764,236743,236800,236810,236764,236743,236812,236778,236764,236743,236812,236819,236764,236743,236810",
+      "text": "thought\n7, 14, 21, 28, 35, 42, 49, 5"
+    },
+    {
+      "model": "gemma-4-12B-it-Q8_0.gguf",
+      "overrides": {
+        "B70_XE_LPG_Q8_R4": "1",
+        "B70_XE_LPG_FULL_TILES": "1"
+      },
+      "prompt_tokens": 24,
+      "prefill_ms": 2013.5,
+      "prompt_tps": 11.9,
+      "generated_tokens": 32,
+      "decode_ms": 9454.65,
+      "decode_tps": 3.28,
+      "ids": "100,45518,107,101,236832,236764,236743,236770,236812,236764,236743,236778,236770,236764,236743,236778,236828,236764,236743,236800,236810,236764,236743,236812,236778,236764,236743,236812,236819,236764,236743,236810",
+      "text": "thought\n7, 14, 21, 28, 35, 42, 49, 5"
+    },
+    {
+      "model": "gemma-4-12B-it-Q8_0.gguf",
+      "overrides": {
+        "B70_XE_LPG_Q8_R4": "1",
+        "B70_XE_LPG_FULL_TILES": "1"
+      },
+      "prompt_tokens": 24,
+      "prefill_ms": 2010.96,
+      "prompt_tps": 11.9,
+      "generated_tokens": 32,
+      "decode_ms": 9275.13,
+      "decode_tps": 3.34,
+      "ids": "100,45518,107,101,236832,236764,236743,236770,236812,236764,236743,236778,236770,236764,236743,236778,236828,236764,236743,236800,236810,236764,236743,236812,236778,236764,236743,236812,236819,236764,236743,236810",
+      "text": "thought\n7, 14, 21, 28, 35, 42, 49, 5"
+    },
+    {
+      "model": "gemma-4-12B-it-Q8_0.gguf",
+      "overrides": {
+        "B70_XE_LPG_Q8_R4": "0",
+        "B70_XE_LPG_FULL_TILES": "0"
+      },
+      "prompt_tokens": 24,
+      "prefill_ms": 4141.14,
+      "prompt_tps": 5.8,
+      "generated_tokens": 32,
+      "decode_ms": 18067.96,
+      "decode_tps": 1.72,
+      "ids": "100,45518,107,101,236832,236764,236743,236770,236812,236764,236743,236778,236770,236764,236743,236778,236828,236764,236743,236800,236810,236764,236743,236812,236778,236764,236743,236812,236819,236764,236743,236810",
+      "text": "thought\n7, 14, 21, 28, 35, 42, 49, 5"
+    },
+    {
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "overrides": {
+        "B70_XE_LPG_FULL_TILES": "0"
+      },
+      "prompt_tokens": 155,
+      "prefill_ms": 33370.66,
+      "prompt_tps": 4.6,
+      "generated_tokens": 33,
+      "decode_ms": 8391.05,
+      "decode_tps": 3.81,
+      "ids": "328,19669,200023,3668,373,220,37,4332,220,35,43,10505,517,1910,290,1416,1574,2991,1657,3168,1910,1416,26,220,6536,200007,200022,140680,328,76976,200023,6536,200008",
+      "text": "63"
+    },
+    {
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "overrides": {
+        "B70_XE_LPG_FULL_TILES": "1"
+      },
+      "prompt_tokens": 155,
+      "prefill_ms": 25005.85,
+      "prompt_tps": 6.2,
+      "generated_tokens": 33,
+      "decode_ms": 8788.27,
+      "decode_tps": 3.64,
+      "ids": "328,19669,200023,3668,373,220,37,4332,220,35,43,10505,517,1910,290,1416,1574,2991,1657,3168,1910,1416,26,220,6536,200007,200022,140680,328,76976,200023,6536,200008",
+      "text": "63"
+    },
+    {
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "overrides": {
+        "B70_XE_LPG_FULL_TILES": "1"
+      },
+      "prompt_tokens": 155,
+      "prefill_ms": 25713.82,
+      "prompt_tps": 6.0,
+      "generated_tokens": 33,
+      "decode_ms": 8575.8,
+      "decode_tps": 3.73,
+      "ids": "328,19669,200023,3668,373,220,37,4332,220,35,43,10505,517,1910,290,1416,1574,2991,1657,3168,1910,1416,26,220,6536,200007,200022,140680,328,76976,200023,6536,200008",
+      "text": "63"
+    },
+    {
+      "model": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "overrides": {
+        "B70_XE_LPG_FULL_TILES": "0"
+      },
+      "prompt_tokens": 155,
+      "prefill_ms": 35788.52,
+      "prompt_tps": 4.3,
+      "generated_tokens": 33,
+      "decode_ms": 8342.75,
+      "decode_tps": 3.84,
+      "ids": "328,19669,200023,3668,373,220,37,4332,220,35,43,10505,517,1910,290,1416,1574,2991,1657,3168,1910,1416,26,220,6536,200007,200022,140680,328,76976,200023,6536,200008",
+      "text": "63"
+    }
+  ],
+  "qwen4_offline_probe": {
+    "target": "arl-s (12.70.4)",
+    "control": "bmg_g31",
+    "error": "IGC: Internal Compiler Error: Divide by zero, code -11 on arl-s. Both built on bmg_g31.",
+    "linked_spirv_sha256": {
+      "MoeGroupedXmxGemmKernel<12u, 2, 4>": "f2c36983c1f3d4ef0c9d417923766546423fb94ca20051eea8b5a8c98d57a70c",
+      "MoeGroupedXmxGemmKernel<8u, 4, 8>": "4b80e2d5f1b4c566854f4732199b25d26bf3796329930e1f545735cdc732302c"
+    }
+  },
+  "models": "Codex implementation, Gemma and MoE code reviews",
+  "playbook": "no-change(existing exactness gates and Windows build guide)",
+  "per_kernel_checks": {
+    "windows_startup_utf8": [
+      "spir64 Xe-LPG",
+      "intel_gpu_bmg_g31"
+    ],
+    "projection_output_comparisons": 288,
+    "qwen_reference_ids": {
+      "qwen2.5": 73,
+      "qwen3": 80
+    },
+    "gemma_e4b": {
+      "ids_matched": 32,
+      "four_process_decode_tps": [
+        4.55,
+        6.68,
+        6.81,
+        4.79
+      ],
+      "four_process_prompt_tps": [
+        14.8,
+        29.0,
+        29.3,
+        15.0
+      ]
+    },
+    "gemma_12b": {
+      "ids_matched": 32,
+      "prefill_ms": 2056.53,
+      "decode_ms": 9531.85,
+      "decode_tps": 3.25
+    },
+    "muse": {
+      "ids_matched": 33,
+      "prefill_ms": 28346.05,
+      "decode_ms": 8517.94,
+      "decode_tps": 3.76
+    },
+    "desktop_vision": {
+      "pixels": [
+        384,
+        384
+      ],
+      "outputs": [
+        "Red",
+        "Blue"
+      ],
+      "per_source_seconds": 337.089,
+      "per_kernel_seconds": 40.64
+    },
+    "limitations": "Single system diagnostics, concurrent CPU compilation or application tests. Different driver cache states. No B70 execution."
+  },
+  "integrated": {
+    "base": "3d9baa437f",
+    "desktop_commit": "b2e650a",
+    "portable_engine_sha256": "d1c5fc1318fd812667e6dcbb6b13cffc5c0135348a710b027dc8939ba75dacdb",
+    "xe2": "G31 device and host compilation of the updated Muse translation unit. Full G31 link above precedes the additional upstream Muse commit.",
+    "qwen_reference_ids": 153,
+    "desktop": {
+      "gemma_e4b": "63",
+      "muse": "63",
+      "gemma_12b": [
+        "Red",
+        "Blue"
+      ],
+      "vision_seconds": 34.719,
+      "e4b_ui_automation": "63, unload and exit"
+    },
+    "windows_display_resets": 0
+  }
+}

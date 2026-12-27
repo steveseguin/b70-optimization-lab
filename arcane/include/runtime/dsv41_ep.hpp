@@ -1589,7 +1589,7 @@ public:
                     s.done_seq.wait(seq - 1, std::memory_order_seq_cst);
                 s.joining.store(false, std::memory_order_relaxed);
             }
-            if (!error) error.swap(s.error);
+            if (!error) std::swap(error, s.error);
             else s.error = nullptr;
         }
         if (error) std::rethrow_exception(error);

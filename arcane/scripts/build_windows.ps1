@@ -41,6 +41,7 @@ if ($XeLpg) {
     $activeEngineSources = @(
         'src\models\other_models_tu.cpp'
         'src\models\lfm3_tu.cpp'
+        'src\models\muse_tu.cpp'
         'tools\b70_engine.cpp'
     )
 }
@@ -89,6 +90,8 @@ if (!$TokenizerOnly) {
     [ordered]@{
         aot_target = $B70_AOT_TARGET
         xe_lpg = [bool]$XeLpg.IsPresent
+        gemma4uv = $true
+        muse_glimmer = $true
         arcane_exe_sha256 = $exeHash
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $BuildDir 'arcane-build-provenance.json') -Encoding UTF8
 }
