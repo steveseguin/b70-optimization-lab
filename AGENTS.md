@@ -169,16 +169,17 @@ around it.
 Read these in order before changing runtime behavior:
 
 1. `CURRENT.md`
-2. The active lane's handoff, notes and `DO-NOT-REPEAT.md` (linked from
+2. The optimization playbook: `playbook/PATTERNS.md`, `playbook/ANTI-PATTERNS.md`, and the active hardware profile (`playbook/hardware/intel-bmg-g31.md` on Arc Pro B70 hosts)
+3. The active lane's handoff, notes and `DO-NOT-REPEAT.md` (linked from
    `CURRENT.md`)
-3. `README.md`
-4. `docs/current-reproducibility-map.md`
-5. `docs/model-optimization-guide.md`
-6. `docs/model-effort-index.md`
-7. `docs/host-stability-and-fault-diagnosis.md`
-8. `docs/local-ops.md`
-9. `docs/localmaxxing.md`
-10. A model packet, for example
+4. `README.md`
+5. `docs/current-reproducibility-map.md`
+6. `docs/model-optimization-guide.md`
+7. `docs/model-effort-index.md`
+8. `docs/host-stability-and-fault-diagnosis.md`
+9. `docs/local-ops.md`
+10. `docs/localmaxxing.md`
+11. A model packet, for example
     `results/gemma4-26b-a4b-q8-b70/HANDOFF.md`,
     `results/gemma4-26b-a4b-q8-b70/README.md` and
     `results/gemma4-26b-a4b-q8-b70/reproduce.md`.
@@ -191,6 +192,7 @@ results, payloads, and notes needed to rebuild or review the work.
 
 Use these common folders consistently:
 
+- `playbook/` for the curated, hardware- and model-agnostic optimization knowledge base (`PATTERNS.md`, `ANTI-PATTERNS.md`, and swappable `hardware/<arch>.md` profiles). Merge/refine entries in place — never append chronological wave logs.
 - `notes/` for chronological experiment notes, including negative results.
 - `patches/` for patch snapshots and source-level deltas.
 - `data/` for structured run summaries, payloads, responses, and logs that are
@@ -277,6 +279,13 @@ public URL and re-hashed.
 - Detailed realistic-suite final gate, LocalMaxxing attestation, neural.download plain-language rules, and ML Bottleneck bridge rules live verbatim in [`docs/AGENTS-historical-rules.md`](docs/AGENTS-historical-rules.md).
 
 ## Working Rules
+
+### Playbook Knowledge Base Policy (Mandatory)
+
+- **Pre-work & Scout gate:** Every new session, new model lane, and Design Scout MUST read `playbook/PATTERNS.md`, `playbook/ANTI-PATTERNS.md`, and the active `playbook/hardware/<arch>.md` before proposing work. Do NOT re-propose a closed anti-pattern unless its explicit `Re-open when:` hardware, compiler, or workload trigger is met.
+- **Keep layers decoupled:** `PATTERNS.md` and `ANTI-PATTERNS.md` stay hardware- and model-agnostic (principles, mechanisms, bottleneck classes); silicon numbers and compiler ceilings live exclusively in `playbook/hardware/<arch>.md`.
+- **Wave close-out curation:** Every wave close-out (receipt turn) MUST evaluate whether the wave produced a generalizable win, dead-end, audit trap, or changed hardware/compiler ceiling. If yes, merge/refine the relevant `playbook/` file in place (never append chronological logs). If no, explicitly justify skipping.
+- **Mandatory receipt stamp:** Every wave's `CURRENT.md` entry and receipt MUST include a `playbook: updated(<files>)` or `playbook: no-change(<reason>)` stamp alongside `models:`.
 
 ### Rolling Upstream And Optimization Overlay Policy
 
