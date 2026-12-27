@@ -17,6 +17,7 @@ from collections import Counter
 import importlib.util
 import json
 import os
+import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -100,7 +101,8 @@ def repository_links(document, text, candidate):
         target = urllib.parse.urlsplit(raw)
         if target.scheme or target.netloc or not target.path or target.path.startswith("/"):
             continue
-        relative = os.path.normpath(str(PurePosixPath(document).parent / urllib.parse.unquote(target.path)))
+        # Both Markdown links and Git index keys use '/' even in a Windows checkout.
+        relative = posixpath.normpath(str(PurePosixPath(document).parent / urllib.parse.unquote(target.path)))
         if (relative in candidate and relative != document
                 and candidate[relative]["mode"] in ("100644", "100755")
                 and relative != "experiments/CLOSEOUT-TEMPLATE.md"):
@@ -110,7 +112,7 @@ def repository_links(document, text, candidate):
 
 def markdown_sections(prose):
     """Parse ATX headings once for both section names and their visible bodies."""
-    prose = re.sub(r"<!--.*?-->", "", prose, flags=re.S)
+    prose = re.sub(r"<!--.*?-->", "", prose.replace("\r\n", "\n"), flags=re.S)
     headings = list(HEADING.finditer(prose))
     sections = []
     for index, heading in enumerate(headings):

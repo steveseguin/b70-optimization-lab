@@ -11,6 +11,15 @@ HYGIENE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HYGIENE)
 
 
+class MarkdownPortabilityTests(unittest.TestCase):
+    def test_crlf_headings_and_index_paths(self):
+        text = "## Outcome ##\r\n[Measurements](../../data/check.json)\r\n"
+        _, name, body = HYGIENE.markdown_sections(text)[0]
+        self.assertEqual(name, "Outcome")
+        staged = {"data/check.json": {"mode": "100644"}}
+        self.assertEqual(HYGIENE.repository_links("notes/xe/closeout.md", body, staged), ["data/check.json"])
+
+
 class RepositoryHygieneTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
