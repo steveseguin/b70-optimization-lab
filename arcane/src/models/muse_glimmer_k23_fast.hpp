@@ -40,6 +40,11 @@ namespace b70::muse::k23fast {
 // Callers cache once per graph construction.
 inline bool env_k23_fast_enabled() { return env_flag("B70_MUSE_K23_FAST", true); }
 inline bool env_k23_dpas_enabled() { return env_k23_fast_enabled() && env_flag("B70_MUSE_K23_DPAS", true); }
+// From 25 rows of x on launch_fast_dpas runs work-groups of two teams. B70_MUSE_IQ_DPAS_MT16=1 goes back to those of one team and 16 rows; the
+// bits of y are the same.
+inline bool wide_dpas(int M) { return M >= 25 && !env_flag("B70_MUSE_IQ_DPAS_MT16", false); }
+// Rows of x per tile there. Q2_K also sums up x for its mins, once for every band with tiles of 32, and they are 1.2 times slower.
+inline constexpr int wide_rows(uint32_t t) { return t == GGML_Q3_K ? 32 : 16; }
 
 inline constexpr bool supported_type(uint32_t t) { return t == GGML_Q3_K || t == GGML_Q2_K; }
 inline constexpr bool valid_shape(uint32_t t, int N, int K) {
@@ -363,33 +368,41 @@ ESIMD_INLINE es::simd<float, MT> row_sums(es::simd<float, MT * N> v) SYCL_ESIMD_
     else return row_sums<MT, N / 2>(es::simd<float, MT * N / 2>(v.template select<MT * N / 2, 2>(0) + v.template select<MT * N / 2, 2>(1)));
 }
 
-// LOSSY. Thread ib takes ib of every block, MT rows of x and two bands of W: x comes from L2, and one load of it serves both bands.
-template <uint32_t WType, int MT>
+// FP16 clamped to +-65504.
+template <int R>
+ESIMD_INLINE es::simd<hf, R * 16> to_hf(es::simd<float, R * 16> x) SYCL_ESIMD_FUNCTION {
+    es::simd<hf, R * 16> h = x;   // +-Inf past 65504
+    return es::min(es::max(h, es::simd<hf, R * 16>(hf(-65504.0f))), es::simd<hf, R * 16>(hf(65504.0f)));
+}
+template <int R>
+ESIMD_INLINE es::simd<float, R> sums(es::simd<hf, R * 16> h) SYCL_ESIMD_FUNCTION {
+    const es::simd<float, R * 8> even = es::simd<hf, R * 8>(h.template select<R * 8, 2>(0)), odd = es::simd<hf, R * 8>(h.template select<R * 8, 2>(1));
+    return row_sums<R, 8>(es::simd<float, R * 8>(even + odd));
+}
+
+// LOSSY. Thread ib of a team takes ib of every block. At 188 and 512 rows of x it is x from L2 that takes the time, not W. With tiles of up to
+// 16 rows a team has two bands of W, and one load of x serves both. With 32 it has registers for one band only, and weights are unpacked half as
+// often. A second team has the next bands and finds x in L1: without it tiles of 32 rows were up to 1.6 times slower than those of 16.
+// The sums, and so the bits, depend neither on MT nor on TEAMS.
+template <uint32_t WType, int MT, int TEAMS>
 struct DpasKernel {
     using F = Fmt<WType>;
-    static constexpr int BANDS = 2, WG = SPLIT, TILE = int(tile_dw(WType));
-    static constexpr uint32_t SLM = BANDS * MT * SPLIT * 64;
-    static_assert((MT == 8 || MT == 16) && WG <= 64 && SLM <= 16 * 1024);
+    static constexpr int TEAM_BANDS = MT <= 16 ? 2 : 1, BANDS = TEAMS * TEAM_BANDS, WG = TEAMS * SPLIT, TILE = int(tile_dw(WType));
+    static constexpr uint32_t TEAM_BYTES = TEAM_BANDS * MT * SPLIT * 64, SLM = TEAMS * TEAM_BYTES;
+    static_assert((MT == 8 || MT == 16 || MT == 32) && WG <= 64 && SLM <= uint32_t(WG) * 2048);   // 64 threads and 128 KiB per core
     Geometry a;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
     }
-    ESIMD_INLINE static es::simd<hf, MT * 16> to_hf(es::simd<float, MT * 16> x) SYCL_ESIMD_FUNCTION {
-        es::simd<hf, MT * 16> h = x;   // +-Inf past 65504
-        return es::min(es::max(h, es::simd<hf, MT * 16>(hf(-65504.0f))), es::simd<hf, MT * 16>(hf(65504.0f)));
-    }
-    ESIMD_INLINE static es::simd<float, MT> sums(es::simd<hf, MT * 16>& h) SYCL_ESIMD_FUNCTION {
-        const es::simd<float, MT * 8> even = es::simd<hf, MT * 8>(h.template select<MT * 8, 2>(0)),
-                                      odd = es::simd<hf, MT * 8>(h.template select<MT * 8, 2>(1));
-        return row_sums<MT, 8>(es::simd<float, MT * 8>(even + odd));
-    }
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>();
-        const int ib = int(it.get_local_id(1)), band = int(it.get_group(0)) * BANDS, m0 = int(it.get_group(1)) * MT, nb = a.K / 256;
-        const bool both = band + 1 < a.N / 16;
-        const size_t band_dw = size_t(nb) * TILE;
-        const uint32_t* const tiles = a.W + size_t(band) * band_dw;
+        const int id = int(it.get_local_id(1)), ib = id % SPLIT, team = id / SPLIT;
+        const int band = int(it.get_group(0)) * BANDS + team * TEAM_BANDS, m0 = int(it.get_group(1)) * MT;
+        const bool both = TEAM_BANDS == 2 && band + 1 < a.N / 16;
+        const int nb = band < a.N / 16 ? a.K / 256 : 0;   // no band for the last team if their number is odd
+        const size_t band_dw = size_t(a.K / 256) * TILE;
+        const uint32_t* const tiles = nb ? a.W + size_t(band) * band_dw : a.W;
         auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
             if (b >= nb) return;
             prefetch_piece<TILE>(tiles + size_t(b) * TILE, ib);
@@ -397,29 +410,44 @@ struct DpasKernel {
         };
         #pragma unroll
         for (int b = 0; b < AHEAD; ++b) prefetch(b);
-        es::simd<float, BANDS * MT * 16> acc = 0.0f;
+        es::simd<float, TEAM_BANDS * MT * 16> acc = 0.0f;
         for (int b = 0; b < nb; ++b) {
             const uint32_t* const tile = tiles + size_t(b) * TILE;
             prefetch(b + AHEAD);
-            es::simd<float, MT * 16> x0 = load_x<MT>(a.X, a.K, a.M, b * 256 + ib * 32, m0);
-            es::simd<float, MT * 16> x1 = load_x<MT>(a.X, a.K, a.M, b * 256 + ib * 32 + 16, m0);
-            F f0, f1;
-            f0.read(tile, ib);
-            if (both) f1.read(tile + band_dw, ib);
-            es::simd<hf, MT * 16> h0 = to_hf(x0), h1 = to_hf(x1);
+            es::simd<hf, MT * 16> h0, h1;
             es::simd<float, MT> sum0, sum1;
-            if constexpr (F::MINS) sum0 = sums(h0), sum1 = sums(h1);
+            F f0, f1;
+            if constexpr (MT <= 16) {
+                es::simd<float, MT * 16> x0 = load_x<MT>(a.X, a.K, a.M, b * 256 + ib * 32, m0);
+                es::simd<float, MT * 16> x1 = load_x<MT>(a.X, a.K, a.M, b * 256 + ib * 32 + 16, m0);
+                f0.read(tile, ib);
+                if (both) f1.read(tile + band_dw, ib);
+                h0 = to_hf<MT>(x0), h1 = to_hf<MT>(x1);
+                if constexpr (F::MINS) sum0 = sums<MT>(h0), sum1 = sums<MT>(h1);
+            } else {   // 32 rows of both halves as FP32 would take 64 registers
+                f0.read(tile, ib);
+                each<MT / 16>([&](auto i) SYCL_ESIMD_FUNCTION {
+                    constexpr int R = i * 16;
+                    es::simd<float, 256> x0 = load_x<16>(a.X, a.K, a.M, b * 256 + ib * 32, m0 + R);
+                    es::simd<float, 256> x1 = load_x<16>(a.X, a.K, a.M, b * 256 + ib * 32 + 16, m0 + R);
+                    const es::simd<hf, 256> g0 = to_hf<16>(x0), g1 = to_hf<16>(x1);
+                    h0.template select<256, 1>(R * 16) = g0;
+                    h1.template select<256, 1>(R * 16) = g1;
+                    if constexpr (F::MINS) sum0.template select<16, 1>(R) = sums<16>(g0), sum1.template select<16, 1>(R) = sums<16>(g1);
+                });
+            }
             multiply<0>(f0, ib, h0, h1, sum0, sum1, acc);
-            if (both) multiply<1>(f1, ib, h0, h1, sum0, sum1, acc);
+            if constexpr (TEAM_BANDS == 2) if (both) multiply<1>(f1, ib, h0, h1, sum0, sum1, acc);
         }
+        const uint32_t slm = uint32_t(team) * TEAM_BYTES;
         #pragma unroll
-        for (int i = 0; i < BANDS * MT; ++i)
-            es::slm_block_store<float, 16>(uint32_t((i * SPLIT + ib) * 64), F16(acc.template select<16, 1>(i * 16)));
-        finish<MT, SPLIT, BANDS, WG>(a, 0u, band, m0, ib);
+        for (int i = 0; i < TEAM_BANDS * MT; ++i)
+            es::slm_block_store<float, 16>(slm + uint32_t((i * SPLIT + ib) * 64), F16(acc.template select<16, 1>(i * 16)));
+        finish<MT, SPLIT, TEAM_BANDS, SPLIT>(a, slm, band, m0, ib);
     }
     template <int BAND>
     ESIMD_INLINE static void multiply(F& f, int ib, es::simd<hf, MT * 16>& h0, es::simd<hf, MT * 16>& h1, es::simd<float, MT>& sum0,
-                                      es::simd<float, MT>& sum1, es::simd<float, BANDS * MT * 16>& acc) SYCL_ESIMD_FUNCTION {
+                                      es::simd<float, MT>& sum1, es::simd<float, TEAM_BANDS * MT * 16>& acc) SYCL_ESIMD_FUNCTION {
         each<2>([&](auto step) SYCL_ESIMD_FUNCTION {
             constexpr int STEP = step;
             auto& h = STEP ? h1 : h0;
@@ -441,6 +469,69 @@ struct DpasKernel {
         });
     }
 };
+
+#ifdef B70_TEST_MT64
+// Probe, in test builds only: 64 rows of x and one band of W per team. The sums alone take 64 registers, so x passes by in slices of 8 rows, one
+// step after the other, and the sums go through SLM 16 rows at a time, in two buffers per team in turn.
+template <uint32_t WType, int TEAMS>
+struct DpasKernel64 {
+    using F = Fmt<WType>;
+    static constexpr int MT = 64, BANDS = TEAMS, WG = TEAMS * SPLIT, TILE = int(tile_dw(WType));
+    static constexpr uint32_t PART = 16 * SPLIT * 64, SLM = TEAMS * 2 * PART;
+    static_assert(WG <= 64 && SLM <= uint32_t(WG) * 2048);
+    Geometry a;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>();
+        const int id = int(it.get_local_id(1)), ib = id % SPLIT, team = id / SPLIT;
+        const int band = int(it.get_group(0)) * BANDS + team, m0 = int(it.get_group(1)) * MT, nb = band < a.N / 16 ? a.K / 256 : 0;
+        const uint32_t* const tiles = a.W + size_t(band) * size_t(a.K / 256) * TILE;
+        auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
+            if (b < nb) prefetch_piece<TILE>(tiles + size_t(b) * TILE, ib);
+        };
+        #pragma unroll
+        for (int b = 0; b < AHEAD; ++b) prefetch(b);
+        es::simd<float, MT * 16> acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            prefetch(b + AHEAD);
+            F f;
+            f.read(tiles + size_t(b) * TILE, ib);
+            each<2>([&](auto step) SYCL_ESIMD_FUNCTION {
+                constexpr int STEP = step;
+                Vnni w;
+                f.template unpack<STEP>(w);
+                const F16 s = f.template scale<STEP>(ib);
+                F16 n;
+                if constexpr (F::MINS) n = f.template minus_min<STEP>(ib);
+                #pragma unroll
+                for (int m = 0; m < MT; m += 8) {
+                    const es::simd<hf, 128> h = to_hf<8>(load_x<8>(a.X, a.K, a.M, b * 256 + ib * 32 + STEP * 16, m0 + m));
+                    es::simd<float, 128> p = xmx::dpas<8, 8, float>(w, h);
+                    es::simd<float, 8> sum;
+                    if constexpr (F::MINS) sum = sums<8>(h);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        auto y = acc.template select<16, 1>((m + i) * 16);
+                        y = esx::fma(s, F16(p.template select<16, 1>(i * 16)), F16(y));
+                        if constexpr (F::MINS) y = esx::fma(n, F16(sum.template replicate_w<16, 1>(i)), F16(y));
+                    }
+                }
+            });
+        }
+        each<4>([&](auto part) SYCL_ESIMD_FUNCTION {
+            constexpr int P = part;
+            const uint32_t at = uint32_t(team * 2 + (P & 1)) * PART;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i)
+                es::slm_block_store<float, 16>(at + uint32_t((i * SPLIT + ib) * 64), F16(acc.template select<16, 1>((P * 16 + i) * 16)));
+            finish<16, SPLIT, 1, SPLIT>(a, at, band, m0 + P * 16, ib);
+        });
+    }
+};
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The bits of GemvMRKernel. Its lane l has column l of each of the 16 sub-blocks of 16 columns, in order. Thread t runs lanes 2 t and
@@ -627,16 +718,18 @@ inline bool launch_exact_fp32(sycl::queue& q, uint32_t type, const uint8_t* w, c
     });
 }
 
-// LOSSY from M = 2 on, y = W x or y += W x. w holds permuted tiles. One pass over the weights per 16 rows of x.
-// One row goes to the exact kernel. false: nothing was launched.
+// LOSSY from M = 2 on, y = W x or y += W x. w holds permuted tiles. One pass over the weights per tile of 8, 16
+// or 32 rows of x. One row goes to the exact kernel. false: nothing was launched.
 inline bool launch_fast_dpas(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y, int M, int N, int K,
                              bool add_to_y = false) {
     if (M == 1) return launch_exact_fp32(q, type, w, x, y, M, N, K, add_to_y);
     if (!valid_launch(q, type, w, x, y, M, N, K)) return false;
     const dev::Geometry a{reinterpret_cast<const uint32_t*>(w), x, y, M, N, K, add_to_y};
+    const bool wide = wide_dpas(M);
     return with_type(type, [&]<uint32_t T>() {
-        if (M <= 8) submit<dev::DpasKernel<T, 8>, 8>(q, a);
-        else submit<dev::DpasKernel<T, 16>, 16>(q, a);
+        if (M <= 8) submit<dev::DpasKernel<T, 8, 1>, 8>(q, a);
+        else if (!wide) submit<dev::DpasKernel<T, 16, 1>, 16>(q, a);
+        else submit<dev::DpasKernel<T, wide_rows(T), 2>, wide_rows(T)>(q, a);
     });
 }
 

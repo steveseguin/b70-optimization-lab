@@ -6,9 +6,11 @@
 //   exact   launch_exact_fp32: memcmp with GemmKernel (its -0.0f turned into +0.0f, and counted) and with the scalar model
 //           IQ4_XS: memcmp with launch_gemm_typed<GGML_IQ4_XS, 8>, or with match_iq4xs_gemv with GemvIq4xsMrKernel (both copied below),
 //           and with scalar models of the two. No -0.0f is turned into anything there
-//   dpas    launch_fast_dpas against FP64
-// --type 0..8 takes one type (the order of kTypes), so that parts can run side by side.
+//   dpas    launch_fast_dpas against FP64, and the bits of all its tiles of x and teams, with and without B70_MUSE_IQ_DPAS_MT16=1
 //   bench   ABBA with GemmKernel. cold: a sweep over 256 MiB of different matrices. warm: one matrix over and over
+//   tiles   the same for launch_fast_dpas with and without B70_MUSE_IQ_DPAS_MT16=1, and for the tiles it does not use
+// --type 0..8 takes one type (the order of kTypes), so that parts can run side by side.
+// -DB70_TEST_MT64 adds the probe with tiles of 64 rows.
 #include <sycl/sycl.hpp>
 #include "device.hpp"
 #include "gguf.hpp"
@@ -21,8 +23,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -679,7 +683,7 @@ void test_exact(sycl::queue& q, const iq::MuseIquantLuts& luts) {
             for (const bool edge : {false, true}) {
                 Case c(q, t, s, edge);
                 const bool small_s = s.N <= 48;
-                const std::vector<int> ms = small_s ? std::vector<int>{1, 2, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 512}
+                const std::vector<int> ms = small_s ? std::vector<int>{1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 64, 512}
                                                     : std::vector<int>{1, 2, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64};
                 for (const int M : ms) {
                     const auto hx = make_x(M, s.K, 9 + M, edge);
@@ -743,8 +747,37 @@ void test_iq4xs_fast_row(sycl::queue& q, const iq::MuseIquantLuts& luts) {
     std::printf("exact IQ4_XS   launch_fast_dpas M=1 against GemmKernel: values=%zu diffs=%zu\n", values, bad);
 }
 
+// The kernels of launch_fast_dpas, and those it could use instead, by rows of x per tile and teams. 64 rows are a probe of test builds.
+struct Tile { int mt, teams; };
+#ifdef B70_TEST_MT64
+constexpr Tile kTiles[] = {{8, 1}, {16, 1}, {16, 2}, {32, 1}, {32, 2}, {64, 1}, {64, 2}};
+#else
+constexpr Tile kTiles[] = {{8, 1}, {16, 1}, {16, 2}, {32, 1}, {32, 2}};
+#endif
+void launch_tile(sycl::queue& q, const iq::MuseIquantLuts& luts, Tile tile, uint32_t t, const uint8_t* w, const float* x, float* y, int M, int N, int K) {
+    const iq::dev::Geometry a{static_cast<const uint32_t*>(static_cast<const void*>(w)), luts.grid(t), x, y, M, N, K};
+    iq::with_type(t, [&]<uint32_t T>() {
+        switch (tile.mt * 10 + tile.teams) {
+            case 81:  return iq::submit<iq::dev::DpasKernel<T, 8, 1>, 8>(q, a);
+            case 161: return iq::submit<iq::dev::DpasKernel<T, 16, 1>, 16>(q, a);
+            case 162: return iq::submit<iq::dev::DpasKernel<T, 16, 2>, 16>(q, a);
+            case 321: return iq::submit<iq::dev::DpasKernel<T, 32, 1>, 32>(q, a);
+            case 322: return iq::submit<iq::dev::DpasKernel<T, 32, 2>, 32>(q, a);
+#ifdef B70_TEST_MT64
+            case 641: return iq::submit<iq::dev::DpasKernel64<T, 1>, 64>(q, a);
+            case 642: return iq::submit<iq::dev::DpasKernel64<T, 2>, 64>(q, a);
+#endif
+            default: throw std::runtime_error("no such tile");
+        }
+    });
+}
+struct Rollback {   // B70_MUSE_IQ_DPAS_MT16=1
+    Rollback() { setenv("B70_MUSE_IQ_DPAS_MT16", "1", 1); }
+    ~Rollback() { unsetenv("B70_MUSE_IQ_DPAS_MT16"); }
+};
+
 void test_dpas(sycl::queue& q, const iq::MuseIquantLuts& luts) {
-    const Shape shapes[] = {{48, 1024}, {6656, 6656}, {19968, 6656}, {6656, 19968}, {4096, 6656}};
+    const Shape shapes[] = {{16, 256}, {48, 1024}, {6656, 6656}, {19968, 6656}, {6656, 19968}, {4096, 6656}};
     for (const uint32_t t : kTypes)
         for (const Shape s : shapes) {
             Case c(q, t, s, false);
@@ -759,9 +792,10 @@ void test_dpas(sycl::queue& q, const iq::MuseIquantLuts& luts) {
                                      [&](int k, float w) { wf[size_t(r) * s.K + k] = w; });
                 });
             double worst_fp64 = 0, worst_all = 0, worst_max = 0, exact_rel = 0;
+            size_t tiles_differ = 0;
             const bool small_s = s.N <= 48;
-            const std::vector<int> ms = small_s ? std::vector<int>{1, 2, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 188, 512}
-                                                : std::vector<int>{1, 2, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 188};
+            const std::vector<int> ms = small_s ? std::vector<int>{1, 2, 5, 7, 8, 9, 15, 16, 17, 24, 25, 31, 32, 33, 63, 64, 188, 512}
+                                                : std::vector<int>{1, 2, 5, 8, 9, 16, 17, 25, 31, 33, 63, 188};
             for (const int M : ms) {
                 const auto hx = make_x(M, s.K, 5 + M, false);
                 const Dev<float> x(q, hx);
@@ -770,6 +804,29 @@ void test_dpas(sycl::queue& q, const iq::MuseIquantLuts& luts) {
                     check(iq::launch_fast_dpas(q, luts, t, c.perm.p, x.p, y, M, s.N, s.K), "dpas launch");
                 });
                 const auto ex = run(q, n, [&](float* y) { iq::launch_exact_fp32(q, luts, t, c.perm.p, x.p, y, M, s.N, s.K); });
+                // The bits do not depend on the tile, nor on B70_MUSE_IQ_DPAS_MT16. Those of 64 rows round a sum more.
+                if (M > 1) {
+                    for (const Tile k : kTiles) {
+                        const auto v = run(q, n, [&](float* y) { launch_tile(q, luts, k, t, c.perm.p, x.p, y, M, s.N, s.K); });
+                        double e = 0, r = 0;
+                        size_t d = 0;
+                        for (size_t i = 0; i < n; ++i) {
+                            d += !same(got[i], v[i]);
+                            e += (double(v[i]) - ex[i]) * (double(v[i]) - ex[i]), r += double(ex[i]) * ex[i];
+                        }
+                        const bool ok = k.mt < 64 ? d == 0 : std::sqrt(e / r) < 1e-3;
+                        check(ok, label(t, s, M) + " tiles of " + std::to_string(k.mt) + " x " + std::to_string(k.teams) + ": " + std::to_string(d) + " values differ");
+                        if (k.mt < 64) tiles_differ += d;
+                    }
+                    const Rollback back;
+                    check(!iq::wide_dpas(M), "B70_MUSE_IQ_DPAS_MT16");
+                    const auto v = run(q, n, [&](float* y) { check(iq::launch_fast_dpas(q, luts, t, c.perm.p, x.p, y, M, s.N, s.K), "rollback launch"); });
+                    size_t d = 0;
+                    for (size_t i = 0; i < n; ++i) d += !same(got[i], v[i]);
+                    check(d == 0, label(t, s, M) + " rollback: " + std::to_string(d) + " values differ");
+                    tiles_differ += d;
+                }
+                check(iq::wide_dpas(M) == (M >= 25), "wide_dpas");
                 std::vector<double> ref(size_t(M) * kRows);
                 double* const pr = ref.data();
                 parallel(ref.size(), [&, pr](size_t j) {
@@ -799,8 +856,8 @@ void test_dpas(sycl::queue& q, const iq::MuseIquantLuts& luts) {
                 worst_max = std::max(worst_max, mx / std::sqrt(r2 / ref.size()));
                 exact_rel = std::max(exact_rel, std::sqrt(x2 / r2));
             }
-            std::printf("dpas %-8s N=%-5d K=%-5d vs FP64: relL2 <= %.3g, all_vs_exact <= %.3g, max_abs/rms <= %.3g (exact vs FP64: <= %.3g)\n",
-                        name(t), s.N, s.K, worst_fp64, worst_all, worst_max, exact_rel);
+            std::printf("dpas %-8s N=%-5d K=%-5d vs FP64: relL2 <= %.3g, all_vs_exact <= %.3g, max_abs/rms <= %.3g (exact vs FP64: <= %.3g); tiles differ: %zu\n",
+                        name(t), s.N, s.K, worst_fp64, worst_all, worst_max, exact_rel, tiles_differ);
             std::fflush(stdout);
         }
 }
@@ -810,6 +867,58 @@ double median(std::vector<double> v) {
     return (v[(v.size() - 1) / 2] + v[v.size() / 2]) / 2;
 }
 
+// launch_fast_dpas as it is, with B70_MUSE_IQ_DPAS_MT16=1, and the other tiles.
+void bench_tiles(sycl::queue& q, const iq::MuseIquantLuts& luts, bool quick) {
+    using clk = std::chrono::steady_clock;
+    std::printf("tiles: GB/s of weights, launch gaps included, median of 6 sweeps in ABBA order that starts one arm on every time; rows of x x teams\n");
+    std::printf("%-8s %-12s %4s %5s | %7s %7s", "type", "N x K", "M", "", "now", "MT16=1");
+    std::vector<Tile> arms;
+    for (const Tile k : kTiles) if (k.mt > 16) arms.push_back(k), std::printf("   %2dx%d ", k.mt, k.teams);
+    std::printf("| now/MT16=1\n");
+    for (const uint32_t t : kTypes)
+        for (const Shape s : {Shape{6656, 6656}, {19968, 6656}}) {
+            if (quick && s.N > 6656) continue;
+            const size_t mb = bytes_of(t, s);
+            const int copies = int((size_t(256) << 20) / mb) + 1;
+            std::vector<uint8_t> raw(mb * copies);
+            fill_weights(t, raw.data(), raw.size(), 1234, false);
+            const Dev<uint8_t> p(q, raw);
+            for (int c = 0; c < copies; ++c) check(iq::permute_matrix_gpu(q, t, p.p + mb * c, s.N, s.K), "bench permute");
+            for (const int M : {16, 32, 33, 188, 512}) {
+                const Dev<float> x(q, make_x(M, s.K, 21, false)), y(q, size_t(M) * s.N);
+                for (const bool cold : {true, false}) {
+                    if (!cold && (M == 32 || M == 33)) continue;
+                    const int n = int(arms.size()) + 2;
+                    auto sweep = [&](int arm) {
+                        std::optional<Rollback> back;
+                        if (arm == 1) back.emplace();
+                        const auto t0 = clk::now();
+                        for (int c = 0; c < copies; ++c) {
+                            const uint8_t* const w = p.p + (cold ? mb * c : 0);
+                            if (arm < 2) {
+                                if (!iq::launch_fast_dpas(q, luts, t, w, x.p, y.p, M, s.N, s.K))
+                                    throw std::runtime_error("bench: launch_fast_dpas refused");
+                            } else {
+                                launch_tile(q, luts, arms[arm - 2], t, w, x.p, y.p, M, s.N, s.K);
+                            }
+                        }
+                        q.wait_and_throw();
+                        return double(mb) * copies / std::chrono::duration<double>(clk::now() - t0).count() * 1e-9;
+                    };
+                    std::vector<std::vector<double>> r(n);
+                    for (int arm = 0; arm < n; ++arm) sweep(arm);
+                    for (int i = 0; i < 3; ++i) {
+                        for (int a = 0; a < n; ++a) r[(a + i) % n].push_back(sweep((a + i) % n));
+                        for (int a = n; a--;) r[(a + i) % n].push_back(sweep((a + i) % n));
+                    }
+                    std::printf("%-8s %5dx%-6d %4d %5s |", name(t), s.N, s.K, M, cold ? "cold" : "warm");
+                    for (const auto& v : r) std::printf(" %7.1f", median(v));
+                    std::printf(" | %5.2fx\n", median(r[0]) / median(r[1]));
+                    std::fflush(stdout);
+                }
+            }
+        }
+}
 // quick: no GemmKernel, and fewer shapes
 void bench(sycl::queue& q, const iq::MuseIquantLuts& luts, bool quick) {
     using clk = std::chrono::steady_clock;
@@ -838,8 +947,13 @@ void bench(sycl::queue& q, const iq::MuseIquantLuts& luts, bool quick) {
                         for (int c = 0; c < n; ++c) {
                             const size_t off = cold ? mb * c : 0;
                             if (arm == 0) reference(q, t, w.p + off, x.p, y.p, M, s.N, s.K);
-                            else if (arm == 1) iq::launch_exact_fp32(q, luts, t, p.p + off, x.p, y.p, M, s.N, s.K);
-                            else iq::launch_fast_dpas(q, luts, t, p.p + off, x.p, y.p, M, s.N, s.K);
+                            else if (arm == 1) {
+                                if (!iq::launch_exact_fp32(q, luts, t, p.p + off, x.p, y.p, M, s.N, s.K))
+                                    throw std::runtime_error("bench: launch_exact_fp32 refused");
+                            } else {
+                                if (!iq::launch_fast_dpas(q, luts, t, p.p + off, x.p, y.p, M, s.N, s.K))
+                                    throw std::runtime_error("bench: launch_fast_dpas refused");
+                            }
                         }
                         q.wait_and_throw();
                         return double(mb) * n / std::chrono::duration<double>(clk::now() - t0).count() * 1e-9;
@@ -870,7 +984,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--only" && i + 1 < argc) {
             only = argv[++i];
-            if (only != "perm" && only != "exact" && only != "dpas" && only != "bench")
+            if (only != "perm" && only != "exact" && only != "dpas" && only != "bench" && only != "tiles")
                 return std::fprintf(stderr, "unknown --only '%s'\n", only.c_str()), 2;
         }
         else if (a == "--quick") quick = true;
@@ -880,7 +994,7 @@ int main(int argc, char** argv) {
                 return std::fprintf(stderr, "invalid --type %d (expected 0..%zu)\n", idx, kTypes.size() - 1), 2;
             kTypes = {kTypes[size_t(idx)]};
         }
-        else return std::fprintf(stderr, "usage: %s [--only perm|exact|dpas|bench] [--type 0..8] [--quick]\n", argv[0]), 2;
+        else return std::fprintf(stderr, "usage: %s [--only perm|exact|dpas|bench|tiles] [--type 0..8] [--quick]\n", argv[0]), 2;
     }
     try {
         sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
@@ -936,6 +1050,7 @@ int main(int argc, char** argv) {
         if (on("exact")) test_exact(q, luts);
         if (on("dpas")) test_dpas(q, luts);
         if (on("bench")) bench(q, luts, quick);
+        if (on("tiles")) bench_tiles(q, luts, quick);
     } catch (const std::exception& e) {
         std::printf("EXCEPTION %s\n", e.what());
         ++failures;

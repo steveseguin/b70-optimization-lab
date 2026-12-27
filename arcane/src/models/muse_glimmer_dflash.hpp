@@ -1538,7 +1538,7 @@ class Assistant : private History {
 public:
     Assistant(DeviceContext& dev, const GGUFFile& model, std::vector<uint8_t>& stage, Scratch scratch,
               DevWeight embed, DevWeight head, bool head_vnni, bool uniform_target, int prefill,
-              bool vnni_repack = false, FastLoader* loader = nullptr)
+              bool vnni_repack = false, FastLoader* loader = nullptr, bool head_permuted = false)
         : tp_(1), parts_(1), queue_(dev.q), s_(scratch), prefill_(prefill) {
         validate(model);
         if (!queue_.is_in_order() || prefill < max_rows * kv_dim / 256 || prefill > ring)
@@ -1554,7 +1554,7 @@ public:
         p.head = head;
         p.head_vnni = head_vnni;
         load(dev, p, model, stage, 0, invalid, vnni_repack, loader);
-        if (invalid && !p.head_vnni && p.head.type == GGML_Q4_K) q4k_uniform::check(dev.q, p.head, invalid);
+        if (invalid && !p.head_vnni && !head_permuted && p.head.type == GGML_Q4_K) q4k_uniform::check(dev.q, p.head, invalid);
         tapped_ = p.tapped;
         finish_load(&invalid, 1);
         std::fprintf(stderr, "[Muse] DFlash-2: %d blocks, window=%d, Q4_K=%s, VNNI=%zu, const s/m=%zu\n", layers, window,

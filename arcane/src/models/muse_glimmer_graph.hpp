@@ -38,6 +38,7 @@
 #include "muse_glimmer_iquant_fast.hpp"
 #ifndef B70_XE_LPG
 #include "muse_glimmer_k23_fast.hpp"
+#include "muse_glimmer_q4k_raw_fast.hpp"
 #endif
 #include "muse_glimmer_vision.hpp"
 #endif
@@ -127,8 +128,19 @@ inline bool iq_permute_eligible(bool allow_vnni, bool iq_fast_on, bool vnni_pack
 inline bool iq_use_dpas(bool is_lossless, bool iq_dpas_on) noexcept { return !is_lossless && iq_dpas_on; }
 // launch_gemm cannot read permuted tiles: hook the DFlash-2 head projection whenever the head is not split.
 inline bool assistant_head_hook_needed(bool kq_xmx, bool iq_permuted, bool split,
-                                       bool k23_permuted = false) noexcept {
-    return (kq_xmx || iq_permuted || k23_permuted) && !split;
+                                       bool k23_permuted = false, bool q4k_raw_permuted = false) noexcept {
+    return (kq_xmx || iq_permuted || k23_permuted || q4k_raw_permuted) && !split;
+}
+// Wave-2AM: Q4_K raw-fallback band-permuted weights (muse_glimmer_q4k_raw_fast.hpp, 0 B LUT VRAM, opt-in default off).
+// Pure host predicates mirroring k23_*. already_packed covers vnni_packed || kq_xmx || iq_permuted || k23_permuted
+// (and the caller folds target_q4k_pack() != nullptr into the veto so const_sm / uniform VNNI Q4_K is never touched).
+inline bool q4k_raw_permute_eligible(bool q4k_raw_fast_on, bool is_xe_lpg, bool supported_shape,
+                                     bool already_packed, bool has_row_alias_or_embed_skip) noexcept {
+    return q4k_raw_fast_on && !is_xe_lpg && supported_shape && !already_packed && !has_row_alias_or_embed_skip;
+}
+// Lossless never uses activation-rounding DPAS on permuted q4k_raw tiles: DPAS is Balanced/Speed only.
+inline bool q4k_raw_use_dpas(bool q4k_raw_dpas_on, bool is_lossless) noexcept {
+    return q4k_raw_dpas_on && !is_lossless;
 }
 // Wave-2AL: Q3_K / Q2_K band-permuted weights (muse_glimmer_k23_fast.hpp, 0 B LUT VRAM). Pure host predicates.
 // already_packed covers vnni_packed || kq_xmx || iq_permuted; has_row_alias_or_embed_skip covers token_embd
@@ -636,6 +648,9 @@ class MuseGlimmerGraph final : public ModelGraph {
         // Q3_K / Q2_K band-permuted halfwords of muse_glimmer_k23_fast.hpp; only launch_exact_fp32 / launch_fast_dpas read it.
         // Mutually exclusive with vnni_packed, kq_xmx and iq_permuted.
         bool k23_permuted = false;
+        // Q4_K raw-fallback band-permuted halfwords of muse_glimmer_q4k_raw_fast.hpp; only q4kraw launches read it.
+        // Mutually exclusive with vnni_packed, kq_xmx, iq_permuted and k23_permuted. Opt-in only (B70_MUSE_Q4K_RAW_FAST=1).
+        bool q4k_raw_permuted = false;
     };
     struct Layer {
         muse::LayerPlan plan;
@@ -851,6 +866,14 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     const bool k23_dpas_on_ = muse::k23fast::env_k23_dpas_enabled();
     size_t k23_permuted_matrices_ = 0;
+    // Wave-2AM: B70_MUSE_Q4K_RAW_FAST / B70_MUSE_Q4K_RAW_DPAS (both default off, =1 opt-in), read once at graph construction.
+#if defined(B70_NO_FMA) || defined(INK_NO_FMA)
+    static constexpr bool q4k_raw_fast_on_ = false;
+#else
+    const bool q4k_raw_fast_on_ = muse::q4kraw::env_q4k_raw_fast_enabled();
+#endif
+    const bool q4k_raw_dpas_on_ = q4k_raw_fast_on_ && muse::q4kraw::env_q4k_raw_dpas_enabled();
+    size_t q4k_raw_permuted_matrices_ = 0;
     // B70_MUSE_KQ_PREFILL_512 = 1 (default) | 0: prompt chunks of 512 rows for Q5_K / Q6_K / Q8_0_P targets, as for Q4_K. Not in Lossless.
     const bool kq_prefill_512_ = env_flag("B70_MUSE_KQ_PREFILL_512", true);
 #else
@@ -2001,7 +2024,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         size_t band = 0, most = 0;
         const auto eligible_kq = [&](const MuseWeight& w) {
             return w.ptr && !(uintptr_t(w.ptr) & 63u) && !w.vnni_packed && !w.kq_xmx &&
-                   !w.iq_permuted && !w.k23_permuted &&
+                   !w.iq_permuted && !w.k23_permuted && !w.q4k_raw_permuted &&
                    (w.type == GGML_Q5_K || w.type == GGML_Q6_K) && muse::kq::eligible(w.type, w.N, w.K) &&
                    (w.type != GGML_Q5_K || w.N >= 4096);
         };
@@ -2105,6 +2128,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             d.q.memset(invalid, 0, sizeof(*invalid));
         }
         bool all_q4k = true;
+        bool has_q4k_raw_permuted = false;
         size_t q4k_matrices = 0;
         // allow_vnni is false for the embedding alone, which only launch_embed_lookup reads. Its blocks say nothing about the
         // projections, so with target_const_sm_ they do not clear uniform_q4k_: in a constant s/m file they are raw with a scale code over 1.
@@ -2119,6 +2143,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             if (start < 0 || count < 1 || size_t(start) + count > t.ne[1])
                 throw std::logic_error("Muse: invalid matrix shard for " + t.name);
             auto* mf = t.file_ptr ? t.file_ptr : &file.file;
+            [[maybe_unused]] bool q4k_pack_checked_null = false;
 #ifndef B70_XE_LPG
             if (allow_vnni && vnni_repack_ && t.type == GGML_Q4_K && count % 16 == 0 &&
                 t.ne[0] >= 256 && t.ne[0] % 256 == 0) {
@@ -2159,6 +2184,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                     const_sm_matrices_ += const_sm;
                     return w;
                 }
+                if (target_const_sm_) q4k_pack_checked_null = true;
                 // Non-uniform blocks require the raw matrix. Preserve the
                 // assistant, KV and lazy scratch reservations on fallback.
                 const size_t extra = raw_row * size_t(count) - bytes;
@@ -2209,6 +2235,39 @@ class MuseGlimmerGraph final : public ModelGraph {
                     const uint8_t* src_rows = t.host_ptr + size_t(start) * row_bytes;
                     loader->upload_k23_permuted(w.ptr, src_rows, t.type, count, w.K, mf, release);
                     ++k23_permuted_matrices_;
+                    return w;
+                }
+            }
+            {
+                MuseWeight w;
+                const bool head_split_ok = !head_split_ || name != "output" || (cfg_.vocab_size / tp_) % 16 == 0;
+                const bool already_packed = w.vnni_packed || w.kq_xmx || w.iq_permuted || w.k23_permuted;
+                const bool q4k_raw_shape_ok = muse::q4kraw::valid_shape(t.type, count, int(t.ne[0]));
+                const bool pre_skip = !q4k_raw_fast_on_ || !allow_vnni || !head_split_ok ||
+                                      !(loader && loader->active()) || !q4k_raw_shape_ok ||
+                                      (t.type == GGML_Q5_K && kq_xmx_on_);
+                const size_t row_bytes = ggml_row_bytes(t.type, t.ne[0]);
+                const uint8_t* src_rows = t.host_ptr + size_t(start) * row_bytes;
+                // Strictly a fallback AFTER target_q4k_pack(..., const_sm=true) == nullptr: never touch uniform or
+                // constant-scale Q4_K (even when vnni_repack_ or B70_MUSE_TARGET_CONST_SM is off by env).
+                // Reuse q4k_pack_checked_null only when target_const_sm_ was true at the scan above.
+                const bool packable_q4k = !pre_skip && t.type == GGML_Q4_K && !q4k_pack_checked_null &&
+                    muse::target_q4k_pack(src_rows, count, int(t.ne[0]), true /* always veto uniform & const_sm */) != nullptr;
+                const bool row_alias_or_skip = pre_skip || packable_q4k;
+                if (muse::q4k_raw_permute_eligible(q4k_raw_fast_on_, false /* is_xe_lpg guarded by #ifndef */,
+                                                  q4k_raw_shape_ok,
+                                                  already_packed, row_alias_or_skip)) {
+                    // Bijection: identical byte count and VRAM footprint to raw, 0 B LUT VRAM. Never permutes host mmap.
+                    w.type = t.type; w.K = int(t.ne[0]); w.N = count; w.n_experts = 1;
+                    w.row_bytes = row_bytes;
+                    w.expert_bytes = w.nbytes = row_bytes * size_t(count);
+                    w.ptr = d.alloc_dev<uint8_t>(w.nbytes);
+                    w.q4k_raw_permuted = true;
+                    loader->upload_q4k_raw_permuted(w.ptr, src_rows, t.type, count, w.K, mf, release);
+                    // Permuted Q4_K is not in the raw uniform layout: uniform_q4k_ / fused_q4k must stay off,
+                    // while target_all_q4k_ stays reflective of file tensor types.
+                    if (t.type == GGML_Q4_K) has_q4k_raw_permuted = true;
+                    ++q4k_raw_permuted_matrices_;
                     return w;
                 }
             }
@@ -2397,7 +2456,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         d.q.wait_and_throw();
         all_q4k = all_q4k && q4k_matrices > 0;
         target_all_q4k_ &= all_q4k;
-        return all_q4k && bad == 0;
+        return all_q4k && !has_q4k_raw_permuted && bad == 0;
     }
 
 public:
@@ -2634,6 +2693,9 @@ public:
         std::fprintf(stderr, "[Muse] K23 permuted: k23_permuted=%zu, dpas_cfg=%s%s\n",
                      k23_permuted_matrices_, k23_dpas_on_ ? "on" : "off",
                      k23_permuted_matrices_ ? " (lossless exact)" : "");
+        std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s\n",
+                     q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off",
+                     q4k_raw_permuted_matrices_ ? " (exact FP32 vs GemvMRKernel/B70_XMX_PREFILL=0; opt-in)" : "");
         if (kq_q5k_ + kq_q6k_ + q8p_matrices_)
             std::fprintf(stderr, "[Muse] exact prefill (0-ULP): SLM team %s (M>=32, 65 wide), qkv/gate BF16 split reuse %s (M>=8)%s\n",
                          exact_team_prefill_ ? "on" : "off", exact_reuse_p_ ? "on" : "off",
@@ -2741,7 +2803,8 @@ public:
                 }
                 assistant_ = std::make_unique<muse::df2::Assistant>(
                     devs_[0], *draft, stage, shards[0].scratch, ranks_[0].embedding, head_, head_.vnni_packed,
-                    env_flag("B70_MUSE_UNIFORM_Q4K", true) && !draft_split, muse::kPrefill, vnni_repack_, fast_arr[0]);
+                    env_flag("B70_MUSE_UNIFORM_Q4K", true) && !draft_split, muse::kPrefill, vnni_repack_, fast_arr[0],
+                    head_.iq_permuted || head_.k23_permuted || head_.q4k_raw_permuted);
             }
             if (host_embed_)
                 assistant_->set_host_embed([this](sycl::queue& q, const int32_t* ids, float* x, int rows) { lookup_host_embed(q, ids, x, rows); });
@@ -2750,7 +2813,7 @@ public:
             assistant_->set_bf16x2_provider(bf16x2_max_k_,
                 [this](int r, int k) -> Bf16x2Scratch& { return bf16x2_scratch(devs_[r].q, k); });
             // The drafter reads the target's head. Its own launch_gemm cannot, once the head is in tiles or permuted.
-            if (muse::assistant_head_hook_needed(head_.kq_xmx, head_.iq_permuted, assistant_->split(), head_.k23_permuted))
+            if (muse::assistant_head_hook_needed(head_.kq_xmx, head_.iq_permuted, assistant_->split(), head_.k23_permuted, head_.q4k_raw_permuted))
                 assistant_->set_kq_head([this](const float* src, float* dst, int rows) {
                     if (head_.kq_xmx && df2_fast_draft_ && df2_head_fast_ll_ && quality_.mode == QualityMode::Lossless && kq_int8_on() &&
                         rows >= (head_.type == GGML_Q8_0_P ? q8p_min_m_ : kq_min_m_) && head_.K <= bf16x2_max_k_) {
@@ -3609,7 +3672,7 @@ private:
             float* const out[4] = {a.q, a.k, a.v, a.gate};
             for (int i = 0; i < 4; ++i) {
                 const MuseWeight& m = *in[i];
-                if (done >> i & 1u || m.kq_xmx || m.vnni_packed || m.type != GGML_Q5_K) continue;
+                if (done >> i & 1u || m.kq_xmx || m.vnni_packed || m.q4k_raw_permuted || m.type != GGML_Q5_K) continue;
                 if (muse::kq::try_gemm_on_planes(devs_[r].q, m.type, m.ptr, a.norm, out[i], m.N, m.K, M, {.tag = tag, .need_sx = need_sx}))
                     done |= 1u << i;
             }
@@ -3916,6 +3979,19 @@ private:
                 throw std::logic_error("Muse: k23_permuted GEMM launch failed for " + std::string(ggml_type_name(w.type)));
             return;
         }
+        if (w.q4k_raw_permuted) {
+            bool known_queue = false;
+            for (size_t r = 0; r < devs_.size(); ++r)
+                if (&devs_[r].q == &queue) { known_queue = true; break; }
+            if (!known_queue)
+                throw std::logic_error("Muse: q4k_raw_permuted project on an unknown queue");
+            const bool ok = muse::q4k_raw_use_dpas(q4k_raw_dpas_on_, quality_.mode == QualityMode::Lossless)
+                ? muse::q4kraw::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K)
+                : muse::q4kraw::launch_exact_fp32(queue, w.type, w.ptr, src, dst, M, w.N, w.K);
+            if (!ok)
+                throw std::logic_error("Muse: q4k_raw_permuted GEMM launch failed for " + std::string(ggml_type_name(w.type)));
+            return;
+        }
         if (w.type == GGML_Q4_K && use_dpas_verify(M) && M <= 8 && q4k_muse_bf16x2::use_project(M, w.N, w.K)) {
             auto& s = bf16x2_scratch(queue, w.K);
             return q4k_muse_bf16x2::project(queue, w.ptr, src, s.packed, s.sums, dst, w.N, w.K, M, s.partials);
@@ -3998,7 +4074,9 @@ private:
             w.wq.iq_permuted == w.wk.iq_permuted && w.wq.iq_permuted == w.wv.iq_permuted &&
             w.wq.iq_permuted == w.gate.iq_permuted &&
             w.wq.k23_permuted == w.wk.k23_permuted && w.wq.k23_permuted == w.wv.k23_permuted &&
-            w.wq.k23_permuted == w.gate.k23_permuted;
+            w.wq.k23_permuted == w.gate.k23_permuted &&
+            w.wq.q4k_raw_permuted == w.wk.q4k_raw_permuted && w.wq.q4k_raw_permuted == w.wv.q4k_raw_permuted &&
+            w.wq.q4k_raw_permuted == w.gate.q4k_raw_permuted;
 #ifndef B70_XE_LPG
         const bool all_vnni = same_layout && w.wq.vnni_packed;
         const bool kq_norm = records && w.wq.kq_xmx;
@@ -4068,9 +4146,9 @@ private:
             constexpr unsigned done = 0;
 #endif
             if (!(done & 1u)) project(queue, w.wq, a.norm, a.q, M);
-            if (!(done & 2u)) project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && !(done & 1u) && w.wq.vnni_packed == w.wk.vnni_packed && w.wq.kq_xmx == w.wk.kq_xmx && w.wq.iq_permuted == w.wk.iq_permuted && w.wq.k23_permuted == w.wk.k23_permuted);
-            if (!(done & 4u)) project(queue, w.wv, a.norm, a.v, M, share_prefill_pack && !(done & 2u) && w.wk.vnni_packed == w.wv.vnni_packed && w.wk.kq_xmx == w.wv.kq_xmx && w.wk.iq_permuted == w.wv.iq_permuted && w.wk.k23_permuted == w.wv.k23_permuted);
-            if (!(done & 8u)) project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && !(done & 4u) && w.wv.vnni_packed == w.gate.vnni_packed && w.wv.kq_xmx == w.gate.kq_xmx && w.wv.iq_permuted == w.gate.iq_permuted && w.wv.k23_permuted == w.gate.k23_permuted);
+            if (!(done & 2u)) project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && !(done & 1u) && w.wq.vnni_packed == w.wk.vnni_packed && w.wq.kq_xmx == w.wk.kq_xmx && w.wq.iq_permuted == w.wk.iq_permuted && w.wq.k23_permuted == w.wk.k23_permuted && w.wq.q4k_raw_permuted == w.wk.q4k_raw_permuted);
+            if (!(done & 4u)) project(queue, w.wv, a.norm, a.v, M, share_prefill_pack && !(done & 2u) && w.wk.vnni_packed == w.wv.vnni_packed && w.wk.kq_xmx == w.wv.kq_xmx && w.wk.iq_permuted == w.wv.iq_permuted && w.wk.k23_permuted == w.wv.k23_permuted && w.wk.q4k_raw_permuted == w.wv.q4k_raw_permuted);
+            if (!(done & 8u)) project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && !(done & 4u) && w.wv.vnni_packed == w.gate.vnni_packed && w.wv.kq_xmx == w.gate.kq_xmx && w.wv.iq_permuted == w.gate.iq_permuted && w.wv.k23_permuted == w.gate.k23_permuted && w.wv.q4k_raw_permuted == w.gate.q4k_raw_permuted);
         }
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         prof.next("qk_norm_rope_kv");
@@ -4297,7 +4375,7 @@ private:
                                                             M, E, muse::kPostNormEps));
             launch_rmsnorm(queue, a.x, w.ffn_norm, a.norm, M, E, cfg_.rms_eps);
         }
-        const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed && w.ff_gate.kq_xmx == w.up.kq_xmx && w.ff_gate.iq_permuted == w.up.iq_permuted && w.ff_gate.k23_permuted == w.up.k23_permuted;
+        const bool same_ff_layout = w.ff_gate.vnni_packed == w.up.vnni_packed && w.ff_gate.kq_xmx == w.up.kq_xmx && w.ff_gate.iq_permuted == w.up.iq_permuted && w.ff_gate.k23_permuted == w.up.k23_permuted && w.ff_gate.q4k_raw_permuted == w.up.q4k_raw_permuted;
         prof.next("gate_up", w.ff_gate.nbytes + w.up.nbytes);
 #ifndef B70_XE_LPG
         // Balanced prompt chunks: SiLU(gate) * up goes straight to `down`, as records in the room of its FP32 values, which nothing

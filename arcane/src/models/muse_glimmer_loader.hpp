@@ -340,6 +340,7 @@ inline size_t q8p_rows_per_chunk(int K, size_t max_bytes = kFastLoadStageBytes) 
 #include <sycl/sycl.hpp>
 #include "muse_glimmer_iquant_fast.hpp"
 #include "muse_glimmer_k23_fast.hpp"
+#include "muse_glimmer_q4k_raw_fast.hpp"
 #endif
 #endif
 
@@ -592,6 +593,19 @@ public:
             throw std::invalid_argument("FastLoader::upload_k23_permuted: invalid arguments");
         upload_banded_permuted(dst, src, k23fast::block_hw(type), k23fast::band_map(type, K),
                                N, K, mf, release, "upload_k23_permuted");
+    }
+
+    // Q4_K raw fallback band permute + upload (muse_glimmer_q4k_raw_fast.hpp, 0 B LUT VRAM). Opt-in only:
+    // caller guarantees target_q4k_pack() == nullptr and mutual exclusivity with every other packed layout.
+    void upload_q4k_raw_permuted(uint8_t* dst, const uint8_t* src, uint32_t type, int N, int K,
+                                 const MappedFile* mf = nullptr, bool release = false) {
+        if (N < 0) throw std::invalid_argument("FastLoader::upload_q4k_raw_permuted: negative N");
+        if (N == 0) return;
+        if (!active_) throw std::logic_error("FastLoader::upload_q4k_raw_permuted: loader inactive");
+        if (!dst || !src || !q4kraw::valid_shape(type, N, K))
+            throw std::invalid_argument("FastLoader::upload_q4k_raw_permuted: invalid arguments");
+        upload_banded_permuted(dst, src, q4kraw::block_hw(type), q4kraw::band_map(type, K),
+                               N, K, mf, release, "upload_q4k_raw_permuted");
     }
 
 private:

@@ -2061,7 +2061,7 @@ struct EsimdGqa16SplitKQ8Roles {
                     if (dt + K_LOADS - 1 < DT)
                         b[(dt + K_LOADS - 1) % K_LOADS] = es::slm_block_load<hf, 256>(from + uint32_t(dt + K_LOADS - 1) * 512u);
                     s0 = xmx::dpas<8, BQ, float>(s0, b[dt % K_LOADS], q_rows(dt, 0));
-                    s1 = xmx::dpas<8, BQ, float>(s1, b[dt % K_LOADS], q_rows(dt, 1));
+                    if (upper) s1 = xmx::dpas<8, BQ, float>(s1, b[dt % K_LOADS], q_rows(dt, 1));
                 }
                 s.template select<BQ * 16, 1>(0) = s0;
                 s.template select<BQ * 16, 1>(BQ * 16) = s1;
@@ -2082,50 +2082,67 @@ struct EsimdGqa16SplitKQ8Roles {
                         #pragma unroll
                         for (int dt = 0; dt < DT; ++dt) {
                             const es::simd<float, 16> y = fp32_row(es::simd<int8_t, 16>(x.template select<16, 1>(dt * 16)), hf(sc[dt >> 1]));
-                            es::simd<hf, BQ * 16> q0 = q_rows(dt, 0), q1 = q_rows(dt, 1);
+                            es::simd<hf, BQ * 16> q0 = q_rows(dt, 0);
                             #pragma unroll
                             for (int r = 0; r < BQ; ++r) {
                                 const es::simd<float, 16> z0 = es::convert<float>(es::simd<hf, 16>(q0.template select<16, 1>(r * 16))) * y;
                                 dot[r] += es::reduce<float>(z0, std::plus<>{});
-                                const es::simd<float, 16> z1 = es::convert<float>(es::simd<hf, 16>(q1.template select<16, 1>(r * 16))) * y;
-                                dot[BQ + r] += es::reduce<float>(z1, std::plus<>{});
+                            }
+                            if (upper) {
+                                es::simd<hf, BQ * 16> q1 = q_rows(dt, 1);
+                                #pragma unroll
+                                for (int r = 0; r < BQ; ++r) {
+                                    const es::simd<float, 16> z1 = es::convert<float>(es::simd<hf, 16>(q1.template select<16, 1>(r * 16))) * y;
+                                    dot[BQ + r] += es::reduce<float>(z1, std::plus<>{});
+                                }
                             }
                         }
                         const es::simd_mask<16> here = es::simd<int32_t, 16>(0, 1) == k;
                         #pragma unroll
-                        for (int r = 0; r < BR; ++r)
+                        for (int r = 0; r < BR; ++r) {
+                            if (r >= BQ && !upper) break;
                             if ((uint32_t(see[r]) >> k) & 1u)
                                 s.template select<16, 1>(r * 16).merge(es::simd<float, 16>(float(dot[r])), here);
+                        }
                     }
                 }
             }
 
-            s *= a.scale * kLog2e;
-            if (!whole) {
+            // Online softmax, 8 rows at a time: rows 8 .. 15 run only when `upper` (0 arithmetic change when upper == true).
+            const auto softmax_half = [&]<int R0>(es::simd<float, BQ * 16> sh, std::integral_constant<int, R0>) SYCL_ESIMD_FUNCTION {
+                const uint32_t msg = p_buf(t);
+                const es::simd<uint32_t, BQ> see_h = see.template select<BQ, 1>(R0);
+                sh *= a.scale * kLog2e;
+                if (!whole) {
+                    #pragma unroll
+                    for (int r = 0; r < BQ; ++r)
+                        sh.template select<16, 1>(r * 16).merge(kNone, es::unpack_mask<16>(~uint32_t(see_h[r])));
+                }
+                // A row without a key in this tile keeps its maximum and sum, and P is zero there.
+                // std::max(top, x) keeps top for a NaN.
+                es::simd<float, BQ> top_h = top.template select<BQ, 1>(R0), sum_h = sum.template select<BQ, 1>(R0);
+                es::simd<float, BQ> new_top = fold_rows_half<true>(sh);
+                new_top.merge(top_h, !(top_h < new_top));
                 #pragma unroll
-                for (int r = 0; r < BR; ++r)
-                    s.template select<16, 1>(r * 16).merge(kNone, es::unpack_mask<16>(~uint32_t(see[r])));
-            }
-            // Online softmax. A row without a key in this tile keeps its maximum and sum, and P is zero there.
-            // std::max(top, x) keeps top for a NaN.
-            es::simd<float, BR> new_top = fold_rows<true>(s);
-            new_top.merge(top, !(top < new_top));
-            #pragma unroll
-            for (int r = 0; r < BR; ++r) s.template select<16, 1>(r * 16) -= float(new_top[r]);
-            s = es::exp2(s);
-            if (!whole) {
-                #pragma unroll
-                for (int r = 0; r < BR; ++r)
-                    s.template select<16, 1>(r * 16).merge(0.0f, es::unpack_mask<16>(~uint32_t(see[r])));
-            }
-            const es::simd<float, BR> mass = fold_rows<false>(s);
-            const es::simd<float, BR> alpha = es::exp2(es::simd<float, BR>(top - new_top));
-            sum = sum * alpha + mass;
-            top = new_top;
-            const uint32_t msg = p_buf(t);
-            es::slm_block_store<hf, BR * 16>(msg, es::simd<hf, BR * 16>(es::convert<hf>(s)), a64);
-            es::slm_block_store<float, BR>(msg + BR * BK * uint32_t(sizeof(hf)), alpha, a64);
-            if (t + 1 == n) es::slm_block_store<float, BR>(end_at, sum, a64);
+                for (int r = 0; r < BQ; ++r) sh.template select<16, 1>(r * 16) -= float(new_top[r]);
+                sh = es::exp2(sh);
+                if (!whole) {
+                    #pragma unroll
+                    for (int r = 0; r < BQ; ++r)
+                        sh.template select<16, 1>(r * 16).merge(0.0f, es::unpack_mask<16>(~uint32_t(see_h[r])));
+                }
+                const es::simd<float, BQ> mass = fold_rows_half<false>(sh);
+                const es::simd<float, BQ> alpha_h = es::exp2(top_h - new_top);
+                sum_h = sum_h * alpha_h + mass;
+                top.template select<BQ, 1>(R0) = new_top;
+                sum.template select<BQ, 1>(R0) = sum_h;
+                es::slm_block_store<hf, BQ * 16>(msg + uint32_t(R0) * BK * uint32_t(sizeof(hf)), es::simd<hf, BQ * 16>(es::convert<hf>(sh)), a64);
+                es::slm_block_store<float, BQ>(msg + BR * BK * uint32_t(sizeof(hf)) + uint32_t(R0) * uint32_t(sizeof(float)), alpha_h, a4);
+                if (t + 1 == n)
+                    es::slm_block_store<float, BQ>(end_at + uint32_t(R0) * uint32_t(sizeof(float)), sum_h, a4);
+            };
+            softmax_half(s.template select<BQ * 16, 1>(0), std::integral_constant<int, 0>{});
+            if (upper) softmax_half(s.template select<BQ * 16, 1>(BQ * 16), std::integral_constant<int, BQ>{});
         };
 
         // Roles 1 and 2
@@ -2133,21 +2150,33 @@ struct EsimdGqa16SplitKQ8Roles {
         const auto scale_rows = [&](es::simd<float, BR> f) SYCL_ESIMD_FUNCTION {
             #pragma unroll
             for (int r = 0; r < BQ; ++r) {
-                const float f0 = f[r], f1 = f[BQ + r];
+                const float f0 = f[r];
                 #pragma unroll
-                for (int dt = 0; dt < VT; ++dt) {
-                    state[dt].template select<16, 1>(r * 16) *= f0;
-                    state[VT + dt].template select<16, 1>(r * 16) *= f1;
+                for (int dt = 0; dt < VT; ++dt) state[dt].template select<16, 1>(r * 16) *= f0;
+            }
+            if (upper) {
+                #pragma unroll
+                for (int r = 0; r < BQ; ++r) {
+                    const float f1 = f[BQ + r];
+                    #pragma unroll
+                    for (int dt = 0; dt < VT; ++dt) state[VT + dt].template select<16, 1>(r * 16) *= f1;
                 }
             }
         };
         const auto pv_step = [&](int t) SYCL_ESIMD_FUNCTION {
             const uint32_t from = v_buf(t), msg = p_buf(t);
-            es::simd<hf, BR * 16> p = es::slm_block_load<hf, BR * 16>(msg, a64);
-            const es::simd<float, BR> alpha = es::slm_block_load<float, BR>(msg + BR * BK * uint32_t(sizeof(hf)), a64);
+            es::simd<hf, BR * 16> p = hf(0.0f);
+            p.template select<BQ * 16, 1>(0) = es::slm_block_load<hf, BQ * 16>(msg, a64);
+            if (upper) p.template select<BQ * 16, 1>(BQ * 16) = es::slm_block_load<hf, BQ * 16>(msg + BQ * BK * uint32_t(sizeof(hf)), a64);
+            es::simd<float, BR> alpha = 1.0f;
+            alpha.template select<BQ, 1>(0) = es::slm_block_load<float, BQ>(msg + BR * BK * uint32_t(sizeof(hf)), a64);
+            if (upper)
+                alpha.template select<BQ, 1>(BQ) = es::slm_block_load<float, BQ>(msg + BR * BK * uint32_t(sizeof(hf)) + BQ * uint32_t(sizeof(float)), a4);
             if ((alpha != 1.0f).any()) scale_rows(alpha);   // rare once the largest score is found
             {
-                const es::simd<hf, BQ * 16> p0 = p.template select<BQ * 16, 1>(0), p1 = p.template select<BQ * 16, 1>(BQ * 16);
+                const es::simd<hf, BQ * 16> p0 = p.template select<BQ * 16, 1>(0);
+                es::simd<hf, BQ * 16> p1 = hf(0.0f);
+                if (upper) p1 = p.template select<BQ * 16, 1>(BQ * 16);
                 #pragma unroll
                 for (int d0 = 0; d0 < VT; d0 += V_LOADS) {
                     es::simd<hf, 256> b[V_LOADS];
@@ -2156,7 +2185,7 @@ struct EsimdGqa16SplitKQ8Roles {
                     #pragma unroll
                     for (int j = 0; j < V_LOADS; ++j) {
                         state[d0 + j] = xmx::dpas<8, BQ, float>(state[d0 + j], b[j], p0);
-                        state[VT + d0 + j] = xmx::dpas<8, BQ, float>(state[VT + d0 + j], b[j], p1);
+                        if (upper) state[VT + d0 + j] = xmx::dpas<8, BQ, float>(state[VT + d0 + j], b[j], p1);
                     }
                 }
             }
@@ -2178,7 +2207,7 @@ struct EsimdGqa16SplitKQ8Roles {
                                 #pragma unroll
                                 for (int r = 0; r < BQ; ++r) {
                                     if ((uint32_t(see[r]) >> k) & 1u) state[dt].template select<16, 1>(r * 16) += y * float(hf(p[r * 16]));
-                                    if ((uint32_t(see[BQ + r]) >> k) & 1u) state[VT + dt].template select<16, 1>(r * 16) += y * float(hf(p[(BQ + r) * 16]));
+                                    if (upper && (uint32_t(see[BQ + r]) >> k) & 1u) state[VT + dt].template select<16, 1>(r * 16) += y * float(hf(p[(BQ + r) * 16]));
                                 }
                             }
                         }
@@ -2225,7 +2254,9 @@ struct EsimdGqa16SplitKQ8Roles {
             if (n > 0) pv_step(n - 1);
             if (a.splits == 1) {
                 if (n > 0) {
-                    const es::simd<float, BR> mass = es::slm_block_load<float, BR>(end_at, a64);
+                    es::simd<float, BR> mass = 0.0f;
+                    mass.template select<BQ, 1>(0) = es::slm_block_load<float, BQ>(end_at, a64);
+                    if (upper) mass.template select<BQ, 1>(BQ) = es::slm_block_load<float, BQ>(end_at + BQ * uint32_t(sizeof(float)), a4);
                     es::simd<float, BR> f = 0.0f;
                     #pragma unroll
                     for (int r = 0; r < BR; ++r) {
@@ -2241,9 +2272,15 @@ struct EsimdGqa16SplitKQ8Roles {
                     es::simd_mask<16> nan0 = 0, nan1 = 0;
                     #pragma unroll
                     for (int dt = 0; dt < VT; ++dt) {
-                        const es::simd<float, 16> x0 = state[dt].template select<16, 1>(r * 16), x1 = state[VT + dt].template select<16, 1>(r * 16);
+                        const es::simd<float, 16> x0 = state[dt].template select<16, 1>(r * 16);
                         nan0 |= x0 != x0;
-                        nan1 |= x1 != x1;
+                    }
+                    if (upper) {
+                        #pragma unroll
+                        for (int dt = 0; dt < VT; ++dt) {
+                            const es::simd<float, 16> x1 = state[VT + dt].template select<16, 1>(r * 16);
+                            nan1 |= x1 != x1;
+                        }
                     }
                     nan_rows |= uint32_t(nan0.any() ? 1u : 0u) << r | uint32_t(nan1.any() ? 1u : 0u) << (BQ + r);
                 }
@@ -2289,7 +2326,7 @@ struct EsimdGqa16SplitKQ8Roles {
                     if ((spoil >> r) & 1u)
                         #pragma unroll
                         for (int dt = 0; dt < VT; ++dt) state[dt].template select<16, 1>(r * 16) = qnan;
-                    if ((spoil >> (BQ + r)) & 1u)
+                    if (upper && ((spoil >> (BQ + r)) & 1u))
                         #pragma unroll
                         for (int dt = 0; dt < VT; ++dt) state[VT + dt].template select<16, 1>(r * 16) = qnan;
                 }
@@ -2321,6 +2358,22 @@ private:
         auto m4 = h4.template bit_cast_view<float, BR, 4>();
         es::simd<float, BR * 2> h2 = join(es::simd<float, BR * 2>(m4.template select<BR, 1, 2, 1>(0, 0)), es::simd<float, BR * 2>(m4.template select<BR, 1, 2, 1>(0, 2)));
         return join(es::simd<float, BR>(h2.template select<BR, 2>(0)), es::simd<float, BR>(h2.template select<BR, 2>(1)));
+    }
+    // The same fold on one 8-row half (BQ rows of 16 keys); row reduction order is identical to fold_rows.
+    template <bool MAX>
+    static ESIMD_INLINE sycl::ext::intel::esimd::simd<float, BQ> fold_rows_half(sycl::ext::intel::esimd::simd<float, BQ * 16> s) SYCL_ESIMD_FUNCTION {
+        namespace es = sycl::ext::intel::esimd;
+        const auto join = []<int N>(es::simd<float, N> x, es::simd<float, N> y) SYCL_ESIMD_FUNCTION -> es::simd<float, N> {
+            if constexpr (MAX) return es::max<float>(x, y);
+            else return x + y;
+        };
+        auto m = s.template bit_cast_view<float, BQ, 16>();
+        es::simd<float, BQ * 8> h8 = join(es::simd<float, BQ * 8>(m.template select<BQ, 1, 8, 1>(0, 0)), es::simd<float, BQ * 8>(m.template select<BQ, 1, 8, 1>(0, 8)));
+        auto m8 = h8.template bit_cast_view<float, BQ, 8>();
+        es::simd<float, BQ * 4> h4 = join(es::simd<float, BQ * 4>(m8.template select<BQ, 1, 4, 1>(0, 0)), es::simd<float, BQ * 4>(m8.template select<BQ, 1, 4, 1>(0, 4)));
+        auto m4 = h4.template bit_cast_view<float, BQ, 4>();
+        es::simd<float, BQ * 2> h2 = join(es::simd<float, BQ * 2>(m4.template select<BQ, 1, 2, 1>(0, 0)), es::simd<float, BQ * 2>(m4.template select<BQ, 1, 2, 1>(0, 2)));
+        return join(es::simd<float, BQ>(h2.template select<BQ, 2>(0)), es::simd<float, BQ>(h2.template select<BQ, 2>(1)));
     }
     // One block of a key as q8kv does it: FP16 products below a scale of 512, FP32 from there on.
     static ESIMD_INLINE sycl::ext::intel::esimd::simd<float, 16> fp32_row(sycl::ext::intel::esimd::simd<int8_t, 16> x, sycl::half scale) SYCL_ESIMD_FUNCTION {
@@ -2402,8 +2455,9 @@ inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float
                                    const GqaGateQuant& gq = {}, bool v2 = gqa16_q8_s8_v2_enabled(), bool slm = false) {
     using Roles = EsimdGqa16SplitKQ8Roles<WIDE>;
     const bool roles = v2 && slm && a.n_kv_heads == 2 && gqa16_q8_slm_twg_enabled() && gqa16_q8_slm_v2_enabled();
-    if constexpr (H_WG == 16 && GRF == 128 && AHEAD == 1)
+    if constexpr (H_WG == 16 && GRF == 128 && AHEAD == 1) {
         if (roles) a.splits = Roles::fit_splits(a);   // before the partitions are laid out; the caller's scratch is large enough
+    }
     const size_t rows = size_t(a.M), heads = size_t(a.n_heads), parts = rows * heads * size_t(a.splits);
     a.out = out;
     a.ms = nullptr;

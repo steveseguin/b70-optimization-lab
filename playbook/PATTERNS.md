@@ -57,6 +57,20 @@ How to use: profile first to classify the active bottleneck, pick a pattern whos
 - **Known failure modes:** Oversized rings spill out of L2 into DRAM; slab stride/alignment mismatches silently corrupt non-contiguous rows unless guarded by `max_pos` and stride assertions.
 - **Example reference:** Qwen4 Wave-41 wide `DC-GDN` 2-slab ring + batched step (`results/qwen4-wave41.md`); Wave-42 batched wide QSA (`results/qwen4-wave42.md`).
 
+### Grid-SLM Aliasing / Reuse After K-Loop
+- **Mechanism:** When a quantized GEMM/DPAS kernel stages both a lookup grid (`grid` bytes) and an activation reduction scratch buffer (`sums` bytes) in SLM, alias `sums` over the same SLM region used by `grid` whenever their lifetimes do not overlap (or when `grid > 0 && grid + sums > wg * 2048u`), keeping per-WG SLM below the occupancy cliff and lifting resident WGs per core without splitting into extra kernels. Formats with `grid == 0` skip the extra post-K-loop synchronization barrier completely.
+- **When it wins:** LUT-bearing low-bit quantized kernels (`IQ1_*`, `IQ2_*`, `IQ3_*`, `IQ4_XS`) at narrow verify/decode widths (`M=16`) where the sum of `grid + sums` pushes SLM past the per-WG occupancy tier and halves resident work-groups per Xe-core.
+- **Preconditions / Cost:** Gate aliasing strictly on non-overlapping lifetimes (`grid > 0`), insert the barrier separating grid reads from `sums` writes only when aliasing is active, keep `0` extra kernels and `0` extra global VRAM, and re-check `.ze_info` spills/PTMB plus exact `0-ULP` and DPAS `relL2` tests across every affected quant type.
+- **Known failure modes:** Forgetting the separating barrier corrupts `grid` reads for trailing threads; adding the barrier unconditionally on `grid == 0` formats (`Q2_0`, `Q3_K`, `Q2_K`, `Q4_K`) wastes cycles for zero benefit.
+- **Example reference:** Muse Wave-2AM `share_slm` in `muse_glimmer_iquant_fast.hpp` — **`1.27×–1.54×` at `M=16`** across all 8 LUT-bearing I-quants (`IQ3_S 232.2→309.0`, `IQ3_XXS 268.7→379.3`, `IQ4_XS 321.2→409.3`, `IQ1_S 137.9→211.9 GB/s`; `Q2_0` flat `1.00×`, `0` extra kernels) (`results/muse-glimmer-1x-wave2am.md`).
+
+### L1-X Sharing Multi-Team Prefill Work-Groups
+- **Mechanism:** Instead of widening `MT` by dropping `BANDS` (which sacrifices L1/L2 activation `x` reuse), keep narrow `MT=16` tiles and assign **`TEAMS=2` cooperative teams** inside each prefill work-group to share loaded `x` fragments in L1/SLM while retiring independent output row bands in parallel. Guard inactive-team pointer arithmetic (`nb ? a.W + ... : a.W`) for ragged `N` tails.
+- **When it wins:** Quantized DPAS prefill (`M >= 128..512`) where L2/DRAM activation bandwidth — not unpack ALU — limits throughput, giving clean gains across **all** quant types including non-LUT formats (`Q2_0`, `Q3_K`, `Q2_K`). Keep `wide_rows=32` gated per quant type (only where standalone sweeps prove it beats `16`).
+- **Preconditions / Cost:** Verify inactive-team pointer guards on tail tiles, keep `grf=128` / `0` spills / `ptmb=False`, ship an env rollback switch (`B70_MUSE_IQ_DPAS_MT16=1`), and confirm both standalone cold-DRAM ABBA and live `B70_PROF` `P2048` wins.
+- **Known failure modes:** Applying `BANDS=1, MT=32` blindly instead of `TEAMS=2` regresses `0.60–0.97×`; unguarded pointer offsets for inactive teams risk out-of-bounds loads/UB on ragged tail work-groups.
+- **Example reference:** Muse Wave-2AM `DpasKernel<WType, MT, TEAMS>` in `muse_glimmer_iquant_fast.hpp` + `muse_glimmer_k23_fast.hpp` — **`1.15×–1.25×` standalone at `M=188/512`** across all 9 I-quant/`Q2_0` types (incl. `Q2_0 1.22×`), **`+12.97%` live GSQ Balanced `P2048`** (`593.8 → 670.8 tok/s`, `-386.3 ms`) (`results/muse-glimmer-1x-wave2am.md`).
+
 ## 3. Speculative Decoding
 
 ### Target-Verified Tree Drafting with Confidence-Guided Pruning
