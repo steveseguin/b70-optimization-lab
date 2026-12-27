@@ -12,6 +12,13 @@
 //
 // Wave-2R (B70_MUSE_EXACT_TEAM_V2): Q5_K and Q6_K take Shape B in bands of 256 rows, WM=8 for a band of at most 128 rows (launch_bands).
 //
+// Wave-2AD (B70_MUSE_EXACT_TEAM_V3): the consumers of Shape B load a weight piece once for all their row tiles and an x tile once for
+// both columns, and interleave the DPAS chains of the columns (two_way) or of rows and columns (four_way). Staging, SLM and barriers are
+// those of V2, and so is the order of the DPAS and FMA of every accumulator, that is every bit.
+//   Q5_K    two_way  MT2 KC64, in bands
+//   Q6_K    two_way  MT4 KC64 for K <= 4096 and a band of more than 128 rows (q6_v3_mt4), else MT2 KC64 with x cached in L1 and L2
+//   Q8_0_P  four_way MT2 KC128 up to 256 rows, KC64 above, in one launch
+//
 // MUSE_2L_SWEEP variants (Shape A = MT4/NT1/WM8/WN2, Shape B PAIR = MT2/NT2/WM16/WN1):
 //   1: A KC64 L2-cached       2: A KC128 L2-cached       3: A KC256 L2-cached
 //   4: B KC64 L2-cached       5: B KC128 L2-cached       6: B KC256 L2-cached
@@ -160,6 +167,25 @@ inline constexpr int pad_rows(int M, int MT) noexcept {
     return static_cast<int>((int64_t(M) + MT * 8 - 1) / (MT * 8) * (MT * 8));
 }
 
+// The consumer loop of ExactTeamKernel, and the cache hints of its loads of x (none: the default of the driver).
+enum class Consumer : int { legacy, two_way, four_way };
+enum class XHint : int { none, cached };
+
+// B70_MUSE_EXACT_TEAM_V3: 1 (default) Wave-2AD consumer-loop V3, 0 Wave-2R V2. Exact same bits.
+// B70_MUSE_EXACT_TEAM_V2=0 comes first for Q5_K and Q6_K; Q8_0_P has no V2 switch and follows this one alone.
+inline bool team_v3() {
+    static const bool on = [] {
+        const char* const v = std::getenv("B70_MUSE_EXACT_TEAM_V3");
+        return !v || !*v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+// Whether V3 gives a band of Q6_K to tiles of 32 rows. They need Mpad%32 == 0: a band starts at a multiple of 256 rows, so the last
+// tile then ends within Mpad. On a longer K they lose to V2.
+inline constexpr bool q6_v3_mt4(int K, int Mpad, int band_rows) noexcept {
+    return K <= 4096 && Mpad % 32 == 0 && band_rows > 128;
+}
+
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 
 namespace es = sycl::ext::intel::esimd;
@@ -292,12 +318,17 @@ ESIMD_INLINE void store_rows(float* y, int N, int M, int m, int n, Acc v) SYCL_E
     }
 }
 
-template <uint32_t WT, int MT, int NT, int WM, int WN, int KC, bool PastL2 = false>
+template <uint32_t WT, int MT, int NT, int WM, int WN, int KC, bool PastL2 = false,
+          Consumer CONS = Consumer::legacy, XHint XH = XHint::none>
 struct ExactTeamKernel {
     static_assert(WT == GGML_Q5_K || WT == GGML_Q6_K || WT == GGML_Q8_0_P);
     static_assert((MT == 2 || MT == 4) && (NT == 1 || NT == 2) && (WN == 1 || WN == 2));
     static_assert(KC == 64 || KC == 128 || KC == 256);
     static_assert(!PastL2 || WT == GGML_Q5_K);
+    static_assert(CONS == Consumer::legacy || (MT == 2 || (WT == GGML_Q6_K && MT == 4 && CONS == Consumer::two_way)));
+    static_assert(CONS == Consumer::legacy || (NT == 2 && WN == 1 && !PastL2));
+    static_assert(CONS == Consumer::legacy || (CONS == Consumer::four_way) == (WT == GGML_Q8_0_P));   // the measured pairs
+    static_assert(CONS != Consumer::legacy || XH == XHint::none);
     static constexpr int NB = 3, KB = KC / 32, NC = WN * NT, WG = WM * WN;
     static constexpr int ROWS = WM * MT * 8, COLS = NC * 16, UNITS = NC * (KC / 64);
     static constexpr uint32_t DOFF = uint32_t(NC * KB * 1024);
@@ -414,6 +445,25 @@ struct ExactTeamKernel {
         return xmx::dpas<8, 8, float, float, bf16, bf16>(c, w, es::simd<bf16, 128>(x.template bit_cast_view<bf16>()));
     }
 
+    // V3: rows m .. m+7 of one plane. The payload is block-major: dwords [64 h, 64 h + 64) are K k+16h .. k+16h+15, the bits of the load
+    // in dpas_part at k + 16 h. With NBL = 2, k%32 == 0 and K%256 == 0 keep k + 32 within the row, one whole cache line of it.
+    template <int NBL>
+    ESIMD_INLINE es::simd<uint32_t, 64 * NBL> load_x(int m, int k, int part) const SYCL_ESIMD_FUNCTION {
+        constexpr es::cache_hint L = XH == XHint::cached ? es::cache_hint::cached : es::cache_hint::none;
+        const unsigned width = unsigned(a.K) * 2u - 1u, height = unsigned(a.Mpad) - 1u;
+        const auto* const p = reinterpret_cast<const uint32_t*>(a.P + size_t(part) * a.Mpad * a.K);
+        return esx::lsc_load_2d<uint32_t, 8, 8, NBL, false, false, L, L>(p, width, height, width, k / 2, m);
+    }
+    ESIMD_INLINE static Acc mac(Acc c, es::simd<bf16, 256> w, es::simd<uint32_t, 64> x) SYCL_ESIMD_FUNCTION {
+        return xmx::dpas<8, 8, float, float, bf16, bf16>(c, w, es::simd<bf16, 128>(x.template bit_cast_view<bf16>()));
+    }
+    ESIMD_INLINE static es::simd<bf16, 256> slm_w(uint32_t buf, int on, int h) SYCL_ESIMD_FUNCTION {
+        return es::slm_block_load<bf16, 256>(buf + uint32_t(on) * 1024u + uint32_t(h) * 512u, es::properties{es::alignment<64>});
+    }
+    ESIMD_INLINE static es::simd<float, 16> slm_d(uint32_t at) SYCL_ESIMD_FUNCTION {
+        return es::slm_block_load<float, 16>(at, es::properties{es::alignment<64>});
+    }
+
     ESIMD_INLINE int q6_k(int step, int j, int h) const SYCL_ESIMD_FUNCTION {
         const int piece = step * (KC / 16) + j * 2 + h;
         const int b = piece / 16, idx = piece % 16, ph = idx / 4;
@@ -442,7 +492,122 @@ struct ExactTeamKernel {
             es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
             esx::split_barrier<esx::split_barrier_action::signal>();
             const uint32_t buf = uint32_t(step % NB) * BUF;
-            if (live) {
+            if constexpr (CONS != Consumer::legacy) {
+                // V3. NC == NT, so tile j * NC + nt of the buffer is column nt. Every accumulator sees (k, hi) (k, lo), and on Q5_K and
+                // Q8_0_P then (k+16, hi) (k+16, lo), and after them the FMAs of the loop below.
+                if (live) {
+                    #pragma unroll 1
+                    for (int j = 0; j < KB; ++j) {
+                        const int k = (step * KB + j) * 32;
+                        if constexpr (WT == GGML_Q6_K) {
+                            #pragma unroll
+                            for (int h = 0; h < 2; ++h) {
+                                const int kh = q6_k(step, j, h);
+                                es::simd<bf16, 256> w[NT];
+                                es::simd<float, 16> ds[NT];
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt) {
+                                    w[nt] = slm_w(buf, j * NC + nt, h);
+                                    ds[nt] = slm_d(buf + DOFF + uint32_t((j * NC + nt) * 2 + h) * 64u);
+                                }
+                                #pragma unroll
+                                for (int i = 0; i < MT; ++i) {
+                                    es::simd<uint32_t, 64> x[2];
+                                    #pragma unroll
+                                    for (int part = 0; part < 2; ++part) x[part] = load_x<1>(m0 + i * 8, kh, part);
+                                    Acc c[NT];
+                                    #pragma unroll
+                                    for (int nt = 0; nt < NT; ++nt) c[nt] = 0.0f;
+                                    #pragma unroll
+                                    for (int part = 0; part < 2; ++part)
+                                        #pragma unroll
+                                        for (int nt = 0; nt < NT; ++nt) c[nt] = mac(c[nt], w[nt], x[part]);
+                                    #pragma unroll
+                                    for (int nt = 0; nt < NT; ++nt)
+                                        #pragma unroll
+                                        for (int r = 0; r < 8; ++r)
+                                            tot[i * NT + nt].template select<16, 1>(r * 16) = esx::fma<float, 16>(
+                                                ds[nt], c[nt].template select<16, 1>(r * 16),
+                                                tot[i * NT + nt].template select<16, 1>(r * 16));
+                                }
+                            }
+                        } else if constexpr (CONS == Consumer::two_way) {
+                            const es::simd<float, MT * 8> s = es::block_load<float, MT * 8>(
+                                a.sx + size_t(step * KB + j) * a.Mpad + m0, es::properties{es::alignment<16>});
+                            es::simd<bf16, 256> w0[NT], w1[NT];
+                            es::simd<float, 16> d[NT], dm[NT];
+                            #pragma unroll
+                            for (int nt = 0; nt < NT; ++nt) {
+                                w0[nt] = slm_w(buf, j * NC + nt, 0);
+                                w1[nt] = slm_w(buf, j * NC + nt, 1);
+                                d[nt] = slm_d(buf + DOFF + uint32_t(j * NC + nt) * 64u);
+                                dm[nt] = slm_d(buf + D1OFF + uint32_t(j * NC + nt) * 64u);
+                            }
+                            #pragma unroll
+                            for (int i = 0; i < MT; ++i) {
+                                Acc c[NT];
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt) c[nt] = 0.0f;
+                                es::simd<uint32_t, 128> hi = load_x<2>(m0 + i * 8, k, 0);   // not const: select() has to give a view
+                                es::simd<uint32_t, 128> lo = load_x<2>(m0 + i * 8, k, 1);
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt) c[nt] = mac(c[nt], w0[nt], hi.template select<64, 1>(0));
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt) c[nt] = mac(c[nt], w0[nt], lo.template select<64, 1>(0));
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt) c[nt] = mac(c[nt], w1[nt], hi.template select<64, 1>(64));
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt) c[nt] = mac(c[nt], w1[nt], lo.template select<64, 1>(64));
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt)
+                                    #pragma unroll
+                                    for (int r = 0; r < 8; ++r) {
+                                        const es::simd<float, 16> v = esx::fma<float, 16>(
+                                            dm[nt], es::simd<float, 16>(float(s[i * 8 + r])),
+                                            tot[i * NT + nt].template select<16, 1>(r * 16));
+                                        tot[i * NT + nt].template select<16, 1>(r * 16) =
+                                            esx::fma<float, 16>(d[nt], c[nt].template select<16, 1>(r * 16), v);
+                                    }
+                            }
+                        } else {   // four_way
+                            es::simd<uint32_t, 128> x[MT * 2];   // [part * MT + i]
+                            #pragma unroll
+                            for (int u = 0; u < MT * 2; ++u) x[u] = load_x<2>(m0 + (u % MT) * 8, k, u / MT);
+                            Acc c[MT * NT];
+                            #pragma unroll
+                            for (int i = 0; i < MT * NT; ++i) c[i] = 0.0f;
+                            es::simd<float, 16> d[NT];
+                            #pragma unroll
+                            for (int h = 0; h < 2; ++h) {
+                                es::simd<bf16, 256> w[NT];
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt) w[nt] = slm_w(buf, j * NC + nt, h);
+                                if (h == 1) {
+                                    #pragma unroll
+                                    for (int nt = 0; nt < NT; ++nt) d[nt] = slm_d(buf + DOFF + uint32_t(j * NC + nt) * 64u);
+                                }
+                                #pragma unroll
+                                for (int part = 0; part < 2; ++part)
+                                    #pragma unroll
+                                    for (int i = 0; i < MT; ++i)
+                                        #pragma unroll
+                                        for (int nt = 0; nt < NT; ++nt)
+                                            c[i * NT + nt] = mac(c[i * NT + nt], w[nt],
+                                                                 x[part * MT + i].template select<64, 1>(h * 64));
+                            }
+                            #pragma unroll
+                            for (int i = 0; i < MT; ++i)
+                                #pragma unroll
+                                for (int nt = 0; nt < NT; ++nt)
+                                    #pragma unroll
+                                    for (int r = 0; r < 8; ++r)
+                                        tot[i * NT + nt].template select<16, 1>(r * 16) = esx::fma<float, 16>(
+                                            d[nt], c[i * NT + nt].template select<16, 1>(r * 16),
+                                            tot[i * NT + nt].template select<16, 1>(r * 16));
+                        }
+                    }
+                }
+            } else if (live) {
                 #pragma unroll 1
                 for (int j = 0; j < KB; ++j) {
                     es::simd<float, MT * 8> s;
@@ -521,9 +686,10 @@ struct ExactTeamKernel {
     }
 };
 
-template <uint32_t WT, int MT, int NT, int WM, int WN, int KC, bool PastL2 = false>
+template <uint32_t WT, int MT, int NT, int WM, int WN, int KC, bool PastL2 = false,
+          Consumer CONS = Consumer::legacy, XHint XH = XHint::none>
 inline void submit_team(sycl::queue& q, const ExactTeamArgs& a, const EventOut& ev) {
-    using Kr = ExactTeamKernel<WT, MT, NT, WM, WN, KC, PastL2>;
+    using Kr = ExactTeamKernel<WT, MT, NT, WM, WN, KC, PastL2, CONS, XH>;
     const int groups_m = (a.M + Kr::ROWS - 1) / Kr::ROWS;   // of a band, Mpad is only the stride
     ev(q.parallel_for(sycl::nd_range<2>({size_t(team_width(a) / Kr::COLS), size_t(groups_m) * Kr::WG}, {1, size_t(Kr::WG)}), Kr{a}));
 }
@@ -538,11 +704,11 @@ inline bool launch_kq_shape(sycl::queue& q, int type, const ExactTeamArgs& a, co
     return true;
 }
 
-template <int MT, int NT, int WM, int WN, int KC>
+template <int MT, int NT, int WM, int WN, int KC, Consumer CONS = Consumer::legacy>
 inline bool launch_q8_shape(sycl::queue& q, const ExactTeamArgs& a, const EventOut& ev) {
     constexpr int NC = WN * NT;
     if (a.Mpad % (MT * 8) != 0 || (NC == 2 && !all_n32(a))) return false;
-    submit_team<GGML_Q8_0_P, MT, NT, WM, WN, KC, false>(q, a, ev);
+    submit_team<GGML_Q8_0_P, MT, NT, WM, WN, KC, false, CONS>(q, a, ev);
     return true;
 }
 
@@ -566,8 +732,12 @@ inline bool team_v2() {
     }();
     return on;
 }
+// v3: the same bands on the consumers of Wave-2AD.
 template <uint32_t WT, int KC>
-inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut& ev) {
+inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut& ev, bool v3 = false) {
+    static_assert(WT == GGML_Q5_K || WT == GGML_Q6_K);
+    constexpr Consumer TWO = Consumer::two_way;
+    constexpr XHint XH = WT == GGML_Q6_K ? XHint::cached : XHint::none;
     if (a.Mpad % 16 != 0 || !all_n32(a)) return false;
     for (int m0 = 0; m0 < a.M; m0 += 256) {
         ExactTeamArgs b = a;
@@ -578,7 +748,16 @@ inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut&
         if (a.y1) b.y1 = a.y1 + size_t(m0) * a.n1;
         if (a.y2) b.y2 = a.y2 + size_t(m0) * a.n2;
         if (a.y3) b.y3 = a.y3 + size_t(m0) * a.n3;
-        if (b.M <= 128) submit_team<WT, 2, 2, 8, 1, KC>(q, b, ev);
+        if (v3) {
+            if constexpr (WT == GGML_Q6_K) {
+                if (q6_v3_mt4(b.K, b.Mpad, b.M)) {
+                    submit_team<WT, 4, 2, 8, 1, KC, false, TWO>(q, b, ev);
+                    continue;
+                }
+            }
+            if (b.M <= 128) submit_team<WT, 2, 2, 8, 1, KC, false, TWO, XH>(q, b, ev);
+            else submit_team<WT, 2, 2, 16, 1, KC, false, TWO, XH>(q, b, ev);
+        } else if (b.M <= 128) submit_team<WT, 2, 2, 8, 1, KC>(q, b, ev);
         else submit_team<WT, 2, 2, 16, 1, KC>(q, b, ev);
     }
     return true;
@@ -587,8 +766,9 @@ inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut&
 #endif // !B70_XE_LPG && !B70_SHARED_HOST_ONLY
 
 // ev: an event to assign, or a function that gets the event of every launch, for the caller's profile. False: nothing was submitted.
+// use_v3 is for the tests, and matters to variant 0 of Shape B only.
 [[nodiscard]] inline bool try_launch_kq(sycl::queue& q, int type, const ExactTeamArgs& a, int variant = 0,
-                                        const EventOut& ev = {}) {
+                                        const EventOut& ev = {}, bool use_v3 = team_v3()) {
     if (!q.is_in_order() || !kq_team_ok(type, a)) return false;
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
     const int width = team_width(a);
@@ -596,7 +776,7 @@ inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut&
         if (width <= 512) return launch_kq_shape<2, 1, 4, 1, 128>(q, type, a, ev);
         if (all_n32(a)) {
             if (!team_v2()) return launch_shape_b<64>(q, type, a, ev);
-            return type == GGML_Q5_K ? launch_bands<GGML_Q5_K, 64>(q, a, ev) : launch_bands<GGML_Q6_K, 64>(q, a, ev);
+            return type == GGML_Q5_K ? launch_bands<GGML_Q5_K, 64>(q, a, ev, use_v3) : launch_bands<GGML_Q6_K, 64>(q, a, ev, use_v3);
         }
         return launch_kq_shape<2, 1, 16, 1, 128>(q, type, a, ev);
     }
@@ -620,20 +800,24 @@ inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut&
     return false;
 #endif
 #else
-    (void)variant, (void)ev;
+    (void)variant, (void)ev, (void)use_v3;
     return false;
 #endif
 }
 
 [[nodiscard]] inline bool try_launch_q8p(sycl::queue& q, const ExactTeamArgs& a, int variant = 0,
-                                        const EventOut& ev = {}) {
+                                        const EventOut& ev = {}, bool use_v3 = team_v3()) {
     if (!q.is_in_order() || !q8p_team_ok(a)) return false;
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
     const int width = team_width(a);
     if (variant == 0) {
         if (width <= 512) return launch_q8_shape<2, 1, 4, 1, 128>(q, a, ev);
-        if (all_n32(a))
+        if (all_n32(a)) {
+            constexpr Consumer FOUR = Consumer::four_way;
+            if (use_v3)
+                return a.M <= 256 ? launch_q8_shape<2, 2, 16, 1, 128, FOUR>(q, a, ev) : launch_q8_shape<2, 2, 16, 1, 64, FOUR>(q, a, ev);
             return a.M <= 256 ? launch_q8_shape<2, 2, 16, 1, 128>(q, a, ev) : launch_q8_shape<2, 2, 16, 1, 64>(q, a, ev);
+        }
         return launch_q8_shape<2, 1, 16, 1, 128>(q, a, ev);
     }
 #ifdef MUSE_2L_SWEEP
@@ -650,7 +834,7 @@ inline bool launch_bands(sycl::queue& q, const ExactTeamArgs& a, const EventOut&
     return false;
 #endif
 #else
-    (void)variant, (void)ev;
+    (void)variant, (void)ev, (void)use_v3;
     return false;
 #endif
 }

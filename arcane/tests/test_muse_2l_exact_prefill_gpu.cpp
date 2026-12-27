@@ -7,13 +7,15 @@
 //   (-DMUSE_2L_GEN_REF=1)  build golden /tmp/muse_2l_ref/ref_*.bin, packed weights w_*.bin and baseline bench.txt
 //   (default)              run 0-ULP verification, refusal/alignment/edge checks and cold-DRAM bench (128 MiB L2 flush). Every matrix y0 .. y3
 //                          is compared, and M = 257, 511, 513 around the bands of 256 rows on the goldens of M = 512 (odd_bands)
+//                          Then Wave-2AD V3 against V2 (v3_parity). B70_MUSE_EXACT_TEAM_V3=0 and B70_MUSE_EXACT_TEAM_V2=0 are read once per
+//                          process: run the test again with each of them for the rollbacks
 //   -DMUSE_2L_SWEEP=1      also loop variant = 1..24 (skipping any variant where try_launch_* returns false)
 //
 // CLI: --no-bench   --rounds N (default 5)   --no-ref-check (bench only)
 
 #include <sycl/sycl.hpp>
 #include "gguf.hpp"
-#include "muse_glimmer_exact_team.hpp"
+#include "../src/models/muse_glimmer_exact_team.hpp"
 
 #ifdef MUSE_2L_GEN_REF
 #include "../src/models/muse_glimmer_kq_int8.hpp"
@@ -213,6 +215,23 @@ size_t packed_bytes(int type, int N, int K) {
         std::memcpy(scales + b * 2, raw + b * 34, 2);
         std::memcpy(codes + b * 32, raw + b * 34 + 2, 32);
     }
+    return out;
+}
+
+// Raw Q5_K / Q6_K blocks as the tiles of kq::repack: 16 rows x 256 K, dword w of the block of row r at tile dword 16 w + r, and the last
+// halfword of Q6_K behind them.
+[[maybe_unused]] std::vector<uint8_t> tiles_kq(const uint8_t* raw, int type, int N, int K) {
+    const size_t bb = ggml_block_bytes(type), nb = size_t(K / 256), dw = bb / 4;
+    std::vector<uint8_t> out(packed_bytes(type, N, K));
+    uint8_t* const p = out.data();
+    parallel_for_host(size_t(N / 16) * nb, [=](size_t tile) {
+        uint8_t* const t = p + tile * 16 * bb;
+        for (size_t r = 0; r < 16; ++r) {
+            const uint8_t* const blk = raw + ((tile / nb * 16 + r) * nb + tile % nb) * bb;
+            for (size_t w = 0; w < dw; ++w) std::memcpy(t + (w * 16 + r) * 4, blk + w * 4, 4);
+            if (bb % 4) std::memcpy(t + dw * 64 + r * 2, blk + dw * 4, 2);
+        }
+    });
     return out;
 }
 
@@ -849,6 +868,7 @@ void run_cases(sycl::queue& q, WeightBank& bank, const std::vector<CaseSpec>& ca
     }
 }
 
+#if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)   // the launchers of Shape B are not in the other builds
 // Wave-2S: M = 257, 511, 513, around the bands of 256 rows. Rows 0 .. 511 have the x of the M = 512 golden of the same case, so that
 // golden is theirs too, for every matrix y0 .. y3. All rows, row 512 included, also have to match the one launch of Shape B bit for bit,
 // with no tolerance for other NaN bits. And the profile has to see one event per launch.
@@ -935,6 +955,128 @@ void odd_bands(sycl::queue& q, WeightBank& bank, const std::vector<CaseSpec>& ca
     std::fflush(stdout);
 }
 
+// Wave-2AD: V3 (use_v3 = true) against V2 (false), and against the default of the environment, strictly: memcmp of all M rows, for NaN too.
+// The weights are packed here, so this part needs no golden files. x has a row of -0.0 and one of +0.0, the edges of make_x (edge 3: NaN
+// and Inf), and NaN in the planes and sums of the rows M .. Mpad, none of which may reach an output or the guard behind it.
+using V3K5 = et::ExactTeamKernel<GGML_Q5_K, 2, 2, 16, 1, 64, false, et::Consumer::two_way>;
+using V3K6 = et::ExactTeamKernel<GGML_Q6_K, 4, 2, 8, 1, 64, false, et::Consumer::two_way>;
+using V3K8 = et::ExactTeamKernel<GGML_Q8_0_P, 2, 2, 16, 1, 128, false, et::Consumer::four_way>;
+static_assert(V3K5::ROWS == 256 && V3K6::ROWS == 256 && V3K8::ROWS == 256 && V3K5::SLM == 13824 && V3K6::SLM == 13824 && V3K8::SLM == 26112);
+// The route of Q6_K: 32-row tiles on wo (K = 4096), not on down (K = 19968), a band of 128 rows or fewer, or an Mpad of 16-row tiles.
+static_assert(et::q6_v3_mt4(4096, 256, 256) && et::q6_v3_mt4(4096, 160, 129) && !et::q6_v3_mt4(4352, 256, 256) &&
+              !et::q6_v3_mt4(19968, 256, 256) && !et::q6_v3_mt4(4096, 128, 128) && !et::q6_v3_mt4(4096, 144, 144));
+
+[[maybe_unused]] void v3_parity(sycl::queue& q) {   // not run by GEN_REF
+    const char* const v3 = std::getenv("B70_MUSE_EXACT_TEAM_V3");
+    const char* const v2 = std::getenv("B70_MUSE_EXACT_TEAM_V2");
+    check(et::team_v3() == !(v3 && std::strcmp(v3, "0") == 0), "team_v3() is B70_MUSE_EXACT_TEAM_V3");
+    check(et::team_v2() == !(v2 && std::strcmp(v2, "0") == 0), "team_v2() is B70_MUSE_EXACT_TEAM_V2");
+
+    struct Cell { int type, K; };
+    const Cell cells[] = {{GGML_Q5_K, 1280}, {GGML_Q6_K, 1280}, {GGML_Q6_K, 4096}, {GGML_Q6_K, 4352}, {GGML_Q8_0_P, 1280}};
+    // Mpad: to 32 rows, and to 16 where that is no multiple of 32. Q6_K has a band above 128 rows on such an Mpad only at 144 and 272,
+    // which is where MT = 4 has to give way to MT = 2; 16 and 48 are short bands and take MT = 2 anyway. {385, 400} and {385, 416} cover
+    // a final band of 129 rows at nonzero offset 256 (MT = 2 cached vs MT = 4).
+    const std::pair<int, int> rows[] = {{16, 32}, {33, 64}, {128, 128}, {129, 160}, {255, 256}, {256, 256}, {257, 288}, {511, 512}, {512, 512},
+                                        {16, 16}, {48, 48}, {129, 144}, {144, 144}, {272, 272}, {385, 400}, {385, 416}};
+    const std::vector<int> ns = {1024, 544};   // two matrices, wide enough for Shape B
+    int launches = 0;
+    size_t nans = 0;
+    for (const Cell& cell : cells) {
+        const int type = cell.type, K = cell.K;
+        for (int edge = 0; edge <= 3; ++edge) {
+            const uint32_t seed = 0x2ad000u + uint32_t(type) * 977u + uint32_t(K + edge);
+            std::vector<std::unique_ptr<Buffer<uint8_t>>> w;
+            std::vector<const uint8_t*> wp;
+            for (size_t i = 0; i < ns.size(); ++i) {
+                const auto raw = make_raw_blocks(type, ns[i], K, seed + uint32_t(i) * 101u, edge);
+                w.emplace_back(std::make_unique<Buffer<uint8_t>>(q, packed_bytes(type, ns[i], K)));
+                w.back()->put_vec(type == GGML_Q8_0_P ? planar_q8p(raw.data(), ns[i], K) : tiles_kq(raw.data(), type, ns[i], K));
+                wp.push_back(w.back()->p);
+            }
+            for (const auto& [M, Mpad] : rows) {
+                CaseSpec c{};
+                c.type = type, c.ns = ns, c.K = K, c.M = M, c.Mpad = Mpad, c.edge = edge;
+                const std::string tag = "V3 type=" + std::to_string(type) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
+                                        " Mpad=" + std::to_string(Mpad) + " edge=" + std::to_string(edge);
+                auto hx = make_x(M, K, seed ^ 0xabcdefu, edge);
+                std::fill_n(hx.begin() + 3 * size_t(K), K, -0.0f);
+                std::fill_n(hx.begin() + 5 * size_t(K), K, 0.0f);
+                Buffer<float> dX(q, hx.size()), dSX(q, size_t(K / 32) * Mpad);
+                dX.put_vec(hx);
+                Buffer<bf> dP(q, size_t(2) * Mpad * K);
+                split_x_2(q, dX.p, dP.p, dSX.p, M, Mpad, K);
+                q.wait_and_throw();
+                if (Mpad > M) {
+                    for (int part = 0; part < 2; ++part)
+                        q.memset(dP.p + (size_t(part) * Mpad + M) * K, 0xff, size_t(Mpad - M) * K * sizeof(bf));
+                    for (int b = 0; b < K / 32; ++b) q.memset(dSX.p + size_t(b) * Mpad + M, 0xff, size_t(Mpad - M) * sizeof(float));
+                    q.wait_and_throw();
+                }
+
+                enum Mode { kV2, kV3, kDefault };
+                const auto run = [&](Mode mode) {
+                    std::vector<std::unique_ptr<Buffer<float>>> ybuf;
+                    std::vector<float*> yp;
+                    for (int n : ns) {
+                        ybuf.emplace_back(std::make_unique<Buffer<float>>(q, size_t(M) * n + 256));
+                        ybuf.back()->fill_bytes(0x7e);
+                        yp.push_back(ybuf.back()->p);
+                    }
+                    et::ExactTeamArgs a;
+                    fill_args(c, wp, yp, dP.p, type == GGML_Q5_K ? dSX.p : nullptr, a);
+                    seen_events().clear();
+                    bool ok;
+                    if (mode == kDefault) ok = type == GGML_Q8_0_P ? et::try_launch_q8p(q, a, 0, see_event) : et::try_launch_kq(q, type, a, 0, see_event);
+                    else ok = type == GGML_Q8_0_P ? et::try_launch_q8p(q, a, 0, see_event, mode == kV3)
+                                                  : et::try_launch_kq(q, type, a, 0, see_event, mode == kV3);
+                    q.wait_and_throw();
+                    // B70_MUSE_EXACT_TEAM_V2=0 comes first: one launch of Wave-2L for Q5_K and Q6_K, whatever use_v3 is.
+                    const size_t want = type != GGML_Q8_0_P && et::team_v2() ? size_t(M + 255) / 256 : 1;
+                    check(ok && seen_events().size() == want, tag + " mode " + std::to_string(int(mode)) + ": launched, " +
+                          std::to_string(seen_events().size()) + " events of " + std::to_string(want));
+                    ++launches;
+                    std::vector<std::vector<float>> out;
+                    for (size_t i = 0; i < ns.size(); ++i) {
+                        auto v = ybuf[i]->get(size_t(M) * ns[i] + 256);
+                        size_t g_dirty = 0;
+                        for (size_t e = size_t(M) * ns[i]; e < v.size(); ++e) g_dirty += sycl::bit_cast<uint32_t>(v[e]) != 0x7e7e7e7eu;
+                        check(!g_dirty, tag + " mode " + std::to_string(int(mode)) + " y" + std::to_string(i) + ": " +
+                              std::to_string(g_dirty) + " guard floats overwritten");
+                        out.push_back(std::move(v));
+                    }
+                    return out;
+                };
+                const auto want = run(kV2);
+                for (const Mode mode : {kV3, kDefault}) {
+                    const auto got = run(mode);
+                    for (size_t i = 0; i < ns.size(); ++i) {
+                        const std::string ytag = tag + (mode == kV3 ? " y" : " default y") + std::to_string(i);
+                        const size_t cnt = size_t(M) * ns[i];
+                        size_t dirty = 0, unwritten = 0, differ = 0, only_nan = 0, leaked = 0;
+                        for (size_t e = 0; e < cnt; ++e) {
+                            const uint32_t g = sycl::bit_cast<uint32_t>(got[i][e]), r = sycl::bit_cast<uint32_t>(want[i][e]);
+                            const bool gn = (g & 0x7fffffffu) > 0x7f800000u, rn = (r & 0x7fffffffu) > 0x7f800000u;
+                            unwritten += g == 0x7e7e7e7eu || r == 0x7e7e7e7eu;
+                            leaked += edge != 3 && (gn || rn);
+                            differ += g != r, only_nan += g != r && gn && rn, nans += gn;
+                        }
+                        for (size_t e = cnt; e < got[i].size(); ++e) dirty += sycl::bit_cast<uint32_t>(got[i][e]) != 0x7e7e7e7eu;
+                        check(std::memcmp(got[i].data(), want[i].data(), cnt * sizeof(float)) == 0,
+                              ytag + ": " + std::to_string(differ) + " values differ from V2, " + std::to_string(only_nan) + " of them NaN in both");
+                        check(!dirty && !unwritten && !leaked, ytag + ": " + std::to_string(dirty) + " guard, " + std::to_string(unwritten) +
+                              " unwritten, " + std::to_string(leaked) + " NaN from the padding");
+                    }
+                }
+            }
+        }
+    }
+    std::printf("V3 PARITY: %d run calls, %zu NaN checks, default is %s\n", launches, nans,
+                !et::team_v2() ? "Wave-2L for Q5_K/Q6_K (B70_MUSE_EXACT_TEAM_V2=0)" : et::team_v3() ? "V3" : "V2 (B70_MUSE_EXACT_TEAM_V3=0)");
+    std::fflush(stdout);
+}
+#endif
+
 double time_flush_launch(sycl::queue& q, void* flush_buf, int& ftag, const std::function<void()>& f) {
     flush_l2(q, flush_buf, ftag);
     q.wait_and_throw();
@@ -985,7 +1127,12 @@ int main(int argc, char** argv) {
 #else
     if (!only_bench) {
         run_cases(q, bank, cases, 0, 0, false, accepted, refused);
+#if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
         odd_bands(q, bank, cases);
+        v3_parity(q);
+#else
+        std::printf("SKIPPED odd_bands, v3_parity: no exact teams in this build\n");
+#endif
     }
 #ifdef MUSE_2L_SWEEP
     {
