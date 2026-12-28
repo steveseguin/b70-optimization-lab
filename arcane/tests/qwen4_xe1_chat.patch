@@ -1,0 +1,122 @@
+--- a/qservice.cpp
++++ b/qservice.cpp
+@@ -13,5 +13,5 @@
+ // to the model TUs, even when the build driver enables SYCL for all sources.
+ #define B70_GGUF_METADATA_ONLY
+-#include "../src/engine.hpp"
++#include "test_engine.hpp"
+ #undef B70_GGUF_METADATA_ONLY
+ #include "../include/runtime/deepseek41_speed_cone.hpp"
+@@ -27,5 +27,5 @@
+ #include "xe2_host_cache.hpp"
+ #include "b70_cli_args.hpp"
+-#include "tokenizer_pipe.hpp"
++#include "test_pipe.hpp"
+ #include "platform.hpp"
+ #include "dense_prefix_ckpt.hpp"
+@@ -416,9 +416,9 @@
+     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
+                 " prefix_ckpt=%d wide_cone=%d%s\n",
+-                eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
++                0, serve_host_cache_active(eng) ? 1 : 0,
+                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
+                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
+                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
+-                json.supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
++                0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
+     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
+     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
+@@ -431,5 +431,5 @@
+                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(), int(wide_mtp_session));
+     if (wide_df2) std::printf(" wide_df2_prefill_window=%d", b70::qdf2::WIN);
+-    const char* native_chat = tok ? tok->native_text_chat_family() : nullptr;
++    const char* native_chat = tok && tok->arch == "qwen4exp" ? "qwen4exp" : (tok ? tok->native_text_chat_family() : nullptr);
+     if (native_chat) std::printf(" native_text_chat=%s", native_chat);
+     if (ep_p2p) std::printf(" ep_p2p=%s", ep_p2p);
+@@ -450,4 +450,9 @@
+             std::fflush(stdout);
+         };
++        if (cmd != "Q" && cmd != "R" && cmd != "F" && cmd != "G2" && cmd != "V" &&
++            cmd != "E" && cmd != "E0" && cmd != "TC") {
++            reply("@@ERR Qwen4 Xe1 preview supports greedy text only");
++            continue;
++        }
+         auto failed = [&](const std::exception& e) {
+             needs_reset = true;
+@@ -1327,3 +1332,27 @@
+ int main(int argc, char** argv) {
++#if !defined(_WIN32) || !defined(B70_XE_LPG) || !defined(B70_QWEN4_XE1_PROBE)
++#error This private worker is only for Windows Xe-LPG Qwen4 tests
++#endif
++    // Only the Desktop text worker command is admitted. The replay also
++    // verifies both GGUF hashes. Size checks here catch other model picks.
++    const auto arg = [&](int i) { return std::string_view(argv[i]); };
++    if (argc != 12 || arg(1) != "--model" || arg(3) != "--card" || arg(4) != "0" ||
++        arg(5) != "--ctx" || arg(7) != "--kv" || arg(8) != "f16" ||
++        arg(9) != "--temp" || arg(10) != "0" || arg(11) != "--serve") {
++        std::fprintf(stderr, "Qwen4 Xe1 test worker only: --model <first shard> --card 0 --ctx 512 --kv f16 --temp 0 --serve\n");
++        return 2;
++    }
++    const std::filesystem::path first(argv[2]);
++    const auto second = first.parent_path() / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf";
++    std::error_code ec;
++    if (first.filename() != "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" ||
++        std::filesystem::file_size(first, ec) != 24719106144ULL ||
++        std::filesystem::file_size(second, ec) != 11520258240ULL) {
++        std::fprintf(stderr, "Select the first shard of Qwen4-35B-A3B-UD-Q4_K_XL for this Xe1 preview.\n");
++        return 2;
++    }
++    // XE1_PROBE_SWITCHES
++    _putenv_s("B70_XE_LPG_QWEN4_PIPELINE","1");
++    _putenv_s("B70_XE_LPG_QWEN4_CHUNK_MIB","32");
+     if (!b70::set_binary_stdio()) {
+         std::fprintf(stderr, "Cannot set binary mode on stdin/stdout\n");
+--- a/test_engine.hpp
++++ b/test_engine.hpp
+@@ -144,10 +144,6 @@
+     // Issue #385 (dense Gemma 4) and #417 (dense LFM2 / LFM2-VL) join the Dense SIMD families.
+     static void check_xe_lpg_target(const std::string& arch, size_t card_count) {
+-        if (card_count != 1 || (arch != "llama" && arch != "qwen2" && arch != "qwen3" && arch != "phi3" &&
+-                                arch != "minicpm5" && arch != "gemma4" && arch != "lfm2" && arch != "muse-glimmer"))
+-            throw std::invalid_argument(
+-                "Xe-LPG requires one GPU and a dense Llama, Qwen2/3, Phi3, MiniCPM5, dense Gemma4, Muse Glimmer, or "
+-                "LFM2 GGUF (got " + (arch.empty() ? std::string("unknown") : arch) + " on " +
+-                std::to_string(card_count) + (card_count == 1 ? " GPU)" : " GPUs)"));
++        if (arch != "qwen4exp" || card_count != 1)
++            throw std::invalid_argument("Qwen4 Xe1 test worker requires one card and qwen4exp");
+     }
+ #endif
+@@ -223,18 +219,10 @@
+ #endif
+         check_xe_lpg_target(cfg.arch, cards.size());
+-        if (cfg.expert_count > 0)
+-            throw std::invalid_argument("Xe-LPG supports only dense GGUFs without MoE experts (got " + cfg.arch +
+-                                        " with " + std::to_string(cfg.expert_count) + " experts)");
+-        if ((cfg.arch == "gemma4" || cfg.arch == "lfm2" || cfg.arch == "muse-glimmer") && wide_slots != 1)
+-            throw std::invalid_argument("Xe-LPG " + cfg.arch + " requires --slots 1");
+-        max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+-        if (cfg.arch == "gemma4") graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+-#ifdef _WIN32
+-        else if (cfg.arch == "muse-glimmer")
+-            graph = make_muse_glimmer_graph(gguf, cards, max_ctx, q8_kv, wide_slots, dflash_dir, spec_k);
+-#else
+-        else if (cfg.arch == "muse-glimmer") graph = make_muse_glimmer_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
+-#endif
+-        else build_dense_graph(gguf, want_prefix_ckpt, quality);
++        if (!serve_mode || wide_slots != 1 || q8_kv || quality != QualityMode::Lossless ||
++            mtp_adaptive.enabled || !dflash_dir.empty() || spec_k > 0 || want_prefix_ckpt ||
++            cfg.vocab_size != 248320 || cfg.expert_count != 256)
++            throw std::invalid_argument("Qwen4 Xe1 preview requires single-slot lossless F16 and no draft");
++        max_ctx = std::min(ctx_limit, 512);
++        graph = make_qwen4_graph_gguf(gguf, cards, max_ctx, false, 0, 1, {}, "", 0);
+ #else
+         auto apply_mtp = [&](auto& reader) {
+--- a/test_pipe.hpp
++++ b/test_pipe.hpp
+@@ -90,5 +90,5 @@
+         }
+     } else if (cmd == "TC") {
+-        const char* native_chat = tok ? tok->native_text_chat_family() : nullptr;
++        const char* native_chat = tok && tok->arch == "qwen4exp" ? "qwen4exp" : (tok ? tok->native_text_chat_family() : nullptr);
+         const bool muse_effort = tok && tok->is_muse_arch() && fields.size() >= 2 &&
+             (fields[1] == "low" || fields[1] == "medium" || fields[1] == "high" || fields[1] == "xhigh");
