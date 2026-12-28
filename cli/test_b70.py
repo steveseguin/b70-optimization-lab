@@ -3255,6 +3255,15 @@ _DSV41_STUB_SERVER = _DSV41_LEGACY_STUB_SERVER + (
 )
 
 
+def _dsv41_doctor(cards: list[int]) -> hardware.DoctorReport:
+    """All free cards in this fixture are B70s, so both discovery lists must agree."""
+    return hardware.DoctorReport(
+        os_name="Linux", glibc_version="2.35", glibc_ok=True,
+        b70_count=len(cards), free_b70_cards=list(cards),
+        supported_arc_count=len(cards), free_supported_arc_cards=list(cards),
+    )
+
+
 def _make_dsv41_tree(base: Path, *, dspark: bool = True) -> dict[str, Path]:
     """The Unsloth layout: <repo>/UD-IQ2_XXS/ six shards (6 = Engram table), DSpark + mmproj in <repo>, plus decoys."""
     repo = base / "DeepSeek-V4.1-Flash-1017-GGUF"
@@ -3723,7 +3732,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
     def test_deepseek41_daemon_validates_and_preserves_overrides(self):
         ctrl = daemon.DaemonController(host="127.0.0.1", port=8001)
         with (mock.patch.object(daemon, "resolve_model", return_value=self.entry),
-              mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=self.SIX)) as doctor,
+              mock.patch.object(daemon, "run_doctor", return_value=_dsv41_doctor(self.SIX)) as doctor,
               mock.patch.object(daemon, "build_launch_plan", side_effect=RuntimeError("captured")) as plan):
             for bad in ({"xeh": ""}, {"xeh": "  "}, {"xeh": False}, {"xeh": 1}, {"xeh": "a\0b"},
                         {"prefill_borrow": "false"}, {"prefill_borrow": 0}):
@@ -3734,6 +3743,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                            {"xeh": "auto", "prefill_borrow": True}):
                 with self.subTest(fields=fields), self.assertRaisesRegex(RuntimeError, "captured"):
                     ctrl.load_model({"model": self.entry.id, **fields})
+                self.assertEqual(plan.call_args.kwargs["free_cards"], self.SIX)
                 opts = plan.call_args.args[1]
                 self.assertEqual(opts.xeh, fields.get("xeh"))
                 self.assertIs(opts.prefill_borrow, fields.get("prefill_borrow"))
@@ -3980,7 +3990,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertIn("DSpark k=5", handle_ds.confirmed_fidelity_badge)
 
         # Daemon load_model path (b70 serve / switch) forwards lookup and reports confirmed badge.
-        fake_doc = mock.MagicMock(free_b70_cards=list(self.SIX))
+        fake_doc = _dsv41_doctor(self.SIX)
         with mock.patch.object(catalog, "get_model_search_dirs", return_value=[self.tree["repo"]]), \
              mock.patch.object(planner, "find_installed_universal_engine", return_value=self.eng), \
              mock.patch.object(b70_daemon, "pick_free_port", return_value=18125), \
@@ -5033,7 +5043,7 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
 
         # DaemonController.load_model forwards standalone spaced "ple" and preserves workers on bad "ple".
         from b70_cli import daemon as b70_daemon
-        fake_doc = mock.MagicMock(free_b70_cards=list(self.SIX))
+        fake_doc = _dsv41_doctor(self.SIX)
         with mock.patch.object(catalog, "get_model_search_dirs", return_value=[self.root / "space_462"]), \
              mock.patch.object(b70_daemon, "pick_free_port", return_value=18123), \
              mock.patch.object(b70_daemon, "run_doctor", return_value=fake_doc), \
