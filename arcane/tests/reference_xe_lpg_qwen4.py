@@ -32,7 +32,9 @@ int main(int argc, char ** argv) {
     auto v=llama_vocab_n_tokens(llama_model_get_vocab(model));
     for(int a=3;a<argc;++a) {
         auto p=llama_context_default_params();
-#ifdef CHECK_CONTEXT
+#ifdef CHECK_SPARSE
+        p.n_ctx=32768;
+#elif defined(CHECK_CONTEXT)
         p.n_ctx=2048;
 #else
         p.n_ctx=512;
@@ -56,7 +58,8 @@ int main(int argc, char ** argv) {
             if(llama_decode(ctx,b))return 5;
 #ifdef CHECK_CONTEXT
             const auto n=j+1;
-            if(n%128==0 || n==511 || n==513 || n==1023 || n==1025 || n==1537 || n==1793 || n==2042) {
+            if(n%128==0 || n==511 || n==513 || n==1023 || n==1025 || n==1537 || n==1793 || n==2042 ||
+                n==2051 || n==2052 || n==2053 || n==2056 || n==2111) {
                 auto scores=llama_get_logits_ith(ctx,-1);
                 if(!scores || !std::all_of(scores, scores+v, [](float x){ return std::isfinite(x); }))return 7;
                 std::cout<<"CHECK "<<n<<" "<<(std::max_element(scores,scores+v)-scores)<<std::endl;
@@ -126,6 +129,8 @@ def main():
                       help="Check the same token IDs with IntelLLVM in a oneAPI developer shell")
     mode.add_argument("--context", action="store_true",
                       help="Check serial FP32 predictions through a 2044-token prompt at 2048 context")
+    mode.add_argument("--sparse", action="store_true",
+                      help="Check the transition into sparse attention at 32768 context")
     args = parser.parse_args()
     ref = json.loads((HERE / "xe_lpg_qwen4_reference.json").read_text())
     with args.archive.open("rb") as f:
@@ -151,9 +156,11 @@ def main():
             f"add_subdirectory({upstream.name} ref EXCLUDE_FROM_ALL)\n"
             "add_executable(oracle oracle.cpp)\ntarget_link_libraries(oracle PRIVATE llama)\n"
             + ("" if args.stock or args.batch_diagnostic else "target_compile_definitions(oracle PRIVATE SERIAL_PROMPT)\n"))
-        if args.context:
+        if args.context or args.sparse:
             with (root / "CMakeLists.txt").open("a", encoding="utf-8") as out:
                 out.write("target_compile_definitions(oracle PRIVATE CHECK_CONTEXT)\n")
+                if args.sparse:
+                    out.write("target_compile_definitions(oracle PRIVATE CHECK_SPARSE)\n")
         extra = [] if args.stock else ["-DGGML_CPU_REPACK=OFF", "-DGGML_LLAMAFILE=OFF"]
         # The original fixture was generated with VS 2022 MSVC 19.44.
         # A oneAPI shell can put icx first in Ninja's compiler search.
@@ -165,8 +172,9 @@ def main():
         subprocess.run(["cmake", "--build", "cpu", "--target", "oracle", "--parallel", "4"], cwd=root, check=True)
         chats = [] if args.stock or args.batch_diagnostic else ref["chats"]
         rows = ref["cases"] + chats
-        if args.context:
-            rows = [json.loads((HERE / "xe_lpg_qwen4_context.json").read_text(encoding="utf-8"))]
+        if args.context or args.sparse:
+            fixture = "xe_lpg_qwen4_sparse.json" if args.sparse else "xe_lpg_qwen4_context.json"
+            rows = [json.loads((HERE / fixture).read_text(encoding="utf-8"))]
             ref["limit"] = len(rows[0]["output"])
         prompts = [",".join(map(str, row["input"])) for row in rows]
         result = subprocess.check_output(
@@ -175,7 +183,7 @@ def main():
         ids = [list(map(int, s.split()[1:])) for s in result.splitlines() if s.startswith("TOKENS ")]
         if len(ids) != len(rows) or any(len(seq) != ref["limit"] for seq in ids):
             raise SystemExit("Incomplete CPU output")
-        if args.context:
+        if args.context or args.sparse:
             observed = [[int(n), int(t)] for n, t in re.findall(r"^CHECK (\d+) (\d+)$", result, re.M)]
             if observed != rows[0]["checkpoints"] or ids[0] != rows[0]["output"]:
                 raise SystemExit("Serial CPU context predictions differ from the reference")

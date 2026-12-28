@@ -79,7 +79,7 @@ def build_worker(build, output, work):
                     "kernel32.lib", "user32.lib", "advapi32.lib", "shell32.lib", "ole32.lib",
                     "/Fe:arcane.exe"], cwd=work, check=True)
     subprocess.run([sys.executable, "-B", HERE / "check_xe_lpg_images.py", "arcane.exe",
-                    "--qwen4-probe", "--json", "images.json"], cwd=work, check=True)
+                    "--qwen4-chat", "--json", "images.json"], cwd=work, check=True)
     output.mkdir(parents=True)
     for path in [work / "arcane.exe", work / "images.json", *build.glob("*.dll")]:
         shutil.copyfile(path, output / path.name)

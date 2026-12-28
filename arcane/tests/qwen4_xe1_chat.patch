@@ -43,7 +43,7 @@
 +        }
          auto failed = [&](const std::exception& e) {
              needs_reset = true;
-@@ -1327,3 +1332,27 @@
+@@ -1327,3 +1332,30 @@
  int main(int argc, char** argv) {
 +#if !defined(_WIN32) || !defined(B70_XE_LPG) || !defined(B70_QWEN4_XE1_PROBE)
 +#error This private worker is only for Windows Xe-LPG Qwen4 tests
@@ -54,7 +54,7 @@
 +    if (argc != 12 || arg(1) != "--model" || arg(3) != "--card" || arg(4) != "0" ||
 +        arg(5) != "--ctx" || arg(7) != "--kv" || arg(8) != "f16" ||
 +        arg(9) != "--temp" || arg(10) != "0" || arg(11) != "--serve") {
-+        std::fprintf(stderr, "Qwen4 Xe1 test worker only: --model <first shard> --card 0 --ctx 2048 --kv f16 --temp 0 --serve\n");
++        std::fprintf(stderr, "Qwen4 Xe1 test worker only: --model <first shard> --card 0 --ctx 32768 --kv f16 --temp 0 --serve\n");
 +        return 2;
 +    }
 +    const std::filesystem::path first(argv[2]);
@@ -67,6 +67,9 @@
 +        return 2;
 +    }
 +    // XE1_PROBE_SWITCHES
++    for (const char* k : {"B70_XMX_SPARSE_ATTN", "B70_QSA_SPARSE_FAST", "B70_QSA_SCORE_FAST",
++                          "B70_QSA_TOPK_FAST", "B70_M7_LONG_QSA"})
++        _putenv_s(k, "0");
 +    _putenv_s("B70_XE_LPG_QWEN4_PIPELINE","1");
 +    _putenv_s("B70_XE_LPG_QWEN4_CHUNK_MIB","32");
      if (!b70::set_binary_stdio()) {
@@ -107,7 +110,7 @@
 +            mtp_adaptive.enabled || !dflash_dir.empty() || spec_k > 0 || want_prefix_ckpt ||
 +            cfg.vocab_size != 248320 || cfg.expert_count != 256)
 +            throw std::invalid_argument("Qwen4 Xe1 preview requires single-slot lossless F16 and no draft");
-+        max_ctx = std::min(ctx_limit, 2048);
++        max_ctx = std::min(ctx_limit, 32768);
 +        graph = make_qwen4_graph_gguf(gguf, cards, max_ctx, false, 0, 1, {}, "", 0);
  #else
          auto apply_mtp = [&](auto& reader) {
@@ -122,15 +125,31 @@
              (fields[1] == "low" || fields[1] == "medium" || fields[1] == "high" || fields[1] == "xhigh");
 --- a/qwen4_xe1_probe.hpp
 +++ b/qwen4_xe1_probe.hpp
-@@ -2254,6 +2254,9 @@
+@@ -2254,6 +2254,10 @@
          if (tp != 1 || use_q8_kv || req_mtp_draft != 0 || num_slots != 1 || !req_dflash_dir.empty() ||
              req_spec_k > 0 || req_mtp_adaptive.enabled || cfg.arch != "qwen4exp" || cfg.expert_count != 256 ||
 -            cfg.n_embd != 2048 || cfg.expert_used_count != 8 || cfg.expert_ff_len != 512 || ctx_limit > 512)
 -            throw std::invalid_argument("Xe1 probe: Qwen4-35B-A3B GGUF only, one slot, one GPU, FP16 KV, no draft, ctx <=512");
 +            cfg.n_embd != 2048 || cfg.expert_used_count != 8 || cfg.expert_ff_len != 512)
 +            throw std::invalid_argument("Xe1 chat requires Qwen4-35B-A3B, one slot, one GPU, FP16 KV and no draft");
-+        // The private Xe1 attention path is dense. Never cross into sparse index selection.
-+        if (ctx_limit <= 0 || ctx_limit > 2048 || ctx_limit > cfg.indexer_top_k || ctx_limit > cfg.max_ctx_train)
-+            throw std::invalid_argument("Xe1 chat requires a dense context of at most 2048 tokens");
++        if (ctx_limit <= 0 || ctx_limit > 32768 || ctx_limit > cfg.max_ctx_train ||
++            cfg.indexer_top_k != 2048 || cfg.indexer_kpool != 4 ||
++            cfg.indexer_head_dim != 128 || cfg.indexer_n_head != 4 || cfg.head_dim != 256)
++            throw std::invalid_argument("Xe1 chat requires the 4x128 Qwen4 indexer and context <= 32768");
          if (tp != 1) {
              throw std::invalid_argument("Qwen4Graph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
+@@ -8610,5 +8614,11 @@
+ #if defined(B70_QWEN4_XE1_PROBE)
+-                if (tree || do_sparse) throw std::logic_error("Xe1: expected dense FP16 attention");
+-                launch_gqa_attn_impl<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
+-                    rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0, rk.d_qfull, rk.qfull_scratch_floats);
++                if (tree) throw std::logic_error("Xe1: tree attention is disabled");
++                if (do_sparse) {
++                    launch_qsa_sparse_attn_256<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
++                                                      rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
++                                                      h_loc, kv_loc, attn_scale);
++                } else {
++                    launch_gqa_attn_impl<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
++                        rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0, rk.d_qfull, rk.qfull_scratch_floats);
++                }
+ #else

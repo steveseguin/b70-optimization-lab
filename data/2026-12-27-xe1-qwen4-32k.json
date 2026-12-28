@@ -1,0 +1,326 @@
+{
+  "models": "Codex",
+  "playbook": "no-change(existing operator isolation and exact-token checks apply)",
+  "lab_base": "d53eb78714",
+  "lab_rebuild": "2581131ed0",
+  "desktop_commit": "17a4090",
+  "launcher": "Arcane-Xe1-Qwen4-32K",
+  "hardware": "Core Ultra 7 265K, Xe-LPG, 8086:7d67, 32.0.101.9261",
+  "settings": {
+    "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
+    "ctx": 32768,
+    "slots": 1,
+    "mode": "lossless",
+    "kv": "f16",
+    "sampling": "greedy",
+    "spec": "none"
+  },
+  "hashes": {
+    "original_2k": "e289c53fb7f119e11e77a67516bc901ae3b2ba86959b4652cf607512cfea02b3",
+    "preview_32k": "96c75a53db22a21c55ad46d5a10bfcc481db22750495f93042e54d172b10688e",
+    "fresh_rebuild": "124c7208e9f4c89c1c1a64364ad3a0b03c5cd6d075048e9949f439fd1fd9523d",
+    "cpu_fixture": "72479155411edbd6b799d252a71b9fcc2554faa344f660fe82ee0246293d4eb3"
+  },
+  "selected_arl_s_images": {
+    "compiled": 54,
+    "identical_to_2k": 48,
+    "identical_after_rebuild": 54
+  },
+  "operators": [
+    "PASS QSA grouped count=69632 max_abs=6.42612576e-08 CPU",
+    "PASS QSA single count=69632 max_abs=1.0477379e-08 CPU",
+    "PASS QSA grouped count=69632 max_abs=1.99303031e-07 CPU",
+    "PASS QSA single count=69632 max_abs=2.60770321e-08 CPU"
+  ],
+  "allocation_bytes": {
+    "allocated": 25016797296,
+    "kv_f16": 671088640,
+    "qsa_state": 26216960,
+    "gdn_state": 65863680,
+    "scratch": 139054192
+  },
+  "cpu_reference": {
+    "serial_matches": 28,
+    "checkpoints": 29,
+    "strict_result": "fail",
+    "differences": [
+      {
+        "position": 2042,
+        "cpu": 18,
+        "xe1": 248044
+      }
+    ],
+    "original_dense_ids": [
+      220,
+      2972,
+      220,
+      248044,
+      248044,
+      21,
+      36,
+      1822,
+      13,
+      198,
+      248044,
+      220,
+      15,
+      23,
+      12244,
+      220,
+      248044,
+      248044,
+      303,
+      279,
+      10663,
+      248044,
+      13
+    ],
+    "preview_ids": [
+      220,
+      2972,
+      220,
+      248044,
+      248044,
+      21,
+      36,
+      1822,
+      13,
+      198,
+      248044,
+      220,
+      15,
+      23,
+      12244,
+      220,
+      248044,
+      248044,
+      303,
+      279,
+      10663,
+      248044,
+      13,
+      220,
+      16,
+      16,
+      248044,
+      248044,
+      440
+    ],
+    "paired_dense_matches": 23,
+    "later_cpu_matches": 6
+  },
+  "replay": {
+    "wall_s": 217.985,
+    "worker_s": 202.375,
+    "peak_rss": 26643329024,
+    "min_free": 26659749888,
+    "min_commit": 9356582912,
+    "short_ids": 95,
+    "repeated_ids": 5,
+    "restored": 101,
+    "matched_answer_ids": [
+      19,
+      22,
+      248046
+    ],
+    "prompt_tokens": 2188,
+    "prefill_ms": 79345.74,
+    "cached_ms": 13.62,
+    "oversize_rejected": 32769
+  },
+  "desktop": {
+    "wall_s": 103.781,
+    "worker_s": 103.266,
+    "peak_rss": 26208845824,
+    "min_free": 27122745344,
+    "min_commit": 9779720192,
+    "checks": 709,
+    "load_ms": 8660,
+    "turns": [
+      {
+        "label": "long prompt",
+        "first_ms": 88996,
+        "done_ms": 89456,
+        "prompt_tokens": 2440,
+        "reused": 0,
+        "generated": 4,
+        "answer": "**47**",
+        "expected": "47",
+        "correct": true
+      },
+      {
+        "label": "middle lookup",
+        "first_ms": 1154,
+        "done_ms": 1724,
+        "prompt_tokens": 2472,
+        "reused": 2444,
+        "generated": 5,
+        "answer": "**158**",
+        "expected": "158",
+        "correct": true
+      },
+      {
+        "label": "early lookup",
+        "first_ms": 911,
+        "done_ms": 1372,
+        "prompt_tokens": 2501,
+        "reused": 2477,
+        "generated": 4,
+        "answer": "**Avery**",
+        "expected": "Avery",
+        "correct": true
+      }
+    ]
+  },
+  "window": {
+    "wall_s": 1104.641,
+    "worker_s": 1090.875,
+    "peak_rss": 26593845248,
+    "min_free": 22491709440,
+    "min_commit": 4699762688,
+    "load_s": 12.953,
+    "tokens": 32760,
+    "checksum": "3c58ff4fa0cd6c1dccb17faf2dc8256336c5c7bc6f8a1b55ea1be29e93e9684a",
+    "cumulative_prefill_seconds": [
+      [
+        1024,
+        32.951
+      ],
+      [
+        2048,
+        75.059
+      ],
+      [
+        3072,
+        108.006
+      ],
+      [
+        4096,
+        141.018
+      ],
+      [
+        5120,
+        173.996
+      ],
+      [
+        6144,
+        207.1
+      ],
+      [
+        7168,
+        240.243
+      ],
+      [
+        8192,
+        273.444
+      ],
+      [
+        9216,
+        306.647
+      ],
+      [
+        10240,
+        339.813
+      ],
+      [
+        11264,
+        372.867
+      ],
+      [
+        12288,
+        405.947
+      ],
+      [
+        13312,
+        439.029
+      ],
+      [
+        14336,
+        472.209
+      ],
+      [
+        15360,
+        505.39
+      ],
+      [
+        16384,
+        538.588
+      ],
+      [
+        17408,
+        571.77
+      ],
+      [
+        18432,
+        605.049
+      ],
+      [
+        19456,
+        638.322
+      ],
+      [
+        20480,
+        671.622
+      ],
+      [
+        21504,
+        704.854
+      ],
+      [
+        22528,
+        738.183
+      ],
+      [
+        23552,
+        771.508
+      ],
+      [
+        24576,
+        804.982
+      ],
+      [
+        25600,
+        838.967
+      ],
+      [
+        26624,
+        873.027
+      ],
+      [
+        27648,
+        907.058
+      ],
+      [
+        28672,
+        941.136
+      ],
+      [
+        29696,
+        975.072
+      ],
+      [
+        30720,
+        1008.553
+      ],
+      [
+        31744,
+        1042.01
+      ],
+      [
+        32760,
+        1075.201
+      ]
+    ],
+    "prefill_tps": 30.47,
+    "reply_ids": [
+      19,
+      22,
+      248046
+    ],
+    "lookup_correct": true,
+    "final_position": 32768,
+    "overflow_rejected": true,
+    "reset": true,
+    "concurrent_cpu_work": "Windows builds on the same machine during part of the run"
+  }
+}

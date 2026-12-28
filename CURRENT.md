@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 28 (UTC) **[Windows Xe1 Qwen4-35B Desktop preview at 32,768 tokens](notes/windows-xe-lpg/2026-12-27-qwen4-32k.md).** On the 265K the private worker retrieved an early fact after 32,760 input tokens, filled the window and recovered from overflow. Fresh input took 17 min 55 s. Desktop reused a 2,440-token prompt and showed the next answers in 1.15 and 0.91 s. It matched all 95 short IDs and 28 of 29 serial CPU checkpoints. The archived 2K worker reproduced the one difference at 2,042. The standard worker and B70 paths are unchanged.
+  - models: Codex
+  - playbook: no-change(existing operator isolation and exact-token checks apply)
+
 - Dec 27 (UTC) **Wave-LFM1 — `LFM2.5-24B-A2B-Q8_0` (`lfm3_tu.o`) `Q8_0_P` MoE + `B70_PROF` + `ocloc 26.44` `256-GRF` Probe (`steve-b70s`, `1× Arc Pro B70` card 0, `TOTAL_NEW_GPU_FAULTS=0`) — Lossless `P2048 2.0713×` (`246.7→511.0 tok/s`), Decode `+5.5%` (`77.9→82.2 tok/s`), `B70_PROF=1` Exposed `HD=64` Attn (`66.6%` Prefill / `37.2%` Decode!), `256-GRF` OpenCL `GO`:**
   - models: opus=claude-opus-5-6(lfm1-impl,lfm1-fixes) kimi=k3.2-flash(lfm1-tests,lfm1-bench)+k3.1-pro(256grf-probe) astra=gpt-6.3-astra(high-audit,high-reaudit) carbon=pro(cross-lane-scout,lfm1-audit)
   - playbook: updated(playbook/hardware/intel-bmg-g31.md,playbook/PATTERNS.md)

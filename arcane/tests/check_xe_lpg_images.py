@@ -5,6 +5,7 @@ Run from arcane/tests with the oneAPI environment on PATH:
   python check_xe_lpg_images.py test_xe_lpg_qwen4_expert.exe --qwen4-expert
   python check_xe_lpg_images.py test_xe_lpg_qwen4_ops.exe --qwen4-ops
   python check_xe_lpg_images.py q4probe.exe --qwen4-probe
+  python check_xe_lpg_images.py arcane.exe --qwen4-chat
   python check_xe_lpg_images.py worker.exe --match 'UniformQ4K' --list
 
 Use --json audit.json to keep the executable and image hashes. Each required
@@ -61,6 +62,14 @@ QWEN4_PROBE = QWEN4_EXPERT + QWEN4_OPS + (
     "launch_conv1d_silu_l2norm_split_stridedILi128E",
 )
 
+# The private 32K worker enables the indexer, with BF16 Q/K projections
+# (type 30 above), and the non-tree FP16 sparse attention paths.
+QWEN4_SPARSE = (
+    "launch_qsa_score_128_implILb0E", "launch_qsa_topk_blocks_implILb0E",
+    "GqaSparseAttn256Gqa8Kernel", "launch_qsa_sparse_attn_256ILb0ELb0E",
+)
+QWEN4_CHAT = QWEN4_PROBE + QWEN4_SPARSE + ("launch_qsa_store_k_raw", "launch_qsa_pool_blocks_128E")
+
 MAGIC = b"\x03\x02\x23\x07"
 
 
@@ -107,8 +116,9 @@ def main():
     parser.add_argument("exe", type=Path)
     preset = parser.add_mutually_exclusive_group()
     preset.add_argument("--qwen4-expert", dest="preset", action="store_const", const=QWEN4_EXPERT)
-    preset.add_argument("--qwen4-ops", dest="preset", action="store_const", const=QWEN4_OPS)
+    preset.add_argument("--qwen4-ops", dest="preset", action="store_const", const=QWEN4_OPS + QWEN4_SPARSE)
     preset.add_argument("--qwen4-probe", dest="preset", action="store_const", const=QWEN4_PROBE)
+    preset.add_argument("--qwen4-chat", dest="preset", action="store_const", const=QWEN4_CHAT)
     parser.add_argument("--match", action="append", default=[], help="required regex on the entry name (repeatable)")
     parser.add_argument("--list", action="store_true", help="inspect names only, without offline compilation")
     parser.add_argument("--json", type=Path, help="write an audit record")

@@ -198,6 +198,71 @@ void attention(sycl::queue& q) {
         check("GQA serial", got, serial.read());
     }
 }
+// Mix dense rows, the first sparse row, incomplete pools, and the final
+// 8192nd pool. Exactly representable scores deliberately tie at the cutoff.
+void sparse_attention(sycl::queue& q) {
+    constexpr int ctx = 32768, pool = 4, keep = 512, d = 128, groups = 4;
+    constexpr int heads = 16, kv = 2, hd = 256, width = heads*hd, cache = kv*hd;
+    constexpr int rows = 17;
+    for (const char* name : {"B70_XMX_SPARSE_ATTN", "B70_QSA_SCORE_FAST", "B70_QSA_SPARSE_FAST"})
+        _putenv_s(name, "0");
+    std::vector<sycl::half> pooled(ctx/pool*d), k(ctx*cache), v(ctx*cache);
+    for (int i = 0; i < ctx/pool; ++i) pooled[i*d] = float((i*73)%257 - 128);
+    for (int i = 0; i < ctx; ++i) for (int h = 0; h < kv; ++h) {
+        const int base = i*cache+h*hd;
+        k[base] = float((i*31+h)%53-26)/8.f;
+        for (int j = 0; j < hd; ++j) v[base+j] = float((i*113+j*17+h*43)%509-254)/128.f;
+    }
+    Vec idx(rows*groups*d), query(rows*width);
+    for (int r = 0; r < rows; ++r) {
+        idx[r*groups*d] = float(r%3-1);
+        for (int h = 0; h < heads; ++h) query[r*width+h*hd] = float(h-8);
+    }
+    Buffer<sycl::half> dp(q,pooled), dk(q,k), dv(q,v);
+    Buffer<> di(q,idx), dq(q,query), out(q,rows*width);
+    for (int pos : {2046, ctx-rows}) {
+        const int stride = (pos+rows)/pool;
+        Buffer<> scores(q,rows*stride);
+        Buffer<int32_t> top(q,std::vector<int32_t>(rows*keep,-1));
+        launch_qsa_score_128(q,di.p,dp.p,scores.p,rows,pos,pool,keep,stride,groups);
+        launch_qsa_topk_blocks(q,scores.p,top.p,rows,pos,pool,keep,stride);
+        const auto selected = top.read();
+        Vec ref(rows*width);
+        for (int r = 0; r < rows; ++r) {
+            const int n = pos+r+1, blocks = n/pool;
+            auto score = [&](int b) { return std::max(0.f, float(pooled[b*d])*idx[r*groups*d]); };
+            std::vector<int> ids;
+            for (int b = 0; b < blocks; ++b) ids.push_back(b);
+            if (blocks > keep) {
+                std::stable_sort(ids.begin(),ids.end(),[&](int a,int b) { return score(a)>score(b); });
+                ids.resize(keep);
+                std::sort(ids.begin(),ids.end());
+                if (!std::equal(ids.begin(),ids.end(),selected.begin()+r*keep))
+                    throw std::runtime_error("QSA selected different blocks");
+            }
+            std::vector<int> tokens;
+            for (int b : ids) for (int j = 0; j < pool; ++j) tokens.push_back(b*pool+j);
+            for (int t = blocks*pool; t < n; ++t) tokens.push_back(t);
+            for (int h = 0; h < heads; ++h) {
+                const int off = r*width+h*hd;
+                double sum = 0, weighted[hd]{};
+                for (int t : tokens) {
+                    const int base = t*cache+(h/(heads/kv))*hd;
+                    const double weight = std::exp(double(query[off])*float(k[base])/16.);
+                    sum += weight;
+                    for (int j = 0; j < hd; ++j) weighted[j] += weight*float(v[base+j]);
+                }
+                for (int j = 0; j < hd; ++j) ref[off+j] = float(weighted[j]/sum);
+            }
+        }
+        for (int batch : {rows, 1}) {
+            for (int r = 0; r < rows; r += batch)
+                launch_qsa_sparse_attn_256<false>(q,dq.p+r*width,dk.p,dv.p,nullptr,nullptr,nullptr,nullptr,
+                    top.p+r*keep,out.p+r*width,batch,pos+r,pool,keep,heads,kv,1.f/16.f);
+            check(batch==1 ? "QSA single" : "QSA grouped",ref,out.read(),1.e-6f);
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -212,6 +277,7 @@ int main(int argc, char** argv) try {
     std::printf("device=%s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
     recurrent(q, gg);
     attention(q);
+    sparse_attention(q);
     std::puts("PASS Xe-LPG Qwen4 operators");
     return 0;
 } catch (const std::exception& e) {
