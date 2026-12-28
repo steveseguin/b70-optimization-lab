@@ -1,0 +1,592 @@
+{
+  "wave": "W54",
+  "milestone": "LTX-2.5 Milestone 1B \u2014 Shared Xe2 Video Ops + 84-Tensor BasicAVTransformerBlock + Full Live 5-File/Gemma-4-12B/Block-0 Verification",
+  "models": "opus=W54 kimi=W54 astra=W54 carbon=W54",
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "date_utc": "2026-12-28",
+  "hardware": {
+    "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+    "device_index": 4,
+    "pci_bdf": "0000:a3:00.0",
+    "host_ram_gib": 15,
+    "compiler": "icpx 2026.1.1 / ocloc 26.44.40734.8 (IGC 2.43.9)",
+    "split_flag": "-fsycl-device-code-split=per_kernel"
+  },
+  "static_and_cpu_gates": {
+    "test_ltx25_dit_cpu_asan_ubsan": {
+      "pass": 464,
+      "fail": 0,
+      "video_rel_l2_vs_comfy": 0.0,
+      "audio_rel_l2_vs_comfy": 0.0
+    },
+    "env_check_no_allowlist": {
+      "ok": true,
+      "scanned": 2,
+      "violations": 0
+    },
+    "env_check_strict_allowlist": {
+      "ok": true,
+      "scanned": 82,
+      "violations": 0
+    },
+    "g0_validate_video_ops_v0": {
+      "ok": true,
+      "errors": []
+    },
+    "check_doc_links": {
+      "checked_documents": 450,
+      "new_broken": 0
+    }
+  },
+  "audits": {
+    "carbon_pro": {
+      "initial_verdict": "BLOCK",
+      "p0": 2,
+      "p1": 9,
+      "resolved": true
+    },
+    "codex_astra_6_3": {
+      "initial_verdict": "BLOCK",
+      "p0": 3,
+      "p1": 15,
+      "p2": 6,
+      "resolved": true
+    }
+  },
+  "zeinfo_audit": {
+    "images": 24,
+    "kernels": 24,
+    "spills": 0,
+    "private_kernels": 0,
+    "thread_buffer_kernels": 0,
+    "compiler_spill_lines": 0,
+    "raw_spill_fill_space_hits": 0,
+    "binary_sha256": "1423853a291592bc02ffb6a4f0685e8899358db2eaa23da1f10fe2b12c60ebd4"
+  },
+  "mode1_synthetic_gpu": {
+    "ok": true,
+    "checks_pass": 65,
+    "checks_fail": 0,
+    "nan_inf_count": 0,
+    "synthetic_block_video_rel_l2": 0,
+    "synthetic_block_audio_rel_l2": 0,
+    "synthetic_block_bitwise_equal_cpu": true,
+    "xmx_gemm_microbenchmark": [
+      {
+        "M": 304,
+        "N": 4096,
+        "K": 4096,
+        "weight_layout": "Vnni16",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.11950085,
+          "median_ms": 0.116906,
+          "min_ms": 0.11561,
+          "max_ms": 0.146411,
+          "stdev_ms": 0.007618585594
+        },
+        "tflops": 85.35962153,
+        "output_l2": 188.9538536,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "e68cc00571d4706de71a23e7ce40e16092c2e2d6cc09b6fcc08267c6c71fff4a"
+      },
+      {
+        "M": 304,
+        "N": 4096,
+        "K": 4096,
+        "weight_layout": "RowMajor",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.1607011,
+          "median_ms": 0.161526,
+          "min_ms": 0.137121,
+          "max_ms": 0.189301,
+          "stdev_ms": 0.01243781954
+        },
+        "tflops": 63.47528006,
+        "output_l2": 188.9538536,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "e68cc00571d4706de71a23e7ce40e16092c2e2d6cc09b6fcc08267c6c71fff4a"
+      },
+      {
+        "M": 304,
+        "N": 16384,
+        "K": 4096,
+        "weight_layout": "Vnni16",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.9423377,
+          "median_ms": 0.950217,
+          "min_ms": 0.863976,
+          "max_ms": 0.997938,
+          "stdev_ms": 0.04151249047
+        },
+        "tflops": 43.29890369,
+        "output_l2": 377.553629,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "388db3a61142708c06644e764167f75125aa6a84dd5c7b51860fb2a087c1b660"
+      },
+      {
+        "M": 304,
+        "N": 16384,
+        "K": 4096,
+        "weight_layout": "RowMajor",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.81451425,
+          "median_ms": 0.80904,
+          "min_ms": 0.794025,
+          "max_ms": 0.882876,
+          "stdev_ms": 0.01951466526
+        },
+        "tflops": 50.09389254,
+        "output_l2": 377.553629,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "388db3a61142708c06644e764167f75125aa6a84dd5c7b51860fb2a087c1b660"
+      },
+      {
+        "M": 304,
+        "N": 4096,
+        "K": 16384,
+        "weight_layout": "Vnni16",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.51603315,
+          "median_ms": 0.5118885,
+          "min_ms": 0.510223,
+          "max_ms": 0.549984,
+          "stdev_ms": 0.01061524413
+        },
+        "tflops": 79.06893058,
+        "output_l2": 188.578982,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "44efe3e08d32e0a990f199452d9c236c5fea471030949991c6e9e529bfec385a"
+      },
+      {
+        "M": 304,
+        "N": 4096,
+        "K": 16384,
+        "weight_layout": "RowMajor",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.916281,
+          "median_ms": 0.9117915,
+          "min_ms": 0.799735,
+          "max_ms": 1.068478,
+          "stdev_ms": 0.07705102107
+        },
+        "tflops": 44.53021433,
+        "output_l2": 188.578982,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "44efe3e08d32e0a990f199452d9c236c5fea471030949991c6e9e529bfec385a"
+      },
+      {
+        "M": 1216,
+        "N": 4096,
+        "K": 4096,
+        "weight_layout": "Vnni16",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.5342038,
+          "median_ms": 0.535909,
+          "min_ms": 0.502153,
+          "max_ms": 0.565574,
+          "stdev_ms": 0.016338429
+        },
+        "tflops": 76.37944416,
+        "output_l2": 377.2974409,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "a22efc25d148c2b5d4002b6ccc3d226ea341a354a8707d156e6d86c01d975d3f"
+      },
+      {
+        "M": 1216,
+        "N": 4096,
+        "K": 4096,
+        "weight_layout": "RowMajor",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.58416415,
+          "median_ms": 0.581004,
+          "min_ms": 0.557994,
+          "max_ms": 0.641584,
+          "stdev_ms": 0.01989864021
+        },
+        "tflops": 69.84712998,
+        "output_l2": 377.2974409,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "a22efc25d148c2b5d4002b6ccc3d226ea341a354a8707d156e6d86c01d975d3f"
+      },
+      {
+        "M": 1216,
+        "N": 16384,
+        "K": 4096,
+        "weight_layout": "Vnni16",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 4.11600515,
+          "median_ms": 4.203749,
+          "min_ms": 3.391994,
+          "max_ms": 4.29873,
+          "stdev_ms": 0.2237719722
+        },
+        "tflops": 39.65222377,
+        "output_l2": 755.201856,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "b2d32a579a6d3d6bf1375c8de7e0bff547e2594b9d9cc7e8fcc562b9e36dad98"
+      },
+      {
+        "M": 1216,
+        "N": 16384,
+        "K": 4096,
+        "weight_layout": "RowMajor",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 4.0039044,
+          "median_ms": 4.005613,
+          "min_ms": 3.903148,
+          "max_ms": 4.125079,
+          "stdev_ms": 0.06983096773
+        },
+        "tflops": 40.76240113,
+        "output_l2": 755.201856,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "b2d32a579a6d3d6bf1375c8de7e0bff547e2594b9d9cc7e8fcc562b9e36dad98"
+      },
+      {
+        "M": 151,
+        "N": 2048,
+        "K": 2048,
+        "weight_layout": "Vnni16",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.03902625,
+          "median_ms": 0.03901,
+          "min_ms": 0.038541,
+          "max_ms": 0.03959,
+          "stdev_ms": 0.0003379460989
+        },
+        "tflops": 32.4571233,
+        "output_l2": 94.17380706,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "9c1eed59007e8683691f53249da20be15d931fef56f44622860fd0475a61b79b"
+      },
+      {
+        "M": 151,
+        "N": 2048,
+        "K": 2048,
+        "weight_layout": "RowMajor",
+        "gemm_route": "Xmx",
+        "gemm_template": "XmxGemmKernel<uint16_t,None,Layout>",
+        "act": "None",
+        "bias_included": true,
+        "warmup_reps": 10,
+        "timed_reps": 20,
+        "timing_basis": "per_rep_host_wall_kernel_plus_queue_wait_ms",
+        "latency_ms": {
+          "mean_ms": 0.0401373,
+          "median_ms": 0.0397655,
+          "min_ms": 0.03934,
+          "max_ms": 0.047481,
+          "stdev_ms": 0.001745110164
+        },
+        "tflops": 31.55867007,
+        "output_l2": 94.17380706,
+        "nan_inf_count": 0,
+        "output_bf16_sha256": "9c1eed59007e8683691f53249da20be15d931fef56f44622860fd0475a61b79b"
+      }
+    ]
+  },
+  "full_5_file_sha256_census": {
+    "ok": true,
+    "checked_files": 5,
+    "passed_files": 5,
+    "tokenizer_extraction": {
+      "ok": true,
+      "tensor_key": "tokenizer_json",
+      "output_name": "ltx25_tokenizer.json",
+      "bytes": 32169626,
+      "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+      "utf8_and_json_validated": true,
+      "atomic_rename": true
+    },
+    "files": [
+      {
+        "path": "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+        "expected_size": 42018190584,
+        "actual_size": 42018190584,
+        "sha256": "31eb3cad89b9e54e99dd3baf286f70825ac4f6c660a70d9184d895be76d7bff4",
+        "ok": true
+      },
+      {
+        "path": "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        "expected_size": 995778752,
+        "actual_size": 995778752,
+        "sha256": "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8",
+        "ok": true
+      },
+      {
+        "path": "vae/ltx-2.5-audio-vae-bf16.safetensors",
+        "expected_size": 364866540,
+        "actual_size": 364866540,
+        "sha256": "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5",
+        "ok": true
+      },
+      {
+        "path": "vae/ltx-2.5-video-vae-bf16.safetensors",
+        "expected_size": 1472223346,
+        "actual_size": 1472223346,
+        "sha256": "847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3",
+        "ok": true
+      },
+      {
+        "path": "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        "expected_size": 26263858182,
+        "actual_size": 26263858182,
+        "sha256": "ef7243612fdae7a75cb4d5cee9433e81380675fb6c213bd98ae74a9cd16561d1",
+        "ok": true
+      }
+    ]
+  },
+  "tokenization": {
+    "fixture": "kitten-yawn",
+    "method": "tokenizers.Tokenizer.from_file(add_special_tokens=False),version=unknown",
+    "token_count": 49,
+    "bos": 2,
+    "is_diagnostic_fallback": false
+  },
+  "live_gemma4_12b_card4": {
+    "mode": "model_12b_two_pass_repeatability",
+    "verification_kind": "two_pass_repeatability_only",
+    "unchanged_model_exactness_checked": false,
+    "ok": true,
+    "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+    "device_index": 4,
+    "pci_bdf": "0000:a3:00.0",
+    "expected_pci_bdf": "0000:a3:00.0",
+    "token_count": 49,
+    "real_rows_out": 49,
+    "load_s": 380.826779,
+    "vram_gib": 22.474674,
+    "peak_rss_mib": 161.394531,
+    "hwm_rss_mib": 161.488281,
+    "checked_peak_mib": 161.488281,
+    "rss_cap_mib": 2560.0,
+    "encode_ms": 525.762734,
+    "encode_ms_pass1": 736.32486,
+    "encode_ms_pass2": 315.200608,
+    "video_shape": [
+      49,
+      4096
+    ],
+    "audio_shape": [
+      49,
+      2048
+    ],
+    "video_norm": 3193.769147,
+    "audio_norm": 2304.229562,
+    "video_sha256": "fedcf1bf4119c7764a428c0cc110b5141cf6f9862bf8563f09d08eeb6728db67",
+    "audio_sha256": "bd845808c716a1ecafb2af0b9d915113a8ac99db4d520418662152f6580359e0",
+    "pass2_video_sha256": "fedcf1bf4119c7764a428c0cc110b5141cf6f9862bf8563f09d08eeb6728db67",
+    "pass2_audio_sha256": "bd845808c716a1ecafb2af0b9d915113a8ac99db4d520418662152f6580359e0",
+    "repeat_sha256_equal": true,
+    "nan_inf_count": 0
+  },
+  "live_av_block0_card4": {
+    "mode": "live_av_block_0_stages_a_b",
+    "ok": true,
+    "verification_kind": "single_block_stage_a_b_exact_repeat_sha256_and_nan_inf_no_full_cpu_ref",
+    "unchanged_model_full_clip_exactness_checked": false,
+    "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+    "device_index": 4,
+    "pci_bdf": "0000:a3:00.0",
+    "expected_pci_bdf": "0000:a3:00.0",
+    "transformer": "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+    "block_index": 0,
+    "block_tensors": 84,
+    "block_file_stored_bytes": 773546368,
+    "block_file_stored_mib": 737.7113037,
+    "device_weight_allocation_bytes_vnni": 773349760,
+    "f32_table_values_rounded_to_bf16": 98300,
+    "block_weight_load_s": 31.38011743,
+    "weight_layout": "Vnni16_prepacked_on_device",
+    "per_step_allocations": 0,
+    "vram_gib_free_before": 31.84737396,
+    "vram_gib_free_after_weight_load": 31.05537415,
+    "host_memory": {
+      "vmrss_bytes": 178122752,
+      "vmhwm_peak_bytes": 178122752,
+      "vmhwm_cap_bytes": 2684354560,
+      "vmhwm_cap_gib": 2.5,
+      "vmhwm_cap_ok": true
+    },
+    "config": {
+      "v_dim": 4096,
+      "a_dim": 2048,
+      "v_heads": 32,
+      "v_head_dim": 128,
+      "a_heads": 32,
+      "a_head_dim": 64,
+      "v_context_dim": 4096,
+      "a_context_dim": 2048
+    },
+    "stage_a": {
+      "label": "stage_a",
+      "v_tokens": 304,
+      "audio_tokens": 151,
+      "text_context_tokens": 1024,
+      "frames": 19,
+      "height": 4,
+      "width": 4,
+      "patches_per_frame": 16,
+      "fps": 24,
+      "warmup_reps": 10,
+      "timed_reps": 20,
+      "timing_basis": "per_rep_host_wall_forward_plus_queue_wait_ms_input_reset_outside_timer",
+      "latency_ms": {
+        "mean_ms": 6.6131193,
+        "median_ms": 6.611576,
+        "min_ms": 6.50718,
+        "max_ms": 6.703941,
+        "stdev_ms": 0.05907547788
+      },
+      "outputs_bf16_sha256": {
+        "video": "7787d01d7e624f3dc95355e0e61d9e0400ce6bda0badabacba91dab2411de90b",
+        "audio": "91bfc31f19856c90adb773139b1e7e24cc89029cec26f3f83746ba94f04b00a2"
+      },
+      "repeat_sha256_equal": true,
+      "exact_repeat_bitwise": true,
+      "repeat_runs_compared": 3,
+      "sha256_timed_rep20_video": "7787d01d7e624f3dc95355e0e61d9e0400ce6bda0badabacba91dab2411de90b",
+      "sha256_timed_rep20_audio": "91bfc31f19856c90adb773139b1e7e24cc89029cec26f3f83746ba94f04b00a2",
+      "video_l2": 1336.485762,
+      "audio_l2": 9922.680294,
+      "nan_inf_count": 0
+    },
+    "stage_b": {
+      "label": "stage_b",
+      "v_tokens": 1216,
+      "audio_tokens": 151,
+      "text_context_tokens": 1024,
+      "frames": 19,
+      "height": 8,
+      "width": 8,
+      "patches_per_frame": 64,
+      "fps": 24,
+      "warmup_reps": 10,
+      "timed_reps": 20,
+      "timing_basis": "per_rep_host_wall_forward_plus_queue_wait_ms_input_reset_outside_timer",
+      "latency_ms": {
+        "mean_ms": 15.05325765,
+        "median_ms": 15.04505,
+        "min_ms": 14.87363,
+        "max_ms": 15.256051,
+        "stdev_ms": 0.09455669278
+      },
+      "outputs_bf16_sha256": {
+        "video": "915ec536968368f0ceb74b7cfdb2cce506409ef70fc12dc9d8503b9bb56f3fd0",
+        "audio": "e3b1c9d20b26840245c408129bb58ab3ff10cc28cef8cd8b31f867223f3bff71"
+      },
+      "repeat_sha256_equal": true,
+      "exact_repeat_bitwise": true,
+      "repeat_runs_compared": 3,
+      "sha256_timed_rep20_video": "915ec536968368f0ceb74b7cfdb2cce506409ef70fc12dc9d8503b9bb56f3fd0",
+      "sha256_timed_rep20_audio": "e3b1c9d20b26840245c408129bb58ab3ff10cc28cef8cd8b31f867223f3bff71",
+      "video_l2": 3864.441928,
+      "audio_l2": 10078.00499,
+      "nan_inf_count": 0
+    },
+    "extrapolated_48_block_8_plus_3_dit_ms": 4707.106913,
+    "extrapolated_48_block_8_plus_3_dit": {
+      "basis": "linear_single_block_extrapolation_excludes_vae_text_encoder_and_sampler_overheads",
+      "blocks_per_step": 48,
+      "stage_a_steps": 8,
+      "stage_b_steps": 3,
+      "stage_a_single_block_mean_ms": 6.6131193,
+      "stage_b_single_block_mean_ms": 15.05325765,
+      "stage_a_48_block_step_ms": 317.4297264,
+      "stage_b_48_block_step_ms": 722.5563672,
+      "stage_a_8_steps_ms": 2539.437811,
+      "stage_b_3_steps_ms": 2167.669102,
+      "total_ms": 4707.106913,
+      "total_s": 4.707106913
+    },
+    "nan_inf_count": 0
+  },
+  "baseline_comparison": {
+    "comfyui_4x_b70_median_s": 5.2415,
+    "arcane_1x_b70_extrapolated_48_block_8_plus_3_dit_s": 4.707106913,
+    "note": "linear 1-block extrapolation excludes connectors, upscaler, VAE, text encoder, and sampler overheads; full 48-block 4x/6x pipeline lands in Wave-55"
+  },
+  "journal_fault_audit": {
+    "boot_lines_readable": 83263,
+    "today_lines_checked": 4,
+    "TOTAL_NEW_GPU_FAULTS": 0
+  },
+  "TOTAL_NEW_GPU_FAULTS": 0
+}

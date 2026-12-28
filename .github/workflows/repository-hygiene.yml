@@ -1137,6 +1137,16 @@ jobs:
           python3 -B arcane/tests/test_ltx25_header_census.py
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
             arcane/src/models/ltx25_types.hpp arcane/src/models/ltx25_loader.hpp arcane/src/models/ltx25_text_enc.hpp
+      - name: Test Wave-54 shared Xe2 video ops and LTX 2.5 BasicAVTransformerBlock CPU gates
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_ltx25_dit_cpu.cpp -o /tmp/test_ltx25_dit_cpu
+          /tmp/test_ltx25_dit_cpu
+          python3 -B arcane/tests/arcane_kernel_gate.py g0-validate arcane/include/kernels/video/video_ops_v0_g0_manifest.json
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
+            arcane/include/kernels/video/xe2_video_ops.hpp arcane/src/models/ltx25_dit.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest

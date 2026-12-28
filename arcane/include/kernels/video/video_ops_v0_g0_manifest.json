@@ -1,0 +1,194 @@
+{
+  "name": "xe2_video_ops_v0",
+  "status": "experimental",
+  "@status": "experimental",
+  "consumers": ["ltx25"],
+  "layout_id": "bf16_row_major_2d_and_vnni_bf16_weight_pack_v0",
+  "oracle_id": "ltx25_cpu_reference_video_ops_bundle",
+  "numerics_mode": "BOUNDED",
+  "reference_arithmetic_bound": true,
+  "called_lossless": false,
+  "task_gate_id": "ltx25_basic_av_block_0_84_tensor_cpu_golden_and_exact_repeat_gate",
+  "rel_l2_bound": 0.005,
+  "max_abs_bound": 0.05,
+  "bound_precedence": "operation_specific_downstream_compute_oracle_bindings_override_top_level_defaults (e.g., 0.002-0.005 primitives, 0.01 full 84-tensor synthetic block)",
+  "nan_policy": "fail_closed_zero_nan_and_inf_on_all_outputs_and_receipts; inputs_must_be_finite_bf16_with_attention_non_overflow_domain",
+  "fma_policy": "xmx_dpas_bf16xbf16_fp32_accum_and_fp32_fma_reference;-ffp-contract=off_in_harness; EXACT refers only to exact_repeat_bitwise_parity never cross-oracle lossless",
+  "input_domain": "Finite BF16 tensors (BF16-rounded activations and weights; 6 learned AdaLN tables total — 2 main 9-row, 2 prompt 2-row, 2 cross-attn 5-row — stored F32 and cast to BF16 on load). Production video hidden=4096 (32 heads x HD=128), audio hidden=2048 (32 heads x HD=64), ff_hidden=16384 video / 8192 audio, context dims 4096 video / 2048 audio. Workload frames=19 latent temporal frames: Stage A video spatial latent 4x4 -> patches_per_frame=16, M_video=19*16=304; Stage B spatial latent 8x8 -> patches_per_frame=64, M_video=19*64=1216; audio M_audio=151 tokens (patches_per_frame=1); text context M_text=1024 rows. Attention domain requires finite BF16 inputs whose FP32 Q*K dot products and unnormalized weighted V sums do not overflow (e.g. |Q|,|K| <= 1e16, |V| <= 1e30). Primitive GEMM arbitrary M>=1, N>0, K>0 (XMX route via launch_bf16_xmx_gemm / 3-arg submit_xmx_gemm<Out,Act,Layout> when choose_gemm_route()==Xmx, SpmdGemmKernel fallback otherwise); bidir_attn HD in {64,128}, M_q>=1, M_k>=1 (self M_q==M_k and cross M_q!=M_k, gated and ungated), non-causal bidirectional softmax with per-head gate_scale * sigmoid(logit) (gate_scale=2.0f for LTX 2.5). Synthetic 84-tensor CPU golden config: v_heads=2, v_head_dim=64 (v_dim=128), a_heads=1, a_head_dim=64 (a_dim=64), v_context_dim=128, a_context_dim=64, ff_mult=4, frames=4, height=4, width=4 (v_tokens=64, patches_per_frame=16), audio_tokens=12, context tokens 16/16; standalone primitive attention tests cover HD=64 and HD=128 self/cross/gated. Deterministic PRNG seeds only.",
+  "tail_policy": "XMX GEMM via launch_bf16_xmx_gemm / 3-arg gpu::submit_xmx_gemm<Out,Act,Layout> (internal RB=4, CB=2) only when choose_gemm_route()==Xmx (K>=32, K%8==0 for 16B Xe2 lsc_load_2d pitch alignment, N%32==0, 64B A/W alignment, 4B bias alignment, 16B out alignment), otherwise SpmdGemmKernel fallback with any M,N,K tail and alignment (fail-closed on non-positive dims, null pointers, overlap, or size overflow); bidir_attn fail-closed unless HD in {64,128}, M_q,M_k>0, 64B Q/K/V alignment, 16B out alignment, finite gate_scale, and non-overflowing softmax denominator; rope_split_half fail-closed unless head_dim%2==0 and cos/sin tables cover [tokens, heads*head_dim/2]; CompressedTimestep AdaLN/gate fail-closed unless tokens_per_row>0, rows*tokens_per_row==tokens, and checked stride extents fit.",
+  "supported_shapes": {
+    "bf16_xmx_gemm": {
+      "equation": "C[M,N] = A[M,K] @ B[N,K]^T (+ bias[N]) (+ optional gelu_tanh)",
+      "A": "BF16 row-major [M,K] (device BF16 in native 16-bit storage)",
+      "B": "BF16 row-major [N,K] or prepacked VNNI tiles from launch_pack_bf16_vnni",
+      "C": "BF16 or FP32 row-major [M,N]",
+      "benchmark_shapes": [
+        { "M": 304, "N": 4096, "K": 4096, "bucket": "stage_a_video_M304" },
+        { "M": 1216, "N": 4096, "K": 4096, "bucket": "stage_b_video_M1216" },
+        { "M": 304, "N": 16384, "K": 4096, "bucket": "stage_a_video_M304", "note": "ff gate/up N=16384" },
+        { "M": 1216, "N": 16384, "K": 4096, "bucket": "stage_b_video_M1216" },
+        { "M": 151, "N": 2048, "K": 2048, "bucket": "audio_M151" },
+        { "M": 304, "N": 4096, "K": 16384, "note": "ff down K=16384 supported by Block inner K loop" }
+      ]
+    },
+    "bidir_attn": {
+      "head_dim": [64, 128],
+      "forms": ["self M_q==M_k", "cross M_q!=M_k (including video Q x text KV and cross-modal Q x KV)", "gated per-head gate_scale * sigmoid(logit) [M_q,H] (gate_scale=2.0f for LTX 2.5)"],
+      "non_causal": true,
+      "alignment": "Q/K/V 64B aligned, output 16B aligned"
+    },
+    "pack_bf16_vnni": {
+      "input": "BF16 row-major [count, K] slice (first % 16 == 0)",
+      "output": "BF16 VNNI16 [ceil(N/16)][ceil(K/16)][8][16][2] zero-padded tiles"
+    },
+    "rms_norm": {
+      "eps": 1e-5,
+      "weight": "optional BF16 affine weight [dim]",
+      "formula": "x / rms(x) * weight"
+    },
+    "rope_split_half": {
+      "table": "[T, heads * head_dim / 2] cos/sin BF16 or FP32 (LTX 2.5 block uses BF16)",
+      "head_dim_even": true,
+      "pairing": "(i, i+D/2)",
+      "non_rotating_pairs": "leftover pairs when 2*axes does not divide heads*head_dim come FIRST",
+      "cross_modal": "time-only 1D RoPE using audio heads and midpoint positions"
+    },
+    "adaln_rms_modulate": {
+      "rms_affine": false,
+      "eps": 1e-6,
+      "normalize": [true, false],
+      "table_addition": "BF16 rounded (table + emb)",
+      "compressed_timestep": "row = tok / patches_per_frame",
+      "formula": "rmsnorm(x) * (1 + scale[row]) + shift[row] (or x * (1 + scale[row]) + shift[row] when normalize=false)"
+    },
+    "gated_residual_add": {
+      "compressed_timestep": "row = tok / patches_per_frame",
+      "round_product": [false, true],
+      "formula": "x += gate[row] * y (round_product=true for text cross-attention)"
+    },
+    "gelu_tanh": {
+      "formula": "0.5 * u * (1 + tanh(sqrt(2/pi) * (u + 0.044715 * u^3))), u = x + optional bias (bias added before activation)",
+      "approximation": "tanh"
+    },
+    "ltx25_basic_av_transformer_block": {
+      "tensor_count": 84,
+      "block_zero_stored_bytes": 773546368,
+      "block_zero_stored_mib": 737.7113037109375,
+      "stored_dtype_counts": { "BF16": 78, "F32": 6 },
+      "video_dim": 4096,
+      "video_heads": 32,
+      "video_head_dim": 128,
+      "audio_dim": 2048,
+      "audio_heads": 32,
+      "audio_head_dim": 64,
+      "ffn_dim_video": 16384,
+      "ffn_dim_audio": 8192,
+      "stage_a": { "video_tokens": 304, "audio_tokens": 151, "text_context_tokens": 1024, "latent_video_shape": [1, 128, 19, 4, 4], "patches_per_frame_video": 16 },
+      "stage_b": { "video_tokens": 1216, "audio_tokens": 151, "text_context_tokens": 1024, "latent_video_shape": [1, 128, 19, 8, 8], "patches_per_frame_video": 64 }
+    }
+  },
+  "workload_buckets": [
+    "stage_a_video_M304",
+    "stage_b_video_M1216",
+    "audio_M151",
+    "text_cross_kv_M1024"
+  ],
+  "workload_bucket_contracts": {
+    "stage_a_video_M304": { "M": 304, "K": 4096, "N_projections": [4096, 16384], "attn_hd": 128, "patches_per_frame": 16, "frames": 19 },
+    "stage_b_video_M1216": { "M": 1216, "K": 4096, "N_projections": [4096, 16384], "attn_hd": 128, "patches_per_frame": 64, "frames": 19 },
+    "audio_M151": { "M": 151, "K": 2048, "N_projections": [2048, 4096, 8192], "attn_hd": 64, "patches_per_frame": 1, "frames": 151 },
+    "text_cross_kv_M1024": { "M_q_video": 304, "M_q_video_stage_b": 1216, "M_kv_text": 1024, "K_context": 4096, "attn_hd": 128, "M_q_audio": 151, "K_context_audio": 2048, "audio_attn_hd": 64, "a2v_shapes": ["304x151", "1216x151"], "v2a_shapes": ["151x304", "151x1216"], "cross_modal_attn_hd": 64 }
+  },
+  "downstream_compute_oracle_bindings": {
+    "note": "Mode 1 GPU primitives and the synthetic 84-tensor block are BOUNDED against Track A pure-CPU reference helpers (xe2_video_ops.hpp cpu_* and ltx25_dit.hpp run_av_block_cpu_ref). Mode 2 real Block 0 qualifies repeatability, finiteness, VmHWM, and tensor/byte counts (full real-weight PyTorch numerical parity is deferred to the Wave-55 end-to-end gate). Native BF16 XMX GEMM and FA2 are never labeled lossless. Bitwise EXACT is asserted separately for repeat determinism.",
+    "bf16_xmx_gemm": {
+      "mode": "BOUNDED",
+      "oracle_id": "xe2_video_ops_cpu_bf16_gemm_fp32_accum",
+      "rel_l2_bound": 0.005,
+      "max_abs_bound": 0.05,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "called_lossless": false,
+      "variants": ["plain", "bias", "gelu_tanh", "bias_gelu_tanh", "bf16_out", "fp32_out"]
+    },
+    "bidir_attn_fa2": {
+      "mode": "BOUNDED",
+      "oracle_id": "xe2_video_ops_cpu_bidir_attn_fp32_softmax",
+      "rel_l2_bound": 0.005,
+      "max_abs_bound": 0.05,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "called_lossless": false,
+      "variants": ["self_hd64", "self_hd128", "cross_hd64", "cross_hd128", "gated_hd64", "gated_hd128"]
+    },
+    "rope_split_half": {
+      "mode": "BOUNDED",
+      "oracle_id": "xe2_video_ops_cpu_apply_rope_split_half",
+      "rel_l2_bound": 0.002,
+      "max_abs_bound": 0.01,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "called_lossless": false
+    },
+    "adaln_rms_modulate": {
+      "mode": "BOUNDED",
+      "oracle_id": "xe2_video_ops_cpu_adaln_rms_modulate_eps_1e_6_affine_false",
+      "rel_l2_bound": 0.003,
+      "max_abs_bound": 0.02,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "called_lossless": false,
+      "compressed_timestep": true
+    },
+    "gated_residual_add": {
+      "mode": "BOUNDED",
+      "oracle_id": "xe2_video_ops_cpu_gated_residual_add",
+      "rel_l2_bound": 0.002,
+      "max_abs_bound": 0.01,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "called_lossless": false,
+      "compressed_timestep": true
+    },
+    "gelu_tanh": {
+      "mode": "BOUNDED",
+      "oracle_id": "xe2_video_ops_cpu_gelu_tanh",
+      "rel_l2_bound": 0.002,
+      "max_abs_bound": 0.01,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "called_lossless": false
+    },
+    "basic_av_transformer_block_84_tensor": {
+      "mode": "BOUNDED",
+      "oracle_id": "ltx25_dit_run_av_block_cpu_ref",
+      "rel_l2_bound": 0.01,
+      "max_abs_bound": 0.05,
+      "task_gate_id": "ltx25_synthetic_84_tensor_cpu_golden_and_real_block_0_repeat_gate",
+      "real_weight_mode2_scope": "real_weight_repeatability_and_finiteness (full real-weight PyTorch numerical parity deferred to Wave-55 end-to-end gate)",
+      "called_lossless": false,
+      "repeat_parity": "EXACT bitwise SHA-256 equality across repeat invocations of the same GPU runner"
+    }
+  },
+  "golden_vectors": {
+    "source": "Deterministic PRNG inputs compared at runtime against Track A pure-CPU references in xe2_video_ops.hpp and run_av_block_cpu_ref() in ltx25_dit.hpp; Mode 2 streams real Block 0 (84 tensors) from verified safetensors for repeatability, finiteness, and latency",
+    "seed_policy": "Fixed explicit seed recorded in GPU JSON receipt (no time-seeded golden values)",
+    "receipt": "Atomic JSON receipt with per-check rel_l2, max_abs, nan_inf_count, exact_repeat_sha256_match and kernel/benchmark timings"
+  },
+  "scratch_and_aliasing_contract": {
+    "caller_owns_context_device_queue_usm": true,
+    "same_device_and_context_required": true,
+    "fail_closed_before_submission_and_output_mutation": true,
+    "temp_device_scratch_bytes": 0,
+    "temp_device_scratch_scope": "Primitive kernels allocate no internal global USM scratch of their own (0 B hidden temp). Prepacked VNNI weight buffers, load-time <= 16 MiB device staging buffer (released immediately after weight upload), and Ltx25AvBlockRunner persistent activation/working buffers are caller-/runner-owned resident state sized upfront by the typed plan/config, not per-call temp scratch. Peak device scratch formula for the runner is reported by the runner; harness enforces free-VRAM reserve before load.",
+    "temp_host_scratch_bytes": 16777216,
+    "temp_host_scratch_formula": "<= 16 MiB bounded streaming upload staging per tensor chunk (ltx25_loader bounded staging with release_pages), reused across tensors; no full-block host copy",
+    "slm_bytes_per_wg_max": 32768,
+    "wg_max_work_items": 64,
+    "grf_size": 128,
+    "aliasing_rules": {
+      "gemm": "C must not overlap A, B, or bias. Prepacked VNNI weight input must not alias packed output.",
+      "attn": "Output O must not overlap Q, K, V, or gate during the call; K/V may be distinct from Q for cross-attention.",
+      "rope": "In-place x update on disjoint (i, i+D/2) element pairs is allowed only via the operator's documented in-place contract; cos and sin tables are read-only and must not overlap x.",
+      "adaln_and_residual": "out may alias x (in-place) for rms_norm, adaln_rms_modulate, and gelu_tanh; x output may alias x input for gated_residual_add (y must not overlap x); scale/shift/gate modulation tables and bias/weight vectors are read-only and must not alias output."
+    }
+  },
+  "temp_device_scratch_bytes": 0,
+  "temp_host_scratch_bytes": 16777216,
+  "temp_device_scratch_formula": "0 B per-call hidden global scratch in xe2_video_ops.hpp primitive launches; caller supplies output and (for prepacked VNNI) packed-weight destinations. Ltx25AvBlockRunner persistent workspace is preallocated once and reused (0 per-step allocations).",
+  "temp_host_scratch_formula": "min(16 MiB, max_tensor_bytes) bounded streaming upload staging reused per tensor; host golden vectors in Mode 1 are test-only and excluded from runtime host scratch"
+}
