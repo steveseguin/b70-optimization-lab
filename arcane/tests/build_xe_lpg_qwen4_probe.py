@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-BASE = "e05026103df89412b3384d071b6ab7c0f815ef2d202accbb18e3f38d49eef62d"
+BASE = "99830c85fe2199126981c1aa1f34e9424403864f3883f892c94ef0618df05476"
 GRAPH = "qwen4_xe1_probe.hpp"
 
 

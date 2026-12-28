@@ -125,9 +125,10 @@
          const int mtp_shortlist_req = env_int("B70_MTP_SHORTLIST", 81920);
          use_mtp_shortlist = (((mtp_draft > 0 && has_mtp) || spec_max > 0) &&
                               mtp_shortlist_req > 0 && mtp_shortlist_req < cfg.vocab_size);
-@@ -2417,6 +2475,7 @@
+@@ -2417,7 +2475,8 @@
              devs.emplace_back(gpus[c], c, want_discard_ev);
          }
+         apply_vram_caps_from_env(devs);   // B70_VRAM_CAP_MIB, by rank order. The prefill caps below read total_mem().
          reconfigure_prefill_caps_for_devices();
 +        probeMemory("before");
          if (tp > 1) {

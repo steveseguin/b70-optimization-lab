@@ -18,7 +18,7 @@ import textwrap
 
 from build_xe_lpg_qwen4_probe import GRAPH, HERE, prepare
 
-STAGED_GRAPH = "82891cb5e54240e4eb533b64f527cd3a5c652c6a088ffcf05d99cdb284ba0bd5"
+STAGED_GRAPH = "605363e09212e4fd05373762cba572e78a1b4be9dd544cb22ff338cbcded0839"
 COPIES = {"qservice.cpp": "tools/b70_engine.cpp", "test_engine.hpp": "src/engine.hpp",
           "test_pipe.hpp": "include/loaders/tokenizer_pipe.hpp"}
 
@@ -56,7 +56,7 @@ std::unique_ptr<ModelGraphBase> make_qwen4_graph_gguf(
     (work / "qfactory.cpp").write_bytes(factory.encode("utf-8"))
 
 
-def build_worker(build, output, work):
+def build_worker(build, output, work, extra_images=()):
     root = HERE.parent
     commands = json.loads((build / "compile_commands.json").read_text(encoding="utf-8"))
     tool = root / "tools/b70_engine.cpp"
@@ -79,7 +79,8 @@ def build_worker(build, output, work):
                     "kernel32.lib", "user32.lib", "advapi32.lib", "shell32.lib", "ole32.lib",
                     "/Fe:arcane.exe"], cwd=work, check=True)
     subprocess.run([sys.executable, "-B", HERE / "check_xe_lpg_images.py", "arcane.exe",
-                    "--qwen4-chat", "--json", "images.json"], cwd=work, check=True)
+                    "--qwen4-chat", *[arg for pattern in extra_images for arg in ("--match", pattern)],
+                    "--json", "images.json"], cwd=work, check=True)
     output.mkdir(parents=True)
     for path in [work / "arcane.exe", work / "images.json", *build.glob("*.dll")]:
         shutil.copyfile(path, output / path.name)
