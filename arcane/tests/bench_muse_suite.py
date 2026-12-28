@@ -2,7 +2,7 @@
 """Automated Muse Glimmer 1.5 production matrix runner for Arcane.
 
 Sections:
-  golden    0-ULP Lossless verification (--kv f16, greedy, plain vs df2_ll)
+  golden    Lossless ID repeatability, optional trusted hashes and DFlash math prefix
   ood       12-prompt greedy OOD matrix (3 std + 9 ood across code/math/prose)
   sampled   12-prompt sampled decode (--temp 1.0 --top-p 0.95, plus --top-k arms from --sampled-top-k) sanity + speed
   longctx   8K/32K/128K/256K unique filler + NIAH retrieval (f16 vs separate compressed_kv table)
@@ -45,7 +45,12 @@ from arcane_probe import (  # noqa: E402
 
 DEFAULT_BINARY = str(HERE.parent / "build" / "b70_engine")
 
-# Built-in golden Lossless SHAs (effort=low, --kv f16, greedy) for Unsloth UD-Q5_K_XL.
+# Historical truncated token-ID hashes. They do not bind a specific model payload.
+SECTIONS = ("golden", "ood", "sampled", "longctx", "toolcall")
+MODES = ("lossless", "balanced", "speed")
+KV_TYPES = ("f16", "q8_0")
+GOLDEN_LIMITS = {"code": 256, "math": 256, "prose": 256, "P2048_prose": 4, "P4096_prose": 4}
+DF2_LABEL = "df2_ll_math_g128"
 BUILTIN_GOLDEN: dict[str, dict[str, str]] = {
     "UD-Q5_K_XL": {
         "code": "dfddca5525e4",
@@ -227,6 +232,78 @@ def file_sha256_prefix(path: str | None) -> str | None:
     return h.hexdigest()
 
 
+def csv_values(raw, name, convert=str, allowed=None):
+    fields = [v.strip() for v in raw.split(",")]
+    if not all(fields):
+        raise ValueError(f"{name} needs a nonempty list without empty fields")
+    values = [convert(v) for v in fields]
+    if len(set(values)) != len(fields):
+        raise ValueError(f"Duplicate {name} entries")
+    if allowed is not None and any(v not in allowed for v in values):
+        raise ValueError(f"Unrecognized {name} entry, expected {allowed}")
+    return values
+
+
+def unique_fields(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"Duplicate manifest key {name}")
+        result[name] = value
+    return result
+
+
+def read_golden(path, model_sha, draft_sha):
+    """An explicit manifest pins full payloads and all requested token-ID expectations."""
+    manifest = json.loads(Path(path).read_bytes(), object_pairs_hook=unique_fields)
+    if manifest["schema"] != "arcane.muse-goldens.v1":
+        raise ValueError("Unknown golden manifest schema")
+    matches = [item for item in manifest["models"] if item["model_sha256"] == model_sha
+               and item["draft_sha256"] == draft_sha]
+    if len(matches) != 1:
+        raise ValueError("Require one exact target/draft match in golden manifest")
+    expected = matches[0]["expected"]
+    limits = dict(GOLDEN_LIMITS)
+    if draft_sha:
+        limits[DF2_LABEL] = 128
+    if set(expected) != set(limits):
+        raise ValueError("Missing or unexpected golden workloads")
+    for label, limit in limits.items():
+        row = expected[label]
+        if (set(row) != {"prompt_sha256", "sha256", "gen_tokens", "eos", "gen_limit"}
+                or not all(re.fullmatch("[a-f0-9]{64}", row[k]) for k in ("prompt_sha256", "sha256"))
+                or type(row["gen_limit"]) is not int or row["gen_limit"] != limit
+                or type(row["gen_tokens"]) is not int or type(row["eos"]) is not bool
+                or not 0 < row["gen_tokens"] <= limit
+                or row["eos"] != (row["gen_tokens"] < limit)):
+            raise ValueError(f"Invalid golden fields for {label}")
+    return expected
+
+
+def account(counts, arm, jobs, accepted=None):
+    """Count jobs, including partial worker output, against the independently planned matrix."""
+    planned = {label: limit for label, _, limit in jobs}
+    actual = arm["jobs"]
+    measured = set(planned).intersection(actual)
+    counts["evaluated"] += len(measured)
+    if arm["oom_skip"]:
+        counts["oom"] += len(planned) - len(measured)
+    if (arm["ok"] is not True or arm["oom_skip"] or arm["fault_hits"] or not planned
+            or len(planned) != len(jobs) or set(actual) != set(planned)):
+        return False
+    qualified = 0
+    for key, ids, limit in jobs:
+        row = actual[key]
+        n, eos = row["gen_tokens"], row["eos"]
+        if (type(n) is int and type(eos) is bool and 0 < n <= limit and eos == (n < limit)
+                and row["gen_limit"] == limit and row["prompt_sha256"] == sha_ids(ids)
+                and row["sha256"] == sha_ids(row["gen_ids"])
+                and len(row["gen_ids"]) == n + int(eos) and (accepted is None or key in accepted)):
+            qualified += 1
+    counts["qualified"] += qualified
+    return qualified == len(planned)
+
+
 def parse_log_meta(log_path: Path) -> dict[str, Any]:
     txt = log_path.read_text(errors="replace") if log_path.exists() else ""
     vram_vals = [float(m.group(1)) for m in RE_VRAM.finditer(txt)]
@@ -241,6 +318,8 @@ def parse_log_meta(log_path: Path) -> dict[str, Any]:
 
 def unique_long(base: list[int], target_len: int, tag: int) -> list[int]:
     """Match /tmp/run_w2o_live.py:258-262 golden P2048/P4096 prompt construction."""
+    if not base:
+        raise ValueError("Empty golden prompt")
     ids = [200000, 10000 + tag, 20000 + tag] + list(base)
     while len(ids) < target_len:
         ids.extend(base)
@@ -538,6 +617,8 @@ def run_worker_arm(
                 gen_ids = out["gen_ids"]
                 res[name] = {
                     "prompt_tokens": out["prompt_tokens"],
+                    "prompt_sha256": sha_ids(ids),
+                    "gen_limit": gen_n,
                     "gen_tokens": out["n"],
                     "eos": out["eos"],
                     "prefill_ms": out["prefill_ms"],
@@ -545,6 +626,7 @@ def run_worker_arm(
                     "decode_ms": out["decode_ms"],
                     "decode_tok_s": out["decode_tok_s"],
                     "sha12": out["sha256"][:12],
+                    "sha256": out["sha256"],
                     "distinct_2": distinct_2(gen_ids),
                     "gen_ids": gen_ids,
                 }
@@ -718,15 +800,16 @@ def render_md(receipt: dict[str, Any]) -> str:
         f"- **Draft:** `{os.path.basename(receipt['draft']) if receipt.get('draft') else 'none'}`",
         f"- **Binary:** `{receipt['binary']}` (`sha256: {str(receipt['binary_sha256'])[:16]}...`)",
         f"- **Default KV:** `{receipt['kv_default']}` | **Logs:** `{receipt['log_dir']}`",
-        f"- **Overall:** `{'PASS' if receipt['pass'] else 'FAIL'}` | `TOTAL_NEW_GPU_FAULTS={receipt['total_new_gpu_faults']}`",
+        f"- **Overall:** `{receipt['status']}` | `TOTAL_NEW_GPU_FAULTS={receipt['total_new_gpu_faults']}`",
         "",
-        "| Section | Status | Key Metric |",
-        "|---|---|---|",
+        "| Section | Status | Planned | Evaluated | Qualified | OOM | Unsupported | Key Metric |",
+        "|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for sec, data in receipt.get("sections", {}).items():
-        status = "PASS" if data.get("pass") else "FAIL"
+        c = data["coverage"]
         metric = data.get("headline", "-")
-        lines.append(f"| `{sec}` | **{status}** | {metric} |")
+        lines.append(f"| `{sec}` | **{data['status']}** | {c['planned']} | {c['evaluated']} | "
+                     f"{c['qualified']} | {c['oom']} | {c['unsupported']} | {metric} |")
     lc = receipt.get("sections", {}).get("longctx", {})
     if lc.get("f16"):
         lines += ["", "## Long Context (`f16` KV)", "", "| Len | Status | Prefill tok/s | Decode tok/s | NIAH |", "|---:|---|---:|---:|---|"]
@@ -764,39 +847,59 @@ def main() -> int:
     ap.add_argument("--cards", default="0", help="GPU card list passed via --cards (e.g. 0)")
     ap.add_argument("--kv", default="f16", help="Default KV dtype (f16)")
     ap.add_argument("--kv-arms", default=None, help="Optional comma-separated KV arms for longctx (e.g. f16,q8_0)")
-    ap.add_argument("--modes", default="lossless,balanced,speed", help="Comma-separated modes")
+    ap.add_argument("--modes", help="Comma-separated modes. Defaults to all for OOD, balanced and speed for sampled")
     ap.add_argument("--sections", default="golden,ood,sampled,longctx,toolcall", help="Comma-separated sections")
     ap.add_argument("--longctx-lens", default="8192,32768,131072,262144", help="Comma-separated longctx lengths")
     ap.add_argument("--sampled-top-k", default="0,64", help="Comma-separated top_k arms for sampled decode: 0 = TopP, >0 = TopK (0..256, default 0,64)")
     ap.add_argument("--ctx", type=int, default=8192, help="Context size for golden/ood/sampled/toolcall")
     ap.add_argument("--effort", default="low", help="Tokenizer reasoning effort")
     ap.add_argument("--timeout-s", type=int, default=600, help="Per-request timeout seconds")
-    ap.add_argument("--golden-manifest", default=None, help="Optional JSON mapping model key -> expected SHAs")
+    ap.add_argument("--golden-manifest", help="Trusted arcane.muse-goldens.v1 JSON file, see bench_muse_suite.md")
     ap.add_argument("--out-json", default="/tmp/bench_muse_suite.json", help="Output JSON receipt path")
     ap.add_argument("--out-md", default="/tmp/bench_muse_suite.md", help="Output Markdown scorecard path")
     args = ap.parse_args()
 
-    kv_default = normalize_kv(args.kv)
-    sections = [s.strip() for s in args.sections.split(",") if s.strip()]
-    raw_modes = args.modes.split(",")
-    if not args.modes.strip() or any(not m.strip() for m in raw_modes):
-        ap.error(f"--modes must be a non-empty comma-separated list without empty fields, got {args.modes!r}")
-    modes = [m.strip() for m in raw_modes]
-    if not modes:
-        ap.error("--modes must not be empty")
-    kv_arms = [normalize_kv(k) for k in (args.kv_arms or kv_default).split(",") if k.strip()]
-    longctx_lens = [int(x.strip()) for x in args.longctx_lens.split(",") if x.strip()]
-    raw_top_ks = args.sampled_top_k.split(",")
-    if not args.sampled_top_k.strip() or any(not x.strip() for x in raw_top_ks):
-        ap.error(f"--sampled-top-k must be non-empty comma-separated integers without empty fields, got {args.sampled_top_k!r}")
     try:
-        sampled_top_ks = [int(x.strip()) for x in raw_top_ks]
-    except ValueError:
-        ap.error(f"--sampled-top-k must be comma-separated integers, got {args.sampled_top_k!r}")
-    if not sampled_top_ks or any(k < 0 or k > 256 for k in sampled_top_ks):
-        ap.error("--sampled-top-k needs integers in 0..256 (kMaxCand=256)")
-    if len(set(sampled_top_ks)) != len(sampled_top_ks):
-        ap.error(f"--sampled-top-k must not contain duplicate integers, got {args.sampled_top_k!r}")
+        sections = csv_values(args.sections, "--sections", allowed=SECTIONS)
+        modes = csv_values(args.modes, "--modes", allowed=MODES) if args.modes is not None else list(MODES)
+        sampled_modes = modes if args.modes is not None else ["balanced", "speed"]
+        kv_default = normalize_kv(args.kv)
+        if kv_default not in KV_TYPES:
+            raise ValueError(f"Expected --kv in {KV_TYPES}")
+        kv_arms = csv_values(kv_default if args.kv_arms is None else args.kv_arms, "--kv-arms", normalize_kv, KV_TYPES)
+        longctx_lens = csv_values(args.longctx_lens, "--longctx-lens", int)
+        sampled_top_ks = csv_values(args.sampled_top_k, "--sampled-top-k", int, range(257))
+        cards = csv_values(args.cards, "--cards", int)
+        if min(cards) < 0 or args.ctx <= 0 or args.timeout_s <= 0 or min(longctx_lens) <= 0:
+            raise ValueError("Expected valid cards, positive contexts and timeout")
+        if "longctx" in sections and min(longctx_lens) < 128 + 2 + 64:
+            raise ValueError("Long context requires at least 128 filler, needle, question and 64 spare tokens")
+        for name, limit in (("ood", 256), ("sampled", 192), ("toolcall", 384)):
+            if name in sections and args.ctx <= limit:
+                raise ValueError(f"{name} requires space for a prompt and {limit} output tokens")
+        if "golden" in sections and args.ctx < 4100:
+            raise ValueError("Golden requires room for 4096 input and 4 output tokens")
+        if args.golden_manifest is not None and "golden" not in sections:
+            raise ValueError("A golden manifest requires the golden section")
+        for table, count in [(OOD_PROMPTS, 12), (TOOLCALL_PROMPTS, 6)]:
+            if len(table) != count or len({r[0] for r in table}) != count:
+                raise ValueError("Incomplete matrix or duplicate workload labels")
+        binary_sha = file_sha256_prefix(args.binary)
+        model_sha, draft_sha = file_sha256_prefix(args.model), file_sha256_prefix(args.draft)
+        if not binary_sha or not model_sha or (args.draft is not None and not draft_sha):
+            raise ValueError("Missing binary, target or draft model")
+        expected = read_golden(args.golden_manifest, model_sha, draft_sha) if args.golden_manifest is not None else None
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        ap.error(str(exc))
+
+    counts = {
+        "golden": len(GOLDEN_LIMITS) + 3 + int(bool(args.draft)),
+        "ood": len(modes) * len(OOD_PROMPTS),
+        "sampled": len(sampled_modes) * len(sampled_top_ks) * len(OOD_PROMPTS),
+        "longctx": len(kv_arms) * len(longctx_lens),
+        "toolcall": len(TOOLCALL_PROMPTS),
+    }
+    coverage = {s: dict(planned=counts[s], evaluated=0, qualified=0, oom=0, unsupported=0) for s in sections}
 
     cursor = journal_cursor()
     check_idle()
@@ -805,31 +908,32 @@ def main() -> int:
     log_dir = Path(tempfile.mkdtemp(prefix="bench_muse_suite_"))
     print(f"BENCH_MUSE_SUITE_START model={os.path.basename(args.model)} kv={kv_default} cards={args.cards} log_dir={log_dir}", flush=True)
 
-    golden_map = dict(BUILTIN_GOLDEN)
-    if args.golden_manifest and os.path.isfile(args.golden_manifest):
-        golden_map.update(json.loads(Path(args.golden_manifest).read_text()))
-    expected_shas: dict[str, str] = {}
-    base_name = os.path.basename(args.model)
-    for key, shas in golden_map.items():
-        if key in base_name:
-            expected_shas = shas
-            break
+    legacy = next((v for k, v in BUILTIN_GOLDEN.items() if k in os.path.basename(args.model)), {})
 
     receipt: dict[str, Any] = {
         "model": args.model,
+        "model_sha256": model_sha,
+        "draft_sha256": draft_sha,
+        "golden_manifest_sha256": file_sha256_prefix(args.golden_manifest),
         "model_bytes": os.path.getsize(args.model) if os.path.isfile(args.model) else 0,
         "draft": args.draft,
         "binary": args.binary,
-        "binary_sha256": file_sha256_prefix(args.binary),
+        "binary_sha256": binary_sha,
         "cards": args.cards,
         "kv_default": kv_default,
         "modes": modes,
+        "sampled_modes": sampled_modes,
+        "requested_sections": sections,
+        "kv_arms": kv_arms,
+        "longctx_lens": longctx_lens,
+        "ctx": args.ctx,
+        "effort": args.effort,
         "sampled_top_k": sampled_top_ks,
         "log_dir": str(log_dir),
         "sections": {},
         "compressed_kv": [],
         "total_new_gpu_faults": 0,
-        "pass": True,
+        "pass": False,
     }
     total_faults = 0
 
@@ -848,41 +952,60 @@ def main() -> int:
                 ("P2048_prose", p2k, 4),
                 ("P4096_prose", p4k, 4),
             ]
+            prompts = {label: sha_ids(ids) for label, ids, _ in jobs}
+            if args.draft:
+                prompts[DF2_LABEL] = prompts["math"]
+            if expected and any(prompts[k] != v["prompt_sha256"] for k, v in expected.items()):
+                ap.error("Golden prompt IDs differ from manifest")
             a1 = run_worker_arm(args.binary, args.model, None, args.ctx, "f16", "lossless", args.cards, None, jobs, cursor, args.timeout_s, log_dir / "golden_plain_a.log")
             a2 = run_worker_arm(args.binary, args.model, None, args.ctx, "f16", "lossless", args.cards, None, jobs[:3], cursor, args.timeout_s, log_dir / "golden_plain_b.log")
             total_faults += a1["fault_hits"] + a2["fault_hits"]
-            shas = {k: v["sha12"] for k, v in a1["jobs"].items()}
-            ok = (
-                a1["ok"]
-                and a2["ok"]
-                and all(a1["jobs"][k]["sha12"] == a2["jobs"][k]["sha12"] for k in ("code", "math", "prose"))
-            )
-            if expected_shas:
-                for k in ("code", "math", "prose", "P2048_prose", "P4096_prose"):
-                    if k in expected_shas and shas.get(k) != expected_shas[k]:
-                        ok = False
+            observed = dict(a1["jobs"])
+            c = coverage["golden"]
+            plain_a = account(c, a1, jobs)
+            plain_b = account(c, a2, jobs[:3])
+            repeatable = {
+                k: a1["jobs"][k]["gen_ids"] == a2["jobs"][k]["gen_ids"]
+                if k in a1["jobs"] and k in a2["jobs"] else None
+                for k in ("code", "math", "prose")
+            }
+            ok = plain_a and plain_b and all(repeatable.values())
             df2_arm = None
             df2_parity = None
             if args.draft:
+                draft_jobs = [("math", tok_cache["math"], 128)]
                 df2_arm = run_worker_arm(
                     args.binary, args.model, args.draft, args.ctx, "f16", "lossless",
-                    args.cards, None, [("math", tok_cache["math"], 128)], cursor,
+                    args.cards, None, draft_jobs, cursor,
                     args.timeout_s, log_dir / "golden_df2_ll.log", ["--spec", "15"],
                 )
                 total_faults += df2_arm["fault_hits"]
-                ok = ok and df2_arm["ok"]
-                if df2_arm["ok"] and a1["ok"]:
-                    df2_ids = df2_arm["jobs"]["math"]["gen_ids"]
+                complete = account(c, df2_arm, draft_jobs)
+                if complete and plain_a:
+                    observed[DF2_LABEL] = df2_arm["jobs"]["math"]
+                    df2_ids = observed[DF2_LABEL]["gen_ids"]
                     plain_ids = a1["jobs"]["math"]["gen_ids"]
-                    df2_parity = (df2_ids == plain_ids[: len(df2_ids)])
-                    ok = ok and df2_parity
-                    if "df2_ll_math_g128" in expected_shas:
-                        ok = ok and (df2_arm["jobs"]["math"]["sha12"] == expected_shas["df2_ll_math_g128"])
+                    df2_parity = df2_ids == plain_ids[:128]
+                ok = ok and df2_parity is True
+            independent = legacy_match = None
+            if expected:
+                independent = all(k in observed and all(observed[k][field] == value for field, value in ref.items())
+                                  for k, ref in expected.items())
+                ok = ok and independent
+            elif legacy:
+                legacy_match = all(k in observed and observed[k]["sha12"] == legacy[k] for k in prompts)
+                ok = ok and legacy_match
+            if not ok:
+                c["qualified"] = 0  # Golden acceptance is joint across both repeats and any draft.
             receipt["sections"]["golden"] = {
                 "pass": ok,
-                "headline": f"ok={ok} df2_parity={df2_parity} shas={shas}",
-                "expected": expected_shas,
-                "df2_parity": df2_parity,
+                "headline": f"repeatable={all(repeatable.values())} independent={independent} "
+                            f"legacy_sha12={legacy_match} df2_math_prefix={df2_parity}",
+                "expected": expected,
+                "independent_match": independent,
+                "legacy_sha12_match": legacy_match,
+                "repeatable": repeatable,
+                "df2_math_prefix_match": df2_parity,
                 "plain_a": strip_ids(a1),
                 "plain_b": strip_ids(a2),
                 "df2_ll": strip_ids(df2_arm) if df2_arm else None,
@@ -896,7 +1019,7 @@ def main() -> int:
             for mode in modes:
                 arm = run_worker_arm(args.binary, args.model, args.draft, args.ctx, kv_default, mode, args.cards, None, jobs, cursor, args.timeout_s, log_dir / f"ood_{kv_default}_{mode}.log")
                 total_faults += arm["fault_hits"]
-                ok = ok and arm["ok"]
+                ok = account(coverage["ood"], arm, jobs) and ok
                 by_cat: dict[str, list[float]] = {"overall": [], "std": [], "ood": [], "code": [], "math": [], "prose": []}
                 for lbl, grp, cat, _ in OOD_PROMPTS:
                     if lbl in arm["jobs"]:
@@ -923,7 +1046,7 @@ def main() -> int:
             s_out: dict[str, Any] = {}
             ok = True
             headlines = []
-            for mode in [m for m in modes if m != "lossless"] or modes[:1]:
+            for mode in sampled_modes:
                 for top_k in sampled_top_ks:
                     arm_key = f"{mode}_topk{top_k}"
                     # top_k == 0 keeps Path::TopP (--top-k omitted); top_k > 0 selects Path::TopK (kMaxCand=256).
@@ -936,10 +1059,10 @@ def main() -> int:
                         log_dir / f"sampled_{kv_default}_{mode}_topk{top_k}.log", sample_args,
                     )
                     total_faults += arm["fault_hits"]
-                    ok = ok and arm["ok"]
+                    complete = account(coverage["sampled"], arm, jobs)
                     ds = [j["decode_tok_s"] for j in arm["jobs"].values()]
                     d2 = [j["distinct_2"] for j in arm["jobs"].values()]
-                    nonempty = all(j["gen_tokens"] > 0 for j in arm["jobs"].values()) if arm["ok"] else False
+                    nonempty = complete and all(j["gen_tokens"] > 0 for j in arm["jobs"].values())
                     ok = ok and nonempty
                     path_name = "TopP" if top_k == 0 else "TopK"
                     observed_path, sampler_counters = parse_sampled_observed_path(
@@ -969,6 +1092,9 @@ def main() -> int:
                 extra = {"B70_MUSE_HYBRID_KV": "1", "B70_MUSE_HOST_EMBED": "1"} if kv == "q8_0" else None
                 for clen in longctx_lens:
                     if kv == "f16" and clen > 262144:
+                        f16_rows.append(dict(section="longctx", kv=kv, mode=mode_lc, ctx=clen, status="UNSUPPORTED"))
+                        coverage["longctx"]["unsupported"] += 1
+                        ok = False
                         continue
                     filler_len = max(128, clen - 80 - len(n_toks) - len(q_toks))
                     body = make_unique_filler(tok_cache["prose"], filler_len)
@@ -976,9 +1102,10 @@ def main() -> int:
                     prompt_ids = body[:mid] + n_toks + body[mid:] + q_toks
                     if len(prompt_ids) > clen - 64:
                         raise ValueError(f"NIAH prompt too long ({len(prompt_ids)} > {clen - 64}) for ctx={clen}")
+                    lc_jobs = [("niah_50", prompt_ids, 192)]
                     arm = run_worker_arm(
                         args.binary, args.model, None, clen, kv, mode_lc, args.cards, extra,
-                        [("niah_50", prompt_ids, 192)], cursor, max(args.timeout_s, 600),
+                        lc_jobs, cursor, max(args.timeout_s, 600),
                         log_dir / f"longctx_{kv}_{clen}.log",
                     )
                     total_faults += arm["fault_hits"]
@@ -996,6 +1123,8 @@ def main() -> int:
                         row["prefill_tok_s"] = jr["prefill_tok_s"]
                         row["decode_tok_s"] = jr["decode_tok_s"]
                         row["niah_hit"] = needle in reply_txt
+                        for key in ("prompt_sha256", "sha256", "gen_tokens", "gen_limit", "eos"):
+                            row[key] = jr[key]
                         row["reply_preview"] = reply_txt[:120]
                         row["raw_preview"] = raw_txt[:120]
                         row["metric"] = f"P={jr['prefill_tok_s']} D={jr['decode_tok_s']} niah={row['niah_hit']}"
@@ -1007,6 +1136,11 @@ def main() -> int:
                         row["metric"] = f"ERR={str(arm['error'])[:80]}"
                     else:
                         row["metric"] = "OOM_SKIP"
+                    passed = account(coverage["longctx"], arm, lc_jobs, {"niah_50"} if row.get("niah_hit") else set())
+                    if not passed:
+                        ok = False
+                        if not arm["oom_skip"]:
+                            row["status"] = "FAIL"
                     if kv == "f16":
                         f16_rows.append(row)
                     else:
@@ -1023,14 +1157,13 @@ def main() -> int:
             tc_mode = "balanced" if "balanced" in modes else modes[0]
             arm = run_worker_arm(args.binary, args.model, args.draft, args.ctx, kv_default, tc_mode, args.cards, None, tjobs, cursor, args.timeout_s, log_dir / "toolcall.log")
             total_faults += arm["fault_hits"]
-            jv, sp, evaluated = 0, 0, 0
+            jv, sp = 0, 0
             details: dict[str, Any] = {}
             for name, kind, _ in TOOLCALL_PROMPTS:
                 if name in arm["jobs"]:
                     jr = arm["jobs"][name]
                     raw_txt = decode_tokens(args.binary, args.model, jr["gen_ids"], env_tok, eos=jr["eos"])
                     reply_txt = extract_user_reply(raw_txt)
-                    evaluated += 1
                     is_json, is_ok = validate_toolcall_output(kind, reply_txt)
                     jv += int(is_json)
                     sp += int(is_ok)
@@ -1038,7 +1171,7 @@ def main() -> int:
                         "json_valid": is_json, "schema_pass": is_ok,
                         "text": reply_txt[:200], "raw_preview": raw_txt[:140],
                     }
-            tc_ok = arm["ok"] and (evaluated == len(TOOLCALL_PROMPTS)) and (sp == len(TOOLCALL_PROMPTS))
+            tc_ok = account(coverage["toolcall"], arm, tjobs, {k for k,v in details.items() if v["schema_pass"]})
             receipt["sections"]["toolcall"] = {
                 "pass": tc_ok,
                 "headline": f"json_valid={jv}/{len(TOOLCALL_PROMPTS)} schema_pass={sp}/{len(TOOLCALL_PROMPTS)}",
@@ -1057,11 +1190,20 @@ def main() -> int:
         receipt["pass"] = False
 
     receipt["total_new_gpu_faults"] = total_faults
-    receipt["pass"] = (total_faults == 0) and not receipt.get("fault_abort") and all(
-        v.get("pass", False) for v in receipt["sections"].values()
-    )
-    Path(args.out_json).write_text(json.dumps(receipt, indent=2) + "\n")
-    Path(args.out_md).write_text(render_md(receipt))
+    for key, c in coverage.items():
+        result = receipt["sections"].setdefault(key, {"pass": False, "headline": "Not completed"})
+        result["coverage"] = c
+        complete = c["planned"] == c["evaluated"] == c["qualified"] > 0 and not (c["oom"] or c["unsupported"])
+        result["pass"] = complete and result["pass"] is True
+        skipped = c["oom"] + c["unsupported"]
+        partial = skipped > 0 and skipped + c["qualified"] == c["planned"]
+        result["status"] = "PASS" if result["pass"] else ("PARTIAL" if partial else "FAIL")
+    states = {v["status"] for v in receipt["sections"].values()}
+    clean = (total_faults == 0 and not receipt.get("fault_abort") and set(receipt["sections"]) == set(sections))
+    receipt["pass"] = clean and states == {"PASS"}
+    receipt["status"] = "FAIL" if not clean or "FAIL" in states else ("PASS" if receipt["pass"] else "PARTIAL")
+    Path(args.out_json).write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    Path(args.out_md).write_text(render_md(receipt), encoding="utf-8")
     print(f"BENCH_MUSE_SUITE_DONE pass={receipt['pass']} faults={total_faults} log_dir={log_dir} json={args.out_json} md={args.out_md}", flush=True)
     return 0 if receipt["pass"] else 1
 
