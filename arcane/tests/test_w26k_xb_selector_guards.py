@@ -1522,11 +1522,19 @@ class TestDispatchGuardsAndFallbacks(unittest.TestCase):
 
         # 4. GDN ssm_out: rows prepared only when xb_prefill_ok and xb_rows succeed; consumer checks gdn_out_rows.x,
         # else q8p rows, else out_rot / xe_gdn_out / generic try_q8p_prefill -> launch_output_projection.
-        m_cons = re.search(r"if \(gdn_out_rows\.x\) \{\s*xb_project\(q, lw\.ssm_out", gn)
+        # Wide dispatch grew past the old character window. Bound the search
+        # by the GDN function so a projection in a later function cannot match.
+        # Skip the braced default argument before matching the function body.
+        signature = gn.index("void run_gdn_block_rank(")
+        args_end = matching_delim(gn, gn.index("(", signature), "(", ")")
+        gdn = extract_block_after(gn[args_end:], ")")
+        m_cons = re.search(r"if \(gdn_out_rows\.x\) \{\s*xb_project\(q, lw\.ssm_out", gdn)
         self.assertIsNotNone(m_cons)
-        gdn_out_consumer = gn[m_cons.start():m_cons.start() + 3200]
-        for frag in ("xb_project(q, lw.ssm_out", "else if (gdn_out_q8p.x)", "launch_output_projection("):
-            self.assertIn(frag, gdn_out_consumer)
+        consumer = gdn[m_cons.start():]
+        self.assertIn("else if (gdn_out_q8p.x)", consumer)
+        fallback = consumer[consumer.index("else if (gdn_out_q8p.x)"):]
+        self.assertRegex(fallback, r"else\s*\{\s*if\s*\(!try_q8p_prefill\(q, rk\.tree_active, lw\.ssm_out,[^;]+\)\)\s*"
+                                  r"launch_output_projection\(q, lw\.ssm_out, rk\.d_gdn_norm, p_out,")
 
         # 5. Shexp plain gate/up: Q8P prefill plane -> XB -> launch_gemm_normed_xmx.
         pos_sgu = gn.find("else if (const XbRows a = xb_prefill_ok(q, rk.tree_active, lw.w_gate_shexp, rk.d_gate, 2 * sff")
