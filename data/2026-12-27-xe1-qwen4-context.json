@@ -1,0 +1,333 @@
+{
+  "lab_base": "91524a8f3a",
+  "lab_patch": "470ab1611b",
+  "desktop_test": "277194f",
+  "launcher": "Arcane-Xe1-Qwen4-2K",
+  "old_worker_sha256": "9bb202e8d6a49b02c72e81f6f8f8a93fceb3632986fcbac9f7f04d4ab4e0dca9",
+  "worker_sha256": "e289c53fb7f119e11e77a67516bc901ae3b2ba86959b4652cf607512cfea02b3",
+  "reference_sha256": "b59502fee385928ab8e134b3e7c9f403584ac91cc84f17161a3921df983f639f",
+  "selected_arl_s_matching": 48,
+  "windows_desktop_passes": 705,
+  "tests": [
+    {
+      "request": 512,
+      "active": 512,
+      "kv_bytes": 10485760,
+      "allocated": 24294183536,
+      "scratch": 129484912,
+      "qsa_state": 0,
+      "checks": [
+        "@@READY arch=qwen4exp ctx=512 kv=f16 vocab=248320 eos=248046 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=qwen4exp mode=lossless",
+        "@@ERR bad_request prompt of 513 tokens does not fit the context (512 positions left)",
+        "PASS 512 context, 5 serial CPU predictions and overflow rejection",
+        "PASS 7 chat templates, 11 requests, 95 greedy IDs, plus 5 repeated IDs with 101 tokens restored"
+      ],
+      "prefix_next_ids": [
+        220,
+        2972,
+        220,
+        248044,
+        248044
+      ]
+    },
+    {
+      "request": 1024,
+      "active": 1024,
+      "kv_bytes": 20971520,
+      "allocated": 24304669296,
+      "scratch": 129484912,
+      "qsa_state": 0,
+      "checks": [
+        "@@READY arch=qwen4exp ctx=1024 kv=f16 vocab=248320 eos=248046 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=qwen4exp mode=lossless",
+        "@@ERR bad_request prompt of 1025 tokens does not fit the context (1024 positions left)",
+        "PASS 1024 context, 11 serial CPU predictions and overflow rejection",
+        "PASS 7 chat templates, 11 requests, 95 greedy IDs, plus 5 repeated IDs with 101 tokens restored"
+      ],
+      "prefix_next_ids": [
+        220,
+        2972,
+        220,
+        248044,
+        248044,
+        21,
+        36,
+        1822,
+        13,
+        198,
+        248044
+      ]
+    },
+    {
+      "request": 4096,
+      "active": 2048,
+      "kv_bytes": 41943040,
+      "allocated": 24325640816,
+      "scratch": 129484912,
+      "qsa_state": 0,
+      "checks": [
+        "@@READY arch=qwen4exp ctx=2048 kv=f16 vocab=248320 eos=248046 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=qwen4exp mode=lossless",
+        "@@ERR bad_request prompt of 2049 tokens does not fit the context (2048 positions left)",
+        "PASS 2048 context, 22 serial CPU predictions and overflow rejection",
+        "PASS 7 chat templates, 11 requests, 95 greedy IDs, plus 5 repeated IDs with 101 tokens restored"
+      ],
+      "replay": {
+        "peak_rss": 25889603584,
+        "min_free": 26628505600,
+        "min_commit": 8860123136,
+        "rc": 0,
+        "wall_s": 204.11,
+        "worker_s": 188.61
+      },
+      "full_ms": 75760.8,
+      "restored_ms": 11.54,
+      "restored": 2044,
+      "device_first_ids": [
+        19,
+        19
+      ],
+      "resident": "one worker, one slot, greedy, FP16 KV",
+      "prefix_next_ids": [
+        220,
+        2972,
+        220,
+        248044,
+        248044,
+        21,
+        36,
+        1822,
+        13,
+        198,
+        248044,
+        220,
+        15,
+        23,
+        12244,
+        220,
+        248044,
+        248044,
+        303,
+        279,
+        10663,
+        248068
+      ]
+    }
+  ],
+  "desktop": {
+    "desk-long": {
+      "metrics": {
+        "peak_rss": 25327132672,
+        "min_free": 27003994112,
+        "min_commit": 9343066112,
+        "rc": 0,
+        "wall_s": 61.593,
+        "worker_s": 61.078
+      },
+      "checks": [
+        "PASS local model ready",
+        "PASS worker accepted a 2048-token context",
+        "PASS same worker and completed exchange long prompt",
+        "PASS nonempty visible answer long prompt",
+        "PASS prompt reached the second half of the context",
+        "PASS same worker and completed exchange middle lookup",
+        "PASS nonempty visible answer middle lookup",
+        "PASS worker retained the long prompt and restored its prefix",
+        "PASS same worker and completed exchange early lookup",
+        "PASS nonempty visible answer early lookup",
+        "PASS worker reused the original prompt again",
+        "PASS local replies match expected answers"
+      ],
+      "load_ms": 17793,
+      "turns": [
+        {
+          "label": "long prompt",
+          "first_ms": 37366,
+          "done_ms": 37832,
+          "prompt_tokens": 1144,
+          "reused": 0,
+          "generated": 4,
+          "answer": "**47**",
+          "expected": "47",
+          "correct": true
+        },
+        {
+          "label": "middle lookup",
+          "first_ms": 1218,
+          "done_ms": 1803,
+          "prompt_tokens": 1176,
+          "reused": 1148,
+          "generated": 5,
+          "answer": "**158**",
+          "expected": "158",
+          "correct": true
+        },
+        {
+          "label": "early lookup",
+          "first_ms": 1001,
+          "done_ms": 1453,
+          "prompt_tokens": 1205,
+          "reused": 1181,
+          "generated": 4,
+          "answer": "**Avery**",
+          "expected": "Avery",
+          "correct": true
+        }
+      ]
+    },
+    "short-1024": {
+      "metrics": {
+        "peak_rss": 25284210688,
+        "min_free": 27696947200,
+        "min_commit": 9842888704,
+        "rc": 0,
+        "wall_s": 15.844,
+        "worker_s": 15.313
+      },
+      "checks": [
+        "PASS local model ready",
+        "PASS same worker and completed exchange arithmetic",
+        "PASS nonempty visible answer arithmetic",
+        "PASS same worker and completed exchange arithmetic follow-up",
+        "PASS nonempty visible answer arithmetic follow-up",
+        "PASS same worker and completed exchange geography",
+        "PASS nonempty visible answer geography",
+        "PASS same worker and completed exchange geography follow-up",
+        "PASS nonempty visible answer geography follow-up",
+        "PASS local replies match expected answers"
+      ],
+      "load_ms": 8410,
+      "turns": [
+        {
+          "label": "arithmetic",
+          "first_ms": 1218,
+          "done_ms": 1428,
+          "prompt_tokens": 37,
+          "reused": 0,
+          "generated": 2,
+          "answer": "63",
+          "expected": "63",
+          "correct": true
+        },
+        {
+          "label": "arithmetic follow-up",
+          "first_ms": 880,
+          "done_ms": 1080,
+          "prompt_tokens": 64,
+          "reused": 39,
+          "generated": 2,
+          "answer": "71",
+          "expected": "71",
+          "correct": true
+        },
+        {
+          "label": "geography",
+          "first_ms": 1244,
+          "done_ms": 1330,
+          "prompt_tokens": 37,
+          "reused": 0,
+          "generated": 1,
+          "answer": "Paris",
+          "expected": "Paris",
+          "correct": true
+        },
+        {
+          "label": "geography follow-up",
+          "first_ms": 895,
+          "done_ms": 998,
+          "prompt_tokens": 64,
+          "reused": 38,
+          "generated": 1,
+          "answer": "Seine",
+          "expected": "Seine",
+          "correct": true
+        }
+      ]
+    },
+    "swap-2048": {
+      "metrics": {
+        "peak_rss": 24910299136,
+        "min_free": 27492478976,
+        "min_commit": 9376276480,
+        "rc": 0,
+        "wall_s": 21.86,
+        "worker_s": 21.344
+      },
+      "checks": [
+        "PASS initial worker ready for handoff",
+        "PASS stop releases streaming worker",
+        "PASS replacement worker ready",
+        "PASS replacement worker completes a turn",
+        "PASS replacement answers correctly",
+        "PASS unload releases replacement worker"
+      ]
+    },
+    "packaged": {
+      "metrics": {
+        "peak_rss": 25285275648,
+        "min_free": 27830317056,
+        "min_commit": 9936982016,
+        "rc": 0,
+        "wall_s": 16.859,
+        "worker_s": 16.343
+      },
+      "checks": [
+        "PASS local model ready",
+        "PASS same worker and completed exchange arithmetic",
+        "PASS nonempty visible answer arithmetic",
+        "PASS same worker and completed exchange arithmetic follow-up",
+        "PASS nonempty visible answer arithmetic follow-up",
+        "PASS same worker and completed exchange geography",
+        "PASS nonempty visible answer geography",
+        "PASS same worker and completed exchange geography follow-up",
+        "PASS nonempty visible answer geography follow-up",
+        "PASS local replies match expected answers"
+      ],
+      "load_ms": 9901,
+      "turns": [
+        {
+          "label": "arithmetic",
+          "first_ms": 1208,
+          "done_ms": 1406,
+          "prompt_tokens": 37,
+          "reused": 0,
+          "generated": 2,
+          "answer": "63",
+          "expected": "63",
+          "correct": true
+        },
+        {
+          "label": "arithmetic follow-up",
+          "first_ms": 848,
+          "done_ms": 1047,
+          "prompt_tokens": 64,
+          "reused": 39,
+          "generated": 2,
+          "answer": "71",
+          "expected": "71",
+          "correct": true
+        },
+        {
+          "label": "geography",
+          "first_ms": 1195,
+          "done_ms": 1291,
+          "prompt_tokens": 37,
+          "reused": 0,
+          "generated": 1,
+          "answer": "Paris",
+          "expected": "Paris",
+          "correct": true
+        },
+        {
+          "label": "geography follow-up",
+          "first_ms": 888,
+          "done_ms": 976,
+          "prompt_tokens": 64,
+          "reused": 38,
+          "generated": 1,
+          "answer": "Seine",
+          "expected": "Seine",
+          "correct": true
+        }
+      ]
+    }
+  }
+}

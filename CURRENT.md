@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 28 (UTC) **[Windows Xe1 Qwen4-35B Desktop preview at 2,048 tokens](notes/windows-xe-lpg/2026-12-27-qwen4-context.md).** The private worker matched 22 CPU predictions and the 95 short reference IDs. On the 265K, extending FP16 KV from 512 to 2,048 added 30 MiB. A 1,144-token log took 37.37 s to first answer text, followed by 1.22 s and 1.00 s for two correct follow-ups. The standard Xe-LPG worker remains unchanged. [Measurements](data/2026-12-27-xe1-qwen4-context.json)
+  - models: Codex
+  - playbook: no-change(existing isolation and exact-token checks apply)
+
 - Dec 27 (UTC) **Wave-2AO — Muse Glimmer 1.5 `256K–1M` Long-Context (`EsimdGqa16M1S8Kernel` + Optional `compressed-kv:39xf16+13xfp4`, `steve-b70s`, `1× Arc Pro B70` card 0, `TOTAL_NEW_GPU_FAULTS=0`) — `262K` Decode `+21.52%` (`24.50→29.77`), `131K` `+9.06%`/`+6.23%`, `512K` NIAH PASS (`15.39 GiB`), `1M` Smoke (`17.22 GiB`), `Q5 S=8×262K` Unlocked (`195.51 tok/s` / `28.83 GiB`):**
   - models: opus=claude-opus-5-6(2ao-impl) kimi=k3.2-flash(2ao-tests,2ao-bench) astra=gpt-6.3-astra(high-audit) carbon=pro(2ao-scout,2ao-audit,4c-scout)
   - playbook: updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)
