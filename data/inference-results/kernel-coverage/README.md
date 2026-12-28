@@ -6,7 +6,9 @@ Use these tables to choose inputs for standalone performance and correctness tes
 
 ## December 28, 2026 UTC census
 
-The [pinned input catalog](https://github.com/steveseguin/ml-bottleneck/blob/44abcd380627fa66f691a080a9d3f4d62c9ff56c/data/checkpoints/catalog.json) lists source revisions and verified files. The scan matched 2,437,383 projection entries in 1,591 groups. It recognized projections in 658 of 784 distinct Safetensors inventories and all 37 GGUF variants. The GGUF table lists zero-based block IDs for each group. For Qwen4 UD-Q4_K_XL, the 40 gate and up blocks each split into 24 Q4_K and 16 Q5_K tensors. The down path contains 24 Q6_K and 16 Q5_K tensors. Muse INT4 uses Q4_K for all 52 blocks of each listed projection.
+The [pinned input catalog](https://github.com/steveseguin/ml-bottleneck/blob/39060b03ec067731b60adc18ca1ae2a55a6034f7/data/checkpoints/catalog.json) lists source revisions and verified files. The scan matched 2,459,023 projection entries in 1,814 groups. It recognized projections in 658 of 784 distinct Safetensors inventories and all 102 GGUF variants across 25 targets. The GGUF table lists zero-based block IDs for each group. For Qwen4 UD-Q4_K_XL, the 40 gate and up blocks each split into 24 Q4_K and 16 Q5_K tensors. The down path contains 24 Q6_K and 16 Q5_K tensors. Muse INT4 uses Q4_K for all 52 blocks of each listed projection.
+
+The Qwen3.8 Flash Next UD-Q4 and UD-Q5 headers did not reconcile with the declared file lengths. They remain excluded. Q8_0 passed. The [Xe1 receipt](../../../arcane/tests/xe_lpg_265k/README.md) uses the Qwen4 shape mix to select separate prefill schedules. Xe2 still needs measured, target-specific passes before changing its dispatcher.
 
 ## Where to start
 
