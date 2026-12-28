@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh [out_path] — Compile one SYCL/ESIMD binary (G31 by default) from eight TUs
+# build.sh [out_path] — Compile one SYCL/ESIMD binary (G31 by default) from nine TUs
 # compiled in parallel (B70_COMPILE_JOBS, default 2) and linked with a per_source device-code split:
 #   - inkling2_tu.o       : Inkling-2-Mini (Inkling2Graph 1x/TP2/TP4 + DFlash-2/Vision/prefix cache, Inkling2WideGraph B<=32)
 #   - qwen4_tu.o          : Qwen4 (qwen4exp; GGUF + safetensors)
@@ -8,8 +8,9 @@
 #   - other_models_tu.o   : Gemma4, Llama/Qwen2/Qwen3/Phi3 (+ shared XeBit4 runtime switches)
 #   - mla_moe_tu.o        : MLA + sparse MoE (deepseek2 / glm4moelite: DeepSeek-Coder-V2-Lite, GLM-4.7-Flash; Wave-16B)
 #   - muse_tu.o           : Muse Glimmer 1.5 (text)
+#   - nemochonk_tu.o      : NemoChonk-Nano-95B-A7B (host-RAM MXFP4 experts; Wave-NC1)
 #   - b70_engine_main.o   : unified CLI / --serve loop / tokenizer / UniversalEngine dispatch (host only, no kernels)
-# B70_DYNAMIC_PACKS=1 links shared device images, seven family libraries and a host-only executable.
+# B70_DYNAMIC_PACKS=1 links shared device images, eight family libraries and a host-only executable.
 # B70_STATIC_PACKS=1 forces the original unified build even if dynamic packs were requested.
 # B70_REUSE_OBJ=1 reuses an object whose source and every header it included (the compiler's own -MMD list, kept
 # beside the object as <obj>.d) are older than it AND whose <obj>.stamp (compiler + ocloc identity, flags incl.
@@ -178,7 +179,7 @@ if [ "$DYNAMIC_PACKS" = 1 ]; then
   INCLUDE_FLAGS+=("-I$HERE/src")
   HOST_FLAGS=(-fno-sycl -O2 -std=c++20 -Wall -Wextra -fp-model=precise -ffp-contract=off -Wno-overriding-option
               -isystem "$ONEAPI_ROOT/include" -DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING)
-  # The C entry point returns C++ objects. A layout, toolchain or flags change invalidates all eight TUs.
+  # The C entry point returns C++ objects. A layout, toolchain or flags change invalidates all nine TUs.
   ABI_ID="$(
     {
       printf '%s\n' "$SYCL_TARGETS" "${COMMON_FLAGS[*]}" "${HOST_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
@@ -299,6 +300,7 @@ TUS=(
   "mla_moe|$HERE/src/models/mla_moe_tu.cpp|$OBJ_DIR/mla_moe_tu.o|MLA + MoE (deepseek2 / glm4moelite) graph"
   "lfm3|$HERE/src/models/lfm3_tu.cpp|$OBJ_DIR/lfm3_tu.o|LFM3 / LFM2 / LFM2-VL hybrid graph"
   "muse|$HERE/src/models/muse_tu.cpp|$OBJ_DIR/muse_tu.o|Muse Glimmer 1.5 text graph"
+  "nemochonk|$HERE/src/models/nemochonk_tu.cpp|$OBJ_DIR/nemochonk_tu.o|NemoChonk (host-RAM MXFP4 experts) graph"
   "main|$HERE/tools/b70_engine.cpp|$OBJ_DIR/b70_engine_main.o|b70_engine.cpp CLI + UniversalEngine dispatch (host only)"
 )
 LOG_DIR="$OBJ_DIR/logs"

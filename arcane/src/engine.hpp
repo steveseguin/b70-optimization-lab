@@ -8,6 +8,7 @@
 //   - Qwen35Graph : qwen35 (9B/27B) & qwen35moe (35B-A3B)(1x/2x/4x TP/EP, 3:1 GDN+Full Attn, XMX prefill)
 //   - Qwen4Graph  : qwen4exp (Qwen4-35B-A3B)             (1x/2x/4x TP/EP, HC=4, PLE, GDN+QSA, MoE XMX, MTP)
 //   - MlaMoeGraph : deepseek2 / glm4moelite (DeepSeek-Coder-V2-Lite, GLM-4.7-Flash; 1x/2x/4x TP, absorbed MLA)
+//   - NemoChonkGraph  : nemochonk (NemoChonk-Nano-95B-A7B; 1x, HC-3, GDP + MQA/DSA, host-RAM MXFP4 experts)
 //   - DeepSeek41Graph : deepseek41 (DeepSeek-V4.1-Flash 748B-A16B; 6x EP, HC=4, CSA/HCA sparse attention, Engram)
 
 #include "dispatch_m.hpp"
@@ -326,6 +327,11 @@ public:
 #endif
                 graph = ARCANE_ENGINE_OP(make_muse_glimmer_graph)(
                     gguf, cards, max_ctx, q8_kv, wide_slots, dflash_dir, spec_k);
+            } else if (cfg.arch == "nemochonk") {
+                // Raw num_slots: the graph refuses anything but one slot instead of running a clamped count.
+                if (mtp_draft > 0 || mtp_adaptive.enabled)
+                    throw std::invalid_argument("nemochonk has no MTP drafting yet (Wave-NC3)");
+                graph = ARCANE_ENGINE_OP(make_nemochonk_graph)(gguf, cards, max_ctx, q8_kv, num_slots);
             } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
                 graph = ARCANE_ENGINE_OP(make_qwen35_graph)(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moelite") {

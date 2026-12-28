@@ -94,8 +94,9 @@ struct Golden {
     const char* sha256;
 };
 
-// Frozen Wave-2AM golden hashes matching arcane/include/kernels/registry/packed_bytes_v0_sha256.json.
-static constexpr Golden kGolden[24] = {
+// Frozen golden hashes matching arcane/include/kernels/registry/packed_bytes_v0_sha256.json:
+// 24 Pilot #1 (12 types x 2 shapes) + 2 NemoChonk MXFP4 / Pilot #2 consumer vectors (26 total).
+static constexpr Golden kGolden[26] = {
     {xt::kGgmlIq1M,   16, 256,  896, "5117fd54e477111ccf70e4af0421dcaab05bb214c3f697d2fb48157707d31013"},
     {xt::kGgmlIq1M,   32, 512, 3584, "63430e00fd17fa4a703f9c444d79ec66ce97d0d6bf62461844634ee999c069da"},
     {xt::kGgmlIq1S,   16, 256,  800, "07ce0f75944b0596a9d471d133f9c52d8cb1c373441a3ed6be669ca0ba71c973"},
@@ -120,6 +121,8 @@ static constexpr Golden kGolden[24] = {
     {xt::kGgmlQ3K,    32, 512, 7040, "a69de94d774d735c337b99d74ce02026facab8f735a922750a1b2528b9cb516b"},
     {xt::kGgmlQ4K,    16, 256, 2304, "dc98751062db6e143ee172cdaf2b9357867790c008dfb985ab18f5101869d681"},
     {xt::kGgmlQ4K,    32, 512, 9216, "65d5f3ebd68589ce59196ced5fd7776636c97426e82a527b115273d91f14a69f"},
+    {xt::kGgmlMxfp4,  16, 256, 2176, "08a6e441f1b5289442b028adfa656484b1d24c84ab4b14efdb84572cecd6b669"},
+    {xt::kGgmlMxfp4,  32, 512, 8704, "0e266c0cadf7e957d6d0b446ea62006bd3e33e2672a2e90ae6f5d36b88b44f8c"},
 };
 
 int main() {
@@ -127,6 +130,7 @@ int main() {
         xt::kGgmlIq3S, xt::kGgmlIq3Xxs, xt::kGgmlIq2S, xt::kGgmlIq4Xs,
         xt::kGgmlIq2Xs, xt::kGgmlIq2Xxs, xt::kGgmlQ20, xt::kGgmlIq1M,
         xt::kGgmlIq1S, xt::kGgmlQ3K, xt::kGgmlQ2K, xt::kGgmlQ4K,
+        xt::kGgmlMxfp4,
     };
 
     // Unknown types fail closed (no silent fallback to IQ4_XS or anything else).
@@ -148,7 +152,7 @@ int main() {
         check(dummy == orig, "bad pack/unpack leaves buffer untouched");
     }
 
-    // Critical tail-field distinctions across all 12 types + out-of-range raw_field/raw_pos sentinels.
+    // Critical tail-field distinctions across all 13 supported types (12 Pilot #1 + MXFP4) + OOB sentinels.
     {
         const auto iq3s_tail = xt::raw_pos(xt::kGgmlIq3S, 27 * 32);
         const auto q3k_tail  = xt::raw_pos(xt::kGgmlQ3K, 27 * 32);
@@ -162,7 +166,7 @@ int main() {
         const auto iq4xs_t1 = xt::raw_pos(xt::kGgmlIq4Xs, 33 * 32 + 16);
         check(iq4xs_t0.row == 0 && iq4xs_t0.field == 0, "IQ4_XS tail 0 at field=0");
         check(iq4xs_t1.row == 0 && iq4xs_t1.field == 1, "IQ4_XS tail 1 at field=1");
-        for (uint32_t t : {xt::kGgmlIq1M, xt::kGgmlQ2K, xt::kGgmlQ4K}) {
+        for (uint32_t t : {xt::kGgmlIq1M, xt::kGgmlQ2K, xt::kGgmlQ4K, xt::kGgmlMxfp4}) {
             check(xt::dword_fields(t) * 2 == xt::block_hw(t), "no-tail type fills exact block_hw");
         }
         for (size_t k = 0; k < 4; ++k) {
@@ -180,7 +184,7 @@ int main() {
         }
     }
 
-    // Bijection, tail/shape/negative/workspace rejection, misalignment, and round-trip across all 12 types.
+    // Bijection, tail/shape/negative/workspace rejection, misalignment, and round-trip across all 13 types.
     for (uint32_t t : all_types) {
         check(xt::supported_type(t), "supported_type");
         check(xt::bijective(t), "bijective");
@@ -219,7 +223,7 @@ int main() {
         check(raw_pad == orig_pad, "misaligned +1 round-trip exact");
     }
 
-    // Verify all 24 frozen Wave-2AM golden SHA-256 vectors + non-identity + round-trip.
+    // Verify all 26 frozen golden SHA-256 vectors (24 Pilot #1 + 2 NemoChonk MXFP4 / Pilot #2) + round-trip.
     for (const auto& g : kGolden) {
         const size_t bytes = static_cast<size_t>(g.N) * static_cast<size_t>(g.K / 256) * xt::block_hw(g.t) * 2;
         check(bytes == g.bytes, "golden byte size matches");
@@ -230,7 +234,7 @@ int main() {
         check(buf != raw, "packed output != raw input");
         char hex[65]{};
         sha256_hex(buf.data(), buf.size(), hex);
-        check(std::strcmp(hex, g.sha256) == 0, "packed SHA-256 matches frozen Wave-2AM golden");
+        check(std::strcmp(hex, g.sha256) == 0, "packed SHA-256 matches frozen golden");
         check(xt::unpack_cpu(g.t, buf.data(), g.N, g.K), "unpack_cpu ok");
         check(buf == raw, "unpack(pack(raw)) == raw bit-exact");
         const auto map = xt::band_map(g.t, g.K);

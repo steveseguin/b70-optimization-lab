@@ -9,6 +9,7 @@
 //   - lfm3_tu.cpp         : Lfm3Graph (LFM3 / LFM2 / LFM2-VL)
 //   - other_models_tu.cpp : DenseGraph, Gemma4Graph + the shared XeBit4 runtime switches
 //   - muse_tu.cpp         : MuseGlimmerGraph (Muse Glimmer 1.5 text)
+//   - nemochonk_tu.cpp    : NemoChonkGraph (NemoChonk-Nano-95B-A7B-Preview, host-RAM MXFP4 experts, Wave-NC1)
 //   - mla_moe_tu.cpp      : MlaMoeGraph (deepseek2 / glm4moelite absorbed-latent MLA + sparse MoE, Wave-16B) and
 //                           DeepSeek41Graph (deepseek41, six-card EP, Wave-17H)
 // Editing one family's graph header recompiles only that family's object (scripts/build.sh B70_REUSE_OBJ=1).
@@ -81,6 +82,12 @@ void check_muse_dflash_file(const std::string& draft_path);
 std::unique_ptr<ModelGraphBase> make_muse_glimmer_graph(const GGUFFile& gguf, const std::vector<int>& cards,
                                                        int ctx_limit, bool use_q8_kv, int num_slots,
                                                        const std::string& draft_path = {}, int spec_k = -1);
+
+// ---- nemochonk_tu.cpp (Wave-NC1) -----------------------------------------------------------------------------------
+// NemoChonk: HC-3 trunk, GDP r=3 / NoPE MQA-16 + DSA mixers, latent MoE with the MXFP4 experts kept in host RAM. One card,
+// one sequence, FP16 KV, no drafter; anything else throws std::invalid_argument before a device is opened.
+std::unique_ptr<ModelGraphBase> make_nemochonk_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
+                                                 bool use_q8_kv, int num_slots);
 
 // ---- other_models_tu.cpp ------------------------------------------------------------------------------------------
 std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,

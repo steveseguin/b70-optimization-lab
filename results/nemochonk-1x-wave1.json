@@ -1,0 +1,297 @@
+{
+  "title": "Wave-NC1 NemoChonk-Nano-95B-A7B-Preview bring-up (host-RAM MXFP4 experts, tokenizer, Pilot #2 xetile16 MXFP4)",
+  "date": "Dec 28 (UTC)",
+  "generated_utc": "2026-12-28T05:21:07Z",
+  "git_head": "a8ba3524eb7150a8e228f99cb1efada218049df1",
+  "status": "PASS",
+  "pass": true,
+  "scope_note": "Bring-up, exactness and live lossless smoke wave. Decode/prefill timings reflect unoptimized host-RAM MXFP4 expert staging and NTFS-3G mmap page-cache state (cold vs warm OS page cache); they are not optimized performance headlines. Hot-expert VRAM cache and async H2D overlap are deferred to Wave-NC2.",
+  "stamps": {
+    "models": "models: opus=track-a-impl+audit-fixes kimi=track-b-tok+xetile16+audit-fixes+receipt astra=high-audit+diff-signoff carbon=scout+dual-audit",
+    "playbook": "playbook: updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)"
+  },
+  "host": {
+    "hostname": "steve-b70s",
+    "card": 0,
+    "pci_bdf": "0000:43:00.0",
+    "gpu": "Intel Arc Pro B70 (32 GiB)",
+    "flags": "--kv f16 --mode lossless",
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "fault_window_since": "2026-12-28 05:10:52",
+    "headroom_after": {
+      "root_free": "58 GiB",
+      "raid_models_free": "3.2 TiB",
+      "host_ram_available": "109 / 117 GiB"
+    }
+  },
+  "model": {
+    "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+    "quant": "UD-Q4_K_XL",
+    "storage_dir": "/mnt/raid-models/models/unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/",
+    "bytes_on_root_fs": "0 B",
+    "architecture": {
+      "arch": "nemochonk",
+      "moe": "512x10",
+      "L": 40,
+      "E": 3072,
+      "FF": 12288,
+      "H": "16/1",
+      "HD": 256,
+      "V": 262144,
+      "features": "HC-3, GDP + MQA/DSA, host-RAM MXFP4 experts"
+    },
+    "trunk": {
+      "shards": 2,
+      "tensor_count": "952 + 96 = 1,048",
+      "tensor_types": {
+        "F32": {"count": 598, "size_gib": "0.1742"},
+        "Q8_0": {"count": 394, "size_gib": "4.8995"},
+        "MXFP4": {"count": 56, "size_gib": "44.6250"}
+      }
+    },
+    "files": [
+      {
+        "name": "UD-Q4_K_XL shard 1/2",
+        "bytes": 49524185280,
+        "bytes_str": "49,524,185,280 B",
+        "gib": "46.123 GiB",
+        "gguf_version": "GGUF v3",
+        "tensors": 952,
+        "kv": 67
+      },
+      {
+        "name": "UD-Q4_K_XL shard 2/2",
+        "bytes": 3858659584,
+        "bytes_str": "3,858,659,584 B",
+        "gib": "3.594 GiB",
+        "gguf_version": "GGUF v3",
+        "tensors": 96,
+        "kv": 3
+      },
+      {
+        "name": "mtp-Q8_0.gguf",
+        "bytes": 3530492736,
+        "bytes_str": "3,530,492,736 B",
+        "gib": "3.288 GiB",
+        "gguf_version": "GGUF v3",
+        "tensors": 29,
+        "kv": 65
+      }
+    ]
+  },
+  "binary": {
+    "installed_sha256": "09a372880ca72f0db3be82886c1d67706d7e6b120b88b77944202b5b82650ae2",
+    "intermediate_nc1_sha256": "280859d0db1bb318548ad91a735875700d5e506dd63158033178e63e596a38d1",
+    "final_astra_signoff": "PASS (P0=0 P1=0 P2=0)",
+    "dual_installed_paths": [
+      "arcane/build/b70_engine",
+      "~/.local/bin/b70_engine"
+    ],
+    "arcane_tokenizer_size": "367K",
+    "baseline_wave_lfm2_sha256": "ca5e298590b44921df31c802e423d29ad82d40acbb6c808faf90ff82e2215034",
+    "ze_info_baseline": {
+      "images": "67 (+2)",
+      "kernels": "6240 (+29)",
+      "spills": "19 (+0)",
+      "private_kernels": "17 (+0)",
+      "thread_buffer_kernels": "42 (+0)",
+      "new_or_changed": []
+    },
+    "decoupled_gpu_test_ze_info": {
+      "images": 2,
+      "kernels": 22,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "forbidden_subgroup_shuffle_broadcast_builtins_in_nemochonk_hpp": 0,
+    "sycl_malloc_host_count": 0,
+    "env_check_strict_allowlist": {
+      "ok": true,
+      "violations": [],
+      "stale_allowlist": []
+    },
+    "env_check_no_allowlist_xetile16_v0": {
+      "path": "arcane/include/kernels/registry/xetile16_v0.hpp",
+      "ok": true,
+      "direct_getenv": 0
+    }
+  },
+  "tests": {
+    "test_nemochonk_ops_cpu": {
+      "flags": "-O2 -fsanitize=address,undefined",
+      "result": "NEMOCHONK_OPS_CPU_PASS checks=726434 failures=0",
+      "checks": 726434,
+      "failures": 0
+    },
+    "test_nemochonk_ops_gpu": {
+      "device": "Card 0",
+      "result": "NEMOCHONK_OPS_GPU_PASS checks=456 failures=0",
+      "checks": 456,
+      "failures": 0,
+      "parity": "0-ULP"
+    },
+    "test_nemochonk_tokenizer_cpu": {
+      "flags": "-O2 -fsanitize=address,undefined",
+      "checks": 336,
+      "fails": 0,
+      "result": "checks=336 fails=0",
+      "llama_cpp_differential": {
+        "span_checks": 403615,
+        "token_id_checks": 15017,
+        "mismatches": 0
+      },
+      "jinja2_chat_template_diff": {
+        "cases": 868,
+        "mismatches": 0,
+        "exceptions": 0
+      },
+      "digit_run_linear_test": "9999/10000/10001 digits exact"
+    },
+    "test_xetile16_v0_registry_cpu": {
+      "flags": "-O2 -fsanitize=address,undefined",
+      "checks": 655,
+      "fails": 0,
+      "result": "checks=655 fails=0",
+      "kGgmlMxfp4": 39,
+      "golden_hashes": 26,
+      "golden_hashes_breakdown": "24 Pilot #1 + 2 MXFP4 vectors",
+      "status_annotation": "@status: experimental pending Wave-NC2 GPU G2 graduation"
+    },
+    "test_pack_abi_cpu": "PACK_ABI_CPU_PASS bytes=264 checks=138",
+    "test_windows_portability_cpu.py": "17/17 OK",
+    "test_build_aot_target.py": "5/5 OK",
+    "test_make_release_packs_613.py": {
+      "result": "5/5 OK",
+      "release_script_update": "added libarcane_nemochonk.so, \"9\", \"nemochonk\" in scripts/make-b70-runtime-release.sh"
+    }
+  },
+  "audit_fixes": {
+    "track_a": {
+      "reviewers": ["Opus 5.6", "Astra 6.3", "Carbon Pro"],
+      "fixes": [
+        "removed sycl::malloc_host -> 4096-B aligned pageable RAII host buffers (h_stage, h_ids, h_jobs)",
+        "added SLM bad non-finite rejection in RouteKernel/ref::route (ids=-1, wts=0)",
+        "added exact SIMT grf_size<128> IndexerProjKernel (reduce_over_group(plus)) for F32 indexer.proj",
+        "removed strict-aliasing casts (std::memcpy)",
+        "reset() sets broken=true before q.memset and clears after q.wait_and_throw()",
+        "validated max_ctx 1..2097152 & vocab_size > 0, size_t ceil div",
+        "scripts/make-b70-runtime-release.sh updated"
+      ]
+    },
+    "track_b": {
+      "reviewers": ["Kimi K3.2 Flash", "Carbon Pro", "Astra 6.3"],
+      "fixes": [
+        "nemochonk_chat_parts updated to verbatim mistral_common v15 (<s>=1, unconditional [SYSTEM_PROMPT]=17/18 and [TOOL_RESULTS]=7/8 even on empty content, [MODEL_SETTINGS]=36/37 defaulting \"\"->\"high\" while explicit \"off\"/\"none\"/format_chat(false) omit settings, [INST]=3/4, </s>=2, literal special-token text, consecutive same-role merge with \\n\\n, trailing-space strip on assistant runs)",
+        "b70_engine.cpp chat_effort nemochonk branch preserving empty default vs explicit opt-out",
+        "removed \"pixtral\" from is_tekken_pre()",
+        "added \"nemochonk\" to native_text_chat_family()",
+        "removed dead \"tekken-num3\" from pre_max_digits()",
+        "O(n) linear digit-run grouping in pretokenize_tekken"
+      ]
+    }
+  },
+  "live_card0_smokes": {
+    "smoke_1_chat_lossless_final_09a37288": {
+      "ctx": 4096,
+      "gen": 32,
+      "exit": 0,
+      "exit_token": "SMOKE1_EXIT=0",
+      "load_s": 9.54,
+      "vram_gib": 5.36,
+      "staging": "2 x 30 experts = 191 MiB",
+      "host_ram_experts_gib": "44.62",
+      "prefill": "28 tok in 103487.85 ms (0.3 tok/s)",
+      "decode": "32 tok in 75034.14 ms (0.41 tok/s)",
+      "tokens_0": 34,
+      "tokens_0_text": "[THINK]",
+      "text": "I need respond to user simple question capital France one short sentence. I'll respond \"The capital of France is Paris.\" Ensure one short sentence. No need"
+    },
+    "smoke_2_raw_final_09a37288": {
+      "prompt": "The capital of France is",
+      "ctx": 4096,
+      "gen": 32,
+      "exit": 0,
+      "exit_token": "SMOKE2_EXIT=0",
+      "load_s": 17.42,
+      "prefill": "6 tok in 32547.98 ms (0.2 tok/s)",
+      "decode": "32 tok in 70284.57 ms (0.44 tok/s)",
+      "sha": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "exact_sha_match": "PASS",
+      "total_new_gpu_faults": 0,
+      "fault_window_since": "2026-12-28 05:41:45"
+    },
+    "smoke_1_chat_lossless_intermediate_280859d0": {
+      "ctx": 4096,
+      "gen": 32,
+      "exit": 0,
+      "exit_token": "SMOKE1_EXIT=0",
+      "load_s": 31.97,
+      "vram_gib": 5.36,
+      "staging": "2 x 30 experts = 191 MiB",
+      "host_ram_experts_gib": "44.62",
+      "prefill": "16 tok in 149936.44 ms (0.1 tok/s)",
+      "decode": "32 tok in 89610.62 ms (0.35 tok/s)",
+      "tokens_0": 34,
+      "tokens_0_text": "[THINK]",
+      "text": "I need respond to user: What is capital of France? Answer in one short sentence. I'll respond \"The capital of France is Paris.\" One short"
+    },
+    "smoke_2a_raw_cold_warming": {
+      "prompt": "The capital of France is",
+      "ctx": 4096,
+      "gen": 32,
+      "exit": 0,
+      "exit_token": "SMOKE2A_EXIT=0",
+      "page_cache": "cold/warming NTFS-3G mmap",
+      "load_s": 26.88,
+      "prefill": "6 tok in 18794.11 ms (0.3 tok/s)",
+      "decode": "32 tok in 87988.73 ms (0.35 tok/s)"
+    },
+    "smoke_2b_raw_warm_page_cache": {
+      "prompt": "The capital of France is",
+      "ctx": 4096,
+      "gen": 32,
+      "env": "B70_PROF=1",
+      "exit": 0,
+      "exit_token": "SMOKE2B_EXIT=0",
+      "page_cache": "OS page cache warm",
+      "load_s": 8.37,
+      "prefill": "6 tok in 16748.17 ms (0.4 tok/s)",
+      "decode": "32 tok in 15740.95 ms (1.97 tok/s)",
+      "text": " Paris. It is the largest city in France and one of the most visited cities in the world. Paris is known for its iconic landmarks such as the Eiffel Tower"
+    },
+    "deterministic_repeat": {
+      "sha1": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "sha2": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "result": "SMOKE2_DETERMINISTIC_MATCH=PASS"
+    },
+    "smoke_3_muse_regression": {
+      "model": "Muse UD-Q5_K_XL",
+      "ctx": 4096,
+      "gen": 16,
+      "exit": 0,
+      "exit_token": "SMOKE3_EXIT=0",
+      "load_s": 6.10,
+      "vram_gib": 20.76,
+      "prefill": "6 tok in 115.14 ms (52.1 tok/s)",
+      "decode": "16 tok in 590.74 ms (25.39 tok/s)",
+      "text": " Paris. The capital of France is Paris. The capital of France is Paris."
+    }
+  },
+  "deferred": {
+    "wave_nc2": [
+      "B70_PROF=1 instrumentation inside nemochonk_graph.hpp",
+      "~22–24 GiB Card-0 VRAM hot-expert cache",
+      "async shortcut_moe_pos1 H2D overlap & RAM pre-faulting",
+      "Pilot #2 xetile16_v0.hpp GPU G2 stable graduation",
+      "Q8_0 indexer.proj exact kernel",
+      "universal_server.py / tokenizer_pipe.hpp nemochonk --serve wiring"
+    ],
+    "wave_nc3": [
+      "mtp-Q8_0"
+    ]
+  },
+  "compiler_notes": {
+    "reduce_over_group": "SYCL does not guarantee summation order for reduce_over_group; current CPU reference matches icpx 2026.3, so rerun test_nemochonk_ops_gpu after compiler upgrades."
+  }
+}

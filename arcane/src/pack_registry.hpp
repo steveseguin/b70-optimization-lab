@@ -31,6 +31,7 @@ constexpr Family family_for_arch(std::string_view arch) noexcept {
     if (arch == "muse-glimmer") return Family::muse;
     if (arch == "deepseek2" || arch == "glm4moelite" || arch == "deepseek41") return Family::mla_moe;
     if (arch == "inkling2" || arch == "inkling2_loop") return Family::inkling2;
+    if (arch == "nemochonk") return Family::nemochonk;
     return Family::other_models;
 }
 
@@ -44,10 +45,11 @@ namespace fs = std::filesystem;
 #endif
 // Indexed by the fixed ABI family number, never by a model-supplied path.
 // The final entry registers shared device images only. It is never a Family.
-inline constexpr size_t common_index = 7;
+inline constexpr size_t common_index = 8;
 inline constexpr std::array<std::string_view, common_index + 1> filenames{
     ARCANE_LIB(qwen4), ARCANE_LIB(qwen35), ARCANE_LIB(lfm3), ARCANE_LIB(muse),
-    ARCANE_LIB(other_models), ARCANE_LIB(mla_moe), ARCANE_LIB(inkling2), ARCANE_LIB(common)};
+    ARCANE_LIB(other_models), ARCANE_LIB(mla_moe), ARCANE_LIB(inkling2),
+    ARCANE_LIB(nemochonk), ARCANE_LIB(common)};
 #undef ARCANE_LIB
 
 inline size_t index(Family family) {

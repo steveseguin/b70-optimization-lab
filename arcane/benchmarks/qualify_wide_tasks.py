@@ -929,7 +929,7 @@ def identity(path, hash_file=True):
     return result
 
 
-_PACK_STEMS = ("qwen4", "qwen35", "lfm3", "muse", "other_models", "mla_moe", "inkling2", "common")
+_PACK_STEMS = ("qwen4", "qwen35", "lfm3", "muse", "other_models", "mla_moe", "inkling2", "nemochonk", "common")
 PACK_FILENAMES = tuple(
     f"arcane_{s}.dll" if os.name == "nt" else f"libarcane_{s}.so" for s in _PACK_STEMS
 )

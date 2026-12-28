@@ -33,6 +33,7 @@ inline constexpr uint32_t kGgmlIq2S   = 22;
 inline constexpr uint32_t kGgmlIq4Xs  = 23;
 inline constexpr uint32_t kGgmlIq1M   = 29;
 inline constexpr uint32_t kGgmlQ20    = 42;
+inline constexpr uint32_t kGgmlMxfp4  = 39;
 
 inline constexpr int kTileRows   = 16;
 inline constexpr int kTileCols   = 256;
@@ -54,6 +55,7 @@ inline constexpr bool supported_type(uint32_t t) noexcept {
         case kGgmlIq4Xs:
         case kGgmlIq1M:
         case kGgmlQ20:
+        case kGgmlMxfp4:
             return true;
         default:
             return false;
@@ -75,6 +77,7 @@ inline constexpr size_t block_bytes_per_256(uint32_t t) noexcept {
         case kGgmlIq4Xs:  return 136;
         case kGgmlIq1M:   return 56;
         case kGgmlQ20:    return 72;
+        case kGgmlMxfp4:  return 136;
         default:          return 0;
     }
 }
@@ -99,6 +102,7 @@ inline constexpr size_t dword_fields(uint32_t t) noexcept {
         case kGgmlIq2Xxs:
         case kGgmlQ20:    return 16;
         case kGgmlIq1M:   return 14;
+        case kGgmlMxfp4:  return 34;
         case kGgmlIq1S:   return 12;
         case kGgmlIq4Xs:  return 33;
         default:          return 0;
@@ -126,6 +130,7 @@ inline constexpr size_t raw_field(uint32_t t, size_t d) noexcept {
         case kGgmlIq2Xxs:
             return d < 8 ? 1 + 4 * d : 3 + 4 * (d - 8);
         case kGgmlIq1M:
+        case kGgmlMxfp4:
             return 2 * d;
         case kGgmlQ20:
             return d / 4 * 9 + 1 + 2 * (d % 4);
@@ -188,6 +193,7 @@ static_assert(bijective(kGgmlQ2K) && bijective(kGgmlQ3K) && bijective(kGgmlQ4K))
 static_assert(bijective(kGgmlIq3S) && bijective(kGgmlIq3Xxs) && bijective(kGgmlIq2S) && bijective(kGgmlIq4Xs));
 static_assert(bijective(kGgmlIq2Xs) && bijective(kGgmlIq2Xxs) && bijective(kGgmlQ20) && bijective(kGgmlIq1M) && bijective(kGgmlIq1S));
 static_assert(tile_dw(kGgmlQ3K) == 440 && tile_dw(kGgmlQ2K) == 336 && tile_dw(kGgmlQ4K) == 576);
+static_assert(bijective(kGgmlMxfp4) && tile_dw(kGgmlMxfp4) == 544);
 static_assert(!supported_type(0) && block_hw(0) == 0 && dword_fields(0) == 0 && !bijective(0) &&
               raw_field(0, 0) == kInvalidField && !valid_raw_pos(raw_pos(0, 0)));
 

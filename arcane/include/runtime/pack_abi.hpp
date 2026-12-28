@@ -20,7 +20,7 @@
 inline constexpr uint32_t ARCANE_PACK_ABI_VERSION = 1;
 
 namespace arcane {
-enum class Family : uint32_t { qwen4 = 1, qwen35, lfm3, muse, other_models, mla_moe, inkling2 };
+enum class Family : uint32_t { qwen4 = 1, qwen35, lfm3, muse, other_models, mla_moe, inkling2, nemochonk };
 using Ink = b70::NativeInklingEngine;
 template <class R, class T, class... A> auto thunk_type(R (T::*)(A...)) -> R (*)(T&, A...);
 template <class R, class T, class... A> auto thunk_type(R (T::*)(A...) const) -> R (*)(const T&, A...);
@@ -80,6 +80,7 @@ struct PackV1 {
     ARCANE_OP(dsv41_restore_wide_slot_prefix);
     ARCANE_OP(inkling2_supports_wide_prefix_cache);
     ARCANE_OP(inkling2_restore_wide_slot_prefix);
+    ARCANE_OP(make_nemochonk_graph);
 #undef ARCANE_OP
     const InkOps* ink = nullptr;
 };
@@ -113,6 +114,8 @@ inline bool accepts(const PackV1* p, Family wanted, std::string_view id) noexcep
         case Family::inkling2:
             return p->ink && p->ink->complete() && p->inkling2_supports_wide_prefix_cache &&
                    p->inkling2_restore_wide_slot_prefix;
+        case Family::nemochonk:
+            return p->make_nemochonk_graph;
     }
     return false;
 }

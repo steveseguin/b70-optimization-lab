@@ -18,7 +18,7 @@ DYN_MARKER = b"B70_PACK_DIR must be an absolute directory without '..'"
 PACK_NAMES = [
     "libarcane_qwen4.so", "libarcane_qwen35.so", "libarcane_lfm3.so",
     "libarcane_muse.so", "libarcane_other_models.so", "libarcane_mla_moe.so",
-    "libarcane_inkling2.so", "libarcane_common.so",
+    "libarcane_inkling2.so", "libarcane_nemochonk.so", "libarcane_common.so",
 ]
 ABI_ID = "a" * 64
 

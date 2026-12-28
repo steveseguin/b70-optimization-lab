@@ -65,7 +65,7 @@ MARKER = b"B70_PACK_DIR must be an absolute directory without '..'"
 NAMES = [
     "libarcane_qwen4.so", "libarcane_qwen35.so", "libarcane_lfm3.so",
     "libarcane_muse.so", "libarcane_other_models.so", "libarcane_mla_moe.so",
-    "libarcane_inkling2.so", "libarcane_common.so",
+    "libarcane_inkling2.so", "libarcane_nemochonk.so", "libarcane_common.so",
 ]
 
 def contains(path, needle):
@@ -115,7 +115,7 @@ for line in lines[1:]:
         fail(f"invalid packs.manifest entry: {line!r}")
     hashes[name] = digest
 if len(hashes) != len(NAMES):
-    fail("packs.manifest must list all 8 pack libraries")
+    fail("packs.manifest must list all 9 pack libraries")
 for name in NAMES:
     p = pack_dir / name
     if p.is_symlink() or not p.is_file():
@@ -445,7 +445,7 @@ manifest = {
         },
         "arcane-universal": {
             "version": univ_ver,
-            "architectures": ["qwen4exp", "inkling2", "inkling2_loop", "muse-glimmer", "qwen35", "qwen35moe", "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5"],
+            "architectures": ["qwen4exp", "inkling2", "inkling2_loop", "muse-glimmer", "qwen35", "qwen35moe", "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5", "nemochonk"],
             "vision_architectures": ["muse-glimmer", "qwen4exp", "qwen35", "qwen35moe", "gemma4", "inkling2", "lfm2"],
             "tool_dialects": ["chatml_qwen", "gemma4", "inkling2", "muse_atem"],
             "tensor_parallel": [1, 2, 4, 6],

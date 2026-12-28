@@ -117,7 +117,7 @@ MARKER = b"B70_PACK_DIR must be an absolute directory without '..'"
 NAMES = [
     "libarcane_qwen4.so", "libarcane_qwen35.so", "libarcane_lfm3.so",
     "libarcane_muse.so", "libarcane_other_models.so", "libarcane_mla_moe.so",
-    "libarcane_inkling2.so", "libarcane_common.so",
+    "libarcane_inkling2.so", "libarcane_nemochonk.so", "libarcane_common.so",
 ]
 
 def contains(path, needle):
@@ -167,7 +167,7 @@ for line in lines[1:]:
         fail(f"invalid packs.manifest entry: {line!r}")
     hashes[name] = digest
 if len(hashes) != len(NAMES):
-    fail("packs.manifest must list all 8 pack libraries")
+    fail(f"packs.manifest must list all {len(NAMES)} pack libraries")
 for name in NAMES:
     p = pack_dir / name
     if p.is_symlink() or not p.is_file():

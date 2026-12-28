@@ -2542,6 +2542,18 @@ private:
                 cfg.expert_ff_len = static_cast<int>(it->second[0]);
             }
         }
+        if (cfg.arch == "nemochonk") {
+            // Per-block arrays with zeros for blocks that lack the part: the scalar is the first non-zero entry.
+            auto first_nonzero = [&](const char* suffix, int& out) {
+                const auto it = meta_ia.find(p + suffix);
+                if (it == meta_ia.end()) return;
+                for (int64_t v : it->second)
+                    if (v > 0 && v <= std::numeric_limits<int>::max()) { out = static_cast<int>(v); return; }
+            };
+            first_nonzero("feed_forward_length", cfg.n_ff);
+            first_nonzero("expert_feed_forward_length", cfg.expert_ff_len);
+            first_nonzero("attention.head_count_kv", cfg.n_kv_heads);
+        }
         cfg.expert_shared_ff_len = gi("expert_shared_feed_forward_length", cfg.expert_ff_len);
         cfg.expert_weights_scale = gf("expert_weights_scale", 1.0f);
 
@@ -2568,7 +2580,8 @@ private:
         if (auto it = meta_ia.find(p + "attention.head_count_kv"); it != meta_ia.end()) {
             for (int l = 0; l < cfg.n_layers && l < static_cast<int>(it->second.size()); ++l)
                 cfg.layer_kv_heads[l] = static_cast<int>(it->second[l]);
-            if (!cfg.layer_kv_heads.empty()) cfg.n_kv_heads = cfg.layer_kv_heads[0];
+            // nemochonk block 0 is recurrent (0 KV heads); its n_kv_heads was resolved above.
+            if (!cfg.layer_kv_heads.empty() && cfg.arch != "nemochonk") cfg.n_kv_heads = cfg.layer_kv_heads[0];
         }
         cfg.layer_is_swa.assign(cfg.n_layers, false);
         if (auto it = meta_ia.find(p + "attention.sliding_window_pattern"); it != meta_ia.end()) {

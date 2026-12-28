@@ -1452,6 +1452,14 @@ int main(int argc, char** argv) {
     auto chat_effort = [&](const b70::GGUFTokenizer& tok) -> std::string_view {
         if (tok.arch == "deepseek41") return requested_effort;
         const char* normalized = b70::normalize_reasoning_effort(requested_effort);
+        if (tok.is_nemochonk_arch()) {
+            // Omitted effort lets the NemoChonk template default apply ("high"); explicit off/none opts out.
+            if (requested_effort.empty()) return "";
+            if (requested_effort == "off" || requested_effort == "none" || requested_effort == "low" ||
+                requested_effort == "high" || requested_effort == "max" || requested_effort == "xhigh")
+                return requested_effort;
+            return normalized ? normalized : "off";
+        }
         if (tok.is_inkling_arch() || tok.is_muse_arch()) {
             if (b70::inkling_effort_level(requested_effort)) return requested_effort;
             if (normalized && std::string_view(normalized) == "off") return "none";
@@ -1747,6 +1755,7 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..8 no --draft, FP16 KV default),\n"
+                "                 nemochonk (NemoChonk-Nano-95B-A7B: one card, --slots 1, FP16 KV, host-RAM MXFP4 experts, no drafter),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
@@ -2052,7 +2061,7 @@ int main(int argc, char** argv) {
                 msgs.push_back({"user", chat_text});
                 ids = tok.encode_chat_effort(msgs, chat_effort(tok));
             } else {
-                ids = tok.encode(prompt_text, tok.is_muse_arch(), true);
+                ids = tok.encode(prompt_text, tok.is_muse_arch() || tok.arch == "nemochonk", true);
             }
             std::printf("TOKENS ");
             for (size_t i = 0; i < ids.size(); ++i) std::printf("%s%d", i ? "," : "", ids[i]);
@@ -2133,7 +2142,7 @@ int main(int argc, char** argv) {
             msgs.push_back({"user", chat_text});
             prompt = tok->encode_chat_effort(msgs, chat_effort(*tok), &chat_stops);
         } else if (has_prompt && tok) {
-            prompt = tok->encode(prompt_text, tok->is_muse_arch(), true);
+            prompt = tok->encode(prompt_text, tok->is_muse_arch() || tok->arch == "nemochonk", true);
             chat_stops = tok->default_stop_ids();
         } else if (!tokens_csv.empty()) {
             prompt = cli_tokens;
@@ -2604,6 +2613,27 @@ int main(int argc, char** argv) {
             // Resolve the companion once, before dispatch printing and generic MTP handling.
             dflash_dir = std::move(draft_path);
             draft_path.clear();
+        }
+    }
+
+    // Wave-NC1: one card, one sequence, FP16 KV in every mode; drafting arrives with Wave-NC3.
+    if (detected_arch == "nemochonk") {
+        if (cards.size() != 1 || requested_slots != 1 || slots != 1 || force_wide || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: nemochonk needs one card and one sequence (--card N --slots 1, no --wide / --wide-bench)\n");
+            return 2;
+        }
+        q8_kv = kv_explicit && q8_kv;
+        if (q8_kv) {
+            std::fprintf(stderr, "ERROR: nemochonk supports --kv f16 only\n");
+            return 2;
+        }
+        if (mode_requested == b70::QualityMode::Speed) {
+            std::fprintf(stderr, "ERROR: nemochonk supports --mode lossless or balanced\n");
+            return 2;
+        }
+        if (!draft_path.empty() || !dflash_dir.empty() || spec_explicit || mtp_draft > 0 || mtp_adaptive.enabled) {
+            std::fprintf(stderr, "ERROR: nemochonk has no speculative drafting yet (drop --draft, --dflash, --spec and --mtp)\n");
+            return 2;
         }
     }
 

@@ -78,6 +78,8 @@ void test_tables() {
     check_slots(p, valid, &P::make_lfm3_graph);
     p.family = Family::muse;
     check_slots(p, valid, &P::check_muse_dflash_file, &P::make_muse_glimmer_graph);
+    p.family = Family::nemochonk;
+    check_slots(p, valid, &P::make_nemochonk_graph);
     p.family = Family::other_models;
     check_slots(p, valid, &P::make_dense_graph, &P::make_dense_graph_with_ckpt_digest, &P::make_gemma4_graph,
                 &P::make_dense_graph_ops);
@@ -115,6 +117,7 @@ void test_routes() {
     routes(Family::muse, {"muse-glimmer"});
     routes(Family::mla_moe, {"deepseek2", "glm4moelite", "deepseek41"});
     routes(Family::inkling2, {"inkling2", "inkling2_loop"});
+    routes(Family::nemochonk, {"nemochonk"});
     routes(Family::other_models, {"llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5", "gemma4", "unknown"});
 }
 
