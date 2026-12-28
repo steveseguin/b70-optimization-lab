@@ -4,7 +4,7 @@
 
 ## Windows
 
-- [Arcane Desktop 0.12.0 preview](https://neural.download/windows/) — Windows x64 preview signed by Steve Seguin. Make offline projects, load a local GGUF on Intel graphics or choose a verified model download. Interrupt voice replies or attach a photo. Camera and window guidance require a vision model. Optional features include SSNapp, MCP, a loopback API and sharing one local model between two Windows PCs. Accepted saved requests can finish while the requesting PC is offline. Back up a 0.10 worker before upgrading. The new worker encrypts the journal in place. Keep the key separate. Local text chat tests used a Core Ultra 7 265K iGPU. The Linux B70 benchmarks describe different hardware and builds.
+- [Arcane Desktop 0.13.0 preview](https://neural.download/windows/) — Windows x64 preview signed by Steve Seguin. Ask about local documents, review extracted lines and save chat speed measurements for [ML Bottleneck](https://mlbottleneck.com/checkpoints.html). New local profiles request 32K context. The bundled Xe-LPG 0.1.0 engine handles text only. For images, use a compatible vision server or newer worker with a matching model and projector. Optional features include SSNapp, MCP, a loopback API and sharing one local model between two Windows PCs. Accepted saved requests can finish while the requesting PC is offline. Back up a 0.10 worker before upgrading. The new worker encrypts the journal in place. Keep the key separate. Local text chat tests used a Core Ultra 7 265K iGPU. The Linux B70 benchmarks describe different hardware and builds.
 
 ## Arcane for Intel Xe2
 

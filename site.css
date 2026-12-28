@@ -1027,6 +1027,9 @@ body.windows .steps h3::before {
 }
 body.windows .steps p { flex: 1; margin-bottom: 18px; font-size: 15px; }
 body.windows .steps .button { margin-bottom: 14px; }
+body.windows .more-tools { margin: 20px 0; border-block: 1px solid var(--line); }
+body.windows .more-tools summary { padding: 12px 0; cursor: pointer; font-weight: 700; color: var(--spot-dark); }
+body.windows .more-tools summary:hover { color: var(--ink); }
 body.windows .detail, body.windows .files a { color: var(--spot-dark); border-bottom: 1px solid currentColor; font-weight: 700; font-size: 15px; }
 body.windows .detail:hover, body.windows .files a:hover { color: var(--ink); }
 body.windows .files { margin: 24px 0 0; line-height: 2; }
