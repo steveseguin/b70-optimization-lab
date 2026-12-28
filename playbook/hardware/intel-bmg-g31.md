@@ -68,6 +68,18 @@ In-register compute peaks at locked `2800 MHz` (`b70_hw_calib`, runtime `b_val`/
   - **Takeaway:** unstaged XMX tops out near `~40–65 TF/s` on large shapes (roughly `25–35%` of the `183.42 TF/s` XMX ceiling) because global operand loads starve DPAS. Tuned SLM-staged Arcane kernels reach `76–145 TF/s` (`Q8_0_P`/BF16).
 - **Naive `M=1` GEMV trap** (`16384×6656`, 1 thread per row issuing `64 B` loads): BF16 `290.4 GB/s` (`750.9 µs`), FP16 `290.1 GB/s`, INT8 `144.6 GB/s` — all **latency/MLP-bound at `~750 µs`**, less than half the `596.90 GB/s` DRAM ceiling. Do not conclude a GEMV is "at hardware limit" from a naive one-thread-per-row baseline.
 
+### Narrow-Head-Dim (`HD=64`) Attention Datapoint (`--kv f16` / Q8 KV, Card 0, Wave-LFM2)
+
+All 8 production kernels (`ExactHd64`, `EsimdFa2Hd64`, `DecodeHd64Split`, `Reduce<true/false>` in both FP16-KV and Q8-KV instantiations) compile at **`grf=128, spill=0, priv=0, ptmb=0`** with whole-image `new_or_changed=[]` and **`0 B` extra graph VRAM** (split partials reuse a dead existing buffer). Standalone cold numbers flush L2; warm numbers reuse cache state.
+
+| Kernel route | Precision / KV contract | Workload | Baseline → new latency | Speedup |
+| --- | --- | --- | ---: | ---: |
+| `ExactHd64` (striped `group_load`) | **`0-ULP`** vs verbatim `launch_gqa_attn_kernel` | Cold prefill @ 8K / cold decode @ 32K | — | **`11.29×`** cold prefill / **`7.24×`** cold decode |
+| `EsimdFa2Hd64<false,32>` (DPAS prefill, `denorm_allow`) | Non-lossless reduction order (FP16 K/V) | Prefill @ 8K | `115.28 → 0.7724 ms` cold; `115.15 → 0.5971 ms` warm | **`149.25×` cold / `192.84×` warm** |
+| `DecodeSplit[64]` (`DecodeHd64Split` + `Reduce`) | Non-lossless reduction order, `M`-invariant row bits (Q8 KV) | Decode @ 32K | `7666.86 → 279.56 µs` cold; `7620.65 → 269.25 µs` warm | **`27.43×` cold / `28.30×` warm** |
+
+- **Live 24B (`LFM2.5-24B-A2B-Q8_0`, `--kv f16`, `B70_PROF=1`):** prefill attention `154.338 → 4.2165 ms/step` (`36.60×`, `~30.7% → 1.19%` of wall); decode attention `6.9905 → 2.656 ms/step` (`2.63×`, `~37.1% → 14.3%` of wall). Unprofiled Lossless `P2048` rose `1101.45 → 2593.3 tok/s` (`2.3544×`) prefill and `78.53 → 119.325 tok/s` (`1.5195×`) decode at exact golden SHA parity (`results/lfm25-1x-wave2.md`).
+
 ## 5. Launch, Synchronization & PCIe Transfer Costs
 
 | Metric | Measured value | Notes |
@@ -126,11 +138,12 @@ Verified from `check_lsc_block_2d_restrictions` (`memory.hpp`, oneAPI 2026.3):
 - **`joint_matrix` in `struct`:** wrapping `sycl::ext::oneapi::experimental::matrix::joint_matrix` inside a `struct` fails IGC compilation with `__spirv_AccessChain call 1st argument must be pointer to target extension type`. Declare `MatA`/`MatB`/`MatC` as direct local variables accessed via `if constexpr` lambdas.
 - **Runtime-indexed local arrays:** indexing `float acc[8]` with a runtime variable promotes the whole array to `__private` memory (thousands of bytes scratch per thread). Use compile-time `if constexpr` / `integral_constant` indices or `simd<float, N>` with compile-time `.select<>`.
 - **DPAS `xmx::dpas<8,8>` input width:** BF16 DPAS `<8,8>` consumes `256` `bf16` weights and `128` `bf16` activations per fragment; pack weights VNNI-style (`lsc_load_2d` VNNI transform or pre-repacked VNNI tiles) and keep FP16-cast `Q` clamped in sparse attention so outlier logits cannot overflow FP16 before DPAS.
+- **SPIR-V subgroup shuffle/broadcast suppresses IGC `RetryManager` across the device image:** On `icpx 2026.3.0 / ocloc 26.44.40734.11` with `-fsycl-device-code-split=per_source`, calling `sycl::select_from_group`, `sycl::group_broadcast`, or `sycl::shift_group_left` in **any one kernel** suppresses IGC `RetryManager` recompilation/private-memory promotion for **other kernels in the same SPIR-V image** — observed as `1152 B` (`Lfm3RopeQkRegKernel<16,4>`), `8192 B` (`<32,8>`) and `2048/5376 B` (`Lfm3SwaRing512GqaAttnKernel`) spills on source-unchanged kernels. `sycl::reduce_over_group` (`plus`/`maximum`) and `sycl::exp` do **not** trigger it. Use uniform SLM or L1-cached global reads instead, and gate on whole-image `.ze_info --baseline` (`new_or_changed == []`, unchanged `spills`/`private_kernels`/`thread_buffer_kernels`), not just the new kernel's metrics. (See *Re-open when* in `playbook/ANTI-PATTERNS.md`.)
 
 ## 7. Sources & Cross-References
 
 - Primary hardware calibration receipts: `data/inference-results/hardware/intel-b70-230w-20261227/README.md` and `b70_hw_calib.json` (committed via `fe1ec3ef8d`, Dec 27 PRNG protocol; matching raw validation notes at `/home/steve/.gemini/antigravity/scratch/mlb-b70-validation/results_pkg/NOTES.md`).
 - Model-based profiling budgets, 84 link probes and EP6 stage gaps: `data/inference-results/README.md` (`fe1ec3ef8d`).
 - Compiler/IGC laws and multi-GPU launch skew: `docs/XE2_BMG_HARDWARE_LAWS.md`; production flags: `arcane/scripts/build.sh`.
-- Live kernel evidence: `results/muse-glimmer-1x-wave2ad.md`, `results/muse-glimmer-1x-wave2ae.md`, `results/qwen4-wave40.md`, `results/qwen4-wave41.md`, `results/qwen4-wave42.md`.
+- Live kernel evidence: `results/muse-glimmer-1x-wave2ad.md`, `results/muse-glimmer-1x-wave2ae.md`, `results/qwen4-wave40.md`, `results/qwen4-wave41.md`, `results/qwen4-wave42.md`, `results/lfm25-1x-wave2.md`.
 - Portable playbook: `playbook/PATTERNS.md` and `playbook/ANTI-PATTERNS.md` (link to this file via `playbook/hardware/intel-bmg-g31.md` for all silicon numbers).

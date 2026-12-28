@@ -23,6 +23,9 @@
 #include "lfm3_vmm_zero_opt.hpp"
 #include "lfm3_vmm_keep_227.hpp"
 #include "lfm3_q8p_moe.hpp"
+#ifndef B70_XE_LPG
+#include "lfm3_attn_hd64.hpp"   // ESIMD, as above
+#endif
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -537,6 +540,9 @@ public:
 #endif
         set_runtime_option("prompt_lookup", std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
         if (q8_kv) quality_mode_ = QualityMode::Balanced;
+#ifndef B70_XE_LPG
+        attn_hd64_env_ = lfm3::attn_hd64::parse_hd64_env();
+#endif
         is_lfm3 = cfg.arch == "lfm3";
         has_swa_pattern_ = gguf.meta_ia.count(cfg.arch + ".attention.sliding_window_pattern") != 0;
         validate_geometry(gguf);
@@ -758,6 +764,7 @@ public:
             }
 #endif
         }
+        print_attn_hd64_banner();
         reset();
     }
 
@@ -1009,6 +1016,13 @@ public:
         if (tied_emb_q8p_) planar |= 1u << 27;
         if (repacked_experts_ > 0) planar |= 1u << 28;
         if (q8p_moe_dpas()) planar |= 1u << 29;
+#ifndef B70_XE_LPG
+        // With head_dim 64 the states of a dense graph depend on the mode too: FA2 and split-K attention round differently
+        // from the exact kernel. The bit says that they are allowed. B70_LFM3_ATTN_HD64_FA2, B70_FA_XMX, B70_GQA_SPLITK and
+        // the split override are not in the key: they are read once, and the cache does not outlive the process.
+        if (cfg.head_dim == lfm3::attn_hd64::kHd) key.quality_mode = int(quality_mode_);
+        if (attn_hd64_fast_allowed(verify_mode_on())) planar |= 1u << 26;
+#endif
         key.decode_wire_req = static_cast<int32_t>(static_cast<uint32_t>(key.decode_wire_req) | planar);
         return key;
     }
@@ -1184,9 +1198,10 @@ private:
         ensure_vmm_kv(cur_pos + M);
         if (q8p_banner_state_ < 0) print_q8p_banner();   // nobody has set a mode
         // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch.
-        VerifyScope scope(verify_mode_on() || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);
+        const bool outer_verify = verify_mode_on();   // of the caller; the scope turns it on for every single row as well
+        VerifyScope scope(outer_verify || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);
         const bool inline_tokens = verifying || (inline_logits_embedding && logits_rows && M <= kVerifyChunkMax);
-        run_layers(tokens, M, inline_tokens, verifying);
+        run_layers(tokens, M, inline_tokens, int(verifying) | int(outer_verify) << 1);
         if (!logits_rows) return;
         ProfScope prof(dev->q, prof_);
         prof.span("lm_head");
@@ -1536,12 +1551,19 @@ private:
         launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, 1.0f);
     }
 
-    void run_layers(const int32_t* tokens, int M, bool inline_tokens, bool verifying) {
+    // verify_flags: bit 0 for verify rows, bit 1 (outer_verify) if verify mode was on before forward_rows.
+    void run_layers(const int32_t* tokens, int M, bool inline_tokens, int verify_flags) {
+        const bool verifying = (verify_flags & 1) != 0;
+        [[maybe_unused]] const bool outer_verify = (verify_flags & 2) != 0;
         ProfScope prof(dev->q, prof_);   // B70_PROF=1; otherwise every prof.span() tests one null pointer
         prof.span("embed");
         submit_embedding(tokens, M, inline_tokens);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         static const bool scale_fold = lfm3_scale_fold_env_enabled();
+#ifndef B70_XE_LPG
+        // Not verify_mode_on(): forward_rows turns that on for every step of one row to select the serial GEMMs.
+        const bool attn_hd64_fast = attn_hd64_fast_allowed(outer_verify) && !verifying;
+#endif
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             Layer& lw = layers[l];
@@ -1637,6 +1659,18 @@ private:
                                     lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, out, rows, logical_pos,
                                     cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
                         }
+#ifndef B70_XE_LPG
+                    // d_bcx is free here: only the convolution layers use it, each for itself, and the queue is in order.
+                    } else if (q8_kv ? lfm3::attn_hd64::try_launch_attn_hd64<true>(
+                                           dev->q, q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, out, rows,
+                                           cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa, attn_hd64_fast,
+                                           attn_hd64_env_, d_bcx, elems(MAX_PREFILL_CHUNK, 3 * cfg.n_embd))
+                                     : lfm3::attn_hd64::try_launch_attn_hd64<false>(
+                                           dev->q, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr, out, rows,
+                                           cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa, attn_hd64_fast,
+                                           attn_hd64_env_, d_bcx, elems(MAX_PREFILL_CHUNK, 3 * cfg.n_embd))) {
+                        // launched
+#endif
                     } else if (!q8_kv) {
                         launch_gqa_attn_impl<false>(dev->q, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                    out, rows, cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim,
@@ -1908,6 +1942,32 @@ private:
         std::fprintf(stderr, "[LFM3] q8p_moe=%s dpas=%s q8p_emb=%s repacked_experts=%d tied_emb_q8p=%d scratch=%zu\n",
                      repacked_experts_ > 0 ? "on" : "off", dpas ? "on" : "off", tied_emb_q8p_ ? "on" : "off", repacked_experts_,
                      int(tied_emb_q8p_), q8p_moe_scratch_bytes_);
+    }
+
+    // Wave-LFM2 (lfm3_attn_hd64.hpp), read once in the constructor.
+#ifndef B70_XE_LPG
+    lfm3::attn_hd64::Hd64EnvConfig attn_hd64_env_{};
+#endif
+    // Whether head_dim 64 attention may leave the exact kernel; run_layers and hc_key() share it. Not in Lossless or under
+    // the verify mode of a caller. Not with prompt lookup either: its verify rows are exact, so serial steps have to be too.
+    bool attn_hd64_fast_allowed(bool outer_verify) const noexcept {
+#ifndef B70_XE_LPG
+        return cfg.head_dim == lfm3::attn_hd64::kHd && attn_hd64_env_.enabled && quality_mode_ != QualityMode::Lossless &&
+               !outer_verify && lookup_draft_k_ == 0;
+#else
+        (void)outer_verify;
+        return false;
+#endif
+    }
+    void print_attn_hd64_banner() const {
+#ifndef B70_XE_LPG
+        if (cfg.head_dim != lfm3::attn_hd64::kHd) return;
+        const auto& e = attn_hd64_env_;
+        const std::string splits = !e.global_splitk ? "1" : e.split_override ? std::to_string(e.split_override) : "auto";
+        std::fprintf(stderr, "[LFM3] attn_hd64=%s fa2=%s splitk=%s splits=%s (fa2 and splitk: balanced only)\n",
+                     e.enabled ? "on" : "off", e.enabled && e.fa2_enabled && e.global_fa_xmx ? "on" : "off",
+                     e.enabled && e.global_splitk ? "on" : "off", splits.c_str());
+#endif
     }
 
     // B70_PROF=1: GPU time by section, printed to stderr after every request (as in muse_glimmer_graph.hpp). Diagnostics
