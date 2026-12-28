@@ -3,6 +3,9 @@
 In a oneAPI x64 shell, capture once before editing and once after. BuildDir is a
 configured Windows G31 CMake tree with compile_commands.json. Use clean, separate
 output directories. The compare step emits hashes and never launches a device.
+Make sycl-post-link and llvm-spirv available on PATH (oneAPI bin/compiler).
+For other_models_tu.cpp keep SOURCE_DATE_EPOCH constant across captures. If unset,
+the tool supplies zero for this unit to freeze its dense checkpoint tag.
 
     python check_xe_lpg_g31_isolation.py capture BuildDir before muse_tu.cpp
     python check_xe_lpg_g31_isolation.py capture BuildDir after muse_tu.cpp
@@ -14,6 +17,7 @@ the translation unit, compile flags, other objects or runtime behavior change.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -42,9 +46,14 @@ def capture(build, out, unit):
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     (out / "flags.txt").write_text(flags + "\n" + unit + "\n")
+    env = os.environ.copy()
+    if unit == "other_models_tu.cpp":
+        # The dense checkpoint tag embeds __DATE__ and __TIME__. Freeze the
+        # compiler clock for this comparison only, never in a runtime build.
+        env.setdefault("SOURCE_DATE_EPOCH", "0")
     for part, options in [("prep", "/EP"), ("device", '-fsycl-device-only /c /Fo"device.bc"')]:
         with (out / (part + ".out")).open("wb") as log, (out / (part + ".err")).open("wb") as err:
-            subprocess.run(f'{flags} {options} "{src}"', cwd=out, stdout=log, stderr=err, check=True)
+            subprocess.run(f'{flags} {options} "{src}"', cwd=out, stdout=log, stderr=err, env=env, check=True)
     for name in ("flags.txt", "prep.out", "device.bc"):
         print(name, digest(out / name))
 
@@ -96,7 +105,7 @@ def main():
     cap = modes.add_parser("capture")
     cap.add_argument("build", type=Path)
     cap.add_argument("output", type=Path)
-    cap.add_argument("unit", choices=["b70_engine.cpp", "muse_tu.cpp"])
+    cap.add_argument("unit", choices=["b70_engine.cpp", "muse_tu.cpp", "other_models_tu.cpp"])
     check = modes.add_parser("compare")
     check.add_argument("before", type=Path)
     check.add_argument("after", type=Path)
