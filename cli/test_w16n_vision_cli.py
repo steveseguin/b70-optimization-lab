@@ -21,6 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from b70_cli import catalog, daemon, downloader, main as cli_main, planner
+from test_b70 import _free_b70_report
 
 
 FULL_W16N_SERVER = (
@@ -184,7 +185,7 @@ class WorkerLifecycleTests(unittest.TestCase):
         entry = catalog.resolve_model(str(_write_gguf(self.root / "fixture.gguf", "llama")))
         with (
             mock.patch.object(daemon, "resolve_model", return_value=entry),
-            mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])),
+            mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0])),
             mock.patch.object(daemon, "build_launch_plan", return_value=self.plan),
             ThreadPoolExecutor(max_workers=1) as pool,
         ):
@@ -302,7 +303,7 @@ class Wave16NVisionCliTests(unittest.TestCase):
             ctrl = daemon.DaemonController("127.0.0.1", 8001)
             with (
                 self.subTest(model=model),
-                mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])),
+                mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0])),
                 mock.patch.object(daemon, "start_worker") as start,
                 mock.patch.object(ctrl, "status", return_value={}),
                 contextlib.redirect_stderr(io.StringIO()),
@@ -335,7 +336,7 @@ class Wave16NVisionCliTests(unittest.TestCase):
         ctrl.slots["old"] = old
         ctrl.primary_slot = "old"
         with (
-            mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[])),
+            mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([])),
             mock.patch.object(daemon, "stop_worker") as stop,
             mock.patch.object(daemon, "start_worker") as start,
         ):
@@ -503,7 +504,7 @@ class Wave16NVisionCliTests(unittest.TestCase):
             ctrl = daemon.DaemonController("127.0.0.1", 8001)
             with (
                 mock.patch.object(cli_main, "run_daemon", return_value=0) as run,
-                mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0, 1])),
+                mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0, 1])),
                 mock.patch.object(daemon, "start_worker") as start,
                 mock.patch.object(ctrl, "status", return_value={}),
                 mock.patch.object(daemon.time, "sleep"),
@@ -840,7 +841,7 @@ class Wave16NVisionCliTests(unittest.TestCase):
         with (
             mock.patch.object(daemon, "resolve_model", side_effect=resolve),
             mock.patch.object(daemon, "pick_free_port", return_value=9000),
-            mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0, 1, 2, 3])),
+            mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0, 1, 2, 3])),
             mock.patch.object(daemon, "start_worker", side_effect=start) as launch,
             mock.patch.object(daemon, "stop_worker"),
             mock.patch.object(daemon.time, "sleep"),

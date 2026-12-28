@@ -14,6 +14,7 @@ CLI_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(CLI_ROOT))
 
 from b70_cli import catalog, planner  # noqa: E402
+from test_b70 import _free_b70_report  # noqa: E402
 
 TP_MARKER = b"... --mode non-lossless on TP 2/4 (INK_TP_EXACT=1 keeps exact sums) ..."   # Wave-15F build
 DPAS_MARKER = b"... mode=%s tp_sums=%s nvfp4_dpas=%s p2p=%s ..."                          # Wave-15L build
@@ -214,7 +215,7 @@ class InklingNativeModeForwardingTest(unittest.TestCase):
             self.assertEqual(opts.kv, kv)
             ctrl = daemon.DaemonController("127.0.0.1", 8001)
             with mock.patch.object(daemon, "resolve_model", return_value=self.entry), \
-                    mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])), \
+                    mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0])), \
                     mock.patch.object(daemon, "start_worker") as start, mock.patch.object(ctrl, "status"):
                 ctrl.load_model({"model": self.entry.id, "quality": opts.quality, "slots": opts.slots, "kv": opts.kv})
                 self.assertEqual(arg(start.call_args.args[0].command, "--kv"), kv)

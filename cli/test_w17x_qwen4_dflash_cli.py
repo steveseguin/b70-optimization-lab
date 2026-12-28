@@ -15,7 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from b70_cli import catalog, daemon, main, planner
-from test_b70 import _make_synthetic_gguf
+from test_b70 import _free_b70_report, _make_synthetic_gguf
 
 
 def checkpoint(path: Path, *, draft: bool = True) -> Path:
@@ -302,7 +302,7 @@ class LaunchTests(LocalModels):
                 payload = post.call_args.kwargs["payload"]
                 self.assertEqual(payload["dflash"], str(self.blaze) if flags == self.flags else None)
                 self.assertEqual(payload["dflash_spec"], 4)
-                with mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])), \
+                with mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0])), \
                         mock.patch.object(daemon, "build_launch_plan", wraps=planner.build_launch_plan) as build, \
                         mock.patch.object(daemon, "start_worker") as start, \
                         mock.patch.object(ctrl, "status", return_value={}), contextlib.redirect_stderr(io.StringIO()):
@@ -320,7 +320,7 @@ class LaunchTests(LocalModels):
         ctrl = daemon.DaemonController("127.0.0.1", 8001)
         handle = mock.Mock(alive=True, plan=self.plan())
         ctrl.slots["current"] = daemon.ManagedSlot("current", handle)
-        with mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[])), \
+        with mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([])), \
                 mock.patch.object(daemon, "stop_worker") as stop, mock.patch.object(daemon, "start_worker") as start:
             for bad in ({"dflash_spec": True}, {"dflash_spec": "4"}, {"dflash": str(self.xe)},
                         {"dflash": str(self.blaze), "use_drafter": False},
@@ -338,7 +338,7 @@ class LaunchTests(LocalModels):
         ctrl.slots["current"] = daemon.ManagedSlot("current", handle)
         cfg = self.blaze / "config.json"
         valid = json.loads(cfg.read_text())
-        with mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[])), \
+        with mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([])), \
                 mock.patch.object(daemon, "stop_worker") as stop, mock.patch.object(daemon, "start_worker") as start:
             for key, invalid in (("architectures", ["Other", "DFlash2DraftModel"]),
                                  ("hidden_size", 5120), ("num_hidden_layers", 6)):
@@ -368,7 +368,7 @@ class LaunchTests(LocalModels):
             main.cmd_switch(args)
         post.assert_not_called()
         ctrl = daemon.DaemonController("127.0.0.1", 8001)
-        with mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])), \
+        with mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0])), \
                 mock.patch.object(daemon, "start_worker") as start, \
                 mock.patch.object(ctrl, "status", return_value={}), contextlib.redirect_stderr(io.StringIO()):
             ctrl.load_model({"model": str(self.gguf), "dflash": str(legacy), "dflash_spec": 3, "mtp": 0})

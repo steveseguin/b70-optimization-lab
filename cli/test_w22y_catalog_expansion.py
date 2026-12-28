@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from b70_cli import catalog, daemon, downloader, main, planner
 import test_b70
-from test_b70 import _make_synthetic_gguf, _make_tensor_gguf
+from test_b70 import _free_b70_report, _make_synthetic_gguf, _make_tensor_gguf
 from test_w17x_qwen4_dflash_cli import arg, checkpoint
 
 make_ple = test_b70.TestWave21QUnslothDsv41._make_valid_ple_gguf
@@ -330,7 +330,7 @@ class LocalTests(unittest.TestCase):
         with mock.patch.object(catalog, "get_model_search_dirs", return_value=[root]), \
                 mock.patch.object(planner, "get_model_search_dirs", return_value=[root]), \
                 mock.patch.object(daemon, "pick_free_port", return_value=8002), \
-                mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])), \
+                mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0])), \
                 mock.patch.object(daemon, "build_launch_plan", wraps=planner.build_launch_plan) as build, \
                 mock.patch.object(daemon, "start_worker") as start, mock.patch.object(ctrl, "status", return_value={}):
             ctrl.load_model(payload)
@@ -596,7 +596,7 @@ class LocalTests(unittest.TestCase):
             os.chdir(self.root)
             ctrl = daemon.DaemonController("127.0.0.1", 8001)
             with mock.patch.object(daemon, "pick_free_port", return_value=8002), \
-                    mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])), \
+                    mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0])), \
                     mock.patch.object(daemon, "build_launch_plan", wraps=planner.build_launch_plan) as build, \
                     mock.patch.object(daemon, "start_worker"), mock.patch.object(ctrl, "status", return_value={}):
                 ctrl.load_model({"model": str(target), "dflash": " dblaze "})

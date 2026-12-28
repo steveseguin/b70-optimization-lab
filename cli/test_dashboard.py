@@ -16,6 +16,7 @@ from unittest import mock
 
 from b70_cli import catalog, daemon, planner
 from b70_cli.dashboard import DASHBOARD_HTML
+from test_b70 import _free_b70_report
 from test_b70_daemon_stream import serve
 
 
@@ -425,7 +426,7 @@ class LaunchControlTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(planner, "find_installed_universal_engine", return_value=bundle))
         stack.enter_context(mock.patch.object(planner, "find_ctxkeeper", return_value="ctxkeeper.py"))
         stack.enter_context(mock.patch.object(planner, "build_sycl_env", return_value={}))
-        stack.enter_context(mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0])))
+        stack.enter_context(mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0])))
         stack.enter_context(mock.patch.object(self.ctrl, "status", return_value={"status": "ok"}))
         self.stop = stack.enter_context(mock.patch.object(daemon, "stop_worker"))
         self.start = stack.enter_context(mock.patch.object(daemon, "start_worker"))
@@ -523,7 +524,7 @@ class LaunchControlTests(unittest.TestCase):
         self.projector.touch()
         payload = dict(model="fixture", use_vision="auto", vision_helper="qwen3.5-4b", vision_helper_mode="ocr",
                        audio_helper="asr", video_audio=True, keep_existing=True)
-        with mock.patch.object(daemon, "run_doctor", return_value=mock.Mock(free_b70_cards=[0, 1])):
+        with mock.patch.object(daemon, "run_doctor", return_value=_free_b70_report([0, 1])):
             status, headers, data = request(self.port, "POST", "/v1/admin/load", payload)
         self.assertEqual(status, 200, data)
         self.assertNotIn("Access-Control-Allow-Origin", headers)

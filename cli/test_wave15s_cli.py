@@ -17,7 +17,7 @@ CLI_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(CLI_ROOT))
 
 from b70_cli import catalog, daemon, main, planner  # noqa: E402
-from test_b70 import _make_synthetic_gguf  # noqa: E402
+from test_b70 import _free_b70_report, _make_synthetic_gguf  # noqa: E402
 
 FULL_SERVER = 'ap.add_argument("--draft")\nap.add_argument("--vision")\nap.add_argument("--mode")\n'
 
@@ -212,7 +212,7 @@ class DraftTests(_Bundle):
             mock.patch.object(ctrl, "status", return_value={}),
             contextlib.redirect_stderr(io.StringIO()),
         ):
-            doctor.return_value.free_b70_cards = [0]
+            doctor.return_value = _free_b70_report([0])
             ctrl.load_model({"model": entry.id, "draft": rel, "mtp": 2})
             cmd = start.call_args.args[0].command
             self.assertEqual(arg(cmd, "--draft"), str(draft.resolve()))
