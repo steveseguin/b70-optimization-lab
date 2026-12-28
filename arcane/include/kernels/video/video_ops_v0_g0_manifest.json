@@ -1,8 +1,8 @@
 {
   "name": "xe2_video_ops_v0",
-  "status": "experimental",
-  "@status": "experimental",
-  "consumers": ["ltx25"],
+  "status": "stable",
+  "@status": "stable",
+  "consumers": ["ltx25", "minimax_h3"],
   "layout_id": "bf16_row_major_2d_and_vnni_bf16_weight_pack_v0",
   "oracle_id": "ltx25_cpu_reference_video_ops_bundle",
   "numerics_mode": "BOUNDED",
@@ -28,13 +28,18 @@
         { "M": 304, "N": 16384, "K": 4096, "bucket": "stage_a_video_M304", "note": "ff gate/up N=16384" },
         { "M": 1216, "N": 16384, "K": 4096, "bucket": "stage_b_video_M1216" },
         { "M": 151, "N": 2048, "K": 2048, "bucket": "audio_M151" },
-        { "M": 304, "N": 4096, "K": 16384, "note": "ff down K=16384 supported by Block inner K loop" }
+        { "M": 304, "N": 4096, "K": 16384, "note": "ff down K=16384 supported by Block inner K loop" },
+        { "M": 19348, "N": 21504, "K": 5376, "bucket": "minimax_h3_packed_M19348", "note": "qkv_proj" },
+        { "M": 19348, "N": 5376, "K": 7168, "bucket": "minimax_h3_packed_M19348", "note": "out_proj" },
+        { "M": 19348, "N": 28672, "K": 5376, "bucket": "minimax_h3_packed_M19348", "note": "fc1 [gate; value]" },
+        { "M": 19348, "N": 5376, "K": 14336, "bucket": "minimax_h3_packed_M19348", "note": "fc2" }
       ]
     },
     "bidir_attn": {
       "head_dim": [64, 128],
       "forms": ["self M_q==M_k", "cross M_q!=M_k (including video Q x text KV and cross-modal Q x KV)", "gated per-head gate_scale * sigmoid(logit) [M_q,H] (gate_scale=2.0f for LTX 2.5)"],
       "non_causal": true,
+      "work_group": "min(8, ceil(M_q/8)) threads per head; the grid is padded to whole work-groups and padding threads return early",
       "alignment": "Q/K/V 64B aligned, output 16B aligned"
     },
     "pack_bf16_vnni": {
@@ -96,19 +101,33 @@
       "ffn_dim_audio": 8192,
       "stage_a": { "video_tokens": 304, "audio_tokens": 151, "text_context_tokens": 1024, "latent_video_shape": [1, 128, 19, 4, 4], "patches_per_frame_video": 16 },
       "stage_b": { "video_tokens": 1216, "audio_tokens": 151, "text_context_tokens": 1024, "latent_video_shape": [1, 128, 19, 8, 8], "patches_per_frame_video": 64 }
+    },
+    "minimax_h3_dit_block": {
+      "tensor_count": 10,
+      "stored_dtype_counts": { "BF16": 8, "F16": 2 },
+      "hidden": 5376,
+      "heads": 56,
+      "head_dim": 128,
+      "inner": 7168,
+      "ffn": 14336,
+      "M_packed": 19348,
+      "norms": "norm1/norm2 RMSNorm [5376] with weight; q_norm/k_norm RMSNorm [128] per head; eps 1e-5",
+      "adaln": "one launch per run of tokens with the same modality and timestep (rows=1, tokens_per_row=run length), normalize=false"
     }
   },
   "workload_buckets": [
     "stage_a_video_M304",
     "stage_b_video_M1216",
     "audio_M151",
-    "text_cross_kv_M1024"
+    "text_cross_kv_M1024",
+    "minimax_h3_packed_M19348"
   ],
   "workload_bucket_contracts": {
     "stage_a_video_M304": { "M": 304, "K": 4096, "N_projections": [4096, 16384], "attn_hd": 128, "patches_per_frame": 16, "frames": 19 },
     "stage_b_video_M1216": { "M": 1216, "K": 4096, "N_projections": [4096, 16384], "attn_hd": 128, "patches_per_frame": 64, "frames": 19 },
     "audio_M151": { "M": 151, "K": 2048, "N_projections": [2048, 4096, 8192], "attn_hd": 64, "patches_per_frame": 1, "frames": 151 },
-    "text_cross_kv_M1024": { "M_q_video": 304, "M_q_video_stage_b": 1216, "M_kv_text": 1024, "K_context": 4096, "attn_hd": 128, "M_q_audio": 151, "K_context_audio": 2048, "audio_attn_hd": 64, "a2v_shapes": ["304x151", "1216x151"], "v2a_shapes": ["151x304", "151x1216"], "cross_modal_attn_hd": 64 }
+    "text_cross_kv_M1024": { "M_q_video": 304, "M_q_video_stage_b": 1216, "M_kv_text": 1024, "K_context": 4096, "attn_hd": 128, "M_q_audio": 151, "K_context_audio": 2048, "audio_attn_hd": 64, "a2v_shapes": ["304x151", "1216x151"], "v2a_shapes": ["151x304", "151x1216"], "cross_modal_attn_hd": 64 },
+    "minimax_h3_packed_M19348": { "M": 19348, "K": 5376, "N_projections": [21504, 28672], "K_down_projections": [7168, 14336], "attn_hd": 128, "attn_heads": 56 }
   },
   "downstream_compute_oracle_bindings": {
     "note": "Mode 1 GPU primitives and the synthetic 84-tensor block are BOUNDED against Track A pure-CPU reference helpers (xe2_video_ops.hpp cpu_* and ltx25_dit.hpp run_av_block_cpu_ref). Mode 2 real Block 0 qualifies repeatability, finiteness, VmHWM, and tensor/byte counts (full real-weight PyTorch numerical parity is deferred to the Wave-55 end-to-end gate). Native BF16 XMX GEMM and FA2 are never labeled lossless. Bitwise EXACT is asserted separately for repeat determinism.",
@@ -187,6 +206,16 @@
       "max_abs_bound": 0.05,
       "task_gate_id": "ltx25_synthetic_84_tensor_cpu_golden_and_real_block_0_repeat_gate",
       "real_weight_mode2_scope": "real_weight_repeatability_and_finiteness (full real-weight PyTorch numerical parity deferred to Wave-55 end-to-end gate)",
+      "called_lossless": false,
+      "repeat_parity": "EXACT bitwise SHA-256 equality across repeat invocations of the same GPU runner"
+    },
+    "minimax_h3_dit_block_10_tensor": {
+      "mode": "BOUNDED",
+      "oracle_id": "minimax_h3_types_run_minimax_h3_block_cpu_ref",
+      "rel_l2_bound": 0.01,
+      "max_abs_bound": 0.05,
+      "task_gate_id": "minimax_h3_m1_dit_block0_and_te_card4_gate",
+      "real_weight_mode2_scope": "real_weight_repeatability_and_finiteness (full real-weight parity deferred to Wave-60 end-to-end gate)",
       "called_lossless": false,
       "repeat_parity": "EXACT bitwise SHA-256 equality across repeat invocations of the same GPU runner"
     }

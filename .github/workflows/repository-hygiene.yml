@@ -1188,6 +1188,16 @@ jobs:
       - name: Test Wave-58C LTX 2.5 CLI, HTTP video route and catalog on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_ltx25_cli_http.py
+      - name: Test Wave-59B MiniMax-H3 M1 INT8 ConvRot TE CPU gate and header env gates
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include -Iarcane/include/kernels/video -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_minimax_h3_m1_cpu.cpp -o "$RUNNER_TEMP/test_minimax_h3_m1_cpu"
+          "$RUNNER_TEMP/test_minimax_h3_m1_cpu"
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
+            arcane/src/models/minimax_h3_types.hpp arcane/src/models/minimax_h3_dit.hpp \
+            arcane/src/models/minimax_h3_te.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest

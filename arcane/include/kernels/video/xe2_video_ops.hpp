@@ -1,5 +1,5 @@
 #pragma once
-// @status: experimental (single model family: ltx25_dit.hpp and ltx25_model.hpp)
+// @status: stable (consumers: ltx25, minimax_h3)
 //
 // kernels/video/xe2_video_ops.hpp — BF16 building blocks for video diffusion transformers on Xe2 (BMG-G31).
 //
@@ -915,6 +915,7 @@ struct BidirAttnKernel : EsimdKernel {
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         if constexpr (kSlmQuery) es::slm_init<kSlmBytes>();
         const int m0 = static_cast<int>(it.get_global_id(0)) * BQ, head = static_cast<int>(it.get_global_id(1));
+        if (m0 >= M_q) return;      // a block that only pads the last work-group
         const uint32_t slm = static_cast<uint32_t>(it.get_local_id(0)) * (kTiles * 256);
         const unsigned row_bytes = static_cast<unsigned>(heads * HD) * 2u - 1u;
         const unsigned q_last = static_cast<unsigned>(M_q) - 1u, k_last = static_cast<unsigned>(M_k) - 1u;
@@ -1410,8 +1411,10 @@ sycl::event launch_bidir_attn(sycl::queue& q, const uint16_t* query, const uint1
         using Kernel = gpu::BidirAttnKernel<HD, Out, Gated>;
         using gpu::bf;
         const size_t blocks = (static_cast<size_t>(M_q) + Kernel::BQ - 1) / Kernel::BQ;
-        // The threads of a work-group share one head's K and V in L1.
-        const sycl::nd_range<2> range({blocks, static_cast<size_t>(heads)}, {local_size(blocks, Kernel::kMaxLocal), 1});
+        // The threads of a work-group share one head's K and V in L1. The grid is padded to whole groups, because an odd block
+        // count has no other divisor than 1 (19348 queries are 2419 blocks). Threads are independent: the grouping changes no bits.
+        const size_t wg = std::min<size_t>(blocks, Kernel::kMaxLocal);
+        const sycl::nd_range<2> range({(blocks + wg - 1) / wg * wg, static_cast<size_t>(heads)}, {wg, 1});
         return q.parallel_for(range, Kernel{{}, reinterpret_cast<const bf*>(query), reinterpret_cast<const bf*>(key),
                                             reinterpret_cast<const bf*>(value), reinterpret_cast<const bf*>(gate_logits), out,
                                             M_q, M_k, heads, 1.0f / std::sqrt(static_cast<float>(HD)), gate_scale});

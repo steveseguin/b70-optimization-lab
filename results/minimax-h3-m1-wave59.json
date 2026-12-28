@@ -1,0 +1,111 @@
+{
+  "wave": "59",
+  "date": "2026-12-28",
+  "models": {
+    "opus": "W59",
+    "kimi": "W59",
+    "astra": "W59",
+    "carbon": "W59"
+  },
+  "playbook": "no-change(reused WideBf16Alias, grf_size<128>, disjoint TUs, 256-GRF OpenCL C opt-in)",
+  "status": "PASS",
+  "device": "Card 4 (0000:a3:00.0, Intel Arc Pro B70, BMG-G31)",
+  "toolchain": "icpx 2026.1 / ocloc 26.44.40734.8 (staged NEO 26.44) / canonical build.sh:132 IEEE-754 flags",
+  "total_new_gpu_faults": 0,
+  "blueprint_gates": {
+    "g0_validate": true,
+    "xe2_video_ops_status": "stable",
+    "consumers": ["ltx25", "minimax_h3"],
+    "env_check_strict_allowlist": { "scanned": 86, "violations": 0 },
+    "env_check_no_allowlist": { "scanned": 4, "violations": 0 },
+    "check_doc_links_broken": 0
+  },
+  "zeinfo": {
+    "libminimax_h3_dit_tu.so": { "kernels": 22, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0 },
+    "libminimax_h3_te_tu.so": { "kernels": 17, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0 },
+    "test_minimax_h3_m1_gpu": { "kernels": 5, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0 },
+    "test_minimax_h3_dit_m1_gpu": { "kernels": 1, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0 },
+    "test_ltx25_dit_prof_gpu": { "kernels": 19, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0 },
+    "raw_spill_lines": 0
+  },
+  "cpu_gates": {
+    "test_minimax_h3_m1_cpu": { "pass": 16, "fail": 0, "asan_ubsan": true },
+    "test_ltx25_e2e_cpu": { "pass": 243, "fail": 0 },
+    "test_ltx25_dit_cpu": { "pass": 472, "fail": 0 },
+    "test_ltx25_model_cpu": { "pass": 493, "fail": 0 }
+  },
+  "gpu_gates": {
+    "ltx25_dit_prof_regression": {
+      "checks_pass": 9,
+      "checks_fail": 0,
+      "stage_a_vnni16_ms": 1711.671,
+      "stage_b_vnni16_ms": 1781.860,
+      "stage_b_rowmajor_ms": 2020.897,
+      "vmhwm_mib": 414.8906
+    },
+    "minimax_h3_te_synthetic": {
+      "checks_pass": 14,
+      "checks_fail": 0,
+      "fwht4_rel_l2": 0,
+      "dequant_i8_rel_l2": 0,
+      "causal_gqa_attn128_rel_l2": 5.25586215612e-10,
+      "te_swiglu_mul_rel_l2": 0,
+      "bidir_attn_odd_51_131_rel_l2": 8.18938732604e-05,
+      "bidir_attn_odd_131_131_rel_l2": 8.04344901677e-05,
+      "bidir_attn_odd_131_51_rel_l2": 9.51336613372e-05,
+      "te_2layer_rel_l2": 0.00502459948205,
+      "repeat_sha256_equal": true,
+      "nan_inf": 0,
+      "vram_freed_pct": 115.176268272,
+      "vmhwm_bytes": 203407360
+    },
+    "minimax_h3_te_live_50layer": {
+      "checks_pass": 6,
+      "checks_fail": 0,
+      "tokens": 128,
+      "elements": 655360,
+      "planned_vram_bytes": 26524174336,
+      "repeat_sha256_equal": true,
+      "repeat_sha256": "ed949b2c969016cc462c271228db8d3a7d26d70cedc7bf852d7ed26d8693ffda",
+      "nan_inf": 0,
+      "vram_before_bytes": 34192056320,
+      "vram_min_loaded_bytes": 7854575616,
+      "vram_after_unload_bytes": 34100269056,
+      "vram_freed_pct": 99.6514956573,
+      "vmhwm_bytes": 192512000
+    },
+    "minimax_h3_dit_block0_m19348": {
+      "ok": true,
+      "synth_rel_l2": 9.90345e-05,
+      "synth_repeat_ok": true,
+      "real_m": 19348,
+      "device_bytes": 4032018976,
+      "esimd_ms": [572.417, 568.903],
+      "esimd_avg_ms": 570.66,
+      "l0_256grf_ms": [527.529, 523.94],
+      "l0_256grf_avg_ms": 525.734,
+      "l0_speedup_pct": 7.87,
+      "l0_speedup_x": 1.085,
+      "l0_launches_per_block": 3,
+      "ab_exact_bitwise": true,
+      "ab_diffs": 0,
+      "ab_rel_l2": 0,
+      "sha256": "1905af62410f17cd2a968a3d1c26d5d78230d9bf7edf302545cf60551ca2b0c4",
+      "nan_inf": 0,
+      "vram_freed_pct": 99.9659,
+      "vmhwm_bytes": 1025880064
+    }
+  },
+  "downloads_complete": {
+    "minimax_h3_comfy_gb": 68,
+    "minimax_h3_diffusers_gb": 11,
+    "components": [
+      "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors (38G)",
+      "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors (26G)",
+      "vae/minimax_h3_video_vae_fp16.safetensors (4.9G)",
+      "vae/diffusion_pytorch_model-0000{1..3}-of-00003.safetensors (FP32, 10.4G)",
+      "audio_vae/diffusion_pytorch_model.safetensors (605M)",
+      "text_encoder/config.json, tokenizer/*, processor/*, scheduler/*, audio_scheduler/*"
+    ]
+  }
+}
