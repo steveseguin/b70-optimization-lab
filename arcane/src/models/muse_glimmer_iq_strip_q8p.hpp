@@ -1,10 +1,12 @@
 #pragma once
-// Wave-2AP: prompt chunks on the permuted I-quant, Q2_0 and Q3_K matrices of Muse Glimmer 1.5 with s8 x s8 DPAS, y[M, N] = W[N, K] x[M, K].
+// Wave-2AP, v2 in Wave-2AQ: prompt chunks on the permuted I-quant, Q2_0, Q3_K and Q2_K matrices of Muse Glimmer 1.5 with 8-bit DPAS,
+// y[M, N] = W[N, K] x[M, K].
 //
 // DpasKernel of muse_glimmer_iquant_fast.hpp decodes every weight once per 16 (32) rows of x and reads x as FP32. Here x is rounded to int8
 // once, and the weights go through a strip in L2, up to 2048 rows by a part of K at a time:
 //
-//   QuantKernel          x -> int8 [M, K] and one FP32 scale per row and 32 K. Once, for all of K
+//   QuantKernel          x -> int8 [M, K] and one FP32 scale per row and 32 K (p32) or, QuantKernel256, 256 K (p256). Once, for all of K, and
+//                        for all matrices that share x and the arithmetic (ActKey)
 //   UnpackKernel<T>      rows n0 .. n0 + n and k0 .. k0 + k of W -> int8 [n, k] and FP32 scales. Every weight is decoded once, whatever M is
 //   StripQ8pTeamKernel   y[:, n0 .. n0 + n] from the two, in place with the pitch of y. k0 = 0 writes it, the later parts of K read it and go
 //                        on with the sum. The order of every sum is that of one part, so the bits do not depend on the parts
@@ -15,13 +17,23 @@
 //   IQ1_S, IQ1_M   v +- 0.125 with v = -1, 0, 1: eight times that is one of -9, -7, -1, 1, 7, 9, and the scale has the 1 / 8
 //   Q3_K           d * (s - 32) * q, s - 32 = -32 .. 31, q = -4 .. 3: the code is (32 - s) * q = -128 .. 124 and the scale is -d. The other
 //                  sign would not do: -32 * -4 is 128
+//   Q2_K           d * s * q - dmin * m, s and m = 0 .. 15, q = 0 .. 3: the code is s * q = 0 .. 45 and the scale is d. The mins take the sums of x
+//                  over 16 K, which QuantKernel256 leaves beside the codes. p256 only: p32 refuses it, and the caller goes on with DpasKernel
 //   IQ2_S, IQ2_XS, IQ1_M have a scale per 16 K whose ratio to the next does not fit a code. Their strips hold one per 16 K, and the 32 K of a
 //                  DPAS take two of them, each with half of the weights zero (two_scales)
-//   Q2_K           has mins. Not here: false, and the caller goes on with DpasKernel
+//
+// Hybrid-B: which type takes which sum over 256 K (Math, math_of()).
+//   p32     all I-quants and Q2_0: acc += s * (d * dot) in FP32 for every DPAS, two FMAs per row. Wave-2AP, unchanged
+//   chain   Q3_K, p256. One d per 256 K, so the eight DPAS add up by themselves, and FP32 comes once per 256 K
+//   mins    Q2_K, p256. chain, and one more DPAS per 256 K for the mins
+// p256 rounds x coarser, since the largest of 256 x sets the step: about twice the relL2 of p32 for gaussian x (1.2e-2, not 6.3e-3). So only the
+// types with a single d per 256 K take it, whose GEMM it rids of nearly all FP32 work: Q3_K gains 1.35x to 1.44x over p32, Q2_K 2.8x to 3.3x over
+// DpasKernel (512 rows, warm). I-quants have a scale per 32 K or 16 K and need a multiplication per DPAS in any case. p256 with integer factors was
+// tried for them: IQ2_S fell to 0.88x - 0.95x of p32, the others gained 0 to 5%, for twice the error. Q2_0 has four d in 256 K.
 //
 // Scale planes are [block of K][row], not [row][block]: 16 rows are one cache line for the writer and for the reader, and nothing is transposed.
 // No memory of its own: the caller lends dead buffers (Room), and plan() refuses what does not fit or overlaps. No switches are read here.
-// Kernels: 10 UnpackKernel, 1 QuantKernel, 2 StripQ8pTeamKernel.
+// Kernels: 11 UnpackKernel, 2 QuantKernel, 4 StripQ8pTeamKernel. Four more than Wave-2AP: QuantKernel256, UnpackKernel<Q2_K>, chain and mins.
 #include "muse_glimmer_iquant_fast.hpp"
 #include "muse_glimmer_k23_fast.hpp"
 
@@ -43,21 +55,60 @@ inline constexpr int kCores = 32;
 // strip and the other parts of x pass through it too. v1 let strip and x alone have 23.5 MiB: `down` fell from 68 to 33 TOPS.
 inline constexpr size_t kL2Set = size_t(14) << 20;
 
-inline constexpr bool supported_type(uint32_t t) noexcept { return iqfast::supported_type(t) || t == GGML_Q3_K; }
+inline constexpr bool is_k23(uint32_t t) noexcept { return t == GGML_Q3_K || t == GGML_Q2_K; }
+// How the sum over 256 K is made, see above. Q2_K has no p32: supported_type() refuses it there.
+enum class Math { p32, chain, mins };
+inline constexpr Math math_of(uint32_t t, bool use_p32) noexcept {
+    if (t == GGML_Q2_K) return Math::mins;
+    if (use_p32 || !is_k23(t)) return Math::p32;
+    return Math::chain;
+}
+static_assert(math_of(GGML_IQ3_S, false) == Math::p32 && math_of(GGML_IQ2_S, false) == Math::p32 && math_of(GGML_Q2_0, false) == Math::p32 &&
+              math_of(GGML_Q3_K, false) == Math::chain && math_of(GGML_Q3_K, true) == Math::p32 && math_of(GGML_Q2_K, false) == Math::mins);
+inline constexpr bool supported_type(uint32_t t, bool use_p32 = true) noexcept {
+    return iqfast::supported_type(t) || t == GGML_Q3_K || (t == GGML_Q2_K && !use_p32);
+}
 // Two scales per 32 K.
 inline constexpr bool two_scales(uint32_t t) noexcept { return t == GGML_IQ2_S || t == GGML_IQ2_XS || t == GGML_IQ1_M; }
 inline constexpr int pad32(int n) noexcept { return (n + 31) / 32 * 32; }   // rows of x
 inline constexpr int pad64(int n) noexcept { return (n + 63) / 64 * 64; }   // rows of a strip: whole work-groups
 
-// Bytes of the rounded x: codes, then scales.
-inline constexpr size_t act_bytes(int M, int K) noexcept { return size_t(pad32(M)) * (size_t(K) + size_t(K / 32) * sizeof(float)); }
-inline constexpr size_t strip_row_bytes(uint32_t t, int K) noexcept { return size_t(K) + size_t(K / (two_scales(t) ? 16 : 32)) * sizeof(float); }
-inline constexpr size_t strip_bytes(uint32_t t, int n, int K) noexcept { return size_t(pad64(n)) * strip_row_bytes(t, K); }
+// 32 bytes per row and 256 K, as rows of whole cache lines, which is also the narrowest surface of a 2D load. In a strip of Q2_K they are 16 m and
+// m of the 16 mins (uint8), and beside the rounded x the 16 sums over 16 K, split into 16 h + l (int8): |sum| <= 16 * 127, h = -127 .. 127,
+// l = -8 .. 7. One DPAS over the 32 bytes is the sum of m * sum.
+inline constexpr int side_pitch(int K) noexcept { return (K / 256 * 32 + 63) / 64 * 64; }
+
+// The rounded x: codes [pad32(M)][K], scales, sums. Offsets in bytes.
+struct ActLayout { size_t scales, sums, bytes; };
+inline constexpr ActLayout act_layout(int M, int K, bool p32, bool sums) noexcept {
+    const size_t pad = size_t(pad32(M)), at = pad * size_t(K), to = at + pad * size_t(K / (p32 ? 32 : 256)) * sizeof(float);
+    return {at, to, to + (sums ? pad * size_t(side_pitch(K)) : 0)};
+}
+inline constexpr size_t act_bytes(int M, int K, bool p32 = true, bool sums = false) noexcept { return act_layout(M, K, p32, sums).bytes; }
+
+// A strip: codes [pad64(n)][K], then planes [block of K][pad64(n)] of FP32. p32: `factors`, a scale per 32 K or 16 K. chain and mins: `units`, a
+// scale per 256 K. mins: -dmin per 256 K too, and the mins, [pad64(n)][side_pitch(K)] bytes. Offsets in bytes.
+struct StripLayout { size_t factors, units, neg_mins, mins, bytes; };
+inline constexpr StripLayout strip_layout(uint32_t t, int n, int K, bool use_p32) noexcept {
+    const Math m = math_of(t, use_p32);
+    const size_t pad = size_t(pad64(n)), plane = pad * size_t(K / 256) * sizeof(float);
+    StripLayout l{};
+    l.factors = pad * size_t(K);
+    l.units = l.factors + (m == Math::p32 ? plane * (two_scales(t) ? 16 : 8) : 0);
+    l.neg_mins = l.units + (m == Math::p32 ? 0 : plane);
+    l.mins = l.neg_mins + (m == Math::mins ? plane : 0);
+    l.bytes = l.mins + (m == Math::mins ? pad * size_t(side_pitch(K)) : 0);
+    return l;
+}
+inline constexpr size_t strip_bytes(uint32_t t, int n, int K, bool use_p32 = true) noexcept { return strip_layout(t, n, K, use_p32).bytes; }
+inline constexpr size_t strip_row_bytes(uint32_t t, int K, bool use_p32 = true) noexcept { return strip_bytes(t, 64, K, use_p32) / 64; }
 inline constexpr size_t weight_bytes(uint32_t t, int N, int K) noexcept {
     return size_t(N) * size_t(K / 256) * iqfast::xt16::block_bytes_per_256(t);
 }
 static_assert(act_bytes(512, 6656) == 3833856 && act_bytes(512, 19968) == 11501568);
+static_assert(act_bytes(512, 6656, false) == 3461120 && act_bytes(512, 6656, false, true) == 3887104 && act_bytes(512, 19968, false, true) == 11661312);
 static_assert(strip_bytes(GGML_IQ3_S, 2048, 3328) == 7667712 && strip_bytes(GGML_IQ2_S, 1984, 3328) == 8253440);
+static_assert(strip_bytes(GGML_Q3_K, 2048, 3328, false) == 6922240 && strip_bytes(GGML_Q2_K, 2048, 3328, false) == 7946240);
 
 // A work-group of StripQ8pTeamKernel: 256 rows of x by 64 columns of y on 32 threads. Two of them fill a core.
 inline constexpr int kTeamRows = 256, kTeamCols = 64;
@@ -94,17 +145,18 @@ inline constexpr void each_part(int K, F f) noexcept {
     }
 }
 // The least room that pick_split() takes. One byte less is refused.
-inline constexpr size_t min_strip_bytes(uint32_t t, int N, int K) noexcept {
+inline constexpr size_t min_strip_bytes(uint32_t t, int N, int K, bool use_p32 = true) noexcept {
     size_t least = SIZE_MAX;
-    each_part(K, [&](int, int k) { least = std::min(least, strip_bytes(t, std::min(N, kMinChunk), k)); });
+    each_part(K, [&](int, int k) { least = std::min(least, strip_bytes(t, std::min(N, kMinChunk), k, use_p32)); });
     return least;
 }
-// The strips with the lowest estimate, among those that fit `room` and kL2Set. Unit: an eighth of the time that a full card takes per K.
+// The strips with the lowest estimate, among those that fit `room` and `l2_set`. Unit: an eighth of the time that a full card takes per K.
 // One work-group per core takes 5 of these, not 4, since it leaves half of the threads out; and every strip costs kLaunch, for two launches.
 // At 200 TOPS that is 20 us, half of what the host needs to submit two launches. Both numbers are estimates, not measurements. No choice changes
 // a bit of y.
 inline constexpr long long kLaunch = 16000;
-inline constexpr Split pick_split(uint32_t t, int M, int N, int K, size_t room) noexcept {
+inline constexpr Split pick_split(uint32_t t, int M, int N, int K, size_t room, bool use_p32 = true, size_t l2_set = kL2Set,
+                                  bool include_sums = false) noexcept {
     const int all = pad64(N), least = std::min(all, kMinChunk), gy = (M + kTeamRows - 1) / kTeamRows;
     const auto wave = [&](int n) {
         const int per_core = ((n + kTeamCols - 1) / kTeamCols * gy + kCores - 1) / kCores;
@@ -113,8 +165,10 @@ inline constexpr Split pick_split(uint32_t t, int M, int N, int K, size_t room) 
     Split best;
     long long best_cost = 0;
     each_part(K, [&](int parts, int k) {
-        const size_t row = strip_row_bytes(t, k), act = act_bytes(M, k), y = size_t(M) * sizeof(float);
-        const size_t l2 = std::max<size_t>(act < kL2Set ? (kL2Set - act) / (row + y) : 0, 256);
+        const Math math = math_of(t, use_p32);
+        const bool with_sums = math == Math::mins || (include_sums && math != Math::p32);
+        const size_t row = strip_row_bytes(t, k, use_p32), act = act_bytes(M, k, math == Math::p32, with_sums), y = size_t(M) * sizeof(float);
+        const size_t l2 = std::max<size_t>(act < l2_set ? (l2_set - act) / (row + y) : 0, 256);
         const int most = int(std::min({room / row, l2, size_t(kMaxChunk), size_t(all)}) / 64 * 64);
         Split mine;
         long long mine_cost = 0;
@@ -133,10 +187,25 @@ static_assert(split_is(pick_split(GGML_IQ3_S, 512, 19968, 6656, size_t(8) << 20)
 static_assert(split_is(pick_split(GGML_IQ3_S, 512, 4096, 6656, size_t(8) << 20), 2048, 3328));
 static_assert(split_is(pick_split(GGML_IQ3_S, 512, 6656, 19968, size_t(28) << 20), 1664, 4096));
 static_assert(split_is(pick_split(GGML_IQ3_S, 512, 6656, 4096, size_t(36) << 20), 1664, 4096));
+// p256.
+static_assert(split_is(pick_split(GGML_Q3_K, 512, 19968, 6656, size_t(8) << 20, false), 2048, 3328));
+static_assert(split_is(pick_split(GGML_Q2_K, 512, 19968, 6656, size_t(8) << 20, false), 2048, 3328));
+static_assert(split_is(pick_split(GGML_Q3_K, 512, 6656, 19968, size_t(28) << 20, false), 1920, 4096));   // its strip has less beside the codes
+static_assert(split_is(pick_split(GGML_Q2_K, 512, 6656, 19968, size_t(28) << 20, false), 1664, 4096));
 
 struct Room {
     void* p = nullptr;
     size_t bytes = 0;
+};
+// What a buffer of rounded x holds, for the matrices that share x. The caller keeps one and clears it before x or the buffer is written by
+// anything but try_launch(), and before another queue takes over. try_launch() fills it in whenever it rounds x. The arithmetic is part of it: an
+// I-quant (p32) never takes what a Q3_K or Q2_K matrix (p256) has left, nor the other way round, and x is rounded again at every change.
+struct ActKey {
+    const float* x = nullptr;    // nullptr: nothing
+    const void* act = nullptr;
+    int M = 0, K = 0;
+    bool p32 = false, sums = false;
+    bool operator==(const ActKey&) const = default;
 };
 struct Request {
     uint32_t type = 0;
@@ -147,12 +216,19 @@ struct Request {
     Room strip;                 // dead memory, 64-byte aligned
     Room act;                   // the same for the rounded x. Empty: it goes to the front of `strip`
     int min_m = kMinRows;
+    bool use_p32 = true;        // the arithmetic of Wave-2AP: p32 for all, without Q2_K. false: p256 for Q3_K and Q2_K, no change for the others
+    bool sums = false;          // Q3_K in p256: leave the sums over 16 K in `act` for a Q2_K matrix that shares it. p32 ignores it
+    bool same_input = false;    // x may be in `act` already: it is not rounded again if *kept says so, and it is otherwise
+    ActKey* kept = nullptr;     // of the caller. Needs a room of its own for `act`
+    size_t l2_set = kL2Set;
 };
 struct Plan {
     int chunk = 0;              // rows of W per strip, a multiple of 64. 0: refused
     int part = 0;               // K per strip, a multiple of 256
     int8_t *act = nullptr, *strip = nullptr;
     size_t act_bytes = 0, strip_bytes = 0;
+    Math math = Math::p32;
+    bool sums = false;          // `act` gets the sums over 16 K
     explicit operator bool() const noexcept { return chunk > 0; }
 };
 
@@ -160,21 +236,23 @@ struct Plan {
 // one. y, the strip and the rounded x must stay clear of it for every type, since other matrices read it.
 inline Plan plan(const Request& r, const Room& luts = {}) noexcept {
     // The bounds come first: with them no product below leaves size_t.
-    if (!supported_type(r.type) || r.M < 1 || r.M < r.min_m || r.M > kMaxRows || r.N < 16 || r.N > kMaxN || r.N % 16 || r.K < 256 || r.K > kMaxK ||
+    if (!supported_type(r.type, r.use_p32) || r.M < 1 || r.M < r.min_m || r.M > kMaxRows || r.N < 16 || r.N > kMaxN || r.N % 16 || r.K < 256 || r.K > kMaxK ||
         r.K % 256)
         return {};
-    if (!(r.type == GGML_Q3_K ? k23fast::can_dispatch(r.type, r.N, r.K, r.M) : iqfast::can_dispatch(r.type, r.N, r.K, r.M))) return {};
+    if (!(is_k23(r.type) ? k23fast::can_dispatch(r.type, r.N, r.K, r.M) : iqfast::can_dispatch(r.type, r.N, r.K, r.M))) return {};
     const auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
     if (!r.w || !r.x || !r.y || !r.strip.p || (addr(r.w) & 3u) || ((addr(r.x) | addr(r.y) | addr(r.strip.p) | addr(r.act.p)) & 63u)) return {};
 
-    const size_t act = act_bytes(r.M, r.K);   // a multiple of 64
+    const Math math = math_of(r.type, r.use_p32);
+    const bool sums = math == Math::mins || (r.sums && math != Math::p32);
+    const size_t act = act_bytes(r.M, r.K, math == Math::p32, sums);   // a multiple of 64
     const bool inside = !r.act.p;
     if (act > (inside ? r.strip.bytes : r.act.bytes)) return {};
     const size_t room = r.strip.bytes - (inside ? act : 0);
-    if (room < min_strip_bytes(r.type, r.N, r.K)) return {};
-    const Split split = pick_split(r.type, r.M, r.N, r.K, room);
+    if (room < min_strip_bytes(r.type, r.N, r.K, r.use_p32)) return {};
+    const Split split = pick_split(r.type, r.M, r.N, r.K, room, r.use_p32, r.l2_set, sums);
     if (!split.n) return {};
-    const size_t strip = strip_bytes(r.type, split.n, split.k);
+    const size_t strip = strip_bytes(r.type, split.n, split.k, r.use_p32);
     if (strip > room) return {};
 
     struct Span { uintptr_t p; size_t n; };
@@ -191,8 +269,11 @@ inline Plan plan(const Request& r, const Room& luts = {}) noexcept {
             if (&a < &b && a.n && b.n && a.p < b.p + b.n && b.p < a.p + a.n) return {};
     // As integers: a caller that only plans may have made the addresses up.
     const uintptr_t s = addr(r.strip.p);
-    return {split.n, split.k, reinterpret_cast<int8_t*>(inside ? s : addr(r.act.p)), reinterpret_cast<int8_t*>(inside ? s + act : s), act, strip};
+    return {split.n, split.k, reinterpret_cast<int8_t*>(inside ? s : addr(r.act.p)), reinterpret_cast<int8_t*>(inside ? s + act : s), act, strip, math, sums};
 }
+inline ActKey act_key(const Request& r, const Plan& p) noexcept { return {r.x, p.act, r.M, r.K, p.math == Math::p32, p.sums}; }
+// Whether `act` holds x just as this launch wants it. Never if it shares the room of the strip, which is written over.
+inline bool act_kept(const Request& r, const Plan& p) noexcept { return p && r.same_input && r.kept && r.act.p && *r.kept == act_key(r, p); }
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 namespace dev {
@@ -207,7 +288,8 @@ using Acc = es::simd<float, 128>;   // [8 rows of x][16 columns of y]
 
 inline constexpr int kBias = 0x4b400000;   // the bits of 1.5 * 2^23. An integer below 2^22 on top of them is that FP32 plus the integer
 inline constexpr float kBiasF = 12582912.0f;
-static_assert(32 * 128 * 127 < (1 << 22));
+// A DPAS of p32, the eight of chain and mins, |code| <= 128 in all of them, and the one for the mins.
+static_assert(32 * 128 * 127 < (1 << 22) && 256 * 128 * 127 < (1 << 22) && 16 * (240 * 127 + 15 * 8) < (1 << 22));
 
 struct Props {
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -273,6 +355,76 @@ struct QuantKernel : Props {
     }
 };
 
+// For p256: a scale per 256 K, and the sums over 16 K if there is a place for them. One thread per 8 rows x 256 K, row by row.
+struct QuantKernel256 : Props {
+    static constexpr int WG = 4, ROWS = 8;
+    const float* X;
+    int8_t* codes;    // [pad][K]
+    float* scales;    // [K / 256][pad]
+    int8_t* sums;     // [pad][side_pitch(K)], or nullptr
+    int M, K, pad;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int m0 = int(it.get_global_id(0)) * ROWS, b = int(it.get_global_id(1));
+        es::simd<float, ROWS> scale = 0.0f;
+        es::simd<int8_t, ROWS * 32> side = int8_t(0);
+        #pragma unroll 1
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = m0 + r;
+            es::simd<float, 256> v = 0.0f;
+            if (row < M) {
+                const float* const src = X + size_t(row) * K + size_t(b) * 256;
+                iqd::each<4>([&](auto i) SYCL_ESIMD_FUNCTION { v.template select<64, 1>(i * 64) = es::block_load<float, 64>(src + i * 64, kAl64); });
+            }
+            es::simd<uint32_t, 64> most = 0u;   // the largest |x| as bits: NaN > Inf > every number
+            iqd::each<4>([&](auto i) SYCL_ESIMD_FUNCTION {
+                const es::simd<uint32_t, 64> u = es::simd<uint32_t, 64>(v.template bit_cast_view<uint32_t>().template select<64, 1>(i * 64)) & 0x7fffffffu;
+                most = es::max<uint32_t>(most, u);
+            });
+            // As in QuantKernel, for one row.
+            es::simd<uint32_t, 1> top = es::hmax<uint32_t>(most);
+            const es::simd_mask<1> bad = top > sycl::bit_cast<uint32_t>(1e30f);
+            const es::simd_mask<1> none = bad | (top < sycl::bit_cast<uint32_t>(1e-30f));
+            top.merge(sycl::bit_cast<uint32_t>(127.0f), none);
+            es::simd<float, 1> s = top.template bit_cast_view<float>();
+            s *= 1.0f / 127.0f;
+            es::simd<uint32_t, 1> bits = (es::simd<uint32_t, 1>(s.template bit_cast_view<uint32_t>()) + 2u) & ~3u;
+            s = bits.template bit_cast_view<float>();
+            es::simd<float, 1> inv = 1.0f / s;
+            inv.merge(0.0f, none);
+            s.merge(0.0f, none);
+            s.merge(sycl::bit_cast<float>(0x7fc00000u), bad);
+            scale.template select<1, 1>(r) = s;
+            const float i1 = inv[0];
+            es::simd<int8_t, 256> q;
+            iqd::each<8>([&](auto i) SYCL_ESIMD_FUNCTION {
+                es::simd<float, 32> f = esx::fma<float, 32>(es::simd<float, 32>(v.template select<32, 1>(i * 32)), es::simd<float, 32>(i1), es::simd<float, 32>(kBiasF));
+                q.template select<32, 1>(i * 32) = f.template bit_cast_view<int8_t>().template select<32, 4>(0);
+            });
+            es::block_store<int8_t, 256>(codes + size_t(row) * K + size_t(b) * 256, q, kAl64);
+            if (sums) {
+                const es::simd<int16_t, 128> a = es::simd<int16_t, 128>(q.template select<128, 2>(0)) + es::simd<int16_t, 128>(q.template select<128, 2>(1));
+                const es::simd<int16_t, 16> sum = halve(halve(halve(a)));
+                const es::simd<int16_t, 16> h = es::simd<int16_t, 16>(sum + int16_t(8)) >> int16_t(4);
+                const es::simd<int16_t, 16> l = sum - es::simd<int16_t, 16>(h << int16_t(4));
+                side.template select<16, 1>(r * 32) = es::simd<int8_t, 16>(h);
+                side.template select<16, 1>(r * 32 + 16) = es::simd<int8_t, 16>(l);
+            }
+        }
+        es::block_store<float, ROWS>(scales + size_t(b) * pad + m0, scale, es::properties{es::alignment<32>});
+        if (sums) {
+            const unsigned width = unsigned(side_pitch(K)) - 1u;
+            esx::lsc_store_2d<uint32_t, 8, ROWS>(reinterpret_cast<uint32_t*>(sums), width, unsigned(pad) - 1u, width, b * 8, m0,
+                                                 es::simd<uint32_t, 64>(side.template bit_cast_view<uint32_t>()));
+        }
+    }
+    // The sums of neighbours.
+    template <int N>
+    ESIMD_INLINE static es::simd<int16_t, N / 2> halve(es::simd<int16_t, N> v) SYCL_ESIMD_FUNCTION {
+        return v.template select<N / 2, 2>(0) + v.template select<N / 2, 2>(1);
+    }
+};
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Tiles -> strip. One thread per tile of 16 rows x 256 K, with the decoders of DpasKernel.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -334,6 +486,40 @@ struct Codes<GGML_Q3_K> {
     ESIMD_INLINE es::simd<hf, 32> biased(es::simd<hf, 32> v, int) SYCL_ESIMD_FUNCTION { return v * minus + hf(1536.0f); }
     template <int STEP>
     ESIMD_INLINE F16 scale(int) SYCL_ESIMD_FUNCTION { return -f.d; }
+    ESIMD_INLINE F16 unit() SYCL_ESIMD_FUNCTION { return -f.d; }
+};
+template <>
+struct Codes<GGML_Q2_K> {
+    using F = k23fast::dev::Fmt<GGML_Q2_K>;
+    static constexpr int LUT_DW = 0, TILE = int(k23fast::tile_dw(GGML_Q2_K));
+    F f;
+    es::simd<hf, 32> times;   // s of the 16 rows, for both values of a pair
+    ESIMD_INLINE void block(const uint32_t*) SYCL_ESIMD_FUNCTION {}
+    ESIMD_INLINE void iblock(const uint32_t* tile, int ib) SYCL_ESIMD_FUNCTION { f.read(tile, ib); }
+    template <int STEP>
+    ESIMD_INLINE void unpack(iqd::Vnni& w) SYCL_ESIMD_FUNCTION { f.template unpack<STEP>(w); }
+    // The 4 bits of Fmt::scale().
+    template <int STEP>
+    ESIMD_INLINE void sub_scale(int ib) SYCL_ESIMD_FUNCTION {
+        const es::simd<hf, 16> s = F16(k23fast::dev::and_bits(f.sc >> uint32_t(8 * (2 * (ib & 1) + STEP)), 15u));
+        times.select<16, 2>(0) = s;
+        times.select<16, 2>(1) = s;
+    }
+    template <int STEP>
+    ESIMD_INLINE es::simd<hf, 32> biased(es::simd<hf, 32> v, int) SYCL_ESIMD_FUNCTION { return v * times + hf(1536.0f); }
+    ESIMD_INLINE F16 unit() SYCL_ESIMD_FUNCTION { return F16(f.dd.bit_cast_view<hf>().select<16, 2>(0)); }
+    ESIMD_INLINE F16 neg_min() SYCL_ESIMD_FUNCTION { return -F16(f.dd.bit_cast_view<hf>().select<16, 2>(1)); }
+    // 16 m, then m, of the 16 blocks of 16 K, for 16 rows. A dword of the tile has four times s + 16 m.
+    ESIMD_INLINE static es::simd<uint32_t, 128> mins(const uint32_t* tile) SYCL_ESIMD_FUNCTION {
+        es::simd<uint32_t, 64> sc = k23fast::dev::load<64>(tile + 256);
+        es::simd<uint32_t, 128> out;   // [16 rows][8]
+        iqd::each<4>([&](auto g) SYCL_ESIMD_FUNCTION {
+            const U16 v = sc.template select<16, 1>(g * 16);
+            out.template select<16, 8>(g) = v & 0xf0f0f0f0u;
+            out.template select<16, 8>(g + 4) = (v >> 4u) & 0x0f0f0f0fu;
+        });
+        return out;
+    }
 };
 
 template <uint32_t WType>
@@ -345,8 +531,12 @@ struct UnpackKernel : Props {
     static_assert(SLM <= WG * 2048);
     const uint32_t *W, *grid;   // W: the first tile of the strip
     int8_t* codes;              // [n][K]
-    float* scales;              // [K / 32 * DS][pad]
+    float* scales;              // [K / 32 * DS][pad]. p32 alone
+    float *units, *neg_mins;    // [K / 256][pad]. units: chain and mins. neg_mins and mins: Q2_K alone
+    uint8_t* mins;              // [n][side_pitch(K)]
     int n, K, pad, band;        // K of the strip. band: tiles of 16 whole rows of W
+    bool p32;                   // read for Q3_K alone, which has both: one kernel for them, since the codes are the same
+    static constexpr Math MATH = math_of(WType, false);
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         if constexpr (SLM > 0) es::slm_init<SLM>();
@@ -375,10 +565,12 @@ struct UnpackKernel : Props {
                 put<1, IB>(c, v);
                 v = transpose16(v);
                 iqd::each<16>([&](auto r) SYCL_ESIMD_FUNCTION { out.template select<16, 1>(r * 32 + H * 16) = v.template select<16, 1>(r * 16); });
-                iqd::each<DS>([&](auto step) SYCL_ESIMD_FUNCTION {
-                    constexpr int STEP = step;
-                    es::block_store<float, 16>(scales + size_t((b * 8 + IB) * DS + STEP) * pad + row0, F16(c.template scale<STEP>(IB)), kAl64);
-                });
+                if constexpr (MATH != Math::mins)
+                    if (MATH != Math::chain || p32)
+                        iqd::each<DS>([&](auto step) SYCL_ESIMD_FUNCTION {
+                            constexpr int STEP = step;
+                            es::block_store<float, 16>(scales + size_t((b * 8 + IB) * DS + STEP) * pad + row0, F16(c.template scale<STEP>(IB)), kAl64);
+                        });
             });
             auto dw = out.template bit_cast_view<uint32_t>();
             iqd::each<2>([&](auto i) SYCL_ESIMD_FUNCTION {
@@ -387,13 +579,32 @@ struct UnpackKernel : Props {
                                                    es::simd<uint32_t, 128>(dw.template select<128, 1>(I * 128)));
             });
         });
-        // The GEMM stages whole groups of 64 rows. Their codes from n on read as zero, their scales are made zero here, by the tiles of the last
-        // 16 rows, each for its own 256 K.
+        const size_t block = size_t(b) * pad;
+        if constexpr (MATH != Math::p32)
+            if (!p32) es::block_store<float, 16>(units + block + row0, F16(c.unit()), kAl64);
+        if constexpr (MATH == Math::mins) {
+            es::block_store<float, 16>(neg_mins + block + row0, F16(c.neg_min()), kAl64);
+            es::simd<uint32_t, 128> m = C::mins(tile);
+            const unsigned side = unsigned(side_pitch(K)) - 1u;
+            iqd::each<2>([&](auto i) SYCL_ESIMD_FUNCTION {
+                constexpr int I = i;
+                esx::lsc_store_2d<uint32_t, 8, 8>(reinterpret_cast<uint32_t*>(mins), side, height, side, b * 8, row0 + I * 8,
+                                                  es::simd<uint32_t, 64>(m.template select<64, 1>(I * 64)));
+            });
+        }
+        // The GEMM stages whole groups of 64 rows. Their codes and mins from n on read as zero, their planes are made zero here, by the tiles of the
+        // last 16 rows, each for its own 256 K.
         if (row0 + 16 == n) {
             #pragma unroll 1
             for (int row = n; row < pad; row += 16) {
-                #pragma unroll 1
-                for (int s = b * 8 * DS; s < (b + 1) * 8 * DS; ++s) es::block_store<float, 16>(scales + size_t(s) * pad + row, F16(0.0f), kAl64);
+                if constexpr (MATH != Math::mins)
+                    if (MATH != Math::chain || p32) {
+                        #pragma unroll 1
+                        for (int s = b * 8 * DS; s < (b + 1) * 8 * DS; ++s) es::block_store<float, 16>(scales + size_t(s) * pad + row, F16(0.0f), kAl64);
+                    }
+                if constexpr (MATH != Math::p32)
+                    if (!p32) es::block_store<float, 16>(units + block + row, F16(0.0f), kAl64);
+                if constexpr (MATH == Math::mins) es::block_store<float, 16>(neg_mins + block + row, F16(0.0f), kAl64);
             }
         }
     }
@@ -402,7 +613,7 @@ struct UnpackKernel : Props {
     ESIMD_INLINE static void put(C& c, es::simd<uint16_t, 256>& v) SYCL_ESIMD_FUNCTION {
         iqd::Vnni w;   // [8 pairs][16 rows][2]
         c.template unpack<STEP>(w);
-        if constexpr (WType == GGML_Q3_K) c.template sub_scale<STEP>(IB);
+        if constexpr (is_k23(WType)) c.template sub_scale<STEP>(IB);
         iqd::each<8>([&](auto pair) SYCL_ESIMD_FUNCTION {
             constexpr int P = pair;
             es::simd<hf, 32> h = c.template biased<STEP>(es::simd<hf, 32>(w.template select<32, 1>(P * 32)), IB);
@@ -417,8 +628,9 @@ struct UnpackKernel : Props {
 // The GEMM, after q8p::Q8TeamKernel: 32 threads for 256 rows x 64 columns of y. The weights of 256 K go from L2 through SLM once per work-group,
 // in three buffers with a split barrier; the loading threads rotate. TWO: a scale of W per 16 K.
 //
-// What a DPAS costs: 4096 products, 16 clocks of XMX, and in mac() 16 FMAs of 16 lanes, 16 clocks of the FP32 pipe. Both would allow 360 TOPS.
-// The FMAs are per 32 K, as the scales of W and x are, so more K per step does not save any. The loads are the tighter end:
+// What a DPAS costs in p32: 4096 products, 16 clocks of XMX, and in mac() 16 FMAs of 16 lanes, 16 clocks of the FP32 pipe. Both would allow 360 TOPS.
+// The FMAs are per 32 K, as the scales of W and x are, so more K per step does not save any. `chain` and `mins` have 16 and 24 FMAs per 256 K and
+// 8 rows, an eighth and three sixteenths of p32. The loads are the tighter end:
 //   Tall   32 rows x 16 columns per thread, v1   a byte of x serves 16 columns: 210 TOPS at the 7 TB/s of L2
 //   Wide   16 rows x 32 columns                  32 columns, and whole cache lines of x. The weights are read twice as often, but from SLM
 // Both have 2048 threads for 512 rows x 2048 columns and give the same bits. try_launch() takes Wide; Tall is there for the test to compare.
@@ -430,12 +642,17 @@ using Tall = Tile<4, 1, 8, 1>;
 
 struct StripArgs {
     const int8_t* w;   // [n][K]
-    const float* d;    // [K / 32 or K / 16][npad]
+    const float* d;    // [K / 32 or K / 16][npad]. p32 alone
     const int8_t* x;   // [mpad][ldx], at the first K of the strip
-    const float* s;    // [K / 32][mpad], the same
+    const float* s;    // [K / 32 (p32) or K / 256][mpad], the same
     float* y;          // [M][ldy], at the first column of the strip
     int M, n, K, ldx, ldy, npad, mpad;
     bool more;         // y holds the sum of the K before these
+    // chain and mins: units. mins alone: the others.
+    const float *units, *neg_mins;   // [K / 256][npad]
+    const uint8_t* mins;             // [n][side_pitch(K)]
+    const int8_t* sums;              // [mpad][sums_pitch], at the first K of x: 256 K are half a cache line, too little to start a surface at
+    int sums_pitch, sums_at;         // sums_at: dwords from there to the first K of the strip
 };
 
 // acc += s * (d * dot) for eight rows. dot comes as the FP32 1.5 * 2^23 + dot and off is -1.5 * 2^23 * d, exact since d has at most 17
@@ -451,11 +668,17 @@ ESIMD_INLINE void mac(Acc& acc, const es::simd<int32_t, 128>& bias, const es::si
     }
 }
 
-template <class T, bool TWO>
+using Dots = es::simd<int32_t, 128>;   // [8 rows of x][16 columns of y]
+
+template <class T, bool TWO, Math MATH = Math::p32>
 struct StripQ8pTeamKernel : Props {
+    static constexpr bool P32 = MATH == Math::p32, MINS = MATH == Math::mins;
+    static_assert(!TWO || P32);
     static constexpr int MT = T::MT, NT = T::NT, WM = T::WM, XB = T::XB, WN = 2, WG = WM * WN, NB = 3, DS = TWO ? 2 : 1;
     static constexpr int ROWS = 8 * MT * WM, COLS = 16 * NT * WN, CT = NT * WN, KC = 256, KB = KC / 32, UNITS = CT * (KC / 64);
-    static constexpr uint32_t DOFF = CT * KB * 512, BUF = DOFF + CT * KB * DS * 64, SLM = NB * BUF;
+    // A buffer: codes, then the scales of p32, or units, or units, -dmin and mins.
+    static constexpr uint32_t DOFF = CT * KB * 512, UOFF = DOFF + (P32 ? CT * KB * DS * 64 : 0), LOFF = UOFF + (P32 ? 0 : CT * 64),
+                              COFF = LOFF + (MINS ? CT * 64 : 0), BUF = COFF + (MINS ? CT * 512 : 0), SLM = NB * BUF;
     static_assert(MT * NT == 4 && ROWS == kTeamRows && kTeamCols % COLS == 0 && KB % XB == 0);
     static_assert(UNITS <= WG && WG % UNITS == 0 && 64 % WG == 0 && SLM <= uint32_t(WG) * 2048);   // 64 threads and 128 KiB per core
     StripArgs a;
@@ -473,10 +696,94 @@ struct StripQ8pTeamKernel : Props {
                     reinterpret_cast<const uint32_t*>(a.w), width, height, width, block * 8, n0 + c * 16);
                 es::slm_block_store<uint32_t, 64>(buf + o * 512u, es::simd<uint32_t, 64>(v.template select<64, 1>(0)), kAl64);
                 es::slm_block_store<uint32_t, 64>(buf + o * 512u + 256u, es::simd<uint32_t, 64>(v.template select<64, 1>(64)), kAl64);
+                if constexpr (P32) {
+                    #pragma unroll
+                    for (int e = 0; e < DS; ++e)   // up to npad, a multiple of 64: UnpackKernel has written zeros from n on
+                        es::slm_block_store<float, 16>(buf + DOFF + (o * DS + e) * 64u,
+                                                       F16(es::block_load<float, 16>(a.d + size_t(block * DS + e) * a.npad + n0 + c * 16, kAl64)), kAl64);
+                }
+            }
+            if constexpr (!P32) {
+                if (j != 0) continue;   // what there is once per 256 K
+                const size_t at = size_t(step) * a.npad + n0 + c * 16;
+                es::slm_block_store<float, 16>(buf + UOFF + c * 64u, F16(es::block_load<float, 16>(a.units + at, kAl64)), kAl64);
+                if constexpr (MINS) {
+                    es::slm_block_store<float, 16>(buf + LOFF + c * 64u, F16(es::block_load<float, 16>(a.neg_mins + at, kAl64)), kAl64);
+                    const unsigned side = unsigned(side_pitch(a.K)) - 1u;
+                    es::simd<uint32_t, 128> v = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+                        reinterpret_cast<const uint32_t*>(a.mins), side, height, side, step * 8, n0 + c * 16);
+                    es::slm_block_store<uint32_t, 64>(buf + COFF + c * 512u, es::simd<uint32_t, 64>(v.template select<64, 1>(0)), kAl64);
+                    es::slm_block_store<uint32_t, 64>(buf + COFF + c * 512u + 256u, es::simd<uint32_t, 64>(v.template select<64, 1>(64)), kAl64);
+                }
+            }
+        }
+    }
+    // Step b of chain and mins, 256 K.
+    ESIMD_INLINE void sum_256(Acc (&acc)[NT][MT], uint32_t buf, int b, int ln, int m0) const SYCL_ESIMD_FUNCTION {
+        const unsigned width = unsigned(a.K) - 1u, height = unsigned(a.M) - 1u, pitch = unsigned(a.ldx) - 1u;
+        Dots t[NT][MT];
+        #pragma unroll
+        for (int c = 0; c < NT; ++c) {
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) t[c][i] = kBias;
+        }
+        #pragma unroll 1
+        for (int j = 0; j < KB; j += XB) {
+            es::simd<uint32_t, 64 * MT * XB> x = esx::lsc_load_2d<uint32_t, 8, 8 * MT, XB, false, false>(   // rows from M on read as zero
+                reinterpret_cast<const uint32_t*>(a.x), width, height, pitch, (b * KB + j) * 8, m0);
+            auto xb = x.template bit_cast_view<int8_t>();   // [XB][8 MT rows][32 K]
+            #pragma unroll
+            for (int h = 0; h < XB; ++h) {
                 #pragma unroll
-                for (int e = 0; e < DS; ++e)   // up to npad, a multiple of 64: UnpackKernel has written zeros from n on
-                    es::slm_block_store<float, 16>(buf + DOFF + (o * DS + e) * 64u,
-                                                   F16(es::block_load<float, 16>(a.d + size_t(block * DS + e) * a.npad + n0 + c * 16, kAl64)), kAl64);
+                for (int c = 0; c < NT; ++c) {
+                    const uint32_t o = uint32_t((j + h) * CT + ln * NT + c);
+                    es::simd<int8_t, 512> w;
+                    w.template select<256, 1>(0) = es::slm_block_load<int8_t, 256>(buf + o * 512u, kAl64);
+                    w.template select<256, 1>(256) = es::slm_block_load<int8_t, 256>(buf + o * 512u + 256u, kAl64);
+                    #pragma unroll
+                    for (int i = 0; i < MT; ++i)
+                        t[c][i] = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(t[c][i], w, es::simd<int8_t, 256>(xb.template select<256, 1>((h * MT + i) * 256)));
+                }
+            }
+        }
+        // To FP32 as in mac(), exact up to the one rounding of d * dot.
+        const es::simd<float, 8 * MT> s = es::block_load<float, 8 * MT>(a.s + size_t(b) * a.mpad + m0, kAl64);
+        es::simd<uint32_t, 64 * MT> side;
+        if constexpr (MINS)
+            side = esx::lsc_load_2d<uint32_t, 8, 8 * MT, 1, false, false>(
+                reinterpret_cast<const uint32_t*>(a.sums), unsigned(a.sums_pitch) - 1u, height, unsigned(a.sums_pitch) - 1u, a.sums_at + b * 8, m0);
+        #pragma unroll
+        for (int c = 0; c < NT; ++c) {
+            const uint32_t col = uint32_t(ln * NT + c);
+            const F16 d = es::slm_block_load<float, 16>(buf + UOFF + col * 64u, kAl64);
+            [[maybe_unused]] const F16 off = d * -kBiasF;
+            F16 low;
+            es::simd<uint8_t, 512> lw;
+            if constexpr (MINS) {
+                low = es::slm_block_load<float, 16>(buf + LOFF + col * 64u, kAl64);
+                lw.template select<256, 1>(0) = es::slm_block_load<uint8_t, 256>(buf + COFF + col * 512u, kAl64);
+                lw.template select<256, 1>(256) = es::slm_block_load<uint8_t, 256>(buf + COFF + col * 512u + 256u, kAl64);
+            }
+            #pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                Dots ms;
+                if constexpr (MINS)
+                    ms = xmx::dpas<8, 8, int32_t, uint8_t, int8_t>(lw, es::simd<int8_t, 256>(side.template bit_cast_view<int8_t>().template select<256, 1>(i * 256)));
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    F16 p;
+                    if constexpr (MINS) {
+                        // Single-rounding dot_f*d + prod2 plus exact residual of ms_f*low so severe cancellation stays < 1 ULP.
+                        const F16 dot_f = F16(t[c][i].template bit_cast_view<float>().template select<16, 1>(r * 16)) - kBiasF;
+                        const F16 ms_f = F16(es::simd<int32_t, 16>(ms.template select<16, 1>(r * 16)));
+                        const F16 prod2 = ms_f * low;
+                        const F16 err2 = esx::fma<float, 16>(ms_f, low, -prod2);
+                        p = esx::fma<float, 16>(dot_f, d, prod2) + err2;
+                    } else {
+                        p = esx::fma<float, 16>(F16(t[c][i].template bit_cast_view<float>().template select<16, 1>(r * 16)), d, off);
+                    }
+                    acc[c][i].template select<16, 1>(r * 16) = esx::fma<float, 16>(p, F16(float(s[i * 8 + r])), F16(acc[c][i].template select<16, 1>(r * 16)));
+                }
             }
         }
     }
@@ -517,7 +824,9 @@ struct StripQ8pTeamKernel : Props {
             es::fence<es::memory_kind::local, es::fence_flush_op::none, es::fence_scope::group>();
             esx::split_barrier<esx::split_barrier_action::signal>();
             const uint32_t buf = uint32_t(b % NB) * BUF;
-            if (live) {
+            if constexpr (!P32) {
+                if (live) sum_256(acc, buf, b, ln, m0);
+            } else if (live) {
                 #pragma unroll 1
                 for (int j = 0; j < KB; j += XB) {
                     es::simd<uint32_t, 64 * MT * XB> x = esx::lsc_load_2d<uint32_t, 8, 8 * MT, XB, false, false>(   // rows from M on read as zero
@@ -575,10 +884,7 @@ struct StripQ8pTeamKernel : Props {
 
 template <class F>
 inline bool with_type(uint32_t t, F f) {
-    if (t == GGML_Q3_K) {
-        f.template operator()<GGML_Q3_K>();
-        return true;
-    }
+    if (is_k23(t)) return k23fast::with_type(t, f);
     return iqfast::with_type(t, f);
 }
 
@@ -591,8 +897,9 @@ inline sycl::event submit_team(sycl::queue& q, const dev::StripArgs& a) {
 enum class Stage { quant, unpack, gemm };
 struct NoWatch { void operator()(Stage, const sycl::event&) const noexcept {} };
 
-// LOSSY, y = W x. The grids of `l` are only read for types that have one, but nothing is written over them for any type. The rooms are overwritten. false: nothing was launched and nothing written, and
-// the caller takes launch_fast_dpas of the type. `watch` is handed the event of every launch, for a test that times them.
+// LOSSY, y = W x. The grids of `l` are only read for types that have one, but nothing is written over them for any type. The rooms are
+// overwritten. false: nothing was launched and nothing written, *kept is as it was, and the caller takes launch_fast_dpas of the type. `watch` is
+// handed the event of every launch, for a test that times them.
 template <class Tile = dev::Wide, class Watch = NoWatch>
 [[nodiscard]] inline bool try_launch(sycl::queue& q, const iqfast::MuseIquantLuts& l, const Request& r, Watch watch = {}) {
     if (!q.is_in_order()) return false;
@@ -600,32 +907,55 @@ template <class Tile = dev::Wide, class Watch = NoWatch>
     const bool ours = l.base && (!l.bound || l.ctx == q.get_context());
     const Plan p = plan(r, ours ? Room{l.base, iqfast::MuseIquantLuts::kBytes} : Room{});
     if (!p) return false;
-    const bool has_grid = r.type != GGML_Q3_K && r.type != GGML_Q2_0;
+    const bool has_grid = !is_k23(r.type) && r.type != GGML_Q2_0;
     if (has_grid && (!l.grid(r.type) || (l.bound && (l.ctx != q.get_context() || l.dev != q.get_device())))) return false;
 
     const int mpad = pad32(r.M), K = r.K, band = K / 256;
-    float* const xs = reinterpret_cast<float*>(p.act + size_t(mpad) * K);
-    watch(Stage::quant, prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(mpad / 16), size_t(K / 64)}, {1, size_t(dev::QuantKernel::WG)}),
-                                                 dev::QuantKernel{{}, r.x, p.act, xs, r.M, K, mpad})));
+    const bool p32 = p.math == Math::p32;
+    const ActLayout at = act_layout(r.M, K, p32, p.sums);
+    float* const xs = reinterpret_cast<float*>(p.act + at.scales);
+    int8_t* const sums = p.sums ? p.act + at.sums : nullptr;
+    if (!act_kept(r, p)) {
+        if (r.kept) *r.kept = {};   // until all is launched
+        if (p32)
+            watch(Stage::quant, prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(mpad / 16), size_t(K / 64)}, {1, size_t(dev::QuantKernel::WG)}),
+                                                         dev::QuantKernel{{}, r.x, p.act, xs, r.M, K, mpad})));
+        else
+            watch(Stage::quant, prof_emit(q.parallel_for(sycl::nd_range<2>({size_t(mpad / dev::QuantKernel256::ROWS), size_t(K / 256)}, {size_t(dev::QuantKernel256::WG), 1}),
+                                                         dev::QuantKernel256{{}, r.x, p.act, xs, sums, r.M, K, mpad})));
+    }
     const uint32_t* const grid = has_grid ? l.grid(r.type) : nullptr;
     // K is the inner loop: the columns of y of a strip stay in L2 from one part of K to the next.
     for (int n0 = 0; n0 < r.N; n0 += p.chunk) {
         const int n = std::min(p.chunk, r.N - n0), npad = pad64(n);
         for (int k0 = 0; k0 < K; k0 += p.part) {
             const int k = std::min(p.part, K - k0);
-            float* const ds = reinterpret_cast<float*>(p.strip + size_t(npad) * k);
+            const StripLayout to = strip_layout(r.type, n, k, r.use_p32);
+            const auto plane = [&](size_t offset) { return reinterpret_cast<float*>(p.strip + offset); };
+            uint8_t* const mins = reinterpret_cast<uint8_t*>(p.strip + to.mins);
             with_type(r.type, [&]<uint32_t T>() {
                 using Kernel = dev::UnpackKernel<T>;
                 const size_t tiles = size_t(n / 16) * size_t(k / 256), wg = size_t(Kernel::WG);
                 const auto* const w = static_cast<const uint32_t*>(r.w) + (size_t(n0 / 16) * band + k0 / 256) * Kernel::TILE;
                 watch(Stage::unpack, prof_emit(q.parallel_for(sycl::nd_range<1>((tiles + wg - 1) / wg * wg, wg),
-                                                              Kernel{{}, w, grid, p.strip, ds, n, k, npad, band})));
+                                                              Kernel{{}, w, grid, p.strip, plane(to.factors), plane(to.units), plane(to.neg_mins), mins,
+                                                                     n, k, npad, band, p32})));
             });
-            const dev::StripArgs a{p.strip, ds, p.act + k0, xs + size_t(k0 / 32) * mpad, r.y + n0, r.M, n, k, K, r.N, npad, mpad, k0 > 0};
-            watch(Stage::gemm, two_scales(r.type) ? submit_team<dev::StripQ8pTeamKernel<Tile, true>>(q, a)
-                                                  : submit_team<dev::StripQ8pTeamKernel<Tile, false>>(q, a));
+            const dev::StripArgs a{p.strip, plane(to.factors), p.act + k0, xs + size_t(k0 / (p32 ? 32 : 256)) * mpad, r.y + n0, r.M, n, k, K, r.N,
+                                   npad, mpad, k0 > 0, plane(to.units), plane(to.neg_mins), mins, sums, side_pitch(K), k0 / 256 * 8};
+            const bool two = two_scales(r.type);
+            const auto gemm = [&]<class Kernel>(std::type_identity<Kernel>) { watch(Stage::gemm, submit_team<Kernel>(q, a)); };
+            using dev::StripQ8pTeamKernel;
+            switch (p.math) {
+                case Math::p32:
+                    two ? gemm(std::type_identity<StripQ8pTeamKernel<Tile, true>>{}) : gemm(std::type_identity<StripQ8pTeamKernel<Tile, false>>{});
+                    break;
+                case Math::chain: gemm(std::type_identity<StripQ8pTeamKernel<Tile, false, Math::chain>>{}); break;
+                case Math::mins: gemm(std::type_identity<StripQ8pTeamKernel<Tile, false, Math::mins>>{}); break;
+            }
         }
     }
+    if (r.kept && r.act.p) *r.kept = act_key(r, p);
     return true;
 }
 

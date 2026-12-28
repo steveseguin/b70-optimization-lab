@@ -61,6 +61,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace b70::muse {
@@ -936,7 +937,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool k23_dpas_on_ = muse::k23fast::env_k23_dpas_enabled();
     size_t k23_permuted_matrices_ = 0;
     // Wave-2AP, B70_MUSE_IQ_STRIP_Q8P = 1 (default) | 0: from B70_MUSE_IQ_STRIP_Q8P_MIN_M (default 256) rows on, permuted I-quant, Q2_0 and Q3_K
-    // matrices run on 8-bit activations and a strip of int8 weights in dead activation buffers (muse_glimmer_iq_strip_q8p.hpp, 0 B). One card
+    // (v2: and Q2_K) matrices run on 8-bit activations and a strip of int8 weights in dead activation buffers (muse_glimmer_iq_strip_q8p.hpp, 0 B). One card
     // and one slot, not in Lossless, never to decode or verify, and only where the FP16 DPAS kernels would run, which take whatever it refuses.
     const bool iq_strip_q8p_ = env_flag("B70_MUSE_IQ_STRIP_Q8P", true);
     const int iq_strip_min_m_ = [] {
@@ -951,6 +952,18 @@ class MuseGlimmerGraph final : public ModelGraph {
                      s, muse::iqstrip::kMinRows);
         return muse::iqstrip::kMinRows;
     }();
+    // Wave-2AQ, B70_MUSE_IQ_STRIP_V2 = 1 (default) | 0: Q3_K with a scale of x per 256 K instead of 32 K (p256), Q2_K matrices too, and x rounded once
+    // for those of Q, K, V and gate, and of ff_gate and up, that have the same arithmetic. I-quants and Q2_0 stay on 32 K (p32) in any case. 0 is
+    // Wave-2AP. B70_MUSE_IQ_STRIP_P32 = 0 (default) | 1: p32 for Q3_K also in v2, and so without Q2_K. p256 of the banner is this switch.
+    const bool iq_strip_v2_ = env_flag("B70_MUSE_IQ_STRIP_V2", true);
+    const bool iq_strip_p32_ = !iq_strip_v2_ || env_flag("B70_MUSE_IQ_STRIP_P32", false);
+    size_t q2k_permuted_matrices_ = 0;     // of k23_permuted_matrices_
+    // The rounded x that the borrowed buffer holds (single-rank only; TP workers never touch it). Only between the projections of one group in layer():
+    // cleared before a.norm is new and before anything else can write a.up or a.gate, and by every non-permuted projection.
+    muse::iqstrip::ActKey iq_strip_act_{};
+    void invalidate_iq_strip_act() noexcept {
+        if (tp_ == 1) iq_strip_act_ = {};
+    }
     // B70_MUSE_IQ_STRIP_STATS = 0 (default) | 1: a line per request with the projections that took this path, 0 of them included.
     const bool iq_strip_stats_ = env_flag("B70_MUSE_IQ_STRIP_STATS", false);
     size_t iq_strip_dispatches_ = 0;       // since the last report
@@ -959,12 +972,14 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Whether prompt chunks of min_m rows can take it in the mode of now.
     bool iq_strip_active() const noexcept {
         return iq_strip_q8p_ && slots_ == 1 && tp_ == 1 && quality_.mode != QualityMode::Lossless &&
-               ((iq_permuted_matrices_ > 0 && iq_dpas_on_) || (k23_permuted_matrices_ > 0 && k23_dpas_on_));
+               ((iq_permuted_matrices_ > 0 && iq_dpas_on_) ||
+                (k23_permuted_matrices_ > (iq_strip_p32_ ? q2k_permuted_matrices_ : 0) && k23_dpas_on_));
     }
     void log_iq_strip() {
         iq_strip_logged_active_ = iq_strip_active();
-        std::fprintf(stderr, "[Muse] IQ strip: iq_strip_q8p=%d (min_m=%d, active=%d, iq_mats=%zu, k23_mats=%zu; Balanced/Speed prefill only, Lossless excluded)\n",
-                     int(iq_strip_q8p_), iq_strip_min_m_, int(iq_strip_logged_active_), iq_permuted_matrices_, k23_permuted_matrices_);
+        std::fprintf(stderr, "[Muse] IQ strip: iq_strip_q8p=%d (v2=%d, p256=%d, q2k=%d, min_m=%d, active=%d, iq_mats=%zu, k23_mats=%zu; Balanced/Speed prefill only, Lossless excluded)\n",
+                     int(iq_strip_q8p_), int(iq_strip_v2_), int(!iq_strip_p32_), int(!iq_strip_p32_ && q2k_permuted_matrices_ > 0), iq_strip_min_m_,
+                     int(iq_strip_logged_active_), iq_permuted_matrices_, k23_permuted_matrices_);
     }
     // At the end of a request, or of the graph. One line per request, whichever of finish_request(), reset() and the destructor comes first.
     void report_iq_strip() noexcept {
@@ -2368,6 +2383,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                     const uint8_t* src_rows = t.host_ptr + size_t(start) * row_bytes;
                     loader->upload_k23_permuted(w.ptr, src_rows, t.type, count, w.K, mf, release);
                     ++k23_permuted_matrices_;
+                    if (t.type == GGML_Q2_K) ++q2k_permuted_matrices_;
                     return w;
                 }
             }
@@ -3420,6 +3436,9 @@ public:
         return true;
     }
     void reset() override {
+#ifndef B70_XE_LPG
+        invalidate_iq_strip_act();
+#endif
         std::exception_ptr first_err;
         for (auto& d : devs_) {
             try { d.q.wait_and_throw(); }
@@ -4282,19 +4301,30 @@ private:
     //   ff_gate, up     attn, which `wo` has read, and gate, which the attention gate has read
     //   wo, down        up: the SwiGLU of the last layer or of this one has read it
     // Everything else, such as the heads, stays on DpasKernel.
+    // The first two groups share x: with v2 the first of a group that comes here rounds a.norm, and iq_strip_act_ tells the others. One that needs
+    // the other arithmetic, p32 or p256, does not match it and rounds a.norm again.
     bool iq_strip_project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M) {
-        if (!iq_strip_q8p_ || M < iq_strip_min_m_ || verify_mode_on() || slots_ != 1 || tp_ != 1 || gather_ ||
+        if (tp_ != 1) return false;   // never touch graph-wide iq_strip_act_ from parallel TP workers
+        muse::iqstrip::ActKey kept = std::exchange(iq_strip_act_, {});   // nothing is kept unless this ends in a launch of a group
+        if (!iq_strip_q8p_ || M < iq_strip_min_m_ || verify_mode_on() || slots_ != 1 || gather_ ||
             quality_.mode == QualityMode::Lossless || &queue != &devs_[0].q) return false;
         const auto& a = ranks_[0];
         const size_t heads = size_t(muse::kPrefill) * a.layout.heads.q_dim_loc * sizeof(float);   // attn and gate, 8 MiB each
         const size_t ff = size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float);             // up, 39 MiB
         muse::iqstrip::Request r{.type = w.type, .w = w.ptr, .x = src, .y = dst, .M = M, .N = w.N, .K = w.K, .strip = {}, .act = {},
-                                 .min_m = iq_strip_min_m_};
+                                 .min_m = iq_strip_min_m_, .use_p32 = iq_strip_p32_};
         if (src == a.norm && (dst == a.q || dst == a.k || dst == a.v || dst == a.gate)) r.strip = {a.attn, heads}, r.act = {a.up, ff};
         else if (src == a.norm && (dst == a.ff_gate || dst == a.up)) r.strip = {a.attn, heads}, r.act = {a.gate, heads};
         else if ((src == a.attn || src == a.ff_gate) && dst == a.norm) r.strip = {a.up, ff};
         else return false;
+        const bool shared = iq_strip_v2_ && r.act.p;
+        if (shared) {
+            r.same_input = true;
+            r.kept = &kept;
+            r.sums = q2k_permuted_matrices_ > 0;   // so that the Q3_K and Q2_K matrices of a group find the same rounded x. p32 ignores it
+        }
         if (!muse::iqstrip::try_launch(queue, a.iq_luts, r)) return false;
+        if (shared) iq_strip_act_ = kept;
         ++iq_strip_dispatches_;
         return true;
     }
@@ -4303,6 +4333,7 @@ private:
     void project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M,
                  [[maybe_unused]] bool same_input = false) {
 #ifndef B70_XE_LPG
+        if (!w.iq_permuted && !w.k23_permuted) invalidate_iq_strip_act();   // those get there in iq_strip_project(), but for Lossless, which has none
         if (w.vnni_packed) {
             if (int8_launch(queue, src, w.K, M, same_input, [&](void* act, size_t cap, muse::i8fast::Mode mode, bool same) {
                     return muse::i8fast::try_project(queue, w.ptr, src, act, cap, dst, w.N, w.K, M, mode, same,
@@ -4553,11 +4584,17 @@ private:
             constexpr bool share_prefill_pack = false;
             constexpr unsigned done = 0;
 #endif
+#ifndef B70_XE_LPG
+            invalidate_iq_strip_act();   // a.norm is new
+#endif
             if (!(done & 1u)) project(queue, w.wq, a.norm, a.q, M);
             if (!(done & 2u)) project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && !(done & 1u) && w.wq.vnni_packed == w.wk.vnni_packed && w.wq.kq_xmx == w.wk.kq_xmx && w.wq.iq_permuted == w.wk.iq_permuted && w.wq.k23_permuted == w.wk.k23_permuted && w.wq.q4k_raw_permuted == w.wk.q4k_raw_permuted);
             if (!(done & 4u)) project(queue, w.wv, a.norm, a.v, M, share_prefill_pack && !(done & 2u) && w.wk.vnni_packed == w.wv.vnni_packed && w.wk.kq_xmx == w.wv.kq_xmx && w.wk.iq_permuted == w.wv.iq_permuted && w.wk.k23_permuted == w.wv.k23_permuted && w.wk.q4k_raw_permuted == w.wv.q4k_raw_permuted);
             if (!(done & 8u)) project(queue, w.gate, a.norm, a.gate, M, share_prefill_pack && !(done & 4u) && w.wv.vnni_packed == w.gate.vnni_packed && w.wv.kq_xmx == w.gate.kq_xmx && w.wv.iq_permuted == w.gate.iq_permuted && w.wv.k23_permuted == w.gate.k23_permuted && w.wv.q4k_raw_permuted == w.gate.q4k_raw_permuted);
         }
+#ifndef B70_XE_LPG
+        invalidate_iq_strip_act();
+#endif
         const int kv_pos = w.plan.window ? ring_pos : pos_;
         prof.next("qk_norm_rope_kv");
         // The fused kernel rotates whole 128-value heads, as Glimmer does.
@@ -4911,8 +4948,14 @@ private:
                 }
             }
         } else {
+#ifndef B70_XE_LPG
+            invalidate_iq_strip_act();   // a.norm is new
+#endif
             project(queue, w.ff_gate, a.norm, ff_gate, M);
             project(queue, w.up, a.norm, a.up, M, same_ff_layout);
+#ifndef B70_XE_LPG
+            invalidate_iq_strip_act();
+#endif
             launch_swiglu(queue, ff_gate, a.up, ff_gate, M, a.layout.ff_local);
         }
         prof.next("down", megatron_tp ? w.down_kshard.nbytes : w.down.nbytes);
@@ -4982,6 +5025,7 @@ private:
         }
 #ifndef B70_XE_LPG
         iq_strip_ran_ = true;
+        invalidate_iq_strip_act();   // whatever an earlier pass that threw has left
 #endif
         df2_gumbel_ran_ = true;
         std::vector<int32_t> text_ids;
