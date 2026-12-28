@@ -9564,6 +9564,69 @@ def _video_no_raw_traversal(raw: str) -> bool:
     return "\x00" not in raw and ".." not in re.split(r"[/\\]", raw)
 
 
+_VIDEO_MODEL_ALIASES = {
+    "ltx-2.5": "ltx-2.5", "ltx2.5": "ltx-2.5", "ltx25-video": "ltx-2.5",
+    "minimax-h3": "minimax-h3", "minimax_h3": "minimax-h3", "h3-video": "minimax-h3",
+}
+_LTX_MAX_RGB_ELEMS = 1 << 29
+_LTX_MAX_DEVICE_INDEX = 2147483647
+_LTX_MAX_TOKENS_FILE_BYTES = 65536
+
+
+def _ltx_audio_latents(frames: int, fps: int) -> int:
+    # Matches ltx25_types.hpp audio_tokens(): ties-to-even round(frames / fps * 25.0).
+    return round(frames / fps * 25.0)
+
+
+def _parse_ltx_token_ids(tokens: list[int], source: str) -> list[int]:
+    if (not tokens or len(tokens) > 1024 or tokens[0] != 2
+            or any(type(t) is not int or t < 1 or t >= 262144 for t in tokens)):
+        raise ValueError(
+            f"{source} must be 1 to 1024 integer token IDs in [1, 262144) starting with Gemma BOS token 2"
+        )
+    return tokens
+
+
+def _read_ltx_tokens_file(path: Path) -> list[int]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ValueError(f"tokens_file cannot be opened: {exc.strerror or exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("tokens_file is not a regular file")
+        if st.st_size > _LTX_MAX_TOKENS_FILE_BYTES:
+            raise ValueError("tokens_file is larger than 64 KiB")
+        buf = bytearray()
+        while True:
+            chunk = os.read(fd, min(8192, _LTX_MAX_TOKENS_FILE_BYTES + 1 - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > _LTX_MAX_TOKENS_FILE_BYTES:
+                raise ValueError("tokens_file is larger than 64 KiB")
+    except OSError as exc:
+        raise ValueError(f"tokens_file read error: {exc.strerror or exc}") from exc
+    finally:
+        os.close(fd)
+    try:
+        text = bytes(buf).decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("tokens_file must be ASCII integers separated by commas") from exc
+    values: list[int] = []
+    for part in text.strip(" \t\r\n\f\v").split(","):
+        item = part.strip(" \t\r\n\f\v")
+        if not re.fullmatch(r"-?[0-9]+", item) or len(item) > 12:
+            raise ValueError("tokens_file must contain token IDs separated by commas")
+        val = int(item)
+        if not -2147483648 <= val <= 2147483647:
+            raise ValueError("tokens_file integer out of 32-bit signed range")
+        values.append(val)
+    return _parse_ltx_token_ids(values, "tokens_file")
+
+
 def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Path,
                             extra_model_dirs: tuple[Path, ...] = ()) -> dict[str, Any]:
     unknown = sorted(set(req) - _VIDEO_ALLOWED_FIELDS)
@@ -9574,12 +9637,9 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
         if not isinstance(req["model"], str):
             raise ValueError("model must be a string")
         mkey = req["model"].strip().lower()
-        if mkey in ("ltx-2.5", "ltx2.5", "ltx25-video"):
-            out_params["model"] = "ltx-2.5"
-        elif mkey in ("minimax-h3", "minimax_h3", "h3-video"):
-            out_params["model"] = "minimax-h3"
-        else:
-            raise ValueError(f"unsupported video model: {req['model']}")
+        if mkey not in _VIDEO_MODEL_ALIASES:
+            raise ValueError(f"unsupported video model: {req['model']!r}")
+        out_params["model"] = _VIDEO_MODEL_ALIASES[mkey]
     is_h3 = out_params["model"] == "minimax-h3"
 
     for name, lo, hi in (("width", 64, 4096), ("height", 64, 4096), ("frames", 1, 65536)):
@@ -9609,6 +9669,16 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
             if type(fps) is not int or not 1 <= fps <= 120:
                 raise ValueError("fps must be an integer from 1 to 120 for ltx-2.5")
             out_params["fps"] = fps
+    if not is_h3:
+        eff_w = out_params.get("width", 256)
+        eff_h = out_params.get("height", 256)
+        eff_frames = out_params.get("frames", 145)
+        eff_fps = out_params.get("fps", 24)
+        audio_latents = _ltx_audio_latents(eff_frames, eff_fps)
+        if audio_latents < 1 or audio_latents > 8192:
+            raise ValueError("derived audio latent count must be in [1, 8192] for the given frames and fps")
+        if eff_w * eff_h * eff_frames * 3 > _LTX_MAX_RGB_ELEMS:
+            raise ValueError("video is too large: width * height * frames * 3 must be at most 2**29")
     if "seed" in req and req["seed"] is not None:
         seed = req["seed"]
         if type(seed) is not int or not 0 <= seed <= (1 << 63) - 1:
@@ -9620,15 +9690,16 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
         dev = req["devices"]
         if isinstance(dev, str):
             parts = [p.strip() for p in dev.split(",")]
-            if not parts or any(not (p.isascii() and p.isdigit()) for p in parts):
+            if not parts or any(not (p.isascii() and p.isdigit()) or len(p) > 32 for p in parts):
                 raise ValueError("devices must be a comma-separated list of ASCII non-negative integers")
             nums = [int(p) for p in parts]
-        elif isinstance(dev, list) and all(type(d) is int and d >= 0 for d in dev):
+        elif isinstance(dev, list) and all(type(d) is int for d in dev):
             nums = list(dev)
         else:
             raise ValueError("devices must be a comma-separated list of ASCII non-negative integers")
-        if len(nums) not in (4, 6) or len(set(nums)) != len(nums):
-            raise ValueError("devices must list 4 or 6 unique card indices for ltx-2.5")
+        if (len(nums) not in (4, 6) or len(set(nums)) != len(nums)
+                or any(d < 0 or d > _LTX_MAX_DEVICE_INDEX for d in nums)):
+            raise ValueError("devices must list 4 or 6 unique card indices in [0, 2147483647] for ltx-2.5")
         out_params["devices"] = ",".join(str(d) for d in nums)
     if "cards" in req and req["cards"] is not None:
         if not is_h3:
@@ -9688,9 +9759,14 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
     vocab_limit = 151936 if is_h3 else 262144
     max_tokens = 32768 if is_h3 else 1024
     if tokens is not None:
-        if (not isinstance(tokens, list) or not tokens or len(tokens) > max_tokens
-                or any(type(t) is not int or not 0 <= t < vocab_limit for t in tokens)):
-            raise ValueError(f"tokens must be a non-empty list of at most {max_tokens} token IDs below {vocab_limit}")
+        if is_h3:
+            if (not isinstance(tokens, list) or not tokens or len(tokens) > max_tokens
+                    or any(type(t) is not int or not 0 <= t < vocab_limit for t in tokens)):
+                raise ValueError(f"tokens must be a non-empty list of at most {max_tokens} token IDs below {vocab_limit}")
+        else:
+            if not isinstance(tokens, list) or any(type(t) is not int for t in tokens):
+                raise ValueError("tokens must be a non-empty list of integers")
+            _parse_ltx_token_ids(tokens, "tokens")
         out_params["tokens"] = tokens
     else:
         if (not isinstance(tokens_file, str) or not tokens_file.strip()
@@ -9708,7 +9784,11 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
         )
         if chosen_rel is None:
             raise ValueError("tokens_file must be an existing non-symlink regular file inside an allowed directory")
-        out_params["tokens_file"] = str(chosen_rel.resolve())
+        if not is_h3:
+            # Write the validated snapshot to a temp file so the child cannot observe a TOCTOU swap.
+            out_params["tokens"] = _read_ltx_tokens_file(chosen_rel)
+        else:
+            out_params["tokens_file"] = str(chosen_rel.resolve())
 
     out_val = next((req[k] for k in ("out", "output_prefix", "output") if req.get(k) is not None), None)
     if out_val is None:
@@ -10353,8 +10433,13 @@ def make_http_handler(
                                                "type": "invalid_request_error"}})
                     return
                 raw_model = req.get("model")
-                req_is_h3 = isinstance(raw_model, str) and raw_model.strip().lower() in ("minimax-h3", "minimax_h3", "h3-video")
-                chosen_dir_str = (eff_video_h3_model_dir or eff_video_model_dir) if req_is_h3 else eff_video_model_dir
+                mkey = raw_model.strip().lower() if isinstance(raw_model, str) else None
+                if raw_model is not None and (not isinstance(raw_model, str) or mkey not in _VIDEO_MODEL_ALIASES):
+                    self._json(400, {"error": {"message": f"unsupported video model: {raw_model!r}",
+                                               "type": "invalid_request_error"}})
+                    return
+                req_is_h3 = mkey in ("minimax-h3", "minimax_h3", "h3-video")
+                chosen_dir_str = eff_video_h3_model_dir if req_is_h3 else eff_video_model_dir
                 if not chosen_dir_str:
                     self._json(503, {"error": {"message": "video generation is not configured for the requested model",
                                                "type": "service_unavailable"}})
@@ -10391,7 +10476,7 @@ def make_http_handler(
                     tokens_arg = params["tokens_file"]
 
                 json_path = str(prefix) + ".json"
-                cmd_model_dir = (eff_video_h3_model_dir or eff_video_model_dir) if is_h3 else eff_video_model_dir
+                cmd_model_dir = eff_video_h3_model_dir if is_h3 else eff_video_model_dir
                 cmd = [
                     binary,
                     "--model-dir", cmd_model_dir,

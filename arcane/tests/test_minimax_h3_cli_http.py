@@ -381,6 +381,7 @@ class MinimaxH3HttpTests(unittest.TestCase):
         )
         kwargs = {
             "video_model_dir": str(self.model_dir),
+            "video_minimax_h3_model_dir": str(self.h3_model_dir),
             "video_output_dir": str(self.out_dir),
             "video_binary": str(self.mock_ltx),
         }
@@ -451,7 +452,7 @@ class MinimaxH3HttpTests(unittest.TestCase):
         return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x]
 
     def test_503_when_unconfigured_or_h3_binary_missing(self):
-        port = self.start_server(video_model_dir=None, video_output_dir=None, video_binary=None)
+        port = self.start_server(video_model_dir=None, video_minimax_h3_model_dir=None, video_output_dir=None, video_binary=None)
         status, body = self.post(port, self.valid_payload())
         self.assertEqual(status, 503)
         self.assertEqual(body, {"error": {"message": "video generation is not configured", "type": "service_unavailable"}})
@@ -563,7 +564,7 @@ class MinimaxH3HttpTests(unittest.TestCase):
         self.assertEqual(len(self.read_log("h3")), 3)
         self.assertEqual(self.read_log("ltx"), [])
 
-        ltx = {"tokens": [1, 2, 3], "width": 256, "height": 256, "frames": 25, "fps": 24}
+        ltx = {"tokens": [2, 1, 3], "width": 256, "height": 256, "frames": 25, "fps": 24}
         self.assertEqual(self.post(port, ltx)[0], 200)
         self.assertEqual(len(self.read_log("ltx")), 1)
 
@@ -582,7 +583,7 @@ class MinimaxH3HttpTests(unittest.TestCase):
 
     def test_tokens_file_sandbox_symlink_rejection_and_relative_accept(self):
         port = self.start_server()
-        real_tokens = self.model_dir / "prompt-tokens.txt"
+        real_tokens = self.h3_model_dir / "prompt-tokens.txt"
         real_tokens.write_text("11,22,33", encoding="utf-8")
         outside = self.tmp / "outside-tokens.txt"
         outside.write_text("5,6", encoding="utf-8")

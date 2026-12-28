@@ -1679,17 +1679,33 @@ def cmd_video(args: argparse.Namespace) -> int:
     for label, value in (("--model-dir", args.model_dir), ("--tokens-file", args.tokens_file), ("--out", args.out)):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{label} must be a non-empty path")
-    for label, value in (("--width", args.width), ("--height", args.height), ("--frames", args.frames), ("--fps", args.fps)):
-        if value is not None and value <= 0:
-            raise ValueError(f"{label} must be a positive integer")
-    if args.seed is not None and args.seed < 0:
-        raise ValueError("--seed must be a non-negative integer")
+    eff_w = args.width if args.width is not None else 256
+    eff_h = args.height if args.height is not None else 256
+    eff_frames = args.frames if args.frames is not None else 145
+    eff_fps = args.fps if args.fps is not None else 24
+    for label, value in (("--width", eff_w), ("--height", eff_h)):
+        if value <= 0 or value > 16384 or value % 64 != 0:
+            raise ValueError(f"{label} must be a positive multiple of 64 (<= 16384)")
+    if eff_frames < 1 or eff_frames > 65536 or (eff_frames - 1) % 8 != 0:
+        raise ValueError("--frames must be 8n + 1 in [1, 65536]")
+    if not 1 <= eff_fps <= 120:
+        raise ValueError("--fps must be an integer from 1 to 120")
+    audio_latents = round(eff_frames / eff_fps * 25.0)
+    if audio_latents < 1 or audio_latents > 8192:
+        raise ValueError("derived audio latent count must be in [1, 8192] for the given --frames and --fps")
+    if eff_w * eff_h * eff_frames * 3 > (1 << 29):
+        raise ValueError("video is too large: width * height * frames * 3 exceeds 2**29")
+    if args.seed is not None and (args.seed < 0 or args.seed > (1 << 64) - 1):
+        raise ValueError("--seed must be a non-negative 64-bit integer")
     devices_arg = None
     if args.devices is not None:
         parts = [p.strip() for p in args.devices.split(",")]
-        if not parts or any(not (p.isascii() and p.isdigit()) for p in parts):
+        if not parts or any(not (p.isascii() and p.isdigit()) or len(p) > 10 for p in parts):
             raise ValueError("--devices must be a comma-separated list of ASCII non-negative integers (e.g. 0,1,2,3)")
-        devices_arg = ",".join(parts)
+        nums = [int(p) for p in parts]
+        if len(nums) not in (4, 6) or len(set(nums)) != len(nums) or any(n > 2147483647 for n in nums):
+            raise ValueError("--devices must list exactly 4 or 6 unique GPU indices in [0, 2147483647]")
+        devices_arg = ",".join(str(n) for n in nums)
 
     bin_path = _find_arcane_ltx25(args.binary, dry_run=args.dry_run)
     cmd = [

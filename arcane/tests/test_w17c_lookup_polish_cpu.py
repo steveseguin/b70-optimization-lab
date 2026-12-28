@@ -311,6 +311,11 @@ struct Lfm : ModelGraph {
     hc_glue::GraphHostCache hc;
     int reject=-1, verified=0;
     bool fail_sample=false;
+    int prof_decode_ = 0;
+    struct ProfStep {
+        int tokens;
+        ProfStep(Lfm&, int&, int n) : tokens(n) {}
+    };
     Lfm(int count,int width,int D) : l_cache(D+1) {
         cfg.n_embd=width;
         for (int l=0; l<count; ++l) {

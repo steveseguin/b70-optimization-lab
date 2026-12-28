@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import stat
@@ -155,7 +156,7 @@ class Ltx25CliTests(unittest.TestCase):
         self.model_dir = self.tmp / "model"
         self.model_dir.mkdir()
         self.tokens_file = self.model_dir / "tokens.txt"
-        self.tokens_file.write_text("101,102,103", encoding="utf-8")
+        self.tokens_file.write_text("2,101,102,103", encoding="utf-8")
         self.out_prefix = str(self.tmp / "out" / "clip")
         self.receipt_path = str(self.tmp / "out" / "receipt.json")
 
@@ -249,7 +250,7 @@ class Ltx25CliTests(unittest.TestCase):
 
     def test_devices_unicode_digits_rejected_and_ascii_normalized(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            for bad in ("٠,١", "1,²", "０,１", "0,,1", "0,1,"):
+            for bad in ("٠,١", "1,²", "０,１", "0,,1", "0,1,", "0,1,2", "0,0,1,2", "00,0,2,3"):
                 with self.subTest(devices=bad):
                     self.assertEqual(
                         cli_main.main(self.base_args() + ["--devices", bad, "--binary", str(self.mock_bin)]),
@@ -257,11 +258,11 @@ class Ltx25CliTests(unittest.TestCase):
                     )
         self.assertEqual(self.read_argv_log(), [])
         rc = cli_main.main(self.base_args() + [
-            "--devices", " 0, 1 ,2 ", "--binary", str(self.mock_bin),
+            "--devices", " 0, 1 ,2 ,3 ", "--binary", str(self.mock_bin),
         ])
         self.assertEqual(rc, 0)
         argv = self.read_argv_log()[0]
-        self.assertEqual(argv[argv.index("--devices") + 1], "0,1,2")
+        self.assertEqual(argv[argv.index("--devices") + 1], "0,1,2,3")
 
     def test_cli_prepends_bundled_lib_to_ld_library_path(self):
         if os.name == "nt":
@@ -396,7 +397,7 @@ class Ltx25HttpTests(unittest.TestCase):
 
     def valid_payload(self):
         return {
-            "tokens": [101, 102, 103],
+            "tokens": [2, 101, 102, 103],
             "width": 256,
             "height": 256,
             "frames": 25,
@@ -474,7 +475,7 @@ class Ltx25HttpTests(unittest.TestCase):
     def test_200_with_mock_receipt_and_tokens_file(self):
         port, _ = self.start_server()
         tokens_path = self.out_dir / "prompt-tokens.txt"
-        tokens_path.write_text("11,22,33", encoding="utf-8")
+        tokens_path.write_text("2,11,22,33", encoding="utf-8")
         payload = {
             "tokens_file": "prompt-tokens.txt",
             "out": "clip-a",
@@ -502,7 +503,7 @@ class Ltx25HttpTests(unittest.TestCase):
     def test_tokens_file_rejects_cwd_tilde_absolute_and_symlinks(self):
         port, _ = self.start_server()
         cwd_tokens = self.tmp / "cwd-only-tokens.txt"
-        cwd_tokens.write_text("7,8,9", encoding="utf-8")
+        cwd_tokens.write_text("2,7,8,9", encoding="utf-8")
         old_cwd = os.getcwd()
         try:
             os.chdir(self.tmp)
@@ -518,9 +519,9 @@ class Ltx25HttpTests(unittest.TestCase):
         # Tilde paths and absolute paths (even inside output_dir) are rejected.
         tilde_dir = self.out_dir / "~"
         tilde_dir.mkdir()
-        (tilde_dir / "tokens.txt").write_text("1,2", encoding="utf-8")
+        (tilde_dir / "tokens.txt").write_text("2,1,2", encoding="utf-8")
         out_tokens = self.out_dir / "prompt-tokens.txt"
-        out_tokens.write_text("1,2", encoding="utf-8")
+        out_tokens.write_text("2,1,2", encoding="utf-8")
         for bad_tokens in ("~/tokens.txt", "~", f"{tilde_dir}/tokens.txt", str(out_tokens), str(cwd_tokens)):
             with self.subTest(tokens_file=bad_tokens):
                 payload = self.valid_payload()
@@ -531,14 +532,14 @@ class Ltx25HttpTests(unittest.TestCase):
 
         # Symlink to a file inside another allowed root, symlink outside, and symlinked directory.
         model_tokens = self.model_dir / "real-tokens.txt"
-        model_tokens.write_text("5,6,7", encoding="utf-8")
+        model_tokens.write_text("2,5,6,7", encoding="utf-8")
         outside_tokens = self.tmp / "outside-tokens.txt"
-        outside_tokens.write_text("9,9,9", encoding="utf-8")
+        outside_tokens.write_text("2,9,9,9", encoding="utf-8")
         (self.out_dir / "link-inside.txt").symlink_to(model_tokens)
         (self.out_dir / "link-outside.txt").symlink_to(outside_tokens)
         outside_dir = self.tmp / "outside-dir"
         outside_dir.mkdir()
-        (outside_dir / "tokens.txt").write_text("1,2,3", encoding="utf-8")
+        (outside_dir / "tokens.txt").write_text("2,1,2,3", encoding="utf-8")
         (self.out_dir / "linkdir").symlink_to(outside_dir, target_is_directory=True)
         for bad_tokens in ("link-inside.txt", "link-outside.txt", "linkdir/tokens.txt"):
             with self.subTest(symlink_tokens=bad_tokens):
@@ -810,6 +811,277 @@ class Ltx25HttpTests(unittest.TestCase):
         finally:
             server._VIDEO_GENERATION_LOCK.release()
         self.assert_no_leftover_temp_tokens()
+
+    def read_http_argv(self):
+        log = self.tmp / "mock-argv.jsonl"
+        if not log.is_file():
+            return []
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+
+    def assert_rejected_cleanly(self, port, payload, expected_status=400):
+        before_files = sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*"))
+        before_argv = len(self.read_http_argv())
+        status, body = self.post(port, payload)
+        self.assertEqual(status, expected_status, (payload, status, body))
+        self.assertEqual(len(self.read_http_argv()), before_argv, f"child launched for {payload}")
+        after_files = sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*"))
+        self.assertEqual(after_files, before_files, f"filesystem changed for rejected {payload}")
+        self.assert_no_leftover_temp_tokens()
+
+    def test_wave62_inline_tokens_11_bad_lanes_and_valid_fixtures(self):
+        port, _ = self.start_server()
+        bad_inline = [
+            ("empty", []),
+            ("over-1024", [2] * 1025),
+            ("missing-bos-101", [101, 102, 103]),
+            ("pad-first-not-bos", [1, 101, 102]),
+            ("zero-token", [2, 0, 101]),
+            ("negative-token", [2, -1, 101]),
+            ("vocab-limit-262144", [2, 262144]),
+            ("above-vocab", [2, 999999]),
+            ("bool-token", [2, True]),
+            ("float-token", [2, 101.0]),
+            ("string-token", [2, "101"]),
+        ]
+        self.assertEqual(len(bad_inline), 11)
+        for label, toks in bad_inline:
+            with self.subTest(lane=label):
+                payload = self.valid_payload()
+                payload["tokens"] = toks
+                self.assert_rejected_cleanly(port, payload)
+
+        extra = []
+        both = self.valid_payload()
+        both["tokens_file"] = "whatever.txt"
+        extra.append(both)
+        string_toks = self.valid_payload()
+        string_toks["tokens"] = "2,101"
+        extra.append(string_toks)
+        none_toks = self.valid_payload()
+        none_toks["tokens"] = None
+        extra.append(none_toks)
+        for payload in extra:
+            self.assert_rejected_cleanly(port, payload)
+
+        ok = self.valid_payload()
+        self.assertEqual(self.post(port, ok)[0], 200)
+        ok_single = self.valid_payload()
+        ok_single["tokens"] = [2]
+        self.assertEqual(self.post(port, ok_single)[0], 200)
+        self.assert_no_leftover_temp_tokens()
+
+    def test_wave62_tokens_file_bad_lanes_and_valid_fixtures(self):
+        port, _ = self.start_server()
+        bad_files = [
+            ("empty", b""),
+            ("whitespace-only", b" \t\r\n "),
+            ("double-comma", b"2,11,,33"),
+            ("trailing-comma", b"2,11,33,"),
+            ("space-separated", b"2 11 33"),
+            ("plus-sign", b"+2,11"),
+            ("float-notation", b"2,1e2"),
+            ("hex-notation", b"2,0x10"),
+            ("missing-bos", b"11,22,33"),
+            ("pad-bos-1", b"1,11,22"),
+            ("zero-token", b"2,0,11"),
+            ("negative-token", b"2,-1,11"),
+            ("vocab-bound", b"2,262144"),
+            ("over-1024-tokens", (",".join(["2"] + ["11"] * 1024)).encode("ascii")),
+            ("non-ascii-utf8", "2,11é".encode("utf-8")),
+            ("fullwidth-digits", "2,１１".encode("utf-8")),
+            ("invalid-utf8", b"2,11\xff\xfe"),
+            ("oversize-65537", b"2,11" + b" " * (65536 - 4 + 1)),
+        ]
+        for label, data in bad_files:
+            with self.subTest(lane=label):
+                name = f"bad-{label}.txt"
+                (self.model_dir / name).write_bytes(data)
+                payload = self.valid_payload()
+                del payload["tokens"]
+                payload["tokens_file"] = name
+                self.assert_rejected_cleanly(port, payload)
+
+        exact = self.model_dir / "exact-64kib.txt"
+        exact.write_bytes(b"2,11,22" + b" " * (65536 - len(b"2,11,22")))
+        payload = self.valid_payload()
+        del payload["tokens"]
+        payload["tokens_file"] = exact.name
+        self.assertEqual(self.post(port, payload)[0], 200)
+
+        valid = self.model_dir / "valid-tokens.txt"
+        valid.write_text("2,11,22,33", encoding="utf-8")
+        payload = self.valid_payload()
+        del payload["tokens"]
+        payload["tokens_file"] = "valid-tokens.txt"
+        self.assertEqual(self.post(port, payload)[0], 200)
+        self.assert_no_leftover_temp_tokens()
+
+    def test_wave62_model_id_10_lanes(self):
+        port, _ = self.start_server()
+        # Invalid model IDs first: zero child launch, zero created files.
+        bad_models = [
+            ("empty", ""),
+            ("whitespace", "   \t "),
+            ("unrelated-gpt", "gpt-4o"),
+            ("unrelated-ltx3", "ltx-3.0"),
+            ("non-string-int", 123),
+            ("non-string-bool", True),
+            ("non-string-list", ["ltx-2.5"]),
+            ("non-string-dict", {"id": "ltx-2.5"}),
+        ]
+        for label, model in bad_models:
+            with self.subTest(lane=label):
+                payload = self.valid_payload()
+                payload["model"] = model
+                self.assert_rejected_cleanly(port, payload)
+
+        # Unconfigured minimax-h3 must never fall through to LTX (400 or 503 accepted).
+        for label, model in (("unconfigured-h3", "minimax-h3"), ("unconfigured-h3-alias", "h3-video")):
+            with self.subTest(lane=label):
+                payload = self.valid_payload()
+                payload["model"] = model
+                payload["out"] = f"must-not-run-{label}"
+                before_files = sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*"))
+                before_argv = len(self.read_http_argv())
+                status, body = self.post(port, payload)
+                self.assertIn(status, (400, 503), body)
+                self.assertEqual(len(self.read_http_argv()), before_argv)
+                self.assertEqual(sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*")), before_files)
+                self.assertFalse((self.out_dir / f"must-not-run-{label}.mp4").exists())
+
+        # 10 positive/default lanes: omit, null, canonical, aliases -> canonical ltx-2.5.
+        good_models = [
+            ("omit", None, True),
+            ("null", None, False),
+            ("canonical", "ltx-2.5", False),
+            ("alias-ltx2.5", "ltx2.5", False),
+            ("alias-ltx25-video", "LTX25-VIDEO", False),
+        ]
+        self.assertEqual(len(good_models), 5)
+        for label, model, omit in good_models:
+            with self.subTest(positive=label):
+                payload = self.valid_payload()
+                if omit:
+                    payload.pop("model", None)
+                else:
+                    payload["model"] = model
+                status, body = self.post(port, payload)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(body["model"], "ltx-2.5")
+        self.assert_no_leftover_temp_tokens()
+
+    def test_wave62_unconfigured_h3_with_configured_h3_dir_and_ltx_only_dir(self):
+        h3_dir = self.tmp / "h3-model"
+        h3_dir.mkdir()
+        h3_bin = self.tmp / "arcane_minimax_h3"
+        h3_bin.write_text(MOCK_SOURCE, encoding="utf-8")
+        h3_bin.chmod(0o755)
+        port, _ = self.start_server(video_minimax_h3_model_dir=str(h3_dir),
+                                    video_minimax_h3_binary=str(h3_bin))
+        payload = self.valid_payload()
+        payload["model"] = "minimax-h3"
+        # H3 geometry differs; give valid H3 fields to confirm configured H3 reaches H3 binary, not LTX.
+        payload.update({"width": 128, "height": 128, "frames": 121, "fps": 24, "tokens": [1, 5, 6]})
+        status, body = self.post(port, payload)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["model"], "minimax-h3")
+        argv_lines = (self.tmp / "mock-argv.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any(str(h3_dir) in line for line in argv_lines))
+        self.assert_no_leftover_temp_tokens()
+
+    def test_wave62_18_geometry_fps_audio_rgb_device_lanes_http_and_dry_run(self):
+        cli_tokens = self.model_dir / "cli-tokens.txt"
+        cli_tokens.write_text("2,101,102,103", encoding="utf-8")
+
+        def run_dry_run(overrides):
+            args = [
+                "video", "--model-dir", str(self.model_dir),
+                "--tokens-file", str(cli_tokens), "--out", str(self.out_dir / "cli-clip"),
+                "--dry-run", "--binary", str(self.mock_bin),
+            ]
+            for k, v in overrides.items():
+                args.extend(["--" + k.replace("_", "-"), str(v)])
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli_main.main(args)
+            return rc, out.getvalue(), err.getvalue()
+
+        lanes = [
+            ("width-not-mult-64", {"width": 100}),
+            ("height-not-mult-64", {"height": 130}),
+            ("width-zero", {"width": 0}),
+            ("height-negative", {"height": -64}),
+            ("frames-not-8n1", {"frames": 24}),
+            ("frames-zero", {"frames": 0}),
+            ("frames-negative", {"frames": -7}),
+            ("fps-zero", {"fps": 0}),
+            ("fps-121", {"fps": 121}),
+            ("audio-latent-half-tie-even-zero", {"frames": 1, "fps": 50}),
+            ("audio-latent-rounds-zero", {"frames": 1, "fps": 120}),
+            ("rgb-over-2pow29-max-dims", {"width": 4096, "height": 4096, "frames": 17}),
+            ("rgb-over-2pow29-mid-dims", {"width": 2048, "height": 4096, "frames": 45}),
+            ("devices-three", {"devices": "0,1,2"}),
+            ("devices-seven", {"devices": "0,1,2,3,4,5,6"}),
+            ("devices-leading-zero-dup", {"devices": "00,0,2,3"}),
+            ("devices-int32-overflow", {"devices": "0,1,2,2147483648"}),
+            ("devices-negative", {"devices": "0,1,2,-1"}),
+        ]
+        self.assertEqual(len(lanes), 18)
+
+        port, _ = self.start_server()
+        for label, overrides in lanes:
+            with self.subTest(lane=label):
+                payload = self.valid_payload()
+                payload.update(overrides)
+                self.assert_rejected_cleanly(port, payload)
+                rc, _, _ = run_dry_run(overrides)
+                self.assertNotEqual(rc, 0, f"dry-run accepted invalid {label}: {overrides}")
+
+        # Extra list-typed duplicate devices on HTTP.
+        dup_list = self.valid_payload()
+        dup_list["devices"] = [0, 0, 1, 2]
+        self.assert_rejected_cleanly(port, dup_list)
+        overflow_list = self.valid_payload()
+        overflow_list["devices"] = [0, 1, 2, 2147483648]
+        self.assert_rejected_cleanly(port, overflow_list)
+
+        # HTTP-only 4096 side cap is preserved (RGB and geometry still within LTX limits).
+        cap = self.valid_payload()
+        cap["width"] = 4160
+        self.assert_rejected_cleanly(port, cap)
+
+        # Positive controls: omitted fields use defaults; ties-to-even 4.5 -> 4 audio latents; 6 devices.
+        for label, overrides in (
+            ("defaults-omitted", {}),
+            ("audio-tie-4.5-rounds-to-4", {"frames": 9, "fps": 50}),
+            ("max-audio-ok", {"frames": 17, "fps": 120}),
+        ):
+            with self.subTest(positive=label):
+                payload = self.valid_payload()
+                for k in ("width", "height", "frames", "fps"):
+                    payload.pop(k, None)
+                payload.update(overrides)
+                self.assertEqual(self.post(port, payload)[0], 200)
+                rc, printed, err = run_dry_run(overrides)
+                self.assertEqual(rc, 0, err)
+                argv = shlex.split(printed)
+                for k, v in overrides.items():
+                    flag = "--" + k.replace("_", "-")
+                    self.assertIn(flag, argv)
+                    self.assertEqual(argv[argv.index(flag) + 1], str(v))
+                if not overrides:
+                    for flag in ("--width", "--height", "--frames", "--fps", "--devices"):
+                        self.assertNotIn(flag, argv)
+
+        rc, printed, _ = run_dry_run({"width": 320, "height": 192, "frames": 17, "fps": 50,
+                                      "devices": "0,1,2,3,4,5"})
+        self.assertEqual(rc, 0)
+        argv = shlex.split(printed)
+        self.assertEqual(argv[argv.index("--width") + 1], "320")
+        self.assertEqual(argv[argv.index("--height") + 1], "192")
+        self.assertEqual(argv[argv.index("--devices") + 1], "0,1,2,3,4,5")
+        self.assertFalse(any("cli-clip" in item for entry in self.read_http_argv() for item in entry))
+        self.assertFalse(list(self.out_dir.glob("cli-clip*")))
 
 
 if __name__ == "__main__":
