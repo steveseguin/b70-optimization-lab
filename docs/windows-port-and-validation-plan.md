@@ -244,6 +244,14 @@ greedy IDs with the earlier SIMD loop in four fresh processes per model.
 Both switches affect only the Xe-LPG build. The [projection test](../arcane/tests/test_xe_lpg_projection_gpu.cpp)
 also checks individual float outputs, tails, bias and accumulation.
 
+For Gemma 4 E4B and 12B, the Windows worker recognizes the 64-CU Xe-LPG
+iGPU with PCI ID `8086:7d67` at model load. With one slot, FP16 KV and lossless
+mode, it automatically uses [tiled Q8_0 prompt projections](../arcane/tests/xe_lpg_265k/README.md#automatic-gemma-4-q8_0-prefill-on-windows-xe-lpg)
+for the measured shapes at 8–256 tokens per batch. This batch size is independent
+of the context limit. Unsupported shapes, verification and decoding use the
+existing dispatcher. Set `B70_XE_LPG_GEMMA_TILES=0` to disable only this change.
+The existing `B70_XE_LPG_FULL_TILES=0` also disables the Gemma tiles.
+
 ```powershell
 cmake --build $bin --target test_xe_lpg_projection_gpu
 & (Join-Path $bin 'test_xe_lpg_projection_gpu.exe')

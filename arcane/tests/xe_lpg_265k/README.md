@@ -4,6 +4,27 @@
 
 These results cover the 64-CU integrated GPU, PCI ID 8086:7d67, on a 64 GiB Windows host with two DIMMs. Keep the worker SHA-256 with each measurement. The released Desktop 0.13.0 setup includes the older 0.1.0 engine. These measurements use separately staged workers.
 
+## Automatic Gemma 4 Q8_0 prefill on Windows Xe-LPG
+
+[Evidence, build checks and replay instructions](gemma_tiles_closeout.md) · [GPU checks](gemma_gpu.csv) · [Xe2 comparison and Xe1 image audit](gemma_check.json)
+
+The worker chooses a [profile](../../include/kernels/dpas/xe_lpg_gemma_policy.hpp) once when loading a Gemma graph. SYCL must identify an Xe-LPG device with PCI ID `8086:7d67` and 64 compute units. The graph must match the layer count, width and per-layer embedding configuration of E4B or 12B. The [dispatcher](../../include/runtime/xe_lpg_gemma_dispatch.hpp) selects the [kernel](../../include/kernels/dpas/xe_lpg_gemma_tiles.hpp) for 8–256 input tokens per batch on the listed raw Q8_0 matrix shapes and strides in lossless mode with one device, one slot and FP16 KV. It does not choose a model or change the context, verification, vision encoder or decode settings. Set `B70_XE_LPG_GEMMA_TILES=0` before starting the worker to compare with the old dispatch. The existing global `B70_XE_LPG_FULL_TILES=0` also disables this path.
+
+Each SIMD16 subgroup uses a pair of input values for two or four output rows. Four adjacent eight-token tiles visit the same weights. The final tile masks writes past the end. The arithmetic preserves the original lane pairing, Q8_0 block order, FP32 MAC and reduction order. The initial layout screen found no consistent decode win. Single-token dispatch stays on the existing path.
+
+### Fresh worker comparison
+
+[All 16 runs](gemma_tiles.json) on the 265K used a new process per request in stock, tiled, tiled, stock order. Each request used a 32,768-token context, greedy sampling, no draft, no restored prompt and 32 output tokens. Each of the 512 output IDs matched the corresponding prefix of the [recorded worker replies](measurements.json). This is a regression check against stock. No claim of independent CPU parity or a fully populated 32K cache follows from these runs.
+
+| Model and prompt | Prompt tok/s | First token in seconds | Decode tok/s | Feed to completion in seconds |
+| --- | ---: | ---: | ---: | ---: |
+| E4B, 37-token Python request | 25.87 → 45.14 | 1.430 → 0.820 | 7.86 → 7.85 | 5.376 → 4.770 |
+| E4B, 327-token records | 40.48 → 66.40 | 8.079 → 4.925 | 7.17 → 7.18 | 12.402 → 9.242 |
+| 12B, 37-token Python request | 10.18 → 19.12 | 3.636 → 1.936 | 3.21 → 3.19 | 13.280 → 11.643 |
+| 12B, 327-token records | 10.90 → 18.49 | 29.994 → 17.689 | 3.00 → 2.99 | 40.319 → 28.064 |
+
+Rates pool tokens over time for two runs per arm. Times are means from feeding token IDs, excluding loading and tokenization. Both pairs finished faster in every case. Decode varied in both directions. Worker startup depended on filesystem cache state. Peak process commit was about 7 GiB for E4B and 23 GiB for 12B in both arms.
+
 ## Optional Qwen4 prefill experiment
 
 The [paired runs](schedules.json) use the two-shard UD-Q4_K_XL model. All 32 requests matched the same 64 greedy output IDs for their respective prompts. The initial screens used the pre-update staging graph. The combined test uses a fresh Windows base built after the upstream VRAM-cap change at `fb82d19022` and the [reconciled builder](https://github.com/steveseguin/b70-optimization-lab/commit/55c0863d3c). Compare within each group. Startup is separate and varies with filesystem cache state.

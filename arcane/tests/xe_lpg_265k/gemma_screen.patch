@@ -1,0 +1,136 @@
+diff --git a/tile.hpp b/tile.hpp
+new file mode 100644
+--- /dev/null
++++ b/tile.hpp
+@@ -0,0 +1,62 @@
++#pragma once
++#include "xe2_gemv.hpp"
++namespace b70::gemma_xe1 {
++template<int T,int R,int B>
++struct Tile {
++    const uint8_t* weights;
++    const float* input;
++    float* output;
++    int n,k,tokens;
++    static constexpr int wg=8;
++    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
++        return sycl::ext::oneapi::experimental::properties{
++            sycl::ext::intel::experimental::grf_size<128>,
++            sycl::ext::oneapi::experimental::sub_group_size<16>};
++    }
++    void operator()(sycl::nd_item<3> it) const {
++        auto sg=it.get_sub_group();
++        const int lane=int(sg.get_local_linear_id());
++        const int row=(int(it.get_group(1))*wg+int(sg.get_group_linear_id()))*R;
++        const int first=(int(it.get_group(0))*B+int(it.get_group(2)))*T;
++        if(first>=tokens || row>=n)return;
++        const int nb=k/32;
++        const size_t stride=size_t(nb)*34;
++        auto w=weights+row*stride;
++        auto x=input+size_t(first)*k;
++        float acc[R][T]={};
++        for(int b=0;b<nb;++b){
++            float d[R],lo[R],hi[R];
++            #pragma unroll
++            for(int r=0;r<R;++r){
++                auto p=w+r*stride+b*34;
++                d[r]=f16_bits_to_f32(rd_u16(p));
++                auto q=reinterpret_cast<const int8_t*>(p+2);
++                lo[r]=float(q[lane]);hi[r]=float(q[lane+16]);
++            }
++            #pragma unroll
++            for(int t=0;t<T;++t){
++                auto v=x+(first+t<tokens?t*k:0)+32*b+lane;
++                const float a=v[0],c=v[16];
++                #pragma unroll
++                for(int r=0;r<R;++r)acc[r][t]=mac(acc[r][t],d[r],lo[r]*a+hi[r]*c);
++            }
++        }
++        #pragma unroll
++        for(int r=0;r<R;++r){
++            #pragma unroll
++            for(int t=0;t<T;++t){
++                float value=sycl::reduce_over_group(sg,acc[r][t],sycl::plus<float>());
++                if(!lane && first+t<tokens)output[size_t(first+t)*n+row+r]=value;
++            }
++        }
++    }
++};
++template<int T,int R,int B>
++void submit(sycl::queue& q,const uint8_t* w,const float*x,float*y,int n,int k,int m){
++    if(n%R || k%32 || m<1)throw std::invalid_argument("invalid tile");
++    const size_t tiles=(m+T-1)/T;
++    const size_t groups=(n+R*8-1)/(R*8);
++    sycl::range<3> grid{(tiles+B-1)/B,groups*8,std::min(tiles,size_t(B))*16};
++    prof_emit(q.parallel_for(sycl::nd_range<3>(grid,{1,8,16}),Tile<T,R,B>{w,x,y,n,k,m}));
++}
++}
+diff --git a/probe.cpp b/probe.cpp
+new file mode 100644
+--- /dev/null
++++ b/probe.cpp
+@@ -0,0 +1,64 @@
++#include "tile.hpp"
++#include <random>
++#include <cstdio>
++#include <chrono>
++#include <vector>
++#include <cstring>
++using namespace b70;
++int main(){
++ sycl::queue q(sycl::gpu_selector_v,sycl::property::queue::in_order{});
++ std::mt19937 rng(4711);
++ for(auto [n,k]:std::vector<std::pair<int,int>>{{10240,2560},{2560,10240},{15360,3840},{3840,15360},{2048,2560},{512,2560},{4096,3840},{262144,2560}}){
++    size_t nb=size_t(n)*k/32;
++    std::vector<uint8_t> h(nb*34);
++    auto *f=(uint32_t*)h.data();
++    for(size_t i=0;i<h.size()/4;i++) f[i]=rng();
++    for(size_t i=0;i<nb;i++)h[i*34+1]=0x20+(i%10);
++    std::vector<float> a(k*64);
++    for(auto& v:a)v=std::uniform_real_distribution<float>(-2,2)(rng);
++    auto w=sycl::malloc_device<uint8_t>(h.size(),q);
++    auto x=sycl::malloc_device<float>(a.size(),q);
++    auto y=sycl::malloc_device<float>(n*64,q);
++    q.memcpy(w,h.data(),h.size());q.memcpy(x,a.data(),a.size()*4).wait_and_throw();
++    for(int m:{1,32,37,64}){
++        if(n>100000 && m>1)continue;
++        std::vector<float> ref(n*m),res(n*m);
++        auto run=[&](int c){
++            if(c==0){
++                if(m==1) launch_gemv_m1_r4<GGML_Q8_0>(q,w,x,y,n,k,nullptr,false);
++                else {
++                    int full=m/8*8;
++                    launch_gemm_typed<GGML_Q8_0,8,true>(q,w,x,y,n,k,full);
++                    if(full<m)launch_gemm_typed<GGML_Q8_0,8>(q,w,x+full*k,y+full*n,n,k,m-full);
++                }
++                return;
++            }
++            #define RUN(ID,T,R,B) case ID:gemma_xe1::submit<T,R,B>(q,w,x,y,n,k,m);break;
++            switch(c){
++                RUN(1,8,1,4) RUN(2,8,2,4) RUN(3,8,4,4) RUN(4,16,1,4) RUN(5,16,2,4)
++                RUN(6,8,2,1) RUN(7,4,4,4) RUN(8,8,2,8)
++                RUN(9,1,2,1) RUN(10,1,4,1) RUN(11,1,8,1) RUN(12,1,1,1)
++            }
++        };
++        std::vector<int> cases=m==1?std::vector<int>{0,9,10,11,12}:std::vector<int>{0,1,2,3,4,5,6,7,8};
++        for(int c:cases){
++            q.memset(y,0xff,res.size()*4);
++            run(c);q.memcpy(res.data(),y,res.size()*4).wait_and_throw();
++            if(!c)ref=res;else if(memcmp(ref.data(),res.data(),res.size()*4)){printf("FAIL %d %d %d %d\n",n,k,m,c);return 2;}
++        }
++        int reps=m==1? (n>=100000?1:7):2;
++        for(int j=0;j<6;++j){
++            if(j%2==0)std::shuffle(cases.begin(),cases.end(),rng);else std::reverse(cases.begin(),cases.end());
++            for(int c:cases){
++                auto start=std::chrono::steady_clock::now();
++                for(int r=0;r<reps;++r)run(c);
++                q.wait_and_throw();
++                auto us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/reps;
++                printf("%d,%d,%d,%d,%d,%.3f\n",n,k,m,c,j,us);
++            }
++            fflush(stdout);
++        }
++    }
++    sycl::free(w,q);sycl::free(x,q);sycl::free(y,q);
++ }
++}

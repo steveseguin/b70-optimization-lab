@@ -1,0 +1,469 @@
+{
+  "offline": {
+    "exe_sha256": "e73aed0f7de5b94a23298d0396645774f4da0d08b718c9a5e45c54d298302293",
+    "images": 1366,
+    "matrix_images": 214,
+    "device": "arl-s",
+    "list_only": false,
+    "required": [
+      "gemma_xe1.*Tile.*Li2E",
+      "gemma_xe1.*Tile.*Li4ELi4E"
+    ],
+    "compiled": 2,
+    "selected": [
+      {
+        "offset": 6254832,
+        "names": [
+          "_ZTSN3b709gemma_xe14TileILi8ELi4ELi4EEE"
+        ],
+        "matrix": [],
+        "sha256": "3f95358cb72efac88a80ce9b356f2e5eb0f8cac10c2fba9092b328c8ba3c66f1",
+        "returncode": 0
+      },
+      {
+        "offset": 6260304,
+        "names": [
+          "_ZTSN3b709gemma_xe14TileILi8ELi2ELi4EEE"
+        ],
+        "matrix": [],
+        "sha256": "3b86878ba1307595872f812d366b5499cae316e335708e02e25359f39b9ac908",
+        "returncode": 0
+      }
+    ],
+    "failures": []
+  },
+  "g31": {
+    "parent": "7a77683d6b",
+    "unit": "other_models_tu.cpp",
+    "prepSha256": "5a13664284ae7247a273b46e06c52294e09e4b3f781a78188831d38ae74fe6fc",
+    "matches": {
+      "split_0.bc": {
+        "type": "bitcode",
+        "sha256": "1107d21a1d39e99eb40cdef920f314e9c8d260c5c3c2b475108075b0c806918d"
+      },
+      "split_1.bc": {
+        "type": "bitcode",
+        "sha256": "45ca6d379d1ae4c7eafa6156d3bb40cbb1a5aa393bf762d8309f01882dbeb15b"
+      },
+      "split_2.bc": {
+        "type": "bitcode",
+        "sha256": "13716ea621a131ab84bb6d57fcced9ecb3cf4a50e7935b6cf1ba65e3e80bc016"
+      },
+      "split_3.esimd.bc": {
+        "type": "SPIR-V",
+        "sha256": "3866188a2f743176159cdd64970bbf1ef25cf0cdcc0b7ae773062ed839338a38"
+      },
+      "split_4.bc": {
+        "type": "bitcode",
+        "sha256": "c4a80d7b4ab2a742ce0b1c13a3bc0bea3c3656980d90d778cd7ee708792f3fba"
+      },
+      "split_5.bc": {
+        "type": "bitcode",
+        "sha256": "29dc3c128606be9aff550e2dd7e57794942f72bb2df235b326642ea02148d5d1"
+      },
+      "split_6.bc": {
+        "type": "bitcode",
+        "sha256": "ee51f54a2a9e2dfb7544220240efd4e27bc0b581bbda2270ec0423fd112ae644"
+      },
+      "split_7.bc": {
+        "type": "bitcode",
+        "sha256": "a33205b3422d4a2564b090f28143542ef6085374233cffdcba55d2ba593b1e1d"
+      },
+      "split_8.esimd.bc": {
+        "type": "SPIR-V",
+        "sha256": "77520355eccf075bba9af581fa677f20f9782e9c80364374f974a4545af881e7"
+      },
+      "split_9.bc": {
+        "type": "bitcode",
+        "sha256": "35476443da36e87b9db0cfe1af20182dadbc4ad0c942df5dd477394e1276349b"
+      },
+      "split_10.bc": {
+        "type": "bitcode",
+        "sha256": "e1a5e8484926a0924f2dc77feb8dbe89ac4c1e72f01f1a317d20f5dfc411dc8d"
+      },
+      "split_11.bc": {
+        "type": "bitcode",
+        "sha256": "2b7be4285977f696703820f82b816cca5dcf8c8461890ed97ee55b9e3aeceef4"
+      },
+      "split_12.bc": {
+        "type": "bitcode",
+        "sha256": "426c710aea2b7ddb093d436e065f1077f863da0cb7f5bd06b54b7d87dab7a2f8"
+      },
+      "split_13.bc": {
+        "type": "bitcode",
+        "sha256": "bacb14ef7b2d92e3b8343d64bd2b97ee316289a797e741b15a31567f2ca4e573"
+      },
+      "split_14.bc": {
+        "type": "bitcode",
+        "sha256": "82591b8c9b3c0d0d18c99c390b29aaf607b8ab8f15ba472c227d9dacc342ad8b"
+      },
+      "split_15.bc": {
+        "type": "bitcode",
+        "sha256": "a67d8c28c1a381583d149e9abb18ca978b08d6175f6b53860830cf0cd54bff62"
+      }
+    }
+  },
+  "arithmetic": "What is nine times seven? Answer with only the number.",
+  "smoke": [
+    {
+      "arch": "gemma4",
+      "worker": "b70728de73fea305ad4abb35a9d1e54b5d97b3dcc05581588dece2e3c3734b5a",
+      "case": "arithmetic",
+      "context": 32768,
+      "loadSec": 3.751,
+      "promptTokens": 21,
+      "promptMs": 975.74,
+      "firstTokenMs": 975.939,
+      "decodeSteps": 2,
+      "decodeMs": 250.22,
+      "outputTokens": 2,
+      "elapsedMs": 1226.34,
+      "peakWorkingSet": 12487659520,
+      "peakCommit": 7447040000,
+      "ids": [
+        236825,
+        236800
+      ],
+      "arm": "A",
+      "model": "google/gemma-4-E4B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "e73aed0f7de5b94a23298d0396645774f4da0d08b718c9a5e45c54d298302293",
+      "case": "arithmetic",
+      "context": 32768,
+      "loadSec": 3.744,
+      "promptTokens": 21,
+      "promptMs": 961.44,
+      "firstTokenMs": 961.562,
+      "decodeSteps": 2,
+      "decodeMs": 252.48,
+      "outputTokens": 2,
+      "elapsedMs": 1214.176,
+      "peakWorkingSet": 12487532544,
+      "peakCommit": 7446941696,
+      "ids": [
+        236825,
+        236800
+      ],
+      "arm": "B",
+      "model": "google/gemma-4-E4B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "e73aed0f7de5b94a23298d0396645774f4da0d08b718c9a5e45c54d298302293",
+      "case": "arithmetic",
+      "context": 32768,
+      "loadSec": 3.69,
+      "promptTokens": 21,
+      "promptMs": 584.83,
+      "firstTokenMs": 585.048,
+      "decodeSteps": 2,
+      "decodeMs": 251.27,
+      "outputTokens": 2,
+      "elapsedMs": 836.351,
+      "peakWorkingSet": 12487458816,
+      "peakCommit": 7446884352,
+      "ids": [
+        236825,
+        236800
+      ],
+      "arm": "B",
+      "model": "google/gemma-4-E4B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "b70728de73fea305ad4abb35a9d1e54b5d97b3dcc05581588dece2e3c3734b5a",
+      "case": "arithmetic",
+      "context": 32768,
+      "loadSec": 3.753,
+      "promptTokens": 21,
+      "promptMs": 1279.8,
+      "firstTokenMs": 1280.082,
+      "decodeSteps": 2,
+      "decodeMs": 252.27,
+      "outputTokens": 2,
+      "elapsedMs": 1532.376,
+      "peakWorkingSet": 12487634944,
+      "peakCommit": 7446970368,
+      "ids": [
+        236825,
+        236800
+      ],
+      "arm": "A",
+      "model": "google/gemma-4-E4B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "e73aed0f7de5b94a23298d0396645774f4da0d08b718c9a5e45c54d298302293",
+      "case": "prose",
+      "context": 32768,
+      "loadSec": 3.897,
+      "promptTokens": 34,
+      "promptMs": 1222.19,
+      "firstTokenMs": 1222.315,
+      "decodeSteps": 63,
+      "decodeMs": 8060.0,
+      "outputTokens": 64,
+      "elapsedMs": 9282.463,
+      "peakWorkingSet": 12487598080,
+      "peakCommit": 7447015424,
+      "ids": [
+        67211,
+        913,
+        735,
+        38586,
+        580,
+        506,
+        8197,
+        573,
+        164997,
+        618,
+        496,
+        11001,
+        532,
+        13451,
+        1996,
+        529,
+        83798,
+        17042,
+        236764,
+        6412,
+        1056,
+        2601,
+        691,
+        855,
+        529,
+        14186,
+        236761,
+        1174,
+        5428,
+        13842,
+        37497,
+        506,
+        2939,
+        236764,
+        30618,
+        236764,
+        532,
+        7296,
+        529,
+        3530,
+        83798,
+        12762,
+        237028,
+        201535,
+        506,
+        7718,
+        236764,
+        19656,
+        236764,
+        532,
+        8197,
+        237028,
+        30226,
+        531,
+        506,
+        25330,
+        236761,
+        3763,
+        6611,
+        506,
+        53400,
+        16412,
+        529,
+        1239
+      ],
+      "arm": "automatic",
+      "model": "google/gemma-4-E4B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "b70728de73fea305ad4abb35a9d1e54b5d97b3dcc05581588dece2e3c3734b5a",
+      "case": "arithmetic",
+      "context": 32768,
+      "loadSec": 10.197,
+      "promptTokens": 21,
+      "promptMs": 2326.63,
+      "firstTokenMs": 2326.865,
+      "decodeSteps": 6,
+      "decodeMs": 1891.89,
+      "outputTokens": 6,
+      "elapsedMs": 4218.825,
+      "peakWorkingSet": 36882644992,
+      "peakCommit": 24338038784,
+      "ids": [
+        100,
+        45518,
+        107,
+        101,
+        236825,
+        236800
+      ],
+      "arm": "A",
+      "model": "google/gemma-4-12B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "e73aed0f7de5b94a23298d0396645774f4da0d08b718c9a5e45c54d298302293",
+      "case": "arithmetic",
+      "context": 32768,
+      "loadSec": 10.037,
+      "promptTokens": 21,
+      "promptMs": 1454.22,
+      "firstTokenMs": 1454.328,
+      "decodeSteps": 6,
+      "decodeMs": 1899.63,
+      "outputTokens": 6,
+      "elapsedMs": 3353.997,
+      "peakWorkingSet": 36882796544,
+      "peakCommit": 24338178048,
+      "ids": [
+        100,
+        45518,
+        107,
+        101,
+        236825,
+        236800
+      ],
+      "arm": "B",
+      "model": "google/gemma-4-12B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "e73aed0f7de5b94a23298d0396645774f4da0d08b718c9a5e45c54d298302293",
+      "case": "arithmetic",
+      "context": 32768,
+      "loadSec": 10.028,
+      "promptTokens": 21,
+      "promptMs": 1159.2,
+      "firstTokenMs": 1159.32,
+      "decodeSteps": 6,
+      "decodeMs": 1866.33,
+      "outputTokens": 6,
+      "elapsedMs": 3025.797,
+      "peakWorkingSet": 36882571264,
+      "peakCommit": 24337911808,
+      "ids": [
+        100,
+        45518,
+        107,
+        101,
+        236825,
+        236800
+      ],
+      "arm": "B",
+      "model": "google/gemma-4-12B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "b70728de73fea305ad4abb35a9d1e54b5d97b3dcc05581588dece2e3c3734b5a",
+      "case": "arithmetic",
+      "context": 32768,
+      "loadSec": 9.965,
+      "promptTokens": 21,
+      "promptMs": 2321.8,
+      "firstTokenMs": 2321.918,
+      "decodeSteps": 6,
+      "decodeMs": 1874.6,
+      "outputTokens": 6,
+      "elapsedMs": 4196.663,
+      "peakWorkingSet": 36882534400,
+      "peakCommit": 24337895424,
+      "ids": [
+        100,
+        45518,
+        107,
+        101,
+        236825,
+        236800
+      ],
+      "arm": "A",
+      "model": "google/gemma-4-12B-it"
+    },
+    {
+      "arch": "gemma4",
+      "worker": "e73aed0f7de5b94a23298d0396645774f4da0d08b718c9a5e45c54d298302293",
+      "case": "prose",
+      "context": 32768,
+      "loadSec": 10.858,
+      "promptTokens": 34,
+      "promptMs": 1942.99,
+      "firstTokenMs": 1943.199,
+      "decodeSteps": 63,
+      "decodeMs": 20767.71,
+      "outputTokens": 64,
+      "elapsedMs": 22710.928,
+      "peakWorkingSet": 36882427904,
+      "peakCommit": 24363466752,
+      "ids": [
+        100,
+        45518,
+        107,
+        101,
+        165046,
+        236764,
+        83798,
+        17042,
+        691,
+        506,
+        5905,
+        1996,
+        573,
+        74703,
+        531,
+        6054,
+        910,
+        2939,
+        580,
+        506,
+        1932,
+        12461,
+        1680,
+        506,
+        17410,
+        529,
+        28887,
+        532,
+        13451,
+        24860,
+        51265,
+        236761,
+        1174,
+        1657,
+        38586,
+        580,
+        506,
+        11441,
+        529,
+        83798,
+        24519,
+        236787,
+        1547,
+        506,
+        10681,
+        529,
+        8197,
+        6658,
+        531,
+        506,
+        25330,
+        2352,
+        213468,
+        2721,
+        580,
+        506,
+        990,
+        529,
+        1719,
+        532,
+        506,
+        28910,
+        236789,
+        236751
+      ],
+      "arm": "automatic",
+      "model": "google/gemma-4-12B-it"
+    }
+  ]
+}

@@ -85,6 +85,10 @@ Windows runs also exercised Gemma 4 and Muse Glimmer with one GPU,
 | Muse Glimmer 1.5 30B (`muse-glimmer`) | INT4 Q4_K text with low reasoning effort | Vision, drafting and multi-card serving |
 | #417 · Dense LFM2 (`lfm2`) | Text or optional `--vision` with the pure SIMT LFM2-VL vision transformer (ViT), pending hardware checks | `lfm2moe` and `lfm3` NVFP4 |
 
+The Windows build automatically selects [Gemma 4 Q8_0 prefill tiles](../arcane/tests/xe_lpg_265k/README.md#automatic-gemma-4-q8_0-prefill-on-windows-xe-lpg)
+on the 64-CU 265K iGPU for the validated dense shapes in single-slot lossless mode
+with FP16 KV. Model selection stays with the user.
+
 The SIMD16 worker accepts raw `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`,
 `Q4_K`, `Q5_K` and `Q6_K` projection weights. Gemma and LFM2 skip Xe2 planar
 repacking. For the [image test](windows-port-and-validation-plan.md#gemma-4-and-lfm2-vl-on-xe-lpg),

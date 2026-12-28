@@ -1,5 +1,10 @@
 # Current Workspace State
 
+- Dec 28 (UTC) **[Windows Xe-LPG Gemma 4 automatic prefill](arcane/tests/xe_lpg_265k/gemma_tiles_closeout.md)** on the Core Ultra 7 265K.
+  - models: dense Gemma 4 E4B and 12B Q8_0
+  - playbook: no-change(existing subgroup reuse, shape gating and ordered comparison patterns apply)
+  - The 327-token prompt reached the first token 39.0% sooner on E4B and 41.0% sooner on 12B. All 16 fresh 32K-capacity worker replies matched their 32 reference tokens. Decode remains unchanged. All 221 projection cases matched bit for bit. The Windows G31 comparison matched host preprocessing and 16 device modules. No physical B70 performance claim.
+
 - Dec 28 (UTC) **Wave-56A — Arcane Stage 4 Video: LTX 2.5 Milestone 2A (72t Latent ×2 Spatial Upscaler + 1,285t Audio VAE / AMP1 16 kHz Vocoder / BWE 48 kHz; `22/22` `0/0/0` Spills, `32.2 ms` Upscaler / `297.6 ms` Audio, `VmHWM=182.7 MiB`, 5-Way Bitwise SHA-256, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=W56A kimi=W56A astra=W56A carbon=W56A
   - playbook: no-change(reused Wave-55 Xe2/staging patterns)
