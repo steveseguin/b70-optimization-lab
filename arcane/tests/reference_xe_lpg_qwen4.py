@@ -32,7 +32,12 @@ int main(int argc, char ** argv) {
     auto v=llama_vocab_n_tokens(llama_model_get_vocab(model));
     for(int a=3;a<argc;++a) {
         auto p=llama_context_default_params();
-        p.n_ctx=512; p.n_batch=512; p.n_ubatch=128;
+#ifdef CHECK_CONTEXT
+        p.n_ctx=2048;
+#else
+        p.n_ctx=512;
+#endif
+        p.n_batch=512; p.n_ubatch=128;
         p.n_threads=8; p.n_threads_batch=8;
         p.type_k=p.type_v=GGML_TYPE_F16;
         p.offload_kqv=false;
@@ -42,16 +47,25 @@ int main(int argc, char ** argv) {
         std::vector<llama_token> tokens;
         std::string s;
         while(std::getline(csv,s,',')) tokens.push_back(std::stoi(s));
-        std::cout<<"INPUT "<<argv[a]<<std::endl<<"TOKENS";
+        std::cout<<"INPUT "<<argv[a]<<std::endl;
 #ifdef SERIAL_PROMPT
         // Use the same one-token graph for every position. Avoid depending on
         // CPU prompt batching or its fused implementations for the reference.
         for(size_t j=0;j+1<tokens.size();++j) {
             auto b=llama_batch_get_one(&tokens[j],1);
             if(llama_decode(ctx,b))return 5;
+#ifdef CHECK_CONTEXT
+            const auto n=j+1;
+            if(n%128==0 || n==511 || n==513 || n==1023 || n==1025 || n==1537 || n==1793 || n==2042) {
+                auto scores=llama_get_logits_ith(ctx,-1);
+                if(!scores || !std::all_of(scores, scores+v, [](float x){ return std::isfinite(x); }))return 7;
+                std::cout<<"CHECK "<<n<<" "<<(std::max_element(scores,scores+v)-scores)<<std::endl;
+            }
+#endif
         }
         tokens={tokens.back()};
 #endif
+        std::cout<<"TOKENS";
         for(int i=0;i<std::stoi(argv[2]);++i) {
             auto b=llama_batch_get_one(tokens.data(),(int)tokens.size());
             if(llama_decode(ctx,b))return 5;
@@ -110,6 +124,8 @@ def main():
                       help="Reproduce the experimental CPU batch discrepancy. Never used to set expected IDs.")
     mode.add_argument("--icx-diagnostic", action="store_true",
                       help="Check the same token IDs with IntelLLVM in a oneAPI developer shell")
+    mode.add_argument("--context", action="store_true",
+                      help="Check serial FP32 predictions through a 2044-token prompt at 2048 context")
     args = parser.parse_args()
     ref = json.loads((HERE / "xe_lpg_qwen4_reference.json").read_text())
     with args.archive.open("rb") as f:
@@ -135,6 +151,9 @@ def main():
             f"add_subdirectory({upstream.name} ref EXCLUDE_FROM_ALL)\n"
             "add_executable(oracle oracle.cpp)\ntarget_link_libraries(oracle PRIVATE llama)\n"
             + ("" if args.stock or args.batch_diagnostic else "target_compile_definitions(oracle PRIVATE SERIAL_PROMPT)\n"))
+        if args.context:
+            with (root / "CMakeLists.txt").open("a", encoding="utf-8") as out:
+                out.write("target_compile_definitions(oracle PRIVATE CHECK_CONTEXT)\n")
         extra = [] if args.stock else ["-DGGML_CPU_REPACK=OFF", "-DGGML_LLAMAFILE=OFF"]
         # The original fixture was generated with VS 2022 MSVC 19.44.
         # A oneAPI shell can put icx first in Ninja's compiler search.
@@ -146,6 +165,9 @@ def main():
         subprocess.run(["cmake", "--build", "cpu", "--target", "oracle", "--parallel", "4"], cwd=root, check=True)
         chats = [] if args.stock or args.batch_diagnostic else ref["chats"]
         rows = ref["cases"] + chats
+        if args.context:
+            rows = [json.loads((HERE / "xe_lpg_qwen4_context.json").read_text(encoding="utf-8"))]
+            ref["limit"] = len(rows[0]["output"])
         prompts = [",".join(map(str, row["input"])) for row in rows]
         result = subprocess.check_output(
             [root / "cpu/bin/oracle.exe", model, str(ref["limit"]), *prompts], text=True)
@@ -153,6 +175,12 @@ def main():
         ids = [list(map(int, s.split()[1:])) for s in result.splitlines() if s.startswith("TOKENS ")]
         if len(ids) != len(rows) or any(len(seq) != ref["limit"] for seq in ids):
             raise SystemExit("Incomplete CPU output")
+        if args.context:
+            observed = [[int(n), int(t)] for n, t in re.findall(r"^CHECK (\d+) (\d+)$", result, re.M)]
+            if observed != rows[0]["checkpoints"] or ids[0] != rows[0]["output"]:
+                raise SystemExit("Serial CPU context predictions differ from the reference")
+            print("PASS", len(observed), "context checkpoints and", len(ids[0]), "completion IDs")
+            return
         if args.batch_diagnostic:
             if ids != [row["output"] for row in ref["cases"]]:
                 raise SystemExit("Experimental batched CPU path differs from serial FP32 reference")
