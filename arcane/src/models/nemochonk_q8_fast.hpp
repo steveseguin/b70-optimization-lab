@@ -1,0 +1,635 @@
+#pragma once
+// nemochonk_q8_fast.hpp — NemoChonk Wave-NC5 Track A: planar Q8_0 projections and the drafter's shadow head.
+//
+// 1. Planar Q8_0. The same bytes as the file layout, N x (K / 32) x 34, in another order:
+//      codes   [N rows][K / 128][16 lanes][4 pairs]  a pair is two int8; pair j of lane l holds K = 128 c + 32 j + 2 l, + 1
+//      scales  [N rows][K / 32] FP16, behind the codes of all rows
+//    so a sub-group takes four blocks of a row in one 128-byte load, where the file layout needs four 34-byte strides.
+//    launch_planar_gemm() has the bits of GemvMRKernel<GGML_Q8_0> (xe2_gemv.hpp): lane l adds the products of its pair of
+//    every block in ascending order, acc = mac(acc, d, w0 * x0 + w1 * x1), then reduce_over_group, then + 0.0f (the null
+//    bias there, which turns -0.0 into +0.0). A row's bits depend neither on M nor on the rows computed next to it.
+//
+//    Only for N > 512: launch_gemm() sends smaller Q8_0 matrices to launch_gemv_kpar(), whose lanes hold K = l and l + 16 and
+//    which adds the blocks in 8 or 16 strides. That is another order of additions and so other bits. planar_shape_ok() says no.
+//
+// 2. Shadow head, for drafts only. A 1-bit or 2-bit copy of output.weight ranks all bands of 16 rows, the best bands are computed
+//    again from the real Q8_0 rows, and the argmax of those is the draft. The logits compared are therefore exact; only a band the
+//    shadow ranks too low can be missed. The target never reads the shadow, so a miss costs a draft and never changes a token.
+//      codes   [bands][K / 256][8 blocks of 32 K][dwords]
+//        q1 (Q1_SYM256)  levels {-1, 1} d.         16 dwords a block: dword r, bit 8 k + s, is K = 4 s + k of row r
+//        q2 (Q2_SYM128)  levels {-3, -1, 1, 3} d.  32 dwords a block: dword 16 p + r, bits 8 k + 2 s, is K = 4 (4 p + s) + k
+//      scales  [bands][K / 256][1 (q1) or 2 (q2) halves][16 rows] FP16 d
+//    A level is 2 c - 1 or 2 c - 3 for code c, so a block sum is 2 * dpas(c, x) - sum(x) or 2 * dpas(c, x) - 3 * sum(x).
+//
+// Pure like nemochonk_ops.hpp: no xe2_gemv.hpp, no gguf.hpp, no environment reads and no host USM. GRF 128, no sub-group shuffle
+// or broadcast. Kernels: 1 repack, 5 GEMV, 2 shadow build, 2 scan, 1 select, 2 rescore, 1 argmax = 14.
+// Build with -fp-model=precise -ffp-contract=off (scripts/build.sh does).
+
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+namespace b70::nemochonk::q8fast {
+
+inline constexpr int kSg = 16;
+inline constexpr size_t kBlockBytes = 34;   // Q8_0: FP16 scale, 32 int8
+
+struct KernelProps {
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>,
+                                                           sycl::ext::oneapi::experimental::sub_group_size<kSg>};
+    }
+};
+
+// f(0) .. f(N - 1) with compile-time indices, so that small arrays stay in registers.
+template <int N, class F> [[clang::always_inline]] inline void repeat(F&& f) {
+    [&]<int... I>(std::integer_sequence<int, I...>) __attribute__((always_inline)) {
+        (f(std::integral_constant<int, I>{}), ...);
+    }(std::make_integer_sequence<int, N>{});
+}
+
+[[clang::always_inline]] inline float half_bits(uint32_t h) {
+    return static_cast<float>(sycl::bit_cast<sycl::half>(static_cast<uint16_t>(h)));
+}
+[[clang::always_inline]] inline float code_lo(uint32_t pair) { return static_cast<float>(static_cast<int8_t>(pair & 0xFFu)); }
+[[clang::always_inline]] inline float code_hi(uint32_t pair) { return static_cast<float>(static_cast<int8_t>((pair >> 8) & 0xFFu)); }
+
+// Reads and writes of T in memory that holds objects of another type. Only bytes are copied, so no T is accessed there. The cast tells the
+// compiler the alignment of the address, which it needs for one wide load a sub-group: p must be aligned for T.
+template <class T> [[clang::always_inline]] inline T load_as(const void* p) {
+    T v;
+    std::memcpy(&v, reinterpret_cast<const T*>(p), sizeof(T));
+    return v;
+}
+template <class T> [[clang::always_inline]] inline void store_as(void* p, const T& v) {
+    std::memcpy(reinterpret_cast<T*>(p), &v, sizeof(T));
+}
+[[clang::always_inline]] inline uint16_t load_u16(const void* p) { return load_as<uint16_t>(p); }
+[[clang::always_inline]] inline sycl::uint2 load_u2(const void* p) { return load_as<sycl::uint2>(p); }
+[[clang::always_inline]] inline sycl::float2 load_f2(const void* p) { return load_as<sycl::float2>(p); }
+[[clang::always_inline]] inline void store_u16(void* p, uint16_t v) { store_as(p, v); }
+[[clang::always_inline]] inline void store_u2(void* p, const sycl::uint2& v) { store_as(p, v); }
+
+// mac() of gguf.hpp: acc + a * b, with the same build switches.
+[[clang::always_inline]] inline float mac(float acc, float a, float b) {
+#if defined(B70_NO_FMA) || defined(INK_NO_FMA)
+    const float p = a * b;
+    return acc + p;
+#else
+    return sycl::fma(a, b, acc);
+#endif
+}
+
+struct NoEmit { void operator()(const sycl::event&) const {} };
+
+// ---- Planar Q8_0 ---------------------------------------------------------------------------------------------------
+
+inline constexpr size_t q8_bytes(int N, int K) noexcept { return size_t(N) * size_t(K / 32) * kBlockBytes; }
+
+// Whether a planar N x K matrix gets the bits launch_gemm() gives the file layout in VerifyScope. See the header.
+inline constexpr bool planar_shape_ok(int N, int K) noexcept {
+#ifdef B70_XE_LPG
+    return (void)N, (void)K, false;   // launch_gemm() runs another lane order there
+#else
+    return N > 512 && K >= 128 && K % 128 == 0;
+#endif
+}
+
+struct RepackKernel : KernelProps {
+    const uint8_t* src;
+    uint8_t* dst;
+    int N, K;
+    RepackKernel(const uint8_t* s, uint8_t* d, int n, int k) : src(s), dst(d), N(n), K(k) {}
+    void operator()(sycl::nd_item<2> it) const {   // one sub-group: four blocks of a row
+        const size_t row = it.get_group(0), c = it.get_group(1), lane = it.get_sub_group().get_local_linear_id();
+        const size_t nb = size_t(K / 32), first = row * nb + c * 4;
+        uint32_t pair[4];
+        repeat<4>([&](auto j) {
+            pair[j] = load_u16(src + (first + size_t(j)) * kBlockBytes + 2 + lane * 2);
+        });
+        store_u2(dst + row * size_t(K) + c * 128 + lane * 8, sycl::uint2(pair[0] | (pair[1] << 16), pair[2] | (pair[3] << 16)));
+        if (lane < 4) store_u16(dst + size_t(N) * size_t(K) + (first + lane) * 2, load_u16(src + (first + lane) * kBlockBytes));
+    }
+};
+
+// src: N x K in the file layout. dst: q8_bytes(N, K), not overlapping src.
+inline sycl::event launch_planar_repack(sycl::queue& q, const uint8_t* src, uint8_t* dst, int N, int K) {
+    if (N < 1 || K < 128 || K % 128 != 0 || !src || !dst || src == dst)
+        throw std::invalid_argument("launch_planar_repack: needs K % 128 == 0 and two buffers (got N=" + std::to_string(N) +
+                                    " K=" + std::to_string(K) + ")");
+    return q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(K / 128) * kSg}, {1, size_t(kSg)}), RepackKernel(src, dst, N, K));
+}
+
+// sum[r][m] = row[r] . X[m], for a planar matrix. Weights are unpacked once for all rows of X.
+template <int R, int M>
+[[clang::always_inline]] inline void planar_dots(const sycl::sub_group& sg, const uint8_t* W, const float* X, int N, int K,
+                                                 const size_t (&row)[R], float (&sum)[R][M]) {
+    const size_t nb = size_t(K / 32), lane = sg.get_local_linear_id();
+    const uint8_t* codes[R];
+    const uint8_t* scales[R];
+    float acc[R][M];
+    repeat<R>([&](auto r) {
+        codes[r] = W + row[r] * size_t(K) + lane * 8;
+        scales[r] = W + size_t(N) * size_t(K) + row[r] * nb * 2;
+        repeat<M>([&](auto m) { acc[r][m] = 0.0f; });
+    });
+    const int chunks = K / 128;
+    for (int c = 0; c < chunks; ++c) {
+        sycl::uint2 q[R], s[R];   // every load of the chunk is on its way before the first is used
+        repeat<R>([&](auto r) { q[r] = load_u2(codes[r] + size_t(c) * 128); });
+        repeat<R>([&](auto r) { s[r] = load_u2(scales[r] + size_t(c) * 8); });
+        repeat<4>([&](auto j) {
+            constexpr int shift = (int(j) & 1) * 16;
+            float x0[M], x1[M];
+            repeat<M>([&](auto m) {
+                const sycl::float2 xv = load_f2(X + size_t(m) * size_t(K) + size_t(c) * 128 + size_t(int(j)) * 32 + lane * 2);
+                x0[m] = xv.x();
+                x1[m] = xv.y();
+            });
+            repeat<R>([&](auto r) {
+                const uint32_t pair = (int(j) < 2 ? q[r].x() : q[r].y()) >> shift;
+                const float d = half_bits((int(j) < 2 ? s[r].x() : s[r].y()) >> shift);
+                const float w0 = code_lo(pair);
+                const float w1 = code_hi(pair);
+                repeat<M>([&](auto m) {
+                    acc[r][m] = mac(acc[r][m], d, w0 * x0[m] + w1 * x1[m]);
+                });
+            });
+        });
+    }
+    repeat<R>([&](auto r) {
+        repeat<M>([&](auto m) { sum[r][m] = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>()); });
+    });
+}
+
+// The same sums from the file layout: the loop of GemvMRKernel<GGML_Q8_0>.
+template <int R>
+[[clang::always_inline]] inline void raw_dots(const sycl::sub_group& sg, const uint8_t* W, const float* X, int K,
+                                              const size_t (&row)[R], float (&sum)[R][1]) {
+    const int nb = K / 32;
+    const size_t lane = sg.get_local_linear_id();
+    float acc[R];
+    repeat<R>([&](auto r) { acc[r] = 0.0f; });
+    for (int b = 0; b < nb; ++b) {
+        const sycl::float2 xv = load_f2(X + size_t(b) * 32 + lane * 2);
+        repeat<R>([&](auto r) {
+            const uint8_t* blk = W + (row[r] * size_t(nb) + size_t(b)) * kBlockBytes;
+            const float d = half_bits(load_u16(blk));
+            const uint32_t pair = load_u16(blk + 2 + lane * 2);
+            acc[r] = mac(acc[r], d, code_lo(pair) * xv.x() + code_hi(pair) * xv.y());
+        });
+    }
+    repeat<R>([&](auto r) { sum[r][0] = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>()); });
+}
+
+template <int R, int M> struct PlanarGemvKernel : KernelProps {
+    static constexpr int kGroupSgs = 8, kGroupRows = kGroupSgs * R;
+    const uint8_t* W;
+    const float* X;
+    float* Y;
+    size_t ldY;
+    int N, K;
+    PlanarGemvKernel(const uint8_t* w, const float* x, float* y, size_t ld, int n, int k) : W(w), X(x), Y(y), ldY(ld), N(n), K(k) {}
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t row0 = it.get_group(0) * size_t(kGroupRows) + sg.get_group_linear_id() * size_t(R), rows = size_t(N);
+        if (row0 >= rows) return;
+        size_t row[R];
+        repeat<R>([&](auto r) { row[r] = row0 + size_t(r) < rows ? row0 + size_t(r) : row0; });
+        float sum[R][M];
+        planar_dots<R, M>(sg, W, X, N, K, row, sum);
+        if (sg.get_local_linear_id() != 0) return;
+        repeat<R>([&](auto r) {
+            if (row0 + size_t(r) < rows)
+                repeat<M>([&](auto m) { Y[size_t(m) * ldY + row0 + size_t(r)] = sum[r][m] + 0.0f; });
+        });
+    }
+};
+
+// Rows of X in one pass over the weights: 8, 4, or what is left. The chunks of launch_gemm() in VerifyScope are 8 wide too.
+inline constexpr int planar_chunk(int rows) noexcept { return rows >= 8 ? 8 : rows >= 4 ? 4 : rows; }
+
+// One pass, M in {1, 2, 3, 4, 8}. Four matrix rows a thread where there are more rows than two a thread can keep in flight.
+inline sycl::event launch_planar_pass(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int N, int K, int M, size_t ldY) {
+    const auto go = [&]<int R, int MB>() {
+        using Kernel = PlanarGemvKernel<R, MB>;
+        constexpr size_t wg = size_t(Kernel::kGroupSgs) * kSg;
+        const size_t groups = (size_t(N) + Kernel::kGroupRows - 1) / Kernel::kGroupRows;
+        return q.parallel_for(sycl::nd_range<1>(groups * wg, wg), Kernel(W, X, Y, ldY, N, K));
+    };
+    switch (M) {
+        case 1: return go.template operator()<2, 1>();
+        case 2: return go.template operator()<2, 2>();
+        case 3: return go.template operator()<2, 3>();
+        case 4: return go.template operator()<2, 4>();
+        case 8: return go.template operator()<1, 8>();
+        default: throw std::invalid_argument("launch_planar_pass: M must be 1..4 or 8 (got " + std::to_string(M) + ")");
+    }
+}
+
+// Y[m * ldY + n] = W[n] . X[m] for any M >= 1. W is planar, X is [M][K]. ldY = 0 stands for N; a larger one leaves the floats between
+// the rows alone. emit(event) is called for every launch.
+template <class Emit = NoEmit>
+inline void launch_planar_gemm(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int N, int K, int M, int ldY = 0,
+                               const Emit& emit = {}) {
+    if (N < 1 || K < 128 || K % 128 != 0 || M < 1 || (ldY != 0 && ldY < N))
+        throw std::invalid_argument("launch_planar_gemm: unsupported N=" + std::to_string(N) + " K=" + std::to_string(K) + " M=" +
+                                    std::to_string(M) + " ldY=" + std::to_string(ldY));
+    const size_t stride = size_t(ldY > 0 ? ldY : N);
+    for (int m = 0, rows; m < M; m += rows) {
+        rows = planar_chunk(M - m);
+        emit(launch_planar_pass(q, W, X + size_t(m) * size_t(K), Y + size_t(m) * stride, N, K, rows, stride));
+    }
+}
+
+// ---- Shadow head ---------------------------------------------------------------------------------------------------
+
+enum class Shadow : int { off = 0, q2 = 1, q1 = 2 };
+inline constexpr int kBandRows = 16, kMaxKeep = 64;
+
+inline constexpr int shadow_keep(Shadow m) noexcept { return m == Shadow::q1 ? 64 : 48; }   // bands computed exactly
+inline constexpr size_t shadow_tile_dwords(Shadow m) noexcept { return m == Shadow::q1 ? 128 : 256; }   // 16 rows x 256 K
+inline constexpr size_t shadow_tile_scales(Shadow m) noexcept { return m == Shadow::q1 ? 16 : 32; }
+inline constexpr bool shadow_shape_ok(Shadow m, int N, int K) noexcept {
+#ifdef B70_XE_LPG
+    return (void)m, (void)N, (void)K, false;   // no DPAS
+#else
+    return (m == Shadow::q1 || m == Shadow::q2) && K >= 256 && K % 256 == 0 && N % kBandRows == 0 &&
+           N / kBandRows >= shadow_keep(m) && N / kBandRows <= 65536;
+#endif
+}
+inline constexpr size_t shadow_scales_at(Shadow m, int N, int K) noexcept {
+    return (size_t(N / kBandRows) * size_t(K / 256) * shadow_tile_dwords(m) * 4 + 255) / 256 * 256;
+}
+inline constexpr size_t shadow_bytes(Shadow m, int N, int K) noexcept {
+    return shadow_scales_at(m, N, K) + size_t(N / kBandRows) * size_t(K / 256) * shadow_tile_scales(m) * 2;
+}
+static_assert(shadow_bytes(Shadow::q1, 262144, 3072) == size_t(102) << 20 && shadow_bytes(Shadow::q2, 262144, 3072) == size_t(204) << 20);
+
+// The float scratch of one draft: the best score of every band at 0, the exact logits of the bands kept at `logits`; `floats` in all.
+// The numbers of the bands kept are uint32_t and have a buffer of their own.
+struct ShadowScratch { size_t logits, floats; };
+inline constexpr ShadowScratch shadow_scratch(int N) noexcept {
+    const size_t logits = (size_t(N / kBandRows) + 15) / 16 * 16;
+    return {logits, logits + size_t(kMaxKeep) * kBandRows};
+}
+
+// What the scan makes of an activation that is not a number or huge: NaN counts as 0, and everything else is cut to +-kScanMax. That is
+// small enough for a finite score (at most 3 * 65504 * K * kScanMax), and 1 / kScanMax is a normal float.
+inline constexpr float kScanMax = 1e28f;
+
+// 256 K of one row per work-item. d is the least-squares scale of the levels: for q1 mean |w|, for q2 from Lloyd-Max of a Gaussian and two
+// rounds of assigning levels and solving for d.
+template <bool IS_Q2> struct ShadowBuildKernel : KernelProps {
+    static constexpr Shadow kMode = IS_Q2 ? Shadow::q2 : Shadow::q1;
+    const uint8_t* W;   // file layout
+    uint32_t* codes;
+    uint16_t* scales;
+    int K;
+    ShadowBuildKernel(const uint8_t* w, uint32_t* c, uint16_t* s, int k) : W(w), codes(c), scales(s), K(k) {}
+
+    // f(k, weight) for the 32 K of a block.
+    template <class F> [[clang::always_inline]] static void weights(const uint8_t* blk, F&& f) {
+        const float d = half_bits(load_u16(blk));
+        for (int k = 0; k < 32; ++k) f(k, d * static_cast<float>(static_cast<int8_t>(blk[2 + k])));
+    }
+    static uint16_t to_half(float d) {
+        return sycl::bit_cast<uint16_t>(static_cast<sycl::half>(d >= 0.0f ? sycl::fmin(d, 65504.0f) : 0.0f));   // NaN becomes 0
+    }
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t row = it.get_global_id(0), g = it.get_global_id(1), groups = size_t(K / 256);
+        const size_t tile = (row / kBandRows) * groups + g, r = row % kBandRows;
+        const uint8_t* blk = W + (row * groups + g) * 8 * kBlockBytes;
+        uint32_t* out = codes + tile * shadow_tile_dwords(kMode);
+        uint16_t* scale = scales + tile * shadow_tile_scales(kMode);
+        if constexpr (IS_Q2) {
+            for (int half = 0; half < 2; ++half) {
+                const uint8_t* first = blk + size_t(half) * 4 * kBlockBytes;
+                float sq = 0.0f;
+                for (int b = 0; b < 4; ++b) weights(first + size_t(b) * kBlockBytes, [&](int, float w) { sq += w * w; });
+                float d = sycl::sqrt(sq * (1.0f / 128.0f)) * 0.4528f;
+                for (int round = 0; round < 2; ++round) {
+                    const float cut = 2.0f * d;
+                    float num = 0.0f, den = 0.0f;
+                    for (int b = 0; b < 4; ++b)
+                        weights(first + size_t(b) * kBlockBytes, [&](int, float w) {
+                            const float a = sycl::fabs(w);
+                            num += a > cut ? 3.0f * a : a;
+                            den += a > cut ? 9.0f : 1.0f;
+                        });
+                    d = num / den;
+                }
+                const uint16_t bits = to_half(d);
+                const float cut = 2.0f * half_bits(bits);
+                scale[size_t(half) * 16 + r] = bits;
+                for (int b = 0; b < 4; ++b) {
+                    uint32_t word0 = 0, word1 = 0;
+                    weights(first + size_t(b) * kBlockBytes, [&](int k, float w) {
+                        const uint32_t c = w >= cut ? 3u : w >= 0.0f ? 2u : w >= -cut ? 1u : 0u;
+                        const uint32_t at = c << (8 * (k & 3) + 2 * ((k >> 2) & 3));
+                        if (k < 16) word0 |= at;
+                        else        word1 |= at;
+                    });
+                    uint32_t* block = out + size_t(half * 4 + b) * 32;
+                    block[r] = word0;
+                    block[16 + r] = word1;
+                }
+            }
+        } else {
+            float sum = 0.0f;
+            for (int b = 0; b < 8; ++b) {
+                uint32_t word = 0;
+                weights(blk + size_t(b) * kBlockBytes, [&](int k, float w) {
+                    sum += sycl::fabs(w);
+                    word |= (w >= 0.0f ? 1u : 0u) << (8 * (k & 3) + (k >> 2));
+                });
+                out[size_t(b) * 16 + r] = word;
+            }
+            scale[r] = to_half(sum * (1.0f / 256.0f));
+        }
+    }
+};
+
+// W: the head in the FILE layout, so build the shadow before launch_planar_repack() replaces it. shadow: shadow_bytes(), 64-byte aligned.
+inline sycl::event launch_shadow_build(sycl::queue& q, Shadow mode, const uint8_t* W, uint8_t* shadow, int N, int K) {
+    if (!shadow_shape_ok(mode, N, K) || !W || !shadow || (reinterpret_cast<uintptr_t>(shadow) & 63u))
+        throw std::invalid_argument("launch_shadow_build: unsupported N=" + std::to_string(N) + " K=" + std::to_string(K));
+    const auto go = [&]<bool IS_Q2>() {
+        return q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(K / 256)}, {size_t(kBandRows), 1}),
+                              ShadowBuildKernel<IS_Q2>(W, reinterpret_cast<uint32_t*>(shadow),
+                                                       reinterpret_cast<uint16_t*>(shadow + shadow_scales_at(mode, N, K)), K));
+    };
+    return mode == Shadow::q2 ? go.template operator()<true>() : go.template operator()<false>();
+}
+
+#ifndef B70_XE_LPG
+// best[band] = the largest shadow score of its 16 rows. One thread a band; its codes are one run of memory. Every thread rounds x to int8
+// for itself (one scale per 256 K): 12 KiB out of L1 cost less than another launch.
+template <bool IS_Q2> struct ShadowScanKernel {
+    static constexpr Shadow kMode = IS_Q2 ? Shadow::q2 : Shadow::q1;
+    static constexpr int kGroup = 8;
+    const uint32_t* codes;
+    const uint16_t* scales;
+    const float* x;
+    float* best;
+    int bands, groups;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        constexpr auto al64 = es::properties{es::alignment<64>};
+        constexpr auto al32 = es::properties{es::alignment<32>};
+        constexpr int kHalves = IS_Q2 ? 2 : 1, kBlocks = 8 / kHalves, kWords = IS_Q2 ? 32 : 16;   // per half; dwords per block of 32 K
+        const size_t band = it.get_global_id(0);
+        if (band >= size_t(bands)) return;
+        es::simd<float, 16> acc = 0.0f;
+        #pragma unroll 1
+        for (int g = 0; g < groups; ++g) {
+            const size_t tile = band * size_t(groups) + size_t(g);
+            es::simd<uint32_t, kBlocks * kWords> c[kHalves];
+            #pragma unroll
+            for (int h = 0; h < kHalves; ++h)
+                #pragma unroll
+                for (int i = 0; i < kBlocks * kWords; i += 64)
+                    c[h].template select<64, 1>(i) =
+                        es::block_load<uint32_t, 64>(codes + tile * shadow_tile_dwords(kMode) + h * kBlocks * kWords + i, al64);
+
+            es::simd<float, 256> v;
+            #pragma unroll
+            for (int i = 0; i < 256; i += 64) {
+                es::simd<float, 64> part = es::block_load<float, 64>(x + size_t(g) * 256 + i, al64);
+                const es::simd<uint32_t, 64> size = es::simd<uint32_t, 64>(part.template bit_cast_view<uint32_t>()) & 0x7FFFFFFFu;
+                part.merge(es::simd<float, 64>(0.0f), size > 0x7F800000u);   // NaN, before anything compares or converts it
+                part.merge(es::simd<float, 64>(kScanMax), part > kScanMax);
+                part.merge(es::simd<float, 64>(-kScanMax), part < -kScanMax);
+                v.template select<64, 1>(i) = part;
+            }
+            const float top = es::hmax<float>(es::simd<float, 256>(es::abs(v)));
+            const es::simd<float, 1> inverse = es::inv(es::simd<float, 1>(top));
+            const float up = top > 1e-30f ? 127.0f * float(inverse[0]) : 0.0f, down = top * (1.0f / 127.0f);
+            es::simd<int16_t, 256> q = es::rnde<float>(es::simd<float, 256>(v * up));
+            es::simd<int8_t, 256> x8 = q;
+
+            #pragma unroll
+            for (int h = 0; h < kHalves; ++h) {
+                es::simd<int32_t, 16> s = 0;
+                #pragma unroll
+                for (int b = 0; b < kBlocks; ++b) {
+                    es::simd<uint32_t, 128> u;   // the codes of 16 rows x 32 K as bytes: dword 16 s + row holds K = 4 s .. 4 s + 3
+                    #pragma unroll
+                    for (int k4 = 0; k4 < 8; ++k4) {
+                        if constexpr (IS_Q2)
+                            u.template select<16, 1>(k4 * 16) =
+                                (c[h].template select<16, 1>(b * 32 + k4 / 4 * 16) >> uint32_t(k4 % 4 * 2)) & 0x03030303u;
+                        else
+                            u.template select<16, 1>(k4 * 16) = (c[h].template select<16, 1>(b * 16) >> uint32_t(k4)) & 0x01010101u;
+                    }
+                    s = es::xmx::dpas<8, 1, int32_t, int32_t, int8_t, int8_t>(
+                        s, es::simd<int8_t, 512>(u.template bit_cast_view<int8_t>()),
+                        es::simd<int8_t, 32>(x8.template select<32, 1>((h * kBlocks + b) * 32)));
+                }
+                es::simd<int16_t, kBlocks * 32> part = q.template select<kBlocks * 32, 1>(h * kBlocks * 32);
+                const int32_t offset = es::reduce<int32_t>(part, std::plus<>()) * (IS_Q2 ? 3 : 1);
+                es::simd<uint16_t, 16> bits = es::block_load<uint16_t, 16>(scales + tile * shadow_tile_scales(kMode) + h * 16, al32);
+                const es::simd<float, 16> d = es::simd<sycl::half, 16>(bits.template bit_cast_view<sycl::half>());
+                const es::simd<float, 16> level = es::simd<int32_t, 16>(s * 2 - offset);
+                acc += level * d * down;
+            }
+        }
+        es::block_store<float, 1>(best + band, es::simd<float, 1>(es::hmax<float>(acc)), es::properties{es::alignment<4>});
+    }
+};
+#endif
+
+// Unsigned order of floats; NaN comes last, and -0 equals +0.
+inline uint32_t score_order(float v) {
+    uint32_t u = sycl::bit_cast<uint32_t>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+    if (u == 0x80000000u) u = 0u;
+    return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+// 48 bits, all different: by score, and the lower band first where scores are equal.
+inline uint64_t band_key(float score, uint32_t band) { return (uint64_t(score_order(score)) << 16) | (0xFFFFu - band); }
+
+// kept[0, keep) = the `keep` bands with the largest keys, in any order. A radix search for the smallest key kept, 8 bits a round from the top;
+// it ends when a bin border is the border. One work-group.
+struct ShadowSelectKernel : KernelProps {
+    static constexpr int kGroup = 256, kSlm = 256 + 16 + 4;   // histogram, sums of 16 bins, {bin, wanted, inside, kept so far}
+    const float* best;
+    uint32_t* kept;
+    int bands, keep;
+    sycl::local_accessor<uint32_t, 1> slm;
+    ShadowSelectKernel(const float* b, uint32_t* k, int n, int want, const sycl::local_accessor<uint32_t, 1>& l)
+        : best(b), kept(k), bands(n), keep(want), slm(l) {}
+    [[clang::always_inline]] uint32_t count(int at) const {
+        return sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                sycl::access::address_space::local_space>(slm[at]).fetch_add(1u);
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int kSums = 256, kState = 272;
+        const auto group = it.get_group();
+        const int tid = static_cast<int>(it.get_local_id(0));
+        uint64_t prefix = 0;
+        uint32_t want = static_cast<uint32_t>(keep);
+        int shift = 48;
+        for (bool found = false; !found && shift > 0;) {   // at least `want` >= 1 keys begin with `prefix`
+            shift -= 8;
+            slm[tid] = 0;
+            sycl::group_barrier(group);
+            for (int b = tid; b < bands; b += kGroup) {
+                const uint64_t key = band_key(best[b], static_cast<uint32_t>(b));
+                if ((key >> (shift + 8)) == prefix) count(static_cast<int>((key >> shift) & 0xFFu));
+            }
+            sycl::group_barrier(group);
+            if (tid < 16) {
+                uint32_t sum = 0;
+                for (int i = 0; i < 16; ++i) sum += slm[tid * 16 + i];
+                slm[kSums + tid] = sum;
+            }
+            sycl::group_barrier(group);
+            if (tid == 0) {
+                uint32_t left = want;
+                int part = 15;
+                for (; part > 0 && slm[kSums + part] < left; --part) left -= slm[kSums + part];
+                int bin = part * 16 + 15;
+                for (; bin > part * 16 && slm[bin] < left; --bin) left -= slm[bin];
+                slm[kState] = static_cast<uint32_t>(bin);
+                slm[kState + 1] = left;
+                slm[kState + 2] = slm[bin];
+                slm[kState + 3] = 0;
+            }
+            sycl::group_barrier(group);
+            prefix = (prefix << 8) | slm[kState];
+            want = slm[kState + 1];
+            found = slm[kState + 2] == want;
+        }
+        for (int b = tid; b < bands; b += kGroup)
+            if ((band_key(best[b], static_cast<uint32_t>(b)) >> shift) >= prefix)
+                if (const uint32_t at = count(kState + 3); at < static_cast<uint32_t>(keep)) kept[at] = static_cast<uint32_t>(b);
+    }
+};
+
+// logits[i][r] = row 16 kept[i] + r of the head . x, with the bits of the full launch.
+template <bool PLANAR> struct ShadowRescoreKernel : KernelProps {
+    static constexpr int kGroup = 8 * kSg;   // one band, two rows a sub-group
+    const uint8_t* W;
+    const float* x;
+    const uint32_t* kept;
+    float* logits;
+    int N, K;
+    ShadowRescoreKernel(const uint8_t* w, const float* x_, const uint32_t* k, float* l, int n, int k_)
+        : W(w), x(x_), kept(k), logits(l), N(n), K(k_) {}
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t slot = it.get_group(0), first = sg.get_group_linear_id() * 2, row0 = size_t(kept[slot]) * kBandRows + first;
+        const size_t row[2] = {row0, row0 + 1};
+        float sum[2][1];
+        if constexpr (PLANAR) planar_dots<2, 1>(sg, W, x, N, K, row, sum);
+        else                  raw_dots<2>(sg, W, x, K, row, sum);
+        if (sg.get_local_linear_id() != 0) return;
+        repeat<2>([&](auto r) { logits[slot * kBandRows + first + size_t(r)] = sum[r][0] + 0.0f; });
+    }
+};
+
+// The token of the largest logit, the smallest token among equals: what launch_argmax() gives over the same rows. Like there, only a
+// logit above -1e38f counts, and without one (all NaN, say) the token is 0.
+struct BandArgmaxKernel : KernelProps {
+    static constexpr int kGroup = 64;
+    const uint32_t* kept;
+    const float* logits;
+    int32_t* out;
+    int keep;
+    sycl::local_accessor<float, 1> value;
+    sycl::local_accessor<int32_t, 1> token;
+    BandArgmaxKernel(const uint32_t* k, const float* l, int32_t* o, int n, const sycl::local_accessor<float, 1>& v,
+                     const sycl::local_accessor<int32_t, 1>& t)
+        : kept(k), logits(l), out(o), keep(n), value(v), token(t) {}
+    void operator()(sycl::nd_item<1> it) const {
+        const auto group = it.get_group();
+        const int tid = static_cast<int>(it.get_local_id(0));
+        float v = -1e38f;
+        int32_t t = 0;   // no token is smaller, so a logit equal to -1e38f does not replace it
+        const auto better = [&](float ov, int32_t ot) { return ov > v || (ov == v && ot < t); };
+        for (int i = tid; i < keep * kBandRows; i += kGroup) {
+            const float ov = logits[i];
+            const int32_t ot = static_cast<int32_t>(kept[i / kBandRows]) * kBandRows + i % kBandRows;
+            if (better(ov, ot)) v = ov, t = ot;
+        }
+        value[tid] = v;
+        token[tid] = t;
+        sycl::group_barrier(group);
+        for (int stride = kGroup / 2; stride > 0; stride /= 2) {
+            if (tid < stride && better(value[tid + stride], token[tid + stride])) {
+                v = value[tid + stride];
+                t = token[tid + stride];
+                value[tid] = v;
+                token[tid] = t;
+            }
+            sycl::group_barrier(group);
+        }
+        if (tid == 0) *out = t;
+    }
+};
+inline sycl::event launch_band_argmax(sycl::queue& q, const uint32_t* kept, const float* logits, int keep, int32_t* out) {
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> value(BandArgmaxKernel::kGroup, h);
+        sycl::local_accessor<int32_t, 1> token(BandArgmaxKernel::kGroup, h);
+        h.parallel_for(sycl::nd_range<1>(BandArgmaxKernel::kGroup, BandArgmaxKernel::kGroup),
+                       BandArgmaxKernel(kept, logits, out, keep, value, token));
+    });
+}
+
+struct ShadowHead {
+    Shadow mode = Shadow::off;
+    const uint8_t* shadow = nullptr;   // launch_shadow_build() of W, 64-byte aligned
+    const uint8_t* W = nullptr;        // the N x K head, planar or in the file layout
+    bool planar = false;
+    int N = 0, K = 0;
+};
+
+// *out = the draft token for the one activation row x [K], 64-byte aligned. On the card: scratch [shadow_scratch(N).floats], 64-byte aligned,
+// and kept [kMaxKeep]. Afterwards scratch holds the band scores and, from shadow_scratch(N).logits on, the exact logits of the
+// shadow_keep(mode) bands listed in kept: 16 for kept[0], then 16 for kept[1], ... Four launches, nothing waits for the host. In-order queue.
+template <class Emit = NoEmit>
+inline void launch_shadow_argmax(sycl::queue& q, const ShadowHead& a, const float* x, float* scratch, uint32_t* kept, int32_t* out,
+                                 [[maybe_unused]] const Emit& emit = {}) {
+    if (!q.is_in_order() || !shadow_shape_ok(a.mode, a.N, a.K) || !a.shadow || !a.W || !x || !scratch || !kept || !out ||
+        ((reinterpret_cast<uintptr_t>(a.shadow) | reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(scratch)) & 63u))
+        throw std::invalid_argument("launch_shadow_argmax: unsupported head or buffers");
+#ifndef B70_XE_LPG
+    const int bands = a.N / kBandRows, keep = shadow_keep(a.mode);
+    float* logits = scratch + shadow_scratch(a.N).logits;
+    const auto scan = [&]<bool IS_Q2>() {
+        using Kernel = ShadowScanKernel<IS_Q2>;
+        const size_t threads = (size_t(bands) + Kernel::kGroup - 1) / Kernel::kGroup * Kernel::kGroup;
+        return q.parallel_for(sycl::nd_range<1>(threads, Kernel::kGroup),
+                              Kernel{reinterpret_cast<const uint32_t*>(a.shadow),
+                                     reinterpret_cast<const uint16_t*>(a.shadow + shadow_scales_at(a.mode, a.N, a.K)), x, scratch, bands,
+                                     a.K / 256});
+    };
+    emit(a.mode == Shadow::q2 ? scan.template operator()<true>() : scan.template operator()<false>());
+    emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> slm(ShadowSelectKernel::kSlm, h);
+        h.parallel_for(sycl::nd_range<1>(ShadowSelectKernel::kGroup, ShadowSelectKernel::kGroup),
+                       ShadowSelectKernel(scratch, kept, bands, keep, slm));
+    }));
+    const auto rescore = [&]<bool PLANAR>() {
+        using Kernel = ShadowRescoreKernel<PLANAR>;
+        return q.parallel_for(sycl::nd_range<1>(size_t(keep) * Kernel::kGroup, Kernel::kGroup), Kernel(a.W, x, kept, logits, a.N, a.K));
+    };
+    emit(a.planar ? rescore.template operator()<true>() : rescore.template operator()<false>());
+    emit(launch_band_argmax(q, kept, logits, keep, out));
+#endif
+}
+
+}  // namespace b70::nemochonk::q8fast

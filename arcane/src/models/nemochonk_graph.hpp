@@ -1,5 +1,5 @@
 #pragma once
-// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, Wave-NC2, Wave-NC4).
+// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, Wave-NC2, Wave-NC4, Wave-NC5).
 //
 // 40 blocks on three hyper-connection streams. The mixer is a GDP layer (r = 3, 24 heads of 128 x 64 recurrent state) or,
 // every 4th-5th block, NoPE multi-query attention whose keys DSA narrows to the best 2048 once the sequence is longer. The
@@ -26,6 +26,11 @@
 //   B70_NEMOCHONK_STAGE_MB          192 (8..4096)    device staging, both halves
 //   B70_NEMOCHONK_MTP               1 | 0            0 ignores the drafter file: one token per step, as without it
 //   B70_NEMOCHONK_MTP_HNORM_POST    1 | 0            hidden state the drafter reads: after (default) or before output_norm
+//   B70_NEMOCHONK_Q8_FAST           1 | 0            Q8_0 projections of more than 512 rows in planar order (nemochonk_q8_fast.hpp);
+//                                                    not output.weight, which gains nothing from it
+//   B70_NEMOCHONK_MTP_SHADOW_HEAD   2 | 1 | 0        drafts from a 1-bit (2, 102 MiB) or 2-bit (1, 204 MiB) copy of the head that picks
+//                                                    the rows to compute exactly, or from the whole head
+//   B70_NEMOCHONK_GDP_FUSE          1 | 0            GDP mixer in two launches, or in five
 //
 // Drafter (block 40 of the MTP file, one stream). Its slot i holds the pair (token i + 1, hidden state of token i), so with
 // n tokens in the target it has n - 1 slots and the last hidden state waits for the next token. A step drafts k tokens,
@@ -40,6 +45,7 @@
 #include "device.hpp"
 #include "xe2_gemv.hpp"
 #include "nemochonk_ops.hpp"
+#include "nemochonk_q8_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -62,9 +68,11 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -98,7 +106,8 @@ public:
         load(gguf, /*upload=*/true);
         alloc_state();
         alloc_scratch();
-        if (mtp) upload_mtp();
+        if (mtp) upload_mtp();   // first: the shadow head is built from the file layout of output.weight
+        pack_q8_weights();       // leaves output.weight alone, but the order above does not rely on that
         alloc_expert_cache();   // takes what is left, so everything else comes first
         if (!opt.direct_dma) pool.emplace(kCopyWorkers);
         reset();
@@ -107,11 +116,12 @@ public:
         std::fprintf(stderr,
                      "[nemochonk] card %d: %.2f GiB on the card, %.2f GiB of MXFP4 experts in host RAM, staging 2 x %d "
                      "experts (%.0f MiB), kv=f16 xetile16=%d prefetch=%d direct_dma=%d cache_slots=%d mtp=%d "
-                     "hnorm_post=%d\n",
+                     "hnorm_post=%d q8_fast=%d shadow=%d gdp_fuse=%d\n",
                      card, double(dev->total_vram_bytes) / double(1u << 30), double(host_expert_bytes) / double(1u << 30),
                      half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20), int(opt.xetile16),
                      int(opt.prefetch), int(opt.direct_dma), cache.slots(), mtp_draft_count(),
-                     int(mtp && opt.mtp_hnorm_post));
+                     int(mtp && opt.mtp_hnorm_post), int(!q8_planar.empty()), int(mtp ? mtp->shadow_mode : nemochonk::q8fast::Shadow::off),
+                     int(opt.gdp_fuse));
         std::fprintf(stderr,
                      "[nemochonk] expert cache: %.0f MiB, %.1f%% of the experts, advise=%d prewarm=%s\n",
                      double(cache.slots()) * double(nemochonk::kExpertBytes) / double(1u << 20),
@@ -266,7 +276,7 @@ public:
             prof_emit(nemochonk::launch_hc_read_norm(q, d_streams, hc_head_read, output_norm, d_cur, M, nemochonk::kEmbd,
                                                      nemochonk::kRmsEps));
             gemm(output, d_cur, d_logits, M);
-            for (int m = 0; m < M; ++m) launch_argmax(q, d_logits + size_t(m) * size_t(cfg.vocab_size), cfg.vocab_size, d_argmax + m);
+            launch_argmax_batched(q, d_logits, M, cfg.vocab_size, d_argmax);   // a work-group per row, each as launch_argmax()
             q.memcpy(pred.data(), d_argmax, sizeof(int32_t) * size_t(M)).wait_and_throw();
         }
         int a = 0;   // accepted drafts: the target keeps rows 0 .. a
@@ -301,6 +311,19 @@ public:
     }
 
 private:
+    // Card memory outside total_vram_bytes, for the length of a scope. ptr is null when the driver has none.
+    struct TempDevice {
+        DeviceContext& dev;
+        uint8_t* ptr;
+        TempDevice(DeviceContext& d, size_t bytes) : dev(d), ptr(sycl::malloc_device<uint8_t>(bytes, d.dev, d.ctx)) {}
+        ~TempDevice() { try { release(); } catch (...) {} }
+        void release() {   // the queue must be idle
+            if (uint8_t* p = std::exchange(ptr, nullptr)) sycl::free(p, dev.ctx);   // disarmed first: free may throw
+        }
+        TempDevice(const TempDevice&) = delete;
+        TempDevice& operator=(const TempDevice&) = delete;
+    };
+
     enum class Prewarm { Off, Mmap, Ram };
     struct Options {
         std::optional<size_t> vram_experts_mib;   // unset: auto
@@ -309,6 +332,8 @@ private:
         Prewarm prewarm = Prewarm::Off;
         size_t stage_mb = 192;
         bool mtp = true, mtp_hnorm_post = true;
+        bool q8_fast = true, gdp_fuse = true;
+        nemochonk::q8fast::Shadow shadow_head = nemochonk::q8fast::Shadow::q1;
 
         static Options from_env() {
             Options o;
@@ -342,6 +367,10 @@ private:
             o.advise = flag("B70_NEMOCHONK_ADVISE", o.advise);
             o.mtp = flag("B70_NEMOCHONK_MTP", o.mtp);
             o.mtp_hnorm_post = flag("B70_NEMOCHONK_MTP_HNORM_POST", o.mtp_hnorm_post);
+            o.q8_fast = flag("B70_NEMOCHONK_Q8_FAST", o.q8_fast);
+            o.gdp_fuse = flag("B70_NEMOCHONK_GDP_FUSE", o.gdp_fuse);
+            if (const std::string v = text("B70_NEMOCHONK_MTP_SHADOW_HEAD"); !v.empty())
+                o.shadow_head = static_cast<nemochonk::q8fast::Shadow>(number("B70_NEMOCHONK_MTP_SHADOW_HEAD", v, 0, 2, "0, 1 or 2"));
             if (const std::string v = text("B70_NEMOCHONK_STAGE_MB"); !v.empty())
                 o.stage_mb = number("B70_NEMOCHONK_STAGE_MB", v, 8, 4096, "8 to 4096");
             if (o.direct_dma && o.prewarm != Prewarm::Ram)
@@ -428,6 +457,9 @@ private:
     size_t host_expert_bytes = 0;
     std::vector<Layer> layers;
     DevWeight tok_embd, output;
+    // The weights pack_q8_weights() has put in planar order. Their DevWeight still says Q8_0, so only gemm() and the shadow
+    // head may read them.
+    std::unordered_set<const uint8_t*> q8_planar;
     float *hc_head_read = nullptr, *output_norm = nullptr;
     int max_ctx = 0, cur_pos = 0;
     bool lossless = true, broken = false;
@@ -462,6 +494,9 @@ private:
         float* x = nullptr;         // [E] the residual stream of a draft
         float* h = nullptr;         // [1 + kMaxChunk][E] hnorm(hidden state): of the last token kept, then of this chunk
         float* chained = nullptr;   // [E] the same of the previous draft
+        nemochonk::q8fast::Shadow shadow_mode = nemochonk::q8fast::Shadow::off;   // off: drafts use the whole head
+        uint8_t* shadow = nullptr;
+        uint32_t* shadow_kept = nullptr;   // [q8fast::kMaxKeep] the bands a draft computes exactly
         long long steps = 0, drafted = 0, accepted = 0, emitted = 0;   // of this request
     };
     std::unique_ptr<MtpState> mtp;
@@ -874,7 +909,8 @@ private:
         mtp->file = std::move(file);
     }
 
-    // After alloc_scratch() (it borrows d_stage) and before alloc_expert_cache().
+    // After alloc_scratch() (it borrows d_stage) and before alloc_expert_cache(). Also before pack_q8_weights(): the shadow head
+    // is built from the file layout.
     void upload_mtp() {
         using namespace nemochonk;
         MtpState& t = *mtp;
@@ -892,6 +928,16 @@ private:
             throw std::runtime_error("NemoChonk: the drafter needs " + std::to_string(need >> 20) + " MiB of the card, " +
                                      std::to_string((limit > used ? limit - used : 0) >> 20) +
                                      " MiB are left; lower --ctx or drop --draft");
+        if (opt.shadow_head != q8fast::Shadow::off) {   // only an optimization: without it drafts use the whole head
+            const bool usable = output.ptr && output.type == GGML_Q8_0 && q8fast::shadow_shape_ok(opt.shadow_head, output.N, output.K) &&
+                                output.nbytes == q8fast::q8_bytes(output.N, output.K);
+            if (usable && vram_alloc_fits(limit, used, need + q8fast::shadow_bytes(opt.shadow_head, output.N, output.K) +
+                                                           q8fast::kMaxKeep * sizeof(uint32_t)))
+                t.shadow_mode = opt.shadow_head;
+            else
+                std::fprintf(stderr, "[nemochonk] shadow head off: %s\n",
+                             usable ? "no room on the card" : "output.weight is not a Q8_0 matrix it supports");
+        }
         load_mtp(*t.file, /*upload=*/true);
         t.blk.kv_k = dev->alloc_dev<uint16_t>(size_t(max_ctx) * kHeadDim);
         t.blk.kv_v = dev->alloc_dev<uint16_t>(size_t(max_ctx) * kHeadDim);
@@ -912,6 +958,9 @@ private:
         }
         dev->q.memcpy(t.jobs, jobs.data(), sizeof jobs);
         dev->q.memcpy(t.groups, groups.data(), sizeof groups);
+        if (t.shadow_mode != q8fast::Shadow::off) alloc_shadow();
+        if (t.shadow_mode != q8fast::Shadow::off)
+            q8fast::launch_shadow_build(dev->q, t.shadow_mode, output.ptr, t.shadow, output.N, output.K);
         dev->q.wait_and_throw();
         guard.armed = false;
         const std::string path = t.file->file.path;
@@ -922,6 +971,85 @@ private:
                      t.k, t.k, int(opt.mtp_hnorm_post), path.c_str(), double(dev->total_vram_bytes - used) / double(1u << 20),
                      double(dense) / double(1u << 20), kExperts, double(kExperts) * double(kExpertBytes) / double(1u << 20),
                      double(kv_bytes) / double(1u << 20), double(snap_bytes) / double(1u << 20));
+    }
+
+    // The two buffers of the shadow head. When the driver has no memory for them, neither stays and drafts use the whole head. Every
+    // other error propagates; the build and all launches are outside, so an execution error never ends up here.
+    void alloc_shadow() {
+        using namespace nemochonk;
+        MtpState& t = *mtp;
+        const size_t mark = dev->allocs.size(), used = dev->total_vram_bytes;
+        const auto give_up = [&](const char* why) {
+            t.shadow_mode = q8fast::Shadow::off;
+            t.shadow = nullptr;
+            t.shadow_kept = nullptr;
+            dev->total_vram_bytes = used;
+            while (dev->allocs.size() > mark) {   // no launch has seen them
+                void* p = dev->allocs.back();
+                dev->allocs.pop_back();
+                sycl::free(p, dev->ctx);
+            }
+            std::fprintf(stderr, "[nemochonk] shadow head off: %s\n", why);
+        };
+        try {
+            dev->allocs.reserve(mark + 2);   // so that alloc_dev() cannot fail between the allocation and its registration
+            t.shadow = dev->alloc_dev<uint8_t>(q8fast::shadow_bytes(t.shadow_mode, output.N, output.K));
+            t.shadow_kept = dev->alloc_dev<uint32_t>(q8fast::kMaxKeep);
+        } catch (const std::bad_alloc& e) {
+            give_up(e.what());
+        } catch (const std::runtime_error& e) {
+            const std::string_view why = e.what();
+            if (why.find("OOM") == why.npos && why.find("malloc_device") == why.npos) throw;
+            give_up(e.what());
+        }
+    }
+
+    // Q8_0 projections into planar order, each in its own allocation, through one temporary copy that is gone before
+    // alloc_expert_cache() sizes the cache. Not output.weight: it is as fast in the file layout (faster for 4 rows) and would make
+    // the copy 816 MiB instead of 38. Not token_embd (the embedding lookup reads single rows of the file layout), and not the matrices
+    // of up to 512 rows, which launch_gemm() adds up in another order (planar_shape_ok()).
+    void pack_q8_weights() {
+        using namespace nemochonk;
+        if (!opt.q8_fast) return;
+        std::vector<const DevWeight*> todo;
+        size_t largest = 0, bytes = 0;
+        const auto add = [&](const DevWeight& w) {
+            if (!w.ptr || w.type != GGML_Q8_0 || !q8fast::planar_shape_ok(w.N, w.K) || w.nbytes != q8fast::q8_bytes(w.N, w.K)) return;
+            todo.push_back(&w);
+            largest = std::max(largest, w.nbytes);
+        };
+        const auto add_layer = [&](const Layer& L) {
+            for (const DevWeight* w : {&L.q, &L.k, &L.v, &L.out, &L.gate, &L.alpha, &L.beta, &L.ix_k, &L.ix_q, &L.ix_proj, &L.up, &L.down,
+                                       &L.router, &L.latent_down, &L.latent_up})
+                add(*w);
+        };
+        for (const Layer& L : layers) add_layer(L);
+        if (mtp) {
+            add(mtp->eh_proj);
+            add_layer(mtp->blk);
+        }
+        if (todo.empty()) return;
+        if (!vram_alloc_fits(dev->vram_limit(), dev->total_vram_bytes, largest)) {
+            std::fprintf(stderr, "[nemochonk] q8_fast off: no room for a temporary copy of %zu MiB\n", largest >> 20);
+            return;
+        }
+        TempDevice tmp(*dev, largest);
+        if (!tmp.ptr) {
+            std::fprintf(stderr, "[nemochonk] q8_fast off: the driver has no %zu MiB for a temporary copy\n", largest >> 20);
+            return;
+        }
+        DrainOnError guard(*this);   // after tmp, so an error drains the queue before tmp is freed
+        for (const DevWeight* w : todo) {
+            if (!q8_planar.insert(w->ptr).second) continue;
+            bytes += w->nbytes;
+            dev->q.memcpy(tmp.ptr, w->ptr, w->nbytes);
+            q8fast::launch_planar_repack(dev->q, tmp.ptr, w->ptr, w->N, w->K);
+        }
+        dev->q.wait_and_throw();
+        guard.armed = false;
+        tmp.release();
+        std::fprintf(stderr, "[nemochonk] q8_fast: %zu matrices, %.1f MiB in planar order\n", q8_planar.size(),
+                     double(bytes) / double(1u << 20));
     }
 
     // The same bytes in a mapping this graph owns.
@@ -1160,7 +1288,13 @@ private:
     };
     // Launches go to the ScopedProfSink around the call.
     void gemm(const DevWeight& w, const float* x, float* y, int M) {
-        launch_gemm(dev->q, w.type, w.ptr, x, y, w.N, w.K, M);
+        if (is_planar(w)) gemm_planar(w, x, y, M, w.N);
+        else              launch_gemm(dev->q, w.type, w.ptr, x, y, w.N, w.K, M);
+    }
+    bool is_planar(const DevWeight& w) const { return q8_planar.contains(w.ptr); }
+    // The bits of launch_gemm() in VerifyScope, whatever the mode. Row m of y starts at m * pitch.
+    void gemm_planar(const DevWeight& w, const float* x, float* y, int M, int pitch) {
+        nemochonk::q8fast::launch_planar_gemm(dev->q, w.ptr, x, y, w.N, w.K, M, pitch, [](const sycl::event& e) { prof_emit(e); });
     }
     void read(const float* w, const float* norm, float* out, int M) {
         ScopedProfSink sink(prof, "hc");
@@ -1211,6 +1345,10 @@ private:
 
     // Rows of a [M][n] projection into columns [col, col + n) of the [M][16896] conv input.
     void project_into(const DevWeight& w, int col, int M) {
+        if (is_planar(w)) {
+            gemm_planar(w, d_cur, d_raw + col, M, nemochonk::kGdpChannels);
+            return;
+        }
         gemm(w, d_cur, d_part, M);
         ScopedProfSink sink(prof, "gdp_prep_rec");
         prof_emit(nemochonk::launch_place_columns(dev->q, d_part, d_raw + col, M, w.N, nemochonk::kGdpChannels));
@@ -1231,12 +1369,18 @@ private:
         gemm(L.gate, d_cur, d_gate, M);
         {
             ScopedProfSink sink(prof, "gdp_prep_rec");
-            prof_emit(launch_gdp_conv(q, d_raw, L.conv_state, L.conv, d_mixed, M));
-            prof_emit(launch_gdp_conv_state(q, d_raw, L.conv_state, M, snap_conv, conv_elems));
-            prof_emit(launch_gdp_l2_norm(q, d_mixed, M));
-            prof_emit(launch_gdp_recurrence(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_inner, M, snap_state,
-                                            state_elems));
-            prof_emit(launch_gdp_gate_norm(q, d_inner, d_gate, L.ssm_norm, M));
+            if (opt.gdp_fuse) {
+                prof_emit(launch_gdp_conv_state_l2(q, d_raw, L.conv_state, L.conv, d_mixed, M, snap_conv, conv_elems));
+                prof_emit(launch_gdp_rec_gate_norm(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_gate, L.ssm_norm, d_inner, M,
+                                                   snap_state, state_elems));
+            } else {
+                prof_emit(launch_gdp_conv(q, d_raw, L.conv_state, L.conv, d_mixed, M));
+                prof_emit(launch_gdp_conv_state(q, d_raw, L.conv_state, M, snap_conv, conv_elems));
+                prof_emit(launch_gdp_l2_norm(q, d_mixed, M));
+                prof_emit(launch_gdp_recurrence(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_inner, M, snap_state,
+                                                state_elems));
+                prof_emit(launch_gdp_gate_norm(q, d_inner, d_gate, L.ssm_norm, M));
+            }
         }
         gemm(L.out, d_inner, d_out, M);
     }
@@ -1436,8 +1580,13 @@ private:
         finish_moe(L, 1);
         prof_emit(launch_add(q, t.x, d_out, t.x, kEmbd));
         norm(t.x, t.head_norm, d_cur, 1);
-        gemm(output, d_cur, d_logits, 1);
-        launch_argmax(q, d_logits, cfg.vocab_size, d_tokens + i + 1);
+        if (t.shadow_mode != q8fast::Shadow::off) {   // d_logits is only its scratch
+            const q8fast::ShadowHead head{t.shadow_mode, t.shadow, output.ptr, is_planar(output), output.N, output.K};
+            q8fast::launch_shadow_argmax(q, head, d_cur, d_logits, t.shadow_kept, d_tokens + i + 1, [](const sycl::event& e) { prof_emit(e); });
+        } else {
+            gemm(output, d_cur, d_logits, 1);
+            launch_argmax(q, d_logits, cfg.vocab_size, d_tokens + i + 1);
+        }
         if (!last) norm(opt.mtp_hnorm_post ? d_cur : t.x, t.hnorm, t.chained, 1);   // the counterpart of mtp_capture()
     }
 

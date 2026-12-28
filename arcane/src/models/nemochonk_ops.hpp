@@ -885,6 +885,129 @@ struct GdpGateNormKernel : KernelBase {
     }
 };
 
+// Wave-NC5 fused GDP conv + conv_state + L2 norm. One work-group per 128-channel block (0..95 are the L2-normalized
+// query/key vectors, 96..131 are the untouched-by-L2 V channels). State is read from global memory for every conv and
+// snapshot read and written back only after the m loop, so no work-group can overwrite another's old state.
+struct GdpConvStateL2Kernel : KernelBase {
+    const float *raw, *conv_w; float *state, *mixed; int M; float* snap; size_t snap_stride; LocalF slm;
+    GdpConvStateL2Kernel(const float* r, float* s, const float* w, float* m, int mrows, float* sn, size_t stride, LocalF l)
+        : raw(r), conv_w(w), state(s), mixed(m), M(mrows), snap(sn), snap_stride(stride), slm(l) {}
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t blk = it.get_global_id(0), lane = it.get_local_id(1);
+        const size_t ca = blk * kGdpKey + lane, cb = ca + kLanes;
+        const size_t l2_blocks = size_t(kGdpHeads) * (1 + kGdpSteps);
+        for (int m = 0; m < M; ++m) {
+            const size_t mrow = size_t(m) * size_t(kGdpChannels);
+            float acc_a = 0.0f, acc_b = 0.0f;
+            for (size_t j = 0; j < size_t(kConvKernel); ++j) {
+                const int t = m + static_cast<int>(j);
+                const float xa = t < kConvKernel - 1 ? state[size_t(t) * kGdpChannels + ca]
+                                                     : raw[size_t(t - (kConvKernel - 1)) * kGdpChannels + ca];
+                const float xb = t < kConvKernel - 1 ? state[size_t(t) * kGdpChannels + cb]
+                                                     : raw[size_t(t - (kConvKernel - 1)) * kGdpChannels + cb];
+                acc_a += xa * conv_w[ca * kConvKernel + j];
+                acc_b += xb * conv_w[cb * kConvKernel + j];
+            }
+            mixed[mrow + ca] = nc_silu(acc_a);
+            mixed[mrow + cb] = nc_silu(acc_b);
+            if (snap && m < M - 1) {
+                for (int t = 0; t < kConvKernel - 1; ++t) {
+                    const int src = m + 1 + t;
+                    const float sa = src < kConvKernel - 1 ? state[size_t(src) * kGdpChannels + ca]
+                                                           : raw[size_t(src - (kConvKernel - 1)) * kGdpChannels + ca];
+                    const float sb = src < kConvKernel - 1 ? state[size_t(src) * kGdpChannels + cb]
+                                                           : raw[size_t(src - (kConvKernel - 1)) * kGdpChannels + cb];
+                    float* dst = snap + size_t(m) * snap_stride + size_t(t) * kGdpChannels;
+                    dst[ca] = sa;
+                    dst[cb] = sb;
+                }
+            }
+            if (blk < l2_blocks) {
+                sycl::group_barrier(it.get_group());   // all 128 mixed values of this vector are written
+                float* x = mixed + mrow + blk * kGdpKey;
+                const int l = static_cast<int>(lane);
+                float acc = 0.0f;
+                for (int i = l; i < kGdpKey; i += kLanes) acc += x[i] * x[i];
+                const float norm = nc_sqrt(join_lanes(it, slm, 0, acc));
+                const float scale = 1.0f / (norm > kL2Eps ? norm : kL2Eps);
+                for (int i = l; i < kGdpKey; i += kLanes) x[i] = x[i] * scale;
+                sycl::group_barrier(it.get_group());   // protect slm before the next m's join_lanes
+            }
+        }
+        // Ascending t per channel: row t only reads row M + t, which is not yet overwritten.
+        for (int t = 0; t < kConvKernel - 1; ++t) {
+            const int src = M + t;
+            const float sa = src < kConvKernel - 1 ? state[size_t(src) * kGdpChannels + ca]
+                                                   : raw[size_t(src - (kConvKernel - 1)) * kGdpChannels + ca];
+            const float sb = src < kConvKernel - 1 ? state[size_t(src) * kGdpChannels + cb]
+                                                   : raw[size_t(src - (kConvKernel - 1)) * kGdpChannels + cb];
+            state[size_t(t) * kGdpChannels + ca] = sa;
+            state[size_t(t) * kGdpChannels + cb] = sb;
+        }
+    }
+};
+
+// Wave-NC5 fused GDP recurrence + gate RMSNorm. 24 WGs x 64 lanes (one WG per head, lane j owns state column j of the
+// 32 KiB SLM state tile). Column j is private to lane j; the only cross-lane exchange is gate norm's join_lanes.
+struct GdpRecGateNormKernel : KernelBase {
+    const float *mixed, *beta_raw, *alpha_raw, *dt_b, *a, *gate, *norm_w; float *S, *out; int M;
+    float* snap; size_t snap_stride; LocalF tile, red;
+    GdpRecGateNormKernel(const float* mx, const float* b, const float* al, const float* dt, const float* a_, float* s,
+                         const float* g, const float* nw, float* o, int m, float* sn, size_t stride, LocalF t, LocalF r)
+        : mixed(mx), beta_raw(b), alpha_raw(al), dt_b(dt), a(a_), gate(g), norm_w(nw), S(s), out(o), M(m), snap(sn),
+          snap_stride(stride), tile(t), red(r) {}
+    void operator()(sycl::nd_item<2> it) const {
+        const int hh = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(1));
+        const size_t sj = size_t(hh) * kGdpKey * kGdpValue + size_t(j);
+        for (int i = 0; i < kGdpKey; ++i) tile[size_t(i) * kGdpValue + j] = S[sj + size_t(i) * kGdpValue];
+        for (int m = 0; m < M; ++m) {
+            const float* mx = mixed + size_t(m) * kGdpChannels;
+            const float* qh = mx + size_t(hh) * kGdpKey;
+            const float decay = nc_exp(nc_softplus(alpha_raw[size_t(m) * kGdpHeads + hh] + dt_b[hh]) * a[hh]);
+            float last_o = 0.0f;
+            for (int step = 0; step < kGdpSteps; ++step) {
+                const int sh = step * kGdpHeads + hh;
+                const float* k = mx + kGdpQ + size_t(sh) * kGdpKey;
+                const float v = mx[size_t(kGdpQ + kGdpK) + size_t(sh) * kGdpValue + j];
+                float kv = 0.0f;
+                if (step == 0) {
+                    for (int i = 0; i < kGdpKey; ++i) {
+                        const float d = tile[size_t(i) * kGdpValue + j] * decay;
+                        tile[size_t(i) * kGdpValue + j] = d;
+                        kv += d * k[i];
+                    }
+                } else {
+                    for (int i = 0; i < kGdpKey; ++i) kv += tile[size_t(i) * kGdpValue + j] * k[i];
+                }
+                const float delta = (v - kv) * nc_sigmoid(beta_raw[size_t(m) * kGdpHeads * kGdpSteps + sh]);
+                if (step < kGdpSteps - 1) {
+                    for (int i = 0; i < kGdpKey; ++i) tile[size_t(i) * kGdpValue + j] += k[i] * delta;
+                } else {
+                    float o = 0.0f;
+                    for (int i = 0; i < kGdpKey; ++i) {
+                        const float d = tile[size_t(i) * kGdpValue + j] + k[i] * delta;
+                        tile[size_t(i) * kGdpValue + j] = d;
+                        o += d * (qh[i] * kGdpQScale);
+                    }
+                    last_o = o;
+                }
+            }
+            if (snap && m < M - 1) {   // pure copy of this lane's own SLM column; no cross-lane access to tile
+                float* keep = snap + size_t(m) * snap_stride + size_t(hh) * kGdpKey * kGdpValue + size_t(j);
+                for (int i = 0; i < kGdpKey; ++i) keep[size_t(i) * kGdpValue] = tile[size_t(i) * kGdpValue + j];
+            }
+            // Exact GdpGateNormKernel on row (m * kGdpHeads + hh) of [M][kGdpInner].
+            const size_t o_idx = size_t(m) * kGdpInner + size_t(hh) * kGdpValue + size_t(j);
+            const float v = last_o * nc_silu(gate[o_idx]);
+            const float sum = join_lanes(it, red, 0, 0.0f + v * v);
+            const float scale = 1.0f / nc_sqrt(sum / static_cast<float>(kGdpValue) + kRmsEps);
+            out[o_idx] = (v * scale) * norm_w[size_t(hh) * kGdpValue + j];
+            sycl::group_barrier(it.get_group());   // protect red before the next m's join_lanes
+        }
+        for (int i = 0; i < kGdpKey; ++i) S[sj + size_t(i) * kGdpValue] = tile[size_t(i) * kGdpValue + j];
+    }
+};
+
 struct AppendF16Kernel : KernelBase {
     const float* x; uint16_t* dst; size_t n;
     AppendF16Kernel(const float* x_, uint16_t* d, size_t n_) : x(x_), dst(d), n(n_) {}
@@ -1365,6 +1488,30 @@ inline sycl::event launch_gdp_recurrence(sycl::queue& q, const float* mixed, con
 inline sycl::event launch_gdp_gate_norm(sycl::queue& q, float* out, const float* gate, const float* norm_w, int M) {
     return submit_slm(q, lanes_range(size_t(M) * kGdpHeads), kLanes,
                       [&](LocalF l) { return GdpGateNormKernel(out, gate, norm_w, l); });
+}
+// 0-ULP fusions of the GDP prepare chain (conv + conv_state + l2_norm) and recurrence + gate_norm.
+inline sycl::event launch_gdp_conv_state_l2(sycl::queue& q, const float* raw, float* state, const float* conv_w,
+                                            float* mixed, int M, float* snap = nullptr, size_t snap_stride = 0) {
+    if (snap && M > 1 && snap_stride < size_t(kConvKernel - 1) * size_t(kGdpChannels))
+        throw std::invalid_argument("launch_gdp_conv_state_l2: snap_stride " + std::to_string(snap_stride) +
+                                    " is less than one layer's state");
+    return submit_slm(q, lanes_range(size_t(kGdpChannels / kGdpKey)), kLanes, [&](LocalF l) {
+        return GdpConvStateL2Kernel(raw, state, conv_w, mixed, M, snap, snap_stride, l);
+    });
+}
+inline sycl::event launch_gdp_rec_gate_norm(sycl::queue& q, const float* mixed, const float* beta_raw,
+                                            const float* alpha_raw, const float* dt_b, const float* a, float* S,
+                                            const float* gate, const float* norm_w, float* out, int M,
+                                            float* snap = nullptr, size_t snap_stride = 0) {
+    if (snap && M > 1 && snap_stride < size_t(kGdpHeads) * size_t(kGdpKey) * size_t(kGdpValue))
+        throw std::invalid_argument("launch_gdp_rec_gate_norm: snap_stride " + std::to_string(snap_stride) +
+                                    " is less than one layer's state");
+    return q.submit([&](sycl::handler& h) {
+        LocalF tile(size_t(kGdpKey) * size_t(kGdpValue), h), red(kLanes, h);
+        h.parallel_for(lanes_range(kGdpHeads),
+                       GdpRecGateNormKernel(mixed, beta_raw, alpha_raw, dt_b, a, S, gate, norm_w, out, M,
+                                            snap, snap_stride, tile, red));
+    });
 }
 inline sycl::event launch_append_f16(sycl::queue& q, const float* x, uint16_t* cache, int pos, int M, int n) {
     const size_t count = size_t(M) * n;
