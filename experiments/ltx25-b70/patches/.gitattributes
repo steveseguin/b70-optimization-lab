@@ -1,4 +1,0 @@
-# Unified diffs require a single space on empty context lines. Preserve these
-# hash-bound patch bytes, including an empty context line at patch EOF;
-# validate source whitespace when applying the patch.
-*.patch whitespace=-blank-at-eol,-blank-at-eof

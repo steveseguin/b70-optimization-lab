@@ -1,5 +1,7 @@
 # LTX 2.5 native BF16 baseline on B70
 
+> **Superseded (2026-12-28):** Native Arcane C++/SYCL/Level Zero **`arcane_ltx25`** (`5.13–5.15 s` default, beating ComfyUI `4× B70` `5.2415 s`) replaces this legacy Python/ComfyUI experiment lane. Unreferenced legacy data/recovery dumps were pruned in Wave-61; only manifest- and guide-referenced receipts remain. See [`results/ltx25-speed-wave58c.md`](../../results/ltx25-speed-wave58c.md).
+
 **October 7, 2026: the owner resumed continuous speed and reliability work.**
 Start with [current host state](../../CURRENT.md) and the
 [latest exact-output transfer study](notes/2026-10-07-sparse107-integration.md).
