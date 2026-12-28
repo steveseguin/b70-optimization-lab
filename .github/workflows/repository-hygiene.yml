@@ -1198,6 +1198,23 @@ jobs:
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
             arcane/src/models/minimax_h3_types.hpp arcane/src/models/minimax_h3_dit.hpp \
             arcane/src/models/minimax_h3_te.hpp
+      - name: Test Wave-60A MiniMax-H3 M2 DiT pipeline & FP32 VAE CPU gates and header env gates
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include -Iarcane/include/kernels/video -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_minimax_h3_dit_m2_cpu.cpp -o "$RUNNER_TEMP/test_minimax_h3_dit_m2_cpu"
+          "$RUNNER_TEMP/test_minimax_h3_dit_m2_cpu"
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include -Iarcane/include/kernels/video -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_minimax_h3_vae_cpu.cpp -o "$RUNNER_TEMP/test_minimax_h3_vae_cpu"
+          "$RUNNER_TEMP/test_minimax_h3_vae_cpu"
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
+            arcane/include/kernels/video/xe2_video_l0_fa2.hpp \
+            arcane/include/kernels/video/xe2_bf16_fa2_hd128_256grf_spv.hpp \
+            arcane/src/models/minimax_h3_pipeline.hpp \
+            arcane/src/models/minimax_h3_video_vae.hpp \
+            arcane/src/models/minimax_h3_audio_vae.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest

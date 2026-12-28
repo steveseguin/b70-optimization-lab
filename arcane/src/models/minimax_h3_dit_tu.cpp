@@ -4,10 +4,10 @@
 // models/minimax_h3_dit_tu.cpp — compiles the MiniMax-H3 block runner. Independent of every other model TU; not in the build
 // scripts yet.
 //
-// Kernels: 22 (limit: below 30)
-//   xe2_video_ops.hpp   19   XmxGemm x4 (activation, layout), XmxGemmNarrow x2 (layout), SpmdGemm x2 (layout), PackVnni,
-//                            BidirAttn x4 (head_dim, gated), RmsNorm, AdaLn x2 (normalize), GatedAdd x2 (rounding), Rope
-//   minimax_h3_dit.hpp   3   SwiGlu, AdalnLerpProjF32, SplitQkv
+// Kernels: 22 (limit: below 25)
+//   xe2_video_ops.hpp   18   XmxGemm x4 (activation, layout), XmxGemmNarrow x2 (layout), SpmdGemm x2 (layout), PackVnni,
+//                            BidirAttn x4 (head_dim, gated), RmsNorm, AdaLn x2 (normalize), GatedAdd x2 (rounding)
+//   minimax_h3_dit.hpp   4   SwiGlu, AdalnLerpProjF32, SplitQkv, Rope96
 #include "minimax_h3_dit.hpp"
 
 namespace b70::minimax_h3 {
@@ -20,54 +20,8 @@ using detail::require;
 using detail::sz;
 using vid::detail::ranges_overlap;
 
-struct GpuOps {
-    sycl::queue& q_;
-    MiniMaxH3L0Gemm* l0_gemm_;
-
-    void adaln_proj(const float* table, int table_rows, float t, const uint16_t* w, const uint16_t* b, int out_dim, uint16_t* out) {
-        launch_minimax_h3_adaln_lerp_proj(q_, table, table_rows, t, w, b, out_dim, out);
-    }
-    void gemm(const uint16_t* a, vid::Bf16Weights w, uint16_t* out, int m, int n, int k) {
-        if (l0_gemm_) {
-            if (l0_gemm_->try_gemm(q_, a, w.data, nullptr, out, m, n, k, w.layout, vid::Activation::None)) return;
-            if (l0_gemm_->failed()) throw std::runtime_error("MiniMax-H3: a Level Zero GEMM launch failed; its output is undefined");
-        }
-        vid::launch_bf16_xmx_gemm(q_, a, w, nullptr, out, m, n, k);
-    }
-    void split_qkv(const uint16_t* qkv, uint16_t* q, uint16_t* k, uint16_t* v, int tokens, int inner) {
-        launch_minimax_h3_split_qkv(q_, qkv, q, k, v, tokens, inner);
-    }
-    void rms_norm(const uint16_t* x, const uint16_t* weight, uint16_t* out, int tokens, int dim, float eps) {
-        vid::launch_rms_norm(q_, x, weight, out, tokens, dim, eps);
-    }
-    void modulate(uint16_t* x, const vid::FrameParam& scale, const vid::FrameParam& shift, int tokens, int dim) {
-        vid::launch_adaln_rms_modulate<uint16_t>(q_, x, x, scale, shift, tokens, dim, 1e-6f, false);
-    }
-    void residual(uint16_t* x, const uint16_t* y, const vid::FrameParam& gate, int tokens, int dim, bool round_product) {
-        vid::launch_gated_residual_add(q_, x, y, gate, tokens, dim, round_product);
-    }
-    void rope(uint16_t* x, const uint16_t* cos, const uint16_t* sin, int tokens, int heads, int head_dim) {
-        vid::launch_rope_split_half(q_, x, cos, sin, tokens, heads, head_dim);
-    }
-    void attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int tokens, int heads, int head_dim) {
-        vid::launch_bidir_attn(q_, q, k, v, nullptr, out, tokens, tokens, heads, head_dim);
-    }
-    void swiglu(const uint16_t* x, uint16_t* out, int tokens, int ffn) { launch_minimax_h3_swiglu(q_, x, out, tokens, ffn); }
-};
-
 sycl::nd_range<2> range_of(const vid::RowGrid& g) {
     return sycl::nd_range<2>({g.global[0], g.global[1]}, {g.local[0], g.local[1]});
-}
-
-// Refuses a load that would spill card memory into host RAM.
-void require_free_vram(const sycl::queue& q, uint64_t bytes, uint64_t reserve) {
-    const sycl::device dev = q.get_device();
-    if (!dev.has(sycl::aspect::ext_intel_free_memory))
-        throw std::runtime_error("MiniMax-H3: the device does not report free memory (is ZES_ENABLE_SYSMAN=1 set?); refusing to load blind");
-    const uint64_t have = dev.get_info<sycl::ext::intel::info::device::free_memory>();
-    if (have < reserve || have - reserve < bytes)
-        throw std::runtime_error("MiniMax-H3: the card has " + std::to_string(have) + " free bytes but needs " + std::to_string(bytes) + " plus a " +
-                                 std::to_string(reserve) + " reserve");
 }
 
 } // namespace
@@ -111,13 +65,81 @@ sycl::event launch_minimax_h3_split_qkv(sycl::queue& q, const uint16_t* qkv, uin
     return q.parallel_for(range_of(vid::row_grid(sz(tokens), sz(units))), gpu::SplitQkvKernel{{}, qkv, query, key, value, inner, units, wide});
 }
 
+sycl::event launch_minimax_h3_rope_partial(sycl::queue& q, uint16_t* x, const uint16_t* cos, const uint16_t* sin, int tokens, int heads,
+                                           int head_dim, int half) {
+    vid::gpu::check_queue(q);
+    const size_t vectors = check_minimax_h3_rope_partial(x, cos, sin, tokens, heads, head_dim, half);
+    // Every vector and every table row must start at a 16-byte boundary.
+    const bool wide = half % gpu::kWide == 0 && head_dim % gpu::kWide == 0 && vid::aligned16(x) && vid::aligned16(cos) && vid::aligned16(sin);
+    const int units = wide ? half / gpu::kWide : half;
+    return q.parallel_for(range_of(vid::row_grid(vectors, sz(units))), gpu::Rope96Kernel{{}, x, cos, sin, head_dim, half, units, wide});
+}
+
+void MiniMaxH3GpuOps::adaln_proj(const float* table, int table_rows, float t, const uint16_t* w, const uint16_t* b, int out_dim, uint16_t* out) {
+    launch_minimax_h3_adaln_lerp_proj(q_, table, table_rows, t, w, b, out_dim, out);
+}
+void MiniMaxH3GpuOps::gemm(const uint16_t* a, vid::Bf16Weights w, const uint16_t* bias, uint16_t* out, int m, int n, int k) {
+    if (l0_gemm_) {
+        if (l0_gemm_->try_gemm(q_, a, w.data, bias, out, m, n, k, w.layout, vid::Activation::None)) return;
+        if (l0_gemm_->failed()) throw std::runtime_error("MiniMax-H3: a Level Zero GEMM launch failed; its output is undefined");
+    }
+    vid::launch_bf16_xmx_gemm(q_, a, w, bias, out, m, n, k);
+}
+void MiniMaxH3GpuOps::split_qkv(const uint16_t* qkv, uint16_t* q, uint16_t* k, uint16_t* v, int tokens, int inner) {
+    launch_minimax_h3_split_qkv(q_, qkv, q, k, v, tokens, inner);
+}
+void MiniMaxH3GpuOps::rms_norm(const uint16_t* x, const uint16_t* weight, uint16_t* out, int tokens, int dim, float eps) {
+    vid::launch_rms_norm(q_, x, weight, out, tokens, dim, eps);
+}
+void MiniMaxH3GpuOps::modulate(uint16_t* x, const vid::FrameParam& scale, const vid::FrameParam& shift, int tokens, int dim) {
+    vid::launch_adaln_rms_modulate<uint16_t>(q_, x, x, scale, shift, tokens, dim, 1e-6f, false);
+}
+void MiniMaxH3GpuOps::residual(uint16_t* x, const uint16_t* y, const vid::FrameParam& gate, int tokens, int dim, bool round_product) {
+    vid::launch_gated_residual_add(q_, x, y, gate, tokens, dim, round_product);
+}
+void MiniMaxH3GpuOps::rope(uint16_t* x, const uint16_t* cos, const uint16_t* sin, int tokens, int heads, int head_dim, int half) {
+    launch_minimax_h3_rope_partial(q_, x, cos, sin, tokens, heads, head_dim, half);
+}
+void MiniMaxH3GpuOps::attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int tokens, int heads, int head_dim) {
+    if (l0_fa2_) {
+        if (l0_fa2_.try_attn(l0_fa2_.ctx, q_, q, k, v, out, tokens, heads, head_dim)) return;
+        if (l0_fa2_.failed(l0_fa2_.ctx)) throw std::runtime_error("MiniMax-H3: a Level Zero attention launch failed; its output is undefined");
+    }
+    vid::launch_bidir_attn(q_, q, k, v, nullptr, out, tokens, tokens, heads, head_dim);
+}
+void MiniMaxH3GpuOps::swiglu(const uint16_t* x, uint16_t* out, int tokens, int ffn) { launch_minimax_h3_swiglu(q_, x, out, tokens, ffn); }
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------------------------------------------------
+void require_minimax_h3_free_vram(const sycl::queue& q, uint64_t bytes, uint64_t reserve) {
+    const sycl::device dev = q.get_device();
+    if (!dev.has(sycl::aspect::ext_intel_free_memory))
+        throw std::runtime_error("MiniMax-H3: the device does not report free memory (is ZES_ENABLE_SYSMAN=1 set?); refusing to load blind");
+    const uint64_t have = dev.get_info<sycl::ext::intel::info::device::free_memory>();
+    if (have < reserve || have - reserve < bytes)
+        throw std::runtime_error("MiniMax-H3: the card has " + std::to_string(have) + " free bytes but needs " + std::to_string(bytes) + " plus a " +
+                                 std::to_string(reserve) + " reserve");
+}
+
+void upload_minimax_h3_tensor(sycl::queue& q, const MiniMaxH3TensorReader& reader, const StTensor& t, void* dst,
+                              ltx25::ScopedHostStage<std::byte>& host) {
+    require(dst && host.size() > 0 && host.size() <= kMiniMaxH3UploadChunk, "bad upload destination or staging size");
+    for (uint64_t off = 0; off < t.bytes;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(host.size(), t.bytes - off));
+        reader.read(t, off, host.data(), n);
+        q.memcpy(static_cast<std::byte*>(dst) + off, host.data(), n);
+        q.wait_and_throw();
+        off += n;
+    }
+}
+
 MiniMaxH3BlockRunner::MiniMaxH3BlockRunner(const sycl::queue& queue, const SingleSafetensorsFile& file, int first, int end,
                                            const MiniMaxH3Limits& limits, const MiniMaxH3DitConfig& config, const MiniMaxH3RunnerOptions& options)
-    : q_(queue), l0_gemm_(options.l0_gemm), latch_(options.async_latch), cfg_(config), limits_(limits), first_(first), end_(end) {
+    : q_(queue), l0_gemm_(options.l0_gemm), l0_fa2_(options.l0_fa2), latch_(options.async_latch), cfg_(config), limits_(limits), first_(first), end_(end) {
     cfg_.validate();
+    l0_fa2_.validate();
+    require(latch_ != nullptr, "MiniMaxH3BlockRunner requires a non-null async_latch matching the queue");
     require(q_.is_in_order(), "the queue must be in-order");
     require(options.upload_chunk > 0 && options.upload_chunk <= kMiniMaxH3UploadChunk && options.upload_chunk % 64 == 0,
             "upload_chunk must be a multiple of 64 bytes, at most 16 MiB");
@@ -145,9 +167,9 @@ MiniMaxH3BlockRunner::MiniMaxH3BlockRunner(const sycl::queue& queue, const Singl
         pack |= t.layout == vid::WeightLayout::Vnni16;
     }
     plan_minimax_h3_scratch(cfg_, limits_, scratch_, [&](uint16_t*&, size_t elems) { scratch_elems += elems; });
-    const size_t rope_elems = sz(limits_.tokens) * sz(cfg_.inner / 2);
+    const size_t rope_elems = sz(limits_.tokens) * sz(cfg_.heads) * sz(cfg_.rope_half());
     device_bytes_ = 2 * (block_elems * blocks_.size() + scratch_elems + 2 * uint64_t{rope_elems}) + table.bytes;
-    require_free_vram(q_, device_bytes_ + (pack ? options.upload_chunk : 0), options.vram_reserve_bytes);
+    require_minimax_h3_free_vram(q_, device_bytes_ + (pack ? options.upload_chunk : 0), options.vram_reserve_bytes);
 
     post_free_.armed = true;
     // One allocation per buffer: together they pass the 4 GiB a single allocation may have at long clips.
@@ -160,13 +182,7 @@ MiniMaxH3BlockRunner::MiniMaxH3BlockRunner(const sycl::queue& queue, const Singl
     ltx25::ScopedHostStage<std::byte> host(options.upload_chunk, {&q_});    // drains the queue before it is freed
 
     const MiniMaxH3TensorReader reader(file);
-    for (uint64_t off = 0; off < table.bytes;) {
-        const size_t n = static_cast<size_t>(std::min<uint64_t>(options.upload_chunk, table.bytes - off));
-        reader.read(table, off, host.data(), n);
-        q_.memcpy(reinterpret_cast<std::byte*>(t_table_.get()) + off, host.data(), n);
-        q_.wait_and_throw();
-        off += n;
-    }
+    upload_minimax_h3_tensor(q_, reader, table, t_table_.get(), host);
     for (size_t i = 0; i < blocks_.size(); ++i) {
         block_mem_.emplace_back(q_, static_cast<size_t>(block_elems));
         load(reader, want[i], have[i], options.upload_chunk, host.data(), staging.get(), block_mem_.back().get());
@@ -175,8 +191,15 @@ MiniMaxH3BlockRunner::MiniMaxH3BlockRunner(const sycl::queue& queue, const Singl
 }
 
 // The buffers are freed only after the Level Zero launches that use them are done.
-MiniMaxH3BlockRunner::~MiniMaxH3BlockRunner() {
-    if (l0_gemm_ && !l0_gemm_->drain()) quarantine();
+MiniMaxH3BlockRunner::~MiniMaxH3BlockRunner() { (void)drain_l0(); }
+
+bool MiniMaxH3BlockRunner::drain_l0() noexcept {
+    // Both, even when the first one fails.
+    const bool gemm = !l0_gemm_ || l0_gemm_->drain();
+    const bool fa2 = !l0_fa2_ || l0_fa2_.drain(l0_fa2_.ctx);
+    if (gemm && fa2) return true;
+    quarantine();
+    return false;
 }
 
 void MiniMaxH3BlockRunner::quarantine() noexcept {
@@ -224,7 +247,7 @@ void MiniMaxH3BlockRunner::set_rope(const MiniMaxH3Rope& rope) {
     check_minimax_h3_rope(cfg_, rope);
     require(rope.tokens <= limits_.tokens, "the RoPE table exceeds the token limit");
     rope_tokens_ = 0;               // in case a copy throws
-    const size_t row = sz(cfg_.inner / 2), tokens = sz(rope.tokens);
+    const size_t row = sz(cfg_.heads) * sz(rope.half), tokens = sz(rope.tokens);
     const size_t step = std::max<size_t>(1, kMiniMaxH3UploadChunk / 2 / row);
     ltx25::ScopedHostStage<uint16_t> host(std::min(step, tokens) * row, {&q_});
     for (const auto& [table, dst] : {std::pair{&rope.cos, cos_.get()}, std::pair{&rope.sin, sin_.get()}})
@@ -240,11 +263,15 @@ void MiniMaxH3BlockRunner::set_rope(const MiniMaxH3Rope& rope) {
 
 void MiniMaxH3BlockRunner::set_l0_gemm(MiniMaxH3L0Gemm* l0_gemm) {
     require(!quarantined_, "the runner was quarantined");
-    if (l0_gemm_ && !l0_gemm_->drain()) {
-        quarantine();
-        throw std::runtime_error("MiniMax-H3: draining the Level Zero GEMM failed; the runner is unusable");
-    }
+    if (!drain_l0()) throw std::runtime_error("MiniMax-H3: draining the Level Zero launches failed; the runner is quarantined");
     l0_gemm_ = l0_gemm;
+}
+
+void MiniMaxH3BlockRunner::set_l0_fa2(const MiniMaxH3Fa2Hooks& hooks) {
+    require(!quarantined_, "the runner was quarantined");
+    hooks.validate();
+    if (!drain_l0()) throw std::runtime_error("MiniMax-H3: draining the Level Zero launches failed; the runner is quarantined");
+    l0_fa2_ = hooks;
 }
 
 void MiniMaxH3BlockRunner::run(const MiniMaxH3BlockInputs& in, int first, int end) {
@@ -261,18 +288,22 @@ void MiniMaxH3BlockRunner::run(const MiniMaxH3BlockInputs& in, int first, int en
         MiniMaxH3BlockRunner& self;
         bool active = true;
         ~L0DrainGuard() {
-            if (active && self.l0_gemm_ && !self.l0_gemm_->drain()) self.quarantine();
+            if (active) (void)self.drain_l0();
         }
     } l0_drain{*this};
-    GpuOps ops{q_, l0_gemm_};
+    MiniMaxH3GpuOps ops{q_, l0_gemm_, l0_fa2_};
     for (int b = first; b < end; ++b)
         run_minimax_h3_block(ops, cfg_, blocks_[sz(b - first_)], in, t_table_.get(), cos_.get(), sin_.get(), scratch_);
-    q_.wait_and_throw();            // every block ends with a SYCL kernel, so this covers the Level Zero launches too
-    l0_drain.active = false;
-    if (l0_gemm_ && !l0_gemm_->drain()) {
+    try {
+        q_.wait_and_throw();        // every block ends with a SYCL kernel, so this covers the Level Zero launches too
+    } catch (...) {
+        (void)drain_l0();
         quarantine();
-        throw std::runtime_error("MiniMax-H3: draining the Level Zero GEMM failed; the runner is quarantined");
+        l0_drain.active = false;
+        throw;
     }
+    l0_drain.active = false;
+    if (!drain_l0()) throw std::runtime_error("MiniMax-H3: draining the Level Zero launches failed; the runner is quarantined");
     check_async("MiniMax-H3 run");
 }
 

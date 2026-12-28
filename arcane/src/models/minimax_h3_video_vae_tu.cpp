@@ -1,0 +1,740 @@
+// Copyright (c) 2026 Arcane contributors.
+// SPDX-License-Identifier: MIT-0
+//
+// models/minimax_h3_video_vae_tu.cpp — compiles the MiniMax-H3 FP32 video VAE decoder (kernels and runner).
+// Independent of every other model TU.
+//
+// Kernels: 7 (limit: fewer than 20). Strict FP32, zero environment reads.
+//   1. SgemmKernel               SLM register-tiled FP32 SGEMM BM=64 BN=64 BK=16, bounds-checked tails, bias, optional SiLU
+//   2. FlashAttnHd64Kernel       tiled FP32 FlashAttention for head_dim=64, online softmax, explicit j==0 init (no -inf)
+//   3. NormKernel                RMSNorm (with or without weight) and LayerNorm (weight + bias)
+//   4. RopeKernel                split-half 3-axis RoPE on first rotary_dim channels of each head (in-place safe)
+//   5. GluKernel                 SwiGLU on [rows, 2*ffn]: silu(second half gate) * first half value
+//   6. LayerScaleResidualKernel  x[row, col] += y[row, col] * scale[col]
+//   7. PackLatentKernel          NCTHW tile gather -> channel-last [tokens, C] with optional latent denormalization
+
+#include "minimax_h3_video_vae.hpp"
+
+#ifndef B70_SHARED_HOST_ONLY
+
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+namespace b70::minimax_h3 {
+
+namespace {
+
+namespace syclex = sycl::ext::oneapi::experimental;
+namespace syclix = sycl::ext::intel::experimental;
+
+struct Spmd128 {
+    auto get(syclex::properties_tag) const { return syclex::properties{syclix::grf_size<128>}; }
+};
+
+struct SgemmKernel : Spmd128 {
+    const float* a;
+    const float* w;      // [N, K] row-major (PyTorch Linear weight)
+    const float* bias;   // [N] or nullptr
+    float* out;          // [M, N] row-major
+    int m, n, k, act;    // act: 0 none, 1 SiLU
+    sycl::local_accessor<float, 1> as, bs;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t lid = it.get_local_id(0);
+        const size_t g = it.get_group(0);
+        const size_t groups_n = static_cast<size_t>((n + 63) / 64);
+        const int bx = static_cast<int>(g % groups_n);
+        const int by = static_cast<int>(g / groups_n);
+        const int tx = static_cast<int>(lid % 16); // 16 across N -> 16 * 4 = 64 columns
+        const int ty = static_cast<int>(lid / 16); // 8 across M -> 8 * 8 = 64 rows
+
+        float acc[8][4];
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+
+        for (int k0 = 0; k0 < k; k0 += 16) {
+            for (int idx = static_cast<int>(lid); idx < 64 * 16; idx += 128) {
+                const int r = idx >> 4, kk = idx & 15;
+                const int gr = by * 64 + r, gk = k0 + kk;
+                as[idx] = (gr < m && gk < k) ? a[static_cast<size_t>(gr) * k + gk] : 0.0f;
+            }
+            for (int idx = static_cast<int>(lid); idx < 64 * 16; idx += 128) {
+                const int c = idx >> 4, kk = idx & 15;
+                const int gc = bx * 64 + c, gk = k0 + kk;
+                bs[c * 17 + kk] = (gc < n && gk < k) ? w[static_cast<size_t>(gc) * k + gk] : 0.0f;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                float av[8], bv[4];
+#pragma unroll
+                for (int r = 0; r < 8; ++r) av[r] = as[(ty * 8 + r) * 16 + kk];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) bv[c] = bs[(tx * 4 + c) * 17 + kk];
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) acc[r][c] += av[r] * bv[c];
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int gr = by * 64 + ty * 8 + r;
+            if (gr >= m) continue;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int gc = bx * 64 + tx * 4 + c;
+                if (gc >= n) continue;
+                float v = acc[r][c] + (bias ? bias[gc] : 0.0f);
+                if (act == 1) v = v / (1.0f + sycl::exp(-v));
+                out[static_cast<size_t>(gr) * n + gc] = v;
+            }
+        }
+    }
+};
+
+// Zero-spill tiled FP32 FlashAttention (HD=64): 16 SIMD16 sub-groups per work-group (256 work-items) handle 16 queries
+// sharing 32-key SLM tiles (16x K/V reuse). Each lane holds 4 floats of Q and 4 floats of O (8 regs, 0 spills).
+struct FlashAttnHd64Kernel {
+    const float* q;
+    const float* k;
+    const float* v;
+    float* out;
+    int s_len, heads, batch;
+    float scale;
+    sycl::local_accessor<float, 1> ks, vs;
+
+    [[sycl::reqd_sub_group_size(16)]]
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr int HD = 64;
+        constexpr int BKV = 32;
+        constexpr int Q_PER_WG = 16;
+        const auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const size_t gid = it.get_group(0);
+        const int head = static_cast<int>(gid % static_cast<size_t>(heads));
+        const int b = static_cast<int>((gid / static_cast<size_t>(heads)) % static_cast<size_t>(batch));
+        const int qb = static_cast<int>(gid / static_cast<size_t>(heads * batch));
+        const int qi = qb * Q_PER_WG + sg_id;
+        const bool live_q = qi < s_len;
+        const int d0 = lane * 4;
+
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        if (live_q) {
+            const size_t qb_off = (static_cast<size_t>(b * s_len + qi) * heads + head) * HD + d0;
+            q0 = q[qb_off]; q1 = q[qb_off + 1]; q2 = q[qb_off + 2]; q3 = q[qb_off + 3];
+        }
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float m_i = 0.0f, l_i = 0.0f;
+
+        for (int j0 = 0; j0 < s_len; j0 += BKV) {
+            for (int idx = lid; idx < BKV * HD; idx += 256) {
+                const int j = idx >> 6, d = idx & 63;
+                const int kj = j0 + j;
+                const bool ok = kj < s_len;
+                const size_t base = ok ? (static_cast<size_t>(b * s_len + kj) * heads + head) * HD + d : 0;
+                ks[idx] = ok ? k[base] : 0.0f;
+                vs[idx] = ok ? v[base] : 0.0f;
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+
+            const int valid = sycl::min(BKV, s_len - j0);
+            for (int j = 0; j < valid; ++j) {
+                const int row = j * HD + d0;
+                const float dot = q0 * ks[row] + q1 * ks[row + 1] + q2 * ks[row + 2] + q3 * ks[row + 3];
+                const float sc = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                const float v0 = vs[row], v1 = vs[row + 1], v2 = vs[row + 2], v3 = vs[row + 3];
+                if (j0 == 0 && j == 0) {
+                    m_i = sc;
+                    l_i = 1.0f;
+                    o0 = v0; o1 = v1; o2 = v2; o3 = v3;
+                } else {
+                    const float m_new = sycl::max(m_i, sc);
+                    const float alpha = sycl::exp(m_i - m_new);
+                    const float p = sycl::exp(sc - m_new);
+                    l_i = l_i * alpha + p;
+                    o0 = o0 * alpha + p * v0;
+                    o1 = o1 * alpha + p * v1;
+                    o2 = o2 * alpha + p * v2;
+                    o3 = o3 * alpha + p * v3;
+                    m_i = m_new;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+        }
+
+        if (live_q) {
+            const float inv_l = 1.0f / l_i;
+            const size_t ob_off = (static_cast<size_t>(b * s_len + qi) * heads + head) * HD + d0;
+            out[ob_off] = o0 * inv_l;
+            out[ob_off + 1] = o1 * inv_l;
+            out[ob_off + 2] = o2 * inv_l;
+            out[ob_off + 3] = o3 * inv_l;
+        }
+    }
+};
+
+// mode: 0 = RMSNorm with weight, 1 = RMSNorm without weight, 2 = LayerNorm with weight and bias. In-place x == out is safe.
+struct NormKernel : Spmd128 {
+    const float* x;
+    const float* w;
+    const float* b;
+    float* out;
+    int dim;
+    float eps;
+    int mode;
+    sycl::local_accessor<float, 1> slm, red;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t row = it.get_group(0), lx = it.get_local_id(0);
+        const float* xr = x + row * static_cast<size_t>(dim);
+        float* yr = out + row * static_cast<size_t>(dim);
+        float sum = 0.0f, sq = 0.0f;
+        for (int i = static_cast<int>(lx); i < dim; i += 64) {
+            const float v = xr[i];
+            slm[i] = v;
+            sum += v;
+            sq += v * v;
+        }
+        red[lx] = mode == 2 ? sum : sq;
+        it.barrier(sycl::access::fence_space::local_space);
+        float tot = 0.0f;
+        for (int k = 0; k < 64; ++k) tot += red[k];
+        it.barrier(sycl::access::fence_space::local_space);
+
+        if (mode == 2) {
+            const float mean = tot / static_cast<float>(dim);
+            float vs = 0.0f;
+            for (int i = static_cast<int>(lx); i < dim; i += 64) {
+                const float d = slm[i] - mean;
+                vs += d * d;
+            }
+            red[lx] = vs;
+            it.barrier(sycl::access::fence_space::local_space);
+            float vtot = 0.0f;
+            for (int k = 0; k < 64; ++k) vtot += red[k];
+            const float inv = 1.0f / sycl::sqrt(vtot / static_cast<float>(dim) + eps);
+            for (int i = static_cast<int>(lx); i < dim; i += 64)
+                yr[i] = (slm[i] - mean) * inv * w[i] + (b ? b[i] : 0.0f);
+        } else {
+            const float inv = 1.0f / sycl::sqrt(tot / static_cast<float>(dim) + eps);
+            for (int i = static_cast<int>(lx); i < dim; i += 64)
+                yr[i] = slm[i] * inv * (mode == 0 ? w[i] : 1.0f);
+        }
+    }
+};
+
+struct RopeKernel : Spmd128 {
+    float* x;
+    const float* cos_t;
+    const float* sin_t;
+    int total_pairs, heads, hd, rot_half;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i >= static_cast<size_t>(total_pairs)) return;
+        const size_t row = i / static_cast<size_t>(rot_half);
+        const size_t j = i % static_cast<size_t>(rot_half);
+        const size_t tok = row / static_cast<size_t>(heads);
+        float* rowp = x + row * static_cast<size_t>(hd);
+        const size_t ci = tok * static_cast<size_t>(rot_half) + j;
+        const float a = rowp[j], b = rowp[j + rot_half];
+        const float c = cos_t[ci], s = sin_t[ci];
+        rowp[j] = a * c - b * s;
+        rowp[j + rot_half] = b * c + a * s;
+    }
+};
+
+struct GluKernel : Spmd128 {
+    const float* x;
+    float* out;
+    int ffn;
+
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t r = it.get_global_id(0), c = it.get_global_id(1);
+        if (c >= static_cast<size_t>(ffn)) return;
+        const size_t base = r * static_cast<size_t>(2 * ffn);
+        // diffusers SwiGLU: value = first half, gate = second half, silu(gate) * value.
+        const float value = x[base + c];
+        const float gate = x[base + ffn + c];
+        out[r * static_cast<size_t>(ffn) + c] = (gate / (1.0f + sycl::exp(-gate))) * value;
+    }
+};
+
+struct LayerScaleResidualKernel : Spmd128 {
+    float* x;
+    const float* y;
+    const float* scale;
+    int dim;
+
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t r = it.get_global_id(0), c = it.get_global_id(1);
+        if (c >= static_cast<size_t>(dim)) return;
+        const size_t i = r * static_cast<size_t>(dim) + c;
+        x[i] += y[i] * scale[c];
+    }
+};
+
+struct PackLatentKernel : Spmd128 {
+    const float* z; // [latent_channels, t_lat, h_lat, w_lat] contiguous for one batch item
+    const float* mean;
+    const float* std_;
+    float* out;     // [tokens, latent_channels]
+    int tokens, channels, denorm;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        const size_t ch = static_cast<size_t>(channels);
+        if (i >= static_cast<size_t>(tokens) * ch) return;
+        const int c = static_cast<int>(i % ch);
+        // NCTHW index for channel-last slot (tok, c): channel offset c * tokens plus token index tok = i / channels.
+        const float v0 = z[static_cast<size_t>(c) * static_cast<size_t>(tokens) + i / ch];
+        const float v = denorm ? v0 * std_[c] + mean[c] : v0;
+        out[i] = v;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Launch helpers (in-order queue, no wait inside; caller waits and checks latch)
+// ---------------------------------------------------------------------------------------------------------------------
+void run_sgemm(sycl::queue& q, const float* a, const float* w, const float* bias, float* out, int m, int n, int k, int act = 0) {
+    const size_t gn = static_cast<size_t>((n + 63) / 64), gm = static_cast<size_t>((m + 63) / 64);
+    q.submit([&](sycl::handler& h) {
+        SgemmKernel kern{{}, a, w, bias, out, m, n, k, act, sycl::local_accessor<float, 1>(64 * 16, h),
+                         sycl::local_accessor<float, 1>(64 * 17, h)};
+        h.parallel_for(sycl::nd_range<1>(gm * gn * 128, 128), kern);
+    });
+}
+
+void run_flash_attn_hd64(sycl::queue& q, const float* query, const float* key, const float* value, float* out, int batch, int s_len,
+                         int heads) {
+    const int q_blocks = (s_len + 15) / 16;
+    const float scale = 1.0f / std::sqrt(64.0f);
+    q.submit([&](sycl::handler& h) {
+        FlashAttnHd64Kernel kern{query, key, value, out, s_len, heads, batch, scale, sycl::local_accessor<float, 1>(32 * 64, h),
+                                 sycl::local_accessor<float, 1>(32 * 64, h)};
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(q_blocks) * batch * heads * 256, 256), kern);
+    });
+}
+
+void run_norm(sycl::queue& q, const float* x, const float* w, const float* b, float* out, int rows, int dim, float eps, int mode) {
+    q.submit([&](sycl::handler& h) {
+        NormKernel kern{{}, x, w, b, out, dim, eps, mode, sycl::local_accessor<float, 1>(static_cast<size_t>(dim), h),
+                        sycl::local_accessor<float, 1>(64, h)};
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(rows) * 64, 64), kern);
+    });
+}
+
+void run_rope(sycl::queue& q, float* x, const float* cos_t, const float* sin_t, int tokens, int heads, int hd, int rot_half) {
+    const size_t pairs = static_cast<size_t>(tokens) * static_cast<size_t>(heads) * static_cast<size_t>(rot_half);
+    video_vae_detail::check(pairs <= static_cast<size_t>(std::numeric_limits<int>::max()), "RoPE pair count overflows int");
+    const size_t wg = 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>((pairs + wg - 1) / wg * wg, wg),
+                       RopeKernel{{}, x, cos_t, sin_t, static_cast<int>(pairs), heads, hd, rot_half});
+    });
+}
+
+void run_glu(sycl::queue& q, const float* x, float* out, int rows, int ffn) {
+    const size_t gx = (static_cast<size_t>(ffn) + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<2>({static_cast<size_t>(rows), gx}, {1, 64}), GluKernel{{}, x, out, ffn});
+    });
+}
+
+void run_layerscale_residual(sycl::queue& q, float* x, const float* y, const float* scale, int rows, int dim) {
+    const size_t gx = (static_cast<size_t>(dim) + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<2>({static_cast<size_t>(rows), gx}, {1, 64}), LayerScaleResidualKernel{{}, x, y, scale, dim});
+    });
+}
+
+void run_pack_latent(sycl::queue& q, const float* z, const float* mean, const float* std_, float* out, int t_lat, int h_lat, int w_lat,
+                     int channels, bool denorm) {
+    const size_t total = static_cast<size_t>(t_lat) * h_lat * w_lat * channels;
+    const size_t wg = 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>((total + wg - 1) / wg * wg, wg),
+                       PackLatentKernel{{}, z, mean, std_, out, t_lat * h_lat * w_lat, channels, denorm ? 1 : 0});
+    });
+}
+
+struct BlockDev {
+    const float *norm1_w, *norm2_w, *scale1, *scale2;
+    const float *qw, *qb, *kw, *kb, *vw, *vb, *ow, *ob;
+    const float *ff0w, *ff0b, *ff2w, *ff2b;
+};
+
+void upload_tensor(sycl::queue& q, const MiniMaxH3VideoPreadReader& reader, const ltx25::StTensor& t, float* dst, size_t chunk,
+                   std::byte* stage, const std::shared_ptr<ltx25::AsyncErrorLatch>& latch) {
+    for (uint64_t off = 0; off < t.bytes;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(chunk, t.bytes - off));
+        reader.read(t, off, stage, n);
+        q.memcpy(reinterpret_cast<std::byte*>(dst) + off, stage, n);
+        q.wait_and_throw();
+        latch->throw_if_failed("video VAE weight upload");
+        off += n;
+    }
+}
+
+} // namespace
+
+struct MiniMaxH3VideoVaeRunner::Impl {
+    sycl::queue q;
+    ltx25::PostFreeDrain post_free_; // declared before all allocations: runs after them
+
+    ltx25::DevAlloc<float> weights;
+    const float *pq_w = nullptr, *pq_b = nullptr, *pin_w = nullptr, *pin_b = nullptr, *reg_tok = nullptr;
+    const float *norm_out_w = nullptr, *norm_out_b = nullptr, *pout_w = nullptr, *pout_b = nullptr;
+    std::vector<BlockDev> blocks;
+
+    ltx25::DevAlloc<float> x, norm, qbuf, kbuf, vbuf, attn, proj, ffn, glu, tokens_out, cos_dev, sin_dev, mean_dev, std_dev, z_dev;
+    std::vector<float> host_tokens;
+    int max_tile_tokens = 0;
+    int rope_t = -1, rope_h = -1, rope_w = -1;
+
+    ltx25::QueueDrain drain_{q}; // last member: destroyed first
+
+    explicit Impl(const sycl::queue& queue) : q(queue) {}
+};
+
+MiniMaxH3VideoVaeRunner::MiniMaxH3VideoVaeRunner(const sycl::queue& queue, const std::string& index_json_path,
+                                                 const MiniMaxH3VideoVaeConfig& config, const MiniMaxH3VideoVaeOptions& options)
+    : q_(queue), latch_(options.async_latch), cfg_(config) {
+    cfg_.validate();
+    video_vae_detail::check(q_.is_in_order(), "MiniMax-H3 video VAE queue must be in-order");
+    video_vae_detail::check(latch_ != nullptr, "MiniMax-H3 video VAE requires a non-null AsyncErrorLatch matching the queue handler");
+    video_vae_detail::check(options.upload_chunk >= 64 && options.upload_chunk <= ltx25::kLtx25UploadChunk &&
+                                options.upload_chunk % 64 == 0,
+                            "upload_chunk must be a multiple of 64 up to 16 MiB");
+    video_vae_detail::check(options.max_tile_tokens > 0, "max_tile_tokens must be positive");
+    video_vae_detail::check(cfg_.decoder_attention_head_dim == 64, "GPU FlashAttention requires decoder_attention_head_dim == 64");
+
+    MiniMaxH3VideoShardSet shards = MiniMaxH3VideoShardSet::open(index_json_path);
+    const auto specs = minimax_h3_video_vae_tensor_specs(cfg_);
+    const auto bound = shards.bind_decoder(cfg_);
+    video_vae_detail::check_runtime(specs.size() == bound.size(), "bound tensor count mismatch");
+
+    std::map<std::string, size_t> offset_by_name;
+    uint64_t total_weight_floats = 0;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        offset_by_name.emplace(specs[i].name, static_cast<size_t>(total_weight_floats));
+        total_weight_floats += bound[i].tensor->elems;
+    }
+
+    const int D = cfg_.dim(), C = cfg_.latent_channels, FF = cfg_.ffn_inner(), POD = cfg_.proj_out_dim();
+    const size_t norm_slm_bytes = (static_cast<size_t>(D) + 64) * sizeof(float);
+    const size_t max_local_mem = q_.get_device().get_info<sycl::info::device::local_mem_size>();
+    video_vae_detail::check(norm_slm_bytes <= max_local_mem && (64 * 16 + 64 * 17) * sizeof(float) <= max_local_mem,
+                            "device local memory insufficient for video VAE kernels");
+    const int64_t max_s64 = static_cast<int64_t>(options.max_tile_tokens) + cfg_.decoder_num_register_tokens + 1;
+    video_vae_detail::check(max_s64 <= std::numeric_limits<int>::max(), "max sequence length overflows int");
+    const int max_s = static_cast<int>(max_s64);
+    const int rd_half = cfg_.rotary_dim() / 2;
+    auto elems = [](int64_t a, int64_t b) {
+        return video_vae_detail::checked_mul_u64(static_cast<uint64_t>(a), static_cast<uint64_t>(b), "video VAE scratch");
+    };
+    const uint64_t sD = elems(max_s, D);
+    const uint64_t z_elems = elems(options.max_tile_tokens, C);
+    uint64_t scratch_floats = video_vae_detail::checked_mul_u64(7, sD, "video VAE scratch");
+    scratch_floats = video_vae_detail::checked_add_u64(scratch_floats, elems(max_s, static_cast<int64_t>(2) * FF), "video VAE scratch");
+    scratch_floats = video_vae_detail::checked_add_u64(scratch_floats, elems(max_s, FF), "video VAE scratch");
+    scratch_floats = video_vae_detail::checked_add_u64(scratch_floats, elems(options.max_tile_tokens, POD), "video VAE scratch");
+    scratch_floats = video_vae_detail::checked_add_u64(
+        scratch_floats, video_vae_detail::checked_mul_u64(2, elems(max_s, rd_half), "video VAE scratch"), "video VAE scratch");
+    scratch_floats = video_vae_detail::checked_add_u64(scratch_floats, static_cast<uint64_t>(2) * C, "video VAE scratch");
+    scratch_floats = video_vae_detail::checked_add_u64(scratch_floats, z_elems, "video VAE scratch");
+    const uint64_t wt_bytes = video_vae_detail::checked_mul_u64(total_weight_floats, 4, "video VAE weights bytes");
+    const uint64_t sc_bytes = video_vae_detail::checked_mul_u64(scratch_floats, 4, "video VAE scratch bytes");
+    device_bytes_ = video_vae_detail::checked_add_u64(
+        video_vae_detail::checked_add_u64(wt_bytes, sc_bytes, "video VAE device_bytes"), options.upload_chunk, "video VAE device_bytes");
+    ltx25::require_free_vram(q_, device_bytes_, options.vram_reserve_bytes);
+
+    impl_ = std::make_unique<Impl>(q_);
+    impl_->post_free_.armed = true;
+    impl_->weights = ltx25::DevAlloc<float>(q_, static_cast<size_t>(total_weight_floats));
+
+    auto wp = [&](const std::string& name) -> const float* { return impl_->weights.get() + offset_by_name.at(name); };
+    impl_->pq_w = wp("post_quant_conv.weight");
+    impl_->pq_b = wp("post_quant_conv.bias");
+    impl_->pin_w = wp("decoder.proj_in.weight");
+    impl_->pin_b = wp("decoder.proj_in.bias");
+    impl_->reg_tok = wp("decoder.register_tokens");
+    impl_->norm_out_w = wp("decoder.norm_out.weight");
+    impl_->norm_out_b = wp("decoder.norm_out.bias");
+    impl_->pout_w = wp("decoder.proj_out.weight");
+    impl_->pout_b = wp("decoder.proj_out.bias");
+    impl_->blocks.resize(static_cast<size_t>(cfg_.decoder_num_layers));
+    for (int b = 0; b < cfg_.decoder_num_layers; ++b) {
+        const std::string p = "decoder.transformer_blocks." + std::to_string(b) + ".";
+        impl_->blocks[static_cast<size_t>(b)] = {
+            wp(p + "norm1.weight"), wp(p + "norm2.weight"), wp(p + "scale1"), wp(p + "scale2"),
+            wp(p + "attn.to_q.weight"), wp(p + "attn.to_q.bias"), wp(p + "attn.to_k.weight"), wp(p + "attn.to_k.bias"),
+            wp(p + "attn.to_v.weight"), wp(p + "attn.to_v.bias"), wp(p + "attn.to_out.0.weight"), wp(p + "attn.to_out.0.bias"),
+            wp(p + "ff.net.0.proj.weight"), wp(p + "ff.net.0.proj.bias"), wp(p + "ff.net.2.weight"), wp(p + "ff.net.2.bias"),
+        };
+    }
+
+    impl_->x = ltx25::DevAlloc<float>(q_, static_cast<size_t>(sD));
+    impl_->norm = ltx25::DevAlloc<float>(q_, static_cast<size_t>(sD));
+    impl_->qbuf = ltx25::DevAlloc<float>(q_, static_cast<size_t>(sD));
+    impl_->kbuf = ltx25::DevAlloc<float>(q_, static_cast<size_t>(sD));
+    impl_->vbuf = ltx25::DevAlloc<float>(q_, static_cast<size_t>(sD));
+    impl_->attn = ltx25::DevAlloc<float>(q_, static_cast<size_t>(sD));
+    impl_->proj = ltx25::DevAlloc<float>(q_, static_cast<size_t>(sD));
+    impl_->ffn = ltx25::DevAlloc<float>(q_, static_cast<size_t>(elems(max_s, 2 * FF)));
+    impl_->glu = ltx25::DevAlloc<float>(q_, static_cast<size_t>(elems(max_s, FF)));
+    impl_->tokens_out = ltx25::DevAlloc<float>(q_, static_cast<size_t>(elems(options.max_tile_tokens, POD)));
+    impl_->cos_dev = ltx25::DevAlloc<float>(q_, static_cast<size_t>(elems(max_s, rd_half)));
+    impl_->sin_dev = ltx25::DevAlloc<float>(q_, static_cast<size_t>(elems(max_s, rd_half)));
+    impl_->mean_dev = ltx25::DevAlloc<float>(q_, static_cast<size_t>(C));
+    impl_->std_dev = ltx25::DevAlloc<float>(q_, static_cast<size_t>(C));
+    impl_->z_dev = ltx25::DevAlloc<float>(q_, static_cast<size_t>(z_elems));
+    impl_->max_tile_tokens = options.max_tile_tokens;
+    impl_->host_tokens.resize(static_cast<size_t>(elems(options.max_tile_tokens, POD)));
+
+    ltx25::ScopedHostStage<std::byte> stage(options.upload_chunk, {&q_});
+
+    q_.memcpy(impl_->mean_dev.get(), cfg_.latents_mean.data(), C * sizeof(float));
+    q_.memcpy(impl_->std_dev.get(), cfg_.latents_std.data(), C * sizeof(float));
+    q_.wait_and_throw();
+    latch_->throw_if_failed("video VAE stats upload");
+
+    std::map<std::string, std::unique_ptr<MiniMaxH3VideoPreadReader>> readers;
+    for (const auto& [fname, fptr] : shards.files) {
+        (void)fptr;
+        readers.emplace(fname, std::make_unique<MiniMaxH3VideoPreadReader>(shards.dir + fname));
+    }
+    for (size_t i = 0; i < specs.size(); ++i) {
+        float* dst = impl_->weights.get() + offset_by_name.at(specs[i].name);
+        upload_tensor(q_, *readers.at(bound[i].shard_name), *bound[i].tensor, dst, options.upload_chunk, stage.data(), latch_);
+    }
+    q_.wait_and_throw();
+    latch_->throw_if_failed("video VAE load complete");
+}
+
+MiniMaxH3VideoVaeRunner::~MiniMaxH3VideoVaeRunner() = default;
+
+void MiniMaxH3VideoVaeRunner::check_async(const char* where) const {
+    if (latch_) latch_->throw_if_failed(where);
+}
+
+void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h_lat, int w_lat, float* out_item,
+                                           bool input_denormalized) {
+    check_async("video VAE entry");
+    const ltx25::QueueDrain drain(q_);
+    const int C = cfg_.latent_channels, D = cfg_.dim(), H = cfg_.decoder_num_attention_heads, HD = cfg_.decoder_attention_head_dim;
+    const int FF = cfg_.ffn_inner(), POD = cfg_.proj_out_dim();
+    const int R = cfg_.decoder_num_register_tokens, rd_half = cfg_.rotary_dim() / 2;
+    const int64_t patches64 = static_cast<int64_t>(t_lat) * static_cast<int64_t>(h_lat) * static_cast<int64_t>(w_lat);
+    video_vae_detail::check(patches64 > 0 && patches64 <= impl_->max_tile_tokens, "tile latent pack exceeds max_tile_tokens");
+    const int patches = static_cast<int>(patches64);
+    const int S = patches + R + 1;
+    const float eps = cfg_.decoder_norm_eps;
+    const size_t z_elems = static_cast<size_t>(patches) * static_cast<size_t>(C);
+    video_vae_detail::check(z_elems <= impl_->z_dev.size() && z_elems <= impl_->attn.size(),
+                            "tile latent pack exceeds scratch capacity");
+
+    try {
+        // Stage 1: upload host latent tile into z_dev, pack to channel-last, post_quant_conv (C->C), proj_in (C->D),
+        // append registers + zero cls token.
+        q_.memcpy(impl_->z_dev.get(), z_item, z_elems * sizeof(float));
+        run_pack_latent(q_, impl_->z_dev.get(), impl_->mean_dev.get(), impl_->std_dev.get(), impl_->attn.get(), t_lat, h_lat, w_lat, C,
+                        !input_denormalized);
+        run_sgemm(q_, impl_->attn.get(), impl_->pq_w, impl_->pq_b, impl_->qbuf.get(), patches, C, C, 0);
+        run_sgemm(q_, impl_->qbuf.get(), impl_->pin_w, impl_->pin_b, impl_->x.get(), patches, D, C, 0);
+        if (R > 0) q_.memcpy(impl_->x.get() + static_cast<size_t>(patches) * D, impl_->reg_tok, static_cast<size_t>(R) * D * sizeof(float));
+        q_.memset(impl_->x.get() + static_cast<size_t>(patches + R) * D, 0, static_cast<size_t>(D) * sizeof(float));
+
+        if (impl_->rope_t != t_lat || impl_->rope_h != h_lat || impl_->rope_w != w_lat) {
+            const VideoVaeRopeTables rope =
+                video_vae_build_rope(t_lat, h_lat, w_lat, cfg_.rotary_dim(), cfg_.decoder_rope_theta, R + 1);
+            const size_t rope_elems = static_cast<size_t>(S) * static_cast<size_t>(rd_half);
+            q_.memcpy(impl_->cos_dev.get(), rope.cos.data(), rope_elems * sizeof(float));
+            q_.memcpy(impl_->sin_dev.get(), rope.sin.data(), rope_elems * sizeof(float));
+            q_.wait_and_throw();
+            check_async("video VAE RoPE upload");
+            impl_->rope_t = t_lat;
+            impl_->rope_h = h_lat;
+            impl_->rope_w = w_lat;
+        }
+
+        for (int b = 0; b < cfg_.decoder_num_layers; ++b) {
+            const BlockDev& bw = impl_->blocks[static_cast<size_t>(b)];
+            run_norm(q_, impl_->x.get(), bw.norm1_w, nullptr, impl_->norm.get(), S, D, eps, 0);
+            run_sgemm(q_, impl_->norm.get(), bw.qw, bw.qb, impl_->qbuf.get(), S, D, D, 0);
+            run_sgemm(q_, impl_->norm.get(), bw.kw, bw.kb, impl_->kbuf.get(), S, D, D, 0);
+            run_sgemm(q_, impl_->norm.get(), bw.vw, bw.vb, impl_->vbuf.get(), S, D, D, 0);
+            run_norm(q_, impl_->qbuf.get(), nullptr, nullptr, impl_->qbuf.get(), S * H, HD, eps, 1); // norm_q: no affine
+            run_norm(q_, impl_->kbuf.get(), nullptr, nullptr, impl_->kbuf.get(), S * H, HD, eps, 1); // norm_k: no affine
+            run_rope(q_, impl_->qbuf.get(), impl_->cos_dev.get(), impl_->sin_dev.get(), S, H, HD, rd_half);
+            run_rope(q_, impl_->kbuf.get(), impl_->cos_dev.get(), impl_->sin_dev.get(), S, H, HD, rd_half);
+            run_flash_attn_hd64(q_, impl_->qbuf.get(), impl_->kbuf.get(), impl_->vbuf.get(), impl_->attn.get(), 1, S, H);
+            run_sgemm(q_, impl_->attn.get(), bw.ow, bw.ob, impl_->proj.get(), S, D, D, 0);
+            run_layerscale_residual(q_, impl_->x.get(), impl_->proj.get(), bw.scale1, S, D);
+
+            run_norm(q_, impl_->x.get(), bw.norm2_w, nullptr, impl_->norm.get(), S, D, eps, 0);
+            run_sgemm(q_, impl_->norm.get(), bw.ff0w, bw.ff0b, impl_->ffn.get(), S, 2 * FF, D, 0);
+            run_glu(q_, impl_->ffn.get(), impl_->glu.get(), S, FF);
+            run_sgemm(q_, impl_->glu.get(), bw.ff2w, bw.ff2b, impl_->proj.get(), S, D, FF, 0);
+            run_layerscale_residual(q_, impl_->x.get(), impl_->proj.get(), bw.scale2, S, D);
+        }
+
+        run_norm(q_, impl_->x.get(), impl_->norm_out_w, impl_->norm_out_b, impl_->norm.get(), patches, D, eps, 2);
+        run_sgemm(q_, impl_->norm.get(), impl_->pout_w, impl_->pout_b, impl_->tokens_out.get(), patches, POD, D, 0);
+        q_.memcpy(impl_->host_tokens.data(), impl_->tokens_out.get(),
+                  static_cast<size_t>(patches) * static_cast<size_t>(POD) * sizeof(float));
+        q_.wait_and_throw();
+        check_async("video VAE tile decode");
+    } catch (...) {
+        quarantined_ = true;
+        throw;
+    }
+
+    const VideoVaeVolume vol =
+        video_vae_unpatchify(impl_->host_tokens.data(), 1, t_lat, h_lat, w_lat, cfg_.out_channels, cfg_.patch_size_t, cfg_.patch_size);
+    std::copy(vol.data.begin(), vol.data.end(), out_item);
+}
+
+void MiniMaxH3VideoVaeRunner::decode_tile(const float* z, int batch, int t_lat, int h_lat, int w_lat, float* out,
+                                          bool input_denormalized) {
+    video_vae_detail::check(!quarantined_, "runner was quarantined");
+    check_async("video VAE decode_tile entry");
+    video_vae_detail::check(z != nullptr && out != nullptr && batch > 0 && t_lat > 0 && h_lat > 0 && w_lat > 0,
+                            "invalid decode_tile arguments");
+    const int64_t patches64 = video_vae_detail::checked_mul_i64(
+        video_vae_detail::checked_mul_i64(t_lat, h_lat, "tile patches"), w_lat, "tile patches");
+    video_vae_detail::check(patches64 > 0 && patches64 <= impl_->max_tile_tokens, "tile exceeds max_tile_tokens");
+    const int patches = static_cast<int>(patches64);
+    const size_t in_item = static_cast<size_t>(cfg_.latent_channels) * static_cast<size_t>(patches);
+    const size_t out_item = static_cast<size_t>(cfg_.out_channels) * static_cast<size_t>(t_lat) * static_cast<size_t>(cfg_.patch_size_t) *
+                            static_cast<size_t>(h_lat) * static_cast<size_t>(cfg_.patch_size) * static_cast<size_t>(w_lat) *
+                            static_cast<size_t>(cfg_.patch_size);
+    for (int b = 0; b < batch; ++b)
+        run_one_item(z + static_cast<size_t>(b) * in_item, t_lat, h_lat, w_lat, out + static_cast<size_t>(b) * out_item,
+                     input_denormalized);
+}
+
+std::vector<VideoVaeVolume> MiniMaxH3VideoVaeRunner::decode_chunk_tiles(const VideoVaeVolume& chunk_latents, int first_tile,
+                                                                       int end_tile, bool input_denormalized) {
+    video_vae_detail::check(!quarantined_, "runner was quarantined");
+    check_async("video VAE decode_chunk_tiles entry");
+    video_vae_detail::check(chunk_latents.c() == cfg_.latent_channels, "chunk latent channel count mismatch");
+    const int h_lat = chunk_latents.h(), w_lat = chunk_latents.w();
+    const VideoVaeTileSplit ys = video_vae_split_tiles(h_lat * cfg_.patch_size, cfg_.tile_sample_min_height,
+                                                      cfg_.tile_sample_min_overlap_height, cfg_.patch_size);
+    const VideoVaeTileSplit xs = video_vae_split_tiles(w_lat * cfg_.patch_size, cfg_.tile_sample_min_width,
+                                                      cfg_.tile_sample_min_overlap_width, cfg_.patch_size);
+    const int rows = static_cast<int>(ys.starts.size()), cols = static_cast<int>(xs.starts.size());
+    const int total = rows * cols;
+    video_vae_detail::check(0 <= first_tile && first_tile <= end_tile && end_tile <= total, "spatial tile range out of bounds");
+    for (size_t i = 0; i < ys.starts.size(); ++i)
+        video_vae_detail::check(ys.starts[i] % cfg_.patch_size == 0 && ys.lengths[i] % cfg_.patch_size == 0,
+                                "spatial height tile not latent-aligned");
+    for (size_t i = 0; i < xs.starts.size(); ++i)
+        video_vae_detail::check(xs.starts[i] % cfg_.patch_size == 0 && xs.lengths[i] % cfg_.patch_size == 0,
+                                "spatial width tile not latent-aligned");
+
+    std::vector<VideoVaeVolume> out;
+    out.reserve(static_cast<size_t>(end_tile - first_tile));
+    for (int job = first_tile; job < end_tile; ++job) {
+        const int i = job / cols, j = job % cols;
+        const int h0 = ys.starts[static_cast<size_t>(i)] / cfg_.patch_size;
+        const int hh = ys.lengths[static_cast<size_t>(i)] / cfg_.patch_size;
+        const int w0 = xs.starts[static_cast<size_t>(j)] / cfg_.patch_size;
+        const int ww = xs.lengths[static_cast<size_t>(j)] / cfg_.patch_size;
+        const VideoVaeVolume sub = video_vae_crop(chunk_latents, 0, chunk_latents.t(), h0, h0 + hh, w0, w0 + ww);
+        VideoVaeVolume dec(chunk_latents.b(), cfg_.out_channels, chunk_latents.t() * cfg_.patch_size_t, hh * cfg_.patch_size,
+                           ww * cfg_.patch_size);
+        decode_tile(sub.data.data(), sub.b(), sub.t(), sub.h(), sub.w(), dec.data.data(), input_denormalized);
+        out.push_back(std::move(dec));
+    }
+    return out;
+}
+
+VideoVaeVolume MiniMaxH3VideoVaeRunner::decode(const float* latents, int batch, int t_lat, int h_lat, int w_lat,
+                                               bool apply_imagenet_denorm) {
+    video_vae_detail::check(!quarantined_, "runner was quarantined");
+    check_async("video VAE decode entry");
+    video_vae_detail::check(latents != nullptr && batch > 0 && t_lat > 0 && h_lat > 0 && w_lat > 0, "invalid decode arguments");
+    VideoVaeVolume z(batch, cfg_.latent_channels, t_lat, h_lat, w_lat);
+    std::copy_n(latents, z.size(), z.data.begin());
+    for (int b = 0; b < z.b(); ++b)
+        for (int c = 0; c < z.c(); ++c)
+            for (int t = 0; t < z.t(); ++t)
+                for (int h = 0; h < z.h(); ++h)
+                    for (int w = 0; w < z.w(); ++w)
+                        z.at(b, c, t, h, w) = z.at(b, c, t, h, w) * cfg_.latents_std[c] + cfg_.latents_mean[c];
+
+    VideoTemporalStitcher stitcher(cfg_, t_lat);
+    const VideoTemporalPlan& plan = stitcher.plan();
+    int rows = 1, cols = 1;
+    if (cfg_.use_tiling) {
+        const auto ys = video_vae_split_tiles(h_lat * cfg_.patch_size, cfg_.tile_sample_min_height,
+                                              cfg_.tile_sample_min_overlap_height, cfg_.patch_size);
+        const auto xs = video_vae_split_tiles(w_lat * cfg_.patch_size, cfg_.tile_sample_min_width,
+                                              cfg_.tile_sample_min_overlap_width, cfg_.patch_size);
+        rows = static_cast<int>(ys.starts.size());
+        cols = static_cast<int>(xs.starts.size());
+    }
+
+    for (int ci = 0; ci < plan.num_chunks; ++ci) {
+        const int l_clip = video_vae_chunk_latent_frames(plan, ci);
+        const int start = ci * plan.tokens_chunk_size;
+        VideoVaeVolume chunk_z(batch, cfg_.latent_channels, l_clip, h_lat, w_lat);
+        for (int b = 0; b < batch; ++b)
+            for (int c = 0; c < cfg_.latent_channels; ++c)
+                for (int t = 0; t < l_clip; ++t)
+                    for (int h = 0; h < h_lat; ++h)
+                        for (int w = 0; w < w_lat; ++w)
+                            chunk_z.at(b, c, t, h, w) = z.at(b, c, std::min(start + t, t_lat - 1), h, w);
+
+        VideoVaeVolume chunk_dec;
+        if (cfg_.use_tiling) {
+            const auto ys = video_vae_split_tiles(h_lat * cfg_.patch_size, cfg_.tile_sample_min_height,
+                                                  cfg_.tile_sample_min_overlap_height, cfg_.patch_size);
+            const auto xs = video_vae_split_tiles(w_lat * cfg_.patch_size, cfg_.tile_sample_min_width,
+                                                  cfg_.tile_sample_min_overlap_width, cfg_.patch_size);
+            auto tiles = decode_chunk_tiles(chunk_z, 0, rows * cols, true);
+            chunk_dec = video_vae_stitch_tiles(tiles, rows, cols, ys.overlaps, xs.overlaps);
+        } else {
+            // Untiled: one full-frame tile (respect max_tile_tokens limit).
+            const int64_t untiled_patches = video_vae_detail::checked_mul_i64(
+                video_vae_detail::checked_mul_i64(l_clip, h_lat, "untiled patches"), w_lat, "untiled patches");
+            video_vae_detail::check(t_lat >= 0 && untiled_patches > 0 && untiled_patches <= impl_->max_tile_tokens,
+                                    "untiled chunk exceeds max_tile_tokens; enable tiling");
+            chunk_dec = VideoVaeVolume(batch, cfg_.out_channels, l_clip * cfg_.patch_size_t, h_lat * cfg_.patch_size,
+                                       w_lat * cfg_.patch_size);
+            decode_tile(chunk_z.data.data(), batch, l_clip, h_lat, w_lat, chunk_dec.data.data(), true);
+        }
+        video_vae_detail::check(chunk_dec.h() == h_lat * cfg_.patch_size && chunk_dec.w() == w_lat * cfg_.patch_size,
+                                "decoded chunk spatial size mismatch");
+        stitcher.push(chunk_dec);
+    }
+    return stitcher.finish(apply_imagenet_denorm);
+}
+
+sycl::queue make_minimax_h3_video_vae_queue(const sycl::device& device, const std::shared_ptr<ltx25::AsyncErrorLatch>& latch) {
+    video_vae_detail::check(latch != nullptr, "queue needs a non-null AsyncErrorLatch");
+    const sycl::async_handler handler = ltx25::make_ltx25_async_handler(latch);
+    const sycl::context context(device, handler);
+    return sycl::queue(context, device, handler, sycl::property::queue::in_order{});
+}
+
+std::unique_ptr<MiniMaxH3VideoVaeRunner> make_minimax_h3_video_vae_runner(const sycl::queue& queue,
+                                                                         const std::string& index_json_path,
+                                                                         const MiniMaxH3VideoVaeConfig& config,
+                                                                         const MiniMaxH3VideoVaeOptions& options) {
+    return std::make_unique<MiniMaxH3VideoVaeRunner>(queue, index_json_path, config, options);
+}
+
+} // namespace b70::minimax_h3
+
+#endif // B70_SHARED_HOST_ONLY

@@ -1,5 +1,19 @@
 # Current Workspace State
 
+- Dec 28 (UTC) **Wave-60A — MiniMax-H3 M2 Full DiT Pipeline, `256-GRF` OpenCL C FA2 (`HD=128`) & FP32 Video/Audio VAEs (Block-0 `339.2 ms` `1.651×`; `2× B70` 50B `17.29 s/NFE` `0.26 GiB` RSS; `0/0/0` Spills; Post-Fix `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=W60A kimi=W60A astra=W60A carbon=W60A
+  - playbook: no-change(reused disjoint TUs, grf_size<128> SPMD, 256-GRF OpenCL C 2D block-read contract, AsyncErrorLatch quarantine)
+  - **Track A (Opus 5.6 + Astra 6.3 audited, `1 P0 / 3 P1 / 3 P2` fixed):** `minimax_h3_{types,dit,dit_tu,pipeline,pipeline_tu}` — fixed Wave-59 RoPE-96 (`(i, i+48)`), all-`RowMajor` default, `condition_proj`, 2-block `token_refiner`, `final_layer` unfused F16 lerp, dual `shift=12/3` 50-NFE Euler, `N`-card host-staged PP (`<= 64 MiB`).
+  - **Track C (`256-GRF` OpenCL C FA2 `HD=128`):** `arcane/include/kernels/video/{xe2_bf16_fa2_hd128_256grf.{cl,spv.hpp},xe2_video_l0_fa2.hpp}` (`BQ_SG=8, NK=6, WG=16 SGs, FA2_PV_2PLANE=0`, `1` kernel, `0/0/0` spills; fixed Astra P0 hook arg-order). Card-4 diag: `308.22 → 150.13 ms` (**`2.05×`, `71.5 TF/s`**).
+  - **Track B (Kimi K3.2 Flash + Carbon Pro audited, `2 P0 / 4 P1 / P2s` ALL fixed):** `minimax_h3_{video,audio}_vae.{hpp,tu.cpp}` — `585/585` Video + `914/914` Audio decoder tensors, strict FP32, fixed P0.1 `z_dev` H2D staging before `PackLatentKernel`, P0.2 RoPE `inv_freq` double-negation (matched `autoencoder_kl_minimax_h3.py:290`), P1.3 chunked/bounds-guarded `snake_params_to_dev`/`weight_norm_to_dev`, P1.4 `check_async()` + `quarantined_`, P1.5 checked 64-bit math, P1.6 `stitch_tiles` row/col uniformity, P2s (`bs` stride `17`, SLM check, safe `0.0f` factor, `posix_fadvise` `n > 0`, `split_tiles` `int64_t`, test tautology + RoPE/untiled/BF16 tests).
+  - **Disjoint `.so`s (`ocloc 26.44`, canonical IEEE-754 `-Werror`):** `dit` `22`, `pipeline` `4`, `te` `17`, `video_vae` `7`, `audio_vae` `8` — ALL **`0/0/0`** spills/priv/tb.
+  - **Live GPU (post-fix `TOTAL_NEW_GPU_FAULTS=0`):**
+    - Card-4 Real Block-0 A/B (`M=19,348`): ESIMD `560.11 ms` → L0 GEMM(`4×RM`) `508.12 ms` (`rel_l2=0`, `hash_eq=1`, `1.102×`) → **L0 GEMM + L0 FA2 `339.23 ms`** (`rel_l2=1.178e-3`, **`1.651×`**).
+    - Card-4 VAEs (`NEW_VAES=0`): Audio `[2,32,207]→[2,1,165600]` `load=146.4 ms`, **`dec=678.6 ms`** (`repeat=1, nan=0, freed=82.59%`); Video 1-tile `[1,24,7,16,16]→[1,3,28,256,256]` `load=1,899.8 ms`, **`dec=2,446.1 ms`** (`repeat=1, nan=0, dev_gib=9.37, freed=99.99%`; 105 tiles `2×=129.6 s`, `6×=44.0 s`).
+    - **`2× B70` (Cards 0, 1, `split=25`, `NEW_2X_DIT=0`):** `load=7.26 s` (`22.65/21.16 GiB`), **`pass1=17.27 s` / `pass2=17.29 s`** (`embed=14.6, tr=38.4, b0=8,208.5, b1=9,018.5, final=5.8 ms`), `repeat_v=1 repeat_a=1 nan=0`, `VmHWM=0.26 GiB`, `freed=99.68%/99.66%`. Projected `6× B70` (`3×` duet) **`~332.3 s/clip`** (`288.1` DiT + `44.0` Video VAE + `0.2` Audio VAE) — already beats legacy **`396.625 s/clip`** (`1.194×`) before Wave-60B VAE optimization!
+  - **Gates & CI:** ASan/UBSan `vae 931/931` (`33` throws), `dit_m2 40/40`, `m1 16/16`; `env-check` `88/0` & `11/0`; CI registered in `.github/workflows/repository-hygiene.yml`. Receipts: [`results/minimax-h3-m2-wave60a.md`](results/minimax-h3-m2-wave60a.md) and [`results/minimax-h3-m2-wave60a.json`](results/minimax-h3-m2-wave60a.json).
+  - **Next — Wave-60B:** `arcane_minimax_h3` CLI, build/release/HTTP/catalog wiring, optimize FP32 Video VAE (`2×=129.6 s → <30 s`) & Card-0/1 split balance, run live `2× B70` 50-NFE parity & `6× B70` benchmark beating `396.625 s/clip`.
+
 - Dec 28 (UTC) **Wave-59 — MiniMax-H3 M1 Foundation, `xe2_video_ops.hpp` G3 Graduation & `256-GRF` `M=19,348` Win (Real 50L TE `6/6` `183.6 MiB` RSS; Real Block-0 `256-GRF` `525.7 vs 570.7 ms`, `1.085×`, `0` Diffs; `0/0/0` Spills, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=W59 kimi=W59 astra=W59 carbon=W59
   - playbook: no-change(reused WideBf16Alias, grf_size<128>, disjoint TUs, 256-GRF OpenCL C opt-in)

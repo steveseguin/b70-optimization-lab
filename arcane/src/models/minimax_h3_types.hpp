@@ -20,12 +20,10 @@
 //   norms    norm1 and norm2 are RMSNorm over the hidden size WITH a weight. q_norm and k_norm have head_dim weights: they
 //            normalize every head on its own, unlike the all-heads norms of LTX 2.5. RoPE follows them. V has neither.
 //   mlp      fc2(silu(gate) * value); fc1 stores [gate ; value], the opposite of diffusers.
-//
-// NOT VERIFIED against the reference source, which was not readable when this was written:
-//   - that RoPE pairs (i, i + head_dim / 2) and that the 48 rotating pairs are time x 16, height x 16, width x 16 followed by 16
-//     fixed ones (build_minimax_h3_rope), and that the tables are BF16;
-//   - that y * gate is rounded before the addition (MiniMaxH3DitConfig::round_residual_product).
-// Shapes fit either way, so only a comparison with captured reference tensors can settle them.
+//   rope     rotates only the first 6 * rope_freq_dim = 96 of the 128 channels of a head, as pairs (i, i + 48): 16 time, 16 height
+//            and 16 width frequencies. Channels 96 .. 127 pass through. The tables are BF16, and both products of a rotation are
+//            rounded before they are added.
+// The rotation, its axis order and the rounded gate * y follow diffusers' transformer_minimax_h3.py (checked on 2026-12-28).
 
 #include "kernels/video/xe2_video_ops.hpp"
 
@@ -77,6 +75,7 @@ struct MiniMaxH3DitConfig {
     bool round_residual_product = true;
 
     int adaln_out_dim() const { return kMiniMaxH3AdalnParams * modalities * hidden; }       // 96768
+    int rope_half() const { return 3 * rope_freq_dim; }     // rotated pairs per head: 48
 
     void validate() const {
         using detail::require;
@@ -220,7 +219,7 @@ inline void minimax_h3_adaln_lerp_cpu(const float* table_1025x8, int table_rows,
     const MiniMaxH3TablePos p = minimax_h3_table_pos(t_norm, table_rows);
     const float* lo = table_1025x8 + detail::sz(p.row) * kRank;
     float c[kRank];
-    for (size_t k = 0; k < kRank; ++k) c[k] = p.frac >= 1.0f ? lo[kRank + k] : std::fma(lo[kRank + k] - lo[k], p.frac, lo[k]);
+    for (size_t k = 0; k < kRank; ++k) c[k] = p.frac >= 1.0f ? lo[kRank + k] : lo[k] + (lo[kRank + k] - lo[k]) * p.frac;
     for (size_t i = 0; i < detail::sz(out_dim); ++i) {
         float s = 0.0f;
         for (size_t k = 0; k < kRank; ++k) s = std::fma(w_outx8[i * kRank + k], c[k], s);
@@ -228,23 +227,23 @@ inline void minimax_h3_adaln_lerp_cpu(const float* table_1025x8, int table_rows,
     }
 }
 
-// out [tokens][ffn] = silu(gate) * value from x [tokens][gate ffn ; value ffn]. FP32 inside, one rounding to BF16.
+// out [tokens][ffn] = silu(gate) * value from x [tokens][gate ffn ; value ffn]. As in the reference, silu(gate) is a BF16 tensor.
 inline void minimax_h3_swiglu_cpu(const uint16_t* x, uint16_t* out, int tokens, int ffn) {
     detail::require(x && out && tokens > 0 && ffn > 0, "bad SwiGLU buffer");
     const size_t F = detail::sz(ffn);
     for (size_t t = 0; t < detail::sz(tokens); ++t)
         for (size_t d = 0; d < F; ++d) {
             const float g = vid::bf16_to_f32(x[t * 2 * F + d]), v = vid::bf16_to_f32(x[t * 2 * F + F + d]);
-            out[t * F + d] = vid::f32_to_bf16(g / (1.0f + std::exp(-g)) * v);
+            out[t * F + d] = vid::f32_to_bf16(vid::round_as<uint16_t>(g / (1.0f + std::exp(-g))) * v);
         }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// RoPE, one head: every head uses the same angles. See the note at the top about what is not verified.
+// RoPE, one head: every head uses the same angles. `half` pairs (i, i + half) rotate; the channels from 2 * half on do not.
 // ---------------------------------------------------------------------------------------------------------------------
 struct MiniMaxH3Rope {
     int tokens = 0;
-    int half = 0;                   // head_dim / 2
+    int half = 0;                   // MiniMaxH3DitConfig::rope_half()
     std::vector<uint16_t> cos, sin; // BF16 [tokens][half]
 };
 
@@ -253,12 +252,12 @@ inline MiniMaxH3Rope build_minimax_h3_rope(const MiniMaxH3DitConfig& c, std::spa
     c.validate();
     detail::require(!positions.empty() && positions.size() % 3 == 0 && positions.size() / 3 <= (size_t{1} << 24),
                     "RoPE positions must be [tokens][3]");
-    const size_t tokens = positions.size() / 3, half = detail::sz(c.head_dim / 2), n = detail::sz(c.rope_freq_dim);
+    const size_t tokens = positions.size() / 3, half = detail::sz(c.rope_half()), n = detail::sz(c.rope_freq_dim);
     std::vector<float> inv_freq(n);
     for (size_t f = 0; f < n; ++f) inv_freq[f] = 1.0f / std::pow(c.rope_theta, static_cast<float>(f) / static_cast<float>(n));
     MiniMaxH3Rope r{static_cast<int>(tokens), static_cast<int>(half), {}, {}};
-    r.cos.assign(tokens * half, vid::f32_to_bf16(1.0f));
-    r.sin.assign(tokens * half, vid::f32_to_bf16(0.0f));
+    r.cos.resize(tokens * half);
+    r.sin.resize(tokens * half);
     for (size_t t = 0; t < tokens; ++t)
         for (size_t axis = 0; axis < 3; ++axis)
             for (size_t f = 0; f < n; ++f) {
@@ -269,7 +268,7 @@ inline MiniMaxH3Rope build_minimax_h3_rope(const MiniMaxH3DitConfig& c, std::spa
     return r;
 }
 
-// Copies rows [first, first + count) of a one-head table to the [count][heads][half] layout launch_rope_split_half() reads.
+// Copies rows [first, first + count) of a one-head table to the [count][heads][half] layout launch_minimax_h3_rope_partial() reads.
 inline void expand_minimax_h3_rope(const std::vector<uint16_t>& table, int half, int heads, size_t first, size_t count, uint16_t* out) {
     const size_t h = detail::sz(half);
     for (size_t t = first; t < first + count; ++t)
@@ -277,9 +276,36 @@ inline void expand_minimax_h3_rope(const std::vector<uint16_t>& table, int half,
 }
 
 inline void check_minimax_h3_rope(const MiniMaxH3DitConfig& c, const MiniMaxH3Rope& r) {
-    const size_t elems = detail::sz(std::max(r.tokens, 0)) * detail::sz(c.head_dim / 2);
-    detail::require(r.tokens > 0 && r.half == c.head_dim / 2 && r.cos.size() == elems && r.sin.size() == elems,
+    const size_t elems = detail::sz(std::max(r.tokens, 0)) * detail::sz(c.rope_half());
+    detail::require(r.tokens > 0 && r.half == c.rope_half() && r.cos.size() == elems && r.sin.size() == elems,
                     "the RoPE table does not match the config");
+}
+
+// Checks the arguments of a partial rotation. Returns the number of vectors, tokens * heads.
+inline size_t check_minimax_h3_rope_partial(const uint16_t* x, const uint16_t* cos, const uint16_t* sin, int tokens, int heads, int head_dim,
+                                            int half) {
+    vid::detail::check_heads(tokens, heads, head_dim);
+    detail::require(x && cos && sin, "null RoPE buffer");
+    detail::require(half > 0 && int64_t{2} * half <= head_dim, "RoPE rotates more channels than a head has");
+    const size_t vectors = detail::sz(tokens) * detail::sz(heads);
+    const size_t x_bytes = vid::detail::checked_mul_sz(vectors, detail::sz(head_dim) * 2, "RoPE extent overflow");
+    const size_t table_bytes = vectors * detail::sz(half) * 2;         // smaller than x_bytes
+    detail::require(!vid::detail::ranges_overlap(x, x_bytes, cos, table_bytes) && !vid::detail::ranges_overlap(x, x_bytes, sin, table_bytes),
+                    "RoPE output overlaps its tables");
+    return vectors;
+}
+
+// Rotates x [tokens][heads][head_dim] in place: (a, b) = (x[i], x[i + half]) becomes (c a - s b, s a + c b) for i < half. The tables
+// are [tokens][heads][half].
+inline void minimax_h3_rope_partial_cpu(uint16_t* x, const uint16_t* cos, const uint16_t* sin, int tokens, int heads, int head_dim, int half) {
+    const size_t vectors = check_minimax_h3_rope_partial(x, cos, sin, tokens, heads, head_dim, half), n = detail::sz(half);
+    const auto mul = [](uint16_t p, uint16_t q) { return vid::round_as<uint16_t>(vid::bf16_to_f32(p) * vid::bf16_to_f32(q)); };
+    for (size_t v = 0; v < vectors; ++v, x += head_dim, cos += n, sin += n)
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t a = x[i], b = x[i + n];
+            x[i] = vid::f32_to_bf16(mul(cos[i], a) - mul(sin[i], b));
+            x[i + n] = vid::f32_to_bf16(mul(sin[i], a) + mul(cos[i], b));
+        }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -423,15 +449,46 @@ inline void check_minimax_h3_inputs(const MiniMaxH3DitConfig& c, const MiniMaxH3
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The block. The CPU reference and the card execute exactly this sequence. cos and sin are [tokens][heads][head_dim / 2]. Every
-// projection is followed by an elementwise op, which the Level Zero GEMM path relies on.
+// The block. The CPU reference and the card execute exactly this sequence. cos and sin are [tokens][heads][rope_half()]. Every
+// projection is followed by an elementwise op, which the Level Zero paths rely on.
 // ---------------------------------------------------------------------------------------------------------------------
+// s.norm <- attention(s.norm). The token refiner has no RoPE: null tables.
+template <class Ops>
+void run_minimax_h3_attention(Ops& ops, const MiniMaxH3DitConfig& c, const MiniMaxH3BlockWeights& w, int M, const uint16_t* cos,
+                              const uint16_t* sin, const MiniMaxH3Scratch& s) {
+    using detail::sz;
+    const size_t d = sz(c.hidden), inner = sz(c.inner);
+    for (int first = 0; first < M; first += s.gemm_rows) {
+        const int rows = std::min(s.gemm_rows, M - first);
+        ops.gemm(s.norm + sz(first) * d, {w.qkv, w.layouts.qkv}, nullptr, s.wide, rows, 3 * c.inner, c.hidden);
+        ops.split_qkv(s.wide, s.q + sz(first) * inner, s.k + sz(first) * inner, s.v + sz(first) * inner, rows, c.inner);
+    }
+    ops.rms_norm(s.q, w.q_norm, s.q, M * c.heads, c.head_dim, c.qk_norm_eps);
+    ops.rms_norm(s.k, w.k_norm, s.k, M * c.heads, c.head_dim, c.qk_norm_eps);
+    if (cos)
+        for (uint16_t* x : {s.q, s.k}) ops.rope(x, cos, sin, M, c.heads, c.head_dim, c.rope_half());
+    ops.attention(s.q, s.k, s.v, s.attn, M, c.heads, c.head_dim);
+    ops.gemm(s.attn, {w.out, w.layouts.out}, nullptr, s.norm, M, c.hidden, c.inner);
+}
+
+// s.norm <- mlp(s.norm)
+template <class Ops>
+void run_minimax_h3_mlp(Ops& ops, const MiniMaxH3DitConfig& c, const MiniMaxH3BlockWeights& w, int M, const MiniMaxH3Scratch& s) {
+    for (int first = 0; first < M; first += s.gemm_rows) {
+        const int rows = std::min(s.gemm_rows, M - first);
+        uint16_t* x = s.norm + detail::sz(first) * detail::sz(c.hidden);
+        ops.gemm(x, {w.fc1, w.layouts.fc1}, nullptr, s.wide, rows, 2 * c.ffn, c.hidden);
+        ops.swiglu(s.wide, s.ff, rows, c.ffn);
+        ops.gemm(s.ff, {w.fc2, w.layouts.fc2}, nullptr, x, rows, c.hidden, c.ffn);
+    }
+}
+
 template <class Ops>
 void run_minimax_h3_block(Ops& ops, const MiniMaxH3DitConfig& c, const MiniMaxH3BlockWeights& w, const MiniMaxH3BlockInputs& in,
                           const float* t_table, const uint16_t* cos, const uint16_t* sin, const MiniMaxH3Scratch& s) {
     using detail::sz;
     const int M = in.tokens, D = c.hidden;
-    const size_t d = sz(D), inner = sz(c.inner);
+    const size_t d = sz(D);
     for (size_t i = 0; i < in.timesteps.size(); ++i)
         ops.adaln_proj(t_table, c.adaln_table_rows, in.timesteps[i], w.adaln_w, w.adaln_b, c.adaln_out_dim(),
                        s.modulation + i * sz(c.adaln_out_dim()));
@@ -448,29 +505,12 @@ void run_minimax_h3_block(Ops& ops, const MiniMaxH3DitConfig& c, const MiniMaxH3
         for (const MiniMaxH3Segment& g : in.segments)
             ops.residual(in.x + sz(g.first) * d, s.norm + sz(g.first) * d, param(g, first + 2), g.count, D, c.round_residual_product);
     };
-    const auto in_passes = [&](auto&& fn) {
-        for (int first = 0; first < M; first += s.gemm_rows) fn(sz(first), std::min(s.gemm_rows, M - first));
-    };
 
     normalize(w.norm1, 0);
-    in_passes([&](size_t first, int rows) {
-        ops.gemm(s.norm + first * d, {w.qkv, w.layouts.qkv}, s.wide, rows, 3 * c.inner, D);
-        ops.split_qkv(s.wide, s.q + first * inner, s.k + first * inner, s.v + first * inner, rows, c.inner);
-    });
-    ops.rms_norm(s.q, w.q_norm, s.q, M * c.heads, c.head_dim, c.qk_norm_eps);
-    ops.rms_norm(s.k, w.k_norm, s.k, M * c.heads, c.head_dim, c.qk_norm_eps);
-    ops.rope(s.q, cos, sin, M, c.heads, c.head_dim);
-    ops.rope(s.k, cos, sin, M, c.heads, c.head_dim);
-    ops.attention(s.q, s.k, s.v, s.attn, M, c.heads, c.head_dim);
-    ops.gemm(s.attn, {w.out, w.layouts.out}, s.norm, M, D, c.inner);
+    run_minimax_h3_attention(ops, c, w, M, cos, sin, s);
     residual(0);
-
     normalize(w.norm2, 3);
-    in_passes([&](size_t first, int rows) {
-        ops.gemm(s.norm + first * d, {w.fc1, w.layouts.fc1}, s.wide, rows, 2 * c.ffn, D);
-        ops.swiglu(s.wide, s.ff, rows, c.ffn);
-        ops.gemm(s.ff, {w.fc2, w.layouts.fc2}, s.norm + first * d, rows, D, c.ffn);
-    });
+    run_minimax_h3_mlp(ops, c, w, M, s);
     residual(3);
 }
 
@@ -484,7 +524,9 @@ struct MiniMaxH3CpuOps {
         minimax_h3_adaln_lerp_cpu(table, table_rows, t, wf.data(), bf.data(), out_dim, of.data());
         std::transform(of.begin(), of.end(), out, vid::f32_to_bf16);
     }
-    void gemm(const uint16_t* a, vid::Bf16Weights w, uint16_t* out, int m, int n, int k) { vid::cpu_bf16_gemm(a, w, nullptr, out, m, n, k); }
+    void gemm(const uint16_t* a, vid::Bf16Weights w, const uint16_t* bias, uint16_t* out, int m, int n, int k) {
+        vid::cpu_bf16_gemm(a, w, bias, out, m, n, k);
+    }
     void split_qkv(const uint16_t* qkv, uint16_t* q, uint16_t* k, uint16_t* v, int tokens, int inner) {
         const size_t n = detail::sz(inner);
         for (size_t t = 0; t < detail::sz(tokens); ++t, qkv += 3 * n) {
@@ -502,8 +544,8 @@ struct MiniMaxH3CpuOps {
     void residual(uint16_t* x, const uint16_t* y, const vid::FrameParam& gate, int tokens, int dim, bool round_product) {
         vid::cpu_gated_residual_add(x, y, gate, tokens, dim, round_product);
     }
-    void rope(uint16_t* x, const uint16_t* cos, const uint16_t* sin, int tokens, int heads, int head_dim) {
-        vid::cpu_apply_rope_split_half(x, cos, sin, tokens, heads, head_dim);
+    void rope(uint16_t* x, const uint16_t* cos, const uint16_t* sin, int tokens, int heads, int head_dim, int half) {
+        minimax_h3_rope_partial_cpu(x, cos, sin, tokens, heads, head_dim, half);
     }
     void attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int tokens, int heads, int head_dim) {
         vid::cpu_bidir_attn(q, k, v, nullptr, out, tokens, tokens, heads, head_dim);
@@ -517,7 +559,7 @@ inline void run_minimax_h3_block_cpu_ref(const MiniMaxH3DitConfig& c, const Mini
     c.validate();
     check_minimax_h3_inputs(c, in);
     check_minimax_h3_rope(c, rope);
-    detail::require(t_table && w.qkv && w.out && w.q_norm && w.k_norm && w.fc1 && w.fc2 && w.adaln_w && w.adaln_b,
+    detail::require(t_table && w.qkv && w.out && w.q_norm && w.k_norm && w.norm1 && w.norm2 && w.fc1 && w.fc2 && w.adaln_w && w.adaln_b,
                     "null MiniMax-H3 block weight or timestep table");
     detail::require(rope.tokens == in.tokens, "the RoPE table is for another token count");
     std::vector<std::vector<uint16_t>> memory;
@@ -525,7 +567,7 @@ inline void run_minimax_h3_block_cpu_ref(const MiniMaxH3DitConfig& c, const Mini
     MiniMaxH3Scratch s;
     plan_minimax_h3_scratch(c, {in.tokens, static_cast<int>(in.timesteps.size()), gemm_rows}, s, take);
     uint16_t *cos = nullptr, *sin = nullptr;
-    const size_t tokens = detail::sz(in.tokens), row = detail::sz(c.inner / 2);
+    const size_t tokens = detail::sz(in.tokens), row = detail::sz(c.heads) * detail::sz(rope.half);
     take(cos, tokens * row);
     take(sin, tokens * row);
     expand_minimax_h3_rope(rope.cos, rope.half, c.heads, 0, tokens, cos);
