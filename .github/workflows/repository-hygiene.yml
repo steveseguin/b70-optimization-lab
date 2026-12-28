@@ -1110,6 +1110,18 @@ jobs:
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iarcane/include/runtime arcane/tests/test_vram_cap_cpu.cpp -o /tmp/test_vram_cap_cpu
           /tmp/test_vram_cap_cpu
+      - name: Test Wave-51 xetile16_v0 registry Pilot #2 and Intel Xe kernel gates on CPU
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -Iarcane/include arcane/tests/test_xetile16_v0_registry_cpu.cpp -o /tmp/test_xetile16_v0_registry_cpu
+          /tmp/test_xetile16_v0_registry_cpu
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders arcane/tests/test_xetile16_v0_pilot2_cpu.cpp -o /tmp/test_xetile16_v0_pilot2_cpu
+          /tmp/test_xetile16_v0_pilot2_cpu
+          python3 -B arcane/tests/arcane_kernel_gate.py g0-validate arcane/include/kernels/registry/pilot1_g0_manifest.json
+          python3 -B arcane/tests/arcane_kernel_gate.py g0-validate arcane/include/kernels/registry/pilot2_g0_manifest.json
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --strict-allowlist
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist arcane/include/kernels/registry/xetile16_v0.hpp
+          python3 -B arcane/tests/test_arcane_kernel_gate.py
 
   windows-engine-pipe:
     runs-on: windows-latest

@@ -205,3 +205,67 @@ cost real time to learn:
   `experiments/qwen38-27b-b70/notes/2026-09-19-noswap-launcher-change.md`
   and run every `run:` line of `.github/workflows/guides.yml` locally.
 
+---
+
+## Archived from `AGENTS.md` (Wave-51, 2026-12-28)
+
+The blocks below were moved out of `AGENTS.md` on 2026-12-28 to keep it under size limits. Each block's text is
+preserved verbatim (only a relative Markdown link prefix was adjusted for this file's `docs/` location).
+
+### Rolling Upstream And Optimization Overlay Policy (archived 2026-12-28)
+
+Active development starts from the newest available upstream code. A mutable
+tag such as `nightly` must be pulled and resolved again at the start of active
+runtime work; an older digest-pinned image is a historical reproduction anchor,
+not the current nightly merely because its tag contains that word. Record the
+source tag, registry manifest digest, local image ID, image creation time,
+upstream source commit, and runtime package versions before launching a model.
+
+Treat the lab's accepted optimizations as a maintained overlay on that moving
+upstream base:
+
+- inventory source patches separately from environment, launcher, topology,
+  cache, and compilation settings;
+- check whether upstream already contains each accepted change before applying
+  it again;
+- rebase or reapply still-needed accepted patches onto the newest base and
+  rerun their mechanism, correctness, and performance gates;
+- never silently drop a useful patch because it conflicts. Preserve the patch
+  and record whether upstream superseded it, it was ported, it is temporarily
+  blocked, or it failed a new gate;
+- keep negative, unsafe, diagnostic-only, and default-off patches as historical
+  artifacts, but do not promote them into the current overlay without a new
+  qualification;
+- preserve every prior high score under its exact old identity. A slower run on
+  newer code is regression evidence, not permission to lower or overwrite the
+  captured frontier.
+
+Promotion on a refreshed base requires a full benchmark-identity diff against
+the last known-good run, the same quality/canary bar, and matched performance
+checks. Run by the resolved immutable digest after the pull so a moving tag
+cannot change during a campaign.
+
+### October 10 Verifier Pin Audit (archived 2026-12-28)
+
+- The [October 10 verifier audit](../audits/repository-cleanup/2026-10-10/pin-audit.md)
+  classifies all 231 historical mismatches: 230 clients have exact recovered
+  verifier versions and one inconsistent client remains blocked. CI uses
+  `--historical-manifest audits/repository-cleanup/2026-10-10/pin-audit.json`
+  to check those exact identities and reject new drift. Keep the raw check's
+  failure visible; do not replace frozen pins with current hashes or treat
+  review copies as qualified replay packets.
+
+### Two-Card Host Settings and MiniMax-H3 Memory Guard (2026-10-03, archived 2026-12-28)
+
+Owner-approved host settings on the two-card host, as of 2026-10-03:
+`vm.swappiness=1` (`/etc/sysctl.d/90-b70-swappiness.conf`); `earlyoom` as a
+low-memory backstop (`/etc/default/earlyoom`); automatic kernel and GPU-firmware
+upgrades switched off (`/etc/apt/apt.conf.d/51b70-no-auto-kernel`); kernel
+7.0.0-38 with 7.0.0-31 kept as the fallback. On that 15 GiB machine one
+host-memory-heavy job runs at a time, never beside a build container, and
+MiniMax-H3 GPU work goes only through
+`experiments/minimax-h3-b70/scripts/smoke_h3.sh` (its memory watchdog is not
+optional). The `steve-b70s` host's approved workarounds (offlined memory blocks,
+the deepest CPU idle state disabled) are in
+`docs/host-stability-and-fault-diagnosis.md`.
+

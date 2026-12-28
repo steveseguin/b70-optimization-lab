@@ -1,6 +1,6 @@
 {
   "schema": "arcane-xe-oracle-registry-v0",
-  "status": "experimental",
+  "status": "stable",
   "note": "Numerics namespace is intentionally independent of layout_id versioning (docs/intel-xe-kernel-blueprint.md §4.2).",
   "oracles": [
     {
@@ -115,6 +115,23 @@
       "observed_max_rel_l2": {
         "vs_exact_fp32": 0.000291,
         "source": "results/muse-glimmer-1x-wave2am.md"
+      },
+      "called_lossless": false
+    },
+    {
+      "oracle_id": "qwen4_iq3_iq12_moe_dpas",
+      "mode": "LOSSY",
+      "reference": "Raw-GGUF grouped I-quant MoE readers of xe2_iquant_gguf.hpp (Lossless path: FP32 activations, raw unpermuted weights)",
+      "input_domain": "xe2_iq3_moe_dpas_m8 (IQ3_S, IQ3_XXS) and xe2_iq12_moe_dpas_m8 (IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S); 1<=M<=8, 1<=top_k<=8, E=2048, FF in {256, 512}; unit-variance Gaussian + heavy-tail outlier activations clamped to FP16 max 65504",
+      "act_dtype": "fp16_clamped_65504",
+      "error_metric": "rel_l2",
+      "error_bound": 0.001,
+      "error_bound_status": "declared_limit_unmeasured",
+      "observed_max_rel_l2": null,
+      "observed_min_cosine": {
+        "value": 0.99999993,
+        "types": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M (rel_l2 unavailable; IQ1_S has no recorded measurement)",
+        "source": "notes/2026-12-06-master-tracker-and-north-star.md:487,523"
       },
       "called_lossless": false
     }

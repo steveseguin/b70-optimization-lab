@@ -1,5 +1,5 @@
 #pragma once
-// @status: experimental (Pilot #1 — 1 internal consumer: Muse Glimmer 1.5; see docs/intel-xe-kernel-blueprint.md §7–§8)
+// @status: stable (Pilot #2 — 2+ internal consumers: muse_glimmer, qwen4; also shared by qwen35/deepseek41 via xe2_iq{3,12}_moe_dpas_m8.hpp; see docs/intel-xe-kernel-blueprint.md §7–§8)
 //
 // Pure-CPU C++20 descriptor & bijective 16x256 tile-permutation registry for Intel Xe2 (BMG-G31).
 // Isolation contract (G1):

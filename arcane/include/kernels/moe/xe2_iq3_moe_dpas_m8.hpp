@@ -3,6 +3,7 @@
 // Prototype SHA256 2ecf4ef26dbcc4bd196fb62324dbc8b3883cba59b58e9856324a3724daae86b5.
 // Each weight band is permuted in place. One in-order queue shares the K-quant
 // workspace between layers and between eight-row slices of a wider prefill.
+#include "kernels/registry/xetile16_v0.hpp"
 #include "xe2_iquant_gguf.hpp"
 #include "xe2_kquant_moe_dpas_m8.hpp"
 
@@ -17,6 +18,12 @@ namespace es  = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
 using hf = sycl::half;
+// 16x256 tile descriptors and halfword map (@status: stable, Pilot #2).
+namespace xt16 = b70::kernels::registry::xetile16_v0;
+
+static_assert(GGML_IQ3_S == xt16::kGgmlIq3S && GGML_IQ3_XXS == xt16::kGgmlIq3Xxs);
+static_assert(xt16::block_bytes_per_256(GGML_IQ3_S) == 110 && xt16::block_bytes_per_256(GGML_IQ3_XXS) == 98);
+
 struct MoeIq3ScratchM8 : kquant_moe_dpas::MoeDpasScratchM8 {
     const uint32_t* d_iq3s_hf;
     const uint32_t* d_iq3xxs_hf;
@@ -27,9 +34,7 @@ using kquant_moe_dpas::launch_fused_dedup_packx_m8;
 using kquant_moe_dpas::launch_moe_slot_reduce;
 
 inline constexpr size_t block_bytes(uint32_t wtype) {
-    if (wtype == GGML_IQ3_S)   return 110u;
-    if (wtype == GGML_IQ3_XXS) return 98u;
-    return 0u;
+    return wtype == GGML_IQ3_S || wtype == GGML_IQ3_XXS ? xt16::block_bytes_per_256(wtype) : 0u;
 }
 
 inline constexpr size_t xmx_tile_bytes(uint32_t wtype) {
@@ -62,6 +67,8 @@ inline constexpr size_t kIq3xxsOffQsDw   = 0u;
 inline constexpr size_t kIq3xxsOffSvDw   = 256u;
 inline constexpr size_t kIq3xxsOffDHw    = 768u;
 inline constexpr size_t kIq3xxsTileDw    = 392u;
+
+static_assert(xt16::tile_dw(GGML_IQ3_S) == kIq3sTileDw && xt16::tile_dw(GGML_IQ3_XXS) == kIq3xxsTileDw);
 
 template <uint32_t WType>
 constexpr size_t raw_halfword_for_xmx(size_t packed_hw, size_t nb) {
@@ -109,6 +116,30 @@ constexpr size_t raw_halfword_for_xmx(size_t packed_hw, size_t nb) {
     }
     return (row * nb + b) * kBlockHw + field;
 }
+
+// The arithmetic above mirrors xt16::raw_pos instead of calling it: raw_pos splits the tile into other segments, and
+// calling it changes the ISA of every Convert*BandKernel. This proves the two maps equal across legal nb values
+// (1..9 covering K=256..2304), so a change on either side (or a hardcoded nb) fails to compile.
+template <uint32_t WType, auto Map>
+consteval bool matches_xetile16_v0() {
+    constexpr size_t kBlockHw = xt16::block_hw(WType);
+    constexpr size_t kTileHw  = static_cast<size_t>(xt16::kTileRows) * kBlockHw;
+    if (kTileHw == 0) return false;
+    for (size_t nb = 1; nb <= 3; ++nb) {
+        for (size_t i = 0; i < nb * kTileHw; ++i) {
+            const auto p = xt16::raw_pos(WType, i % kTileHw);
+            if (!xt16::valid_raw_pos(p) || Map(i, nb) != (p.row * nb + i / kTileHw) * kBlockHw + p.field) return false;
+        }
+    }
+    constexpr size_t kMaxNb = 9;
+    for (size_t i : {size_t{0}, kTileHw - 1, kTileHw, 4 * kTileHw + kBlockHw, (kMaxNb - 1) * kTileHw + kTileHw - 1}) {
+        const auto p = xt16::raw_pos(WType, i % kTileHw);
+        if (!xt16::valid_raw_pos(p) || Map(i, kMaxNb) != (p.row * kMaxNb + i / kTileHw) * kBlockHw + p.field) return false;
+    }
+    return true;
+}
+static_assert(matches_xetile16_v0<GGML_IQ3_S, raw_halfword_for_xmx<GGML_IQ3_S>>());
+static_assert(matches_xetile16_v0<GGML_IQ3_XXS, raw_halfword_for_xmx<GGML_IQ3_XXS>>());
 
 template <uint32_t WType, bool Inverse>
 struct ConvertIq3BandKernel {

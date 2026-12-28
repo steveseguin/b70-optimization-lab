@@ -2,6 +2,7 @@
 // Qwen4 balanced/speed grouped IQ1/IQ2 MoE. Carbon Pro's Wave-15O base kernels
 // use FP16 grid quads and hardware prefetch. Source SHA256
 // 178d52c8ca2f2179b958b1e2e64dcc399ed0f8e2e09d02215792ef6e3e5ff07d.
+#include "kernels/registry/xetile16_v0.hpp"
 #include "xe2_iq3_moe_dpas_m8.hpp"
 
 #include <array>
@@ -15,6 +16,14 @@ namespace es  = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
 using hf = sycl::half;
+// 16x256 tile descriptors and halfword map (@status: stable, Pilot #2).
+namespace xt16 = b70::kernels::registry::xetile16_v0;
+
+static_assert(GGML_IQ2_S == xt16::kGgmlIq2S && GGML_IQ2_XS == xt16::kGgmlIq2Xs && GGML_IQ2_XXS == xt16::kGgmlIq2Xxs &&
+              GGML_IQ1_M == xt16::kGgmlIq1M && GGML_IQ1_S == xt16::kGgmlIq1S);
+static_assert(xt16::block_bytes_per_256(GGML_IQ1_S) == 50 && xt16::block_bytes_per_256(GGML_IQ1_M) == 56 &&
+              xt16::block_bytes_per_256(GGML_IQ2_XXS) == 66 && xt16::block_bytes_per_256(GGML_IQ2_XS) == 74 &&
+              xt16::block_bytes_per_256(GGML_IQ2_S) == 82);
 
 struct MoeIq12ScratchM8 : kquant_moe_dpas::MoeDpasScratchM8 {
     const uint32_t* d_iq2s_hf;
@@ -37,12 +46,7 @@ inline constexpr bool is_iq12_dpas_type(uint32_t wtype) {
 }
 
 inline constexpr size_t block_bytes(uint32_t wtype) {
-    if (wtype == GGML_IQ1_S)   return 50u;
-    if (wtype == GGML_IQ1_M)   return 56u;
-    if (wtype == GGML_IQ2_XXS) return 66u;
-    if (wtype == GGML_IQ2_XS)  return 74u;
-    if (wtype == GGML_IQ2_S)   return 82u;
-    return 0u;
+    return is_iq12_dpas_type(wtype) ? xt16::block_bytes_per_256(wtype) : 0u;
 }
 
 inline constexpr size_t xmx_tile_bytes(uint32_t wtype) {
@@ -106,16 +110,14 @@ inline constexpr size_t kIq1sOffQhDw     = 128u;
 inline constexpr size_t kIq1sOffDHw      = 384u;
 inline constexpr size_t kIq1sTileDw      = 200u;
 
+static_assert(xt16::tile_dw(GGML_IQ2_S) == kIq2sTileDw && xt16::tile_dw(GGML_IQ2_XS) == kIq2xsTileDw &&
+              xt16::tile_dw(GGML_IQ2_XXS) == kIq2xxsTileDw && xt16::tile_dw(GGML_IQ1_M) == kIq1mTileDw &&
+              xt16::tile_dw(GGML_IQ1_S) == kIq1sTileDw);
+
 template <uint32_t WType>
 inline constexpr size_t tile_dw() {
-    if constexpr (WType == GGML_IQ2_S)        return kIq2sTileDw;
-    else if constexpr (WType == GGML_IQ2_XS)  return kIq2xsTileDw;
-    else if constexpr (WType == GGML_IQ2_XXS) return kIq2xxsTileDw;
-    else if constexpr (WType == GGML_IQ1_S)   return kIq1sTileDw;
-    else {
-        static_assert(WType == GGML_IQ1_M);
-        return kIq1mTileDw;
-    }
+    static_assert(is_iq12_dpas_type(WType));
+    return xt16::tile_dw(WType);
 }
 
 template <uint32_t WType>
@@ -193,6 +195,13 @@ constexpr size_t raw_halfword_for_xmx(size_t packed_hw, size_t nb) {
     }
     return (row * nb + b) * kBlockHw + field;
 }
+
+// Proof that the map equals xt16::raw_pos; see matches_xetile16_v0 for why it is not a call.
+static_assert(iq3_moe_dpas::matches_xetile16_v0<GGML_IQ2_S, raw_halfword_for_xmx<GGML_IQ2_S>>());
+static_assert(iq3_moe_dpas::matches_xetile16_v0<GGML_IQ2_XS, raw_halfword_for_xmx<GGML_IQ2_XS>>());
+static_assert(iq3_moe_dpas::matches_xetile16_v0<GGML_IQ2_XXS, raw_halfword_for_xmx<GGML_IQ2_XXS>>());
+static_assert(iq3_moe_dpas::matches_xetile16_v0<GGML_IQ1_M, raw_halfword_for_xmx<GGML_IQ1_M>>());
+static_assert(iq3_moe_dpas::matches_xetile16_v0<GGML_IQ1_S, raw_halfword_for_xmx<GGML_IQ1_S>>());
 
 template <uint32_t WType, bool Inverse>
 struct ConvertIq12BandKernel {
