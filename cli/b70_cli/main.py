@@ -1651,7 +1651,19 @@ def _cmd_video_minimax_h3(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd))
         return 0
-    return subprocess.run(cmd, shell=False).returncode
+    return subprocess.run(cmd, shell=False, env=_video_child_env(bin_path)).returncode
+
+
+def _video_child_env(bin_path: Path) -> dict[str, str] | None:
+    if WINDOWS:
+        return None
+    lib_dir = Path(bin_path).resolve().parent.parent / "lib"
+    if not lib_dir.is_dir():
+        return None
+    env = dict(os.environ)
+    prev = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = str(lib_dir) + (os.pathsep + prev if prev else "")
+    return env
 
 
 def cmd_video(args: argparse.Namespace) -> int:
@@ -1699,7 +1711,7 @@ def cmd_video(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd))
         return 0
-    return subprocess.run(cmd, shell=False).returncode
+    return subprocess.run(cmd, shell=False, env=_video_child_env(bin_path)).returncode
 
 
 def build_parser() -> argparse.ArgumentParser:

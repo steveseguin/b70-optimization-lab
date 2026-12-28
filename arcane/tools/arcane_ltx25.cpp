@@ -13,6 +13,14 @@
 #include "ltx25_e2e.hpp"
 #include <sycl/sycl.hpp>
 
+// Admission uses the real model planners, but this tool still compiles no device kernels.
+#define B70_SHARED_HOST_ONLY
+#include "ltx25_audio_vae.hpp"
+#include "ltx25_model.hpp"
+#include "ltx25_text_enc.hpp"
+#include "ltx25_video_vae.hpp"
+#undef B70_SHARED_HOST_ONLY
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -624,6 +632,52 @@ struct Backends {
 
 double ms_between(Clock::time_point from, Clock::time_point to) { return std::chrono::duration<double, std::milli>(to - from).count(); }
 
+lx::Ltx25E2eFootprint shape_footprint(const lx::Ltx25E2eConfig& cfg) {
+    using lx::detail::checked_add;
+    using lx::detail::checked_mul;
+    using lx::detail::checked_sum;
+    lx::Ltx25E2eFootprint f;
+    const lx::Ltx25ModelConfig model;
+    const lx::Ltx25E2eDitLimits dit_limits = cfg.dit_limits();
+    const lx::Ltx25ModelLimits model_limits{dit_limits.frames, dit_limits.v_tokens, dit_limits.a_tokens, kMaxPromptTokens, dit_limits.ff_rows};
+    const lx::Ltx25ModelWorkspace workspace = lx::plan_ltx25_model_workspace(model_limits, model);
+    f.dit_block = checked_mul(2, lx::ltx25_av_block_elems(model.block, b70::kernels::video::WeightLayout::Vnni16));
+    f.dit_non_block = checked_mul(2, lx::ltx25_non_block_elems(model, b70::kernels::video::WeightLayout::Vnni16));
+    f.dit_workspace = checked_add(checked_mul(2, workspace.card), lx::kLtx25UploadChunk);
+    f.dit_head_workspace = checked_mul(2, workspace.head_extra);
+
+    // text_card_bytes includes the temporary states, projection input and output allocated by encode().
+    const lx::Ltx25GemmaConfig text;
+    f.text_single = lx::ltx25_text_card_bytes(text, 0, text.n_layers, true, kMaxPromptTokens).total();
+    f.text_first = lx::ltx25_text_card_bytes(text, 0, lx::kLtx25E2eTextSplit, true, kMaxPromptTokens).total();
+    f.text_second = lx::ltx25_text_card_bytes(text, lx::kLtx25E2eTextSplit, text.n_layers, false, kMaxPromptTokens).total();
+
+    const lx::Ltx25UpscalerConfig up_cfg;
+    const lx::Ltx25LatentGrid up_grid{cfg.stage_a_frames, cfg.stage_a_h, cfg.stage_a_w};
+    lx::check_ltx25_upscaler_grid(up_cfg, up_grid);
+    lx::Ltx25UpscalerNet up_net(up_cfg);
+    const uint64_t cells = lx::detail::to_u64(up_grid.cells());
+    const uint64_t output_cells = checked_mul(4, cells);
+    const uint64_t rounded_rows = checked_mul(checked_add(output_cells, 31) / 32, 32);
+    const uint64_t conv_rows = std::min<uint64_t>(2048, rounded_rows);       // Ltx25UpscalerOptions defaults
+    uint64_t patch_elems = 0;
+    up_net.visit([&](const lx::Ltx25Conv& c) { patch_elems = std::max(patch_elems, checked_mul(conv_rows, lx::detail::to_u64(c.gemm_k()))); },
+                 [](const lx::Ltx25GroupNorm&) {});
+    const auto align_bf16 = [](uint64_t elems) { return lx::ltx25_align64(checked_mul(elems, 2)) / 2; };
+    const uint64_t scratch = align_bf16(lx::ltx25_upscaler_scratch_elems(up_cfg, up_grid));
+    const uint64_t channels = lx::detail::to_u64(up_cfg.in_channels), groups = lx::detail::to_u64(up_cfg.groups);
+    const uint64_t part_floats = checked_mul(checked_add(checked_add(output_cells, 127) / 128, 1), checked_mul(groups, 2));
+    const uint64_t bf16_elems = checked_sum(checked_mul(3, scratch), align_bf16(patch_elems),
+                                            checked_add(align_bf16(checked_mul(checked_mul(5, cells), channels)), 32));
+    f.upscaler = checked_sum(lx::ltx25_upscaler_weight_bytes(up_cfg, lx::Ltx25ConvLayout::Packed), checked_mul(2, bf16_elems),
+                             checked_mul(4, part_floats));
+
+    const lx::Ltx25LatentGrid video_grid{cfg.stage_b_frames, cfg.stage_b_h, cfg.stage_b_w};
+    f.video_vae = lx::plan_ltx25_video_vae({}, lx::ltx25_video_vae_capacity({}, video_grid)).total();
+    f.audio_vae = lx::plan_ltx25_audio_vae_memory({}, cfg.audio_frames).device_bytes;
+    return f;
+}
+
 JsonObject run(const Cli& cli) {
     lx::Ltx25E2eConfig cfg = cli.cfg;
     const std::vector<int> tokens = read_tokens_file(cli.tokens_file);
@@ -636,8 +690,11 @@ JsonObject run(const Cli& cli) {
     cfg.validate();
     std::vector<uint64_t> free_before;
     for (const sycl::device& d : cards.devices) free_before.push_back(free_vram(d));
-    const lx::Ltx25E2ePlacement placement = lx::plan_ltx25_e2e_placement(cfg.topology);
-    const std::vector<uint64_t> planned = lx::verify_ltx25_e2e_vram_plan(placement, free_before, kVramReserveBytes);
+    lx::Ltx25E2ePlacement placement = lx::plan_ltx25_e2e_placement(cfg.topology);
+    const lx::Ltx25E2eFootprint footprint = shape_footprint(cfg);
+    lx::Ltx25E2eFootprint without_audio = footprint;
+    without_audio.audio_vae = 0;
+    const std::vector<uint64_t> resident = lx::verify_ltx25_e2e_vram_plan(placement, free_before, kVramReserveBytes, without_audio);
     const auto pick = [&](const std::vector<int>& local) {
         std::vector<sycl::device> out;
         for (const int i : local) out.push_back(cards.devices.at(static_cast<size_t>(i)));
@@ -649,8 +706,12 @@ JsonObject run(const Cli& cli) {
     size_t audio_card = aux_card;
     if (cli.audio_overlap) {
         const size_t candidate = n == 6 ? 3 : 2;
-        if (candidate != aux_card && free_before[candidate] >= planned[candidate] + kVramReserveBytes + lx::Ltx25E2eFootprint{}.audio_vae) audio_card = candidate;
+        const uint64_t need = lx::detail::checked_add(resident[candidate], footprint.audio_vae);
+        if (candidate != aux_card && free_before[candidate] >= kVramReserveBytes && free_before[candidate] - kVramReserveBytes >= need)
+            audio_card = candidate;
     }
+    placement.audio_device = static_cast<int>(audio_card);
+    const std::vector<uint64_t> planned = lx::verify_ltx25_e2e_vram_plan(placement, free_before, kVramReserveBytes, footprint);
 
     Backends b;
     std::cerr << "arcane_ltx25: loading the models on " << n << " cards\n";
@@ -717,7 +778,7 @@ JsonObject run(const Cli& cli) {
     receipt.integer("width", static_cast<uint64_t>(r.width)).integer("height", static_cast<uint64_t>(r.height)).integer("frames", static_cast<uint64_t>(r.frames));
     receipt.number("fps", double{cfg.fps}).integer("seed", cfg.seed).integer("prompt_tokens", tokens.size());
     receipt.integer("audio_samples", static_cast<uint64_t>(r.audio_samples)).integer("audio_sample_rate", static_cast<uint64_t>(r.audio_sample_rate));
-    receipt.flag("audio_overlapped", overlapped).integer("audio_device", static_cast<uint64_t>(cards.indices[audio_card]));
+    receipt.flag("audio_overlapped", r.audio_overlapped).integer("audio_device", static_cast<uint64_t>(cards.indices[audio_card]));
     // The flag is the request; the two counts are what happened.
     receipt.flag("use_l0_256grf_gemm", cfg.use_l0_256grf_gemm).integer("l0_256grf_cards", static_cast<uint64_t>(l0.cards)).integer("l0_256grf_launches", l0.launches);
     receipt.raw("timings", timings.text()).raw("outputs_sha256", hashes.text());

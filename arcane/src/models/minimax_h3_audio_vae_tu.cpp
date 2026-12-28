@@ -652,9 +652,12 @@ AudioTensor MiniMaxH3AudioVaeRunner::decode(const float* latents, int batch, int
     const size_t lat_n = static_cast<size_t>(batch) * static_cast<size_t>(LC) * static_cast<size_t>(t_a);
     const int n_out = cfg_.total_output_length(t_a);
     AudioTensor out(batch, 1, n_out);
+    // Owned until the queue is confirmed idle, on exception paths too.
+    ltx25::ScopedHostStage<float> lat_stage(lat_n, {&q_}), out_stage(out.data.size(), {&q_});
+    std::copy_n(latents, lat_n, lat_stage.data());
 
     try {
-        q_.memcpy(impl_->lat_dev.get(), latents, lat_n * sizeof(float));
+        q_.memcpy(impl_->lat_dev.get(), lat_stage.data(), lat_n * sizeof(float));
         if (!input_denormalized)
             run_latent_denorm(q_, impl_->lat_dev.get(), impl_->mean_dev.get(), impl_->std_dev.get(), impl_->lat_dev.get(), batch, LC, t_a);
 
@@ -718,13 +721,14 @@ AudioTensor MiniMaxH3AudioVaeRunner::decode(const float* latents, int batch, int
                    1, 1, 3);
         run_clamp(q_, impl_->out_dev.get(), impl_->out_dev.get(), -1.0f, 1.0f, static_cast<size_t>(batch) * static_cast<size_t>(n_out));
 
-        q_.memcpy(out.data.data(), impl_->out_dev.get(), out.data.size() * sizeof(float));
+        q_.memcpy(out_stage.data(), impl_->out_dev.get(), out.data.size() * sizeof(float));
         q_.wait_and_throw();
         check_async("audio VAE decode");
     } catch (...) {
         quarantined_ = true;
         throw;
     }
+    std::copy_n(out_stage.data(), out.data.size(), out.data.data());
     return out;
 }
 

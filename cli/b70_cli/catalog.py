@@ -1037,6 +1037,21 @@ def built_in_catalog() -> list[ModelEntry]:
                     role="main",
                 ),
                 ModelFileSpec(
+                    filename="vae/diffusion_pytorch_model-00001-of-00003.safetensors",
+                    hf_repo="MiniMaxAI/MiniMax-H3",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="vae/diffusion_pytorch_model-00002-of-00003.safetensors",
+                    hf_repo="MiniMaxAI/MiniMax-H3",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="vae/diffusion_pytorch_model-00003-of-00003.safetensors",
+                    hf_repo="MiniMaxAI/MiniMax-H3",
+                    role="main",
+                ),
+                ModelFileSpec(
                     filename="audio_vae/diffusion_pytorch_model.safetensors",
                     hf_repo="MiniMaxAI/MiniMax-H3",
                     role="main",

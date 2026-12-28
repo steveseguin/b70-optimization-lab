@@ -798,6 +798,7 @@ public:
 
     // Uploads the RoPE tables of a clip shape. They stay until the next call.
     void set_rope(const Ltx25RopeHost& r) {
+        if (quarantined_) throw std::runtime_error("Ltx25AvBlockRunner: quarantined after an earlier drain failure");
         const auto check = [](const vid::RopeTable<uint16_t>& t, int tokens, int limit, int dim) {
             if (t.tokens != tokens || tokens > limit || t.half != dim / 2 ||
                 t.cos.size() != static_cast<size_t>(t.tokens) * static_cast<size_t>(t.half) || t.sin.size() != t.cos.size())
@@ -829,6 +830,7 @@ public:
 
     // Runs blocks [first, end) of the model on device arrays and waits. set_rope() must match the token counts.
     void run(const Ltx25AvBlockInputs& in, int first, int end) {
+        if (quarantined_) throw std::runtime_error("Ltx25AvBlockRunner: quarantined after an earlier drain failure");
         if (first < first_ || end <= first || end > end_) throw std::invalid_argument("Ltx25AvBlockRunner: blocks are not on this card");
         check_ltx25_inputs(in);
         if (in.v_tokens > limits_.v_tokens || in.a_tokens > limits_.a_tokens || in.v_context_tokens > limits_.v_context_tokens ||
@@ -839,16 +841,23 @@ public:
         const QueueDrain drain(q_);
         struct L0DrainGuard {
             Ltx25AvBlockRunner& self;
-            ~L0DrainGuard() { if (!drain_ltx25_l0(self.l0_gemm_)) self.quarantine(); }
+            bool active = true;
+            ~L0DrainGuard() { if (active && !drain_ltx25_l0(self.l0_gemm_)) self.quarantine(); }
         } l0_drain{*this};
         Ltx25GpuOps ops{q_, l0_gemm_};
         for (int b = first; b < end; ++b)
             run_ltx25_av_block(ops, cfg_, blocks_[static_cast<size_t>(b - first_)], in, rope_, scratch_);
         q_.wait_and_throw();        // every block ends with a SYCL kernel, so this covers the Level Zero launches too
+        if (!drain_ltx25_l0(l0_gemm_)) {
+            quarantine();
+            throw std::runtime_error("Ltx25AvBlockRunner: Level Zero drain failed");
+        }
+        l0_drain.active = false;
     }
     void run(const Ltx25AvBlockInputs& in) { run(in, first_, end_); }
     // Drops ownership of all device buffers without freeing (used when a cross-card peer drain fails).
     void quarantine() noexcept {
+        quarantined_ = true;
         for (auto& m : block_mem_) m.leak();
         scratch_mem_.leak();
         rope_mem_.leak();
@@ -857,8 +866,11 @@ public:
 
 private:
     void copy_in(uint16_t* dst, const std::vector<uint16_t>& src) {
+        if (src.empty()) return;
+        ScopedHostStage<uint16_t> host(std::min(src.size(), kLtx25UploadChunk / 2), {&q_});
         for_each_chunk(src.size() * 2, kLtx25UploadChunk, [&](uint64_t off, size_t n) {
-            q_.memcpy(dst + off / 2, src.data() + off / 2, n);
+            std::memcpy(host.data(), src.data() + off / 2, n);
+            q_.memcpy(dst + off / 2, host.data(), n);
             q_.wait_and_throw();
         });
     }
@@ -882,8 +894,7 @@ private:
 
     void load(const SingleSafetensorsFile& file, const std::vector<Ltx25BlockTensor>& want, const std::vector<const StTensor*>& have,
               vid::WeightLayout layout, size_t chunk, uint16_t* staging, uint16_t* mem) {
-        std::vector<std::byte> host_stage(chunk);
-        const QueueDrain load_drain(q_);  // after host_stage: drains before it is freed
+        ScopedHostStage<std::byte> host_stage(chunk, {&q_});
         for (size_t i = 0; i < want.size(); ++i) {
             const Ltx25BlockTensor& e = want[i];
             const bool pack = ltx25_stored_layout(e, layout) == vid::WeightLayout::Vnni16;
@@ -908,6 +919,7 @@ private:
     int first_, end_;
     size_t rounded_ = 0;
     int rope_v_tokens_ = 0, rope_a_tokens_ = 0;
+    bool quarantined_ = false;
     Ltx25AvScratch scratch_;
     Ltx25RopeViews rope_;
     std::vector<Ltx25AvBlockWeights> blocks_;

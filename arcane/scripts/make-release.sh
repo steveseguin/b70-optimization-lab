@@ -79,7 +79,9 @@ for f in "$ENGINE_BIN" "$ENG_ROOT/serve/universal_server.py"; do
   [[ -f "$f" ]] || { echo "ERROR: missing $f" >&2; exit 1; }
 done
 # Verify real SYCL offload ELF target matches --gpu-target (skip non-offload test stubs).
-if ! python3 - "$ENGINE_BIN" "$GPU_TARGET" <<'PY'
+check_gpu_offload_target() {
+  local bin="$1"
+  if ! python3 - "$bin" "$GPU_TARGET" <<'PY'
 import sys
 from pathlib import Path
 
@@ -93,17 +95,20 @@ has_g31 = b"intel_gpu_bmg_g31" in data or b"bmg_g31" in data
 has_g21 = b"intel_gpu_bmg_g21" in data or b"bmg_g21" in data
 has_spir = b"spir64" in data
 if target == "bmg_g31" and not has_g31:
-    sys.exit("ERROR: --gpu-target bmg_g31 but binary lacks bmg_g31 offload target")
+    sys.exit(f"ERROR: --gpu-target bmg_g31 but {bin_path} lacks bmg_g31 offload target")
 if target == "bmg_g21" and not has_g21:
-    sys.exit("ERROR: --gpu-target bmg_g21 but binary lacks bmg_g21 offload target")
+    sys.exit(f"ERROR: --gpu-target bmg_g21 but {bin_path} lacks bmg_g21 offload target")
 if target == "xe2_fat" and not (has_g31 and has_g21):
-    sys.exit("ERROR: --gpu-target xe2_fat requires both bmg_g31 and bmg_g21 offload targets")
+    sys.exit(f"ERROR: --gpu-target xe2_fat requires both bmg_g31 and bmg_g21 offload targets in {bin_path}")
 if target == "spir64" and not has_spir:
-    sys.exit("ERROR: --gpu-target spir64 but binary lacks spir64 offload target")
+    sys.exit(f"ERROR: --gpu-target spir64 but {bin_path} lacks spir64 offload target")
 PY
-then
-  exit 2
-fi
+  then
+    return 2
+  fi
+  return 0
+}
+check_gpu_offload_target "$ENGINE_BIN" || exit 2
 # Bundle and verify dynamic-pack model libraries (#613); static builds are a no-op.
 # Marker: pack_registry.hpp's pack_directory() throw string is only compiled under ARCANE_DYNAMIC_PACKS.
 arcane_packs() {
@@ -215,8 +220,26 @@ if [[ -f "$UNIV_TOK" ]]; then
 else
   echo "==> SKIPPED bin/arcane_tokenizer ($UNIV_TOK missing)"
 fi
+check_video_src_stamp() {
+  local bin="$1" prefix="$2" tool="$3"
+  local stamp="$bin.src_sha256"
+  if [[ ! -f "$stamp" ]]; then
+    echo "ERROR: missing build provenance stamp $stamp (rebuild $bin via arcane/scripts/build.sh)" >&2
+    return 1
+  fi
+  local expected actual
+  actual="$(cat "$stamp")"
+  expected="$(cd "$ENG_ROOT" && LC_ALL=C find include/kernels/video src/models/${prefix}_* "$tool" -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "ERROR: stale video binary $bin (stamp $actual != current sources $expected)" >&2
+    return 1
+  fi
+}
+
 UNIV_LTX25="$(dirname "$(readlink -f "$ENGINE_BIN")")/arcane_ltx25"
 if [[ -f "$UNIV_LTX25" ]]; then
+  check_gpu_offload_target "$UNIV_LTX25" || exit 2
+  check_video_src_stamp "$UNIV_LTX25" "ltx25" "tools/arcane_ltx25.cpp" || exit 2
   cp -p "$UNIV_LTX25" "$STAGE/bin/arcane_ltx25"
   chmod 0755 "$STAGE/bin/arcane_ltx25"
 else
@@ -224,6 +247,8 @@ else
 fi
 UNIV_MINIMAX_H3="$(dirname "$(readlink -f "$ENGINE_BIN")")/arcane_minimax_h3"
 if [[ -f "$UNIV_MINIMAX_H3" ]]; then
+  check_gpu_offload_target "$UNIV_MINIMAX_H3" || exit 2
+  check_video_src_stamp "$UNIV_MINIMAX_H3" "minimax_h3" "tools/arcane_minimax_h3.cpp" || exit 2
   cp -p "$UNIV_MINIMAX_H3" "$STAGE/bin/arcane_minimax_h3"
   chmod 0755 "$STAGE/bin/arcane_minimax_h3"
 else
@@ -488,6 +513,11 @@ done
 arcane_packs verify "$UNP/bin/arcane" "$UNP/bin/packs"
 bash -n "$UNP/scripts/on-card.sh"
 bash -n "$UNP/scripts/smoke-test.sh"
+for video_bin in "$UNP/bin/arcane" "$UNP/bin/arcane_ltx25" "$UNP/bin/arcane_minimax_h3"; do
+  if [[ -f "$video_bin" ]]; then
+    check_gpu_offload_target "$video_bin" || exit 2
+  fi
+done
 python3 -m py_compile "$UNP/serve/universal_server.py"
 if [[ -f "$UNP/serve/audio_helper_server.py" ]]; then
   python3 -m py_compile "$UNP/serve/audio_helper_server.py"
@@ -522,5 +552,6 @@ for b in "${check_verify[@]}"; do
     exit 1
   fi
 done
+bash "$UNP/scripts/smoke-test.sh"
 ls -lh "$TARBALL" "$OUT_DIR/manifest.json" "$OUT_DIR/SHA256SUMS.txt"
 echo "==> Zero-oneAPI Arcane verification PASSED cleanly!"

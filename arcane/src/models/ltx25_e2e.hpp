@@ -47,6 +47,8 @@ namespace b70::ltx25 {
 // ---------------------------------------------------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------------------------------------------------
+inline constexpr int kLtx25MaxAudioLatents = 8192;      // about 5.5 minutes; shared with the audio decoder
+
 struct Ltx25E2ePaths {
     std::string text_encoder, transformer, upscaler, video_vae, audio_vae;
 };
@@ -127,6 +129,7 @@ struct Ltx25E2eConfig {
         need(audio_sample_rate == 48000, "the audio decoder writes 48 kHz only");
         Ltx25E2eConfig want = *this;
         want.derive();
+        need(want.audio_frames <= kLtx25MaxAudioLatents, "the audio exceeds the decoder's 8192-latent limit");
         need(stage_a_frames == want.stage_a_frames && stage_a_h == want.stage_a_h && stage_a_w == want.stage_a_w,
              "the stage A latent does not match width, height and frames");
         need(stage_b_frames == want.stage_b_frames && stage_b_h == want.stage_b_h && stage_b_w == want.stage_b_w,
@@ -165,6 +168,7 @@ struct Ltx25E2ePlacement {
     std::vector<int> text_devices;          // one or two; the first also holds the projections
     int aux_device = -1;
     bool sequential_aux = false;            // hold only one of upscaler, video VAE and audio VAE at a time
+    int audio_device = -1;                  // aux_device when -1; a distinct card enables decoder overlap
 };
 
 // Gemma layers on the first of two text cards. 20 gives the smallest larger half: 12.3 and 12.5 GiB at 1024 rows.
@@ -176,6 +180,7 @@ struct Ltx25E2eFootprint {
     uint64_t dit_block = 773349760;
     uint64_t dit_non_block = 4887262720;
     uint64_t dit_workspace = uint64_t{320} << 20;       // per card. The Wave-55 live run used at most 293 MiB
+    uint64_t dit_head_workspace = 0;                     // additional card-0 I/O and scratch in shape-specific plans
     uint64_t text_single = 25890893312;                 // weights, scratch and the peak of one encode
     uint64_t text_first = 13161597440, text_second = 13380461568;
     uint64_t upscaler = 1070838848;
@@ -212,6 +217,10 @@ inline std::vector<uint64_t> verify_ltx25_e2e_vram_plan(const Ltx25E2ePlacement&
     check_devices(p.dit_devices);
     check_devices(p.text_devices);
     check_devices({p.aux_device});
+    need(p.audio_device >= -1, "the audio device index is out of range");
+    const int audio_device = p.audio_device == -1 ? p.aux_device : p.audio_device;
+    check_devices({audio_device});
+    need(audio_device == p.aux_device || !p.sequential_aux, "sequential aux cannot place audio separately");
     int64_t blocks = 0;
     for (const int n : p.dit_split) {
         need(n > 0, "every transformer device needs a block");
@@ -226,14 +235,19 @@ inline std::vector<uint64_t> verify_ltx25_e2e_vram_plan(const Ltx25E2ePlacement&
     };
     for (size_t i = 0; i < p.dit_devices.size(); ++i)
         place(p.dit_devices[i], detail::checked_sum(detail::checked_mul(detail::to_u64(p.dit_split[i]), f.dit_block), f.dit_workspace,
-                                                    i == 0 ? f.dit_non_block : uint64_t{0}));
+                                                    i == 0 ? detail::checked_add(f.dit_non_block, f.dit_head_workspace) : uint64_t{0}));
     if (p.text_devices.size() == 1) {
         place(p.text_devices[0], f.text_single);
     } else {
         place(p.text_devices[0], f.text_first);
         place(p.text_devices[1], f.text_second);
     }
-    place(p.aux_device, p.sequential_aux ? std::max({f.upscaler, f.video_vae, f.audio_vae}) : detail::checked_sum(f.upscaler, f.video_vae, f.audio_vae));
+    if (p.sequential_aux) {
+        place(p.aux_device, std::max({f.upscaler, f.video_vae, f.audio_vae}));
+    } else {
+        place(p.aux_device, detail::checked_add(f.upscaler, f.video_vae));
+        place(audio_device, f.audio_vae);
+    }
 
     for (size_t i = 0; i < bytes.size(); ++i)
         if (bytes[i] != 0 && (free_bytes[i] < reserve_bytes || free_bytes[i] - reserve_bytes < bytes[i]))
@@ -270,6 +284,7 @@ struct Ltx25E2eResult {
     std::vector<float> rgb_frames;                          // [3][frames][height][width], nominally in [-1, 1]
     std::vector<float> audio_48k;                           // [2][audio_samples]
     int frames = 0, height = 0, width = 0, audio_samples = 0, audio_sample_rate = 48000;
+    bool audio_overlapped = false;                          // actual thread start, not merely decoder capability
     Ltx25E2eTimings timings;
 };
 
@@ -682,6 +697,7 @@ inline Ltx25E2eResult run_ltx25_e2e(Ltx25TextBackend& text, Ltx25DitBackend& dit
     }
     require_finite(r.audio_48k, "the audio");
     lap(t.audio_vae_ms);
+    r.audio_overlapped = audio_started;
     return r;
 }
 

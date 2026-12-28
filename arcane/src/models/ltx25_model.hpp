@@ -867,6 +867,33 @@ struct Ltx25ModelLimits {
     int ff_rows = 4096;
 };
 
+struct Ltx25ModelWorkspace {
+    uint64_t card = 0, head_extra = 0;                       // elements, excluding block and non-block weights
+};
+
+// Exact non-weight allocations used by the pipeline's VRAM admission and by the E2E shape-specific planner.
+inline Ltx25ModelWorkspace plan_ltx25_model_workspace(const Ltx25ModelLimits& limits, const Ltx25ModelConfig& cfg = {}) {
+    cfg.validate();
+    const int ct = ltx25_context_tokens(cfg, limits.text_tokens);
+    const Ltx25AvLimits block_limits{limits.v_tokens, limits.a_tokens, ct, ct, limits.ff_rows};
+    check_ltx25_limits(block_limits);
+    const uint64_t vt = detail::to_u64(limits.v_tokens), at = detail::to_u64(limits.a_tokens), context = detail::to_u64(ct);
+    const uint64_t v = detail::to_u64(cfg.block.v_dim()), a = detail::to_u64(cfg.block.a_dim());
+    const uint64_t rope = 2 * (ltx25_align32(vt * v / 2) + ltx25_align32(vt * a / 2) + 2 * ltx25_align32(at * a / 2));
+    Ltx25AvScratch av_scratch;
+    Ltx25TimeBlock time;
+    Ltx25HeadScratch head;
+    const uint64_t common_io = detail::checked_sum(ltx25_align32(vt * v), ltx25_align32(at * a), ltx25_align32(context * v),
+                                                   ltx25_align32(context * a),
+                                                   plan_ltx25_time_block(cfg, limits.frames, limits.a_tokens, nullptr, time));
+    const uint64_t head_io = detail::checked_sum(ltx25_align32(vt * detail::to_u64(cfg.video_channels)),
+                                                 ltx25_align32(at * detail::to_u64(cfg.audio_dim())),
+                                                 ltx25_align32((detail::to_u64(limits.frames) + at + 4) * detail::to_u64(cfg.time_dim)),
+                                                 2 * ltx25_align32(context * v / 2), 2 * ltx25_align32(context * a / 2));
+    return {detail::checked_sum(plan_ltx25_scratch(cfg.block, block_limits, nullptr, av_scratch), rope, common_io),
+            detail::checked_add(head_io, plan_ltx25_head_scratch(cfg, limits.frames, limits.a_tokens, ct, limits.ff_rows, nullptr, head))};
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1009,18 +1036,24 @@ public:
         const auto run = [&](const Ltx25ConnectorWeights& w, int heads, int head_dim, std::span<const float> states, uint16_t* x,
                              const Ltx25RopeView& rope) {
             const vid::RopeTable<uint16_t> table = build_ltx25_connector_rope(cfg_, tokens, heads, head_dim);
-            const QueueDrain copies(head.q);        // drains before the table is freed
+            ScopedHostStage<uint16_t> rope_stage(table.cos.size() + table.sin.size(), {&head.q});
+            std::copy(table.cos.begin(), table.cos.end(), rope_stage.data());
+            std::copy(table.sin.begin(), table.sin.end(), rope_stage.data() + table.cos.size());
             std::transform(states.begin(), states.end(), stage_owner_->begin(), f32_to_bf16);
             head.q.memcpy(x, stage_owner_->data(), states.size() * 2);
             // The views are const for the kernels; the memory is this object's own.
-            head.q.memcpy(const_cast<uint16_t*>(rope.cos), table.cos.data(), table.cos.size() * 2);
-            head.q.memcpy(const_cast<uint16_t*>(rope.sin), table.sin.data(), table.sin.size() * 2);
+            head.q.memcpy(const_cast<uint16_t*>(rope.cos), rope_stage.data(), table.cos.size() * 2);
+            head.q.memcpy(const_cast<uint16_t*>(rope.sin), rope_stage.data() + table.cos.size(), table.sin.size() * 2);
             head.q.wait_and_throw();
             run_ltx25_connector(ops, cfg_, w, non_block_.layout, heads, head_dim, x, text.tokens, tokens, rope, head_);
             head.q.wait_and_throw();
         };
         run(non_block_.v_connector, cfg_.block.v_heads, cfg_.block.v_head_dim, text.video, head.v_context, v_connector_rope_);
         run(non_block_.a_connector, cfg_.block.a_heads, cfg_.block.a_head_dim, text.audio, head.a_context, a_connector_rope_);
+        if (!drain_ltx25_l0(head.l0_gemm)) {
+            drain_failed_ = true;
+            throw std::runtime_error("Ltx25PipelineModel: L0 GEMM drain failed in set_text()");
+        }
         for (size_t i = 1; i < cards_.size(); ++i)
             transfer(head, *cards_[i], {{head.v_context, cards_[i]->v_context, width(tokens) * width(V())},
                                         {head.a_context, cards_[i]->a_context, width(tokens) * width(A())}});
@@ -1030,14 +1063,18 @@ public:
 
     // The contexts of set_text(), read back from a card.
     Ltx25ContextHost read_context(int card = 0) {
+        if (drain_failed_) throw std::runtime_error("Ltx25PipelineModel: poisoned after an earlier drain failure");
         if (context_tokens_ == 0) throw std::logic_error("Ltx25PipelineModel: set_text() first");
         Card& c = *cards_.at(static_cast<size_t>(card));
-        Ltx25ContextHost out{context_tokens_, std::vector<uint16_t>(width(context_tokens_) * width(V())),
-                             std::vector<uint16_t>(width(context_tokens_) * width(A()))};
-        const QueueDrain drain(c.q);
-        c.q.memcpy(out.video.data(), c.v_context, out.video.size() * 2);
-        c.q.memcpy(out.audio.data(), c.a_context, out.audio.size() * 2);
+        const size_t v_elems = width(context_tokens_) * width(V());
+        const size_t a_elems = width(context_tokens_) * width(A());
+        Ltx25ContextHost out{context_tokens_, std::vector<uint16_t>(v_elems), std::vector<uint16_t>(a_elems)};
+        ScopedHostStage<uint16_t> stage(v_elems + a_elems, {&c.q});
+        c.q.memcpy(stage.data(), c.v_context, v_elems * 2);
+        c.q.memcpy(stage.data() + v_elems, c.a_context, a_elems * 2);
         c.q.wait_and_throw();
+        std::memcpy(out.video.data(), stage.data(), v_elems * 2);
+        std::memcpy(out.audio.data(), stage.data() + v_elems, a_elems * 2);
         return out;
     }
 
@@ -1091,6 +1128,10 @@ public:
         const size_t time_elems = static_cast<size_t>(plan_ltx25_time_block(cfg_, vr, ar, head.time, time));
         run_ltx25_time(ops, cfg_, non_block_, time_input_, vr, ar, head_, time);
         run_ltx25_input(ops, cfg_, non_block_, v_tokens_, a_tokens_, vm, am, clip_.tokens_per_frame(), head_, head.vx, head.ax);
+        if (!drain_ltx25_l0(head.l0_gemm)) {
+            drain_failed_ = true;
+            throw std::runtime_error("Ltx25PipelineModel: L0 GEMM drain failed in forward() prepare");
+        }
         head.q.wait_and_throw();
         timing_.prepare_ms = lap();
 
@@ -1110,6 +1151,10 @@ public:
         }
 
         run_ltx25_output(ops, cfg_, non_block_, head.vx, head.ax, vm, am, vr, ar, head_, v_tokens_, a_tokens_);
+        if (!drain_ltx25_l0(head.l0_gemm)) {
+            drain_failed_ = true;
+            throw std::runtime_error("Ltx25PipelineModel: L0 GEMM drain failed in forward() output");
+        }
         head.q.memcpy(stage_owner_->data(), v_tokens_, v_elems * 2);
         head.q.memcpy(stage_owner_->data() + v_elems, a_tokens_, a_elems * 2);
         head.q.wait_and_throw();
@@ -1289,16 +1334,12 @@ private:
     // Everything each card will hold, against its free memory, before the first allocation. Queues on one card add up.
     void check_memory(const std::vector<sycl::queue>& queues, const std::vector<int>& split, vid::WeightLayout layout,
                       const Ltx25PipelineOptions& options) {
-        const uint64_t vt = detail::to_u64(limits_.v_tokens), at = detail::to_u64(limits_.a_tokens);
-        const uint64_t v_half = detail::to_u64(V()) / 2, a_half = detail::to_u64(A()) / 2;
-        const uint64_t rope = 2 * (ltx25_align32(vt * v_half) + ltx25_align32(vt * a_half) + 2 * ltx25_align32(at * a_half));
-        Ltx25AvScratch unused;
-        const uint64_t runner = detail::checked_add(plan_ltx25_scratch(cfg_.block, block_limits_, nullptr, unused), rope);
+        const Ltx25ModelWorkspace workspace = plan_ltx25_model_workspace(limits_, cfg_);
         const uint64_t block = ltx25_av_block_elems(cfg_.block, layout);
         std::vector<uint64_t> bytes;
         for (size_t i = 0; i < queues.size(); ++i) {
-            Card probe(queues[i]);
-            const uint64_t elems = detail::checked_sum(detail::checked_mul(block, detail::to_u64(split[i])), runner, plan_io(i == 0, nullptr, probe),
+            const uint64_t elems = detail::checked_sum(detail::checked_mul(block, detail::to_u64(split[i])), workspace.card,
+                                                       i == 0 ? workspace.head_extra : uint64_t{0},
                                                        i == 0 ? ltx25_non_block_elems(cfg_, layout) : uint64_t{0});
             bytes.push_back(detail::checked_mul(elems, 2));
         }
@@ -1317,10 +1358,9 @@ private:
     void load_non_block(const SingleSafetensorsFile& file, const std::string& prefix, vid::WeightLayout layout, size_t chunk) {
         Card& head = *cards_[0];
         head.non_block = {head.q, static_cast<size_t>(ltx25_non_block_elems(cfg_, layout))};
-        std::vector<std::byte> host_stage(chunk);
+        ScopedHostStage<std::byte> host_stage(chunk, {&head.q});
         DevAlloc<uint16_t> staging;
         if (layout == vid::WeightLayout::Vnni16) staging = {head.q, chunk / 2};
-        const QueueDrain drain(head.q);     // after host_stage and staging: drains before either is freed
         non_block_.layout = layout;
         detail::load_ltx25_tensors(file, prefix, ltx25_non_block_tensors(cfg_, non_block_), layout, chunk, head.non_block.get(),
                                    [&](uint16_t* dst, const Ltx25BlockTensor& e, bool pack, int first, int rows, const std::byte* src) {

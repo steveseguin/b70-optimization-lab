@@ -450,15 +450,26 @@ struct MiniMaxH3TextEncoder::Impl {
                 throw std::out_of_range("MiniMaxH3TextEncoder::forward_device: token id outside [0, vocab)");
         latch->throw_if_failed("before TE forward");
 
-        q.memcpy(ids_dev->get(), ids_host, static_cast<size_t>(tokens) * sizeof(int64_t)).wait_and_throw();
+        {
+            ltx::ScopedHostStage<int64_t> ids_stage(static_cast<size_t>(tokens), {&q});
+            std::memcpy(ids_stage.data(), ids_host, static_cast<size_t>(tokens) * sizeof(int64_t));
+            q.memcpy(ids_dev->get(), ids_stage.data(), static_cast<size_t>(tokens) * sizeof(int64_t)).wait_and_throw();
+        }
         latch->throw_if_failed("TE token id copy");
         std::vector<float> cq, sq, ck, sk;
         detail::build_te_rope_tables(cfg, tokens, cq, sq, ck, sk);
-        // Wait per copy so a synchronous q.memcpy exception cannot unwind local staging vectors while prior DMAs run.
-        q.memcpy(cos_q->get(), cq.data(), cq.size() * sizeof(float)).wait_and_throw();
-        q.memcpy(sin_q->get(), sq.data(), sq.size() * sizeof(float)).wait_and_throw();
-        q.memcpy(cos_k->get(), ck.data(), ck.size() * sizeof(float)).wait_and_throw();
-        q.memcpy(sin_k->get(), sk.data(), sk.size() * sizeof(float)).wait_and_throw();
+        {
+            const size_t max_rope = std::max(std::max(cq.size(), sq.size()), std::max(ck.size(), sk.size()));
+            ltx::ScopedHostStage<float> rope_stage(max_rope, {&q});
+            const auto upload_rope = [&](float* dst, const std::vector<float>& src) {
+                std::memcpy(rope_stage.data(), src.data(), src.size() * sizeof(float));
+                q.memcpy(dst, rope_stage.data(), src.size() * sizeof(float)).wait_and_throw();
+            };
+            upload_rope(cos_q->get(), cq);
+            upload_rope(sin_q->get(), sq);
+            upload_rope(cos_k->get(), ck);
+            upload_rope(sin_k->get(), sk);
+        }
         latch->throw_if_failed("TE RoPE table copy");
 
         const int q_dim = cfg.heads * cfg.head_dim, kv_dim = cfg.kv_heads * cfg.head_dim;
@@ -560,8 +571,13 @@ std::vector<uint16_t> MiniMaxH3TextEncoder::forward(const std::vector<int64_t>& 
         throw std::invalid_argument("MiniMaxH3TextEncoder::forward: token_ids length outside [1, max_tokens]");
     const int tokens = static_cast<int>(token_ids.size());
     forward_device(token_ids.data(), tokens, impl_->x->get());
-    std::vector<uint16_t> out(token_ids.size() * static_cast<size_t>(impl_->cfg.hidden));
-    impl_->q.memcpy(out.data(), impl_->x->get(), out.size() * sizeof(uint16_t)).wait_and_throw();
+    const size_t out_elems = token_ids.size() * static_cast<size_t>(impl_->cfg.hidden);
+    std::vector<uint16_t> out(out_elems);
+    {
+        ltx::ScopedHostStage<uint16_t> out_stage(out_elems, {&impl_->q});
+        impl_->q.memcpy(out_stage.data(), impl_->x->get(), out_elems * sizeof(uint16_t)).wait_and_throw();
+        std::memcpy(out.data(), out_stage.data(), out_elems * sizeof(uint16_t));
+    }
     impl_->latch->throw_if_failed("TE forward output copy");
     return out;
 }

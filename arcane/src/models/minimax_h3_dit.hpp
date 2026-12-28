@@ -286,9 +286,10 @@ struct MiniMaxH3GpuOps {
 // Refuses a load that would spill card memory into host RAM.
 void require_minimax_h3_free_vram(const sycl::queue& q, uint64_t bytes, uint64_t reserve);
 
-// Copies a whole tensor to the card, unchanged, through `host`. Waits.
+// Copies a whole tensor to the card, unchanged, through `host`. Waits after every chunk and then checks `latch`, the one in the
+// queue's handler. Without a latch the caller must check it: the handler records errors and does not throw.
 void upload_minimax_h3_tensor(sycl::queue& q, const MiniMaxH3TensorReader& reader, const StTensor& t, void* dst,
-                              ltx25::ScopedHostStage<std::byte>& host);
+                              ltx25::ScopedHostStage<std::byte>& host, const ltx25::AsyncErrorLatch* latch = nullptr);
 
 struct MiniMaxH3RunnerOptions {
     // All row-major. At 19348 tokens the 256-GRF GEMM reaches 110 to 121 TF/s on row-major weights and 51 to 64 on Vnni16 ones

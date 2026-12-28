@@ -49,6 +49,9 @@ inline constexpr int kL0Fa2KeyRows = 96;
 inline constexpr int kL0Fa2SubGroupsPerWg = 16;
 inline constexpr int kL0Fa2QueryRowsPerWg = kL0Fa2QueryRowsPerSg * kL0Fa2SubGroupsPerWg;
 static_assert((kL0Fa2HeadDim * 2) % 64 == 0);
+// log2(e) / sqrt(128): the kernel's softmax works in base 2.
+inline constexpr float kL0Fa2ScaleLog2e = 0.12751743082459868f;
+static_assert(kL0Fa2ScaleLog2e == static_cast<float>(1.4426950408889634 / 11.313708498984761));
 
 // The OpenCL 2D loads require 0 < height <= 2^24 and 64 <= width <= 2^24. Sixteen SGs cover 128 queries per work-group.
 constexpr bool l0_fa2_shape_ok(int M_q, int M_k, int heads) {
@@ -145,9 +148,8 @@ public:
         if (!(q == state_->queue)) return false;
         const L0Fa2Grid g = l0_fa2_grid(M_q, heads);
         if (!g.groups_x || !g.groups_y) return false;
-        // log2(e) / sqrt(128), with scaling deliberately applied to FP32 scores rather than BF16 Q.
-        constexpr float scale_log2e = 0.12741917748006897f;
-        return launch(state_->kernel, g, Q, K, V, O, int32_t{M_q}, int32_t{M_k}, int32_t{heads}, scale_log2e);
+        return launch(state_->kernel, g, Q, K, V, O, int32_t{M_q}, int32_t{M_k}, int32_t{heads},
+                      kL0Fa2ScaleLog2e);     // applied to the FP32 scores, not to BF16 Q
     }
 
     // Waits for every launch so far, on the immediate command list itself. A driver error is latched permanently: the card

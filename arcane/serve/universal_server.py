@@ -9543,6 +9543,7 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
 
 
 _VIDEO_GENERATION_LOCK = threading.Lock()
+_VIDEO_TERM_GRACE_SECONDS = 10.0
 _VIDEO_BODY_MAX_BYTES = 4 * 1024 * 1024
 _VIDEO_ALLOWED_FIELDS = frozenset({
     "tokens", "tokens_file", "prompt", "model", "width", "height", "frames", "fps", "seed",
@@ -9593,14 +9594,20 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
                 raise ValueError(f"{dim} must be a multiple of 32 for minimax-h3")
         if "frames" in out_params and not 120 <= out_params["frames"] <= 345:
             raise ValueError("frames must be between 120 and 345 (snaps to <= 360 via 17n+5) for minimax-h3")
+    else:
+        for dim in ("width", "height"):
+            if dim in out_params and out_params[dim] % 64 != 0:
+                raise ValueError(f"{dim} must be a multiple of 64 for ltx-2.5")
+        if "frames" in out_params and (out_params["frames"] - 1) % 8 != 0:
+            raise ValueError("frames must be 8n + 1 for ltx-2.5")
     if "fps" in req and req["fps"] is not None:
         fps = req["fps"]
-        if type(fps) is not int or not 0 < fps <= 240:
-            raise ValueError("fps must be an integer in (0, 240]")
         if is_h3:
-            if fps != 24:
+            if type(fps) is not int or fps != 24:
                 raise ValueError("minimax-h3 runs at a fixed 24 fps")
         else:
+            if type(fps) is not int or not 1 <= fps <= 120:
+                raise ValueError("fps must be an integer from 1 to 120 for ltx-2.5")
             out_params["fps"] = fps
     if "seed" in req and req["seed"] is not None:
         seed = req["seed"]
@@ -9613,13 +9620,16 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
         dev = req["devices"]
         if isinstance(dev, str):
             parts = [p.strip() for p in dev.split(",")]
-            if not parts or len(parts) > 32 or any(not (p.isascii() and p.isdigit()) for p in parts):
+            if not parts or any(not (p.isascii() and p.isdigit()) for p in parts):
                 raise ValueError("devices must be a comma-separated list of ASCII non-negative integers")
-            out_params["devices"] = ",".join(parts)
-        elif isinstance(dev, list) and 1 <= len(dev) <= 32 and all(type(d) is int and d >= 0 for d in dev):
-            out_params["devices"] = ",".join(str(d) for d in dev)
+            nums = [int(p) for p in parts]
+        elif isinstance(dev, list) and all(type(d) is int and d >= 0 for d in dev):
+            nums = list(dev)
         else:
             raise ValueError("devices must be a comma-separated list of ASCII non-negative integers")
+        if len(nums) not in (4, 6) or len(set(nums)) != len(nums):
+            raise ValueError("devices must list 4 or 6 unique card indices for ltx-2.5")
+        out_params["devices"] = ",".join(str(d) for d in nums)
     if "cards" in req and req["cards"] is not None:
         if not is_h3:
             raise ValueError("cards is only supported for minimax-h3")
@@ -9656,6 +9666,8 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
             out_params[name] = False
     if not is_h3 and out_params["duet"]:
         raise ValueError("duet is only supported for minimax-h3")
+    if is_h3 and out_params["no_audio_overlap"]:
+        raise ValueError("no_audio_overlap is only supported for ltx-2.5")
     if is_h3 and out_params["duet"] and "cards" in out_params and len(out_params["cards"].split(",")) % 2 != 0:
         raise ValueError("duet requires an even number of cards")
     if "steps" in req and req["steps"] is not None:
@@ -9674,10 +9686,11 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
         raise ValueError("provide exactly one of tokens or tokens_file")
     allowed_roots = tuple(dict.fromkeys([output_dir.resolve(), model_dir.resolve(), *[p.resolve() for p in extra_model_dirs]]))
     vocab_limit = 151936 if is_h3 else 262144
+    max_tokens = 32768 if is_h3 else 1024
     if tokens is not None:
-        if (not isinstance(tokens, list) or not tokens or len(tokens) > 32768
+        if (not isinstance(tokens, list) or not tokens or len(tokens) > max_tokens
                 or any(type(t) is not int or not 0 <= t < vocab_limit for t in tokens)):
-            raise ValueError(f"tokens must be a non-empty list of non-negative token IDs below {vocab_limit}")
+            raise ValueError(f"tokens must be a non-empty list of at most {max_tokens} token IDs below {vocab_limit}")
         out_params["tokens"] = tokens
     else:
         if (not isinstance(tokens_file, str) or not tokens_file.strip()
@@ -9750,12 +9763,78 @@ def _video_popen_kwargs() -> dict[str, Any]:
 
 
 def _kill_video_process_group(proc: subprocess.Popen) -> None:
-    """Kill the whole generator process group so orphaned GPU children cannot survive."""
+    """SIGTERM the generator group for cooperative cleanup, then SIGKILL only if still alive; always reap."""
+    deferred: BaseException | None = None
+    try:
+        if os.name != "nt":
+            with suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            with suppress(OSError):
+                proc.terminate()
+        try:
+            proc.wait(timeout=_VIDEO_TERM_GRACE_SECONDS)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    except BaseException as exc:
+        deferred = exc
     if os.name != "nt":
         with suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
     with suppress(OSError):
         proc.kill()
+    with suppress(Exception):
+        proc.wait()
+    if deferred is not None:
+        raise deferred
+
+
+def _video_child_env(binary: str) -> dict[str, str] | None:
+    """Prepend bundled ../lib to LD_LIBRARY_PATH for standalone video binaries when present."""
+    if os.name == "nt":
+        return None
+    lib_dir = Path(binary).resolve().parent.parent / "lib"
+    if not lib_dir.is_dir():
+        return None
+    env = dict(os.environ)
+    prev = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = str(lib_dir) + (os.pathsep + prev if prev else "")
+    return env
+
+
+def _video_receipt_media_files(receipt: Any, json_file: Path, output_root: Path) -> list[str]:
+    """Collect media paths strictly from the current run's receipt output list, never a directory scan."""
+    raw_paths: list[str] = []
+
+    def collect(entries: Any) -> None:
+        if not isinstance(entries, list):
+            return
+        for item in entries:
+            if isinstance(item, str):
+                raw_paths.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                raw_paths.append(item["path"])
+
+    if isinstance(receipt, dict):
+        collect(receipt.get("files"))
+        jobs = receipt.get("jobs")
+        if isinstance(jobs, list):
+            for job in jobs:
+                if isinstance(job, dict):
+                    collect(job.get("files"))
+
+    json_resolved = json_file.resolve()
+    found: set[str] = set()
+    for raw in raw_paths:
+        p = Path(raw)
+        with suppress(OSError, ValueError):
+            if p.is_symlink() or not p.is_file() or p.suffix.lower() == ".json" or p.name.startswith(".tokens-"):
+                continue
+            resolved = p.resolve()
+            if resolved != json_resolved and _video_path_inside(resolved, output_root):
+                found.add(str(resolved))
+    return sorted(found)
 
 
 def make_http_handler(
@@ -10344,7 +10423,7 @@ def make_http_handler(
                     try:
                         proc = subprocess.Popen(
                             cmd, shell=False, stdout=out_file, stderr=subprocess.STDOUT,
-                            **_video_popen_kwargs(),
+                            env=_video_child_env(binary), **_video_popen_kwargs(),
                         )
                     except OSError:
                         self._json(503, {"error": {"message": f"{bin_label} failed to start",
@@ -10355,7 +10434,7 @@ def make_http_handler(
                     except BaseException as exc:
                         _kill_video_process_group(proc)
                         with suppress(Exception):
-                            proc.wait(timeout=10)
+                            proc.wait()
                         if isinstance(exc, subprocess.TimeoutExpired):
                             self._json(504, {"error": {"message": "video generation timed out",
                                                        "type": "server_error"}})
@@ -10390,13 +10469,7 @@ def make_http_handler(
                                 pass
 
                 output_root = eff_video_output_dir.resolve()
-                media_files = sorted(
-                    str(p.resolve()) for p in prefix.parent.iterdir()
-                    if (p.name == prefix.name or p.name.startswith((prefix.name + ".", prefix.name + "_")))
-                    and not p.is_symlink() and p.is_file() and p.suffix.lower() != ".json"
-                    and p != json_file and not p.name.startswith(".tokens-")
-                    and _video_path_inside(p.resolve(), output_root)
-                )
+                media_files = _video_receipt_media_files(receipt, json_file, output_root)
                 self._json(200, {
                     "id": "video-" + uuid.uuid4().hex[:16],
                     "model": params["model"],

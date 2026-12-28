@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -46,7 +47,9 @@ from b70_cli import main as cli_main  # noqa: E402
 
 MOCK_SOURCE = """#!/usr/bin/env python3
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -58,8 +61,19 @@ def main():
     is_h3 = "minimax" in exe_name
     tag = "h3" if is_h3 else "ltx"
     here = Path(__file__).resolve().parent
+    (here / f"mock-{tag}-ld-path.txt").write_text(os.environ.get("LD_LIBRARY_PATH", ""), encoding="utf-8")
     with (here / f"mock-{tag}-argv.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(argv) + "\\n")
+    mode_file = here / "mock-sigterm-mode.txt"
+    if mode_file.is_file():
+        mode = mode_file.read_text(encoding="utf-8").strip()
+        if mode == "ignore":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        elif mode == "coop":
+            def on_term(signum, frame):
+                (here / f"mock-{tag}-sigterm-received.txt").write_text(str(signum), encoding="utf-8")
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, on_term)
     for stream_name, stream in (("mock-stdout.txt", sys.stdout), ("mock-stderr.txt", sys.stderr)):
         src = here / stream_name
         if src.is_file():
@@ -85,12 +99,16 @@ def main():
         elif item.startswith("--"):
             opts[item] = next(it, None)
     out = opts.get("--out")
+    produced = []
     if out:
         Path(out).parent.mkdir(parents=True, exist_ok=True)
-    if out and "--no-mp4" not in flags and "--skip-vae" not in flags:
-        Path(out + ".mp4").write_bytes(b"\\x00\\x00\\x00\\x18ftypmp42mock-h3")
+    if out and "--skip-vae" not in flags:
         Path(out + ".wav").write_bytes(b"RIFFmock")
         Path(out + ".rgb24").write_bytes(b"rgb")
+        produced.extend((out + ".wav", out + ".rgb24"))
+    if out and "--no-mp4" not in flags and "--skip-vae" not in flags:
+        Path(out + ".mp4").write_bytes(b"\\x00\\x00\\x00\\x18ftypmp42mock-h3")
+        produced.append(out + ".mp4")
     if out and opts.get("--json"):
         Path(opts["--json"]).parent.mkdir(parents=True, exist_ok=True)
         Path(opts["--json"]).write_text(json.dumps({
@@ -105,6 +123,7 @@ def main():
             "load_ms": 1, "te_ms": 1, "dit_ms": 1, "vvae_ms": 1, "avae_ms": 1, "mux_ms": 1, "total_ms": 7,
             "vmhwm_mib": 100, "vram_freed_pct": 100,
             "sha256": {"video_latents": "a", "audio_latents": "b", "rgb24": "c", "wav": "d", "mp4": "e"},
+            "jobs": [{"out": out, "files": produced}],
         }), encoding="utf-8")
     return rc
 
@@ -145,6 +164,16 @@ class MinimaxH3CatalogTests(unittest.TestCase):
             self.assertEqual(catalog.resolve_model(alias).id, "minimax-h3")
         all_ids = [e.id for e in catalog.built_in_catalog()]
         self.assertEqual(len(all_ids), len(set(all_ids)))
+
+    def test_catalog_includes_all_three_video_vae_shards(self):
+        entry = catalog.resolve_model("minimax-h3")
+        by_name = {f.filename: f for f in entry.files}
+        for idx in (1, 2, 3):
+            name = f"vae/diffusion_pytorch_model-{idx:05d}-of-00003.safetensors"
+            self.assertIn(name, by_name)
+            self.assertEqual(by_name[name].hf_repo, "MiniMaxAI/MiniMax-H3")
+            self.assertEqual(by_name[name].role, "main")
+        self.assertIn("vae/diffusion_pytorch_model.safetensors.index.json", by_name)
 
 
 class MinimaxH3CliTests(unittest.TestCase):
@@ -301,6 +330,20 @@ class MinimaxH3CliTests(unittest.TestCase):
                 self.assertEqual(cli_main.main(self.base_args() + extra + ["--binary", str(self.mock_h3)]), 1, extra)
         self.assertEqual(self.read_argv_log(), [])
 
+    def test_cli_prepends_bundled_lib_to_ld_library_path(self):
+        if os.name == "nt":
+            self.skipTest("POSIX LD_LIBRARY_PATH check")
+        pkg = self.tmp / "pkg"
+        (pkg / "bin").mkdir(parents=True)
+        (pkg / "lib").mkdir()
+        bin_path = write_mock(pkg / "bin" / "arcane_minimax_h3")
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/orig/lib"}):
+            rc = cli_main.main(self.base_args() + ["--binary", str(bin_path)])
+        self.assertEqual(rc, 0)
+        ld_parts = (pkg / "bin" / "mock-h3-ld-path.txt").read_text(encoding="utf-8").split(os.pathsep)
+        self.assertEqual(ld_parts[0], str((pkg / "lib").resolve()))
+        self.assertIn("/orig/lib", ld_parts[1:])
+
 
 class MinimaxH3HttpTests(unittest.TestCase):
     def setUp(self):
@@ -436,6 +479,7 @@ class MinimaxH3HttpTests(unittest.TestCase):
             ("steps", [0, 201, True, "10"]),
             ("duet", ["yes", 1]),
             ("no_256grf", ["yes"]),
+            ("no_audio_overlap", [True, "yes"]),
             ("tokens", ["101,102", [101, "x"], [101, -2], [], [True], [151936]]),
             ("devices", ["0,1"]),
             ("cards", ["../evil", "no_colon", 123]),
@@ -622,6 +666,62 @@ class MinimaxH3HttpTests(unittest.TestCase):
         self.assertIn("9", body["error"]["message"])
         self.assertNotIn("/secret/", dumped)
         self.assertNotIn("Traceback", dumped)
+        self.assert_no_leftover_temp_tokens()
+
+    def test_no_audio_overlap_true_rejected_400_false_allowed(self):
+        port = self.start_server()
+        before = len(self.read_log("h3"))
+        bad = self.valid_payload()
+        bad["no_audio_overlap"] = True
+        status, body = self.post(port, bad)
+        self.assertEqual(status, 400, body)
+        self.assertIn("no_audio_overlap", body["error"]["message"])
+        self.assertEqual(len(self.read_log("h3")), before)
+        self.assert_no_leftover_temp_tokens()
+
+        ok = self.valid_payload()
+        ok["no_audio_overlap"] = False
+        self.assertEqual(self.post(port, ok)[0], 200)
+        self.assert_no_leftover_temp_tokens()
+
+    def test_timeout_sigterm_before_sigkill_escalation_h3(self):
+        if os.name == "nt":
+            self.skipTest("POSIX process-group signal check")
+        (self.bin_dir / "mock-sigterm-mode.txt").write_text("ignore", encoding="utf-8")
+        (self.bin_dir / "mock-sleep.txt").write_text("30", encoding="utf-8")
+        self.addCleanup(lambda: (self.bin_dir / "mock-sleep.txt").unlink(missing_ok=True))
+        port = self.start_server(video_timeout=0.3)
+        with mock.patch.object(server, "_VIDEO_TERM_GRACE_SECONDS", 0.5):
+            with mock.patch.object(server.os, "killpg", wraps=os.killpg) as kpg:
+                status, body = self.post(port, self.valid_payload())
+        self.assertEqual(status, 504, body)
+        sigs = [c.args[1] for c in kpg.call_args_list]
+        self.assertIn(signal.SIGTERM, sigs)
+        self.assertIn(signal.SIGKILL, sigs)
+        self.assertLess(sigs.index(signal.SIGTERM), sigs.index(signal.SIGKILL))
+        self.assert_no_leftover_temp_tokens()
+
+    def test_h3_no_mp4_excludes_stale_mp4_and_uses_bundled_lib(self):
+        if os.name == "nt":
+            self.skipTest("POSIX LD_LIBRARY_PATH check")
+        pkg = self.tmp / "pkg"
+        (pkg / "bin").mkdir(parents=True)
+        (pkg / "lib").mkdir()
+        h3_bin = write_mock(pkg / "bin" / "arcane_minimax_h3")
+        stale_mp4 = self.out_dir / "clip.mp4"
+        stale_mp4.write_bytes(b"stale")
+        port = self.start_server(video_minimax_h3_binary=str(h3_bin))
+        payload = self.valid_payload()
+        payload.update({"out": "clip", "no_mp4": True})
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/prior/lib"}):
+            status, body = self.post(port, payload)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(stale_mp4.is_file())
+        names = sorted(Path(p).name for p in body["media_files"])
+        self.assertEqual(names, ["clip.rgb24", "clip.wav"], names)
+        ld_parts = (pkg / "bin" / "mock-h3-ld-path.txt").read_text(encoding="utf-8").split(os.pathsep)
+        self.assertEqual(ld_parts[0], str((pkg / "lib").resolve()))
+        self.assertIn("/prior/lib", ld_parts[1:])
         self.assert_no_leftover_temp_tokens()
 
 

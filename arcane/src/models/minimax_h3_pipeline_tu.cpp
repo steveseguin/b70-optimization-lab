@@ -284,7 +284,7 @@ MiniMaxH3DitPipeline::MiniMaxH3DitPipeline(const std::vector<MiniMaxH3PipelineSt
         for (size_t t = 0; t < want.size(); ++t) {
             std::byte* dst = want[t].slot32 ? reinterpret_cast<std::byte*>(const_cast<float*>(*want[t].slot32))
                                             : reinterpret_cast<std::byte*>(const_cast<uint16_t*>(*want[t].slot16));
-            upload_minimax_h3_tensor(c.q, reader, *have[t], dst, staging);
+            upload_minimax_h3_tensor(c.q, reader, *have[t], dst, staging, c.latch.get());
         }
         if (first) {
             const std::vector<uint16_t> ones(sz(config.dit.hidden), vid::f32_to_bf16(1.0f));       // see run_minimax_h3_text

@@ -16,6 +16,9 @@ param(
     [switch]$BuildMinimaxH3
 )
 $ErrorActionPreference = 'Stop'
+if ($BuildLtx25) {
+    throw 'arcane_ltx25 is POSIX-only today (requires pread/posix_spawnp and POSIX file semantics); Windows port is not yet implemented.'
+}
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ($XeLpg) {
     if ($PSBoundParameters.ContainsKey('B70_AOT_TARGET') -and $B70_AOT_TARGET -ne 'spir64') {
@@ -101,84 +104,7 @@ if (!$TokenizerOnly) {
     $provenance | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $BuildDir 'arcane-build-provenance.json') -Encoding UTF8
 }
 
-# Optional standalone LTX 2.5 generator (only when -BuildLtx25 is passed). Compiled directly with icx (MSVC/clang-cl
-# front end on Windows) so the default CMake target set and its compile_commands.json check above stay untouched.
-if ($BuildLtx25 -and $TokenizerOnly) {
-    Write-Host 'SKIPPED arcane_ltx25.exe (-TokenizerOnly).'
-} elseif ($BuildLtx25) {
-    $ltx25Sources = @(
-        'src/models/ltx25_tu.cpp'
-        'src/models/ltx25_dit_tu.cpp'
-        'src/models/ltx25_video_vae_tu.cpp'
-        'src/models/ltx25_upscaler_audio_tu.cpp'
-        'tools/arcane_ltx25.cpp'
-    )
-    foreach ($rel in $ltx25Sources) {
-        if (!(Test-Path -LiteralPath (Join-Path $root $rel))) {
-            throw "Missing LTX 2.5 source $rel"
-        }
-    }
-    $ltxObjDir = Join-Path $BuildDir 'ltx25-obj'
-    New-Item -ItemType Directory -Force -Path $ltxObjDir | Out-Null
-    $incDirs = @('include', 'include/runtime', 'include/loaders', 'include/kernels/video', 'src/models')
-    foreach ($sub in @('dpas', 'moe', 'attention', 'ssm', 'norm_hc', 'quant', 'sampling')) {
-        $incDirs += "include/kernels/$sub"
-    }
-    $useIcx = $Compiler -notmatch 'icpx'
-    if ($useIcx) {
-        $incFlags = @($incDirs | ForEach-Object { "/I$(Join-Path $root $_)" })
-        $ltxFlags = @(
-            '/nologo', '/std:c++20', '/O2', '/W4', '/EHsc', '/bigobj', '/utf-8', '/fp:precise'
-            '/clang:-ffp-contract=off', '-foffload-fp32-prec-div', '-foffload-fp32-prec-sqrt', '-Wno-overriding-option'
-            '/DNOMINMAX', '/DWIN32_LEAN_AND_MEAN', '/D_CRT_SECURE_NO_WARNINGS', '/D_CRT_NONSTDC_NO_WARNINGS'
-            '-fsycl', "-fsycl-targets=$B70_AOT_TARGET", '-fsycl-device-code-split=per_kernel'
-        )
-        $ltxLinkFlags = @(
-            '-fsycl', "-fsycl-targets=$B70_AOT_TARGET", '-fsycl-device-code-split=per_kernel'
-            "-fsycl-max-parallel-link-jobs=$LinkJobs"
-        )
-    } else {
-        $incFlags = @($incDirs | ForEach-Object { "-I$(Join-Path $root $_)" })
-        $ltxFlags = @(
-            '-fsycl', '-O2', '-std=c++20', '-Wall', '-Wextra'
-            '-fp-model=precise', '-ffp-contract=off'
-            '-foffload-fp32-prec-div', '-foffload-fp32-prec-sqrt', '-Wno-overriding-option'
-            "-fsycl-targets=$B70_AOT_TARGET", '-fsycl-device-code-split=per_kernel'
-        )
-        $ltxLinkFlags = $ltxFlags + @("-fsycl-max-parallel-link-jobs=$LinkJobs")
-    }
-    $ltxObjs = @()
-    foreach ($rel in $ltx25Sources) {
-        $obj = Join-Path $ltxObjDir (([IO.Path]::GetFileNameWithoutExtension($rel)) + '.obj')
-        $srcPath = Join-Path $root $rel
-        if ($useIcx) {
-            & $Compiler @ltxFlags @incFlags '/c' $srcPath "/Fo:$obj"
-        } else {
-            & $Compiler @ltxFlags @incFlags '-c' $srcPath '-o' $obj
-        }
-        if ($LASTEXITCODE -ne 0) { throw "LTX 2.5 compile failed for $rel ($LASTEXITCODE)" }
-        $objItem = Get-Item -LiteralPath $obj -ErrorAction Stop
-        if (!$objItem.Length) { throw "Empty object $obj" }
-        $ltxObjs += $obj
-    }
-    $ltxExe = Join-Path $BuildDir 'arcane_ltx25.exe'
-    $ltxTmp = "$ltxExe.tmp"
-    Remove-Item -LiteralPath $ltxTmp -Force -ErrorAction SilentlyContinue
-    try {
-        if ($useIcx) {
-            & $Compiler @ltxLinkFlags @ltxObjs "/Fe:$ltxTmp"
-        } else {
-            & $Compiler @ltxLinkFlags @ltxObjs '-o' $ltxTmp
-        }
-        if ($LASTEXITCODE -ne 0) { throw "arcane_ltx25 link failed ($LASTEXITCODE)" }
-        $ltxItem = Get-Item -LiteralPath $ltxTmp -ErrorAction Stop
-        if (!$ltxItem.Length) { throw "Empty staged executable $ltxTmp" }
-        Move-Item -LiteralPath $ltxTmp -Destination $ltxExe -Force
-    } finally {
-        if (Test-Path -LiteralPath $ltxTmp) { Remove-Item -LiteralPath $ltxTmp -Force -ErrorAction SilentlyContinue }
-    }
-    Write-Host "Built $ltxExe"
-}
+# -BuildLtx25 is rejected upfront at script entry (POSIX-only).
 
 # Optional standalone MiniMax-H3 generator (only when -BuildMinimaxH3 is passed). Links only the 5 MiniMax-H3 TUs.
 if ($BuildMinimaxH3 -and $TokenizerOnly) {

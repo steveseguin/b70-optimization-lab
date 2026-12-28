@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import sys
@@ -43,7 +44,9 @@ from b70_cli import main as cli_main  # noqa: E402
 
 MOCK_SOURCE = """#!/usr/bin/env python3
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -52,8 +55,19 @@ import time
 def main():
     argv = sys.argv[1:]
     here = Path(__file__).resolve().parent
+    (here / "mock-ld-path.txt").write_text(os.environ.get("LD_LIBRARY_PATH", ""), encoding="utf-8")
     with (here / "mock-argv.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(argv) + "\\n")
+    mode_file = here / "mock-sigterm-mode.txt"
+    if mode_file.is_file():
+        mode = mode_file.read_text(encoding="utf-8").strip()
+        if mode == "ignore":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        elif mode == "coop":
+            def on_term(signum, frame):
+                (here / "mock-sigterm-received.txt").write_text(str(signum), encoding="utf-8")
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, on_term)
     for stream_name, stream in (("mock-stdout.txt", sys.stdout), ("mock-stderr.txt", sys.stderr)):
         src = here / stream_name
         if src.is_file():
@@ -78,10 +92,15 @@ def main():
         elif item.startswith("--"):
             opts[item] = next(it, None)
     out = opts.get("--out")
+    produced = []
     if out:
         Path(out).parent.mkdir(parents=True, exist_ok=True)
+        for ext in (".rgb24", ".wav"):
+            Path(out + ext).write_bytes(b"mock-" + ext.encode("ascii"))
+            produced.append(out + ext)
     if out and "--no-mp4" not in flags:
         Path(out + ".mp4").write_bytes(b"\\x00\\x00\\x00\\x18ftypmp42mock")
+        produced.append(out + ".mp4")
     if out and opts.get("--json"):
         Path(opts["--json"]).parent.mkdir(parents=True, exist_ok=True)
         Path(opts["--json"]).write_text(json.dumps({
@@ -89,6 +108,7 @@ def main():
             "engine": "mock-arcane-ltx25",
             "seed": opts.get("--seed"),
             "width": opts.get("--width"),
+            "files": [{"path": p, "bytes": Path(p).stat().st_size} for p in produced],
         }), encoding="utf-8")
     return rc
 
@@ -242,6 +262,22 @@ class Ltx25CliTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         argv = self.read_argv_log()[0]
         self.assertEqual(argv[argv.index("--devices") + 1], "0,1,2")
+
+    def test_cli_prepends_bundled_lib_to_ld_library_path(self):
+        if os.name == "nt":
+            self.skipTest("POSIX LD_LIBRARY_PATH check")
+        pkg = self.tmp / "pkg"
+        (pkg / "bin").mkdir(parents=True)
+        (pkg / "lib").mkdir()
+        bin_path = pkg / "bin" / "arcane_ltx25"
+        bin_path.write_text(MOCK_SOURCE, encoding="utf-8")
+        bin_path.chmod(0o755)
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/orig/lib"}):
+            rc = cli_main.main(self.base_args() + ["--binary", str(bin_path)])
+        self.assertEqual(rc, 0)
+        ld_parts = (pkg / "bin" / "mock-ld-path.txt").read_text(encoding="utf-8").split(os.pathsep)
+        self.assertEqual(ld_parts[0], str((pkg / "lib").resolve()))
+        self.assertIn("/orig/lib", ld_parts[1:])
 
     def test_find_binary_symlinked_b70_engine_and_x_ok(self):
         real_dir = self.tmp / "real-install"
@@ -592,9 +628,101 @@ class Ltx25HttpTests(unittest.TestCase):
         status, body = self.post(port, payload)
         self.assertEqual(status, 200, body)
         names = [Path(p).name for p in body["media_files"]]
-        self.assertEqual(sorted(names), ["clip.mp4", "clip_audio.wav"], names)
+        # Strictly the current receipt's files: unlisted pre-existing clip_audio.wav is never scanned in.
+        self.assertEqual(sorted(names), ["clip.mp4", "clip.rgb24", "clip.wav"], names)
         for p in body["media_files"]:
             self.assertTrue(Path(p).is_relative_to(self.out_dir.resolve()))
+        self.assert_no_leftover_temp_tokens()
+
+    def test_no_mp4_true_excludes_stale_mp4_from_prior_run(self):
+        stale_mp4 = self.out_dir / "clip.mp4"
+        stale_mp4.write_bytes(b"stale-mp4-from-earlier-run")
+        port, _ = self.start_server()
+        payload = self.valid_payload()
+        payload["out"] = "clip"
+        payload["no_mp4"] = True
+        status, body = self.post(port, payload)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(stale_mp4.is_file())
+        names = sorted(Path(p).name for p in body["media_files"])
+        self.assertEqual(names, ["clip.rgb24", "clip.wav"], names)
+        self.assertFalse(any(p.endswith(".mp4") for p in body["media_files"]))
+        self.assert_no_leftover_temp_tokens()
+
+    def test_http_ld_library_path_prepends_sibling_lib(self):
+        if os.name == "nt":
+            self.skipTest("POSIX LD_LIBRARY_PATH check")
+        pkg = self.tmp / "pkg"
+        (pkg / "bin").mkdir(parents=True)
+        (pkg / "lib").mkdir()
+        bin_path = pkg / "bin" / "arcane_ltx25"
+        bin_path.write_text(MOCK_SOURCE, encoding="utf-8")
+        bin_path.chmod(0o755)
+        port, _ = self.start_server(video_binary=str(bin_path))
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/prior/lib"}):
+            status, body = self.post(port, self.valid_payload())
+        self.assertEqual(status, 200, body)
+        ld_parts = (pkg / "bin" / "mock-ld-path.txt").read_text(encoding="utf-8").split(os.pathsep)
+        self.assertEqual(ld_parts[0], str((pkg / "lib").resolve()))
+        self.assertIn("/prior/lib", ld_parts[1:])
+
+    def test_timeout_sigterm_cooperative_then_sigkill_escalation(self):
+        if os.name == "nt":
+            self.skipTest("POSIX process-group signal check")
+        # Cooperative child handles SIGTERM and exits within the grace window: no SIGKILL needed.
+        mode_file = self.tmp / "mock-sigterm-mode.txt"
+        mode_file.write_text("coop", encoding="utf-8")
+        (self.tmp / "mock-sleep.txt").write_text("30", encoding="utf-8")
+        self.addCleanup(lambda: (self.tmp / "mock-sleep.txt").unlink(missing_ok=True))
+        port, _ = self.start_server(video_timeout=0.4)
+        with mock.patch.object(server, "_VIDEO_TERM_GRACE_SECONDS", 3.0):
+            with mock.patch.object(server.os, "killpg", wraps=os.killpg) as kpg:
+                t0 = time.monotonic()
+                status, body = self.post(port, self.valid_payload())
+                elapsed = time.monotonic() - t0
+        self.assertEqual(status, 504, body)
+        self.assertTrue((self.tmp / "mock-sigterm-received.txt").is_file())
+        sigs = [c.args[1] for c in kpg.call_args_list]
+        self.assertIn(signal.SIGTERM, sigs)
+        self.assertNotIn(signal.SIGKILL, sigs)
+        self.assertLess(elapsed, 6.0)
+        self.assert_no_leftover_temp_tokens()
+
+        # Stubborn child ignores SIGTERM: server escalates to SIGKILL after grace and reaps it.
+        mode_file.write_text("ignore", encoding="utf-8")
+        (self.tmp / "mock-sigterm-received.txt").unlink(missing_ok=True)
+        with mock.patch.object(server, "_VIDEO_TERM_GRACE_SECONDS", 0.5):
+            with mock.patch.object(server.os, "killpg", wraps=os.killpg) as kpg:
+                t0 = time.monotonic()
+                status, body = self.post(port, self.valid_payload())
+                elapsed = time.monotonic() - t0
+        self.assertEqual(status, 504, body)
+        sigs = [c.args[1] for c in kpg.call_args_list]
+        self.assertIn(signal.SIGTERM, sigs)
+        self.assertIn(signal.SIGKILL, sigs)
+        self.assertLess(sigs.index(signal.SIGTERM), sigs.index(signal.SIGKILL))
+        self.assertLess(elapsed, 5.0)
+        self.assert_no_leftover_temp_tokens()
+
+    def test_native_ltx_geometry_cards_fps_and_prompt_length_return_400(self):
+        port, _ = self.start_server()
+        bad_cases = []
+        for field, value in (
+            ("width", 100), ("height", 130), ("frames", 24), ("frames", 32),
+            ("fps", 121), ("fps", 0), ("devices", "0,1"), ("devices", "0,1,2,3,4"),
+            ("devices", "0,0,0,0"), ("tokens", [2] * 1025),
+        ):
+            bad = self.valid_payload()
+            bad[field] = value
+            bad_cases.append(bad)
+        for bad in bad_cases:
+            with self.subTest(bad=str(bad)[:100]):
+                self.assertEqual(self.post(port, bad)[0], 400)
+        self.assertEqual(list(self.tmp.glob("mock-argv.jsonl")), [])
+        ok = self.valid_payload()
+        ok["devices"] = "0,1,2,3"
+        ok["tokens"] = [2] * 1024
+        self.assertEqual(self.post(port, ok)[0], 200)
         self.assert_no_leftover_temp_tokens()
 
     def test_bad_content_length_array_and_nested_json_return_400(self):
@@ -643,12 +771,12 @@ class Ltx25HttpTests(unittest.TestCase):
             status, _ = self.post(port, payload)
             self.assertEqual(status, 400)
         payload = self.valid_payload()
-        payload["devices"] = " 0,1 ,2 "
+        payload["devices"] = " 0,1 ,2 ,3 "
         status, _ = self.post(port, payload)
         self.assertEqual(status, 200)
         argv_log = self.tmp / "mock-argv.jsonl"
         argv = json.loads(argv_log.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(argv[argv.index("--devices") + 1], "0,1,2")
+        self.assertEqual(argv[argv.index("--devices") + 1], "0,1,2,3")
 
         server._VIDEO_GENERATION_LOCK.acquire()
         try:

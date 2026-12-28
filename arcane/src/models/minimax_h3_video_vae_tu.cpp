@@ -597,7 +597,7 @@ struct MiniMaxH3VideoVaeRunner::Impl {
     std::vector<BlockDev> blocks;
 
     ltx25::DevAlloc<float> x, norm, qbuf, kbuf, vbuf, attn, proj, ffn, glu, tokens_out, cos_dev, sin_dev, mean_dev, std_dev, z_dev;
-    std::vector<float> host_tokens;
+    std::unique_ptr<ltx25::ScopedHostStage<float>> host_tokens; // download target; leaked when the queue cannot be drained
     int max_tile_tokens = 0;
     int rope_t = -1, rope_h = -1, rope_w = -1;
 
@@ -701,12 +701,16 @@ MiniMaxH3VideoVaeRunner::MiniMaxH3VideoVaeRunner(const sycl::queue& queue, const
     impl_->std_dev = ltx25::DevAlloc<float>(q_, static_cast<size_t>(C));
     impl_->z_dev = ltx25::DevAlloc<float>(q_, static_cast<size_t>(z_elems));
     impl_->max_tile_tokens = options.max_tile_tokens;
-    impl_->host_tokens.resize(static_cast<size_t>(elems(options.max_tile_tokens, POD)));
+    impl_->host_tokens = std::make_unique<ltx25::ScopedHostStage<float>>(static_cast<size_t>(elems(options.max_tile_tokens, POD)),
+                                                                         std::initializer_list<sycl::queue*>{&q_});
 
     ltx25::ScopedHostStage<std::byte> stage(options.upload_chunk, {&q_});
 
-    q_.memcpy(impl_->mean_dev.get(), cfg_.latents_mean.data(), C * sizeof(float));
-    q_.memcpy(impl_->std_dev.get(), cfg_.latents_std.data(), C * sizeof(float));
+    ltx25::ScopedHostStage<float> stat_stage(static_cast<size_t>(2) * C, {&q_});
+    std::copy_n(cfg_.latents_mean.data(), C, stat_stage.data());
+    std::copy_n(cfg_.latents_std.data(), C, stat_stage.data() + C);
+    q_.memcpy(impl_->mean_dev.get(), stat_stage.data(), C * sizeof(float));
+    q_.memcpy(impl_->std_dev.get(), stat_stage.data() + C, C * sizeof(float));
     q_.wait_and_throw();
     latch_->throw_if_failed("video VAE stats upload");
 
@@ -745,10 +749,14 @@ void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h
     video_vae_detail::check(z_elems <= impl_->z_dev.size() && z_elems <= impl_->attn.size(),
                             "tile latent pack exceeds scratch capacity");
 
+    // Owned until the queue is confirmed idle, on exception paths too; the caller's tile may be gone by then.
+    ltx25::ScopedHostStage<float> z_stage(z_elems, {&q_});
+    std::copy_n(z_item, z_elems, z_stage.data());
+
     try {
         // Stage 1: upload host latent tile into z_dev, pack to channel-last, post_quant_conv (C->C), proj_in (C->D),
         // append registers + zero cls token.
-        q_.memcpy(impl_->z_dev.get(), z_item, z_elems * sizeof(float));
+        q_.memcpy(impl_->z_dev.get(), z_stage.data(), z_elems * sizeof(float));
         run_pack_latent(q_, impl_->z_dev.get(), impl_->mean_dev.get(), impl_->std_dev.get(), impl_->attn.get(), t_lat, h_lat, w_lat, C,
                         !input_denormalized);
         run_sgemm(q_, impl_->attn.get(), impl_->pq_w, impl_->pq_b, impl_->qbuf.get(), patches, C, C, 0);
@@ -760,8 +768,12 @@ void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h
             const VideoVaeRopeTables rope =
                 video_vae_build_rope(t_lat, h_lat, w_lat, cfg_.rotary_dim(), cfg_.decoder_rope_theta, R + 1);
             const size_t rope_elems = static_cast<size_t>(S) * static_cast<size_t>(rd_half);
-            q_.memcpy(impl_->cos_dev.get(), rope.cos.data(), rope_elems * sizeof(float));
-            q_.memcpy(impl_->sin_dev.get(), rope.sin.data(), rope_elems * sizeof(float));
+            // One stage for both copies: if the second submission throws, the first may still be reading.
+            ltx25::ScopedHostStage<float> rope_stage(2 * rope_elems, {&q_});
+            std::copy_n(rope.cos.data(), rope_elems, rope_stage.data());
+            std::copy_n(rope.sin.data(), rope_elems, rope_stage.data() + rope_elems);
+            q_.memcpy(impl_->cos_dev.get(), rope_stage.data(), rope_elems * sizeof(float));
+            q_.memcpy(impl_->sin_dev.get(), rope_stage.data() + rope_elems, rope_elems * sizeof(float));
             q_.wait_and_throw();
             check_async("video VAE RoPE upload");
             impl_->rope_t = t_lat;
@@ -792,7 +804,7 @@ void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h
 
         run_norm(q_, impl_->x.get(), impl_->norm_out_w, impl_->norm_out_b, impl_->norm.get(), patches, D, eps, 2);
         run_sgemm(q_, impl_->norm.get(), impl_->pout_w, impl_->pout_b, impl_->tokens_out.get(), patches, POD, D, 0);
-        q_.memcpy(impl_->host_tokens.data(), impl_->tokens_out.get(),
+        q_.memcpy(impl_->host_tokens->data(), impl_->tokens_out.get(),
                   static_cast<size_t>(patches) * static_cast<size_t>(POD) * sizeof(float));
         q_.wait_and_throw();
         check_async("video VAE tile decode");
@@ -802,7 +814,7 @@ void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h
     }
 
     const VideoVaeVolume vol =
-        video_vae_unpatchify(impl_->host_tokens.data(), 1, t_lat, h_lat, w_lat, cfg_.out_channels, cfg_.patch_size_t, cfg_.patch_size);
+        video_vae_unpatchify(impl_->host_tokens->data(), 1, t_lat, h_lat, w_lat, cfg_.out_channels, cfg_.patch_size_t, cfg_.patch_size);
     std::copy(vol.data.begin(), vol.data.end(), out_item);
 }
 

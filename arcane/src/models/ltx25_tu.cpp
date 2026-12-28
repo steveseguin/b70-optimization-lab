@@ -57,13 +57,9 @@ public:
     void unload() override {
         if (!loaded_) return;
         const std::shared_ptr<AsyncErrorLatch> latch = loaded_->async_latch;
-        const uint64_t fail_before = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
         loaded_.reset();
         bytes_.clear();
-        const uint64_t fail_after = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
         latch->throw_if_failed("text unload");
-        if (fail_after != fail_before)
-            throw std::runtime_error("LTX 2.5 text backend: drain or device free failed during unload");
     }
 
     // Planned bytes, with the peak of an encode at max_rows.

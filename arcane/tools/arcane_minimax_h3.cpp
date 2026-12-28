@@ -45,6 +45,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <span>
@@ -77,6 +78,7 @@ constexpr uint64_t kVramReserveBytes = uint64_t{1} << 30;
 constexpr int kTeVocab = 151936;
 constexpr int kFps = 24;
 constexpr size_t kMaxTokensPerJob = 65536;
+constexpr int64_t kMaxPackedTokens = int64_t{1} << 20; // text + audio + video rows; the block runner's limit
 constexpr size_t kMaxTokenBytes = size_t{1} << 20;
 constexpr size_t kMaxJobsBytes = size_t{4} << 20;
 constexpr size_t kMaxJobs = 64;
@@ -110,6 +112,48 @@ void check_cancel() {
     const int sig = g_signal.load(std::memory_order_relaxed);
     if (sig != 0) throw Cancelled("stopped by signal " + std::to_string(sig));
 }
+
+// Threads that work on one result. The first failure stops the others at their next check(), and is the one rethrown after the
+// join: it is recorded before the stop flag is set, so a peer's "stopped" exception can never come first.
+class FailureGroup {
+public:
+    void record(std::exception_ptr e) noexcept {
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (!first_) first_ = std::move(e);
+        stop_.store(true, std::memory_order_release);
+    }
+    // At step and chunk boundaries.
+    void check() const {
+        check_cancel();
+        if (stop_.load(std::memory_order_acquire)) throw std::runtime_error("stopped: a peer thread failed");
+    }
+    // After every thread has been joined.
+    void rethrow_if_failed() const {
+        if (first_) std::rethrow_exception(first_);
+    }
+
+private:
+    std::mutex mu_;
+    std::exception_ptr first_;
+    std::atomic<bool> stop_{false};
+};
+
+using Latches = std::vector<std::shared_ptr<ltx::AsyncErrorLatch>>;
+
+// Destructors cannot throw: the backends count failed drains and frees, and the queues' handlers keep async errors in latches.
+// check() reports both once a phase has destroyed its runners and queues, so no later phase and no receipt builds on them.
+class TeardownCheck {
+public:
+    void check(const char* phase, const Latches& latches) const {
+        for (const auto& latch : latches) latch->throw_if_failed(phase);
+        const uint64_t failures = ltx::g_ltx25_drain_or_free_failures.load(std::memory_order_acquire) - base_;
+        if (failures != 0)
+            throw std::runtime_error(std::string(phase) + ": " + std::to_string(failures) + " queue drain(s) or device free(s) failed");
+    }
+
+private:
+    const uint64_t base_ = ltx::g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
+};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4)
@@ -627,6 +671,25 @@ struct Cli {
     }
 };
 
+// The shard files of a safetensors index, under the name rules of MiniMaxH3VideoShardSet::open().
+std::set<std::string> read_index_shards(const std::string& index_path) {
+    try {
+        const ltx::JsonVal root = ltx::parse_json(h3::video_vae_read_small_file(index_path));
+        const ltx::JsonVal* map = root.find("weight_map");
+        if (!map || map->kind != ltx::JsonVal::Kind::Object || map->obj.empty()) throw CliError("no non-empty weight_map");
+        std::set<std::string> shards;
+        for (const auto& [tensor, file] : map->obj) {
+            if (file.kind != ltx::JsonVal::Kind::String) throw CliError("the weight_map entry of " + tensor + " is not a string");
+            if (file.s.empty() || file.s.find_first_of("/\\") != std::string::npos || file.s.find("..") != std::string::npos)
+                throw CliError("unsafe shard file name " + quote(file.s));
+            shards.insert(file.s);
+        }
+        return shards;
+    } catch (const std::exception& e) {
+        throw CliError(index_path + ": " + e.what());
+    }
+}
+
 Cli parse_cli(int argc, char** argv) {
     Cli c;
     bool saw_256grf = false;
@@ -712,6 +775,8 @@ Cli parse_cli(int argc, char** argv) {
     if (!c.skip_te) require_file(c.te_path(), "TE checkpoint");
     if (!c.skip_vae) {
         require_file(c.vvae_index_path(), "video VAE index");
+        for (const std::string& shard : read_index_shards(c.vvae_index_path()))
+            require_file((fs::path(c.vvae_index_path()).parent_path() / shard).string(), "video VAE shard");
         require_file(c.avae_path(), "audio VAE checkpoint");
     }
 
@@ -844,9 +909,9 @@ double recovered_pct(const std::vector<uint64_t>& before, const std::vector<uint
 // ---------------------------------------------------------------------------------------------------------------------
 // Threads and subprocesses (no shell)
 // ---------------------------------------------------------------------------------------------------------------------
+// Runs fn(0) .. fn(n - 1) in threads, joins them all and rethrows the first failure. fn polls group.check().
 template <class F>
-void run_threads(size_t n, F&& fn) {
-    std::vector<std::exception_ptr> errs(n);
+void run_threads(FailureGroup& group, size_t n, F&& fn) {
     std::vector<std::thread> ts;
     ts.reserve(n);
     try {
@@ -855,17 +920,14 @@ void run_threads(size_t n, F&& fn) {
                 try {
                     fn(i);
                 } catch (...) {
-                    errs[i] = std::current_exception();
+                    group.record(std::current_exception());
                 }
             });
     } catch (...) {
-        for (std::thread& t : ts)
-            if (t.joinable()) t.join();
-        throw;
+        group.record(std::current_exception()); // a thread did not start
     }
     for (std::thread& t : ts) t.join();
-    for (const std::exception_ptr& e : errs)
-        if (e) std::rethrow_exception(e);
+    group.rethrow_if_failed();
 }
 
 // Returns raw waitpid status; callers check WIFEXITED && WEXITSTATUS == 0 via exited_zero().
@@ -1017,10 +1079,11 @@ void write_bytes_file(const std::string& path, const void* data, size_t n) {
 // Multi-card video VAE decode: exact reference _decode order, spatial tiles split by split_tile_ranges().
 // ---------------------------------------------------------------------------------------------------------------------
 h3::VideoVaeVolume decode_video_on_cards(const std::vector<h3::MiniMaxH3VideoVaeRunner*>& runners,
-                                        const h3::MiniMaxH3VideoVaeConfig& vcfg, const float* latents, int t_lat, int h_lat, int w_lat) {
+                                        const h3::MiniMaxH3VideoVaeConfig& vcfg, const float* latents, int t_lat, int h_lat, int w_lat,
+                                        const FailureGroup& stop) {
     const int n = static_cast<int>(runners.size());
     if (!vcfg.use_tiling) {
-        check_cancel();
+        stop.check();
         return runners[0]->decode(latents, 1, t_lat, h_lat, w_lat, true);
     }
 
@@ -1047,7 +1110,7 @@ h3::VideoVaeVolume decode_video_on_cards(const std::vector<h3::MiniMaxH3VideoVae
     const std::vector<std::pair<int, int>> ranges = h3::split_tile_ranges(total_tiles, n);
 
     for (int ci = 0; ci < plan.num_chunks; ++ci) {
-        check_cancel();
+        stop.check();
         const int l_clip = h3::video_vae_chunk_latent_frames(plan, ci);
         const int start = ci * plan.tokens_chunk_size;
         h3::VideoVaeVolume chunk_z(1, vcfg.latent_channels, l_clip, h_lat, w_lat);
@@ -1058,12 +1121,13 @@ h3::VideoVaeVolume decode_video_on_cards(const std::vector<h3::MiniMaxH3VideoVae
                         chunk_z.at(0, c, t, h, w) = z.at(0, c, std::min(start + t, t_lat - 1), h, w);
 
         std::vector<std::vector<h3::VideoVaeVolume>> per_card(static_cast<size_t>(n));
-        run_threads(static_cast<size_t>(n), [&](size_t card) {
-            check_cancel();
+        FailureGroup chunk_group;
+        run_threads(chunk_group, static_cast<size_t>(n), [&](size_t card) {
+            chunk_group.check();
             const auto [lo, hi] = ranges[card];
             if (lo < hi) per_card[card] = runners[card]->decode_chunk_tiles(chunk_z, lo, hi, true);
         });
-        check_cancel();
+        stop.check();
 
         std::vector<h3::VideoVaeVolume> tiles(static_cast<size_t>(total_tiles));
         for (int card = 0; card < n; ++card) {
@@ -1114,9 +1178,8 @@ void run_dit_worker(const Cli& cli, const DitWorkerSpec& wspec, const std::vecto
                     const h3::MiniMaxH3PipelineLimits& limits, const std::vector<h3::MiniMaxH3PackedLayout>& layouts,
                     const std::vector<std::vector<uint16_t>>& texts, std::vector<JobOutcome>& outcomes,
                     double& load_ms_out, double& dit_wall_ms_out, std::vector<uint64_t>& free_during_dit,
-                    uint64_t& l0_launches_out) {
-    std::vector<sycl::queue> queues;
-    std::vector<std::shared_ptr<ltx::AsyncErrorLatch>> latches;
+                    uint64_t& l0_launches_out, Latches& latches, const FailureGroup& stop) {
+    std::vector<sycl::queue> queues; // `latches` is the caller's: it outlives them
     queues.reserve(wspec.devices.size());
     latches.reserve(wspec.devices.size());
     for (const sycl::device& d : wspec.devices) {
@@ -1156,6 +1219,7 @@ void run_dit_worker(const Cli& cli, const DitWorkerSpec& wspec, const std::vecto
     options.transfer_chunk = kTransferChunk; // 16 MiB <= 64 MiB cap, strictly host-staged (no P2P)
     options.vram_reserve_bytes = kVramReserveBytes;
 
+    stop.check();
     const auto t_load0 = Clock::now();
     {
         h3::SingleSafetensorsFile file(cli.dit_path());
@@ -1171,11 +1235,11 @@ void run_dit_worker(const Cli& cli, const DitWorkerSpec& wspec, const std::vecto
         scheduler.shift_audio = 3.0f;
 
         for (const int j : wspec.job_indices) {
-            check_cancel();
+            stop.check();
             const auto jt0 = Clock::now();
             h3::MiniMaxH3Latents lat = h3::minimax_h3_noise(pcfg, geom, jobs[static_cast<size_t>(j)].seed);
             pipe->set_clip(layouts[static_cast<size_t>(j)], texts[static_cast<size_t>(j)]);
-            pipe->denoise(lat, scheduler, [](int, int, const h3::MiniMaxH3ForwardTiming&) { check_cancel(); });
+            pipe->denoise(lat, scheduler, [&stop](int, int, const h3::MiniMaxH3ForwardTiming&) { stop.check(); });
             const double jms = ms_between(jt0, Clock::now());
             JobOutcome& o = outcomes[static_cast<size_t>(j)];
             o.dit_ms += jms;
@@ -1190,6 +1254,11 @@ void run_dit_worker(const Cli& cli, const DitWorkerSpec& wspec, const std::vecto
         for (const auto& g : l0_gemms) l0_launches_out += g.launches();
         for (const auto& f : l0_fa2s) l0_launches_out += f.launches();
         pipe.reset(); // destroy DiT weights/queues' work cleanly before VAEs load
+        // A failed Level Zero drain makes the pipeline leak its buffers, which the teardown counter does not see.
+        bool l0_ok = true;
+        for (auto& g : l0_gemms) l0_ok = g.drain() && !g.failed() && l0_ok;
+        for (auto& f : l0_fa2s) l0_ok = f.drain() && !f.failed() && l0_ok;
+        if (!l0_ok) throw std::runtime_error("DiT teardown: a Level Zero launch or drain failed");
     }
 }
 
@@ -1198,6 +1267,7 @@ void run_dit_worker(const Cli& cli, const DitWorkerSpec& wspec, const std::vecto
 // ---------------------------------------------------------------------------------------------------------------------
 JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
     const auto total_t0 = Clock::now();
+    const TeardownCheck teardown; // before the first backend
     if (cli.mp4 && !cli.skip_vae)
         if (!exited_zero(run_program_status({"ffmpeg", "-version"}, true)))
             throw CliError("ffmpeg does not run; install it or pass --no-mp4");
@@ -1215,16 +1285,24 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
     const h3::MiniMaxH3Geometry geom = h3::minimax_h3_geometry(cli.frames, cli.height, cli.width);
     geom.validate(pcfg);
 
+    const auto text_rows = [&](size_t j) {
+        const size_t tokens = jobs[j].tokens.size();
+        return cli.skip_te ? std::clamp<size_t>(tokens, 1, 512) : tokens;
+    };
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        const int64_t packed = static_cast<int64_t>(text_rows(j)) + geom.audio_rows(pcfg) + geom.video_rows(pcfg);
+        if (packed > kMaxPackedTokens)
+            throw CliError("job " + std::to_string(j) + " packs " + std::to_string(packed) + " text, audio and video tokens; the limit is " +
+                           std::to_string(kMaxPackedTokens) + " (use a smaller size, fewer frames or a shorter prompt)");
+    }
+
     std::vector<h3::MiniMaxH3PackedLayout> layouts;
     std::vector<std::vector<uint16_t>> texts(jobs.size());
     size_t max_tokens = 1, max_text_rows = 1;
     for (size_t j = 0; j < jobs.size(); ++j) {
         max_tokens = std::max(max_tokens, jobs[j].tokens.size());
-        if (cli.skip_te) {
-            const size_t rows = std::max<size_t>(1, std::min<size_t>(jobs[j].tokens.size(), 512));
-            texts[j] = synthetic_text_states(rows, pcfg.dit.text_dim, jobs[j].seed);
-        }
-        max_text_rows = std::max(max_text_rows, cli.skip_te ? texts[j].size() / static_cast<size_t>(pcfg.dit.text_dim) : jobs[j].tokens.size());
+        if (cli.skip_te) texts[j] = synthetic_text_states(text_rows(j), pcfg.dit.text_dim, jobs[j].seed);
+        max_text_rows = std::max(max_text_rows, text_rows(j));
     }
     // TE pass on card 0, fully unloaded before DiT loads.
     const std::vector<uint64_t> free_before = free_vram_all(cards.devices);
@@ -1234,8 +1312,8 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
     if (!cli.skip_te) {
         std::cerr << "arcane_minimax_h3: running TE on card 0 (" << cards.pci[0] << ")\n";
         std::vector<uint64_t> free_low_te = free_before;
+        const auto latch = std::make_shared<ltx::AsyncErrorLatch>(); // outlives the queue
         {
-            auto latch = std::make_shared<ltx::AsyncErrorLatch>();
             sycl::queue q = h3::make_minimax_h3_te_queue(cards.devices[0], latch);
             {
                 ltx::SingleSafetensorsFile te_file(cli.te_path());
@@ -1254,7 +1332,6 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
                     if (states.size() != jobs[j].tokens.size() * static_cast<size_t>(pcfg.dit.text_dim))
                         throw std::runtime_error("TE output size does not match token count * text_dim");
                     texts[j] = std::move(states);
-                    max_text_rows = std::max(max_text_rows, jobs[j].tokens.size());
                 }
                 latch->throw_if_failed("MiniMax-H3 TE forward");
                 free_low_te = free_vram_all(cards.devices);
@@ -1262,14 +1339,14 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
             }
             // q is destroyed on scope exit; TE context is gone before DiT loads.
         }
+        teardown.check("TE teardown", {latch});
         free_after_te = free_vram_all(cards.devices);
         vram_freed_pct = recovered_pct(free_before, free_low_te, free_after_te);
         check_cancel();
     }
 
     for (size_t j = 0; j < jobs.size(); ++j) {
-        const size_t rows = cli.skip_te ? texts[j].size() / static_cast<size_t>(pcfg.dit.text_dim) : jobs[j].tokens.size();
-        layouts.push_back(h3::build_minimax_h3_layout(pcfg, geom, static_cast<int>(rows)));
+        layouts.push_back(h3::build_minimax_h3_layout(pcfg, geom, static_cast<int>(text_rows(j))));
     }
 
     // DiT phase (all pipelines live inside worker threads and are destroyed before it returns).
@@ -1308,10 +1385,13 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
     std::vector<uint64_t> worker_l0(worker_specs.size(), 0);
     std::vector<uint64_t> free_during_dit = free_after_te;
 
-    run_threads(worker_specs.size(), [&](size_t wi) {
+    FailureGroup dit_group;
+    std::vector<Latches> worker_latches(worker_specs.size());
+    run_threads(dit_group, worker_specs.size(), [&](size_t wi) {
         run_dit_worker(cli, worker_specs[wi], jobs, pcfg, geom, limits, layouts, texts, outcomes, worker_load_ms[wi],
-                       worker_dit_ms[wi], free_during_dit, worker_l0[wi]);
+                       worker_dit_ms[wi], free_during_dit, worker_l0[wi], worker_latches[wi], dit_group);
     });
+    for (const Latches& latches : worker_latches) teardown.check("DiT teardown", latches);
     // Workers only wrote disjoint free_during_dit slots for their own cards; run_threads joined them all.
     const std::vector<uint64_t> free_after_dit = free_vram_all(cards.devices);
     const double dit_freed_pct = recovered_pct(free_after_te, free_during_dit, free_after_dit);
@@ -1347,18 +1427,18 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
         audio_sr = acfg.sampling_rate;
         const size_t audio_card = n - 1; // audio VAE overlaps video VAE on the last card
 
+        Latches vl; // one per card, then the audio VAE's; they outlive the queues
         {
             std::vector<sycl::queue> vq;
-            std::vector<std::shared_ptr<ltx::AsyncErrorLatch>> vl;
             vq.reserve(n);
-            vl.reserve(n);
+            vl.reserve(n + 1);
             for (size_t i = 0; i < n; ++i) {
                 auto latch = std::make_shared<ltx::AsyncErrorLatch>();
                 sycl::queue q = h3::make_minimax_h3_video_vae_queue(cards.devices[i], latch);
                 vl.push_back(latch);
                 vq.push_back(std::move(q));
             }
-            auto alatch = std::make_shared<ltx::AsyncErrorLatch>();
+            const auto alatch = vl.emplace_back(std::make_shared<ltx::AsyncErrorLatch>());
             sycl::queue aq = h3::make_minimax_h3_audio_vae_queue(cards.devices[audio_card], alatch);
 
             const auto t_vload0 = Clock::now();
@@ -1383,33 +1463,30 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
             for (size_t j = 0; j < jobs.size(); ++j) {
                 check_cancel();
                 h3::AudioTensor stereo;
-                double avae_job_ms = 0.0;
-                std::exception_ptr audio_err;
+                h3::VideoVaeVolume video;
+                double avae_job_ms = 0.0, vvae_job_ms = 0.0;
+                FailureGroup vae_group;
                 std::thread audio_t([&] {
                     try {
+                        vae_group.check();
                         const auto a0 = Clock::now();
                         h3::AudioTensor mono = arun->decode(outcomes[j].audio_latents.data(), 2, geom.audio_latents, false);
                         stereo = h3::audio_vae_permute_1_0_2(mono);
                         avae_job_ms = ms_between(a0, Clock::now());
                     } catch (...) {
-                        audio_err = std::current_exception();
+                        vae_group.record(std::current_exception());
                     }
                 });
-
-                h3::VideoVaeVolume video;
-                double vvae_job_ms = 0.0;
                 try {
                     const auto v0 = Clock::now();
                     video = decode_video_on_cards(vptrs, vcfg, outcomes[j].video_latents.data(), geom.latent_frames,
-                                                  geom.latent_height, geom.latent_width);
+                                                  geom.latent_height, geom.latent_width, vae_group);
                     vvae_job_ms = ms_between(v0, Clock::now());
                 } catch (...) {
-                    audio_t.join();
-                    if (audio_err) std::rethrow_exception(audio_err);
-                    throw;
+                    vae_group.record(std::current_exception());
                 }
                 audio_t.join();
-                if (audio_err) std::rethrow_exception(audio_err);
+                vae_group.rethrow_if_failed();
 
                 vvae_ms += vvae_job_ms;
                 avae_ms += avae_job_ms;
@@ -1431,6 +1508,7 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
             }
             // VAE runners, queues and contexts go out of scope (and free VRAM) before ffmpeg starts.
         }
+        teardown.check("VAE teardown", vl);
 
         if (cli.mp4) {
             for (size_t j = 0; j < jobs.size(); ++j) {

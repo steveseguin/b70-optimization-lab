@@ -28,6 +28,7 @@
 // One description of the graph drives the CPU reference and the GPU runner. Activations are channels last, their rows padded
 // with zeros to a multiple of 16 channels.
 
+#include "ltx25_e2e.hpp"
 #include "ltx25_upscaler.hpp"
 
 #include <chrono>
@@ -428,8 +429,6 @@ void load_audio_vae(const SingleSafetensorsFile& file, Ltx25AudioNet& net, Ltx25
 // ---------------------------------------------------------------------------------------------------------------------
 // Sizes and index rules shared by the CPU reference and the GPU kernels
 // ---------------------------------------------------------------------------------------------------------------------
-inline constexpr int kLtx25MaxAudioLatents = 8192;      // about 5.5 minutes; keeps every row count below 2^24
-
 struct Ltx25AudioShape {
     int latents = 0;
     int mel_frames = 0;         // 4 * latents - 3
@@ -681,6 +680,28 @@ inline uint64_t place_ltx25_audio_buffers(const Ltx25AudioVaeConfig& c, const Lt
     take(buf.high, 2 * to_u64(s.high));
     for (float*& w : buf.work) take(w, work);
     return total;
+}
+
+struct Ltx25AudioVaeMemory {
+    Ltx25AudioPlanOps graph;
+    uint64_t patch_elems = 0, weight_bytes = 0, floats = 0, device_bytes = 0;
+};
+
+// The runner's complete allocation, available to E2E admission before any model is loaded.
+inline Ltx25AudioVaeMemory plan_ltx25_audio_vae_memory(const Ltx25AudioVaeConfig& c, int max_latent_frames,
+                                                       size_t patch_bytes = size_t{128} << 20) {
+    const Ltx25AudioNet net(c);
+    const Ltx25AudioShape s(c, max_latent_frames);
+    Ltx25AudioVaeMemory m;
+    m.graph = plan_ltx25_audio(net, s);
+    m.patch_elems = static_cast<size_t>(std::max(m.graph.patch_min, std::min<uint64_t>(m.graph.patch, patch_bytes / 4)));
+    m.weight_bytes = ltx25_audio_vae_weight_bytes(c, Ltx25ConvLayout::Packed);
+    Ltx25AudioBuffers unused;
+    const uint64_t buffers = place_ltx25_audio_buffers(c, s, m.graph.work, nullptr, unused);
+    const uint64_t patches = ltx25_align64(m.patch_elems * uint64_t{4}) / 4;
+    m.floats = detail::checked_sum(buffers, patches, m.graph.pieces);
+    m.device_bytes = detail::checked_add(m.weight_bytes, detail::checked_mul(m.floats, 4));
+    return m;
 }
 
 // latents [z_channels][total_frames][latent_bins] -> decoder rows for frames [f0, f0 + count), scaled by per-channel stats.
@@ -1181,15 +1202,10 @@ public:
             throw std::invalid_argument("Ltx25AudioVaeRunner: upload_chunk is smaller than one latent/mel frame");
         report_ = check_ltx25_audio_vae_schema(file, config);
 
-        const Ltx25AudioPlanOps plan = plan_ltx25_audio(net_, s);
-        work_ = plan.work;
-        patch_elems_ = static_cast<size_t>(std::max(plan.patch_min, std::min<uint64_t>(plan.patch, options.patch_bytes / 4)));
-        const uint64_t weight_bytes = ltx25_audio_vae_weight_bytes(config, Ltx25ConvLayout::Packed);
-        Ltx25AudioBuffers unused;
-        const uint64_t buffers = place_ltx25_audio_buffers(config, s, work_, nullptr, unused);
-        const uint64_t patches = ltx25_align64(patch_elems_ * uint64_t{4}) / 4;
-        const uint64_t floats = detail::checked_sum(buffers, patches, plan.pieces);
-        device_bytes_ = detail::checked_add(weight_bytes, detail::checked_mul(floats, 4));
+        const Ltx25AudioVaeMemory memory = plan_ltx25_audio_vae_memory(config, max_latent_frames, options.patch_bytes);
+        work_ = memory.graph.work;
+        patch_elems_ = memory.patch_elems;
+        device_bytes_ = memory.device_bytes;
         require_free_vram(q_, device_bytes_, options.vram_reserve_bytes);
 
         // Bounded <= 16 MiB host staging; forward() transfers in chunks.
@@ -1200,12 +1216,15 @@ public:
         host_ = conv_gpu::HostStaging<float>(q_, static_cast<size_t>(host_floats));
 
         post_free_.armed = true;
-        weights_ = {q_, static_cast<size_t>(weight_bytes)};
-        floats_ = {q_, static_cast<size_t>(floats)};
+        weights_ = {q_, static_cast<size_t>(memory.weight_bytes)};
+        floats_ = {q_, static_cast<size_t>(memory.floats)};
+        Ltx25AudioBuffers planned;
+        const uint64_t buffers = place_ltx25_audio_buffers(config, s, work_, nullptr, planned);
+        const uint64_t patches = ltx25_align64(patch_elems_ * uint64_t{4}) / 4;
         patches_ = floats_.get() + buffers;
         pieces_ = patches_ + patches;
 
-        conv_gpu::DeviceWriter writer(q_, weights_.get(), weight_bytes, options.upload_chunk);
+        conv_gpu::DeviceWriter writer(q_, weights_.get(), memory.weight_bytes, options.upload_chunk);
         detail::load_audio_vae(file, net_, Ltx25ConvLayout::Packed, writer);
     }
 

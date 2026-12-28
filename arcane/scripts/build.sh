@@ -460,6 +460,9 @@ LTX25_MAIN_SRC="$HERE/tools/arcane_ltx25.cpp"
 LTX25_OUT="$(dirname "$OUT")/arcane_ltx25"
 if [ "$B70_BUILD_LTX25" = "0" ]; then
   echo "==> SKIPPED arcane_ltx25 (B70_BUILD_LTX25=0)"
+  if [ -f "$LTX25_OUT" ]; then
+    echo "WARNING: B70_BUILD_LTX25=0 left pre-existing binary at $LTX25_OUT stale/unrebuilt" >&2
+  fi
 elif [ ! -f "$LTX25_MAIN_SRC" ]; then
   echo "==> SKIPPED arcane_ltx25 ($LTX25_MAIN_SRC not present)"
 else
@@ -549,6 +552,7 @@ else
   set +e
   icpx "${LTX25_FLAGS[@]}" ${B70_CFLAGS:-} \
     -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
+    '-Wl,-rpath,$ORIGIN/../lib' \
     "${LTX25_OBJS[@]}" -o "$LTX25_TMP" 2>&1 \
     | grep -vE "Compilation from IR|Build succeeded|^$"
   ltx25_link_rc=${PIPESTATUS[0]}
@@ -564,6 +568,7 @@ else
     exit 1
   fi
   mv -f "$LTX25_TMP" "$LTX25_OUT"
+  (cd "$HERE" && LC_ALL=C find include/kernels/video src/models/ltx25_* tools/arcane_ltx25.cpp -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}' > "$LTX25_OUT.src_sha256")
   trap - EXIT
   ls -lh "$LTX25_OUT"
 fi
@@ -581,6 +586,9 @@ MINIMAX_H3_MAIN_SRC="$HERE/tools/arcane_minimax_h3.cpp"
 MINIMAX_H3_OUT="$(dirname "$OUT")/arcane_minimax_h3"
 if [ "$B70_BUILD_MINIMAX_H3" = "0" ]; then
   echo "==> SKIPPED arcane_minimax_h3 (B70_BUILD_MINIMAX_H3=0)"
+  if [ -f "$MINIMAX_H3_OUT" ]; then
+    echo "WARNING: B70_BUILD_MINIMAX_H3=0 left pre-existing binary at $MINIMAX_H3_OUT stale/unrebuilt" >&2
+  fi
 elif [ ! -f "$MINIMAX_H3_MAIN_SRC" ]; then
   echo "==> SKIPPED arcane_minimax_h3 ($MINIMAX_H3_MAIN_SRC not present)"
 else
@@ -671,6 +679,7 @@ else
   set +e
   icpx "${MINIMAX_H3_FLAGS[@]}" ${B70_CFLAGS:-} \
     -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
+    '-Wl,-rpath,$ORIGIN/../lib' \
     "${MINIMAX_H3_OBJS[@]}" -ldl -o "$MINIMAX_H3_TMP" 2>&1 \
     | grep -vE "Compilation from IR|Build succeeded|^$"
   minimax_h3_link_rc=${PIPESTATUS[0]}
@@ -686,6 +695,7 @@ else
     exit 1
   fi
   mv -f "$MINIMAX_H3_TMP" "$MINIMAX_H3_OUT"
+  (cd "$HERE" && LC_ALL=C find include/kernels/video src/models/minimax_h3_* tools/arcane_minimax_h3.cpp -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}' > "$MINIMAX_H3_OUT.src_sha256")
   trap - EXIT
   ls -lh "$MINIMAX_H3_OUT"
 fi

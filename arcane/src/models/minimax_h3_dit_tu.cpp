@@ -123,13 +123,14 @@ void require_minimax_h3_free_vram(const sycl::queue& q, uint64_t bytes, uint64_t
 }
 
 void upload_minimax_h3_tensor(sycl::queue& q, const MiniMaxH3TensorReader& reader, const StTensor& t, void* dst,
-                              ltx25::ScopedHostStage<std::byte>& host) {
+                              ltx25::ScopedHostStage<std::byte>& host, const ltx25::AsyncErrorLatch* latch) {
     require(dst && host.size() > 0 && host.size() <= kMiniMaxH3UploadChunk, "bad upload destination or staging size");
     for (uint64_t off = 0; off < t.bytes;) {
         const size_t n = static_cast<size_t>(std::min<uint64_t>(host.size(), t.bytes - off));
         reader.read(t, off, host.data(), n);
         q.memcpy(static_cast<std::byte*>(dst) + off, host.data(), n);
         q.wait_and_throw();
+        if (latch) latch->throw_if_failed("MiniMax-H3 tensor upload");
         off += n;
     }
 }
@@ -182,7 +183,7 @@ MiniMaxH3BlockRunner::MiniMaxH3BlockRunner(const sycl::queue& queue, const Singl
     ltx25::ScopedHostStage<std::byte> host(options.upload_chunk, {&q_});    // drains the queue before it is freed
 
     const MiniMaxH3TensorReader reader(file);
-    upload_minimax_h3_tensor(q_, reader, table, t_table_.get(), host);
+    upload_minimax_h3_tensor(q_, reader, table, t_table_.get(), host, latch_.get());
     for (size_t i = 0; i < blocks_.size(); ++i) {
         block_mem_.emplace_back(q_, static_cast<size_t>(block_elems));
         load(reader, want[i], have[i], options.upload_chunk, host.data(), staging.get(), block_mem_.back().get());
@@ -233,9 +234,11 @@ void MiniMaxH3BlockRunner::load(const MiniMaxH3TensorReader& reader, const std::
             reader.read(*have[i], first * width * 2, host, bytes);
             q_.memcpy(pack ? staging : mem + first * width, host, bytes);
             q_.wait_and_throw();
+            check_async("MiniMax-H3 weight upload");
             if (!pack) continue;
             vid::launch_pack_bf16_vnni(q_, staging, mem, static_cast<int>(first), static_cast<int>(n), e.rows, e.cols);
             q_.wait_and_throw();
+            check_async("MiniMax-H3 weight packing");
         }
         *e.slot = mem;
         mem += static_cast<size_t>(e.stored_elems());
@@ -256,8 +259,8 @@ void MiniMaxH3BlockRunner::set_rope(const MiniMaxH3Rope& rope) {
             expand_minimax_h3_rope(*table, rope.half, cfg_.heads, first, n, host.data());
             q_.memcpy(dst + first * row, host.data(), n * row * 2);
             q_.wait_and_throw();
+            check_async("MiniMax-H3 RoPE upload");
         }
-    check_async("MiniMax-H3 RoPE upload");
     rope_tokens_ = rope.tokens;
 }
 

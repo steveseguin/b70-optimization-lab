@@ -867,9 +867,11 @@ public:
         Card& a = *cards_.front();
         DevAlloc<float> states(a.q, S * sn);
         const std::vector<float> host = embed(s);
-        const QueueDrain drain(a.q);        // after states and host: drains before either is freed
+        ScopedHostStage<float> in_stage(xn, {&a.q});
+        std::memcpy(in_stage.data(), host.data(), xn * sizeof(float));
+        const QueueDrain drain(a.q);        // after states and in_stage: drains before either is freed
 
-        a.q.memcpy(a.x.get(), host.data(), xn * sizeof(float));
+        a.q.memcpy(a.x.get(), in_stage.data(), xn * sizeof(float));
         a.q.wait_and_throw();
         run_layers(a, s, states.get());
         if (cards_.size() == 2) {
@@ -888,8 +890,10 @@ public:
         project(a, states.get(), s.n_real, req.math, out);
         if (req.return_states) {
             out.states.resize(S * sn);
-            a.q.memcpy(out.states.data(), states.get(), out.states.size() * sizeof(float));
+            ScopedHostStage<float> out_stage(out.states.size(), {&a.q});
+            a.q.memcpy(out_stage.data(), states.get(), out.states.size() * sizeof(float));
             a.q.wait_and_throw();
+            std::memcpy(out.states.data(), out_stage.data(), out.states.size() * sizeof(float));
         }
         return out;
     }
@@ -1071,9 +1075,12 @@ private:
                projection_scale(cfg_.video_dim, cfg_.hidden_size));
         matmul(c.q, concat.get(), c.audio_weight, c.audio_bias, y.get() + vn, n, cfg_.audio_dim, in_dim,
                projection_scale(cfg_.audio_dim, cfg_.hidden_size));
-        c.q.memcpy(out.video.data(), y.get(), vn * sizeof(float));
-        c.q.memcpy(out.audio.data(), y.get() + vn, an * sizeof(float));
+        ScopedHostStage<float> out_stage(vn + an, {&c.q});
+        c.q.memcpy(out_stage.data(), y.get(), vn * sizeof(float));
+        c.q.memcpy(out_stage.data() + vn, y.get() + vn, an * sizeof(float));
         c.q.wait_and_throw();
+        std::memcpy(out.video.data(), out_stage.data(), vn * sizeof(float));
+        std::memcpy(out.audio.data(), out_stage.data() + vn, an * sizeof(float));
     }
 
     std::shared_ptr<const SingleSafetensorsFile> file_;

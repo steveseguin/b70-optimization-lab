@@ -532,12 +532,16 @@ inline size_t convert_f32_to_bf16(const std::byte* src, std::span<uint16_t> dst)
 
 #ifndef B70_SHARED_HOST_ONLY
 
+// Monotonic count of QueueDrain / DevAlloc teardown failures across LTX 2.5 backends (zero env reads).
+inline std::atomic<uint64_t> g_ltx25_drain_or_free_failures{0};
+
 // Shared latch for asynchronous SYCL exceptions and teardown drain/free failures.
 // Capture the shared_ptr by value inside sycl::async_handler so it strictly outlives every context/queue.
 struct AsyncErrorLatch {
     std::atomic<bool> failed{false};
     std::mutex mu;
     std::string first_error;
+    const uint64_t teardown_first = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
 
     void record(std::string_view msg) noexcept {
         if (!failed.exchange(true, std::memory_order_acq_rel)) {
@@ -559,6 +563,8 @@ struct AsyncErrorLatch {
             throw std::runtime_error(std::string("LTX 2.5 async SYCL error at ") + where +
                                      (msg.empty() ? std::string{} : (": " + msg)));
         }
+        if (g_ltx25_drain_or_free_failures.load(std::memory_order_acquire) != teardown_first)
+            throw std::runtime_error(std::string("LTX 2.5 drain or device free failure at ") + where);
     }
 };
 
@@ -577,9 +583,6 @@ inline sycl::async_handler make_ltx25_async_handler(std::shared_ptr<AsyncErrorLa
         }
     };
 }
-
-// Monotonic count of QueueDrain / DevAlloc teardown failures across LTX 2.5 backends (zero env reads).
-inline std::atomic<uint64_t> g_ltx25_drain_or_free_failures{0};
 
 // Waits for the queue on scope exit. Declare it after the allocations and host buffers the queue uses, so it is destroyed
 // before them, on exception paths too.
