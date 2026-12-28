@@ -1,5 +1,5 @@
 #pragma once
-// nemochonk_q8_fast.hpp — NemoChonk Wave-NC5 / NC6 Track A: planar Q8_0 projections and the drafter's shadow head.
+// nemochonk_q8_fast.hpp — NemoChonk Wave-NC5 / NC6 / NC7 Track A: planar Q8_0 projections and the drafter's shadow head.
 //
 // 1. Planar Q8_0. The same bytes as the file layout, N x (K / 32) x 34, in another order:
 //      codes   [N rows][K / 128][16 lanes][4 pairs]  a pair is two int8; pair j of lane l holds K = 128 c + 32 j + 2 l, + 1
@@ -12,6 +12,14 @@
 //    Only for N > 512: launch_gemm() sends smaller Q8_0 matrices to launch_gemv_kpar(), whose lanes hold K = l and l + 16 and
 //    which adds the blocks in 8 or 16 strides. That is another order of additions and so other bits. planar_shape_ok() says no.
 //
+//    v2 (Wave-NC7) is the same layout and the same arithmetic from a leaner loop. From M = 4 on V1 waits for its own instructions, not
+//    for memory: 16 of the 18 loads of 128 K are scattered reads of X with an address per lane, and the codes are cut out of 64-bit words.
+//    v2 reads X in sub-group blocks and cuts the codes out of 32-bit words. For M <= 4 it also has the next 128 K on their way while it
+//    computes, which the few threads of a matrix of 3072 long rows need. M = 5 and 6 now have two matrix rows a sub-group too.
+//
+//    V1 and v2 load 8 bytes at a time from X and W and need both on an 8-byte border, where every buffer of the graph is. Anything else
+//    goes through one byte-safe kernel with the same bits, a row of X a launch (planar_v2_input_ok()).
+//
 // 2. Shadow head, for drafts only. A 1-bit or 2-bit copy of output.weight ranks all bands of 16 rows, the best bands are computed
 //    again from the real Q8_0 rows, and the argmax of those is the draft. The logits compared are therefore exact; only a band the
 //    shadow ranks too low can be missed. The target never reads the shadow, so a miss costs a draft and never changes a token.
@@ -22,14 +30,15 @@
 //    A level is 2 c - 1 or 2 c - 3 for code c, so a block sum is 2 * dpas(c, x) - sum(x) or 2 * dpas(c, x) - 3 * sum(x).
 //
 // Pure like nemochonk_ops.hpp: no xe2_gemv.hpp, no gguf.hpp, no environment reads and no host USM. GRF 128, no sub-group shuffle
-// or broadcast. Kernels: 2 repack / unpack, 7 GEMV, 7 GEMV + relu2, 7 GDP inputs, 7 alpha + beta, 2 shadow build, 2 scan, 1 select,
-// 2 rescore, 1 argmax = 38.
+// or broadcast. Kernels: 2 repack / unpack, 7 GEMV, 7 GEMV + relu2, 7 GDP inputs, 7 for all of those in v2, 1 for X or W off its
+// border, 7 alpha + beta, 2 shadow build, 2 scan, 1 select, 2 rescore, 1 argmax = 46.
 // Build with -fp-model=precise -ffp-contract=off (scripts/build.sh does).
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -65,10 +74,17 @@ template <int N, class F> [[clang::always_inline]] inline void repeat(F&& f) {
 [[clang::always_inline]] inline float code_hi(uint32_t pair) { return static_cast<float>(static_cast<int8_t>((pair >> 8) & 0xFFu)); }
 
 // Reads and writes of T in memory that holds objects of another type. Only bytes are copied, so no T is accessed there. The cast tells the
-// compiler the alignment of the address, which it needs for one wide load a sub-group: p must be aligned for T.
+// compiler the alignment of the address, which it needs for one wide load a sub-group: p must be aligned for T, memcpy or not.
 template <class T> [[clang::always_inline]] inline T load_as(const void* p) {
     T v;
     std::memcpy(&v, reinterpret_cast<const T*>(p), sizeof(T));
+    return v;
+}
+// load_as() from any address when ALIGNED is false: without the cast the compiler assumes nothing about p.
+template <class T, bool ALIGNED> [[clang::always_inline]] inline T load_from(const void* p) {
+    if constexpr (ALIGNED) return load_as<T>(p);
+    T v;
+    std::memcpy(&v, p, sizeof(T));
     return v;
 }
 template <class T> [[clang::always_inline]] inline void store_as(void* p, const T& v) {
@@ -135,10 +151,18 @@ inline float relu2(float x) {
 
 inline constexpr size_t q8_bytes(int N, int K) noexcept { return size_t(N) * size_t(K / 32) * kBlockBytes; }
 
-// Whether [a, a + bytes) and [b, b + bytes) share a byte.
-inline bool overlap(const void* a, const void* b, size_t bytes) noexcept {
+// Whether [a, a + na) and [b, b + nb) share a byte. Only the distance is compared, so no end of a range can wrap around.
+inline bool overlap(const void* a, size_t na, const void* b, size_t nb) noexcept {
     const uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
-    return (x > y ? x - y : y - x) < bytes;
+    return x <= y ? y - x < na : x - y < nb;
+}
+inline bool overlap(const void* a, const void* b, size_t bytes) noexcept { return overlap(a, bytes, b, bytes); }
+
+// Bytes from the first to the last float of `rows` rows of `cols` floats, `stride` >= cols apart: the gaps count, the one behind the last
+// row does not. rows >= 1. Neither this nor q8_bytes() overflows for any arguments that are ints.
+static_assert(sizeof(size_t) == 8);
+inline constexpr size_t rows_bytes(int rows, int stride, int cols) noexcept {
+    return (size_t(rows - 1) * size_t(stride) + size_t(cols)) * sizeof(float);
 }
 
 // Whether a planar N x K matrix gets the bits launch_gemm() gives the file layout in VerifyScope. See the header.
@@ -201,8 +225,8 @@ inline sycl::event launch_planar_unpack(sycl::queue& q, const uint8_t* src, uint
     return q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(K / 128) * kSg}, {1, size_t(kSg)}), UnpackKernel(src, dst, N, K));
 }
 
-// sum[r][m] = row[r] . X[m], for a planar matrix. Weights are unpacked once for all rows of X.
-template <int R, int M>
+// sum[r][m] = row[r] . X[m], for a planar matrix. Weights are unpacked once for all rows of X. ALIGNED: X and W are on an 8-byte border.
+template <int R, int M, bool ALIGNED = true>
 [[clang::always_inline]] inline void planar_dots(const sycl::sub_group& sg, const uint8_t* W, const float* X, int N, int K,
                                                  const size_t (&row)[R], float (&sum)[R][M]) {
     const size_t nb = size_t(K / 32), lane = sg.get_local_linear_id();
@@ -217,13 +241,14 @@ template <int R, int M>
     const int chunks = K / 128;
     for (int c = 0; c < chunks; ++c) {
         sycl::uint2 q[R], s[R];   // every load of the chunk is on its way before the first is used
-        repeat<R>([&](auto r) { q[r] = load_u2(codes[r] + size_t(c) * 128); });
-        repeat<R>([&](auto r) { s[r] = load_u2(scales[r] + size_t(c) * 8); });
+        repeat<R>([&](auto r) { q[r] = load_from<sycl::uint2, ALIGNED>(codes[r] + size_t(c) * 128); });
+        repeat<R>([&](auto r) { s[r] = load_from<sycl::uint2, ALIGNED>(scales[r] + size_t(c) * 8); });
         repeat<4>([&](auto j) {
             constexpr int shift = (int(j) & 1) * 16;
             float x0[M], x1[M];
             repeat<M>([&](auto m) {
-                const sycl::float2 xv = load_f2(X + size_t(m) * size_t(K) + size_t(c) * 128 + size_t(int(j)) * 32 + lane * 2);
+                const sycl::float2 xv =
+                    load_from<sycl::float2, ALIGNED>(X + size_t(m) * size_t(K) + size_t(c) * 128 + size_t(int(j)) * 32 + lane * 2);
                 x0[m] = xv.x();
                 x1[m] = xv.y();
             });
@@ -237,6 +262,93 @@ template <int R, int M>
                 });
             });
         });
+    }
+    repeat<R>([&](auto r) {
+        repeat<M>([&](auto m) { sum[r][m] = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>()); });
+    });
+}
+
+// 32 floats x 4 of a row of X in one block read: element j of lane l holds K = 32 j + 2 l (low half) and + 1. p is the same in every lane
+// and aligned to 8 bytes, which planar_v2_input_ok() checks before the launch. The uint64_t pointer is only the operand of the block read:
+// group_load() hands it to the intrinsic and has no other path for these properties, so no float is accessed as a uint64_t.
+[[clang::always_inline]] inline sycl::vec<uint64_t, 4> load_x_block(const sycl::sub_group& sg, const float* p) {
+    namespace sx = sycl::ext::oneapi::experimental;
+    constexpr sx::properties striped{sx::data_placement_striped, sx::contiguous_memory, sx::full_group};
+    sycl::vec<uint64_t, 4> v;
+    sx::group_load(sg, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(
+                           reinterpret_cast<const uint64_t*>(p)), v, striped);
+    return v;
+}
+
+// Two 32-bit words that stay two: read as one 64-bit integer, the compiler shifts 64-bit registers to get the codes out.
+struct Words { uint32_t w[2]; };
+[[clang::always_inline]] inline Words load_words(const void* p) {
+    const sycl::float2 v = load_f2(p);
+    return {{sycl::bit_cast<uint32_t>(v.x()), sycl::bit_cast<uint32_t>(v.y())}};
+}
+// Byte i of w as a signed code. Two shifts and a conversion; a cast to int8_t compiles to a chain of byte moves.
+template <int I> [[clang::always_inline]] inline float code_at(uint32_t w) {
+    return static_cast<float>(static_cast<int32_t>(w << (24 - 8 * I)) >> 24);
+}
+
+// planar_dots() from the v2 loop, bit for bit: every lane adds the same products in the same order.
+template <int R, int M>
+[[clang::always_inline]] inline void planar_dots_v2(const sycl::sub_group& sg, const uint8_t* W, const float* X, int N, int K,
+                                                    const size_t (&row)[R], float (&sum)[R][M]) {
+    struct Weights { Words code[R], scale[R]; };   // 128 K of the matrix rows
+    struct Inputs { sycl::vec<uint64_t, 4> x[M]; };
+    const size_t nb = size_t(K / 32), lane = sg.get_local_linear_id();
+    const uint8_t* codes[R];
+    const uint8_t* scales[R];
+    float acc[R][M];
+    repeat<R>([&](auto r) {
+        codes[r] = W + row[r] * size_t(K) + lane * 8;
+        scales[r] = W + size_t(N) * size_t(K) + row[r] * nb * 2;
+        repeat<M>([&](auto m) { acc[r][m] = 0.0f; });
+    });
+    const auto fetch = [&](int c, Weights& w, Inputs& in) __attribute__((always_inline)) {
+        repeat<R>([&](auto r) { w.code[r] = load_words(codes[r] + size_t(c) * 128); });
+        repeat<R>([&](auto r) { w.scale[r] = load_words(scales[r] + size_t(c) * 8); });
+        repeat<M>([&](auto m) { in.x[m] = load_x_block(sg, X + size_t(m) * size_t(K) + size_t(c) * 128); });
+    };
+    const auto add = [&](const Weights& w, const Inputs& in) __attribute__((always_inline)) {
+        repeat<4>([&](auto j) {
+            constexpr int word = int(j) / 2, half = int(j) & 1;
+            float x0[M], x1[M];
+            repeat<M>([&](auto m) {
+                const auto xv = sycl::bit_cast<sycl::vec<float, 2>>(uint64_t(in.x[m][int(j)]));
+                x0[m] = xv[0];
+                x1[m] = xv[1];
+            });
+            repeat<R>([&](auto r) {
+                const float d = half_bits(w.scale[r].w[word] >> (half * 16));
+                const float w0 = code_at<half * 2>(w.code[r].w[word]);
+                const float w1 = code_at<half * 2 + 1>(w.code[r].w[word]);
+                repeat<M>([&](auto m) { acc[r][m] = mac(acc[r][m], d, w0 * x0[m] + w1 * x1[m]); });
+            });
+        });
+    };
+    const int chunks = K / 128;
+    if constexpr (M <= 4) {
+        // a and b take turns, so nothing is copied out of a register that a load still has to fill.
+        Weights wa, wb;
+        Inputs xa, xb;
+        fetch(0, wa, xa);
+        int c = 0;
+        for (; c + 1 < chunks; c += 2) {
+            fetch(c + 1, wb, xb);
+            add(wa, xa);
+            fetch(c + 2 < chunks ? c + 2 : c + 1, wa, xa);   // behind the last chunk: one that is mapped, and is not used
+            add(wb, xb);
+        }
+        if (c < chunks) add(wa, xa);
+    } else {   // two chunks of X do not fit the registers
+        for (int c = 0; c < chunks; ++c) {
+            Weights w;
+            Inputs in;
+            fetch(c, w, in);
+            add(w, in);
+        }
     }
     repeat<R>([&](auto r) {
         repeat<M>([&](auto m) { sum[r][m] = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>()); });
@@ -298,6 +410,56 @@ template <int R, int M, bool RELU2 = false> struct PlanarGemvKernel : KernelProp
     }
 };
 
+struct PlanarPart { const uint8_t* W; int N; };   // planar, N x K
+
+// v2 of PlanarGemvKernel and PlanarQkvgKernel in one: up to four matrices over the same X, each with its own output and pitch, and relu2()
+// or not. A work-group belongs to one matrix; one without rows has no groups. ALIGNED = false: the loop of V1 with byte-safe loads, for X or
+// W off an 8-byte border.
+template <int R, int M, bool ALIGNED = true> struct PlanarV2Kernel : KernelProps {
+    static constexpr int kGroupSgs = 8, kGroupRows = kGroupSgs * R;
+    struct Out { float* Y; size_t ldY; };
+    PlanarPart a, b, c, d;
+    Out ya, yb, yc, yd;
+    const float* X;
+    int K;
+    bool squared;   // relu2()
+    static constexpr size_t groups(int N) { return (size_t(N) + kGroupRows - 1) / kGroupRows; }
+    PlanarV2Kernel(const PlanarPart& p0, const Out& y0, const PlanarPart& p1, const Out& y1, const PlanarPart& p2, const Out& y2,
+                   const PlanarPart& p3, const Out& y3, const float* x, int k, bool relu)
+        : a(p0), b(p1), c(p2), d(p3), ya(y0), yb(y1), yc(y2), yd(y3), X(x), K(k), squared(relu) {}
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const size_t g0 = groups(a.N), g1 = g0 + groups(b.N), g2 = g1 + groups(c.N), g = it.get_group(0);
+        const int part = g < g0 ? 0 : g < g1 ? 1 : g < g2 ? 2 : 3;
+        const uint8_t* W = part == 0 ? a.W : part == 1 ? b.W : part == 2 ? c.W : d.W;
+        const size_t rows = size_t(part == 0 ? a.N : part == 1 ? b.N : part == 2 ? c.N : d.N);
+        const size_t first = part == 0 ? 0 : part == 1 ? g0 : part == 2 ? g1 : g2;
+        const size_t row0 = (g - first) * size_t(kGroupRows) + sg.get_group_linear_id() * size_t(R);
+        if (row0 >= rows) return;
+        size_t row[R];
+        repeat<R>([&](auto r) { row[r] = row0 + size_t(r) < rows ? row0 + size_t(r) : row0; });
+        float sum[R][M];
+        if constexpr (ALIGNED) planar_dots_v2<R, M>(sg, W, X, int(rows), K, row, sum);
+        else                   planar_dots<R, M, false>(sg, W, X, int(rows), K, row, sum);
+        if (sg.get_local_linear_id() != 0) return;
+        float* Y = part == 0 ? ya.Y : part == 1 ? yb.Y : part == 2 ? yc.Y : yd.Y;
+        const size_t ldY = part == 0 ? ya.ldY : part == 1 ? yb.ldY : part == 2 ? yc.ldY : yd.ldY;
+        repeat<R>([&](auto r) {
+            if (row0 + size_t(r) < rows)
+                repeat<M>([&](auto m) {
+                    const float y = sum[r][m] + 0.0f;
+                    Y[size_t(m) * ldY + row0 + size_t(r)] = squared ? relu2(y) : y;
+                });
+        });
+    }
+};
+
+inline bool on_8_bytes(const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 7u) == 0; }
+
+// Whether v2, and V1 as well, can read this X and this planar W. K % 128 == 0 puts every row, chunk and scale on a border with the first.
+// Every buffer of the graph is; from another address the launches below take PlanarV2Kernel<1, 1, false>, which has the same bits.
+inline bool planar_v2_input_ok(const float* X, const uint8_t* W) noexcept { return on_8_bytes(X) && on_8_bytes(W); }
+
 // Rows of X in one pass over the weights, at most `cap` (1..8): 8, 4, or what is left. The chunks of launch_gemm() in VerifyScope are 8
 // wide too.
 inline constexpr int planar_chunk(int rows, int cap = 8) noexcept {
@@ -319,8 +481,35 @@ template <class Go> inline sycl::event planar_dispatch(int M, Go&& go) {
     }
 }
 
+// The same for v2: two matrix rows a sub-group up to M = 6.
+template <class Go> inline sycl::event planar_dispatch_v2(int M, Go&& go) {
+    switch (M) {
+        case 1: return go.template operator()<2, 1>();
+        case 2: return go.template operator()<2, 2>();
+        case 3: return go.template operator()<2, 3>();
+        case 4: return go.template operator()<2, 4>();
+        case 5: return go.template operator()<2, 5>();
+        case 6: return go.template operator()<2, 6>();
+        case 8: return go.template operator()<1, 8>();
+        default: throw std::invalid_argument("planar v2 pass: M must be 1..6 or 8 (got " + std::to_string(M) + ")");
+    }
+}
+
 template <bool RELU2 = false>
-inline sycl::event launch_planar_pass(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int N, int K, int M, size_t ldY) {
+inline sycl::event launch_planar_pass(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int N, int K, int M, size_t ldY,
+                                      bool v2 = false) {
+    const auto go_v2 = [&]<int R, int MB, bool ALIGNED = true>() {
+        using Kernel = PlanarV2Kernel<R, MB, ALIGNED>;
+        constexpr size_t wg = size_t(Kernel::kGroupSgs) * kSg;
+        const PlanarPart none{nullptr, 0};
+        return q.parallel_for(sycl::nd_range<1>(Kernel::groups(N) * wg, wg),
+                              Kernel({W, N}, {Y, ldY}, none, {}, none, {}, none, {}, X, K, RELU2));
+    };
+    if (!planar_v2_input_ok(X, W)) {
+        if (M != 1) throw std::invalid_argument("planar pass: X or W is off its 8-byte border, which takes one row a pass");
+        return go_v2.template operator()<1, 1, false>();
+    }
+    if (v2) return planar_dispatch_v2(M, go_v2);
     return planar_dispatch(M, [&]<int R, int MB>() {
         using Kernel = PlanarGemvKernel<R, MB, RELU2>;
         constexpr size_t wg = size_t(Kernel::kGroupSgs) * kSg;
@@ -331,22 +520,25 @@ inline sycl::event launch_planar_pass(sycl::queue& q, const uint8_t* W, const fl
 
 // Y[m * ldY + n] = W[n] . X[m] for any M >= 1, or relu2() of it. W is planar, X is [M][K]. ldY = 0 stands for N; a larger one leaves the
 // floats between the rows alone. chunk_cap: most rows of X in a launch (B70_VERIFY_CHUNK). emit(event) is called for every launch.
+// v2: the kernels of Wave-NC7, with the same bits. Without it, those of NC6. X or W off an 8-byte border: a launch per row of X.
+// Neither X nor W may share a byte with Y, nor lie between its rows: work-groups read them while others write.
 template <bool RELU2 = false, class Emit = NoEmit>
 inline void launch_planar_gemm(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int N, int K, int M, int ldY = 0,
-                               int chunk_cap = 8, const Emit& emit = {}) {
+                               int chunk_cap = 8, const Emit& emit = {}, bool v2 = false) {
     if (N < 1 || K < 128 || K % 128 != 0 || M < 1 || (ldY != 0 && ldY < N) || chunk_cap < 1 || !W || !X || !Y)
         throw std::invalid_argument("launch_planar_gemm: null pointer or unsupported N=" + std::to_string(N) + " K=" + std::to_string(K) + " M=" +
                                     std::to_string(M) + " ldY=" + std::to_string(ldY) + " chunk_cap=" + std::to_string(chunk_cap));
-    const size_t stride = size_t(ldY > 0 ? ldY : N);
+    const size_t stride = size_t(ldY > 0 ? ldY : N), y_bytes = rows_bytes(M, ldY > 0 ? ldY : N, N);
+    if (overlap(X, rows_bytes(M, K, K), Y, y_bytes)) throw std::invalid_argument("launch_planar_gemm: X and Y overlap");
+    if (overlap(W, q8_bytes(N, K), Y, y_bytes)) throw std::invalid_argument("launch_planar_gemm: W and Y overlap");
+    if (!planar_v2_input_ok(X, W)) chunk_cap = 1;
     for (int m = 0, rows; m < M; m += rows) {
         rows = planar_chunk(M - m, chunk_cap);
-        emit(launch_planar_pass<RELU2>(q, W, X + size_t(m) * size_t(K), Y + size_t(m) * stride, N, K, rows, stride));
+        emit(launch_planar_pass<RELU2>(q, W, X + size_t(m) * size_t(K), Y + size_t(m) * stride, N, K, rows, stride, v2));
     }
 }
 
 // ---- GDP inputs in one launch --------------------------------------------------------------------------------------
-
-struct PlanarPart { const uint8_t* W; int N; };   // planar, N x K
 
 // Four matrices over the same X. A work-group belongs to one of them, so a row takes the arithmetic of PlanarGemvKernel.
 template <int R, int M> struct PlanarQkvgKernel : KernelProps {
@@ -373,15 +565,42 @@ template <int R, int M> struct PlanarQkvgKernel : KernelProps {
 };
 
 // Y [M][ldY] = [q . X | k . X | v . X] and G [M][g.N] = g . X: the bits of four launch_planar_gemm() with one launch a pass.
+// Y and G may share no byte with each other, with X or with a matrix, nor may any of those lie between the rows of Y.
 template <class Emit = NoEmit>
 inline void launch_planar_qkvg(sycl::queue& q, const PlanarPart& wq, const PlanarPart& wk, const PlanarPart& wv, const PlanarPart& wg,
-                               const float* X, float* Y, int ldY, float* G, int K, int M, int chunk_cap = 8, const Emit& emit = {}) {
+                               const float* X, float* Y, int ldY, float* G, int K, int M, int chunk_cap = 8, const Emit& emit = {},
+                               bool v2 = false) {
     if (wq.N < 1 || wk.N < 1 || wv.N < 1 || wg.N < 1 || K < 128 || K % 128 != 0 || M < 1 || chunk_cap < 1 ||
         int64_t(ldY) < int64_t(wq.N) + wk.N + wv.N || !wq.W || !wk.W || !wv.W || !wg.W || !X || !Y || !G)
         throw std::invalid_argument("launch_planar_qkvg: null pointer or unsupported K=" + std::to_string(K) + " M=" + std::to_string(M) + " ldY=" +
                                     std::to_string(ldY));
+    const size_t x_bytes = rows_bytes(M, K, K), y_bytes = rows_bytes(M, ldY, wq.N + wk.N + wv.N), g_bytes = rows_bytes(M, wg.N, wg.N);
+    if (overlap(Y, y_bytes, G, g_bytes)) throw std::invalid_argument("launch_planar_qkvg: Y and G overlap");
+    if (overlap(X, x_bytes, Y, y_bytes) || overlap(X, x_bytes, G, g_bytes))
+        throw std::invalid_argument("launch_planar_qkvg: X and an output overlap");
+    bool aligned = true;
+    for (const PlanarPart* w : {&wq, &wk, &wv, &wg}) {
+        if (overlap(w->W, q8_bytes(w->N, K), Y, y_bytes) || overlap(w->W, q8_bytes(w->N, K), G, g_bytes))
+            throw std::invalid_argument("launch_planar_qkvg: a matrix and an output overlap");
+        aligned = aligned && planar_v2_input_ok(X, w->W);
+    }
+    if (!aligned) chunk_cap = 1;
     for (int m = 0, rows; m < M; m += rows) {
         rows = planar_chunk(M - m, chunk_cap);
+        const auto go_v2 = [&]<int R, int MB, bool ALIGNED = true>() {
+            using Kernel = PlanarV2Kernel<R, MB, ALIGNED>;
+            constexpr size_t local = size_t(Kernel::kGroupSgs) * kSg;
+            const size_t n = Kernel::groups(wq.N) + Kernel::groups(wk.N) + Kernel::groups(wv.N) + Kernel::groups(wg.N);
+            float* y = Y + size_t(m) * size_t(ldY);
+            const size_t pitch = size_t(ldY);
+            return q.parallel_for(sycl::nd_range<1>(n * local, local),
+                                  Kernel(wq, {y, pitch}, wk, {y + wq.N, pitch}, wv, {y + wq.N + wk.N, pitch}, wg,
+                                         {G + size_t(m) * size_t(wg.N), size_t(wg.N)}, X + size_t(m) * size_t(K), K, false));
+        };
+        if (!aligned || v2) {
+            emit(aligned ? planar_dispatch_v2(rows, go_v2) : go_v2.template operator()<1, 1, false>());
+            continue;
+        }
         emit(planar_dispatch(rows, [&]<int R, int MB>() {
             using Kernel = PlanarQkvgKernel<R, MB>;
             constexpr size_t local = size_t(Kernel::kGroupSgs) * kSg;
@@ -809,7 +1028,7 @@ inline sycl::event launch_band_argmax(sycl::queue& q, const uint32_t* kept, cons
 struct ShadowHead {
     Shadow mode = Shadow::off;
     const uint8_t* shadow = nullptr;   // launch_shadow_build() of W, 64-byte aligned
-    const uint8_t* W = nullptr;        // the N x K head, planar or in the file layout
+    const uint8_t* W = nullptr;        // the N x K head, planar (8-byte aligned) or in the file layout
     bool planar = false;
     int N = 0, K = 0;
 };
@@ -821,6 +1040,7 @@ template <class Emit = NoEmit>
 inline void launch_shadow_argmax(sycl::queue& q, const ShadowHead& a, const float* x, float* scratch, uint32_t* kept, int32_t* out,
                                  [[maybe_unused]] const Emit& emit = {}) {
     if (!q.is_in_order() || !shadow_shape_ok(a.mode, a.N, a.K) || !a.shadow || !a.W || !x || !scratch || !kept || !out ||
+        (a.planar && !on_8_bytes(a.W)) ||
         ((reinterpret_cast<uintptr_t>(a.shadow) | reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(scratch)) & 63u))
         throw std::invalid_argument("launch_shadow_argmax: unsupported head or buffers");
 #ifndef B70_XE_LPG

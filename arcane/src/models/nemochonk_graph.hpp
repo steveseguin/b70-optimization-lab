@@ -1,5 +1,5 @@
 #pragma once
-// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, NC2, NC4, NC5, NC6).
+// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, NC2, NC4, NC5, NC6, NC7).
 //
 // 40 blocks on three hyper-connection streams. The mixer is a GDP layer (r = 3, 24 heads of 128 x 64 recurrent state) or,
 // every 4th-5th block, NoPE multi-query attention whose keys DSA narrows to the best 2048 once the sequence is longer. The
@@ -31,15 +31,21 @@
 //   B70_NEMOCHONK_MTP_SHADOW_HEAD   2 | 1 | 0        drafts from a 1-bit (2, 102 MiB) or 2-bit (1, 204 MiB) copy of the head that picks
 //                                                    the rows to compute exactly, or from the whole head
 //   B70_NEMOCHONK_GDP_FUSE          1 | 0            GDP mixer in two launches, or in five
-//   B70_NEMOCHONK_RAM_INTERLEAVE    1 | 0            prewarm=ram keeps the two halves of an expert side by side: one copy, not two
+//   B70_NEMOCHONK_RAM_INTERLEAVE    0 | 1            1: prewarm=ram keeps the two halves of an expert side by side, one copy and not
+//                                                    two. Off since NC7: decode, prefill and load were all slower with it
 //   B70_NEMOCHONK_ASYNC_H2D         1 | 0            a thread of its own reads the ids and copies the missing experts. Needs PREFETCH
 //   B70_NEMOCHONK_L0_H2D            1 | 0            those copies through Level Zero, without a SYCL event each. Needs PREFETCH
 //   B70_NEMOCHONK_Q8_FUSE           1 | 0            one launch for the GDP projections, one for alpha and beta, relu2 inside up. Needs
 //                                                    Q8_FAST and weights that are in planar order
 //   B70_NEMOCHONK_BATCHED_ARGMAX    1 | 0            the argmax of all verified rows in one launch, or one launch a row
-//   B70_NEMOCHONK_DOWN_RETILE       1 | 0            cached experts, down: two sub-groups a work-group, or four
+//   B70_NEMOCHONK_DOWN_RETILE       0 | 1            cached experts, down: four sub-groups a work-group, or two (1). Off since NC7:
+//                                                    two were slower in the engine
 //   B70_NEMOCHONK_HC_FUSE           1 | 0            stream reads and writes that meet in one launch, or one launch each
 //   B70_NEMOCHONK_FAST_ROUTE        1 | 0            the router's top 10 in FastRouteKernel, or in the kernel of Wave-NC1
+//   B70_NEMOCHONK_Q8_V2             1 | 0            planar projections with the leaner loop of Wave-NC7, or the kernels of NC6. Needs
+//                                                    weights that are in planar order, with or without Q8_FUSE
+//   B70_NEMOCHONK_GDP_V2            1 | 0            the second version of the fused GDP mixer. Needs GDP_FUSE
+//   B70_NEMOCHONK_HC_V2             1 | 0            the second version of the fused stream reads and writes. Needs HC_FUSE
 // The banner prints what is in effect: a lever whose precondition is missing shows 0.
 //
 // Drafter (block 40 of the MTP file, one stream). Its slot i holds the pair (token i + 1, hidden state of token i), so with
@@ -281,14 +287,14 @@ public:
                      "experts (%.0f MiB), kv=f16 xetile16=%d prefetch=%d direct_dma=%d cache_slots=%d mtp=%d "
                      "hnorm_post=%d q8_fast=%d shadow=%d gdp_fuse=%d "
                      "ram_interleave=%d async_h2d=%d l0_h2d=%d q8_fuse=%d batched_argmax=%d down_retile=%d hc_fuse=%d "
-                     "fast_route=%d\n",
+                     "fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d\n",
                      card, double(dev->total_vram_bytes) / double(1u << 30), double(host_expert_bytes) / double(1u << 30),
                      half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20), int(opt.xetile16),
                      int(opt.prefetch), int(opt.direct_dma), cache.slots(), mtp_draft_count(),
                      int(mtp && opt.mtp_hnorm_post), int(!q8_planar.empty()), int(mtp ? mtp->shadow_mode : nemochonk::q8fast::Shadow::off),
                      int(opt.gdp_fuse), int(ram_interleaved), int(h2d != nullptr), int(l0_copy.ready()),
                      int(q8_fused()), int(opt.batched_argmax), int(opt.down_retile), int(opt.hc_fuse),
-                     int(opt.fast_route));
+                     int(opt.fast_route), int(q8_v2_active()), int(gdp_v2_active()), int(hc_v2_active()));
         std::fprintf(stderr,
                      "[nemochonk] expert cache: %.0f MiB, %.1f%% of the experts, advise=%d prewarm=%s\n",
                      double(cache.slots()) * double(nemochonk::kExpertBytes) / double(1u << 20),
@@ -395,7 +401,7 @@ public:
             const float* last = d_streams + size_t(M - 1) * nemochonk::kStreams * nemochonk::kEmbd;
             ScopedProfSink sink(prof, "head");
             prof_emit(nemochonk::launch_hc_read_norm(q, last, hc_head_read, output_norm, d_cur, 1, nemochonk::kEmbd,
-                                                     nemochonk::kRmsEps));
+                                                     nemochonk::kRmsEps, hc_v2_active()));
             gemm(output, d_cur, d_logits, 1);
             if (logits_selection_active()) {
                 next = sample_last_row_1rank(q, d_logits, cfg.vocab_size, cur_pos + M);
@@ -456,7 +462,7 @@ public:
             run_trunk(M, /*snap=*/M > 1);   // d_tokens already holds [cur_tok | drafts]
             ScopedProfSink sink(prof, "head");
             prof_emit(nemochonk::launch_hc_read_norm(q, d_streams, hc_head_read, output_norm, d_cur, M, nemochonk::kEmbd,
-                                                     nemochonk::kRmsEps));
+                                                     nemochonk::kRmsEps, hc_v2_active()));
             gemm(output, d_cur, d_logits, M);
             if (opt.batched_argmax) {
                 launch_argmax_batched(q, d_logits, M, cfg.vocab_size, d_argmax);   // a work-group per row, each as launch_argmax()
@@ -550,8 +556,9 @@ private:
         size_t stage_mb = 192;
         bool mtp = true, mtp_hnorm_post = true;
         bool q8_fast = true, gdp_fuse = true;
-        bool ram_interleave = true, async_h2d = true, l0_h2d = true, q8_fuse = true, batched_argmax = true;
-        bool down_retile = true, hc_fuse = true, fast_route = true;
+        bool ram_interleave = false, async_h2d = true, l0_h2d = true, q8_fuse = true, batched_argmax = true;
+        bool down_retile = false, hc_fuse = true, fast_route = true;
+        bool q8_v2 = true, gdp_v2 = true, hc_v2 = true;   // in effect: q8_v2_active() and so on
         nemochonk::q8fast::Shadow shadow_head = nemochonk::q8fast::Shadow::q1;
 
         static Options from_env() {
@@ -596,6 +603,9 @@ private:
             o.down_retile = flag("B70_NEMOCHONK_DOWN_RETILE", o.down_retile);
             o.hc_fuse = flag("B70_NEMOCHONK_HC_FUSE", o.hc_fuse);
             o.fast_route = flag("B70_NEMOCHONK_FAST_ROUTE", o.fast_route);
+            o.q8_v2 = flag("B70_NEMOCHONK_Q8_V2", o.q8_v2);
+            o.gdp_v2 = flag("B70_NEMOCHONK_GDP_V2", o.gdp_v2);
+            o.hc_v2 = flag("B70_NEMOCHONK_HC_V2", o.hc_v2);
             if (const std::string v = text("B70_NEMOCHONK_MTP_SHADOW_HEAD"); !v.empty())
                 o.shadow_head = static_cast<nemochonk::q8fast::Shadow>(number("B70_NEMOCHONK_MTP_SHADOW_HEAD", v, 0, 2, "0, 1 or 2"));
             if (const std::string v = text("B70_NEMOCHONK_STAGE_MB"); !v.empty())
@@ -1619,18 +1629,25 @@ private:
     bool is_planar(const DevWeight& w) const { return q8_planar.contains(w.ptr); }
     // B70_NEMOCHONK_Q8_FUSE as it is in effect, for the banner and for every launch: only while the weights are in planar order.
     bool q8_fused() const { return opt.q8_fuse && !q8_planar.empty(); }
+    // The levers of Wave-NC7 as they are in effect, for the banner and for every launch. Q8_V2 covers all planar launches, fused or not,
+    // so it asks for planar weights and not for Q8_FUSE.
+    bool q8_v2_active() const { return opt.q8_v2 && !q8_planar.empty(); }
+    bool gdp_v2_active() const { return opt.gdp_fuse && opt.gdp_v2; }
+    bool hc_v2_active() const { return opt.hc_fuse && opt.hc_v2; }
     // The bits of launch_gemm() in VerifyScope, whatever the mode. Row m of y starts at m * pitch.
     void gemm_planar(const DevWeight& w, const float* x, float* y, int M, int pitch) {
-        nemochonk::q8fast::launch_planar_gemm(dev->q, w.ptr, x, y, w.N, w.K, M, pitch, verify_chunk_cap(8, 8), kEmit);
+        nemochonk::q8fast::launch_planar_gemm(dev->q, w.ptr, x, y, w.N, w.K, M, pitch, verify_chunk_cap(8, 8), kEmit,
+                                              q8_v2_active());
     }
     static constexpr auto kEmit = [](const sycl::event& e) { prof_emit(e); };
     void read(const float* w, const float* norm, float* out, int M) {
         ScopedProfSink sink(prof, "hc");
-        prof_emit(nemochonk::launch_hc_read_norm(dev->q, d_streams, w, norm, out, M, nemochonk::kEmbd, nemochonk::kRmsEps));
+        prof_emit(nemochonk::launch_hc_read_norm(dev->q, d_streams, w, norm, out, M, nemochonk::kEmbd, nemochonk::kRmsEps,
+                                                 hc_v2_active()));
     }
     void write(const HyperConn& h, const float* u, int M) {
         ScopedProfSink sink(prof, "hc");
-        prof_emit(nemochonk::launch_hc_write(dev->q, d_streams, h.mix, h.write, u, M, nemochonk::kEmbd));
+        prof_emit(nemochonk::launch_hc_write(dev->q, d_streams, h.mix, h.write, u, M, nemochonk::kEmbd, hc_v2_active()));
     }
 
     // Tokens d_tokens[0, M) at cur_pos through the 40 blocks, into d_streams. snap: keep the recurrent state after each of
@@ -1644,14 +1661,30 @@ private:
             ScopedProfSink sink(prof, "hc");
             prof_emit(nemochonk::launch_hc_init(dev->q, d_cur, d_streams, M, nemochonk::kEmbd));
         }
-        for (const Layer& L : layers) run_block(L, M, snap);
+        const HyperConn* pending_write = nullptr;
+        for (const Layer& L : layers) pending_write = run_block(L, pending_write, M, snap);
+        if (pending_write) write(*pending_write, d_out, M);
     }
 
-    void run_block(const Layer& L, int M, bool snap) {
-        if (opt.hc_fuse && L.moe) {
+    const HyperConn* run_block(const Layer& L, const HyperConn* pending_write, int M, bool snap) {
+        const bool hv2 = hc_v2_active();
+        if (pending_write) {
+            ScopedProfSink sink(prof, "hc");
+            if (L.moe) {
+                prof_emit(nemochonk::launch_hc_write_read2_norm(
+                    dev->q, d_streams, pending_write->mix, pending_write->write, d_out,
+                    L.attn.read, L.attn_norm, d_cur, L.moe_read, L.pre_exp_norm, d_shortcut,
+                    M, nemochonk::kEmbd, nemochonk::kRmsEps, hv2));
+            } else {
+                prof_emit(nemochonk::launch_hc_write_read_norm(
+                    dev->q, d_streams, pending_write->mix, pending_write->write, d_out,
+                    L.attn.read, L.attn_norm, d_cur, M, nemochonk::kEmbd, nemochonk::kRmsEps, hv2));
+            }
+        } else if (opt.hc_fuse && L.moe) {
             ScopedProfSink sink(prof, "hc");
             prof_emit(nemochonk::launch_hc_read2_norm(dev->q, d_streams, L.attn.read, L.attn_norm, d_cur, L.moe_read,
-                                                      L.pre_exp_norm, d_shortcut, M, nemochonk::kEmbd, nemochonk::kRmsEps));
+                                                      L.pre_exp_norm, d_shortcut, M, nemochonk::kEmbd, nemochonk::kRmsEps,
+                                                      hv2));
         } else {
             read(L.attn.read, L.attn_norm, d_cur, M);
             if (L.moe) read(L.moe_read, L.pre_exp_norm, d_shortcut, M);   // before the mixer writes the streams
@@ -1660,13 +1693,15 @@ private:
         if (L.recurrent) gdp(L, M, snap);
         else             attention(L, M, cur_pos);
         if (!L.moe && !L.dense) {
+            if (hv2) return &L.attn;
             write(L.attn, d_out, M);
-            return;
+            return nullptr;
         }
         if (opt.hc_fuse) {
             ScopedProfSink sink(prof, "hc");
             prof_emit(nemochonk::launch_hc_write_read_norm(dev->q, d_streams, L.attn.mix, L.attn.write, d_out, L.ffn.read,
-                                                           L.ffn_norm, d_cur, M, nemochonk::kEmbd, nemochonk::kRmsEps));
+                                                           L.ffn_norm, d_cur, M, nemochonk::kEmbd, nemochonk::kRmsEps,
+                                                           hv2));
         } else {
             write(L.attn, d_out, M);
             read(L.ffn.read, L.ffn_norm, d_cur, M);
@@ -1677,12 +1712,15 @@ private:
             ScopedProfSink sink(prof, "dense_q8_gemm");
             dense_ffn(L, d_cur, d_out, M);
         }
+        if (hv2) return &L.ffn;
         write(L.ffn, d_out, M);
+        return nullptr;
     }
 
     void dense_ffn(const Layer& L, const float* x, float* y, int M) {
         if (q8_fused() && is_planar(L.up)) {
-            nemochonk::q8fast::launch_planar_gemm<true>(dev->q, L.up.ptr, x, d_ff, L.up.N, L.up.K, M, 0, verify_chunk_cap(8, 8), kEmit);
+            nemochonk::q8fast::launch_planar_gemm<true>(dev->q, L.up.ptr, x, d_ff, L.up.N, L.up.K, M, 0, verify_chunk_cap(8, 8), kEmit,
+                                                        q8_v2_active());
         } else {
             gemm(L.up, x, d_ff, M);
             prof_emit(nemochonk::launch_relu2(dev->q, d_ff, size_t(M) * size_t(L.up.N)));
@@ -1712,7 +1750,7 @@ private:
         const bool fuse_inputs = q8_fused() && is_planar(L.q) && is_planar(L.k) && is_planar(L.v) && is_planar(L.gate);
         if (fuse_inputs) {
             q8fast::launch_planar_qkvg(q, {L.q.ptr, L.q.N}, {L.k.ptr, L.k.N}, {L.v.ptr, L.v.N}, {L.gate.ptr, L.gate.N}, d_cur, d_raw,
-                                       kGdpChannels, d_gate, kEmbd, M, cap, kEmit);
+                                       kGdpChannels, d_gate, kEmbd, M, cap, kEmit, q8_v2_active());
         } else {
             project_into(L.q, 0, M);
             project_into(L.k, kGdpQ, M);
@@ -1732,7 +1770,7 @@ private:
             if (opt.gdp_fuse) {
                 prof_emit(launch_gdp_conv_state_l2(q, d_raw, L.conv_state, L.conv, d_mixed, M, snap_conv, conv_elems));
                 prof_emit(launch_gdp_rec_gate_norm(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_gate, L.ssm_norm, d_inner, M,
-                                                   snap_state, state_elems));
+                                                   snap_state, state_elems, gdp_v2_active()));
             } else {
                 prof_emit(launch_gdp_conv(q, d_raw, L.conv_state, L.conv, d_mixed, M));
                 prof_emit(launch_gdp_conv_state(q, d_raw, L.conv_state, M, snap_conv, conv_elems));
@@ -1921,7 +1959,7 @@ private:
     void mtp_capture(int n) {
         float* rows = mtp->h + nemochonk::kEmbd;
         prof_emit(nemochonk::launch_hc_read_norm(dev->q, d_streams, hc_head_read, opt.mtp_hnorm_post ? output_norm : mtp->hnorm,
-                                                 rows, n, nemochonk::kEmbd, nemochonk::kRmsEps));
+                                                 rows, n, nemochonk::kEmbd, nemochonk::kRmsEps, hc_v2_active()));
         if (opt.mtp_hnorm_post) norm(rows, mtp->hnorm, rows, n);
     }
     // Target row n - 1 is the last one kept: its hidden state waits in row 0 for the next token.

@@ -1,5 +1,5 @@
-// GPU tests and benchmarks of nemochonk_q8_fast.hpp (Wave-NC5 / NC6 Track A). Of nemochonk_ops.hpp only the host definitions are used
-// (clamped_relu2), so the ahead-of-time build has the 38 kernels of that header and here the weight generator, the file-layout reference
+// GPU tests and benchmarks of nemochonk_q8_fast.hpp (Wave-NC5 / NC6 / NC7 Track A). Of nemochonk_ops.hpp only the host definitions are used
+// (clamped_relu2), so the ahead-of-time build has the 46 kernels of that header and here the weight generator, the file-layout reference
 // for M = 1 and 4 with R = 1 and 2, and the reference of the small matrices.
 //
 // The reference is the Q8_0 loop of GemvMRKernel (xe2_gemv.hpp), copied, with the R launch_gemm() gives it, so the speedups are over the
@@ -116,10 +116,11 @@ struct FillKernel : qf::KernelProps {
     uint8_t* W;
     int K;
     bool odd, head;
-    FillKernel(uint8_t* w, int k, bool o, bool h) : W(w), K(k), odd(o), head(h) {}
+    int first;   // the function's row in row 0
+    FillKernel(uint8_t* w, int k, bool o, bool h, int f) : W(w), K(k), odd(o), head(h), first(f) {}
     void operator()(sycl::nd_item<2> it) const {   // a block of 32 K per work-item
         const size_t r = it.get_global_id(0), b = it.get_global_id(1);
-        const int row = head ? head_row(int(r)) : int(r);
+        const int row = first + (head ? head_row(int(r)) : int(r));
         uint8_t* out = W + (r * size_t(K / 32) + b) * qf::kBlockBytes;
         qf::store_u16(out, weight_scale(row, int(b), odd));
         for (int i = 0; i < 16; ++i) {
@@ -128,8 +129,8 @@ struct FillKernel : qf::KernelProps {
         }
     }
 };
-void fill_weights(sycl::queue& q, uint8_t* W, int N, int K, bool odd, bool head) {
-    q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(K / 32)}, {1, 4}), FillKernel(W, K, odd, head)).wait_and_throw();
+void fill_weights(sycl::queue& q, uint8_t* W, int N, int K, bool odd, bool head, int first = 0) {
+    q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(K / 32)}, {1, 4}), FillKernel(W, K, odd, head, first)).wait_and_throw();
 }
 std::vector<float> host_row(int row, int K) {   // of the head
     std::vector<float> w(static_cast<size_t>(K));
@@ -215,7 +216,8 @@ std::vector<float> reference_rows(Card& c, const uint8_t* W, const float* X, int
 
 // ---- (a) Parity ----------------------------------------------------------------------------------------------------
 
-const char* const kInputs[] = {"normal", "subnormal", "cancelling", "signed zero"};
+const char* const kInputs[] = {"normal", "subnormal", "cancelling", "signed zero", "extreme"};
+constexpr int kInputKinds = 5;
 std::vector<float> make_x(int kind, size_t n) {
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> x(n);
@@ -227,8 +229,13 @@ std::vector<float> make_x(int kind, size_t n) {
             x[i] = sycl::bit_cast<float>(uint32_t((h & 0x80000000u) | ((h >> 8) % 3 == 0 ? (h % 16) << 23 : 0u) | (rng() & 0x7FFFFFu)));
         } else if (kind == 2) {   // large terms that cancel, over small ones
             x[i] = i % 2 ? -x[i - 1] * (h % 5 == 0 ? 1.0000001f : 1.0f) : (h % 3 == 0 ? 1e-3f : 1e18f) * normal(rng);
-        } else {
+        } else if (kind == 3) {
             x[i] = h % 64 == 0 ? -1e-42f : h % 2 ? -0.0f : 0.0f;
+        } else {   // from the smallest subnormal to where 128 x + 128 x is still finite
+            const float sign = h & 1u ? -1.0f : 1.0f;
+            const uint32_t pick = (h >> 1) % 6;
+            x[i] = sign * (pick == 0 ? 1.3e36f : pick == 1 ? std::numeric_limits<float>::denorm_min() : pick == 2 ? std::numeric_limits<float>::min()
+                           : pick == 3 ? 0.0f : pick == 4 ? 1.0f : 1e-30f);
         }
     }
     return x;
@@ -249,36 +256,58 @@ void test_parity(sycl::queue& q) {
         q.memset(back, 0xA5, bytes);
         qf::launch_planar_unpack(q, planar, back, s.N, s.K);
         require(c.get(back, bytes) == c.get(raw, bytes), "repack and unpack give the file layout back" + shape);
-        for (int kind = 0; kind < 4; ++kind) {
+        for (int kind = 0; kind < kInputKinds; ++kind) {
             constexpr int kRows = 15;
-            const float* x = c.put(make_x(kind, size_t(kRows) * s.K));
+            const auto host_x = make_x(kind, size_t(kRows) * s.K);
+            const float* x = c.put(host_x);
             const auto want = reference_rows(c, raw, x, s.N, s.K, kRows);
             float* y = c.room<float>(want.size());
-            for (const int M : {1, 2, 3, 4, 5, 6, 7, 8, kRows}) {
-                q.memset(y, 0x7F, want.size() * sizeof(float));
-                qf::launch_planar_gemm(q, planar, x, y, s.N, s.K, M);
-                expect_bits(c.get(y, size_t(M) * s.N), {want.begin(), want.begin() + ptrdiff_t(M) * s.N},
-                            std::string("planar ") + kInputs[kind] + shape + " M=" + std::to_string(M));
+            for (const bool v2 : {false, true})
+                for (const int M : {1, 2, 3, 4, 5, 6, 7, 8, kRows}) {
+                    q.memset(y, 0x7F, want.size() * sizeof(float));
+                    qf::launch_planar_gemm(q, planar, x, y, s.N, s.K, M, 0, 8, qf::NoEmit{}, v2);
+                    expect_bits(c.get(y, size_t(M) * s.N), {want.begin(), want.begin() + ptrdiff_t(M) * s.N},
+                                std::string(v2 ? "planar v2 " : "planar ") + kInputs[kind] + shape + " M=" + std::to_string(M));
+                }
+            if (kind == 0) {   // 4 bytes off an 8-byte border, where the block reads of v2 may not go
+                auto shifted = host_x;
+                shifted.insert(shifted.begin(), 0.0f);
+                const float* off = c.put(shifted) + 1;
+                uint8_t *w4 = c.room<uint8_t>(bytes + 8) + 4, *w1 = c.room<uint8_t>(bytes + 8) + 1;
+                q.memcpy(w4, planar, bytes);
+                q.memcpy(w1, planar, bytes);
+                require(qf::planar_v2_input_ok(x, planar) && !qf::planar_v2_input_ok(off, planar) && !qf::planar_v2_input_ok(x, w4) &&
+                            !qf::planar_v2_input_ok(x, w1), "which X and W V1 and v2 read");
+                struct Case { const char* name; const uint8_t* w; const float* x; };
+                for (const Case& k : {Case{"X", planar, off}, Case{"W by 4", w4, x}, Case{"W by 1", w1, x}, Case{"X and W", w1, off}})
+                    for (const bool v2 : {false, true}) {
+                        const std::string what = std::string(v2 ? "planar v2, " : "planar, ") + k.name + " off its border" + shape;
+                        int launches = 0;
+                        q.memset(y, 0x7F, want.size() * sizeof(float));
+                        qf::launch_planar_gemm(q, k.w, k.x, y, s.N, s.K, 4, 0, 8, [&](const sycl::event&) { ++launches; }, v2);
+                        expect_bits(c.get(y, size_t(4) * s.N), {want.begin(), want.begin() + ptrdiff_t(4) * s.N}, what);
+                        require(launches == 4, what + ": a launch per row of X");
+                    }
             }
             // Any width of a pass gives the same bits, and the launches are no wider than the cap.
-            for (const int cap : {1, 4, 7, 8}) {
+            for (const bool v2 : {false, true}) for (const int cap : {1, 4, 7, 8}) {
                 int launches = 0, m = 0, passes = 0;
                 for (int left = kRows; left > 0; left -= m, ++passes) {
                     m = qf::planar_chunk(left, cap);
                     require(m >= 1 && m <= std::min(cap, left), "planar_chunk of " + std::to_string(left) + " with cap " + std::to_string(cap));
                 }
                 q.memset(y, 0x7F, want.size() * sizeof(float));
-                qf::launch_planar_gemm(q, planar, x, y, s.N, s.K, kRows, 0, cap, [&](const sycl::event&) { ++launches; });
-                expect_bits(c.get(y, want.size()), want, std::string("planar ") + kInputs[kind] + shape + " cap=" + std::to_string(cap));
+                qf::launch_planar_gemm(q, planar, x, y, s.N, s.K, kRows, 0, cap, [&](const sycl::event&) { ++launches; }, v2);
+                expect_bits(c.get(y, want.size()), want, std::string(v2 ? "planar v2 " : "planar ") + kInputs[kind] + shape + " cap=" + std::to_string(cap));
                 require(launches == passes, "launches with cap " + std::to_string(cap));
             }
             auto squared = want;
             for (float& v : squared) v = b70::nemochonk::clamped_relu2(v);
-            for (const int M : {1, 2, 3, 4, 5, 6, 8}) {
+            for (const bool v2 : {false, true}) for (const int M : {1, 2, 3, 4, 5, 6, 8}) {
                 q.memset(y, 0x7F, want.size() * sizeof(float));
-                qf::launch_planar_gemm<true>(q, planar, x, y, s.N, s.K, M);
+                qf::launch_planar_gemm<true>(q, planar, x, y, s.N, s.K, M, 0, 8, qf::NoEmit{}, v2);
                 expect_bits(c.get(y, size_t(M) * s.N), {squared.begin(), squared.begin() + ptrdiff_t(M) * s.N},
-                            std::string("relu2 ") + kInputs[kind] + shape + " M=" + std::to_string(M));
+                            std::string(v2 ? "relu2 v2 " : "relu2 ") + kInputs[kind] + shape + " M=" + std::to_string(M));
             }
         }
     }
@@ -298,10 +327,13 @@ void test_pitch(sycl::queue& q) {
             const auto part = reference_rows(c, raw, x, p.N, K, M);
             std::vector<float> want(size_t(M) * kPitch);
             for (size_t i = 0; i < want.size(); ++i) want[i] = -1e30f - float(i);
-            float* y = c.put(want);
+            const auto blank = want;
             for (int m = 0; m < M; ++m) std::copy_n(part.begin() + ptrdiff_t(m) * p.N, p.N, want.begin() + ptrdiff_t(m) * kPitch + p.col);
-            qf::launch_planar_gemm(q, planar, x, y + p.col, p.N, K, M, kPitch);
-            expect_bits(c.get(y, want.size()), want, "pitch N=" + std::to_string(p.N) + " M=" + std::to_string(M));
+            for (const bool v2 : {false, true}) {
+                float* y = c.put(blank);
+                qf::launch_planar_gemm(q, planar, x, y + p.col, p.N, K, M, kPitch, 8, qf::NoEmit{}, v2);
+                expect_bits(c.get(y, want.size()), want, "pitch N=" + std::to_string(p.N) + " M=" + std::to_string(M) + (v2 ? " v2" : ""));
+            }
         }
     }
 }
@@ -389,7 +421,8 @@ void test_kpar_pair(sycl::queue& q) {
 }
 
 // q, k, v and gate of a GDP block: the bits of the reference, in the places of four launches.
-constexpr int kQkvN[] = {3072, 9216, 4608, 1536}, kQkvPitch = 16896, kQkvK = 3072;
+// Each matrix takes its rows from another part of weight_code(), so one read in the place of another cannot give the right bits.
+constexpr int kQkvN[] = {3072, 9216, 4608, 1536}, kQkvPitch = 16896, kQkvK = 3072, kQkvFirst[] = {0, 20000, 40000, 60000};
 struct Qkvg {
     uint8_t *raw[4], *planar[4];
     qf::PlanarPart part[4];
@@ -397,7 +430,7 @@ struct Qkvg {
         for (int i = 0; i < 4; ++i) {
             raw[i] = c.room<uint8_t>(qf::q8_bytes(kQkvN[i], kQkvK));
             planar[i] = c.room<uint8_t>(qf::q8_bytes(kQkvN[i], kQkvK));
-            fill_weights(c.q, raw[i], kQkvN[i], kQkvK, odd, false);
+            fill_weights(c.q, raw[i], kQkvN[i], kQkvK, odd, false, kQkvFirst[i]);
             qf::launch_planar_repack(c.q, raw[i], planar[i], kQkvN[i], kQkvK).wait_and_throw();
             part[i] = {planar[i], kQkvN[i]};
         }
@@ -407,7 +440,16 @@ void test_qkvg(sycl::queue& q) {
     Card c(q);
     const Qkvg w(c, true);
     constexpr int kRows = 13, kGuard = 64;
-    for (int kind = 0; kind < 4; ++kind) {
+    std::vector<uint8_t> heads[4];   // all four have at least 1536 rows
+    for (int i = 0; i < 4; ++i) heads[i] = c.get(w.raw[i], qf::q8_bytes(kQkvN[3], kQkvK));
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < i; ++j) {
+            size_t equal = 0;
+            const size_t row = qf::q8_bytes(1, kQkvK);
+            for (size_t r = 0; r < size_t(kQkvN[3]); ++r) equal += std::memcmp(&heads[i][r * row], &heads[j][r * row], row) == 0;
+            require(equal == 0, "qkvg matrices " + std::to_string(j) + " and " + std::to_string(i) + " share " + std::to_string(equal) + " rows");
+        }
+    for (int kind = 0; kind < kInputKinds; ++kind) {
         const float* x = c.put(make_x(kind, size_t(kRows) * kQkvK));
         std::vector<float> want(size_t(kRows) * kQkvPitch);
         for (int i = 0, col = 0; i < 3; col += kQkvN[i++]) {
@@ -417,19 +459,143 @@ void test_qkvg(sycl::queue& q) {
         }
         const auto gate = reference_rows(c, w.raw[3], x, kQkvN[3], kQkvK, kRows);
         float *y = c.room<float>(want.size() + kGuard), *g = c.room<float>(gate.size() + kGuard);
+        for (const bool v2 : {false, true})
         for (const int cap : {1, 4, 8})
             for (const int M : {1, 2, 3, 4, 5, 6, 8, kRows}) {
                 const float sentinel = -7.5e30f;
                 q.fill(y, sentinel, want.size() + kGuard);
                 q.fill(g, sentinel, gate.size() + kGuard);
-                qf::launch_planar_qkvg(q, w.part[0], w.part[1], w.part[2], w.part[3], x, y, kQkvPitch, g, kQkvK, M, cap);
-                const std::string what = std::string("qkvg ") + kInputs[kind] + " M=" + std::to_string(M) + " cap=" + std::to_string(cap);
+                qf::launch_planar_qkvg(q, w.part[0], w.part[1], w.part[2], w.part[3], x, y, kQkvPitch, g, kQkvK, M, cap, qf::NoEmit{}, v2);
+                const std::string what = std::string(v2 ? "qkvg v2 " : "qkvg ") + kInputs[kind] + " M=" + std::to_string(M) + " cap=" + std::to_string(cap);
                 std::vector<float> want_y(want.begin(), want.begin() + ptrdiff_t(M) * kQkvPitch), want_g(gate.begin(), gate.begin() + ptrdiff_t(M) * kQkvN[3]);
                 want_y.resize(want_y.size() + kGuard, sentinel);
                 want_g.resize(want_g.size() + kGuard, sentinel);
                 expect_bits(c.get(y, want_y.size()), want_y, what);
                 expect_bits(c.get(g, want_g.size()), want_g, what + " gate");
             }
+        if (kind != 0) continue;
+        // One of X and the four matrices 4 bytes off an 8-byte border.
+        for (int odd = 0; odd < 5; ++odd) {
+            constexpr int kM = 2;
+            const float* px = x;
+            qf::PlanarPart part[4] = {w.part[0], w.part[1], w.part[2], w.part[3]};
+            if (odd == 4) {
+                float* off = c.room<float>(size_t(kM) * kQkvK + 1) + 1;
+                q.memcpy(off, x, size_t(kM) * kQkvK * sizeof(float));
+                px = off;
+            } else {
+                const size_t bytes = qf::q8_bytes(kQkvN[odd], kQkvK);
+                uint8_t* off = c.room<uint8_t>(bytes + 8) + 4;
+                q.memcpy(off, w.planar[odd], bytes);
+                part[odd].W = off;
+            }
+            for (const bool v2 : {false, true}) {
+                q.memset(y, 0x7F, want.size() * sizeof(float));
+                q.memset(g, 0x7F, gate.size() * sizeof(float));
+                qf::launch_planar_qkvg(q, part[0], part[1], part[2], part[3], px, y, kQkvPitch, g, kQkvK, kM, 8, qf::NoEmit{}, v2);
+                const std::string what = std::string(v2 ? "qkvg v2, " : "qkvg, ") + (odd == 4 ? "X" : "matrix " + std::to_string(odd)) + " off its border";
+                expect_bits(c.get(y, size_t(kM) * kQkvPitch), {want.begin(), want.begin() + ptrdiff_t(kM) * kQkvPitch}, what);
+                expect_bits(c.get(g, size_t(kM) * kQkvN[3]), {gate.begin(), gate.begin() + ptrdiff_t(kM) * kQkvN[3]}, what + " gate");
+            }
+        }
+    }
+}
+
+// X, W, Y and G that share bytes are refused before anything is launched; side by side they are fine. All calls are in one arena, so a
+// guard that is missing shows as a failed check and not as a fault of the card.
+void test_overlap(sycl::queue& q) {
+    Card c(q);
+    constexpr int K = 128, M = 2, kX = M * K, kAt = 1024;
+    float* a = c.room<float>(4096);
+    q.memset(a, 0, 4096 * sizeof(float)).wait_and_throw();
+    const auto weights = [](float* p) { return reinterpret_cast<uint8_t*>(p); };
+    const auto refused = [&](const std::string& what, auto&& go) {
+        for (const bool v2 : {false, true}) {
+            bool caught = false;
+            int launches = 0;
+            try {
+                go([&](const sycl::event&) { ++launches; }, v2);
+            } catch (const std::invalid_argument& e) { caught = std::strstr(e.what(), "overlap") != nullptr; }
+            q.wait_and_throw();
+            require(caught && launches == 0, what + (v2 ? " v2" : "") + " is refused");
+        }
+    };
+    const auto host_x = make_x(0, size_t(kX));
+    const float* x = c.put(host_x);
+    {   // Y: two rows of 16 floats, 64 apart, so floats kAt .. kAt + 79
+        constexpr int N = 16, kLd = 64, kSpan = kLd + N, kW = N * (K / 32) * 34 / 4;
+        uint8_t *raw = c.room<uint8_t>(qf::q8_bytes(N, K)), *planar = c.room<uint8_t>(qf::q8_bytes(N, K));
+        fill_weights(q, raw, N, K, true, false);
+        qf::launch_planar_repack(q, raw, planar, N, K).wait_and_throw();
+        float* y = a + kAt;
+        const auto gemm = [&](const uint8_t* w, const float* from, float* to, const auto& emit, bool v2) {
+            qf::launch_planar_gemm(q, w, from, to, N, K, M, kLd, 8, emit, v2);
+        };
+        refused("gemm with X == Y", [&](const auto& emit, bool v2) { gemm(planar, y, y, emit, v2); });
+        refused("gemm with X on the second row of Y", [&](const auto& emit, bool v2) { gemm(planar, y + kLd, y, emit, v2); });
+        refused("gemm with X on the last float of Y", [&](const auto& emit, bool v2) { gemm(planar, y + kSpan - 1, y, emit, v2); });
+        refused("gemm with the last float of X on Y", [&](const auto& emit, bool v2) { gemm(planar, y - kX + 1, y, emit, v2); });
+        refused("gemm with W == Y", [&](const auto& emit, bool v2) { gemm(weights(y), x, y, emit, v2); });
+        refused("gemm with W on the last byte of Y", [&](const auto& emit, bool v2) { gemm(weights(y + kSpan) - 1, x, y, emit, v2); });
+        refused("gemm with the last byte of W on Y", [&](const auto& emit, bool v2) { gemm(weights(y - kW) + 1, x, y, emit, v2); });
+        const auto want = reference_rows(c, raw, x, N, K, M);
+        for (const int at : {kAt - kX, kAt + kSpan})   // X ends where Y begins, X begins where Y ends
+            for (const bool v2 : {false, true}) {
+                q.memcpy(a + at, x, size_t(kX) * sizeof(float));
+                gemm(planar, a + at, y, qf::NoEmit{}, v2);
+                auto got = c.get(y, size_t(kSpan));
+                got.erase(got.begin() + N, got.begin() + kLd);
+                expect_bits(got, want, std::string("gemm with X next to Y") + (v2 ? " v2" : ""));
+            }
+    }
+    {   // Y: two rows of 3 x 8 floats, 32 apart. G: two rows of 8.
+        constexpr int N = 8, kLd = 32, kSpanY = kLd + 3 * N, kSpanG = M * N, kW = N * (K / 32) * 34 / 4;
+        uint8_t *raw[4], *planar[4];
+        for (int i = 0; i < 4; ++i) {
+            raw[i] = c.room<uint8_t>(qf::q8_bytes(N, K));
+            planar[i] = c.room<uint8_t>(qf::q8_bytes(N, K));
+            fill_weights(q, raw[i], N, K, true, false, kQkvFirst[i]);
+            qf::launch_planar_repack(q, raw[i], planar[i], N, K).wait_and_throw();
+        }
+        const auto qkvg = [&](int odd, const uint8_t* w, const float* from, float* y, float* g, const auto& emit, bool v2) {   // w for matrix odd
+            const auto part = [&](int i) { return qf::PlanarPart{i == odd ? w : planar[i], N}; };
+            qf::launch_planar_qkvg(q, part(0), part(1), part(2), part(3), from, y, kLd, g, K, M, 8, emit, v2);
+        };
+        float *y = a + kAt, *g = a + 2 * kAt;
+        struct Outputs { const char* name; float* g; };
+        for (const Outputs& o : {Outputs{"Y == G", y}, Outputs{"G on the second row of Y", y + kLd}, Outputs{"G on the last float of Y", y + kSpanY - 1},
+                                 Outputs{"the last float of G on Y", y - kSpanG + 1}})
+            refused(std::string("qkvg with ") + o.name, [&](const auto& emit, bool v2) { qkvg(-1, nullptr, x, y, o.g, emit, v2); });
+        struct Input { const char* name; float* x; };
+        for (const Input& i : {Input{"X == Y", y}, Input{"X on the second row of Y", y + kLd}, Input{"the last float of X on Y", y - kX + 1},
+                               Input{"X == G", g}, Input{"X on the last float of G", g + kSpanG - 1}, Input{"the last float of X on G", g - kX + 1}})
+            refused(std::string("qkvg with ") + i.name, [&](const auto& emit, bool v2) { qkvg(-1, nullptr, i.x, y, g, emit, v2); });
+        for (int i = 0; i < 4; ++i) {
+            const std::string name = "qkvg with matrix " + std::to_string(i);
+            for (float* out : {y, g}) {
+                const std::string on = out == y ? " Y" : " G";
+                const int span = out == y ? kSpanY : kSpanG;
+                refused(name + " ==" + on, [&](const auto& emit, bool v2) { qkvg(i, weights(out), x, y, g, emit, v2); });
+                refused(name + " on the last byte of" + on, [&](const auto& emit, bool v2) { qkvg(i, weights(out + span) - 1, x, y, g, emit, v2); });
+                refused(name + ", its last byte on" + on,
+                        [&](const auto& emit, bool v2) { qkvg(i, weights(out - kW) + 1, x, y, g, emit, v2); });
+            }
+        }
+        std::vector<float> want[4];
+        for (int i = 0; i < 4; ++i) want[i] = reference_rows(c, raw[i], x, N, K, M);
+        for (const bool v2 : {false, true}) {   // X, Y and G one behind the other
+            float *near_y = a + kX, *near_g = near_y + kSpanY;
+            q.memcpy(a, x, size_t(kX) * sizeof(float));
+            qkvg(-1, nullptr, a, near_y, near_g, qf::NoEmit{}, v2);
+            const auto got = c.get(near_y, size_t(kSpanY));
+            const std::string what = std::string("qkvg with X, Y and G side by side") + (v2 ? " v2" : "");
+            for (int i = 0; i < 3; ++i) {
+                std::vector<float> part;
+                for (int m = 0; m < M; ++m) part.insert(part.end(), got.begin() + m * kLd + i * N, got.begin() + m * kLd + (i + 1) * N);
+                expect_bits(part, want[i], what + " part " + std::to_string(i));
+            }
+            expect_bits(c.get(near_g, size_t(kSpanG)), want[3], what + " gate");
+        }
     }
 }
 
@@ -440,20 +606,21 @@ void test_arguments(sycl::queue& q) {
     require(!qf::shadow_shape_ok(qf::Shadow::off, 262144, 3072) && !qf::shadow_shape_ok(qf::Shadow::q1, 262143, 3072) &&
                 !qf::shadow_shape_ok(qf::Shadow::q1, 1008, 3072) && !qf::shadow_shape_ok(qf::Shadow::q2, 262144, 3200), "shadow shapes");
     Card c(q);
-    uint8_t* w = c.room<uint8_t>(4096);
+    uint8_t* w = c.room<uint8_t>(qf::q8_bytes(1024, 128));
     float* f = c.room<float>(64);
+    float *x = c.room<float>(128), *y = c.room<float>(1024), *g = c.room<float>(64);   // apart, so that no call below fails for an overlap
     uint32_t* kept = c.room<uint32_t>(qf::kMaxKeep);
     int32_t* token = c.room<int32_t>(1);
-    const auto throws = [&](const char* what, auto&& f_) {
+    const auto throws = [&](const char* what, auto&& f_, const char* says = "") {
         bool caught = false;
-        try { f_(); } catch (const std::invalid_argument&) { caught = true; }
+        try { f_(); } catch (const std::invalid_argument& e) { caught = std::strstr(e.what(), says) != nullptr; }
         require(caught, what);
     };
-    throws("ldY below N", [&] { qf::launch_planar_gemm(q, w, f, f, 1024, 128, 1, 1000); });
-    throws("M = 0", [&] { qf::launch_planar_gemm(q, w, f, f, 1024, 128, 0); });
-    throws("chunk cap 0", [&] { qf::launch_planar_gemm(q, w, f, f, 1024, 128, 1, 0, 0); });
+    throws("ldY below N", [&] { qf::launch_planar_gemm(q, w, x, y, 1024, 128, 1, 1000); }, "unsupported");
+    throws("M = 0", [&] { qf::launch_planar_gemm(q, w, x, y, 1024, 128, 0); }, "unsupported");
+    throws("chunk cap 0", [&] { qf::launch_planar_gemm(q, w, x, y, 1024, 128, 1, 0, 0); }, "unsupported");
     throws("unpack in one buffer", [&] { qf::launch_planar_unpack(q, w, w, 8, 128); });
-    throws("qkvg pitch below q + k + v", [&] { qf::launch_planar_qkvg(q, {w, 8}, {w, 8}, {w, 8}, {w, 8}, f, f, 23, f, 128, 1); });
+    throws("qkvg pitch below q + k + v", [&] { qf::launch_planar_qkvg(q, {w, 8}, {w, 8}, {w, 8}, {w, 8}, x, y, 23, g, 128, 1); }, "unsupported");
     throws("a pair of more than 128 rows", [&] { qf::launch_q8_kpar_pair(q, w, 129, w, 8, f, f, f, 3072, 1); });
     throws("repack in one buffer", [&] { qf::launch_planar_repack(q, w, w, 8, 128); });
     // Two ranges that share bytes, dst on either side of src. Side by side is allowed.
@@ -472,12 +639,12 @@ void test_arguments(sycl::queue& q) {
     // One null pointer at a time, in calls that are valid otherwise.
     for (int i = 0; i < 3; ++i)
         throws(("planar gemm, null argument " + std::to_string(i)).c_str(),
-               [&] { qf::launch_planar_gemm(q, i == 0 ? nullptr : w, i == 1 ? nullptr : f, i == 2 ? nullptr : f, 1024, 128, 1); });
+               [&] { qf::launch_planar_gemm(q, i == 0 ? nullptr : w, i == 1 ? nullptr : x, i == 2 ? nullptr : y, 1024, 128, 1); }, "null pointer");
     for (int i = 0; i < 7; ++i)
         throws(("qkvg, null argument " + std::to_string(i)).c_str(), [&] {
             const auto part = [&](int at) { return qf::PlanarPart{i == at ? nullptr : w, 8}; };
-            qf::launch_planar_qkvg(q, part(0), part(1), part(2), part(3), i == 4 ? nullptr : f, i == 5 ? nullptr : f, 24, i == 6 ? nullptr : f, 128, 1);
-        });
+            qf::launch_planar_qkvg(q, part(0), part(1), part(2), part(3), i == 4 ? nullptr : x, i == 5 ? nullptr : y, 24, i == 6 ? nullptr : g, 128, 1);
+        }, "null pointer");
     for (int i = 0; i < 5; ++i)
         throws(("kpar pair, null argument " + std::to_string(i)).c_str(), [&] {
             qf::launch_q8_kpar_pair(q, i == 0 ? nullptr : w, 24, i == 1 ? nullptr : w, 72, i == 2 ? nullptr : f, i == 3 ? nullptr : f,
@@ -485,11 +652,14 @@ void test_arguments(sycl::queue& q) {
         });
     // Everything is checked before the first launch, so these never touch the small buffers.
     const qf::ShadowHead head{qf::Shadow::q1, w, w, false, 262144, 3072};
-    auto off = head, crooked = head;
+    auto off = head, crooked = head, crooked_w = head;
     off.mode = qf::Shadow::off;
     crooked.shadow = w + 32;
+    crooked_w.planar = true;
+    crooked_w.W = w + 4;
     throws("shadow head off", [&] { qf::launch_shadow_argmax(q, off, f, f, kept, token); });
     throws("shadow codes off a 64-byte border", [&] { qf::launch_shadow_argmax(q, crooked, f, f, kept, token); });
+    throws("planar head off an 8-byte border", [&] { qf::launch_shadow_argmax(q, crooked_w, f, f, kept, token); });
     throws("shadow head without a list of bands", [&] { qf::launch_shadow_argmax(q, head, f, f, nullptr, token); });
 
     const float inf = std::numeric_limits<float>::infinity(), nan = std::numeric_limits<float>::quiet_NaN();
@@ -551,13 +721,35 @@ void test_band_argmax(sycl::queue& q) {
 
 // ---- (b) Speed from DRAM -----------------------------------------------------------------------------------------------
 
-// Moves 256 MiB through L2, so that the next kernel reads its weights from DRAM.
+// Reads 128 MiB, 4 KiB a sub-group.
+struct ReadKernel : qf::KernelProps {
+    const uint8_t* p;
+    uint32_t* out;
+    ReadKernel(const uint8_t* from, uint32_t* o) : p(from), out(o) {}
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t at = it.get_global_id(0) / qf::kSg * 4096, lane = it.get_sub_group().get_local_linear_id();
+        uint32_t sum = 0;
+        for (size_t i = 0; i < 4096; i += 128) {
+            const sycl::uint2 v = qf::load_u2(p + at + i + lane * 8);
+            sum ^= v.x() + v.y();
+        }
+        if (sum == 0x12345678u) *out = sum;   // practically never, but the reads have to happen
+    }
+};
+
+// Puts other data into L2, so that the next kernel reads its weights from DRAM. () only reads, as the launches between two passes over the
+// same weights mostly do. dirty() is the copy used up to Wave-NC6: it leaves L2 full of lines to write back, and the kernel measured next
+// pays for that, about 40 us whatever its size.
 struct Flush {
     sycl::queue& q;
     uint8_t* p;
+    uint32_t* out;
     static constexpr size_t kHalf = size_t(128) << 20;
-    Flush(Card& c, const uint8_t* entropy) : q(c.q), p(c.room<uint8_t>(2 * kHalf)) { q.memcpy(p, entropy, 2 * kHalf).wait_and_throw(); }
-    void operator()() { q.memcpy(p, p + kHalf, kHalf).wait_and_throw(); }
+    Flush(Card& c, const uint8_t* entropy) : q(c.q), p(c.room<uint8_t>(2 * kHalf)), out(c.room<uint32_t>(1)) {
+        q.memcpy(p, entropy, 2 * kHalf).wait_and_throw();
+    }
+    void operator()() { q.parallel_for(sycl::nd_range<1>(kHalf / 4096 * qf::kSg, 8 * qf::kSg), ReadKernel(p, out)).wait_and_throw(); }
+    void dirty() { q.memcpy(p, p + kHalf, kHalf).wait_and_throw(); }
 };
 
 void bench_gemv(Card& c, Flush& flush, const uint8_t* raw, const uint8_t* planar, int N, int K) {
@@ -583,6 +775,47 @@ void bench_gemv(Card& c, Flush& flush, const uint8_t* raw, const uint8_t* planar
         std::printf("  N=%-6d K=%-5d M=%d  file layout %8.4f ms %6.1f GB/s   planar %8.4f ms %6.1f GB/s   %.3fx\n", N, K, M, a, gb / a * 1e3, b,
                     gb / b * 1e3, a / b);
     }
+}
+
+// v2 against V1 on the shapes of the model, cold weights, in the order A B B A. The last pair of columns: behind the old, dirty flush.
+void bench_v2(sycl::queue& q, const uint8_t* entropy) {
+    Card c(q);
+    Flush flush(c, entropy);
+    const float* x = c.put(make_x(0, size_t(8) * 18432));
+    float *y = c.room<float>(size_t(8) * 18432), *g = c.room<float>(size_t(8) * kQkvN[3]);
+    const auto compare = [&](const std::string& name, double gb, auto&& go) {   // go(v2, emit): one launch
+        double ms[2][2];
+        for (const int dirty : {0, 1}) {
+            std::vector<double> t[2];
+            for (int rep = 0; rep < 12; ++rep)
+                for (const int which : {0, 1, 1, 0}) {
+                    dirty ? flush.dirty() : flush();
+                    sycl::event e;
+                    go(which == 1, [&](const sycl::event& launched) { e = launched; });
+                    q.wait_and_throw();
+                    if (rep >= 2) t[which].push_back(event_ms(e));
+                }
+            for (const int which : {0, 1}) ms[dirty][which] = median(t[which]);
+        }
+        std::printf("  %-22s V1 %7.1f us %5.1f GB/s   v2 %7.1f us %5.1f GB/s   %.3fx   | dirty L2: %5.1f -> %5.1f GB/s %.3fx\n", name.c_str(),
+                    ms[0][0] * 1e3, gb / ms[0][0] * 1e3, ms[0][1] * 1e3, gb / ms[0][1] * 1e3, ms[0][0] / ms[0][1], gb / ms[1][0] * 1e3,
+                    gb / ms[1][1] * 1e3, ms[1][0] / ms[1][1]);
+    };
+    std::printf("Planar Q8_0, V1 against v2 from DRAM, ABBA, median of 20\n");
+    for (const auto& [N, K] : {std::pair{12288, 3072}, std::pair{3072, 12288}, std::pair{16896, 3072}, std::pair{18432, 3072}, std::pair{3072, 18432},
+                               std::pair{12288, 768}, std::pair{768, 3072}}) {
+        uint8_t *raw = c.room<uint8_t>(qf::q8_bytes(N, K)), *planar = c.room<uint8_t>(qf::q8_bytes(N, K));
+        fill_weights(q, raw, N, K, false, false);
+        qf::launch_planar_repack(q, raw, planar, N, K).wait_and_throw();
+        for (const int M : {1, 2, 3, 4, 5, 6, 8})
+            compare("N=" + std::to_string(N) + " K=" + std::to_string(K) + " M=" + std::to_string(M), double(qf::q8_bytes(N, K)) * 1e-9,
+                    [&](bool v2, const auto& emit) { qf::launch_planar_gemm(q, planar, x, y, N, K, M, 0, 8, emit, v2); });
+    }
+    const Qkvg w(c, false);
+    for (const int M : {1, 2, 3, 4, 5, 6, 8})
+        compare("q k v gate M=" + std::to_string(M), double(qf::q8_bytes(kQkvPitch + kQkvN[3], kQkvK)) * 1e-9, [&](bool v2, const auto& emit) {
+            qf::launch_planar_qkvg(q, w.part[0], w.part[1], w.part[2], w.part[3], x, y, kQkvPitch, g, kQkvK, M, 8, emit, v2);
+        });
 }
 
 // Fused against separate launches, both with cold weights, in the order A B B A. Kernel time and submit-to-finish.
@@ -917,6 +1150,7 @@ void test_shadow(sycl::queue& q, bool bench) {
         bench_gemv(c, flush, r, p, N, K);
     }
     bench_fused(q, raw);
+    bench_v2(q, raw);
 }
 }  // namespace
 
@@ -933,6 +1167,7 @@ int main(int argc, char** argv) {
         sycl::queue q(sycl::gpu_selector_v, {sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
         std::printf("%s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
         test_arguments(q);
+        test_overlap(q);
         test_parity(q);
         test_pitch(q);
         test_qkvg(q);
