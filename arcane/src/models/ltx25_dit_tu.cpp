@@ -58,17 +58,23 @@ public:
     void unload() override {
         if (!loaded_) return;
         const std::shared_ptr<AsyncErrorLatch> latch = loaded_->async_latch;
+        const bool poisoned = loaded_->model && loaded_->model->drain_failed();
         const uint64_t fail_before = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
         loaded_.reset();
         bytes_.clear();
         const uint64_t fail_after = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
         latch->throw_if_failed("dit unload");
-        if (fail_after != fail_before)
+        if (poisoned || fail_after != fail_before)
             throw std::runtime_error("LTX 2.5 transformer backend: drain or device free failed during unload");
     }
 
     // Measured: how far the load lowered each card's free memory. Wrong if something else used the card meanwhile.
     std::vector<uint64_t> device_bytes() const override { return bytes_; }
+
+    Ltx25E2eL0GemmStats l0_gemm_stats() const override {
+        if (!loaded_) return {};
+        return {loaded_->model->l0_gemm_cards(), loaded_->model->l0_gemm_launches()};
+    }
 
 private:
     struct Loaded {
@@ -98,6 +104,7 @@ std::unique_ptr<Ltx25DitBackend> make_ltx25_dit_backend(const std::string& path,
     options.split = split;
     options.hop = Ltx25Hop::HostStaged;                 // the only one that works across separate contexts
     options.vram_reserve_bytes = vram_reserve_bytes;
+    options.use_l0_256grf_gemm = limits.use_l0_256grf_gemm;
     return std::make_unique<DitBackend>(path, devices, Ltx25ModelLimits{limits.frames, limits.v_tokens, limits.a_tokens, max_context_tokens, limits.ff_rows},
                                         options);
 }

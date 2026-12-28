@@ -69,6 +69,7 @@ done
 wait
 for obj in "${OBJS[@]}"; do
   rc=$(cat "$obj.rc" 2>/dev/null || echo 1)
+  [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
   [ "$rc" -eq 0 ] || { echo "ERROR: dev compile failed for $(basename "$obj") (exit $rc)" >&2; exit "$rc"; }
 done
 # B70_CFLAGS also reaches the link so e.g. -fsanitize=address links its runtime.
@@ -81,6 +82,71 @@ if [ -f "$TOK_SRC" ] && command -v "$CXX_HOST_BIN" > /dev/null 2>&1; then
     "$TOK_SRC" -o "$TOK_OUT"
 else
   rm -f "$TOK_OUT"
+fi
+# Wave-58C: optional standalone LTX 2.5 dev JIT binary (off by default; leaves the default 9-TU arcane_dev build untouched).
+B70_BUILD_LTX25="${B70_BUILD_LTX25:-0}"
+case "$B70_BUILD_LTX25" in
+  0|1) ;;
+  *) echo "build_dev: B70_BUILD_LTX25 must be 0 or 1 (got '$B70_BUILD_LTX25')" >&2; exit 2 ;;
+esac
+LTX25_MAIN_SRC="$HERE/tools/arcane_ltx25.cpp"
+LTX25_OUT="$(dirname "$OUT")/arcane_ltx25"
+if [ "$B70_BUILD_LTX25" = "0" ]; then
+  echo "==> SKIPPED arcane_ltx25 dev JIT build (B70_BUILD_LTX25=0)"
+elif [ ! -f "$LTX25_MAIN_SRC" ]; then
+  echo "==> SKIPPED arcane_ltx25 dev JIT build ($LTX25_MAIN_SRC not present)"
+else
+  LTX25_OBJ_DIR="$OBJ_DIR/ltx25"
+  LTX25_LOG_DIR="$LTX25_OBJ_DIR/logs"
+  mkdir -p "$LTX25_LOG_DIR"
+  LTX25_DEV_FLAGS=("${DEV_FLAGS[@]}" -fsycl-device-code-split=per_kernel)
+  LTX25_DEV_INCLUDES=("-I$HERE/src/models" "-I$HERE/include/kernels/video" "${INCLUDE_FLAGS[@]}")
+  LTX25_SRCS=(
+    "$HERE/src/models/ltx25_tu.cpp"
+    "$HERE/src/models/ltx25_dit_tu.cpp"
+    "$HERE/src/models/ltx25_video_vae_tu.cpp"
+    "$HERE/src/models/ltx25_upscaler_audio_tu.cpp"
+    "$LTX25_MAIN_SRC"
+  )
+  LTX25_OBJS=()
+  for src in "${LTX25_SRCS[@]}"; do
+    [ -f "$src" ] || { echo "ERROR: missing LTX 2.5 source $src" >&2; exit 1; }
+    obj="$LTX25_OBJ_DIR/$(basename "${src%.cpp}").o"
+    log="$LTX25_LOG_DIR/$(basename "${src%.cpp}").log"
+    LTX25_OBJS+=("$obj")
+    while [ "$(jobs -rp | wc -l)" -ge "$COMPILE_JOBS" ]; do wait -n || true; done
+    rm -f "$obj.rc"
+    ( set +e; icpx "${LTX25_DEV_FLAGS[@]}" "${LTX25_DEV_INCLUDES[@]}" ${B70_CFLAGS:-} -c "$src" -o "$obj" > "$log" 2>&1; echo $? > "$obj.rc" ) &
+  done
+  wait
+  ltx25_fail=0
+  for obj in "${LTX25_OBJS[@]}"; do
+    log="$LTX25_LOG_DIR/$(basename "${obj%.o}").log"
+    if [ -f "$log" ]; then cat "$log"; fi
+    rc=$(cat "$obj.rc" 2>/dev/null || echo 1)
+    [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
+    if [ "$rc" -ne 0 ]; then
+      echo "ERROR: LTX 2.5 dev compile failed for $(basename "$obj") (exit $rc)" >&2
+      ltx25_fail="$rc"
+    fi
+  done
+  [ "$ltx25_fail" -eq 0 ] || exit "$ltx25_fail"
+  LTX25_TMP="$LTX25_OUT.tmp.$$"
+  trap 'rm -f "$LTX25_TMP"' EXIT
+  rm -f "$LTX25_TMP"
+  if ! icpx "${LTX25_DEV_FLAGS[@]}" ${B70_CFLAGS:-} "${LTX25_OBJS[@]}" -o "$LTX25_TMP"; then
+    rm -f "$LTX25_TMP"
+    echo "ERROR: LTX 2.5 dev link failed" >&2
+    exit 1
+  fi
+  if [ ! -s "$LTX25_TMP" ] || [ ! -x "$LTX25_TMP" ]; then
+    rm -f "$LTX25_TMP"
+    echo "ERROR: LTX 2.5 dev link produced no executable for $LTX25_OUT" >&2
+    exit 1
+  fi
+  mv -f "$LTX25_TMP" "$LTX25_OUT"
+  trap - EXIT
+  ls -lh "$LTX25_OUT"
 fi
 t1=$(date +%s)
 ls -lh "$OUT"

@@ -1502,6 +1502,83 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_arcane_ltx25(binary_arg: str | None, *, dry_run: bool = False) -> Path:
+    """Locate arcane_ltx25 next to b70_engine (or via --binary)."""
+    exe_name = "arcane_ltx25.exe" if WINDOWS else "arcane_ltx25"
+    if binary_arg:
+        found = shutil.which(binary_arg) or binary_arg
+        path = Path(found).expanduser()
+        if not dry_run and (not path.is_file() or (not WINDOWS and not os.access(path, os.X_OK))):
+            raise ValueError(f"--binary requires an executable arcane_ltx25 binary: {path}")
+        return path
+
+    candidates: list[Path] = []
+    if env_bin := os.environ.get("B70_UNIVERSAL_ENGINE_BIN"):
+        env_path = Path(env_bin).expanduser()
+        candidates.extend((env_path.resolve().parent / exe_name, env_path.absolute().parent / exe_name))
+    for env_dir in ("B70_UNIVERSAL_ENGINE_DIR", "B70_ENGINE_DIR"):
+        if val := os.environ.get(env_dir):
+            root = Path(val).expanduser()
+            candidates.extend((root / "bin" / exe_name, root / exe_name))
+    try:
+        if univ_root := find_installed_universal_engine():
+            candidates.append(univ_root / "bin" / exe_name)
+            candidates.append(universal_engine_binary(univ_root).parent / exe_name)
+    except Exception:
+        pass
+    if b70_bin := shutil.which("b70_engine"):
+        b70_path = Path(b70_bin).expanduser()
+        candidates.extend((b70_path.resolve().parent / exe_name, b70_path.absolute().parent / exe_name))
+    if path_bin := shutil.which("arcane_ltx25"):
+        candidates.append(Path(path_bin))
+
+    for cand in candidates:
+        if cand.is_file() and (WINDOWS or os.access(cand, os.X_OK)):
+            return cand.resolve()
+    if dry_run:
+        return Path(exe_name)
+    raise ValueError("arcane_ltx25 was not found next to b70_engine; pass --binary PATH")
+
+
+def cmd_video(args: argparse.Namespace) -> int:
+    for label, value in (("--model-dir", args.model_dir), ("--tokens-file", args.tokens_file), ("--out", args.out)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{label} must be a non-empty path")
+    for label, value in (("--width", args.width), ("--height", args.height), ("--frames", args.frames), ("--fps", args.fps)):
+        if value is not None and value <= 0:
+            raise ValueError(f"{label} must be a positive integer")
+    if args.seed is not None and args.seed < 0:
+        raise ValueError("--seed must be a non-negative integer")
+    devices_arg = None
+    if args.devices is not None:
+        parts = [p.strip() for p in args.devices.split(",")]
+        if not parts or any(not (p.isascii() and p.isdigit()) for p in parts):
+            raise ValueError("--devices must be a comma-separated list of ASCII non-negative integers (e.g. 0,1,2,3)")
+        devices_arg = ",".join(parts)
+
+    bin_path = _find_arcane_ltx25(args.binary, dry_run=args.dry_run)
+    cmd = [
+        str(bin_path),
+        "--model-dir", args.model_dir,
+        "--tokens-file", args.tokens_file,
+        "--out", args.out,
+        "--json", args.json or (args.out + ".json"),
+    ]
+    for flag, value in (("--devices", devices_arg), ("--width", args.width), ("--height", args.height),
+                        ("--frames", args.frames), ("--fps", args.fps), ("--seed", args.seed)):
+        if value is not None:
+            cmd.extend((flag, str(value)))
+    for flag, enabled in (("--no-256grf", args.no_256grf), ("--no-audio-overlap", args.no_audio_overlap),
+                          ("--no-mp4", args.no_mp4)):
+        if enabled:
+            cmd.append(flag)
+
+    if args.dry_run:
+        print(subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd))
+        return 0
+    return subprocess.run(cmd, shell=False).returncode
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="b70",
@@ -1659,6 +1736,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--json", action="store_true", help="Print JSON summary.")
     p_bench.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
     p_bench.set_defaults(func=cmd_bench)
+
+    p_video = sub.add_parser("video", help="Generate an LTX 2.5 audio-video clip with standalone arcane_ltx25.")
+    p_video.add_argument("--model-dir", required=True, help="Directory with the five LTX 2.5 safetensors components.")
+    p_video.add_argument("--tokens-file", required=True, help="Path to the comma-separated prompt token IDs file.")
+    p_video.add_argument("--out", required=True, help="Output prefix for the generated media files.")
+    p_video.add_argument("--devices", default=None, help="Optional comma-separated GPU indices (e.g. 0,1,2,3,4,5).")
+    p_video.add_argument("--width", type=int, default=None, help="Output width in pixels (positive multiple of 64).")
+    p_video.add_argument("--height", type=int, default=None, help="Output height in pixels (positive multiple of 64).")
+    p_video.add_argument("--frames", type=int, default=None, help="Number of output frames (8n+1).")
+    p_video.add_argument("--fps", type=int, default=None, help="Frames per second (positive integer).")
+    p_video.add_argument("--seed", type=int, default=None, help="Non-negative random seed.")
+    p_video.add_argument("--no-256grf", action="store_true", help="Disable 256 GRF kernels in arcane_ltx25.")
+    p_video.add_argument("--no-audio-overlap", action="store_true", help="Disable audio overlap in arcane_ltx25.")
+    p_video.add_argument("--no-mp4", action="store_true", help="Do not write MP4 output.")
+    p_video.add_argument("--json", default=None, metavar="PATH", help="Write JSON receipt to PATH (default <out>.json).")
+    p_video.add_argument("--dry-run", action="store_true", help="Print the arcane_ltx25 command without running it.")
+    p_video.add_argument("--binary", default=None, help="Explicit path to arcane_ltx25 binary.")
+    p_video.set_defaults(func=cmd_video)
 
     return parser
 

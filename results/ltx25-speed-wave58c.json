@@ -1,0 +1,46 @@
+{
+  "wave": "Wave-58C",
+  "date_utc": "2026-12-28",
+  "models": {
+    "opus": "W58C",
+    "kimi": "W58C",
+    "astra": "W58C",
+    "carbon": "W58C"
+  },
+  "playbook": "updated(playbook/ANTI-PATTERNS.md)",
+  "ocloc_version": "26.44.40734.8",
+  "comfyui_4x_ref_ms": 5241.5,
+  "spill_audit": {
+    "libltx25_tu.so": {"kernels": 13, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0, "sha256": "f8baa1e6ed51f31edae85bae7798f459fc039f6543022390be44bed21aa783fa"},
+    "libltx25_dit_tu.so": {"kernels": 23, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0, "sha256": "9b541f32eed958062f76d576bb7cc1253ce1db763ad9143cef810da3bd9b8588"},
+    "libltx25_video_vae_tu.so": {"kernels": 22, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0, "sha256": "ba8d0c24049ce5bc01e40386cbe139ccc5bea3eb94e812d30319025ca4155505"},
+    "libltx25_upscaler_audio_tu.so": {"kernels": 24, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0, "sha256": "6f06b7226c97c609ee6eeb39ae53896bf8b52e7009c150929c73e91bf1124156"},
+    "test_ltx25_dit_prof_gpu": {"kernels": 19, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0, "sha256": "fbab91679230231ab549045ed47c91b0f99efba3a365aec07b16fc5b96760737"}
+  },
+  "live_results": {
+    "total_new_gpu_faults": 0,
+    "l0_256grf_default": false,
+    "l0_6x_gated_vs_esimd_exact_6_of_6": true,
+    "l0_6x_vs_l0_4x_exact_6_of_6": true,
+    "def_6x_vs_def_4x_exact_6_of_6": true,
+    "mp4_bit_identical": true,
+    "diag_l0_gemm_8_shapes_plus_mixed_ordering_diffs": 0,
+    "def_6x": {"ok": true, "use_l0": false, "l0_cards": 0, "launches": 0, "stage_a_ms": 1887.04015, "stage_b_ms": 1862.50978, "video_vae_ms": 941.56288, "audio_vae_ms": 0.21, "total_generate_ms": 5150.51845, "vmhwm_mib": 370.9, "speedup_vs_comfyui_4x": 1.0177},
+    "def_4x": {"ok": true, "use_l0": false, "l0_cards": 0, "launches": 0, "stage_a_ms": 1872.31794, "stage_b_ms": 1860.50897, "video_vae_ms": 940.477239, "audio_vae_ms": 0.23, "total_generate_ms": 5130.6473, "vmhwm_mib": 385.5, "speedup_vs_comfyui_4x": 1.0216},
+    "l0_6x_gated": {"ok": true, "use_l0": true, "l0_cards": 4, "launches": 680, "stage_a_ms": 1890.01194, "stage_b_ms": 1928.6089, "video_vae_ms": 937.728079, "audio_vae_ms": 0.19, "total_generate_ms": 5206.57528, "vmhwm_mib": 439.3},
+    "l0_4x_gated": {"ok": true, "use_l0": true, "l0_cards": 4, "launches": 680, "stage_a_ms": 1896.71672, "stage_b_ms": 1892.67883, "video_vae_ms": 935.808167, "audio_vae_ms": 0.19, "total_generate_ms": 5197.0648, "vmhwm_mib": 358.6},
+    "esimd_6x_ab": {"ok": true, "use_l0": false, "l0_cards": 0, "launches": 0, "stage_a_ms": 1887.42285, "stage_b_ms": 1862.7869, "video_vae_ms": 934.864832, "audio_vae_ms": 0.19, "total_generate_ms": 5143.40944, "vmhwm_mib": 341.6}
+  },
+  "offline_gates": {
+    "test_ltx25_e2e_cpu": "243/243",
+    "test_ltx25_dit_cpu": "472/472",
+    "test_ltx25_model_cpu": "493/493",
+    "test_ltx25_video_vae_cpu": "342/342",
+    "test_ltx25_cli_http": "20/20",
+    "test_w22y_catalog_expansion": "26/26",
+    "server_suites": "262/262",
+    "env_check_strict": "86/0",
+    "env_check_no_allowlist": "7/0",
+    "check_doc_links_new_broken": 0
+  }
+}

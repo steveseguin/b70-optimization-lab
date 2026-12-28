@@ -38,6 +38,7 @@ import re
 import secrets
 import select
 import selectors
+import shutil
 import signal
 import socket
 import ssl
@@ -8847,6 +8848,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "(ARCANE_AUDIO_HELPER_IDLE_TTL, default 0 starts immediately and stays loaded)")
     ap.add_argument("--video-audio", action="store_true",
                     help="Transcribe each video_url soundtrack via --audio-helper and prepend [Video Audio]")
+    ap.add_argument("--video-model-dir", default="", metavar="DIR",
+                    help="LTX 2.5 safetensors model directory enabling POST /v1/videos/generations "
+                         "(503 when unset)")
+    ap.add_argument("--video-output-dir", default="", metavar="DIR",
+                    help="Sandbox directory for generated video outputs and tokens files "
+                         "(default ./video_outputs)")
+    ap.add_argument("--video-binary", default="", metavar="PATH",
+                    help="Optional path to standalone arcane_ltx25 (default: beside --engine-bin or on PATH)")
+    ap.add_argument("--video-timeout", type=float, default=3600.0, metavar="SECONDS",
+                    help="Timeout in seconds for one arcane_ltx25 subprocess run (default: 3600)")
     return ap
 
 
@@ -9525,6 +9536,144 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
         super().server_close()
 
 
+_VIDEO_GENERATION_LOCK = threading.Lock()
+_VIDEO_BODY_MAX_BYTES = 4 * 1024 * 1024
+_VIDEO_ALLOWED_FIELDS = frozenset({
+    "tokens", "tokens_file", "prompt", "model", "width", "height", "frames", "fps", "seed",
+    "devices", "out", "output", "output_prefix", "no_256grf", "no_audio_overlap", "no_mp4",
+})
+
+
+def _video_path_inside(child: Path, root: Path) -> bool:
+    try:
+        rel = child.relative_to(root)
+    except ValueError:
+        return False
+    return bool(rel.parts)
+
+
+def _video_no_raw_traversal(raw: str) -> bool:
+    return "\x00" not in raw and ".." not in re.split(r"[/\\]", raw)
+
+
+def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Path) -> dict[str, Any]:
+    unknown = sorted(set(req) - _VIDEO_ALLOWED_FIELDS)
+    if unknown:
+        raise ValueError(f"unknown video request field(s): {', '.join(unknown)}")
+    out_params: dict[str, Any] = {"model": "ltx-2.5"}
+
+    for name, lo, hi in (("width", 64, 4096), ("height", 64, 4096), ("frames", 1, 65536)):
+        if name in req and req[name] is not None:
+            val = req[name]
+            if type(val) is not int or not lo <= val <= hi:
+                raise ValueError(f"{name} must be an integer between {lo} and {hi}")
+            out_params[name] = val
+    if "fps" in req and req["fps"] is not None:
+        fps = req["fps"]
+        if type(fps) is not int or not 0 < fps <= 240:
+            raise ValueError("fps must be an integer in (0, 240]")
+        out_params["fps"] = fps
+    if "seed" in req and req["seed"] is not None:
+        seed = req["seed"]
+        if type(seed) is not int or not 0 <= seed <= (1 << 63) - 1:
+            raise ValueError("seed must be a non-negative integer")
+        out_params["seed"] = seed
+    if "devices" in req and req["devices"] is not None:
+        dev = req["devices"]
+        if isinstance(dev, str):
+            parts = [p.strip() for p in dev.split(",")]
+            if not parts or len(parts) > 32 or any(not (p.isascii() and p.isdigit()) for p in parts):
+                raise ValueError("devices must be a comma-separated list of ASCII non-negative integers")
+            out_params["devices"] = ",".join(parts)
+        elif isinstance(dev, list) and 1 <= len(dev) <= 32 and all(type(d) is int and d >= 0 for d in dev):
+            out_params["devices"] = ",".join(str(d) for d in dev)
+        else:
+            raise ValueError("devices must be a comma-separated list of ASCII non-negative integers")
+    for name in ("no_256grf", "no_audio_overlap", "no_mp4"):
+        if name in req and req[name] is not None:
+            if type(req[name]) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+            out_params[name] = req[name]
+        else:
+            out_params[name] = False
+    if "model" in req and req["model"] is not None:
+        if not isinstance(req["model"], str):
+            raise ValueError("model must be a string")
+        out_params["model"] = req["model"]
+    if req.get("prompt") is not None:
+        raise ValueError("prompt is not supported by this endpoint; pass pre-tokenized tokens or tokens_file")
+
+    tokens = req.get("tokens")
+    tokens_file = req.get("tokens_file")
+    if (tokens is None) == (tokens_file is None):
+        raise ValueError("provide exactly one of tokens or tokens_file")
+    allowed_roots = (output_dir.resolve(), model_dir.resolve())
+    if tokens is not None:
+        if (not isinstance(tokens, list) or not tokens or len(tokens) > 32768
+                or any(type(t) is not int or not 0 <= t < 262144 for t in tokens)):
+            raise ValueError("tokens must be a non-empty list of non-negative token IDs below 262144")
+        out_params["tokens"] = tokens
+    else:
+        if (not isinstance(tokens_file, str) or not tokens_file.strip()
+                or not _video_no_raw_traversal(tokens_file)
+                or tokens_file.startswith(("/", "\\")) or "~" in tokens_file
+                or re.match(r"^[A-Za-z]:", tokens_file)):
+            raise ValueError("tokens_file must be a relative path without traversal or ~ components")
+        rel_path = Path(tokens_file)
+        candidates = [root / rel_path for root in allowed_roots]
+        chosen_rel = next(
+            (p for p in candidates
+             if not p.is_symlink() and p.is_file()
+             and any(_video_path_inside(p.resolve(), r) for r in allowed_roots)),
+            None,
+        )
+        if chosen_rel is None:
+            raise ValueError("tokens_file must be an existing non-symlink regular file inside an allowed directory")
+        out_params["tokens_file"] = str(chosen_rel.resolve())
+
+    out_val = next((req[k] for k in ("out", "output_prefix", "output") if req.get(k) is not None), None)
+    if out_val is None:
+        prefix = (output_dir / f"ltx25-{uuid.uuid4().hex[:12]}").resolve()
+    else:
+        if not isinstance(out_val, str) or not out_val.strip() or not _video_no_raw_traversal(out_val):
+            raise ValueError("output path must be non-empty and free of traversal components")
+        candidate = Path(out_val).expanduser()
+        prefix = candidate.resolve() if candidate.is_absolute() else (output_dir / candidate).resolve()
+        if not _video_path_inside(prefix, output_dir.resolve()):
+            raise ValueError("output path must be inside --video-output-dir")
+    out_params["out"] = str(prefix)
+    return out_params
+
+
+def _video_binary_path(spec: str | None) -> str | None:
+    """Resolve the arcane_ltx25 executable, requiring execute permission."""
+    name = spec or "arcane_ltx25"
+    if os.path.dirname(name) or "\\" in name:
+        cand = Path(name).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+        return None
+    found = shutil.which(name)
+    if found and os.path.isfile(found) and os.access(found, os.X_OK):
+        return found
+    return None
+
+
+def _video_popen_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
+def _kill_video_process_group(proc: subprocess.Popen) -> None:
+    """Kill the whole generator process group so orphaned GPU children cannot survive."""
+    if os.name != "nt":
+        with suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(OSError):
+        proc.kill()
+
+
 def make_http_handler(
     pool: ReplicaPool,
     tok: Any,
@@ -9545,8 +9694,14 @@ def make_http_handler(
     max_in_flight: int = 0,
     max_live_audio_sessions: int = 2,
     qwen35_chat_framing: str = "preserve",
+    video_model_dir: str | None = None,
+    video_output_dir: str | None = None,
+    video_binary: str | None = None,
+    video_timeout: float = 3600.0,
 ) -> type[BaseHTTPRequestHandler]:
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
+    eff_video_model_dir = str(Path(video_model_dir).expanduser().resolve()) if video_model_dir else ""
+    eff_video_output_dir = Path(video_output_dir).expanduser().resolve() if video_output_dir else (Path.cwd() / "video_outputs").resolve()
     primary_eng = pool.primary.engine
     active_framing = (_qwen35_chat_framing(qwen35_chat_framing)
                       if primary_eng.arch in QWEN35_ARCHS and "deepseek" not in model_name.lower()
@@ -9645,6 +9800,7 @@ def make_http_handler(
 
     class Handler(BaseHTTPRequestHandler):
         live_audio = live_manager
+        video_lock = _VIDEO_GENERATION_LOCK
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
         timeout = 60  # Bound stalled socket I/O, independent of generation time.
@@ -9675,7 +9831,8 @@ def make_http_handler(
                                  "X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                                  "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
                                  "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
-                                 + (", Retry-After" if admission or live_route else "")
+                                 + (", Retry-After" if admission or live_route
+                                    or req_path == "/v1/videos/generations" else "")
                                  + (", X-Arcane-Admission" if admission else ""))
             super().end_headers()
 
@@ -9873,6 +10030,8 @@ def make_http_handler(
 
         def do_POST(self) -> None:
             path = urlsplit(self.path).path
+            if path == "/v1/videos/generations":
+                return self._video_generations()
             if admission is None or path not in _GENERATION_PATHS:
                 return self._post(path)
 
@@ -9900,7 +10059,8 @@ def make_http_handler(
             if not isinstance(getattr(self, "connection", None), socket.socket):
                 return
             with suppress(OSError, ValueError):
-                remaining = int(self.headers.get("Content-Length") or 0)
+                raw_length = (self.headers.get("Content-Length") or "0").strip()
+                remaining = int(raw_length) if raw_length.isascii() and raw_length.isdigit() and len(raw_length) <= 20 else 0
                 deadline = time.monotonic() + 1
                 while remaining > 0:
                     timeout = deadline - time.monotonic()
@@ -9984,6 +10144,162 @@ def make_http_handler(
                     self._discard_upload()
             except (ValueError, TypeError, RecursionError):
                 self._json(400, {"error": {"message": "Invalid live audio JSON, query or base64"}})
+
+        def _video_generations(self) -> None:
+            if not eff_video_model_dir:
+                self._json(503, {"error": {"message": "video generation is not configured",
+                                           "type": "service_unavailable"}})
+                self._discard_upload()
+                return
+            if not _VIDEO_GENERATION_LOCK.acquire(blocking=False):
+                self._json(429, {"error": {"message": "video generation is busy; retry later",
+                                           "type": "rate_limit_error"}},
+                           {"Retry-After": "1"})
+                self._discard_upload()
+                return
+            tmp_tokens: str | None = None
+            try:
+                lengths = self.headers.get_all("Content-Length", [])
+                length_str = lengths[0].strip() if len(lengths) == 1 else ""
+                if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                        or not length_str.isascii() or not length_str.isdigit() or len(length_str) > 20):
+                    self._json(400, {"error": {"message": "Expected a single ASCII-decimal Content-Length",
+                                               "type": "invalid_request_error"}})
+                    return
+                length = int(length_str)
+                if length <= 0 or length > _VIDEO_BODY_MAX_BYTES:
+                    self._json(400, {"error": {"message": "Video request body must be 1 byte to 4 MiB",
+                                               "type": "invalid_request_error"}})
+                    return
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    self._json(400, {"error": {"message": "Truncated request body", "type": "invalid_request_error"}})
+                    return
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    self._json(400, {"error": {"message": "Invalid JSON body", "type": "invalid_request_error"}})
+                    return
+                if not isinstance(req, dict):
+                    self._json(400, {"error": {"message": "Request body must be a JSON object",
+                                               "type": "invalid_request_error"}})
+                    return
+                model_dir = Path(eff_video_model_dir)
+                try:
+                    params = _validate_video_request(req, model_dir, eff_video_output_dir)
+                except ValueError as exc:
+                    self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                    return
+                except RecursionError:
+                    self._json(400, {"error": {"message": "Request nesting too deep",
+                                               "type": "invalid_request_error"}})
+                    return
+
+                binary = _video_binary_path(video_binary)
+                if binary is None:
+                    self._json(503, {"error": {"message": "arcane_ltx25 binary is unavailable or not executable",
+                                               "type": "service_unavailable"}})
+                    return
+
+                prefix = Path(params["out"])
+                eff_video_output_dir.mkdir(parents=True, exist_ok=True)
+                prefix.parent.mkdir(parents=True, exist_ok=True)
+                if "tokens" in params:
+                    fd, tmp_tokens = tempfile.mkstemp(prefix=".tokens-", suffix=".txt", dir=str(prefix.parent))
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(",".join(str(t) for t in params["tokens"]))
+                    tokens_arg = tmp_tokens
+                else:
+                    tokens_arg = params["tokens_file"]
+
+                json_path = str(prefix) + ".json"
+                cmd = [
+                    binary,
+                    "--model-dir", eff_video_model_dir,
+                    "--tokens-file", tokens_arg,
+                    "--out", str(prefix),
+                    "--json", json_path,
+                ]
+                for flag in ("devices", "width", "height", "frames", "fps", "seed"):
+                    if flag in params:
+                        cmd.extend(("--" + flag, str(params[flag])))
+                for flag in ("no_256grf", "no_audio_overlap", "no_mp4"):
+                    if params.get(flag):
+                        cmd.append("--" + flag.replace("_", "-"))
+
+                # Redirect to an unnamed temp file: child output can never deadlock a pipe or grow host RAM
+                # without bound, and only a bounded tail is read back for JSON receipt discovery.
+                stdout_tail = ""
+                with tempfile.TemporaryFile() as out_file:
+                    try:
+                        proc = subprocess.Popen(
+                            cmd, shell=False, stdout=out_file, stderr=subprocess.STDOUT,
+                            **_video_popen_kwargs(),
+                        )
+                    except OSError:
+                        self._json(503, {"error": {"message": "arcane_ltx25 failed to start",
+                                                   "type": "service_unavailable"}})
+                        return
+                    try:
+                        rc = proc.wait(timeout=video_timeout)
+                    except BaseException as exc:
+                        _kill_video_process_group(proc)
+                        with suppress(Exception):
+                            proc.wait(timeout=10)
+                        if isinstance(exc, subprocess.TimeoutExpired):
+                            self._json(504, {"error": {"message": "video generation timed out",
+                                                       "type": "server_error"}})
+                            return
+                        raise
+                    with suppress(OSError, ValueError):
+                        out_file.seek(0, os.SEEK_END)
+                        out_file.seek(max(0, out_file.tell() - 256 * 1024))
+                        stdout_tail = out_file.read().decode("utf-8", errors="replace")
+
+                if rc != 0:
+                    # Never echo child stdout/stderr here: it contains model, filesystem and internal paths.
+                    self._json(500, {"error": {"message": f"arcane_ltx25 exited with code {rc}",
+                                               "type": "server_error"}})
+                    return
+
+                receipt: Any = None
+                json_file = Path(json_path)
+                try:
+                    if json_file.is_file() and json_file.stat().st_size <= 64 * 1024 * 1024:
+                        receipt = json.loads(json_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError, RecursionError):
+                    receipt = None
+                if receipt is None and stdout_tail:
+                    for line in reversed(stdout_tail.splitlines()):
+                        line = line.strip()
+                        if line.startswith("{"):
+                            try:
+                                receipt = json.loads(line)
+                                break
+                            except ValueError:
+                                pass
+
+                output_root = eff_video_output_dir.resolve()
+                media_files = sorted(
+                    str(p.resolve()) for p in prefix.parent.iterdir()
+                    if (p.name == prefix.name or p.name.startswith((prefix.name + ".", prefix.name + "_")))
+                    and not p.is_symlink() and p.is_file() and p.suffix.lower() != ".json"
+                    and p != json_file and not p.name.startswith(".tokens-")
+                    and _video_path_inside(p.resolve(), output_root)
+                )
+                self._json(200, {
+                    "id": "video-" + uuid.uuid4().hex[:16],
+                    "model": params["model"],
+                    "output_prefix": str(prefix),
+                    "json_receipt": json_path,
+                    "media_files": media_files,
+                    "receipt": receipt,
+                })
+            finally:
+                if tmp_tokens is not None:
+                    with suppress(OSError):
+                        os.unlink(tmp_tokens)
+                _VIDEO_GENERATION_LOCK.release()
 
         def _post(self, path: str) -> None:
             if path == _LIVE_PATH or path.startswith(_LIVE_PATH + "/"):
@@ -10860,6 +11176,8 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(str(exc))
     if args.video_audio and not args.audio_helper:
         ap.error("--video-audio requires --audio-helper")
+    if not math.isfinite(args.video_timeout) or args.video_timeout <= 0:
+        ap.error("--video-timeout must be a positive finite number of seconds")
     for flag, value in (("--vision-helper", args.vision_helper),):
         scheme = urlsplit(value).scheme if value else ""
         if flag == "--vision-helper" and value and scheme not in ("http", "https") and "::" in value:
@@ -11034,6 +11352,8 @@ def main(argv: list[str] | None = None) -> int:
         if template_source.startswith("builtin:"):
             print(f"[universal_server] model ships no chat_template (chat_template.jinja / tokenizer_config.json); "
                   f"using built-in {template_source[8:]} template for arch={eng.arch}", file=sys.stderr, flush=True)
+        sibling_video_bin = Path(args.engine_bin).expanduser().resolve().with_name(
+            "arcane_ltx25.exe" if os.name == "nt" else "arcane_ltx25")
         handler_cls = make_http_handler(
             pool=pool,
             tok=tok,
@@ -11054,6 +11374,10 @@ def main(argv: list[str] | None = None) -> int:
             max_in_flight=args.max_in_flight,
             prefix_cache_dir=args.prefix_cache_dir,
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
+            video_model_dir=args.video_model_dir or None,
+            video_output_dir=args.video_output_dir or None,
+            video_binary=args.video_binary or (str(sibling_video_bin) if sibling_video_bin.is_file() else None),
+            video_timeout=args.video_timeout,
         )
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
         if args.exit_on_replica_exhaustion:

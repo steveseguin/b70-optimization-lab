@@ -1184,7 +1184,10 @@ jobs:
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
             arcane/src/models/ltx25_e2e.hpp arcane/src/models/ltx25_loader.hpp \
             arcane/src/models/ltx25_text_enc.hpp arcane/src/models/ltx25_model.hpp \
-            arcane/src/models/ltx25_video_vae_handle.hpp
+            arcane/src/models/ltx25_video_vae_handle.hpp arcane/include/kernels/video/xe2_video_l0_gemm.hpp
+      - name: Test Wave-58C LTX 2.5 CLI, HTTP video route and catalog on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_ltx25_cli_http.py
 
   windows-engine-pipe:
     runs-on: windows-latest

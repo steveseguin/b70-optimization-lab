@@ -229,6 +229,7 @@ class ModelEntry:
     ple_path: str | None = None
     size_bytes: int = 0
     release: dict[str, Any] | None = None
+    modality: str = "text"
 
 
 # DFlash-2 checkpoints are selectable companions, never standalone catalog targets.
@@ -968,6 +969,46 @@ def built_in_catalog() -> list[ModelEntry]:
             ],
             release=B70_RUNTIME_RELEASE,
         ),
+        ModelEntry(
+            id="ltx-2.5",
+            name="LTX-2.5 22B (BF16 distilled audio-video)",
+            tier=1,
+            engine="b70-ltx25",
+            architecture="ltx25",
+            modality="video",
+            aliases=["ltx2.5", "ltx25-video"],
+            summary="Lightricks LTX-2.5 22B distilled text-to-audio-video on standalone arcane_ltx25 (BF16 safetensors). Requires 4x-6x B70 (minimum 4x B70, 4x or 6x recommended); launch via 'b70 video --model-dir <dir> --tokens-file <tokens.txt> --out <prefix>'.",
+            min_b70_cards=4,
+            hf_repo="Lightricks/LTX-2.5",
+            files=[
+                ModelFileSpec(
+                    filename="diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
+                    hf_repo="Lightricks/LTX-2.5",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+                    hf_repo="Lightricks/LTX-2.5",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="vae/ltx-2.5-video-vae-bf16.safetensors",
+                    hf_repo="Lightricks/LTX-2.5",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="vae/ltx-2.5-audio-vae-bf16.safetensors",
+                    hf_repo="Lightricks/LTX-2.5",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+                    hf_repo="Lightricks/LTX-2.5",
+                    role="main",
+                ),
+            ],
+            release=None,
+        ),
     ]
 
 
@@ -1470,9 +1511,9 @@ def discover_models(
             )
         )
 
-    # Pin flagship inkling2 first, then b70-universal native, then Tier-2 llama-server
+    # Pin flagship inkling2 first, then b70-universal native and native b70-ltx25 video, then Tier-2 llama-server
     def _sort_key(e: ModelEntry) -> tuple[int, int, str]:
-        eng_rank = 0 if e.engine == "inkling2" else (1 if e.engine == "b70-universal" else 2)
+        eng_rank = {"inkling2": 0, "b70-universal": 1, "b70-ltx25": 2}.get(e.engine, 3)
         return (eng_rank, 0 if e.local_path else 1, e.id)
 
     entries.sort(key=_sort_key)
@@ -1637,6 +1678,8 @@ def entry_to_dict(e: ModelEntry) -> dict[str, Any]:
         tlabel = "B70-Native (b70_engine / inkling2)"
     elif e.engine == "b70-universal":
         tlabel = "B70-Native (b70_engine)"
+    elif e.engine == "b70-ltx25":
+        tlabel = "B70-Native (arcane_ltx25)"
     else:
         tlabel = "Universal (llama-server)"
     return {
@@ -1652,6 +1695,8 @@ def entry_to_dict(e: ModelEntry) -> dict[str, Any]:
         "vision_path": e.vision_path,
         "ple_path": e.ple_path,
         "size_bytes": e.size_bytes,
+        "min_b70_cards": e.min_b70_cards,
+        "modality": e.modality,
         "verified_tps": e.verified_tps,
         "hf_repo": e.hf_repo,
         "summary": e.summary,

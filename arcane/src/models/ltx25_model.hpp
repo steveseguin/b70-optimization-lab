@@ -892,6 +892,9 @@ struct Ltx25PipelineOptions {
     bool prepack = true;
     size_t upload_chunk = kLtx25UploadChunk;
     uint64_t vram_reserve_bytes = uint64_t{1} << 30;        // per card
+    // Large products run on the 256-GRF kernels of xe2_video_l0_gemm.hpp (opt-in; default false because 128-GRF ESIMD is
+    // faster end-to-end on LTX 2.5 M=304..1216 shapes in Wave-58C, 5.14 s vs 5.20 s at exact 0-ULP parity).
+    bool use_l0_256grf_gemm = false;
 };
 
 // The model on 1 to 6 in-order queues, one per card. The cards run one after another: more of them hold a larger model, they
@@ -926,14 +929,16 @@ public:
             Card& card = *cards_.back();
             card.first = first;
             card.end = first + split[static_cast<size_t>(i)];
+            if (options.use_l0_256grf_gemm && card.l0_owner.init(card.q)) card.l0_gemm = &card.l0_owner;
             card.post_free.armed = true;
-            card.io = {card.q, static_cast<size_t>(plan_io(i == 0, nullptr, card))};
+            card.io ={card.q, static_cast<size_t>(plan_io(i == 0, nullptr, card))};
             plan_io(i == 0, card.io.get(), card);
             if (i == 0) load_non_block(file, prefix, layout, options.upload_chunk);
             Ltx25AvRunnerOptions ro;
             ro.prepack = options.prepack;
             ro.upload_chunk = options.upload_chunk;
             ro.vram_reserve_bytes = options.vram_reserve_bytes;
+            ro.l0_gemm = card.l0_gemm;
             card.runner = std::make_unique<Ltx25AvBlockRunner>(card.q, file, card.first, card.end, block_limits_, cfg_.block, ro);
         }
         Card& head = *cards_[0];
@@ -975,11 +980,24 @@ public:
         const Card& c = *cards_.at(static_cast<size_t>(card));
         return {c.first, c.end};
     }
+    // Cards whose large products run on the 256-GRF kernels, and the products launched there so far on all cards.
+    int l0_gemm_cards() const {
+        int n = 0;
+        for (const auto& card : cards_) n += card->l0_gemm && card->l0_gemm->available() ? 1 : 0;
+        return n;
+    }
+    uint64_t l0_gemm_launches() const {
+        uint64_t n = 0;
+        for (const auto& card : cards_) n += card->l0_gemm ? card->l0_gemm->launches() : uint64_t{0};
+        return n;
+    }
+    bool drain_failed() const noexcept { return drain_failed_; }
     // Bytes that cross between two cards for one hop of the current clip.
     uint64_t hop_bytes() const { return 2 * (detail::to_u64(clip_.video_tokens()) * width(V()) + detail::to_u64(clip_.audio_tokens) * width(A())); }
 
     // Runs both connectors on card 0 and copies the contexts to every card. Returns milliseconds.
     double set_text(const Ltx25TextStates& text) {
+        if (drain_failed_) throw std::runtime_error("Ltx25PipelineModel: poisoned after an earlier drain failure");
         text.check(cfg_);
         const int tokens = ltx25_context_tokens(cfg_, text.tokens);
         if (tokens > context_limit_) throw std::invalid_argument("Ltx25PipelineModel: the text exceeds the limits");
@@ -987,7 +1005,7 @@ public:
         const DrainAll drain{*this};
         context_tokens_ = 0;        // in case something below throws
         Card& head = *cards_[0];
-        Ltx25ModelGpuOps ops{{head.q}};
+        Ltx25ModelGpuOps ops{{head.q, head.l0_gemm}};
         const auto run = [&](const Ltx25ConnectorWeights& w, int heads, int head_dim, std::span<const float> states, uint16_t* x,
                              const Ltx25RopeView& rope) {
             const vid::RopeTable<uint16_t> table = build_ltx25_connector_rope(cfg_, tokens, heads, head_dim);
@@ -1025,6 +1043,7 @@ public:
 
     // Builds the RoPE tables of a clip shape on every card. They stay until the next call.
     void set_clip(const Ltx25ClipShape& clip) {
+        if (drain_failed_) throw std::runtime_error("Ltx25PipelineModel: poisoned after an earlier drain failure");
         clip.validate();
         if (clip.frames > limits_.frames || clip.video_tokens() > limits_.v_tokens || clip.audio_tokens > limits_.a_tokens)
             throw std::invalid_argument("Ltx25PipelineModel: the clip exceeds the limits");
@@ -1038,6 +1057,7 @@ public:
     // overwritten by the next call.
     const Ltx25StepTiming& forward(std::span<const float> v_latent, std::span<const float> a_latent, const Ltx25Sigmas& sigmas,
                                    std::span<float> v_velocity, std::span<float> a_velocity) {
+        if (drain_failed_) throw std::runtime_error("Ltx25PipelineModel: poisoned after an earlier drain failure");
         if (clip_.frames == 0 || context_tokens_ == 0) throw std::logic_error("Ltx25PipelineModel: set_text() and set_clip() first");
         check_ltx25_sigmas(sigmas, clip_);
         const size_t v_elems = clip_.video_elems(cfg_), a_elems = clip_.audio_elems(cfg_);
@@ -1047,7 +1067,7 @@ public:
         const int vr = static_cast<int>(sigmas.video.size()), ar = static_cast<int>(sigmas.audio.size());
         const DrainAll drain{*this};
         Card& head = *cards_[0];
-        Ltx25ModelGpuOps ops{{head.q}};
+        Ltx25ModelGpuOps ops{{head.q, head.l0_gemm}};
         timing_ = {};
         timing_.cards = cards();
         const auto start = Clock::now();
@@ -1140,6 +1160,8 @@ private:
         uint16_t *vx = nullptr, *ax = nullptr, *v_context = nullptr, *a_context = nullptr, *time = nullptr;
         PostFreeDrain post_free;                    // before the allocations: runs after they are freed
         DevAlloc<uint16_t> non_block, io;
+        Ltx25L0Gemm l0_owner;                       // after the queue and the allocations: waits and goes before either does
+        Ltx25L0Gemm* l0_gemm = nullptr;             // &l0_owner, or null for the ESIMD kernels only
         std::unique_ptr<Ltx25AvBlockRunner> runner;
         QueueDrain drain{q};                        // last member: destroyed first
     };
@@ -1160,8 +1182,11 @@ private:
 
     bool drain_all() noexcept {
         bool ok = true;
-        for (const auto& card : cards_)
+        for (const auto& card : cards_) {
+            if (!drain_ltx25_l0(card->l0_gemm)) ok = false;
             if (!QueueDrain::drain(card->q)) ok = false;
+        }
+        if (!ok) drain_failed_ = true;
         return ok;
     }
 
@@ -1317,6 +1342,7 @@ private:
     Ltx25Hop hop_;
     int context_limit_ = 0, context_tokens_ = 0;
     bool peer_drain_failed_ = false;
+    bool drain_failed_ = false;
     Ltx25ClipShape clip_;
     Ltx25StepTiming timing_;
     Ltx25DenoiseWork work_;

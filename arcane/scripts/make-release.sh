@@ -215,6 +215,13 @@ if [[ -f "$UNIV_TOK" ]]; then
 else
   echo "==> SKIPPED bin/arcane_tokenizer ($UNIV_TOK missing)"
 fi
+UNIV_LTX25="$(dirname "$(readlink -f "$ENGINE_BIN")")/arcane_ltx25"
+if [[ -f "$UNIV_LTX25" ]]; then
+  cp -p "$UNIV_LTX25" "$STAGE/bin/arcane_ltx25"
+  chmod 0755 "$STAGE/bin/arcane_ltx25"
+else
+  echo "==> SKIPPED bin/arcane_ltx25 ($UNIV_LTX25 missing)"
+fi
 if [[ -f "$ENG_ROOT/share/dsp-vocab-freq.txt" ]]; then
   cp -p "$ENG_ROOT/share/dsp-vocab-freq.txt" "$STAGE/share/dsp-vocab-freq.txt"
   chmod 0644 "$STAGE/share/dsp-vocab-freq.txt"
@@ -322,6 +329,7 @@ for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; d
   [[ -f "$PKG_ROOT/lib/$opt_lib" ]] && check_bins+=("$PKG_ROOT/lib/$opt_lib")
 done
 [[ -f "$PKG_ROOT/bin/arcane_tokenizer" ]] && check_bins+=("$PKG_ROOT/bin/arcane_tokenizer")
+[[ -f "$PKG_ROOT/bin/arcane_ltx25" ]] && check_bins+=("$PKG_ROOT/bin/arcane_ltx25")
 [[ -f "$PKG_ROOT/bin/tokhelper" ]] && check_bins+=("$PKG_ROOT/bin/tokhelper")
 if [[ -d "$PKG_ROOT/bin/packs" ]]; then
   for so in "$PKG_ROOT"/bin/packs/*.so; do
@@ -401,6 +409,7 @@ manifest = {
     "sycl_bundled": True,
     "inkling_native_serve": True,
     "native_tokenizer": (stage / "bin" / "arcane_tokenizer").is_file(),
+    "ltx25": (stage / "bin" / "arcane_ltx25").is_file(),
     "tensor_parallel": [1, 2, 4, 6],
     "wide_batch_max_slots": 64,
     "continuous_wide_batching": True,
@@ -428,6 +437,7 @@ manifest = {
         "engine": finfo("bin/arcane"),
         "arcane": finfo("bin/arcane"),
         **({"native_tokenizer": finfo("bin/arcane_tokenizer")} if (stage / "bin" / "arcane_tokenizer").is_file() else {}),
+        **({"ltx25": finfo("bin/arcane_ltx25")} if (stage / "bin" / "arcane_ltx25").is_file() else {}),
         **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
     },
     "server": {
@@ -474,6 +484,7 @@ for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; d
   [[ -f "$UNP/lib/$opt_lib" ]] && check_verify+=("$UNP/lib/$opt_lib")
 done
 [[ -f "$UNP/bin/arcane_tokenizer" ]] && check_verify+=("$UNP/bin/arcane_tokenizer")
+[[ -f "$UNP/bin/arcane_ltx25" ]] && check_verify+=("$UNP/bin/arcane_ltx25")
 [[ -f "$UNP/bin/tokhelper" ]] && check_verify+=("$UNP/bin/tokhelper")
 if [[ -d "$UNP/bin/packs" ]]; then
   for so in "$UNP"/bin/packs/*.so; do

@@ -24,6 +24,7 @@
 // Not supported: attention masks, guide tokens, the STG value passthrough, and batches of more than one clip.
 
 #include <functional>
+#include "kernels/video/xe2_video_l0_gemm.hpp"
 #include "kernels/video/xe2_video_ops.hpp"
 #include "ltx25_loader.hpp"
 
@@ -688,10 +689,24 @@ inline void run_av_block_cpu_ref(const Ltx25AvBlockConfig& c, const Ltx25AvBlock
 
 #ifndef B70_SHARED_HOST_ONLY
 
+using Ltx25L0Gemm = b70::video::L0Bf16Xmx256Runner;
+
+// Waits for the launches of `l0`, which a wait on the SYCL queue may not cover. A failure counts like one of QueueDrain.
+inline bool drain_ltx25_l0(Ltx25L0Gemm* l0) noexcept {
+    if (!l0 || l0->drain()) return true;
+    g_ltx25_drain_or_free_failures.fetch_add(1, std::memory_order_acq_rel);
+    return false;
+}
+
 struct Ltx25GpuOps {
     sycl::queue& q_;
+    Ltx25L0Gemm* l0_gemm_ = nullptr;        // of the same queue; null runs every product on the ESIMD kernels
 
     void gemm(const uint16_t* a, vid::Bf16Weights w, const uint16_t* bias, uint16_t* out, int m, int n, int k, vid::Activation act) {
+        if (l0_gemm_) {
+            if (l0_gemm_->try_gemm(q_, a, w.data, bias, out, m, n, k, w.layout, act)) return;
+            if (l0_gemm_->failed()) throw std::runtime_error("LTX 2.5: a Level Zero GEMM launch failed; its output is undefined");
+        }
         vid::launch_bf16_xmx_gemm(q_, a, w, bias, out, m, n, k, act);
     }
     void rms_norm(uint16_t* x, const uint16_t* weight, int tokens, int dim, float eps) {
@@ -717,6 +732,7 @@ struct Ltx25AvRunnerOptions {
     bool prepack = true;                                    // VNNI tiles, except ltx25_ff_in_layout(); same size at 22B
     size_t upload_chunk = kLtx25UploadChunk;                // staging per copy, at most 16 MiB
     uint64_t vram_reserve_bytes = uint64_t{1} << 30;
+    Ltx25L0Gemm* l0_gemm = nullptr;                         // of the same queue; must outlive the runner
 };
 
 // Blocks [first, end) on one card. All memory is allocated by the constructor; run() allocates nothing. Not thread-safe.
@@ -724,7 +740,7 @@ class Ltx25AvBlockRunner {
 public:
     Ltx25AvBlockRunner(const sycl::queue& queue, const SingleSafetensorsFile& file, int first, int end, const Ltx25AvLimits& limits,
                        const Ltx25AvBlockConfig& config = {}, const Ltx25AvRunnerOptions& options = {})
-        : q_(queue), cfg_(config), limits_(limits), first_(first), end_(end) {
+        : q_(queue), l0_gemm_(options.l0_gemm), cfg_(config), limits_(limits), first_(first), end_(end) {
         cfg_.validate();
         check_ltx25_limits(limits_);
         if (!q_.is_in_order()) throw std::invalid_argument("Ltx25AvBlockRunner: the queue must be in-order");
@@ -768,6 +784,10 @@ public:
         blocks_ = std::move(weights);
     }
 
+    // The buffers are freed only after the Level Zero launches that use them are done.
+    ~Ltx25AvBlockRunner() {
+        if (!drain_ltx25_l0(l0_gemm_)) quarantine();
+    }
     Ltx25AvBlockRunner(const Ltx25AvBlockRunner&) = delete;
     Ltx25AvBlockRunner& operator=(const Ltx25AvBlockRunner&) = delete;
 
@@ -817,10 +837,14 @@ public:
         if (in.v_tokens != rope_v_tokens_ || (in.a_tokens > 0 && in.a_tokens != rope_a_tokens_))
             throw std::invalid_argument("Ltx25AvBlockRunner: the RoPE tables are for another clip shape");
         const QueueDrain drain(q_);
-        Ltx25GpuOps ops{q_};
+        struct L0DrainGuard {
+            Ltx25AvBlockRunner& self;
+            ~L0DrainGuard() { if (!drain_ltx25_l0(self.l0_gemm_)) self.quarantine(); }
+        } l0_drain{*this};
+        Ltx25GpuOps ops{q_, l0_gemm_};
         for (int b = first; b < end; ++b)
             run_ltx25_av_block(ops, cfg_, blocks_[static_cast<size_t>(b - first_)], in, rope_, scratch_);
-        q_.wait_and_throw();
+        q_.wait_and_throw();        // every block ends with a SYCL kernel, so this covers the Level Zero launches too
     }
     void run(const Ltx25AvBlockInputs& in) { run(in, first_, end_); }
     // Drops ownership of all device buffers without freeing (used when a cross-card peer drain fails).
@@ -878,6 +902,7 @@ private:
     }
 
     sycl::queue q_;
+    Ltx25L0Gemm* l0_gemm_;                      // not owned
     Ltx25AvBlockConfig cfg_;
     Ltx25AvLimits limits_;
     int first_, end_;

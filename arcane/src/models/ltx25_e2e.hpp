@@ -66,10 +66,11 @@ struct Ltx25E2eClip {
     double fps = 24.0;
 };
 
-// The largest clip a transformer backend takes.
+// The largest clip a transformer backend takes, and how it computes.
 struct Ltx25E2eDitLimits {
     int frames = 0, v_tokens = 0, a_tokens = 0;     // latent frames, video tokens, audio tokens
     int ff_rows = 1216;                             // rows per feed-forward launch: stage B of the default clip in one pass
+    bool use_l0_256grf_gemm = false;                // opt-in 256-GRF OpenCL C kernels (default false: 128-GRF ESIMD is faster E2E on LTX 2.5)
 };
 
 struct Ltx25E2eConfig {
@@ -86,6 +87,7 @@ struct Ltx25E2eConfig {
     float eta = 1.0f, s_noise = 1.0f;               // EulerAncestral only
     uint64_t seed = 42;
     Ltx25E2eTopology topology = Ltx25E2eTopology::SixCard;
+    bool use_l0_256grf_gemm = false;                // opt-in 256-GRF OpenCL C kernels; dit_limits() hands it to the factory
 
     void derive() {
         (void)stage_b_tokens(frames, height, width);        // refuses bad sizes
@@ -140,7 +142,9 @@ struct Ltx25E2eConfig {
         const size_t cells = grid_b().cells();
         if (cells > static_cast<size_t>(std::numeric_limits<int>::max()))
             throw std::overflow_error("Ltx25E2eConfig: stage B token count exceeds int");
-        return {stage_b_frames, static_cast<int>(cells), audio_frames};
+        Ltx25E2eDitLimits limits{stage_b_frames, static_cast<int>(cells), audio_frames};
+        limits.use_l0_256grf_gemm = use_l0_256grf_gemm;
+        return limits;
     }
     size_t audio_latent_elems() const { return static_cast<size_t>(audio_channels) * static_cast<size_t>(audio_frames) * static_cast<size_t>(audio_bins); }
     size_t rgb_elems() const { return size_t{3} * static_cast<size_t>(frames) * static_cast<size_t>(height) * static_cast<size_t>(width); }
@@ -399,12 +403,19 @@ public:
     virtual std::vector<uint64_t> device_bytes() const { return {}; }               // per card
 };
 
+// What the 256-GRF kernels really did: a card that cannot compile them runs the ESIMD kernels instead.
+struct Ltx25E2eL0GemmStats {
+    int cards = 0;                          // cards that use them
+    uint64_t launches = 0;                  // products launched on them so far
+};
+
 class Ltx25DitBackend {
 public:
     virtual ~Ltx25DitBackend() = default;
     virtual void set_context(const Ltx25EncodedPrompt& prompt) = 0;
     virtual void set_clip(const Ltx25E2eClip& clip) = 0;
     virtual void forward(std::span<const float> v_lat, std::span<const float> a_lat, float sigma, std::span<float> v_vel, std::span<float> a_vel) = 0;
+    virtual Ltx25E2eL0GemmStats l0_gemm_stats() const { return {}; }
     virtual void unload() {}
     virtual std::vector<uint64_t> device_bytes() const { return {}; }               // per card
 };
@@ -828,7 +839,8 @@ inline void write_ppm_frame(const std::string& path, std::span<const float> rgb_
 std::unique_ptr<Ltx25TextBackend> make_ltx25_text_backend(const std::string& path, const std::vector<sycl::device>& devices, int max_rows = 1024,
                                                           uint64_t vram_reserve_bytes = uint64_t{1} << 30, bool use_f32_rounding = false);
 
-// ltx25_dit_tu.cpp. split holds the blocks of each device. Activations move between cards through host memory.
+// ltx25_dit_tu.cpp. split holds the blocks of each device. Activations move between cards through host memory. Whether the
+// 256-GRF kernels are used comes from limits.use_l0_256grf_gemm.
 std::unique_ptr<Ltx25DitBackend> make_ltx25_dit_backend(const std::string& path, const std::vector<sycl::device>& devices, const std::vector<int>& split,
                                                         const Ltx25E2eDitLimits& limits, int max_context_tokens = 1024,
                                                         uint64_t vram_reserve_bytes = uint64_t{1} << 30);

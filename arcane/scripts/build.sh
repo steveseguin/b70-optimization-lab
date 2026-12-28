@@ -446,5 +446,126 @@ else
     "$TOK_SRC" -o "$TOK_OUT" || { echo "ERROR: arcane_tokenizer compilation failed" >&2; exit 1; }
   ls -lh "$TOK_OUT"
 fi
+
+# Wave-58C: standalone LTX 2.5 audio-video generator beside the engine. Links only the four disjoint LTX 2.5
+# TUs plus tools/arcane_ltx25.cpp (never the 8 LLM TUs or b70_engine / libarcane_*.so). Default on; skip cleanly
+# with B70_BUILD_LTX25=0 or when the main source is absent (trimmed trees).
+B70_BUILD_LTX25="${B70_BUILD_LTX25:-1}"
+case "$B70_BUILD_LTX25" in
+  0|1) ;;
+  *) echo "build: B70_BUILD_LTX25 must be 0 or 1 (got '$B70_BUILD_LTX25')" >&2; exit 2 ;;
+esac
+LTX25_SRC_DIR="$HERE/src/models"
+LTX25_MAIN_SRC="$HERE/tools/arcane_ltx25.cpp"
+LTX25_OUT="$(dirname "$OUT")/arcane_ltx25"
+if [ "$B70_BUILD_LTX25" = "0" ]; then
+  echo "==> SKIPPED arcane_ltx25 (B70_BUILD_LTX25=0)"
+elif [ ! -f "$LTX25_MAIN_SRC" ]; then
+  echo "==> SKIPPED arcane_ltx25 ($LTX25_MAIN_SRC not present)"
+else
+  LTX25_OBJ_DIR="$OBJ_DIR/ltx25"
+  LTX25_LOG_DIR="$LTX25_OBJ_DIR/logs"
+  mkdir -p "$LTX25_LOG_DIR"
+  LTX25_FLAGS=("${COMMON_FLAGS[@]}" -fsycl-device-code-split=per_kernel)
+  LTX25_INCLUDE_FLAGS=("-I$HERE/src/models" "-I$HERE/include/kernels/video" "${INCLUDE_FLAGS[@]}")
+
+  ltx25_stamp() {
+    local src="$1" obj="$2"
+    printf 'ltx25-obj-stamp v1\nsrc=%s\nobj=%s\nflags=%s\nincludes=%s\nb70_cflags=%s\n%s\n' \
+      "$src" "$obj" "${LTX25_FLAGS[*]}" "${LTX25_INCLUDE_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
+  }
+  ltx25_is_fresh() {
+    local src="$1" obj="$2"
+    local dep="$obj.d" stamp="$obj.stamp"
+    [ "${B70_REUSE_OBJ:-0}" = "1" ] || return 1
+    [ -f "$obj" ] && [ -s "$obj" ] && [ -s "$dep" ] && [ -f "$stamp" ] || return 1
+    [ "$(cat "$stamp")" = "$(ltx25_stamp "$src" "$obj")" ] || return 1
+    local deps f
+    deps="$(python3 -c "$DEP_PARSER" "$dep" "$obj" "$src")" || return 1
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      [ -f "$f" ] && ! [ "$f" -nt "$obj" ] || return 1
+    done <<< "$deps"
+  }
+  ltx25_compile_one() {
+    set +e
+    local src="$1" obj="$2" log="$3"
+    rm -f "$obj.d.tmp" "$obj.tmp" "$obj.stamp.tmp" "$obj.stamp" &&
+      icpx "${LTX25_FLAGS[@]}" "${LTX25_INCLUDE_FLAGS[@]}" ${B70_CFLAGS:-} -MMD -MF "$obj.d.tmp" -MQ "$obj" -c "$src" -o "$obj.tmp" > "$log" 2>&1 &&
+      [ -s "$obj.tmp" ] && [ -s "$obj.d.tmp" ] &&
+      mv -f "$obj.tmp" "$obj" &&
+      mv -f "$obj.d.tmp" "$obj.d" &&
+      ltx25_stamp "$src" "$obj" > "$obj.stamp.tmp" &&
+      mv -f "$obj.stamp.tmp" "$obj.stamp"
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then rm -f "$obj.tmp" "$obj.d.tmp" "$obj.stamp.tmp"; fi
+    echo "$rc" > "$log.rc"
+  }
+
+  echo "==> Building standalone arcane_ltx25 -> $LTX25_OUT ($SYCL_TARGETS, per_kernel split, jobs=$COMPILE_JOBS)..."
+  LTX25_SOURCES=(
+    "$LTX25_SRC_DIR/ltx25_tu.cpp"
+    "$LTX25_SRC_DIR/ltx25_dit_tu.cpp"
+    "$LTX25_SRC_DIR/ltx25_video_vae_tu.cpp"
+    "$LTX25_SRC_DIR/ltx25_upscaler_audio_tu.cpp"
+    "$LTX25_MAIN_SRC"
+  )
+  LTX25_OBJS=()
+  LTX25_STARTED=()
+  for src in "${LTX25_SOURCES[@]}"; do
+    if [ ! -f "$src" ]; then
+      echo "ERROR: missing LTX 2.5 source $src" >&2
+      exit 1
+    fi
+    obj="$LTX25_OBJ_DIR/$(basename "${src%.cpp}").o"
+    LTX25_OBJS+=("$obj")
+    if ltx25_is_fresh "$src" "$obj"; then
+      echo "==> Reusing cached $(basename "$obj") (LTX 2.5)"
+      continue
+    fi
+    while [ "$(jobs -rp | wc -l)" -ge "$COMPILE_JOBS" ]; do wait -n || true; done
+    echo "==> Compiling LTX 2.5 $(basename "$src") -> $(basename "$obj")..."
+    rm -f "$LTX25_LOG_DIR/$(basename "${obj%.o}").log.rc"
+    ltx25_compile_one "$src" "$obj" "$LTX25_LOG_DIR/$(basename "${obj%.o}").log" &
+    LTX25_STARTED+=("$(basename "${obj%.o}")")
+  done
+  wait
+  ltx25_fail=0
+  for name in ${LTX25_STARTED[@]+"${LTX25_STARTED[@]}"}; do
+    log="$LTX25_LOG_DIR/$name.log"
+    grep -vE "Compilation from IR|Build succeeded|^$" "$log" || true
+    rc=$(cat "$log.rc" 2>/dev/null || echo 1)
+    [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
+    if [ "$rc" -ne 0 ]; then
+      echo "ERROR: LTX 2.5 compilation failed for $name (exit $rc; log: $log)" >&2
+      ltx25_fail="$rc"
+    fi
+  done
+  [ "$ltx25_fail" -eq 0 ] || exit "$ltx25_fail"
+
+  LTX25_TMP="$LTX25_OUT.tmp.$$"
+  trap 'rm -f "$LTX25_TMP"' EXIT
+  rm -f "$LTX25_TMP"
+  set +e
+  icpx "${LTX25_FLAGS[@]}" ${B70_CFLAGS:-} \
+    -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
+    "${LTX25_OBJS[@]}" -o "$LTX25_TMP" 2>&1 \
+    | grep -vE "Compilation from IR|Build succeeded|^$"
+  ltx25_link_rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$ltx25_link_rc" -ne 0 ]; then
+    rm -f "$LTX25_TMP"
+    echo "ERROR: arcane_ltx25 link failed (exit $ltx25_link_rc)" >&2
+    exit "$ltx25_link_rc"
+  fi
+  if [ ! -s "$LTX25_TMP" ] || [ ! -x "$LTX25_TMP" ]; then
+    rm -f "$LTX25_TMP"
+    echo "ERROR: link produced no executable for $LTX25_OUT" >&2
+    exit 1
+  fi
+  mv -f "$LTX25_TMP" "$LTX25_OUT"
+  trap - EXIT
+  ls -lh "$LTX25_OUT"
+fi
 ls -lh "$OUT"
 echo "Built unified Arcane ($OUT) successfully."
