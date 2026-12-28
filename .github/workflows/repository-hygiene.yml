@@ -1188,6 +1188,9 @@ jobs:
       - name: Test Wave-58C LTX 2.5 CLI, HTTP video route and catalog on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_ltx25_cli_http.py
+      - name: Test Wave-60B MiniMax-H3 CLI, HTTP video route and catalog on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_minimax_h3_cli_http.py
       - name: Test Wave-59B MiniMax-H3 M1 INT8 ConvRot TE CPU gate and header env gates
         timeout-minutes: 3
         run: |

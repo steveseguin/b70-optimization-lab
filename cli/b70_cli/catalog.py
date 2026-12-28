@@ -1009,6 +1009,41 @@ def built_in_catalog() -> list[ModelEntry]:
             ],
             release=None,
         ),
+        ModelEntry(
+            id="minimax-h3",
+            name="MiniMax-H3 (pruned BF16 + Qwen3-VL INT8 ConvRot audio-video)",
+            tier=1,
+            engine="b70-minimax-h3",
+            architecture="minimax_h3",
+            modality="video",
+            aliases=["minimax_h3", "h3-video"],
+            summary="MiniMax-H3 text-to-audio-video on standalone arcane_minimax_h3 (pruned BF16 DiT, Qwen3-VL INT8 ConvRot TE, strict FP32 VAEs, 24 fps stereo 32 kHz audio). Requires 2+ B70 cards (2 or 6 recommended; --duet pairs cards in twos); launch via 'b70 video --model minimax-h3 --model-dir <dir> --tokens-file <tokens.txt> --out <prefix>'.",
+            min_b70_cards=2,
+            hf_repo="Comfy-Org/MiniMax-H3",
+            files=[
+                ModelFileSpec(
+                    filename="diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+                    hf_repo="Comfy-Org/MiniMax-H3",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+                    hf_repo="Comfy-Org/MiniMax-H3",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="vae/diffusion_pytorch_model.safetensors.index.json",
+                    hf_repo="MiniMaxAI/MiniMax-H3",
+                    role="main",
+                ),
+                ModelFileSpec(
+                    filename="audio_vae/diffusion_pytorch_model.safetensors",
+                    hf_repo="MiniMaxAI/MiniMax-H3",
+                    role="main",
+                ),
+            ],
+            release=None,
+        ),
     ]
 
 
@@ -1511,9 +1546,9 @@ def discover_models(
             )
         )
 
-    # Pin flagship inkling2 first, then b70-universal native and native b70-ltx25 video, then Tier-2 llama-server
+    # Pin flagship inkling2 first, then native b70-universal / video engines, then Tier-2 llama-server
     def _sort_key(e: ModelEntry) -> tuple[int, int, str]:
-        eng_rank = {"inkling2": 0, "b70-universal": 1, "b70-ltx25": 2}.get(e.engine, 3)
+        eng_rank = {"inkling2": 0, "b70-universal": 1, "b70-ltx25": 2, "b70-minimax-h3": 3}.get(e.engine, 4)
         return (eng_rank, 0 if e.local_path else 1, e.id)
 
     entries.sort(key=_sort_key)
@@ -1680,6 +1715,8 @@ def entry_to_dict(e: ModelEntry) -> dict[str, Any]:
         tlabel = "B70-Native (b70_engine)"
     elif e.engine == "b70-ltx25":
         tlabel = "B70-Native (arcane_ltx25)"
+    elif e.engine == "b70-minimax-h3":
+        tlabel = "B70-Native (arcane_minimax_h3)"
     else:
         tlabel = "Universal (llama-server)"
     return {

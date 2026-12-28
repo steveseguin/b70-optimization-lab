@@ -1,0 +1,184 @@
+{
+  "wave": "60B",
+  "date_utc": "2026-12-28",
+  "host": "steve-TURIND8-2L2T",
+  "models": {
+    "opus": "W60B",
+    "kimi": "W60B",
+    "astra": "W60B",
+    "carbon": "W60B"
+  },
+  "toolchain": "neo-26.44 ocloc-26.44.40734.8",
+  "total_new_gpu_faults": 0,
+  "dmesg_fault_baseline": 40,
+  "dmesg_fault_after": 40,
+  "binary": {
+    "path": "arcane/build/arcane_minimax_h3",
+    "sha256_benchmarked": "885cc5d1a2746fa09ec527d5351c000aac2f952df99fab49cf8aa8560b9f6cf9",
+    "sha256_post_nit_relink": "7de9b830bb4934f7066b3b732587be55b8a0061af5f8fb64b72a7f1e8e389720",
+    "post_nit_note": "Comment, --duet help string, and WxH stderr log only; zero kernel or computation changes.",
+    "images": 49,
+    "kernels": 49,
+    "spills": 0,
+    "private_kernels": 0,
+    "thread_buffer_kernels": 0
+  },
+  "benchmarks": {
+    "card4_block0_ab_m19348": {
+      "esimd_gemm_esimd_attn_ms": 558.98,
+      "esimd_range_ms": [554.61, 563.34],
+      "l0_gemm_4xrm_esimd_attn_ms": 504.01,
+      "l0_gemm_range_ms": [499.45, 508.56],
+      "l0_gemm_rel_l2_vs_esimd": 0.0,
+      "l0_gemm_hash_eq": true,
+      "l0_gemm_4xrm_l0_fa2_ms": 312.17,
+      "l0_gemm_fa2_range_ms": [306.25, 318.09],
+      "l0_gemm_fa2_rel_l2_vs_esimd": 0.001178181,
+      "l0_gemm_fa2_hash": "f616908a9ba481cb",
+      "bit_identical_to_w60a_339ms": true,
+      "speedup_l0_gemm_only": 1.109,
+      "speedup_l0_gemm_plus_fa2": 1.791
+    },
+    "card4_track_a_random_data_m19348": {
+      "fa2_baseline_ms": 163.77,
+      "fa2_k32_v2x_vexp_ms": 138.04,
+      "fa2_speedup": 1.1864,
+      "fa2_tflops": 77.75,
+      "gemm_fc2_ms": {"base": 37.76, "wg1x8_swz0": 33.23, "speedup": 1.1362},
+      "gemm_out_ms": {"base": 14.81, "wg1x8_swz0": 14.04, "speedup": 1.0546},
+      "gemm_fc1_ms": {"base": 67.14, "wg1x8_swz0": 64.38, "speedup": 1.0429},
+      "gemm_qkv_ms": {"base": 48.86, "wg1x8_swz0": 47.12, "speedup": 1.0370},
+      "gemm_ulp_diffs": 0
+    },
+    "card4_vaes": {
+      "audio_vae": {
+        "shape_in": [2, 32, 207],
+        "shape_out": [2, 1, 165600],
+        "load_ms": 134.5,
+        "decode_ms": 678.5,
+        "repeat": 1,
+        "nan": 0,
+        "device_mib": 365.3,
+        "vram_freed_pct": 82.59
+      },
+      "video_vae_1tile": {
+        "shape_in": [1, 24, 7, 16, 16],
+        "shape_out": [1, 3, 28, 256, 256],
+        "load_ms": 1841.0,
+        "decode_ms_w60a": 2446.1,
+        "decode_ms": 673.7,
+        "speedup_vs_w60a": 3.631,
+        "rel_l2_vs_scalar_fp32": 2.4e-6,
+        "projected_105_tiles_s": {"1x": 70.7, "2x": 35.7, "6x": 12.1},
+        "repeat": 1,
+        "nan": 0,
+        "device_gib": 9.37,
+        "vram_freed_pct": 99.98
+      }
+    },
+    "e2e_2x_repeat_parity_steps2": {
+      "cards": ["0000:03:00.0", "0000:23:00.0"],
+      "split": 25,
+      "width": 960,
+      "height": 544,
+      "frames": 124,
+      "steps": 2,
+      "tokens": 46,
+      "seed": 42,
+      "r1": {
+        "load_ms": 15875.47,
+        "te_load_ms": 4888.41,
+        "dit_load_ms": 7132.93,
+        "vae_load_ms": 3854.13,
+        "te_ms": 549.91,
+        "dit_ms": 31948.25,
+        "vvae_ms": 38269.15,
+        "avae_ms": 692.58,
+        "mux_ms": 1382.74,
+        "total_ms": 89683.90,
+        "vmhwm_mib": 2050.00,
+        "vram_freed_pct": 99.660,
+        "l0_launches": 500
+      },
+      "r2": {
+        "dit_ms": 32135.94,
+        "vvae_ms": 38444.00,
+        "avae_ms": 693.55,
+        "total_ms": 90072.95,
+        "vram_freed_pct": 99.660
+      },
+      "all_5_sha256_equal": true,
+      "sha256": {
+        "video_latents": "80c02d8e0a5b48eb7d133cae9343f2eeb6d141a952de7eaf920c00b70760ac9e",
+        "audio_latents": "bf2167dc70edd0a450c7d3c722c47bb04c5166bd4e251dcde0b8471a1d7bc383",
+        "rgb24": "813439b0e2b21f6f6ff67a08ef2d53cd4179b5232c19b52a24d32ec0a9c5fa2a",
+        "wav": "f08f5209c4eaf050c9ea1ef32dcad4885f8688f8b35f250a49ad47058fd1e36a",
+        "mp4": "28155db926da3f50ce49ecbc1ca8efc3c333710c021c2698164b270157315e16"
+      },
+      "ffprobe": {
+        "video": "h264 960x544 24/1 124 frames",
+        "audio": "aac 32000Hz stereo 163 frames"
+      },
+      "new_gpu_faults": 0
+    },
+    "e2e_6x_duet_3clips_50nfe": {
+      "cards": ["0000:03:00.0", "0000:23:00.0", "0000:43:00.0", "0000:83:00.0", "0000:a3:00.0", "0000:e3:00.0"],
+      "mode": "duet (3 concurrent 2-card pairs, sequential within each pair, split=25)",
+      "clips": 3,
+      "width": 960,
+      "height": 544,
+      "frames": 124,
+      "steps": 50,
+      "tokens": 46,
+      "seeds": [42, 43, 44],
+      "load_ms": 37399.52,
+      "te_load_ms": 4906.80,
+      "dit_load_ms": 20040.20,
+      "vae_load_ms": 12452.51,
+      "te_ms": 1644.06,
+      "dit_ms": 839416.74,
+      "vvae_ms": 51138.19,
+      "avae_ms": 2128.27,
+      "mux_ms": 4615.23,
+      "total_ms": 938097.35,
+      "per_clip_s": 312.699,
+      "job_dit_ms": [803801.55, 816393.00, 839399.19],
+      "vmhwm_mib": 2226.02,
+      "vram_freed_pct": 99.658,
+      "l0_launches": 37500,
+      "mp4_sha256": [
+        "2acdafb8527a0ddd90939c78f5404424824a82c33ca78673da07745f7fbba044",
+        "cc12fa44956df23af42a8f877b6b8a3040f418055e7ee88a4713a2cf517da4e7",
+        "5251bc0bf715c2a13f9e8232827f62ef782179aea5a27bec3171b70d6064ed61"
+      ],
+      "ffprobe_all_3_valid": true,
+      "new_gpu_faults": 0
+    }
+  },
+  "legacy_comparison": {
+    "legacy_2x_seq_dit_s": 800.8,
+    "arcane_2x_pair0_50nfe_dit_s": 803.8,
+    "arcane_2x_steps2_projected_50nfe_dit_s": 798.7,
+    "legacy_2x_persistent_fp32_vvae_s": 41.1,
+    "arcane_2x_fp32_vvae_s": 38.27,
+    "arcane_2x_vvae_speedup": 1.074,
+    "legacy_2x_staggered_duet_s_per_clip": 396.625,
+    "arcane_6x_3pair_duet_s_per_clip": 312.699,
+    "arcane_6x_vs_legacy_2x_duet_throughput_ratio": 1.268,
+    "note": "Legacy 396.625 s/clip used 2x B70 cross-stage staggered duet (2 processes ping-ponging Stage 0 / Stage 1). Arcane Wave-60B uses 3 concurrent 2-card pairs on 6x B70 without intra-pair Stage-0/Stage-1 ping-pong; adding intra-pair ping-pong is estimated to reach ~390-410 s/clip on 2x and ~135-155 s/clip on 6x."
+  },
+  "gates": {
+    "test_minimax_h3_m1_cpu": "16/16 PASS (ASan/UBSan)",
+    "test_minimax_h3_dit_m2_cpu": "40/40 PASS (ASan/UBSan)",
+    "test_minimax_h3_vae_cpu": "931/931 PASS, 33 expected throws (ASan/UBSan)",
+    "test_minimax_h3_cli_http": "17/17 OK",
+    "test_ltx25_cli_http": "20/20 OK",
+    "env_check_strict_allowlist": {"ok": true, "scanned": 88, "violations": 0, "stale": 0},
+    "check_doc_links_broken": 0
+  },
+  "audits": {
+    "track_b_carbon_pro": "0 P0 / 1 P1 / 4 P2 — all fixed",
+    "track_c_carbon_pro": "0 P0 / 4 P1 / 12 P2 — all 4 P1s and clean P2s fixed",
+    "track_a_b_astra_6_3": "0 P0 / 2 P1 / 3 P2 — safety/overflow/guard fixes applied; native_exp2 documented (rel_l2=2.4e-6 vs scalar FP32)"
+  }
+}

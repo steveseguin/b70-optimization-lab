@@ -4,7 +4,7 @@
 // models/minimax_h3_video_vae_tu.cpp — compiles the MiniMax-H3 FP32 video VAE decoder (kernels and runner).
 // Independent of every other model TU.
 //
-// Kernels: 7 (limit: fewer than 20). Strict FP32, zero environment reads.
+// Kernels: 9 (limit: fewer than 20). Strict FP32, zero environment reads.
 //   1. SgemmKernel               SLM register-tiled FP32 SGEMM BM=64 BN=64 BK=16, bounds-checked tails, bias, optional SiLU
 //   2. FlashAttnHd64Kernel       tiled FP32 FlashAttention for head_dim=64, online softmax, explicit j==0 init (no -inf)
 //   3. NormKernel                RMSNorm (with or without weight) and LayerNorm (weight + bias)
@@ -12,12 +12,19 @@
 //   5. GluKernel                 SwiGLU on [rows, 2*ffn]: silu(second half gate) * first half value
 //   6. LayerScaleResidualKernel  x[row, col] += y[row, col] * scale[col]
 //   7. PackLatentKernel          NCTHW tile gather -> channel-last [tokens, C] with optional latent denormalization
+//   8. SgemmTileKernel           ESIMD FP32 SGEMM, 12x64 register tile, 2D block loads (default when aligned64 and act == 0)
+//   9. FlashAttnTileKernel       ESIMD FP32 FlashAttention for head_dim=64, 8 queries x 16 keys (default when aligned64)
+// Kernels 1 and 2 are the fallback for unaligned buffers or unsupported shapes. 8 and 9 fuse mul+add into mad (FP32 with one
+// rounding), and 9 uses hardware exp2 (native_exp2, ~4 ULP) on scaled deltas, so results can differ from 1 and 2 in the last bits.
 
 #include "minimax_h3_video_vae.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
+#include <sycl/ext/intel/experimental/fp_control_kernel_properties.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 namespace b70::minimax_h3 {
@@ -181,6 +188,169 @@ struct FlashAttnHd64Kernel {
     }
 };
 
+namespace es = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+
+struct Esimd128 {
+    auto get(syclex::properties_tag) const { return syclex::properties{syclix::grf_size<128>}; }
+};
+
+// ESIMD flushes FP32 denormals unless asked. This is the attribute behind fp_control<>, which oneAPI refuses on kernel functors.
+constexpr syclix::fp_mode kIeeeFp = syclix::fp_mode::round_to_nearest | syclix::fp_mode::denorm_allow;
+
+// 12 rows x 64 outputs per thread, no SLM, no barrier. Surface sizes are minus-1 encoded; the hardware zero-fills reads
+// and drops writes outside the surface, which covers every M / N / K tail.
+struct SgemmTileKernel : Esimd128 {
+    static constexpr int MT = 12, NB = 4, NT = NB * 16, KT = 8, WG = 16;
+    const float* a;
+    const float* w;
+    const float* bias;
+    float* out;
+    int m, n, k, num_m, num_n, band;
+
+    [[__sycl_detail__::add_ir_attributes_function("sycl-floating-point-control", kIeeeFp)]]
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int g = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+        const int bi = g / (num_m * band), first = bi * band;
+        const int width = (num_n - first < band) ? num_n - first : band;
+        const int inside = g - bi * num_m * band;
+        const int n0 = (first + inside % width) * NT;
+        const int m0 = ((inside / width) * WG + lid) * MT;
+        if (m0 >= m) return;
+        const int kp = k * 4 - 1, np = n * 4 - 1;
+
+        es::simd<float, MT * NT> acc = 0.0f;
+        for (int k0 = 0; k0 < k; k0 += KT) {
+            es::simd<float, MT * KT> at = esx::lsc_load_2d<float, KT, MT>(a, kp, m - 1, kp, k0, m0);
+            es::simd<float, NT * KT> wt; // [c][kk][16 outputs]
+#pragma unroll
+            for (int c = 0; c < NB; ++c)
+                wt.select<128, 1>(c * 128) = esx::lsc_load_2d<float, 8, 16, 1, true>(w, kp, n - 1, kp, k0, n0 + c * 16);
+#pragma unroll
+            for (int kk = 0; kk < KT; ++kk)
+#pragma unroll
+                for (int r = 0; r < MT; ++r)
+#pragma unroll
+                    for (int c = 0; c < NB; ++c)
+                        acc.select<16, 1>(r * NT + c * 16) +=
+                            at.replicate_w<16, 1>(r * KT + kk) * wt.select<16, 1>(c * 128 + kk * 16);
+        }
+
+#pragma unroll
+        for (int c = 0; c < NB; ++c) {
+            if (n0 + c * 16 >= n) continue;
+            es::simd<float, 16> bv = 0.0f;
+            if (bias) bv = esx::lsc_load_2d<float, 16, 1>(bias, np, 0, np, n0 + c * 16, 0);
+            es::simd<float, 128> hi;
+            es::simd<float, 64> lo;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) hi.select<16, 1>(r * 16) = acc.select<16, 1>(r * NT + c * 16) + bv;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) lo.select<16, 1>(r * 16) = acc.select<16, 1>((r + 8) * NT + c * 16) + bv;
+            esx::lsc_store_2d<float, 16, 8>(out, np, m - 1, np, n0 + c * 16, m0, hi);
+            esx::lsc_store_2d<float, 16, 4>(out, np, m - 1, np, n0 + c * 16, m0 + 8, lo);
+        }
+    }
+};
+
+// 8 queries per thread, 16 keys per softmax step, HD = 64. All FP32, no SLM, no barrier.
+struct FlashAttnTileKernel : Esimd128 {
+    static constexpr int BQ = 8, BK = 16, HD = 64, WG = 16;
+    const float* q;
+    const float* k;
+    const float* v;
+    float* out;
+    int s_len, heads, batch;
+    float scale;
+
+    [[__sycl_detail__::add_ir_attributes_function("sycl-floating-point-control", kIeeeFp)]]
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr float kLog2e = 1.4426950408889634f;
+        const int g = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+        const int head = g % heads, b = (g / heads) % batch;
+        const int m0 = ((g / (heads * batch)) * WG + lid) * BQ;
+        if (m0 >= s_len) return;
+        const size_t off = (static_cast<size_t>(b) * s_len * heads + head) * HD;
+        const float *qh = q + off, *kh = k + off, *vh = v + off;
+        float* oh = out + off;
+        const int wb = HD * 4 - 1, hb = s_len - 1, pb = heads * HD * 4 - 1;
+
+        es::simd<float, BQ * HD> qt, acc = 0.0f; // [t][query][16 channels]
+#pragma unroll
+        for (int t = 0; t < 4; ++t) qt.select<128, 1>(t * 128) = esx::lsc_load_2d<float, 16, 8>(qh, wb, hb, pb, t * 16, m0);
+        es::simd<float, BQ> top = 0.0f, sum = 0.0f;
+        const es::simd<int, 16> lane(0, 1);
+
+        for (int j0 = 0; j0 < s_len; j0 += BK) {
+            es::simd<float, BQ * BK> s = 0.0f;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                es::simd<float, 128> kt = esx::lsc_load_2d<float, 8, 16, 1, true>(kh, wb, hb, pb, d * 8, j0);
+#pragma unroll
+                for (int dd = 0; dd < 8; ++dd)
+#pragma unroll
+                    for (int r = 0; r < BQ; ++r)
+                        s.select<16, 1>(r * 16) +=
+                            qt.replicate_w<16, 1>((d / 2) * 128 + r * 16 + (d % 2) * 8 + dd) * kt.select<16, 1>(dd * 16);
+            }
+            const es::simd_mask<16> live = (lane + j0) < s_len;
+#pragma unroll
+            for (int r = 0; r < BQ; ++r) {
+                es::simd<float, 16> x = s.select<16, 1>(r * 16) * scale;
+                x.merge(std::numeric_limits<float>::lowest(), !live);
+                const float mx = es::hmax<float>(x), old = top[r];
+                const float now = (j0 == 0 || mx > old) ? mx : old;
+                const float keep = j0 == 0 ? 0.0f : static_cast<float>(es::exp2((old - now) * kLog2e));
+                es::simd<float, 16> p = es::exp2(es::simd<float, 16>((x - now) * kLog2e));
+                p.merge(0.0f, !live);
+                sum[r] = sum[r] * keep + es::reduce<float>(p, std::plus<>());
+                top[r] = now;
+                s.select<16, 1>(r * 16) = p;
+#pragma unroll
+                for (int t = 0; t < 4; ++t) acc.select<16, 1>(t * 128 + r * 16) *= keep;
+            }
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                es::simd<float, 256> vt = esx::lsc_load_2d<float, 16, 16>(vh, wb, hb, pb, t * 16, j0);
+#pragma unroll
+                for (int j = 0; j < BK; ++j)
+#pragma unroll
+                    for (int r = 0; r < BQ; ++r)
+                        acc.select<16, 1>(t * 128 + r * 16) += s.replicate_w<16, 1>(r * 16 + j) * vt.select<16, 1>(j * 16);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            es::simd<float, 128> o;
+#pragma unroll
+            for (int r = 0; r < BQ; ++r) o.select<16, 1>(r * 16) = acc.select<16, 1>(t * 128 + r * 16) * (1.0f / static_cast<float>(sum[r]));
+            esx::lsc_store_2d<float, 16, 8>(oh, wb, hb, pb, t * 16, m0, o);
+        }
+    }
+};
+
+inline bool aligned64(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0; }
+
+inline bool sgemm_tile_ok(const float* a, const float* w, const float* bias, const float* out, int m, int n, int k, int act) {
+    constexpr int kMax = 1 << 22; // 2D surfaces: at most 2^24 bytes wide, at least 64, pitch a multiple of 16
+    return act == 0 && a != nullptr && w != nullptr && out != nullptr && m > 0 && m <= kMax && n >= 16 && n <= kMax &&
+           k >= 16 && k <= kMax && n % 4 == 0 && k % 4 == 0 && aligned64(a) && aligned64(w) &&
+           (bias == nullptr || aligned64(bias)) && aligned64(out);
+}
+
+inline bool flash_attn_tile_ok(const float* q, const float* k, const float* v, const float* out, int batch, int s_len, int heads) {
+    constexpr int kMaxS = 1 << 24;
+    constexpr int kMaxH = 1 << 16; // heads * 64 * 4 <= 2^24 bytes
+    using K = FlashAttnTileKernel;
+    if (q == nullptr || k == nullptr || v == nullptr || out == nullptr) return false;
+    if (!aligned64(q) || !aligned64(k) || !aligned64(v) || !aligned64(out)) return false;
+    if (batch <= 0 || s_len <= 0 || s_len > kMaxS || heads <= 0 || heads > kMaxH) return false;
+    const uint64_t bh = static_cast<uint64_t>(batch) * static_cast<uint64_t>(heads);
+    const uint64_t qb = (static_cast<uint64_t>(s_len) + K::BQ * K::WG - 1) / (K::BQ * K::WG);
+    const uint64_t max_groups = static_cast<uint64_t>(std::numeric_limits<int>::max()) / K::WG;
+    return bh <= max_groups && qb <= max_groups / std::max<uint64_t>(bh, 1);
+}
+
 // mode: 0 = RMSNorm with weight, 1 = RMSNorm without weight, 2 = LayerNorm with weight and bias. In-place x == out is safe.
 struct NormKernel : Spmd128 {
     const float* x;
@@ -305,22 +475,53 @@ struct PackLatentKernel : Spmd128 {
 // Launch helpers (in-order queue, no wait inside; caller waits and checks latch)
 // ---------------------------------------------------------------------------------------------------------------------
 void run_sgemm(sycl::queue& q, const float* a, const float* w, const float* bias, float* out, int m, int n, int k, int act = 0) {
-    const size_t gn = static_cast<size_t>((n + 63) / 64), gm = static_cast<size_t>((m + 63) / 64);
+    video_vae_detail::check(a != nullptr && w != nullptr && out != nullptr && m > 0 && n > 0 && k > 0,
+                            "invalid SGEMM arguments");
+    if (sgemm_tile_ok(a, w, bias, out, m, n, k, act)) {
+        using K = SgemmTileKernel;
+        const int num_m = (m + K::MT * K::WG - 1) / (K::MT * K::WG), num_n = (n + K::NT - 1) / K::NT;
+        // Keep one band of W near 8 MiB so it stays in L2 while M is walked.
+        const int band = static_cast<int>(std::clamp<int64_t>((int64_t{8} << 20) / (int64_t{K::NT} * k * 4), 1, num_n));
+        const size_t groups = static_cast<size_t>(num_m) * num_n;
+        if (groups <= static_cast<size_t>(std::numeric_limits<int>::max()) / K::WG) {
+            q.parallel_for(sycl::nd_range<1>(groups * K::WG, K::WG), K{{}, a, w, bias, out, m, n, k, num_m, num_n, band});
+            return;
+        }
+    }
+    const uint64_t gn = (static_cast<uint64_t>(n) + 63) / 64;
+    const uint64_t gm = (static_cast<uint64_t>(m) + 63) / 64;
+    const uint64_t total_wi = video_vae_detail::checked_mul_u64(
+        video_vae_detail::checked_mul_u64(gm, gn, "SGEMM grid"), 128, "SGEMM work-items");
     q.submit([&](sycl::handler& h) {
         SgemmKernel kern{{}, a, w, bias, out, m, n, k, act, sycl::local_accessor<float, 1>(64 * 16, h),
                          sycl::local_accessor<float, 1>(64 * 17, h)};
-        h.parallel_for(sycl::nd_range<1>(gm * gn * 128, 128), kern);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total_wi), 128), kern);
     });
 }
 
 void run_flash_attn_hd64(sycl::queue& q, const float* query, const float* key, const float* value, float* out, int batch, int s_len,
                          int heads) {
-    const int q_blocks = (s_len + 15) / 16;
+    video_vae_detail::check(query != nullptr && key != nullptr && value != nullptr && out != nullptr &&
+                                batch > 0 && s_len > 0 && heads > 0,
+                            "invalid FlashAttention arguments");
     const float scale = 1.0f / std::sqrt(64.0f);
+    if (flash_attn_tile_ok(query, key, value, out, batch, s_len, heads)) {
+        using K = FlashAttnTileKernel;
+        const size_t qb = (static_cast<size_t>(s_len) + K::BQ * K::WG - 1) / (K::BQ * K::WG);
+        const size_t groups = qb * static_cast<size_t>(batch) * static_cast<size_t>(heads);
+        q.parallel_for(sycl::nd_range<1>(groups * K::WG, K::WG), K{{}, query, key, value, out, s_len, heads, batch, scale});
+        return;
+    }
+    const uint64_t bh = video_vae_detail::checked_mul_u64(static_cast<uint64_t>(batch), static_cast<uint64_t>(heads), "FA batch*heads");
+    video_vae_detail::check(s_len <= std::numeric_limits<int>::max() - 15 && bh <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
+                            "invalid FlashAttention dimensions");
+    const uint64_t q_blocks = (static_cast<uint64_t>(s_len) + 15) / 16;
+    const uint64_t total_wi = video_vae_detail::checked_mul_u64(
+        video_vae_detail::checked_mul_u64(q_blocks, bh, "FA grid"), 256, "FA work-items");
     q.submit([&](sycl::handler& h) {
         FlashAttnHd64Kernel kern{query, key, value, out, s_len, heads, batch, scale, sycl::local_accessor<float, 1>(32 * 64, h),
                                  sycl::local_accessor<float, 1>(32 * 64, h)};
-        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(q_blocks) * batch * heads * 256, 256), kern);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(total_wi), 256), kern);
     });
 }
 
@@ -425,8 +626,10 @@ MiniMaxH3VideoVaeRunner::MiniMaxH3VideoVaeRunner(const sycl::queue& queue, const
     std::map<std::string, size_t> offset_by_name;
     uint64_t total_weight_floats = 0;
     for (size_t i = 0; i < specs.size(); ++i) {
+        // 2D block loads need 64-byte bases; post_quant_conv (600 floats) would shift every later tensor by 32 bytes.
+        total_weight_floats = video_vae_detail::checked_add_u64(total_weight_floats, 15, "video VAE weight padding") & ~uint64_t{15};
         offset_by_name.emplace(specs[i].name, static_cast<size_t>(total_weight_floats));
-        total_weight_floats += bound[i].tensor->elems;
+        total_weight_floats = video_vae_detail::checked_add_u64(total_weight_floats, bound[i].tensor->elems, "video VAE weights");
     }
 
     const int D = cfg_.dim(), C = cfg_.latent_channels, FF = cfg_.ffn_inner(), POD = cfg_.proj_out_dim();

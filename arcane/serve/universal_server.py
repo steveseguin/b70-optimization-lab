@@ -8856,6 +8856,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "(default ./video_outputs)")
     ap.add_argument("--video-binary", default="", metavar="PATH",
                     help="Optional path to standalone arcane_ltx25 (default: beside --engine-bin or on PATH)")
+    ap.add_argument("--video-minimax-h3-binary", default="", metavar="PATH",
+                    help="Optional path to standalone arcane_minimax_h3 (default: beside --video-binary or --engine-bin, or on PATH)")
+    ap.add_argument("--video-minimax-h3-model-dir", default="", metavar="DIR",
+                    help="Optional MiniMax-H3 model directory override (default: --video-model-dir)")
+    ap.add_argument("--video-vae-dir", default="", metavar="DIR",
+                    help="Optional MiniMax-H3 official VAE directory passed as --vae-dir (default: colocated with model)")
     ap.add_argument("--video-timeout", type=float, default=3600.0, metavar="SECONDS",
                     help="Timeout in seconds for one arcane_ltx25 subprocess run (default: 3600)")
     return ap
@@ -9540,7 +9546,8 @@ _VIDEO_GENERATION_LOCK = threading.Lock()
 _VIDEO_BODY_MAX_BYTES = 4 * 1024 * 1024
 _VIDEO_ALLOWED_FIELDS = frozenset({
     "tokens", "tokens_file", "prompt", "model", "width", "height", "frames", "fps", "seed",
-    "devices", "out", "output", "output_prefix", "no_256grf", "no_audio_overlap", "no_mp4",
+    "devices", "cards", "steps", "duet", "out", "output", "output_prefix",
+    "no_256grf", "no_audio_overlap", "no_mp4",
 })
 
 
@@ -9556,11 +9563,23 @@ def _video_no_raw_traversal(raw: str) -> bool:
     return "\x00" not in raw and ".." not in re.split(r"[/\\]", raw)
 
 
-def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Path) -> dict[str, Any]:
+def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Path,
+                            extra_model_dirs: tuple[Path, ...] = ()) -> dict[str, Any]:
     unknown = sorted(set(req) - _VIDEO_ALLOWED_FIELDS)
     if unknown:
         raise ValueError(f"unknown video request field(s): {', '.join(unknown)}")
     out_params: dict[str, Any] = {"model": "ltx-2.5"}
+    if "model" in req and req["model"] is not None:
+        if not isinstance(req["model"], str):
+            raise ValueError("model must be a string")
+        mkey = req["model"].strip().lower()
+        if mkey in ("ltx-2.5", "ltx2.5", "ltx25-video"):
+            out_params["model"] = "ltx-2.5"
+        elif mkey in ("minimax-h3", "minimax_h3", "h3-video"):
+            out_params["model"] = "minimax-h3"
+        else:
+            raise ValueError(f"unsupported video model: {req['model']}")
+    is_h3 = out_params["model"] == "minimax-h3"
 
     for name, lo, hi in (("width", 64, 4096), ("height", 64, 4096), ("frames", 1, 65536)):
         if name in req and req[name] is not None:
@@ -9568,17 +9587,29 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
             if type(val) is not int or not lo <= val <= hi:
                 raise ValueError(f"{name} must be an integer between {lo} and {hi}")
             out_params[name] = val
+    if is_h3:
+        for dim in ("width", "height"):
+            if dim in out_params and out_params[dim] % 32 != 0:
+                raise ValueError(f"{dim} must be a multiple of 32 for minimax-h3")
+        if "frames" in out_params and not 120 <= out_params["frames"] <= 345:
+            raise ValueError("frames must be between 120 and 345 (snaps to <= 360 via 17n+5) for minimax-h3")
     if "fps" in req and req["fps"] is not None:
         fps = req["fps"]
         if type(fps) is not int or not 0 < fps <= 240:
             raise ValueError("fps must be an integer in (0, 240]")
-        out_params["fps"] = fps
+        if is_h3:
+            if fps != 24:
+                raise ValueError("minimax-h3 runs at a fixed 24 fps")
+        else:
+            out_params["fps"] = fps
     if "seed" in req and req["seed"] is not None:
         seed = req["seed"]
         if type(seed) is not int or not 0 <= seed <= (1 << 63) - 1:
             raise ValueError("seed must be a non-negative integer")
         out_params["seed"] = seed
     if "devices" in req and req["devices"] is not None:
+        if is_h3:
+            raise ValueError("use cards (PCI BDFs) instead of devices for minimax-h3")
         dev = req["devices"]
         if isinstance(dev, str):
             parts = [p.strip() for p in dev.split(",")]
@@ -9589,17 +9620,51 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
             out_params["devices"] = ",".join(str(d) for d in dev)
         else:
             raise ValueError("devices must be a comma-separated list of ASCII non-negative integers")
-    for name in ("no_256grf", "no_audio_overlap", "no_mp4"):
+    if "cards" in req and req["cards"] is not None:
+        if not is_h3:
+            raise ValueError("cards is only supported for minimax-h3")
+        raw_cards = req["cards"]
+        if isinstance(raw_cards, list) and all(isinstance(c, str) for c in raw_cards):
+            cand = ",".join(raw_cards)
+        elif isinstance(raw_cards, str):
+            cand = raw_cards
+        else:
+            raise ValueError("cards must be a comma-separated string or list of PCI BDF strings")
+        parts = [p.strip() for p in cand.split(",")]
+        bdf_re = re.compile(r"^(?:([0-9A-Fa-f]{1,4}):)?([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{1,2})\.([0-7])$")
+        canon: list[str] = []
+        seen_bdf: set[str] = set()
+        for p in parts:
+            m = bdf_re.fullmatch(p)
+            if not m:
+                raise ValueError("cards must be comma-separated PCI BDF strings such as 0000:03:00.0")
+            dom = int(m.group(1), 16) if m.group(1) else 0
+            key = f"{dom:04x}:{int(m.group(2), 16):02x}:{int(m.group(3), 16):02x}.{m.group(4)}"
+            if key in seen_bdf:
+                raise ValueError(f"duplicate PCI BDF in cards: {key}")
+            seen_bdf.add(key)
+            canon.append(key)
+        if not canon or len(canon) > 32:
+            raise ValueError("cards must contain 1 to 32 unique PCI BDF strings")
+        out_params["cards"] = ",".join(canon)
+    for name in ("no_256grf", "no_audio_overlap", "no_mp4", "duet"):
         if name in req and req[name] is not None:
             if type(req[name]) is not bool:
                 raise ValueError(f"{name} must be a boolean")
             out_params[name] = req[name]
         else:
             out_params[name] = False
-    if "model" in req and req["model"] is not None:
-        if not isinstance(req["model"], str):
-            raise ValueError("model must be a string")
-        out_params["model"] = req["model"]
+    if not is_h3 and out_params["duet"]:
+        raise ValueError("duet is only supported for minimax-h3")
+    if is_h3 and out_params["duet"] and "cards" in out_params and len(out_params["cards"].split(",")) % 2 != 0:
+        raise ValueError("duet requires an even number of cards")
+    if "steps" in req and req["steps"] is not None:
+        steps = req["steps"]
+        if type(steps) is not int or not 1 <= steps <= 200:
+            raise ValueError("steps must be an integer in [1, 200]")
+        if not is_h3:
+            raise ValueError("steps is only supported for minimax-h3")
+        out_params["steps"] = steps
     if req.get("prompt") is not None:
         raise ValueError("prompt is not supported by this endpoint; pass pre-tokenized tokens or tokens_file")
 
@@ -9607,11 +9672,12 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
     tokens_file = req.get("tokens_file")
     if (tokens is None) == (tokens_file is None):
         raise ValueError("provide exactly one of tokens or tokens_file")
-    allowed_roots = (output_dir.resolve(), model_dir.resolve())
+    allowed_roots = tuple(dict.fromkeys([output_dir.resolve(), model_dir.resolve(), *[p.resolve() for p in extra_model_dirs]]))
+    vocab_limit = 151936 if is_h3 else 262144
     if tokens is not None:
         if (not isinstance(tokens, list) or not tokens or len(tokens) > 32768
-                or any(type(t) is not int or not 0 <= t < 262144 for t in tokens)):
-            raise ValueError("tokens must be a non-empty list of non-negative token IDs below 262144")
+                or any(type(t) is not int or not 0 <= t < vocab_limit for t in tokens)):
+            raise ValueError(f"tokens must be a non-empty list of non-negative token IDs below {vocab_limit}")
         out_params["tokens"] = tokens
     else:
         if (not isinstance(tokens_file, str) or not tokens_file.strip()
@@ -9633,7 +9699,7 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
 
     out_val = next((req[k] for k in ("out", "output_prefix", "output") if req.get(k) is not None), None)
     if out_val is None:
-        prefix = (output_dir / f"ltx25-{uuid.uuid4().hex[:12]}").resolve()
+        prefix = (output_dir / f"{'h3' if is_h3 else 'ltx25'}-{uuid.uuid4().hex[:12]}").resolve()
     else:
         if not isinstance(out_val, str) or not out_val.strip() or not _video_no_raw_traversal(out_val):
             raise ValueError("output path must be non-empty and free of traversal components")
@@ -9657,6 +9723,24 @@ def _video_binary_path(spec: str | None) -> str | None:
     if found and os.path.isfile(found) and os.access(found, os.X_OK):
         return found
     return None
+
+
+def _video_minimax_h3_binary_path(spec: str | None, ltx_spec: str | None) -> str | None:
+    """Resolve arcane_minimax_h3 (explicit spec, sibling of arcane_ltx25, or PATH), requiring execute permission."""
+    if spec:
+        return _video_binary_path(spec)
+    exe_name = "arcane_minimax_h3.exe" if os.name == "nt" else "arcane_minimax_h3"
+    candidates: list[str] = []
+    if ltx_spec and (os.path.dirname(ltx_spec) or "\\" in ltx_spec):
+        candidates.append(str(Path(ltx_spec).expanduser().resolve().with_name(exe_name)))
+    resolved_ltx = _video_binary_path(ltx_spec)
+    if resolved_ltx:
+        candidates.append(str(Path(resolved_ltx).resolve().with_name(exe_name)))
+    for cand in candidates:
+        found = _video_binary_path(cand)
+        if found:
+            return found
+    return _video_binary_path("arcane_minimax_h3")
 
 
 def _video_popen_kwargs() -> dict[str, Any]:
@@ -9698,9 +9782,14 @@ def make_http_handler(
     video_output_dir: str | None = None,
     video_binary: str | None = None,
     video_timeout: float = 3600.0,
+    video_minimax_h3_binary: str | None = None,
+    video_minimax_h3_model_dir: str | None = None,
+    video_vae_dir: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
     eff_video_model_dir = str(Path(video_model_dir).expanduser().resolve()) if video_model_dir else ""
+    eff_video_h3_model_dir = str(Path(video_minimax_h3_model_dir).expanduser().resolve()) if video_minimax_h3_model_dir else ""
+    eff_video_vae_dir = str(Path(video_vae_dir).expanduser().resolve()) if video_vae_dir else ""
     eff_video_output_dir = Path(video_output_dir).expanduser().resolve() if video_output_dir else (Path.cwd() / "video_outputs").resolve()
     primary_eng = pool.primary.engine
     active_framing = (_qwen35_chat_framing(qwen35_chat_framing)
@@ -10146,7 +10235,7 @@ def make_http_handler(
                 self._json(400, {"error": {"message": "Invalid live audio JSON, query or base64"}})
 
         def _video_generations(self) -> None:
-            if not eff_video_model_dir:
+            if not eff_video_model_dir and not eff_video_h3_model_dir:
                 self._json(503, {"error": {"message": "video generation is not configured",
                                            "type": "service_unavailable"}})
                 self._discard_upload()
@@ -10184,7 +10273,14 @@ def make_http_handler(
                     self._json(400, {"error": {"message": "Request body must be a JSON object",
                                                "type": "invalid_request_error"}})
                     return
-                model_dir = Path(eff_video_model_dir)
+                raw_model = req.get("model")
+                req_is_h3 = isinstance(raw_model, str) and raw_model.strip().lower() in ("minimax-h3", "minimax_h3", "h3-video")
+                chosen_dir_str = (eff_video_h3_model_dir or eff_video_model_dir) if req_is_h3 else eff_video_model_dir
+                if not chosen_dir_str:
+                    self._json(503, {"error": {"message": "video generation is not configured for the requested model",
+                                               "type": "service_unavailable"}})
+                    return
+                model_dir = Path(chosen_dir_str)
                 try:
                     params = _validate_video_request(req, model_dir, eff_video_output_dir)
                 except ValueError as exc:
@@ -10195,9 +10291,12 @@ def make_http_handler(
                                                "type": "invalid_request_error"}})
                     return
 
-                binary = _video_binary_path(video_binary)
+                is_h3 = params["model"] == "minimax-h3"
+                bin_label = "arcane_minimax_h3" if is_h3 else "arcane_ltx25"
+                binary = (_video_minimax_h3_binary_path(video_minimax_h3_binary, video_binary)
+                          if is_h3 else _video_binary_path(video_binary))
                 if binary is None:
-                    self._json(503, {"error": {"message": "arcane_ltx25 binary is unavailable or not executable",
+                    self._json(503, {"error": {"message": f"{bin_label} binary is unavailable or not executable",
                                                "type": "service_unavailable"}})
                     return
 
@@ -10213,19 +10312,30 @@ def make_http_handler(
                     tokens_arg = params["tokens_file"]
 
                 json_path = str(prefix) + ".json"
+                cmd_model_dir = (eff_video_h3_model_dir or eff_video_model_dir) if is_h3 else eff_video_model_dir
                 cmd = [
                     binary,
-                    "--model-dir", eff_video_model_dir,
+                    "--model-dir", cmd_model_dir,
                     "--tokens-file", tokens_arg,
                     "--out", str(prefix),
                     "--json", json_path,
                 ]
-                for flag in ("devices", "width", "height", "frames", "fps", "seed"):
-                    if flag in params:
-                        cmd.extend(("--" + flag, str(params[flag])))
-                for flag in ("no_256grf", "no_audio_overlap", "no_mp4"):
-                    if params.get(flag):
-                        cmd.append("--" + flag.replace("_", "-"))
+                if is_h3:
+                    if eff_video_vae_dir:
+                        cmd.extend(("--vae-dir", eff_video_vae_dir))
+                    for flag in ("cards", "width", "height", "frames", "seed", "steps"):
+                        if flag in params:
+                            cmd.extend(("--" + flag, str(params[flag])))
+                    for flag in ("duet", "no_256grf", "no_mp4"):
+                        if params.get(flag):
+                            cmd.append("--" + flag.replace("_", "-"))
+                else:
+                    for flag in ("devices", "width", "height", "frames", "fps", "seed"):
+                        if flag in params:
+                            cmd.extend(("--" + flag, str(params[flag])))
+                    for flag in ("no_256grf", "no_audio_overlap", "no_mp4"):
+                        if params.get(flag):
+                            cmd.append("--" + flag.replace("_", "-"))
 
                 # Redirect to an unnamed temp file: child output can never deadlock a pipe or grow host RAM
                 # without bound, and only a bounded tail is read back for JSON receipt discovery.
@@ -10237,7 +10347,7 @@ def make_http_handler(
                             **_video_popen_kwargs(),
                         )
                     except OSError:
-                        self._json(503, {"error": {"message": "arcane_ltx25 failed to start",
+                        self._json(503, {"error": {"message": f"{bin_label} failed to start",
                                                    "type": "service_unavailable"}})
                         return
                     try:
@@ -10258,14 +10368,14 @@ def make_http_handler(
 
                 if rc != 0:
                     # Never echo child stdout/stderr here: it contains model, filesystem and internal paths.
-                    self._json(500, {"error": {"message": f"arcane_ltx25 exited with code {rc}",
+                    self._json(500, {"error": {"message": f"{bin_label} exited with code {rc}",
                                                "type": "server_error"}})
                     return
 
                 receipt: Any = None
                 json_file = Path(json_path)
                 try:
-                    if json_file.is_file() and json_file.stat().st_size <= 64 * 1024 * 1024:
+                    if json_file.is_file() and not json_file.is_symlink() and json_file.stat().st_size <= 64 * 1024 * 1024:
                         receipt = json.loads(json_file.read_text(encoding="utf-8"))
                 except (OSError, ValueError, RecursionError):
                     receipt = None
@@ -11354,6 +11464,8 @@ def main(argv: list[str] | None = None) -> int:
                   f"using built-in {template_source[8:]} template for arch={eng.arch}", file=sys.stderr, flush=True)
         sibling_video_bin = Path(args.engine_bin).expanduser().resolve().with_name(
             "arcane_ltx25.exe" if os.name == "nt" else "arcane_ltx25")
+        sibling_h3_bin = Path(args.engine_bin).expanduser().resolve().with_name(
+            "arcane_minimax_h3.exe" if os.name == "nt" else "arcane_minimax_h3")
         handler_cls = make_http_handler(
             pool=pool,
             tok=tok,
@@ -11378,6 +11490,9 @@ def main(argv: list[str] | None = None) -> int:
             video_output_dir=args.video_output_dir or None,
             video_binary=args.video_binary or (str(sibling_video_bin) if sibling_video_bin.is_file() else None),
             video_timeout=args.video_timeout,
+            video_minimax_h3_binary=args.video_minimax_h3_binary or (str(sibling_h3_bin) if (sibling_h3_bin.is_file() and os.access(sibling_h3_bin, os.X_OK)) else None),
+            video_minimax_h3_model_dir=args.video_minimax_h3_model_dir or None,
+            video_vae_dir=args.video_vae_dir or None,
         )
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
         if args.exit_on_replica_exhaustion:

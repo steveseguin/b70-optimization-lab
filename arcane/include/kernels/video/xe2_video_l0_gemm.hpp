@@ -68,14 +68,16 @@ constexpr L0GemmGrid l0_gemm_grid(int M, int N) {
     L0GemmGrid g;
     g.tall = true;
     const int sg_m = 64, sg_n = 32;
-    const int wg_m = 1, wg_n = (tiles(N, sg_n) >= 4) ? 4 : 1;
+    // Tall MiniMax-H3 shapes (M >= 4096) win 3.7-13.6% with 1x8 SGs/WG and M-first walk (swz=0), 0-ULP vs 1x4 swz=4.
+    const bool wide_wg = M >= 4096 && tiles(N, sg_n) >= 8;
+    const int wg_m = 1, wg_n = wide_wg ? 8 : ((tiles(N, sg_n) >= 4) ? 4 : 1);
     const int num_m = tiles(M, sg_m * wg_m), num_n = tiles(N, sg_n * wg_n);
     const int64_t linear_tiles = int64_t{num_m} * num_n;
     g.local_x = static_cast<uint32_t>(16 * wg_n);
     g.local_y = static_cast<uint32_t>(wg_m);
     g.groups_x = static_cast<uint32_t>(linear_tiles <= INT32_MAX ? num_n : 0);
     g.groups_y = static_cast<uint32_t>(linear_tiles <= INT32_MAX ? num_m : 0);
-    g.swz = num_n >= 4 ? 4 : 0;
+    g.swz = wide_wg ? 0 : (num_n >= 4 ? 4 : 0);
     return g;
 }
 
@@ -88,6 +90,8 @@ constexpr bool grid_is(int M, int N, bool tall, uint32_t lx, uint32_t ly, uint32
 static_assert(grid_is(1216, 16384, true, 64, 1, 128, 19, 4));       // stage B ff_in
 static_assert(grid_is(1216, 4096, true, 64, 1, 32, 19, 4));         // stage B ff_out
 static_assert(grid_is(304, 16384, true, 64, 1, 128, 5, 4));         // stage A ff_in
+static_assert(grid_is(19348, 5376, true, 128, 1, 21, 303, 0));      // MiniMax-H3 fc2/out (1x8, swz=0)
+static_assert(grid_is(19348, 28672, true, 128, 1, 112, 303, 0));    // MiniMax-H3 fc1 (1x8, swz=0)
 static_assert(l0_gemm_shape_ok(1216, 16384, 4096, WeightLayout::RowMajor));
 static_assert(l0_gemm_shape_ok(304, 16384, 4096, WeightLayout::RowMajor));
 static_assert(l0_gemm_shape_ok(1216, 4096, 16384, WeightLayout::Vnni16));

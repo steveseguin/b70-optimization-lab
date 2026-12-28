@@ -1540,7 +1540,130 @@ def _find_arcane_ltx25(binary_arg: str | None, *, dry_run: bool = False) -> Path
     raise ValueError("arcane_ltx25 was not found next to b70_engine; pass --binary PATH")
 
 
+def _find_arcane_minimax_h3(binary_arg: str | None, *, dry_run: bool = False) -> Path:
+    """Locate arcane_minimax_h3 next to b70_engine (or via --binary)."""
+    exe_name = "arcane_minimax_h3.exe" if WINDOWS else "arcane_minimax_h3"
+    if binary_arg:
+        found = shutil.which(binary_arg) or binary_arg
+        path = Path(found).expanduser()
+        if not dry_run and (not path.is_file() or (not WINDOWS and not os.access(path, os.X_OK))):
+            raise ValueError(f"--binary requires an executable arcane_minimax_h3 binary: {path}")
+        return path
+
+    candidates: list[Path] = []
+    if env_bin := os.environ.get("B70_UNIVERSAL_ENGINE_BIN"):
+        env_path = Path(env_bin).expanduser()
+        candidates.extend((env_path.resolve().parent / exe_name, env_path.absolute().parent / exe_name))
+    for env_dir in ("B70_UNIVERSAL_ENGINE_DIR", "B70_ENGINE_DIR"):
+        if val := os.environ.get(env_dir):
+            root = Path(val).expanduser()
+            candidates.extend((root / "bin" / exe_name, root / exe_name))
+    try:
+        if univ_root := find_installed_universal_engine():
+            candidates.append(univ_root / "bin" / exe_name)
+            candidates.append(universal_engine_binary(univ_root).parent / exe_name)
+    except Exception:
+        pass
+    if b70_bin := shutil.which("b70_engine"):
+        b70_path = Path(b70_bin).expanduser()
+        candidates.extend((b70_path.resolve().parent / exe_name, b70_path.absolute().parent / exe_name))
+    if path_bin := shutil.which("arcane_minimax_h3"):
+        candidates.append(Path(path_bin))
+
+    for cand in candidates:
+        if cand.is_file() and (WINDOWS or os.access(cand, os.X_OK)):
+            return cand.resolve()
+    if dry_run:
+        return Path(exe_name)
+    raise ValueError("arcane_minimax_h3 was not found next to b70_engine; pass --binary PATH")
+
+
+def _cmd_video_minimax_h3(args: argparse.Namespace) -> int:
+    for label, value in (("--model-dir", args.model_dir), ("--out", args.out)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{label} must be a non-empty path")
+    if not args.tokens_file and not args.jobs_file:
+        raise ValueError("give exactly one of --tokens-file or --jobs-file")
+    if args.vae_dir is not None and not args.vae_dir.strip():
+        raise ValueError("--vae-dir must be a non-empty path")
+    for label, value in (("--width", args.width), ("--height", args.height), ("--frames", args.frames)):
+        if value is not None and value <= 0:
+            raise ValueError(f"{label} must be a positive integer")
+    for label, value in (("--width", args.width), ("--height", args.height)):
+        if value is not None and value % 32 != 0:
+            raise ValueError(f"{label} for minimax-h3 must be a multiple of 32")
+    if args.frames is not None and not (120 <= args.frames <= 345):
+        raise ValueError("--frames for minimax-h3 must be in [120, 345] (snaps to <= 360 via 17n+5)")
+    if args.steps is not None and not (1 <= args.steps <= 200):
+        raise ValueError("--steps for minimax-h3 must be in [1, 200]")
+    if args.seed is not None and args.seed < 0:
+        raise ValueError("--seed must be a non-negative integer")
+    if args.devices is not None:
+        raise ValueError("minimax-h3 selects cards with --cards BDF,... instead of --devices")
+    if args.fps is not None:
+        raise ValueError("minimax-h3 runs at a fixed 24 fps; omit --fps")
+    if args.no_audio_overlap:
+        raise ValueError("--no-audio-overlap is only supported for --model ltx-2.5")
+
+    cards_arg = None
+    if args.cards is not None:
+        import re
+        bdf_re = re.compile(r"^(?:([0-9A-Fa-f]{1,4}):)?([0-9A-Fa-f]{1,2}):([0-9A-Fa-f]{1,2})\.([0-7])$")
+        parts = [p.strip() for p in args.cards.split(",")]
+        canon: list[str] = []
+        seen: set[str] = set()
+        for p in parts:
+            m = bdf_re.fullmatch(p)
+            if not m:
+                raise ValueError(f"--cards contains invalid PCI BDF: {p!r}")
+            dom = int(m.group(1), 16) if m.group(1) else 0
+            key = f"{dom:04x}:{int(m.group(2), 16):02x}:{int(m.group(3), 16):02x}.{m.group(4)}"
+            if key in seen:
+                raise ValueError(f"--cards contains duplicate PCI BDF: {key}")
+            seen.add(key)
+            canon.append(key)
+        if not canon:
+            raise ValueError("--cards must be a non-empty comma-separated list of PCI BDFs")
+        if args.duet and len(canon) % 2 != 0:
+            raise ValueError("--duet requires an even number of cards")
+        cards_arg = ",".join(canon)
+
+    bin_path = _find_arcane_minimax_h3(args.binary, dry_run=args.dry_run)
+    cmd = [
+        str(bin_path),
+        "--model-dir", args.model_dir,
+        "--out", args.out,
+        "--json", args.json or (args.out + ".json"),
+    ]
+    if args.tokens_file:
+        cmd.extend(("--tokens-file", args.tokens_file))
+    if args.jobs_file:
+        cmd.extend(("--jobs-file", args.jobs_file))
+    for flag, value in (("--vae-dir", args.vae_dir), ("--cards", cards_arg), ("--steps", args.steps),
+                        ("--width", args.width), ("--height", args.height), ("--frames", args.frames),
+                        ("--seed", args.seed)):
+        if value is not None:
+            cmd.extend((flag, str(value)))
+    for flag, enabled in (("--duet", args.duet), ("--no-256grf", args.no_256grf), ("--no-mp4", args.no_mp4)):
+        if enabled:
+            cmd.append(flag)
+
+    if args.dry_run:
+        print(subprocess.list2cmdline(cmd) if WINDOWS else shlex.join(cmd))
+        return 0
+    return subprocess.run(cmd, shell=False).returncode
+
+
 def cmd_video(args: argparse.Namespace) -> int:
+    model = getattr(args, "model", "ltx-2.5")
+    if model == "minimax-h3":
+        return _cmd_video_minimax_h3(args)
+    if model != "ltx-2.5":
+        raise ValueError(f"unsupported video model: {model}")
+    if args.jobs_file is not None or args.vae_dir is not None or args.cards is not None:
+        raise ValueError("--jobs-file, --vae-dir and --cards require --model minimax-h3")
+    if args.duet or args.steps is not None:
+        raise ValueError("--duet and --steps require --model minimax-h3")
     for label, value in (("--model-dir", args.model_dir), ("--tokens-file", args.tokens_file), ("--out", args.out)):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{label} must be a non-empty path")
@@ -1737,10 +1860,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("-y", "--yes", action="store_true", help="Auto-confirm missing model download.")
     p_bench.set_defaults(func=cmd_bench)
 
-    p_video = sub.add_parser("video", help="Generate an LTX 2.5 audio-video clip with standalone arcane_ltx25.")
-    p_video.add_argument("--model-dir", required=True, help="Directory with the five LTX 2.5 safetensors components.")
-    p_video.add_argument("--tokens-file", required=True, help="Path to the comma-separated prompt token IDs file.")
+    p_video = sub.add_parser("video", help="Generate a video clip with standalone arcane_ltx25 or arcane_minimax_h3.")
+    p_video.add_argument("--model", choices=("ltx-2.5", "minimax-h3"), default="ltx-2.5",
+                         help="Video model to run (default: ltx-2.5).")
+    p_video.add_argument("--model-dir", required=True, help="Directory with the model's safetensors components.")
+    video_input = p_video.add_mutually_exclusive_group(required=True)
+    video_input.add_argument("--tokens-file", default=None, help="Path to the comma-separated prompt token IDs file.")
+    video_input.add_argument("--jobs-file", default=None, help="MiniMax-H3 JSONL or TSV batch jobs file (requires --model minimax-h3).")
     p_video.add_argument("--out", required=True, help="Output prefix for the generated media files.")
+    p_video.add_argument("--vae-dir", default=None, help="MiniMax-H3 official VAE directory (defaults to --model-dir).")
+    p_video.add_argument("--duet", action="store_true", help="MiniMax-H3 2-card pair ping-pong micro-batching.")
+    p_video.add_argument("--steps", type=int, default=None, help="MiniMax-H3 Euler NFE steps in 1..200 (default 50).")
+    p_video.add_argument("--cards", default=None, help="MiniMax-H3 comma-separated PCI BDFs (strict 0xE2xx cards).")
     p_video.add_argument("--devices", default=None, help="Optional comma-separated GPU indices (e.g. 0,1,2,3,4,5).")
     p_video.add_argument("--width", type=int, default=None, help="Output width in pixels (positive multiple of 64).")
     p_video.add_argument("--height", type=int, default=None, help="Output height in pixels (positive multiple of 64).")
@@ -1751,8 +1882,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_video.add_argument("--no-audio-overlap", action="store_true", help="Disable audio overlap in arcane_ltx25.")
     p_video.add_argument("--no-mp4", action="store_true", help="Do not write MP4 output.")
     p_video.add_argument("--json", default=None, metavar="PATH", help="Write JSON receipt to PATH (default <out>.json).")
-    p_video.add_argument("--dry-run", action="store_true", help="Print the arcane_ltx25 command without running it.")
-    p_video.add_argument("--binary", default=None, help="Explicit path to arcane_ltx25 binary.")
+    p_video.add_argument("--dry-run", action="store_true", help="Print the video generator command without running it.")
+    p_video.add_argument("--binary", default=None, help="Explicit path to arcane_ltx25 or arcane_minimax_h3 binary.")
     p_video.set_defaults(func=cmd_video)
 
     return parser

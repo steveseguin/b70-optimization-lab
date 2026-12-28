@@ -567,5 +567,127 @@ else
   trap - EXIT
   ls -lh "$LTX25_OUT"
 fi
+
+# Wave-60B: standalone MiniMax-H3 audio-video generator beside the engine. Links only the five disjoint
+# MiniMax-H3 TUs plus tools/arcane_minimax_h3.cpp (never the 8 LLM TUs, b70_engine or libarcane_*.so).
+# Default on; skip cleanly with B70_BUILD_MINIMAX_H3=0 or when the main source is absent (trimmed trees).
+B70_BUILD_MINIMAX_H3="${B70_BUILD_MINIMAX_H3:-1}"
+case "$B70_BUILD_MINIMAX_H3" in
+  0|1) ;;
+  *) echo "build: B70_BUILD_MINIMAX_H3 must be 0 or 1 (got '$B70_BUILD_MINIMAX_H3')" >&2; exit 2 ;;
+esac
+MINIMAX_H3_SRC_DIR="$HERE/src/models"
+MINIMAX_H3_MAIN_SRC="$HERE/tools/arcane_minimax_h3.cpp"
+MINIMAX_H3_OUT="$(dirname "$OUT")/arcane_minimax_h3"
+if [ "$B70_BUILD_MINIMAX_H3" = "0" ]; then
+  echo "==> SKIPPED arcane_minimax_h3 (B70_BUILD_MINIMAX_H3=0)"
+elif [ ! -f "$MINIMAX_H3_MAIN_SRC" ]; then
+  echo "==> SKIPPED arcane_minimax_h3 ($MINIMAX_H3_MAIN_SRC not present)"
+else
+  MINIMAX_H3_OBJ_DIR="$OBJ_DIR/minimax_h3"
+  MINIMAX_H3_LOG_DIR="$MINIMAX_H3_OBJ_DIR/logs"
+  mkdir -p "$MINIMAX_H3_LOG_DIR"
+  MINIMAX_H3_FLAGS=("${COMMON_FLAGS[@]}" -fsycl-device-code-split=per_kernel)
+  MINIMAX_H3_INCLUDE_FLAGS=("-I$HERE/src/models" "-I$HERE/include/kernels/video" "${INCLUDE_FLAGS[@]}")
+
+  minimax_h3_stamp() {
+    local src="$1" obj="$2"
+    printf 'minimax-h3-obj-stamp v1\nsrc=%s\nobj=%s\nflags=%s\nincludes=%s\nb70_cflags=%s\n%s\n' \
+      "$src" "$obj" "${MINIMAX_H3_FLAGS[*]}" "${MINIMAX_H3_INCLUDE_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
+  }
+  minimax_h3_is_fresh() {
+    local src="$1" obj="$2"
+    local dep="$obj.d" stamp="$obj.stamp"
+    [ "${B70_REUSE_OBJ:-0}" = "1" ] || return 1
+    [ -f "$obj" ] && [ -s "$obj" ] && [ -s "$dep" ] && [ -f "$stamp" ] || return 1
+    [ "$(cat "$stamp")" = "$(minimax_h3_stamp "$src" "$obj")" ] || return 1
+    local deps f
+    deps="$(python3 -c "$DEP_PARSER" "$dep" "$obj" "$src")" || return 1
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      [ -f "$f" ] && ! [ "$f" -nt "$obj" ] || return 1
+    done <<< "$deps"
+  }
+  minimax_h3_compile_one() {
+    set +e
+    local src="$1" obj="$2" log="$3"
+    rm -f "$obj.d.tmp" "$obj.tmp" "$obj.stamp.tmp" "$obj.stamp" &&
+      icpx "${MINIMAX_H3_FLAGS[@]}" "${MINIMAX_H3_INCLUDE_FLAGS[@]}" ${B70_CFLAGS:-} -MMD -MF "$obj.d.tmp" -MQ "$obj" -c "$src" -o "$obj.tmp" > "$log" 2>&1 &&
+      [ -s "$obj.tmp" ] && [ -s "$obj.d.tmp" ] &&
+      mv -f "$obj.tmp" "$obj" &&
+      mv -f "$obj.d.tmp" "$obj.d" &&
+      minimax_h3_stamp "$src" "$obj" > "$obj.stamp.tmp" &&
+      mv -f "$obj.stamp.tmp" "$obj.stamp"
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then rm -f "$obj.tmp" "$obj.d.tmp" "$obj.stamp.tmp"; fi
+    echo "$rc" > "$log.rc"
+  }
+
+  echo "==> Building standalone arcane_minimax_h3 -> $MINIMAX_H3_OUT ($SYCL_TARGETS, per_kernel split, jobs=$COMPILE_JOBS)..."
+  MINIMAX_H3_SOURCES=(
+    "$MINIMAX_H3_SRC_DIR/minimax_h3_dit_tu.cpp"
+    "$MINIMAX_H3_SRC_DIR/minimax_h3_pipeline_tu.cpp"
+    "$MINIMAX_H3_SRC_DIR/minimax_h3_te_tu.cpp"
+    "$MINIMAX_H3_SRC_DIR/minimax_h3_video_vae_tu.cpp"
+    "$MINIMAX_H3_SRC_DIR/minimax_h3_audio_vae_tu.cpp"
+    "$MINIMAX_H3_MAIN_SRC"
+  )
+  MINIMAX_H3_OBJS=()
+  MINIMAX_H3_STARTED=()
+  for src in "${MINIMAX_H3_SOURCES[@]}"; do
+    if [ ! -f "$src" ]; then
+      echo "ERROR: missing MiniMax-H3 source $src" >&2
+      exit 1
+    fi
+    obj="$MINIMAX_H3_OBJ_DIR/$(basename "${src%.cpp}").o"
+    MINIMAX_H3_OBJS+=("$obj")
+    if minimax_h3_is_fresh "$src" "$obj"; then
+      echo "==> Reusing cached $(basename "$obj") (MiniMax-H3)"
+      continue
+    fi
+    while [ "$(jobs -rp | wc -l)" -ge "$COMPILE_JOBS" ]; do wait -n || true; done
+    echo "==> Compiling MiniMax-H3 $(basename "$src") -> $(basename "$obj")..."
+    rm -f "$MINIMAX_H3_LOG_DIR/$(basename "${obj%.o}").log.rc"
+    minimax_h3_compile_one "$src" "$obj" "$MINIMAX_H3_LOG_DIR/$(basename "${obj%.o}").log" &
+    MINIMAX_H3_STARTED+=("$(basename "${obj%.o}")")
+  done
+  wait
+  minimax_h3_fail=0
+  for name in ${MINIMAX_H3_STARTED[@]+"${MINIMAX_H3_STARTED[@]}"}; do
+    log="$MINIMAX_H3_LOG_DIR/$name.log"
+    grep -vE "Compilation from IR|Build succeeded|^$" "$log" || true
+    rc=$(cat "$log.rc" 2>/dev/null || echo 1)
+    [[ "$rc" =~ ^[0-9]+$ ]] || rc=1
+    if [ "$rc" -ne 0 ]; then
+      echo "ERROR: MiniMax-H3 compilation failed for $name (exit $rc; log: $log)" >&2
+      minimax_h3_fail="$rc"
+    fi
+  done
+  [ "$minimax_h3_fail" -eq 0 ] || exit "$minimax_h3_fail"
+
+  MINIMAX_H3_TMP="$MINIMAX_H3_OUT.tmp.$$"
+  trap 'rm -f "$MINIMAX_H3_TMP"' EXIT
+  rm -f "$MINIMAX_H3_TMP"
+  set +e
+  icpx "${MINIMAX_H3_FLAGS[@]}" ${B70_CFLAGS:-} \
+    -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
+    "${MINIMAX_H3_OBJS[@]}" -ldl -o "$MINIMAX_H3_TMP" 2>&1 \
+    | grep -vE "Compilation from IR|Build succeeded|^$"
+  minimax_h3_link_rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$minimax_h3_link_rc" -ne 0 ]; then
+    rm -f "$MINIMAX_H3_TMP"
+    echo "ERROR: arcane_minimax_h3 link failed (exit $minimax_h3_link_rc)" >&2
+    exit "$minimax_h3_link_rc"
+  fi
+  if [ ! -s "$MINIMAX_H3_TMP" ] || [ ! -x "$MINIMAX_H3_TMP" ]; then
+    rm -f "$MINIMAX_H3_TMP"
+    echo "ERROR: link produced no executable for $MINIMAX_H3_OUT" >&2
+    exit 1
+  fi
+  mv -f "$MINIMAX_H3_TMP" "$MINIMAX_H3_OUT"
+  trap - EXIT
+  ls -lh "$MINIMAX_H3_OUT"
+fi
 ls -lh "$OUT"
 echo "Built unified Arcane ($OUT) successfully."

@@ -12,7 +12,8 @@ param(
     [switch]$ConfigureOnly,
     [switch]$TokenizerOnly,
     [switch]$StageRuntime,
-    [switch]$BuildLtx25
+    [switch]$BuildLtx25,
+    [switch]$BuildMinimaxH3
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -177,6 +178,13 @@ if ($BuildLtx25 -and $TokenizerOnly) {
         if (Test-Path -LiteralPath $ltxTmp) { Remove-Item -LiteralPath $ltxTmp -Force -ErrorAction SilentlyContinue }
     }
     Write-Host "Built $ltxExe"
+}
+
+# Optional standalone MiniMax-H3 generator (only when -BuildMinimaxH3 is passed). Links only the 5 MiniMax-H3 TUs.
+if ($BuildMinimaxH3 -and $TokenizerOnly) {
+    Write-Host 'SKIPPED arcane_minimax_h3.exe (-TokenizerOnly).'
+} elseif ($BuildMinimaxH3) {
+    throw 'arcane_minimax_h3 is POSIX-only today (requires pread/posix_fadvise/posix_spawnp); Windows port is not yet implemented.'
 }
 
 # Optional local deployment for shells without the oneAPI environment.

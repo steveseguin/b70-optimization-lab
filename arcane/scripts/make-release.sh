@@ -222,6 +222,13 @@ if [[ -f "$UNIV_LTX25" ]]; then
 else
   echo "==> SKIPPED bin/arcane_ltx25 ($UNIV_LTX25 missing)"
 fi
+UNIV_MINIMAX_H3="$(dirname "$(readlink -f "$ENGINE_BIN")")/arcane_minimax_h3"
+if [[ -f "$UNIV_MINIMAX_H3" ]]; then
+  cp -p "$UNIV_MINIMAX_H3" "$STAGE/bin/arcane_minimax_h3"
+  chmod 0755 "$STAGE/bin/arcane_minimax_h3"
+else
+  echo "==> SKIPPED bin/arcane_minimax_h3 ($UNIV_MINIMAX_H3 missing)"
+fi
 if [[ -f "$ENG_ROOT/share/dsp-vocab-freq.txt" ]]; then
   cp -p "$ENG_ROOT/share/dsp-vocab-freq.txt" "$STAGE/share/dsp-vocab-freq.txt"
   chmod 0644 "$STAGE/share/dsp-vocab-freq.txt"
@@ -330,6 +337,7 @@ for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; d
 done
 [[ -f "$PKG_ROOT/bin/arcane_tokenizer" ]] && check_bins+=("$PKG_ROOT/bin/arcane_tokenizer")
 [[ -f "$PKG_ROOT/bin/arcane_ltx25" ]] && check_bins+=("$PKG_ROOT/bin/arcane_ltx25")
+[[ -f "$PKG_ROOT/bin/arcane_minimax_h3" ]] && check_bins+=("$PKG_ROOT/bin/arcane_minimax_h3")
 [[ -f "$PKG_ROOT/bin/tokhelper" ]] && check_bins+=("$PKG_ROOT/bin/tokhelper")
 if [[ -d "$PKG_ROOT/bin/packs" ]]; then
   for so in "$PKG_ROOT"/bin/packs/*.so; do
@@ -349,6 +357,12 @@ for b in "${check_bins[@]}"; do
 done
 env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PKG_ROOT/lib" "$PKG_ROOT/bin/arcane" --help >/dev/null
 env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PKG_ROOT/lib" "$PKG_ROOT/bin/b70_engine" --help >/dev/null
+if [[ -f "$PKG_ROOT/bin/arcane_ltx25" ]]; then
+  env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PKG_ROOT/lib" "$PKG_ROOT/bin/arcane_ltx25" --help >/dev/null
+fi
+if [[ -f "$PKG_ROOT/bin/arcane_minimax_h3" ]]; then
+  env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PKG_ROOT/lib" "$PKG_ROOT/bin/arcane_minimax_h3" --help >/dev/null
+fi
 python3 "$PKG_ROOT/serve/universal_server.py" --help >/dev/null
 if [[ $# -eq 0 ]]; then
   echo "==> Arcane smoke-test PASSED cleanly!"
@@ -410,6 +424,7 @@ manifest = {
     "inkling_native_serve": True,
     "native_tokenizer": (stage / "bin" / "arcane_tokenizer").is_file(),
     "ltx25": (stage / "bin" / "arcane_ltx25").is_file(),
+    "minimax_h3": (stage / "bin" / "arcane_minimax_h3").is_file(),
     "tensor_parallel": [1, 2, 4, 6],
     "wide_batch_max_slots": 64,
     "continuous_wide_batching": True,
@@ -438,6 +453,7 @@ manifest = {
         "arcane": finfo("bin/arcane"),
         **({"native_tokenizer": finfo("bin/arcane_tokenizer")} if (stage / "bin" / "arcane_tokenizer").is_file() else {}),
         **({"ltx25": finfo("bin/arcane_ltx25")} if (stage / "bin" / "arcane_ltx25").is_file() else {}),
+        **({"minimax_h3": finfo("bin/arcane_minimax_h3")} if (stage / "bin" / "arcane_minimax_h3").is_file() else {}),
         **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
     },
     "server": {
@@ -485,6 +501,7 @@ for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; d
 done
 [[ -f "$UNP/bin/arcane_tokenizer" ]] && check_verify+=("$UNP/bin/arcane_tokenizer")
 [[ -f "$UNP/bin/arcane_ltx25" ]] && check_verify+=("$UNP/bin/arcane_ltx25")
+[[ -f "$UNP/bin/arcane_minimax_h3" ]] && check_verify+=("$UNP/bin/arcane_minimax_h3")
 [[ -f "$UNP/bin/tokhelper" ]] && check_verify+=("$UNP/bin/tokhelper")
 if [[ -d "$UNP/bin/packs" ]]; then
   for so in "$UNP"/bin/packs/*.so; do
