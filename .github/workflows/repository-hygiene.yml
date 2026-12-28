@@ -1122,6 +1122,11 @@ jobs:
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --strict-allowlist
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist arcane/include/kernels/registry/xetile16_v0.hpp
           python3 -B arcane/tests/test_arcane_kernel_gate.py
+      - name: Test Wave-52 Tier B ABI checker and xe-calib Markdown renderer
+        timeout-minutes: 2
+        run: |
+          python3 -B arcane/tests/tier_b_spike/test_check_tier_b_abi.py
+          python3 -B tools/xe_calib/test_xe_calib_render.py
 
   windows-engine-pipe:
     runs-on: windows-latest

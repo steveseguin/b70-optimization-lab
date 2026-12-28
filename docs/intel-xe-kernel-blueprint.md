@@ -37,8 +37,18 @@ An audit of the `77` tracked `.hpp` headers under `arcane/include/kernels/` foun
 
 Those existing headers are grandfathered via an explicit allowlist at [`arcane/tests/kernel_gate_env_allowlist.json`](../arcane/tests/kernel_gate_env_allowlist.json). **All newly graduated headers under Tier A/G1 must be transitively free of `getenv()` and `env_*()` reads** (they cannot bypass the ban by `#include`-ing a grandfathered header), enforced by [`arcane/tests/arcane_kernel_gate.py`](../arcane/tests/arcane_kernel_gate.py).
 
-### Required Tier B Feasibility Spike
-"One source → two tiers" is **unproven** for Level Zero C-ABI entry points because standard SYCL lambda kernels do not guarantee a stable argument layout. Before promising any Tier B binary ABI, run a small feasibility spike using `SYCL_EXT_ONEAPI_FREE_FUNCTION_KERNELS` (or an equivalent stable-ABI kernel export), **checking ABI/argument-layout stability across `icpx`/`ocloc` compiler upgrades** as well as a single compiler snapshot. If the spike fails, **only Tier B is affected** — Tier A and the open spec proceed unaffected.
+### Required Tier B Feasibility Spike — **Wave-52 Verdict: `GO` (with `sycl-post-link` ESIMD lowering)**
+Validated on Card 4 (`0000:a3:00.0`, `icpx 2026.1.1`, `driver 1.15.38646+7`, zero `libsycl`/`libur_` linkage in pure Level Zero host binary `libze_loader.so.1`, `TOTAL_NEW_GPU_FAULTS=0`; [`arcane/tests/tier_b_spike/`](../arcane/tests/tier_b_spike/), [`results/xe-blueprint-tierb-xecalib-wave52.md`](../results/xe-blueprint-tierb-xecalib-wave52.md)):
+- **SIMT free-function kernels (`rms_norm_row`):** `SYCL_EXT_ONEAPI_FREE_FUNCTION_KERNELS` compiles cleanly to SPIR-V → `.zebin` via both `ocloc 26.22.38646.7` and `ocloc 26.44.40734.8` (`0` spills/priv/ptmb). `.ze_info` `payload_arguments` are **byte-for-byte identical** across both `ocloc` versions (offsets `0, 8, 16, 24, 28`, `0` hidden args, `required_work_group_size: [32, 1, 1]`).
+- **ESIMD free-function kernels (`vec_scale_add`):** `icpx -fsycl-device-only` skips `sycl-post-link`, so `ocloc` rejects raw device-only ESIMD SPIR-V (`Unsupported required sub group size`). After **`sycl-post-link` lowering** (`-save-offload-code`), both `ocloc 26.22.38646.7` and `ocloc 26.44.40734.8` emit `0`-spill `.zebin`s with **identical** `.ze_info` `payload_arguments` (explicit offsets `24, 32, 40, 48`, implicit `local_size` at `0` and `private_base_stateless` at `16`; note ESIMD omits `required_work_group_size`, so `TierBPlan::validate()` enforces it).
+- **Parity & Latency (`0-ULP`, `0` bit/signed-zero/NaN/repeat mismatches across all 8 Tier B arms `imm`/`reg` × `26.22`/`26.44` × SIMT/ESIMD):**
+
+| Kernel (`N=200` burst, `reps=15`) | Tier A single | Tier B `imm` single | Tier B `reg` single | Tier A burst submit | Tier B `imm` submit | Tier B `reg` submit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SIMT `rms_norm_row` | `27.99 µs` | `16.16–16.49 µs` | `18.75–19.54 µs` | `2.16 µs/k` | `2.18–2.24 µs/k` | **`1.12–1.19 µs/k`** |
+| ESIMD `vec_scale_add` | `5.51 µs` | `7.19–9.39 µs` | `10.58–10.80 µs` | `2.01 µs/k` | `2.24 µs/k` | **`1.16–1.19 µs/k`** |
+
+- **Caveat:** Single-process-per-arm feasibility timing (not a speed verdict); ABI stability across major `icpx` upgrades (beyond `ocloc 26.22 → 26.44`) should still be re-checked by `check_tier_b_abi.py` in CI on each compiler bump. Note `arcane_zeinfo.py` ignores `spill_fill_space` (`per_thread_memory_buffers`); `check_tier_b_abi.py` enforces it.
 
 ### Tier B Operation Surface
 - Start with canonical standalone ops (for easy drop-in) plus **one** coarse fused span proven with a real consumer.
@@ -157,7 +167,7 @@ Split execution correctness from machine-specific operating guardrails so foreig
    - Defer PyTorch/`vLLM-XPU` adapters until the contract survives `llama.cpp`.
 4. **Companion Open Tooling:**
    - Live static/CI gate: [`arcane/tests/arcane_kernel_gate.py`](../arcane/tests/arcane_kernel_gate.py) + [`arcane/tests/kernel_gate_env_allowlist.json`](../arcane/tests/kernel_gate_env_allowlist.json) + [`arcane/tests/arcane_zeinfo.py`](../arcane/tests/arcane_zeinfo.py).
-   - Promote the `b70_hw_calib` methodology (whose verified measurements already populate [`playbook/hardware/intel-bmg-g31.md`](../playbook/hardware/intel-bmg-g31.md)) into a portable in-repo `xe-calib` tool.
+   - Promote the `b70_hw_calib` methodology (whose verified measurements already populate [`playbook/hardware/intel-bmg-g31.md`](../playbook/hardware/intel-bmg-g31.md)) into the portable in-repo [`tools/xe_calib/`](../tools/xe_calib/README.md) tool (**DONE in Wave-52** — `bmg_g31` & `bmg_g21` `0/0/0` spills, `xe-calib.v1`, auto VRAM/PCIe safety clamps, Markdown renderer).
    - Hardware-decoupled `playbook/` (`PATTERNS.md`, `ANTI-PATTERNS.md`, `hardware/<arch>.md`).
 
 ---
