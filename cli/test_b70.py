@@ -4438,12 +4438,17 @@ class TestArcaneV21Catalog(unittest.TestCase):
     """Wave-38: v2.6 runtime release pin, muse-glimmer capability gate, and DeepSeek-V4.1-Flash-1214 entries."""
 
     def test_v21_release_and_dsv41_1214_entries(self):
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.6-universal")
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.7-universal")
         self.assertEqual(
             catalog.B70_RUNTIME_RELEASE["asset_sha256"],
-            "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723",
+            "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5",
         )
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 87585748)
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 93549117)
+        v27_caps = catalog.ARCANE_ARCHIVE_CAPS[
+            ("arcane-v2.7-universal", "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5")
+        ]
+        self.assertIn("muse-glimmer", v27_caps)
+        self.assertIn("deepseek41", v27_caps)
         v26_caps = catalog.ARCANE_ARCHIVE_CAPS[
             ("arcane-v2.6-universal", "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723")
         ]

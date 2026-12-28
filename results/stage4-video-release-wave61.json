@@ -1,0 +1,65 @@
+{
+  "wave": "61",
+  "date_utc": "2026-12-28",
+  "host": "steve-TURIND8-2L2T",
+  "models": {
+    "opus": "W61",
+    "kimi": "W61",
+    "astra": "W61",
+    "carbon": "W61"
+  },
+  "release": {
+    "tag": "arcane-v2.7-universal",
+    "url": "https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.7-universal",
+    "commit": "3d21443bb142ce0f985f38e30606199ce3fc718f",
+    "asset_name": "arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "asset_bytes": 93549117,
+    "asset_sha256": "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5",
+    "manifest_sha256": "7bf6292caca8e8dd3103ccb34182d185e6e651e4fdfb2518e4c560e9e2dc2549"
+  },
+  "binaries": {
+    "arcane": {"sha256": "2102c837863c6313097ebf7068508c5d4c9379a779c621fc96bcd1b25e2c59bb", "images": 65, "kernels": 6218, "spills": 6, "private": 19, "thread_buffer": 31},
+    "arcane_ltx25": {"sha256": "322a56b674184a83169c0b39c1082dceb58f304fa73c25cd1788ad0dbd553556", "src_sha256": "804ca3ac7a930bf3266bd6a3d9592ac1fcc2cd672afabb2607975c681f907447", "images": 59, "kernels": 59, "spills": 0, "private": 0, "thread_buffer": 0},
+    "arcane_minimax_h3": {"sha256": "b8e0f0d42d46a4d40b31aee407da143f9610a288161f20efe4844ea1e545787f", "src_sha256": "729f0a3c84a6a383640f9427cdaa5f9395400ee6378f9b75e8663b31758887d5", "images": 49, "kernels": 49, "spills": 0, "private": 0, "thread_buffer": 0}
+  },
+  "audits": {
+    "codex_astra_6_3_xhigh_cumulative": "18/18 closed (4 P0 / 9 P1 / 5 P2)",
+    "carbon_pro_verification": "14/18 initially closed, 4/4 residuals closed (#2, #3, #4 BaseException edge case, #7)"
+  },
+  "live_gpu_post_fix": {
+    "total_new_gpu_faults": 0,
+    "dmesg_baseline": 40,
+    "dmesg_after": 40,
+    "minimax_h3_card4_block0": {
+      "esimd_ms": 559.92,
+      "l0_gemm_only_ms": 504.45,
+      "l0_gemm_only_rel_l2": 0.0,
+      "l0_gemm_fa2_ms": 312.05,
+      "speedup": 1.794,
+      "rel_l2_before_scale_fix": 0.001178181,
+      "rel_l2_after_scale_fix": 0.0007729943,
+      "rel_l2_reduction_pct": 34.39
+    },
+    "minimax_h3_2x_steps1": {
+      "total_ms": 73401.61,
+      "dit_ms": 15962.53,
+      "vvae_ms": 37890.13,
+      "avae_ms": 689.52,
+      "vmhwm_mib": 2029.6,
+      "vram_freed_pct": 99.660
+    },
+    "ltx25_4x_final": {
+      "total_generate_ms": 4948.66,
+      "stage_a_ms": 1815.33,
+      "stage_b_ms": 1876.70,
+      "video_vae_ms": 928.50,
+      "audio_overlapped": true,
+      "exact_sha256_parity": true,
+      "vs_comfyui_4x_5241ms": 1.059
+    }
+  },
+  "cleanup_commit": "fa91320336",
+  "fix_commit": "3d21443bb1",
+  "pruned_legacy_files": 14014,
+  "ltx25_experiment_dir_before_after": "597M -> 87M"
+}

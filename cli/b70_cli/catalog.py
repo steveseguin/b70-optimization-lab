@@ -20,22 +20,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.6-universal",
-    "version": "v2.6-universal",
-    "asset_name": "arcane-v2.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.7-universal",
+    "version": "v2.7-universal",
+    "asset_name": "arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.6-universal/arcane-v2.6-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.7-universal/arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723",
-    "asset_bytes": 87585748,
+    "asset_sha256": "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5",
+    "asset_bytes": 93549117,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.6-universal/manifest.json"
+        "arcane-v2.7-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.6-universal/SHA256SUMS.txt"
+        "arcane-v2.7-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -59,6 +59,9 @@ ARCANE_ARCHIVE_CAPS = {
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
     # Wave-38 (b9cb55b998), arcane-v2.6-universal.
     ("arcane-v2.6-universal", "832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
+    # Wave-61 (3d21443bb1), arcane-v2.7-universal (adds Stage 4 native video: arcane_ltx25, arcane_minimax_h3).
+    ("arcane-v2.7-universal", "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
 }
 

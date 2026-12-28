@@ -1,0 +1,138 @@
+{
+  "wave": "Wave-61",
+  "version": "v2.7-universal",
+  "timestamp_utc": "2026-12-28T22:48:43Z",
+  "status": "passed",
+  "release_state": "published on GitHub Releases as arcane-v2.7-universal",
+  "model_stamp": "models: opus=W61 kimi=W61 astra=W61 carbon=W61",
+  "total_new_gpu_faults": 0,
+  "tag": "arcane-v2.7-universal",
+  "commit": "3d21443bb1",
+  "commit_full": "3d21443bb142ce0f985f38e30606199ce3fc718f",
+  "asset": {
+    "name": "arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "bytes": 93549117,
+    "size_display": "90 MiB",
+    "sha256": "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5"
+  },
+  "manifest": {
+    "bytes": 4078,
+    "size_display": "4.0K",
+    "sha256": "7bf6292caca8e8dd3103ccb34182d185e6e651e4fdfb2518e4c560e9e2dc2549"
+  },
+  "sha256sums_txt": {
+    "bytes": 201,
+    "check_output": "arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz: OK, manifest.json: OK"
+  },
+  "binaries": {
+    "arcane": {
+      "path": "bin/arcane",
+      "bytes": 284811176,
+      "size_display": "272 MiB",
+      "sha256": "2102c837863c6313097ebf7068508c5d4c9379a779c621fc96bcd1b25e2c59bb",
+      "zeinfo": {
+        "images": 65,
+        "kernels": 6218,
+        "spills": 6,
+        "private_kernels": 19,
+        "thread_buffer_kernels": 31
+      }
+    },
+    "arcane_tokenizer": {
+      "path": "bin/arcane_tokenizer",
+      "bytes": 353376,
+      "sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24"
+    },
+    "arcane_ltx25": {
+      "path": "bin/arcane_ltx25",
+      "bytes": 2793640,
+      "sha256": "322a56b674184a83169c0b39c1082dceb58f304fa73c25cd1788ad0dbd553556",
+      "src_sha256": "804ca3ac7a930bf3266bd6a3d9592ac1fcc2cd672afabb2607975c681f907447",
+      "zeinfo": {
+        "images": 59,
+        "kernels": 59,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "arcane_minimax_h3": {
+      "path": "bin/arcane_minimax_h3",
+      "bytes": 2530920,
+      "sha256": "b8e0f0d42d46a4d40b31aee407da143f9610a288161f20efe4844ea1e545787f",
+      "src_sha256": "729f0a3c84a6a383640f9427cdaa5f9395400ee6378f9b75e8663b31758887d5",
+      "zeinfo": {
+        "images": 49,
+        "kernels": 49,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "universal_server_py": {
+      "path": "serve/universal_server.py",
+      "bytes": 573160,
+      "sha256": "a895708f062db623c9cf74ddf3b50c72394dd30c19b90f7775fd2977f80c2391"
+    },
+    "tts_helper_server_py": {
+      "path": "serve/tts_helper_server.py",
+      "bytes": 95558,
+      "sha256": "883cf12d02538a8355fe37cfb1cdb096458368324f8bb879aaf9c2b9ac34536e"
+    },
+    "audio_helper_server_py": {
+      "path": "serve/audio_helper_server.py",
+      "bytes": 38569,
+      "sha256": "bcb0eddcf8a8c5bded2e3716036415490b6aeaa5059f5d627543e07fa0819b04"
+    }
+  },
+  "zero_oneapi_verification": {
+    "smoke_test_executed": true,
+    "smoke_test_output": "Arcane smoke-test PASSED cleanly! Zero-oneAPI Arcane verification PASSED cleanly!",
+    "gpu_offload_target_checked": ["bin/arcane", "bin/arcane_ltx25", "bin/arcane_minimax_h3"],
+    "src_sha256_stamp_verified": ["bin/arcane_ltx25", "bin/arcane_minimax_h3"],
+    "help_env_i_checked": ["bin/arcane", "bin/b70_engine", "bin/arcane_ltx25", "bin/arcane_minimax_h3"],
+    "oneapi_ldd_dep_count": 0,
+    "sycl_runtime": "bundled (zero Intel oneAPI install required)"
+  },
+  "stage4_video_highlights": {
+    "ltx25_4x_b70": {
+      "resolution": "256x256",
+      "frames": 145,
+      "fps": 24,
+      "audio": "48 kHz stereo AAC",
+      "wave61_total_generate_ms": 4948.66,
+      "wave58c_default_4x_ms": 5130.65,
+      "wave58c_default_6x_ms": 5150.52,
+      "comfyui_4x_baseline_s": 5.2415,
+      "speedup_vs_comfyui_4x": 1.059,
+      "audio_overlapped": true,
+      "exact_sha256_parity": true,
+      "total_new_gpu_faults": 0
+    },
+    "minimax_h3": {
+      "resolution": "960x544",
+      "frames": 124,
+      "fps": 24,
+      "steps": 50,
+      "audio": "32 kHz stereo AAC",
+      "card4_block0_ms_before_after": "559.92 -> 312.05 (1.794x)",
+      "card4_block0_rel_l2_after_fa2_scale_fix": 0.0007729943,
+      "card4_block0_rel_l2_before_fa2_scale_fix": 0.001178181,
+      "card4_video_vae_1tile_ms_w60a_to_w60b": "2446.1 -> 673.7 (3.631x)",
+      "e2e_2x_fp32_vvae_s": 37.89,
+      "legacy_2x_persistent_fp32_vvae_s": 41.1,
+      "e2e_2x_repeat_parity_5of5": true,
+      "e2e_6x_3pair_duet_s_per_clip": 312.699,
+      "legacy_2x_staggered_duet_s_per_clip": 396.625,
+      "e2e_6x_vs_legacy_2x_throughput_ratio": 1.268,
+      "total_new_gpu_faults": 0,
+      "note": "6x B70 --duet runs 3 concurrent 2-card pairs sequentially within each pair; Wave-60B 6x 50-NFE run preceded the Wave-61 FA2 softmax scale fix (0.127419 -> 0.127517, verified on Card-4 Block-0 and 2x --steps 1 smoke)."
+    },
+    "cumulative_audit": {
+      "codex_astra_6_3_xhigh_findings_closed": "18/18 (4 P0 / 9 P1 / 5 P2)",
+      "carbon_pro_verification_residuals_closed": "4/4 (#2, #3, #4 edge case, #7)",
+      "legacy_cleanup_pruned_files": 14014,
+      "legacy_ltx25_disk_before_after": "597M -> 87M"
+    }
+  }
+}
