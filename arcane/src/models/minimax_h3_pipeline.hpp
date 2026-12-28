@@ -19,9 +19,13 @@
 
 #include "minimax_h3_dit.hpp"
 
+#include <array>
+#include <atomic>
+#include <exception>
 #include <functional>
 #include <numbers>
 #include <random>
+#include <thread>
 
 namespace b70::minimax_h3 {
 
@@ -240,6 +244,19 @@ struct MiniMaxH3Latents {
     std::vector<float> video, audio;        // rows
 };
 
+// One of the two clips of MiniMaxH3DitPipeline::denoise_pair(). Everything it points to must outlive the call.
+struct MiniMaxH3PairClip {
+    const MiniMaxH3PackedLayout* layout = nullptr;
+    std::span<const uint16_t> text_states;  // BF16 [text rows][text_dim]
+    MiniMaxH3Latents* latents = nullptr;    // noise in, clip out
+};
+
+// Two clips with equal layouts share one RoPE table and one set of row indices.
+inline bool minimax_h3_same_layout(const MiniMaxH3PackedLayout& a, const MiniMaxH3PackedLayout& b) {
+    return a.tokens == b.tokens && a.token_tags == b.token_tags && a.position_ids == b.position_ids && a.video_indices == b.video_indices &&
+           a.audio_indices == b.audio_indices && a.text_indices == b.text_indices;
+}
+
 // Standard normal noise by the algorithm of torch.randn on a CPU generator: MT19937, then Box-Muller on blocks of 16. The video is
 // drawn first, as a latent, and the audio after it, as rows. A seed gives torch's clip up to the last bits of log, sin and cos.
 inline MiniMaxH3Latents minimax_h3_noise(const MiniMaxH3PipelineConfig& c, const MiniMaxH3Geometry& g, uint64_t seed) {
@@ -276,6 +293,17 @@ inline MiniMaxH3Latents minimax_h3_noise(const MiniMaxH3PipelineConfig& c, const
 // ---------------------------------------------------------------------------------------------------------------------
 // Denoising loop
 // ---------------------------------------------------------------------------------------------------------------------
+// The Euler update of one step on both streams, from sigmas[step] to sigmas[step + 1]. A velocity that is not finite throws and leaves
+// the rows as they were.
+inline void minimax_h3_apply_velocity(size_t step, std::span<const float> sv, std::span<const float> sa, std::span<float> video,
+                                      std::span<float> audio, std::span<const float> v, std::span<const float> a) {
+    detail::require(sv.size() == sa.size() && sv.size() >= 2 && step < sv.size() - 1, "the step is outside the schedules");
+    const auto finite = [](std::span<const float> x) { return std::all_of(x.begin(), x.end(), [](float e) { return std::isfinite(e); }); };
+    if (!finite(v) || !finite(a)) throw std::runtime_error("MiniMax-H3: step " + std::to_string(step) + " has a velocity that is not finite");
+    MiniMaxH3Scheduler::euler_step(video, v, sv[step], sv[step + 1]);
+    MiniMaxH3Scheduler::euler_step(audio, a, sa[step], sa[step + 1]);
+}
+
 // Integrates both streams in place, each down its own schedule. forward(t_video, t_audio, video_velocity, audio_velocity) reads the
 // current rows; on_step(step, steps) may be empty.
 template <class Forward>
@@ -284,13 +312,63 @@ void minimax_h3_denoise(const MiniMaxH3Scheduler& scheduler, std::span<float> vi
     const std::vector<float> sv = scheduler.video_sigmas(), sa = scheduler.audio_sigmas();
     detail::require(sv.size() == sa.size() && sv.size() >= 2, "the two schedules have different lengths");
     std::vector<float> v(video.size()), a(audio.size());
-    const auto finite = [](const std::vector<float>& x) { return std::all_of(x.begin(), x.end(), [](float e) { return std::isfinite(e); }); };
     for (size_t i = 0; i + 1 < sv.size(); ++i) {
         forward(1.0f - sv[i], 1.0f - sa[i], std::span<float>(v), std::span<float>(a));
-        if (!finite(v) || !finite(a)) throw std::runtime_error("MiniMax-H3: step " + std::to_string(i) + " has a velocity that is not finite");
-        MiniMaxH3Scheduler::euler_step(video, v, sv[i], sv[i + 1]);
-        MiniMaxH3Scheduler::euler_step(audio, a, sa[i], sa[i + 1]);
+        minimax_h3_apply_velocity(i, sv, sa, video, audio, v, a);
         if (on_step) on_step(static_cast<int>(i), static_cast<int>(sv.size()) - 1);
+    }
+}
+
+// Runs fn0 on a new thread and fn1 on the calling one, and returns once both are done, also when one fails. Then it rethrows the
+// exception that came first. A thread that does not start throws before either function runs. `Thread` is a parameter for the tests.
+template <class Thread = std::thread, class Fn0, class Fn1>
+void minimax_h3_run_parallel(Fn0&& fn0, Fn1&& fn1) {
+    std::atomic<bool> failed{false};
+    std::exception_ptr first;               // written only by the side that sets `failed`, read after the join
+    const auto guarded = [&](auto& fn) noexcept {
+        try {
+            fn();
+        } catch (...) {
+            if (!failed.exchange(true)) first = std::current_exception();
+        }
+    };
+    Thread worker([&] { guarded(fn0); });
+    guarded(fn1);
+    worker.join();
+    if (first) std::rethrow_exception(first);
+}
+
+// The order of two clips ("slots" 0 and 1) on two cards. Stage 0 is everything up to the last block of the first card, stage 1 the
+// rest of the forward pass; finalize updates the latents. Each callable takes (slot, step).
+//
+//   card 0   s0(0,0)      s0(1,0)  s0(0,1)  s0(1,1)  ...  s0(1,N-1)
+//   card 1            hop s1(0,0)  s1(1,0)  s1(0,1)  ...  s1(0,N-1)  s1(1,N-1)
+//
+// For each slot: stage0(k), hop(k), stage1(k), finalize(k), stage0(k + 1). stage1 and its finalize run on the calling thread, a stage0
+// that overlaps them on a worker thread, always for the other slot. hop and on_step run with no worker alive, so hop may use both cards
+// and on_step may throw to cancel. on_step(step, steps) follows the step of both slots. The first failure is rethrown after the join.
+template <class Stage0Fn, class Stage1Fn, class HopFn, class FinFn>
+void minimax_h3_denoise_pair_schedule(const MiniMaxH3Scheduler& scheduler, Stage0Fn&& stage0, Stage1Fn&& stage1, HopFn&& hop, FinFn&& finalize,
+                                      const std::function<void(int, int)>& on_step = {}) {
+    const size_t points = scheduler.video_sigmas().size();
+    detail::require(points == scheduler.audio_sigmas().size() && points >= 2, "the two schedules have different lengths");
+    const int steps = static_cast<int>(points) - 1;
+    const auto finish = [&](int slot, int step) {
+        stage1(slot, step);
+        finalize(slot, step);
+    };
+    stage0(0, 0);
+    hop(0, 0);
+    for (int step = 0; step < steps; ++step) {
+        minimax_h3_run_parallel([&] { stage0(1, step); }, [&] { finish(0, step); });
+        hop(1, step);
+        if (step + 1 < steps) {
+            minimax_h3_run_parallel([&] { stage0(0, step + 1); }, [&] { finish(1, step); });
+            hop(0, step + 1);
+        } else {
+            finish(1, step);
+        }
+        if (on_step) on_step(step, steps);
     }
 }
 
@@ -583,6 +661,26 @@ struct MiniMaxH3PipelineLimits {
     }
 };
 
+// The argument checks of denoise_pair(), before any card is touched.
+inline void check_minimax_h3_pair(const MiniMaxH3PipelineConfig& c, const MiniMaxH3PipelineLimits& limits, const MiniMaxH3PairClip& a,
+                                  const MiniMaxH3PairClip& b) {
+    using detail::require;
+    for (const MiniMaxH3PairClip* clip : {&a, &b}) {
+        require(clip->layout != nullptr && clip->latents != nullptr, "a clip of the pair lacks its layout or latents");
+        check_minimax_h3_layout(*clip->layout);
+        const MiniMaxH3Rows n = minimax_h3_rows(*clip->layout);
+        require(n.texts <= limits.text_rows && n.videos <= limits.video_rows && n.audios <= limits.audio_rows, "a clip exceeds the limits");
+        require(clip->text_states.data() != nullptr && clip->text_states.size() == detail::sz(n.texts) * detail::sz(c.dit.text_dim),
+                "the text states do not match the layout");
+        check_minimax_h3_streams(c, *clip->layout, clip->latents->video.size(), clip->latents->audio.size());
+    }
+    const std::array<std::span<const float>, 4> buffers = {a.latents->video, a.latents->audio, b.latents->video, b.latents->audio};
+    for (size_t i = 0; i < buffers.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            require(!vid::detail::ranges_overlap(buffers[i].data(), buffers[i].size_bytes(), buffers[j].data(), buffers[j].size_bytes()),
+                    "the latents of the two clips must not overlap");
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -692,7 +790,10 @@ struct MiniMaxH3PipelineStage {
 struct MiniMaxH3PipelineOptions {
     std::vector<int> splits;                                // first block of cards 1, 2, ...; {25} on two cards. Empty: even shares.
     MiniMaxH3Layouts layouts{};
-    size_t transfer_chunk = kMiniMaxH3TransferChunk;        // host staging of card-to-card copies; a multiple of 64, at most 64 MiB
+    // Host staging of the copies after the load; a multiple of 64, at most 64 MiB. Every card has its own buffer, so that two cards can
+    // copy at once. Their sum never exceeds 64 MiB: a card gets min(transfer_chunk, 64 MiB / cards, rounded down to 64 bytes). Two cards
+    // with 16 MiB hold 32 MiB; two with the default hold 2 x 32 MiB.
+    size_t transfer_chunk = kMiniMaxH3TransferChunk;
     uint64_t vram_reserve_bytes = uint64_t{1} << 30;        // per card
 };
 
@@ -702,7 +803,8 @@ struct MiniMaxH3ForwardTiming {
 };
 
 // The first card holds the projections, the token refiner and the first blocks, the last one the last blocks and the final layer.
-// Hidden states cross between cards through host memory, never peer to peer. The constructor loads everything. Not thread-safe.
+// Hidden states cross between cards through host memory, never peer to peer. The constructor loads everything. Not thread-safe:
+// denoise_pair() uses a second thread itself, but only one caller may be inside the pipeline.
 class MiniMaxH3DitPipeline {
 public:
     MiniMaxH3DitPipeline(const std::vector<MiniMaxH3PipelineStage>& stages, const SingleSafetensorsFile& file, const MiniMaxH3PipelineLimits& limits,
@@ -721,6 +823,14 @@ public:
     // Denoises the clip in place, from noise. on_step(step, steps, timing) may be empty.
     void denoise(MiniMaxH3Latents& latents, const MiniMaxH3Scheduler& scheduler = {},
                  const std::function<void(int, int, const MiniMaxH3ForwardTiming&)>& on_step = {});
+
+    // Denoises two clips in place on exactly two cards: while one card runs its blocks for one clip, the other card runs its own for the
+    // other clip (minimax_h3_denoise_pair_schedule). The launches of each clip are those of set_clip() and denoise(), so are its bits. It
+    // needs no set_clip() and ends the current clip: call set_clip() before the next forward() or denoise(). No card memory beyond that
+    // of one clip. on_step(step, steps) runs on the calling thread after both clips finished the step and may throw to cancel. Any
+    // failure after the argument checks, a cancellation included, makes the pipeline unusable.
+    void denoise_pair(MiniMaxH3PairClip a, MiniMaxH3PairClip b, const MiniMaxH3Scheduler& scheduler = {},
+                      const std::function<void(int, int)>& on_step = {});
 
     const std::vector<std::pair<int, int>>& block_ranges() const;
     MiniMaxH3BlockRunner& runner(int card);                 // for set_l0_gemm() and set_l0_fa2()

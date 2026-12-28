@@ -137,14 +137,20 @@ struct CardMemory {
 struct Card {
     sycl::queue q;
     std::shared_ptr<ltx25::AsyncErrorLatch> latch;
+    // Which Level Zero runners the stage came with: they are not thread-safe, so a pair must not share them.
+    const void *l0_gemm = nullptr, *l0_fa2 = nullptr;
     CardMemory m;
     uint64_t bytes = 0;
+    // The only host side of this card's copies after the load, so that two cards can copy at once. hop() also lends it to the queue of
+    // the card it copies to.
+    std::unique_ptr<std::vector<std::byte>> host;
     ltx25::PostFreeDrain post_free;                 // before the allocations: runs after they are freed
     ltx25::DevAlloc<std::byte> memory;
     std::unique_ptr<MiniMaxH3BlockRunner> runner;   // destroyed before the memory it was given
     ltx25::QueueDrain drain{q};                     // last member: destroyed first
 
-    explicit Card(const MiniMaxH3PipelineStage& s) : q(s.queue), latch(s.async_latch) {}
+    Card(const MiniMaxH3PipelineStage& s, size_t chunk)
+        : q(s.queue), latch(s.async_latch), l0_gemm(s.l0_gemm), l0_fa2(s.l0_fa2.ctx), host(std::make_unique<std::vector<std::byte>>(chunk)) {}
 
     void wait(const char* where) {
         q.wait_and_throw();
@@ -159,20 +165,24 @@ struct MiniMaxH3DitPipeline::Impl {
     MiniMaxH3PipelineLimits limits;
     std::vector<std::pair<int, int>> ranges;
     std::vector<std::unique_ptr<Card>> cards;
-    std::unique_ptr<std::vector<std::byte>> host;   // the only host side of the copies after the load
     MiniMaxH3PackedLayout layout;
     bool ready = false;                             // set_clip() succeeded
     bool broken = false;                            // a card failed
 
-    // Memory that a card may still use is leaked, never freed.
+    // Memory that a card may still use is leaked, never freed. One card that does not drain leaks the staging of all of them: hop() makes
+    // a queue read the staging of the card before it.
     ~Impl() {
         bool idle = true;
         for (auto& c : cards) {
             const bool drained = (!c->runner || (c->runner->drain_l0() && !c->runner->quarantined())) && ltx25::QueueDrain::drain(c->q);
-            if (!drained) c->memory.leak();
+            if (!drained) {
+                if (c->runner) c->runner->quarantine();
+                c->memory.leak();
+            }
             idle &= drained;
         }
-        if (!idle) (void)host.release();
+        if (!idle)
+            for (auto& c : cards) (void)c->host.release();
     }
 
     Card& head() { return *cards.front(); }
@@ -180,30 +190,68 @@ struct MiniMaxH3DitPipeline::Impl {
 
     void usable() const { require(!broken, "the pipeline failed earlier and is unusable"); }
 
-    void to_card(Card& c, void* dst, const void* src, size_t bytes) {
-        for (size_t at = 0; at < bytes; at += host->size()) {
-            const size_t n = std::min(host->size(), bytes - at);
-            std::memcpy(host->data(), static_cast<const std::byte*>(src) + at, n);
-            c.q.memcpy(static_cast<std::byte*>(dst) + at, host->data(), n);
+    // The copies wait and touch only the state of the cards they are given: two threads may copy for two cards.
+    static void to_card(Card& c, void* dst, const void* src, size_t bytes) {
+        std::vector<std::byte>& host = *c.host;
+        for (size_t at = 0; at < bytes; at += host.size()) {
+            const size_t n = std::min(host.size(), bytes - at);
+            std::memcpy(host.data(), static_cast<const std::byte*>(src) + at, n);
+            c.q.memcpy(static_cast<std::byte*>(dst) + at, host.data(), n);
             c.wait("MiniMax-H3 upload");
         }
     }
-    void to_host(Card& c, void* dst, const void* src, size_t bytes) {
-        for (size_t at = 0; at < bytes; at += host->size()) {
-            const size_t n = std::min(host->size(), bytes - at);
-            c.q.memcpy(host->data(), static_cast<const std::byte*>(src) + at, n);
+    static void to_host(Card& c, void* dst, const void* src, size_t bytes) {
+        std::vector<std::byte>& host = *c.host;
+        for (size_t at = 0; at < bytes; at += host.size()) {
+            const size_t n = std::min(host.size(), bytes - at);
+            c.q.memcpy(host.data(), static_cast<const std::byte*>(src) + at, n);
             c.wait("MiniMax-H3 download");
-            std::memcpy(static_cast<std::byte*>(dst) + at, host->data(), n);
+            std::memcpy(static_cast<std::byte*>(dst) + at, host.data(), n);
         }
     }
-    void hop(Card& from, Card& to, size_t bytes) {
-        for (size_t at = 0; at < bytes; at += host->size()) {
-            const size_t n = std::min(host->size(), bytes - at);
-            from.q.memcpy(host->data(), reinterpret_cast<const std::byte*>(from.m.x) + at, n);
+    // Uses both cards: no other thread may.
+    static void hop(Card& from, Card& to, size_t bytes) {
+        std::vector<std::byte>& host = *from.host;
+        for (size_t at = 0; at < bytes; at += host.size()) {
+            const size_t n = std::min(host.size(), bytes - at);
+            from.q.memcpy(host.data(), reinterpret_cast<const std::byte*>(from.m.x) + at, n);
             from.wait("MiniMax-H3 card-to-host copy");
-            to.q.memcpy(reinterpret_cast<std::byte*>(to.m.x) + at, host->data(), n);
+            to.q.memcpy(reinterpret_cast<std::byte*>(to.m.x) + at, host.data(), n);
             to.wait("MiniMax-H3 host-to-card copy");
         }
+    }
+
+    // The pieces of a clip, the same for forward() and denoise_pair(). Each uses one card.
+    static void upload_rows(Card& c, const MiniMaxH3Rows& n) {
+        to_card(c, c.m.video_rows, n.video, sz(n.videos) * 4);
+        to_card(c, c.m.audio_rows, n.audio, sz(n.audios) * 4);
+        if (c.m.text_rows) to_card(c, c.m.text_rows, n.text, sz(n.texts) * 4);      // first card
+    }
+    // Leaves the refined text in head.m.text.
+    void refine_text(std::span<const uint16_t> states, int texts) {
+        Card& c = head();
+        to_card(c, c.m.text_states, states.data(), states.size_bytes());
+        // ESIMD kernels only: a prompt is too short for the Level Zero ones, and this runs once per clip.
+        MiniMaxH3GpuOps ops{c.q};
+        run_minimax_h3_text(ops, cfg, c.m.head, c.m.text_states, c.m.text, texts, c.m.scratch);
+        c.wait("MiniMax-H3 text refiner");
+    }
+    void embed(const MiniMaxH3PackedLayout& l, std::span<const float> video, std::span<const float> audio) {
+        Card& c = head();
+        to_card(c, c.m.video, video.data(), video.size_bytes());
+        to_card(c, c.m.audio, audio.data(), audio.size_bytes());
+        PipelineGpuOps ops{{c.q}};
+        run_minimax_h3_embed(ops, cfg, c.m.head, c.m.text, c.m.video, c.m.audio, c.m.rows(l), c.m.x);
+        c.wait("MiniMax-H3 embedding");
+    }
+    void final_layer(const MiniMaxH3PackedLayout& l, std::span<const float> timesteps, std::span<const MiniMaxH3Segment> segments,
+                     std::span<float> video_velocity, std::span<float> audio_velocity) {
+        Card& c = tail();
+        PipelineGpuOps ops{{c.q}};
+        run_minimax_h3_final(ops, cfg, c.m.tail, timesteps, segments, c.m.rows(l), c.m.x, c.m.modulation, c.m.video, c.m.audio);
+        c.wait("MiniMax-H3 final layer");
+        to_host(c, video_velocity.data(), c.m.video, video_velocity.size_bytes());
+        to_host(c, audio_velocity.data(), c.m.audio, audio_velocity.size_bytes());
     }
 
     // Lays out one card's memory. The first pass, without a base, only measures it.
@@ -244,12 +292,13 @@ MiniMaxH3DitPipeline::MiniMaxH3DitPipeline(const std::vector<MiniMaxH3PipelineSt
         for (size_t j = 0; j < i; ++j) require(!(stages[i].queue == stages[j].queue), "two stages share a queue");
     }
     const std::string prefix = minimax_h3_dit_prefix(file);
-    p.host = std::make_unique<std::vector<std::byte>>(options.transfer_chunk);
+    // One staging buffer per card, together at most kMiniMaxH3TransferChunk. At most 64 cards, so a share is at least 1 MiB.
+    const size_t chunk = std::min(options.transfer_chunk, (kMiniMaxH3TransferChunk / stages.size()) & ~size_t{63});
     const MiniMaxH3TensorReader reader(file);
 
     for (size_t i = 0; i < stages.size(); ++i) {
         const bool first = i == 0, last = i + 1 == stages.size();
-        Card& c = *p.cards.emplace_back(std::make_unique<Card>(stages[i]));
+        Card& c = *p.cards.emplace_back(std::make_unique<Card>(stages[i], chunk));
         std::vector<MiniMaxH3OuterTensor> want;
         if (first) want = minimax_h3_head_tensors(p.cfg, c.m.head);
         if (last)
@@ -319,17 +368,9 @@ void MiniMaxH3DitPipeline::set_clip(const MiniMaxH3PackedLayout& layout, std::sp
     p.ready = false;
     try {
         for (auto& c : p.cards) c->runner->set_rope(rope);
-        for (Card* c : {&p.head(), &p.tail()}) {
-            p.to_card(*c, c->m.video_rows, n.video, sz(n.videos) * 4);
-            p.to_card(*c, c->m.audio_rows, n.audio, sz(n.audios) * 4);
-        }
-        Card& head = p.head();
-        p.to_card(head, head.m.text_rows, n.text, sz(n.texts) * 4);
-        p.to_card(head, head.m.text_states, text_states.data(), text_states.size_bytes());
-        // ESIMD kernels only: a prompt is too short for the Level Zero ones, and this runs once per clip.
-        MiniMaxH3GpuOps ops{head.q};
-        run_minimax_h3_text(ops, p.cfg, head.m.head, head.m.text_states, head.m.text, n.texts, head.m.scratch);
-        head.wait("MiniMax-H3 text refiner");
+        p.upload_rows(p.head(), n);
+        if (p.cards.size() > 1) p.upload_rows(p.tail(), n);
+        p.refine_text(text_states, n.texts);
     } catch (...) {
         p.broken = true;
         throw;
@@ -355,12 +396,7 @@ MiniMaxH3ForwardTiming MiniMaxH3DitPipeline::forward(float t_video, float t_audi
     const Clock::time_point start = Clock::now();
     Clock::time_point at = start;
     try {
-        Card &head = p.head(), &tail = p.tail();
-        p.to_card(head, head.m.video, video.data(), video.size_bytes());
-        p.to_card(head, head.m.audio, audio.data(), audio.size_bytes());
-        PipelineGpuOps head_ops{{head.q}};
-        run_minimax_h3_embed(head_ops, p.cfg, head.m.head, head.m.text, head.m.video, head.m.audio, head.m.rows(p.layout), head.m.x);
-        head.wait("MiniMax-H3 embedding");
+        p.embed(p.layout, video, audio);
         timing.embed_ms = lap(at);
 
         for (size_t i = 0; i < p.cards.size(); ++i) {
@@ -370,12 +406,7 @@ MiniMaxH3ForwardTiming MiniMaxH3DitPipeline::forward(float t_video, float t_audi
             timing.blocks_ms.push_back(lap(at));
         }
 
-        PipelineGpuOps tail_ops{{tail.q}};
-        run_minimax_h3_final(tail_ops, p.cfg, tail.m.tail, rt.timesteps, final_segments, tail.m.rows(p.layout), tail.m.x, tail.m.modulation,
-                             tail.m.video, tail.m.audio);
-        tail.wait("MiniMax-H3 final layer");
-        p.to_host(tail, video_velocity.data(), tail.m.video, video_velocity.size_bytes());
-        p.to_host(tail, audio_velocity.data(), tail.m.audio, audio_velocity.size_bytes());
+        p.final_layer(p.layout, rt.timesteps, final_segments, video_velocity, audio_velocity);
         timing.final_ms = lap(at);
     } catch (...) {
         p.broken = true;
@@ -396,6 +427,96 @@ void MiniMaxH3DitPipeline::denoise(MiniMaxH3Latents& latents, const MiniMaxH3Sch
         [&](int step, int steps) {
             if (on_step) on_step(step, steps, timing);
         });
+}
+
+// THREADS. minimax_h3_run_parallel() runs stage 0 (first card) and stage 1 (last card) at once. Each stage uses only its own Card (queue,
+// memory, staging, block runner, Level Zero runners) and its own slot of `clips`; the other slot belongs to the other thread until the
+// join. A queue is used by different threads over time but never by two at once, and the join orders them. Between the cards the block
+// runner shares only read-only function tables and the atomic counter of failed drains (minimax_h3_dit_tu.cpp, xe2_video_l0_*.hpp,
+// l0_kernel_dispatch.hpp, ltx25_loader.hpp).
+void MiniMaxH3DitPipeline::denoise_pair(MiniMaxH3PairClip a, MiniMaxH3PairClip b, const MiniMaxH3Scheduler& scheduler,
+                                        const std::function<void(int, int)>& on_step) {
+    Impl& p = *impl_;
+    p.usable();
+    require(p.cards.size() == 2, "denoise_pair() needs exactly two cards");
+    Card &head = p.head(), &tail = p.tail();
+    require((!head.l0_gemm || head.l0_gemm != tail.l0_gemm) && (!head.l0_fa2 || head.l0_fa2 != tail.l0_fa2),
+            "denoise_pair() needs a Level Zero runner per card");
+    check_minimax_h3_pair(p.cfg, p.limits, a, b);
+    const std::vector<float> sv = scheduler.video_sigmas(), sa = scheduler.audio_sigmas();
+    require(sv.size() == sa.size() && sv.size() >= 2, "the two schedules have different lengths");
+
+    struct Slot {
+        const MiniMaxH3PackedLayout& layout;
+        MiniMaxH3Latents& latents;
+        MiniMaxH3Rows rows;                                         // host pointers
+        size_t hidden_bytes;
+        std::vector<uint16_t> text;                                 // refined, BF16 [text rows][hidden]
+        std::vector<float> video_velocity, audio_velocity;
+        MiniMaxH3RowTimesteps rt{};                                 // of the step the slot is in
+        std::vector<MiniMaxH3Segment> segments{}, final_segments{};
+    };
+    const size_t D = sz(p.cfg.dit.hidden);
+    const auto make_slot = [&](const MiniMaxH3PairClip& c) {
+        return Slot{*c.layout, *c.latents, minimax_h3_rows(*c.layout), sz(c.layout->tokens) * D * 2,
+                    std::vector<uint16_t>(c.layout->text_indices.size() * D), std::vector<float>(c.latents->video.size()),
+                    std::vector<float>(c.latents->audio.size())};
+    };
+    std::array<Slot, 2> clips{make_slot(a), make_slot(b)};
+    // Equal layouts: slot 0's table and row indices stay on the cards for both.
+    const bool same_layout = minimax_h3_same_layout(*a.layout, *b.layout);
+    std::array<MiniMaxH3Rope, 2> ropes;
+    ropes[0] = build_minimax_h3_rope(p.cfg.dit, a.layout->positions_f32());
+    if (!same_layout) ropes[1] = build_minimax_h3_rope(p.cfg.dit, b.layout->positions_f32());
+    const auto place = [&](Card& c, int slot) {                     // the layout of a slot on one card
+        Impl::upload_rows(c, clips[sz(slot)].rows);
+        c.runner->set_rope(ropes[sz(slot)]);
+    };
+
+    int head_slot = 0, tail_slot = 0;                               // whose state each card holds; one thread each
+    const auto stage0 = [&](int slot, int step) {
+        Slot& s = clips[sz(slot)];
+        if (head_slot != slot) {
+            Impl::to_card(head, head.m.text, s.text.data(), s.text.size() * 2);
+            if (!same_layout) place(head, slot);
+            head_slot = slot;
+        }
+        s.rt = minimax_h3_row_timesteps(s.layout, 1.0f - sv[sz(step)], 1.0f - sa[sz(step)]);
+        s.segments = minimax_h3_segments(s.rt.adaln_indices);
+        s.final_segments = minimax_h3_segments(s.rt.timestep_indices);
+        p.embed(s.layout, s.latents.video, s.latents.audio);
+        head.runner->run({s.layout.tokens, head.m.x, s.rt.timesteps, s.segments});      // waits
+    };
+    const auto stage1 = [&](int slot, int) {
+        Slot& s = clips[sz(slot)];
+        if (tail_slot != slot) {
+            if (!same_layout) place(tail, slot);
+            tail_slot = slot;
+        }
+        tail.runner->run({s.layout.tokens, tail.m.x, s.rt.timesteps, s.segments});      // waits
+        p.final_layer(s.layout, s.rt.timesteps, s.final_segments, s.video_velocity, s.audio_velocity);
+    };
+    const auto hop = [&](int slot, int) { Impl::hop(head, tail, clips[sz(slot)].hidden_bytes); };
+    const auto finalize = [&](int slot, int step) {
+        Slot& s = clips[sz(slot)];
+        minimax_h3_apply_velocity(sz(step), sv, sa, s.latents.video, s.latents.audio, s.video_velocity, s.audio_velocity);
+    };
+
+    p.ready = false;                // the cards no longer hold the clip of set_clip()
+    try {
+        // Slot 0 last: the first card then holds its text for the first step.
+        for (const int slot : {1, 0}) {
+            Slot& s = clips[sz(slot)];
+            p.refine_text(slot == 0 ? a.text_states : b.text_states, s.rows.texts);
+            Impl::to_host(head, s.text.data(), head.m.text, s.text.size() * 2);
+        }
+        place(head, 0);
+        place(tail, 0);
+        minimax_h3_denoise_pair_schedule(scheduler, stage0, stage1, hop, finalize, on_step);
+    } catch (...) {
+        p.broken = true;            // no thread is left: every worker was joined
+        throw;
+    }
 }
 
 #endif // B70_SHARED_HOST_ONLY

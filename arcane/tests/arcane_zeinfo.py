@@ -226,7 +226,8 @@ def _manifest_entries(data):
                 break
         else:
             reserved = {"version", "schema_version", "sha256", "image", "allow_unlisted",
-                        "reject_unlisted", "reject_unknown", "include_unlisted"}
+                        "reject_unlisted", "reject_unknown", "include_unlisted",
+                        "require_explicit_zero_counters"}
             mapping = {k: v for k, v in data.items() if k not in reserved}
             raw = mapping
 
@@ -359,6 +360,14 @@ def strict_g2_receipt(image_path, manifest_path, ocloc_log_path, ocloc_exit):
         receipt["status"] = "fail"
         return receipt
 
+    require_explicit = bool(isinstance(manifest_data, dict) and manifest_data.get("require_explicit_zero_counters") is True)
+    # Real IGC/NEO 26.44 .ze_info v1.74 omits zero-valued spill/private/scratch keys; simd_size and
+    # spill_fill_bytes (fail-closed on malformed per_thread_memory_buffers) are always required.
+    required_fields = (
+        ("spill_bytes", "spill_fill_bytes", "private_bytes", "scratch_bytes", "simd_size")
+        if require_explicit
+        else ("spill_fill_bytes", "simd_size")
+    )
     variants = inv["variants"]
     matched_ids = set()
     variant_failures = False
@@ -382,7 +391,7 @@ def strict_g2_receipt(image_path, manifest_path, ocloc_log_path, ocloc_exit):
         for idx, v in matched:
             matched_ids.add(idx)
             vlabel = f"{v['name']} (image_index={v['image_index']})"
-            for field in ("spill_bytes", "spill_fill_bytes", "private_bytes", "scratch_bytes", "simd_size"):
+            for field in required_fields:
                 if v.get(field) is None:
                     variant_failures = True
                     failures.append(f"{vlabel}: missing required metadata counter {field}")

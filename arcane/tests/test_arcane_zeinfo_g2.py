@@ -230,10 +230,31 @@ class ZeInfoG2Tests(unittest.TestCase):
                 inv = ze.scan_inventory(self._write(f"miss-{field}.bin", blob))
                 row = inv["variants"][0]
                 self.assertIsNone(row[f"{field}_bytes"], "missing counter must not silently default to 0")
-                b, mp, lp = self.write_case(blob, ["TargetK"], log_name=f"ocloc-{field}.log")
+                b, mp, lp = self.write_case(
+                    blob,
+                    {"require_explicit_zero_counters": True, "targets": ["TargetK"]},
+                    log_name=f"ocloc-{field}.log",
+                )
                 r = self.run_strict(b, mp, lp)
                 self.assertEqual(r["status"], "fail", r)
                 self.assertTrue(any(field in f for f in r["failures"]), r)
+
+        # Real IGC/NEO 26.44 .ze_info v1.74 omits zero-valued spill/private/scratch keys -> passes default --strict-g2,
+        # while missing simd_size still fails unconditionally.
+        neo_blob = multi_image(elf_image([
+            "  - name: NeoK\n    execution_env:\n      grf_count: 128\n      simd_size: 1\n"
+        ]))
+        b_neo, mp_neo, lp_neo = self.write_case(neo_blob, ["NeoK"], log_name="ocloc-neo.log")
+        r_neo = self.run_strict(b_neo, mp_neo, lp_neo)
+        self.assertEqual(r_neo["status"], "pass", r_neo)
+
+        no_simd = multi_image(elf_image([
+            "  - name: NoSimdK\n    execution_env:\n      grf_count: 128\n"
+        ]))
+        b_ns, mp_ns, lp_ns = self.write_case(no_simd, ["NoSimdK"], log_name="ocloc-nosimd.log")
+        r_ns = self.run_strict(b_ns, mp_ns, lp_ns)
+        self.assertEqual(r_ns["status"], "fail", r_ns)
+        self.assertTrue(any("simd_size" in f for f in r_ns["failures"]), r_ns)
 
         blob = multi_image(elf_image([clean("TargetK")]))
         b, mp, _ = self.write_case(blob, ["TargetK"], log_name="ocloc-missing-base.log")

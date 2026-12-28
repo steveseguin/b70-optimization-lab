@@ -12,9 +12,10 @@
 //   arcane_minimax_h3 --model-dir DIR --jobs-file jobs.jsonl --out PREFIX --duet [--cards BDF,...]
 //
 // Lifecycle: the text encoder runs on card 0 and is unloaded before DiT; DiT is destroyed before the VAEs load.
-// Card-to-card DiT transfers are host-staged through buffers of at most 64 MiB (zero P2P). `--duet` partitions the
-// selected cards into N/2 concurrent 2-card pairs (up to 3 pairs on 6 cards). Jobs assigned to a pair currently run
-// sequentially within that pair (per-pair cross-stage ping-pong overlap is future work).
+// Card-to-card DiT transfers are host-staged through buffers of at most 64 MiB per pipeline (zero P2P). `--duet` partitions the
+// selected cards into N/2 concurrent 2-card pairs (up to 3 pairs on 6 cards). A pair with two or more jobs denoises them two at a
+// time in a staggered ping-pong: while one card runs its blocks for one clip, the other card runs its blocks for the other clip.
+// Every clip keeps the bits of a run on its own. An odd last job runs alone.
 //
 // Exit codes: 0 done, 1 failed, 2 bad command line, 128 + N stopped by signal N.
 
@@ -83,7 +84,7 @@ constexpr size_t kMaxTokenBytes = size_t{1} << 20;
 constexpr size_t kMaxJobsBytes = size_t{4} << 20;
 constexpr size_t kMaxJobs = 64;
 constexpr size_t kMaxCards = 64;
-constexpr size_t kTransferChunk = size_t{16} << 20; // per-pipeline host staging (<= 64 MiB cap)
+constexpr size_t kTransferChunk = size_t{16} << 20; // host staging per card; the pipeline caps the sum over its cards at 64 MiB
 
 struct CliError : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -635,7 +636,8 @@ constexpr const char* kUsage =
     "  --frames N             5..15 seconds at 24 fps before 17n+5 alignment (default 124)\n"
     "  --256grf               use L0 BF16 256-GRF GEMM and L0 FA2 HD=128 where shapes fit (default ON)\n"
     "  --no-256grf            use the ESIMD kernels instead of both L0 runners\n"
-    "  --duet                 partition selected cards into N/2 concurrent 2-card pairs (up to 3 pairs on 6 cards; jobs run sequentially per pair)\n"
+    "  --duet                 run N/2 concurrent 2-card pairs (up to 3 pairs on 6 cards); a pair with 2 or more jobs overlaps\n"
+    "                         them two at a time (staggered ping-pong between its cards, same output bits)\n"
     "  --skip-te              diagnostic synthetic text states instead of loading the text encoder\n"
     "  --skip-vae             save denoised latents only; skip VAE decode, RGB/WAV and MP4\n"
     "  --no-mp4               do not run ffmpeg mux\n"
@@ -1178,7 +1180,7 @@ void run_dit_worker(const Cli& cli, const DitWorkerSpec& wspec, const std::vecto
                     const h3::MiniMaxH3PipelineLimits& limits, const std::vector<h3::MiniMaxH3PackedLayout>& layouts,
                     const std::vector<std::vector<uint16_t>>& texts, std::vector<JobOutcome>& outcomes,
                     double& load_ms_out, double& dit_wall_ms_out, std::vector<uint64_t>& free_during_dit,
-                    uint64_t& l0_launches_out, Latches& latches, const FailureGroup& stop) {
+                    uint64_t& l0_launches_out, uint64_t& ping_pong_pairs_out, Latches& latches, const FailureGroup& stop) {
     std::vector<sycl::queue> queues; // `latches` is the caller's: it outlives them
     queues.reserve(wspec.devices.size());
     latches.reserve(wspec.devices.size());
@@ -1216,7 +1218,7 @@ void run_dit_worker(const Cli& cli, const DitWorkerSpec& wspec, const std::vecto
 
     h3::MiniMaxH3PipelineOptions options;
     options.splits = wspec.splits;
-    options.transfer_chunk = kTransferChunk; // 16 MiB <= 64 MiB cap, strictly host-staged (no P2P)
+    options.transfer_chunk = kTransferChunk; // 2 cards: 2 x 16 MiB <= 64 MiB cap, strictly host-staged (no P2P)
     options.vram_reserve_bytes = kVramReserveBytes;
 
     stop.check();
@@ -1234,21 +1236,41 @@ void run_dit_worker(const Cli& cli, const DitWorkerSpec& wspec, const std::vecto
         scheduler.shift_video = 12.0f;
         scheduler.shift_audio = 3.0f;
 
-        for (const int j : wspec.job_indices) {
-            stop.check();
-            const auto jt0 = Clock::now();
-            h3::MiniMaxH3Latents lat = h3::minimax_h3_noise(pcfg, geom, jobs[static_cast<size_t>(j)].seed);
-            pipe->set_clip(layouts[static_cast<size_t>(j)], texts[static_cast<size_t>(j)]);
-            pipe->denoise(lat, scheduler, [&stop](int, int, const h3::MiniMaxH3ForwardTiming&) { stop.check(); });
-            const double jms = ms_between(jt0, Clock::now());
-            JobOutcome& o = outcomes[static_cast<size_t>(j)];
-            o.dit_ms += jms;
+        const auto store = [&](size_t j, const h3::MiniMaxH3Latents& lat, double ms) {
+            JobOutcome& o = outcomes[j];
+            o.dit_ms += ms;
             o.video_latents.resize(lat.video.size());
             o.audio_latents.resize(lat.audio.size());
             h3::minimax_h3_unpatchify_video(pcfg, geom, lat.video, o.video_latents);
             h3::minimax_h3_unpatchify_audio(pcfg, geom, lat.audio, o.audio_latents);
             o.hashes.video_latents = sha256_vec(o.video_latents);
             o.hashes.audio_latents = sha256_vec(o.audio_latents);
+        };
+        size_t idx = 0;
+        // Two clips at a time, each on one of the two cards in turn; both are charged half of the pair's time.
+        if (cli.duet && wspec.devices.size() == 2 && wspec.job_indices.size() >= 2) {
+            for (; idx + 1 < wspec.job_indices.size(); idx += 2) {
+                stop.check();
+                const size_t j0 = static_cast<size_t>(wspec.job_indices[idx]), j1 = static_cast<size_t>(wspec.job_indices[idx + 1]);
+                const auto pt0 = Clock::now();
+                h3::MiniMaxH3Latents lat0 = h3::minimax_h3_noise(pcfg, geom, jobs[j0].seed);
+                h3::MiniMaxH3Latents lat1 = h3::minimax_h3_noise(pcfg, geom, jobs[j1].seed);
+                pipe->denoise_pair({&layouts[j0], texts[j0], &lat0}, {&layouts[j1], texts[j1], &lat1}, scheduler,
+                                   [&stop](int, int) { stop.check(); });
+                const double pair_ms = ms_between(pt0, Clock::now());
+                ++ping_pong_pairs_out;
+                store(j0, lat0, pair_ms / 2.0);
+                store(j1, lat1, pair_ms / 2.0);
+            }
+        }
+        for (; idx < wspec.job_indices.size(); ++idx) {
+            stop.check();
+            const size_t j = static_cast<size_t>(wspec.job_indices[idx]);
+            const auto jt0 = Clock::now();
+            h3::MiniMaxH3Latents lat = h3::minimax_h3_noise(pcfg, geom, jobs[j].seed);
+            pipe->set_clip(layouts[j], texts[j]);
+            pipe->denoise(lat, scheduler, [&stop](int, int, const h3::MiniMaxH3ForwardTiming&) { stop.check(); });
+            store(j, lat, ms_between(jt0, Clock::now()));
         }
         dit_wall_ms_out = ms_between(t_run0, Clock::now());
         for (const auto& g : l0_gemms) l0_launches_out += g.launches();
@@ -1382,31 +1404,34 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
               << geom.latent_height * 16 << ", steps=" << cli.steps << (cli.duet ? " (duet)" : "") << "\n";
     std::vector<JobOutcome> outcomes(jobs.size());
     std::vector<double> worker_load_ms(worker_specs.size(), 0.0), worker_dit_ms(worker_specs.size(), 0.0);
-    std::vector<uint64_t> worker_l0(worker_specs.size(), 0);
+    std::vector<uint64_t> worker_l0(worker_specs.size(), 0), worker_pairs(worker_specs.size(), 0);
     std::vector<uint64_t> free_during_dit = free_after_te;
 
     FailureGroup dit_group;
     std::vector<Latches> worker_latches(worker_specs.size());
     run_threads(dit_group, worker_specs.size(), [&](size_t wi) {
         run_dit_worker(cli, worker_specs[wi], jobs, pcfg, geom, limits, layouts, texts, outcomes, worker_load_ms[wi],
-                       worker_dit_ms[wi], free_during_dit, worker_l0[wi], worker_latches[wi], dit_group);
+                       worker_dit_ms[wi], free_during_dit, worker_l0[wi], worker_pairs[wi], worker_latches[wi], dit_group);
     });
     for (const Latches& latches : worker_latches) teardown.check("DiT teardown", latches);
+    check_cancel();
     // Workers only wrote disjoint free_during_dit slots for their own cards; run_threads joined them all.
     const std::vector<uint64_t> free_after_dit = free_vram_all(cards.devices);
     const double dit_freed_pct = recovered_pct(free_after_te, free_during_dit, free_after_dit);
     vram_freed_pct = cli.skip_te ? dit_freed_pct : std::min(vram_freed_pct, dit_freed_pct);
 
     double dit_load_ms = 0.0, dit_ms = 0.0;
-    uint64_t l0_launches = 0;
+    uint64_t l0_launches = 0, ping_pong_pairs = 0;
     for (size_t wi = 0; wi < worker_specs.size(); ++wi) {
         dit_load_ms = std::max(dit_load_ms, worker_load_ms[wi]);
         dit_ms = std::max(dit_ms, worker_dit_ms[wi]);
         l0_launches += worker_l0[wi];
+        ping_pong_pairs += worker_pairs[wi];
     }
 
     if (cli.skip_vae) {
         for (size_t j = 0; j < jobs.size(); ++j) {
+            check_cancel();
             JobOutcome& o = outcomes[j];
             const std::string vpath = jobs[j].out + ".video_latents.f32";
             const std::string apath = jobs[j].out + ".audio_latents.f32";
@@ -1414,6 +1439,7 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
             write_bytes_file(apath, o.audio_latents.data(), o.audio_latents.size() * sizeof(float));
             o.files = {vpath, apath};
         }
+        check_cancel();
     }
 
     // VAE phase: VAE runners are loaded once after DiT teardown, reused for every job, and unloaded before ffmpeg.
@@ -1549,6 +1575,7 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
         .integer("steps", static_cast<uint64_t>(cli.steps))
         .integer("seed", cli.seed)
         .flag("duet", cli.duet)
+        .integer("ping_pong_pairs", ping_pong_pairs)
         .number("load_ms", te_load_ms + dit_load_ms + vae_load_ms)
         .number("te_ms", te_ms)
         .number("dit_ms", dit_ms)

@@ -1,0 +1,81 @@
+{
+  "wave": "62",
+  "date_utc": "2026-12-28",
+  "host": "steve-TURIND8-2L2T",
+  "models": {
+    "opus": "W62",
+    "kimi": "W62",
+    "astra": "W62",
+    "carbon": "W62"
+  },
+  "toolchain": "neo-26.44 ocloc-26.44.40734.8",
+  "total_new_gpu_faults": 0,
+  "dmesg_fault_baseline": 228,
+  "dmesg_fault_after": 228,
+  "binary": {
+    "path": "arcane/build/arcane_minimax_h3",
+    "sha256": "9d07c4afed3455845d1a2618087d6a68cb9da8c9e43c7aa19423a98054228254",
+    "src_sha256": "4a086b8f38fc3bce8b78aaade1d0a1e48ad76bfa5df1a6110ca7145edac182fc",
+    "images": 49,
+    "kernels": 49,
+    "spills": 0,
+    "private_kernels": 0,
+    "thread_buffer_kernels": 0,
+    "strict_g2_status": "pass",
+    "ocloc_log_sha256": "e0cb520f6b9225e7aa64d54b9166480a8d53517e176366690230aea49d7ad471"
+  },
+  "gate1_2x_steps2_heterogeneous": {
+    "cards": ["0000:03:00.0", "0000:23:00.0"],
+    "split": 25,
+    "jobs": [
+      {"seed": 42, "tokens": 46, "video_sha256": "274077adfbc165c6ce832f861ba582ac0a2d095f3f5a521fa52d2a775b7664b9", "audio_sha256": "188357659b7052fea1bafddf812d181403fcb417ed9cd78fe5748c6c7174468c"},
+      {"seed": 43, "tokens": 64, "video_sha256": "0a160f715d70f2c9595c5c946d0cd4c37857c3366f928c9c47d8ac781795111a", "audio_sha256": "aac778532d2d37edc7958dde835507d75b8d974074f36cf0dbffe178b3ee0c13"}
+    ],
+    "sequential": {"ping_pong_pairs": 0, "dit_ms": 64002.49, "total_ms": 71803.03, "vmhwm_mib": 252.9, "vram_freed_pct": 99.617},
+    "ping_pong_duet": {"ping_pong_pairs": 1, "dit_ms": 41549.18, "total_ms": 49441.63, "vmhwm_mib": 296.0, "vram_freed_pct": 99.617},
+    "speedup_dit": 1.5404,
+    "speedup_total": 1.4523,
+    "bit_exact_both_jobs": true,
+    "new_gpu_faults": 0
+  },
+  "gate2_6x_duet_6clips_50nfe": {
+    "cards": ["0000:03:00.0", "0000:23:00.0", "0000:43:00.0", "0000:83:00.0", "0000:a3:00.0", "0000:e3:00.0"],
+    "clips": 6,
+    "ping_pong_pairs": 3,
+    "width": 960,
+    "height": 544,
+    "frames": 124,
+    "steps": 50,
+    "tokens": 46,
+    "seeds": [42, 43, 44, 45, 46, 47],
+    "load_ms": 38250.0,
+    "te_load_ms": 4810.64,
+    "dit_load_ms": 20696.36,
+    "vae_load_ms": 12743.0,
+    "te_ms": 3280.75,
+    "dit_ms": 865284.09,
+    "vvae_ms": 102412.55,
+    "avae_ms": 4282.84,
+    "mux_ms": 10289.07,
+    "total_ms": 1025234.2,
+    "per_clip_s": 170.872,
+    "speedup_vs_wave60b": 1.830,
+    "speedup_vs_legacy_2x": 2.321,
+    "job_dit_ms": [429832.09, 432622.85, 429584.33, 429832.09, 432622.85, 429584.33],
+    "vmhwm_mib": 2399.95,
+    "vram_freed_pct": 99.658,
+    "l0_launches": 75000,
+    "mp4_sha256": [
+      "b8397f6630dde97637f654fce2f8330c20fa6bb2254655e48cf9d31911bd45e7",
+      "38bdde16a3774f7b56d673671e8f1d2517a26b9548783fd860e7aca5b98bbeb8",
+      "18c7d603cfad1857de737362dea1e141d5f83f2de2200fca59ea1a7103e70407",
+      "db07ae681a65029601b7c68747a8786663f76ff3db01c2f8d57051b73857357d",
+      "3f339bc2f710fae45c9cda07ffe3beae8c87a991d0c2d7a0cbebbc35fd4f2194",
+      "81f6795bc95f8a96556f76df8173d81a0cd6a673facb716e6cdebf99de60aa74"
+    ],
+    "ffprobe_all_6_valid": true,
+    "new_gpu_faults": 0
+  },
+  "track_b_commit": "fbc05dc165",
+  "issues_addressed": [707, 718, 720, 724, 726, 727, 728, 730]
+}
