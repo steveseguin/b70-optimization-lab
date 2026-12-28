@@ -19,7 +19,8 @@
 //   B70_NEMOCHONK_VRAM_EXPERTS_MIB  auto | 0 | MiB   size of the expert cache (auto leaves 2,560 MiB of the card free)
 //   B70_NEMOCHONK_XETILE16          1 | 0            cached experts in the tile layout, or in the file layout
 //   B70_NEMOCHONK_PREFETCH          1 | 0            route before the mixer, copy on a second queue
-//   B70_NEMOCHONK_DIRECT_DMA        1 | 0            copy straight from the mapping, or through host staging
+//   B70_NEMOCHONK_DIRECT_DMA        1 | 0            copy straight from the memory of prewarm=ram, or through host staging.
+//                                                    Unset: 1 with prewarm=ram, else 0. 1 never falls back to a mapping
 //   B70_NEMOCHONK_ADVISE            1 | 0            ask for an expert's pages the first time it is needed, or never
 //   B70_NEMOCHONK_PREWARM           0 | mmap | ram   read the banks ahead in the background, or into memory while loading
 //   B70_NEMOCHONK_STAGE_MB          192 (8..4096)    device staging, both halves
@@ -202,7 +203,8 @@ private:
     enum class Prewarm { Off, Mmap, Ram };
     struct Options {
         std::optional<size_t> vram_experts_mib;   // unset: auto
-        bool xetile16 = true, prefetch = false, direct_dma = false, advise = true;
+        bool xetile16 = true, prefetch = true, advise = true;
+        bool direct_dma = false, direct_dma_set = false;   // unset: follows prewarm=ram
         Prewarm prewarm = Prewarm::Off;
         size_t stage_mb = 192;
 
@@ -233,7 +235,8 @@ private:
             else if (!v.empty() && v != "0") throw bad("B70_NEMOCHONK_PREWARM", v, "0, mmap or ram");
             o.xetile16 = flag("B70_NEMOCHONK_XETILE16", o.xetile16);
             o.prefetch = flag("B70_NEMOCHONK_PREFETCH", o.prefetch);
-            o.direct_dma = flag("B70_NEMOCHONK_DIRECT_DMA", o.direct_dma);
+            o.direct_dma_set = !text("B70_NEMOCHONK_DIRECT_DMA").empty();
+            o.direct_dma = flag("B70_NEMOCHONK_DIRECT_DMA", o.prewarm == Prewarm::Ram);
             o.advise = flag("B70_NEMOCHONK_ADVISE", o.advise);
             if (const std::string v = text("B70_NEMOCHONK_STAGE_MB"); !v.empty())
                 o.stage_mb = number("B70_NEMOCHONK_STAGE_MB", v, 8, 4096, "8 to 4096");
@@ -373,7 +376,7 @@ private:
     std::array<int, nemochonk::kExperts> first_job;
     std::array<int, kMaxJobs> next_job;
 
-    static constexpr int kCopyWorkers = 4;
+    static constexpr int kCopyWorkers = 8;
     std::optional<WorkerPool> pool;
 
     // B70_PROF=1. prof is the running step's accumulator, or null.
@@ -738,8 +741,15 @@ private:
                 size_t at = 0;
                 for (const Bank& b : banks) {
                     if (!f || f->path != (*b.file)->path) f = open_sequential((*b.file)->path);
-                    for (size_t o = 0; o < b.bytes; o += kChunk)
-                        f->read_at(ram_experts.ptr + at + o, std::min(kChunk, b.bytes - o), b.offset + o);
+                    for (size_t o = 0; o < b.bytes; o += kChunk) {
+                        const size_t chunk = std::min(kChunk, b.bytes - o);
+                        f->read_at(ram_experts.ptr + at + o, chunk, b.offset + o);
+#ifndef _WIN32
+                        // The page cache must not keep a second copy of the banks. Only a hint: a failure costs memory.
+                        (void)::posix_fadvise(f->fd, static_cast<off_t>(b.offset + o), static_cast<off_t>(chunk),
+                                              POSIX_FADV_DONTNEED);
+#endif
+                    }
                     at += b.bytes;
                 }
                 at = 0;   // everything is read: switch over
@@ -753,7 +763,8 @@ private:
                 ram_experts.reset();
                 if (opt.direct_dma)
                     throw std::runtime_error(
-                        std::string("NemoChonk: prewarm=ram failed with direct_dma=1 (cannot fall back to mmap): ") + e.what());
+                        std::string("NemoChonk: prewarm=ram failed with direct_dma=1 (cannot fall back to mmap): ") + e.what() +
+                        (opt.direct_dma_set ? "" : "; B70_NEMOCHONK_DIRECT_DMA=0 allows the fallback"));
                 opt.prewarm = Prewarm::Mmap;
                 std::fprintf(stderr, "[nemochonk] prewarm=ram is not possible (%s); using prewarm=mmap\n", e.what());
             }

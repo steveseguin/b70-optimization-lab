@@ -1,7 +1,9 @@
-// Pilot #2 G2 GPU gate + ABBA microbenchmark for xetile16_v0 MXFP4 on NemoChonk-Nano-95B-A7B (Wave-NC2 Track B).
-//
+// Pilot #2 G2 GPU gate + ABBA microbenchmark for xetile16_v0 MXFP4 on NemoChonk-Nano-95B-A7B (Wave-NC3 Track B).
+// Compiled with B70_NEMOCHONK_XETILE16_ONLY (17 kernels: 15 explicit + 2 sycl::handler::fill<uint32_t>, < 30 cap): raw ExpertUp/Down + xetile16 kernels + 3 test-local
+// nd_range<1> kernels (flush, L2 touch, naive row pack). All 7 abba-ci buckets are GPU-vs-GPU device-event_ms with A/A
+// calibration run BEFORE candidate ABBA and --aa-samples sidecars; CPU pack_cpu vs GPU kept in cross_domain_cpu_vs_gpu.
 // Includes ONLY standard headers + <sycl/sycl.hpp> + xetile16_v0.hpp + nemochonk_ops.hpp (no xe2_gemv.hpp / device.hpp).
-// Layout registry stays "experimental" until Pilot #2 G3 graduation completes.
+// Layout registry stays "experimental" until live G2 and >=2 consumers (Pilot #2 G3) pass.
 //
 // Build & run (from repo root; decoupled single-TU build, NEVER via build.sh):
 //   icpx -fsycl -fsycl-targets=intel_gpu_bmg_g31 -std=c++20 -O2 -Wall -Wextra -Wno-overriding-option \
@@ -22,6 +24,7 @@
 // s * kExpertDwords (mirrors raw stage layout [Up kUpBytes][Down kDownBytes] at offset s * kExpertBytes).
 
 #include "kernels/registry/xetile16_v0.hpp"
+#define B70_NEMOCHONK_XETILE16_ONLY 1
 #include "models/nemochonk_ops.hpp"
 #include <sycl/sycl.hpp>
 
@@ -353,7 +356,7 @@ double event_ms(sycl::event ev) {
 }
 
 void fill_u32_gpu(sycl::queue& q, uint32_t* p, size_t n, uint32_t value) {
-    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { p[i] = value; }).wait_and_throw();
+    q.fill<uint32_t>(p, value, n).wait_and_throw();
 }
 
 double now_ms() {
@@ -451,6 +454,8 @@ struct BucketResult {
     std::string timing_basis = "gpu_device_event_ms";
     bool cpu_vs_gpu = false;
     ModeSamples samples;
+    bool has_cross_domain = false;      // mxfp4_pack_gpu CPU pack_cpu vs GPU diagnostic only
+    ModeSamples cross_domain;
 };
 
 struct AaResult {
@@ -459,16 +464,66 @@ struct AaResult {
     BucketSamples warm_l2_x;
 };
 
+// Single named nd_range<1> kernel used both for d_flush init warmup and every L2/DRAM flush (1 kernel total).
+struct FlushL2DramKernel {
+    uint32_t* flush;
+    size_t n;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i < n) flush[i] = flush[i] * 1664525u + 1013904223u;
+    }
+};
+
 void flush_l2_dram(sycl::queue& q, uint32_t* flush_ptr, size_t flush_dw) {
-    q.parallel_for(sycl::range<1>(flush_dw), [=](sycl::id<1> i) {
-        flush_ptr[i] = flush_ptr[i] * 1664525u + 1013904223u;
-    }).wait_and_throw();
+    const size_t items = ((flush_dw + 255u) / 256u) * 256u;
+    q.parallel_for(sycl::nd_range<1>(items, 256u), FlushL2DramKernel{flush_ptr, flush_dw}).wait_and_throw();
 }
 
+// Named nd_range<1> L2 touch kernel (1 kernel total).
+struct TouchXL2Kernel {
+    const float* src;
+    float* dst;
+    size_t n;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_id(0);
+        if (i < n) dst[i] = src[i] * 1.0001f + 0.25f;
+    }
+};
+
 void touch_x_l2(sycl::queue& q, const float* x_src, float* x_dst, size_t x_elems) {
-    q.parallel_for(sycl::range<1>(x_elems), [=](sycl::id<1> i) {
-        x_dst[i] = x_src[i] * 1.0001f + 0.25f;
-    }).wait_and_throw();
+    const size_t items = ((x_elems + 255u) / 256u) * 256u;
+    q.parallel_for(sycl::nd_range<1>(items, 256u), TouchXL2Kernel{x_src, x_dst, x_elems}).wait_and_throw();
+}
+
+// Naive row-wise MXFP4 pack baseline: 1 work-item per output row, exact byte-level mirror of xt::pack_cpu for
+// MXFP4 (16x256 tile: dst tile dword (d*16 + lane) = src row dword d, d in 0..33, 136 B per row per 256 cols).
+struct NaiveRowPackMxfp4GpuKernel {
+    const uint8_t* raw;
+    uint32_t* dst;
+    int N;
+    size_t tiles_per_band;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t r = it.get_global_id(0);
+        if (r >= static_cast<size_t>(N)) return;
+        const size_t band = r / 16u, lane = r % 16u;
+        const uint8_t* srow = raw + r * tiles_per_band * nc::kTileRowBytes;
+        uint32_t* dbase = dst + band * tiles_per_band * nc::kTileDwords + lane;
+        for (size_t col = 0; col < tiles_per_band; ++col) {
+            const uint8_t* s = srow + col * nc::kTileRowBytes;
+            uint32_t* out = dbase + col * nc::kTileDwords;
+            for (size_t d = 0; d < nc::kTileRowBytes / 4; ++d) {
+                uint32_t w;
+                std::memcpy(&w, s + d * 4u, sizeof(w));
+                out[d * 16u] = w;
+            }
+        }
+    }
+};
+
+sycl::event launch_naive_row_pack_mxfp4(sycl::queue& q, const uint8_t* raw, uint32_t* dst, int N, int K) {
+    const size_t items = ((static_cast<size_t>(N) + 63u) / 64u) * 64u;
+    return q.parallel_for(sycl::nd_range<1>(items, 64u),
+                          NaiveRowPackMxfp4GpuKernel{raw, dst, N, static_cast<size_t>(K / xt::kTileCols)});
 }
 
 struct ExpertPool {
@@ -524,6 +579,13 @@ void run_golden_pack_tests(sycl::queue& q) {
               "launch_pack_xetile16_mxfp4 memcmp == pack_cpu");
         const std::string gpu_sha = sha256_hex(got_bytes.data(), got_bytes.size());
         check(gpu_sha == g.sha, "launch_pack_xetile16_mxfp4 SHA-256 matches committed MXFP4 golden");
+
+        DevBuf<uint32_t> d_naive(q, g.bytes / 4);
+        d_naive.fill_value(0xDEADBEEFu);
+        launch_naive_row_pack_mxfp4(q, d_src.get(), d_naive.get(), g.N, g.K).wait_and_throw();
+        const std::vector<uint32_t> naive_dw = d_naive.download(g.bytes / 4);
+        check(std::memcmp(naive_dw.data(), cpu_packed.data(), g.bytes) == 0,
+              "NaiveRowPackMxfp4GpuKernel memcmp == pack_cpu");
     }
 }
 
@@ -892,6 +954,153 @@ void run_scatter_pack_tests(sycl::queue& q, const uint8_t* host_raw) {
             check(sentinel_ok, "high-slot neighbor untouched slot sentinel slot=" + std::to_string(slot - 1));
         }
     }
+
+    // Part 3: evolving cache batches with slot overwrites and a post-end guard region (moved from test_nemochonk_ops_gpu).
+    {
+        constexpr int kSlots = 16;
+        constexpr size_t kGuard = 4096;
+        std::vector<uint32_t> cache(static_cast<size_t>(kSlots) * nc::kExpertDwords + kGuard);
+        for (size_t i = 0; i < cache.size(); ++i) cache[i] = uint32_t(i) * 2654435761u ^ 0xA5A5A5A5u;
+        DevBuf<uint32_t> d_cache(q, cache.size());
+        d_cache.upload(cache);
+        int batch_idx = 0;
+        for (const std::vector<int32_t>& slots : {std::vector<int32_t>{15, 0, 7, 3}, {7}, {4, 15, 2}}) {
+            const int n = static_cast<int>(slots.size());
+            std::vector<uint8_t> stage(static_cast<size_t>(n) * nc::kExpertBytes);
+            for (int i = 0; i < n; ++i)
+                for (size_t b = 0; b < nc::kExpertBytes; ++b)
+                    stage[static_cast<size_t>(i) * nc::kExpertBytes + b] =
+                        static_cast<uint8_t>((i * 131 + b * 17 + batch_idx * 53) & 0xFF);
+            DevBuf<uint8_t> d_stage(q, stage.size());
+            DevBuf<int32_t> d_slots(q, slots.size());
+            d_stage.upload(stage);
+            d_slots.upload(slots);
+            nc::launch_pack_experts_xetile16(q, d_stage.get(), d_cache.get(), d_slots.get(), n).wait_and_throw();
+            const std::vector<uint32_t> got = d_cache.download(cache.size());
+            // Compare against pack_cpu mirror (stage holds raw MXFP4 rows, so pack_cpu reference applies).
+            for (int i = 0; i < n; ++i) {
+                const std::vector<uint32_t> exp = pack_one_expert_cpu(&stage[static_cast<size_t>(i) * nc::kExpertBytes]);
+                const uint32_t* g = &got[static_cast<size_t>(slots[static_cast<size_t>(i)]) * nc::kExpertDwords];
+                check(std::memcmp(g, exp.data(), nc::kExpertBytes) == 0,
+                      "evolving scatter batch overwrite up+down memcmp == pack_cpu batch=" + std::to_string(batch_idx));
+            }
+            for (int s = 0; s <= kSlots; ++s) {
+                if (std::find(slots.begin(), slots.end(), s) != slots.end()) continue;
+                const size_t from = static_cast<size_t>(s) * nc::kExpertDwords;
+                const size_t cnt = s < kSlots ? nc::kExpertDwords : kGuard;
+                check(std::memcmp(&got[from], &cache[from], cnt * 4) == 0,
+                      "evolving scatter untouched slot/post-end guard s=" + std::to_string(s) +
+                      " batch=" + std::to_string(batch_idx));
+            }
+            cache = got;
+            ++batch_idx;
+        }
+    }
+}
+
+template <class F> void rejects_launch(F&& launch, const std::string& what) {
+    bool threw = false;
+    try {
+        launch();
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "rejected: " + what);
+}
+
+// Argument validation and adjacent non-overlap checks moved from test_nemochonk_ops_gpu.cpp (xetile16-only TU).
+void run_xetile16_argument_tests(sycl::queue& q) {
+    QueueDrainGuard drain(q);
+    auto rng_byte = [](size_t i) -> uint8_t { return static_cast<uint8_t>((i * 73u + 19u) & 0xFFu); };
+
+    // Matrices side by side are not an overlap. 16 rows take the small work-group, 64 the large one.
+    for (int N : {16, 64}) {
+        const size_t bytes = size_t(N) * nc::kTileRowBytes;
+        std::vector<uint8_t> raw(3 * bytes);
+        for (size_t i = 0; i < raw.size(); ++i) raw[i] = rng_byte(i + static_cast<size_t>(N));
+        DevBuf<uint8_t> d_src(q, raw.size());
+        d_src.upload(raw);
+        nc::launch_pack_xetile16_mxfp4(q, d_src.get() + bytes, reinterpret_cast<uint32_t*>(d_src.get()), N, 256);
+        nc::launch_pack_xetile16_mxfp4(q, d_src.get() + bytes,
+                                      reinterpret_cast<uint32_t*>(d_src.get() + 2 * bytes), N, 256).wait_and_throw();
+        const std::vector<uint8_t> got = d_src.download(raw.size());
+        std::vector<uint8_t> want(raw.begin() + static_cast<ptrdiff_t>(bytes),
+                                  raw.begin() + static_cast<ptrdiff_t>(2 * bytes));
+        check(xt::pack_cpu(xt::kGgmlMxfp4, want.data(), N, 256), "adjacent pack pack_cpu ref");
+        check(std::memcmp(got.data(), want.data(), bytes) == 0, "pack just below source matches pack_cpu N=" + std::to_string(N));
+        check(std::memcmp(got.data() + 2 * bytes, want.data(), bytes) == 0,
+              "pack just above source matches pack_cpu N=" + std::to_string(N));
+        check(std::memcmp(got.data() + bytes, raw.data() + bytes, bytes) == 0,
+              "pack keeps its source bytes N=" + std::to_string(N));
+    }
+
+    // Rejected launches must throw std::invalid_argument before touching device memory.
+    constexpr int N = 16, K = 256;
+    constexpr size_t bytes = N * nc::kTileRowBytes;
+    std::vector<uint8_t> raw(4 * bytes);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = rng_byte(i + 999u);
+    DevBuf<uint8_t> d(q, raw.size());
+    d.upload(raw);
+    auto pack = [&](const uint8_t* src, uint8_t* dst, int n, int k) {
+        return [&q, src, dst, n, k] { nc::launch_pack_xetile16_mxfp4(q, src, reinterpret_cast<uint32_t*>(dst), n, k); };
+    };
+    rejects_launch(pack(nullptr, d.get(), N, K), "pack from null");
+    rejects_launch(pack(d.get(), nullptr, N, K), "pack to null");
+    for (size_t off : {1u, 2u, 3u}) {
+        rejects_launch(pack(d.get() + off, d.get() + 2 * bytes, N, K),
+                       "pack from unaligned source +" + std::to_string(off));
+        rejects_launch(pack(d.get(), d.get() + 2 * bytes + off, N, K),
+                       "pack to unaligned destination +" + std::to_string(off));
+    }
+    for (size_t off : {size_t(0), size_t(4), bytes / 2, bytes - 4}) {
+        rejects_launch(pack(d.get(), d.get() + off, N, K), "pack overlap dst +" + std::to_string(off));
+        rejects_launch(pack(d.get() + off, d.get(), N, K), "pack overlap src +" + std::to_string(off));
+    }
+    for (int n : {-16, 0, 1, 15, 17}) rejects_launch(pack(d.get(), d.get() + 2 * bytes, n, K), "pack N=" + std::to_string(n));
+    for (int k : {-256, 0, 32, 255, 257, (1 << 20) + 256})
+        rejects_launch(pack(d.get(), d.get() + 2 * bytes, N, k), "pack K=" + std::to_string(k));
+    q.wait_and_throw();
+    const std::vector<uint8_t> after_rejects = d.download(raw.size());
+    check(std::memcmp(after_rejects.data(), raw.data(), raw.size()) == 0, "rejected packs write nothing");
+
+    // Experts: n_groups == 0 is a finished no-op, wrong shape or negative groups throws std::invalid_argument.
+    const std::vector<float> canary(nc::kExpertFF, 7.0f);
+    DevBuf<float> dh(q, canary.size()), dy(q, canary.size()), dx(q, canary.size());
+    dh.upload(canary);
+    dy.upload(canary);
+    dx.upload(canary);
+    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(d.get());
+    DevBuf<nc::ExpertJob> jobs(q, 1);
+    DevBuf<nc::ExpertGroup> groups(q, 1);
+    const nc::ExpertJob hj{};   // slot 0 row 0 out 0
+    const nc::ExpertGroup hg{0, 0, 1};
+    jobs.upload(std::vector<nc::ExpertJob>{hj});
+    groups.upload(std::vector<nc::ExpertGroup>{hg});
+    auto up = [&](int n, int hidden, int ff, int M) {
+        return nc::launch_expert_up_xetile16(q, tiles, jobs.get(), groups.get(), n, dx.get(), dh.get(), hidden, ff, M);
+    };
+    auto down = [&](int n, int hidden, int ff, int M) {
+        return nc::launch_expert_down_xetile16(q, tiles, jobs.get(), groups.get(), n, dx.get(), dy.get(), ff, hidden, M);
+    };
+    constexpr int H = nc::kLatent, F = nc::kExpertFF;
+    for (int M : {1, 2, 3, 8, 64}) {
+        up(0, H, F, M).wait_and_throw();
+        down(0, H, F, M).wait_and_throw();
+    }
+    struct Bad { int n, hidden, ff, M; };
+    for (const Bad& b : {Bad{1, H - 1, F, 1}, {1, 0, F, 1}, {1, F, H, 1}, {1, H, F + 1, 1}, {1, H, 0, 1}, {-1, H, F, 1},
+                         {1, H, F, 0}, {1, H, F, -1}, {0, H - 1, F, 1}, {0, H, F, 0}}) {
+        const std::string at = " groups=" + std::to_string(b.n) + " hidden=" + std::to_string(b.hidden) + " ff=" +
+                               std::to_string(b.ff) + " M=" + std::to_string(b.M);
+        rejects_launch([&] { up(b.n, b.hidden, b.ff, b.M); }, "expert up" + at);
+        rejects_launch([&] { down(b.n, b.hidden, b.ff, b.M); }, "expert down" + at);
+    }
+    q.wait_and_throw();
+    const std::vector<float> got_h = dh.download(canary.size());
+    const std::vector<float> got_y = dy.download(canary.size());
+    check(std::memcmp(got_h.data(), canary.data(), canary.size() * sizeof(float)) == 0 &&
+              std::memcmp(got_y.data(), canary.data(), canary.size() * sizeof(float)) == 0,
+          "expert up/down with n_groups==0 or rejected shape leave canary untouched");
 }
 
 struct BenchWorkload {
@@ -938,8 +1147,20 @@ BenchWorkload make_bench_workload(int M) {
     return w;
 }
 
+std::string ratios_precise_json(const BucketSamples& s) {
+    std::ostringstream os;
+    os << std::setprecision(12) << "[";
+    for (size_t i = 0; i < s.native_ms.size() && i < s.candidate_ms.size(); ++i) {
+        if (i) os << ", ";
+        os << (s.candidate_ms[i] > 0.0 ? s.native_ms[i] / s.candidate_ms[i] : 0.0);
+    }
+    os << "]";
+    return os.str();
+}
+
 // All GPU kernel timings in run_bench use SYCL profiling events (command_end - command_start) on queue q,
 // which MUST be constructed with sycl::property::queue::enable_profiling.
+// Every bucket is GPU-vs-GPU on gpu_device_event_ms; A/A runs BEFORE each bucket's candidate ABBA loop.
 std::vector<BucketResult> run_bench(sycl::queue& q, ExpertPool& pool, int bench_iters, int card,
                                     const std::string& dev_name, const std::string& json_out) {
     QueueDrainGuard drain(q);
@@ -947,56 +1168,74 @@ std::vector<BucketResult> run_bench(sycl::queue& q, ExpertPool& pool, int bench_
     std::vector<AaResult> aa_results;
     const size_t flush_dw = kFlushBytes / sizeof(uint32_t);
     DevBuf<uint32_t> d_flush(q, flush_dw);
-    {
-        uint32_t* fp = d_flush.get();
-        q.parallel_for(sycl::range<1>(flush_dw), [=](sycl::id<1> i) {
-            fp[i.get(0)] = static_cast<uint32_t>(i.get(0)) * 2654435761u + 1013904223u;
-        }).wait_and_throw();
-    }
+    d_flush.fill_value(0x9E3779B9u);   // host upload init (0 kernels); same FlushL2DramKernel does all flushes
+    flush_l2_dram(q, d_flush.get(), flush_dw);
     auto flush = [&]() { flush_l2_dram(q, d_flush.get(), flush_dw); };
 
     const int hidden = nc::kLatent;
     const int ff = nc::kExpertFF;
 
-    // Bucket 1: mxfp4_pack_gpu. CPU-vs-GPU: native is pack_cpu on CPU (steady_clock wall ms, CPU timer),
-    // candidate is launch_pack_xetile16_mxfp4 on GPU (device event command ms). Clearly labeled and kept
-    // out of device-event abba_ci_inputs. A/A calibration uses the candidate GPU device event timer.
+    // Bucket 1: mxfp4_pack_gpu. Matched GPU-vs-GPU device-event ABBA: naive 1-work-item-per-row GPU packer
+    // (NaiveRowPackMxfp4GpuKernel) vs launch_pack_xetile16_mxfp4. Cross-domain pack_cpu vs GPU timing is kept
+    // separately in "cross_domain_cpu_vs_gpu" and excluded from abba_ci_inputs.
     {
         BucketResult br;
         br.name = "mxfp4_pack_gpu";
-        br.native_label = "pack_cpu (CPU steady_clock wall ms, NOT device-event comparable)";
+        br.native_label = "naive_row_pack_mxfp4_gpu (NaiveRowPackMxfp4GpuKernel, GPU device event ms)";
         br.candidate_label = "launch_pack_xetile16_mxfp4 (GPU device event command ms)";
-        br.timing_basis = "cpu_wall_ms_vs_gpu_device_event_ms";
-        br.cpu_vs_gpu = true;
-        std::vector<uint8_t> pack_orig(pool.raw.data(), pool.raw.data() + nc::kUpBytes);
-        std::vector<uint8_t> cpu_buf(nc::kUpBytes);
-        // Warm the real pack input buffer (pool.d_raw raw MXFP4 weights) in L2, without modifying it.
+        br.timing_basis = "gpu_device_event_ms";
+        br.cpu_vs_gpu = false;
+        DevBuf<uint32_t> d_pack_naive(q, nc::kUpDwords), d_pack_cand(q, nc::kUpDwords);
+        {
+            std::vector<uint8_t> cpu_ref(pool.raw.data(), pool.raw.data() + nc::kUpBytes);
+            check(xt::pack_cpu(xt::kGgmlMxfp4, cpu_ref.data(), ff, hidden), "bench pack_cpu reference ok");
+            launch_naive_row_pack_mxfp4(q, pool.d_raw.get(), d_pack_naive.get(), ff, hidden).wait_and_throw();
+            nc::launch_pack_xetile16_mxfp4(q, pool.d_raw.get(), d_pack_cand.get(), ff, hidden).wait_and_throw();
+            const std::vector<uint32_t> got_naive = d_pack_naive.download(nc::kUpDwords);
+            const std::vector<uint32_t> got_cand = d_pack_cand.download(nc::kUpDwords);
+            check(std::memcmp(got_naive.data(), cpu_ref.data(), nc::kUpBytes) == 0 &&
+                      std::memcmp(got_cand.data(), cpu_ref.data(), nc::kUpBytes) == 0,
+                  "mxfp4_pack_gpu pre-timing memcmp == pack_cpu (naive GPU and xetile16 GPU)");
+        }
+
         const size_t pack_warm_floats = nc::kUpBytes / sizeof(float);
         DevBuf<float> d_touch_dst(q, pack_warm_floats);
         auto touch_pack_input = [&]() {
             touch_x_l2(q, reinterpret_cast<const float*>(pool.d_raw.get()), d_touch_dst.get(), pack_warm_floats);
         };
         auto run_native = [&]() -> double {
+            sycl::event ev = launch_naive_row_pack_mxfp4(q, pool.d_raw.get(), d_pack_naive.get(), ff, hidden);
+            return event_ms(ev);
+        };
+        auto run_cand = [&]() -> double {
+            sycl::event ev = nc::launch_pack_xetile16_mxfp4(q, pool.d_raw.get(), d_pack_cand.get(), ff, hidden);
+            return event_ms(ev);  // GPU device-event time (command_end - command_start)
+        };
+
+        // A/A calibration FIRST (native vs native), before any candidate ABBA sample.
+        AaResult ae;
+        ae.name = br.name;
+        ae.cold_dram = run_abba_pairs(bench_iters, false, run_native, run_native, flush, touch_pack_input);
+        ae.warm_l2_x = run_abba_pairs(bench_iters, true, run_native, run_native, flush, touch_pack_input);
+        aa_results.push_back(std::move(ae));
+
+        br.samples.cold_dram = run_abba_pairs(bench_iters, false, run_native, run_cand, flush, touch_pack_input);
+        br.samples.warm_l2_x = run_abba_pairs(bench_iters, true, run_native, run_cand, flush, touch_pack_input);
+
+        std::vector<uint8_t> pack_orig(pool.raw.data(), pool.raw.data() + nc::kUpBytes);
+        std::vector<uint8_t> cpu_buf(nc::kUpBytes);
+        auto run_pack_cpu = [&]() -> double {
             std::memcpy(cpu_buf.data(), pack_orig.data(), nc::kUpBytes);
             const double t0 = now_ms();  // CPU wall timer for CPU pack_cpu only
             const bool ok = xt::pack_cpu(xt::kGgmlMxfp4, cpu_buf.data(), ff, hidden);
             const double dt = now_ms() - t0;
-            if (!ok) check(false, "pack_cpu bench call failed");
+            if (!ok) check(false, "pack_cpu cross-domain bench call failed");
             return dt;
         };
-        auto run_cand = [&]() -> double {
-            sycl::event ev = nc::launch_pack_xetile16_mxfp4(q, pool.d_raw.get(), pool.d_pack_dst.get(), ff, hidden);
-            return event_ms(ev);  // GPU device-event time (command_end - command_start)
-        };
-        br.samples.cold_dram = run_abba_pairs(bench_iters, false, run_native, run_cand, flush, touch_pack_input);
-        br.samples.warm_l2_x = run_abba_pairs(bench_iters, true, run_native, run_cand, flush, touch_pack_input);
+        br.has_cross_domain = true;
+        br.cross_domain.cold_dram = run_abba_pairs(bench_iters, false, run_pack_cpu, run_cand, flush, touch_pack_input);
+        br.cross_domain.warm_l2_x = run_abba_pairs(bench_iters, true, run_pack_cpu, run_cand, flush, touch_pack_input);
         results.push_back(std::move(br));
-
-        AaResult ae;
-        ae.name = "mxfp4_pack_gpu_launcher_device_event";
-        ae.cold_dram = run_abba_pairs(bench_iters, false, run_cand, run_cand, flush, touch_pack_input);
-        ae.warm_l2_x = run_abba_pairs(bench_iters, true, run_cand, run_cand, flush, touch_pack_input);
-        aa_results.push_back(std::move(ae));
     }
 
     struct ExpertBenchSpec {
@@ -1049,9 +1288,7 @@ std::vector<BucketResult> run_bench(sycl::queue& q, ExpertPool& pool, int bench_
         std::function<double()> run_native, run_cand;
         if (spec.is_up) {
             run_native = [&]() -> double {
-                sycl::event ev = q.parallel_for(
-                    nc::lanes_range(static_cast<size_t>(n_jobs), static_cast<size_t>(nc::kExpertFF)),
-                    nc::ExpertUpKernel(pool.d_raw.get(), d_jobs.get(), d_x.get(), d_h_nc1.get()));
+                sycl::event ev = nc::launch_expert_up(q, pool.d_raw.get(), d_jobs.get(), n_jobs, d_x.get(), d_h_nc1.get());
                 return event_ms(ev);
             };
             run_cand = [&]() -> double {
@@ -1068,9 +1305,7 @@ std::vector<BucketResult> run_bench(sycl::queue& q, ExpertPool& pool, int bench_
                   std::string("bench Up finite + native==xetile16 ") + spec.name);
         } else {
             run_native = [&]() -> double {
-                sycl::event ev = q.parallel_for(
-                    nc::lanes_range(static_cast<size_t>(n_jobs), static_cast<size_t>(nc::kLatent)),
-                    nc::ExpertDownKernel(pool.d_raw.get(), d_jobs.get(), d_h_in.get(), d_y_nc1.get()));
+                sycl::event ev = nc::launch_expert_down(q, pool.d_raw.get(), d_jobs.get(), n_jobs, d_h_in.get(), d_y_nc1.get());
                 return event_ms(ev);
             };
             run_cand = [&]() -> double {
@@ -1091,21 +1326,40 @@ std::vector<BucketResult> run_bench(sycl::queue& q, ExpertPool& pool, int bench_
         br.name = spec.name;
         br.native_label = std::string("nc1_raw_") + (spec.is_up ? "ExpertUpKernel" : "ExpertDownKernel");
         br.candidate_label = std::string("xetile16_") + (spec.is_up ? "launch_expert_up" : "launch_expert_down");
-        br.samples.cold_dram = run_abba_pairs(bench_iters, false, run_native, run_cand, flush, touch_real_in);
-        br.samples.warm_l2_x = run_abba_pairs(bench_iters, true, run_native, run_cand, flush, touch_real_in);
-        results.push_back(std::move(br));
+        br.timing_basis = "gpu_device_event_ms";
 
-        // A/A calibration: native vs native using the exact same device-event timer and ABBA schedule.
+        // A/A calibration: native vs native FIRST, using the exact same device-event timer and ABBA schedule.
         AaResult ae;
         ae.name = spec.name;
         ae.cold_dram = run_abba_pairs(bench_iters, false, run_native, run_native, flush, touch_real_in);
         ae.warm_l2_x = run_abba_pairs(bench_iters, true, run_native, run_native, flush, touch_real_in);
         aa_results.push_back(std::move(ae));
+
+        br.samples.cold_dram = run_abba_pairs(bench_iters, false, run_native, run_cand, flush, touch_real_in);
+        br.samples.warm_l2_x = run_abba_pairs(bench_iters, true, run_native, run_cand, flush, touch_real_in);
+        results.push_back(std::move(br));
     }
 
     std::vector<const BucketResult*> ci_results;
     for (const BucketResult& r : results) {
-        if (!r.cpu_vs_gpu) ci_results.push_back(&r);
+        if (!r.cpu_vs_gpu && r.timing_basis == "gpu_device_event_ms") ci_results.push_back(&r);
+    }
+
+    // Cross-domain CPU-vs-GPU summary string (mxfp4_pack_gpu only; never part of GPU-vs-GPU means/abba_ci_inputs).
+    std::string cross_json = "null";
+    for (const BucketResult& r : results) {
+        if (r.has_cross_domain) {
+            std::ostringstream cx;
+            cx << std::fixed << std::setprecision(6)
+               << "{\"timing_basis\": \"cpu_wall_ms_vs_gpu_device_event_ms\", "
+               << "\"native_label\": \"pack_cpu (CPU steady_clock wall ms)\", "
+               << "\"candidate_label\": \"launch_pack_xetile16_mxfp4 (GPU device event command ms)\", "
+               << "\"included_in_abba_ci\": false, "
+               << "\"cold_dram\": " << samples_json(r.cross_domain.cold_dram) << ", "
+               << "\"warm_l2_x\": " << samples_json(r.cross_domain.warm_l2_x) << "}";
+            cross_json = cx.str();
+            break;
+        }
     }
 
     // Emit JSON receipt + plain float-list sidecar files directly consumable by arcane_kernel_gate.py abba-ci.
@@ -1124,7 +1378,8 @@ std::vector<BucketResult> run_bench(sycl::queue& q, ExpertPool& pool, int bench_
        << "  \"bench_iters\": " << bench_iters << ",\n"
        << "  \"flush_bytes\": " << kFlushBytes << ",\n"
        << "  \"gpu_timing_method\": \"sycl_event_profiling_command_end_minus_command_start_ms\",\n"
-       << "  \"cpu_vs_gpu_note\": \"mxfp4_pack_gpu native is CPU pack_cpu steady_clock wall ms vs GPU device event ms; excluded from abba_ci_inputs\",\n"
+       << "  \"cpu_vs_gpu_note\": \"all 7 abba_ci_inputs buckets are matched GPU-vs-GPU device-event_ms; CPU pack_cpu vs GPU diagnostic is in cross_domain_cpu_vs_gpu only\",\n"
+       << "  \"cross_domain_cpu_vs_gpu\": " << cross_json << ",\n"
        << "  \"modes\": [\"cold_dram\", \"warm_l2_x\"],\n"
        << "  \"checks\": " << g_checks << ",\n"
        << "  \"failures\": " << g_fails << ",\n"
@@ -1138,19 +1393,23 @@ std::vector<BucketResult> run_bench(sycl::queue& q, ExpertPool& pool, int bench_
            << "\"timing_basis\": \"" << r.timing_basis << "\", "
            << "\"cpu_vs_gpu\": " << (r.cpu_vs_gpu ? "true" : "false") << ", "
            << "\"cold_dram\": " << samples_json(r.samples.cold_dram) << ", "
-           << "\"warm_l2_x\": " << samples_json(r.samples.warm_l2_x) << "}"
-           << (i + 1 < results.size() ? ",\n" : "\n");
+           << "\"warm_l2_x\": " << samples_json(r.samples.warm_l2_x);
+        if (r.has_cross_domain) js << ", \"cross_domain_cpu_vs_gpu\": " << cross_json;
+        js << "}" << (i + 1 < results.size() ? ",\n" : "\n");
     }
     js << "  },\n  \"abba_ci_inputs\": {\n";
     for (size_t i = 0; i < ci_results.size(); ++i) {
         const BucketResult& r = *ci_results[i];
         js << "    \"" << r.name << "\": {"
            << "\"native_ms\": " << doubles_json(r.samples.cold_dram.native_ms) << ", "
-           << "\"candidate_ms\": " << doubles_json(r.samples.cold_dram.candidate_ms) << "}"
+           << "\"candidate_ms\": " << doubles_json(r.samples.cold_dram.candidate_ms) << ", "
+           << "\"timing_basis\": \"" << r.timing_basis << "\", "
+           << "\"aa_samples\": \"" << json_escape(json_out + "." + r.name + ".aa.json") << "\"}"
            << (i + 1 < ci_results.size() ? ",\n" : "\n");
     }
     js << "  },\n  \"aa_calibration\": {\n"
        << "    \"timer\": \"sycl_event_profiling_command_end_minus_command_start_ms\",\n"
+       << "    \"computed_before_candidate_abba\": true,\n"
        << "    \"buckets\": {\n";
     for (size_t i = 0; i < aa_results.size(); ++i) {
         const AaResult& a = aa_results[i];
@@ -1170,26 +1429,38 @@ std::vector<BucketResult> run_bench(sycl::queue& q, ExpertPool& pool, int bench_
 
         for (const BucketResult* rp : ci_results) {
             const BucketResult& r = *rp;
+            const AaResult* ap = nullptr;
+            for (const AaResult& a : aa_results)
+                if (a.name == r.name) { ap = &a; break; }
+            if (!ap) throw std::runtime_error("missing A/A calibration for bucket " + r.name);
             const std::string n_path = json_out + "." + r.name + ".native.json";
             const std::string c_path = json_out + "." + r.name + ".candidate.json";
+            const std::string aa_path = json_out + "." + r.name + ".aa.json";
             {
                 std::ofstream nf(n_path, std::ios::binary | std::ios::trunc);
                 std::ofstream cf(c_path, std::ios::binary | std::ios::trunc);
-                if (!nf || !cf) throw std::runtime_error("cannot write abba-ci sidecar for " + r.name);
+                std::ofstream af(aa_path, std::ios::binary | std::ios::trunc);
+                if (!nf || !cf || !af) throw std::runtime_error("cannot write abba-ci sidecar for " + r.name);
                 nf << doubles_json(r.samples.cold_dram.native_ms) << "\n";
                 cf << doubles_json(r.samples.cold_dram.candidate_ms) << "\n";
+                af << ratios_precise_json(ap->cold_dram) << "\n";
             }
             const std::string wn_path = json_out + "." + r.name + ".warm_l2_x.native.json";
             const std::string wc_path = json_out + "." + r.name + ".warm_l2_x.candidate.json";
+            const std::string waa_path = json_out + "." + r.name + ".warm_l2_x.aa.json";
             {
                 std::ofstream nf(wn_path, std::ios::binary | std::ios::trunc);
                 std::ofstream cf(wc_path, std::ios::binary | std::ios::trunc);
-                if (!nf || !cf) throw std::runtime_error("cannot write warm abba-ci sidecar for " + r.name);
+                std::ofstream af(waa_path, std::ios::binary | std::ios::trunc);
+                if (!nf || !cf || !af) throw std::runtime_error("cannot write warm abba-ci sidecar for " + r.name);
                 nf << doubles_json(r.samples.warm_l2_x.native_ms) << "\n";
                 cf << doubles_json(r.samples.warm_l2_x.candidate_ms) << "\n";
+                af << ratios_precise_json(ap->warm_l2_x) << "\n";
             }
-            std::printf("ABBA_CI_CMD %s python3 -B arcane/tests/arcane_kernel_gate.py abba-ci --native %s --candidate %s --threshold 0.99\n",
-                        r.name.c_str(), n_path.c_str(), c_path.c_str());
+            std::printf("ABBA_CI_CMD %s python3 -B arcane/tests/arcane_kernel_gate.py abba-ci --native %s --candidate %s --threshold 0.99 --aa-samples %s\n",
+                        r.name.c_str(), n_path.c_str(), c_path.c_str(), aa_path.c_str());
+            std::printf("ABBA_WARM_CI_CMD %s python3 -B arcane/tests/arcane_kernel_gate.py abba-ci --native %s --candidate %s --threshold 0.99 --aa-samples %s\n",
+                        r.name.c_str(), wn_path.c_str(), wc_path.c_str(), waa_path.c_str());
         }
         std::printf("ABBA_JSON_OUT %s\n", json_out.c_str());
     } else {
@@ -1310,6 +1581,7 @@ int main(int argc, char** argv) {
         }
         run_edge_scale_tests(q);
         run_scatter_pack_tests(q, host_raw.data());
+        run_xetile16_argument_tests(q);
         run_correctness(q, pool, pool.raw);
         if (skip_bench) {
             if (!json_out.empty()) {

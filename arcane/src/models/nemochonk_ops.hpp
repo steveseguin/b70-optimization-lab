@@ -15,6 +15,15 @@
 // Kernels: SIMD16, GRF 128, group barriers, SLM and striped sub-group block reads. No sub-group shuffle, broadcast or
 // reduction: a shuffle or broadcast suppresses IGC's spill retry for every other kernel of the device image
 // (playbook/hardware/intel-bmg-g31.md), and SYCL leaves the order of a reduction open.
+//
+// Translation-unit kernel-count split (neither macro defined == full unmodified header):
+//   - B70_NEMOCHONK_CORE_ONLY: non-MoE core + raw MoE kernels/launchers only (no xetile16 kernels/launchers).
+//   - B70_NEMOCHONK_XETILE16_ONLY: constants, ExpertJob/ExpertGroup/ExpertSlru, scalar mxfp4/clamped_relu2, raw
+//     ExpertUp/ExpertDown + launch_experts, and the xetile16 kernels/launchers only (no non-MoE core kernels).
+
+#if defined(B70_NEMOCHONK_CORE_ONLY) && defined(B70_NEMOCHONK_XETILE16_ONLY)
+#error "B70_NEMOCHONK_CORE_ONLY and B70_NEMOCHONK_XETILE16_ONLY are mutually exclusive"
+#endif
 
 #include "kernels/registry/xetile16_v0.hpp"
 
@@ -644,6 +653,7 @@ inline sycl::nd_range<2> lanes_range(size_t rows, size_t cols = kLanes) {
     return {{rows, (cols + kLanes - 1) / kLanes * kLanes}, {1, size_t(kLanes)}};
 }
 
+#ifndef B70_NEMOCHONK_XETILE16_ONLY
 struct HcInitKernel : KernelBase {
     const float* embd; float* streams; int D;
     HcInitKernel(const float* e, float* s, int d) : embd(e), streams(s), D(d) {}
@@ -1070,6 +1080,8 @@ struct RouteKernel : KernelBase {
     }
 };
 
+#endif // B70_NEMOCHONK_XETILE16_ONLY
+
 // h [jobs][4096] = clamped_relu2(up[slot] @ x[row])
 struct ExpertUpKernel : KernelBase {
     const uint8_t* stage; const ExpertJob* jobs; const float* x; float* h;
@@ -1092,6 +1104,7 @@ struct ExpertDownKernel : KernelBase {
     }
 };
 
+#ifndef B70_NEMOCHONK_CORE_ONLY
 // ---- xetile16 experts ----------------------------------------------------------------------------------------------
 
 template <int N, class F> [[clang::always_inline]] inline void unroll(F&& f) {
@@ -1239,6 +1252,9 @@ template <int MT> struct ExpertDownXeTile16Kernel : KernelBase {
     }
 };
 
+#endif // B70_NEMOCHONK_CORE_ONLY
+
+#ifndef B70_NEMOCHONK_XETILE16_ONLY
 // Rank order, whatever batches the experts were staged in.
 struct ExpertSumKernel : KernelBase {
     const float *y, *wts; float* out;
@@ -1253,6 +1269,7 @@ struct ExpertSumKernel : KernelBase {
         out[m * kLatent + i] = acc;
     }
 };
+#endif // B70_NEMOCHONK_XETILE16_ONLY
 
 // ---- Launchers (in-order queue) ------------------------------------------------------------------------------------
 // One launch each, returning its event, except the three marked "all launches of".
@@ -1260,10 +1277,12 @@ struct ExpertSumKernel : KernelBase {
 template <class Make> inline sycl::event submit_slm(sycl::queue& q, sycl::nd_range<2> range, size_t floats, Make make) {
     return q.submit([&](sycl::handler& h) { h.parallel_for(range, make(LocalF(floats, h))); });
 }
+
 inline sycl::nd_range<1> flat_range(size_t n) {
     return {(n + kLanes - 1) / kLanes * kLanes, size_t(kLanes)};
 }
 
+#ifndef B70_NEMOCHONK_XETILE16_ONLY
 inline sycl::event launch_hc_init(sycl::queue& q, const float* embd, float* streams, int M, int D) {
     return q.parallel_for(lanes_range(M, D), HcInitKernel(embd, streams, D));
 }
@@ -1351,6 +1370,8 @@ inline sycl::event launch_route(sycl::queue& q, const float* logits, const float
     return submit_slm(q, lanes_range(M), RouteKernel::kSlm,
                       [&](LocalF l) { return RouteKernel(logits, bias, ids, wts, l); });
 }
+#endif // B70_NEMOCHONK_XETILE16_ONLY
+
 inline sycl::event launch_expert_up(sycl::queue& q, const uint8_t* stage, const ExpertJob* jobs, int n_jobs, const float* x,
                                     float* h) {
     return q.parallel_for(lanes_range(n_jobs, kExpertFF), ExpertUpKernel(stage, jobs, x, h));
@@ -1365,10 +1386,14 @@ inline void launch_experts(sycl::queue& q, const uint8_t* stage, const ExpertJob
     launch_expert_up(q, stage, jobs, n_jobs, x, h);
     launch_expert_down(q, stage, jobs, n_jobs, h, y);
 }
+
+#ifndef B70_NEMOCHONK_XETILE16_ONLY
 inline sycl::event launch_expert_sum(sycl::queue& q, const float* y, const float* wts, float* out, int M) {
     return q.parallel_for(lanes_range(M, kLatent), ExpertSumKernel(y, wts, out));
 }
+#endif // B70_NEMOCHONK_XETILE16_ONLY
 
+#ifndef B70_NEMOCHONK_CORE_ONLY
 // raw_src [N][K / 32 * 17] and dst_tiles hold the same number of bytes and must not overlap. Both on 4-byte boundaries.
 inline sycl::event launch_pack_xetile16_mxfp4(sycl::queue& q, const uint8_t* raw_src, uint32_t* dst_tiles, int N, int K) {
     const uintptr_t src = reinterpret_cast<uintptr_t>(raw_src), dst = reinterpret_cast<uintptr_t>(dst_tiles);
@@ -1413,6 +1438,7 @@ inline sycl::event launch_expert_down_xetile16(sycl::queue& q, const uint32_t* p
                                                int hidden, int M) {
     return launch_expert_xetile16<ExpertDownXeTile16Kernel>(q, n_groups, kLatent, M, hidden, ff, packed_base, jobs, groups, h, y);
 }
+#endif // B70_NEMOCHONK_CORE_ONLY
 #endif // B70_SHARED_HOST_ONLY
 
 } // namespace b70::nemochonk

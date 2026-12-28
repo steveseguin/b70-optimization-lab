@@ -1,5 +1,6 @@
-// GPU tests of the NemoChonk kernels: every kernel against its plain C++ reference, compared bit for bit.
-// Includes ONLY nemochonk_ops.hpp, so the ahead-of-time build stays small (22 kernels).
+// GPU tests of the NemoChonk core + raw MoE kernels (B70_NEMOCHONK_CORE_ONLY): every kernel against its plain C++
+// reference, compared bit for bit. Includes ONLY nemochonk_ops.hpp, so the ahead-of-time build stays small (22 kernels).
+// The xetile16 pack/scatter/argument checks live in test_nemochonk_mxfp4_xetile16_gpu.cpp (B70_NEMOCHONK_XETILE16_ONLY).
 //
 // From arcane/, card 0:
 //   icpx -fsycl -fsycl-targets=intel_gpu_bmg_g31 -std=c++20 -O2 -Wall -Wextra -Werror -Wno-overriding-option
@@ -8,6 +9,7 @@
 //   ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 120 /tmp/test_nemochonk_ops_gpu
 // Spill check of the built images (expect spills=0 priv=0 tb=0):
 //   python3 -B tests/arcane_zeinfo.py /tmp/test_nemochonk_ops_gpu
+#define B70_NEMOCHONK_CORE_ONLY 1
 #include "../src/models/nemochonk_ops.hpp"
 
 #include <sycl/sycl.hpp>
@@ -318,126 +320,6 @@ void test_moe(sycl::queue& q, int M) {
     expect(c.get(dsum, sum.size()), sum, "expert sum" + at);
 }
 
-std::vector<uint8_t> random_experts(int n) {
-    std::vector<uint8_t> v(size_t(n) * nc::kExpertBytes);
-    for (auto& b : v) b = uint8_t(rng());
-    return v;
-}
-bool packed_like_cpu(const uint32_t* got, const uint8_t* raw, int N, int K) {
-    std::vector<uint8_t> want(raw, raw + size_t(N) * size_t(K / 32) * nc::kMxfp4Block);
-    return nc::xt::pack_cpu(nc::xt::kGgmlMxfp4, want.data(), N, K) && std::memcmp(got, want.data(), want.size()) == 0;
-}
-
-// Staged experts into scattered cache slots; everything else in the cache, and past its end, keeps its value.
-void test_pack_scatter(sycl::queue& q) {
-    constexpr int kSlots = 16;
-    constexpr size_t kGuard = 4096;
-    Card c(q);
-    std::vector<uint32_t> cache(kSlots * nc::kExpertDwords + kGuard);
-    for (size_t i = 0; i < cache.size(); ++i) cache[i] = uint32_t(i) * 2654435761u ^ 0xA5A5A5A5u;
-    uint32_t* d_cache = c.put(cache);
-    // Later batches overwrite slots of earlier ones, as an eviction does.
-    for (const std::vector<int32_t>& slots : {std::vector<int32_t>{15, 0, 7, 3}, {7}, {4, 15, 2}}) {
-        std::string at = " slots=";
-        for (int32_t s : slots) at += std::to_string(s) + ",";
-        const auto stage = random_experts(int(slots.size()));
-        nc::launch_pack_experts_xetile16(q, c.put(stage), d_cache, c.put(slots), int(slots.size())).wait_and_throw();
-        const auto got = c.get(d_cache, cache.size());
-        for (size_t i = 0; i < slots.size(); ++i) {
-            const uint32_t* g = &got[size_t(slots[i]) * nc::kExpertDwords];
-            const uint8_t* raw = &stage[i * nc::kExpertBytes];
-            require(packed_like_cpu(g, raw, nc::kExpertFF, nc::kLatent), "pack scatter: up == pack_cpu" + at);
-            require(packed_like_cpu(g + nc::kUpDwords, raw + nc::kUpBytes, nc::kLatent, nc::kExpertFF),
-                    "pack scatter: down == pack_cpu" + at);
-        }
-        for (int s = 0; s <= kSlots; ++s) {   // s == kSlots: the guard
-            if (std::find(slots.begin(), slots.end(), s) != slots.end()) continue;
-            const size_t from = size_t(s) * nc::kExpertDwords, n = s < kSlots ? nc::kExpertDwords : kGuard;
-            require(std::memcmp(&got[from], &cache[from], n * 4) == 0, "pack scatter: slot " + std::to_string(s) + " untouched" + at);
-        }
-        cache = got;
-    }
-}
-
-template <class F> void rejects(F&& launch, const std::string& what) {
-    bool threw = false;
-    try {
-        launch();
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    require(threw, "rejected: " + what);
-}
-
-void test_xetile16_arguments(sycl::queue& q) {
-    Card c(q);
-    // Matrices side by side are not an overlap. 16 rows take the small work-group, 64 the large one.
-    for (int N : {16, 64}) {
-        const size_t bytes = size_t(N) * nc::kTileRowBytes;
-        std::vector<uint8_t> raw(3 * bytes);
-        for (auto& b : raw) b = uint8_t(rng());
-        uint8_t* d = c.put(raw);
-        nc::launch_pack_xetile16_mxfp4(q, d + bytes, reinterpret_cast<uint32_t*>(d), N, 256);
-        nc::launch_pack_xetile16_mxfp4(q, d + bytes, reinterpret_cast<uint32_t*>(d + 2 * bytes), N, 256).wait_and_throw();
-        const auto got = c.get(reinterpret_cast<const uint32_t*>(d), 3 * bytes / 4);
-        const std::string at = " N=" + std::to_string(N);
-        require(packed_like_cpu(got.data(), &raw[bytes], N, 256), "pack just below the source" + at);
-        require(packed_like_cpu(&got[2 * bytes / 4], &raw[bytes], N, 256), "pack just above the source" + at);
-        require(std::memcmp(&got[bytes / 4], &raw[bytes], bytes) == 0, "pack keeps its source" + at);
-    }
-    // Nothing below may reach the card: d keeps its bytes.
-    constexpr int N = 16, K = 256;
-    constexpr size_t bytes = N * nc::kTileRowBytes;
-    std::vector<uint8_t> raw(4 * bytes);
-    for (auto& b : raw) b = uint8_t(rng());
-    uint8_t* d = c.put(raw);
-    auto pack = [&](const uint8_t* src, uint8_t* dst, int n, int k) {
-        return [&q, src, dst, n, k] { nc::launch_pack_xetile16_mxfp4(q, src, reinterpret_cast<uint32_t*>(dst), n, k); };
-    };
-    rejects(pack(nullptr, d, N, K), "pack from null");
-    rejects(pack(d, nullptr, N, K), "pack to null");
-    for (size_t off : {1, 2, 3}) {
-        rejects(pack(d + off, d + 2 * bytes, N, K), "pack from an unaligned source +" + std::to_string(off));
-        rejects(pack(d, d + 2 * bytes + off, N, K), "pack to an unaligned destination +" + std::to_string(off));
-    }
-    for (size_t off : {size_t(0), size_t(4), bytes / 2, bytes - 4}) {
-        rejects(pack(d, d + off, N, K), "pack overlap, destination +" + std::to_string(off));
-        rejects(pack(d + off, d, N, K), "pack overlap, source +" + std::to_string(off));
-    }
-    for (int n : {-16, 0, 1, 15, 17}) rejects(pack(d, d + 2 * bytes, n, K), "pack N=" + std::to_string(n));
-    for (int k : {-256, 0, 32, 255, 257, (1 << 20) + 256}) rejects(pack(d, d + 2 * bytes, N, k), "pack K=" + std::to_string(k));
-    q.wait_and_throw();
-    expect(c.get(d, raw.size()), raw, "rejected packs write nothing");
-
-    // Experts: no groups is a finished no-op, a wrong shape an error.
-    const std::vector<float> canary(nc::kExpertFF, 7.0f);
-    float *dh = c.put(canary), *dy = c.put(canary), *dx = c.put(canary);
-    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(d);
-    const auto* jobs = c.put(std::vector<nc::ExpertJob>(1));
-    const auto* groups = c.put(std::vector<nc::ExpertGroup>{{0, 0, 1}});
-    auto up = [&](int n, int hidden, int ff, int M) {
-        return nc::launch_expert_up_xetile16(q, tiles, jobs, groups, n, dx, dh, hidden, ff, M);
-    };
-    auto down = [&](int n, int hidden, int ff, int M) {
-        return nc::launch_expert_down_xetile16(q, tiles, jobs, groups, n, dx, dy, ff, hidden, M);
-    };
-    constexpr int H = nc::kLatent, F = nc::kExpertFF;
-    for (int M : {1, 2, 3, 8, 64}) {
-        up(0, H, F, M).wait_and_throw();
-        down(0, H, F, M).wait_and_throw();
-    }
-    struct Bad { int n, hidden, ff, M; };
-    for (const Bad& b : {Bad{1, H - 1, F, 1}, {1, 0, F, 1}, {1, F, H, 1}, {1, H, F + 1, 1}, {1, H, 0, 1}, {-1, H, F, 1},
-                         {1, H, F, 0}, {1, H, F, -1}, {0, H - 1, F, 1}, {0, H, F, 0}}) {
-        const std::string at = " groups=" + std::to_string(b.n) + " hidden=" + std::to_string(b.hidden) + " ff=" +
-                               std::to_string(b.ff) + " M=" + std::to_string(b.M);
-        rejects([&] { up(b.n, b.hidden, b.ff, b.M); }, "expert up" + at);
-        rejects([&] { down(b.n, b.hidden, b.ff, b.M); }, "expert down" + at);
-    }
-    q.wait_and_throw();
-    expect(c.get(dh, canary.size()), canary, "expert up without groups writes nothing");
-    expect(c.get(dy, canary.size()), canary, "expert down without groups writes nothing");
-}
 } // namespace
 
 int main() {
@@ -453,8 +335,6 @@ int main() {
             test_moe(q, M);
         }
         test_expert_scale_ff(q);
-        test_pack_scatter(q);
-        test_xetile16_arguments(q);
         test_attention(q, 0, 1, false);
         test_attention(q, 0, 70, false);
         test_attention(q, nc::kDsaTopK - 2, 4, false);   // dense and sparse rows in one chunk
