@@ -427,13 +427,13 @@ private:
     template<class T> T* alloc(size_t count) {
         if (dc.total_vram_bytes > memory_budget || count > (memory_budget - dc.total_vram_bytes) / sizeof(T))
             throw std::runtime_error("Inkling2WideGraph allocation would exhaust the 512 MiB card reserve");
-        const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        const size_t free = dc.effective_free_mem();
         if (free < reserve_bytes || count > (free - reserve_bytes) / sizeof(T))
             throw std::runtime_error("Insufficient free memory for this Inkling wide allocation");
         return dc.alloc_dev<T>(count);
     }
     bool room(size_t bytes) const {
-        const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        const size_t free = dc.effective_free_mem();
         return free >= reserve_bytes && bytes <= free - reserve_bytes && dc.total_vram_bytes <= memory_budget &&
                bytes <= memory_budget - dc.total_vram_bytes;
     }
@@ -673,7 +673,7 @@ private:
             const auto &gu = gg.require(prefix + "gate_up_exps.weight");
             const auto &dn = gg.require(prefix + "down_exps.weight");
             const size_t bytes = (gu.nbytes + dn.nbytes) / 9;
-            const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+            const size_t free = dc.effective_free_mem();
             if (!(free > reserve_bytes && bytes <= free - reserve_bytes && bytes <= memory_budget - dc.total_vram_bytes)) break;
             uint32_t* pair = alloc<uint32_t>(bytes / sizeof(uint32_t));
             auto pack = [&](const TensorInfo &t, size_t word_offset) {
@@ -1712,7 +1712,8 @@ public:
         if (ctx > gg.meta_i.at("inkling2.context_length")) throw std::invalid_argument("Invalid Inkling context");
         if (!dc.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Free card memory unavailable (enable ZES_ENABLE_SYSMAN=1)");
-        const size_t available = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        apply_vram_cap_from_env(dc, 0, 1);   // B70_VRAM_CAP_MIB. Nothing is allocated yet.
+        const size_t available = dc.effective_free_mem();
         if (available <= reserve_bytes) throw std::runtime_error("Insufficient free card memory");
         memory_budget = available - reserve_bytes;
         const auto model_weights = validate_model(gg);

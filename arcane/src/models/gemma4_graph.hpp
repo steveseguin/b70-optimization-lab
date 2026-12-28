@@ -2115,6 +2115,7 @@ private:
             }
             devs.emplace_back(gpus[c], c);
         }
+        apply_vram_caps_from_env(devs);   // B70_VRAM_CAP_MIB, by rank order. Before any sizing or allocation.
         return devs.front();
     }
 
@@ -2461,7 +2462,7 @@ private:
             for (auto& [row, group] : groups) {
                 const size_t stride = row * slot_ctx;
                 group.pool = std::make_unique<VmmKvPool>(dev.q, group.slot_count(wide_slots), stride,
-                                                         limit, dev.total_mem() - limit);
+                                                         limit, dev.vmm_reserve_bytes());
                 if (wide_slots > 1 && group.pool->slot_va_size() != stride) {
                     std::fprintf(stderr, "[Gemma4] unaligned wide KV stride; using static KV\n");
                     return;
@@ -3122,7 +3123,7 @@ private:
             const size_t lim = rdev.vram_limit();
             auto rp = [&](DevWeight& w) {
                 if (!w.ptr || w.type != GGML_Q8_0 || w.n_experts != 1 || w.N <= 0 || w.K <= 0 || (w.K % 64) != 0) return;
-                if (w.nbytes > tmp.cap && lim > 0 && (w.nbytes > lim || rdev.total_vram_bytes > lim - w.nbytes)) return;
+                if (w.nbytes > tmp.cap && !vram_alloc_fits(lim, rdev.total_vram_bytes, w.nbytes)) return;
                 repack_q8_0_dev_weight(rdev, w, tmp.ptr, tmp.cap);
             };
             for_each_2d_layer_weight(rp);

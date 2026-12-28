@@ -8,8 +8,120 @@
 //     §1. Peer reads therefore import a peer's buffer into this card's context via Level Zero IPC handles
 //     (L0FastApi::ipc_ok), the DeepSeek engine's pattern, measured as fast as a shared native context on 2026-11-11.)
 //   - Hard VRAM cap (total_mem - reserve, default 512 MiB) so xe never silently spills past 32 GiB into host RAM.
+//   - B70_VRAM_CAP_MIB (opt-in) plans and enforces a smaller card than the hardware has. See parse_vram_cap_mib().
 //   - 20 ms destructor drain after q.wait() + sycl::free() to prevent copy-engine resets on rapid exit.
+//
+// -DB70_SHARED_HOST_ONLY (or B70_DEVICE_VRAM_CAP_ONLY, for a SYCL build without the loaders on its include path)
+// exposes only the SYCL-free VRAM cap parser and arithmetic below.
 
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace b70 {
+
+// ---- B70_VRAM_CAP_MIB: simulate smaller cards (e.g. 16 GiB on a 32 GiB one) -----------------------------------------
+// One positive MiB count for every rank, or exactly n_ranks comma-separated counts in rank (--cards) order: entry r
+// belongs to the r-th card listed, never to physical card r. Unset or empty -> no cap (empty result), whatever
+// n_ranks is. A single value is expanded to n_ranks entries. Anything else throws std::invalid_argument: a non-digit,
+// sign, space or empty token, 0, a value above kMaxVramCapMib, a count other than 1 or n_ranks, or n_ranks
+// outside [1, 8].
+inline constexpr uint32_t kMaxVramCapMib = 1u << 24;   // 16 TiB
+inline constexpr size_t kMaxVramCapRanks = 8;
+
+inline std::vector<uint32_t> parse_vram_cap_mib(const char* v, size_t n_ranks,
+                                                const char* env_name = "B70_VRAM_CAP_MIB") {
+    std::vector<uint32_t> caps;
+    if (!v || !*v) return caps;
+    const std::string name(env_name);
+    if (n_ranks < 1 || n_ranks > kMaxVramCapRanks)
+        throw std::invalid_argument(name + ": rank count outside [1, " + std::to_string(kMaxVramCapRanks) + "]");
+    const char* const end = v + std::strlen(v);
+    for (const char* p = v;;) {
+        const char* const comma = std::find(p, end, ',');
+        uint32_t x = 0;
+        const auto [ptr, ec] = std::from_chars(p, comma, x);
+        if (p == comma || ec != std::errc{} || ptr != comma || x == 0 || x > kMaxVramCapMib)
+            throw std::invalid_argument(name + ": '" + std::string(p, comma) + "' is not a MiB count in [1, " +
+                                        std::to_string(kMaxVramCapMib) + "]");
+        caps.push_back(x);
+        if (comma == end) break;
+        p = comma + 1;
+    }
+    if (caps.size() != 1 && caps.size() != n_ranks)
+        throw std::invalid_argument(name + ": " + std::to_string(caps.size()) + " values for " +
+                                    std::to_string(n_ranks) + " ranks (give 1 or " + std::to_string(n_ranks) + ")");
+    if (caps.size() == 1) caps.assign(n_ranks, caps[0]);
+    return caps;
+}
+
+// The arithmetic behind DeviceContext's accessors, SYCL-free so a CPU test runs the production formulas.
+// A cap at or above the hardware size (or 0) is no cap: 0.
+inline size_t compute_vram_cap_bytes(uint32_t cap_mib, size_t hw_total) noexcept {
+    const size_t req = static_cast<size_t>(cap_mib) << 20;
+    return (req > 0 && req < hw_total) ? req : 0;
+}
+inline size_t compute_total_mem(size_t hw_total, size_t vram_cap_bytes) noexcept {
+    return (vram_cap_bytes > 0 && vram_cap_bytes < hw_total) ? vram_cap_bytes : hw_total;
+}
+// Nothing may be allocated (0) when the reserve covers the whole (capped) card.
+inline size_t compute_vram_limit(size_t total, size_t reserve) noexcept {
+    return total > reserve ? total - reserve : 0;
+}
+// VmmKvPool compares its reserve with the hardware's free memory, so under a cap the reserve must also cover the
+// capped-off part: hw - vram_limit(). Without a cap that is the plain reserve (0 for B70_MEM_RESERVE_MB=0).
+inline size_t compute_vmm_reserve_bytes(size_t hw_total, size_t vram_limit) noexcept {
+    return hw_total - std::min(hw_total, vram_limit);
+}
+// Free bytes a capped card would report: min(hw_free, cap - tracked use). extra_tracked is what the caller allocated
+// outside DeviceContext::alloc_dev (VMM pages, pooled exchange buffers, ...).
+inline size_t compute_effective_free_mem(size_t hw_free, size_t vram_cap_bytes, size_t total_vram_bytes,
+                                         size_t extra_tracked = 0) noexcept {
+    if (vram_cap_bytes == 0) return hw_free;
+    const size_t used = extra_tracked > std::numeric_limits<size_t>::max() - total_vram_bytes
+        ? std::numeric_limits<size_t>::max() : total_vram_bytes + extra_tracked;
+    return std::min(hw_free, vram_cap_bytes > used ? vram_cap_bytes - used : size_t{0});
+}
+inline bool vram_alloc_fits(size_t vram_limit, size_t total_vram_bytes, size_t bytes) noexcept {
+    return bytes <= vram_limit && total_vram_bytes <= vram_limit - bytes;
+}
+
+// caps_mib[r] goes to the r-th opened device (rank order). Empty = no cap. Device is DeviceContext outside tests.
+template <class Device>
+void apply_vram_caps(std::vector<Device>& devs, const std::vector<uint32_t>& caps_mib) {
+    if (caps_mib.empty()) return;
+    if (caps_mib.size() != devs.size())
+        throw std::logic_error("apply_vram_caps: " + std::to_string(caps_mib.size()) + " caps for " +
+                               std::to_string(devs.size()) + " devices");
+    for (size_t r = 0; r < devs.size(); ++r) devs[r].set_vram_cap_mib(caps_mib[r]);
+}
+// Call right after opening the devices, before any free-memory query, allocation or KV sizing. Returns the caps.
+template <class Device>
+std::vector<uint32_t> apply_vram_caps_from_env(std::vector<Device>& devs, const char* env_name = "B70_VRAM_CAP_MIB") {
+    auto caps = parse_vram_cap_mib(std::getenv(env_name), devs.size(), env_name);
+    apply_vram_caps(devs, caps);
+    return caps;
+}
+// The same for one device: `rank` of `n_ranks`. Returns its cap in MiB, 0 = none.
+template <class Device>
+uint32_t apply_vram_cap_from_env(Device& d, size_t rank, size_t n_ranks, const char* env_name = "B70_VRAM_CAP_MIB") {
+    const auto caps = parse_vram_cap_mib(std::getenv(env_name), n_ranks, env_name);
+    if (caps.empty()) return 0;
+    d.set_vram_cap_mib(caps.at(rank));
+    return caps[rank];
+}
+
+} // namespace b70
+
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_DEVICE_VRAM_CAP_ONLY)
 #include "gguf.hpp"
 #include "safetensors.hpp"
 
@@ -490,6 +602,7 @@ struct DeviceContext {
     sycl::context ctx;
     sycl::queue q;
     size_t total_vram_bytes = 0;
+    size_t vram_cap_bytes = 0;   // B70_VRAM_CAP_MIB for this rank, 0 = none (set_vram_cap_mib)
     std::vector<void*> allocs;
 
     static sycl::property_list make_queue_props(bool prof, bool discard_ev = false) {
@@ -531,9 +644,10 @@ struct DeviceContext {
     DeviceContext(DeviceContext&& o) noexcept
         : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
           dev(std::move(o.dev)), pci_bdf(std::move(o.pci_bdf)), ctx(std::move(o.ctx)), q(std::move(o.q)),
-          total_vram_bytes(o.total_vram_bytes), allocs(std::move(o.allocs)) {
+          total_vram_bytes(o.total_vram_bytes), vram_cap_bytes(o.vram_cap_bytes), allocs(std::move(o.allocs)) {
         o.allocs.clear();
         o.total_vram_bytes = 0;
+        o.vram_cap_bytes = 0;
     }
     DeviceContext& operator=(DeviceContext&& o) noexcept {
         if (this != &o) {
@@ -549,9 +663,11 @@ struct DeviceContext {
             ctx = std::move(o.ctx);
             q = std::move(o.q);
             total_vram_bytes = o.total_vram_bytes;
+            vram_cap_bytes = o.vram_cap_bytes;
             allocs = std::move(o.allocs);
             o.allocs.clear();
             o.total_vram_bytes = 0;
+            o.vram_cap_bytes = 0;
         }
         return *this;
     }
@@ -564,7 +680,20 @@ struct DeviceContext {
         }
     }
 
-    size_t total_mem() const { return dev.get_info<sycl::info::device::global_mem_size>(); }
+    size_t hw_total_mem() const { return dev.get_info<sycl::info::device::global_mem_size>(); }
+    // Live free memory of the physical card, ignoring any cap. Needs aspect::ext_intel_free_memory.
+    size_t hw_free_mem() const { return dev.get_info<sycl::ext::intel::info::device::free_memory>(); }
+
+    // B70_VRAM_CAP_MIB: treat this card as `mib` MiB large from here on. 0 or a cap >= the hardware removes the cap.
+    void set_vram_cap_mib(uint32_t mib) {
+        const size_t hw = hw_total_mem(), prev = vram_cap_bytes;
+        vram_cap_bytes = compute_vram_cap_bytes(mib, hw);
+        if (vram_cap_bytes && vram_cap_bytes != prev)
+            std::fprintf(stderr, "[arcane] card=%d vram_cap=%zu MiB (hw=%zu MiB)\n", card_idx, vram_cap_bytes >> 20,
+                         hw >> 20);
+    }
+    // Card size every planner should use: the cap when one is set.
+    size_t total_mem() const { return compute_total_mem(hw_total_mem(), vram_cap_bytes); }
 
     // Compute units are the backend's units, not a count of Xe cores.
     uint32_t max_compute_units() const { return dev.get_info<sycl::info::device::max_compute_units>(); }
@@ -584,26 +713,46 @@ struct DeviceContext {
                          "local_mem_size=%llu sub_group_sizes=[%s] global_mem_size=%zu%s%s\n",
                          card_idx, dev.get_info<sycl::info::device::name>().c_str(), device_arch_name(dev),
                          static_cast<unsigned>(max_compute_units()),
-                         static_cast<unsigned long long>(local_mem_size()), sizes.c_str(), total_mem(),
+                         static_cast<unsigned long long>(local_mem_size()), sizes.c_str(), hw_total_mem(),
                          pci_bdf.empty() ? "" : " pci_bdf=", pci_bdf.c_str());
         } catch (const sycl::exception& e) {
             std::fprintf(stderr, "[arcane] card=%d device geometry unavailable: %s\n", card_idx, e.what());
         }
     }
 
-    size_t vram_limit() const {
-        static const size_t reserve = static_cast<size_t>(
-            env_int("B70_MEM_RESERVE_MB", env_int("INK_MEM_RESERVE_MB", 512))
-        ) << 20;
-        size_t tot = total_mem();
-        return tot > reserve ? (tot - reserve) : tot;
+    static size_t reserve_bytes() {
+        static const size_t reserve = []() -> size_t {
+            const char* raw = std::getenv("B70_MEM_RESERVE_MB");
+            if (!raw || !*raw) raw = std::getenv("INK_MEM_RESERVE_MB");
+            if (!raw || !*raw) return size_t{512} << 20;
+            uint64_t mib = 0;
+            const size_t len = std::strlen(raw);
+            auto [end, ec] = std::from_chars(raw, raw + len, mib);
+            if (ec != std::errc{} || end != raw + len || mib > kMaxVramCapMib) {
+                throw std::invalid_argument(std::string("Invalid VRAM reserve MiB value: '") + raw + "'");
+            }
+            return static_cast<size_t>(mib) << 20;
+        }();
+        return reserve;
+    }
+    // Most this card may hold: total_mem() less the reserve, 0 (allocate nothing) when the reserve covers it all.
+    size_t vram_limit() const { return compute_vram_limit(total_mem(), reserve_bytes()); }
+    // The reserve to give VmmKvPool, which checks it against the hardware's free memory.
+    size_t vmm_reserve_bytes() const { return compute_vmm_reserve_bytes(hw_total_mem(), vram_limit()); }
+    // Free memory under the cap (the hardware's without one). Pass bytes allocated outside alloc_dev as extra_tracked.
+    // Subtract total_mem() - vram_limit() from it for the reserve, never vmm_reserve_bytes().
+    size_t effective_free_mem(size_t extra_tracked = 0) const {
+        return compute_effective_free_mem(hw_free_mem(), vram_cap_bytes, total_vram_bytes, extra_tracked);
     }
 
     template <typename T>
     T* alloc_dev(size_t count) {
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::runtime_error("VRAM allocation size overflow on card " + std::to_string(card_idx));
+        }
         size_t bytes = count * sizeof(T);
         size_t lim = vram_limit();
-        if (lim > 0 && total_vram_bytes + bytes > lim) {
+        if (!vram_alloc_fits(lim, total_vram_bytes, bytes) || (bytes == 0 && lim == 0)) {
             throw std::runtime_error(
                 "VRAM reserve limit exceeded on card " + std::to_string(card_idx) +
                 " (requested +" + std::to_string(bytes >> 20) + " MiB; in_use=" +
@@ -2123,3 +2272,4 @@ inline bool l0_driver_at_least_neo_26_44(const sycl::device& dev) noexcept {
 }
 
 } // namespace b70
+#endif // !B70_SHARED_HOST_ONLY && !B70_DEVICE_VRAM_CAP_ONLY

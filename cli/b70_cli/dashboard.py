@@ -561,7 +561,7 @@ function render(st) {
   $('k-toks').textContent = `${m.tokens_completion_total || 0}`;
 
   const gpus = (st.hardware || {}).gpus || [];
-  const free = gpus.filter(g => g.is_b70 && !g.busy).length;
+  const free = gpus.filter(g => (g.is_supported_arc || g.is_b70) && !g.busy).length;
   $('gpu-summary').textContent = `${gpus.length} GPUs (${free} free)`;
   $('gpu-rows').replaceChildren(...gpus.map(g => tableRow([
     `[${g.index}]`, g.pci_slot,

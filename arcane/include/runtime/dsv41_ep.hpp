@@ -103,6 +103,13 @@
     #define B70_DSV41_EP_HAS_L0 1
   #endif
 #endif
+// The VRAM cap parser is SYCL-free. Without the engine include path only that part of device.hpp compiles.
+#ifndef B70_DSV41_EP_HAS_DEVICE_CONTEXT
+  #ifndef B70_SHARED_HOST_ONLY
+    #define B70_DEVICE_VRAM_CAP_ONLY 1
+  #endif
+  #include "device.hpp"
+#endif
 
 namespace b70::dsv41_ep {
 
@@ -1294,35 +1301,29 @@ private:
     }
 };
 
-// Wave-22W: B70_DSV41_VRAM_CAP_MIB (opt-in, e.g. to plan a 12 GiB card next to 32 GiB ones). One positive MiB
-// count for every rank, or exactly n_ranks comma-separated counts in rank (--cards) order. Unset or empty -> no cap
-// (empty result); a single value is expanded to n_ranks entries. Anything else throws std::invalid_argument: a
-// non-digit, sign, space or empty token, 0, a value above kMaxVramCapMib, or a count other than 1 or n_ranks.
-inline constexpr uint32_t kMaxVramCapMib = uint32_t{1} << 24;   // 16 TiB
+// Wave-22W: B70_DSV41_VRAM_CAP_MIB (opt-in, e.g. to plan a 12 GiB card next to 32 GiB ones). Same grammar as the
+// universal B70_VRAM_CAP_MIB: see b70::parse_vram_cap_mib in device.hpp.
+using b70::kMaxVramCapMib;
+static_assert(kMaxVramCapRanks == size_t(kMaxEpRanks));
 
 inline std::vector<uint32_t> parse_dsv41_vram_cap_mib(const char* v, int n_ranks) {
-    std::vector<uint32_t> caps;
-    if (!v || !*v) return caps;
-    if (n_ranks < 1 || n_ranks > kMaxEpRanks)
-        throw std::invalid_argument("B70_DSV41_VRAM_CAP_MIB: rank count outside [1, 8]");
-    const char* const end = v + std::strlen(v);
-    for (const char* p = v;;) {
-        const char* const comma = std::find(p, end, ',');
-        uint32_t x = 0;
-        const auto [ptr, ec] = std::from_chars(p, comma, x);
-        if (p == comma || ec != std::errc{} || ptr != comma || x == 0 || x > kMaxVramCapMib)
-            throw std::invalid_argument("B70_DSV41_VRAM_CAP_MIB: '" + std::string(p, comma) +
-                                        "' is not a MiB count in [1, " + std::to_string(kMaxVramCapMib) + "]");
-        caps.push_back(x);
-        if (comma == end) break;
-        p = comma + 1;
-    }
-    if (caps.size() != 1 && caps.size() != size_t(n_ranks))
-        throw std::invalid_argument("B70_DSV41_VRAM_CAP_MIB: " + std::to_string(caps.size()) +
-                                    " values for " + std::to_string(n_ranks) + " ranks (give 1 or " +
-                                    std::to_string(n_ranks) + ")");
-    if (caps.size() == 1) caps.assign(size_t(n_ranks), caps[0]);
-    return caps;
+    return b70::parse_vram_cap_mib(v, n_ranks < 0 ? size_t{0} : size_t(n_ranks), "B70_DSV41_VRAM_CAP_MIB");
+}
+
+// The caps DeepSeek-V4.1 runs with. A non-empty B70_DSV41_VRAM_CAP_MIB (already parsed: dsv41_caps) wins over
+// B70_VRAM_CAP_MIB (universal, unparsed). The loser is still validated, so a typo in either one throws.
+struct Dsv41VramCaps {
+    std::vector<uint32_t> mib;       // one per rank, empty = no cap
+    bool from_universal = false;     // B70_VRAM_CAP_MIB supplied them
+    bool overrides = false;          // both were set, B70_DSV41_VRAM_CAP_MIB won
+};
+inline Dsv41VramCaps resolve_dsv41_vram_caps(std::vector<uint32_t> dsv41_caps, const char* universal, int n_ranks) {
+    auto general = b70::parse_vram_cap_mib(universal, n_ranks < 0 ? size_t{0} : size_t(n_ranks));
+    Dsv41VramCaps out;
+    out.overrides = !dsv41_caps.empty() && !general.empty();
+    out.from_universal = dsv41_caps.empty() && !general.empty();
+    out.mib = out.from_universal ? std::move(general) : std::move(dsv41_caps);
+    return out;
 }
 
 // min(actual, cap[r] MiB); the actual value when no cap is set.

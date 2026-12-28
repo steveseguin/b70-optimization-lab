@@ -106,6 +106,7 @@ inline void launch_repack_q8_0_to_planar(
 inline void repack_q8_0_dev_weight(DeviceContext& dev, DevWeight& w, uint8_t*& tmp_buf, size_t& tmp_cap) {
     if (!w.ptr || w.type != GGML_Q8_0 || w.n_experts != 1 || w.N <= 0 || w.K <= 0 || (w.K % 64) != 0) return;
     if (w.nbytes > tmp_cap) {
+        if (!vram_alloc_fits(dev.vram_limit(), dev.total_vram_bytes, w.nbytes)) return;
         if (tmp_buf) { dev.q.wait(); sycl::free(tmp_buf, dev.ctx); tmp_buf = nullptr; tmp_cap = 0; }
         tmp_buf = sycl::malloc_device<uint8_t>(w.nbytes, dev.dev, dev.ctx);
         if (!tmp_buf) return; // gracefully fall back to un-repacked Q8_0 if near VRAM cap
@@ -264,7 +265,7 @@ inline void repack_kquant_dev_weight(
     const size_t need_bytes = static_cast<size_t>(chunk_exps) * exp_bytes;
     if (need_bytes > tmp_cap) {
         const size_t lim = dev.vram_limit();
-        if (lim > 0 && dev.total_vram_bytes + need_bytes > lim) return; // stay strictly inside reserve guard
+        if (!vram_alloc_fits(lim, dev.total_vram_bytes, need_bytes)) return; // stay strictly inside reserve guard
         if (tmp_buf) { dev.q.wait(); sycl::free(tmp_buf, dev.ctx); tmp_buf = nullptr; tmp_cap = 0; }
         tmp_buf = sycl::malloc_device<uint8_t>(need_bytes, dev.dev, dev.ctx);
         if (!tmp_buf) return;

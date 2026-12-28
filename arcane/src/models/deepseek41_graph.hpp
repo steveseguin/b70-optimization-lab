@@ -1928,8 +1928,9 @@ class DeepSeek41Graph final : public ModelGraph {
     bool ep_place_auto_active_ = false;   // Wave-28Y: placements_ is the built-in table (B70_DSV41_EP_PLACE_AUTO)
     // Issue #505: the EP transport, resolved once at construction (dsv41_ep_p2p_policy.hpp).
     dsv41_ep::EpP2pMode ep_p2p_mode_ = dsv41_ep::EpP2pMode::Auto;
-    // Wave-22W: B70_DSV41_VRAM_CAP_MIB per rank (empty = no cap; one value = every rank).
+    // B70_DSV41_VRAM_CAP_MIB (Wave-22W), else B70_VRAM_CAP_MIB, per rank (empty = no cap; one value = every rank).
     std::vector<uint32_t> vram_cap_mib_;
+    bool vram_cap_universal_ = false;   // vram_cap_mib_ came from B70_VRAM_CAP_MIB
     std::array<dsv41_ep::Ep6BlockPlacement, dsv41_ep::kNumBlocks> placements_;
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> route_trace_{nullptr, &std::fclose};
     std::mutex route_trace_mutex_;
@@ -3158,6 +3159,7 @@ class DeepSeek41Graph final : public ModelGraph {
             q.wait_and_throw();
         });
         if (pack_dspark) {
+            dspark->set_untracked_vram(untracked_bytes(size_t(head_rank_)));
             dspark->set_dense_xmx(want_packed, output_w);
             dspark_xmx_packed_ = want_packed;
         } else if (dspark) {
@@ -3523,8 +3525,18 @@ class DeepSeek41Graph final : public ModelGraph {
                                                             DeepSeek41DsparkDrafter::kInjectMax, dspark_tp_head_plan_);
     }
 
-    static size_t free_bytes(const DeviceContext& d) {
-        return d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+    // Allocations on rank r that DeviceContext::total_vram_bytes does not count.
+    size_t untracked_bytes(size_t r) const {
+        size_t b = ranks[r].extra_vram + f32_shadow_bytes_[r] +
+                   (ep_comm ? ep_comm->per_rank_bytes() : epn_comm_ ? epn_comm_->per_rank_bytes() : 0);
+        // The drafter runs this same allocation plan with exactly 4 MiB of preflight-only slack.
+        if (dspark) b += dspark_vram_estimate(int(r)) - (size_t{4} << 20);
+        if (int(r) == head_rank_ && packed_head_) b += packed_head_bytes_;
+        return b;
+    }
+    // Free memory of one of `devs` under its VRAM cap (live hardware value without one).
+    size_t free_bytes(const DeviceContext& d) const {
+        return d.effective_free_mem(d.vram_cap_bytes ? untracked_bytes(size_t(&d - devs.data())) : 0);
     }
     void log_rank_vram(const char* phase) {
         using namespace dsv41_graph_detail;
@@ -3532,16 +3544,9 @@ class DeepSeek41Graph final : public ModelGraph {
         for (auto& d : devs) d.q.wait_and_throw();
         std::array<size_t, kMaxRanks> avail{}, usm{};
         size_t tracked = 0;
-        const size_t comm_bytes = ep_comm ? ep_comm->per_rank_bytes() : epn_comm_ ? epn_comm_->per_rank_bytes() : 0;
         for (size_t r = 0; r < size_t(n_ranks_); ++r) {
             avail[r] = free_bytes(devs[r]);
-            usm[r] = devs[r].total_vram_bytes + ranks[r].extra_vram + comm_bytes;
-            if (dspark) {
-                // The drafter runs this same allocation plan with exactly 4 MiB of preflight-only slack.
-                usm[r] += dspark_vram_estimate(int(r)) - (size_t{4} << 20);
-            }
-            if (int(r) == head_rank_ && packed_head_) usm[r] += packed_head_bytes_;
-            usm[r] += f32_shadow_bytes_[r];
+            usm[r] = devs[r].total_vram_bytes + untracked_bytes(r);
             tracked += usm[r];
         }
         if (tracked != total_vram_bytes())
@@ -3559,7 +3564,7 @@ class DeepSeek41Graph final : public ModelGraph {
                      min_free / GiB);
     }
     static size_t reserve_bytes(const DeviceContext& d) { return d.total_mem() - d.vram_limit(); }
-    static void check_reserve(const DeviceContext& d, const char* when) {
+    void check_reserve(const DeviceContext& d, const char* when) const {
         const size_t f = free_bytes(d), need = std::max(reserve_bytes(d), size_t{512} << 20);
         if (f < need)
             throw std::runtime_error("DeepSeek41: card " + std::to_string(d.card_idx) + " has " +
@@ -3690,8 +3695,9 @@ class DeepSeek41Graph final : public ModelGraph {
                     return out;
                 }
             out.bdf[size_t(r)] = bdf;
-            out.total_bytes[size_t(r)] = c.dev.get_info<sycl::info::device::global_mem_size>();
-            out.free_bytes[size_t(r)] = free_bytes(c);
+            // Hardware values, like preflight_vram_6cards. apply_vram_cap() clamps both reports.
+            out.total_bytes[size_t(r)] = c.hw_total_mem();
+            out.free_bytes[size_t(r)] = c.hw_free_mem();
         }
         out.ok = true;
         return out;
@@ -4089,12 +4095,13 @@ class DeepSeek41Graph final : public ModelGraph {
                                  "(Lossless scalar order, Balanced XMX)\n");
     }
 
-    // Wave-22W: B70_DSV41_VRAM_CAP_MIB (parsed in the constructor) clamps each rank's reported free and total VRAM to
-    // min(actual, cap); placement, the runtime fit and Tier-0 offload sizing all read these values.
+    // Wave-22W: B70_DSV41_VRAM_CAP_MIB or B70_VRAM_CAP_MIB (parsed in the constructor) clamps each rank's reported
+    // free and total VRAM to min(actual, cap); placement, the runtime fit and Tier-0 offload sizing all read these
+    // values. DeviceContext::set_vram_cap_mib enforces the same caps on every later query and allocation.
     void apply_vram_cap(CardPreflight& rep) const {
         if (vram_cap_mib_.empty()) return;
         if (vram_cap_mib_.size() != devs.size())
-            throw std::logic_error("DeepSeek41: B70_DSV41_VRAM_CAP_MIB rank count differs from the cards");
+            throw std::logic_error("DeepSeek41: VRAM cap rank count differs from the cards");
         std::string desc;
         for (size_t r = 0; r < devs.size(); ++r) {
             const size_t f = rep.free_bytes[r], t = rep.total_bytes[r];
@@ -4105,7 +4112,8 @@ class DeepSeek41Graph final : public ModelGraph {
                     std::to_string(rep.free_bytes[r] >> 20) + " MiB, total " + std::to_string(t >> 20) + " -> " +
                     std::to_string(rep.total_bytes[r] >> 20) + " MiB;";
         }
-        std::fprintf(stderr, "[DeepSeek41] B70_DSV41_VRAM_CAP_MIB active:%s\n", desc.c_str());
+        std::fprintf(stderr, vram_cap_universal_ ? "[DeepSeek41] B70_VRAM_CAP_MIB active:%s\n"
+                                                 : "[DeepSeek41] B70_DSV41_VRAM_CAP_MIB active:%s\n", desc.c_str());
     }
 
     // Device bytes the placement search models, counted with the count-mode Loader (FP32-widened tensors included).
@@ -4209,10 +4217,12 @@ class DeepSeek41Graph final : public ModelGraph {
                                          "(ZES_ENABLE_SYSMAN=1 before the first SYCL call)");
         }
 
+        apply_vram_caps(devs, vram_cap_mib_);   // by rank order, before any free-memory query or allocation
+
         // ---- Preflight: distinct BDFs and live free VRAM, then the Wave-22U placement from usable VRAM.
         auto rep = preflight_cards();
         if (!rep.ok) throw std::runtime_error("DeepSeek41 preflight: " + rep.why);
-        apply_vram_cap(rep);   // Wave-22W: B70_DSV41_VRAM_CAP_MIB caps placement and Tier-0 sizing (opt-in)
+        apply_vram_cap(rep);   // Wave-22W: the VRAM caps also bound placement and Tier-0 sizing (opt-in)
         {
             const int n = int(devs.size());
             std::vector<uint64_t> usable(static_cast<size_t>(n));
@@ -4641,8 +4651,14 @@ public:
                                                            std::getenv("B70_DSV41_EP_P2P"));
         ddtree_env_override_ = parse_dsv41_ddtree_override(std::getenv("B70_DSV41_DDTREE"));
         ddtree_dice_env_override_ = parse_dsv41_ddtree_override(std::getenv("B70_DSV41_DDTREE_DICE"), "B70_DSV41_DDTREE_DICE");
-        // Wave-22W: B70_DSV41_VRAM_CAP_MIB is validated against the card count before anything is allocated too.
+        // Wave-22W: both VRAM cap variables are validated against the card count before anything is allocated too.
+        // A non-empty B70_DSV41_VRAM_CAP_MIB wins over the universal B70_VRAM_CAP_MIB.
         vram_cap_mib_ = dsv41_ep::parse_dsv41_vram_cap_mib(std::getenv("B70_DSV41_VRAM_CAP_MIB"), int(cards.size()));
+        auto caps = dsv41_ep::resolve_dsv41_vram_caps(std::move(vram_cap_mib_), std::getenv("B70_VRAM_CAP_MIB"),
+                                                      int(cards.size()));
+        if (caps.overrides) std::fprintf(stderr, "[DeepSeek41] B70_DSV41_VRAM_CAP_MIB overrides B70_VRAM_CAP_MIB\n");
+        vram_cap_mib_ = std::move(caps.mib);
+        vram_cap_universal_ = caps.from_universal;
         if (balanced_mla_dpas_) {
             (void)dsv41_attn::dpas_detail::resolve_variant(
                 static_cast<dsv41_attn::MlaDpasVariant>(balanced_mla_variant_), 1);

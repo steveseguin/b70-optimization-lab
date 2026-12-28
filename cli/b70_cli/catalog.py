@@ -87,8 +87,15 @@ B70_UNIVERSAL_ARCHS = B70_UNIVERSAL_MOE_ARCHS | B70_UNIVERSAL_LFM_ARCHS | {
 B70_UNIVERSAL_TP_ARCHS = frozenset({
     "muse-glimmer",
     "llama", "qwen2", "qwen3", "phi3", "qwen35", "qwen4exp", "qwen35moe", "deepseek2", "glm4moelite", "minicpm5",
+    # Wave-13B: b70_engine runs Gemma-4 tensor parallel on 2 or 4 cards (one sequence, slots=1).
+    "gemma4",
 })
 B70_UNIVERSAL_RELEASE = B70_RUNTIME_RELEASE
+
+# --gpu-target choices accepted by arcane/scripts/make-release.sh. "bmg_g21" covers BMG-G21
+# SKUs (B60/B50/B580/B570 -> build_target intel_gpu_bmg_g21); "xe2_fat" embeds both BMG-G31 and
+# BMG-G21 AOT images; default remains "bmg_g31" for B70 releases.
+MAKE_RELEASE_GPU_TARGETS = ("bmg_g31", "bmg_g21", "xe2_fat", "spir64")
 
 # Wave-16D: Qwen3.5-family GGUFs (dense qwen35, MoE qwen35moe) carrying their own nextn MTP block (e.g. Ornith-1.5's
 # blk.40) self-speculate with no --draft file. Wave-16C measured Ornith-1.5-35B-A3B Q4_K_M at depth 2: 161.42 tok/s 1x

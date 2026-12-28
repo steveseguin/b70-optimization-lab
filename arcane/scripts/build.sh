@@ -97,7 +97,12 @@ if ! [[ "$MIN_MEM_GB" =~ ^[0-9]{1,6}$ ]] || (( 10#$MIN_MEM_GB < 1 )); then
   echo "build: B70_MIN_MEM_GB must be a positive integer (got '$MIN_MEM_GB')" >&2; exit 2
 fi
 MIN_MEM_GB=$((10#$MIN_MEM_GB))
-avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
+if [ "${B70_ALLOW_SWAP_MEM:-0}" = "1" ]; then
+  avail=$(awk '/^(MemAvailable|SwapFree):/ {s+=$2} END {print int(s/1048576)}' /proc/meminfo)
+  echo "==> B70_ALLOW_SWAP_MEM=1: checking MemAvailable+SwapFree=${avail} GiB (need >=${MIN_MEM_GB})"
+else
+  avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo)
+fi
 [ "$avail" -ge "$MIN_MEM_GB" ] || { echo "build: only $avail GiB host memory available (need >=$MIN_MEM_GB)" >&2; exit 3; }
 
 # Compiler scratch on the fast disk (the root disk fills up): /mnt/fast-ai/arcane-cache/tmp when /mnt/fast-ai is

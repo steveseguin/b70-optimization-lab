@@ -1372,7 +1372,7 @@ private:
         if (patches>max_patches) throw std::invalid_argument("Muse vision: image exceeds B70_MUSE_VISION_MAX_TOKENS");
         q.wait_and_throw();
         const size_t old=scratch_bytes, next=scratch_floats(patches)*4;
-        const size_t free=dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        const size_t free=dc.effective_free_mem();
         const size_t reserve=dc.total_mem()-dc.vram_limit()+size_t(256<<20);
         const size_t available=free>reserve?free-reserve:0;
         if (next>available) throw std::runtime_error("Muse vision: insufficient free VRAM for lazy scratch growth");

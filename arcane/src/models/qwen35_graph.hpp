@@ -727,6 +727,15 @@ public:
 #endif
     }
 
+    // VMM KV pages of one rank. DeviceContext::total_vram_bytes does not count them.
+    size_t kv_physical_bytes([[maybe_unused]] int r) const {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        return kv_growth_.physical(r);
+#else
+        return 0;
+#endif
+    }
+
     void log_kv(const char* event) const {
         if (!kv_stats_ || q8_kv) return;
         for (int i = 0; i < tp + int(bool(mtp_)); ++i) {
@@ -888,6 +897,7 @@ public:
             }
             devs.emplace_back(gpus[c], c);
         }
+        apply_vram_caps_from_env(devs);   // B70_VRAM_CAP_MIB, by rank order. Before any sizing or allocation.
         ranks.resize(tp);
         if (tp > 1) allreduce.init(tp, static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
 
@@ -2380,7 +2390,7 @@ public:
             constexpr size_t reserve = size_t{512} << 20;
             for (const auto& d : devs) {
                 if (!d.dev.has(sycl::aspect::ext_intel_free_memory) ||
-                    d.dev.get_info<sycl::ext::intel::info::device::free_memory>() < reserve)
+                    d.effective_free_mem(kv_physical_bytes(int(&d - devs.data()))) < reserve)
                     throw std::runtime_error("Qwen35 MTP: less than 512 MiB free on card " + std::to_string(d.card_idx));
             }
         } catch (...) {
@@ -2691,7 +2701,7 @@ public:
                         ranks[r].d_mrope_cs_sn = devs[r].alloc_dev<sycl::float2>(size_t(MAX_PREFILL_CHUNK) * (cfg.rope_dim / 2));
                 }
             if (device_mb && d.dev.has(sycl::aspect::ext_intel_free_memory)) {
-                const size_t free = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                const size_t free = d.effective_free_mem(kv_physical_bytes(0));
                 const size_t reserve = size_t(512) << 20;
                 const size_t limit = d.vram_limit();
                 picture_slab_count_ = std::min({size_t(device_mb) << 20, free - std::min(free, reserve),

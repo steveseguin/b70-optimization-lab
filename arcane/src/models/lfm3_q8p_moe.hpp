@@ -186,7 +186,7 @@ inline bool repack_matrices_inplace(sycl::queue& q, sycl::context& ctx, uint8_t*
     if (!dev_ptr || !q.is_in_order() || !q8p_moe_supported(wtype, count, N, K)) return false;
     const size_t bytes = q8p_expert_bytes(N, K), blocks = size_t(N) * size_t(K / 32);
     if (!tmp_ptr || tmp_cap < bytes) {
-        if (vram_limit > 0 && (bytes > vram_limit || total_vram_bytes > vram_limit - bytes)) return false;
+        if (!vram_alloc_fits(vram_limit, total_vram_bytes, bytes)) return false;
         if (tmp_ptr) {
             q.wait_and_throw();
             sycl::free(tmp_ptr, ctx);

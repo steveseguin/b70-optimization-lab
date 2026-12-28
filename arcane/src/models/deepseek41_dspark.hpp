@@ -578,6 +578,9 @@ public:
         dice_ = on;
         dice_min_gain_ = min_gain;
     }
+    // Bytes on the drafter's card outside DeviceContext::alloc_dev, this drafter's own included. The graph refreshes
+    // it before set_dense_xmx, so the optional Q8P shadow respects the VRAM cap.
+    void set_untracked_vram(size_t bytes) noexcept { graph_untracked_vram_ = bytes; }
     bool dice_enabled() const noexcept { return dice_ && tp_head_live_; }
     void set_dense_xmx(bool packed, const DevWeight& head_w) noexcept {
         dense_xmx_ = packed;
@@ -928,10 +931,11 @@ private:
         });
         if (!bytes) return;
         auto& d = devs_[size_t(owner_rank_)];
-        const size_t avail = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
-        if (avail < bytes + (size_t{1} << 30)) {
-            std::fprintf(stderr, "[DeepSeek41] DSpark Q8P SKIPPED: rank %d free %zu MiB, need %zu MiB + 1 GiB\n",
-                         owner_rank_, avail >> 20, bytes >> 20);
+        const size_t avail = d.effective_free_mem(std::max(graph_untracked_vram_, bytes_[size_t(owner_rank_)]));
+        const size_t spare = std::max<size_t>(size_t{1} << 30, d.reserve_bytes());
+        if (avail < bytes + spare) {
+            std::fprintf(stderr, "[DeepSeek41] DSpark Q8P SKIPPED: rank %d free %zu MiB, need %zu MiB + %zu MiB\n",
+                         owner_rank_, avail >> 20, bytes >> 20, spare >> 20);
             return;
         }
         // Register once on the owning device so log_rank_vram and total_vram_bytes
@@ -1886,6 +1890,7 @@ private:
 #endif
     uint8_t* q8p_shadow_buf_ = nullptr;
     size_t q8p_shadow_bytes_ = 0;
+    size_t graph_untracked_vram_ = 0;   // set_untracked_vram
     bool fast_hc_ = b70::env_flag("B70_DSV41_FAST_HC", true);
     bool fast_f32_gemm_ = b70::env_flag("B70_DSV41_FAST_F32_GEMM", true);
     float w_scale_ = 1.5f;

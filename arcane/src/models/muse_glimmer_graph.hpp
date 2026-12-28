@@ -1193,7 +1193,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         try {
             d.allocs.reserve(d.allocs.size() + 1);
             const size_t lim = d.vram_limit();
-            if (lim > 0 && d.total_vram_bytes + bytes > lim)
+            if (!vram_alloc_fits(lim, d.total_vram_bytes, bytes))
                 throw std::runtime_error("VRAM reserve limit exceeded for DFlash-2 shadow head");
             uint8_t* const buf = sycl::aligned_alloc_device<uint8_t>(256, bytes ? bytes : 256, d.dev, d.ctx);
             if (!buf) throw std::runtime_error("sycl::aligned_alloc_device OOM for DFlash-2 shadow head");
@@ -2077,7 +2077,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Muse requires in-order queues and free VRAM reporting "
                                      "(set ZES_ENABLE_SYSMAN=1 before SYCL initialization)");
-        const size_t free = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        const size_t free = d.effective_free_mem();
         const size_t reserve = d.total_mem() - d.vram_limit();
         const size_t unallocated = d.vram_limit() - std::min(d.total_vram_bytes, d.vram_limit());
         const size_t available = std::min(unallocated, free > reserve ? free - reserve : size_t{0});
@@ -2666,6 +2666,7 @@ public:
             outs[r] = cfg_.n_embd / tp_;
             devs_.emplace_back(gpus[card], card);
         }
+        apply_vram_caps_from_env(devs_);   // B70_VRAM_CAP_MIB, by rank order. Before any sizing or allocation.
         if (tp_ > 1) {
             gather_ = std::make_unique<TpRowGather>();
             head_split_ = env_flag("B70_MUSE_HEAD_SPLIT", true) && cfg_.vocab_size % tp_ == 0;

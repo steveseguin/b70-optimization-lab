@@ -176,7 +176,9 @@ class RecommendationTests(unittest.TestCase):
                 entry = entries[model.model_id]
                 main = next(f for f in entry.files if f.role == "main")
                 self.assertIn(model.quant, main.filename)
-                tp = entry.engine == "inkling2" or entry.architecture in catalog.B70_UNIVERSAL_TP_ARCHS
+                # gemma4_graph.hpp rejects TP for Gemma-4 E4B (single-card only).
+                tp = (model.model_id != "gemma-4-e4b"
+                      and (entry.engine == "inkling2" or entry.architecture in catalog.B70_UNIVERSAL_TP_ARCHS))
                 self.assertEqual(model.tp2_gib is not None, tp)
                 self.assertEqual(model.tp4_gib is not None, tp)
                 weights = sum(f.bytes_size for f in entry.files if f.role in ("main", "shard"))

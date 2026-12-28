@@ -174,7 +174,7 @@ class MlaMoeGraph final : public ModelGraph {
 
     static void check_reserve(const DeviceContext& d) {
         constexpr size_t reserve = size_t{512} << 20;
-        if (d.dev.get_info<sycl::ext::intel::info::device::free_memory>() < reserve)
+        if (d.effective_free_mem() < reserve)
             throw std::runtime_error("MLA: less than 512 MiB free on card " + std::to_string(d.card_idx));
     }
 
@@ -204,6 +204,7 @@ public:
             if (card < 0 || size_t(card) >= gpus.size() || std::count(cards.begin(), cards.end(), card) != 1)
                 throw std::invalid_argument("MLA: invalid or duplicate card index");
             devs.emplace_back(gpus[card], card);
+            apply_vram_cap_from_env(devs.back(), devs.size() - 1, cards.size());   // B70_VRAM_CAP_MIB, by rank order
             const auto& d = devs.back();
             if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
                 throw std::runtime_error("MLA requires an in-order queue and free-memory reporting (ZES_ENABLE_SYSMAN=1)");

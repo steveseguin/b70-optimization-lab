@@ -2416,6 +2416,7 @@ public:
             }
             devs.emplace_back(gpus[c], c, want_discard_ev);
         }
+        apply_vram_caps_from_env(devs);   // B70_VRAM_CAP_MIB, by rank order. The prefill caps below read total_mem().
         reconfigure_prefill_caps_for_devices();
         if (tp > 1) {
             // Bind secondary copy queues directly to each card's hardware Blitter Copy Engine (BCS)
@@ -2672,7 +2673,7 @@ public:
                 auto& rk = ranks[r];
                 auto& d = devs[r];
                 const size_t limit = d.vram_limit();
-                const size_t reserve = d.total_mem() - limit;
+                const size_t reserve = d.vmm_reserve_bytes();
                 auto make_pool = [&](int slots_per_buffer) {
                     return std::make_unique<VmmKvPool>(d.q, buffers * slots_per_buffer,
                         stride * (wide_slots / slots_per_buffer), limit, reserve);
@@ -2705,7 +2706,7 @@ public:
                 for (int r = 0; r < tp; ++r) {
                     const size_t res_r = devs[r].total_mem() - devs[r].vram_limit();
                     const size_t free_r = devs[r].dev.has(sycl::aspect::ext_intel_free_memory)
-                        ? devs[r].dev.get_info<sycl::ext::intel::info::device::free_memory>()
+                        ? devs[r].effective_free_mem(vmm_physical_bytes(r))
                         : 0;
                     const size_t usable_r = free_r > res_r ? (free_r - res_r) : 0;
                     if (usable_r < min_usable) {
@@ -3552,6 +3553,7 @@ public:
             }
             devs.emplace_back(gpus[c], c, want_discard_ev);
         }
+        apply_vram_caps_from_env(devs);   // B70_VRAM_CAP_MIB, by rank order. The prefill caps below read total_mem().
         reconfigure_prefill_caps_for_devices();
         if (is_xe) {
             bool all_neo_2644 = !devs.empty();
@@ -4959,6 +4961,15 @@ private:
         }
     }
 
+    // VMM KV pages of rank r (mapped and recycled). DeviceContext::total_vram_bytes does not count them.
+    size_t vmm_physical_bytes([[maybe_unused]] int r) const {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (size_t(r) < ranks.size() && ranks[size_t(r)].vmm_kv)
+            return ranks[size_t(r)].vmm_kv->total_physical_allocated_bytes();
+#endif
+        return 0;
+    }
+
 public:
     int current_pos() const override { return cur_pos; }
     size_t total_vram_bytes() const override {
@@ -4996,13 +5007,13 @@ public:
         const int device_mb = env_int("B70_VISION_DEV_MB", 256);
         if (host_mb < 16 || host_mb > 65536) throw std::invalid_argument("B70_QWEN4_VISION_HOST_MB must be 16..65536");
         if (device_mb < 0 || device_mb > 65536) throw std::invalid_argument("B70_VISION_DEV_MB must be 0..65536");
-        const auto available = [](const DeviceContext& d) {
+        const auto available = [this](const DeviceContext& d) {
             constexpr size_t reserve = size_t(512) << 20;
             const size_t total = d.total_mem();
             const size_t limit = std::min(d.vram_limit(), total - std::min(total, reserve));
             size_t avail = limit - std::min(limit, d.total_vram_bytes);
             if (d.dev.has(sycl::aspect::ext_intel_free_memory)) {
-                const size_t free = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                const size_t free = d.effective_free_mem(vmm_physical_bytes(int(&d - devs.data())));
                 avail = std::min(avail, free - std::min(free, reserve));
             }
             return avail;
@@ -5030,8 +5041,10 @@ public:
             }
             // The projector waits on individual uploads and keeps a reference to its queue for encoding.
             // Use an event-producing queue in the very same rank-zero context when compute discards events.
-            if (d0.discard_events)
+            if (d0.discard_events) {
                 vision_device_ = std::make_unique<DeviceContext>(d0.dev, d0.ctx, d0.card_idx);
+                vision_device_->vram_cap_bytes = d0.vram_cap_bytes;   // the same card, so the same B70_VRAM_CAP_MIB
+            }
             auto& encoder_dev = vision_device_ ? *vision_device_ : d0;
             const size_t original = d0.total_vram_bytes;
             // Charge other users' allocations and the reserve while the encoder allocates its tensors.
@@ -11322,7 +11335,7 @@ private:
                 size_t fr = 0;
                 try {
                     if (d.dev.has(sycl::aspect::ext_intel_free_memory)) {
-                        fr = d.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                        fr = d.effective_free_mem(vmm_physical_bytes(r));
                         have_free = true;
                     }
                 } catch (...) {}

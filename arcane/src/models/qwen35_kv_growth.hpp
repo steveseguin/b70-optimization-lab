@@ -71,8 +71,13 @@ public:
         if (rank < 0 || slots <= 0 || limit <= 0 || covered_ || (active() && limit != limit_))
             throw std::logic_error("Qwen35 invalid KV bank");
         const size_t bytes = product(size_t(limit), row);
-        auto p = std::make_unique<Pool>(device.q, slots, bytes, device.vram_limit(),
-                                        device.total_mem() - device.vram_limit());
+        // The pool compares its reserve with the hardware's free memory: under B70_VRAM_CAP_MIB it must cover the
+        // capped-off part too. A Device without caps keeps the plain reserve.
+        const size_t reserve = [&] {
+            if constexpr (requires { device.vmm_reserve_bytes(); }) return device.vmm_reserve_bytes();
+            else return device.total_mem() - device.vram_limit();
+        }();
+        auto p = std::make_unique<Pool>(device.q, slots, bytes, device.vram_limit(), reserve);
         banks_.push_back({rank, slots, row, std::move(p)});
         limit_ = limit;
     }
@@ -89,6 +94,12 @@ public:
     size_t physical() const {
         size_t bytes = 0;
         for (const auto& b : banks_) bytes += b.pool->total_physical_allocated_bytes();
+        return bytes;
+    }
+    size_t physical(int rank) const {
+        size_t bytes = 0;
+        for (const auto& b : banks_)
+            if (b.rank == rank) bytes += b.pool->total_physical_allocated_bytes();
         return bytes;
     }
 

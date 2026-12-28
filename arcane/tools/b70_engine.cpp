@@ -1775,6 +1775,7 @@ int main(int argc, char** argv) {
                 "                    instead of read from NVMe (bit-identical). full: every head or NVMe fallback;\n"
                 "                    partial: the heads that fit. Budget per card keeps B70_MEM_RESERVE_MB (512) free\n"
                 "                    plus B70_PLE_VRAM_MARGIN_MB (512) for runtime pools\n"
+                "                  B70_VRAM_CAP_MIB=<MiB>[,<MiB>...] simulates smaller cards: one value, or one per --cards rank\n"
                 "                  [--mode|--quality lossless|balanced|speed] [--speed-topk <n>] [--speed-delta <d>]\n"
                 "                    lossless (default, B70_MODE): FP16 KV, exact greedy output (MTP=0 == MTP == DFlash-2)\n"
                 "                    balanced: Q8_0 KV + ESIMD hc_up prefill (near-lossless)\n"

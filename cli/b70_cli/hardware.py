@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .gpu_profiles import GPU_PROFILES, UNKNOWN, GpuProfile, match_gpu
+from .gpu_profiles import GPU_PROFILES, SUPPORTED_ARC_KEYS, UNKNOWN, GpuProfile, match_gpu
 
 
 WINDOWS = sys.platform == "win32"
@@ -110,9 +110,25 @@ class GpuInfo:
     def profile(self) -> GpuProfile:
         return match_gpu(self.device, self.name, vendor=self.vendor)
 
+    @property
+    def is_supported_arc(self) -> bool:
+        """Supported Intel Arc B-series card (B70, B60, B50, B580, B570)."""
+        return bool(self.is_b70 or self.profile.key in SUPPORTED_ARC_KEYS)
+
+    @property
+    def is_arc_b_series(self) -> bool:
+        return self.is_supported_arc
+
     def safe_vram_gib(self, available_ram_gib: float) -> float:
         profile = self.profile
         return profile.safe_vram_gib(
+            vram_gib=None if profile.shared_memory and not self.vram_gib else self.vram_gib,
+            available_ram_gib=available_ram_gib,
+        )
+
+    def hard_vram_gib(self, available_ram_gib: float) -> float:
+        profile = self.profile
+        return profile.hard_vram_gib(
             vram_gib=None if profile.shared_memory and not self.vram_gib else self.vram_gib,
             available_ram_gib=available_ram_gib,
         )
@@ -152,6 +168,8 @@ class DoctorReport:
     ffprobe: str | None = None
     asr_helper: dict[str, Any] | None = None
     tts_helper: dict[str, Any] | None = None
+    supported_arc_count: int = 0
+    free_supported_arc_cards: list[int] = field(default_factory=list)
 
 
 def get_b70_home() -> Path:
@@ -445,6 +463,7 @@ def sample_gpus_with_telemetry(
             "pci_slot": g.pci_slot,
             "name": g.name,
             "is_b70": g.is_b70,
+            "is_supported_arc": g.is_supported_arc,
             "vram_gib": g.vram_gib,
             "busy": g.busy,
             "owner": g.owner,
@@ -728,6 +747,8 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
         return DoctorReport(
             os_name=f"Windows {platform.release()}" if os.name == "nt" else "Windows", glibc_version="n/a", glibc_ok=False,
             gpus=gpus, b70_count=len(cards), free_b70_cards=[g.index for g in cards if not g.busy],
+            supported_arc_count=sum(1 for g in gpus if g.is_supported_arc),
+            free_supported_arc_cards=[g.index for g in gpus if g.is_supported_arc and not g.busy],
             sycl_lib_path=sycl, sycl_ok=sycl is not None, ze_loader=loader,
             ze_intel_gpu=_windows_dll("ze_intel_gpu64.dll", "ze_intel_gpu.dll"),
             ram_total_gib=total, ram_avail_gib=available,
@@ -764,7 +785,14 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
     if not glibc_ok:
         warnings.append(f"glibc {glibc_ver} < 2.39 (prebuilt bmg_g31 release targets Ubuntu 24.04+)")
     if gpus and not b70s:
-        warnings.append("The pinned Arcane bundle targets BMG-G31. Other Intel GPUs need a matching build.")
+        if any(g.is_supported_arc for g in gpus):
+            warnings.append(
+                "Detected Intel Arc B-series card(s) (B60/B50/B580/B570) but no Arc Pro B70. "
+                "These BMG-G21 cards need a matching intel_gpu_bmg_g21 build "
+                "(arcane/scripts/make-release.sh --gpu-target bmg_g21); the pinned bundle targets BMG-G31."
+            )
+        else:
+            warnings.append("The pinned Arcane bundle targets BMG-G31. Other Intel GPUs need a matching build.")
     if not gpus:
         warnings.append("No Intel Arc Pro B70 (PCI 8086:e223) detected")
         fixes.append("Ensure Intel Xe/i915 + Level Zero GPU drivers are installed and user is in 'render'/'video' groups.")
@@ -808,6 +836,8 @@ def run_doctor(repo_root: Path | None = None, *, legacy_inkling: bool = False) -
         ctxkeeper_path=ctxk,
         warnings=warnings,
         fixes=fixes,
+        supported_arc_count=sum(1 for g in gpus if g.is_supported_arc),
+        free_supported_arc_cards=[g.index for g in gpus if g.is_supported_arc and not g.busy],
     )
 
 
@@ -823,6 +853,7 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
                 "device": g.device or None,
                 "name": g.name,
                 "is_b70": g.is_b70,
+                "is_supported_arc": g.is_supported_arc,
                 "vram_gib": g.vram_gib,
                 "gpu_profile": g.profile.key,
                 "xe_arch": g.profile.xe_arch,
@@ -842,6 +873,8 @@ def report_to_dict(rep: DoctorReport) -> dict[str, Any]:
         ],
         "b70_count": rep.b70_count,
         "free_b70_cards": rep.free_b70_cards,
+        "supported_arc_count": rep.supported_arc_count,
+        "free_supported_arc_cards": rep.free_supported_arc_cards,
         "sycl_runtime": {"ok": rep.sycl_ok, "path": rep.sycl_lib_path},
         "level_zero": {
             "ok": bool(rep.ze_loader and rep.ze_intel_gpu),

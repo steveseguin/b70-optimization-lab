@@ -178,6 +178,7 @@ public:
             }
             devs.emplace_back(gpus[c], c);
         }
+        apply_vram_caps_from_env(devs);   // B70_VRAM_CAP_MIB, by rank order. Before any sizing or allocation.
         ranks.resize(tp);
         const bool request_p2p = (tp > 1) && tp_p2p_env_enabled();
         const size_t max_rows = std::max<size_t>(MAX_PREFILL_CHUNK, wide_slots > 1 ? MAX_WIDE_BATCH : 1);
@@ -521,7 +522,7 @@ public:
         }
         for (const auto& d : devs) {
             if (d.dev.has(sycl::aspect::ext_intel_free_memory) &&
-                d.dev.get_info<sycl::ext::intel::info::device::free_memory>() < (size_t{512} << 20))
+                d.effective_free_mem() < (size_t{512} << 20))
                 throw std::runtime_error("Dense: less than 512 MiB free on card " + std::to_string(d.card_idx));
         }
         if (q8_kv) quality_mode_ = QualityMode::Balanced;

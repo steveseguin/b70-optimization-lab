@@ -1,0 +1,1135 @@
+{
+  "wave": "W50",
+  "title": "Universal B70_VRAM_CAP_MIB, B50/B60/B70 & 4x/2x DeepSeek Compatibility, BMG-G21 AOT & CLI Readiness",
+  "date_utc": "2026-12-28",
+  "base_commit": "843df9c7cf",
+  "models": "opus=W50 kimi=W50 astra=W50 carbon=W50",
+  "playbook": "no-change(universal cap and BMG-G21 NEO 26.44 requirement captured in Wave-50 receipt)",
+  "builds": {
+    "bmg_g31": {
+      "target": "intel_gpu_bmg_g31",
+      "ocloc_version": "26.44.40734.8",
+      "ze_info": {
+        "sha256": "3fbd59187f246a793894eac73c21e484df58e2b476aa9f5beb854d7c3aa27801",
+        "images": 64,
+        "kernels": 6210,
+        "spills": 6,
+        "private_kernels": 19,
+        "thread_buffer_kernels": 31,
+        "baseline_sha256": "b7b522e2a584f4b8e663bec92c76d4ac72b247ed29bb61b2c70bc3ce497e8225",
+        "new_or_changed": [],
+        "spill_kernels": [
+          {
+            "name": "_ZTSN3b7024GqaFlashAttn256Fa2KernelILb0EEE",
+            "spill_bytes": 20288,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b7024GqaFlashAttn256Fa2KernelILb1EEE",
+            "spill_bytes": 20480,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b7012GemvMRKernelILj1014ELi8ELi2EEE",
+            "spill_bytes": 2880,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b7012GemvMRKernelILj1014ELi7ELi2EEE",
+            "spill_bytes": 896,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj10ELi4EEE",
+            "spill_bytes": 2304,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b709swa_relpe6detail10FlashTileKILi8ELi3EEE",
+            "spill_bytes": 2944,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          }
+        ]
+      }
+    },
+    "bmg_g21": {
+      "target": "intel_gpu_bmg_g21",
+      "ocloc_version": "26.44.40734.8",
+      "note": "System ocloc 26.22.38646.7 segfaulted (exit 254, llvm-foreach SIGSEGV) with spills; linking cached obj-g21/*.o via NEO 26.44 / IGC 2.43.9 (B70_USE_NEO2644_OCLOC=1) succeeded cleanly with identical spill/private/thread_buffer counts to bmg_g31.",
+      "ze_info": {
+        "sha256": "edff0bb2093fdda589f37201b547aa4feeb71a9c0bb8d036aa854eefafb863df",
+        "images": 64,
+        "kernels": 6210,
+        "spills": 6,
+        "private_kernels": 19,
+        "thread_buffer_kernels": 31,
+        "spill_kernels": [
+          {
+            "name": "_ZTSN3b7024GqaFlashAttn256Fa2KernelILb0EEE",
+            "spill_bytes": 20288,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b7024GqaFlashAttn256Fa2KernelILb1EEE",
+            "spill_bytes": 20480,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b7012GemvMRKernelILj1014ELi8ELi2EEE",
+            "spill_bytes": 2880,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b7012GemvMRKernelILj1014ELi7ELi2EEE",
+            "spill_bytes": 896,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b7026Dsv41GateUpClampHitsKernelILj10ELi4EEE",
+            "spill_bytes": 2304,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          },
+          {
+            "name": "_ZTSN3b709swa_relpe6detail10FlashTileKILi8ELi3EEE",
+            "spill_bytes": 2944,
+            "spill_fill_bytes": 0,
+            "private_bytes": 0,
+            "scratch_bytes": 0,
+            "thread_buffer": true
+          }
+        ]
+      }
+    }
+  },
+  "make_release_g21_checks": {
+    "positive_bmg_g21_rc": 0,
+    "mismatch_g31_as_g21_rc": 2,
+    "fix": "arcane/scripts/make-release.sh: changed python3 ...; if [[ $? -ne 0 ]] to if ! python3 ...; then exit 2; fi under set -e"
+  },
+  "sweep": {
+    "engine_sha256": "3fbd59187f246a793894eac73c21e484df58e2b476aa9f5beb854d7c3aa27801",
+    "started_at": "2026-12-28T03:48:02Z",
+    "updated_at": "2026-12-28T04:10:04Z",
+    "gen_tokens": 16,
+    "summary": {
+      "total_cases_recorded": 42,
+      "by_status": {
+        "OK": 35,
+        "FAIL": 1,
+        "SKIPPED_UNMOUNTED": 1,
+        "NEGATIVE_PASS": 5
+      },
+      "total_new_gpu_faults": 0,
+      "TOTAL_NEW_GPU_FAULTS": 0
+    },
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "total_cases": 42,
+    "cases": [
+      {
+        "id": "muse_1xb70_uncapped_plain",
+        "kind": "serve",
+        "group": "muse_plain",
+        "cards": [
+          0
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 6.72,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "accfb42e36d6e83a69799c6c0d65a79ec3f99c5c068a617463126bfe46e6fe66",
+        "prefill_tps": 89.931,
+        "decode_tps": 39.443,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "muse_1xb70_uncapped_dflash",
+        "kind": "serve",
+        "group": "muse_dflash",
+        "cards": [
+          0
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 6.67,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "accfb42e36d6e83a69799c6c0d65a79ec3f99c5c068a617463126bfe46e6fe66",
+        "prefill_tps": 93.381,
+        "decode_tps": 70.659,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "muse_2xb70_uncapped_dflash",
+        "kind": "serve",
+        "group": "muse_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 9.42,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "accfb42e36d6e83a69799c6c0d65a79ec3f99c5c068a617463126bfe46e6fe66",
+        "prefill_tps": 113.196,
+        "decode_tps": 95.283,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "muse_1xb50_plain",
+        "kind": "serve",
+        "group": "muse_plain",
+        "cards": [
+          0
+        ],
+        "cap_mib": "16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 6.12,
+        "parity_match": true,
+        "golden_id": "muse_1xb70_uncapped_plain",
+        "sha256": "accfb42e36d6e83a69799c6c0d65a79ec3f99c5c068a617463126bfe46e6fe66",
+        "prefill_tps": 93.771,
+        "decode_tps": 39.479,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "muse_2xb50_dflash",
+        "kind": "serve",
+        "group": "muse_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "16384,16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 8.45,
+        "parity_match": true,
+        "golden_id": "muse_2xb70_uncapped_dflash",
+        "sha256": "accfb42e36d6e83a69799c6c0d65a79ec3f99c5c068a617463126bfe46e6fe66",
+        "prefill_tps": 113.438,
+        "decode_tps": 98.25,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "muse_1xb60_dflash",
+        "kind": "serve",
+        "group": "muse_dflash",
+        "cards": [
+          0
+        ],
+        "cap_mib": "24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 6.77,
+        "parity_match": true,
+        "golden_id": "muse_1xb70_uncapped_dflash",
+        "sha256": "accfb42e36d6e83a69799c6c0d65a79ec3f99c5c068a617463126bfe46e6fe66",
+        "prefill_tps": 93.374,
+        "decode_tps": 74.374,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "muse_2xb60_dflash_mmproj",
+        "kind": "serve",
+        "group": "muse_dflash_vision",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "24576,24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 9.69,
+        "parity_match": true,
+        "golden_id": "muse_2xb70_uncapped_dflash",
+        "sha256": "accfb42e36d6e83a69799c6c0d65a79ec3f99c5c068a617463126bfe46e6fe66",
+        "prefill_tps": 108.732,
+        "decode_tps": 96.531,
+        "gpu_faults": 0,
+        "note": "mmproj attached via --vision (verified in b70_engine.cpp); parity prompt is text-only."
+      },
+      {
+        "id": "gsq_2xb70_uncapped_dflash",
+        "kind": "serve",
+        "group": "gsq_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 16.88,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 469.799,
+        "decode_tps": 326.264,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "gsq_1xb70_uncapped_dflash",
+        "kind": "serve",
+        "group": "gsq_dflash",
+        "cards": [
+          0
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 9.2,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 442.828,
+        "decode_tps": 267.514,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "gsq_2xb50_dflash",
+        "kind": "serve",
+        "group": "gsq_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "16384,16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 18.66,
+        "parity_match": true,
+        "golden_id": "gsq_2xb70_uncapped_dflash",
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 468.306,
+        "decode_tps": 342.612,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "gsq_1xb60_dflash",
+        "kind": "serve",
+        "group": "gsq_dflash",
+        "cards": [
+          0
+        ],
+        "cap_mib": "24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 9.32,
+        "parity_match": true,
+        "golden_id": "gsq_1xb70_uncapped_dflash",
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 435.933,
+        "decode_tps": 266.845,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "xeb_2xb70_uncapped",
+        "kind": "serve",
+        "group": "xeb_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 19.58,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 777.13,
+        "decode_tps": 343.569,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "xeb_1xb70_uncapped",
+        "kind": "serve",
+        "group": "xeb_dflash",
+        "cards": [
+          0
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 12.73,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 663.979,
+        "decode_tps": 369.259,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "xeb_2xb50",
+        "kind": "serve",
+        "group": "xeb_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "16384,16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 19.67,
+        "parity_match": true,
+        "golden_id": "xeb_2xb70_uncapped",
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 679.117,
+        "decode_tps": 506.971,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "xeb_1xb60",
+        "kind": "serve",
+        "group": "xeb_dflash",
+        "cards": [
+          0
+        ],
+        "cap_mib": "24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 12.97,
+        "parity_match": true,
+        "golden_id": "xeb_1xb70_uncapped",
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 768.176,
+        "decode_tps": 420.278,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "xeb_2xb60",
+        "kind": "serve",
+        "group": "xeb_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "24576,24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 21.33,
+        "parity_match": true,
+        "golden_id": "xeb_2xb70_uncapped",
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 774.55,
+        "decode_tps": 486.47,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "udq4_2xb70_uncapped",
+        "kind": "serve",
+        "group": "udq4_plain",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 23.15,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 898.012,
+        "decode_tps": 300.3,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "udq4_2xb50",
+        "kind": "serve",
+        "group": "udq4_plain",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "16384,16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 22.59,
+        "parity_match": true,
+        "golden_id": "udq4_2xb70_uncapped",
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 918.937,
+        "decode_tps": 306.866,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "udq4_2xb60",
+        "kind": "serve",
+        "group": "udq4_plain",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "24576,24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 22.47,
+        "parity_match": true,
+        "golden_id": "udq4_2xb70_uncapped",
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 873.908,
+        "decode_tps": 306.279,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "ink_1xb70_uncapped_plain",
+        "kind": "serve",
+        "group": "ink_plain",
+        "cards": [
+          0
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 29.2,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "2924753b061bb38833e368e504c33105bee7559c0fb5057d4ff8d71402abb419",
+        "prefill_tps": 302.819,
+        "decode_tps": 111.732,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "ink_1xb70_uncapped_dflash",
+        "kind": "serve",
+        "group": "ink_dflash",
+        "cards": [
+          0
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 64.62,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "2924753b061bb38833e368e504c33105bee7559c0fb5057d4ff8d71402abb419",
+        "prefill_tps": 305.093,
+        "decode_tps": 82.313,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "ink_2xb70_uncapped_dflash",
+        "kind": "serve",
+        "group": "ink_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 66.88,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "2924753b061bb38833e368e504c33105bee7559c0fb5057d4ff8d71402abb419",
+        "prefill_tps": 305.918,
+        "decode_tps": 102.38,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "ink_1xb50_plain",
+        "kind": "serve",
+        "group": "ink_plain",
+        "cards": [
+          0
+        ],
+        "cap_mib": "16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": null,
+        "status": "FAIL",
+        "load_s": null,
+        "parity_match": null,
+        "golden_id": "ink_1xb70_uncapped_plain",
+        "sha256": null,
+        "prefill_tps": null,
+        "decode_tps": null,
+        "gpu_faults": 0,
+        "note": "",
+        "expected_non_fit": true,
+        "weight_file_bytes": 15733755232,
+        "weight_file_mib": 15004.9,
+        "gpu_profiles_tp1_min_gib": 18,
+        "stderr_tail": "[arcane] card=0 name=Intel(R) Arc(TM) Pro B70 Graphics arch=BMG-G31 max_compute_units=256 local_mem_size=131072 sub_group_sizes=[16,32] global_mem_size=34242297856 pci_bdf=0000:03:00.0\n[arcane] card=0 vram_cap=16384 MiB (hw=32656 MiB)\n[Inkling2] VMM Paged KV active (reserved=128.00 MiB VA, physical=0.00 MiB, page=2 MiB) on rank 0\n[b70_engine] FATAL: Inkling2Graph allocation would exhaust the 512 MiB card reserve\n"
+      },
+      {
+        "id": "ink_2xb50_dflash",
+        "kind": "serve",
+        "group": "ink_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "16384,16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 66.7,
+        "parity_match": true,
+        "golden_id": "ink_2xb70_uncapped_dflash",
+        "sha256": "2924753b061bb38833e368e504c33105bee7559c0fb5057d4ff8d71402abb419",
+        "prefill_tps": 312.425,
+        "decode_tps": 103.373,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "ink_1xb60_dflash",
+        "kind": "serve",
+        "group": "ink_dflash",
+        "cards": [
+          0
+        ],
+        "cap_mib": "24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 65.7,
+        "parity_match": true,
+        "golden_id": "ink_1xb70_uncapped_dflash",
+        "sha256": "2924753b061bb38833e368e504c33105bee7559c0fb5057d4ff8d71402abb419",
+        "prefill_tps": 309.193,
+        "decode_tps": 82.927,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "q38q4_2xb70_uncapped",
+        "kind": "serve",
+        "group": "q38q4_plain",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 9.99,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "34f73b1f014c1ed60044eb66ca1d766178e9194445f3237d01dad3e7590be8c0",
+        "prefill_tps": 114.933,
+        "decode_tps": 40.235,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "q38q4_1xb70_uncapped",
+        "kind": "serve",
+        "group": "q38q4_plain",
+        "cards": [
+          0
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 8.44,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "34f73b1f014c1ed60044eb66ca1d766178e9194445f3237d01dad3e7590be8c0",
+        "prefill_tps": 138.299,
+        "decode_tps": 26.241,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "q38q4_2xb50",
+        "kind": "serve",
+        "group": "q38q4_plain",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "16384,16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 12.03,
+        "parity_match": true,
+        "golden_id": "q38q4_2xb70_uncapped",
+        "sha256": "34f73b1f014c1ed60044eb66ca1d766178e9194445f3237d01dad3e7590be8c0",
+        "prefill_tps": 126.559,
+        "decode_tps": 40.253,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "q38q4_1xb60",
+        "kind": "serve",
+        "group": "q38q4_plain",
+        "cards": [
+          0
+        ],
+        "cap_mib": "24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 8.68,
+        "parity_match": true,
+        "golden_id": "q38q4_1xb70_uncapped",
+        "sha256": "34f73b1f014c1ed60044eb66ca1d766178e9194445f3237d01dad3e7590be8c0",
+        "prefill_tps": 136.426,
+        "decode_tps": 26.063,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "q38q8_2xb70_draft",
+        "kind": "serve",
+        "group": "q38q8_mtp",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 152.5,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "34f73b1f014c1ed60044eb66ca1d766178e9194445f3237d01dad3e7590be8c0",
+        "prefill_tps": 106.834,
+        "decode_tps": 53.836,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "q38q8_2xb60_draft",
+        "kind": "serve",
+        "group": "q38q8_mtp",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "24576,24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 148.81,
+        "parity_match": true,
+        "golden_id": "q38q8_2xb70_draft",
+        "sha256": "34f73b1f014c1ed60044eb66ca1d766178e9194445f3237d01dad3e7590be8c0",
+        "prefill_tps": 105.295,
+        "decode_tps": 52.473,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "asym_muse_b70_b50_dflash",
+        "kind": "serve",
+        "group": "muse_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "32768,16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 9.32,
+        "parity_match": true,
+        "golden_id": "muse_2xb70_uncapped_dflash",
+        "sha256": "accfb42e36d6e83a69799c6c0d65a79ec3f99c5c068a617463126bfe46e6fe66",
+        "prefill_tps": 103.627,
+        "decode_tps": 98.304,
+        "gpu_faults": 0,
+        "note": "Rank 0 = 32768 MiB (B70), rank 1 = 16384 MiB (simulated B50)."
+      },
+      {
+        "id": "asym_gsq_b70_b50_dflash",
+        "kind": "serve",
+        "group": "gsq_dflash",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": "32768,16384",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 16.82,
+        "parity_match": true,
+        "golden_id": "gsq_2xb70_uncapped_dflash",
+        "sha256": "d7876b91081a8b135d128185ea580d84fa6ddadbb639e1f45853b410e6fcf4a4",
+        "prefill_tps": 493.479,
+        "decode_tps": 329.083,
+        "gpu_faults": 0,
+        "note": "Rank 0 = 32768 MiB (B70), rank 1 = 16384 MiB (simulated B50)."
+      },
+      {
+        "id": "dsv41_4xb70_uncapped",
+        "kind": "serve",
+        "group": "dsv41_ep4",
+        "cards": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 33.66,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "d11271a0a7917bf4449b3cfdd5e6235c0ff00e510d0f8fedafaf3fe5d159a4e9",
+        "prefill_tps": 23.176,
+        "decode_tps": 21.493,
+        "gpu_faults": 0,
+        "note": ""
+      },
+      {
+        "id": "dsv41_4xb60_sim24g",
+        "kind": "serve",
+        "group": "dsv41_ep4",
+        "cards": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "cap_mib": "24576",
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 26.47,
+        "parity_match": true,
+        "golden_id": "dsv41_4xb70_uncapped",
+        "sha256": "d11271a0a7917bf4449b3cfdd5e6235c0ff00e510d0f8fedafaf3fe5d159a4e9",
+        "prefill_tps": 25.201,
+        "decode_tps": 28.397,
+        "gpu_faults": 0,
+        "note": "Simulated 4x B60 via B70_VRAM_CAP_MIB=24576 (one value expands to all 4 ranks)."
+      },
+      {
+        "id": "dsv41_2xb70_uncapped",
+        "kind": "serve",
+        "group": "dsv41_ep2",
+        "cards": [
+          0,
+          1
+        ],
+        "cap_mib": null,
+        "mode": "lossless",
+        "kv": "f16",
+        "ctx_used": 4096,
+        "status": "OK",
+        "load_s": 22.4,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": "d11271a0a7917bf4449b3cfdd5e6235c0ff00e510d0f8fedafaf3fe5d159a4e9",
+        "prefill_tps": 25.46,
+        "decode_tps": 21.119,
+        "gpu_faults": 0,
+        "note": "EP=2 standalone smoke & golden (different EP topology from EP=4)."
+      },
+      {
+        "id": "gemma4_26b_q8_2xb70_uncapped",
+        "kind": "serve",
+        "group": null,
+        "cards": null,
+        "cap_mib": null,
+        "mode": null,
+        "kv": null,
+        "ctx_used": null,
+        "status": "SKIPPED_UNMOUNTED",
+        "load_s": null,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": null,
+        "prefill_tps": null,
+        "decode_tps": null,
+        "gpu_faults": 0,
+        "note": "Expected SKIPPED_UNMOUNTED while 3TB_GREEN_HDD is unmounted."
+      },
+      {
+        "id": "neg_cap_abc",
+        "kind": "negative",
+        "group": null,
+        "cards": [
+          0
+        ],
+        "cap_mib": "abc",
+        "mode": null,
+        "kv": null,
+        "ctx_used": null,
+        "status": "NEGATIVE_PASS",
+        "load_s": null,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": null,
+        "prefill_tps": null,
+        "decode_tps": null,
+        "gpu_faults": 0,
+        "note": "Non-numeric cap string must exit non-zero.",
+        "returncode": 2,
+        "expected_diag_seen": true
+      },
+      {
+        "id": "neg_cap_trailing_comma",
+        "kind": "negative",
+        "group": null,
+        "cards": [
+          0
+        ],
+        "cap_mib": "16384,",
+        "mode": null,
+        "kv": null,
+        "ctx_used": null,
+        "status": "NEGATIVE_PASS",
+        "load_s": null,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": null,
+        "prefill_tps": null,
+        "decode_tps": null,
+        "gpu_faults": 0,
+        "note": "Trailing comma empty token must exit non-zero.",
+        "returncode": 2,
+        "expected_diag_seen": true
+      },
+      {
+        "id": "neg_cap_zero",
+        "kind": "negative",
+        "group": null,
+        "cards": [
+          0
+        ],
+        "cap_mib": "0",
+        "mode": null,
+        "kv": null,
+        "ctx_used": null,
+        "status": "NEGATIVE_PASS",
+        "load_s": null,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": null,
+        "prefill_tps": null,
+        "decode_tps": null,
+        "gpu_faults": 0,
+        "note": "Zero MiB cap must exit non-zero.",
+        "returncode": 2,
+        "expected_diag_seen": true
+      },
+      {
+        "id": "neg_cap_two_vals_one_card",
+        "kind": "negative",
+        "group": null,
+        "cards": [
+          0
+        ],
+        "cap_mib": "16384,16384",
+        "mode": null,
+        "kv": null,
+        "ctx_used": null,
+        "status": "NEGATIVE_PASS",
+        "load_s": null,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": null,
+        "prefill_tps": null,
+        "decode_tps": null,
+        "gpu_faults": 0,
+        "note": "2 values for 1 rank must exit non-zero.",
+        "returncode": 2,
+        "expected_diag_seen": true
+      },
+      {
+        "id": "neg_cap_too_small_1024",
+        "kind": "negative",
+        "group": null,
+        "cards": [
+          0
+        ],
+        "cap_mib": "1024",
+        "mode": null,
+        "kv": null,
+        "ctx_used": null,
+        "status": "NEGATIVE_PASS",
+        "load_s": null,
+        "parity_match": null,
+        "golden_id": null,
+        "sha256": null,
+        "prefill_tps": null,
+        "decode_tps": null,
+        "gpu_faults": 0,
+        "note": "1024 MiB cap is below model footprint; must fail closed.",
+        "returncode": 1,
+        "expected_diag_seen": true
+      }
+    ],
+    "dsv41_offload": {
+      "dsv41_4xb70_uncapped": {
+        "loaded_line": "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0] (TP=4) | ctx=4096 slots=1 kv=f16 mode=lossless wire=f32 mtp=0 spec=dspark(k=5) | VRAM=123.09 GiB | 33.41s",
+        "offload_lines": [
+          "[DeepSeek41] offload rank 0: tier0 2663 experts 25839.4 MiB (budget 26301.9, 53..86 per block) | tier1 0 experts 0.0 MiB host (need 11174.4) | tier2 1137 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 1: tier0 2681 experts 25949.8 MiB (budget 26411.4, 56..88 per block) | tier1 0 experts 0.0 MiB host (need 11064.0) | tier2 1119 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 2: tier0 2773 experts 26848.7 MiB (budget 27314.6, 52..88 per block) | tier1 0 experts 0.0 MiB host (need 10944.3) | tier2 1107 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 3: tier0 2761 experts 26778.3 MiB (budget 27240.3, 56..91 per block) | tier1 0 experts 0.0 MiB host (need 11014.7) | tier2 1119 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 0: hits 2521 resident (59 probation) 241 staged (8.7% miss) | 153 experts staged in 94 batches (0 borrowed) | 81 promotions | stage banks 2, probation 1 per block | tier2 direct 459 (1519.1 MiB) buffered 0 fallbacks 0 | direct_bytes=1592868864 quartered=0",
+          "[DeepSeek41] offload rank 1: hits 2258 resident (111 probation) 254 staged (10.1% miss) | 138 experts staged in 84 batches (0 borrowed) | 74 promotions | stage banks 2, probation 1 per block | tier2 direct 414 (1370.7 MiB) buffered 0 fallbacks 0 | direct_bytes=1437302784 quartered=0",
+          "[DeepSeek41] offload rank 2: hits 2884 resident (95 probation) 258 staged (8.2% miss) | 145 experts staged in 90 batches (0 borrowed) | 76 promotions | stage banks 2, probation 1 per block | tier2 direct 435 (1427.5 MiB) buffered 0 fallbacks 0 | direct_bytes=1496850432 quartered=0",
+          "[DeepSeek41] offload rank 3: hits 2862 resident (67 probation) 242 staged (7.8% miss) | 134 experts staged in 79 batches (0 borrowed) | 75 promotions | stage banks 2, probation 1 per block | tier2 direct 402 (1323.2 MiB) buffered 0 fallbacks 0 | direct_bytes=1387462656 quartered=0"
+        ]
+      },
+      "dsv41_4xb60_sim24g": {
+        "loaded_line": "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0],2 [0000:43:00.0],3 [0000:83:00.0] (TP=4) | ctx=4096 slots=1 kv=f16 mode=lossless wire=f32 mtp=0 spec=dspark(k=5) | VRAM=91.79 GiB | 26.24s",
+        "offload_lines": [
+          "[DeepSeek41] offload rank 0: tier0 1842 experts 17881.8 MiB (budget 18343.0, 34..61 per block) | tier1 0 experts 0.0 MiB host (need 19521.7) | tier2 1998 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 1: tier0 1859 experts 17917.2 MiB (budget 18378.1, 32..73 per block) | tier1 0 experts 0.0 MiB host (need 19486.2) | tier2 1981 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 2: tier0 1952 experts 18818.0 MiB (budget 19281.4, 31..71 per block) | tier1 0 experts 0.0 MiB host (need 18585.4) | tier2 1888 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 3: tier0 1938 experts 18748.3 MiB (budget 19214.2, 36..80 per block) | tier1 0 experts 0.0 MiB host (need 18655.1) | tier2 1902 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 0: hits 2473 resident (0 probation) 97 staged (3.8% miss) | 97 experts staged in 62 batches (0 borrowed) | 62 promotions | stage banks 2, probation 1 per block | tier2 direct 291 (994.9 MiB) buffered 0 fallbacks 0 | direct_bytes=1043251200 quartered=0",
+          "[DeepSeek41] offload rank 1: hits 2207 resident (0 probation) 87 staged (3.8% miss) | 87 experts staged in 54 batches (0 borrowed) | 54 promotions | stage banks 2, probation 1 per block | tier2 direct 261 (870.1 MiB) buffered 0 fallbacks 0 | direct_bytes=912384000 quartered=0",
+          "[DeepSeek41] offload rank 2: hits 2827 resident (0 probation) 58 staged (2.0% miss) | 58 experts staged in 43 batches (0 borrowed) | 43 promotions | stage banks 2, probation 1 per block | tier2 direct 174 (578.1 MiB) buffered 0 fallbacks 0 | direct_bytes=606142464 quartered=0",
+          "[DeepSeek41] offload rank 3: hits 2745 resident (0 probation) 66 staged (2.3% miss) | 66 experts staged in 46 batches (0 borrowed) | 46 promotions | stage banks 2, probation 1 per block | tier2 direct 198 (643.6 MiB) buffered 0 fallbacks 0 | direct_bytes=674869248 quartered=0"
+        ]
+      },
+      "dsv41_2xb70_uncapped": {
+        "loaded_line": "[b70_engine] Loaded DeepSeek-V4.1-Flash-1214 (arch=deepseek41 MoE 384x6, L=40, E=5120, FF=0, H=64/1, HD=512, V=129280) on card(s) 0 [0000:03:00.0],1 [0000:23:00.0] (TP=2) | ctx=4096 slots=1 kv=f16 mode=lossless wire=f32 mtp=0 spec=dspark(k=5) | VRAM=61.49 GiB | 22.18s",
+        "offload_lines": [
+          "[DeepSeek41] offload rank 0: tier0 2283 experts 22097.3 MiB (budget 22562.5, 33..77 per block) | tier1 0 experts 0.0 MiB host (need 53488.8) | tier2 5477 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 1: tier0 2341 experts 22639.0 MiB (budget 23104.4, 41..87 per block) | tier1 0 experts 0.0 MiB host (need 51388.7) | tier2 5259 experts streamed | stage 2 bank(s) x 8 x 11.5 MiB | probation 1 per block (40 slots)",
+          "[DeepSeek41] offload rank 0: hits 4413 resident (1 probation) 375 staged (7.8% miss) | 373 experts staged in 150 batches (0 borrowed) | 143 promotions | stage banks 2, probation 1 per block | tier2 direct 1119 (3723.7 MiB) buffered 0 fallbacks 0 | direct_bytes=3904569344 quartered=0",
+          "[DeepSeek41] offload rank 1: hits 5223 resident (1 probation) 309 staged (5.6% miss) | 309 experts staged in 119 batches (0 borrowed) | 114 promotions | stage banks 2, probation 1 per block | tier2 direct 927 (3074.0 MiB) buffered 0 fallbacks 0 | direct_bytes=3223330816 quartered=0"
+        ]
+      }
+    }
+  },
+  "offline_gates": {
+    "test_vram_cap_cpu_asan_ubsan": "181/181 PASS",
+    "cli_unit_tests": "29/29 PASS (test_w50_b50_b60_planner + test_intel_gpu_profiles)",
+    "test_build_aot_target": "5/5 PASS",
+    "test_make_release_packs_613": "5/5 PASS",
+    "arcane_kernel_gate_env_check": "ok=true (violations=[], stale_allowlist=[])",
+    "test_arcane_kernel_gate": "10/10 PASS",
+    "hash_pinned_headers": {
+      "xe2_dsv41_lossless_mla_fast.hpp": "7305a8497fe7e53828c9d0d7f329aa975bf9777ee54677e2d8dc8227442e6bd9",
+      "qwen4_hc_prefill_fast.hpp": "2ee0de59511f118e8315a855a5355c0e9ed9b17e4b7822023f5abac43a59e8e2",
+      "qwen4_q8p_prefill_fast.hpp": "2f8e74ae105b71cfe653f40d60bec60883a301189f71b1b4011f216fe8ee0b9b"
+    },
+    "data_ideal_profiles": "clean"
+  }
+}

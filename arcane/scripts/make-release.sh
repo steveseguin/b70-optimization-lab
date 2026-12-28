@@ -15,6 +15,15 @@ ENGINE_BIN="/tmp/b70-engine-build/b70_engine"
 TOKHELPER=""
 OUT_DIR=""
 
+usage() {
+  cat >&2 <<EOF
+Usage: $(basename "$0") [--gpu-target <bmg_g31|bmg_g21|xe2_fat|spir64>] [--version <ver>] [--tag <tag>] [--engine-bin <path>] [--out-dir <dir>] [--brand <brand>] [--tokhelper <path>]
+  --gpu-target  AOT GPU target embedded in the release label and tarball name (default: bmg_g31).
+                bmg_g31 = Arc Pro B70 (BMG-G31); bmg_g21 = B60/B50/B580/B570 (BMG-G21);
+                xe2_fat = both BMG-G31 and BMG-G21 AOT images; spir64 = portable SPIR64.
+EOF
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --brand) BRAND="$2"; shift 2 ;;
@@ -23,9 +32,33 @@ while [[ $# -gt 0 ]]; do
     --engine-bin|--univ-bin) ENGINE_BIN="$2"; shift 2 ;;
     --tokhelper) TOKHELPER="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
-    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    --gpu-target)
+      if [[ $# -lt 2 || -z "$2" ]]; then echo "ERROR: --gpu-target requires a value" >&2; usage; exit 2; fi
+      GPU_TARGET="$2"; shift 2 ;;
+    --gpu-target=*) GPU_TARGET="${1#*=}"; shift 1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown arg: $1" >&2; usage; exit 2 ;;
   esac
 done
+
+case "$GPU_TARGET" in
+  bmg_g31)
+    SYCL_TARGET="intel_gpu_bmg_g31"
+    GPU_LABEL="Intel Arc Pro B70 (BMG-G31)" ;;
+  bmg_g21)
+    SYCL_TARGET="intel_gpu_bmg_g21"
+    GPU_LABEL="Intel Arc BMG-G21 (Arc Pro B60/B50, Arc B580/B570)" ;;
+  xe2_fat)
+    SYCL_TARGET="intel_gpu_bmg_g31,intel_gpu_bmg_g21"
+    GPU_LABEL="Intel Arc Xe2 fat binary (BMG-G31 + BMG-G21)" ;;
+  spir64)
+    SYCL_TARGET="spir64"
+    GPU_LABEL="Intel Xe portable SPIR64" ;;
+  *)
+    echo "ERROR: unsupported --gpu-target '$GPU_TARGET' (expected bmg_g31, bmg_g21, xe2_fat or spir64)" >&2
+    usage
+    exit 2 ;;
+esac
 
 if [[ -z "$VERSION" || "$VERSION" == -* || ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
   echo "ERROR: invalid --version value '$VERSION'" >&2
@@ -45,6 +78,32 @@ done
 for f in "$ENGINE_BIN" "$ENG_ROOT/serve/universal_server.py"; do
   [[ -f "$f" ]] || { echo "ERROR: missing $f" >&2; exit 1; }
 done
+# Verify real SYCL offload ELF target matches --gpu-target (skip non-offload test stubs).
+if ! python3 - "$ENGINE_BIN" "$GPU_TARGET" <<'PY'
+import sys
+from pathlib import Path
+
+bin_path, target = Path(sys.argv[1]), sys.argv[2]
+data = bin_path.read_bytes()
+if data[:4] != b"\x7fELF":
+    sys.exit(0)
+if b".tgkrnl" not in data and b"__CLANG_OFFLOAD_BUNDLE__" not in data:
+    sys.exit(0)
+has_g31 = b"intel_gpu_bmg_g31" in data or b"bmg_g31" in data
+has_g21 = b"intel_gpu_bmg_g21" in data or b"bmg_g21" in data
+has_spir = b"spir64" in data
+if target == "bmg_g31" and not has_g31:
+    sys.exit("ERROR: --gpu-target bmg_g31 but binary lacks bmg_g31 offload target")
+if target == "bmg_g21" and not has_g21:
+    sys.exit("ERROR: --gpu-target bmg_g21 but binary lacks bmg_g21 offload target")
+if target == "xe2_fat" and not (has_g31 and has_g21):
+    sys.exit("ERROR: --gpu-target xe2_fat requires both bmg_g31 and bmg_g21 offload targets")
+if target == "spir64" and not has_spir:
+    sys.exit("ERROR: --gpu-target spir64 but binary lacks spir64 offload target")
+PY
+then
+  exit 2
+fi
 # Bundle and verify dynamic-pack model libraries (#613); static builds are a no-op.
 # Marker: pack_registry.hpp's pack_directory() throw string is only compiled under ARCANE_DYNAMIC_PACKS.
 arcane_packs() {
@@ -199,9 +258,9 @@ done
 cp -L "$ONEAPI_UMF/libumf.so.1" "$STAGE/lib/libumf.so.1"
 chmod 0755 "$STAGE/lib/libumf.so.1"
 
-cat > "$STAGE/lib/INTEL-RUNTIME-NOTICE.txt" <<'EON'
+cat > "$STAGE/lib/INTEL-RUNTIME-NOTICE.txt" <<EON
 Redistributable Intel oneAPI DPC++/C++ Compiler & Unified Runtime libraries distributed under
-the Intel Simplified Software License (Version October 2022) for zero-oneAPI Linux Arc Pro B70 execution.
+the Intel Simplified Software License (Version October 2022) for zero-oneAPI Linux execution on ${GPU_LABEL} (target ${GPU_TARGET}).
 EON
 
 cat > "$STAGE/scripts/on-card.sh" <<'EOF'
@@ -298,7 +357,7 @@ chmod 0755 "$STAGE/scripts/smoke-test.sh"
 cat > "$STAGE/README.md" <<EOF
 # Arcane Universal Xe2 Engine (\`${PKG}\`)
 
-Zero-oneAPI Linux x86_64 release bundle for Intel Arc Pro B70 (\`intel_gpu_${GPU_TARGET}\`).
+Zero-oneAPI Linux x86_64 release bundle for ${GPU_LABEL} (\`${SYCL_TARGET}\`, \`gpu_target=${GPU_TARGET}\`).
 
 - **Primary binary:** \`bin/arcane\`
 - **Compatibility symlinks:** \`bin/b70_engine\`, \`bin/ink_run\`, \`bin/ink_run_multi\`, \`bin/inkling2\` -> \`arcane\`
@@ -309,12 +368,12 @@ Zero-oneAPI Linux x86_64 release bundle for Intel Arc Pro B70 (\`intel_gpu_${GPU
 EOF
 
 REPO_COMMIT="$(git -C "$ENG_ROOT/.." rev-parse HEAD 2>/dev/null || echo unknown)"
-python3 - "$STAGE" "$VERSION" "$TAG" "$GPU_TARGET" "$OS_LABEL" "$ARCH" "$REPO_COMMIT" "$BRAND" <<'PY'
+python3 - "$STAGE" "$VERSION" "$TAG" "$GPU_TARGET" "$OS_LABEL" "$ARCH" "$REPO_COMMIT" "$BRAND" "$SYCL_TARGET" "$GPU_LABEL" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
 stage = Path(sys.argv[1])
-version, tag, gpu_target, os_label, arch, repo_commit, brand = sys.argv[2:]
+version, tag, gpu_target, os_label, arch, repo_commit, brand, sycl_target, gpu_label = sys.argv[2:]
 
 def finfo(rel):
     p = stage / rel
@@ -332,7 +391,9 @@ manifest = {
     "version": version,
     "tag": tag,
     "git_commit": repo_commit,
-    "gpu_target": f"intel_gpu_{gpu_target}",
+    "gpu_target": sycl_target,
+    "gpu_target_name": gpu_target,
+    "gpu_label": gpu_label,
     "os": f"linux-{os_label}",
     "arch": arch,
     "glibc_min": "2.39",

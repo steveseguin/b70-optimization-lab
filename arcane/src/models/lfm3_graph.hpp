@@ -555,6 +555,7 @@ public:
             throw std::runtime_error("Invalid LFM3 GPU card index " + std::to_string(card));
         }
         dev = std::make_unique<DeviceContext>(gpus[card], card);
+        apply_vram_cap_from_env(*dev, 0, 1);   // B70_VRAM_CAP_MIB. Before any sizing or allocation.
         lfm3_detail::require_in_order(dev->q);
 
         // DeviceContext owns the static buffers. The optional VMM pool owns its KV pages.
@@ -1292,7 +1293,7 @@ private:
         try {
             const size_t limit = dev->vram_limit();
             vmm_kv = std::make_unique<VmmKvPool>(dev->q, vmm_slots, vmm_row_bytes * max_ctx,
-                                                 limit, dev->total_mem() - limit);
+                                                 limit, dev->vmm_reserve_bytes());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[LFM3] VMM KV reservation failed (%s); using static KV\n", e.what());
             return;
@@ -1834,7 +1835,7 @@ private:
             const size_t lim = dev->vram_limit();
             auto rp = [&](DevWeight& w) {
                 if (!w.ptr || w.type != GGML_Q8_0 || w.n_experts != 1 || w.N <= 0 || w.K <= 0 || (w.K % 64) != 0) return;
-                if (w.nbytes > tmp.cap && lim > 0 && (w.nbytes > lim || dev->total_vram_bytes > lim - w.nbytes)) return;
+                if (w.nbytes > tmp.cap && !vram_alloc_fits(lim, dev->total_vram_bytes, w.nbytes)) return;
                 repack_q8_0_dev_weight(*dev, w, tmp.ptr, tmp.cap);
             };
             for_each_layer_weight(rp);

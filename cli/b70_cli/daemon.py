@@ -689,7 +689,9 @@ class DaemonController:
             released_cards = {c for s in replacing for c in s.handle.plan.reserved_cards}
             retained_cards = {c for s in self.slots.values() if keep_existing and s.name != slot_name
                               for c in s.handle.plan.reserved_cards}
-            available = (set(run_doctor().free_b70_cards) | released_cards) - retained_cards
+            doc = run_doctor()
+            free_arc = getattr(doc, "free_supported_arc_cards", None)
+            available = (set(free_arc if free_arc is not None else doc.free_b70_cards) | released_cards) - retained_cards
             plan = handle = None
             try:
                 plan = build_launch_plan(entry, opts, free_cards=sorted(available))

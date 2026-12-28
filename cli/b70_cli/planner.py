@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field, replace
@@ -67,7 +67,7 @@ from .downloader import (
     supports_embedded_mtp,
     universal_engine_binary,
 )
-from .gpu_profiles import GPU_PROFILES, UNKNOWN, recommend_models
+from .gpu_profiles import GPU_PROFILES, HARD_VRAM_RESERVE_GIB, UNKNOWN, recommend_models
 from .hardware import (
     GpuInfo,
     read_mem_gib,
@@ -192,13 +192,67 @@ _DSPARK_STREAM_WARNING = "DSpark has changed output tokens with streamed DeepSee
 _DSPARK_STREAM_DEFAULT = f"{_DSPARK_STREAM_WARNING} Using the target alone by default."
 
 
-def _dsv41_may_stream_1214(entry: ModelEntry, opts: LaunchOptions, ranks: int, weights: int | None) -> bool:
+def _gpu_is_supported_arc(g: Any) -> bool:
+    """Mock-safe check for an Arc B-series GPU object (real GpuInfo or test double)."""
+    return bool(getattr(g, "is_b70", False) or getattr(g, "is_supported_arc", False) is True)
+
+
+def _selected_rank_safe_budgets_gib(ranks: int, cards: Sequence[int] | None = None) -> list[float]:
+    """Per-rank safe VRAM budgets (GiB) from the selected GPUs' profiles/capacities.
+
+    Undetected indices (explicit --cards not in sysfs, or unit-test stand-ins) fall back to the
+    B70 reference budget so offline/test estimates keep their documented baseline.
+    """
+    by_index: dict[int, Any] = {}
+    try:
+        by_index = {g.index: g for g in detect_intel_gpus()}
+    except Exception:
+        by_index = {}
+    fallback = GPU_PROFILES["b70"].safe_vram_gib()
+    budgets: list[float] = []
+    ram_avail: float | None = None
+    for r in range(max(0, ranks)):
+        idx = cards[r] if cards is not None and r < len(cards) else r
+        gpu = by_index.get(idx)
+        if gpu is None:
+            budgets.append(fallback)
+            continue
+        try:
+            if gpu.profile.shared_memory:
+                if ram_avail is None:
+                    ram_avail = read_mem_gib()[1]
+                budgets.append(float(gpu.safe_vram_gib(ram_avail)))
+            else:
+                budgets.append(float(gpu.safe_vram_gib(0.0)))
+        except Exception:
+            budgets.append(fallback)
+    return budgets
+
+
+def _dsv41_may_stream_1214(
+    entry: ModelEntry, opts: LaunchOptions, ranks: int, weights: int | None, *,
+    cards: Sequence[int] | None = None,
+) -> bool:
     """Predict expert offload from the plan. The worker makes the final decision using free VRAM."""
     identity = f"{entry.id} {entry.name} {Path(entry.local_path or '').name}"
     if not re.search(r"(?<!\d)1214(?!\d)", identity):
         return False
-    # Six B70s normally fit IQ2 but not Q3. The NVMe Engram sidecar is excluded from weights.
-    budget = ranks * GPU_PROFILES["b70"].safe_vram_gib() * _GIB
+    # Budget from the selected GPUs' own capacities (six B70s normally fit IQ2 but not Q3).
+    # Honor B70_DSV41_VRAM_CAP_MIB / B70_VRAM_CAP_MIB when set so simulated smaller rigs
+    # (e.g. 6x B60 on 6x B70s) predict offload and disable unsafe auto-DSpark in Lossless mode.
+    raw_budgets = _selected_rank_safe_budgets_gib(ranks, cards)
+    cap_env = (os.environ.get("B70_DSV41_VRAM_CAP_MIB", "").strip()
+               or os.environ.get("B70_VRAM_CAP_MIB", "").strip())
+    if cap_env:
+        try:
+            vals = [int(tok) for tok in cap_env.split(",")]
+            if len(vals) == 1 and vals[0] > 0:
+                vals = vals * max(0, ranks)
+            if len(vals) == ranks and all(v > 0 for v in vals):
+                raw_budgets = [min(b, max(0.0, (v / 1024.0) - 0.5)) for b, v in zip(raw_budgets, vals)]
+        except ValueError:
+            pass
+    budget = sum(raw_budgets) * _GIB
     cap = os.environ.get("B70_DSV41_TIER0_MAX_MIB", "").strip()
     return (ranks < DEEPSEEK41_EP_CARDS or (weights is not None and weights > budget)
             or opts.embed_host or opts.moe_host_gb is not None or cap not in ("", "0"))
@@ -2060,8 +2114,8 @@ class B70UniversalAdapter:
             return list(opts.cards)
         need = opts.gpus or min(len(free_cards), DEEPSEEK41_EP_CARDS)
         if not need or len(free_cards) < need:
-            raise RuntimeError(f"deepseek41 needs {need or 1} GPU(s), but only {len(free_cards)} free B70 card(s) "
-                               "detected. Free more cards or pass explicit --cards.")
+            raise RuntimeError(f"deepseek41 needs {need or 1} GPU(s), but only {len(free_cards)} free Intel Arc "
+                               "B-series card(s) detected. Free more cards or pass explicit --cards.")
         return list(free_cards[:need])
 
     def _plan_deepseek41(
@@ -2174,6 +2228,17 @@ class B70UniversalAdapter:
         if len(cards) < DEEPSEEK41_EP_CARDS:
             warnings.append(f"EP={len(cards)} uses 3-tier expert offload across VRAM, host RAM and NVMe. "
                             "Set the host RAM budget with --moe-host-gb auto|GiB.")
+        if len(cards) in (2, 4):
+            mem_total_gib, mem_avail_gib = read_mem_gib()
+            if 0 < mem_total_gib <= 24.0:
+                warnings.append(
+                    f"Low host RAM for DeepSeek-V4.1 {len(cards)}-card offload "
+                    f"(MemTotal={mem_total_gib:.1f} GiB, MemAvailable={mem_avail_gib:.1f} GiB): "
+                    "--moe-host-gb auto caps Tier-1 host RAM at <= 2 GiB minus per-rank bounce buffers "
+                    "(so Tier-1 can drop to 0 GiB on 4-card offload) and spills experts to NVMe. "
+                    "Avoid large manual --moe-host-gb values on 16 GiB RAM hosts (host OOM risk); "
+                    "prefer --moe-host-gb auto or a small budget."
+                )
         effective_quality = opts.quality
         has_mode = _server_supports_flag(server_py, "--mode")
         kv_value = opts.kv or "f16"
@@ -2222,7 +2287,7 @@ class B70UniversalAdapter:
                 found = find_dspark_drafter(model_path)
                 draft_path = str(Path(found).resolve()) if found else None
         streamed_dspark = (draft_path is not None and effective_quality == "lossless"
-                           and _dsv41_may_stream_1214(entry, opts, len(cards), weights))
+                           and _dsv41_may_stream_1214(entry, opts, len(cards), weights, cards=cards))
         if streamed_dspark:
             if draft_override is None and spec is None:
                 draft_path = None
@@ -2970,10 +3035,10 @@ def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict
 
 
 def _auto_group(gpus: list[GpuInfo]) -> list[GpuInfo]:
-    """Keep PCI indices stable. Prefer the release GPU, then one SKU at a time."""
+    """Keep PCI indices stable. Prefer the release GPU, then one supported SKU at a time."""
     if not gpus:
         return []
-    best = max(gpus, key=lambda g: (g.is_b70, bool(g.profile.dpas), g.vram_gib))
+    best = max(gpus, key=lambda g: (g.is_b70, _gpu_is_supported_arc(g), bool(g.profile.dpas), g.vram_gib))
     return [g for g in gpus if g.profile == best.profile]
 
 
@@ -3097,27 +3162,47 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         raise ValueError("DeepSeek-V4.1-Flash needs discrete GPU memory pools. A shared-memory GPU cannot supply them")
     ram = 0
     free = [g.index for g in group if not g.busy]
+    hard_budget = 0.0
+    selected_safe_budgets: list[float] = []
+    selected_hard_budgets: list[float] = []
     if not devices:
         # Retain the offline G31 catalog estimate even on a host without sysfs.
         profile = GPU_PROFILES["b70"]
-        capacity, budget = profile.assumed_vram_gib, profile.safe_vram_gib()
+        capacity = profile.assumed_vram_gib
+        budget = profile.safe_vram_gib()
+        hard_budget = profile.hard_vram_gib()
         notes.append("No Intel GPUs detected. Assuming B70 capacity for offline sizing.")
     elif not group or (opts.cards and len(group) != len(chosen)):
-        profile, capacity, budget = UNKNOWN, 0, 0
+        profile, capacity, budget, hard_budget = UNKNOWN, 0, 0, 0
     else:
         ram = read_mem_gib()[1] if any(g.profile.shared_memory for g in group) else 0
         limiting = min(group, key=lambda g: g.safe_vram_gib(ram))
         profile = limiting.profile
         budget = limiting.safe_vram_gib(ram)
         capacity = budget if profile.shared_memory else limiting.vram_gib
+        selected_safe_budgets = [g.safe_vram_gib(ram) for g in group]
+        selected_hard_budgets = [g.hard_vram_gib(ram) for g in group]
+        hard_budget = min(selected_hard_budgets)
         if any(g.profile != profile for g in group):
             notes.append("Mixed GPUs. Using the smallest rank budget. Mixed-device TP is unverified.")
+            cards_desc = ", ".join(
+                f"card {g.index} ({g.profile.key}, {g.vram_gib:g} GiB: safe {g.safe_vram_gib(ram):.2f} GiB, "
+                f"hard {g.hard_vram_gib(ram):.2f} GiB)" for g in group
+            )
+            notes.append(
+                f"Asymmetric GPU budgets govern per rank from the smallest card: {cards_desc}. "
+                "Per-card weights/KV placement must respect each card's own budget."
+            )
         if profile.shared_memory:
             notes.append("Shared memory. Capacity is the conservative host RAM budget.")
         if profile.key == "a770":
             notes.append("A770 PCI ID covers 8 and 16 GiB. Assuming 8 GiB until capacity is known.")
-    if profile.key != "b70":
-        notes.append(f"Planning for {profile.name}. The G31 release and B70 launch defaults are unverified here.")
+    if profile.key != "b70" and profile.key != UNKNOWN.key:
+        skus = sorted({g.profile.name for g in group}) or [profile.name]
+        notes.append(
+            f"Planning for {' + '.join(skus)} (build target {profile.build_target}). "
+            "The G31 release and B70 launch defaults are unverified here."
+        )
     if not budget:
         notes.append("No usable GPU memory budget is known.")
 
@@ -3126,7 +3211,9 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         # Match automatic launch selection when hardware is known. Offline, keep the EP6 reference layout.
         ep = len(chosen) if opts.cards else (opts.gpus or (len(free) if budget and free else DEEPSEEK41_EP_CARDS))
         # info turns a discovered path into an explicit --draft in its suggested command.
-        if opts.quality == "lossless" and _dsv41_may_stream_1214(entry, opts, ep, weights):
+        if opts.quality == "lossless" and _dsv41_may_stream_1214(
+            entry, opts, ep, weights, cards=(chosen if opts.cards else free[:ep])
+        ):
             draft["path"] = None
             draft["disabled_reason"] = "off by default for streamed experts"
             notes.append(_DSPARK_STREAM_DEFAULT)
@@ -3213,7 +3300,8 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
                 raise ValueError("A shared-memory GPU cannot supply multiple independent VRAM ranks")
         cards = free[:ranks] if budget and len(free) >= ranks else []
         if not cards:
-            notes.append(f"Detected {len(free)} free {profile.key} cards. The estimate assumes {ranks}.")
+            sku_label = profile.key if len({g.profile for g in group}) <= 1 else "Arc B-series"
+            notes.append(f"Detected {len(free)} free {sku_label} cards. The estimate assumes {ranks}.")
     weight, kv, used = estimates[ranks]
     selected_gpus = ([by_index[i] for i in cards if i in by_index]
                      if dsv41 and len(cards) == DEEPSEEK41_EP_CARDS else [])
@@ -3248,6 +3336,40 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     complete = weight is not None and kv is not None
     if not complete:
         notes.append("Missing size or attention dimensions. Card count is a lower bound and headroom is unknown.")
+    fits_vram_val = safe_remaining >= 0 if budget and (complete or safe_remaining < 0) else None
+    if dsv41 and per_rank_used is not None and len(selected_gpus) == DEEPSEEK41_EP_CARDS:
+        hard_bud_r = [g.hard_vram_gib(ram) for g in selected_gpus]
+        hard_remaining_bytes = min(int(hard_bud_r[r] * _GIB) - per_rank_used[r] for r in range(DEEPSEEK41_EP_CARDS))
+        hard_remaining_gib = hard_remaining_bytes / _GIB if fits_vram_val is not None else None
+    else:
+        hard_remaining_gib = (
+            (hard_budget * _GIB - used) / _GIB if hard_budget and fits_vram_val is not None else None
+        )
+    if fits_vram_val is None:
+        fit_status = None
+    elif fits_vram_val:
+        fit_status = "fits"
+    elif hard_remaining_gib is not None and hard_remaining_gib >= 0:
+        fit_status = "tight"
+    else:
+        fit_status = "exceeds"
+    recommended_hard = next(
+        (n for n, (_, _, n_used) in estimates.items()
+         if hard_budget and n >= entry.min_b70_cards and supports_ctx(n) and n_used <= int(hard_budget * _GIB)),
+        None,
+    ) if not dsv41 else recommended
+    # Report hard-reserve fit separately from the advisory workspace reserve: a 15 GiB model on a
+    # 16 GiB card can be a tight fit at short context rather than impossible.
+    notes[:] = [n for n in notes if not (fit_status == "tight" and n in (
+        "No supported card count covers this estimate. Try a shorter context.",
+        "The selected GPU count does not cover the full-residency estimate.",
+    ))]
+    if fit_status == "tight":
+        notes.append(
+            f"Tight fit: weights+KV+companions ({used / _GIB:.2f} GiB) fit within card capacity after only the "
+            f"{HARD_VRAM_RESERVE_GIB} GiB (512 MiB) engine hard VRAM reserve (hard headroom {hard_remaining_gib:.2f} GiB), "
+            f"but exceed the conservative {budget:.2f} GiB safe budget. Shorter --ctx increases headroom."
+        )
     assumptions = ("Estimates assume evenly split weights and full context. Headroom excludes runtime workspace."
                    if busiest_rank is None else
                    "Weights and Companions show six-rank averages; busiest_rank_* tracks limiting logical rank "
@@ -3255,12 +3377,24 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     if backend == "b70-universal" and arch == "muse-glimmer":
         assumptions = ("Rank zero holds both embedding and output tables, the widest FF shard and any "
                        "vision projector. TP4 replicates each KV head twice. Excludes workspace.")
+    if fit_status is not None and hard_budget:
+        assumptions += (f" Fit={fit_status}: {used / _GIB:.2f} GiB model state vs {budget:.2f} GiB safe budget "
+                       f"(advisory reserve) and {hard_budget:.2f} GiB budget before only the "
+                       f"{HARD_VRAM_RESERVE_GIB} GiB engine hard reserve.")
     return {
         "backend": backend, "ctx": ctx, "context_length": limit, "mode": opts.quality,
         "cards": cards, "rank_count": ranks, "recommended_cards": recommended,
+        "recommended_cards_hard": recommended_hard,
         "gpu_profile": profile.key, "build_target": profile.build_target,
         "capacity_per_rank_gib": capacity or None, "kv_dtype": dtype,
         "safe_budget_per_rank_gib": budget,
+        "hard_budget_per_rank_gib": hard_budget or None,
+        "hard_vram_reserve_gib": HARD_VRAM_RESERVE_GIB,
+        "hard_headroom_per_rank_gib": hard_remaining_gib if complete or fit_status is not None else None,
+        "fit_status": fit_status,
+        "fits_hard_vram": (hard_remaining_gib >= 0) if hard_remaining_gib is not None else None,
+        "selected_gpu_safe_budgets_gib": selected_safe_budgets,
+        "selected_gpu_hard_budgets_gib": selected_hard_budgets,
         "model_suggestions": [{"id": m.model_id, "quant": m.quant}
                               for m in recommend_models([budget] * ranks)],
         "weights_per_rank_gib": weight / _GIB if weight is not None else None,
@@ -3277,7 +3411,7 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             remaining / _GIB if busiest_rank is not None and busiest_cap else None
         ),
         "headroom_per_rank_gib": remaining / _GIB if complete and capacity else None,
-        "fits_vram": safe_remaining >= 0 if budget and (complete or safe_remaining < 0) else None,
+        "fits_vram": fits_vram_val,
         "drafter": draft, "vision_path": str(vision) if vision else None,
         "assumptions": assumptions,
         "warnings": notes,
@@ -3288,7 +3422,7 @@ def build_launch_plan(entry: ModelEntry, opts: LaunchOptions, free_cards: list[i
     """Route a model entry to the highest-priority compatible backend adapter."""
     if free_cards is None:
         gpus = detect_intel_gpus()
-        free_cards = [g.index for g in gpus if g.is_b70 and not g.busy]
+        free_cards = [g.index for g in gpus if _gpu_is_supported_arc(g) and not g.busy]
     flags = serving_flags(entry, opts)
     plan = _select_adapter(entry).plan(entry, opts, free_cards)
     try:

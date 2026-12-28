@@ -510,17 +510,19 @@ class Inkling2Rank {
     bool dump_requested = false;
 
     sycl::queue& queue() { return dc.q; }
+    // Card memory outside DeviceContext::alloc_dev, which B70_VRAM_CAP_MIB must count too. Without a cap nobody reads it.
+    size_t untracked_bytes() const { return dc.vram_cap_bytes ? pooled_bytes + vmm_physical_bytes() : 0; }
     template<class T> T* alloc(size_t count) {
         if (dc.total_vram_bytes > memory_budget || count > (memory_budget - dc.total_vram_bytes) / sizeof(T))
             throw std::runtime_error("Inkling2Graph allocation would exhaust the 512 MiB card reserve");
-        const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        const size_t free = dc.effective_free_mem(untracked_bytes());
         if (free < reserve_bytes || count > (free - reserve_bytes) / sizeof(T))
             throw std::runtime_error("Insufficient free memory for this Inkling allocation");
         return dc.alloc_dev<T>(count);
     }
     // Room for an optional operand of `bytes` on this card, keeping the reserve.
     bool room(size_t bytes) const {
-        const size_t free = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        const size_t free = dc.effective_free_mem(untracked_bytes());
         if (free < reserve_bytes || dc.total_vram_bytes > memory_budget) return false;
         const size_t available = std::min(free - reserve_bytes, memory_budget - dc.total_vram_bytes);
         const size_t pending = nvfp4_dpas_on && !dpas_storage ? sizeof(DpasStorage) : 0;
@@ -1426,7 +1428,9 @@ class Inkling2Rank {
                 auto& d = rk->dc;
                 if (!d.q.is_in_order() || !vmm_supported(d.q) || !d.dev.has(sycl::aspect::ext_intel_free_memory))
                     throw std::runtime_error("in-order Level Zero VMM and free VRAM are required");
-                const size_t reserve = std::max(reserve_bytes, d.total_mem() - d.vram_limit());
+                // At least reserve_bytes, plus the part of the card that B70_VRAM_CAP_MIB takes away.
+                const size_t reserve = d.vmm_reserve_bytes() +
+                                       (reserve_bytes - std::min(reserve_bytes, d.reserve_bytes()));
                 rk->vmm_kv = std::make_unique<VmmKvPool>(d.q, full_buffers, slot_bytes, d.vram_limit(), reserve);
             }
         } catch (const std::exception& e) {
@@ -2619,7 +2623,7 @@ class Inkling2Rank {
         head_type = gg.require("output.weight").type;
         if (!dc.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Free card memory unavailable (enable ZES_ENABLE_SYSMAN=1)");
-        const size_t available = dc.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+        const size_t available = dc.effective_free_mem();
         if (available <= reserve_bytes) throw std::runtime_error("Insufficient free card memory");
         memory_budget = available - reserve_bytes;
         if (const char* dir = std::getenv("INK_DUMP"); dir && *dir) {
@@ -3177,6 +3181,7 @@ public:
             if (pooled) devs.emplace_back(d, ink_p2p::ExchangePool::get().context(d), r, discard_ev);
             else devs.emplace_back(d, r, discard_ev);
         }
+        apply_vram_caps_from_env(devs);   // B70_VRAM_CAP_MIB, by rank order. Before any sizing or allocation.
         try {
             coll.init(devs, gather_bytes);
             for (int r = 0; r < world; ++r)
@@ -3226,7 +3231,7 @@ public:
                 for (auto* rk : rs)
                     std::fprintf(stderr, "[inkling2] rank %d/%d NVFP4 %s, VRAM allocated %zu, free %zu, reserve %zu bytes\n",
                                  rk->rank, world, rk->compact_nv ? "compact" : "NVT", rk->dc.total_vram_bytes + rk->pooled_bytes,
-                                 size_t(rk->dc.dev.get_info<sycl::ext::intel::info::device::free_memory>()),
+                                 size_t(rk->dc.effective_free_mem(rk->untracked_bytes())),
                                  Inkling2Rank::reserve_bytes);
             wait_all();
         } catch (...) {

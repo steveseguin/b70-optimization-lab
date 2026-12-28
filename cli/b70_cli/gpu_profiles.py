@@ -11,6 +11,12 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+# Intel Arc B-series cards supported by the planner's Arc auto-selection.
+SUPPORTED_ARC_SKUS = ("b70", "b60", "b50", "b580", "b570")
+SUPPORTED_ARC_KEYS = frozenset(SUPPORTED_ARC_SKUS)
+# Native engine hard VRAM reserve (512 MiB); distinct from advisory workspace/KV headroom.
+HARD_VRAM_RESERVE_GIB = 0.5
+
 
 @dataclass(frozen=True)
 class GpuProfile:
@@ -56,6 +62,40 @@ class GpuProfile:
             capacity = min(capacity, _positive(vram_gib))
         free = capacity if free_gib is None else min(capacity, _positive(free_gib))
         return max(0.0, free - max(1.0, capacity / 8))
+
+    def hard_vram_gib(
+        self, *, vram_gib: float | None = None, free_gib: float | None = None,
+        available_ram_gib: float | None = None,
+    ) -> float:
+        """Budget before only the engine's 512 MiB hard reserve (no advisory KV/workspace margin)."""
+        if self.shared_memory:
+            ram = _positive(available_ram_gib)
+            capacity = min(ram / 2, max(0.0, ram - 4))
+        else:
+            capacity = self.vram_gib if vram_gib is not None else self.assumed_vram_gib
+        if not capacity:
+            return 0.0
+        if vram_gib is not None:
+            capacity = min(capacity, _positive(vram_gib))
+        free = capacity if free_gib is None else min(capacity, _positive(free_gib))
+        return max(0.0, free - HARD_VRAM_RESERVE_GIB)
+
+    @property
+    def is_supported_arc(self) -> bool:
+        return self.key in SUPPORTED_ARC_KEYS
+
+    @property
+    def is_arc_b_series(self) -> bool:
+        return self.is_supported_arc
+
+
+def is_supported_arc(profile_or_key: GpuProfile | str | None) -> bool:
+    """True for Arc B-series profiles/keys (b70, b60, b50, b580, b570)."""
+    key = profile_or_key.key if isinstance(profile_or_key, GpuProfile) else profile_or_key
+    return key in SUPPORTED_ARC_KEYS
+
+
+is_arc_b_series = is_supported_arc
 
 
 def _positive(value: float | None) -> float:
@@ -168,14 +208,20 @@ class ModelProfile:
 MODEL_PROFILES = (
     ModelProfile("qwen4-35b-a3b", "UD-Q4_K_XL", 36, 19, 11),
     ModelProfile("qwen3.8-27b-q8", "Q8_0", 30, 16, 9),
-    ModelProfile("gemma-4-26b-a4b", "UD-Q8_K_XL", 28),
+    ModelProfile("gemma-4-26b-a4b", "UD-Q8_K_XL", 28, 16, 9),
     ModelProfile("ornith-1.5-35b-a3b-q4-k-m", "Q4_K_M", 23, 12, 7),
+    # XeBit4 is a directory checkpoint; its catalog "main" manifest file is config.json.
+    ModelProfile("qwen4-35b-a3b-xebit4", "config.json", 22.5, 12.5, 7.5),
     ModelProfile("qwen3.8-27b-q4km", "Q4_K_M", 20, 11, 6),
     ModelProfile("glm-4.7-flash-ud-q4-k-xl", "UD-Q4_K_XL", 19, 11, 6),
     ModelProfile("inkling-2-mini", "UD-IQ4_XS", 18, 10, 6),
-    ModelProfile("gemma-4-12b", "Q8_0", 14),
+    ModelProfile("qwen4-35b-a3b-gsq-rco-iq3-s", "IQ3_S", 17.5, 10, 6),
+    ModelProfile("muse-glimmer-1.5-30b", "INT4-Q4_K", 16.5, 10, 6.5),
+    ModelProfile("gemma-4-12b", "Q8_0", 14, 8, 5),
     ModelProfile("qwen3.5-9b", "Q8_0", 10.5, 6, 4),
+    ModelProfile("gemma-4-e4b", "UD-Q8_K_XL", 10),
     ModelProfile("qwen3.5-4b", "Q4_K_M", 5, 3, 2),
+    ModelProfile("lfm3-1.7b", "NVFP4", 2.5),
     ModelProfile("lfm2-vl-1.6b", "Q8_0", 2),
 )
 
