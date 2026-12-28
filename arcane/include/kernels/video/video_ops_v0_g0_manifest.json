@@ -70,6 +70,17 @@
       "formula": "0.5 * u * (1 + tanh(sqrt(2/pi) * (u + 0.044715 * u^3))), u = x + optional bias (bias added before activation)",
       "approximation": "tanh"
     },
+    "silu": {
+      "formula": "x / (1 + exp(-x)) elementwise; out may equal x; fail-closed on null, overflow, or partial overlap"
+    },
+    "layer_norm": {
+      "formula": "(x - mean(x)) / sqrt(var(x) + eps) per token without learned weights; out may equal x; eps strictly positive and finite"
+    },
+    "bf16_xmx_gemm_swizzle": {
+      "threshold_col_tiles": 128,
+      "band_cols": 8,
+      "order": "col_outer (row tiles inner within <=8 column-tile bands, padded nd_range with early bounds return) when col_tiles > 128 (N > 4096); Wave-54 row_outer layout when col_tiles <= 128 (N <= 4096)"
+    },
     "ltx25_basic_av_transformer_block": {
       "tensor_count": 84,
       "block_zero_stored_bytes": 773546368,
@@ -151,6 +162,22 @@
       "rel_l2_bound": 0.002,
       "max_abs_bound": 0.01,
       "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "called_lossless": false
+    },
+    "silu": {
+      "mode": "BOUNDED",
+      "oracle_id": "xe2_video_ops_cpu_silu",
+      "rel_l2_bound": 0.002,
+      "max_abs_bound": 0.01,
+      "task_gate_id": "ltx25_pipeline_mode1_silu_and_layer_norm_gate",
+      "called_lossless": false
+    },
+    "layer_norm": {
+      "mode": "BOUNDED",
+      "oracle_id": "xe2_video_ops_cpu_layer_norm_eps_gt_0_affine_false",
+      "rel_l2_bound": 0.01,
+      "max_abs_bound": 0.05,
+      "task_gate_id": "ltx25_pipeline_mode1_silu_and_layer_norm_gate",
       "called_lossless": false
     },
     "basic_av_transformer_block_84_tensor": {

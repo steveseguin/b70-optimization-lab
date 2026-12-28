@@ -594,6 +594,11 @@ public:
 
     T* get() const { return p_; }
     size_t size() const { return size_; }
+    // Drops ownership without freeing: used to quarantine USM when a peer queue drain fails.
+    void leak() noexcept {
+        p_ = nullptr;
+        size_ = 0;
+    }
 
 private:
     void reset() noexcept {
@@ -635,12 +640,16 @@ inline void release_or_throw(const SingleSafetensorsFile& file, const StTensor& 
 }
 } // namespace detail
 
-// Copies a tensor's bytes to the device. Each chunk is waited for before its file pages are dropped.
+// Copies a tensor's bytes to the device through one anonymous pageable host buffer so H2D never reads an unpinned
+// file mapping directly. Each chunk is waited for before the buffer is reused or file pages are dropped.
 inline void upload_raw(sycl::queue& q, const SingleSafetensorsFile& file, const StTensor& t, void* dst,
                        size_t chunk = kLtx25UploadChunk) {
-    const QueueDrain drain(q);
+    if (t.bytes == 0) return;
+    std::vector<std::byte> host_stage(static_cast<size_t>(std::min<uint64_t>(t.bytes, chunk)));
+    const QueueDrain drain(q);  // after host_stage: drains before it is freed
     for_each_chunk(t.bytes, chunk, [&](uint64_t off, size_t n) {
-        q.memcpy(static_cast<std::byte*>(dst) + off, file.bytes(t, off, n), n);
+        std::memcpy(host_stage.data(), file.bytes(t, off, n), n);
+        q.memcpy(static_cast<std::byte*>(dst) + off, host_stage.data(), n);
         q.wait_and_throw();
         detail::release_or_throw(file, t, off, n);
     });

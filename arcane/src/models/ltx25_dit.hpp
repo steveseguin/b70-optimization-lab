@@ -808,6 +808,13 @@ public:
         q_.wait_and_throw();
     }
     void run(const Ltx25AvBlockInputs& in) { run(in, first_, end_); }
+    // Drops ownership of all device buffers without freeing (used when a cross-card peer drain fails).
+    void quarantine() noexcept {
+        for (auto& m : block_mem_) m.leak();
+        scratch_mem_.leak();
+        rope_mem_.leak();
+        post_free_.armed = false;
+    }
 
 private:
     void copy_in(uint16_t* dst, const std::vector<uint16_t>& src) {
@@ -836,12 +843,15 @@ private:
 
     void load(const SingleSafetensorsFile& file, const std::vector<Ltx25BlockTensor>& want, const std::vector<const StTensor*>& have,
               vid::WeightLayout layout, size_t chunk, uint16_t* staging, uint16_t* mem) {
+        std::vector<std::byte> host_stage(chunk);
+        const QueueDrain load_drain(q_);  // after host_stage: drains before it is freed
         for (size_t i = 0; i < want.size(); ++i) {
             const Ltx25BlockTensor& e = want[i];
             const bool pack = e.kind == Ltx25TensorKind::Matrix && layout == vid::WeightLayout::Vnni16;
             rounded_ += detail::stream_bf16_rows(file, *have[i], e, pack ? 16 : 1, chunk, [&](int first, int count, const std::byte* src) {
                 const size_t cols = static_cast<size_t>(e.cols), bytes = static_cast<size_t>(count) * cols * 2;
-                q_.memcpy(pack ? staging : mem + static_cast<size_t>(first) * cols, src, bytes);
+                std::memcpy(host_stage.data(), src, bytes);
+                q_.memcpy(pack ? staging : mem + static_cast<size_t>(first) * cols, host_stage.data(), bytes);
                 q_.wait_and_throw();
                 if (!pack) return;
                 vid::launch_pack_bf16_vnni(q_, staging, mem, first, count, e.rows, e.cols);

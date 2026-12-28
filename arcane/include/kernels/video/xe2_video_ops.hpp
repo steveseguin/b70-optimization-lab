@@ -1,5 +1,5 @@
 #pragma once
-// @status: experimental (single consumer: ltx25_dit.hpp; the GPU kernels have not been compiled by ocloc or timed yet)
+// @status: experimental (single model family: ltx25_dit.hpp and ltx25_model.hpp)
 //
 // kernels/video/xe2_video_ops.hpp — BF16 building blocks for video diffusion transformers on Xe2 (BMG-G31).
 //
@@ -496,6 +496,39 @@ void cpu_gelu_tanh(const T* x, T* out, const uint16_t* bias, int rows, int dim) 
                 cpu_activate<T>(load_as_f32(x[d]) + (bias ? bf16_to_f32(bias[d]) : 0.0f), Activation::GeluTanh));
 }
 
+// out[rows][dim] = x * sigmoid(x) for finite x. out may equal x.
+template <Element T>
+void cpu_silu(const T* x, T* out, int rows, int dim) {
+    detail::check_extent(rows, dim);
+    detail::require(x && out, "null SiLU buffer");
+    const size_t total = detail::checked_mul_sz(static_cast<size_t>(rows), static_cast<size_t>(dim), "silu overflow");
+    const size_t bytes = detail::checked_mul_sz(total, sizeof(T), "silu bytes overflow");
+    detail::require(x == out || !detail::ranges_overlap(x, bytes, out, bytes), "SiLU buffers partially overlap");
+    for (size_t i = 0; i < total; ++i) {
+        const float v = load_as_f32(x[i]);
+        out[i] = store_from_f32<T>(v / (1.0f + std::exp(-v)));
+    }
+}
+
+// out = (x - mean(x)) / sqrt(var(x) + eps) over each token, without learned weights. out may equal x.
+template <Element T>
+void cpu_layer_norm(const T* x, T* out, int tokens, int dim, float eps) {
+    detail::check_extent(tokens, dim);
+    detail::require(std::isfinite(eps) && eps > 0.0f, "LayerNorm epsilon must be finite and positive");
+    detail::require(x && out, "null LayerNorm buffer");
+    const size_t bytes = detail::checked_mul_sz(detail::checked_mul_sz(static_cast<size_t>(tokens), static_cast<size_t>(dim), "layernorm overflow"), sizeof(T), "layernorm bytes overflow");
+    detail::require(x == out || !detail::ranges_overlap(x, bytes, out, bytes), "LayerNorm buffers partially overlap");
+    const float per_dim = 1.0f / static_cast<float>(dim);
+    for (int t = 0; t < tokens; ++t, x += dim, out += dim) {
+        float sum = 0.0f, square = 0.0f;
+        for (int d = 0; d < dim; ++d) sum += load_as_f32(x[d]);
+        const float mean = sum * per_dim;
+        for (int d = 0; d < dim; ++d) square += (load_as_f32(x[d]) - mean) * (load_as_f32(x[d]) - mean);
+        const float inv = 1.0f / std::sqrt(square * per_dim + eps);
+        for (int d = 0; d < dim; ++d) out[d] = store_from_f32<T>((load_as_f32(x[d]) - mean) * inv);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Dispatch rules, host-only so that they can be tested without a GPU
 // ---------------------------------------------------------------------------------------------------------------------
@@ -519,6 +552,30 @@ constexpr size_t local_size(size_t n, size_t cap) {
     size_t s = 1;
     while (s < cap && n % (s * 2) == 0) s *= 2;
     return s;
+}
+
+// The largest power of two up to `cap` whose padding leaves at most one work-item in eight idle.
+constexpr size_t padded_local_size(size_t n, size_t cap) {
+    size_t s = cap;
+    while (s > 1 && (n + s - 1) / s * s - n > n / 8) s /= 2;
+    return s;
+}
+
+// Thread grid of the XMX kernel: for wide outputs (col_tiles > 128, i.e. N > 4096), dim 0 walks output tiles and dim 1
+// walks row tiles so every row of A passes over one band of up to 8 output tiles before moving on (avoids re-reading
+// 128 MiB weights from DRAM, +43-60% on N=16384). For N <= 4096 (col_tiles <= 128), Wave-54's row-outer layout keeps
+// all column WGs resident across BMG-G31's 32 Xe-cores (~76-85 TF/s).
+struct GemmGrid {
+    std::array<size_t, 2> global, local;
+    bool col_outer = false;
+};
+constexpr GemmGrid gemm_grid(size_t row_tiles, size_t col_tiles) {
+    if (col_tiles > 128) {
+        const std::array<size_t, 2> local = {padded_local_size(col_tiles, 8), padded_local_size(row_tiles, 8)};
+        return {{(col_tiles + local[0] - 1) / local[0] * local[0], (row_tiles + local[1] - 1) / local[1] * local[1]}, local, true};
+    }
+    const std::array<size_t, 2> local = {local_size(row_tiles, 8), local_size(col_tiles, 8)};
+    return {{row_tiles, col_tiles}, local, false};
 }
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -599,7 +656,7 @@ ESIMD_INLINE void store_activated(T* dst, es::simd<float, 16> v) SYCL_ESIMD_FUNC
 }
 
 // One thread computes 32 rows by 32 outputs, register-blocked: per 16 inputs it loads one A tile and two weight tiles and
-// issues 8 DPAS. That is 64 GRF of accumulators, 16 of A and 16 of weights.
+// issues 8 DPAS. That is 64 GRF of accumulators, 16 of A and 16 of weights. gemm_grid() lays out the threads.
 template <class Out, Activation Act, WeightLayout Layout>
 struct XmxGemmKernel : EsimdKernel {
     static constexpr int RB = 4, CB = 2, kRows = 8 * RB, kCols = 16 * CB;
@@ -608,9 +665,13 @@ struct XmxGemmKernel : EsimdKernel {
     const bf* bias;
     Out* out;
     int M, N, K;
+    int col_outer;
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
-        const int m0 = static_cast<int>(it.get_global_id(0)) * kRows, n0 = static_cast<int>(it.get_global_id(1)) * kCols;
+        const int row_tile = static_cast<int>(col_outer ? it.get_global_id(1) : it.get_global_id(0));
+        const int col_tile = static_cast<int>(col_outer ? it.get_global_id(0) : it.get_global_id(1));
+        const int n0 = col_tile * kCols, m0 = row_tile * kRows;
+        if (m0 >= M || n0 >= N) return;
         const int blocks = (K + 15) / 16;
         const unsigned row_bytes = static_cast<unsigned>(K) * 2u - 1u;      // 2D surfaces are minus-1 encoded
         const size_t tile_row = static_cast<size_t>(blocks) * 256;
@@ -938,6 +999,46 @@ struct GeluKernel : SpmdKernel {
     }
 };
 
+template <class T>
+struct SiluKernel : SpmdKernel {
+    const T* x;
+    T* out;
+    size_t total;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t i = it.get_global_linear_id();
+        if (i >= total) return;
+        const float v = load_as_f32(x[i]);
+        out[i] = store_from_f32<T>(v / (1.0f + sycl::exp(-v)));
+    }
+};
+
+// One work-group per token.
+template <class T>
+struct LayerNormKernel : SpmdKernel {
+    const T* x;
+    T* out;
+    int dim;
+    float eps;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t base = it.get_group(0) * static_cast<size_t>(dim);
+        const int lane = static_cast<int>(it.get_local_linear_id());
+        const float per_dim = 1.0f / static_cast<float>(dim);
+        float sum = 0.0f, square = 0.0f;
+        for (int d = lane; d < dim; d += kWg) sum += load_as_f32(x[base + static_cast<size_t>(d)]);
+        const float mean = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>()) * per_dim;
+        for (int d = lane; d < dim; d += kWg) {
+            const float v = load_as_f32(x[base + static_cast<size_t>(d)]) - mean;
+            square = sycl::fma(v, v, square);
+        }
+        square = sycl::reduce_over_group(it.get_group(), square, sycl::plus<float>());
+        const float inv = sycl::rsqrt(square * per_dim + eps);
+        for (int d = lane; d < dim; d += kWg)
+            out[base + static_cast<size_t>(d)] = store_from_f32<T>((load_as_f32(x[base + static_cast<size_t>(d)]) - mean) * inv);
+    }
+};
+
 inline void check_queue(const sycl::queue& q) { detail::require(q.is_in_order(), "the queue must be in-order"); }
 
 template <class Out, Activation Act, WeightLayout Layout>
@@ -946,9 +1047,10 @@ sycl::event submit_xmx_gemm(sycl::queue& q, const uint16_t* a, const uint16_t* w
     using Kernel = XmxGemmKernel<Out, Act, Layout>;
     const size_t rows = (static_cast<size_t>(M) + Kernel::kRows - 1) / Kernel::kRows;
     const size_t cols = static_cast<size_t>(N / Kernel::kCols);
-    const sycl::nd_range<2> range({rows, cols}, {local_size(rows, 8), local_size(cols, 8)});
+    const GemmGrid grid = gemm_grid(rows, cols);
+    const sycl::nd_range<2> range({grid.global[0], grid.global[1]}, {grid.local[0], grid.local[1]});
     return q.parallel_for(range, Kernel{{}, reinterpret_cast<const bf*>(a), reinterpret_cast<const bf*>(w),
-                                        reinterpret_cast<const bf*>(bias), out, M, N, K});
+                                        reinterpret_cast<const bf*>(bias), out, M, N, K, grid.col_outer ? 1 : 0});
 }
 
 template <class Out, WeightLayout Layout>
@@ -1133,6 +1235,32 @@ sycl::event launch_gelu_tanh(sycl::queue& q, const T* x, T* out, const uint16_t*
     if (bias) detail::require(!detail::ranges_overlap(bias, static_cast<size_t>(dim) * sizeof(uint16_t), out, bytes), "GELU bias overlaps output");
     const size_t grid = (total + gpu::kWg - 1) / gpu::kWg * gpu::kWg;
     return q.parallel_for(sycl::nd_range<1>(grid, gpu::kWg), gpu::GeluKernel<T>{{}, x, out, bias, total, static_cast<size_t>(dim)});
+}
+
+// See cpu_silu.
+template <Element T>
+sycl::event launch_silu(sycl::queue& q, const T* x, T* out, int rows, int dim) {
+    gpu::check_queue(q);
+    detail::check_extent(rows, dim);
+    detail::require(x && out, "null SiLU buffer");
+    const size_t total = detail::checked_mul_sz(static_cast<size_t>(rows), static_cast<size_t>(dim), "silu overflow");
+    const size_t bytes = detail::checked_mul_sz(total, sizeof(T), "silu bytes overflow");
+    detail::require(x == out || !detail::ranges_overlap(x, bytes, out, bytes), "SiLU buffers partially overlap");
+    const size_t grid = (total + gpu::kWg - 1) / gpu::kWg * gpu::kWg;
+    return q.parallel_for(sycl::nd_range<1>(grid, gpu::kWg), gpu::SiluKernel<T>{{}, x, out, total});
+}
+
+// See cpu_layer_norm.
+template <Element T>
+sycl::event launch_layer_norm(sycl::queue& q, const T* x, T* out, int tokens, int dim, float eps) {
+    gpu::check_queue(q);
+    detail::check_extent(tokens, dim);
+    detail::require(std::isfinite(eps) && eps > 0.0f, "LayerNorm epsilon must be finite and positive");
+    detail::require(x && out, "null LayerNorm buffer");
+    const size_t bytes = detail::checked_mul_sz(detail::checked_mul_sz(static_cast<size_t>(tokens), static_cast<size_t>(dim), "layernorm overflow"), sizeof(T), "layernorm bytes overflow");
+    detail::require(x == out || !detail::ranges_overlap(x, bytes, out, bytes), "LayerNorm buffers partially overlap");
+    return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(tokens) * gpu::kWg, gpu::kWg),
+                          gpu::LayerNormKernel<T>{{}, x, out, dim, eps});
 }
 
 #endif // B70_SHARED_HOST_ONLY

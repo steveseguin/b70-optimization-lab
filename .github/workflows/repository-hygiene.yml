@@ -1147,6 +1147,15 @@ jobs:
           python3 -B arcane/tests/arcane_kernel_gate.py g0-validate arcane/include/kernels/video/video_ops_v0_g0_manifest.json
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
             arcane/include/kernels/video/xe2_video_ops.hpp arcane/src/models/ltx25_dit.hpp
+      - name: Test Wave-55 LTX 2.5 full 48-block multi-card pipeline DiT CPU gate
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_ltx25_model_cpu.cpp -o /tmp/test_ltx25_model_cpu
+          /tmp/test_ltx25_model_cpu
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
+            arcane/src/models/ltx25_model.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest
