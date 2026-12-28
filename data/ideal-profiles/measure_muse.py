@@ -8,8 +8,13 @@ import re
 import statistics
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+from benchmark import digest, read
+from measure_ep6 import FAULT
 
 ROOT = Path(__file__).resolve().parent
 INDEX = json.loads((ROOT/'index.json').read_bytes())
@@ -76,6 +81,9 @@ def one(pattern, text, name):
 
 
 def parse(case, stdout, stderr):
+    for label in ('PREFILL', 'DECODE', 'TOKENS'):
+        one('^'+label+r'\b', stdout, label)
+    one(r'^\[b70_engine\] Loaded .* \(arch=', stderr, 'engine startup')
     startup = one(r'^\[b70_engine\] Loaded .* \(arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048\)'
                   r' on card\(s\) (.+?) \(TP=1\) \| ctx=8192 slots=1 kv=f16 mode=lossless mtp=(.+?) \| VRAM=([\d.]+) GiB',
                   stderr, 'Muse Lossless startup')
@@ -99,6 +107,7 @@ def parse(case, stdout, stderr):
         check(settings[3] == 'mtp=0', 'Plain decode must have speculation disabled')
     pre, dec = float(pre), float(dec)
     check(all(math.isfinite(x) and x > 0 for x in (pre, dec)), 'Invalid timing')
+    check(math.isfinite(float(startup[2])) and float(startup[2]) > 0, 'Invalid allocation')
     return dict(case=case, prefillMs=pre, decodeMs=dec, prefillTokS=4096000/pre, decodeTokS=127000/dec,
                 allocatedGiB=float(startup[2]), outputIds=tokens, acceptance=acceptance)
 
@@ -108,8 +117,37 @@ def prompt_check(ids):
           'Expected a JSON array of 4096 Muse token IDs')
 
 
-def summarize(folder):
-    meta = json.loads((folder/'run.json').read_bytes())
+def expected_output(path, prompt):
+    if path is None:
+        return None
+    ref = read(path)
+    check(ref['schema'] == 'mlbottleneck.muse-reference.v1' and ref['profileId'] == CASES[PLAIN]['profileId']
+          and ref['promptSha256'] == prompt and ref['source'].strip()
+          and re.fullmatch('[a-f0-9]{64}', ref['expectedSha256']), 'Wrong Muse reference')
+    return dict(source=ref['source'], expectedSha256=ref['expectedSha256'], evidenceSha256=sha(path))
+
+
+def fault_check(path, meta, end, logs):
+    if path is None:
+        return dict(available=False, scope=None, faults=None, result='unknown', evidenceSha256=None)
+    f = read(path)
+    check(f['schema'] == 'mlbottleneck.muse-faults.v1' and f['session'] == meta['session']
+          and f['pci'] == PCI and f['logsSha256'] == logs and f['scope'] == 'all-six-runs'
+          and type(f['available']) is bool, 'Wrong fault receipt or log set')
+    result = dict(available=f['available'], scope=f['scope'], faults=f['faults'], evidenceSha256=sha(path))
+    if not f['available']:
+        check(f['faults'] is None, 'Unavailable probe cannot establish a fault count')
+        return dict(result, result='unavailable')
+    check(type(f['faults']) is int and f['faults'] >= 0 and f['probe'].strip()
+          and type(f['fromUnixNs']) is int and type(f['toUnixNs']) is int and end is not None
+          and 0 < f['fromUnixNs'] <= meta['startUnixNs'] < end <= f['toUnixNs'],
+          'Expected a fault count and probe interval covering all runs')
+    return dict(result, result='failed' if f['faults'] else 'verified-zero', probe=f['probe'],
+                fromUnixNs=f['fromUnixNs'], toUnixNs=f['toUnixNs'])
+
+
+def summarize(folder, reference=None, faults=None):
+    meta = read(folder/'run.json')
     check(meta['kind'] == 'measured' and meta['timing'] == 'unprofiled' and meta['flags'] == FLAGS,
           'Expected unprofiled Muse runs')
     check(re.fullmatch('[a-f0-9]{64}', meta['engineSha256']) and meta['build'].strip(), 'Missing build identity')
@@ -117,27 +155,58 @@ def summarize(folder):
     check(meta['weights'] == {k: pin['sha256'] for k,pin in INDEX['gguf'].items()}, 'Weight identity mismatch')
     prompt_check(meta['tokens'])
     verify_hardware(meta['board'])
-    samples = []
+    end = None
+    if 'startUnixNs' in meta:
+        finished = read(folder/'complete.json')
+        end = finished['endUnixNs']
+        check(finished['session'] == meta['session'] and type(meta['startUnixNs']) is int
+              and type(end) is int and 0 < meta['startUnixNs'] < end, 'Wrong session bounds')
+    samples, logs = [], {}
+    prompt = digest([meta['tokens']])
+    ref = expected_output(reference, prompt)
     for i, case in enumerate(ORDER):
         stem = folder/(str(i)+'-'+case)
-        sample = parse(case, stem.with_suffix('.stdout').read_text(), stem.with_suffix('.stderr').read_text())
-        check(sample['outputIds'] == (samples or [sample])[0]['outputIds'], 'Output differs from the plain control at '+str(i))
+        stdout, stderr = stem.with_suffix('.stdout'), stem.with_suffix('.stderr')
+        for path in (stdout, stderr):
+            logs[path.name] = sha(path)
+        err = stderr.read_text()
+        sample = parse(case, stdout.read_text(), err)
+        sample.update(warmup=i < 2, outputSha256=digest([sample.pop('outputIds')]),
+                      stderrFaults=len(FAULT.findall(err)))
         samples.append(sample)
-    report = dict(session=meta['session'], timing='unprofiled', outputParity='pass', results={})
+    probe = fault_check(faults, meta, end, digest(logs))
+    repeat = {case: len({s['outputSha256'] for s in samples if s['case'] == case}) == 1 for case in CASES}
+    plain = all(s['outputSha256'] == samples[0]['outputSha256'] for s in samples)
+    parity = 'unknown' if not ref else (
+        'pass' if all(s['outputSha256'] == ref['expectedSha256'] for s in samples) else 'fail')
+    failures = []
+    if not plain or parity == 'fail':
+        failures.append('Output mismatch')
+    if probe['result'] == 'failed' or any(s['stderrFaults'] for s in samples):
+        failures.append('Fault evidence')
+    report = dict(session=meta['session'], timing='unprofiled', promptSha256=prompt, logsSha256=digest(logs),
+                  repeatable=repeat, plainParity=plain, outputParity=parity, reference=ref, faultCheck=probe,
+                  samples=samples, failures=failures, results={})
     for case, entry in CASES.items():
         rows = [s for s in samples[2:] if s['case'] == case]
         baseline = json.loads((ROOT/entry['path']/'profile.json').read_bytes())
         check(baseline['id'] == entry['profileId'], 'Wrong baseline')
         rates = {k: statistics.median(s[k] for s in rows) for k in ('prefillTokS', 'decodeTokS')}
         result = dict(profileId=entry['profileId'], board=entry['board'], build=meta['build']+'@'+meta['engineSha256'],
-                      session=meta['session'], count=len(rows), kind='measured', timing='unprofiled', outputParity='pass',
-                      status='matched', **rates)
+                      session=meta['session'], count=len(rows), kind='measured', timing='unprofiled', outputParity=parity,
+                      status='unmatched', **rates)
         if case == SPEC:
-            result.update(status='unmatched', acceptance=[s['acceptance'] for s in rows],
-                          reason='Arcane prints totals only. The modeled per-step prefix is unverified.')
+            result['acceptance'] = [s['acceptance'] for s in rows]
+        if failures:
+            result.update(status='failed', reason=', '.join(failures))
+        elif case == SPEC:
+            result['reason'] = 'Arcane prints totals only. The modeled per-step prefix is unverified.'
         elif any(row[phase+'Ms']*1000 < baseline[phase]['lowerUs'] for row in rows for phase in ('prefill', 'decode')):
             result.update(status='investigate', reason='A timed interval beats the schedule bound.')
+        elif parity != 'pass' or probe['result'] != 'verified-zero':
+            result['reason'] = 'Need independent output parity and verified zero faults across the session.'
         else:
+            result['status'] = 'matched'
             result['errorPct'] = {phase: 100*(baseline[phase]['scheduledTokS']/rates[phase+'TokS']-1)
                                   for phase in ('prefill','decode')}
         report['results'][case] = result
@@ -169,6 +238,7 @@ def run(a):
     out = a.directory.resolve()
     check(out != ROOT and ROOT not in out.parents, 'Save raw logs outside the catalog')
     out.mkdir()
+    meta['startUnixNs'] = time.time_ns()
     write(out/'run.json', meta)
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'LD_LIBRARY_PATH', 'LIBRARY_PATH', 'TMPDIR') if k in os.environ}
     env.update(FLAGS, OMP_NUM_THREADS='2', MKL_NUM_THREADS='2')
@@ -179,19 +249,26 @@ def run(a):
             subprocess.run(argv(engine, models, case, tokens), env=env, stdout=stdout, stderr=stderr,
                            stdin=subprocess.DEVNULL, timeout=900, check=True)
         sample = parse(case, stem.with_suffix('.stdout').read_text(), stem.with_suffix('.stderr').read_text())
-        if i == 0:
-            control = sample['outputIds']
-        check(sample['outputIds'] == control, 'Output mismatch. Keep the logs and investigate.')
         print(stem.name, 'warmup' if i < 2 else 'timed', round(sample['decodeTokS'], 2), 'tok/s', flush=True)
+    write(out/'complete.json', dict(session=meta['session'], endUnixNs=time.time_ns()))
     result = summarize(out)
     write(out/'comparison.json', result)
-    print(json.dumps(result, indent=2))
+    emit(result)
+
+
+def emit(report):
+    print(json.dumps(report, indent=2, allow_nan=False))
+    if report['failures']:
+        sys.exit(1)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmd = parser.add_subparsers(dest='cmd', required=True)
-    cmd.add_parser('replay').add_argument('directory', type=Path)
+    replay = cmd.add_parser('replay')
+    replay.add_argument('directory', type=Path)
+    replay.add_argument('--reference', type=Path, help='Independent Muse Lossless expected-output receipt')
+    replay.add_argument('--faults', type=Path, help='Operator fault-probe receipt for this session')
     for mode in ('check','run'):
         p = cmd.add_parser(mode)
         p.add_argument('--engine', type=Path, required=True)
@@ -203,7 +280,7 @@ def main():
             p.add_argument('directory', type=Path)
     a = parser.parse_args()
     if a.cmd == 'replay':
-        print(json.dumps(summarize(a.directory), indent=2))
+        emit(summarize(a.directory, a.reference, a.faults))
     else:
         run(a)
 

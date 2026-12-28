@@ -29,7 +29,20 @@ Each arm gets one warmup. Four timed requests follow in plain, draft, draft, pla
 
 ## Interpret the result
 
-Keep `run.json`, all six pairs of stdout and stderr files and `comparison.json` together. Replay reads the logs without using a GPU. Inspect raw logs if the engine exits early, generates fewer than 128 tokens, changes output or prints an unexpected configuration.
+Keep `run.json`, `complete.json`, all six pairs of stdout and stderr files and `comparison.json` together privately. Replay reads the logs without using a GPU. Inspect raw logs if the engine exits early, generates fewer than 128 tokens, changes output or prints an unexpected configuration.
+
+The first report is diagnostic. It records each sample, within-arm repeatability, agreement with plain and the raw timed medians. To qualify the plain result, provide two private JSON receipts on replay. Prepare the reference independently before testing. Use an authorized probe that covers the entire session. Replay takes no privileged action.
+
+* The reference has `schema` set to `mlbottleneck.muse-reference.v1`, `source` identifying the independent trusted Lossless build, `profileId` from the plain profile, `promptSha256` and `expectedSha256`. Hash the prompt and 128 expected IDs separately as compact JSON arrays of slot arrays, following [the measurement rules](MEASURE.md#measure-inference). Never derive expectations from a measured sample.
+* The probe receipt has `schema` set to `mlbottleneck.muse-faults.v1`, `session` and `logsSha256` from this comparison, `pci` from the observed board, `scope` set to `all-six-runs`, `available` set to true, the `probe` name, integer `faults` and actual probe boundaries `fromUnixNs` and `toUnixNs`. These UTC nanosecond timestamps must enclose the run's `startUnixNs` and `endUnixNs`. The log digest covers the sorted compact JSON map of all twelve filenames to their SHA-256 hashes. Retain the underlying probe evidence for review. If unavailable, use false and null for availability and count, or omit the receipt.
+
+```bash
+python3 -B measure_muse.py replay "$HOME/muse-run-01" \
+  --reference reference.json --faults probe.json > qualified.json
+python3 -B test_measure_muse.py
+```
+
+Missing evidence, an unavailable probe or old logs without session bounds cannot establish a match. Output mismatches, stderr fault markers or a positive probe count produce a failed report and a nonzero exit. Replay checks receipt identity and consistency. The operator must verify the reference and probe evidence.
 
 For a matched plain run, positive `errorPct` means the model predicted higher throughput than observed. Check driver, clock and memory conditions against the [calibration](hardware/intel-b70-230w/README.md) before recording a result. Follow the [measurement rules](README.md#record-inference-measurements) and link the receipts. The runner never modifies the catalog.
 
