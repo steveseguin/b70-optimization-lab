@@ -4,6 +4,7 @@ import argparse
 import csv
 import io
 import json
+import math
 from pathlib import Path
 import statistics
 import subprocess
@@ -82,7 +83,48 @@ def lookup(executable, reference):
                 print(n, cap, arm, *counts)
 
 
+def prefix_scores():
+    fixture = read("../xe_lpg_qwen4_sparse.json")
+    oracle = dict(fixture["checkpoints"])
+    shared = [2048, 2051, 2052, 2053, 2056, 2111, 2176, 2188]
+    positions = {
+        ("cpu", "serial"): list(oracle),
+        ("xe1", "checkpoints"): list(oracle),
+        ("xe1", "single"): [2042, *shared],
+        ("xe1", "split"): [2041, 2042, 2043, 2044, *shared],
+    }
+    scores = {key: {} for key in positions}
+    with (ROOT / "prefix_scores.csv").open(encoding="utf8", newline="") as table:
+        for row in csv.DictReader(table):
+            run = scores[row["worker"], row["feed"]]
+            n = int(row["prefix"])
+            first, second = int(row["first_id"]), int(row["second_id"])
+            top, next_score = float(row["first_score"]), float(row["second_score"])
+            assert n not in run and first != second and top > next_score
+            assert math.isclose(top - next_score, float(row["margin"]), abs_tol=2e-6)
+            for token in (18, 248044):
+                value = float(row[f"score_{token}"])
+                if token in (first, second):
+                    assert value == (top if token == first else next_score)
+                else:
+                    assert math.isfinite(value) and value <= next_score
+            run[n] = (first, second, top, next_score)
+    for key, expected in positions.items():
+        assert list(scores[key]) == expected
+    assert {n: t[0] for n, t in scores["cpu", "serial"].items()} == oracle
+    gpu = scores["xe1", "checkpoints"]
+    assert [(n, oracle[n], t[0]) for n, t in gpu.items() if oracle[n] != t[0]] == [
+        (2042, 18, 248044)
+    ]
+    for label in ("single", "split"):
+        result = scores["xe1", label]
+        assert all(result[n] == gpu[n] for n in result.keys() & gpu.keys())
+        assert result[2188][0] == fixture["output"][0]
+    print("CPU and Xe1 disagree at 2042 across all three Xe1 feed patterns")
+
+
 def schedules():
+    prefix_scores()
     ref = validate_measurements()
     test = read("schedules.json")
     assert test["schema"] == "arcane.windows.xe1.schedules.v1"

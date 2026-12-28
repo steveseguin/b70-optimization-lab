@@ -21,6 +21,31 @@ The combined path improved prefill by 11.36% and 7.40%. Both requests finished f
 - The 54 selected baseline images matched the earlier worker byte for byte. The combined study selected 59 images and compiled all of them offline for arl-s. None of these contained matrix instructions. The bundle still contains 215 inactive matrix images. Never assume the entire binary is suitable for other device paths.
 - The baseline matched 95 reference IDs and five repeated IDs with 101 tokens restored. The schedule check included the same 95 reference IDs plus 48 control IDs at lengths 7/8/9, 63/64/65, 127/128/129 and 255/256/257. Both schedules also agreed on all 29 incremental predictions through 2,176 tokens. The serial CPU agreed on 28. At prefix 2,042 both GPU paths returned 248044 and the CPU returned 18, matching the previously recorded difference before sparse attention starts. Keep the CPU fixture intact. This test did not repeat the entire 32,760-token load.
 
+### Why Qwen4 remains experimental
+
+The [next-token scores](prefix_scores.csv) use the [fixed sparse-transition prompt](../xe_lpg_qwen4_sparse.json). After the first 2,042 tokens, the prompt stops inside a locker number. Each implementation has a clear preference.
+
+| Implementation | Highest ID | Highest score | Second ID | Second score | Gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Serial CPU | 18 | 19.05071 | 16 | 10.98316 | 8.06755 |
+| Windows Xe-LPG | 248044 | 13.50144 | 16 | 9.08562 | 4.41582 |
+
+The CPU scored 248044 at 4.20180. Xe1 scored 18 at 6.62183. The same two leading Xe1 scores appeared with all three feed patterns. Each pattern used a fresh worker and zero restored tokens.
+
+- `checkpoints` feeds successive differences between all 29 prefix lengths in the fixture.
+- `single` starts with 2,042 tokens at once. `split` starts with 2,041 and then one more. Each then feeds successive differences up to the remaining positions listed in the CSV. Both returned 47 at the end of the question, with IDs 19, 22 and end-of-turn 248046.
+- The differing prediction precedes sparse attention. The measurements rule out a close tie and a dependence on those feed boundaries. They do not isolate the first differing layer.
+
+For this diagnostic, the [serial CPU oracle](../reference_xe_lpg_qwen4.py) read the two largest values from `llama_get_logits_ith(ctx,-1)` at each checkpoint. The private Windows worker copied one 248,320-element FP32 row from `rk.d_logits` after the full-vocabulary head and before the greedy reduction. Each side also recorded IDs 18 and 248044 for comparison. Neither diagnostic fed its prediction back into the fixed input. Run `python -B replay.py` to validate the records against the independent fixture and compare all overlapping checkpoints.
+
+The diagnostic used the source tree after [Wave NC4](https://github.com/steveseguin/b70-optimization-lab/commit/5a465f43cb3a153e72170d5fae44a421e6ec723d) with both prefill switches on. All 59 selected device images matched the timed worker byte for byte. The host copies exclude this run from timing comparisons. The Windows G31 and Xe-LPG engines both linked and passed startup, hard-link and UTF-8 tokenizer checks. G31 inference still requires a physical B70.
+
+| Diagnostic executable | SHA-256 |
+| --- | --- |
+| CPU | `36d145a1ba8d67412b2fde3b8dc3be84f2defe29c9e0b83e504a173f9a6afefb` |
+| Xe-LPG with score copies | `26f2382a4591123c3976ad3c2da8e9adec82123b11bc542e3c9efbbee7a306fa` |
+| Xe-LPG without score copies after NC4 | `ce41f52a8e1ccb88526c247b64b5ad386c09928d7bf7cec77df54b61b9baed7e` |
+
 ### Desktop checks
 
 The [Desktop integration tests](https://github.com/steveseguin/arcane-desktop/blob/5887d765b054e71e982631767248284f4df95dba/tests/Smoke.cs) used the private combined worker with both options on and a 32,768-token allocation. These are individual local checks. First visible text includes the host response time after submission. Each reported lookup returned the expected value.
@@ -37,7 +62,9 @@ The [Desktop integration tests](https://github.com/steveseguin/arcane-desktop/bl
 
 The focused 90-record answer cited line 85. The larger file returned locker 47 at line 1,695 and 158 at line 38. Excerpt selection changes what the model reads. Review the selected text before sending, especially for comparisons and whole-document questions.
 
-Stopping a streaming Qwen4 response released the worker. The replacement Gemma E4B worker answered correctly and unloaded. The separate Xe-LPG base worker passed Gemma E4B text, Gemma 12B red and blue image input, Muse arithmetic and per-turn measurement checks. Use `--local-document`, `--local-context-32k` and `--local-handoff` on the Desktop smoke executable to repeat the Qwen4 checks.
+Stopping a streaming Qwen4 response released the worker. The replacement Gemma E4B worker answered correctly and unloaded. The separate Xe-LPG base worker passed Gemma E4B text, Gemma 12B red and blue image input, Muse arithmetic and per-turn measurement checks. A separate test loaded the signed 0.13.0 assembly with temporary preferences. It generated Gemma E4B and Qwen4 arithmetic replies and identified both test images with Gemma 12B at 32K. The published ML Bottleneck page read both text exports after the browser went offline. The SDK excluded image inputs from fresh text prefill estimates.
+
+Use `--local-document`, `--local-context-32k` and `--local-handoff` on the Desktop smoke executable to repeat the Qwen4 checks.
 
 ### Reproduce the study
 
