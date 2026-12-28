@@ -1274,14 +1274,30 @@ class TestRouterAndSharedExpertCoupling(unittest.TestCase):
         # Real end of the if/else chain is chain_end: zero d_router_logits references between chain_end
         # and the pf_shexp_down consumer, and every intervening reference is inside the fallback chain.
         self.assertEqual(graph[chain_end:down_consume].count("d_router_logits"), 0)
-        # Any d_router_logits reference before the fallback chain belongs to the fused launch_router args.
-        rtr_arg_open = graph.index("(", router_launch)
+        # Wave 40 also uses the buffer for wide verification, but only in
+        # the else-if arm that cannot run after the fused sigmoid producer.
+        start = graph.index("if (pf_router) {")
+        routers, routers_end = extract_if_chain(graph, start)
+        self.assertEqual(len(routers), 2)
+        fused, wide = routers
+        self.assertEqual(norm_ws(fused["cond"]), "pf_router")
+        self.assertIn("wv_ffn&&qwen4_wvxmx::router_enabled()", norm_ws(wide["cond"]))
+        self.assertIn("qwen4_wvxmx::launch_router(", wide["body"])
+        self.assertIn("rk.d_router_logits", wide["body"])
+        self.assertTrue(norm_ws(wide["body"]).endswith("router_done=true;"))
+        self.assertLessEqual(routers_end, fallback_router_start)
+        self.assertNotIn("d_router_logits", graph[routers_end:fallback_router_start])
+        self.assertNotIn("router_done", graph[routers_end:fallback_router_start])
+
+        # On the fused path, permit exactly the argument that produces the
+        # sigmoid. No subsequent write or router_done reset may precede fallback.
+        rtr_arg_open = graph.index("(", router_launch + len("prof_emit("))
         rtr_arg_close = matching_delim(graph, rtr_arg_open, "(", ")")
-        self.assertLess(rtr_arg_close, fallback_router_start)
-        for m in re.finditer(r"d_router_logits", graph[router_launch:fallback_router_start]):
-            abs_pos = router_launch + m.start()
-            self.assertGreater(abs_pos, rtr_arg_open)
-            self.assertLess(abs_pos, rtr_arg_close)
+        self.assertLess(start, router_launch)
+        self.assertLess(rtr_arg_close, fused["end"])
+        self.assertEqual(fused["body"].count("d_router_logits"), 1)
+        self.assertIn("rk.d_router_logits", graph[rtr_arg_open:rtr_arg_close])
+        self.assertEqual(norm_ws(graph[rtr_arg_close + 1:fused["end"]]), ");router_done=true;}")
         # Fallback chain itself contains the fallback writes; nothing after chain_end touches the buffer.
         self.assertGreater(graph[fallback_router_start:chain_end].count("d_router_logits"), 0)
 
