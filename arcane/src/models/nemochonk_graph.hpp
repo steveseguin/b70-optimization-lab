@@ -1,5 +1,5 @@
 #pragma once
-// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1).
+// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, Wave-NC2).
 //
 // 40 blocks on three hyper-connection streams. The mixer is a GDP layer (r = 3, 24 heads of 128 x 64 recurrent state) or,
 // every 4th-5th block, NoPE multi-query attention whose keys DSA narrows to the best 2048 once the sequence is longer. The
@@ -7,8 +7,22 @@
 // BEFORE the mixer writes them.
 //
 // Memory: every F32 / Q8_0 tensor (5.07 GiB) is on the card. The MXFP4 expert banks (44.6 GiB) stay in this graph's own
-// file mapping; each MoE step copies the experts it needs through two halves of ordinary page-aligned host memory into a
-// fixed device staging buffer. No pinned or USM host memory (include/README.md).
+// file mapping. The rest of the card is an expert cache in the xetile16 layout (ExpertSlru, about half of the 14,336
+// experts); a missing expert is copied into one half of a device staging buffer and repacked into its slot. No pinned or USM
+// host memory (include/README.md).
+//
+// A MoE step routes on the shortcut, so its experts are known before the mixer has run: the host queues mixer and shared
+// expert first, reads the ids on the copy queue and copies the missing experts while the card is busy. Every expert kernel
+// gives the bits of the scalar definition, whether its weights come from the cache or from staging.
+//
+// Environment, read once by the constructor (0 is the Wave-NC1 behaviour). Any other value is an error:
+//   B70_NEMOCHONK_VRAM_EXPERTS_MIB  auto | 0 | MiB   size of the expert cache (auto leaves 2,560 MiB of the card free)
+//   B70_NEMOCHONK_XETILE16          1 | 0            cached experts in the tile layout, or in the file layout
+//   B70_NEMOCHONK_PREFETCH          1 | 0            route before the mixer, copy on a second queue
+//   B70_NEMOCHONK_DIRECT_DMA        1 | 0            copy straight from the mapping, or through host staging
+//   B70_NEMOCHONK_ADVISE            1 | 0            ask for an expert's pages the first time it is needed, or never
+//   B70_NEMOCHONK_PREWARM           0 | mmap | ram   read the banks ahead in the background, or into memory while loading
+//   B70_NEMOCHONK_STAGE_MB          192 (8..4096)    device staging, both halves
 //
 // Lossless runs every projection in VerifyScope, so a row's arithmetic does not depend on the chunk it arrives in.
 // No prefix cache yet: supports_host_prefill() stays false, so no recurrent state is ever restored half-way.
@@ -20,18 +34,28 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace b70 {
@@ -41,7 +65,7 @@ public:
     static constexpr int kMaxChunk = 64;
     static constexpr int kMaxCtx = 2097152;
 
-    NemoChonkGraph(const GGUFFile& gguf, int card, int ctx_limit) : cfg(gguf.cfg) {
+    NemoChonkGraph(const GGUFFile& gguf, int card, int ctx_limit) : cfg(gguf.cfg), opt(Options::from_env()) {
         validate_metadata(gguf);
         load(gguf, /*upload=*/false);   // names, shapes and types of every tensor, before a device is opened
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
@@ -53,22 +77,48 @@ public:
         if (card < 0 || card >= static_cast<int>(gpus.size()))
             throw std::runtime_error("Invalid NemoChonk GPU card index " + std::to_string(card));
         dev = std::make_unique<DeviceContext>(gpus[card], card);
+        apply_vram_cap_from_env(*dev, 0, 1);   // B70_VRAM_CAP_MIB. Before any sizing or allocation.
+        if (opt.prefetch) copy_q.emplace(make_bcs_copy_queue(*dev, dev->prof_enabled));
         dev->allocs.reserve(gguf.tensors.size() + 64);
         load(gguf, /*upload=*/true);
         alloc_state();
         alloc_scratch();
+        alloc_expert_cache();
+        if (!opt.direct_dma) pool.emplace(kCopyWorkers);
         reset();
+        prewarm();
+        const char* prewarm_name[] = {"0", "mmap", "ram"};
         std::fprintf(stderr,
                      "[nemochonk] card %d: %.2f GiB on the card, %.2f GiB of MXFP4 experts in host RAM, staging 2 x %d "
-                     "experts (%.0f MiB), kv=f16\n",
+                     "experts (%.0f MiB), kv=f16 xetile16=%d prefetch=%d direct_dma=%d cache_slots=%d\n",
                      card, double(dev->total_vram_bytes) / double(1u << 30), double(host_expert_bytes) / double(1u << 30),
-                     half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20));
+                     half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20), int(opt.xetile16),
+                     int(opt.prefetch), int(opt.direct_dma), cache.slots());
+        std::fprintf(stderr,
+                     "[nemochonk] expert cache: %.0f MiB, %.1f%% of the experts, advise=%d prewarm=%s\n",
+                     double(cache.slots()) * double(nemochonk::kExpertBytes) / double(1u << 20),
+                     100.0 * cache.slots() / double(nemochonk::ExpertSlru::kMaxSlots), int(opt.advise),
+                     prewarm_name[int(opt.prewarm)]);
     }
 
     ~NemoChonkGraph() override {
+        prewarm_thread = {};   // stops and joins
         if (!dev) return;
-        try { dev->q.wait(); } catch (...) {}
-        release_sampler_scratch();
+        drain_both();   // an error has nowhere to go from here
+        try {
+            release_sampler_scratch();
+            prof_pf.report(stderr);
+            prof_dec.report(stderr);
+        } catch (...) {}
+        const auto& st = cache.stats();
+        const uint64_t lookups = st.hits + st.misses;
+        if (lookups > 0 && (cache.slots() > 0 || prof_dec.on))
+            std::fprintf(stderr,
+                         "[nemochonk] expert cache: slots=%d resident=%d hits=%llu misses=%llu evictions=%llu overflow=%llu "
+                         "hit_rate=%.2f%% pcie_h2d_MiB=%.1f\n",
+                         cache.slots(), cache.resident(), (unsigned long long)st.hits, (unsigned long long)st.misses,
+                         (unsigned long long)st.evictions, (unsigned long long)st.overflow,
+                         100.0 * double(st.hits) / double(lookups), double(h2d_bytes) / double(1u << 20));
     }
 
     bool supports_sampling() const override { return true; }
@@ -84,6 +134,15 @@ public:
 
     void reset() override {
         broken = true;   // until the state is known to be zero
+        drain();         // a failed step may have left copies behind
+        half_copied = {};   // and no later copy may depend on its events
+        half_read = {};
+        ids_ready = sycl::event{};
+        next_half = 0;
+        if (cache_unsure) {   // slots assigned by a failed step were perhaps never filled. Otherwise the weights stay
+            cache.clear();
+            cache_unsure = false;
+        }
         if (state_elems > 0) dev->q.memset(d_state, 0, state_elems * sizeof(float));
         if (conv_elems > 0) dev->q.memset(d_conv_state, 0, conv_elems * sizeof(float));
         dev->q.wait_and_throw();
@@ -101,19 +160,28 @@ public:
         // The recurrent state advances block by block, so a step that failed half-way cannot be repeated.
         if (broken) throw std::runtime_error("NemoChonk: the last step failed; reset the sequence first");
         broken = true;
+        int32_t next = -1;   // outlives the guard: a copy into it may be pending when a step fails
+        DrainOnError guard(*this);
         VerifyScope scope(lossless);
         sycl::queue& q = dev->q;
+        const ProfStep step(*this, M);
 
         q.memcpy(d_tokens, tokens, sizeof(int32_t) * size_t(M)).wait_and_throw();   // the caller may reuse its buffer
-        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tokens, d_cur, M, nemochonk::kEmbd, 1.0f);
-        nemochonk::launch_hc_init(q, d_cur, d_streams, M, nemochonk::kEmbd);
+        {
+            ScopedProfSink sink(prof, "embed");
+            launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tokens, d_cur, M, nemochonk::kEmbd, 1.0f);
+        }
+        {
+            ScopedProfSink sink(prof, "hc");
+            prof_emit(nemochonk::launch_hc_init(q, d_cur, d_streams, M, nemochonk::kEmbd));
+        }
         for (const Layer& L : layers) run_block(L, M);
 
-        int32_t next = -1;
         if (compute_logits) {
             const float* last = d_streams + size_t(M - 1) * nemochonk::kStreams * nemochonk::kEmbd;
-            nemochonk::launch_hc_read_norm(q, last, hc_head_read, output_norm, d_cur, 1, nemochonk::kEmbd,
-                                           nemochonk::kRmsEps);
+            ScopedProfSink sink(prof, "head");
+            prof_emit(nemochonk::launch_hc_read_norm(q, last, hc_head_read, output_norm, d_cur, 1, nemochonk::kEmbd,
+                                                     nemochonk::kRmsEps));
             gemm(output, d_cur, d_logits, 1);
             if (logits_selection_active()) {
                 next = sample_last_row_1rank(q, d_logits, cfg.vocab_size, cur_pos + M);
@@ -122,13 +190,107 @@ public:
                 q.memcpy(&next, d_argmax, sizeof(next)).wait_and_throw();
             }
         }
-        q.wait_and_throw();
+        drain();
+        guard.armed = false;
         cur_pos += M;
+        cache_unsure = false;
         broken = false;
         return next;
     }
 
 private:
+    enum class Prewarm { Off, Mmap, Ram };
+    struct Options {
+        std::optional<size_t> vram_experts_mib;   // unset: auto
+        bool xetile16 = true, prefetch = false, direct_dma = false, advise = true;
+        Prewarm prewarm = Prewarm::Off;
+        size_t stage_mb = 192;
+
+        static Options from_env() {
+            Options o;
+            const auto text = [](const char* name) {
+                const char* v = std::getenv(name);
+                return std::string(v ? v : "");
+            };
+            const auto bad = [](const char* name, const std::string& v, const char* want) {
+                return std::invalid_argument(std::string(name) + " must be " + want + " (got '" + v + "')");
+            };
+            // The whole text as a decimal number in [lo, hi], or an error.
+            const auto number = [&](const char* name, const std::string& v, size_t lo, size_t hi, const char* want) {
+                size_t n = 0;
+                const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+                if (ec != std::errc{} || end != v.data() + v.size() || n < lo || n > hi) throw bad(name, v, want);
+                return n;
+            };
+            const auto flag = [&](const char* name, bool unset) {
+                const std::string v = text(name);
+                return v.empty() ? unset : number(name, v, 0, 1, "0 or 1") == 1;
+            };
+            if (const std::string v = text("B70_NEMOCHONK_VRAM_EXPERTS_MIB"); !v.empty() && v != "auto")
+                o.vram_experts_mib = number("B70_NEMOCHONK_VRAM_EXPERTS_MIB", v, 0, size_t(1) << 30, "auto, 0 or a number of MiB");
+            if (const std::string v = text("B70_NEMOCHONK_PREWARM"); v == "mmap") o.prewarm = Prewarm::Mmap;
+            else if (v == "ram") o.prewarm = Prewarm::Ram;
+            else if (!v.empty() && v != "0") throw bad("B70_NEMOCHONK_PREWARM", v, "0, mmap or ram");
+            o.xetile16 = flag("B70_NEMOCHONK_XETILE16", o.xetile16);
+            o.prefetch = flag("B70_NEMOCHONK_PREFETCH", o.prefetch);
+            o.direct_dma = flag("B70_NEMOCHONK_DIRECT_DMA", o.direct_dma);
+            o.advise = flag("B70_NEMOCHONK_ADVISE", o.advise);
+            if (const std::string v = text("B70_NEMOCHONK_STAGE_MB"); !v.empty())
+                o.stage_mb = number("B70_NEMOCHONK_STAGE_MB", v, 8, 4096, "8 to 4096");
+            if (o.direct_dma && o.prewarm != Prewarm::Ram)
+                throw std::invalid_argument(
+                    "B70_NEMOCHONK_DIRECT_DMA=1 requires B70_NEMOCHONK_PREWARM=ram (file-backed mmap triggers Xe BCS CAT errors)");
+            return o;
+        }
+    };
+
+    // Threads that sleep until run() hands them tasks. Joined by the jthread destructors.
+    class WorkerPool {
+    public:
+        explicit WorkerPool(int n) {
+            for (int i = 0; i < n; ++i) threads.emplace_back([this](std::stop_token stop) { work(stop); });
+        }
+        // task(0) .. task(n - 1), each once, in any order; returns when all are done. If tasks throw, the
+        // others still run and the first exception comes out here.
+        template <class F> void run(size_t n, F&& task) {
+            if (n == 0) return;
+            std::unique_lock lock(mu);
+            call = [](void* f, size_t i) { (*static_cast<std::remove_reference_t<F>*>(f))(i); };
+            arg = &task;
+            next = 0;
+            count = left = n;
+            wake.notify_all();
+            done.wait(lock, [&] { return left == 0; });
+            if (const std::exception_ptr e = std::exchange(error, nullptr)) std::rethrow_exception(e);
+        }
+
+    private:
+        void work(std::stop_token stop) {
+            std::unique_lock lock(mu);
+            while (wake.wait(lock, stop, [&] { return next < count; })) {
+                const size_t i = next++;
+                lock.unlock();
+                std::exception_ptr failed;
+                try {
+                    call(arg, i);
+                } catch (...) {
+                    failed = std::current_exception();
+                }
+                lock.lock();
+                if (failed && !error) error = std::move(failed);
+                if (--left == 0) done.notify_one();
+            }
+        }
+        std::mutex mu;
+        std::condition_variable_any wake;
+        std::condition_variable done;
+        void (*call)(void*, size_t) = nullptr;
+        void* arg = nullptr;
+        size_t next = 0, count = 0, left = 0;
+        std::exception_ptr error;   // the first one of this run()
+        std::vector<std::jthread> threads;   // last: they use everything above
+    };
+
     struct HyperConn { float *read = nullptr, *mix = nullptr, *write = nullptr; };
     struct Layer {
         bool recurrent = false, moe = false, dense = false;
@@ -149,10 +311,12 @@ private:
         float *moe_read = nullptr, *pre_exp_norm = nullptr, *routed_norm = nullptr, *exp_bias = nullptr;
         DevWeight router, latent_down, latent_up;
         const uint8_t *up_exps = nullptr, *down_exps = nullptr;   // [512] slices in the graph's own mapping
-        const MappedFile *up_file = nullptr, *down_file = nullptr;
+        const MappedFile *up_file = nullptr, *down_file = nullptr;   // null once the bank is in memory (prewarm=ram)
+        int moe_index = -1;   // 0..27
     };
 
     ModelConfig cfg;
+    Options opt;
     std::vector<std::unique_ptr<MappedFile>> expert_files;   // the caller's GGUFFile dies after load
     size_t host_expert_bytes = 0;
     std::vector<Layer> layers;
@@ -161,8 +325,9 @@ private:
     int max_ctx = 0, cur_pos = 0;
     bool lossless = true, broken = false;
 
-    // Declared before the host staging buffers: the destructor waits for the queue before either goes.
+    // Declared before the host staging buffers: the destructor waits for the queues before any of them goes.
     std::unique_ptr<DeviceContext> dev;
+    std::optional<sycl::queue> copy_q;   // B70_NEMOCHONK_PREFETCH: in order, same context as dev->q
     // Ordinary pageable host memory on page boundaries. A copy from or into it is finished only once its event is.
     static constexpr std::align_val_t kHostAlign{4096};
     struct HostFree {
@@ -183,12 +348,76 @@ private:
     float *d_inner = nullptr, *d_gate = nullptr;
     float *d_ix = nullptr, *d_ix_w = nullptr, *d_scores = nullptr;
     float *d_ff = nullptr, *d_router = nullptr, *d_wts = nullptr, *d_latent = nullptr, *d_h = nullptr, *d_y = nullptr;
-    nemochonk::ExpertJob* d_jobs = nullptr;
-    uint8_t* d_stage = nullptr;
+    uint8_t *d_stage = nullptr, *d_tables = nullptr;
     int half_slots = 0, score_rows = 1;
-    HostPages<uint8_t> h_stage;
+    HostPages<uint8_t> h_stage;    // only with DIRECT_DMA=0
+    HostPages<uint8_t> h_tables;   // jobs, groups and cache slots of one MoE step, packed for one copy
     HostPages<int32_t> h_ids;
-    HostPages<nemochonk::ExpertJob> h_jobs;
+    static constexpr size_t kMaxJobs = size_t(kMaxChunk) * nemochonk::kExpertsUsed;
+    static constexpr size_t kTableBytes = kMaxJobs * (sizeof(nemochonk::ExpertJob) + sizeof(nemochonk::ExpertGroup)) +
+                                          nemochonk::kExperts * sizeof(int32_t);
+
+    // Expert cache. d_cache: cache.slots() x kExpertBytes, [up | down] each.
+    uint32_t* d_cache = nullptr;
+    nemochonk::ExpertSlru cache;
+    bool cache_unsure = false;   // a step that assigned slots has not finished yet
+    uint64_t h2d_bytes = 0;
+    std::array<std::array<bool, nemochonk::kExperts>, nemochonk::kMoeLayers> advised{};
+    // The staging halves take turns, across layers too. A half is written again only after its reader has finished.
+    size_t next_half = 0;
+    std::array<sycl::event, 2> half_copied, half_read;
+    sycl::event ids_ready;   // the routing of the current block
+    // One MoE step: the experts in use, those in the cache first, and where each one's jobs and groups start.
+    struct Use { int expert, slot, job0, group0; };
+    std::array<Use, nemochonk::kExperts + 1> uses;
+    std::array<int, nemochonk::kExperts> first_job;
+    std::array<int, kMaxJobs> next_job;
+
+    static constexpr int kCopyWorkers = 4;
+    std::optional<WorkerPool> pool;
+
+    // B70_PROF=1. prof is the running step's accumulator, or null.
+    ProfAccum prof_pf{"nemochonk_pf"}, prof_dec{"nemochonk_dec"};
+    ProfAccum* prof = nullptr;
+    using Clock = std::chrono::steady_clock;
+    static double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+    struct ProfStep {
+        NemoChonkGraph& g;
+        int tokens;
+        Clock::time_point t0;
+        ProfStep(NemoChonkGraph& graph, int M) : g(graph), tokens(M) {
+            ProfAccum& a = M > 1 ? g.prof_pf : g.prof_dec;
+            if (!a.on) return;
+            a.pending.clear();   // of a step that failed
+            g.prof = &a;
+            t0 = Clock::now();
+        }
+        ~ProfStep() {
+            if (!g.prof) return;
+            try {   // collect() allocates; a lost sample must not end the process
+                if (!g.broken) g.prof->collect(ms_since(t0), tokens);
+            } catch (...) {}
+            g.prof = nullptr;
+        }
+        ProfStep(const ProfStep&) = delete;
+        ProfStep& operator=(const ProfStep&) = delete;
+    };
+    struct HostTimer {
+        ProfAccum* acc;
+        const char* label;
+        Clock::time_point t0;
+        HostTimer(ProfAccum* a, const char* l) : acc(a), label(l) { if (acc) t0 = Clock::now(); }
+        ~HostTimer() {
+            if (!acc) return;
+            try { acc->add_host(label, ms_since(t0)); } catch (...) {}
+        }
+        HostTimer(const HostTimer&) = delete;
+        HostTimer& operator=(const HostTimer&) = delete;
+    };
+
+    // Prewarm. The buffer replaces the mappings; the thread is last, so it ends before anything it reads.
+    PageAlignedBuffer<uint8_t> ram_experts;
+    std::jthread prewarm_thread;
 
     // ---- Load ------------------------------------------------------------------------------------------------------
 
@@ -287,6 +516,7 @@ private:
         floats(output_norm, "output_norm.weight", kEmbd);
         floats(hc_head_read, "hc_head_read.weight", kStreams);
         layers.resize(40);
+        int n_moe = 0;
         for (int il = 0; il < 40; ++il) {
             Layer& L = layers[static_cast<size_t>(il)];
             const std::string p = "blk." + std::to_string(il) + ".";
@@ -298,6 +528,7 @@ private:
             L.recurrent = kv == 0;
             L.moe = ex > 0;
             L.dense = ff > 0;
+            if (L.moe) L.moe_index = n_moe++;
             auto hyper = [&](HyperConn& h, const std::string& part) {
                 floats(h.read, p + "hc_" + part + "_read.weight", kStreams);
                 floats(h.mix, p + "hc_" + part + "_mix.weight", kStreams, kStreams);
@@ -350,6 +581,9 @@ private:
             bank(L.up_exps, L.up_file, p + "ffn_up_exps.weight", kLatent, kExpertFF);
             bank(L.down_exps, L.down_file, p + "ffn_down_exps.weight", kExpertFF, kLatent);
         }
+        if (n_moe != kMoeLayers)
+            throw std::runtime_error("NemoChonk: expected " + std::to_string(kMoeLayers) + " MoE blocks, found " +
+                                     std::to_string(n_moe));
         if (seen != g.tensors.size())
             throw std::runtime_error("NemoChonk: the GGUF has " + std::to_string(g.tensors.size() - seen) +
                                      " tensors this graph does not use");
@@ -423,164 +657,500 @@ private:
         d_ids = dev->alloc_dev<int32_t>(M * kExpertsUsed);
         d_wts = f(M * kExpertsUsed);
         d_latent = f(M * kLatent);
-        d_jobs = dev->alloc_dev<ExpertJob>(M * kExpertsUsed);
+        d_tables = dev->alloc_dev<uint8_t>(kTableBytes);
         d_h = f(M * kExpertsUsed * kExpertFF);
         d_y = f(M * kExpertsUsed * kLatent);
-        const size_t stage_mb = static_cast<size_t>(std::clamp(env_int("B70_NEMOCHONK_STAGE_MB", 192), 8, 4096));
-        half_slots = static_cast<int>(std::clamp<size_t>((stage_mb << 20) / kExpertBytes / 2, 1, kExperts));
+        half_slots = static_cast<int>(std::clamp<size_t>((opt.stage_mb << 20) / kExpertBytes / 2, 1, kExperts));
         d_stage = dev->alloc_dev<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
-        h_stage = alloc_host<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
+        if (!opt.direct_dma) h_stage = alloc_host<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
         h_ids = alloc_host<int32_t>(M * kExpertsUsed);
-        h_jobs = alloc_host<ExpertJob>(M * kExpertsUsed);
+        h_tables = alloc_host<uint8_t>(kTableBytes);
+    }
+
+    // The last allocation: what is left below the limit. kHeadroom is free memory of the (capped) card, the reserve of
+    // vram_limit() included; the sampler allocates its scratch from it later.
+    void alloc_expert_cache() {
+        using namespace nemochonk;
+        constexpr size_t kHeadroom = size_t(2560) << 20;
+        if (opt.vram_experts_mib == size_t(0)) return;
+        const size_t total = dev->total_mem(), used = dev->total_vram_bytes;
+        const size_t limit = std::min(dev->vram_limit(), total > kHeadroom ? total - kHeadroom : 0);
+        size_t room = limit > used ? limit - used : 0;
+        if (opt.vram_experts_mib) room = std::min(room, *opt.vram_experts_mib << 20);
+        for (size_t slots = std::min(room / kExpertBytes, size_t(ExpertSlru::kMaxSlots)); slots > 0; slots -= (slots + 7) / 8) {
+            if (!vram_alloc_fits(dev->vram_limit(), used, slots * kExpertBytes)) continue;
+            try {
+                d_cache = dev->alloc_dev<uint32_t>(slots * kExpertDwords);
+            } catch (const std::exception& e) {   // the driver has less than the plan: try a smaller cache
+                std::fprintf(stderr, "[nemochonk] expert cache of %zu slots: %s\n", slots, e.what());
+                continue;
+            }
+            cache = ExpertSlru(static_cast<int>(slots));
+            return;
+        }
+    }
+
+    // ---- Prewarm ---------------------------------------------------------------------------------------------------
+
+    struct Bank { const uint8_t** data; const MappedFile** file; size_t offset, bytes; };
+    std::vector<Bank> banks_in_file_order() {
+        std::vector<Bank> v;
+        for (Layer& L : layers) {
+            if (!L.moe) continue;
+            v.push_back({&L.up_exps, &L.up_file, size_t(L.up_exps - L.up_file->data), nemochonk::kUpBytes * nemochonk::kExperts});
+            v.push_back({&L.down_exps, &L.down_file, size_t(L.down_exps - L.down_file->data),
+                         nemochonk::kDownBytes * nemochonk::kExperts});
+        }
+        std::sort(v.begin(), v.end(), [](const Bank& a, const Bank& b) {
+            return (*a.file)->path != (*b.file)->path ? (*a.file)->path < (*b.file)->path : a.offset < b.offset;
+        });
+        return v;
+    }
+    static size_t mem_available_bytes() {   // 0 when the system does not say
+        std::ifstream f("/proc/meminfo");
+        std::string key, unit;
+        for (size_t kib = 0; f >> key >> kib; std::getline(f, unit))
+            if (key == "MemAvailable:") return kib << 10;
+        return 0;
+    }
+    // The graph's own mappings advise random access; this one reads ahead.
+    static std::unique_ptr<MappedFile> open_sequential(const std::string& path) {
+        auto f = std::make_unique<MappedFile>(path);
+#ifndef _WIN32
+        ::posix_fadvise(f->fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+        return f;
+    }
+
+    void prewarm() {
+        static constexpr size_t kChunk = size_t(16) << 20, kRamNeeded = size_t(60) << 30;
+        if (opt.prewarm == Prewarm::Off) return;
+        const std::vector<Bank> banks = banks_in_file_order();
+        if (opt.prewarm == Prewarm::Ram) {
+            const size_t avail = mem_available_bytes();
+            try {
+                if (avail < kRamNeeded)
+                    throw std::runtime_error(std::to_string(avail >> 30) + " GiB of memory available, 60 needed");
+                std::fprintf(stderr, "[nemochonk] reading %.1f GiB of experts into memory\n",
+                             double(host_expert_bytes) / double(1u << 30));
+                ram_experts.resize(host_expert_bytes);
+                std::unique_ptr<MappedFile> f;
+                size_t at = 0;
+                for (const Bank& b : banks) {
+                    if (!f || f->path != (*b.file)->path) f = open_sequential((*b.file)->path);
+                    for (size_t o = 0; o < b.bytes; o += kChunk)
+                        f->read_at(ram_experts.ptr + at + o, std::min(kChunk, b.bytes - o), b.offset + o);
+                    at += b.bytes;
+                }
+                at = 0;   // everything is read: switch over
+                for (const Bank& b : banks) {
+                    *b.data = ram_experts.ptr + at;
+                    *b.file = nullptr;
+                    at += b.bytes;
+                }
+                return;
+            } catch (const std::exception& e) {
+                ram_experts.reset();
+                if (opt.direct_dma)
+                    throw std::runtime_error(
+                        std::string("NemoChonk: prewarm=ram failed with direct_dma=1 (cannot fall back to mmap): ") + e.what());
+                opt.prewarm = Prewarm::Mmap;
+                std::fprintf(stderr, "[nemochonk] prewarm=ram is not possible (%s); using prewarm=mmap\n", e.what());
+            }
+        }
+        if (opt.direct_dma) throw std::logic_error("NemoChonk: direct_dma=1 cannot use mmap prewarm");
+        struct Range { std::string path; size_t offset, bytes; };
+        std::vector<Range> ranges;
+        for (const Bank& b : banks) ranges.push_back({(*b.file)->path, b.offset, b.bytes});
+        prewarm_thread = std::jthread([ranges = std::move(ranges)](std::stop_token stop) {
+            try {
+                std::vector<uint8_t> buf(kChunk);
+                std::unique_ptr<MappedFile> f;
+                for (const Range& r : ranges) {
+                    if (!f || f->path != r.path) f = open_sequential(r.path);
+                    for (size_t o = 0; o < r.bytes; o += kChunk) {
+                        if (stop.stop_requested()) return;
+                        f->read_at(buf.data(), std::min(kChunk, r.bytes - o), r.offset + o);
+                    }
+                }
+                std::fprintf(stderr, "[nemochonk] prewarm: every expert has been read once\n");
+            } catch (const std::exception& e) {   // only an optimization
+                std::fprintf(stderr, "[nemochonk] prewarm stopped: %s\n", e.what());
+            }
+        });
     }
 
     // ---- Forward ---------------------------------------------------------------------------------------------------
 
+    // Waits for both queues, whatever the first one reports, and returns the first error.
+    std::exception_ptr drain_both() noexcept {
+        std::exception_ptr first;
+        const auto wait = [&](sycl::queue& q) {
+            try {
+                q.wait_and_throw();
+            } catch (...) {
+                if (!first) first = std::current_exception();
+            }
+        };
+        if (copy_q) wait(*copy_q);
+        wait(dev->q);
+        return first;
+    }
+    void drain() {
+        if (const std::exception_ptr e = drain_both()) std::rethrow_exception(e);
+    }
+    // A step that throws leaves nothing running: the caller's error propagates once both queues are idle. broken and
+    // cache_unsure stay set until reset().
+    struct DrainOnError {
+        NemoChonkGraph& g;
+        bool armed = true;
+        explicit DrainOnError(NemoChonkGraph& graph) : g(graph) {}
+        ~DrainOnError() { if (armed) g.drain_both(); }
+        DrainOnError(const DrainOnError&) = delete;
+        DrainOnError& operator=(const DrainOnError&) = delete;
+    };
+    // Launches go to the ScopedProfSink around the call.
     void gemm(const DevWeight& w, const float* x, float* y, int M) {
         launch_gemm(dev->q, w.type, w.ptr, x, y, w.N, w.K, M);
     }
     void read(const float* w, const float* norm, float* out, int M) {
-        nemochonk::launch_hc_read_norm(dev->q, d_streams, w, norm, out, M, nemochonk::kEmbd, nemochonk::kRmsEps);
+        ScopedProfSink sink(prof, "hc");
+        prof_emit(nemochonk::launch_hc_read_norm(dev->q, d_streams, w, norm, out, M, nemochonk::kEmbd, nemochonk::kRmsEps));
     }
     void write(const HyperConn& h, const float* u, int M) {
-        nemochonk::launch_hc_write(dev->q, d_streams, h.mix, h.write, u, M, nemochonk::kEmbd);
+        ScopedProfSink sink(prof, "hc");
+        prof_emit(nemochonk::launch_hc_write(dev->q, d_streams, h.mix, h.write, u, M, nemochonk::kEmbd));
     }
 
     void run_block(const Layer& L, int M) {
         read(L.attn.read, L.attn_norm, d_cur, M);
         if (L.moe) read(L.moe_read, L.pre_exp_norm, d_shortcut, M);   // before the mixer writes the streams
+        if (L.moe && opt.prefetch) route(L, M);
         if (L.recurrent) gdp(L, M);
         else             attention(L, M);
         write(L.attn, d_out, M);
         if (!L.moe && !L.dense) return;
         read(L.ffn.read, L.ffn_norm, d_cur, M);
-        if (L.moe) latent_moe(L, M);
-        else       dense_ffn(L, d_cur, d_out, M);
+        if (L.moe) {
+            latent_moe(L, M);
+        } else {
+            ScopedProfSink sink(prof, "dense_q8_gemm");
+            dense_ffn(L, d_cur, d_out, M);
+        }
         write(L.ffn, d_out, M);
     }
 
     void dense_ffn(const Layer& L, const float* x, float* y, int M) {
         gemm(L.up, x, d_ff, M);
-        nemochonk::launch_relu2(dev->q, d_ff, size_t(M) * size_t(L.up.N));
+        prof_emit(nemochonk::launch_relu2(dev->q, d_ff, size_t(M) * size_t(L.up.N)));
         gemm(L.down, d_ff, y, M);
     }
 
     // Rows of a [M][n] projection into columns [col, col + n) of the [M][16896] conv input.
     void project_into(const DevWeight& w, int col, int M) {
         gemm(w, d_cur, d_part, M);
-        nemochonk::launch_place_columns(dev->q, d_part, d_raw + col, M, w.N, nemochonk::kGdpChannels);
+        ScopedProfSink sink(prof, "gdp_prep_rec");
+        prof_emit(nemochonk::launch_place_columns(dev->q, d_part, d_raw + col, M, w.N, nemochonk::kGdpChannels));
     }
 
     void gdp(const Layer& L, int M) {
         using namespace nemochonk;
+        sycl::queue& q = dev->q;
+        ScopedProfSink gemms(prof, "dense_q8_gemm");
         project_into(L.q, 0, M);
         project_into(L.k, kGdpQ, M);
         project_into(L.v, kGdpQ + kGdpK, M);
         gemm(L.beta, d_cur, d_beta, M);
         gemm(L.alpha, d_cur, d_alpha, M);
         gemm(L.gate, d_cur, d_gate, M);
-        launch_gdp_prepare(dev->q, d_raw, L.conv_state, L.conv, d_mixed, M);
-        launch_gdp_recurrence(dev->q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_inner, M);
-        launch_gdp_gate_norm(dev->q, d_inner, d_gate, L.ssm_norm, M);
+        {
+            ScopedProfSink sink(prof, "gdp_prep_rec");
+            prof_emit(launch_gdp_conv(q, d_raw, L.conv_state, L.conv, d_mixed, M));
+            prof_emit(launch_gdp_conv_state(q, d_raw, L.conv_state, M));
+            prof_emit(launch_gdp_l2_norm(q, d_mixed, M));
+            prof_emit(launch_gdp_recurrence(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_inner, M));
+            prof_emit(launch_gdp_gate_norm(q, d_inner, d_gate, L.ssm_norm, M));
+        }
         gemm(L.out, d_inner, d_out, M);
     }
 
     void attention(const Layer& L, int M) {
         using namespace nemochonk;
         sycl::queue& q = dev->q;
+        ScopedProfSink gemms(prof, "dense_q8_gemm");
+        auto append = [&](const float* x, uint16_t* kv, int n) {
+            ScopedProfSink sink(prof, "mqa");
+            prof_emit(launch_append_f16(q, x, kv, cur_pos, M, n));
+        };
         gemm(L.k, d_cur, d_part, M);
-        launch_append_f16(q, d_part, L.kv_k, cur_pos, M, kHeadDim);
+        append(d_part, L.kv_k, kHeadDim);
         gemm(L.v, d_cur, d_part, M);
-        launch_append_f16(q, d_part, L.kv_v, cur_pos, M, kHeadDim);
+        append(d_part, L.kv_v, kHeadDim);
         // The indexer key is cached from position 0: selection needs all of them once the sequence is long.
         gemm(L.ix_k, d_cur, d_part, M);
-        launch_layer_norm(q, d_part, L.ix_k_norm, L.ix_k_norm_b, d_ix, M, kDsaDim, kLnEps);
-        launch_append_f16(q, d_ix, L.kv_ix, cur_pos, M, kDsaDim);
+        {
+            ScopedProfSink sink(prof, "dsa_score_topk");
+            prof_emit(launch_layer_norm(q, d_part, L.ix_k_norm, L.ix_k_norm_b, d_ix, M, kDsaDim, kLnEps));
+        }
+        append(d_ix, L.kv_ix, kDsaDim);
         if (cur_pos + M > kDsaTopK) {
-            launch_layer_norm(q, d_cur, L.ix_q_norm, L.ix_q_norm_b, d_part, M, kEmbd, kLnEps);
+            ScopedProfSink sink(prof, "dsa_score_topk");
+            prof_emit(launch_layer_norm(q, d_cur, L.ix_q_norm, L.ix_q_norm_b, d_part, M, kEmbd, kLnEps));
             gemm(L.ix_q, d_part, d_ix, M);
             if (L.ix_proj.type == GGML_F32)   // the shared FP32 GEMV flushes subnormals
-                launch_indexer_proj(q, reinterpret_cast<const float*>(L.ix_proj.ptr), d_cur, d_ix_w, M);
+                prof_emit(launch_indexer_proj(q, reinterpret_cast<const float*>(L.ix_proj.ptr), d_cur, d_ix_w, M));
             else
                 gemm(L.ix_proj, d_cur, d_ix_w, M);
-            for (int r = 0; r < M; r += score_rows)
-                launch_dsa_select(q, d_ix + size_t(r) * kDsaHeads * kDsaDim, d_ix_w + size_t(r) * kDsaHeads, L.kv_ix,
-                                  d_scores, d_topk + size_t(r) * kDsaTopK, size_t(max_ctx), cur_pos + r,
-                                  std::min(score_rows, M - r));
+            for (int r = 0; r < M; r += score_rows) {
+                const int rows = std::min(score_rows, M - r);
+                prof_emit(launch_dsa_score(q, d_ix + size_t(r) * kDsaHeads * kDsaDim, d_ix_w + size_t(r) * kDsaHeads,
+                                           L.kv_ix, d_scores, size_t(max_ctx), cur_pos + r, rows));
+                prof_emit(launch_dsa_topk(q, d_scores, d_topk + size_t(r) * kDsaTopK, size_t(max_ctx), cur_pos + r, rows));
+            }
         }
         gemm(L.q, d_cur, d_raw, M);
-        launch_mqa(q, d_raw, L.kv_k, L.kv_v, d_topk, d_inner, cur_pos, M);
+        {
+            ScopedProfSink sink(prof, "mqa");
+            prof_emit(launch_mqa(q, d_raw, L.kv_k, L.kv_v, d_topk, d_inner, cur_pos, M));
+        }
         gemm(L.out, d_inner, d_out, M);
+    }
+
+    // Router and latent projection of the shortcut. Nothing up to the experts touches d_ids, d_wts or d_latent.
+    void route(const Layer& L, int M) {
+        {
+            ScopedProfSink sink(prof, "router_route");
+            gemm(L.router, d_shortcut, d_router, M);
+            ids_ready = prof_emit(nemochonk::launch_route(dev->q, d_router, L.exp_bias, d_ids, d_wts, M));
+        }
+        // A copy to pageable host memory blocks the calling thread until its queue has reached it (measured: 37.9 ms behind
+        // a 37.9 ms kernel), so with prefetch it waits until the mixer is queued and then runs on the copy queue.
+        if (!opt.prefetch) read_ids(dev->q, M);
+        ScopedProfSink sink(prof, "dense_q8_gemm");
+        gemm(L.latent_down, d_shortcut, d_latent, M);
+    }
+    void read_ids(sycl::queue& q, int M) {
+        HostTimer t(prof, "routed_wait_submit");
+        ids_ready = q.memcpy(h_ids.get(), d_ids, sizeof(int32_t) * size_t(M) * nemochonk::kExpertsUsed, ids_ready);
     }
 
     void latent_moe(const Layer& L, int M) {
         using namespace nemochonk;
         sycl::queue& q = dev->q;
-        const int n_jobs = M * kExpertsUsed;
-        gemm(L.router, d_shortcut, d_router, M);
-        launch_route(q, d_router, L.exp_bias, d_ids, d_wts, M);
-        sycl::event routed = q.memcpy(h_ids.get(), d_ids, sizeof(int32_t) * size_t(n_jobs));
-        // The card runs the shared expert while the host waits for the routing and copies weights.
-        gemm(L.latent_down, d_shortcut, d_latent, M);
-        dense_ffn(L, d_cur, d_shortcut, M);   // the shortcut has been consumed; it now holds the shared output
-        routed.wait_and_throw();              // also: every earlier copy out of h_jobs / h_stage is complete
-
-        std::array<std::vector<int>, kExperts> uses;
-        std::vector<int> active;
-        for (int j = 0; j < n_jobs; ++j) {
-            const int e = h_ids[size_t(j)];
-            // The router marks a row without a finite ranking with ids of -1; the ids index host memory.
-            if (e < 0 || e >= kExperts || (!uses[size_t(e)].empty() && uses[size_t(e)].back() / kExpertsUsed == j / kExpertsUsed))
-                throw std::runtime_error("NemoChonk: invalid routed expert " + std::to_string(e) + " (non-finite router output?)");
-            if (uses[size_t(e)].empty()) active.push_back(e);
-            uses[size_t(e)].push_back(j);
+        if (!opt.prefetch) route(L, M);
+        {
+            ScopedProfSink sink(prof, "shexp");
+            dense_ffn(L, d_cur, d_shortcut, M);   // the shortcut has been consumed; it now holds the shared output
         }
-        std::sort(active.begin(), active.end());
-        int filled = 0;
-        for (size_t i = 0; i < active.size(); ++i)
-            for (int j : uses[size_t(active[i])])
-                h_jobs[size_t(filled++)] = {j / kExpertsUsed, static_cast<int32_t>(i % size_t(half_slots)), j};
-        q.memcpy(d_jobs, h_jobs.get(), sizeof(ExpertJob) * size_t(n_jobs));
-
-        const size_t half_bytes = size_t(half_slots) * kExpertBytes;
-        std::array<sycl::event, 2> copied;
-        int job0 = 0;
-        for (size_t at = 0, batch = 0; at < active.size(); at += size_t(half_slots), ++batch) {
-            const size_t half = batch & 1, n = std::min(size_t(half_slots), active.size() - at);
-            if (batch >= 2) copied[half].wait_and_throw();
-            uint8_t* host = h_stage.get() + half * half_bytes;
-            uint8_t* card = d_stage + half * half_bytes;   // in-order queue: its previous kernels end before this copy
-            stage_experts(L, active.data() + at, n, host);
-            copied[half] = q.memcpy(card, host, n * kExpertBytes);
-            int jobs = 0;
-            for (size_t i = at; i < at + n; ++i) jobs += static_cast<int>(uses[size_t(active[i])].size());
-            launch_experts(q, card, d_jobs + job0, jobs, d_latent, d_h, d_y);
-            job0 += jobs;
+        if (opt.prefetch) read_ids(*copy_q, M);
+        {
+            HostTimer t(prof, "routed_wait");
+            ids_ready.wait_and_throw();   // also: the previous step's copies out of h_tables are complete
         }
-        launch_expert_sum(q, d_y, d_wts, d_latent, M);
-        launch_rms_norm(q, d_latent, L.routed_norm, d_latent, M, kLatent, kRmsEps);
-        gemm(L.latent_up, d_latent, d_out, M);
-        launch_add(q, d_shortcut, d_out, d_out, size_t(M) * kEmbd);
+        const Plan p = plan_experts(L, M);
+        {
+            ScopedProfSink sink(prof, "moe_tables", double(p.table_bytes));
+            prof_emit(q.memcpy(d_tables, h_tables.get(), p.table_bytes));
+        }
+        // Resident experts first: they need no copy, and submitting a copy keeps this thread busy.
+        run_cached(p, 0, p.hits, M);
+        for (int at = p.hits, end; at < p.cached; at = end) {
+            end = std::min(at + half_slots, p.cached);
+            const size_t half = upload_experts(L, at, end);
+            install(p, half, at, end);
+            run_cached(p, at, end, M);
+        }
+        for (int at = p.cached, end; at < p.experts; at = end) {   // no slot left: straight from the staging half
+            end = std::min(at + half_slots, p.experts);
+            const size_t half = upload_experts(L, at, end);
+            half_read[half] = run_raw(p, stage_half(half), at, end);
+        }
+        {
+            ScopedProfSink sink(prof, "moe_sum_norm");
+            prof_emit(launch_expert_sum(q, d_y, d_wts, d_latent, M));
+            prof_emit(launch_rms_norm(q, d_latent, L.routed_norm, d_latent, M, kLatent, kRmsEps));
+        }
+        {
+            ScopedProfSink sink(prof, "dense_q8_gemm");
+            gemm(L.latent_up, d_latent, d_out, M);
+        }
+        ScopedProfSink sink(prof, "moe_sum_norm");
+        prof_emit(launch_add(q, d_shortcut, d_out, d_out, size_t(M) * kEmbd));
     }
 
-    static void stage_experts(const Layer& L, const int* ids, size_t n, uint8_t* dst) {
+    // uses[0, hits) are resident, uses[hits, cached) get a slot now, uses[cached, experts) found every slot pinned.
+    // The device tables: jobs in that order, their groups, then the slot of every cached expert.
+    struct Plan {
+        int hits = 0, cached = 0, experts = 0;
+        size_t table_bytes = 0;
+        const nemochonk::ExpertJob* jobs = nullptr;
+        const nemochonk::ExpertGroup* groups = nullptr;
+        const int32_t* slots = nullptr;
+    };
+
+    Plan plan_experts(const Layer& L, int M) {
         using namespace nemochonk;
-        auto up = [&](size_t i) { return L.up_exps + size_t(ids[i]) * kUpBytes; };
-        auto down = [&](size_t i) { return L.down_exps + size_t(ids[i]) * kDownBytes; };
-        for (size_t i = 0; i < n; ++i) {   // start the disk reads of cold pages together
-            L.up_file->advise_willneed(up(i), kUpBytes);
-            L.down_file->advise_willneed(down(i), kDownBytes);
+        HostTimer t(prof, "cache_lookup");
+        const int n_jobs = M * kExpertsUsed;
+        first_job.fill(-1);
+        int n = 0;
+        std::array<int, kExperts> active;
+        for (int j = n_jobs - 1; j >= 0; --j) {   // backwards, so that every list ascends
+            const int e = h_ids[size_t(j)];
+            // The router marks a row without a finite ranking with ids of -1; the ids index host memory.
+            if (e < 0 || e >= kExperts || (first_job[size_t(e)] >= 0 && first_job[size_t(e)] / kExpertsUsed == j / kExpertsUsed))
+                throw std::runtime_error("NemoChonk: invalid routed expert " + std::to_string(e) + " (non-finite router output?)");
+            if (first_job[size_t(e)] < 0) active[size_t(n++)] = e;
+            next_job[size_t(j)] = first_job[size_t(e)];
+            first_job[size_t(e)] = j;
         }
-        auto copy = [&](size_t first, size_t step) {
-            for (size_t i = first; i < n; i += step) {
-                std::memcpy(dst + i * kExpertBytes, up(i), kUpBytes);
-                std::memcpy(dst + i * kExpertBytes + kUpBytes, down(i), kDownBytes);
+        std::sort(active.begin(), active.begin() + n);
+
+        Plan p;
+        p.experts = n;
+        cache.begin_chunk();
+        std::array<int, kExperts> missing;
+        int n_missing = 0;
+        for (int i = 0; i < n; ++i) {   // every hit is pinned before the first eviction
+            const int e = active[size_t(i)], slot = cache.find(L.moe_index, e);
+            if (slot >= 0) uses[size_t(p.hits++)] = {e, slot, 0, 0};
+            else           missing[size_t(n_missing++)] = e;
+        }
+        p.cached = p.hits;
+        if (n_missing > 0) cache_unsure = true;
+        int overflow = 0;
+        for (int i = 0; i < n_missing; ++i) {   // once insert() fails it fails for the rest of the step
+            const int e = missing[size_t(i)], slot = cache.insert(L.moe_index, e);
+            if (slot >= 0) uses[size_t(p.cached++)] = {e, slot, 0, 0};
+            else           uses[size_t(p.cached + overflow)] = {e, overflow % half_slots, 0, 0}, ++overflow;
+        }
+
+        static_assert(sizeof(ExpertJob) == 12 && sizeof(ExpertGroup) == 12);
+        std::array<ExpertGroup, kMaxJobs> groups;
+        uint8_t* host = h_tables.get();
+        int job = 0, group = 0;
+        for (int i = 0; i < n; ++i) {
+            Use& u = uses[size_t(i)];
+            u.job0 = job;
+            u.group0 = group;
+            for (int j = first_job[size_t(u.expert)]; j >= 0; j = next_job[size_t(j)], ++job) {
+                const ExpertJob one{j / kExpertsUsed, u.slot, j};
+                std::memcpy(host + size_t(job) * sizeof one, &one, sizeof one);
+                if ((job - u.job0) % kGroupMax == 0) groups[size_t(group++)] = {u.slot, job, 0};
+                ++groups[size_t(group - 1)].count;
             }
-        };
-        const size_t workers = std::min<size_t>(n, 4);
-        std::vector<std::jthread> pool;
-        for (size_t w = 1; w < workers; ++w) pool.emplace_back(copy, w, workers);
-        copy(0, workers);
+        }
+        uses[size_t(n)] = {-1, -1, job, group};
+        const size_t groups_at = size_t(job) * sizeof(ExpertJob), slots_at = groups_at + size_t(group) * sizeof(ExpertGroup);
+        std::memcpy(host + groups_at, groups.data(), size_t(group) * sizeof(ExpertGroup));
+        for (int i = 0; i < p.cached; ++i) {
+            const int32_t slot = uses[size_t(i)].slot;
+            std::memcpy(host + slots_at + size_t(i) * sizeof slot, &slot, sizeof slot);
+        }
+        p.table_bytes = slots_at + size_t(p.cached) * sizeof(int32_t);
+        p.jobs = reinterpret_cast<const ExpertJob*>(d_tables);
+        p.groups = reinterpret_cast<const ExpertGroup*>(d_tables + groups_at);
+        p.slots = reinterpret_cast<const int32_t*>(d_tables + slots_at);
+        return p;
+    }
+
+    uint8_t* stage_half(size_t half) const { return d_stage + half * size_t(half_slots) * nemochonk::kExpertBytes; }
+
+    // Copies uses[at, end) into the next staging half as [up | down] each and returns the half. The kernels submitted to
+    // dev->q afterwards wait for the copy; the caller sets half_read to the last one that reads it.
+    size_t upload_experts(const Layer& L, int at, int end) {
+        using namespace nemochonk;
+        const size_t half = next_half, n = size_t(end - at);
+        next_half ^= 1;
+        sycl::queue& q = opt.prefetch ? *copy_q : dev->q;
+        uint8_t* card = stage_half(half);
+        auto up = [&](size_t i) { return L.up_exps + size_t(uses[size_t(at) + i].expert) * kUpBytes; };
+        auto down = [&](size_t i) { return L.down_exps + size_t(uses[size_t(at) + i].expert) * kDownBytes; };
+        if (opt.advise && L.up_file && L.down_file) {   // start the disk reads of cold pages together
+            HostTimer t(prof, "advise_willneed");
+            for (size_t i = 0; i < n; ++i) {
+                bool& seen = advised[size_t(L.moe_index)][size_t(uses[size_t(at) + i].expert)];
+                if (std::exchange(seen, true)) continue;
+                L.up_file->advise_willneed(up(i), kUpBytes);
+                L.down_file->advise_willneed(down(i), kDownBytes);
+            }
+        }
+        uint8_t* host = nullptr;
+        if (!opt.direct_dma) {
+            HostTimer t(prof, "stage_cpu_memcpy");
+            half_copied[half].wait_and_throw();   // the last copy out of this host half
+            host = h_stage.get() + half * size_t(half_slots) * kExpertBytes;
+            pool->run(n, [&](size_t i) {
+                std::memcpy(host + i * kExpertBytes, up(i), kUpBytes);
+                std::memcpy(host + i * kExpertBytes + kUpBytes, down(i), kDownBytes);
+            });
+        }
+        {
+            HostTimer t(prof, "h2d_submit");
+            // The queue is in order: once the first copy has waited for the half's last reader, so have the others.
+            auto copy = [&](uint8_t* dst, const uint8_t* src, size_t bytes, bool first) {
+                const sycl::event e = first ? q.memcpy(dst, src, bytes, half_read[half]) : q.memcpy(dst, src, bytes);
+                half_copied[half] = e;
+                if (!prof) return;
+                if (opt.prefetch) prof->add_event_detail("h2d_copy", e, double(bytes));   // overlaps the kernels: not busy time
+                else              prof->add_event("h2d_copy", e, double(bytes), true);
+            };
+            if (host) {
+                copy(card, host, n * kExpertBytes, true);
+            } else {
+                if (L.up_file || L.down_file) throw std::logic_error("NemoChonk: direct_dma=1 requires RAM-backed experts");
+                for (size_t i = 0; i < n; ++i) {
+                    copy(card + i * kExpertBytes, up(i), kUpBytes, i == 0);
+                    copy(card + i * kExpertBytes + kUpBytes, down(i), kDownBytes, false);
+                }
+            }
+            if (opt.prefetch) dev->q.ext_oneapi_submit_barrier({half_copied[half]});
+        }
+        h2d_bytes += n * kExpertBytes;
+        return half;
+    }
+
+    // Staged experts uses[at, end) into their cache slots. In-order queue: earlier readers of an evicted slot are done.
+    void install(const Plan& p, size_t half, int at, int end) {
+        using namespace nemochonk;
+        const uint8_t* card = stage_half(half);
+        ScopedProfSink sink(prof, opt.xetile16 ? "moe_pack_xetile16" : "moe_copy_raw", double(end - at) * double(kExpertBytes));
+        if (opt.xetile16) {
+            half_read[half] = prof_emit(launch_pack_experts_xetile16(dev->q, card, d_cache, p.slots + at, end - at));
+            return;
+        }
+        for (int i = at; i < end; ++i)
+            half_read[half] = prof_emit(dev->q.memcpy(d_cache + size_t(uses[size_t(i)].slot) * kExpertDwords,
+                                                      card + size_t(i - at) * kExpertBytes, kExpertBytes));
+    }
+
+    void run_cached(const Plan& p, int at, int end, int M) {
+        using namespace nemochonk;
+        if (at == end) return;
+        if (!opt.xetile16) {
+            run_raw(p, reinterpret_cast<const uint8_t*>(d_cache), at, end);
+            return;
+        }
+        const ExpertGroup* groups = p.groups + uses[size_t(at)].group0;
+        const int n = uses[size_t(end)].group0 - uses[size_t(at)].group0;
+        {
+            ScopedProfSink sink(prof, "moe_up", double(n) * double(kUpBytes));
+            prof_emit(launch_expert_up_xetile16(dev->q, d_cache, p.jobs, groups, n, d_latent, d_h, kLatent, kExpertFF, M));
+        }
+        ScopedProfSink sink(prof, "moe_down", double(n) * double(kDownBytes));
+        prof_emit(launch_expert_down_xetile16(dev->q, d_cache, p.jobs, groups, n, d_h, d_y, kExpertFF, kLatent, M));
+    }
+
+    // Experts in the file layout; base is what their slots count from.
+    sycl::event run_raw(const Plan& p, const uint8_t* base, int at, int end) {
+        using namespace nemochonk;
+        const int job0 = uses[size_t(at)].job0, n = uses[size_t(end)].job0 - job0;
+        {
+            ScopedProfSink sink(prof, "moe_up", double(end - at) * double(kUpBytes));
+            prof_emit(launch_expert_up(dev->q, base, p.jobs + job0, n, d_latent, d_h));
+        }
+        ScopedProfSink sink(prof, "moe_down", double(end - at) * double(kDownBytes));
+        return prof_emit(launch_expert_down(dev->q, base, p.jobs + job0, n, d_h, d_y));
     }
 };
 

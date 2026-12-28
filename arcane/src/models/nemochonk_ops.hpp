@@ -3,7 +3,8 @@
 // reference (namespace ref) and the SYCL kernels that reproduce it bit for bit.
 //
 // Pure on purpose: no xe2_gemv.hpp, no gguf.hpp and no environment reads, so tests/test_nemochonk_ops_gpu.cpp builds
-// only these kernels. -DB70_SHARED_HOST_ONLY drops every SYCL dependency.
+// only these kernels (include path: arcane/include, for the xetile16 layout). -DB70_SHARED_HOST_ONLY drops every SYCL
+// dependency.
 //
 // How CPU == GPU stays exact:
 //   - exp / tanh / log1p are the polynomials below on both sides, never libm or the device library (each within a few
@@ -11,8 +12,11 @@
 //   - every reduction has a written order. "Laned" sums split n elements over 64 lanes (i % 64), add ascending inside
 //     a lane and then add the lanes in ascending order: one work-item is one lane, the lanes meet in SLM;
 //   - build with -ffp-contract=off (scripts/build.sh does).
-// Kernels: SIMD16, GRF 128, group barriers, SLM and one subgroup sum (IndexerProjKernel). No subgroup shuffle or broadcast, which suppresses IGC's spill
-// retry for every other kernel of the device image (playbook/hardware/intel-bmg-g31.md).
+// Kernels: SIMD16, GRF 128, group barriers, SLM and striped sub-group block reads. No sub-group shuffle, broadcast or
+// reduction: a shuffle or broadcast suppresses IGC's spill retry for every other kernel of the device image
+// (playbook/hardware/intel-bmg-g31.md), and SYCL leaves the order of a reduction open.
+
+#include "kernels/registry/xetile16_v0.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -21,11 +25,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 #endif
 
 namespace b70::nemochonk {
@@ -68,6 +77,20 @@ inline constexpr size_t kDownRowBytes = size_t(kExpertFF / 32) * kMxfp4Block;
 inline constexpr size_t kUpBytes = size_t(kExpertFF) * kUpRowBytes;      // one expert's ffn_up_exps slice
 inline constexpr size_t kDownBytes = size_t(kLatent) * kDownRowBytes;    // one expert's ffn_down_exps slice
 inline constexpr size_t kExpertBytes = kUpBytes + kDownBytes;
+inline constexpr size_t kUpDwords = kUpBytes / 4;
+inline constexpr size_t kDownDwords = kDownBytes / 4;
+inline constexpr size_t kExpertDwords = kExpertBytes / 4;
+inline constexpr int kMoeLayers = 28;
+
+// xetile16 layout of the expert matrices: 16-row x 256-column tiles, dword d of row r at tile[d * 16 + r].
+namespace xt = kernels::registry::xetile16_v0;
+inline constexpr size_t kTileDwords = xt::tile_dw(xt::kGgmlMxfp4);
+inline constexpr size_t kTileRowBytes = xt::block_bytes_per_256(xt::kGgmlMxfp4);
+static_assert(xt::kGgmlMxfp4 == 39 && xt::tile_dw(39) == 544 && kTileRowBytes == 8 * kMxfp4Block);
+static_assert(xt::valid_shape(39, kExpertFF, kLatent) && xt::valid_shape(39, kLatent, kExpertFF));
+static_assert(xt::valid_shape(39, 4096, 768) && xt::valid_shape(39, 768, 4096));
+static_assert(kUpDwords == 417792 && kDownDwords == 417792 && kExpertDwords == 835584);
+static_assert(kUpBytes % 4096 == 0 && kDownBytes % 4096 == 0);
 
 // ---- Scalar definitions shared by the reference and the kernels ----------------------------------------------------
 
@@ -152,6 +175,12 @@ inline float clamped_relu2(float x) {
 inline float mxfp4_code(uint32_t code) {
     const int mag = static_cast<int>((0xC8643210u >> (4u * (code & 7u))) & 15u);
     return static_cast<float>((code & 8u) ? -mag : mag);
+}
+// The same value from a nibble in bits 28..31 with one multiplication: the three magnitude bits are the top of a float's
+// significand and the bottom of its exponent, so {0,1,2,3,4,6,8,12} * 2^-127 is a bit field. Code 8 gives -0, which a sum
+// that starts at +0 cannot tell from +0. Needs FP32 subnormals.
+inline float mxfp4_code_top(uint32_t top) {
+    return std::bit_cast<float>((top & 0x80000000u) | ((top >> 6) & 0x01C00000u)) * 0x1p127f;
 }
 inline float e8m0_half(uint8_t e) {
     return std::bit_cast<float>(e < 2 ? (0x00200000u << e) : ((uint32_t(e) - 1u) << 23));
@@ -462,6 +491,134 @@ struct ExpertJob {
     int32_t row = 0, slot = 0, out = 0;
 };
 
+// Up to 8 contiguous ExpertJobs that share `slot`.
+struct ExpertGroup {
+    int slot;
+    int job_start;
+    int count;
+};
+inline constexpr int kGroupMax = 8;
+
+// Runs a group of any size in steps of MT rows or fewer: run(constant step, first job, jobs in the step).
+template <int MT, class Run> __attribute__((always_inline)) inline void for_group(const ExpertGroup& g, Run run) {
+    for (int done = 0; done < g.count;) {
+        const int left = g.count - done;
+        auto step = [&](auto n) __attribute__((always_inline)) {
+            run(n, g.job_start + done, left < int(n) ? left : int(n));
+            done += n;
+        };
+        if constexpr (MT >= 8) if (left > 4) { step(std::integral_constant<int, 8>{}); continue; }
+        if constexpr (MT >= 4) if (left > 2) { step(std::integral_constant<int, 4>{}); continue; }
+        if constexpr (MT >= 2) if (left > 1) { step(std::integral_constant<int, 2>{}); continue; }
+        step(std::integral_constant<int, 1>{});
+    }
+}
+
+// Which expert lives in which slot of the card cache: a segmented LRU (at most 3/4 of the slots protected, the rest on
+// probation) in fixed arrays. A new expert starts on probation; its first hit protects it, so one long prompt cannot wash
+// out the experts that keep coming back. Slots touched since begin_chunk() are pinned and never evicted.
+class ExpertSlru {
+public:
+    static constexpr uint16_t kNone = 0xFFFF;
+    static constexpr int kMaxSlots = kMoeLayers * kExperts;
+    static_assert(kMaxSlots < kNone);
+    struct Stats { uint64_t hits = 0, misses = 0, evictions = 0, overflow = 0; };
+
+    explicit ExpertSlru(int slots = 0)
+        : n_(std::clamp(slots, 0, kMaxSlots)), protected_max_(n_ - (n_ + 3) / 4), slot_of_(kMaxSlots, kNone),
+          node_(static_cast<size_t>(n_)) {}
+
+    int slots() const { return n_; }
+    int resident() const { return used_; }
+    int protected_count() const { return list_[1].size; }
+    const Stats& stats() const { return stats_; }
+
+    // One layer of one chunk. Everything it finds or inserts stays until the next call.
+    void begin_chunk() {
+        if (++epoch_ != 0) return;
+        for (Node& x : node_) x.pin = 0;
+        epoch_ = 1;
+    }
+    // The slot of a resident expert, or -1.
+    int find(int layer, int expert) {
+        const uint16_t s = slot_of_[key(layer, expert)];
+        if (s == kNone) {
+            ++stats_.misses;
+            return -1;
+        }
+        ++stats_.hits;
+        node_[s].pin = epoch_;
+        unlink(s);
+        push_front(s, 1);
+        while (list_[1].size > protected_max_) {   // the coldest protected slot gets a second chance on probation
+            const uint16_t cold = list_[1].tail;
+            unlink(cold);
+            push_front(cold, 0);
+        }
+        return s;
+    }
+    // A slot for an expert find() did not have, or -1 when every slot is pinned. The caller fills it.
+    int insert(int layer, int expert) {
+        uint16_t s = kNone;
+        if (used_ < n_) {
+            s = static_cast<uint16_t>(used_++);
+        } else {
+            for (int l = 0; l < 2 && s == kNone; ++l)
+                for (s = list_[l].tail; s != kNone && node_[s].pin == epoch_;) s = node_[s].prev;
+            if (s == kNone) {
+                ++stats_.overflow;
+                return -1;
+            }
+            unlink(s);
+            slot_of_[node_[s].key] = kNone;
+            ++stats_.evictions;
+        }
+        node_[s].key = static_cast<uint16_t>(key(layer, expert));
+        node_[s].pin = epoch_;
+        slot_of_[node_[s].key] = s;
+        push_front(s, 0);
+        return s;
+    }
+    void clear() {
+        std::fill(slot_of_.begin(), slot_of_.end(), kNone);
+        std::fill(node_.begin(), node_.end(), Node{});
+        list_[0] = list_[1] = List{};
+        used_ = 0;
+        epoch_ = 1;
+    }
+
+private:
+    friend struct ExpertSlruProbe;   // tests/test_nemochonk_ops_cpu.cpp checks the lists
+    struct Node { uint32_t pin = 0; uint16_t prev = kNone, next = kNone, key = 0, seg = 0; };
+    struct List { uint16_t head = kNone, tail = kNone; int size = 0; };
+
+    static size_t key(int layer, int expert) { return size_t(layer) * kExperts + size_t(expert); }
+    void unlink(uint16_t s) {
+        const Node& x = node_[s];
+        List& l = list_[x.seg];
+        (x.prev == kNone ? l.head : node_[x.prev].next) = x.next;
+        (x.next == kNone ? l.tail : node_[x.next].prev) = x.prev;
+        --l.size;
+    }
+    void push_front(uint16_t s, uint16_t seg) {
+        List& l = list_[seg];
+        Node& x = node_[s];
+        x.seg = seg;
+        x.prev = kNone;
+        x.next = l.head;
+        (l.head == kNone ? l.tail : node_[l.head].prev) = s;
+        l.head = s;
+        ++l.size;
+    }
+
+    int n_ = 0, protected_max_ = 0, used_ = 0;
+    uint32_t epoch_ = 1;   // 0 marks a slot that was never pinned
+    std::vector<uint16_t> slot_of_;   // [28][512]
+    std::vector<Node> node_;
+    List list_[2];   // probation, protected
+    Stats stats_;
+};
+
 #ifndef B70_SHARED_HOST_ONLY
 // ---- Kernels -------------------------------------------------------------------------------------------------------
 
@@ -725,19 +882,24 @@ inline sycl::float4 load_float4(const float* p) { return load_vec<sycl::float4>(
 inline sycl::float4 load_half4(const uint16_t* p) { return load_vec<sycl::vec<sycl::half, 4>>(p).convert<float>(); }
 inline float sum4(const sycl::float4& a) { return (a.x() + a.y()) + (a.z() + a.w()); }
 
-// One sub-group per output. The sub-group sum halves the lanes as ref::indexer_proj does; tests/test_nemochonk_ops_gpu.cpp
-// holds the compiler to that order. FP32 with subnormals kept.
+// One sub-group per output. The lanes meet in SLM and lane 0 adds them in the halving order of ref::indexer_proj, so the
+// order does not depend on the compiler. FP32 with subnormals kept.
 struct IndexerProjKernel : KernelBase {
-    const float *w, *x; float* y;
-    IndexerProjKernel(const float* w_, const float* x_, float* y_) : w(w_), x(x_), y(y_) {}
+    const float *w, *x; float* y; LocalF slm;   // slm: kSimd floats
+    IndexerProjKernel(const float* w_, const float* x_, float* y_, LocalF l) : w(w_), x(x_), y(y_), slm(l) {}
     void operator()(sycl::nd_item<2> it) const {
         const size_t g = it.get_global_id(0), lane = it.get_local_id(1);
         const float* wr = w + (g % kDsaHeads) * kEmbd;
         const float* xr = x + (g / kDsaHeads) * kEmbd;
         float acc = 0.0f;
         for (size_t k = lane; k < size_t(kEmbd); k += kSimd) acc += wr[k] * xr[k];
-        const float sum = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<>());
-        if (lane == 0) y[g] = sum;
+        slm[lane] = acc;
+        sycl::group_barrier(it.get_group());
+        if (lane != 0) return;
+        auto by8 = [&](int l) { return slm[l] + slm[l + 8]; };
+        auto by4 = [&](int l) { return by8(l) + by8(l + 4); };
+        auto by2 = [&](int l) { return by4(l) + by4(l + 2); };
+        y[g] = by2(0) + by2(1);
     }
 };
 
@@ -930,6 +1092,153 @@ struct ExpertDownKernel : KernelBase {
     }
 };
 
+// ---- xetile16 experts ----------------------------------------------------------------------------------------------
+
+template <int N, class F> [[clang::always_inline]] inline void unroll(F&& f) {
+    [&]<int... I>(std::integer_sequence<int, I...>) __attribute__((always_inline)) {
+        (f(std::integral_constant<int, I>{}), ...);
+    }(std::make_integer_sequence<int, N>{});
+}
+
+// One lane (row `lane` of the band) of one tile, as xetile16_v0::pack_cpu(39, ...) orders it.
+[[clang::always_inline]] inline void pack_tile_row(const uint8_t* raw, uint32_t* dst, size_t tiles_per_band, size_t tile,
+                                                   size_t lane) {
+    const size_t row = tile / tiles_per_band * kSimd + lane, col = tile % tiles_per_band;
+    const uint8_t* src = raw + (row * tiles_per_band + col) * kTileRowBytes;
+    uint32_t* out = dst + tile * kTileDwords + lane;
+    for (size_t d = 0; d < kTileRowBytes / 4; ++d) {
+        uint32_t v;
+        std::memcpy(&v, __builtin_assume_aligned(src + d * 4, 4), sizeof v);
+        out[d * kSimd] = v;
+    }
+}
+
+// Raw rows [N][K / 32 * 17 bytes] into tiles: one sub-group per tile.
+struct PackXeTile16Mxfp4Kernel : KernelBase {
+    const uint8_t* raw; uint32_t* dst; size_t tiles_per_band;
+    PackXeTile16Mxfp4Kernel(const uint8_t* r, uint32_t* d, size_t t) : raw(r), dst(d), tiles_per_band(t) {}
+    void operator()(sycl::nd_item<1> it) const {
+        pack_tile_row(raw, dst, tiles_per_band, it.get_global_id(0) / kSimd, it.get_global_id(0) % kSimd);
+    }
+};
+
+// Expert i of the staging buffer ([up | down] in file layout) into cache slot slots[i], for a whole batch.
+inline constexpr size_t kMatrixTiles = kUpDwords / kTileDwords;
+static_assert(kMatrixTiles == 768 && kDownDwords / kTileDwords == kMatrixTiles);
+struct PackExpertsXeTile16Kernel : KernelBase {
+    const uint8_t* stage; uint32_t* packed; const int32_t* slots;
+    PackExpertsXeTile16Kernel(const uint8_t* s, uint32_t* p, const int32_t* sl) : stage(s), packed(p), slots(sl) {}
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t i = it.get_global_id(0), tile = it.get_global_id(1) / kSimd, lane = it.get_global_id(1) % kSimd;
+        const bool up = tile < kMatrixTiles;
+        pack_tile_row(stage + i * kExpertBytes + (up ? 0 : kUpBytes),
+                      packed + size_t(slots[i]) * kExpertDwords + (up ? 0 : kUpDwords),
+                      size_t(up ? kLatent : kExpertFF) / xt::kTileCols, up ? tile : tile - kMatrixTiles, lane);
+    }
+};
+
+// 17 consecutive tile dwords of this lane's row, i.e. four 17-byte blocks (half a tile): block reads, 64 bytes per dword.
+struct TileWords { uint32_t w[17]; };
+[[clang::always_inline]] inline TileWords load_tile_words(const sycl::sub_group& sg, const uint32_t* p) {
+    namespace sx = sycl::ext::oneapi::experimental;
+    constexpr sx::properties striped{sx::data_placement_striped, sx::contiguous_memory, sx::full_group};
+    auto at = [&](const uint32_t* q) {
+        return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(q);
+    };
+    sycl::vec<uint32_t, 8> a, b;
+    uint32_t c = 0;
+    sx::group_load(sg, at(p), a, striped);
+    sx::group_load(sg, at(p + 8 * kSimd), b, striped);
+    sx::group_load(sg, at(p + 16 * kSimd), c, striped);
+    TileWords t;
+    unroll<8>([&](auto i) { t.w[i] = a[i]; t.w[i + 8] = b[i]; });
+    t.w[16] = c;
+    return t;
+}
+// 16 activations at an address every lane shares.
+[[clang::always_inline]] inline sycl::vec<float, 16> load_x16(const float* p) {
+    sycl::vec<float, 16> v;
+    std::memcpy(&v, __builtin_assume_aligned(p, alignof(float)), sizeof v);
+    return v;
+}
+
+// total[t] = mxfp4_row_dot(row, x[t]): each lane owns one row of a 16-row band, for MT activation rows at once. Every index
+// is a compile-time constant but the tile, and each (row, t) sum runs in the order of the scalar definition.
+template <int MT>
+[[clang::always_inline]] inline void xetile16_row_dots(const sycl::sub_group& sg, const uint32_t* band, int n_tiles,
+                                                       const float* const (&x)[MT], float (&total)[MT]) {
+    unroll<MT>([&](auto t) { total[t] = 0.0f; });
+    for (int half = 0; half < 2 * n_tiles; ++half) {
+        const TileWords tw = load_tile_words(sg, band + size_t(half) * (kTileDwords / 2));
+        unroll<4>([&](auto b) {
+            constexpr int first = int(b) * int(kMxfp4Block);   // the block's scale byte, then its 16 code bytes
+            const size_t col = (size_t(half) * 4 + size_t(b)) * 32;
+            sycl::vec<float, 16> xl[MT], xh[MT];
+            float lo[MT], hi[MT];
+            unroll<MT>([&](auto t) {
+                xl[t] = load_x16(x[t] + col);
+                xh[t] = load_x16(x[t] + col + 16);
+                lo[t] = hi[t] = 0.0f;
+            });
+            unroll<16>([&](auto j) {
+                constexpr int at = first + 1 + int(j), bit = 8 * (at & 3);
+                const uint32_t word = tw.w[at >> 2];
+                const float cl = mxfp4_code_top(word << (28 - bit)), ch = mxfp4_code_top(word << (24 - bit));
+                unroll<MT>([&](auto t) {
+                    lo[t] += cl * xl[t][j];
+                    hi[t] += ch * xh[t][j];
+                });
+            });
+            const float scale = e8m0_half(static_cast<uint8_t>(tw.w[first >> 2] >> (8 * (first & 3))));
+            unroll<MT>([&](auto t) { total[t] += (lo[t] + hi[t]) * scale; });
+        });
+    }
+}
+
+// h [jobs][4096] = clamped_relu2(up[slot] @ x[row]). One group per row of the range, one sub-group per 16 output rows.
+template <int MT> struct ExpertUpXeTile16Kernel : KernelBase {
+    static_assert(MT == 1 || MT == 2 || MT == 4 || MT == 8);
+    const uint32_t* packed; const ExpertJob* jobs; const ExpertGroup* groups; const float* x; float* h;
+    ExpertUpXeTile16Kernel(const uint32_t* p, const ExpertJob* j, const ExpertGroup* g, const float* x_, float* h_)
+        : packed(p), jobs(j), groups(g), x(x_), h(h_) {}
+    void operator()(sycl::nd_item<2> it) const {
+        constexpr int tiles = kLatent / xt::kTileCols;
+        const auto sg = it.get_sub_group();
+        const ExpertGroup g = groups[it.get_group(0)];
+        const size_t band = it.get_group(1) * (kLanes / kSimd) + sg.get_group_linear_id(), row = band * kSimd + sg.get_local_linear_id();
+        const uint32_t* w = packed + size_t(g.slot) * kExpertDwords + band * (tiles * kTileDwords);
+        for_group<MT>(g, [&](auto n, int j0, int used) __attribute__((always_inline)) {
+            const float* xr[n];
+            float total[n];
+            unroll<n>([&](auto t) { xr[t] = x + size_t(jobs[j0 + (int(t) < used ? int(t) : used - 1)].row) * kLatent; });
+            xetile16_row_dots<n>(sg, w, tiles, xr, total);
+            unroll<n>([&](auto t) { if (int(t) < used) h[size_t(j0 + int(t)) * kExpertFF + row] = clamped_relu2(total[t]); });
+        });
+    }
+};
+
+// y [out][768] = down[slot] @ h
+template <int MT> struct ExpertDownXeTile16Kernel : KernelBase {
+    static_assert(MT == 1 || MT == 2 || MT == 4 || MT == 8);
+    const uint32_t* packed; const ExpertJob* jobs; const ExpertGroup* groups; const float* h; float* y;
+    ExpertDownXeTile16Kernel(const uint32_t* p, const ExpertJob* j, const ExpertGroup* g, const float* h_, float* y_)
+        : packed(p), jobs(j), groups(g), h(h_), y(y_) {}
+    void operator()(sycl::nd_item<2> it) const {
+        constexpr int tiles = kExpertFF / xt::kTileCols;
+        const auto sg = it.get_sub_group();
+        const ExpertGroup g = groups[it.get_group(0)];
+        const size_t band = it.get_group(1) * (kLanes / kSimd) + sg.get_group_linear_id(), row = band * kSimd + sg.get_local_linear_id();
+        const uint32_t* w = packed + size_t(g.slot) * kExpertDwords + kUpDwords + band * (tiles * kTileDwords);
+        for_group<MT>(g, [&](auto n, int j0, int used) __attribute__((always_inline)) {
+            const float* xr[n];
+            float total[n];
+            unroll<n>([&](auto t) { xr[t] = h + size_t(j0 + (int(t) < used ? int(t) : used - 1)) * kExpertFF; });
+            xetile16_row_dots<n>(sg, w, tiles, xr, total);
+            unroll<n>([&](auto t) { if (int(t) < used) y[size_t(jobs[j0 + int(t)].out) * kLatent + row] = total[t]; });
+        });
+    }
+};
+
 // Rank order, whatever batches the experts were staged in.
 struct ExpertSumKernel : KernelBase {
     const float *y, *wts; float* out;
@@ -946,89 +1255,163 @@ struct ExpertSumKernel : KernelBase {
 };
 
 // ---- Launchers (in-order queue) ------------------------------------------------------------------------------------
+// One launch each, returning its event, except the three marked "all launches of".
 
-template <class Make> inline void submit_slm(sycl::queue& q, sycl::nd_range<2> range, size_t floats, Make make) {
-    q.submit([&](sycl::handler& h) { h.parallel_for(range, make(LocalF(floats, h))); });
+template <class Make> inline sycl::event submit_slm(sycl::queue& q, sycl::nd_range<2> range, size_t floats, Make make) {
+    return q.submit([&](sycl::handler& h) { h.parallel_for(range, make(LocalF(floats, h))); });
 }
 inline sycl::nd_range<1> flat_range(size_t n) {
     return {(n + kLanes - 1) / kLanes * kLanes, size_t(kLanes)};
 }
 
-inline void launch_hc_init(sycl::queue& q, const float* embd, float* streams, int M, int D) {
-    q.parallel_for(lanes_range(M, D), HcInitKernel(embd, streams, D));
+inline sycl::event launch_hc_init(sycl::queue& q, const float* embd, float* streams, int M, int D) {
+    return q.parallel_for(lanes_range(M, D), HcInitKernel(embd, streams, D));
 }
-inline void launch_hc_read_norm(sycl::queue& q, const float* streams, const float* w, const float* rms_w, float* out,
-                                int M, int D, float eps) {
-    submit_slm(q, lanes_range(M), kLanes, [&](LocalF l) { return HcReadNormKernel(streams, w, rms_w, out, D, eps, l); });
+inline sycl::event launch_hc_read_norm(sycl::queue& q, const float* streams, const float* w, const float* rms_w, float* out,
+                                       int M, int D, float eps) {
+    return submit_slm(q, lanes_range(M), kLanes, [&](LocalF l) { return HcReadNormKernel(streams, w, rms_w, out, D, eps, l); });
 }
-inline void launch_hc_write(sycl::queue& q, float* streams, const float* mix, const float* write_w, const float* u, int M,
-                            int D) {
-    q.parallel_for(lanes_range(M, D), HcWriteKernel(streams, mix, write_w, u, D));
+inline sycl::event launch_hc_write(sycl::queue& q, float* streams, const float* mix, const float* write_w, const float* u,
+                                   int M, int D) {
+    return q.parallel_for(lanes_range(M, D), HcWriteKernel(streams, mix, write_w, u, D));
 }
-inline void launch_rms_norm(sycl::queue& q, const float* x, const float* w, float* out, int M, int n, float eps) {
-    submit_slm(q, lanes_range(M), kLanes, [&](LocalF l) { return RmsNormKernel(x, w, out, n, eps, l); });
+inline sycl::event launch_rms_norm(sycl::queue& q, const float* x, const float* w, float* out, int M, int n, float eps) {
+    return submit_slm(q, lanes_range(M), kLanes, [&](LocalF l) { return RmsNormKernel(x, w, out, n, eps, l); });
 }
-inline void launch_layer_norm(sycl::queue& q, const float* x, const float* w, const float* b, float* out, int M, int n,
-                              float eps) {
-    submit_slm(q, lanes_range(M), 2 * kLanes, [&](LocalF l) { return LayerNormKernel(x, w, b, out, n, eps, l); });
+inline sycl::event launch_layer_norm(sycl::queue& q, const float* x, const float* w, const float* b, float* out, int M,
+                                     int n, float eps) {
+    return submit_slm(q, lanes_range(M), 2 * kLanes, [&](LocalF l) { return LayerNormKernel(x, w, b, out, n, eps, l); });
 }
-inline void launch_relu2(sycl::queue& q, float* x, size_t n) { q.parallel_for(flat_range(n), Relu2Kernel(x, n)); }
-inline void launch_add(sycl::queue& q, const float* a, const float* b, float* out, size_t n) {
-    q.parallel_for(flat_range(n), AddKernel(a, b, out, n));
+inline sycl::event launch_relu2(sycl::queue& q, float* x, size_t n) { return q.parallel_for(flat_range(n), Relu2Kernel(x, n)); }
+inline sycl::event launch_add(sycl::queue& q, const float* a, const float* b, float* out, size_t n) {
+    return q.parallel_for(flat_range(n), AddKernel(a, b, out, n));
 }
-inline void launch_place_columns(sycl::queue& q, const float* x, float* out, int M, int n, int pitch) {
-    q.parallel_for(lanes_range(M, n), PlaceColumnsKernel(x, out, n, pitch));
+inline sycl::event launch_place_columns(sycl::queue& q, const float* x, float* out, int M, int n, int pitch) {
+    return q.parallel_for(lanes_range(M, n), PlaceColumnsKernel(x, out, n, pitch));
 }
-// Conv + silu into mixed, state rollover, then L2 norm of the query and key vectors.
+inline sycl::event launch_gdp_conv(sycl::queue& q, const float* raw, const float* state, const float* conv_w, float* mixed,
+                                   int M) {
+    return q.parallel_for(lanes_range(M, kGdpChannels), GdpConvKernel(raw, state, conv_w, mixed, kGdpChannels));
+}
+inline sycl::event launch_gdp_conv_state(sycl::queue& q, const float* raw, float* state, int M) {
+    return q.parallel_for(flat_range(kGdpChannels), GdpConvStateKernel(raw, state, kGdpChannels, M));
+}
+inline sycl::event launch_gdp_l2_norm(sycl::queue& q, float* mixed, int M) {
+    return submit_slm(q, lanes_range(size_t(M) * kGdpHeads * (1 + kGdpSteps)), kLanes,
+                      [&](LocalF l) { return GdpL2NormKernel(mixed, l); });
+}
+// All launches of: conv + silu into mixed, state rollover, then the L2 norm of the query and key vectors.
 inline void launch_gdp_prepare(sycl::queue& q, const float* raw, float* state, const float* conv_w, float* mixed, int M) {
-    q.parallel_for(lanes_range(M, kGdpChannels), GdpConvKernel(raw, state, conv_w, mixed, kGdpChannels));
-    q.parallel_for(flat_range(kGdpChannels), GdpConvStateKernel(raw, state, kGdpChannels, M));
-    submit_slm(q, lanes_range(size_t(M) * kGdpHeads * (1 + kGdpSteps)), kLanes,
-               [&](LocalF l) { return GdpL2NormKernel(mixed, l); });
+    launch_gdp_conv(q, raw, state, conv_w, mixed, M);
+    launch_gdp_conv_state(q, raw, state, M);
+    launch_gdp_l2_norm(q, mixed, M);
 }
-inline void launch_gdp_recurrence(sycl::queue& q, const float* mixed, const float* beta_raw, const float* alpha_raw,
-                                  const float* dt_b, const float* a, float* S, float* out, int M) {
-    q.parallel_for(lanes_range(kGdpHeads), GdpRecurrenceKernel(mixed, beta_raw, alpha_raw, dt_b, a, S, out, M));
+inline sycl::event launch_gdp_recurrence(sycl::queue& q, const float* mixed, const float* beta_raw, const float* alpha_raw,
+                                         const float* dt_b, const float* a, float* S, float* out, int M) {
+    return q.parallel_for(lanes_range(kGdpHeads), GdpRecurrenceKernel(mixed, beta_raw, alpha_raw, dt_b, a, S, out, M));
 }
-inline void launch_gdp_gate_norm(sycl::queue& q, float* out, const float* gate, const float* norm_w, int M) {
-    submit_slm(q, lanes_range(size_t(M) * kGdpHeads), kLanes,
-               [&](LocalF l) { return GdpGateNormKernel(out, gate, norm_w, l); });
+inline sycl::event launch_gdp_gate_norm(sycl::queue& q, float* out, const float* gate, const float* norm_w, int M) {
+    return submit_slm(q, lanes_range(size_t(M) * kGdpHeads), kLanes,
+                      [&](LocalF l) { return GdpGateNormKernel(out, gate, norm_w, l); });
 }
-inline void launch_append_f16(sycl::queue& q, const float* x, uint16_t* cache, int pos, int M, int n) {
+inline sycl::event launch_append_f16(sycl::queue& q, const float* x, uint16_t* cache, int pos, int M, int n) {
     const size_t count = size_t(M) * n;
-    q.parallel_for(flat_range(count), AppendF16Kernel(x, cache + size_t(pos) * n, count));
+    return q.parallel_for(flat_range(count), AppendF16Kernel(x, cache + size_t(pos) * n, count));
 }
-inline void launch_indexer_proj(sycl::queue& q, const float* w, const float* x, float* y, int M) {
-    q.parallel_for(sycl::nd_range<2>({size_t(M) * kDsaHeads, size_t(kSimd)}, {1, size_t(kSimd)}), IndexerProjKernel(w, x, y));
+inline sycl::event launch_indexer_proj(sycl::queue& q, const float* w, const float* x, float* y, int M) {
+    return submit_slm(q, {{size_t(M) * kDsaHeads, size_t(kSimd)}, {1, size_t(kSimd)}}, kSimd,
+                      [&](LocalF l) { return IndexerProjKernel(w, x, y, l); });
+}
+inline sycl::event launch_dsa_score(sycl::queue& q, const float* iq, const float* iw, const uint16_t* ik, float* score,
+                                    size_t stride, int pos, int M) {
+    return q.parallel_for(lanes_range(M, size_t(pos) + M), DsaScoreKernel(iq, iw, ik, score, stride, pos));
 }
 // idx rows are written only for query rows that see more than kDsaTopK positions.
-inline void launch_dsa_select(sycl::queue& q, const float* iq, const float* iw, const uint16_t* ik, float* score,
-                              int32_t* idx, size_t stride, int pos, int M) {
-    q.parallel_for(lanes_range(M, size_t(pos) + M), DsaScoreKernel(iq, iw, ik, score, stride, pos));
-    q.submit([&](sycl::handler& h) {
+inline sycl::event launch_dsa_topk(sycl::queue& q, const float* score, int32_t* idx, size_t stride, int pos, int M) {
+    return q.submit([&](sycl::handler& h) {
         LocalU slm(6 * 256, h);
         h.parallel_for(sycl::nd_range<2>({size_t(M), size_t(DsaTopKKernel::kWg)}, {1, size_t(DsaTopKKernel::kWg)}),
                        DsaTopKKernel(score, idx, stride, pos, kDsaTopK, slm));
     });
 }
-inline void launch_mqa(sycl::queue& q, const float* Q, const uint16_t* K, const uint16_t* V, const int32_t* idx,
-                       float* out, int pos, int M) {
-    q.submit([&](sycl::handler& h) {
+// All launches of the DSA selection.
+inline void launch_dsa_select(sycl::queue& q, const float* iq, const float* iw, const uint16_t* ik, float* score,
+                              int32_t* idx, size_t stride, int pos, int M) {
+    launch_dsa_score(q, iq, iw, ik, score, stride, pos, M);
+    launch_dsa_topk(q, score, idx, stride, pos, M);
+}
+inline sycl::event launch_mqa(sycl::queue& q, const float* Q, const uint16_t* K, const uint16_t* V, const int32_t* idx,
+                              float* out, int pos, int M) {
+    return q.submit([&](sycl::handler& h) {
         LocalF s(kDsaTopK, h), lanes(2 * kLanes, h);
         h.parallel_for(lanes_range(size_t(M) * kHeads), MqaKernel(Q, K, V, idx, out, pos, s, lanes));
     });
 }
-inline void launch_route(sycl::queue& q, const float* logits, const float* bias, int32_t* ids, float* wts, int M) {
-    submit_slm(q, lanes_range(M), RouteKernel::kSlm,
-               [&](LocalF l) { return RouteKernel(logits, bias, ids, wts, l); });
+inline sycl::event launch_route(sycl::queue& q, const float* logits, const float* bias, int32_t* ids, float* wts, int M) {
+    return submit_slm(q, lanes_range(M), RouteKernel::kSlm,
+                      [&](LocalF l) { return RouteKernel(logits, bias, ids, wts, l); });
 }
+inline sycl::event launch_expert_up(sycl::queue& q, const uint8_t* stage, const ExpertJob* jobs, int n_jobs, const float* x,
+                                    float* h) {
+    return q.parallel_for(lanes_range(n_jobs, kExpertFF), ExpertUpKernel(stage, jobs, x, h));
+}
+inline sycl::event launch_expert_down(sycl::queue& q, const uint8_t* stage, const ExpertJob* jobs, int n_jobs,
+                                      const float* h, float* y) {
+    return q.parallel_for(lanes_range(n_jobs, kLatent), ExpertDownKernel(stage, jobs, h, y));
+}
+// All launches of the experts in their file layout.
 inline void launch_experts(sycl::queue& q, const uint8_t* stage, const ExpertJob* jobs, int n_jobs, const float* x,
                            float* h, float* y) {
-    q.parallel_for(lanes_range(n_jobs, kExpertFF), ExpertUpKernel(stage, jobs, x, h));
-    q.parallel_for(lanes_range(n_jobs, kLatent), ExpertDownKernel(stage, jobs, h, y));
+    launch_expert_up(q, stage, jobs, n_jobs, x, h);
+    launch_expert_down(q, stage, jobs, n_jobs, h, y);
 }
-inline void launch_expert_sum(sycl::queue& q, const float* y, const float* wts, float* out, int M) {
-    q.parallel_for(lanes_range(M, kLatent), ExpertSumKernel(y, wts, out));
+inline sycl::event launch_expert_sum(sycl::queue& q, const float* y, const float* wts, float* out, int M) {
+    return q.parallel_for(lanes_range(M, kLatent), ExpertSumKernel(y, wts, out));
+}
+
+// raw_src [N][K / 32 * 17] and dst_tiles hold the same number of bytes and must not overlap. Both on 4-byte boundaries.
+inline sycl::event launch_pack_xetile16_mxfp4(sycl::queue& q, const uint8_t* raw_src, uint32_t* dst_tiles, int N, int K) {
+    const uintptr_t src = reinterpret_cast<uintptr_t>(raw_src), dst = reinterpret_cast<uintptr_t>(dst_tiles);
+    if (!raw_src || !dst_tiles || !xt::valid_shape(xt::kGgmlMxfp4, N, K) || src % 4 != 0 || dst % 4 != 0)
+        throw std::invalid_argument("launch_pack_xetile16_mxfp4: unsupported shape or pointer (N=" + std::to_string(N) +
+                                    " K=" + std::to_string(K) + ")");
+    if ((src < dst ? dst - src : src - dst) < size_t(N) * size_t(K / xt::kTileCols) * kTileRowBytes)
+        throw std::invalid_argument("launch_pack_xetile16_mxfp4: source and destination overlap");
+    const size_t per_band = size_t(K / xt::kTileCols), items = size_t(N) * per_band;
+    return q.parallel_for(sycl::nd_range<1>(items, items % kLanes ? kSimd : kLanes),
+                          PackXeTile16Mxfp4Kernel(raw_src, dst_tiles, per_band));
+}
+
+// A batch of experts from the staging buffer into their cache slots. slots [n]: device memory.
+inline sycl::event launch_pack_experts_xetile16(sycl::queue& q, const uint8_t* stage, uint32_t* packed_base,
+                                                const int32_t* slots, int n) {
+    return q.parallel_for(lanes_range(size_t(n), 2 * kMatrixTiles * kSimd), PackExpertsXeTile16Kernel(stage, packed_base, slots));
+}
+
+// The experts in xetile16 slots of kExpertDwords ([up | down], each packed by itself). jobs and groups are device memory;
+// h is indexed by the job's position in `jobs`. Any group size runs; M (rows of the chunk) bounds the usual size, because a
+// row uses an expert once, and so selects the kernel.
+template <template <int> class Kernel, class... Args>
+inline sycl::event launch_expert_xetile16(sycl::queue& q, int n_groups, int rows, int M, int hidden, int ff, Args... args) {
+    if (hidden != kLatent || ff != kExpertFF || n_groups < 0 || M < 1)
+        throw std::invalid_argument("launch_expert_xetile16: unsupported shape (hidden=" + std::to_string(hidden) + " ff=" +
+                                    std::to_string(ff) + " groups=" + std::to_string(n_groups) + " M=" + std::to_string(M) + ")");
+    if (n_groups == 0) return {};
+    const auto range = lanes_range(size_t(n_groups), size_t(rows));
+    if (M == 1) return q.parallel_for(range, Kernel<1>(args...));
+    if (M == 2) return q.parallel_for(range, Kernel<2>(args...));
+    if (M <= 4) return q.parallel_for(range, Kernel<4>(args...));
+    return q.parallel_for(range, Kernel<8>(args...));
+}
+inline sycl::event launch_expert_up_xetile16(sycl::queue& q, const uint32_t* packed_base, const ExpertJob* jobs,
+                                             const ExpertGroup* groups, int n_groups, const float* x, float* h, int hidden,
+                                             int ff, int M) {
+    return launch_expert_xetile16<ExpertUpXeTile16Kernel>(q, n_groups, kExpertFF, M, hidden, ff, packed_base, jobs, groups, x, h);
+}
+inline sycl::event launch_expert_down_xetile16(sycl::queue& q, const uint32_t* packed_base, const ExpertJob* jobs,
+                                               const ExpertGroup* groups, int n_groups, const float* h, float* y, int ff,
+                                               int hidden, int M) {
+    return launch_expert_xetile16<ExpertDownXeTile16Kernel>(q, n_groups, kLatent, M, hidden, ff, packed_base, jobs, groups, h, y);
 }
 #endif // B70_SHARED_HOST_ONLY
 

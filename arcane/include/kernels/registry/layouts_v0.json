@@ -1,7 +1,7 @@
 {
   "schema": "arcane-xe-layout-registry-v0",
   "status": "stable",
-  "consumers": ["muse_glimmer", "qwen4"],
+  "consumers": ["muse_glimmer", "qwen4", "nemochonk"],
   "shared_transitive_consumers": ["qwen35", "deepseek41"],
   "arch": "xe2_bmg_g31",
   "layout_id": "xetile16_v0",
@@ -39,6 +39,7 @@
     { "name": "IQ1_S",   "ggml_id": 19, "block_bytes_256":  50, "block_hw": 25, "dword_fields": 12, "tile_dw": 200, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
     { "name": "Q3_K",    "ggml_id": 11, "block_bytes_256": 110, "block_hw": 55, "dword_fields": 27, "tile_dw": 440, "hw_tail_rule": "field=54",         "consumer_path": "k23fast" },
     { "name": "Q2_K",    "ggml_id": 10, "block_bytes_256":  84, "block_hw": 42, "dword_fields": 21, "tile_dw": 336, "hw_tail_rule": "none",             "consumer_path": "k23fast" },
-    { "name": "Q4_K",    "ggml_id": 12, "block_bytes_256": 144, "block_hw": 72, "dword_fields": 36, "tile_dw": 576, "hw_tail_rule": "none",             "consumer_path": "q4kraw" }
+    { "name": "Q4_K",    "ggml_id": 12, "block_bytes_256": 144, "block_hw": 72, "dword_fields": 36, "tile_dw": 576, "hw_tail_rule": "none",             "consumer_path": "q4kraw" },
+    { "name": "MXFP4",   "ggml_id": 39, "block_bytes_256": 136, "block_hw": 68, "dword_fields": 34, "tile_dw": 544, "hw_tail_rule": "none",             "consumer_path": "nemochonk_mxfp4" }
   ]
 }

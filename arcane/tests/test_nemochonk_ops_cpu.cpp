@@ -8,17 +8,67 @@
 #include "gguf.hpp"
 #include "../src/models/nemochonk_ops.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace nc = b70::nemochonk;
+
+// Friend of ExpertSlru: walks both lists in both directions, and moves the chunk counter next to its wrap.
+namespace b70::nemochonk {
+struct ExpertSlruProbe {
+    static void set_epoch(ExpertSlru& c, uint32_t e) { c.epoch_ = e; }
+    static uint32_t epoch(const ExpertSlru& c) { return c.epoch_; }
+    static bool pinned(const ExpertSlru& c, int slot) { return c.node_[size_t(slot)].pin == c.epoch_; }
+    static int slot_of(const ExpertSlru& c, int key) {   // find() without its side effects
+        return c.slot_of_[size_t(key)] == ExpertSlru::kNone ? -1 : c.slot_of_[size_t(key)];
+    }
+    // The keys of one list, most recent first.
+    static std::vector<int> keys(const ExpertSlru& c, int seg) {
+        std::vector<int> v;
+        for (uint16_t s = c.list_[seg].head; s != ExpertSlru::kNone && v.size() <= c.node_.size(); s = c.node_[s].next)
+            v.push_back(c.node_[s].key);
+        return v;
+    }
+    static bool consistent(const ExpertSlru& c) {
+        constexpr uint16_t none = ExpertSlru::kNone;
+        std::vector<uint8_t> seen(c.node_.size(), 0);
+        size_t linked = 0;
+        for (int seg = 0; seg < 2; ++seg) {
+            const auto& l = c.list_[seg];
+            std::vector<uint16_t> forward, backward;
+            for (uint16_t s = l.head, prev = none; s != none; prev = s, s = c.node_[s].next) {
+                if (s >= c.used_ || seen[s]++ || c.node_[s].seg != seg || c.node_[s].prev != prev) return false;
+                if (c.slot_of_[c.node_[s].key] != s) return false;
+                forward.push_back(s);
+            }
+            for (uint16_t s = l.tail; s != none; s = c.node_[s].prev) {
+                if (backward.size() >= forward.size()) return false;
+                backward.push_back(s);
+            }
+            std::reverse(backward.begin(), backward.end());
+            if (forward != backward || int(forward.size()) != l.size) return false;
+            linked += forward.size();
+        }
+        const auto mapped = c.slot_of_.size() - size_t(std::count(c.slot_of_.begin(), c.slot_of_.end(), none));
+        return int(linked) == c.used_ && mapped == linked && c.used_ <= c.n_ && c.list_[1].size <= c.protected_max_;
+    }
+};
+} // namespace b70::nemochonk
 namespace {
 int checks = 0, failures = 0;
 void check(bool ok, const char* what) {
@@ -442,6 +492,212 @@ void test_mxfp4() {
     check(same(nc::mxfp4_code(8), 0.0f), "code 8 is +0");
     const float table[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     for (uint32_t c = 0; c < 16; ++c) check(same(nc::mxfp4_code(c), table[c]), "mxfp4 code table");
+    // The kernels' decoder: the same values, but -0 for code 8. The bits below the nibble are other codes.
+    for (uint32_t c = 0; c < 16; ++c)
+        for (uint32_t below : {0u, 1u, 0x00400000u, 0x01C00000u, 0x05555555u, 0x0AAAAAAAu, 0x0FFFFFFFu})
+            check(same(nc::mxfp4_code_top(c << 28 | below), c == 8 ? -0.0f : table[c]), "mxfp4 top-nibble decoder");
+    for (float x : {1.0f, -1.0f, 0.0f, -0.0f, 0x1p-149f, -0x1p-149f}) {   // so a sum that starts at +0 stays +0
+        const volatile float zero = 0.0f, code = nc::mxfp4_code_top(8u << 28), v = x;
+        const float product = code * v, sum = zero + product;
+        check(product == 0.0f && std::signbit(product) == !std::signbit(x), "code 8 times x is a signed zero");
+        check(same(sum, 0.0f), "+0 + (-0 * x) is +0");
+    }
+}
+
+template <int MT> void group_steps(int count, const std::vector<std::pair<int, int>>& want) {   // {step width, jobs used}
+    const nc::ExpertGroup g{3, 100, count};
+    std::vector<std::pair<int, int>> got;
+    int at = g.job_start;
+    nc::for_group<MT>(g, [&](auto n, int j0, int used) {
+        static_assert(int(n) <= MT);
+        check(j0 == at && used >= 1 && used <= int(n), "group step continues where the last one ended");
+        at += used;
+        got.emplace_back(int(n), used);
+    });
+    check(at == g.job_start + count, "group steps cover every job once");
+    check(got == want, "group step widths");
+}
+void test_for_group() {
+    using V = std::vector<std::pair<int, int>>;
+    for (int n = 0; n <= 9; ++n) group_steps<1>(n, V(size_t(n), {1, 1}));
+    const V two[] = {{}, {{1, 1}}, {{2, 2}}, {{2, 2}, {1, 1}}, {{2, 2}, {2, 2}}, {{2, 2}, {2, 2}, {1, 1}}, {{2, 2}, {2, 2}, {2, 2}},
+                     {{2, 2}, {2, 2}, {2, 2}, {1, 1}}, {{2, 2}, {2, 2}, {2, 2}, {2, 2}}, {{2, 2}, {2, 2}, {2, 2}, {2, 2}, {1, 1}}};
+    const V four[] = {{}, {{1, 1}}, {{2, 2}}, {{4, 3}}, {{4, 4}}, {{4, 4}, {1, 1}}, {{4, 4}, {2, 2}}, {{4, 4}, {4, 3}},
+                      {{4, 4}, {4, 4}}, {{4, 4}, {4, 4}, {1, 1}}};
+    const V eight[] = {{}, {{1, 1}}, {{2, 2}}, {{4, 3}}, {{4, 4}}, {{8, 5}}, {{8, 6}}, {{8, 7}}, {{8, 8}}, {{8, 8}, {1, 1}}};
+    for (int n = 0; n <= 9; ++n) {
+        group_steps<2>(n, two[n]);
+        group_steps<4>(n, four[n]);
+        group_steps<8>(n, eight[n]);
+    }
+}
+
+// The policy of ExpertSlru written with containers: [probation, protected], most recent first.
+struct SlowSlru {
+    size_t n, protected_max;
+    std::deque<int> list[2];
+    std::map<int, int> slot;
+    std::vector<int> pinned;
+    uint64_t hits = 0, misses = 0, evictions = 0, overflow = 0;
+    explicit SlowSlru(int slots) : n(size_t(slots)), protected_max(n - (n + 3) / 4) {}
+    void begin_chunk() { pinned.clear(); }
+    int find(int key) {
+        const auto it = slot.find(key);
+        if (it == slot.end()) { ++misses; return -1; }
+        ++hits;
+        for (auto& l : list) std::erase(l, key);
+        list[1].push_front(key);
+        pinned.push_back(key);
+        for (; list[1].size() > protected_max; list[1].pop_back()) list[0].push_front(list[1].back());
+        return it->second;
+    }
+    int insert(int key) {
+        int s = -1;
+        if (slot.size() < n) {
+            s = int(slot.size());
+        } else {
+            for (auto& l : list) {
+                const auto cold = std::find_if(l.rbegin(), l.rend(), [&](int k) { return !std::count(pinned.begin(), pinned.end(), k); });
+                if (cold == l.rend()) continue;
+                s = slot.at(*cold);
+                slot.erase(*cold);
+                l.erase(std::next(cold).base());
+                ++evictions;
+                break;
+            }
+            if (s < 0) { ++overflow; return -1; }
+        }
+        slot[key] = s;
+        list[0].push_front(key);
+        pinned.push_back(key);
+        return s;
+    }
+};
+
+using Probe = nc::ExpertSlruProbe;
+constexpr int slru_key(int layer, int expert) { return layer * nc::kExperts + expert; }
+
+// One MoE step as the graph runs it: every hit first, then the misses. Returns the slot of each expert, -1 without one.
+std::vector<int> slru_step(nc::ExpertSlru& c, int layer, const std::vector<int>& experts) {
+    std::vector<int> slot(experts.size(), -1);
+    c.begin_chunk();
+    for (size_t i = 0; i < experts.size(); ++i) slot[i] = c.find(layer, experts[i]);
+    bool full = false;
+    for (size_t i = 0; i < experts.size(); ++i) {
+        if (slot[i] >= 0) continue;
+        slot[i] = c.insert(layer, experts[i]);
+        check(!full || slot[i] < 0, "slru: once insert fails it fails for the rest of the chunk");
+        full = slot[i] < 0;
+    }
+    // Nothing the chunk touched was evicted by it: every expert still has its slot, and no two share one.
+    std::vector<int> used;
+    for (size_t i = 0; i < experts.size(); ++i) {
+        check(Probe::slot_of(c, slru_key(layer, experts[i])) == slot[i], "slru: pinned until the next chunk");
+        if (slot[i] < 0) continue;
+        check(slot[i] < c.slots() && Probe::pinned(c, slot[i]), "slru: valid pinned slot");
+        used.push_back(slot[i]);
+    }
+    std::sort(used.begin(), used.end());
+    check(std::adjacent_find(used.begin(), used.end()) == used.end(), "slru: one slot per expert");
+    check(int(used.size()) == std::min(int(experts.size()), c.slots()), "slru: overflow only when every slot is pinned");
+    check(Probe::consistent(c), "slru: list invariants");
+    return slot;
+}
+std::vector<int> first_experts(int n) {
+    std::vector<int> v(static_cast<size_t>(n));
+    std::iota(v.begin(), v.end(), 0);
+    return v;
+}
+
+void test_slru_against_slow(int slots) {
+    nc::ExpertSlru c(slots);
+    SlowSlru slow(slots);
+    check(c.slots() == slots && c.resident() == 0 && Probe::consistent(c), "slru: starts empty");
+    const int chunks = slots >= 511 ? 120 : 400;
+    std::vector<int> all = first_experts(nc::kExperts);
+    for (int step = 0; step < chunks; ++step) {
+        // A small cache sees few experts and stays on a layer for a while, so that it hits. Every eighth chunk uses all 512.
+        const int layer = slots < 8 ? step / 16 % 3 : step % (slots > 512 ? nc::kMoeLayers : 3);
+        const int range = slots < 8 ? slots + 1 : nc::kExperts;
+        const int count = step % 8 == 7 ? nc::kExperts : 1 + int(rng() % unsigned(range));
+        std::shuffle(all.begin(), all.begin() + (count > range ? nc::kExperts : range), rng);
+        c.begin_chunk();
+        slow.begin_chunk();
+        std::vector<int> missing;
+        for (int i = 0; i < count; ++i) {
+            const int got = c.find(layer, all[size_t(i)]);
+            check(got == slow.find(slru_key(layer, all[size_t(i)])), "slru == slow model: find");
+            if (got < 0) missing.push_back(all[size_t(i)]);
+        }
+        check(Probe::consistent(c), "slru: invariants after find");
+        for (int e : missing) check(c.insert(layer, e) == slow.insert(slru_key(layer, e)), "slru == slow model: insert");
+        check(Probe::consistent(c), "slru: invariants after insert");
+        for (int seg = 0; seg < 2; ++seg)
+            check(Probe::keys(c, seg) == std::vector<int>(slow.list[seg].begin(), slow.list[seg].end()), "slru == slow model: order");
+    }
+    const auto& s = c.stats();
+    check(s.hits == slow.hits && s.misses == slow.misses && s.evictions == slow.evictions && s.overflow == slow.overflow,
+          "slru == slow model: stats");
+    check(slots == 0 || (s.hits > 0 && c.resident() == slots), "slru: the walk hits and fills the cache");
+    check((s.overflow > 0) == (slots < nc::kExperts), "slru: overflow needs fewer slots than experts in a chunk");
+}
+
+void test_slru(int slots) {
+    test_slru_against_slow(slots);
+    const std::vector<int> all = first_experts(nc::kExperts);   // M = 64 uses 640 (row, expert) pairs: up to 512 experts
+    nc::ExpertSlru c(slots);
+    const int resident = std::min(slots, nc::kExperts);
+    slru_step(c, 0, all);
+    check(c.resident() == resident && c.stats().overflow == uint64_t(nc::kExperts - resident), "slru: 512 experts in one chunk");
+    const auto again = slru_step(c, 0, all);
+    check(std::count_if(again.begin(), again.end(), [](int s) { return s >= 0; }) == resident, "slru: still resident");
+    // Half of layer 0 hit, then as many other experts as fit: the hits survive although they are the oldest.
+    if (slots >= 512) {
+        c = nc::ExpertSlru(512);
+        slru_step(c, 0, all);
+        c.begin_chunk();
+        std::array<int, 256> kept;
+        for (int e = 0; e < 256; ++e) kept[size_t(e)] = c.find(0, e);
+        for (int e = 0; e < 256; ++e) check(c.insert(1, e) >= 0, "slru: unpinned slots are free to take");
+        check(c.insert(1, 256) == -1, "slru: every slot is pinned now");
+        for (int e = 0; e < 256; ++e) check(Probe::slot_of(c, slru_key(0, e)) == kept[size_t(e)], "slru: hits survive the inserts");
+        check(Probe::consistent(c), "slru: invariants after pinned eviction");
+    }
+    // Overflow changes nothing but its counter, and the next chunk can evict again.
+    c = nc::ExpertSlru(slots);
+    c.begin_chunk();
+    for (int k = 0; k < slots; ++k) check(c.insert(k / nc::kExperts, k % nc::kExperts) == k, "slru: slots fill in order");
+    const auto before = Probe::keys(c, 0);
+    for (int i = 0; i < 3; ++i) check(c.insert(27, i) == -1, "slru: overflow");
+    check(c.stats().overflow == 3 && c.stats().evictions == 0 && Probe::keys(c, 0) == before && Probe::consistent(c),
+          "slru: overflow is a no-op");
+    c.begin_chunk();
+    check(c.insert(27, 0) == (slots ? 0 : -1), "slru: the coldest slot goes first in the next chunk");
+    // The chunk counter wraps: a slot pinned in chunk 1 is not pinned in the chunk that is numbered 1 again.
+    c = nc::ExpertSlru(slots);
+    check(Probe::epoch(c) == 1, "slru: first epoch");
+    for (int k = 0; k < slots; ++k) c.insert(k / nc::kExperts, k % nc::kExperts);
+    Probe::set_epoch(c, UINT32_MAX - 1);
+    c.begin_chunk();
+    check(Probe::epoch(c) == UINT32_MAX, "slru: last epoch");
+    if (slots) check(c.find(0, 0) == 0 && Probe::pinned(c, 0), "slru: pinned in the last epoch");
+    c.begin_chunk();
+    check(Probe::epoch(c) == 1, "slru: 0 is skipped");
+    for (int s = 0; s < slots; ++s) check(!Probe::pinned(c, s), "slru: nothing stays pinned across the wrap");
+    slru_step(c, 5, all);
+    // A step that failed after its slots were assigned: clear() forgets them all, and the cache works as a new one.
+    slru_step(c, 6, all);
+    const auto stats = c.stats();
+    c.clear();
+    check(c.slots() == slots && c.resident() == 0 && c.protected_count() == 0 && Probe::consistent(c), "slru: clear() empties");
+    check(c.stats().hits == stats.hits && c.stats().misses == stats.misses, "slru: clear() keeps the statistics");
+    for (int k = 0; k < nc::ExpertSlru::kMaxSlots; ++k) check(Probe::slot_of(c, k) == -1, "slru: no expert survives clear()");
+    nc::ExpertSlru fresh(slots);
+    for (int layer : {6, 5, 6}) check(slru_step(c, layer, all) == slru_step(fresh, layer, all), "slru: a cleared cache is a new cache");
+}
+void test_slru_all() {
+    for (int slots : {0, 1, 2, 3, 4, 5, 511, 512, 7500}) test_slru(slots);
+    check(nc::ExpertSlru(-1).slots() == 0 && nc::ExpertSlru(1 << 20).slots() == nc::ExpertSlru::kMaxSlots, "slru: size is clamped");
 }
 
 void test_expert() {
@@ -546,6 +802,8 @@ int main() {
         test_router();
         test_router_non_finite();
         test_mxfp4();
+        test_for_group();
+        test_slru_all();
         test_expert();
         test_config();
     } catch (const std::exception& e) {

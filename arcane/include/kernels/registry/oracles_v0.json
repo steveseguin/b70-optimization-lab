@@ -1,7 +1,7 @@
 {
   "schema": "arcane-xe-oracle-registry-v0",
   "status": "stable",
-  "note": "Numerics namespace is intentionally independent of layout_id versioning (docs/intel-xe-kernel-blueprint.md §4.2).",
+  "note": "Numerics namespace is intentionally independent of layout_id versioning (docs/intel-xe-kernel-blueprint.md \u00a74.2).",
   "oracles": [
     {
       "oracle_id": "xetile16_v0_gguf_bytes_identity",
@@ -134,6 +134,18 @@
         "source": "notes/2026-12-06-master-tracker-and-north-star.md:487,523"
       },
       "called_lossless": false
+    },
+    {
+      "oracle_id": "nemochonk_mxfp4_exact_fp32",
+      "mode": "EXACT",
+      "reference_arithmetic_bound": true,
+      "reference": "b70::nemochonk::mxfp4_row_dot",
+      "input_domain": "MXFP4 (ggml_id=39); N>0, N%16==0, K>0, K%256==0, K<=1048576; NemoChonk ExpertUp N=4096 K=hidden=768 and ExpertDown N=hidden=768 K=4096; M in {1,2,3,4,8,9,64}; ExpertGroup n_groups >= 1 (tested with 1, 6, 8, and 10 groups, including 10-group M1 and 8x8 M64 workloads) with per-group count in 1..8 and multiple expert slots; E8M0 scales including subnormals e=0 and e=1 plus e=0xFF (tested with scaled-down activations 2^-20 to keep products/sums finite); -0.0f and FP32 subnormal activations",
+      "reduction_tree": "exact ascending block order b=0..n_blocks-1: per block separate ascending j=0..15 lo (low nibbles) and hi (high nibbles) chains lo += code(lo)*x[j], hi += code(hi)*x[j+16]; total += (lo + hi) * e8m0_half(blk[0]); ExpertUp applies clamped_relu2(total); output row scatter y[jobs[j].out*hidden + i]",
+      "denormals": "IEEE FP32 preserved (no FTZ); e8m0_half subnormal scale powers e=0 (2^-128) and e=1 (2^-127) preserved bit-exact",
+      "signed_zero": "matches b70::nemochonk::mxfp4_row_dot and clamped_relu2 bit-exact (-0.0f inputs exercised; compared by memcmp == 0)",
+      "nan_policy": "finite_domain_only (non-finite inputs excluded; e=0xFF blocks use 2^-20-scaled finite activations so (lo+hi)*2^127 never overflows to Inf/NaN)",
+      "fma_policy": "fp32_fma_disabled_build_with_-ffp-contract=off_matching_reference_expression_order"
     }
   ]
 }

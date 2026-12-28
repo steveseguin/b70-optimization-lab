@@ -1,0 +1,56 @@
+{
+  "name": "xetile16_v0_nemochonk_mxfp4",
+  "status": "experimental",
+  "layout_id": "xetile16_v0",
+  "oracle_id": "xetile16_v0_gguf_bytes_identity",
+  "numerics_mode": "EXACT",
+  "reference_arithmetic_bound": true,
+  "nan_policy": "bit_exact_raw_bytes_for_pack; finite_domain_only_no_nan_for_mxfp4_dot",
+  "fma_policy": "none_integer_halfword_permutation_for_pack; fp32_fma_disabled_-ffp-contract=off_for_mxfp4_dot",
+  "input_domain": "MXFP4 (ggml_id=39); N>0, N%16==0, K>0, K%256==0; K<=4096 for NemoChonk ExpertUp/Down (K<=1048576 supported by xetile16_v0 with scaled host scratch); golden pack vectors 16x256 and 32x512 plus ExpertUp 4096x768 and ExpertDown 768x4096; M in {1,2,3,4,8,9,64}; ExpertGroup n_groups >= 1 (tested with 1, 6, 8, and 10 groups, including 10-group M1 and 8x8 M64 workloads), per-group count 1..8 contiguous jobs sharing slot, multiple expert slots; E8M0 subnormal scales e=0,1, scale e=0xFF with 2^-20-scaled activations, and -0.0f",
+  "tail_policy": "fail_closed_reject_non_divisible_N_mod_16_or_K_mod_256",
+  "workload_buckets": [
+    "mxfp4_pack_gpu",
+    "mxfp4_expert_up_M1",
+    "mxfp4_expert_down_M1",
+    "mxfp4_expert_up_M8",
+    "mxfp4_expert_down_M8",
+    "mxfp4_expert_up_M64",
+    "mxfp4_expert_down_M64"
+  ],
+  "downstream_compute_oracle_bindings": {
+    "note": "Kernel arithmetic evolves independently of layout_id xetile16_v0 (docs/intel-xe-kernel-blueprint.md \u00a74.2). Pack identity is bound to xetile16_v0_gguf_bytes_identity; ExpertUp/ExpertDown are bound bit-exact to b70::nemochonk::mxfp4_row_dot (+ clamped_relu2 on Up) under nemochonk_mxfp4_exact_fp32.",
+    "mxfp4_pack_gpu": {
+      "mode": "EXACT",
+      "oracle_id": "xetile16_v0_gguf_bytes_identity"
+    },
+    "mxfp4_expert_up_M1": {
+      "mode": "EXACT",
+      "oracle_id": "nemochonk_mxfp4_exact_fp32"
+    },
+    "mxfp4_expert_down_M1": {
+      "mode": "EXACT",
+      "oracle_id": "nemochonk_mxfp4_exact_fp32"
+    },
+    "mxfp4_expert_up_M8": {
+      "mode": "EXACT",
+      "oracle_id": "nemochonk_mxfp4_exact_fp32"
+    },
+    "mxfp4_expert_down_M8": {
+      "mode": "EXACT",
+      "oracle_id": "nemochonk_mxfp4_exact_fp32"
+    },
+    "mxfp4_expert_up_M64": {
+      "mode": "EXACT",
+      "oracle_id": "nemochonk_mxfp4_exact_fp32"
+    },
+    "mxfp4_expert_down_M64": {
+      "mode": "EXACT",
+      "oracle_id": "nemochonk_mxfp4_exact_fp32"
+    }
+  },
+  "temp_device_scratch_bytes": 0,
+  "temp_host_scratch_bytes": 39168,
+  "temp_host_scratch_formula": "16 * (K/256) * 136 + 4352 B (39,168 B at NemoChonk max K=4096; 8,917,248 B at registry ceiling K=1,048,576)",
+  "temp_host_scratch_description": "CPU band workspace 16 * (K/256) * 136 B plus the 4,352 B CPU band map vector allocated by xetile16_v0::band_map(39, K) for MXFP4 (kTileRows=16 * block_hw(39)=68 halfwords * sizeof(uint32_t)=4 = 4,352 B): 39,168 B at NemoChonk max K=4096 and 8,917,248 B at registry ceiling K=1,048,576."
+}
