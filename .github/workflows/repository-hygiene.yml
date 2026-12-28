@@ -1156,6 +1156,15 @@ jobs:
           /tmp/test_ltx25_model_cpu
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
             arcane/src/models/ltx25_model.hpp
+      - name: Test Wave-56A LTX 2.5 latent x2 upscaler and audio VAE/vocoder/BWE CPU gate
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include -Iarcane/include/kernels/video -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_ltx25_upscaler_audio_cpu.cpp -o /tmp/test_ltx25_upscaler_audio_cpu
+          /tmp/test_ltx25_upscaler_audio_cpu
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
+            arcane/src/models/ltx25_upscaler.hpp arcane/src/models/ltx25_audio_vae.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest

@@ -1,0 +1,123 @@
+{
+  "wave": "Wave-56A",
+  "date_utc": "2026-12-28",
+  "milestone": "LTX 2.5 Milestone 2A (Latent x2 Spatial Upscaler + Audio VAE Decoder + AMP1 16 kHz Vocoder + BWE 48 kHz)",
+  "models": "opus=W56A kimi=W56A astra=W56A carbon=W56A",
+  "playbook": "no-change(reused Wave-55 Xe2/staging patterns)",
+  "ok": true,
+  "TOTAL_NEW_GPU_FAULTS": 0,
+  "device": {
+    "index": 4,
+    "pci_bdf": "0000:a3:00.0"
+  },
+  "toolchain": {
+    "ocloc": "26.44.40734.8",
+    "flags": "-fsycl -fsycl-targets=spir64_gen -fsycl-device-code-split=per_kernel -Xs \"-device bmg-g31-a0 -options -ze-opt-large-register-file\" -std=c++20 -O2 -Wall -Wextra -Werror"
+  },
+  "zeinfo": {
+    "sha256": "f26839d246d53846ef5150543b5d17941b6cb50461524cfdc5d79a0f271792c3",
+    "images": 22,
+    "kernels": 22,
+    "spills": 0,
+    "private_kernels": 0,
+    "thread_buffer_kernels": 0,
+    "spill_fill_space_hits": 0,
+    "ptmb_hits": 0,
+    "build_log_spill_lines": 0
+  },
+  "static_gates": {
+    "cpu_asan_ubsan_checks": 2589,
+    "cpu_asan_ubsan_failures": 0,
+    "upscaler_schema_tensors": 72,
+    "upscaler_schema_bytes": 995735808,
+    "audio_vae_schema_decoder_tensors": 1285,
+    "audio_vae_schema_encoder_ignored": 44,
+    "audio_vae_schema_bytes": 322000852,
+    "env_check_no_allowlist_violations": 0,
+    "env_check_strict_allowlist_scanned": 82,
+    "env_check_strict_allowlist_violations": 0,
+    "runner_selftest_passed": 148,
+    "runner_selftest_failed": 0,
+    "doc_links_checked": 453,
+    "doc_links_new_broken": 0,
+    "privacy_clean": true
+  },
+  "audits": {
+    "carbon_pro": "PASS_WITH_FIXES (P0=0, P1=1, P2=9; all fixed)",
+    "codex_astra_6_3": "BLOCK before fixes (P0=2, P1=12, P2=8; all 22 fixed and verified)"
+  },
+  "mode1_synthetic": {
+    "ok": true,
+    "checks_pass": 21,
+    "checks_fail": 0,
+    "vmhwm_bytes": 170151936,
+    "upscaler_rel_l2": 0.01463392842,
+    "upscaler_multichunk_split_conv_rel_l2": 0.01282874244,
+    "upscaler_multichunk_split_conv_max_abs": 0.125,
+    "audio_vocoder_16k_rel_l2": 8.912989337e-07,
+    "audio_bwe_48k_rel_l2": 7.425583252e-07,
+    "audio_decoder_mel_rel_l2": 4.583750129e-07,
+    "audio_split_conv_chunked_w48_rel_l2": 7.425583252e-07,
+    "audio_split_conv_chunked_w16_rel_l2": 8.912989337e-07,
+    "audio_split_conv_chunked_mel_rel_l2": 4.583750129e-07,
+    "nan_inf_count": 0,
+    "exact_repeat_bitwise": true,
+    "exact_repeat_sha256_equal": true
+  },
+  "mode2_live": {
+    "ok": true,
+    "checks_pass": 10,
+    "checks_fail": 0,
+    "vmhwm_bytes": 191533056,
+    "vmhwm_cap_bytes": 2684354560,
+    "upscaler_file_bytes": 995778752,
+    "audio_vae_file_bytes": 364866540,
+    "upscaler_load_s": 3.958123689,
+    "upscaler_ms_mean": 32.20109633,
+    "upscaler_timed_ms": [32.225103, 32.253773, 32.124413],
+    "upscaler_output_shape": [1, 128, 19, 8, 8],
+    "upscaler_rms": 0.6886375734,
+    "audio_load_s": 0.334288994,
+    "audio_decoder_ms_mean": 43.398056,
+    "audio_decoder_timed_ms": [43.688165, 43.275512, 43.230491],
+    "audio_vocoder_16k_ms_mean": 116.3030813,
+    "audio_vocoder_16k_timed_ms": [116.220634, 116.383845, 116.304765],
+    "audio_bwe_48k_ms_mean": 137.3828903,
+    "audio_bwe_48k_timed_ms": [137.513518, 137.059955, 137.575198],
+    "audio_total_ms_mean": 297.6060707,
+    "audio_output_shape": {
+      "latent": [1, 8, 151, 16],
+      "mel_frames": 601,
+      "low_samples_16k": 96160,
+      "high_samples_48k": 288480,
+      "channels": 2
+    },
+    "audio_rms_16k": 0.02156040464,
+    "audio_rms_48k": 0.02158011087,
+    "vram": {
+      "upscaler_device_bytes": 1070838848,
+      "upscaler_delta_bytes": 1073291264,
+      "upscaler_freed_bytes": 1000140800,
+      "upscaler_release_pct": 93.18,
+      "audio_device_bytes": 725433472,
+      "audio_delta_bytes": 726605824,
+      "audio_freed_bytes": 724963328,
+      "audio_release_pct": 99.77
+    },
+    "repeat_sha256_5way_exact": {
+      "upscaled_latents": "dfa004d3285fd75b06a13d52ccd0e51548f5c93ffbebe74fba39e4ccbc884fa6",
+      "audio_16k": "f890ee0acc839fd671c36670115901627c898990da85e3cd2a5123ab426a73fe",
+      "audio_48k": "d7ceab6ca40d930755069ee6d64e7499da08a4f589429038ca90be7b7b13faf0",
+      "audio_mel": "db3a0e741ace4d9e976ff9b0a63877564e0fe5dd517fceeebc16e4f46810f194"
+    },
+    "nan_inf_count": 0,
+    "exact_repeat_bitwise": true,
+    "exact_repeat_sha256_equal": true
+  },
+  "journal_check": {
+    "baseline_note": "ok (unpriv)",
+    "baseline_matching_fault_lines": 7913,
+    "since_matching_fault_line_count": 0,
+    "TOTAL_NEW_GPU_FAULTS": 0
+  }
+}
