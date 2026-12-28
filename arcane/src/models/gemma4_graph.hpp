@@ -24,6 +24,9 @@
 #include "device.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
+#if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+#include "xe_lpg_gemma_dispatch.hpp"
+#endif
 #ifndef B70_XE_LPG
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_f32_smalln.hpp"
@@ -447,6 +450,9 @@ public:
     // state is the plain members below, ranks 1.. live in peers (same member names, see run_layers).
     std::vector<DeviceContext> devs;
     DeviceContext& dev;      // devs[0]
+#if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+    gemma_xe1::Profile gemma_tiles = gemma_xe1::Profile::fallback;
+#endif
     int tp = 1;
     int exp_local = 0;       // experts per rank (expert_count at TP = 1)
 
@@ -582,6 +588,13 @@ public:
         slot_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         max_ctx = slot_ctx;
         tp = static_cast<int>(devs.size());
+#if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+        if (tp == 1 && wide_slots == 1 && !q8_kv && !has_moe) {
+            gemma_tiles = gemma_xe1::select(dev.dev, cfg.n_layers, cfg.n_embd, has_ple);
+            if (gemma_tiles != gemma_xe1::Profile::fallback)
+                std::fprintf(stderr, "[Gemma4] Xe-LPG 265K Q8_0 tiled prefill enabled\n");
+        }
+#endif
         exp_local = has_moe ? cfg.expert_count / tp : 0;
         mtp_kv_rank0 = tp > 1 && want_mtp_kv_rank0;
         if (tp > 1) validate_tp(gguf, num_slots);
@@ -2172,6 +2185,10 @@ private:
             if (w.type == GGML_F32 && dispatch_m(M) >= 2 &&
                 f32_smalln::launch_f32_smalln(q, reinterpret_cast<const float*>(w.ptr), x, y, N, K, M)) return;
         }
+#endif
+#if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
+        if (quality_mode == QualityMode::Lossless &&
+            gemma_xe1::try_project(gemma_tiles, q, w, x, y, N, K, M)) return;
 #endif
         b70::launch_gemm(q, w.type, w.ptr, x, y, N, K, M);
     }

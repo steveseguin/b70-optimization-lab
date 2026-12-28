@@ -213,6 +213,11 @@ class XeLpgTests(unittest.TestCase):
         self.assertIn("detail::Gemm", vision)
         self.assertIn("detail::Attention", vision)
 
+    def test_xe_lpg_gemma_policy(self):
+        source = ARCANE / "tests/test_xe_lpg_gemma_policy.cpp"
+        with tempfile.TemporaryDirectory() as tmp:
+            compile_host(Path(tmp), "gemma_policy", f'#include "{source.as_posix()}"\n')
+
     def test_gemma4_preflight_and_ple(self):
         # Exercise the actual graph helpers and GGUF directory without a SYCL context.
         graph = (ARCANE / "src/models/gemma4_graph.hpp").read_text(encoding="utf-8")
