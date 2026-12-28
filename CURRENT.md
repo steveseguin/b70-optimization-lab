@@ -1,5 +1,9 @@
 # Current Workspace State
 
+- Dec 28 (UTC) **[Windows Xe1 Desktop chat on the 265K](notes/windows-xe-lpg/2026-12-27-interactive-closeout.md).** E4B gave the first answer text in about one second after load. The separate Qwen4-35B test worker matched 95/95 reference IDs, restored a 101-token prompt exactly and answered four short Desktop turns in 0.87–1.26 s to first text. Greedy text only, 512-token context. Gemma 12B retained the image on follow-up. The standard worker still excludes Qwen4. [Measurements](data/2026-12-27-xe1-focused-chat.json)
+  - models: Codex
+  - playbook: no-change(existing exact-token and paired timing rules apply)
+
 - Dec 27 (UTC) **Wave-48 — DeepSeek-V4.1-Flash-1214 1-TU (`mla_moe_tu.o`) — `RaggedH64V3Kernel` Gather-K / Transposed-V DPAS + `16h×1t / 16h×32d` Split (`0-ULP` Balanced `P2048 +3.71% / -30.2 ms`, `P4096 +2.85% / -38.8 ms`, `P8192 +2.61% / -63.8 ms`, Exact 64-Token SHAs!) + Track B `LlPfFastQ8/Q5 V2` Empirical NO-GO Revert:**
   - models: opus=W48 kimi=W48 astra=W48 carbon=W48
   - playbook: updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)

@@ -2,6 +2,8 @@
 
 | Idea | Result | Evidence | Re-open when |
 | --- | --- | --- | --- |
+| Shrink Qwen4 staged uploads to 1–2 MiB on the 265K | Both serial and overlapped uploads lost to the 16 MiB control. Median wall speedups were 0.68–0.89× across these settings. | [Completed blocks](../../data/2026-12-27-xe1-focused-chat.json) | A different upload mechanism reduces per-chunk overhead. |
+| Reserve 1,024 tokens for every previously seen local image | This dropped a small red picture before the follow-up, leaving only 20 prompt tokens. The measured count retained 125 tokens and the correct answer. | [Desktop tests](2026-12-27-interactive-closeout.md#what-worked) | The worker can expose exact picture counts before registration for the active model. |
 | Materialize the full Qwen4-35B mapped weight view as well as the GPU copy | The mapped control left less than 0.5 GB available. Reading directly into the 16 MiB stage halved peak process memory. | [Qwen4 checks](2026-12-27-optimization-closeout.md#what-worked) | The upload mechanism changes or a larger host has ample free memory and commit. |
 | Replace the Qwen4 Q6_K output projection with narrower rows alone | Single-token widths 1, 2 and 4 matched the outputs but each lost five of five paired trials to the current kernel. | [417 MB head](../../data/2026-12-27-xe1-qwen4-head.json) | Revisit after a change in arithmetic, layout, traffic or compiler. |
 | Use the experimental batched FP32 CPU path as the only Qwen4 oracle | The 13-token arithmetic prompt produced repeated invalid text. Serial FP32 matched all 64 GPU IDs. Stock activation quantization differed on two prompts. | [Controls](../../data/2026-12-27-xe1-qwen4-probe.json) | The CPU batching discrepancy is explained and fixed. |
