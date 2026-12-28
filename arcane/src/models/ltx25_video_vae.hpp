@@ -765,6 +765,30 @@ struct Ltx25VaeSlice {
     size_t first = 0, rows = 0;         // tokens
 };
 
+// Na3dXmx64Kernel: one thread computes 8 queries of one head, 2 rows by 4 columns of a frame, and reads the keys of one window
+// row with a single 16-row load.
+inline constexpr int kLtx25Na3dRows = 2, kLtx25Na3dCols = 4, kLtx25Na3dKeys = 16;
+
+// Whether that kernel can take a launch; the SPMD kernels take the rest. kw is the window width after clipping to the grid, and
+// qkv the bitwise OR of the three addresses.
+constexpr bool ltx25_na3d_use_xmx(int head_dim, int kw, const Ltx25VaeSlice& s, uintptr_t qkv, uintptr_t out) {
+    if (head_dim != 64 || kw <= 0 || kLtx25Na3dCols + kw - 1 > kLtx25Na3dKeys ||
+        s.grid[0] <= 0 || s.grid[1] <= 0 || s.grid[2] <= 0 || s.rows <= 0) return false;
+    const size_t per_frame = static_cast<size_t>(s.grid[1]) * static_cast<size_t>(s.grid[2]);
+    return s.first % per_frame == 0 && s.rows % per_frame == 0 && qkv % 64 == 0 && out % 16 == 0;
+}
+
+// Its threads: head and frame, then query tiles down and across. A work-group stays inside one head and frame, where the
+// windows overlap most, and has at most 16 threads.
+struct Ltx25Na3dGrid {
+    std::array<size_t, 3> global{}, local{};
+};
+constexpr Ltx25Na3dGrid ltx25_na3d_grid(int heads, const Ltx25VaeSlice& s) {
+    const size_t height = static_cast<size_t>(s.grid[1]), width = static_cast<size_t>(s.grid[2]);
+    const size_t down = (height + kLtx25Na3dRows - 1) / kLtx25Na3dRows, across = (width + kLtx25Na3dCols - 1) / kLtx25Na3dCols;
+    return {{static_cast<size_t>(heads) * (s.rows / (height * width)), down, across}, {1, vid::local_size(down, 4), vid::local_size(across, 4)}};
+}
+
 namespace detail {
 template <class Fn>
 void each_vae_slice(const std::array<int, 3>& grid, int step, Fn&& fn) {
@@ -1137,7 +1161,7 @@ inline Ltx25VideoVaeMemory plan_ltx25_video_vae(const Ltx25VideoVaeConfig& c, co
 #ifndef B70_SHARED_HOST_ONLY
 
 // ---------------------------------------------------------------------------------------------------------------------
-// GPU kernels: 7 (Na3dKernel counts twice). The linear layers run on the BF16 XMX GEMM of xe2_video_ops.hpp.
+// GPU kernels: 8 (Na3dKernel counts twice). The linear layers run on the BF16 XMX GEMM of xe2_video_ops.hpp.
 // ---------------------------------------------------------------------------------------------------------------------
 namespace vae_gpu {
 
@@ -1307,6 +1331,139 @@ struct Na3dKernel : HeadKernel {
             y[2 * pair] = f32_to_bf16(a[i] * inv_sum);
             y[2 * pair + 1] = f32_to_bf16(b[i] * inv_sum);
         }
+    }
+};
+
+// The same attention for head_dim 64 on XMX, after BidirAttnKernel<64>: see ltx25_na3d_use_xmx() and ltx25_na3d_grid(). Q, K and
+// V are read in place, [tokens][heads][64] BF16. A 2D surface is one head of one grid row: `width` rows of 128 bytes. The
+// window is walked one (frame, row) line at a time with an online FP32 softmax. The 8 queries share every load, so a line and a
+// column range cover the union of their windows and each query masks the keys outside its own. No SLM and no barrier.
+// VaeQkvKernel has already multiplied Q by 1 / sqrt(64), so the scores are not scaled here.
+struct Na3dXmx64Kernel : vid::gpu::EsimdKernel {
+    using bf = vid::gpu::bf;
+    static constexpr int BH = kLtx25Na3dRows, BW = kLtx25Na3dCols, BQ = BH * BW, BK = kLtx25Na3dKeys, HD = 64, kTiles = HD / 16;
+    static_assert(BQ == 8 && BK == 16);
+
+    const bf *q, *k, *v;
+    uint16_t* out;                      // [slice frames][height][width][heads][64]
+    int first_frame, slice_frames, heads;
+    int frames, height, width;          // the grid
+    int kt, kh, kw;                     // the window, at most the grid
+
+    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
+        namespace es = vid::gpu::es;
+        namespace esx = vid::gpu::esx;
+        namespace xmx = vid::gpu::xmx;
+        const int id = static_cast<int>(it.get_global_id(0)), head = id / slice_frames, frame = id % slice_frames;
+        const int t = first_frame + frame, h = static_cast<int>(it.get_global_id(1)) * BH, w = static_cast<int>(it.get_global_id(2)) * BW;
+        const unsigned row_bytes = HD * 2u - 1u, last_row = static_cast<unsigned>(width) - 1u;        // 2D surfaces are minus-1 encoded
+        const unsigned pitch = static_cast<unsigned>(heads * HD) * 2u - 1u;
+
+        // A query past the bottom edge repeats the last row, and one past the right edge reads as zero. Neither is stored.
+        const int h_next = h + 1 < height ? h + 1 : h;
+        es::simd<bf, 128 * kTiles> query;
+#pragma unroll
+        for (int y = 0; y < BH; ++y) {
+            const bf* from = q + line(t, y == 0 ? h : h_next, head);
+#pragma unroll
+            for (int c = 0; c < kTiles; ++c)
+                query.template select<16 * BW, 1>(c * 128 + y * 16 * BW) =
+                    esx::lsc_load_2d<bf, 16, BW, 1, false, false>(from, row_bytes, last_row, pitch, c * 16, w);
+        }
+
+        // Window starts never decrease, so the first query has the lowest and the last one the highest.
+        const int t0 = ltx25_na_window_start(t, kt, frames), w0 = ltx25_na_window_start(w, kw, width);
+        const int h0 = ltx25_na_window_start(h, kh, height), h1 = ltx25_na_window_start(h_next, kh, height);
+        const es::simd<int32_t, BK> lanes(0, 1);
+        es::simd<uint16_t, BW * BK> inside;         // 1 where key column w0 + lane is in the window of a query column
+#pragma unroll
+        for (int x = 0; x < BW; ++x) {
+            const int from = ltx25_na_window_start(w + x < width ? w + x : width - 1, kw, width) - w0, to = from + kw;
+            es::simd<uint16_t, BK> in = uint16_t{1};
+            in.merge(uint16_t{0}, lanes < from);
+            in.merge(uint16_t{0}, lanes >= to);
+            inside.template select<BK, 1>(x * BK) = in;
+        }
+
+        constexpr float kLowest = std::numeric_limits<float>::lowest();
+        es::simd<float, 128 * kTiles> acc = 0.0f;
+        es::simd<float, BQ> top = kLowest, sum = 0.0f;
+        for (int f = t0; f < t0 + kt; ++f)
+            for (int row = h0; row < h1 + kh; ++row) {
+                const size_t at = line(f, row, head);
+                // Keys past the end of the grid row read as zero and are masked.
+                es::simd<float, 128> score = 0.0f;
+#pragma unroll
+                for (int c = 0; c < kTiles; ++c) {
+                    es::simd<uint32_t, 128> pairs = esx::lsc_load_2d<uint32_t, 8, BK, 1, true, false>(
+                        reinterpret_cast<const uint32_t*>(k + at), row_bytes, last_row, pitch, c * 8, w0);
+                    const es::simd<bf, 256> keys = pairs.template bit_cast_view<bf>();
+                    const es::simd<bf, 128> queries = query.template select<128, 1>(c * 128);
+                    score = xmx::dpas<8, 8, float>(score, keys, queries);
+                }
+
+                // A key counts when inside >= need. 2 masks the whole line for the query row whose window does not have it.
+                const uint16_t need_first = row < h0 + kh ? 1 : 2, need_second = row >= h1 ? 1 : 2;
+                es::simd<float, 128> prob;
+                es::simd<float, BQ> keep;
+#pragma unroll
+                for (int r = 0; r < BQ; ++r) {
+                    const es::simd<uint16_t, BK> in = inside.template select<BK, 1>(r % BW * BK);
+                    const es::simd_mask<BK> drop = in < (r < BW ? need_first : need_second);
+                    es::simd<float, BK> s = score.template select<BK, 1>(r * BK);
+                    s.merge(kLowest, drop);
+                    const float before = top[r];
+                    const float largest = es::hmax<float>(s);
+                    const float now = largest > before ? largest : before;
+                    const float shrink = now == before ? 1.0f : static_cast<float>(es::exp(before - now));
+                    es::simd<float, BK> p = es::exp(s - now);
+                    p.merge(0.0f, drop);
+                    const float total = es::reduce<float>(p, std::plus<>());
+                    sum[r] = sum[r] * shrink + total;
+                    top[r] = now;
+                    keep[r] = shrink;
+                    prob.template select<BK, 1>(r * BK) = p;
+                }
+                if ((keep != 1.0f).any()) {
+#pragma unroll
+                    for (int r = 0; r < BQ; ++r) {
+                        const float shrink = keep[r];
+#pragma unroll
+                        for (int c = 0; c < kTiles; ++c) acc.template select<16, 1>(c * 128 + r * 16) *= shrink;
+                    }
+                }
+
+                // Two BF16 parts carry 16 bits of each probability; one part alone would lose about 0.2% per term.
+                const es::simd<bf, 128> p_hi = es::convert<bf>(prob);
+                prob -= es::convert<float>(p_hi);
+                const es::simd<bf, 128> p_lo = es::convert<bf>(prob);
+#pragma unroll
+                for (int c = 0; c < kTiles; ++c) {
+                    const es::simd<bf, 256> values = esx::lsc_load_2d<bf, 16, BK, 1, false, true>(v + at, row_bytes, last_row, pitch, c * 16, w0);
+                    es::simd<float, 128> s = acc.template select<128, 1>(c * 128);
+                    s = xmx::dpas<8, 8, float>(s, values, p_hi);
+                    s = xmx::dpas<8, 8, float>(s, values, p_lo);
+                    acc.template select<128, 1>(c * 128) = s;
+                }
+            }
+
+#pragma unroll
+        for (int r = 0; r < BQ; ++r) {
+            if (h + r / BW >= height || w + r % BW >= width) continue;
+            const float sr = static_cast<float>(sum[r]);
+            const float inv_sum = (sr > 0.0f && sr <= 3.4e38f) ? (1.0f / sr) : 0.0f;
+            uint16_t* y = out + line(frame, h + r / BW, head) + static_cast<size_t>(w + r % BW) * static_cast<size_t>(heads * HD);
+#pragma unroll
+            for (int c = 0; c < kTiles; ++c) {
+                const es::simd<float, 16> x = acc.template select<16, 1>(c * 128 + r * 16);
+                vid::gpu::store_activated<uint16_t, vid::Activation::None>(y + c * 16, x * inv_sum);
+            }
+        }
+    }
+
+    // First element of a head in line (frame, row) of the grid.
+    ESIMD_INLINE size_t line(int frame, int row, int head) const SYCL_ESIMD_FUNCTION {
+        return (static_cast<size_t>(frame * height + row) * static_cast<size_t>(width) * static_cast<size_t>(heads) + static_cast<size_t>(head)) * HD;
     }
 };
 
@@ -1546,8 +1703,21 @@ private:
                                                            1.0f / std::sqrt(static_cast<float>(hd)), r.net_.cfg.norm_eps});
         }
         void attention(const Ltx25VaeBlock& b, const Ltx25VaeSlice& s, const Buffers& buf, uint16_t* out) {
-            if (r.net_.cfg.head_dim <= 64) attention_slots<2>(b, s, buf, out);
+            const uintptr_t qkv = reinterpret_cast<uintptr_t>(buf.q) | reinterpret_cast<uintptr_t>(buf.k) | reinterpret_cast<uintptr_t>(buf.v);
+            if (ltx25_na3d_use_xmx(r.net_.cfg.head_dim, std::min(b.kernel[2], s.grid[2]), s, qkv, reinterpret_cast<uintptr_t>(out))) attention_xmx(b, s, buf, out);
+            else if (r.net_.cfg.head_dim <= 64) attention_slots<2>(b, s, buf, out);
             else attention_slots<8>(b, s, buf, out);
+        }
+        void attention_xmx(const Ltx25VaeBlock& b, const Ltx25VaeSlice& s, const Buffers& buf, uint16_t* out) {
+            using Kernel = vae_gpu::Na3dXmx64Kernel;
+            const std::array<int, 3>& g = s.grid;
+            const size_t per_frame = static_cast<size_t>(g[1]) * static_cast<size_t>(g[2]);
+            const int heads = b.dim / Kernel::HD;
+            const Ltx25Na3dGrid n = ltx25_na3d_grid(heads, s);
+            const auto bits = [](const uint32_t* p) { return reinterpret_cast<const Kernel::bf*>(p); };
+            r.q_.parallel_for(sycl::nd_range<3>({n.global[0], n.global[1], n.global[2]}, {n.local[0], n.local[1], n.local[2]}),
+                              Kernel{{}, bits(buf.q), bits(buf.k), bits(buf.v), out, static_cast<int>(s.first / per_frame), static_cast<int>(s.rows / per_frame), heads,
+                                     g[0], g[1], g[2], std::min(b.kernel[0], g[0]), std::min(b.kernel[1], g[1]), std::min(b.kernel[2], g[2])});
         }
         template <int Slots>
         void attention_slots(const Ltx25VaeBlock& b, const Ltx25VaeSlice& s, const Buffers& buf, uint16_t* out) {

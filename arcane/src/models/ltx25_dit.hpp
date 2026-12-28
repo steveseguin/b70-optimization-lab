@@ -164,7 +164,8 @@ struct Ltx25AttnWeights {
     const uint16_t* k_norm = nullptr;
 };
 
-// Pointers into one allocation, on the host or on a card. Every tensor is BF16; the matrices share one layout.
+// Pointers into one allocation, on the host or on a card. Every tensor is BF16; the matrices have the layout `layout`, except
+// for ff_in: see ltx25_ff_in_layout().
 struct Ltx25AvBlockWeights {
     Ltx25AttnWeights attn1, attn2, audio_attn1, audio_attn2, audio_to_video, video_to_audio;
     Ltx25Linear ff_in, ff_out, audio_ff_in, audio_ff_out;
@@ -184,11 +185,19 @@ struct Ltx25BlockTensor {
     Ltx25TensorKind kind;
     int rows, cols;                 // rows = 1 for a vector
     const uint16_t** slot;
+    vid::WeightLayout packed = vid::WeightLayout::Vnni16;       // of this matrix in a Vnni16 model
 
     std::vector<int64_t> shape() const {
         return kind == Ltx25TensorKind::Vector ? std::vector<int64_t>{cols} : std::vector<int64_t>{rows, cols};
     }
 };
+
+// The layout of the video ff_in in a model of layout `layout`. Above 4096 outputs the GEMM walks its output tiles in the outer
+// dimension (gemm_grid), and there reading row-major weights with transposing 2D loads is faster than reading packed tiles. The
+// other wide case, the audio ff_in, and every other matrix stay packed: a row-major ff_out was measured to be slower.
+inline vid::WeightLayout ltx25_ff_in_layout(const Ltx25AvBlockConfig& c, vid::WeightLayout layout) {
+    return c.v_ff() > 4096 ? vid::WeightLayout::RowMajor : layout;
+}
 
 // The block's tensors with their expected shapes; `slot` points into `w`.
 inline std::vector<Ltx25BlockTensor> ltx25_av_block_tensors(const Ltx25AvBlockConfig& c, Ltx25AvBlockWeights& w) {
@@ -215,6 +224,7 @@ inline std::vector<Ltx25BlockTensor> ltx25_av_block_tensors(const Ltx25AvBlockCo
     attention("audio_to_video_attn", w.audio_to_video, V, A, c.a_heads, A);
     attention("video_to_audio_attn", w.video_to_audio, A, V, c.a_heads, A);
     linear("ff.net.0.proj", w.ff_in, c.v_ff(), V, c.ff_bias);
+    out[out.size() - (c.ff_bias ? 2 : 1)].packed = ltx25_ff_in_layout(c, vid::WeightLayout::Vnni16);
     linear("ff.net.2", w.ff_out, V, c.v_ff(), c.ff_bias);
     linear("audio_ff.net.0.proj", w.audio_ff_in, c.a_ff(), A, c.audio_ff_bias);
     linear("audio_ff.net.2", w.audio_ff_out, A, c.a_ff(), c.audio_ff_bias);
@@ -267,8 +277,13 @@ inline std::vector<const StTensor*> bind_ltx25_av_block(const SingleSafetensorsF
 // BF16 elements rounded up to a 64-byte boundary.
 inline uint64_t ltx25_align32(uint64_t elems) { return detail::checked_add(elems, 31) / 32 * 32; }
 
+// The layout a tensor is stored in when the model has layout `layout`.
+inline vid::WeightLayout ltx25_stored_layout(const Ltx25BlockTensor& t, vid::WeightLayout layout) {
+    return t.kind == Ltx25TensorKind::Matrix && layout == vid::WeightLayout::Vnni16 ? t.packed : vid::WeightLayout::RowMajor;
+}
+
 inline uint64_t ltx25_stored_elems(const Ltx25BlockTensor& t, vid::WeightLayout layout) {
-    return ltx25_align32(vid::weight_elements(t.kind == Ltx25TensorKind::Matrix ? layout : vid::WeightLayout::RowMajor, t.rows, t.cols));
+    return ltx25_align32(vid::weight_elements(ltx25_stored_layout(t, layout), t.rows, t.cols));
 }
 
 inline uint64_t ltx25_av_block_elems(const Ltx25AvBlockConfig& c, vid::WeightLayout layout) {
@@ -358,7 +373,7 @@ inline Ltx25AvBlockHost load_ltx25_av_block_host(const SingleSafetensorsFile& fi
     for (size_t i = 0; i < want.size(); ++i) {
         const Ltx25BlockTensor& e = want[i];
         uint16_t* const dst = h.storage.data() + at;
-        const bool pack = e.kind == Ltx25TensorKind::Matrix && layout == vid::WeightLayout::Vnni16;
+        const bool pack = ltx25_stored_layout(e, layout) == vid::WeightLayout::Vnni16;
         const size_t cols = static_cast<size_t>(e.cols);
         std::vector<uint16_t> rows;
         h.rounded_table_values += detail::stream_bf16_rows(
@@ -576,13 +591,13 @@ void run_ltx25_av_block(Ops& ops, const Ltx25AvBlockConfig& c, const Ltx25AvBloc
         attend(site, norm, m, dim, s.context, n, context_dim);
         ops.residual(x, norm, ada(table, 8, t, 8, 9, dim), m, dim, true);
     };
-    const auto feed_forward = [&](uint16_t* x, uint16_t* norm, int m, int dim, int hidden, const Ltx25Linear& up,
+    const auto feed_forward = [&](uint16_t* x, uint16_t* norm, int m, int dim, int hidden, const Ltx25Linear& up, vid::WeightLayout up_layout,
                                   const Ltx25Linear& down, const uint16_t* table, const Ltx25Timestep& t) {
         ops.adaln(x, norm, ada(table, 4, t, 4, 9, dim), ada(table, 3, t, 3, 9, dim), m, dim, c.ada_eps, true);
         for (int first = 0; first < m; first += s.ff_rows) {
             const int rows = std::min(s.ff_rows, m - first);
             uint16_t* const part = norm + static_cast<size_t>(first) * static_cast<size_t>(dim);
-            gemm(part, up, s.ff, rows, hidden, dim, vid::Activation::GeluTanh);
+            ops.gemm(part, vid::Bf16Weights{up.w, up_layout}, up.b, s.ff, rows, hidden, dim, vid::Activation::GeluTanh);
             gemm(s.ff, down, part, rows, dim, hidden, vid::Activation::None);
         }
         ops.residual(x, norm, ada(table, 5, t, 5, 9, dim), m, dim, false);
@@ -618,8 +633,8 @@ void run_ltx25_av_block(Ops& ops, const Ltx25AvBlockConfig& c, const Ltx25AvBloc
             ops.residual(in.ax, s.a_norm, ada(w.ca_audio_table, 4, in.a_cross_gate, 0, 1, A), ma, A, false);
         }
     }
-    feed_forward(in.vx, s.v_norm, mv, V, c.v_ff(), w.ff_in, w.ff_out, w.scale_shift_table, in.v_time);
-    if (audio) feed_forward(in.ax, s.a_norm, ma, A, c.a_ff(), w.audio_ff_in, w.audio_ff_out, w.audio_scale_shift_table, in.a_time);
+    feed_forward(in.vx, s.v_norm, mv, V, c.v_ff(), w.ff_in, ltx25_ff_in_layout(c, w.layout), w.ff_out, w.scale_shift_table, in.v_time);
+    if (audio) feed_forward(in.ax, s.a_norm, ma, A, c.a_ff(), w.audio_ff_in, w.layout, w.audio_ff_out, w.audio_scale_shift_table, in.a_time);
 }
 
 struct Ltx25CpuOps {
@@ -699,7 +714,7 @@ struct Ltx25GpuOps {
 };
 
 struct Ltx25AvRunnerOptions {
-    bool prepack = true;                                    // VNNI tiles instead of row-major matrices; same size at 22B
+    bool prepack = true;                                    // VNNI tiles, except ltx25_ff_in_layout(); same size at 22B
     size_t upload_chunk = kLtx25UploadChunk;                // staging per copy, at most 16 MiB
     uint64_t vram_reserve_bytes = uint64_t{1} << 30;
 };
@@ -847,7 +862,7 @@ private:
         const QueueDrain load_drain(q_);  // after host_stage: drains before it is freed
         for (size_t i = 0; i < want.size(); ++i) {
             const Ltx25BlockTensor& e = want[i];
-            const bool pack = e.kind == Ltx25TensorKind::Matrix && layout == vid::WeightLayout::Vnni16;
+            const bool pack = ltx25_stored_layout(e, layout) == vid::WeightLayout::Vnni16;
             rounded_ += detail::stream_bf16_rows(file, *have[i], e, pack ? 16 : 1, chunk, [&](int first, int count, const std::byte* src) {
                 const size_t cols = static_cast<size_t>(e.cols), bytes = static_cast<size_t>(count) * cols * 2;
                 std::memcpy(host_stage.data(), src, bytes);

@@ -293,7 +293,7 @@ size_t load_ltx25_tensors(const SingleSafetensorsFile& file, const std::string& 
                           vid::WeightLayout layout, size_t chunk, uint16_t* mem, Put&& put, const std::function<void()>& drain = {}) {
     size_t rounded = 0;
     for (const Ltx25BlockTensor& e : want) {
-        const bool pack = e.kind == Ltx25TensorKind::Matrix && layout == vid::WeightLayout::Vnni16;
+        const bool pack = ltx25_stored_layout(e, layout) == vid::WeightLayout::Vnni16;
         rounded += stream_bf16_rows(file, file.require(prefix + e.name), e, pack ? 16 : 1, chunk,
                                     [&](int first, int rows, const std::byte* src) { put(mem, e, pack, first, rows, src); }, drain);
         *e.slot = mem;

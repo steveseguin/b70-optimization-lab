@@ -5,7 +5,7 @@
 // The three model parts sit behind abstract backends, each made by a factory in its own translation unit:
 //   Ltx25TextBackend   ltx25_tu.cpp        Gemma-4 12B text encoder
 //   Ltx25DitBackend    ltx25_dit_tu.cpp    48-block transformer
-//   Ltx25AuxBackend    ltx25_vae_tu.cpp    latent upscaler, video VAE, audio VAE
+//   Ltx25AuxBackend    ltx25_upscaler_audio_tu.cpp    latent upscaler, audio VAE; ltx25_video_vae_tu.cpp    video VAE
 // A caller needs only this header and <sycl/sycl.hpp>, and compiles no kernel. The names here differ from those of the model
 // headers, so both can be included together.
 //
@@ -66,7 +66,7 @@ struct Ltx25E2eClip {
 // The largest clip a transformer backend takes.
 struct Ltx25E2eDitLimits {
     int frames = 0, v_tokens = 0, a_tokens = 0;     // latent frames, video tokens, audio tokens
-    int ff_rows = 1024;                             // rows per feed-forward launch, as in the Wave-55 live run
+    int ff_rows = 1216;                             // rows per feed-forward launch: stage B of the default clip in one pass
 };
 
 struct Ltx25E2eConfig {
@@ -683,7 +683,8 @@ std::unique_ptr<Ltx25DitBackend> make_ltx25_dit_backend(const std::string& path,
                                                         const Ltx25E2eDitLimits& limits, int max_context_tokens = 1024,
                                                         uint64_t vram_reserve_bytes = uint64_t{1} << 30);
 
-// ltx25_vae_tu.cpp. With `sequential`, each model is loaded when a call needs it and replaces the one before it.
+// ltx25_upscaler_audio_tu.cpp, which needs ltx25_video_vae_tu.cpp. With `sequential`, each model is loaded when a call needs it
+// and replaces the one before it.
 std::unique_ptr<Ltx25AuxBackend> make_ltx25_aux_backend(const std::string& upscaler_path, const std::string& video_vae_path,
                                                         const std::string& audio_vae_path, const sycl::device& device, const Ltx25E2eGrid& stage_a_grid,
                                                         const Ltx25E2eGrid& stage_b_grid, int audio_latent_frames,

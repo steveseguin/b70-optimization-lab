@@ -891,6 +891,37 @@ static void test_block() {
     CHECK_THROWS(std::invalid_argument, "limits are out of range", run(row, 0, keep));
 }
 
+// In a packed model only the video ff_in stays row-major, and only above 4096 outputs.
+static void test_ff_in_layout() {
+    using vid::WeightLayout;
+    Ltx25AvBlockWeights unused;
+    std::vector<std::string> row_major;
+    for (const Ltx25BlockTensor& t : ltx25_av_block_tensors(Ltx25AvBlockConfig{}, unused))
+        if (t.kind == Ltx25TensorKind::Matrix && ltx25_stored_layout(t, WeightLayout::Vnni16) == WeightLayout::RowMajor) row_major.push_back(t.name);
+    CHECK(row_major == std::vector<std::string>{"ff.net.0.proj.weight"});
+
+    TinyBlock tiny;
+    CHECK(ltx25_ff_in_layout(tiny.cfg, WeightLayout::Vnni16) == WeightLayout::Vnni16);
+    tiny.cfg.n_blocks = 1;
+    tiny.cfg.ff_mult = 33;          // 4224 outputs
+    for (const bool bias : {false, true}) {
+        tiny.cfg.ff_bias = bias;
+        const TempFile tmp(tiny_checkpoint(tiny.cfg));
+        const SingleSafetensorsFile file(tmp.path);
+        const Ltx25AvBlockHost row = load_ltx25_av_block_host(file, tiny.cfg, 0);
+        const Ltx25AvBlockHost packed = load_ltx25_av_block_host(file, tiny.cfg, 0, WeightLayout::Vnni16);
+        const size_t elems = 4224 * 128;
+        CHECK(std::equal(row.weights.ff_in.w, row.weights.ff_in.w + elems, packed.weights.ff_in.w));
+        CHECK(!std::equal(row.weights.ff_out.w, row.weights.ff_out.w + elems, packed.weights.ff_out.w));
+        const auto run = [&](const Ltx25AvBlockHost& h) {
+            std::pair<Bits, Bits> x{tiny.vx, tiny.ax};
+            run_av_block_cpu_ref(tiny.cfg, h.weights, tiny.inputs(x.first, x.second), tiny.rope);
+            return x;
+        };
+        CHECK(run(packed) == run(row));
+    }
+}
+
 static void test_config() {
     const auto parse = [](const std::string& transformer) {
         Writer w;
@@ -966,6 +997,7 @@ int main() {
     test_loading();
     test_block_rope();
     test_block();
+    test_ff_in_layout();
     std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
     return g_failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

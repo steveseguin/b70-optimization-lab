@@ -837,6 +837,26 @@ static void test_windows() {
         }
     CHECK(same);
 
+    // Na3dXmx64Kernel: up to a window of 13, one 16-key load holds the windows of 4 neighboring columns, also at the borders.
+    bool fits = true;
+    for (int width = 1; width <= 40; ++width)
+        for (int kernel = 1; kernel <= 13; ++kernel) {
+            const std::vector<int> s = starts(width, kernel);
+            for (int w = 0; w < width; ++w) {
+                const int from = s[static_cast<size_t>(w)] - s[static_cast<size_t>(w / kLtx25Na3dCols * kLtx25Na3dCols)];
+                fits = fits && from >= 0 && from + std::min(kernel, width) <= kLtx25Na3dKeys;
+            }
+        }
+    CHECK(fits);
+    const Ltx25VaeSlice slice{{7, 5, 6}, 60, 90}, bad_first{{7, 5, 6}, 61, 90}, bad_rows{{7, 5, 6}, 60, 89};
+    CHECK(ltx25_na3d_use_xmx(64, 13, slice, 64, 16) && ltx25_na3d_use_xmx(64, 1, slice, 128, 48));
+    CHECK(!ltx25_na3d_use_xmx(64, 14, slice, 64, 16) && !ltx25_na3d_use_xmx(128, 11, slice, 64, 16) && !ltx25_na3d_use_xmx(32, 11, slice, 64, 16));
+    CHECK(!ltx25_na3d_use_xmx(64, 11, bad_first, 64, 16) && !ltx25_na3d_use_xmx(64, 11, bad_rows, 64, 16));
+    CHECK(!ltx25_na3d_use_xmx(64, 11, slice, 32, 16) && !ltx25_na3d_use_xmx(64, 11, slice, 64, 8));
+    const Ltx25Na3dGrid odd = ltx25_na3d_grid(4, slice), full = ltx25_na3d_grid(4, Ltx25VaeSlice{{145, 64, 64}, 0, 16384});
+    CHECK((odd.global == std::array<size_t, 3>{12, 3, 2}) && (odd.local == std::array<size_t, 3>{1, 1, 2}));
+    CHECK((full.global == std::array<size_t, 3>{16, 32, 16}) && (full.local == std::array<size_t, 3>{1, 4, 4}));
+
     // The attention itself, on grids below, at and above the kernel, with 1 to 4 heads.
     struct Case {
         std::array<int, 3> grid, kernel;

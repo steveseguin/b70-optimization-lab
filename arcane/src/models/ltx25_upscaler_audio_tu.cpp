@@ -1,16 +1,16 @@
-// models/ltx25_vae_tu.cpp — compiles the LTX 2.5 latent upscaler, video VAE and audio VAE and their end-to-end backend.
-// Independent of every other model TU; not in the build scripts yet.
+// models/ltx25_upscaler_audio_tu.cpp — compiles the LTX 2.5 latent upscaler and audio VAE, and the end-to-end backend over them
+// and the video VAE of ltx25_video_vae_tu.cpp. Independent of every other model TU; not in the build scripts yet.
 //
-// Device kernels: 29 ELF kernels in NEO 26.44 AOT (28 user kernels + 1 SYCL helper; below the limit of fewer than 30 per TU).
+// Device kernels: 22 expected (21 user kernels + 1 SYCL helper; the limit is fewer than 30 per TU). The Wave-56A binary, with
+// the same kernels, had 22.
 //   xe2_video_ops.hpp    6   XmxGemm x4 (activation, layout), SpmdGemm x2 (layout)
 //   ltx25_upscaler.hpp   5   Patch<uint16_t>, GroupStats, GroupJoin, GroupNormSilu, PixelShuffle
 //   ltx25_audio_vae.hpp 10   Patch<float>, XmxFp32Gemm, OverlapAdd, Snake, PixelNormSilu, Accumulate, JoinMel, LowWave, LogMel,
 //                            HighWave
-//   ltx25_video_vae.hpp  7   VaePreNorm, VaeQkv, Na3d<2>, Na3d<8>, VaeSwiGlu, VaeShuffle, VaeStep
-// The binaries of Wave-56A (the first three rows, 22) and Wave-56B (rows 1, 2 and 4, 19) agree with this list.
+// Do not include ltx25_video_vae.hpp here: it would add its kernels to this TU.
 #include "ltx25_audio_vae.hpp"
 #include "ltx25_e2e.hpp"
-#include "ltx25_video_vae.hpp"
+#include "ltx25_video_vae_handle.hpp"
 
 namespace b70::ltx25 {
 
@@ -20,35 +20,23 @@ namespace {
 
 Ltx25LatentGrid latent_grid(const Ltx25E2eGrid& g) { return {g.frames, g.height, g.width}; }
 
-// The latent statistics, read on the host: normalizing must work while the decoder itself is not loaded.
-Ltx25LatentStats read_stats(const SingleSafetensorsFile& file, const Ltx25VideoVaeConfig& config) {
-    (void)check_ltx25_video_vae_schema(file, config);
-    Ltx25VideoVaeNet net(config);
-    const uint64_t bytes = ltx25_video_vae_conditioning_bytes(config);
-    std::vector<uint16_t> small(static_cast<size_t>(bytes / 2));
-    detail::HostWriter host(small.data(), bytes);
-    detail::load_vae_conditioning(file, net, host);
-    return detail::vae_stats(net);
-}
-
 class AuxBackend final : public Ltx25AuxBackend {
 public:
     AuxBackend(const std::string& upscaler_path, const std::string& video_vae_path, const std::string& audio_vae_path, const sycl::device& device,
                const Ltx25E2eGrid& grid_a, const Ltx25E2eGrid& grid_b, int audio_frames, uint64_t reserve, bool sequential)
-        : upscaler_file_(upscaler_path), video_file_(video_vae_path), audio_file_(audio_vae_path),
-          video_config_(ltx25_video_vae_config_from_metadata(video_file_)), stats_(read_stats(video_file_, video_config_)), grid_a_(grid_a), grid_b_(grid_b),
-          audio_frames_(audio_frames), reserve_(reserve), sequential_(sequential), loaded_(std::make_unique<Loaded>(device)) {
+        : upscaler_file_(upscaler_path), video_file_(video_vae_path), audio_file_(audio_vae_path), stats_(read_ltx25_video_vae_stats(video_file_)),
+          grid_a_(grid_a), grid_b_(grid_b), audio_frames_(audio_frames), reserve_(reserve), sequential_(sequential),
+          loaded_(std::make_unique<Loaded>(device)) {
         if (sequential_) return;
         (void)upscaler();
         (void)audio();
         (void)video();
     }
 
-    int video_in_channels() const override { return video_config_.in_channels; }
+    int video_in_channels() const override { return stats_.in_channels; }
 
-    // BF16 at every step, as ComfyUI does it: both models cast the latent to their own dtype first.
-    void un_normalize_video_latent(std::span<const float> in, std::span<float> out) const override { stats_.un_normalize<uint16_t>(in, out); }
-    void normalize_video_latent(std::span<const float> in, std::span<float> out) const override { stats_.normalize<uint16_t>(in, out); }
+    void un_normalize_video_latent(std::span<const float> in, std::span<float> out) const override { stats_.un_normalize(in, out); }
+    void normalize_video_latent(std::span<const float> in, std::span<float> out) const override { stats_.normalize(in, out); }
 
     void upscale_video_latent(std::span<const float> in_unnorm, std::span<float> out_unnorm, const Ltx25E2eGrid& grid) override {
         if (!loaded_) throw std::logic_error("LTX 2.5 aux backend: unloaded");
@@ -61,10 +49,8 @@ public:
                       Ltx25E2eVideoTimings* timings) override {
         if (!loaded_) throw std::logic_error("LTX 2.5 aux backend: unloaded");
         loaded_->async_latch->throw_if_failed("video_vae entry");
-        Ltx25VideoVaeTimings t;
-        video().forward_with_noise(latent_unnorm, x_t_noise, out_rgb, latent_grid(grid), true, true, timings ? &t : nullptr);
+        video().decode(latent_unnorm, x_t_noise, out_rgb, grid, timings);
         loaded_->async_latch->throw_if_failed("video_vae");
-        if (timings) *timings = {t.upload_ms, t.context_ms, t.diffusion_ms, t.download_ms};
     }
 
     int decode_audio(std::span<const float> audio_latent_norm, int latent_frames, std::span<float> out_stereo_48k, Ltx25E2eAudioTimings* timings) override {
@@ -112,7 +98,7 @@ private:
         sycl::queue queue;                              // destroyed last: it owns the context
         PostFreeDrain post_free;                        // runs after the runners have freed their memory
         std::unique_ptr<Ltx25UpscalerRunner> upscaler;
-        std::unique_ptr<Ltx25VideoVaeRunner> video;
+        std::unique_ptr<Ltx25VideoVaeHandle> video;
         std::unique_ptr<Ltx25AudioVaeRunner> audio;
     };
 
@@ -122,12 +108,19 @@ private:
         if (!loaded_) throw std::logic_error("LTX 2.5 aux backend: unloaded");
         Loaded& l = *loaded_;
         if (!(l.*slot)) {
+            l.async_latch->throw_if_failed("aux load entry");
             if (sequential_) {
+                const uint64_t fail_before = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
                 l.upscaler.reset();
                 l.video.reset();
                 l.audio.reset();
+                const uint64_t fail_after = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
+                l.async_latch->throw_if_failed("aux sequential replace");
+                if (fail_after != fail_before)
+                    throw std::runtime_error("LTX 2.5 aux backend: drain or device free failed during sequential replacement");
             }
             l.*slot = make(l.queue);
+            l.async_latch->throw_if_failed("aux load");
         }
         return *(l.*slot);
     }
@@ -138,12 +131,8 @@ private:
             return std::make_unique<Ltx25UpscalerRunner>(q, upscaler_file_, latent_grid(grid_a_), ltx25_upscaler_config_from_metadata(upscaler_file_), o);
         });
     }
-    Ltx25VideoVaeRunner& video() {
-        return load(&Loaded::video, [&](const sycl::queue& q) {
-            Ltx25VideoVaeOptions o;
-            o.vram_reserve_bytes = reserve_;
-            return std::make_unique<Ltx25VideoVaeRunner>(q, video_file_, latent_grid(grid_b_), video_config_, o);
-        });
+    Ltx25VideoVaeHandle& video() {
+        return load(&Loaded::video, [&](const sycl::queue& q) { return make_ltx25_video_vae_handle(q, video_file_, grid_b_, reserve_); });
     }
     Ltx25AudioVaeRunner& audio() {
         return load(&Loaded::audio, [&](const sycl::queue& q) {
@@ -160,8 +149,7 @@ private:
     }
 
     SingleSafetensorsFile upscaler_file_, video_file_, audio_file_;     // mapped, not read into memory; `sequential` reloads from them
-    Ltx25VideoVaeConfig video_config_;
-    Ltx25LatentStats stats_;
+    Ltx25VideoVaeStats stats_;                                          // on the host: normalizing works while the decoder is not loaded
     Ltx25E2eGrid grid_a_, grid_b_;
     int audio_frames_;
     uint64_t reserve_;

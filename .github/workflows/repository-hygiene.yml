@@ -1183,7 +1183,8 @@ jobs:
           /tmp/test_ltx25_e2e_cpu
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
             arcane/src/models/ltx25_e2e.hpp arcane/src/models/ltx25_loader.hpp \
-            arcane/src/models/ltx25_text_enc.hpp arcane/src/models/ltx25_model.hpp
+            arcane/src/models/ltx25_text_enc.hpp arcane/src/models/ltx25_model.hpp \
+            arcane/src/models/ltx25_video_vae_handle.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest

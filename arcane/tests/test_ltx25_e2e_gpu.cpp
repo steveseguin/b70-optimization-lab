@@ -1,7 +1,7 @@
 // arcane/tests/test_ltx25_e2e_gpu.cpp — Wave-57 decoupled GPU test & live runner harness for LTX 2.5 full E2E audio-video.
 //
 // Decoupled by design: includes ONLY ltx25_e2e.hpp, <sycl/sycl.hpp>, Level-Zero headers and standard C++/POSIX headers.
-// Links separately against ltx25_tu.o, ltx25_dit_tu.o and ltx25_vae_tu.o. This TU compiles ZERO kernels of its own and
+// Links separately against ltx25_tu.o, ltx25_dit_tu.o, ltx25_upscaler_audio_tu.o and ltx25_video_vae_tu.o. This TU compiles ZERO kernels of its own and
 // performs ZERO environment reads. Card identity is gated by strict lowercase canonical PCI BDF BEFORE any context,
 // factory or USM allocation. Host VmHWM is monitored fail-closed against a 2.5 GiB cap and VRAM release is checked from
 // free-memory telemetry after explicit unload + destruction of every backend.

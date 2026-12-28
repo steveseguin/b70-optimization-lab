@@ -741,7 +741,7 @@ void upload_block_weights(const lx::SingleSafetensorsFile& file, const lx::Ltx25
         const lx::Ltx25BlockTensor& e = want[i];
         const lx::StTensor& t = *have[i];
         out.file_stored_bytes += t.bytes;
-        const bool pack = (e.kind == lx::Ltx25TensorKind::Matrix && layout == vid::WeightLayout::Vnni16);
+        const bool pack = (lx::ltx25_stored_layout(e, layout) == vid::WeightLayout::Vnni16);
         uint16_t* const dst_base = out.storage.get() + elem_offset;
         const size_t cols = static_cast<size_t>(e.cols);
         out.rounded_f32_to_bf16 += lx::detail::stream_bf16_rows(
