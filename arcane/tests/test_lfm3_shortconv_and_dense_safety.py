@@ -125,6 +125,8 @@ struct Lfm {
     struct Encoder { int id = 2; int projector_identity() const { return id; } } encoder, *vision_ = &encoder;
     std::map<int, int> picture_index_{{100, 7}};
     std::map<int, Pic> pics_{{7, {100, 3, 2}}};
+    bool tied_emb_q8p_ = false;
+    void print_q8p_banner() {}
     @mode@
     @picture@
 };

@@ -9,6 +9,12 @@ import tempfile
 ARCANE = Path(__file__).resolve().parents[1]
 MODELS = ARCANE / "src/models"
 
+# B70_PROF bookkeeping of forward_chunk, off.
+PROF_STUB = """bool in_prefill_ = false;
+    int prof_prefill_ = 0, prof_decode_ = 0;
+    struct ProfStep { ProfStep(Graph&, int&, int) {} };
+"""
+
 
 def section(source, start, end):
     i = source.index(start)
@@ -20,14 +26,14 @@ def program():
     pool = (ARCANE / "include/runtime/xe2_vmm_kv.hpp").read_text()
     cpp = Path(__file__).with_suffix(".cpp").read_text()
     pieces = {
-        "headers": section(graph, '#include "lfm3_vmm_zero_opt.hpp"', "\n\n"),
+        "headers": section(graph, '#include "lfm3_vmm_zero_opt.hpp"', '#include "lfm3_q8p_moe.hpp"'),
         "lock": section(pool, "        void require_available()", "        State(sycl::queue"),
         "unmap": section(pool, "        void unmap_to(", "        State* pending_next"),
         "counters": section(pool, "    size_t page_size()", "    void* slot_ptr("),
         "release": section(pool, "    size_t release_slot(", "\n};"),
         "reset": section(graph, "    void reset() override", "    int current_pos()"),
         "grow": section(graph, "    void ensure_vmm_kv(", "    void validate_geometry("),
-        "forward": section(graph, "    int32_t forward_chunk(", "    void decode_step_mtp("),
+        "forward": PROF_STUB + section(graph, "    int32_t forward_chunk(", "    void decode_step_mtp("),
     }
     for key, code in pieces.items():
         marker = f"// @{key}@"

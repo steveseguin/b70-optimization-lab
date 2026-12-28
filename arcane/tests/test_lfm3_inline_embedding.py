@@ -68,6 +68,14 @@ void launch_rmsnorm(Queue&, const float*, const float*, float*, int, int, float)
 void launch_gemm(Queue&, int, const uint8_t*, const float*, float*, int, int, int) {}
 void launch_argmax(Queue&, const float*, int, int32_t*) {}
 namespace lfm3_detail { void launch_scale(Queue&, float*, size_t, float) {} }
+// Wave-LFM1: the fixture has a raw embedding, so the planar lookup must never run.
+constexpr int GGML_Q8_0_P = 1008;
+namespace lfm3::q8p_moe {
+struct InlineIds8 { int32_t ids[8]{}; };
+void launch_embed_lookup_q8p(Queue&, const uint8_t*, const int32_t*, float*, int, int, int, InlineIds8 = {}) {
+    throw std::logic_error("unexpected planar embedding lookup");
+}
+}
 void validate_token_ids(const int32_t* ids, int n, int vocab) {
     for (int i = 0; i < n; ++i)
         if (ids[i] < 0 || ids[i] >= vocab) throw std::invalid_argument("bad ID");
@@ -97,6 +105,11 @@ struct Graph : Base {
     static size_t elems(int m, int n) { return static_cast<size_t>(m) * static_cast<size_t>(n); }
     Graph() { d.q.device_tokens = d_tokens; }
     void ensure_vmm_kv(int end_pos) { grown_to = end_pos; }
+    // Wave-LFM1 banner and B70_PROF sections, both off.
+    int q8p_banner_state_ = 0, prof_prefill_ = 0, prof_decode_ = 0, *prof_ = nullptr;
+    void print_q8p_banner() {}
+    struct ProfScope { ProfScope(Queue&, int*) {} void span(const char*) {} };
+    struct ProfStep { ProfStep(Graph&, int&, int) {} };
     // This fixture covers greedy text forwarding, not the JSON mask or sampler.
     struct JsonState { bool stopped() const { return true; } };
     const JsonState* json_engine_ = nullptr;

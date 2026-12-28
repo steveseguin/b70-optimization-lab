@@ -22,6 +22,7 @@
 #include "lfm3_scale_fold.hpp"
 #include "lfm3_vmm_zero_opt.hpp"
 #include "lfm3_vmm_keep_227.hpp"
+#include "lfm3_q8p_moe.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -37,6 +38,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -551,7 +553,7 @@ public:
 
         // DeviceContext owns the static buffers. The optional VMM pool owns its KV pages.
         // Reserve its registry before the first USM allocation, including for constructor unwinding.
-        dev->allocs.reserve(gguf.tensors.size() + 4 * static_cast<size_t>(cfg.n_layers) + 20);
+        dev->allocs.reserve(gguf.tensors.size() + 4 * static_cast<size_t>(cfg.n_layers) + 21);
         std::vector<uint8_t> stage(16u * 1024u * 1024u);
         auto matrix = [&](const std::string& name, int cols, int rows) {
             const auto& ti = gguf.require(name);
@@ -577,7 +579,8 @@ public:
             return dev->upload_f32(ti);
         };
 
-        // lfm2moe expert banks [n_experts][rows][cols], consumed directly by launch_moe_ffn (never repacked).
+        // lfm2moe expert banks [n_experts][rows][cols], read by launch_moe_ffn, or as Q8_0_P by
+        // try_launch_moe_q8p after repack_planar_weights().
         auto experts = [&](const std::string& name, int cols, int rows) {
             const auto& ti = gguf.require(name);
             const size_t ne = static_cast<size_t>(n_experts);
@@ -746,8 +749,20 @@ public:
             d_exp_ids = dev->alloc_dev<int32_t>(elems(MAX_PREFILL_CHUNK, top_k));
             d_exp_wts = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, top_k));
             d_moe_act = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, top_k) * static_cast<size_t>(ff_exp));
+#ifndef B70_XE_LPG
+            if (repacked_experts_ > 0) {
+                // The mode can still change after the load, so the DPAS part depends on the flag only.
+                q8p_moe_scratch_bytes_ = lfm3::q8p_moe::q8p_moe_scratch_bytes(
+                    MAX_PREFILL_CHUNK, top_k, n_experts, ff_exp, cfg.n_embd, /*exact_only=*/!q8p_moe_dpas_env_);
+                q8p_moe_scratch_ = dev->alloc_dev<uint8_t>(q8p_moe_scratch_bytes_);
+            }
+#endif
         }
         reset();
+    }
+
+    ~Lfm3Graph() override {
+        try { prof_report(); } catch (...) {}
     }
 
     void reset() override {
@@ -814,8 +829,10 @@ public:
     // Lossless keeps launch_moe_ffn on its exact-FP32 expert paths (lfm2moe); balanced allows the XMX paths.
     bool set_quality_mode(int mode, int /*speed_topk*/, float /*speed_delta*/) override {
         if (cur_pos || (mode != int(QualityMode::Lossless) && mode != int(QualityMode::Balanced)) ||
-            (q8_kv && mode == int(QualityMode::Lossless))) return false;
+            (q8_kv && mode == int(QualityMode::Lossless)) ||
+            (tied_emb_q8p_ && mode == int(QualityMode::Lossless))) return false;
         quality_mode_ = static_cast<QualityMode>(mode);
+        print_q8p_banner();
         return true;
     }
 
@@ -867,6 +884,7 @@ public:
         return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
     }
     void finish_request() override {
+        prof_report();
 #if defined(B70_HAS_L0_BCS_INTEROP)
         lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
 #endif
@@ -985,6 +1003,13 @@ public:
         HostCacheKey key = hc_glue::make_key(q8_kv);
         // lfm2moe: lossless (exact FP32) and balanced expert paths give different states; dense graphs are unaffected.
         if (leading_dense < cfg.n_layers) key.quality_mode = int(quality_mode_);
+        // decode_wire_req is not used by this graph otherwise. Planar experts sum prompt chunks in another order than
+        // launch_moe_ffn, DPAS rounds the activations, and a planar tied lm_head sums in another order than the raw one.
+        uint32_t planar = 0;
+        if (tied_emb_q8p_) planar |= 1u << 27;
+        if (repacked_experts_ > 0) planar |= 1u << 28;
+        if (q8p_moe_dpas()) planar |= 1u << 29;
+        key.decode_wire_req = static_cast<int32_t>(static_cast<uint32_t>(key.decode_wire_req) | planar);
         return key;
     }
     int hc_ranks() const noexcept { return 1; }
@@ -1065,6 +1090,7 @@ public:
         lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
 #endif
         if (json_engine_ && json_engine_->stopped()) return -1;
+        ProfStep step(*this, in_prefill_ || M > 1 ? prof_prefill_ : prof_decode_, M);
         forward_rows(tokens, M, compute_logits ? 1 : 0, false);
         int32_t next = -1;
         if (compute_logits) {
@@ -1097,9 +1123,13 @@ public:
             return;
         }
         int32_t sampled[kVerifyChunkMax];
+        ProfStep step(*this, prof_decode_, 1);
         if (json_active()) {
             const auto plan = json_verify_plan(batch, nd + 1);
-            if (!plan.rows()) return;
+            if (!plan.rows()) {
+                step.tokens = 0;
+                return;
+            }
             nd = plan.rows() - 1;  // Even a one-row correction goes through the convolution verify window.
             forward_verify_batch(batch, nd + 1, sampled, stop_ids, &plan);
         } else {
@@ -1109,6 +1139,7 @@ public:
         while (accepted < nd && !is_stop(sampled[accepted], stop_ids) &&
                sampled[accepted] == batch[accepted + 1]) ++accepted;
         const int committed = accepted + 1;
+        step.tokens = committed;
         out_tokens.assign(sampled, sampled + committed);
         // At commit C the last DConv inputs occupy window[C .. C+DConv), even when C < DConv.
         lfm3_detail::launch_commit_conv_states(dev->q, conv_states_, verify_windows_, conv_layers_,
@@ -1151,11 +1182,14 @@ private:
             validate_token_ids(tokens, M, cfg.vocab_size);
         }
         ensure_vmm_kv(cur_pos + M);
+        if (q8p_banner_state_ < 0) print_q8p_banner();   // nobody has set a mode
         // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch.
         VerifyScope scope(verify_mode_on() || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);
         const bool inline_tokens = verifying || (inline_logits_embedding && logits_rows && M <= kVerifyChunkMax);
         run_layers(tokens, M, inline_tokens, verifying);
         if (!logits_rows) return;
+        ProfScope prof(dev->q, prof_);
+        prof.span("lm_head");
         const float* x = d_x + elems(M - logits_rows, cfg.n_embd);
         launch_rmsnorm(dev->q, x, output_norm, d_norm, logits_rows, cfg.n_embd, cfg.rms_eps);
         launch_gemm(dev->q, lm_head.type, lm_head.ptr, d_norm, d_logits, cfg.vocab_size, cfg.n_embd, logits_rows);
@@ -1475,6 +1509,21 @@ private:
     }
 
     void submit_token_embedding(const int32_t* tokens, int M, bool inline_tokens) {
+#ifndef B70_XE_LPG
+        if (tok_embd.type == GGML_Q8_0_P) {
+            const auto* w = static_cast<const uint8_t*>(tok_embd.ptr);
+            if (inline_tokens) {
+                lfm3::q8p_moe::InlineIds8 few{};
+                std::copy_n(tokens, M, few.ids);
+                lfm3::q8p_moe::launch_embed_lookup_q8p(dev->q, w, nullptr, d_x, M, cfg.vocab_size, cfg.n_embd, few);
+                return;
+            }
+            dev->q.memcpy(d_tokens, tokens, sizeof(int32_t) * static_cast<size_t>(M));
+            dev->q.wait_and_throw();   // as below
+            lfm3::q8p_moe::launch_embed_lookup_q8p(dev->q, w, d_tokens, d_x, M, cfg.vocab_size, cfg.n_embd);
+            return;
+        }
+#endif
         if (inline_tokens) {
             InlineTokens8 captured{};
             std::copy_n(tokens, M, captured.ids);
@@ -1488,12 +1537,15 @@ private:
     }
 
     void run_layers(const int32_t* tokens, int M, bool inline_tokens, bool verifying) {
+        ProfScope prof(dev->q, prof_);   // B70_PROF=1; otherwise every prof.span() tests one null pointer
+        prof.span("embed");
         submit_embedding(tokens, M, inline_tokens);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         static const bool scale_fold = lfm3_scale_fold_env_enabled();
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             Layer& lw = layers[l];
+            prof.span(lw.is_conv ? "shortconv" : "attention");   // with its norm and residual
             launch_rmsnorm(dev->q, d_x, lw.attn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
             if (lw.is_conv) {
                 launch_gemm(dev->q, lw.wconv_in.type, lw.wconv_in.ptr, d_norm, d_bcx, 3 * cfg.n_embd, cfg.n_embd, M);
@@ -1618,6 +1670,7 @@ private:
                                                        d_x, M, cfg.n_embd, cfg.rms_eps);
             }
 
+            prof.span(lw.is_moe ? "moe_router" : "dense_ffn");
             launch_rmsnorm(dev->q, d_x, lw.ffn_norm, d_norm, M, cfg.n_embd, cfg.rms_eps);
 #ifndef B70_XE_LPG
             if (lw.is_moe) {
@@ -1626,11 +1679,24 @@ private:
                 lfm3_detail::launch_scale(dev->q, d_router_logits, elems(M, n_experts), lw.s_router);
                 lfm3_detail::launch_lfm2moe_route(dev->q, d_router_logits, lw.exp_probs_b, d_exp_ids, d_exp_wts,
                                                   M, n_experts, top_k, gating_softmax, expert_w_scale);
-                launch_moe_ffn(dev->q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
-                               lw.w_gate_exps.ptr, lw.w_up_exps.ptr, lw.w_down_exps.ptr,
-                               d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_op,
-                               M, top_k, ff_exp, cfg.n_embd, false, 0, n_experts, n_experts,
-                               quality_mode_ == QualityMode::Lossless);
+                prof.span("moe_ffn");
+                if (lw.w_gate_exps.type == GGML_Q8_0_P) {
+                    // Verify rows keep the arithmetic of serial decode in every mode.
+                    if (!lfm3::q8p_moe::try_launch_moe_q8p(
+                            dev->q, static_cast<const uint8_t*>(lw.w_gate_exps.ptr),
+                            static_cast<const uint8_t*>(lw.w_up_exps.ptr), static_cast<const uint8_t*>(lw.w_down_exps.ptr),
+                            d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_op, M, top_k, ff_exp, cfg.n_embd, n_experts,
+                            /*exact_only=*/!q8p_moe_dpas() || verifying || verify_mode_on(),
+                            q8p_moe_scratch_, q8p_moe_scratch_bytes_))
+                        throw std::runtime_error("LFM2 planar Q8_0 experts: the kernels rejected layer " + std::to_string(l));
+                } else {
+                    launch_moe_ffn(dev->q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
+                                   lw.w_gate_exps.ptr, lw.w_up_exps.ptr, lw.w_down_exps.ptr,
+                                   d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_op,
+                                   M, top_k, ff_exp, cfg.n_embd, false, 0, n_experts, n_experts,
+                                   quality_mode_ == QualityMode::Lossless);
+                }
+                prof.span("moe_residual");
                 lfm3_detail::launch_post_norm_residual(dev->q, d_op, 1.0f, lw.post_ffn_norm,
                                                        d_x, M, cfg.n_embd, cfg.rms_eps);
             } else
@@ -1656,6 +1722,37 @@ private:
             }
         }
     }
+
+#ifndef B70_XE_LPG
+    template <class Tmp>
+    void repack_q8p_moe_and_embedding() {
+        namespace qp = lfm3::q8p_moe;
+        const size_t lim = dev->vram_limit();
+        const int E = cfg.n_embd;
+        if (q8p_moe_env_ && leading_dense < cfg.n_layers && qp::q8p_moe_launchable(top_k, ff_exp, E, n_experts)) {
+            Tmp tmp{*dev};   // one expert
+            auto bank = [&](DevWeight& w, int N, int K) {
+                return qp::repack_q8_0_expert_bank_inplace(dev->q, dev->ctx, w.ptr, w.type, n_experts, N, K, tmp.ptr, tmp.cap, lim,
+                                                           dev->total_vram_bytes);
+            };
+            for (Layer& lw : layers) {   // never w_router
+                if (!lw.is_moe || lw.w_gate_exps.type != GGML_Q8_0 || lw.w_up_exps.type != GGML_Q8_0 || lw.w_down_exps.type != GGML_Q8_0)
+                    continue;
+                if (!bank(lw.w_gate_exps, ff_exp, E)) break;   // no room for tmp: this layer and the next ones stay Q8_0
+                if (!bank(lw.w_up_exps, ff_exp, E) || !bank(lw.w_down_exps, E, ff_exp))
+                    throw std::runtime_error("LFM2 expert repack stopped inside a layer");   // no kernel reads a mix
+                repacked_experts_ += 3 * n_experts;
+            }
+        }
+        if (q8p_emb_env_ && tok_embd.ptr && lm_head.ptr == tok_embd.ptr && tok_embd.type == GGML_Q8_0) {
+            Tmp tmp{*dev};   // the size of the embedding, until the end of this block
+            tied_emb_q8p_ = qp::repack_q8_0_tied_embed_inplace(dev->q, dev->ctx, tok_embd.ptr, tok_embd.type, cfg.vocab_size, E, tmp.ptr,
+                                                               tmp.cap, lim, dev->total_vram_bytes);
+            lm_head.type = tok_embd.type;   // the same bytes
+            lm_head.nbytes = tok_embd.nbytes;
+        }
+    }
+#endif
 
     void repack_planar_weights() {
 #ifdef B70_XE_LPG
@@ -1694,7 +1791,10 @@ private:
             }
         };
 
-        // Load-time lossless Q8_0 -> GGML_Q8_0_P (2D only; never repack tok_embd or tied lm_head).
+        // Wave-LFM1: Q8_0 expert banks and, opt-in, the tied token embedding -> GGML_Q8_0_P, in place, one matrix at a time.
+        repack_q8p_moe_and_embedding<TmpRepackGuard>();
+
+        // Load-time lossless Q8_0 -> GGML_Q8_0_P (2D only; a tied tok_embd / lm_head only above).
         if (env_flag("B70_Q8_PLANAR", true)) {
             TmpRepackGuard tmp{*dev};
             const size_t lim = dev->vram_limit();
@@ -1779,6 +1879,96 @@ private:
     const bool q8p_gate_up_fused_ =
         env_flag("B70_LFM_Q8P_GATE_UP_FUSED", true) && env_flag("B70_ESIMD_DECODE", true);
 #endif
+    // Wave-LFM1 (lfm3_q8p_moe.hpp), read once at the load. 0 keeps the raw Q8_0 bytes and their kernels.
+    // The global switches win: B70_Q8_PLANAR=0 stops both repacks, B70_MOE_XMX=0 or B70_XMX_PREFILL=0 only the DPAS experts.
+#ifdef B70_XE_LPG
+    const bool q8p_moe_env_ = false, q8p_moe_dpas_env_ = false, q8p_emb_env_ = false;   // ESIMD
+#else
+    const bool q8p_moe_env_ = env_flag("B70_LFM3_Q8P_MOE", true) && env_flag("B70_Q8_PLANAR", true);
+    // Opt-in in balanced / speed only (never lossless) until owner approves default flip after live ABBA + quality proof.
+    const bool q8p_moe_dpas_env_ =
+        env_flag("B70_LFM3_Q8P_MOE_DPAS", false) && env_flag("B70_MOE_XMX", true) && env_flag("B70_XMX_PREFILL", true);
+    // Default off: the planar kernels change the last bits of a tied lm_head's logits.
+    const bool q8p_emb_env_ = env_flag("B70_LFM3_Q8P_EMB", false) && env_flag("B70_Q8_PLANAR", true);
+#endif
+    int repacked_experts_ = 0;   // matrices: 3 per expert and layer
+    bool tied_emb_q8p_ = false;
+    uint8_t* q8p_moe_scratch_ = nullptr;
+    size_t q8p_moe_scratch_bytes_ = 0;
+    int q8p_banner_state_ = -1;   // dpas of the last banner
+    bool q8p_moe_dpas() const noexcept {
+        return repacked_experts_ > 0 && q8p_moe_dpas_env_ && quality_mode_ != QualityMode::Lossless &&
+               lfm3::q8p_moe::q8p_moe_dpas_shape(ff_exp, cfg.n_embd);
+    }
+    // What runs, not what was asked for. The engine sets the mode after the constructor, hence not at its end.
+    void print_q8p_banner() {
+        const int dpas = q8p_moe_dpas();
+        if (dpas == q8p_banner_state_) return;
+        q8p_banner_state_ = dpas;
+        std::fprintf(stderr, "[LFM3] q8p_moe=%s dpas=%s q8p_emb=%s repacked_experts=%d tied_emb_q8p=%d scratch=%zu\n",
+                     repacked_experts_ > 0 ? "on" : "off", dpas ? "on" : "off", tied_emb_q8p_ ? "on" : "off", repacked_experts_,
+                     int(tied_emb_q8p_), q8p_moe_scratch_bytes_);
+    }
+
+    // B70_PROF=1: GPU time by section, printed to stderr after every request (as in muse_glimmer_graph.hpp). Diagnostics
+    // only: the queue keeps its events and every section adds two barriers.
+    ProfAccum prof_prefill_{"lfm3_prefill"}, prof_decode_{"lfm3_decode"};
+    ProfAccum* prof_ = nullptr;   // of the running step
+    void prof_report() {
+        for (ProfAccum* a : {&prof_prefill_, &prof_decode_}) {
+            if (!a->on) continue;
+            a->report(stderr);
+            a->reset_all();
+        }
+    }
+    struct ProfStep {   // one prompt chunk or one decode step
+        Lfm3Graph& g;
+        ProfAccum* acc = nullptr;
+        int tokens = 0;
+        double t0 = 0.0;
+        ProfStep(Lfm3Graph& graph, ProfAccum& a, int n) : g(graph), tokens(n) {
+            if (!a.on || g.prof_) return;
+            acc = g.prof_ = &a;
+            t0 = now_s();
+        }
+        ~ProfStep() {
+            if (!acc) return;
+            g.prof_ = nullptr;
+            try {
+                g.dev->q.wait();
+                acc->collect((now_s() - t0) * 1e3, tokens);
+            } catch (...) {
+                acc->pending.clear();
+            }
+        }
+        ProfStep(const ProfStep&) = delete;
+        ProfStep& operator=(const ProfStep&) = delete;
+    };
+    // Consecutive sections of a step: the time between two barriers, for most LFM3 kernels do not call prof_emit.
+    struct ProfScope {
+        sycl::queue& q;
+        ProfAccum* const acc;
+        std::optional<sycl::event> first;
+        const char* label = nullptr;
+        ProfScope(sycl::queue& queue, ProfAccum* a) : q(queue), acc(a) {}
+        void span(const char* name) {
+            if (!acc) return;
+            end();
+            label = name;
+            first = q.ext_oneapi_submit_barrier();
+        }
+        void end() {
+            if (!acc || !first) return;
+            acc->add_sync_pair(label, *first, q.ext_oneapi_submit_barrier(), 0.0, /*count_in_busy=*/true);
+            first.reset();
+        }
+        ~ProfScope() {
+            try { end(); } catch (...) {}
+        }
+        ProfScope(const ProfScope&) = delete;
+        ProfScope& operator=(const ProfScope&) = delete;
+    };
+
     QualityMode quality_mode_ = QualityMode::Lossless;
     int l_cache = 7;                 // shortconv.l_cache: 7 (lfm3) or 3 (lfm2 / lfm2moe)
     int d_conv() const noexcept { return l_cache - 1; }
