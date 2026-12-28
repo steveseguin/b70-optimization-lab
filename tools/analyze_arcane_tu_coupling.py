@@ -31,6 +31,7 @@ OWNERS = {
     "mla_moe": ("mla_moe", "deepseek41", "dsv41"),
     "lfm3": ("lfm3",),
     "muse": ("muse",),
+    "nemochonk": ("nemochonk",),
 }
 TUS = (*(f"{MODELS}{name}_tu.cpp" for name in OWNERS), MAIN)
 KERNEL_DIRS = ("dpas", "moe", "attention", "ssm", "norm_hc", "quant", "sampling")
@@ -51,6 +52,12 @@ SHARED_MODELS = PACK_INTERFACES | {
 # Exceptions apply to a single (consumer TU, direct includer, dependency)
 # triple. The same header reached through a second edge must still be reviewed.
 KNOWN = {
+    (MODELS + "mla_moe_tu.cpp", MODELS + "deepseek41_prefill_fast.hpp", MODELS + "qwen4_q8p_prefill_fast.hpp"):
+        "DeepSeek uses the Q8P prefill kernel. Keep this edge independent of the Qwen4 graph.",
+    (MODELS + "mla_moe_tu.cpp", MODELS + "qwen4_q8p_prefill_fast.hpp", MODELS + "qwen4_hc_prefill_fast.hpp"):
+        "Q8P includes the HC prefill helpers. Keep both headers free of model state.",
+    (MODELS + "muse_tu.cpp", MODELS + "muse_glimmer_sample.hpp", MODELS + "gemma4_softcap_argmax.hpp"):
+        "Muse sampling uses gemma4_softcap_value. Keep the standalone softcap helper independent of the Gemma graph.",
     (MODELS + "qwen4_tu.cpp", MODELS + "qwen4_graph.hpp", MODELS + "qwen35_vision.hpp"):
         "Move the shared Qwen VL encoder and M-RoPE types behind a common vision interface.",
     (MAIN, MAIN, MODELS + "qwen4_dflash2_host.hpp"):

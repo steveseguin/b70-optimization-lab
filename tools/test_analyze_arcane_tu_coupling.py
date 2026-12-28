@@ -289,7 +289,7 @@ class ArcaneTree(unittest.TestCase):
         cls.report = analyzer.analyze()
 
     def test_sources_and_search_order_match_both_builds(self):
-        self.assertEqual(len(analyzer.TUS), 8)
+        self.assertEqual(len(analyzer.TUS), 9)
         for script in ("build.sh", "build_dev.sh"):
             with self.subTest(script=script):
                 source = (analyzer.DEFAULT_ROOT / "scripts" / script).read_text(encoding="utf-8")
@@ -330,6 +330,19 @@ class ArcaneTree(unittest.TestCase):
         for path in ("include/kernels/dpas/xe2_gemv.hpp", "include/kernels/norm_hc/xe2_ops.hpp"):
             self.assertIn(path, report["high_fanout"])
             self.assertTrue(any(path in tip for tip in report["recommendations"]))
+
+    def test_shared_prefill_and_sampling_do_not_pull_in_foreign_graphs(self):
+        headers = self.report["headers"]
+        deepseek = "src/models/mla_moe_tu.cpp"
+        other = "src/models/other_models_tu.cpp"
+        muse = "src/models/muse_tu.cpp"
+        for name in ("qwen4_q8p_prefill_fast", "qwen4_hc_prefill_fast"):
+            self.assertEqual(headers[f"src/models/{name}.hpp"]["tus"], [Q4, deepseek])
+        self.assertEqual(headers["src/models/gemma4_softcap_argmax.hpp"]["tus"], [other, muse])
+        self.assertEqual(headers["src/models/gemma4_graph.hpp"]["tus"], [other])
+        self.assertEqual(headers["src/models/nemochonk_graph.hpp"]["tus"], ["src/models/nemochonk_tu.cpp"])
+        reviewed = {(edge["path"][0], *edge["path"][-2:]) for edge in self.report["known_couplings"]}
+        self.assertEqual(reviewed, set(analyzer.KNOWN))
 
     def test_muse_df2_shared_validator_boundary(self):
         muse = "src/models/muse_tu.cpp"
