@@ -1174,6 +1174,16 @@ jobs:
           /tmp/test_ltx25_video_vae_cpu
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
             arcane/src/models/ltx25_video_vae.hpp
+      - name: Test Wave-57 LTX 2.5 full end-to-end audio-video CPU gate
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include -Iarcane/src/models \
+            arcane/tests/test_ltx25_e2e_cpu.cpp -o /tmp/test_ltx25_e2e_cpu
+          /tmp/test_ltx25_e2e_cpu
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
+            arcane/src/models/ltx25_e2e.hpp arcane/src/models/ltx25_loader.hpp \
+            arcane/src/models/ltx25_text_enc.hpp arcane/src/models/ltx25_model.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest

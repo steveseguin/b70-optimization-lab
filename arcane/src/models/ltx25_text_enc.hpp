@@ -986,10 +986,9 @@ private:
         return x;
     }
 
-    // Copies floats between cards through a bounded host buffer.
+    // Copies floats between cards through a bounded host buffer (leaked on drain failure to prevent DMA UAF).
     static void hop(Card& from, const float* src, Card& to, float* dst, size_t n) {
-        std::vector<float> staging(std::min(n, kLtx25UploadChunk / sizeof(float)));
-        const QueueDrain from_drain(from.q), to_drain(to.q);        // after staging: both drain before it is freed
+        ScopedHostStage<float> staging(std::min(n, kLtx25UploadChunk / sizeof(float)), {&from.q, &to.q});
         for_each_chunk(n * sizeof(float), kLtx25UploadChunk, [&](uint64_t off, size_t bytes) {
             const size_t at = static_cast<size_t>(off) / sizeof(float);
             from.q.memcpy(staging.data(), src + at, bytes);
@@ -1005,8 +1004,16 @@ private:
         const size_t rows = static_cast<size_t>(M);
         const size_t sn = static_cast<size_t>(s.n_real) * static_cast<size_t>(D);
         const float eps = cfg_.rms_eps;
-        std::vector<float> tables[2];       // sliding, global; alive until the final wait
-        const QueueDrain tables_drain(c.q);
+        struct RopeTablesGuard {
+            sycl::queue q;
+            std::unique_ptr<std::array<std::vector<float>, 2>> tables =
+                std::make_unique<std::array<std::vector<float>, 2>>();
+            explicit RopeTablesGuard(const sycl::queue& q_in) : q(q_in) {}
+            ~RopeTablesGuard() noexcept {
+                if (!QueueDrain::drain(q)) (void)tables.release();
+            }
+        } tables_guard(c.q);
+        std::array<std::vector<float>, 2>& tables = *tables_guard.tables;       // sliding, global; alive until drain succeeds
         float* const device_tables[2] = {c.rope_swa.get(), c.rope_global.get()};
 
         for (int l = c.first; l < c.end; ++l) {

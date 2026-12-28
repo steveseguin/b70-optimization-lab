@@ -17,11 +17,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -530,6 +532,55 @@ inline size_t convert_f32_to_bf16(const std::byte* src, std::span<uint16_t> dst)
 
 #ifndef B70_SHARED_HOST_ONLY
 
+// Shared latch for asynchronous SYCL exceptions and teardown drain/free failures.
+// Capture the shared_ptr by value inside sycl::async_handler so it strictly outlives every context/queue.
+struct AsyncErrorLatch {
+    std::atomic<bool> failed{false};
+    std::mutex mu;
+    std::string first_error;
+
+    void record(std::string_view msg) noexcept {
+        if (!failed.exchange(true, std::memory_order_acq_rel)) {
+            std::lock_guard<std::mutex> lock(mu);
+            first_error.assign(msg.begin(), msg.end());
+        }
+    }
+
+    bool has_error() const noexcept { return failed.load(std::memory_order_acquire); }
+
+    std::string error_message() const {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mu));
+        return first_error;
+    }
+
+    void throw_if_failed(const char* where) const {
+        if (has_error()) {
+            const std::string msg = error_message();
+            throw std::runtime_error(std::string("LTX 2.5 async SYCL error at ") + where +
+                                     (msg.empty() ? std::string{} : (": " + msg)));
+        }
+    }
+};
+
+inline sycl::async_handler make_ltx25_async_handler(std::shared_ptr<AsyncErrorLatch> latch) {
+    return [latch = std::move(latch)](sycl::exception_list exceptions) noexcept {
+        for (const std::exception_ptr& ep : exceptions) {
+            try {
+                if (ep) std::rethrow_exception(ep);
+            } catch (const std::exception& e) {
+                if (latch) latch->record(e.what());
+                std::fprintf(stderr, "ltx25: async SYCL exception: %s\n", e.what());
+            } catch (...) {
+                if (latch) latch->record("unknown async SYCL exception");
+                std::fprintf(stderr, "ltx25: async SYCL exception: unknown\n");
+            }
+        }
+    };
+}
+
+// Monotonic count of QueueDrain / DevAlloc teardown failures across LTX 2.5 backends (zero env reads).
+inline std::atomic<uint64_t> g_ltx25_drain_or_free_failures{0};
+
 // Waits for the queue on scope exit. Declare it after the allocations and host buffers the queue uses, so it is destroyed
 // before them, on exception paths too.
 class QueueDrain {
@@ -544,8 +595,10 @@ public:
             q.wait();
             return true;
         } catch (const std::exception& e) {
+            g_ltx25_drain_or_free_failures.fetch_add(1, std::memory_order_acq_rel);
             std::fprintf(stderr, "ltx25: queue drain failed: %s\n", e.what());
         } catch (...) {
+            g_ltx25_drain_or_free_failures.fetch_add(1, std::memory_order_acq_rel);
             std::fprintf(stderr, "ltx25: queue drain failed\n");
         }
         return false;
@@ -553,6 +606,39 @@ public:
 
 private:
     sycl::queue q_;
+};
+
+// Heap-owned host staging buffer whose destructor drains every queue that touched it.
+// If any drain fails, the buffer is intentionally leaked so an active DMA transfer can never use freed host memory.
+template <class T>
+class ScopedHostStage {
+public:
+    explicit ScopedHostStage(size_t n, std::initializer_list<sycl::queue*> qs)
+        : buf_(std::make_unique<std::vector<T>>(n)) {
+        for (sycl::queue* q : qs)
+            if (q) queues_.push_back(*q);
+    }
+    ~ScopedHostStage() noexcept {
+        bool ok = true;
+        for (sycl::queue& q : queues_)
+            if (!QueueDrain::drain(q)) ok = false;
+        if (!ok) {
+            // Leak intentionally: DMA completion is uncertain.
+            (void)buf_.release();
+        }
+    }
+    ScopedHostStage(const ScopedHostStage&) = delete;
+    ScopedHostStage& operator=(const ScopedHostStage&) = delete;
+
+    std::vector<T>& vec() noexcept { return *buf_; }
+    const std::vector<T>& vec() const noexcept { return *buf_; }
+    T* data() noexcept { return buf_->data(); }
+    const T* data() const noexcept { return buf_->data(); }
+    size_t size() const noexcept { return buf_->size(); }
+
+private:
+    std::unique_ptr<std::vector<T>> buf_;
+    std::vector<sycl::queue> queues_;
 };
 
 // Pause after the last sycl::free of a teardown, as ~DeviceContext in runtime/device.hpp: a process that exits right after
@@ -607,8 +693,10 @@ private:
             try {
                 sycl::free(p_, *q_);
             } catch (const std::exception& e) {
+                g_ltx25_drain_or_free_failures.fetch_add(1, std::memory_order_acq_rel);
                 std::fprintf(stderr, "ltx25: device free failed: %s\n", e.what());
             } catch (...) {
+                g_ltx25_drain_or_free_failures.fetch_add(1, std::memory_order_acq_rel);
                 std::fprintf(stderr, "ltx25: device free failed\n");
             }
         }
@@ -645,8 +733,7 @@ inline void release_or_throw(const SingleSafetensorsFile& file, const StTensor& 
 inline void upload_raw(sycl::queue& q, const SingleSafetensorsFile& file, const StTensor& t, void* dst,
                        size_t chunk = kLtx25UploadChunk) {
     if (t.bytes == 0) return;
-    std::vector<std::byte> host_stage(static_cast<size_t>(std::min<uint64_t>(t.bytes, chunk)));
-    const QueueDrain drain(q);  // after host_stage: drains before it is freed
+    ScopedHostStage<std::byte> host_stage(static_cast<size_t>(std::min<uint64_t>(t.bytes, chunk)), {&q});
     for_each_chunk(t.bytes, chunk, [&](uint64_t off, size_t n) {
         std::memcpy(host_stage.data(), file.bytes(t, off, n), n);
         q.memcpy(static_cast<std::byte*>(dst) + off, host_stage.data(), n);
@@ -666,8 +753,7 @@ inline size_t upload_bf16(sycl::queue& q, const SingleSafetensorsFile& file, con
     if (t.dtype != StDtype::F32)
         throw std::runtime_error("upload_bf16: tensor " + t.name + " has dtype " + dtype_name(t.dtype));
     size_t inexact = 0;
-    std::vector<uint16_t> staging(static_cast<size_t>(std::min<uint64_t>(chunk, t.bytes)) / 4);
-    const QueueDrain drain(q);      // after staging: drains before it is freed
+    ScopedHostStage<uint16_t> staging(static_cast<size_t>(std::min<uint64_t>(chunk, t.bytes)) / 4, {&q});
     for_each_chunk(t.bytes, chunk, [&](uint64_t off, size_t n) {
         const std::span<uint16_t> part(staging.data(), n / 4);
         inexact += convert_f32_to_bf16(file.bytes(t, off, n), part);

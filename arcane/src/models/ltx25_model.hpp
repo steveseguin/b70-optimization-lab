@@ -948,11 +948,11 @@ public:
                               width(limits_.frames + limits_.a_tokens + 4) * width(cfg_.time_dim);
         const size_t context = width(context_limit_) * width(V() + A());
         const size_t time = static_cast<size_t>(plan_ltx25_time_block(cfg_, limits_.frames, limits_.a_tokens, nullptr, unused));
-        stage_.resize(std::max({streams, inputs, context, time}));
+        stage_owner_ = std::make_unique<std::vector<uint16_t>>(std::max({streams, inputs, context, time}));
     }
 
     // Last card first, after every queue is idle: a peer copy may touch two cards.
-    // If any drain fails, quarantine all device allocations so USM is not freed under a live queue.
+    // If any drain fails, quarantine all device allocations AND host staging so neither is freed under a live queue/DMA.
     ~Ltx25PipelineModel() {
         const bool ok = drain_all() && !peer_drain_failed_;
         if (!ok) {
@@ -962,6 +962,7 @@ public:
                 if (card->runner) card->runner->quarantine();
                 card->post_free.armed = false;
             }
+            (void)stage_owner_.release();
         }
         while (!cards_.empty()) cards_.pop_back();
     }
@@ -991,8 +992,8 @@ public:
                              const Ltx25RopeView& rope) {
             const vid::RopeTable<uint16_t> table = build_ltx25_connector_rope(cfg_, tokens, heads, head_dim);
             const QueueDrain copies(head.q);        // drains before the table is freed
-            std::transform(states.begin(), states.end(), stage_.begin(), f32_to_bf16);
-            head.q.memcpy(x, stage_.data(), states.size() * 2);
+            std::transform(states.begin(), states.end(), stage_owner_->begin(), f32_to_bf16);
+            head.q.memcpy(x, stage_owner_->data(), states.size() * 2);
             // The views are const for the kernels; the memory is this object's own.
             head.q.memcpy(const_cast<uint16_t*>(rope.cos), table.cos.data(), table.cos.size() * 2);
             head.q.memcpy(const_cast<uint16_t*>(rope.sin), table.sin.data(), table.sin.size() * 2);
@@ -1058,12 +1059,12 @@ public:
             return ms;
         };
 
-        uint16_t* const emb = stage_.data() + v_elems + a_elems;
-        ltx25_patchify_video(v_latent, cfg_.video_channels, stage_.data());
-        ltx25_patchify_audio(a_latent, cfg_.audio_channels, cfg_.audio_bins, stage_.data() + v_elems);
+        uint16_t* const emb = stage_owner_->data() + v_elems + a_elems;
+        ltx25_patchify_video(v_latent, cfg_.video_channels, stage_owner_->data());
+        ltx25_patchify_audio(a_latent, cfg_.audio_channels, cfg_.audio_bins, stage_owner_->data() + v_elems);
         ltx25_time_inputs(cfg_, sigmas, emb);
-        head.q.memcpy(v_tokens_, stage_.data(), v_elems * 2);
-        head.q.memcpy(a_tokens_, stage_.data() + v_elems, a_elems * 2);
+        head.q.memcpy(v_tokens_, stage_owner_->data(), v_elems * 2);
+        head.q.memcpy(a_tokens_, stage_owner_->data() + v_elems, a_elems * 2);
         head.q.memcpy(time_input_, emb, width(vr + ar + 4) * width(cfg_.time_dim) * 2);
         head.q.wait_and_throw();
         Ltx25TimeBlock time;
@@ -1089,11 +1090,11 @@ public:
         }
 
         run_ltx25_output(ops, cfg_, non_block_, head.vx, head.ax, vm, am, vr, ar, head_, v_tokens_, a_tokens_);
-        head.q.memcpy(stage_.data(), v_tokens_, v_elems * 2);
-        head.q.memcpy(stage_.data() + v_elems, a_tokens_, a_elems * 2);
+        head.q.memcpy(stage_owner_->data(), v_tokens_, v_elems * 2);
+        head.q.memcpy(stage_owner_->data() + v_elems, a_tokens_, a_elems * 2);
         head.q.wait_and_throw();
-        ltx25_unpatchify_video(stage_.data(), cfg_.video_channels, v_velocity);
-        ltx25_unpatchify_audio(stage_.data() + v_elems, cfg_.audio_channels, cfg_.audio_bins, a_velocity);
+        ltx25_unpatchify_video(stage_owner_->data(), cfg_.video_channels, v_velocity);
+        ltx25_unpatchify_audio(stage_owner_->data() + v_elems, cfg_.audio_channels, cfg_.audio_bins, a_velocity);
         timing_.output_ms = lap();
         timing_.total_ms = std::chrono::duration<double, std::milli>(mark - start).count();
         return timing_;
@@ -1178,18 +1179,25 @@ private:
             }
             return;
         }
-        size_t at = 0;
-        for (const Move& m : moves) {
-            from.q.memcpy(stage_.data() + at, m.src, m.elems * 2);
-            at += m.elems;
+        try {
+            size_t at = 0;
+            for (const Move& m : moves) {
+                from.q.memcpy(stage_owner_->data() + at, m.src, m.elems * 2);
+                at += m.elems;
+            }
+            from.q.wait_and_throw();
+            at = 0;
+            for (const Move& m : moves) {
+                to.q.memcpy(m.dst, stage_owner_->data() + at, m.elems * 2);
+                at += m.elems;
+            }
+            to.q.wait_and_throw();
+        } catch (...) {
+            const bool df = QueueDrain::drain(from.q);
+            const bool dt = QueueDrain::drain(to.q);
+            if (!df || !dt) peer_drain_failed_ = true;
+            throw;
         }
-        from.q.wait_and_throw();
-        at = 0;
-        for (const Move& m : moves) {
-            to.q.memcpy(m.dst, stage_.data() + at, m.elems * 2);
-            at += m.elems;
-        }
-        to.q.wait_and_throw();
     }
 
     // Validates all pairs before enabling any, tracks enabled pairs, and disables them in reverse order on teardown.
@@ -1317,7 +1325,7 @@ private:
     Ltx25HeadScratch head_;
     Ltx25RopeView v_connector_rope_, a_connector_rope_;
     uint16_t *v_tokens_ = nullptr, *a_tokens_ = nullptr, *time_input_ = nullptr;    // latents in, velocities out; sinusoids
-    std::vector<uint16_t> stage_;                                                   // host side of the copies; outlives the cards
+    std::unique_ptr<std::vector<uint16_t>> stage_owner_;                            // host side of copies; quarantined on drain failure
     PeerAccessGuard peer_guard_;                                                    // before cards_: disabled after cards drain and free
     std::vector<std::unique_ptr<Card>> cards_;
 };

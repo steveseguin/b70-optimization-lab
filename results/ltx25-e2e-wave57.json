@@ -1,0 +1,752 @@
+{
+  "wave": "Wave-57",
+  "date_utc": "2026-12-28",
+  "models": {
+    "opus": "W57",
+    "kimi": "W57",
+    "astra": "W57",
+    "carbon": "W57"
+  },
+  "playbook": "no-change(existing LTX 2.5 patterns, -fp-model=precise -ffp-contract=off, and HostStaging drain-quarantine apply)",
+  "ocloc_version": "26.44.40734.8",
+  "compiler_flags": "-std=c++20 -O2 -fp-model=precise -ffp-contract=off -Wno-overriding-option -fPIC -fsycl -fsycl-targets=intel_gpu_bmg_g31 -fsycl-device-code-split=per_kernel -Wall -Wextra -Werror",
+  "spill_audit": {
+    "ltx25_tu": {
+      "kernels": 13,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "raw_spill_fill_space": 0,
+      "raw_ptmb": 0,
+      "log_spill_lines": 0,
+      "sha256": "9b98f2488da3dba48bd3c990a681f91330ea32c24a574eb6e224376e32f1fa54"
+    },
+    "ltx25_dit_tu": {
+      "kernels": 21,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "raw_spill_fill_space": 0,
+      "raw_ptmb": 0,
+      "log_spill_lines": 0,
+      "sha256": "27bd2247a39bf1581c228a380f23b3b75836099f9bcaa0e4ad938e55ba0c9f88"
+    },
+    "ltx25_vae_tu": {
+      "kernels": 29,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "raw_spill_fill_space": 0,
+      "raw_ptmb": 0,
+      "log_spill_lines": 0,
+      "sha256": "81f5321510344e4d0f56aeb26406c2171c43f6a10c3c6cd276806a3a2081dd50"
+    },
+    "test_ltx25_e2e_gpu": {
+      "kernels": 56,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "raw_spill_fill_space": 0,
+      "raw_ptmb": 0,
+      "log_spill_lines": 0,
+      "sha256": "9a121bf3188cc70ce1fec6574762f96c48b0d3a51c7c0abed11051071191bbf9"
+    }
+  },
+  "cpu_gates": {
+    "test_ltx25_e2e_cpu": "243 checks, 0 failures (ASan/UBSan -Wall -Wextra -Werror)",
+    "test_ltx25_foundation_cpu": "359 checks, 0 failures (ASan/UBSan -Wall -Wextra -Werror)",
+    "test_ltx25_model_cpu": "493 checks, 0 failures (ASan/UBSan -Wall -Wextra -Werror)",
+    "run_w57_live_gates_selftest": "769/769 passed",
+    "env_check_strict_allowlist": "ok=true (84 scanned, 0 violations, 0 stale_allowlist)",
+    "env_check_no_allowlist_touched": "ok=true (4 scanned, 0 violations)",
+    "doc_links": "457 documents, 0 new broken"
+  },
+  "live_gates": {
+    "ok": true,
+    "mode1_pass": true,
+    "mode2a_pass": true,
+    "mode2b_pass": true,
+    "topology_6x_vs_4x_exact_match": true,
+    "mp4_6x_vs_4x_bitwise_equal": true,
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "mode1": {
+      "mode": "synthetic_ltx25_e2e_5comp",
+      "devices": [
+        4
+      ],
+      "bdfs": [
+        "0000:a3:00.0"
+      ],
+      "ok": true,
+      "nan_inf_count": 0,
+      "exact_repeat_bitwise": true,
+      "exact_repeat_sha256_equal": true,
+      "repeat_sha256_passes": {
+        "pass1": {
+          "rgb_frames": "4d5eb4d66fd81356daf66366dd1caeeffc99d47b21cf512ece750d9ccbbb531e",
+          "audio_48k": "494a73dc38f42c97c6be2837a0f418999d29df101682e05f0d8490e0837eceff"
+        },
+        "pass2": {
+          "rgb_frames": "4d5eb4d66fd81356daf66366dd1caeeffc99d47b21cf512ece750d9ccbbb531e",
+          "audio_48k": "494a73dc38f42c97c6be2837a0f418999d29df101682e05f0d8490e0837eceff"
+        }
+      },
+      "vmhwm_cap_ok": true,
+      "vmhwm_bytes": 191303680,
+      "host_memory": {
+        "vmhwm_cap_ok": true,
+        "vmhwm_peak_bytes": 191303680,
+        "rss_peak_bytes": 191303680,
+        "vmhwm_cap_bytes": 2684354560
+      },
+      "checks_fail": 0,
+      "checks_pass": 7,
+      "checks": [
+        {
+          "name": "e2e_5comp_parity_vs_cpu_ref",
+          "pass": true,
+          "pass1_vs_ref": true,
+          "pass2_vs_ref": true,
+          "default_generator_vs_ref": true,
+          "schedule_8_plus_3_ok": true,
+          "override_callback_counts_ok": true
+        },
+        {
+          "name": "e2e_upscale_handoff_parity",
+          "pass": true,
+          "unnorm_to_upscale_in": true,
+          "stage_b_init_flow_add_noise": true,
+          "decode_unnorm_and_xt": true
+        },
+        {
+          "name": "e2e_fail_closed_guards",
+          "pass": true,
+          "bad_tokens": true,
+          "bad_config": true,
+          "vram_plan_refusal": true,
+          "tokens_parser": true,
+          "bdf_parser": true,
+          "media_paths_sizes": true
+        },
+        {
+          "name": "media_writers_roundtrip_ok",
+          "pass": true
+        },
+        {
+          "name": "card4_context_and_vram_telemetry_ok",
+          "pass": true,
+          "free_before_context_bytes": 34195890176,
+          "free_inside_context_bytes": 34195890176,
+          "free_after_context_bytes": 34195890176
+        },
+        {
+          "name": "total_generate_ms_positive_finite",
+          "pass": true,
+          "total_generate_ms": 4.791322
+        },
+        {
+          "name": "vmhwm_within_2_5gib_cap",
+          "pass": true
+        }
+      ],
+      "device_index": 4,
+      "pci_bdf": "0000:a3:00.0",
+      "total_generate_ms": 4.791322,
+      "video_latent_shape": [
+        3,
+        2,
+        4
+      ]
+    },
+    "mode2a_6x": {
+      "elapsed_s": 63.861,
+      "receipt": {
+        "mode": "live_ltx25_e2e_6x",
+        "devices": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "bdfs": [
+          "0000:03:00.0",
+          "0000:23:00.0",
+          "0000:43:00.0",
+          "0000:83:00.0",
+          "0000:a3:00.0",
+          "0000:e3:00.0"
+        ],
+        "ok": true,
+        "nan_inf_count": 0,
+        "exact_repeat_bitwise": true,
+        "exact_repeat_sha256_equal": true,
+        "repeat_sha256_passes": {
+          "pass1": {
+            "rgb_frames": "10ff262236834265eafc1709b3716c9034d109ed047c6243b3dae85abd282f4d",
+            "audio_48k": "ef611f62434bb54f630294ff1956172bab433c7bc330e8aba423913df6c16707",
+            "video_latent_a": "70db3abe0568b604d638bc6295410405a6a791ac97364d2dde1cdb45f489ba11",
+            "audio_latent_a": "87d374869e075e720edf1c8b0678a121a6c6632e933309e5156f4f0afa4d20fd",
+            "video_latent_b": "4a33297a1dfed060c10112151f33ae6f853ddb6e584b381500cbb4f754fc2c74",
+            "audio_latent_b": "401f0605a4b6fb59fc2700eb17b486a31cc07b984c128c6b8ec68766c62a3e66"
+          },
+          "pass2": {
+            "rgb_frames": "10ff262236834265eafc1709b3716c9034d109ed047c6243b3dae85abd282f4d",
+            "audio_48k": "ef611f62434bb54f630294ff1956172bab433c7bc330e8aba423913df6c16707",
+            "video_latent_a": "70db3abe0568b604d638bc6295410405a6a791ac97364d2dde1cdb45f489ba11",
+            "audio_latent_a": "87d374869e075e720edf1c8b0678a121a6c6632e933309e5156f4f0afa4d20fd",
+            "video_latent_b": "4a33297a1dfed060c10112151f33ae6f853ddb6e584b381500cbb4f754fc2c74",
+            "audio_latent_b": "401f0605a4b6fb59fc2700eb17b486a31cc07b984c128c6b8ec68766c62a3e66"
+          }
+        },
+        "vmhwm_cap_ok": true,
+        "vmhwm_bytes": 586133504,
+        "host_memory": {
+          "vmhwm_cap_ok": true,
+          "vmhwm_peak_bytes": 586133504,
+          "rss_peak_bytes": 586133504,
+          "vmhwm_cap_bytes": 2684354560
+        },
+        "checks_fail": 0,
+        "checks_pass": 6,
+        "checks": [
+          {
+            "name": "live_e2e_output_finite_nonzero",
+            "pass": true,
+            "rgb_rms": 0.5030988194,
+            "rgb_std": 0.3700258856,
+            "audio_rms": 0.005482747488
+          },
+          {
+            "name": "live_e2e_vram_released",
+            "pass": true
+          },
+          {
+            "name": "live_e2e_repeat_bitwise_equal",
+            "pass": true,
+            "exact_bitwise": true,
+            "exact_sha256_equal": true
+          },
+          {
+            "name": "live_e2e_timings_positive_finite",
+            "pass": true
+          },
+          {
+            "name": "live_e2e_plan_and_devices_ok",
+            "pass": true,
+            "planned_vram_bytes": [
+              12956304640,
+              10389091200,
+              10389091200,
+              9615741440,
+              25890893312,
+              4566806336
+            ]
+          },
+          {
+            "name": "vmhwm_within_2_5gib_cap",
+            "pass": true
+          }
+        ],
+        "device_index": 0,
+        "pci_bdf": "0000:03:00.0",
+        "text_load_s": 8.649798097,
+        "dit_load_s": 14.87242689,
+        "aux_load_s": 3.766423065,
+        "text_encode_ms": 302.144962,
+        "dit_context_ms": 100.829778,
+        "stage_a_ms": 2453.426589,
+        "upscale_handoff_ms": 28.339316,
+        "stage_b_ms": 2246.908603,
+        "video_vae_ms": 12028.91134,
+        "audio_vae_ms": 299.042969,
+        "total_generate_ms": 17459.60356,
+        "export_ms": 188.154857,
+        "video_output": {
+          "shape": [
+            1,
+            3,
+            145,
+            256,
+            256
+          ],
+          "rms": 0.5030988194,
+          "std": 0.3700258856
+        },
+        "audio_output": {
+          "sample_rate": 48000,
+          "channels": 2,
+          "samples": 288480,
+          "rms": 0.005482747488
+        },
+        "per_card_vram": [
+          {
+            "device": 0,
+            "bdf": "0000:03:00.0",
+            "before_load_bytes": 34080645120,
+            "after_load_bytes": 21213880320,
+            "after_destroy_bytes": 34002636800,
+            "delta_bytes": 12866764800,
+            "freed_bytes": 12788756480,
+            "retained_bytes": 78008320,
+            "retained_allowance_bytes": 134217728,
+            "contexts_on_card": 1,
+            "released_ok": true
+          },
+          {
+            "device": 1,
+            "bdf": "0000:23:00.0",
+            "before_load_bytes": 34195886080,
+            "after_load_bytes": 23986868224,
+            "after_destroy_bytes": 34117525504,
+            "delta_bytes": 10209017856,
+            "freed_bytes": 10130657280,
+            "retained_bytes": 78360576,
+            "retained_allowance_bytes": 134217728,
+            "contexts_on_card": 1,
+            "released_ok": true
+          },
+          {
+            "device": 2,
+            "bdf": "0000:43:00.0",
+            "before_load_bytes": 34195881984,
+            "after_load_bytes": 23986868224,
+            "after_destroy_bytes": 34117521408,
+            "delta_bytes": 10209013760,
+            "freed_bytes": 10130653184,
+            "retained_bytes": 78360576,
+            "retained_allowance_bytes": 134217728,
+            "contexts_on_card": 1,
+            "released_ok": true
+          },
+          {
+            "device": 3,
+            "bdf": "0000:83:00.0",
+            "before_load_bytes": 34195890176,
+            "after_load_bytes": 24760270848,
+            "after_destroy_bytes": 34117660672,
+            "delta_bytes": 9435619328,
+            "freed_bytes": 9357389824,
+            "retained_bytes": 78229504,
+            "retained_allowance_bytes": 134217728,
+            "contexts_on_card": 1,
+            "released_ok": true
+          },
+          {
+            "device": 4,
+            "bdf": "0000:a3:00.0",
+            "before_load_bytes": 34195890176,
+            "after_load_bytes": 9863090176,
+            "after_destroy_bytes": 34118184960,
+            "delta_bytes": 24332800000,
+            "freed_bytes": 24255094784,
+            "retained_bytes": 77705216,
+            "retained_allowance_bytes": 134217728,
+            "contexts_on_card": 1,
+            "released_ok": true
+          },
+          {
+            "device": 5,
+            "bdf": "0000:e3:00.0",
+            "before_load_bytes": 34195890176,
+            "after_load_bytes": 29622583296,
+            "after_destroy_bytes": 34113515520,
+            "delta_bytes": 4573306880,
+            "freed_bytes": 4490932224,
+            "retained_bytes": 82374656,
+            "retained_allowance_bytes": 134217728,
+            "contexts_on_card": 1,
+            "released_ok": true
+          }
+        ],
+        "planned_vram_bytes": [
+          12956304640,
+          10389091200,
+          10389091200,
+          9615741440,
+          25890893312,
+          4566806336
+        ],
+        "placement_planned_bytes": [
+          12956304640,
+          10389091200,
+          10389091200,
+          9615741440,
+          25890893312,
+          4566806336
+        ],
+        "context_counts": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "media_exported": true
+      },
+      "media_check": {
+        "prefix": "<out_dir>/kitten_yawn_6x",
+        "mp4_path": "<out_dir>/kitten_yawn_6x.mp4",
+        "ffmpeg_cmd": [
+          "/usr/bin/ffmpeg",
+          "-nostdin",
+          "-n",
+          "-xerror",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgb24",
+          "-s",
+          "256x256",
+          "-r",
+          "24",
+          "-i",
+          "<out_dir>/kitten_yawn_6x.rgb24",
+          "-i",
+          "<out_dir>/kitten_yawn_6x.wav",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "<out_dir>/.w57_mux_stage.8htw_cjh/kitten_yawn_6x.mp4"
+        ],
+        "ffprobe_cmd": [
+          "/usr/bin/ffprobe",
+          "-v",
+          "error",
+          "-count_frames",
+          "-show_entries",
+          "stream=codec_type,width,height,r_frame_rate,nb_frames,nb_read_frames,sample_rate,channels,duration",
+          "-of",
+          "json",
+          "<out_dir>/.w57_mux_stage.8htw_cjh/kitten_yawn_6x.mp4"
+        ],
+        "ok": true,
+        "published_atomic_replace": true,
+        "staging_dir_removed": true,
+        "pre_mux_media": {
+          "prefix": "<out_dir>/kitten_yawn_6x",
+          "rgb24_size_ok": true,
+          "rgb24_nontrivial_variance_ok": true,
+          "rgb24_bytes": 28508160,
+          "rgb24_distinct_triplets_at_least": 2,
+          "rgb24_triplets_scanned": 349525,
+          "wav_size_ok": true,
+          "wav_pcm16_rms_ok": true,
+          "wav_bytes": 1153964,
+          "wav_sampwidth": 2,
+          "wav_channels": 2,
+          "wav_framerate": 48000,
+          "wav_header_frames": 288480,
+          "wav_samples_total": 576960,
+          "wav_rms_normalized": 0.005482567343329952,
+          "wav_exact_frames_ok": true,
+          "wav_pcm_bytes_ok": true,
+          "ppm_files_nonempty": true,
+          "ppm_payloads_match_rgb_frames": true,
+          "f0_bytes": 196623,
+          "f0_matches_rgb": true,
+          "f72_bytes": 196623,
+          "f72_matches_rgb": true,
+          "f144_bytes": 196623,
+          "f144_matches_rgb": true,
+          "ok": true
+        },
+        "ffmpeg_returncode": 0,
+        "ffmpeg_timed_out": false,
+        "mp4_bytes": 240466,
+        "ffprobe_returncode": 0,
+        "ffprobe_stderr_tail": "",
+        "ffprobe_checks": {
+          "streams_list_present": true,
+          "video_stream_256x256_24fps_145_decoded_frames": true,
+          "audio_stream_48khz_stereo_duration_6p01s": true
+        },
+        "ffprobe_error": null
+      }
+    },
+    "mode2b_4x": {
+      "elapsed_s": 64.421,
+      "receipt": {
+        "mode": "live_ltx25_e2e_4x",
+        "devices": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "bdfs": [
+          "0000:03:00.0",
+          "0000:23:00.0",
+          "0000:43:00.0",
+          "0000:83:00.0"
+        ],
+        "ok": true,
+        "nan_inf_count": 0,
+        "exact_repeat_bitwise": true,
+        "exact_repeat_sha256_equal": true,
+        "repeat_sha256_passes": {
+          "pass1": {
+            "rgb_frames": "10ff262236834265eafc1709b3716c9034d109ed047c6243b3dae85abd282f4d",
+            "audio_48k": "ef611f62434bb54f630294ff1956172bab433c7bc330e8aba423913df6c16707",
+            "video_latent_a": "70db3abe0568b604d638bc6295410405a6a791ac97364d2dde1cdb45f489ba11",
+            "audio_latent_a": "87d374869e075e720edf1c8b0678a121a6c6632e933309e5156f4f0afa4d20fd",
+            "video_latent_b": "4a33297a1dfed060c10112151f33ae6f853ddb6e584b381500cbb4f754fc2c74",
+            "audio_latent_b": "401f0605a4b6fb59fc2700eb17b486a31cc07b984c128c6b8ec68766c62a3e66"
+          },
+          "pass2": {
+            "rgb_frames": "10ff262236834265eafc1709b3716c9034d109ed047c6243b3dae85abd282f4d",
+            "audio_48k": "ef611f62434bb54f630294ff1956172bab433c7bc330e8aba423913df6c16707",
+            "video_latent_a": "70db3abe0568b604d638bc6295410405a6a791ac97364d2dde1cdb45f489ba11",
+            "audio_latent_a": "87d374869e075e720edf1c8b0678a121a6c6632e933309e5156f4f0afa4d20fd",
+            "video_latent_b": "4a33297a1dfed060c10112151f33ae6f853ddb6e584b381500cbb4f754fc2c74",
+            "audio_latent_b": "401f0605a4b6fb59fc2700eb17b486a31cc07b984c128c6b8ec68766c62a3e66"
+          }
+        },
+        "vmhwm_cap_ok": true,
+        "vmhwm_bytes": 556728320,
+        "host_memory": {
+          "vmhwm_cap_ok": true,
+          "vmhwm_peak_bytes": 556728320,
+          "rss_peak_bytes": 556650496,
+          "vmhwm_cap_bytes": 2684354560
+        },
+        "checks_fail": 0,
+        "checks_pass": 6,
+        "checks": [
+          {
+            "name": "live_e2e_output_finite_nonzero",
+            "pass": true,
+            "rgb_rms": 0.5030988194,
+            "rgb_std": 0.3700258856,
+            "audio_rms": 0.005482747488
+          },
+          {
+            "name": "live_e2e_vram_released",
+            "pass": true
+          },
+          {
+            "name": "live_e2e_repeat_bitwise_equal",
+            "pass": true,
+            "exact_bitwise": true,
+            "exact_sha256_equal": true
+          },
+          {
+            "name": "live_e2e_timings_positive_finite",
+            "pass": true
+          },
+          {
+            "name": "live_e2e_plan_and_devices_ok",
+            "pass": true,
+            "planned_vram_bytes": [
+              12956304640,
+              14955897536,
+              23550688640,
+              22996203008
+            ]
+          },
+          {
+            "name": "vmhwm_within_2_5gib_cap",
+            "pass": true
+          }
+        ],
+        "device_index": 0,
+        "pci_bdf": "0000:03:00.0",
+        "text_load_s": 9.501583294,
+        "dit_load_s": 14.73100979,
+        "aux_load_s": 3.715039877,
+        "text_encode_ms": 323.626152,
+        "dit_context_ms": 100.98294,
+        "stage_a_ms": 2447.974696,
+        "upscale_handoff_ms": 31.940622,
+        "stage_b_ms": 2244.630851,
+        "video_vae_ms": 12042.21179,
+        "audio_vae_ms": 294.646314,
+        "total_generate_ms": 17486.01337,
+        "export_ms": 200.328043,
+        "video_output": {
+          "shape": [
+            1,
+            3,
+            145,
+            256,
+            256
+          ],
+          "rms": 0.5030988194,
+          "std": 0.3700258856
+        },
+        "audio_output": {
+          "sample_rate": 48000,
+          "channels": 2,
+          "samples": 288480,
+          "rms": 0.005482747488
+        },
+        "per_card_vram": [
+          {
+            "device": 0,
+            "bdf": "0000:03:00.0",
+            "before_load_bytes": 34080800768,
+            "after_load_bytes": 21214040064,
+            "after_destroy_bytes": 34002640896,
+            "delta_bytes": 12866760704,
+            "freed_bytes": 12788600832,
+            "retained_bytes": 78159872,
+            "retained_allowance_bytes": 134217728,
+            "contexts_on_card": 1,
+            "released_ok": true
+          },
+          {
+            "device": 1,
+            "bdf": "0000:23:00.0",
+            "before_load_bytes": 34195886080,
+            "after_load_bytes": 19415482368,
+            "after_destroy_bytes": 34108915712,
+            "delta_bytes": 14780403712,
+            "freed_bytes": 14693433344,
+            "retained_bytes": 86970368,
+            "retained_allowance_bytes": 209715200,
+            "contexts_on_card": 2,
+            "released_ok": true
+          },
+          {
+            "device": 2,
+            "bdf": "0000:43:00.0",
+            "before_load_bytes": 34195890176,
+            "after_load_bytes": 12386721792,
+            "after_destroy_bytes": 34113196032,
+            "delta_bytes": 21809168384,
+            "freed_bytes": 21726474240,
+            "retained_bytes": 82694144,
+            "retained_allowance_bytes": 209715200,
+            "contexts_on_card": 2,
+            "released_ok": true
+          },
+          {
+            "device": 3,
+            "bdf": "0000:83:00.0",
+            "before_load_bytes": 34195890176,
+            "after_load_bytes": 11814830080,
+            "after_destroy_bytes": 34113327104,
+            "delta_bytes": 22381060096,
+            "freed_bytes": 22298497024,
+            "retained_bytes": 82563072,
+            "retained_allowance_bytes": 209715200,
+            "contexts_on_card": 2,
+            "released_ok": true
+          }
+        ],
+        "planned_vram_bytes": [
+          12956304640,
+          14955897536,
+          23550688640,
+          22996203008
+        ],
+        "placement_planned_bytes": [
+          12956304640,
+          14955897536,
+          23550688640,
+          22996203008
+        ],
+        "context_counts": [
+          1,
+          2,
+          2,
+          2
+        ],
+        "media_exported": true
+      },
+      "media_check": {
+        "prefix": "<out_dir>/kitten_yawn_4x",
+        "mp4_path": "<out_dir>/kitten_yawn_4x.mp4",
+        "ffmpeg_cmd": [
+          "/usr/bin/ffmpeg",
+          "-nostdin",
+          "-n",
+          "-xerror",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgb24",
+          "-s",
+          "256x256",
+          "-r",
+          "24",
+          "-i",
+          "<out_dir>/kitten_yawn_4x.rgb24",
+          "-i",
+          "<out_dir>/kitten_yawn_4x.wav",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "<out_dir>/.w57_mux_stage.2cbahsjs/kitten_yawn_4x.mp4"
+        ],
+        "ffprobe_cmd": [
+          "/usr/bin/ffprobe",
+          "-v",
+          "error",
+          "-count_frames",
+          "-show_entries",
+          "stream=codec_type,width,height,r_frame_rate,nb_frames,nb_read_frames,sample_rate,channels,duration",
+          "-of",
+          "json",
+          "<out_dir>/.w57_mux_stage.2cbahsjs/kitten_yawn_4x.mp4"
+        ],
+        "ok": true,
+        "published_atomic_replace": true,
+        "staging_dir_removed": true,
+        "pre_mux_media": {
+          "prefix": "<out_dir>/kitten_yawn_4x",
+          "rgb24_size_ok": true,
+          "rgb24_nontrivial_variance_ok": true,
+          "rgb24_bytes": 28508160,
+          "rgb24_distinct_triplets_at_least": 2,
+          "rgb24_triplets_scanned": 349525,
+          "wav_size_ok": true,
+          "wav_pcm16_rms_ok": true,
+          "wav_bytes": 1153964,
+          "wav_sampwidth": 2,
+          "wav_channels": 2,
+          "wav_framerate": 48000,
+          "wav_header_frames": 288480,
+          "wav_samples_total": 576960,
+          "wav_rms_normalized": 0.005482567343329952,
+          "wav_exact_frames_ok": true,
+          "wav_pcm_bytes_ok": true,
+          "ppm_files_nonempty": true,
+          "ppm_payloads_match_rgb_frames": true,
+          "f0_bytes": 196623,
+          "f0_matches_rgb": true,
+          "f72_bytes": 196623,
+          "f72_matches_rgb": true,
+          "f144_bytes": 196623,
+          "f144_matches_rgb": true,
+          "ok": true
+        },
+        "ffmpeg_returncode": 0,
+        "ffmpeg_timed_out": false,
+        "mp4_bytes": 240466,
+        "ffprobe_returncode": 0,
+        "ffprobe_stderr_tail": "",
+        "ffprobe_checks": {
+          "streams_list_present": true,
+          "video_stream_256x256_24fps_145_decoded_frames": true,
+          "audio_stream_48khz_stereo_duration_6p01s": true
+        },
+        "ffprobe_error": null
+      }
+    }
+  },
+  "legacy_comfyui_4x_baseline_s": 5.2415,
+  "visual_inspection": "PASS \u2014 kitten_yawn_6x_f0/f72/f144.png and kitten_yawn_4x_f72.png visually confirmed coherent photorealistic tabby kitten yawning on crocheted blanket (eyes open -> wide yawn -> sleepy closed)."
+}
