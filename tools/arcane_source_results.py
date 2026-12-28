@@ -205,7 +205,8 @@ def layout(root, key, identity, tasks, baseline, checks, folder=None):
         gain = 100 * (draft / serial - 1)
     return dict(id=key, model=name, quant=quant, cards=n, offload=offload, depth=depth,
                 date_utc=suite["started_utc"][:10], source_head=suite["source_head"], engine_sha256=suite["engine_sha256"],
-                suite=str(paths[0]), suite_sha256=digest(raw[0]), quality=str(paths[1]), quality_sha256=digest(raw[1]),
+                suite=paths[0].as_posix(), suite_sha256=digest(raw[0]),
+                quality=paths[1].as_posix(), quality_sha256=digest(raw[1]),
                 ids_compared=comparisons, answers_pass=passed, full_window=None not in speeds,
                 prefill_tok_s=mean(prefill), ttft_ms=mean(latency), serial_tok_s=serial, assisted_tok_s=draft,
                 full_reply_tok_s=full_draft, gain_pct=gain)
@@ -233,7 +234,7 @@ def build(root):
                 and len(set(identity["classes"].values())) == 6 and digest(content) == identity["suite_sha256"]
                 and re.fullmatch(r"[a-f0-9]{40}", identity["source_head"])
                 and re.fullmatch(r"[a-f0-9]{64}", identity["engine_sha256"]), "Incorrect build or prompt list")
-        identities[folder] = (str(path), digest(raw), identity)
+        identities[folder] = (path.as_posix(), digest(raw), identity)
     # Also compare the same quantization on different card counts.
     outputs, checks = defaultdict(dict), defaultdict(dict)
     rows = []

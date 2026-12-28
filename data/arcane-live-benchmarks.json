@@ -1383,6 +1383,103 @@
     "ids_compared": 72009,
     "date_utc": "2026-12-20"
   },
+  "recent": {
+    "muse": {
+      "source": "results/muse-glimmer-1x-3quant-scorecard.json",
+      "date_utc": "2026-12-27",
+      "binary_sha256": "b9a5844c8d19c60976439cfa19b1c2d0f00937ead6cc83b0ec2433d558d16529",
+      "cards": 1,
+      "mode": "lossless",
+      "kv": "f16",
+      "series": {
+        "UD-Q4_K_XL": [
+          {
+            "ctx": 8192,
+            "prefill_tok_s": 734.467,
+            "decode_tok_s": 33.146
+          },
+          {
+            "ctx": 32768,
+            "prefill_tok_s": 698.702,
+            "decode_tok_s": 29.105
+          },
+          {
+            "ctx": 131072,
+            "prefill_tok_s": 571.283,
+            "decode_tok_s": 19.84
+          },
+          {
+            "ctx": 262144,
+            "prefill_tok_s": 451.681,
+            "decode_tok_s": 14.079
+          }
+        ],
+        "UD-Q5_K_XL": [
+          {
+            "ctx": 8192,
+            "prefill_tok_s": 784.283,
+            "decode_tok_s": 23.845
+          },
+          {
+            "ctx": 32768,
+            "prefill_tok_s": 743.378,
+            "decode_tok_s": 21.658
+          },
+          {
+            "ctx": 131072,
+            "prefill_tok_s": 599.875,
+            "decode_tok_s": 16.025
+          },
+          {
+            "ctx": 262144,
+            "prefill_tok_s": 469.473,
+            "decode_tok_s": 12.059
+          }
+        ],
+        "GSQ-RCO-IQ3_XXS": [
+          {
+            "ctx": 8192,
+            "prefill_tok_s": 233.069,
+            "decode_tok_s": 30.979
+          },
+          {
+            "ctx": 32768,
+            "prefill_tok_s": 228.182,
+            "decode_tok_s": 27.682
+          },
+          {
+            "ctx": 131072,
+            "prefill_tok_s": 212.324,
+            "decode_tok_s": 19.064
+          }
+        ]
+      }
+    },
+    "deepseek": {
+      "cards": 6,
+      "mode": "lossless",
+      "kv": "f16",
+      "input_tokens": 2048,
+      "output_tokens": 32,
+      "draft": "DSpark Q8_0 spec5",
+      "builds": [
+        {
+          "source": "data/inference-results/fab5cb6fddce29e1ba3a65e43aa47a57a415f156fd1b0f9d7ee0139fce91a5c0.json",
+          "build": "371a5ba688",
+          "runs": 3,
+          "first_ms": 5170.06,
+          "decode_ms": 404.45
+        },
+        {
+          "source": "data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json",
+          "build": "5be54c7efc",
+          "runs": 3,
+          "first_ms": 4292.16,
+          "decode_ms": 402.72
+        }
+      ]
+    }
+  },
   "release": {
     "version": "v2.0",
     "source": "docs/release-notes/arcane-v2.0-sweep-receipts.json#/sweep",

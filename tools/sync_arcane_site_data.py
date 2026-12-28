@@ -28,8 +28,10 @@ from statistics import mean
 import sys
 
 if __package__:
+    from . import arcane_recent_results as recent
     from . import arcane_source_results as native
 else:
+    import arcane_recent_results as recent
     import arcane_source_results as native
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -305,6 +307,7 @@ def build_manifest(root):
         "sources": sources,
         "architectures": inventory(root),
         **({"native": native.build(root)} if (root / native.FOLDER).is_dir() else {}),
+        **({"recent": recent.build(root)} if (root / recent.MUSE).is_file() else {}),
         "release": release,
         "lab_scope": "Separate development tests. Only explicit modes and card counts are shown. "
                      "Cache and wide-batch diagnostics are excluded from release headlines.",
@@ -371,6 +374,12 @@ def headline(manifest, is_html):
 
 
 def fragment(selector, manifest, is_html):
+    if selector == "muse_context":
+        return recent.muse_table(manifest["recent"]["muse"])
+    if selector == "deepseek_latency":
+        return recent.deepseek_table(manifest["recent"]["deepseek"])
+    if selector == "recent_summary":
+        return recent.summary(manifest["recent"])
     if selector == "headline":
         return headline(manifest, is_html)
     if selector in ("", "summary"):

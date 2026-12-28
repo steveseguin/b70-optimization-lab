@@ -211,6 +211,55 @@ class RepositoryTests(unittest.TestCase):
         self.assertNotIn("warm_cached_e2e_ms", media["audio"][0])
 
 
+class RecentSourceTests(unittest.TestCase):
+    def test_public_benchmark_links_and_modes(self):
+        manifest = load(ROOT / sync.MANIFEST)
+        for run in manifest["native"]["rows"]:
+            for field in ("suite", "quality", "identity"):
+                self.assertNotIn("\\", run[field])
+                self.assertTrue((ROOT / run[field]).is_file())
+        recent = manifest["recent"]
+        self.assertEqual(recent, sync.recent.build(ROOT))
+        for row in recent.values():
+            self.assertEqual((row["mode"], row["kv"]), ("lossless", "f16"))
+        self.assertEqual(sum(map(len, recent["muse"]["series"].values())), 11)
+        table = sync.recent.muse_table(recent["muse"])
+        self.assertEqual(table.count("Not measured"), 1)
+        self.assertIn("698.7", table)
+        self.assertIn("29.1", table)
+
+    def test_muse_rejects_failed_or_compressed_context(self):
+        for key, value in (("kv", "q8_0"), ("mode", "balanced"), ("ctx", 1024),
+                           ("niah_hit", False), ("status", "timeout"), ("prefill_tok_s", 0),
+                           ("decode_tok_s", float("nan"))):
+            with self.subTest(field=key):
+                source = load(ROOT / sync.recent.MUSE)
+                source["quants"]["UD-Q4_K_XL"]["longctx_f16"][1][key] = value
+                with self.assertRaises(ValueError):
+                    sync.recent.muse_results(source)
+
+    def test_deepseek_uses_measured_medians_and_31_intervals(self):
+        ds = sync.recent.deepseek_results(ROOT)
+        catalog = load(ROOT / "data/inference-results/ep6/catalog.json")["rows"]
+        for build, label in zip(ds["builds"], ("Reference", "49")):
+            row, = [r for r in catalog if r["label"] == label and r["mode"] == "lossless"]
+            self.assertEqual(Path(build["source"]).stem, row["record"])
+            self.assertEqual((build["first_ms"], build["decode_ms"]), (row["firstMs"], row["decodeMs"]))
+            self.assertIn(f'{31000 / row["decodeMs"]:.1f} tok/s', sync.recent.deepseek_table(ds))
+        inputs = [load(ROOT / b["source"])["workload"] for b in ds["builds"]]
+        for field in ("promptSha256", "expectedSha256", "weightsSha256", "context", "draft"):
+            self.assertEqual(inputs[0][field], inputs[1][field])
+        self.assertEqual((inputs[0]["inputTokens"], inputs[0]["outputTokens"]), (2048, 32))
+
+    def test_xe1_capacity_note(self):
+        record = load(ROOT / "data/2026-12-27-xe1-qwen4-32k.json")
+        window, reference = record["window"], record["cpu_reference"]
+        tokens, seconds = window["cumulative_prefill_seconds"][-1]
+        self.assertTrue(window["lookup_correct"])
+        self.assertEqual((tokens, round(seconds / 60)), (32760, 18))
+        self.assertEqual((reference["serial_matches"], reference["checkpoints"]), (28, 29))
+
+
 class NativeWorkerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

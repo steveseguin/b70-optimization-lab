@@ -117,7 +117,18 @@ Use `--strict-quality` to reject a fallback. Check `mode` and `kv` at `/health` 
 
 ## Intel Arc Pro B70 benchmarks
 
-### Glimmer 1.5 and DeepSeek Flash 1214
+### [Context and first-token tests](https://neural.download/#recent-benchmarks)
+
+Source builds tested December 27–28, 2026. These single-user tests used Lossless mode and FP16 KV. Use the separate release tables for packaged binaries.
+
+<!-- ARCANE_LIVE_DATA:START recent_summary -->
+- [Muse Glimmer 1.5 30B](https://neural.download/results/muse-glimmer-1x-3quant-scorecard.json) on one B70, UD-Q4_K_XL, no draft. At 32,768 tokens the retrieval test read 698.7 and wrote 29.1 tokens/s. All 11 measured context and weight combinations retrieved the code. IQ3 at 262,144 was unmeasured.
+- DeepSeek V4.1 Flash 1214 on six B70s, UD-IQ2_XXS with MXFP8 and DSpark Q8_0 at depth 5. Median time to first token went from [5.17 s](https://neural.download/data/inference-results/fab5cb6fddce29e1ba3a65e43aa47a57a415f156fd1b0f9d7ee0139fce91a5c0.json) to [4.29 s](https://neural.download/data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json) across two builds with different settings. Each had three fresh 2,048-token prompts after warmup and the same 32-token output.
+<!-- ARCANE_LIVE_DATA:END -->
+
+The [Windows Xe1 capacity test](notes/windows-xe-lpg/2026-12-27-qwen4-32k.md) used a private Qwen4 worker on the Core Ultra 7 265K integrated GPU. Reading 32,760 tokens took nearly 18 minutes. The lookup succeeded, but one of 29 CPU reference checks differed.
+
+### Glimmer 1.5 and DeepSeek Flash 1214 on 12 tasks
 
 **Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-20<!-- ARCANE_LIVE_DATA:END --> UTC.** One chat at a time on 32 GiB B70s, greedy Lossless decoding, FP16 KV and no prompt reuse. We ran the same [12 tasks](repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json) twice with the target alone and twice with a draft. Glimmer used low reasoning effort and DFlash-2 at depth 3. DeepSeek used chat mode without thinking, DSpark at depth 5 and MXFP8 Engram. Glimmer was measured again on 20 December on a faster engine, with every output token, stop and draft count identical to the 19 December run; the DeepSeek row is from 19 December. DeepSeek layouts that stream experts from host memory or NVMe are [held](results/2026-12-19-glimmer-deepseek.md#checks) while an assisted fault is investigated.
 

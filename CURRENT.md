@@ -1,5 +1,7 @@
 # Current Workspace State
 
+- Dec 28 (UTC) **[neural.download benchmark update](https://neural.download/#recent-benchmarks).** The [single-card Muse context tests](results/muse-glimmer-1x-3quant-scorecard.json) and [six-card DeepSeek measurements](data/inference-results/ep6/catalog.json) are separate from release results. The site compares only Lossless FP16 KV runs in this section. Regenerate with `python3 -B tools/sync_arcane_site_data.py --write` and verify with `python3 -B tools/check_site_freshness.py`.
+
 - Dec 28 (UTC) **Wave-LFM2 — `LFM2.5-24B-A2B-Q8_0` / `LFM2.5-2.6B-Q8_0` `HD=64` Global Attention (`lfm3_attn_hd64.hpp`, `lfm3_tu.o`, `steve-b70s` Card 0, `B70_LFM3_ATTN_HD64=1` Default, `TOTAL_NEW_GPU_FAULTS=0`) — 24B Lossless `P2048 2.3544×` Prefill / `1.5195×` Decode (Exact Full SHA), Balanced `P8192 2.6334× / 3.1984×` Prefill/Decode; LFM2.5 Lane COMPLETE/STOPPED on `steve-b70s`:**
   - models: opus=impl+audit-fixes kimi=gpu-test+bench+receipt astra=high-audit carbon=scout+audit
   - playbook: updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md,playbook/hardware/intel-bmg-g31.md)

@@ -45,6 +45,17 @@ Arcane v2.0 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
 
 ## Source builds and lab checks
 
+[Context and first-token tests](https://neural.download/#recent-benchmarks) from December 27–28, 2026 used Lossless mode and FP16 KV on source builds. Keep these separate from release results and ML Bottleneck estimates.
+
+<!-- ARCANE_LIVE_DATA:START recent_summary -->
+- [Muse Glimmer 1.5 30B](https://neural.download/results/muse-glimmer-1x-3quant-scorecard.json) on one B70, UD-Q4_K_XL, no draft. At 32,768 tokens the retrieval test read 698.7 and wrote 29.1 tokens/s. All 11 measured context and weight combinations retrieved the code. IQ3 at 262,144 was unmeasured.
+- DeepSeek V4.1 Flash 1214 on six B70s, UD-IQ2_XXS with MXFP8 and DSpark Q8_0 at depth 5. Median time to first token went from [5.17 s](https://neural.download/data/inference-results/fab5cb6fddce29e1ba3a65e43aa47a57a415f156fd1b0f9d7ee0139fce91a5c0.json) to [4.29 s](https://neural.download/data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json) across two builds with different settings. Each had three fresh 2,048-token prompts after warmup and the same 32-token output.
+<!-- ARCANE_LIVE_DATA:END -->
+
+[Windows Xe1 capacity test](https://neural.download/data/2026-12-27-xe1-qwen4-32k.json) on the Core Ultra 7 265K integrated GPU. The private Qwen4 worker took nearly 18 minutes to read 32,760 tokens. It retrieved the answer but differed from the CPU at one of 29 checkpoints.
+
+### Versioned lab results
+
 <!-- ARCANE_LIVE_DATA:START -->
 Arcane v2.6 · Wave-38 · 2026-12-26 UTC
 <!-- ARCANE_LIVE_DATA:END -->

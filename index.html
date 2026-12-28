@@ -455,6 +455,44 @@ Style genome (duotone-hixffp):
     .card-choice input:checked + span { outline:3px solid Highlight; outline-offset:-4px; }
   }
 
+  /* Single-user source builds. The weight controls work without JavaScript. */
+  #recent-benchmarks { scroll-margin-top: 76px; padding: 34px 0 26px; border-bottom: 2px solid var(--border-strong); }
+  #recent-benchmarks h2 { margin: 4px 0 6px; font-size: clamp(24px, 3.2vw, 36px); line-height: 1.1; letter-spacing: -.025em; }
+  #recent-benchmarks a { color: var(--spot-dark); text-decoration: underline; text-underline-offset: 3px; font-weight: 700; }
+  #recent-benchmarks a:hover { color: var(--ink); }
+  #recent-benchmarks p { margin: 0; text-wrap: pretty; }
+  .bench-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(24px, 4vw, 54px); margin-top: 22px; }
+  .bench-grid article { border-top: 3px solid var(--border-strong); padding-top: 14px; min-width: 0; }
+  .bench-grid h3 { font: 800 clamp(19px, 2vw, 24px)/1.15 var(--body); margin: 5px 0 12px; letter-spacing: -.025em; }
+  .bench-kind { color: var(--spot-dark); font: 700 12px/1.45 var(--mono); letter-spacing: .04em; text-transform: uppercase; }
+  .bench-note { font-size: 15px; line-height: 1.5; color: var(--muted); }
+  .bench-note + .bench-note { padding-top: 10px; }
+  .bench-grid table { margin: 12px 0; border: 0; font-size: 15px; font-variant-numeric: tabular-nums; }
+  .bench-grid th, .bench-grid td { padding: 7px 4px; text-align: right; border-bottom: 1px solid var(--line); }
+  .bench-grid th:first-child { text-align: left; padding-left: 0; }
+  .bench-grid th[scope=col] { font-size: 12px; letter-spacing: .025em; color: var(--muted); }
+  .bench-grid caption { text-align: left; font: 700 13px/1.5 var(--mono); }
+  .bench-grid td { font-weight: 700; }
+  .bench-grid fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
+  .bench-grid fieldset input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+  .bench-grid fieldset label { display: inline-block; min-width: 64px; padding: 8px 12px; border: 1px solid var(--border-strong); font: 700 14px/1.35 var(--mono); text-align: center; cursor: pointer; }
+  .bench-grid fieldset label:hover { background: var(--accent-tint); }
+  .bench-grid fieldset input:checked + label { background: var(--spot); color: var(--paper); border-color: var(--spot); }
+  .bench-grid fieldset input:focus-visible + label { outline: 3px solid var(--ink); outline-offset: 2px; }
+  .bench-grid .rates { display: none; table-layout: fixed; }
+  #weights-Q4:checked ~ .rates-Q4, #weights-Q5:checked ~ .rates-Q5,
+  #weights-IQ3:checked ~ .rates-IQ3 { display: table; }
+  .rates td:not([colspan])::after { content: ""; display: block; position: absolute; left: 5%; width: calc(95% * var(--fraction)); bottom: 1px; height: 3px; background: var(--spot); }
+  .rates td[colspan] { font-weight: 400; color: var(--muted); }
+  .bench-grid .arrival { display: flex; align-items: baseline; gap: .35em; font: 800 clamp(28px, 3.6vw, 44px)/1.15 var(--body); letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
+  .arrival strong { color: var(--spot-dark); }
+  .bench-grid .arrival-label { font-size: 15px; margin-bottom: 12px; }
+  .bench-xe1 { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; }
+  @media (max-width: 800px) {
+    .bench-grid { grid-template-columns: minmax(0, 1fr); }
+    .bench-grid .arrival { font-size: 36px; }
+  }
+
   /* Native worker results */
   #source-runs { scroll-margin-top: 76px; padding: 38px 0 42px; border-bottom: 1px solid var(--line-subtle); }
   #source-runs .source-tag { font: 700 13px/1.5 var(--mono); color: var(--spot-dark); letter-spacing: .05em; text-transform: uppercase; }
@@ -517,7 +555,7 @@ Style genome (duotone-hixffp):
       <div class="hero-actions">
         <a class="button light" href="downloads.html#cli-install">Install b70 for Linux →</a>
         <a class="button outline-light" href="windows/">Windows Desktop · Preview</a>
-        <span class="more"><a href="models/">Browse models</a><a href="#charts">Benchmark charts</a><a href="#source-runs">Glimmer &amp; DeepSeek</a></span>
+        <span class="more"><a href="#recent-benchmarks">Recent benchmarks</a><a href="models/">Browse models</a><a href="#charts">Benchmark charts</a></span>
       </div>
     </div>
     <form class="launch-picker" action="downloads.html#configurator" method="get" aria-label="Start a B70 configuration">
@@ -551,9 +589,83 @@ Style genome (duotone-hixffp):
 
 <main id="main">
 
+<section id="recent-benchmarks" aria-labelledby="recent-title">
+  <div class="wrap">
+    <p class="bench-kind">Source builds · Dec 27–28, 2026 UTC</p>
+    <h2 id="recent-title">Arcane benchmarks on Intel Arc Pro B70</h2>
+    <p>One chat at a time in Lossless mode with full 16-bit KV. For release speeds, see the <a href="#download-now">packaged engine results</a>.</p>
+    <div class="bench-grid">
+      <article>
+        <p class="bench-kind">1 B70 · Long documents</p>
+        <h3>Muse Glimmer 1.5 30B</h3>
+        <fieldset>
+          <legend class="visually-hidden">Choose a weight format for Muse Glimmer</legend>
+          <!-- ARCANE_LIVE_DATA:START muse_context -->
+          <input type="radio" name="weights" id="weights-Q4" checked><label for="weights-Q4">Q4</label>
+          <input type="radio" name="weights" id="weights-Q5"><label for="weights-Q5">Q5</label>
+          <input type="radio" name="weights" id="weights-IQ3"><label for="weights-IQ3">IQ3</label>
+          <table class="rates rates-Q4">
+            <caption>UD-Q4_K_XL · tokens per second</caption>
+            <thead><tr><th scope="col">Context</th><th scope="col">Read</th><th scope="col">Write</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">8,192</th><td style="--fraction:0.9365">734.5</td><td style="--fraction:1.0000">33.1</td></tr>
+              <tr><th scope="row">32,768</th><td style="--fraction:0.8909">698.7</td><td style="--fraction:0.8781">29.1</td></tr>
+              <tr><th scope="row">131,072</th><td style="--fraction:0.7284">571.3</td><td style="--fraction:0.5986">19.8</td></tr>
+              <tr><th scope="row">262,144</th><td style="--fraction:0.5759">451.7</td><td style="--fraction:0.4248">14.1</td></tr>
+            </tbody>
+          </table>
+          <table class="rates rates-Q5">
+            <caption>UD-Q5_K_XL · tokens per second</caption>
+            <thead><tr><th scope="col">Context</th><th scope="col">Read</th><th scope="col">Write</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">8,192</th><td style="--fraction:1.0000">784.3</td><td style="--fraction:0.7194">23.8</td></tr>
+              <tr><th scope="row">32,768</th><td style="--fraction:0.9478">743.4</td><td style="--fraction:0.6534">21.7</td></tr>
+              <tr><th scope="row">131,072</th><td style="--fraction:0.7649">599.9</td><td style="--fraction:0.4835">16.0</td></tr>
+              <tr><th scope="row">262,144</th><td style="--fraction:0.5986">469.5</td><td style="--fraction:0.3638">12.1</td></tr>
+            </tbody>
+          </table>
+          <table class="rates rates-IQ3">
+            <caption>GSQ-RCO-IQ3_XXS · tokens per second</caption>
+            <thead><tr><th scope="col">Context</th><th scope="col">Read</th><th scope="col">Write</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">8,192</th><td style="--fraction:0.2972">233.1</td><td style="--fraction:0.9346">31.0</td></tr>
+              <tr><th scope="row">32,768</th><td style="--fraction:0.2909">228.2</td><td style="--fraction:0.8352">27.7</td></tr>
+              <tr><th scope="row">131,072</th><td style="--fraction:0.2707">212.3</td><td style="--fraction:0.5752">19.1</td></tr>
+              <tr><th scope="row">262,144</th><td colspan="2">Not measured</td></tr>
+            </tbody>
+          </table>
+          <!-- ARCANE_LIVE_DATA:END -->
+        </fieldset>
+        <p class="bench-note">Choose a weight format to compare reading and writing speeds. Each column has its own scale.</p>
+        <p class="bench-note">Muse found the hidden code in all <a href="results/muse-glimmer-1x-3quant-scorecard.json">11 tests</a> without a draft model. The longest IQ3 test exceeded the time limit.</p>
+      </article>
+      <article>
+        <p class="bench-kind">6 B70s · Time to first token</p>
+        <h3>DeepSeek V4.1 Flash 1214</h3>
+        <!-- ARCANE_LIVE_DATA:START deepseek_latency -->
+        <p class="arrival">5.17 s <span aria-hidden="true">→</span> <strong>4.29 s</strong></p>
+        <p class="arrival-label">The first token arrived sooner. Writing speed barely changed.</p>
+        <table aria-label="DeepSeek response time and generation rate">
+          <thead><tr><th scope="col">Build</th><th scope="col">First token</th><th scope="col">Write</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><a href="data/inference-results/fab5cb6fddce29e1ba3a65e43aa47a57a415f156fd1b0f9d7ee0139fce91a5c0.json">Reference</a></th><td>5.17 s</td><td>76.6 tok/s</td></tr>
+            <tr><th scope="row"><a href="data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json">Dec 28</a></th><td>4.29 s</td><td>77.0 tok/s</td></tr>
+          </tbody>
+        </table>
+        <!-- ARCANE_LIVE_DATA:END -->
+        <p class="bench-note">Median of three runs per build after warmup. Each run read the same 2,048 tokens from scratch and produced the same 32 tokens. Write speed covers the final 31.</p>
+        <p class="bench-note">16K context, UD-IQ2_XXS + MXFP8, DSpark Q8_0 at depth 5. Builds and settings differ. <a href="https://mlbottleneck.com/checkpoints.html#lab">Explore all seven builds on ML Bottleneck</a></p>
+      </article>
+    </div>
+    <aside class="bench-xe1">
+      <p class="bench-note"><strong>Windows on integrated graphics.</strong> A private Qwen4-35B-A3B test on a Core Ultra 7 265K took nearly 18 minutes to read 32,760 tokens. It found the answer, but one of 29 CPU checks differed. <a href="data/2026-12-27-xe1-qwen4-32k.json">Xe1 capacity test</a></p>
+    </aside>
+  </div>
+</section>
+
 <section id="download-now" aria-labelledby="t-download-now">
   <div class="wrap">
-    <h2 id="t-download-now">Arcane on Intel Arc Pro B70</h2>
+    <h2 id="t-download-now">Downloads and earlier benchmarks</h2>
     <p class="launcher-lead"><strong>Prefill</strong> measures how fast Arcane reads your prompt. <strong>Decode</strong> measures how fast it writes the reply. Rates are in tokens per second (tok/s) and timings in milliseconds (ms).</p>
 
     <div class="launcher-grid">
@@ -583,9 +695,9 @@ Style genome (duotone-hixffp):
               <td><strong>293.8 Lossless</strong><br><small>347.5 Balanced · lossy</small></td>
             </tr>
             <tr>
-              <th scope="row"><a href="docs/release-notes/arcane-v2.6-universal.md">DeepSeek-V4.1-Flash-1214</a><br><small>UD-IQ2_XXS + MXFP8 + DSpark Q8_0 · 6× EP=6 · v2.6 W38 &amp; W33 tests · <a href="#source-runs">New source results</a></small></th>
-              <td><strong>2,976 tok/s</strong> P8K prefill (lossy Balanced, FP16 KV)<br><small>60K needle pf <strong>3,189 tok/s</strong> (lossy Balanced, 3/3 PASS) · Lossless P4K <strong>487.5 tok/s</strong> (W33 0-ULP)</small></td>
-              <td><strong>1,205–1,248.6 tok/s</strong> s128 wide decode (lossy FP4 KV)<br><small>lossy &middot; <strong>30.02 tok/s</strong> 1M ctx spec=0 (lossy FP4 KV, needle PASS)<br>Earlier 32K FP16 KV: <strong>62.9 Lossless</strong> / <strong>97.6 Balanced</strong> (Wave-22M)</small></td>
+              <th scope="row"><a href="docs/release-notes/arcane-v2.6-universal.md">DeepSeek-V4.1-Flash-1214</a><br><small>UD-IQ2_XXS + MXFP8 + DSpark Q8_0 · 6× · v2.6 and earlier · <a href="#source-runs">12-task suite</a></small></th>
+              <td>487.5 Lossless · 4K<br><small>Lossy Balanced, FP16 KV · 2,976 at 8K · 3,189 at 60K (3/3 retrieval)</small></td>
+              <td><strong>62.9 Lossless · 32K</strong><br><small>FP16 KV · 97.6 Balanced (lossy)<br>Lossy FP4 KV · 1,205–1,248.6 across 128 slots · 30.02 at 1M without drafting</small></td>
             </tr>
             <tr>
               <th scope="row"><a href="docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json">Ornith-1.5-35B-A3B</a><br><small>Q4_K_M + MTP=2 · lab</small></th>
