@@ -17,6 +17,8 @@
 
 #include "ltx25_types.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -25,6 +27,7 @@
 #include <memory>
 #include <numbers>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include <fcntl.h>
@@ -250,11 +253,11 @@ struct Ltx25E2eTimings {
     double text_load_s = 0.0, dit_load_s = 0.0, aux_load_s = 0.0;       // for the caller to fill in
     double text_encode_ms = 0.0, dit_context_ms = 0.0;
     double stage_a_ms = 0.0, upscale_handoff_ms = 0.0, stage_b_ms = 0.0;
-    double video_vae_ms = 0.0, audio_vae_ms = 0.0;
+    double video_vae_ms = 0.0, audio_vae_ms = 0.0;                      // when audio overlaps video, audio_vae_ms is post-video tail wait
     double total_generate_ms = 0.0;                                     // the seven above, noise included; no load, no export
     double export_ms = 0.0;                                             // for the caller to fill in
-    Ltx25E2eVideoTimings video_detail;                                  // parts of video_vae_ms and audio_vae_ms
-    Ltx25E2eAudioTimings audio_detail;
+    Ltx25E2eVideoTimings video_detail;                                  // decode_video() breakdown
+    Ltx25E2eAudioTimings audio_detail;                                  // full decode_audio() breakdown (independent of overlap)
 };
 
 struct Ltx25E2eResult {
@@ -265,6 +268,60 @@ struct Ltx25E2eResult {
     int frames = 0, height = 0, width = 0, audio_samples = 0, audio_sample_rate = 48000;
     Ltx25E2eTimings timings;
 };
+
+namespace detail {
+
+// Runs fn(chunk_index, begin, end) over [0, n) in up to 8 contiguous chunks on threads (plus the calling thread), with
+// chunk boundaries aligned to a multiple of `align`. Joins every started thread on every exit path; if spawning throws
+// std::system_error, the calling thread runs the remaining unstarted chunks serially. `fn` must not throw.
+template <class F>
+void parallel_chunks(size_t n, size_t align, const F& fn) {
+    if (n == 0) return;
+    const unsigned max_threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    const size_t units = n / align;
+    const size_t nchunks = std::min<size_t>(max_threads, units == 0 ? 1 : units);
+    if (nchunks <= 1) {
+        fn(size_t{0}, size_t{0}, n);
+        return;
+    }
+    size_t begin[8]{}, end[8]{};
+    for (size_t k = 0; k < nchunks; ++k) {
+        begin[k] = ((units * k) / nchunks) * align;
+        end[k] = (k + 1 == nchunks) ? n : ((units * (k + 1)) / nchunks) * align;
+    }
+
+    std::array<std::thread, 8> threads{};
+    size_t spawned = 0, serial_from = nchunks;
+    auto join_all = [&]() noexcept {
+        for (size_t i = 0; i < spawned; ++i)
+            if (threads[i].joinable()) threads[i].join();
+    };
+    struct JoinGuard {
+        std::array<std::thread, 8>& ts;
+        size_t& count;
+        ~JoinGuard() noexcept {
+            for (size_t i = 0; i < count; ++i)
+                if (ts[i].joinable()) ts[i].join();
+        }
+    } guard{threads, spawned};
+    try {
+        for (size_t k = 1; k < nchunks; ++k) {
+            threads[k - 1] = std::thread([&, k] {
+                try { fn(k, begin[k], end[k]); } catch (...) {}
+            });
+            ++spawned;
+        }
+    } catch (const std::system_error&) {
+        serial_from = spawned + 1;      // chunks 1..spawned are already running on threads
+    } catch (const std::bad_alloc&) {
+        serial_from = spawned + 1;
+    }
+    fn(size_t{0}, begin[0], end[0]);
+    for (size_t k = serial_from; k < nchunks; ++k) fn(k, begin[k], end[k]);
+    join_all();
+}
+
+} // namespace detail
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Noise
@@ -295,14 +352,24 @@ private:
         for (const uint64_t field : {static_cast<uint64_t>(stream), step, channel_tag}) k = mix((k ^ field) + kGamma);
         return k;
     }
-    static void fill_span(uint64_t key, std::span<float> out) {
-        for (size_t i = 0; i < out.size(); i += 2) {
+    static void fill_range(uint64_t key, std::span<float> out, size_t begin, size_t end) noexcept {
+        for (size_t i = begin; i < end; i += 2) {
             const uint64_t z = mix(key + (i / 2 + 1) * kGamma);
             const double r = std::sqrt(-2.0 * std::log((static_cast<double>(z >> 32) + 0.5) * 0x1p-32));       // never log(0)
             const double a = 2.0 * std::numbers::pi * (static_cast<double>(z & 0xFFFFFFFFu) * 0x1p-32);
             out[i] = static_cast<float>(r * std::cos(a));
-            if (i + 1 < out.size()) out[i + 1] = static_cast<float>(r * std::sin(a));
+            if (i + 1 < end) out[i + 1] = static_cast<float>(r * std::sin(a));
         }
+    }
+    static void fill_span(uint64_t key, std::span<float> out) {
+        if (out.size() < 65536) {
+            fill_range(key, out, 0, out.size());
+            return;
+        }
+        // Even chunk boundaries keep Box-Muller pairs (i, i+1) together, so output is bitwise identical to serial.
+        detail::parallel_chunks(out.size(), 2, [&](size_t, size_t b, size_t e) noexcept {
+            fill_range(key, out, b, e);
+        });
     }
     uint64_t seed_;
 };
@@ -356,6 +423,8 @@ public:
     // Takes the normalized latent. Returns the samples per channel.
     virtual int decode_audio(std::span<const float> audio_latent_norm, int latent_frames, std::span<float> out_stereo_48k,
                              Ltx25E2eAudioTimings* timings = nullptr) = 0;
+    // True when decode_video() and decode_audio() execute on independent devices/queues and may run concurrently.
+    virtual bool can_overlap_video_audio() const { return false; }
     virtual void unload() {}
     virtual uint64_t device_bytes() const { return 0; }
 };
@@ -367,9 +436,20 @@ namespace detail {
 
 // Tests the exponent bits: std::isfinite is always true under fast-math flags.
 inline bool all_finite(std::span<const float> v) {
-    uint32_t bad = 0;
-    for (const float x : v) bad |= static_cast<uint32_t>((std::bit_cast<uint32_t>(x) & 0x7F800000u) == 0x7F800000u);
-    return bad == 0;
+    if (v.size() < 262144) {
+        uint32_t bad = 0;
+        for (const float x : v) bad |= static_cast<uint32_t>((std::bit_cast<uint32_t>(x) & 0x7F800000u) == 0x7F800000u);
+        return bad == 0;
+    }
+    uint32_t bad[8] = {};
+    parallel_chunks(v.size(), 1, [&](size_t k, size_t b, size_t e) noexcept {
+        uint32_t local = 0;
+        for (size_t i = b; i < e; ++i) local |= static_cast<uint32_t>((std::bit_cast<uint32_t>(v[i]) & 0x7F800000u) == 0x7F800000u);
+        bad[k] = local;
+    });
+    uint32_t merged = 0;
+    for (const uint32_t x : bad) merged |= x;
+    return merged == 0;
 }
 
 inline void require_finite(std::span<const float> v, const char* what) {
@@ -496,6 +576,33 @@ inline Ltx25E2eResult run_ltx25_e2e(Ltx25TextBackend& text, Ltx25DitBackend& dit
     require_finite(r.audio_latent_b, "the noised stage B audio latent");
     lap(t.upscale_handoff_ms);
 
+    // Overlap VideoVaeInit noise generation (114 MB, counter-based 0-ULP) with Stage B denoising when not overridden.
+    std::vector<float> x_t_noise;
+    bool x_t_ready = false;
+    std::thread noise_thread;
+    auto join_noise = [&]() noexcept {
+        if (noise_thread.joinable()) noise_thread.join();
+    };
+    struct JoinGuard {
+        std::thread& t;
+        ~JoinGuard() { if (t.joinable()) t.join(); }
+    } noise_guard{noise_thread};
+    if (!custom.video_vae_init) {
+        x_t_noise.resize(cfg.rgb_elems());
+        try {
+            noise_thread = std::thread([&generator, &x_t_noise, &x_t_ready]() noexcept {
+                try {
+                    generator.fill(Stream::VideoVaeInit, 0, x_t_noise);
+                    x_t_ready = true;
+                } catch (...) {}
+            });
+        } catch (const std::system_error&) {
+            x_t_ready = false;
+        } catch (const std::bad_alloc&) {
+            x_t_ready = false;
+        }
+    }
+
     dit.set_clip(cfg.clip_b());
     if (check_cancel) check_cancel();
     detail::e2e_denoise(dit, r.video_latent_b, r.audio_latent_b, SIGMAS_B, cfg, step_noise(custom.stage_b_step, Stream::StageBStep), check_cancel);
@@ -505,20 +612,63 @@ inline Ltx25E2eResult run_ltx25_e2e(Ltx25TextBackend& text, Ltx25DitBackend& dit
 
     if (check_cancel) check_cancel();
     r.rgb_frames.resize(cfg.rgb_elems());
+    r.audio_48k.resize(2 * static_cast<size_t>(r.audio_samples));
+
+    const bool overlap_audio = aux.can_overlap_video_audio();
+    std::thread audio_thread;
+    std::exception_ptr audio_err;
+    int audio_out_samples = 0;
+    bool audio_started = false;
+    struct AudioJoinGuard {
+        std::thread& t;
+        ~AudioJoinGuard() { if (t.joinable()) t.join(); }
+    } audio_guard{audio_thread};
+
     {
-        std::vector<float> latent(r.video_latent_b.size()), x_t(r.rgb_frames.size());
+        std::vector<float> latent(r.video_latent_b.size());
         aux.un_normalize_video_latent(r.video_latent_b, latent);
-        if (custom.video_vae_init) custom.video_vae_init(x_t);
-        else generator.fill(Stream::VideoVaeInit, 0, x_t);
-        aux.decode_video(latent, x_t, r.rgb_frames, grid_b, &t.video_detail);
+        join_noise();
+        if (custom.video_vae_init) {
+            x_t_noise.resize(r.rgb_frames.size());
+            custom.video_vae_init(x_t_noise);
+        } else if (!x_t_ready) {
+            if (x_t_noise.size() != r.rgb_frames.size()) x_t_noise.resize(r.rgb_frames.size());
+            generator.fill(Stream::VideoVaeInit, 0, x_t_noise);
+        }
+        // Start audio decoding only once host prep is done so overlap touches solely decode_video() || decode_audio().
+        if (overlap_audio) {
+            try {
+                audio_thread = std::thread([&]() noexcept {
+                    try {
+                        audio_out_samples = aux.decode_audio(r.audio_latent_b, cfg.audio_frames, r.audio_48k, &t.audio_detail);
+                    } catch (...) {
+                        audio_err = std::current_exception();
+                    }
+                });
+                audio_started = true;
+            } catch (const std::system_error&) {
+                audio_started = false;
+            } catch (const std::bad_alloc&) {
+                audio_started = false;
+            }
+        }
+        aux.decode_video(latent, x_t_noise, r.rgb_frames, grid_b, &t.video_detail);
+        std::vector<float>().swap(x_t_noise);
     }
     require_finite(r.rgb_frames, "the video");
     lap(t.video_vae_ms);
 
-    if (check_cancel) check_cancel();
-    r.audio_48k.resize(2 * static_cast<size_t>(r.audio_samples));
-    if (aux.decode_audio(r.audio_latent_b, cfg.audio_frames, r.audio_48k, &t.audio_detail) != r.audio_samples)
-        throw std::runtime_error("LTX 2.5: the audio decoder returned another number of samples");
+    if (audio_started) {
+        if (audio_thread.joinable()) audio_thread.join();
+        if (audio_err) std::rethrow_exception(audio_err);
+        if (check_cancel) check_cancel();
+        if (audio_out_samples != r.audio_samples)
+            throw std::runtime_error("LTX 2.5: the audio decoder returned another number of samples");
+    } else {
+        if (check_cancel) check_cancel();
+        if (aux.decode_audio(r.audio_latent_b, cfg.audio_frames, r.audio_48k, &t.audio_detail) != r.audio_samples)
+            throw std::runtime_error("LTX 2.5: the audio decoder returned another number of samples");
+    }
     require_finite(r.audio_48k, "the audio");
     lap(t.audio_vae_ms);
     return r;
@@ -684,11 +834,13 @@ std::unique_ptr<Ltx25DitBackend> make_ltx25_dit_backend(const std::string& path,
                                                         uint64_t vram_reserve_bytes = uint64_t{1} << 30);
 
 // ltx25_upscaler_audio_tu.cpp, which needs ltx25_video_vae_tu.cpp. With `sequential`, each model is loaded when a call needs it
-// and replaces the one before it.
+// and replaces the one before it. When `audio_device` is non-null, distinct from `device`, and `!sequential`, the audio VAE
+// runs on its own device/context/queue so decode_audio() overlaps decode_video().
 std::unique_ptr<Ltx25AuxBackend> make_ltx25_aux_backend(const std::string& upscaler_path, const std::string& video_vae_path,
                                                         const std::string& audio_vae_path, const sycl::device& device, const Ltx25E2eGrid& stage_a_grid,
                                                         const Ltx25E2eGrid& stage_b_grid, int audio_latent_frames,
-                                                        uint64_t vram_reserve_bytes = uint64_t{1} << 30, bool sequential = false);
+                                                        uint64_t vram_reserve_bytes = uint64_t{1} << 30, bool sequential = false,
+                                                        const sycl::device* audio_device = nullptr);
 
 #endif // B70_SHARED_HOST_ONLY
 

@@ -23,15 +23,19 @@ Ltx25LatentGrid latent_grid(const Ltx25E2eGrid& g) { return {g.frames, g.height,
 class AuxBackend final : public Ltx25AuxBackend {
 public:
     AuxBackend(const std::string& upscaler_path, const std::string& video_vae_path, const std::string& audio_vae_path, const sycl::device& device,
-               const Ltx25E2eGrid& grid_a, const Ltx25E2eGrid& grid_b, int audio_frames, uint64_t reserve, bool sequential)
+               const Ltx25E2eGrid& grid_a, const Ltx25E2eGrid& grid_b, int audio_frames, uint64_t reserve, bool sequential,
+               const sycl::device* audio_device)
         : upscaler_file_(upscaler_path), video_file_(video_vae_path), audio_file_(audio_vae_path), stats_(read_ltx25_video_vae_stats(video_file_)),
           grid_a_(grid_a), grid_b_(grid_b), audio_frames_(audio_frames), reserve_(reserve), sequential_(sequential),
-          loaded_(std::make_unique<Loaded>(device)) {
+          loaded_(std::make_unique<Loaded>(device)),
+          audio_loaded_((!sequential_ && audio_device && *audio_device != device) ? std::make_unique<Loaded>(*audio_device) : nullptr) {
         if (sequential_) return;
         (void)upscaler();
         (void)audio();
         (void)video();
     }
+
+    bool can_overlap_video_audio() const override { return loaded_ && audio_loaded_ && !sequential_; }
 
     int video_in_channels() const override { return stats_.in_channels; }
 
@@ -55,34 +59,40 @@ public:
 
     int decode_audio(std::span<const float> audio_latent_norm, int latent_frames, std::span<float> out_stereo_48k, Ltx25E2eAudioTimings* timings) override {
         if (!loaded_) throw std::logic_error("LTX 2.5 aux backend: unloaded");
-        loaded_->async_latch->throw_if_failed("audio_vae entry");
+        Loaded& al = audio_loaded_ ? *audio_loaded_ : *loaded_;
+        al.async_latch->throw_if_failed("audio_vae entry");
         Ltx25AudioVaeRunner& runner = audio();
         const int samples = runner.shape(latent_frames).high;
         // The runner takes an empty output as "not wanted".
         if (out_stereo_48k.size() != 2 * static_cast<size_t>(samples)) throw std::invalid_argument("LTX 2.5 aux backend: the audio output has the wrong size");
         Ltx25AudioTimings t;
         runner.forward(audio_latent_norm, latent_frames, {.waveform_48k = out_stereo_48k}, timings ? &t : nullptr);
-        loaded_->async_latch->throw_if_failed("audio_vae");
+        al.async_latch->throw_if_failed("audio_vae");
         if (timings) *timings = {t.decoder_ms, t.vocoder_ms, t.bwe_ms};
         return samples;
     }
 
     void unload() override {
-        if (!loaded_) return;
-        const std::shared_ptr<AsyncErrorLatch> latch = loaded_->async_latch;
+        if (!loaded_ && !audio_loaded_) return;
+        const std::shared_ptr<AsyncErrorLatch> latch = loaded_ ? loaded_->async_latch : nullptr;
+        const std::shared_ptr<AsyncErrorLatch> audio_latch = audio_loaded_ ? audio_loaded_->async_latch : nullptr;
         const uint64_t fail_before = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
+        audio_loaded_.reset();
         loaded_.reset();
         const uint64_t fail_after = g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
-        latch->throw_if_failed("aux unload");
+        if (latch) latch->throw_if_failed("aux unload");
+        if (audio_latch) audio_latch->throw_if_failed("aux audio unload");
         if (fail_after != fail_before)
             throw std::runtime_error("LTX 2.5 aux backend: drain or device free failed during unload");
     }
 
     // What is on the card now.
     uint64_t device_bytes() const override {
-        if (!loaded_) return 0;
+        if (!loaded_ && !audio_loaded_) return 0;
         const auto bytes = [](const auto& runner) { return runner ? runner->device_bytes() : uint64_t{0}; };
-        return bytes(loaded_->upscaler) + bytes(loaded_->video) + bytes(loaded_->audio);
+        uint64_t total = loaded_ ? (bytes(loaded_->upscaler) + bytes(loaded_->video) + bytes(loaded_->audio)) : uint64_t{0};
+        if (audio_loaded_) total += bytes(audio_loaded_->audio);
+        return total;
     }
 
 private:
@@ -104,9 +114,9 @@ private:
 
     // Returns the runner in `slot`, loading it first if needed.
     template <class Runner, class Make>
-    Runner& load(std::unique_ptr<Runner> Loaded::*slot, Make&& make) {
+    Runner& load(std::unique_ptr<Runner> Loaded::*slot, Make&& make, Loaded* target = nullptr) {
         if (!loaded_) throw std::logic_error("LTX 2.5 aux backend: unloaded");
-        Loaded& l = *loaded_;
+        Loaded& l = target ? *target : *loaded_;
         if (!(l.*slot)) {
             l.async_latch->throw_if_failed("aux load entry");
             if (sequential_) {
@@ -145,7 +155,7 @@ private:
             Ltx25AudioVaeOptions o;
             o.vram_reserve_bytes = reserve_;
             return std::make_unique<Ltx25AudioVaeRunner>(q, audio_file_, audio_frames_, ac, o);
-        });
+        }, audio_loaded_.get());
     }
 
     SingleSafetensorsFile upscaler_file_, video_file_, audio_file_;     // mapped, not read into memory; `sequential` reloads from them
@@ -155,17 +165,19 @@ private:
     uint64_t reserve_;
     bool sequential_;
     std::unique_ptr<Loaded> loaded_;
+    std::unique_ptr<Loaded> audio_loaded_;
 };
 
 } // namespace
 
 std::unique_ptr<Ltx25AuxBackend> make_ltx25_aux_backend(const std::string& upscaler_path, const std::string& video_vae_path, const std::string& audio_vae_path,
                                                         const sycl::device& device, const Ltx25E2eGrid& stage_a_grid, const Ltx25E2eGrid& stage_b_grid,
-                                                        int audio_latent_frames, uint64_t vram_reserve_bytes, bool sequential) {
+                                                        int audio_latent_frames, uint64_t vram_reserve_bytes, bool sequential,
+                                                        const sycl::device* audio_device) {
     if (stage_b_grid.frames != stage_a_grid.frames || stage_b_grid.height != 2 * int64_t{stage_a_grid.height} || stage_b_grid.width != 2 * int64_t{stage_a_grid.width})
         throw std::invalid_argument("LTX 2.5 aux backend: stage B must have the frames of stage A and twice its height and width");
     return std::make_unique<AuxBackend>(upscaler_path, video_vae_path, audio_vae_path, device, stage_a_grid, stage_b_grid, audio_latent_frames,
-                                        vram_reserve_bytes, sequential);
+                                        vram_reserve_bytes, sequential, audio_device);
 }
 
 #endif

@@ -578,6 +578,30 @@ constexpr GemmGrid gemm_grid(size_t row_tiles, size_t col_tiles) {
     return {{row_tiles, col_tiles}, local, false};
 }
 
+// 32 x 32 tiles give a small product few threads, each waiting for one load after another: N = 32 with M = 304 is 10 threads
+// for the 2048 hardware threads of BMG-G31. Up to a quarter of the GPU, 16 x 16 tiles that hold several input tiles in
+// flight are used instead. Both compute every output with the same chain of DPAS steps, so the results are bit-identical.
+inline constexpr size_t kNarrowGemmMaxThreads = 512;
+constexpr bool narrow_gemm(int M, int N) {
+    return (static_cast<size_t>(M) + 31) / 32 * (static_cast<size_t>(N) / 32) <= kNarrowGemmMaxThreads;
+}
+
+// Grid of the elementwise kernels: one work-item per unit (8 elements or 1) of each row, so that an index never has to be
+// divided. Short rows share a work-group. Only the units are padded.
+struct RowGrid {
+    std::array<size_t, 2> global, local;
+};
+constexpr RowGrid row_grid(size_t rows, size_t units, size_t cap = 64) {
+    const size_t across = units <= cap ? units : padded_local_size(units, cap);
+    return {{rows, (units + across - 1) / across * across}, {local_size(rows, std::bit_floor(cap / across)), across}};
+}
+
+// The elementwise kernels move 8 BF16 values per work-item when every group of 8 starts at a 16-byte boundary.
+inline bool aligned16(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0; }
+inline bool aligned16(const FrameParam& p) {
+    return aligned16(p.values) && aligned16(p.table) && (p.rows == 1 || p.stride % 8 == 0);
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -655,8 +679,59 @@ ESIMD_INLINE void store_activated(T* dst, es::simd<float, 16> v) SYCL_ESIMD_FUNC
     else es::block_store<float, 16>(dst, v);
 }
 
+// DPAS operand B for 16 outputs from n0 on and inputs [16 b, 16 b + 16). The sizes of 2D surfaces are minus-1 encoded.
+template <WeightLayout Layout>
+ESIMD_INLINE es::simd<bf, 256> load_weight_tile(const bf* w, int N, int K, int n0, int b) SYCL_ESIMD_FUNCTION {
+    if constexpr (Layout == WeightLayout::Vnni16) {
+        const size_t tile = static_cast<size_t>(n0 / 16) * static_cast<size_t>((K + 15) / 16) + static_cast<size_t>(b);
+        es::simd<uint64_t, 64> raw = esx::lsc_block_load<uint64_t, 64, esx::lsc_data_size::default_size, esx::cache_hint::cached,
+                                                         esx::cache_hint::cached>(reinterpret_cast<const uint64_t*>(w + tile * 256));
+        return es::simd<bf, 256>(raw.template bit_cast_view<bf>());
+    } else {
+        // The transposed DWORD load yields [8 input pairs][16 outputs][2], which is DPAS operand B.
+        const unsigned row_bytes = static_cast<unsigned>(K) * 2u - 1u;
+        es::simd<uint32_t, 128> pairs = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
+            reinterpret_cast<const uint32_t*>(w), row_bytes, static_cast<unsigned>(N) - 1u, row_bytes, b * 8, n0);
+        return pairs.template bit_cast_view<bf>();
+    }
+}
+
+// How many input tiles ahead of the DPAS the GEMM kernels prefetch. Even, because a cache line of a row holds two input
+// tiles; 0 turns prefetching off. Wave-58B Card-4 profiling showed lsc_prefetch_2d inside the main 32x32 loop regressed
+// Stage B ff_dn 2.75x and ff_up 1.97x by flooding the LSU queue / evicting live lines, so keep it off (0).
+inline constexpr int kPrefetchTiles = 0;
+static_assert(kPrefetchTiles >= 0 && kPrefetchTiles % 2 == 0);
+
+// Brings input tiles b and b + 1 of `Rows` rows of A and `Cols` outputs of the weights into L1. Takes no registers beyond the
+// message headers. b must be even. Tiles past K are skipped: packed weights may end there.
+template <WeightLayout Layout, int Rows, int Cols>
+ESIMD_INLINE void prefetch_tiles(const bf* a, const bf* w, int M, int N, int K, int m0, int n0, int b) SYCL_ESIMD_FUNCTION {
+    constexpr auto kHint = esx::cache_hint::cached;
+    const int blocks = (K + 15) / 16;
+    if (b >= blocks) return;
+    const unsigned row_bytes = static_cast<unsigned>(K) * 2u - 1u;
+    esx::lsc_prefetch_2d<uint32_t, 16, Rows, 1, kHint, kHint>(reinterpret_cast<const uint32_t*>(a), row_bytes,
+                                                              static_cast<unsigned>(M) - 1u, row_bytes, b * 8, m0);
+    if constexpr (Layout == WeightLayout::RowMajor) {
+        esx::lsc_prefetch_2d<uint32_t, 16, Cols, 1, kHint, kHint>(reinterpret_cast<const uint32_t*>(w), row_bytes,
+                                                                  static_cast<unsigned>(N) - 1u, row_bytes, b * 8, n0);
+    } else {
+        const size_t tile_row = static_cast<size_t>(blocks) * 256;
+        const bf* tile = w + static_cast<size_t>(n0 / 16) * tile_row + static_cast<size_t>(b) * 256;
+#pragma unroll
+        for (int c = 0; c < Cols / 16; ++c) {
+            esx::lsc_prefetch<uint64_t, 64, esx::lsc_data_size::default_size, kHint, kHint>(reinterpret_cast<const uint64_t*>(tile));
+            if (b + 1 < blocks)
+                esx::lsc_prefetch<uint64_t, 64, esx::lsc_data_size::default_size, kHint, kHint>(
+                    reinterpret_cast<const uint64_t*>(tile + 256));
+            if (c + 1 < Cols / 16) tile += tile_row;
+        }
+    }
+}
+
 // One thread computes 32 rows by 32 outputs, register-blocked: per 16 inputs it loads one A tile and two weight tiles and
-// issues 8 DPAS. That is 64 GRF of accumulators, 16 of A and 16 of weights. gemm_grid() lays out the threads.
+// issues 8 DPAS. That is 64 GRF of accumulators, 16 of A and 16 of weights, which leaves no room for a second set of tiles;
+// prefetching overlaps the memory latency with the DPAS instead. gemm_grid() lays out the threads.
 template <class Out, Activation Act, WeightLayout Layout>
 struct XmxGemmKernel : EsimdKernel {
     static constexpr int RB = 4, CB = 2, kRows = 8 * RB, kCols = 16 * CB;
@@ -674,27 +749,17 @@ struct XmxGemmKernel : EsimdKernel {
         if (m0 >= M || n0 >= N) return;
         const int blocks = (K + 15) / 16;
         const unsigned row_bytes = static_cast<unsigned>(K) * 2u - 1u;      // 2D surfaces are minus-1 encoded
-        const size_t tile_row = static_cast<size_t>(blocks) * 256;
 
         es::simd<float, 128 * RB * CB> acc = 0.0f;
         for (int b = 0; b < blocks; ++b) {
+            if constexpr (kPrefetchTiles > 0)
+                if (b % 2 == 0) prefetch_tiles<Layout, kRows, kCols>(a, w, M, N, K, m0, n0, b + kPrefetchTiles);
             // Rows past M and inputs past K read as zero.
             es::simd<bf, 128 * RB> at = esx::lsc_load_2d<bf, 16, kRows, 1, false, false>(
                 a, row_bytes, static_cast<unsigned>(M) - 1u, row_bytes, b * 16, m0);
 #pragma unroll
             for (int c = 0; c < CB; ++c) {
-                es::simd<bf, 256> wt;
-                if constexpr (Layout == WeightLayout::Vnni16) {
-                    const bf* tiles = w + static_cast<size_t>(n0 / 16) * tile_row;
-                    wt = es::block_load<bf, 256>(tiles + static_cast<size_t>(c) * tile_row + static_cast<size_t>(b) * 256,
-                                                 es::properties{es::alignment<64>});
-                } else {
-                    // The transposed DWORD load yields [8 input pairs][16 outputs][2], which is DPAS operand B.
-                    es::simd<uint32_t, 128> pairs = esx::lsc_load_2d<uint32_t, 8, 16, 1, true, false>(
-                        reinterpret_cast<const uint32_t*>(w), row_bytes, static_cast<unsigned>(N) - 1u, row_bytes, b * 8,
-                        n0 + c * 16);
-                    wt = pairs.template bit_cast_view<bf>();
-                }
+                const es::simd<bf, 256> wt = load_weight_tile<Layout>(w, N, K, n0 + c * 16, b);
 #pragma unroll
                 for (int r = 0; r < RB; ++r) {
                     const es::simd<bf, 128> rows = at.template select<128, 1>(r * 128);
@@ -715,6 +780,73 @@ struct XmxGemmKernel : EsimdKernel {
                 const es::simd<float, 16> v = acc.template select<16, 1>((r / 8 * CB + c) * 128 + r % 8 * 16);
                 store_activated<Out, Act>(out + static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + n0 + c * 16, v + add);
             }
+        }
+    }
+};
+
+// The same product in tiles of 16 rows by 16 outputs, for the sizes narrow_gemm() picks. The smaller accumulators (16 GRF)
+// leave room to load four input tiles at once (32 GRF of A, 32 of weights), so a thread waits for memory once per 64 inputs.
+template <class Out, Activation Act, WeightLayout Layout>
+struct XmxGemmNarrowKernel : EsimdKernel {
+    static constexpr int RB = 2, KB = 4, kRows = 8 * RB, kCols = 16;
+    const bf* a;
+    const bf* w;
+    const bf* bias;
+    Out* out;
+    int M, N, K;
+    int col_outer;
+
+    // Adds inputs [16 b, 16 (b + NB)), in order: the chain of every output is the one XmxGemmKernel computes.
+    template <int NB>
+    ESIMD_INLINE void accumulate(es::simd<float, 128 * RB>& acc, int m0, int n0, int b) const SYCL_ESIMD_FUNCTION {
+        constexpr int kPair = NB > 1 ? 2 : 1;                               // a 2D load returns up to 64 bytes per row
+        const unsigned row_bytes = static_cast<unsigned>(K) * 2u - 1u;
+        es::simd<bf, 128 * RB * NB> at;                                     // [NB][16 rows][16 inputs]
+#pragma unroll
+        for (int i = 0; i < NB; i += kPair)
+            at.template select<128 * RB * kPair, 1>(i * 128 * RB) = esx::lsc_load_2d<bf, 16, kRows, kPair, false, false>(
+                a, row_bytes, static_cast<unsigned>(M) - 1u, row_bytes, (b + i) * 16, m0);
+        es::simd<bf, 256 * NB> wt;
+#pragma unroll
+        for (int i = 0; i < NB; ++i) wt.template select<256, 1>(i * 256) = load_weight_tile<Layout>(w, N, K, n0, b + i);
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const es::simd<bf, 256> tile = wt.template select<256, 1>(i * 256);
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                const es::simd<bf, 128> rows = at.template select<128, 1>((i * RB + r) * 128);
+                es::simd<float, 128> s = acc.template select<128, 1>(r * 128);
+                s = xmx::dpas<8, 8, float>(s, tile, rows);
+                acc.template select<128, 1>(r * 128) = s;
+            }
+        }
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int row_tile = static_cast<int>(col_outer ? it.get_global_id(1) : it.get_global_id(0));
+        const int col_tile = static_cast<int>(col_outer ? it.get_global_id(0) : it.get_global_id(1));
+        const int n0 = col_tile * kCols, m0 = row_tile * kRows;
+        if (m0 >= M || n0 >= N) return;
+        const int blocks = (K + 15) / 16;
+
+        es::simd<float, 128 * RB> acc = 0.0f;
+        int b = 0;
+        for (; b + KB <= blocks; b += KB) {
+            if constexpr (kPrefetchTiles > 0) {
+#pragma unroll
+                for (int i = 0; i < KB; i += 2) prefetch_tiles<Layout, kRows, kCols>(a, w, M, N, K, m0, n0, b + 2 * KB + i);
+            }
+            accumulate<KB>(acc, m0, n0, b);
+        }
+        for (; b < blocks; ++b) accumulate<1>(acc, m0, n0, b);
+
+        es::simd<float, 16> add = 0.0f;
+        if (bias) add = es::convert<float>(es::simd<bf, 16>(es::block_load<bf, 16>(bias + n0)));
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            if (m0 + r >= M) break;
+            const es::simd<float, 16> v = acc.template select<16, 1>(r * 16);
+            store_activated<Out, Act>(out + static_cast<size_t>(m0 + r) * static_cast<size_t>(N) + n0, v + add);
         }
     }
 };
@@ -897,30 +1029,107 @@ struct BidirAttnKernel : EsimdKernel {
     }
 };
 
+// 8 BF16 values per work-item in one 16-byte access. p must be 16-byte aligned. The wide paths below apply the same
+// expressions to each element as the scalar ones, so both give the same bits.
+inline constexpr int kWide = 8;
+
+// UB-free 128-bit load/store via __may_alias__ so icpx emits one OWORD access without strict-aliasing violations.
+// (Little-endian: low 16 bits of lane i are element 2*i, high 16 bits are element 2*i+1.)
+using WideBf16Alias = uint32_t __attribute__((__may_alias__, __vector_size__(16), __aligned__(16)));
+
+inline void load_wide(const uint16_t* p, float (&v)[kWide]) {
+    const WideBf16Alias u = *reinterpret_cast<const WideBf16Alias*>(__builtin_assume_aligned(p, 16));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t w = u[i];
+        v[2 * i] = bf16_to_f32(static_cast<uint16_t>(w));
+        v[2 * i + 1] = bf16_to_f32(static_cast<uint16_t>(w >> 16));
+    }
+}
+
+inline void store_wide(uint16_t* p, const float (&v)[kWide]) {
+    WideBf16Alias u{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        u[i] = static_cast<uint32_t>(f32_to_bf16(v[2 * i])) |
+               (static_cast<uint32_t>(f32_to_bf16(v[2 * i + 1])) << 16);
+    }
+    *reinterpret_cast<WideBf16Alias*>(__builtin_assume_aligned(p, 16)) = u;
+}
+
+// FrameParam::at() for elements d .. d + 7.
+inline void load_wide(const FrameParam& p, size_t row, int d, float (&v)[kWide]) {
+    load_wide(p.values + row * p.stride + static_cast<size_t>(d), v);
+    if (!p.table) return;
+    float t[kWide];
+    load_wide(p.table + d, t);
+#pragma unroll
+    for (int i = 0; i < kWide; ++i) v[i] = round_as<uint16_t>(t[i] + v[i]);
+}
+
+// The row of p that `token` reads; divides only when it has to, and then in 32 bits.
+inline size_t param_row(const FrameParam& p, uint32_t token) {
+    if (p.rows == 1) return 0;
+    return p.tokens_per_row == 1 ? token : token / static_cast<uint32_t>(p.tokens_per_row);
+}
+
+// Dimension 0 walks the vectors, dimension 1 the units of a vector: 8 pairs when `wide`, else one.
 template <class T, class Table>
 struct RopeKernel : SpmdKernel {
     T* x;
     const Table* cos;
     const Table* sin;
-    size_t total;
     int half;                   // head_dim / 2
+    int units;
+    bool wide;
 
-    void operator()(sycl::nd_item<1> it) const {
-        const size_t at = it.get_global_linear_id();
-        if (at >= total) return;
-        const size_t vec = at / static_cast<size_t>(half);
-        const size_t pair = at % static_cast<size_t>(half);
-        T* lo = x + vec * static_cast<size_t>(2 * half) + pair;
-        const float a = load_as_f32(lo[0]), b = load_as_f32(lo[half]), c = load_as_f32(cos[at]), s = load_as_f32(sin[at]);
+    void operator()(sycl::nd_item<2> it) const {
+        const int unit = static_cast<int>(it.get_global_id(1));
+        if (unit >= units) return;
+        const size_t at = it.get_global_id(0) * static_cast<size_t>(half);
+        T* row = x + 2 * at;
+        if constexpr (std::is_same_v<T, uint16_t> && std::is_same_v<Table, uint16_t>) {
+            if (wide) {
+                const size_t first = static_cast<size_t>(unit) * kWide;
+                float a[kWide], b[kWide], c[kWide], s[kWide], lo[kWide], hi[kWide];
+                load_wide(row + first, a);
+                load_wide(row + half + first, b);
+                load_wide(cos + at + first, c);
+                load_wide(sin + at + first, s);
+#pragma unroll
+                for (int i = 0; i < kWide; ++i) {
+                    lo[i] = round_as<Table>(c[i] * a[i]) - round_as<Table>(s[i] * b[i]);
+                    hi[i] = round_as<Table>(s[i] * a[i]) + round_as<Table>(c[i] * b[i]);
+                }
+                store_wide(row + first, lo);
+                store_wide(row + half + first, hi);
+                return;
+            }
+        }
+        T* lo = row + unit;
+        const float a = load_as_f32(lo[0]), b = load_as_f32(lo[half]);
+        const float c = load_as_f32(cos[at + static_cast<size_t>(unit)]), s = load_as_f32(sin[at + static_cast<size_t>(unit)]);
         lo[0] = store_from_f32<T>(round_as<Table>(c * a) - round_as<Table>(s * b));
         lo[half] = store_from_f32<T>(round_as<Table>(s * a) + round_as<Table>(c * b));
     }
 };
 
+// Work-item i sums elements i, i + kWg, ... in order. That split and the reduction over the kWg partial sums decide how the
+// sum rounds, so neither the work-group size nor the stride may change without changing outputs. The loads are issued 16 at a
+// time, which costs one memory latency per 16 terms instead of one per term.
 template <class T>
 inline float inverse_rms(const sycl::nd_item<1>& it, const T* x, int dim, float eps) {
+    constexpr int kAhead = 16;
     float s = 0.0f;
-    for (int d = static_cast<int>(it.get_local_linear_id()); d < dim; d += kWg) {
+    int d = static_cast<int>(it.get_local_linear_id());
+    for (; d + (kAhead - 1) * kWg < dim; d += kAhead * kWg) {
+        float v[kAhead];
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i) v[i] = load_as_f32(x[d + i * kWg]);
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i) s = sycl::fma(v[i], v[i], s);
+    }
+    for (; d < dim; d += kWg) {
         const float v = load_as_f32(x[d]);
         s = sycl::fma(v, v, s);
     }
@@ -928,7 +1137,7 @@ inline float inverse_rms(const sycl::nd_item<1>& it, const T* x, int dim, float 
     return sycl::rsqrt(s * (1.0f / static_cast<float>(dim)) + eps);
 }
 
-// One work-group per token.
+// One work-group per token. The second read of x hits the L1 that inverse_rms() just filled.
 template <class T>
 struct RmsNormKernel : SpmdKernel {
     const T* x;
@@ -936,10 +1145,24 @@ struct RmsNormKernel : SpmdKernel {
     T* out;
     int dim;
     float eps;
+    bool wide;
 
     void operator()(sycl::nd_item<1> it) const {
         const size_t base = it.get_group(0) * static_cast<size_t>(dim);
         const float inv = inverse_rms(it, x + base, dim, eps);
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            if (wide) {
+                for (int d = static_cast<int>(it.get_local_linear_id()) * kWide; d < dim; d += kWg * kWide) {
+                    float v[kWide], g[kWide] = {};
+                    load_wide(x + base + static_cast<size_t>(d), v);
+                    if (weight) load_wide(weight + d, g);
+#pragma unroll
+                    for (int i = 0; i < kWide; ++i) v[i] = v[i] * inv * (weight ? g[i] : 1.0f);
+                    store_wide(out + base + static_cast<size_t>(d), v);
+                }
+                return;
+            }
+        }
         for (int d = static_cast<int>(it.get_local_linear_id()); d < dim; d += kWg)
             out[base + static_cast<size_t>(d)] = store_from_f32<T>(load_as_f32(x[base + static_cast<size_t>(d)]) * inv *
                                                                    (weight ? bf16_to_f32(weight[d]) : 1.0f));
@@ -953,12 +1176,27 @@ struct AdaLnKernel : SpmdKernel {
     FrameParam scale, shift;
     int dim;
     float eps;
+    bool wide;
 
     void operator()(sycl::nd_item<1> it) const {
         const size_t token = it.get_group(0), base = token * static_cast<size_t>(dim);
-        const size_t sc = token / static_cast<size_t>(scale.tokens_per_row), sh = token / static_cast<size_t>(shift.tokens_per_row);
+        const size_t sc = param_row(scale, static_cast<uint32_t>(token)), sh = param_row(shift, static_cast<uint32_t>(token));
         float inv = 1.0f;
         if constexpr (Normalize) inv = inverse_rms(it, x + base, dim, eps);
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            if (wide) {
+                for (int d = static_cast<int>(it.get_local_linear_id()) * kWide; d < dim; d += kWg * kWide) {
+                    float v[kWide], a[kWide], b[kWide];
+                    load_wide(x + base + static_cast<size_t>(d), v);
+                    load_wide(scale, sc, d, a);
+                    load_wide(shift, sh, d, b);
+#pragma unroll
+                    for (int i = 0; i < kWide; ++i) v[i] = modulate<T>(round_as<T>(v[i] * inv), a[i], b[i]);
+                    store_wide(out + base + static_cast<size_t>(d), v);
+                }
+                return;
+            }
+        }
         for (int d = static_cast<int>(it.get_local_linear_id()); d < dim; d += kWg) {
             const float v = round_as<T>(load_as_f32(x[base + static_cast<size_t>(d)]) * inv);
             out[base + static_cast<size_t>(d)] = store_from_f32<T>(modulate<T>(v, scale.at(sc, d), shift.at(sh, d)));
@@ -966,19 +1204,39 @@ struct AdaLnKernel : SpmdKernel {
     }
 };
 
+// The dimensions walk the gate rows, the tokens of a row, and the units of a token: 8 elements when `wide`, else one.
 template <class T, bool RoundProduct>
 struct GatedAddKernel : SpmdKernel {
     T* x;
     const T* y;
     FrameParam gate;
-    size_t total, per_row, dim;
+    int dim, units;
+    bool wide;
 
-    void operator()(sycl::nd_item<1> it) const {
-        const size_t i = it.get_global_linear_id();
-        if (i >= total) return;
-        const size_t tok = i / dim, ch = i % dim;
-        const size_t row = tok / per_row;
-        float p = load_as_f32(y[i]) * gate.at(row, static_cast<int>(ch));
+    void operator()(sycl::nd_item<3> it) const {
+        const int unit = static_cast<int>(it.get_global_id(2));
+        if (unit >= units) return;
+        const size_t row = it.get_global_id(0);
+        const size_t base = (row * static_cast<size_t>(gate.tokens_per_row) + it.get_global_id(1)) * static_cast<size_t>(dim);
+        if constexpr (std::is_same_v<T, uint16_t>) {
+            if (wide) {
+                const int d = unit * kWide;
+                float v[kWide], p[kWide], g[kWide];
+                load_wide(x + base + static_cast<size_t>(d), v);
+                load_wide(y + base + static_cast<size_t>(d), p);
+                load_wide(gate, row, d, g);
+#pragma unroll
+                for (int i = 0; i < kWide; ++i) {
+                    p[i] = p[i] * g[i];
+                    if constexpr (RoundProduct) p[i] = round_as<T>(p[i]);
+                    v[i] = v[i] + p[i];
+                }
+                store_wide(x + base + static_cast<size_t>(d), v);
+                return;
+            }
+        }
+        const size_t i = base + static_cast<size_t>(unit);
+        float p = load_as_f32(y[i]) * gate.at(row, unit);
         if constexpr (RoundProduct) p = round_as<T>(p);
         x[i] = store_from_f32<T>(load_as_f32(x[i]) + p);
     }
@@ -1041,16 +1299,24 @@ struct LayerNormKernel : SpmdKernel {
 
 inline void check_queue(const sycl::queue& q) { detail::require(q.is_in_order(), "the queue must be in-order"); }
 
-template <class Out, Activation Act, WeightLayout Layout>
-sycl::event submit_xmx_gemm(sycl::queue& q, const uint16_t* a, const uint16_t* w, const uint16_t* bias, Out* out, int M,
-                            int N, int K) {
-    using Kernel = XmxGemmKernel<Out, Act, Layout>;
+template <class Kernel, class Out>
+sycl::event submit_gemm_tiles(sycl::queue& q, const uint16_t* a, const uint16_t* w, const uint16_t* bias, Out* out, int M,
+                              int N, int K) {
     const size_t rows = (static_cast<size_t>(M) + Kernel::kRows - 1) / Kernel::kRows;
     const size_t cols = static_cast<size_t>(N / Kernel::kCols);
     const GemmGrid grid = gemm_grid(rows, cols);
     const sycl::nd_range<2> range({grid.global[0], grid.global[1]}, {grid.local[0], grid.local[1]});
     return q.parallel_for(range, Kernel{{}, reinterpret_cast<const bf*>(a), reinterpret_cast<const bf*>(w),
                                         reinterpret_cast<const bf*>(bias), out, M, N, K, grid.col_outer ? 1 : 0});
+}
+
+// The narrow kernel is built only for plain BF16 output, which keeps it to one kernel per weight layout.
+template <class Out, Activation Act, WeightLayout Layout>
+sycl::event submit_xmx_gemm(sycl::queue& q, const uint16_t* a, const uint16_t* w, const uint16_t* bias, Out* out, int M,
+                            int N, int K) {
+    if constexpr (Act == Activation::None && std::is_same_v<Out, uint16_t>)
+        if (narrow_gemm(M, N)) return submit_gemm_tiles<XmxGemmNarrowKernel<Out, Act, Layout>>(q, a, w, bias, out, M, N, K);
+    return submit_gemm_tiles<XmxGemmKernel<Out, Act, Layout>>(q, a, w, bias, out, M, N, K);
 }
 
 template <class Out, WeightLayout Layout>
@@ -1168,8 +1434,12 @@ sycl::event launch_rope_split_half(sycl::queue& q, T* x, const Table* cos, const
     const size_t t_bytes = detail::checked_mul_sz(total, sizeof(Table), "rope table bytes overflow");
     detail::require(!detail::ranges_overlap(x, x_bytes, cos, t_bytes) && !detail::ranges_overlap(x, x_bytes, sin, t_bytes),
                     "RoPE output overlaps cos/sin table");
-    const size_t grid = (total + gpu::kWg - 1) / gpu::kWg * gpu::kWg;
-    return q.parallel_for(sycl::nd_range<1>(grid, gpu::kWg), gpu::RopeKernel<T, Table>{{}, x, cos, sin, total, head_dim / 2});
+    const bool wide = std::is_same_v<T, uint16_t> && std::is_same_v<Table, uint16_t> && half % gpu::kWide == 0 && aligned16(x) &&
+                      aligned16(cos) && aligned16(sin);
+    const size_t units = wide ? half / gpu::kWide : half;
+    const RowGrid grid = row_grid(vectors, units, gpu::kWg);
+    return q.parallel_for(sycl::nd_range<2>({grid.global[0], grid.global[1]}, {grid.local[0], grid.local[1]}),
+                          gpu::RopeKernel<T, Table>{{}, x, cos, sin, head_dim / 2, static_cast<int>(units), wide});
 }
 
 // See cpu_rms_norm.
@@ -1182,8 +1452,9 @@ sycl::event launch_rms_norm(sycl::queue& q, const T* x, const uint16_t* weight, 
     const size_t bytes = detail::checked_mul_sz(detail::checked_mul_sz(static_cast<size_t>(tokens), static_cast<size_t>(dim), "rmsnorm overflow"), sizeof(T), "rmsnorm bytes overflow");
     detail::require(x == out || !detail::ranges_overlap(x, bytes, out, bytes), "RMSNorm buffers partially overlap");
     if (weight) detail::require(!detail::ranges_overlap(weight, static_cast<size_t>(dim) * sizeof(uint16_t), out, bytes), "RMSNorm weight overlaps output");
+    const bool wide = dim % gpu::kWide == 0 && aligned16(x) && aligned16(weight) && aligned16(out);
     return q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(tokens) * gpu::kWg, gpu::kWg),
-                          gpu::RmsNormKernel<T>{{}, x, weight, out, dim, eps});
+                          gpu::RmsNormKernel<T>{{}, x, weight, out, dim, eps, wide});
 }
 
 // See cpu_adaln_rms_modulate.
@@ -1201,8 +1472,9 @@ sycl::event launch_adaln_rms_modulate(sycl::queue& q, const T* x, T* out, const 
     detail::check_param_no_overlap(scale, tokens, dim, out, bytes);
     detail::check_param_no_overlap(shift, tokens, dim, out, bytes);
     const sycl::nd_range<1> range(static_cast<size_t>(tokens) * gpu::kWg, gpu::kWg);
-    if (normalize) return q.parallel_for(range, gpu::AdaLnKernel<T, true>{{}, x, out, scale, shift, dim, eps});
-    return q.parallel_for(range, gpu::AdaLnKernel<T, false>{{}, x, out, scale, shift, dim, eps});
+    const bool wide = dim % gpu::kWide == 0 && aligned16(x) && aligned16(out) && aligned16(scale) && aligned16(shift);
+    if (normalize) return q.parallel_for(range, gpu::AdaLnKernel<T, true>{{}, x, out, scale, shift, dim, eps, wide});
+    return q.parallel_for(range, gpu::AdaLnKernel<T, false>{{}, x, out, scale, shift, dim, eps, wide});
 }
 
 // See cpu_gated_residual_add.
@@ -1217,10 +1489,12 @@ sycl::event launch_gated_residual_add(sycl::queue& q, T* x, const T* y, const Fr
     const size_t bytes = detail::checked_mul_sz(total, sizeof(T), "residual bytes overflow");
     detail::require(!detail::ranges_overlap(x, bytes, y, bytes), "residual input overlaps output");
     detail::check_param_no_overlap(gate, tokens, dim, x, bytes);
-    const size_t grid = (total + gpu::kWg - 1) / gpu::kWg * gpu::kWg;
-    const sycl::nd_range<1> range(grid, gpu::kWg);
-    if (round_product) return q.parallel_for(range, gpu::GatedAddKernel<T, true>{{}, x, y, gate, total, static_cast<size_t>(gate.tokens_per_row), static_cast<size_t>(dim)});
-    return q.parallel_for(range, gpu::GatedAddKernel<T, false>{{}, x, y, gate, total, static_cast<size_t>(gate.tokens_per_row), static_cast<size_t>(dim)});
+    const bool wide = std::is_same_v<T, uint16_t> && dim % gpu::kWide == 0 && aligned16(x) && aligned16(y) && aligned16(gate);
+    const int units = wide ? dim / gpu::kWide : dim;
+    const RowGrid grid = row_grid(static_cast<size_t>(gate.tokens_per_row), static_cast<size_t>(units), gpu::kWg);
+    const sycl::nd_range<3> range({static_cast<size_t>(gate.rows), grid.global[0], grid.global[1]}, {1, grid.local[0], grid.local[1]});
+    if (round_product) return q.parallel_for(range, gpu::GatedAddKernel<T, true>{{}, x, y, gate, dim, units, wide});
+    return q.parallel_for(range, gpu::GatedAddKernel<T, false>{{}, x, y, gate, dim, units, wide});
 }
 
 // See cpu_gelu_tanh.

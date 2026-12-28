@@ -1718,6 +1718,8 @@ int run_mode2(const RunContext& h) {
     using Clock = std::chrono::steady_clock;
     BackendSet bs;
     double text_load_s = 0.0, dit_load_s = 0.0, aux_load_s = 0.0;
+    bool audio_overlapped = false;
+    size_t audio_idx = static_cast<size_t>(placement.aux_device);
     {
         const auto t0 = Clock::now();
         check_cancel();
@@ -1734,8 +1736,17 @@ int run_mode2(const RunContext& h) {
 
         const auto t4 = Clock::now();
         check_cancel();
+        const sycl::device* audio_dev = nullptr;
+        const size_t cand_audio_idx = is_6x ? 3u : 2u;
+        const uint64_t audio_need = lx::Ltx25E2eFootprint{}.audio_vae;
+        if (n_cards >= 4 && cand_audio_idx != static_cast<size_t>(placement.aux_device) &&
+            before_load[cand_audio_idx] >= planned_bytes[cand_audio_idx] + kVramReserveBytes + audio_need) {
+            audio_dev = &h.devices[cand_audio_idx];
+            audio_idx = cand_audio_idx;
+        }
         bs.aux = lx::make_ltx25_aux_backend(h.cli.upscaler, h.cli.video_vae, h.cli.audio_vae, aux_dev,
-                                            cfg.grid_a(), cfg.grid_b(), cfg.audio_frames, kVramReserveBytes, false);
+                                            cfg.grid_a(), cfg.grid_b(), cfg.audio_frames, kVramReserveBytes, false, audio_dev);
+        audio_overlapped = bs.aux->can_overlap_video_audio();
         const auto t5 = Clock::now();
         aux_load_s = std::chrono::duration<double>(t5 - t4).count();
     }
@@ -1806,11 +1817,12 @@ int run_mode2(const RunContext& h) {
     for (size_t i = 0; i < n_cards; ++i)
         after_destroy[i] = require_free_vram(h.devices[i], "after_destroy");
 
-    // Contexts that lived on local card i: dit + text + aux (per factory device list).
+    // Contexts that lived on local card i: dit + text + aux (+ separate audio card when overlapped).
     std::vector<uint64_t> nctx(n_cards, 0);
     for (const int d : placement.dit_devices) ++nctx[static_cast<size_t>(d)];
     for (const int d : placement.text_devices) ++nctx[static_cast<size_t>(d)];
     ++nctx[static_cast<size_t>(placement.aux_device)];
+    if (audio_overlapped) ++nctx[audio_idx];
 
     bool all_vram_ok = true;
     std::ostringstream vram_os;
@@ -1894,6 +1906,15 @@ int run_mode2(const RunContext& h) {
             ",\"stage_b_ms\":" + finite_json(timings.stage_b_ms) +
             ",\"video_vae_ms\":" + finite_json(timings.video_vae_ms) +
             ",\"audio_vae_ms\":" + finite_json(timings.audio_vae_ms) +
+            ",\"audio_overlapped\":" + std::string(audio_overlapped ? "true" : "false") +
+            ",\"audio_device_index\":" + std::to_string(h.device_indices[audio_idx]) +
+            ",\"video_detail\":{\"upload_ms\":" + finite_json(timings.video_detail.upload_ms) +
+                ",\"context_ms\":" + finite_json(timings.video_detail.context_ms) +
+                ",\"diffusion_ms\":" + finite_json(timings.video_detail.diffusion_ms) +
+                ",\"download_ms\":" + finite_json(timings.video_detail.download_ms) + '}' +
+            ",\"audio_detail\":{\"decoder_ms\":" + finite_json(timings.audio_detail.decoder_ms) +
+                ",\"vocoder_ms\":" + finite_json(timings.audio_detail.vocoder_ms) +
+                ",\"bwe_ms\":" + finite_json(timings.audio_detail.bwe_ms) + '}' +
             ",\"total_generate_ms\":" + finite_json(timings.total_generate_ms) +
             ",\"export_ms\":" + finite_json(timings.export_ms) +
             ",\"video_output\":{\"shape\":[1,3," + std::to_string(out_frames) + ',' + std::to_string(out_h) + ',' +
