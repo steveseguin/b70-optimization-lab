@@ -2,6 +2,14 @@
 
 Open the [interactive DeepSeek 1214 report](ep6/f72e2201115fce7e/index.html) locally or [read all 22 stage comparisons on GitHub](ep6/f72e2201115fce7e/stages.csv). Select a stage for the kernel experiment. Move the slider to see how much time a partial improvement could save. Each scenario changes one cost at a time. Confirm savings with the profiler off.
 
+## Compare later runs
+
+The report below is the reference build. [EP6 replay catalog](ep6/catalog.json) pairs balanced and lossless results from the reference and Waves 43, 44, 46, 47, 48 and 49. Run `python -B data/inference-results/export_replays.py --check` from the lab root to validate the original records, schedules and generated catalog. Omit `--check` to rebuild it. The [checkpoint explorer](https://mlbottleneck.com/checkpoints.html#lab) uses a copy of this compact export.
+
+At 2,048 input and 32 output tokens, balanced median first-token time moved from 929.16 to 794.69 ms by [Wave 49](ep6/57c29c6a81083f53/). Lossless moved from 5,170.06 to 4,292.16 ms. Each timing is the median of three unprofiled runs. Divide 31,000 by `decodeMs` for tokens per second. Builds and settings differ. The replay budgets use the observed schedule, so keep them separate from held-out forecasts.
+
+For kernel selection across other models, see the [projection shape inventory](kernel-coverage/).
+
 ## Where to start on six B70s
 
 | Mode | Stage | Profiled ms | Budget ms | Gap ms | If 25% closes | First check |
