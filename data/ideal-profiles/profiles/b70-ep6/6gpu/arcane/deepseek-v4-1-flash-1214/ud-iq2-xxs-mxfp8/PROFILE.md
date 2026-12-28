@@ -68,7 +68,9 @@ Compare `prefill.serialUs` to first-token time and `decode.serialUs` to the rema
 
 ## Rank stage gaps
 
-For a separate diagnostic run with `B70_DSV41_BLOCK_PROFILE=1`, keep the harness JSON beside its matching `.stderr.log`. Run `node ep6.mjs gaps rates.local.json request.json diag.json gaps.json`. Use the same fresh prompt and step schedule for warmup and every timed repetition. Check the actual step order against the request. The tool checks aggregate counters and compares the median warmed stage times with the modeled target work.
+For a separate diagnostic run with `B70_DSV41_BLOCK_PROFILE=1`, keep the harness JSON beside its matching `.stderr.log`. Run `node ep6-gaps-v2.mjs gaps rates.local.json request.json diag.json gaps.json`. Use the same fresh prompt and step schedule for warmup and every timed repetition. Check the actual step order against the request. The tool checks aggregate counters and compares the median warmed stage times with the modeled target work.
+
+Capture and replay validate every block row, including warmups. Each count and timer must occur once. Counts must be positive integers and identical across repetitions. Extra fields must be unique finite unsigned decimals and are ignored for ranking. Use the v2 entry point for new inputs. It keeps the original log bytes and passes only validated rows to the frozen `ep6.mjs` calculator, whose digest is part of historical receipts.
 
 Start with the largest positive `gapMs`. The stage timers combine prefill, verification and ordinary decode. Only the model splits those phases. Shared kernel costs are divided by bytes or FLOPs according to the limiting resource. Draft execution, tap injection and asynchronous disk service have separate budgets. Profiling adds waits and can disable overlap. Confirm a candidate improvement with unprofiled runs and exact output checks.
 

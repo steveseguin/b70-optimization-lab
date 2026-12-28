@@ -69,6 +69,14 @@ def counters(log):
     return values
 
 
+def checked_blocks(log):
+    blocks = [line for line in log.split('\n') if line.startswith('[DeepSeek41] block_profile:')]
+    require(len(blocks) == 2, 'Expected two block profiles')
+    # Keep capture and replay on one schema, including the excluded warmup.
+    subprocess.run(['node', ROOT/'ep6-gaps-v2.mjs', 'validate'], input='\n'.join(blocks).encode(), check=True)
+    return blocks
+
+
 def extract_mode(work, mode, record):
     w = record['workload']
     receipts = work/'receipts'
@@ -108,10 +116,7 @@ def extract_mode(work, mode, record):
     require(len(trace['runs']) == 1 and len(measured['runs']) == 3 and
             all(x in log for x in ('Loaded DeepSeek-V4.1-Flash-1214 ', '6 cards,', 'prefill_chunk=512 ',
                                    'kv=f16 ', 'p2p_edges=30/30', '24576 block rows')), 'Different topology or schedule')
-    blocks = re.findall(r'^\[DeepSeek41\] block_profile: (.*)$', log, re.M)
-    require(len(blocks) == 2, 'Expected two block profiles')
-    require(all(re.fullmatch(r'[a-z0-9_]+=[0-9.]+(?: [a-z0-9_]+=[0-9.]+)*', block)
-                for block in blocks), 'Unexpected block fields')
+    blocks = checked_blocks(log)
     # Only the fields consumed by stageGaps survive. Remove even the first token from @@FED.
     def interval(row):
         return dict(firstMs=row['firstMs'], decodeMs=row['decodeMs'], outputSha256=row['outputSha256'],
@@ -127,7 +132,7 @@ def extract_mode(work, mode, record):
                r'spec dspark\(k=5\): \d+ verify steps, \d+ drafted, \d+ accepted')]
     return dict(warmupDecodeMs=measured['warmupRuns'][0]['decodeMs'],
                 cumulativeVerifyMs=1000*float(extract(r'draft [\d.]+ s, verify ([\d.]+) s', timed)),
-                diagnostic=diag, logFields=headers+['[DeepSeek41] block_profile: '+s for s in blocks],
+                diagnostic=diag, logFields=headers+blocks,
                 counters=counters(log), traceSha256=hashlib.sha256(log.encode()).hexdigest())
 
 
@@ -158,9 +163,9 @@ def model(folder, rates, mode, item, detail):
     save(folder/'request.json', request)
     save(folder/'diag.json', item['diagnostic'])
     (folder/'diag.stderr.log').write_bytes(('\n'.join(item['logFields'])+'\n').encode())
-    for command in (['detail', rates, 'request.json', detail],
-                    ['gaps', rates, 'request.json', 'diag.json', 'gaps.json']):
-        subprocess.run(['node', ROOT/'ep6.mjs', *command], cwd=folder, check=True, stdout=subprocess.DEVNULL)
+    for command in ([ROOT/'ep6-gaps-v2.mjs', 'gaps', rates, 'request.json', 'diag.json', 'gaps.json'],
+                    [ROOT/'ep6.mjs', 'detail', rates, 'request.json', detail]):
+        subprocess.run(['node', *command], cwd=folder, check=True, stdout=subprocess.DEVNULL)
     return read(detail/'sequence.json'), read(folder/'gaps.json')
 
 

@@ -33,6 +33,7 @@ jobs:
         run: |
           python3 -B reference.py verify
           node ep6.mjs check
+          node ../inference-results/test_ep6_gaps.mjs
           python3 -B feedback.py check ../inference-results
           python3 -B feedback.py review ../inference-results "$RUNNER_TEMP/profiles" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
