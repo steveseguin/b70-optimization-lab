@@ -1,14 +1,44 @@
 #include "model_factories.hpp"
 #include "nemochonk_graph.hpp"
 
+#include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
+
+#include <charconv>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+
 namespace b70 {
+
+namespace {
+// Reads a private b70_engine handoff and clears it, so that no failure on the way leaves it behind.
+std::string take_env(const char* key) {
+    const char* v = std::getenv(key);
+    std::string text(v ? v : "");
+#ifdef _WIN32
+    (void)::_putenv_s(key, "");
+#else
+    (void)::unsetenv(key);
+#endif
+    return text;
+}
+} // namespace
 
 std::unique_ptr<ModelGraphBase> make_nemochonk_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                                  bool use_q8_kv, int num_slots) {
+    // Wave-NC4: --draft <mtp-NemoChonk-*.gguf> and --spec. B70_NEMOCHONK_MTP=0 (read by the graph) runs without them.
+    const std::string draft = take_env("B70_NEMOCHONK_MTP_DRAFT"), depth = take_env("B70_NEMOCHONK_MTP_K");
+    int spec_k = NemoChonkGraph::kMaxSpec;
+    if (!depth.empty()) {
+        const auto [end, ec] = std::from_chars(depth.data(), depth.data() + depth.size(), spec_k);
+        if (ec != std::errc{} || end != depth.data() + depth.size() || spec_k < 1 || spec_k > NemoChonkGraph::kMaxSpec)
+            throw std::invalid_argument("B70_NEMOCHONK_MTP_K must be 1..3 (got '" + depth + "')");
+    }
     if (cards.size() != 1 || num_slots != 1)
         throw std::invalid_argument("nemochonk requires exactly one GPU and one sequence slot");
     if (use_q8_kv) throw std::invalid_argument("nemochonk supports FP16 KV only (--kv f16)");
-    return std::make_unique<NemoChonkGraph>(gguf, cards.front(), ctx_limit);
+    return std::make_unique<NemoChonkGraph>(gguf, cards.front(), ctx_limit, draft, spec_k);
 }
 
 } // namespace b70

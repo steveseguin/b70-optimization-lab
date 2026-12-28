@@ -1,5 +1,5 @@
 #pragma once
-// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, Wave-NC2).
+// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, Wave-NC2, Wave-NC4).
 //
 // 40 blocks on three hyper-connection streams. The mixer is a GDP layer (r = 3, 24 heads of 128 x 64 recurrent state) or,
 // every 4th-5th block, NoPE multi-query attention whose keys DSA narrows to the best 2048 once the sequence is longer. The
@@ -24,6 +24,14 @@
 //   B70_NEMOCHONK_ADVISE            1 | 0            ask for an expert's pages the first time it is needed, or never
 //   B70_NEMOCHONK_PREWARM           0 | mmap | ram   read the banks ahead in the background, or into memory while loading
 //   B70_NEMOCHONK_STAGE_MB          192 (8..4096)    device staging, both halves
+//   B70_NEMOCHONK_MTP               1 | 0            0 ignores the drafter file: one token per step, as without it
+//   B70_NEMOCHONK_MTP_HNORM_POST    1 | 0            hidden state the drafter reads: after (default) or before output_norm
+//
+// Drafter (block 40 of the MTP file, one stream). Its slot i holds the pair (token i + 1, hidden state of token i), so with
+// n tokens in the target it has n - 1 slots and the last hidden state waits for the next token. A step drafts k tokens,
+// runs [token | drafts] through the target once and keeps the target's own choices up to the first draft it disagrees
+// with; the recurrent state then returns to the snapshot taken after the last token kept. K/V rows past the new end are
+// simply overwritten. Drafts change how many tokens a step yields, never which. All 512 of its experts stay on the card.
 //
 // Lossless runs every projection in VerifyScope, so a row's arithmetic does not depend on the chunk it arrives in.
 // No prefix cache yet: supports_host_prefill() stays false, so no recurrent state is ever restored half-way.
@@ -39,6 +47,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -66,13 +75,18 @@ public:
     static constexpr int kMaxChunk = 64;
     static constexpr int kMaxCtx = 2097152;
 
-    NemoChonkGraph(const GGUFFile& gguf, int card, int ctx_limit) : cfg(gguf.cfg), opt(Options::from_env()) {
+    static constexpr int kMaxSpec = 3;
+
+    // mtp_path: the drafter's GGUF, or empty. spec_k: drafts per step.
+    NemoChonkGraph(const GGUFFile& gguf, int card, int ctx_limit, const std::string& mtp_path = {}, int spec_k = kMaxSpec)
+        : cfg(gguf.cfg), opt(Options::from_env()) {
         validate_metadata(gguf);
         load(gguf, /*upload=*/false);   // names, shapes and types of every tensor, before a device is opened
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         if (max_ctx <= 0 || max_ctx > kMaxCtx)
             throw std::invalid_argument("NemoChonk: context length must be 1.." + std::to_string(kMaxCtx) + " (got " +
                                         std::to_string(max_ctx) + ")");
+        if (!mtp_path.empty()) attach_mtp(gguf, mtp_path, spec_k);   // checks the file; upload_mtp() places it
 
         const auto gpus = enumerate_intel_gpus();
         if (card < 0 || card >= static_cast<int>(gpus.size()))
@@ -84,17 +98,20 @@ public:
         load(gguf, /*upload=*/true);
         alloc_state();
         alloc_scratch();
-        alloc_expert_cache();
+        if (mtp) upload_mtp();
+        alloc_expert_cache();   // takes what is left, so everything else comes first
         if (!opt.direct_dma) pool.emplace(kCopyWorkers);
         reset();
         prewarm();
         const char* prewarm_name[] = {"0", "mmap", "ram"};
         std::fprintf(stderr,
                      "[nemochonk] card %d: %.2f GiB on the card, %.2f GiB of MXFP4 experts in host RAM, staging 2 x %d "
-                     "experts (%.0f MiB), kv=f16 xetile16=%d prefetch=%d direct_dma=%d cache_slots=%d\n",
+                     "experts (%.0f MiB), kv=f16 xetile16=%d prefetch=%d direct_dma=%d cache_slots=%d mtp=%d "
+                     "hnorm_post=%d\n",
                      card, double(dev->total_vram_bytes) / double(1u << 30), double(host_expert_bytes) / double(1u << 30),
                      half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20), int(opt.xetile16),
-                     int(opt.prefetch), int(opt.direct_dma), cache.slots());
+                     int(opt.prefetch), int(opt.direct_dma), cache.slots(), mtp_draft_count(),
+                     int(mtp && opt.mtp_hnorm_post));
         std::fprintf(stderr,
                      "[nemochonk] expert cache: %.0f MiB, %.1f%% of the experts, advise=%d prewarm=%s\n",
                      double(cache.slots()) * double(nemochonk::kExpertBytes) / double(1u << 20),
@@ -108,6 +125,7 @@ public:
         drain_both();   // an error has nowhere to go from here
         try {
             release_sampler_scratch();
+            report_spec();
             prof_pf.report(stderr);
             prof_dec.report(stderr);
         } catch (...) {}
@@ -133,8 +151,15 @@ public:
         return true;
     }
 
+    bool supports_mtp() const override { return mtp != nullptr; }
+    int mtp_draft_count() const override { return mtp ? mtp->k : 0; }
+    const char* spec_kind() const override { return mtp ? "nemochonk-mtp" : "none"; }
+    void set_spec_stats(bool on) override { spec_stats = on; }
+    void finish_request() override { report_spec(); }
+
     void reset() override {
         broken = true;   // until the state is known to be zero
+        if (mtp) clear_spec();   // an aborted request never got to report_spec()
         drain();         // a failed step may have left copies behind
         half_copied = {};   // and no later copy may depend on its events
         half_read = {};
@@ -146,6 +171,10 @@ public:
         }
         if (state_elems > 0) dev->q.memset(d_state, 0, state_elems * sizeof(float));
         if (conv_elems > 0) dev->q.memset(d_conv_state, 0, conv_elems * sizeof(float));
+        if (mtp) {
+            dev->q.memset(mtp->h, 0, nemochonk::kEmbd * sizeof(float));
+            mtp->pos = 0;
+        }
         dev->q.wait_and_throw();
         cur_pos = 0;
         broken = false;
@@ -168,15 +197,7 @@ public:
         const ProfStep step(*this, M);
 
         q.memcpy(d_tokens, tokens, sizeof(int32_t) * size_t(M)).wait_and_throw();   // the caller may reuse its buffer
-        {
-            ScopedProfSink sink(prof, "embed");
-            launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, d_tokens, d_cur, M, nemochonk::kEmbd, 1.0f);
-        }
-        {
-            ScopedProfSink sink(prof, "hc");
-            prof_emit(nemochonk::launch_hc_init(q, d_cur, d_streams, M, nemochonk::kEmbd));
-        }
-        for (const Layer& L : layers) run_block(L, M);
+        run_trunk(M, /*snap=*/false);
 
         if (compute_logits) {
             const float* last = d_streams + size_t(M - 1) * nemochonk::kStreams * nemochonk::kEmbd;
@@ -191,12 +212,92 @@ public:
                 q.memcpy(&next, d_argmax, sizeof(next)).wait_and_throw();
             }
         }
+        if (mtp) mtp_follow(M);
         drain();
         guard.armed = false;
         cur_pos += M;
         cache_unsure = false;
         broken = false;
         return next;
+    }
+
+    // One speculative step. out_tokens gets the target's own greedy tokens, the ones a chain of one-token steps would give.
+    void decode_step_mtp(int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens, int* out_drafted = nullptr,
+                         int* out_accepted = nullptr, const std::vector<int32_t>* stop_ids = nullptr) override {
+        if (out_drafted) *out_drafted = 0;
+        if (out_accepted) *out_accepted = 0;
+        out_tokens.clear();
+        out_tokens.reserve(size_t(kMaxSpec) + 1);   // now: once the sequence has advanced nothing may throw
+        if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
+        const int P = cur_pos, k = mtp ? std::min({mtp->k, max_new - 1, max_ctx - P - 1}) : 0;
+        // Without a predecessor's hidden state, or behind the target (after sampled tokens), the drafter has no input.
+        if (k < 1 || P == 0 || logits_selection_active() || mtp->pos != P - 1) {
+            out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            if (mtp) ++mtp->steps, ++mtp->emitted;
+            return;
+        }
+        if (cur_tok < 0 || cur_tok >= cfg.vocab_size) throw std::invalid_argument("NemoChonk: token id out of range");
+        if (broken) throw std::runtime_error("NemoChonk: the last step failed; reset the sequence first");
+        broken = true;
+        std::array<int32_t, kMaxSpec + 1> toks{}, pred{};   // these outlive the guard, like `next` in forward_chunk
+        toks[0] = cur_tok;
+        DrainOnError guard(*this);
+        VerifyScope scope(true);   // every row must take the arithmetic of a one-token step
+        sycl::queue& q = dev->q;
+        ProfStep step(*this, prof_dec, 1);
+
+        q.memcpy(d_tokens, toks.data(), sizeof(int32_t)).wait_and_throw();
+        {
+            Phase phase(*this, "mtp_draft");
+            for (int i = 0; i < k; ++i) mtp_draft(i, i + 1 == k);
+            q.memcpy(toks.data() + 1, d_tokens + 1, sizeof(int32_t) * size_t(k)).wait_and_throw();
+        }
+        // A drafted stop token is never fed: the row before it already tells whether the target stops there.
+        const auto is_stop = [&](int32_t id) {
+            if (!stop_ids) return id == cfg.eos_id || id == cfg.eot_id;
+            return std::find(stop_ids->begin(), stop_ids->end(), id) != stop_ids->end();
+        };
+        int M = 1;
+        while (M <= k && !is_stop(toks[size_t(M)])) ++M;
+        {
+            HostTimer t(prof, "verify_target");
+            run_trunk(M, /*snap=*/M > 1);   // d_tokens already holds [cur_tok | drafts]
+            ScopedProfSink sink(prof, "head");
+            prof_emit(nemochonk::launch_hc_read_norm(q, d_streams, hc_head_read, output_norm, d_cur, M, nemochonk::kEmbd,
+                                                     nemochonk::kRmsEps));
+            gemm(output, d_cur, d_logits, M);
+            for (int m = 0; m < M; ++m) launch_argmax(q, d_logits + size_t(m) * size_t(cfg.vocab_size), cfg.vocab_size, d_argmax + m);
+            q.memcpy(pred.data(), d_argmax, sizeof(int32_t) * size_t(M)).wait_and_throw();
+        }
+        int a = 0;   // accepted drafts: the target keeps rows 0 .. a
+        while (a + 1 < M && toks[size_t(a) + 1] == pred[size_t(a)]) ++a;
+        if (a < M - 1) {
+            Phase phase(*this, "gdp_rollback");
+            prof_emit(q.memcpy(d_state, mtp->snap_state + size_t(a) * state_elems, state_elems * sizeof(float)));
+            prof_emit(q.memcpy(d_conv_state, mtp->snap_conv + size_t(a) * conv_elems, conv_elems * sizeof(float)));
+        }
+        {
+            // The first draft wrote slot P - 1 from (cur_tok, hidden state of P - 1). Slots P .. P + a - 1 came from the
+            // drafter's own hidden states: write them again from the target's.
+            Phase phase(*this, "mtp_resync");
+            mtp_capture(a + 1);
+            if (a > 0) mtp_append(d_tokens + 1, mtp->h + nemochonk::kEmbd, a, P);
+            mtp_keep_last(a + 1);
+            mtp->pos = P + a;
+        }
+        drain();
+        guard.armed = false;
+        cur_pos = P + a + 1;
+        cache_unsure = false;
+        broken = false;
+        step.tokens = a + 1;
+        ++mtp->steps;
+        mtp->drafted += k;
+        mtp->accepted += a;
+        mtp->emitted += a + 1;
+        out_tokens.assign(pred.begin(), pred.begin() + a + 1);
+        if (out_drafted) *out_drafted = k;
+        if (out_accepted) *out_accepted = a;
     }
 
 private:
@@ -207,6 +308,7 @@ private:
         bool direct_dma = false, direct_dma_set = false;   // unset: follows prewarm=ram
         Prewarm prewarm = Prewarm::Off;
         size_t stage_mb = 192;
+        bool mtp = true, mtp_hnorm_post = true;
 
         static Options from_env() {
             Options o;
@@ -238,6 +340,8 @@ private:
             o.direct_dma_set = !text("B70_NEMOCHONK_DIRECT_DMA").empty();
             o.direct_dma = flag("B70_NEMOCHONK_DIRECT_DMA", o.prewarm == Prewarm::Ram);
             o.advise = flag("B70_NEMOCHONK_ADVISE", o.advise);
+            o.mtp = flag("B70_NEMOCHONK_MTP", o.mtp);
+            o.mtp_hnorm_post = flag("B70_NEMOCHONK_MTP_HNORM_POST", o.mtp_hnorm_post);
             if (const std::string v = text("B70_NEMOCHONK_STAGE_MB"); !v.empty())
                 o.stage_mb = number("B70_NEMOCHONK_STAGE_MB", v, 8, 4096, "8 to 4096");
             if (o.direct_dma && o.prewarm != Prewarm::Ram)
@@ -343,6 +447,26 @@ private:
         return HostPages<T>(static_cast<T*>(::operator new(bytes, kHostAlign)));
     }
 
+    // The drafter. E = kEmbd.
+    struct MtpState {
+        std::unique_ptr<GGUFFile> file;   // until upload_mtp() is done
+        int k = 0;     // drafts per step, 1 .. kMaxSpec
+        int pos = 0;   // slots in use: cur_pos - 1 while it follows the target
+        Layer blk;     // no hyper-connections and no file-backed experts
+        DevWeight eh_proj;
+        float *enorm = nullptr, *hnorm = nullptr, *head_norm = nullptr;
+        uint32_t* experts = nullptr;   // [1 + kExperts] slots: a zeroed one for a failed ranking, then expert e in slot e + 1
+        nemochonk::ExpertJob* jobs = nullptr;       // [10] constant: row 0, output = rank
+        nemochonk::ExpertGroup* groups = nullptr;   // [10] one job each, written by the router
+        float *snap_state = nullptr, *snap_conv = nullptr;   // [k][all layers]: the recurrent state after row m
+        float* x = nullptr;         // [E] the residual stream of a draft
+        float* h = nullptr;         // [1 + kMaxChunk][E] hnorm(hidden state): of the last token kept, then of this chunk
+        float* chained = nullptr;   // [E] the same of the previous draft
+        long long steps = 0, drafted = 0, accepted = 0, emitted = 0;   // of this request
+    };
+    std::unique_ptr<MtpState> mtp;
+    bool spec_stats = false;
+
     size_t state_elems = 0, conv_elems = 0;
     float *d_state = nullptr, *d_conv_state = nullptr;
     int32_t *d_tokens = nullptr, *d_argmax = nullptr, *d_ids = nullptr, *d_topk = nullptr;
@@ -388,8 +512,8 @@ private:
         NemoChonkGraph& g;
         int tokens;
         Clock::time_point t0;
-        ProfStep(NemoChonkGraph& graph, int M) : g(graph), tokens(M) {
-            ProfAccum& a = M > 1 ? g.prof_pf : g.prof_dec;
+        ProfStep(NemoChonkGraph& graph, int M) : ProfStep(graph, M > 1 ? graph.prof_pf : graph.prof_dec, M) {}
+        ProfStep(NemoChonkGraph& graph, ProfAccum& a, int M) : g(graph), tokens(M) {
             if (!a.on) return;
             a.pending.clear();   // of a step that failed
             g.prof = &a;
@@ -418,16 +542,31 @@ private:
         HostTimer& operator=(const HostTimer&) = delete;
     };
 
+    // Everything launched while a Phase lives counts under its name, also in the functions the drafter shares with the
+    // target; its wall time is a host row of the same name.
+    const char* prof_phase = nullptr;
+    const char* label(const char* own) const { return prof_phase ? prof_phase : own; }
+    struct Phase {
+        NemoChonkGraph& g;
+        HostTimer timer;
+        ScopedProfSink sink;
+        Phase(NemoChonkGraph& graph, const char* name) : g(graph), timer(graph.prof, name), sink(graph.prof, name) {
+            g.prof_phase = name;
+        }
+        ~Phase() { g.prof_phase = nullptr; }
+        Phase(const Phase&) = delete;
+        Phase& operator=(const Phase&) = delete;
+    };
+
     // Prewarm. The buffer replaces the mappings; the thread is last, so it ends before anything it reads.
     PageAlignedBuffer<uint8_t> ram_experts;
     std::jthread prewarm_thread;
 
     // ---- Load ------------------------------------------------------------------------------------------------------
 
-    void validate_metadata(const GGUFFile& g) const {
+    // What the target and the drafter file must agree on with the kernels.
+    static void validate_hparams(const GGUFFile& g, int blocks) {
         using namespace nemochonk;
-        if (cfg.arch != "nemochonk") throw std::invalid_argument("NemoChonkGraph requires the nemochonk architecture");
-        if (cfg.vocab_size <= 0) throw std::runtime_error("NemoChonk: the GGUF has no vocabulary size");
         auto want = [&](const char* key, int64_t expected) {
             const auto it = g.meta_i.find("nemochonk." + std::string(key));
             if (it == g.meta_i.end() || it->second != expected)
@@ -439,9 +578,7 @@ private:
             if (it == g.meta_f.end() || static_cast<float>(it->second) != expected)
                 throw std::runtime_error("NemoChonk: unexpected nemochonk." + std::string(key));
         };
-        if (cfg.nextn_predict_layers != 0)
-            throw std::runtime_error("NemoChonk: this is an MTP file, not the 40-block target model");
-        want("block_count", 40);
+        want("block_count", blocks);
         want("embedding_length", kEmbd);
         want("attention.head_count", kHeads);
         want("attention.key_length", kHeadDim);
@@ -466,6 +603,15 @@ private:
         const auto space = g.meta_s.find("nemochonk.router_bias_space");
         if (space == g.meta_s.end() || space->second != "score")
             throw std::runtime_error("NemoChonk: router_bias_space must be 'score'");
+    }
+
+    void validate_metadata(const GGUFFile& g) const {
+        using namespace nemochonk;
+        if (cfg.arch != "nemochonk") throw std::invalid_argument("NemoChonkGraph requires the nemochonk architecture");
+        if (cfg.vocab_size <= 0) throw std::runtime_error("NemoChonk: the GGUF has no vocabulary size");
+        if (cfg.nextn_predict_layers != 0)
+            throw std::runtime_error("NemoChonk: this is an MTP file, not the 40-block target model");
+        validate_hparams(g, kTrunkBlocks);
         if (cfg.n_ff != 12288 || cfg.expert_ff_len != kExpertFF)
             throw std::runtime_error("NemoChonk: unexpected feed-forward sizes");
         const auto split = g.meta_i.find("split.tensors.count");
@@ -474,20 +620,28 @@ private:
                                      std::to_string(split->second) + " tensors; a GGUF shard is missing");
     }
 
-    static int64_t per_block(const GGUFFile& g, const char* key, int il) {
+    static constexpr int kTrunkBlocks = 40;
+    static int64_t per_block(const GGUFFile& g, const char* key, int il, int blocks = kTrunkBlocks) {
         const auto it = g.meta_ia.find("nemochonk." + std::string(key));
-        if (it == g.meta_ia.end() || it->second.size() != 40)
-            throw std::runtime_error("NemoChonk: nemochonk." + std::string(key) + " must list 40 blocks");
+        if (it == g.meta_ia.end() || it->second.size() != size_t(blocks))
+            throw std::runtime_error("NemoChonk: nemochonk." + std::string(key) + " must list " + std::to_string(blocks) +
+                                     " blocks");
         return it->second[static_cast<size_t>(il)];
     }
 
-    // Walks every tensor of the model. upload = false only checks; upload = true also places it.
-    void load(const GGUFFile& g, bool upload) {
-        using namespace nemochonk;
+    // Checks tensors of one file by name, shape and type and, with upload, places them on the card.
+    struct Loader {
+        NemoChonkGraph& graph;
+        const GGUFFile& g;
+        bool upload;
+        std::vector<uint8_t> stage;
         size_t seen = 0;
-        std::vector<uint8_t> stage(upload ? size_t(16) << 20 : 0);
-        auto check = [&](const std::string& name, uint64_t n0, uint64_t n1, uint64_t n2, bool type_ok_f32,
-                         bool type_ok_q8, bool type_ok_mx) -> const TensorInfo& {
+
+        Loader(NemoChonkGraph& owner, const GGUFFile& file, bool place)
+            : graph(owner), g(file), upload(place), stage(place ? size_t(16) << 20 : 0) {}
+
+        const TensorInfo& check(const std::string& name, uint64_t n0, uint64_t n1, uint64_t n2, bool type_ok_f32,
+                                bool type_ok_q8, bool type_ok_mx) {
             const TensorInfo& t = g.require(name);
             const bool type_ok = (type_ok_f32 && t.type == GGML_F32) || (type_ok_q8 && t.type == GGML_Q8_0) ||
                                  (type_ok_mx && t.type == GGML_MXFP4);
@@ -499,17 +653,64 @@ private:
                                          std::to_string(n1) + "," + std::to_string(n2) + "]");
             ++seen;
             return t;
-        };
-        auto matrix = [&](DevWeight& w, const std::string& name, int K, int N) {
+        }
+        void matrix(DevWeight& w, const std::string& name, int K, int N) {
             const TensorInfo& t = check(name, uint64_t(K), uint64_t(N), 1, true, true, false);
-            if (upload) w = dev->upload_weight(t, stage, t.file_ptr);
-        };
-        auto floats = [&](float*& p, const std::string& name, int n0, int n1 = 1) {
+            if (upload) w = graph.dev->upload_weight(t, stage, t.file_ptr);
+        }
+        void floats(float*& p, const std::string& name, int n0, int n1 = 1) {
             const TensorInfo& t = check(name, uint64_t(n0), uint64_t(n1), 1, true, false, false);
-            if (upload) p = dev->upload_f32(t);
-        };
+            if (upload) {
+                p = graph.dev->alloc_dev<float>(size_t(n0) * size_t(n1));
+                graph.dev->upload_bytes_staged(reinterpret_cast<uint8_t*>(p), t.host_ptr, t.nbytes, stage, t.file_ptr);
+            }
+        }
+        const TensorInfo& experts(const std::string& name, int K, int N) {
+            return check(name, uint64_t(K), uint64_t(N), uint64_t(nemochonk::kExperts), false, false, true);
+        }
+        void done() const {
+            if (seen != g.tensors.size())
+                throw std::runtime_error("NemoChonk: the GGUF has " + std::to_string(g.tensors.size() - seen) +
+                                         " tensors this graph does not use");
+        }
+
+        // Multi-query attention with its DSA indexer. p: "blk.<n>."
+        void attention(Layer& L, const std::string& p) {
+            using namespace nemochonk;
+            matrix(L.q, p + "attn_q.weight", kEmbd, kHeads * kHeadDim);
+            matrix(L.k, p + "attn_k.weight", kEmbd, kHeadDim);
+            matrix(L.v, p + "attn_v.weight", kEmbd, kHeadDim);
+            matrix(L.out, p + "attn_output.weight", kHeads * kHeadDim, kEmbd);
+            matrix(L.ix_k, p + "indexer.attn_k.weight", kEmbd, kDsaDim);
+            matrix(L.ix_q, p + "indexer.attn_q_b.weight", kEmbd, kDsaHeads * kDsaDim);
+            matrix(L.ix_proj, p + "indexer.proj.weight", kEmbd, kDsaHeads);
+            floats(L.ix_k_norm, p + "indexer.k_norm.weight", kDsaDim);
+            floats(L.ix_k_norm_b, p + "indexer.k_norm.bias", kDsaDim);
+            floats(L.ix_q_norm, p + "indexer.q_norm.weight", kEmbd);
+            floats(L.ix_q_norm_b, p + "indexer.q_norm.bias", kEmbd);
+        }
+        // A latent MoE without its expert banks, and the shared expert.
+        void moe(Layer& L, const std::string& p) {
+            using namespace nemochonk;
+            floats(L.pre_exp_norm, p + "ffn_pre_exp_norm.weight", kEmbd);
+            floats(L.routed_norm, p + "ffn_routed_norm.weight", kLatent);
+            floats(L.exp_bias, p + "exp_probs_b.bias", kExperts);
+            matrix(L.router, p + "ffn_gate_inp.weight", kEmbd, kExperts);
+            matrix(L.latent_down, p + "ffn_latent_down.weight", kEmbd, kLatent);
+            matrix(L.latent_up, p + "ffn_latent_up.weight", kLatent, kEmbd);
+            matrix(L.up, p + "ffn_up_shexp.weight", kEmbd, kExpertFF);
+            matrix(L.down, p + "ffn_down_shexp.weight", kExpertFF, kEmbd);
+        }
+    };
+
+    // Walks every tensor of the model. upload = false only checks; upload = true also places it.
+    void load(const GGUFFile& g, bool upload) {
+        using namespace nemochonk;
+        Loader io(*this, g, upload);
+        auto matrix = [&](DevWeight& w, const std::string& name, int K, int N) { io.matrix(w, name, K, N); };
+        auto floats = [&](float*& p, const std::string& name, int n0, int n1 = 1) { io.floats(p, name, n0, n1); };
         auto bank = [&](const uint8_t*& p, const MappedFile*& file, const std::string& name, int K, int N) {
-            const TensorInfo& t = check(name, uint64_t(K), uint64_t(N), uint64_t(kExperts), false, false, true);
+            const TensorInfo& t = io.experts(name, K, N);
             if (upload) p = own_mapping(t, file);
         };
 
@@ -518,9 +719,9 @@ private:
         require_embed_lookup_supported("token_embd.weight", g.require("token_embd.weight").type);
         floats(output_norm, "output_norm.weight", kEmbd);
         floats(hc_head_read, "hc_head_read.weight", kStreams);
-        layers.resize(40);
+        layers.resize(kTrunkBlocks);
         int n_moe = 0;
-        for (int il = 0; il < 40; ++il) {
+        for (int il = 0; il < kTrunkBlocks; ++il) {
             Layer& L = layers[static_cast<size_t>(il)];
             const std::string p = "blk." + std::to_string(il) + ".";
             const int64_t kv = per_block(g, "attention.head_count_kv", il);
@@ -552,17 +753,7 @@ private:
                 floats(L.a, p + "ssm_a.weight", kGdpHeads);
                 floats(L.ssm_norm, p + "ssm_norm.weight", kGdpInner);
             } else {
-                matrix(L.q, p + "attn_q.weight", kEmbd, kHeads * kHeadDim);
-                matrix(L.k, p + "attn_k.weight", kEmbd, kHeadDim);
-                matrix(L.v, p + "attn_v.weight", kEmbd, kHeadDim);
-                matrix(L.out, p + "attn_output.weight", kHeads * kHeadDim, kEmbd);
-                matrix(L.ix_k, p + "indexer.attn_k.weight", kEmbd, kDsaDim);
-                matrix(L.ix_q, p + "indexer.attn_q_b.weight", kEmbd, kDsaHeads * kDsaDim);
-                matrix(L.ix_proj, p + "indexer.proj.weight", kEmbd, kDsaHeads);
-                floats(L.ix_k_norm, p + "indexer.k_norm.weight", kDsaDim);
-                floats(L.ix_k_norm_b, p + "indexer.k_norm.bias", kDsaDim);
-                floats(L.ix_q_norm, p + "indexer.q_norm.weight", kEmbd);
-                floats(L.ix_q_norm_b, p + "indexer.q_norm.bias", kEmbd);
+                io.attention(L, p);
             }
             if (!L.moe && !L.dense) continue;
             hyper(L.ffn, "ffn");
@@ -573,23 +764,164 @@ private:
                 continue;
             }
             floats(L.moe_read, p + "hc_moe_read.weight", kStreams);
-            floats(L.pre_exp_norm, p + "ffn_pre_exp_norm.weight", kEmbd);
-            floats(L.routed_norm, p + "ffn_routed_norm.weight", kLatent);
-            floats(L.exp_bias, p + "exp_probs_b.bias", kExperts);
-            matrix(L.router, p + "ffn_gate_inp.weight", kEmbd, kExperts);
-            matrix(L.latent_down, p + "ffn_latent_down.weight", kEmbd, kLatent);
-            matrix(L.latent_up, p + "ffn_latent_up.weight", kLatent, kEmbd);
-            matrix(L.up, p + "ffn_up_shexp.weight", kEmbd, kExpertFF);
-            matrix(L.down, p + "ffn_down_shexp.weight", kExpertFF, kEmbd);
+            io.moe(L, p);
             bank(L.up_exps, L.up_file, p + "ffn_up_exps.weight", kLatent, kExpertFF);
             bank(L.down_exps, L.down_file, p + "ffn_down_exps.weight", kExpertFF, kLatent);
         }
         if (n_moe != kMoeLayers)
             throw std::runtime_error("NemoChonk: expected " + std::to_string(kMoeLayers) + " MoE blocks, found " +
                                      std::to_string(n_moe));
-        if (seen != g.tensors.size())
-            throw std::runtime_error("NemoChonk: the GGUF has " + std::to_string(g.tensors.size() - seen) +
-                                     " tensors this graph does not use");
+        io.done();
+    }
+
+    // ---- Drafter load ----------------------------------------------------------------------------------------------
+
+    // Every tensor of the drafter file. Its token_embd and output are the target's and are only compared.
+    void load_mtp(const GGUFFile& g, bool upload) {
+        using namespace nemochonk;
+        MtpState& t = *mtp;
+        Loader io(*this, g, upload);
+        DrainOnError guard(*this);   // copies out of io.stage end before it goes
+        guard.armed = upload;        // there is no device yet when only checking
+        const std::string p = "blk.40.";
+        for (const char* name : {"token_embd.weight", "output.weight"})
+            io.check(name, uint64_t(kEmbd), uint64_t(cfg.vocab_size), 1, true, true, false);
+        io.matrix(t.eh_proj, p + "nextn.eh_proj.weight", 2 * kEmbd, kEmbd);
+        io.floats(t.enorm, p + "nextn.enorm.weight", kEmbd);
+        io.floats(t.hnorm, p + "nextn.hnorm.weight", kEmbd);
+        io.floats(t.head_norm, p + "nextn.shared_head_norm.weight", kEmbd);
+        io.floats(t.blk.attn_norm, p + "attn_norm.weight", kEmbd);
+        io.floats(t.blk.ffn_norm, p + "ffn_norm.weight", kEmbd);
+        io.attention(t.blk, p);
+        io.moe(t.blk, p);
+        const TensorInfo& up = io.experts(p + "ffn_up_exps.weight", kLatent, kExpertFF);
+        const TensorInfo& down = io.experts(p + "ffn_down_exps.weight", kExpertFF, kLatent);
+        io.done();
+        if (!upload) return;
+        t.experts = dev->alloc_dev<uint32_t>(size_t(kExperts + 1) * kExpertDwords);
+        dev->q.memset(t.experts, 0, kExpertBytes);
+        pack_mtp_experts(up, t.experts, kExpertFF, kLatent, io.stage);
+        pack_mtp_experts(down, t.experts + kUpDwords, kLatent, kExpertFF, io.stage);
+        dev->q.wait_and_throw();
+        guard.armed = false;
+    }
+
+    // [512][N][K] in file layout -> dst + (e + 1) * kExpertDwords in tiles. Goes through the host buffer (the card never
+    // copies from a file mapping) and the staging halves, which nothing uses while loading. The caller holds a DrainOnError
+    // over `host`.
+    void pack_mtp_experts(const TensorInfo& t, uint32_t* dst, int N, int K, std::vector<uint8_t>& host) {
+        using namespace nemochonk;
+        static_assert(kUpBytes == kDownBytes);
+        const size_t batch = std::min(host.size(), 2 * size_t(half_slots) * kExpertBytes) / kUpBytes;
+        const uint64_t offset = uint64_t(t.host_ptr - t.file_ptr->data);
+        sycl::queue& q = dev->q;
+        for (size_t e = 0; e < size_t(kExperts); e += batch) {
+            const size_t n = std::min(batch, size_t(kExperts) - e);
+            t.file_ptr->read_at(host.data(), n * kUpBytes, offset + e * kUpBytes);
+            q.memcpy(d_stage, host.data(), n * kUpBytes);
+            for (size_t i = 0; i < n; ++i)
+                launch_pack_xetile16_mxfp4(q, d_stage + i * kUpBytes, dst + (e + i + 1) * kExpertDwords, N, K);
+            q.wait_and_throw();   // host and d_stage are reused
+        }
+    }
+
+    // The drafter runs on the target's own copy of this tensor: same type and shape, and the same bytes at three places.
+    static void require_tied(const GGUFFile& trunk, const GGUFFile& draft, const std::string& name) {
+        constexpr size_t kSample = size_t(64) << 10;
+        const TensorInfo &a = trunk.require(name), &b = draft.require(name);
+        bool same = a.type == b.type && a.nbytes == b.nbytes && a.nbytes >= kSample && std::equal(a.ne, a.ne + 4, b.ne);
+        if (same)
+            for (const size_t at : {size_t(0), (a.nbytes - kSample) / 2, a.nbytes - kSample})
+                same = same && std::memcmp(a.host_ptr + at, b.host_ptr + at, kSample) == 0;
+        if (!same)
+            throw std::runtime_error("NemoChonk: " + name + " of the MTP file differs from the target model's; the files do "
+                                     "not belong together");
+    }
+
+    // Opens and checks the drafter file before a device is opened. B70_NEMOCHONK_MTP=0 leaves the graph without a drafter.
+    void attach_mtp(const GGUFFile& trunk, const std::string& path, int spec_k) {
+        using namespace nemochonk;
+        if (spec_k < 1 || spec_k > kMaxSpec)
+            throw std::invalid_argument("NemoChonk: draft depth must be 1.." + std::to_string(kMaxSpec) + " (got " +
+                                        std::to_string(spec_k) + ")");
+        if (!opt.mtp) {
+            std::fprintf(stderr, "[nemochonk] B70_NEMOCHONK_MTP=0: the drafter %s is not used\n", path.c_str());
+            return;
+        }
+        auto file = std::make_unique<GGUFFile>(path, GGUFFile::SingleFileOnly{});
+        const GGUFFile& g = *file;
+        constexpr int kBlk = kTrunkBlocks, kBlocks = kBlk + 1, kVocab = 262144;
+        const auto arch = g.meta_s.find("general.architecture");
+        if (arch == g.meta_s.end() || arch->second != "nemochonk")
+            throw std::runtime_error("NemoChonk: " + path + " is not a nemochonk MTP file");
+        validate_hparams(g, kBlocks);
+        const auto scalar = [&](const char* key) {
+            const auto it = g.meta_i.find("nemochonk." + std::string(key));
+            return it == g.meta_i.end() ? int64_t(-1) : it->second;
+        };
+        if (scalar("nextn_predict_layers") != 1 || scalar("vocab_size") != kVocab || cfg.vocab_size != kVocab)
+            throw std::runtime_error("NemoChonk: the MTP file needs one nextn block and a vocabulary of " +
+                                     std::to_string(kVocab) + ", like the target");
+        if (per_block(g, "attention.head_count_kv", kBlk, kBlocks) != 1 ||
+            per_block(g, "expert_feed_forward_length", kBlk, kBlocks) != kExpertFF ||
+            per_block(g, "feed_forward_length", kBlk, kBlocks) != 0)
+            throw std::runtime_error("NemoChonk: unsupported layout of block 40 in the MTP file");
+        mtp = std::make_unique<MtpState>();
+        mtp->k = spec_k;
+        load_mtp(g, /*upload=*/false);
+        require_tied(trunk, g, "token_embd.weight");
+        require_tied(trunk, g, "output.weight");
+        mtp->file = std::move(file);
+    }
+
+    // After alloc_scratch() (it borrows d_stage) and before alloc_expert_cache().
+    void upload_mtp() {
+        using namespace nemochonk;
+        MtpState& t = *mtp;
+        const size_t E = kEmbd, h_rows = 1 + size_t(kMaxChunk), k = size_t(t.k);
+        const size_t kv_bytes = size_t(max_ctx) * size_t(2 * kHeadDim + kDsaDim) * sizeof(uint16_t);
+        const size_t snap_bytes = k * (state_elems + conv_elems) * sizeof(float);
+        const size_t table_bytes = size_t(kExpertsUsed) * (sizeof(ExpertJob) + sizeof(ExpertGroup));
+        size_t dense = 0;
+        for (const auto& [name, info] : t.file->tensors)
+            if (name.starts_with("blk.") && info.type != GGML_MXFP4) dense += info.nbytes;
+        const size_t need = dense + size_t(kExperts + 1) * kExpertBytes + kv_bytes + snap_bytes + table_bytes +
+                            (h_rows + 2) * E * sizeof(float);
+        const size_t used = dev->total_vram_bytes, limit = card_budget();
+        if (!vram_alloc_fits(limit, used, need))
+            throw std::runtime_error("NemoChonk: the drafter needs " + std::to_string(need >> 20) + " MiB of the card, " +
+                                     std::to_string((limit > used ? limit - used : 0) >> 20) +
+                                     " MiB are left; lower --ctx or drop --draft");
+        load_mtp(*t.file, /*upload=*/true);
+        t.blk.kv_k = dev->alloc_dev<uint16_t>(size_t(max_ctx) * kHeadDim);
+        t.blk.kv_v = dev->alloc_dev<uint16_t>(size_t(max_ctx) * kHeadDim);
+        t.blk.kv_ix = dev->alloc_dev<uint16_t>(size_t(max_ctx) * kDsaDim);
+        t.snap_state = dev->alloc_dev<float>(k * state_elems);
+        t.snap_conv = dev->alloc_dev<float>(k * conv_elems);
+        t.x = dev->alloc_dev<float>(E);
+        t.h = dev->alloc_dev<float>(h_rows * E);
+        t.chained = dev->alloc_dev<float>(E);
+        t.jobs = dev->alloc_dev<ExpertJob>(kExpertsUsed);
+        t.groups = dev->alloc_dev<ExpertGroup>(kExpertsUsed);
+        std::array<ExpertJob, kExpertsUsed> jobs;
+        std::array<ExpertGroup, kExpertsUsed> groups;
+        DrainOnError guard(*this);   // the copies out of these two end before they go
+        for (int r = 0; r < kExpertsUsed; ++r) {
+            jobs[size_t(r)] = {0, 0, r};
+            groups[size_t(r)] = {0, r, 1};
+        }
+        dev->q.memcpy(t.jobs, jobs.data(), sizeof jobs);
+        dev->q.memcpy(t.groups, groups.data(), sizeof groups);
+        dev->q.wait_and_throw();
+        guard.armed = false;
+        const std::string path = t.file->file.path;
+        t.file.reset();
+        std::fprintf(stderr,
+                     "[nemochonk] mtp=%d spec=nemochonk-mtp(k=%d) hnorm_post=%d draft=%s: %.1f MiB on the card (dense %.2f, "
+                     "%d experts %.2f, kv %.2f, rollback %.2f)\n",
+                     t.k, t.k, int(opt.mtp_hnorm_post), path.c_str(), double(dev->total_vram_bytes - used) / double(1u << 20),
+                     double(dense) / double(1u << 20), kExperts, double(kExperts) * double(kExpertBytes) / double(1u << 20),
+                     double(kv_bytes) / double(1u << 20), double(snap_bytes) / double(1u << 20));
     }
 
     // The same bytes in a mapping this graph owns.
@@ -635,12 +967,13 @@ private:
         const size_t M = kMaxChunk, E = kEmbd;
         auto f = [&](size_t n) { return dev->alloc_dev<float>(n); };
         d_tokens = dev->alloc_dev<int32_t>(M);
-        d_argmax = dev->alloc_dev<int32_t>(1);
+        const size_t head_rows = mtp ? size_t(mtp->k) + 1 : 1;
+        d_argmax = dev->alloc_dev<int32_t>(head_rows);
         d_streams = f(M * kStreams * E);
         d_cur = f(M * E);
         d_out = f(M * E);
         d_shortcut = f(M * E);
-        d_logits = f(size_t(cfg.vocab_size));
+        d_logits = f(head_rows * size_t(cfg.vocab_size));
         d_raw = f(M * kGdpChannels);
         d_mixed = f(M * kGdpChannels);
         d_part = f(M * kGdpK);
@@ -670,14 +1003,19 @@ private:
         h_tables = alloc_host<uint8_t>(kTableBytes);
     }
 
-    // The last allocation: what is left below the limit. kHeadroom is free memory of the (capped) card, the reserve of
-    // vram_limit() included; the sampler allocates its scratch from it later.
+    // Most the graph may allocate. kHeadroom is free memory of the (capped) card, the reserve of vram_limit() included;
+    // the sampler allocates its scratch from it later.
+    size_t card_budget() const {
+        constexpr size_t kHeadroom = size_t(2560) << 20;
+        const size_t total = dev->total_mem();
+        return std::min(dev->vram_limit(), total > kHeadroom ? total - kHeadroom : 0);
+    }
+
+    // The last allocation: what is left of the budget.
     void alloc_expert_cache() {
         using namespace nemochonk;
-        constexpr size_t kHeadroom = size_t(2560) << 20;
         if (opt.vram_experts_mib == size_t(0)) return;
-        const size_t total = dev->total_mem(), used = dev->total_vram_bytes;
-        const size_t limit = std::min(dev->vram_limit(), total > kHeadroom ? total - kHeadroom : 0);
+        const size_t used = dev->total_vram_bytes, limit = card_budget();
         size_t room = limit > used ? limit - used : 0;
         if (opt.vram_experts_mib) room = std::min(room, *opt.vram_experts_mib << 20);
         for (size_t slots = std::min(room / kExpertBytes, size_t(ExpertSlru::kMaxSlots)); slots > 0; slots -= (slots + 7) / 8) {
@@ -833,12 +1171,26 @@ private:
         prof_emit(nemochonk::launch_hc_write(dev->q, d_streams, h.mix, h.write, u, M, nemochonk::kEmbd));
     }
 
-    void run_block(const Layer& L, int M) {
+    // Tokens d_tokens[0, M) at cur_pos through the 40 blocks, into d_streams. snap: keep the recurrent state after each of
+    // rows 0 .. M - 2 in the drafter's snapshots.
+    void run_trunk(int M, bool snap) {
+        {
+            ScopedProfSink sink(prof, "embed");
+            launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, d_tokens, d_cur, M, nemochonk::kEmbd, 1.0f);
+        }
+        {
+            ScopedProfSink sink(prof, "hc");
+            prof_emit(nemochonk::launch_hc_init(dev->q, d_cur, d_streams, M, nemochonk::kEmbd));
+        }
+        for (const Layer& L : layers) run_block(L, M, snap);
+    }
+
+    void run_block(const Layer& L, int M, bool snap) {
         read(L.attn.read, L.attn_norm, d_cur, M);
         if (L.moe) read(L.moe_read, L.pre_exp_norm, d_shortcut, M);   // before the mixer writes the streams
         if (L.moe && opt.prefetch) route(L, M);
-        if (L.recurrent) gdp(L, M);
-        else             attention(L, M);
+        if (L.recurrent) gdp(L, M, snap);
+        else             attention(L, M, cur_pos);
         write(L.attn, d_out, M);
         if (!L.moe && !L.dense) return;
         read(L.ffn.read, L.ffn_norm, d_cur, M);
@@ -864,8 +1216,11 @@ private:
         prof_emit(nemochonk::launch_place_columns(dev->q, d_part, d_raw + col, M, w.N, nemochonk::kGdpChannels));
     }
 
-    void gdp(const Layer& L, int M) {
+    void gdp(const Layer& L, int M, bool snap) {
         using namespace nemochonk;
+        // Slot m of the snapshots is laid out like the live state of all layers, so a rollback is one copy of each.
+        float* snap_state = snap ? mtp->snap_state + (L.state - d_state) : nullptr;
+        float* snap_conv = snap ? mtp->snap_conv + (L.conv_state - d_conv_state) : nullptr;
         sycl::queue& q = dev->q;
         ScopedProfSink gemms(prof, "dense_q8_gemm");
         project_into(L.q, 0, M);
@@ -877,21 +1232,23 @@ private:
         {
             ScopedProfSink sink(prof, "gdp_prep_rec");
             prof_emit(launch_gdp_conv(q, d_raw, L.conv_state, L.conv, d_mixed, M));
-            prof_emit(launch_gdp_conv_state(q, d_raw, L.conv_state, M));
+            prof_emit(launch_gdp_conv_state(q, d_raw, L.conv_state, M, snap_conv, conv_elems));
             prof_emit(launch_gdp_l2_norm(q, d_mixed, M));
-            prof_emit(launch_gdp_recurrence(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_inner, M));
+            prof_emit(launch_gdp_recurrence(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_inner, M, snap_state,
+                                            state_elems));
             prof_emit(launch_gdp_gate_norm(q, d_inner, d_gate, L.ssm_norm, M));
         }
         gemm(L.out, d_inner, d_out, M);
     }
 
-    void attention(const Layer& L, int M) {
+    // Key, value and indexer key of the M normalized rows in d_cur, at positions [pos, pos + M).
+    void append_kv(const Layer& L, int M, int pos) {
         using namespace nemochonk;
         sycl::queue& q = dev->q;
-        ScopedProfSink gemms(prof, "dense_q8_gemm");
+        ScopedProfSink gemms(prof, label("dense_q8_gemm"));
         auto append = [&](const float* x, uint16_t* kv, int n) {
-            ScopedProfSink sink(prof, "mqa");
-            prof_emit(launch_append_f16(q, x, kv, cur_pos, M, n));
+            ScopedProfSink sink(prof, label("mqa"));
+            prof_emit(launch_append_f16(q, x, kv, pos, M, n));
         };
         gemm(L.k, d_cur, d_part, M);
         append(d_part, L.kv_k, kHeadDim);
@@ -900,12 +1257,20 @@ private:
         // The indexer key is cached from position 0: selection needs all of them once the sequence is long.
         gemm(L.ix_k, d_cur, d_part, M);
         {
-            ScopedProfSink sink(prof, "dsa_score_topk");
+            ScopedProfSink sink(prof, label("dsa_score_topk"));
             prof_emit(launch_layer_norm(q, d_part, L.ix_k_norm, L.ix_k_norm_b, d_ix, M, kDsaDim, kLnEps));
         }
         append(d_ix, L.kv_ix, kDsaDim);
-        if (cur_pos + M > kDsaTopK) {
-            ScopedProfSink sink(prof, "dsa_score_topk");
+    }
+
+    // d_out = attention of the M normalized rows in d_cur at positions [pos, pos + M).
+    void attention(const Layer& L, int M, int pos) {
+        using namespace nemochonk;
+        sycl::queue& q = dev->q;
+        append_kv(L, M, pos);
+        ScopedProfSink gemms(prof, label("dense_q8_gemm"));
+        if (pos + M > kDsaTopK) {
+            ScopedProfSink sink(prof, label("dsa_score_topk"));
             prof_emit(launch_layer_norm(q, d_cur, L.ix_q_norm, L.ix_q_norm_b, d_part, M, kEmbd, kLnEps));
             gemm(L.ix_q, d_part, d_ix, M);
             if (L.ix_proj.type == GGML_F32)   // the shared FP32 GEMV flushes subnormals
@@ -915,29 +1280,30 @@ private:
             for (int r = 0; r < M; r += score_rows) {
                 const int rows = std::min(score_rows, M - r);
                 prof_emit(launch_dsa_score(q, d_ix + size_t(r) * kDsaHeads * kDsaDim, d_ix_w + size_t(r) * kDsaHeads,
-                                           L.kv_ix, d_scores, size_t(max_ctx), cur_pos + r, rows));
-                prof_emit(launch_dsa_topk(q, d_scores, d_topk + size_t(r) * kDsaTopK, size_t(max_ctx), cur_pos + r, rows));
+                                           L.kv_ix, d_scores, size_t(max_ctx), pos + r, rows));
+                prof_emit(launch_dsa_topk(q, d_scores, d_topk + size_t(r) * kDsaTopK, size_t(max_ctx), pos + r, rows));
             }
         }
         gemm(L.q, d_cur, d_raw, M);
         {
-            ScopedProfSink sink(prof, "mqa");
-            prof_emit(launch_mqa(q, d_raw, L.kv_k, L.kv_v, d_topk, d_inner, cur_pos, M));
+            ScopedProfSink sink(prof, label("mqa"));
+            prof_emit(launch_mqa(q, d_raw, L.kv_k, L.kv_v, d_topk, d_inner, pos, M));
         }
         gemm(L.out, d_inner, d_out, M);
     }
 
     // Router and latent projection of the shortcut. Nothing up to the experts touches d_ids, d_wts or d_latent.
-    void route(const Layer& L, int M) {
+    // groups: the drafter's. Its experts are all resident, so the router addresses them itself and no ids go to h_ids.
+    void route(const Layer& L, int M, nemochonk::ExpertGroup* groups = nullptr) {
         {
-            ScopedProfSink sink(prof, "router_route");
+            ScopedProfSink sink(prof, label("router_route"));
             gemm(L.router, d_shortcut, d_router, M);
-            ids_ready = prof_emit(nemochonk::launch_route(dev->q, d_router, L.exp_bias, d_ids, d_wts, M));
+            ids_ready = prof_emit(nemochonk::launch_route(dev->q, d_router, L.exp_bias, d_ids, d_wts, M, groups));
         }
         // A copy to pageable host memory blocks the calling thread until its queue has reached it (measured: 37.9 ms behind
         // a 37.9 ms kernel), so with prefetch it waits until the mixer is queued and then runs on the copy queue.
-        if (!opt.prefetch) read_ids(dev->q, M);
-        ScopedProfSink sink(prof, "dense_q8_gemm");
+        if (!groups && !opt.prefetch) read_ids(dev->q, M);
+        ScopedProfSink sink(prof, label("dense_q8_gemm"));
         gemm(L.latent_down, d_shortcut, d_latent, M);
     }
     void read_ids(sycl::queue& q, int M) {
@@ -976,18 +1342,117 @@ private:
             const size_t half = upload_experts(L, at, end);
             half_read[half] = run_raw(p, stage_half(half), at, end);
         }
+        finish_moe(L, M);
+    }
+
+    // d_out = d_shortcut (the shared expert) + latent_up(norm(weighted sum of the expert outputs in d_y))
+    void finish_moe(const Layer& L, int M) {
+        using namespace nemochonk;
+        sycl::queue& q = dev->q;
         {
-            ScopedProfSink sink(prof, "moe_sum_norm");
+            ScopedProfSink sink(prof, label("moe_sum_norm"));
             prof_emit(launch_expert_sum(q, d_y, d_wts, d_latent, M));
             prof_emit(launch_rms_norm(q, d_latent, L.routed_norm, d_latent, M, kLatent, kRmsEps));
         }
         {
-            ScopedProfSink sink(prof, "dense_q8_gemm");
+            ScopedProfSink sink(prof, label("dense_q8_gemm"));
             gemm(L.latent_up, d_latent, d_out, M);
         }
-        ScopedProfSink sink(prof, "moe_sum_norm");
+        ScopedProfSink sink(prof, label("moe_sum_norm"));
         prof_emit(launch_add(q, d_shortcut, d_out, d_out, size_t(M) * kEmbd));
     }
+
+    // ---- Drafter ---------------------------------------------------------------------------------------------------
+    // Runs between passes of the target, whose scratch is free then: d_raw holds the [2 E] rows of eh_proj.
+
+    void norm(const float* in, const float* w, float* out, int M) {
+        prof_emit(nemochonk::launch_rms_norm(dev->q, in, w, out, M, nemochonk::kEmbd, nemochonk::kRmsEps));
+    }
+
+    // out [n][E] = eh_proj([enorm(embedding) | h]). tokens [n] on the card; h [n][E] has been through hnorm.
+    void mtp_input(const int32_t* tokens, const float* h, int n, float* out) {
+        using namespace nemochonk;
+        sycl::queue& q = dev->q;
+        launch_embed_lookup(q, tok_embd.type, tok_embd.ptr, tokens, d_cur, n, kEmbd, 1.0f);
+        norm(d_cur, mtp->enorm, d_cur, n);
+        prof_emit(launch_place_columns(q, d_cur, d_raw, n, kEmbd, 2 * kEmbd));
+        prof_emit(launch_place_columns(q, h, d_raw + kEmbd, n, kEmbd, 2 * kEmbd));
+        gemm(mtp->eh_proj, d_raw, out, n);
+    }
+
+    // Slots [pos, pos + n) from n (token, hidden state) pairs. Later drafts read nothing else of these rows, so attention
+    // and MoE are skipped.
+    void mtp_append(const int32_t* tokens, const float* h, int n, int pos) {
+        mtp_input(tokens, h, n, d_out);
+        norm(d_out, mtp->blk.attn_norm, d_cur, n);
+        append_kv(mtp->blk, n, pos);
+    }
+
+    // mtp->h rows 1 .. n = hnorm(hidden state) of target rows 0 .. n - 1, still in d_streams. One kernel reads the streams
+    // and normalizes, with the same bits as reading first and normalizing the result.
+    void mtp_capture(int n) {
+        float* rows = mtp->h + nemochonk::kEmbd;
+        prof_emit(nemochonk::launch_hc_read_norm(dev->q, d_streams, hc_head_read, opt.mtp_hnorm_post ? output_norm : mtp->hnorm,
+                                                 rows, n, nemochonk::kEmbd, nemochonk::kRmsEps));
+        if (opt.mtp_hnorm_post) norm(rows, mtp->hnorm, rows, n);
+    }
+    // Target row n - 1 is the last one kept: its hidden state waits in row 0 for the next token.
+    void mtp_keep_last(int n) {
+        prof_emit(dev->q.memcpy(mtp->h, mtp->h + size_t(n) * nemochonk::kEmbd, nemochonk::kEmbd * sizeof(float)));
+    }
+
+    // After the target ran tokens d_tokens[0, M) at cur_pos: the drafter's slots for them. Token 0 of a sequence has no
+    // predecessor and so no slot; token i of any later chunk pairs with row i of mtp->h.
+    void mtp_follow(int M) {
+        if (mtp->pos != std::max(cur_pos - 1, 0)) return;   // fell behind: no drafts until reset()
+        if (logits_selection_active()) {   // sampled tokens are never drafted, so do not pay for them
+            mtp->pos = -1;
+            return;
+        }
+        Phase phase(*this, "mtp_resync");
+        mtp_capture(M);
+        const int first = cur_pos == 0 ? 1 : 0, n = M - first;
+        if (n > 0) mtp_append(d_tokens + first, mtp->h + size_t(first) * nemochonk::kEmbd, n, mtp->pos);
+        mtp_keep_last(M);
+        mtp->pos += n;
+    }
+
+    // Draft i of this step: d_tokens[i] -> d_tokens[i + 1], all on the card.
+    void mtp_draft(int i, bool last) {
+        using namespace nemochonk;
+        sycl::queue& q = dev->q;
+        const MtpState& t = *mtp;
+        const Layer& L = t.blk;
+        mtp_input(d_tokens + i, i == 0 ? t.h : t.chained, 1, t.x);
+        norm(t.x, L.attn_norm, d_cur, 1);
+        norm(t.x, L.pre_exp_norm, d_shortcut, 1);   // the MoE reads the stream as it was before attention
+        route(L, 1, t.groups);
+        attention(L, 1, t.pos + i);
+        prof_emit(launch_add(q, t.x, d_out, t.x, kEmbd));
+        norm(t.x, L.ffn_norm, d_cur, 1);
+        dense_ffn(L, d_cur, d_shortcut, 1);
+        prof_emit(launch_expert_up_xetile16(q, t.experts, t.jobs, t.groups, kExpertsUsed, d_latent, d_h, kLatent, kExpertFF, 1));
+        prof_emit(launch_expert_down_xetile16(q, t.experts, t.jobs, t.groups, kExpertsUsed, d_h, d_y, kExpertFF, kLatent, 1));
+        finish_moe(L, 1);
+        prof_emit(launch_add(q, t.x, d_out, t.x, kEmbd));
+        norm(t.x, t.head_norm, d_cur, 1);
+        gemm(output, d_cur, d_logits, 1);
+        launch_argmax(q, d_logits, cfg.vocab_size, d_tokens + i + 1);
+        if (!last) norm(opt.mtp_hnorm_post ? d_cur : t.x, t.hnorm, t.chained, 1);   // the counterpart of mtp_capture()
+    }
+
+    void report_spec() {
+        if (!mtp) return;
+        if (spec_stats && mtp->steps > 0)
+            std::fprintf(stderr, "[nemochonk] mtp=%d request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
+                         mtp->k, mtp->steps, mtp->drafted, mtp->accepted,
+                         100.0 * double(mtp->accepted) / double(std::max(1LL, mtp->drafted)),
+                         double(mtp->emitted) / double(mtp->steps));
+        clear_spec();
+    }
+    void clear_spec() { mtp->steps = mtp->drafted = mtp->accepted = mtp->emitted = 0; }
+
+    // ---- Experts of the target -------------------------------------------------------------------------------------
 
     // uses[0, hits) are resident, uses[hits, cached) get a slot now, uses[cached, experts) found every slot pinned.
     // The device tables: jobs in that order, their groups, then the slot of every cached expert.

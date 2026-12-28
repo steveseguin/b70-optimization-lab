@@ -784,12 +784,22 @@ struct GdpConvKernel : KernelBase {
 };
 
 // Ascending t in one work-item: state row t only reads row M + t, which is not yet overwritten.
+// snap (optional): the state after token m, for every m < M - 1, at snap + m * snap_stride (floats).
 struct GdpConvStateKernel : KernelBase {
-    const float* raw; float* state; int C, M;
-    GdpConvStateKernel(const float* r, float* s, int c, int m) : raw(r), state(s), C(c), M(m) {}
+    const float* raw; float* state; int C, M; float* snap; size_t snap_stride;
+    GdpConvStateKernel(const float* r, float* s, int c, int m, float* sn = nullptr, size_t stride = 0)
+        : raw(r), state(s), C(c), M(m), snap(sn), snap_stride(stride) {}
     void operator()(sycl::nd_item<1> it) const {
         const size_t c = it.get_global_id(0);
         if (c >= size_t(C)) return;
+        if (snap) {   // before the update below: these rows still read the old state
+            for (int m = 0; m < M - 1; ++m)
+                for (int t = 0; t < kConvKernel - 1; ++t) {
+                    const int src = m + 1 + t;
+                    snap[size_t(m) * snap_stride + size_t(t) * C + c] =
+                        src < kConvKernel - 1 ? state[size_t(src) * C + c] : raw[size_t(src - (kConvKernel - 1)) * C + c];
+                }
+        }
         for (int t = 0; t < kConvKernel - 1; ++t) {
             const int src = M + t;
             state[size_t(t) * C + c] = src < kConvKernel - 1 ? state[size_t(src) * C + c]
@@ -815,11 +825,12 @@ struct GdpL2NormKernel : KernelBase {
 };
 
 // One work-group per head, one work-item per state column j. A column never reads another column, so no barrier.
+// snap (optional): S after token m, for every m < M - 1, at snap + m * snap_stride (floats). S ends after token M - 1.
 struct GdpRecurrenceKernel : KernelBase {
-    const float *mixed, *beta_raw, *alpha_raw, *dt_b, *a; float *S, *out; int M;
+    const float *mixed, *beta_raw, *alpha_raw, *dt_b, *a; float *S, *out; int M; float* snap; size_t snap_stride;
     GdpRecurrenceKernel(const float* mx, const float* b, const float* al, const float* dt, const float* a_, float* s,
-                        float* o, int m)
-        : mixed(mx), beta_raw(b), alpha_raw(al), dt_b(dt), a(a_), S(s), out(o), M(m) {}
+                        float* o, int m, float* sn = nullptr, size_t stride = 0)
+        : mixed(mx), beta_raw(b), alpha_raw(al), dt_b(dt), a(a_), S(s), out(o), M(m), snap(sn), snap_stride(stride) {}
     void operator()(sycl::nd_item<2> it) const {
         const int hh = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(1));
         float* s = S + size_t(hh) * kGdpKey * kGdpValue + j;
@@ -853,6 +864,10 @@ struct GdpRecurrenceKernel : KernelBase {
                     }
                     out[size_t(m) * kGdpInner + size_t(hh) * kGdpValue + j] = o;
                 }
+            }
+            if (snap && m < M - 1) {   // a pure copy: the arithmetic above is the same with and without it
+                float* keep = snap + size_t(m) * snap_stride + size_t(hh) * kGdpKey * kGdpValue + j;
+                for (int i = 0; i < kGdpKey; ++i) keep[size_t(i) * kGdpValue] = s[size_t(i) * kGdpValue];
             }
         }
     }
@@ -1036,12 +1051,14 @@ struct MqaKernel : KernelBase {
 
 // Every work-item ranks its eight experts against all 512: rank < 10 is the slot in the routed list. Non-finite scores have
 // no unique ranks, so the work-group agrees on them first and then writes ids = -1, weights = 0.
+// groups (optional) [M][10]: the same routes as one-job groups of the xetile16 expert kernels, job m * 10 + rank. For weights
+// that hold expert e in slot e + 1 behind a zeroed slot 0, which takes the rows without a ranking.
 struct RouteKernel : KernelBase {
-    const float *logits, *bias; int32_t* ids; float* wts; LocalF slm;
+    const float *logits, *bias; int32_t* ids; float* wts; LocalF slm; ExpertGroup* groups;
     // slm: 512 selection scores + 512 sigmoids + 10 routed sigmoids + 64 per-lane bad flags
     static constexpr int kBad = 2 * kExperts + kExpertsUsed, kSlm = kBad + kLanes;
-    RouteKernel(const float* l, const float* b, int32_t* i, float* w, LocalF s)
-        : logits(l), bias(b), ids(i), wts(w), slm(s) {}
+    RouteKernel(const float* l, const float* b, int32_t* i, float* w, LocalF s, ExpertGroup* g = nullptr)
+        : logits(l), bias(b), ids(i), wts(w), slm(s), groups(g) {}
     void operator()(sycl::nd_item<2> it) const {
         const size_t m = it.get_global_id(0);
         const int lane = static_cast<int>(it.get_local_id(1));
@@ -1057,8 +1074,10 @@ struct RouteKernel : KernelBase {
         for (int l = 0; l < kLanes; ++l) bad = bad || slm[kBad + l] != 0.0f;
         if (bad) {   // the same answer in every work-item
             if (lane < kExpertsUsed) {
-                ids[m * kExpertsUsed + lane] = -1;
-                wts[m * kExpertsUsed + lane] = 0.0f;
+                const size_t at = m * kExpertsUsed + lane;
+                ids[at] = -1;
+                wts[at] = 0.0f;
+                if (groups) groups[at] = ExpertGroup{.slot = 0, .job_start = int32_t(at), .count = 1};
             }
             return;
         }
@@ -1068,7 +1087,9 @@ struct RouteKernel : KernelBase {
             for (int o = 0; o < kExperts; ++o) rank += routes_before(slm[o], o, mine, e) ? 1 : 0;
             if (rank < kExpertsUsed) {
                 slm[2 * kExperts + rank] = slm[kExperts + e];
-                ids[m * kExpertsUsed + rank] = e;
+                const size_t at = m * kExpertsUsed + rank;
+                ids[at] = e;
+                if (groups) groups[at] = ExpertGroup{.slot = e + 1, .job_start = int32_t(at), .count = 1};
             }
         }
         sycl::group_barrier(it.get_group());
@@ -1219,7 +1240,7 @@ template <int MT> struct ExpertUpXeTile16Kernel : KernelBase {
         const auto sg = it.get_sub_group();
         const ExpertGroup g = groups[it.get_group(0)];
         const size_t band = it.get_group(1) * (kLanes / kSimd) + sg.get_group_linear_id(), row = band * kSimd + sg.get_local_linear_id();
-        const uint32_t* w = packed + size_t(g.slot) * kExpertDwords + band * (tiles * kTileDwords);
+        const uint32_t* w = packed + ptrdiff_t(g.slot) * ptrdiff_t(kExpertDwords) + band * (tiles * kTileDwords);
         for_group<MT>(g, [&](auto n, int j0, int used) __attribute__((always_inline)) {
             const float* xr[n];
             float total[n];
@@ -1241,7 +1262,7 @@ template <int MT> struct ExpertDownXeTile16Kernel : KernelBase {
         const auto sg = it.get_sub_group();
         const ExpertGroup g = groups[it.get_group(0)];
         const size_t band = it.get_group(1) * (kLanes / kSimd) + sg.get_group_linear_id(), row = band * kSimd + sg.get_local_linear_id();
-        const uint32_t* w = packed + size_t(g.slot) * kExpertDwords + kUpDwords + band * (tiles * kTileDwords);
+        const uint32_t* w = packed + ptrdiff_t(g.slot) * ptrdiff_t(kExpertDwords) + kUpDwords + band * (tiles * kTileDwords);
         for_group<MT>(g, [&](auto n, int j0, int used) __attribute__((always_inline)) {
             const float* xr[n];
             float total[n];
@@ -1312,22 +1333,34 @@ inline sycl::event launch_gdp_conv(sycl::queue& q, const float* raw, const float
                                    int M) {
     return q.parallel_for(lanes_range(M, kGdpChannels), GdpConvKernel(raw, state, conv_w, mixed, kGdpChannels));
 }
-inline sycl::event launch_gdp_conv_state(sycl::queue& q, const float* raw, float* state, int M) {
-    return q.parallel_for(flat_range(kGdpChannels), GdpConvStateKernel(raw, state, kGdpChannels, M));
+// snap / snap_stride here and in launch_gdp_recurrence: rollback copies of the state after tokens 0 .. M - 2 (see the
+// kernels). snap_stride counts floats and must cover one layer's state; anything less throws.
+inline sycl::event launch_gdp_conv_state(sycl::queue& q, const float* raw, float* state, int M, float* snap = nullptr,
+                                         size_t snap_stride = 0) {
+    if (snap && M > 1 && snap_stride < size_t(kConvKernel - 1) * size_t(kGdpChannels))
+        throw std::invalid_argument("launch_gdp_conv_state: snap_stride " + std::to_string(snap_stride) +
+                                    " is less than one layer's state");
+    return q.parallel_for(flat_range(kGdpChannels), GdpConvStateKernel(raw, state, kGdpChannels, M, snap, snap_stride));
 }
 inline sycl::event launch_gdp_l2_norm(sycl::queue& q, float* mixed, int M) {
     return submit_slm(q, lanes_range(size_t(M) * kGdpHeads * (1 + kGdpSteps)), kLanes,
                       [&](LocalF l) { return GdpL2NormKernel(mixed, l); });
 }
 // All launches of: conv + silu into mixed, state rollover, then the L2 norm of the query and key vectors.
-inline void launch_gdp_prepare(sycl::queue& q, const float* raw, float* state, const float* conv_w, float* mixed, int M) {
+inline void launch_gdp_prepare(sycl::queue& q, const float* raw, float* state, const float* conv_w, float* mixed, int M,
+                               float* snap = nullptr, size_t snap_stride = 0) {
     launch_gdp_conv(q, raw, state, conv_w, mixed, M);
-    launch_gdp_conv_state(q, raw, state, M);
+    launch_gdp_conv_state(q, raw, state, M, snap, snap_stride);
     launch_gdp_l2_norm(q, mixed, M);
 }
 inline sycl::event launch_gdp_recurrence(sycl::queue& q, const float* mixed, const float* beta_raw, const float* alpha_raw,
-                                         const float* dt_b, const float* a, float* S, float* out, int M) {
-    return q.parallel_for(lanes_range(kGdpHeads), GdpRecurrenceKernel(mixed, beta_raw, alpha_raw, dt_b, a, S, out, M));
+                                         const float* dt_b, const float* a, float* S, float* out, int M,
+                                         float* snap = nullptr, size_t snap_stride = 0) {
+    if (snap && M > 1 && snap_stride < size_t(kGdpHeads) * size_t(kGdpKey) * size_t(kGdpValue))
+        throw std::invalid_argument("launch_gdp_recurrence: snap_stride " + std::to_string(snap_stride) +
+                                    " is less than one layer's state");
+    return q.parallel_for(lanes_range(kGdpHeads),
+                          GdpRecurrenceKernel(mixed, beta_raw, alpha_raw, dt_b, a, S, out, M, snap, snap_stride));
 }
 inline sycl::event launch_gdp_gate_norm(sycl::queue& q, float* out, const float* gate, const float* norm_w, int M) {
     return submit_slm(q, lanes_range(size_t(M) * kGdpHeads), kLanes,
@@ -1366,9 +1399,10 @@ inline sycl::event launch_mqa(sycl::queue& q, const float* Q, const uint16_t* K,
         h.parallel_for(lanes_range(size_t(M) * kHeads), MqaKernel(Q, K, V, idx, out, pos, s, lanes));
     });
 }
-inline sycl::event launch_route(sycl::queue& q, const float* logits, const float* bias, int32_t* ids, float* wts, int M) {
+inline sycl::event launch_route(sycl::queue& q, const float* logits, const float* bias, int32_t* ids, float* wts, int M,
+                                ExpertGroup* groups = nullptr) {
     return submit_slm(q, lanes_range(M), RouteKernel::kSlm,
-                      [&](LocalF l) { return RouteKernel(logits, bias, ids, wts, l); });
+                      [&](LocalF l) { return RouteKernel(logits, bias, ids, wts, l, groups); });
 }
 #endif // B70_NEMOCHONK_XETILE16_ONLY
 
