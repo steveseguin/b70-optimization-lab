@@ -3099,7 +3099,8 @@ class TestPromptLookupRouting(unittest.TestCase):
         self.eng = self.root / "b70-universal"
         for sub in ("bin", "serve", "scripts"):
             (self.eng / sub).mkdir(parents=True)
-        (self.eng / "bin" / "b70_engine").write_bytes(
+        self.engine = hardware.executable(self.eng / "bin" / "b70_engine")
+        self.engine.write_bytes(
             b"\x7fELF Architectures: deepseek2, glm4moelite, minicpm5, lfm3\nUsage: --lookup")
         (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
         self.server = self.eng / "serve" / "universal_server.py"
@@ -3181,11 +3182,11 @@ class TestPromptLookupRouting(unittest.TestCase):
 
     def test_older_bundles_fail_closed(self):
         entry = self._entry("llama")
-        (self.eng / "bin" / "b70_engine").write_bytes(b"\x7fELF old engine --mtp --draft --slots")
+        self.engine.write_bytes(b"\x7fELF old engine --mtp --draft --slots")
         with self.assertRaisesRegex(ValueError, "predates prompt lookup"):
             self._plan(entry, lookup=3)
         self.assertEqual(self._plan(entry, lookup=0).command.count("--lookup"), 1)
-        (self.eng / "bin" / "b70_engine").write_bytes(b"\x7fELF new engine --prompt-lookup")
+        self.engine.write_bytes(b"\x7fELF new engine --prompt-lookup")
         self.assertIn("--lookup", self._plan(entry, lookup=3).command)
         self.server.write_text('ap.add_argument("--draft")\n', encoding="utf-8")
         for k in (0, 3):
@@ -3299,7 +3300,8 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.eng = self.root / "arcane"
         for sub in ("bin", "serve", "scripts"):
             (self.eng / sub).mkdir(parents=True)
-        (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_ENGINE)
+        self.engine = hardware.executable(self.eng / "bin" / "b70_engine")
+        self.engine.write_bytes(_DSV41_ENGINE)
         (self.eng / "bin" / "tokhelper").write_bytes(b"")
         (self.eng / "scripts" / "on-card.sh").write_text("", encoding="utf-8")
         (self.eng / "serve" / "universal_server.py").write_text(_DSV41_STUB_SERVER, encoding="utf-8")
@@ -3464,7 +3466,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             parser.parse_args(["plan", "m", "--kv", "fp8"])
 
         # Old bundles without the Wave-31 marker must be refused upfront.
-        engine = self.eng / "bin" / "b70_engine"
+        engine = self.engine
         server = self.eng / "serve" / "universal_server.py"
         with self.assertRaisesRegex(ValueError, "predates deepseek41 --kv fp4"):
             self.plan(quality="balanced", kv="fp4")
@@ -3501,7 +3503,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             planner.serving_flags(other, planner.LaunchOptions(quality="balanced", kv="fp4"))
 
     def test_speed_keeps_fp16_kv_with_or_without_dspark(self):
-        engine = self.eng / "bin" / "b70_engine"
+        engine = self.engine
         self.assertTrue(planner.deepseek41_engine_supports_speed(engine))
         engine.write_bytes(_DSV41_ENGINE + b"\0deepseek41 requires FP16 KV (no --kv q8_0)\0")
         self.assertTrue(planner.deepseek41_engine_supports_speed(engine))
@@ -3563,7 +3565,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                 self.plan(**kwargs)
 
     def test_deepseek41_legacy_engine_and_server(self):
-        engine = self.eng / "bin" / "b70_engine"
+        engine = self.engine
         server = self.eng / "serve" / "universal_server.py"
         engine.write_bytes(b"\x7fELF Architectures: deepseek41\nUsage: --draft\0ERROR: deepseek41 needs exactly six GPUs")
         self.assertEqual(self.plan().cards, self.SIX)
@@ -3606,7 +3608,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         with mock.patch.object(sys, "path", [str(srv_dir), *sys.path]):
             import universal_server as server
         (self.eng / "serve" / "universal_server.py").write_bytes((srv_dir / "universal_server.py").read_bytes())
-        (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_W22V_ENGINE)
+        self.engine.write_bytes(_DSV41_W22V_ENGINE)
         project = self.root / "project"
         project.mkdir()
         (project / "my profile.xeh").write_text("caller")
@@ -3656,7 +3658,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                 self.plan(**options)
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "deepseek41 only"):
                 self.plan(entry=dataclasses.replace(self.entry, architecture="llama"), **options)
-        (self.eng / "bin" / "b70_engine").write_bytes(_DSV41_W22V_ENGINE)
+        self.engine.write_bytes(_DSV41_W22V_ENGINE)
         for value in ("auto", "off", os.path.abspath("heat map.xeh")):
             with self.subTest(xeh=value):
                 cmd = self.plan(xeh=value).command
@@ -3672,7 +3674,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
                 self.plan(**options)
 
     def test_deepseek41_mixed_bundle_requires_exact_flag(self):
-        engine = self.eng / "bin" / "b70_engine"
+        engine = self.engine
         server = self.eng / "serve" / "universal_server.py"
         engine.write_bytes(_DSV41_W22V_ENGINE)
         server.write_text(_DSV41_LEGACY_STUB_SERVER, encoding="utf-8")
@@ -3856,7 +3858,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             self.plan(lookup=5, spec=3)
 
     def test_lookup_requires_deepseek41_engine_marker_and_server_flag(self):
-        engine = self.eng / "bin" / "b70_engine"
+        engine = self.engine
         server = self.eng / "serve" / "universal_server.py"
         # Old engine + new server
         engine.write_bytes(b"\x7fELF Architectures: deepseek41\nUsage: --lookup --prompt-lookup")
@@ -3889,7 +3891,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         except Exception:
             old_server_src = _DSV41_STUB_SERVER.replace("DEEPSEEK41_LOOKUP_MAX = 5\n", "")
 
-        engine = self.eng / "bin" / "b70_engine"
+        engine = self.engine
         server = self.eng / "serve" / "universal_server.py"
         engine.write_bytes(_DSV41_ENGINE)
 
@@ -4082,7 +4084,7 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
             self.plan(entry=fallback, spec=3)
 
     def test_older_bundle_falls_back_to_lossless_honestly(self):
-        engine = self.eng / "bin" / "b70_engine"
+        engine = self.engine
         engine.write_bytes(_DSV41_ENGINE + b"\0ERROR: deepseek41 requires lossless FP16 KV (--mode lossless, no --kv q8_0)\n\0")
         self.assertFalse(planner.deepseek41_engine_supports_balanced(engine))
         self.assertFalse(planner.deepseek41_engine_supports_speed(engine))
