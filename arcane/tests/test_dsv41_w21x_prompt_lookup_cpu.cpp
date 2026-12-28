@@ -107,6 +107,7 @@ struct Graph {
     Tokens lookup_hist_, sampling_history;
     sampler::SamplingParams sampling_;
     int max_ctx = 384, max_chunk = 6, cur_pos = 0, mismatch = -1, dead_end = -1;
+    int prefill_future_tokens_ = 0;
     int forward_capacity() const noexcept { return max_chunk; }
     bool dense_layout_valid_ = true, moe_layout_valid_ = true, f32_shadows_valid_ = true, state_valid = true;
     bool trace = false, block_profile_ = false, hc_profile_ = false;
@@ -549,8 +550,9 @@ static void poisoned_f32_shadows_stay_invalid() {
     assert(!g.state_valid);
     // Healthy control stays valid.
     Graph ok(false);
+    ok.prefill_future_tokens_ = 37;
     ok.reset();
-    assert(ok.state_valid);
+    assert(ok.state_valid && ok.prefill_future_tokens_ == 0);
 }
 } // namespace b70
 
