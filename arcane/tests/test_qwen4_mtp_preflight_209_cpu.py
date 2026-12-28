@@ -37,7 +37,7 @@ def cli_source():
     cli = host_source()
     start = cli.index('if (const char* ta = std::getenv("TEST_DETECTED_ARCH")')
     dispatch = cli.index("const std::string cards_joined", start)
-    end = src.index("if (wide_bench > 0) {", src.index("if (tokenize_only) {"))
+    end = src.index("std::string cards_joined;", src.index("if (tokenize_only) {"))
     check = src[src.index("std::string detected_arch;"):end]
     return cli[:start] + check + cli[dispatch:cli.index("if (cli_tokens.empty())")] + "\n"
 

@@ -46,6 +46,9 @@ def host_source():
     )
     parser = (src[:src.index("static bool serve_host_cache_active")] + kv_probe
               + src[src.index("static std::string path_basename"):end])
+    # Muse validates the original slot request even when a wide benchmark expands it.
+    slot_start = src.index("const int requested_slots = slots;")
+    slot_setup = src[slot_start:src.index("std::string cards_joined;", slot_start)]
     # Keep the real Speed defaults that the dispatch report references, without loading a model.
     speed_start = src.index("int speed_topk_cfg =")
     speed_end = src.index(";", src.index("float speed_delta_cfg =", speed_start)) + 1
@@ -60,7 +63,8 @@ def host_source():
     ink_pd_end = src.index("            return 0;\n        }", ink_pd) + len("            return 0;\n        }")
     ink_dispatch = src[ink_arch_start:ink_pd_end] + "\n    return 2;\n    }\n"
     lookup_check = src[src.index("const bool lfm ="):src.index("\n#ifndef B70_XE_LPG\n    if (is_inkling2_arch")]
-    muse_start = src.index('    if (detected_arch == "muse-glimmer") {')
+    # Match the top-level policy. The nested Xe-LPG vision check leaves unmatched #endifs here.
+    muse_start = src.index('\n    if (detected_arch == "muse-glimmer") {') + 1
     muse_check = src[muse_start:src.index("    // Wave-13B: Gemma-4 tensor parallel", muse_start)]
     dsv41_check = src[src.index("int dsv41_spec_k = 0;"):src.index("#if defined(__linux__)\n        // Live free VRAM")] + "    }\n"
     dispatch_check = src[src.index("int gemma_mtp_k = 0;"):src.index("#if defined(__linux__)\n    if (mtp_min_nd_cli > 0)")]
@@ -70,7 +74,7 @@ def host_source():
     return parser + "\n    " + ep_default + "\n    " + mode_default + r"""
     if (const char* ta = std::getenv("TEST_DETECTED_ARCH"); ta && *ta) {
         const std::string detected_arch(ta);
-        const std::string cards_joined = "0";
+        """ + slot_setup + r"""const std::string cards_joined = "0";
         """ + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + r"""    if (print_dispatch && is_inkling2_arch(detected_arch)) {
     """ + ink_dispatch + "}\n" + dispatch_check + r"""
     }
@@ -227,6 +231,18 @@ class EngineCliTest(unittest.TestCase):
             proc = self.cli("--draft", str(bad), "--print-dispatch", code=2, env=env, binary=self.dynamic_exe)
             self.assertNotIn("DISPATCH", proc.stdout)
             self.assertIn("ERROR: muse-glimmer --draft:", proc.stderr)
+
+    def test_muse_wide_benchmark_requires_explicit_capacity(self):
+        env = {"TEST_DETECTED_ARCH": "muse-glimmer"}
+        for binary in (self.exe, self.dynamic_exe):
+            with self.subTest(binary=binary.name):
+                for slots in (1, 2):
+                    p = self.cli("--slots", str(slots), "--wide-bench", "4", "--print-dispatch",
+                                 env=env, code=2, binary=binary)
+                    self.assertIn("muse-glimmer needs", p.stderr)
+                    self.assertNotIn("DISPATCH ", p.stdout)
+                p = self.cli("--slots", "4", "--wide-bench", "4", "--print-dispatch", env=env, binary=binary)
+                self.assertIn("DISPATCH ", p.stdout)
 
     def test_muse_print_dispatch_accepts_valid_dflash_draft(self):
         env = {"TEST_DETECTED_ARCH": "muse-glimmer"}
