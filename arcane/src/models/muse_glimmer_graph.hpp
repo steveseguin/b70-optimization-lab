@@ -13,6 +13,7 @@
 #include "xe2_host_cache.hpp"
 #include "muse_glimmer_dflash.hpp"
 #include "muse_glimmer_multislot.hpp"
+#include "muse_glimmer_fp4_kv.hpp"
 #include "xe2_gemv.hpp"
 #if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "xe_lpg_muse_tiles.hpp"
@@ -391,7 +392,13 @@ inline size_t kv_pair_bytes(size_t elems, bool q8) {
         throw std::overflow_error("Muse: KV byte size overflow");
     return 2 * per_side;
 }
-inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, bool q8 = false, bool hybrid = false) {
+// The same for a layer. global_fp4: Wave 2AO, the scale format of the global layers when they have FP4 K/V (B70_MUSE_GLOBAL_KV_FP4).
+inline size_t layer_kv_pair_bytes(size_t elems, bool q8, bool hybrid, const fp4kv::GlobalFp4& global_fp4, int window) {
+    const fp4kv::KvFmt fmt = fp4kv::layer_kv_fmt(q8, hybrid, global_fp4.has_value(), window);
+    return fmt == fp4kv::KvFmt::Fp4 ? fp4kv::fp4_pair_bytes(elems, *global_fp4) : kv_pair_bytes(elems, fmt == fp4kv::KvFmt::Q8);
+}
+inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, bool q8 = false, bool hybrid = false,
+                       const fp4kv::GlobalFp4& global_fp4 = {}) {
     size_t total = 0;
     const size_t kv_dim = size_t(shard.heads.kv_dim_loc);
     for (int l = 0; l < cfg.n_layers; ++l) {
@@ -399,7 +406,7 @@ inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, boo
         const size_t rows = size_t(plan.kv_rows);
         if (kv_dim && rows > std::numeric_limits<size_t>::max() / kv_dim)
             throw std::overflow_error("Muse: KV element count overflow");
-        const size_t add = kv_pair_bytes(rows * kv_dim, is_q8_kv_layer(q8, hybrid, plan.window));
+        const size_t add = layer_kv_pair_bytes(rows * kv_dim, q8, hybrid, global_fp4, plan.window);
         if (add > std::numeric_limits<size_t>::max() - total)
             throw std::overflow_error("Muse: KV total byte overflow");
         total += add;
@@ -410,12 +417,16 @@ inline size_t kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, boo
 inline SlotKvLayout slot_kv_layout(const LayerPlan& plan, int slots, int kv_dim, bool q8_layer) noexcept {
     return {slots, plan.kv_rows, kv_dim, q8_layer};
 }
-inline size_t slots_kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, int slots, bool q8 = false, bool hybrid = false) {
-    if (slots == 1) return kv_bytes(cfg, shard, ctx, q8, hybrid);
+inline size_t slots_kv_bytes(const ModelConfig& cfg, const Layout& shard, int ctx, int slots, bool q8 = false, bool hybrid = false,
+                             const fp4kv::GlobalFp4& global_fp4 = {}) {
+    if (slots == 1) return kv_bytes(cfg, shard, ctx, q8, hybrid, global_fp4);
     size_t total = 0;
     for (int l = 0; l < cfg.n_layers; ++l) {
         const LayerPlan plan = layer_plan(cfg, l, ctx);
-        const size_t add = slot_kv_layout(plan, slots, shard.heads.kv_dim_loc, is_q8_kv_layer(q8, hybrid, plan.window)).total_bytes();
+        const fp4kv::KvFmt fmt = fp4kv::layer_kv_fmt(q8, hybrid, global_fp4.has_value(), plan.window);
+        const size_t add = fmt == fp4kv::KvFmt::Fp4
+            ? fp4kv::Fp4SlotLayout{slots, plan.kv_rows, shard.heads.kv_dim_loc, *global_fp4}.total_bytes()
+            : slot_kv_layout(plan, slots, shard.heads.kv_dim_loc, fmt == fp4kv::KvFmt::Q8).total_bytes();
         if (add > std::numeric_limits<size_t>::max() - total) throw std::overflow_error("Muse: KV total byte overflow");
         total += add;
     }
@@ -424,7 +435,8 @@ inline size_t slots_kv_bytes(const ModelConfig& cfg, const Layout& shard, int ct
 
 namespace hc_plan {
 inline size_t rank_snapshot_bytes(const ModelConfig& cfg, const Layout& shard, int pos,
-                                  bool q8_kv, bool include_df2 = false, int df2_rows = 0, bool hybrid = false) {
+                                  bool q8_kv, bool include_df2 = false, int df2_rows = 0, bool hybrid = false,
+                                  const fp4kv::GlobalFp4& global_fp4 = {}) {
     if (pos < 0) throw std::invalid_argument("Muse HC: negative snapshot position");
     const size_t kv_dim = size_t(shard.heads.kv_dim_loc);
     size_t total = 0;
@@ -433,7 +445,7 @@ inline size_t rank_snapshot_bytes(const ModelConfig& cfg, const Layout& shard, i
         const size_t rows = size_t(swa ? std::min(pos, cfg.swa_window) : pos);
         if (kv_dim && rows > std::numeric_limits<size_t>::max() / kv_dim)
             throw std::overflow_error("Muse HC: KV element count overflow");
-        const size_t add = kv_pair_bytes(rows * kv_dim, is_q8_kv_layer(q8_kv, hybrid, swa ? cfg.swa_window : 0));
+        const size_t add = layer_kv_pair_bytes(rows * kv_dim, q8_kv, hybrid, global_fp4, swa ? cfg.swa_window : 0);
         if (add > std::numeric_limits<size_t>::max() - total)
             throw std::overflow_error("Muse HC: snapshot byte overflow");
         total += add;
@@ -675,7 +687,9 @@ class MuseGlimmerGraph final : public ModelGraph {
         float *attn_norm, *q_norm, *k_norm, *post_attn_norm, *ffn_norm, *post_ffw_norm;
         sycl::half *keys = nullptr, *values = nullptr, *k_sc = nullptr, *v_sc = nullptr;
         int8_t *k_q8 = nullptr, *v_q8 = nullptr;
-        // Several slots: values and scales from one slot's slice to the next. The pointers above are those of slot 0, but in a
+        // Wave 2AO: codes and scales of a global layer with FP4 K/V. All of the above are null then.
+        uint8_t *k_fp4 = nullptr, *k_fp4_sc = nullptr, *v_fp4 = nullptr, *v_fp4_sc = nullptr;
+        // Several slots: values and scales (FP4: bytes of scales) from one slot's slice to the next. The pointers above are those of slot 0, but in a
         // SlotView. 0 with one slot.
         size_t slot_kv = 0, slot_sc = 0;
     };
@@ -693,7 +707,10 @@ class MuseGlimmerGraph final : public ModelGraph {
         Bf16x2Scratch bf16x2;
         muse::kq::ScratchTag kq_tag;   // whose rounded rows are in bf16x2.prefill_packed. Its address is its mark there
         muse::exact_team::ExactPTag exact_p_tag;   // whose BF16 planes are in xmx_scratch_pool(). Empty outside kq_qkv_gate()
+        // One per layer with FP16 or Q8_0 K/V, and one per layer with FP4.
         muse::MuseLayerKvDesc* d_kv_descs_ = nullptr;
+        muse::fp4kv::MuseLayerFp4KvDesc* d_fp4_descs_ = nullptr;
+        int kv_descs_ = 0, fp4_descs_ = 0;
         muse::iqfast::MuseIquantLuts iq_luts;
 #endif
     };
@@ -704,14 +721,29 @@ class MuseGlimmerGraph final : public ModelGraph {
     // slot_pos_ and slot_ring_ stay empty with one slot. Otherwise pos_ and ring_ are those of slot 0, but in a SlotView.
     int slots_ = 1;
     muse::Quality quality_;
+    // Wave-2AO, B70_MUSE_GLOBAL_KV_FP4 = 0 (default) | 1 with B70_MUSE_GLOBAL_KV_FP4_FMT = f16 (default) | e8m0: FP4 K/V in the global
+    // layers, lossy. Throws unless --kv q8_0 on one card; Lossless is out of reach from there (Quality::set). The sliding-window layers
+    // keep FP16 then, as with B70_MUSE_HYBRID_KV=1.
+    const muse::fp4kv::GlobalFp4 global_fp4_ = [this] {
+        const muse::fp4kv::GlobalFp4 fmt = muse::fp4kv::env_global_fp4();
+        muse::fp4kv::check_global_fp4(quality_.mode == QualityMode::Lossless, quality_.q8_kv, fmt.has_value(), tp_);
+#ifdef B70_XE_LPG
+        if (fmt) throw std::invalid_argument("Muse: B70_MUSE_GLOBAL_KV_FP4=1 is not available on Xe-LPG");
+#endif
+        return fmt;
+    }();
     // Wave-2H, B70_MUSE_HYBRID_KV = 0 (default) | 1, only with --kv q8_0: see muse::is_q8_kv_layer().
     const bool hybrid_kv_ = [this] {
         const bool wanted = env_flag("B70_MUSE_HYBRID_KV", false);
         if (wanted && !quality_.q8_kv)
             std::fprintf(stderr, "[Muse] warning: B70_MUSE_HYBRID_KV=1 requires --kv q8_0; ignoring under --kv f16 (lossless-safe)\n");
-        return muse::hybrid_kv_enabled(quality_.q8_kv, wanted);
+        return muse::hybrid_kv_enabled(quality_.q8_kv, wanted || global_fp4_.has_value());
     }();
-    bool layer_q8_kv(const muse::LayerPlan& plan) const noexcept { return muse::is_q8_kv_layer(quality_.q8_kv, hybrid_kv_, plan.window); }
+    muse::fp4kv::KvFmt layer_kv_fmt(const muse::LayerPlan& plan) const noexcept {
+        return muse::fp4kv::layer_kv_fmt(quality_.q8_kv, hybrid_kv_, global_fp4_.has_value(), plan.window);
+    }
+    bool layer_q8_kv(const muse::LayerPlan& plan) const noexcept { return layer_kv_fmt(plan) == muse::fp4kv::KvFmt::Q8; }
+    bool layer_fp4_kv(const muse::LayerPlan& plan) const noexcept { return layer_kv_fmt(plan) == muse::fp4kv::KvFmt::Fp4; }
     muse::df2::PrefillWindow prefill_;
     gemma4_ring::Config ring_;
     std::vector<int> slot_pos_;                      // tokens in the K/V of each slot
@@ -793,6 +825,16 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool q8_kv_s8_dpas_ = env_flag("B70_MUSE_Q8_KV_S8_DPAS", true);
     // Wave-2AJ: B70_MUSE_Q8_KV_S8_Q4K = 1 (default) | 0 keeps pure Q4_K targets on Wave-2K FP16 products.
     const bool q8_kv_s8_q4k_ = env_flag("B70_MUSE_Q8_KV_S8_Q4K", true);
+    // Wave-2AO, B70_MUSE_GQA16_M1_FAST = 1 (default) | 0: one-row steps on Q8_0 K/V run EsimdGqa16M1S8Kernel where they would run
+    // EsimdGqa16SplitKQ8Roles, and those on FP4 K/V their counterpart of it. 0: Roles, and the FP4 verification kernel.
+    const bool gqa16_m1_fast_ = muse::gqa16_m1_fast_enabled();
+    // Whether a step of this graph can reach either kernel. For the banner.
+    bool gqa16_m1_fast_active() const noexcept {
+        if (!gqa16_m1_fast_) return false;
+        if (global_fp4_) return true;   // no layer has Q8_0 then
+        return quality_.q8_kv && tp_ == 1 && quality_.xmx && gqa16_xmx_q8_ && q8_kv_s8_on() && detail::gqa_splitk_enabled() &&
+               muse::gqa16_q8_s8_v2_enabled() && muse::gqa16_q8_slm_enabled() && muse::gqa16_q8_slm_twg_enabled() && muse::gqa16_q8_slm_v2_enabled();
+    }
     bool q8_kv_s8_on() const noexcept { return muse::q8_kv_s8_eligible(q8_kv_s8_dpas_, target_all_q4k_, q8_kv_s8_q4k_); }
     // Wave-2M, auto | 1 | 0. FA2_128_EXACT: prompt attention with FP16 K/V in Lossless, with the bits of the kernel it replaces, which
     // B70_FA_XMX=0 and B70_FA_XMX_EXT=0 turn off. DF2_FAST_DRAFT: in Lossless the drafter alone runs its Balanced kernels. The target
@@ -1398,7 +1440,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
         k.decode_wire_req |= muse::hc_plan::key_bits(false, hybrid_kv_);
         k.decode_wire_req = muse::hc_plan::with_vision_epoch(k.decode_wire_req, vision_epoch);
-        return k;
+        return muse::fp4kv::fp4_hc_key_fields(k, global_fp4_.has_value());
     }
 
     // B70_PROF=1: GPU time by section on card 0, printed to stderr after every request. Otherwise every scope below is a
@@ -1470,7 +1512,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         ProfScope& operator=(const ProfScope&) = delete;
     };
     template<class Fn>
-    static void visit_layer_kv(const Layer& w, bool q8_kv, int pos, int kv_dim, int cap, Fn&& fn) {
+    static void visit_layer_kv(const Layer& w, muse::fp4kv::KvFmt fmt, const muse::fp4kv::GlobalFp4& global_fp4, int pos, int kv_dim, int cap, Fn&& fn) {
         const bool swa = w.plan.window > 0;
         const muse::hc_plan::RingSlicePlan sp = swa
             ? muse::hc_plan::plan_swa_slice(pos, w.plan.window, cap)
@@ -1486,7 +1528,13 @@ class MuseGlimmerGraph final : public ModelGraph {
             if (sp.second > 0)
                 fn(p, swa ? p + size_t(cap) * row_bytes : nullptr, size_t(sp.second) * row_bytes);
         };
-        if (q8_kv) {
+        if (fmt == muse::fp4kv::KvFmt::Fp4) {
+            const size_t codes = muse::fp4kv::fp4_code_bytes(kv_dim), scales = muse::fp4kv::fp4_scale_bytes(kv_dim, *global_fp4);
+            emit_plane(w.k_fp4, codes);
+            emit_plane(w.k_fp4_sc, scales);
+            emit_plane(w.v_fp4, codes);
+            emit_plane(w.v_fp4_sc, scales);
+        } else if (fmt == muse::fp4kv::KvFmt::Q8) {
             emit_plane(w.k_q8, q8_row);
             emit_plane(w.k_sc, sc_row);
             emit_plane(w.v_q8, q8_row);
@@ -1542,7 +1590,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
         for (const Layer& w : ranks_[size_t(r)].layers) {
             const bool is_swa = w.plan.window > 0;
-            visit_layer_kv(w, layer_q8_kv(w.plan), pos, kv_dim, ring_.cap,
+            visit_layer_kv(w, layer_kv_fmt(w.plan), global_fp4_, pos, kv_dim, ring_.cap,
                 [&](uint8_t* primary, uint8_t* twin, size_t bytes) {
                     if (bytes == 0) return;
                     if (off > expected_target_bytes || bytes > expected_target_bytes - off)
@@ -1638,7 +1686,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         try {
             if (assistant_) df2_bytes = assistant_->host_cache_bytes(pos_);
             for (int r = 0; r < tp_; ++r) {
-                const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos_, quality_.q8_kv, false, 0, hybrid_kv_);
+                const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos_, quality_.q8_kv, false, 0, hybrid_kv_, global_fp4_);
                 const size_t rb = tb + (r == 0 ? df2_bytes : 0);
                 if (rb < tb || rb > std::numeric_limits<size_t>::max() - total) return false;
                 rank_target_bytes[size_t(r)] = tb;
@@ -1720,7 +1768,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             with_host_cache_copy_batch(q, [&] {
                 const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
                 for (const Layer& w : ranks_[size_t(r)].layers) {
-                    visit_layer_kv(w, layer_q8_kv(w.plan), pos_, kv_dim, ring_.cap,
+                    visit_layer_kv(w, layer_kv_fmt(w.plan), global_fp4_, pos_, kv_dim, ring_.cap,
                         [&](uint8_t* primary, uint8_t*, size_t bytes) {
                             q.memcpy(dst + off, primary, bytes);
                             off += bytes;
@@ -1751,7 +1799,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         const size_t df2_bytes = assistant_ ? muse::hc_plan::df2_snapshot_bytes(df2_rows) : 0;
         std::vector<size_t> rank_target_bytes(size_t(tp_), 0);
         for (int r = 0; r < tp_; ++r) {
-            const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos, quality_.q8_kv, false, 0, hybrid_kv_);
+            const size_t tb = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[size_t(r)].layout, pos, quality_.q8_kv, false, 0, hybrid_kv_, global_fp4_);
             const size_t expected = tb + (r == 0 ? df2_bytes : 0);
             if (entry.rank_blobs[size_t(r)].count != expected ||
                 (expected && !entry.rank_blobs[size_t(r)].data()))
@@ -1806,7 +1854,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             with_host_cache_copy_batch(q, [&] {
                 const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
                 for (Layer& w : ranks_[size_t(r)].layers) {
-                    visit_layer_kv(w, layer_q8_kv(w.plan), pos, kv_dim, ring_.cap,
+                    visit_layer_kv(w, layer_kv_fmt(w.plan), global_fp4_, pos, kv_dim, ring_.cap,
                         [&](uint8_t* primary, uint8_t* twin, size_t bytes) {
                             q.memcpy(primary, src + off, bytes);
                             if (twin) q.memcpy(twin, src + off, bytes);
@@ -2023,7 +2071,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                   size_t(muse::df2::max_rows) * (c.vocab_size / tp_ + 2 * kGemma4ArgmaxParts) * sizeof(float);
         const size_t need = slice + muse::shard_bytes(file, shard, tp_, r, vnni_repack_, host_embed_) +
                             (host_embed_ ? muse::host_embed_bytes(host_embed_row_) : 0) +
-                            muse::slots_kv_bytes(c, shard, ctx_, slots_, quality_.q8_kv, hybrid_kv_) +
+                            muse::slots_kv_bytes(c, shard, ctx_, slots_, quality_.q8_kv, hybrid_kv_, global_fp4_) +
                             (activations + head + tp + workspace + muse::kPrefill + 1) * sizeof(float) + assistant_bytes +
                             desc_bytes + bf16x2_bytes + (r == 0 ? vision_reserve_ : 0);
         if (!d.q.is_in_order() || !d.dev.has(sycl::aspect::ext_intel_free_memory))
@@ -2436,6 +2484,22 @@ class MuseGlimmerGraph final : public ModelGraph {
             }
 #endif
             size_t elems = size_t(w.plan.kv_rows) * h.kv_dim_loc;
+            if (layer_fp4_kv(w.plan)) {
+                size_t codes = elems / 2, scales = size_t(w.plan.kv_rows) * muse::fp4kv::fp4_scale_bytes(h.kv_dim_loc, *global_fp4_);
+                if (slots_ > 1) {
+                    const muse::fp4kv::Fp4SlotLayout slices{slots_, w.plan.kv_rows, h.kv_dim_loc, *global_fp4_};
+                    if (!slices.valid()) throw std::overflow_error("Muse: invalid or oversized FP4 K/V layout for slots");
+                    codes = size_t(slots_) * slices.slot_code_bytes();
+                    scales = size_t(slots_) * slices.slot_scale_bytes();
+                    w.slot_kv = slices.slot_code_bytes() * 2;
+                    w.slot_sc = slices.slot_scale_bytes();
+                }
+                w.k_fp4 = d.alloc_dev<uint8_t>(codes);
+                w.v_fp4 = d.alloc_dev<uint8_t>(codes);
+                w.k_fp4_sc = d.alloc_dev<uint8_t>(scales);
+                w.v_fp4_sc = d.alloc_dev<uint8_t>(scales);
+                continue;
+            }
             if (slots_ > 1) {
                 const auto slices = muse::slot_kv_layout(w.plan, slots_, h.kv_dim_loc, layer_q8_kv(w.plan));
                 if (!slices.valid()) throw std::overflow_error("Muse: invalid or oversized K/V layout for slots");
@@ -2456,13 +2520,28 @@ class MuseGlimmerGraph final : public ModelGraph {
 #ifndef B70_XE_LPG
         std::vector<muse::MuseLayerKvDesc> descs;
         descs.reserve(a.layers.size());
+        std::vector<muse::fp4kv::MuseLayerFp4KvDesc> fp4_descs;
         for (const Layer& w : a.layers) {
+            if (layer_fp4_kv(w.plan)) {
+                if (w.plan.window || !muse::fp4kv::fp4_cache_ok({w.k_fp4, w.k_fp4_sc, w.v_fp4, w.v_fp4_sc}) || w.keys || w.k_q8)
+                    throw std::logic_error("Muse: K/V buffers of the wrong format");
+                fp4_descs.push_back({w.k_fp4, w.k_fp4_sc, w.v_fp4, w.v_fp4_sc});
+                continue;
+            }
             descs.push_back({w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc, w.plan.window});
             if (!muse::kv_desc_ok(descs.back(), layer_q8_kv(w.plan))) throw std::logic_error("Muse: K/V buffers of the wrong format");
         }
         if (slots_ == 1) {   // for compact_path(), so for trees of a drafter
-            a.d_kv_descs_ = d.alloc_dev<muse::MuseLayerKvDesc>(descs.size());
-            d.q.memcpy(a.d_kv_descs_, descs.data(), descs.size() * sizeof(muse::MuseLayerKvDesc)).wait_and_throw();
+            a.kv_descs_ = int(descs.size()), a.fp4_descs_ = int(fp4_descs.size());
+            if (!descs.empty()) {
+                a.d_kv_descs_ = d.alloc_dev<muse::MuseLayerKvDesc>(descs.size());
+                d.q.memcpy(a.d_kv_descs_, descs.data(), descs.size() * sizeof(muse::MuseLayerKvDesc)).wait_and_throw();
+            }
+            if (!fp4_descs.empty()) {
+                static_assert(sizeof(muse::fp4kv::MuseLayerFp4KvDesc) <= sizeof(muse::MuseLayerKvDesc));   // preflight() counts one of these per layer
+                a.d_fp4_descs_ = d.alloc_dev<muse::fp4kv::MuseLayerFp4KvDesc>(fp4_descs.size());
+                d.q.memcpy(a.d_fp4_descs_, fp4_descs.data(), fp4_descs.size() * sizeof(muse::fp4kv::MuseLayerFp4KvDesc)).wait_and_throw();
+            }
         }
 #endif
         uint32_t bad = 1;
@@ -2757,10 +2836,10 @@ public:
         std::string kv = quality_.q8_kv ? "q8_0" : "f16";
         if (hybrid_kv_) {
             const auto swa = std::count(cfg_.layer_is_swa.begin(), cfg_.layer_is_swa.end(), true);
-            kv = "hybrid(" + std::to_string(swa) + "f16+" + std::to_string(cfg_.n_layers - swa) + "q8)";
+            kv = "hybrid(" + std::to_string(swa) + "f16+" + std::to_string(cfg_.n_layers - swa) + (global_fp4_ ? "fp4)" : "q8)");
         }
         // Which layers run a kernel: those with FP16 K/V, those with Q8_0, or both.
-        const bool has_f16 = hybrid_kv_ || !quality_.q8_kv, has_q8 = hybrid_kv_ || quality_.q8_kv;
+        const bool has_f16 = hybrid_kv_ || !quality_.q8_kv, has_q8 = quality_.q8_kv && !global_fp4_;
         const auto on_kv = [&](bool f16, bool q8) {
             f16 = f16 && has_f16, q8 = q8 && has_q8;
             return !f16 && !q8 ? "off" : f16 && q8 ? "on (f16+q8)" : !hybrid_kv_ ? (q8 ? "on (q8)" : "on (f16)") : q8 ? "global (q8)" : "swa (f16)";
@@ -2769,6 +2848,10 @@ public:
         std::fprintf(stderr, "[Muse] attention: K/V %s, FA2-128 prompt %s (lossless off), GQA16 decode %s, XMX %s (lossless off), Q8 K/V s8 DPAS %s\n",
                      kv.c_str(), on_kv(fa2_128_, fa2_128_q8_), gqa16_decode_ ? "on" : "off", on_kv(xmx && gqa16_xmx_, xmx && gqa16_xmx_q8_),
                      q8_kv_s8_on() && has_q8 && (fa2_128_q8_ || (xmx && gqa16_xmx_q8_)) ? "on" : "off");
+        std::fprintf(stderr, "[Muse] gqa16_m1_fast=%s (B70_MUSE_GQA16_M1_FAST=%d; one-row steps on Q8_0 or FP4 K/V)\n",
+                     gqa16_m1_fast_active() ? "on" : "off", gqa16_m1_fast_ ? 1 : 0);
+        std::fprintf(stderr, "[Muse] fp4_global_fmt=%s%s\n", global_fp4_ ? muse::fp4kv::fp4_fmt_name(*global_fp4_) : "off",
+                     global_fp4_ ? " (B70_MUSE_GLOBAL_KV_FP4=1: compressed K/V in the global layers, lossy; host prefix cache keeps them as FP4)" : "");
         std::fprintf(stderr, "[Muse] FA2-128 exact prompt (0-ULP, FP16 K/V, M>=32): %s\n",
                      !fa2_128_exact_ ? "off" : quality_.q8_kv ? (hybrid_kv_ && !fa2_128_ ? "on (swa)" : "on (swa fallback)") : fa2_128_ ? "on (lossless; fallback if fast declines)" : "on (every mode)");
         if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
@@ -2965,7 +3048,7 @@ public:
         init_host_cache();
         if (slots_ > 1)
             std::fprintf(stderr, "[Muse] slots: %d of %d tokens, K/V %.2f GiB. Greedy only; host prefix cache and prompt lookup are off\n",
-                         slots_, ctx_, double(muse::slots_kv_bytes(cfg_, ranks_[0].layout, ctx_, slots_, quality_.q8_kv, hybrid_kv_)) /
+                         slots_, ctx_, double(muse::slots_kv_bytes(cfg_, ranks_[0].layout, ctx_, slots_, quality_.q8_kv, hybrid_kv_, global_fp4_)) /
                                            double(size_t(1) << 30));
 #ifndef B70_XE_LPG
         iq_luts_guard.armed = false;
@@ -3617,6 +3700,8 @@ private:
                 for (sycl::half** p : {&w.keys, &w.values}) if (*p) *p += kv;
                 for (int8_t** p : {&w.k_q8, &w.v_q8}) if (*p) *p += kv;
                 for (sycl::half** p : {&w.k_sc, &w.v_sc}) if (*p) *p += sc;
+                for (uint8_t** p : {&w.k_fp4, &w.v_fp4}) if (*p) *p += kv / 2;
+                for (uint8_t** p : {&w.k_fp4_sc, &w.v_fp4_sc}) if (*p) *p += sc;
             }
         }
         MuseGlimmerGraph& g_;
@@ -3633,7 +3718,14 @@ private:
                 muse::launch_compact_muse_kv_path<Q8>(devs_[r].q, a.d_kv_descs_, cfg_.n_layers,
                     a.layout.heads.kv_local, pos_, ring_pos, ring_.cap, path_rows, count);
             };
-            if (hybrid_kv_)
+            if (global_fp4_) {   // the FP16 layers, then the FP4 ones
+                if (a.kv_descs_)
+                    muse::launch_compact_muse_kv_path<false>(devs_[r].q, a.d_kv_descs_, a.kv_descs_, a.layout.heads.kv_local, pos_, ring_pos,
+                                                             ring_.cap, path_rows, count);
+                if (a.fp4_descs_)
+                    muse::fp4kv::launch_compact_muse_kv_path_fp4(devs_[r].q, *global_fp4_, a.d_fp4_descs_, a.fp4_descs_, a.layout.heads.kv_local,
+                                                                 pos_, path_rows, count);
+            } else if (hybrid_kv_)
                 muse::launch_compact_muse_kv_path_hybrid(devs_[r].q, a.d_kv_descs_, cfg_.n_layers,
                     a.layout.heads.kv_local, pos_, ring_pos, ring_.cap, path_rows, count);
             else if (quality_.q8_kv) compact.template operator()<true>();
@@ -4376,7 +4468,15 @@ private:
         const bool lq8 = layer_q8_kv(w.plan);
 #ifndef B70_XE_LPG
         const muse::WideKv slices{w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc};
-        if (multi) {
+        const bool lfp4 = layer_fp4_kv(w.plan);
+        const muse::fp4kv::Fp4Cache fp4{w.k_fp4, w.k_fp4_sc, w.v_fp4, w.v_fp4_sc};
+        if (lfp4) {   // a global layer: no RoPE, so a tree's rows are written like linear ones
+            if (w.plan.uses_rope() || w.plan.window) throw std::logic_error("Muse: FP4 K/V in a sliding-window layer");
+            prof_emit(multi ? muse::fp4kv::launch_qk_prep_wide_fp4(queue, *global_fp4_, a.q, a.k, a.v, w.q_norm, w.k_norm, fp4, *multi, h.h_local,
+                                                                   h.kv_local, D, cfg_.rms_eps, false, cfg_.rope_theta_swa)
+                            : muse::fp4kv::launch_qk_prep_fp4(queue, *global_fp4_, a.q, a.k, a.v, w.q_norm, w.k_norm, fp4, M, h.h_local,
+                                                              h.kv_local, D, cfg_.rms_eps, false, pos_, cfg_.rope_theta_swa, kv_pos));
+        } else if (multi) {
             const auto prep = [&]<bool Q8>() {
                 prof_emit(muse::launch_qk_prep_wide<Q8>(queue, a.q, a.k, a.v, w.q_norm, w.k_norm, slices, *multi, h.h_local, h.kv_local, D,
                                                         cfg_.rms_eps, w.plan.uses_rope(), cfg_.rope_theta_swa, w.plan.window ? ring_.cap : 0));
@@ -4453,6 +4553,42 @@ private:
         const auto records_of_attn = [&](muse::i8fast::Mode mode) { bf16x2_scratch(queue, w.wo.K).use.int8 = {attn, M, w.wo.K, mode}; };
         bool gated_records = false;   // the records are written, and attn is stale
         const bool kq_wo = kq_attn_gate_quant_ && kq_wo_ready(r, w, attn, M);   // the same for `wo` on muse::kq or muse::q8p
+        // Where the split-K merge may write the gated records itself, and what to note when it did.
+        const auto merge_target = [&] {
+            muse::GqaGateQuant gq;
+            if (merge_gate_quant_)
+                (void)wo_ready([&](void* act, size_t cap, muse::i8fast::Mode mode) {
+                    gq = {a.gate, act, cap, mode};
+                    return true;
+                });
+            if (kq_wo && kq_merge_gate_quant_)
+                gq = {a.gate, bf16x2_scratch(queue, w.wo.K).prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_),
+                      muse::i8fast::Mode::p256, true, kq_use_p32(M)};
+            return gq;
+        };
+        const auto merged_records = [&](const muse::GqaGateQuant& gq) {
+            if (gated_records && gq.kq_layout) kq_records(r, attn, w.wo.K, M);
+            else if (gated_records) records_of_attn(gq.mode);
+        };
+        // FP4 K/V has these kernels and no other, so none of the switches of the FP16 and Q8_0 ones apply. One row: the head-tiled kernel.
+        // Trees and verification up to 32 rows: the split-K one. Every other linear step: FA2.
+        const auto attend_fp4 = [&] {
+            const auto fmt = *global_fp4_;
+            bool launched;
+            if (meta || wide || (M == 1 ? !gqa16_m1_fast_ : verify_mode_on() && M <= muse::df2::kVerifyTreeMaxRows)) {
+                const muse::GqaGateQuant gq = M > 1 ? merge_target() : muse::GqaGateQuant{};
+                launched = wide || M > muse::df2::max_rows
+                    ? !meta && muse::fp4kv::try_launch_muse_gqa16_fp4_verify_wide(queue, a.q, fp4, fmt, attn, M, kv_pos, h.h_local, h.kv_local, D, scale,
+                                                                         0, wide, gq, &gated_records)
+                    : muse::fp4kv::try_launch_muse_gqa16_fp4_verify(queue, a.q, fp4, fmt, attn, M, kv_pos, h.h_local, h.kv_local, D, scale, 0,
+                                                                    meta, gq, &gated_records);
+                if (launched) merged_records(gq);
+            } else if (M == 1)
+                launched = muse::fp4kv::try_launch_gqa16_m1_fp4_s8(queue, a.q, fp4, fmt, attn, kv_pos, h.h_local, h.kv_local, D, scale);
+            else
+                launched = muse::fp4kv::try_launch_fa2_128_fp4_s8(queue, {a.q, fp4, attn, M, kv_pos, h.h_local, h.kv_local, 0, scale}, fmt, D);
+            if (!launched) throw std::logic_error("Muse: no attention on FP4 K/V for this step");
+        };
 #endif
         auto attend = [&]<bool Q8>() {
 #ifndef B70_XE_LPG
@@ -4463,15 +4599,7 @@ private:
                     (Q8 ? (tp_ == 1 && (M >= 2 || kv_pos >= 4096) &&
                            muse::gqa16_xmx_q8_policy_enabled(gqa16_xmx_q8_, lossless, true, verify_mode_on(), M, most))
                         : muse::gqa16_xmx_policy_enabled(gqa16_xmx_, lossless, false, verify_mode_on(), M, most))) {
-                    muse::GqaGateQuant gq;
-                    if (merge_gate_quant_)
-                        (void)wo_ready([&](void* act, size_t cap, muse::i8fast::Mode mode) {
-                            gq = {a.gate, act, cap, mode};
-                            return true;
-                        });
-                    if (kq_wo && kq_merge_gate_quant_)
-                        gq = {a.gate, bf16x2_scratch(queue, w.wo.K).prefill_packed, muse::i8fast::prefill_packed_bytes(bf16x2_max_k_),
-                              muse::i8fast::Mode::p256, true, kq_use_p32(M)};
+                    const muse::GqaGateQuant gq = merge_target();
                     bool launched;
                     if constexpr (Q8) {
                         const muse::GqaQ8Cache kv{w.k_q8, w.k_sc, w.v_q8, w.v_sc};
@@ -4479,7 +4607,8 @@ private:
                         launched = wide ? muse::try_launch_muse_gqa16_xmx_q8_wide(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                                   scale, w.plan.window, wide, gq, &gated_records, use_s8)
                                         : muse::try_launch_muse_gqa16_xmx_q8(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
-                                                                             scale, w.plan.window, meta, gq, &gated_records, use_s8);
+                                                                             scale, w.plan.window, meta, gq, &gated_records, use_s8,
+                                                                             gqa16_m1_fast_);
                     } else {
                         launched = wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                                scale, w.plan.window, wide, gq, &gated_records)
@@ -4487,8 +4616,7 @@ private:
                                                                           scale, w.plan.window, meta, gq, &gated_records);
                     }
                     if (launched) {
-                        if (gated_records && gq.kq_layout) kq_records(r, attn, w.wo.K, M);
-                        else if (gated_records) records_of_attn(gq.mode);
+                        merged_records(gq);
                         return;
                     }
                 }
@@ -4550,7 +4678,10 @@ private:
         };
         prof.span("attention");
 #ifndef B70_XE_LPG
-        if (multi) {
+        if (lfp4) {
+            if (multi) muse::fp4kv::launch_muse_gqa16_wide_fp4(queue, a.q, fp4, *global_fp4_, attn, *multi, h.h_local, h.kv_local, D, scale);
+            else attend_fp4();
+        } else if (multi) {
             if (lq8) muse::launch_muse_gqa16_wide<true>(queue, a.q, slices, attn, *multi, h.h_local, h.kv_local, D, scale);
             else muse::launch_muse_gqa16_wide<false>(queue, a.q, slices, attn, *multi, h.h_local, h.kv_local, D, scale);
         } else

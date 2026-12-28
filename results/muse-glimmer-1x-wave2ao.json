@@ -1,0 +1,1823 @@
+{
+  "wave": "Wave-2AO",
+  "title": "Muse Glimmer 1.5 256K-1M Long-Context (EsimdGqa16M1S8Kernel + Optional FP4 Global KV 39xf16+13xfp4)",
+  "date_utc": "2026-12-28T00:17:09.118638+00:00",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (BMG-G31, 0000:43:00.0, 32 GiB GDDR6)",
+  "models": "opus=claude-opus-5-6(2ao-impl) kimi=k3.2-flash(2ao-tests,2ao-bench) astra=gpt-6.3-astra(high-audit) carbon=pro(2ao-scout,2ao-audit,4c-scout)",
+  "playbook": "updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)",
+  "binary_sha256": "076807e7867cd9bc00d60e8b1cd1a77426a7809f8447574473039f993581286b",
+  "baseline_binary_sha256": "538685a65949246b3da44c89e4a4da6437dd9b3cedc28de927c8bdcdef244b7a",
+  "zeinfo": {
+    "images": 64,
+    "kernels": 6184,
+    "spills": 19,
+    "private_kernels": 17,
+    "thread_buffer_kernels": 42,
+    "new_or_changed": []
+  },
+  "total_new_gpu_faults": 0,
+  "standalone_tests": {
+    "test_muse_2ao_m1_attn_gpu": {
+      "checks": 188,
+      "failures": 0,
+      "skipped": 0,
+      "elf": "images=6 kernels=719 spills=0 priv=0 tb=0",
+      "cold_dram_3round_abba": {
+        "131K": {
+          "roles_us": 461.84,
+          "m1s8_128_us": 259.65,
+          "m1s8_128_gbs": 274.6,
+          "speedup": 1.779,
+          "m1s8_256_us": 403.71
+        },
+        "262K": {
+          "roles_us": 916.34,
+          "m1s8_128_us": 465.67,
+          "m1s8_128_gbs": 306.2,
+          "speedup": 1.968,
+          "m1s8_256_us": 676.7
+        }
+      },
+      "new_gpu_faults": 0
+    },
+    "test_muse_2ao_fp4_kv_gpu_v2": {
+      "checks": 4334,
+      "failures": 0,
+      "skipped": 0,
+      "elf": "images=17 kernels=2460 spills=3 priv=2 tb=5",
+      "fp4_or_m1_spill_hits": [],
+      "outlier_roundtrip_relL2_f16": 0.03798519,
+      "outlier_roundtrip_relL2_e8m0": 0.1182869,
+      "relL2_ratio_f16_over_e8m0": 0.3211,
+      "gpu_roundtrip_f16_byte_diff": 0,
+      "gpu_roundtrip_e8m0_byte_diff": 0,
+      "fp4_compact_byte_diffs_f16": 0,
+      "fp4_compact_byte_diffs_e8m0": 0,
+      "prod_smoke_f16": {
+        "qkprep_v_relL2": 0.1215,
+        "verify_launched": 1,
+        "finite": 1
+      },
+      "prod_smoke_e8m0": {
+        "qkprep_v_relL2": 0.1691,
+        "verify_launched": 1,
+        "finite": 1
+      },
+      "new_gpu_faults": 0
+    },
+    "test_muse_2ao_fp4_wiring_cpu": {
+      "checks": 1060,
+      "failures": 0,
+      "asan_ubsan": "PASS",
+      "new_gpu_faults": 0
+    }
+  },
+  "audits": {
+    "carbon_pro": {
+      "id": "2c5a46c8",
+      "verdict": "PASS_WITH_FIXES",
+      "p0": 0,
+      "p1": 1,
+      "p2": 7,
+      "folded": true
+    },
+    "codex_astra_6_3_high": {
+      "prod_p0": 0,
+      "prod_p1": 0,
+      "test_p0": 1,
+      "test_p1": 4,
+      "p2": 5,
+      "folded": true
+    }
+  },
+  "negative_fail_closed_checks": {
+    "lossless_f16_rejected": true,
+    "balanced_f16_rejected": true,
+    "new_gpu_faults": 0
+  },
+  "golden_f16": {
+    "kv": "f16",
+    "mode": "lossless",
+    "models": [
+      "UD-Q5_K_XL",
+      "UD-Q4_K_XL"
+    ],
+    "runs": [
+      {
+        "label": "default_m1_1",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+        "quant_key": "UD-Q5_K_XL",
+        "B70_MUSE_GQA16_M1_FAST": "1",
+        "kv": "f16",
+        "returncode": 0,
+        "timed_out": false,
+        "suite_pass": true,
+        "golden_pass": true,
+        "df2_parity": true,
+        "plain_shas": {
+          "code": "dfddca5525e4",
+          "math": "6b8fa94bc693",
+          "prose": "2876ef1b54c0",
+          "P2048_prose": "72bbf20b2ce6",
+          "P4096_prose": "e3e04cea2f5e"
+        },
+        "df2_shas": {
+          "math": "41873888adcf"
+        },
+        "expected_shas": {
+          "code": "dfddca5525e4",
+          "math": "6b8fa94bc693",
+          "prose": "2876ef1b54c0",
+          "P2048_prose": "72bbf20b2ce6",
+          "P4096_prose": "e3e04cea2f5e",
+          "df2_ll_math_g128": "41873888adcf"
+        },
+        "shas_match_expected": true,
+        "new_gpu_faults": 0,
+        "receipt_json": "/tmp/w2ao_live_golden_logs/golden/golden_UD-Q5_K_XL_default_m1_1.json",
+        "receipt_md": "/tmp/w2ao_live_golden_logs/golden/golden_UD-Q5_K_XL_default_m1_1.md",
+        "pass": true
+      },
+      {
+        "label": "rollback_m1_0",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+        "quant_key": "UD-Q5_K_XL",
+        "B70_MUSE_GQA16_M1_FAST": "0",
+        "kv": "f16",
+        "returncode": 0,
+        "timed_out": false,
+        "suite_pass": true,
+        "golden_pass": true,
+        "df2_parity": true,
+        "plain_shas": {
+          "code": "dfddca5525e4",
+          "math": "6b8fa94bc693",
+          "prose": "2876ef1b54c0",
+          "P2048_prose": "72bbf20b2ce6",
+          "P4096_prose": "e3e04cea2f5e"
+        },
+        "df2_shas": {
+          "math": "41873888adcf"
+        },
+        "expected_shas": {
+          "code": "dfddca5525e4",
+          "math": "6b8fa94bc693",
+          "prose": "2876ef1b54c0",
+          "P2048_prose": "72bbf20b2ce6",
+          "P4096_prose": "e3e04cea2f5e",
+          "df2_ll_math_g128": "41873888adcf"
+        },
+        "shas_match_expected": true,
+        "new_gpu_faults": 0,
+        "receipt_json": "/tmp/w2ao_live_golden_logs/golden/golden_UD-Q5_K_XL_rollback_m1_0.json",
+        "receipt_md": "/tmp/w2ao_live_golden_logs/golden/golden_UD-Q5_K_XL_rollback_m1_0.md",
+        "pass": true
+      },
+      {
+        "label": "default_m1_1",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "quant_key": "UD-Q4_K_XL",
+        "B70_MUSE_GQA16_M1_FAST": "1",
+        "kv": "f16",
+        "returncode": 0,
+        "timed_out": false,
+        "suite_pass": true,
+        "golden_pass": true,
+        "df2_parity": true,
+        "plain_shas": {
+          "code": "6c48b26035f1",
+          "math": "99a6573e921d",
+          "prose": "8696824e2324",
+          "P2048_prose": "0f095ae84a0d",
+          "P4096_prose": "e3e04cea2f5e"
+        },
+        "df2_shas": {
+          "math": "580691e9c241"
+        },
+        "expected_shas": {
+          "code": "6c48b26035f1",
+          "math": "99a6573e921d",
+          "prose": "8696824e2324",
+          "P2048_prose": "0f095ae84a0d",
+          "P4096_prose": "e3e04cea2f5e",
+          "df2_ll_math_g128": "580691e9c241"
+        },
+        "shas_match_expected": true,
+        "new_gpu_faults": 0,
+        "receipt_json": "/tmp/w2ao_live_golden_logs/golden/golden_UD-Q4_K_XL_default_m1_1.json",
+        "receipt_md": "/tmp/w2ao_live_golden_logs/golden/golden_UD-Q4_K_XL_default_m1_1.md",
+        "pass": true
+      },
+      {
+        "label": "rollback_m1_0",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "quant_key": "UD-Q4_K_XL",
+        "B70_MUSE_GQA16_M1_FAST": "0",
+        "kv": "f16",
+        "returncode": 0,
+        "timed_out": false,
+        "suite_pass": true,
+        "golden_pass": true,
+        "df2_parity": true,
+        "plain_shas": {
+          "code": "6c48b26035f1",
+          "math": "99a6573e921d",
+          "prose": "8696824e2324",
+          "P2048_prose": "0f095ae84a0d",
+          "P4096_prose": "e3e04cea2f5e"
+        },
+        "df2_shas": {
+          "math": "580691e9c241"
+        },
+        "expected_shas": {
+          "code": "6c48b26035f1",
+          "math": "99a6573e921d",
+          "prose": "8696824e2324",
+          "P2048_prose": "0f095ae84a0d",
+          "P4096_prose": "e3e04cea2f5e",
+          "df2_ll_math_g128": "580691e9c241"
+        },
+        "shas_match_expected": true,
+        "new_gpu_faults": 0,
+        "receipt_json": "/tmp/w2ao_live_golden_logs/golden/golden_UD-Q4_K_XL_rollback_m1_0.json",
+        "receipt_md": "/tmp/w2ao_live_golden_logs/golden/golden_UD-Q4_K_XL_rollback_m1_0.md",
+        "pass": true
+      }
+    ],
+    "comparisons": {
+      "UD-Q5_K_XL": {
+        "default_vs_rollback_shas_equal": true,
+        "pass": true
+      },
+      "UD-Q4_K_XL": {
+        "default_vs_rollback_shas_equal": true,
+        "pass": true
+      }
+    },
+    "pass": true
+  },
+  "fp4_quality_compressed_kv": {
+    "label": "compressed-kv:39xf16+13xfp4",
+    "quant_key": "UD-Q4_K_XL",
+    "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    "toolcall": {
+      "label": "compressed-kv:39xf16+13xfp4",
+      "kv_label": "compressed-kv:39xf16+13xfp4",
+      "json_valid": 6,
+      "schema_pass": 6,
+      "total": 6,
+      "evaluated": 6,
+      "arm_ok": true,
+      "banner_ok": true,
+      "oom": false,
+      "faults": 0,
+      "details": {
+        "single_call": {
+          "json_valid": true,
+          "schema_pass": true,
+          "text": "{\"tool\": \"get_weather\", \"args\": {\"city\": \"Tokyo\", \"unit\": \"celsius\"}}",
+          "raw_preview": " to=self<|message|>Respond with ONLY valid JSON object matching {\"tool\": \"get_weather\", \"args\": {\"city\": string, \"unit\": \"celsius\"|\"fahrenhe"
+        },
+        "parallel_calls": {
+          "json_valid": true,
+          "schema_pass": true,
+          "text": "[{\"tool\": \"get_price\", \"args\": {\"sku\": \"A100\", \"qty\": 2}}, {\"tool\": \"get_price\", \"args\": {\"sku\": \"B200\", \"qty\": 4}}]",
+          "raw_preview": " to=self<|message|>Respond with ONLY valid JSON array (no markdown fences) of two tool call objects for comparing prices: [{\"tool\": \"get_pri"
+        },
+        "nested_args": {
+          "json_valid": true,
+          "schema_pass": true,
+          "text": "{\"tool\": \"create_alert\", \"args\": {\"name\": \"high-cpu\", \"threshold\": {\"metric\": \"cpu\", \"value\": 85}, \"tags\": [\"prod\", \"api\"]}}",
+          "raw_preview": " to=self<|message|>Respond with ONLY valid JSON object matching schema for CPU >85% named \"high-cpu\" tags [\"prod\",\"api\"]\n\nNeed metric? Proba"
+        },
+        "typed_enum_int": {
+          "json_valid": true,
+          "schema_pass": true,
+          "text": "{\"tool\": \"scale_pool\", \"args\": {\"pool\": \"worker\", \"replicas\": 6, \"dry_run\": true}}",
+          "raw_preview": " to=self<|message|>Respond with ONLY valid JSON object matching {\"tool\": \"scale_pool\", \"args\": {\"pool\": \"web\"|\"worker\", \"replicas\": integer,"
+        },
+        "direct_reply": {
+          "json_valid": true,
+          "schema_pass": true,
+          "text": "9 + 14 is 23.",
+          "raw_preview": " to=self<|message|>Answer in one plain sentence without calling any tool or emitting JSON: what is 9 + 14?\n\nWe need one plain sentence. Prob"
+        },
+        "strict_schema": {
+          "json_valid": true,
+          "schema_pass": true,
+          "text": "{\"status\": \"ok\", \"count\": 2, \"items\": [\"alpha\", \"beta\"]}",
+          "raw_preview": " to=self<|message|>Respond with ONLY valid JSON object (no markdown fences) with exact keys \"status\" (\"ok\"|\"error\"), \"count\" (integer), and "
+        }
+      },
+      "arm": {
+        "tag": "fp4_toolcall_UD-Q4_K_XL",
+        "ok": true,
+        "error": null,
+        "cmd": [
+          "/home/steve/llm-optimizations/arcane/build/b70_engine",
+          "--model",
+          "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+          "--ctx",
+          "8192",
+          "--kv",
+          "q8_0",
+          "--mode",
+          "balanced",
+          "--cards",
+          "0",
+          "--draft",
+          "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+          "--serve"
+        ],
+        "ready": "@@READY arch=muse-glimmer ctx=8192 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+        "load_s": 11.256,
+        "elapsed_s": 15.78,
+        "vram_gib": 15.41,
+        "oom_detected": false,
+        "m1_banners": [
+          "on"
+        ],
+        "fp4_banners": [
+          "f16"
+        ],
+        "journal_faults": 0,
+        "stderr_faults": 0,
+        "faults": 0,
+        "log": "/tmp/w2ao_live_fp4_quality_logs/fp4_quality/fp4_toolcall_UD-Q4_K_XL.log",
+        "label": "compressed-kv:39xf16+13xfp4",
+        "kv_label": "compressed-kv:39xf16+13xfp4",
+        "fp4_enabled": true,
+        "fp4_banner_ok": true
+      },
+      "pass": true
+    },
+    "acceptance": {
+      "ctx": 8192,
+      "mode": "balanced",
+      "kv": "q8_0",
+      "draft": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+      "gen_tokens": 256,
+      "max_allowed_accept_drop_pct": 2.0,
+      "accept_rate_delta_pct": 2.8478,
+      "accept_rate_delta_pp": 0.8485,
+      "tok_per_step_delta_pct": 2.8945,
+      "per_category_accept_rate_delta_pct": {
+        "code": 1.069,
+        "math": 3.2054,
+        "prose": 5.5339
+      },
+      "arms": {
+        "hyb_q8": {
+          "label": "compressed-kv:39xf16+13xq8_0",
+          "kv_label": "compressed-kv:39xf16+13xq8_0",
+          "fp4_enabled": false,
+          "arm_ok": true,
+          "banner_ok": true,
+          "faults": 0,
+          "by_job": {
+            "code": {
+              "steps": 48,
+              "guessed": 690,
+              "kept": 207,
+              "accept_rate": 0.3,
+              "tok_per_step": 5.3125,
+              "decode_tok_s": 152.07,
+              "prefill_tok_s": 984.242
+            },
+            "math": {
+              "steps": 33,
+              "guessed": 487,
+              "kept": 222,
+              "accept_rate": 0.455852,
+              "tok_per_step": 7.727273,
+              "decode_tok_s": 220.642,
+              "prefill_tok_s": 1648.085
+            },
+            "prose": {
+              "steps": 85,
+              "guessed": 1232,
+              "kept": 170,
+              "accept_rate": 0.137987,
+              "tok_per_step": 3.0,
+              "decode_tok_s": 85.771,
+              "prefill_tok_s": 1593.061
+            }
+          },
+          "accept_rate_mean": 0.297946,
+          "accept_rate_aggregate": 0.248651,
+          "tok_per_step_mean": 5.346591,
+          "decode_tok_s_mean": 152.828,
+          "run": {
+            "tag": "fp4_accept_hyb_q8_UD-Q4_K_XL",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "8192",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--draft",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=8192 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 11.206,
+            "elapsed_s": 18.46,
+            "vram_gib": 15.44,
+            "oom_detected": false,
+            "m1_banners": [
+              "on"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "faults": 0,
+            "log": "/tmp/w2ao_live_fp4_quality_logs/fp4_quality/fp4_accept_hyb_q8_UD-Q4_K_XL.log",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "kv_label": "compressed-kv:39xf16+13xq8_0",
+            "fp4_enabled": false,
+            "fp4_banner_ok": true
+          }
+        },
+        "hyb_fp4": {
+          "label": "compressed-kv:39xf16+13xfp4",
+          "kv_label": "compressed-kv:39xf16+13xfp4",
+          "fp4_enabled": true,
+          "arm_ok": true,
+          "banner_ok": true,
+          "faults": 0,
+          "by_job": {
+            "code": {
+              "steps": 47,
+              "guessed": 686,
+              "kept": 208,
+              "accept_rate": 0.303207,
+              "tok_per_step": 5.425532,
+              "decode_tok_s": 154.717,
+              "prefill_tok_s": 1057.368
+            },
+            "math": {
+              "steps": 32,
+              "guessed": 474,
+              "kept": 223,
+              "accept_rate": 0.470464,
+              "tok_per_step": 7.96875,
+              "decode_tok_s": 227.154,
+              "prefill_tok_s": 1720.358
+            },
+            "prose": {
+              "steps": 82,
+              "guessed": 1188,
+              "kept": 173,
+              "accept_rate": 0.145623,
+              "tok_per_step": 3.109756,
+              "decode_tok_s": 88.956,
+              "prefill_tok_s": 1659.904
+            }
+          },
+          "accept_rate_mean": 0.306431,
+          "accept_rate_aggregate": 0.25724,
+          "tok_per_step_mean": 5.501346,
+          "decode_tok_s_mean": 156.942,
+          "run": {
+            "tag": "fp4_accept_hyb_fp4_UD-Q4_K_XL",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "8192",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--draft",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=8192 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=15 mtp_adaptive=0 tok=1 spec=dflash2 wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 11.128,
+            "elapsed_s": 18.22,
+            "vram_gib": 15.41,
+            "oom_detected": false,
+            "m1_banners": [
+              "on"
+            ],
+            "fp4_banners": [
+              "f16"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "faults": 0,
+            "log": "/tmp/w2ao_live_fp4_quality_logs/fp4_quality/fp4_accept_hyb_fp4_UD-Q4_K_XL.log",
+            "label": "compressed-kv:39xf16+13xfp4",
+            "kv_label": "compressed-kv:39xf16+13xfp4",
+            "fp4_enabled": true,
+            "fp4_banner_ok": true
+          }
+        }
+      },
+      "pass": true
+    },
+    "s8_smoke": {
+      "label": "compressed-kv:39xf16+13xfp4",
+      "kv_label": "compressed-kv:39xf16+13xfp4",
+      "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+      "quant_key": "UD-Q5_K_XL",
+      "mode": "balanced",
+      "kv": "q8_0",
+      "slots": 8,
+      "ctx": 262144,
+      "gen_tokens": 16,
+      "cmd": [
+        "/home/steve/llm-optimizations/arcane/build/b70_engine",
+        "--model",
+        "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+        "--cards",
+        "0",
+        "--ctx",
+        "262144",
+        "--kv",
+        "q8_0",
+        "--mode",
+        "balanced",
+        "--slots",
+        "8",
+        "--wide-bench",
+        "8",
+        "--gen",
+        "16"
+      ],
+      "env_overrides": {
+        "B70_MUSE_GLOBAL_KV_FP4": "1",
+        "B70_MUSE_HYBRID_KV": "1",
+        "B70_MUSE_HOST_EMBED": "1",
+        "B70_MUSE_GLOBAL_KV_FP4_FMT": "f16"
+      },
+      "returncode": 0,
+      "timed_out": false,
+      "wall_s": 10.013,
+      "observed_slots": 8,
+      "observed_ctx": 262144,
+      "observed_kv": "q8_0",
+      "load_s": 7.34,
+      "vram_gib": 28.83,
+      "prefill_agg_tok_s": 144.3,
+      "agg_tok_s": 195.51,
+      "slot_tok_s": 24.44,
+      "ms_per_step": 40.92,
+      "fp4_banners": [
+        "f16"
+      ],
+      "m1_banners": [
+        "on"
+      ],
+      "banner_ok": true,
+      "oom": false,
+      "oom_detected": false,
+      "faults": 0,
+      "journal_faults": 0,
+      "stderr_faults": 0,
+      "new_gpu_faults": 0,
+      "stdout_log": "/tmp/w2ao_live_fp4_quality_logs/fp4_quality/s8_smoke.stdout.log",
+      "stderr_log": "/tmp/w2ao_live_fp4_quality_logs/fp4_quality/s8_smoke.stderr.log",
+      "pass": true
+    },
+    "pass": true
+  },
+  "abba_m1_131k": {
+    "kv": "q8_0",
+    "mode": "balanced",
+    "env_common": {
+      "B70_MUSE_HYBRID_KV": "1",
+      "B70_MUSE_HOST_EMBED": "1"
+    },
+    "lens": [
+      131072
+    ],
+    "quants": [
+      "UD-Q4_K_XL",
+      "UD-Q5_K_XL"
+    ],
+    "cells": [
+      {
+        "quant_key": "UD-Q4_K_XL",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "ctx": 131072,
+        "kv": "q8_0",
+        "mode": "balanced",
+        "label": "compressed-kv:39xf16+13xq8_0",
+        "abba_order": [
+          "0",
+          "1",
+          "1",
+          "0"
+        ],
+        "env_common": {
+          "B70_MUSE_HYBRID_KV": "1",
+          "B70_MUSE_HOST_EMBED": "1"
+        },
+        "runs": [
+          {
+            "seq_index": 0,
+            "flag": "0",
+            "expected_banner": "off",
+            "banner_values": [
+              "off"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "quant_key": "UD-Q4_K_XL",
+            "ctx": 131072,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q4_K_XL_ctx131072_arm0_f0",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "131072",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=131072 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 10.131,
+            "elapsed_s": 120.25,
+            "vram_gib": 14.43,
+            "oom_detected": false,
+            "m1_banners": [
+              "off"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_131k_logs/abba_m1/abba_m1_UD-Q4_K_XL_ctx131072_arm0_f0.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 130880,
+                "gen_tokens": 66,
+                "eos": true,
+                "prefill_ms": 107281.76,
+                "prefill_tok_s": 1219.965,
+                "decode_ms": 2263.43,
+                "decode_ms_per_tok": 34.2944,
+                "ms_per_tok": 34.2944,
+                "decode_tok_s": 29.159,
+                "sha12": "0bb5809fa73a",
+                "gen_ids_sha256": "0bb5809fa73adbe113b1bce553347639e118054136a4bb75434829a909906786",
+                "distinct_2": 0.8939,
+                "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier said remember. Now ask. Provide just code",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 1,
+            "flag": "1",
+            "expected_banner": "on",
+            "banner_values": [
+              "on"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "quant_key": "UD-Q4_K_XL",
+            "ctx": 131072,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q4_K_XL_ctx131072_arm1_f1",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "131072",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=131072 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 10.1,
+            "elapsed_s": 120.3,
+            "vram_gib": 14.43,
+            "oom_detected": false,
+            "m1_banners": [
+              "on"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_131k_logs/abba_m1/abba_m1_UD-Q4_K_XL_ctx131072_arm1_f1.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 130880,
+                "gen_tokens": 66,
+                "eos": true,
+                "prefill_ms": 107484.46,
+                "prefill_tok_s": 1217.664,
+                "decode_ms": 2074.58,
+                "decode_ms_per_tok": 31.433,
+                "ms_per_tok": 31.433,
+                "decode_tok_s": 31.814,
+                "sha12": "0bb5809fa73a",
+                "gen_ids_sha256": "0bb5809fa73adbe113b1bce553347639e118054136a4bb75434829a909906786",
+                "distinct_2": 0.8939,
+                "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier said remember. Now ask. Provide just code",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 2,
+            "flag": "1",
+            "expected_banner": "on",
+            "banner_values": [
+              "on"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "quant_key": "UD-Q4_K_XL",
+            "ctx": 131072,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q4_K_XL_ctx131072_arm2_f1",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "131072",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=131072 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 10.188,
+            "elapsed_s": 120.41,
+            "vram_gib": 14.43,
+            "oom_detected": false,
+            "m1_banners": [
+              "on"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_131k_logs/abba_m1/abba_m1_UD-Q4_K_XL_ctx131072_arm2_f1.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 130880,
+                "gen_tokens": 66,
+                "eos": true,
+                "prefill_ms": 107520.04,
+                "prefill_tok_s": 1217.261,
+                "decode_ms": 2075.25,
+                "decode_ms_per_tok": 31.4432,
+                "ms_per_tok": 31.4432,
+                "decode_tok_s": 31.803,
+                "sha12": "0bb5809fa73a",
+                "gen_ids_sha256": "0bb5809fa73adbe113b1bce553347639e118054136a4bb75434829a909906786",
+                "distinct_2": 0.8939,
+                "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier said remember. Now ask. Provide just code",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 3,
+            "flag": "0",
+            "expected_banner": "off",
+            "banner_values": [
+              "off"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "quant_key": "UD-Q4_K_XL",
+            "ctx": 131072,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q4_K_XL_ctx131072_arm3_f0",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "131072",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=131072 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 10.167,
+            "elapsed_s": 120.54,
+            "vram_gib": 14.43,
+            "oom_detected": false,
+            "m1_banners": [
+              "off"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_131k_logs/abba_m1/abba_m1_UD-Q4_K_XL_ctx131072_arm3_f0.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 130880,
+                "gen_tokens": 66,
+                "eos": true,
+                "prefill_ms": 107521.38,
+                "prefill_tok_s": 1217.246,
+                "decode_ms": 2262.39,
+                "decode_ms_per_tok": 34.2786,
+                "ms_per_tok": 34.2786,
+                "decode_tok_s": 29.173,
+                "sha12": "0bb5809fa73a",
+                "gen_ids_sha256": "0bb5809fa73adbe113b1bce553347639e118054136a4bb75434829a909906786",
+                "distinct_2": 0.8939,
+                "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier said remember. Now ask. Provide just code",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          }
+        ],
+        "summary": {
+          "flag_0": {
+            "n_servers": 2,
+            "prefill_tok_s_mean": 1218.606,
+            "decode_tok_s_mean": 29.166,
+            "decode_ms_per_tok_mean": 34.2865,
+            "ms_per_tok_mean": 34.2865,
+            "niah_all_pass": true,
+            "banners_all_ok": true
+          },
+          "flag_1": {
+            "n_servers": 2,
+            "prefill_tok_s_mean": 1217.463,
+            "decode_tok_s_mean": 31.809,
+            "decode_ms_per_tok_mean": 31.4381,
+            "ms_per_tok_mean": 31.4381,
+            "niah_all_pass": true,
+            "banners_all_ok": true
+          },
+          "prefill_tok_s_ratio_1_over_0": 0.9991,
+          "decode_tok_s_ratio_1_over_0": 1.0906,
+          "decode_tok_s_speedup": 1.0906,
+          "ms_per_tok_ratio_1_over_0": 0.9169,
+          "sha12_equal_0_vs_1": true,
+          "output_label": "unchanged"
+        },
+        "pass": true
+      },
+      {
+        "quant_key": "UD-Q5_K_XL",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+        "ctx": 131072,
+        "kv": "q8_0",
+        "mode": "balanced",
+        "label": "compressed-kv:39xf16+13xq8_0",
+        "abba_order": [
+          "0",
+          "1",
+          "1",
+          "0"
+        ],
+        "env_common": {
+          "B70_MUSE_HYBRID_KV": "1",
+          "B70_MUSE_HOST_EMBED": "1"
+        },
+        "runs": [
+          {
+            "seq_index": 0,
+            "flag": "0",
+            "expected_banner": "off",
+            "banner_values": [
+              "off"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+            "quant_key": "UD-Q5_K_XL",
+            "ctx": 131072,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q5_K_XL_ctx131072_arm0_f0",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+              "--ctx",
+              "131072",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=131072 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 8.4,
+            "elapsed_s": 112.18,
+            "vram_gib": 20.25,
+            "oom_detected": false,
+            "m1_banners": [
+              "off"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_131k_logs/abba_m1/abba_m1_UD-Q5_K_XL_ctx131072_arm0_f0.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 130880,
+                "gen_tokens": 61,
+                "eos": true,
+                "prefill_ms": 100299.68,
+                "prefill_tok_s": 1304.89,
+                "decode_ms": 2820.44,
+                "decode_ms_per_tok": 46.2367,
+                "ms_per_tok": 46.2367,
+                "decode_tok_s": 21.628,
+                "sha12": "914b3f723eaf",
+                "gen_ids_sha256": "914b3f723eaf76395f9fa62e2694f71386f1dbb75b0aea8198f445a6a095d9af",
+                "distinct_2": 0.8525,
+                "raw_preview": " to=self<|message|>We need answer with just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier gave that. Now ask what was secret c",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 1,
+            "flag": "1",
+            "expected_banner": "on",
+            "banner_values": [
+              "on"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+            "quant_key": "UD-Q5_K_XL",
+            "ctx": 131072,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q5_K_XL_ctx131072_arm1_f1",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+              "--ctx",
+              "131072",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=131072 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 8.265,
+            "elapsed_s": 111.83,
+            "vram_gib": 20.25,
+            "oom_detected": false,
+            "m1_banners": [
+              "on"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_131k_logs/abba_m1/abba_m1_UD-Q5_K_XL_ctx131072_arm1_f1.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 130880,
+                "gen_tokens": 61,
+                "eos": true,
+                "prefill_ms": 100295.61,
+                "prefill_tok_s": 1304.942,
+                "decode_ms": 2654.63,
+                "decode_ms_per_tok": 43.5185,
+                "ms_per_tok": 43.5185,
+                "decode_tok_s": 22.979,
+                "sha12": "914b3f723eaf",
+                "gen_ids_sha256": "914b3f723eaf76395f9fa62e2694f71386f1dbb75b0aea8198f445a6a095d9af",
+                "distinct_2": 0.8525,
+                "raw_preview": " to=self<|message|>We need answer with just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier gave that. Now ask what was secret c",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 2,
+            "flag": "1",
+            "expected_banner": "on",
+            "banner_values": [
+              "on"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+            "quant_key": "UD-Q5_K_XL",
+            "ctx": 131072,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q5_K_XL_ctx131072_arm2_f1",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+              "--ctx",
+              "131072",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=131072 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 8.28,
+            "elapsed_s": 111.9,
+            "vram_gib": 20.25,
+            "oom_detected": false,
+            "m1_banners": [
+              "on"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_131k_logs/abba_m1/abba_m1_UD-Q5_K_XL_ctx131072_arm2_f1.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 130880,
+                "gen_tokens": 61,
+                "eos": true,
+                "prefill_ms": 100277.48,
+                "prefill_tok_s": 1305.178,
+                "decode_ms": 2655.08,
+                "decode_ms_per_tok": 43.5259,
+                "ms_per_tok": 43.5259,
+                "decode_tok_s": 22.975,
+                "sha12": "914b3f723eaf",
+                "gen_ids_sha256": "914b3f723eaf76395f9fa62e2694f71386f1dbb75b0aea8198f445a6a095d9af",
+                "distinct_2": 0.8525,
+                "raw_preview": " to=self<|message|>We need answer with just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier gave that. Now ask what was secret c",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 3,
+            "flag": "0",
+            "expected_banner": "off",
+            "banner_values": [
+              "off"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+            "quant_key": "UD-Q5_K_XL",
+            "ctx": 131072,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q5_K_XL_ctx131072_arm3_f0",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q5_K_XL.gguf",
+              "--ctx",
+              "131072",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=131072 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 8.369,
+            "elapsed_s": 112.15,
+            "vram_gib": 20.25,
+            "oom_detected": false,
+            "m1_banners": [
+              "off"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_131k_logs/abba_m1/abba_m1_UD-Q5_K_XL_ctx131072_arm3_f0.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 130880,
+                "gen_tokens": 61,
+                "eos": true,
+                "prefill_ms": 100280.39,
+                "prefill_tok_s": 1305.141,
+                "decode_ms": 2819.91,
+                "decode_ms_per_tok": 46.228,
+                "ms_per_tok": 46.228,
+                "decode_tok_s": 21.632,
+                "sha12": "914b3f723eaf",
+                "gen_ids_sha256": "914b3f723eaf76395f9fa62e2694f71386f1dbb75b0aea8198f445a6a095d9af",
+                "distinct_2": 0.8525,
+                "raw_preview": " to=self<|message|>We need answer with just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser earlier gave that. Now ask what was secret c",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          }
+        ],
+        "summary": {
+          "flag_0": {
+            "n_servers": 2,
+            "prefill_tok_s_mean": 1305.015,
+            "decode_tok_s_mean": 21.63,
+            "decode_ms_per_tok_mean": 46.2323,
+            "ms_per_tok_mean": 46.2323,
+            "niah_all_pass": true,
+            "banners_all_ok": true
+          },
+          "flag_1": {
+            "n_servers": 2,
+            "prefill_tok_s_mean": 1305.06,
+            "decode_tok_s_mean": 22.977,
+            "decode_ms_per_tok_mean": 43.5222,
+            "ms_per_tok_mean": 43.5222,
+            "niah_all_pass": true,
+            "banners_all_ok": true
+          },
+          "prefill_tok_s_ratio_1_over_0": 1.0,
+          "decode_tok_s_ratio_1_over_0": 1.0623,
+          "decode_tok_s_speedup": 1.0623,
+          "ms_per_tok_ratio_1_over_0": 0.9414,
+          "sha12_equal_0_vs_1": true,
+          "output_label": "unchanged"
+        },
+        "pass": true
+      }
+    ],
+    "pass": true
+  },
+  "abba_m1_262k_q4": {
+    "kv": "q8_0",
+    "mode": "balanced",
+    "env_common": {
+      "B70_MUSE_HYBRID_KV": "1",
+      "B70_MUSE_HOST_EMBED": "1"
+    },
+    "lens": [
+      262144
+    ],
+    "quants": [
+      "UD-Q4_K_XL"
+    ],
+    "cells": [
+      {
+        "quant_key": "UD-Q4_K_XL",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "ctx": 262144,
+        "kv": "q8_0",
+        "mode": "balanced",
+        "label": "compressed-kv:39xf16+13xq8_0",
+        "abba_order": [
+          "0",
+          "1",
+          "1",
+          "0"
+        ],
+        "env_common": {
+          "B70_MUSE_HYBRID_KV": "1",
+          "B70_MUSE_HOST_EMBED": "1"
+        },
+        "runs": [
+          {
+            "seq_index": 0,
+            "flag": "0",
+            "expected_banner": "off",
+            "banner_values": [
+              "off"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "quant_key": "UD-Q4_K_XL",
+            "ctx": 262144,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q4_K_XL_ctx262144_arm0_f0",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "262144",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=262144 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 10.197,
+            "elapsed_s": 299.3,
+            "vram_gib": 15.29,
+            "oom_detected": false,
+            "m1_banners": [
+              "off"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_262k_q4_logs/abba_m1/abba_m1_UD-Q4_K_XL_ctx262144_arm0_f0.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 261952,
+                "gen_tokens": 55,
+                "eos": true,
+                "prefill_ms": 286253.34,
+                "prefill_tok_s": 915.105,
+                "decode_ms": 2243.31,
+                "decode_ms_per_tok": 40.7875,
+                "ms_per_tok": 40.7875,
+                "decode_tok_s": 24.517,
+                "sha12": "d3266ca54c82",
+                "gen_ids_sha256": "d3266ca54c825332d6f3394fd2e4fe490085a04fbcc17976c979ccfaa77e01fa",
+                "distinct_2": 0.8545,
+                "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? Answ",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 1,
+            "flag": "1",
+            "expected_banner": "on",
+            "banner_values": [
+              "on"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "quant_key": "UD-Q4_K_XL",
+            "ctx": 262144,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q4_K_XL_ctx262144_arm1_f1",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "262144",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=262144 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 10.309,
+            "elapsed_s": 299.19,
+            "vram_gib": 15.29,
+            "oom_detected": false,
+            "m1_banners": [
+              "on"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_262k_q4_logs/abba_m1/abba_m1_UD-Q4_K_XL_ctx262144_arm1_f1.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 261952,
+                "gen_tokens": 55,
+                "eos": true,
+                "prefill_ms": 286429.33,
+                "prefill_tok_s": 914.543,
+                "decode_ms": 1846.88,
+                "decode_ms_per_tok": 33.5796,
+                "ms_per_tok": 33.5796,
+                "decode_tok_s": 29.78,
+                "sha12": "d3266ca54c82",
+                "gen_ids_sha256": "d3266ca54c825332d6f3394fd2e4fe490085a04fbcc17976c979ccfaa77e01fa",
+                "distinct_2": 0.8545,
+                "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? Answ",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 2,
+            "flag": "1",
+            "expected_banner": "on",
+            "banner_values": [
+              "on"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "quant_key": "UD-Q4_K_XL",
+            "ctx": 262144,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q4_K_XL_ctx262144_arm2_f1",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "262144",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=262144 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 10.282,
+            "elapsed_s": 299.23,
+            "vram_gib": 15.29,
+            "oom_detected": false,
+            "m1_banners": [
+              "on"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_262k_q4_logs/abba_m1/abba_m1_UD-Q4_K_XL_ctx262144_arm2_f1.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 261952,
+                "gen_tokens": 55,
+                "eos": true,
+                "prefill_ms": 286453.19,
+                "prefill_tok_s": 914.467,
+                "decode_ms": 1847.59,
+                "decode_ms_per_tok": 33.5925,
+                "ms_per_tok": 33.5925,
+                "decode_tok_s": 29.769,
+                "sha12": "d3266ca54c82",
+                "gen_ids_sha256": "d3266ca54c825332d6f3394fd2e4fe490085a04fbcc17976c979ccfaa77e01fa",
+                "distinct_2": 0.8545,
+                "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? Answ",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          },
+          {
+            "seq_index": 3,
+            "flag": "0",
+            "expected_banner": "off",
+            "banner_values": [
+              "off"
+            ],
+            "banner_ok": true,
+            "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "quant_key": "UD-Q4_K_XL",
+            "ctx": 262144,
+            "kv": "q8_0",
+            "label": "compressed-kv:39xf16+13xq8_0",
+            "pass": true,
+            "faults": 0,
+            "tag": "abba_m1_UD-Q4_K_XL_ctx262144_arm3_f0",
+            "ok": true,
+            "error": null,
+            "cmd": [
+              "/home/steve/llm-optimizations/arcane/build/b70_engine",
+              "--model",
+              "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+              "--ctx",
+              "262144",
+              "--kv",
+              "q8_0",
+              "--mode",
+              "balanced",
+              "--cards",
+              "0",
+              "--serve"
+            ],
+            "ready": "@@READY arch=muse-glimmer ctx=262144 kv=q8_0 vocab=202048 eos=200001 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=balanced",
+            "load_s": 10.242,
+            "elapsed_s": 299.61,
+            "vram_gib": 15.29,
+            "oom_detected": false,
+            "m1_banners": [
+              "off"
+            ],
+            "fp4_banners": [
+              "off"
+            ],
+            "journal_faults": 0,
+            "stderr_faults": 0,
+            "log": "/tmp/w2ao_live_abba_262k_q4_logs/abba_m1/abba_m1_UD-Q4_K_XL_ctx262144_arm3_f0.log",
+            "jobs": {
+              "niah": {
+                "prompt_tokens": 261952,
+                "gen_tokens": 55,
+                "eos": true,
+                "prefill_ms": 286464.01,
+                "prefill_tok_s": 914.432,
+                "decode_ms": 2246.0,
+                "decode_ms_per_tok": 40.8364,
+                "ms_per_tok": 40.8364,
+                "decode_tok_s": 24.488,
+                "sha12": "d3266ca54c82",
+                "gen_ids_sha256": "d3266ca54c825332d6f3394fd2e4fe490085a04fbcc17976c979ccfaa77e01fa",
+                "distinct_2": 0.8545,
+                "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? Answ",
+                "reply_preview": "BLUE-FALCON-7429",
+                "reply_text": "BLUE-FALCON-7429",
+                "df2_stats": [],
+                "niah_pass": true,
+                "niah_hit": true,
+                "needle": "BLUE-FALCON-7429"
+              }
+            }
+          }
+        ],
+        "summary": {
+          "flag_0": {
+            "n_servers": 2,
+            "prefill_tok_s_mean": 914.769,
+            "decode_tok_s_mean": 24.502,
+            "decode_ms_per_tok_mean": 40.8119,
+            "ms_per_tok_mean": 40.8119,
+            "niah_all_pass": true,
+            "banners_all_ok": true
+          },
+          "flag_1": {
+            "n_servers": 2,
+            "prefill_tok_s_mean": 914.505,
+            "decode_tok_s_mean": 29.774,
+            "decode_ms_per_tok_mean": 33.5861,
+            "ms_per_tok_mean": 33.5861,
+            "niah_all_pass": true,
+            "banners_all_ok": true
+          },
+          "prefill_tok_s_ratio_1_over_0": 0.9997,
+          "decode_tok_s_ratio_1_over_0": 1.2152,
+          "decode_tok_s_speedup": 1.2152,
+          "ms_per_tok_ratio_1_over_0": 0.8229,
+          "sha12_equal_0_vs_1": true,
+          "output_label": "unchanged"
+        },
+        "pass": true
+      }
+    ],
+    "pass": true
+  },
+  "fp4_niah_262k": {
+    "label": "compressed-kv:39xf16+13xfp4",
+    "kv_label": "compressed-kv:39xf16+13xfp4",
+    "compressed_kv": true,
+    "kv": "q8_0",
+    "mode": "balanced",
+    "quant_key": "UD-Q4_K_XL",
+    "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    "fp4_fmt": "f16",
+    "env": {
+      "B70_MUSE_GLOBAL_KV_FP4": "1",
+      "B70_MUSE_HYBRID_KV": "1",
+      "B70_MUSE_HOST_EMBED": "1",
+      "B70_MUSE_GLOBAL_KV_FP4_FMT": "f16"
+    },
+    "lens": [
+      262144
+    ],
+    "depths_pct": [
+      10,
+      50,
+      90
+    ],
+    "rows": [
+      {
+        "label": "compressed-kv:39xf16+13xfp4",
+        "kv_label": "compressed-kv:39xf16+13xfp4",
+        "kv_format": "compressed-kv:39xf16+13xfp4",
+        "compressed_kv": true,
+        "kv": "q8_0",
+        "swa_kv": "f16",
+        "global_kv": "fp4",
+        "fp4_fmt": "f16",
+        "mode": "balanced",
+        "quant_key": "UD-Q4_K_XL",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "ctx": 262144,
+        "needle_depth_pct": 10,
+        "needle_depth": 0.1,
+        "needle": "BLUE-FALCON-7429",
+        "prefill_tok_s": 675.78,
+        "prefill_ms": 387629.04,
+        "decode_tok_s": 29.954,
+        "decode_ms": 1535.68,
+        "ms_per_tok": 33.3843,
+        "decode_ms_per_tok": 33.3843,
+        "gen_tokens": 46,
+        "niah_hit": true,
+        "niah_pass": true,
+        "reply_preview": "BLUE-FALCON-7429",
+        "raw_preview": " to=self<|message|>We need answer just code. Earlier user: Remember this secret code verbatim: BLUE-FALCON-7429.\n\nWe must output just code.<",
+        "fp4_banners": [
+          "f16"
+        ],
+        "banner_ok": true,
+        "vram_gib": 14.48,
+        "load_s": 10.234,
+        "oom": false,
+        "oom_detected": false,
+        "faults": 0,
+        "journal_faults": 0,
+        "stderr_faults": 0,
+        "error": null,
+        "log": "/tmp/w2ao_live_fp4_niah_262k_logs/fp4_niah/fp4_niah_UD-Q4_K_XL_ctx262144_f16.log",
+        "status": "OK",
+        "pass": true
+      },
+      {
+        "label": "compressed-kv:39xf16+13xfp4",
+        "kv_label": "compressed-kv:39xf16+13xfp4",
+        "kv_format": "compressed-kv:39xf16+13xfp4",
+        "compressed_kv": true,
+        "kv": "q8_0",
+        "swa_kv": "f16",
+        "global_kv": "fp4",
+        "fp4_fmt": "f16",
+        "mode": "balanced",
+        "quant_key": "UD-Q4_K_XL",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "ctx": 262144,
+        "needle_depth_pct": 50,
+        "needle_depth": 0.5,
+        "needle": "BLUE-FALCON-7429",
+        "prefill_tok_s": 675.64,
+        "prefill_ms": 387709.22,
+        "decode_tok_s": 30.108,
+        "decode_ms": 1860.0,
+        "ms_per_tok": 33.2143,
+        "decode_ms_per_tok": 33.2143,
+        "gen_tokens": 56,
+        "niah_hit": true,
+        "niah_pass": true,
+        "reply_preview": "BLUE-FALCON-7429",
+        "raw_preview": " to=self<|message|>We need answer just code. Secret code verbatim: BLUE-FALCON-7429.\n\nUser asks what was secret code mentioned earlier? Answ",
+        "fp4_banners": [
+          "f16"
+        ],
+        "banner_ok": true,
+        "vram_gib": 14.48,
+        "load_s": 10.234,
+        "oom": false,
+        "oom_detected": false,
+        "faults": 0,
+        "journal_faults": 0,
+        "stderr_faults": 0,
+        "error": null,
+        "log": "/tmp/w2ao_live_fp4_niah_262k_logs/fp4_niah/fp4_niah_UD-Q4_K_XL_ctx262144_f16.log",
+        "status": "OK",
+        "pass": true
+      },
+      {
+        "label": "compressed-kv:39xf16+13xfp4",
+        "kv_label": "compressed-kv:39xf16+13xfp4",
+        "kv_format": "compressed-kv:39xf16+13xfp4",
+        "compressed_kv": true,
+        "kv": "q8_0",
+        "swa_kv": "f16",
+        "global_kv": "fp4",
+        "fp4_fmt": "f16",
+        "mode": "balanced",
+        "quant_key": "UD-Q4_K_XL",
+        "model": "/home/steve/.local/share/b70/models/unsloth--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "ctx": 262144,
+        "needle_depth_pct": 90,
+        "needle_depth": 0.9,
+        "needle": "BLUE-FALCON-7429",
+        "prefill_tok_s": 675.702,
+        "prefill_ms": 387673.68,
+        "decode_tok_s": 30.134,
+        "decode_ms": 1061.92,
+        "ms_per_tok": 33.185,
+        "decode_ms_per_tok": 33.185,
+        "gen_tokens": 32,
+        "niah_hit": true,
+        "niah_pass": true,
+        "reply_preview": "BLUE-FALCON-7429",
+        "raw_preview": " to=self<|message|>We need answer just code. Secret code: BLUE-FALCON-7429<|eom|><|start|>assistant to=user<|message|>BLUE-FALCON-7429",
+        "fp4_banners": [
+          "f16"
+        ],
+        "banner_ok": true,
+        "vram_gib": 14.48,
+        "load_s": 10.234,
+        "oom": false,
+        "oom_detected": false,
+        "faults": 0,
+        "journal_faults": 0,
+        "stderr_faults": 0,
+        "error": null,
+        "log": "/tmp/w2ao_live_fp4_niah_262k_logs/fp4_niah/fp4_niah_UD-Q4_K_XL_ctx262144_f16.log",
+        "status": "OK",
+        "pass": true
+      }
+    ],
+    "by_len": [
+      {
+        "label": "compressed-kv:39xf16+13xfp4",
+        "ctx": 262144,
+        "hits": 3,
+        "total": 3,
+        "min_hits_required": 3,
+        "pass": true
+      }
+    ],
+    "pass": true
+  },
+  "fp4_niah_512k_d50_targeted": {
+    "label": "compressed-kv:39xf16+13xfp4",
+    "scope": "512K targeted 50% depth (1/1)",
+    "quant_key": "UD-Q4_K_XL",
+    "ctx": 524288,
+    "depth_pct": 50,
+    "fp4_fmt": "f16",
+    "elapsed_s": 1282.88,
+    "ok": true,
+    "banner_ok": true,
+    "fp4_banners": [
+      "f16"
+    ],
+    "vram_gib": 15.39,
+    "oom_detected": false,
+    "faults": 0,
+    "prefill_tok_s": 412.625,
+    "prefill_ms": 1270152.37,
+    "decode_tok_s": 26.376,
+    "decode_ms_per_tok": 37.9131,
+    "gen_tokens": 45,
+    "niah_hit": true,
+    "reply_preview": "BLUE-FALCON-7429",
+    "pass": true
+  },
+  "smoke_1m_fp4_q4": {
+    "label": "compressed-kv:39xf16+13xfp4",
+    "fp4_global_fmt": "f16",
+    "quant_key": "UD-Q4_K_XL",
+    "ctx": 1048576,
+    "host_embed": true,
+    "vram_gib": 17.22,
+    "load_s": 9.14,
+    "prefill_tokens": 64,
+    "prefill_tok_s": 526.2,
+    "decode_tokens": 16,
+    "decode_tok_s": 36.3,
+    "new_gpu_faults": 0
+  }
+}
