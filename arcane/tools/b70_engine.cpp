@@ -1755,12 +1755,13 @@ int main(int argc, char** argv) {
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
                 "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..8 no --draft, FP16 KV default),\n"
-                "                 nemochonk (NemoChonk-Nano-95B-A7B: one card, --slots 1, FP16 KV, host-RAM MXFP4 experts, no drafter),\n"
+                "                 nemochonk (NemoChonk-Nano-95B-A7B: one card, --slots 1, FP16 KV, host-RAM MXFP4 experts),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
+                "                  [--draft <mtp-NemoChonk-*.gguf> [--spec 1..3]]   (nemochonk blk.40 MTP; default k=3; B70_NEMOCHONK_MTP=0 turns it off)\n"
                 "                  [--dflash <Qwen4-DFlash2 dir> [--spec 1..7]]   (qwen4exp only; --slots 1..8, no --mtp > 0)\n"
                 "                  [--embed-host | --no-embed-host] (deepseek41: enable or disable host embeddings)\n"
                 "                  [--moe-host-gb auto|N] (deepseek41: host RAM for experts, 0..4096 GiB)\n"
@@ -2616,7 +2617,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Wave-NC1: one card, one sequence, FP16 KV in every mode; drafting arrives with Wave-NC3.
+    // Wave-NC1: one card, one sequence, FP16 KV in every mode. Wave-NC4: --draft <mtp-NemoChonk-*.gguf> (blk.40).
+    int nemochonk_mtp_k = 0;
     if (detected_arch == "nemochonk") {
         if (cards.size() != 1 || requested_slots != 1 || slots != 1 || force_wide || wide_bench > 0) {
             std::fprintf(stderr, "ERROR: nemochonk needs one card and one sequence (--card N --slots 1, no --wide / --wide-bench)\n");
@@ -2631,9 +2633,35 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: nemochonk supports --mode lossless or balanced\n");
             return 2;
         }
-        if (!draft_path.empty() || !dflash_dir.empty() || spec_explicit || mtp_draft > 0 || mtp_adaptive.enabled) {
-            std::fprintf(stderr, "ERROR: nemochonk has no speculative drafting yet (drop --draft, --dflash, --spec and --mtp)\n");
+        if (!dflash_dir.empty() || mtp_draft > 0 || mtp_adaptive.enabled) {
+            std::fprintf(stderr, "ERROR: nemochonk drafts with --draft <mtp-NemoChonk-*.gguf> [--spec 1..3] only (drop --dflash and --mtp)\n");
             return 2;
+        }
+        if (spec_explicit && draft_path.empty()) {
+            std::fprintf(stderr, "ERROR: nemochonk --spec needs --draft <mtp-NemoChonk-*.gguf>\n");
+            return 2;
+        }
+        if (spec_explicit && (spec_k < 1 || spec_k > 3)) {
+            std::fprintf(stderr, "ERROR: --spec must be 1..3 with a nemochonk --draft (got %d)\n", spec_k);
+            return 2;
+        }
+        // B70_NEMOCHONK_MTP=0 runs the same command line without the drafter: its file is not looked at and spec / mtp are 0.
+        // The values are those NemoChonkGraph accepts.
+        int mtp_on = 1;
+        if (const char* v = std::getenv("B70_NEMOCHONK_MTP");
+            v && *v && (!b70::cli::parse_int(v, mtp_on) || (mtp_on != 0 && mtp_on != 1))) {
+            std::fprintf(stderr, "ERROR: B70_NEMOCHONK_MTP must be 0 or 1 (got '%s')\n", v);
+            return 2;
+        }
+        if (!draft_path.empty() && mtp_on == 0) {
+            std::fprintf(stderr, "[b70_engine] B70_NEMOCHONK_MTP=0: --draft %s is not used (mtp=0)\n", draft_path.c_str());
+            draft_path.clear();
+        } else if (!draft_path.empty()) {
+            if (!readable_nonempty_file(draft_path)) {
+                std::fprintf(stderr, "ERROR: --draft %s is not a readable, non-empty regular file\n", draft_path.c_str());
+                return 2;
+            }
+            nemochonk_mtp_k = spec_explicit ? spec_k : 3;
         }
     }
 
@@ -2725,9 +2753,9 @@ int main(int argc, char** argv) {
         }
         qwen35_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
         mtp_draft = 0;   // the depth travels via B70_QWEN35_MTP_K; UniversalEngine's --mtp is the Qwen4 blk.40 knob
-    } else if (!draft_path.empty() && detected_arch != "deepseek41") {
+    } else if (!draft_path.empty() && detected_arch != "deepseek41" && detected_arch != "nemochonk") {
         if (detected_arch != "gemma4") {
-            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, Inkling-2, Muse Glimmer, or DeepSeek-V4.1 (DSpark) "
+            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, Inkling-2, Muse Glimmer, NemoChonk, or DeepSeek-V4.1 (DSpark) "
                                  "target (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
@@ -2771,6 +2799,7 @@ int main(int argc, char** argv) {
             }
         }
         const int disp_spec = detected_arch == "deepseek41" ? dsv41_spec_k
+                            : detected_arch == "nemochonk" ? nemochonk_mtp_k
                             : !dflash_dir.empty() ? (detected_arch == "muse-glimmer" ? muse_disp_spec : spec_k)
                             : (is_qwen35_family && qwen35_mtp_k > 0 ? qwen35_mtp_k
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
@@ -2862,6 +2891,8 @@ int main(int argc, char** argv) {
     unset_env_var("B70_QWEN35_MTP_K");
     unset_env_var("B70_DSV41_DSPARK_DRAFT");
     unset_env_var("B70_DSV41_DSPARK_K");
+    unset_env_var("B70_NEMOCHONK_MTP_DRAFT");
+    unset_env_var("B70_NEMOCHONK_MTP_K");
     if (detected_arch == "deepseek41" && dsv41_spec_k > 0) {
         unset_env_var("B70_GEMMA4_MTP_DRAFT");
         unset_env_var("B70_GEMMA4_MTP_K");
@@ -2876,6 +2907,13 @@ int main(int argc, char** argv) {
         if (!set_handoff_env("B70_QWEN35_MTP_K", std::to_string(qwen35_mtp_k).c_str())) return 2;
         std::fprintf(stderr, "[b70_engine] spec=qwen35-mtp(k=%d) draft=%s\n",
                      qwen35_mtp_k, draft_path.empty() ? "embedded-nextn" : draft_path.c_str());
+    } else if (detected_arch == "nemochonk" && nemochonk_mtp_k > 0) {
+        unset_env_var("B70_GEMMA4_MTP_DRAFT");
+        unset_env_var("B70_GEMMA4_MTP_K");
+        if (!set_handoff_env("B70_NEMOCHONK_MTP_DRAFT", draft_path.c_str()) ||
+            !set_handoff_env("B70_NEMOCHONK_MTP_K", std::to_string(nemochonk_mtp_k).c_str()))
+            return 2;
+        std::fprintf(stderr, "[b70_engine] spec=nemochonk-mtp(k=%d) draft=%s\n", nemochonk_mtp_k, draft_path.c_str());
     } else if (!draft_path.empty()) {
         if (!set_handoff_env("B70_GEMMA4_MTP_DRAFT", draft_path.c_str()) ||
             !set_handoff_env("B70_GEMMA4_MTP_K", std::to_string(gemma_mtp_k).c_str()))
