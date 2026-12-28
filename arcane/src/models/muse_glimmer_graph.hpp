@@ -41,6 +41,7 @@
 #include "muse_glimmer_iquant_fast.hpp"
 #ifndef B70_XE_LPG
 #include "muse_glimmer_k23_fast.hpp"
+#include "muse_glimmer_iq_strip_q8p.hpp"
 #include "muse_glimmer_q4k_raw_fast.hpp"
 #endif
 #include "muse_glimmer_vision.hpp"
@@ -50,6 +51,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -933,6 +935,43 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     const bool k23_dpas_on_ = muse::k23fast::env_k23_dpas_enabled();
     size_t k23_permuted_matrices_ = 0;
+    // Wave-2AP, B70_MUSE_IQ_STRIP_Q8P = 1 (default) | 0: from B70_MUSE_IQ_STRIP_Q8P_MIN_M (default 256) rows on, permuted I-quant, Q2_0 and Q3_K
+    // matrices run on 8-bit activations and a strip of int8 weights in dead activation buffers (muse_glimmer_iq_strip_q8p.hpp, 0 B). One card
+    // and one slot, not in Lossless, never to decode or verify, and only where the FP16 DPAS kernels would run, which take whatever it refuses.
+    const bool iq_strip_q8p_ = env_flag("B70_MUSE_IQ_STRIP_Q8P", true);
+    const int iq_strip_min_m_ = [] {
+        const char* s = std::getenv("B70_MUSE_IQ_STRIP_Q8P_MIN_M");
+        if (!s || !*s) return muse::iqstrip::kMinRows;
+        const bool leading_ws = (*s == ' ' || (*s >= '\t' && *s <= '\r'));
+        char* end = nullptr;
+        errno = 0;
+        const long v = leading_ws ? 0L : std::strtol(s, &end, 10);
+        if (!leading_ws && end != s && !*end && errno != ERANGE && v >= 2 && v <= std::numeric_limits<int>::max()) return int(v);
+        std::fprintf(stderr, "[Muse] WARN: B70_MUSE_IQ_STRIP_Q8P_MIN_M=%s is invalid or < 2; using %d\n",
+                     s, muse::iqstrip::kMinRows);
+        return muse::iqstrip::kMinRows;
+    }();
+    // B70_MUSE_IQ_STRIP_STATS = 0 (default) | 1: a line per request with the projections that took this path, 0 of them included.
+    const bool iq_strip_stats_ = env_flag("B70_MUSE_IQ_STRIP_STATS", false);
+    size_t iq_strip_dispatches_ = 0;       // since the last report
+    bool iq_strip_ran_ = false;            // forward() has run since then
+    bool iq_strip_logged_active_ = false;  // what the last banner said
+    // Whether prompt chunks of min_m rows can take it in the mode of now.
+    bool iq_strip_active() const noexcept {
+        return iq_strip_q8p_ && slots_ == 1 && tp_ == 1 && quality_.mode != QualityMode::Lossless &&
+               ((iq_permuted_matrices_ > 0 && iq_dpas_on_) || (k23_permuted_matrices_ > 0 && k23_dpas_on_));
+    }
+    void log_iq_strip() {
+        iq_strip_logged_active_ = iq_strip_active();
+        std::fprintf(stderr, "[Muse] IQ strip: iq_strip_q8p=%d (min_m=%d, active=%d, iq_mats=%zu, k23_mats=%zu; Balanced/Speed prefill only, Lossless excluded)\n",
+                     int(iq_strip_q8p_), iq_strip_min_m_, int(iq_strip_logged_active_), iq_permuted_matrices_, k23_permuted_matrices_);
+    }
+    // At the end of a request, or of the graph. One line per request, whichever of finish_request(), reset() and the destructor comes first.
+    void report_iq_strip() noexcept {
+        if (iq_strip_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_strip_stats: dispatches=%zu\n", iq_strip_dispatches_);
+        iq_strip_dispatches_ = 0;
+        iq_strip_ran_ = false;
+    }
     // Wave-2AM: B70_MUSE_Q4K_RAW_FAST / B70_MUSE_Q4K_RAW_DPAS (both default off, =1 opt-in), read once at graph construction.
 #if defined(B70_NO_FMA) || defined(INK_NO_FMA)
     static constexpr bool q4k_raw_fast_on_ = false;
@@ -970,7 +1009,18 @@ class MuseGlimmerGraph final : public ModelGraph {
         return 0;
 #endif
     }
+    const bool df2_gumbel_stats_ = env_flag("B70_MUSE_DF2_GUMBEL_STATS", false);
+    bool df2_gumbel_ran_ = false;           // forward() has run since the last report
     std::unique_ptr<muse::df2::Assistant> assistant_;
+    // One line per request (mirrors report_iq_strip): prints dispatches (0 included for G0) once after forward,
+    // never a duplicate trailing zero line at reset/destruction, and nothing when assistant_ is null.
+    void report_df2_gumbel_stats() noexcept {
+        if (!df2_gumbel_stats_ || !assistant_) return;
+        const size_t n = assistant_->take_gumbel_dispatches();
+        if (n > 0 || df2_gumbel_ran_)
+            std::fprintf(stderr, "[Muse] df2_gumbel_stats: dispatches=%zu\n", n);
+        df2_gumbel_ran_ = false;
+    }
     std::unique_ptr<muse::vision::MuseVisionEncoder> vision_;
     size_t vision_reserve_ = 0;
     int spec_k_ = 0;
@@ -981,6 +1031,16 @@ class MuseGlimmerGraph final : public ModelGraph {
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
     int hot_streak_ = 0, cold_streak_ = 0;
     bool adaptive_draft_ = false;
+    // Wave-2AP Track B: shared-seed Gumbel DFlash-2 proposal selector (B70_MUSE_DF2_GUMBEL=0 exact rollback).
+    const bool df2_gumbel_enabled_ = muse::df2::parse_df2_gumbel_enabled(std::getenv("B70_MUSE_DF2_GUMBEL"));
+    const int df2_gumbel_pool_ = muse::df2::parse_df2_gumbel_pool(std::getenv("B70_MUSE_DF2_GUMBEL_POOL"));
+    const float df2_gumbel_temp_ = muse::df2::parse_df2_gumbel_temp(std::getenv("B70_MUSE_DF2_GUMBEL_TEMP"));
+    muse::df2::Df2GumbelParams df2_gumbel_params() const {
+        return muse::df2::make_df2_gumbel_params(
+            df2_gumbel_enabled_, sampling_.temperature, sampling_.top_p, sampling_.top_k, sampling_.min_p,
+            sampling_.seed, uint64_t(std::max(pos_, 0)), sampling_.is_greedy(),
+            sampling_.repetition_penalty != 1.0f, sampling_.n_banned, df2_gumbel_pool_, df2_gumbel_temp_);
+    }
 #ifndef B70_XE_LPG
     std::string ddtree_env_;
     bool ddtree_active_ = false;
@@ -2827,6 +2887,7 @@ public:
         std::fprintf(stderr, "[Muse] K23 permuted: k23_permuted=%zu, dpas_cfg=%s%s\n",
                      k23_permuted_matrices_, k23_dpas_on_ ? "on" : "off",
                      k23_permuted_matrices_ ? " (lossless exact)" : "");
+        log_iq_strip();   // the engine sets the mode after this: set_quality_mode() logs it again if `active` changes
         std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s\n",
                      q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off",
                      q4k_raw_permuted_matrices_ ? " (exact FP32 vs GemvMRKernel/B70_XMX_PREFILL=0; opt-in)" : "");
@@ -2888,6 +2949,8 @@ public:
             if (vision_->device_bytes() != vision_reserve_)
                 throw std::logic_error("Muse: vision preflight reservation mismatch");
         }
+        std::fprintf(stderr, "[Muse] df2_gumbel=%s (B70_MUSE_DF2_GUMBEL=%d, pool=%d, tree_temp=%.3f, has_draft=%d; proposal-only, inactive at temp=0/rep/bans)\n",
+                     df2_gumbel_enabled_ ? "on" : "off", df2_gumbel_enabled_ ? 1 : 0, df2_gumbel_pool_, double(df2_gumbel_temp_), int(draft != nullptr));
         const double t_draft0 = b70::now_s();
         if (draft) {
             // The assistant reuses each card's projection scratch. Its longest
@@ -3058,7 +3121,9 @@ public:
 
     ~MuseGlimmerGraph() override {
         try { prof_report(); } catch (...) {}
+        try { report_df2_gumbel_stats(); } catch (...) {}
 #ifndef B70_XE_LPG
+        report_iq_strip();
         const size_t iq_n = std::min(devs_.size(), ranks_.size());
         for (size_t r = 0; r < iq_n; ++r) {
             try { muse::iqfast::free_luts(devs_[r].q, ranks_[r].iq_luts); } catch (...) {}
@@ -3320,8 +3385,10 @@ public:
             std::fputc('\n', stderr);
         }
 #ifndef B70_XE_LPG
+        report_iq_strip();
         pl_bypass_.in_bypass_ = false;   // the next request has to find a passage of its own
 #endif
+        report_df2_gumbel_stats();
         prof_report();
         stats_ = {};
     }
@@ -3340,6 +3407,7 @@ public:
         }
 #ifndef B70_XE_LPG
         stepk_calib_.reset_all();   // the steps of another mode have other costs
+        if (iq_strip_active() != iq_strip_logged_active_) log_iq_strip();
 #endif
         sync_assistant_quality();
         return true;
@@ -3560,7 +3628,8 @@ public:
                 bool wide_clipped = false;
                 assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut(), plan,
                                          graft_len ? graft : nullptr, graft_len,
-                                         wide_adapt_active() ? wide_adapt_ratio_ : 0.f, &wide_clipped);
+                                         wide_adapt_active() ? wide_adapt_ratio_ : 0.f, &wide_clipped,
+                                         df2_gumbel_params());
                 if (spec_stats_) stats_.wide_clipped_steps += wide_clipped;
             }
             n = plan.n - 1;
@@ -3598,7 +3667,7 @@ public:
 #ifndef B70_XE_LPG
                 if (timed) t_draft = now_s();
 #endif
-                assistant_->propose(pos_, cur, cap, inputs + 1);
+                assistant_->propose(pos_, cur, cap, inputs + 1, df2_gumbel_params());
                 n = n_draft = max_possible = cap;
             } else if (cap > 0) {
                 n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
@@ -4206,6 +4275,31 @@ private:
         return false;
     }
 
+#ifndef B70_XE_LPG
+    // project() on 8-bit activations for prompt chunks. false: nothing was launched. The buffers it borrows are told by what is projected, and
+    // each is written again before the next read:
+    //   Q, K, V, gate   attn, until the attention writes it, and up, until the feed-forward block
+    //   ff_gate, up     attn, which `wo` has read, and gate, which the attention gate has read
+    //   wo, down        up: the SwiGLU of the last layer or of this one has read it
+    // Everything else, such as the heads, stays on DpasKernel.
+    bool iq_strip_project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M) {
+        if (!iq_strip_q8p_ || M < iq_strip_min_m_ || verify_mode_on() || slots_ != 1 || tp_ != 1 || gather_ ||
+            quality_.mode == QualityMode::Lossless || &queue != &devs_[0].q) return false;
+        const auto& a = ranks_[0];
+        const size_t heads = size_t(muse::kPrefill) * a.layout.heads.q_dim_loc * sizeof(float);   // attn and gate, 8 MiB each
+        const size_t ff = size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float);             // up, 39 MiB
+        muse::iqstrip::Request r{.type = w.type, .w = w.ptr, .x = src, .y = dst, .M = M, .N = w.N, .K = w.K, .strip = {}, .act = {},
+                                 .min_m = iq_strip_min_m_};
+        if (src == a.norm && (dst == a.q || dst == a.k || dst == a.v || dst == a.gate)) r.strip = {a.attn, heads}, r.act = {a.up, ff};
+        else if (src == a.norm && (dst == a.ff_gate || dst == a.up)) r.strip = {a.attn, heads}, r.act = {a.gate, heads};
+        else if ((src == a.attn || src == a.ff_gate) && dst == a.norm) r.strip = {a.up, ff};
+        else return false;
+        if (!muse::iqstrip::try_launch(queue, a.iq_luts, r)) return false;
+        ++iq_strip_dispatches_;
+        return true;
+    }
+#endif
+
     void project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M,
                  [[maybe_unused]] bool same_input = false) {
 #ifndef B70_XE_LPG
@@ -4249,7 +4343,8 @@ private:
                 throw std::logic_error("Muse: iq_permuted project on an unknown queue");
             bool ok = false;
             if (muse::iq_use_dpas(quality_.mode == QualityMode::Lossless, iq_dpas_on_)) {
-                ok = muse::iqfast::launch_fast_dpas(queue, ranks_[iq_rank].iq_luts, w.type, w.ptr, src, dst, M, w.N, w.K);
+                ok = iq_strip_project(queue, w, src, dst, M) ||
+                     muse::iqfast::launch_fast_dpas(queue, ranks_[iq_rank].iq_luts, w.type, w.ptr, src, dst, M, w.N, w.K);
             } else if (w.type == GGML_IQ4_XS && !::b70::verify_mode_on() && M > 1 && (M % 8) == 1) {
                 // Raw launch_gemm splits off the trailing single row of an M%8==1 prompt chunk through GEMV arithmetic
                 // (GemvIq4xsMrKernel or launch_gemv_m1_slm_r2 regardless of B70_IQ4XS_DEC_FAST).
@@ -4272,7 +4367,7 @@ private:
             if (!known_queue)
                 throw std::logic_error("Muse: k23_permuted project on an unknown queue");
             const bool ok = muse::k23_use_dpas(k23_dpas_on_, quality_.mode == QualityMode::Lossless)
-                ? muse::k23fast::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K)
+                ? iq_strip_project(queue, w, src, dst, M) || muse::k23fast::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K)
                 : muse::k23fast::launch_exact_fp32(queue, w.type, w.ptr, src, dst, M, w.N, w.K);
             if (!ok)
                 throw std::logic_error("Muse: k23_permuted GEMM launch failed for " + std::string(ggml_type_name(w.type)));
@@ -4885,6 +4980,10 @@ private:
             if (tokens[m] < 0 || tokens[m] >= cfg_.vocab_size)
                 throw std::invalid_argument("Muse: token outside vocabulary");
         }
+#ifndef B70_XE_LPG
+        iq_strip_ran_ = true;
+#endif
+        df2_gumbel_ran_ = true;
         std::vector<int32_t> text_ids;
         std::vector<PictureSpan> picture_spans;
         if (has_picture) {

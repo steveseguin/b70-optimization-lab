@@ -164,6 +164,260 @@ struct LatticeScoreKernel {
         }
     }
 };
+// Wave-2AP Track B: shared-seed Gumbel candidate staging from kq_head_topk_'s 16 candidates into a pool buffer.
+struct Df2CopyPoolKernel {
+    const sampler::Cand* src;
+    const uint32_t* src_n;
+    sampler::Cand* dst;
+    uint32_t* dst_n;
+    int n;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const int s = int(it.get_group(0)), tid = int(it.get_local_id(0));
+        if (s >= n) return;
+        const uint32_t c = src_n ? sycl::min(src_n[s], uint32_t(topk)) : uint32_t(topk);
+        dst[s * topk + tid] = uint32_t(tid) < c ? src[s * topk + tid]
+                                              : sampler::Cand{-std::numeric_limits<float>::infinity(), 0u};
+        if (tid == 0) dst_n[s] = c;
+    }
+};
+
+// Truncate a sorted pool (top_k, top_p over pool, min_p relative to pool max) BEFORE adding Gumbel noise,
+// then pick up to 16 winners by z = (L - gmax) * inv_temp + philox_gumbel(seed, base_pos + s, id) into out (raw L carried).
+// Precondition: each pool row holds distinct (duplicate-free) token IDs, sorted by (logit desc, id asc) — the pool
+// itself never re-sorts or deduplicates, and order_key uniqueness / taken-slot selection assume distinct IDs.
+// Note on top_p: pool mass and top_p truncation are computed over the widened K_pool pool only (approximate prefix
+// normalization relative to the full vocabulary); this is proposal-only — the unchanged target applies its own
+// full-vocabulary top_p and verifies every emitted token.
+// One 16-lane subgroup per slot; 4 blocked items per lane, scalar-only state (no runtime-indexed arrays).
+struct Df2GumbelPoolSelectKernel {
+    const sampler::Cand* pool;
+    const uint32_t* pool_counts;
+    sampler::Cand* out;
+    uint32_t* out_n;
+    int n, pool_ld, pool_n;
+    Df2GumbelParams g_p;
+
+    uint64_t key_at(int s, int lane, int r, float gmax, uint64_t prefix_lane, uint64_t total_mass,
+                    uint64_t tp_target, uint32_t pc) const {
+        const int j = 4 * lane + r;
+        if (j >= pool_n || uint32_t(j) >= pc || (g_p.top_k > 0 && j >= g_p.top_k)) return sampler::kNoCut;
+        const sampler::Cand c = pool[s * pool_ld + j];
+        const float L = sampler::canon_logit(c.logit);
+        if (!sampler::live_logit(L) || !sampler::live_logit(gmax)) return sampler::kNoCut;
+        uint64_t before = prefix_lane;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (q < r) {
+                const int jq = 4 * lane + q;
+                if (jq < pool_n && uint32_t(jq) < pc) {
+                    const float Lq = sampler::canon_logit(pool[s * pool_ld + jq].logit);
+                    if (sampler::live_logit(Lq)) before += sampler::mass_q(sampler::rel_weight(Lq, gmax, g_p.inv_temp));
+                }
+            }
+        }
+        if (g_p.min_p > 0.0f && !(sampler::rel_weight(L, gmax, g_p.inv_temp) >= g_p.min_p)) return sampler::kNoCut;
+        if (g_p.top_p < 1.0f && total_mass > 0 && !(before < tp_target)) return sampler::kNoCut;
+        const float z = sampler::gumbel_score(L, c.id, gmax, g_p.inv_temp, g_p.seed, df2_gumbel_slot_abs_pos(g_p, s));
+        return sampler::live_logit(z) ? sampler::order_key(z, c.id) : sampler::kNoCut;
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int s = int(it.get_group(0)), lane = int(sg.get_local_linear_id());
+        if (s >= n) return;
+        const uint32_t pc = sycl::min(pool_counts[s], uint32_t(pool_n));
+
+        float my_max = -std::numeric_limits<float>::infinity();
+        uint64_t my_mass = 0;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int j = 4 * lane + r;
+            if (j < pool_n && uint32_t(j) < pc) {
+                const float L = sampler::canon_logit(pool[s * pool_ld + j].logit);
+                if (sampler::live_logit(L)) my_max = sycl::max(my_max, L);
+            }
+        }
+        const float gmax = sycl::reduce_over_group(sg, my_max, sycl::maximum<float>());
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int j = 4 * lane + r;
+            if (j < pool_n && uint32_t(j) < pc) {
+                const float L = sampler::canon_logit(pool[s * pool_ld + j].logit);
+                if (sampler::live_logit(L)) my_mass += sampler::mass_q(sampler::rel_weight(L, gmax, g_p.inv_temp));
+            }
+        }
+        const uint64_t total_mass = sycl::reduce_over_group(sg, my_mass, sycl::plus<uint64_t>());
+        const uint64_t prefix_lane = sycl::exclusive_scan_over_group(sg, my_mass, sycl::plus<uint64_t>());
+        const uint64_t tp_target = (g_p.top_p < 1.0f && total_mass > 0) ? sampler::top_p_target(total_mass, g_p.top_p)
+                                                                         : sampler::kNoCut;
+
+        // Pre-fill all 16 output slots with -inf padding, then overwrite surviving winners and publish the
+        // ACTUAL live kept count in out_n[s] (<= topk). Downstream Gumbel kernels read counts_[s] and reject
+        // padded slots slot >= counts_[s], so partial pools never feed -inf candidates into lattice/chain picks.
+        out[s * topk + lane] = sampler::Cand{-std::numeric_limits<float>::infinity(), 0u};
+        sycl::group_barrier(it.get_group());
+
+        uint32_t taken = 0, live_kept = 0;
+        for (int k_out = 0; k_out < topk; ++k_out) {
+            uint64_t my_best = sampler::kNoCut;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (!(taken & (1u << r))) {
+                    const uint64_t key = key_at(s, lane, r, gmax, prefix_lane, total_mass, tp_target, pc);
+                    if (key < my_best) my_best = key;
+                }
+            }
+            const uint64_t best = sycl::reduce_over_group(sg, my_best, sycl::minimum<uint64_t>());
+            if (best == sampler::kNoCut) break;
+            ++live_kept;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (!(taken & (1u << r)) &&
+                    key_at(s, lane, r, gmax, prefix_lane, total_mass, tp_target, pc) == best) {
+                    const int j = 4 * lane + r;
+                    const sampler::Cand c = pool[s * pool_ld + j];
+                    out[s * topk + k_out] = sampler::Cand{sampler::canon_logit(c.logit), c.id};
+                    taken |= (1u << r);
+                }
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (lane == 0) out_n[s] = live_kept;
+    }
+};
+
+// Lattice-refined Gumbel scores for tree drafting: z = (score - max_score) * inv_temp + G(seed, base_pos + s, c.id).
+struct LatticeGumbelKernel {
+    const sampler::Cand* candidates;
+    const uint32_t* counts;
+    const uint16_t *pred, *succ;
+    const float* gates;
+    float* d_scores;
+    int32_t* d_cand_ids;
+    int anchor;
+    Df2GumbelParams g_p;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const int row = int(it.get_group(0)), s = row / topk, kp = row % topk;
+        if (!s && kp) return;
+        // Live partial pools: predecessor kp is valid iff kp < counts[s-1], candidate ks iff ks < counts[s].
+        const bool prev_slot_ok = !s || (kp < int(counts[s - 1]));
+        const int prev_id = !s ? anchor : (prev_slot_ok ? int(candidates[(s - 1) * topk + kp].id) : -1);
+        const bool valid = prev_slot_ok && prev_id >= 0 && prev_id < vocab;
+        float gp[rank / 16];
+#pragma unroll
+        for (int j = 0; j < rank / 16; ++j) {
+            const int d = lane + 16 * j;
+            gp[j] = valid ? gates[s * rank + d] * bf16_bits_to_f32(pred[prev_id * rank + d]) : 0.f;
+        }
+        float max_score = -std::numeric_limits<float>::infinity();
+#pragma nounroll
+        for (int ks = 0; ks < topk; ++ks) {
+            const bool slot_live = ks < int(counts[s]);   // reject padded slots (ks >= counts[s])
+            const auto c = slot_live ? candidates[s * topk + ks]
+                                     : sampler::Cand{-std::numeric_limits<float>::infinity(), 0u};
+            const bool valid_c = slot_live && c.id < vocab && sampler::live_logit(c.logit);
+            float dot = 0.f;
+            if (valid && valid_c) {
+#pragma unroll
+                for (int j = 0; j < rank / 16; ++j)
+                    dot += gp[j] * bf16_bits_to_f32(succ[c.id * rank + lane + 16 * j]);
+            }
+            const float score = c.logit + sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+            if (valid && valid_c && sampler::live_logit(score)) max_score = sycl::max(max_score, score);
+        }
+        const bool live_row = sampler::live_logit(max_score);
+        const uint64_t abs_pos = df2_gumbel_slot_abs_pos(g_p, s);
+#pragma nounroll
+        for (int ks = 0; ks < topk; ++ks) {
+            const bool slot_live = ks < int(counts[s]);   // reject padded slots (ks >= counts[s])
+            const auto c = slot_live ? candidates[s * topk + ks]
+                                     : sampler::Cand{-std::numeric_limits<float>::infinity(), 0u};
+            const bool valid_c = slot_live && c.id < vocab && sampler::live_logit(c.logit);
+            float dot = 0.f;
+            if (valid && valid_c) {
+#pragma unroll
+                for (int j = 0; j < rank / 16; ++j)
+                    dot += gp[j] * bf16_bits_to_f32(succ[c.id * rank + lane + 16 * j]);
+            }
+            const float score = c.logit + sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+            if (lane == 0) {
+                const bool ok = valid && valid_c && live_row && sampler::live_logit(score);
+                d_scores[row * topk + ks] = ok
+                    ? (score - max_score) * g_p.inv_temp + sampler::philox_gumbel(g_p.seed, abs_pos, c.id)
+                    : -std::numeric_limits<float>::infinity();
+                if (!kp) d_cand_ids[s * topk + ks] = valid_c ? int32_t(c.id) : -1;
+            }
+        }
+    }
+};
+
+// Chain Gumbel selection over the Gumbel-filtered 16 candidates per slot (same lattice score as Select).
+struct SelectGumbel {
+    const sampler::Cand* candidates;
+    const uint32_t* counts;
+    const uint16_t *pred, *succ;
+    const float* gates;
+    int32_t* out;
+    int anchor, n;
+    Df2GumbelParams g_p;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const auto sg = it.get_sub_group();
+        const int slot = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
+        int prev = anchor;
+        for (int s = 0; s < n; ++s) {
+            const bool slot_live = slot < int(counts[s]);   // reject padded slots (slot >= counts[s])
+            const auto c = slot_live ? candidates[s * topk + slot]
+                                     : sampler::Cand{-std::numeric_limits<float>::infinity(), 0u};
+            const bool valid = slot_live && c.id < uint32_t(vocab) && prev >= 0 && prev < vocab &&
+                               sampler::live_logit(c.logit);
+            float dot = 0.f;
+            if (valid) {
+                for (int d = lane; d < rank; d += 16) {
+                    const float a = bf16_bits_to_f32(pred[prev * rank + d]);
+                    const float b = bf16_bits_to_f32(succ[c.id * rank + d]);
+                    dot += (gates[s * rank + d] * a) * b;
+                }
+            }
+            const float score = c.logit + sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+            const float row_max = sycl::reduce_over_group(it.get_group(),
+                valid && sampler::live_logit(score) ? score : -std::numeric_limits<float>::infinity(),
+                sycl::maximum<float>());
+            const float z = valid && sampler::live_logit(row_max) && sampler::live_logit(score)
+                ? (score - row_max) * g_p.inv_temp + sampler::philox_gumbel(g_p.seed, df2_gumbel_slot_abs_pos(g_p, s), c.id)
+                : -std::numeric_limits<float>::infinity();
+            // order_key(z, c.id) sorts (z desc, token id asc): equal z ties always go to the lowest token ID.
+            const uint64_t key = valid && sampler::live_logit(z) ? sampler::order_key(z, c.id) : sampler::kNoCut;
+            const uint64_t best = sycl::reduce_over_group(it.get_group(), key, sycl::minimum<uint64_t>());
+            prev = best != sampler::kNoCut ? int(int32_t(uint32_t(best))) : -1;
+            if (it.get_local_linear_id() == 0) out[s] = prev;
+        }
+    }
+};
 
 struct CompactTappedPathKernel {
     float* tapped;
@@ -373,35 +627,55 @@ inline constexpr size_t topk_workspace(int n_vocab) noexcept {
     return size_t(2) * ((n_vocab + sampler::kTopKTile - 1) / sampler::kTopKTile) * proposals * topk;
 }
 
-// sampler::launch_local_topk for at most `proposals` rows and k = topk, on a workspace of topk_workspace(n_vocab) values that
-// the caller keeps. That launcher makes and destroys a sycl::buffer in every call; here nothing is allocated, and the
-// in-order queue alone orders the passes.
+// Exact uint64_t workspace words needed by launch_df2_local_topk for `rows` rows and keep width `k` (0 when 1 tile).
+inline size_t df2_topk_workspace_words(int rows, int n_vocab, uint32_t k) noexcept {
+    if (rows <= 0 || n_vocab <= 0 || k == 0) return 0;
+    const size_t tiles = size_t(1) + (size_t(n_vocab) - 1u) / size_t(sampler::kTopKTile);
+    return tiles > 1 ? size_t(2) * size_t(rows) * tiles * size_t(k) : 0u;
+}
+
+// sampler::launch_local_topk for at most `proposals` rows and 1 <= k <= sampler::kMaxCand, on caller-supplied USM workspace.
+// That launcher makes and destroys a sycl::buffer in every call; here nothing is allocated, and the in-order queue alone
+// orders the passes. Df2TopKKernel's SLM `selected` array holds kMaxCand entries (>= kSamplerWG = 256), so take <= k <= 256
+// never overflows it; out is indexed m * k + tid for tid < take and out_n[m] receives the live count `take`.
 inline sycl::event launch_df2_local_topk(sycl::queue& q, const float* logits, int rows, int n_vocab, int vocab_offset,
-                                         sampler::Cand* out, uint32_t* out_n, uint64_t* workspace) {
-    if (rows < 1 || rows > proposals || n_vocab < 1 || vocab_offset < 0 || !logits || !out || !out_n || !workspace)
-        throw std::invalid_argument("Muse DFlash-2 top-k: shape, output or workspace");
+                                         uint32_t k, sampler::Cand* out, uint32_t* out_n,
+                                         uint64_t* workspace, size_t workspace_words) {
+    static_assert(sampler::kSamplerWG <= sampler::kMaxCand, "selected SLM must cover a full work-group sort");
+    if (rows < 1 || rows > proposals || n_vocab < 1 || vocab_offset < 0 || k < 1 || k > sampler::kMaxCand ||
+        !logits || !out || !out_n)
+        throw std::invalid_argument("Muse DFlash-2 top-k: shape, k or output");
+    const size_t needed_words = df2_topk_workspace_words(rows, n_vocab, k);
+    if (workspace_words < needed_words || (needed_words > 0 && !workspace))
+        throw std::invalid_argument("Muse DFlash-2 top-k: workspace too small");
     sampler::validate_sampler_launch(q, logits, uint32_t(rows), uint32_t(n_vocab), uint32_t(vocab_offset));
     const auto tile_count = [](uint32_t n) { return 1u + (n - 1u) / sampler::kTopKTile; };
     uint32_t n = uint32_t(n_vocab), tiles = tile_count(n);
-    size_t src = 0, dst = tiles > 1 ? size_t(rows) * tiles * topk : 0;
+    size_t src = 0, dst = tiles > 1 ? size_t(rows) * tiles * size_t(k) : 0u;
     const auto launch = [&]<bool First, bool Final>() {
         return q.submit([&](sycl::handler& h) {
             sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(259), h);
             sycl::local_accessor<uint64_t, 1> selected(sycl::range<1>(sampler::kMaxCand), h);
             h.parallel_for(sycl::nd_range<1>(size_t(rows) * tiles * sampler::kSamplerWG, sampler::kSamplerWG),
-                Df2TopKKernel<First, Final>{logits, n, uint32_t(vocab_offset), topk, topk, tiles, src, dst,
+                Df2TopKKernel<First, Final>{logits, n, uint32_t(vocab_offset), k, k, tiles, src, dst,
                                             workspace, out, out_n, hist, selected});
         });
     };
     if (tiles == 1) return launch.template operator()<true, true>();
     launch.template operator()<true, false>();
     for (;;) {
-        n = tiles * topk;
+        n = tiles * k;
         tiles = tile_count(n);
         std::swap(src, dst);
         if (tiles == 1) return launch.template operator()<false, true>();
         launch.template operator()<false, false>();
     }
+}
+
+inline sycl::event launch_df2_local_topk(sycl::queue& q, const float* logits, int rows, int n_vocab, int vocab_offset,
+                                         sampler::Cand* out, uint32_t* out_n, uint64_t* workspace) {
+    return launch_df2_local_topk(q, logits, rows, n_vocab, vocab_offset, uint32_t(topk), out, out_n,
+                                 workspace, topk_workspace(n_vocab));
 }
 
 } // namespace b70::muse::df2
@@ -726,6 +1000,7 @@ class Assistant : private History {
     int32_t* picks_pinned_ = nullptr;
     bool uniform_ = false;
     bool host_nonuniform_ = false;
+    size_t gumbel_dispatches_ = 0;
     size_t vnni_matrices_ = 0, const_sm_matrices_ = 0;
     // Wave-2B. 0: a scale code other than 1 keeps the raw matrix and the generic kernels, as before.
     const bool const_sm_ = env_flag("B70_MUSE_DFLASH_CONST_SM", true);
@@ -1417,7 +1692,7 @@ class Assistant : private History {
     }
 
     template<class Finish>
-    void propose_part(int r, int pos, int32_t anchor, int n, const Finish& finish) {
+    void propose_part(int r, int pos, int32_t anchor, int n, const Df2GumbelParams& gumbel, const Finish& finish) {
         DrafterScope scope;
         Part& p = parts_[size_t(r)];
         const int rows = n + 1;
@@ -1445,15 +1720,20 @@ class Assistant : private History {
         if (!normed) launch_rmsnorm(*p.q, p.s.x + embd, p.out_norm, p.s.norm, n, embd, eps);
         if (tp_ == 1) {
 #ifndef B70_XE_LPG
+            // Shared-seed Gumbel drafts are proposal-only and run on card 0 (tp_ == 1).
+            // eff_gumbel.active was already normalized in propose_with (includes pool scratch + USM workspace availability).
+            sampler::Cand* pool_cand = nullptr;
+            uint32_t* pool_counts = nullptr;
+            const bool gumbel_pool_on = gumbel.active && gumbel_pool_scratch(p, pool_cand, pool_counts);
             // balanced_mode_ is on in Lossless too with fast_draft, see set_quality(). The target gives s.logits at least max_rows
             // rows; this pass may use only the `proposals` ones it could fill anyway.
             constexpr size_t logits_cap = size_t(proposals) * size_t(vocab) * sizeof(float);
-            if (kq_head_topk_ && balanced_mode_ && n >= 2 &&
+            if (!gumbel_pool_on && kq_head_topk_ && balanced_mode_ && n >= 2 &&
                 kq_head_topk_(p.s.norm, p.s.logits, logits_cap, cand_, counts_, n)) {
                 mark(r, "df2_selector");
                 mm(p, r, selector_, p.s.norm, p.s.gate, n);
                 mark(r, "df2_lattice");
-                finish(p.s.gate);
+                finish(p.s.gate, gumbel);
                 mark(r, nullptr);
                 return;
             }
@@ -1464,7 +1744,34 @@ class Assistant : private History {
             mark(r, "df2_selector");
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
             mark(r, "df2_topk");
-            local_topk(p, p.s.logits, n, vocab, 0, cand_, counts_);
+#ifndef B70_XE_LPG
+            if (gumbel_pool_on) {
+                // Widen unary selection to K_pool in [16, 64] BEFORE truncation + Gumbel top-16 into cand_.
+                const int k_pool = df2_gumbel_pool_width(gumbel);
+                const size_t need_words = df2_topk_workspace_words(n, vocab, uint32_t(k_pool));
+                auto* const ws = reinterpret_cast<uint64_t*>(p.s.attn);
+                int pool_width = k_pool;
+                if (gumbel_attn_ws_ok(p, n, k_pool, pool_cand, pool_counts)) {
+                    prof_emit(launch_df2_local_topk(*p.q, p.s.logits, n, vocab, 0, uint32_t(k_pool),
+                                                    pool_cand, pool_counts, ws, need_words));
+                } else if (p.topk_keys != nullptr) {
+                    // Fallback on the preallocated USM top-k workspace (never sampler::launch_local_topk on Gumbel):
+                    // stage 16 -> pool buffer -> truncate + Gumbel select.
+                    pool_width = topk;
+                    prof_emit(launch_df2_local_topk(*p.q, p.s.logits, n, vocab, 0, cand_, counts_, p.topk_keys));
+                    prof_emit(p.q->parallel_for(sycl::nd_range<1>(size_t(n) * topk, topk),
+                        Df2CopyPoolKernel{cand_, counts_, pool_cand, pool_counts, n}));
+                } else {
+                    pool_width = 0;
+                }
+                if (pool_width > 0) {
+                    ++gumbel_dispatches_;
+                    prof_emit(p.q->parallel_for(sycl::nd_range<1>(size_t(n) * topk, topk),
+                        Df2GumbelPoolSelectKernel{pool_cand, pool_counts, cand_, counts_, n, pool_width, pool_width, gumbel}));
+                }
+            } else
+#endif
+                local_topk(p, p.s.logits, n, vocab, 0, cand_, counts_);
         } else {
             mm(p, r, p.head, p.s.norm, p.head_logits, n, p.head_vnni);
             float* part = gather_->partial(r);
@@ -1484,21 +1791,91 @@ class Assistant : private History {
             mm(p, r, selector_, p.s.norm, p.s.gate, n);
         }
         mark(r, "df2_lattice");   // or the greedy selection of propose(), and the readback
-        finish(p.s.gate);
+        finish(p.s.gate, gumbel);
         mark(r, nullptr);
+    }
+
+    // Borrowed target p.s.attn workspace check (dead after the last drafter block; exact byte bounds + overflow-safe overlap checks).
+    bool gumbel_attn_ws_ok(const Part& p, int n, int k_pool, const sampler::Cand* pool_cand,
+                           const uint32_t* pool_counts) const noexcept {
+#ifndef B70_XE_LPG
+        if (!p.s.attn || n < 1 || n > proposals || k_pool < 1) return false;
+        const size_t need_words = df2_topk_workspace_words(n, vocab, uint32_t(k_pool));
+        const size_t ws_bytes = need_words * sizeof(uint64_t);
+        const size_t attn_bytes = p.s.proj_floats * sizeof(float);
+        if (ws_bytes == 0 || attn_bytes < ws_bytes ||
+            (reinterpret_cast<uintptr_t>(p.s.attn) % alignof(uint64_t)) != 0)
+            return false;
+        const auto overlaps = [](const void* a_ptr, size_t ab, const void* b_ptr, size_t bb) noexcept {
+            if (!a_ptr || !b_ptr || ab == 0 || bb == 0) return false;
+            const uintptr_t a = reinterpret_cast<uintptr_t>(a_ptr);
+            const uintptr_t b = reinterpret_cast<uintptr_t>(b_ptr);
+            constexpr uintptr_t kMax = std::numeric_limits<uintptr_t>::max();
+            if (ab - 1 > kMax - a || bb - 1 > kMax - b) return true;   // unrepresentable range: refuse conservatively
+            return a <= b + (bb - 1) && b <= a + (ab - 1);
+        };
+        const size_t logits_cap = size_t(proposals) * size_t(vocab) * sizeof(float);
+        const size_t norm_bytes = size_t(n) * size_t(embd) * sizeof(float);
+        const size_t gate_bytes = attn_bytes;
+        const size_t pool_bytes = size_t(proposals) * 64u * sizeof(sampler::Cand);
+        const size_t pool_n_bytes = size_t(proposals) * sizeof(uint32_t);
+        const size_t cand_bytes = size_t(proposals) * size_t(topk) * sizeof(sampler::Cand);
+        return !overlaps(p.s.attn, ws_bytes, p.s.logits, logits_cap) &&
+               !overlaps(p.s.attn, ws_bytes, p.s.norm, norm_bytes) &&
+               !overlaps(p.s.attn, ws_bytes, p.s.gate, gate_bytes) &&
+               !overlaps(p.s.attn, ws_bytes, pool_cand, pool_bytes) &&
+               !overlaps(p.s.attn, ws_bytes, pool_counts, pool_n_bytes) &&
+               !overlaps(p.s.attn, ws_bytes, cand_, cand_bytes) &&
+               !overlaps(p.s.attn, ws_bytes, counts_, pool_n_bytes);
+#else
+        (void)p; (void)n; (void)k_pool; (void)pool_cand; (void)pool_counts;
+        return false;
+#endif
+    }
+
+    // Pool scratch view over dead drafter conv buffer p.conv (0 B extra VRAM, exact byte + 64 B alignment bounds).
+    bool gumbel_pool_scratch(const Part& p, sampler::Cand*& pool_cand, uint32_t*& pool_counts) const noexcept {
+#ifndef B70_XE_LPG
+        constexpr size_t kPoolCandBytes = size_t(proposals) * 64u * sizeof(sampler::Cand);
+        constexpr size_t kPoolCountOffset = (kPoolCandBytes + 63u) & ~size_t(63u);
+        constexpr size_t kPoolCountBytes = (size_t(proposals) * sizeof(uint32_t) + 63u) & ~size_t(63u);
+        constexpr size_t kNeedBytes = kPoolCountOffset + kPoolCountBytes;
+        constexpr size_t kConvBytes = size_t(max_rows) * size_t(embd) * sizeof(float);
+        static_assert(kNeedBytes <= kConvBytes, "pool scratch must fit in dead p.conv");
+        if (!p.conv || (reinterpret_cast<uintptr_t>(p.conv) % 64u) != 0) return false;
+        if (kConvBytes < kNeedBytes) return false;
+        auto* const base = reinterpret_cast<uint8_t*>(p.conv);
+        pool_cand = reinterpret_cast<sampler::Cand*>(base);
+        pool_counts = reinterpret_cast<uint32_t*>(base + kPoolCountOffset);
+        return true;
+#else
+        (void)p; (void)pool_cand; (void)pool_counts;
+        return false;
+#endif
     }
 
     // Both selectors consume the same global candidate list on rank zero.
     template<class Finish>
-    void propose_with(int pos, int32_t anchor, int n, const Finish& finish) {
+    void propose_with(int pos, int32_t anchor, int n, const Df2GumbelParams& gumbel_in, const Finish& finish) {
         if (n < 1 || n > proposals || anchor < 0 || anchor >= vocab)
             throw std::invalid_argument("Muse DFlash-2: invalid draft request");
         align(pos);
+        // Draft slot s uses abs_pos = base_pos + s with base_pos = pos_ (position of anchor tokens[0] = cur).
+        // Normalize Gumbel activity ONCE here so pool selection, selector stage and tree/chain finishing never
+        // diverge: either all stages use eff_gumbel.active == true, or all stages run the legacy greedy path.
+        sampler::Cand* pool_cand = nullptr;
+        uint32_t* pool_counts = nullptr;
+        Df2GumbelParams eff_gumbel = gumbel_in;
+        eff_gumbel.base_pos = uint64_t(pos);
+        eff_gumbel.active = gumbel_in.active && tp_ == 1 && n >= 1 && n <= proposals && !parts_.empty() &&
+                            gumbel_pool_scratch(parts_[0], pool_cand, pool_counts) &&
+                            (parts_[0].topk_keys != nullptr ||
+                             gumbel_attn_ws_ok(parts_[0], n, df2_gumbel_pool_width(eff_gumbel), pool_cand, pool_counts));
         if (prof_acc_) marks_.clear();
         const double start = prof_acc_ ? wall_ms() : 0.0;
         try {
             if (tp_ == 1) {
-                propose_part(0, pos, anchor, n, finish);
+                propose_part(0, pos, anchor, n, eff_gumbel, finish);
                 const double submitted = prof_acc_ ? wall_ms() : 0.0;
                 queue_.wait_and_throw();
                 if (prof_acc_) {
@@ -1508,7 +1885,7 @@ class Assistant : private History {
                 }
             } else {
                 // run() drains each queue with wait_and_throw(), including rank zero.
-                gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, finish); });
+                gather_->run(*devs_, [&](int r) { propose_part(r, pos, anchor, n, eff_gumbel, finish); });
                 if (prof_acc_) prof_acc_->add_host("df2_host_submit+wait", wall_ms() - start);
             }
         } catch (...) {
@@ -1650,6 +2027,7 @@ public:
     // Then it may run the uniform prompt kernels on its own account.
     bool own_uniform_prefill() const { return const_sm_ && uniform_tiles(); }
     bool split() const { return tp_ > 1; }
+    size_t take_gumbel_dispatches() noexcept { return std::exchange(gumbel_dispatches_, 0); }
     using History::committed;
     using History::valid_from;
     using History::reset;
@@ -1759,10 +2137,21 @@ public:
         appended(n);
     }
 
-    void propose(int pos, int32_t anchor, int n, int32_t* out) {
-        propose_with(pos, anchor, n, [&](const float* gates) {
-            prof_emit(queue_.parallel_for(sycl::nd_range<1>(topk * 16, topk * 16),
-                                          Select{cand_, counts_, pred_, succ_, gates, picks_, anchor, n}));
+    void propose(int pos, int32_t anchor, int n, int32_t* out, const Df2GumbelParams& gumbel = {}) {
+        propose_with(pos, anchor, n, gumbel, [&](const float* gates, const Df2GumbelParams& eff_gumbel) {
+#ifdef B70_XE_LPG
+            (void)eff_gumbel;
+#endif
+#ifndef B70_XE_LPG
+            if (eff_gumbel.active) {
+                prof_emit(queue_.parallel_for(sycl::nd_range<1>(topk * 16, topk * 16),
+                    SelectGumbel{cand_, counts_, pred_, succ_, gates, picks_, anchor, n, eff_gumbel}));
+            } else
+#endif
+            {
+                prof_emit(queue_.parallel_for(sycl::nd_range<1>(topk * 16, topk * 16),
+                                              Select{cand_, counts_, pred_, succ_, gates, picks_, anchor, n}));
+            }
             if (picks_pinned_)
                 b70::enqueue_pinned_host_store_words(queue_, picks_, picks_pinned_, n * sizeof(*out));
             else
@@ -1777,13 +2166,24 @@ public:
     // graft_toks: see build_ddtree_from_lattice().
     void propose_tree(int pos, int32_t anchor, int n_draft, int tree_nodes, float tree_temp, float tree_cut,
                       DdTreePlan& out_plan, const int32_t* graft_toks = nullptr, int graft_len = 0,
-                      float wide_adapt_ratio = 0.f, bool* out_clipped = nullptr) {
+                      float wide_adapt_ratio = 0.f, bool* out_clipped = nullptr,
+                      const Df2GumbelParams& gumbel = {}) {
         if (out_clipped) *out_clipped = false;
+        Df2GumbelParams eff_used{};
         try {
-            propose_with(pos, anchor, n_draft, [&](const float* gates) {
+            propose_with(pos, anchor, n_draft, gumbel, [&](const float* gates, const Df2GumbelParams& eff_gumbel) {
+                eff_used = eff_gumbel;
                 const size_t slots = n_draft * topk;
-                prof_emit(queue_.parallel_for(sycl::nd_range<1>(slots * 16, 16),
-                    LatticeScoreKernel{cand_, counts_, pred_, succ_, gates, d_scores_, d_cand_ids_, anchor}));
+#ifndef B70_XE_LPG
+                if (eff_gumbel.active) {
+                    prof_emit(queue_.parallel_for(sycl::nd_range<1>(slots * 16, 16),
+                        LatticeGumbelKernel{cand_, counts_, pred_, succ_, gates, d_scores_, d_cand_ids_, anchor, eff_gumbel}));
+                } else
+#endif
+                {
+                    prof_emit(queue_.parallel_for(sycl::nd_range<1>(slots * 16, 16),
+                        LatticeScoreKernel{cand_, counts_, pred_, succ_, gates, d_scores_, d_cand_ids_, anchor}));
+                }
                 auto read = [&](const auto* device, auto* pinned, auto* fallback, size_t count) {
                     const size_t bytes = count * sizeof(*device);
                     if (pinned) b70::enqueue_pinned_host_store_words(queue_, device, pinned, bytes);
@@ -1798,9 +2198,11 @@ public:
             throw;
         }
         const double start = prof_acc_ ? wall_ms() : 0.0;
+        // LatticeGumbelKernel scores are already temperature-scaled Gumbel log-scores: use eff_gumbel.tree_temp (1.0 default).
+        const float eff_tree_temp = eff_used.active ? eff_used.tree_temp : tree_temp;
         out_plan = build_ddtree_from_lattice(anchor, n_draft, cand_ids_pinned_ ? cand_ids_pinned_ : host_ids_.data(),
                                              scores_pinned_ ? scores_pinned_ : host_scores_.data(),
-                                             tree_nodes, tree_temp, tree_cut, graft_toks, graft_len,
+                                             tree_nodes, eff_tree_temp, tree_cut, graft_toks, graft_len,
                                              wide_adapt_ratio, out_clipped);
         if (prof_acc_) prof_acc_->add_host("df2_host_ddtree", wall_ms() - start);
     }

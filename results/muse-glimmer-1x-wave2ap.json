@@ -1,0 +1,562 @@
+{
+  "wave": "2AP",
+  "date_utc": "2026-12-28",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (BMG-G31, 0000:43:00.0, 32 GiB GDDR6, card 0)",
+  "base_head": "17d99f26f27183e12ca43c7df1882e138678e33d",
+  "scope": "Muse Glimmer 1.5 single-card lane: modified arcane/src/models/{muse_glimmer_dflash.hpp,muse_glimmer_dflash_host.hpp,muse_glimmer_graph.hpp}, new arcane/src/models/muse_glimmer_iq_strip_q8p.hpp, arcane/tests/{test_muse_2ap_gumbel_cpu.cpp,test_muse_2ap_iq_strip_gpu.cpp}, scripts/bench_muse_2ap_abba.py, plus close-out docs/receipts. Zero edits to arcane/include/**, mla_moe_tu.o (source), AGENTS.md, b70_engine.cpp.",
+  "stamps": {
+    "models": "opus=track_a_v1_v2_and_audit_fixes kimi=track_b_and_p1_closure_and_closeout astra=dual_audit_plus_delta_reaudit(headers_0_0) carbon=design_scout_plus_dual_audit_plus_delta_PASS(0_0_5)",
+    "playbook": "updated(playbook/PATTERNS.md, playbook/ANTI-PATTERNS.md)",
+    "verbatim": [
+      "models: opus=track_a_v1_v2_and_audit_fixes kimi=track_b_and_p1_closure_and_closeout astra=dual_audit_plus_delta_reaudit(headers_0_0) carbon=design_scout_plus_dual_audit_plus_delta_PASS(0_0_5)",
+      "playbook: updated(playbook/PATTERNS.md, playbook/ANTI-PATTERNS.md)"
+    ]
+  },
+  "binary": {
+    "sha256": "7559a84fc5fac453e0ba85242b812fe44acb8dab3e789365d44ac457093a23a4",
+    "baseline_sha256_wave_nc7": "9d4a726d491de2ba75f69a06079d88c4522bbf98de92fa2422284ab2369a8dff",
+    "dual_installed_atomic": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "arcane_symlink_intact": true,
+    "on_disk_sha256_reverified": true,
+    "postflight_binary_sha_match": true
+  },
+  "ze_info": {
+    "baseline_ref": "Wave-NC7 9d4a726d...",
+    "images": 69,
+    "images_delta": 1,
+    "kernels": 6334,
+    "kernels_delta": 17,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 17,
+    "private_kernels_delta": 0,
+    "thread_buffer_kernels": 42,
+    "thread_buffer_kernels_delta": 0,
+    "new_or_changed": []
+  },
+  "defaults_and_rollbacks": {
+    "iq_strip": {
+      "env": "B70_MUSE_IQ_STRIP_Q8P",
+      "default": "1",
+      "rollback_value": "0",
+      "rollback_verified": true,
+      "min_m_env": "B70_MUSE_IQ_STRIP_Q8P_MIN_M",
+      "min_m_default": 256,
+      "min_m_parsing": "strict strtol: rejects leading whitespace, trailing chars, ERANGE, v < 2 or v > INT_MAX; falls back to 256 with stderr WARN",
+      "stats_env": "B70_MUSE_IQ_STRIP_STATS",
+      "stats_default": "0",
+      "scope": "Balanced/Speed prompt-chunk prefill only (single card slots_=1, tp_=1, queue==devs_[0].q, !verify_mode_on(), !gather_, quality_.mode != Lossless, M >= min_m, permuted I-quant or K23 DpasKernel eligible). Lossless, verify, decode and multi-slot/TP excluded.",
+      "arithmetic_label": "LOSSY vs Balanced FP16 DPAS by int8 rounding of activations x alone; weights exact (grid integer codes x unrounded FP32 scales). Never used in Lossless.",
+      "types_supported": 10,
+      "types_excluded": [
+        "Q2_K (mins not supported by strip; caller falls back)"
+      ],
+      "extra_vram_bytes": 0,
+      "header_getenv_free": true
+    },
+    "df2_gumbel": {
+      "env": "B70_MUSE_DF2_GUMBEL",
+      "default": "1",
+      "rollback_value": "0",
+      "rollback_verified": true,
+      "stats_env": "B70_MUSE_DF2_GUMBEL_STATS",
+      "stats_default": "0",
+      "pool_env": "B70_MUSE_DF2_GUMBEL_POOL",
+      "pool_default": 64,
+      "pool_range": [
+        16,
+        64
+      ],
+      "proposal_only": true,
+      "zero_ulp_proposal_contract": "Target verification unchanged (0-ULP w.r.t. target output distribution/verification; Lossless token IDs 100% exact vs plain and G0).",
+      "active_condition": "enabled && temp > 0 (finite) && !greedy && !has_rep_penalty && n_banned == 0 && valid top_p/min_p. Inactive at temp=0 / greedy / repetition penalty / banned tokens: runs unchanged non-Gumbel paths (bitwise-identical proposals).",
+      "abs_pos_alignment": "draft slot s uses abs_pos = base_pos + s with base_pos = uint64_t(pos_) (anchor token position), matching target conditioning position pos_ + s (chain m = s and tree parent depth[m] = s), never predicted position pos_ + s + 1",
+      "extra_vram_bytes": 0,
+      "workspace": "USM k_pool=64 top-k via launch_df2_local_topk (Df2TopKKernel) over borrowed dead p.s.attn scratch with byte-bounds and overflow-safe overlap checks; fallback uses preallocated p.topk_keys USM, never sampler::launch_local_topk on the Gumbel path"
+    }
+  },
+  "live_card0_abba": {
+    "main_receipt": {
+      "path": "/tmp/muse_2ap/abba_2ap/run_20261228_170838/receipt.json",
+      "binary_sha256": "7559a84fc5fac453e0ba85242b812fe44acb8dab3e789365d44ac457093a23a4",
+      "pass": false,
+      "overall_ok": false,
+      "elapsed_s": 454.5,
+      "total_new_gpu_faults": 0,
+      "journal_faults": 0,
+      "stderr_faults": 0,
+      "faults_ok": true,
+      "postflight_binary_sha_match": true,
+      "note": "Receipt top-level pass=False ONLY because the golden section asserted n_gen == gen_limit (4) on P4096_prose, which hits its golden EOS at token 1 (gen_tokens=1, eos=True). All other 4 sections (iq_prefill, sampled, ll_parity, rollback) PASS."
+    },
+    "golden_first_run_and_rerun": {
+      "first_run_section_pass": false,
+      "first_run_models": {
+        "UD-Q5_K_XL": {
+          "shas_ok": true,
+          "df2_sha_ok": true,
+          "df2_parity": true,
+          "only_gate_error": "P4096_prose: n_gen=1 != gen_limit=4 (early EOS or short generation)"
+        },
+        "UD-Q4_K_XL": {
+          "shas_ok": true,
+          "df2_sha_ok": true,
+          "df2_parity": true,
+          "only_gate_error": "P4096_prose: n_gen=1 != gen_limit=4 (early EOS or short generation)"
+        }
+      },
+      "fix": "allow_early_eos_jobs={\"P4096_prose\"} in scripts/bench_muse_2ap_abba.py (harness-only change; engine binary unchanged)",
+      "rerun_receipt": "/tmp/muse_2ap/abba_2ap_golden/run_20261228_171836/receipt.json",
+      "rerun_binary_sha256": "7559a84fc5fac453e0ba85242b812fe44acb8dab3e789365d44ac457093a23a4",
+      "rerun_pass": true,
+      "rerun_overall_ok": true,
+      "WAVE_2AP_TRACK_B_PASS": 1,
+      "rerun_total_new_gpu_faults": 0,
+      "rerun_journal_faults": 0,
+      "rerun_stderr_faults": 0,
+      "rerun_models": {
+        "UD-Q5_K_XL": {
+          "pass": true,
+          "shas_ok": true,
+          "df2_sha_ok": true,
+          "df2_parity": true
+        },
+        "UD-Q4_K_XL": {
+          "pass": true,
+          "shas_ok": true,
+          "df2_sha_ok": true,
+          "df2_parity": true
+        }
+      },
+      "golden_sha12_match": {
+        "UD-Q5_K_XL": {
+          "code": "dfddca5525e4",
+          "math": "6b8fa94bc693",
+          "prose": "2876ef1b54c0",
+          "P2048_prose": "72bbf20b2ce6",
+          "P4096_prose": "e3e04cea2f5e",
+          "df2_math": "41873888adcf"
+        }
+      }
+    },
+    "iq_prefill": {
+      "pass": true,
+      "model": "GSQ-RCO-IQ3_XXS",
+      "mode": "balanced",
+      "kv": "f16",
+      "job": "P2048",
+      "prompt_tokens": 2048,
+      "gen_limit": 16,
+      "abba_order": [
+        "0",
+        "1",
+        "1",
+        "0"
+      ],
+      "arithmetic": "balanced_abba(balanced_fp16_dpas/balanced_int8_strip)",
+      "rollback_arithmetic": "balanced_fp16_dpas",
+      "mean0_tok_s": 665.0975,
+      "mean1_tok_s": 1172.2135,
+      "mean0_display": "665.098",
+      "mean1_display": "1,172.214",
+      "ratio": 1.762469,
+      "speedup_display": "1.7625x (+76.25%)",
+      "runs": [
+        {
+          "label": "A0",
+          "flag": "B70_MUSE_IQ_STRIP_Q8P=0",
+          "prefill_tok_s": 665.821,
+          "prefill_ms": 3075.9,
+          "iq_strip_dispatches": 0,
+          "vram_gib": 12.29
+        },
+        {
+          "label": "B0",
+          "flag": "B70_MUSE_IQ_STRIP_Q8P=1",
+          "prefill_tok_s": 1173.8,
+          "prefill_ms": 1744.76,
+          "iq_strip_dispatches": 1140,
+          "vram_gib": 12.29
+        },
+        {
+          "label": "B1",
+          "flag": "B70_MUSE_IQ_STRIP_Q8P=1",
+          "prefill_tok_s": 1170.627,
+          "prefill_ms": 1749.49,
+          "iq_strip_dispatches": 1140,
+          "vram_gib": 12.29
+        },
+        {
+          "label": "A1",
+          "flag": "B70_MUSE_IQ_STRIP_Q8P=0",
+          "prefill_tok_s": 664.374,
+          "prefill_ms": 3082.6,
+          "iq_strip_dispatches": 0,
+          "vram_gib": 12.29
+        }
+      ],
+      "vram_gib_before_after": "12.29 -> 12.29 (0 B extra VRAM)",
+      "arm0_arm3_greedy_sha_equal": true,
+      "within_arm_repeatability": {
+        "a0_eq_a1": true,
+        "b0_eq_b1": true
+      },
+      "rb_equal": true,
+      "rb_equal_receipt_fields": "arm0_arm3_greedy_sha_equal=True, within_arm_repeatability a0_eq_a1/b0_eq_b1=True, and rollback.iq_strip_0_rollback.iq0_sha_equal=True",
+      "sha12_arm0": "a035bd5b990f",
+      "sha12_arm1": "4a3fcd551a13",
+      "cross_arm_sha_note": "Cross-arm SHAs differ (a035bd5b990f vs 4a3fcd551a13) because Balanced int8 activation rounding is lossy vs FP16 DPAS; rollback to =0 restores the exact arm0 SHA and throughput."
+    },
+    "sampled": {
+      "pass": true,
+      "mode": "balanced",
+      "kv": "f16",
+      "spec": 15,
+      "temp": 1.0,
+      "top_p": 0.95,
+      "top_k": 64,
+      "seed": 42,
+      "gen": 128,
+      "abba_order": [
+        "0",
+        "1",
+        "1",
+        "0"
+      ],
+      "gate_basis": "arm gate_ok, per-prompt tok/s > 0, has_draft banner, within-arm repeatability (cross-arm token SHA equality reported separately, never part of the Balanced speed/quality gate)",
+      "models": {
+        "GSQ-RCO-IQ3_XXS": {
+          "pass": true,
+          "arithmetic": "balanced_fp16_dpas",
+          "mean_decode_tok_s_0": 158.034,
+          "mean_decode_tok_s_1": 156.741,
+          "mean_speedup_ratio": 0.991816,
+          "ratio_display": "0.992x",
+          "per_prompt": {
+            "prose": {
+              "mean0": 91.9565,
+              "mean1": 97.1815,
+              "ratio": 1.05682,
+              "display": "+5.7% (91.96->97.18)"
+            },
+            "code": {
+              "mean0": 103.0765,
+              "mean1": 98.29,
+              "ratio": 0.953564,
+              "display": "103.08->98.29 (-4.6%)"
+            },
+            "math": {
+              "mean0": 279.0705,
+              "mean1": 274.752,
+              "ratio": 0.984525,
+              "display": "279.07->274.75 (-1.5%)"
+            }
+          },
+          "vram_gib": "14.11 -> 14.11 (0 B extra VRAM)",
+          "within_arm_repeat_ok": true,
+          "cross_arm_sha_equal": true,
+          "cross_arm_token_sha_equal_vs_g0": {
+            "arm1_vs_g0": true,
+            "arm2_vs_g0": true,
+            "arm3_vs_g0": true
+          }
+        },
+        "UD-Q5_K_XL": {
+          "pass": true,
+          "arithmetic": "balanced_s8_dpas",
+          "mean_decode_tok_s_0": 119.944,
+          "mean_decode_tok_s_1": 120.274,
+          "mean_speedup_ratio": 1.00275,
+          "ratio_display": "1.003x",
+          "per_prompt": {
+            "prose": {
+              "mean0": 74.2835,
+              "mean1": 75.7755,
+              "ratio": 1.020085,
+              "display": "+2.0% (74.28->75.78)"
+            },
+            "code": {
+              "mean0": 105.2955,
+              "mean1": 105.0375,
+              "ratio": 0.99755,
+              "display": "105.30->105.04"
+            },
+            "math": {
+              "mean0": 180.2535,
+              "mean1": 180.009,
+              "ratio": 0.998644,
+              "display": "180.25->180.01"
+            }
+          },
+          "vram_gib": "22.63 -> 22.63 (0 B extra VRAM)",
+          "within_arm_repeat_ok": true,
+          "cross_arm_sha_equal": false,
+          "cross_arm_token_sha_equal_vs_g0": {
+            "arm1_vs_g0": false,
+            "arm2_vs_g0": false,
+            "arm3_vs_g0": true
+          },
+          "cross_arm_sha_note": "GUMBEL=1 arms (arm1/arm2) differ from GUMBEL=0 arm0 in Balanced s8_dpas (proposal changes alter non-0-ULP verify shapes); GUMBEL=0 rollback arm3 matches arm0 exactly and within-arm repeats match."
+        }
+      }
+    },
+    "ll_parity": {
+      "pass": true,
+      "mode": "lossless",
+      "kv": "f16",
+      "chain_k": 3,
+      "temp": 1.0,
+      "top_p": 0.95,
+      "top_k": 64,
+      "seed": 42,
+      "gen": 128,
+      "parity": "plain == df2(g1) == df2(g0), 100% exact token SHA match on all 3 prompts for both models",
+      "models": {
+        "UD-Q5_K_XL": {
+          "pass": true,
+          "plain_eq_df2_gumbel1_sha": true,
+          "plain_eq_df2_gumbel0_sha": true,
+          "vram_plain_no_draft_gib": 20.81,
+          "vram_df2_g0_g1_gib": "22.63 -> 22.63 (0 B extra VRAM from Gumbel)",
+          "steps_g0_to_g1_total_3_jobs": "129 -> 123 (-4.7%)",
+          "df2_stats_all_g0": [
+            43,
+            34,
+            52
+          ],
+          "df2_stats_all_g1": [
+            41,
+            36,
+            46
+          ],
+          "prose_steps_g0_to_g1": "52 -> 46",
+          "prose_tok_per_step_g0_to_g1": "2.44 -> 2.76 (+13.1%; exact 2.4423 -> 2.7609)",
+          "prose_decode_tok_s_g0_to_g1": "47.247 -> 53.336 (+12.9%)",
+          "code_decode_tok_s_g1_vs_g0": "56.945 -> 59.651",
+          "math_decode_tok_s_g1_vs_g0": "72.003 -> 67.999",
+          "shas": {
+            "code": "47b44573ec21fc10055cc8a86f3a1056e2cf3e0c02fd4a5a789fb920a9b5a5af",
+            "math": "298a1f37c1b1cd64c296b6ead37e6c8113de47df75744debb3d3b0f0d4dbe165",
+            "prose": "18bb7f79813fac76f4dbf37d0a33631777a0c45bb463adaccee716cf531b6458"
+          },
+          "gumbel_dispatches_g1_per_prompt": [
+            41,
+            36,
+            45
+          ]
+        },
+        "GSQ-RCO-IQ3_XXS": {
+          "pass": true,
+          "plain_eq_df2_gumbel1_sha": true,
+          "plain_eq_df2_gumbel0_sha": true,
+          "vram_plain_no_draft_gib": 12.29,
+          "vram_df2_g0_g1_gib": "14.11 -> 14.11 (0 B extra VRAM from Gumbel)",
+          "steps_g0_to_g1_total_3_jobs": "132 -> 124 (-6.1%)",
+          "df2_stats_all_g0": [
+            45,
+            35,
+            52
+          ],
+          "df2_stats_all_g1": [
+            43,
+            34,
+            47
+          ],
+          "prose_steps_g0_to_g1": "52 -> 47",
+          "prose_tok_per_step_g0_to_g1": "2.44 -> 2.70 (+10.7%; exact 2.4423 -> 2.7021)",
+          "prose_decode_tok_s_g0_to_g1": "54.131 -> 59.93 (+10.7%)",
+          "code_decode_tok_s_g1_vs_g0": "61.081 -> 63.2",
+          "math_decode_tok_s_g1_vs_g0": "81.074 -> 81.929",
+          "shas": {
+            "code": "f078659106c3d2e2b56e3591ce90e1b35a758b1faf3c350c0abea03dc2db4696",
+            "math": "d9be457def7d59f91b28de4e0bae206d6927d60783cd8bf3fbc489d58774f7f5",
+            "prose": "8becc48829c0ef7982de7d829703045bd1f550d82d657090e367ef11f26bd550"
+          },
+          "gumbel_dispatches_g1_per_prompt": [
+            43,
+            34,
+            46
+          ]
+        }
+      }
+    },
+    "rollback": {
+      "pass": true,
+      "checks": {
+        "gumbel0_greedy_golden_UD-Q5_K_XL": true,
+        "gumbel0_greedy_golden_UD-Q4_K_XL": true,
+        "gumbel0_rollback_matches_g0": true,
+        "iq_strip_0_rollback": true
+      }
+    }
+  },
+  "b70_prof": {
+    "prefill_before_log": "/tmp/muse_2ap/prof_iq3_p2048.log",
+    "prefill_after_log": "/tmp/muse_2ap/prof_iq3_p2048_after.log",
+    "model_job": "GSQ-RCO-IQ3_XXS P2048 (2461 tokens, 5 steps, 492.20 tok/step)",
+    "buckets_ms_per_step": {
+      "gate_up": {
+        "before": 373.775,
+        "after": 203.372,
+        "speedup": "1.84x",
+        "launches_per_step_before_after": "156.0 -> 4060.0",
+        "user_prompt_launches_after": 4060
+      },
+      "down": {
+        "before": 198.126,
+        "after": 100.954,
+        "speedup": "1.96x",
+        "launches_per_step_before_after": "52.0 -> 1972.0",
+        "user_prompt_launches_after": 1972
+      },
+      "qkv_gate": {
+        "before": 81.891,
+        "after": 48.09,
+        "speedup": "1.70x",
+        "launches_per_step_before_after": "211.0 -> 1099.0",
+        "user_prompt_launches_after": 1099
+      },
+      "wo": {
+        "before": 41.191,
+        "after": 18.318,
+        "speedup": "2.25x",
+        "launches_per_step_before_after": "53.0 -> 453.0",
+        "user_prompt_launches_after": 453
+      },
+      "four_gemms_total": {
+        "before": 694.983,
+        "after": 370.734,
+        "speedup": "1.87x",
+        "delta_ms": -324.249
+      }
+    },
+    "prefill_wall_under_b70_prof": "664.0 -> 1040.8 tok/s (2461 tok in 3706.13 -> 2364.54 ms)",
+    "prefill_wall_ms_per_step": "735.460 -> 412.094 ms/step",
+    "prefill_gpu_busy_pct": "98.4% -> 96.2%",
+    "iq_strip_dispatches_total_after": 1425,
+    "new_faults": 0,
+    "sampled_df2_after_log": "/tmp/muse_2ap/prof_iq3_sampled_df2_after.log",
+    "sampled_df2_before_log": "/tmp/muse_2ap/prof_iq3_bal_df2.log",
+    "sampled_decode_muse_decode": {
+      "df2_draft_ms_per_step_after": 4.951,
+      "df2_draft_ms_per_step_before_bal_df2": 5.153,
+      "df2_topk_ms_per_step_after": 0.258,
+      "df2_topk_ms_per_step_before": 0.114,
+      "qkv_gate_to_qkv_gate_idle_gap_ms_per_step_after": 4.643,
+      "qkv_gate_to_qkv_gate_idle_gap_ms_per_step_before_bal_df2": 7.66,
+      "df2_gumbel_stats_dispatches": 16
+    }
+  },
+  "standalone_gates": {
+    "test_muse_2ap_iq_strip_gpu": {
+      "source": "arcane/tests/test_muse_2ap_iq_strip_gpu.cpp",
+      "binary": "test_iq_strip_v3",
+      "raw_log": "/home/steve/.gemini/antigravity/brain/6d3a5d8c-e332-499b-a77c-03f4813560c0/.system_generated/steps/19343/output.txt",
+      "compile_flags": "-O2 -std=c++20 -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -fsycl-targets=intel_gpu_bmg_g31",
+      "kernels": "22/22",
+      "spills_private_thread_buffer": "0/0/0",
+      "cli_fail_closed": "OK: --type 6 rejected; OK: empty --only rejected",
+      "guards": "1101/1101 (checks=1101 failures=0 PASS)",
+      "exact": "1951/1951 (checks=1951 failures=0 PASS; integer x in [-127,127] exact in int8, weight codes x scales exact vs FP64 sums of exact FP32 weights, relL2 3.504e-08..6.401e-07, gate <= 1e-6)",
+      "parity": "1373/1373 (checks=1373 failures=0 PASS; gaussian x rounded to int8, relL2 6.200e-03..6.421e-03 vs FP64 oracle, gate 1e-2; FP16 DpasKernel beside it at M=512 relL2 2.070e-04..2.090e-04)",
+      "bench": "4752/4752 (checks=4752 failures=0 PASS; also checks wide 16x32 and tall 32x16 tiles produce identical bits)",
+      "bench_baseline": "ABBA vs shipped DpasKernel as launch_fast_dpas() takes it (2 teams, wide_rows(t) rows: <32,2> for IQ4_XS and Q3_K, <16,2> for other benched types); honest production baseline",
+      "m512_warm_combined_speedup": "1.99x",
+      "m512_warm_per_type_by_shape": {
+        "N=19968_K=6656": {
+          "IQ3_S": 2.25,
+          "IQ3_XXS": 2.13,
+          "IQ2_S": 1.41,
+          "IQ4_XS": 2.39,
+          "Q3_K": 2.22,
+          "IQ1_S": 2.31
+        },
+        "N=6656_K=19968": {
+          "IQ3_S": 2.03,
+          "IQ3_XXS": 1.93,
+          "IQ2_S": 1.35,
+          "IQ4_XS": 2.21,
+          "Q3_K": 2.17,
+          "IQ1_S": 2.0
+        },
+        "N=4096_K=6656": {
+          "IQ3_S": 2.15,
+          "IQ3_XXS": 2.05,
+          "IQ2_S": 1.4,
+          "IQ4_XS": 2.28,
+          "Q3_K": 2.1,
+          "IQ1_S": 2.15
+        },
+        "N=6656_K=4096": {
+          "IQ3_S": 2.23,
+          "IQ3_XXS": 2.1,
+          "IQ2_S": 1.41,
+          "IQ4_XS": 2.24,
+          "Q3_K": 1.98,
+          "IQ1_S": 2.26
+        }
+      },
+      "shape_notes": "M=512 warm non-two-scale range is 1.93x-2.39x across all 4 shapes (IQ2_S two_scales with K/16 scales and 2 DPAS per 32 K is 1.35x-1.41x). M=256 warm range 1.09x-1.49x. M=188 stays on DpasKernel in the graph (min_m=256); standalone M=188 warm ratios 1.03x-1.21x. Types Q2_0, IQ1_M, IQ2_XS, IQ2_XXS print explicit SKIPPED lines for bench in this standalone test (no DpasKernel instantiated in the test for them) and --only bench on them exits 2 fail-closed.",
+      "new_faults": 0,
+      "journal_faults_before_after": "4499 -> 4499"
+    },
+    "test_muse_2ap_gumbel_cpu": {
+      "source": "arcane/tests/test_muse_2ap_gumbel_cpu.cpp",
+      "flags": "-O2 -std=c++20 -Wall -Wextra -Werror",
+      "result": "PASS checks=5347 failures=0"
+    },
+    "bench_muse_2ap_abba_self_test": {
+      "script": "scripts/bench_muse_2ap_abba.py",
+      "result": "SELF_TEST checks=147 failures=0"
+    },
+    "arcane_kernel_gate_env_check": {
+      "command": "python3 arcane/tests/arcane_kernel_gate.py env-check --strict-allowlist",
+      "ok": true,
+      "scanned": 86,
+      "violations": [],
+      "stale_allowlist": [],
+      "reverified_in_closeout": true
+    }
+  },
+  "audits": {
+    "initial": {
+      "carbon_pro": "BLOCK (0/4/10)",
+      "codex_astra_6_3_high": "BLOCK (0/9/11)"
+    },
+    "reaudit": {
+      "carbon_pro": "BLOCK (0/3/6)",
+      "codex_astra_6_3_high": "BLOCK (0/7/8)"
+    },
+    "final_delta_reaudit": {
+      "carbon_pro": "PASS (0/0/5)",
+      "codex_astra_6_3_high": "0/0 on ALL C++/SYCL/GPU headers & tests; BLOCK (0/4/2) solely for 4 Python-only P1s (+ 2 P2s) in scripts/bench_muse_2ap_abba.py",
+      "astra_python_p1s": [
+        "worker reaping unguaranteed (final kill/wait failures swallowed before clearing self.proc)",
+        "delayed-fault cursor gap (campaign check preceded arm_cursor acquisition)",
+        "dispatch evidence covered only final request (gds[-1]/recs[-1] instead of all measured requests)",
+        "matched G0 rollback omitted B70_MUSE_DF2_GUMBEL_STATS=1 (want_gdisp None)"
+      ],
+      "astra_python_p2s": [
+        "latched journal fault counts could disappear from final receipt on abort handler",
+        "--self-test returned before validating --cards and --timeout-s"
+      ],
+      "resolution": "All 4 Python P1s and both P2s fixed in scripts/bench_muse_2ap_abba.py and re-verified via SELF_TEST checks=147 failures=0 plus live full ABBA and golden rerun receipts on binary 7559a84f... (no engine relink needed).",
+      "astra_delta_log": "/tmp/muse_2ap/astra_delta_audit.log"
+    }
+  },
+  "playbook_curation": {
+    "patterns_added": [
+      "On-the-Fly INT8 Weight-Strip Unpack + L2-Bounded K-Chunking (<= 14 MiB) + Wide 16x32 Tile",
+      "Shared-Seed philox_gumbel Speculative Proposal Alignment"
+    ],
+    "anti_patterns_added": [
+      "Unchunked Strip Unpack Thrashing 24 MiB L2 + MT=4 Low Occupancy",
+      "Hidden Per-Step sycl::buffer Allocation in sampler::launch_local_topk",
+      "Shared-Seed Gumbel Pool Overhead vs DDTree Coverage on Low-Entropy Balanced Decode"
+    ]
+  }
+}

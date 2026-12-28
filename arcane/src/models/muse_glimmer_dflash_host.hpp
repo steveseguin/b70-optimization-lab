@@ -333,6 +333,184 @@ inline int parse_df2_shortlist(const char* s) {
     return int(v / 64 * 64);
 }
 
+// Wave-2AP Track B: shared-seed Gumbel DFlash-2 drafting (proposal-only; target verification is unchanged).
+//
+// Verified abs_pos alignment (muse_glimmer_graph.hpp forward()/sample tail around lines 5098 and 5120-5124):
+//   * pos_ is the sequence position where tokens[0] is written (commit() advances pos_ by n AFTER forward()).
+//   * In decode_step_mtp, cur (the anchor token) sits at sequence position pos_ (prompt of P tokens commits
+//     indices 0..P-1 and leaves pos_ = P; prefill sampled cur at conditioning abs_pos = P - 1 = pos_ - 1).
+//     Verify feeds inputs = [cur, draft_0, ..., draft_{n-1}] with tokens[m] at sequence position pos_ + m,
+//     so draft slot s (0 .. proposals-1, inputs[s+1]) is at sequence position pos_ + 1 + s and is predicted
+//     by target conditioning row m = s (non-tree) or by its parent row m with tree->depth[m] == s (tree).
+//   * Target verify samples row m with positions[m] = pos_ + m (non-tree) or positions[m] = pos_ + depth
+//     (tree, muse_glimmer_graph.hpp ~5155). For draft slot s that conditioning row has m/depth = s, so target
+//     Gumbel noise uses abs_pos = pos_ + s (conditioning token position, never the predicted index pos_ + s + 1).
+//   * Therefore draft slot s MUST use abs_pos = base_pos + s with base_pos = uint64_t(pos) == uint64_t(pos_)
+//     (position of anchor cur). Slot s's noise is sampler::philox_gumbel(seed, base_pos + s, id).
+//
+// `inv_temp` is 1 / target temperature (used as (L - gmax) * inv_temp, matching sampler::gumbel_score).
+// `tree_temp` is the temperature passed to build_ddtree_from_lattice when `active` (default 1.0 because
+// LatticeGumbelKernel's scores are already temperature-scaled Gumbel log-scores z).
+struct Df2GumbelParams {
+    bool active = false;
+    float inv_temp = 1.f, top_p = 1.f, min_p = 0.f;
+    int top_k = 0;
+    uint64_t seed = 0;
+    uint64_t base_pos = 0;
+    int pool_k = 64;
+    float tree_temp = 1.f;
+};
+
+// Active iff enabled && temp > 0 && !greedy && !has_rep_penalty && n_banned == 0 (plus finite temp/inv_temp).
+// When inactive, callers run the unchanged non-Gumbel code paths (bitwise-identical proposals).
+inline Df2GumbelParams make_df2_gumbel_params(bool enabled, float temp, float top_p, int top_k,
+                                             float min_p, uint64_t seed, uint64_t base_pos,
+                                             bool greedy, bool has_rep_penalty, int n_banned,
+                                             int pool_k = 64, float tree_temp = 1.f) {
+    Df2GumbelParams g{};
+    const bool temp_ok = std::isfinite(temp) && temp > 0.f;
+    const float inv_temp = temp_ok ? 1.f / temp : 1.f;
+    const bool top_p_ok = std::isfinite(top_p) && top_p > 0.f && top_p <= 1.f;
+    const bool min_p_ok = std::isfinite(min_p) && min_p >= 0.f && min_p < 1.f;
+    g.active = enabled && temp_ok && std::isfinite(inv_temp) && top_p_ok && min_p_ok &&
+               !greedy && !has_rep_penalty && n_banned == 0;
+    g.inv_temp = std::isfinite(inv_temp) ? inv_temp : 1.f;
+    g.top_p = top_p_ok ? top_p : 1.f;
+    g.min_p = min_p_ok ? min_p : 0.f;
+    g.top_k = top_k;
+    g.seed = seed;
+    g.base_pos = base_pos;
+    g.pool_k = pool_k;
+    g.tree_temp = (std::isfinite(tree_temp) && tree_temp > 0.f) ? tree_temp : 1.f;
+    return g;
+}
+
+// Widened unary pool width K_pool for the full-logits selector: clamp(top_k > 0 ? top_k : pool_k, 16, 64).
+inline int df2_gumbel_pool_width(const Df2GumbelParams& g) noexcept {
+    return std::clamp(g.top_k > 0 ? g.top_k : g.pool_k, 16, 64);
+}
+
+// Shared abs_pos formula for draft slot s (0 .. proposals-1): base_pos + s (= pos_ + s).
+inline uint64_t df2_gumbel_slot_abs_pos(const Df2GumbelParams& g, int slot) noexcept {
+    return g.base_pos + uint64_t(slot);
+}
+
+// Env value parsers (pure const char* in/out; callers in muse_glimmer_graph.hpp supply std::getenv).
+inline bool parse_df2_gumbel_enabled(const char* v) {
+    if (!v || !*v) return true;
+    std::string s(v);
+    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s == "1" || s == "true" || s == "on" || s == "yes";
+}
+
+inline int parse_df2_gumbel_pool(const char* v) {
+    if (!v || !*v || std::isspace(static_cast<unsigned char>(*v))) return 64;
+    char* end = nullptr;
+    errno = 0;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || errno == ERANGE || n <= 0) return 64;
+    if (n < 16) return 16;
+    if (n > 64) return 64;
+    return int(n);
+}
+
+inline float parse_df2_gumbel_temp(const char* v) {
+    constexpr float kDefault = 1.0f;
+    if (!v || !*v || std::isspace(static_cast<unsigned char>(*v))) return kDefault;
+    char* end = nullptr;
+    errno = 0;
+    const float t = std::strtof(v, &end);
+    if (end == v || *end != '\0' || errno == ERANGE || !std::isfinite(t) || t <= 0.f) return kDefault;
+    return t;
+}
+
+// Host reference for pool truncation + shared-seed Gumbel selection (used by CPU tests; device kernels in
+// muse_glimmer_dflash.hpp apply the identical rules with sampler::det_expf / mass_q / philox_gumbel).
+// pool[0 .. n_pool) is ordered by (logit desc, id asc). Writes up to out_cap selected candidates carrying
+// their RAW logit L into out and returns how many were written. kept_flags (if non-null, >= n_pool bytes)
+// receives 1 for pool entries surviving top_k/top_p/min_p truncation BEFORE Gumbel noise, else 0.
+// When !g.active, copies pool[0 .. min(n_pool, out_cap)) verbatim (identical raw greedy order).
+// Self-contained fixed-point formulas mirror xe2_sampler.hpp (canon_logit / rel_weight / mass_q / top_p_target)
+// without requiring SYCL or xe2_sampler.hpp in standalone host-only translation units.
+template <class CandT, class ExpFn, class GumbelFn>
+int df2_gumbel_select_pool(const CandT* pool, int n_pool, const Df2GumbelParams& g, uint64_t abs_pos,
+                           CandT* out, int out_cap, ExpFn exp_fn, GumbelFn gumbel_fn,
+                           uint8_t* kept_flags = nullptr) {
+    if (!pool || !out || n_pool <= 0 || out_cap <= 0) return 0;
+    if (!g.active) {
+        const int n = std::min(n_pool, out_cap);
+        for (int j = 0; j < n; ++j) out[j] = pool[j];
+        return n;
+    }
+    constexpr float kMassScale = 1099511627776.0f;   // sampler::kMassScale = 2^40
+    const auto canon_logit = [](float v) noexcept -> float {
+        return std::isfinite(v) ? v + 0.0f : -std::numeric_limits<float>::infinity();
+    };
+    const auto mass_q = [](float e) noexcept -> uint64_t {
+        return (e > 0.f && std::isfinite(e)) ? uint64_t(e * kMassScale) : 0ull;
+    };
+
+    float gmax = -std::numeric_limits<float>::infinity();
+    for (int j = 0; j < n_pool; ++j) {
+        const float L = canon_logit(pool[j].logit);
+        if (std::isfinite(L) && L > gmax) gmax = L;
+    }
+    if (!std::isfinite(gmax)) return 0;
+
+    std::vector<float> rel_w(size_t(n_pool), 0.f);
+    std::vector<uint64_t> mq(size_t(n_pool), 0ull);
+    uint64_t total_mass = 0;
+    for (int j = 0; j < n_pool; ++j) {
+        const float L = canon_logit(pool[j].logit);
+        if (!std::isfinite(L)) continue;   // live underflowed logits stay eligible; only non-finite is dead
+        const float e = exp_fn((L - gmax) * g.inv_temp);
+        rel_w[size_t(j)] = e;
+        mq[size_t(j)] = mass_q(e);
+        total_mass += mq[size_t(j)];
+    }
+    const uint64_t tp_target = [&]() -> uint64_t {
+        if (!(g.top_p < 1.f) || total_mass == 0) return ~0ull;
+        const uint64_t t = uint64_t(double(total_mass) * double(g.top_p));
+        return t == 0 ? 1ull : t;
+    }();
+
+    std::vector<uint8_t> keep(size_t(n_pool), 0);
+    uint64_t before = 0;
+    for (int j = 0; j < n_pool; ++j) {
+        const float L = canon_logit(pool[j].logit);
+        bool ok = std::isfinite(L);
+        if (ok && g.top_k > 0 && j >= g.top_k) ok = false;
+        if (ok && g.min_p > 0.f && !(rel_w[size_t(j)] >= g.min_p)) ok = false;
+        if (ok && g.top_p < 1.f && total_mass > 0 && !(before < tp_target)) ok = false;
+        if (ok) keep[size_t(j)] = 1;
+        before += mq[size_t(j)];
+        if (kept_flags) kept_flags[j] = keep[size_t(j)];
+    }
+
+    int written = 0;
+    std::vector<uint8_t> used(size_t(n_pool), 0);
+    while (written < out_cap) {
+        int best = -1;
+        float best_z = -std::numeric_limits<float>::infinity();
+        for (int j = 0; j < n_pool; ++j) {
+            if (!keep[size_t(j)] || used[size_t(j)]) continue;
+            const float L = canon_logit(pool[j].logit);
+            const float z = (L - gmax) * g.inv_temp + gumbel_fn(g.seed, abs_pos, pool[j].id);
+            if (!std::isfinite(z)) continue;   // sampler::live_logit(z) gate on device
+            if (best < 0 || z > best_z || (z == best_z && pool[j].id < pool[size_t(best)].id)) {
+                best = j;
+                best_z = z;
+            }
+        }
+        if (best < 0) break;
+        used[size_t(best)] = 1;
+        out[written].logit = canon_logit(pool[size_t(best)].logit);   // raw L alongside for lattice refinement
+        out[written].id = pool[size_t(best)].id;
+        ++written;
+    }
+    return written;
+}
+
 inline int parse_ddtree_nodes(const char* s) {
     if (!s || !*s) return 0;
     constexpr const char* error = "Muse: B70_MUSE_DDTREE_NODES must be in [1,15]";
