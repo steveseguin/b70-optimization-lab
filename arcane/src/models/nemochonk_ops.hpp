@@ -1172,6 +1172,82 @@ struct MqaKernel : KernelBase {
     }
 };
 
+// Wave-NC6 Lever 2B: one pass over streams computing two weighted sums and their RMS norms in verbatim join_lanes order.
+struct HcRead2NormKernel : KernelBase {
+    const float *streams, *w1, *norm1, *w2, *norm2; float *out1, *out2; int D; float eps; LocalF slm;
+    HcRead2NormKernel(const float* s, const float* a, const float* n1, const float* b, const float* n2,
+                      float* o1, float* o2, int d, float e, LocalF l)
+        : streams(s), w1(a), norm1(n1), w2(b), norm2(n2), out1(o1), out2(o2), D(d), eps(e), slm(l) {}
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t m = it.get_global_id(0);
+        const int lane = static_cast<int>(it.get_local_id(1));
+        const float* s = streams + m * kStreams * D;
+        float* o1 = out1 + m * D;
+        float* o2 = out2 + m * D;
+        const float w10 = w1[0], w11 = w1[1], w12 = w1[2];
+        const float w20 = w2[0], w21 = w2[1], w22 = w2[2];
+        float acc1 = 0.0f, acc2 = 0.0f;
+        for (int d = lane; d < D; d += kLanes) {
+            const float s0 = s[d], s1 = s[D + d], s2 = s[2 * D + d];
+            const float v1 = w10 * s0 + w11 * s1 + w12 * s2;
+            const float v2 = w20 * s0 + w21 * s1 + w22 * s2;
+            o1[d] = v1;
+            o2[d] = v2;
+            acc1 += v1 * v1;
+            acc2 += v2 * v2;
+        }
+        const float sum1 = join_lanes(it, slm, 0, acc1);
+        const float sum2 = join_lanes(it, slm, kLanes, acc2);
+        const float scale1 = 1.0f / nc_sqrt(sum1 / static_cast<float>(D) + eps);
+        const float scale2 = 1.0f / nc_sqrt(sum2 / static_cast<float>(D) + eps);
+        for (int d = lane; d < D; d += kLanes) {
+            o1[d] = (o1[d] * scale1) * norm1[d];
+            o2[d] = (o2[d] * scale2) * norm2[d];
+        }
+    }
+};
+
+// Wave-NC6 Lever 2B: hc_write followed by ffn hc_read_norm. Column d of the write depends only on column d of the old
+// streams and u, and column d of the read depends only on column d of the just-written streams, so each lane keeps the
+// three updated stream values in registers and reads/writes only its own columns. Exact u == out aliasing is race-free
+// (same row pitch E; each lane reads its u[d] before writing o[d]), but u overlapping streams is NOT safe (stream row
+// pitch 3*E != u row pitch E for M >= 2) and is rejected by the launcher. FP32 order matches HcWrite + HcReadNorm.
+struct HcWriteReadNormKernel : KernelBase {
+    float* streams; const float *mix, *write_w, *u, *read_w, *ffn_norm; float* out; int D; float eps; LocalF slm;
+    HcWriteReadNormKernel(float* s, const float* mx, const float* ww, const float* u_, const float* rw,
+                          const float* fn, float* o, int d, float e, LocalF l)
+        : streams(s), mix(mx), write_w(ww), u(u_), read_w(rw), ffn_norm(fn), out(o), D(d), eps(e), slm(l) {}
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t m = it.get_global_id(0);
+        const int lane = static_cast<int>(it.get_local_id(1));
+        float* s_base = streams + m * kStreams * D;
+        const float* u_row = u + m * D;
+        float* o = out + m * D;
+        const float m0 = mix[0], m1 = mix[1], m2 = mix[2];
+        const float m3 = mix[3], m4 = mix[4], m5 = mix[5];
+        const float m6 = mix[6], m7 = mix[7], m8 = mix[8];
+        const float w0 = write_w[0], w1 = write_w[1], w2 = write_w[2];
+        const float r0 = read_w[0], r1 = read_w[1], r2 = read_w[2];
+        float acc = 0.0f;
+        for (int d = lane; d < D; d += kLanes) {
+            float* s = s_base + d;
+            const float a = s[0], b = s[D], c = s[2 * D], x = u_row[d];
+            const float s0 = ((m0 * a + m1 * b) + m2 * c) + w0 * x;
+            const float s1 = ((m3 * a + m4 * b) + m5 * c) + w1 * x;
+            const float s2 = ((m6 * a + m7 * b) + m8 * c) + w2 * x;
+            s[0] = s0;
+            s[D] = s1;
+            s[2 * D] = s2;
+            const float v = r0 * s0 + r1 * s1 + r2 * s2;
+            o[d] = v;
+            acc += v * v;
+        }
+        const float sum = join_lanes(it, slm, 0, acc);
+        const float scale = 1.0f / nc_sqrt(sum / static_cast<float>(D) + eps);
+        for (int d = lane; d < D; d += kLanes) o[d] = (o[d] * scale) * ffn_norm[d];
+    }
+};
+
 // Every work-item ranks its eight experts against all 512: rank < 10 is the slot in the routed list. Non-finite scores have
 // no unique ranks, so the work-group agrees on them first and then writes ids = -1, weights = 0.
 // groups (optional) [M][10]: the same routes as one-job groups of the xetile16 expert kernels, job m * 10 + rank. For weights
@@ -1221,6 +1297,99 @@ struct RouteKernel : KernelBase {
         for (int r = 0; r < kExpertsUsed; ++r) sum += slm[2 * kExperts + r];
         sum = sum > 1e-12f ? sum : 1e-12f;
         wts[m * kExpertsUsed + lane] = (slm[2 * kExperts + lane] / sum) * kRoutedScale;
+    }
+};
+
+// Wave-NC6 Lever 2C: exact 0-ULP top-10 router. Each lane owns the 8 experts e = lane, lane+64, ..., lane+448 and its
+// current best in two registers; 10 rounds find the exact global routes_before maximum over the 64 lane bests via
+// ping-pong SLM max-reduction trees (no shuffles/broadcasts, no local arrays, 7 barriers/round, <=7 merges/lane/round).
+struct FastRouteKernel : KernelBase {
+    const float *logits, *bias; int32_t* ids; float* wts; LocalF slm; ExpertGroup* groups;
+    // slm: 512 sel + 512 p + two ping-pong (64 values + 64 ids) trees + 10 top p + 1 winner slot + 64 bad flags
+    static constexpr int kBestV = 2 * kExperts, kBestI = kBestV + 2 * kLanes, kTopP = kBestI + 2 * kLanes;
+    static constexpr int kBadF = kTopP + kExpertsUsed + 1, kSlm = kBadF + kLanes;
+    FastRouteKernel(const float* l, const float* b, int32_t* i, float* w, LocalF s, ExpertGroup* g = nullptr)
+        : logits(l), bias(b), ids(i), wts(w), slm(s), groups(g) {}
+    void operator()(sycl::nd_item<2> it) const {
+        const size_t m = it.get_global_id(0);
+        const int lane = static_cast<int>(it.get_local_id(1));
+        bool bad = false;
+        for (int e = lane; e < kExperts; e += kLanes) {
+            const float p = nc_sigmoid(logits[m * kExperts + e]), sel = p + bias[e];
+            bad = bad || !nc_finite(p) || !nc_finite(sel);
+            slm[e] = sel;
+            slm[kExperts + e] = p;
+        }
+        slm[kBadF + lane] = bad ? 1.0f : 0.0f;
+        sycl::group_barrier(it.get_group());
+        for (int l = 0; l < kLanes; ++l) bad = bad || slm[kBadF + l] != 0.0f;
+        if (bad) {
+            if (lane < kExpertsUsed) {
+                const size_t at = m * kExpertsUsed + lane;
+                ids[at] = -1;
+                wts[at] = 0.0f;
+                if (groups) groups[at] = ExpertGroup{.slot = 0, .job_start = int32_t(at), .count = 1};
+            }
+            return;
+        }
+        int best_e = lane;
+        float best_v = slm[lane];
+        for (int e = lane + kLanes; e < kExperts; e += kLanes) {
+            const float v = slm[e];
+            if (routes_before(v, e, best_v, best_e)) { best_v = v; best_e = e; }
+        }
+        // Ping-pong 64-entry SLM reduction trees: kBestV (val[64] + id[64]) and kBestI (val[64] + id[64]).
+        for (int r = 0; r < kExpertsUsed; ++r) {
+            slm[kBestV + lane] = best_v;
+            slm[kBestV + kLanes + lane] = static_cast<float>(best_e);
+            sycl::group_barrier(it.get_group());
+            int src = kBestV, dst = kBestI;
+            for (int step = 32; step >= 2; step >>= 1) {
+                if (lane < step) {
+                    const int o = lane + step;
+                    float mv = slm[src + lane], pv = slm[src + o];
+                    int me = static_cast<int>(slm[src + kLanes + lane]), pe = static_cast<int>(slm[src + kLanes + o]);
+                    if (routes_before(pv, pe, mv, me)) { mv = pv; me = pe; }
+                    slm[dst + lane] = mv;
+                    slm[dst + kLanes + lane] = static_cast<float>(me);
+                }
+                std::swap(src, dst);
+                sycl::group_barrier(it.get_group());
+            }
+            // src now holds the top-2 candidates at entries 0 and 1.
+            if (lane == 0) {
+                const float mv = slm[src], pv = slm[src + 1];
+                const int me = static_cast<int>(slm[src + kLanes]), pe = static_cast<int>(slm[src + kLanes + 1]);
+                const int win = routes_before(pv, pe, mv, me) ? pe : me;
+                slm[kTopP + kExpertsUsed] = static_cast<float>(win);   // dedicated winner slot (kBadF - 1)
+            }
+            sycl::group_barrier(it.get_group());
+            const int ge = static_cast<int>(slm[kTopP + kExpertsUsed]);
+            const float gp = slm[kExperts + ge];
+            if (lane == r) {
+                const size_t at = m * kExpertsUsed + r;
+                ids[at] = ge;
+                slm[kTopP + r] = gp;
+                if (groups) groups[at] = ExpertGroup{.slot = ge + 1, .job_start = int32_t(at), .count = 1};
+            }
+            if (lane == (ge & (kLanes - 1))) {
+                slm[ge] = std::bit_cast<float>(0xFF800000u);
+                int nb_e = lane;
+                float nb_v = slm[lane];
+                for (int e = lane + kLanes; e < kExperts; e += kLanes) {
+                    const float v = slm[e];
+                    if (routes_before(v, e, nb_v, nb_e)) { nb_v = v; nb_e = e; }
+                }
+                best_v = nb_v;
+                best_e = nb_e;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (lane >= kExpertsUsed) return;
+        float sum = 0.0f;
+        for (int r = 0; r < kExpertsUsed; ++r) sum += slm[kTopP + r];
+        sum = sum > 1e-12f ? sum : 1e-12f;
+        wts[m * kExpertsUsed + lane] = (slm[kTopP + lane] / sum) * kRoutedScale;
     }
 };
 
@@ -1375,8 +1544,9 @@ template <int MT> struct ExpertUpXeTile16Kernel : KernelBase {
 };
 
 // y [out][768] = down[slot] @ h
-template <int MT> struct ExpertDownXeTile16Kernel : KernelBase {
+template <int MT, int SGWG = 4> struct ExpertDownXeTile16Kernel : KernelBase {
     static_assert(MT == 1 || MT == 2 || MT == 4 || MT == 8);
+    static_assert(SGWG == 1 || SGWG == 2 || SGWG == 4);
     const uint32_t* packed; const ExpertJob* jobs; const ExpertGroup* groups; const float* h; float* y;
     ExpertDownXeTile16Kernel(const uint32_t* p, const ExpertJob* j, const ExpertGroup* g, const float* h_, float* y_)
         : packed(p), jobs(j), groups(g), h(h_), y(y_) {}
@@ -1384,7 +1554,7 @@ template <int MT> struct ExpertDownXeTile16Kernel : KernelBase {
         constexpr int tiles = kExpertFF / xt::kTileCols;
         const auto sg = it.get_sub_group();
         const ExpertGroup g = groups[it.get_group(0)];
-        const size_t band = it.get_group(1) * (kLanes / kSimd) + sg.get_group_linear_id(), row = band * kSimd + sg.get_local_linear_id();
+        const size_t band = it.get_group(1) * SGWG + sg.get_group_linear_id(), row = band * kSimd + sg.get_local_linear_id();
         const uint32_t* w = packed + ptrdiff_t(g.slot) * ptrdiff_t(kExpertDwords) + kUpDwords + band * (tiles * kTileDwords);
         for_group<MT>(g, [&](auto n, int j0, int used) __attribute__((always_inline)) {
             const float* xr[n];
@@ -1437,6 +1607,50 @@ inline sycl::event launch_hc_read_norm(sycl::queue& q, const float* streams, con
 inline sycl::event launch_hc_write(sycl::queue& q, float* streams, const float* mix, const float* write_w, const float* u,
                                    int M, int D) {
     return q.parallel_for(lanes_range(M, D), HcWriteKernel(streams, mix, write_w, u, D));
+}
+inline bool hc_ranges_overlap(const void* a, size_t asz, const void* b, size_t bsz) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
+    return pa <= pb ? (pb - pa) < asz : (pa - pb) < bsz;
+}
+inline sycl::event launch_hc_read2_norm(sycl::queue& q, const float* streams, const float* w1, const float* norm1,
+                                        float* out1, const float* w2, const float* norm2, float* out2, int M, int E,
+                                        float eps) {
+    if (M < 1 || E < 1) throw std::invalid_argument("launch_hc_read2_norm: M and E must be positive");
+    if (!streams || !w1 || !norm1 || !out1 || !w2 || !norm2 || !out2)
+        throw std::invalid_argument("launch_hc_read2_norm: null pointer argument");
+    const size_t osz = size_t(M) * size_t(E) * sizeof(float);
+    const size_t ssz = size_t(M) * size_t(kStreams) * size_t(E) * sizeof(float);
+    const size_t wsz = size_t(kStreams) * sizeof(float), nsz = size_t(E) * sizeof(float);
+    auto out_hits_input = [&](const float* o) {
+        return hc_ranges_overlap(o, osz, streams, ssz) || hc_ranges_overlap(o, osz, w1, wsz)
+            || hc_ranges_overlap(o, osz, norm1, nsz) || hc_ranges_overlap(o, osz, w2, wsz)
+            || hc_ranges_overlap(o, osz, norm2, nsz);
+    };
+    if (out_hits_input(out1) || out_hits_input(out2) || hc_ranges_overlap(out1, osz, out2, osz))
+        throw std::invalid_argument("launch_hc_read2_norm: out1/out2 overlap streams or inputs or each other");
+    return submit_slm(q, lanes_range(M), 2 * kLanes, [&](LocalF l) {
+        return HcRead2NormKernel(streams, w1, norm1, w2, norm2, out1, out2, E, eps, l);
+    });
+}
+inline sycl::event launch_hc_write_read_norm(sycl::queue& q, float* streams, const float* mix, const float* write_w,
+                                             const float* u, const float* read_w, const float* ffn_norm, float* out,
+                                             int M, int E, float eps) {
+    if (M < 1 || E < 1) throw std::invalid_argument("launch_hc_write_read_norm: M and E must be positive");
+    if (!streams || !mix || !write_w || !u || !read_w || !ffn_norm || !out)
+        throw std::invalid_argument("launch_hc_write_read_norm: null pointer argument");
+    const size_t osz = size_t(M) * size_t(E) * sizeof(float), ssz = size_t(M) * size_t(kStreams) * size_t(E) * sizeof(float);
+    const size_t wsz = size_t(kStreams) * sizeof(float), msz = 9 * sizeof(float), nsz = size_t(E) * sizeof(float);
+    if (hc_ranges_overlap(streams, ssz, mix, msz) || hc_ranges_overlap(streams, ssz, write_w, wsz)
+        || hc_ranges_overlap(streams, ssz, u, osz) || hc_ranges_overlap(streams, ssz, read_w, wsz)
+        || hc_ranges_overlap(streams, ssz, ffn_norm, nsz) || hc_ranges_overlap(streams, ssz, out, osz))
+        throw std::invalid_argument("launch_hc_write_read_norm: streams overlaps another buffer (pitch E vs 3*E or conflicting writes)");
+    if ((u != out && hc_ranges_overlap(u, osz, out, osz))
+        || hc_ranges_overlap(out, osz, mix, msz) || hc_ranges_overlap(out, osz, write_w, wsz)
+        || hc_ranges_overlap(out, osz, read_w, wsz) || hc_ranges_overlap(out, osz, ffn_norm, nsz))
+        throw std::invalid_argument("launch_hc_write_read_norm: out partially overlaps u or overlaps mix/write_w/read_w/ffn_norm");
+    return submit_slm(q, lanes_range(M), kLanes, [&](LocalF l) {
+        return HcWriteReadNormKernel(streams, mix, write_w, u, read_w, ffn_norm, out, E, eps, l);
+    });
 }
 inline sycl::event launch_rms_norm(sycl::queue& q, const float* x, const float* w, float* out, int M, int n, float eps) {
     return submit_slm(q, lanes_range(M), kLanes, [&](LocalF l) { return RmsNormKernel(x, w, out, n, eps, l); });
@@ -1547,7 +1761,11 @@ inline sycl::event launch_mqa(sycl::queue& q, const float* Q, const uint16_t* K,
     });
 }
 inline sycl::event launch_route(sycl::queue& q, const float* logits, const float* bias, int32_t* ids, float* wts, int M,
-                                ExpertGroup* groups = nullptr) {
+                                ExpertGroup* groups = nullptr, bool fast_route = false) {
+    if (fast_route) {
+        return submit_slm(q, lanes_range(M), FastRouteKernel::kSlm,
+                          [&](LocalF l) { return FastRouteKernel(logits, bias, ids, wts, l, groups); });
+    }
     return submit_slm(q, lanes_range(M), RouteKernel::kSlm,
                       [&](LocalF l) { return RouteKernel(logits, bias, ids, wts, l, groups); });
 }
@@ -1614,10 +1832,41 @@ inline sycl::event launch_expert_up_xetile16(sycl::queue& q, const uint32_t* pac
                                              int ff, int M) {
     return launch_expert_xetile16<ExpertUpXeTile16Kernel>(q, n_groups, kExpertFF, M, hidden, ff, packed_base, jobs, groups, x, h);
 }
+// SG/WG override for cold/warm sweeps: sg_override in {0,1,2,4} (0 = automatic). retile=false keeps the original
+// 4 SG/WG (64 rows/WG); retile=true uses kExpertDownRetileSg (the measured fastest SG/WG variant).
+inline constexpr int kExpertDownRetileSg = 2;
+
+template <int SGWG>
+inline sycl::event launch_expert_down_xetile16_sg_impl(sycl::queue& q, const uint32_t* packed_base,
+                                                       const ExpertJob* jobs, const ExpertGroup* groups, int n_groups,
+                                                       const float* h, float* y, int M) {
+    const auto range = sycl::nd_range<2>({size_t(n_groups), size_t(kLatent)}, {1, size_t(SGWG * kSimd)});
+    if (M == 1) return q.parallel_for(range, ExpertDownXeTile16Kernel<1, SGWG>(packed_base, jobs, groups, h, y));
+    if (M == 2) return q.parallel_for(range, ExpertDownXeTile16Kernel<2, SGWG>(packed_base, jobs, groups, h, y));
+    if (M <= 4) return q.parallel_for(range, ExpertDownXeTile16Kernel<4, SGWG>(packed_base, jobs, groups, h, y));
+    return q.parallel_for(range, ExpertDownXeTile16Kernel<8, SGWG>(packed_base, jobs, groups, h, y));
+}
+inline sycl::event launch_expert_down_xetile16_for_sg(sycl::queue& q, const uint32_t* packed_base,
+                                                      const ExpertJob* jobs, const ExpertGroup* groups, int n_groups,
+                                                      const float* h, float* y, int ff, int hidden, int M,
+                                                      int sg_per_wg) {
+    if (hidden != kLatent || ff != kExpertFF || n_groups < 0 || M < 1)
+        throw std::invalid_argument("launch_expert_down_xetile16: unsupported shape (hidden=" + std::to_string(hidden) +
+                                    " ff=" + std::to_string(ff) + " groups=" + std::to_string(n_groups) + " M=" +
+                                    std::to_string(M) + ")");
+    if (n_groups == 0) return {};
+    if (sg_per_wg == 1) return launch_expert_down_xetile16_sg_impl<1>(q, packed_base, jobs, groups, n_groups, h, y, M);
+    if (sg_per_wg == 2) return launch_expert_down_xetile16_sg_impl<2>(q, packed_base, jobs, groups, n_groups, h, y, M);
+    if (sg_per_wg == 4) return launch_expert_down_xetile16_sg_impl<4>(q, packed_base, jobs, groups, n_groups, h, y, M);
+    throw std::invalid_argument("launch_expert_down_xetile16: sg_per_wg must be 1, 2 or 4");
+}
 inline sycl::event launch_expert_down_xetile16(sycl::queue& q, const uint32_t* packed_base, const ExpertJob* jobs,
                                                const ExpertGroup* groups, int n_groups, const float* h, float* y, int ff,
-                                               int hidden, int M) {
-    return launch_expert_xetile16<ExpertDownXeTile16Kernel>(q, n_groups, kLatent, M, hidden, ff, packed_base, jobs, groups, h, y);
+                                               int hidden, int M, bool retile = false, int sg_override = 0) {
+    if (sg_override != 0 && sg_override != 1 && sg_override != 2 && sg_override != 4)
+        throw std::invalid_argument("launch_expert_down_xetile16: sg_override must be 0, 1, 2 or 4");
+    const int sg = sg_override != 0 ? sg_override : (retile ? kExpertDownRetileSg : 4);
+    return launch_expert_down_xetile16_for_sg(q, packed_base, jobs, groups, n_groups, h, y, ff, hidden, M, sg);
 }
 #endif // B70_NEMOCHONK_CORE_ONLY
 #endif // B70_SHARED_HOST_ONLY

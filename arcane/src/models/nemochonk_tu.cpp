@@ -28,12 +28,20 @@ std::string take_env(const char* key) {
 std::unique_ptr<ModelGraphBase> make_nemochonk_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                                  bool use_q8_kv, int num_slots) {
     // Wave-NC4: --draft <mtp-NemoChonk-*.gguf> and --spec. B70_NEMOCHONK_MTP=0 (read by the graph) runs without them.
-    const std::string draft = take_env("B70_NEMOCHONK_MTP_DRAFT"), depth = take_env("B70_NEMOCHONK_MTP_K");
-    int spec_k = NemoChonkGraph::kMaxSpec;
+    // Wave-NC6: B70_NEMOCHONK_MTP_SPEC sets the drafts per step beyond what --spec takes. All three are taken before any is checked, so
+    // none reaches a later graph, and a bad number is an error even without a drafter.
+    const std::string draft = take_env("B70_NEMOCHONK_MTP_DRAFT"), depth = take_env("B70_NEMOCHONK_MTP_K"),
+                      spec = take_env("B70_NEMOCHONK_MTP_SPEC");
+    int spec_k = NemoChonkGraph::kDefaultSpec;
     if (!depth.empty()) {
         const auto [end, ec] = std::from_chars(depth.data(), depth.data() + depth.size(), spec_k);
-        if (ec != std::errc{} || end != depth.data() + depth.size() || spec_k < 1 || spec_k > NemoChonkGraph::kMaxSpec)
+        if (ec != std::errc{} || end != depth.data() + depth.size() || spec_k < 1 || spec_k > NemoChonkGraph::kDefaultSpec)
             throw std::invalid_argument("B70_NEMOCHONK_MTP_K must be 1..3 (got '" + depth + "')");
+    }
+    if (!spec.empty()) {
+        const auto [end, ec] = std::from_chars(spec.data(), spec.data() + spec.size(), spec_k);
+        if (ec != std::errc{} || end != spec.data() + spec.size() || spec_k < 1 || spec_k > NemoChonkGraph::kMaxSpec)
+            throw std::invalid_argument("B70_NEMOCHONK_MTP_SPEC must be 1..5 (got '" + spec + "')");
     }
     if (cards.size() != 1 || num_slots != 1)
         throw std::invalid_argument("nemochonk requires exactly one GPU and one sequence slot");
