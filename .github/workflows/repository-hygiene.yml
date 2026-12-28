@@ -1127,6 +1127,16 @@ jobs:
         run: |
           python3 -B arcane/tests/tier_b_spike/test_check_tier_b_abi.py
           python3 -B tools/xe_calib/test_xe_calib_render.py
+      - name: Test Wave-53 LTX 2.5 foundation CPU and safetensors header census
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_ltx25_foundation_cpu.cpp -o /tmp/test_ltx25_foundation_cpu
+          /tmp/test_ltx25_foundation_cpu
+          python3 -B arcane/tests/test_ltx25_header_census.py
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
+            arcane/src/models/ltx25_types.hpp arcane/src/models/ltx25_loader.hpp arcane/src/models/ltx25_text_enc.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest

@@ -1,0 +1,51 @@
+{
+  "wave": "Wave-53",
+  "date_utc": "2026-12-28",
+  "mission": "Arcane Stage 4 Video — LTX 2.5 Milestone 1A (Foundation, Streaming Loader, Gemma-4 12B Text Encoder, Census)",
+  "models": "opus=W53 kimi=W53 astra=W53 carbon=W53",
+  "playbook": "no-change(LTX 2.5 Milestone 1A foundation; no new hardware/compiler law discovered)",
+  "total_new_gpu_faults": 0,
+  "storage": {
+    "mount": "/media/steve/3TB_GREEN_HDD",
+    "device": "/dev/sdc1",
+    "free_gib": 118
+  },
+  "live_weights": {
+    "status": "BLOCKED_ON_WEIGHTS",
+    "repo": "Lightricks/LTX-2.5",
+    "revision": "5e6e71018ee1756ed329b697a7b4aedc934dfce9",
+    "reason": "Hugging Face repo is gated=auto (Access denied. This repository requires approval.) and ~/.ssh/ has no key to steve-b70s.",
+    "minimax_h3_public": {
+      "Comfy-Org/MiniMax-H3": {"gated": false},
+      "MiniMaxAI/MiniMax-H3": {"gated": false}
+    }
+  },
+  "builds_zeinfo": {
+    "test_ltx25_text_enc_gpu": {"images": 1, "kernels": 16, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0, "spill_fill_hits": []},
+    "libltx25_tu_check_so": {"images": 1, "kernels": 14, "spills": 0, "private_kernels": 0, "thread_buffer_kernels": 0, "spill_fill_hits": []}
+  },
+  "tests": {
+    "test_ltx25_foundation_cpu": {"sanitizer": "asan,ubsan", "checks": 359, "failures": 0},
+    "test_ltx25_header_census_py": {"tests": 17, "ok": true},
+    "env_check_no_allowlist_ltx25_headers": {"ok": true, "total_env_headers": 0, "violations": []}
+  },
+  "gpu_mode1_synthetic": {
+    "mode": "synthetic_2layer_swa_global_kv",
+    "ok": true,
+    "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+    "device_index": 4,
+    "pci_bdf": "0000:a3:00.0",
+    "config": {"layers": 2, "hidden": 128, "mlp": 256, "hd_swa": 32, "hd_glob": 64, "global_kv_eq_k": true, "seq_len": 24, "n_real": 12},
+    "elapsed_ms": 33.111018,
+    "full_gpu_vs_cpu": {"video_max_abs": 0.000977, "video_rel_l2": 0.000060, "audio_max_abs": 0.000000, "audio_rel_l2": 0.000000, "states_max_abs": 0.000005},
+    "suffix_gpu_vs_cpu": {"video_max_abs": 0.000977, "video_rel_l2": 0.000060, "audio_max_abs": 0.000000, "audio_rel_l2": 0.000000, "states_max_abs": 0.000005},
+    "gpu_full_vs_suffix": {"bitwise_exact": true, "video_max_abs": 0.000000, "audio_max_abs": 0.000000, "states_max_abs": 0.000000}
+  },
+  "gpu_mode2_live_gemma4_12b": {
+    "status": "SKIPPED / BLOCKED_ON_WEIGHTS"
+  },
+  "audits": {
+    "carbon_pro": {"core_verdict": "PASS_WITH_FIXES", "tests_verdict_before_fix": "BLOCK", "P0": 2, "P1": 5, "P2": 24, "all_fixed": true},
+    "codex_astra_63": {"verdict_before_fix": "BLOCK", "P0": 2, "P1": 12, "P2": 8, "all_fixed": true, "tensor_shapes_verified": "670/670"}
+  }
+}
