@@ -99,6 +99,18 @@ inline bool q6k_env_enabled() noexcept {
     return on && env_enabled();
 #endif
 }
+// Wave-49B: barrier-free, zero-SLM Q6_K activation double-buffer (default ON, exact "0" W48 rollback).
+inline bool q6_v2_enabled() noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG) || defined(B70_NO_FMA) || defined(INK_NO_FMA)
+    return false;
+#else
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_LL_PF_Q6_V2");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    return on;
+#endif
+}
 inline Mode& mode_override() noexcept {
     static thread_local Mode mode = Mode::automatic;
     return mode;
@@ -611,7 +623,7 @@ struct LlPfFastQ5Kernel {
 // w0 * x0))), acc = fma(d * scale[8 h + 4 s + l / 4], dot, acc). Lane l owns columns 256 b + 128 h + 64 s + 4 l + 0 .. 3.
 // acc[row] is [lane][token]. A superblock is ql[2][64] | qh[2][32] | scales[2][8] | d = 210 bytes, so every other one
 // starts in the upper half of a dword (P = 1); its bytes always lie within 53 dwords and no load leaves those. ----
-template <int FAM, class C>
+template <int FAM, class C, bool V2 = false>
 struct LlPfFastQ6Kernel {
     static constexpr int MT = C::MT, R = C::R, WGT = C::WGT;
     static constexpr int WG_ROWS = WGT * R;
@@ -648,6 +660,33 @@ struct LlPfFastQ6Kernel {
         const float d = dv[0];
         sc = es::simd<float, 16>(es::simd<int8_t, 16>(t.template bit_cast_view<int8_t>().template select<16, 1>(108 + 2 * P))) * d;
     }
+    ESIMD_INLINE void dot_pair(int g, int half, int side_id, es::simd<float, 8 * MT>& x,
+                               es::simd<float, 64> (&w)[R], es::simd<float, 16> (&sc)[R],
+                               es::simd<float, MT * 16> (&acc)[R]) const SYCL_ESIMD_FUNCTION {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            es::simd<float, 2 * MT> dot;
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const float w0 = w[r][(g + l) * 4];
+                dot.template select<MT, 1>(l * MT) = x.template select<MT, 1>(l * 4 * MT) * w0;
+            }
+#pragma unroll
+            for (int i = 1; i < 4; ++i)
+#pragma unroll
+                for (int l = 0; l < 2; ++l)
+                    dot.template select<MT, 1>(l * MT) = esx::fma(
+                        es::simd<float, MT>(w[r].template replicate_vs_w_hs<MT, 0, 1, 0>((g + l) * 4 + i)),
+                        es::simd<float, MT>(x.template select<MT, 1>((l * 4 + i) * MT)),
+                        es::simd<float, MT>(dot.template select<MT, 1>(l * MT)));
+#pragma unroll
+            for (int l = 0; l < 2; ++l)
+                acc[r].template select<MT, 1>((g + l) * MT) = esx::fma(
+                    es::simd<float, MT>(sc[r].template replicate_vs_w_hs<MT, 0, 1, 0>(half * 8 + side_id * 4 + (g + l) / 4)),
+                    es::simd<float, MT>(dot.template select<MT, 1>(l * MT)),
+                    es::simd<float, MT>(acc[r].template select<MT, 1>((g + l) * MT)));
+        }
+    }
     template <int S>
     ESIMD_INLINE void side(es::simd<float, MT * 16> (&acc)[R], int b, int half, const Surface& xs, int m0,
                            es::simd<uint32_t, 16> (&ql)[R], es::simd<uint32_t, 16> (&qh)[R],
@@ -665,33 +704,39 @@ struct LlPfFastQ6Kernel {
             w[r] = q.template bit_cast_view<int8_t>();
         }
         const int col = b * 256 + half * 128 + S * 64;
+        const auto load_x = [&](int g, es::simd<float, 8 * MT>& x) SYCL_ESIMD_FUNCTION {
+            if constexpr (V2)
+                x = esx::lsc_load_2d<float, 8, MT, 1, true, false, esx::cache_hint::cached, esx::cache_hint::cached>(
+                    static_cast<const float*>(xs.p), xs.width, xs.height, xs.pitch, col + g * 4, m0);
+            else
+                x = esx::lsc_load_2d<float, 8, MT, 1, true, false>(static_cast<const float*>(xs.p), xs.width, xs.height,
+                                                                   xs.pitch, col + g * 4, m0);
+        };
+        if constexpr (V2) {
+            // Named live tiles: acc=64, ql+qh+sc=12, w=16, two x buffers=16 GRF; dot_pair adds 2: 110 total.
+            es::simd<float, 8 * MT> x0, x1;
+            load_x(0, x0);
+            load_x(2, x1);
+            dot_pair(0, half, S, x0, w, sc, acc);
+            load_x(4, x0);
+            dot_pair(2, half, S, x1, w, sc, acc);
+            load_x(6, x1);
+            dot_pair(4, half, S, x0, w, sc, acc);
+            load_x(8, x0);
+            dot_pair(6, half, S, x1, w, sc, acc);
+            load_x(10, x1);
+            dot_pair(8, half, S, x0, w, sc, acc);
+            load_x(12, x0);
+            dot_pair(10, half, S, x1, w, sc, acc);
+            load_x(14, x1);
+            dot_pair(12, half, S, x0, w, sc, acc);
+            dot_pair(14, half, S, x1, w, sc, acc);
+        } else {
 #pragma unroll
-        for (int g = 0; g < 16; g += 2) {                // two lanes per load
-            es::simd<float, 8 * MT> x =
-                esx::lsc_load_2d<float, 8, MT, 1, true, false>(static_cast<const float*>(xs.p), xs.width, xs.height,
-                                                               xs.pitch, col + g * 4, m0);
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                es::simd<float, 2 * MT> dot;
-#pragma unroll
-                for (int l = 0; l < 2; ++l) {
-                    const float w0 = w[r][(g + l) * 4];
-                    dot.template select<MT, 1>(l * MT) = x.template select<MT, 1>(l * 4 * MT) * w0;
-                }
-#pragma unroll
-                for (int i = 1; i < 4; ++i)
-#pragma unroll
-                    for (int l = 0; l < 2; ++l)
-                        dot.template select<MT, 1>(l * MT) = esx::fma(
-                            es::simd<float, MT>(w[r].template replicate_vs_w_hs<MT, 0, 1, 0>((g + l) * 4 + i)),
-                            es::simd<float, MT>(x.template select<MT, 1>((l * 4 + i) * MT)),
-                            es::simd<float, MT>(dot.template select<MT, 1>(l * MT)));
-#pragma unroll
-                for (int l = 0; l < 2; ++l)
-                    acc[r].template select<MT, 1>((g + l) * MT) = esx::fma(
-                        es::simd<float, MT>(sc[r].template replicate_vs_w_hs<MT, 0, 1, 0>(half * 8 + S * 4 + (g + l) / 4)),
-                        es::simd<float, MT>(dot.template select<MT, 1>(l * MT)),
-                        es::simd<float, MT>(acc[r].template select<MT, 1>((g + l) * MT)));
+            for (int g = 0; g < 16; g += 2) {
+                es::simd<float, 8 * MT> x;
+                load_x(g, x);
+                dot_pair(g, half, S, x, w, sc, acc);
             }
         }
     }
@@ -758,9 +803,12 @@ struct LlPfFastQ6Kernel {
     }
 };
 
-template <template <int, class> class Kernel, int FAM, class C>
+template <int FAM, class C>
+using LlPfFastQ6V2Kernel = LlPfFastQ6Kernel<FAM, C, true>;
+
+template <template <int, class, bool...> class Kernel, int FAM, class C, bool... Flags>
 inline void submit(sycl::queue& q, const Args& a) {
-    using Kn = Kernel<FAM, C>;
+    using Kn = Kernel<FAM, C, Flags...>;
     const uint32_t blocks = uint32_t(Kn::blocks(a.N)), tiles = uint32_t((a.M + C::MT - 1) / C::MT);
     const uint32_t band = uint32_t(C::BAND) < blocks ? uint32_t(C::BAND) : blocks;
     q.parallel_for(sycl::nd_range<1>(size_t(blocks) * tiles * C::WGT, size_t(C::WGT)), Kn{a, Swizzle{tiles, band, blocks}});
@@ -831,22 +879,32 @@ using Q6Cfg = Cfg<16, 4, 8, 8>;
 [[nodiscard]] inline bool try_q6k_multirow(sycl::queue& q, const void* w, const float* x, float* y, int M, int N, int K) {
     if (!selected(q6k_multi_family(N, K), M) || !q6_multi_ok(q.is_in_order(), w, x, y, M, N, K)) return false;
     const Args a{static_cast<const uint8_t*>(w), nullptr, x, y, nullptr, M, N, K, K, N, 1.0f, 0.0f};
-    if (K / 256 % 2) submit<LlPfFastQ6Kernel, kMultiOdd, Q6Cfg>(q, a);
-    else submit<LlPfFastQ6Kernel, kMulti, Q6Cfg>(q, a);
+    const bool v2 = q6_v2_enabled();
+    if (K / 256 % 2) {
+        if (v2) submit<LlPfFastQ6V2Kernel, kMultiOdd, Q6Cfg>(q, a);
+        else submit<LlPfFastQ6Kernel, kMultiOdd, Q6Cfg, false>(q, a);
+    } else {
+        if (v2) submit<LlPfFastQ6V2Kernel, kMulti, Q6Cfg>(q, a);
+        else submit<LlPfFastQ6Kernel, kMulti, Q6Cfg, false>(q, a);
+    }
     return true;
 }
 [[nodiscard]] inline bool try_q6k_strided_woa(sycl::queue& q, const void* w, const float* attn, float* cat, int M) {
     if (!selected(Family::q6k_wo_a, M) || !q6_woa_ok(q.is_in_order(), w, attn, cat, M)) return false;
     constexpr int N = kWoaGroups * kWoaN;
-    submit<LlPfFastQ6Kernel, kWoa, Q6Cfg>(q, {static_cast<const uint8_t*>(w), nullptr, attn, cat, nullptr, M, N, kWoaK,
-                                              kWoaGroups * kWoaK, N, 1.0f, 0.0f});
+    const Args a{static_cast<const uint8_t*>(w), nullptr, attn, cat, nullptr, M, N, kWoaK,
+                 kWoaGroups * kWoaK, N, 1.0f, 0.0f};
+    if (q6_v2_enabled()) submit<LlPfFastQ6V2Kernel, kWoa, Q6Cfg>(q, a);
+    else submit<LlPfFastQ6Kernel, kWoa, Q6Cfg, false>(q, a);
     return true;
 }
 [[nodiscard]] inline bool try_q6k_dual_qkv(sycl::queue& q, const void* wq, const void* wkv, const float* x, float* qa,
                                            float* kv, int M) {
     if (!selected(Family::q6k_dual_qkv, M) || !q6_qkv_ok(q.is_in_order(), wq, wkv, x, qa, kv, M)) return false;
-    submit<LlPfFastQ6Kernel, kQkv, Q6Cfg>(q, {static_cast<const uint8_t*>(wq), static_cast<const uint8_t*>(wkv), x, qa, kv, M,
-                                              kQa + kKv, kEmbd, kEmbd, kQa, 1.0f, 0.0f});
+    const Args a{static_cast<const uint8_t*>(wq), static_cast<const uint8_t*>(wkv), x, qa, kv, M,
+                 kQa + kKv, kEmbd, kEmbd, kQa, 1.0f, 0.0f};
+    if (q6_v2_enabled()) submit<LlPfFastQ6V2Kernel, kQkv, Q6Cfg>(q, a);
+    else submit<LlPfFastQ6Kernel, kQkv, Q6Cfg, false>(q, a);
     return true;
 }
 #endif

@@ -259,6 +259,27 @@ How to use: profile first to classify the active bottleneck, pick a pattern whos
 - **Known failure modes:** Omitting `any[mine]` check on empty compressed tiles (caught by Astra 6.3 + Carbon Pro); compiler-dependent FMA contraction on inverse-RoPE (verify live `0-ULP` parity after compiler upgrades).
 - **Example reference:** DeepSeek Wave-48 `B70_DSV41_MLA_RAGGED_H64_V3` (`deepseek41_mla_int8_fast.hpp`) — Card-4 `1.201–1.270×` (`1.117–1.121×` FP4, `0` diff bits across `1,160` cases + `200` repeats); live 6× B70 EP=6 Balanced **`P2048 +3.71% (-30.2 ms)`**, **`P4096 +2.85% (-38.8 ms)`**, **`P8192 +2.61% (-63.8 ms)`**, exact 64-token SHAs across all 5 arms (`results/deepseek41-wave48.md`).
 
+### Register-Resident Collapsed Row + Scratch-Transposed Weight 1-Pass `hc_norm` (`fp_mode::denorm_allow`)
+- **Mechanism:** For wide prefill hyper-connection combine+RMSNorm+mix (`Combine=true`, `M=160..512`), hold the collapsed row `h` in registers until RMSNorm finishes (writing `cur` once instead of round-tripping through global memory), and pre-transpose `w_fn` into existing scratch (`491,520` floats) once per ≤256-row wave so `PfRowKernel` uses plain contiguous loads (~3× faster than transposed loads). Apply `sycl-floating-point-control` `round_to_nearest | denorm_allow` (matching shipped SIMT subnormal semantics) and gate on `max_work_group_size >= 512`.
+- **When it wins:** Multi-row (`M >= 160`) fused `hc_norm` where `Combine=true` avoids an intermediate write/read of `cur` and amortizes the weight transpose across the row block.
+- **Preconditions / Cost:** Verify exact `0-ULP` parity across normal, outlier, special (`NaN`/`±Inf`/subnormal/`±0.0`), and extreme-`exp` inputs (48/48 cases), check `grf=128 spill=0 priv=0 ptmb=False`, keep exact `"0"` rollback, and re-test `Combine=false` separately (it missed the `1.15×` gate at `1.09×` cold).
+- **Known failure modes:** Omitting `fp_mode::denorm_allow` on ESIMD kernels flushes subnormals to zero (caught by Astra 6.3 P0); using uncached cache hints on `streams` regressed `2–6×`.
+- **Example reference:** DeepSeek Wave-49 Track A `B70_DSV41_HC_PF_1PASS` (`deepseek41_hc_fast.hpp`) — Card-4 cold **`1.208–1.516×`** (`M=160..512`, live `1.142–1.265×`), live 6× B70 EP=6 Balanced **`P2048 +1.87% (-14.8 ms)`**, **`P4096 +1.88% (-24.8 ms)`**, **`P8192 +2.55% (-59.8 ms)`**, `rb_hc=805.53/1348.59/2411.52 ms`, exact SHAs (`results/deepseek41-wave49.md`).
+
+### Cross-Model Read-Only Reuse of Hash-Pinned SLM-Staged `Q8_0_P` Prefill Kernels
+- **Mechanism:** Include a sibling model's proven, hash-pinned `Q8_0_P` SLM-staged FP16 prefill kernel (`qwen4_q8p_prefill_fast.hpp`) read-only (`!B70_SHARED_HOST_ONLY && !B70_XE_LPG`), dispatching through `prof_emit(qwen4_q8p::launch_f16(...))` whenever `qwen4_q8p::shape_ok` and 64 B alignment hold.
+- **When it wins:** Reusing a verified `0-ULP` XMX kernel across model graphs without duplicating kernel code or touching hash-pinned headers (`grf=128 spill=0 priv=0 ptmb=False`).
+- **Preconditions / Cost:** Guard with the exact `shape_ok`, 64 B alignment, and `NO_FMA` / `B70_XE_LPG` predicates; verify `0` diffs across non-vacuous FP16 inputs (including true FP16 subnormals) and keep an independent `"0"` rollback flag.
+- **Known failure modes:** Passing float `1e-38` into FP16 conversion produces `0.0` (vacuous correctness check); omitting `prof_emit` breaks profiler accounting.
+- **Example reference:** DeepSeek Wave-49 Track B1 `B70_DSV41_Q8P_SLM_PF` (`deepseek41_prefill_fast.hpp`) — Card-4 cold-DRAM `n=25`: `sh_down` **`1.141–1.685×`**, `wo_b` **`1.727–1.839×`**, `sh_gate_up` **`1.255–1.960×`**, `wq_a` **`1.283–1.352×`**, live P8192 `2350.66 ms` vs `rb_q8p=2365.15 ms` (`results/deepseek41-wave49.md`).
+
+### Barrier-Free Register Double-Buffering (`x0`/`x1`) With Default L1/L2 Caching
+- **Mechanism:** For low-`MT` `0-ULP` dense `Q6_K` prefill kernels (`LlPfFastQ6Kernel<FAM, C, true>`), double-buffer activation loads in registers (`x0`/`x1`) with **zero barriers, zero SLM, and default L1/L2 caching** (explicitly avoiding `L1<streaming>` weight hints).
+- **When it wins:** When overlapping superblock reads still reuse L1 cache lines, so hiding load latency with pure register ping-pong yields clean `0-ULP` speedups with zero occupancy or barrier penalties.
+- **Preconditions / Cost:** Confirm `grf=128 spill=0 priv=0 ptmb=False` and `slm=0` per target format (note the same pattern spilled `640 B` on `Q5_K` `kShexp` and was pruned there).
+- **Known failure modes:** Pairing `x0`/`x1` double-buffering with `L1<streaming>` (`Q6_BOTH`) wiped out the gain and regressed `0.975–0.995×`.
+- **Example reference:** DeepSeek Wave-49 Track B2 `B70_DSV41_LL_PF_Q6_V2` (`deepseek41_lossless_pf_fast.hpp`) — Card-4 `1.004–1.042×` (`0` diffs, `q6k_engram -303 µs/pass` at `M=512`); live 6× B70 EP=6 Lossless `0-ULP` **`P2048 -22.78 ms (+0.53%)`**, **`P4096 -9.42 ms (+0.13%)`**, **`P8192 -19.28 ms (+0.15%)`**, beating `ll_rb_q6_v2` on every length (`results/deepseek41-wave49.md`).
+
 ## Cross-References
 - Silicon, cache, launch, PCIe and compiler ceilings for Xe2 / BMG-G31: [`playbook/hardware/intel-bmg-g31.md`](hardware/intel-bmg-g31.md).
 - First-principles traps and invalid re-open conditions: `playbook/ANTI-PATTERNS.md`.

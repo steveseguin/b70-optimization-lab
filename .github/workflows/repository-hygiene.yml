@@ -1101,6 +1101,9 @@ jobs:
       - name: Test DeepSeek-V4.1-Flash Wave-48 MLA RaggedH64 V3 contract on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w48_cpu.py --require-track-a
+      - name: Test DeepSeek-V4.1-Flash Wave-49 HC/Q8P/Q6V2 contract on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_dsv41_w49_cpu.py --require-track-a --require-b1 --require-b2-q6
 
   windows-engine-pipe:
     runs-on: windows-latest

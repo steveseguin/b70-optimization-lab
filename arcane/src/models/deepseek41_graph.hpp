@@ -1899,6 +1899,10 @@ class DeepSeek41Graph final : public ModelGraph {
     bool mla_direct_ = env_flag("B70_DSV41_MLA_PREFETCH", true);
     // Wave-28H: combine + norm + next mix in one pass over the HC streams, M = 13 .. 159 (deepseek41_hc_fast.hpp).
     bool hc_fast_ = env_flag("B70_DSV41_HC_FAST", true);
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+    // Wave-49A: the same step for prefill chunks of 160 .. 512 rows; equal bits either way, needs hc_fast_.
+    bool hc_pf_1pass_ = dsv41_hc_fast::hc_pf_1pass_enabled();
+#endif
     // Wave-28I: router and Lightning indexer matmuls from BF16 VNNI shadows, M = 13 .. 512 (deepseek41_f32_fast.hpp).
     bool f32_fast_ = env_flag("B70_DSV41_F32_FAST", true);
     // Wave-28U: the router top-6 with one thread per token; equal bits either way (deepseek41_f32_fast.hpp).
@@ -5064,6 +5068,12 @@ private:
         (void)scale; (void)base; (void)out_pre; (void)out_post; (void)out_comb; (void)i8_x; (void)i8_s;
         return false;
 #else
+        if (use_hc_pf_1pass(M))   // Wave-49A: no INT8 rows here, can_prequant_qkv declines above 128 rows
+            return !i8_x && !i8_s &&
+                   dsv41_hc_fast::try_pf_combine_norm_mix(q, f, rk.streams, post, comb, pre_next, norm_w, rk.cur, fn, scale,
+                                                          base, out_pre, out_post, out_comb, rk.q,
+                                                          size_t(max_chunk) * dsv41_graph_detail::kQDim, uint32_t(M),
+                                                          rms_eps, hc_eps, hc_iters);
         return use_hc_fast(M) &&
                dsv41_hc_fast::try_combine_norm_mix(q, f, rk.streams, post, comb, pre_next, norm_w, rk.cur, fn, scale, base,
                                                    out_pre, out_post, out_comb, rk.q,
@@ -5077,6 +5087,17 @@ private:
         return false;
 #else
         return hc_fast_ && M >= int(dsv41_hc_fast::kMinM) && M <= int(dsv41_hc_fast::kMaxM) && balanced_mode_ &&
+               fast_hc_ && hc_dpas_mix_ && hc_fuse_post_collapse_ && !offload_any() && verify_rows_ == 0 &&
+               !verify_tree_active_ && !verify_mode_on();
+#endif
+    }
+    // Wave-49A: hc_dpas_mix_ and M >= 160 select MixSinglePass on the shipped path, whose bits the new step keeps.
+    bool use_hc_pf_1pass(int M) const noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+        (void)M;
+        return false;
+#else
+        return hc_fast_ && hc_pf_1pass_ && M > 0 && dsv41_hc_fast::pf_combine_rows_win(uint32_t(M)) && balanced_mode_ &&
                fast_hc_ && hc_dpas_mix_ && hc_fuse_post_collapse_ && !offload_any() && verify_rows_ == 0 &&
                !verify_tree_active_ && !verify_mode_on();
 #endif

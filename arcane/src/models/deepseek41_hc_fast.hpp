@@ -12,8 +12,7 @@
 // differs (relL2 about 2e-7). Every product that the shipped kernels round on its own passes through `^ zero`, because
 // the ESIMD compiler contracts a * b + c even under -ffp-contract=off; zero is a kernel argument so it cannot be folded.
 //
-// From M = 160 the shipped pair (with MixSinglePass) stays. The one-pass designs tried there, this one and two that keep
-// the MixSinglePass bits, tied or lost at M = 160 .. 512 on Card 4.
+// From M = 160 this pair ties or loses; PfRowKernel at the end of the file runs there.
 //
 // B70_DSV41_HC_FAST=0 restores the shipped calls.
 //
@@ -24,6 +23,23 @@
 // Wave-29C: try_norm_mix, the same step without the combine, for a block whose predecessor could not run it (first block of
 // a rank, Engram, DSpark tap): launch_dsv41_hc_mix_sinkhorn(streams, ..) + launch_dsv41_hc_collapse_rmsnorm(streams, ..). The
 // streams are only read. cur keeps its bits, pre / post / comb move as above. B70_DSV41_HC_ENTRY_FAST=0 restores them.
+//
+// Wave-49A: try_pf_combine_norm_mix, M = 160 .. 512, equal bits in all five outputs. See PfRowKernel.
+// B70_DSV41_HC_PF_1PASS=0 restores the shipped calls.
+#include <cstdlib>
+#include <cstring>
+
+namespace b70::dsv41_hc_fast {
+inline bool hc_pf_1pass_enabled() {
+#if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
+    return false;
+#else
+    const char* e = std::getenv("B70_DSV41_HC_PF_1PASS");
+    return !e || std::strcmp(e, "0") != 0;
+#endif
+}
+} // namespace b70::dsv41_hc_fast
+
 #if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "xe2_dsv41_hc.hpp"
 #include <sycl/ext/intel/esimd.hpp>
@@ -395,6 +411,335 @@ inline bool try_norm_mix(sycl::queue& q, const float* streams, const float* pre_
     // SliceKernel<false> never writes the streams.
     launch_step<false>(q, Args{nullptr, nullptr, nullptr, pre_prev, norm_w, fn, const_cast<float*>(streams), cur, scratch, M, 0u},
                        MixOut{scale, base, out_pre, out_post, out_comb, hc_eps, iters}, rms_eps, i8_x, i8_s);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave-49A: the whole step for M = 160 .. 512 with the bits of the shipped kernels, PostCombineCollapseRmsNorm and
+// MixSinglePass<32>. A thread owns one row x 640 columns of all four streams, the column chains of MixSinglePass. What
+// makes one pass win where the W28H designs did not:
+//  - the 640 collapsed values stay in registers until the norm of the row is known, so cur is written once. The 256 sums
+//    of squares of sum256 pass from slice to slice through 1 KiB of SLM per row, which keeps their order of additions;
+//  - w_fn is transposed into scratch first (2 MB). Transposed 2D loads run at a third of the L1 rate of plain ones;
+//  - the four streams accumulate side by side, which hides the latency of the fma chains;
+//  - at most 256 rows (one wave of threads) per launch, each after a new transpose: the streams evict w_fn from L2, and
+//    a second wave that reads it from DRAM again costs 40 us.
+// L2-uncached hints on the streams were 2 .. 6x slower. The same kernel without the combine (try_norm_mix above) gave only
+// 1.09 .. 1.14x at M = 512 and lost at 257 .. 447, so those calls keep the shipped pair.
+// ---------------------------------------------------------------------------------------------------------------------
+inline constexpr uint32_t kPfMinM = 160, kPfMaxM = 512, kPfWaveRows = 256;
+
+constexpr bool pf_combine_rows_win(uint32_t M) { return M >= kPfMinM && M <= kPfMaxM; }
+constexpr size_t pf_scratch_floats(uint32_t) { return size_t(OUT) * D_FLAT; }   // w_fn transposed, whatever M is
+
+inline constexpr auto kPrefetch = es::properties{es::cache_hint_L1<es::cache_hint::cached>,
+                                                es::cache_hint_L2<es::cache_hint::cached>, es::alignment<64>};
+
+// w_fn [24][20480] -> 48 floats per column pair: [j: 0..15][j: 16..23][j + 1: 16..23][j + 1: 0..15], so that no fma of
+// PfRowKernel crosses a register boundary with its destination.
+constexpr int pf_w16(int j) { return j / 2 * 48 + (j & 1) * 32; }
+constexpr int pf_w8(int j) { return j / 2 * 48 + 16 + (j & 1) * 8; }
+
+struct PfTransposeKernel : EsimdProps {
+    static constexpr uint32_t COLS = 32, THREADS = D_FLAT / COLS;
+    const float* fn;
+    float* out;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const uint32_t c = uint32_t(it.get_global_id(0)) * COLS;
+        es::simd<float, 4 * 256> w;   // issue every load before the first use
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+            w.template select<256, 1>(b * 256) = esx::lsc_load_2d<float, 8, 32, 1, true, false>(
+                fn, D_FLAT * 4 - 1, OUT - 1, D_FLAT * 4 - 1, int(c) + b * 8, 0);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            es::simd<float, 192> t;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t.template select<16, 1>(pf_w16(j)) = w.template select<16, 1>(b * 256 + j * 32);
+                t.template select<8, 1>(pf_w8(j)) = w.template select<8, 1>(b * 256 + j * 32 + 16);
+            }
+#pragma unroll
+            for (int k = 0; k < 3; ++k)
+                es::block_store<float, 64>(out + size_t(c + b * 8) * OUT + k * 64,
+                                           es::simd<float, 64>(t.template select<64, 1>(k * 64)), kA64);
+        }
+    }
+};
+
+// sycl::exp of the SIMT kernels, bit for bit (es::exp is not). The same function as in qwen4_df2_fast.hpp.
+template <int N>
+ESIMD_INLINE es::simd<float, N> pf_exp(es::simd<float, N> x) {
+    const es::simd<float, N> log2e = sycl::bit_cast<float>(0x3FB8AA3Bu);
+    const es::simd<float, N> ln2hi = sycl::bit_cast<float>(0xBF317200u);
+    const es::simd<float, N> ln2lo = sycl::bit_cast<float>(0xB5BFBE8Eu);
+    const es::simd<float, N> w = es::trunc<float>(es::simd<float, N>(x * log2e));
+    const es::simd<float, N> f = esx::fma(w, ln2lo, esx::fma(w, ln2hi, x));
+    es::simd<float, N> r = es::exp2(w) * es::exp2(es::simd<float, N>(f * log2e));
+    r.merge(es::simd<float, N>(0.0f), x < sycl::bit_cast<float>(0xC2D20000u));
+    r.merge(es::simd<float, N>(sycl::bit_cast<float>(0x7F800000u)), x > sycl::bit_cast<float>(0x42D20000u));
+    return r;
+}
+
+// sum16 of xe2_dsv41_hc.hpp: butterflies at distance 8, 4, 2, 1.
+ESIMD_INLINE float pf_fold16(es::simd<float, 16> v) {
+    es::simd<float, 8> v8 = v.select<8, 1>(0) + v.select<8, 1>(8);
+    es::simd<float, 4> v4 = v8.select<4, 1>(0) + v8.select<4, 1>(4);
+    es::simd<float, 2> v2 = v4.select<2, 1>(0) + v4.select<2, 1>(2);
+    return float(v2[0]) + float(v2[1]);
+}
+
+// finish_mix and sinkhorn16 for one row. d: the 24 dots and the sum of squares.
+ESIMD_INLINE void pf_finish_row(const MixOut& o, size_t m, es::simd<float, PART> d, uint32_t zero) {
+    const es::simd<float, 1> ss = d.select<1, 1>(OUT);
+    const es::simd<float, 1> mean = es::div_ieee(ss, es::simd<float, 1>(float(D_FLAT)));
+    const es::simd<float, 1> r = es::rsqrt(es::simd<float, 1>(mean + hc::kMixRmsEps));
+    es::simd<float, 2> s01 = es::block_load<float, 2>(o.scale, kA4);
+    es::simd<float, 1> s2 = es::block_load<float, 1>(o.scale + 2, kA4);
+    es::simd<float, OUT> scale = float(s2[0]);
+    scale.select<4, 1>(0) = float(s01[0]);
+    scale.select<4, 1>(4) = float(s01[1]);
+    const es::simd<float, OUT> base = es::block_load<float, OUT>(o.base, kA4);
+    const es::simd<float, OUT> dots = d.select<OUT, 1>(0);
+    const es::simd<float, OUT> normed = rounded<OUT>(dots * float(r[0]), zero);
+    es::simd<float, OUT> mix = rounded<OUT>(normed * scale, zero) + base;
+    const es::simd<float, 8> neg = -mix.select<8, 1>(0);
+    const es::simd<float, 8> den = pf_exp<8>(neg) + 1.0f;
+    es::simd<float, 8> sigmoid = es::div_ieee(es::simd<float, 8>(1.0f), den);
+    es::block_store<float, 4>(o.pre + m * S, es::simd<float, 4>(sigmoid.select<4, 1>(0) + o.eps), kA4);
+    es::block_store<float, 4>(o.post + m * S, es::simd<float, 4>(sigmoid.select<4, 1>(4) * 2.0f), kA4);
+
+    es::simd<float, 16> v = mix.select<16, 1>(2 * S);
+    const es::simd<float, 4> m01 = es::max<float>(es::simd<float, 4>(v.select<4, 4>(0)), es::simd<float, 4>(v.select<4, 4>(1)));
+    const es::simd<float, 4> m23 = es::max<float>(es::simd<float, 4>(v.select<4, 4>(2)), es::simd<float, 4>(v.select<4, 4>(3)));
+    es::simd<float, 4> top = es::max<float>(m01, m23);
+    v = pf_exp<16>(es::simd<float, 16>(v - top.replicate_vs_w_hs<4, 1, 4, 0>(0)));
+    const auto divide_rows = [&](float eps) SYCL_ESIMD_FUNCTION {
+        es::simd<float, 4> s = v.select<4, 4>(0) + v.select<4, 4>(1);
+        s = s + v.select<4, 4>(2);
+        s = s + v.select<4, 4>(3);
+        s = s + eps;
+        v = es::div_ieee(v, es::simd<float, 16>(s.replicate_vs_w_hs<4, 1, 4, 0>(0)));
+    };
+    const auto divide_cols = [&]() SYCL_ESIMD_FUNCTION {
+        es::simd<float, 4> s = v.select<4, 1>(0) + v.select<4, 1>(4);
+        s = s + v.select<4, 1>(8);
+        s = s + v.select<4, 1>(12);
+        s = s + o.eps;
+        v = es::div_ieee(v, es::simd<float, 16>(s.replicate<4>()));
+    };
+    divide_rows(-0.0f);   // the softmax: x + -0.0f is x for every x
+    v = v + o.eps;
+    divide_cols();
+#pragma unroll 1
+    for (int i = 1; i < o.iters; ++i) {
+        divide_rows(o.eps);
+        divide_cols();
+    }
+    es::block_store<float, 16>(o.comb + m * S * S, v, kA4);
+}
+
+// Rows [first, a.M) or a part of them: global id (row, slice), work-group ROWS x 8. a.fn is the output of PfTransposeKernel;
+// a.part is not used. PrefetchW: the next weights instead of the next stream columns.
+template <bool PrefetchW>
+struct PfRowKernel : EsimdProps {
+    static constexpr uint32_t ND = 640, SLICES = 8, ROWS = 2;   // 2 rows a group balance the cores best
+    static constexpr uint32_t CHAIN = 256 * 4, RECORD = PART * 4, DOTS = ROWS * CHAIN;
+    static_assert(ND * SLICES == D && ND == D_FLAT / 32);
+    Args a;
+    MixOut o;
+    float rms_eps;
+    uint32_t first;
+
+    // Preserve subnormals to match shipped SIMT PostCombineCollapseRmsNorm + MixSinglePass<32> (ESIMD defaults to FTZ).
+    [[__sycl_detail__::add_ir_attributes_function(
+        "sycl-floating-point-control",
+        sycl::ext::intel::experimental::fp_mode::round_to_nearest | sycl::ext::intel::experimental::fp_mode::denorm_allow)]]
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<DOTS + ROWS * SLICES * RECORD>();
+        const uint32_t m = first + uint32_t(it.get_global_id(0)), row = uint32_t(it.get_local_id(0));
+        const uint32_t slice = uint32_t(it.get_global_id(1)), d0 = slice * ND;
+        const bool live = m < a.M;
+        es::simd<float, ND> h;
+        if (live) columns(m, row, slice, d0, h);
+#pragma unroll 1
+        for (uint32_t k = 0; k < SLICES; ++k) {
+            if (k == slice && live) {   // slice * 640 is 0 or 128 modulo 256
+                if (slice & 1) add_squares<128>(row, slice, h);
+                else add_squares<0>(row, slice, h);
+            }
+            es::barrier();
+        }
+        if (!live) return;
+        const es::simd<float, 1> total = es::slm_block_load<float, 1>(row * CHAIN);
+        const es::simd<float, 1> mean = es::div_ieee(total, es::simd<float, 1>(float(D)));
+        const es::simd<float, 1> r = es::rsqrt(es::simd<float, 1>(mean + rms_eps));
+        float* cur = a.cur + size_t(m) * D + d0;
+#pragma unroll
+        for (int j = 0; j < int(ND); j += 64) {
+            const es::simd<float, 64> n = es::block_load<float, 64>(a.norm_w + d0 + j, kA4);
+            const es::simd<float, 64> v = h.template select<64, 1>(j) * float(r[0]);
+            es::block_store<float, 64>(cur + j, es::simd<float, 64>(v * n), kA64);
+        }
+        if (slice) return;
+        // The levels 4, 2, 1 of the MixSinglePass tree; columns() did 16 and 8.
+        const auto of = [&](uint32_t s) SYCL_ESIMD_FUNCTION {
+            return es::simd<float, PART>(es::slm_block_load<float, PART>(DOTS + (row * SLICES + s) * RECORD));
+        };
+        const es::simd<float, PART> s04 = of(0) + of(4), s26 = of(2) + of(6), s15 = of(1) + of(5), s37 = of(3) + of(7);
+        const es::simd<float, PART> even = s04 + s26, odd = s15 + s37, dots = even + odd;
+        pf_finish_row(o, m, dots, a.zero);
+    }
+
+    // The step for the columns of this thread, up to the unnormalized h and the partial dots of the slice.
+    ESIMD_INLINE void columns(uint32_t m, uint32_t row, uint32_t slice, uint32_t d0, es::simd<float, ND>& hs) const {
+        const es::simd<float, 16> c = es::block_load<float, 16>(a.comb + size_t(m) * 16, kA4);
+        const es::simd<float, 4> pj = es::block_load<float, 4>(a.post + size_t(m) * 4, kA4);
+        const es::simd<float, 4> p = es::block_load<float, 4>(a.pre_next + size_t(m) * 4, kA4);
+        es::simd<float, S * PART> acc = 0.0f;
+        float* xp = a.streams + size_t(m) * D_FLAT + d0;
+        const float* fp = a.f + size_t(m) * D + d0;
+#pragma unroll 1
+        for (uint32_t t = 0; t < ND; t += 32) {
+            const auto weights = [&](uint32_t s, uint32_t col) SYCL_ESIMD_FUNCTION {
+                return a.fn + size_t(s * D + d0 + col) * OUT;
+            };
+            if (t + 32 < ND) {
+                if constexpr (PrefetchW) {
+#pragma unroll
+                    for (uint32_t s = 0; s < S; ++s)
+#pragma unroll
+                        for (int k = 0; k < 12; ++k) es::prefetch<float, 64>(weights(s, t + 32) + k * 64, kPrefetch);
+                } else {
+#pragma unroll
+                    for (uint32_t s = 0; s < S; ++s) es::prefetch<float, 32>(xp + s * D + t + 32, kPrefetch);
+                    es::prefetch<float, 32>(fp + t + 32, kPrefetch);
+                }
+            }
+            es::simd<float, S * 32> x;
+#pragma unroll
+            for (int s = 0; s < int(S); ++s)
+                x.template select<32, 1>(s * 32) = es::block_load<float, 32>(xp + s * D + t, kA64);
+            const es::simd<float, 32> y = es::block_load<float, 32>(fp + t, kA64);
+            es::simd<float, S * 32> z;   // the updated streams
+#pragma unroll
+            for (int j = 0; j < int(S); ++j) {
+                es::simd<float, 32> sum;
+#pragma unroll
+                for (int s = 0; s < int(S); ++s) {
+                    const es::simd<float, 32> xs = x.template select<32, 1>(s * 32);
+                    const es::simd<float, 32> u = rounded<32>(xs * float(c[s * 4 + j]), a.zero);
+                    if (s == 0) sum = u;
+                    else sum = sum + u;
+                }
+                const es::simd<float, 32> v = rounded<32>(y * float(pj[j]), a.zero) + sum;
+                es::block_store<float, 32>(xp + j * D + t, v, kA64);
+                z.template select<32, 1>(j * 32) = v;
+            }
+            es::simd<float, 32> h;
+#pragma unroll
+            for (int j = 0; j < int(S); ++j) {
+                const es::simd<float, 32> v = z.template select<32, 1>(j * 32);
+                const es::simd<float, 32> u = rounded<32>(v * float(p[j]), a.zero);
+                if (j == 0) h = u;
+                else h = h + u;
+            }
+            hs.template select<32, 1>(t) = h;
+#pragma unroll
+            for (int b = 0; b < 32; b += 8) {
+                es::simd<float, S * 192> w;   // 8 columns of every stream
+#pragma unroll
+                for (uint32_t s = 0; s < S; ++s)
+#pragma unroll
+                    for (int k = 0; k < 3; ++k)
+                        w.template select<64, 1>(s * 192 + k * 64) = es::block_load<float, 64>(weights(s, t + b) + k * 64, kA64);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+#pragma unroll
+                    for (int s = 0; s < int(S); ++s) {
+                        const es::simd<float, 16> x16 = float(z[s * 32 + b + j]);
+                        acc.template select<16, 1>(s * PART) = esx::fma<float, 16>(
+                            x16, w.template select<16, 1>(s * 192 + pf_w16(j)), acc.template select<16, 1>(s * PART));
+                    }
+#pragma unroll
+                    for (int s = 0; s < int(S); ++s) {
+                        const es::simd<float, 8> x8 = float(z[s * 32 + b + j]);
+                        acc.template select<8, 1>(s * PART + 16) = esx::fma<float, 8>(
+                            x8, w.template select<8, 1>(s * 192 + pf_w8(j)), acc.template select<8, 1>(s * PART + 16));
+                    }
+#pragma unroll
+                    for (int s = 0; s < int(S); ++s) {
+                        const es::simd<float, 1> xj = z.template select<1, 1>(s * 32 + b + j);
+                        acc.template select<1, 1>(s * PART + OUT) =
+                            esx::fma<float, 1>(xj, xj, acc.template select<1, 1>(s * PART + OUT));
+                    }
+                }
+            }
+        }
+        const es::simd<float, PART> even = acc.template select<PART, 1>(0) + acc.template select<PART, 1>(2 * PART);
+        const es::simd<float, PART> odd = acc.template select<PART, 1>(PART) + acc.template select<PART, 1>(3 * PART);
+        es::slm_block_store<float, PART>(DOTS + (row * SLICES + slice) * RECORD, es::simd<float, PART>(even + odd));
+    }
+
+    // sum256: chain l sums h[l + 256 i]^2 in ascending i, across the slices. The last slice leaves the total of the row.
+    template <int L0>
+    ESIMD_INLINE void add_squares(uint32_t row, uint32_t slice, es::simd<float, ND>& h) const {
+        es::simd<float, 256> ss = 0.0f;
+        if (slice) ss = es::slm_block_load<float, 256>(row * CHAIN);
+#pragma unroll
+        for (int j = 0; j < int(ND); j += 32) {
+            const es::simd<float, 32> v = h.template select<32, 1>(j);
+            ss.template select<32, 1>((L0 + j) % 256) += rounded<32>(v * v, a.zero);
+        }
+        if (slice + 1 < SLICES) {
+            es::slm_block_store<float, 256>(row * CHAIN, ss);
+            return;
+        }
+        es::simd<float, 16> part;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) part[k] = pf_fold16(ss.template select<16, 1>(k * 16));
+        es::slm_block_store<float, 1>(row * CHAIN, es::simd<float, 1>(pf_fold16(part)));
+    }
+};
+
+// a.fn is still the weight in its file layout.
+inline void launch_pf_step(sycl::queue& q, const Args& a, const MixOut& out, float rms_eps, float* scratch) {
+    constexpr uint32_t ROWS = PfRowKernel<false>::ROWS, SLICES = PfRowKernel<false>::SLICES;
+    const uint32_t M = a.M, block = M <= kPfWaveRows ? M : (M + 3) / 4 * 2;   // two even halves above one wave
+    const bool prefetch_w = M <= kPfWaveRows ? M >= 192 : M >= 320;
+    Args b = a;
+    b.fn = scratch;
+    for (uint32_t first = 0; first < M; first += block) {
+        const uint32_t rows = M - first < block ? M - first : block;
+        const sycl::nd_range<2> range{{(rows + ROWS - 1) / ROWS * ROWS, SLICES}, {ROWS, SLICES}};
+        q.parallel_for(sycl::nd_range<1>{PfTransposeKernel::THREADS, 32}, PfTransposeKernel{{}, a.fn, scratch});
+        if (prefetch_w) q.parallel_for(range, PfRowKernel<true>{{}, b, out, rms_eps, first});
+        else q.parallel_for(range, PfRowKernel<false>{{}, b, out, rms_eps, first});
+    }
+}
+
+// The arguments of try_combine_norm_mix, M = 160 .. 512. scratch: pf_scratch_floats(M) floats whose contents are lost.
+// False: nothing was submitted.
+inline bool try_pf_combine_norm_mix(sycl::queue& q, const float* f, float* streams, const float* post, const float* comb,
+                                    const float* pre_next, const float* norm_w, float* cur, const float* fn,
+                                    const float* scale, const float* base, float* out_pre, float* out_post, float* out_comb,
+                                    float* scratch, size_t scratch_len, uint32_t M, float rms_eps, float hc_eps, int iters) {
+    static_assert(kPfMinM == 160 && kPfMinM == kMaxM + 1 && kPfMinM == hc::detail::kMixSinglePassMinM);
+    if (!pf_combine_rows_win(M) || !q.is_in_order() || scratch_len < pf_scratch_floats(M) ||
+        q.get_device().get_info<sycl::info::device::max_work_group_size>() <
+            hc::detail::kMixSinglePassSubgroups * hc::detail::SG)
+        return false;
+    for (const void* p : {(const void*)f, (const void*)streams, (const void*)cur, (const void*)fn, (const void*)scratch})
+        if (!p || reinterpret_cast<uintptr_t>(p) % 64) return false;
+    hc::detail::validate_rms_eps(rms_eps);
+    hc::detail::validate_sinkhorn_params(hc_eps, iters);
+    const size_t nd = size_t(M) * D, nc = size_t(M) * S;
+    hc::detail::validate_disjoint({{streams, nd * S}, {f, nd}, {cur, nd}, {post, nc}, {comb, nc * S}, {pre_next, nc},
+                                   {norm_w, D}, {fn, size_t(OUT) * D_FLAT}, {scale, 3}, {base, OUT}, {out_pre, nc},
+                                   {out_post, nc}, {out_comb, nc * S}, {scratch, pf_scratch_floats(M)}});
+    launch_pf_step(q, Args{f, post, comb, pre_next, norm_w, fn, streams, cur, nullptr, M, 0u},
+                   MixOut{scale, base, out_pre, out_post, out_comb, hc_eps, iters}, rms_eps, scratch);
     return true;
 }
 

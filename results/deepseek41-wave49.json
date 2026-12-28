@@ -1,0 +1,162 @@
+{
+  "wave": "W49",
+  "title": "DeepSeek-V4.1-Flash-1214 1-TU (mla_moe_tu.o) — 1-Pass Balanced hc_norm (P2048 +1.87% / -14.8 ms, P4096 +1.88% / -24.8 ms, P8192 +2.55% / -59.8 ms) + Cross-Model qwen4_q8p Reuse + Lossless Q6_V2 Double-Buffer (P2048 +0.53%, P4096 +0.13%, P8192 +0.15%, Exact 0-ULP SHAs)",
+  "models": "opus=W49 kimi=W49 astra=W49 carbon=W49",
+  "playbook": "updated(playbook/PATTERNS.md,playbook/ANTI-PATTERNS.md)",
+  "baseline_commit": "451c96d1d9",
+  "baseline_binary_sha256": "ed22c9248133455ac177b836576284007ca2f67863439656ce62477bd7eb5e4e",
+  "binary_sha256": "b7b522e2a584f4b8e663bec92c76d4ac72b247ed29bb61b2c70bc3ce497e8225",
+  "pinned_headers_sha256": {
+    "xe2_dsv41_lossless_mla_fast.hpp": "7305a8497fe7e53828c9d0d7f329aa975bf9777ee54677e2d8dc8227442e6bd9",
+    "qwen4_q8p_prefill_fast.hpp": "2f8e74ae105b71cfe653f40d60bec60883a301189f71b1b4011f216fe8ee0b9b",
+    "qwen4_hc_prefill_fast.hpp": "2ee0de59511f118e8315a855a5355c0e9ed9b17e4b7822023f5abac43a59e8e2"
+  },
+  "host_cache_key_bits_added": 0,
+  "extra_vram_bytes": 0,
+  "zeinfo": {
+    "images": 64,
+    "kernels": 6182,
+    "kernels_delta_vs_w48": 12,
+    "spills": 6,
+    "spills_delta": 0,
+    "private_kernels": 19,
+    "private_delta": 0,
+    "thread_buffer_kernels": 31,
+    "thread_buffer_delta": 0,
+    "new_or_changed": []
+  },
+  "track_a": {
+    "owner": "claude-opus-5-6 (high)",
+    "flag": "B70_DSV41_HC_PF_1PASS",
+    "default": true,
+    "rollback": "exact \"0\"",
+    "files": [
+      "arcane/src/models/deepseek41_hc_fast.hpp",
+      "arcane/src/models/deepseek41_graph.hpp"
+    ],
+    "notes": "Balanced 1-pass hc_norm (Combine=true, M=160..512, PfTransposeKernel + PfRowKernel<0/1>, fp_mode::denorm_allow, max_work_group_size >= 512). Collapsed row stays in registers until RMSNorm finishes (writes cur once); transposes w_fn into 491,520-float scratch (rk.q) per <=256-row wave. Combine=false (try_hc_entry_fast) reached 1.09x cold at M=512 (below 1.15x gate) and was left off.",
+    "card4_abba": {
+      "cold_us": {
+        "M160": {"old": 103.1, "new": 68.0, "speedup": 1.516},
+        "M256": {"old": 134.2, "new": 99.0, "speedup": 1.356},
+        "M384": {"old": 212.1, "new": 175.5, "speedup": 1.208},
+        "M512": {"old": 295.0, "new": 221.8, "speedup": 1.330}
+      },
+      "rot_us": {
+        "M160": {"old": 119.7, "new": 87.6, "speedup": 1.366},
+        "M256": {"old": 159.2, "new": 122.2, "speedup": 1.303},
+        "M384": {"old": 228.5, "new": 191.8, "speedup": 1.191},
+        "M512": {"old": 302.4, "new": 246.3, "speedup": 1.228}
+      },
+      "live_us": {
+        "M160": {"old": 129.0, "new": 112.4, "speedup": 1.147},
+        "M256": {"old": 164.7, "new": 137.0, "speedup": 1.202},
+        "M384": {"old": 234.8, "new": 205.5, "speedup": 1.142},
+        "M512": {"old": 317.6, "new": 251.1, "speedup": 1.265}
+      },
+      "bits_cases": 48,
+      "bits_fails": 0
+    }
+  },
+  "track_b1": {
+    "owner": "kimi-code/k3.1-pro (high)",
+    "flag": "B70_DSV41_Q8P_SLM_PF",
+    "default": true,
+    "rollback": "exact \"0\"",
+    "file": "arcane/src/models/deepseek41_prefill_fast.hpp",
+    "notes": "Cross-model read-only reuse of hash-pinned qwen4_q8p_prefill_fast.hpp (!B70_SHARED_HOST_ONLY && !B70_XE_LPG), gated by qwen4_q8p::shape_ok and 64B alignment.",
+    "card4_abba_n25": {
+      "sh_down": {"M64": 1.002, "M128": 1.141, "M256": 1.685, "M512": 1.494},
+      "wo_b": {"M64": 1.001, "M128": 1.086, "M256": 1.727, "M512": 1.839},
+      "sh_gate_up": {"M64": 1.285, "M128": 1.255, "M256": 1.259, "M512": 1.960},
+      "wq_a": {"M64": 1.352, "M128": 1.298, "M256": 1.299, "M512": 1.283}
+    }
+  },
+  "track_b2_q6_v2": {
+    "owner": "kimi-code/k3.1-pro (high)",
+    "flag": "B70_DSV41_LL_PF_Q6_V2",
+    "default": true,
+    "rollback": "exact \"0\"",
+    "file": "arcane/src/models/deepseek41_lossless_pf_fast.hpp",
+    "notes": "Barrier-free, zero-SLM x0/x1 register double-buffering in LlPfFastQ6Kernel<FAM, C, true> keeping default L1/L2 caching (NO WSTREAM).",
+    "card4_abba_n20": {
+      "q6k_wq_b": {"M17": 1.004, "M32": 1.015, "M64": 1.017, "M128": 1.019, "M256": 1.019, "M512": 1.016},
+      "q6k_wo_b": {"M32": 1.030, "M64": 1.027, "M128": 1.024, "M256": 1.017, "M512": 1.014},
+      "q6k_wq_a": {"M32": 1.029, "M64": 1.032, "M128": 1.042, "M256": 1.026, "M512": 0.990},
+      "q6k_wo_a": {"M17": 1.010, "M32": 1.014, "M64": 1.017, "M128": 1.018, "M256": 1.025, "M512": 1.021},
+      "q6k_dual_qkv": {"M32": 1.040, "M64": 1.023, "M128": 1.031, "M256": 1.024, "M512": 1.009},
+      "q6k_engram": {"M256": 1.021, "M512": 1.020},
+      "diff_bits": 0
+    }
+  },
+  "pruned_no_gos": {
+    "hc_pf_combine_false": "1.09x cold at M=512 (below 1.15x gate); left off",
+    "Q8_WSTREAM": "0.952x-1.011x (1.054x single outlier wq_a M=32); pruned",
+    "Q5_WSTREAM": "0.994x-1.019x; pruned",
+    "Q6_WSTREAM": "0.951x-0.972x regression across shapes (1.053x single outlier wq_b M=32); pruned",
+    "Q5_V2": "0.981x-1.021x and 640 B spill on kShexp; pruned",
+    "B3_mla_v4_opt": "0.975x-1.008x (-2.5% regression on ratio=0); fully reverted"
+  },
+  "track_c": {
+    "owner": "kimi-code/k3.2-flash (high)",
+    "cpu_test": "arcane/tests/test_dsv41_w49_cpu.py",
+    "ci_flags": "--require-track-a --require-b1 --require-b2-q6",
+    "ci_workflow": ".github/workflows/repository-hygiene.yml"
+  },
+  "audits": {
+    "carbon_pro": "CLEAN on all 3 production tracks (0 P0/P1 in engine code); flagged test false-pass gaps (fixed)",
+    "codex_astra_6_3_high": "Caught Track A P0 (PfRowKernel missing fp_mode::denorm_allow) + P2 (max_work_group_size >= 512) + Track C CI/false-pass gaps (all fixed & re-verified); B1 and Q6 runtime CLEAN"
+  },
+  "live_6x_b70_ep6": {
+    "ok": true,
+    "requested_stages_ok": true,
+    "total_new_gpu_faults": 0,
+    "journal_k_b_delta": 0,
+    "journal_cursor_delta": 0,
+    "elapsed_s": 2711.0,
+    "golden_shas": {
+      "P2048": "9fae1f63581f",
+      "P4096": "447a25d6b990",
+      "P8192": "6178bd65d940"
+    },
+    "balanced_prefill_abba": {
+      "ok": true,
+      "new_gpu_faults": 0,
+      "P2048": {"old_a1": 809.31, "new_b1": 793.73, "new_b2": 793.56, "old_a2": 807.59, "old_mean_ms": 808.45, "new_mean_ms": 793.645, "delta_ms": -14.805, "speedup": 1.01865, "rb_hc_pf_1pass_ms": 805.53, "rb_q8p_slm_pf_ms": 787.65},
+      "P4096": {"old_a1": 1347.64, "new_b1": 1325.96, "new_b2": 1317.64, "old_a2": 1345.60, "old_mean_ms": 1346.62, "new_mean_ms": 1321.80, "delta_ms": -24.820, "speedup": 1.01878, "rb_hc_pf_1pass_ms": 1348.59, "rb_q8p_slm_pf_ms": 1315.44},
+      "P8192": {"old_a1": 2411.67, "new_b1": 2350.21, "new_b2": 2351.10, "old_a2": 2409.30, "old_mean_ms": 2410.485, "new_mean_ms": 2350.655, "delta_ms": -59.830, "speedup": 1.02545, "rb_hc_pf_1pass_ms": 2411.52, "rb_q8p_slm_pf_ms": 2365.15},
+      "domain_decode_tps": {
+        "code": {"old_mean": 160.395, "new_mean": 160.457, "speedup": 1.00039},
+        "math": {"old_mean": 160.349, "new_mean": 160.339, "speedup": 0.99994},
+        "prose": {"old_mean": 157.808, "new_mean": 157.876, "speedup": 1.00043}
+      },
+      "all_arms_exact_sha_identity": true,
+      "domain_exact_sha_identity": true,
+      "rollback_sha_exact_ok": true
+    },
+    "lossless_prefill_abba": {
+      "ok": true,
+      "new_gpu_faults": 0,
+      "P2048": {"old_a1": 4307.62, "new_b1": 4302.88, "new_b2": 4286.52, "old_a2": 4327.34, "old_mean_ms": 4317.48, "new_mean_ms": 4294.70, "delta_ms": -22.780, "speedup": 1.00530, "rb_q6_v2_ms": 4331.81},
+      "P4096": {"old_a1": 6996.69, "new_b1": 7014.75, "new_b2": 7005.74, "old_a2": 7042.64, "old_mean_ms": 7019.665, "new_mean_ms": 7010.245, "delta_ms": -9.420, "speedup": 1.00134, "rb_q6_v2_ms": 7020.01},
+      "P8192": {"old_a1": 12722.60, "new_b1": 12674.92, "new_b2": 12696.43, "old_a2": 12687.30, "old_mean_ms": 12704.95, "new_mean_ms": 12685.675, "delta_ms": -19.275, "speedup": 1.00152, "rb_q6_v2_ms": 12734.72},
+      "domain_decode_tps": {
+        "code": {"old_mean": 81.599, "new_mean": 81.666, "speedup": 1.00081},
+        "math": {"old_mean": 78.178, "new_mean": 81.466, "speedup": 1.04206},
+        "prose": {"old_mean": 79.136, "new_mean": 80.078, "speedup": 1.01190}
+      },
+      "all_arms_exact_sha_identity": true,
+      "domain_exact_sha_identity": true,
+      "rollback_sha_exact_ok": true
+    },
+    "omode_roundtrip": {
+      "ok": true,
+      "rt_exact": true,
+      "roundtrip_sha_match": true,
+      "ll_initial_prefill_ms": 5083.78,
+      "bal_mode1_prefill_ms": 952.80,
+      "ll_after_prefill_ms": 4323.29,
+      "new_gpu_faults": 0
+    }
+  }
+}

@@ -177,7 +177,22 @@ Silicon ceilings referenced here (DRAM read/write ceilings, cache sizes, GRF/WG/
 ### Adding Per-Block / Per-Quartet `es::fence<local>` + `split_barrier` + SLM Staging to L1-Resident Low-`MT` Dense Prefill
 - **Why it fails:** Unlike skewed 512-row MoE `gather` (W47A, where 12 hits/expert thrash L1 tags and amortize one barrier across 12 hits), low-`MT` (`8–16` tokens) dense `Q8_0`/`Q5_K` prefill kernels already achieve high L1 hit rates with zero barriers. Inserting `es::fence<local>` + `split_barrier` + SLM round-trips every 32-element block (`160–256` barriers/thread) or every quartet (`80` barriers/thread) adds stall cycles and register pressure on top of an exact `1.0 FLOP/instr` inner loop.
 - **Evidence:** DeepSeek Wave-48 Track B (`LlPfFastQ8V2Kernel` / `LlPfFastQ5V2Kernel`, reverted): passed `0` differing bits and `grf=128 spill=0 priv=0 ptmb=False`, **but regressed across all 8 shapes** on Card-4 cold-DRAM ABBA (`wq_b 0.990×`, `wo_b 0.828×`, `sh_down 0.873×`, `wo_a 0.850×`, `shexp 0.863×`, `dual_qkv 0.887×`, `q5k_shexp 0.877×`, `q5k_sh_down 0.850×`) (`results/deepseek41-wave48.md`).
-- **Re-open when:** Attacking low-`MT` dense prefill without barriers/SLM — e.g. `L1<streaming>, L2<cached>` on unique per-thread weight loads, `lsc_load_2d` replacing `es::gather` in `Q5_K`, or register double-buffering `x` in `Q6_K`.
+- **Re-open when:** Attacking low-`MT` dense prefill without barriers/SLM — e.g. register double-buffering `x` in `Q6_K` with default L1/L2 caching (`Q6_V2`, shipped in Wave-49).
+
+### `L1<streaming>, L2<cached>` Weight/Key Hints on Overlapping-Line Lossless Prefill & MLA Kernels
+- **Why it fails:** Marking weight or key loads `L1<streaming>` to avoid polluting L1 breaks spatial and overlapping-superblock L1 reuse (`load<32>(blk-2)` in `Q6_K`, sliding-window / shared-top-k keys in `mla_v4`), causing extra L1 misses and regressions even when accesses look "unique per thread".
+- **Evidence:** DeepSeek Wave-49 Card-4 cold-DRAM ABBA (`n=20..25`, `0` diffs): `Q8_WSTREAM` `0.952–1.011×` (neutral), `Q5_WSTREAM` `0.994–1.019×` (neutral), **`Q6_WSTREAM` `0.951–0.972×` regression** across `q6k_wo_b`/`wq_a`/`wo_a`/`dual_qkv`/`engram`, and B3 `B70_DSV41_LOSSLESS_MLA_V4_OPT` **`0.975–1.008×`** (`-2.5%` on `ratio=0`, fully reverted) (`results/deepseek41-wave49.md`).
+- **Re-open when:** Loads are provably non-overlapping across both lanes and concurrent waves in L1 (verified by per-shape cold-DRAM and warm-L1 ABBA).
+
+### Uncached Cache Hints on `hc_norm` `streams` / Register-Spilling `Q5_V2` / Sub-Gate `Combine=false` 1-Pass `hc_norm`
+- **Why it fails:** Three Wave-49 pruned candidates: (1) uncached cache hints on `hc_norm` `streams` lost `2–6×` because `streams` is reused across slices/passes inside the same kernel; (2) `LlPfFastQ5V2Kernel` register double-buffering exceeded `grf_size<128>` (`640 B` spill on `kShexp`, `0.981–1.021×`); (3) `Combine=false` 1-pass `hc_norm` (`try_hc_entry_fast`) reached only `1.09×` cold at `M=512`, below the `1.15×` ROI gate for its extra complexity.
+- **Evidence:** DeepSeek Wave-49 Track A (`deepseek41_hc_fast.hpp`) and Track B2 (`deepseek41_lossless_pf_fast.hpp`) Card-4 logs (`results/deepseek41-wave49.md`).
+- **Re-open when:** Only if a new layout eliminates `streams` reuse or reduces live registers in `Q5_V2` to `0 B` spill.
+
+### Assuming `arcane/scripts/build.sh` Overwrites `arcane/build/b70_engine`
+- **Why it fails:** `arcane/scripts/build.sh` links the final binary to `/tmp/b70-engine-build/b70_engine` and does **not** automatically overwrite `arcane/build/b70_engine`. Running `.ze_info` or live gates without explicitly auditing and installing from `/tmp/b70-engine-build/b70_engine` silently benchmarks the previous wave's binary.
+- **Evidence:** Wave-49 caught `ed22c924` (W48) still sitting in `arcane/build/b70_engine` before auditing `/tmp/b70-engine-build/b70_engine` (`b7b522e2`) and atomically installing it (`results/deepseek41-wave49.md`).
+- **Re-open when:** Never — always run `.ze_info` against `/tmp/b70-engine-build/b70_engine`, atomically install to `arcane/build/b70_engine` and `~/.local/bin/b70_engine`, and verify the installed SHA-256 differs from baseline.
 
 ## Cross-References
 - Positive counterparts to these traps: `playbook/PATTERNS.md`.

@@ -16,6 +16,8 @@
 #include "xe2_gemv.hpp"
 #ifndef B70_XE_LPG
 #include "xe2_q8p_dpas_m8.hpp"
+// Both Qwen4 headers are self-contained and keep their kernels in b70::qwen4_{hc,q8p}.
+#include "qwen4_q8p_prefill_fast.hpp"
 #endif
 #endif
 #endif
@@ -24,6 +26,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -604,9 +607,29 @@ struct EsimdDsv41Q8PFp16GroupedWoAKernel {
     }
 };
 
+inline bool q8p_slm_pf_enabled() noexcept {
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG) || defined(B70_NO_FMA) || defined(INK_NO_FMA)
+    return false;
+#else
+    static const bool on = [] {
+        const char* s = std::getenv("B70_DSV41_Q8P_SLM_PF");
+        return !(s && s[0] == '0' && s[1] == '\0');
+    }();
+    static const bool xmx = env_flag("B70_ESIMD_XMX", true);
+    return on && xmx;
+#endif
+}
+
 inline bool launch_dsv41_q8p_fp16_prepacked(sycl::queue& q, const uint8_t* W, const sycl::half* P,
                                             float* Y, int N, int K, int M) {
     if (!q.is_in_order() || !valid_q8p_gemm(W, P, Y, N, K, M, K, N, false)) return false;
+#if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
+    if (q8p_slm_pf_enabled() && qwen4_q8p::shape_ok(N, K, M) &&
+        qwen4_q8p::aligned(W) && qwen4_q8p::aligned(P) && qwen4_q8p::aligned(Y)) {
+        prof_emit(qwen4_q8p::launch_f16(q, W, P, Y, N, K, M));
+        return true;
+    }
+#endif
     const auto* p_bf = reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(P);
     if (N < 1024) {
         const int Mpad = ((M + 15) / 16) * 16;
