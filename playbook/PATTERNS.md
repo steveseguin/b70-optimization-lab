@@ -36,6 +36,12 @@ How to use: profile first to classify the active bottleneck, pick a pattern whos
 
 ## 2. Compute / Cache-Bound Prefill
 
+### Group SIMD prefill work without reordering arithmetic
+
+When each prompt tile launches independently, dispatch complete tiles in one grid and keep the old path for the tail. For raw mixture-of-experts gate/up weights, group slots by expert on device and scatter results to the original slots. Keep one-row decode, per-lane accumulation and expert reduction order fixed. Eligibility depends on route reuse, subgroup width and the overhead of sorting. Measure the two changes separately before combining them. Exercise one row below, at and above tile and group boundaries. Check both output IDs and total request time.
+
+The [Windows Xe-LPG measurements](../arcane/tests/xe_lpg_265k/README.md) cover a single integrated GPU and a private Qwen4 graph. Recheck each architecture and precision separately.
+
 ### Route Medium and Wide `M` onto Staged XMX / Matrix-Unit Tiles
 - **Mechanism:** Convert weight and activation tiles into matrix-unit (BF16/FP16 or INT8 DPAS) fragments with SLM/block-2D staging and multiple concurrent accumulators (`MT`/`NT` tiles, `KC` inner blocking), replacing scalar FMA loops once `M` exceeds GEMV territory.
 - **When it wins:** Prefill and wide speculative verification (`M >= 8..16`) where vector FMA units saturate long before matrix units do.
