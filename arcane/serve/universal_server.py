@@ -11186,7 +11186,7 @@ class _RealtimeTurn:
         return self.replica.engine.send_cancel(timeout=min(timeout, 0.05), tx_id=tx_id)
 
     def prompt(self, messages: list[dict]) -> tuple[list[int], list[int], list[str], dict[int, str], Any]:
-        """(prompt IDs, stop IDs, stop strings, marker IDs, output splitter), formatted as _post does it.
+        """(prompt IDs, stop IDs, stop strings, marker IDs, output splitter) for a voice turn.
 
         Thinking is off, or at its minimum where the model always thinks: nobody hears it, it only delays the answer.
         """
@@ -11208,6 +11208,26 @@ class _RealtimeTurn:
             else:
                 segs, stop_strs, in_think = format_chat_segments(arch, messages, self.model_name,
                                                                  qwen35_chat_framing=framing or "preserve")
+                # Only hybrid Qwen3 checkpoints declare this switch. Match the actual generation
+                # branch, not a model name or a mention of <think> in the history renderer.
+                if (arch == "qwen3" and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
+                        and (self.chat_template or "").replace("\r\n", "\n").rstrip().endswith(
+                            "{%- if add_generation_prompt %}\n"
+                            "    {{- '<|im_start|>assistant\\n' }}\n"
+                            "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+                            "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+                            "    {%- endif %}\n"
+                            "{%- endif %}")):
+                    # Replay the same empty marker after prior role headers. Otherwise the next
+                    # KP misses even the system prefix. Never splice markup into user content.
+                    header = [("<|im_start|>", True), ("assistant\n", False)]
+                    empty = [("<think>", True), ("\n\n", False), ("</think>", True), ("\n\n", False)]
+                    replay = []
+                    for i, seg in enumerate(segs):
+                        replay.append(seg)
+                        if i and segs[i-1:i+1] == header:
+                            replay.extend(empty)
+                    segs = replay
             prompt_ids, stop_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing), []
         if eng.eos_id >= 0:
             stop_ids = [*stop_ids, eng.eos_id]
