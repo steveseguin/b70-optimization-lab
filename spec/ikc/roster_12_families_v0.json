@@ -1,0 +1,819 @@
+{
+  "SPDX-License-Identifier": "MIT-0",
+  "schema": "ikc-roster-12-families-v0",
+  "as_of": "2026-12-29",
+  "source_commit": "6915df979836e0d4c73dd9d4f3f1c058c58a6634",
+  "provenance": {
+    "captured_utc": "2026-12-29T08:10:29.310985+00:00",
+    "host": "steve-TURIND8-2L2T",
+    "kernel": "7.0.0-38-generic",
+    "cpu_model": "AMD EPYC 9015 8-Core Processor",
+    "nproc": 8,
+    "mem_free_line": "Mem:           15548       12107        1319           3        2458        3441",
+    "swap_free_line": "Swap:          36863       13556       23307",
+    "git_head": "6915df979836e0d4c73dd9d4f3f1c058c58a6634",
+    "system_driver_pkgs": [
+      "intel-opencl-icd=26.22.38646.7-1~24.04~ppa1",
+      "libze-intel-gpu-dev=26.22.38646.7-1~24.04~ppa1",
+      "libze-intel-gpu-raytracing=1.2.4-2~24.04~ppa3",
+      "libze-intel-gpu1=26.22.38646.7-1~24.04~ppa1",
+      "libze1:amd64=1.28.6-1~24.04~ppa1"
+    ],
+    "staged_neo2644_debs": [
+      "intel-igc-core-2_2.43.9+23453_amd64.deb",
+      "intel-igc-opencl-2_2.43.9+23453_amd64.deb",
+      "intel-ocloc_26.44.40734.8-0_amd64.deb",
+      "intel-opencl-icd_26.44.40734.8-0_amd64.deb",
+      "libigdgmm12_22.10.2_amd64.deb",
+      "libze-dev_1.36.0+u24.04_amd64.deb",
+      "libze-intel-gpu1_26.44.40734.8-0_amd64.deb",
+      "libze1_1.36.0+u24.04_amd64.deb"
+    ],
+    "icpx_version": "Intel(R) oneAPI DPC++/C++ Compiler 2026.1.1 (2026.1.1.20260724)",
+    "system_ocloc_version": "26.22.38646.7",
+    "staged_neo2644_ocloc_version": "26.44.40734.8",
+    "sycl_ls_gpu": [
+      "[level_zero:gpu][level_zero:0] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:1] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:2] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:3] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:4] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:5] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]"
+    ],
+    "fault_baseline_count": 189,
+    "binaries": {
+      "b70_engine": {
+        "path": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "size_bytes": 293355536,
+        "sha256": "ccea4674c4e8e3b3ed05aec0b21891987b44e7a6e4a64e9f401e9944e320bfee"
+      },
+      "arcane_ltx25": {
+        "path": "/home/steve/b70-optimization-lab/arcane/build/arcane_ltx25",
+        "size_bytes": 2801864,
+        "sha256": "b5f584fbcaa7dfc58d1f355d5853ad85833af7751c60ee38e50b4a79ca38112b"
+      },
+      "arcane_minimax_h3": {
+        "path": "/home/steve/b70-optimization-lab/arcane/build/arcane_minimax_h3",
+        "size_bytes": 2919232,
+        "sha256": "cdc3ee895e7e530c0172de5c5f0b4801e8d49c63ff335dce2ae97a956b1635ef"
+      },
+      "arcane_tokenizer": {
+        "path": "/home/steve/b70-optimization-lab/arcane/build/arcane_tokenizer",
+        "size_bytes": 353376,
+        "sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24"
+      }
+    }
+  },
+  "attribution_rules": {
+    "T_total_dev": "Total device step-time denominator in milliseconds per step (or per DiT/VAE unit for video). T_total_dev INCLUDES collective waits (TP allreduce / tp_sync stalls), H2D staging and host-to-device expert/page copies, and every demoted model-local header's kernel time (demoted-to-model-src headers stay in the denominator, never removed to inflate shares).",
+    "collective_waits_in_denominator": true,
+    "h2d_staging_in_denominator": true,
+    "demoted_model_local_headers_kept_in_denominator": true,
+    "unattributed_gap_column": "unattributed_gap_ms_step (explicit column in every ledger row; never silently dropped or folded into a contracted bucket)",
+    "native_fallback": "native_fallback time is excluded from S_g2_passed (both numerator and denominator basis per docs/ikc-consensus-plan.md S_g2_passed >= 85% of contracted time excluding native_fallback) and reported separately as native_fallback_ms_step / native_fallback_share; a fallback on fail or inconclusive is never counted as pass.",
+    "ledger_separation": "Lossless EXACT FP16 KV ledger (lossless_ledger) is strictly separated from the Opt-In BOUNDED/LOSSY ledger (optin_ledger). Compressed KV (--kv q8_0/q8/fp4), XMX balanced prefill, lossy VAE (--vae-bf16) or any lossy lever appears ONLY in optin_ledger and never contributes to a Lossless EXACT or full-16-bit-KV claim. Full FP16/BF16 KV is mandatory in lossless_ledger.",
+    "s_contracted_targets": {
+      "decode_dit": 0.9,
+      "prefill_vae": 0.85
+    },
+    "s_g2_passed_target": 0.85,
+    "profiling_protocol": "B70_PROF=0 runs FIRST and are the ONLY source of true wall tok/s, ms/step and greedy token SHA-256. B70_PROF=1 runs SECOND on a fresh process for stage/bucket breakdown only and is never used as a speed headline.",
+    "fault_gate": "Kernel journal (journalctl -k -b) fault count is read before and after runs; any positive delta aborts immediately. No GPU server is left running."
+  },
+  "families": [
+    {
+      "index": 1,
+      "id": "qwen4",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/mnt/fast-ai/llm-models/Qwen4-35B-A3B-XeBit4",
+      "model_args": [
+        "--dflash",
+        "/mnt/fast-ai/llm-models/DBlaze-FT-Qwen4-35B-A3B"
+      ],
+      "cards": [
+        4
+      ],
+      "card_args": [
+        "--card",
+        "4"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70",
+      "license_note": null,
+      "timeout_sec": 2400,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED",
+          "kv": "q8_0",
+          "flags": "--mode balanced",
+          "args": [
+            "--mode",
+            "balanced"
+          ]
+        }
+      }
+    },
+    {
+      "index": 2,
+      "id": "muse_glimmer",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "model_args": [
+        "--draft",
+        "/mnt/fast-ai/llm-models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+      ],
+      "cards": [
+        4
+      ],
+      "card_args": [
+        "--card",
+        "4"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70",
+      "license_note": null,
+      "timeout_sec": 2400,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED/LOSSY",
+          "kv": "q8_0",
+          "flags": "--mode balanced --kv q8_0",
+          "args": [
+            "--mode",
+            "balanced",
+            "--kv",
+            "q8_0"
+          ]
+        }
+      }
+    },
+    {
+      "index": 3,
+      "id": "deepseek41",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+      "model_args": [
+        "--ple",
+        "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+        "--draft",
+        "/mnt/fast-ai/llm-models/unsloth-DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
+      ],
+      "cards": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "card_args": [
+        "--cards",
+        "0,1,2,3,4,5"
+      ],
+      "gpu_count": 6,
+      "topology": "6x EP6",
+      "license_note": null,
+      "timeout_sec": 3600,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED (XMX dense prefill; FP16 KV)",
+          "kv": "f16",
+          "flags": "--mode balanced",
+          "args": [
+            "--mode",
+            "balanced"
+          ]
+        }
+      }
+    },
+    {
+      "index": 4,
+      "id": "inkling2",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-IQ4_XS.gguf",
+      "model_args": [
+        "--draft",
+        "/mnt/fast-ai/llm-models/Inkling-2-Mini-GGUF/dflash2-Inkling-2-Mini-Q8_0.gguf"
+      ],
+      "cards": [
+        4
+      ],
+      "card_args": [
+        "--card",
+        "4"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70",
+      "license_note": null,
+      "timeout_sec": 2400,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED/LOSSY",
+          "kv": "f16",
+          "flags": "--mode balanced",
+          "args": [
+            "--mode",
+            "balanced"
+          ]
+        }
+      }
+    },
+    {
+      "index": 5,
+      "id": "gemma4",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/media/steve/3TB GREEN HDD/archive-fast-ai-20261218/gemma4-26b-a4b-it-q8-gguf/gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf",
+      "model_args": [],
+      "cards": [
+        4
+      ],
+      "card_args": [
+        "--card",
+        "4"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70",
+      "license_note": null,
+      "timeout_sec": 2400,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED/LOSSY",
+          "kv": "q8_0",
+          "flags": "--mode balanced",
+          "args": [
+            "--mode",
+            "balanced"
+          ]
+        }
+      },
+      "model_path_note": "Uses the mounted path with a space ('/media/steve/3TB GREEN HDD/...'); the /mnt/fast-ai symlink uses an underscore ('3TB_GREEN_HDD'). Verified on disk at the space path."
+    },
+    {
+      "index": 6,
+      "id": "qwen35",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/Qwen3.8-27B-Q4_K_M.gguf",
+      "model_args": [
+        "--draft",
+        "/mnt/fast-ai/llm-models/qwen3.8-27b-gguf/mtp-Qwen3.8-27B-Q8_0.gguf"
+      ],
+      "cards": [
+        4
+      ],
+      "card_args": [
+        "--card",
+        "4"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70",
+      "license_note": null,
+      "timeout_sec": 2400,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED/LOSSY",
+          "kv": "q8_0",
+          "flags": "--mode balanced",
+          "args": [
+            "--mode",
+            "balanced"
+          ]
+        }
+      }
+    },
+    {
+      "index": 7,
+      "id": "lfm3",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/mnt/fast-ai/llm-models/LFM2.5-24B-A2B-GGUF/LFM2.5-24B-A2B-Q8_0.gguf",
+      "model_args": [
+        "--draft",
+        "/mnt/fast-ai/llm-models/LFM2.5-24B-A2B-GGUF/LFM2.5-24B-A2B-DSpark-F16.gguf"
+      ],
+      "cards": [
+        4
+      ],
+      "card_args": [
+        "--card",
+        "4"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70",
+      "license_note": "lfm1.0 (non-OSS)",
+      "timeout_sec": 2400,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED/LOSSY",
+          "kv": "q8_0",
+          "flags": "--mode balanced",
+          "args": [
+            "--mode",
+            "balanced"
+          ]
+        }
+      }
+    },
+    {
+      "index": 8,
+      "id": "dense",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/media/steve/extended-ssd/llm-models/canary-bench/MiniCPM5-2B-GGUF/MiniCPM5-2B-Q4_K_M.gguf",
+      "model_args": [],
+      "cards": [
+        4
+      ],
+      "card_args": [
+        "--card",
+        "4"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70",
+      "license_note": null,
+      "timeout_sec": 2400,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED/LOSSY",
+          "kv": "q8_0",
+          "flags": "--mode balanced",
+          "args": [
+            "--mode",
+            "balanced"
+          ]
+        }
+      }
+    },
+    {
+      "index": 9,
+      "id": "mla_moe",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "ready",
+      "model": "/media/steve/extended-ssd/llm-models/migrated-bench/GLM-4.7-Flash-UD-Q4_K_XL.gguf",
+      "model_args": [],
+      "cards": [
+        4
+      ],
+      "card_args": [
+        "--card",
+        "4"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70",
+      "license_note": null,
+      "timeout_sec": 2400,
+      "modality": "llm",
+      "workload": {
+        "prompt": "The capital of France is",
+        "ctx": 8192,
+        "gen": 64,
+        "temp": 0,
+        "seed": 42,
+        "slots": 1
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "BOUNDED/LOSSY",
+          "kv": "q8_0",
+          "flags": "--mode balanced",
+          "args": [
+            "--mode",
+            "balanced"
+          ]
+        }
+      }
+    },
+    {
+      "index": 10,
+      "id": "ltx25",
+      "engine": "arcane_ltx25",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/arcane_ltx25",
+      "status": "ready",
+      "model": "/mnt/fast-ai/llm-models/Lightricks--LTX-2.5",
+      "model_args": [
+        "--model-dir",
+        "/mnt/fast-ai/llm-models/Lightricks--LTX-2.5"
+      ],
+      "cards": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "card_args": [
+        "--devices",
+        "0,1,2,3"
+      ],
+      "gpu_count": 4,
+      "topology": "4x B70",
+      "license_note": null,
+      "timeout_sec": 3600,
+      "modality": "video",
+      "te_separated_from_dit_vae": true,
+      "workload": {
+        "width": 256,
+        "height": 256,
+        "frames": 145,
+        "fps": 24,
+        "seed": 42,
+        "token_file_rule": "comma-separated Gemma token IDs starting with BOS 2"
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT (canonical 128-GRF ESIMD, 0-ULP reference)",
+          "kv": null,
+          "flags": "--no-256grf",
+          "args": [
+            "--no-256grf"
+          ]
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "EXACT (0-ULP verified in wave58c; opt-in 256-GRF path)",
+          "kv": null,
+          "flags": "--256grf",
+          "args": [
+            "--256grf"
+          ]
+        }
+      }
+    },
+    {
+      "index": 11,
+      "id": "minimax_h3",
+      "engine": "arcane_minimax_h3",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/arcane_minimax_h3",
+      "status": "ready",
+      "model": "/mnt/fast-ai/llm-models/minimax-h3-comfy",
+      "model_args": [
+        "--model-dir",
+        "/mnt/fast-ai/llm-models/minimax-h3-comfy",
+        "--vae-dir",
+        "/mnt/fast-ai/llm-models/minimax-h3"
+      ],
+      "cards": [
+        "0000:03:00.0",
+        "0000:23:00.0"
+      ],
+      "card_args": [
+        "--cards",
+        "0000:03:00.0,0000:23:00.0"
+      ],
+      "gpu_count": 2,
+      "topology": "2x B70",
+      "license_note": null,
+      "timeout_sec": 3600,
+      "modality": "video",
+      "te_separated_from_dit_vae": true,
+      "workload": {
+        "steps": 2,
+        "width": 960,
+        "height": 544,
+        "frames": 124,
+        "seed": 42,
+        "token_file_rule": "comma-separated token IDs (<151936)"
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT (canonical FP32 Video VAE reference)",
+          "kv": null,
+          "flags": "--steps 2 --width 960 --height 544 --frames 124 (FP32 VAE default)",
+          "args": []
+        },
+        "optin": {
+          "ledger": "optin",
+          "quality_class": "LOSSY (--vae-bf16 BF16 XMX Video VAE; pixels differ)",
+          "kv": null,
+          "flags": "--vae-bf16",
+          "args": [
+            "--vae-bf16"
+          ]
+        }
+      }
+    },
+    {
+      "index": 12,
+      "id": "nemochonk",
+      "display_name": "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL",
+      "engine": "b70_engine",
+      "binary": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "status": "host_ram_unavailable_on_6card_lab",
+      "model": "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL",
+      "model_path_on_pinned_host": "/mnt/raid-models/models/unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+      "draft_path_on_pinned_host": "/mnt/raid-models/models/unsloth--NemoChonk-Nano-95B-A7B-Preview-GGUF/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "model_args": [],
+      "cards": [
+        0
+      ],
+      "card_args": [
+        "--card",
+        "0"
+      ],
+      "gpu_count": 1,
+      "topology": "1x B70 (on steve-b70s; requires host-RAM expert offload unavailable on 15 GiB 6-card host)",
+      "license_note": null,
+      "modality": "llm",
+      "reason_not_run_here": "NemoChonk offloads MXFP4 experts into host RAM; pinned run used 29.39 GiB VRAM plus host RAM expert cache on steve-b70s (128 GiB RAM). The 6-card lab host has only 15 GiB host RAM, so it is never loaded here.",
+      "pinned_receipt": {
+        "receipt_json": "results/nemochonk-1x-wave7.json",
+        "receipt_md": "results/nemochonk-1x-wave7.md",
+        "wave": "Wave-NC7",
+        "date_utc": "2026-12-28",
+        "host": "steve-b70s",
+        "device": "1x Intel Arc Pro B70, 32 GiB GDDR6, Card 0 0000:43:00.0",
+        "driver_kernel": "Linux 7.0.0-56-generic (xe driver); userspace NEO/ICD package version not stated in wave7 receipt",
+        "git_head": "dc8310c97c900eb8a3d1bc3687b61a368394420b",
+        "binary_sha256": "9d4a726d491de2ba75f69a06079d88c4522bbf98de92fa2422284ab2369a8dff",
+        "flags": "--mode lossless --kv f16 (100% 0-ULP Lossless, FP16 KV)",
+        "spec": 3,
+        "regime_warm_os_cache": {
+          "description": "Multi-Prompt OOD ABBA (results/nemochonk-1x-wave7.json), warm OS page cache, PREWARM=0; 32/32 pass, journal 4531 -> 4531, TOTAL_NEW_GPU_FAULTS=0",
+          "journal_faults_before_after": [
+            4531,
+            4531
+          ],
+          "total_new_gpu_faults": 0,
+          "prompts": {
+            "golden_france": {
+              "gen": 32,
+              "arm0_decode_tok_s_mean": 32.28,
+              "arm1_decode_tok_s_mean": 33.56,
+              "decode_speedup_arm1_over_arm0": 1.039653,
+              "arm0_prefill_tok_s_mean": 12.0,
+              "arm1_prefill_tok_s_mean": 12.05
+            },
+            "ood_code": {
+              "gen": 128,
+              "arm0_decode_tok_s_mean": 47.295,
+              "arm1_decode_tok_s_mean": 48.650000000000006,
+              "decode_speedup_arm1_over_arm0": 1.02865,
+              "arm0_prefill_tok_s_mean": 21.4,
+              "arm1_prefill_tok_s_mean": 22.15
+            },
+            "ood_math": {
+              "gen": 128,
+              "arm0_decode_tok_s_mean": 66.245,
+              "arm1_decode_tok_s_mean": 66.55,
+              "decode_speedup_arm1_over_arm0": 1.004604,
+              "arm0_prefill_tok_s_mean": 31.549999999999997,
+              "arm1_prefill_tok_s_mean": 31.450000000000003
+            },
+            "ood_prose": {
+              "gen": 128,
+              "arm0_decode_tok_s_mean": 48.46,
+              "arm1_decode_tok_s_mean": 52.745000000000005,
+              "decode_speedup_arm1_over_arm0": 1.088423,
+              "arm0_prefill_tok_s_mean": 23.549999999999997,
+              "arm1_prefill_tok_s_mean": 26.05
+            }
+          },
+          "ctx32768_smoke_decode_tok_s": 33.29,
+          "golden_token_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73"
+        },
+        "regime_prewarm_ram": {
+          "description": "Separate PREWARM=ram + direct_dma=1 smokes (/tmp/nc7/prewarm_ram_nc7.json); NEVER mixed with warm_os_cache means",
+          "R0_nc6_base_gen128_decode_tok_s": 65.9,
+          "R1_nc7_def_gen128_decode_tok_s": 68.68,
+          "speedup_r1_over_r0": 1.0422,
+          "prefill_tok_s_R0_R1": [
+            17.8,
+            18.9
+          ],
+          "vram_gib": 29.39,
+          "cache_slots": 7116,
+          "cache_hit_pct": 85.02,
+          "h2d_mib": 17451.6,
+          "steps": 49,
+          "accept": "78/146",
+          "tok_per_step": 2.59,
+          "R2_nc7_prof_gen32": {
+            "B70_PROF": "1",
+            "decode_tok_s": 39.86,
+            "prefill_tok_s": 17.3
+          },
+          "token_sha256": "46ccaa3797d7d17ecd1cd49aaa3711ba3186fa8953e24fa203b8061757253e1f"
+        }
+      },
+      "arms": {
+        "lossless": {
+          "ledger": "lossless",
+          "quality_class": "EXACT",
+          "kv": "f16",
+          "flags": "--mode lossless --kv f16",
+          "args": [
+            "--mode",
+            "lossless",
+            "--kv",
+            "f16"
+          ]
+        },
+        "optin": null
+      }
+    }
+  ]
+}

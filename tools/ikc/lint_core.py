@@ -11,6 +11,13 @@ POLICY = json.loads((HERE / "bindings/lint_policy.json").read_text(encoding="utf
 SOURCE = Path("tools/ikc")
 SPEC = Path("spec/ikc")
 LICENSE = "Apache-2.0"
+SPEC_INVENTORY_EXEMPT = frozenset({
+    "header_triage_phase0a.json",
+    "header_triage_phase0a.md",
+    "roster_12_families_v0.json",
+    "roster_12_families_v0.md",
+    "baselines_phase0c_v0.json",
+})
 
 
 def _token(word):
@@ -33,7 +40,7 @@ def core_errors(root):
             if parts[0] == "bindings" or (parts[0] == "profiles" and len(parts) >= 3):
                 continue
             # Inventory receipts describe implementations and are outside the Core specification.
-            if tree == SPEC and len(parts) == 1 and path.name.startswith("header_triage"):
+            if tree == SPEC and len(parts) == 1 and path.name in SPEC_INVENTORY_EXEMPT:
                 continue
             for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 for hit in BANNED.finditer(line):

@@ -84,11 +84,11 @@ All 8 production kernels (`ExactHd64`, `EsimdFa2Hd64`, `DecodeHd64Split`, `Reduc
 
 | Metric | Measured value | Notes |
 | --- | ---: | --- |
-| Single empty `submit + wait()` (median) | **`24.48 µs`** | min `21.97`, p90 `24.86`, max `71.21` (`n=200`) |
-| `event.wait()` | **`4.68 µs`** | min `2.45`, p90 `4.96` (`n=100`) — prefer event deps over full queue waits |
-| `ext_oneapi_submit_barrier().wait()` | `22.81 µs` | In-order barrier cost ≈ single submit+wait |
-| In-order burst `N=500` host cost | **`19.75 µs/kernel`** | `19.751 µs/k` (`N=50`: `19.89`, `N=200`: `19.82`); empty kernel device time `0.521 µs` |
-| GPU inter-kernel gap (queued burst) | **`19.06 µs`** | `19.063 µs` (N=10–200 `19.17 µs`) — **do not add burst `µs/k` and GPU gap** (overlapped) |
+| Single empty `submit + wait()` (median) | **`24.48 µs`** (`steve-b70s`) / **`5.91–6.28 µs`** (`steve-TURIND8-2L2T`) | `steve-b70s`: min `21.97`, p90 `24.86`, max `71.21` (`n=200`, `icpx 2026.3.0`, `1.18.40734+11`). `steve-TURIND8-2L2T` Card 4 (`icpx 2026.1.1`): `xe_calib` `5.910 / 6.075 µs` (`26.22` imm/reg), `6.035 / 6.275 µs` (`26.44.40734.8` imm/reg) (`results/ikc-phase0c-wave71.json`) |
+| `event.wait()` | **`4.68 µs`** | min `2.45`, p90 `4.96` (`n=100`, `steve-b70s`) — prefer event deps over full queue waits |
+| `ext_oneapi_submit_barrier().wait()` | `22.81 µs` | In-order barrier cost ≈ single submit+wait (`steve-b70s`) |
+| In-order burst `N=500` host cost | **`19.75 µs/kernel`** (`steve-b70s`) / **`2.04–2.15 µs/k`** (`steve-TURIND8-2L2T`) | `steve-b70s` (`7.0.0-56`, `icpx 2026.3.0`, `1.18.40734+11`): `19.751 µs/k` (root cause unisolated). `steve-TURIND8-2L2T` (`7.0.0-38`, `icpx 2026.1.1`, `results/ikc-phase0c-wave71.md`): `xe_calib` `2.041 / 2.122 µs/k` (`1.15.38646+7` imm/reg), `2.129 / 2.147 µs/k` (`1.18.40734+8` imm/reg); 7-path probe `empty_kernel N=500` `0.328–1.961 µs/k` submit (`0.803–2.062 µs/k` wall; `v2_imm` `sycl_prof_on` `+0.375–0.388 µs/k`, `v1_reg` `+0.045–0.063 µs/k`); `zeDeviceGetGlobalTimestamps` = `13.23–13.32 µs`/call. Empty kernel device time `0.521 µs` on both hosts |
+| GPU inter-kernel gap (queued burst) | **`19.06 µs`** (`steve-b70s`) / **`1.35–1.46 µs`** (`steve-TURIND8-2L2T`) | `steve-b70s` `19.063 µs` vs `steve-TURIND8-2L2T` `xe_calib`/`v2_imm` `1.354–1.458 µs` (`probe_neo40734_launch` also measured `0.208 µs` on `v1_reg` and `0.833–0.938 µs` on `l0_imm`/`l0_reg`) — **do not add burst `µs/k` and GPU gap** (overlapped) |
 | Pinned PCIe H2D / D2H (`256 MiB`) | **`28.66 / 27.81 GB/s`** | Near Gen4 x16 practical limit; `64 MiB`: `28.44 / 28.25` |
 | Pinned bidirectional aggregate (`256 MiB`, 2 queues) | **`28.24 GB/s`** | `64 MiB` bidir `28.06 GB/s` — full-duplex overlap does **not** give 2× PCIe here |
 | Single-peer P2P read — measured 2-card, 1 remote card (hypothesis: `MRd -> CplD`) | **`~20.4 GB/s`** | Real measured W45 Track B timings (`ZE_AFFINITY_MASK=3,5`): FP32 `load_ep_hit<true>` **`20.422 GB/s`**, FP32 `vec4_block` **`20.419 GB/s`**, FP16 `vec8` **`20.345 GB/s`** (`71.4%` of `28.57 GB/s` DMA). Historical W45 single-peer `vec4_block` NO-GO stands |

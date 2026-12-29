@@ -43,7 +43,11 @@ class Lints(unittest.TestCase):
         spec.mkdir(parents=True)
         (spec / "contract.md").write_text("HIP\n")
         (spec / "schema.json").write_text('{"title":"CUDA"}')
-        self.assertEqual(len(lint_core.core_errors(self.root)), 2)
+        # Similarly prefixed non-exempt files must still be scanned (no prefix bypass).
+        (spec / "roster_12_families_fake.md").write_text("intel\n")
+        (spec / "baselines_phase0c_core.json").write_text('{"v":"nvidia"}')
+        (spec / "header_triage_extra.md").write_text("amd\n")
+        self.assertEqual(len(lint_core.core_errors(self.root)), 5)
 
     def test_profile_and_bindings_exempt_from_tokens_only(self):
         for folder in ("profiles/test-backend", "bindings"):

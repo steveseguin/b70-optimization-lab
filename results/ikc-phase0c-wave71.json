@@ -1,0 +1,6036 @@
+{
+  "SPDX-License-Identifier": "MIT-0",
+  "schema": "ikc-baselines-phase0c-v0",
+  "wave": "Wave-71",
+  "as_of": "2026-12-29",
+  "source_commit": "6915df979836e0d4c73dd9d4f3f1c058c58a6634",
+  "provenance": {
+    "captured_utc": "2026-12-29T08:10:29.310985+00:00",
+    "host": "steve-TURIND8-2L2T",
+    "kernel": "7.0.0-38-generic",
+    "cpu_model": "AMD EPYC 9015 8-Core Processor",
+    "nproc": 8,
+    "mem_free_line": "Mem:           15548       12107        1319           3        2458        3441",
+    "swap_free_line": "Swap:          36863       13556       23307",
+    "git_head": "6915df979836e0d4c73dd9d4f3f1c058c58a6634",
+    "system_driver_pkgs": [
+      "intel-opencl-icd=26.22.38646.7-1~24.04~ppa1",
+      "libze-intel-gpu-dev=26.22.38646.7-1~24.04~ppa1",
+      "libze-intel-gpu-raytracing=1.2.4-2~24.04~ppa3",
+      "libze-intel-gpu1=26.22.38646.7-1~24.04~ppa1",
+      "libze1:amd64=1.28.6-1~24.04~ppa1"
+    ],
+    "staged_neo2644_debs": [
+      "intel-igc-core-2_2.43.9+23453_amd64.deb",
+      "intel-igc-opencl-2_2.43.9+23453_amd64.deb",
+      "intel-ocloc_26.44.40734.8-0_amd64.deb",
+      "intel-opencl-icd_26.44.40734.8-0_amd64.deb",
+      "libigdgmm12_22.10.2_amd64.deb",
+      "libze-dev_1.36.0+u24.04_amd64.deb",
+      "libze-intel-gpu1_26.44.40734.8-0_amd64.deb",
+      "libze1_1.36.0+u24.04_amd64.deb"
+    ],
+    "icpx_version": "Intel(R) oneAPI DPC++/C++ Compiler 2026.1.1 (2026.1.1.20260724)",
+    "system_ocloc_version": "26.22.38646.7",
+    "staged_neo2644_ocloc_version": "26.44.40734.8",
+    "sycl_ls_gpu": [
+      "[level_zero:gpu][level_zero:0] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:1] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:2] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:3] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:4] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]",
+      "[level_zero:gpu][level_zero:5] Intel(R) oneAPI Unified Runtime over Level-Zero V2, Intel(R) Arc(TM) Pro B70 Graphics 20.2.0 [1.15.38646+7]"
+    ],
+    "fault_baseline_count": 189,
+    "binaries": {
+      "b70_engine": {
+        "path": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+        "size_bytes": 293355536,
+        "sha256": "ccea4674c4e8e3b3ed05aec0b21891987b44e7a6e4a64e9f401e9944e320bfee"
+      },
+      "arcane_ltx25": {
+        "path": "/home/steve/b70-optimization-lab/arcane/build/arcane_ltx25",
+        "size_bytes": 2801864,
+        "sha256": "b5f584fbcaa7dfc58d1f355d5853ad85833af7751c60ee38e50b4a79ca38112b"
+      },
+      "arcane_minimax_h3": {
+        "path": "/home/steve/b70-optimization-lab/arcane/build/arcane_minimax_h3",
+        "size_bytes": 2919232,
+        "sha256": "cdc3ee895e7e530c0172de5c5f0b4801e8d49c63ff335dce2ae97a956b1635ef"
+      },
+      "arcane_tokenizer": {
+        "path": "/home/steve/b70-optimization-lab/arcane/build/arcane_tokenizer",
+        "size_bytes": 353376,
+        "sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24"
+      }
+    }
+  },
+  "TOTAL_NEW_GPU_FAULTS": 0,
+  "lossless_ledger": [
+    {
+      "family": "qwen4",
+      "family_index": 1,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 239.92,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 262.59,
+      "steps": 23,
+      "ms_per_step": 11.416957,
+      "prefill_tok_s": 300.0,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, dflash2=7, steps=23, tok/step=2.74, accept=40/104 (38.5%), mode=lossless",
+      "tokens_sha256": "245b03662ed73f49fcbcac72b145d67cf79b051fc9b0197a0c07881a7da807df",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 11.25,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 10.948,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.302,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "decode",
+        "steps": 23,
+        "tokens": 63,
+        "tok_per_step": 2.74,
+        "wall_ms_step": 11.315,
+        "gpu_span_ms_step": 11.25,
+        "gpu_busy_ms_step": 10.948,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.302,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.302,
+        "host_outside_gpu_ms_step": 0.065,
+        "launches_per_step": 858.7,
+        "buckets": {
+          "moe_gate_up": {
+            "ms_step": 2.623,
+            "ms_tok": 0.958,
+            "pct_wall": 23.18,
+            "launch_per_step": 59.1,
+            "us_per_launch": 44.36,
+            "gbps": 753.3
+          },
+          "moe_down": {
+            "ms_step": 1.331,
+            "ms_tok": 0.486,
+            "pct_wall": 11.76,
+            "launch_per_step": 78.3,
+            "us_per_launch": 17.01,
+            "gbps": 750.4
+          },
+          "lm_head": {
+            "ms_step": 0.979,
+            "ms_tok": 0.357,
+            "pct_wall": 8.65,
+            "launch_per_step": 1.0,
+            "us_per_launch": 979.17,
+            "gbps": 551.8
+          },
+          "gdn_qkv_gate": {
+            "ms_step": 0.873,
+            "ms_tok": 0.319,
+            "pct_wall": 7.72,
+            "launch_per_step": 30.0,
+            "us_per_launch": 29.1,
+            "gbps": 461.1
+          },
+          "hc_up": {
+            "ms_step": 0.715,
+            "ms_tok": 0.261,
+            "pct_wall": 6.32,
+            "launch_per_step": 119.3,
+            "us_per_launch": 6.0,
+            "gbps": 252.4
+          },
+          "hc_down_inject": {
+            "ms_step": 0.593,
+            "ms_tok": 0.217,
+            "pct_wall": 5.24,
+            "launch_per_step": 81.0,
+            "us_per_launch": 7.32,
+            "gbps": 308.9
+          },
+          "gdn_fused": {
+            "ms_step": 0.555,
+            "ms_tok": 0.203,
+            "pct_wall": 4.91,
+            "launch_per_step": 30.0,
+            "us_per_launch": 18.5,
+            "gbps": 274.2
+          },
+          "df2_trunk": {
+            "ms_step": 0.429,
+            "ms_tok": 0.156,
+            "pct_wall": 3.79,
+            "launch_per_step": 51.3,
+            "us_per_launch": 8.36,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 0.364,
+            "ms_tok": 0.133,
+            "pct_wall": 3.22,
+            "launch_per_step": 80.0,
+            "us_per_launch": 4.55,
+            "gbps": 115.8
+          },
+          "gdn_out": {
+            "ms_step": 0.344,
+            "ms_tok": 0.125,
+            "pct_wall": 3.04,
+            "launch_per_step": 30.0,
+            "us_per_launch": 11.45,
+            "gbps": 389.8
+          },
+          "shexp_gate_up": {
+            "ms_step": 0.308,
+            "ms_tok": 0.113,
+            "pct_wall": 2.73,
+            "launch_per_step": 40.0,
+            "us_per_launch": 7.71,
+            "gbps": 145.0
+          },
+          "qsa_qkv": {
+            "ms_step": 0.275,
+            "ms_tok": 0.101,
+            "pct_wall": 2.43,
+            "launch_per_step": 10.0,
+            "us_per_launch": 27.53,
+            "gbps": 365.6
+          },
+          "mtp_gdn_replay": {
+            "ms_step": 0.262,
+            "ms_tok": 0.096,
+            "pct_wall": 2.31,
+            "launch_per_step": 23.5,
+            "us_per_launch": 11.15,
+            "gbps": 376.3
+          },
+          "shexp_down": {
+            "ms_step": 0.227,
+            "ms_tok": 0.083,
+            "pct_wall": 2.0,
+            "launch_per_step": 40.0,
+            "us_per_launch": 5.66,
+            "gbps": 99.8
+          },
+          "df2_lm_head": {
+            "ms_step": 0.178,
+            "ms_tok": 0.065,
+            "pct_wall": 1.57,
+            "launch_per_step": 1.9,
+            "us_per_launch": 92.95,
+            "gbps": 437.5
+          },
+          "hc_combine": {
+            "ms_step": 0.177,
+            "ms_tok": 0.065,
+            "pct_wall": 1.56,
+            "launch_per_step": 80.0,
+            "us_per_launch": 2.21,
+            "gbps": 263.9
+          },
+          "qsa_gate_out": {
+            "ms_step": 0.153,
+            "ms_tok": 0.056,
+            "pct_wall": 1.35,
+            "launch_per_step": 20.0,
+            "us_per_launch": 7.63,
+            "gbps": 310.6
+          },
+          "qsa_attn": {
+            "ms_step": 0.107,
+            "ms_tok": 0.039,
+            "pct_wall": 0.95,
+            "launch_per_step": 20.0,
+            "us_per_launch": 5.37,
+            "gbps": 41.0
+          },
+          "df2_inject": {
+            "ms_step": 0.105,
+            "ms_tok": 0.038,
+            "pct_wall": 0.93,
+            "launch_per_step": 4.0,
+            "us_per_launch": 26.28,
+            "gbps": 0.0
+          },
+          "ple_key_val": {
+            "ms_step": 0.104,
+            "ms_tok": 0.038,
+            "pct_wall": 0.92,
+            "launch_per_step": 2.0,
+            "us_per_launch": 52.04,
+            "gbps": 403.0
+          },
+          "qsa_indexer": {
+            "ms_step": 0.073,
+            "ms_tok": 0.027,
+            "pct_wall": 0.65,
+            "launch_per_step": 25.2,
+            "us_per_launch": 2.9,
+            "gbps": 72.6
+          },
+          "qsa_rope_kv": {
+            "ms_step": 0.055,
+            "ms_tok": 0.02,
+            "pct_wall": 0.48,
+            "launch_per_step": 10.0,
+            "us_per_launch": 5.47,
+            "gbps": 72.3
+          },
+          "df2_topk": {
+            "ms_step": 0.033,
+            "ms_tok": 0.012,
+            "pct_wall": 0.29,
+            "launch_per_step": 1.7,
+            "us_per_launch": 19.13,
+            "gbps": 0.0
+          },
+          "ddtree_commit": {
+            "ms_step": 0.022,
+            "ms_tok": 0.008,
+            "pct_wall": 0.19,
+            "launch_per_step": 7.6,
+            "us_per_launch": 2.84,
+            "gbps": 0.0
+          },
+          "argmax": {
+            "ms_step": 0.019,
+            "ms_tok": 0.007,
+            "pct_wall": 0.17,
+            "launch_per_step": 3.0,
+            "us_per_launch": 6.47,
+            "gbps": 282.4
+          },
+          "ple_conv_add": {
+            "ms_step": 0.016,
+            "ms_tok": 0.006,
+            "pct_wall": 0.14,
+            "launch_per_step": 1.0,
+            "us_per_launch": 15.6,
+            "gbps": 169.7
+          },
+          "ple_gate_norm": {
+            "ms_step": 0.012,
+            "ms_tok": 0.004,
+            "pct_wall": 0.11,
+            "launch_per_step": 1.0,
+            "us_per_launch": 12.26,
+            "gbps": 59.0
+          },
+          "df2_select": {
+            "ms_step": 0.007,
+            "ms_tok": 0.002,
+            "pct_wall": 0.06,
+            "launch_per_step": 1.7,
+            "us_per_launch": 3.83,
+            "gbps": 0.0
+          },
+          "hc_norm": {
+            "ms_step": 0.005,
+            "ms_tok": 0.002,
+            "pct_wall": 0.05,
+            "launch_per_step": 3.0,
+            "us_per_launch": 1.77,
+            "gbps": 222.9
+          },
+          "embed_init": {
+            "ms_step": 0.004,
+            "ms_tok": 0.001,
+            "pct_wall": 0.03,
+            "launch_per_step": 2.0,
+            "us_per_launch": 1.87,
+            "gbps": 66.6
+          },
+          "ple_host_gather": {
+            "ms_step": 0.0,
+            "ms_tok": 0.0,
+            "pct_wall": 0.0,
+            "launch_per_step": 1.0,
+            "us_per_launch": 0.0,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "prefill",
+        "steps": 1,
+        "tokens": 5,
+        "tok_per_step": 5.0,
+        "wall_ms_step": 15.147,
+        "gpu_span_ms_step": 14.518,
+        "gpu_busy_ms_step": 13.88,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.638,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.638,
+        "host_outside_gpu_ms_step": 0.629,
+        "launches_per_step": 670.0,
+        "buckets": {
+          "moe_gate_up": {
+            "ms_step": 3.1,
+            "ms_tok": 0.62,
+            "pct_wall": 20.47,
+            "launch_per_step": 40.0,
+            "us_per_launch": 77.5,
+            "gbps": 577.2
+          },
+          "moe_down": {
+            "ms_step": 1.831,
+            "ms_tok": 0.366,
+            "pct_wall": 12.09,
+            "launch_per_step": 40.0,
+            "us_per_launch": 45.79,
+            "gbps": 493.8
+          },
+          "hc_down_inject": {
+            "ms_step": 1.716,
+            "ms_tok": 0.343,
+            "pct_wall": 11.33,
+            "launch_per_step": 81.0,
+            "us_per_launch": 21.18,
+            "gbps": 106.8
+          },
+          "gdn_qkv_gate": {
+            "ms_step": 1.213,
+            "ms_tok": 0.243,
+            "pct_wall": 8.01,
+            "launch_per_step": 30.0,
+            "us_per_launch": 40.42,
+            "gbps": 332.0
+          },
+          "hc_up": {
+            "ms_step": 0.949,
+            "ms_tok": 0.19,
+            "pct_wall": 6.26,
+            "launch_per_step": 81.0,
+            "us_per_launch": 11.71,
+            "gbps": 190.2
+          },
+          "lm_head": {
+            "ms_step": 0.939,
+            "ms_tok": 0.188,
+            "pct_wall": 6.2,
+            "launch_per_step": 1.0,
+            "us_per_launch": 939.17,
+            "gbps": 575.3
+          },
+          "moe_router": {
+            "ms_step": 0.648,
+            "ms_tok": 0.13,
+            "pct_wall": 4.28,
+            "launch_per_step": 80.0,
+            "us_per_launch": 8.1,
+            "gbps": 65.0
+          },
+          "gdn_fused": {
+            "ms_step": 0.611,
+            "ms_tok": 0.122,
+            "pct_wall": 4.04,
+            "launch_per_step": 30.0,
+            "us_per_launch": 20.38,
+            "gbps": 246.4
+          },
+          "shexp_gate_up": {
+            "ms_step": 0.512,
+            "ms_tok": 0.102,
+            "pct_wall": 3.38,
+            "launch_per_step": 40.0,
+            "us_per_launch": 12.79,
+            "gbps": 87.4
+          },
+          "gdn_out": {
+            "ms_step": 0.489,
+            "ms_tok": 0.098,
+            "pct_wall": 3.23,
+            "launch_per_step": 30.0,
+            "us_per_launch": 16.29,
+            "gbps": 274.0
+          },
+          "qsa_qkv": {
+            "ms_step": 0.396,
+            "ms_tok": 0.079,
+            "pct_wall": 2.61,
+            "launch_per_step": 10.0,
+            "us_per_launch": 39.55,
+            "gbps": 254.4
+          },
+          "shexp_down": {
+            "ms_step": 0.366,
+            "ms_tok": 0.073,
+            "pct_wall": 2.42,
+            "launch_per_step": 40.0,
+            "us_per_launch": 9.15,
+            "gbps": 61.8
+          },
+          "hc_combine": {
+            "ms_step": 0.273,
+            "ms_tok": 0.055,
+            "pct_wall": 1.8,
+            "launch_per_step": 80.0,
+            "us_per_launch": 3.41,
+            "gbps": 155.1
+          },
+          "qsa_gate_out": {
+            "ms_step": 0.228,
+            "ms_tok": 0.046,
+            "pct_wall": 1.5,
+            "launch_per_step": 20.0,
+            "us_per_launch": 11.38,
+            "gbps": 207.0
+          },
+          "qsa_indexer": {
+            "ms_step": 0.163,
+            "ms_tok": 0.033,
+            "pct_wall": 1.08,
+            "launch_per_step": 30.0,
+            "us_per_launch": 5.44,
+            "gbps": 32.6
+          },
+          "ple_key_val": {
+            "ms_step": 0.117,
+            "ms_tok": 0.023,
+            "pct_wall": 0.77,
+            "launch_per_step": 2.0,
+            "us_per_launch": 58.54,
+            "gbps": 358.2
+          },
+          "df2_inject": {
+            "ms_step": 0.099,
+            "ms_tok": 0.02,
+            "pct_wall": 0.66,
+            "launch_per_step": 4.0,
+            "us_per_launch": 24.84,
+            "gbps": 0.0
+          },
+          "qsa_rope_kv": {
+            "ms_step": 0.09,
+            "ms_tok": 0.018,
+            "pct_wall": 0.59,
+            "launch_per_step": 10.0,
+            "us_per_launch": 8.99,
+            "gbps": 39.9
+          },
+          "qsa_attn": {
+            "ms_step": 0.09,
+            "ms_tok": 0.018,
+            "pct_wall": 0.59,
+            "launch_per_step": 10.0,
+            "us_per_launch": 8.98,
+            "gbps": 3.4
+          },
+          "ple_gate_norm": {
+            "ms_step": 0.019,
+            "ms_tok": 0.004,
+            "pct_wall": 0.13,
+            "launch_per_step": 1.0,
+            "us_per_launch": 18.96,
+            "gbps": 34.6
+          },
+          "embed_init": {
+            "ms_step": 0.01,
+            "ms_tok": 0.002,
+            "pct_wall": 0.06,
+            "launch_per_step": 2.0,
+            "us_per_launch": 4.84,
+            "gbps": 23.3
+          },
+          "hc_norm": {
+            "ms_step": 0.01,
+            "ms_tok": 0.002,
+            "pct_wall": 0.06,
+            "launch_per_step": 3.0,
+            "us_per_launch": 3.19,
+            "gbps": 85.5
+          },
+          "ple_conv_add": {
+            "ms_step": 0.007,
+            "ms_tok": 0.001,
+            "pct_wall": 0.05,
+            "launch_per_step": 1.0,
+            "us_per_launch": 7.08,
+            "gbps": 175.8
+          },
+          "argmax": {
+            "ms_step": 0.006,
+            "ms_tok": 0.001,
+            "pct_wall": 0.04,
+            "launch_per_step": 3.0,
+            "us_per_launch": 2.05,
+            "gbps": 161.7
+          },
+          "ple_host_gather": {
+            "ms_step": 0.0,
+            "ms_tok": 0.0,
+            "pct_wall": 0.0,
+            "launch_per_step": 1.0,
+            "us_per_launch": 0.0,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "muse_glimmer",
+      "family_index": 2,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 78.39,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 803.65,
+      "steps": 17,
+      "ms_per_step": 47.273529,
+      "prefill_tok_s": 47.3,
+      "prefill_tokens": 6,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, dflash2=3, steps=17, tok/step=3.71, accept=46/48 (95.8%), mode=lossless",
+      "tokens_sha256": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 47.025,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 46.584,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.441,
+      "buckets_inclusive_non_additive": true,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "muse_decode",
+        "steps": 17,
+        "tokens": 63,
+        "tok_per_step": 3.71,
+        "wall_ms_step": 47.038,
+        "gpu_span_ms_step": 47.025,
+        "gpu_busy_ms_step": 46.584,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.441,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.441,
+        "host_outside_gpu_ms_step": 0.013,
+        "launches_per_step": 514.8,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 15.955,
+            "ms_tok": 4.305,
+            "pct_wall": 33.92,
+            "launch_per_step": 52.0,
+            "us_per_launch": 306.82,
+            "gbps": 460.2
+          },
+          "down": {
+            "ms_step": 11.071,
+            "ms_tok": 2.987,
+            "pct_wall": 23.54,
+            "launch_per_step": 52.0,
+            "us_per_launch": 212.89,
+            "gbps": 331.7
+          },
+          "attention": {
+            "ms_step": 5.897,
+            "ms_tok": 1.591,
+            "pct_wall": 12.54,
+            "launch_per_step": 52.0,
+            "us_per_launch": 113.4,
+            "gbps": 0.0
+          },
+          "df2_draft": {
+            "ms_step": 4.953,
+            "ms_tok": 1.337,
+            "pct_wall": 10.53,
+            "launch_per_step": 0.9,
+            "us_per_launch": 5262.93,
+            "gbps": 0.0
+          },
+          "qkv_gate": {
+            "ms_step": 4.285,
+            "ms_tok": 1.156,
+            "pct_wall": 9.11,
+            "launch_per_step": 52.0,
+            "us_per_launch": 82.39,
+            "gbps": 373.5
+          },
+          "df2_ffn": {
+            "ms_step": 1.856,
+            "ms_tok": 0.501,
+            "pct_wall": 3.94,
+            "launch_per_step": 4.7,
+            "us_per_launch": 394.31,
+            "gbps": 0.0
+          },
+          "wo": {
+            "ms_step": 1.734,
+            "ms_tok": 0.468,
+            "pct_wall": 3.69,
+            "launch_per_step": 52.0,
+            "us_per_launch": 33.35,
+            "gbps": 434.3
+          },
+          "head": {
+            "ms_step": 1.423,
+            "ms_tok": 0.384,
+            "pct_wall": 3.02,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1422.51,
+            "gbps": 502.2
+          },
+          "df2_head": {
+            "ms_step": 1.185,
+            "ms_tok": 0.32,
+            "pct_wall": 2.52,
+            "launch_per_step": 0.9,
+            "us_per_launch": 1258.66,
+            "gbps": 0.0
+          },
+          "df2_attn": {
+            "ms_step": 0.866,
+            "ms_tok": 0.234,
+            "pct_wall": 1.84,
+            "launch_per_step": 4.7,
+            "us_per_launch": 184.13,
+            "gbps": 0.0
+          },
+          "df2_conv_proj": {
+            "ms_step": 0.538,
+            "ms_tok": 0.145,
+            "pct_wall": 1.14,
+            "launch_per_step": 10.4,
+            "us_per_launch": 52.01,
+            "gbps": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 0.436,
+            "ms_tok": 0.118,
+            "pct_wall": 0.93,
+            "launch_per_step": 104.0,
+            "us_per_launch": 4.19,
+            "gbps": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.396,
+            "ms_tok": 0.107,
+            "pct_wall": 0.84,
+            "launch_per_step": 52.0,
+            "us_per_launch": 7.62,
+            "gbps": 0.0
+          },
+          "df2_commit": {
+            "ms_step": 0.311,
+            "ms_tok": 0.084,
+            "pct_wall": 0.66,
+            "launch_per_step": 1.0,
+            "us_per_launch": 310.61,
+            "gbps": 0.0
+          },
+          "df2_qkv": {
+            "ms_step": 0.25,
+            "ms_tok": 0.067,
+            "pct_wall": 0.53,
+            "launch_per_step": 4.7,
+            "us_per_launch": 53.02,
+            "gbps": 0.0
+          },
+          "df2_wo": {
+            "ms_step": 0.16,
+            "ms_tok": 0.043,
+            "pct_wall": 0.34,
+            "launch_per_step": 4.7,
+            "us_per_launch": 33.93,
+            "gbps": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.053,
+            "ms_tok": 0.014,
+            "pct_wall": 0.11,
+            "launch_per_step": 52.0,
+            "us_per_launch": 1.01,
+            "gbps": 0.0
+          },
+          "df2_topk": {
+            "ms_step": 0.049,
+            "ms_tok": 0.013,
+            "pct_wall": 0.11,
+            "launch_per_step": 0.9,
+            "us_per_launch": 52.51,
+            "gbps": 0.0
+          },
+          "pick": {
+            "ms_step": 0.027,
+            "ms_tok": 0.007,
+            "pct_wall": 0.06,
+            "launch_per_step": 1.0,
+            "us_per_launch": 27.39,
+            "gbps": 0.0
+          },
+          "df2_lattice": {
+            "ms_step": 0.016,
+            "ms_tok": 0.004,
+            "pct_wall": 0.03,
+            "launch_per_step": 0.9,
+            "us_per_launch": 17.29,
+            "gbps": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.016,
+            "ms_tok": 0.004,
+            "pct_wall": 0.03,
+            "launch_per_step": 1.0,
+            "us_per_launch": 15.84,
+            "gbps": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.014,
+            "ms_tok": 0.004,
+            "pct_wall": 0.03,
+            "launch_per_step": 1.0,
+            "us_per_launch": 14.04,
+            "gbps": 0.0
+          },
+          "df2_selector": {
+            "ms_step": 0.012,
+            "ms_tok": 0.003,
+            "pct_wall": 0.03,
+            "launch_per_step": 0.9,
+            "us_per_launch": 13.22,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.01,
+            "ms_tok": 0.003,
+            "pct_wall": 0.02,
+            "launch_per_step": 2.0,
+            "us_per_launch": 4.94,
+            "gbps": 0.0
+          },
+          "df2_embed": {
+            "ms_step": 0.007,
+            "ms_tok": 0.002,
+            "pct_wall": 0.01,
+            "launch_per_step": 0.9,
+            "us_per_launch": 7.0,
+            "gbps": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.005,
+            "ms_tok": 0.001,
+            "pct_wall": 0.01,
+            "launch_per_step": 5.0,
+            "us_per_launch": 1.1,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "muse_prefill",
+        "steps": 1,
+        "tokens": 6,
+        "tok_per_step": 6.0,
+        "wall_ms_step": 117.345,
+        "gpu_span_ms_step": 114.639,
+        "gpu_busy_ms_step": 60.001,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 54.638,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 54.638,
+        "host_outside_gpu_ms_step": 2.707,
+        "launches_per_step": 740.0,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 23.121,
+            "ms_tok": 3.854,
+            "pct_wall": 19.7,
+            "launch_per_step": 156.0,
+            "us_per_launch": 148.21,
+            "gbps": 317.6
+          },
+          "down": {
+            "ms_step": 17.155,
+            "ms_tok": 2.859,
+            "pct_wall": 14.62,
+            "launch_per_step": 52.0,
+            "us_per_launch": 329.91,
+            "gbps": 214.0
+          },
+          "attention": {
+            "ms_step": 7.222,
+            "ms_tok": 1.204,
+            "pct_wall": 6.15,
+            "launch_per_step": 52.0,
+            "us_per_launch": 138.88,
+            "gbps": 0.0
+          },
+          "qkv_gate": {
+            "ms_step": 6.702,
+            "ms_tok": 1.117,
+            "pct_wall": 5.71,
+            "launch_per_step": 208.0,
+            "us_per_launch": 32.22,
+            "gbps": 238.8
+          },
+          "wo": {
+            "ms_step": 2.514,
+            "ms_tok": 0.419,
+            "pct_wall": 2.14,
+            "launch_per_step": 52.0,
+            "us_per_launch": 48.34,
+            "gbps": 299.6
+          },
+          "head": {
+            "ms_step": 1.199,
+            "ms_tok": 0.2,
+            "pct_wall": 1.02,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1199.48,
+            "gbps": 595.6
+          },
+          "df2_commit": {
+            "ms_step": 1.141,
+            "ms_tok": 0.19,
+            "pct_wall": 0.97,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1141.04,
+            "gbps": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 0.421,
+            "ms_tok": 0.07,
+            "pct_wall": 0.36,
+            "launch_per_step": 104.0,
+            "us_per_launch": 4.04,
+            "gbps": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.407,
+            "ms_tok": 0.068,
+            "pct_wall": 0.35,
+            "launch_per_step": 52.0,
+            "us_per_launch": 7.83,
+            "gbps": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.054,
+            "ms_tok": 0.009,
+            "pct_wall": 0.05,
+            "launch_per_step": 52.0,
+            "us_per_launch": 1.04,
+            "gbps": 0.0
+          },
+          "pick": {
+            "ms_step": 0.017,
+            "ms_tok": 0.003,
+            "pct_wall": 0.01,
+            "launch_per_step": 1.0,
+            "us_per_launch": 17.4,
+            "gbps": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.015,
+            "ms_tok": 0.002,
+            "pct_wall": 0.01,
+            "launch_per_step": 1.0,
+            "us_per_launch": 15.0,
+            "gbps": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.013,
+            "ms_tok": 0.002,
+            "pct_wall": 0.01,
+            "launch_per_step": 1.0,
+            "us_per_launch": 13.44,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.013,
+            "ms_tok": 0.002,
+            "pct_wall": 0.01,
+            "launch_per_step": 2.0,
+            "us_per_launch": 6.3,
+            "gbps": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.007,
+            "ms_tok": 0.001,
+            "pct_wall": 0.01,
+            "launch_per_step": 5.0,
+            "us_per_launch": 1.31,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": "Raw-completion prompt loops 'Paris. The capital of France is Paris...'; lossless defaults to dflash2=3 (78.39 tok/s, accept 95.8%) whereas opt-in balanced uses dflash2=15 (368.05 tok/s, accept 79.5%, 12.60 tok/step). Do NOT compare as matched drafter-depth throughput!",
+      "ok": true
+    },
+    {
+      "family": "deepseek41",
+      "family_index": 3,
+      "modality": "llm",
+      "topology": "6x EP6",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 74.49,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 845.71,
+      "steps": 18,
+      "ms_per_step": 46.983889,
+      "prefill_tok_s": 5.9,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=6, slots=1, dspark=5, steps=18, tok/step=3.50, accept=45/55 (81.8%), mode=lossless, wire=f32",
+      "tokens_sha256": "38602f854398b4c19b330024c60ff66d54fca4be1a6edca71b49df8a4c8c17ba",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": null,
+      "t_total_dev_status": "unavailable_uninstrumented",
+      "gpu_busy_ms_step": null,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": null,
+      "collective_waits_status": "whole_run_only_includes_prefill",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "unavailable",
+      "unattributed_gap_ms_step": null,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": null,
+      "prefill_prof": null,
+      "extra_prof": null,
+      "native_dsv41_breakdown": {
+        "source": "native_deepseek41_stderr",
+        "chunks": 19,
+        "tokens": 68,
+        "forward_s": 1.576,
+        "engram_wait_ms": 0.007,
+        "engram_total_ms": 0.006,
+        "ep_collectives": {
+          "embd_handoff": {
+            "calls": 37,
+            "time_s": 0.002,
+            "mib": 3.3
+          },
+          "owner_state": {
+            "calls": 95,
+            "time_s": 0.004,
+            "mib": 30.5
+          },
+          "mirror": {
+            "calls": 19,
+            "time_s": 0.006,
+            "mib": 0.2
+          },
+          "exchange": {
+            "calls": 814,
+            "time_s": 0.618,
+            "mib": 381.4
+          }
+        },
+        "ep_collectives_total_s": 0.63,
+        "dspark": {
+          "k": 5,
+          "verify_steps": 18,
+          "drafted": 55,
+          "accepted": 45,
+          "accept_pct": 81.8,
+          "tok_per_step": 3.5,
+          "draft_s": 0.114,
+          "verify_s": 0.731,
+          "inject_s": 0.007
+        }
+      },
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "inkling2",
+      "family_index": 4,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 106.77,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 590.03,
+      "steps": 33,
+      "ms_per_step": 17.879697,
+      "prefill_tok_s": 93.5,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, mtp=7(adapt), steps=33, avg_nd=2.58, tok/step=1.91, accept=30/85 (35.3%), mode=lossless",
+      "tokens_sha256": "83cbd502fc31cf4026eace1277c5a8d9620fb5b41a209df3cb797c67d13f5552",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": null,
+      "t_total_dev_status": "unavailable_mixed_spec_prefill_profile",
+      "gpu_busy_ms_step": null,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": null,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": null,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "inkling-decode",
+        "steps": 9,
+        "tokens": 9,
+        "tok_per_step": 1.0,
+        "wall_ms_step": 10.049,
+        "gpu_span_ms_step": 10.001,
+        "gpu_busy_ms_step": 9.617,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.384,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.384,
+        "host_outside_gpu_ms_step": 0.048,
+        "launches_per_step": 668.0,
+        "buckets": {
+          "attention": {
+            "ms_step": 0.524,
+            "ms_tok": 0.524,
+            "pct_wall": 5.22,
+            "launch_per_step": 104.0,
+            "us_per_launch": 5.04,
+            "gbps": 0.0
+          },
+          "convolution": {
+            "ms_step": 0.008,
+            "ms_tok": 0.008,
+            "pct_wall": 0.08,
+            "launch_per_step": 4.0,
+            "us_per_launch": 1.96,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "inkling-prefill",
+        "steps": 25,
+        "tokens": 114,
+        "tok_per_step": 4.56,
+        "wall_ms_step": 19.301,
+        "gpu_span_ms_step": 18.805,
+        "gpu_busy_ms_step": 17.685,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 1.12,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 1.12,
+        "host_outside_gpu_ms_step": 0.495,
+        "launches_per_step": 953.2,
+        "buckets": {
+          "attention": {
+            "ms_step": 0.636,
+            "ms_tok": 0.14,
+            "pct_wall": 3.3,
+            "launch_per_step": 104.0,
+            "us_per_launch": 6.12,
+            "gbps": 0.0
+          },
+          "convolution": {
+            "ms_step": 0.207,
+            "ms_tok": 0.045,
+            "pct_wall": 1.07,
+            "launch_per_step": 96.0,
+            "us_per_launch": 2.16,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": {
+        "inkling-draft": {
+          "tag": "inkling-draft",
+          "steps": 32,
+          "tokens": 216,
+          "tok_per_step": 6.75,
+          "wall_ms_step": 1.114,
+          "gpu_span_ms_step": 1.019,
+          "gpu_busy_ms_step": 0.898,
+          "gpu_busy_pct": null,
+          "span_minus_busy_ms_step": 0.122,
+          "tp_sync_ms_step": 0.0,
+          "idle_gaps_ms_step": 0.122,
+          "host_outside_gpu_ms_step": 0.095,
+          "launches_per_step": 69.4,
+          "buckets": {
+            "drafter": {
+              "ms_step": 0.005,
+              "ms_tok": 0.001,
+              "pct_wall": 0.49,
+              "launch_per_step": 1.0,
+              "us_per_launch": 5.42,
+              "gbps": 0.0
+            }
+          }
+        },
+        "inkling-accept": {
+          "tag": "inkling-accept",
+          "steps": 24,
+          "tokens": 54,
+          "tok_per_step": 2.25,
+          "wall_ms_step": 0.216,
+          "gpu_span_ms_step": 0.119,
+          "gpu_busy_ms_step": 0.118,
+          "gpu_busy_pct": null,
+          "span_minus_busy_ms_step": 0.001,
+          "tp_sync_ms_step": 0.0,
+          "idle_gaps_ms_step": 0.001,
+          "host_outside_gpu_ms_step": 0.096,
+          "launches_per_step": 5.2,
+          "buckets": []
+        }
+      },
+      "native_dsv41_breakdown": null,
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "gemma4",
+      "family_index": 5,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 39.01,
+      "decode_tokens_generated": 4,
+      "decode_tokens_timed": 3,
+      "decode_ms": 76.9,
+      "steps": null,
+      "ms_per_step": 25.633333,
+      "prefill_tok_s": 28.7,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, mtp=0, mode=lossless",
+      "tokens_sha256": "5dda4734c3dc0c32d31ff931190be9209ed8809fc9e76c9529e943ce154e0978",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 23.394,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 22.788,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.606,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "gemma4_decode",
+        "steps": 3,
+        "tokens": 3,
+        "tok_per_step": 1.0,
+        "wall_ms_step": 23.419,
+        "gpu_span_ms_step": 23.394,
+        "gpu_busy_ms_step": 22.788,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.606,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.606,
+        "host_outside_gpu_ms_step": 0.026,
+        "launches_per_step": 213.0,
+        "buckets": {
+          "attn_qkv": {
+            "ms_step": 13.078,
+            "ms_tok": 13.078,
+            "pct_wall": 55.84,
+            "launch_per_step": 30.0,
+            "us_per_launch": 435.93,
+            "gbps": 0.0
+          },
+          "moe_esimd": {
+            "ms_step": 3.144,
+            "ms_tok": 3.144,
+            "pct_wall": 13.42,
+            "launch_per_step": 30.0,
+            "us_per_launch": 104.79,
+            "gbps": 0.0
+          },
+          "dense_ffn": {
+            "ms_step": 1.878,
+            "ms_tok": 1.878,
+            "pct_wall": 8.02,
+            "launch_per_step": 30.0,
+            "us_per_launch": 62.59,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 1.324,
+            "ms_tok": 1.324,
+            "pct_wall": 5.65,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1323.79,
+            "gbps": 0.0
+          },
+          "attn_out": {
+            "ms_step": 1.164,
+            "ms_tok": 1.164,
+            "pct_wall": 4.97,
+            "launch_per_step": 30.0,
+            "us_per_launch": 38.81,
+            "gbps": 0.0
+          },
+          "attn_core": {
+            "ms_step": 0.912,
+            "ms_tok": 0.912,
+            "pct_wall": 3.89,
+            "launch_per_step": 30.0,
+            "us_per_launch": 30.4,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 0.783,
+            "ms_tok": 0.783,
+            "pct_wall": 3.35,
+            "launch_per_step": 30.0,
+            "us_per_launch": 26.11,
+            "gbps": 0.0
+          },
+          "moe_merge": {
+            "ms_step": 0.406,
+            "ms_tok": 0.406,
+            "pct_wall": 1.73,
+            "launch_per_step": 30.0,
+            "us_per_launch": 13.54,
+            "gbps": 0.0
+          },
+          "argmax_sample": {
+            "ms_step": 0.089,
+            "ms_tok": 0.089,
+            "pct_wall": 0.38,
+            "launch_per_step": 1.0,
+            "us_per_launch": 89.44,
+            "gbps": 0.0
+          },
+          "embed_ple": {
+            "ms_step": 0.009,
+            "ms_tok": 0.009,
+            "pct_wall": 0.04,
+            "launch_per_step": 1.0,
+            "us_per_launch": 9.34,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "gemma4_prefill",
+        "steps": 1,
+        "tokens": 5,
+        "tok_per_step": 5.0,
+        "wall_ms_step": 144.98,
+        "gpu_span_ms_step": 108.148,
+        "gpu_busy_ms_step": 107.524,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.624,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.624,
+        "host_outside_gpu_ms_step": 36.832,
+        "launches_per_step": 213.0,
+        "buckets": {
+          "attn_qkv": {
+            "ms_step": 69.874,
+            "ms_tok": 13.975,
+            "pct_wall": 48.2,
+            "launch_per_step": 30.0,
+            "us_per_launch": 2329.13,
+            "gbps": 0.0
+          },
+          "moe_esimd": {
+            "ms_step": 16.498,
+            "ms_tok": 3.3,
+            "pct_wall": 11.38,
+            "launch_per_step": 30.0,
+            "us_per_launch": 549.93,
+            "gbps": 0.0
+          },
+          "attn_out": {
+            "ms_step": 8.158,
+            "ms_tok": 1.632,
+            "pct_wall": 5.63,
+            "launch_per_step": 30.0,
+            "us_per_launch": 271.94,
+            "gbps": 0.0
+          },
+          "attn_core": {
+            "ms_step": 6.647,
+            "ms_tok": 1.329,
+            "pct_wall": 4.58,
+            "launch_per_step": 30.0,
+            "us_per_launch": 221.55,
+            "gbps": 0.0
+          },
+          "dense_ffn": {
+            "ms_step": 2.927,
+            "ms_tok": 0.585,
+            "pct_wall": 2.02,
+            "launch_per_step": 30.0,
+            "us_per_launch": 97.58,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 1.324,
+            "ms_tok": 0.265,
+            "pct_wall": 0.91,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1323.75,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 0.804,
+            "ms_tok": 0.161,
+            "pct_wall": 0.55,
+            "launch_per_step": 30.0,
+            "us_per_launch": 26.82,
+            "gbps": 0.0
+          },
+          "embed_ple": {
+            "ms_step": 0.783,
+            "ms_tok": 0.157,
+            "pct_wall": 0.54,
+            "launch_per_step": 1.0,
+            "us_per_launch": 782.81,
+            "gbps": 0.0
+          },
+          "moe_merge": {
+            "ms_step": 0.429,
+            "ms_tok": 0.086,
+            "pct_wall": 0.3,
+            "launch_per_step": 30.0,
+            "us_per_launch": 14.28,
+            "gbps": 0.0
+          },
+          "argmax_sample": {
+            "ms_step": 0.081,
+            "ms_tok": 0.016,
+            "pct_wall": 0.06,
+            "launch_per_step": 1.0,
+            "us_per_launch": 80.83,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": "Raw-completion prompt emitted EOS token 106 after 4 tokens ('the possible.'); loaded 26 GiB from spinning /media/steve/3TB GREEN HDD.",
+      "ok": true
+    },
+    {
+      "family": "qwen35",
+      "family_index": 6,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 50.49,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 1247.83,
+      "steps": 20,
+      "ms_per_step": 62.3915,
+      "prefill_tok_s": 28.6,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, mtp=3, steps=20, tok/step=3.15, accept=43/59 (72.9%), mode=lossless",
+      "tokens_sha256": "c938022a95ea95e009218062fb5ef91688f0962ffa8ed5ed4351f012ee22277d",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 62.685,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 62.227,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.457,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "qwen35_decode",
+        "steps": 20,
+        "tokens": 63,
+        "tok_per_step": 3.15,
+        "wall_ms_step": 62.696,
+        "gpu_span_ms_step": 62.685,
+        "gpu_busy_ms_step": 62.227,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.457,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.457,
+        "host_outside_gpu_ms_step": 0.012,
+        "launches_per_step": 134.0,
+        "buckets": {
+          "ffn": {
+            "ms_step": 32.464,
+            "ms_tok": 10.306,
+            "pct_wall": 51.78,
+            "launch_per_step": 64.0,
+            "us_per_launch": 507.26,
+            "gbps": 0.0
+          },
+          "gdn_step": {
+            "ms_step": 14.435,
+            "ms_tok": 4.582,
+            "pct_wall": 23.02,
+            "launch_per_step": 48.0,
+            "us_per_launch": 300.72,
+            "gbps": 0.0
+          },
+          "attn": {
+            "ms_step": 6.038,
+            "ms_tok": 1.917,
+            "pct_wall": 9.63,
+            "launch_per_step": 16.0,
+            "us_per_launch": 377.37,
+            "gbps": 0.0
+          },
+          "mtp_draft": {
+            "ms_step": 5.539,
+            "ms_tok": 1.759,
+            "pct_wall": 8.84,
+            "launch_per_step": 1.0,
+            "us_per_launch": 5539.36,
+            "gbps": 0.0
+          },
+          "mtp_verify": {
+            "ms_step": 3.062,
+            "ms_tok": 0.972,
+            "pct_wall": 4.88,
+            "launch_per_step": 2.0,
+            "us_per_launch": 1530.98,
+            "gbps": 0.0
+          },
+          "mtp_gdn_commit": {
+            "ms_step": 0.405,
+            "ms_tok": 0.129,
+            "pct_wall": 0.65,
+            "launch_per_step": 1.0,
+            "us_per_launch": 405.15,
+            "gbps": 0.0
+          },
+          "mtp_resync": {
+            "ms_step": 0.261,
+            "ms_tok": 0.083,
+            "pct_wall": 0.42,
+            "launch_per_step": 1.0,
+            "us_per_launch": 261.44,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.022,
+            "ms_tok": 0.007,
+            "pct_wall": 0.04,
+            "launch_per_step": 1.0,
+            "us_per_launch": 22.19,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "qwen35_prefill",
+        "steps": 1,
+        "tokens": 5,
+        "tok_per_step": 5.0,
+        "wall_ms_step": 142.289,
+        "gpu_span_ms_step": 142.246,
+        "gpu_busy_ms_step": 141.809,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.437,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.437,
+        "host_outside_gpu_ms_step": 0.043,
+        "launches_per_step": 131.0,
+        "buckets": {
+          "gdn_step": {
+            "ms_step": 78.106,
+            "ms_tok": 15.621,
+            "pct_wall": 54.89,
+            "launch_per_step": 48.0,
+            "us_per_launch": 1627.2,
+            "gbps": 0.0
+          },
+          "ffn": {
+            "ms_step": 37.244,
+            "ms_tok": 7.449,
+            "pct_wall": 26.17,
+            "launch_per_step": 64.0,
+            "us_per_launch": 581.93,
+            "gbps": 0.0
+          },
+          "attn": {
+            "ms_step": 23.082,
+            "ms_tok": 4.616,
+            "pct_wall": 16.22,
+            "launch_per_step": 16.0,
+            "us_per_launch": 1442.61,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 2.577,
+            "ms_tok": 0.515,
+            "pct_wall": 1.81,
+            "launch_per_step": 1.0,
+            "us_per_launch": 2576.88,
+            "gbps": 0.0
+          },
+          "mtp_resync": {
+            "ms_step": 0.425,
+            "ms_tok": 0.085,
+            "pct_wall": 0.3,
+            "launch_per_step": 1.0,
+            "us_per_launch": 424.58,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.376,
+            "ms_tok": 0.075,
+            "pct_wall": 0.26,
+            "launch_per_step": 1.0,
+            "us_per_launch": 376.46,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "lfm3",
+      "family_index": 7,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 72.18,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 872.82,
+      "steps": 29,
+      "ms_per_step": 30.097241,
+      "prefill_tok_s": 30.0,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, dspark=7, steps=29, tok/step=2.17, accept=34/186 (18.3%), mode=lossless",
+      "tokens_sha256": "3773a0eec2a21eb57e63600946fac1c73339e01d50e6d579339bc92bc43d6369",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 30.576,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 29.896,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.68,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "lfm3_decode",
+        "steps": 29,
+        "tokens": 63,
+        "tok_per_step": 2.17,
+        "wall_ms_step": 30.59,
+        "gpu_span_ms_step": 30.576,
+        "gpu_busy_ms_step": 29.896,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.68,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.68,
+        "host_outside_gpu_ms_step": 0.013,
+        "launches_per_step": 165.0,
+        "buckets": {
+          "moe_ffn": {
+            "ms_step": 18.248,
+            "ms_tok": 8.4,
+            "pct_wall": 59.65,
+            "launch_per_step": 38.0,
+            "us_per_launch": 480.22,
+            "gbps": 0.0
+          },
+          "dspark_draft": {
+            "ms_step": 4.454,
+            "ms_tok": 2.05,
+            "pct_wall": 14.56,
+            "launch_per_step": 1.0,
+            "us_per_launch": 4613.37,
+            "gbps": 0.0
+          },
+          "shortconv": {
+            "ms_step": 3.23,
+            "ms_tok": 1.487,
+            "pct_wall": 10.56,
+            "launch_per_step": 30.0,
+            "us_per_launch": 107.68,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 1.111,
+            "ms_tok": 0.511,
+            "pct_wall": 3.63,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1110.96,
+            "gbps": 0.0
+          },
+          "attention": {
+            "ms_step": 0.976,
+            "ms_tok": 0.449,
+            "pct_wall": 3.19,
+            "launch_per_step": 10.0,
+            "us_per_launch": 97.6,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 0.555,
+            "ms_tok": 0.256,
+            "pct_wall": 1.82,
+            "launch_per_step": 38.0,
+            "us_per_launch": 14.62,
+            "gbps": 0.0
+          },
+          "dspark_commit": {
+            "ms_step": 0.477,
+            "ms_tok": 0.22,
+            "pct_wall": 1.56,
+            "launch_per_step": 1.0,
+            "us_per_launch": 476.99,
+            "gbps": 0.0
+          },
+          "dense_ffn": {
+            "ms_step": 0.456,
+            "ms_tok": 0.21,
+            "pct_wall": 1.49,
+            "launch_per_step": 2.0,
+            "us_per_launch": 228.18,
+            "gbps": 0.0
+          },
+          "moe_residual": {
+            "ms_step": 0.356,
+            "ms_tok": 0.164,
+            "pct_wall": 1.16,
+            "launch_per_step": 38.0,
+            "us_per_launch": 9.37,
+            "gbps": 0.0
+          },
+          "dspark_tap": {
+            "ms_step": 0.025,
+            "ms_tok": 0.011,
+            "pct_wall": 0.08,
+            "launch_per_step": 5.0,
+            "us_per_launch": 4.98,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.006,
+            "ms_tok": 0.003,
+            "pct_wall": 0.02,
+            "launch_per_step": 1.0,
+            "us_per_launch": 6.14,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "lfm3_prefill",
+        "steps": 1,
+        "tokens": 5,
+        "tok_per_step": 5.0,
+        "wall_ms_step": 143.706,
+        "gpu_span_ms_step": 100.757,
+        "gpu_busy_ms_step": 100.069,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.688,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.688,
+        "host_outside_gpu_ms_step": 42.949,
+        "launches_per_step": 164.0,
+        "buckets": {
+          "shortconv": {
+            "ms_step": 57.664,
+            "ms_tok": 11.533,
+            "pct_wall": 40.13,
+            "launch_per_step": 30.0,
+            "us_per_launch": 1922.14,
+            "gbps": 0.0
+          },
+          "moe_ffn": {
+            "ms_step": 19.056,
+            "ms_tok": 3.811,
+            "pct_wall": 13.26,
+            "launch_per_step": 38.0,
+            "us_per_launch": 501.48,
+            "gbps": 0.0
+          },
+          "attention": {
+            "ms_step": 18.79,
+            "ms_tok": 3.758,
+            "pct_wall": 13.08,
+            "launch_per_step": 10.0,
+            "us_per_launch": 1879.02,
+            "gbps": 0.0
+          },
+          "dspark_commit": {
+            "ms_step": 1.677,
+            "ms_tok": 0.335,
+            "pct_wall": 1.17,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1677.19,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.904,
+            "ms_tok": 0.181,
+            "pct_wall": 0.63,
+            "launch_per_step": 1.0,
+            "us_per_launch": 904.37,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 0.608,
+            "ms_tok": 0.122,
+            "pct_wall": 0.42,
+            "launch_per_step": 38.0,
+            "us_per_launch": 16.01,
+            "gbps": 0.0
+          },
+          "dense_ffn": {
+            "ms_step": 0.513,
+            "ms_tok": 0.103,
+            "pct_wall": 0.36,
+            "launch_per_step": 2.0,
+            "us_per_launch": 256.67,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 0.483,
+            "ms_tok": 0.097,
+            "pct_wall": 0.34,
+            "launch_per_step": 1.0,
+            "us_per_launch": 482.71,
+            "gbps": 0.0
+          },
+          "moe_residual": {
+            "ms_step": 0.348,
+            "ms_tok": 0.07,
+            "pct_wall": 0.24,
+            "launch_per_step": 38.0,
+            "us_per_launch": 9.15,
+            "gbps": 0.0
+          },
+          "dspark_tap": {
+            "ms_step": 0.025,
+            "ms_tok": 0.005,
+            "pct_wall": 0.02,
+            "launch_per_step": 5.0,
+            "us_per_launch": 5.0,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "dense",
+      "family_index": 8,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 179.01,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 351.94,
+      "steps": null,
+      "ms_per_step": 5.586349,
+      "prefill_tok_s": 41.8,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, mtp=0, mode=lossless",
+      "tokens_sha256": "75e33eabdad84876a1b0efd2b1785047fcde7778ecb07e209110168fdb3a497f",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": false,
+      "t_total_dev_ms_step": null,
+      "t_total_dev_status": "unavailable_uninstrumented",
+      "gpu_busy_ms_step": null,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_zero_single_card",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "unavailable",
+      "unattributed_gap_ms_step": null,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": null,
+      "prefill_prof": null,
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": "Graph has no ProfAccum B70_PROF instrumentation yet (prof_instrumented=false).",
+      "ok": true
+    },
+    {
+      "family": "mla_moe",
+      "family_index": 9,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "flags": "--mode lossless --kv f16",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 100.02,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 629.88,
+      "steps": null,
+      "ms_per_step": 9.998095,
+      "prefill_tok_s": 16.6,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, mtp=0, mode=lossless",
+      "tokens_sha256": "0eae37e6d0278c6b931a6840b60db65e7c101f093d9d8618c9dcd56ebf1176cd",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": false,
+      "t_total_dev_ms_step": null,
+      "t_total_dev_status": "unavailable_uninstrumented",
+      "gpu_busy_ms_step": null,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_zero_single_card",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "unavailable",
+      "unattributed_gap_ms_step": null,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": null,
+      "prefill_prof": null,
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": "Graph has no ProfAccum B70_PROF instrumentation yet (prof_instrumented=false).",
+      "ok": true
+    },
+    {
+      "family": "ltx25",
+      "family_index": 10,
+      "modality": "video",
+      "topology": "4x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT (canonical 128-GRF ESIMD, 0-ULP reference)",
+      "flags": "--no-256grf",
+      "kv": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "te_ms": 206.194,
+      "dit_context_ms": 96.777576,
+      "dit_ms": 3792.802,
+      "vae_ms": 936.716,
+      "non_te_generate_ms": 4826.295,
+      "t_total_dev_ms_dit_plus_vae": 4729.517,
+      "stage_clock_source": "host_wall_stage_timers_not_device_timestamps",
+      "unattributed_gap_ms_step": null,
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "total_ms": 5032.489,
+      "ms_per_step": null,
+      "steps": null,
+      "l0_256grf_launches": 0,
+      "output_sha256": "16f77bd5a993d6bc9e5deffce336665fb127165dfe3fb698d5e59fc9acd2b547",
+      "raw_timings": {
+        "text_load_s": 12.3642413,
+        "dit_load_s": 14.4443667,
+        "aux_load_s": 3.68439261,
+        "text_encode_ms": 206.194188,
+        "dit_context_ms": 96.777576,
+        "stage_a_ms": 1866.15786,
+        "upscale_handoff_ms": 31.942443,
+        "stage_b_ms": 1894.70137,
+        "video_vae_ms": 936.522959,
+        "audio_vae_ms": 0.192694,
+        "total_generate_ms": 5032.48909,
+        "export_ms": 176.268289,
+        "mp4_ms": 513.081333,
+        "video_detail": {
+          "upload_ms": 60.101931,
+          "context_ms": 81.33451,
+          "diffusion_ms": 715.296193,
+          "download_ms": 49.096711
+        },
+        "audio_detail": {
+          "decoder_ms": 48.435408,
+          "vocoder_ms": 115.862038,
+          "bwe_ms": 136.555775
+        }
+      },
+      "prof_instrumented": true,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline stage receipt only; header-bucket G2 attribution starts in Phase 1.",
+      "ok": true
+    },
+    {
+      "family": "minimax_h3",
+      "family_index": 11,
+      "modality": "video",
+      "topology": "2x B70",
+      "ledger": "lossless",
+      "quality_class": "EXACT (canonical FP32 Video VAE reference)",
+      "flags": "--steps 2 --width 960 --height 544 --frames 124 (FP32 VAE default)",
+      "kv": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "te_ms": 564.93,
+      "dit_context_ms": null,
+      "dit_ms": 41146.246,
+      "vae_ms": 39115.483,
+      "non_te_generate_ms": 80261.729,
+      "t_total_dev_ms_dit_plus_vae": 80261.729,
+      "stage_clock_source": "host_wall_stage_timers_not_device_timestamps",
+      "unattributed_gap_ms_step": null,
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "total_ms": 101679.838707,
+      "ms_per_step": 20573.123051,
+      "steps": 2,
+      "l0_256grf_launches": null,
+      "output_sha256": "a0e3bd9119fde9ca812a6de9983021409f8a46b50aed9475b198b2b29ea94dd9",
+      "raw_timings": {
+        "load_ms": 17516.221365,
+        "te_ms": 564.930368,
+        "dit_ms": 41146.246103,
+        "vvae_ms": 38413.116825,
+        "avae_ms": 702.366511,
+        "mux_ms": 2046.151332,
+        "total_ms": 101679.838707,
+        "vae_bf16": false
+      },
+      "prof_instrumented": true,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline stage receipt only; header-bucket G2 attribution starts in Phase 1.",
+      "ok": true
+    },
+    {
+      "family": "nemochonk",
+      "family_index": 12,
+      "modality": "llm",
+      "topology": "1x B70 (pinned steve-b70s)",
+      "ledger": "lossless",
+      "quality_class": "EXACT",
+      "kv": "f16",
+      "fp16_kv_verified": true,
+      "status": "host_ram_unavailable_on_6card_lab",
+      "measured_on_this_host": false,
+      "pinned_host": "steve-b70s",
+      "pinned_receipt": "results/nemochonk-1x-wave7.md",
+      "flags": "--mode lossless --kv f16 (pinned Wave-NC7 warm_os_cache)",
+      "pinned_binary_sha256": "9d4a726d491de2ba75f69a06079d88c4522bbf98de92fa2422284ab2369a8dff",
+      "pinned_note": "warm_os_cache golden=33.56 tok/s (code 48.65, math 66.55, prose 52.75); separate PREWARM=ram gen128=68.68 tok/s (never mixed); userspace NEO/ICD versions not recorded in NC7 receipt.",
+      "decode_tok_s": 33.56,
+      "ms_per_step": null,
+      "t_total_dev_ms_step": null,
+      "collective_waits_ms_step": 0.0,
+      "unattributed_gap_ms_step": null,
+      "native_fallback_ms_step": 0.0,
+      "S_g2_passed": null,
+      "prof_instrumented": true,
+      "tokens_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "ok": true
+    }
+  ],
+  "optin_ledger": [
+    {
+      "family": "qwen4",
+      "family_index": 1,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "optin",
+      "quality_class": "BOUNDED",
+      "flags": "--mode balanced",
+      "kv": "q8_0",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 271.11,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 232.38,
+      "steps": 20,
+      "ms_per_step": 11.619,
+      "prefill_tok_s": 265.1,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=q8_0, tp=1, slots=1, dflash2=7, steps=20, tok/step=3.15, accept=43/94 (45.7%), mode=balanced",
+      "tokens_sha256": "218a951998ec1bb6055bff782d8216de08a60f39c6928c93ea75004538e82bb8",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 11.475,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 11.133,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.342,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "decode",
+        "steps": 20,
+        "tokens": 63,
+        "tok_per_step": 3.15,
+        "wall_ms_step": 11.564,
+        "gpu_span_ms_step": 11.475,
+        "gpu_busy_ms_step": 11.133,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.342,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.342,
+        "host_outside_gpu_ms_step": 0.089,
+        "launches_per_step": 906.9,
+        "buckets": {
+          "moe_gate_up": {
+            "ms_step": 2.629,
+            "ms_tok": 0.835,
+            "pct_wall": 22.74,
+            "launch_per_step": 58.0,
+            "us_per_launch": 45.33,
+            "gbps": 775.7
+          },
+          "moe_down": {
+            "ms_step": 1.359,
+            "ms_tok": 0.431,
+            "pct_wall": 11.75,
+            "launch_per_step": 76.0,
+            "us_per_launch": 17.88,
+            "gbps": 758.8
+          },
+          "lm_head": {
+            "ms_step": 0.997,
+            "ms_tok": 0.316,
+            "pct_wall": 8.62,
+            "launch_per_step": 1.0,
+            "us_per_launch": 996.65,
+            "gbps": 542.2
+          },
+          "gdn_qkv_gate": {
+            "ms_step": 0.825,
+            "ms_tok": 0.262,
+            "pct_wall": 7.14,
+            "launch_per_step": 30.0,
+            "us_per_launch": 27.51,
+            "gbps": 487.7
+          },
+          "hc_up": {
+            "ms_step": 0.617,
+            "ms_tok": 0.196,
+            "pct_wall": 5.34,
+            "launch_per_step": 81.0,
+            "us_per_launch": 7.62,
+            "gbps": 292.5
+          },
+          "hc_down_inject": {
+            "ms_step": 0.604,
+            "ms_tok": 0.192,
+            "pct_wall": 5.22,
+            "launch_per_step": 81.0,
+            "us_per_launch": 7.45,
+            "gbps": 303.6
+          },
+          "df2_trunk": {
+            "ms_step": 0.492,
+            "ms_tok": 0.156,
+            "pct_wall": 4.26,
+            "launch_per_step": 59.0,
+            "us_per_launch": 8.34,
+            "gbps": 0.0
+          },
+          "gdn_fused": {
+            "ms_step": 0.461,
+            "ms_tok": 0.146,
+            "pct_wall": 3.99,
+            "launch_per_step": 30.0,
+            "us_per_launch": 15.37,
+            "gbps": 185.7
+          },
+          "mtp_gdn_replay": {
+            "ms_step": 0.421,
+            "ms_tok": 0.134,
+            "pct_wall": 3.64,
+            "launch_per_step": 58.5,
+            "us_per_launch": 7.2,
+            "gbps": 97.1
+          },
+          "moe_router": {
+            "ms_step": 0.365,
+            "ms_tok": 0.116,
+            "pct_wall": 3.15,
+            "launch_per_step": 80.0,
+            "us_per_launch": 4.56,
+            "gbps": 115.6
+          },
+          "gdn_out": {
+            "ms_step": 0.313,
+            "ms_tok": 0.099,
+            "pct_wall": 2.71,
+            "launch_per_step": 30.0,
+            "us_per_launch": 10.43,
+            "gbps": 428.0
+          },
+          "shexp_gate_up": {
+            "ms_step": 0.288,
+            "ms_tok": 0.091,
+            "pct_wall": 2.49,
+            "launch_per_step": 40.0,
+            "us_per_launch": 7.2,
+            "gbps": 155.3
+          },
+          "qsa_qkv": {
+            "ms_step": 0.275,
+            "ms_tok": 0.087,
+            "pct_wall": 2.38,
+            "launch_per_step": 27.0,
+            "us_per_launch": 10.18,
+            "gbps": 366.3
+          },
+          "df2_lm_head": {
+            "ms_step": 0.212,
+            "ms_tok": 0.067,
+            "pct_wall": 1.83,
+            "launch_per_step": 2.2,
+            "us_per_launch": 94.02,
+            "gbps": 422.9
+          },
+          "shexp_down": {
+            "ms_step": 0.198,
+            "ms_tok": 0.063,
+            "pct_wall": 1.72,
+            "launch_per_step": 40.0,
+            "us_per_launch": 4.96,
+            "gbps": 113.9
+          },
+          "hc_combine": {
+            "ms_step": 0.178,
+            "ms_tok": 0.056,
+            "pct_wall": 1.54,
+            "launch_per_step": 80.0,
+            "us_per_launch": 2.22,
+            "gbps": 271.4
+          },
+          "gdn_beta_alpha": {
+            "ms_step": 0.169,
+            "ms_tok": 0.054,
+            "pct_wall": 1.47,
+            "launch_per_step": 30.0,
+            "us_per_launch": 5.65,
+            "gbps": 24.6
+          },
+          "qsa_gate_out": {
+            "ms_step": 0.139,
+            "ms_tok": 0.044,
+            "pct_wall": 1.2,
+            "launch_per_step": 20.0,
+            "us_per_launch": 6.95,
+            "gbps": 341.5
+          },
+          "qsa_attn": {
+            "ms_step": 0.112,
+            "ms_tok": 0.035,
+            "pct_wall": 0.96,
+            "launch_per_step": 20.0,
+            "us_per_launch": 5.58,
+            "gbps": 19.5
+          },
+          "ple_key_val": {
+            "ms_step": 0.105,
+            "ms_tok": 0.033,
+            "pct_wall": 0.91,
+            "launch_per_step": 2.0,
+            "us_per_launch": 52.36,
+            "gbps": 400.5
+          },
+          "df2_inject": {
+            "ms_step": 0.103,
+            "ms_tok": 0.033,
+            "pct_wall": 0.89,
+            "launch_per_step": 4.0,
+            "us_per_launch": 25.65,
+            "gbps": 0.0
+          },
+          "qsa_indexer": {
+            "ms_step": 0.081,
+            "ms_tok": 0.026,
+            "pct_wall": 0.7,
+            "launch_per_step": 26.5,
+            "us_per_launch": 3.04,
+            "gbps": 66.0
+          },
+          "qsa_rope_kv": {
+            "ms_step": 0.069,
+            "ms_tok": 0.022,
+            "pct_wall": 0.6,
+            "launch_per_step": 10.0,
+            "us_per_launch": 6.95,
+            "gbps": 58.0
+          },
+          "df2_topk": {
+            "ms_step": 0.039,
+            "ms_tok": 0.012,
+            "pct_wall": 0.33,
+            "launch_per_step": 2.0,
+            "us_per_launch": 19.29,
+            "gbps": 0.0
+          },
+          "argmax": {
+            "ms_step": 0.02,
+            "ms_tok": 0.006,
+            "pct_wall": 0.17,
+            "launch_per_step": 3.0,
+            "us_per_launch": 6.73,
+            "gbps": 280.5
+          },
+          "ddtree_commit": {
+            "ms_step": 0.019,
+            "ms_tok": 0.006,
+            "pct_wall": 0.16,
+            "launch_per_step": 5.6,
+            "us_per_launch": 3.32,
+            "gbps": 0.0
+          },
+          "ple_conv_add": {
+            "ms_step": 0.016,
+            "ms_tok": 0.005,
+            "pct_wall": 0.13,
+            "launch_per_step": 1.0,
+            "us_per_launch": 15.51,
+            "gbps": 175.6
+          },
+          "ple_gate_norm": {
+            "ms_step": 0.012,
+            "ms_tok": 0.004,
+            "pct_wall": 0.11,
+            "launch_per_step": 1.0,
+            "us_per_launch": 12.33,
+            "gbps": 60.6
+          },
+          "df2_select": {
+            "ms_step": 0.008,
+            "ms_tok": 0.002,
+            "pct_wall": 0.07,
+            "launch_per_step": 2.0,
+            "us_per_launch": 3.93,
+            "gbps": 0.0
+          },
+          "hc_norm": {
+            "ms_step": 0.005,
+            "ms_tok": 0.002,
+            "pct_wall": 0.05,
+            "launch_per_step": 3.0,
+            "us_per_launch": 1.76,
+            "gbps": 231.3
+          },
+          "embed_init": {
+            "ms_step": 0.004,
+            "ms_tok": 0.001,
+            "pct_wall": 0.03,
+            "launch_per_step": 2.0,
+            "us_per_launch": 1.92,
+            "gbps": 66.8
+          },
+          "ple_host_gather": {
+            "ms_step": 0.0,
+            "ms_tok": 0.0,
+            "pct_wall": 0.0,
+            "launch_per_step": 1.0,
+            "us_per_launch": 0.0,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "prefill",
+        "steps": 1,
+        "tokens": 5,
+        "tok_per_step": 5.0,
+        "wall_ms_step": 12.638,
+        "gpu_span_ms_step": 12.498,
+        "gpu_busy_ms_step": 11.758,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.74,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.74,
+        "host_outside_gpu_ms_step": 0.139,
+        "launches_per_step": 720.0,
+        "buckets": {
+          "moe_gate_up": {
+            "ms_step": 2.904,
+            "ms_tok": 0.581,
+            "pct_wall": 22.98,
+            "launch_per_step": 40.0,
+            "us_per_launch": 72.61,
+            "gbps": 616.0
+          },
+          "moe_down": {
+            "ms_step": 1.726,
+            "ms_tok": 0.345,
+            "pct_wall": 13.66,
+            "launch_per_step": 40.0,
+            "us_per_launch": 43.16,
+            "gbps": 523.9
+          },
+          "gdn_qkv_gate": {
+            "ms_step": 0.968,
+            "ms_tok": 0.194,
+            "pct_wall": 7.66,
+            "launch_per_step": 30.0,
+            "us_per_launch": 32.28,
+            "gbps": 415.7
+          },
+          "lm_head": {
+            "ms_step": 0.909,
+            "ms_tok": 0.182,
+            "pct_wall": 7.19,
+            "launch_per_step": 1.0,
+            "us_per_launch": 908.85,
+            "gbps": 594.5
+          },
+          "hc_up": {
+            "ms_step": 0.779,
+            "ms_tok": 0.156,
+            "pct_wall": 6.17,
+            "launch_per_step": 81.0,
+            "us_per_launch": 9.62,
+            "gbps": 231.5
+          },
+          "hc_down_inject": {
+            "ms_step": 0.77,
+            "ms_tok": 0.154,
+            "pct_wall": 6.09,
+            "launch_per_step": 81.0,
+            "us_per_launch": 9.5,
+            "gbps": 238.1
+          },
+          "moe_router": {
+            "ms_step": 0.582,
+            "ms_tok": 0.116,
+            "pct_wall": 4.61,
+            "launch_per_step": 80.0,
+            "us_per_launch": 7.28,
+            "gbps": 72.4
+          },
+          "gdn_fused": {
+            "ms_step": 0.46,
+            "ms_tok": 0.092,
+            "pct_wall": 3.64,
+            "launch_per_step": 30.0,
+            "us_per_launch": 15.35,
+            "gbps": 181.5
+          },
+          "shexp_gate_up": {
+            "ms_step": 0.394,
+            "ms_tok": 0.079,
+            "pct_wall": 3.12,
+            "launch_per_step": 40.0,
+            "us_per_launch": 9.85,
+            "gbps": 113.5
+          },
+          "gdn_out": {
+            "ms_step": 0.367,
+            "ms_tok": 0.073,
+            "pct_wall": 2.9,
+            "launch_per_step": 30.0,
+            "us_per_launch": 12.22,
+            "gbps": 365.4
+          },
+          "qsa_qkv": {
+            "ms_step": 0.35,
+            "ms_tok": 0.07,
+            "pct_wall": 2.77,
+            "launch_per_step": 30.0,
+            "us_per_launch": 11.68,
+            "gbps": 287.3
+          },
+          "shexp_down": {
+            "ms_step": 0.284,
+            "ms_tok": 0.057,
+            "pct_wall": 2.25,
+            "launch_per_step": 40.0,
+            "us_per_launch": 7.1,
+            "gbps": 79.6
+          },
+          "hc_combine": {
+            "ms_step": 0.249,
+            "ms_tok": 0.05,
+            "pct_wall": 1.97,
+            "launch_per_step": 80.0,
+            "us_per_launch": 3.11,
+            "gbps": 169.7
+          },
+          "gdn_beta_alpha": {
+            "ms_step": 0.219,
+            "ms_tok": 0.044,
+            "pct_wall": 1.74,
+            "launch_per_step": 30.0,
+            "us_per_launch": 7.31,
+            "gbps": 19.0
+          },
+          "qsa_gate_out": {
+            "ms_step": 0.171,
+            "ms_tok": 0.034,
+            "pct_wall": 1.35,
+            "launch_per_step": 20.0,
+            "us_per_launch": 8.55,
+            "gbps": 275.4
+          },
+          "qsa_indexer": {
+            "ms_step": 0.148,
+            "ms_tok": 0.03,
+            "pct_wall": 1.17,
+            "launch_per_step": 30.0,
+            "us_per_launch": 4.94,
+            "gbps": 35.9
+          },
+          "df2_inject": {
+            "ms_step": 0.128,
+            "ms_tok": 0.026,
+            "pct_wall": 1.01,
+            "launch_per_step": 4.0,
+            "us_per_launch": 31.98,
+            "gbps": 0.0
+          },
+          "ple_key_val": {
+            "ms_step": 0.108,
+            "ms_tok": 0.022,
+            "pct_wall": 0.85,
+            "launch_per_step": 2.0,
+            "us_per_launch": 54.01,
+            "gbps": 388.3
+          },
+          "qsa_rope_kv": {
+            "ms_step": 0.102,
+            "ms_tok": 0.02,
+            "pct_wall": 0.81,
+            "launch_per_step": 10.0,
+            "us_per_launch": 10.23,
+            "gbps": 34.5
+          },
+          "qsa_attn": {
+            "ms_step": 0.09,
+            "ms_tok": 0.018,
+            "pct_wall": 0.71,
+            "launch_per_step": 10.0,
+            "us_per_launch": 8.96,
+            "gbps": 1.8
+          },
+          "ple_gate_norm": {
+            "ms_step": 0.017,
+            "ms_tok": 0.003,
+            "pct_wall": 0.14,
+            "launch_per_step": 1.0,
+            "us_per_launch": 17.5,
+            "gbps": 37.4
+          },
+          "argmax": {
+            "ms_step": 0.009,
+            "ms_tok": 0.002,
+            "pct_wall": 0.07,
+            "launch_per_step": 3.0,
+            "us_per_launch": 3.06,
+            "gbps": 108.4
+          },
+          "hc_norm": {
+            "ms_step": 0.009,
+            "ms_tok": 0.002,
+            "pct_wall": 0.07,
+            "launch_per_step": 3.0,
+            "us_per_launch": 2.88,
+            "gbps": 94.7
+          },
+          "embed_init": {
+            "ms_step": 0.007,
+            "ms_tok": 0.001,
+            "pct_wall": 0.05,
+            "launch_per_step": 2.0,
+            "us_per_launch": 3.44,
+            "gbps": 32.8
+          },
+          "ple_conv_add": {
+            "ms_step": 0.006,
+            "ms_tok": 0.001,
+            "pct_wall": 0.05,
+            "launch_per_step": 1.0,
+            "us_per_launch": 5.94,
+            "gbps": 209.7
+          },
+          "ple_host_gather": {
+            "ms_step": 0.0,
+            "ms_tok": 0.0,
+            "pct_wall": 0.0,
+            "launch_per_step": 1.0,
+            "us_per_launch": 0.0,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "muse_glimmer",
+      "family_index": 2,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "optin",
+      "quality_class": "BOUNDED/LOSSY",
+      "flags": "--mode balanced --kv q8_0",
+      "kv": "q8_0",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 368.05,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 171.17,
+      "steps": 5,
+      "ms_per_step": 34.234,
+      "prefill_tok_s": 44.1,
+      "prefill_tokens": 6,
+      "raw_decode_tail": "kv=q8_0, tp=1, slots=1, dflash2=15, steps=5, tok/step=12.60, accept=58/73 (79.5%), mode=balanced",
+      "tokens_sha256": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 34.774,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 34.231,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.543,
+      "buckets_inclusive_non_additive": true,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "muse_decode",
+        "steps": 5,
+        "tokens": 63,
+        "tok_per_step": 12.6,
+        "wall_ms_step": 34.786,
+        "gpu_span_ms_step": 34.774,
+        "gpu_busy_ms_step": 34.231,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.543,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.543,
+        "host_outside_gpu_ms_step": 0.011,
+        "launches_per_step": 702.0,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 13.597,
+            "ms_tok": 1.079,
+            "pct_wall": 39.09,
+            "launch_per_step": 52.0,
+            "us_per_launch": 261.49,
+            "gbps": 540.0
+          },
+          "down": {
+            "ms_step": 7.256,
+            "ms_tok": 0.576,
+            "pct_wall": 20.86,
+            "launch_per_step": 104.0,
+            "us_per_launch": 69.77,
+            "gbps": 506.0
+          },
+          "df2_draft": {
+            "ms_step": 4.629,
+            "ms_tok": 0.367,
+            "pct_wall": 13.31,
+            "launch_per_step": 1.0,
+            "us_per_launch": 4628.6,
+            "gbps": 0.0
+          },
+          "qkv_gate": {
+            "ms_step": 3.104,
+            "ms_tok": 0.246,
+            "pct_wall": 8.92,
+            "launch_per_step": 53.0,
+            "us_per_launch": 58.57,
+            "gbps": 515.6
+          },
+          "df2_ffn": {
+            "ms_step": 2.006,
+            "ms_tok": 0.159,
+            "pct_wall": 5.77,
+            "launch_per_step": 5.0,
+            "us_per_launch": 401.13,
+            "gbps": 0.0
+          },
+          "wo": {
+            "ms_step": 1.522,
+            "ms_tok": 0.121,
+            "pct_wall": 4.38,
+            "launch_per_step": 52.0,
+            "us_per_launch": 29.27,
+            "gbps": 494.8
+          },
+          "df2_head": {
+            "ms_step": 1.303,
+            "ms_tok": 0.103,
+            "pct_wall": 3.75,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1303.35,
+            "gbps": 0.0
+          },
+          "head": {
+            "ms_step": 1.3,
+            "ms_tok": 0.103,
+            "pct_wall": 3.74,
+            "launch_per_step": 2.0,
+            "us_per_launch": 649.81,
+            "gbps": 549.7
+          },
+          "attention": {
+            "ms_step": 1.0,
+            "ms_tok": 0.079,
+            "pct_wall": 2.87,
+            "launch_per_step": 52.0,
+            "us_per_launch": 19.23,
+            "gbps": 0.0
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.887,
+            "ms_tok": 0.07,
+            "pct_wall": 2.55,
+            "launch_per_step": 234.0,
+            "us_per_launch": 3.79,
+            "gbps": 0.0
+          },
+          "df2_conv_proj": {
+            "ms_step": 0.595,
+            "ms_tok": 0.047,
+            "pct_wall": 1.71,
+            "launch_per_step": 11.0,
+            "us_per_launch": 54.08,
+            "gbps": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 0.503,
+            "ms_tok": 0.04,
+            "pct_wall": 1.45,
+            "launch_per_step": 104.0,
+            "us_per_launch": 4.84,
+            "gbps": 0.0
+          },
+          "df2_commit": {
+            "ms_step": 0.313,
+            "ms_tok": 0.025,
+            "pct_wall": 0.9,
+            "launch_per_step": 1.0,
+            "us_per_launch": 312.94,
+            "gbps": 0.0
+          },
+          "df2_qkv": {
+            "ms_step": 0.265,
+            "ms_tok": 0.021,
+            "pct_wall": 0.76,
+            "launch_per_step": 5.0,
+            "us_per_launch": 53.07,
+            "gbps": 0.0
+          },
+          "df2_wo": {
+            "ms_step": 0.184,
+            "ms_tok": 0.015,
+            "pct_wall": 0.53,
+            "launch_per_step": 5.0,
+            "us_per_launch": 36.78,
+            "gbps": 0.0
+          },
+          "df2_topk": {
+            "ms_step": 0.111,
+            "ms_tok": 0.009,
+            "pct_wall": 0.32,
+            "launch_per_step": 1.0,
+            "us_per_launch": 110.9,
+            "gbps": 0.0
+          },
+          "df2_attn": {
+            "ms_step": 0.097,
+            "ms_tok": 0.008,
+            "pct_wall": 0.28,
+            "launch_per_step": 5.0,
+            "us_per_launch": 19.37,
+            "gbps": 0.0
+          },
+          "pick": {
+            "ms_step": 0.076,
+            "ms_tok": 0.006,
+            "pct_wall": 0.22,
+            "launch_per_step": 1.0,
+            "us_per_launch": 75.73,
+            "gbps": 0.0
+          },
+          "df2_lattice": {
+            "ms_step": 0.017,
+            "ms_tok": 0.001,
+            "pct_wall": 0.05,
+            "launch_per_step": 1.0,
+            "us_per_launch": 17.17,
+            "gbps": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.014,
+            "ms_tok": 0.001,
+            "pct_wall": 0.04,
+            "launch_per_step": 1.0,
+            "us_per_launch": 14.13,
+            "gbps": 0.0
+          },
+          "df2_selector": {
+            "ms_step": 0.014,
+            "ms_tok": 0.001,
+            "pct_wall": 0.04,
+            "launch_per_step": 1.0,
+            "us_per_launch": 14.02,
+            "gbps": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.013,
+            "ms_tok": 0.001,
+            "pct_wall": 0.04,
+            "launch_per_step": 1.0,
+            "us_per_launch": 13.42,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.01,
+            "ms_tok": 0.001,
+            "pct_wall": 0.03,
+            "launch_per_step": 3.0,
+            "us_per_launch": 3.49,
+            "gbps": 0.0
+          },
+          "df2_embed": {
+            "ms_step": 0.01,
+            "ms_tok": 0.001,
+            "pct_wall": 0.03,
+            "launch_per_step": 1.0,
+            "us_per_launch": 9.73,
+            "gbps": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.008,
+            "ms_tok": 0.001,
+            "pct_wall": 0.02,
+            "launch_per_step": 5.0,
+            "us_per_launch": 1.5,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "muse_prefill",
+        "steps": 1,
+        "tokens": 6,
+        "tok_per_step": 6.0,
+        "wall_ms_step": 136.845,
+        "gpu_span_ms_step": 133.973,
+        "gpu_busy_ms_step": 71.19,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 62.783,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 62.783,
+        "host_outside_gpu_ms_step": 2.872,
+        "launches_per_step": 922.0,
+        "buckets": {
+          "gate_up": {
+            "ms_step": 22.113,
+            "ms_tok": 3.686,
+            "pct_wall": 16.16,
+            "launch_per_step": 156.0,
+            "us_per_launch": 141.75,
+            "gbps": 332.1
+          },
+          "down": {
+            "ms_step": 17.533,
+            "ms_tok": 2.922,
+            "pct_wall": 12.81,
+            "launch_per_step": 52.0,
+            "us_per_launch": 337.18,
+            "gbps": 209.4
+          },
+          "attention": {
+            "ms_step": 15.552,
+            "ms_tok": 2.592,
+            "pct_wall": 11.37,
+            "launch_per_step": 52.0,
+            "us_per_launch": 299.09,
+            "gbps": 0.0
+          },
+          "qkv_gate": {
+            "ms_step": 6.702,
+            "ms_tok": 1.117,
+            "pct_wall": 4.9,
+            "launch_per_step": 208.0,
+            "us_per_launch": 32.22,
+            "gbps": 238.8
+          },
+          "df2_commit": {
+            "ms_step": 4.146,
+            "ms_tok": 0.691,
+            "pct_wall": 3.03,
+            "launch_per_step": 1.0,
+            "us_per_launch": 4145.62,
+            "gbps": 0.0
+          },
+          "wo": {
+            "ms_step": 2.454,
+            "ms_tok": 0.409,
+            "pct_wall": 1.79,
+            "launch_per_step": 52.0,
+            "us_per_launch": 47.19,
+            "gbps": 306.9
+          },
+          "head": {
+            "ms_step": 1.2,
+            "ms_tok": 0.2,
+            "pct_wall": 0.88,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1200.0,
+            "gbps": 595.4
+          },
+          "qk_norm_rope_kv": {
+            "ms_step": 0.961,
+            "ms_tok": 0.16,
+            "pct_wall": 0.7,
+            "launch_per_step": 234.0,
+            "us_per_launch": 4.11,
+            "gbps": 0.0
+          },
+          "post_norm_add": {
+            "ms_step": 0.413,
+            "ms_tok": 0.069,
+            "pct_wall": 0.3,
+            "launch_per_step": 104.0,
+            "us_per_launch": 3.97,
+            "gbps": 0.0
+          },
+          "attn_gate": {
+            "ms_step": 0.052,
+            "ms_tok": 0.009,
+            "pct_wall": 0.04,
+            "launch_per_step": 52.0,
+            "us_per_launch": 1.0,
+            "gbps": 0.0
+          },
+          "pick": {
+            "ms_step": 0.017,
+            "ms_tok": 0.003,
+            "pct_wall": 0.01,
+            "launch_per_step": 1.0,
+            "us_per_launch": 16.67,
+            "gbps": 0.0
+          },
+          "head_norm": {
+            "ms_step": 0.015,
+            "ms_tok": 0.003,
+            "pct_wall": 0.01,
+            "launch_per_step": 1.0,
+            "us_per_launch": 15.1,
+            "gbps": 0.0
+          },
+          "attn_norm": {
+            "ms_step": 0.013,
+            "ms_tok": 0.002,
+            "pct_wall": 0.01,
+            "launch_per_step": 1.0,
+            "us_per_launch": 13.44,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.013,
+            "ms_tok": 0.002,
+            "pct_wall": 0.01,
+            "launch_per_step": 2.0,
+            "us_per_launch": 6.3,
+            "gbps": 0.0
+          },
+          "df2_tap": {
+            "ms_step": 0.007,
+            "ms_tok": 0.001,
+            "pct_wall": 0.01,
+            "launch_per_step": 5.0,
+            "us_per_launch": 1.44,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": "Raw-completion prompt loops 'Paris. The capital of France is Paris...'; lossless defaults to dflash2=3 (78.39 tok/s, accept 95.8%) whereas opt-in balanced uses dflash2=15 (368.05 tok/s, accept 79.5%, 12.60 tok/step). Do NOT compare as matched drafter-depth throughput!",
+      "ok": true
+    },
+    {
+      "family": "deepseek41",
+      "family_index": 3,
+      "modality": "llm",
+      "topology": "6x EP6",
+      "ledger": "optin",
+      "quality_class": "BOUNDED (XMX dense prefill; FP16 KV)",
+      "flags": "--mode balanced",
+      "kv": "f16",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 105.52,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 597.06,
+      "steps": 17,
+      "ms_per_step": 35.121176,
+      "prefill_tok_s": 5.8,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=6, slots=1, dspark=5, steps=17, tok/step=3.71, accept=46/75 (61.3%), mode=balanced, wire=f32",
+      "tokens_sha256": "38602f854398b4c19b330024c60ff66d54fca4be1a6edca71b49df8a4c8c17ba",
+      "token_sha_match_across_fresh_runs": null,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": null,
+      "t_total_dev_status": "unavailable_uninstrumented",
+      "gpu_busy_ms_step": null,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": null,
+      "collective_waits_status": "whole_run_only_includes_prefill",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "unavailable",
+      "unattributed_gap_ms_step": null,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": null,
+      "prefill_prof": null,
+      "extra_prof": null,
+      "native_dsv41_breakdown": {
+        "source": "native_deepseek41_stderr",
+        "chunks": 18,
+        "tokens": 68,
+        "forward_s": 1.41,
+        "engram_wait_ms": 0.008,
+        "engram_total_ms": 0.008,
+        "ep_collectives": {
+          "embd_handoff": {
+            "calls": 34,
+            "time_s": 0.001,
+            "mib": 3.5
+          },
+          "owner_state": {
+            "calls": 90,
+            "time_s": 0.007,
+            "mib": 37.9
+          },
+          "mirror": {
+            "calls": 26,
+            "time_s": 0.006,
+            "mib": 0.3
+          },
+          "exchange": {
+            "calls": 768,
+            "time_s": 0.76,
+            "mib": 247.1
+          }
+        },
+        "ep_collectives_total_s": 0.774,
+        "dspark": {
+          "k": 5,
+          "verify_steps": 16,
+          "drafted": 75,
+          "accepted": 46,
+          "accept_pct": 61.3,
+          "tok_per_step": 3.88,
+          "draft_s": 0.052,
+          "verify_s": 0.519,
+          "inject_s": 0.001
+        },
+        "ddtree": {
+          "trees": 16,
+          "branched": 8,
+          "branch_wins": 2,
+          "dice": 1,
+          "dice_child_wins": 0
+        }
+      },
+      "note": "prof1 exited cleanly via MemAvailable < 1024 MiB safety guard; prof0 succeeded (105.52 tok/s) with full native EP/DSpark/DDTree/Engram breakdown.",
+      "ok": true
+    },
+    {
+      "family": "inkling2",
+      "family_index": 4,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "optin",
+      "quality_class": "BOUNDED/LOSSY",
+      "flags": "--mode balanced",
+      "kv": "f16",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 121.17,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 519.91,
+      "steps": 33,
+      "ms_per_step": 15.754848,
+      "prefill_tok_s": 91.5,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=f16, tp=1, slots=1, mtp=7(adapt), steps=33, avg_nd=2.61, tok/step=1.91, accept=30/86 (34.9%), mode=balanced",
+      "tokens_sha256": "83cbd502fc31cf4026eace1277c5a8d9620fb5b41a209df3cb797c67d13f5552",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": null,
+      "t_total_dev_status": "unavailable_mixed_spec_prefill_profile",
+      "gpu_busy_ms_step": null,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": null,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": null,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "inkling-decode",
+        "steps": 9,
+        "tokens": 9,
+        "tok_per_step": 1.0,
+        "wall_ms_step": 10.098,
+        "gpu_span_ms_step": 10.046,
+        "gpu_busy_ms_step": 9.632,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.414,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.414,
+        "host_outside_gpu_ms_step": 0.052,
+        "launches_per_step": 668.0,
+        "buckets": {
+          "attention": {
+            "ms_step": 0.528,
+            "ms_tok": 0.528,
+            "pct_wall": 5.23,
+            "launch_per_step": 104.0,
+            "us_per_launch": 5.08,
+            "gbps": 0.0
+          },
+          "convolution": {
+            "ms_step": 0.008,
+            "ms_tok": 0.008,
+            "pct_wall": 0.08,
+            "launch_per_step": 4.0,
+            "us_per_launch": 1.96,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "inkling-prefill",
+        "steps": 25,
+        "tokens": 115,
+        "tok_per_step": 4.6,
+        "wall_ms_step": 17.476,
+        "gpu_span_ms_step": 16.965,
+        "gpu_busy_ms_step": 15.955,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 1.01,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 1.01,
+        "host_outside_gpu_ms_step": 0.511,
+        "launches_per_step": 953.2,
+        "buckets": {
+          "attention": {
+            "ms_step": 0.626,
+            "ms_tok": 0.136,
+            "pct_wall": 3.58,
+            "launch_per_step": 104.0,
+            "us_per_launch": 6.01,
+            "gbps": 0.0
+          },
+          "convolution": {
+            "ms_step": 0.197,
+            "ms_tok": 0.043,
+            "pct_wall": 1.13,
+            "launch_per_step": 96.0,
+            "us_per_launch": 2.05,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": {
+        "inkling-draft": {
+          "tag": "inkling-draft",
+          "steps": 32,
+          "tokens": 216,
+          "tok_per_step": 6.75,
+          "wall_ms_step": 1.007,
+          "gpu_span_ms_step": 0.908,
+          "gpu_busy_ms_step": 0.897,
+          "gpu_busy_pct": null,
+          "span_minus_busy_ms_step": 0.011,
+          "tp_sync_ms_step": 0.0,
+          "idle_gaps_ms_step": 0.011,
+          "host_outside_gpu_ms_step": 0.099,
+          "launches_per_step": 69.4,
+          "buckets": {
+            "drafter": {
+              "ms_step": 0.005,
+              "ms_tok": 0.001,
+              "pct_wall": 0.54,
+              "launch_per_step": 1.0,
+              "us_per_launch": 5.45,
+              "gbps": 0.0
+            }
+          }
+        },
+        "inkling-accept": {
+          "tag": "inkling-accept",
+          "steps": 24,
+          "tokens": 54,
+          "tok_per_step": 2.25,
+          "wall_ms_step": 0.224,
+          "gpu_span_ms_step": 0.12,
+          "gpu_busy_ms_step": 0.119,
+          "gpu_busy_pct": null,
+          "span_minus_busy_ms_step": 0.001,
+          "tp_sync_ms_step": 0.0,
+          "idle_gaps_ms_step": 0.001,
+          "host_outside_gpu_ms_step": 0.104,
+          "launches_per_step": 5.2,
+          "buckets": []
+        }
+      },
+      "native_dsv41_breakdown": null,
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "gemma4",
+      "family_index": 5,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "optin",
+      "quality_class": "BOUNDED/LOSSY",
+      "flags": "--mode balanced",
+      "kv": "q8_0",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 50.66,
+      "decode_tokens_generated": 4,
+      "decode_tokens_timed": 3,
+      "decode_ms": 59.22,
+      "steps": null,
+      "ms_per_step": 19.74,
+      "prefill_tok_s": 28.3,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=q8_0, tp=1, slots=1, mtp=0, mode=balanced",
+      "tokens_sha256": "5dda4734c3dc0c32d31ff931190be9209ed8809fc9e76c9529e943ce154e0978",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 21.188,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 20.583,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.606,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "gemma4_decode",
+        "steps": 3,
+        "tokens": 3,
+        "tok_per_step": 1.0,
+        "wall_ms_step": 21.215,
+        "gpu_span_ms_step": 21.188,
+        "gpu_busy_ms_step": 20.583,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.606,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.606,
+        "host_outside_gpu_ms_step": 0.027,
+        "launches_per_step": 213.0,
+        "buckets": {
+          "attn_qkv": {
+            "ms_step": 10.973,
+            "ms_tok": 10.973,
+            "pct_wall": 51.73,
+            "launch_per_step": 30.0,
+            "us_per_launch": 365.78,
+            "gbps": 0.0
+          },
+          "moe_esimd": {
+            "ms_step": 3.139,
+            "ms_tok": 3.139,
+            "pct_wall": 14.79,
+            "launch_per_step": 30.0,
+            "us_per_launch": 104.62,
+            "gbps": 0.0
+          },
+          "dense_ffn": {
+            "ms_step": 1.797,
+            "ms_tok": 1.797,
+            "pct_wall": 8.47,
+            "launch_per_step": 30.0,
+            "us_per_launch": 59.9,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 1.33,
+            "ms_tok": 1.33,
+            "pct_wall": 6.27,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1330.0,
+            "gbps": 0.0
+          },
+          "attn_out": {
+            "ms_step": 1.157,
+            "ms_tok": 1.157,
+            "pct_wall": 5.45,
+            "launch_per_step": 30.0,
+            "us_per_launch": 38.56,
+            "gbps": 0.0
+          },
+          "attn_core": {
+            "ms_step": 0.897,
+            "ms_tok": 0.897,
+            "pct_wall": 4.23,
+            "launch_per_step": 30.0,
+            "us_per_launch": 29.9,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 0.777,
+            "ms_tok": 0.777,
+            "pct_wall": 3.66,
+            "launch_per_step": 30.0,
+            "us_per_launch": 25.9,
+            "gbps": 0.0
+          },
+          "moe_merge": {
+            "ms_step": 0.408,
+            "ms_tok": 0.408,
+            "pct_wall": 1.92,
+            "launch_per_step": 30.0,
+            "us_per_launch": 13.61,
+            "gbps": 0.0
+          },
+          "argmax_sample": {
+            "ms_step": 0.092,
+            "ms_tok": 0.092,
+            "pct_wall": 0.43,
+            "launch_per_step": 1.0,
+            "us_per_launch": 91.74,
+            "gbps": 0.0
+          },
+          "embed_ple": {
+            "ms_step": 0.013,
+            "ms_tok": 0.013,
+            "pct_wall": 0.06,
+            "launch_per_step": 1.0,
+            "us_per_launch": 12.74,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "gemma4_prefill",
+        "steps": 1,
+        "tokens": 5,
+        "tok_per_step": 5.0,
+        "wall_ms_step": 163.211,
+        "gpu_span_ms_step": 123.43,
+        "gpu_busy_ms_step": 122.8,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.63,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.63,
+        "host_outside_gpu_ms_step": 39.781,
+        "launches_per_step": 213.0,
+        "buckets": {
+          "attn_qkv": {
+            "ms_step": 41.451,
+            "ms_tok": 8.29,
+            "pct_wall": 25.4,
+            "launch_per_step": 30.0,
+            "us_per_launch": 1381.7,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 40.092,
+            "ms_tok": 8.018,
+            "pct_wall": 24.56,
+            "launch_per_step": 1.0,
+            "us_per_launch": 40091.88,
+            "gbps": 0.0
+          },
+          "moe_esimd": {
+            "ms_step": 16.04,
+            "ms_tok": 3.208,
+            "pct_wall": 9.83,
+            "launch_per_step": 30.0,
+            "us_per_launch": 534.65,
+            "gbps": 0.0
+          },
+          "attn_core": {
+            "ms_step": 7.665,
+            "ms_tok": 1.533,
+            "pct_wall": 4.7,
+            "launch_per_step": 30.0,
+            "us_per_launch": 255.51,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 7.343,
+            "ms_tok": 1.469,
+            "pct_wall": 4.5,
+            "launch_per_step": 30.0,
+            "us_per_launch": 244.77,
+            "gbps": 0.0
+          },
+          "attn_out": {
+            "ms_step": 6.701,
+            "ms_tok": 1.34,
+            "pct_wall": 4.11,
+            "launch_per_step": 30.0,
+            "us_per_launch": 223.36,
+            "gbps": 0.0
+          },
+          "dense_ffn": {
+            "ms_step": 2.007,
+            "ms_tok": 0.401,
+            "pct_wall": 1.23,
+            "launch_per_step": 30.0,
+            "us_per_launch": 66.89,
+            "gbps": 0.0
+          },
+          "embed_ple": {
+            "ms_step": 0.975,
+            "ms_tok": 0.195,
+            "pct_wall": 0.6,
+            "launch_per_step": 1.0,
+            "us_per_launch": 975.42,
+            "gbps": 0.0
+          },
+          "moe_merge": {
+            "ms_step": 0.436,
+            "ms_tok": 0.087,
+            "pct_wall": 0.27,
+            "launch_per_step": 30.0,
+            "us_per_launch": 14.52,
+            "gbps": 0.0
+          },
+          "argmax_sample": {
+            "ms_step": 0.091,
+            "ms_tok": 0.018,
+            "pct_wall": 0.06,
+            "launch_per_step": 1.0,
+            "us_per_launch": 90.94,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": "Raw-completion prompt emitted EOS token 106 after 4 tokens ('the possible.'); loaded 26 GiB from spinning /media/steve/3TB GREEN HDD.",
+      "ok": true
+    },
+    {
+      "family": "qwen35",
+      "family_index": 6,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "optin",
+      "quality_class": "BOUNDED/LOSSY",
+      "flags": "--mode balanced",
+      "kv": "q8_0",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 67.86,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 928.41,
+      "steps": 20,
+      "ms_per_step": 46.4205,
+      "prefill_tok_s": 33.2,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=q8_0, tp=1, slots=1, mtp=3, steps=20, tok/step=3.15, accept=43/59 (72.9%), mode=balanced",
+      "tokens_sha256": "c938022a95ea95e009218062fb5ef91688f0962ffa8ed5ed4351f012ee22277d",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 47.103,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 46.684,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.419,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "qwen35_decode",
+        "steps": 20,
+        "tokens": 63,
+        "tok_per_step": 3.15,
+        "wall_ms_step": 47.113,
+        "gpu_span_ms_step": 47.103,
+        "gpu_busy_ms_step": 46.684,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.419,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.419,
+        "host_outside_gpu_ms_step": 0.01,
+        "launches_per_step": 134.0,
+        "buckets": {
+          "ffn": {
+            "ms_step": 21.117,
+            "ms_tok": 6.704,
+            "pct_wall": 44.82,
+            "launch_per_step": 64.0,
+            "us_per_launch": 329.95,
+            "gbps": 0.0
+          },
+          "gdn_step": {
+            "ms_step": 12.869,
+            "ms_tok": 4.085,
+            "pct_wall": 27.32,
+            "launch_per_step": 48.0,
+            "us_per_launch": 268.11,
+            "gbps": 0.0
+          },
+          "mtp_draft": {
+            "ms_step": 5.302,
+            "ms_tok": 1.683,
+            "pct_wall": 11.25,
+            "launch_per_step": 1.0,
+            "us_per_launch": 5302.02,
+            "gbps": 0.0
+          },
+          "attn": {
+            "ms_step": 4.565,
+            "ms_tok": 1.449,
+            "pct_wall": 9.69,
+            "launch_per_step": 16.0,
+            "us_per_launch": 285.31,
+            "gbps": 0.0
+          },
+          "mtp_verify": {
+            "ms_step": 2.178,
+            "ms_tok": 0.692,
+            "pct_wall": 4.62,
+            "launch_per_step": 2.0,
+            "us_per_launch": 1089.2,
+            "gbps": 0.0
+          },
+          "mtp_gdn_commit": {
+            "ms_step": 0.386,
+            "ms_tok": 0.122,
+            "pct_wall": 0.82,
+            "launch_per_step": 1.0,
+            "us_per_launch": 385.85,
+            "gbps": 0.0
+          },
+          "mtp_resync": {
+            "ms_step": 0.244,
+            "ms_tok": 0.077,
+            "pct_wall": 0.52,
+            "launch_per_step": 1.0,
+            "us_per_launch": 244.11,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.023,
+            "ms_tok": 0.007,
+            "pct_wall": 0.05,
+            "launch_per_step": 1.0,
+            "us_per_launch": 23.35,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "qwen35_prefill",
+        "steps": 1,
+        "tokens": 5,
+        "tok_per_step": 5.0,
+        "wall_ms_step": 143.968,
+        "gpu_span_ms_step": 143.931,
+        "gpu_busy_ms_step": 143.512,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.419,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.419,
+        "host_outside_gpu_ms_step": 0.037,
+        "launches_per_step": 131.0,
+        "buckets": {
+          "mtp_resync": {
+            "ms_step": 51.709,
+            "ms_tok": 10.342,
+            "pct_wall": 35.92,
+            "launch_per_step": 1.0,
+            "us_per_launch": 51708.65,
+            "gbps": 0.0
+          },
+          "gdn_step": {
+            "ms_step": 43.643,
+            "ms_tok": 8.729,
+            "pct_wall": 30.31,
+            "launch_per_step": 48.0,
+            "us_per_launch": 909.23,
+            "gbps": 0.0
+          },
+          "ffn": {
+            "ms_step": 23.848,
+            "ms_tok": 4.77,
+            "pct_wall": 16.56,
+            "launch_per_step": 64.0,
+            "us_per_launch": 372.63,
+            "gbps": 0.0
+          },
+          "attn": {
+            "ms_step": 21.044,
+            "ms_tok": 4.209,
+            "pct_wall": 14.62,
+            "launch_per_step": 16.0,
+            "us_per_launch": 1315.23,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 2.181,
+            "ms_tok": 0.436,
+            "pct_wall": 1.52,
+            "launch_per_step": 1.0,
+            "us_per_launch": 2181.46,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 1.087,
+            "ms_tok": 0.217,
+            "pct_wall": 0.76,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1087.29,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "lfm3",
+      "family_index": 7,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "optin",
+      "quality_class": "BOUNDED/LOSSY",
+      "flags": "--mode balanced",
+      "kv": "q8_0",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 69.49,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 906.58,
+      "steps": 30,
+      "ms_per_step": 30.219333,
+      "prefill_tok_s": 37.2,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=q8_0, tp=1, slots=1, dspark=7, steps=30, tok/step=2.10, accept=33/197 (16.8%), mode=balanced",
+      "tokens_sha256": "0a93b31de87c07c1d5426d755b2d4daaa72509b085bdcd742f389dd7b4d02fab",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": true,
+      "t_total_dev_ms_step": 30.898,
+      "t_total_dev_status": "measured_decode_prof_span",
+      "gpu_busy_ms_step": 30.234,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_prof_accum",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "unattributed_gap_ms_step": 0.664,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": {
+        "tag": "lfm3_decode",
+        "steps": 30,
+        "tokens": 63,
+        "tok_per_step": 2.1,
+        "wall_ms_step": 30.912,
+        "gpu_span_ms_step": 30.898,
+        "gpu_busy_ms_step": 30.234,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.664,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.664,
+        "host_outside_gpu_ms_step": 0.014,
+        "launches_per_step": 165.0,
+        "buckets": {
+          "moe_ffn": {
+            "ms_step": 18.477,
+            "ms_tok": 8.798,
+            "pct_wall": 59.77,
+            "launch_per_step": 38.0,
+            "us_per_launch": 486.23,
+            "gbps": 0.0
+          },
+          "dspark_draft": {
+            "ms_step": 4.458,
+            "ms_tok": 2.123,
+            "pct_wall": 14.42,
+            "launch_per_step": 1.0,
+            "us_per_launch": 4458.43,
+            "gbps": 0.0
+          },
+          "shortconv": {
+            "ms_step": 3.607,
+            "ms_tok": 1.717,
+            "pct_wall": 11.67,
+            "launch_per_step": 30.0,
+            "us_per_launch": 120.22,
+            "gbps": 0.0
+          },
+          "attention": {
+            "ms_step": 1.193,
+            "ms_tok": 0.568,
+            "pct_wall": 3.86,
+            "launch_per_step": 10.0,
+            "us_per_launch": 119.28,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 0.596,
+            "ms_tok": 0.284,
+            "pct_wall": 1.93,
+            "launch_per_step": 38.0,
+            "us_per_launch": 15.68,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 0.563,
+            "ms_tok": 0.268,
+            "pct_wall": 1.82,
+            "launch_per_step": 1.0,
+            "us_per_launch": 563.24,
+            "gbps": 0.0
+          },
+          "dspark_commit": {
+            "ms_step": 0.488,
+            "ms_tok": 0.232,
+            "pct_wall": 1.58,
+            "launch_per_step": 1.0,
+            "us_per_launch": 487.95,
+            "gbps": 0.0
+          },
+          "dense_ffn": {
+            "ms_step": 0.455,
+            "ms_tok": 0.217,
+            "pct_wall": 1.47,
+            "launch_per_step": 2.0,
+            "us_per_launch": 227.71,
+            "gbps": 0.0
+          },
+          "moe_residual": {
+            "ms_step": 0.367,
+            "ms_tok": 0.175,
+            "pct_wall": 1.19,
+            "launch_per_step": 38.0,
+            "us_per_launch": 9.66,
+            "gbps": 0.0
+          },
+          "dspark_tap": {
+            "ms_step": 0.025,
+            "ms_tok": 0.012,
+            "pct_wall": 0.08,
+            "launch_per_step": 5.0,
+            "us_per_launch": 4.99,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 0.005,
+            "ms_tok": 0.002,
+            "pct_wall": 0.02,
+            "launch_per_step": 1.0,
+            "us_per_launch": 5.17,
+            "gbps": 0.0
+          }
+        }
+      },
+      "prefill_prof": {
+        "tag": "lfm3_prefill",
+        "steps": 1,
+        "tokens": 5,
+        "tok_per_step": 5.0,
+        "wall_ms_step": 134.636,
+        "gpu_span_ms_step": 101.614,
+        "gpu_busy_ms_step": 100.943,
+        "gpu_busy_pct": null,
+        "span_minus_busy_ms_step": 0.671,
+        "tp_sync_ms_step": 0.0,
+        "idle_gaps_ms_step": 0.671,
+        "host_outside_gpu_ms_step": 33.022,
+        "launches_per_step": 164.0,
+        "buckets": {
+          "shortconv": {
+            "ms_step": 57.215,
+            "ms_tok": 11.443,
+            "pct_wall": 42.5,
+            "launch_per_step": 30.0,
+            "us_per_launch": 1907.16,
+            "gbps": 0.0
+          },
+          "moe_ffn": {
+            "ms_step": 18.764,
+            "ms_tok": 3.753,
+            "pct_wall": 13.94,
+            "launch_per_step": 38.0,
+            "us_per_launch": 493.79,
+            "gbps": 0.0
+          },
+          "attention": {
+            "ms_step": 18.124,
+            "ms_tok": 3.625,
+            "pct_wall": 13.46,
+            "launch_per_step": 10.0,
+            "us_per_launch": 1812.4,
+            "gbps": 0.0
+          },
+          "embed": {
+            "ms_step": 3.331,
+            "ms_tok": 0.666,
+            "pct_wall": 2.47,
+            "launch_per_step": 1.0,
+            "us_per_launch": 3331.25,
+            "gbps": 0.0
+          },
+          "dspark_commit": {
+            "ms_step": 1.669,
+            "ms_tok": 0.334,
+            "pct_wall": 1.24,
+            "launch_per_step": 1.0,
+            "us_per_launch": 1669.37,
+            "gbps": 0.0
+          },
+          "moe_router": {
+            "ms_step": 0.556,
+            "ms_tok": 0.111,
+            "pct_wall": 0.41,
+            "launch_per_step": 38.0,
+            "us_per_launch": 14.63,
+            "gbps": 0.0
+          },
+          "lm_head": {
+            "ms_step": 0.483,
+            "ms_tok": 0.097,
+            "pct_wall": 0.36,
+            "launch_per_step": 1.0,
+            "us_per_launch": 482.6,
+            "gbps": 0.0
+          },
+          "dense_ffn": {
+            "ms_step": 0.435,
+            "ms_tok": 0.087,
+            "pct_wall": 0.32,
+            "launch_per_step": 2.0,
+            "us_per_launch": 217.4,
+            "gbps": 0.0
+          },
+          "moe_residual": {
+            "ms_step": 0.342,
+            "ms_tok": 0.068,
+            "pct_wall": 0.25,
+            "launch_per_step": 38.0,
+            "us_per_launch": 8.99,
+            "gbps": 0.0
+          },
+          "dspark_tap": {
+            "ms_step": 0.024,
+            "ms_tok": 0.005,
+            "pct_wall": 0.02,
+            "launch_per_step": 5.0,
+            "us_per_launch": 4.85,
+            "gbps": 0.0
+          }
+        }
+      },
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": null,
+      "ok": true
+    },
+    {
+      "family": "dense",
+      "family_index": 8,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "optin",
+      "quality_class": "BOUNDED/LOSSY",
+      "flags": "--mode balanced",
+      "kv": "q8_0",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 173.23,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 363.67,
+      "steps": null,
+      "ms_per_step": 5.77254,
+      "prefill_tok_s": 44.3,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=q8_0, tp=1, slots=1, mtp=0, mode=balanced",
+      "tokens_sha256": "75e33eabdad84876a1b0efd2b1785047fcde7778ecb07e209110168fdb3a497f",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": false,
+      "t_total_dev_ms_step": null,
+      "t_total_dev_status": "unavailable_uninstrumented",
+      "gpu_busy_ms_step": null,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_zero_single_card",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "unavailable",
+      "unattributed_gap_ms_step": null,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": null,
+      "prefill_prof": null,
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": "Graph has no ProfAccum B70_PROF instrumentation yet (prof_instrumented=false).",
+      "ok": true
+    },
+    {
+      "family": "mla_moe",
+      "family_index": 9,
+      "modality": "llm",
+      "topology": "1x B70",
+      "ledger": "optin",
+      "quality_class": "BOUNDED/LOSSY",
+      "flags": "--mode balanced",
+      "kv": "q8_0",
+      "fp16_kv_verified": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "decode_tok_s": 100.29,
+      "decode_tokens_generated": 64,
+      "decode_tokens_timed": 63,
+      "decode_ms": 628.18,
+      "steps": null,
+      "ms_per_step": 9.971111,
+      "prefill_tok_s": 20.1,
+      "prefill_tokens": 5,
+      "raw_decode_tail": "kv=q8_0, tp=1, slots=1, mtp=0, mode=balanced",
+      "tokens_sha256": "0eae37e6d0278c6b931a6840b60db65e7c101f093d9d8618c9dcd56ebf1176cd",
+      "token_sha_match_across_fresh_runs": true,
+      "prof_instrumented": false,
+      "t_total_dev_ms_step": null,
+      "t_total_dev_status": "unavailable_uninstrumented",
+      "gpu_busy_ms_step": null,
+      "gpu_busy_pct": null,
+      "collective_waits_ms_step": 0.0,
+      "collective_waits_status": "measured_zero_single_card",
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "unavailable",
+      "unattributed_gap_ms_step": null,
+      "buckets_inclusive_non_additive": false,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline wall/stage profile only; header-bucket G2 attribution starts in Phase 1.",
+      "decode_prof": null,
+      "prefill_prof": null,
+      "extra_prof": null,
+      "native_dsv41_breakdown": null,
+      "note": "Graph has no ProfAccum B70_PROF instrumentation yet (prof_instrumented=false).",
+      "ok": true
+    },
+    {
+      "family": "ltx25",
+      "family_index": 10,
+      "modality": "video",
+      "topology": "4x B70",
+      "ledger": "optin",
+      "quality_class": "EXACT (0-ULP verified in wave58c; opt-in 256-GRF path)",
+      "flags": "--256grf",
+      "kv": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "te_ms": 201.04,
+      "dit_context_ms": 112.280969,
+      "dit_ms": 3855.989,
+      "vae_ms": 938.566,
+      "non_te_generate_ms": 4906.835,
+      "t_total_dev_ms_dit_plus_vae": 4794.554,
+      "stage_clock_source": "host_wall_stage_timers_not_device_timestamps",
+      "unattributed_gap_ms_step": null,
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "total_ms": 5107.875,
+      "ms_per_step": null,
+      "steps": null,
+      "l0_256grf_launches": 680,
+      "output_sha256": "16f77bd5a993d6bc9e5deffce336665fb127165dfe3fb698d5e59fc9acd2b547",
+      "raw_timings": {
+        "text_load_s": 7.14397801,
+        "dit_load_s": 14.6405152,
+        "aux_load_s": 3.65334285,
+        "text_encode_ms": 201.040143,
+        "dit_context_ms": 112.280969,
+        "stage_a_ms": 1885.44481,
+        "upscale_handoff_ms": 35.987905,
+        "stage_b_ms": 1934.55591,
+        "video_vae_ms": 938.354844,
+        "audio_vae_ms": 0.210695,
+        "total_generate_ms": 5107.87528,
+        "export_ms": 181.124493,
+        "mp4_ms": 546.014059,
+        "video_detail": {
+          "upload_ms": 59.975868,
+          "context_ms": 83.051603,
+          "diffusion_ms": 714.754132,
+          "download_ms": 48.916648
+        },
+        "audio_detail": {
+          "decoder_ms": 47.890099,
+          "vocoder_ms": 117.35786,
+          "bwe_ms": 136.396891
+        }
+      },
+      "prof_instrumented": true,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline stage receipt only; header-bucket G2 attribution starts in Phase 1.",
+      "ok": true
+    },
+    {
+      "family": "minimax_h3",
+      "family_index": 11,
+      "modality": "video",
+      "topology": "2x B70",
+      "ledger": "optin",
+      "quality_class": "LOSSY (--vae-bf16 BF16 XMX Video VAE; pixels differ)",
+      "flags": "--vae-bf16",
+      "kv": null,
+      "status": "measured",
+      "measured_on_this_host": true,
+      "host": "steve-TURIND8-2L2T",
+      "driver_version": "1.15.38646+7",
+      "te_ms": 559.939,
+      "dit_context_ms": null,
+      "dit_ms": 41198.202,
+      "vae_ms": 15869.399,
+      "non_te_generate_ms": 57067.601,
+      "t_total_dev_ms_dit_plus_vae": 57067.601,
+      "stage_clock_source": "host_wall_stage_timers_not_device_timestamps",
+      "unattributed_gap_ms_step": null,
+      "h2d_staging_ms_step": null,
+      "h2d_staging_status": "included_but_unattributed",
+      "total_ms": 77227.897471,
+      "ms_per_step": 20599.101007,
+      "steps": 2,
+      "l0_256grf_launches": null,
+      "output_sha256": "fa5ad08d50ee9b0a12c5e8fbcdba1cb6276b0d0f36ab0041353c0a78bb220d21",
+      "raw_timings": {
+        "load_ms": 16289.749413,
+        "te_ms": 559.939427,
+        "dit_ms": 41198.202014,
+        "vvae_ms": 15170.321714,
+        "avae_ms": 699.076993,
+        "mux_ms": 2096.825703,
+        "total_ms": 77227.897471,
+        "vae_bf16": true
+      },
+      "prof_instrumented": true,
+      "native_fallback_ms_step": 0.0,
+      "native_fallback_share": 0.0,
+      "S_g2_passed": null,
+      "S_g2_passed_note": "Baseline stage receipt only; header-bucket G2 attribution starts in Phase 1.",
+      "ok": true
+    },
+    {
+      "family": "nemochonk",
+      "family_index": 12,
+      "modality": "llm",
+      "topology": "1x B70 (pinned steve-b70s)",
+      "ledger": "optin",
+      "quality_class": "UNMEASURED",
+      "kv": null,
+      "status": "host_ram_unavailable_on_6card_lab",
+      "measured_on_this_host": false,
+      "pinned_note": "No Opt-In arm pinned in Wave-NC7; excluded from Opt-In means.",
+      "decode_tok_s": null,
+      "ms_per_step": null,
+      "t_total_dev_ms_step": null,
+      "collective_waits_ms_step": null,
+      "unattributed_gap_ms_step": null,
+      "native_fallback_ms_step": null,
+      "S_g2_passed": null,
+      "ok": false
+    }
+  ],
+  "neo40734_launch_probe": {
+    "root_cause_summary": "Re-measured on steve-TURIND8-2L2T Card 4 (0000:a3:00.0) across system NEO 26.22.38646.7 (1.15.38646+7) and staged NEO 26.44.40734.8 (1.18.40734+8), UR Level Zero V2 immediate_command_list and V1 regular command_queue, and 7 SYCL/L0 profiling/command-list paths. empty_kernel N=500 ran at 0.328-1.961 us/k submit (0.803-2.062 us/k wall; rms_norm_row reached 2.014 us/k submit); xe_calib ran at 2.041-2.147 us/k wall. Burst timers stop before read_sycl_timestamps(), so timestamp-query overhead is excluded. The 19.751 us/k anomaly originated in the steve-b70s receipt (Threadripper PRO 5955WX, Linux 7.0.0-56-generic, icpx 2026.3.0, ocloc 26.44.40734.11) and was not reproduced on Card 4; its root cause on steve-b70s remains unisolated.",
+    "cross_host_comparison": {
+      "steve_TURIND8_2L2T_this_wave": {
+        "cpu": "AMD EPYC 9015 8-Core Processor",
+        "kernel": "7.0.0-38-generic",
+        "compiler": "icpx 2026.1.1 (2026.1.1.20260724)",
+        "drivers_tested": [
+          "1.15.38646+7 (26.22.38646.7)",
+          "1.18.40734+8 (26.44.40734.8)"
+        ],
+        "xe_calib_n500_wall_us": {
+          "26.22": 2.041,
+          "26.44": 2.129
+        },
+        "probe_sycl_prof_on_n500_submit_us": {
+          "26.22": 1.914,
+          "26.44": 1.94
+        },
+        "zeDeviceGetGlobalTimestamps_call_us": 13.28
+      },
+      "steve_b70s_dec27_calib": {
+        "source": "data/inference-results/hardware/intel-b70-230w-20261227/capture.json",
+        "cpu": "AMD Ryzen Threadripper PRO 5955WX 16-Cores",
+        "kernel": "7.0.0-56-generic",
+        "compiler": "icpx 2026.3.0",
+        "driver": "1.18.40734+11 (26.44.40734.11)",
+        "b70_hw_calib_n500_wall_us": 19.751,
+        "b70_hw_calib_n500_submit_us": 19.723,
+        "b70_hw_calib_n500_gpu_gap_us": 19.063
+      }
+    },
+    "runs": {
+      "sys2622_v2_imm": {
+        "ok": true,
+        "teardown_ok": true,
+        "loaded_libraries": [
+          "/opt/intel/oneapi/compiler/2026.1/lib/libsycl.so.9.0.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_level_zero.so.0.12.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_level_zero_v2.so.0.12.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_opencl.so.0.12.0",
+          "/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1.15.38646",
+          "/usr/lib/x86_64-linux-gnu/libze_loader.so.1.28.6"
+        ],
+        "driver_version": null,
+        "zeDeviceGetGlobalTimestamps_call_us": 13.32,
+        "rms_norm_row_check": [
+          {
+            "path": "sycl",
+            "ok": true,
+            "nonfinite": 0,
+            "max_rel_err": 1.148e-07,
+            "tolerance": 1e-05
+          },
+          {
+            "path": "l0_imm",
+            "ok": true,
+            "nonfinite": 0,
+            "max_rel_err": 1.148e-07,
+            "tolerance": 1e-05
+          },
+          {
+            "path": "l0_reg",
+            "ok": true,
+            "nonfinite": 0,
+            "max_rel_err": 1.148e-07,
+            "tolerance": 1e-05
+          }
+        ],
+        "kernels": [
+          {
+            "name": "empty_kernel",
+            "num_args": 0,
+            "required_group_size_x": 0,
+            "max_subgroup_size": 32,
+            "slm_bytes": 0,
+            "private_bytes": 0,
+            "spill_bytes": 0
+          },
+          {
+            "name": "rms_norm_row",
+            "num_args": 3,
+            "required_group_size_x": 256,
+            "max_subgroup_size": 32,
+            "slm_bytes": 32,
+            "private_bytes": 0,
+            "spill_bytes": 0
+          }
+        ],
+        "cells": [
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.59,
+            "append_us_per_op": null,
+            "wall_us_per_op": 5.37,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.5442,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.5664,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.5254,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.533,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.83,
+            "append_us_per_op": null,
+            "wall_us_per_op": 5.55,
+            "gpu_dur_us": 0.625,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.9105,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.9657,
+            "gpu_dur_us": 0.521,
+            "gpu_gap_us": 1.458
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.9136,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.9585,
+            "gpu_dur_us": 0.521,
+            "gpu_gap_us": 1.458
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.0,
+            "append_us_per_op": null,
+            "wall_us_per_op": 5.78,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.933,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.9877,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.9337,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.9784,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.14,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.61,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.084,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.1002,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.0826,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.0877,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.46,
+            "append_us_per_op": null,
+            "wall_us_per_op": 5.01,
+            "gpu_dur_us": 0.5208,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.3399,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3941,
+            "gpu_dur_us": 0.5208,
+            "gpu_gap_us": 0.8333
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.3421,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3873,
+            "gpu_dur_us": 0.5208,
+            "gpu_gap_us": 0.8333
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.54,
+            "append_us_per_op": 0.31,
+            "wall_us_per_op": 6.28,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.3291,
+            "append_us_per_op": 0.3229,
+            "wall_us_per_op": 0.8214,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.328,
+            "append_us_per_op": 0.3256,
+            "wall_us_per_op": 0.8035,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.71,
+            "append_us_per_op": 0.6,
+            "wall_us_per_op": 7.47,
+            "gpu_dur_us": 0.8333,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.5088,
+            "append_us_per_op": 0.5025,
+            "wall_us_per_op": 1.8921,
+            "gpu_dur_us": 0.4167,
+            "gpu_gap_us": 0.9375
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.5038,
+            "append_us_per_op": 0.5012,
+            "wall_us_per_op": 1.8859,
+            "gpu_dur_us": 0.4167,
+            "gpu_gap_us": 0.9375
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.67,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.49,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.6032,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.3019,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.6079,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2866,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.0,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.97,
+            "gpu_dur_us": 4.063,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.9944,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2515,
+            "gpu_dur_us": 4.063,
+            "gpu_gap_us": 0.104
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.004,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2361,
+            "gpu_dur_us": 4.063,
+            "gpu_gap_us": 0.104
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.05,
+            "append_us_per_op": null,
+            "wall_us_per_op": 9.11,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.0138,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2514,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.0143,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2343,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.26,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.02,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.1031,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.3467,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.1043,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.3349,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.48,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.67,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.403,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2414,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": 0.1042
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.3938,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2362,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": 0.1042
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.54,
+            "append_us_per_op": 0.32,
+            "wall_us_per_op": 10.09,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.3478,
+            "append_us_per_op": 0.3417,
+            "wall_us_per_op": 4.6466,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.3444,
+            "append_us_per_op": 0.3419,
+            "wall_us_per_op": 4.6229,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.7,
+            "append_us_per_op": 0.61,
+            "wall_us_per_op": 11.17,
+            "gpu_dur_us": 4.6875,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.5223,
+            "append_us_per_op": 0.516,
+            "wall_us_per_op": 5.5414,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": 0.9375
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.5229,
+            "append_us_per_op": 0.5199,
+            "wall_us_per_op": 5.5359,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": 0.9375
+          }
+        ]
+      },
+      "sys2622_v1_reg": {
+        "ok": true,
+        "teardown_ok": true,
+        "loaded_libraries": [
+          "/opt/intel/oneapi/compiler/2026.1/lib/libsycl.so.9.0.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_level_zero.so.0.12.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_level_zero_v2.so.0.12.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_opencl.so.0.12.0",
+          "/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1.15.38646",
+          "/usr/lib/x86_64-linux-gnu/libze_loader.so.1.28.6"
+        ],
+        "driver_version": null,
+        "zeDeviceGetGlobalTimestamps_call_us": 13.28,
+        "rms_norm_row_check": [
+          {
+            "path": "sycl",
+            "ok": true,
+            "nonfinite": 0,
+            "max_rel_err": 1.148e-07,
+            "tolerance": 1e-05
+          }
+        ],
+        "kernels": [
+          {
+            "name": "empty_kernel",
+            "num_args": 0,
+            "required_group_size_x": 0,
+            "max_subgroup_size": 32,
+            "slm_bytes": 0,
+            "private_bytes": 0,
+            "spill_bytes": 0
+          },
+          {
+            "name": "rms_norm_row",
+            "num_args": 3,
+            "required_group_size_x": 256,
+            "max_subgroup_size": 32,
+            "slm_bytes": 32,
+            "private_bytes": 0,
+            "spill_bytes": 0
+          }
+        ],
+        "cells": [
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.07,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.14,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.257,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3923,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.2438,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3059,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.15,
+            "append_us_per_op": null,
+            "wall_us_per_op": 6.89,
+            "gpu_dur_us": 0.833,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.3108,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.4125,
+            "gpu_dur_us": 0.313,
+            "gpu_gap_us": 0.208
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.2889,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3434,
+            "gpu_dur_us": 0.313,
+            "gpu_gap_us": 0.208
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.16,
+            "append_us_per_op": null,
+            "wall_us_per_op": 7.539,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.332,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.4451,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.3092,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3718,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.17,
+            "append_us_per_op": null,
+            "wall_us_per_op": 11.2,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.2431,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.7468,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.2326,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.6324,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.3,
+            "append_us_per_op": null,
+            "wall_us_per_op": 11.11,
+            "gpu_dur_us": 4.688,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.3159,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.7248,
+            "gpu_dur_us": 4.167,
+            "gpu_gap_us": 0.208
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.2405,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.5914,
+            "gpu_dur_us": 4.167,
+            "gpu_gap_us": 0.208
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.29,
+            "append_us_per_op": null,
+            "wall_us_per_op": 11.25,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.0846,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.7348,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.2577,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.6023,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          }
+        ]
+      },
+      "neo2644_v2_imm": {
+        "ok": true,
+        "teardown_ok": true,
+        "loaded_libraries": [
+          "/mnt/fast-ai/neo-26.44/root/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1.18.40734",
+          "/mnt/fast-ai/neo-26.44/root/usr/lib/x86_64-linux-gnu/libze_loader.so.1.36.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libsycl.so.9.0.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_level_zero.so.0.12.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_level_zero_v2.so.0.12.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_opencl.so.0.12.0"
+        ],
+        "driver_version": null,
+        "zeDeviceGetGlobalTimestamps_call_us": 13.23,
+        "rms_norm_row_check": [
+          {
+            "path": "sycl",
+            "ok": true,
+            "nonfinite": 0,
+            "max_rel_err": 1.148e-07,
+            "tolerance": 1e-05
+          },
+          {
+            "path": "l0_imm",
+            "ok": true,
+            "nonfinite": 0,
+            "max_rel_err": 1.148e-07,
+            "tolerance": 1e-05
+          },
+          {
+            "path": "l0_reg",
+            "ok": true,
+            "nonfinite": 0,
+            "max_rel_err": 1.148e-07,
+            "tolerance": 1e-05
+          }
+        ],
+        "kernels": [
+          {
+            "name": "empty_kernel",
+            "num_args": 0,
+            "required_group_size_x": 0,
+            "max_subgroup_size": 32,
+            "slm_bytes": 0,
+            "private_bytes": 0,
+            "spill_bytes": 0
+          },
+          {
+            "name": "rms_norm_row",
+            "num_args": 3,
+            "required_group_size_x": 256,
+            "max_subgroup_size": 32,
+            "slm_bytes": 32,
+            "private_bytes": 0,
+            "spill_bytes": 0
+          }
+        ],
+        "cells": [
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.59,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.93,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.5671,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.5835,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.5648,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.5701,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.94,
+            "append_us_per_op": null,
+            "wall_us_per_op": 5.4,
+            "gpu_dur_us": 0.521,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.9467,
+            "append_us_per_op": null,
+            "wall_us_per_op": 2.0196,
+            "gpu_dur_us": 0.521,
+            "gpu_gap_us": 1.458
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.94,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.9921,
+            "gpu_dur_us": 0.521,
+            "gpu_gap_us": 1.458
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 5.46,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.75,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.9598,
+            "append_us_per_op": null,
+            "wall_us_per_op": 2.0325,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.9609,
+            "append_us_per_op": null,
+            "wall_us_per_op": 2.0122,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.21,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.59,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.181,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.197,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.1868,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.192,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.5,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.76,
+            "gpu_dur_us": 0.5208,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.388,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.4598,
+            "gpu_dur_us": 0.5208,
+            "gpu_gap_us": 0.9375
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.3894,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.4405,
+            "gpu_dur_us": 0.5208,
+            "gpu_gap_us": 0.9375
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.88,
+            "append_us_per_op": 0.45,
+            "wall_us_per_op": 6.44,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.434,
+            "append_us_per_op": 0.4269,
+            "wall_us_per_op": 0.8448,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.4316,
+            "append_us_per_op": 0.4288,
+            "wall_us_per_op": 0.824,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 2.21,
+            "append_us_per_op": 0.91,
+            "wall_us_per_op": 7.56,
+            "gpu_dur_us": 0.8333,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.6724,
+            "append_us_per_op": 0.6652,
+            "wall_us_per_op": 2.0791,
+            "gpu_dur_us": 0.4167,
+            "gpu_gap_us": 0.9375
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.6637,
+            "append_us_per_op": 0.6604,
+            "wall_us_per_op": 2.0617,
+            "gpu_dur_us": 0.4167,
+            "gpu_gap_us": 0.9375
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.66,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.35,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.6271,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.3542,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 1.6305,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.3399,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.02,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.77,
+            "gpu_dur_us": 4.063,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.0057,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2654,
+            "gpu_dur_us": 4.063,
+            "gpu_gap_us": 0.104
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.0137,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2451,
+            "gpu_dur_us": 4.063,
+            "gpu_gap_us": 0.104
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 5.54,
+            "append_us_per_op": null,
+            "wall_us_per_op": 12.249,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.0311,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.265,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "immediate_command_list",
+            "submit_us_per_op": 2.0263,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2411,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.23,
+            "append_us_per_op": null,
+            "wall_us_per_op": 7.93,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.2037,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.3773,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.2046,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.3666,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.51,
+            "append_us_per_op": null,
+            "wall_us_per_op": 8.27,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.4068,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2631,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": 0.1042
+          },
+          {
+            "config": "l0_imm_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.4135,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.2418,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": 0.1042
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 1.86,
+            "append_us_per_op": 0.42,
+            "wall_us_per_op": 10.02,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.4366,
+            "append_us_per_op": 0.4294,
+            "wall_us_per_op": 4.6645,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.4275,
+            "append_us_per_op": 0.4247,
+            "wall_us_per_op": 4.6342,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 2.21,
+            "append_us_per_op": 0.87,
+            "wall_us_per_op": 11.36,
+            "gpu_dur_us": 4.6875,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.6727,
+            "append_us_per_op": 0.6654,
+            "wall_us_per_op": 5.7137,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": 0.9375
+          },
+          {
+            "config": "l0_reg_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": null,
+            "submit_us_per_op": 0.6685,
+            "append_us_per_op": 0.6651,
+            "wall_us_per_op": 5.6815,
+            "gpu_dur_us": 4.0625,
+            "gpu_gap_us": 0.9375
+          }
+        ]
+      },
+      "neo2644_v1_reg": {
+        "ok": true,
+        "teardown_ok": true,
+        "loaded_libraries": [
+          "/mnt/fast-ai/neo-26.44/root/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1.18.40734",
+          "/mnt/fast-ai/neo-26.44/root/usr/lib/x86_64-linux-gnu/libze_loader.so.1.36.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libsycl.so.9.0.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_level_zero.so.0.12.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_level_zero_v2.so.0.12.0",
+          "/opt/intel/oneapi/compiler/2026.1/lib/libur_adapter_opencl.so.0.12.0"
+        ],
+        "driver_version": null,
+        "zeDeviceGetGlobalTimestamps_call_us": 13.27,
+        "rms_norm_row_check": [
+          {
+            "path": "sycl",
+            "ok": true,
+            "nonfinite": 0,
+            "max_rel_err": 1.148e-07,
+            "tolerance": 1e-05
+          }
+        ],
+        "kernels": [
+          {
+            "name": "empty_kernel",
+            "num_args": 0,
+            "required_group_size_x": 0,
+            "max_subgroup_size": 32,
+            "slm_bytes": 0,
+            "private_bytes": 0,
+            "spill_bytes": 0
+          },
+          {
+            "name": "rms_norm_row",
+            "num_args": 3,
+            "required_group_size_x": 256,
+            "max_subgroup_size": 32,
+            "slm_bytes": 32,
+            "private_bytes": 0,
+            "spill_bytes": 0
+          }
+        ],
+        "cells": [
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.33,
+            "append_us_per_op": null,
+            "wall_us_per_op": 7.47,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.2898,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3858,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.2667,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.32,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.42,
+            "append_us_per_op": null,
+            "wall_us_per_op": 7.24,
+            "gpu_dur_us": 0.833,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.3513,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.4409,
+            "gpu_dur_us": 0.313,
+            "gpu_gap_us": 0.208
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.3298,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3828,
+            "gpu_dur_us": 0.313,
+            "gpu_gap_us": 0.208
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.41,
+            "append_us_per_op": null,
+            "wall_us_per_op": 7.42,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.3346,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.438,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "empty_kernel",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.3205,
+            "append_us_per_op": null,
+            "wall_us_per_op": 1.3783,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.43,
+            "append_us_per_op": null,
+            "wall_us_per_op": 11.39,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.2686,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.7627,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_off",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.4728,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.619,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.55,
+            "append_us_per_op": null,
+            "wall_us_per_op": 11.32,
+            "gpu_dur_us": 4.688,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.495,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.7144,
+            "gpu_dur_us": 4.167,
+            "gpu_gap_us": 0.208
+          },
+          {
+            "config": "sycl_prof_on",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.5143,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.596,
+            "gpu_dur_us": 4.167,
+            "gpu_gap_us": 0.208
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 1,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 2.53,
+            "append_us_per_op": null,
+            "wall_us_per_op": 11.419,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 200,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.4906,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.7302,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          },
+          {
+            "config": "sycl_prof_on_no_store",
+            "kernel": "rms_norm_row",
+            "n": 500,
+            "sycl_native_queue": "command_queue",
+            "submit_us_per_op": 1.5119,
+            "append_us_per_op": null,
+            "wall_us_per_op": 4.6126,
+            "gpu_dur_us": null,
+            "gpu_gap_us": null
+          }
+        ]
+      }
+    }
+  },
+  "xe_calib_live_check": {
+    "sys2622": {
+      "schema": "xe-calib.v1",
+      "hw_profile": {
+        "schema": "ikc.hw-profile.v1",
+        "compiler_version": "Intel(R) oneAPI DPC++/C++ Compiler 2026.1.1 (2026.1.1.20260724)",
+        "ocloc_version": "26.22.38646.7",
+        "driver_version": "1.15.38646+7",
+        "aot_target": "bmg_g31"
+      },
+      "compatible_profiles": [
+        "xe-calib.v1",
+        "ikc.hw-profile.v1"
+      ],
+      "input_fill": "high_entropy_prng",
+      "write_fill": "high_entropy_prng_lowbias32",
+      "flush_mode": "unavailable",
+      "driver_version": "1.15.38646+7",
+      "single_submit_wait_us_median": 5.91,
+      "bursts": [
+        {
+          "n": 1,
+          "submit_us": 1.925,
+          "wall_us": 5.425,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 0.0
+        },
+        {
+          "n": 10,
+          "submit_us": 1.871,
+          "wall_us": 2.247,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.354
+        },
+        {
+          "n": 50,
+          "submit_us": 1.922,
+          "wall_us": 2.03,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.458
+        },
+        {
+          "n": 200,
+          "submit_us": 2.17,
+          "wall_us": 2.211,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.354
+        },
+        {
+          "n": 500,
+          "submit_us": 1.995,
+          "wall_us": 2.041,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.354
+        }
+      ],
+      "vram_ro_streaming_gbps": 593.64,
+      "vram_wo_streaming_gbps": 276.13
+    },
+    "sys2622_reg": {
+      "schema": "xe-calib.v1",
+      "hw_profile": {
+        "schema": "ikc.hw-profile.v1",
+        "compiler_version": "Intel(R) oneAPI DPC++/C++ Compiler 2026.1.1 (2026.1.1.20260724)",
+        "ocloc_version": "26.22.38646.7",
+        "driver_version": "1.15.38646+7",
+        "aot_target": "bmg_g31"
+      },
+      "compatible_profiles": [
+        "xe-calib.v1",
+        "ikc.hw-profile.v1"
+      ],
+      "input_fill": "high_entropy_prng",
+      "write_fill": "high_entropy_prng_lowbias32",
+      "flush_mode": "unavailable",
+      "driver_version": "1.15.38646+7",
+      "single_submit_wait_us_median": 6.075,
+      "bursts": [
+        {
+          "n": 1,
+          "submit_us": 1.975,
+          "wall_us": 5.445,
+          "gpu_dur_us": 0.417,
+          "gpu_gap_us": 0.0
+        },
+        {
+          "n": 10,
+          "submit_us": 1.977,
+          "wall_us": 2.356,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.458
+        },
+        {
+          "n": 50,
+          "submit_us": 1.997,
+          "wall_us": 2.105,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.562
+        },
+        {
+          "n": 200,
+          "submit_us": 2.201,
+          "wall_us": 2.243,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.459
+        },
+        {
+          "n": 500,
+          "submit_us": 2.076,
+          "wall_us": 2.122,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.458
+        }
+      ],
+      "vram_ro_streaming_gbps": null,
+      "vram_wo_streaming_gbps": null
+    },
+    "neo2644": {
+      "schema": "xe-calib.v1",
+      "hw_profile": {
+        "schema": "ikc.hw-profile.v1",
+        "compiler_version": "Intel(R) oneAPI DPC++/C++ Compiler 2026.1.1 (2026.1.1.20260724)",
+        "ocloc_version": "26.22.38646.7",
+        "driver_version": "1.18.40734+8",
+        "aot_target": "bmg_g31"
+      },
+      "compatible_profiles": [
+        "xe-calib.v1",
+        "ikc.hw-profile.v1"
+      ],
+      "input_fill": "high_entropy_prng",
+      "write_fill": "high_entropy_prng_lowbias32",
+      "flush_mode": "unavailable",
+      "driver_version": "1.18.40734+8",
+      "single_submit_wait_us_median": 6.035,
+      "bursts": [
+        {
+          "n": 1,
+          "submit_us": 2.045,
+          "wall_us": 5.545,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 0.0
+        },
+        {
+          "n": 10,
+          "submit_us": 2.03,
+          "wall_us": 2.404,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.562
+        },
+        {
+          "n": 50,
+          "submit_us": 1.999,
+          "wall_us": 2.099,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.459
+        },
+        {
+          "n": 200,
+          "submit_us": 2.278,
+          "wall_us": 2.321,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.458
+        },
+        {
+          "n": 500,
+          "submit_us": 2.084,
+          "wall_us": 2.129,
+          "gpu_dur_us": 0.521,
+          "gpu_gap_us": 1.458
+        }
+      ],
+      "vram_ro_streaming_gbps": 591.52,
+      "vram_wo_streaming_gbps": 278.64
+    },
+    "neo2644_reg": {
+      "schema": "xe-calib.v1",
+      "hw_profile": {
+        "schema": "ikc.hw-profile.v1",
+        "compiler_version": "Intel(R) oneAPI DPC++/C++ Compiler 2026.1.1 (2026.1.1.20260724)",
+        "ocloc_version": "26.22.38646.7",
+        "driver_version": "1.18.40734+8",
+        "aot_target": "bmg_g31"
+      },
+      "compatible_profiles": [
+        "xe-calib.v1",
+        "ikc.hw-profile.v1"
+      ],
+      "input_fill": "high_entropy_prng",
+      "write_fill": "high_entropy_prng_lowbias32",
+      "flush_mode": "unavailable",
+      "driver_version": "1.18.40734+8",
+      "single_submit_wait_us_median": 6.275,
+      "bursts": [
+        {
+          "n": 1,
+          "submit_us": 2.055,
+          "wall_us": 6.234,
+          "gpu_dur_us": 0.625,
+          "gpu_gap_us": 0.0
+        },
+        {
+          "n": 10,
+          "submit_us": 2.05,
+          "wall_us": 2.779,
+          "gpu_dur_us": 0.625,
+          "gpu_gap_us": 1.354
+        },
+        {
+          "n": 50,
+          "submit_us": 2.014,
+          "wall_us": 2.194,
+          "gpu_dur_us": 0.625,
+          "gpu_gap_us": 1.354
+        },
+        {
+          "n": 200,
+          "submit_us": 2.297,
+          "wall_us": 2.377,
+          "gpu_dur_us": 0.625,
+          "gpu_gap_us": 1.354
+        },
+        {
+          "n": 500,
+          "submit_us": 2.095,
+          "wall_us": 2.147,
+          "gpu_dur_us": 0.625,
+          "gpu_gap_us": 1.355
+        }
+      ],
+      "vram_ro_streaming_gbps": null,
+      "vram_wo_streaming_gbps": null
+    }
+  }
+}
