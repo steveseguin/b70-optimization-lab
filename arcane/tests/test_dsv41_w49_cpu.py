@@ -73,7 +73,8 @@ GRAPH_HEADER = ROOT / "arcane" / "src" / "models" / "deepseek41_graph.hpp"
 HOST_CACHE_HEADER = ROOT / "arcane" / "include" / "runtime" / "xe2_host_cache.hpp"
 
 EXPECTED_HASH_PINS = {
-    "xe2_dsv41_lossless_mla_fast.hpp": "7305a8497fe7e53828c9d0d7f329aa975bf9777ee54677e2d8dc8227442e6bd9",
+    # Wave-73C env-free Dsv41Plan hoist; zero device arithmetic changes per Astra audit.
+    "xe2_dsv41_lossless_mla_fast.hpp": "5e08a89f99adc7671ee441cf1604f773f8c39b329415d0e03fa31e3d8971ff8d",
     "qwen4_q8p_prefill_fast.hpp": "2f8e74ae105b71cfe653f40d60bec60883a301189f71b1b4011f216fe8ee0b9b",
     "qwen4_hc_prefill_fast.hpp": "2ee0de59511f118e8315a855a5355c0e9ed9b17e4b7822023f5abac43a59e8e2",
 }

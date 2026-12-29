@@ -7,6 +7,7 @@
 #include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 #ifndef B70_XE_LPG
 #include "xe2_q8p_gate_up_r2.hpp"   // ESIMD; Issue #417: never in the Xe-LPG SPIR-V module
@@ -1274,6 +1275,13 @@ public:
     }
 
 private:
+    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment.
+    static void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
+                            int N, int K, int M) {
+        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::nullopt,
+                           kernel_plan::gemv_runtime_plan(), drafter_mode_on());
+    }
+
     static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
         return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
     }
@@ -1906,7 +1914,7 @@ private:
                                    lw.w_gate_exps.ptr, lw.w_up_exps.ptr, lw.w_down_exps.ptr,
                                    d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_op,
                                    M, top_k, ff_exp, cfg.n_embd, false, 0, n_experts, n_experts,
-                                   quality_mode_ == QualityMode::Lossless);
+                                   quality_mode_ == QualityMode::Lossless, false, kernel_plan::gemv_runtime_plan());
                 }
                 prof.span("moe_residual");
                 lfm3_detail::launch_post_norm_residual(dev->q, d_op, 1.0f, lw.post_ffn_norm,

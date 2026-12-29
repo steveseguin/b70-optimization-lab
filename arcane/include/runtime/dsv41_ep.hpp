@@ -46,6 +46,7 @@
 // dma-buf FD without evicting NEO's FD-keyed importer cache, release() parks retired FD slots on /dev/null
 // (capped at 128 FDs/process) while allocate_and_connect() verifies a per-instance monotonic atomic tag.
 
+#include "dsv41_ep_types.hpp"
 #include "platform.hpp"
 #include "dsv41_ep_p2p_policy.hpp"
 #include "pinned_host_store.hpp"
@@ -114,24 +115,8 @@
 namespace b70::dsv41_ep {
 
 // =====================================================================================================
-// Part A — host-only core
+// Part A — host-only core (shared constants/types live in dsv41_ep_types.hpp)
 // =====================================================================================================
-inline constexpr int kEpRanks = 6;
-inline constexpr int kNumBlocks = 40;
-inline constexpr int kTotalExperts = 384;
-inline constexpr int kExpertsPerRank = 64;
-inline constexpr int kTopK = 6;
-inline constexpr int kDsparkTotalExperts = 128;
-inline constexpr int kDsparkTopK = 3;
-inline constexpr std::array<int, kEpRanks> kDsparkRankExperts = {22, 22, 21, 21, 21, 21};
-inline constexpr int kEmbd = 5120;
-inline constexpr int kHcStreams = 4;
-inline constexpr int kCompRowHalfs = 640;  // 512 latent + 128 index K, full 16-bit
-inline constexpr int kEmbdOwnerRank = 4;
-inline constexpr int kHeadOwnerRank = 5;
-inline constexpr int kSource20OwnerRank = 3;
-inline constexpr std::array<int, 2> kSource20MirrorRanks = {4, 5};
-inline constexpr int kStreamFloats = kHcStreams * kEmbd;  // 20480 per token
 
 struct RankCopyTiming {
     double enq_ms = 0, wait_ms = 0;
@@ -175,28 +160,6 @@ void hc_batched_rank_copies(int nr, int batch_width, ValidateFn&& validate_rank,
         if (timings) timings[first].batch_ms = elapsed(batch_t0);
         first = end;
     }
-}
-
-static_assert(kExpertsPerRank * kEpRanks == kTotalExperts);
-static_assert(kTopK == kEpRanks, "combine folds exactly six slots");
-static_assert(kDsparkTopK <= kTopK, "DSpark must fit the existing per-phase exchange buffers");
-static_assert([] {
-    int total = 0;
-    for (int n : kDsparkRankExperts) total += n;
-    return total == kDsparkTotalExperts;
-}());
-
-inline size_t checked_mul(size_t a, size_t b, const char* msg) {
-    if (a && b > SIZE_MAX / a) throw std::invalid_argument(msg);
-    return a * b;
-}
-
-inline bool ranges_overlap_bytes(const void* a, size_t na, const void* b, size_t nb) noexcept {
-    if (!a || !b || !na || !nb) return false;
-    const auto pa = reinterpret_cast<uintptr_t>(a);
-    const auto pb = reinterpret_cast<uintptr_t>(b);
-    if (na > UINTPTR_MAX - pa || nb > UINTPTR_MAX - pb) return true;
-    return pa < pb + nb && pb < pa + na;
 }
 
 // From steveseguin, PR #357 (89163f7db0eb, #356): a single waited copy of the
@@ -406,13 +369,6 @@ inline std::array<Ep6BlockPlacement, kNumBlocks> load_ep6_placement_file(const c
     if (il != kNumBlocks) fail("expected 40 blocks, got " + std::to_string(il));
     return blocks;
 }
-
-struct EpRankHit {
-    int token_idx;
-    int slot_idx;
-    int local_expert;
-    float weight;
-};
 
 struct Ep6RoutePlan {
     int M = 0;
@@ -727,11 +683,7 @@ inline void combine_dspark_ep6_slots_cpu(const float* slot_down_flat, const floa
 
 // Pure-scalar bit-packed slot table (zero C arrays -> private_size == 0) holding up to 96
 // (rank, hit_idx) entries encoded as (rank & 7u) | (hit_idx << 3).
-inline constexpr int kDirectCombineMaxSlots = 96;
-// Wave-25J: a second inline (kernel-argument) table covers 97..192 slots (M = 17..32 at top-6).
-inline constexpr int kDirectCombineMaxSlots192 = 192;
-inline constexpr int kGpuRouteMaxSlots = 36;
-inline constexpr uint16_t kEmptyDirectSlot = 0xFFFFu;
+// Constants kDirectCombineMaxSlots / kDirectCombineMaxSlots192 / kGpuRouteMaxSlots / kEmptyDirectSlot live in dsv41_ep_types.hpp.
 
 // The low three bits select a rank. The remaining 13 bits address hits 0..8191.
 // Wave-23G: shared by Dsv41Ep6Comm (Ep6RoutePlan) and Dsv41EpComm (EpNRoutePlan). The direct kernels carry six
@@ -917,33 +869,7 @@ struct EpDirectSlotMap192 {
 static_assert(sizeof(EpDirectSlotMap192) == sizeof(std::array<uint16_t, kDirectCombineMaxSlots192>) &&
               alignof(EpDirectSlotMap192) == 8 && std::is_trivially_copyable_v<EpDirectSlotMap192>);
 
-// Device-resident per-rank route plan for small-M EP6 exchanges (M * TopK <= 36).
-// Holds both the grouped plan (for deepseek41_moe_hits.hpp) and raw (m, k) ordered
-// hits (for DSpark MXFP4 and on-demand last_gather_dev reconstruction).
-struct alignas(64) Dsv41Ep6GpuRankPlan36 {
-    int32_t n_hits;
-    int32_t n_groups;
-    int32_t max_group_len;
-    int32_t span_first;
-    int32_t span_count;
-    int32_t M;
-    int32_t pad0;
-    int32_t pad1;
-    uint16_t group_expert[kGpuRouteMaxSlots];
-    uint8_t group_start[kGpuRouteMaxSlots];
-    uint8_t group_len[kGpuRouteMaxSlots];
-    uint16_t group_tok[kGpuRouteMaxSlots];
-    uint16_t group_slot[kGpuRouteMaxSlots];
-    float group_weight[kGpuRouteMaxSlots];
-    uint16_t hit_tok[kGpuRouteMaxSlots];
-    uint8_t hit_slot_k[kGpuRouteMaxSlots];
-    uint8_t pad_raw[kGpuRouteMaxSlots];
-    uint16_t hit_expert[kGpuRouteMaxSlots];
-    float hit_weight[kGpuRouteMaxSlots];
-    uint32_t pad_tail[2];
-};
-static_assert(sizeof(Dsv41Ep6GpuRankPlan36) == 832);
-static_assert((sizeof(Dsv41Ep6GpuRankPlan36) % 64) == 0);
+// Dsv41Ep6GpuRankPlan36 lives in dsv41_ep_types.hpp.
 
 struct alignas(64) Dsv41Ep6GpuOwnerPlan36 {
     EpDirectSlotMap96 slot_map;
@@ -1598,62 +1524,7 @@ public:
 };
 
 namespace detail {
-// Wave-29H (B70_DSV41_EP_PINNED_META): two pinned host buffers for one in-order queue's uploads. acquire() waits for the
-// copy that last read the next buffer, never for the queue; commit() records the copy and moves on. Not ready() (null
-// allocation or lever off): the caller keeps its pageable buffer and its waits. Host memory only.
-template <class Event, class Free>
-class PinnedDoubleStage {
-    std::array<std::unique_ptr<uint8_t, Free>, 2> slot_;
-    std::array<Event, 2> ev_{};
-    std::array<bool, 2> busy_{};
-    size_t bytes_ = 0;
-    int next_ = 0;
-
-public:
-    PinnedDoubleStage(const PinnedDoubleStage&) = delete;
-    PinnedDoubleStage& operator=(const PinnedDoubleStage&) = delete;
-    PinnedDoubleStage() : slot_{std::unique_ptr<uint8_t, Free>(nullptr, Free{}), std::unique_ptr<uint8_t, Free>(nullptr, Free{})} {}
-
-    // alloc(bytes) returns null on failure. All or nothing: one missing buffer leaves the stage not ready.
-    template <class Alloc>
-    bool allocate(size_t bytes, Free free, Alloc&& alloc) {
-        reset();
-        std::array<std::unique_ptr<uint8_t, Free>, 2> s{std::unique_ptr<uint8_t, Free>(nullptr, free),
-                                                       std::unique_ptr<uint8_t, Free>(nullptr, free)};
-        for (auto& p : s) {
-            p.reset(bytes ? alloc(bytes) : nullptr);
-            if (!p) return false;
-        }
-        slot_ = std::move(s);
-        bytes_ = bytes;
-        return true;
-    }
-    void reset() noexcept {
-        for (auto& p : slot_) p.reset();
-        ev_ = {};
-        busy_ = {};
-        bytes_ = 0;
-        next_ = 0;
-    }
-    bool ready() const noexcept { return bytes_ != 0; }
-    size_t bytes() const noexcept { return bytes_; }
-    int next_slot() const noexcept { return next_; }
-    uint8_t* acquire() {
-        const size_t s = size_t(next_);
-        if (busy_[s]) {
-            ev_[s].wait_and_throw();
-            ev_[s] = Event{};
-            busy_[s] = false;
-        }
-        return slot_[s].get();
-    }
-    void commit(Event ev) {
-        const size_t s = size_t(next_);
-        ev_[s] = std::move(ev);
-        busy_[s] = true;
-        next_ ^= 1;
-    }
-};
+// PinnedDoubleStage lives in dsv41_ep_types.hpp.
 
 // Worker threads start with default thread-local dispatch state: mirror the caller's.
 struct ThreadModes {
@@ -2088,12 +1959,7 @@ template <int TopK, bool HasShexp, class Slot>
 // finite, the shared exponent s puts the largest one in (224, 448], and s is 0 for a row of zeros and 95 .. 135 otherwise.
 // A rank path without an MXFP8 store writes FP16 rows at stage_off, behind both planes, and converts them. All three parts
 // (D * 33 / 32 + 2 D bytes per slot) fit in the FP32 rows that the region is sized for.
-struct EpMxRows {
-    uint8_t* data = nullptr;
-    size_t scale_off = 0;
-    static constexpr int kGroup = 32, kMinM = 128;   // decode widths lose: 0.877x at M = 6
-    static constexpr size_t row_bytes(int D) noexcept { return size_t(D) + size_t(D) / kGroup; }
-};
+// EpMxRows lives in dsv41_ep_types.hpp.
 struct EpMxLayout {
     size_t scale_off = 0, stage_off = 0, bytes = 0;
     bool ok = false;

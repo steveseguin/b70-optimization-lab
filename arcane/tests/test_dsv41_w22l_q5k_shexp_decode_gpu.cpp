@@ -1,4 +1,5 @@
 // Wave-22L Track B: standalone 0-ULP Q5_K cooperative-SLM decode gate.
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_lossless_shexp.hpp"
 
 #include <algorithm>
@@ -30,7 +31,8 @@ bool env_on() {
 
 void host_checks() {
     const bool on = env_on();
-    require(qd::w22l_env_enabled() == on, "W22L env getter");
+    const auto dplan = b70::kernel_plan::dsv41_plan();
+    require(qd::w22l_env_enabled(dplan) == on, "W22L env getter");
     for (int m = 1; m <= 8; ++m) {
         const qd::W22lDecCfg c[] = {
             qd::q5k_w22l_dual_cfg(m, on), qd::q5k_w22l_shexp_cfg(m, on),
@@ -162,17 +164,18 @@ float* make_x(Dev& d, int M, int K, int pattern, uint32_t seed) {
 template<int FAM>
 void ref_m1(sycl::queue& q, const uint8_t* w0, const uint8_t* w1, const float* x,
             float* y0, float* y1, int M, int N, int K) {
+    const auto dplan = b70::kernel_plan::dsv41_plan();
     for (int m = 0; m < M; ++m) {
         const float* xm = x + size_t(m) * K;
         if constexpr (FAM == 0) {
-            require(q5::try_launch_dsv41_lossless_q5k_multi_row(q, w0, xm, y0 + size_t(m) * N, 1, N, K),
+            require(q5::try_launch_dsv41_lossless_q5k_multi_row(q, w0, xm, y0 + size_t(m) * N, 1, N, K, 0, dplan),
                     "ref multi");
         } else if constexpr (FAM == 1) {
             require(q5::try_launch_dsv41_lossless_dual_qkv(q, w0, w1, xm, y0 + size_t(m) * qd::nq,
                     y1 + size_t(m) * qd::nkv, 1), "ref dual");
         } else {
             require(sh::try_launch_dsv41_lossless_dual_shexp(q, w0, w1, xm, y0 + size_t(m) * sd::ff,
-                    30.0f, 1, sd::ff, sd::k), "ref shexp");
+                    30.0f, 1, sd::ff, sd::k, dplan), "ref shexp");
         }
     }
 }
@@ -202,12 +205,13 @@ void candidate(sycl::queue& q, const uint8_t* w0, const uint8_t* w1, const float
 template<int FAM, int M>
 void public_decode(sycl::queue& q, const uint8_t* w0, const uint8_t* w1, const float* x,
                    float* y0, float* y1, int N, int K) {
+    const auto dplan = b70::kernel_plan::dsv41_plan();
     if constexpr (FAM == 0)
-        require(q5::try_launch_dsv41_lossless_q5k_multi_row(q, w0, x, y0, M, N, K), "public multi");
+        require(q5::try_launch_dsv41_lossless_q5k_multi_row(q, w0, x, y0, M, N, K, 0, dplan), "public multi");
     else if constexpr (FAM == 1)
         require(q5::try_launch_dsv41_lossless_dual_qkv(q, w0, w1, x, y0, y1, M), "public dual");
     else
-        require(sh::try_launch_dsv41_lossless_dual_shexp(q, w0, w1, x, y0, 30.0f, M, sd::ff, sd::k),
+        require(sh::try_launch_dsv41_lossless_dual_shexp(q, w0, w1, x, y0, 30.0f, M, sd::ff, sd::k, dplan),
                 "public shexp");
 }
 
@@ -262,7 +266,7 @@ void run_parity(Dev& d) {
         make_weights(weights, sd::ff, sd::k, 12), make_weights(weights, sd::ff, sd::k, 13),
         make_weights(weights, qd::nq_b, qd::kq_b, 14), make_weights(weights, qd::no_b, qd::ko_b, 15),
         make_weights(weights, qd::nsh, qd::ksh, 16)};
-    if (qd::w22l_env_enabled()) {
+    if (qd::w22l_env_enabled(b70::kernel_plan::dsv41_plan())) {
         for (int p = 0; p < 6; ++p) {
             Dev xs(d.q);
             auto* x = make_x(xs, 8, qd::ko_b, p, uint32_t(100 + p));
@@ -364,7 +368,7 @@ void abba_m(Dev& d, int run) {
     abba_one<0, M, qd::nsh, qd::ksh>(d, run, "sh_down", z + 4000);
 }
 void run_abba(Dev& d, int run) {
-    require(qd::w22l_env_enabled(), "W22L must be enabled for ABBA");
+    require(qd::w22l_env_enabled(b70::kernel_plan::dsv41_plan()), "W22L must be enabled for ABBA");
     abba_m<2>(d, run); abba_m<4>(d, run); abba_m<6>(d, run); abba_m<8>(d, run);
     std::printf("ABBA_DONE run=%d failures=0\n", run);
 }

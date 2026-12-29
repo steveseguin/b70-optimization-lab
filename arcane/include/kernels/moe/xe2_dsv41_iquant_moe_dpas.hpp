@@ -1,17 +1,37 @@
 #pragma once
+#include "dsv41_plan_types.hpp"
 #ifdef B70_SHARED_HOST_ONLY
-#include "platform.hpp"
 namespace b70::dsv41_moe_dpas {
-inline bool moe_dpas_dec_ksplit_enabled() {
-    return env_flag("B70_DSV41_MOE_DEC_KSPLIT", false);
-}
-inline bool moe_dpas_w22m_enabled() {
-    return env_flag("B70_DSV41_MOE_DPAS_W22M", true);
-}
+
+inline bool moe_dpas_ksplit_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_ksplit; }
+inline bool moe_dpas_dec_ksplit_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_dec_ksplit; }
+inline bool moe_dpas_w22m_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_w22m; }
+inline bool moe_dpas_wgn16_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_wgn16; }
+inline bool moe_dpas_m16_all_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_m16_all; }
+
 struct Dsv41MoeDpasWorkspace {
-    bool dec_ksplit = moe_dpas_dec_ksplit_enabled();
-    bool w22m = moe_dpas_w22m_enabled();
+    bool packed_lut = true;
+    bool ksplit = false;
+    bool dec_ksplit = false;
+    bool w22m = true;
+    bool wgn16 = true;
+    bool m16 = true;
+    bool m16_all = true;
+    bool w20w_fast_pf = true;
+    bool w21a_gu_nt2 = false;
     int s32_bw = 0;
+
+    void apply_plan(const Dsv41Plan& p) noexcept {
+        packed_lut = p.iq1_packed_lut;
+        ksplit = p.moe_dpas_ksplit;
+        dec_ksplit = p.moe_dpas_dec_ksplit;
+        w22m = p.moe_dpas_w22m;
+        wgn16 = p.moe_dpas_wgn16;
+        m16 = p.moe_dpas_m16;
+        m16_all = p.moe_dpas_m16_all;
+        w20w_fast_pf = p.w20w_moe_pf;
+        w21a_gu_nt2 = p.w21a_gu_nt2;
+    }
 };
 } // namespace b70::dsv41_moe_dpas
 #else
@@ -21,9 +41,8 @@ struct Dsv41MoeDpasWorkspace {
 // fallback when dn_type is non-I-quant (e.g. blk.00 GGML_Q2_K).
 
 #include "xe2_iq12_moe_dpas_m8.hpp"   // also pulls in xe2_iq3_moe_dpas_m8.hpp
-#include "dsv41_ep.hpp"
-#include "device.hpp"
-#include "platform.hpp"
+#include "dsv41_ep_types.hpp"
+#include "prof_sink.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,35 +62,25 @@ namespace xmx = sycl::ext::intel::esimd::xmx;
 using hf = sycl::half;
 
 // Wave-20R experiments. ksplit (WG_K=4 for ec<=2 vs WG_K=1 for ec>=3) breaks 0-ULP M-invariance across M=1 (--spec 0) vs M=2..6 (--spec 5), so it stays opt-in (false); wgn16 (RC=16 M=512) is 0-ULP (default ON).
-inline bool moe_dpas_ksplit_enabled() {
-    return env_flag("B70_DSV41_MOE_DPAS_KSPLIT", false);
-}
+inline bool moe_dpas_ksplit_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_ksplit; }
 
 // Wave-20T. Uniform WG_K=4 GateUp for every non-SLM-A M<=8 tile (RC 2, 4 and 8):
 // each row sees the same K order and fold whatever its tile height, so the
 // M=1 (--spec 0) and M=2..8 (--spec 5) outputs stay 0-ULP. Takes precedence over ksplit.
 // Opt-in (false): Card 4 cold-DRAM ABBA, all 7 I-quants, E2E GateUp+Down was
 // 0.85-0.92x at M=1, 0.89-0.99x at M=2, ~flat at M=4, 1.05-1.09x only for IQ1 at M=6.
-inline bool moe_dpas_dec_ksplit_enabled() {
-    return env_flag("B70_DSV41_MOE_DEC_KSPLIT", false);
-}
+inline bool moe_dpas_dec_ksplit_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_dec_ksplit; }
 
 // Wave-22M. Default-on policy gate for selective Balanced decode scheduling.
 // No (format, pass, M) cell is promoted until it clears both the 1.05x ABBA
 // bar and the no-regression bar; the empty promotion set is an exact no-op.
-inline bool moe_dpas_w22m_enabled() {
-    return env_flag("B70_DSV41_MOE_DPAS_W22M", true);
-}
+inline bool moe_dpas_w22m_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_w22m; }
 
-inline bool moe_dpas_wgn16_enabled() {
-    return env_flag("B70_DSV41_MOE_DPAS_WGN16", true);
-}
+inline bool moe_dpas_wgn16_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_wgn16; }
 
 // Wave-20S. Extends the RC=16 hybrid plan (and its WG_N=16 / NT=2 variants) from
 // IQ1 to every DSV41 I-quant. Off restores the exact Wave-20R dispatch.
-inline bool moe_dpas_m16_all_enabled() {
-    return env_flag("B70_DSV41_MOE_M16_ALL", true);
-}
+inline bool moe_dpas_m16_all_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept { return plan.moe_dpas_m16_all; }
 
 inline constexpr bool is_dsv41_dpas_type(uint32_t wtype) noexcept {
     return iq12_moe_dpas::is_iq12_dpas_type(wtype) || iq3_moe_dpas::is_iq3_dpas_type(wtype);
@@ -91,9 +100,9 @@ inline constexpr bool supports_m16_dn(uint32_t type) noexcept {
 }
 
 // One common hit plan feeds both passes. Without m16_all only IQ1 accepts 16 rows.
-// The default follows B70_DSV41_MOE_M16_ALL so three-argument callers match the workspace flag.
+// The default follows Dsv41Plan::moe_dpas_m16_all (true) so three-argument callers match the workspace flag.
 inline constexpr bool supports_m16(uint32_t gu, uint32_t dn, bool slm_a,
-                                   bool m16_all = moe_dpas_m16_all_enabled()) noexcept {
+                                   bool m16_all = true) noexcept {
     if (!m16_all) return slm_a && is_iq1(gu) && (is_iq1(dn) || !is_dsv41_dpas_type(dn));
     return slm_a && supports_m16_gu(gu) && (supports_m16_dn(dn) || !is_dsv41_dpas_type(dn));
 }
@@ -1530,22 +1539,34 @@ struct Dsv41MoeDpasWorkspace {
     uint32_t*   d_luts = nullptr;
     const uint32_t* d_packed2b = nullptr;
     size_t meta_bytes = 0;
-    bool packed_lut = env_flag("B70_DSV41_IQ1_PACKED_LUT", true);
-    bool ksplit = moe_dpas_ksplit_enabled();
-    bool dec_ksplit = moe_dpas_dec_ksplit_enabled();
-    bool w22m = moe_dpas_w22m_enabled();
-    bool wgn16 = moe_dpas_wgn16_enabled();
-    bool m16 = env_flag("B70_DSV41_MOE_DPAS_M16", true);
-    bool m16_all = moe_dpas_m16_all_enabled();
+    bool packed_lut = true;
+    bool ksplit = false;
+    bool dec_ksplit = false;
+    bool w22m = true;
+    bool wgn16 = true;
+    bool m16 = true;
+    bool m16_all = true;
     // Wave-20W. SLM-A DownScale runs NT=2 (WG_N=8) on non-hybrid plans too, as
     // hybrid plans already do. 0-ULP; false restores the exact Wave-20V dispatch.
     // Card 4 cold-DRAM ABBA, 512 hits/64 experts: RC8 Down 1.12-1.29x (IQ1_M, IQ2_XXS, IQ2_XS).
     // WG_N=16 at RC8 and a double-buffered SLM A tile were 0-ULP but lost (W20W Track A).
-    bool w20w_fast_pf = env_flag("B70_DSV41_W20W_MOE_PF", true);
+    bool w20w_fast_pf = true;
     // Wave-21A GateUp NT=2 (opt-in false): Card 5 micro-ABBA won for IQ1_S/IQ2_XXS RC=8,
     // but live 6x B70 EP=6 prefill lost -0.6%..-0.9% from halving N-groups (18 -> 9),
     // so keep opt-in via B70_DSV41_W21A_GU_NT2=1 while default stays N_TILES=1.
-    bool w21a_gu_nt2 = env_flag("B70_DSV41_W21A_GU_NT2", false);
+    bool w21a_gu_nt2 = false;
+
+    void apply_plan(const Dsv41Plan& p) noexcept {
+        packed_lut = p.iq1_packed_lut;
+        ksplit = p.moe_dpas_ksplit;
+        dec_ksplit = p.moe_dpas_dec_ksplit;
+        w22m = p.moe_dpas_w22m;
+        wgn16 = p.moe_dpas_wgn16;
+        m16 = p.moe_dpas_m16;
+        m16_all = p.moe_dpas_m16_all;
+        w20w_fast_pf = p.w20w_moe_pf;
+        w21a_gu_nt2 = p.w21a_gu_nt2;
+    }
     // Wave-25L Track A. M = 9..64 GateUp tile plans (set by the caller, never from env here):
     //   0 = exact Wave-25K dispatch;
     //   1 = Wave-20T uniform WG_K=4 GateUp (RC2/RC4/RC8) lifted past M <= 8 (caller passes use_slm_a=false);
@@ -1570,7 +1591,7 @@ struct Dsv41MoeDpasWorkspace {
         }
     }
 
-    size_t allocate(DeviceContext* d, int max_m_in, int max_hits_in, int E = 5120, int FF = 2304) {
+    size_t compute_total_bytes(int max_m_in, int max_hits_in, int E, int FF) {
         using namespace detail;
         if (max_m_in < 1 || max_hits_in < 1 || E <= 0 || (E % 256) != 0 || FF <= 0 || (FF % 256) != 0) {
             throw std::invalid_argument("Dsv41MoeDpasWorkspace::allocate: invalid dimensions");
@@ -1588,13 +1609,25 @@ struct Dsv41MoeDpasWorkspace {
         total += meta_bytes;
         if (total > std::numeric_limits<size_t>::max() - lut_bytes) throw std::invalid_argument("DSV41 ws overflow");
         total += lut_bytes;
+        return total;
+    }
 
+    size_t allocate(std::nullptr_t, int max_m_in, int max_hits_in, int E = 5120, int FF = 2304) {
+        return compute_total_bytes(max_m_in, max_hits_in, E, FF);
+    }
+
+    template <class DeviceCtx>
+    size_t allocate(DeviceCtx* d, int max_m_in, int max_hits_in, int E = 5120, int FF = 2304) {
+        using namespace detail;
+        const size_t total = compute_total_bytes(max_m_in, max_hits_in, E, FF);
         if (!d) return total;
+        const size_t x_elems    = checked_mul(static_cast<size_t>(max_m_in), static_cast<size_t>(E), "DSV41 ws overflow");
+        const size_t act_elems  = checked_mul(static_cast<size_t>(max_hits_in), static_cast<size_t>(FF), "DSV41 ws overflow");
 
-        d_x_hf   = d->alloc_dev<hf>(x_elems);
-        d_act_hf = d->alloc_dev<hf>(act_elems);
-        d_meta   = d->alloc_dev<uint8_t>(meta_bytes);
-        d_luts   = d->alloc_dev<uint32_t>(kTotalLutDw);
+        d_x_hf   = d->template alloc_dev<hf>(x_elems);
+        d_act_hf = d->template alloc_dev<hf>(act_elems);
+        d_meta   = d->template alloc_dev<uint8_t>(meta_bytes);
+        d_luts   = d->template alloc_dev<uint32_t>(kTotalLutDw);
         max_m    = max_m_in;
         max_hits = max_hits_in;
         alloc_e  = E;
@@ -1615,9 +1648,8 @@ struct Dsv41MoeDpasWorkspace {
         d_iq3s_hf   = bind_lut(iq3_moe_dpas::iq3s_hf);
         d_iq3xxs_hf = bind_lut(iq3_moe_dpas::iq3xxs_hf);
 
-        PageAlignedBuffer<uint32_t> lut_stage;
-        lut_stage.resize(kTotalLutDw);
-        uint32_t* hp = lut_stage.data();
+        auto lut_stage = std::make_unique<std::vector<uint32_t>>(kTotalLutDw);
+        uint32_t* hp = lut_stage->data();
         auto copy_lut = [&](const auto& arr) {
             std::memcpy(hp, arr.data(), arr.size() * sizeof(uint32_t));
             hp += arr.size();
@@ -1629,8 +1661,20 @@ struct Dsv41MoeDpasWorkspace {
         copy_lut(iq12_moe_dpas::iq1m_hf);
         copy_lut(iq3_moe_dpas::iq3s_hf);
         copy_lut(iq3_moe_dpas::iq3xxs_hf);
-        d->q.memcpy(d_luts, lut_stage.data(), kTotalLutDw * sizeof(uint32_t));
-        d->q.wait_and_throw();
+        bool submitted = false;
+        bool drained = false;
+        try {
+            d->q.memcpy(d_luts, lut_stage->data(), kTotalLutDw * sizeof(uint32_t));
+            submitted = true;
+            d->q.wait_and_throw();
+            drained = true;
+        } catch (...) {
+            if (submitted && !drained) {
+                // Retain the host staging buffer if DMA completion could not be confirmed.
+                (void)lut_stage.release();
+            }
+            throw;
+        }
         return total;
     }
 };
@@ -1864,10 +1908,11 @@ inline Dsv41MoEDpasPreparedPlan pack_dsv41_moe_meta(
     return plan;
 }
 
+template <class HostStage>
 inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
     sycl::queue& q,
     const dsv41_ep::EpRankHit* hits, int n_hits, int M, int n_local_experts,
-    const Dsv41MoeDpasWorkspace& ws, PageAlignedBuffer<uint8_t>& host_stage,
+    const Dsv41MoeDpasWorkspace& ws, HostStage& host_stage,
     bool async_upload = false, bool allow_m16 = false, Dsv41PinnedMetaStage* pinned = nullptr
 ) {
     if (!q.is_in_order() || ws.max_m < M || ws.max_hits < n_hits || !iq3_moe_dpas::aligned16(ws.d_meta))
@@ -2211,6 +2256,7 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
     return true;
 }
 
+template <class HostStage>
 inline bool launch_dsv41_routed_moe_dpas(
     sycl::queue& q,
     uint32_t gu_type, const uint8_t* w_gate, const uint8_t* w_up,
@@ -2219,7 +2265,7 @@ inline bool launch_dsv41_routed_moe_dpas(
     const dsv41_ep::EpRankHit* hits, int n_hits, int M,
     int n_local_experts, int FF, int E, float clamp_exp,
     const Dsv41MoeDpasWorkspace& ws,
-    PageAlignedBuffer<uint8_t>& host_stage,
+    HostStage& host_stage,
     const hf* prepacked_x_hf = nullptr,
     bool use_slm_a = true,
     bool use_rc4 = true,

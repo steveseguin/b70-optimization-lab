@@ -1,6 +1,7 @@
 // Wave-22K Track B: standalone 0-ULP Q8_0 SLM decode and KC=128 prefill gate.
 // Only xe2_dsv41_lossless_q8_0.hpp is included; references are the shipped M=1
 // launchers (GemvMR arithmetic for ordinary rows, kpar arithmetic for wkv).
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_lossless_q8_0.hpp"
 
 #include <algorithm>
@@ -34,7 +35,7 @@ bool env_on() {
 
 void host_checks() {
     const bool enabled = env_on();
-    require(qd::w22k_env_enabled() == enabled, "W22K env getter");
+    require(qd::w22k_env_enabled(b70::kernel_plan::dsv41_plan()) == enabled, "W22K env getter");
     for (int m = 1; m <= 8; ++m) {
         const qd::W22kDecCfg cells[] = {
             qd::q8_w22k_multi_cfg(qd::nq_b, qd::kq_b, m, enabled),
@@ -183,16 +184,18 @@ void ref_m1(sycl::queue& q, const uint8_t* w0, const uint8_t* w1, const float* x
     for (int m = 0; m < M; ++m) {
         const float* xm = x + size_t(m) * x_stride;
         if constexpr (FAM == 0) {
-            require(q8::try_launch_dsv41_lossless_multirow_q8_0(q, w0, xm, y0 + size_t(m) * N, 1, N, K), "ref multi");
+            require(q8::try_launch_dsv41_lossless_multirow_q8_0(q, w0, xm, y0 + size_t(m) * N, 1, N, K, 0,
+                                                                b70::kernel_plan::dsv41_plan()), "ref multi");
         } else if constexpr (FAM == 1) {
             require(q8::try_launch_dsv41_lossless_dual_qkv_q8_0(q, w0, w1, xm,
-                    y0 + size_t(m) * qd::nq, y1 + size_t(m) * qd::nkv, 1), "ref dual");
+                    y0 + size_t(m) * qd::nq, y1 + size_t(m) * qd::nkv, 1, 0,
+                    b70::kernel_plan::dsv41_plan()), "ref dual");
         } else if constexpr (FAM == 2) {
             require(q8::try_launch_dsv41_lossless_dual_shexp_q8_0(q, w0, w1, xm,
                     y0 + size_t(m) * qd::ff, 30.0f, 1, qd::ff, qd::kqkv), "ref shexp");
         } else {
             require(q8::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, w0, xm,
-                    y0 + size_t(m) * qd::woa_y_pitch, 1), "ref woa");
+                    y0 + size_t(m) * qd::woa_y_pitch, 1, b70::kernel_plan::dsv41_plan()), "ref woa");
         }
     }
 }
@@ -206,15 +209,16 @@ void candidate_decode(sycl::queue& q, const uint8_t* w0, const uint8_t* w1, cons
 template<int FAM, int M>
 void public_decode(sycl::queue& q, const uint8_t* w0, const uint8_t* w1, const float* x,
                    float* y0, float* y1, int N, int K) {
+    const auto dplan = b70::kernel_plan::dsv41_plan();
     if constexpr (FAM == 0)
-        require(q8::try_launch_dsv41_lossless_multirow_q8_0(q, w0, x, y0, M, N, K), "public multi");
+        require(q8::try_launch_dsv41_lossless_multirow_q8_0(q, w0, x, y0, M, N, K, 0, dplan), "public multi");
     else if constexpr (FAM == 1)
-        require(q8::try_launch_dsv41_lossless_dual_qkv_q8_0(q, w0, w1, x, y0, y1, M), "public dual");
+        require(q8::try_launch_dsv41_lossless_dual_qkv_q8_0(q, w0, w1, x, y0, y1, M, 0, dplan), "public dual");
     else if constexpr (FAM == 2)
         require(q8::try_launch_dsv41_lossless_dual_shexp_q8_0(q, w0, w1, x, y0, 30.0f, M, qd::ff, qd::kqkv),
                 "public shexp");
     else
-        require(q8::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, w0, x, y0, M), "public woa");
+        require(q8::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, w0, x, y0, M, dplan), "public woa");
 }
 
 void compare(Dev& d, const float* ref, const float* got, const float* pub, size_t count, const char* what) {
@@ -341,7 +345,7 @@ void run_parity(Dev& d) {
         make_weights(weights, qd::ff, qd::kqkv, 14), make_weights(weights, qd::nq_b, qd::kq_b, 15),
         make_weights(weights, qd::no_b, qd::ko_b, 16)};
     auto* wdown = make_weights(weights, qd::nsh, qd::ksh, 17);
-    if (qd::w22k_env_enabled()) {
+    if (qd::w22k_env_enabled(b70::kernel_plan::dsv41_plan())) {
         for (int p = 0; p < 6; ++p) {
             Dev xs(d.q);
             auto* x = make_x(xs, 512, qd::woa_x_pitch, p, uint32_t(100 + p));
@@ -482,7 +486,7 @@ void abba_prefill(Dev& d, int run, int M) {
 }
 
 void run_abba(Dev& d, int run) {
-    require(qd::w22k_env_enabled(), "W22K must be enabled for ABBA");
+    require(qd::w22k_env_enabled(b70::kernel_plan::dsv41_plan()), "W22K must be enabled for ABBA");
     abba_decode_m<2>(d, run); abba_decode_m<4>(d, run);
     abba_decode_m<6>(d, run); abba_decode_m<8>(d, run);
     for (int m : {64, 128, 256, 320, 512}) {

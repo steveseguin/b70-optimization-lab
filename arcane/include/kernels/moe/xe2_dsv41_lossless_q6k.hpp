@@ -1,15 +1,14 @@
 #pragma once
 // Wave-21R. Exact-order raw GGUF Q6_K fused decode for DeepSeek V4.1.
 // Deliberately independent of xe2_gemv.hpp: every row retains its R=1 chain.
-#include "dispatch_m.hpp"
-#include "gguf.hpp"
+#include "ggml_types.hpp"
+#include "dsv41_plan_types.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <type_traits>
 
 namespace b70::dsv41_lossless_q6k {
@@ -90,12 +89,8 @@ inline constexpr W22jDecCfg q6k_w22j_woa_cfg(int M, bool enabled = true) noexcep
         default: return {0, 0};
     }
 }
-inline bool dec_w22j_env_enabled() noexcept {
-    static const bool on = [] {
-        const char* s = std::getenv("B70_DSV41_LOSSLESS_Q6K_DEC_W22J");
-        return !(s && s[0] == '0' && s[1] == '\0');
-    }();
-    return on;
+inline bool dec_w22j_env_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_q6k_dec_w22j;
 }
 
 inline bool valid_multi_io(bool in_order, const void* w, const void* x, const void* out,
@@ -532,9 +527,9 @@ inline void submit_w22j_slm(sycl::queue& q, const W22jSlmArgs& a) {
 
 [[nodiscard]] inline bool try_launch_dsv41_lossless_dual_qkv_q6k(
     sycl::queue& q, const void* wq_a, const void* wkv, const float* x,
-    float* out_qa, float* out_kv, int M, int R = 0) {
+    float* out_qa, float* out_kv, int M, int R = 0, const Dsv41Plan& plan = Dsv41Plan{}) {
     if (R == 0) {
-        const auto w22j = detail::q6k_w22j_dual_cfg(M, detail::dec_w22j_env_enabled());
+        const auto w22j = detail::q6k_w22j_dual_cfg(M, detail::dec_w22j_env_enabled(plan));
         if (w22j.r != 0 && detail::valid_dual_io(q.is_in_order(), wq_a, wkv, x, out_qa, out_kv, M, w22j.r)) {
 #ifdef B70_XE_LPG
             return false;
@@ -569,12 +564,14 @@ inline void submit_w22j_slm(sycl::queue& q, const W22jSlmArgs& a) {
 }
 
 [[nodiscard]] inline bool launch_dsv41_lossless_strided_woa_1launch_q6k(
-    sycl::queue& q, const void* weights, const float* attn, float* cat, int M) {
+    sycl::queue& q, const void* weights, const float* attn, float* cat, int M,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (!detail::valid_woa_io(q.is_in_order(), weights, attn, cat, M)) return false;
 #ifdef B70_XE_LPG
+    (void)plan;
     return false;
 #else
-    if (detail::dec_w22j_env_enabled()) {
+    if (detail::dec_w22j_env_enabled(plan)) {
         const detail::W22jSlmArgs args{static_cast<const uint8_t*>(weights), nullptr, attn, cat, nullptr,
                                      detail::woa_y_pitch, detail::woa_k, detail::woa_x_pitch, detail::woa_y_pitch};
         // Verified Card-5 KEEP: woa M=2/4/6/8 (1.073x..1.539x).
@@ -693,12 +690,8 @@ inline constexpr bool pf_use_mt16(int family, int N, int K, int M) noexcept {
     }
     return false;
 }
-inline bool pf_mt16_env_enabled() noexcept {
-    static const bool on = [] {
-        const char* s = std::getenv("B70_DSV41_LOSSLESS_Q6K_MT16");
-        return !(s && s[0] == '0' && s[1] == '\0');
-    }();
-    return on;
+inline bool pf_mt16_env_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_q6k_mt16;
 }
 inline constexpr int pf_rows(int family, int N) noexcept {
     return family == pf::dual_qkv ? nq + nkv : family == pf::woa ? woa_y_pitch : N;
@@ -716,12 +709,8 @@ inline constexpr bool pf_wg16_shape_ok(int family, int N, int K) noexcept {
            (family == pf::multi && ((N == nq_b && K == kq_b) || (N == no_b && K == ko_b) ||
                                     (N == n_engram && K == k_engram)));
 }
-inline bool pf_wg16_env_enabled() noexcept {
-    static const bool on = [] {
-        const char* s = std::getenv("B70_DSV41_LOSSLESS_KQUANT_WG16");
-        return !(s && s[0] == '0' && s[1] == '\0');
-    }();
-    return on;
+inline bool pf_wg16_env_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_kquant_wg16;
 }
 inline constexpr bool pf_use_wg16(int family, int N, int K, int M, int mt, int r) noexcept {
     (void)mt;
@@ -918,9 +907,9 @@ inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
 }
 
 template<int FAM, int MT, int R>
-inline void submit_prefill_cfg(sycl::queue& q, const PfArgs& a, int band) {
+inline void submit_prefill_cfg(sycl::queue& q, const PfArgs& a, int band, const Dsv41Plan& plan) {
     if constexpr (FAM == pf::multi || FAM == pf::woa || FAM == pf::dual_qkv) {
-        if (pf_wg16_env_enabled() && pf_use_wg16(FAM, a.N, a.K, a.M, MT, R) &&
+        if (pf_wg16_env_enabled(plan) && pf_use_wg16(FAM, a.N, a.K, a.M, MT, R) &&
             pf_geometry_ok(FAM, a.N, a.K, PfCfg{MT, R, band}, 16)) {
             submit_prefill<FAM, MT, R, 16>(q, a, band);
             return;
@@ -930,13 +919,13 @@ inline void submit_prefill_cfg(sycl::queue& q, const PfArgs& a, int band) {
 }
 
 template<int FAM>
-inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
+inline void submit_prefill_default(sycl::queue& q, const PfArgs& a, const Dsv41Plan& plan) {
     constexpr PfCfg c = pf_cfg(FAM);
-    if (pf_mt16_env_enabled() && pf_use_mt16(FAM, a.N, a.K, a.M)) {
+    if (pf_mt16_env_enabled(plan) && pf_use_mt16(FAM, a.N, a.K, a.M)) {
         constexpr PfCfg c16 = pf_cfg_mt16(FAM);
-        submit_prefill_cfg<FAM, c16.mt, c16.r>(q, a, c16.band);
+        submit_prefill_cfg<FAM, c16.mt, c16.r>(q, a, c16.band, plan);
     } else {
-        submit_prefill_cfg<FAM, c.mt, c.r>(q, a, c.band);
+        submit_prefill_cfg<FAM, c.mt, c.r>(q, a, c.band, plan);
     }
 }
 #endif
@@ -945,38 +934,44 @@ inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
 #ifndef B70_SHARED_HOST_ONLY
 // M = 9 .. 512 only; a false return means nothing was submitted.
 [[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_multirow_q6k(
-    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K) {
+    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (!detail::valid_pf_multi_io(q.is_in_order(), w, x, out, M, N, K) ||
         !detail::pf_geometry_ok(pf::multi, N, K, detail::pf_cfg(pf::multi))) return false;
 #ifdef B70_XE_LPG
+    (void)plan;
     return false;
 #else
-    detail::submit_prefill_default<pf::multi>(q, {static_cast<const uint8_t*>(w), nullptr, x, out, nullptr, M, N, K});
+    detail::submit_prefill_default<pf::multi>(q, {static_cast<const uint8_t*>(w), nullptr, x, out, nullptr, M, N, K}, plan);
     return true;
 #endif
 }
 
 [[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_strided_woa_q6k(
-    sycl::queue& q, const void* weights, const float* attn, float* cat, int M) {
+    sycl::queue& q, const void* weights, const float* attn, float* cat, int M,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (!detail::valid_pf_woa_io(q.is_in_order(), weights, attn, cat, M)) return false;
 #ifdef B70_XE_LPG
+    (void)plan;
     return false;
 #else
     detail::submit_prefill_default<pf::woa>(
-        q, {static_cast<const uint8_t*>(weights), nullptr, attn, cat, nullptr, M, detail::woa_y_pitch, detail::woa_k});
+        q, {static_cast<const uint8_t*>(weights), nullptr, attn, cat, nullptr, M, detail::woa_y_pitch, detail::woa_k}, plan);
     return true;
 #endif
 }
 
 [[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_dual_qkv_q6k(
-    sycl::queue& q, const void* wq_a, const void* wkv, const float* x, float* out_qa, float* out_kv, int M) {
+    sycl::queue& q, const void* wq_a, const void* wkv, const float* x, float* out_qa, float* out_kv, int M,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (!detail::valid_pf_dual_qkv_io(q.is_in_order(), wq_a, wkv, x, out_qa, out_kv, M)) return false;
 #ifdef B70_XE_LPG
+    (void)plan;
     return false;
 #else
     detail::submit_prefill_default<pf::dual_qkv>(
         q, {static_cast<const uint8_t*>(wq_a), static_cast<const uint8_t*>(wkv), x, out_qa, out_kv, M,
-            detail::nq + detail::nkv, detail::kqkv});
+            detail::nq + detail::nkv, detail::kqkv}, plan);
     return true;
 #endif
 }

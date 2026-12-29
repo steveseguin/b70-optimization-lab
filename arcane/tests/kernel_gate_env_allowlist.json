@@ -1,19 +1,6 @@
 {
   "schema": "arcane-kernel-gate-env-allowlist-v1",
-  "note": "Legacy grandfathered headers under arcane/include/kernels/ that directly or transitively reference getenv()/env_*(). Newly graduated headers must NOT be added here.",
+  "note": "Legacy grandfathered headers under arcane/include/kernels/ that directly or transitively reference getenv()/env_*(). Retired to empty in IKC Phase 2C (Wave-73C); newly graduated headers must NEVER be added here.",
   "include_root": "arcane/include",
-  "headers": [
-    "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp",
-    "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_v4.hpp",
-    "arcane/include/kernels/attention/xe2_dsv41_mla_qtile.hpp",
-    "arcane/include/kernels/dpas/xe2_gemv.hpp",
-    "arcane/include/kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp",
-    "arcane/include/kernels/moe/xe2_dsv41_lossless_q5k.hpp",
-    "arcane/include/kernels/moe/xe2_dsv41_lossless_q6k.hpp",
-    "arcane/include/kernels/moe/xe2_dsv41_lossless_q8_0.hpp",
-    "arcane/include/kernels/moe/xe2_dsv41_lossless_shexp.hpp",
-    "arcane/include/kernels/moe/xe2_dsv41_mxfp4_moe.hpp",
-    "arcane/include/kernels/quant/xe2_dsv41_mxfp4.hpp",
-    "arcane/include/kernels/quant/xe2_dsv41_woa_strided.hpp"
-  ]
+  "headers": []
 }

@@ -59,6 +59,7 @@
 
 #include "model_sampling.hpp"
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 #include "nemochonk_ops.hpp"
 #include "nemochonk_q8_fast.hpp"
@@ -1624,7 +1625,8 @@ private:
     // Launches go to the ScopedProfSink around the call.
     void gemm(const DevWeight& w, const float* x, float* y, int M) {
         if (is_planar(w)) gemm_planar(w, x, y, M, w.N);
-        else              launch_gemm(dev->q, w.type, w.ptr, x, y, w.N, w.K, M);
+        else              launch_gemm(dev->q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, false, false, std::nullopt,
+                                      kernel_plan::gemv_runtime_plan(), drafter_mode_on());
     }
     bool is_planar(const DevWeight& w) const { return q8_planar.contains(w.ptr); }
     // B70_NEMOCHONK_Q8_FUSE as it is in effect, for the banner and for every launch: only while the weights are in planar order.

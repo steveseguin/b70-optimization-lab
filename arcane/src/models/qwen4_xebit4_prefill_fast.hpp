@@ -12,6 +12,7 @@
 // projections. Relative L2 against FP64 on random data: 1.4% on average, 2.0% in the worst row (FP16 kernels: 0.04%, 0.05%).
 // Output slots outside the accurate FP16 range carry an FP32 multiplier (XbPfAux) instead of being clamped.
 // B70_QWEN4_XEBIT4_PREFILL_FAST=0 or B70_XEBIT4_INT8_PREFILL=0 restores the former path.
+#include "kernel_plan_config.hpp"
 #include "qwen4_wide_fast.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_xebit4.hpp"

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT-0
 #pragma once
 // runtime/kernel_plan_config.hpp — host-side parsing of the environment options of env-free kernel headers.
-// Kernel headers under kernels/ take the results as plain arguments and never include this file, except the
-// older dispatcher xe2_gemv.hpp that still reads other variables itself.
+// Kernel headers under kernels/ take the results as plain arguments and never include this file.
 //
 // Each reader keeps the lifetime and spelling rules of the kernel header it came from:
 //   latched  : read once per process, at the first call
@@ -225,6 +224,44 @@ inline OpsDispatchPlan ops_dispatch_plan() noexcept {
         return r;
     }();
     OpsDispatchPlan p = latched;
+    p.verify = verify_mode_on();
+    return p;
+}
+
+// All 23 B70_* switches of xe2_gemv.hpp, latched once per process. Sub-plans (xebit4, verify) are refreshed on
+// every call so never cache the returned GemvPlan across launches. SYCL pools are attached by gemv_runtime_plan().
+inline GemvPlan gemv_plan() noexcept {
+    static const GemvPlan latched = [] {
+        GemvPlan r;
+        r.df2_esimd_m8 = env_flag("B70_DF2_ESIMD_M8", true);
+        r.esimd_decode = env_flag("B70_ESIMD_DECODE", true);
+        r.esimd_gdn_ba = env_flag("B70_ESIMD_GDN_BA", true);
+        r.esimd_hc_up_bf16 = env_flag("B70_ESIMD_HC_UP_BF16", true);
+        r.esimd_moe_down = env_flag("B70_ESIMD_MOE_DOWN", true);
+        r.esimd_xmx = env_flag("B70_ESIMD_XMX", true);
+        r.hc_down_q8p_fast = env_flag("B70_HC_DOWN_Q8P_FAST", true);
+        r.iq3s_xmx_wide = env_flag("B70_IQ3S_XMX_WIDE", true);
+        r.iq4xs_dec_fast = env_flag("B70_IQ4XS_DEC_FAST", true);
+        r.iq_dense_fast = env_flag("B70_IQ_DENSE_FAST", true);
+        r.iq_xmx_fast = env_flag("B70_IQ_XMX_FAST", true);
+        r.iq_xmx_wide = env_flag("B70_IQ_XMX_WIDE", true);
+        r.moe_mt = env_int("B70_MOE_MT", 0);
+        r.moe_small_m_max = env_int("B70_MOE_SMALL_M_MAX", 32);
+        r.moe_small_n_nsg = env_int("B70_MOE_SMALL_N_NSG", 4);
+        r.moe_xmx = env_flag("B70_MOE_XMX", true);
+        r.rx_verify_wide = env_flag("B70_RX_VERIFY_WIDE", true);
+        r.simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
+        r.xebit4_moe_mt = env_int("B70_XEBIT4_MOE_MT", 0);
+        r.xebit4_xmx_nt2 = env_int("B70_XEBIT4_XMX_NT2", 2);
+        r.xe_lpg_full_tiles = env_flag("B70_XE_LPG_FULL_TILES", true);
+        r.xe_lpg_q8_r4 = env_flag("B70_XE_LPG_Q8_R4", true);
+        r.xmx_prefill = env_flag("B70_XMX_PREFILL", true);
+        return r;
+    }();
+    GemvPlan p = latched;
+    p.xebit4 = xebit4_plan();
+    p.iquant_moe = iquant_moe_plan();
+    p.gguf_fast_esimd = gguf_fast_esimd_enabled();
     p.verify = verify_mode_on();
     return p;
 }

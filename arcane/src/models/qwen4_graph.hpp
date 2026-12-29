@@ -145,6 +145,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_ctx.hpp"
 #include "qwen35_vision.hpp"
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "iq3s_gu_stats_sink.hpp"
 #include "kernel_plan_config.hpp"
 #include "safetensors.hpp"
@@ -4809,7 +4810,7 @@ private:
                         for (int rows = 1; rows <= widths; ++rows) {
                             launch_hc_down_inject_silu(devs[r].q, down.type, down.ptr, rk.d_hc_xn, rk.d_hc_lo,
                                                        hw.fused_down_inject ? rk.d_hc_inject : nullptr,
-                                                       hc_lr, hc, hc_dim, rows);
+                                                       hc_lr, hc, hc_dim, rows, kernel_plan::gemv_runtime_plan());
                         }
                     });
                 }
@@ -6815,13 +6816,15 @@ private:
         }
         const std::optional<bool> fp16_pol = (w.type == GGML_IQ1_S) ? std::nullopt : std::optional<bool>(allow_fp16);
         if (!tile_q6_verify(w.type, rows)) {
-            ::b70::launch_gemm(q, w.type, w.ptr, x, y, n, k, rows, bias, add, reuse, wide, fp16_pol);
+            ::b70::launch_gemm(q, w.type, w.ptr, x, y, n, k, rows, bias, add, reuse, wide, fp16_pol,
+                               kernel_plan::gemv_runtime_plan(), ::b70::drafter_mode_on());
             return;
         }
         for (int off = 0; off < rows; off += ::b70::kVerifyChunkMax) {
             const int count = std::min(rows - off, ::b70::kVerifyChunkMax);
             ::b70::launch_gemm(q, w.type, w.ptr, x + size_t(off) * k, y + size_t(off) * n,
-                               n, k, count, bias, add, false, wide, fp16_pol);
+                               n, k, count, bias, add, false, wide, fp16_pol,
+                               kernel_plan::gemv_runtime_plan(), ::b70::drafter_mode_on());
         }
     }
 
@@ -6834,7 +6837,8 @@ private:
             launch_gemm(q, w, x, y, n, k, rows, bias, add, false, false, allow_fp16);
         } else {
             const std::optional<bool> fp16_pol = (w.type == GGML_IQ1_S) ? std::nullopt : std::optional<bool>(allow_fp16);
-            ::b70::launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, n, k, rows, reuse, bias, add, fp16_pol);
+            ::b70::launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, n, k, rows, reuse, bias, add, fp16_pol,
+                                          kernel_plan::gemv_runtime_plan(), ::b70::drafter_mode_on());
         }
     }
 
@@ -7139,9 +7143,8 @@ private:
         auto& pool = xmx_scratch_pool();
         {
             std::lock_guard<std::mutex> lk(pool.mu);
-            const auto dev = q.get_device();
-            const auto e = std::find_if(pool.entries.begin(), pool.entries.end(), [&](const auto& v) { return v.dev == dev; });
-            if (e == pool.entries.end() || reinterpret_cast<const sycl::half*>(e->p_buf) != plane || e->p_cap < need) return {};
+            const auto e = std::find_if(pool.entries.begin(), pool.entries.end(), [&](const auto& v) { return v->q == q; });
+            if (e == pool.entries.end() || reinterpret_cast<const sycl::half*>((*e)->p_buf) != plane || (*e)->p_cap < need) return {};
         }
         const Q8pRows a = q8p_rows_at(const_cast<sycl::half*>(plane) + off, k, M);
         prof_emit(qwen4_q8p::launch_quant(q, plane, a.x, a.scale, k, M));
@@ -7529,12 +7532,14 @@ private:
                 // Q8P kernel supports 16-row tiles with guarded tails, K % (8*256)
                 // == 0 and reserves at least 32*256 halves for SiLU at offset 0.
                 launch_hc_down_inject_silu_xmx_typed<GGML_Q8_0_P, 2, 4, true>(
-                    q, weight.ptr, hc_xn, rk.d_hc_lo, inject, hc_lr, hc, hc_dim, M, 8, reuse_xn_p, emit_lo);
+                    q, weight.ptr, hc_xn, rk.d_hc_lo, inject, hc_lr, hc, hc_dim, M, 8, reuse_xn_p, emit_lo,
+                    kernel_plan::gemv_runtime_plan());
                 return;
             }
             if (!full_rows) {
                 launch_hc_down_inject_silu_xmx(q, weight.type, weight.ptr, hc_xn, rk.d_hc_lo, inject,
-                                               hc_lr, hc, hc_dim, M, reuse_xn_p, emit_lo, !wide);
+                                               hc_lr, hc, hc_dim, M, reuse_xn_p, emit_lo, !wide,
+                                               kernel_plan::gemv_runtime_plan());
                 return;
             }
             // Match launch_hc_down_inject_silu_xmx for the unsliced prefill (full_rows >= 128,
@@ -7542,7 +7547,8 @@ private:
             const int splits = weight.type == GGML_BF16 ? 8 : (full_rows >= 1024 ? 2 : (full_rows >= 256 ? 4 : 8));
             auto launch = [&]<uint32_t T>() {
                 launch_hc_down_inject_silu_xmx_typed<T, 4, 4, true>(
-                    q, weight.ptr, hc_xn, rk.d_hc_lo, inject, hc_lr, hc, hc_dim, M, splits, reuse_xn_p, emit_lo);
+                    q, weight.ptr, hc_xn, rk.d_hc_lo, inject, hc_lr, hc, hc_dim, M, splits, reuse_xn_p, emit_lo,
+                    kernel_plan::gemv_runtime_plan());
             };
             switch (weight.type) {
                 case GGML_Q8_0_P: launch.template operator()<GGML_Q8_0_P>(); break;
@@ -7564,7 +7570,7 @@ private:
             if (can_fuse_di) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down_inject.nbytes));
                 launch_hc_down_inject_silu(q, hw.down_inject.type, hw.down_inject.ptr, hc_xn,
-                                           rk.d_hc_lo, hc_inj, hc_lr, hc, hc_dim, M);
+                                           rk.d_hc_lo, hc_inj, hc_lr, hc, hc_dim, M, kernel_plan::gemv_runtime_plan());
             } else if (can_fuse_di_xmx) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down_inject.nbytes));
                 down_xmx(hw.down_inject, hc_inj, want_up_p1);
@@ -7591,7 +7597,7 @@ private:
             if (can_fuse_d) {
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down.nbytes));
                 launch_hc_down_inject_silu(q, hw.down.type, hw.down.ptr, hc_xn,
-                                           rk.d_hc_lo, nullptr, hc_lr, hc, hc_dim, M);
+                                           rk.d_hc_lo, nullptr, hc_lr, hc, hc_dim, M, kernel_plan::gemv_runtime_plan());
             } else if (can_fuse_d_xmx) {
                 const bool emit_p1 = want_up_p1 && !want_inject;
                 ScopedProfSink _(pr, l_di, static_cast<double>(hw.down.nbytes));
@@ -7642,7 +7648,8 @@ private:
                     return CurPack::xebit_rotated;
                 }
             }
-            launch_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, cfg.n_embd, hc_lr, M);
+            launch_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, cfg.n_embd, hc_lr, M,
+                                  kernel_plan::gemv_runtime_plan());
             return CurPack::none;
         } else {
             if (!wide && up_p1_ready && hc == 4 && xmx_prefill_on && cfg.n_embd >= hc_lr) {
@@ -7651,7 +7658,8 @@ private:
                     ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0);
                     if (try_launch_esimd_xmx_hc_up_pre_mean_bf16(q, hw.up.type, hw.up.ptr, hc_xn, cur_out,
-                                                                 cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p_ok)) {
+                                                                 cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p_ok,
+                                                                 kernel_plan::gemv_runtime_plan())) {
                         return cur_p_ok ? CurPack::xmx_bf16 : CurPack::none;
                     }
                 } else if (Md >= 33 && want_xe_rot) {
@@ -7664,7 +7672,8 @@ private:
                                                    static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0 +
                                                    static_cast<double>(M) * cfg.n_embd * 2.0);
                         if (try_launch_esimd_xmx_hc_up_pre_mean_fwht(q, hw.up.type, hw.up.ptr, hc_xn, cur_out,
-                                                                     cfg.n_embd, hc_lr, M, cfg.had_seed)) {
+                                                                     cfg.n_embd, hc_lr, M, cfg.had_seed,
+                                                                     kernel_plan::gemv_runtime_plan())) {
                             return CurPack::xebit_rotated;
                         }
                     }
@@ -7673,7 +7682,8 @@ private:
                     ScopedProfSink _(pr, l_up, static_cast<double>(hw.up.nbytes) +
                                                static_cast<double>(M) * (static_cast<double>(hc_dim) + cfg.n_embd) * 4.0);
                     if (try_launch_esimd_xmx_hc_up_pre_mean(q, hw.up.type, hw.up.ptr, hc_xn, cur_out,
-                                                            cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p16_ok)) {
+                                                            cfg.n_embd, hc_lr, M, emit_cur_fp16, &cur_p16_ok,
+                                                            kernel_plan::gemv_runtime_plan(), ::b70::esimd_hc_up_enabled())) {
                         return cur_p16_ok ? CurPack::xmx_fp16 : CurPack::none;
                     }
                 }
@@ -7706,16 +7716,19 @@ private:
                 if (wide_lo) {
                     if (!try_launch_esimd_xmx_q8p_fp16<GGML_Q8_0_P, 2, 4, false, true>(
                             q, hw.up.ptr, reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(wide_lo),
-                            rk.d_hc_gate, nullptr, hc_dim, hc_lr, M, ((M + 15) / 16) * 16, false, 1)) {
+                            rk.d_hc_gate, nullptr, hc_dim, hc_lr, M, ((M + 15) / 16) * 16, false, 1,
+                            kernel_plan::gemv_runtime_plan())) {
                         // The generic up path owns P. Repack from the identical FP32 SiLU output.
                         launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 4, true>(
-                            q, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M);
+                            q, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, false,
+                            kernel_plan::gemv_runtime_plan());
                     }
                 } else if (wide_p1 && up_p1_ready) {
                     // Same in-order queue, no intervening scratch user. K=256,
                     // Mpad<=32, one plane. Acquiring this smaller P cannot grow it.
                     launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 4, true>(
-                        q, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, true);
+                        q, hw.up.ptr, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, nullptr, false, true,
+                        kernel_plan::gemv_runtime_plan());
                 } else if (try_q5k_prefill(q, rk.tree_active, hw.up, rk.d_hc_lo, rk.d_hc_gate, hc_dim, hc_lr, M, wide || wide_mtp)) {
                 } else if (!wide && Md >= 33) {
                     const bool reuse_lo_p = up_p1_ready && (hw.up.type != GGML_BF16);
@@ -7814,16 +7827,17 @@ private:
         static const bool xmx = env_flag("B70_XMX_PREFILL", true);
         if (!xmx || ::b70::dispatch_m(M) < 8 || ::b70::drafter_mode_on()) return false;
         if (w.type == GGML_F32 && (reinterpret_cast<uintptr_t>(w.ptr) & 15u)) return false;
+        const GemvPlan gemv_opts = kernel_plan::gemv_runtime_plan();
         auto project = [&]<uint32_t T>() {
             if (M > 32) {
                 if constexpr (T == GGML_BF16 || T == GGML_F32)
-                    launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, w.ptr, x, y, n, k, rows, 4);
-                else launch_gemm_xmx_dpas<T, 2, 4>(q, w.ptr, x, y, n, k, rows);
+                    launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, w.ptr, x, y, n, k, rows, 4, nullptr, false, false, gemv_opts);
+                else launch_gemm_xmx_dpas<T, 2, 4>(q, w.ptr, x, y, n, k, rows, nullptr, false, false, gemv_opts);
             } else {
                 auto tile = [&]<int MT>() {
                     if constexpr (T == GGML_F16)
-                        launch_gemm_xmx_dpas<T, MT, 2>(q, w.ptr, x, y, n, k, rows);
-                    else launch_gemm_xmx_dpas_ksplit<T, MT, 2>(q, w.ptr, x, y, n, k, rows, 8);
+                        launch_gemm_xmx_dpas<T, MT, 2>(q, w.ptr, x, y, n, k, rows, nullptr, false, false, gemv_opts);
+                    else launch_gemm_xmx_dpas_ksplit<T, MT, 2>(q, w.ptr, x, y, n, k, rows, 8, nullptr, false, false, gemv_opts);
                 };
                 if (M == 32) tile.template operator()<4>();
                 else if (M >= 16) tile.template operator()<2>();
@@ -8130,12 +8144,13 @@ private:
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_bf16_esimd(q, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
-                                  2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M);
+                                  2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M, kernel_plan::gemv_runtime_plan());
         } else if (can_fuse_qkv_xmx && !split_q8p) {
             ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes));
             launch_qkv_xmx_shared(q, lw.wq.type, lw.wq.ptr, lw.wk.ptr, lw.wv.ptr,
                                   rk.d_cur, rk.d_qfull, rk.d_k, rk.d_v,
-                                  2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M, q_reuse, !wide);
+                                  2 * q_dim_loc, kv_dim_loc, cfg.n_embd, M, q_reuse, !wide,
+                                  kernel_plan::gemv_runtime_plan());
         } else if (lw.wq.type == GGML_XEBIT4 && lw.wk.type == GGML_XEBIT4 && lw.wv.type == GGML_XEBIT4) {
             const bool can_fuse_xebit4_qkv = !kv_only && Md <= 6 && (2 * q_dim_loc) % 32 == 0 &&
                 kv_dim_loc % 32 == 0 && cfg.n_embd % 64 == 0;
@@ -9060,17 +9075,20 @@ private:
                     if (!(hv_local == 32 && wide_verify_p3(q, M, wide, lw.w_ba, GGML_Q8_0_P, 64, 2048) && cfg.n_embd == 2048 &&
                           qwen4_wvp::launch_beta_alpha(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a, beta_buf, g_buf, M)))
                     launch_gdn_beta_alpha_fused(q, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
-                                                beta_buf, g_buf, hv_local, cfg.n_embd, M, lw.w_ba.type);
+                                                beta_buf, g_buf, hv_local, cfg.n_embd, M, lw.w_ba.type,
+                                                kernel_plan::gemv_runtime_plan());
                 }
             } else if (can_fuse_ba_bf16_xmx) {
                 ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes) + static_cast<double>(M) * hv_local * 16.0);
                 launch_gdn_beta_alpha_xmx(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, lw.ssm_dt_bias, lw.ssm_a,
-                                          beta_buf, g_buf, hv_local, cfg.n_embd, M, /*reuse_p=*/false);
+                                          beta_buf, g_buf, hv_local, cfg.n_embd, M, /*reuse_p=*/false,
+                                          kernel_plan::gemv_runtime_plan());
             } else {
                 {
                     ScopedProfSink _(pr, "gdn_beta_alpha", static_cast<double>(lw.w_ba.nbytes));
                     if (!(!wide && Md >= 33 && lw.w_ba.type == GGML_Q8_0_P &&
-                          try_launch_gdn_beta_alpha_xmx_esimd(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M))) {
+                          try_launch_gdn_beta_alpha_xmx_esimd(q, lw.w_ba.type, lw.w_ba.ptr, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M,
+                                                              kernel_plan::gemv_runtime_plan()))) {
                         launch_gemm(q, lw.w_ba, rk.d_cur, rk.d_ba_raw, 2 * hv_local, cfg.n_embd, M);
                     }
                 }
@@ -9899,7 +9917,8 @@ private:
                     ScopedProfSink _(pr, l_sgu, sgu_b);
                     launch_shexp_gate_up_swiglu_xmx(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr,
                                                     lw.fused_shexp_gu ? nullptr : lw.w_up_shexp.ptr,
-                                                    rk.d_cur, rk.d_act, sff, cfg.n_embd, M, /*reuse_p=*/((M % 32) == 0), true);
+                                                    rk.d_cur, rk.d_act, sff, cfg.n_embd, M, /*reuse_p=*/((M % 32) == 0), true,
+                                                    kernel_plan::gemv_runtime_plan());
                 } else if (lw.fused_shexp_gu) {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
@@ -9979,7 +9998,8 @@ private:
                     const int bulk = M - tail;
                     qwen4_wide::launch_router_logits(q, lw.w_router.ptr, rk.d_cur, rk.d_router_logits, bulk);
                     if (tail) launch_gemv_kpar<GGML_BF16>(q, lw.w_router.ptr, rk.d_cur + bulk * 2048,
-                                                          rk.d_router_logits + bulk * 256, 256, 2048, tail);
+                                                          rk.d_router_logits + bulk * 256, 256, 2048, tail, nullptr, false,
+                                                          kernel_plan::gemv_runtime_plan());
                 }
                 const sycl::nd_range<1> range(M * 16, 16);
                 if (eff_top_k == 6)
@@ -10070,7 +10090,7 @@ private:
                 } else {
                     launch_moe_down_reduce(
                         q, down.type, down.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                        M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
+                        M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, false, kernel_plan::gemv_runtime_plan());
                 }
             };
             // Shared-expert gate/up of an XeBit4 layer right after the routed gate/up, which left FWHT(d_cur) in x_rot_f32.
@@ -10133,10 +10153,12 @@ private:
                             iq3s_gu_stats_sink());
                     } else if (wide) {
                         launch_moe_gate_up_act_scalar(q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
-                                                      rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
+                                                      rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
+                                                      kernel_plan::gemv_runtime_plan());
                     } else {
                         launch_moe_gate_up_act(q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
-                                               rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, true);
+                                               rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, true,
+                                               kernel_plan::gemv_runtime_plan());
                     }
                 }
                 auto* storage = rk.kquant_moe_storage;
@@ -10274,7 +10296,8 @@ private:
                     {
                         launch_moe_ffn_xebit4_xmx(q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr,
                             rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, p_out,
-                            M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count, wide_rot);
+                            M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count, wide_rot,
+                            kernel_plan::gemv_runtime_plan());
                     }
                 } else {
                     // Same two calls as launch_moe_ffn(exact_fp32=true), with separate
@@ -10343,7 +10366,8 @@ private:
                     launch_moe_gate_up_act(q, lw.w_gate_exps.type, false,
                                            lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr,
                                            rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
-                                           M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
+                                           M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, false,
+                                           kernel_plan::gemv_runtime_plan());
                 }
                 // For XeBit4 M<=7: run fused shared-expert Gate+Up+SwiGLU immediately while x_rot_f32 holds FWHT(d_cur)!
                 try_shexp_dpas_gu(lw.fused_moe_gu && lw.w_gate_exps.type == GGML_XEBIT4 ? &lw.w_gate_exps : nullptr);
@@ -10368,7 +10392,8 @@ private:
                             launch_moe_down_reduce(q, lw.w_down_exps.type, lw.w_down_exps.ptr,
                                                    rk.d_moe_act + pair * l_ff, rk.d_exp_ids + pair, rk.d_exp_wts + pair,
                                                    p_out + size_t(off) * cfg.n_embd, std::min(tile, M - off), eff_top_k,
-                                                   cfg.n_embd, l_ff, false, e_lo, e_hi);
+                                                   cfg.n_embd, l_ff, false, e_lo, e_hi, false,
+                                                   kernel_plan::gemv_runtime_plan());
                         }
                     }
                 }
@@ -10434,7 +10459,8 @@ private:
                                rk.d_cur, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, p_out,
                                M, eff_top_k, l_ff, cfg.n_embd, false, e_lo, e_hi, cfg.expert_count,
                                /*exact_fp32=*/(wide || iq1s_exact),
-                               /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide));
+                               /*reuse_rot_f16=*/(cur_pack == CurPack::xebit_rotated && !wide),
+                               kernel_plan::gemv_runtime_plan());
                 }
                 }
             }
@@ -10472,12 +10498,13 @@ private:
                           qwen4_wvp::launch_gate_up(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act, M)))
                     launch_shexp_gate_up_swiglu(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr,
                                                 lw.fused_shexp_gu ? nullptr : lw.w_up_shexp.ptr,
-                                                rk.d_cur, rk.d_act, sff, cfg.n_embd, M);
+                                                rk.d_cur, rk.d_act, sff, cfg.n_embd, M, kernel_plan::gemv_runtime_plan());
                 } else if (!shexp_gu_done && can_fuse_sgu_xmx) {
                     ScopedProfSink _(pr, l_sgu, sgu_bytes);
                     launch_shexp_gate_up_swiglu_xmx(q, lw.w_gate_shexp.type, lw.w_gate_shexp.ptr,
                                                     lw.fused_shexp_gu ? nullptr : lw.w_up_shexp.ptr,
-                                                    rk.d_cur, rk.d_act, sff, cfg.n_embd, M, false, !wide);
+                                                    rk.d_cur, rk.d_act, sff, cfg.n_embd, M, false, !wide,
+                                                    kernel_plan::gemv_runtime_plan());
                 } else if (!shexp_gu_done && lw.fused_shexp_gu) {
                     {
                         ScopedProfSink _(pr, l_sgu, static_cast<double>(lw.w_gate_shexp.nbytes));
@@ -10717,7 +10744,8 @@ private:
                 if (!use_mtp_res && B_out >= 24 && B_out <= 32 && lm_w.type == GGML_Q8_0_P && !lm_w.dense_dpas_repacked &&
                     lm_w.N == v_cnt && lm_w.K == cfg.n_embd && aligned_hc(lm_w.ptr) && aligned_hc(rk.d_logits) &&
                     use_wide_fast_ops(q, B_out, wide)) {
-                    launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 8, true>(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out);
+                    launch_gemm_xmx_dpas<GGML_Q8_0_P, 2, 8, true>(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out,
+                                                                  nullptr, false, false, kernel_plan::gemv_runtime_plan());
                 } else if (!use_mtp_res && lm_w.type == GGML_Q6_K && lm_w.dense_dpas_repacked && lm_w.N == v_cnt &&
                            v_cnt % 16 == 0 && lm_w.K == 2048 && aligned_hc(lm_w.ptr) && aligned_hc(rk.d_logits) &&
                            use_wide_gguf_ops(q, B_out, wide) && wide_q8_scratch(q)) {
@@ -12469,9 +12497,10 @@ private:
                 if (ple_xmx_on && quality_mode != QualityMode::Lossless && wide_verify_xmx_base(q, M, wide) && ple_emb_dim % 32 == 0 &&
                     ple_bf16(lw.ple_key, hc_dim) && ple_bf16(lw.ple_value, cfg.n_embd)) {
                     ScopedProfSink _(pr, "ple_key_val", static_cast<double>(lw.ple_key.nbytes + lw.ple_value.nbytes));
-                    launch_gemm_xmx_dpas<GGML_BF16, 2, 8>(q, lw.ple_key.ptr, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M);
+                    launch_gemm_xmx_dpas<GGML_BF16, 2, 8>(q, lw.ple_key.ptr, rk.d_ple_emb, rk.d_ple_key, hc_dim, ple_emb_dim, M,
+                                                          nullptr, false, /*reuse_p=*/false, kernel_plan::gemv_runtime_plan());
                     launch_gemm_xmx_dpas<GGML_BF16, 2, 8>(q, lw.ple_value.ptr, rk.d_ple_emb, rk.d_ple_val, cfg.n_embd, ple_emb_dim, M,
-                                                          nullptr, false, /*reuse_p=*/true);
+                                                          nullptr, false, /*reuse_p=*/true, kernel_plan::gemv_runtime_plan());
                 } else
 #endif
                 {

@@ -14,6 +14,7 @@
 #include "gguf.hpp"
 #include "../src/models/muse_glimmer_q4k_raw_fast.hpp"
 #ifdef B70_TEST_REAL_GEMM
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 #endif
 
@@ -212,9 +213,13 @@ namespace {
 #ifdef B70_TEST_REAL_GEMM
 void reference(sycl::queue& q, const uint8_t* w, const float* x, float* y, int M, int N, int K, bool add = false) {
     b70::VerifyScope verify;
-    b70::launch_gemm(q, T, w, x, y, N, K, M, nullptr, add);
+    b70::launch_gemm(q, T, w, x, y, N, K, M, nullptr, add, false, false, std::nullopt,
+                     b70::kernel_plan::gemv_runtime_plan());
 }
-void bench_reference(sycl::queue& q, const uint8_t* w, const float* x, float* y, int M, int N, int K) { b70::launch_gemm(q, T, w, x, y, N, K, M); }
+void bench_reference(sycl::queue& q, const uint8_t* w, const float* x, float* y, int M, int N, int K) {
+    b70::launch_gemm(q, T, w, x, y, N, K, M, nullptr, false, false, false, std::nullopt,
+                     b70::kernel_plan::gemv_runtime_plan());
+}
 constexpr const char* kReference = "launch_gemm";
 #else
 // With the split of M of launch_gemm: 16, 8, and here 4 and 1.
@@ -619,7 +624,10 @@ void test_exact(sycl::queue& q, bool quick) {
             const Dev<float> x(q, make_x(M, s.K, 123 + M, false));
             const size_t n = size_t(M) * s.N;
             const auto ex = run(q, n, [&](float* y) { check(q4k::launch_exact_fp32(q, T, c.perm.p, x.p, y, M, s.N, s.K), "exact launch"); });
-            const auto raw_xmx = run(q, n, [&](float* y) { b70::launch_gemm(q, T, c.w.p, x.p, y, s.N, s.K, M); });
+            const auto raw_xmx = run(q, n, [&](float* y) {
+                b70::launch_gemm(q, T, c.w.p, x.p, y, s.N, s.K, M, nullptr, false, false, false, std::nullopt,
+                                 b70::kernel_plan::gemv_runtime_plan());
+            });
             double d2 = 0, r2 = 0;
             for (size_t i = 0; i < n; ++i) {
                 const double d = double(ex[i]) - double(raw_xmx[i]);

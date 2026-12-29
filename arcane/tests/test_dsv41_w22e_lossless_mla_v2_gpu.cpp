@@ -2,6 +2,7 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include "xe2_dsv41_attn.hpp"
 #endif
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_lossless_mla_fast.hpp"
 
 #include <array>
@@ -26,11 +27,11 @@ int main() {
     size_t checks = 0;
     auto req = [&](bool ok, const char* msg) { ++checks; check(ok, msg); };
     unsetenv("B70_DSV41_LOSSLESS_MLA_W22E");
-    req(lossless_mla_w22e_enabled(), "w22e env unset -> true");
+    req(lossless_mla_w22e_enabled(b70::kernel_plan::dsv41_plan()), "w22e env unset -> true");
     setenv("B70_DSV41_LOSSLESS_MLA_W22E", "0", 1);
-    req(!lossless_mla_w22e_enabled(), "w22e env 0 -> false");
+    req(!lossless_mla_w22e_enabled(b70::kernel_plan::dsv41_plan()), "w22e env 0 -> false");
     setenv("B70_DSV41_LOSSLESS_MLA_W22E", "1", 1);
-    req(lossless_mla_w22e_enabled(), "w22e env 1 -> true");
+    req(lossless_mla_w22e_enabled(b70::kernel_plan::dsv41_plan()), "w22e env 1 -> true");
     unsetenv("B70_DSV41_LOSSLESS_MLA_W22E");
     alignas(16) unsigned char qbuf[16]{};
     alignas(16) unsigned char cbuf[16]{};
@@ -152,7 +153,7 @@ int main(int argc, char** argv) try {
                 RawWindowCache fcache{ring_fast.p, kRingHalfs * sizeof(sycl::half)};
                 const bool launched = try_launch_attend_and_update_window_lossless_fast(
                     q, fcache, query.p, kv.p, sinks.p, comp_p, topk_p, k_sel, pos0, M, ratio, scratch_fast.p,
-                    out_fast.p, true);
+                    out_fast.p, true, b70::kernel_plan::dsv41_plan());
                 require_ok(launched, "try_launch must succeed for M>=16 with W22E=1");
                 exact(want_out, out_fast.read(out_n), "W22E out M=" + std::to_string(M));
                 exact(want_ring, ring_fast.read(kRingHalfs), "W22E ring M=" + std::to_string(M));

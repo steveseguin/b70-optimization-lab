@@ -15,6 +15,7 @@
 #include "muse_glimmer_dflash.hpp"
 #include "muse_glimmer_multislot.hpp"
 #include "muse_glimmer_fp4_kv.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 #if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "xe_lpg_muse_tiles.hpp"
@@ -4898,7 +4899,7 @@ private:
 #ifndef B70_XE_LPG
         if (w.type == GGML_Q4_K && uniform_prefill_ && !verify_mode_on() && M > 32)
             return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(
-                queue, w.ptr, src, dst, w.N, w.K, M, nullptr, false, same_input);
+                queue, w.ptr, src, dst, w.N, w.K, M, nullptr, false, same_input, kernel_plan::gemv_runtime_plan());
 #endif
 #ifndef B70_XE_LPG
         if (w.type == GGML_Q2_0) {
@@ -4915,7 +4916,8 @@ private:
 #endif
         // Lossless keeps IQ3_S / IQ4_XS off the kernels that round the activations to one 16-bit plane (from 64 rows). No other type reads this.
         launch_gemm(queue, w.type, w.ptr, src, dst, w.N, w.K, M, nullptr, false, false, false,
-                    quality_.mode == QualityMode::Lossless ? std::optional<bool>(false) : std::nullopt);
+                    quality_.mode == QualityMode::Lossless ? std::optional<bool>(false) : std::nullopt,
+                    kernel_plan::gemv_runtime_plan(), drafter_mode_on());
     }
 
     // The fused small kernels repeat each replaced kernel's arithmetic and

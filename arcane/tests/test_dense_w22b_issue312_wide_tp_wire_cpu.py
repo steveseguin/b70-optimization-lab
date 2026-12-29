@@ -24,10 +24,12 @@ def extract(tmp):
     # Keep the peer load and sum implementation. Only the SYCL kernel properties are device-specific.
     kernel = section(tp, "template <int TP, class Wire = float>\nstruct TpP2pReduceF32Kernel", "// srcs[k]")
     (tmp / "peer.inc").write_text(kernel.replace(method(kernel, "auto get("), ""))
+    tail = section(dense, "void validate_input_tokens(", "\n};\n\n} // namespace b70")
+    wrapper = section(tail, "    // Hides ::b70::launch_gemm in this class", "    }\n")
     (tmp / "graph.inc").write_text("\n".join([
         section(dense, "bool supports_prompt_lookup()", "    // ckpt_digest"),
         section(dense, "void reset()", "    size_t total_vram_bytes()"),
-        section(dense, "void validate_input_tokens(", "\n};\n\n} // namespace b70"),
+        tail.replace(wrapper + "    }\n", ""),
     ]))
     # Use the constructor's real P2P storage request and host allocation, omitting logging.
     (tmp / "init.inc").write_text(

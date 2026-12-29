@@ -6,6 +6,12 @@
 
 namespace b70 {
 
+// Forward declarations for optional non-owning runtime pool/stats pointers on GemvPlan.
+struct XmxScratchPool;
+struct MoeScratchPool;
+struct XeBit4ScratchPool;
+namespace iquant_detail { struct iq3s_gu_stats; }
+
 // XMX FlashAttention prefill (kernels/attention/xe2_gqa_fa_xmx_ext.hpp).
 struct GqaFaXmxPlan {
     bool fa_xmx = true;   // B70_FA_XMX: the whole family
@@ -113,6 +119,50 @@ struct OpsDispatchPlan {
     QsaPlan qsa{};
     bool verify = false;             // the caller runs inside a VerifyScope: build the plan again for every launch
     // Row count for kernel-family selection, as dispatch_m().
+    constexpr int family_rows(int M) const noexcept { return (verify && M > 1) ? 1 : M; }
+};
+
+// Dispatch options and optional runtime pools/stats for kernels/dpas/xe2_gemv.hpp.
+// All 23 B70_* switches match their original env_flag / env_int defaults and latched process lifetime.
+// Non-owning pointers stay null in host-only builds and are populated by kernel_plan::gemv_runtime_plan().
+struct GemvPlan {
+    bool df2_esimd_m8 = true;       // B70_DF2_ESIMD_M8
+    bool esimd_decode = true;       // B70_ESIMD_DECODE
+    bool esimd_gdn_ba = true;       // B70_ESIMD_GDN_BA
+    bool esimd_hc_up_bf16 = true;   // B70_ESIMD_HC_UP_BF16
+    bool esimd_moe_down = true;     // B70_ESIMD_MOE_DOWN
+    bool esimd_xmx = true;          // B70_ESIMD_XMX
+    bool hc_down_q8p_fast = true;   // B70_HC_DOWN_Q8P_FAST
+    bool iq3s_xmx_wide = true;      // B70_IQ3S_XMX_WIDE
+    bool iq4xs_dec_fast = true;     // B70_IQ4XS_DEC_FAST
+    bool iq_dense_fast = true;      // B70_IQ_DENSE_FAST
+    bool iq_xmx_fast = true;        // B70_IQ_XMX_FAST
+    bool iq_xmx_wide = true;        // B70_IQ_XMX_WIDE
+    int moe_mt = 0;                 // B70_MOE_MT
+    int moe_small_m_max = 32;       // B70_MOE_SMALL_M_MAX
+    int moe_small_n_nsg = 4;        // B70_MOE_SMALL_N_NSG
+    bool moe_xmx = true;            // B70_MOE_XMX
+    bool rx_verify_wide = true;     // B70_RX_VERIFY_WIDE
+    int simd_wide_max = 32;         // B70_SIMD_WIDE_MAX
+    int xebit4_moe_mt = 0;          // B70_XEBIT4_MOE_MT
+    int xebit4_xmx_nt2 = 2;         // B70_XEBIT4_XMX_NT2 (0=off, 1=MT4+NT2, 2=MT8+NT2)
+    bool xe_lpg_full_tiles = true;  // B70_XE_LPG_FULL_TILES
+    bool xe_lpg_q8_r4 = true;       // B70_XE_LPG_Q8_R4
+    bool xmx_prefill = true;        // B70_XMX_PREFILL
+
+    // Composed plans used by xe2_gemv.hpp when delegating to sibling env-free headers.
+    XeBit4Plan xebit4{};
+    IquantMoePlan iquant_moe{};
+    bool gguf_fast_esimd = true;    // B70_GGUF_FAST_ESIMD
+    bool verify = false;            // VerifyScope state (refreshed per call)
+
+    // Optional non-owning runtime pool/stats pointers (SYCL-free here).
+    XmxScratchPool* xmx_pool = nullptr;
+    MoeScratchPool* moe_pool = nullptr;
+    XeBit4ScratchPool* xebit4_pool = nullptr;
+    iquant_detail::iq3s_gu_stats* iq3s_gu_stats = nullptr;
+
+    // Row count for kernel-family selection, matching dispatch_m().
     constexpr int family_rows(int M) const noexcept { return (verify && M > 1) ? 1 : M; }
 };
 

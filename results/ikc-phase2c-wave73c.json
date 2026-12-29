@@ -1,0 +1,357 @@
+{
+  "wave": "Wave-73C",
+  "phase": "IKC Phase 2C",
+  "date_utc": "2026-12-29",
+  "host": "steve-TURIND8-2L2T",
+  "base_commit": "08dc11a1c74aa886535c8087fe31f2c225d85fc3",
+  "models": {
+    "opus": "W73C",
+    "kimi": "W73C",
+    "astra": "W73C",
+    "carbon": "W73C"
+  },
+  "playbook": "no-change(IKC Phase 2C env/mutable allowlist retirement 12->0 / 2->0, GemvPlan+Dsv41Plan extraction, Astra 0/9/4 fixes)",
+  "env_check": {
+    "ok": true,
+    "scanned": 65,
+    "total_env_headers": 0,
+    "direct_getenv": 0,
+    "direct_any": 0,
+    "transitive_only": 0,
+    "mutable_sites": 0,
+    "violations": [],
+    "stale_allowlist": [],
+    "prev_env_headers": 12,
+    "prev_mutable_sites": 2
+  },
+  "stage3a_dsv41_demotions": 0,
+  "video_edits": 0,
+  "binaries": {
+    "b70_engine": {
+      "sha256": "1f47c2d67104b418a9e6c4774c6c1f72443cbd2910546b4e6868d84071fb398b",
+      "baseline_sha256": "0494df32406b54bc4c29a2fe6b9704bd846f7f29bfa80e223d65243a4b1261a8",
+      "images": 71,
+      "kernels": 6423,
+      "spills": 6,
+      "private_kernels": 19,
+      "thread_buffer_kernels": 31,
+      "new_or_changed": []
+    },
+    "arcane_ltx25": {
+      "sha256": "b5f584fbcaa7dfc58d1f355d5853ad85833af7751c60ee38e50b4a79ca38112b",
+      "images": 59,
+      "kernels": 59,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "arcane_minimax_h3": {
+      "sha256": "cdc3ee895e7e530c0172de5c5f0b4801e8d49c63ff335dce2ae97a956b1635ef",
+      "images": 56,
+      "kernels": 56,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "arcane_tokenizer": {
+      "sha256": "e3fac7e64aa716104879c24123fc1a67f76cfcfdbd95ee268163d0fffec3d99d"
+    }
+  },
+  "gpu_gate_card4": {
+    "pre_journal": {
+      "faults": 1,
+      "errs": 0
+    },
+    "families": {
+      "dense": {
+        "expected_sha": "75e33eabdad84876a1b0efd2b1785047fcde7778ecb07e209110168fdb3a497f",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "dense_baseline_prof0",
+          "rc": 0,
+          "wall_s": 9.705,
+          "tokens_sha256": "75e33eabdad84876a1b0efd2b1785047fcde7778ecb07e209110168fdb3a497f",
+          "prefill_line": "PREFILL 5 tok in 122.27 ms (40.9 tok/s)",
+          "decode_line": "DECODE  64 tok in 352.72 ms (178.61 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "dense_cand_prof0",
+          "rc": 0,
+          "wall_s": 9.05,
+          "tokens_sha256": "75e33eabdad84876a1b0efd2b1785047fcde7778ecb07e209110168fdb3a497f",
+          "prefill_line": "PREFILL 5 tok in 95.59 ms (52.3 tok/s)",
+          "decode_line": "DECODE  64 tok in 351.99 ms (178.98 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      },
+      "qwen4": {
+        "expected_sha": "245b03662ed73f49fcbcac72b145d67cf79b051fc9b0197a0c07881a7da807df",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "qwen4_baseline_prof0",
+          "rc": 0,
+          "wall_s": 13.752,
+          "tokens_sha256": "245b03662ed73f49fcbcac72b145d67cf79b051fc9b0197a0c07881a7da807df",
+          "prefill_line": "PREFILL 5 tok in 17.49 ms (285.9 tok/s)",
+          "decode_line": "DECODE  64 tok in 268.12 ms (234.97 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=23, tok/step=2.74, accept=40/104 (38.5%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "qwen4_cand_prof0",
+          "rc": 0,
+          "wall_s": 13.269,
+          "tokens_sha256": "245b03662ed73f49fcbcac72b145d67cf79b051fc9b0197a0c07881a7da807df",
+          "prefill_line": "PREFILL 5 tok in 13.60 ms (367.5 tok/s)",
+          "decode_line": "DECODE  64 tok in 261.92 ms (240.53 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=23, tok/step=2.74, accept=40/104 (38.5%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      },
+      "inkling2": {
+        "expected_sha": "83cbd502fc31cf4026eace1277c5a8d9620fb5b41a209df3cb797c67d13f5552",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "inkling2_baseline_prof0",
+          "rc": 0,
+          "wall_s": 65.44,
+          "tokens_sha256": "83cbd502fc31cf4026eace1277c5a8d9620fb5b41a209df3cb797c67d13f5552",
+          "prefill_line": "PREFILL 5 tok in 54.92 ms (91.0 tok/s)",
+          "decode_line": "DECODE  64 tok in 587.66 ms (107.21 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=33, avg_nd=2.58, tok/step=1.91, accept=30/85 (35.3%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "inkling2_cand_prof0",
+          "rc": 0,
+          "wall_s": 65.531,
+          "tokens_sha256": "83cbd502fc31cf4026eace1277c5a8d9620fb5b41a209df3cb797c67d13f5552",
+          "prefill_line": "PREFILL 5 tok in 47.45 ms (105.4 tok/s)",
+          "decode_line": "DECODE  64 tok in 578.36 ms (108.93 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=33, avg_nd=2.58, tok/step=1.91, accept=30/85 (35.3%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      },
+      "muse_glimmer": {
+        "expected_sha": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "muse_glimmer_baseline_prof0",
+          "rc": 0,
+          "wall_s": 7.842,
+          "tokens_sha256": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+          "prefill_line": "PREFILL 6 tok in 129.96 ms (46.2 tok/s)",
+          "decode_line": "DECODE  64 tok in 802.50 ms (78.51 tok/s) [kv=f16, tp=1, slots=1, dflash2=3, steps=17, tok/step=3.71, accept=46/48 (95.8%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "muse_glimmer_cand_prof0",
+          "rc": 0,
+          "wall_s": 7.773,
+          "tokens_sha256": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+          "prefill_line": "PREFILL 6 tok in 116.51 ms (51.5 tok/s)",
+          "decode_line": "DECODE  64 tok in 789.92 ms (79.76 tok/s) [kv=f16, tp=1, slots=1, dflash2=3, steps=17, tok/step=3.71, accept=46/48 (95.8%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      },
+      "mla_moe": {
+        "expected_sha": "0eae37e6d0278c6b931a6840b60db65e7c101f093d9d8618c9dcd56ebf1176cd",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "mla_moe_baseline_prof0",
+          "rc": 0,
+          "wall_s": 95.92,
+          "tokens_sha256": "0eae37e6d0278c6b931a6840b60db65e7c101f093d9d8618c9dcd56ebf1176cd",
+          "prefill_line": "PREFILL 5 tok in 295.82 ms (16.9 tok/s)",
+          "decode_line": "DECODE  64 tok in 629.05 ms (100.15 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "mla_moe_cand_prof0",
+          "rc": 0,
+          "wall_s": 95.952,
+          "tokens_sha256": "0eae37e6d0278c6b931a6840b60db65e7c101f093d9d8618c9dcd56ebf1176cd",
+          "prefill_line": "PREFILL 5 tok in 251.67 ms (19.9 tok/s)",
+          "decode_line": "DECODE  64 tok in 629.44 ms (100.09 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      }
+    },
+    "smokes": {
+      "dense_esimd_decode0": {
+        "label": "dense_esimd_decode0",
+        "rc": 0,
+        "wall_s": 8.774,
+        "tokens_sha256": "1be957d29a9b45490d5d219d6ca06e6c44fa2760726d3d5f01db574c1df8f653",
+        "prefill_line": "PREFILL 5 tok in 97.33 ms (51.4 tok/s)",
+        "decode_line": "DECODE  16 tok in 79.69 ms (188.22 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      },
+      "qwen4_xmx_prefill0": {
+        "label": "qwen4_xmx_prefill0",
+        "rc": 0,
+        "wall_s": 13.216,
+        "tokens_sha256": "24279fa6c2d8e81ad97c933f91c5e1587d60a707f3c23422c957946d314bfec3",
+        "prefill_line": "PREFILL 5 tok in 14.10 ms (354.6 tok/s)",
+        "decode_line": "DECODE  16 tok in 68.47 ms (219.06 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=5, tok/step=3.00, accept=10/29 (34.5%), mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      },
+      "qwen4_moe_xmx0": {
+        "label": "qwen4_moe_xmx0",
+        "rc": 0,
+        "wall_s": 13.121,
+        "tokens_sha256": "24279fa6c2d8e81ad97c933f91c5e1587d60a707f3c23422c957946d314bfec3",
+        "prefill_line": "PREFILL 5 tok in 14.29 ms (349.9 tok/s)",
+        "decode_line": "DECODE  16 tok in 67.08 ms (223.63 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=5, tok/step=3.00, accept=10/29 (34.5%), mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      },
+      "inkling2_iq_dense_fast0": {
+        "label": "inkling2_iq_dense_fast0",
+        "rc": 0,
+        "wall_s": 64.893,
+        "tokens_sha256": "e6984dc904be8179dd13e4e4a9a0ec707907a0018b7c5a35f90504e57bab06e6",
+        "prefill_line": "PREFILL 5 tok in 47.64 ms (104.9 tok/s)",
+        "decode_line": "DECODE  16 tok in 146.03 ms (102.72 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=9, avg_nd=1.33, tok/step=1.67, accept=6/12 (50.0%), mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      },
+      "inkling2_iq4xs_dec_fast0": {
+        "label": "inkling2_iq4xs_dec_fast0",
+        "rc": 0,
+        "wall_s": 64.921,
+        "tokens_sha256": "e6984dc904be8179dd13e4e4a9a0ec707907a0018b7c5a35f90504e57bab06e6",
+        "prefill_line": "PREFILL 5 tok in 47.27 ms (105.8 tok/s)",
+        "decode_line": "DECODE  16 tok in 145.82 ms (102.86 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=9, avg_nd=1.33, tok/step=1.67, accept=6/12 (50.0%), mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      }
+    },
+    "ok": true,
+    "post_journal": {
+      "faults": 1,
+      "errs": 0
+    },
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "TOTAL_NEW_JOURNAL_ERRORS": 0
+  },
+  "astra_xhigh_audit": {
+    "verdict_before_fixes": "BLOCK",
+    "p0": 0,
+    "p1": 9,
+    "p2": 4,
+    "fixed": [
+      "P1-1",
+      "P1-2",
+      "P1-3",
+      "P1-4",
+      "P1-5",
+      "P1-6",
+      "P1-7",
+      "P1-8",
+      "P1-9",
+      "P2-3",
+      "P2-4"
+    ],
+    "documented_notes": {
+      "P2-1": "Earlier env latching on first GemvPlan/Dsv41Plan construction instead of lazy per-path latching; tested explicitly in test_ikc_phase2c_plan_config_cpu.cpp.",
+      "P2-2": "Inherited same-queue concurrent submission risk in xmx_scratch_pool/moe_scratch_pool/qwen4_graph; safe under existing single-submitter-per-queue ownership."
+    }
+  },
+  "carbon_pro_dod_audit": {
+    "verdict_before_fixes": "BLOCK",
+    "p0": 0,
+    "p1": 1,
+    "p2": 2,
+    "fixed_test_and_doc_only": [
+      "P1-1: test_muse_2d_q8p_int8_gpu.cpp 5 remaining VerifyScope launch_gemm sites now pass gemv_runtime_plan() (:566, :625, :638, :656, :932)",
+      "P2-A: test_dsv41_w22l_q5k_shexp_decode_gpu.cpp ref_m1 calls now pass dplan (:170, :176)",
+      "P2-B: arcane_tokenizer e3fac7e6 provenance corrected (matches Wave-72/73A/73B, differs from v2.8 79456a42)"
+    ],
+    "engine_rebuild_required": false
+  },
+  "static_gates": {
+    "env_check_strict": "65/0/0/0/0",
+    "env_check_no_allowlist": "65/0/0/0/0",
+    "g0_validate": "4/4",
+    "test_ikc_lints": "12/12",
+    "test_ikc_phase0a_negatives": "120/120",
+    "lint_core": "0 errors",
+    "test_tu_decoupling": "2/2",
+    "analyze_arcane_tu_coupling": "0 violations, 10 known",
+    "test_analyze_arcane_tu_coupling": "24/24",
+    "test_arcane_kernel_gate": "10/10",
+    "test_w26i_prefill_fusion_guards": "37/37",
+    "test_w26k_xb_selector_guards": "37/37",
+    "test_dsv41_w46_cpu": "10/10",
+    "test_dsv41_w48_cpu": "8/8",
+    "test_dsv41_w49_cpu": "19/19",
+    "test_ikc_phase2c_plan_config_cpu": "checks=332 failures=0 isolated_cases=294 (ASan+UBSan+LSan)",
+    "test_deepseek41_dspark_verify_cap_cpu": "2520 passed",
+    "check_doc_links": "498 docs, 0 new broken links"
+  }
+}

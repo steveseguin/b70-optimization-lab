@@ -3,6 +3,7 @@
 //   (host-only, -DB70_SHARED_HOST_ONLY=1)   policy, env toggle B70_DSV41_LOSSLESS_MLA_W22I checks
 //   --parity                                 618 cases memcmp == 0 (out & ring) vs shipped V2<24> on Card 4
 //   --bench base|cand                        cold-DRAM (>= 256 MiB ring) timing across M=16..512, ratio=0..2
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_dsv41_lossless_mla_fast.hpp"
 
@@ -30,7 +31,7 @@ void require_ok(bool ok, const std::string& msg) {
 void host_checks() {
     const char* env = std::getenv("B70_DSV41_LOSSLESS_MLA_W22I");
     const bool expect_on = !(env && std::strcmp(env, "0") == 0);
-    require_ok(lossless_mla_w22i_enabled() == expect_on, "env B70_DSV41_LOSSLESS_MLA_W22I");
+    require_ok(lossless_mla_w22i_enabled(b70::kernel_plan::dsv41_plan()) == expect_on, "env B70_DSV41_LOSSLESS_MLA_W22I");
     require_ok(!select_lossless_mla_w22i(15, 1, 512), "M<16 excluded");
     require_ok(!select_lossless_mla_w22i(513, 1, 512), "M>512 excluded");
     require_ok(!select_lossless_mla_w22i(64, -1, 512), "ratio<0 excluded");
@@ -89,7 +90,8 @@ sycl::device card4() {
 }
 
 int parity(bool wide) {
-    require_ok(lossless_mla_w22b_enabled() && lossless_mla_w22e_enabled() && lossless_mla_w22i_enabled(),
+    const auto dplan = b70::kernel_plan::dsv41_plan();
+    require_ok(lossless_mla_w22b_enabled(dplan) && lossless_mla_w22e_enabled(dplan) && lossless_mla_w22i_enabled(dplan),
                "parity requires B70_DSV41_LOSSLESS_MLA_W22B/W22E/W22I enabled");
     sycl::queue q(card4(), sycl::property::queue::in_order{});
     const int kMaxM = wide ? 1024 : 512, kMaxPos = wide ? 16385 : 8192;
@@ -180,10 +182,12 @@ int parity(bool wide) {
         if (wide) {
             // The V2 oracle commits the entire input at once. The V3 graph uses two ordered updates.
             attend_and_update_window_tiled(q, cb, query.p, kv.p, sinks.p, comp_p, topk_p, c.k_sel, c.pos0,
-                                           c.M, c.ratio, scr_b.p, out_b.p, true, true, true);
+                                           c.M, c.ratio, scr_b.p, out_b.p, true, true, true,
+                                           b70::kernel_plan::dsv41_plan());
         } else {
             require_ok(try_launch_attend_and_update_window_lossless_fast(q, cb, query.p, kv.p, sinks.p, comp_p, topk_p,
-                                                                         c.k_sel, c.pos0, c.M, c.ratio, scr_b.p, out_b.p),
+                                                                         c.k_sel, c.pos0, c.M, c.ratio, scr_b.p, out_b.p,
+                                                                         true, b70::kernel_plan::dsv41_plan()),
                        "public dispatch");
         }
         const auto oa = out_a.read(out_n), ob = out_b.read(out_n);

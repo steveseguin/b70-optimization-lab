@@ -39,6 +39,7 @@
 
 #include "../../include/runtime/deepseek41_speed_cone.hpp"
 #include "deepseek41_verify_width.hpp"
+#include "dsv41_plan_config.hpp"
 
 #include <array>
 #include <charconv>
@@ -1587,7 +1588,8 @@ private:
                 dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(q, w.ptr, x, y, M, w.N, w.K))
                 return;
             if (lossless_q8_mr_ && w.type == GGML_Q8_0 && w.row_bytes == ggml_row_bytes(GGML_Q8_0, w.K) &&
-                dsv41_lossless_q8_0::try_launch_dsv41_lossless_multirow_q8_0(q, w.ptr, x, y, M, w.N, w.K))
+                dsv41_lossless_q8_0::try_launch_dsv41_lossless_multirow_q8_0(q, w.ptr, x, y, M, w.N, w.K, 0,
+                                                                             b70::kernel_plan::dsv41_plan()))
                 return;
         }
         dsv41_graph_detail::project_dense(q, w, x, y, M, dense_xmx_);
@@ -1604,11 +1606,11 @@ private:
                 q, a.type, kv.type, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_, kQLora, kHeadDim, kEmbd);
         if (a.type == GGML_Q6_K)
             return dsv41_lossless_q6k::try_launch_dsv41_lossless_dual_qkv_q6k(
-                q, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_);
+                q, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_, 0, b70::kernel_plan::dsv41_plan());
         // Wave-22F: fused dual QKV preserves GemvMR (wq_a) and GemvKPar WG_SG=8 (wkv) FP32 order 0-ULP.
         return lossless_q8_dual_qkv_ && a.type == GGML_Q8_0 &&
                dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_qkv_q8_0(
-                   q, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_);
+                   q, a.ptr, kv.ptr, L_.cur, L_.qa, L_.kv_raw, B_, 0, b70::kernel_plan::dsv41_plan());
     }
 
     bool try_strided_woa(sycl::queue& q, const DevWeight& w) {
@@ -1623,10 +1625,10 @@ private:
         }
         if (w.type == GGML_Q6_K)
             return dsv41_lossless_q6k::launch_dsv41_lossless_strided_woa_1launch_q6k(
-                q, w.ptr, L_.attn, L_.cat, B_);
+                q, w.ptr, L_.attn, L_.cat, B_, b70::kernel_plan::dsv41_plan());
         return lossless_q8_mr_ && w.type == GGML_Q8_0 &&
                dsv41_lossless_q8_0::launch_dsv41_lossless_strided_woa_1launch_q8_0(
-                   q, w.ptr, L_.attn, L_.cat, B_);
+                   q, w.ptr, L_.attn, L_.cat, B_, b70::kernel_plan::dsv41_plan());
     }
 
     void attention(const Stage& st, int pos0) {
@@ -1789,9 +1791,10 @@ private:
                     }
                     dsv41_mxfp4::launch_mxfp4_routed_hits_gate_up_clamp_gpu_plan(
                         qr, e.gate, e.gate_bytes, e.up, e.up_bytes, xr, rb.ex_a_batch, d_plan, max_hits, e.count,
-                        kFf, kEmbd, B_, kSwigluClamp);
+                        kFf, kEmbd, B_, kSwigluClamp, b70::kernel_plan::dsv41_plan().dspark_fast_mxfp4);
                     dsv41_mxfp4::launch_mxfp4_routed_hits_down_scale_gpu_plan(
-                        qr, e.down, e.down_bytes, rb.ex_a_batch, outr, d_plan, max_hits, e.count, kEmbd, kFf);
+                        qr, e.down, e.down_bytes, rb.ex_a_batch, outr, d_plan, max_hits, e.count, kEmbd, kFf,
+                        b70::kernel_plan::dsv41_plan().dspark_fast_mxfp4);
                 },
                 L_.sh_out, L_.moe_out, shared);
             stats_.hits += size_t(B_) * kTopK;

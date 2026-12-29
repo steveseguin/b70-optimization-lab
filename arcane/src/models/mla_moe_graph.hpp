@@ -2,6 +2,7 @@
 
 #include "model_sampling.hpp"
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "hc_glue.hpp"
 #include "kernel_plan_config.hpp"
 #include "prof_step.hpp"
@@ -362,7 +363,8 @@ private:
             for (int off = 0; off < M;) {
                 const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
                 launch_gemm(q, w.type, w.ptr, x + size_t(off) * w.K, out + size_t(off) * w.N,
-                            w.N, w.K, n, nullptr, add, false, false, quality_mode_ != QualityMode::Lossless);
+                            w.N, w.K, n, nullptr, add, false, false, quality_mode_ != QualityMode::Lossless,
+                            kernel_plan::gemv_runtime_plan(), drafter_mode_on());
                 off += n;
             }
         }
@@ -562,7 +564,8 @@ private:
                                l.fused_gu ? nullptr : l.up_exps.ptr, l.down_exps.ptr,
                                rk.norm + row, rk.ids + pair, rk.wts + pair, rk.moe_act, out + row,
                                n, top, cfg.expert_ff_len, cfg.n_embd, direct, r * local, (r + 1) * local,
-                               cfg.expert_count, use_exact_iquant_moe(l.gate_exps.type, l.down_exps.type));
+                               cfg.expert_count, use_exact_iquant_moe(l.gate_exps.type, l.down_exps.type), false,
+                               kernel_plan::gemv_runtime_plan());
                 off += n;
             }
         }

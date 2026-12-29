@@ -1,6 +1,9 @@
 #pragma once
 #if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 // Read flags once per graph and keep the low-level kernel independent of host state.
+#include "device.hpp"
+#include "dispatch_m.hpp"
+#include "platform.hpp"
 #include "xe2_gemv.hpp"
 #include "xe_lpg_gemma_policy.hpp"
 #include "xe_lpg_gemma_tiles.hpp"

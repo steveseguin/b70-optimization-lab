@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #ifndef B70_SHARED_HOST_ONLY
+#include "platform.hpp"
 #include "xe2_gemv.hpp"
 #endif
 

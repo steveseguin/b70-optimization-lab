@@ -35,6 +35,7 @@
 // with B70_MUSE_KQ_NO_EXACT, leaves out every launcher but those of the drafter's head and the ones they need, for a test of that head alone.
 #ifndef B70_MUSE_KQ_NO_EXACT
 #include "muse_glimmer_exact_team.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 #endif
 
@@ -1802,9 +1803,10 @@ static_assert(gemm_tiles(GGML_Q5_K, 256, 6656, 256).mt == 2 && gemm_tiles(GGML_Q
     if (!options.tag || !t.mt || !q.is_in_order() || verify_mode_on() || drafter_mode_on()) return false;
     const bool q5 = type == GGML_Q5_K;
     ExactPlanes(q, x, K, M, exact_team::pad_rows(M, t.mt), q5, options).ready(q);
+    const GemvPlan plan = kernel_plan::gemv_runtime_plan();   // its xmx_pool is xmx_scratch_pool(), where ExactPlanes put P
     const auto go = [&]<int MT, int NSG>() {   // xmx_scratch_pool().acquire() is non-shrinking and preserves P/sx when capacity suffices
-        if (q5) launch_gemm_xmx_dpas<GGML_Q5_K, MT, NSG>(q, w, x, y, N, K, M, nullptr, false, /*reuse_p=*/true);
-        else launch_gemm_xmx_dpas<GGML_Q8_0_P, MT, NSG>(q, w, x, y, N, K, M, nullptr, false, /*reuse_p=*/true);
+        if (q5) launch_gemm_xmx_dpas<GGML_Q5_K, MT, NSG>(q, w, x, y, N, K, M, nullptr, false, /*reuse_p=*/true, plan);
+        else launch_gemm_xmx_dpas<GGML_Q8_0_P, MT, NSG>(q, w, x, y, N, K, M, nullptr, false, /*reuse_p=*/true, plan);
     };
     const auto rows = [&]<int NSG>() {
         if (t.mt == 4) go.template operator()<4, NSG>();

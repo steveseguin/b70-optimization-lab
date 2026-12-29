@@ -24,6 +24,7 @@ int main() {
 #else
 
 #include "../src/models/muse_glimmer_q8p_int8.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_ops.hpp"
 
 #include <algorithm>
@@ -249,10 +250,12 @@ void exact_check_one(sycl::queue& q, const uint8_t* raw_p, const uint8_t* w_p, c
     const size_t out = size_t(M) * N;
     q.fill(y_ref.p, -7.0f, y_ref.n);
     if (long_rows) {
-        launch_gemm(q, GGML_Q8_0, raw_p, x_p, y_ref.p, N, K, M);
+        launch_gemm(q, GGML_Q8_0, raw_p, x_p, y_ref.p, N, K, M, nullptr, false, false, false, std::nullopt,
+                    b70::kernel_plan::gemv_runtime_plan());
     } else {
         VerifyScope scope(1);
-        launch_gemm(q, GGML_Q8_0, raw_p, x_p, y_ref.p, N, K, M);
+        launch_gemm(q, GGML_Q8_0, raw_p, x_p, y_ref.p, N, K, M, nullptr, false, false, false, std::nullopt,
+                    b70::kernel_plan::gemv_runtime_plan());
     }
     const auto want = y_ref.get(out + kGuard);
     const bool ref_tail = std::all_of(want.end() - long(kGuard), want.end(), [](float v) { return v == -7.0f; });
@@ -327,7 +330,8 @@ void exact_m9_31_inprocess(sycl::queue& q, size_t& neg_zero_inputs) {
                 VerifyScope scope(1);
                 size_t out_off = 0;
                 for (int i = 0; i < 3; ++i) {
-                    launch_gemm(q, GGML_Q8_0, raw.p + at[i], x_exact.p, y_ref.p + out_off, ns[i], K, M);
+                    launch_gemm(q, GGML_Q8_0, raw.p + at[i], x_exact.p, y_ref.p + out_off, ns[i], K, M,
+                                nullptr, false, false, false, std::nullopt, b70::kernel_plan::gemv_runtime_plan());
                     out_off += size_t(M) * size_t(ns[i]);
                 }
             }
@@ -559,7 +563,8 @@ void exact_tests(sycl::queue& q, const Tensors& model) {
                 if (!verify && M >= 8) continue;
                 q.fill(y.p, -7.0f, y.n);
                 VerifyScope scope(verify);
-                launch_gemm(q, GGML_Q8_0, raw.p, x.p, y.p, N, K, M);
+                launch_gemm(q, GGML_Q8_0, raw.p, x.p, y.p, N, K, M, nullptr, false, false, false, std::nullopt,
+                            b70::kernel_plan::gemv_runtime_plan());
                 const auto whole = y.get(size_t(M) * N + kGuard);
                 check(same_bits(whole, want), "launch_gemm takes this kernel " + shape(N, K, M));
                 compare(z, whole, one(w.p, z.p, N), K, M, false, 0, "exact against launch_gemm " + what + " " + shape(N, K, M));
@@ -617,7 +622,8 @@ void exact_tests(sycl::queue& q, const Tensors& model) {
                 put(pos.data(), N, K);
                 Buffer<float> y(q, size_t(2) * N), z(q, size_t(2) * N);
                 VerifyScope scope;
-                launch_gemm(q, GGML_Q8_0, raw.p, x.p, y.p, N, K, 2);
+                launch_gemm(q, GGML_Q8_0, raw.p, x.p, y.p, N, K, 2, nullptr, false, false, false, std::nullopt,
+                            b70::kernel_plan::gemv_runtime_plan());
                 compare(z, y.get(y.n), one(w.p, z.p, N), K, 2, false, 0, "exact signed zeros N=" + std::to_string(N));
             }
         }
@@ -629,7 +635,8 @@ void exact_tests(sycl::queue& q, const Tensors& model) {
         {
             Buffer<float> y(q, size_t(2) * 128), z(q, size_t(2) * 128);
             VerifyScope scope;
-            launch_gemm(q, GGML_Q8_0, raw.p, x.p, y.p, 128, K, 2);
+            launch_gemm(q, GGML_Q8_0, raw.p, x.p, y.p, 128, K, 2, nullptr, false, false, false, std::nullopt,
+                        b70::kernel_plan::gemv_runtime_plan());
             compare(z, y.get(y.n), one(w.p, z.p, 128), K, 2, false, 0, "exact neg-w +0.0f");
         }
         std::vector<uint8_t> fma_w(q8::weight_bytes(kHeads, K));
@@ -646,7 +653,8 @@ void exact_tests(sycl::queue& q, const Tensors& model) {
             put(fma_w.data(), N, K);
             Buffer<float> y(q, size_t(2) * N), z(q, size_t(2) * N);
             VerifyScope scope;
-            launch_gemm(q, GGML_Q8_0, raw.p, x.p, y.p, N, K, 2);
+            launch_gemm(q, GGML_Q8_0, raw.p, x.p, y.p, N, K, 2, nullptr, false, false, false, std::nullopt,
+                        b70::kernel_plan::gemv_runtime_plan());
             compare(z, y.get(y.n), one(w.p, z.p, N), K, 2, false, 0, "exact fma trap N=" + std::to_string(N));
         }
     }
@@ -918,7 +926,12 @@ void benches(sycl::queue& q, const Options& o) {
             const auto rounded6 = [&](int l, bool same) { must(kq::try_int8(q, last6(l), x.p, scratch.p, scratch.n, c.K, M, false, same)); };
             const auto exact6 = [&](int l, bool long_rows) { must(kq::try_exact(q, last6(l), x.p, c.K, M, long_rows)); };
             std::vector<Arm> arms;
-            const auto raw8 = [&](int l) { for (int i = 0; i < count8; ++i) launch_gemm(q, GGML_Q8_0, raw.p + l * step + at[i], x.p, y.p + out[i], c.n[i], c.K, M); };
+            const auto raw8 = [&](int l) {
+                const auto plan = b70::kernel_plan::gemv_runtime_plan();
+                for (int i = 0; i < count8; ++i)
+                    launch_gemm(q, GGML_Q8_0, raw.p + l * step + at[i], x.p, y.p + out[i], c.n[i], c.K, M,
+                                nullptr, false, false, false, std::nullopt, plan);
+            };
             if (M <= 32) arms.push_back({"raw verify", [&](int l) { VerifyScope s; raw8(l); if (c.gate6) { if (M >= 5) rounded6(l, false); else exact6(l, false); } }});
             if (M >= 8) arms.push_back({"raw XMX", [&](int l) { raw8(l); if (c.gate6) rounded6(l, false); }});
             if (M <= 16) arms.push_back({"exact", [&](int l) { VerifyScope s; must(q8::try_exact(q, mats(l), x.p, c.K, M, false)); if (c.gate6) exact6(l, false); }});

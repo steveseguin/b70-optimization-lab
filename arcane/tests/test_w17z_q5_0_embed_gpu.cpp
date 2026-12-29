@@ -1,6 +1,7 @@
 // From arcane/ (bash):
 //   icpx -fsycl -O2 -std=c++20 -Wall -Wextra -Werror -Wno-overriding-option -fp-model=precise -ffp-contract=off -Iinclude/{runtime,loaders,kernels/{dpas,moe,quant}} tests/test_w17z_q5_0_embed_gpu.cpp -o /tmp/w17z_embed
 //   ONEAPI_DEVICE_SELECTOR=level_zero:5 /tmp/w17z_embed
+#include "device.hpp"
 #include "xe2_gemv.hpp"
 
 #include <bit>

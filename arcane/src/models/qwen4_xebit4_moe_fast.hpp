@@ -1,5 +1,7 @@
 #pragma once
 #ifndef B70_SHARED_HOST_ONLY
+#include "gemv_plan_runtime.hpp"
+#include "platform.hpp"
 #include "xe2_gemv.hpp"
 #endif
 
@@ -191,7 +193,7 @@ inline bool try_grouped_mt1(sycl::queue& q, const uint8_t* gate_up, const uint8_
                             int rows, int top_k, int ff, int emb, int lo, int hi, int experts,
                             bool reuse_rot, bool wide_verify = false, bool rot_f32_ready = false) {
     static const int forced = env_int("B70_XEBIT4_MOE_MT", 0);
-    const int chosen = moe_choose_mt(rows, top_k, lo, hi, experts);
+    const int chosen = moe_choose_mt(rows, top_k, lo, hi, experts, kernel_plan::gemv_runtime_plan());
     if (!(wide_verify ? use_wide_verify_mt1(rows, top_k, ff, emb, lo, hi, experts, forced, chosen)
                       : use_grouped_mt1(rows, top_k, ff, emb, lo, hi, experts, forced, chosen))) return false;
 

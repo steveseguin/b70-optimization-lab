@@ -224,6 +224,7 @@ class XeLpgTests(unittest.TestCase):
         code = r"""
 #define B70_SHARED_HOST_ONLY 1
 #define B70_XE_LPG 1
+#include "gguf.hpp"
 #include "../kernels/dpas/xe2_gemv.hpp"
 #include <cassert>
 using namespace b70;

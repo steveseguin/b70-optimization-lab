@@ -1,6 +1,7 @@
 // Wave-22M Track B: Card-5 Balanced I-quant DPAS scheduling gate.
 // W22M on/off must be identical until a cell is promoted. DEC_KSPLIT is the
 // pre-existing, format-wide WG_K=4 experiment measured by this standalone test.
+#include "dsv41_plan_config.hpp"
 #include "kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp"
 #include <chrono>
 #include <cstdio>
@@ -60,12 +61,24 @@ std::vector<Hit> ep_routes(int m, int draw) {
 [[maybe_unused]] void cpu() {
     unsetenv("B70_DSV41_MOE_DPAS_W22M");
     unsetenv("B70_DSV41_MOE_DEC_KSPLIT");
-    check(dp::moe_dpas_w22m_enabled(), "W22M default on");
-    { dp::Dsv41MoeDpasWorkspace ws; check(ws.w22m && !ws.dec_ksplit, "workspace defaults"); }
+    check(dp::moe_dpas_w22m_enabled(b70::kernel_plan::dsv41_plan()), "W22M default on");
+    {
+        dp::Dsv41MoeDpasWorkspace ws;
+        ws.apply_plan(b70::kernel_plan::dsv41_plan());
+        check(ws.w22m && !ws.dec_ksplit, "workspace defaults");
+    }
     setenv("B70_DSV41_MOE_DPAS_W22M", "0", 1);
-    { dp::Dsv41MoeDpasWorkspace ws; check(!ws.w22m && !ws.dec_ksplit, "W22M off baseline"); }
+    {
+        dp::Dsv41MoeDpasWorkspace ws;
+        ws.apply_plan(b70::kernel_plan::dsv41_plan());
+        check(!ws.w22m && !ws.dec_ksplit, "W22M off baseline");
+    }
     setenv("B70_DSV41_MOE_DPAS_W22M", "1", 1);
-    { dp::Dsv41MoeDpasWorkspace ws; check(ws.w22m && !ws.dec_ksplit, "W22M on no-op"); }
+    {
+        dp::Dsv41MoeDpasWorkspace ws;
+        ws.apply_plan(b70::kernel_plan::dsv41_plan());
+        check(ws.w22m && !ws.dec_ksplit, "W22M on no-op");
+    }
     unsetenv("B70_DSV41_MOE_DPAS_W22M");
 #ifndef B70_SHARED_HOST_ONLY
     PageAlignedBuffer<uint8_t> stage;
@@ -129,6 +142,7 @@ struct Fixture {
     const char* name = tname(WT);
 
     explicit Fixture(DeviceContext& device) : dev(device), q(dev.q) {
+        ws.apply_plan(b70::kernel_plan::dsv41_plan());
         ws.allocate(&dev, 8, 64, E, FF);
         yh = dev.alloc_dev<hf>(64 * E);
         flush = dev.alloc_dev<uint8_t>(kFlush);

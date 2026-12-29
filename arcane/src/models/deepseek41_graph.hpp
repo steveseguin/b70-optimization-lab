@@ -68,6 +68,7 @@
 #include "dsv41_ep.hpp"
 #include "dsv41_ep_default_place.hpp"
 #include "dsv41_kv_mode.hpp"
+#include "dsv41_plan_config.hpp"
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -85,6 +86,7 @@
 #include "prompt_lookup.hpp"
 #include "device.hpp"
 #include "kernel_plan_config.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "hc_glue.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
@@ -478,14 +480,16 @@ inline void project_dense_bf16(sycl::queue& q, uint32_t type, const uint8_t* w, 
     if (type != GGML_BF16 || !w || !x || !y || N < 1 || K < 1 || M < 1)
         throw std::logic_error("DeepSeek41: invalid BF16 dense projection");
     if (balanced_xmx && !verify_mode_on()) {
-        launch_gemm(q, GGML_BF16, w, x, y, N, K, M, nullptr, false, false, false, false);
+        launch_gemm(q, GGML_BF16, w, x, y, N, K, M, nullptr, false, false, false, false,
+                    kernel_plan::gemv_runtime_plan(), drafter_mode_on());
         return;
     }
     VerifyScope scope(true);
     for (int off = 0; off < M;) {
         const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
         launch_gemm(q, GGML_BF16, w, x + size_t(off) * size_t(K), y + size_t(off) * size_t(N), N, K, n,
-                    nullptr, false, false, false, false);
+                    nullptr, false, false, false, false,
+                    kernel_plan::gemv_runtime_plan(), drafter_mode_on());
         off += n;
     }
 }
@@ -846,7 +850,8 @@ inline void project_rows(sycl::queue& q, const DevWeight& w, const float* x, flo
     for (int off = 0; off < M;) {
         const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
         launch_gemm(q, w.type, w.ptr, x + size_t(off) * size_t(w.K), y + size_t(off) * size_t(w.N), w.N, w.K, n,
-                    nullptr, false, false, false, false);
+                    nullptr, false, false, false, false,
+                    kernel_plan::gemv_runtime_plan(), drafter_mode_on());
         off += n;
     }
 }
@@ -883,7 +888,8 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
                     return;
             } else if (q8p_fp16_prefill && w.N >= 128) {
                 const bool can_reuse = reuse_p && !verify_mode_on() && M >= 64 && (M % 32) == 0 && w.N >= 1024;
-                launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, w.N, w.K, M, can_reuse, nullptr, false, true);
+                launch_gemm_normed_xmx(q, w.type, w.ptr, x, y, w.N, w.K, M, can_reuse, nullptr, false, true,
+                                       kernel_plan::gemv_runtime_plan(), drafter_mode_on());
                 return;
             }
         }
@@ -1680,7 +1686,7 @@ class DeepSeek41Graph final : public ModelGraph {
     // Wave-22W: some block keeps an MXFP4 routed bank (UD-Q3_K_XL); sizes ex_a_batch and the MXFP4 plan buffers.
     bool has_mxfp4_experts_ = false;
     bool moe_xmx_packed_ = false;
-    const bool mxfp4_striped_ = dsv41_mxfp4_moe::mxfp4_striped_enabled();   // Wave-25R, Balanced resident banks
+    const bool mxfp4_striped_ = dsv41_mxfp4_moe::mxfp4_striped_enabled(b70::kernel_plan::dsv41_plan());   // Wave-25R, Balanced resident banks
     bool moe_layout_valid_ = true;
     bool fast_lightning_topk_ = env_flag("B70_DSV41_FAST_LIGHTNING_TOPK", true);
     bool balanced_topk_dpas_ = env_flag("B70_DSV41_BALANCED_TOPK_DPAS", true);
@@ -3400,6 +3406,7 @@ class DeepSeek41Graph final : public ModelGraph {
                 pl.count.reserve(size_t(kExperts) + 1);
             }
         }
+        rk.dpas_ws.apply_plan(b70::kernel_plan::dsv41_plan());
         if (balanced_moe_dpas_) {
             // Dry run (d == nullptr) returns the same device bytes the real allocation takes.
             rk.dpas_ws.packed_lut = iq1_packed_lut_;
@@ -4528,7 +4535,8 @@ class DeepSeek41Graph final : public ModelGraph {
                      int(q5k_dual_qkv_), int(q5k_dec_hf_), dspark ? int(dspark->q8p_shadow_active()) : 0,
                      dspark ? int(dspark->fast_markov_enabled()) : 0,
                      int(ep_fp16_combine_), int(ep_mxfp8_effective()), int(fast_hc_), int(fast_f32_gemm_),
-                     int(dsv41_moe_dpas::moe_dpas_ksplit_enabled()), int(dsv41_moe_dpas::moe_dpas_wgn16_enabled()),
+                     int(dsv41_moe_dpas::moe_dpas_ksplit_enabled(b70::kernel_plan::dsv41_plan())),
+                     int(dsv41_moe_dpas::moe_dpas_wgn16_enabled(b70::kernel_plan::dsv41_plan())),
                      int(ranks[0].dpas_ws.m16_all), int(ranks[0].dpas_ws.dec_ksplit), int(q5k_prefill_v3_),
                      int(q5k_prefill_v4_), int(lossless_strided_woa_), int(q5k_dual_shexp_pf_),
                      int(ranks[0].dpas_ws.w20w_fast_pf), int(lossless_fuse_derope_), int(balanced_topk_dpas_),
@@ -4906,10 +4914,12 @@ private:
         }
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_q5k_mr_ &&
             (M >= 1 && (M <= 6 || dsv41_lossless_q5k::detail::q5k_w22l_multi_cfg(
-                                      w.N, w.K, M, dsv41_lossless_q5k::detail::w22l_env_enabled()).r != 0)) &&
+                                      w.N, w.K, M,
+                                      dsv41_lossless_q5k::detail::w22l_env_enabled(b70::kernel_plan::dsv41_plan())).r != 0)) &&
             verify_chunk_cap(M, kVerifyChunkMax) == M && w.type == GGML_Q5_K &&
             w.row_bytes == ggml_row_bytes(GGML_Q5_K, w.K) &&
-            dsv41_lossless_q5k::try_launch_dsv41_lossless_q5k_multi_row(q, w.ptr, x, y, M, w.N, w.K)) {
+            dsv41_lossless_q5k::try_launch_dsv41_lossless_q5k_multi_row(
+                q, w.ptr, x, y, M, w.N, w.K, 0, b70::kernel_plan::dsv41_plan())) {
             return;
         }
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_q6k_mr_ && M >= 1 && M <= 8 &&
@@ -4921,7 +4931,8 @@ private:
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_q8_mr_ && M >= 1 && M <= 8 &&
             verify_chunk_cap(M, kVerifyChunkMax) == M && w.type == GGML_Q8_0 &&
             w.row_bytes == ggml_row_bytes(GGML_Q8_0, w.K) &&
-            dsv41_lossless_q8_0::try_launch_dsv41_lossless_multirow_q8_0(q, w.ptr, x, y, M, w.N, w.K)) {
+            dsv41_lossless_q8_0::try_launch_dsv41_lossless_multirow_q8_0(q, w.ptr, x, y, M, w.N, w.K, 0,
+                                                                         b70::kernel_plan::dsv41_plan())) {
             return;
         }
         const bool l_m32 = lossless_dense_m32_ && !balanced_mode_ && row_invariant && (verify_rows_ == 0);
@@ -6150,7 +6161,8 @@ private:
         if (!balanced_mode_ && !dense_xmx_packed_ && lossless_strided_woa_1l_ && M >= 1 && M <= 8 &&
             wo_a.type == GGML_Q5_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
-            pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, wo_a.ptr, attn, cat, M)) {
+            pf::launch_dsv41_lossless_strided_woa_1launch_q5k(
+                q, wo_a.ptr, attn, cat, M, b70::kernel_plan::dsv41_plan())) {
             project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
@@ -6158,7 +6170,8 @@ private:
             verify_chunk_cap(M, kVerifyChunkMax) == M &&
             wo_a.type == GGML_Q6_K && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(wo_a.type, kOGroupIn) &&
-            dsv41_lossless_q6k::launch_dsv41_lossless_strided_woa_1launch_q6k(q, wo_a.ptr, attn, cat, M)) {
+            dsv41_lossless_q6k::launch_dsv41_lossless_strided_woa_1launch_q6k(q, wo_a.ptr, attn, cat, M,
+                                                                             b70::kernel_plan::dsv41_plan())) {
             project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
@@ -6166,7 +6179,8 @@ private:
             verify_chunk_cap(M, kVerifyChunkMax) == M &&
             wo_a.type == GGML_Q8_0 && wo_a.K == kOGroupIn && wo_a.N == kOCat &&
             wo_a.row_bytes == ggml_row_bytes(GGML_Q8_0, kOGroupIn) &&
-            dsv41_lossless_q8_0::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, wo_a.ptr, attn, cat, M)) {
+            dsv41_lossless_q8_0::launch_dsv41_lossless_strided_woa_1launch_q8_0(q, wo_a.ptr, attn, cat, M,
+                                                                               b70::kernel_plan::dsv41_plan())) {
             project_bf16_scratch(q, rk, wo_b, cat, out, M);
             return;
         }
@@ -6641,8 +6655,9 @@ private:
                                      b.wkv.K == kEmbd && b.wkv.N == kHeadDim &&
                                      b.wq_a.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
                                      b.wkv.row_bytes == ggml_row_bytes(GGML_Q6_K, kEmbd) &&
-                                     dsv41_lossless_q6k::try_launch_dsv41_lossless_dual_qkv_q6k(
-                                         q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M);
+                                    dsv41_lossless_q6k::try_launch_dsv41_lossless_dual_qkv_q6k(
+                                        q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M, 0,
+                                        b70::kernel_plan::dsv41_plan());
         const bool ll_dual_qkv_q8 = lossless_dual_qkv_ && !balanced_mode_ && !dense_xmx_packed_ &&
                                     lossless_q8_dual_qkv_ &&
                                     M >= 1 && M <= 8 && verify_chunk_cap(M, kVerifyChunkMax) == M &&
@@ -6652,7 +6667,8 @@ private:
                                     b.wq_a.row_bytes == ggml_row_bytes(GGML_Q8_0, kEmbd) &&
                                     b.wkv.row_bytes == ggml_row_bytes(GGML_Q8_0, kEmbd) &&
                                     dsv41_lossless_q8_0::try_launch_dsv41_lossless_dual_qkv_q8_0(
-                                        q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M);
+                                        q, b.wq_a.ptr, b.wkv.ptr, rk.cur, rk.qa, rk.kv_raw, M, 0,
+                                        b70::kernel_plan::dsv41_plan());
         namespace m16 = dsv41_unsloth_bal_m16;
         const bool bal_m16 = use_bal_m16(M);
         const bool bal_m8 = M >= 1 && M <= 8 && balanced_mode_ && balanced_dense_dpas_ &&
@@ -7211,7 +7227,7 @@ private:
                                     dsv41_attn::attend_and_update_window_qtile(
                                         q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M,
                                         b.ratio, rk.win_scratch, packed_hf, packed_sx,
-                                        dsv41_attn::qtile_detail::QTileArm::QM8_BLOCK);
+                                        dsv41_attn::qtile_detail::QTileArm::QM8_BLOCK, b70::kernel_plan::dsv41_plan());
             if (!fast_done && !qtile_done) {
                 dsv41_attn::attend_and_update_window_dpas(
                     q, slot_windows_[active_slot_][b.il], rk.q, rk.kv, b.attn_sinks, comp, topk, ks, pos0, M, b.ratio,
@@ -7228,7 +7244,8 @@ private:
             if (!(hgroup && try_ll_mla_v4(q, win, b, rk, comp.f16, topk, ks, pos0, M)))
                 dsv41_attn::attend_and_update_window_tiled(
                     q, win, rk.q, rk.kv, b.attn_sinks, comp.f16, topk, ks, pos0, M, b.ratio,
-                    rk.win_scratch, rk.attn, hgroup, fast_rope_, lossless_fuse_derope_);
+                    rk.win_scratch, rk.attn, hgroup, fast_rope_, lossless_fuse_derope_,
+                    b70::kernel_plan::dsv41_plan());
         }
         profile_end(q, bp_.mla_attn_s);
         if (woa_int8) project_woa_int8(q, b, rk, M);
@@ -7377,12 +7394,15 @@ private:
             float* u = count == 1 ? rk.ex_u : rk.ex_u_batch;
             float* a = count == 1 ? rk.ex_a : rk.ex_a_batch;
             launch_gemm(q, e.gate.type, e.gate.ptr + le * e.gate.expert_bytes, xt, g, kFf, kEmbd, count,
-                        nullptr, false, false, false, false);
+                        nullptr, false, false, false, false,
+                        kernel_plan::gemv_runtime_plan(), drafter_mode_on());
             launch_gemm(q, e.up.type, e.up.ptr + le * e.up.expert_bytes, xt, u, kFf, kEmbd, count,
-                        nullptr, false, false, false, false);
+                        nullptr, false, false, false, false,
+                        kernel_plan::gemv_runtime_plan(), drafter_mode_on());
             dsv41::launch_dsv41_swiglu_clamp(q, g, u, a, size_t(count) * kFf, b.clamp_exp);
             launch_gemm(q, e.down.type, e.down.ptr + le * e.down.expert_bytes, a, o, kEmbd, kFf, count,
-                        nullptr, false, false, false, false);
+                        nullptr, false, false, false, false,
+                        kernel_plan::gemv_runtime_plan(), drafter_mode_on());
         };
         const auto direct = [&](int j) {
             expert(hits[j].local_expert, 1, x + size_t(hits[j].token_idx) * kEmbd, out + size_t(j) * kEmbd);
@@ -7506,7 +7526,8 @@ private:
                             if (hits_hist) ++hist_for(M).launches_down_q2k;
                             const auto* w = e.down.ptr + size_t(hits[base + j].local_expert) * e.down.expert_bytes;
                             launch_gemm(q, e.down.type, w, act + size_t(j) * kFf, out + size_t(base + j) * kEmbd,
-                                        kEmbd, kFf, 1, nullptr, false, false, false, false);
+                                        kEmbd, kFf, 1, nullptr, false, false, false, false,
+                                        kernel_plan::gemv_runtime_plan(), drafter_mode_on());
                         }
                     }
                 }
@@ -7678,7 +7699,8 @@ private:
                             const auto* w = e.down.ptr + size_t(pack.local_expert[j]) * e.down.expert_bytes;
                             const size_t act_slot = ll_gate_up_q2k ? size_t(base + j) : size_t(j);
                             launch_gemm(q, e.down.type, w, rk.ex_a_batch + act_slot * kFf,
-                                        out + size_t(base + j) * kEmbd, kEmbd, kFf, 1, nullptr, false, false, false, false);
+                                        out + size_t(base + j) * kEmbd, kEmbd, kFf, 1, nullptr, false, false, false, false,
+                                        kernel_plan::gemv_runtime_plan(), drafter_mode_on());
                         }
                     }
                 }
@@ -7699,9 +7721,11 @@ private:
                     const size_t le = size_t(hits[j].local_expert);
                     const float* xt = x + size_t(hits[j].token_idx) * kEmbd;
                     launch_gemm(q, e.gate.type, e.gate.ptr + le * e.gate.expert_bytes, xt, rk.ex_g, kFf, kEmbd, 1,
-                                nullptr, false, false, false, false);
+                                nullptr, false, false, false, false,
+                                kernel_plan::gemv_runtime_plan(), drafter_mode_on());
                     launch_gemm(q, e.up.type, e.up.ptr + le * e.up.expert_bytes, xt, rk.ex_u, kFf, kEmbd, 1,
-                                nullptr, false, false, false, false);
+                                nullptr, false, false, false, false,
+                                kernel_plan::gemv_runtime_plan(), drafter_mode_on());
                     dsv41::launch_dsv41_swiglu_clamp(q, rk.ex_g, rk.ex_u, rk.ex_a_batch + size_t(j) * kFf, kFf,
                                                      b.clamp_exp);
                 }
@@ -7781,11 +7805,11 @@ private:
             [&](int j) { return hits[j].local_expert; }, [&](int j) { return hits[j].weight; });
         // Both inline paths are 0-ULP identical to their uploaded counterparts; dpas caps at 6 hits (Card-5 ABBA).
         const int inline_hit_cap = dpas ? 6 : 36;
-        if (mxm::fast_mxfp4_dec_enabled() && M >= 1 && M < 8 && n_hits >= 1 && n_hits <= inline_hit_cap) {
+        if (mxm::fast_mxfp4_dec_enabled(b70::kernel_plan::dsv41_plan()) && M >= 1 && M < 8 && n_hits >= 1 && n_hits <= inline_hit_cap) {
             mxm::run_mxfp4_moe_bank_inline(q, dpas, gate_up_mxfp4, e.gate.ptr, e.gate.expert_bytes,
                                            e.up.ptr, e.up.expert_bytes, e.down.ptr, e.down.expert_bytes,
                                            x, rk.ex_a_batch, out, rk.mxfp4_plan, n_local, kFf, kEmbd, M,
-                                           b.clamp_exp, e.mxfp4_striped);
+                                           b.clamp_exp, e.mxfp4_striped, b70::kernel_plan::dsv41_plan());
             return;
         }
         const auto d = mxm::upload_mxfp4_moe_plan(q, rk.mxfp4_plan, cap, rk.mxfp4_meta, rk.mxfp4_meta_bytes,
@@ -8237,7 +8261,8 @@ private:
                 b.sh_gate.row_bytes == ggml_row_bytes(GGML_Q5_K, kEmbd) &&
                 b.sh_up.row_bytes == ggml_row_bytes(GGML_Q5_K, kEmbd) &&
                 dsv41_lossless_shexp::try_launch_dsv41_lossless_dual_shexp(
-                    q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, b.clamp_shexp, M, kFf, kEmbd)) {
+                    q, b.sh_gate.ptr, b.sh_up.ptr, rk.cur, rk.sh_a, b.clamp_shexp, M, kFf, kEmbd,
+                    b70::kernel_plan::dsv41_plan())) {
                 project(q, b.sh_down, rk.sh_a, rk.sh_out, M);
                 profile_end(q, bp_.shexp_s);
                 return;

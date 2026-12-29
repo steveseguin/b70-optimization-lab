@@ -1046,7 +1046,8 @@ inline void narrow_rows(sycl::queue& q, const Args& a, int width, int rows, int 
         for (int i = 0; i < mats.count; ++i) {
             if (kq::try_gemm_on_planes(q, GGML_Q8_0_P, mats.w[i], x, mats.y[i], mats.n[i], K, M, options)) continue;
             if (options.tag) options.tag->clear();   // launch_gemm splits x into the same scratch
-            launch_gemm(q, GGML_Q8_0_P, mats.w[i], x, mats.y[i], mats.n[i], K, M);
+            launch_gemm(q, GGML_Q8_0_P, mats.w[i], x, mats.y[i], mats.n[i], K, M, nullptr, false, false, false, std::nullopt,
+                        kernel_plan::gemv_runtime_plan(), drafter_mode_on());
         }
         return true;
     }

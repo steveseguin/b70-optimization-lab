@@ -16,9 +16,9 @@
 // (K and V VNNI) per row is 270..286 KiB, and the 32 x 512 FP32 accumulators of a
 // second query do not fit in 128 GRF.
 #include "xe2_dsv41_mla_dpas.hpp"
+#include "dsv41_plan_types.hpp"
 
 #include <cstdint>
-#include <cstdlib>
 
 namespace b70::dsv41_attn {
 namespace qtile_detail {
@@ -29,13 +29,10 @@ constexpr int arm_qm(QTileArm a) { return a == QTileArm::QM16_GATHER ? 16 : 8; }
 constexpr bool arm_gather(QTileArm a) { return a != QTileArm::QM8_BLOCK; }
 constexpr bool valid_arm(int a) { return a >= 1 && a <= 3; }
 
-// The graph requests QM8_BLOCK. Keep explicit requests intact in auto mode
+// The graph requests QM8_BLOCK. Keep explicit requests intact when override_arm is not 1..3
 // so direct callers can still compare all three arms in one process.
-inline QTileArm resolve_qtile_arm(QTileArm requested) noexcept {
-    const char* value = std::getenv("B70_DSV41_MLA_QTILE_ARM");
-    if (value && value[0] && !value[1] && valid_arm(value[0] - '0'))
-        return static_cast<QTileArm>(value[0] - '0');
-    return requested;
+inline QTileArm resolve_qtile_arm(QTileArm requested, int override_arm = -1) noexcept {
+    return valid_arm(override_arm) ? static_cast<QTileArm>(override_arm) : requested;
 }
 
 // Work-groups for M tokens: M / QM query blocks x 2 halves of 64 heads.
@@ -378,12 +375,13 @@ inline bool attend_and_update_window_qtile(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const CompRows& comp_rows, const int32_t* topk_sorted_dev, int k_sel,
     int pos0, int M, int ratio, sycl::half* scratch_win_f16, sycl::half* attn_out_hf_dev, float* attn_out_sx_dev,
-    qtile_detail::QTileArm arm = qtile_detail::QTileArm::QM8_BLOCK) {
+    qtile_detail::QTileArm arm = qtile_detail::QTileArm::QM8_BLOCK,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     using namespace qtile_detail;
     if (comp_rows.is_fp4()) return false;
     const sycl::half* const comp_rows_f16 = comp_rows.f16;
     detail::require(valid_arm(int(arm)), "DSV41 MLA qtile invalid arm");
-    arm = resolve_qtile_arm(arm);
+    arm = resolve_qtile_arm(arm, plan.mla_qtile_arm);
     const int QM = arm_qm(arm);
     const int selected = ratio ? k_sel : 0;
     if (const char* why = qtile_invalid_reason(M, QM, pos0, ratio, k_sel, q.is_in_order(), q_rot_dev, kv_rot_dev,

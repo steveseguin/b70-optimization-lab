@@ -1,8 +1,5 @@
 {
   "schema": "arcane-kernel-gate-mutable-state-allowlist-v1",
-  "note": "Shrink only. Each exception covers one existing declaration in a kernel header. Remove it when the caller takes ownership.",
-  "sites": [
-    {"header": "arcane/include/kernels/dpas/xe2_gemv.hpp", "line": 2763, "declaration": "static XmxScratchPool pool;"},
-    {"header": "arcane/include/kernels/dpas/xe2_gemv.hpp", "line": 11385, "declaration": "static MoeScratchPool pool;"}
-  ]
+  "note": "Shrink only. Retired to empty in IKC Phase 2C (Wave-73C); zero mutable static/global declarations remain in arcane/include/kernels/.",
+  "sites": []
 }

@@ -25,6 +25,7 @@
 #include "qwen4_df2_fast.hpp"
 #include "qwen4_df2_wide.hpp"
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "kernel_plan_config.hpp"
 #include "safetensors.hpp"
 #include "tp_allreduce.hpp"
@@ -53,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2232,7 +2234,7 @@ public:
                 // Attention half: norm -> dynamic conv kernel -> conv(side 0) -> Q, K|V -> norm/RoPE -> attention -> O ->
                 // conv(side 1) + residual.
                 ::b70::launch_rmsnorm(q, b.x, L.attn_norm, b.hh, Mb, E, eps);
-                ::b70::launch_gemm(q, L.attn_cproj.type, L.attn_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
+                launch_gemm(q, L.attn_cproj.type, L.attn_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
                 conv(q, b.hh, b.dyn, L.attn_base, b.xc, Mb, 0, false);
                 project_trunk(q, L.wq, b.xc, b.qb, Mb);
                 project_trunk_kv(q, L.wkv, b.xc, b.kvb, Mb);
@@ -2272,7 +2274,7 @@ public:
 
                 // MLP half: norm -> dynamic conv kernel -> conv(side 0) -> gate|up -> SiLU*up -> down -> conv(side 1) + residual.
                 ::b70::launch_rmsnorm(q, b.x, L.mlp_norm, b.hh, Mb, E, eps);
-                ::b70::launch_gemm(q, L.mlp_cproj.type, L.mlp_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
+                launch_gemm(q, L.mlp_cproj.type, L.mlp_cproj.ptr, b.hh, b.dyn, CPROJ, E, Mb);
                 conv(q, b.hh, b.dyn, L.mlp_base, b.xc, Mb, 0, false);
                 project_trunk(q, L.wgu, b.xc, b.gu, Mb);
                 {
@@ -2292,7 +2294,7 @@ public:
         // before read_topk_rank() drains the queue (0-ULP bit-exact: neither y1 nor b.gate changes below).
         if (r == 0) {
             ::b70::ScopedProfSink sel_sink(pr, "df2_select");
-            ::b70::launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, y1, b.gate, R, E, n);
+            launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, y1, b.gate, R, E, n);
         }
 
         // Target LM head (this rank's slice, or the Wave-8H prefix+tail shortlist of it) and per-row top-16.
@@ -2403,7 +2405,7 @@ public:
         const int pre_gate_n = b.gate_n;
         b.gate_n = 0;
         if (pre_gate_n != n) {
-            ::b70::launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, b.y + E, b.gate, R, E, n);
+            launch_gemm(q, b.sel_hidden.type, b.sel_hidden.ptr, b.y + E, b.gate, R, E, n);
         }
         {
             const float* gt = b.gate;
@@ -3019,6 +3021,14 @@ public:
     }
 
 private:
+    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment. Some callers open a
+    // VerifyScope just before the launch, and the graph opens the DrafterScope: a plan must not be kept between calls.
+    static void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
+                            int N, int K, int M) {
+        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::nullopt,
+                           ::b70::kernel_plan::gemv_runtime_plan(), ::b70::drafter_mode_on());
+    }
+
     // Test the full projection before the legacy batched path splits rows by slot.
     void project_trunk(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y,
                        int rows, const int* counts = nullptr, int n_items = 0, bool wide = false) const {
@@ -3137,7 +3147,7 @@ private:
             }
         }
         if (counts) launch_kpar_runs(q, w, x, y, w.N, w.K, counts, n_items, 8);
-        else        ::b70::launch_gemm(q, w.type, w.ptr, x, y, w.N, w.K, rows);
+        else        launch_gemm(q, w.type, w.ptr, x, y, w.N, w.K, rows);
     }
 
     // A 5..8-row Q8_0_P/BF16 ESIMD drafter projection selects the large register file.
@@ -3150,13 +3160,13 @@ private:
                                        ::b70::env_flag("B70_DF2_ESIMD_M8", true);
         if (num_slots == 1 || rows <= 4 || N < 1024 || !wide_esimd ||
             (type != ::b70::GGML_Q8_0_P && type != ::b70::GGML_BF16)) {
-            ::b70::launch_gemm(q, type, w, x, y, N, K, rows);
+            launch_gemm(q, type, w, x, y, N, K, rows);
             return;
         }
         const int first = (rows + 1) / 2;
         ::b70::VerifyScope paired_bf16(type == ::b70::GGML_BF16);
-        ::b70::launch_gemm(q, type, w, x, y, N, K, first);
-        ::b70::launch_gemm(q, type, w, x + static_cast<size_t>(first) * K, y + static_cast<size_t>(first) * N,
+        launch_gemm(q, type, w, x, y, N, K, first);
+        launch_gemm(q, type, w, x + static_cast<size_t>(first) * K, y + static_cast<size_t>(first) * N,
                            N, K, rows - first);
     }
 
@@ -3192,7 +3202,7 @@ private:
                 ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(glob, 16),
                                                 Q8PBatchEsimdKernel<8>{w, xp, yp, N, N, K, n_blocks}));
             } else {
-                ::b70::launch_gemm(q, ::b70::GGML_Q8_0_P, w, xp, yp, N, K, chunk);
+                launch_gemm(q, ::b70::GGML_Q8_0_P, w, xp, yp, N, K, chunk);
             }
             off += chunk;
         }
@@ -3204,7 +3214,7 @@ private:
         for (int off = 0; off < rows;) {
             const int rem = rows - off;
             const int chunk = (rem == 1) ? 1 : ((rem == 5) ? 3 : std::min(4, rem));
-            ::b70::launch_gemm(q, ::b70::GGML_BF16, w, x + static_cast<size_t>(off) * K,
+            launch_gemm(q, ::b70::GGML_BF16, w, x + static_cast<size_t>(off) * K,
                                y + static_cast<size_t>(off) * N, N, K, chunk);
             off += chunk;
         }
@@ -3214,7 +3224,7 @@ private:
                                       int N, int K, int rows, int max_chunk) {
         for (int off = 0; off < rows;) {
             const int chunk = std::min(max_chunk, rows - off);
-            ::b70::launch_gemm(q, type, w, x + static_cast<size_t>(off) * K,
+            launch_gemm(q, type, w, x + static_cast<size_t>(off) * K,
                                y + static_cast<size_t>(off) * N, N, K, chunk);
             off += chunk;
         }
@@ -3225,7 +3235,7 @@ private:
                              int N, int K, const int* counts, int n_items, int total_rows) const {
         if (type == ::b70::GGML_Q4_0_P) {
             if (N < 4096) {
-                ::b70::launch_gemm(q, type, w, x, y, N, K, total_rows);
+                launch_gemm(q, type, w, x, y, N, K, total_rows);
                 return;
             }
             // N >= 4096 (wgu): M=1..6 use KS=4; M=7..8 use KS=8. Group runs with matching KS.
@@ -3259,7 +3269,7 @@ private:
                     } else {
                         chunk = std::min(8, rem);
                     }
-                    ::b70::launch_gemm(q, type, w, xr + static_cast<size_t>(r_off) * K,
+                    launch_gemm(q, type, w, xr + static_cast<size_t>(r_off) * K,
                                        yr + static_cast<size_t>(r_off) * N, N, K, chunk);
                     r_off += chunk;
                 }
@@ -3354,7 +3364,7 @@ private:
                 } else {
                     chunk = rem - 5;
                 }
-                ::b70::launch_gemm(q, type, w, xr + static_cast<size_t>(r_off) * K,
+                launch_gemm(q, type, w, xr + static_cast<size_t>(r_off) * K,
                                    yr + static_cast<size_t>(r_off) * N, N, K, chunk);
                 r_off += chunk;
             }
@@ -3370,7 +3380,7 @@ private:
             int off = 0;
             for (int j0 = 0; j0 < n_items;) {
                 if (counts[j0] == 8) {
-                    ::b70::launch_gemm(q, w.type, w.ptr, x + static_cast<size_t>(off) * K,
+                    launch_gemm(q, w.type, w.ptr, x + static_cast<size_t>(off) * K,
                                        y + static_cast<size_t>(off) * N, N, K, 8);
                     off += 8;
                     ++j0;
@@ -3630,16 +3640,18 @@ private:
     void project_context(sycl::queue& q, const ::b70::DevWeight& w, const float* x, float* y, int rows) const {
         static const bool use_xmx = ::b70::env_flag("B70_XMX_PREFILL", true);
         if (num_slots == 1 || rows < 16 || !use_xmx) {
-            ::b70::launch_gemm(q, w.type, w.ptr, x, y, w.N, w.K, rows);
+            launch_gemm(q, w.type, w.ptr, x, y, w.N, w.K, rows);
             return;
         }
         const bool kv = w.N == KVS;
         const int splits = rows <= 32 ? (kv ? 8 : 4) : (kv && w.type == ::b70::GGML_BF16 ? 4 : 1);
+        const ::b70::GemvPlan plan = ::b70::kernel_plan::gemv_runtime_plan();
         auto run = [&]<uint32_t T>() {
             if (splits > 1)
-                ::b70::launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, w.ptr, x, y, w.N, w.K, rows, splits);
+                ::b70::launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, w.ptr, x, y, w.N, w.K, rows, splits,
+                                                            nullptr, false, false, plan);
             else
-                ::b70::launch_gemm_xmx_dpas<T, 1, 4>(q, w.ptr, x, y, w.N, w.K, rows);
+                ::b70::launch_gemm_xmx_dpas<T, 1, 4>(q, w.ptr, x, y, w.N, w.K, rows, nullptr, false, false, plan);
         };
         if (w.type == ::b70::GGML_Q8_0_P) run.template operator()<::b70::GGML_Q8_0_P>();
         else                              run.template operator()<::b70::GGML_BF16>();
@@ -3774,7 +3786,7 @@ private:
                 default: cproj_conv_m<8>(q, w.ptr, hh, dyn, base, xc); return;
             }
         }
-        ::b70::launch_gemm(q, w.type, w.ptr, hh, dyn, CPROJ, E, Mb);
+        launch_gemm(q, w.type, w.ptr, hh, dyn, CPROJ, E, Mb);
         conv(q, hh, dyn, base, xc, Mb, 0, false);
     }
 

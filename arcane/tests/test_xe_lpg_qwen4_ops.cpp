@@ -4,6 +4,7 @@
 #if !defined(_WIN32) || !defined(B70_XE_LPG)
 #error "Build for Windows Xe-LPG"
 #endif
+#include "gguf.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 

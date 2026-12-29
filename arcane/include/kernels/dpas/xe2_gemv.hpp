@@ -9,17 +9,26 @@
 //   3. Batched SIMD16 Weight-Reusing GEMM fallback (M=2..7 or K-quants).
 //   4. Fused 3D MoE Expert GEMV/GEMM (Gate+Up+GeGLU/SwiGLU & Deterministic Weighted Down-Reduce).
 //   5. GPU Embedding Lookup (with optional scale) & Deterministic Argmax.
-#include "gguf.hpp"
+//
+// Env-free: launchers read their switches, the caller's VerifyScope state and the scratch pools from a trailing
+// `const GemvPlan& plan`. GemvPlan{} is an unset environment outside a VerifyScope. Production callers pass
+// kernel_plan::gemv_runtime_plan() (runtime/gemv_plan_runtime.hpp), built again for every launch. Two caller states
+// are not in GemvPlan and are separate arguments: `drafter` (drafter_mode_on()) and `esimd_hc_up` (esimd_hc_up_enabled()).
+#include "ggml_types.hpp"
 #include <string_view>
 
 #ifndef B70_SHARED_HOST_ONLY
-#include "device.hpp"
-#include "xe2_xebit4.hpp"
+#include "device_weight.hpp"
+#include "iquant_lut_cache.hpp"
+#include "kernel_plan_types.hpp"
+#include "moe_scratch_pool.hpp"
+#include "prof_sink.hpp"
 #include "xe2_gguf_moe_fast.hpp"
 #include "xe2_iquant_gguf.hpp"
-#include "iquant_lut_cache.hpp"
-#include "iq3s_gu_stats_sink.hpp"
-#include "kernel_plan_config.hpp"
+#include "xe2_xebit4.hpp"
+#include "xebit4_ptr_meta.hpp"
+#include "xebit4_scratch_pool.hpp"
+#include "xmx_scratch_pool.hpp"
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
@@ -52,6 +61,31 @@ inline uint32_t rd_u32_a2(const uint8_t* ptr) {
     const uint32_t* p4 = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
     if ((a & 2u) == 0u) return p4[0];
     return (p4[0] >> 16) | (p4[1] << 16);
+}
+
+// The plan's pools, else the process pools.
+inline XmxScratchPool& gemv_xmx_pool(const GemvPlan& plan) {
+    return plan.xmx_pool ? *plan.xmx_pool : xmx_scratch_pool();
+}
+inline MoeScratchPool& gemv_moe_pool(const GemvPlan& plan) {
+    return plan.moe_pool ? *plan.moe_pool : moe_scratch_pool();
+}
+inline XeBit4ScratchPool& gemv_xebit4_pool(const GemvPlan& plan) {
+    return plan.xebit4_pool ? *plan.xebit4_pool : xebit4_scratch_pool();
+}
+
+// Row-chunk width of a launch, as verify_chunk_cap() (dispatch_m.hpp).
+constexpr int gemv_chunk_cap(const GemvPlan& plan, int chunk, int vmax) noexcept {
+    if (!plan.verify) return chunk;
+    int w = plan.xebit4.verify_chunk;
+    if (vmax < w) w = vmax;
+    if (w < 1) w = 1;
+    return (chunk > w) ? w : chunk;
+}
+
+// As vram_alloc_fits() (runtime/device.hpp).
+constexpr bool repack_alloc_fits(size_t vram_limit, size_t total_vram_bytes, size_t bytes) noexcept {
+    return bytes <= vram_limit && total_vram_bytes <= vram_limit - bytes;
 }
 
 // -----------------------------------------------------------------------------
@@ -104,10 +138,12 @@ inline void launch_repack_q8_0_to_planar(
     );
 }
 
-inline void repack_q8_0_dev_weight(DeviceContext& dev, DevWeight& w, uint8_t*& tmp_buf, size_t& tmp_cap) {
+// Device is DeviceContext (runtime/device.hpp), a template parameter so that this header does not include it.
+template <class Device>
+inline void repack_q8_0_dev_weight(Device& dev, DevWeight& w, uint8_t*& tmp_buf, size_t& tmp_cap) {
     if (!w.ptr || w.type != GGML_Q8_0 || w.n_experts != 1 || w.N <= 0 || w.K <= 0 || (w.K % 64) != 0) return;
     if (w.nbytes > tmp_cap) {
-        if (!vram_alloc_fits(dev.vram_limit(), dev.total_vram_bytes, w.nbytes)) return;
+        if (!repack_alloc_fits(dev.vram_limit(), dev.total_vram_bytes, w.nbytes)) return;
         if (tmp_buf) { dev.q.wait(); sycl::free(tmp_buf, dev.ctx); tmp_buf = nullptr; tmp_cap = 0; }
         tmp_buf = sycl::malloc_device<uint8_t>(w.nbytes, dev.dev, dev.ctx);
         if (!tmp_buf) return; // gracefully fall back to un-repacked Q8_0 if near VRAM cap
@@ -240,8 +276,9 @@ struct RepackQ4KToPlanarKernel {
     }
 };
 
+template <class Device>
 inline void repack_kquant_dev_weight(
-    DeviceContext& dev, DevWeight& w, uint8_t*& tmp_buf, size_t& tmp_cap,
+    Device& dev, DevWeight& w, uint8_t*& tmp_buf, size_t& tmp_cap,
     bool allow_q6k = true, bool allow_q5k = true, bool allow_q4k = true
 ) {
     if (!w.ptr || w.N <= 0 || w.K <= 0 || (w.K % 256) != 0 || w.n_experts <= 0) return;
@@ -266,7 +303,7 @@ inline void repack_kquant_dev_weight(
     const size_t need_bytes = static_cast<size_t>(chunk_exps) * exp_bytes;
     if (need_bytes > tmp_cap) {
         const size_t lim = dev.vram_limit();
-        if (!vram_alloc_fits(lim, dev.total_vram_bytes, need_bytes)) return; // stay strictly inside reserve guard
+        if (!repack_alloc_fits(lim, dev.total_vram_bytes, need_bytes)) return; // stay strictly inside reserve guard
         if (tmp_buf) { dev.q.wait(); sycl::free(tmp_buf, dev.ctx); tmp_buf = nullptr; tmp_cap = 0; }
         tmp_buf = sycl::malloc_device<uint8_t>(need_bytes, dev.dev, dev.ctx);
         if (!tmp_buf) return;
@@ -1295,7 +1332,7 @@ struct GemvQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -1359,7 +1396,7 @@ struct GemvQ8PR2EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -1665,7 +1702,7 @@ struct GemvBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -1762,7 +1799,7 @@ struct GemvBf16R2EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -1814,8 +1851,8 @@ struct GemvBf16R2EsimdKernel {
 
 // NEO serializes multi-card ESIMD launches at 16 work-items. Kernels that
 // split K keep their logical partition count when using a smaller workgroup.
-inline int bf16_decode_workgroup(int width = 16) {
-    return width == 16 && xebit4_is_multi_gpu() ? 8 : width;
+inline int bf16_decode_workgroup(int width = 16, const GemvPlan& plan = GemvPlan{}) {
+    return width == 16 && plan.xebit4.multi_gpu ? 8 : width;
 }
 
 // Wave-8C: calls f(std::integral_constant<int, rows>{}) for a runtime row
@@ -1841,9 +1878,10 @@ inline void launch_gemv_bf16_esimd(
     const uint16_t* W, const float* X, float* Y,
     int N, int K,
     const float* bias = nullptr,
-    bool add_to_y = false
+    bool add_to_y = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
-    const int WG = bf16_decode_workgroup();
+    const int WG = bf16_decode_workgroup(16, plan);
     // M=1 runs R2 (one product per 64 K) on this shape and the R1 pair form
     // otherwise. Wave-8C verify rows follow that: R2 or the PAIR=false R1
     // kernel (same per-row arithmetic as R2) on the R2 shape, PAIR=true R1
@@ -1869,7 +1907,7 @@ inline void launch_gemv_bf16_esimd(
         return;
     } else {
         if constexpr (M_CONST > 1) {
-            if (!r2_shape && ::b70::verify_mode_on()) {
+            if (!r2_shape && plan.verify) {
                 prof_emit(q.parallel_for(
                     sycl::nd_range<1>(glob, WG),
                     GemvBf16EsimdKernel<M_CONST, true>{W, X, Y, bias, N, K, add_to_y}
@@ -1899,7 +1937,7 @@ struct QkvBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -2006,9 +2044,9 @@ inline void launch_qkv_bf16_esimd(
     sycl::queue& q,
     const uint8_t* Wq, const uint8_t* Wk, const uint8_t* Wv,
     const float* X, float* Yq, float* Yk, float* Yv,
-    int Nq, int Nkv, int K, int M
+    int Nq, int Nkv, int K, int M, const GemvPlan& plan = GemvPlan{}
 ) {
-    const int WG = bf16_decode_workgroup();
+    const int WG = bf16_decode_workgroup(16, plan);
     const int total_n = Nq + 2 * Nkv;
     const size_t glob = static_cast<size_t>((total_n + WG - 1) / WG) * WG;
     const uint16_t* wq16 = reinterpret_cast<const uint16_t*>(Wq);
@@ -2030,8 +2068,8 @@ inline void launch_qkv_bf16_esimd(
     // Wave-8C verify mode: chunks of up to min(B70_VERIFY_CHUNK, 8) rows of the
     // PAIR kernel, whose per-row arithmetic is the M=1 kernel's (vmax = 8), so
     // the whole verify block reads Wq/Wk/Wv once.
-    const bool vmode = ::b70::verify_mode_on();
-    const int max_ch = vmode ? ::b70::verify_chunk_cap(::b70::kVerifyChunkMax, ::b70::kVerifyChunkMax) : 4;
+    const bool vmode = plan.verify;
+    const int max_ch = vmode ? gemv_chunk_cap(plan, kPlanVerifyRows, kPlanVerifyRows) : 4;
     const float* X0 = X;
     float* Yq0 = Yq;
     float* Yk0 = Yk;
@@ -2074,8 +2112,11 @@ inline void dispatch_gemv_mr(
     const uint8_t* W, const float* X, float* Y,
     int N, int K,
     const float* bias = nullptr,
-    bool add_to_y = false
+    bool add_to_y = false,
+    const GemvPlan& plan = GemvPlan{},
+    bool drafter = false   // drafter_mode_on() of the caller
 ) {
+    (void)drafter;  // read for Q8_0_P and BF16 only
     if constexpr (WType == GGML_NVFP4 && M_BATCH == 1) {
         launch_gemv_m1_r4<GGML_NVFP4>(q, W, X, Y, N, K, bias, add_to_y);
         return;
@@ -2087,30 +2128,30 @@ inline void dispatch_gemv_mr(
     // Q6_K_P lane map, which keeps M=1's R below). M_BATCH >= 5 reaches the
     // ESIMD kernels only in verify mode or (B70_DF2_ESIMD_M8) inside a
     // DrafterScope, so target short prefills and MTP keep their codegen.
-    const bool vmode = ::b70::verify_mode_on();
+    const bool vmode = plan.verify;
     (void)vmode;  // unused for weight types without a verify-specific rule
-    if constexpr (WType == GGML_Q8_0_P && M_BATCH >= 1 && M_BATCH <= ::b70::kVerifyChunkMax) {
-        static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-        static const bool df_esimd  = env_flag("B70_DF2_ESIMD_M8", true);
+    if constexpr (WType == GGML_Q8_0_P && M_BATCH >= 1 && M_BATCH <= kPlanVerifyRows) {
+        const bool use_esimd = plan.esimd_decode;
+        const bool df_esimd = plan.df2_esimd_m8;
         const bool m1_shape_ok = (M_BATCH > 1 && !vmode) || (N >= 4096) || (K <= 1024);
-        if (use_esimd && (M_BATCH <= 4 || vmode || (df_esimd && ::b70::drafter_mode_on())) && m1_shape_ok && N >= 1024 && (K % 256) == 0 &&
+        if (use_esimd && (M_BATCH <= 4 || vmode || (df_esimd && drafter)) && m1_shape_ok && N >= 1024 && (K % 256) == 0 &&
             ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u)) {
             launch_gemv_q8p_esimd<M_BATCH>(q, W, X, Y, N, K, bias, add_to_y);
             return;
         }
     }
-    if constexpr (WType == GGML_BF16 && M_BATCH >= 1 && M_BATCH <= ::b70::kVerifyChunkMax) {
-        static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-        static const bool df_esimd  = env_flag("B70_DF2_ESIMD_M8", true);
-        if (use_esimd && (M_BATCH <= 4 || vmode || (df_esimd && ::b70::drafter_mode_on())) && N >= 1024 && (K % 64) == 0 &&
+    if constexpr (WType == GGML_BF16 && M_BATCH >= 1 && M_BATCH <= kPlanVerifyRows) {
+        const bool use_esimd = plan.esimd_decode;
+        const bool df_esimd = plan.df2_esimd_m8;
+        if (use_esimd && (M_BATCH <= 4 || vmode || (df_esimd && drafter)) && N >= 1024 && (K % 64) == 0 &&
             ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u)) {
-            launch_gemv_bf16_esimd<M_BATCH>(q, reinterpret_cast<const uint16_t*>(W), X, Y, N, K, bias, add_to_y);
+            launch_gemv_bf16_esimd<M_BATCH>(q, reinterpret_cast<const uint16_t*>(W), X, Y, N, K, bias, add_to_y, plan);
             return;
         }
     }
-    if constexpr (WType == GGML_Q6_K_P && M_BATCH >= 5 && M_BATCH <= ::b70::kVerifyChunkMax) {
+    if constexpr (WType == GGML_Q6_K_P && M_BATCH >= 5 && M_BATCH <= kPlanVerifyRows) {
         // dot_q6kp_rows_multi maps lanes to K differently for R = 1 and R >= 2.
         // (Bounded to verify widths: no R = 2 instantiation for the 16/32-row prefill chunks.)
         if (vmode && N >= 4096) {
@@ -2561,11 +2602,7 @@ inline void launch_gemv_m1_slm_r2(
 // float4 (no per-block SLM copy and its two barriers), the 16 IQ4_NL code values come from a 16-float SLM table
 // written once per work-group, and the weights are read once for MR <= 8 rows instead of once per row (verify mode
 // used to launch the M = 1 kernel per row). Needs a 16-byte aligned X, a 4-byte aligned W and K % 256 == 0.
-inline bool iq4xs_dec_fast() {
-    static const bool on = env_flag("B70_IQ4XS_DEC_FAST", true);
-    return on;
-}
-
+// Selected by GemvPlan::iq4xs_dec_fast.
 template <int MR>
 struct GemvIq4xsMrKernel {
     static constexpr int kR = 2;     // rows per sub-group, as in launch_gemv_m1_slm_r2
@@ -2683,87 +2720,6 @@ inline void launch_gemv_iq4xs_mr(
 //      - Batched 2D-block-loads of MatA[0..MT-1] followed by interleaved part-outer DPAS
 //        across M_TILE = MT * 8 tokens (MT = 1/2/4 -> 8/16/32 tokens/WG), 0 spills at grf_size<256>.
 // -----------------------------------------------------------------------------
-struct XmxScratchPool {
-    struct Entry {
-        sycl::device dev;
-        sycl::context ctx;
-        sycl::queue q;
-        sycl::ext::oneapi::bfloat16* p_buf = nullptr;
-        size_t p_cap = 0;
-        float* sx_buf = nullptr;
-        size_t sx_cap = 0;
-        float* ks_buf = nullptr;
-        size_t ks_cap = 0;
-    };
-    std::mutex mu;
-    std::vector<Entry> entries;
-
-    ~XmxScratchPool() {
-        for (auto& e : entries) {
-            try { e.q.wait(); } catch (...) {}
-            if (e.p_buf)  { try { sycl::free(e.p_buf,  e.ctx); } catch (...) {} }
-            if (e.sx_buf) { try { sycl::free(e.sx_buf, e.ctx); } catch (...) {} }
-            if (e.ks_buf) { try { sycl::free(e.ks_buf, e.ctx); } catch (...) {} }
-        }
-    }
-
-    void acquire(sycl::queue& q, size_t need_p_elems, size_t need_sx_elems,
-                 sycl::ext::oneapi::bfloat16*& out_p, float*& out_sx,
-                 size_t need_ks_elems = 0, float** out_ks = nullptr) {
-        std::lock_guard<std::mutex> lk(mu);
-        sycl::device dev = q.get_device();
-        sycl::context ctx = q.get_context();
-        Entry* found = nullptr;
-        for (auto& e : entries) {
-            if (e.dev == dev) { found = &e; break; }
-        }
-        if (!found) {
-            entries.push_back(Entry{dev, ctx, q, nullptr, 0, nullptr, 0, nullptr, 0});
-            found = &entries.back();
-        } else if (found->ctx != ctx) {
-            // New SYCL context on same device: release old context's scratch cleanly
-            try { found->q.wait(); } catch (...) {}
-            if (found->p_buf)  sycl::free(found->p_buf,  found->ctx);
-            if (found->sx_buf) sycl::free(found->sx_buf, found->ctx);
-            if (found->ks_buf) sycl::free(found->ks_buf, found->ctx);
-            found->ctx = ctx;
-            found->q = q;
-            found->p_buf = nullptr;  found->p_cap = 0;
-            found->sx_buf = nullptr; found->sx_cap = 0;
-            found->ks_buf = nullptr; found->ks_cap = 0;
-        }
-        if (need_p_elems > found->p_cap) {
-            if (found->p_buf) { q.wait(); sycl::free(found->p_buf, ctx); found->p_buf = nullptr; found->p_cap = 0; }
-            size_t cap = need_p_elems;
-            found->p_buf = sycl::malloc_device<sycl::ext::oneapi::bfloat16>(cap, dev, ctx);
-            if (!found->p_buf) throw std::runtime_error("XmxScratchPool: failed to allocate P scratch");
-            found->p_cap = cap;
-        }
-        if (need_sx_elems > found->sx_cap) {
-            if (found->sx_buf) { q.wait(); sycl::free(found->sx_buf, ctx); found->sx_buf = nullptr; found->sx_cap = 0; }
-            size_t cap = need_sx_elems;
-            found->sx_buf = sycl::malloc_device<float>(cap, dev, ctx);
-            if (!found->sx_buf) throw std::runtime_error("XmxScratchPool: failed to allocate SX scratch");
-            found->sx_cap = cap;
-        }
-        if (need_ks_elems > found->ks_cap) {
-            if (found->ks_buf) { q.wait(); sycl::free(found->ks_buf, ctx); found->ks_buf = nullptr; found->ks_cap = 0; }
-            size_t cap = need_ks_elems;
-            found->ks_buf = sycl::malloc_device<float>(cap, dev, ctx);
-            if (!found->ks_buf) throw std::runtime_error("XmxScratchPool: failed to allocate KS scratch");
-            found->ks_cap = cap;
-        }
-        out_p  = found->p_buf;
-        out_sx = found->sx_buf;
-        if (out_ks) *out_ks = found->ks_buf;
-    }
-};
-
-inline XmxScratchPool& xmx_scratch_pool() {
-    static XmxScratchPool pool;
-    return pool;
-}
-
 constexpr bool xmx_wtype_uses_fp16(uint32_t wt) {
     return wt == GGML_Q8_0_P || wt == GGML_Q8_0 || wt == GGML_Q4_K || wt == GGML_Q5_K || wt == GGML_Q6_K ||
            wt == GGML_Q4_K_P || wt == GGML_Q5_K_P || wt == GGML_Q6_K_P ||
@@ -3810,10 +3766,7 @@ struct IQuantXmxGemmKernel {
 // with a +0.0 accumulator) and the same tot = fma(scale_eff, c, tot). Both 16-value halves are decoded first and
 // each 8-row block uses one scratch accumulator, so an M tile holds MT = 6 row blocks (48 rows) at 128 GRF.
 // Row blocks entirely past M are skipped (they were computed and never stored).
-inline bool iquant_dense_fast() {
-    static const bool on = env_flag("B70_IQ_DENSE_FAST", true);
-    return on;
-}
+// Selected by GemvPlan::iq_dense_fast.
 inline constexpr int kIquantDenseFastMt = 6;
 
 template <uint32_t WType, int MT, int NSG = 8>
@@ -4043,7 +3996,7 @@ struct IQuantXmxGemmFastKernel {
 template <uint32_t WType, int NSG = 8>
 inline bool launch_iquant_xmx_dense_fast(
     sycl::queue& q, const uint8_t* W, const float* X, float* Y,
-    int N, int K, int M, const float* bias, bool add_to_y
+    int N, int K, int M, const float* bias, bool add_to_y, const GemvPlan& plan = GemvPlan{}
 ) {
     using KType = IQuantXmxGemmFastKernel<WType, kIquantDenseFastMt, NSG>;
     constexpr int M_TILE = KType::M_TILE;
@@ -4069,7 +4022,7 @@ inline bool launch_iquant_xmx_dense_fast(
     if (!q.is_in_order()) return false;
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    xmx_scratch_pool().acquire(q, plane, 0, dP, dSX);
+    gemv_xmx_pool(plan).acquire(q, plane, 0, dP, dSX);
     launch_xmx_split_x<1>(q, X, dP, nullptr, M, Mpad, K);
 
     const int gm = Mpad / M_TILE;
@@ -4091,7 +4044,7 @@ inline bool launch_iquant_xmx_dense_fast(
 template <uint32_t WType, int MT, int NSG = 8>
 inline bool launch_iquant_xmx_dpas(
     sycl::queue& q, const uint8_t* W, const float* X, float* Y,
-    int N, int K, int M, const float* bias, bool add_to_y
+    int N, int K, int M, const float* bias, bool add_to_y, const GemvPlan& plan = GemvPlan{}
 ) {
     using KType = IQuantXmxGemmKernel<WType, MT, NSG>;
     constexpr int M_TILE = KType::M_TILE;
@@ -4099,8 +4052,8 @@ inline bool launch_iquant_xmx_dpas(
     // B70_IQ_DENSE_FAST: same output bits, 48-row tiles (the scratch pads M to a multiple of 48 instead of 16).
     // Falls through to the kernel above when the fast launcher declines (alignment / size checks).
     if constexpr (WType != GGML_IQ1_S) {
-        if (iquant_dense_fast() &&
-            launch_iquant_xmx_dense_fast<WType, NSG>(q, W, X, Y, N, K, M, bias, add_to_y)) return true;
+        if (plan.iq_dense_fast &&
+            launch_iquant_xmx_dense_fast<WType, NSG>(q, W, X, Y, N, K, M, bias, add_to_y, plan)) return true;
     }
     if (!W || !X || !Y || M <= 0 || N < 16 || K <= 0 || (K % 256) != 0 ||
         !iquant_detail::aligned4(X) || !iquant_detail::aligned4(Y) ||
@@ -4120,7 +4073,7 @@ inline bool launch_iquant_xmx_dpas(
     if (!q.is_in_order()) return false;
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    xmx_scratch_pool().acquire(q, plane, 0, dP, dSX);
+    gemv_xmx_pool(plan).acquire(q, plane, 0, dP, dSX);
     launch_xmx_split_x<1>(q, X, dP, nullptr, M, Mpad, K);
 
     const int gm = Mpad / M_TILE;
@@ -4140,16 +4093,16 @@ inline bool launch_iquant_xmx_dpas(
 
 inline bool try_launch_iquant_xmx_gemm(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
-    int N, int K, int M, const float* bias, bool add_to_y
+    int N, int K, int M, const float* bias, bool add_to_y, const GemvPlan& plan = GemvPlan{}
 ) {
     if (wtype != GGML_IQ1_S && wtype != GGML_IQ3_S && wtype != GGML_IQ4_XS) return false;
-    static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
-    if (!use_xmx || ::b70::dispatch_m(M) < 64) return false;
+    const bool use_xmx = plan.xmx_prefill;
+    if (!use_xmx || plan.family_rows(M) < 64) return false;
     if (wtype == GGML_IQ1_S)
-        return launch_iquant_xmx_dpas<GGML_IQ1_S, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
+        return launch_iquant_xmx_dpas<GGML_IQ1_S, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y, plan);
     if (wtype == GGML_IQ3_S)
-        return launch_iquant_xmx_dpas<GGML_IQ3_S, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
-    return launch_iquant_xmx_dpas<GGML_IQ4_XS, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
+        return launch_iquant_xmx_dpas<GGML_IQ3_S, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y, plan);
+    return launch_iquant_xmx_dpas<GGML_IQ4_XS, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y, plan);
 }
 
 // Native Xe2 ESIMD xmx::dpas + hardware 2D LSC transpose Q8_0_P FP16 GEMM (grf_size<128>, 0 B spill!)
@@ -4294,10 +4247,11 @@ template <uint32_t WType, int MT, int NSG, bool USE_KSPLIT, bool FORCE_FP16>
 inline bool try_launch_esimd_xmx_q8p_fp16(
     sycl::queue& q,
     const uint8_t* W, const sycl::ext::oneapi::bfloat16* dP, float* Y,
-    const float* bias, int N, int K, int M, int Mpad, bool add_to_y, int k_splits
+    const float* bias, int N, int K, int M, int Mpad, bool add_to_y, int k_splits,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     if constexpr (WType == GGML_Q8_0_P && FORCE_FP16) {
-        static const bool use_esimd_xmx = env_flag("B70_ESIMD_XMX", true);
+        const bool use_esimd_xmx = plan.esimd_xmx;
         if (!use_esimd_xmx) return false;
         const int k_req = USE_KSPLIT ? (k_splits * 256) : 256;
         if (N < 16 || K < k_req || (K % k_req) != 0) return false;
@@ -4321,7 +4275,7 @@ inline bool try_launch_esimd_xmx_q8p_fp16(
         return true;
     } else {
         (void)q; (void)W; (void)dP; (void)Y; (void)bias;
-        (void)N; (void)K; (void)M; (void)Mpad; (void)add_to_y; (void)k_splits;
+        (void)N; (void)K; (void)M; (void)Mpad; (void)add_to_y; (void)k_splits; (void)plan;
         return false;
     }
 }
@@ -4603,10 +4557,11 @@ template <uint32_t WType, int MT, int NSG, bool USE_KSPLIT>
 inline bool try_launch_esimd_xmx_bf16(
     sycl::queue& q,
     const uint8_t* W, const sycl::ext::oneapi::bfloat16* dP, float* Y,
-    const float* bias, size_t plane, int N, int K, int M, int Mpad, bool add_to_y, int k_splits
+    const float* bias, size_t plane, int N, int K, int M, int Mpad, bool add_to_y, int k_splits,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     if constexpr (WType == GGML_BF16) {
-        static const bool use_esimd_xmx = env_flag("B70_ESIMD_XMX", true);
+        const bool use_esimd_xmx = plan.esimd_xmx;
         if (!use_esimd_xmx) return false;
         const int k_req = USE_KSPLIT ? (k_splits * 32) : 32;
         if (N < 16 || K < k_req || (K % k_req) != 0) return false;
@@ -4805,13 +4760,13 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean(
     sycl::queue& q,
     uint32_t wtype, const uint8_t* W, const float* Xn,
     float* CurOut, int E, int hc_lr, int M,
-    bool emit_cur_fp16, bool* cur_p16_out
+    bool emit_cur_fp16, bool* cur_p16_out,
+    const GemvPlan& plan = GemvPlan{}, bool esimd_hc_up = false
 ) {
     if (cur_p16_out) *cur_p16_out = false;
-    // Wave-8E: B70_ESIMD_HC_UP is a runtime toggle (env default off; --mode balanced|speed or
-    // `O esimd_hc_up 1` switch it on). B70_ESIMD_XMX=0 still disables it for the whole process.
-    static const bool esimd_xmx_on = env_flag("B70_ESIMD_XMX", true);
-    const bool use_esimd_xmx = esimd_xmx_on && ::b70::esimd_hc_up_enabled();
+    // Wave-8E: esimd_hc_up is the caller's esimd_hc_up_enabled(), a runtime toggle (B70_ESIMD_HC_UP, env default
+    // off; --mode balanced|speed or `O esimd_hc_up 1` switch it on). B70_ESIMD_XMX=0 still disables it.
+    const bool use_esimd_xmx = plan.esimd_xmx && esimd_hc_up;
     if (!use_esimd_xmx || wtype != GGML_Q8_0_P || M < 33 || (E % 16) != 0 || (hc_lr % 256) != 0 || hc_lr < 256) {
         return false;
     }
@@ -4839,7 +4794,7 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean(
     sycl::ext::oneapi::bfloat16* dP_raw = nullptr;
     float* dSX = nullptr;
     const size_t need_p = emit_cur_fp16 ? (cur_plane + lo_plane) : lo_plane;
-    xmx_scratch_pool().acquire(q, need_p, 0, dP_raw, dSX);
+    gemv_xmx_pool(plan).acquire(q, need_p, 0, dP_raw, dSX);
     sycl::half* dP_h = reinterpret_cast<sycl::half*>(dP_raw);
     if ((reinterpret_cast<uintptr_t>(dP_h) & 63u) != 0u) return false;
 
@@ -4875,9 +4830,9 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean(
 inline bool try_launch_esimd_xmx_hc_up_pre_mean_fwht(
     sycl::queue& q,
     uint32_t wtype, const uint8_t* W, const float* Xn,
-    float* CurOut, int E, int hc_lr, int M, int had_seed
+    float* CurOut, int E, int hc_lr, int M, int had_seed, const GemvPlan& plan = GemvPlan{}
 ) {
-    if (wtype != GGML_Q8_0_P || !xebit4_hc_up_fwht_prefill_enabled(kernel_plan::xebit4_plan()) ||
+    if (wtype != GGML_Q8_0_P || !xebit4_hc_up_fwht_prefill_enabled(plan.xebit4) ||
         !xebit4_hc_up_fwht_prefill_shape_ok(E, hc_lr, M)) {
         return false;
     }
@@ -4886,9 +4841,9 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean_fwht(
     const size_t lo_plane = mpad32 * static_cast<size_t>(hc_lr);
     sycl::ext::oneapi::bfloat16* dP_raw = nullptr;
     float* dSX = nullptr;
-    xmx_scratch_pool().acquire(q, lo_plane, 0, dP_raw, dSX);
+    gemv_xmx_pool(plan).acquire(q, lo_plane, 0, dP_raw, dSX);
     return launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
-        q, xebit4_scratch_pool(), W, reinterpret_cast<const sycl::half*>(dP_raw), Xn, CurOut, E, hc_lr, M, had_seed);
+        q, gemv_xebit4_pool(plan), W, reinterpret_cast<const sycl::half*>(dP_raw), Xn, CurOut, E, hc_lr, M, had_seed);
 }
 
 // Fused Xe2 ESIMD XMX HC-Up (Lossless BF16, K=256) + Sigmoid + Xn*Gate + Mean/4 + optional 2-part BF16 CurP (grf_size<128>, 0 B spill!)
@@ -5054,10 +5009,10 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean_bf16(
     sycl::queue& q,
     uint32_t wtype, const uint8_t* W, const float* Xn,
     float* CurOut, int E, int hc_lr, int M,
-    bool emit_cur_bf16, bool* cur_p_out
+    bool emit_cur_bf16, bool* cur_p_out, const GemvPlan& plan = GemvPlan{}
 ) {
     if (cur_p_out) *cur_p_out = false;
-    static const bool use_esimd_hc_up_bf16 = env_flag("B70_ESIMD_XMX", true) && env_flag("B70_ESIMD_HC_UP_BF16", true);
+    const bool use_esimd_hc_up_bf16 = plan.esimd_xmx && plan.esimd_hc_up_bf16;
     if (!use_esimd_hc_up_bf16 || wtype != GGML_BF16 || M < 33 || (E % 32) != 0 || (hc_lr % 32) != 0 || hc_lr < 32) {
         return false;
     }
@@ -5073,7 +5028,7 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean_bf16(
     const size_t need_p    = lo_off + 2u * lo_plane;
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, 0, dP, dSX);
+    gemv_xmx_pool(plan).acquire(q, need_p, 0, dP, dSX);
     if ((reinterpret_cast<uintptr_t>(dP) & 63u) != 0u) return false;
 
     const bool do_cur_p = emit_cur_bf16 && ((M % 32) == 0);
@@ -5222,9 +5177,9 @@ struct EsimdXmxQ8PBf162PartKernel {
 inline bool try_launch_gdn_beta_alpha_xmx_esimd(
     sycl::queue& q,
     uint32_t wtype, const uint8_t* W_ba, const float* X, float* ba_raw,
-    int N, int K, int M
+    int N, int K, int M, const GemvPlan& plan = GemvPlan{}
 ) {
-    static const bool use_gdn_ba = env_flag("B70_ESIMD_GDN_BA", true);
+    const bool use_gdn_ba = plan.esimd_gdn_ba;
     if (!use_gdn_ba || wtype != GGML_Q8_0_P || M < 33 || N < 16 || (N % 16) != 0 || (K % 256) != 0) {
         return false;
     }
@@ -5238,7 +5193,7 @@ inline bool try_launch_gdn_beta_alpha_xmx_esimd(
     const size_t plane = static_cast<size_t>(Mpad) * static_cast<size_t>(K);
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    xmx_scratch_pool().acquire(q, 2u * plane, 0, dP, dSX);
+    gemv_xmx_pool(plan).acquire(q, 2u * plane, 0, dP, dSX);
     if ((reinterpret_cast<uintptr_t>(dP) & 63u) != 0u) return false;
     launch_xmx_split_x<2>(q, X, dP, nullptr, M, Mpad, K);
     const int gm = Mpad / 8;
@@ -5258,7 +5213,8 @@ inline void launch_gemm_xmx_dpas(
     int N, int K, int M,
     const float* bias = nullptr,
     bool add_to_y = false,
-    bool reuse_p = false
+    bool reuse_p = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     using KType = XmxExactGemmKernel<WType, MT, NSG, false, FORCE_FP16, UNIFORM_Q4K>;
     constexpr int SG          = KType::SG;
@@ -5272,16 +5228,16 @@ inline void launch_gemm_xmx_dpas(
 
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX);
+    gemv_xmx_pool(plan).acquire(q, need_p, need_sx, dP, dSX);
 
     if (!reuse_p) {
         launch_xmx_split_x<A_PARTS>(q, X, dP, HAS_DMIN ? dSX : nullptr, M, Mpad, K);
     }
 
-    if (try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, false, FORCE_FP16>(q, W, dP, Y, bias, N, K, M, Mpad, add_to_y, 1)) {
+    if (try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, false, FORCE_FP16>(q, W, dP, Y, bias, N, K, M, Mpad, add_to_y, 1, plan)) {
         return;
     }
-    if (try_launch_esimd_xmx_bf16<WType, MT, NSG, false>(q, W, dP, Y, bias, plane, N, K, M, Mpad, add_to_y, 1)) {
+    if (try_launch_esimd_xmx_bf16<WType, MT, NSG, false>(q, W, dP, Y, bias, plane, N, K, M, Mpad, add_to_y, 1, plan)) {
         return;
     }
 
@@ -5331,7 +5287,8 @@ inline void launch_gemm_xmx_dpas_ksplit(
     int N, int K, int M, int k_splits,
     const float* bias = nullptr,
     bool add_to_y = false,
-    bool reuse_p = false
+    bool reuse_p = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     using KType = XmxExactGemmKernel<WType, MT, NSG, true, FORCE_FP16>;
     constexpr int SG          = KType::SG;
@@ -5347,14 +5304,14 @@ inline void launch_gemm_xmx_dpas_ksplit(
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
     float* dKS = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
+    gemv_xmx_pool(plan).acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
 
     if (!reuse_p || HAS_DMIN) {
         launch_xmx_split_x<A_PARTS>(q, X, dP, HAS_DMIN ? dSX : nullptr, M, Mpad, K);
     }
 
-    if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W, dP, dKS, nullptr, N, K, M, Mpad, false, k_splits) &&
-        !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W, dP, dKS, nullptr, plane, N, K, M, Mpad, false, k_splits)) {
+    if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W, dP, dKS, nullptr, N, K, M, Mpad, false, k_splits, plan) &&
+        !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W, dP, dKS, nullptr, plane, N, K, M, Mpad, false, k_splits, plan)) {
         const size_t row_bytes = ggml_row_bytes(WType, K);
         const int gm = Mpad / M_TILE;
         const int gn = (N + NSG * 16 - 1) / (NSG * 16);
@@ -5386,7 +5343,8 @@ inline void launch_hc_down_inject_silu_xmx_typed(
     float* lo_out, float* inject_out,
     int hc_lr, int hc, int K, int M, int k_splits,
     bool reuse_p = false,
-    bool emit_up_p1 = false
+    bool emit_up_p1 = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     using KType = XmxExactGemmKernel<WType, MT, NSG, true, FORCE_FP16>;
     constexpr int SG        = KType::SG;
@@ -5411,13 +5369,13 @@ inline void launch_hc_down_inject_silu_xmx_typed(
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
     float* dKS = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
+    gemv_xmx_pool(plan).acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
     if (!reuse_p || HAS_DMIN || (A_PARTS != 1 && WType != GGML_BF16)) {
         launch_xmx_split_x<A_PARTS>(q, X, dP, HAS_DMIN ? dSX : nullptr, M, Mpad, K);
     }
 
-    if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W, dP, dKS, nullptr, N, K, M, Mpad, false, k_splits) &&
-        !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W, dP, dKS, nullptr, plane, N, K, M, Mpad, false, k_splits)) {
+    if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W, dP, dKS, nullptr, N, K, M, Mpad, false, k_splits, plan) &&
+        !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W, dP, dKS, nullptr, plane, N, K, M, Mpad, false, k_splits, plan)) {
         const size_t row_bytes = ggml_row_bytes(WType, K);
         const int gm = Mpad / M_TILE;
         const int gn = (N + NSG * 16 - 1) / (NSG * 16);
@@ -5476,7 +5434,8 @@ inline void launch_hc_down_inject_silu_xmx(
     int hc_lr, int hc, int K, int M,
     bool reuse_p = false,
     bool emit_up_p1 = false,
-    bool allow_fp16 = true
+    bool allow_fp16 = true,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     auto run = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
@@ -5488,14 +5447,14 @@ inline void launch_hc_down_inject_silu_xmx(
                 ? ((K >= 8192) ? 8 : 4)
                 : ((M >= 1024) ? ((K >= 8192) ? 2 : 1)
                                : ((M >= 256) ? ((K >= 8192) ? 4 : 2) : ((K >= 8192) ? 8 : 4)));
-            launch_hc_down_inject_silu_xmx_typed<T, 4, 4, true>(q, W, X, lo_out, inject_out, hc_lr, hc, K, M, ks, reuse_p, emit_up_p1);
+            launch_hc_down_inject_silu_xmx_typed<T, 4, 4, true>(q, W, X, lo_out, inject_out, hc_lr, hc, K, M, ks, reuse_p, emit_up_p1, plan);
         } else if (allow_fp16 && M >= 33) {
             // Short/medium prefill M=33..127: MT=2 doubles gm WG occupancy + reuse_p!
             const int ks = (K >= 8192) ? 8 : 4;
-            launch_hc_down_inject_silu_xmx_typed<T, 2, 4, true>(q, W, X, lo_out, inject_out, hc_lr, hc, K, M, ks, reuse_p, emit_up_p1);
+            launch_hc_down_inject_silu_xmx_typed<T, 2, 4, true>(q, W, X, lo_out, inject_out, hc_lr, hc, K, M, ks, reuse_p, emit_up_p1, plan);
         } else {
             const int ks = (K >= 4096) ? 8 : 4;
-            launch_hc_down_inject_silu_xmx_typed<T, 1, 2, false>(q, W, X, lo_out, inject_out, hc_lr, hc, K, M, ks, false, false);
+            launch_hc_down_inject_silu_xmx_typed<T, 1, 2, false>(q, W, X, lo_out, inject_out, hc_lr, hc, K, M, ks, false, false, plan);
         }
     };
     if (wtype == GGML_Q8_0_P)      run(std::integral_constant<uint32_t, GGML_Q8_0_P>{});
@@ -5510,7 +5469,8 @@ inline void launch_shexp_gate_up_swiglu_xmx_typed(
     const uint8_t* W_gate, const uint8_t* W_up,
     const float* X, float* act_out,
     int N, int K, int M, int k_splits,
-    bool reuse_p = false
+    bool reuse_p = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     using KType = XmxExactGemmKernel<WType, MT, NSG, true, FORCE_FP16>;
     constexpr int SG        = KType::SG;
@@ -5527,7 +5487,7 @@ inline void launch_shexp_gate_up_swiglu_xmx_typed(
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
     float* dKS = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
+    gemv_xmx_pool(plan).acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
     if (!reuse_p || HAS_DMIN || (A_PARTS != 1 && WType != GGML_BF16)) {
         launch_xmx_split_x<A_PARTS>(q, X, dP, HAS_DMIN ? dSX : nullptr, M, Mpad, K);
     }
@@ -5538,8 +5498,8 @@ inline void launch_shexp_gate_up_swiglu_xmx_typed(
     if (W_up == nullptr) {
         // Single fused [2*N, K] tensor (W_gate followed by W_up): 1 XMX launch (2x WGs!) + 1 fused reduce+SwiGLU!
         const int N2 = 2 * N;
-        if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W_gate, dP, dKS, nullptr, N2, K, M, Mpad, false, k_splits) &&
-            !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W_gate, dP, dKS, nullptr, plane, N2, K, M, Mpad, false, k_splits)) {
+        if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W_gate, dP, dKS, nullptr, N2, K, M, Mpad, false, k_splits, plan) &&
+            !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W_gate, dP, dKS, nullptr, plane, N2, K, M, Mpad, false, k_splits, plan)) {
             const int gn2 = (N2 + NSG * 16 - 1) / (NSG * 16);
             prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> c_slm(NSG * KType::SLM_PER_SG, h);
@@ -5579,8 +5539,8 @@ inline void launch_shexp_gate_up_swiglu_xmx_typed(
     float* dKS_g = dKS;
     float* dKS_u = dKS + ks_one;
     auto submit_one = [&](const uint8_t* W, float* out_ks) {
-        if (try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W, dP, out_ks, nullptr, N, K, M, Mpad, false, k_splits)) return;
-        if (try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W, dP, out_ks, nullptr, plane, N, K, M, Mpad, false, k_splits)) return;
+        if (try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W, dP, out_ks, nullptr, N, K, M, Mpad, false, k_splits, plan)) return;
+        if (try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W, dP, out_ks, nullptr, plane, N, K, M, Mpad, false, k_splits, plan)) return;
         prof_emit(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> c_slm(NSG * KType::SLM_PER_SG, h);
             h.parallel_for(
@@ -5618,16 +5578,17 @@ inline void launch_shexp_gate_up_swiglu_xmx(
     const float* X, float* act_out,
     int N, int K, int M,
     bool reuse_p = false,
-    bool allow_fp16 = true
+    bool allow_fp16 = true,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     auto run = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         const int ks = (M < 64 && K >= 2048 && (K % (8 * ((T == GGML_Q5_K) ? 256 : 64)) == 0)) ? 8
                      : ((K >= 2048) ? 4 : 2);
-        if (allow_fp16 && M >= 33) launch_shexp_gate_up_swiglu_xmx_typed<T, 2, 4, true>(q, W_gate, W_up, X, act_out, N, K, M, ks, reuse_p);
-        else if (M >= 32)          launch_shexp_gate_up_swiglu_xmx_typed<T, 4, 2, false>(q, W_gate, W_up, X, act_out, N, K, M, ks);
-        else if (M >= 16)          launch_shexp_gate_up_swiglu_xmx_typed<T, 2, 2, false>(q, W_gate, W_up, X, act_out, N, K, M, ks);
-        else                       launch_shexp_gate_up_swiglu_xmx_typed<T, 1, 2, false>(q, W_gate, W_up, X, act_out, N, K, M, ks);
+        if (allow_fp16 && M >= 33) launch_shexp_gate_up_swiglu_xmx_typed<T, 2, 4, true>(q, W_gate, W_up, X, act_out, N, K, M, ks, reuse_p, plan);
+        else if (M >= 32)          launch_shexp_gate_up_swiglu_xmx_typed<T, 4, 2, false>(q, W_gate, W_up, X, act_out, N, K, M, ks, false, plan);
+        else if (M >= 16)          launch_shexp_gate_up_swiglu_xmx_typed<T, 2, 2, false>(q, W_gate, W_up, X, act_out, N, K, M, ks, false, plan);
+        else                       launch_shexp_gate_up_swiglu_xmx_typed<T, 1, 2, false>(q, W_gate, W_up, X, act_out, N, K, M, ks, false, plan);
     };
     if (wtype == GGML_Q8_0_P)    run(std::integral_constant<uint32_t, GGML_Q8_0_P>{});
     else if (wtype == GGML_Q8_0) run(std::integral_constant<uint32_t, GGML_Q8_0>{});
@@ -5642,7 +5603,8 @@ inline void launch_qkv_xmx_shared_typed(
     const uint8_t* Wq, const uint8_t* Wk, const uint8_t* Wv,
     const float* X, float* Yq, float* Yk, float* Yv,
     int Nq, int Nkv, int K, int M, int ks_kv,
-    bool reuse_p = false
+    bool reuse_p = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     using KTypeQ = XmxExactGemmKernel<WType, MT, NSG_Q, false, FORCE_FP16>;
     constexpr int SG        = KTypeQ::SG;
@@ -5659,7 +5621,7 @@ inline void launch_qkv_xmx_shared_typed(
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
     float* dKS = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
+    gemv_xmx_pool(plan).acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS);
     if (!reuse_p || HAS_DMIN || (A_PARTS != 1 && WType != GGML_BF16)) {
         launch_xmx_split_x<A_PARTS>(q, X, dP, HAS_DMIN ? dSX : nullptr, M, Mpad, K);
     }
@@ -5667,8 +5629,8 @@ inline void launch_qkv_xmx_shared_typed(
     const size_t row_bytes = ggml_row_bytes(WType, K);
     const int gm = Mpad / M_TILE;
     // Q projection
-    if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG_Q, false, FORCE_FP16>(q, Wq, dP, Yq, nullptr, Nq, K, M, Mpad, false, 1) &&
-        !try_launch_esimd_xmx_bf16<WType, MT, NSG_Q, false>(q, Wq, dP, Yq, nullptr, plane, Nq, K, M, Mpad, false, 1)) {
+    if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG_Q, false, FORCE_FP16>(q, Wq, dP, Yq, nullptr, Nq, K, M, Mpad, false, 1, plan) &&
+        !try_launch_esimd_xmx_bf16<WType, MT, NSG_Q, false>(q, Wq, dP, Yq, nullptr, plane, Nq, K, M, Mpad, false, 1, plan)) {
         const int gn_q = (Nq + NSG_Q * 16 - 1) / (NSG_Q * 16);
         prof_emit(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> c_slm(NSG_Q * KTypeQ::SLM_PER_SG, h);
@@ -5688,8 +5650,8 @@ inline void launch_qkv_xmx_shared_typed(
         float* dKS_k = dKS;
         float* dKS_v = dKS + ks_one;
         auto submit_kv = [&](const uint8_t* W, float* out_ks) {
-            if (try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG_KV, true, FORCE_FP16>(q, W, dP, out_ks, nullptr, Nkv, K, M, Mpad, false, ks_kv)) return;
-            if (try_launch_esimd_xmx_bf16<WType, MT, NSG_KV, true>(q, W, dP, out_ks, nullptr, plane, Nkv, K, M, Mpad, false, ks_kv)) return;
+            if (try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG_KV, true, FORCE_FP16>(q, W, dP, out_ks, nullptr, Nkv, K, M, Mpad, false, ks_kv, plan)) return;
+            if (try_launch_esimd_xmx_bf16<WType, MT, NSG_KV, true>(q, W, dP, out_ks, nullptr, plane, Nkv, K, M, Mpad, false, ks_kv, plan)) return;
             prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> c_slm(NSG_KV * KTypeKV::SLM_PER_SG, h);
                 h.parallel_for(
@@ -5722,8 +5684,8 @@ inline void launch_qkv_xmx_shared_typed(
     } else {
         using KTypeKV = XmxExactGemmKernel<WType, MT, NSG_KV, false, FORCE_FP16>;
         auto submit_kv = [&](const uint8_t* W, float* Y_out) {
-            if (try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG_KV, false, FORCE_FP16>(q, W, dP, Y_out, nullptr, Nkv, K, M, Mpad, false, 1)) return;
-            if (try_launch_esimd_xmx_bf16<WType, MT, NSG_KV, false>(q, W, dP, Y_out, nullptr, plane, Nkv, K, M, Mpad, false, 1)) return;
+            if (try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG_KV, false, FORCE_FP16>(q, W, dP, Y_out, nullptr, Nkv, K, M, Mpad, false, 1, plan)) return;
+            if (try_launch_esimd_xmx_bf16<WType, MT, NSG_KV, false>(q, W, dP, Y_out, nullptr, plane, Nkv, K, M, Mpad, false, 1, plan)) return;
             prof_emit(q.submit([&](sycl::handler& h) {
                 sycl::local_accessor<float, 1> c_slm(NSG_KV * KTypeKV::SLM_PER_SG, h);
                 h.parallel_for(
@@ -5746,18 +5708,19 @@ inline void launch_qkv_xmx_shared(
     const float* X, float* Yq, float* Yk, float* Yv,
     int Nq, int Nkv, int K, int M,
     bool reuse_p = false,
-    bool allow_fp16 = true
+    bool allow_fp16 = true,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     auto run = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         const int blk_min = (T == GGML_Q5_K) ? 256 : 64;
         const int ks_kv = (M < 64 && Nkv <= 512 && K >= 2048 && (K % (8 * blk_min) == 0)) ? 8
                         : ((M < 64 && Nkv <= 512 && K >= 1024 && (K % (4 * blk_min) == 0)) ? 4 : 1);
-        if (allow_fp16 && M >= 64)      launch_qkv_xmx_shared_typed<T, 4, 8, 4, true>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, 1, reuse_p);
-        else if (allow_fp16 && M >= 33) launch_qkv_xmx_shared_typed<T, 4, 8, 4, true>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, ks_kv, reuse_p);
-        else if (M >= 32)               launch_qkv_xmx_shared_typed<T, 4, 4, 2, false>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, ks_kv);
-        else if (M >= 16)               launch_qkv_xmx_shared_typed<T, 2, 4, 2, false>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, ks_kv);
-        else                            launch_qkv_xmx_shared_typed<T, 1, 4, 2, false>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, ks_kv);
+        if (allow_fp16 && M >= 64)      launch_qkv_xmx_shared_typed<T, 4, 8, 4, true>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, 1, reuse_p, plan);
+        else if (allow_fp16 && M >= 33) launch_qkv_xmx_shared_typed<T, 4, 8, 4, true>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, ks_kv, reuse_p, plan);
+        else if (M >= 32)               launch_qkv_xmx_shared_typed<T, 4, 4, 2, false>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, ks_kv, false, plan);
+        else if (M >= 16)               launch_qkv_xmx_shared_typed<T, 2, 4, 2, false>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, ks_kv, false, plan);
+        else                            launch_qkv_xmx_shared_typed<T, 1, 4, 2, false>(q, Wq, Wk, Wv, X, Yq, Yk, Yv, Nq, Nkv, K, M, ks_kv, false, plan);
     };
     if (wtype == GGML_Q8_0_P)    run(std::integral_constant<uint32_t, GGML_Q8_0_P>{});
     else if (wtype == GGML_Q8_0) run(std::integral_constant<uint32_t, GGML_Q8_0>{});
@@ -5772,7 +5735,8 @@ inline void launch_gdn_beta_alpha_xmx_typed(
     const float* dt_bias, const float* ssm_a,
     float* beta_out, float* g_out,
     int hv_local, int K, int M, int k_splits,
-    bool reuse_p = false
+    bool reuse_p = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     using KType = XmxExactGemmKernel<WType, MT, NSG, true, FORCE_FP16>;
     constexpr int SG        = KType::SG;
@@ -5787,13 +5751,13 @@ inline void launch_gdn_beta_alpha_xmx_typed(
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
     float* dKS = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, 0, dP, dSX, need_ks, &dKS);
+    gemv_xmx_pool(plan).acquire(q, need_p, 0, dP, dSX, need_ks, &dKS);
     if (!reuse_p || (A_PARTS != 1 && WType != GGML_BF16)) {
         launch_xmx_split_x<A_PARTS>(q, X, dP, nullptr, M, Mpad, K);
     }
 
-    if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W_ba, dP, dKS, nullptr, N, K, M, Mpad, false, k_splits) &&
-        !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W_ba, dP, dKS, nullptr, plane, N, K, M, Mpad, false, k_splits)) {
+    if (!try_launch_esimd_xmx_q8p_fp16<WType, MT, NSG, true, FORCE_FP16>(q, W_ba, dP, dKS, nullptr, N, K, M, Mpad, false, k_splits, plan) &&
+        !try_launch_esimd_xmx_bf16<WType, MT, NSG, true>(q, W_ba, dP, dKS, nullptr, plane, N, K, M, Mpad, false, k_splits, plan)) {
         const size_t row_bytes = ggml_row_bytes(WType, K);
         const int gm = Mpad / M_TILE;
         const int gn = (N + NSG * 16 - 1) / (NSG * 16);
@@ -5839,15 +5803,16 @@ inline void launch_gdn_beta_alpha_xmx(
     const float* dt_bias, const float* ssm_a,
     float* beta_out, float* g_out,
     int hv_local, int K, int M,
-    bool reuse_p = false
+    bool reuse_p = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     auto run = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         const int ks = (K >= 2048) ? 8 : 4;
-        if (M >= 33)      launch_gdn_beta_alpha_xmx_typed<T, 2, 2, false>(q, W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K, M, ks, reuse_p);
-        else if (M >= 32) launch_gdn_beta_alpha_xmx_typed<T, 4, 2, false>(q, W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K, M, ks);
-        else if (M >= 16) launch_gdn_beta_alpha_xmx_typed<T, 2, 2, false>(q, W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K, M, ks);
-        else              launch_gdn_beta_alpha_xmx_typed<T, 1, 2, false>(q, W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K, M, ks);
+        if (M >= 33)      launch_gdn_beta_alpha_xmx_typed<T, 2, 2, false>(q, W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K, M, ks, reuse_p, plan);
+        else if (M >= 32) launch_gdn_beta_alpha_xmx_typed<T, 4, 2, false>(q, W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K, M, ks, false, plan);
+        else if (M >= 16) launch_gdn_beta_alpha_xmx_typed<T, 2, 2, false>(q, W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K, M, ks, false, plan);
+        else              launch_gdn_beta_alpha_xmx_typed<T, 1, 2, false>(q, W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K, M, ks, false, plan);
     };
     if (wtype == GGML_Q8_0_P)    run(std::integral_constant<uint32_t, GGML_Q8_0_P>{});
     else if (wtype == GGML_BF16) run(std::integral_constant<uint32_t, GGML_BF16>{});
@@ -6624,7 +6589,7 @@ struct GemvKParQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -6720,7 +6685,7 @@ struct GemvKParF32EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -6816,7 +6781,7 @@ struct GemvKParBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -7055,9 +7020,10 @@ inline void launch_gemv_kpar(
     const uint8_t* W, const float* X, float* Y,
     int N, int K, int M,
     const float* bias = nullptr,
-    bool add_to_y = false
+    bool add_to_y = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
-    static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
+    const bool use_esimd = plan.esimd_decode;
     const bool f32_vec4 = (WType == GGML_F32) && ((K & 3) == 0) &&
                           ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                           ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
@@ -7066,9 +7032,9 @@ inline void launch_gemv_kpar(
                            ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
     // Wave-8C: the ESIMD K-parallel kernels take 5..8 rows in verify mode only
     // (non-verify chunks of 5..8 keep the typed kernels they always used).
-    const bool vmode = ::b70::verify_mode_on();
-    static const bool rx_verify_wide = env_flag("B70_RX_VERIFY_WIDE", true);
-    auto esimd_rows_ok = [vmode](int chunk) { return chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax); };
+    const bool vmode = plan.verify;
+    const bool rx_verify_wide = plan.rx_verify_wide;
+    auto esimd_rows_ok = [vmode](int chunk) { return chunk <= 4 || (vmode && chunk <= kPlanVerifyRows); };
     auto run_chunk = [&](int off, int chunk) {
         const float* xc = X + static_cast<size_t>(off) * K;
         float* yc = Y + static_cast<size_t>(off) * N;
@@ -7176,13 +7142,13 @@ inline void launch_gemv_kpar(
         const bool w16 = (reinterpret_cast<uintptr_t>(W) & 15u) == 0u;
         const bool x16 = (reinterpret_cast<uintptr_t>(X) & 15u) == 0u;
         if constexpr (WType == GGML_Q8_0_P || WType == GGML_Q8_0 || WType == GGML_Q5_K) {
-            vmax = ::b70::kVerifyChunkMax;
+            vmax = kPlanVerifyRows;
         } else if constexpr (WType == GGML_F32) {
-            if (use_esimd && f32_vec4 && N <= 256 && K >= 1024 && (K % 1024) == 0) vmax = ::b70::kVerifyChunkMax;
-            else if (rx_verify_wide && f32_vec4 && N >= 128 && x16) vmax = ::b70::kVerifyChunkMax;
+            if (use_esimd && f32_vec4 && N <= 256 && K >= 1024 && (K % 1024) == 0) vmax = kPlanVerifyRows;
+            else if (rx_verify_wide && f32_vec4 && N >= 128 && x16) vmax = kPlanVerifyRows;
         } else if constexpr (WType == GGML_BF16) {
-            if (use_esimd && N <= 256 && K >= 1024 && (K % 512) == 0 && w16 && x16) vmax = ::b70::kVerifyChunkMax;
-            else if (rx_verify_wide && bf16_vec4 && N >= 128 && x16) vmax = ::b70::kVerifyChunkMax;
+            if (use_esimd && N <= 256 && K >= 1024 && (K % 512) == 0 && w16 && x16) vmax = kPlanVerifyRows;
+            else if (rx_verify_wide && bf16_vec4 && N >= 128 && x16) vmax = kPlanVerifyRows;
         }
         (void)w16;
         (void)x16;
@@ -7191,7 +7157,7 @@ inline void launch_gemv_kpar(
     int off = 0;
     while (off < M) {
         const int rem = M - off;
-        const int chunk = ::b70::verify_chunk_cap((rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)), vmax);
+        const int chunk = gemv_chunk_cap(plan, (rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)), vmax);
         run_chunk(off, chunk);
         off += chunk;
     }
@@ -7820,14 +7786,14 @@ template <int WG_TH, int M_CONST>
 inline void launch_hc_down_inject_q8p_esimd(
     sycl::queue& q, const uint8_t* W, const float* X,
     float* lo_out, float* inject_out,
-    int hc_lr, int hc, int K
+    int hc_lr, int hc, int K, const GemvPlan& plan = GemvPlan{}
 ) {
     const int N = (inject_out != nullptr) ? (hc_lr + hc) : hc_lr;
     const int n_blocks = K / 32;
     const float inv_hc = 1.0f / static_cast<float>(hc);
     const int num_wgs = (N + 1) / 2;
     if constexpr (WG_TH == 8 && M_CONST >= 4) {
-        static const bool use_fast = env_flag("B70_HC_DOWN_Q8P_FAST", true);
+        const bool use_fast = plan.hc_down_q8p_fast;
         if (use_fast && K == 8192 && n_blocks == 256 && q.is_in_order() &&
             ((reinterpret_cast<uintptr_t>(W) | reinterpret_cast<uintptr_t>(X)) & 15u) == 0u) {
             prof_emit(q.parallel_for(
@@ -7949,10 +7915,10 @@ inline void launch_hc_down_inject_silu(
     sycl::queue& q, uint32_t wtype,
     const uint8_t* W, const float* X,
     float* lo_out, float* inject_out,
-    int hc_lr, int hc, int K, int M
+    int hc_lr, int hc, int K, int M, const GemvPlan& plan = GemvPlan{}
 ) {
-    static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-    const bool vmode = ::b70::verify_mode_on();
+    const bool use_esimd = plan.esimd_decode;
+    const bool vmode = plan.verify;
     const bool q8p_esimd_shape = use_esimd && (K % 2048 == 0) &&
                                  ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                                  ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
@@ -7969,12 +7935,12 @@ inline void launch_hc_down_inject_silu(
             return;
         }
         if (wtype == GGML_Q8_0_P) {
-            if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) && (K % 2048 == 0) &&
+            if (use_esimd && (chunk <= 4 || (vmode && chunk <= kPlanVerifyRows)) && (K % 2048 == 0) &&
                 ((reinterpret_cast<uintptr_t>(W) & 15u) == 0u) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
                 // WG_TH=8, R=2 -> 130 WGs x 8 = 1040 threads (1 single wave, zero 2080->2-wave overflow -> 564-673 GB/s!)
                 with_rows_1to8(chunk, [&](auto mt) {
-                    launch_hc_down_inject_q8p_esimd<8, decltype(mt)::value>(q, W, xc, loc, injc, hc_lr, hc, K);
+                    launch_hc_down_inject_q8p_esimd<8, decltype(mt)::value>(q, W, xc, loc, injc, hc_lr, hc, K, plan);
                 });
                 return;
             }
@@ -8022,9 +7988,9 @@ inline void launch_hc_down_inject_silu(
     // Q8_0_P ESIMD kernel (when M=1 takes it for this shape) have per-row bits
     // independent of M_CONST -> up to 8 rows; u4 / rx paths stay one row.
     // Outside verify mode BF16 keeps its 4-row chunks.
-    const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? ::b70::kVerifyChunkMax : 1;
-    const int base_ch = (wtype == GGML_BF16) ? (vmode ? ::b70::kVerifyChunkMax : 4) : ((wtype == GGML_Q5_K) ? 16 : 32);
-    const int max_ch = ::b70::verify_chunk_cap(base_ch, vmax);
+    const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? kPlanVerifyRows : 1;
+    const int base_ch = (wtype == GGML_BF16) ? (vmode ? kPlanVerifyRows : 4) : ((wtype == GGML_Q5_K) ? 16 : 32);
+    const int max_ch = gemv_chunk_cap(plan, base_ch, vmax);
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -8429,7 +8395,7 @@ struct HcUpPreMeanQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -8640,7 +8606,7 @@ struct HcUpPreMeanBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -8799,10 +8765,10 @@ inline void launch_hc_up_pre_mean_bf16_esimd(
 inline void launch_hc_up_pre_mean(
     sycl::queue& q, uint32_t wtype,
     const uint8_t* W_up, const float* lo, const float* xn, float* cur_out,
-    int E, int hc_lr, int M
+    int E, int hc_lr, int M, const GemvPlan& plan = GemvPlan{}
 ) {
-    static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-    const bool vmode = ::b70::verify_mode_on();
+    const bool use_esimd = plan.esimd_decode;
+    const bool vmode = plan.verify;
     const bool q8p_esimd_shape = use_esimd && hc_lr == 256 &&
                                  ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u) &&
                                  ((reinterpret_cast<uintptr_t>(lo) & 15u) == 0u);
@@ -8815,7 +8781,7 @@ inline void launch_hc_up_pre_mean(
             });
         } else {
             if constexpr (T == GGML_Q8_0_P) {
-                if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) && hc_lr == 256 &&
+                if (use_esimd && (chunk <= 4 || (vmode && chunk <= kPlanVerifyRows)) && hc_lr == 256 &&
                     ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u) &&
                     ((reinterpret_cast<uintptr_t>(loc) & 15u) == 0u)) {
                     with_rows_1to8(chunk, [&](auto mt) {
@@ -8839,10 +8805,10 @@ inline void launch_hc_up_pre_mean(
     // Wave-8C verify width: BF16 ESIMD and (on its shape) Q8_0_P ESIMD keep the
     // M=1 per-row order -> 8 rows; Q8_0 / Q5_K typed -> 4 (their chunk cap);
     // Q8_0_P typed / wide kernels change WG_SG with M -> 1 row.
-    const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? ::b70::kVerifyChunkMax
+    const int vmax = (wtype == GGML_BF16 || (wtype == GGML_Q8_0_P && q8p_esimd_shape)) ? kPlanVerifyRows
                    : ((wtype == GGML_Q8_0_P) ? 1 : 4);
-    const int base_ch = (wtype == GGML_Q8_0_P) ? 32 : ((wtype == GGML_BF16 && vmode) ? ::b70::kVerifyChunkMax : 4);
-    const int max_ch = ::b70::verify_chunk_cap(base_ch, vmax);
+    const int base_ch = (wtype == GGML_Q8_0_P) ? 32 : ((wtype == GGML_BF16 && vmode) ? kPlanVerifyRows : 4);
+    const int max_ch = gemv_chunk_cap(plan, base_ch, vmax);
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -9031,7 +8997,7 @@ struct ShexpGateUpQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -9176,7 +9142,7 @@ struct ShexpGateUpBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -9275,10 +9241,10 @@ struct ShexpGateUpBf16EsimdKernel {
 template <int WG_TH, int M_CONST, int R = 1>
 inline void launch_shexp_gate_up_bf16_esimd(
     sycl::queue& q, const uint16_t* W_gate, const uint16_t* W_up,
-    const float* X, float* act_out, int N, int K
+    const float* X, float* act_out, int N, int K, const GemvPlan& plan = GemvPlan{}
 ) {
     const int num_wgs = (N + R - 1) / R;
-    const int wg = bf16_decode_workgroup(WG_TH);
+    const int wg = bf16_decode_workgroup(WG_TH, plan);
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(num_wgs) * wg, wg),
         ShexpGateUpBf16EsimdKernel<WG_TH, M_CONST, R>{W_gate, W_up, X, act_out, N, K}
@@ -9289,10 +9255,10 @@ inline void launch_shexp_gate_up_swiglu(
     sycl::queue& q, uint32_t wtype,
     const uint8_t* W_gate, const uint8_t* W_up,
     const float* X, float* act_out,
-    int N, int K, int M
+    int N, int K, int M, const GemvPlan& plan = GemvPlan{}
 ) {
-    static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-    const bool vmode = ::b70::verify_mode_on();
+    const bool use_esimd = plan.esimd_decode;
+    const bool vmode = plan.verify;
     // Wave-8C: verify chunks of 5..8 rows run the ESIMD kernels with R = 1 and
     // the same WG_TH (= the K-split) M=1 uses, so per-row bits match M=1.
     auto dispatch_sg = [&](auto tag, auto sg_tag, const float* xc, float* outc, int chunk) {
@@ -9304,17 +9270,17 @@ inline void launch_shexp_gate_up_swiglu(
             if (N >= 512 && (K % 512) == 0) {
                 with_rows_1to8(chunk, [&](auto mt) {
                     constexpr int MC = decltype(mt)::value;
-                    launch_shexp_gate_up_bf16_esimd<8, MC, (MC <= 4 ? 2 : 1)>(q, wgb, wub, xc, outc, N, K);
+                    launch_shexp_gate_up_bf16_esimd<8, MC, (MC <= 4 ? 2 : 1)>(q, wgb, wub, xc, outc, N, K, plan);
                 });
             } else {
                 with_rows_1to8(chunk, [&](auto mt) {
-                    launch_shexp_gate_up_bf16_esimd<WG_SG, decltype(mt)::value, 1>(q, wgb, wub, xc, outc, N, K);
+                    launch_shexp_gate_up_bf16_esimd<WG_SG, decltype(mt)::value, 1>(q, wgb, wub, xc, outc, N, K, plan);
                 });
             }
             return;
         } else {
         if constexpr (T == GGML_Q8_0_P) {
-            if (use_esimd && (chunk <= 4 || (vmode && chunk <= ::b70::kVerifyChunkMax)) &&
+            if (use_esimd && (chunk <= 4 || (vmode && chunk <= kPlanVerifyRows)) &&
                 ((reinterpret_cast<uintptr_t>(W_gate) & 15u) == 0u) &&
                 (!W_up || ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u)) &&
                 ((reinterpret_cast<uintptr_t>(xc) & 15u) == 0u)) {
@@ -9356,17 +9322,17 @@ inline void launch_shexp_gate_up_swiglu(
     // else 1; the typed kernels (other types) stay one row.
     int vmax = 1;
     if (wtype == GGML_BF16) {
-        vmax = ::b70::kVerifyChunkMax;
+        vmax = kPlanVerifyRows;
     } else if (wtype == GGML_Q8_0_P) {
         const int q8p_sg = (N <= 128) ? 16 : ((N <= 256) ? 8 : 4);
         const bool aligned = ((reinterpret_cast<uintptr_t>(W_gate) & 15u) == 0u) &&
                              (!W_up || ((reinterpret_cast<uintptr_t>(W_up) & 15u) == 0u)) &&
                              ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u);
         if (use_esimd && aligned && ((N >= 512 && (K % 2048) == 0) || (K % (q8p_sg * 256)) == 0))
-            vmax = ::b70::kVerifyChunkMax;
+            vmax = kPlanVerifyRows;
     }
-    const int base_ch = (wtype == GGML_BF16) ? (vmode ? ::b70::kVerifyChunkMax : 4) : ((wtype == GGML_Q8_0_P) ? 32 : 16);
-    const int max_ch = ::b70::verify_chunk_cap(base_ch, vmax);
+    const int base_ch = (wtype == GGML_BF16) ? (vmode ? kPlanVerifyRows : 4) : ((wtype == GGML_Q8_0_P) ? 32 : 16);
+    const int max_ch = gemv_chunk_cap(plan, base_ch, vmax);
     int off = 0;
     while (off < M) {
         const int rem = M - off;
@@ -9532,7 +9498,7 @@ struct GdnBetaAlphaBf16EsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 4)>
+            sycl::ext::intel::experimental::grf_size<plan_verify_grf(M_CONST, 4)>
         };
     }
 
@@ -9610,10 +9576,10 @@ template <int WG_TH, int M_CONST>
 inline void launch_gdn_beta_alpha_bf16_esimd(
     sycl::queue& q, const uint16_t* W_ba, const float* X,
     const float* dt_bias, const float* ssm_a,
-    float* beta_out, float* g_out, int hv_local, int K
+    float* beta_out, float* g_out, int hv_local, int K, const GemvPlan& plan = GemvPlan{}
 ) {
     const int N = 2 * hv_local;
-    const int wg = bf16_decode_workgroup(WG_TH);
+    const int wg = bf16_decode_workgroup(WG_TH, plan);
     prof_emit(q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(N) * wg, wg),
         GdnBetaAlphaBf16EsimdKernel<WG_TH, M_CONST>{W_ba, X, dt_bias, ssm_a, beta_out, g_out, hv_local, K}
@@ -9626,14 +9592,15 @@ inline void launch_gdn_beta_alpha_fused(
     const float* dt_bias, const float* ssm_a,
     float* beta_out, float* g_out,
     int hv_local, int K, int M,
-    uint32_t wtype = GGML_Q8_0
+    uint32_t wtype = GGML_Q8_0,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     if (wtype == GGML_BF16) {
         const uint16_t* wb = reinterpret_cast<const uint16_t*>(W_ba);
         // Outside verify mode: 4-row chunks (unchanged). Wave-8C verify mode:
         // up to 8 rows per launch; per-row bits are independent of M_CONST.
-        const int base_ch = ::b70::verify_mode_on() ? ::b70::kVerifyChunkMax : 4;
-        const int max_ch = ::b70::verify_chunk_cap(base_ch, ::b70::kVerifyChunkMax);
+        const int base_ch = plan.verify ? kPlanVerifyRows : 4;
+        const int max_ch = gemv_chunk_cap(plan, base_ch, kPlanVerifyRows);
         int off = 0;
         while (off < M) {
             const int rem = M - off;
@@ -9642,7 +9609,7 @@ inline void launch_gdn_beta_alpha_fused(
             float* bc = beta_out + static_cast<size_t>(off) * hv_local;
             float* gc = g_out    + static_cast<size_t>(off) * hv_local;
             with_rows_1to8(chunk, [&](auto mt) {
-                launch_gdn_beta_alpha_bf16_esimd<16, decltype(mt)::value>(q, wb, xc, dt_bias, ssm_a, bc, gc, hv_local, K);
+                launch_gdn_beta_alpha_bf16_esimd<16, decltype(mt)::value>(q, wb, xc, dt_bias, ssm_a, bc, gc, hv_local, K, plan);
             });
             off += chunk;
         }
@@ -9666,8 +9633,8 @@ inline void launch_gdn_beta_alpha_fused(
         const int rem = M - off;
         // Wave-8C: GdnBetaAlphaFusedKernel keeps WG_SG = 16 and an M-independent
         // per-row accumulation for every M_CONST -> vmax 8.
-        const int chunk = ::b70::verify_chunk_cap((rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)),
-                                                  ::b70::kVerifyChunkMax);
+        const int chunk = gemv_chunk_cap(plan, (rem >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)),
+                                                  kPlanVerifyRows);
         const float* xc = X + static_cast<size_t>(off) * K;
         float* bc = beta_out + static_cast<size_t>(off) * hv_local;
         float* gc = g_out    + static_cast<size_t>(off) * hv_local;
@@ -9688,18 +9655,20 @@ inline void launch_gemm(
     bool add_to_y = false,
     bool reuse_p = false,
     bool wide_fp32 = false,
-    std::optional<bool> fp16_policy = std::nullopt
+    std::optional<bool> fp16_policy = std::nullopt,
+    const GemvPlan& plan = GemvPlan{},
+    bool drafter = false   // drafter_mode_on() of the caller
 ) {
 #ifdef B70_XE_LPG
-    (void)reuse_p; (void)wide_fp32; (void)fp16_policy;
+    (void)reuse_p; (void)wide_fp32; (void)fp16_policy; (void)drafter;
     // A SPIR-V module containing even unused DPAS kernels can fail JIT on Xe-LPG.
     // Four output rows share each pair of activations. The lane assignment (l, l+16),
     // block order, FP32 MAC and subgroup reduction match the tiled Q8_0 fallback.
-    static const bool q8_r4 = env_flag("B70_XE_LPG_Q8_R4", true);
+    const bool q8_r4 = plan.xe_lpg_q8_r4;
     if (wtype == GGML_Q8_0 && M == 1 && q8_r4)
         return launch_gemv_m1_r4<GGML_Q8_0>(q, W, X, Y, N, K, bias, add_to_y);
     // Reuse the SIMD16 FP32 fallback for every row, including the prefill tail.
-    static const bool full_tiles = env_flag("B70_XE_LPG_FULL_TILES", true);
+    const bool full_tiles = plan.xe_lpg_full_tiles;
     auto run = [&]<uint32_t T>() {
         int off = 0;
         if constexpr (T == GGML_Q8_0 || T == GGML_Q4_K) {
@@ -9733,20 +9702,20 @@ inline void launch_gemm(
 #else
     const bool allow_fp16 = fp16_policy.value_or(wtype != GGML_IQ1_S);
     if (wtype == GGML_XEBIT4) {
-        launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W, X, Y, N, K, M, bias, add_to_y, /*reuse_rot=*/false);
+        launch_xebit4_gemm(q, gemv_xebit4_pool(plan), plan.xebit4, W, X, Y, N, K, M, bias, add_to_y, /*reuse_rot=*/false);
         return;
     }
     // Hybrid Wide-Batch (M=8..64) + Prefill (M>32) dispatch:
     // - For M <= eff_simd_max, tiny-N (N<=256, K<=2048: router, beta_alpha) and short-K (K<=512, N<=2048: shexp_down, ple_key_val)
     //   use pure SIMD16 grf_size<128> (1 launch, 100% FP32-exact, faster than XMX split_x + ksplit_reduce!).
     // - All larger projections at M >= 8 use Xe2 XMX DPAS with NSG >= 2 (NEVER NSG=1!) + K-split for small/mid N.
-    static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
-    static const bool use_esimd_dec = env_flag("B70_ESIMD_DECODE", true);
-    static const bool df_esimd_m8 = env_flag("B70_DF2_ESIMD_M8", true);
-    static const int simd_wide_max = env_int("B70_SIMD_WIDE_MAX", 32);
+    const bool use_xmx = plan.xmx_prefill;
+    const bool use_esimd_dec = plan.esimd_decode;
+    const bool df_esimd_m8 = plan.df2_esimd_m8;
+    const int simd_wide_max = plan.simd_wide_max;
     // Wave-8B VerifyScope: family selection uses Md (1 in verify mode), kernels use the real M.
-    const int Md = ::b70::dispatch_m(M);
-    const bool df2_esimd_m8 = M <= 8 && df_esimd_m8 && ::b70::drafter_mode_on() &&
+    const int Md = plan.family_rows(M);
+    const bool df2_esimd_m8 = M <= 8 && df_esimd_m8 && drafter &&
         (wtype == GGML_Q4_0_P || (use_esimd_dec && (wtype == GGML_Q8_0_P || wtype == GGML_BF16)));
     const int eff_simd_max = wide_fp32 ? ((simd_wide_max > 64) ? simd_wide_max : 64) : simd_wide_max;
     const bool prefer_simd_wide = (Md <= eff_simd_max) && (
@@ -9755,7 +9724,7 @@ inline void launch_gemm(
     );
     if (use_xmx && !df2_esimd_m8 && !prefer_simd_wide && Md >= 8 && (N >= 16)) {
         if (allow_fp16 && (wtype == GGML_IQ1_S || wtype == GGML_IQ3_S || wtype == GGML_IQ4_XS) && Md >= 64) {
-            if (try_launch_iquant_xmx_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y)) return;
+            if (try_launch_iquant_xmx_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y, plan)) return;
         }
         auto dispatch_xmx_wide = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
@@ -9765,30 +9734,30 @@ inline void launch_gemm(
                     const int blk_min = (T == GGML_Q5_K) ? 256 : 64;
                     if (N < 4096 && K >= 2048 && (K % (4 * blk_min) == 0)) {
                         const int ks = 4;
-                        if (M >= 32)      launch_gemm_xmx_dpas_ksplit<T, 4, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
-                        else if (M >= 16) launch_gemm_xmx_dpas_ksplit<T, 2, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
-                        else              launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
+                        if (M >= 32)      launch_gemm_xmx_dpas_ksplit<T, 4, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
+                        else if (M >= 16) launch_gemm_xmx_dpas_ksplit<T, 2, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
+                        else              launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
                         return;
                     }
                 }
                 if (N >= 16384) {
-                    if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
-                    else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
-                    else              launch_gemm_xmx_dpas<T, 1, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
+                    if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 8>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                    else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                    else              launch_gemm_xmx_dpas<T, 1, 8>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
                 } else if (N >= 4096) {
-                    if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 4>(q, W, X, Y, N, K, M, bias, add_to_y);
-                    else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 4>(q, W, X, Y, N, K, M, bias, add_to_y);
-                    else              launch_gemm_xmx_dpas<T, 1, 4>(q, W, X, Y, N, K, M, bias, add_to_y);
+                    if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 4>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                    else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 4>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                    else              launch_gemm_xmx_dpas<T, 1, 4>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
                 } else {
-                    if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 2>(q, W, X, Y, N, K, M, bias, add_to_y);
-                    else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 2>(q, W, X, Y, N, K, M, bias, add_to_y);
-                    else              launch_gemm_xmx_dpas<T, 1, 2>(q, W, X, Y, N, K, M, bias, add_to_y);
+                    if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 2>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                    else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 2>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                    else              launch_gemm_xmx_dpas<T, 1, 2>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
                 }
                 return;
             }
-            if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 8>(q, W, X, Y, N, K, M, bias, add_to_y, reuse_p);
-            else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
-            else              launch_gemm_xmx_dpas<T, 1, 8>(q, W, X, Y, N, K, M, bias, add_to_y);
+            if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 8>(q, W, X, Y, N, K, M, bias, add_to_y, reuse_p, plan);
+            else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 8>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+            else              launch_gemm_xmx_dpas<T, 1, 8>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
         };
         auto dispatch_xmx_small_n = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
@@ -9796,14 +9765,14 @@ inline void launch_gemm(
             if constexpr (T == GGML_Q8_0_P || T == GGML_Q8_0 || T == GGML_Q5_K || T == GGML_F32 || T == GGML_BF16 || T == GGML_NVFP4) {
                 if (M >= 33 && N <= 512 && K >= 4096 && (K % 2048 == 0)) {
                     const int ks = (K >= 8192) ? 8 : 4;
-                    launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
+                    launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
                     return;
                 }
                 if (M <= 32 && N <= 512 && K >= 4096 && (K % 2048 == 0)) {
                     const int ks = (K >= 8192) ? 16 : 8;
-                    if (M >= 32)      launch_gemm_xmx_dpas_ksplit<T, 4, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
-                    else if (M >= 16) launch_gemm_xmx_dpas_ksplit<T, 2, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
-                    else              launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
+                    if (M >= 32)      launch_gemm_xmx_dpas_ksplit<T, 4, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
+                    else if (M >= 16) launch_gemm_xmx_dpas_ksplit<T, 2, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
+                    else              launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
                     return;
                 }
                 if (M <= 32 && N <= 512 && K >= 2048 && (K % 1024 == 0)) {
@@ -9811,26 +9780,26 @@ inline void launch_gemm(
                     int ks = (N <= 256) ? 16 : 8;
                     while (ks > 1 && (K % (ks * blk_min)) != 0) ks >>= 1;
                     if (ks > 1) {
-                        if (M >= 32)      launch_gemm_xmx_dpas_ksplit<T, 4, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
-                        else if (M >= 16) launch_gemm_xmx_dpas_ksplit<T, 2, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
-                        else              launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
+                        if (M >= 32)      launch_gemm_xmx_dpas_ksplit<T, 4, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
+                        else if (M >= 16) launch_gemm_xmx_dpas_ksplit<T, 2, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
+                        else              launch_gemm_xmx_dpas_ksplit<T, 1, 2>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
                         return;
                     }
                 }
                 if constexpr (T == GGML_F32 || T == GGML_BF16 || T == GGML_NVFP4) {
                     if (M >= 33 && N <= 512 && K >= 2048 && (K % 1024 == 0)) {
-                        launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, W, X, Y, N, K, M, 4, bias, add_to_y);
+                        launch_gemm_xmx_dpas_ksplit<T, 2, 4>(q, W, X, Y, N, K, M, 4, bias, add_to_y, false, plan);
                         return;
                     }
                 }
             }
             if (M >= 33) {
-                if (N >= 128) launch_gemm_xmx_dpas<T, 2, 4>(q, W, X, Y, N, K, M, bias, add_to_y);
-                else          launch_gemm_xmx_dpas<T, 1, 4>(q, W, X, Y, N, K, M, bias, add_to_y);
+                if (N >= 128) launch_gemm_xmx_dpas<T, 2, 4>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                else          launch_gemm_xmx_dpas<T, 1, 4>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
             } else {
-                if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 2>(q, W, X, Y, N, K, M, bias, add_to_y);
-                else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 2>(q, W, X, Y, N, K, M, bias, add_to_y);
-                else              launch_gemm_xmx_dpas<T, 1, 2>(q, W, X, Y, N, K, M, bias, add_to_y);
+                if (M >= 32)      launch_gemm_xmx_dpas<T, 4, 2>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                else if (M >= 16) launch_gemm_xmx_dpas<T, 2, 2>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
+                else              launch_gemm_xmx_dpas<T, 1, 2>(q, W, X, Y, N, K, M, bias, add_to_y, false, plan);
             }
         };
         if (K % 32 == 0) {
@@ -9888,12 +9857,12 @@ inline void launch_gemm(
     // Small-N K-parallel high-occupancy GEMV for decode / MTP verify / Wide-Batch (M <= max(7, eff_simd_max), N <= 512, K >= 512)
     const int kpar_m_max = (eff_simd_max > 7) ? eff_simd_max : 7;
     if (Md <= kpar_m_max && N <= 512 && K >= 512) {
-        if (wtype == GGML_Q8_0_P && (K % 64 == 0)) { launch_gemv_kpar<GGML_Q8_0_P>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
-        if (wtype == GGML_Q8_0 && (K % 32 == 0))   { launch_gemv_kpar<GGML_Q8_0>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
-        if (wtype == GGML_F32)                     { launch_gemv_kpar<GGML_F32>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
-        if (wtype == GGML_BF16)                    { launch_gemv_kpar<GGML_BF16>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
-        if (wtype == GGML_F16)                     { launch_gemv_kpar<GGML_F16>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
-        if (wtype == GGML_Q5_K && (K % 256 == 0))  { launch_gemv_kpar<GGML_Q5_K>(q, W, X, Y, N, K, M, bias, add_to_y); return; }
+        if (wtype == GGML_Q8_0_P && (K % 64 == 0)) { launch_gemv_kpar<GGML_Q8_0_P>(q, W, X, Y, N, K, M, bias, add_to_y, plan); return; }
+        if (wtype == GGML_Q8_0 && (K % 32 == 0))   { launch_gemv_kpar<GGML_Q8_0>(q, W, X, Y, N, K, M, bias, add_to_y, plan); return; }
+        if (wtype == GGML_F32)                     { launch_gemv_kpar<GGML_F32>(q, W, X, Y, N, K, M, bias, add_to_y, plan); return; }
+        if (wtype == GGML_BF16)                    { launch_gemv_kpar<GGML_BF16>(q, W, X, Y, N, K, M, bias, add_to_y, plan); return; }
+        if (wtype == GGML_F16)                     { launch_gemv_kpar<GGML_F16>(q, W, X, Y, N, K, M, bias, add_to_y, plan); return; }
+        if (wtype == GGML_Q5_K && (K % 256 == 0))  { launch_gemv_kpar<GGML_Q5_K>(q, W, X, Y, N, K, M, bias, add_to_y, plan); return; }
     }
 
     auto dispatch_m = [&](auto tag) {
@@ -9909,24 +9878,24 @@ inline void launch_gemm(
                     constexpr int max_mr = (T == GGML_NVFP4) ? 8 : (T == GGML_Q4_K || T == GGML_Q5_K) ? 16 : 32;
                     // Wave-8C: dispatch_gemv_mr keeps every row on M=1's family with
                     // M-independent per-row arithmetic for all gemv_mr types -> vmax 8.
-                    const int chunk = ::b70::verify_chunk_cap((rem >= 32 && max_mr >= 32) ? 32 :
+                    const int chunk = gemv_chunk_cap(plan, (rem >= 32 && max_mr >= 32) ? 32 :
                                       ((rem >= 16 && max_mr >= 16) ? 16 :
-                                      ((rem >= 8)  ? 8  : rem)), ::b70::kVerifyChunkMax);
+                                      ((rem >= 8)  ? 8  : rem)), kPlanVerifyRows);
                     float* y_p = Y + static_cast<size_t>(off) * N;
                     if constexpr (max_mr >= 32) {
-                        if (chunk == 32) { dispatch_gemv_mr<T, 32>(q, W, x_p, y_p, N, K, bias, add_to_y); off += 32; continue; }
+                        if (chunk == 32) { dispatch_gemv_mr<T, 32>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter); off += 32; continue; }
                     }
                     if constexpr (T != GGML_NVFP4) {
-                        if (chunk == 16) { dispatch_gemv_mr<T, 16>(q, W, x_p, y_p, N, K, bias, add_to_y); off += 16; continue; }
+                        if (chunk == 16) { dispatch_gemv_mr<T, 16>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter); off += 16; continue; }
                     }
-                    if (chunk == 8)       dispatch_gemv_mr<T, 8>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 7)  dispatch_gemv_mr<T, 7>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 6)  dispatch_gemv_mr<T, 6>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 5)  dispatch_gemv_mr<T, 5>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 1)  dispatch_gemv_mr<T, 1>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 2)  dispatch_gemv_mr<T, 2>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 3)  dispatch_gemv_mr<T, 3>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else                  dispatch_gemv_mr<T, 4>(q, W, x_p, y_p, N, K, bias, add_to_y);
+                    if (chunk == 8)       dispatch_gemv_mr<T, 8>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 7)  dispatch_gemv_mr<T, 7>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 6)  dispatch_gemv_mr<T, 6>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 5)  dispatch_gemv_mr<T, 5>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 1)  dispatch_gemv_mr<T, 1>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 2)  dispatch_gemv_mr<T, 2>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 3)  dispatch_gemv_mr<T, 3>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else                  dispatch_gemv_mr<T, 4>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
                     off += chunk;
                     continue;
                 }
@@ -9936,9 +9905,9 @@ inline void launch_gemm(
                 const float* x_p = X + static_cast<size_t>(off) * K;
                 // The kernel reads X as float4 and W block headers / codes as uint32_t (136-byte blocks keep 4-byte
                 // alignment from an aligned base): require both bases aligned, else the legacy kernel below.
-                if (iq4xs_dec_fast() && (rem == 1 || ::b70::verify_mode_on()) && (K % 256) == 0 &&
+                if (plan.iq4xs_dec_fast && (rem == 1 || plan.verify) && (K % 256) == 0 &&
                     ((reinterpret_cast<uintptr_t>(x_p) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(W) & 3u) == 0u)) {
-                    const int chunk = (rem == 1) ? 1 : ::b70::verify_chunk_cap(rem > 8 ? 8 : rem, ::b70::kVerifyChunkMax);
+                    const int chunk = (rem == 1) ? 1 : gemv_chunk_cap(plan, rem > 8 ? 8 : rem, kPlanVerifyRows);
                     float* y_p = Y + static_cast<size_t>(off) * N;
                     with_rows_1to8(chunk, [&](auto mt) {
                         launch_gemv_iq4xs_mr<decltype(mt)::value>(q, W, x_p, y_p, N, K, bias, add_to_y);
@@ -9950,7 +9919,7 @@ inline void launch_gemm(
             if (rem == 1) {
                 launch_gemm_typed<T, 1>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, 1, bias, add_to_y);
                 off += 1;
-            } else if (::b70::verify_mode_on()) {
+            } else if (plan.verify) {
                 // Verify mode: same M=1 typed kernel per row as serial decode.
                 launch_gemm_typed<T, 1>(q, W, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K, 1, bias, add_to_y);
                 off += 1;
@@ -9973,7 +9942,7 @@ inline void launch_gemm(
             int off = 0;
             while (off < M) {
                 const int rem = M - off;
-                const int chunk = ::b70::verify_chunk_cap((rem >= 8) ? 8 : rem, ::b70::kVerifyChunkMax);
+                const int chunk = gemv_chunk_cap(plan, (rem >= 8) ? 8 : rem, kPlanVerifyRows);
                 const float* x_p = X + static_cast<size_t>(off) * K;
                 float* y_p = Y + static_cast<size_t>(off) * N;
                 switch (chunk) {
@@ -10001,22 +9970,22 @@ inline void launch_gemm(
                 while (off < M) {
                     const int rem = M - off;
                     // Wave-8C: planar types are gemv_mr types too -> vmax 8 (see dispatch_gemv_mr).
-                    const int chunk = ::b70::verify_chunk_cap((rem >= 32 && max_mr >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)),
-                                                              ::b70::kVerifyChunkMax);
+                    const int chunk = gemv_chunk_cap(plan, (rem >= 32 && max_mr >= 32) ? 32 : ((rem >= 16) ? 16 : ((rem >= 8) ? 8 : rem)),
+                                                              kPlanVerifyRows);
                     const float* x_p = X + static_cast<size_t>(off) * K;
                     float* y_p = Y + static_cast<size_t>(off) * N;
                     if constexpr (T != GGML_Q4_K_P && T != GGML_Q5_K_P) {
-                        if (chunk == 32) { dispatch_gemv_mr<T, 32>(q, W, x_p, y_p, N, K, bias, add_to_y); off += 32; continue; }
+                        if (chunk == 32) { dispatch_gemv_mr<T, 32>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter); off += 32; continue; }
                     }
-                    if (chunk == 16)      dispatch_gemv_mr<T, 16>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 8)  dispatch_gemv_mr<T, 8>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 7)  dispatch_gemv_mr<T, 7>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 6)  dispatch_gemv_mr<T, 6>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 5)  dispatch_gemv_mr<T, 5>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 1)  dispatch_gemv_mr<T, 1>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 2)  dispatch_gemv_mr<T, 2>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else if (chunk == 3)  dispatch_gemv_mr<T, 3>(q, W, x_p, y_p, N, K, bias, add_to_y);
-                    else                  dispatch_gemv_mr<T, 4>(q, W, x_p, y_p, N, K, bias, add_to_y);
+                    if (chunk == 16)      dispatch_gemv_mr<T, 16>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 8)  dispatch_gemv_mr<T, 8>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 7)  dispatch_gemv_mr<T, 7>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 6)  dispatch_gemv_mr<T, 6>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 5)  dispatch_gemv_mr<T, 5>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 1)  dispatch_gemv_mr<T, 1>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 2)  dispatch_gemv_mr<T, 2>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else if (chunk == 3)  dispatch_gemv_mr<T, 3>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
+                    else                  dispatch_gemv_mr<T, 4>(q, W, x_p, y_p, N, K, bias, add_to_y, plan, drafter);
                     off += chunk;
                 }
             };
@@ -10034,10 +10003,10 @@ inline void launch_gemm(
         case GGML_Q4_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
         case GGML_Q5_K:   dispatch_m(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
         case GGML_Q6_K: {
-            if (M >= 1 && M <= 8 && ::b70::dispatch_m(M) <= 8) {
-                const int max_ch = ::b70::verify_chunk_cap(M, ::b70::kVerifyChunkMax);
+            if (M >= 1 && M <= 8 && plan.family_rows(M) <= 8) {
+                const int max_ch = gemv_chunk_cap(plan, M, kPlanVerifyRows);
                 if (max_ch == M) {
-                    if (try_launch_q6k_esimd_small_m(q, W, X, Y, N, K, M, bias, add_to_y, nullptr, kernel_plan::gguf_fast_esimd_enabled(), ::b70::prof_emit)) break;
+                    if (try_launch_q6k_esimd_small_m(q, W, X, Y, N, K, M, bias, add_to_y, nullptr, plan.gguf_fast_esimd, ::b70::prof_emit)) break;
                 } else {
                     int off = 0;
                     bool ok = true;
@@ -10045,7 +10014,7 @@ inline void launch_gemm(
                         const int ch = std::min(M - off, max_ch);
                         const float* x_p = X + static_cast<size_t>(off) * static_cast<size_t>(K);
                         float* y_p = Y + static_cast<size_t>(off) * static_cast<size_t>(N);
-                        if (!try_launch_q6k_esimd_small_m(q, W, x_p, y_p, N, K, ch, bias, add_to_y, nullptr, kernel_plan::gguf_fast_esimd_enabled(), ::b70::prof_emit)) {
+                        if (!try_launch_q6k_esimd_small_m(q, W, x_p, y_p, N, K, ch, bias, add_to_y, nullptr, plan.gguf_fast_esimd, ::b70::prof_emit)) {
                             ok = false;
                             break;
                         }
@@ -10095,25 +10064,27 @@ inline void launch_gemm_normed_xmx(
     bool reuse_p = false,
     const float* bias = nullptr,
     bool add_to_y = false,
-    std::optional<bool> fp16_policy = std::nullopt
+    std::optional<bool> fp16_policy = std::nullopt,
+    const GemvPlan& plan = GemvPlan{},
+    bool drafter = false   // drafter_mode_on() of the caller
 ) {
     const bool allow_fp16 = fp16_policy.value_or(wtype != GGML_IQ1_S);
     if (wtype == GGML_XEBIT4) {
-        launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W, X, Y, N, K, M, bias, add_to_y, reuse_p);
+        launch_xebit4_gemm(q, gemv_xebit4_pool(plan), plan.xebit4, W, X, Y, N, K, M, bias, add_to_y, reuse_p);
         return;
     }
-    static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
+    const bool use_xmx = plan.xmx_prefill;
     if (use_xmx && allow_fp16 && M >= 33 && N >= 128) {
         auto dispatch_fp16 = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
             const bool can_reuse = reuse_p;
             if (N <= 512 && K >= 4096 && (K % 2048 == 0)) {
                 const int ks = (K >= 8192) ? 8 : 4;
-                launch_gemm_xmx_dpas_ksplit<T, 2, 4, true>(q, W, X, Y, N, K, M, ks, bias, add_to_y);
+                launch_gemm_xmx_dpas_ksplit<T, 2, 4, true>(q, W, X, Y, N, K, M, ks, bias, add_to_y, false, plan);
             } else if (N >= 1024) {
-                launch_gemm_xmx_dpas<T, 4, 8, true>(q, W, X, Y, N, K, M, bias, add_to_y, can_reuse);
+                launch_gemm_xmx_dpas<T, 4, 8, true>(q, W, X, Y, N, K, M, bias, add_to_y, can_reuse, plan);
             } else {
-                launch_gemm_xmx_dpas<T, 2, 4, true>(q, W, X, Y, N, K, M, bias, add_to_y, can_reuse);
+                launch_gemm_xmx_dpas<T, 2, 4, true>(q, W, X, Y, N, K, M, bias, add_to_y, can_reuse, plan);
             }
         };
         if (wtype == GGML_Q8_0_P && (K % 64 == 0)) { dispatch_fp16(std::integral_constant<uint32_t, GGML_Q8_0_P>{}); return; }
@@ -10122,18 +10093,18 @@ inline void launch_gemm_normed_xmx(
             const bool can_reuse = reuse_p && ((M % 32) == 0);
             if (N <= 512 && K >= 4096 && (K % 2048 == 0)) {
                 const int ks = (K >= 8192) ? 8 : 4;
-                launch_gemm_xmx_dpas_ksplit<GGML_BF16, 2, 4, false>(q, W, X, Y, N, K, M, ks, bias, add_to_y, can_reuse);
+                launch_gemm_xmx_dpas_ksplit<GGML_BF16, 2, 4, false>(q, W, X, Y, N, K, M, ks, bias, add_to_y, can_reuse, plan);
             } else if (N <= 512 && K >= 2048 && (K % 1024 == 0)) {
-                launch_gemm_xmx_dpas_ksplit<GGML_BF16, 2, 4, false>(q, W, X, Y, N, K, M, 4, bias, add_to_y, can_reuse);
+                launch_gemm_xmx_dpas_ksplit<GGML_BF16, 2, 4, false>(q, W, X, Y, N, K, M, 4, bias, add_to_y, can_reuse, plan);
             } else if (N >= 1024) {
-                launch_gemm_xmx_dpas<GGML_BF16, 4, 8, false>(q, W, X, Y, N, K, M, bias, add_to_y, can_reuse);
+                launch_gemm_xmx_dpas<GGML_BF16, 4, 8, false>(q, W, X, Y, N, K, M, bias, add_to_y, can_reuse, plan);
             } else {
-                launch_gemm_xmx_dpas<GGML_BF16, 2, 4, false>(q, W, X, Y, N, K, M, bias, add_to_y, can_reuse);
+                launch_gemm_xmx_dpas<GGML_BF16, 2, 4, false>(q, W, X, Y, N, K, M, bias, add_to_y, can_reuse, plan);
             }
             return;
         }
     }
-    launch_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y, false, false, allow_fp16);
+    launch_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y, false, false, allow_fp16, plan, drafter);
 }
 
 // -----------------------------------------------------------------------------
@@ -10882,7 +10853,7 @@ inline void launch_moe_gate_up_act_scalar(
     const uint8_t* W_gate, const uint8_t* W_up,
     const float* X, const int32_t* exp_ids, float* act_out,
     int M, int top_k, int FF_exp, int K,
-    int exp_lo = 0, int exp_hi = 1 << 30
+    int exp_lo = 0, int exp_hi = 1 << 30, const GemvPlan& plan = GemvPlan{}
 ) {
     auto run = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
@@ -10909,10 +10880,10 @@ inline void launch_moe_gate_up_act_scalar(
         case GGML_IQ2_S:
         case GGML_IQ3_XXS:
         case GGML_IQ3_S:
-            if (!try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(),
+            if (!try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), plan.iquant_moe,
                                                    wtype, use_geglu, W_gate, W_up, X,
                                                    exp_ids, act_out, M, top_k, FF_exp, K,
-                                                   exp_lo, exp_hi, iq3s_gu_stats_sink())) {
+                                                   exp_lo, exp_hi, plan.iq3s_gu_stats)) {
                 throw std::runtime_error("launch_moe_gate_up_act failed for I-quant type: " + std::to_string(wtype));
             }
             break;
@@ -11202,14 +11173,14 @@ inline void launch_moe_down_reduce_typed(
     float* out,                // [M, E]
     int M, int top_k, int E, int FF_exp,
     bool add_to_out = false,
-    int exp_lo = 0, int exp_hi = 1 << 30
+    int exp_lo = 0, int exp_hi = 1 << 30, const GemvPlan& plan = GemvPlan{}
 ) {
     const size_t rb = ggml_row_bytes(WType, FF_exp);
     const size_t exp_bytes = rb * static_cast<size_t>(E);
     if constexpr (WType == GGML_Q6_K_P) {
-        static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true) && env_flag("B70_ESIMD_MOE_DOWN", true);
+        const bool use_esimd = plan.esimd_decode && plan.esimd_moe_down;
         // Wave-8B VerifyScope: in verify mode every row runs the M=1 ESIMD kernel serial decode runs.
-        if (use_esimd && (M == 1 || ::b70::verify_mode_on()) && (FF_exp % 256 == 0) &&
+        if (use_esimd && (M == 1 || plan.verify) && (FF_exp % 256 == 0) &&
             ((reinterpret_cast<uintptr_t>(W_down) & 15u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(act_in) & 15u) == 0u)) {
             constexpr int WG = 16;
@@ -11245,11 +11216,11 @@ inline void launch_moe_down_reduce_scalar(
     const int32_t* exp_ids, const float* exp_wts, float* out,
     int M, int top_k, int E, int FF_exp,
     bool add_to_out = false,
-    int exp_lo = 0, int exp_hi = 1 << 30
+    int exp_lo = 0, int exp_hi = 1 << 30, const GemvPlan& plan = GemvPlan{}
 ) {
     auto run = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
-        launch_moe_down_reduce_typed<T>(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        launch_moe_down_reduce_typed<T>(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, plan);
     };
     switch (wtype) {
         case GGML_Q8_0:   run(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
@@ -11271,7 +11242,7 @@ inline void launch_moe_down_reduce_scalar(
         case GGML_IQ2_S:
         case GGML_IQ3_XXS:
         case GGML_IQ3_S:
-            if (!try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(),
+            if (!try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), plan.iquant_moe,
                                                    wtype, W_down, act_in, exp_ids, exp_wts, out,
                                                    M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi)) {
                 throw std::runtime_error("launch_moe_down_reduce failed for I-quant type: " + std::to_string(wtype));
@@ -11296,95 +11267,6 @@ inline void launch_moe_down_reduce_scalar(
 //     - Deterministic zero-atomic weighted reduce in strict ascending k=0..top_k-1 order!
 // -----------------------------------------------------------------------------
 constexpr int B70_MOE_MAX_EXP = 512;
-
-struct MoeGroupPlan {
-    int32_t* d_num_tiles   = nullptr; // [2]: [0]=num_tiles, [1]=active_pairs
-    int32_t* d_tile_exp    = nullptr; // [max_tiles]: local expert index (eid - exp_lo)
-    int32_t* d_tile_start  = nullptr; // [max_tiles]: start row in [0..active_pairs)
-    int32_t* d_tile_len    = nullptr; // [max_tiles]: tile token count in [1..m_tile]
-    int32_t* d_sorted_tok  = nullptr; // [total_pairs]: token index m in [0..M)
-    int32_t* d_sorted_slot = nullptr; // [total_pairs]: slot index m*top_k+k_i
-    int32_t* d_slot_to_pos = nullptr; // [total_pairs]: slot -> pos (-1 if outside [exp_lo, exp_hi))
-    int max_tiles   = 0;
-    int total_pairs = 0;
-    int m_tile      = 16;
-};
-
-struct MoeScratchPool {
-    struct Entry {
-        sycl::device dev;
-        sycl::context ctx;
-        sycl::queue q;
-        int32_t* d_meta = nullptr; // [2 + 3*tile_cap + 3*pair_cap]
-        size_t meta_cap = 0;
-        float* d_work = nullptr;   // shared grouped output buffer for Gate+Up / Down
-        size_t work_cap = 0;
-    };
-    std::mutex mu;
-    std::vector<Entry> entries;
-
-    ~MoeScratchPool() {
-        for (auto& e : entries) {
-            try { e.q.wait(); } catch (...) {}
-            if (e.d_meta) { try { sycl::free(e.d_meta, e.ctx); } catch (...) {} }
-            if (e.d_work) { try { sycl::free(e.d_work, e.ctx); } catch (...) {} }
-        }
-    }
-
-    void acquire(sycl::queue& q, int max_tiles, int total_pairs, size_t need_work_floats,
-                 MoeGroupPlan& plan, float*& out_work) {
-        std::lock_guard<std::mutex> lk(mu);
-        sycl::device dev = q.get_device();
-        sycl::context ctx = q.get_context();
-        Entry* found = nullptr;
-        for (auto& e : entries) {
-            if (e.dev == dev) { found = &e; break; }
-        }
-        if (!found) {
-            entries.push_back(Entry{dev, ctx, q, nullptr, 0, nullptr, 0});
-            found = &entries.back();
-        } else if (found->ctx != ctx) {
-            try { found->q.wait(); } catch (...) {}
-            if (found->d_meta) sycl::free(found->d_meta, found->ctx);
-            if (found->d_work) sycl::free(found->d_work, found->ctx);
-            found->ctx = ctx;
-            found->q = q;
-            found->d_meta = nullptr; found->meta_cap = 0;
-            found->d_work = nullptr; found->work_cap = 0;
-        }
-        const size_t t_stride = (static_cast<size_t>(max_tiles) + 15u) & ~size_t(15u);
-        const size_t p_stride = (static_cast<size_t>(total_pairs) + 15u) & ~size_t(15u);
-        const size_t need_meta = 16u + 3u * t_stride + 3u * p_stride;
-        if (need_meta > found->meta_cap) {
-            if (found->d_meta) { q.wait(); sycl::free(found->d_meta, ctx); found->d_meta = nullptr; found->meta_cap = 0; }
-            found->d_meta = sycl::malloc_device<int32_t>(need_meta, dev, ctx);
-            if (!found->d_meta) throw std::runtime_error("MoeScratchPool: failed to allocate meta scratch");
-            found->meta_cap = need_meta;
-        }
-        if (need_work_floats > found->work_cap) {
-            if (found->d_work) { q.wait(); sycl::free(found->d_work, ctx); found->d_work = nullptr; found->work_cap = 0; }
-            found->d_work = sycl::malloc_device<float>(need_work_floats, dev, ctx);
-            if (!found->d_work) throw std::runtime_error("MoeScratchPool: failed to allocate work scratch");
-            found->work_cap = need_work_floats;
-        }
-        int32_t* base = found->d_meta;
-        plan.d_num_tiles   = base;
-        plan.d_tile_exp    = base + 16u;
-        plan.d_tile_start  = plan.d_tile_exp    + t_stride;
-        plan.d_tile_len    = plan.d_tile_start  + t_stride;
-        plan.d_sorted_tok  = plan.d_tile_len    + t_stride;
-        plan.d_sorted_slot = plan.d_sorted_tok  + p_stride;
-        plan.d_slot_to_pos = plan.d_sorted_slot + p_stride;
-        plan.max_tiles     = max_tiles;
-        plan.total_pairs   = total_pairs;
-        out_work = found->d_work;
-    }
-};
-
-inline MoeScratchPool& moe_scratch_pool() {
-    static MoeScratchPool pool;
-    return pool;
-}
 
 inline constexpr bool moe_iquant_xmx_type_supported(uint32_t wtype) {
     return wtype == GGML_IQ1_S || wtype == GGML_IQ1_M || wtype == GGML_IQ2_XXS || wtype == GGML_IQ2_XS ||
@@ -11450,8 +11332,9 @@ inline bool moe_xmx_launch_dims_ok(int M, int top_k, size_t max_k, size_t max_ro
     return true;
 }
 
-inline int moe_choose_mt(int M, int top_k, int exp_lo, int exp_hi, int n_exp_total = 0) {
-    static const int forced_mt = env_int("B70_MOE_MT", 0);
+inline int moe_choose_mt(int M, int top_k, int exp_lo, int exp_hi, int n_exp_total = 0,
+                         const GemvPlan& plan = GemvPlan{}) {
+    const int forced_mt = plan.moe_mt;
     if (forced_mt == 1 || forced_mt == 2 || forced_mt == 4) return forced_mt;
     const int n_exp_local = (exp_hi > exp_lo && (exp_hi - exp_lo) <= B70_MOE_MAX_EXP) ? (exp_hi - exp_lo) : 128;
     // Under Expert Parallelism (n_exp_total > n_exp_local), only ~(n_exp_local/n_exp_total) of M*top_k
@@ -12241,37 +12124,25 @@ inline void launch_moe_grouped_xmx_gemm(
 // The other I-quants (IQ1_M, IQ2_XXS/XS/S, IQ3_XXS) get the same restructure in MoeGroupedIQuantXmxFastKernel
 // below (same tile decoder, same scale order), so a layer whose gate/up and down are any mix of the six I-quants
 // runs at MT = 6 too.
-inline bool iquant_xmx_fast() {
-    static const bool on = env_flag("B70_IQ_XMX_FAST", true);
-    return on;
-}
 inline constexpr int kIquantXmxFastMt = 6;
 
 // Tile size (in 8-row blocks) for grouped XMX MoE given the two weight types of the launch.
 static_assert(kIquantXmxFastMt * 8 <= kMoeXmxMaxMTile && 8 * 8 <= kMoeXmxMaxMTile,
               "moe_xmx_launch_dims_ok must reserve the widest grouped m_tile");
-inline int moe_iquant_xmx_mt(uint32_t wtype_a, uint32_t wtype_b, int chosen_mt) {
+inline int moe_iquant_xmx_mt(uint32_t wtype_a, uint32_t wtype_b, int chosen_mt, const GemvPlan& plan = GemvPlan{}) {
     const bool iq_a = moe_iquant_xmx_type_supported(wtype_a), iq_b = moe_iquant_xmx_type_supported(wtype_b);
-    if (iq_a && iq_b && iquant_xmx_fast()) return kIquantXmxFastMt;
+    if (iq_a && iq_b && plan.iq_xmx_fast) return kIquantXmxFastMt;
     if (iq_a || iq_b) return std::min(2, chosen_mt);
     return chosen_mt;
 }
 
-// B70_IQ3S_XMX_WIDE (default on; 0 = the narrow loads below): read the IQ3_S block fields through 16-byte aligned
-// loads (about 3x fewer load messages per block, each lane still reading its own weight row). Same bytes, same
-// decode and DPAS, so the same output bits. Used when the weight bank and the per-expert stride are 16-byte aligned,
-// so every 16-byte chunk touched lies inside the expert's weights.
-inline bool iq3s_xmx_wide() {
-    static const bool on = env_flag("B70_IQ3S_XMX_WIDE", true);
-    return on;
-}
-// B70_IQ_XMX_WIDE (default on; 0 = narrow loads): the same 16-byte aligned block-field loads for the other I-quant
-// expert types (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ1_M). Same bytes, same decode and DPAS, same output bits; same
-// alignment condition, plus even row bytes.
-inline bool iq_xmx_wide() {
-    static const bool on = env_flag("B70_IQ_XMX_WIDE", true);
-    return on;
-}
+// GemvPlan::iq3s_xmx_wide (B70_IQ3S_XMX_WIDE, default on; 0 = the narrow loads below): read the IQ3_S block fields
+// through 16-byte aligned loads (about 3x fewer load messages per block, each lane still reading its own weight row).
+// Same bytes, same decode and DPAS, so the same output bits. Used when the weight bank and the per-expert stride are
+// 16-byte aligned, so every 16-byte chunk touched lies inside the expert's weights.
+// GemvPlan::iq_xmx_wide (B70_IQ_XMX_WIDE, default on; 0 = narrow loads): the same 16-byte aligned block-field loads for
+// the other I-quant expert types (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ1_M). Same bytes, same decode and DPAS, same output
+// bits; same alignment condition, plus even row bytes.
 
 namespace w8y_detail {
 // NW little-endian 32-bit words starting at p (2-byte aligned), read through the 16-byte aligned chunks that
@@ -12505,7 +12376,7 @@ struct MoeGroupedIq3sXmxFastKernel {
 template <int MT, int NSG_ = 8>
 inline void launch_moe_grouped_iq3s_xmx_fast(
     sycl::queue& q, const uint8_t* W, const sycl::ext::oneapi::bfloat16* dP,
-    float* Y_grp, const MoeGroupPlan& plan, int N, int K
+    float* Y_grp, const MoeGroupPlan& plan, int N, int K, const GemvPlan& gemv_plan = GemvPlan{}
 ) {
     using KType = MoeGroupedIq3sXmxFastKernel<MT, NSG_>;
     using KTypeW = MoeGroupedIq3sXmxFastKernel<MT, NSG_, true>;
@@ -12526,7 +12397,7 @@ inline void launch_moe_grouped_iq3s_xmx_fast(
     const size_t gm = static_cast<size_t>(plan.max_tiles);
     const size_t gn = (static_cast<size_t>(N) + static_cast<size_t>(NSG * 16 - 1)) / static_cast<size_t>(NSG * 16);
     // Wide loads only when every 16-byte chunk they touch is inside the expert's weights.
-    const bool wide = iq3s_xmx_wide() && (reinterpret_cast<uintptr_t>(W) & 15u) == 0u && (exp_bytes & 15u) == 0u;
+    const bool wide = gemv_plan.iq3s_xmx_wide && (reinterpret_cast<uintptr_t>(W) & 15u) == 0u && (exp_bytes & 15u) == 0u;
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
         sycl::local_accessor<uint32_t, 1> g_slm(1024, h);
@@ -13061,7 +12932,7 @@ struct MoeGroupedIQuantXmxFastKernel {
 template <uint32_t WType, int MT, int NSG_ = 8>
 inline void launch_moe_grouped_iquant_xmx_fast(
     sycl::queue& q, const uint8_t* W, const sycl::ext::oneapi::bfloat16* dP,
-    float* Y_grp, const MoeGroupPlan& plan, int N, int K
+    float* Y_grp, const MoeGroupPlan& plan, int N, int K, const GemvPlan& gemv_plan = GemvPlan{}
 ) {
     using KType = MoeGroupedIQuantXmxFastKernel<WType, MT, NSG_>;
     using KTypeW = MoeGroupedIQuantXmxFastKernel<WType, MT, NSG_, WType != GGML_IQ1_S>;
@@ -13081,7 +12952,7 @@ inline void launch_moe_grouped_iquant_xmx_fast(
     const iquant_detail::DeviceLut* lut = iquant_detail::device_lut(q);
     if (!lut) throw std::runtime_error("grouped I-quant fast XMX LUT allocation failed");
     // Wide loads only when every 16-byte chunk they touch is inside the expert's weights (blocks are 2-byte aligned).
-    const bool wide = iq_xmx_wide() && (reinterpret_cast<uintptr_t>(W) & 15u) == 0u && (exp_bytes & 15u) == 0u &&
+    const bool wide = gemv_plan.iq_xmx_wide && (reinterpret_cast<uintptr_t>(W) & 15u) == 0u && (exp_bytes & 15u) == 0u &&
                       (row_bytes & 1u) == 0u;
     prof_emit(q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
@@ -13099,9 +12970,9 @@ inline void launch_moe_grouped_iquant_xmx_fast(
 inline void dispatch_moe_grouped_xmx_gemm(
     sycl::queue& q, uint32_t wtype, int mt,
     const uint8_t* W, const sycl::ext::oneapi::bfloat16* dP, const float* dSX,
-    float* Y_grp, const MoeGroupPlan& plan, int N, int K, int Mpad
+    float* Y_grp, const MoeGroupPlan& plan, int N, int K, int Mpad, const GemvPlan& gemv_plan = GemvPlan{}
 ) {
-    static const int small_n_nsg = env_int("B70_MOE_SMALL_N_NSG", 4);
+    const int small_n_nsg = gemv_plan.moe_small_n_nsg;
     auto run_mt = [&](auto tag) {
         constexpr uint32_t T = decltype(tag)::value;
         if constexpr (T == GGML_Q4_K || T == GGML_Q5_K || T == GGML_BF16) {
@@ -13119,19 +12990,19 @@ inline void dispatch_moe_grouped_xmx_gemm(
             }
         }
         if constexpr (T == GGML_IQ3_S) {
-            if (iquant_xmx_fast()) {
-                if (mt == kIquantXmxFastMt && plan.m_tile == mt * 8) launch_moe_grouped_iq3s_xmx_fast<kIquantXmxFastMt, 8>(q, W, dP, Y_grp, plan, N, K);
-                else if (mt == 2 && plan.m_tile == 16) launch_moe_grouped_iq3s_xmx_fast<2, 8>(q, W, dP, Y_grp, plan, N, K);
-                else if (mt == 1 && plan.m_tile == 8) launch_moe_grouped_iq3s_xmx_fast<1, 8>(q, W, dP, Y_grp, plan, N, K);
+            if (gemv_plan.iq_xmx_fast) {
+                if (mt == kIquantXmxFastMt && plan.m_tile == mt * 8) launch_moe_grouped_iq3s_xmx_fast<kIquantXmxFastMt, 8>(q, W, dP, Y_grp, plan, N, K, gemv_plan);
+                else if (mt == 2 && plan.m_tile == 16) launch_moe_grouped_iq3s_xmx_fast<2, 8>(q, W, dP, Y_grp, plan, N, K, gemv_plan);
+                else if (mt == 1 && plan.m_tile == 8) launch_moe_grouped_iq3s_xmx_fast<1, 8>(q, W, dP, Y_grp, plan, N, K, gemv_plan);
                 else throw std::invalid_argument("dispatch_moe_grouped_xmx_gemm: invalid IQ3_S fast mt/m_tile");
             } else if (mt == 2 && plan.m_tile == 16) launch_moe_grouped_xmx_gemm<T, 2, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
             else if (mt == 1 && plan.m_tile == 8) launch_moe_grouped_xmx_gemm<T, 1, 8>(q, W, dP, dSX, Y_grp, plan, N, K, Mpad);
             else throw std::invalid_argument("dispatch_moe_grouped_xmx_gemm: invalid IQ3_S mt/m_tile");
         } else if constexpr (moe_iquant_xmx_type_supported(T)) {
-            if (iquant_xmx_fast()) {
-                if (mt == kIquantXmxFastMt && plan.m_tile == mt * 8) launch_moe_grouped_iquant_xmx_fast<T, kIquantXmxFastMt, 8>(q, W, dP, Y_grp, plan, N, K);
-                else if (mt == 2 && plan.m_tile == 16) launch_moe_grouped_iquant_xmx_fast<T, 2, 8>(q, W, dP, Y_grp, plan, N, K);
-                else if (mt == 1 && plan.m_tile == 8) launch_moe_grouped_iquant_xmx_fast<T, 1, 8>(q, W, dP, Y_grp, plan, N, K);
+            if (gemv_plan.iq_xmx_fast) {
+                if (mt == kIquantXmxFastMt && plan.m_tile == mt * 8) launch_moe_grouped_iquant_xmx_fast<T, kIquantXmxFastMt, 8>(q, W, dP, Y_grp, plan, N, K, gemv_plan);
+                else if (mt == 2 && plan.m_tile == 16) launch_moe_grouped_iquant_xmx_fast<T, 2, 8>(q, W, dP, Y_grp, plan, N, K, gemv_plan);
+                else if (mt == 1 && plan.m_tile == 8) launch_moe_grouped_iquant_xmx_fast<T, 1, 8>(q, W, dP, Y_grp, plan, N, K, gemv_plan);
                 else throw std::invalid_argument("dispatch_moe_grouped_xmx_gemm: invalid I-quant fast mt/m_tile");
             } else if (mt == 2 && plan.m_tile == 16) launch_moe_grouped_iquant_xmx_gemm<T, 2, 8>(q, W, dP, Y_grp, plan, N, K, Mpad);
             else if (mt == 1 && plan.m_tile == 8) launch_moe_grouped_iquant_xmx_gemm<T, 1, 8>(q, W, dP, Y_grp, plan, N, K, Mpad);
@@ -13347,12 +13218,12 @@ inline void launch_moe_gate_up_act_xmx(
     const uint8_t* W_gate, const uint8_t* W_up,
     const float* X, const int32_t* exp_ids, float* act_out,
     int M, int top_k, int FF_exp, int K,
-    int exp_lo = 0, int exp_hi = 1 << 30
+    int exp_lo = 0, int exp_hi = 1 << 30, const GemvPlan& gemv_plan = GemvPlan{}
 ) {
     const size_t n_out = W_up ? static_cast<size_t>(FF_exp) : 2u * static_cast<size_t>(FF_exp);
     if (!moe_xmx_launch_dims_ok(M, top_k, static_cast<size_t>(K), n_out, exp_lo, exp_hi))
         throw std::invalid_argument("launch_moe_gate_up_act_xmx: unsafe or unsupported launch geometry");
-    const int mt = moe_iquant_xmx_mt(wtype, wtype, moe_choose_mt(M, top_k, exp_lo, exp_hi));
+    const int mt = moe_iquant_xmx_mt(wtype, wtype, moe_choose_mt(M, top_k, exp_lo, exp_hi, 0, gemv_plan), gemv_plan);
     const int m_tile = mt * 8;
     moe_check_mpad_fits(M, top_k, m_tile);   // the selected tile's padding fits int before narrowing
     const int total_pairs = M * top_k;
@@ -13367,14 +13238,14 @@ inline void launch_moe_gate_up_act_xmx(
     MoeGroupPlan plan;
     plan.m_tile = m_tile;
     float* d_work = nullptr;
-    moe_scratch_pool().acquire(q, max_tiles, total_pairs, need_work, plan, d_work);
+    gemv_moe_pool(gemv_plan).acquire(q, max_tiles, total_pairs, need_work, plan, d_work);
 
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
     const size_t xmx_planes = xmx_wtype_uses_fp16(wtype) ? 1u : 2u;
     const size_t need_p  = xmx_planes * static_cast<size_t>(Mpad) * static_cast<size_t>(K);
     const size_t need_sx = has_dmin ? (static_cast<size_t>(Mpad) * static_cast<size_t>(K / 32)) : 0u;
-    xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX);
+    gemv_xmx_pool(gemv_plan).acquire(q, need_p, need_sx, dP, dSX);
 
     launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, m_tile, plan);
     if (xmx_wtype_uses_fp16(wtype))
@@ -13386,12 +13257,12 @@ inline void launch_moe_gate_up_act_xmx(
     const float* up_grp   = nullptr;
     size_t gu_stride = 0;
     if (!W_up) {
-        dispatch_moe_grouped_xmx_gemm(q, wtype, mt, W_gate, dP, dSX, d_work, plan, 2 * FF_exp, K, Mpad);
+        dispatch_moe_grouped_xmx_gemm(q, wtype, mt, W_gate, dP, dSX, d_work, plan, 2 * FF_exp, K, Mpad, gemv_plan);
         up_grp = d_work + FF_exp;
         gu_stride = static_cast<size_t>(2 * FF_exp);
     } else {
-        dispatch_moe_grouped_xmx_gemm(q, wtype, mt, W_gate, dP, dSX, d_work,          plan, FF_exp, K, Mpad);
-        dispatch_moe_grouped_xmx_gemm(q, wtype, mt, W_up,   dP, dSX, d_work + up_off, plan, FF_exp, K, Mpad);
+        dispatch_moe_grouped_xmx_gemm(q, wtype, mt, W_gate, dP, dSX, d_work,          plan, FF_exp, K, Mpad, gemv_plan);
+        dispatch_moe_grouped_xmx_gemm(q, wtype, mt, W_up,   dP, dSX, d_work + up_off, plan, FF_exp, K, Mpad, gemv_plan);
         up_grp = d_work + up_off;
         gu_stride = static_cast<size_t>(FF_exp);
     }
@@ -13408,12 +13279,12 @@ inline void launch_moe_down_reduce_xmx(
     int M, int top_k, int E, int FF_exp,
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30,
-    int n_exp_total = 0
+    int n_exp_total = 0, const GemvPlan& gemv_plan = GemvPlan{}
 ) {
     if (!moe_xmx_launch_dims_ok(M, top_k, static_cast<size_t>(FF_exp),
                                 static_cast<size_t>(E), exp_lo, exp_hi))
         throw std::invalid_argument("launch_moe_down_reduce_xmx: unsafe or unsupported launch geometry");
-    const int mt = moe_iquant_xmx_mt(wtype, wtype, moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total));
+    const int mt = moe_iquant_xmx_mt(wtype, wtype, moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total, gemv_plan), gemv_plan);
     const int m_tile = mt * 8;
     moe_check_mpad_fits(M, top_k, m_tile);   // the selected tile's padding fits int before narrowing
     const int total_pairs = M * top_k;
@@ -13424,21 +13295,21 @@ inline void launch_moe_down_reduce_xmx(
     MoeGroupPlan plan;
     plan.m_tile = m_tile;
     float* d_work = nullptr;
-    moe_scratch_pool().acquire(q, max_tiles, total_pairs, static_cast<size_t>(total_pairs) * E, plan, d_work);
+    gemv_moe_pool(gemv_plan).acquire(q, max_tiles, total_pairs, static_cast<size_t>(total_pairs) * E, plan, d_work);
 
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
     const size_t xmx_planes = xmx_wtype_uses_fp16(wtype) ? 1u : 2u;
     const size_t need_p  = xmx_planes * static_cast<size_t>(Mpad) * static_cast<size_t>(FF_exp);
     const size_t need_sx = has_dmin ? (static_cast<size_t>(Mpad) * static_cast<size_t>(FF_exp / 32)) : 0u;
-    xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX);
+    gemv_xmx_pool(gemv_plan).acquire(q, need_p, need_sx, dP, dSX);
 
     launch_moe_group_plan(q, exp_ids, M, top_k, exp_lo, exp_hi, m_tile, plan);
     if (xmx_wtype_uses_fp16(wtype))
         launch_xmx_split_x_gathered<1>(q, act_in, plan.d_sorted_slot, plan.d_num_tiles, dP, has_dmin ? dSX : nullptr, Mpad, FF_exp);
     else
         launch_xmx_split_x_gathered<2>(q, act_in, plan.d_sorted_slot, plan.d_num_tiles, dP, has_dmin ? dSX : nullptr, Mpad, FF_exp);
-    dispatch_moe_grouped_xmx_gemm(q, wtype, mt, W_down, dP, dSX, d_work, plan, E, FF_exp, Mpad);
+    dispatch_moe_grouped_xmx_gemm(q, wtype, mt, W_down, dP, dSX, d_work, plan, E, FF_exp, Mpad, gemv_plan);
     launch_moe_weighted_reduce(q, d_work, plan.d_slot_to_pos, exp_wts, out, M, top_k, E, add_to_out);
 }
 
@@ -13818,15 +13689,15 @@ inline void launch_moe_ffn_xmx(
     int M, int top_k, int FF_exp, int E,
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30,
-    int n_exp_total = 0
+    int n_exp_total = 0, const GemvPlan& gemv_plan = GemvPlan{}
 ) {
     const size_t n_gu_sz = W_up ? static_cast<size_t>(FF_exp) : 2u * static_cast<size_t>(FF_exp);
     const size_t max_k = std::max(static_cast<size_t>(E), static_cast<size_t>(FF_exp));
     const size_t max_rows = std::max(n_gu_sz, static_cast<size_t>(E));
     if (!moe_xmx_launch_dims_ok(M, top_k, max_k, max_rows, exp_lo, exp_hi))
         throw std::invalid_argument("launch_moe_ffn_xmx: unsafe or unsupported launch geometry");
-    const int chosen_mt = moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total);
-    const int mt = moe_iquant_xmx_mt(w_gu_type, w_down_type, chosen_mt);
+    const int chosen_mt = moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total, gemv_plan);
+    const int mt = moe_iquant_xmx_mt(w_gu_type, w_down_type, chosen_mt, gemv_plan);
     const int m_tile = mt * 8;
     moe_check_mpad_fits(M, top_k, m_tile);   // the selected tile's padding fits int before narrowing
     const int total_pairs = M * top_k;
@@ -13853,7 +13724,7 @@ inline void launch_moe_ffn_xmx(
     MoeGroupPlan plan;
     plan.m_tile = m_tile;
     float* d_work = nullptr;
-    moe_scratch_pool().acquire(q, max_tiles, total_pairs, need_work, plan, d_work);
+    gemv_moe_pool(gemv_plan).acquire(q, max_tiles, total_pairs, need_work, plan, d_work);
 
     const size_t p_in_elems   = (gu_fp16   ? 1u : 2u) * static_cast<size_t>(Mpad) * static_cast<size_t>(E);
     const size_t p_down_elems = (down_fp16 ? 1u : 2u) * static_cast<size_t>(Mpad) * static_cast<size_t>(FF_exp);
@@ -13865,7 +13736,7 @@ inline void launch_moe_ffn_xmx(
                                            : ((gu_has_dmin || down_has_dmin) ? (static_cast<size_t>(Mpad) * (max_k / 32u)) : 0u);
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, need_sx, dP, dSX);
+    gemv_xmx_pool(gemv_plan).acquire(q, need_p, need_sx, dP, dSX);
 
     // 1. Build expert grouping plan ONCE on GPU
     const double active_exp_est = std::min<double>(
@@ -13888,7 +13759,7 @@ inline void launch_moe_ffn_xmx(
         // 3+4 FUSED: Single-pass Gate+Up+SwiGLU/GeGLU+FP16/BF16 directly into P_down + SX_T_down!
         dP_down  = dP + p_in_elems;
         dSX_down = down_has_dmin ? (dSX + sx_in_elems) : nullptr;
-        static const int small_n_nsg = env_int("B70_MOE_SMALL_N_NSG", 4);
+        const int small_n_nsg = gemv_plan.moe_small_n_nsg;
         const bool use_nsg4 = (FF_exp <= 256) && ((FF_exp % 64) == 0) && (small_n_nsg == 4);
         auto dispatch_fused = [&](auto tag) {
             constexpr uint32_t T = decltype(tag)::value;
@@ -13922,12 +13793,12 @@ inline void launch_moe_ffn_xmx(
         const float* up_grp   = nullptr;
         size_t gu_stride = 0;
         if (!W_up) {
-            dispatch_moe_grouped_xmx_gemm(q, w_gu_type, mt, W_gate, dP, dSX, d_work, plan, 2 * FF_exp, E, Mpad);
+            dispatch_moe_grouped_xmx_gemm(q, w_gu_type, mt, W_gate, dP, dSX, d_work, plan, 2 * FF_exp, E, Mpad, gemv_plan);
             up_grp = d_work + FF_exp;
             gu_stride = static_cast<size_t>(2 * FF_exp);
         } else {
-            dispatch_moe_grouped_xmx_gemm(q, w_gu_type, mt, W_gate, dP, dSX, d_work,          plan, FF_exp, E, Mpad);
-            dispatch_moe_grouped_xmx_gemm(q, w_gu_type, mt, W_up,   dP, dSX, d_work + up_off, plan, FF_exp, E, Mpad);
+            dispatch_moe_grouped_xmx_gemm(q, w_gu_type, mt, W_gate, dP, dSX, d_work,          plan, FF_exp, E, Mpad, gemv_plan);
+            dispatch_moe_grouped_xmx_gemm(q, w_gu_type, mt, W_up,   dP, dSX, d_work + up_off, plan, FF_exp, E, Mpad, gemv_plan);
             up_grp = d_work + up_off;
             gu_stride = static_cast<size_t>(FF_exp);
         }
@@ -13944,7 +13815,7 @@ inline void launch_moe_ffn_xmx(
 
     // 5. Grouped XMX DPAS Down -> d_work[active_pairs, E]
     prof_set_sub_phase("moe_down", dn_b);
-    dispatch_moe_grouped_xmx_gemm(q, w_down_type, mt, W_down, dP_down, dSX_down, d_work, plan, E, FF_exp, Mpad);
+    dispatch_moe_grouped_xmx_gemm(q, w_down_type, mt, W_down, dP_down, dSX_down, d_work, plan, E, FF_exp, Mpad, gemv_plan);
 
     // 6. Deterministic zero-atomic weighted reduce in strict ascending k=0..top_k-1 order!
     launch_moe_weighted_reduce(q, d_work, plan.d_slot_to_pos, exp_wts, out, M, top_k, E, add_to_out);
@@ -13960,7 +13831,7 @@ inline void launch_moe_ffn_xebit4_xmx(
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30,
     int n_exp_total = 0,
-    bool reuse_rot_f16 = false
+    bool reuse_rot_f16 = false, const GemvPlan& gemv_plan = GemvPlan{}
 ) {
     if (E <= 0 || FF_exp <= 0 || FF_exp > std::numeric_limits<int>::max() / 2)
         throw std::invalid_argument("launch_moe_ffn_xebit4_xmx: invalid E or FF_exp");
@@ -13971,12 +13842,12 @@ inline void launch_moe_ffn_xebit4_xmx(
     const int n_exp_local = (exp_hi > exp_lo && (exp_hi - exp_lo) <= B70_MOE_MAX_EXP) ? (exp_hi - exp_lo) : 128;
     const int n_exp_est = (n_exp_total > 0) ? n_exp_total : n_exp_local;
     const int avg_tok_exp = static_cast<int>((static_cast<int64_t>(M) * static_cast<int64_t>(top_k)) / (n_exp_est > 0 ? n_exp_est : 1));
-    static const int forced_xe_mt = env_int("B70_XEBIT4_MOE_MT", 0);
-    static const int nt2_mode = env_int("B70_XEBIT4_XMX_NT2", 2); // 0=off, 1=MT4+NT2, 2=MT8+NT2(avg>=32)
+    const int forced_xe_mt = gemv_plan.xebit4_moe_mt;
+    const int nt2_mode = gemv_plan.xebit4_xmx_nt2; // 0=off, 1=MT4+NT2, 2=MT8+NT2(avg>=32)
     const int mt = (forced_xe_mt == 1 || forced_xe_mt == 2 || forced_xe_mt == 4 || forced_xe_mt == 8)
         ? forced_xe_mt
         : ((avg_tok_exp >= 32) ? 8
-           : ((nt2_mode >= 1 && avg_tok_exp >= 16) ? 4 : moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total)));
+           : ((nt2_mode >= 1 && avg_tok_exp >= 16) ? 4 : moe_choose_mt(M, top_k, exp_lo, exp_hi, n_exp_total, gemv_plan)));
     const int m_tile = mt * 8;
     moe_check_mpad_fits(M, top_k, m_tile);   // the selected tile's padding fits int before narrowing
     const int total_pairs = M * top_k;
@@ -13990,13 +13861,13 @@ inline void launch_moe_ffn_xebit4_xmx(
     MoeGroupPlan plan;
     plan.m_tile = m_tile;
     float* d_work = nullptr;
-    moe_scratch_pool().acquire(q, max_tiles, total_pairs, need_work, plan, d_work);
+    gemv_moe_pool(gemv_plan).acquire(q, max_tiles, total_pairs, need_work, plan, d_work);
 
     const size_t max_k = static_cast<size_t>(std::max(E, FF_exp));
     const size_t need_p = static_cast<size_t>(Mpad) * max_k;
     sycl::ext::oneapi::bfloat16* dP = nullptr;
     float* dSX = nullptr;
-    xmx_scratch_pool().acquire(q, need_p, 0, dP, dSX);
+    gemv_xmx_pool(gemv_plan).acquire(q, need_p, 0, dP, dSX);
     sycl::half* dPh = reinterpret_cast<sycl::half*>(dP);
 
     const XeBit4PtrMeta meta_gu = XeBit4MetaRegistry::instance().get(W_gu, E);
@@ -14013,11 +13884,11 @@ inline void launch_moe_ffn_xebit4_xmx(
 
     if (reuse_rot_f16 && (E % 64) == 0) {
         const int Mpad_rot = xebit4_xmx_mpad(M);
-        const sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad_rot) * static_cast<size_t>(E));
+        const sycl::half* P_rot = gemv_xebit4_pool(gemv_plan).acquire_rot_f16(q, static_cast<size_t>(Mpad_rot) * static_cast<size_t>(E));
         launch_xebit4_gather_f16(q, P_rot, plan.d_sorted_tok, plan.d_num_tiles, dPh, Mpad, E);
     } else {
-        float* d_x_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
-        launch_xebit4_fwht_f32(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), X, d_x_rot, M, E, meta_gu);
+        float* d_x_rot = gemv_xebit4_pool(gemv_plan).acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
+        launch_xebit4_fwht_f32(q, gemv_xebit4_pool(gemv_plan), gemv_plan.xebit4, X, d_x_rot, M, E, meta_gu);
         launch_xmx_split_x_gathered<1>(q, d_x_rot, plan.d_sorted_tok, plan.d_num_tiles, dP, nullptr, Mpad, E);
     }
 
@@ -14064,7 +13935,7 @@ inline void launch_moe_ffn_xebit4_xmx(
         const int total = Mpad * n_blks_k;
         const int wg = 8; // Keep ESIMD WG<=8 to avoid Intel NEO IOH per-thread payload rwlock_wrlock cliff!
         const int glob = ((total + wg - 1) / wg) * wg;
-        const int8_t* d_signs_dn = xebit4_scratch_pool().get_signs(
+        const int8_t* d_signs_dn = gemv_xebit4_pool(gemv_plan).get_signs(
             q, meta_dn.had_seed, meta_dn.had_k_global > 0 ? meta_dn.had_k_global : FF_exp);
         if (blk == 128) {
             prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
@@ -15392,14 +15263,14 @@ inline void launch_moe_ffn_grouped_small_m(
     int M, int top_k, int FF_exp, int E,
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30,
-    bool exact_fp32 = false
+    bool exact_fp32 = false, const GemvPlan& gemv_plan = GemvPlan{}
 ) {
     const int total_pairs = M * top_k; // <= 256
     const int max_u = total_pairs;
     MoeGroupPlan plan;
     float* d_down_slot = nullptr;
     // Acquire >= 4 * max_u ints in each plan array + total_pairs * E floats for down_slot
-    moe_scratch_pool().acquire(q, max_u * 4, max_u * 4, static_cast<size_t>(total_pairs) * E, plan, d_down_slot);
+    gemv_moe_pool(gemv_plan).acquire(q, max_u * 4, max_u * 4, static_cast<size_t>(total_pairs) * E, plan, d_down_slot);
 
     int32_t* d_n_unique = plan.d_num_tiles;
     int32_t* d_u_exp    = plan.d_tile_exp;
@@ -15544,26 +15415,27 @@ inline void launch_moe_gate_up_act(
     const uint8_t* W_gate, const uint8_t* W_up,
     const float* X, const int32_t* exp_ids, float* act_out,
     int M, int top_k, int FF_exp, int K,
-    int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false
+    int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     if (wtype == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
-        launch_xebit4_moe_gate_up_act_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W_gate, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
+        launch_xebit4_moe_gate_up_act_esimd(q, gemv_xebit4_pool(plan), plan.xebit4, W_gate, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
         return;
     }
-    static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
-    static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
+    const bool use_xmx     = plan.xmx_prefill;
+    const bool use_moe_xmx = plan.moe_xmx;
     const size_t n_out = W_up ? static_cast<size_t>(FF_exp) : 2u * static_cast<size_t>(FF_exp);
     if (use_xmx && use_moe_xmx && q.is_in_order() && M > 0 && top_k > 0 && FF_exp > 0 && K > 0 &&
         W_gate && X && exp_ids && act_out &&
         moe_xmx_launch_dims_ok(M, top_k, static_cast<size_t>(K), n_out, exp_lo, exp_hi) &&
-        ::b70::dispatch_m(M) >= 4 &&
+        plan.family_rows(M) >= 4 &&
         (wtype != GGML_IQ1_S || allow_iq1s_fp16) &&
-        (!moe_iquant_xmx_type_supported(wtype) || ::b70::dispatch_m(M) >= 64) &&
+        (!moe_iquant_xmx_type_supported(wtype) || plan.family_rows(M) >= 64) &&
         moe_xmx_type_supported(wtype, K, static_cast<int>(n_out))) {
-        launch_moe_gate_up_act_xmx(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
+        launch_moe_gate_up_act_xmx(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi, plan);
         return;
     }
-    launch_moe_gate_up_act_scalar(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
+    launch_moe_gate_up_act_scalar(q, wtype, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi, plan);
 }
 
 inline void launch_moe_down_reduce(
@@ -15572,31 +15444,32 @@ inline void launch_moe_down_reduce(
     const int32_t* exp_ids, const float* exp_wts, float* out,
     int M, int top_k, int E, int FF_exp,
     bool add_to_out = false,
-    int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false
+    int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     if (wtype == GGML_XEBIT4) {
-        launch_xebit4_moe_down_reduce_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        launch_xebit4_moe_down_reduce_esimd(q, gemv_xebit4_pool(plan), plan.xebit4, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
     }
-    if ((wtype == GGML_Q5_K || wtype == GGML_Q6_K) && M >= 1 && M <= 8 && ::b70::dispatch_m(M) <= 8 &&
+    if ((wtype == GGML_Q5_K || wtype == GGML_Q6_K) && M >= 1 && M <= 8 && plan.family_rows(M) <= 8 &&
         try_launch_gguf_moe_down_esimd(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi,
-                                       nullptr, kernel_plan::gguf_fast_esimd_enabled(), ::b70::prof_emit)) {
+                                       nullptr, plan.gguf_fast_esimd, ::b70::prof_emit)) {
         return;
     }
-    static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
-    static const bool use_moe_xmx = env_flag("B70_MOE_XMX", true);
+    const bool use_xmx     = plan.xmx_prefill;
+    const bool use_moe_xmx = plan.moe_xmx;
     if (use_xmx && use_moe_xmx && q.is_in_order() && M > 0 && top_k > 0 && E > 0 && FF_exp > 0 &&
         W_down && act_in && exp_ids && exp_wts && out &&
         moe_xmx_launch_dims_ok(M, top_k, static_cast<size_t>(FF_exp),
                                static_cast<size_t>(E), exp_lo, exp_hi) &&
-        ::b70::dispatch_m(M) >= 4 &&
+        plan.family_rows(M) >= 4 &&
         (wtype != GGML_IQ1_S || allow_iq1s_fp16) &&
-        (!moe_iquant_xmx_type_supported(wtype) || ::b70::dispatch_m(M) >= 64) &&
+        (!moe_iquant_xmx_type_supported(wtype) || plan.family_rows(M) >= 64) &&
         moe_xmx_type_supported(wtype, FF_exp, E)) {
-        launch_moe_down_reduce_xmx(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        launch_moe_down_reduce_xmx(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, 0, plan);
         return;
     }
-    launch_moe_down_reduce_scalar(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+    launch_moe_down_reduce_scalar(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, plan);
 }
 
 inline void launch_moe_ffn(
@@ -15610,34 +15483,35 @@ inline void launch_moe_ffn(
     int exp_lo = 0, int exp_hi = 1 << 30,
     int n_exp_total = 0,
     std::optional<bool> exact_fp32_policy = std::nullopt,
-    bool reuse_rot_f16 = false
+    bool reuse_rot_f16 = false,
+    const GemvPlan& plan = GemvPlan{}
 ) {
     // Raw IQ1_S DPAS packs FP32 activations to half. Require an explicit
     // fast-mode request, including when just one of the experts uses IQ1_S.
     const bool exact_fp32 = exact_fp32_policy.value_or(w_gu_type == GGML_IQ1_S || w_down_type == GGML_IQ1_S);
-    static const bool use_xmx       = env_flag("B70_XMX_PREFILL", true);
-    static const bool use_moe_xmx   = env_flag("B70_MOE_XMX", true);
+    const bool use_xmx       = plan.xmx_prefill;
+    const bool use_moe_xmx   = plan.moe_xmx;
     if (w_gu_type == GGML_XEBIT4 && w_down_type == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
-        if (use_xmx && use_moe_xmx && q.is_in_order() && !exact_fp32 && ::b70::dispatch_m(M) >= 8 && (FF_exp % 64 == 0) && (E % 64 == 0)) {
-            launch_moe_ffn_xebit4_xmx(q, W_gate, W_down, X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, reuse_rot_f16);
+        if (use_xmx && use_moe_xmx && q.is_in_order() && !exact_fp32 && plan.family_rows(M) >= 8 && (FF_exp % 64 == 0) && (E % 64 == 0)) {
+            launch_moe_ffn_xebit4_xmx(q, W_gate, W_down, X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, reuse_rot_f16, plan);
             return;
         }
-        launch_xebit4_moe_gate_up_act_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi);
-        launch_xebit4_moe_down_reduce_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        launch_xebit4_moe_gate_up_act_esimd(q, gemv_xebit4_pool(plan), plan.xebit4, W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi);
+        launch_xebit4_moe_down_reduce_esimd(q, gemv_xebit4_pool(plan), plan.xebit4, W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
     }
-    static const int small_m_max    = env_int("B70_MOE_SMALL_M_MAX", 32);
+    const int small_m_max    = plan.moe_small_m_max;
     const int eff_small_m_max = exact_fp32 ? std::max(small_m_max, 64) : small_m_max;
     const int64_t pairs64 = (M > 0 && top_k > 0) ? (static_cast<int64_t>(M) * static_cast<int64_t>(top_k)) : -1;
     const bool small_m_pairs_ok = (pairs64 > 0) && ((pairs64 <= 64) ||
         ((pairs64 <= 512) && (exp_hi > exp_lo) && ((static_cast<int64_t>(exp_hi) - static_cast<int64_t>(exp_lo)) <= B70_MOE_MAX_EXP)));
-    if (::b70::dispatch_m(M) >= 2 && M <= eff_small_m_max && small_m_pairs_ok &&
+    if (plan.family_rows(M) >= 2 && M <= eff_small_m_max && small_m_pairs_ok &&
         moe_small_m_type_supported(w_gu_type, E) &&
         moe_small_m_type_supported(w_down_type, FF_exp)) {
         launch_moe_ffn_grouped_small_m(q, w_gu_type, w_down_type, use_geglu,
                                        W_gate, W_up, W_down, X, exp_ids, exp_wts,
                                        d_moe_act_scratch, out, M, top_k, FF_exp, E,
-                                       add_to_out, exp_lo, exp_hi, exact_fp32);
+                                       add_to_out, exp_lo, exp_hi, exact_fp32, plan);
         return;
     }
     const size_t n_gu = W_up ? static_cast<size_t>(FF_exp) : 2u * static_cast<size_t>(FF_exp);
@@ -15649,27 +15523,27 @@ inline void launch_moe_ffn(
     if (use_xmx && use_moe_xmx && q.is_in_order() && M > 0 && top_k > 0 && FF_exp > 0 && E > 0 &&
         W_gate && W_down && X && exp_ids && exp_wts && out &&
         moe_xmx_launch_dims_ok(M, top_k, max_k, max_rows, exp_lo, exp_hi, n_exp_total) &&
-        ::b70::dispatch_m(M) >= 4 && (FF_exp % 32 == 0) &&
-        (!iquant_xmx || (!exact_fp32 && ::b70::dispatch_m(M) >= 64)) &&
+        plan.family_rows(M) >= 4 && (FF_exp % 32 == 0) &&
+        (!iquant_xmx || (!exact_fp32 && plan.family_rows(M) >= 64)) &&
         moe_xmx_type_supported(w_gu_type, E, static_cast<int>(n_gu)) &&
         moe_xmx_type_supported(w_down_type, FF_exp, E)) {
         launch_moe_ffn_xmx(q, w_gu_type, w_down_type, use_geglu, W_gate, W_up, W_down,
-                           X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total);
+                           X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, plan);
         return;
     }
     if (exact_fp32 && iquant_gu) {
         launch_moe_gate_up_act_scalar(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,
-                                      M, top_k, FF_exp, E, exp_lo, exp_hi);
+                                      M, top_k, FF_exp, E, exp_lo, exp_hi, plan);
     } else {
         launch_moe_gate_up_act(q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, d_moe_act_scratch,
-                               M, top_k, FF_exp, E, exp_lo, exp_hi, !exact_fp32);
+                               M, top_k, FF_exp, E, exp_lo, exp_hi, !exact_fp32, plan);
     }
     if (exact_fp32 && iquant_dn) {
         launch_moe_down_reduce_scalar(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,
-                                      M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+                                      M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, plan);
     } else {
         launch_moe_down_reduce(q, w_down_type, W_down, d_moe_act_scratch, exp_ids, exp_wts, out,
-                               M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, !exact_fp32);
+                               M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, !exact_fp32, plan);
     }
 }
 

@@ -10,6 +10,7 @@
 #include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "kernel_plan_config.hpp"
 #include "tp_allreduce.hpp"
 #include "xebit4_int8_mode.hpp"
@@ -1313,6 +1314,13 @@ public:
 private:
     GraphProf prof_{"dense"};   // B70_PROF=1: printed to stderr after every request
 
+    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment.
+    static void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
+                            int N, int K, int M, const float* bias = nullptr, bool add_to_y = false) {
+        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y, false, false, std::nullopt,
+                           kernel_plan::gemv_runtime_plan(), drafter_mode_on());
+    }
+
     size_t host_wire_elems() const {
         return std::min(allreduce.bf16_cap, size_t(kVerifyChunkMax) * cfg.n_embd);
     }
@@ -1487,7 +1495,8 @@ private:
                                    lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
                                    rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act,
                                    (tp == 1) ? rk.d_x : rk.d_partial,
-                                   M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, (tp == 1), e_lo, e_hi);
+                                   M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, (tp == 1), e_lo, e_hi,
+                                   0, std::nullopt, false, kernel_plan::gemv_runtime_plan());
                 } else
 #endif
                 {

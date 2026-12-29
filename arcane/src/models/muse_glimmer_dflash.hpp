@@ -684,6 +684,7 @@ inline sycl::event launch_df2_local_topk(sycl::queue& q, const float* logits, in
 #ifndef B70_MUSE_DDTREE_STANDALONE
 #include "device.hpp"
 #include "dispatch_m.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "pinned_host_store.hpp"
 #include "xe2_df2_attn.hpp"
 #include "xe2_gemv.hpp"
@@ -1224,7 +1225,8 @@ class Assistant : private History {
 #ifndef B70_XE_LPG
         if (balanced_mode_ && xmx_enabled_ && uniform_prefill_ && uniform_ && n > 32 &&
             !verify_mode_on() && w.type == GGML_Q4_K)
-            return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(*p.q, w.ptr, src, dst, w.N, w.K, n);
+            return launch_gemm_xmx_dpas<GGML_Q4_K, 4, 8, false, true>(*p.q, w.ptr, src, dst, w.N, w.K, n, nullptr, false, false,
+                                                                      kernel_plan::gemv_runtime_plan());
         if (bf16_project(p, w, src, dst, n)) return;
 #endif
 #ifndef B70_XE_LPG
@@ -1234,7 +1236,8 @@ class Assistant : private History {
             return;
         }
 #endif
-        launch_gemm(*p.q, w.type, w.ptr, src, dst, w.N, w.K, n);
+        launch_gemm(*p.q, w.type, w.ptr, src, dst, w.N, w.K, n, nullptr, false, false, false, std::nullopt,
+                    kernel_plan::gemv_runtime_plan(), drafter_mode_on());
     }
     // normed: after() already wrote the norm. True: the mixed rows are only in the int8 scratch, as the rounded rows that the
     // next launch reads, and p.conv is stale. That needs `ready`, the answer of qkv3_ready or ffn_ready.

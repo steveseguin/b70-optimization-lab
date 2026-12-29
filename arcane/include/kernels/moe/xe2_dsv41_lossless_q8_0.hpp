@@ -5,8 +5,8 @@
 // launch_gemv_kpar_typed<GGML_Q8_0, 8, M>, so those rows keep its order instead
 // (lane l owns k = 32 b + l, + 16; eight chains b = s, s + 8, ...; each chain
 // sub-group reduced, the eight partials plus eight +0.0f lanes reduced, + 0.0f).
-#include "dispatch_m.hpp"
-#include "gguf.hpp"
+#include "ggml_types.hpp"
+#include "dsv41_plan_types.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
@@ -15,7 +15,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -94,12 +93,8 @@ inline constexpr W22kDecCfg q8_w22k_woa_cfg(int M, bool enabled = true) noexcept
     if (M == 8) return {32, 2};  // Card 5: 1.2031x/1.1976x.
     return {0, 0};
 }
-inline bool w22k_env_enabled() noexcept {
-    static const bool on = [] {
-        const char* s = std::getenv("B70_DSV41_LOSSLESS_Q8_W22K");
-        return !(s && s[0] == '0' && s[1] == '\0');
-    }();
-    return on;
+inline bool w22k_env_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_q8_w22k;
 }
 
 inline bool valid_multi_io(bool in_order, const void* w, const void* x, const void* out,
@@ -658,9 +653,10 @@ inline void submit_w22k_slm(sycl::queue& q, const W22kSlmArgs& a) {
 
 #ifndef B70_SHARED_HOST_ONLY
 [[nodiscard]] inline bool try_launch_dsv41_lossless_multirow_q8_0(
-    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K, int R = 0) {
+    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K, int R = 0,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (R == 0) {
-        const auto c = detail::q8_w22k_multi_cfg(N, K, M, detail::w22k_env_enabled());
+        const auto c = detail::q8_w22k_multi_cfg(N, K, M, detail::w22k_env_enabled(plan));
         if (c.r != 0 && N % (c.wg_sg * c.r) == 0 &&
             detail::valid_multi_io(q.is_in_order(), w, x, out, M, N, K, c.r)) {
 #ifdef B70_XE_LPG
@@ -703,9 +699,9 @@ inline void submit_w22k_slm(sycl::queue& q, const W22kSlmArgs& a) {
 
 [[nodiscard]] inline bool try_launch_dsv41_lossless_dual_qkv_q8_0(
     sycl::queue& q, const void* wq_a, const void* wkv, const float* x,
-    float* out_qa, float* out_kv, int M, int R = 0) {
+    float* out_qa, float* out_kv, int M, int R = 0, const Dsv41Plan& plan = Dsv41Plan{}) {
     if (R == 0) {
-        const auto c = detail::q8_w22k_dual_cfg(M, detail::w22k_env_enabled());
+        const auto c = detail::q8_w22k_dual_cfg(M, detail::w22k_env_enabled(plan));
         if (c.r != 0 && detail::nq % (c.wg_sg * c.r) == 0 && detail::nkv % (c.wg_sg * c.r) == 0 &&
             detail::valid_dual_io(q.is_in_order(), wq_a, wkv, x, out_qa, out_kv, M, c.r)) {
 #ifdef B70_XE_LPG
@@ -758,9 +754,10 @@ inline void submit_w22k_slm(sycl::queue& q, const W22kSlmArgs& a) {
 }
 
 [[nodiscard]] inline bool launch_dsv41_lossless_strided_woa_1launch_q8_0(
-    sycl::queue& q, const void* weights, const float* attn, float* cat, int M) {
+    sycl::queue& q, const void* weights, const float* attn, float* cat, int M,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (detail::valid_woa_io(q.is_in_order(), weights, attn, cat, M)) {
-        const auto c = detail::q8_w22k_woa_cfg(M, detail::w22k_env_enabled());
+        const auto c = detail::q8_w22k_woa_cfg(M, detail::w22k_env_enabled(plan));
         if (c.r != 0 && detail::woa_n % (c.wg_sg * c.r) == 0) {
 #ifdef B70_XE_LPG
             return false;

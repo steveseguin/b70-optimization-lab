@@ -59,7 +59,8 @@ SLM_V2_ENV = "B70_DSV41_LL_PF_SLM_V2"
 Q5_SLM_ENV = "B70_DSV41_LL_PF_Q5_SLM"
 LL_PF_FAST_ENV = "B70_DSV41_LL_PF_FAST"
 
-EXPECTED_MLA_FAST_KERNEL_SHA256 = "7305a8497fe7e53828c9d0d7f329aa975bf9777ee54677e2d8dc8227442e6bd9"
+# Wave-73C env-free Dsv41Plan hoist; zero device arithmetic changes per Astra audit.
+EXPECTED_MLA_FAST_KERNEL_SHA256 = "5e08a89f99adc7671ee441cf1604f773f8c39b329415d0e03fa31e3d8971ff8d"
 
 strip_cpp_comments = w46.strip_cpp_comments
 compact_code = w46.compact_code

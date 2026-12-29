@@ -34,12 +34,14 @@ ROOT = Path(__file__).resolve().parents[2]
 MLA_FAST_HEADER = ROOT / "arcane" / "include" / "kernels" / "attention" / "xe2_dsv41_lossless_mla_fast.hpp"
 GRAPH_HEADER = ROOT / "arcane" / "src" / "models" / "deepseek41_graph.hpp"
 EP_HEADER = ROOT / "arcane" / "include" / "runtime" / "dsv41_ep.hpp"
+EP_TYPES_HEADER = ROOT / "arcane" / "include" / "runtime" / "dsv41_ep_types.hpp"
 MOE_INT8_HEADER = ROOT / "arcane" / "src" / "models" / "deepseek41_moe_int8_fast.hpp"
 HC_HEADER = ROOT / "arcane" / "include" / "runtime" / "xe2_host_cache.hpp"
 IQUANT_MOE_DPAS_HEADER = ROOT / "arcane" / "include" / "kernels" / "moe" / "xe2_dsv41_iquant_moe_dpas.hpp"
 LOSSLESS_MOE_PF_HEADER = ROOT / "arcane" / "src" / "models" / "deepseek41_lossless_moe_pf_fast.hpp"
 
-MLA_FAST_SHA256 = "7305a8497fe7e53828c9d0d7f329aa975bf9777ee54677e2d8dc8227442e6bd9"
+# Wave-73C env-free Dsv41Plan hoist; zero device arithmetic changes per Astra audit.
+MLA_FAST_SHA256 = "5e08a89f99adc7671ee441cf1604f773f8c39b329415d0e03fa31e3d8971ff8d"
 # Normalized (comment-free, single-space) W44 baseline hc_key() body SHA-256 and HostCacheKey struct SHA-256.
 HC_KEY_NORM_SHA256 = "dd8965ef127f70cd5f26cae4aaf9a9489404afb9768c4f148264d12640cb8fa9"
 HC_STRUCT_NORM_SHA256 = "6c252e13c3b6b713c893e525100f490dacc1270d94f494ec6a93717416fb01dc"
@@ -672,7 +674,8 @@ def has_d_min_mod_guard(body_c_compact: str, var: str = "D") -> bool:
 
 def check_track_a(graph_text: str, ep_text: str, iquant_text: str, hc_text: str,
                   moe_int8_text: str = "", expected_hc_remainder_sha: str = HC_KEY_NORM_SHA256,
-                  expected_struct_sha: str = HC_STRUCT_NORM_SHA256) -> list[str]:
+                  expected_struct_sha: str = HC_STRUCT_NORM_SHA256,
+                  ep_types_text: str = "") -> list[str]:
     errs: list[str] = []
     graph_nc = strip_cpp_comments(graph_text)
     ep_nc = strip_cpp_comments(ep_text)
@@ -739,12 +742,14 @@ def check_track_a(graph_text: str, ep_text: str, iquant_text: str, hc_text: str,
         errs.append(f"ep_mxfp8_effective() block missing: {e}")
 
     # 4b. M >= 128 gate so decode (M < 128) stays on FP16 combine.
-    if "kMinM" in ep_c:
-        mk = re.search(r"kMinM\s*=\s*(\d+)", ep_nc)
+    ep_kmin_nc = ep_nc + ("\n" + strip_cpp_comments(ep_types_text) if ep_types_text else "")
+    ep_kmin_c = ep_c + ("\n" + compact_code(ep_types_text) if ep_types_text else "")
+    if "kMinM" in ep_kmin_c:
+        mk = re.search(r"kMinM\s*=\s*(\d+)", ep_kmin_nc)
         if not mk or int(mk.group(1)) != 128:
             errs.append("EpMxRows::kMinM must equal 128 (decode M < 128 must stay FP16)")
     else:
-        errs.append("EpMxRows::kMinM missing in dsv41_ep.hpp")
+        errs.append("EpMxRows::kMinM missing in dsv41_ep.hpp / dsv41_ep_types.hpp")
 
     mc_m = re.search(r"\bmxfp8_combine\s*=\s*([^;]+);", graph_nc)
     if not mc_m:
@@ -1453,12 +1458,13 @@ class DeepSeek41W46CpuTests(unittest.TestCase):
         strict = "--require-track-a" in sys.argv or os.environ.get("W46_REQUIRE_TRACK_A") == "1"
         graph = read_text_resilient(GRAPH_HEADER)
         ep = read_text_resilient(EP_HEADER)
+        ep_types = read_text_resilient(EP_TYPES_HEADER)
         iq = read_text_resilient(IQUANT_MOE_DPAS_HEADER)
         hc = read_text_resilient(HC_HEADER)
         mi = read_text_resilient(MOE_INT8_HEADER)
         present = track_a_present(graph, ep)
         if present or strict:
-            errs = check_track_a(graph, ep, iq, hc, mi)
+            errs = check_track_a(graph, ep, iq, hc, mi, ep_types_text=ep_types)
             self.assertEqual(errs, [], f"W46 Track-A contract violations ({len(errs)}): {errs}")
         else:
             print("TRACK_A_PENDING_SUMMARY: Wave-46 Track A B70_DSV41_EP_MXFP8_COMBINE not landed on disk; "

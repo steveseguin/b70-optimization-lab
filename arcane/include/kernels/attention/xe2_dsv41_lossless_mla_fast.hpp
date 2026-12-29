@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-#include <cstdlib>
+#include "dsv41_plan_types.hpp"
 // Lossless head-grouped MLA for DeepSeek-V4.1. Include after xe2_dsv41_attn.hpp.
 // Compile with the reference header's -fp-model=precise -ffp-contract=off flags.
 
@@ -40,23 +40,20 @@ constexpr LosslessMlaW22BVariant select_lossless_mla_fast_variant_w22b(int M, in
 }
 
 // B70_DSV41_LOSSLESS_MLA_W22B (default 1). 0 restores the exact Wave-21X selection for live A/B/B/A runs.
-inline bool lossless_mla_w22b_enabled() {
-    const char* v = std::getenv("B70_DSV41_LOSSLESS_MLA_W22B");
-    return !(v && v[0] == '0' && v[1] == '\0');
+inline bool lossless_mla_w22b_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_mla_w22b;
 }
 
 // B70_DSV41_LOSSLESS_MLA_W22E (default 1). When W22B is active (M >= 16), dispatches
 // Dsv41LosslessMlaH16V2Kernel<24> (pass-2 jj-outer loop interchange, 0-ULP bit-exact, 2.5-3.15x).
-inline bool lossless_mla_w22e_enabled() {
-    const char* v = std::getenv("B70_DSV41_LOSSLESS_MLA_W22E");
-    return !(v && v[0] == '0' && v[1] == '\0');
+inline bool lossless_mla_w22e_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_mla_w22e;
 }
 
 // B70_DSV41_LOSSLESS_MLA_W22I (default 1). When W22E is active, upgrades qualifying cells to
 // Dsv41LosslessMlaH16V3Kernel (register-resident logits, zero spill/PTMB, 0-ULP bit-exact vs V2<24>).
-inline bool lossless_mla_w22i_enabled() {
-    const char* v = std::getenv("B70_DSV41_LOSSLESS_MLA_W22I");
-    return !(v && v[0] == '0' && v[1] == '\0');
+inline bool lossless_mla_w22i_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_mla_w22i;
 }
 
 constexpr bool select_lossless_mla_w22i(int M, int ratio, int k_sel) noexcept {
@@ -82,7 +79,8 @@ namespace b70::dsv41_attn {
 struct RawWindowCache;
 inline bool try_launch_attend_and_update_window_lossless_fast(
     sycl::queue&, RawWindowCache&, const float*, const float*, const float*, const sycl::half*,
-    const std::int32_t*, int, int, int, int, sycl::half*, float*, bool = true) {
+    const std::int32_t*, int, int, int, int, sycl::half*, float*, bool = true,
+    const Dsv41Plan& = Dsv41Plan{}) {
     return false;
 }
 } // namespace b70::dsv41_attn
@@ -1176,11 +1174,11 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
     sycl::queue& q, RawWindowCache& raw_cache, const float* q_rot_dev, const float* kv_rot_dev,
     const float* attn_sinks_dev, const sycl::half* comp_rows_f16, const int32_t* topk_sorted_dev,
     int k_sel, int pos0, int M, int ratio, sycl::half* scratch_win_f16, float* attn_derope_out_dev,
-    bool fast_rope = true) {
+    bool fast_rope = true, const Dsv41Plan& plan = Dsv41Plan{}) {
 #ifdef B70_XE_LPG
     (void)q; (void)raw_cache; (void)q_rot_dev; (void)kv_rot_dev; (void)attn_sinks_dev;
     (void)comp_rows_f16; (void)topk_sorted_dev; (void)k_sel; (void)pos0; (void)M; (void)ratio;
-    (void)scratch_win_f16; (void)attn_derope_out_dev; (void)fast_rope;
+    (void)scratch_win_f16; (void)attn_derope_out_dev; (void)fast_rope; (void)plan;
     return false;
 #else
     (void)fast_rope; // Fused de-RoPE is bit-identical to both reference RoPE launch geometries.
@@ -1188,7 +1186,7 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
     detail::end_pos(pos0, M);
     detail::require(ratio >= 0 && ratio <= 2 && k_sel >= 0 && k_sel <= kTopK,
                     "DSV41 invalid attention arguments");
-    const bool w22b = lossless_mla_w22b_enabled();
+    const bool w22b = lossless_mla_w22b_enabled(plan);
     const auto variant = select_lossless_mla_fast_variant(M, ratio, k_sel);
     const auto w22b_variant = select_lossless_mla_fast_dispatch(M, ratio, k_sel, true);
     if (w22b) {
@@ -1201,8 +1199,8 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
             return false;
 #endif
     }
-    const bool w22e = w22b && lossless_mla_w22e_enabled();
-    const bool w22i = w22e && lossless_mla_w22i_enabled() && select_lossless_mla_w22i(M, ratio, k_sel);
+    const bool w22e = w22b && lossless_mla_w22e_enabled(plan);
+    const bool w22i = w22e && lossless_mla_w22i_enabled(plan) && select_lossless_mla_w22i(M, ratio, k_sel);
     // ratio == 0 (selected == 0): comp_rows_f16 / topk_sorted_dev may be null; both spans are empty.
     const int selected = ratio ? k_sel : 0;
     const int n_comp = selected ? (pos0 + M) / ratio : 0;
@@ -1289,7 +1287,8 @@ inline bool try_launch_attend_and_update_window_lossless_fast(
 inline void attend_and_update_window_tiled(
     sycl::queue& q, RawWindowCache& cache, const float* queries, const float* kv, const float* sinks,
     const sycl::half* comp, const int32_t* selected, int ks, int pos0, int M, int ratio,
-    sycl::half* scratch, float* output, bool prefer_fast, bool fast_rope, bool fuse_derope) {
+    sycl::half* scratch, float* output, bool prefer_fast, bool fast_rope, bool fuse_derope,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (M > dsv41_prompt_tiles::kTileRows) {
         const auto end = detail::end_pos(pos0, M);
         detail::require(ks >= 0 && ks <= kTopK && ratio >= 0 && ratio <= 2, "Invalid tiled MLA");
@@ -1306,7 +1305,7 @@ inline void attend_and_update_window_tiled(
         const auto* latent = kv + size_t(off) * kHeadDim;
         if (!(prefer_fast && try_launch_attend_and_update_window_lossless_fast(
                 q, cache, queries + start, latent, sinks, comp, topk, ks, pos0 + off, rows, ratio,
-                scratch, output + start, fast_rope))) {
+                scratch, output + start, fast_rope, plan))) {
             attend_and_update_window(q, cache, queries + start, latent, sinks, comp, topk, ks, pos0 + off, rows,
                                      ratio, scratch, output + start, fast_rope, fuse_derope);
         }

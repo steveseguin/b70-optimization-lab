@@ -21,6 +21,7 @@ int main() {
 }
 #else
 #ifdef W30C_GEMV
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 #endif
 #include "deepseek41_dspark_core.hpp"
@@ -374,7 +375,8 @@ void gemv(const sycl::device& d) {
             const auto run = [&](const uint8_t* wp, float* yp, int N) {   // project_rows
                 for (int off = 0; off < M;) {
                     const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
-                    launch_gemm(q, GGML_Q6_K, wp, x + size_t(off) * K, yp + size_t(off) * N, N, K, n, nullptr, false, false, false, false);
+                    launch_gemm(q, GGML_Q6_K, wp, x + size_t(off) * K, yp + size_t(off) * N, N, K, n, nullptr, false, false, false, false,
+                                kernel_plan::gemv_runtime_plan());
                     off += n;
                 }
             };

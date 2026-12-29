@@ -34,6 +34,7 @@
 // lowest rank among equal maxima (= the lowest global id, exactly the whole-vocab argmax). Same draft tokens.
 
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "gguf.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
@@ -45,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -449,6 +451,13 @@ class Gemma4Mtp {
 public:
     static constexpr int MAX_DRAFT = 4;      // verify M = 1 + k <= 5 (gemma4_moe_esimd::launch<M> M = 1..5)
     static constexpr int N_LAYERS = 4;
+
+    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment.
+    static void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
+                            int N, int K, int M) {
+        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::nullopt,
+                           kernel_plan::gemv_runtime_plan(), drafter_mode_on());
+    }
 
     struct Layer {
         bool is_swa = true;

@@ -11,6 +11,7 @@
 //   I-quant / IQ2_S gate/up + MXFP4 down: gate_up writes act[orig_j]; down(act[perm[h]]) -> out[perm[h]].
 #include "../quant/xe2_dsv41_mxfp4.hpp"
 #include "dsv41_prompt_tiles.hpp"
+#include "dsv41_plan_types.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include <sycl/ext/intel/esimd.hpp>
 #endif
@@ -192,9 +193,8 @@ inline Mxfp4MoeInlinePlan36 build_mxfp4_moe_inline_plan36(const Mxfp4MoeSortedPl
     return d;
 }
 
-inline bool fast_mxfp4_dec_enabled() {
-    const char* v = std::getenv("B70_DSV41_MXFP4_FAST_DEC");
-    return !v || std::strcmp(v, "0") != 0;
+inline bool fast_mxfp4_dec_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.mxfp4_fast_dec;
 }
 
 // One device buffer holds a plan: [groups | tok | expert | perm | wt], each array 64-byte aligned.
@@ -234,9 +234,8 @@ inline size_t pack_mxfp4_moe_meta(const Mxfp4MoeSortedPlan& p, size_t cap_hits, 
 inline constexpr int kStripedGroupBytes = 1088;
 inline constexpr int kStripedMaxTileBytes = 65536;   // SLM of one repack work-group
 
-inline bool mxfp4_striped_enabled() {   // Balanced only; 0 keeps the raw GGML rows (Wave-25Q kernels)
-    const char* v = std::getenv("B70_DSV41_MXFP4_STRIPED");
-    return !v || std::strcmp(v, "0") != 0;
+inline bool mxfp4_striped_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {   // Balanced only; 0 keeps the raw GGML rows
+    return plan.mxfp4_striped;
 }
 // N rows of K values, experts N * row_bytes(K) apart.
 inline bool mxfp4_striped_eligible(const void* bank, int N, int K) {
@@ -1281,8 +1280,9 @@ inline void run_mxfp4_moe_bank(sycl::queue& q, bool dpas, bool gate_up_mxfp4, co
 inline void run_mxfp4_moe_bank_inline(sycl::queue& q, bool dpas, bool gate_up_mxfp4, const uint8_t* wg, size_t sg,
                                       const uint8_t* wu, size_t su, const uint8_t* wd, size_t sd, const float* x,
                                       float* act, float* out, const Mxfp4MoeSortedPlan& p, int n_local, int FF, int K,
-                                      int M, float clamp_limit, bool striped = false) {
-    if (!fast_mxfp4_dec_enabled() || M < 1 || M >= 8 || p.n_hits < 1 || p.n_hits > 36)
+                                      int M, float clamp_limit, bool striped = false,
+                                      const Dsv41Plan& plan = Dsv41Plan{}) {
+    if (!fast_mxfp4_dec_enabled(plan) || M < 1 || M >= 8 || p.n_hits < 1 || p.n_hits > 36)
         throw std::invalid_argument("mxfp4_moe: inline decode requires the fast switch, M=1..7, and 1..36 hits");
     if (gate_up_mxfp4) {
         const auto gu = build_mxfp4_moe_inline_plan36(p, true, false);

@@ -1,5 +1,6 @@
 // Wave-22J Track B: 0-ULP Lossless Q6_K SLM-staged decode + <8,4> spill elimination.
 // Offline host build checks policy tables; --parity and --abba verify Card 5 AOT 0-ULP & >=1.05x.
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_lossless_q6k.hpp"
 
 #include <array>
@@ -33,7 +34,7 @@ bool env_on() {
 
 void host_checks() {
     const bool enabled = env_on();
-    require(q6d::dec_w22j_env_enabled() == enabled, "env getter mismatch");
+    require(q6d::dec_w22j_env_enabled(b70::kernel_plan::dsv41_plan()) == enabled, "env getter mismatch");
     for (int m = 1; m <= 8; ++m) {
         const auto wqb = q6d::q6k_w22j_multi_cfg(q6d::nq_b, q6d::kq_b, m, enabled);
         const auto wob = q6d::q6k_w22j_multi_cfg(q6d::no_b, q6d::ko_b, m, enabled);
@@ -125,7 +126,9 @@ void verify_slm_cell(Dev& d, const uint8_t* w0, const uint8_t* w1, const float* 
     } else if constexpr (FAM == 1) {
         d.q.parallel_for(sycl::nd_range<1>(size_t((q6d::nq + q6d::nkv) / R) * q6::q6k_sg, q6d::wg_sg * q6::q6k_sg),
             q6d::Dsv41LosslessQ6kDualQkvKernel<M, R>{w0, w1, x, ref0, ref1});
-        require(q6::try_launch_dsv41_lossless_dual_qkv_q6k(d.q, w0, w1, x, got0, got1, M), "public dual_qkv M=8");
+        require(q6::try_launch_dsv41_lossless_dual_qkv_q6k(d.q, w0, w1, x, got0, got1, M, 0,
+                                                            b70::kernel_plan::dsv41_plan()),
+                "public dual_qkv M=8");
     } else {
         d.q.parallel_for(sycl::nd_range<1>(size_t(q6d::woa_y_pitch) * q6::q6k_sg, q6d::wg_sg * q6::q6k_sg),
             q6d::Dsv41LosslessQ6kWoA1LaunchKernel<M>{w0, x, ref0});
@@ -151,7 +154,8 @@ void verify_slm_cell(Dev& d, const uint8_t* w0, const uint8_t* w1, const float* 
 }
 
 void run_parity(Dev& d) {
-    require(q6d::dec_w22j_env_enabled(), "B70_DSV41_LOSSLESS_Q6K_DEC_W22J must be enabled for parity");
+    require(q6d::dec_w22j_env_enabled(b70::kernel_plan::dsv41_plan()),
+            "B70_DSV41_LOSSLESS_Q6K_DEC_W22J must be enabled for parity");
     std::mt19937 rng(0x22a10);
     auto* w_wqb = d.upload(make_q6k_weights(q6d::nq_b, q6d::kq_b, rng));
     auto* w_wq = d.upload(make_q6k_weights(q6d::nq, q6d::kqkv, rng));
@@ -219,7 +223,8 @@ int64_t time_sweep(sycl::queue& q, int slots, int passes, Fn&& fn) {
 }
 
 void run_abba(Dev& d, int run_id) {
-    require(q6d::dec_w22j_env_enabled(), "B70_DSV41_LOSSLESS_Q6K_DEC_W22J must be enabled for abba");
+    require(q6d::dec_w22j_env_enabled(b70::kernel_plan::dsv41_plan()),
+            "B70_DSV41_LOSSLESS_Q6K_DEC_W22J must be enabled for abba");
     std::mt19937 rng(0x22b00 + uint32_t(run_id));
     struct Slot { uint8_t* w0; uint8_t* w1; float* x; };
     auto abba_cell = [&](const char* name, int M, int N0, int N1, int K, int x_pitch, int passes,
@@ -272,7 +277,9 @@ void run_abba(Dev& d, int run_id) {
                 q6d::Dsv41LosslessQ6kDualQkvKernel<8, 1>{s.w0, s.w1, s.x, y0, y1});
         },
         [&](const Slot& s, float* y0, float* y1) {
-            require(q6::try_launch_dsv41_lossless_dual_qkv_q6k(d.q, s.w0, s.w1, s.x, y0, y1, 8), "cand dual_qkv");
+            require(q6::try_launch_dsv41_lossless_dual_qkv_q6k(d.q, s.w0, s.w1, s.x, y0, y1, 8, 0,
+                                                                b70::kernel_plan::dsv41_plan()),
+                    "cand dual_qkv");
         });
 
     auto woa_abba = [&](auto m_tag) {
