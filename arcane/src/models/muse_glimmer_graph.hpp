@@ -1011,11 +1011,19 @@ class MuseGlimmerGraph final : public ModelGraph {
     // At the end of a request, or of the graph. One line per request, whichever of finish_request(), reset() and the destructor comes first.
     const bool q8p_narrow_stats_ = env_flag("B70_MUSE_Q8P_NARROW_STATS", false);
     size_t q8p_narrow_dispatches_ = 0;     // since the last report
+    // Wave-2AU, B70_MUSE_FP4_PF_SLAB = 1 (default) | 0: with FP4 K/V (F16 scales), prompt chunks of 32 to 512 rows unpack the cache by slabs into a.up,
+    // which is dead there (0 B), and attend to those, with the bits of the kernel that unpacks per tile. One card and one slot, not in Lossless.
+    // B70_MUSE_FP4_PF_SLAB_STATS = 0 (default) | 1: a line per request with the attention steps that took this path, 0 of them included.
+    const bool fp4_pf_slab_ = env_flag("B70_MUSE_FP4_PF_SLAB", true);
+    const bool fp4_pf_slab_stats_ = env_flag("B70_MUSE_FP4_PF_SLAB_STATS", false);
+    size_t fp4_pf_slab_dispatches_ = 0;    // since the last report
     void report_iq_strip() noexcept {
         if (iq_strip_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_strip_stats: dispatches=%zu\n", iq_strip_dispatches_);
         if ((iq_strip_stats_ || q8p_narrow_stats_) && iq_strip_ran_)
             std::fprintf(stderr, "[Muse] q8p_narrow_stats: dispatches=%zu\n", q8p_narrow_dispatches_);
         if (iq_m16_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_m16_stats: dispatches=%zu\n", iq_m16_dispatches_);
+        if (fp4_pf_slab_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] fp4_pf_slab_stats: dispatches=%zu\n", fp4_pf_slab_dispatches_);
+        fp4_pf_slab_dispatches_ = 0;
         iq_m16_dispatches_ = 0;
         iq_strip_dispatches_ = 0;
         q8p_narrow_dispatches_ = 0;
@@ -2971,6 +2979,7 @@ public:
                      gqa16_m1_fast_active() ? "on" : "off", gqa16_m1_fast_ ? 1 : 0);
         std::fprintf(stderr, "[Muse] fp4_global_fmt=%s%s\n", global_fp4_ ? muse::fp4kv::fp4_fmt_name(*global_fp4_) : "off",
                      global_fp4_ ? " (B70_MUSE_GLOBAL_KV_FP4=1: compressed K/V in the global layers, lossy; host prefix cache keeps them as FP4)" : "");
+        std::fprintf(stderr, "[Muse] FP4 prefill slab: fp4_pf_slab=%d\n", int(fp4_pf_slab_));
         std::fprintf(stderr, "[Muse] FA2-128 exact prompt (0-ULP, FP16 K/V, M>=32): %s\n",
                      !fa2_128_exact_ ? "off" : quality_.q8_kv ? (hybrid_kv_ && !fa2_128_ ? "on (swa)" : "on (swa fallback)") : fa2_128_ ? "on (lossless; fallback if fast declines)" : "on (every mode)");
         if (wide_rows_) {   // every matrix on the int8 kernels, or none of it
@@ -4785,8 +4794,14 @@ private:
                 if (launched) merged_records(gq);
             } else if (M == 1)
                 launched = muse::fp4kv::try_launch_gqa16_m1_fp4_s8(queue, a.q, fp4, fmt, attn, kv_pos, h.h_local, h.kv_local, D, scale);
-            else
-                launched = muse::fp4kv::try_launch_fa2_128_fp4_s8(queue, {a.q, fp4, attn, M, kv_pos, h.h_local, h.kv_local, 0, scale}, fmt, D);
+            else {
+                const muse::fp4kv::Fa2Fp4Args fa{a.q, fp4, attn, M, kv_pos, h.h_local, h.kv_local, 0, scale};
+                // a.up: the x that the projections of a.norm kept there is given up above, and the feed-forward block writes it before it reads it.
+                launched = fp4_pf_slab_ && tp_ == 1 && slots_ == 1 && !verify_mode_on() && quality_.mode != QualityMode::Lossless &&
+                    muse::fp4kv::try_launch_fa2_128_fp4_slab(queue, fa, fmt, D, a.up, size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float));
+                if (launched) ++fp4_pf_slab_dispatches_;
+                else launched = muse::fp4kv::try_launch_fa2_128_fp4_s8(queue, fa, fmt, D);
+            }
             if (!launched) throw std::logic_error("Muse: no attention on FP4 K/V for this step");
         };
 #endif

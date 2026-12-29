@@ -779,6 +779,236 @@ struct EsimdFa2Attn128Fp4S8Kernel {
     return true;
 }
 
+// ---- Prompt chunks, with the codes of up to 16384 keys at a time unpacked in the L2 ----------------------------------------------------
+// Wave 2AU. The kernel above unpacks every byte of the cache again for each head of Q and each eight rows, 1024 times for 512 rows. Here
+// DeqFp4ToQ8Kernel writes a slab of keys once as the int8 units and FP16 steps of Q8_0's layout, and Fa2Fp4SlabKernel runs
+// q8s8v2::tile<16, kFold> on it, which has a step per 32 values as FP4 does. No value is rounded, and the tiles and their order are those of
+// the kernel above, so the result has the same bits. From slab to slab the sums stay in FP32. The memory is the caller's:
+//   K, V    int8  [key][2][128]      4 MiB each
+//   steps   FP16  [key][2][4]        256 KiB each
+//   acc     FP32  [row][32][128]     8 MiB        not normalized; one slab needs neither this nor the next
+//   ms      FP32  [row][32][2]       128 KiB      the largest score, in units of ln 2, and the sum
+inline constexpr int kFp4SlabKeys = 16384, kFp4SlabMinRows = 32, kFp4SlabMaxRows = 512;
+inline constexpr size_t kFp4SlabCodeBytes = size_t(kFp4SlabKeys) * 2 * kHeadDim, kFp4SlabStepBytes = size_t(kFp4SlabKeys) * 2 * 4 * 2;
+inline constexpr size_t kFp4SlabAccBytes = size_t(kFp4SlabMaxRows) * 2 * kXmxRatio * kHeadDim * sizeof(float);
+inline constexpr size_t kFp4SlabMsBytes = size_t(kFp4SlabMaxRows) * 2 * kXmxRatio * 2 * sizeof(float);
+inline constexpr size_t kFp4SlabScratchBytes = 2 * (kFp4SlabCodeBytes + kFp4SlabStepBytes) + kFp4SlabAccBytes + kFp4SlabMsBytes;
+static_assert(kFp4SlabScratchBytes == 17432576u && kFp4SlabCodeBytes % 64 == 0 && kFp4SlabStepBytes % 64 == 0 && kFp4SlabAccBytes % 64 == 0);
+
+struct DeqFp4ToQ8Args {
+    const uint8_t *k, *k_sc, *v, *v_sc;                        // from the first key of the slab on
+    int8_t *k_q8, *v_q8;                                       // 64-byte aligned
+    sycl::half *k_step, *v_step;                               // 8-byte aligned
+    int keys;
+};
+// Two K/V heads, FP16 scales. A key with a scale that is Inf or NaN, on either side, gets NaN for its steps of K and 0 for such steps of V: q8s8v2
+// makes a whole row NaN for a NaN score that it sees, which is what tile<F> above does with such a key.
+struct DeqFp4ToQ8Kernel {
+    static constexpr int kWg = 8, kKeysPerItem = 16;
+    DeqFp4ToQ8Args a;
+
+    static sycl::nd_range<1> range(const DeqFp4ToQ8Args& a) {
+        const size_t items = (size_t(a.keys) + kKeysPerItem - 1) / kKeysPerItem;
+        return {(items + kWg - 1) / kWg * kWg, size_t(kWg)};
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    template <int N>
+    static ESIMD_INLINE void codes(const uint8_t* from, int8_t* to) SYCL_ESIMD_FUNCTION {
+        namespace es = sycl::ext::intel::esimd;
+        es::simd<uint32_t, 32 * N> w = es::block_load<uint32_t, 32 * N>(reinterpret_cast<const uint32_t*>(from), es::properties{es::alignment<64>});
+        #pragma unroll
+        for (int i = 0; i < N; ++i) {
+            es::simd<uint32_t, 32> low, high;
+            expand_nibbles(es::simd<uint32_t, 32>(w.template select<32, 1>(i * 32)), low, high);
+            es::simd<uint32_t, 64> out;                        // [head][group][low, high][4]
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                out.template select<4, 1>(g * 8) = low.template select<4, 1>(g * 4);
+                out.template select<4, 1>(g * 8 + 4) = high.template select<4, 1>(g * 4);
+            }
+            es::block_store<uint32_t, 64>(reinterpret_cast<uint32_t*>(to) + i * 64, out, es::properties{es::alignment<64>});
+        }
+    }
+    template <int N>
+    ESIMD_INLINE void keys(int key) const SYCL_ESIMD_FUNCTION {
+        namespace es = sycl::ext::intel::esimd;
+        constexpr auto al = es::properties{es::alignment<8>};
+        const size_t code = size_t(key) * 2 * kHeadCodeBytes, step = size_t(key) * 2;   // steps in words of four
+        codes<N>(a.k + code, a.k_q8 + 2 * code);
+        codes<N>(a.v + code, a.v_q8 + 2 * code);
+        es::simd<uint64_t, 2 * N> ks = es::block_load<uint64_t, 2 * N>(reinterpret_cast<const uint64_t*>(a.k_sc) + step, al);
+        es::simd<uint64_t, 2 * N> vs = es::block_load<uint64_t, 2 * N>(reinterpret_cast<const uint64_t*>(a.v_sc) + step, al);
+        {
+            auto kb = ks.template bit_cast_view<uint16_t>(), vb = vs.template bit_cast_view<uint16_t>();
+            const es::simd<uint16_t, 8 * N> km = kb & uint16_t(0x7fffu), vm = vb & uint16_t(0x7fffu);
+            const es::simd_mask<8 * N> v_bad = vm >= q8s8::kNotFinite, bad = (km >= q8s8::kNotFinite) | v_bad;
+            if (bad.any()) [[unlikely]] {
+                es::simd<uint16_t, 8 * N> f = vb;
+                f.merge(uint16_t(0u), v_bad);
+                vb = f;
+                es::simd<uint16_t, 8 * N> one = uint16_t(0u);
+                one.merge(uint16_t(0xffffu), bad);
+                const es::simd<uint64_t, 2 * N> any = one.template bit_cast_view<uint64_t>().read();
+                ks.merge(uint64_t(0x7e007e007e007e00ull), any != uint64_t(0u));
+            }
+        }
+        es::block_store<uint64_t, 2 * N>(reinterpret_cast<uint64_t*>(a.k_step) + step, ks, al);
+        es::block_store<uint64_t, 2 * N>(reinterpret_cast<uint64_t*>(a.v_step) + step, vs, al);
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        int key = int(it.get_global_id(0)) * kKeysPerItem;
+        const int end = std::min(key + kKeysPerItem, a.keys);
+        #pragma unroll 1
+        for (; key + 4 <= end; key += 4) keys<4>(key);
+        #pragma unroll 1
+        for (; key < end; ++key) keys<1>(key);
+    }
+};
+
+struct Fa2Fp4SlabArgs {
+    const float* Q;                                            // [M, 32, 128]
+    const int8_t *K, *V;                                       // from key `begin` on
+    const sycl::half *Ksc, *Vsc;
+    float *acc, *ms;                                           // read unless first, written unless last
+    float* out;                                                // [M, 32, 128], written if last
+    int M, pos0, n_heads, begin, end;                          // the keys of the slab. begin and, unless last, end are multiples of 32
+    float scale;
+    bool first, last;
+};
+// EsimdFa2Attn128Q8S8V2Kernel<8, 16, kFold> on the keys of one slab. 16 KiB of SLM per work-group, no barrier.
+struct Fa2Fp4SlabKernel {
+    static constexpr int H_WG = 8, HD = kHeadDim, BK = q8s8::kKeys, DT = HD / 16, BQ = 8;
+    static_assert(H_WG * q8s8::kThreadSlm <= 32768);
+    Fa2Fp4SlabArgs a;
+
+    static sycl::nd_range<2> range(const Fa2Fp4SlabArgs& a) {
+        return {{size_t((a.M + BQ - 1) / BQ) * H_WG, size_t(a.n_heads / H_WG)}, {size_t(H_WG), 1}};
+    }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        namespace esx = sycl::ext::intel::experimental::esimd;
+        es::slm_init<H_WG * q8s8::kThreadSlm>();
+
+        const int blocks = (a.M + BQ - 1) / BQ;
+        const int m0 = (blocks - 1 - int(it.get_group(0))) * BQ;   // the longest rows first
+        const int tid = int(it.get_local_id(0));
+        const int qh = int(it.get_group(1)) * H_WG + tid, kvh = qh / kXmxRatio;
+        const uint32_t slm = uint32_t(tid) * q8s8::kThreadSlm;
+
+        // Keys count from the start of the slab. Rows of Q that end before it keep what they have.
+        const es::simd<int32_t, BQ> rows(0, 1);
+        es::simd<int32_t, BQ> hi = rows + (a.pos0 + m0 - a.begin);
+        const int max_k = std::min(a.pos0 + std::min(m0 + BQ, a.M), a.end) - 1 - a.begin;
+        hi.merge(es::simd<int32_t, BQ>(-1), rows >= a.M - m0);
+        if (max_k < 0 && !a.first && !a.last) return;
+
+        const q8s8::Cache c{reinterpret_cast<const uint32_t*>(a.K + size_t(kvh) * HD), a.V + size_t(kvh) * HD, a.Ksc + size_t(kvh) * 4,
+                            a.Vsc + size_t(kvh) * 4, unsigned(2 * HD) - 1u, 16u, max_k};
+        const auto fetch = [&](int k0) __attribute__((always_inline)) SYCL_ESIMD_FUNCTION {   // as the Q8_0 kernel
+            if (tid > 5 || k0 > max_k) return;
+            if (tid > 3) {
+                if (k0 + BK > max_k) return;
+                const auto* p = reinterpret_cast<const uint8_t*>(tid == 4 ? c.k_sc : c.v_sc) + size_t(k0) * 16u;
+                es::prefetch(reinterpret_cast<const uint32_t*>(p), es::simd<uint32_t, 8>(0u, 64u),
+                             es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>});
+                return;
+            }
+            const auto* base = (tid & 2) ? reinterpret_cast<const uint32_t*>(c.v) : c.k;
+            esx::lsc_prefetch_2d<uint32_t, 16, BK, 1, esx::cache_hint::cached, esx::cache_hint::cached>(
+                base, c.pitch, unsigned(c.last), c.pitch, (tid & 1) * 16, k0);
+        };
+        fetch(0);
+        const unsigned q_pitch = unsigned(a.n_heads * HD) * unsigned(sizeof(float)) - 1u, height = unsigned(a.M - 1);
+        const unsigned ms_pitch = unsigned(a.n_heads * 2) * unsigned(sizeof(float)) - 1u;
+        const q8s8::QSteps q_step = q8s8::store_q(a.Q + size_t(qh) * HD, q_pitch, height, m0, slm, a.scale * kLog2e);
+
+        q8s8::Run run;
+        if (a.first) {
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt) run.acc[dt] = 0.0f;
+            run.top = q8s8::kNone, run.sum = 0.0f;
+        } else {
+            #pragma unroll
+            for (int dt = 0; dt < DT; ++dt) run.acc[dt] = esx::lsc_load_2d<float, 16, 8>(a.acc + size_t(qh) * HD, q_pitch, height, q_pitch, dt * 16, m0);
+            es::simd<float, BQ * 2> v = esx::lsc_load_2d<float, 2, 8>(a.ms, ms_pitch, height, ms_pitch, qh * 2, m0);
+            run.top = v.template select<BQ, 2>(0);
+            run.sum = v.template select<BQ, 2>(1);
+        }
+        #pragma unroll 1
+        for (int k0 = 0; k0 <= max_k; k0 += BK) {
+            fetch(k0 + BK);
+            q8s8v2::tile<16, q8s8v2::kFold>(run, q_step, slm, c, q8s8::keys_between(es::simd<int32_t, BQ>(-k0), es::simd<int32_t, BQ>(hi - k0 + 1)), k0);
+        }
+        if (a.last) q8s8::normalize(run);
+        else {
+            es::simd<float, BQ * 2> v;
+            v.template select<BQ, 2>(0) = run.top;
+            v.template select<BQ, 2>(1) = run.sum;
+            esx::lsc_store_2d<float, 2, 8>(a.ms, ms_pitch, height, ms_pitch, qh * 2, m0, v);
+        }
+        float* const to = (a.last ? a.out : a.acc) + size_t(qh) * HD;
+        #pragma unroll
+        for (int dt = 0; dt < DT; ++dt) esx::lsc_store_2d<float, 16, 8>(to, q_pitch, height, q_pitch, dt * 16, m0, run.acc[dt]);
+    }
+};
+
+// Whether two spans share a byte. One that runs past the end of the address space overlaps everything.
+inline bool fp4_slab_overlap(const void* a, size_t an, const void* b, size_t bn) noexcept {
+    const uintptr_t x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b), top = std::numeric_limits<uintptr_t>::max();
+    if (an > top - x || bn > top - y) return true;
+    return an != 0 && bn != 0 && (x < y ? y - x < an : x - y < bn);
+}
+inline bool fa2_128_fp4_slab_ok(const Fa2Fp4Args& a, Fp4ScaleFmt fmt, int head_dim, const void* scratch, size_t bytes) noexcept {
+    if (fmt != Fp4ScaleFmt::F16 || !fa2_128_fp4_ok(a, head_dim) || a.M < kFp4SlabMinRows || a.M > kFp4SlabMaxRows || a.swa_window != 0) return false;
+    if (!scratch || (reinterpret_cast<uintptr_t>(scratch) & 63u) != 0 || bytes < kFp4SlabScratchBytes) return false;
+    const size_t keys = size_t(a.pos0) + size_t(a.M), qo = size_t(a.M) * size_t(a.n_heads) * kHeadDim * sizeof(float);   // no overflow: keys < 2^24
+    const size_t codes = keys * fp4_code_bytes(2 * kHeadDim), scales = keys * fp4_scale_bytes(2 * kHeadDim, fmt);
+    // Q may be out itself: a thread has read its rows of Q before it writes them, and only the last slab writes. Nothing else may share a byte.
+    const auto clear = [&](const void* p, size_t n, bool allow_same_as_out = false) {
+        return !fp4_slab_overlap(scratch, kFp4SlabScratchBytes, p, n) &&
+               ((allow_same_as_out && p == a.out) || !fp4_slab_overlap(a.out, qo, p, n));
+    };
+    return !fp4_slab_overlap(scratch, kFp4SlabScratchBytes, a.out, qo) &&
+           clear(a.Q, qo, true) && clear(a.kv.k, codes) && clear(a.kv.v, codes) &&
+           clear(a.kv.k_sc, scales) && clear(a.kv.v_sc, scales);
+}
+
+// try_launch_fa2_128_fp4_s8 by slabs, with the same bits: two launches per 16384 keys, of equal size but for the last. scratch: `bytes` that nothing
+// else uses until the queue is past this, kFp4SlabScratchBytes at least. False: nothing was submitted, and the kernel above can take the call.
+[[nodiscard]] inline bool try_launch_fa2_128_fp4_slab(sycl::queue& q, const Fa2Fp4Args& a, Fp4ScaleFmt fmt, int head_dim, void* scratch, size_t bytes) {
+    if (!q.is_in_order() || !fa2_128_fp4_slab_ok(a, fmt, head_dim, scratch, bytes)) return false;
+    auto* const at = static_cast<uint8_t*>(scratch);
+    auto* const kq = reinterpret_cast<int8_t*>(at);
+    int8_t* const vq = kq + kFp4SlabCodeBytes;
+    auto* const ks = reinterpret_cast<sycl::half*>(at + 2 * kFp4SlabCodeBytes);
+    auto* const vs = reinterpret_cast<sycl::half*>(at + 2 * kFp4SlabCodeBytes + kFp4SlabStepBytes);
+    auto* const acc = reinterpret_cast<float*>(at + 2 * (kFp4SlabCodeBytes + kFp4SlabStepBytes));
+    float* const ms = acc + kFp4SlabAccBytes / sizeof(float);
+    const int total = a.pos0 + a.M, slabs = (total + kFp4SlabKeys - 1) / kFp4SlabKeys;
+    const int step = ((total + slabs - 1) / slabs + q8s8::kKeys - 1) / q8s8::kKeys * q8s8::kKeys;   // at most kFp4SlabKeys, a multiple of 32
+    for (int begin = 0; begin < total; begin += step) {
+        const int end = std::min(begin + step, total);
+        const size_t code = size_t(begin) * fp4_code_bytes(2 * kHeadDim), scale = size_t(begin) * fp4_scale_bytes(2 * kHeadDim, fmt);
+        const DeqFp4ToQ8Args d{a.kv.k + code, a.kv.k_sc + scale, a.kv.v + code, a.kv.v_sc + scale, kq, vq, ks, vs, end - begin};
+        prof_emit(q.parallel_for(DeqFp4ToQ8Kernel::range(d), DeqFp4ToQ8Kernel{d}));
+        const Fa2Fp4SlabArgs s{a.Q, kq, vq, ks, vs, acc, ms, a.out, a.M, a.pos0, a.n_heads, begin, end, a.scale, begin == 0, end == total};
+        prof_emit(q.parallel_for(Fa2Fp4SlabKernel::range(s), Fa2Fp4SlabKernel{s}));
+    }
+    return true;
+}
+
 // ---- One row --------------------------------------------------------------------------------------------------------------------------
 
 struct Gqa16M1Fp4Args {
