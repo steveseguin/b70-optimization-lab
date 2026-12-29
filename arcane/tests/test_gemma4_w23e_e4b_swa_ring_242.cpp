@@ -332,7 +332,7 @@ struct Graph : Base {
     int cur_pos = 77, wide_slots = 1, slot_ctx = 32768;
     bool mtp_h_valid_ = true;
     int mtp_req_steps_ = 1, mtp_req_drafted_ = 1, mtp_req_accepted_ = 1, mtp_req_tokens_ = 1;
-    std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
+    std::array<int, MAX_WIDE_BATCH> wide_slot_len{}, wide_slot_floor{};
     struct { int resets = 0; void on_reset() { ++resets; } } hc;
     R::Config swa_ring_;
 #include "w23e_vmm_group.inc"

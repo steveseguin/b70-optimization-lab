@@ -16,6 +16,19 @@
 - [Previous Arcane v2.6-universal release notes](https://neural.download/docs/release-notes/arcane-v2.6-universal.md) — tarball SHA-256 `832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723`, zero-oneAPI verification, DeepSeek Waves 28A–38 and Muse Waves 2B–2Z results.
 - [Engine overview](https://neural.download/own-runtime.html#b70-universal) · [Build from source](https://neural.download/learn/runtimes.html#current-build) · [Model library](https://neural.download/models/)
 
+## Models tested with Arcane
+
+Newest first, on real B70 cards. Card counts are the setups that were run, not limits. [Full list with older and untested models](https://neural.download/#supported-models)
+
+- MiniMax-H3 (video with sound) — pruned BF16 with an INT8 text encoder, 2 or 6 cards
+- LTX 2.5 22B (video with sound) — BF16 distilled, 4 or 6 cards
+- NemoChonk Nano 95B-A7B Preview — UD-Q4_K_XL, 1 card with about 45 GiB of system RAM. Needs v2.8 or newer
+- Muse Glimmer 1.5 30B (images) — INT4 Q4_K on 1, 2 or 4 cards. UD-Q4_K_XL, UD-Q5_K_XL and GSQ-RCO-IQ3_XXS on 1 card
+- DeepSeek V4.1 Flash 1214 748B — UD-IQ2_XXS on 1 to 6 cards, UD-Q3_K_XL on 4 or 6, GSQ-RCO-IQ2_XXS on 6. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](https://neural.download/results/2026-12-19-glimmer-deepseek.md#checks). Use `--spec 0` there
+- Qwen4 35B-A3B (images, video input) — XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S on 1, 2 or 4 cards. BF16 on 4 cards
+- Inkling-2-Mini (images) — UD-IQ4_XS with NVFP4 experts on 1, 2 or 4 cards. GSQ-RCO-IQ2_S on 1 card
+- LFM2.5 24B-A2B and 2.6B — Q8_0 on 1 card. The 24B-A2B can use a DSpark draft in v2.8 or newer
+
 ## Release measurements
 
 [Arcane v2.0 sweep](https://neural.download/docs/release-notes/arcane-v2.0-sweep-receipts.json) · [Full results by mode](https://neural.download/downloads.html#release-results)
@@ -62,7 +75,7 @@ Arcane v2.0 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
 Arcane v2.8 · Wave-70B · 2026-12-29 UTC
 <!-- ARCANE_LIVE_DATA:END -->
 
-The 7-TU source build links six model translation units with one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.
+The source build links seven model translation units and one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.
 
 - [Wave-17A receipt](https://neural.download/docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json) — GPU MTP matched host MTP and plain decoding. A separate two-B70 Inkling-2-Mini Lossless test read 512 tokens at 1,920.8 tok/s and wrote at 135.28 tok/s, matching the single-card output. The receipt also covers K18 batching, LFM ShortConv, Qwen4 P2P and prompt-only cache restore.
 - [FlashMLA for MLA/MoE](https://neural.download/docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json) — GLM-4.7-Flash UD-Q4_K_XL on one B70 in Lossless mode. XMX prefill reached 2,573.1 tok/s at 256 tokens and 2,465.4 tok/s at 1,024. PromptLookup depth five decoded at 231.3 tok/s.
@@ -74,7 +87,7 @@ The 7-TU source build links six model translation units with one host entry poin
 - [All guides](https://neural.download/learn.html)
 - [Choosing a model](https://neural.download/learn/models.html) — Read a model name, estimate memory and check which inputs the model understands.
 - [Weight formats](https://neural.download/learn/quantization-and-speed.html) — Compare XeBit4, GGUF and ternary weights without mixing up size, speed and quality.
-- [Running Arcane](https://neural.download/learn/runtimes.html) — Match the engine and server, check GPU transfers and connect a client.
+- [Running Arcane](https://neural.download/learn/runtimes.html) — Pick an engine, build it from source and check that your cards talk to each other directly.
 - [Context length](https://neural.download/learn/context-length.html) — Tell a configured window from a filled prompt and read the 128K chart.
 - [KV cache precision](https://neural.download/learn/kv-cache-precision.html) — See what FP16 stores and how Arcane maps 2 MiB pages as your chat grows.
 - [Prefill and decode](https://neural.download/learn/prefill-vs-clockrate.html) — Find out why a long pause before the first word can lead to a fast reply.

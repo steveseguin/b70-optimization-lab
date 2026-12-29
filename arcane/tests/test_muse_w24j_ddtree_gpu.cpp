@@ -74,10 +74,10 @@ void shapes(DdTreePlan plan, std::array<int, max_rows> stack, int depth, int& co
     ++count;
     HOST_CHECK(plan.depth[m] == depth);
     HOST_CHECK(plan.is_tree == (depth != m));
-    int mask_bits = 0;
+    uint32_t mask_bits = 0;
     for (int i = 0; i <= depth; ++i) {
         HOST_CHECK(plan.anc_row[m][i] == stack[i]);
-        mask_bits |= 1 << stack[i];
+        mask_bits |= 1u << stack[i];
     }
     HOST_CHECK(plan.anc_mask[m] == mask_bits);
     test_paths(plan);

@@ -12,7 +12,7 @@ how to point the CLI at a local checkpoint.
 
 ### What do I need to run Arcane?
 
-The [prebuilt v2.5 bundle](release-notes/arcane-v2.5-universal.md) targets
+The [prebuilt v2.8 bundle](release-notes/arcane-v2.8-universal.md) targets
 Intel Arc Pro B70 on Ubuntu 24.04 x86-64. It includes the Intel runtime
 libraries. Install the GPU driver with Level Zero, Python 3 and curl.
 You only need the oneAPI compiler if you build the engine yourself.
@@ -33,10 +33,11 @@ to use local file sizes. See [usable VRAM and ECC](b70-ecc-and-vram.md).
 
 ### Can I run Arcane on Windows?
 
-Native Windows support is **under validation**. The v2.5 download is a Linux
-binary. If you're testing the port, follow the
-[Windows port and validation plan](windows-port-and-validation-plan.md)
-for prerequisites, build steps and checks on actual hardware.
+Yes, as a **preview**. [Arcane Desktop](https://neural.download/windows/) lets you
+chat with a local model and ask about your documents. It was tested on a
+Core Ultra 7 265K's built-in graphics. An Arc Pro B70 on Windows is still
+untested, and the v2.8 bundle above is for Linux only. To test or build the
+port, follow the [Windows port and validation plan](windows-port-and-validation-plan.md).
 
 ### What about other Intel GPUs?
 
@@ -45,11 +46,12 @@ exact card. The B70 build targets Battlemage G31. The B60, B50, B580 and
 B570 use the [experimental G21 build](../arcane/README.md#experimental-arc-b580b570-developer-build-battlemage-g21).
 Hardware detection alone doesn't establish that a model runs correctly.
 
-### What does “7-TU” mean?
+### What does “8-TU” or “7-TU” mean?
 
 A **translation unit** is a source file compiled with its included headers.
-The current Arcane build links seven of them into **one engine**. Six contain
-model code. The seventh handles command-line arguments and the worker loop.
+The current Arcane build links eight of them into **one engine**. Seven contain
+model code. The eighth handles command-line arguments and the worker loop.
+Older notes say 7-TU because NemoChonk's part came later.
 The optional CPU tokenizer builds separately.
 
 You can run any supported model with the same engine. For the file list and
@@ -144,7 +146,7 @@ See [media request examples](../arcane/README.md#http-and-multimodal-inputs).
 
 ### Can I require specific fields in the answer?
 
-Yes, with Arcane v2.0 (or a [matching source build](../arcane/README.md#use-your-build-with-b70))
+Yes, with Arcane v2.0 or newer (or a [matching source build](../arcane/README.md#use-your-build-with-b70))
 and a worker that reports **`capabilities.json_schema` as `true`** at `/health`.
 The CLI's `--json` option formats
 command output such as `b70 info qwen3.5-4b --json`.
