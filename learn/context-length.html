@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>How much context did the model read? — neural.download</title>
-<meta name="description" content="Separate the context limit from the actual prompt length in Arcane. Read the archived 8K to 128K chart and check first-token latency with fresh prompts.">
+<meta name="description" content="Separate the context limit from the actual prompt length in Arcane. Read the archived 8K to 262K speeds and check first-token latency with fresh prompts.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/context-length.html">
 <meta property="og:title" content="How much context did the model read? — neural.download">
-<meta property="og:description" content="Separate the context limit from the actual prompt length in Arcane. Read the archived 8K to 128K chart and check first-token latency with fresh prompts.">
+<meta property="og:description" content="Separate the context limit from the actual prompt length in Arcane. Read the archived 8K to 262K speeds and check first-token latency with fresh prompts.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/context-length.html">
 <meta name="twitter:title" content="How much context did the model read? — neural.download">
-<meta name="twitter:description" content="Separate the context limit from the actual prompt length in Arcane. Read the archived 8K to 128K chart and check first-token latency with fresh prompts.">
+<meta name="twitter:description" content="Separate the context limit from the actual prompt length in Arcane. Read the archived 8K to 262K speeds and check first-token latency with fresh prompts.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","name":"How much context did the model read?","description":"Separate the context limit from the actual prompt length in Arcane. Read the archived 8K to 128K chart and check first-token latency with fresh prompts.","url":"https://neural.download/learn/context-length.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How much context did the model read?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"TechArticle","name":"How much context did the model read?","description":"Separate the context limit from the actual prompt length in Arcane. Read the archived 8K to 262K speeds and check first-token latency with fresh prompts.","url":"https://neural.download/learn/context-length.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How much context did the model read?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"How much context did the model read?","item":"https://neural.download/learn/context-length.html"}]}
@@ -65,28 +65,28 @@
   <aside class="contents" aria-label="Page contents">
     <strong>On this page</strong>
     <a href="#window">Window and prompt</a>
-    <a href="#filled">8K to 128K chart</a>
+    <a href="#filled">8K to 262K speeds</a>
     <a href="#latency">First-token latency</a>
     <a href="#memory">Memory limits</a>
   </aside>
   <article class="prose">
   <h2 id="window">Count the tokens you actually send</h2>
   <p>The model sees the system message, conversation, tool definitions and new input. An image can also occupy positions. Leave space for the reply. Use the tokenizer for that exact model or inspect the server’s prompt count.</p>
-  <p>The <a href="../downloads.html#release-results">Arcane v2.0 test</a> set an 8,192-token window, but its prompts for Qwen4 were much shorter:</p>
-  <div class="metrics">
-    <div class="metric"><b>72</b><span>Code · input tokens</span></div>
-    <div class="metric"><b>89</b><span>Math · input tokens</span></div>
-    <div class="metric"><b>62</b><span>Prose · input tokens</span></div>
-  </div>
-  <p>So those speeds describe short prompts, not a full window.</p>
+  <p>A speed test with a 32K window may send only a short question. Check the prompt size in the test before you compare speeds. The window alone says little.</p>
 
   <h2 id="filled">What a filled context changes</h2>
-  <p>Pick one row. Its four colors show how fast the model wrote after reading 8K, 32K, 64K or 128K tokens of code. Longer bars mean faster writing.</p>
-  <figure class="chart">
-    <a class="plot" href="../docs/assets/arcane-v2.0-b70-long-context-128k-chart.png"><img src="../docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" width="3150" height="2801" alt="Arcane v2.0 decode at four filled prompt lengths, comparing Qwen4 and Inkling by GPU count and quality mode." loading="lazy" decoding="async"></a>
-    <figcaption>Each test started cold and wrote 192 tokens. Balanced and Speed can change answers. <a href="../docs/assets/arcane-v2.0-b70-long-context-128k-chart.png">Open full size</a></figcaption>
-  </figure>
-  <p>On four cards, Qwen4 XeBit4 wrote at 433.9 tok/s after 8K tokens and 412.5 after 128K in Lossless mode. The chart does not show the wait before the first word.</p>
+  <p>Muse Glimmer 1.5 30B (UD-Q5_K_XL) on one B70, with no draft. Each test filled the prompt, then checked that the model could still find a fact hidden in it. It did every time.</p>
+  <div class="scroller" role="region" aria-label="Muse Glimmer speed by prompt length" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Prompt</th><th scope="col">Lossless prefill</th><th scope="col">Lossless decode</th><th scope="col">Balanced prefill*</th><th scope="col">Balanced decode*</th></tr></thead>
+    <tbody>
+      <tr><td>8K</td><td>784</td><td>23.8</td><td>1,954</td><td>24.7</td></tr>
+      <tr><td>32K</td><td>743</td><td>21.7</td><td>1,784</td><td>24.1</td></tr>
+      <tr><td>131K</td><td>600</td><td>16.0</td><td>1,305</td><td>23.0</td></tr>
+      <tr><td>262K</td><td>469</td><td>12.1</td><td>962</td><td>19.0</td></tr>
+    </tbody>
+  </table></div>
+  <p>Speeds are in tok/s. * uses 8-bit KV, which is lossy. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">all sizes</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-wave2ao.md">131K Balanced decode</a></p>
+  <p>At 262K tokens, reading the prompt alone took over nine minutes in Lossless mode and about four and a half in Balanced. The reply was also slower, because the model looks back over more text for each word.</p>
 
   <h2 id="latency">Measure the wait and the reply separately</h2>
   <ol>

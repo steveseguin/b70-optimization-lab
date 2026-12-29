@@ -74,18 +74,22 @@
   <p>Record how many tokens the target commits per step and how long a step takes. Longer drafts can increase both. The faster setup is the one that finishes the same answer sooner.</p>
 
   <h2 id="ladder">An example with three measured depths</h2>
-  <p>Bonsai 27B writing 64 tokens on one short prompt. Depth is how many tokens it guesses at a time. <a href="../docs/release-notes/arcane-v1.6o-vision-receipts.json">Raw data (JSON)</a></p>
-  <div class="metrics">
-    <div class="metric"><b>18.32</b><span>Depth 0 · tok/s</span></div>
-    <div class="metric"><b>36.13</b><span>Depth 2 · tok/s</span></div>
-    <div class="metric"><b>43.45</b><span>Depth 3 · tok/s</span></div>
-  </div>
-  <p>Depth three worked well for this input. A change in prompt, weight format or number of users can shift the cost of verification. Repeat the comparison with your own mix of requests.</p>
+  <p>Gemma 4 26B-A4B (UD-Q8_K_XL) writing up to 256 tokens on one B70, Lossless. Depth is how many tokens it guesses at a time. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0b-gqa-splitk-minv-gemma4-mtp259-qwen4-373-tok405-receipts.json">Test data (JSON)</a></p>
+  <div class="scroller" role="region" aria-label="Gemma 4 decode by MTP depth" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Prompt</th><th scope="col">Depth 0</th><th scope="col">Depth 3</th><th scope="col">Depth 4</th></tr></thead>
+    <tbody>
+      <tr><td>Code</td><td>76.3</td><td>137.1</td><td>148.4</td></tr>
+      <tr><td>Prose</td><td>76.5</td><td>170.3</td><td>180.7</td></tr>
+      <tr><td>Tool call</td><td>75.9</td><td>165.7</td><td>175.9</td></tr>
+    </tbody>
+  </table></div>
+  <p>Speeds are in tok/s. Depth four won on all three prompts here. With replies of only 32 tokens, depth three was a little faster, so test with your own requests.</p>
 
   <h2 id="heads">Pick a head and compare it fairly</h2>
   <ul>
     <li><strong>Qwen4.</strong> Try the built-in block 40 head, then the <a href="speculative-methods.html#mtp-1207">1207 MTP override</a> at the same depth. One slot allows depths 1–7. With 2–8 slots use depths 1–3.</li>
     <li><strong>Qwen3.5 family.</strong> Check for an embedded <code>nextn</code> block or supply an external head. Use one slot and depths 1–4.</li>
+    <li><strong>NemoChonk.</strong> Use the matching MTP file with <code>--spec 1</code> to <code>--spec 3</code> on the engine.</li>
     <li><strong>Gemma 4.</strong> Use a matching assistant head with one slot and depth 1–4. See <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#drafting">drafting flags</a> for each family.</li>
   </ul>
   <aside class="callout key"><strong class="tag">Before comparing speed</strong>

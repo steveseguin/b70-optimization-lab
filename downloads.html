@@ -143,8 +143,8 @@
   .prose h2 { line-height:1.2; letter-spacing:-.02em; }
   .prose h3:is(#context, #release-results) { font-size:22px; }
   .prose .chart-set { margin:32px 0; }
-  tr[data-release] :is(th, td):not(:first-child), [aria-labelledby="release-results"] thead th:not(:first-child) { text-align:right; }
-  tr[data-release] td:nth-child(4) { color:var(--spot-dark); }
+  tr[data-speed] td:nth-child(n+4):nth-child(-n+6) { white-space:nowrap; }
+  tr[data-speed] td:nth-child(4) { color:var(--spot-dark); }
   @media (max-width:900px) {
     .cfg-choice span { font-size:13px; }
   }
@@ -329,17 +329,17 @@
 
   <div class="dl-grid" role="group" aria-label="Arcane release and lab highlights">
     <div class="dl-stat accent">
-      <span class="k">Qwen4 · 4× B70 · v2.0</span>
-      <span class="v">473.1 tok/s</span>
-      <span class="s">Lossless decode · XeBit4 + DFlash-2 · <a href="#release-results">Release results</a></span>
+      <span class="k">Qwen4 35B-A3B · 4× B70</span>
+      <span class="v">428.8 tok/s</span>
+      <span class="s">Lossless decode · XeBit4 + DFlash-2 · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Test details</a></span>
     </div>
     <div class="dl-stat">
-      <span class="k">Inkling-2-Mini · 4× B70 · lab</span>
-      <span class="v">293.8 tok/s</span>
-      <span class="s">Lossless decode · DFlash-2 · <a href="#lab-results">Newer source builds</a></span>
+      <span class="k">Muse Glimmer 1.5 30B · 1× B70</span>
+      <span class="v">128.6 tok/s</span>
+      <span class="s">Balanced decode · UD-Q5_K_XL + DFlash-2 · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">Test details</a></span>
     </div>
     <div class="dl-stat">
-      <span class="k">MiniMax-H3 video · 6× B70 · earlier v2.7.1 test</span>
+      <span class="k">MiniMax-H3 video · 6× B70</span>
       <span class="v">170.87 s</span>
       <span class="s">Average per clip with stereo sound · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minimax-h3-duet-wave62.md">Test details</a></span>
     </div>
@@ -407,7 +407,7 @@ b70 ps</pre>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
           <h3 style="margin:10px 0 4px;">Chat, image and video models for Intel Arc Pro B70</h3>
           <p style="margin:0;color:var(--muted);">For Ubuntu 24.04 or newer. Holds the chat and image engine, both video programs, the API server and the Intel libraries.</p>
-          <p style="margin:10px 0 0;color:var(--muted);"><strong>New in v2.8:</strong> faster prompt reading for Muse Glimmer 1.5 with 4-bit KV, by up to 35% at 262K tokens. LFM2.5 24B-A2B can use a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">DSpark draft</a> (its license covers personal research only).</p>
+          <p style="margin:10px 0 0;color:var(--muted);"><strong>New in v2.8:</strong> faster prompt reading for Muse Glimmer 1.5 with 4-bit KV, by up to 35% at 262K tokens (still an engine-only setting). LFM2.5 24B-A2B can use a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">DSpark draft</a> in the <code>bin/arcane</code> engine (its license covers personal research only).</p>
         </div>
       </div>
 
@@ -467,13 +467,13 @@ b70 ui</pre>
     <p id="charts">The <a href="index.html#recent-benchmarks">home page</a> has the newest speeds and <a href="index.html#charts">charts</a>. Open a table for the full numbers.</p>
     <details class="result-drawer" id="release-v21-results">
       <summary>DeepSeek V4.1 Flash 1214 on one to six cards</summary>
-    <p>Tokens per second for one user, from December 2026 source builds with 16-bit KV and the DSpark draft. A first run is slower. With fewer than six cards (or six-card UD-Q3_K_XL), part of the model sits in system RAM or on an NVMe drive, and our Lossless check for those setups is on hold while we look into a fault (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md#checks">checks</a>). The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.6-universal.md">v2.6 release notes</a> have newer six-card resident IQ2 tests.</p>
+    <p>Tokens per second for one user, from December 2026 source builds with 16-bit KV and the DSpark draft. A first run is slower. With fewer than six cards (or six-card UD-Q3_K_XL), part of the model sits in system RAM or on an NVMe drive, and our Lossless check for those setups is on hold while we look into a fault (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md#checks">checks</a>). The first row has the newest six-card tests. The rest are from December 16 to 18.</p>
     <div class="table-wrap" tabindex="0" role="region" aria-label="DeepSeek speeds">
       <table class="dl-table" aria-label="DeepSeek V4.1 Flash 1214 speeds on one to six B70 cards">
         <thead>
           <tr>
-            <th scope="col">Model &amp; Engram</th>
-            <th scope="col">Cards &amp; Ctx</th>
+            <th scope="col">Model</th>
+            <th scope="col">Cards &amp; window</th>
             <th scope="col">Lossless decode<br>(mean · code / math / prose)</th>
             <th scope="col">Balanced decode<br>(FP16 KV · code / math / prose)</th>
             <th scope="col">Prefill<br>(Lossless / Balanced)</th>
@@ -481,258 +481,302 @@ b70 ui</pre>
         </thead>
         <tbody>
           <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>UD-IQ2_XXS · --ple MXFP8 Engram · DDTree + R=4 MoE · dspark-Q8_0 (k=5)</small></th>
+            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>UD-IQ2_XXS · DSpark Q8_0, up to five tokens</small></th>
             <td>6× · 32K</td>
-            <td><strong>62.88 tok/s</strong><br><small>76.21 / 70.06 / 42.36 · 0-ULP</small></td>
-            <td><strong>97.58 tok/s</strong><br><small>124.38 / 110.42 / 57.95</small></td>
-            <td><strong>320.53</strong> (P4096 Lossless)<br><small><strong>1,658.91</strong> (P8192 Balanced)</small></td>
+            <td><strong>69.6 tok/s</strong><br><small>62.94 / 89.59 / 56.27 · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave33.md">test</a></small></td>
+            <td><strong>107.1 tok/s</strong><br><small>93.06 / 141.15 / 87.02</small></td>
+            <td><strong>645.8 / 3,485.0</strong> (8K prompt)<br><small>476.9 / 2,580.5 at 2K · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave49.md">test</a></small></td>
           </tr>
           <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214 with system RAM and NVMe<br><small>UD-IQ2_XXS · --ple MXFP8 · --embed-host --moe-host-gb auto · warm .xeh</small></th>
+            <th scope="row">DeepSeek-V4.1-Flash-1214 with system RAM and NVMe<br><small>UD-IQ2_XXS · after a warm-up</small></th>
             <td>1×–6× · 8K</td>
             <td><strong>67.8</strong> (6×) · <strong>59.0</strong> (5×) · <strong>54.2</strong> (4×)<br><small>21.9 (3×) · 9.25 (2×) · 3.91 code (1×)</small></td>
             <td><strong>107.5</strong> (6×) · <strong>83.2</strong> (5×) · <strong>66.4</strong> (4×)<br><small>23.8 (3×) · 9.36 (2×)</small></td>
-            <td>P512: <strong>282.1 / 1,115.5</strong> (6×)<br><small>203.3 / 533.0 (4×) · 119.7 / 146.4 (3×)</small></td>
+            <td>512-token prompt: <strong>282.1 / 1,115.5</strong> (6×)<br><small>203.3 / 533.0 (4×) · 119.7 / 146.4 (3×)</small></td>
           </tr>
           <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>UD-Q3_K_XL (262.92 GiB MXFP4+IQ3_S) · --ple MXFP8 · warm .xeh</small></th>
+            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>UD-Q3_K_XL (262.9 GiB)</small></th>
             <td>6× · 8K</td>
-            <td><strong>36.62 tok/s</strong> (dec-warm .xeh)<br><small>50.28 / 34.55 / 25.03 · 16.55 combined .xeh</small></td>
-            <td><strong>36.28 tok/s</strong> (dec-warm .xeh)<br><small>62.46 / 30.62 / 15.76 · 21.28 combined .xeh</small></td>
-            <td>Combined P512: <strong>76.58 / 124.61</strong><br><small>Decode-warm P512: 43.49 / 49.85</small></td>
+            <td><strong>36.62 tok/s</strong> warmed up<br><small>50.28 / 34.55 / 25.03 · 16.55 when it also read a prompt</small></td>
+            <td><strong>36.28 tok/s</strong> warmed up<br><small>62.46 / 30.62 / 15.76 · 21.28 when it also read a prompt</small></td>
+            <td>512-token prompt: <strong>76.58 / 124.61</strong></td>
           </tr>
           <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>UD-Q3_K_XL (262.92 GiB) · --ple MXFP8 · --embed-host --moe-host-gb auto</small></th>
+            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>UD-Q3_K_XL (262.9 GiB) · part in system RAM</small></th>
             <td>4× · 8K</td>
-            <td><strong>6.95 tok/s</strong><br><small>7.77 / 6.78 / 6.30 · 0-ULP</small></td>
+            <td><strong>6.95 tok/s</strong><br><small>7.77 / 6.78 / 6.30</small></td>
             <td><strong>6.91 tok/s</strong><br><small>7.87 / 7.22 / 5.65</small></td>
-            <td>P512: <strong>43.15 / 49.18 tok/s</strong><br><small>84.6% DSpark · 6.5–7.0% misses</small></td>
+            <td>512-token prompt: <strong>43.15 / 49.18</strong></td>
           </tr>
           <tr>
-            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>GSQ-RCO-IQ2_XXS · IQ4_NL NVMe Engram · DSpark (k=5)</small></th>
+            <th scope="row">DeepSeek-V4.1-Flash-1214<br><small>GSQ-RCO-IQ2_XXS · DSpark, up to five tokens</small></th>
             <td>6× · 16K</td>
             <td><strong>57.2 tok/s</strong><br><small>62.8 / 68.2 / 40.6</small></td>
             <td><strong>99.9 tok/s</strong><br><small>110.4 / 127.6 / 61.5</small></td>
-            <td><strong>1,375.1</strong> (P2048) / <strong>1,397.1</strong> (P8192)<br><small>2.2 ms HostCache (711×)</small></td>
+            <td>Balanced: <strong>1,375.1</strong> at 2K, <strong>1,397.1</strong> at 8K</td>
           </tr>
         </tbody>
       </table>
     </div>
     </details>
     <details class="result-drawer" id="release-results">
-      <summary>v2.0 release test: Qwen4, Inkling, Gemma, Qwen3.8 and more</summary>
-    <p>Tokens per second for one user, averaged over a code, a math and a prose prompt. The prompts are short, at 48 to 113 tokens.</p>
-    <div class="table-wrap" tabindex="0" role="region" aria-label="v2.0 speeds">
-      <table class="dl-table" aria-label="Arcane v2.0 single-user prefill and decode in tokens per second">
+      <summary>One chat: speeds for every model</summary>
+    <p>Tokens per second for one user. Where prefill has two numbers, they are Lossless / Balanced. Every row has its own prompts, so the rows do not rank the models.</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="One-chat speeds">
+      <table class="dl-table" aria-label="Arcane one-chat prefill and decode in tokens per second">
         <thead>
           <tr>
             <th scope="col">Model &amp; draft</th>
             <th scope="col">B70s</th>
-            <th scope="col">Lossless<br>prefill</th>
+            <th scope="col">Prefill</th>
             <th scope="col">Lossless<br>decode</th>
             <th scope="col">Balanced<br>decode · lossy</th>
             <th scope="col">Speed<br>decode · lossy</th>
+            <th scope="col">Test</th>
           </tr>
         </thead>
         <tbody>
-          <tr data-release="xebit4-1">
-            <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
-            <td>1×</td><td>1,199.9</td>
-            <td><strong>313.1</strong></td><td>328.6</td><td>367.8</td>
+          <tr data-speed="xebit4-1">
+            <th scope="row">Qwen4 35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
+            <td>1×</td><td>12,543.2 Balanced<br><small>4K prompt</small></td>
+            <td><strong>267.3</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Six prompts, Dec 28</a></td>
           </tr>
-          <tr data-release="xebit4-2">
-            <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
-            <td>2×</td><td>1,774.8</td>
-            <td><strong>414.0</strong></td><td>450.3</td><td>492.1</td>
+          <tr data-speed="xebit4-2">
+            <th scope="row">Qwen4 35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
+            <td>2×</td><td>—</td>
+            <td><strong>372.8</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0b-gqa-splitk-minv-gemma4-mtp259-qwen4-373-tok405-receipts.json">Three short prompts, Dec 14</a> (JSON)</td>
           </tr>
-          <tr data-release="xebit4-4">
-            <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
-            <td>4×</td><td>1,633.9</td>
-            <td><strong>473.1</strong></td><td>533.0</td><td>574.0</td>
+          <tr data-speed="xebit4-4">
+            <th scope="row">Qwen4 35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
+            <td>4×</td><td>—</td>
+            <td><strong>428.8</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Six prompts, Dec 28</a></td>
           </tr>
-          <tr data-release="ud4-1">
-            <th scope="row">Qwen4-35B-A3B<br><small>UD-Q4_K_XL + DFlash-2</small></th>
-            <td>1×</td><td>1,165.6</td>
-            <td><strong>250.7</strong></td><td>277.9</td><td>301.7</td>
+          <tr data-speed="ud4-1">
+            <th scope="row">Qwen4 35B-A3B<br><small>UD-Q4_K_XL + DFlash-2</small></th>
+            <td>1×</td><td>12,034.7 Balanced<br><small>4K prompt</small></td>
+            <td><strong>224.2</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Six prompts, Dec 28</a></td>
           </tr>
-          <tr data-release="ud4-2">
-            <th scope="row">Qwen4-35B-A3B<br><small>UD-Q4_K_XL + DFlash-2</small></th>
-            <td>2×</td><td>1,399.0</td>
-            <td><strong>327.2</strong></td><td>377.0</td><td>437.8</td>
+          <tr data-speed="iq3-1">
+            <th scope="row">Qwen4 35B-A3B<br><small>GSQ-RCO-IQ3_S + DFlash-2</small></th>
+            <td>1×</td><td>—</td>
+            <td><strong>219.9</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json">Three short prompts, Dec 14</a> (JSON)</td>
           </tr>
-          <tr data-release="iq3-1">
-            <th scope="row">Qwen4-35B-A3B<br><small>GSQ-RCO-IQ3_S + DFlash-2</small></th>
-            <td>1×</td><td>856.0</td>
-            <td><strong>217.7</strong></td><td>331.0</td><td>343.8</td>
+          <tr data-speed="iq3-2">
+            <th scope="row">Qwen4 35B-A3B<br><small>GSQ-RCO-IQ3_S + DFlash-2</small></th>
+            <td>2×</td><td>—</td>
+            <td><strong>293.8</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json">Three short prompts, Dec 14</a> (JSON)</td>
           </tr>
-          <tr data-release="iq3-2">
-            <th scope="row">Qwen4-35B-A3B<br><small>GSQ-RCO-IQ3_S + DFlash-2</small></th>
-            <td>2×</td><td>1,292.7</td>
-            <td><strong>289.6</strong></td><td>373.6</td><td>398.5</td>
+          <tr data-speed="museq5-1">
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>UD-Q5_K_XL + DFlash-2</small></th>
+            <td>1×</td><td>784.3 / 1,953.6*<br><small>8K prompt</small></td>
+            <td><strong>55.5</strong></td><td>128.6</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">12 prompts, Dec 27</a></td>
           </tr>
-          <tr data-release="inkling-1">
+          <tr data-speed="museq4-1">
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>UD-Q4_K_XL + DFlash-2</small></th>
+            <td>1×</td><td>734.5 / 1,775.5*<br><small>8K prompt</small></td>
+            <td><strong>63.5</strong></td><td>168.1</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">12 prompts, Dec 27</a></td>
+          </tr>
+          <tr data-speed="museiq3-1">
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>GSQ-RCO-IQ3_XXS + DFlash-2</small></th>
+            <td>1×</td><td>233.1 / 652.1*<br><small>8K prompt</small></td>
+            <td><strong>64.5</strong></td><td>141.9</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">12 prompts, Dec 27</a></td>
+          </tr>
+          <tr data-speed="muse-1">
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K + DFlash-2</small></th>
+            <td>1×</td><td>—</td>
+            <td><strong>64.0</strong></td><td>96.6</td><td>137.3</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">Four prompts, Dec 21</a></td>
+          </tr>
+          <tr data-speed="muse-2">
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K + DFlash-2</small></th>
+            <td>2×</td><td>—</td>
+            <td><strong>100.3</strong></td><td>156.4</td><td>212.5</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">Four prompts, Dec 21</a></td>
+          </tr>
+          <tr data-speed="muse-4">
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K + DFlash-2</small></th>
+            <td>4×</td><td>—</td>
+            <td><strong>129.3</strong></td><td>200.0</td><td>254.5</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">Four prompts, Dec 21</a></td>
+          </tr>
+          <tr data-speed="deepseek-6">
+            <th scope="row">DeepSeek V4.1 Flash 1214<br><small>UD-IQ2_XXS + DSpark</small></th>
+            <td>6×</td><td>645.8 / 3,485.0<br><small>8K prompt</small></td>
+            <td><strong>69.0</strong></td><td>103.4</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave33.md">Four prompts, Dec 26</a></td>
+          </tr>
+          <tr data-speed="nemochonk-1">
+            <th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL + MTP</small></th>
+            <td>1×</td><td>22 to 31<br><small>short prompt</small></td>
+            <td><strong>56.0</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">Three short prompts, Dec 28</a></td>
+          </tr>
+          <tr data-speed="inkling-1">
             <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2</small></th>
-            <td>1×</td><td>542.0</td>
-            <td><strong>162.8</strong></td><td>178.7</td><td>—</td>
+            <td>1×</td><td>—</td>
+            <td><strong>157.3</strong></td><td>171.9</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md">One prompt, Dec 22</a></td>
           </tr>
-          <tr data-release="inkling-2">
+          <tr data-speed="inkling-4">
             <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2</small></th>
-            <td>2×</td><td>624.6</td>
-            <td><strong>213.4</strong></td><td>237.1</td><td>—</td>
+            <td>4×</td><td>—</td>
+            <td><strong>249.6</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md">One prompt, Dec 22</a></td>
           </tr>
-          <tr data-release="inkling-4">
-            <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2</small></th>
-            <td>4×</td><td>562.9</td>
-            <td><strong>252.7</strong></td><td>271.6</td><td>—</td>
+          <tr data-speed="lfm25-1">
+            <th scope="row">LFM2.5 24B-A2B<br><small>Q8_0 + DSpark</small></th>
+            <td>1×</td><td>706.7 / 706.6<br><small>2K prompt</small></td>
+            <td><strong>165.5</strong></td><td>152.3</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Five prompts, Dec 29</a></td>
           </tr>
-          <tr data-release="qwen38-1">
-            <th scope="row">Qwen3.8-27B<br><small>Q4_K_M + MTP=3</small></th>
-            <td>1×</td><td>175.8</td>
-            <td><strong>53.9</strong></td><td>67.3</td><td>—</td>
+          <tr data-speed="lfm26-1">
+            <th scope="row">LFM2.5 2.6B<br><small>Q8_0, no draft</small></th>
+            <td>1×</td><td>3,413.2 / 3,864.7<br><small>2K prompt</small></td>
+            <td><strong>128.7</strong></td><td>131.9</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-1x-wave2.md">One prompt, Dec 28</a></td>
           </tr>
-          <tr data-release="qwen38-2">
-            <th scope="row">Qwen3.8-27B<br><small>Q4_K_M + MTP=3</small></th>
-            <td>2×</td><td>203.9</td>
-            <td><strong>85.0</strong></td><td>100.3</td><td>—</td>
+          <tr data-speed="lfm3-1">
+            <th scope="row">LFM3 1.7B<br><small>NVFP4, no draft</small></th>
+            <td>1×</td><td>6,911.5 / 6,929.0<br><small>1K prompt</small></td>
+            <td><strong>112.4</strong></td><td>110.5</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json">One prompt, Dec 17</a> (JSON)</td>
           </tr>
-          <tr data-release="gemma-1">
-            <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL + MTP=3</small></th>
-            <td>1×</td><td>310.1</td>
-            <td><strong>122.4</strong></td><td>122.1</td><td>—</td>
+          <tr data-speed="lfm2-1">
+            <th scope="row">LFM2-VL 1.6B<br><small>Q8_0, table picture</small></th>
+            <td>1×</td><td>—</td>
+            <td><strong>218.5</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-20-multi-model-vision-benchmark.md">One picture, Dec 20</a></td>
           </tr>
-          <tr data-release="gemma-2">
-            <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL + MTP=3</small></th>
-            <td>2×</td><td>250.8</td>
-            <td><strong>150.3</strong></td><td>144.3</td><td>—</td>
+          <tr data-speed="gemma-1">
+            <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL + MTP</small></th>
+            <td>1×</td><td>—</td>
+            <td><strong>160.5</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json">Three prompts, Dec 14</a> (JSON)</td>
           </tr>
-          <tr data-release="bonsai-1">
-            <th scope="row">Ternary-Bonsai-2.5-27B<br><small>PTQ1_0 + MTP=3</small></th>
-            <td>1×</td><td>108.8</td>
-            <td><strong>83.4</strong></td><td>82.4</td><td>—</td>
+          <tr data-speed="gemma-2">
+            <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL + MTP</small></th>
+            <td>2×</td><td>—</td>
+            <td><strong>220.5</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json">Three prompts, Dec 14</a> (JSON)</td>
           </tr>
-          <tr data-release="deepseek41-6">
-            <th scope="row">DeepSeek-V4.1-Flash 748B<br><small>UD-IQ2_XXS + DSpark=5</small></th>
-            <td>6×</td><td>78.7</td>
-            <td><strong>42.5</strong></td><td>69.5</td><td>—</td>
+          <tr data-speed="qwen38-1">
+            <th scope="row">Qwen3.8 27B<br><small>Q4_K_M + MTP</small></th>
+            <td>1×</td><td>—</td>
+            <td><strong>50.5</strong></td><td>67.9</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></td>
+          </tr>
+          <tr data-speed="glm-1">
+            <th scope="row">GLM-4.7-Flash 30B-A3B<br><small>UD-Q4_K_XL, no draft</small></th>
+            <td>1×</td><td>—</td>
+            <td><strong>100.0</strong></td><td>100.3</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></td>
+          </tr>
+          <tr data-speed="minicpm-1">
+            <th scope="row">MiniCPM5 2B<br><small>Q4_K_M, no draft</small></th>
+            <td>1×</td><td>—</td>
+            <td><strong>179.0</strong></td><td>173.2</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md">One short prompt on v2.8</a></td>
+          </tr>
+          <tr data-speed="coder-1">
+            <th scope="row">DeepSeek-Coder-V2-Lite<br><small>Q4_K_M, no draft</small></th>
+            <td>1×</td><td>—</td>
+            <td><strong>146.5</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.2f-deepseek41-1214-q8-dual-qkv-0ulp-q6k-wqb-mt16-receipts.json">One code prompt, Dec 17</a> (JSON)</td>
+          </tr>
+          <tr data-speed="coder-2">
+            <th scope="row">DeepSeek-Coder-V2-Lite<br><small>Q4_K_M, no draft</small></th>
+            <td>2×</td><td>—</td>
+            <td><strong>166.9</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.2f-deepseek41-1214-q8-dual-qkv-0ulp-q6k-wqb-mt16-receipts.json">One code prompt, Dec 17</a> (JSON)</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p>A dash means not measured. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0-universal.md">About the v2.0 test</a> · <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">Raw data (JSON)</a></p>
-    <p>Qwen4 and Inkling used DFlash-2, DeepSeek used DSpark, and the rest used MTP. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/scripts/bench_arcane_v16_chart_sweep.py">Exact settings</a></p>
+    <p>A dash means not measured. * uses 8-bit KV with extra engine settings, listed in the test. Lossless always uses full 16-bit KV. Tests from before December 29 used source builds. Ornith 1.5, Ternary-Bonsai 2.5 and the Qwen3.5 models have no speed test from a recent build.</p>
     </details>
     <details class="result-drawer" id="lab-results">
-      <summary>More lab results, including many users at once</summary>
-    <p>Each test used its own prompts and build, so compare rows with care.</p>
-    <div class="table-wrap" tabindex="0" role="region" aria-label="Lab speeds">
-      <table class="dl-table" aria-label="Post-release Arcane measurements by model and workload">
+      <summary>Many chats at once</summary>
+    <p>Tokens per second for all chats together. Prefill with a shared prompt counts the part that Arcane had already read.</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Speeds with many chats">
+      <table class="dl-table" aria-label="Arcane speeds with many chats at once">
         <thead>
           <tr>
             <th scope="col">Model &amp; weights</th>
             <th scope="col">B70s</th>
             <th scope="col">Prefill</th>
             <th scope="col">Decode</th>
-            <th scope="col">Test details</th>
+            <th scope="col">Settings &amp; test</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 · one card, or six one-card copies</small></th>
-            <td>1× &amp; 6×1</td>
-            <td><strong>13,103.9 tok/s</strong> (1×, 4K prompt, Speed)<br><strong>119,663 tok/s</strong> (6×, shared 8K prompt)</td>
-            <td><strong>530.4 tok/s</strong> (1×, 8 requests)<br><strong>2,112.9 tok/s</strong> (6×, shared 8K prompt)<br><strong>1,432.6 tok/s</strong> (6×, separate prompts)</td>
-            <td>Balanced and Speed modes, both lossy. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26z.md">prompt reading</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave27a.md">shared prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave27e.md">separate prompts</a>. Without a shared prompt, six cards read 37,774.3 tok/s.</td>
+            <th scope="row">Qwen4 35B-A3B<br><small>XeBit4 · six one-card copies</small></th>
+            <td>6</td>
+            <td><strong>29,127</strong> (new 2K prompts)<br><strong>119,663</strong> (shared 8K prompt)</td>
+            <td><strong>1,879.6</strong> (48 chats, new 2K prompts)<br><strong>1,072.7</strong> (new 6K prompts)<br><strong>2,112.9</strong> (96 chats, shared 8K prompt)<br><strong>4,015.1</strong> (192 chats, shared 2K prompt)</td>
+            <td>Balanced, 8-bit KV. DFlash-2 on the first two. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/qwen4-wave42.md">new prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave27a.md">shared 8K</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave25s.md">shared 2K</a></td>
           </tr>
           <tr>
-            <th scope="row">Qwen4-35B-A3B<br><small>UD-Q4_K_XL · one card, or six one-card copies</small></th>
-            <td>1× &amp; 6×1</td>
-            <td><strong>10,861.1 tok/s</strong> (1×, 4K prompt, Speed)<br><strong>105,028 tok/s</strong> (6×, shared 8K prompt)</td>
-            <td><strong>518.6 tok/s</strong> (1×, 8 requests)<br><strong>1,903.0 tok/s</strong> (6×, shared 8K prompt)<br><strong>1,399.8 tok/s</strong> (6×, separate prompts)</td>
-            <td>Balanced and Speed modes, both lossy. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26z.md">prompt reading</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave27e.md">separate prompts</a>. Without a shared prompt, six cards read 33,046.8 tok/s.</td>
+            <th scope="row">Qwen4 35B-A3B<br><small>XeBit4 · six one-card copies</small></th>
+            <td>6</td>
+            <td><strong>27,441</strong> (shared 2K prompt)</td>
+            <td><strong>1,203.9</strong> (48 chats, shared 2K prompt)</td>
+            <td>Lossless, DFlash-2. December 21. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave25h.md">Test</a></td>
           </tr>
           <tr>
-            <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
-            <td>2×</td>
-            <td>5,548.2 tok/s</td>
-            <td><strong>380.8 tok/s</strong></td>
-            <td rowspan="2">Lossless, 10,240 input tokens with direct GPU transfers. <a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Raw data (JSON)</a></td>
+            <th scope="row">Qwen4 35B-A3B<br><small>UD-Q4_K_XL · six one-card copies</small></th>
+            <td>6</td>
+            <td><strong>27,921</strong> (new 2K prompts)<br><strong>94,868</strong> (shared 8K prompt)</td>
+            <td><strong>1,752.7</strong> (48 chats, new 2K prompts)<br><strong>1,805.6</strong> (96 chats, shared 8K prompt)</td>
+            <td>Balanced, 8-bit KV. DFlash-2 on the first. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/qwen4-wave42.md">new prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave27a.md">shared 8K</a></td>
           </tr>
           <tr>
-            <th scope="row">Qwen4-35B-A3B<br><small>XeBit4 + DFlash-2</small></th>
-            <td>4×</td>
-            <td>6,341.5 tok/s</td>
-            <td><strong>454.5 tok/s</strong></td>
+            <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS · one card</small></th>
+            <td>1</td>
+            <td>—</td>
+            <td><strong>986.3</strong> (32 chats)</td>
+            <td>Balanced, 8-bit KV, no draft. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md">Test</a></td>
           </tr>
           <tr>
-            <th scope="row">Inkling-2-Mini<br><small>DFlash-2</small></th>
-            <td>4×</td>
-            <td>Not measured</td>
-            <td><strong>293.8 tok/s</strong> Lossless<br>347.5 tok/s Balanced</td>
-            <td>Peer transfer test. Lossless matched one card. Balanced used a different transfer path and is lossy. <a href="docs/release-notes/arcane-v1.6x-qwen4-ink-p2p-receipts.json">Raw data (JSON)</a></td>
+            <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS · six one-card copies</small></th>
+            <td>6</td>
+            <td><strong>9,926</strong> (new 2K prompts)</td>
+            <td><strong>803.3</strong> (96 chats, new 2K prompts)</td>
+            <td>Balanced, 8-bit KV, no draft. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave25s.md">Test</a></td>
           </tr>
           <tr>
-            <th scope="row">Ornith-1.5-35B-A3B<br><small>Q4_K_M + MTP=2</small></th>
-            <td>2×</td>
-            <td>70.95 ms</td>
-            <td><strong>220.3 tok/s</strong></td>
-            <td rowspan="2">Lossless MTP matched plain decode. The prefill test recorded time in milliseconds. <a href="docs/release-notes/arcane-v1.6u-shexp-vit-fp16-receipts.json">Raw data (JSON)</a></td>
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>UD-Q5_K_XL · one card</small></th>
+            <td>1</td>
+            <td>—</td>
+            <td><strong>112.9</strong> Lossless (8 chats)<br><strong>195.2</strong> Balanced (8 chats)</td>
+            <td>16-bit KV, no draft. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-wave2an.md">Test</a></td>
           </tr>
           <tr>
-            <th scope="row">Ornith-1.5-35B-A3B<br><small>Q4_K_M + MTP=2</small></th>
-            <td>4×</td>
-            <td>79.4 ms</td>
-            <td><strong>237.5 tok/s</strong></td>
-          </tr>
-          <tr data-flashmla="1-lossless">
-            <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · FlashMLA</small></th>
-            <td>1× Lossless</td>
-            <td>2,573.1 / 2,465.4 tok/s</td>
-            <td><strong>231.3 tok/s</strong></td>
-            <td rowspan="3">This test used 256 / 1,024 input tokens and PromptLookup depth 5. Lossless matched lookup off. Balanced can change answers. <a href="docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json">Raw data (JSON)</a> · <a href="downloads.html?model=glm&amp;cards=1#configurator">Configure GLM</a></td>
-          </tr>
-          <tr data-flashmla="1-balanced">
-            <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · FlashMLA</small></th>
-            <td>1× Balanced</td>
-            <td>2,623.8 / 2,514.5 tok/s</td>
-            <td>295.09 tok/s</td>
-          </tr>
-          <tr data-flashmla="2-balanced">
-            <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · FlashMLA</small></th>
-            <td>2× Balanced</td>
-            <td>3,396.1 / 3,241.5 tok/s</td>
-            <td>369.59 tok/s</td>
+            <th scope="row">Gemma 4 26B-A4B<br><small>UD-Q8_K_XL · one card</small></th>
+            <td>1</td>
+            <td>—</td>
+            <td><strong>232.8</strong> (8 chats)</td>
+            <td>Lossless, no draft. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json">Test</a> (JSON)</td>
           </tr>
           <tr>
-            <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · MLA</small></th>
-            <td>1×</td>
-            <td><strong>1,089.5 tok/s</strong></td>
-            <td>92.6 tok/s</td>
-            <td rowspan="2">Lossless XMX prefill at 256 tokens. In a separate one-card code test, PromptLookup wrote 106.8 tok/s at depth 5 and matched lookup off. <a href="docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json">Raw data (JSON)</a></td>
-          </tr>
-          <tr>
-            <th scope="row">GLM-4.7-Flash<br><small>UD-Q4_K_XL · MLA</small></th>
-            <td>2×</td>
-            <td><strong>1,481.6 tok/s</strong></td>
-            <td>113.8 tok/s</td>
-          </tr>
-          <tr>
-            <th scope="row">Ternary-Bonsai-2.5-27B<br><small>PTQ1_0 · 5.8 GiB</small></th>
-            <td>1×</td>
-            <td>125.8 tok/s Lossless<br>678.3 tok/s Balanced</td>
-            <td><strong>43.9 tok/s</strong> Lossless with MTP=3</td>
-            <td>MTP matched plain decode. A later 256-token test used XMX for lossy Balanced prefill. Raw data (JSON): <a href="docs/release-notes/arcane-v1.6w-mla-bonsai-receipts.json">decode</a>, <a href="docs/release-notes/arcane-v1.6y-ptq1-xmx-serving-receipts.json">prefill</a></td>
-          </tr>
-          <tr>
-            <th scope="row">LFM3-1.7B<br><small>NVFP4 · PromptLookup</small></th>
-            <td>1×</td>
-            <td>Not measured</td>
-            <td>199.6 tok/s on code<br>137.8 tok/s on refactoring</td>
-            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L631">Two Lossless examples</a> with <code>--lookup 5</code>. All 129 tokens matched on each task.</td>
+            <th scope="row">DeepSeek V4.1 Flash 1214<br><small>UD-IQ2_XXS · one copy</small></th>
+            <td>6</td>
+            <td>—</td>
+            <td><strong>1,248.6</strong> (128 chats)</td>
+            <td>Balanced, 4-bit KV, no draft. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave38.md">Test</a></td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p>For four-card Qwen3.8-27B, the card-to-card transfer test compared two P2P paths on code and math prompts. The standard path averaged 122.62 tok/s with Q4_K_M and MTP in Lossless mode. <a href="docs/release-notes/arcane-v1.6t-p2p-push-receipts.json">Raw data (JSON)</a></p>
     </details>
     <details class="result-drawer" id="context">
       <summary>Long prompts: tested context sizes</summary>
@@ -742,7 +786,7 @@ b70 ui</pre>
       <li><strong>Inkling-2-Mini:</strong> 512K on one card</li>
       <li><strong>LFM3-1.7B NVFP4:</strong> 256K on one card, <a href="https://github.com/steveseguin/b70-optimization-lab/issues/212">using 1.23 GiB</a></li>
     </ul>
-    <p>In a full 128,000-token test, four cards running Qwen4 XeBit4 with DFlash-2 wrote at <strong>412.5 tok/s</strong> in Lossless mode. <a href="docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json">Raw data (JSON)</a></p>
+    <p>Two tests did fill the window. Muse Glimmer 1.5 (UD-Q5_K_XL, one card) read a 262K-token prompt at <strong>469.5 tok/s</strong> in Lossless mode and 962.0 in Balanced with 8-bit KV. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">Test</a>. Qwen4 XeBit4 on one card read 31,421 tokens at <strong>7,239.8 tok/s</strong> in Balanced mode. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/w26g-issue595-sparse-qsa-qual.json">Test data (JSON)</a></p>
     </details>
   </section>
 
@@ -779,8 +823,6 @@ b70 ui</pre>
   const field = key => document.getElementById(`cfg-${key}`);
   const set = (key, text) => { field(key).textContent = text; };
   const choice = name => field('builder').querySelector(`input[name="${name}"]:checked`).value;
-  const tracker = 'https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md';
-  const notes = 'docs/release-notes/arcane-v1.6';
   const video = 'Images + video';
   const images = 'Images';
   // GiB per copy, before sharding. Catalog file sizes are proxies, not allocations.
@@ -789,11 +831,11 @@ b70 ui</pre>
     qwen4: {name:'Qwen4-35B-A3B', media:video, weights:{
       ud4:{label:'UD-Q4_K_XL', gib:23.02, id:'qwen4-35b-a3b', file:'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
         basis:'The first shard is 23 GiB. The second holds a streamed embedding table.'},
-      xebit4:{label:'XeBit4', gib:20.17, file:'Qwen4-35B-A3B-XeBit4',
+      xebit4:{label:'XeBit4', gib:20.17, id:'qwen4-35b-a3b-xebit4', file:'Qwen4-35B-A3B-XeBit4',
         basis:'The XeBit4 estimate uses the lab’s 20.17 GiB single-card footprint with DFlash-2 and 256K configured as a rough budget.'},
-      iq3:{label:'GSQ-RCO-IQ3_S', gib:16.77, file:'Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf',
+      iq3:{label:'GSQ-RCO-IQ3_S', gib:16.77, id:'qwen4-35b-a3b-gsq-rco-iq3-s', file:'Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf',
         basis:'The IQ3_S estimate uses the lab’s 16.77 GiB single-card footprint with DFlash-2.'},
-      bf16:{label:'BF16', gib:66, file:'Qwen4-35B-A3B-BF16',
+      bf16:{label:'BF16', gib:66, id:'qwen4-35b-a3b-bf16', file:'Qwen4-35B-A3B-BF16',
         basis:'The 105 GiB BF16 checkpoint includes roughly 39 GiB of streamed embeddings. Allow space for the full download.'}
     }},
     inkling: {name:'Inkling-2-Mini', media:images, weights:{
@@ -801,7 +843,17 @@ b70 ui</pre>
         basis:'One mixed GGUF contains NVFP4 experts and IQ4_XS weights.'}
     }},
     qwen38: {name:'Qwen3.8-27B', media:video, draft:'mtp-Qwen3.8-27B-Q4_0.gguf', weights:{
-      qwen38:{label:'Q4_K_M', gib:17.67, id:'qwen3.8-27b-q4km', file:'Qwen3.8-27B-Q4_K_M.gguf'}
+      qwen38:{label:'UD-Q4_K_M', gib:15.43, id:'qwen3.8-27b-q4km', file:'Qwen3.8-27B-UD-Q4_K_M.gguf'},
+      qwen38q8:{label:'Q8_0', gib:27.05, id:'qwen3.8-27b-q8', file:'Qwen3.8-27B-Q8_0.gguf'}
+    }},
+    muse: {name:'Muse-Glimmer-1.5-30B', media:images, weights:{
+      muse:{label:'INT4 Q4_K', gib:14.61, id:'muse-glimmer-1.5-30b', file:'Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf'}
+    }},
+    ornith: {name:'Ornith-1.5-35B-A3B', media:images, weights:{
+      ornith:{label:'Q4_K_M', gib:20.22, id:'ornith-1.5-35b-a3b-q4-k-m', file:'Ornith-1.5-35B-Q4_K_M.gguf'}
+    }},
+    minicpm: {name:'MiniCPM5-2B', weights:{
+      minicpm:{label:'Q4_K_M', gib:1.45, id:'minicpm5-2b', file:'MiniCPM5-2B-Q4_K_M.gguf'}
     }},
     'qwen35-4': {name:'Qwen3.5-4B', media:video, weights:{
       q4km:{label:'Q4_K_M', gib:2.92, id:'qwen3.5-4b', file:'Qwen3.5-4B-Q4_K_M.gguf'}
@@ -822,7 +874,8 @@ b70 ui</pre>
       lfm3:{label:'NVFP4', gib:1.19, id:'lfm3-1.7b', file:'LFM3-1.7B-NVFP4.gguf'}
     }},
     bonsai: {name:'Ternary-Bonsai-2.5-27B', single:true, weights:{
-      bonsai:{label:'PTQ1_0', gib:5.8, id:'ternary-bonsai-2.5-27b', file:'Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf'}
+      bonsai:{label:'PTQ1_0', gib:12.62, id:'ternary-bonsai-2.5-27b', file:'Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf',
+        basis:'The file is 5.8 GiB, but Arcane unpacks it to about 12.6 GiB on the card so it runs faster.'}
     }},
     gemma: {name:'Gemma-4-26B-A4B', draft:'gemma-4-26B-A4B-it-Q4_0-MTP.gguf', weights:{
       gemma:{label:'UD-Q8_K_XL', gib:25.74, id:'gemma-4-26b-a4b', file:'gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf'}
@@ -836,8 +889,8 @@ b70 ui</pre>
     field('quant').disabled = options.length === 1;
   }
 
-  // Read the two static tables so their accessible, script-free values stay authoritative.
-  function showBenchmark(model, quant, cards, quality, replicas, usingMTP) {
+  // Read the static speed table so its accessible, script-free values stay authoritative.
+  function showBenchmark(quant, cards, quality, replicas) {
     const rates = field('rates');
     rates.replaceChildren();
     function rate(value, label) {
@@ -852,62 +905,17 @@ b70 ui</pre>
       field('source').href = href;
       set('scope', scope);
     }
-    const release = document.querySelector(`[data-release="${quant}-${cards}"]`);
-    const flash = document.querySelector(`[data-flashmla="${cards}-${quality}"]`);
-    const lossless = quality === 'lossless';
-    if (replicas === 1 && release) {
-      const column = {lossless:3, balanced:4, speed:5}[quality];
-      const decode = release.cells[column].textContent.trim();
-      if (decode !== '—') {
-        rate(decode, 'decode');
-        if (lossless) rate(release.cells[2].textContent, 'prefill');
-        const draft = model === 'inkling' || model === 'qwen4' ? 'DFlash-2' : 'MTP depth 3';
-        const difference = usingMTP ? ' The MTP command below uses a different drafter.' : '';
-        return source('v2.0 results', '#release-results',
-          `${draft} · Mean of three short prompts, 256 output tokens each.${difference}`);
-      }
-    }
-    if (model === 'glm' && flash) {
-      rate(flash.cells[3].textContent.split(' ')[0], 'decode');
-      const [p256, p1024] = flash.cells[2].textContent.split(' tok/s')[0].split(' / ');
-      rate(p256, 'prefill');
-      return source('Lab results', '#lab-results',
-        `PromptLookup depth 5 · 256 input tokens. Prefill at 1,024 tokens reached ${p1024} tok/s.`);
-    }
-    if (model === 'coder' && lossless && cards <= 4) {
-      rate({1:'150.73', 2:'175.19', 4:'208.35'}[cards], 'decode');
-      return source('Lab test ↗', tracker + '#L596', 'Plain decode · 128 tokens matched across 1, 2 and 4 cards.');
-    }
-    if (model === 'inkling' && cards === 2 && quality !== 'speed') {
-      rate(lossless ? '251.48' : '285.61', 'decode');
-      return source('Raw data (JSON) ↗', notes + 'x-qwen4-ink-p2p-receipts.json',
-        `DFlash-2 · Two-card transfer test with ESIMD ${lossless ? 'off' : 'on'}.`);
-    }
-    if (model === 'qwen38' && cards === 4 && lossless) {
-      rate('122.62', 'decode');
-      return source('Lab results', '#lab-results', 'MTP · Code and math mean, P2P push off.');
-    }
-    if (model === 'bonsai' && cards === 1 && quality !== 'speed') {
-      rate(lossless ? '43.89' : '38.91', 'decode');
-      rate(lossless ? '127.8' : '678.3', 'prefill');
-      return source('Lab results', '#lab-results',
-        'Embedded MTP depth 3 · 256 input tokens for prefill.');
-    }
-    if (cards === 1 && lossless && (model === 'lfm2' || model === 'qwen35-4')) {
-      rate(model === 'lfm2' ? '219.5' : '120.37', 'decode');
-      return source('Raw data (JSON) ↗', notes + 's-vit-gdn-receipts.json',
-        'Vision test with a 1024 × 1024 table image and XMX. Requires a matching projector.');
-    }
-    if (cards === 1 && lossless && model === 'lfm3') {
-      rate('199.6', 'on code');
-      rate('137.78', 'on refactoring');
-      return source('Lab test ↗', tracker + '#L631', 'PromptLookup depth 5 · Two decode tests, 129 matching tokens each.');
+    const row = replicas === 1 && document.querySelector(`[data-speed="${quant}-${cards}"]`);
+    const speed = row && row.cells[{lossless:3, balanced:4, speed:5}[quality]].textContent.trim();
+    if (speed && speed !== '—') {
+      rate(speed, 'decode');
+      const test = row.cells[6].querySelector('a');
+      return source('Test details ↗', test.href, `${row.querySelector('small').textContent} · ${test.textContent}`);
     }
     set('rates', 'No matching measurement');
     source('Browse tests →', '#release-results', replicas > 1
-      ? 'Replica throughput is unmeasured. Single-copy results apply to a different layout.'
-      : quant === 'bf16' ? 'The v2.0 sweep skipped BF16.'
-        : 'No rate is listed for this combination of weights, cards and quality.');
+      ? 'We have no one-chat test of several copies. See “Many chats at once”.'
+      : 'We have no recent speed for this combination of weights, cards and quality.');
   }
 
   function showClient(client, id) {
@@ -956,7 +964,7 @@ claude --model ${id}`);
     if (model === 'qwen4') {
       if (override) return ['1207 MTP · depth 3', '--mtp 3 --mtp-weights "$HOME/models/Qwen4-35B-A3B-MTP-1207"'];
       if (direct) return ['DFlash-2 + DDTree when eligible', '--dflash "$HOME/models/Qwen4-35B-A3B-Dflash2" --spec 7'];
-      return ['Built-in MTP · depth 2', '--mtp 2'];
+      return ['DFlash-2 · picked up automatically', ''];
     }
     if (model === 'inkling') {
       const drafter = 'dflash2-Inkling-2-Mini-Q8_0.gguf';
@@ -964,6 +972,15 @@ claude --model ${id}`);
       if (copies > 1) return ['DFlash-2 · depth 7', `--draft "\${B70_HOME:-$HOME/.local/share/b70}/models/unsloth--Inkling-2-Mini-GGUF/${drafter}"`];
       return ['DFlash-2 · auto with installed drafter', ''];
     }
+    const pulled = '${B70_HOME:-$HOME/.local/share/b70}/models/';
+    if (model === 'muse') {
+      const drafter = 'dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf';
+      return ['DFlash-2', direct ? `--draft "$HOME/models/${drafter}"`
+        : `--draft "${pulled}meta-models--Muse-Glimmer-1.5-30B-GGUF/${drafter}"`];
+    }
+    if (model === 'qwen38' && !direct) return ['MTP · depth 3', `--draft "${pulled}unsloth--Qwen3.8-27B-GGUF/${family.draft}" --mtp 3`];
+    if (model === 'ornith') return ['Embedded MTP · depth 2', '--mtp 2'];
+    if (model === 'minicpm') return ['Plain decode', ''];
     if (family.draft) return ['MTP · separate Q4_0 head', `--draft "$HOME/models/${family.draft}" ${direct ? '--spec' : '--mtp'} 3`];
     if (model === 'bonsai') return ['Embedded MTP · depth 3', '--mtp 3'];
     if (family.lookup) return ['PromptLookup · depth 5', '--lookup 5'];
@@ -988,7 +1005,7 @@ claude --model ${id}`);
       field('build').href = direct ? '#universal-release' : '#cli-install';
     }
     if (direct || !weight.id || flags.includes('$HOME/models/')) needs.push('Put the listed files or folders in ~/models.');
-    if (quant === 'xebit4') needs.push('Include ngram_bf16.gguf inside the XeBit4 folder.');
+    if (quant === 'xebit4' && direct) needs.push('Include ngram_int8_row128.bin inside the XeBit4 folder.');
     if ((direct || !weight.id) && weight.file.includes('00001-of-00002')) needs.push('Keep both shards together.');
     if (model === 'inkling' && copies > 1) needs.push('Use the DFlash-2 file from the default b70 pull location.');
     if (model === 'lfm2' && !direct) needs.push('Use the dashboard to send images.');
@@ -1001,7 +1018,7 @@ claude --model ${id}`);
       // The bundle carries its own SYCL libraries; the binary needs this path to find them.
       const binary = source ? 'arcane/build/arcane' : 'LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane';
       parts.push(`${binary} --model ${local}`, `--cards ${cards} --ctx 8192 --mode ${quality}`);
-      if (quant === 'xebit4') parts.push('--ple "$HOME/models/Qwen4-35B-A3B-XeBit4/ngram_bf16.gguf"');
+      if (quant === 'xebit4') parts.push('--ple "$HOME/models/Qwen4-35B-A3B-XeBit4/ngram_int8_row128.bin"');
       if (flags) parts.push(flags);
       parts.push('--temp 0 --gen 256 --chat "What causes a solar eclipse?"');
     } else {
@@ -1011,7 +1028,7 @@ claude --model ${id}`);
       if (flags) parts.push(flags);
       parts.push('--port 8001 -d');
     }
-    const pullFlags = source ? ' \\\n  --no-engine' + (model === 'lfm2' ? ' --vision' : '') : '';
+    const pullFlags = model === 'lfm2' ? ' --vision' : '';
     const pull = !direct && weight.id ? `b70 pull ${weight.id}${pullFlags} &&\n` : '';
     set('command', pull + parts.join(' \\\n  '));
     showClient(client, id);
@@ -1032,8 +1049,8 @@ claude --model ${id}`);
     if (override) query.set('mtp', '1207');
     field('link').href = `downloads.html?${query}#configurator`;
 
-    // The CLI caps single-worker TP at four and uses one rank per Gemma replica.
-    const single = family.single || (model === 'gemma' && !direct);
+    // The CLI caps single-worker TP at four.
+    const single = family.single;
     const ranks = single || (model === 'inkling' && cards === 6) ? 1 : cards === 6 ? 2 : cards;
     const copies = cards / ranks;
     // Round the model budget up once so the displayed split always totals 32 GiB.
@@ -1041,7 +1058,7 @@ claude --model ${id}`);
     const remaining = 32 - budget;
     const tooBig = remaining < 0;
     const lossy = quality !== 'lossless';
-    const kv = lossy && model !== 'inkling' ? 'Q8_0' : 'FP16';
+    const kv = lossy && !['inkling', 'muse'].includes(model) ? 'Q8_0' : 'FP16';
     set('fidelity', lossy ? `Lossy · ${kv} KV. Answers can change.` : 'FP16 KV · Verified drafts at the chosen precision.');
     field('fidelity').toggleAttribute('data-warning', lossy);
     set('fit', `${tooBig ? 'Over capacity' : 'Likely fits'} · ${budget.toFixed(1)} / 32 GiB`);
@@ -1065,7 +1082,7 @@ claude --model ${id}`);
     set('cache', model === 'inkling'
       ? 'Inkling uses its own snapshots instead.'
       : 'Single-slot text servers can reuse prefixes in host RAM. Each replica keeps a separate cache.');
-    showBenchmark(model, quant, cards, quality, copies, model === 'qwen4' && (!direct || override));
+    showBenchmark(quant, cards, quality, copies);
 
     // Never emit a launch that silently drops cards or substitutes a different mode.
     function unavailable(reason, fix, target) {

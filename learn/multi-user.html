@@ -67,7 +67,8 @@
     <strong>On this page</strong>
     <a href="#reading">Throughput and latency</a>
     <a href="#slots">Slots and replicas</a>
-    <a href="#measured">One-card sweep</a>
+    <a href="#arcane-measured">Many chats on Arcane</a>
+    <a href="#measured">Older one-card sweep</a>
     <a href="#qwen38-int4">Two-card sweep</a>
     <a href="#identity-kernel">Check the answers</a>
   </aside>
@@ -90,9 +91,21 @@
       <tr><th scope="row" data-label="Goal">Split one model</th><td data-label="Option"><code>--cards 0,1</code></td><td data-label="What to check">Check the <a href="runtimes.html#multi-gpu">transfer path</a> and memory use on both cards.</td></tr>
     </tbody>
   </table></div>
-  <p>Inkling-2-Mini’s wide path supports up to 32 plain text slots on one card. Its single-sequence path supports DFlash-2 and multi-card splits. Check the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">model limits</a> before combining flags.</p>
+  <p>Inkling-2-Mini takes up to 32 text slots on one card. On Inkling, add <code>--profile concurrent</code> to use slots or replicas. Muse Glimmer 1.5 takes 2 to 8 text slots on one card, without a draft. Check the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">model limits</a> before combining flags.</p>
 
-  <h2 id="measured">One B70 serving up to 64 requests</h2>
+  <h2 id="arcane-measured">Many chats on Arcane</h2>
+  <p>Total decode speed for everyone, with one copy of the model on each card. All tests are Balanced, which is lossy.</p>
+  <div class="scroller" role="region" aria-label="Arcane decode with many chats at once" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Model</th><th scope="col">Cards</th><th scope="col">Chats</th><th scope="col">Total tok/s</th></tr></thead>
+    <tbody>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-wave2an.md">Muse Glimmer 1.5 UD-Q5_K_XL</a></td><td>1</td><td>8</td><td>195.2</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md">Inkling-2-Mini UD-IQ4_XS</a></td><td>1</td><td>32</td><td>986.3</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/qwen4-wave42.md">Qwen4 XeBit4, different 2K prompts</a></td><td>6</td><td>48</td><td>1,879.6</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave25s.md">Qwen4 XeBit4, shared 2K prompt</a></td><td>6</td><td>192</td><td>4,015.1</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="measured">An older sweep: one B70 serving up to 64 requests</h2>
   <p>In August 2026 the lab ran Qwen3.6-35B-A3B AutoRound INT4 in vLLM XPU. Each request had 128 input tokens and 1,024 forced output tokens. The engine used greedy decoding with prefix caching off. The table shows two-run means, counting tokens after the first, and the number of identical answers across repeats.</p>
   <div class="scroller" role="region" aria-label="Qwen3.6 on one B70, experimental vLLM aggregate and derived rates" tabindex="0"><table class="data stack">
     <thead><tr><th scope="col">Requests</th><th scope="col">Total tok/s</th><th scope="col">Mean per user (tok/s)</th><th scope="col">Exact repeats</th></tr></thead>
@@ -153,7 +166,7 @@
 <section class="related">
   <h2>Keep reading</h2>
   <div class="related-grid">
-      <a href="context-length.html"><b>Context length →</b><span>Tell a configured window from a filled prompt and read the 128K chart.</span></a>
+      <a href="context-length.html"><b>Context length →</b><span>Tell a configured window from a filled prompt and see speeds up to 262K tokens.</span></a>
       <a href="speculative-methods.html"><b>Speculative decoding →</b><span>Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.</span></a>
       <a href="host-tuning.html"><b>Host tuning →</b><span>Look for delays between CPU submissions and GPU work on your machine.</span></a>
   </div>

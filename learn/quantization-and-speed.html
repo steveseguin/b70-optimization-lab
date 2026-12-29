@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>How weight formats affect speed — neural.download</title>
-<meta name="description" content="Compare Qwen4 XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S decode on one B70 from the Arcane v2.0 release test. Learn what Lossless means for a quantized model.">
+<meta name="description" content="Compare the speed of three Muse Glimmer 1.5 weight formats on one Intel Arc Pro B70, and see why fewer bits are not always faster.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/quantization-and-speed.html">
 <meta property="og:title" content="How weight formats affect speed — neural.download">
-<meta property="og:description" content="Compare Qwen4 XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S decode on one B70 from the Arcane v2.0 release test. Learn what Lossless means for a quantized model.">
+<meta property="og:description" content="Compare the speed of three Muse Glimmer 1.5 weight formats on one Intel Arc Pro B70, and see why fewer bits are not always faster.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/quantization-and-speed.html">
 <meta name="twitter:title" content="How weight formats affect speed — neural.download">
-<meta name="twitter:description" content="Compare Qwen4 XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S decode on one B70 from the Arcane v2.0 release test. Learn what Lossless means for a quantized model.">
+<meta name="twitter:description" content="Compare the speed of three Muse Glimmer 1.5 weight formats on one Intel Arc Pro B70, and see why fewer bits are not always faster.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","name":"How weight formats affect speed","description":"Compare Qwen4 XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S decode on one B70 from the Arcane v2.0 release test. Learn what Lossless means for a quantized model.","url":"https://neural.download/learn/quantization-and-speed.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How weight formats affect speed","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"TechArticle","name":"How weight formats affect speed","description":"Compare the speed of three Muse Glimmer 1.5 weight formats on one Intel Arc Pro B70, and see why fewer bits are not always faster.","url":"https://neural.download/learn/quantization-and-speed.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How weight formats affect speed","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"How weight formats affect speed","item":"https://neural.download/learn/quantization-and-speed.html"}]}
@@ -77,14 +77,18 @@
     <li><strong>INT4, FP8 and BF16</strong> describe numeric representations. Check the scale scheme, target runtime and actual checkpoint. Ternary Bonsai uses its own <code>PTQ1_0</code> path.</li>
   </ul>
 
-  <h2 id="compare">Three Qwen4 checkpoints on one B70</h2>
-  <p>All three are Qwen4-35B-A3B with a DFlash-2 draft in Lossless mode, averaged over three short prompts. <a href="../downloads.html#release-results">Arcane v2.0 test</a></p>
-  <div class="metrics">
-    <div class="metric"><b>313.1</b><span>XeBit4 · tok/s</span></div>
-    <div class="metric"><b>250.7</b><span>UD-Q4_K_XL · tok/s</span></div>
-    <div class="metric"><b>217.7</b><span>GSQ-RCO-IQ3_S · tok/s</span></div>
-  </div>
-  <p>IQ3_S uses fewer bits but was the slowest here. Fewer bits save memory, and speed depends on how fast the GPU can unpack each format. <a href="speculative-methods.html#release">More speeds</a></p>
+  <h2 id="compare">Three Muse Glimmer files on one B70</h2>
+  <p>All three are Muse Glimmer 1.5 30B with a DFlash-2 draft, averaged over 12 prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md">Test details</a></p>
+  <div class="scroller" role="region" aria-label="Muse Glimmer decode speed by weight format" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Weights</th><th scope="col">Lossless (tok/s)</th><th scope="col">Balanced (tok/s)</th></tr></thead>
+    <tbody>
+      <tr><td>UD-Q5_K_XL</td><td>55.5</td><td>128.6</td></tr>
+      <tr><td>UD-Q4_K_XL</td><td>63.5</td><td>168.1</td></tr>
+      <tr><td>GSQ-RCO-IQ3_XXS</td><td>64.5</td><td>141.9</td></tr>
+    </tbody>
+  </table></div>
+  <p>The smallest file was not the fastest in Balanced mode, and it read an 8K prompt at only 233 tok/s in Lossless mode, against 784 for Q5. Fewer bits save memory, but speed depends on how fast the GPU can unpack each format.</p>
+  <p>On Qwen4, XeBit4 wrote at 267.3 tok/s and UD-Q4_K_XL at 224.2, both Lossless with DFlash-2 on one card. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Test details</a></p>
 
   <h2 id="quality">Keep the reference weights fixed</h2>
   <aside class="callout key"><strong class="tag">What Lossless means</strong>
