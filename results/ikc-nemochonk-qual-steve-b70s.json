@@ -1,0 +1,179 @@
+{
+  "wave": "Wave-IKC1B",
+  "date_utc": "2026-12-29",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 GiB)",
+  "base_commit": "2afd494a60",
+  "frozen_ikc_core_baseline": "2afd494a60",
+  "binary_sha256": "6719ccf7091cb09bee647c57fd73a1293859fad7dc5412d5c1e86709755161f2",
+  "toolchain": {
+    "icpx": "2026.3.0",
+    "ocloc_system": "26.44.40734.11",
+    "neo_driver": "1.18.40734+11"
+  },
+  "models": "opus=typed-l0-handles kimi=rocm+cuda-offline-profiles+1pass-fix astra=none(queued-ikc1c) carbon=trackC-pass(0/0/2)+trackB-r1-caught6p1",
+  "playbook": "no-change(qualification receipt, typed L0 handle migration, and offline ROCm/CUDA static profile parsers; zero GPU kernel changes)",
+  "tracks": {
+    "track_a_nemochonk_qual": {
+      "preflight": {
+        "available": true,
+        "block_size_bytes": 2147483648,
+        "online_blocks": 61,
+        "offline_blocks": [
+          53,
+          54,
+          56,
+          57
+        ],
+        "offline_mib": 8192,
+        "cmdline_has_badram_persistence": false,
+        "edac_mc_count": 0,
+        "ecc_detected": false,
+        "warnings": [
+          "No EDAC memory controller detected (edac_mc_count=0): host RAM is non-ECC or ECC is unreported",
+          "Offline memory blocks [53, 54, 56, 57] (4 blocks) lack boot persistence (no memmap= or badram= token on kernel cmdline); they return online after reboot"
+        ],
+        "error": ""
+      },
+      "memory55_state": "online",
+      "expected_gen128_sha256": "46ccaa3797d7d17ecd1cd49aaa3711ba3186fa8953e24fa203b8061757253e1f",
+      "clean_sha_exact_match": true,
+      "clean_decode_tok_s": [
+        65.62,
+        68.94
+      ],
+      "clean_decode_mean_tok_s": 67.28,
+      "faults_before": 4463,
+      "faults_after": 4463,
+      "total_new_gpu_faults": 0,
+      "swap_delta_kib": 93052,
+      "runs": [
+        {
+          "name": "nc_clean_r1",
+          "rc": 0,
+          "hash_ms": 1123.9,
+          "verify_ms": 972.3,
+          "integrity_ok": true,
+          "prefill_ms": 408.91,
+          "prefill_tok_s": 14.7,
+          "decode_tok": 128,
+          "decode_ms": 1935.35,
+          "decode_tok_s": 65.62,
+          "decode_meta": "[kv=f16, tp=1, slots=1, nemochonk-mtp=3, steps=49, tok/step=2.59, accept=78/146 (53.4%), mode=lossless]",
+          "tokens_line_sha256": "46ccaa3797d7d17ecd1cd49aaa3711ba3186fa8953e24fa203b8061757253e1f",
+          "load_s": 293.44,
+          "card_banner": "[nemochonk] card 0: 29.39 GiB on the card, 44.62 GiB of MXFP4 experts in host RAM, staging 2 x 10 experts (64 MiB), kv=f16 xetile16=1 prefetch=1 direct_dma=1 cache_slots=7156 mtp=3 hnorm_post=1 q8_fast=1 shadow=2 gdp_fuse=1 ram_interleave=0 async_h2d=1 l0_h2d=1 q8_fuse=1 batched_argmax=1 down_retile=0 hc_fuse=1 fast_route=1 q8_v2=1 gdp_v2=1 hc_v2=1 h2d_pipelined=1 ram_integrity=1 ram_verify_h2d=0",
+          "expert_cache_banner": "[nemochonk] expert cache: 22810 MiB, 49.9% of the experts, advise=1 prewarm=ram",
+          "prof_summary_lines": [],
+          "new_gpu_faults": 0,
+          "swap_delta_kib": 66300,
+          "mem_avail_before_mib": 109618
+        },
+        {
+          "name": "nc_clean_r2",
+          "rc": 0,
+          "hash_ms": 698.0,
+          "verify_ms": 695.1,
+          "integrity_ok": true,
+          "prefill_ms": 358.96,
+          "prefill_tok_s": 16.7,
+          "decode_tok": 128,
+          "decode_ms": 1842.16,
+          "decode_tok_s": 68.94,
+          "decode_meta": "[kv=f16, tp=1, slots=1, nemochonk-mtp=3, steps=49, tok/step=2.59, accept=78/146 (53.4%), mode=lossless]",
+          "tokens_line_sha256": "46ccaa3797d7d17ecd1cd49aaa3711ba3186fa8953e24fa203b8061757253e1f",
+          "load_s": 318.67,
+          "card_banner": "[nemochonk] card 0: 29.39 GiB on the card, 44.62 GiB of MXFP4 experts in host RAM, staging 2 x 10 experts (64 MiB), kv=f16 xetile16=1 prefetch=1 direct_dma=1 cache_slots=7156 mtp=3 hnorm_post=1 q8_fast=1 shadow=2 gdp_fuse=1 ram_interleave=0 async_h2d=1 l0_h2d=1 q8_fuse=1 batched_argmax=1 down_retile=0 hc_fuse=1 fast_route=1 q8_v2=1 gdp_v2=1 hc_v2=1 h2d_pipelined=1 ram_integrity=1 ram_verify_h2d=0",
+          "expert_cache_banner": "[nemochonk] expert cache: 22810 MiB, 49.9% of the experts, advise=1 prewarm=ram",
+          "prof_summary_lines": [],
+          "new_gpu_faults": 0,
+          "swap_delta_kib": 23404,
+          "mem_avail_before_mib": 110134
+        },
+        {
+          "name": "nc_prof_r1",
+          "rc": 0,
+          "hash_ms": 716.1,
+          "verify_ms": 713.7,
+          "integrity_ok": true,
+          "prefill_ms": 331.18,
+          "prefill_tok_s": 18.1,
+          "decode_tok": 64,
+          "decode_ms": 1482.55,
+          "decode_tok_s": 42.49,
+          "decode_meta": "[kv=f16, tp=1, slots=1, nemochonk-mtp=3, steps=30, tok/step=2.10, accept=33/85 (38.8%), mode=lossless]",
+          "tokens_line_sha256": "24e16444f288f36f2598084a30a9823bba28caab816aa5d80155acdf77fa5686",
+          "load_s": 258.08,
+          "card_banner": "[nemochonk] card 0: 29.39 GiB on the card, 44.62 GiB of MXFP4 experts in host RAM, staging 2 x 10 experts (64 MiB), kv=f16 xetile16=1 prefetch=1 direct_dma=1 cache_slots=7156 mtp=3 hnorm_post=1 q8_fast=1 shadow=2 gdp_fuse=1 ram_interleave=0 async_h2d=1 l0_h2d=1 q8_fuse=1 batched_argmax=1 down_retile=0 hc_fuse=1 fast_route=1 q8_v2=1 gdp_v2=1 hc_v2=1 h2d_pipelined=1 ram_integrity=1 ram_verify_h2d=0",
+          "expert_cache_banner": "[nemochonk] expert cache: 22810 MiB, 49.9% of the experts, advise=1 prewarm=ram",
+          "prof_summary_lines": [
+            "[B70_PROF:nemochonk_dec] moe_down                     3.811     1.815   8.81%     55.2     69.04     298.8",
+            "[B70_PROF:nemochonk_dec] gdp_prep_rec                 3.031     1.443   7.01%     96.0     31.58       0.0",
+            "[B70_PROF:nemochonk_dec] hc                           2.849     1.357   6.59%     74.0     38.50       0.0",
+            "[B70_PROF:nemochonk_dec] moe_up                       2.617     1.246   6.05%     55.2     47.41     435.1",
+            "[B70_PROF:nemochonk_dec] mtp_draft                    2.035     0.969   4.71%    103.9     19.59       0.0",
+            "[B70_PROF:nemochonk_dec] head                         1.986     0.946   4.59%      3.0    662.06       0.0",
+            "[B70_PROF:nemochonk_dec] shexp                        1.855     0.883   4.29%     56.0     33.13       0.0",
+            "[B70_PROF:nemochonk_dec] moe_pack_xetile16            1.373     0.654   3.18%     27.2     50.48     295.6",
+            "[B70_PROF:nemochonk_dec] router_route                 0.835     0.397   1.93%     56.0     14.91       0.0",
+            "[B70_PROF:nemochonk_dec] moe_sum_norm                 0.259     0.123   0.60%     84.0      3.08       0.0",
+            "[B70_PROF:nemochonk_dec] mqa                          0.193     0.092   0.45%     32.0      6.04       0.0",
+            "[B70_PROF:nemochonk_dec] mtp_resync                   0.138     0.066   0.32%     12.1     11.44       0.0",
+            "[B70_PROF:nemochonk_dec] gdp_rollback                 0.075     0.036   0.17%      1.7     43.05       0.0",
+            "[B70_PROF:nemochonk_dec] moe_tables                   0.050     0.024   0.11%     28.0      1.77       0.5",
+            "[B70_PROF:nemochonk_dec] dsa_score_topk               0.018     0.009   0.04%      8.0      2.30       0.0",
+            "[B70_PROF:nemochonk_dec] embed                        0.002     0.001   0.01%      1.0      2.18       0.0",
+            "[B70_PROF:nemochonk_dec:host] host_bucket                ms/step    ms/tok call/stp   us/call",
+            "[B70_PROF:nemochonk_dec:host] verify_target               39.690    18.900      1.0  41058.48",
+            "[B70_PROF:nemochonk_dec:host] h2d_submit                  24.563    11.697     27.2    903.04",
+            "[B70_PROF:nemochonk_dec:host] h2d_wait                    19.203     9.144     27.2    705.98",
+            "[B70_PROF:nemochonk_dec:host] h2d_ids                      3.701     1.762     28.0    132.17",
+            "[B70_PROF:nemochonk_dec:host] mtp_draft                    2.400     1.143      1.0   2482.29",
+            "[B70_PROF:nemochonk_dec:host] routed_wait                  0.749     0.357     28.0     26.75",
+            "[B70_PROF:nemochonk_dec:host] mtp_resync                   0.285     0.136      1.0    284.85",
+            "[B70_PROF:nemochonk_dec:host] h2d_half_wait                0.118     0.056     27.2      4.35",
+            "[B70_PROF:nemochonk_dec:host] cache_lookup                 0.048     0.023     28.0      1.73",
+            "[B70_PROF:nemochonk_dec:host] gdp_rollback                 0.039     0.019      0.9     45.39",
+            "[B70_PROF:nemochonk_dec:gaps] Top GPU idle gaps between consecutive events:",
+            "[B70_PROF:nemochonk_dec:gaps]   moe_down -> moe_pack_xetile16                  13.364 ms/step ( 22.5/step,  593.96 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   moe_sum_norm -> hc                              0.377 ms/step ( 19.1/step,   19.72 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   mtp_draft -> mtp_draft                          0.315 ms/step ( 21.3/step,   14.80 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   moe_sum_norm -> dense_q8_gemm                   0.192 ms/step ( 14.4/step,   13.38 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   dense_q8_gemm -> moe_sum_norm                   0.156 ms/step ( 16.3/step,    9.55 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   shexp -> moe_tables                             0.105 ms/step ( 28.0/step,    3.77 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   moe_up -> moe_down                              0.101 ms/step ( 12.4/step,    8.14 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   mtp_resync -> mtp_resync                        0.099 ms/step (  5.8/step,   17.05 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   moe_sum_norm -> moe_sum_norm                    0.098 ms/step ( 11.2/step,    8.82 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   mqa -> dense_q8_gemm                            0.076 ms/step (  6.0/step,   12.65 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   gdp_prep_rec -> gdp_prep_rec                    0.074 ms/step (  0.3/step,  220.97 us avg)",
+            "[B70_PROF:nemochonk_dec:gaps]   moe_tables -> moe_up                            0.057 ms/step ( 28.0/step,    2.03 us avg)"
+          ],
+          "new_gpu_faults": 0,
+          "swap_delta_kib": 3348,
+          "mem_avail_before_mib": 111074
+        }
+      ]
+    },
+    "track_b_offline_profiles": {
+      "profiles": [
+        "tools/ikc/profiles/amd-rocm",
+        "tools/ikc/profiles/nvidia-cuda"
+      ],
+      "status": "offline-static-only",
+      "core_edits": 0,
+      "fixtures_dir": "arcane/tests/ikc_profiles/",
+      "tests": "test_ikc_offline_profiles 34/34 PASS, test_ikc_multi_profile_default 6/6 PASS, test_ikc_lints 12/12 PASS, lint_core 0 errors, ikc.pyz < 5 MB",
+      "audit": "Carbon Pro 1d4dc6b8 caught 6 P1s -> all 6 fixed in Kimi 1-pass fix (task-25793 EXIT=0, per 1-review + 1-fix-pass cap)"
+    },
+    "track_c_typed_l0_handles": {
+      "files": [
+        "arcane/include/tier_b/arcane_tier_b_v0.h",
+        "arcane/src/tier_b/arcane_tier_b_v0.cpp",
+        "arcane/tests/test_ikc_phase0a_cpp_negatives.cpp",
+        "arcane/tests/tier_b/test_tier_b_facade_cpu.cpp"
+      ],
+      "checks": "gcc C99 PASS, gcc C11 -fshort-enums PASS, swapped (device, context) compile-fail PASS (C99/C11/C++20), test_tier_b_facade_cpu 36384/0 PASS (ASan+UBSan), test_ikc_phase0a_cpp_negatives 4019/0 PASS (nosan + ASan+UBSan)",
+      "audit": "Carbon Pro e4c78a31 PASS (P0=0, P1=0, P2=2)"
+    }
+  }
+}

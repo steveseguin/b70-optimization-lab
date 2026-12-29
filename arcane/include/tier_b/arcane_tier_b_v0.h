@@ -152,12 +152,11 @@ ARCANE_TB_API arcane_tb_status_t arcane_tb_zebin_check(const uint8_t* zebin, siz
                                                        uint32_t* out_kernels);
 
 /* Runs arcane_tb_zebin_check, creates the Level Zero module and checks each kernel's driver-reported properties.
- * ze_context and ze_device are a ze_context_handle_t and a ze_device_handle_t; Level Zero must be initialised.
- * TODO(experimental ABI migration): these opaque void* ze_context / ze_device handles must migrate to typed L0
- * handles (ze_context_handle_t / ze_device_handle_t) before Tier B leaves @status: experimental.
+ * Level Zero must be initialised, and device must belong to the driver of context.
  * Neither `ops` nor `zebin` is referenced after the call. On failure *out_module is NULL. */
-ARCANE_TB_API arcane_tb_status_t arcane_tb_module_create(const arcane_tb_l0_ops_t* ops_or_null, void* ze_context,
-                                                         void* ze_device, const uint8_t* zebin, size_t zebin_bytes,
+ARCANE_TB_API arcane_tb_status_t arcane_tb_module_create(const arcane_tb_l0_ops_t* ops_or_null,
+                                                         ze_context_handle_t context, ze_device_handle_t device,
+                                                         const uint8_t* zebin, size_t zebin_bytes,
                                                          arcane_tb_module_t** out_module);
 
 ARCANE_TB_API arcane_tb_status_t arcane_tb_module_kernels(const arcane_tb_module_t* module, uint32_t* out_kernels);

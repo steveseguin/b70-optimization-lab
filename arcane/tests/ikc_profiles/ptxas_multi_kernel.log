@@ -1,0 +1,13 @@
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'k_clean_first' for 'sm_80'
+ptxas info    : Function properties for k_clean_first
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 0 bytes smem
+ptxas info    : Compiling entry function 'k_spill_middle' for 'sm_80'
+ptxas info    : Function properties for k_spill_middle
+    32 bytes stack frame, 48 bytes spill stores, 16 bytes spill loads
+ptxas info    : Used 255 registers, 256 bytes smem
+ptxas info    : Compiling entry function 'k_clean_last' for 'sm_80'
+ptxas info    : Function properties for k_clean_last
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, 0 bytes smem

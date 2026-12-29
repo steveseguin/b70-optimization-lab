@@ -370,6 +370,8 @@ std::string replaced(std::string s, const std::string& from, const std::string& 
 
 Context ctx, other_ctx;
 Device dev, other_dev;
+const ze_context_handle_t ze_ctx = to<ze_context_handle_t>(&ctx);
+const ze_device_handle_t ze_dev = to<ze_device_handle_t>(&dev);
 Pool pool{&ctx}, foreign_pool{&other_ctx};
 std::deque<std::vector<float>> storage;
 
@@ -385,7 +387,7 @@ float* usm(size_t floats, ze_memory_type_t type = ZE_MEMORY_TYPE_DEVICE, Context
 arcane_tb_module_t* make_module(std::initializer_list<Op> ops) {
     const std::vector<uint8_t> z = zebin(ze_info(ops));
     arcane_tb_module_t* m = nullptr;
-    EXPECT(arcane_tb_module_create(&kOpsTable, &ctx, &dev, z.data(), z.size(), &m), ARCANE_TB_OK);
+    EXPECT(arcane_tb_module_create(&kOpsTable, ze_ctx, ze_dev, z.data(), z.size(), &m), ARCANE_TB_OK);
     return m;
 }
 // The full set, in the two images the compiler makes.
@@ -905,15 +907,15 @@ void test_module() {
     arcane_tb_module_t* m = junk;
     const auto create = [&](const arcane_tb_l0_ops_t* ops) {
         m = junk;
-        return arcane_tb_module_create(ops, &ctx, &dev, z.data(), z.size(), &m);
+        return arcane_tb_module_create(ops, ze_ctx, ze_dev, z.data(), z.size(), &m);
     };
-    EXPECT(arcane_tb_module_create(&kOpsTable, &ctx, &dev, z.data(), z.size(), nullptr), ARCANE_TB_ERR_INVALID_ARG);
-    EXPECT(arcane_tb_module_create(&kOpsTable, nullptr, &dev, z.data(), z.size(), &m), ARCANE_TB_ERR_INVALID_ARG);
+    EXPECT(arcane_tb_module_create(&kOpsTable, ze_ctx, ze_dev, z.data(), z.size(), nullptr), ARCANE_TB_ERR_INVALID_ARG);
+    EXPECT(arcane_tb_module_create(&kOpsTable, nullptr, ze_dev, z.data(), z.size(), &m), ARCANE_TB_ERR_INVALID_ARG);
     CHECK(m == nullptr);
-    EXPECT(arcane_tb_module_create(&kOpsTable, &ctx, nullptr, z.data(), z.size(), &m), ARCANE_TB_ERR_INVALID_ARG);
-    EXPECT(arcane_tb_module_create(&kOpsTable, &ctx, &dev, nullptr, z.size(), &m), ARCANE_TB_ERR_INVALID_ARG);
-    EXPECT(arcane_tb_module_create(&kOpsTable, &ctx, &dev, z.data(), 0, &m), ARCANE_TB_ERR_INVALID_ARG);
-    EXPECT(arcane_tb_module_create(&kOpsTable, &ctx, &dev, z.data(), z.size() / 2, &m), ARCANE_TB_ERR_ABI_MISMATCH);
+    EXPECT(arcane_tb_module_create(&kOpsTable, ze_ctx, nullptr, z.data(), z.size(), &m), ARCANE_TB_ERR_INVALID_ARG);
+    EXPECT(arcane_tb_module_create(&kOpsTable, ze_ctx, ze_dev, nullptr, z.size(), &m), ARCANE_TB_ERR_INVALID_ARG);
+    EXPECT(arcane_tb_module_create(&kOpsTable, ze_ctx, ze_dev, z.data(), 0, &m), ARCANE_TB_ERR_INVALID_ARG);
+    EXPECT(arcane_tb_module_create(&kOpsTable, ze_ctx, ze_dev, z.data(), z.size() / 2, &m), ARCANE_TB_ERR_ABI_MISMATCH);
 
     arcane_tb_l0_ops_t ops = kOpsTable;
     ops.struct_size -= sizeof(void*);
@@ -967,14 +969,14 @@ void test_module() {
         for (const std::vector<uint8_t>* image : {&z, &z_esimd}) {
             mock.edit_properties = edit;
             m = junk;
-            EXPECT(arcane_tb_module_create(&kOpsTable, &ctx, &dev, image->data(), image->size(), &m), ARCANE_TB_ERR_ABI_MISMATCH);
+            EXPECT(arcane_tb_module_create(&kOpsTable, ze_ctx, ze_dev, image->data(), image->size(), &m), ARCANE_TB_ERR_ABI_MISMATCH);
             CHECK(m == nullptr && mock.modules.empty() && mock.kernels.empty());
         }
     mock.edit_properties = nullptr;
     const std::vector<uint8_t> mixed = zebin(ze_info({kRms, kVec, kFused}));
     mock.calls.clear();
     m = junk;
-    EXPECT(arcane_tb_module_create(&kOpsTable, &ctx, &dev, mixed.data(), mixed.size(), &m), ARCANE_TB_ERR_ABI_MISMATCH);
+    EXPECT(arcane_tb_module_create(&kOpsTable, ze_ctx, ze_dev, mixed.data(), mixed.size(), &m), ARCANE_TB_ERR_ABI_MISMATCH);
     CHECK(m == nullptr && mock.calls.empty());
 
     ops = kOpsTable;

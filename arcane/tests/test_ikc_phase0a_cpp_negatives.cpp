@@ -617,10 +617,12 @@ arcane_tb_l0_ops_t make_ops_table() {
 void test_vtable_prefix_extensible() {
     const std::vector<uint8_t> z = make_elf(full_ze_info(kRmsKind));
     int dummy_ctx = 0, dummy_dev = 0;
+    const auto context = reinterpret_cast<ze_context_handle_t>(&dummy_ctx);
+    const auto device = reinterpret_cast<ze_device_handle_t>(&dummy_dev);
     arcane_tb_l0_ops_t base = make_ops_table();
 
     arcane_tb_module_t* m = nullptr;
-    CHECK(arcane_tb_module_create(&base, &dummy_ctx, &dummy_dev, z.data(), z.size(), &m) == ARCANE_TB_OK);
+    CHECK(arcane_tb_module_create(&base, context, device, z.data(), z.size(), &m) == ARCANE_TB_OK);
     CHECK(m != nullptr);
     CHECK(arcane_tb_module_destroy(m) == ARCANE_TB_OK);
 
@@ -636,14 +638,14 @@ void test_vtable_prefix_extensible() {
     ext.future_fn_or_field0 = 0xdeadbeefdeadbeefull;
     ext.future_fn_or_field1 = 0xffffffffffffffffull;
     m = nullptr;
-    CHECK(arcane_tb_module_create(&ext.base, &dummy_ctx, &dummy_dev, z.data(), z.size(), &m) == ARCANE_TB_OK);
+    CHECK(arcane_tb_module_create(&ext.base, context, device, z.data(), z.size(), &m) == ARCANE_TB_OK);
     CHECK(m != nullptr);
     CHECK(arcane_tb_module_destroy(m) == ARCANE_TB_OK);
 
     // Also accept struct_size slightly larger than sizeof by one byte.
     ext.base.struct_size = sizeof(arcane_tb_l0_ops_t) + 1;
     m = nullptr;
-    CHECK(arcane_tb_module_create(&ext.base, &dummy_ctx, &dummy_dev, z.data(), z.size(), &m) == ARCANE_TB_OK);
+    CHECK(arcane_tb_module_create(&ext.base, context, device, z.data(), z.size(), &m) == ARCANE_TB_OK);
     CHECK(arcane_tb_module_destroy(m) == ARCANE_TB_OK);
 
     // Smaller struct_size rejected cleanly (ABI_MISMATCH), *out_module == NULL.
@@ -652,7 +654,7 @@ void test_vtable_prefix_extensible() {
         arcane_tb_l0_ops_t small = base;
         small.struct_size = small_size;
         m = nullptr;
-        CHECK(arcane_tb_module_create(&small, &dummy_ctx, &dummy_dev, z.data(), z.size(), &m) ==
+        CHECK(arcane_tb_module_create(&small, context, device, z.data(), z.size(), &m) ==
               ARCANE_TB_ERR_ABI_MISMATCH);
         CHECK(m == nullptr);
     }
@@ -663,7 +665,7 @@ void test_vtable_prefix_extensible() {
         broken.base.struct_size = sizeof(ExtendedOps);
         broken.base.zeMemGetAddressRange = nullptr;
         m = nullptr;
-        CHECK(arcane_tb_module_create(&broken.base, &dummy_ctx, &dummy_dev, z.data(), z.size(), &m) ==
+        CHECK(arcane_tb_module_create(&broken.base, context, device, z.data(), z.size(), &m) ==
               ARCANE_TB_ERR_INVALID_ARG);
         CHECK(m == nullptr);
     }

@@ -713,16 +713,16 @@ arcane_tb_status_t arcane_tb_zebin_check(const uint8_t* zebin, size_t zebin_byte
     });
 }
 
-arcane_tb_status_t arcane_tb_module_create(const arcane_tb_l0_ops_t* ops_or_null, void* ze_context, void* ze_device,
-                                           const uint8_t* zebin, size_t zebin_bytes,
+arcane_tb_status_t arcane_tb_module_create(const arcane_tb_l0_ops_t* ops_or_null, ze_context_handle_t context,
+                                           ze_device_handle_t device, const uint8_t* zebin, size_t zebin_bytes,
                                            arcane_tb_module_t** out_module) {
     if (!out_module) return ARCANE_TB_ERR_INVALID_ARG;
     *out_module = nullptr;
-    if (!ze_context || !ze_device) return ARCANE_TB_ERR_INVALID_ARG;
+    if (!context || !device) return ARCANE_TB_ERR_INVALID_ARG;
     return guarded([&] {
         auto m = std::make_unique<arcane_tb_module>();
-        m->context = static_cast<ze_context_handle_t>(ze_context);
-        m->device = static_cast<ze_device_handle_t>(ze_device);
+        m->context = context;
+        m->device = device;
         m->kernels = check_zebin(zebin, zebin_bytes);
         load_ops(*m, ops_or_null);
         m->compute_ordinals = compute_ordinals(*m);

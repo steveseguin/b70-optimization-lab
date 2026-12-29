@@ -1,5 +1,14 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-IKC1B — Live NemoChonk `95B-A7B` `steve-b70s` Qualification (`68.94 tok/s`, Exact SHA, `TOTAL_NEW_GPU_FAULTS=0`), Offline `amd-rocm`/`nvidia-cuda` Profiles (Zero Core Edits) & Typed L0 Handles (`arcane_tier_b_v0.h`):**
+  - models: opus=typed-l0-handles kimi=rocm+cuda-offline-profiles+1pass-fix astra=none(queued-ikc1c) carbon=trackC-pass(0/0/2)+trackB-r1-caught6p1
+  - playbook: no-change(qualification receipt, typed L0 handle migration, and offline ROCm/CUDA static profile parsers; zero GPU kernel changes)
+  - **Frozen Core Baseline (`2afd494a60`):** Zero edits to `tools/ikc/*.py`, `arcane/include/kernels/**`, `build_phase2_ledgers.py`, or `results/ikc-ledgers-*`.
+  - **Track A (`NemoChonk 95B-A7B`, `PREWARM=ram`, `ram_integrity=1`, `0000:43:00.0`):** `offline_blocks=[53,54,56,57]` (`memory55=online`), 2 clean `B70_PROF=0 gen=128` processes **`65.62` / `68.94 tok/s`** (mean **`67.28 tok/s`**, exact SHA `46ccaa37…`, `XXH64 ok=True`, `swap_d=+66.3/+23.4 MiB`, `faults=0`); separate `B70_PROF=1` profile (`42.49 tok/s`, `hit_rate=77.85%`, `idle_gaps=15.344 ms/step`, top gap `moe_down -> moe_pack_xetile16 = 13.364 ms/step`, `h2d_wait=19.203 ms/step`, `faults=0`).
+  - **Track B (`amd-rocm` + `nvidia-cuda` offline static profiles):** Pure stdlib parsers + 10 fixtures under `arcane/tests/ikc_profiles/` (`ikc.pyz` ~35 KB `< 5 MB`, bare `check --demo`/`scan` still default to `intel-xe`). Carbon Pro `1d4dc6b8` caught 6 P1s (BE vs LE MessagePack, `b"AMDGPU"` V3 note owner, YAML merge/hex/dup-key, `ptxas` overwrite/mixed `cuobjdump`, `ptxas fatal :`, unanchored fake-zero/`bytes lmem`); all fixed in Kimi's 1-pass fix (`test_ikc_offline_profiles 34/34`, `multi_profile_default 6/6`, `ikc_lints 12/12`, `lint_core 0`).
+  - **Track C (`arcane_tier_b_v0.h` typed L0 handles):** `ze_context_handle_t`/`ze_device_handle_t` (4 files `+28/-25`, C99/C11 `-fshort-enums` PASS, swapped-handle compile-fail PASS in C99/C11/C++20, `facade_cpu 36,384/0`, `phase0a_cpp_negatives 4,019/0`, Carbon Pro `e4c78a31` **`0/0/2 PASS`**).
+  - **Receipts:** [`results/ikc-nemochonk-qual-steve-b70s.md`](results/ikc-nemochonk-qual-steve-b70s.md) and [`results/ikc-nemochonk-qual-steve-b70s.json`](results/ikc-nemochonk-qual-steve-b70s.json).
+
 - Dec 29 (UTC) **Wave-IKC1A — `steve-b70s` NEO `40734.11` `19.75 µs/k` Launch-Latency Anomaly SOLVED + Frozen IKC Core Baseline (`tools/ikc/cli.py:33`, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=none kimi=none astra=none carbon=ikc-track1-scout(07dfaf69)
   - playbook: updated(playbook/hardware/intel-bmg-g31.md)
