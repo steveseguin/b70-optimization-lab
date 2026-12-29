@@ -255,8 +255,7 @@ def table(data, is_html):
         headers = "".join(f'<th scope="col">{c}</th>' for c in columns)
         result = ['<table class="source-table">',
                   '  <caption class="visually-hidden">Native Lossless results. Reading and generation in tokens per second. '
-                  'First token in milliseconds. 1st 100 uses the first 99 intervals; Full reply pools every generated token. '
-                  'Each model links to the 12 prompt results.</caption>',
+                  'First token in milliseconds. 1st 100 uses the first 99 intervals; Full reply pools every generated token.</caption>',
                   f'  <thead><tr>{headers}</tr></thead>', '  <tbody>']
     else:
         result = ["| " + " | ".join(columns) + " |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
@@ -277,19 +276,17 @@ def table(data, is_html):
             name = html.escape(r["model"])
             quant = html.escape(r["quant"])
             layout = f'{name} {quant}, {r["cards"]} B70' + ('s' if r["cards"] != 1 else '')
+            data = (f'JSON: <a href="{r["suite"]}" aria-label="Replies data (JSON), {layout}">replies</a>, '
+                    f'<a href="{r["quality"]}" aria-label="Checks data (JSON), {layout}">checks</a>')
             result.extend(['    <tr>',
-                           f'      <th scope="row"><a href="{r["suite"]}" aria-label="{layout}, 12 tasks">'
-                           f'{name}</a> <small>{quant}</small></th>'])
+                           f'      <th scope="row">{name} <small>{quant}</small> <small>{data}</small></th>'])
             for col, value in zip(columns[1:], metrics, strict=True):
-                if col == "Read 512":
-                    value = f'<a href="{r["quality"]}" aria-label="{value}, {layout}, prompt and answer checks">{value}</a>'
                 if col in ("1st 100", "Full reply"):
                     value = f'<strong>{value}</strong>'
                 result.append(f'      <td data-label="{col}">{value}</td>')
             result.append('    </tr>')
         else:
-            metrics[1] = f'[{metrics[1]}]({r["quality"]})'
-            result.append(f'| [{label}]({r["suite"]}) | ' + " | ".join(metrics) + " |")
+            result.append(f'| {label}<br>JSON: [replies]({r["suite"]}), [checks]({r["quality"]}) | ' + " | ".join(metrics) + " |")
     if is_html:
         result += ["  </tbody>", "</table>"]
     if any(r["gain_pct"] is None for r in rows):
@@ -297,7 +294,7 @@ def table(data, is_html):
         if any(not r["full_window"] for r in rows):
             reason.append("A dash replaces reply speeds if any task ended before 100 tokens.")
         if any(not r["answers_pass"] for r in rows):
-            reason.append("Held rows failed at least one separate answer check. Open the prompt result for details.")
+            reason.append("Held rows failed at least one separate answer check. The lab replay has the details.")
         text = " ".join(reason)
         result.append(f'<p class="source-method">{text}</p>' if is_html else "\n" + text)
     return "\n".join(result)

@@ -266,20 +266,24 @@ def render_pick(pick, rank):
     research = ' research' if pick['research'] else ''
     metrics = []
     for m in pick['metrics']:
-        # Each bar links to the source of its own value; no implied certification.
+        # The sources are linked once below the bars; no implied certification.
         width = 100 * m['value'] / m['scale']
         if width > 100:
             raise ValueError('Featured scale must include every measurement')
         metrics.append(f'<div class="pick-bar-row"><span class="pick-bar-label">{esc(m["label"])}</span>'
             f'<div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:{width:.2f}%"></div></div>'
-            f'<span class="pick-val"><a href="{GITHUB}{esc(m["evidence"])}">{m["value"]:,.{m["digits"]}f} {esc(m["unit"])}</a>'
+            f'<span class="pick-val"><b>{m["value"]:,.{m["digits"]}f} {esc(m["unit"])}</b>'
             f'<small>{esc(m["scope"])}</small></span></div>')
     if pick.get('observation'):
         label, evidence = pick['observation']
-        metrics.append(f'<p class="pick-note"><a href="{GITHUB}{esc(evidence)}">{esc(label)}</a></p>')
+        data = ' (JSON)' if evidence.endswith('.json') else ''
+        metrics.append(f'<p class="pick-note"><a href="{GITHUB}{esc(evidence)}">{esc(label)}{data}</a></p>')
     if not any(m['label'].startswith('Reads a prompt') for m in pick['metrics']) and pick['id'] not in {'ltx25-continuation-stream-b70-145f-20261010', 'minimax-h3-pruned-bf16-tp2-b70-20261004'}:
         metrics.append('<p class="pick-note">Prompt reading: not measured for this exact result.</p>')
     metrics.append(f'<p class="pick-note">{esc(pick["note"])}</p>')
+    sources = list(dict.fromkeys(m['evidence'] for m in pick['metrics']))
+    data_links = ''.join(f'<a href="{GITHUB}{esc(path)}">Raw data{f" {n}" if len(sources) > 1 else ""} (JSON)</a>'
+                         for n, path in enumerate(sources, 1))
     return f'''      <li class="pick-row{research}" data-pick-id="{esc(pick['id'])}">
         <div class="pick-head"><span class="pick-rank">{rank}</span><div>
           <p class="eyebrow">{esc(pick.get('role', 'Alternative setup'))}</p>
@@ -288,7 +292,7 @@ def render_pick(pick, rank):
           <p class="pick-why">{esc(pick['why'])}</p>
         </div></div>
         <div class="pick-bars">{''.join(metrics)}</div>
-        <div class="pick-links"><a class="button" href="{esc(pick['detail'])}">Details</a><a href="{GITHUB}{esc(pick['guide'])}">Setup guide and quality status</a></div>
+        <div class="pick-links"><a class="button" href="{esc(pick['detail'])}">Details</a><a href="{GITHUB}{esc(pick['guide'])}">Setup guide and quality status</a>{data_links}</div>
       </li>'''
 
 
