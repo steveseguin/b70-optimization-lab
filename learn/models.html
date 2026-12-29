@@ -98,14 +98,14 @@
 
   <h2 id="multimodal">Vision, video and audio</h2>
   <p><strong>Still images.</strong> A vision transformer encodes the picture. A matching projector maps it into the language model’s input. A text-only model can instead use a helper that supplies a caption or extracted text. Try the <a href="../guides.html#multimodal">multimodal cookbook</a> and check the worker’s capabilities at <code>/health</code>.</p>
-  <p>In one test, Qwen4 on two cards read the text in a 512 × 512 picture correctly. <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Test details</a></p>
+  <p>In one test, Qwen4 on two cards read the text in a 512 × 512 picture correctly. <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Raw data (JSON)</a></p>
   <div class="metrics">
     <div class="metric"><b>40 ms</b><span>Cold image encoding</span></div>
     <div class="metric"><b>87.7 ms</b><span>Prefill to first token</span></div>
     <div class="metric"><b>158.8 ms</b><span>Reply generation</span></div>
   </div>
-  <p><strong>Video.</strong> Supported Qwen models read frames in order. In a <a href="../docs/release-notes/arcane-v1.6q-video-receipts.json">four-frame test</a>, that used half as many picture tokens as separate stills, but the model got the order of events wrong. Check the answers.</p>
-  <p><strong>Audio.</strong> A speech helper turns sound into text for the model. A <a href="../docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">12-second clip</a> took about half a second. See <a href="../guides.html#audio">audio setup</a>.</p>
+  <p><strong>Video.</strong> Supported Qwen models read frames in order. In a four-frame test, that used half as many picture tokens as separate stills, but the model got the order of events wrong. Check the answers.</p>
+  <p><strong>Audio.</strong> A speech helper turns sound into text for the model. A 12-second clip took about half a second. See <a href="../guides.html#audio">audio setup</a>.</p>
   </article>
 </div>
 

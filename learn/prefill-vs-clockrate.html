@@ -75,7 +75,7 @@
   <p>Clock rate alone cannot tell you how long either phase will take. A faster compute unit can spend the same time waiting on a memory read or a CPU submission. The release tests below change software and supply no controlled frequency sweep.</p>
 
   <h2 id="shortconv">One kernel change at two prompt lengths</h2>
-  <p>We split one step of an LFM model so more of it runs at once. Answers stayed exactly the same. <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Test details</a></p>
+  <p>We split one step of an LFM model so more of it runs at once. Answers stayed exactly the same. <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Raw data (JSON)</a></p>
   <div class="scroller" role="region" aria-label="Prefill time before and after the change" tabindex="0"><table class="data">
     <thead><tr><th scope="col">Prompt tokens</th><th scope="col">Before</th><th scope="col">After</th><th scope="col">New prefill (tok/s)</th></tr></thead>
     <tbody>
@@ -92,7 +92,7 @@
     <li><strong>Only slow on several cards.</strong> Check <a href="runtimes.html#multi-gpu">peer access</a> and <a href="host-tuning.html">host submission delays</a>.</li>
   </ul>
   <aside class="callout key"><strong class="tag">A useful counterexample</strong>
-    <p>In the <a href="../docs/release-notes/arcane-v1.6v-xebit4-ink-dpas-receipts.json">XeBit4 check</a>, the four-card fused path cut Qwen4 prefill from 7.50 to 6.88 ms at 512 tokens. At 2,048 tokens it went from 293.87 to 295.55 ms. The short test alone would have pointed to the wrong choice for longer inputs.</p>
+    <p>In the XeBit4 check, the four-card fused path cut Qwen4 prefill from 7.50 to 6.88 ms at 512 tokens. At 2,048 tokens it went from 293.87 to 295.55 ms. The short test alone would have pointed to the wrong choice for longer inputs.</p>
   </aside>
   </article>
 </div>

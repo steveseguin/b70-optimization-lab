@@ -84,7 +84,7 @@
 xpu-smi config --device 0</code></pre>
   <p>Under <strong>Memory ECC</strong>, record both fields. <code>Current</code> describes this run. <code>Pending</code> describes the setting requested for the next reset or reboot. If the summary query shows <code>N/A</code>, check the device configuration directly.</p>
   <aside class="callout key"><strong class="tag">A two-card snapshot</strong>
-    <p>On August 30, 2026, devices 0 and 1 each reported <strong>32,656 MiB total</strong>. Both fields read <code>disabled</code>. The <a href="../data/2026-08-30-b70-ecc-state.json">XPU-SMI record</a> identifies those two cards. A later run needs its own reading, including how much memory was free.</p>
+    <p>On August 30, 2026, devices 0 and 1 each reported <strong>32,656 MiB total</strong>. Both fields read <code>disabled</code>. The <a href="../data/2026-08-30-b70-ecc-state.json">XPU-SMI record (JSON)</a> identifies those two cards. A later run needs its own reading, including how much memory was free.</p>
   </aside>
 
   <h2 id="budget">Leave room for the last turn</h2>
@@ -97,7 +97,7 @@ xpu-smi config --device 0</code></pre>
 
 
   <h2 id="change">If you change the setting</h2>
-  <p>ECC persists across applications. Save your work and stop workloads on the selected card first. On Linux, check <code>xpu-smi config --help</code> for <code>--memoryecc</code>. The <a href="../docs/b70-ecc-and-vram.md">step-by-step guide</a> covers disabling and restoring it, and the <a href="https://intel.github.io/xpumanager/2.0/xpu-smi/config.html">XPU-SMI reference</a> lists the options.</p>
+  <p>ECC persists across applications. Save your work and stop workloads on the selected card first. On Linux, check <code>xpu-smi config --help</code> for <code>--memoryecc</code>. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/b70-ecc-and-vram.md">step-by-step guide</a> covers disabling and restoring it, and the <a href="https://intel.github.io/xpumanager/2.0/xpu-smi/config.html">XPU-SMI reference</a> lists the options.</p>
   <p>On Windows, look for ECC under Graphics in Intel Graphics Software. After any required reboot, verify the active state and total memory again. Record them with your results. For errors in the computer’s main RAM, check <a href="host-stability.html#ram">host memory separately</a>.</p>
   </article>
 </div>

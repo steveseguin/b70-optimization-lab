@@ -80,7 +80,7 @@
   <h2 id="submission">Measure the cost of submitting work</h2>
   <p>The CPU has to hand each small job to the GPU, and that takes time. In our test, one common step took 41.5 µs on an EPYC 9015 and 133.9 µs on a Threadripper PRO 5955WX.</p>
   <details class="archive"><summary>See the test (vLLM, September 2026)</summary>
-  <p>In a <a href="../experiments/qwen38-27b-b70/notes/2026-09-02-qwen38-fp8-r139-four-b70-host-replay.md">September 2026 vLLM XPU replay</a>, the lab used the same container image and two B70s on each host. The single-card probe timed a small kernel, then repeated the test while waiting for each launch to finish. Lower numbers mean less time spent on each operation.</p>
+  <p>In a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-02-qwen38-fp8-r139-four-b70-host-replay.md">September 2026 vLLM XPU replay</a>, the lab used the same container image and two B70s on each host. The single-card probe timed a small kernel, then repeated the test while waiting for each launch to finish. Lower numbers mean less time spent on each operation.</p>
   <div class="scroller" role="region" aria-label="Host latency in microseconds inside the same vLLM image" tabindex="0"><table class="data stack">
     <thead><tr><th scope="col">Operation</th><th scope="col">EPYC 9015</th><th scope="col">Threadripper PRO 5955WX</th></tr></thead>
     <tbody>
@@ -89,7 +89,7 @@
       <tr><th scope="row" data-label="Operation">RMS normalization, two rows</th><td class="num" data-label="EPYC 9015">41.5 µs</td><td class="num" data-label="Threadripper PRO 5955WX">133.9 µs</td></tr>
     </tbody>
   </table></div>
-  <p>Small waits add up. A <a href="../experiments/qwen38-27b-b70/notes/2026-09-01-qwen38-fp8-mtp1-shape-profiler-r61.md">profile of eight decode steps</a> counted 1,056 operations per worker just to combine results across the two cards. Each synchronization gives the CPU another opportunity to delay the next step.</p>
+  <p>Small waits add up. A <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-01-qwen38-fp8-mtp1-shape-profiler-r61.md">profile of eight decode steps</a> counted 1,056 operations per worker just to combine results across the two cards. Each synchronization gives the CPU another opportunity to delay the next step.</p>
   <p>To repeat this historical check, use the <a href="../experiments/qwen38-27b-b70/scripts/qwen38-fp8-host-submission-latency-probe.py">probe script</a> inside the matching R139 vLLM image with one B70 visible. It imports that image’s XPU kernels. Compare the output with the <a href="../experiments/qwen38-27b-b70/data/2026-09-02-qwen38-host-submission-latency-probe-two-b70-host.json">EPYC probe data</a>.</p>
   <pre class="command"><code>python3 qwen38-fp8-host-submission-latency-probe.py probe.json
 cat probe.json</code></pre>
@@ -107,13 +107,13 @@ cat probe.json</code></pre>
       <tr><th scope="row" data-label="vLLM graph mode">Full decode only</th><td data-label="Captured rows">1 and 2</td><td class="num" data-label="Decode (tok/s)">52.05</td></tr>
     </tbody>
   </table></div>
-  <p>These are class-balanced median rates on the replay host. All 12 answers matched its plain-decoding reference. The <a href="../experiments/qwen38-27b-b70/notes/2026-09-02-qwen38-fp8-r139-four-b70-host-replay.md">original EPYC run</a> reached 54.63 tok/s with graphs off. In a <a href="../experiments/qwen38-27b-b70/notes/2026-09-01-qwen38-fp8-mtp1-xpugraph-r58-negative.md">separate EPYC test</a>, graph capture reduced decode from 51.81 to 51.23 tok/s.</p>
+  <p>These are class-balanced median rates on the replay host. All 12 answers matched its plain-decoding reference. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-02-qwen38-fp8-r139-four-b70-host-replay.md">original EPYC run</a> reached 54.63 tok/s with graphs off. In a <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-01-qwen38-fp8-mtp1-xpugraph-r58-negative.md">separate EPYC test</a>, graph capture reduced decode from 51.81 to 51.23 tok/s.</p>
   <p>Recording extra shapes costs memory and startup time. Test the sizes you expect to serve, then repeat the output comparison with <a href="multi-user.html#identity-kernel">concurrent requests</a>. These graph settings belong to that vLLM image.</p>
   </details>
   <h2 id="checks">Before changing the machine</h2>
   <ul>
     <li><strong>Slow load.</strong> Check storage and available host memory during the upload. Look for swap activity inside the container as well as on the host.</li>
-    <li><strong>Slow decode on several cards.</strong> Inspect the <a href="../notes/2026-06-10-qwen36-b70-host-link-audit.md">upstream PCIe links</a> and measure how long the cards spend exchanging results. The endpoint can show an internal link.</li>
+    <li><strong>Slow decode on several cards.</strong> Inspect the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-06-10-qwen36-b70-host-link-audit.md">upstream PCIe links</a> and measure how long the cards spend exchanging results. The endpoint can show an internal link.</li>
     <li><strong>Resets or missing devices.</strong> Save the kernel log and follow the <a href="host-stability.html#capture">fault checklist</a>. Discard timings from the affected run.</li>
   </ul>
   </article>
