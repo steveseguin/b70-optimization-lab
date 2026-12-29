@@ -1,5 +1,13 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Phase-3B — Realtime & Voice Studio Wiring + Live 3-Tenant `1× B70` Soak (`arcane/serve/`; `20.73 GiB / 32 GiB` VRAM, `8/8` `fork_kv` Live Parity, `1.16 ms` Barge-In Cancel, `30 s` Soak `PASS`, `197/197` Unit OK, Dual Audit `PASS`, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=impl+r1-fix+r2-fix+r4-fix+r5-fix kimi=test-ecosystem-bridges+r1-fix+r2-fix+r4-fix astra=r1+r2+r3+r4+r5+r6-xhigh-audit(PASS) carbon=scout+r1+r2+r3+r4-audit(PASS)
+  - playbook: updated(playbook/PATTERNS.md)
+  - **Scope & Hygiene:** Base `0913a5a1bf` (Wave-P3A). Strictly 4 files under `arcane/serve/` (`universal_server.py`, `examples/arcane-studio.phase3.example.json`, `test_phase3b_wire_cpu.py`, `test_ecosystem_bridges.py`). Zero GPU rebuild (`b70_engine` SHA `762729616df091e7…`), zero third-party deps.
+  - **Audits:** R1–R5 resolved all concurrency/shutdown/wire edge cases → **Carbon Pro R4 `0/0/2 VERDICT: PASS`** + **Codex Astra 6.3 `xhigh` R5/R6 `0/0/0 VERDICT: PASS`**.
+  - **Live 3-Tenant `1× B70` + `arcane-voice --serve` Soak (`--soak-s 30`):** Measured **`20.73 GiB / 32 GiB`** VRAM (`muse-gsq-iq3xxs` `11.01 GiB`, `qwen3.5-4b-q4km` `2.81 GiB`, `qwen3-4b-q4km` `6.91 GiB`, `11.27 GiB` free). **`health`, `cors_pna`, `voices`, `tts_speech_and_stt_roundtrip` (`WER 0.2222`, `barge_in_slot_released=true, complete=false`), `translate_live_8lang` (`fork_kv` `8/8` exact verbatim, `ttft=315.34 ms`), `stt_stream_ws` (`vad_start=1.69 ms`, `first_partial=124.04 ms`, `reset_rtt=1.12 ms`), `realtime_ws` (`t_cancel_to_cancelled=1.16 ms`, `post_cancel_audio_deltas=0`, `spoken_only_truncate=true`, `commit_to_first_audio=1047.82 ms` on 30B `main`), and `soak` (`tts=65`, `chat=20`, `realtime_barge_in=31`, `frames=1192`, `errors=[]`, `health_after_status=200`, client RSS `+2,996 KiB`) all `PASS`**. `TOTAL_NEW_GPU_FAULTS=0`, `ORPHANS=0`, `MemAvailable` `105,739 -> 105,015 MiB` (`109,366 MiB` post-stop).
+  - **Receipts:** [`results/realtime-phase3b.md`](results/realtime-phase3b.md) and [`results/realtime-phase3b.json`](results/realtime-phase3b.json).
+
 - Dec 29 (UTC) **Wave-73C — IKC Phase 2C (`12 → 0` Env / `2 → 0` Mutable Allowlists RETIRED `[]`/`[]`, `65/0/0/0/0`, `xe2_gemv` + `11` `xe2_dsv41_*` Cleared In Place, Astra `0/9/4` Fixed, `.ze_info` `+0/+0/+0`, `5/5` Card-4 Exact Parity + `5/5` Rollback Smokes, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=W73C kimi=W73C astra=W73C carbon=W73C
   - playbook: no-change(IKC Phase 2C env/mutable allowlist retirement 12->0 / 2->0, GemvPlan+Dsv41Plan extraction, Astra 0/9/4 fixes)
