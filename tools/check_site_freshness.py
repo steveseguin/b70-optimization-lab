@@ -111,7 +111,7 @@ def markdown_table(text, rates):
 
 CARD = re.compile(r"\b(\d+)\s*[×x](?:\s*B70)?(?!\w)", re.I)
 RATE = re.compile(r"\b(\d[\d,]*(?:\.\d+)?)\s*(?:tok|tokens?)/s\b", re.I)
-VERSION = re.compile(r"\barcane[ -]+(v\d+\.\d+[a-z]*)\b", re.I)
+VERSION = re.compile(r"\barcane[ -]+(v\d+\.\d+(?:\.\d+)?[a-z]*)\b", re.I)
 WAVE = re.compile(r"\bwave[ -]?(\d+[a-z]+)\b", re.I)
 LATEST = re.compile(r"\b(?:latest|current|newest)\b", re.I)
 HISTORY = re.compile(r"\b(?:earlier|previous|historical|archive[ds]?|legacy|before)\b", re.I)
@@ -141,7 +141,7 @@ def managed_bundle_version(root):
                     if isinstance(key, ast.Constant) and key.value == "version"]
         if len(versions) == 1 and isinstance(versions[0], ast.Constant):
             version = versions[0].value
-            if isinstance(version, str) and (match := re.fullmatch(r"(v\d+\.\d+[a-z]*)(?:-universal)?", version, re.I)):
+            if isinstance(version, str) and (match := re.fullmatch(r"(v\d+\.\d+(?:\.\d+)?[a-z]*)(?:-universal)?", version, re.I)):
                 return match[1].lower()
     raise ValueError(f"{RUNTIME_CATALOG}: expected one literal B70_RUNTIME_RELEASE version")
 

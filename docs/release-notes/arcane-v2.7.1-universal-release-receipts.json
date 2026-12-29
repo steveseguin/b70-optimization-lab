@@ -1,0 +1,113 @@
+{
+  "wave": "Wave-63",
+  "version": "v2.7.1-universal",
+  "timestamp_utc": "2026-12-29T01:13:00Z",
+  "status": "passed",
+  "release_state": "published on GitHub Releases as arcane-v2.7.1-universal",
+  "model_stamp": "models: opus=W63 kimi=W63 astra=W63 carbon=W63",
+  "total_new_gpu_faults": 0,
+  "tag": "arcane-v2.7.1-universal",
+  "commit": "f44724360a",
+  "commit_full": "f44724360ae55f7fbbd565ce3892edc188f95678",
+  "fixes_issue": 731,
+  "preserves_immutable_tag": "arcane-v2.7-universal",
+  "provenance_note": "Annotated tag arcane-v2.7.1-universal dereferences directly to f44724360ae55f7fbbd565ce3892edc188f95678. bin/arcane_minimax_h3 and bin/arcane_ltx25 match the tagged source via .src_sha256. bin/arcane (b70_engine SHA-256 2102c837...) is unchanged from the Wave-61 3d21443bb1 build while git source at f44724360a also includes steve-b70s's single-card muse(wave-2aq) and Wave-2AR commits.",
+  "asset": {
+    "name": "arcane-v2.7.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "bytes": 93616463,
+    "size_display": "90 MiB",
+    "sha256": "ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd"
+  },
+  "manifest": {
+    "bytes": 4082,
+    "size_display": "4.0K",
+    "sha256": "374ac149c987ac234741376375a9ee7160601028810e25863f717ed71b3bafc4"
+  },
+  "sha256sums_txt": {
+    "bytes": 203,
+    "check_output": "arcane-v2.7.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz: OK, manifest.json: OK"
+  },
+  "binaries": {
+    "arcane": {
+      "path": "bin/arcane",
+      "bytes": 284811176,
+      "size_display": "272 MiB",
+      "sha256": "2102c837863c6313097ebf7068508c5d4c9379a779c621fc96bcd1b25e2c59bb",
+      "built_from_commit": "3d21443bb142ce0f985f38e30606199ce3fc718f",
+      "zeinfo": {
+        "images": 65,
+        "kernels": 6218,
+        "spills": 6,
+        "private_kernels": 19,
+        "thread_buffer_kernels": 31
+      }
+    },
+    "arcane_tokenizer": {
+      "path": "bin/arcane_tokenizer",
+      "bytes": 353376,
+      "sha256": "79456a42cb6fc953844e4cf98607c79cd95488ae502216a146ef768d31541e24"
+    },
+    "arcane_ltx25": {
+      "path": "bin/arcane_ltx25",
+      "bytes": 2793640,
+      "sha256": "322a56b674184a83169c0b39c1082dceb58f304fa73c25cd1788ad0dbd553556",
+      "src_sha256": "804ca3ac7a930bf3266bd6a3d9592ac1fcc2cd672afabb2607975c681f907447",
+      "zeinfo": {
+        "images": 59,
+        "kernels": 59,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "arcane_minimax_h3": {
+      "path": "bin/arcane_minimax_h3",
+      "bytes": 2915128,
+      "sha256": "2e04ac0172298db8ae632f99a5b6f1e166d545bb50ba01fa64d52c1d5215e565",
+      "src_sha256": "eb6e4014c9ffc51b38a41ebc5cb3a2b327db6f195b6813fa2977a65dd560f706",
+      "zeinfo": {
+        "images": 56,
+        "kernels": 56,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0,
+        "strict_g2": "pass"
+      }
+    },
+    "universal_server_py": {
+      "path": "serve/universal_server.py",
+      "bytes": 577246,
+      "sha256": "9fbff64048534f65ad35fbad9f24c5236bc1119a9ef28fe9056cb1dc6e3fd212"
+    },
+    "tts_helper_server_py": {
+      "path": "serve/tts_helper_server.py",
+      "bytes": 95558,
+      "sha256": "883cf12d02538a8355fe37cfb1cdb096458368324f8bb879aaf9c2b9ac34536e"
+    },
+    "audio_helper_server_py": {
+      "path": "serve/audio_helper_server.py",
+      "bytes": 38569,
+      "sha256": "bcb0eddcf8a8c5bded2e3716036415490b6aeaa5059f5d627543e07fa0819b04"
+    }
+  },
+  "zero_oneapi_verification": {
+    "smoke_test_executed": true,
+    "smoke_test_output": "Arcane smoke-test PASSED cleanly! Zero-oneAPI Arcane verification PASSED cleanly!",
+    "tag_provenance_checked": "refs/tags/arcane-v2.7.1-universal^{commit} == f44724360ae55f7fbbd565ce3892edc188f95678",
+    "gpu_offload_target_checked": ["bin/arcane", "bin/arcane_ltx25", "bin/arcane_minimax_h3"],
+    "src_sha256_stamp_verified": ["bin/arcane_ltx25", "bin/arcane_minimax_h3"],
+    "oneapi_ldd_dep_count": 0
+  },
+  "highlights": {
+    "minimax_h3_wave62_ping_pong_duet_6x_s_per_clip": 170.872,
+    "minimax_h3_wave62_speedup_vs_w60b": 1.83,
+    "minimax_h3_wave62_speedup_vs_legacy": 2.321,
+    "minimax_h3_wave63_vae_bf16_2x_speedup": 2.548,
+    "minimax_h3_wave63_vae_bf16_6x_vvae_s_per_clip": 7.93,
+    "minimax_h3_wave63_vae_bf16_psnr_db": 66.14,
+    "minimax_h3_wave63_vae_bf16_ssim": 0.999778,
+    "minimax_h3_wave63_vae_bf16_weight_reduction_pct": -49.9,
+    "ltx25_4x_total_generate_ms": 4948.66,
+    "dblaze_v4_issue_700_status": "explicit opt-in (dblaze-v4); DBlaze-FT kept default"
+  }
+}

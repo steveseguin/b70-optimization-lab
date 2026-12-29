@@ -4474,12 +4474,17 @@ class TestArcaneV21Catalog(unittest.TestCase):
             self.assertEqual(Path(pref_ra[0]).name, "Qwen4-35B-A3B-Dflash2")
 
     def test_v21_release_and_dsv41_1214_entries(self):
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.7-universal")
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.7.1-universal")
         self.assertEqual(
             catalog.B70_RUNTIME_RELEASE["asset_sha256"],
-            "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5",
+            "ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd",
         )
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 93549117)
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 93616463)
+        v271_caps = catalog.ARCANE_ARCHIVE_CAPS[
+            ("arcane-v2.7.1-universal", "ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd")
+        ]
+        self.assertIn("muse-glimmer", v271_caps)
+        self.assertIn("deepseek41", v271_caps)
         v27_caps = catalog.ARCANE_ARCHIVE_CAPS[
             ("arcane-v2.7-universal", "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5")
         ]

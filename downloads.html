@@ -32,9 +32,9 @@
   "name": "Arcane and the b70 CLI for Intel Arc Pro B70",
   "operatingSystem": "Linux (Ubuntu 24.04+ x86_64)",
   "applicationCategory": "DeveloperApplication",
-  "softwareVersion": "arcane-v2.7-universal",
+  "softwareVersion": "arcane-v2.7.1-universal",
   "url": "https://neural.download/downloads.html",
-  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7-universal/arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "downloadUrl": "https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7.1-universal/arcane-v2.7.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
   "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}
 }
 </script>
@@ -347,7 +347,7 @@
 
   <section id="cli-install">
     <h2>1. Quickstart with the b70 CLI (recommended)</h2>
-    <p><strong><code>b70</code></strong> is the CLI launcher and model manager for <strong>Arcane</strong> (similar to <code>ollama</code>). It requires only Ubuntu 24.04+ x86-64, an Intel Arc Pro B70 driver with Level Zero, <code>curl</code>, and Python 3 — <strong>no Intel oneAPI install is needed</strong>. When you run <code>b70 pull &lt;model&gt;</code> (or <code>b70 pull --engine-only</code>), it automatically downloads, verifies, and installs the <a href="#universal-release"><code>arcane-v2.7-universal</code></a> engine bundle along with whichever model you pick.</p>
+    <p><strong><code>b70</code></strong> is the CLI launcher and model manager for <strong>Arcane</strong> (similar to <code>ollama</code>). It requires only Ubuntu 24.04+ x86-64, an Intel Arc Pro B70 driver with Level Zero, <code>curl</code>, and Python 3 — <strong>no Intel oneAPI install is needed</strong>. When you run <code>b70 pull &lt;model&gt;</code> (or <code>b70 pull --engine-only</code>), it automatically downloads, verifies, and installs the <a href="#universal-release"><code>arcane-v2.7.1-universal</code></a> engine bundle along with whichever model you pick.</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
       <pre id="cmd-install">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
@@ -396,35 +396,35 @@ b70 ps</pre>
   </section>
 
   <section id="inkling-release">
-    <h2 id="universal-release">2. Manual download: Arcane v2.7-universal tarball</h2>
+    <h2 id="universal-release">2. Manual download: Arcane v2.7.1-universal tarball</h2>
     <p style="margin-top:0;"><code>b70 pull</code> fetches and verifies this exact bundle automatically. Download it manually only if you want to run <code>bin/arcane</code>, <code>bin/arcane_ltx25</code>, <code>bin/arcane_minimax_h3</code>, or <code>serve/universal_server.py</code> directly without the <code>b70</code> CLI.</p>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
-          <span class="dl-badge blue">arcane-v2.7-universal</span>
+          <span class="dl-badge blue">arcane-v2.7.1-universal</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
           <h3 style="margin:10px 0 4px;">Unified LLMs + Stage 4 Native Video for Intel Arc Pro B70</h3>
-          <p style="margin:0;color:var(--muted);">Built from <code>3d21443bb1</code> (Wave-61 Stage 4 Native Video + 18/18 Codex Astra 6.3 <code>xhigh</code> cumulative fixes) for Ubuntu 24.04+ (glibc ≥ 2.39). Ships <code>bin/arcane</code> (<code>284,811,176</code> B, <code>65</code> images / <code>6,218</code> kernels), <strong><code>bin/arcane_ltx25</code></strong> (<code>4.95 s</code> 4× B70 <code>145f 256×256</code> + 48 kHz stereo, <code>1.059×</code> vs ComfyUI 4× <code>5.2415 s</code>, <code>59/59</code> <code>0/0/0</code> spills), <strong><code>bin/arcane_minimax_h3</code></strong> (<code>312.70 s/clip</code> 6× B70 50-NFE <code>--duet</code>, <code>37.89–38.27 s</code> 2× strict-FP32 Video VAE, <code>5/5</code> exact repeat MP4 parity, <code>49/49</code> <code>0/0/0</code> spills), bundled SYCL/Level Zero/UMF libs, and <code>serve/universal_server.py</code>. Zero-oneAPI verified (<code>smoke-test.sh</code> + <code>env -i --help</code> + <code>ldd -r</code> clean on all binaries + <code>.src_sha256</code> provenance stamps).</p>
+          <p style="margin:0;color:var(--muted);">Built from exact tag commit <code>f44724360a</code> (fixes <code>#731</code> tag provenance; preserves <code>arcane-v2.7-universal</code>) for Ubuntu 24.04+ (glibc ≥ 2.39). Ships <code>bin/arcane</code> (<code>284,811,176</code> B, Wave-61 <code>3d21443bb1</code> build), <strong><code>bin/arcane_ltx25</code></strong> (<code>4.95 s</code> 4× B70, <code>1.059×</code> vs ComfyUI 4×, <code>59/59</code> <code>0/0/0</code> spills), <strong><code>bin/arcane_minimax_h3</code></strong> (Wave-62 <strong><code>170.87 s/clip</code></strong> 6× B70 50-NFE ping-pong <code>--duet</code>, <code>1.830×</code> vs W60B / <code>2.321×</code> vs legacy; Wave-63 opt-in <strong><code>--vae-bf16</code></strong> <code>2.55×</code> 2× / <code>2.15×</code> 6× VAE at <code>66.14 dB</code> PSNR, <code>-49.9%</code> weights, strict FP32 default; <code>56/56</code> <code>0/0/0</code> spills, <code>--strict-g2</code> PASS), bundled SYCL/Level Zero/UMF libs, and <code>serve/universal_server.py</code>. Zero-oneAPI verified.</p>
         </div>
       </div>
 
       <div class="dl-actions">
-        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7-universal/arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Arcane v2.7-universal (.tar.gz · 90 MiB)</a>
-        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.7-universal">GitHub Release Notes</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
-        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7-universal/manifest.json">manifest.json</a>
+        <a class="dl-btn primary" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7.1-universal/arcane-v2.7.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz">Download Arcane v2.7.1-universal (.tar.gz · 90 MiB)</a>
+        <a class="dl-btn" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.7.1-universal">GitHub Release Notes</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7.1-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
+        <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7.1-universal/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5</code> (93,549,117 bytes) · <a href="docs/release-notes/arcane-v2.7-universal.md">Full v2.7 release notes</a> · <a href="docs/release-notes/arcane-v2.7-universal-release-receipts.json">v2.7 lab receipts JSON</a> · <a href="docs/release-notes/arcane-v2.6-universal.md">Previous v2.6 notes</a></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd</code> (93,616,463 bytes) · <a href="docs/release-notes/arcane-v2.7.1-universal.md">Full v2.7.1 release notes</a> · <a href="docs/release-notes/arcane-v2.7.1-universal-release-receipts.json">v2.7.1 lab receipts JSON</a> · <a href="docs/release-notes/arcane-v2.7-universal.md">Previous v2.7 notes</a></p>
 
       <h4 style="margin:18px 0 6px;">Verify before unpacking</h4>
       <p>Run this in the download directory. The CLI checks the release hash automatically.</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
-        <pre id="cmd-runtime">file=arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
-sha=c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5
+        <pre id="cmd-runtime">file=arcane-v2.7.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
+sha=ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd
 printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</pre>
       </div>
-      <p>For an existing CLI install, <code>b70 pull --engine-only</code> installs the bundle pinned by the running CLI without fetching model weights; refresh the CLI first (<code>bash scripts/install-b70.sh</code>, see the <a href="cli/README.md#install">CLI installation guide</a>) so pre-v2.7 installs pick up the v2.7 release. See the <a href="docs/release-notes/arcane-v2.7-universal.md">v2.7 release notes</a> for Stage 4 Native Video digests and verification, and <a href="docs/release-notes/arcane-v2.6-universal.md">v2.6 release notes</a> for DeepSeek Waves 28A–38 and Muse Waves 2B–2Z highlights.</p>
+      <p>For an existing CLI install, <code>b70 pull --engine-only</code> installs the bundle pinned by the running CLI without fetching model weights; refresh the CLI first (<code>bash scripts/install-b70.sh</code>, see the <a href="cli/README.md#install">CLI installation guide</a>) so older installs pick up the v2.7.1 release. See the <a href="docs/release-notes/arcane-v2.7.1-universal.md">v2.7.1 release notes</a> for Stage 4 Native Video digests and verification, and <a href="docs/release-notes/arcane-v2.6-universal.md">v2.6 release notes</a> for DeepSeek Waves 28A–38 and Muse Waves 2B–2Z highlights.</p>
     </div>
 
     <h3 id="release-v21-results">DeepSeek benchmarks: Wave-21N–23A reference runs (1×–6× B70 · v2.6 update above)</h3>
@@ -640,8 +640,8 @@ printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</p
       <div id="lab-update">
         <!-- ARCANE_LIVE_DATA:headline -->
         <p class="lab-check">
-          <strong>Versioned lab test · Wave 61</strong>
-          <a href="docs/release-notes/arcane-v2.7-universal-release-receipts.json">Lab measurements</a>
+          <strong>Versioned lab test · Wave 63</strong>
+          <a href="docs/release-notes/arcane-v2.7.1-universal-release-receipts.json">Lab measurements</a>
         </p>
         <!-- /ARCANE_LIVE_DATA:headline -->
         <p><a href="index.html#recent-benchmarks">See newer source builds</a> for Muse long-context speeds and DeepSeek time to first token.</p>
@@ -838,7 +838,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Versioned lab results · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.7 · Wave-61 · 2026-12-28 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Versioned lab results · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.7.1 · Wave-63 · 2026-12-29 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>

@@ -20,22 +20,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.7-universal",
-    "version": "v2.7-universal",
-    "asset_name": "arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.7.1-universal",
+    "version": "v2.7.1-universal",
+    "asset_name": "arcane-v2.7.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.7-universal/arcane-v2.7-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.7.1-universal/arcane-v2.7.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5",
-    "asset_bytes": 93549117,
+    "asset_sha256": "ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd",
+    "asset_bytes": 93616463,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.7-universal/manifest.json"
+        "arcane-v2.7.1-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.7-universal/SHA256SUMS.txt"
+        "arcane-v2.7.1-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -62,6 +62,9 @@ ARCANE_ARCHIVE_CAPS = {
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
     # Wave-61 (3d21443bb1), arcane-v2.7-universal (adds Stage 4 native video: arcane_ltx25, arcane_minimax_h3).
     ("arcane-v2.7-universal", "c22044aeffe77c3d5530e26be6dd6cc9207c154cfde37a0f0f48f2b40ebe56e5"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
+    # Wave-63 (f44724360a), arcane-v2.7.1-universal (fixes #731 tag provenance; adds W62 duet 1.83x + W63 --vae-bf16).
+    ("arcane-v2.7.1-universal", "ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
 }
 

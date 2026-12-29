@@ -37,7 +37,7 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "data/arcane-live-benchmarks.json"
 PAGES = ("index.html", "downloads.html", "own-runtime.html", "README.md", "llms.txt")
-RECEIPT = re.compile(r"arcane-(v(\d+)\.(\d+)([a-z]*))(?:-.*)?-receipts\.json$")
+RECEIPT = re.compile(r"arcane-(v(\d+)\.(\d+)(?:\.(\d+))?([a-z]*))(?:-.*)?-receipts\.json$")
 ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError)
 
 
@@ -45,8 +45,8 @@ def receipt_order(path):
     match = RECEIPT.fullmatch(path.name)
     if not match:
         raise ValueError(f"unrecognized Arcane receipt name: {path.name}")
-    _, major, minor, suffix = match.groups()
-    return int(major), int(minor), len(suffix), suffix, path.name
+    _, major, minor, patch, suffix = match.groups()
+    return int(major), int(minor), int(patch or 0), len(suffix), suffix, path.name
 
 
 def pick(row, *fields):
@@ -71,7 +71,7 @@ def read_receipt(path, root):
     data = json.loads(raw, object_pairs_hook=unique_fields)
     if not isinstance(data, dict) or not data:
         raise ValueError("empty or invalid receipt")
-    version, major, minor, suffix = RECEIPT.fullmatch(path.name).groups()
+    version, major, minor, _patch, suffix = RECEIPT.fullmatch(path.name).groups()
     wave = data.get("wave")
     if suffix:
         tag = f"Wave-{major}{minor}{suffix.upper()}"
