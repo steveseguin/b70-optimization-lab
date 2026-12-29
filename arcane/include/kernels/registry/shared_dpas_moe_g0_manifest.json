@@ -1,0 +1,157 @@
+{
+  "name": "shared_dpas_moe_g0",
+  "status": "experimental",
+  "status_scope": "G0 static contract declaration for 5 shared MoE (4) and dense (1) matrix headers. Zero GPU G2 timing or G2-pass receipts in Wave-73D1; registered arithmetic oracles carry unmeasured bounds (no bound keys in oracles_v0.json) so conformance=True fails closed on unmeasured registered oracle. Not eligible for S_contracted or S_g2_passed credit.",
+  "header": "arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp",
+  "headers": [
+    "arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp",
+    "arcane/include/kernels/moe/xe2_iq12_moe_dpas_m8.hpp",
+    "arcane/include/kernels/moe/xe2_iq3_moe_dpas_m8.hpp",
+    "arcane/include/kernels/moe/xe2_kquant_moe_dpas_m8.hpp",
+    "arcane/include/kernels/moe/xe2_gguf_moe_fast.hpp"
+  ],
+  "consumers": [],
+  "consumers_source": "Direct and transitive family consumers are measured by tools/ikc/bindings/scan_direct_consumers.py into results/ikc-direct-consumers-phase2-v0.json.",
+  "oracle_id": "xe2_iq3_moe_dpas_m8",
+  "numerics_mode": "LOSSY",
+  "oracle_kind": "arithmetic",
+  "reference_arithmetic_bound": false,
+  "lossless": false,
+  "called_lossless": false,
+  "act_dtype": "per_header_fp32_input_with_fp16_dpas_intermediates_except_gguf_moe_fast_pure_fp32",
+  "error_bound": 0.01,
+  "bounds_status": "schema_required_numeric_placeholder_unmeasured_not_a_validated_bound",
+  "bounds_note": "contracts.py requires numeric error_bound on numerics_mode=LOSSY manifests and number() rejects null for BOUNDS keys, so 0.01 is retained solely as a non-authoritative schema placeholder. All five registered arithmetic oracles omit numeric bounds and carry error_bound_status unmeasured marker in oracles_v0.json; conformance=True rejects this manifest with 'unmeasured registered oracle'.",
+  "task_gate_policy": "waived_with_rationale",
+  "task_gate_rationale": "Wave-73D1 is a zero-GPU static/tooling wave; non-lossless kernels are not claimed lossless and have no measured bounds or model task gate here.",
+  "input_domain": "Per-header domains in header_contracts: permuted 16x256 XMX tile layouts for the 4 DPAS headers (xetile16_v0 specifically for IQ3 and IQ12), raw Q8_0 down in K-quant down, and native GGUF Q5_K/Q6_K for xe2_gguf_moe_fast. FP32 input activations cast/packed to FP16 for DPAS (plus optional FP32 down-input variants); xe2_gguf_moe_fast uses FP32 activations throughout.",
+  "tail_policy": "per_header_fail_closed_shape_guards",
+  "workload_buckets": [
+    "xe2_dense_kquant_iq4xs_dpas_m8_declared",
+    "xe2_iq12_moe_dpas_m8_declared",
+    "xe2_iq3_moe_dpas_m8_declared",
+    "xe2_kquant_moe_dpas_m8_declared",
+    "xe2_gguf_moe_fast_declared"
+  ],
+  "weight_layout_by_header": {
+    "arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp": "in_place 16x256 XMX permuted tiles (raw_halfword_for_xmx lines 47-72), not native GGUF row-major; repacked/unrepacked in place",
+    "arcane/include/kernels/moe/xe2_iq12_moe_dpas_m8.hpp": "xetile16_v0 (proven by static_asserts at lines 199-204 against iq3_moe_dpas::matches_xetile16_v0 for all 5 IQ1/IQ2 types)",
+    "arcane/include/kernels/moe/xe2_iq3_moe_dpas_m8.hpp": "xetile16_v0 (static_asserts matches_xetile16_v0 at lines 141-142), NOT native unpermuted GGUF rows at launch",
+    "arcane/include/kernels/moe/xe2_kquant_moe_dpas_m8.hpp": "Q4_K/Q5_K gate/up and Q4_K/Q5_K/Q6_K down use in-place permuted 16x256 XMX band tiles (raw_halfword_for_xmx lines 52-65); Q8_0 down uses native unpermuted GGUF Q8_0 blocks (lines 108-109)",
+    "arcane/include/kernels/moe/xe2_gguf_moe_fast.hpp": "gguf_block_row_major_v0: native unpermuted raw GGUF Q5_K/Q6_K rows, no repack"
+  },
+  "header_contracts": {
+    "arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp": {
+      "kind": "dense_gemm_not_moe",
+      "weight_types": ["Q4_K", "Q5_K", "Q6_K", "IQ4_XS"],
+      "act_dtype": "FP32 X input converted on the fly to FP16 clamped +/-65504 for xmx::dpas; FP32 accumulators and FP32 Y output",
+      "lossless_execution": "Non-Lossless only for packed/repacked path: weights are only in XMX packed layout outside QualityMode::Lossless (qwen4_graph.hpp:5359-5375, :6805; qwen35_graph.hpp:1663; deepseek41 xmx_packed Balanced layout branch deepseek41_graph.hpp:870-880; mla_moe w.packed branch). Not G0 Lossless-certified (lossless=false).",
+      "global_temp_device_scratch": "0 B global temporary device scratch (in-place weight repack/unrepack; output Y and input X are caller buffers); SLM only during conversion (see slm_scratch)."
+    },
+    "arcane/include/kernels/moe/xe2_iq12_moe_dpas_m8.hpp": {
+      "kind": "moe",
+      "weight_types_gate_up": ["IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ1_S"],
+      "weight_types_down": ["IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ1_S"],
+      "mixed_entry_note": "launch_iquant_moe_ffn_dpas_m8 can also delegate IQ3_S/IQ3_XXS branches to iq3_moe_dpas (lines 822-841); is_iq12_dpas_type (lines 43-45) itself is IQ1/IQ2 only, never IQ2_S-vs-IQ3 confusion.",
+      "act_dtype": "FP32 X input packed to FP16 d_px; FP32 SwiGLU stored as FP16 d_act_hf clamped +/-65504 (lossy intermediate); down reads FP16 d_act_hf or FP32 raw_act (ACT_IS_FP32=true); FP32 down slots and FP32 out. No BF16 or int8/q8 activations.",
+      "lossless_execution": "Non-lossless Balanced/Speed only: on Qwen35 IQ12 eligibility uses the default-enabled MoE DPAS switch moe_dpas_enabled (env_flag B70_QWEN35_MOE_DPAS, default true, qwen35_graph.hpp:378) and NOT the K-quant opt-in switch kquant_moe_dpas_enabled (qwen35_graph.hpp:377-379 — kquant_moe_dpas_enabled gates only the Kquant branch at qwen35_graph.hpp:1585-1587, whereas the IQ12 reader branches at qwen35_graph.hpp:1592-1603 call can_launch_iq12_moe_down/gateup_dpas_m8 without it). Weight packing runs for non-Lossless modes via use_moe = has_moe && moe_dpas_enabled and pack = next != QualityMode::Lossless (qwen35_graph.hpp:1663-1666 prepare_iq_grids), and packed MoE execution requires moe_dpas_enabled and quality_mode != QualityMode::Lossless (throws logic_error otherwise at qwen35_graph.hpp:1954-1955); return to Lossless unrepacks/frees packed storage."
+    },
+    "arcane/include/kernels/moe/xe2_iq3_moe_dpas_m8.hpp": {
+      "kind": "moe",
+      "weight_types_gate_up": ["IQ3_S", "IQ3_XXS"],
+      "weight_types_down": ["IQ3_S", "IQ3_XXS"],
+      "act_dtype": "FP32 X input packed to FP16 d_px; FP16 SwiGLU d_act_hf (or FP32 act_f32 input in launch_iq3_moe_down_dpas_m8_f32); FP32 accumulators, slots and output.",
+      "lossless_execution": "Balanced/Speed default in non-Lossless (B70_IQ3_MOE_DPAS) and Qwen35 non-Lossless MoE DPAS path; Qwen35 throws if quality_mode == Lossless at qwen35_graph.hpp:1951. Not Lossless."
+    },
+    "arcane/include/kernels/moe/xe2_kquant_moe_dpas_m8.hpp": {
+      "kind": "moe",
+      "weight_types_gate_up": ["Q4_K", "Q5_K"],
+      "weight_types_down": ["Q8_0", "Q4_K", "Q5_K", "Q6_K"],
+      "act_dtype": "FP32 X packed to FP16 d_px; FP16 SwiGLU d_act_hf (template supports ACT_IS_FP32=true FP32 down input, e.g. Q8_0 down); FP32 accumulators and FP32 output.",
+      "lossless_execution": "Balanced/Speed non-Lossless MoE path (KquantMoeStorage allocated on switch to non-Lossless and released on return to Lossless, qwen4_graph.hpp:5471-5544; layout mismatch in Lossless throws std::logic_error). Qwen35 B70_QWEN35_MOE_KQUANT_DPAS is explicit non-Lossless opt-in."
+    },
+    "arcane/include/kernels/moe/xe2_gguf_moe_fast.hpp": {
+      "kind": "moe_down_only",
+      "weight_types_down": ["Q5_K", "Q6_K"],
+      "act_dtype": "pure FP32 (act_in const float*, exp_wts float, FP32 dequantized dot products and es::reduce sums, FP32 out); no FP16/BF16/int8 activation cast",
+      "lossless_execution": "Honest distinction: code-reachable on Lossless fallback calls via launch_moe_down_reduce (xe2_gemv.hpp:15454-15456 checks Q5_K/Q6_K, 1<=M<=8 and plan.family_rows(M)<=8, which is true even when plan.verify is true, and does NOT check plan.verify before trying gguf_moe_fast; B70_GGUF_FAST_ESIMD latches default true in kernel_plan_config.hpp:81-83 with no quality_mode check). Therefore this path CAN execute under Lossless fallback unless B70_GGUF_FAST_ESIMD=0 or another branch/shape guard handles it, but its parallel tree-reduction arithmetic is NOT G0 Lossless-certified (lossless=false here). The 4 DPAS headers above are never Lossless-executed."
+    }
+  },
+  "downstream_compute_oracle_bindings": {
+    "note": "All five entries are non-lossless experimental declarations whose arithmetic bounds are unmeasured; conformance=True fails closed on their unmeasured registered oracles.",
+    "xe2_dense_kquant_iq4xs_dpas_m8_declared": {
+      "mode": "LOSSY",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_dense_kquant_iq4xs_dpas_m8"
+    },
+    "xe2_iq12_moe_dpas_m8_declared": {
+      "mode": "LOSSY",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_iq12_moe_dpas_m8"
+    },
+    "xe2_iq3_moe_dpas_m8_declared": {
+      "mode": "LOSSY",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_iq3_moe_dpas_m8"
+    },
+    "xe2_kquant_moe_dpas_m8_declared": {
+      "mode": "LOSSY",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_kquant_moe_dpas_m8"
+    },
+    "xe2_gguf_moe_fast_declared": {
+      "mode": "LOSSY",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_gguf_moe_fast"
+    }
+  },
+  "temp_device_scratch_bytes": 629252,
+  "temp_host_scratch_bytes": 0,
+  "extra_resident_bytes": 0,
+  "scratch_note": "Caller-owned device workspace is NONZERO for the DPAS MoE paths (bundle envelope scalar temp_device_scratch_bytes = 629,252 B is the exact sum of raw MoeDpasScratchM8 array byte sizes at K=2048, E=2048, FF_exp=512; the corresponding padded struct sizeof(KquantMoeStorageT<512>) is 629,264 B with 12 B alignas(16) tail padding, removing the earlier 6,144 B d_sx_t overstatement). Kernels take non-owning pointer views (MoeDpasScratchM8) and allocate no global buffers internally, but callers allocate or borrow substantial device memory for them. Scalar temp_device_scratch_bytes is this documented representative envelope, NOT a fixed per-launch size and NOT 0 B. Only xe2_dense_kquant_iq4xs_dpas_m8 (in-place repack) and xe2_gguf_moe_fast (raw native rows, 256 B SLM/WG only) use 0 B temporary global device workspace.",
+  "temp_scratch": {
+    "moe_dpas_scratch_m8_total_at_K2048_E2048_FF512": {
+      "device_bytes": 629252,
+      "device_bytes_padded_storage": 629264,
+      "host_bytes": 0,
+      "formula": "routing_bytes + act_pack_bytes + block_sum_bytes + act_swiglu_bytes + reduction_slot_bytes = 4612 + 16*K + K + 128*FF_exp + 256*E = 4612 + 32768 + 2048 + 65536 + 524288 = 629252 B raw pointed-to bytes at K=2048, E=2048, FF_exp=512 (xe2_kquant_moe_dpas_m8.hpp:140-152, MoeDpasScratchM8); sizeof(KquantMoeStorageT<512>) = 629,264 B padded.",
+      "ownership": "Caller-owned or borrowed from pre-existing graph scratch; kernels receive pointers only."
+    },
+    "routing": {
+      "device_bytes": 4612,
+      "formula": "d_n_unique (1*int32 = 4 B) + d_u_exp (64*4 = 256 B) + d_u_cnt (64*4 = 256 B) + d_u_tok (64*8*4 = 2048 B) + d_u_slot (64*8*4 = 2048 B) = 4,612 B"
+    },
+    "activation_pack_and_block_sums": {
+      "device_bytes": 34816,
+      "formula": "d_px: (K/16)*8*16 halfs = 8*K halfs = 16*K B (32,768 B at K=2048); d_sx_t: (K/32)*8 floats = (K/32)*8*4 = K B (2,048 B at K=2048, NOT 4*K B — 8 rows times K/32 float sums); total 17*K B = 34,816 B at K=2048 (xe2_kquant_moe_dpas_m8.hpp:148-149)"
+    },
+    "swiglu_activation_intermediate": {
+      "device_bytes": 65536,
+      "formula": "d_act_hf: 64*FF_exp halfs = 128*FF_exp bytes (65,536 B at FF_exp=512; 262,144 B at FF_exp=2048). KquantMoeStorageT<MaxFF> also has internal layout padding/alignment (sizeof(KquantMoeStorageT<512>) = 629,264 B; <2048> = 825,872 B; IQ12/LUT unions add LUT storage or share unions with px/act)."
+    },
+    "reduction_and_down_slot_staging": {
+      "device_bytes": 524288,
+      "formula": "d_down_slot: 64*E floats = 256*E B (524,288 B at E=2048). For grouped prefill M>8 callers alias external rank scratch instead (qwen4_graph.hpp:10225-10239: d_px/d_sx_t in d_shexp_out, d_act_hf in rk.d_moe_act, d_down_slot in rk.d_hc_gate bounded by down_scratch_floats = prefill_mb_cap * hc_dim)."
+    },
+    "caller_allocation_and_borrow_sites": {
+      "device_bytes": 629264,
+      "formula": "Qwen4: KquantMoeStorage allocated per rank via d.alloc_dev<KquantMoeStorage>(1) at qwen4_graph.hpp:5495 (view fields wiring at :10165-10166, :10253-10255), released on return to Lossless. Qwen35: borrows pre-existing GDN QKV allocation rk.d_qkv (reinterpret_cast<Storage*> at qwen35_graph.hpp:1954 with size guard at :1578; LUTs in persistent grids). Qwen4 grouped prefill borrows dead external rank buffers listed above."
+    },
+    "zero_workspace_headers": {
+      "device_bytes": 0,
+      "formula": "xe2_gguf_moe_fast.hpp: 0 B temporary global workspace (uses 256 B SLM per WG for 8-expert reduction epilogue and caller-supplied act_in/out buffers); xe2_dense_kquant_iq4xs_dpas_m8.hpp: 0 B global temporary workspace (in-place repack uses SLM only; grouped dpas workspace above belongs to MoE paths only)."
+    }
+  },
+  "slm_scratch": {
+    "scope": "On-chip per-workgroup SLM (local_accessor / es::slm_init), NOT global device VRAM; listed for completeness so SLM and device scratch are never conflated.",
+    "kquant_repack_sl": "SLM tmp of band uint16_t halfwords: band = nb * xmx_tile_bytes(type) / sizeof(uint16_t) uint16_t elements, so SLM bytes = band * sizeof(uint16_t) = nb * xmx_tile_bytes(type) B per WG (no extra factor of 2 — xmx_tile_bytes(type) already returns BYTES per 256-element K band: 2304 for Q4_K, 2816 for Q5_K, 3360 for Q6_K at lines 37-41), with nb = K/256; e.g. Q6_K K=2048 -> 8*3360 = 26,880 B per WG (Q4_K K=2048 -> 18,432 B; Q5_K K=2048 -> 22,528 B) (xe2_kquant_moe_dpas_m8.hpp:105-123)",
+    "dense_repack_slm": "K<=4096: band_hw uint16s = nb*tile_bytes B (max 53,760 B at K=4096 Q6_K); K>4096: 16*block_bytes B tmp (2,176-3,360 B) + vis_words uint32s (xe2_dense_kquant_iq4xs_dpas_m8.hpp:213-239)",
+    "iq3_repack_slm": "Up to 14,080 B/WG at K=2048 IQ3_S (lines 181-183)",
+    "gguf_moe_fast_slm": "256 B SLM per WG (8 * R=8 floats) for reduction epilogue"
+  }
+}

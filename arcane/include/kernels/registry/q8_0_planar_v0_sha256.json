@@ -1,0 +1,38 @@
+{
+  "SPDX-License-Identifier": "MIT-0",
+  "layout_id": "q8_0_planar_v0",
+  "canonical_id": "ikc:layout/q8_0-planar@1",
+  "status": "experimental",
+  "header": "arcane/include/kernels/registry/q8_0_planar_v0.hpp",
+  "generator": {
+    "program": "arcane/tests/test_q8_0_planar_v0_cpu.cpp prints the hash entries below and compares them with its own constants.",
+    "input": "fill_reference_q8_0(dst, N, K, seed): the raw Q8_0 bytes are N * (K / 32) * 34 splitmix64 outputs, low byte of each, in order. The 64-bit state starts at seed.",
+    "seed": "0x20261229 ^ (N * 1000 + K)",
+    "splitmix64": "state += 0x9e3779b97f4a7c15; z = state; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9; z = (z ^ (z >> 27)) * 0x94d049bb133111eb; output = z ^ (z >> 31); all modulo 2^64",
+    "key": "q8_0_raw_<N>x<K> is the generated Q8_0 input. q8_0_planar_<N>x<K> is the same input after pack_q8_0_to_planar."
+  },
+  "q8_0_raw_16x64": {
+    "bytes": 1088,
+    "sha256": "0dcc868333daa8795ca96dd1b10a2ee65acd08afdc6952750b4bb87a2c95e103"
+  },
+  "q8_0_planar_16x64": {
+    "bytes": 1088,
+    "sha256": "4bed58c97b5e45ed7e3157eb8ee42e103503bf4cc6b41fd84051579ab4e36200"
+  },
+  "q8_0_raw_32x128": {
+    "bytes": 4352,
+    "sha256": "695c041b8020dc81c9fe16c4b0b1ee9849429981e224a3c17ce29ba991a7dfdd"
+  },
+  "q8_0_planar_32x128": {
+    "bytes": 4352,
+    "sha256": "a2d1ea108c4c02f2cb7b8c42c585ff56438305ab7f2058dd8ddd9de05088db65"
+  },
+  "q8_0_raw_64x256": {
+    "bytes": 17408,
+    "sha256": "4fe8811248aac18323492d3a9703eb42031d96115f3d7436a680b1d0311292bd"
+  },
+  "q8_0_planar_64x256": {
+    "bytes": 17408,
+    "sha256": "d78b35ed74eacdce3869d060b87e19da237612fbc260dc56f5995a7e1498f414"
+  }
+}
