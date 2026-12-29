@@ -25,12 +25,12 @@ Newest first. We ran every setup in this table on real B70 cards.
 | --- | --- | --- | --- | --- | --- |
 | **MiniMax-H3** | Video + stereo sound | BF16 (pruned) with an INT8 text encoder: **2 or 6 cards** | Two clips at a time per pair of cards | Deep | [Results](results/minimax-h3-duet-wave62.md) |
 | **LTX 2.5 22B** | Video + stereo sound | BF16 distilled: **4 or 6 cards** | Sound and picture in one run | Deep | [Results](results/ltx25-speed-wave58c.md) |
-| **NemoChonk Nano 95B-A7B Preview** | Chat | UD-Q4_K_XL: **1 card** | MTP draft. Build from source, with about 45 GiB of system RAM | Tuned | [Results](results/nemochonk-1x-wave7.md) |
+| **NemoChonk Nano 95B-A7B Preview** | Chat | UD-Q4_K_XL: **1 card** | MTP draft. Needs v2.8 or newer and about 45 GiB of system RAM | Tuned | [Results](results/nemochonk-1x-wave7.md) |
 | **Muse Glimmer 1.5 30B** | Chat, images | INT4 Q4_K: **1, 2 or 4 cards**<br>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS: **1 card** | DFlash-2 draft | Deep | [Results](results/2026-12-19-glimmer-deepseek.md) |
 | **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft, fully checked on six cards with UD-IQ2_XXS. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](results/2026-12-19-glimmer-deepseek.md#checks): use `--spec 0` unless you are testing the draft | Deep | [Results](docs/release-notes/arcane-v2.6-universal.md) |
 | **Qwen4 35B-A3B** | Chat, images, video input | XeBit4, UD-Q4_K_XL, GSQ-RCO-IQ3_S: **1, 2 or 4 cards**<br>BF16: **4 cards** | DFlash-2 or MTP draft. Also tested as six one-card copies | Deep | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
 | **Inkling-2-Mini** | Chat, images | UD-IQ4_XS with NVFP4 experts: **1, 2 or 4 cards**<br>GSQ-RCO-IQ2_S: **1 card** | DFlash-2 draft. Also tested as six one-card copies | Deep | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
-| **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup, or DSpark in source builds | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
+| **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup. The 24B-A2B can also use a DSpark draft (v2.8 or newer) | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
 | **LFM3 1.7B** | Small chat model | NVFP4: **1 card** | Prompt lookup | Tuned | [Results](docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json) |
 | **LFM2-VL 1.6B** | Images, reading text in screenshots | Q8_0: **1 card** | Can act as an image helper for a text model | Tuned | [Results](docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json) |
 | **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards** | MTP draft | Tuned | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
@@ -243,7 +243,7 @@ five tokens at a time. Full 16-bit KV in both modes. Prefill and decode are from
 In Lossless mode, the first token of a 2K prompt took [4.29 seconds](data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json).
 The [12-task test](#glimmer-15-and-deepseek-flash-1214) below also shows speeds without the draft.
 
-**Also new in source builds**
+**Also new, and in v2.8**
 
 - **Muse Glimmer 1.5, very long prompts:** with UD-Q4_K_XL and 4-bit KV in Balanced mode, it read a 262K-token prompt at
   [909.4 tokens/s](results/muse-glimmer-1x-wave2au.md).

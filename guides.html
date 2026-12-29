@@ -84,7 +84,6 @@
   .package-summary { margin: 0 0 12px; color: var(--muted); }
   .technical { overflow-wrap: anywhere; color: var(--muted); font-size: 14px; }
   .technical summary { color: var(--ink); padding-block: 6px; }
-  .testing-note { margin: 9px 0 0; color: var(--warn); font-size: 13px; }
   .facts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
   .fact { padding: 3px 6px; background: var(--surface); font: 12px/1.4 var(--mono); }
   .metric { display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: center; padding: 16px; border: 0; background: var(--accent-tint); }
@@ -106,7 +105,6 @@
   .profile-chart text { fill: var(--muted); font: 11px var(--mono); }
   .profile-chart .profile-note { margin: 7px 0 0; color: var(--muted); font-size: 13px; }
   .profile-chart .profile-note a { color: var(--ink); border-bottom: 1px solid currentColor; }
-  .profile-empty { margin: 0; padding: 0 10px 10px; color: var(--muted); font-size: 13px; }
   .credit { margin: 13px 0 0; color: var(--muted); font-size: 13px; }
   .credit strong { color: var(--ink); }
   .credit a { border-bottom: 1px solid currentColor; }
@@ -194,7 +192,7 @@
     <details id="multimodal">
       <summary>Vision, video &amp; audio with Open WebUI</summary>
       <div class="recipe">
-        <p>Use the <a href="downloads.html#cli-install">current b70 CLI</a> with the <a href="downloads.html#multimodal">current Arcane bundle</a> (or a local source build). Native video, Whisper ASR, and GPU TTS are included out of the box.</p>
+        <p>Use the <a href="downloads.html#cli-install">current b70 CLI</a> with the <a href="downloads.html#multimodal">current Arcane bundle</a>.</p>
 
         <h3>1. Attach the projector once</h3>
         <p>On one B70, fetch the Qwen3.5-4B Q4_K_M weights and matching image projector. Put <code>start.png</code> and <code>clip.mp4</code> in a <code>media</code> directory under your current directory. Install Pillow for PNG and FFmpeg with ffprobe for video.</p>
@@ -384,7 +382,7 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
   };
   const performanceBlock = item => {
     const profiles = item.performance_profiles || [];
-    if (!profiles.length) return `<details class="performance"><summary>Context performance <span>sweep pending</span></summary><p class="profile-empty">No comparable decode, prefill, and TTFT context sweep is packaged yet. The headline above remains valid only for its stated benchmark shape.</p></details>`;
+    if (!profiles.length) return "";
     const kinds = new Set(profiles.map(profile => profile.x_metric || "context_tokens"));
     const span = kinds.size === 1 && kinds.has("context_tokens")
       ? ` · to ${escapeHtml(shortNumber(Math.max(...profiles.flatMap(profile => profile.points.map(point => point.context_tokens)))))} tokens`
@@ -447,8 +445,7 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
     const people = item.contributors.map(person => `<a href="${escapeHtml(person.profile)}"><strong>${escapeHtml(person.name)}</strong></a> · ${escapeHtml(person.contribution)}`).join("<br>");
     const facts = [
       `${item.hardware.cards}× B70`, lib.quantization, lib.runtime_label,
-      ...lib.operating_systems, ...lib.delivery.map(value => value === "container" ? "Docker / container" : "native"),
-      item.audience
+      ...lib.delivery.filter(value => value === "container").map(() => "Docker")
     ];
     const missing = item.missing.map(value => `<li>${escapeHtml(value)}</li>`).join("");
     const readme = packageReadme(item);
@@ -458,11 +455,10 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
       <div class="package-body">${summary ? `<p class="package-summary">${escapeHtml(summary)}</p>` : ""}
       <div class="facts">${facts.map(value => `<span class="fact">${escapeHtml(value)}</span>`).join("")}</div>
       <div class="metric${metric ? "" : " pending"}">${metric
-        ? `<strong>${escapeHtml(Number(metric.value).toFixed(metric.value >= 100 ? 2 : 3))} ${escapeHtml(metric.unit)}</strong><span>Measured generation speed. Test conditions below.</span>`
+        ? `<strong>${escapeHtml(Number(metric.value).toFixed(metric.value >= 100 ? 2 : 3))} ${escapeHtml(metric.unit)}</strong><span>Writing speed</span>`
         : `<strong>No headline speed yet</strong><span>${escapeHtml(lib.benchmark_status || "No qualified speed published yet.")}</span>`}</div>
-      ${item.missing.length ? `<p class="testing-note">${item.missing.length} validation check${item.missing.length === 1 ? "" : "s"} still open. See limitations below.</p>` : ""}
       ${performanceBlock(item)}
-      <details class="technical"><summary>Test details, limitations &amp; credits</summary>
+      <details class="technical"><summary>Test details, limitations &amp; credits${item.missing.length ? ` · ${item.missing.length} check${item.missing.length === 1 ? "" : "s"} still open` : ""}</summary>
       <p><strong>Exact setup:</strong> ${escapeHtml(lib.variant)}</p>
       <p>${escapeHtml(lib.summary)}</p>
       ${metric ? `<p><strong>Speed test:</strong> ${escapeHtml(metric.scope)}</p>` : ""}
