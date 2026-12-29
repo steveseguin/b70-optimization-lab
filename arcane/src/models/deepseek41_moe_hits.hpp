@@ -1,6 +1,9 @@
 #pragma once
 // DeepSeek-V4.1 routed experts. Keep the M=1 I-quant arithmetic independent
 // for every hit, including duplicate experts and duplicate token indices.
+#include "device.hpp"
+#include "gguf.hpp"
+#include "iquant_lut_cache.hpp"
 #include "xe2_iquant_gguf.hpp"
 #include "xe2_dsv41_moe.hpp"
 #include "dsv41_ep.hpp"

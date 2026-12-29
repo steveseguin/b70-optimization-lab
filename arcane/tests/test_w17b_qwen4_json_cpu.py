@@ -34,6 +34,7 @@ def run_cpu(source):
 
 DRIVER = r"""
 #include "model_graph.hpp"
+#include "sampler_plan_config.hpp"
 #include "xe2_sampler.hpp"
 #include "dispatch_m.hpp"
 #include "tp_allreduce.hpp"
@@ -48,7 +49,8 @@ struct RankLogits { int* q; float* logits; uint32_t local_V, vocab_offset; };
 struct SamplerScratch {};
 void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
                     const uint64_t* pos, const std::vector<std::vector<int32_t>>& hist, uint32_t* out,
-                    SamplerScratch*, const AllowedMaskRows* masks = nullptr) {
+                    SamplerScratch*, const AllowedMaskRows* masks = nullptr,
+                    const SamplerPlan& = SamplerPlan{}) {
     assert(hist.size() == M);
     if (masks) masks->validate(M);
     for (unsigned m = 0; m < M; ++m) {
@@ -188,9 +190,11 @@ class Qwen4Json(unittest.TestCase):
         methods += [method(graph, name) for name in ("bool supports_json_schema(", "int prepare_json_verify_rank(",
                                                      "void fill_verify_sample_req(", "void sample_target_rows_rank(")]
         df = method(graph, "void decode_step_dflash(")
+        mask_sig = sampler.index("inline void apply_mask_and_sample_rows_tp(")
         run_cpu(DRIVER.replace("@methods@", "\n".join(methods))
                 .replace("@tree_ops@", ops[ops.index("inline constexpr int kDdTreeRows"):ops.index("inline uint32_t ddtree_pack_path")])
-                .replace("@mask_sampler@", block(sampler, "inline void apply_mask_and_sample_rows_tp("))
+                .replace("@mask_sampler@", block(sampler, "inline void apply_mask_and_sample_rows_tp(",
+                                                 sampler.index(") {", mask_sig) + 2))
                 .replace("@delta@", df[df.index("const bool use_sampler"):df.index("std::optional<JsonVerifyPlan>")])
                 .replace("@accept@", df[df.index("int32_t emit[MV_MAX]"):df.index("// 4. Commit / roll back")]))
 

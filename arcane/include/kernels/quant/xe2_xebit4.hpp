@@ -8,10 +8,17 @@
 //   - Column-major [K/8, N] q_pack + [K/64, N] u_pack + [N] d_row -> 100% 64B-coalesced Xe2 LSC loads
 //   - Decode M=1..7: ESIMD K-parallel GEMV + fused MoE GateUp SwiGLU + deterministic top-K SLM Down reduce
 //   - Prefill M>=8: Xe2 XMX FP16 DPAS (exact integer q*u in [-128,112] -> 0-ULP FP16 MatB!) for Dense & Grouped MoE
+//
+// Env-free and stateless. Launchers take the scratch pool (xebit4_scratch_pool(), runtime/xebit4_scratch_pool.hpp)
+// and the options (kernel_plan::xebit4_plan(), runtime/kernel_plan_config.hpp) right after the queue, each only
+// where it is used. The plan carries the caller's verify, TP and INT8 state: build it again for every launch.
 
-#include "device.hpp"
-#include "dispatch_m.hpp"
-#include "xebit4_tp_mode.hpp"   // xebit4_is_multi_gpu(): the caller-set TP work-group cap
+#include "ggml_types.hpp"
+#include "kernel_plan_types.hpp"
+#include "prof_sink.hpp"
+#include "xebit4_ptr_meta.hpp"
+#include "xebit4_scratch_pool.hpp"
+#include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
@@ -31,348 +38,9 @@
 
 namespace b70 {
 
-namespace w8g_xebit4 {
-// Wave-8G (Kimi K3.1 Pro, bench_w8g_xebit4.cpp): device-only unique-expert plan for the grouped
-// M = 6..8 MoE kernels, built by MoeGroupW8GKernel and read by MoeGUW8GKernel / MoeDownW8GKernel.
-struct MoePlanW8G {
-    int32_t n_unique;
-    int32_t eid[64];
-    int32_t count[64];
-    int32_t pair_idx[64 * 8];
-};
-} // namespace w8g_xebit4
-
 // -----------------------------------------------------------------------------
-// 1. Per-Device Cached Hadamard Sign Vectors & Reusable Rotation Scratch Pool
+// 1. Sign vectors and rotation scratch: XeBit4ScratchPool (runtime/xebit4_scratch_pool.hpp)
 // -----------------------------------------------------------------------------
-struct XeBit4ScratchPool {
-    static constexpr int MAX_FAST_SIGNS = 8;
-    struct SignEntry {
-        int seed = 0;
-        int K = 0;
-        const int8_t* ptr = nullptr;
-    };
-    // Wave-8G: a lazily allocated, grow-only device buffer (same fast-path / locked-path protocol as x_rot_f32).
-    struct LazyDevBuf {
-        void* ptr = nullptr;
-        size_t cap = 0; // bytes
-        std::atomic<void*> ptr_fast{nullptr};
-        std::atomic<size_t> cap_fast{0};
-    };
-    struct DevEntry {
-        sycl::device dev;
-        sycl::context ctx;
-        sycl::queue q;
-        std::map<std::pair<int, int>, int8_t*> signs; // (had_seed, K_global) -> device int8_t[K_global]
-        SignEntry fast_signs[MAX_FAST_SIGNS]{};
-        std::atomic<int> fast_sign_count{0};
-        float* x_rot_f32 = nullptr;
-        size_t x_rot_f32_cap = 0;
-        std::atomic<float*> x_rot_f32_fast{nullptr};
-        std::atomic<size_t> x_rot_f32_cap_fast{0};
-        sycl::half* x_rot_f16 = nullptr;
-        size_t x_rot_f16_cap = 0;
-        std::atomic<sycl::half*> x_rot_f16_fast{nullptr};
-        std::atomic<size_t> x_rot_f16_cap_fast{0};
-        // Wave-8K: content generation for the shared FP16 rotation and its derived per-row INT8 form.
-        // acquire_rot_f16() is a conservative WRITE acquisition (including external GDN callers);
-        // borrow_rot_f16() is the non-invalidating read path for launch_xebit4_gemm(reuse_rot=true).
-        std::atomic<uint64_t> rot_f16_gen{1};
-        std::atomic<uint64_t> q8_rot_gen{0};
-        std::atomic<const sycl::half*> q8_src_ptr{nullptr};
-        std::atomic<int> q8_mpad{0};
-        std::atomic<int> q8_k{0};
-        LazyDevBuf q8_rot;
-        LazyDevBuf q8_scale;
-        float* ks_buf = nullptr;
-        size_t ks_cap = 0;
-        std::atomic<float*> ks_buf_fast{nullptr};
-        std::atomic<size_t> ks_cap_fast{0};
-        // Wave-8G M = 6..8 scratch (one in-order queue per device; reused only after the consumer launch).
-        LazyDevBuf w8g_moe_plan;       // MoePlanW8G (2,564 B)
-        LazyDevBuf w8g_moe_partial;    // [64 pairs, E] FP32 weighted down partials (512 KiB at E = 2048)
-        LazyDevBuf w8g_shexp_act_rot;  // [8, 512] FP32 FWHT-rotated shared-expert activation
-        LazyDevBuf w8g_shexp_gate;     // [8] FP32 shared-expert sigmoid gate
-        DevEntry(sycl::device d, sycl::context c, sycl::queue qq) : dev(std::move(d)), ctx(std::move(c)), q(std::move(qq)) {}
-        template <class Fn>
-        void for_each_w8g(Fn&& fn) {
-            fn(w8g_moe_plan);
-            fn(w8g_moe_partial);
-            fn(w8g_shexp_act_rot);
-            fn(w8g_shexp_gate);
-            fn(q8_rot);
-            fn(q8_scale);
-        }
-    };
-
-    std::mutex mu;
-    std::vector<std::unique_ptr<DevEntry>> entries;
-    std::atomic<uint64_t> pool_gen{1u};
-
-    ~XeBit4ScratchPool() {
-        for (auto& up : entries) {
-            auto& e = *up;
-            try { e.q.wait(); } catch (...) {}
-            for (auto& kv : e.signs) {
-                if (kv.second) { try { sycl::free(kv.second, e.ctx); } catch (...) {} }
-            }
-            if (e.x_rot_f32) { try { sycl::free(e.x_rot_f32, e.ctx); } catch (...) {} }
-            if (e.x_rot_f16) { try { sycl::free(e.x_rot_f16, e.ctx); } catch (...) {} }
-            if (e.ks_buf)    { try { sycl::free(e.ks_buf,    e.ctx); } catch (...) {} }
-            e.for_each_w8g([&](LazyDevBuf& b) {
-                if (b.ptr) { try { sycl::free(b.ptr, e.ctx); } catch (...) {} }
-            });
-        }
-    }
-
-    DevEntry& get_entry_locked(sycl::queue& q) {
-        sycl::device dev = q.get_device();
-        sycl::context ctx = q.get_context();
-        for (auto& up : entries) {
-            auto& e = *up;
-            if (e.dev == dev) {
-                if (e.ctx != ctx) {
-                    e.fast_sign_count.store(0, std::memory_order_release);
-                    e.x_rot_f32_cap_fast.store(0, std::memory_order_release);
-                    e.x_rot_f16_cap_fast.store(0, std::memory_order_release);
-                    e.ks_cap_fast.store(0, std::memory_order_release);
-                    e.rot_f16_gen.fetch_add(1u, std::memory_order_acq_rel);
-                    e.q8_rot_gen.store(0, std::memory_order_release);
-                    e.q8_src_ptr.store(nullptr, std::memory_order_relaxed);
-                    e.for_each_w8g([](LazyDevBuf& b) { b.cap_fast.store(0, std::memory_order_release); });
-                    pool_gen.fetch_add(1u, std::memory_order_release);
-                    try { e.q.wait(); } catch (...) {}
-                    for (auto& kv : e.signs) if (kv.second) sycl::free(kv.second, e.ctx);
-                    e.signs.clear();
-                    if (e.x_rot_f32) { sycl::free(e.x_rot_f32, e.ctx); e.x_rot_f32 = nullptr; e.x_rot_f32_cap = 0; }
-                    if (e.x_rot_f16) { sycl::free(e.x_rot_f16, e.ctx); e.x_rot_f16 = nullptr; e.x_rot_f16_cap = 0; }
-                    if (e.ks_buf)    { sycl::free(e.ks_buf,    e.ctx); e.ks_buf    = nullptr; e.ks_cap        = 0; }
-                    e.for_each_w8g([&](LazyDevBuf& b) {
-                        if (b.ptr) { sycl::free(b.ptr, e.ctx); b.ptr = nullptr; b.cap = 0; }
-                    });
-                    e.ctx = ctx;
-                    e.q = q;
-                }
-                return e;
-            }
-        }
-        entries.push_back(std::make_unique<DevEntry>(dev, ctx, q));
-        return *entries.back();
-    }
-
-    // Lock-free thread-local queue -> DevEntry* lookup (eliminates global mutex + UR q.get_device()/q.get_context() stalls on TP=2/4!)
-    DevEntry* fast_entry(sycl::queue& q) {
-        struct TlsCache {
-            const sycl::queue* qp = nullptr;
-            uint64_t seen_gen = 0;
-            DevEntry* e = nullptr;
-        };
-        thread_local TlsCache tls{};
-        const uint64_t g = pool_gen.load(std::memory_order_acquire);
-        if (tls.qp == &q && tls.seen_gen == g && tls.e != nullptr) {
-            return tls.e;
-        }
-        std::lock_guard<std::mutex> lk(mu);
-        DevEntry& e = get_entry_locked(q);
-        tls = TlsCache{&q, pool_gen.load(std::memory_order_relaxed), &e};
-        return &e;
-    }
-
-    const int8_t* get_signs(sycl::queue& q, int had_seed, int K_global) {
-        DevEntry* fe = fast_entry(q);
-        const int cnt = fe->fast_sign_count.load(std::memory_order_acquire);
-        for (int i = 0; i < cnt; ++i) {
-            if (fe->fast_signs[i].seed == had_seed && fe->fast_signs[i].K == K_global) {
-                return fe->fast_signs[i].ptr;
-            }
-        }
-        std::lock_guard<std::mutex> lk(mu);
-        DevEntry& e = get_entry_locked(q);
-        auto key = std::make_pair(had_seed, K_global);
-        auto it = e.signs.find(key);
-        if (it != e.signs.end()) return it->second;
-        std::vector<int8_t> h_signs = xebit4_generate_signs(K_global, had_seed);
-        int8_t* d_s = sycl::malloc_device<int8_t>(static_cast<size_t>(K_global), e.dev, e.ctx);
-        if (!d_s) throw std::runtime_error("XeBit4ScratchPool: failed to allocate sign vector");
-        q.memcpy(d_s, h_signs.data(), static_cast<size_t>(K_global));
-        q.wait();
-        e.signs.emplace(key, d_s);
-        const int cur = e.fast_sign_count.load(std::memory_order_relaxed);
-        if (cur < MAX_FAST_SIGNS) {
-            e.fast_signs[cur] = SignEntry{had_seed, K_global, d_s};
-            e.fast_sign_count.store(cur + 1, std::memory_order_release);
-        }
-        return d_s;
-    }
-
-    float* acquire_rot_f32(sycl::queue& q, size_t need_elems) {
-        DevEntry* fe = fast_entry(q);
-        if (need_elems <= fe->x_rot_f32_cap_fast.load(std::memory_order_acquire)) {
-            return fe->x_rot_f32_fast.load(std::memory_order_relaxed);
-        }
-        std::lock_guard<std::mutex> lk(mu);
-        DevEntry& e = get_entry_locked(q);
-        if (need_elems > e.x_rot_f32_cap) {
-            e.x_rot_f32_cap_fast.store(0, std::memory_order_release);
-            if (e.x_rot_f32) { q.wait(); sycl::free(e.x_rot_f32, e.ctx); e.x_rot_f32 = nullptr; e.x_rot_f32_cap = 0; }
-            e.x_rot_f32 = sycl::malloc_device<float>(need_elems, e.dev, e.ctx);
-            if (!e.x_rot_f32) throw std::runtime_error("XeBit4ScratchPool: failed to allocate x_rot_f32");
-            e.x_rot_f32_cap = need_elems;
-            e.x_rot_f32_fast.store(e.x_rot_f32, std::memory_order_relaxed);
-            e.x_rot_f32_cap_fast.store(need_elems, std::memory_order_release);
-        }
-        return e.x_rot_f32;
-    }
-
-    sycl::half* acquire_rot_f16(sycl::queue& q, size_t need_elems) {
-        return acquire_rot_f16_impl(q, need_elems, true);
-    }
-
-    // Read-only borrow for an already-produced P_rot. All other callers conservatively use the
-    // write acquisition above, which also covers producers located outside this header.
-    sycl::half* borrow_rot_f16(sycl::queue& q, size_t need_elems) {
-        return acquire_rot_f16_impl(q, need_elems, false);
-    }
-
-    sycl::half* acquire_rot_f16_impl(sycl::queue& q, size_t need_elems, bool write) {
-        DevEntry* fe = fast_entry(q);
-        if (write) fe->rot_f16_gen.fetch_add(1u, std::memory_order_acq_rel);
-        if (need_elems <= fe->x_rot_f16_cap_fast.load(std::memory_order_acquire)) {
-            return fe->x_rot_f16_fast.load(std::memory_order_relaxed);
-        }
-        std::lock_guard<std::mutex> lk(mu);
-        DevEntry& e = get_entry_locked(q);
-        if (need_elems > e.x_rot_f16_cap) {
-            e.x_rot_f16_cap_fast.store(0, std::memory_order_release);
-            if (e.x_rot_f16) { q.wait(); sycl::free(e.x_rot_f16, e.ctx); e.x_rot_f16 = nullptr; e.x_rot_f16_cap = 0; }
-            e.rot_f16_gen.fetch_add(1u, std::memory_order_acq_rel); // allocation replacement discards contents
-            e.q8_rot_gen.store(0, std::memory_order_release);
-            e.x_rot_f16 = sycl::malloc_device<sycl::half>(need_elems, e.dev, e.ctx);
-            if (!e.x_rot_f16) throw std::runtime_error("XeBit4ScratchPool: failed to allocate x_rot_f16");
-            e.x_rot_f16_cap = need_elems;
-            e.x_rot_f16_fast.store(e.x_rot_f16, std::memory_order_relaxed);
-            e.x_rot_f16_cap_fast.store(need_elems, std::memory_order_release);
-        }
-        return e.x_rot_f16;
-    }
-
-    float* acquire_ks(sycl::queue& q, size_t need_elems) {
-        DevEntry* fe = fast_entry(q);
-        if (need_elems <= fe->ks_cap_fast.load(std::memory_order_acquire)) {
-            return fe->ks_buf_fast.load(std::memory_order_relaxed);
-        }
-        std::lock_guard<std::mutex> lk(mu);
-        DevEntry& e = get_entry_locked(q);
-        if (need_elems > e.ks_cap) {
-            e.ks_cap_fast.store(0, std::memory_order_release);
-            if (e.ks_buf) { q.wait(); sycl::free(e.ks_buf, e.ctx); e.ks_buf = nullptr; e.ks_cap = 0; }
-            e.ks_buf = sycl::malloc_device<float>(need_elems, e.dev, e.ctx);
-            if (!e.ks_buf) throw std::runtime_error("XeBit4ScratchPool: failed to allocate ks_buf");
-            e.ks_cap = need_elems;
-            e.ks_buf_fast.store(e.ks_buf, std::memory_order_relaxed);
-            e.ks_cap_fast.store(need_elems, std::memory_order_release);
-        }
-        return e.ks_buf;
-    }
-
-    // Wave-8G scratch: lock-free when the cached capacity suffices; otherwise allocate (or grow, after
-    // q.wait()) under the pool mutex, exactly like acquire_rot_f32. need_bytes must be > 0.
-    void* acquire_lazy_bytes(sycl::queue& q, LazyDevBuf DevEntry::* which, size_t need_bytes, const char* fail_msg) {
-        DevEntry* fe = fast_entry(q);
-        LazyDevBuf& fb = fe->*which;
-        if (need_bytes <= fb.cap_fast.load(std::memory_order_acquire)) {
-            return fb.ptr_fast.load(std::memory_order_relaxed);
-        }
-        std::lock_guard<std::mutex> lk(mu);
-        DevEntry& e = get_entry_locked(q);
-        LazyDevBuf& b = e.*which;
-        if (need_bytes > b.cap) {
-            b.cap_fast.store(0, std::memory_order_release);
-            if (b.ptr) { q.wait(); sycl::free(b.ptr, e.ctx); b.ptr = nullptr; b.cap = 0; }
-            b.ptr = sycl::malloc_device(need_bytes, e.dev, e.ctx);
-            if (!b.ptr) throw std::runtime_error(fail_msg);
-            b.cap = need_bytes;
-            b.ptr_fast.store(b.ptr, std::memory_order_relaxed);
-            b.cap_fast.store(need_bytes, std::memory_order_release);
-        }
-        return b.ptr;
-    }
-
-    int8_t* acquire_rot_q8(sycl::queue& q, size_t elems) {
-        return static_cast<int8_t*>(acquire_lazy_bytes(
-            q, &DevEntry::q8_rot, elems,
-            "XeBit4ScratchPool: failed to allocate rotated INT8 activations"));
-    }
-
-    float* acquire_rot_q8_scale(sycl::queue& q, size_t elems) {
-        return static_cast<float*>(acquire_lazy_bytes(
-            q, &DevEntry::q8_scale, elems * sizeof(float),
-            "XeBit4ScratchPool: failed to allocate rotated INT8 scales"));
-    }
-
-    w8g_xebit4::MoePlanW8G* acquire_w8g_moe_plan(sycl::queue& q) {
-        return static_cast<w8g_xebit4::MoePlanW8G*>(acquire_lazy_bytes(
-            q, &DevEntry::w8g_moe_plan, sizeof(w8g_xebit4::MoePlanW8G),
-            "XeBit4ScratchPool: failed to allocate w8g_moe_plan"));
-    }
-
-    float* acquire_w8g_moe_down_partial(sycl::queue& q, size_t floats) {
-        return static_cast<float*>(acquire_lazy_bytes(
-            q, &DevEntry::w8g_moe_partial, floats * sizeof(float),
-            "XeBit4ScratchPool: failed to allocate w8g_moe_down_partial"));
-    }
-
-    float* acquire_w8g_shexp_act_rot(sycl::queue& q, size_t floats) {
-        return static_cast<float*>(acquire_lazy_bytes(
-            q, &DevEntry::w8g_shexp_act_rot, floats * sizeof(float),
-            "XeBit4ScratchPool: failed to allocate w8g_shexp_act_rot"));
-    }
-
-    float* acquire_w8g_shexp_gate(sycl::queue& q, size_t floats) {
-        return static_cast<float*>(acquire_lazy_bytes(
-            q, &DevEntry::w8g_shexp_gate, floats * sizeof(float),
-            "XeBit4ScratchPool: failed to allocate w8g_shexp_gate"));
-    }
-};
-
-inline XeBit4ScratchPool& xebit4_scratch_pool() {
-    static XeBit4ScratchPool pool;
-    return pool;
-}
-
-// Wave-8K exact-weight INT8 activation prefill is approximate and therefore opt-in. Lossless keeps
-// the FP16 V2 path unless the environment explicitly sets "1" (or "true").
-inline bool xebit4_int8_prefill_env_explicit() noexcept {
-    static const bool v = []() noexcept {
-        const char* s = std::getenv("B70_XEBIT4_INT8_PREFILL");
-        return s != nullptr && *s != '\0';
-    }();
-    return v;
-}
-inline bool xebit4_int8_prefill_env_default() noexcept {
-    static const bool v = []() noexcept {
-        const char* s = std::getenv("B70_XEBIT4_INT8_PREFILL");
-        if (!s || !*s) return false;
-        return std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 || std::strcmp(s, "TRUE") == 0;
-    }();
-    return v;
-}
-namespace detail {
-inline std::atomic<bool>& xebit4_int8_prefill_storage() noexcept {
-    static std::atomic<bool> v{xebit4_int8_prefill_env_default()};
-    return v;
-}
-} // namespace detail
-inline bool xebit4_int8_prefill_enabled() noexcept {
-    return detail::xebit4_int8_prefill_storage().load(std::memory_order_relaxed);
-}
-inline void set_xebit4_int8_prefill_enabled(bool on) noexcept {
-    detail::xebit4_int8_prefill_storage().store(on, std::memory_order_relaxed);
-}
-inline bool xebit4_int8_prefill_for_mode(QualityMode m) noexcept {
-    if (m == QualityMode::Lossless || xebit4_int8_prefill_env_explicit()) return xebit4_int8_prefill_env_default();
-    return true;
-}
 
 // -----------------------------------------------------------------------------
 // 2. In-Register ESIMD Block-128/64 Signed FWHT (0 SLM, 0 barriers, grf_size<128>, 0 B spill!)
@@ -481,16 +149,16 @@ struct FwhtSignEsimdKernel {
 };
 
 inline void launch_xebit4_fwht_f32(
-    sycl::queue& q, const float* X, float* out_f32,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const float* X, float* out_f32,
     int M, int K, const XeBit4PtrMeta& meta
 ) {
     const int blk = (meta.had_block == 64 || (K % 128 != 0)) ? 64 : 128;
     const int n_blks_k = K / blk;
     const int total = M * n_blks_k;
     // On TP>1, keep ESIMD (simd_size=1) WG<=8 to avoid Intel NEO IOH rwlock_wrlock cliff; TP=1 uses peak WG=64!
-    const int wg = xebit4_is_multi_gpu() ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
+    const int wg = plan.multi_gpu ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
     const int glob = ((total + wg - 1) / wg) * wg;
-    const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
+    const int8_t* d_signs = pool.get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
     if (blk == 128) {
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
             FwhtSignEsimdKernel<128, false>{X, d_signs, out_f32, nullptr, M, M, K, n_blks_k, meta.had_k_off}));
@@ -501,16 +169,16 @@ inline void launch_xebit4_fwht_f32(
 }
 
 inline void launch_xebit4_fwht_f16(
-    sycl::queue& q, const float* X, sycl::half* out_f16,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const float* X, sycl::half* out_f16,
     int M, int Mpad, int K, const XeBit4PtrMeta& meta
 ) {
     const int blk = (meta.had_block == 64 || (K % 128 != 0)) ? 64 : 128;
     const int n_blks_k = K / blk;
     const int total = Mpad * n_blks_k;
     // On TP>1, keep ESIMD (simd_size=1) WG<=8 to avoid Intel NEO IOH rwlock_wrlock cliff; TP=1 uses peak WG=64!
-    const int wg = xebit4_is_multi_gpu() ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
+    const int wg = plan.multi_gpu ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
     const int glob = ((total + wg - 1) / wg) * wg;
-    const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
+    const int8_t* d_signs = pool.get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
     if (blk == 128) {
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
             FwhtSignEsimdKernel<128, true>{X, d_signs, nullptr, out_f16, M, Mpad, K, n_blks_k, meta.had_k_off}));
@@ -533,27 +201,10 @@ inline void launch_xebit4_fwht_f16(
 //     grouped MoE gate-up takes its K-split as a template parameter: KS = 16 is Kimi's measured kernel (twin of
 //     MoeGateUpSwigluXeBit4EsimdKernel<32, 16>), KS = 8 is the twin of the fused M = 1 kernel
 //     MoeGateUpSwigluFwhtXeBit4EsimdKernel<32, 8> that TP = 1 decode runs whenever its guard holds.
-//     Switches (default on): B70_XEBIT4_W8G (master), B70_XEBIT4_W8G_DENSE, B70_XEBIT4_W8G_SHEXP, B70_XEBIT4_W8G_MOE.
+//     Switches (default on): XeBit4Plan::w8g_dense, w8g_shexp, w8g_moe.
 // -----------------------------------------------------------------------------
 namespace w8g_xebit4 {
 namespace es = sycl::ext::intel::esimd;
-
-inline bool enabled() {
-    static const bool v = env_flag("B70_XEBIT4_W8G", true);
-    return v;
-}
-inline bool dense_enabled() {
-    static const bool v = enabled() && env_flag("B70_XEBIT4_W8G_DENSE", true);
-    return v;
-}
-inline bool shexp_enabled() {
-    static const bool v = enabled() && env_flag("B70_XEBIT4_W8G_SHEXP", true);
-    return v;
-}
-inline bool moe_enabled() {
-    static const bool v = enabled() && env_flag("B70_XEBIT4_W8G_MOE", true);
-    return v;
-}
 
 // ---------------------------------------------------------------------------
 // Cliff 2: one exact shared-expert prep plus independent 128-GRF row groups.
@@ -1667,8 +1318,8 @@ inline void launch_moe_down_w8g(
 
 // M = 1 MoE gate-up family selector, shared by launch_xebit4_moe_gate_up_act_fwht_esimd and the Wave-8G grouped
 // path: true exactly when decode runs the fused MoeGateUpSwigluFwhtXeBit4EsimdKernel<32, 8> (gate-up K-split 8).
-inline bool xebit4_moe_gu_fused_fwht_ok(int FF_exp, int K, const XeBit4PtrMeta& meta_dn) noexcept {
-    return !xebit4_is_multi_gpu() && FF_exp >= 256 && (FF_exp % 128) == 0 && meta_dn.had_block == 128 && (K / 64) >= 8;
+inline bool xebit4_moe_gu_fused_fwht_ok(const XeBit4Plan& plan, int FF_exp, int K, const XeBit4PtrMeta& meta_dn) noexcept {
+    return !plan.multi_gpu && FF_exp >= 256 && (FF_exp % 128) == 0 && meta_dn.had_block == 128 && (K / 64) >= 8;
 }
 
 // Wave-8G grouped MoE gate-up for M = 6..8 rows (TP = 1). Rotates X into the pool's X_rot (unless reuse_rot),
@@ -1679,29 +1330,29 @@ inline bool xebit4_moe_gu_fused_fwht_ok(int FF_exp, int K, const XeBit4PtrMeta& 
 // down-side checks mirror MoeDownReduceXeBit4EsimdKernel<32, 4>. Returns false (nothing launched) when any guard
 // fails; when it returns true the caller MUST finish the layer with launch_xebit4_moe_grouped_down_w8g.
 inline bool try_launch_xebit4_moe_grouped_gu_w8g(
-    sycl::queue& q, const uint8_t* W_gu, const uint8_t* W_down, const float* X, const int32_t* exp_ids,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan,
+    const uint8_t* W_gu, const uint8_t* W_down, const float* X, const int32_t* exp_ids,
     float* act_out, int M, int top_k, int FF_exp, int K, int E, int exp_lo, int exp_hi, bool reuse_rot
 ) {
-    if (!w8g_xebit4::moe_enabled() || xebit4_is_multi_gpu() || !q.is_in_order()) return false;
-    if (::b70::verify_mode_on() && ::b70::verify_chunk_cap(M, ::b70::kVerifyChunkMax) < M) return false;
+    if (!plan.w8g_moe || plan.multi_gpu || !q.is_in_order()) return false;
+    if (plan.verify && plan.chunk_cap(M, kPlanVerifyRows) < M) return false;
     if (M < 6 || M > 8 || top_k < 1 || top_k > 8 || M * top_k > 64) return false;
     if ((FF_exp % 32) != 0 || (K % 64) != 0 || (K / 64) < 16) return false;
     if ((E % 32) != 0 || (FF_exp % 64) != 0 || (FF_exp / 64) < 4) return false;
     const XeBit4PtrMeta meta_dn = XeBit4MetaRegistry::instance().get(W_down, FF_exp);
-    const bool m1_fused = xebit4_moe_gu_fused_fwht_ok(FF_exp, K, meta_dn);
+    const bool m1_fused = xebit4_moe_gu_fused_fwht_ok(plan, FF_exp, K, meta_dn);
     const XeBit4PtrMeta meta_gu = XeBit4MetaRegistry::instance().get(W_gu, K);
-    auto& pool = xebit4_scratch_pool();
     float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
     if (!reuse_rot) {
-        launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta_gu);
+        launch_xebit4_fwht_f32(q, pool, plan, X, X_rot, M, K, meta_gu);
     }
-    w8g_xebit4::MoePlanW8G* plan = pool.acquire_w8g_moe_plan(q);
+    w8g_xebit4::MoePlanW8G* groups = pool.acquire_w8g_moe_plan(q);
     const int pairs = M * top_k;
-    w8g_xebit4::launch_moe_group_w8g(q, exp_ids, plan, pairs);
+    w8g_xebit4::launch_moe_group_w8g(q, exp_ids, groups, pairs);
     if (m1_fused) {
-        w8g_xebit4::launch_moe_gu_w8g<8>(q, W_gu, X_rot, plan, act_out, pairs, top_k, FF_exp, K, exp_lo, exp_hi);
+        w8g_xebit4::launch_moe_gu_w8g<8>(q, W_gu, X_rot, groups, act_out, pairs, top_k, FF_exp, K, exp_lo, exp_hi);
     } else {
-        w8g_xebit4::launch_moe_gu_w8g<16>(q, W_gu, X_rot, plan, act_out, pairs, top_k, FF_exp, K, exp_lo, exp_hi);
+        w8g_xebit4::launch_moe_gu_w8g<16>(q, W_gu, X_rot, groups, act_out, pairs, top_k, FF_exp, K, exp_lo, exp_hi);
     }
     return true;
 }
@@ -1711,7 +1362,7 @@ inline bool try_launch_xebit4_moe_grouped_gu_w8g(
 // of act_in [M * top_k, FF_exp] goes into the pool's rotation buffer, exactly as
 // launch_xebit4_moe_down_reduce_esimd(..., act_already_rot = false) does. Out-of-guard shapes throw (fail closed).
 inline void launch_xebit4_moe_grouped_down_w8g(
-    sycl::queue& q, const uint8_t* W_down, const float* act_in, const float* exp_wts, float* out,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const uint8_t* W_down, const float* act_in, const float* exp_wts, float* out,
     int M, int top_k, int E, int FF_exp, bool add_to_out, int exp_lo, int exp_hi
 ) {
     if (M < 6 || M > 8 || top_k < 1 || top_k > 8 || (E % 32) != 0 || (FF_exp % 64) != 0 || (FF_exp / 64) < 4) {
@@ -1719,12 +1370,11 @@ inline void launch_xebit4_moe_grouped_down_w8g(
     }
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_down, FF_exp);
     const int pairs = M * top_k;
-    auto& pool = xebit4_scratch_pool();
     float* act_rot = pool.acquire_rot_f32(q, static_cast<size_t>(pairs) * static_cast<size_t>(FF_exp));
-    launch_xebit4_fwht_f32(q, act_in, act_rot, pairs, FF_exp, meta);
-    w8g_xebit4::MoePlanW8G* plan = pool.acquire_w8g_moe_plan(q);
+    launch_xebit4_fwht_f32(q, pool, plan, act_in, act_rot, pairs, FF_exp, meta);
+    w8g_xebit4::MoePlanW8G* groups = pool.acquire_w8g_moe_plan(q);
     float* partial = pool.acquire_w8g_moe_down_partial(q, static_cast<size_t>(64) * static_cast<size_t>(E));
-    w8g_xebit4::launch_moe_down_w8g(q, W_down, act_rot, plan, exp_wts, partial, out, M, add_to_out,
+    w8g_xebit4::launch_moe_down_w8g(q, W_down, act_rot, groups, exp_wts, partial, out, M, add_to_out,
                                     top_k, E, FF_exp, exp_lo, exp_hi);
 }
 
@@ -1749,7 +1399,7 @@ struct GemvXeBit4EsimdKernel {
     // Wave-8C: M_CONST = 7..8 is reached from verify mode only; wide GRF there.
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
+            sycl::ext::intel::experimental::grf_size<::b70::plan_verify_grf(M_CONST, 6)>
         };
     }
 
@@ -1932,7 +1582,7 @@ inline void dispatch_gemv_xebit4_cfg(
 
 template <int M_CONST>
 inline void launch_gemv_xebit4_m_prerotated(
-    sycl::queue& q, const uint8_t* W, const float* X_rot, float* Y,
+    sycl::queue& q, const XeBit4Plan& plan, const uint8_t* W, const float* X_rot, float* Y,
     int N, int K, const float* bias, bool add_to_y
 ) {
     const uint32_t* qp = reinterpret_cast<const uint32_t*>(W);
@@ -1940,10 +1590,10 @@ inline void launch_gemv_xebit4_m_prerotated(
     const float*    dr = reinterpret_cast<const float*>(W + xebit4_d_offset(N, K));
     const int n_urows = K / 64;
 
-    const bool low_wg = xebit4_is_multi_gpu();
+    const bool low_wg = plan.multi_gpu;
     if constexpr (M_CONST >= 6 && M_CONST <= 8) {
         // Wave-8G: paired 128-GRF row halves with this shape's M = 1 (NT, KS, TPW); never the N >= 32768 lm_head.
-        if (w8g_xebit4::dense_enabled() && N >= 1024 && N < 32768 && (N % 32) == 0 && q.is_in_order() &&
+        if (plan.w8g_dense && N >= 1024 && N < 32768 && (N % 32) == 0 && q.is_in_order() &&
             w8g_xebit4::try_launch_dense_w8g<M_CONST>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y, low_wg)) {
             return;
         }
@@ -1952,7 +1602,7 @@ inline void launch_gemv_xebit4_m_prerotated(
         // Per-column bits depend on (NT, KS, TPW) only, never on M_CONST, so a
         // verify block must use the config M=1 uses: Wave-8C extends the M <= 2
         // KS=1 config for N >= 32768 to every verify chunk width.
-        if (M_CONST <= 2 || ::b70::verify_mode_on()) {
+        if (M_CONST <= 2 || plan.verify) {
             if (N >= 32768) {
                 // TPW=8, KS=1 -> WG=8 (320 WGs for 80K shortlist = 10 exact 32-core waves, minimal NEO IOH skew!)
                 dispatch_gemv_xebit4_cfg<M_CONST, 32, 1, 8>(q, qp, up, dr, X_rot, Y, bias, N, K, n_urows, add_to_y);
@@ -1996,28 +1646,27 @@ inline void launch_gemv_xebit4_m_prerotated(
 }
 
 inline void launch_gemv_xebit4_prerotated(
-    sycl::queue& q, const uint8_t* W, const float* X_rot, float* Y,
+    sycl::queue& q, const XeBit4Plan& plan, const uint8_t* W, const float* X_rot, float* Y,
     int N, int K, int M, const float* bias = nullptr, bool add_to_y = false
 ) {
     // Outside verify mode: chunks of <= 6 rows (unchanged). Wave-8C verify mode:
     // one chunk of up to min(B70_VERIFY_CHUNK, 8) rows; the config follows M=1
     // (see launch_gemv_xebit4_m_prerotated), so per-row bits match M=1.
-    const bool vmode = ::b70::verify_mode_on();
-    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
+    const int max_ch = plan.chunk_cap(plan.verify ? kPlanVerifyRows : 6, kPlanVerifyRows);
     int off = 0;
     while (off < M) {
         int rem = M - off;
         if (rem > max_ch) rem = max_ch;
         const float* xm = X_rot + static_cast<size_t>(off) * static_cast<size_t>(K);
         float* ym       = Y     + static_cast<size_t>(off) * static_cast<size_t>(N);
-        if (rem >= 8)      { launch_gemv_xebit4_m_prerotated<8>(q, W, xm, ym, N, K, bias, add_to_y); off += 8; }
-        else if (rem == 7) { launch_gemv_xebit4_m_prerotated<7>(q, W, xm, ym, N, K, bias, add_to_y); off += 7; }
-        else if (rem == 6) { launch_gemv_xebit4_m_prerotated<6>(q, W, xm, ym, N, K, bias, add_to_y); off += 6; }
-        else if (rem == 5) { launch_gemv_xebit4_m_prerotated<5>(q, W, xm, ym, N, K, bias, add_to_y); off += 5; }
-        else if (rem == 4) { launch_gemv_xebit4_m_prerotated<4>(q, W, xm, ym, N, K, bias, add_to_y); off += 4; }
-        else if (rem == 3) { launch_gemv_xebit4_m_prerotated<3>(q, W, xm, ym, N, K, bias, add_to_y); off += 3; }
-        else if (rem == 2) { launch_gemv_xebit4_m_prerotated<2>(q, W, xm, ym, N, K, bias, add_to_y); off += 2; }
-        else               { launch_gemv_xebit4_m_prerotated<1>(q, W, xm, ym, N, K, bias, add_to_y); off += 1; }
+        if (rem >= 8)      { launch_gemv_xebit4_m_prerotated<8>(q, plan, W, xm, ym, N, K, bias, add_to_y); off += 8; }
+        else if (rem == 7) { launch_gemv_xebit4_m_prerotated<7>(q, plan, W, xm, ym, N, K, bias, add_to_y); off += 7; }
+        else if (rem == 6) { launch_gemv_xebit4_m_prerotated<6>(q, plan, W, xm, ym, N, K, bias, add_to_y); off += 6; }
+        else if (rem == 5) { launch_gemv_xebit4_m_prerotated<5>(q, plan, W, xm, ym, N, K, bias, add_to_y); off += 5; }
+        else if (rem == 4) { launch_gemv_xebit4_m_prerotated<4>(q, plan, W, xm, ym, N, K, bias, add_to_y); off += 4; }
+        else if (rem == 3) { launch_gemv_xebit4_m_prerotated<3>(q, plan, W, xm, ym, N, K, bias, add_to_y); off += 3; }
+        else if (rem == 2) { launch_gemv_xebit4_m_prerotated<2>(q, plan, W, xm, ym, N, K, bias, add_to_y); off += 2; }
+        else               { launch_gemv_xebit4_m_prerotated<1>(q, plan, W, xm, ym, N, K, bias, add_to_y); off += 1; }
     }
 }
 
@@ -2270,7 +1919,7 @@ inline void launch_xebit4_ksplit_reduce(
 
 template <int MT, int NSG>
 inline void launch_gemm_xebit4_xmx_impl(
-    sycl::queue& q, const uint8_t* W, const sycl::half* P_rot, float* Y,
+    sycl::queue& q, XeBit4ScratchPool& pool, const uint8_t* W, const sycl::half* P_rot, float* Y,
     int N, int K, int M, const float* bias, bool add_to_y, int k_splits = 1
 ) {
     const uint32_t* qp = reinterpret_cast<const uint32_t*>(W);
@@ -2281,7 +1930,7 @@ inline void launch_gemm_xebit4_xmx_impl(
     const int gm = (M + M_TILE - 1) / M_TILE;
 
     if (k_splits > 1) {
-        float* Y_part = xebit4_scratch_pool().acquire_ks(q, static_cast<size_t>(k_splits) * static_cast<size_t>(M) * static_cast<size_t>(N));
+        float* Y_part = pool.acquire_ks(q, static_cast<size_t>(k_splits) * static_cast<size_t>(M) * static_cast<size_t>(N));
         prof_emit(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> c_slm(NSG * 128, h);
             h.parallel_for(
@@ -3085,11 +2734,11 @@ inline sycl::event launch_xebit4_int8_xmx_impl(
 }
 
 inline bool try_launch_xebit4_int8_xmx(
-    sycl::queue& q, const uint8_t* W, const sycl::half* P_rot, float* Y,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan,
+    const uint8_t* W, const sycl::half* P_rot, float* Y,
     int N, int K, int M, int Mpad, const float* bias, bool add_to_y
 ) {
-    static const bool use_esimd_xmx = env_flag("B70_XEBIT4_ESIMD_XMX", true);
-    if (!use_esimd_xmx || !xebit4_int8_prefill_enabled()) return false;
+    if (!plan.esimd_xmx || !plan.int8_prefill) return false;
     if (bias != nullptr || add_to_y) return false;
     using Kern = EsimdXeBit4Int8XmxKernel<false>;
     constexpr long long SURF_MAX = 1LL << 24;
@@ -3104,7 +2753,6 @@ inline bool try_launch_xebit4_int8_xmx(
     auto off64 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) != 0u; };
     if (off64(qp) || off64(up) || off64(dr) || off64(P_rot) || off64(Y)) return false;
 
-    auto& pool = xebit4_scratch_pool();
     auto* entry = pool.fast_entry(q);
     const uint64_t gen = entry->rot_f16_gen.load(std::memory_order_acquire);
     const bool cached = entry->q8_rot_gen.load(std::memory_order_acquire) == gen &&
@@ -3131,11 +2779,9 @@ inline bool try_launch_xebit4_int8_xmx(
 // continues to the existing joint_matrix fallbacks (all bit-identical).
 // B70_XEBIT4_ESIMD_XMX=0 and B70_XEBIT4_ESIMD_XMX_V2=0 enable A/B runs.
 inline bool try_launch_xebit4_esimd_xmx(
-    sycl::queue& q, const uint8_t* W, const sycl::half* P_rot, float* Y,
+    sycl::queue& q, const XeBit4Plan& plan, const uint8_t* W, const sycl::half* P_rot, float* Y,
     int N, int K, int M, int Mpad, const float* bias, bool add_to_y
 ) {
-    static const bool use_esimd_xmx = env_flag("B70_XEBIT4_ESIMD_XMX", true);
-    static const bool use_v2 = env_flag("B70_XEBIT4_ESIMD_XMX_V2", true);
     constexpr int WG_N  = 4;
     constexpr int WG_M  = 2;
     using Kern = EsimdXeBit4XmxKernel<4, WG_N, WG_M, true>;
@@ -3143,7 +2789,7 @@ inline bool try_launch_xebit4_esimd_xmx(
     constexpr int BN_WG = Kern::BN_WG;   // 128
     constexpr long long SURF_MAX = 1LL << 24;  // Xe2 2D LSC limit: width/pitch bytes and height rows
 
-    if (!use_esimd_xmx) return false;
+    if (!plan.esimd_xmx) return false;
     // Plain-store epilogue only: bias / accumulate go through the joint_matrix kernels.
     if (bias != nullptr || add_to_y) return false;
     if (M < BM_WG || N < BN_WG || (N % BN_WG) != 0 || K < 64 || (K % 64) != 0) return false;
@@ -3165,7 +2811,7 @@ inline bool try_launch_xebit4_esimd_xmx(
     auto off64 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) != 0u; };
     if (off64(qp) || off64(up) || off64(dr) || off64(P_rot) || off64(Y)) return false;
 
-    if (use_v2) {
+    if (plan.esimd_xmx_v2) {
         using V2 = EsimdXeBit4XmxV2Kernel<false>;
         const int v2_gn = N / V2::BN_WG;
         const int v2_gm = (M + V2::BM_WG - 1) / V2::BM_WG;
@@ -3453,7 +3099,7 @@ struct EsimdKsplitReduceScaleKernel {
 
 template <int TM, int KS>
 inline void launch_coop(
-    sycl::queue& q, const uint32_t* qp, const uint16_t* up, const float* dr,
+    sycl::queue& q, XeBit4ScratchPool& pool, const uint32_t* qp, const uint16_t* up, const float* dr,
     const sycl::half* P_rot, float* Y,
     int N, int K, int M, int Mpad
 ) {
@@ -3463,7 +3109,7 @@ inline void launch_coop(
     float* dst = Y;
     if constexpr (KS > 1) {
         const size_t need = static_cast<size_t>(KS) * M * N;
-        dst = xebit4_scratch_pool().acquire_ks(q, need);
+        dst = pool.acquire_ks(q, need);
     }
     prof_emit(q.parallel_for(
         sycl::nd_range<2>({static_cast<size_t>(gn * KS) * Kern::WG_N, static_cast<size_t>(gm) * Kern::WG_M},
@@ -3482,19 +3128,17 @@ inline void launch_coop(
 } // namespace xebit4_coop
 
 inline bool try_launch_xebit4_esimd_coop(
-    sycl::queue& q, const uint8_t* W, const sycl::half* P_rot, float* Y,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan,
+    const uint8_t* W, const sycl::half* P_rot, float* Y,
     int N, int K, int M, int Mpad, const float* bias, bool add_to_y
 ) {
-    static const bool use_coop = env_flag("B70_XEBIT4_COOP_XMX", true);
-    static const bool use_esimd_xmx = env_flag("B70_XEBIT4_ESIMD_XMX", true);
-    static const bool coop_ks_lossless = env_flag("B70_XEBIT4_COOP_KS_LOSSLESS", false);
-    if (!use_coop || !use_esimd_xmx || verify_mode_on() || M < 17 || !q.is_in_order() || bias != nullptr || add_to_y)
+    if (!plan.coop_xmx || !plan.esimd_xmx || plan.verify || M < 17 || !q.is_in_order() || bias != nullptr || add_to_y)
         return false;
     if (N < 64 || (N % 64) != 0 || K < 64 || (K % 64) != 0) return false;
     constexpr long long SURF_MAX = 1LL << 24;
     if (2LL * K > SURF_MAX || 4LL * N > SURF_MAX || Mpad > SURF_MAX) return false;
 
-    const bool int8_on = xebit4_int8_prefill_enabled();
+    const bool int8_on = plan.int8_prefill;
     using Int8 = EsimdXeBit4Int8XmxKernel<true>;
     using Fp16 = EsimdXeBit4XmxKernel<4, 4, 2, true>;
     const int gm_int8 = (M + Int8::BM_WG - 1) / Int8::BM_WG;
@@ -3516,7 +3160,7 @@ inline bool try_launch_xebit4_esimd_coop(
 
     // Split reductions change FP32 addition order. Keep large lossless projections
     // unsplit unless the operator explicitly enables the alternative reduction.
-    const bool allow_ksplit = int8_on || coop_ks_lossless || M <= 32 || N <= 512;
+    const bool allow_ksplit = int8_on || plan.coop_ks_lossless || M <= 32 || N <= 512;
     const int ur_tot = K / 64;
     int tm = 2;
     int ks = 1;
@@ -3538,37 +3182,36 @@ inline bool try_launch_xebit4_esimd_coop(
 
     using xebit4_coop::launch_coop;
     if (tm == 1) {
-        if (ks == 8)      launch_coop<1, 8>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
-        else if (ks == 4) launch_coop<1, 4>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
-        else if (ks == 2) launch_coop<1, 2>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
-        else              launch_coop<1, 1>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        if (ks == 8)      launch_coop<1, 8>(q, pool, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else if (ks == 4) launch_coop<1, 4>(q, pool, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else if (ks == 2) launch_coop<1, 2>(q, pool, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else              launch_coop<1, 1>(q, pool, qp, up, dr, P_rot, Y, N, K, M, Mpad);
     } else {
-        if (ks == 4)      launch_coop<2, 4>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
-        else if (ks == 2) launch_coop<2, 2>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
-        else              launch_coop<2, 1>(q, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        if (ks == 4)      launch_coop<2, 4>(q, pool, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else if (ks == 2) launch_coop<2, 2>(q, pool, qp, up, dr, P_rot, Y, N, K, M, Mpad);
+        else              launch_coop<2, 1>(q, pool, qp, up, dr, P_rot, Y, N, K, M, Mpad);
     }
     return true;
 }
 
 
 inline void launch_xebit4_gemm(
-    sycl::queue& q, const uint8_t* W, const float* X, float* Y,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const uint8_t* W, const float* X, float* Y,
     int N, int K, int M, const float* bias = nullptr, bool add_to_y = false,
     bool reuse_rot = false, const float* X_prerot_f32 = nullptr
 ) {
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W, K);
-    static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
 
-    if (use_xmx && ::b70::dispatch_m(M) >= 8 && N >= 16 && (N % 16 == 0) && (K % 64 == 0)) {
+    if (plan.xmx_prefill && plan.family_rows(M) >= 8 && N >= 16 && (N % 16 == 0) && (K % 64 == 0)) {
         const int Mpad = xebit4_xmx_mpad(M);
         sycl::half* P_rot = reuse_rot
-            ? xebit4_scratch_pool().borrow_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K))
-            : xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
+            ? pool.borrow_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K))
+            : pool.acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
         if (!reuse_rot) {
-            launch_xebit4_fwht_f16(q, X, P_rot, M, Mpad, K, meta);
+            launch_xebit4_fwht_f16(q, pool, plan, X, P_rot, M, Mpad, K, meta);
         }
-        if (M >= 17 && !verify_mode_on() &&
-            try_launch_xebit4_esimd_coop(q, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
+        if (M >= 17 && !plan.verify &&
+            try_launch_xebit4_esimd_coop(q, pool, plan, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
         const int ur_tot = K / 64;
         if (M <= 32) {
             int ks = 1;
@@ -3576,25 +3219,24 @@ inline void launch_xebit4_gemm(
             else if (N <= 2048 && ur_tot >= 16) ks = 4;
             if (ks > 1 && (ur_tot % ks) != 0) ks = 1;
             if (N >= 16384 && ks == 1) {
-                if (M >= 32)      launch_gemm_xebit4_xmx_impl<4, 8>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
-                else if (M >= 16) launch_gemm_xebit4_xmx_impl<2, 8>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
-                else              launch_gemm_xebit4_xmx_impl<1, 8>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                if (M >= 32)      launch_gemm_xebit4_xmx_impl<4, 8>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                else if (M >= 16) launch_gemm_xebit4_xmx_impl<2, 8>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                else              launch_gemm_xebit4_xmx_impl<1, 8>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
             } else if (N >= 4096 && ks == 1) {
-                if (M >= 32)      launch_gemm_xebit4_xmx_impl<4, 4>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
-                else if (M >= 16) launch_gemm_xebit4_xmx_impl<2, 4>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
-                else              launch_gemm_xebit4_xmx_impl<1, 4>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                if (M >= 32)      launch_gemm_xebit4_xmx_impl<4, 4>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                else if (M >= 16) launch_gemm_xebit4_xmx_impl<2, 4>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                else              launch_gemm_xebit4_xmx_impl<1, 4>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
             } else {
-                if (M >= 32)      launch_gemm_xebit4_xmx_impl<4, 2>(q, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
-                else if (M >= 16) launch_gemm_xebit4_xmx_impl<2, 2>(q, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
-                else              launch_gemm_xebit4_xmx_impl<1, 2>(q, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
+                if (M >= 32)      launch_gemm_xebit4_xmx_impl<4, 2>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
+                else if (M >= 16) launch_gemm_xebit4_xmx_impl<2, 2>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
+                else              launch_gemm_xebit4_xmx_impl<1, 2>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
             }
         } else {
-            if (try_launch_xebit4_int8_xmx(q, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
+            if (try_launch_xebit4_int8_xmx(q, pool, plan, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
             // Wave-8D: ESIMD XMX dense kernel first (bit-exact to NT2/MT4/MT8; it never takes a
             // shape the K-split path would). Returns false -> the joint_matrix paths below.
-            if (try_launch_xebit4_esimd_xmx(q, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
-            static const bool use_nt2 = env_flag("B70_XEBIT4_XMX_NT2", true);
-            if (use_nt2 && M >= 128 && (N % 128) == 0 && ((N / 128) * ((M + 31) / 32) >= 64)) {
+            if (try_launch_xebit4_esimd_xmx(q, plan, W, P_rot, Y, N, K, M, Mpad, bias, add_to_y)) return;
+            if (plan.xmx_nt2 && M >= 128 && (N % 128) == 0 && ((N / 128) * ((M + 31) / 32) >= 64)) {
                 if ((N % 256) == 0 && ((N / 256) * ((M + 31) / 32) >= 128)) {
                     launch_gemm_xebit4_xmx_nt2_impl<8>(q, W, P_rot, Y, N, K, M, bias, add_to_y);
                 } else {
@@ -3605,8 +3247,8 @@ inline void launch_xebit4_gemm(
                 const int nsg_cand = (N >= 1024) ? 8 : 4;
                 const bool use_mt8 = (M >= 256) && (((N + nsg_cand * 16 - 1) / (nsg_cand * 16)) * ((M + 63) / 64) >= 64);
                 if (use_mt8) {
-                    if (N >= 1024) launch_gemm_xebit4_xmx_impl<8, 8>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
-                    else           launch_gemm_xebit4_xmx_impl<8, 4>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                    if (N >= 1024) launch_gemm_xebit4_xmx_impl<8, 8>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                    else           launch_gemm_xebit4_xmx_impl<8, 4>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
                 } else {
                     const int gn4 = (N + 63) / 64;
                     const int gm4 = (M + 31) / 32;
@@ -3614,11 +3256,11 @@ inline void launch_xebit4_gemm(
                     if (N <= 512 && ur_tot >= 16 && (gn4 * gm4 < 64)) ks = (ur_tot >= 64) ? 8 : 4;
                     if (ks > 1 && (ur_tot % ks) != 0) ks = 1;
                     if (ks > 1) {
-                        launch_gemm_xebit4_xmx_impl<2, 4>(q, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
+                        launch_gemm_xebit4_xmx_impl<2, 4>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, ks);
                     } else if (N >= 1024) {
-                        launch_gemm_xebit4_xmx_impl<4, 8>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                        launch_gemm_xebit4_xmx_impl<4, 8>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
                     } else {
-                        launch_gemm_xebit4_xmx_impl<4, 4>(q, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
+                        launch_gemm_xebit4_xmx_impl<4, 4>(q, pool, W, P_rot, Y, N, K, M, bias, add_to_y, 1);
                     }
                 }
             }
@@ -3627,14 +3269,14 @@ inline void launch_xebit4_gemm(
     }
 
     if (X_prerot_f32 != nullptr) {
-        launch_gemv_xebit4_prerotated(q, W, X_prerot_f32, Y, N, K, M, bias, add_to_y);
+        launch_gemv_xebit4_prerotated(q, plan, W, X_prerot_f32, Y, N, K, M, bias, add_to_y);
         return;
     }
-    float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
+    float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
     if (!reuse_rot) {
-        launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
+        launch_xebit4_fwht_f32(q, pool, plan, X, X_rot, M, K, meta);
     }
-    launch_gemv_xebit4_prerotated(q, W, X_rot, Y, N, K, M, bias, add_to_y);
+    launch_gemv_xebit4_prerotated(q, plan, W, X_rot, Y, N, K, M, bias, add_to_y);
 }
 
 // -----------------------------------------------------------------------------
@@ -4091,7 +3733,7 @@ struct ShexpGateUpSwigluXeBit4EsimdKernel {
 
 template <int M_CONST>
 inline void launch_xebit4_shexp_gu_m_prerotated(
-    sycl::queue& q, const uint8_t* W_gu, const float* X_rot, float* act_out,
+    sycl::queue& q, const XeBit4Plan& plan, const uint8_t* W_gu, const float* X_rot, float* act_out,
     int sff, int K
 ) {
     const int N_gu = 2 * sff;
@@ -4101,7 +3743,7 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
     const int n_urows = K / 64;
     if constexpr (M_CONST >= 6 && M_CONST <= 8) {
         // Wave-8G: paired 128-GRF row halves of the TP = 1 <16, 16> kernel below (same per-row bits as M = 1).
-        if (w8g_xebit4::shexp_enabled() && !xebit4_is_multi_gpu() && (sff % 16) == 0 && n_urows >= 16 &&
+        if (plan.w8g_shexp && !plan.multi_gpu && (sff % 16) == 0 && n_urows >= 16 &&
             q.is_in_order()) {
             w8g_xebit4::launch_shexp_gu_w8g<M_CONST>(q, W_gu, X_rot, act_out, sff, K);
             return;
@@ -4110,7 +3752,7 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
     // Wave-9A: the column tile NT only sets how many output columns one work-group carries; every column's K loop,
     // unpack, accumulation chain and ascending KS reduction are lane-local, so a narrower NT with the same KS gives the
     // same bits and NT_old / NT_new times more work-groups (sff = 128 at TP = 4 ran on 16 WGs, i.e. half the Xe cores).
-    if (xebit4_is_multi_gpu() && sff <= 256 && (sff % 8) == 0 && n_urows >= 8) {
+    if (plan.multi_gpu && sff <= 256 && (sff % 8) == 0 && n_urows >= 8) {
         // TP=2/4 (sff=256/128) on the WG <= 8 driver: unchanged <NT = 8, KS = 8> tiling (NT = 4 measured no faster:
         // each thread walks n_urows / 8 = 4 u-rows in series). Wave-9A: at M = 1, PIPE loads the next u-row's weights
         // while the current one computes (load timing only; same arithmetic and order). Card-4 cold-DRAM: M = 1
@@ -4139,20 +3781,20 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
             ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 8, 8, (M_CONST == 1)>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
         return;
     }
-    if (!xebit4_is_multi_gpu() && sff <= 256 && (sff % 8) == 0 && n_urows >= 16) {
+    if (!plan.multi_gpu && sff <= 256 && (sff % 8) == 0 && n_urows >= 16) {
         // TP=1 kernel family on sff <= 256: KS = 16 kept, NT 16 -> 8.
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * 16u, 16u),
             ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 8, 16>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
         return;
     }
-    if (xebit4_is_multi_gpu() && (sff % 8) == 0 && n_urows >= 8) {
+    if (plan.multi_gpu && (sff % 8) == 0 && n_urows >= 8) {
         // sff > 256 on the WG <= 8 driver: KS = 8 kept, NT 16 -> 8.
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(sff / 8) * 8u, 8u),
             ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 8, 8>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
         return;
     }
     const int n_tiles = sff / 16;
-    if (!xebit4_is_multi_gpu() && n_urows >= 16) {
+    if (!plan.multi_gpu && n_urows >= 16) {
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_tiles) * 16u, 16u),
             ShexpGateUpSwigluXeBit4EsimdKernel<M_CONST, 16, 16>{qp, up, dr, X_rot, act_out, sff, K, n_urows}));
     } else if (n_urows >= 8) {
@@ -4168,41 +3810,42 @@ inline void launch_xebit4_shexp_gu_m_prerotated(
 }
 
 inline void launch_xebit4_shexp_gate_up_swiglu(
-    sycl::queue& q, const uint8_t* W_gu, const float* X, float* act_out,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const uint8_t* W_gu, const float* X, float* act_out,
     int sff, int K, int M, bool reuse_rot = false
 ) {
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_gu, K);
-    float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
+    float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
     if (!reuse_rot) {
-        launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
+        launch_xebit4_fwht_f32(q, pool, plan, X, X_rot, M, K, meta);
     }
     // Honor VerifyScope chunk width (B70_VERIFY_CHUNK) while keeping one chunk through M=8 by default.
-    const int max_ch = ::b70::verify_chunk_cap(8, ::b70::kVerifyChunkMax);
+    const int max_ch = plan.chunk_cap(8, kPlanVerifyRows);
     int off = 0;
     while (off < M) {
         int rem = M - off;
         if (rem > max_ch) rem = max_ch;
         const float* xm = X_rot   + static_cast<size_t>(off) * static_cast<size_t>(K);
         float* am       = act_out + static_cast<size_t>(off) * static_cast<size_t>(sff);
-        if (rem >= 8)      { launch_xebit4_shexp_gu_m_prerotated<8>(q, W_gu, xm, am, sff, K); off += 8; }
-        else if (rem == 7) { launch_xebit4_shexp_gu_m_prerotated<7>(q, W_gu, xm, am, sff, K); off += 7; }
-        else if (rem == 6) { launch_xebit4_shexp_gu_m_prerotated<6>(q, W_gu, xm, am, sff, K); off += 6; }
-        else if (rem == 5) { launch_xebit4_shexp_gu_m_prerotated<5>(q, W_gu, xm, am, sff, K); off += 5; }
-        else if (rem == 4) { launch_xebit4_shexp_gu_m_prerotated<4>(q, W_gu, xm, am, sff, K); off += 4; }
-        else if (rem == 3) { launch_xebit4_shexp_gu_m_prerotated<3>(q, W_gu, xm, am, sff, K); off += 3; }
-        else if (rem == 2) { launch_xebit4_shexp_gu_m_prerotated<2>(q, W_gu, xm, am, sff, K); off += 2; }
-        else               { launch_xebit4_shexp_gu_m_prerotated<1>(q, W_gu, xm, am, sff, K); off += 1; }
+        if (rem >= 8)      { launch_xebit4_shexp_gu_m_prerotated<8>(q, plan, W_gu, xm, am, sff, K); off += 8; }
+        else if (rem == 7) { launch_xebit4_shexp_gu_m_prerotated<7>(q, plan, W_gu, xm, am, sff, K); off += 7; }
+        else if (rem == 6) { launch_xebit4_shexp_gu_m_prerotated<6>(q, plan, W_gu, xm, am, sff, K); off += 6; }
+        else if (rem == 5) { launch_xebit4_shexp_gu_m_prerotated<5>(q, plan, W_gu, xm, am, sff, K); off += 5; }
+        else if (rem == 4) { launch_xebit4_shexp_gu_m_prerotated<4>(q, plan, W_gu, xm, am, sff, K); off += 4; }
+        else if (rem == 3) { launch_xebit4_shexp_gu_m_prerotated<3>(q, plan, W_gu, xm, am, sff, K); off += 3; }
+        else if (rem == 2) { launch_xebit4_shexp_gu_m_prerotated<2>(q, plan, W_gu, xm, am, sff, K); off += 2; }
+        else               { launch_xebit4_shexp_gu_m_prerotated<1>(q, plan, W_gu, xm, am, sff, K); off += 1; }
     }
 }
 
 inline void launch_xebit4_moe_gate_up_act_esimd(
-    sycl::queue& q, const uint8_t* W_gu, const float* X, const int32_t* exp_ids, float* act_out,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan,
+    const uint8_t* W_gu, const float* X, const int32_t* exp_ids, float* act_out,
     int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false
 ) {
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_gu, K);
-    float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
+    float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
     if (!reuse_rot) {
-        launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
+        launch_xebit4_fwht_f32(q, pool, plan, X, X_rot, M, K, meta);
     }
     const int N_gu = 2 * FF_exp;
     const size_t exp_b = xebit4_expert_bytes(N_gu, K);
@@ -4210,7 +3853,7 @@ inline void launch_xebit4_moe_gate_up_act_esimd(
     const size_t d_off = xebit4_d_offset(N_gu, K);
     const int n_urows = K / 64;
 
-    if (!xebit4_is_multi_gpu() && (FF_exp % 32) == 0 && n_urows >= 16) {
+    if (!plan.multi_gpu && (FF_exp % 32) == 0 && n_urows >= 16) {
         const int n_wgs = M * top_k * (FF_exp / 32);
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * 16u, 16u),
             MoeGateUpSwigluXeBit4EsimdKernel<32, 16>{W_gu, X_rot, exp_ids, act_out, exp_b, u_off, d_off,
@@ -4234,7 +3877,7 @@ inline void launch_xebit4_moe_gate_up_act_esimd(
 }
 
 inline void launch_xebit4_moe_down_reduce_esimd(
-    sycl::queue& q, const uint8_t* W_down, const float* act_in,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const uint8_t* W_down, const float* act_in,
     const int32_t* exp_ids, const float* exp_wts, float* out,
     int M, int top_k, int E, int FF_exp, bool add_to_out, int exp_lo, int exp_hi,
     bool act_already_rot = false
@@ -4243,8 +3886,8 @@ inline void launch_xebit4_moe_down_reduce_esimd(
     if (!act_already_rot) {
         const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_down, FF_exp);
         const int total_pairs = M * top_k;
-        float* rot_buf = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(total_pairs) * static_cast<size_t>(FF_exp));
-        launch_xebit4_fwht_f32(q, act_in, rot_buf, total_pairs, FF_exp, meta);
+        float* rot_buf = pool.acquire_rot_f32(q, static_cast<size_t>(total_pairs) * static_cast<size_t>(FF_exp));
+        launch_xebit4_fwht_f32(q, pool, plan, act_in, rot_buf, total_pairs, FF_exp, meta);
         act_rot = rot_buf;
     }
 
@@ -4255,7 +3898,7 @@ inline void launch_xebit4_moe_down_reduce_esimd(
 
     // TP=1: KS_DOWN=4 (534 GB/s peak BW, zero multi-GPU skew).
     // TP>1: KS_DOWN=1 (WG = top_k = 8, 1 barrier only -> 481 GB/s + minimum Intel NEO IOH rwlock skew!).
-    if (!xebit4_is_multi_gpu() && (E % 32) == 0 && top_k <= 8 && n_urows >= 4) {
+    if (!plan.multi_gpu && (E % 32) == 0 && top_k <= 8 && n_urows >= 4) {
         const int n_wgs = M * (E / 32);
         const size_t wg = static_cast<size_t>(top_k) * 4u;
         prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_wgs) * wg, wg),
@@ -4767,15 +4410,15 @@ struct HcPreGatedMeanFwhtF16EsimdKernel {
 };
 
 inline void launch_xebit4_hc_pre_gated_mean_fwht_f16(
-    sycl::queue& q, const float* xn, const float* gate, float* cur_f32,
+    sycl::queue& q, XeBit4ScratchPool& pool, const float* xn, const float* gate, float* cur_f32,
     int M, int Mpad, int E, int had_seed
 ) {
     const int n_blks = E / 128;
     const int total = Mpad * n_blks;
     constexpr int wg = 8; // Keep ESIMD WG<=8 to avoid Intel NEO IOH per-thread payload rwlock_wrlock cliff!
     const int glob = ((total + wg - 1) / wg) * wg;
-    const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, had_seed, E);
-    sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(E));
+    const int8_t* d_signs = pool.get_signs(q, had_seed, E);
+    sycl::half* P_rot = pool.acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(E));
     prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
         HcPreGatedMeanFwhtF16EsimdKernel{xn, gate, d_signs, cur_f32, P_rot, M, Mpad, E, n_blks}));
 }
@@ -4979,10 +4622,7 @@ struct EsimdXmxHcUpPreMeanFwhtKernel {
 // both use exact_sigmoid64 (<= 1 ULP of IEEE). Live: next_tok=791 identical on P2048 and ragged P2000,
 // -17.3 ms prefill on 1x, -12..-19 ms on 4x. B70_XEBIT4_FUSE_HC_UP_PREFILL=0 restores hc_up GEMM +
 // HcPreGatedMeanFwhtF16 (the pre-Wave-8F lossless path).
-inline bool xebit4_hc_up_fwht_prefill_enabled() noexcept {
-    static const bool env_on = env_flag("B70_ESIMD_XMX", true) && env_flag("B70_XEBIT4_FUSE_HC_UP_PREFILL", true);
-    return env_on;
-}
+inline bool xebit4_hc_up_fwht_prefill_enabled(const XeBit4Plan& plan) noexcept { return plan.fuse_hc_up_prefill; }
 
 inline bool xebit4_hc_up_fwht_prefill_shape_ok(int E, int hc_lr, int M) noexcept {
     return M >= 33 && E >= 128 && (E % 128) == 0 && hc_lr >= 256 && (hc_lr % 256) == 0;
@@ -4992,7 +4632,7 @@ inline bool xebit4_hc_up_fwht_prefill_shape_ok(int E, int hc_lr, int M) noexcept
 // [xebit4_xmx_mpad(M), E] in the XeBit4 rotation scratch, exactly where launch_xebit4_gemm(reuse_rot=true) reads.
 // Returns false (nothing launched) when the shape or a 64-byte alignment does not fit.
 inline bool launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
-    sycl::queue& q, const uint8_t* W, const sycl::half* P_lo, const float* Xn,
+    sycl::queue& q, XeBit4ScratchPool& pool, const uint8_t* W, const sycl::half* P_lo, const float* Xn,
     float* cur_f32, int E, int hc_lr, int M, int had_seed
 ) {
     if (!xebit4_hc_up_fwht_prefill_shape_ok(E, hc_lr, M)) return false;
@@ -5003,8 +4643,8 @@ inline bool launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
         return false;
     }
     const int mpad_xe = xebit4_xmx_mpad(M);
-    const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, had_seed, E);
-    sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad_xe) * static_cast<size_t>(E));
+    const int8_t* d_signs = pool.get_signs(q, had_seed, E);
+    sycl::half* P_rot = pool.acquire_rot_f16(q, static_cast<size_t>(mpad_xe) * static_cast<size_t>(E));
     if (!aligned64(P_rot)) return false;
 
     constexpr int MT = 4;
@@ -5040,7 +4680,7 @@ struct HcUpPreMeanFwhtQ8PEsimdKernel {
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
+            sycl::ext::intel::experimental::grf_size<::b70::plan_verify_grf(M_CONST, 6)>
         };
     }
 
@@ -5416,29 +5056,28 @@ inline void launch_hcup_fwht_split_w8f(
 }
 
 inline bool launch_xebit4_hc_up_pre_mean_fwht_q8p(
-    sycl::queue& q, const uint8_t* W_up, const float* lo, const float* xn,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const uint8_t* W_up, const float* lo, const float* xn,
     float* cur_out, int E, int M, int had_seed
 ) {
     // 0 = disabled (TP>1 default: 2048-thread WG=8 M-batched HcUpPreMeanQ8P [392 GB/s] + WG=8 FWHT!),
     // 2 = fuse M>=1 (TP=1 default: WG=64 M-batched, 0-ULP identical across M=1..6!)
-    static const int fuse_hc = env_int("B70_XEBIT4_FUSE_HC_FWHT", -1);
-    const bool mgpu = xebit4_is_multi_gpu();
-    const int eff_fuse = (fuse_hc >= 0) ? fuse_hc : (mgpu ? 0 : 2);
+    const bool mgpu = plan.multi_gpu;
+    const int eff_fuse = (plan.fuse_hc_fwht >= 0) ? plan.fuse_hc_fwht : (mgpu ? 0 : 2);
     // Wave-8B VerifyScope: in verify mode the decision follows M=1 (dispatch_m), so M_ver = 7..8
     // never falls back to a different family than serial decode. Wave-8C: the verify block runs
     // as one chunk of up to 8 rows (B70_VERIFY_CHUNK caps it).
-    const bool vmode = ::b70::verify_mode_on();
+    const bool vmode = plan.verify;
     if (eff_fuse <= 0 || M <= 0 || (M > 6 && !vmode) || (E % 128) != 0) return false;
-    if (::b70::dispatch_m(M) == 1 && eff_fuse < 2) return false;
+    if (plan.family_rows(M) == 1 && eff_fuse < 2) return false;
     if (((reinterpret_cast<uintptr_t>(W_up) & 15u) != 0u) || ((reinterpret_cast<uintptr_t>(lo) & 15u) != 0u)) return false;
-    const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, had_seed, E);
-    float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
+    const int8_t* d_signs = pool.get_signs(q, had_seed, E);
+    float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
     const size_t n_blks = static_cast<size_t>(E / 128);
     const size_t E_sz = static_cast<size_t>(E);
     // Outside verify mode: chunks of <= 6 rows (unchanged). Wave-8C verify mode:
     // one chunk of up to min(B70_VERIFY_CHUNK, 8) rows (per-e bits are M- and
     // WG_TH-independent, see the kernel).
-    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
+    const int max_ch = plan.chunk_cap(vmode ? kPlanVerifyRows : 6, kPlanVerifyRows);
     // Wave-8F: M = 6..8 chunks at E = 2048 run paired HC Up + standalone FWHT (two in-order launches, same bits).
     const bool split_w8f = (E == hcup_w8f::E) && q.is_in_order() &&
                            ((reinterpret_cast<uintptr_t>(cur_out) & 15u) == 0u);
@@ -5540,25 +5179,24 @@ struct MulSigmoidGateFwhtEsimdKernel {
 };
 
 inline void launch_xebit4_mul_sigmoid_gate_fwht(
-    sycl::queue& q, const uint8_t* W_wo, const float* attn, const float* gate,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const uint8_t* W_wo, const float* attn, const float* gate,
     int M, int K
 ) {
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_wo, K);
     const int n_blks_k = K / 128;
-    const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
-    static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
-    if (use_xmx && ::b70::dispatch_m(M) >= 8) {
+    const int8_t* d_signs = pool.get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : K);
+    if (plan.xmx_prefill && plan.family_rows(M) >= 8) {
         const int Mpad = xebit4_xmx_mpad(M);
-        sycl::half* P_rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
+        sycl::half* P_rot = pool.acquire_rot_f16(q, static_cast<size_t>(Mpad) * static_cast<size_t>(K));
         const int total = Mpad * n_blks_k;
-        const int wg = xebit4_is_multi_gpu() ? 8 : 64;
+        const int wg = plan.multi_gpu ? 8 : 64;
         const int glob = ((total + wg - 1) / wg) * wg;
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
             MulSigmoidGateFwhtEsimdKernel<true>{attn, gate, d_signs, nullptr, P_rot, M, Mpad, K, n_blks_k, meta.had_k_off}));
     } else {
-        float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
+        float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
         const int total = M * n_blks_k;
-        const int wg = xebit4_is_multi_gpu() ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
+        const int wg = plan.multi_gpu ? ((total >= 8) ? 8 : 1) : ((total >= 64) ? 64 : ((total >= 16) ? 16 : 1));
         const int glob = ((total + wg - 1) / wg) * wg;
         prof_emit(q.parallel_for(sycl::nd_range<1>(glob, wg),
             MulSigmoidGateFwhtEsimdKernel<false>{attn, gate, d_signs, X_rot, nullptr, M, M, K, n_blks_k, meta.had_k_off}));
@@ -5578,7 +5216,7 @@ struct GemvXeBit4QkvEsimdKernel {
     // Wave-8C: M_CONST = 7..8 is reached from verify mode only; wide GRF there.
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<::b70::verify_wide_grf(M_CONST, 6)>
+            sycl::ext::intel::experimental::grf_size<::b70::plan_verify_grf(M_CONST, 6)>
         };
     }
 
@@ -5732,7 +5370,7 @@ struct GemvXeBit4QkvEsimdKernel {
 
 template <int M_CONST>
 inline void launch_xebit4_qkv_gemv_m(
-    sycl::queue& q,
+    sycl::queue& q, const XeBit4Plan& plan,
     const uint8_t* Wq, float* Yq, int Nq,
     const uint8_t* Wk, float* Yk, int Nk,
     const uint8_t* Wv, float* Yv, int Nv,
@@ -5756,27 +5394,26 @@ inline void launch_xebit4_qkv_gemv_m(
                 X_rot, K, K / 64, t_q, t_qk, t_tot
             }));
     };
-    if (xebit4_is_multi_gpu()) launch_ks(std::integral_constant<int, 8>{});
-    else                       launch_ks(std::integral_constant<int, 16>{});
+    if (plan.multi_gpu) launch_ks(std::integral_constant<int, 8>{});
+    else                launch_ks(std::integral_constant<int, 16>{});
 }
 
 inline void launch_xebit4_qkv_gemv_esimd(
-    sycl::queue& q,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan,
     const uint8_t* Wq, float* Yq, int Nq,
     const uint8_t* Wk, float* Yk, int Nk,
     const uint8_t* Wv, float* Yv, int Nv,
     const float* X, int K, int M, bool reuse_rot = false
 ) {
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(Wq, K);
-    float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
+    float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
     if (!reuse_rot) {
-        launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta);
+        launch_xebit4_fwht_f32(q, pool, plan, X, X_rot, M, K, meta);
     }
     // Wave-8C: KS depends on the host topology only (16 on TP=1, 8 on TP>1), so
     // verify mode runs the whole block (up to 8 rows) in one launch; outside
     // verify, chunks of <= 6 rows (unchanged).
-    const bool vmode = ::b70::verify_mode_on();
-    const int max_ch = ::b70::verify_chunk_cap(vmode ? ::b70::kVerifyChunkMax : 6, ::b70::kVerifyChunkMax);
+    const int max_ch = plan.chunk_cap(plan.verify ? kPlanVerifyRows : 6, kPlanVerifyRows);
     int off = 0;
     while (off < M) {
         const int rem = (M - off > max_ch) ? max_ch : (M - off);
@@ -5784,14 +5421,14 @@ inline void launch_xebit4_qkv_gemv_esimd(
         float* yqm = Yq + static_cast<size_t>(off) * static_cast<size_t>(Nq);
         float* ykm = Yk + static_cast<size_t>(off) * static_cast<size_t>(Nk);
         float* yvm = Yv + static_cast<size_t>(off) * static_cast<size_t>(Nv);
-        if (rem >= 8)      { launch_xebit4_qkv_gemv_m<8>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 8; }
-        else if (rem == 7) { launch_xebit4_qkv_gemv_m<7>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 7; }
-        else if (rem == 6) { launch_xebit4_qkv_gemv_m<6>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 6; }
-        else if (rem == 5) { launch_xebit4_qkv_gemv_m<5>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 5; }
-        else if (rem == 4) { launch_xebit4_qkv_gemv_m<4>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 4; }
-        else if (rem == 3) { launch_xebit4_qkv_gemv_m<3>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 3; }
-        else if (rem == 2) { launch_xebit4_qkv_gemv_m<2>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 2; }
-        else               { launch_xebit4_qkv_gemv_m<1>(q, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 1; }
+        if (rem >= 8)      { launch_xebit4_qkv_gemv_m<8>(q, plan, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 8; }
+        else if (rem == 7) { launch_xebit4_qkv_gemv_m<7>(q, plan, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 7; }
+        else if (rem == 6) { launch_xebit4_qkv_gemv_m<6>(q, plan, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 6; }
+        else if (rem == 5) { launch_xebit4_qkv_gemv_m<5>(q, plan, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 5; }
+        else if (rem == 4) { launch_xebit4_qkv_gemv_m<4>(q, plan, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 4; }
+        else if (rem == 3) { launch_xebit4_qkv_gemv_m<3>(q, plan, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 3; }
+        else if (rem == 2) { launch_xebit4_qkv_gemv_m<2>(q, plan, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 2; }
+        else               { launch_xebit4_qkv_gemv_m<1>(q, plan, Wq, yqm, Nq, Wk, ykm, Nk, Wv, yvm, Nv, xm, K); off += 1; }
     }
 }
 
@@ -5971,7 +5608,7 @@ struct MoeGateUpSwigluFwhtXeBit4EsimdKernel {
 };
 
 inline bool launch_xebit4_moe_gate_up_act_fwht_esimd(
-    sycl::queue& q, const uint8_t* W_gu, const uint8_t* W_down,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const uint8_t* W_gu, const uint8_t* W_down,
     const float* X, const int32_t* exp_ids, float* act_rot_out,
     int M, int top_k, int FF_exp, int K, int exp_lo, int exp_hi, bool reuse_rot = false
 ) {
@@ -5980,14 +5617,14 @@ inline bool launch_xebit4_moe_gate_up_act_fwht_esimd(
     // fall back to MoeGateUpSwigluXeBit4EsimdKernel<32,8> (WG=8, 32*M..64*M WGs -> 100% 32-core fill + minimal NEO skew!).
     // On TP=1 (zero multi-GPU skew), fused <32,8> (WG=32, 32*M WGs) hits peak 568 GB/s in 1 launch!
     // (Wave-8G: the guard lives in xebit4_moe_gu_fused_fwht_ok so the grouped M = 6..8 path picks the same K-split.)
-    if (!xebit4_moe_gu_fused_fwht_ok(FF_exp, K, meta_dn)) return false;
+    if (!xebit4_moe_gu_fused_fwht_ok(plan, FF_exp, K, meta_dn)) return false;
 
     const XeBit4PtrMeta meta_gu = XeBit4MetaRegistry::instance().get(W_gu, K);
-    float* X_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
+    float* X_rot = pool.acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(K));
     if (!reuse_rot) {
-        launch_xebit4_fwht_f32(q, X, X_rot, M, K, meta_gu);
+        launch_xebit4_fwht_f32(q, pool, plan, X, X_rot, M, K, meta_gu);
     }
-    const int8_t* d_signs_dn = xebit4_scratch_pool().get_signs(
+    const int8_t* d_signs_dn = pool.get_signs(
         q, meta_dn.had_seed, meta_dn.had_k_global > 0 ? meta_dn.had_k_global : FF_exp);
     const int N_gu = 2 * FF_exp;
     const size_t exp_b = xebit4_expert_bytes(N_gu, K);
@@ -6188,30 +5825,28 @@ struct ShexpDownGateAddXeBit4EsimdKernel {
 };
 
 inline bool launch_xebit4_shexp_down_gate_add_esimd(
-    sycl::queue& q, const uint8_t* W_down, const float* act_in,
+    sycl::queue& q, XeBit4ScratchPool& pool, const XeBit4Plan& plan, const uint8_t* W_down, const float* act_in,
     const float* x_cur, const float* w_gate, float* dst,
     int E, int sff, int M
 ) {
     // All M=1..8 chunks are supported (and M>8 under VerifyScope via chunking); M=7..8 use the paired 128-GRF path.
-    const bool vmode = ::b70::verify_mode_on();
-    if (M <= 0 || (M > 8 && !vmode) || E != 2048 || (sff != 512 && sff != 256 && sff != 128)) return false;
+    if (M <= 0 || (M > 8 && !plan.verify) || E != 2048 || (sff != 512 && sff != 256 && sff != 128)) return false;
     const XeBit4PtrMeta meta = XeBit4MetaRegistry::instance().get(W_down, sff);
     if (meta.had_block != 128) return false;
-    const int8_t* d_signs = xebit4_scratch_pool().get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : sff);
+    const int8_t* d_signs = pool.get_signs(q, meta.had_seed, meta.had_k_global > 0 ? meta.had_k_global : sff);
     const uint32_t* qp = reinterpret_cast<const uint32_t*>(W_down);
     const uint16_t* up = reinterpret_cast<const uint16_t*>(W_down + xebit4_u_offset(E, sff));
     const float*    dr = reinterpret_cast<const float*>(W_down + xebit4_d_offset(E, sff));
     constexpr size_t wg = 8u;
-    const int max_ch = ::b70::verify_chunk_cap(8, ::b70::kVerifyChunkMax);
+    const int max_ch = plan.chunk_cap(8, kPlanVerifyRows);
     // M=7..8 run one exact prep plus paired 128-GRF down tiles for every TP width.
-    const bool w8g_ok = w8g_xebit4::shexp_enabled() && w_gate != nullptr && E == 2048 && q.is_in_order();
+    const bool w8g_ok = plan.w8g_shexp && w_gate != nullptr && E == 2048 && q.is_in_order();
     for (int off = 0; off < M;) {
         const int ch = (M - off > max_ch) ? max_ch : (M - off);
         const float* act_c = act_in + static_cast<size_t>(off) * static_cast<size_t>(sff);
         const float* xc_c  = x_cur ? (x_cur + static_cast<size_t>(off) * static_cast<size_t>(E)) : nullptr;
         float* dst_c       = dst    + static_cast<size_t>(off) * static_cast<size_t>(E);
         if (w8g_ok && ch >= 7) {
-            auto& pool = xebit4_scratch_pool();
             float* act_rot = pool.acquire_w8g_shexp_act_rot(q, static_cast<size_t>(8 * 512));
             float* gate    = pool.acquire_w8g_shexp_gate(q, static_cast<size_t>(8));
             if (ch == 7) {

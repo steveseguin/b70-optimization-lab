@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #ifndef B70_SHARED_HOST_ONLY
+#include "kernel_plan_config.hpp"
 #include "xe2_ops.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif

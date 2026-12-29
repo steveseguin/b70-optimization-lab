@@ -25,7 +25,8 @@
 // FP32 accumulation everywhere; the prep (dots, T, W, U, decays) is plain FP32.
 #pragma once
 
-#include "device.hpp"
+#include "kernel_plan_types.hpp"
+#include "prof_sink.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -1182,16 +1183,12 @@ inline bool try_launch_gdn_xmx_prefill_128(
     int M, int H_k, int H_v, int hv_offset = 0,
     int hf_v_per_k = 0,
     float* final_dst = nullptr,
-    GdnXmxWorkspace* ws = nullptr
+    GdnXmxWorkspace* ws = nullptr,
+    const GdnXmxPlan& plan = {}
 ) {
-    static const bool enabled = env_flag("B70_GDN_XMX", true);
-    static const int min_m = env_int("B70_GDN_XMX_MIN_M", 64);
-    static const int prec = env_int("B70_GDN_XMX_PREC", GDN_XMX_F16X3);
-    static const int npair_env = env_int("B70_GDN_XMX_NPAIR", 0);
-    static const int seg_env = env_int("B70_GDN_XMX_SEG", 4096);
-    static const bool fused = env_flag("B70_GDN_XMX_FUSED", false);
-    if (!enabled || !ws || !q.is_in_order()) return false;
-    if (M < min_m || M < 1 || M > (1 << 24) || H_k <= 0 || H_v <= 0 || H_k > 32768 || H_v > 32768) return false;
+    static_assert(GdnXmxPlan{}.prec == GDN_XMX_F16X3);
+    if (!plan.enabled || !ws || !q.is_in_order()) return false;
+    if (M < plan.min_m || M < 1 || M > (1 << 24) || H_k <= 0 || H_v <= 0 || H_k > 32768 || H_v > 32768) return false;
     if (hv_offset < 0 || hf_v_per_k < 0) return false;
     if (static_cast<uint64_t>(M) * static_cast<uint64_t>(H_v) > (1ull << 29)) return false;
     if (static_cast<int64_t>(hv_offset) + static_cast<int64_t>(H_v) > std::numeric_limits<int>::max()) return false;
@@ -1199,9 +1196,9 @@ inline bool try_launch_gdn_xmx_prefill_128(
     auto a64 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 63u) == 0u; };
     if (!a64(Q) || !a64(K) || !a64(V) || !a64(ssm_state) || !a64(out)) return false;
     if (final_dst && !a64(final_dst)) return false;
-    const int npair = (npair_env == 4 || npair_env == 8 || npair_env == 16) ? npair_env : 0;
+    const int npair = (plan.npair == 4 || plan.npair == 8 || plan.npair == 16) ? plan.npair : 0;
     launch_gdn_xmx_prefill_128(q, Q, K, V, g, beta, ssm_state, final_dst ? final_dst : ssm_state, out,
-                               M, H_k, H_v, hv_offset, hf_v_per_k, *ws, npair, prec, seg_env, fused);
+                               M, H_k, H_v, hv_offset, hf_v_per_k, *ws, npair, plan.prec, plan.seg_tokens, plan.fused);
     return true;
 }
 

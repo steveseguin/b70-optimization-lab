@@ -264,6 +264,7 @@ private:
 
 #include "deepseek41_dspark_core.hpp"
 #include "deepseek41_moe_hits.hpp"
+#include "iquant_lut_cache.hpp"
 
 #include <atomic>
 #include <cstring>

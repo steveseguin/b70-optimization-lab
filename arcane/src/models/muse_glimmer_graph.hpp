@@ -4902,7 +4902,7 @@ private:
 #endif
 #ifndef B70_XE_LPG
         if (w.type == GGML_Q2_0) {
-            if (!try_launch_iquant_gemm(queue, GGML_Q2_0, w.ptr, src, dst, w.N, w.K, M))
+            if (!try_launch_iquant_gemm(queue, nullptr, GGML_Q2_0, w.ptr, src, dst, w.N, w.K, M))
                 throw std::runtime_error("Muse: Q2_0 GEMM launch failed");
             return;
         }
@@ -5283,7 +5283,7 @@ private:
                 const size_t off = size_t(m) * h.q_dim_loc;
                 launch_gqa_attn_impl<Q8>(queue, a.q + off, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
                                          attn + off, rows, kv_pos + m, h.h_local, h.kv_local, D, scale,
-                                         w.plan.window, nullptr, 0, &a.gqa_splitk_ws);
+                                         w.plan.window, nullptr, 0, &a.gqa_splitk_ws, ::b70::kernel_plan::ops_dispatch_plan<Q8>());
             }
         };
         prof.span("attention");
@@ -5779,7 +5779,7 @@ private:
             }
         }
         if (fast_sample) sample_fast(positions, histories, picks);
-        else sampler::sample_rows_1rank(queue, logits_, scores, V, sampling_, positions, histories, picks, &sampler_scratch_);
+        else sampler::sample_rows_1rank(queue, logits_, scores, V, sampling_, positions, histories, picks, &sampler_scratch_, ::b70::sampler_plan());
         for (int m = 0; m < scores; ++m)
             out[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
         prof.end();

@@ -83,6 +83,7 @@ CPP = r"""
 #include "prompt_lookup.hpp"
 #include "prof_step_stub.hpp"
 #include "xe2_sampler.hpp"
+#include "sampler_plan_config.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
 #error CPU-only fixture
@@ -728,7 +729,9 @@ static void test_mask_uploads(bool sliced) {
         const AllowedMaskRows mask{words,stride,bits};
         std::vector<MaskLaunch> observed;
         mask_launches=&observed;
-        sample_rows_tp(ranks,rows,{},positions.data(),hist,out.data(),nullptr,bits?&mask:nullptr);
+        SamplerPlan plan;
+        plan.json_mask_rank_local = ::b70::json_mask_rank_local_enabled();
+        sample_rows_tp(ranks,rows,{},positions.data(),hist,out.data(),nullptr,bits?&mask:nullptr,plan);
         mask_launches=nullptr;
         assert(observed==std::vector<MaskLaunch>(expected));
         for (uint32_t m=0;m<rows;++m) {

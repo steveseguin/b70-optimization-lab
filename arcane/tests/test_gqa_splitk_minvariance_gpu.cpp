@@ -1,6 +1,7 @@
 // Standalone Card-5 canary: verify 0-ULP M-invariance across M=1..8 for launch_gqa_attn_impl
 // (GqaSplitK per-row M=1 partitions, 8 MiB chunking, 128-key straddle with/without SWA, n_heads%8!=0,
 // SWA 127/128 boundaries, F16 + Q8_0 KV, and VerifyScope partial-scratch flash-decode guard).
+#include "kernel_plan_config.hpp"
 #include "xe2_ops.hpp"
 
 #include <algorithm>
@@ -118,13 +119,15 @@ int main() {
                     q, d_Q.ptr + static_cast<size_t>(m) * row_elems,
                     nullptr, nullptr, d_kq8.ptr, d_ksc.ptr, d_vq8.ptr, d_vsc.ptr,
                     d_out_ref.ptr + static_cast<size_t>(m) * row_elems,
-                    1, c.pos0 + m, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws);
+                    1, c.pos0 + m, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws,
+                    b70::kernel_plan::ops_dispatch_plan<true>());
             } else {
                 b70::launch_gqa_attn_impl<false>(
                     q, d_Q.ptr + static_cast<size_t>(m) * row_elems,
                     d_kf16.ptr, d_vf16.ptr, nullptr, nullptr, nullptr, nullptr,
                     d_out_ref.ptr + static_cast<size_t>(m) * row_elems,
-                    1, c.pos0 + m, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws);
+                    1, c.pos0 + m, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws,
+                    b70::kernel_plan::ops_dispatch_plan<false>());
             }
         }
         q.wait_and_throw();
@@ -136,11 +139,13 @@ int main() {
                 if (c.q8_kv) {
                     b70::launch_gqa_attn_impl<true>(
                         q, d_Q.ptr, nullptr, nullptr, d_kq8.ptr, d_ksc.ptr, d_vq8.ptr, d_vsc.ptr,
-                        d_out_bat.ptr, M, c.pos0, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws);
+                        d_out_bat.ptr, M, c.pos0, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws,
+                        b70::kernel_plan::ops_dispatch_plan<true>());
                 } else {
                     b70::launch_gqa_attn_impl<false>(
                         q, d_Q.ptr, d_kf16.ptr, d_vf16.ptr, nullptr, nullptr, nullptr, nullptr,
-                        d_out_bat.ptr, M, c.pos0, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws);
+                        d_out_bat.ptr, M, c.pos0, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws,
+                        b70::kernel_plan::ops_dispatch_plan<false>());
                 }
             }
             q.wait_and_throw();

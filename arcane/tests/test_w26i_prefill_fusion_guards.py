@@ -26,6 +26,7 @@ OPS_PATH = REPO_ROOT / "arcane/include/kernels/norm_hc/xe2_ops.hpp"
 XEBIT4_PATH = REPO_ROOT / "arcane/include/kernels/quant/xe2_xebit4.hpp"
 Q80P_DPAS_PATH = REPO_ROOT / "arcane/include/kernels/moe/xe2_q80p_shexp_dpas_m8.hpp"
 DEVICE_PATH = REPO_ROOT / "arcane/include/runtime/device.hpp"
+PROF_SINK_PATH = REPO_ROOT / "arcane/include/runtime/prof_sink.hpp"
 PLATFORM_PATH = REPO_ROOT / "arcane/include/runtime/platform.hpp"
 
 
@@ -1623,9 +1624,13 @@ class TestProfilingAndFallbackPreservation(unittest.TestCase):
         self.assertIn("return q.parallel_for(", lc)
 
         # ScopedProfSink semantics: prof_emit consumes pending_bytes once but attributes each event to label.
+        # prof_emit lives in runtime/prof_sink.hpp; ScopedProfSink (device.hpp) points s.add at ProfAccum::add_event.
+        sink = strip_comments_keep_lines(PROF_SINK_PATH.read_text())
+        prof_body = extract_block_after(sink, "inline sycl::event prof_emit(sycl::event ev)")
+        self.assertIn("s.add(*s.acc, s.sub_label ? s.sub_label : s.label, ev, b);", prof_body)
         dev = strip_comments_keep_lines(DEVICE_PATH.read_text())
-        prof_body = extract_block_after(dev, "inline sycl::event prof_emit(sycl::event ev)")
-        self.assertIn("s.acc->add_event(s.sub_label ? s.sub_label : s.label, ev, b);", prof_body)
+        scoped = extract_block_after(dev, "struct ScopedProfSink")
+        self.assertIn("a.add_event(label, std::move(ev), b);", scoped)
 
     def test_fallback_chains_intact_when_disabled(self):
         graph = GUARDS.graph

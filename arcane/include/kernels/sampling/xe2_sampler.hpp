@@ -33,6 +33,7 @@
 #pragma once
 
 #include "sampler_params.hpp"
+#include "sampler_plan_types.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1173,54 +1174,16 @@ struct SamplerScratch {
     }
 };
 
-// Default-on (Wave-18B / #392 / PR #393, +3.28% verified on 4x Qwen4 k=32 ABBA):
-// cap per-shard local candidate extraction/readback at min(top_k, kMaxCand).
-inline bool tp_bound_topk_candidates_enabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("ARCANE_TP_BOUND_TOPK_CANDIDATES");
-        return !value || !value[0] ||
-               (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
-    }();
-    return on;
-}
-
-// Default-on (Wave-18B / #394, 2.61x high-entropy speedup / -62.1% p95):
-// batch contiguous unresolved verifier rows in TP exact top-p bisection probes.
-inline bool tp_batch_bisect_enabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("ARCANE_TP_BATCH_BISECT");
-        return !value || !value[0] ||
-               (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
-    }();
-    return on;
-}
-
-// Default-on (Wave-18E / #398 / PR #399): skip unused high token-ID bits in
-// exact TP fallback bisection (e.g. 65 -> 51 probe rounds for Qwen4's 151,936 vocab).
-inline bool tp_narrow_bisect_enabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("ARCANE_TP_NARROW_BISECT");
-        return !value || !value[0] ||
-               (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
-    }();
-    return on;
-}
-
-// Default-on (Wave-20D / #288): exact sparse logit gather for small allowed-token
-// bitsets on real LLM vocabularies. Set ARCANE_SPARSE_MASK_MAX=0 to force dense masking.
-inline uint32_t sparse_mask_max() noexcept {
-    const char* value = std::getenv("ARCANE_SPARSE_MASK_MAX");
-    if (!value || !value[0]) return 256u;
-    if (std::strcmp(value, "false") == 0 || std::strcmp(value, "off") == 0) return 0u;
-    char* end = nullptr;
-    const long v = std::strtol(value, &end, 10);
-    if (!end || *end != '\0' || v <= 0) return 0u;
-    return v > 1024 ? 1024u : uint32_t(v);
-}
-
+// TP sampling options arrive in `plan` (runtime/sampler_plan_types.hpp); the host caller fills it via
+// runtime/sampler_plan_config.hpp so this kernel header never reads the environment. Defaults match unset env.
+//   tp_bound_topk_candidates: Wave-18B / #392 / PR #393 (+3.28% verified on 4x Qwen4 k=32 ABBA).
+//   tp_batch_bisect: Wave-18B / #394 (2.61x high-entropy speedup / -62.1% p95).
+//   tp_narrow_bisect: Wave-18E / #398 / PR #399 (65 -> 51 probe rounds for Qwen4's 151,936 vocab).
+//   sparse_mask_max: Wave-20D / #288 exact sparse logit gather cutoff (0 forces dense masking).
 inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
                            const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
-                           uint32_t* out, SamplerScratch* scratch = nullptr, const AllowedMaskRows* masks = nullptr) {
+                           uint32_t* out, SamplerScratch* scratch = nullptr, const AllowedMaskRows* masks = nullptr,
+                           const SamplerPlan& plan = SamplerPlan{}) {
     if (const auto reason = validate_sampling_params(p); !reason.empty()) throw std::invalid_argument(reason);
     if (ranks.empty() || !M || !out || !abs_pos || rows_hist.size() < M)
         throw std::invalid_argument("sample_rows_tp: bad arguments");
@@ -1264,7 +1227,7 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     DrainOnException mask_drain{ranks};
     if (masks) {
         masks->validate(M);
-        const uint32_t sp_max = sparse_mask_max();
+        const uint32_t sp_max = plan.sparse_mask_max;
         if (sp_max > 0 && vocab > std::max<uint64_t>(uint64_t(sp_max) * 16u, 4095u)) {
             bool all_sparse = true;
             for (const auto& r : ranks) {
@@ -1380,10 +1343,7 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
         pool.mask_words = masks->stride;
         const size_t count = size_t(M) * pool.mask_words;
         // Experimental A/B only; leave unmasked, TP1 and multirow paths unchanged.
-        static const bool rank_local_mask = [] {
-            const char* v = std::getenv("ARCANE_JSON_MASK_RANK_LOCAL");
-            return v && v[0] == '1' && v[1] == '\0';
-        }();
+        const bool rank_local_mask = plan.json_mask_rank_local;
         const bool try_slice = M == 1 && R > 1 && rank_local_mask;
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];
@@ -1418,14 +1378,9 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
             std::copy(h.end() - hn[m], h.end(), hist.begin() + size_t(m) * stride);
         }
         // Default-on (Wave-18A / #370, +1.03% verified on 4x Qwen4 seeded ABBA):
-        // defer rep-penalty/ban queue drains until the row-max wait. Set
-        // ARCANE_TP_DEFER_PENALTY_WAIT=0 (or false) to opt out. Host staging stays
-        // live under pool_lock; mask_drain covers exceptional exits.
-        static const bool defer_penalty_wait = [] {
-            const char* value = std::getenv("ARCANE_TP_DEFER_PENALTY_WAIT");
-            return !value || !value[0] ||
-                   (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
-        }();
+        // defer rep-penalty/ban queue drains until the row-max wait (plan.tp_defer_penalty_wait).
+        // Host staging stays live under pool_lock; mask_drain covers exceptional exits.
+        const bool defer_penalty_wait = plan.tp_defer_penalty_wait;
         for (size_t i = 0; i < R; ++i) {
             const auto& r = ranks[i];
             int32_t* d_hist = sc[i]->hist.get(*r.q, hist.size());
@@ -1519,7 +1474,7 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     total.assign(M, 0);
     // A global top-k entry must be in its shard's top k. Other active
     // cutoffs may shorten that prefix, never extend it. Keep full mass.
-    const uint32_t kc = (tp_bound_topk_candidates_enabled() && p.has_top_k())
+    const uint32_t kc = (plan.tp_bound_topk_candidates && p.has_top_k())
         ? std::min(uint32_t(p.top_k), kMaxCand) : kMaxCand;
     auto& cand = host.cand;
     auto& cand_n = host.cand_n;
@@ -1576,8 +1531,8 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
     }
     if (!any_bisect) return;
     // 4) exact bisection over the composite key (single row, or batched across contiguous unresolved rows).
-    const bool batch_bisect = tp_batch_bisect_enabled();
-    const bool narrow_cut = tp_narrow_bisect_enabled();
+    const bool batch_bisect = plan.tp_batch_bisect;
+    const bool narrow_cut = plan.tp_narrow_bisect;
     uint64_t max_id = narrow_cut ? 0 : UINT32_MAX;
     if (narrow_cut) {
         for (const auto& r : ranks)
@@ -1680,16 +1635,17 @@ inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, con
 inline void apply_mask_and_sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
         const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
         std::span<const uint32_t> host_masks, uint32_t mask_words, uint32_t mask_bits,
-        uint32_t* out, SamplerScratch* scratch = nullptr) {
+        uint32_t* out, SamplerScratch* scratch = nullptr, const SamplerPlan& plan = SamplerPlan{}) {
     const AllowedMaskRows masks{host_masks, mask_words, mask_bits};
-    sample_rows_tp(ranks, M, p, abs_pos, rows_hist, out, scratch, &masks);
+    sample_rows_tp(ranks, M, p, abs_pos, rows_hist, out, scratch, &masks, plan);
 }
 
 inline void sample_rows_1rank(sycl::queue& q, float* logits, uint32_t M, uint32_t V, const SamplingParams& p,
                               const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
-                              uint32_t* out, SamplerScratch* scratch = nullptr) {
+                              uint32_t* out, SamplerScratch* scratch = nullptr,
+                              const SamplerPlan& plan = SamplerPlan{}) {
     if (!q.is_in_order()) throw std::invalid_argument("sample_rows_1rank: requires an in-order queue");
-    sample_rows_tp({RankLogits{&q, logits, V, 0}}, M, p, abs_pos, rows_hist, out, scratch);
+    sample_rows_tp({RankLogits{&q, logits, V, 0}}, M, p, abs_pos, rows_hist, out, scratch, nullptr, plan);
 }
 #endif  // B70_SAMPLER_HAS_SYCL
 

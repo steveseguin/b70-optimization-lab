@@ -2139,11 +2139,13 @@ public:
                 if (!q8_kv) {
                     launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
                     launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws);
+                                                rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws,
+                                                kernel_plan::ops_dispatch_plan<false>());
                 } else {
                     launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, kv_local, cfg.head_dim);
                     launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                               rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws);
+                                               rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws,
+                                               kernel_plan::ops_dispatch_plan<true>());
                 }
 
                 launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
@@ -2172,7 +2174,7 @@ public:
             if (lw.is_moe) {
                 launch_prism_gemm(q, rk, lw.w_router, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                 launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
-                                 false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
+                                 false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts, kernel_plan::ops_dispatch_plan());
                 const float scale = cfg.expert_weights_scale;
                 if (scale > 0.0f && scale != 1.0f)
                     launch_scale_inplace(q, rk.d_exp_wts, size_t(M) * cfg.expert_used_count, scale);

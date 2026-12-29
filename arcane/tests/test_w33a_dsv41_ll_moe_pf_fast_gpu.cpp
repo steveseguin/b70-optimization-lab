@@ -15,6 +15,9 @@ int main() {
     return 0;
 }
 #else
+#include "device.hpp"
+#include "gguf.hpp"
+#include "iquant_lut_cache.hpp"
 #include "xe2_iquant_gguf.hpp"
 #include "deepseek41_lossless_hits_mr.hpp"
 #include "deepseek41_lossless_moe_pf_fast.hpp"

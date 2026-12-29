@@ -436,6 +436,7 @@ template <bool Q8, class A1, class A2, class A3, class A4, class A5, class A6, c
 void launch_gqa_attn_impl(sycl::queue&, A1, A2, A3, A4, A5, A6, A7, A8, int M, int pos0, R...) {
     trace.push_back({"attn", M, pos0, 0.0f});
 }
+namespace kernel_plan { template <bool Q8 = false> int ops_dispatch_plan() { return 0; } }
 
 namespace q35_vision {
 @VISION@

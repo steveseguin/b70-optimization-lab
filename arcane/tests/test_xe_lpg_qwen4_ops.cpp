@@ -225,7 +225,11 @@ void sparse_attention(sycl::queue& q) {
         const int stride = (pos+rows)/pool;
         Buffer<> scores(q,rows*stride);
         Buffer<int32_t> top(q,std::vector<int32_t>(rows*keep,-1));
-        launch_qsa_score_128(q,di.p,dp.p,scores.p,rows,pos,pool,keep,stride,groups);
+        const b70::QsaPlan qsa_off{false, false};
+        b70::OpsDispatchPlan ops_off{};
+        ops_off.xmx_sparse_attn = false;
+        ops_off.qsa = qsa_off;
+        launch_qsa_score_128(q,di.p,dp.p,scores.p,rows,pos,pool,keep,stride,groups,qsa_off);
         launch_qsa_topk_blocks(q,scores.p,top.p,rows,pos,pool,keep,stride);
         const auto selected = top.read();
         Vec ref(rows*width);
@@ -259,7 +263,7 @@ void sparse_attention(sycl::queue& q) {
         for (int batch : {rows, 1}) {
             for (int r = 0; r < rows; r += batch)
                 launch_qsa_sparse_attn_256<false>(q,dq.p+r*width,dk.p,dv.p,nullptr,nullptr,nullptr,nullptr,
-                    top.p+r*keep,out.p+r*width,batch,pos+r,pool,keep,heads,kv,1.f/16.f);
+                    top.p+r*keep,out.p+r*width,batch,pos+r,pool,keep,heads,kv,1.f/16.f,b70::DdTreePlan{},ops_off);
             check(batch==1 ? "QSA single" : "QSA grouped",ref,out.read(),1.e-6f);
         }
     }

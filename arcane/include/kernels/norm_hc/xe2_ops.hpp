@@ -3,21 +3,31 @@
 // Activations (SwiGLU / GeGLU / Softcap), Qwen 3.5 Gated DeltaNet, & Deterministic MoE Routing.
 //
 // Host-safe subset under -DB70_SHARED_HOST_ONLY exposes moe_route_cpu_ref() for CPU CI verification.
+//
+// Env-free: launchers that pick a kernel family take an OpsDispatchPlan. The engine passes
+// kernel_plan::ops_dispatch_plan<Q8_KV>() (runtime/kernel_plan_config.hpp); the default plan is an unset environment
+// outside verification.
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "adaptive_mtp_config.hpp"
-#include "dispatch_m.hpp"
+#include "kernel_plan_types.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
-  #include "device.hpp"
-  #include "kernel_plan_config.hpp"
+  #include "ggml_types.hpp"
+  #include "prof_sink.hpp"
   #include "xe2_fa2_esimd.hpp"
   #include "xe2_gdn_xmx.hpp"
   #include "xe2_gqa_fa_xmx_ext.hpp"
@@ -2128,16 +2138,16 @@ inline void launch_gqa_flash_attn_256_xmx(
     sycl::queue& q,
     const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
-    float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale
+    float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale, const OpsDispatchPlan& plan = {}
 ) {
     (void)k_f16; (void)v_f16; (void)k_q8; (void)k_sc; (void)v_q8; (void)v_sc;
     const int gqa_ratio = n_heads / n_kv_heads;
-    static const bool use_fa2 = env_flag("B70_FA2_XMX", true);
+    const bool use_fa2 = plan.fa2_xmx;
     if (use_fa2 && M >= 32) {
         sycl::event ev_fa2;
         if (try_launch_esimd_fa2_256<Q8_KV>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
                                             out, M, pos0, n_heads, n_kv_heads, scale, &ev_fa2,
-                                            kernel_plan::fa2_esimd_enabled<Q8_KV>())) {
+                                            plan.fa2_esimd)) {
             prof_emit(std::move(ev_fa2));
             return;
         }
@@ -2190,10 +2200,10 @@ inline void launch_gqa_flash_attn_256_xmx(
 inline void launch_gqa_flash_attn_256_xmx(
     sycl::queue& q,
     const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
-    float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale
+    float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale, const OpsDispatchPlan& plan = {}
 ) {
     launch_gqa_flash_attn_256_xmx<false>(q, Q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
-                                         out, M, pos0, n_heads, n_kv_heads, scale);
+                                         out, M, pos0, n_heads, n_kv_heads, scale, plan);
 }
 
 // -----------------------------------------------------------------------------
@@ -2542,7 +2552,8 @@ inline void launch_gqa_flash_decode_256_nsg(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, float* split_scratch, size_t split_scratch_floats,
     int M, int pos0, int n_heads, int n_kv_heads, float scale,
-    [[maybe_unused]] DdTreePlan tree = DdTreePlan{}
+    [[maybe_unused]] DdTreePlan tree = DdTreePlan{},
+    [[maybe_unused]] bool verify = false   // OpsDispatchPlan::verify
 ) {
     using SplitK = GqaFlashDecode256SplitKernel<Q8_KV, NSG, TREE>;
 
@@ -2567,7 +2578,7 @@ inline void launch_gqa_flash_decode_256_nsg(
         const size_t need = static_cast<size_t>(M) * row_need;
         if (split_scratch != nullptr && split_scratch_floats < need) {
             if constexpr (!TREE) {
-                if (detail::verify_mode_flag() && M > 1 &&
+                if (verify && M > 1 &&
                     split_scratch_floats >= static_cast<size_t>(n_heads) * 2u * (256u + 2u)) {
                     const int chunk_m = (split_scratch_floats >= row_need)
                         ? std::max(1, static_cast<int>(split_scratch_floats / row_need))
@@ -2579,7 +2590,7 @@ inline void launch_gqa_flash_decode_256_nsg(
                             k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
                             out + static_cast<size_t>(off) * n_heads * 256u,
                             split_scratch, split_scratch_floats,
-                            sub_m, pos0 + off, n_heads, n_kv_heads, scale);
+                            sub_m, pos0 + off, n_heads, n_kv_heads, scale, DdTreePlan{}, verify);
                     }
                     return;
                 }
@@ -2624,27 +2635,26 @@ inline void launch_gqa_flash_decode_256(
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, float* split_scratch, size_t split_scratch_floats,
-    int M, int pos0, int n_heads, int n_kv_heads, float scale
+    int M, int pos0, int n_heads, int n_kv_heads, float scale, const OpsDispatchPlan& plan = {}
 ) {
-    static const bool use_gqa8 = env_flag("B70_FD_GQA8", true);
     const int gqa_ratio = n_heads / n_kv_heads;
-    if (use_gqa8 && (gqa_ratio % 8) == 0) {
+    if (plan.fd_gqa8 && (gqa_ratio % 8) == 0) {
         launch_gqa_flash_decode_256_nsg<Q8_KV, 8>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
+            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale, DdTreePlan{}, plan.verify);
     } else {
         launch_gqa_flash_decode_256_nsg<Q8_KV, 4>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
+            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale, DdTreePlan{}, plan.verify);
     }
 }
 
 // Wave-8I DDTree verify twin of launch_gqa_flash_decode_256 (same GQA-8 / GQA-4 family choice as serial decode).
 // usable() tells the engine whether serial M=1 decode takes the flash-decode family for this geometry (otherwise
 // the tree would not reproduce its bits and the step stays a chain).
-inline bool gqa_flash_decode_256_tree_usable(int n_heads, int n_kv_heads, int head_dim, bool have_split_scratch) {
-    static const bool use_flash_dec = env_flag("B70_FLASH_DECODE", true);
-    return use_flash_dec && head_dim == 256 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 &&
+inline bool gqa_flash_decode_256_tree_usable(int n_heads, int n_kv_heads, int head_dim, bool have_split_scratch,
+                                             const OpsDispatchPlan& plan = {}) {
+    return plan.flash_decode && head_dim == 256 && n_kv_heads > 0 && (n_heads % n_kv_heads) == 0 &&
            ((n_heads / n_kv_heads) % 4) == 0 && have_split_scratch;
 }
 
@@ -2655,14 +2665,13 @@ inline void launch_gqa_flash_decode_256_tree(
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, float* split_scratch, size_t split_scratch_floats,
-    int pos0, int n_heads, int n_kv_heads, float scale, const DdTreePlan& tree
+    int pos0, int n_heads, int n_kv_heads, float scale, const DdTreePlan& tree, const OpsDispatchPlan& plan = {}
 ) {
     if (tree.n < 2 || tree.n > kDdTreeRows || split_scratch == nullptr ||
-        !gqa_flash_decode_256_tree_usable(n_heads, n_kv_heads, 256, true))
+        !gqa_flash_decode_256_tree_usable(n_heads, n_kv_heads, 256, true, plan))
         throw std::invalid_argument("launch_gqa_flash_decode_256_tree: invalid tree launch");
-    static const bool use_gqa8 = env_flag("B70_FD_GQA8", true);
     const int gqa_ratio = n_heads / n_kv_heads;
-    if (use_gqa8 && (gqa_ratio % 8) == 0) {
+    if (plan.fd_gqa8 && (gqa_ratio % 8) == 0) {
         launch_gqa_flash_decode_256_nsg<Q8_KV, 8, true>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             split_scratch, split_scratch_floats, tree.n, pos0, n_heads, n_kv_heads, scale, tree);
@@ -2682,44 +2691,42 @@ inline void launch_gqa_attn_impl(
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
     float scale, int swa_window = 0,
     float* split_scratch = nullptr, size_t split_scratch_floats = 0,
-    GqaSplitKWorkspace* splitk_ws = nullptr
+    GqaSplitKWorkspace* splitk_ws = nullptr,
+    [[maybe_unused]] const OpsDispatchPlan& plan = {}
 ) {
 #ifndef B70_XE_LPG
     if constexpr (!Q8_KV) {
-        static const bool use_fa_xmx = env_flag("B70_FA_XMX", true);
-        if (use_fa_xmx && M >= 32 && head_dim == 256 && swa_window == 0 &&
+        if (plan.fa_xmx.fa_xmx && M >= 32 && head_dim == 256 && swa_window == 0 &&
             (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 2) == 0) {
-            launch_gqa_flash_attn_256_xmx(q, Q, k_f16, v_f16, out, M, pos0, n_heads, n_kv_heads, scale);
+            launch_gqa_flash_attn_256_xmx(q, Q, k_f16, v_f16, out, M, pos0, n_heads, n_kv_heads, scale, plan);
             return;
         }
     } else {
         // Wave-8E: Q8_0 KV prefill on the same XMX FlashAttention family (dequantised while staging the
         // K/V tiles in SLM) instead of the SIMD split-K path. B70_FA_XMX_Q8=0 restores the old Q8_0 route.
-        static const bool use_fa_xmx_q8 = env_flag("B70_FA_XMX", true) && env_flag("B70_FA_XMX_Q8", true);
-        if (use_fa_xmx_q8 && M >= 32 && head_dim == 256 && swa_window == 0 &&
+        if (plan.fa_xmx.fa_xmx && plan.fa_xmx.q8 && M >= 32 && head_dim == 256 && swa_window == 0 &&
             (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 2) == 0) {
             launch_gqa_flash_attn_256_xmx<true>(q, Q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
-                                                out, M, pos0, n_heads, n_kv_heads, scale);
+                                                out, M, pos0, n_heads, n_kv_heads, scale, plan);
             return;
         }
     }
     if (launch_gqa_fa_xmx_ext_if_applicable<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window,
-            kernel_plan::gqa_fa_xmx_plan<Q8_KV>(), ::b70::prof_emit)) {
+            plan.fa_xmx, ::b70::prof_emit)) {
         return;
     }
-    static const bool use_flash_dec = env_flag("B70_FLASH_DECODE", true);
-    if (use_flash_dec && head_dim == 256 && swa_window == 0 &&
+    if (plan.flash_decode && head_dim == 256 && swa_window == 0 &&
         (n_heads % n_kv_heads) == 0 && ((n_heads / n_kv_heads) % 4) == 0 &&
-        (split_scratch != nullptr || (dispatch_m(M) * (n_heads / 4) >= 32))) {
+        (split_scratch != nullptr || (plan.family_rows(M) * (n_heads / 4) >= 32))) {
         launch_gqa_flash_decode_256<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale);
+            split_scratch, split_scratch_floats, M, pos0, n_heads, n_kv_heads, scale, plan);
         return;
     }
     if (M > 1 && M <= 8 && pos0 >= 0 && swa_window >= 0 &&
-        detail::gqa_splitk_enabled() && detail::gqa_splitk_straddles_128(pos0, M, swa_window)) {
+        plan.splitk && detail::gqa_splitk_straddles_128(pos0, M, swa_window)) {
         // A single-row check cannot see scratch aliasing a different row of this batch.
         const float* scratch = splitk_ws ? splitk_ws->data() : split_scratch;
         const size_t used = gqa_splitk_workspace_floats(1, pos0 + M, n_heads, head_dim, swa_window);
@@ -2734,7 +2741,7 @@ inline void launch_gqa_attn_impl(
                 k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
                 out + static_cast<size_t>(m) * n_heads * head_dim,
                 1, pos0 + m, n_heads, n_kv_heads, head_dim, scale, swa_window,
-                split_scratch, split_scratch_floats, splitk_ws);
+                split_scratch, split_scratch_floats, splitk_ws, plan);
         }
         return;
     }
@@ -2747,7 +2754,7 @@ inline void launch_gqa_attn_impl(
     if (launch_gqa_splitk_if_applicable<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window,
-            split_scratch, split_scratch_floats, detail::gqa_splitk_enabled(), ::b70::prof_emit)) {
+            split_scratch, split_scratch_floats, plan.splitk, ::b70::prof_emit)) {
         return;
     }
 #endif
@@ -2844,7 +2851,8 @@ inline void launch_moe_route(
     bool norm_topk,
     const float* per_expert_scale, // optional [n_experts] (Gemma 4 ffn_down_exps.scale)
     int32_t* out_ids,              // [M, top_k]
-    float* out_wts                 // [M, top_k]
+    float* out_wts,                // [M, top_k]
+    const OpsDispatchPlan& plan = {}
 ) {
     constexpr int SG = 16;
     constexpr int MAX_PER_LANE = 32; // supports up to 512 experts
@@ -2852,8 +2860,7 @@ inline void launch_moe_route(
         throw std::runtime_error("launch_moe_route: unsupported n_experts=" + std::to_string(n_experts) +
                                  " top_k=" + std::to_string(top_k));
     }
-    static const bool use_esimd = env_flag("B70_ESIMD_DECODE", true);
-    if (use_esimd && M >= 128 && n_experts == 256 && !use_sigmoid && norm_topk && per_expert_scale == nullptr &&
+    if (plan.esimd_decode && M >= 128 && n_experts == 256 && !use_sigmoid && norm_topk && per_expert_scale == nullptr &&
         ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0u)) {
         const size_t wg = (M >= 16) ? 16u : 1u;
         const size_t glob = ((static_cast<size_t>(M) + wg - 1u) / wg) * wg;
@@ -4450,13 +4457,12 @@ inline void launch_gdn_chunkwise_prefill_128(
     const float* g, const float* beta,
     float* ssm_state, float* out,
     int M, int H_k, int H_v, int hv_offset = 0,
-    int hf_v_per_k = 0
+    int hf_v_per_k = 0, const OpsDispatchPlan& plan = {}
 ) {
     using KType = GdnPrefillSlm128Kernel;
     const int num_wgs = H_v * 4;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(KType::S));
-    static const bool use_esimd_gdn = env_flag("B70_ESIMD_GDN", true);
-    if (use_esimd_gdn &&
+    if (plan.esimd_gdn &&
         ((reinterpret_cast<uintptr_t>(Q) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(K) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(V) & 15u) == 0u) &&
@@ -4497,18 +4503,18 @@ inline void launch_gdn_step_qwen4_impl(
     float* final_only_dst = nullptr,    // non-null => read ssm_state (untouched!), write ONLY final S_M to final_only_dst
     int hf_v_per_k = 0,
     uint32_t row_map4 = 0u,             // Wave-8I: != 0 => step m reads input row nibble m (DDTree path replay, M <= 8)
-    GdnXmxWorkspace* gdn_ws = nullptr   // scratch of the S = 128 XMX prefill; null => chunkwise prefill instead
+    [[maybe_unused]] GdnXmxWorkspace* gdn_ws = nullptr,   // scratch of the S = 128 XMX prefill; null => chunkwise prefill instead
+    [[maybe_unused]] const OpsDispatchPlan& plan = {}
 ) {
     if (row_map4 != 0u && M > 8) throw std::invalid_argument("launch_gdn_step_qwen4_impl: row map needs M <= 8");
-    (void)gdn_ws;
     if constexpr (S_CONST == 128) {
-        static const bool use_chunk_gdn = env_flag("B70_GDN_CHUNK", true);
-        if (use_chunk_gdn && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
+        if (plan.gdn_chunk && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
             if (try_launch_gdn_xmx_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k,
-                                               nullptr, gdn_ws)) {
+                                               nullptr, gdn_ws, plan.gdn_xmx)) {
                 return;
             }
-            launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k);
+            launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k,
+                                             plan);
             return;
         }
     }
@@ -6028,11 +6034,12 @@ inline void launch_qsa_score_128_impl(
     const sycl::half* k_pooled, // [max_blocks, 128]
     float* scores,              // [M, n_pool_stride]
     int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head,
-    [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled
+    [[maybe_unused]] DdTreePlan tree, [[maybe_unused]] const sycl::half* tree_pooled,
+    [[maybe_unused]] const QsaPlan& plan = {}
 ) {
     if constexpr (!TREE) {
         if (launch_qsa_score_128_fast_if_applicable(
-                q, q_idx, k_pooled, scores, M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head)) {
+                q, q_idx, k_pooled, scores, M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head, plan)) {
             return;
         }
     }
@@ -6087,10 +6094,10 @@ inline void launch_qsa_score_128(
     const float* q_idx,         // [M, idx_n_head, 128]
     const sycl::half* k_pooled, // [max_blocks, 128]
     float* scores,              // [M, n_pool_stride]
-    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head, const QsaPlan& plan = {}
 ) {
     launch_qsa_score_128_impl<false>(q, q_idx, k_pooled, scores, M, pos0, kpool, n_top_pool, n_pool_stride, idx_n_head,
-                                     DdTreePlan{}, nullptr);
+                                     DdTreePlan{}, nullptr, plan);
 }
 
 inline void launch_qsa_score_128_tree(
@@ -6600,26 +6607,16 @@ inline void launch_qsa_sparse_attn_256(
     float* out,
     int M, int pos0, int kpool, int n_top_pool,
     int n_heads, int n_kv_heads, float scale,
-    [[maybe_unused]] DdTreePlan tree = DdTreePlan{}
+    [[maybe_unused]] DdTreePlan tree = DdTreePlan{},
+    [[maybe_unused]] const OpsDispatchPlan& plan = {}
 ) {
     if constexpr (TREE) {
         if (M != tree.n || M < 2 || M > kDdTreeRows) throw std::invalid_argument("launch_qsa_sparse_attn_256: tree rows");
     }
     if constexpr (!Q8_KV && !TREE) {
         if (M >= 16 && n_kv_heads > 0 && (n_heads == n_kv_heads * 8)) {
-            static const bool use_xmx_sparse = []() {
-                auto parse_flag = [](const char* s) {
-                    if (!s || !*s) return 1;
-                    char* end = nullptr;
-                    long v = std::strtol(s, &end, 10);
-                    return (end != s && v == 0) ? 0 : 1;
-                };
-                if (const char* e = std::getenv("B70_XMX_SPARSE_ATTN")) return parse_flag(e) != 0;
-                if (const char* ep = std::getenv("B70_XMX_PREFILL")) return parse_flag(ep) != 0;
-                return true;
-            }();
             const size_t total_wg = static_cast<size_t>(M) * static_cast<size_t>(n_kv_heads);
-            if (use_xmx_sparse) {
+            if (plan.xmx_sparse_attn) {
                 using KType = GqaSparseAttn256Gqa8FastXmxKernel;
                 prof_emit(q.submit([&](sycl::handler& h) {
                     sycl::local_accessor<sycl::half, 1> kv_slm(KType::BK * KType::KV_STRIDE, h);
@@ -6650,7 +6647,7 @@ inline void launch_qsa_sparse_attn_256(
     if constexpr (!Q8_KV && !TREE) {
         if (launch_qsa_sparse_attn_256_fast_if_applicable<false>(
                 q, Q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr, top_blocks, out,
-                M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale)) {
+                M, pos0, kpool, n_top_pool, n_heads, n_kv_heads, scale, plan.qsa)) {
             return;
         }
     }
@@ -7021,10 +7018,9 @@ inline void launch_qsa_attn_wide(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out,
     int B, const int32_t* d_slot, const int32_t* d_pos, int slot_ctx,
-    int n_heads, int n_kv_heads, float scale
+    int n_heads, int n_kv_heads, float scale, const OpsDispatchPlan& plan = {}
 ) {
-    static const bool use_fd_wide = env_flag("B70_FLASH_DECODE_WIDE", true);
-    if (use_fd_wide && (n_heads % n_kv_heads) == 0) {
+    if (plan.flash_decode_wide && (n_heads % n_kv_heads) == 0) {
         const int gqa_ratio = n_heads / n_kv_heads;
         if ((gqa_ratio % 8) == 0 && B * (n_heads / 8) >= 80) {
             using WideK = GqaFlashDecode256WideKernel<Q8_KV, 8>;

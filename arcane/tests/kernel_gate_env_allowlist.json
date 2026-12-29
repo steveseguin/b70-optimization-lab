@@ -6,8 +6,6 @@
     "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp",
     "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_v4.hpp",
     "arcane/include/kernels/attention/xe2_dsv41_mla_qtile.hpp",
-    "arcane/include/kernels/attention/xe2_qsa_score_fast.hpp",
-    "arcane/include/kernels/attention/xe2_qsa_sparse_fast.hpp",
     "arcane/include/kernels/dpas/xe2_gemv.hpp",
     "arcane/include/kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp",
     "arcane/include/kernels/moe/xe2_dsv41_lossless_q5k.hpp",
@@ -15,15 +13,7 @@
     "arcane/include/kernels/moe/xe2_dsv41_lossless_q8_0.hpp",
     "arcane/include/kernels/moe/xe2_dsv41_lossless_shexp.hpp",
     "arcane/include/kernels/moe/xe2_dsv41_mxfp4_moe.hpp",
-    "arcane/include/kernels/moe/xe2_iq12_moe_dpas_m8.hpp",
-    "arcane/include/kernels/moe/xe2_iq3_moe_dpas_m8.hpp",
-    "arcane/include/kernels/norm_hc/xe2_ops.hpp",
     "arcane/include/kernels/quant/xe2_dsv41_mxfp4.hpp",
-    "arcane/include/kernels/quant/xe2_dsv41_woa_strided.hpp",
-    "arcane/include/kernels/quant/xe2_iquant_gguf.hpp",
-    "arcane/include/kernels/quant/xe2_xebit4.hpp",
-    "arcane/include/kernels/sampling/xe2_sampler.hpp",
-    "arcane/include/kernels/ssm/xe2_gdn_replay_esimd.hpp",
-    "arcane/include/kernels/ssm/xe2_gdn_xmx.hpp"
+    "arcane/include/kernels/quant/xe2_dsv41_woa_strided.hpp"
   ]
 }

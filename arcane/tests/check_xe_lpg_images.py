@@ -30,7 +30,7 @@ import tempfile
 QWEN4_EXPERT = (
     "launch_gemm_typedILj0ELi8E",  # FP32 router matrix
     "launch_moe_route.*handler",  # 256 or fewer experts
-    "launch_moe_route.*PfEUl",    # larger router fallback, also emitted
+    "launch_moe_route.*Pf.*OpsDispatchPlan|launch_moe_route.*PfEUl",    # larger router fallback, also emitted
     "MoeGateUpActScalarKernelILj12ELb0E",  # Q4_K SwiGLU
     "MoeGateUpActScalarKernelILj13ELb0E",  # Q5_K SwiGLU
     "MoeDownReduceScalarKernelILj13E",     # Q5_K

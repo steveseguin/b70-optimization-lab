@@ -1,9 +1,12 @@
 #pragma once
 
-#include "device.hpp"
+#include "kernel_plan_types.hpp"
+#include "prof_sink.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <sycl/sycl.hpp>
@@ -190,9 +193,9 @@ inline bool launch_qsa_score_128_fast_if_applicable(
     const float* q_idx,
     const sycl::half* k_pooled,
     float* scores,
-    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head) {
-    static const bool enabled = env_flag("B70_QSA_SCORE_FAST", true);
-    if (!enabled || !q.is_in_order() || q_idx == nullptr || k_pooled == nullptr || scores == nullptr ||
+    int M, int pos0, int kpool, int n_top_pool, int n_pool_stride, int idx_n_head,
+    const QsaPlan& plan = {}) {
+    if (!plan.score_fast || !q.is_in_order() || q_idx == nullptr || k_pooled == nullptr || scores == nullptr ||
         idx_n_head != 4 || kpool <= 0 || M < 1 || pos0 < 0 ||
         pos0 > std::numeric_limits<int>::max() - M || n_top_pool < 0 ||
         n_pool_stride <= n_top_pool) return false;

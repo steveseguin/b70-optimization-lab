@@ -14,6 +14,10 @@
 //           -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt -Wno-overriding-option \
 //           shared/test_shexp_hc_gpu.cpp -o test_shexp_hc_gpu
 // Run:    ZE_AFFINITY_MASK=<card> ./test_shexp_hc_gpu [gate|bench]
+#include "device.hpp"
+#include "dispatch_m.hpp"
+#include "gguf.hpp"
+#include "kernel_plan_config.hpp"
 #include "xe2_xebit4.hpp"
 
 #include <chrono>
@@ -288,7 +292,7 @@ void legacy_gu(sycl::queue& q, const uint8_t* W_gu, const float* X_rot, float* a
     const float* dr = reinterpret_cast<const float*>(W_gu + xebit4_d_offset(N_gu, K));
     const int n_urows = K / 64;
     if constexpr (MC >= 6 && MC <= 8) {
-        if (w8g_xebit4::shexp_enabled() && !xebit4_is_multi_gpu() && (sff % 16) == 0 && n_urows >= 16 &&
+        if (kernel_plan::xebit4_plan().w8g_shexp && !xebit4_is_multi_gpu() && (sff % 16) == 0 && n_urows >= 16 &&
             q.is_in_order()) {
             const int nw = 2 * (sff / 16);
             q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(nw) * 16, 16),
@@ -386,7 +390,7 @@ void gate(sycl::queue& q) {
             }
             std::vector<std::vector<float>> m1(MMAX);
             for (int r = 0; r < MMAX; ++r) {
-                launch_xebit4_shexp_gu_m_prerotated<1>(q, W, X + static_cast<size_t>(r) * K, o_new, sff, K);
+                launch_xebit4_shexp_gu_m_prerotated<1>(q, kernel_plan::xebit4_plan(), W, X + static_cast<size_t>(r) * K, o_new, sff, K);
                 m1[r] = dev_down(q, o_new, static_cast<size_t>(sff));
             }
             for (int M = 1; M <= MMAX; ++M) {
@@ -394,7 +398,7 @@ void gate(sycl::queue& q) {
                 q.fill(o_leg, 1.0f, static_cast<size_t>(MMAX) * sff);
                 q.wait_and_throw();
                 for_m(M, [&](auto t) {
-                    launch_xebit4_shexp_gu_m_prerotated<decltype(t)::value>(q, W, X, o_new, sff, K);
+                    launch_xebit4_shexp_gu_m_prerotated<decltype(t)::value>(q, kernel_plan::xebit4_plan(), W, X, o_new, sff, K);
                     legacy_gu<decltype(t)::value>(q, W, X, o_leg, sff, K);
                 });
                 const size_t n = static_cast<size_t>(M) * sff;
@@ -497,14 +501,14 @@ void gate(sycl::queue& q) {
         VerifyScope vs;
         bool ran = true;
         for (int r = 0; r < MMAX && ran; ++r) {
-            ran = launch_xebit4_hc_up_pre_mean_fwht_q8p(q, W, lo + static_cast<size_t>(r) * 256u,
+            ran = launch_xebit4_hc_up_pre_mean_fwht_q8p(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W, lo + static_cast<size_t>(r) * 256u,
                                                          xn + static_cast<size_t>(r) * 4u * E, out, E, 1, 7);
             q.wait_and_throw();
             m1o[r] = dev_down(q, out, static_cast<size_t>(E));
             m1r[r] = dev_down(q, xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(E)), static_cast<size_t>(E));
         }
         for (int M = 2; M <= MMAX && ran; ++M) {
-            ran = launch_xebit4_hc_up_pre_mean_fwht_q8p(q, W, lo, xn, out, E, M, 7);
+            ran = launch_xebit4_hc_up_pre_mean_fwht_q8p(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W, lo, xn, out, E, M, 7);
             q.wait_and_throw();
             std::vector<float> o = dev_down(q, out, static_cast<size_t>(M) * E);
             std::vector<float> rt = dev_down(q, xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * E),
@@ -566,7 +570,7 @@ void bench(sycl::queue& q) {
                 for_m(M, [&](auto t) {
                     constexpr int MC = decltype(t)::value;
                     tl = time_us(q, 2000, [&](int i) { legacy_gu<MC>(q, gw(i), X, out, sff, K); });
-                    tn = time_us(q, 2000, [&](int i) { launch_xebit4_shexp_gu_m_prerotated<MC>(q, gw(i), X, out, sff, K); });
+                    tn = time_us(q, 2000, [&](int i) { launch_xebit4_shexp_gu_m_prerotated<MC>(q, kernel_plan::xebit4_plan(), gw(i), X, out, sff, K); });
                     dl = time_us(q, 2000, [&](int i) { legacy_down<MC>(q, dw(i), act, signs, xc, wg, dst, sff); });
                     dn = time_us(q, 2000, [&](int i) { new_down<MC>(q, dw(i), act, signs, xc, wg, dst, sff); });
                 });

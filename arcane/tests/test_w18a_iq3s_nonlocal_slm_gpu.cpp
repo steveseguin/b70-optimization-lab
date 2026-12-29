@@ -1,5 +1,8 @@
 // Card 5: run unmasked or with ONEAPI_DEVICE_SELECTOR=level_zero:5.
 // Compare the raw IQ3_S gate/up reader with and without the nonlocal SLM skip.
+#include "device.hpp"
+#include "iquant_lut_cache.hpp"
+#include "kernel_plan_config.hpp"
 #include "xe2_iquant_gguf.hpp"
 
 #include <cstdint>
@@ -14,7 +17,7 @@ int main() try {
     constexpr int K = 512, experts = 32, max_ff = 512, max_m = 7, max_top_k = 8;
     constexpr size_t block_bytes = b70::iquant_detail::block_bytes(b70::GGML_IQ3_S);
     static_assert(block_bytes == 110);
-    if (!b70::iquant_detail::iq3s_moe_fast())
+    if (!b70::kernel_plan::iquant_moe_plan().iq3s_moe_fast)
         throw std::runtime_error("B70_IQ3S_MOE_FAST=0 disables the SLM reader under test");
 
     std::mt19937 rng(0x18a391u);
@@ -71,9 +74,11 @@ int main() try {
             const uint8_t* W_up = fused ? nullptr : W_gate + weights.size() / 2;
             auto run = [&](bool skip, float* out, uint32_t* host) {
                 q.memcpy(out, poison.data() + skip, bytes);
+                b70::IquantMoePlan plan = b70::kernel_plan::iquant_moe_plan();
+                plan.iq3s_skip_nonlocal_slm = skip;
                 if (!b70::try_launch_iquant_moe_gate_up_act(
-                        q, b70::GGML_IQ3_S, geglu, W_gate, W_up, X, exp_ids, out,
-                        M, top_k, FF, K, exp_lo, exp_hi, skip))
+                        q, b70::iquant_detail::device_lut(q), plan, b70::GGML_IQ3_S, geglu, W_gate, W_up, X, exp_ids, out,
+                        M, top_k, FF, K, exp_lo, exp_hi))
                     throw std::runtime_error("IQ3_S gate/up launch rejected");
                 q.memcpy(host, out, bytes);
             };

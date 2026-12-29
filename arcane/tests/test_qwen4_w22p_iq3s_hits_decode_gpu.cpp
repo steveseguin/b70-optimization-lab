@@ -1,5 +1,7 @@
 // Wave-22P Track A standalone Card-4 IQ3_S/IQ3_XXS decode/verify gate.
 // Deliberately no xe2_gemv.hpp / xe2_iquant_moe_small_m.hpp include.
+#include "iquant_lut_cache.hpp"
+#include "kernel_plan_config.hpp"
 #include "qwen4_lossless_iq3_hits_dec.hpp"
 
 #include <algorithm>
@@ -83,8 +85,8 @@ struct Fixture {
         d.q.memcpy(di,ids.data(),ids.size()*4); d.q.wait_and_throw();
     }
     const uint8_t* up() const { return fused?nullptr:u.p; }
-    void ref_gu() { require(try_launch_iquant_moe_gate_up_act(d.q,t,false,g.p,up(),x,di,ar,M,TOP_K,FF,K,elo,ehi),"ref gu"); }
-    void ref_dn(float* out,bool add) { require(try_launch_iquant_moe_down_reduce(d.q,t,dn.p,ar,di,weights,out,M,TOP_K,E,FF,add,elo,ehi),"ref dn"); }
+    void ref_gu() { require(try_launch_iquant_moe_gate_up_act(d.q,iquant_detail::device_lut(d.q),kernel_plan::iquant_moe_plan(),t,false,g.p,up(),x,di,ar,M,TOP_K,FF,K,elo,ehi),"ref gu"); }
+    void ref_dn(float* out,bool add) { require(try_launch_iquant_moe_down_reduce(d.q,iquant_detail::device_lut(d.q),kernel_plan::iquant_moe_plan(),t,dn.p,ar,di,weights,out,M,TOP_K,E,FF,add,elo,ehi),"ref dn"); }
     void new_gu() { dec::launch_gate_up(d.q,t,g.p,up(),x,di,ag,M,TOP_K,FF,K,elo,ehi); }
     void new_dn(float* out,bool add,bool slot=false) { dec::launch_down(d.q,t,dn.p,ag,di,weights,out,M,TOP_K,E,FF,add,elo,ehi,slot,slots); }
     void init_out(bool add) {

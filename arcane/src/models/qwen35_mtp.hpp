@@ -396,7 +396,8 @@ public:
     void run_moe_ffn(sycl::queue& q, int M) {
         const int e = t.n_embd, top = t.expert_used_count, ff = t.expert_ff_len;
         launch_gemm(q, w_router.type, w_router.ptr, d_norm, d_router_logits, t.expert_count, e, M);
-        launch_moe_route(q, d_router_logits, M, t.expert_count, top, false, true, nullptr, d_exp_ids, d_exp_wts);
+        launch_moe_route(q, d_router_logits, M, t.expert_count, top, false, true, nullptr, d_exp_ids, d_exp_wts,
+                         kernel_plan::ops_dispatch_plan());
         const float scale = t.expert_weights_scale;
         if (scale > 0.0f && scale != 1.0f) launch_scale_inplace(q, d_exp_wts, size_t(M) * top, scale);
         if (moe_storage) {
@@ -463,7 +464,8 @@ public:
         launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0 + rope_delta, t.rope_theta, true, nullptr);
         launch_kv_write_f16(q, d_k, d_v, k_f16, v_f16, M, pos0, t.n_kv_heads, t.head_dim);
         launch_gqa_attn_impl<false>(q, d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr, d_attn, M, pos0,
-                                    t.n_heads, t.n_kv_heads, t.head_dim, attn_scale, 0, nullptr, 0, &gqa_splitk_ws);
+                                    t.n_heads, t.n_kv_heads, t.head_dim, attn_scale, 0, nullptr, 0, &gqa_splitk_ws,
+                                    kernel_plan::ops_dispatch_plan<false>());
         launch_mul_sigmoid_gate(q, d_attn, d_qgate, static_cast<size_t>(M) * qd);
         launch_gemm(q, wo.type, wo.ptr, d_attn, d_x, E, qd, M, nullptr, true);
 

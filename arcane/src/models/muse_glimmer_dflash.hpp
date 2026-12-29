@@ -1229,7 +1229,7 @@ class Assistant : private History {
 #endif
 #ifndef B70_XE_LPG
         if (w.type == GGML_Q2_0) {
-            if (!try_launch_iquant_gemm(*p.q, GGML_Q2_0, w.ptr, src, dst, w.N, w.K, n))
+            if (!try_launch_iquant_gemm(*p.q, nullptr, GGML_Q2_0, w.ptr, src, dst, w.N, w.K, n))
                 throw std::runtime_error("Muse DF2: Q2_0 GEMM launch failed");
             return;
         }

@@ -19,6 +19,7 @@
 // Run on ONE card:  ZE_AFFINITY_MASK=<card> ./test_qsa_decode_gpu [gate | bench [iters] | topk | topkbench [iters]]
 // gate also runs the top-k selection gate (qd::launch_qsa_topk_fast vs launch_qsa_topk_blocks[_tree]).
 // gate exits 0 only when every case has 0 mismatches (prints "GATE ... => PASS").
+#include "../include/runtime/device.hpp"
 #include "../src/models/xe2_qsa_decode.hpp"
 
 #include <algorithm>

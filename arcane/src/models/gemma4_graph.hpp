@@ -2160,10 +2160,10 @@ public:
             uint32_t picks[kMaxMtpDraft + 1];
             if (lm_shard)
                 sampler::sample_rows_tp(shard_logits(true), static_cast<uint32_t>(M), sampling_, abs_pos, hist, picks,
-                                        &sampler_scratch_);
+                                        &sampler_scratch_, nullptr, ::b70::sampler_plan());
             else
                 sampler::sample_rows_1rank(q, d_vlogits, static_cast<uint32_t>(M), static_cast<uint32_t>(cfg.vocab_size),
-                                           sampling_, abs_pos, hist, picks, &sampler_scratch_);
+                                           sampling_, abs_pos, hist, picks, &sampler_scratch_, ::b70::sampler_plan());
             for (int m = 0; m < M; ++m) tgt[m] = picks[m] == sampler::kNoToken ? 0 : static_cast<int32_t>(picks[m]);
         } else if (lm_shard) {
             sharded_argmax(true, M, tgt);
@@ -3125,10 +3125,12 @@ private:
                         } else
                         if (!q8_kv) {
                             launch_gqa_attn_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                        rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, nullptr, 0, &rk.gqa_splitk_ws);
+                                                        rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, nullptr, 0, &rk.gqa_splitk_ws,
+                                                        kernel_plan::ops_dispatch_plan<false>());
                         } else {
                             launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
-                                                       rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, nullptr, 0, &rk.gqa_splitk_ws);
+                                                       rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, nullptr, 0, &rk.gqa_splitk_ws,
+                                                       kernel_plan::ops_dispatch_plan<true>());
                         }
                     }
 
@@ -3188,7 +3190,8 @@ private:
                     launch_rmsnorm(q, rk.d_x, lw.router_scale, rk.d_norm, M, cfg.n_embd, cfg.rms_eps, inv_sqrt_e);
                     project(q, lw.w_router, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                     launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
-                                     false, true, lw.down_exp_scale, rk.d_exp_ids, rk.d_exp_wts);
+                                     false, true, lw.down_exp_scale, rk.d_exp_ids, rk.d_exp_wts,
+                                     kernel_plan::ops_dispatch_plan());
 
                     launch_rmsnorm(q, rk.d_x, lw.pre_ffw_norm_2, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
                     float* moe_out = tp1 ? rk.d_tmp : rk.d_partial + x_elems;

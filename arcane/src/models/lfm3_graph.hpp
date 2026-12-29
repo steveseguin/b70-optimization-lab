@@ -1812,11 +1812,13 @@ private:
                             if (!q8_kv) {
                                 launch_gqa_attn_impl<false>(dev->q, q, swa_stage_k_f16_, swa_stage_v_f16_,
                                     nullptr, nullptr, nullptr, nullptr, out, rows, staged_pos,
-                                    cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa, nullptr, 0, &gqa_splitk_ws);
+                                    cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa, nullptr, 0, &gqa_splitk_ws,
+                                    kernel_plan::ops_dispatch_plan<false>());
                             } else {
                                 launch_gqa_attn_impl<true>(dev->q, q, nullptr, nullptr,
                                     swa_stage_k_q8_, swa_stage_k_sc_, swa_stage_v_q8_, swa_stage_v_sc_,
-                                    out, rows, staged_pos, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa, nullptr, 0, &gqa_splitk_ws);
+                                    out, rows, staged_pos, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa, nullptr, 0, &gqa_splitk_ws,
+                                    kernel_plan::ops_dispatch_plan<true>());
                             }
                         } else if (!q8_kv) {
                             if (cfg.head_dim != 128 || !launch_lfm3_swa_ring512_gqa_splitk_128<false>(
@@ -1848,11 +1850,13 @@ private:
                     } else if (!q8_kv) {
                         launch_gqa_attn_impl<false>(dev->q, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                    out, rows, cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim,
-                                                   attn_scale, swa, nullptr, 0, &gqa_splitk_ws);
+                                                   attn_scale, swa, nullptr, 0, &gqa_splitk_ws,
+                                                   kernel_plan::ops_dispatch_plan<false>());
                     } else {
                         launch_gqa_attn_impl<true>(dev->q, q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                   out, rows, cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim,
-                                                  attn_scale, swa, nullptr, 0, &gqa_splitk_ws);
+                                                  attn_scale, swa, nullptr, 0, &gqa_splitk_ws,
+                                                  kernel_plan::ops_dispatch_plan<true>());
                     }
                 }
                 if (lw.w_head_gate.ptr) {

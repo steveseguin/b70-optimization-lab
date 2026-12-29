@@ -3,6 +3,7 @@
 #include "../../src/models/model_graph.hpp"
 #include "device.hpp"
 #include "dispatch_m.hpp"
+#include "xebit4_int8_mode.hpp"
 #include "xe2_host_cache.hpp"
 #include "xe2_xebit4.hpp"
 

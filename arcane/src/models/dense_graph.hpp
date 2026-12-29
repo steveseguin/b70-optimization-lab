@@ -10,7 +10,9 @@
 #include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
+#include "kernel_plan_config.hpp"
 #include "tp_allreduce.hpp"
+#include "xebit4_int8_mode.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
 #include "hc_glue.hpp"
@@ -1453,10 +1455,12 @@ private:
                         const size_t off = size_t(m) * q_dim_loc;
                         if (!q8_kv)
                             launch_gqa_attn_impl<false>(q, rk.d_q + off, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                       rk.d_attn + off, rows, cur_pos + m, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws);
+                                                       rk.d_attn + off, rows, cur_pos + m, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws,
+                                                       kernel_plan::ops_dispatch_plan<false>());
                         else
                             launch_gqa_attn_impl<true>(q, rk.d_q + off, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                                      rk.d_attn + off, rows, cur_pos + m, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws);
+                                                      rk.d_attn + off, rows, cur_pos + m, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws,
+                                                      kernel_plan::ops_dispatch_plan<true>());
                     }
                 }
 
@@ -1477,7 +1481,7 @@ private:
                     prof.next("moe_router", lw.w_router.nbytes);
                     launch_gemm(q, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                     launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
-                                     false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
+                                     false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts, kernel_plan::ops_dispatch_plan());
                     prof.next("moe_ffn_xmx");   // prof_set_sub_phase() may split it into moe_gate_up and moe_down
                     launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
                                    lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,

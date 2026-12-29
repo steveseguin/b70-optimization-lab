@@ -23,6 +23,7 @@ GRAPH_PATH = REPO_ROOT / "arcane/src/models/qwen4_graph.hpp"
 XB_PATH = REPO_ROOT / "arcane/src/models/qwen4_xb_prefill_fast.hpp"
 HC_PATH = REPO_ROOT / "arcane/src/models/qwen4_hc_prefill_fast.hpp"
 XEBIT4_PATH = REPO_ROOT / "arcane/include/kernels/quant/xe2_xebit4.hpp"
+INT8_MODE_PATH = REPO_ROOT / "arcane/include/runtime/xebit4_int8_mode.hpp"
 MOE_XB_PATH = REPO_ROOT / "arcane/src/models/qwen4_xebit4_prefill_fast.hpp"
 PLATFORM_PATH = REPO_ROOT / "arcane/include/runtime/platform.hpp"
 DISPATCH_PATH = REPO_ROOT / "arcane/include/runtime/dispatch_m.hpp"
@@ -537,6 +538,7 @@ class LiveSources:
         self.xb = strip_comments_keep_lines(XB_PATH.read_text())
         self.hc = strip_comments_keep_lines(HC_PATH.read_text())
         self.xeb = strip_comments_keep_lines(XEBIT4_PATH.read_text())
+        self.int8_mode = strip_comments_keep_lines(INT8_MODE_PATH.read_text())
         self.moe = strip_comments_keep_lines(MOE_XB_PATH.read_text())
         self.platform = strip_comments_keep_lines(PLATFORM_PATH.read_text())
         self.dispatch = strip_comments_keep_lines(DISPATCH_PATH.read_text())
@@ -688,17 +690,17 @@ class LiveSources:
         pf_down = extract_block_after(self.moe, "inline void launch_xb_pf_down(")
         self.pf_down_if_ast = parse_ast(extract_after(pf_down, "if", "(", ")"))
 
-        # Pool padding and INT8 prefill mode policy in xe2_xebit4.hpp.
+        # Pool padding in xe2_xebit4.hpp and INT8 prefill mode policy in runtime/xebit4_int8_mode.hpp.
         mpad_body = extract_block_after(self.xeb, "inline int xebit4_xmx_mpad(int M)")
         self.mpad_ast = parse_ast(extract_stmt_rhs(mpad_body, "return"))
-        for_mode = extract_block_after(self.xeb, "inline bool xebit4_int8_prefill_for_mode(")
+        for_mode = extract_block_after(self.int8_mode, "inline bool xebit4_int8_prefill_for_mode(")
         self.for_mode_if_ast = parse_ast(extract_after(for_mode, "if", "(", ")"))
         self.for_mode_then_ast = parse_ast(extract_stmt_rhs(for_mode, "return"))
         self.for_mode_else_rhs = for_mode[for_mode.rindex("return") + len("return"):for_mode.rindex(";")].strip()
         self.for_mode_else_ast = parse_ast(self.for_mode_else_rhs)
         self.for_mode_is_if_chain = "if" in for_mode and for_mode.count("return") == 2
-        env_exp = extract_block_after(self.xeb, "inline bool xebit4_int8_prefill_env_explicit(")
-        env_def = extract_block_after(self.xeb, "inline bool xebit4_int8_prefill_env_default()")
+        env_exp = extract_block_after(self.int8_mode, "inline bool xebit4_int8_prefill_env_explicit(")
+        env_def = extract_block_after(self.int8_mode, "inline bool xebit4_int8_prefill_env_default()")
         assert "static const bool v" in env_exp and "static const bool v" in env_def
         assert "if (!s || !*s) return false;" in env_def
         assert 'std::strcmp(s, "1") == 0 || std::strcmp(s, "true") == 0 || std::strcmp(s, "TRUE") == 0' in env_def

@@ -150,6 +150,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "safetensors.hpp"
 #include "tp_allreduce.hpp"
 #include "tp_p2p_hc_fused.hpp"
+#include "xebit4_int8_mode.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
@@ -4462,7 +4463,10 @@ private:
                 if (lw.is_recurrent) continue;
                 const int h_loc = (lw.h_heads > 0) ? lw.h_heads : h_local;
                 const int kv_loc = (lw.kv_heads > 0) ? lw.kv_heads : kv_local;
-                if (!gqa_flash_decode_256_tree_usable(h_loc, kv_loc, cfg.head_dim, rk.d_qfull != nullptr)) return "attn-family";
+                const auto ops_plan = q8_kv ? kernel_plan::ops_dispatch_plan<true>()
+                                            : kernel_plan::ops_dispatch_plan<false>();
+                if (!gqa_flash_decode_256_tree_usable(h_loc, kv_loc, cfg.head_dim, rk.d_qfull != nullptr,
+                                                       ops_plan)) return "attn-family";
                 // A full 8-row block must keep its split grid (up to 32 splits x (256 + 2) floats per row-head);
                 // a smaller scratch would fall back to one split and stop matching serial decode.
                 if (rk.qfull_scratch_floats < static_cast<size_t>(kDdTreeRows) * static_cast<size_t>(h_loc) * 32u * 258u)
@@ -6926,7 +6930,7 @@ private:
             return;
         }
         if (!rot_ready) {
-            launch_xebit4_fwht_f32(q, cur, rot, M, k, XeBit4MetaRegistry::instance().get(w.ptr, k));
+            launch_xebit4_fwht_f32(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), cur, rot, M, k, XeBit4MetaRegistry::instance().get(w.ptr, k));
             rot_ready = true;
         }
         prof_emit(xebit4_dpas_m8::launch(q, w.ptr, rot, out, n, k, M));
@@ -7027,7 +7031,7 @@ private:
         const size_t cap = static_cast<size_t>(rows) * w.K;
         if (reuse) return xebit4_scratch_pool().borrow_rot_f16(q, cap);
         sycl::half* rot = xebit4_scratch_pool().acquire_rot_f16(q, cap);
-        launch_xebit4_fwht_f16(q, x, rot, M, rows, w.K, XeBit4MetaRegistry::instance().get(w.ptr, w.K));
+        launch_xebit4_fwht_f16(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), x, rot, M, rows, w.K, XeBit4MetaRegistry::instance().get(w.ptr, w.K));
         return rot;
     }
 #endif
@@ -7065,7 +7069,7 @@ private:
         static const bool on = env_flag("B70_QWEN4_HC_PREFILL_FAST", true) && env_flag("B70_XMX_PREFILL", true) &&
                                env_flag("B70_ESIMD_XMX", true);
         const auto& rk = ranks[r];
-        return on && ::b70::esimd_hc_up_enabled() && (!cfg.is_xebit4_hf || ::b70::xebit4_hc_up_fwht_prefill_enabled()) &&
+        return on && ::b70::esimd_hc_up_enabled() && (!cfg.is_xebit4_hf || ::b70::xebit4_hc_up_fwht_prefill_enabled(kernel_plan::xebit4_plan())) &&
                quality_mode != QualityMode::Lossless && tp == 1 && !wide &&
                !wide_mtp && !sp_hc_active && !rk.tree_active && M >= qwen4_hc::kMinRows && M <= prefill_mb_cap &&
                q.is_in_order() && hc == qwen4_hc::kHc && cfg.n_embd == qwen4_hc::kE && hc_lr == qwen4_hc::kLr &&
@@ -7491,7 +7495,7 @@ private:
             } else {
                 ::b70::prof_emit(hc_dpas_m8::launch_up(q, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, M, hc_dpas_bf16));
                 if (rot)
-                    launch_xebit4_fwht_f32(q, cur_out, rot, M, cfg.n_embd,
+                    launch_xebit4_fwht_f32(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), cur_out, rot, M, cfg.n_embd,
                                            XeBit4PtrMeta{cfg.had_seed, cfg.n_embd, 0, cfg.had_block});
             }
             return rot ? CurPack::xebit_rotated : CurPack::none;
@@ -7634,7 +7638,7 @@ private:
                     return CurPack::xebit_rotated;
                 }
 #endif
-                if (launch_xebit4_hc_up_pre_mean_fwht_q8p(q, hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, cfg.n_embd, M, cfg.had_seed)) {
+                if (launch_xebit4_hc_up_pre_mean_fwht_q8p(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), hw.up.ptr, rk.d_hc_lo, hc_xn, cur_out, cfg.n_embd, M, cfg.had_seed)) {
                     return CurPack::xebit_rotated;
                 }
             }
@@ -7723,7 +7727,7 @@ private:
             if (want_xe_rot && (hc == 4) && xmx_prefill_on && Md >= 8) {
                 const int mpad_xe = xebit4_xmx_mpad(M);
                 ScopedProfSink _(pr, l_mean, static_cast<double>(M) * (2.0 * hc_dim + cfg.n_embd) * 4.0 + static_cast<double>(M) * cfg.n_embd * 2.0);
-                launch_xebit4_hc_pre_gated_mean_fwht_f16(q, hc_xn, rk.d_hc_gate, cur_out, M, mpad_xe, cfg.n_embd, cfg.had_seed);
+                launch_xebit4_hc_pre_gated_mean_fwht_f16(q, xebit4_scratch_pool(), hc_xn, rk.d_hc_gate, cur_out, M, mpad_xe, cfg.n_embd, cfg.had_seed);
                 return CurPack::xebit_rotated;
             }
             sycl::half* cur_p16 = nullptr;
@@ -7978,7 +7982,8 @@ private:
                                                   pos0, kpool, n_top_pool, n_pool_stride, idx_n_head, rk.tree);
                     } else {
                         launch_qsa_score_128(q, idx_q, lw.idx_k_pooled, rk.d_idx_scores,
-                                             rows, row_pos, kpool, n_top_pool, n_pool_stride, idx_n_head);
+                                             rows, row_pos, kpool, n_top_pool, n_pool_stride, idx_n_head,
+                                             kernel_plan::qsa_plan());
                     }
                 }
                 {
@@ -8150,7 +8155,7 @@ private:
                                                      qwen4_m8::rotated_cur(q, lw.wq.ptr, rk.d_cur, 2048, M, xe_reuse), M)) {
                 } else
 #endif
-                launch_xebit4_qkv_gemv_esimd(q,
+                launch_xebit4_qkv_gemv_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(),
                     lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc,
                     lw.wk.ptr, rk.d_k, kv_dim_loc,
                     lw.wv.ptr, rk.d_v, kv_dim_loc,
@@ -8395,7 +8400,7 @@ private:
                     const size_t off = static_cast<size_t>(j) * q_dim_loc;
                     launch_gqa_attn_impl<Q8>(q, query + off, k16, v16, k8, ksc, v8, vsc, out + off, 1,
                                              pos + j, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
-                                             rk.d_qfull, rk.qfull_scratch_floats);
+                                             rk.d_qfull, rk.qfull_scratch_floats, nullptr, kernel_plan::ops_dispatch_plan<Q8>());
                 }
             };
             // Wave-42: every slot's rows in one split and one merge launch.
@@ -8463,12 +8468,12 @@ private:
                 launch_qsa_attn_wide<true>(q, rk.d_q, nullptr, nullptr,
                                            lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                            rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
-                                           h_loc, kv_loc, attn_scale);
+                                           h_loc, kv_loc, attn_scale, kernel_plan::ops_dispatch_plan<true>());
             } else {
                 launch_qsa_attn_wide<false>(q, rk.d_q, lw.k_f16, lw.v_f16,
                                             nullptr, nullptr, nullptr, nullptr,
                                             rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx,
-                                            h_loc, kv_loc, attn_scale);
+                                            h_loc, kv_loc, attn_scale, kernel_plan::ops_dispatch_plan<false>());
             }
         } else if (!q8_kv) {
             if (!fuse_qsa_pre_qkv) {
@@ -8499,11 +8504,11 @@ private:
                 } else if (tree && do_sparse) {
                     launch_qsa_sparse_attn_256<false, true>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
                                                             rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
-                                                            h_loc, kv_loc, attn_scale, rk.tree);
+                                                            h_loc, kv_loc, attn_scale, rk.tree, kernel_plan::ops_dispatch_plan<false>());
                 } else if (tree) {
                     launch_gqa_flash_decode_256_tree<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
                                                             rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
-                                                            pos0, h_loc, kv_loc, attn_scale, rk.tree);
+                                                            pos0, h_loc, kv_loc, attn_scale, rk.tree, kernel_plan::ops_dispatch_plan<false>());
                 } else if (do_sparse && quality_mode != QualityMode::Lossless &&
                            qwen4_qsa_q8::try_launch<false>(q, {rk.d_q, k_f16, nullptr, v_f16, nullptr, rk.d_top_blocks,
                                                                rk.d_attn, M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},
@@ -8512,11 +8517,11 @@ private:
                 } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
                                                       rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
-                                                      h_loc, kv_loc, attn_scale);
+                                                      h_loc, kv_loc, attn_scale, DdTreePlan{}, kernel_plan::ops_dispatch_plan<false>());
                 } else {
                     launch_gqa_attn_impl<false>(q, rk.d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr,
                                                 rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
-                                                rk.d_qfull, rk.qfull_scratch_floats);
+                                                rk.d_qfull, rk.qfull_scratch_floats, nullptr, kernel_plan::ops_dispatch_plan<false>());
                 }
             }
         } else {
@@ -8545,11 +8550,11 @@ private:
                 } else if (tree && do_sparse) {
                     launch_qsa_sparse_attn_256<true, true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                            rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
-                                                           h_loc, kv_loc, attn_scale, rk.tree);
+                                                           h_loc, kv_loc, attn_scale, rk.tree, kernel_plan::ops_dispatch_plan<true>());
                 } else if (tree) {
                     launch_gqa_flash_decode_256_tree<true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                            rk.d_attn, rk.d_qfull, rk.qfull_scratch_floats,
-                                                           pos0, h_loc, kv_loc, attn_scale, rk.tree);
+                                                           pos0, h_loc, kv_loc, attn_scale, rk.tree, kernel_plan::ops_dispatch_plan<true>());
                 } else if (do_sparse && quality_mode != QualityMode::Lossless &&
                            qwen4_qsa_int8::try_launch(q, {rk.d_q, k_q8, k_sc, v_q8, v_sc, rk.d_top_blocks, rk.d_attn,
                                                           M, pos0, n_top_pool, h_loc, kv_loc, attn_scale},
@@ -8563,7 +8568,7 @@ private:
                 } else if (do_sparse) {
                     launch_qsa_sparse_attn_256<true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                      rk.d_top_blocks, rk.d_attn, M, pos0, kpool, n_top_pool,
-                                                     h_loc, kv_loc, attn_scale);
+                                                     h_loc, kv_loc, attn_scale, DdTreePlan{}, kernel_plan::ops_dispatch_plan<true>());
                 } else if (quality_mode != QualityMode::Lossless &&
                            qwen4_qsa_dense_int8::try_launch(q, {rk.d_q, k_q8, k_sc, v_q8, v_sc, rk.d_attn,
                                                                 M, pos0, h_loc, kv_loc, attn_scale},
@@ -8572,7 +8577,7 @@ private:
                 } else {
                     launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, k_q8, k_sc, v_q8, v_sc,
                                                rk.d_attn, M, pos0, h_loc, kv_loc, cfg.head_dim, attn_scale, 0,
-                                               rk.d_qfull, rk.qfull_scratch_floats);
+                                               rk.d_qfull, rk.qfull_scratch_floats, nullptr, kernel_plan::ops_dispatch_plan<true>());
                 }
             }
         }
@@ -8638,7 +8643,7 @@ private:
                                                             M, M, q_dim_loc, blocks, meta.had_k_off}));
                 } else {
                     // In decode/verify the fused gate already writes the pool's FP32 rows.
-                    launch_xebit4_mul_sigmoid_gate_fwht(q, lw.wo.ptr, rk.d_attn, rk.d_qgate, M, q_dim_loc);
+                    launch_xebit4_mul_sigmoid_gate_fwht(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.wo.ptr, rk.d_attn, rk.d_qgate, M, q_dim_loc);
                 }
             }
             {
@@ -8653,7 +8658,7 @@ private:
                 } else
 #endif
                 if (rot) prof_emit(xebit4_dpas_m8::launch(q, lw.wo.ptr, rot, p_out, cfg.n_embd, q_dim_loc, M));
-                else launch_xebit4_gemm(q, lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, nullptr, false, /*reuse_rot=*/true);
+                else launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.wo.ptr, rk.d_attn, p_out, cfg.n_embd, q_dim_loc, M, nullptr, false, /*reuse_rot=*/true);
             }
 #ifndef B70_XE_LPG
         } else if (use_wide_gguf_ops(q, M, wide) && q_dim_loc == 4096 && wide_q8_weight(lw.wo, cfg.n_embd, 4096) &&
@@ -8760,13 +8765,13 @@ private:
         static const bool chunk = env_flag("B70_GDN_CHUNK", true);
         if (chunk && M >= 16 && !ssm_ring && !final_dst) {
             launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, state, rk.d_gdn_out,
-                                             M, hk_local, hv_local, hv_off, hf_v_per_k);
+                                             M, hk_local, hv_local, hv_off, hf_v_per_k, kernel_plan::ops_dispatch_plan());
             return;
         }
         launch_gdn_step_qwen4_impl<128>(q, Q, K, V, g, beta, state, rk.d_gdn_out,
                                         M, hk_local, hv_local, hv_off, nullptr, stride,
                                         ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k, 0u,
-                                        &rk.gdn_xmx_ws);
+                                        &rk.gdn_xmx_ws, kernel_plan::ops_dispatch_plan());
     }
 
     // Flattened verify rows are contiguous within each slot. Row zero is always
@@ -9311,7 +9316,8 @@ private:
                                 q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                 ssm_in_ptr, rk.d_gdn_out, M, hk_local, hv_local, hv_off,
                                 nullptr, work.stride,
-                                ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                                ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k, 0u, nullptr,
+                                kernel_plan::ops_dispatch_plan());
                         }
                     }
 #ifndef B70_XE_LPG
@@ -9382,7 +9388,7 @@ private:
             // Other head sizes emit unrotated normalized rows. Rotate once after the recurrence.
             if (S != 128) {
                 out_rot = dpas_m8_rotation(q, M, v_dim_loc, wide, {{lw.ssm_out, cfg.n_embd}}, nullptr, false);
-                if (out_rot) launch_xebit4_fwht_f32(q, rk.d_gdn_norm, out_rot, M, v_dim_loc,
+                if (out_rot) launch_xebit4_fwht_f32(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), rk.d_gdn_norm, out_rot, M, v_dim_loc,
                                                    XeBit4MetaRegistry::instance().get(lw.ssm_out.ptr, v_dim_loc));
             }
 #ifndef B70_XE_LPG
@@ -9421,10 +9427,10 @@ private:
                 } else
 #endif
                 if (Md <= 7 || wide_ring) {  // the recurrence emitted FWHT-rotated rows
-                    launch_xebit4_gemm(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
+                    launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
                                        nullptr, false, /*reuse_rot=*/true, /*X_prerot_f32=*/rk.d_gdn_norm);
                 } else {
-                    launch_xebit4_gemm(q, lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
+                    launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.ssm_out.ptr, rk.d_gdn_norm, p_out, cfg.n_embd, v_dim_loc, M,
                                        nullptr, false, /*reuse_rot=*/env_flag("B70_XMX_PREFILL", true));
                 }
 #ifndef B70_XE_LPG
@@ -9602,11 +9608,13 @@ private:
             if (!replayed && S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                 ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
-                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4, &rk.gdn_xmx_ws);
+                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4, &rk.gdn_xmx_ws,
+                                                kernel_plan::ops_dispatch_plan());
             } else if (!replayed) {
                 launch_gdn_step_qwen4_impl<64>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
-                                               nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4);
+                                               nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4, nullptr,
+                                               kernel_plan::ops_dispatch_plan());
             }
             work.store(q, 1);
         }
@@ -9790,7 +9798,7 @@ private:
                     src.had_block == gu_meta.had_block && src.had_k_global == gu_meta.had_k_global &&
                     src.had_k_off == gu_meta.had_k_off;
                 ScopedProfSink _(pr, l_sgu, static_cast<double>(gu.nbytes));
-                if (!reuse) launch_xebit4_fwht_f32(q, rk.d_cur, rot, M, gu.K, gu_meta);
+                if (!reuse) launch_xebit4_fwht_f32(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), rk.d_cur, rot, M, gu.K, gu_meta);
                 prof_emit(shexp_dpas_m8::launch_gate_up(q, args));
                 shexp_gu_done = true;
                 shexp_dpas = args;
@@ -10024,7 +10032,7 @@ private:
                 {
                     ScopedProfSink _(pr, l_rtr, static_cast<double>(M) * cfg.expert_count * 4.0);
                     launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, eff_top_k,
-                                     false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
+                                     false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts, kernel_plan::ops_dispatch_plan());
                 }
             }
             const qwen4_wide::MoeBatch batch{wide_slots, M, wide, wide_mtp || vmode || wide_spec_layout()};
@@ -10077,7 +10085,7 @@ private:
                     !(wide_verify_xb(q, M, wide) && xb_shape(lw.w_gate_shexp, 1024, 2048) && cfg.n_embd == 2048 &&
                       qwen4_wvx::launch_gate_up(q, lw.w_gate_shexp.ptr, xebit4_scratch_pool().acquire_rot_f32(q, size_t(M) * 2048), rk.d_act, M)))
 #endif
-                launch_xebit4_shexp_gate_up_swiglu(q, lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
+                launch_xebit4_shexp_gate_up_swiglu(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_gate_shexp.ptr, rk.d_cur, rk.d_act,
                                                    sff, cfg.n_embd, M, /*reuse_rot=*/true);
                 shexp_gu_done = true;
             };
@@ -10273,12 +10281,12 @@ private:
                     // event sinks so the control and Lossless have comparable buckets.
                     {
                         ScopedProfSink _(pr, l_gu, exp_active_est * gu_exp_bytes);
-                        launch_xebit4_moe_gate_up_act_esimd(q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids,
+                        launch_xebit4_moe_gate_up_act_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids,
                             rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
                     }
                     {
                         ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
-                        launch_xebit4_moe_down_reduce_esimd(q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids,
+                        launch_xebit4_moe_down_reduce_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids,
                             rk.d_exp_wts, p_out, M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
                     }
                 }
@@ -10316,18 +10324,18 @@ private:
                     // for the shared-expert gate-up below). Per-row bits equal the M = 1 kernels.
                     if ((cfg.n_embd % 32) == 0 && (l_ff / 64) >= 4) {
                         moe_w8g_grouped = try_launch_xebit4_moe_grouped_gu_w8g(
-                            q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                            q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, cfg.n_embd, e_lo, e_hi,
                             /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
                     }
                     if (!moe_w8g_grouped) {
                         moe_act_rot = launch_xebit4_moe_gate_up_act_fwht_esimd(
-                            q, lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                            q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_gate_exps.ptr, lw.w_down_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
                     }
                     if (!moe_w8g_grouped && !moe_act_rot) {
                         launch_xebit4_moe_gate_up_act_esimd(
-                            q, lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
+                            q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_gate_exps.ptr, rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, /*reuse_rot=*/cur_pack == CurPack::xebit_rotated);
                     }
                 } else {
@@ -10344,11 +10352,11 @@ private:
                     ScopedProfSink _(pr, l_dn, exp_active_est * dn_exp_bytes);
                     if (moe_w8g_grouped) {
                         launch_xebit4_moe_grouped_down_w8g(
-                            q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_wts, p_out,
+                            q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_wts, p_out,
                             M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi);
                     } else if (lw.w_down_exps.type == GGML_XEBIT4) {
                         launch_xebit4_moe_down_reduce_esimd(
-                            q, lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
+                            q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_down_exps.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, p_out,
                             M, eff_top_k, cfg.n_embd, l_ff, false, e_lo, e_hi, /*act_already_rot=*/moe_act_rot);
                     } else {
                         // Q5_K and Q6_K select their decode ESIMD kernel only for actual M <= 8.
@@ -10547,7 +10555,7 @@ private:
                     if (!shexp_down_fused)
 #endif
                     shexp_down_fused = launch_xebit4_shexp_down_gate_add_esimd(
-                        q, lw.w_down_shexp.ptr, rk.d_act, rk.d_cur, lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
+                        q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lw.w_down_shexp.ptr, rk.d_act, rk.d_cur, lw.w_gate_inp_shexp, p_out, cfg.n_embd, sff, M);
                 }
 #ifndef B70_XE_LPG
                 if (shexp_act_rotated && shexp_down_fused) throw std::logic_error("Qwen4: rotated shared-expert rows reached another down path");
@@ -10580,7 +10588,7 @@ private:
                         sycl::half* x = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(mpad) * sff);
                         if (aligned_hc(x)) {
                             ScopedProfSink _(pr, l_sdn, bytes);
-                            launch_xebit4_fwht_f16(q, rk.d_act, x, M, mpad, sff, XeBit4MetaRegistry::instance().get(lw.w_down_shexp.ptr, sff));
+                            launch_xebit4_fwht_f16(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), rk.d_act, x, M, mpad, sff, XeBit4MetaRegistry::instance().get(lw.w_down_shexp.ptr, sff));
                             prof_emit(qwen4_pf::launch_down<true>(q, lw.w_down_shexp.ptr, x, rk.d_router_logits, p_out, M));
                             shexp_down_fused = true;
                         }
@@ -10702,7 +10710,7 @@ private:
         {
             ScopedProfSink _(pr, l_lm, static_cast<double>(lm_w.nbytes));
             if (lm_w.type == GGML_XEBIT4) {
-                launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
+                launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, B_out, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
             } else {
 #ifndef B70_XE_LPG
                 // Wave-25S: one FP16 plane (GRF 128) instead of two BF16 planes. No gain at 16 rows, so keep that path.
@@ -10922,7 +10930,7 @@ private:
         {
             ScopedProfSink _(pr, l_lm, static_cast<double>(lm_w.nbytes));
             if (lm_w.type == GGML_XEBIT4) {
-                launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
+                launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
             } else {
                 launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
             }
@@ -11519,7 +11527,7 @@ private:
             {
                 ScopedProfSink _(pr, "mtp_lm_head", static_cast<double>(lm_w.nbytes));
                 if (lm_w.type == GGML_XEBIT4) {
-                    launch_xebit4_gemm(q, lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
+                    launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), lm_w.ptr, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1, nullptr, false, lm_rot_ready == CurPack::xebit_rotated);
                 } else {
                     launch_gemm(q, lm_w, rk.d_cur, rk.d_logits, v_cnt, cfg.n_embd, 1);
                 }
@@ -12213,7 +12221,7 @@ private:
         if (pack == CurPack::xebit_rotated) {
             const int padded = xebit4_xmx_mpad(M);
             auto* rot = xebit4_scratch_pool().acquire_rot_f16(q, static_cast<size_t>(padded) * cfg.n_embd);
-            launch_xebit4_fwht_f16(q, cur, rot, M, padded, cfg.n_embd,
+            launch_xebit4_fwht_f16(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), cur, rot, M, padded, cfg.n_embd,
                                    XeBit4PtrMeta{cfg.had_seed, cfg.n_embd, 0, cfg.had_block});
         } else {
             const int padded = (M + 31) / 32 * 32;

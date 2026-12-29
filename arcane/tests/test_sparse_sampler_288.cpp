@@ -1,5 +1,6 @@
 // Wave-20D, issue #288. Standalone, no model. See test_sparse_sampler_288.py for builds.
 #include "../include/kernels/sampling/xe2_sampler.hpp"
+#include "../include/runtime/sampler_plan_config.hpp"
 #include "../include/kernels/sampling/json_schema_mask.hpp"
 
 #include <algorithm>
@@ -440,7 +441,7 @@ size_t prod_gate_case(sycl::queue& q, uint32_t batch, uint32_t tp, uint32_t n) {
             try {
                 S::apply_mask_and_sample_rows_tp(ranks, batch, p, pos.data(), history,
                                                  std::span<const uint32_t>(masks), words, V,
-                                                 out.data(), &scratch);
+                                                 out.data(), &scratch, ::b70::sampler_plan());
             } catch (const S::JsonDeadEnd&) {
                 threw = true;
             }
@@ -466,7 +467,7 @@ size_t prod_edge_cases(sycl::queue& q) {
     auto check_sp_env = [&](const char* val, uint32_t expect) {
         if (val) setenv("ARCANE_SPARSE_MASK_MAX", val, 1);
         else unsetenv("ARCANE_SPARSE_MASK_MAX");
-        require(S::sparse_mask_max() == expect, "unexpected sparse_mask_max() parse");
+        require(::b70::sparse_mask_max_env() == expect, "unexpected sparse_mask_max_env() parse");
     };
     check_sp_env(nullptr, 256u);
     check_sp_env("", 256u);
@@ -506,14 +507,16 @@ size_t prod_edge_cases(sycl::queue& q) {
             q.memcpy(d0.p, h0.data(), h0.size() * sizeof(float)).wait_and_throw();
             q1.memcpy(d1.p, h1.data(), h1.size() * sizeof(float)).wait_and_throw();
             setenv("ARCANE_SPARSE_MASK_MAX", "0", 1);
-            S::apply_mask_and_sample_rows_tp(ranks, 1, p, &p_pos, hist, masks, words, V, out_dense.data(), &scratch);
+            S::apply_mask_and_sample_rows_tp(ranks, 1, p, &p_pos, hist, masks, words, V, out_dense.data(), &scratch,
+                                             ::b70::sampler_plan());
             q.memcpy(d0.p, h0.data(), h0.size() * sizeof(float)).wait_and_throw();
             q1.memcpy(d1.p, h1.data(), h1.size() * sizeof(float)).wait_and_throw();
             marker_host = 0;
             q1.memcpy(m_dst.p, m_src.p, kMarkerElems * sizeof(uint32_t));
             q1.memcpy(&marker_host, m_dst.p, sizeof(uint32_t));
             setenv("ARCANE_SPARSE_MASK_MAX", "256", 1);
-            S::apply_mask_and_sample_rows_tp(ranks, 1, p, &p_pos, hist, masks, words, V, out_sparse.data(), &scratch);
+            S::apply_mask_and_sample_rows_tp(ranks, 1, p, &p_pos, hist, masks, words, V, out_sparse.data(), &scratch,
+                                             ::b70::sampler_plan());
             require(marker_host == 0x12345678u, "idle rank queue was not drained in sparse path");
             require(out_dense[0] == out_sparse[0] && out_dense[0] == 17u, "idle rank queue parity failed");
             ++comparisons;
@@ -544,10 +547,12 @@ size_t prod_edge_cases(sycl::queue& q) {
                 S::SamplerScratch dense_sc, sparse_sc;
                 q.memcpy(work.p, source.p, raw.size() * sizeof(float)).wait_and_throw();
                 setenv("ARCANE_SPARSE_MASK_MAX", "0", 1);
-                S::apply_mask_and_sample_rows_tp(ranks, row_count, p, pos2.data(), hist2, masks, stride, bits, od.data(), &dense_sc);
+                S::apply_mask_and_sample_rows_tp(ranks, row_count, p, pos2.data(), hist2, masks, stride, bits, od.data(), &dense_sc,
+                                                 ::b70::sampler_plan());
                 q.memcpy(work.p, source.p, raw.size() * sizeof(float)).wait_and_throw();
                 setenv("ARCANE_SPARSE_MASK_MAX", "256", 1);
-                S::apply_mask_and_sample_rows_tp(ranks, row_count, p, pos2.data(), hist2, masks, stride, bits, os.data(), &sparse_sc);
+                S::apply_mask_and_sample_rows_tp(ranks, row_count, p, pos2.data(), hist2, masks, stride, bits, os.data(), &sparse_sc,
+                                                 ::b70::sampler_plan());
                 require(dense_sc.ranks[0]->d_mask.cap > 0 && dense_sc.ranks[0]->d_sparse_idx.cap == 0,
                         "expected dense allocation when ARCANE_SPARSE_MASK_MAX=0");
                 if (expect_sparse_arm) {

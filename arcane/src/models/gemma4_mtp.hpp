@@ -1255,10 +1255,12 @@ public:
                 const int win = lw.is_swa ? swa_window - 1 : 0;
                 if (kv.k_q8) {
                     launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, d_attn,
-                                               1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws);
+                                               1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
+                                               kernel_plan::ops_dispatch_plan<true>());
                 } else {
                     launch_gqa_attn_impl<false>(q, d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr, d_attn,
-                                                1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws);
+                                                1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
+                                                kernel_plan::ops_dispatch_plan<false>());
                 }
                 launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, n_embd, q_dim, 1);
                 if (fused) {

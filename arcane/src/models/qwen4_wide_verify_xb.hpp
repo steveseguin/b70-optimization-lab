@@ -11,6 +11,7 @@
 // A launch that does not fill whole waves of 2048 threads costs as much as one that does, hence the row plans below. Rows
 // left over run on the shared launchers. B70_QWEN4_WIDE_VERIFY_XB=0 = those for every row.
 // Include after xe2_xebit4.hpp.
+#include "kernel_plan_config.hpp"
 #include "platform.hpp"
 
 #include <algorithm>
@@ -287,7 +288,7 @@ inline bool launch_gdn_qkv(sycl::queue& q, const uint8_t* w, const float* x, flo
         off += tiles * kTile;
         left -= tiles;
     }
-    if (off < M) ::b70::launch_gemv_xebit4_prerotated(q, w, x + static_cast<size_t>(off) * K, y + static_cast<size_t>(off) * N, N, K, M - off);
+    if (off < M) ::b70::launch_gemv_xebit4_prerotated(q, ::b70::kernel_plan::xebit4_plan(), w, x + static_cast<size_t>(off) * K, y + static_cast<size_t>(off) * N, N, K, M - off);
     return true;
 }
 
@@ -302,7 +303,7 @@ inline bool launch_out(sycl::queue& q, const uint8_t* w, const float* x, float* 
         launch<16, 2, 1, Sum::pair, Out::add_zero>(q, a, kNone, kNone, x, nullptr, K, M, off, tiles);
         off += tiles * kTile;
     }
-    if (off < M) ::b70::launch_gemv_xebit4_prerotated(q, w, x + static_cast<size_t>(off) * K, y + static_cast<size_t>(off) * N, N, K, M - off);
+    if (off < M) ::b70::launch_gemv_xebit4_prerotated(q, ::b70::kernel_plan::xebit4_plan(), w, x + static_cast<size_t>(off) * K, y + static_cast<size_t>(off) * N, N, K, M - off);
     return true;
 }
 
@@ -314,7 +315,7 @@ inline bool launch_qsa_qkv(sycl::queue& q, const uint8_t* wq, float* yq, const u
     const int tiles = M / 8 + (M >= 16 && M % 8 > 4), off = std::min(M, tiles * kTile);
     launch<16, 4, 1, Sum::quad, Out::plain>(q, mat(wq, yq, NQ, K), mat(wk, yk, NK, K), mat(wv, yv, NK, K), x, nullptr, K, M, 0, tiles);
     const auto rest = [&](auto rows) {
-        ::b70::launch_xebit4_qkv_gemv_m<decltype(rows)::value>(q, wq, yq + static_cast<size_t>(off) * NQ, NQ, wk, yk + static_cast<size_t>(off) * NK, NK,
+        ::b70::launch_xebit4_qkv_gemv_m<decltype(rows)::value>(q, ::b70::kernel_plan::xebit4_plan(), wq, yq + static_cast<size_t>(off) * NQ, NQ, wk, yk + static_cast<size_t>(off) * NK, NK,
                                                                wv, yv + static_cast<size_t>(off) * NK, NK, x + static_cast<size_t>(off) * K, K);
     };
     switch (M - off) {

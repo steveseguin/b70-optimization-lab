@@ -1,7 +1,9 @@
 #pragma once
 
-#include "device.hpp"
+#include "kernel_plan_types.hpp"
+#include "prof_sink.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -229,11 +231,10 @@ inline bool launch_qsa_sparse_attn_256_fast_if_applicable(
     const int32_t* top_blocks,
     float* out,
     int M, int pos0, int kpool, int n_top_pool,
-    int n_heads, int n_kv_heads, float scale) {
-    static const bool enabled = env_flag("B70_QSA_SPARSE_FAST", true);
+    int n_heads, int n_kv_heads, float scale, const QsaPlan& plan = {}) {
     // The Q8 candidate is numerically clean but measured 0.82-0.86x; retain the incumbent by default.
     if constexpr (Q8_KV) return false;
-    if (!enabled || Q == nullptr || out == nullptr || top_blocks == nullptr ||
+    if (!plan.sparse_fast || Q == nullptr || out == nullptr || top_blocks == nullptr ||
         !q.is_in_order() || kpool != 4 || M < 16 || pos0 < 0 ||
         pos0 > std::numeric_limits<int>::max() - M || n_top_pool < 0 ||
         n_top_pool > std::numeric_limits<int>::max() / 4 ||

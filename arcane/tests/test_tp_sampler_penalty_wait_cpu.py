@@ -17,6 +17,7 @@ CPP = r"""
 #include <functional>
 #include <cmath>
 #include "xe2_sampler.hpp"
+#include "sampler_plan_config.hpp"
 namespace sycl {
 struct State { std::deque<std::function<void()>> ops; int throws=0; bool fail_submit=false, fail_wait=false; };
 static int penalties=0, first=-1;
@@ -109,6 +110,7 @@ void launch_local_topk(sycl::queue& q, const float* x, uint32_t M, uint32_t V, u
 }
 int main(){
  using namespace b70::sampler;
+ const ::b70::SamplerPlan plan = ::b70::sampler_plan();
  const char* value = std::getenv("ARCANE_TP_DEFER_PENALTY_WAIT");
  const bool opt = !value || !value[0] ||
                   (std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0);
@@ -134,7 +136,7 @@ int main(){
   }
   AllowedMaskRows mask_rows{mask,2,V};
   sycl::penalties=0;sycl::first=-1;
-  sample_rows_tp(ranks,M,p,pos.data(),hist,out.data(),&scratch,(flags&8)?&mask_rows:nullptr);
+  sample_rows_tp(ranks,M,p,pos.data(),hist,out.data(),&scratch,(flags&8)?&mask_rows:nullptr,plan);
   assert(sycl::first==((flags&3)? (opt ? int(R) : 1):0));
   int count=0; for(auto& q:qs){assert(q.state->ops.empty());count+=q.state->throws;}
   assert(count==int(R)*((flags&4?2:1)+((flags&3)&&(!opt||R==1)?1:0)));
@@ -147,7 +149,7 @@ int main(){
   std::vector<std::vector<int32_t>> hist{{0,1}}; uint64_t pos=5;uint32_t out=123;
   SamplingParams p{};p.repetition_penalty=1.2f;
   if(code==0)qs[2].state->fail_submit=true;else qs[0].state->fail_wait=true;
-  try{sample_rows_tp(ranks,1,p,&pos,hist,&out,&scratch);assert(false);}
+  try{sample_rows_tp(ranks,1,p,&pos,hist,&out,&scratch,nullptr,b70::sampler_plan());assert(false);}
   catch(const std::runtime_error& e){assert(std::string(e.what())==(code==0?"submit":"wait"));}
   assert(out==123); for(auto& q:qs)assert(q.state->ops.empty());
  }
@@ -179,7 +181,7 @@ int main(){
   SamplingParams p{};p.top_k=k;p.top_p=p_cut;p.min_p=min_cut;p.temperature=.8f;p.seed=184+unsigned(shape);
   AllowedMaskRows mask_rows{mask,stride,V};
   sycl::topk_calls=0;sycl::topk_keep=0;
-  sample_rows_tp(ranks,M,p,pos.data(),hist,out.data(),&scratch,&mask_rows);
+  sample_rows_tp(ranks,M,p,pos.data(),hist,out.data(),&scratch,&mask_rows,plan);
   const unsigned expected=(bound && k>0)?std::min(unsigned(k),kMaxCand):kMaxCand;
   assert(sycl::topk_calls==R && sycl::topk_keep==expected);
   for(auto id:out){assert(id<V);std::printf("%u ",id);++topk_rows;}
@@ -244,7 +246,7 @@ int main(){
   AllowedMaskRows mask_rows{mask, stride, V};
   sycl::gumbel_probe_calls = 0;
   for (auto& q : qs) q.state->throws = 0;
-  sample_rows_tp(ranks, M, p, pos.data(), hist, out.data(), &scratch, &mask_rows);
+  sample_rows_tp(ranks, M, p, pos.data(), hist, out.data(), &scratch, &mask_rows, plan);
   unsigned waits = 0;
   for (auto& q : qs) { assert(q.state->ops.empty()); waits += unsigned(q.state->throws); }
   if (pattern == 0) {
@@ -280,7 +282,7 @@ int main(){
   SamplingParams p{};
   p.temperature = 1.0f; p.top_p = .99f; p.top_k = top_k; p.min_p = .05f; p.seed = 9001u;
   sycl::gumbel_probe_calls = 0;
-  sample_rows_tp(ranks, M, p, pos.data(), hist, out.data());
+  sample_rows_tp(ranks, M, p, pos.data(), hist, out.data(), nullptr, nullptr, plan);
   const unsigned probes = narrow ? 33u + std::bit_width(far + (local - 1)) : 65u;
   assert(sycl::gumbel_probe_calls == probes * R * (batch_bisect ? 1u : M));
   for (auto id : out) {
@@ -306,7 +308,7 @@ int main(){
    else sycl::fail_wait_after = int(R) + 5;
    bool threw = false;
    try {
-    sample_rows_tp(ranks, M, p, pos.data(), hist, out.data(), &scratch);
+    sample_rows_tp(ranks, M, p, pos.data(), hist, out.data(), &scratch, nullptr, plan);
    } catch (const std::runtime_error&) {
     threw = true;
    }
@@ -331,8 +333,9 @@ class PenaltyWaitCPU(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "penalty_wait"
             subprocess.run(
-                ["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                 ["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                  "-ffp-contract=off", "-DB70_SHARED_HOST_ONLY", "-I", str(INCLUDE),
+                 "-I", str(ARCANE / "include/runtime"),
                  "-x", "c++", "-", "-o", str(exe)],
                 check=True, text=True, input=source,
             )

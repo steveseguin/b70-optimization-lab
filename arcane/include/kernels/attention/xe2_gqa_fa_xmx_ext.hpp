@@ -427,7 +427,7 @@ inline void launch_gqa_fa_xmx_ext_kernel(
 
 } // namespace detail
 
-// plan: ::b70::kernel_plan::gqa_fa_xmx_plan() (B70_FA_XMX, B70_FA_XMX_EXT, B70_FA_XMX_Q8).
+// plan: ::b70::kernel_plan::gqa_fa_xmx_plan<Q8_KV>() (B70_FA_XMX, B70_FA_XMX_EXT, B70_FA_XMX_Q8).
 template <bool Q8_KV>
 inline bool launch_gqa_fa_xmx_ext_if_applicable(
     sycl::queue& q, const float* Q,

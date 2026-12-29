@@ -27,7 +27,7 @@ OWNERS = {
     "inkling2": ("inkling2",),
     "qwen4": ("qwen4",),
     "qwen35": ("qwen35", "ptq10"),
-    "other_models": ("dense", "gemma4"),
+    "other_models": ("dense", "gemma4", "other_models"),
     "mla_moe": ("mla_moe", "deepseek41", "dsv41"),
     "lfm3": ("lfm3",),
     "muse": ("muse",),
@@ -43,7 +43,7 @@ PACK_INCLUDE_DIRS = (*INCLUDE_DIRS, "src")
 PACK_ABI = "include/runtime/pack_abi.hpp"
 PACK_INTERFACES = {PACK_ABI, MODELS + "pack_adapter.hpp"}
 PACK_ONLY = PACK_INTERFACES | {"src/pack_registry.hpp"}
-PACK_CACHE_APIS = {MODELS + name + "_wide_cache_api.hpp" for name in ("qwen4", "dsv41", "inkling2")}
+PACK_CACHE_APIS = {MODELS + name + "_wide_cache_api.hpp" for name in ("qwen4", "dsv41", "inkling2", "muse", "other_models")}
 HOT = 3
 SHARED_MODELS = PACK_INTERFACES | {
     MODELS + name for name in ("model_graph.hpp", "model_sampling.hpp", "model_factories.hpp")
@@ -90,6 +90,10 @@ KNOWN = {
         "Keep the DeepSeek-V4.1 wide prefix-cache bridge header host-only (<cstdint> only).",
     (MAIN, MAIN, MODELS + "inkling2_wide_cache_api.hpp"):
         "Keep the Inkling-2 wide prefix-cache bridge header host-only (<cstdint> only).",
+    (MAIN, MAIN, MODELS + "muse_wide_cache_api.hpp"):
+        "Keep the Muse wide prefix-cache bridge header host-only (<cstdint> only).",
+    (MAIN, MAIN, MODELS + "other_models_wide_cache_api.hpp"):
+        "Keep the other-models wide prefix-cache bridge header host-only (<cstdint> only).",
 }
 
 # Preserve quoted include operands and protect comment markers in literals.

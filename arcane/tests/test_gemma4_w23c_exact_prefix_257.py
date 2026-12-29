@@ -151,7 +151,8 @@ struct SamplerScratch {
 };
 inline void sample_rows_tp(const std::vector<RankLogits>& ranks, uint32_t M, const SamplingParams& p,
                            const uint64_t* abs_pos, const std::vector<std::vector<int32_t>>& rows_hist,
-                           uint32_t* out, SamplerScratch* = nullptr, const AllowedMaskRows* masks = nullptr) {
+                           uint32_t* out, SamplerScratch* = nullptr, const AllowedMaskRows* masks = nullptr,
+                           const SamplerPlan& = SamplerPlan{}) {
     REQUIRE(M == 1);
     REQUIRE(!ranks.empty() && abs_pos != nullptr && out != nullptr && rows_hist.size() >= 1);
     std::vector<ShardView> shards;
@@ -181,9 +182,10 @@ inline void apply_mask_and_sample_rows_tp(const std::vector<RankLogits>& ranks, 
                                           const uint64_t* abs_pos,
                                           const std::vector<std::vector<int32_t>>& rows_hist,
                                           std::span<const uint32_t> host_masks, uint32_t mask_words,
-                                          uint32_t mask_bits, uint32_t* out, SamplerScratch* scratch = nullptr) {
+                                          uint32_t mask_bits, uint32_t* out, SamplerScratch* scratch = nullptr,
+                                          const SamplerPlan& plan = SamplerPlan{}) {
     const AllowedMaskRows masks{host_masks, mask_words, mask_bits};
-    sample_rows_tp(ranks, M, p, abs_pos, rows_hist, out, scratch, &masks);
+    sample_rows_tp(ranks, M, p, abs_pos, rows_hist, out, scratch, &masks, plan);
 }
 } // namespace b70::sampler
 

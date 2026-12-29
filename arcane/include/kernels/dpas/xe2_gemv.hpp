@@ -17,6 +17,7 @@
 #include "xe2_xebit4.hpp"
 #include "xe2_gguf_moe_fast.hpp"
 #include "xe2_iquant_gguf.hpp"
+#include "iquant_lut_cache.hpp"
 #include "iq3s_gu_stats_sink.hpp"
 #include "kernel_plan_config.hpp"
 #include <sycl/sycl.hpp>
@@ -4876,7 +4877,7 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean_fwht(
     uint32_t wtype, const uint8_t* W, const float* Xn,
     float* CurOut, int E, int hc_lr, int M, int had_seed
 ) {
-    if (wtype != GGML_Q8_0_P || !xebit4_hc_up_fwht_prefill_enabled() ||
+    if (wtype != GGML_Q8_0_P || !xebit4_hc_up_fwht_prefill_enabled(kernel_plan::xebit4_plan()) ||
         !xebit4_hc_up_fwht_prefill_shape_ok(E, hc_lr, M)) {
         return false;
     }
@@ -4887,7 +4888,7 @@ inline bool try_launch_esimd_xmx_hc_up_pre_mean_fwht(
     float* dSX = nullptr;
     xmx_scratch_pool().acquire(q, lo_plane, 0, dP_raw, dSX);
     return launch_xebit4_esimd_xmx_hc_up_pre_mean_fwht(
-        q, W, reinterpret_cast<const sycl::half*>(dP_raw), Xn, CurOut, E, hc_lr, M, had_seed);
+        q, xebit4_scratch_pool(), W, reinterpret_cast<const sycl::half*>(dP_raw), Xn, CurOut, E, hc_lr, M, had_seed);
 }
 
 // Fused Xe2 ESIMD XMX HC-Up (Lossless BF16, K=256) + Sigmoid + Xn*Gate + Mean/4 + optional 2-part BF16 CurP (grf_size<128>, 0 B spill!)
@@ -9732,7 +9733,7 @@ inline void launch_gemm(
 #else
     const bool allow_fp16 = fp16_policy.value_or(wtype != GGML_IQ1_S);
     if (wtype == GGML_XEBIT4) {
-        launch_xebit4_gemm(q, W, X, Y, N, K, M, bias, add_to_y, /*reuse_rot=*/false);
+        launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W, X, Y, N, K, M, bias, add_to_y, /*reuse_rot=*/false);
         return;
     }
     // Hybrid Wide-Batch (M=8..64) + Prefill (M>32) dispatch:
@@ -10063,7 +10064,7 @@ inline void launch_gemm(
         case GGML_IQ2_S:
         case GGML_IQ3_XXS:
         case GGML_IQ3_S:
-            if (!try_launch_iquant_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y)) {
+            if (!try_launch_iquant_gemm(q, iquant_detail::device_lut(q), wtype, W, X, Y, N, K, M, bias, add_to_y)) {
                 throw std::runtime_error("launch_gemm failed for I-quant type: " + std::to_string(wtype));
             }
             break;
@@ -10098,7 +10099,7 @@ inline void launch_gemm_normed_xmx(
 ) {
     const bool allow_fp16 = fp16_policy.value_or(wtype != GGML_IQ1_S);
     if (wtype == GGML_XEBIT4) {
-        launch_xebit4_gemm(q, W, X, Y, N, K, M, bias, add_to_y, reuse_p);
+        launch_xebit4_gemm(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W, X, Y, N, K, M, bias, add_to_y, reuse_p);
         return;
     }
     static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
@@ -10908,9 +10909,10 @@ inline void launch_moe_gate_up_act_scalar(
         case GGML_IQ2_S:
         case GGML_IQ3_XXS:
         case GGML_IQ3_S:
-            if (!try_launch_iquant_moe_gate_up_act(q, wtype, use_geglu, W_gate, W_up, X,
+            if (!try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(),
+                                                   wtype, use_geglu, W_gate, W_up, X,
                                                    exp_ids, act_out, M, top_k, FF_exp, K,
-                                                   exp_lo, exp_hi, iquant_detail::iq3s_skip_nonlocal_slm_default(), iq3s_gu_stats_sink())) {
+                                                   exp_lo, exp_hi, iq3s_gu_stats_sink())) {
                 throw std::runtime_error("launch_moe_gate_up_act failed for I-quant type: " + std::to_string(wtype));
             }
             break;
@@ -11269,7 +11271,8 @@ inline void launch_moe_down_reduce_scalar(
         case GGML_IQ2_S:
         case GGML_IQ3_XXS:
         case GGML_IQ3_S:
-            if (!try_launch_iquant_moe_down_reduce(q, wtype, W_down, act_in, exp_ids, exp_wts, out,
+            if (!try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(),
+                                                   wtype, W_down, act_in, exp_ids, exp_wts, out,
                                                    M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi)) {
                 throw std::runtime_error("launch_moe_down_reduce failed for I-quant type: " + std::to_string(wtype));
             }
@@ -14014,7 +14017,7 @@ inline void launch_moe_ffn_xebit4_xmx(
         launch_xebit4_gather_f16(q, P_rot, plan.d_sorted_tok, plan.d_num_tiles, dPh, Mpad, E);
     } else {
         float* d_x_rot = xebit4_scratch_pool().acquire_rot_f32(q, static_cast<size_t>(M) * static_cast<size_t>(E));
-        launch_xebit4_fwht_f32(q, X, d_x_rot, M, E, meta_gu);
+        launch_xebit4_fwht_f32(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), X, d_x_rot, M, E, meta_gu);
         launch_xmx_split_x_gathered<1>(q, d_x_rot, plan.d_sorted_tok, plan.d_num_tiles, dP, nullptr, Mpad, E);
     }
 
@@ -15544,7 +15547,7 @@ inline void launch_moe_gate_up_act(
     int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false
 ) {
     if (wtype == GGML_XEBIT4 && !use_geglu && W_up == nullptr) {
-        launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
+        launch_xebit4_moe_gate_up_act_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W_gate, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
         return;
     }
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);
@@ -15572,7 +15575,7 @@ inline void launch_moe_down_reduce(
     int exp_lo = 0, int exp_hi = 1 << 30, bool allow_iq1s_fp16 = false
 ) {
     if (wtype == GGML_XEBIT4) {
-        launch_xebit4_moe_down_reduce_esimd(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        launch_xebit4_moe_down_reduce_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
     }
     if ((wtype == GGML_Q5_K || wtype == GGML_Q6_K) && M >= 1 && M <= 8 && ::b70::dispatch_m(M) <= 8 &&
@@ -15619,8 +15622,8 @@ inline void launch_moe_ffn(
             launch_moe_ffn_xebit4_xmx(q, W_gate, W_down, X, exp_ids, exp_wts, out, M, top_k, FF_exp, E, add_to_out, exp_lo, exp_hi, n_exp_total, reuse_rot_f16);
             return;
         }
-        launch_xebit4_moe_gate_up_act_esimd(q, W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi);
-        launch_xebit4_moe_down_reduce_esimd(q, W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
+        launch_xebit4_moe_gate_up_act_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W_gate, X, exp_ids, d_moe_act_scratch, M, top_k, FF_exp, E, exp_lo, exp_hi);
+        launch_xebit4_moe_down_reduce_esimd(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), W_down, d_moe_act_scratch, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return;
     }
     static const int small_m_max    = env_int("B70_MOE_SMALL_M_MAX", 32);

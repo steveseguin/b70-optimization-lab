@@ -8,6 +8,8 @@
 #include "dense_prefix_ckpt.hpp"
 #include "gemma4_graph.hpp"   // Issue #385: also the Xe-LPG dense Gemma 4 path
 #include "other_models_wide_cache_api.hpp"
+#include "xebit4_int8_mode.hpp"
+#include "xebit4_tp_mode.hpp"
 
 #include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
 

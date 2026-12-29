@@ -217,7 +217,7 @@ inline bool try_grouped_mt1(sycl::queue& q, const uint8_t* gate_up, const uint8_
         launch_xebit4_gather_f16(q, rot, plan.d_sorted_tok, plan.d_num_tiles, ph, padded, emb);
     } else {
         auto* rot = xebit4_scratch_pool().acquire_rot_f32(q, size_t(rows) * emb);
-        if (!rot_f32_ready) launch_xebit4_fwht_f32(q, x, rot, rows, emb, gu_meta);
+        if (!rot_f32_ready) launch_xebit4_fwht_f32(q, xebit4_scratch_pool(), kernel_plan::xebit4_plan(), x, rot, rows, emb, gu_meta);
         if (wide_verify) {
             const int total = padded * (emb / 64);
             constexpr int wg = 8;

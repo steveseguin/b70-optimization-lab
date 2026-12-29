@@ -1,6 +1,6 @@
 #pragma once
 
-#include "device.hpp"
+#include "prof_sink.hpp"
 #include "xe2_ops.hpp"  // ddt_nib
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>

@@ -326,7 +326,7 @@ void exercise(DeviceContext& dev, uint32_t type, int K, int FF, bool benchmark =
             launch_k23_ref_gemm(q, type, w, input, dst, rows, cols);
             return;
         }
-        if (!try_launch_iquant_gemm(q, type, w, input, dst, rows, cols, 1))
+        if (!try_launch_iquant_gemm(q, iquant_detail::device_lut(q), type, w, input, dst, rows, cols, 1))
             throw std::runtime_error("M=1 reference GEMM rejected");
     };
     const auto check = [&](int n, int ff, float limit, int tokens, const char* bench_tag = nullptr) {

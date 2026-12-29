@@ -1,0 +1,371 @@
+{
+  "schema": "ikc.phase2b-receipt.v1",
+  "wave": "Wave-73B",
+  "date_utc": "2026-12-29",
+  "host": "steve-TURIND8-2L2T",
+  "base_commit": "b914fdd817",
+  "models": {
+    "opus": "W73B",
+    "kimi": "W73B",
+    "astra": "W73B",
+    "carbon": "W73B"
+  },
+  "playbook": "no-change(IKC Phase 2B env/mutable allowlist reduction 22->12 / 7->2, sampler plan extraction, TU coupling fix, Astra 0/7/4 fixes)",
+  "allowlist_delta": {
+    "env_before": 22,
+    "env_after": 12,
+    "env_added": 0,
+    "direct_getenv": 7,
+    "direct_any": 11,
+    "transitive_only": 1,
+    "scanned": 65,
+    "mutable_before": 7,
+    "mutable_after": 2,
+    "mutable_remaining": [
+      "arcane/include/kernels/dpas/xe2_gemv.hpp:2763 (static XmxScratchPool pool;)",
+      "arcane/include/kernels/dpas/xe2_gemv.hpp:11385 (static MoeScratchPool pool;)"
+    ],
+    "violations": [],
+    "stale_allowlist": []
+  },
+  "track_73b1_hoisted_and_mutable": {
+    "owner": "Claude Opus 5.6",
+    "new_runtime_headers": [
+      "arcane/include/runtime/iquant_lut_cache.hpp",
+      "arcane/include/runtime/xebit4_scratch_pool.hpp",
+      "arcane/include/runtime/xebit4_int8_mode.hpp",
+      "arcane/include/runtime/xebit4_ptr_meta.hpp",
+      "arcane/include/runtime/prof_sink.hpp",
+      "arcane/include/runtime/xebit4_signs.hpp"
+    ],
+    "cleared_env_free_headers": [
+      "arcane/include/kernels/quant/xe2_iquant_gguf.hpp",
+      "arcane/include/kernels/moe/xe2_iq3_moe_dpas_m8.hpp",
+      "arcane/include/kernels/moe/xe2_iq12_moe_dpas_m8.hpp",
+      "arcane/include/kernels/quant/xe2_xebit4.hpp",
+      "arcane/include/kernels/ssm/xe2_gdn_xmx.hpp",
+      "arcane/include/kernels/norm_hc/xe2_ops.hpp",
+      "arcane/include/kernels/attention/xe2_qsa_score_fast.hpp",
+      "arcane/include/kernels/attention/xe2_qsa_sparse_fast.hpp",
+      "arcane/include/kernels/ssm/xe2_gdn_replay_esimd.hpp"
+    ],
+    "mutable_sites_cleaned": [
+      "arcane/include/kernels/quant/xe2_iquant_gguf.hpp (2 sites -> iquant_lut_cache.hpp)",
+      "arcane/include/kernels/quant/xe2_xebit4.hpp (3 sites -> xebit4_scratch_pool.hpp, xebit4_int8_mode.hpp)"
+    ],
+    "convergence_wired": [
+      "arcane/src/models/gemma4_graph.hpp (3 call sites -> kernel_plan::ops_dispatch_plan<...>())"
+    ],
+    "video_headers_modified": 0,
+    "dsv41_headers_demoted": 0,
+    "dsv41_hold_note": "0/21 xe2_dsv41_* headers demoted; held pending Stage 3A Hy4.1 reuse inventory."
+  },
+  "track_73b2_sampler_and_tu_coupling": {
+    "owner": "Kimi K3.2 Flash",
+    "new_files": [
+      "arcane/include/runtime/sampler_plan_types.hpp",
+      "arcane/include/runtime/sampler_plan_config.hpp",
+      "arcane/tests/test_ikc_phase2b_plan_config_cpu.cpp"
+    ],
+    "cleared_env_free_headers": [
+      "arcane/include/kernels/sampling/xe2_sampler.hpp"
+    ],
+    "tu_coupling_fix": "tools/analyze_arcane_tu_coupling.py: registered src/models/muse_wide_cache_api.hpp in PACK_CACHE_APIS + KNOWN (clears Wave-P1B boundary violation)."
+  },
+  "astra_xhigh_audit_fixes": {
+    "verdict_before_fixes": "BLOCK 0/7/4",
+    "static_comparison": "0 device arithmetic changes across 267 operator bodies and 96 device lambdas; 0 video edits; 0/21 DSV41 demotions.",
+    "fixes": [
+      "P1-1: muse_glimmer_graph.hpp:5782 and muse_glimmer_sample.hpp:591,638 pass ::b70::sampler_plan() (+ include sampler_plan_config.hpp).",
+      "P1-2: test_xe_lpg_qwen4_ops.cpp:228,263 pass explicit QsaPlan{false,false} and OpsDispatchPlan with xmx_sparse_attn=false.",
+      "P1-3: test_json_schema_mask_unit.py:563-568 adds -isystem INCLUDE/runtime unconditionally.",
+      "P1-4: test_qsa_decode_gpu.cpp:22 includes ../include/runtime/device.hpp.",
+      "P1-5/P1-6: xebit4_scratch_pool.hpp adds monotonic pool_id + std::optional<sycl::queue> in TlsCache, keys entries per distinct queue handle (eliminating cross-queue live-buffer frees and context-replacement race against fast_signs), and guards all 4 growth reallocs with drain_and_free().",
+      "P1-7: iquant_lut_cache.hpp and xebit4_scratch_pool.hpp::get_signs() track submitted/drained and retain device (+ heap host sign vector) if completion cannot be confirmed.",
+      "P2-1: qwen4_graph.hpp:4466 selects ops_dispatch_plan<true/false>() by q8_kv.",
+      "P2-2: check_xe_lpg_images.py:33 updated launch_moe_route matcher for OpsDispatchPlan.",
+      "P2-3: extracted xebit4_generate_signs() into env-free arcane/include/runtime/xebit4_signs.hpp (included above namespace b70 in safetensors.hpp and by xebit4_scratch_pool.hpp).",
+      "P2-4: extended test_ikc_phase2b_plan_config_cpu.cpp (127 checks, 87 forked cases, 0 failures) and fixed test_tp_sampler_penalty_wait_cpu.py:152 to pass b70::sampler_plan()."
+    ]
+  },
+  "build_and_zeinfo": {
+    "binaries": {
+      "b70_engine": "0494df32406b54bc4c29a2fe6b9704bd846f7f29bfa80e223d65243a4b1261a8",
+      "arcane_ltx25": "b5f584fbcaa7dfc58d1f355d5853ad85833af7751c60ee38e50b4a79ca38112b",
+      "arcane_minimax_h3": "cdc3ee895e7e530c0172de5c5f0b4801e8d49c63ff335dce2ae97a956b1635ef",
+      "arcane_tokenizer": "e3fac7e64aa716104879c24123fc1a67f76cfcfdbd95ee268163d0fffec3d99d"
+    },
+    "b70_engine_zeinfo": {
+      "images": 71,
+      "kernels": 6421,
+      "spills": 6,
+      "private_kernels": 19,
+      "thread_buffer_kernels": 31,
+      "new_or_changed": [],
+      "baseline_sha256": "85e5ad184f6b9361b90c727e4a6e9e8a5305b9907d7192836e35f445a13a882b",
+      "sha256": "0494df32406b54bc4c29a2fe6b9704bd846f7f29bfa80e223d65243a4b1261a8"
+    },
+    "arcane_ltx25_zeinfo": {
+      "images": 59,
+      "kernels": 59,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "byte_identical_to_v28": true
+    },
+    "arcane_minimax_h3_zeinfo": {
+      "images": 56,
+      "kernels": 56,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "byte_identical_to_v28": true
+    },
+    "arcane_tokenizer_byte_identical_to_v28": true
+  },
+  "card4_gpu_gate": {
+    "pre_journal": {
+      "faults": 229,
+      "errs": 39
+    },
+    "families": {
+      "dense": {
+        "expected_sha": "75e33eabdad84876a1b0efd2b1785047fcde7778ecb07e209110168fdb3a497f",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "dense_baseline_prof0",
+          "rc": 0,
+          "wall_s": 9.714,
+          "tokens_sha256": "75e33eabdad84876a1b0efd2b1785047fcde7778ecb07e209110168fdb3a497f",
+          "prefill_line": "PREFILL 5 tok in 118.96 ms (42.0 tok/s)",
+          "decode_line": "DECODE  64 tok in 350.98 ms (179.50 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "dense_cand_prof0",
+          "rc": 0,
+          "wall_s": 9.183,
+          "tokens_sha256": "75e33eabdad84876a1b0efd2b1785047fcde7778ecb07e209110168fdb3a497f",
+          "prefill_line": "PREFILL 5 tok in 120.57 ms (41.5 tok/s)",
+          "decode_line": "DECODE  64 tok in 351.85 ms (179.05 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      },
+      "qwen4": {
+        "expected_sha": "245b03662ed73f49fcbcac72b145d67cf79b051fc9b0197a0c07881a7da807df",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "qwen4_baseline_prof0",
+          "rc": 0,
+          "wall_s": 14.351,
+          "tokens_sha256": "245b03662ed73f49fcbcac72b145d67cf79b051fc9b0197a0c07881a7da807df",
+          "prefill_line": "PREFILL 5 tok in 19.17 ms (260.9 tok/s)",
+          "decode_line": "DECODE  64 tok in 268.12 ms (234.97 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=23, tok/step=2.74, accept=40/104 (38.5%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "qwen4_cand_prof0",
+          "rc": 0,
+          "wall_s": 14.689,
+          "tokens_sha256": "245b03662ed73f49fcbcac72b145d67cf79b051fc9b0197a0c07881a7da807df",
+          "prefill_line": "PREFILL 5 tok in 18.27 ms (273.6 tok/s)",
+          "decode_line": "DECODE  64 tok in 267.53 ms (235.49 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=23, tok/step=2.74, accept=40/104 (38.5%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      },
+      "inkling2": {
+        "expected_sha": "83cbd502fc31cf4026eace1277c5a8d9620fb5b41a209df3cb797c67d13f5552",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "inkling2_baseline_prof0",
+          "rc": 0,
+          "wall_s": 67.648,
+          "tokens_sha256": "83cbd502fc31cf4026eace1277c5a8d9620fb5b41a209df3cb797c67d13f5552",
+          "prefill_line": "PREFILL 5 tok in 55.04 ms (90.8 tok/s)",
+          "decode_line": "DECODE  64 tok in 587.86 ms (107.17 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=33, avg_nd=2.58, tok/step=1.91, accept=30/85 (35.3%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "inkling2_cand_prof0",
+          "rc": 0,
+          "wall_s": 67.683,
+          "tokens_sha256": "83cbd502fc31cf4026eace1277c5a8d9620fb5b41a209df3cb797c67d13f5552",
+          "prefill_line": "PREFILL 5 tok in 52.14 ms (95.9 tok/s)",
+          "decode_line": "DECODE  64 tok in 583.52 ms (107.96 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=33, avg_nd=2.58, tok/step=1.91, accept=30/85 (35.3%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      },
+      "muse_glimmer": {
+        "expected_sha": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+        "checks": {
+          "base_rc_ok": true,
+          "cand_rc_ok": true,
+          "sha_cand_eq_base": true,
+          "sha_cand_eq_phase0c": true,
+          "cand_prof_clean": true
+        },
+        "ok": true,
+        "baseline_prof0": {
+          "label": "muse_glimmer_baseline_prof0",
+          "rc": 0,
+          "wall_s": 8.701,
+          "tokens_sha256": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+          "prefill_line": "PREFILL 6 tok in 127.38 ms (47.1 tok/s)",
+          "decode_line": "DECODE  64 tok in 801.85 ms (78.57 tok/s) [kv=f16, tp=1, slots=1, dflash2=3, steps=17, tok/step=3.71, accept=46/48 (95.8%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "cand_prof0": {
+          "label": "muse_glimmer_cand_prof0",
+          "rc": 0,
+          "wall_s": 8.534,
+          "tokens_sha256": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+          "prefill_line": "PREFILL 6 tok in 130.61 ms (45.9 tok/s)",
+          "decode_line": "DECODE  64 tok in 804.15 ms (78.34 tok/s) [kv=f16, tp=1, slots=1, dflash2=3, steps=17, tok/step=3.71, accept=46/48 (95.8%), mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      }
+    },
+    "sampled_parity": {
+      "dense_t07_p09_s42": {
+        "ok": true,
+        "sha_match": true,
+        "baseline": {
+          "label": "dense_sampled_base",
+          "rc": 0,
+          "wall_s": 9.113,
+          "tokens_sha256": "961b11b7e8e500d548a07ee53f5fc48950bc40814e8cb35be74556d461ee228c",
+          "prefill_line": "PREFILL 5 tok in 168.28 ms (29.7 tok/s)",
+          "decode_line": "DECODE  32 tok in 176.13 ms (176.01 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        },
+        "candidate": {
+          "label": "dense_sampled_cand",
+          "rc": 0,
+          "wall_s": 9.128,
+          "tokens_sha256": "961b11b7e8e500d548a07ee53f5fc48950bc40814e8cb35be74556d461ee228c",
+          "prefill_line": "PREFILL 5 tok in 166.10 ms (30.1 tok/s)",
+          "decode_line": "DECODE  32 tok in 176.27 ms (175.87 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+          "prof_line_count": 0,
+          "stderr_tail": [],
+          "stdout_tail": []
+        }
+      }
+    },
+    "smokes": {
+      "qwen4_gdn_xmx0": {
+        "label": "qwen4_gdn_xmx0",
+        "rc": 0,
+        "wall_s": 13.677,
+        "tokens_sha256": "24279fa6c2d8e81ad97c933f91c5e1587d60a707f3c23422c957946d314bfec3",
+        "prefill_line": "PREFILL 5 tok in 16.70 ms (299.4 tok/s)",
+        "decode_line": "DECODE  16 tok in 66.00 ms (227.29 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=5, tok/step=3.00, accept=10/29 (34.5%), mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      },
+      "qwen4_xebit4_esimd_xmx0": {
+        "label": "qwen4_xebit4_esimd_xmx0",
+        "rc": 0,
+        "wall_s": 13.277,
+        "tokens_sha256": "24279fa6c2d8e81ad97c933f91c5e1587d60a707f3c23422c957946d314bfec3",
+        "prefill_line": "PREFILL 5 tok in 13.70 ms (365.0 tok/s)",
+        "decode_line": "DECODE  16 tok in 66.36 ms (226.04 tok/s) [kv=f16, tp=1, slots=1, dflash2=7, steps=5, tok/step=3.00, accept=10/29 (34.5%), mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      },
+      "inkling2_iq_moe_fast0": {
+        "label": "inkling2_iq_moe_fast0",
+        "rc": 0,
+        "wall_s": 65.403,
+        "tokens_sha256": "e6984dc904be8179dd13e4e4a9a0ec707907a0018b7c5a35f90504e57bab06e6",
+        "prefill_line": "PREFILL 5 tok in 57.32 ms (87.2 tok/s)",
+        "decode_line": "DECODE  16 tok in 153.89 ms (97.47 tok/s) [kv=f16, tp=1, slots=1, mtp=7(adapt), steps=9, avg_nd=1.33, tok/step=1.67, accept=6/12 (50.0%), mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      },
+      "dense_sampled_sparse_mask0": {
+        "label": "dense_sampled_sparse_mask0",
+        "rc": 0,
+        "wall_s": 8.483,
+        "tokens_sha256": "84ae027aa00ea5f2ed53357887f8c9fe80b5a531bb45f77d6b62f0d2e03ab7af",
+        "prefill_line": "PREFILL 5 tok in 136.08 ms (36.7 tok/s)",
+        "decode_line": "DECODE  16 tok in 87.09 ms (172.23 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]",
+        "prof_line_count": 0,
+        "stderr_tail": [],
+        "stdout_tail": [],
+        "ok": true
+      }
+    },
+    "ok": true,
+    "post_journal": {
+      "faults": 229,
+      "errs": 39
+    },
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "TOTAL_NEW_JOURNAL_ERRORS": 0
+  },
+  "static_ci_gates": {
+    "env_check_strict": "ok: true (scanned=65, total_env_headers=12, direct_getenv=7, direct_any=11, transitive_only=1, mutable_sites=2, violations=[], stale_allowlist=[])",
+    "g0_validate_all": "4/4 ok",
+    "test_ikc_lints": "12/12 OK",
+    "test_ikc_phase0a_negatives": "120/120 OK",
+    "lint_core": "0 errors",
+    "test_tu_decoupling": "2/2 OK",
+    "analyze_arcane_tu_coupling": "Boundary violations (0)",
+    "test_analyze_arcane_tu_coupling": "24/24 OK",
+    "test_arcane_kernel_gate": "10/10 OK",
+    "test_w26i_prefill_fusion_guards": "37/37 OK",
+    "test_w26k_xb_selector_guards": "37/37 OK",
+    "test_w17b_qwen4_json_cpu": "2/2 OK",
+    "test_w17c_lookup_polish_cpu": "1/1 OK",
+    "test_tp_sampler_penalty_wait_cpu": "1/1 OK",
+    "test_json_schema_mask_unit": "PASS (8/8 oracle suites, 4,475,592 masked IDs, 111,317 driver calls)",
+    "check_doc_links": "493 documents, 0 new broken",
+    "test_ikc_phase2a_plan_config_cpu": "checks=127 (isolated_cases=18) failures=0 (ASan+UBSan)",
+    "test_ikc_phase2b_plan_config_cpu": "127 checks, 87 forked cases, 0 failures (ASan+UBSan)"
+  }
+}

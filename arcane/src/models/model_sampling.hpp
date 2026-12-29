@@ -2,6 +2,7 @@
 // Only the concrete model implementations need the device sampler. Factories
 // and the CLI share ModelGraphBase, with the same layout in every TU.
 #include "model_graph.hpp"
+#include "sampler_plan_config.hpp"
 #include "xe2_sampler.hpp"
 
 namespace b70 {
@@ -16,7 +17,8 @@ protected:
                                const std::vector<std::vector<int32_t>>& hist, uint32_t* out,
                                const JsonVerifyPlan* plan = nullptr, uint32_t first = 0) {
         if (!json_active()) {
-            sampler::sample_rows_tp(ranks, M, sampling_, abs_pos, hist, out, &sampler_scratch_);
+            sampler::sample_rows_tp(ranks, M, sampling_, abs_pos, hist, out, &sampler_scratch_, nullptr,
+                                    ::b70::sampler_plan());
             return;
         }
         if (json_engine_->stopped()) throw sampler::JsonDeadEnd();
@@ -31,7 +33,7 @@ protected:
             masks = json_engine_->allowed_mask();
         }
         sampler::apply_mask_and_sample_rows_tp(ranks, M, sampling_, abs_pos, hist, masks, words, json_mask_bits_,
-                                                out, &sampler_scratch_);
+                                                out, &sampler_scratch_, ::b70::sampler_plan());
     }
     // Pick for one full-vocab logits row on one queue (logits are penalized in place).
     // pos_after = sequence length after this row's token, so the row samples at abs_pos = pos_after - 1.

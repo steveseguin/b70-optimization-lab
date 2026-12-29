@@ -3,6 +3,9 @@
 // One launch for gate/up+SwiGLU and one for down+ordered top-k reduction.
 // No xe2_gemv.hpp dependency: this header is safe in a per_source standalone TU.
 
+#include "device.hpp"
+#include "gguf.hpp"
+#include "iquant_lut_cache.hpp"
 #include "xe2_iquant_gguf.hpp"
 
 #include <sycl/sycl.hpp>

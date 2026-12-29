@@ -2,9 +2,13 @@
 // Canonical GGML I-quant GEMM/GEMV and fused MoE kernels for Xe2.
 // Tables and dequantization formulas follow llama.cpp ggml-common.h/ggml-quants.c.
 // All GGUF accesses are byte-assembled: packed superblocks need no pointer casts.
+//
+// Env-free and stateless. Callers pass the grid tables (iquant_detail::device_lut(q), runtime/iquant_lut_cache.hpp)
+// and the switches of the MoE launchers (kernel_plan::iquant_moe_plan(), runtime/kernel_plan_config.hpp).
 
-#include "device.hpp"
-#include "gguf.hpp"
+#include "ggml_types.hpp"
+#include "kernel_plan_types.hpp"
+#include "prof_sink.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -17,7 +21,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <limits>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -82,37 +87,6 @@ inline const DeviceLut& host_lut() {
         return v;
     }();
     return h;
-}
-
-struct LutCacheEntry {
-    sycl::context ctx;
-    sycl::device dev;
-    const DeviceLut* ptr;
-};
-
-inline const DeviceLut* device_lut(sycl::queue& q) {
-    static std::mutex mu;
-    static std::vector<LutCacheEntry> cache;
-    const sycl::context ctx = q.get_context();
-    const sycl::device dev = q.get_device();
-    std::lock_guard<std::mutex> lock(mu);
-    for (const auto& e : cache) {
-        if (e.ctx == ctx && e.dev == dev) return e.ptr;
-    }
-    auto* p = sycl::malloc_device<DeviceLut>(1, dev, ctx);
-    if (!p) return nullptr;
-    try {
-        // Use a dedicated event-producing queue so callers with discard_events
-        // never throw errc::invalid on .wait() and never stall behind unrelated work.
-        sycl::queue init_q(ctx, dev, sycl::property::queue::in_order{});
-        init_q.memcpy(p, &host_lut(), sizeof(DeviceLut));
-        init_q.wait_and_throw();
-        cache.push_back({ctx, dev, p});
-    } catch (...) {
-        sycl::free(p, ctx);
-        throw;
-    }
-    return p;
 }
 
 inline constexpr bool supported(uint32_t t) {
@@ -1310,54 +1284,14 @@ struct DownIqKernel {
     }
 };
 
-inline bool iq3s_moe_fast() {
-    static const bool on = [] {
-        const char* e = std::getenv("B70_IQ3S_MOE_FAST");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
-
-inline bool iq_moe_unroll() {
-    static const bool on = [] {
-        const char* e = std::getenv("B70_IQ_MOE_UNROLL");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
-
-inline bool iq3s_down_odd8() {
-    static const bool on = [] {
-        const char* e = std::getenv("B70_IQ3S_DOWN_ODD8");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
-
-// Opt-in only (B70_IQ3S_SKIP_NONLOCAL_SLM=1, default false): Wave-18A Hardware Promotion Gate showed
+// IquantMoePlan::iq3s_skip_nonlocal_slm is opt-in only: Wave-18A Hardware Promotion Gate showed
 // -0.20%/-0.23% on 4x M=1 (local-WG critical path waits on pre-barrier exp_ids load while nonlocal WGs retire early).
-inline bool iq3s_skip_nonlocal_slm_default() {
-    static const bool on = [] {
-        const char* e = std::getenv("B70_IQ3S_SKIP_NONLOCAL_SLM");
-        return e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 ||
-                     std::strcmp(e, "on") == 0 || std::strcmp(e, "yes") == 0);
-    }();
-    return on;
-}
 
-inline bool iq_moe_fast() {
-    static const bool on = [] {
-        const char* e = std::getenv("B70_IQ_MOE_FAST");
-        return !(e && e[0] == '0');
-    }();
-    return on;
-}
-
-// Default fast-path switch per type: B70_IQ3S_MOE_FAST for IQ3_S, B70_IQ_MOE_FAST for kIqMoeFast types.
+// Fast-path switch per type: iq3s_moe_fast for IQ3_S, iq_moe_fast for kIqMoeFast types.
 template <uint32_t T>
-inline bool moe_fast_default() {
-    if constexpr (T == GGML_IQ3_S) return iq3s_moe_fast();
-    else if constexpr (kIqMoeFast<T>) return iq_moe_fast();
+inline bool moe_fast_default([[maybe_unused]] const IquantMoePlan& plan) {
+    if constexpr (T == GGML_IQ3_S) return plan.iq3s_moe_fast;
+    else if constexpr (kIqMoeFast<T>) return plan.iq_moe_fast;
     else return false;
 }
 
@@ -1381,13 +1315,7 @@ struct iq3s_gu_stats {
     std::atomic<uint64_t> groups_total{0}, groups_aligned{0};
     std::atomic<uint64_t> groups_aligned_local{0}, groups_aligned_nonlocal{0}, logical_slm_bytes_skipped{0};
 
-    static bool enabled() {
-        static const bool on = [] {
-            const char* e = std::getenv("B70_IQ3S_GU_STATS");
-            return e && std::strcmp(e, "1") == 0;
-        }();
-        return on;
-    }
+    bool report = false;   // print the counters in the destructor; the engine's sink sets it
 
     void record_raw(sycl::queue& q, const int32_t* ids, int M, int top_k, int elo, int ehi,
                     size_t jobs, int jobs_per_mk, bool aligned, bool use_skip_slm, bool slm_reader) {
@@ -1409,7 +1337,7 @@ struct iq3s_gu_stats {
     }
 
     ~iq3s_gu_stats() {
-        if (!enabled() || !(raw_calls_m1.load() || raw_calls_m_gt1.load() || grouped_small_m_calls.load())) return;
+        if (!report || !(raw_calls_m1.load() || raw_calls_m_gt1.load() || grouped_small_m_calls.load())) return;
         std::fprintf(stderr, "[iq3s-gu-stats] raw_m1=%" PRIu64 " raw_mgt1=%" PRIu64 " grouped_sm=%" PRIu64
                      " groups_total=%" PRIu64 " aligned=%" PRIu64 " local=%" PRIu64 " nonlocal=%" PRIu64
                      " logical_slm_bytes_skipped=%" PRIu64 "\n",
@@ -1481,9 +1409,8 @@ template <uint32_t T>
 inline void gate_typed(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint8_t* Wu,
                        const float* X, const int32_t* ids, float* out, int M, int top_k,
                        int FF, int K, int elo, int ehi, const DeviceLut* lut,
-                       bool fast = moe_fast_default<T>(), bool skip_nonlocal_slm = iq3s_skip_nonlocal_slm_default(),
-                       iq3s_gu_stats* out_stats = nullptr) {
-    (void)out_stats;
+                       const IquantMoePlan& plan, [[maybe_unused]] iq3s_gu_stats* out_stats = nullptr) {
+    [[maybe_unused]] const bool fast = moe_fast_default<T>(plan);
     const size_t rb = row_bytes(T, K);
     const size_t ebg = rb * (Wu ? static_cast<size_t>(FF) : static_cast<size_t>(FF) * 2u);
     const size_t ebu = rb * static_cast<size_t>(FF);
@@ -1498,7 +1425,7 @@ inline void gate_typed(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint
             };
             using UnOn = std::integral_constant<int, kIqMoeGuUnroll<T>>;
             using UnOff = std::integral_constant<int, 1>;
-            const bool un = kIqMoeGuUnroll<T> > 1 && iq_moe_unroll();
+            const bool un = kIqMoeGuUnroll<T> > 1 && plan.iq_moe_unroll;
             if (geglu) { if (un) run_iq(std::true_type{}, UnOn{}); else run_iq(std::true_type{}, UnOff{}); }
             else { if (un) run_iq(std::false_type{}, UnOn{}); else run_iq(std::false_type{}, UnOff{}); }
             return;
@@ -1512,7 +1439,7 @@ inline void gate_typed(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint
         const bool aligned = jobs_per_mk > 0 && (jobs_per_mk % WG_SG) == 0 &&
                              (jobs % static_cast<size_t>(WG_SG)) == 0 &&
                              jobs <= static_cast<size_t>(std::numeric_limits<uint32_t>::max());
-        use_skip_slm = fast && skip_nonlocal_slm && aligned;
+        use_skip_slm = fast && plan.iq3s_skip_nonlocal_slm && aligned;
         if (out_stats)
             out_stats->record_raw(q, ids, M, top_k, elo, ehi, jobs, jobs_per_mk, aligned, use_skip_slm, fast);
     }
@@ -1542,7 +1469,8 @@ template <uint32_t T>
 inline void down_typed(sycl::queue& q, const uint8_t* W, const float* act,
                        const int32_t* ids, const float* wts, float* out, int M,
                        int top_k, int E, int FF, bool add, int elo, int ehi,
-                       const DeviceLut* lut, bool fast = moe_fast_default<T>()) {
+                       const DeviceLut* lut, const IquantMoePlan& plan) {
+    [[maybe_unused]] const bool fast = moe_fast_default<T>(plan);
     const size_t rb = row_bytes(T, FF);
     if constexpr (kIqMoeFastDown<T>) {
         if (fast) {
@@ -1568,7 +1496,7 @@ inline void down_typed(sycl::queue& q, const uint8_t* W, const float* act,
                     sycl::nd_range<1>(groups * static_cast<size_t>(WG_SG * SG), WG_SG * SG),
                     K{W, act, ids, wts, out, lut, rb, rb * static_cast<size_t>(E), gpm, top_k, E, FF, elo, ehi, add}));
             };
-            if (M >= 3 && (M & 1) && iq3s_down_odd8()) launch(std::integral_constant<int, 8>{});
+            if (M >= 3 && (M & 1) && plan.iq3s_down_odd8) launch(std::integral_constant<int, 8>{});
             else launch(std::integral_constant<int, 16>{});
             return;
         }
@@ -1595,10 +1523,11 @@ inline void down_typed(sycl::queue& q, const uint8_t* W, const float* act,
 
 } // namespace iquant_detail
 
+// lut in the three launchers below: iquant_detail::device_lut(q). Null (a failed table allocation) launches nothing
+// and returns false, except for GGML_Q2_0, which reads no table.
 inline bool try_launch_iquant_gemm(
-    sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
-    int N, int K, int M, const float* bias = nullptr, bool add_to_y = false,
-    const iquant_detail::DeviceLut* owned_lut = nullptr
+    sycl::queue& q, const iquant_detail::DeviceLut* lut, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
+    int N, int K, int M, const float* bias = nullptr, bool add_to_y = false
 ) {
     using namespace iquant_detail;
     if (!supported(wtype) || !W || !X || !Y || N <= 0 || K <= 0 || M <= 0 ||
@@ -1609,7 +1538,6 @@ inline bool try_launch_iquant_gemm(
         q20_gemm(q, W, X, Y, N, K, M, bias, add_to_y);
         return true;
     }
-    const DeviceLut* lut = owned_lut ? owned_lut : device_lut(q);
     if (!lut) return false;
     switch (wtype) {
         case GGML_IQ1_S:   gemm_typed<GGML_IQ1_S>(q,W,X,Y,N,K,M,bias,add_to_y,lut); break;
@@ -1626,10 +1554,10 @@ inline bool try_launch_iquant_gemm(
 }
 
 inline bool try_launch_iquant_moe_gate_up_act(
-    sycl::queue& q, uint32_t wtype, bool use_geglu,
+    sycl::queue& q, const iquant_detail::DeviceLut* lut, const IquantMoePlan& plan, uint32_t wtype, bool use_geglu,
     const uint8_t* W_gate, const uint8_t* W_up, const float* X,
     const int32_t* exp_ids, float* act_out, int M, int top_k, int FF_exp, int K,
-    int exp_lo = 0, int exp_hi = 1 << 30, bool skip_nonlocal_slm = iquant_detail::iq3s_skip_nonlocal_slm_default(),
+    int exp_lo = 0, int exp_hi = 1 << 30,
     iquant_detail::iq3s_gu_stats* out_stats = nullptr   // IQ3_S only: counts this launch (forces a router readback)
 ) {
     using namespace iquant_detail;
@@ -1645,25 +1573,25 @@ inline bool try_launch_iquant_moe_gate_up_act(
         q20_gate(q, use_geglu, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi);
         return true;
     }
-    const DeviceLut* lut = device_lut(q);
     if (!lut) return false;
     switch (wtype) {
-        case GGML_IQ1_S: gate_typed<GGML_IQ1_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
-        case GGML_IQ1_M: gate_typed<GGML_IQ1_M>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
-        case GGML_IQ2_XXS: gate_typed<GGML_IQ2_XXS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
-        case GGML_IQ2_XS: gate_typed<GGML_IQ2_XS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
-        case GGML_IQ2_S: gate_typed<GGML_IQ2_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
-        case GGML_IQ3_XXS: gate_typed<GGML_IQ3_XXS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
-        case GGML_IQ3_S: gate_typed<GGML_IQ3_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,
-                                                moe_fast_default<GGML_IQ3_S>(), skip_nonlocal_slm, out_stats); break;
-        case GGML_IQ4_XS: gate_typed<GGML_IQ4_XS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
+        case GGML_IQ1_S: gate_typed<GGML_IQ1_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ1_M: gate_typed<GGML_IQ1_M>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ2_XXS: gate_typed<GGML_IQ2_XXS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ2_XS: gate_typed<GGML_IQ2_XS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ2_S: gate_typed<GGML_IQ2_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ3_XXS: gate_typed<GGML_IQ3_XXS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ3_S: gate_typed<GGML_IQ3_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,plan,
+                                                out_stats); break;
+        case GGML_IQ4_XS: gate_typed<GGML_IQ4_XS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,plan); break;
         default: return false;
     }
     return true;
 }
 
 inline bool try_launch_iquant_moe_down_reduce(
-    sycl::queue& q, uint32_t wtype, const uint8_t* W_down, const float* act_in,
+    sycl::queue& q, const iquant_detail::DeviceLut* lut, const IquantMoePlan& plan, uint32_t wtype,
+    const uint8_t* W_down, const float* act_in,
     const int32_t* exp_ids, const float* exp_wts, float* out,
     int M, int top_k, int E, int FF_exp, bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30
@@ -1680,17 +1608,16 @@ inline bool try_launch_iquant_moe_down_reduce(
         q20_down(q, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi);
         return true;
     }
-    const DeviceLut* lut = device_lut(q);
     if (!lut) return false;
     switch (wtype) {
-        case GGML_IQ1_S: down_typed<GGML_IQ1_S>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
-        case GGML_IQ1_M: down_typed<GGML_IQ1_M>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
-        case GGML_IQ2_XXS: down_typed<GGML_IQ2_XXS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
-        case GGML_IQ2_XS: down_typed<GGML_IQ2_XS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
-        case GGML_IQ2_S: down_typed<GGML_IQ2_S>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
-        case GGML_IQ3_XXS: down_typed<GGML_IQ3_XXS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
-        case GGML_IQ3_S: down_typed<GGML_IQ3_S>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
-        case GGML_IQ4_XS: down_typed<GGML_IQ4_XS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut); break;
+        case GGML_IQ1_S: down_typed<GGML_IQ1_S>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ1_M: down_typed<GGML_IQ1_M>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ2_XXS: down_typed<GGML_IQ2_XXS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ2_XS: down_typed<GGML_IQ2_XS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ2_S: down_typed<GGML_IQ2_S>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ3_XXS: down_typed<GGML_IQ3_XXS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ3_S: down_typed<GGML_IQ3_S>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut,plan); break;
+        case GGML_IQ4_XS: down_typed<GGML_IQ4_XS>(q,W_down,act_in,exp_ids,exp_wts,out,M,top_k,E,FF_exp,add_to_out,exp_lo,exp_hi,lut,plan); break;
         default: return false;
     }
     return true;

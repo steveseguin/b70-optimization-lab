@@ -10,6 +10,7 @@
 // A row whose cut lies behind its first 256 tokens comes back as kFallbackBit and goes through sample_rows_1rank alone.
 // B70_MUSE_FAST_SAMPLE = 1 (default) | 0. All device memory is borrowed: the caller's workspace and its buffer of picks.
 #include "xe2_sampler.hpp"
+#include "sampler_plan_config.hpp"
 #include "device.hpp"   // prof_emit, for the next one
 #include "gemma4_softcap_argmax.hpp"
 #include "pinned_host_store.hpp"
@@ -588,7 +589,7 @@ inline void sample_rows(sycl::queue& q, float* logits, uint32_t M, uint32_t V, c
     }
     if (!fast) {
         softcap_all();
-        sampler::sample_rows_1rank(q, logits, M, V, p, abs_pos, hist, out, scratch);
+        sampler::sample_rows_1rank(q, logits, M, V, p, abs_pos, hist, out, scratch, ::b70::sampler_plan());
         return;
     }
 
@@ -635,7 +636,7 @@ inline void sample_rows(sycl::queue& q, float* logits, uint32_t M, uint32_t V, c
         while (end < M && got[end] == kFallbackBit) ++end;
         if (trace) trace->fallback_rows += end - m;
         sampler::sample_rows_1rank(q, logits + size_t(m) * V, end - m, V, rest, abs_pos + m,
-                                   std::vector<std::vector<int32_t>>(end - m), out + m, scratch);
+                                   std::vector<std::vector<int32_t>>(end - m), out + m, scratch, ::b70::sampler_plan());
         m = end;
     }
 }

@@ -45,6 +45,7 @@ MOCK(launch_swiglu)
 #undef MOCK
 template<class... T> void launch_gemm(T...) { ++gemms; }
 template<bool, class... T> void launch_gqa_attn_impl(T...) { ++full_attn; }
+namespace kernel_plan { template<bool = false> int ops_dispatch_plan() { return 0; } }
 void launch_argmax(sycl::queue&, float*, int, int32_t* out) { *out = 7; }
 void launch_kv_write_f16(sycl::queue&, float*, float*, sycl::half*, sycl::half*,
                          int m, int pos, int, int) {

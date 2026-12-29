@@ -8,9 +8,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from arcane_include import include_flags
 
 SOURCE = Path(__file__).resolve().with_suffix(".cpp")
 DEVICE = os.environ.get("B70_TEST_SYCL_DEVICE")
@@ -33,7 +37,7 @@ def build_and_run(*, sanitize=False, gpu=False):
         if sanitize:
             command += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-fno-omit-frame-pointer"]
-        subprocess.run([*command, str(SOURCE), "-o", str(exe)], cwd=directory, env=env,
+        subprocess.run([*command, *include_flags(), str(SOURCE), "-o", str(exe)], cwd=directory, env=env,
                        check=True, timeout=300)
         args = ["--gpu"] if gpu else ["--cpu", "--histogram"]
         result = subprocess.run([str(exe), *args], cwd=directory, env=env,

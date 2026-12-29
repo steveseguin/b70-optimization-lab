@@ -6,6 +6,7 @@
 // Host-only safe under -DB70_SHARED_HOST_ONLY (pure C++20 STL + shared/gguf.hpp).
 
 #include "gguf.hpp"
+#include "../runtime/xebit4_signs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -357,18 +358,7 @@ inline std::string sha256_hex(const void* data, size_t len) {
 // -----------------------------------------------------------------------------
 // 3. XeBit4 HadAutoNoPerm Sign Vector Generator, CPU FWHT & Dequant Reference
 // -----------------------------------------------------------------------------
-inline std::vector<int8_t> xebit4_generate_signs(int K, int had_seed = 101) {
-    if (K <= 0 || (K % 64) != 0) {
-        throw std::runtime_error("xebit4_generate_signs: K must be positive multiple of 64, got " + std::to_string(K));
-    }
-    const uint32_t seed = static_cast<uint32_t>(static_cast<uint64_t>(had_seed) * 100003ull + static_cast<uint64_t>(K));
-    std::mt19937 gen(seed);
-    std::vector<int8_t> out(static_cast<size_t>(K));
-    for (int i = 0; i < K; ++i) {
-        out[static_cast<size_t>(i)] = (gen() & 1u) ? int8_t(1) : int8_t(-1);
-    }
-    return out;
-}
+// xebit4_generate_signs() lives in runtime/xebit4_signs.hpp (included above).
 
 inline std::string xebit4_sign_sha256(int K, int had_seed = 101) {
     auto signs = xebit4_generate_signs(K, had_seed);

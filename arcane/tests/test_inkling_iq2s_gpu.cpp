@@ -2,6 +2,8 @@
 // Run with ZE_AFFINITY_MASK=5 ONEAPI_DEVICE_SELECTOR=level_zero:gpu
 // ZES_ENABLE_SYSMAN=1 SYCL_CACHE_PERSISTENT=0 (oneAPI 2026.1).
 #include "../src/models/inkling2_graph.hpp"
+#include "iquant_lut_cache.hpp"
+#include "kernel_plan_config.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -136,7 +138,7 @@ void dense_gate(Device& d, uint32_t type, int N, int K, int M) {
     auto* dw = d.upload(raw);
     auto* dx = d.upload(x);
     auto* dy = d.alloc<float>(ref.size());
-    if (!b70::try_launch_iquant_gemm(d.q, type, dw, dx, dy, N, K, M)) throw std::runtime_error("dense dispatch refused");
+    if (!b70::try_launch_iquant_gemm(d.q, b70::iquant_detail::device_lut(d.q), type, dw, dx, dy, N, K, M)) throw std::runtime_error("dense dispatch refused");
     auto got = d.download(dy, ref.size());
     check_close(b70::ggml_type_name(type), got, ref, M);
 }
@@ -167,7 +169,7 @@ void moe_gate(Device& d, int M) {
     }
     auto* dw = d.upload(raw); auto* dx = d.upload(x); auto* di = d.upload(ids);
     auto* dh = d.alloc<float>(ref.size());
-    if (!b70::try_launch_iquant_moe_gate_up_act(d.q, type, false, dw, nullptr, dx, di, dh, M, TOP, FF, K, 0, E))
+    if (!b70::try_launch_iquant_moe_gate_up_act(d.q, b70::iquant_detail::device_lut(d.q), b70::kernel_plan::iquant_moe_plan(), type, false, dw, nullptr, dx, di, dh, M, TOP, FF, K, 0, E))
         throw std::runtime_error("IQ1_S MoE gate/up dispatch refused");
     auto got = d.download(dh, ref.size());
     check_close("IQ1_S routed gate_up", got, ref, M);
@@ -199,7 +201,7 @@ void moe_down(Device& d, int M) {
         }
     auto* dw = d.upload(raw); auto* dh = d.upload(h); auto* di = d.upload(ids); auto* dwt = d.upload(wts);
     auto* dy = d.alloc<float>(ref.size());
-    if (!b70::try_launch_iquant_moe_down_reduce(d.q, type, dw, dh, di, dwt, dy, M, TOP, N, FF, false, 0, E))
+    if (!b70::try_launch_iquant_moe_down_reduce(d.q, b70::iquant_detail::device_lut(d.q), b70::kernel_plan::iquant_moe_plan(), type, dw, dh, di, dwt, dy, M, TOP, N, FF, false, 0, E))
         throw std::runtime_error("Q2_0 MoE down dispatch refused");
     auto got = d.download(dy, ref.size());
     check_close("Q2_0 routed down", got, ref, M);

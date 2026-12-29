@@ -38,6 +38,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "platform.hpp"
 #include "xe2_ops.hpp"   // DdTreePlan and its accessors (host-safe part)
 
 namespace b70 {

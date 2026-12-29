@@ -21,6 +21,8 @@
 // its values are -1, 0 and 1, so SLM gets 2 bits of each, 4 KiB. Q2_0 has no grid. x is read with 2D block loads whose surface ends at row M, so the rows of a tile past M read as
 // zero and are not written. x must be 64-byte aligned, and y 16-byte aligned: es::block_store<float, 16> without an alignment property
 // assumes an OWORD boundary.
+#include "device.hpp"
+#include "gguf.hpp"
 #include "kernels/registry/xetile16_v0.hpp"
 #include "xe2_iquant_gguf.hpp"
 

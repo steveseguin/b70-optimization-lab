@@ -4,6 +4,7 @@
 // GateUp and Down target 0 B spill/private/scratch at grf_size<128> + sub_group_size<16> and preserve the
 // FP32 operation sequence of xe2_iquant_gguf.hpp (GateUp + Down) + launch_moe_slot_weighted_reduce.
 
+#include "iquant_lut_cache.hpp"
 #include "xe2_iquant_gguf.hpp"
 #include "xe2_gemv.hpp"
 

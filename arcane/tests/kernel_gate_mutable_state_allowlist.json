@@ -2,12 +2,7 @@
   "schema": "arcane-kernel-gate-mutable-state-allowlist-v1",
   "note": "Shrink only. Each exception covers one existing declaration in a kernel header. Remove it when the caller takes ownership.",
   "sites": [
-    {"header": "arcane/include/kernels/dpas/xe2_gemv.hpp", "line": 2762, "declaration": "static XmxScratchPool pool;"},
-    {"header": "arcane/include/kernels/dpas/xe2_gemv.hpp", "line": 11382, "declaration": "static MoeScratchPool pool;"},
-    {"header": "arcane/include/kernels/quant/xe2_iquant_gguf.hpp", "line": 94, "declaration": "static std::mutex mu;"},
-    {"header": "arcane/include/kernels/quant/xe2_iquant_gguf.hpp", "line": 95, "declaration": "static std::vector<LutCacheEntry> cache;"},
-    {"header": "arcane/include/kernels/quant/xe2_xebit4.hpp", "line": 170, "declaration": "thread_local TlsCache tls{};"},
-    {"header": "arcane/include/kernels/quant/xe2_xebit4.hpp", "line": 339, "declaration": "static XeBit4ScratchPool pool;"},
-    {"header": "arcane/include/kernels/quant/xe2_xebit4.hpp", "line": 362, "declaration": "static std::atomic<bool> v{xebit4_int8_prefill_env_default()};"}
+    {"header": "arcane/include/kernels/dpas/xe2_gemv.hpp", "line": 2763, "declaration": "static XmxScratchPool pool;"},
+    {"header": "arcane/include/kernels/dpas/xe2_gemv.hpp", "line": 11385, "declaration": "static MoeScratchPool pool;"}
   ]
 }

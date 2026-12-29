@@ -2,6 +2,8 @@
 // Host callbacks compiled into each model TU, after its graph and XeBit4 declarations.
 // In particular the setters must see the same inline storage as this pack's launchers.
 #include "runtime/pack_abi.hpp"
+#include "runtime/xebit4_int8_mode.hpp"
+#include "runtime/xebit4_tp_mode.hpp"
 
 namespace {
 

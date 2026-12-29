@@ -4,6 +4,7 @@
 // and lane mapping; only the work split, load order and launch count differ. B70_QWEN4_M8_FAST=0 = old dispatch.
 // Include after xe2_xebit4.hpp (detail::fwht_inplace_esimd) and gguf.hpp (xebit4_u_offset / xebit4_d_offset).
 #include "device.hpp"
+#include "kernel_plan_config.hpp"
 #include "platform.hpp"
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
@@ -462,8 +463,9 @@ template <class F> inline bool with_wide_rows(int m, F&& f) {
 
 // Rotated cur rows in the pool's FP32 scratch, as launch_xebit4_gemm makes them; reuse = the producer already did.
 inline const float* rotated_cur(sycl::queue& q, const uint8_t* w, const float* cur, int k, int m, bool reuse) {
-    float* x = b70::xebit4_scratch_pool().acquire_rot_f32(q, size_t(m) * k);
-    if (!reuse) b70::launch_xebit4_fwht_f32(q, cur, x, m, k, b70::XeBit4MetaRegistry::instance().get(w, k));
+    auto& pool = b70::xebit4_scratch_pool();
+    float* x = pool.acquire_rot_f32(q, size_t(m) * k);
+    if (!reuse) b70::launch_xebit4_fwht_f32(q, pool, b70::kernel_plan::xebit4_plan(), cur, x, m, k, b70::XeBit4MetaRegistry::instance().get(w, k));
     return x;
 }
 

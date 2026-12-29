@@ -561,10 +561,10 @@ class Driver:
 def build(directory, gguf):
     path = Path(directory) / "json_schema_mask"
     command = [os.environ.get("CXX", "g++"), "-std=c++20", "-O2", "-pthread",
-               "-Wall", "-Wextra", "-Werror", "-I", str(INCLUDE)]
+               "-Wall", "-Wextra", "-Werror", "-I", str(INCLUDE),
+               "-isystem", str(INCLUDE / "runtime")]
     if gguf:
-        command += ["-DARCANE_GGUF", "-isystem", str(INCLUDE / "runtime"),
-                    "-isystem", str(INCLUDE / "loaders")]
+        command += ["-DARCANE_GGUF", "-isystem", str(INCLUDE / "loaders")]
     command += ["-x", "c++", "-", "-o", str(path)]
     subprocess.run(command, env=dict(os.environ, TMPDIR=directory), cwd=directory,
                    input=CPP + NATIVE, text=True, check=True, timeout=180)

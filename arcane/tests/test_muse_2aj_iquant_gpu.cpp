@@ -14,6 +14,7 @@
 #include <sycl/sycl.hpp>
 #include "device.hpp"
 #include "gguf.hpp"
+#include "iquant_lut_cache.hpp"
 #include "xe2_iquant_gguf.hpp"
 #include "../src/models/muse_glimmer_iquant_fast.hpp"
 

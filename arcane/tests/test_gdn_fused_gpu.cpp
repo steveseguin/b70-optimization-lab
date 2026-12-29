@@ -20,6 +20,7 @@
 //        experiments/own-xpu-runtime/shared/test_gdn_fused_gpu.cpp -o test_gdn_fused_gpu
 // Run on ONE card:  ZE_AFFINITY_MASK=<card> ./test_gdn_fused_gpu [gate | bench [iters]]
 // gate exits 0 only when every case has 0 mismatches (prints "GATE ... => PASS").
+#include "kernel_plan_config.hpp"
 #include "../src/models/xe2_gdn_fused.hpp"
 
 #include <algorithm>
@@ -269,7 +270,8 @@ ChainOut run_chain(sycl::queue& q, const ChainCase& cs, const ChainInputs& in, b
                                                             G.hf, sg_s, 0);
                 } else {   // the graph's M > 8 chain: sequential recurrence + separate gated norm (no FWHT)
                     launch_gdn_step_qwen4_impl<SC>(q, q_buf, k_buf, v_buf, g_buf, b_buf, ssm_in, d_tmp.p, M, G.H_k, G.H_v,
-                                                   G.hv_off, nullptr, ssm_stride, ssm_ring ? n_ssm : 0, as, final_dst, G.hf, 0u, &gdn_ws);
+                                                   G.hv_off, nullptr, ssm_stride, ssm_ring ? n_ssm : 0, as, final_dst, G.hf, 0u, &gdn_ws,
+                                                   kernel_plan::ops_dispatch_plan());
                     launch_gated_rmsnorm_sigmoid_strided(q, d_tmp.p, z_ptr, z_stride, z_off, d_norm.p, d_out.p, M, G.H_v,
                                                          SC, kEps);
                 }
@@ -313,7 +315,7 @@ ChainOut run_chain(sycl::queue& q, const ChainCase& cs, const ChainInputs& in, b
             with_s(S, [&](auto s_tag) {
                 constexpr int SC = decltype(s_tag)::value;
                 launch_gdn_step_qwen4_impl<SC>(q, q_buf, k_buf, v_buf, g_buf, b_buf, ssm_ptr, d_gout.p, k, G.H_k, G.H_v,
-                                               G.hv_off, nullptr, 0, 0, 0, nullptr, G.hf, row_map4, &gdn_ws);
+                                               G.hv_off, nullptr, 0, 0, 0, nullptr, G.hf, row_map4, &gdn_ws, kernel_plan::ops_dispatch_plan());
             });
         };
         if (cs.mode == Mode::Ring) {

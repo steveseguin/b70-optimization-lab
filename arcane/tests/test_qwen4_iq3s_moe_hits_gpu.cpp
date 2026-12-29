@@ -1,6 +1,9 @@
 // Card-5 0-ULP parity and latency test for b70::iquant_moe_small_m.
 // Compile with Arcane's exact FP flags:
 //   -O3 -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
+#include "device.hpp"
+#include "iquant_lut_cache.hpp"
+#include "kernel_plan_config.hpp"
 #include "../src/models/xe2_iquant_moe_small_m.hpp"
 
 #include <algorithm>
@@ -209,11 +212,11 @@ void verify_case(
 
     const uint8_t* wup_ptr = fused_gu ? nullptr : wu.ptr;
     // Reference: xe2_iquant_gguf.hpp ungrouped GateUp + Down
-    if (!try_launch_iquant_moe_gate_up_act(q, w_gu_type, use_geglu, wg.ptr, wup_ptr, d_x, d_ids, d_act_ref,
+    if (!try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), w_gu_type, use_geglu, wg.ptr, wup_ptr, d_x, d_ids, d_act_ref,
                                            M, top_k, FF, K, exp_lo, exp_hi)) {
         throw std::runtime_error("reference gate_up launch failed");
     }
-    if (!try_launch_iquant_moe_down_reduce(q, w_down_type, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref,
+    if (!try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), w_down_type, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref,
                                            M, top_k, E, FF, add_to_out, exp_lo, exp_hi)) {
         throw std::runtime_error("reference down launch failed");
     }
@@ -256,7 +259,7 @@ void verify_case(
     (void)iquant_moe_small_m::prepare_and_launch_gate_up(
         q, w_gu_type, use_geglu, wg.ptr, wup_ptr, d_x, d_ids, d_act_got,
         M, top_k, FF, K, exp_lo, exp_hi, /*E_for_down_slot=*/0, /*zero_oob_slots=*/false);
-    if (!try_launch_iquant_moe_down_reduce(q, w_down_type, wd.ptr, d_act_got, d_ids, d_wts, d_out_got,
+    if (!try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), w_down_type, wd.ptr, d_act_got, d_ids, d_wts, d_out_got,
                                            M, top_k, E, FF, add_to_out, exp_lo, exp_hi)) {
         throw std::runtime_error("hybrid reference down launch failed");
     }
@@ -337,7 +340,7 @@ void verify_down_matrix(DeviceContext& dev, std::mt19937& rng, int FF) {
             q.memcpy(ids, hids.data(), pairs * sizeof(int32_t));
             q.memcpy(wts, hwts.data(), pairs * sizeof(float));
             q.memset(act, 0xff, (pairs * FF + 1) * sizeof(float));
-            if (!try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, gu.ptr, nullptr, x, ids, ref_act,
+            if (!try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), GGML_IQ3_S, false, gu.ptr, nullptr, x, ids, ref_act,
                                                    M, top_k, FF, K, lo, hi))
                 throw std::runtime_error("verify reference GateUp failed");
             auto pp = iquant_moe_small_m::prepare_and_launch_gate_up(
@@ -352,7 +355,7 @@ void verify_down_matrix(DeviceContext& dev, std::mt19937& rng, int FF) {
                 q.memcpy(ref_out, base.data(), M * E * sizeof(float));
                 q.memcpy(out, base.data(), M * E * sizeof(float));
                 q.memset(out + M * E, 0xff, sizeof(float));
-                if (!try_launch_iquant_moe_down_reduce(q, types[t], wd[t].ptr, ref_act, ids, wts, ref_out,
+                if (!try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), types[t], wd[t].ptr, ref_act, ids, wts, ref_out,
                                                        M, top_k, E, FF, add, lo, hi))
                     throw std::runtime_error("verify reference Down failed");
                 iquant_moe_small_m::launch_verify_down_and_reduce(
@@ -470,7 +473,7 @@ void verify_iq3s_sg16_paths(DeviceContext& dev, std::mt19937& rng) {
                 q.memcpy(d_wts, hwts.data(), hwts.size() * sizeof(float));
                 q.wait_and_throw();
 
-                if (!try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg_ptr, wu_ptr, d_x, d_ids, d_act_ref,
+                if (!try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), GGML_IQ3_S, false, wg_ptr, wu_ptr, d_x, d_ids, d_act_ref,
                                                        M, top_k, FF, K, 0, E_exp)) {
                     throw std::runtime_error("SG16 ref gate_up failed");
                 }
@@ -478,12 +481,12 @@ void verify_iq3s_sg16_paths(DeviceContext& dev, std::mt19937& rng) {
                 // Exercise explicit disable ("0","0","0") vs isolated single-switch & all-on at M=8/9 boundary.
                 for (bool add : {false, true}) {
                     const bool use_geglu = (align_mod4 == 2 && add);
-                    if (!try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, use_geglu, wg_ptr, wu_ptr, d_x, d_ids, d_act_ref,
+                    if (!try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), GGML_IQ3_S, use_geglu, wg_ptr, wu_ptr, d_x, d_ids, d_act_ref,
                                                            M, top_k, FF, K, 0, E_exp)) {
                         throw std::runtime_error("SG16 ref gate_up failed");
                     }
                     q.memcpy(d_out_ref, hbase.data(), size_t(M) * E_out * sizeof(float));
-                    if (!try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd_ptr, d_act_ref, d_ids, d_wts, d_out_ref,
+                    if (!try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), GGML_IQ3_S, wd_ptr, d_act_ref, d_ids, d_wts, d_out_ref,
                                                            M, top_k, E_out, FF, add, 0, E_exp)) {
                         throw std::runtime_error("SG16 ref down failed");
                     }
@@ -561,8 +564,8 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
 
     // 0-ULP check on exact Qwen4 shape before timing
     q.memset(d_out_got, 0xff, (size_t(M) * E + 1) * sizeof(float));
-    try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
-    try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
+    try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
+    try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
     iquant_moe_small_m::launch_ffn(q, GGML_IQ3_S, GGML_IQ3_S, false, wg.ptr, wu.ptr, wd.ptr,
                                    d_x, d_ids, d_wts, d_act_got, d_out_got, M, top_k, FF, E, K, false, 0, n_exp);
     exact_bits(q, "Qwen4 shape DN+red", d_out_ref, d_out_got, size_t(M) * E);
@@ -593,10 +596,10 @@ void bench_qwen4_shape(DeviceContext& dev, std::mt19937& rng, int M, int FF, int
     };
 
     const double base_gu_us = median_us([&] {
-        try_launch_iquant_moe_gate_up_act(q, GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
+        try_launch_iquant_moe_gate_up_act(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), GGML_IQ3_S, false, wg.ptr, wu.ptr, d_x, d_ids, d_act_ref, M, top_k, FF, K, 0, n_exp);
     });
     const double base_dn_us = median_us([&] {
-        try_launch_iquant_moe_down_reduce(q, GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
+        try_launch_iquant_moe_down_reduce(q, iquant_detail::device_lut(q), kernel_plan::iquant_moe_plan(), GGML_IQ3_S, wd.ptr, d_act_ref, d_ids, d_wts, d_out_ref, M, top_k, E, FF, false, 0, n_exp);
     });
 
     auto bench_arm = [&](const char* vval, const char* sg_smallm_val, double& gu_us, double& dn_us, double& vdn_us, double& tot_us) {

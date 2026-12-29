@@ -157,6 +157,7 @@ void launch_kv_write_f16(auto&&...) {}
 void launch_kv_write_q8(auto&&...) {}
 template<bool> void launch_gqa_attn_wide_impl(auto&&...) {}
 template<bool> void launch_gqa_attn_impl(auto&&...) {}
+namespace kernel_plan { template<bool = false> int ops_dispatch_plan() { return 0; } }
 void launch_moe_route(auto&&...) {}
 void launch_moe_ffn(auto&&...) {}
 void launch_swiglu(auto&&...) {}

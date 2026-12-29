@@ -42,6 +42,7 @@ template <class T> constexpr T* head_lanes_for(T* scratch, size_t capacity, int 
 #include "xe2_nvfp4.hpp"
 #include "xe2_depth_mix.hpp"
 #include "xe2_swa_relpe.hpp"
+#include "iquant_lut_cache.hpp"
 #include "xe2_iquant_gguf.hpp"
 #include <bit>
 
@@ -558,8 +559,10 @@ inline void dense(sycl::queue &q, uint32_t type, const uint8_t *packed, int rows
     case GGML_IQ2_XXS:
     case GGML_IQ2_XS:
     case GGML_IQ2_S:
-    case GGML_Q2_0:
-        if (!try_launch_iquant_gemm(q,type,packed,x,y,rows,cols,M,nullptr,false,general_lut))
+        if (!general_lut) general_lut = iquant_detail::device_lut(q);
+        [[fallthrough]];
+    case GGML_Q2_0:   // reads no table
+        if (!try_launch_iquant_gemm(q,general_lut,type,packed,x,y,rows,cols,M))
             throw std::invalid_argument("Inkling dense I-quant launch");
         break;
     case GGML_IQ4_NL:

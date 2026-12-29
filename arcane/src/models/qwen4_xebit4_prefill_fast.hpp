@@ -292,7 +292,7 @@ inline ::b70::MoeGroupPlan launch_xb_pf_gate_up(sycl::queue& q, const XbPfArgs& 
     const size_t need = size_t(padded) * 2048;
     hf* rot = a.reuse_rot ? pool.borrow_rot_f16(q, need) : pool.acquire_rot_f16(q, need);
     if (!a.reuse_rot)
-        ::b70::launch_xebit4_fwht_f16(q, a.x, rot, a.rows, padded, 2048, ::b70::XeBit4MetaRegistry::instance().get(a.gate_up, 2048));
+        ::b70::launch_xebit4_fwht_f16(q, pool, ::b70::kernel_plan::xebit4_plan(), a.x, rot, a.rows, padded, 2048, ::b70::XeBit4MetaRegistry::instance().get(a.gate_up, 2048));
     prof_emit(qwen4_xb::launch_quant(q, rot, a.xq, a.xs, 2048, a.rows));
     const auto dn = ::b70::XeBit4MetaRegistry::instance().get(a.down, 512);
     const int8_t* signs = pool.get_signs(q, dn.had_seed, dn.had_k_global > 0 ? dn.had_k_global : 512) + dn.had_k_off;
