@@ -208,6 +208,304 @@ def discover_campaigns(repo: Path, since: dt.datetime, tracked: list[str]) -> li
             "prereg_files": sorted(r["path"] for r in preregs),
             "result_files": sorted(r["path"] for r in results),
         })
+    campaigns.extend(discover_wave_campaigns(repo, since, tracked))
+    return campaigns
+
+
+# ---- Canonical results/ wave campaigns (#722) ----------------------------------------------------
+
+WAVE_ID_BODY = r"(?:nc\d+|lfm\d+|\d+(?:[a-z]{1,2})?)"
+FAULT_COUNT_KEYS = (
+    "total_new_gpu_faults", "TOTAL_NEW_GPU_FAULTS",
+    "journalctl_new_gpu_faults", "new_gpu_faults",
+)
+_LAST_AMBIGUOUS_WAVE_FILES: list[str] = []
+
+
+def normalize_wave_id(raw: object) -> str | None:
+    """Normalize W49 / wave49 / Wave-49 / '49' -> Wave-49, and NC2 / Wave-NC2 -> Wave-NC2."""
+    if type(raw) is int and raw >= 1:
+        raw = str(raw)
+    if not isinstance(raw, str):
+        return None
+    m = re.fullmatch(rf"(?i)\s*(?:(?:wave|w)[-_ ]?)?({WAVE_ID_BODY})\s*", raw)
+    if not m:
+        return None
+    return "Wave-" + m.group(1).upper()
+
+
+def _wave_from_text(text: str) -> str | None:
+    m = re.search(rf"(?i)\bWave[-_ ]({WAVE_ID_BODY})(?=$|[^A-Za-z0-9])", text)
+    return normalize_wave_id("Wave-" + m.group(1)) if m else None
+
+
+def _wave_from_filename(name: str) -> str | None:
+    stem = Path(name).stem
+    m = re.search(rf"(?i)(?:^|[-_])wave[-_]?({WAVE_ID_BODY})(?=$|[-_.])", stem)
+    return normalize_wave_id("Wave-" + m.group(1)) if m else None
+
+
+def _expand_results_refs(text: str) -> set[str]:
+    refs: set[str] = set()
+    for m in re.finditer(r"results/[A-Za-z0-9_.-]+(?:\{[a-zA-Z,]+\}|[a-zA-Z0-9_.-]*)", text):
+        tok = m.group(0).rstrip(".,;:`)")
+        if "{" in tok:
+            base, _, rest = tok.partition("{")
+            exts = rest.rstrip("}").split(",")
+            for ext in exts:
+                if ext.strip():
+                    refs.add(base + ext.strip())
+        elif tok.endswith((".json", ".md")):
+            refs.add(tok)
+    return refs
+
+
+def parse_current_md_wave_links(text: str) -> dict[str, set[str]]:
+    """Map results/ paths linked from dated top-level CURRENT.md Wave entries to canonical wave IDs."""
+    links: dict[str, set[str]] = collections.defaultdict(set)
+    blocks: list[list[str]] = []
+    cur: list[str] | None = None
+    for line in text.splitlines():
+        if line.startswith("- ") and re.search(
+            r"\b(?:\d{4}-\d{2}-\d{2}|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b", line
+        ):
+            if cur is not None:
+                blocks.append(cur)
+            cur = [line]
+        elif line.startswith("#"):
+            if cur is not None:
+                blocks.append(cur)
+                cur = None
+        elif cur is not None:
+            cur.append(line)
+    if cur is not None:
+        blocks.append(cur)
+
+    for blk in blocks:
+        header = blk[0]
+        m = re.search(rf"\*\*Wave[-_ ]({WAVE_ID_BODY})\b", header, re.I)
+        if not m:
+            continue
+        wid = normalize_wave_id("Wave-" + m.group(1))
+        if wid is None:
+            continue
+        body = "\n".join(blk)
+        for path in _expand_results_refs(body):
+            links[path].add(wid)
+    return {k: set(v) for k, v in links.items()}
+
+
+_MD_PASS_TOKENS = ("PASS", "PASSED", "OK", "SHIPPED", "ACCEPTED", "QUALIFIED")
+_MD_BLOCKED_FIELD_RE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?[a-z0-9_ -]{1,40}?(?:\*\*)?\s*[:=]\s*"
+    r"(?:\*\*)?\s*`?BLOCKED(?:_ON_[A-Z0-9]+)?\b"
+)
+
+
+def _combine_status_signals(signals: list[tuple[str, str]]) -> tuple[str, str]:
+    kinds = {k for k, _ in signals}
+    if "rejected" in kinds and "pass" in kinds:
+        return "partial", "conflicting signals: " + "; ".join(r for _, r in signals)
+    if "rejected" in kinds:
+        return "rejected", "; ".join(r for k, r in signals if k == "rejected")
+    if "partial" in kinds:
+        return "partial", "; ".join(r for _, r in signals)
+    return "accepted", "; ".join(r for _, r in signals)
+
+
+def _explicit_status_classify(data: dict, text: str) -> tuple[str, str]:
+    """Classify a wave receipt strictly from campaign-level fields, never nested subtests.
+
+    Collects all explicit top-level signals so contradictory PASS/pass/stage fields
+    never short-circuit into "accepted". Returns accepted | rejected | partial | unknown.
+    """
+    signals: list[tuple[str, str]] = []
+    raw_status = data.get("status")
+    if isinstance(raw_status, str) and raw_status.strip():
+        s = raw_status.strip().upper()
+        if s.startswith("BLOCK") or s.startswith("PARTIAL") or "BLOCKED_ON" in s:
+            signals.append(("partial", f"status={raw_status.strip()}"))
+        elif re.match(r"^(FAIL|FAILED|NO-GO|REJECT)", s) or "FAIL" in s:
+            signals.append(("rejected", f"status={raw_status.strip()}"))
+        elif s in _MD_PASS_TOKENS:
+            signals.append(("pass", f"status={raw_status.strip()}"))
+    for key in ("pass", "passed"):
+        v = data.get(key)
+        if type(v) is bool:
+            signals.append(("pass" if v else "rejected", f"{key}={str(v).lower()}"))
+
+    # Blocked/partial campaign milestones (e.g. W53 live_weights BLOCKED_ON_WEIGHTS) have
+    # explicit BLOCKED status strings even when no overall top-level status was written.
+    for v in data.values():
+        if isinstance(v, dict) and isinstance(v.get("status"), str):
+            sv = v["status"].strip().upper()
+            if sv.startswith("BLOCK") or "BLOCKED_ON" in sv or sv.startswith("PARTIAL"):
+                signals.append(("partial", f"explicit stage status={v['status']}"))
+
+    if text:
+        for m in re.finditer(
+            r"(?im)^[ \t]*(?:[-*][ \t]*)?(?:\*\*)?status(?:\*\*)?\s*:\s*(?:\*\*)?\s*([^\n]+)",
+            text,
+        ):
+            clean = m.group(1).strip("*` \t").strip()
+            if clean.endswith("."):
+                clean = clean[:-1].strip()
+            sv = clean.upper()
+            reason = f"md status={clean}"
+            if sv in _MD_PASS_TOKENS:
+                signals.append(("pass", reason))
+            elif sv.startswith(("FAIL", "REJECT", "NO-GO")):
+                signals.append(("rejected", reason))
+            elif sv.startswith(("BLOCK", "PARTIAL")) or "BLOCKED_ON" in sv or "FAIL" in sv:
+                # Includes qualified/non-exact PASS lines (e.g. "PASS on subtest 1, FAIL on subtest 2"
+                # or "PASS (synthetic only; live weights BLOCKED_ON_WEIGHTS)"): never accepted.
+                signals.append(("partial", reason))
+        if not any(k == "partial" for k, _ in signals) and _MD_BLOCKED_FIELD_RE.search(text):
+            signals.append(("partial", "md explicit status/field BLOCKED_ON line"))
+
+    if signals:
+        return _combine_status_signals(signals)
+    return "unknown", "no explicit campaign-level status/pass field"
+
+
+def discover_wave_campaigns(repo: Path, since: dt.datetime, tracked: list[str]) -> list[dict]:
+    """Discover canonical tracked results/ wave campaigns for the added window.
+
+    A wave is canonical when linked from a dated CURRENT.md Wave entry or carrying an
+    explicit versioned wave identity (JSON `wave`, title/schema Wave- token, MD H1 Wave-
+    title or wave filename token). Aliases such as W49 and Wave-49 normalize to one wave.
+    Only tracked records added in the window join; legacy experiments/arcane grouping is
+    handled separately by discover_campaigns.
+    """
+    current_md_path = repo / "CURRENT.md"
+    current_links: dict[str, set[str]] = {}
+    if current_md_path.is_file():
+        try:
+            current_links = parse_current_md_wave_links(current_md_path.read_text(errors="replace"))
+        except OSError:
+            current_links = {}
+
+    tracked_set = set(tracked)
+    candidates: list[dict] = []
+    ambiguous_paths: list[str] = []
+    _LAST_AMBIGUOUS_WAVE_FILES.clear()
+    for rel in sorted(tracked_set):
+        p = Path(rel)
+        if len(p.parts) < 2 or p.parts[0] != "results" or p.suffix not in (".json", ".md"):
+            continue
+        added_t = _ADDED.get(rel)
+        if added_t is None or added_t < since:
+            continue
+        full = repo / rel
+        if not full.is_file():
+            continue
+        data: dict = {}
+        text = ""
+        try:
+            if p.suffix == ".json":
+                loaded = json.loads(full.read_text(errors="replace"))
+                data = loaded if isinstance(loaded, dict) else {}
+            else:
+                text = full.read_text(errors="replace")
+        except (OSError, ValueError):
+            continue
+
+        strong_ids: set[str] = set()
+        w_field = normalize_wave_id(data.get("wave"))
+        if w_field:
+            strong_ids.add(w_field)
+        if isinstance(data.get("title"), str) and data["title"].strip().lower().startswith("wave"):
+            wid_title = _wave_from_text(data["title"][:80])
+            if wid_title:
+                strong_ids.add(wid_title)
+        if isinstance(data.get("schema"), str):
+            ms = re.search(rf"(?i)wave[-_]({WAVE_ID_BODY})(?:[-_]|$)", data["schema"])
+            if ms:
+                ws = normalize_wave_id("Wave-" + ms.group(1))
+                if ws:
+                    strong_ids.add(ws)
+        if text.startswith("#"):
+            h1 = text.splitlines()[0]
+            wh = _wave_from_text(h1)
+            if wh:
+                strong_ids.add(wh)
+
+        link_ids = current_links.get(rel, set())
+        weak_id = _wave_from_filename(p.name)
+        ids = strong_ids or (set(link_ids) if link_ids else ({weak_id} if weak_id else set()))
+        if len(ids) > 1:
+            ambiguous_paths.append(rel)
+            continue
+        if link_ids and strong_ids and not (link_ids & strong_ids):
+            # A strong explicit wave identity conflicts with a CURRENT.md link: ambiguous.
+            ambiguous_paths.append(rel)
+            continue
+        wid = next(iter(ids), None)
+        if wid is None and link_ids:
+            wid = next(iter(link_ids))
+        if wid is None:
+            continue
+        oc, why = _explicit_status_classify(data, text)
+        candidates.append({
+            "path": rel, "wave": wid, "data": data, "text": text,
+            "is_json": p.suffix == ".json", "outcome": oc, "outcome_reason": why,
+        })
+
+    by_wave: dict[str, list[dict]] = collections.defaultdict(list)
+    for c in candidates:
+        by_wave[c["wave"]].append(c)
+
+    rank = {"rejected": 0, "partial": 1, "accepted": 2, "unknown": 3}
+    campaigns: list[dict] = []
+    for wid in sorted(by_wave):
+        rows = by_wave[wid]
+        # Only explicit non-unknown campaign outcomes decide; unknown rows never dilute an
+        # explicit outcome and never produce accepted on their own.
+        primary = rows
+        explicit = [r["outcome"] for r in primary if r["outcome"] != "unknown"]
+        if not explicit:
+            wave_oc = "unknown"
+            reasons = sorted({r["outcome_reason"] for r in primary})
+        else:
+            wave_oc = min(explicit, key=lambda o: rank[o])
+            reasons = sorted({r["outcome_reason"] for r in primary if r["outcome"] == wave_oc})
+
+        json_rows = [r for r in rows if r["is_json"]]
+        md_rows = [r for r in rows if not r["is_json"]]
+        counts = []
+        count_files = []
+        for r in json_rows:
+            d = r["data"]
+            local = [d[k] for k in FAULT_COUNT_KEYS if type(d.get(k)) is int and d.get(k) >= 0]
+            b, a = d.get("journal_fault_count_baseline"), d.get("journal_fault_count_after")
+            if type(b) is int and type(a) is int and b >= 0 and a >= b:
+                local.append(a - b)
+            if local:
+                counts.extend(local)
+                count_files.append(r["path"])
+        prose_mentions = sum(len(INFRA_RE.findall(r["text"])) for r in md_rows)
+        max_faults = max(counts) if counts else None
+        fault_cov = ("unknown" if max_faults is None else
+                     ("explicit_positive" if max_faults > 0 else "explicit_zero"))
+
+        ts = [ _ADDED[r["path"]] for r in rows if r["path"] in _ADDED ]
+        t0 = min(ts).isoformat() if ts else None
+        campaigns.append({
+            "lane": "results", "campaign": wid, "wave": wid,
+            "prereg_committed": None, "result_committed": t0,
+            "latency_hours": None, "outcome": wave_oc,
+            "outcome_reasons": reasons,
+            "single_server_speed_verdict": False, "frozen_oracle_gate": False,
+            "prereg_files": [],
+            "result_files": sorted(r["path"] for r in rows),
+            "total_new_gpu_faults": max_faults,
+            "fault_counts_seen": sorted(set(counts)),
+            "fault_count_files": sorted(count_files),
+            "fault_coverage": fault_cov,
+            "prose_infra_mentions": prose_mentions,
+            "prose_infra_files": sorted(r["path"] for r in md_rows if INFRA_RE.search(r["text"])),
+        })
+    _LAST_AMBIGUOUS_WAVE_FILES.extend(sorted(ambiguous_paths))
     return campaigns
 
 
@@ -362,8 +660,9 @@ def main() -> int:
         gaps.append((dt.datetime.fromisoformat(y["time"]) - dt.datetime.fromisoformat(x["time"])).total_seconds() / 3600)
     long_gaps = sorted(gaps, reverse=True)[:5]
 
-    # campaigns
-    tracked = [p for p in git(repo, "ls-files", "-z", "--", "experiments", "arcane", "docs/release-notes").strip("\0").split("\0") if p]
+    # campaigns (legacy experiments/arcane groups plus canonical tracked results/ waves)
+    tracked = [p for p in git(repo, "ls-files", "-z", "--", "experiments", "arcane", "docs/release-notes",
+                              "results", "CURRENT.md").strip("\0").split("\0") if p]
     campaigns = discover_campaigns(repo, since, tracked)
     lanes = collections.defaultdict(lambda: collections.Counter())
     for campaign in campaigns:
@@ -409,6 +708,29 @@ def main() -> int:
         if n:
             infra.append({"file": str(p.relative_to(repo)), "mentions": n, "committed": t.isoformat()})
 
+    wave_rows = [c for c in campaigns if c["lane"] == "results" and "wave" in c]
+    waves_by_outcome = collections.Counter(w["outcome"] for w in wave_rows)
+    positive_fault_waves = [w["wave"] for w in wave_rows if w["fault_coverage"] == "explicit_positive"]
+    unknown_fault_waves = [w["wave"] for w in wave_rows if w["fault_coverage"] == "unknown"]
+    explicit_zero_fault_waves = [w["wave"] for w in wave_rows if w["fault_coverage"] == "explicit_zero"]
+    wave_fault_summary = {
+        "fault_coverage_counts": {
+            "explicit_zero": len(explicit_zero_fault_waves),
+            "explicit_positive": len(positive_fault_waves),
+            "unknown": len(unknown_fault_waves),
+        },
+        "explicit_positive_fault_waves": positive_fault_waves,
+        "explicit_zero_fault_waves": explicit_zero_fault_waves,
+        "unknown_fault_coverage_waves": unknown_fault_waves,
+        "prose_infra_mention_files": sorted({f for w in wave_rows for f in w["prose_infra_files"]}),
+        "prose_infra_mentions_total": sum(w["prose_infra_mentions"] for w in wave_rows),
+        "interpretation": (
+            "Structured bounded fault counts and historical prose mentions are reported separately. "
+            "Positive bounded counts flag faults even when prose is silent; zero prose mentions never "
+            "establish fault-free compliance, and unknown fault coverage means unreported, not zero."
+        ),
+    }
+
     lane_paths = {Path(p).parts[1]: f"experiments/{Path(p).parts[1]}"
                   for p in tracked if len(Path(p).parts) >= 3 and Path(p).parts[0] == "experiments"}
     if any(Path(p).parts[0] == "arcane" for p in tracked):
@@ -433,6 +755,10 @@ def main() -> int:
         "rule_signals": {"single_server_speed_verdicts": [c["campaign"] for c in campaigns if c["single_server_speed_verdict"]],
                          "frozen_oracle_gates": [c["campaign"] for c in campaigns if c["frozen_oracle_gate"]]},
         "infra_event_files": sorted(infra, key=lambda x: -x["mentions"])[:10],
+        "waves_total": len(wave_rows),
+        "waves_by_outcome": dict(sorted(waves_by_outcome.items())),
+        "wave_fault_summary": wave_fault_summary,
+        "ambiguous_wave_files": list(_LAST_AMBIGUOUS_WAVE_FILES),
         "campaigns": campaigns,
     }
     if a.out:

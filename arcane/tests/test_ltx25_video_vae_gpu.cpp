@@ -1,11 +1,14 @@
 // test_ltx25_video_vae_gpu.cpp — Wave-56B decoupled single-card GPU harness for LTX 2.5 Video NADiffusionDecoder VAE
 // (312 BF16 decoder + latent-statistic tensors, 84 encoder.* tensors skipped). Mode 1: small synthetic 312+84 topology
 // vs Ltx25VideoVaeCpuRef. Mode 2: live published weights on [1,128,19,8,8] -> [1,3,145,256,256].
+// --hd64-oracle: the head_dim-64 XMX attention (Na3dXmx64Kernel) and its SPMD fallback (Na3dKernel<2>) against an independent CPU
+// reference and each other, then a compact head_dim-64 decoder. Mode 1 uses head_dim 32, which never reaches the XMX kernel.
 //
 // Decoupled by design: includes ONLY ltx25_video_vae.hpp (which pulls ltx25_upscaler.hpp, ltx25_loader.hpp and
 // xe2_video_ops.hpp) plus SYCL/Level-Zero headers. Zero environment-variable reads, zero network, zero server launches.
-// This translation unit adds ZERO parallel_for / SYCL kernels of its own; the model runner instantiates the header's
-// own kernels plus the shared BF16 XMX GEMM kernels, budgeted at kPlannedKernelBudget = 24 (< 30).
+// This translation unit defines ZERO SYCL kernels of its own; the model runner instantiates the header's own kernels plus the
+// shared BF16 XMX GEMM kernels, budgeted at kPlannedKernelBudget = 24 (< 30). --hd64-oracle submits two of the header's kernel
+// types directly, which the runner already instantiates, so it adds none.
 //
 // Build (orchestrator compiles and links, never this test script; line breaks below are for readability only):
 //   icpx -fsycl -std=c++20 -O2 -Wall -Wextra -Werror -fp-model=precise -ffp-contract=off
@@ -20,6 +23,8 @@
 // BEFORE context creation; exit 2 on CLI error, exit 3 on BDF mismatch/failure, exit 1 on runtime/gate failure):
 //   Mode 1: test_ltx25_video_vae_gpu --device 4 --expect-bdf 0000:a3:00.0 [--json out.json]
 //   Mode 2: test_ltx25_video_vae_gpu --device 4 --expect-bdf 0000:a3:00.0 --video-vae FILE [--json out.json]
+//   hd64:   test_ltx25_video_vae_gpu --hd64-oracle [--card 0000:a3:00.0] [--seed N] [--out-json out.json]
+//           (--card picks the card by PCI address, whatever its index; exit 3 when no card or more than one has it)
 // --json is never written when omitted, never overwrites a .safetensors file and never aliases --video-vae; failure JSON
 // is enabled only after full CLI validation passes and is written via mkstemp + fsync + close + atomic rename.
 
@@ -54,6 +59,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -79,6 +85,12 @@ static_assert(kPlannedKernelBudget < 30, "kernel budget must stay strictly below
 
 constexpr const char* kMode1Name = "synthetic_video_vae_nadiffusion_decoder";
 constexpr const char* kMode2Name = "live_video_vae_nadiffusion_decoder";
+constexpr const char* kHd64Name = "hd64_oracle";
+constexpr const char* kCanonicalBuildFlags =
+    "-std=c++20 -O2 -Wall -Wextra -Werror -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt";
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#error "build with -fp-model=precise: the NaN and Inf checks need IEEE-754 semantics"
+#endif
 const lx::Ltx25LatentGrid kLiveLatentGrid{19, 8, 8};        // live [1,128,19,8,8] -> [1,3,145,256,256]
 
 void require(bool ok, const std::string& msg) {
@@ -535,6 +547,13 @@ std::vector<float> random_f32(size_t n, float scale, uint64_t seed) {
     return v;
 }
 
+// Against an all-zero reference there is no relative error: 0 when the arrays agree exactly, otherwise infinite, which fails every
+// bound and is written as null. An absolute error is never passed off as a relative one.
+double relative_l2(double err2, double ref2, double max_abs) {
+    if (ref2 > 0.0) return std::sqrt(err2 / ref2);
+    return max_abs == 0.0 ? 0.0 : std::numeric_limits<double>::infinity();
+}
+
 struct DiffStats {
     double rel_l2 = 0.0;
     double max_abs = 0.0;
@@ -559,7 +578,7 @@ DiffStats compare_f32(const std::vector<float>& got, const std::vector<float>& r
         ref2 += double(r) * double(r);
         d.max_abs = std::max(d.max_abs, std::abs(diff));
     }
-    d.rel_l2 = (ref2 > 0.0) ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+    d.rel_l2 = relative_l2(err2, ref2, d.max_abs);
     d.bitwise_equal = bitwise_equal_f32(got, ref);
     return d;
 }
@@ -855,6 +874,7 @@ std::string tail_common_json(bool exact_repeat_bitwise, bool exact_repeat_sha_eq
 // CLI ------------------------------------------------------------------------------------------------------------------
 struct CliConfig {
     bool help = false;
+    bool hd64_oracle = false;
     int device = 4;
     std::string expect_bdf = "0000:a3:00.0";
     std::string video_vae, json_out;
@@ -883,12 +903,14 @@ std::string usage_text() {
     return
         "Usage\n"
         "  test_ltx25_video_vae_gpu --device 4 --expect-bdf 0000:a3:00.0 [--json out.json]\n"
-        "  test_ltx25_video_vae_gpu --device 4 --expect-bdf 0000:a3:00.0 --video-vae FILE [--json out.json]\n";
+        "  test_ltx25_video_vae_gpu --device 4 --expect-bdf 0000:a3:00.0 --video-vae FILE [--json out.json]\n"
+        "  test_ltx25_video_vae_gpu --hd64-oracle [--card 0000:a3:00.0] [--seed N] [--out-json out.json]\n";
 }
 
 CliConfig parse_and_validate_cli(int argc, char** argv) {
     CliConfig cfg;
     bool seen_device = false, seen_bdf = false, seen_vae = false, seen_json = false, seen_seed = false, seen_help = false;
+    bool seen_card = false, seen_out_json = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* flag) -> std::string {
@@ -921,12 +943,27 @@ CliConfig parse_and_validate_cli(int argc, char** argv) {
             if (seen_seed) throw CliError("duplicate --seed flag");
             seen_seed = true;
             cfg.seed = parse_u64_strict(next("--seed"));
+        } else if (a == "--hd64-oracle") {
+            if (cfg.hd64_oracle) throw CliError("duplicate --hd64-oracle flag");
+            cfg.hd64_oracle = true;
+        } else if (a == "--card") {
+            if (seen_card) throw CliError("duplicate --card flag");
+            seen_card = true;
+            cfg.expect_bdf = next("--card");
+        } else if (a == "--out-json") {
+            if (seen_out_json) throw CliError("duplicate --out-json flag");
+            seen_out_json = true;
+            cfg.json_out = next("--out-json");
         } else {
             throw CliError("unknown argument: " + a);
         }
     }
     if (cfg.help) return cfg;
 
+    if (cfg.hd64_oracle && (seen_device || seen_bdf || seen_vae || seen_json))
+        throw CliError("--hd64-oracle takes only --card, --seed and --out-json");
+    if (!cfg.hd64_oracle && (seen_card || seen_out_json)) throw CliError("--card and --out-json need --hd64-oracle");
+    if (seen_out_json && cfg.json_out.empty()) throw CliError("--out-json path must not be empty");
     if (seen_json && cfg.json_out.empty()) throw CliError("--json path must not be empty");
     if (cfg.expect_bdf.empty()) throw CliError("--expect-bdf must not be empty");
     if (!is_strict_canonical_bdf(cfg.expect_bdf))
@@ -964,6 +1001,19 @@ void write_failure_json_noexcept(const std::string& path, const std::vector<std:
 
 int run_mode1(const HarnessContext& h);
 int run_mode2(const HarnessContext& h);
+int run_hd64_oracle(const HarnessContext& h);
+
+// The index of the only GPU at this PCI address.
+int card_index(const std::vector<sycl::device>& gpus, const std::string& bdf) {
+    int found = -1, matches = 0;
+    for (size_t i = 0; i < gpus.size(); ++i)
+        if (pci_bdf_of(gpus[i]) == bdf) {
+            found = static_cast<int>(i);
+            ++matches;
+        }
+    if (matches != 1) throw BdfFail(std::to_string(matches) + " SYCL GPUs have PCI address " + bdf + ", expected exactly one");
+    return found;
+}
 
 }  // namespace
 
@@ -979,7 +1029,7 @@ int main(int argc, char** argv) {
         }
         const bool live = !cfg.video_vae.empty();
         json_out = cfg.json_out;
-        mode_name = live ? kMode2Name : kMode1Name;
+        mode_name = cfg.hd64_oracle ? kHd64Name : live ? kMode2Name : kMode1Name;
         if (!cfg.video_vae.empty()) forbid_inputs.push_back(cfg.video_vae);
         // Failure JSON is enabled ONLY after full CLI structural and alias/suffix validation passed.
         safe_to_write_failure = !json_out.empty();
@@ -989,6 +1039,7 @@ int main(int argc, char** argv) {
             throw BdfFail("expected PCI BDF is not strict lowercase canonical: " + cfg.expect_bdf);
         const auto gpus = enum_gpus();
         if (gpus.empty()) throw BdfFail("no SYCL GPU devices found");
+        if (cfg.hd64_oracle) cfg.device = card_index(gpus, cfg.expect_bdf);
         if (cfg.device < 0 || cfg.device >= static_cast<int>(gpus.size()))
             throw BdfFail("device index out of range before allocation: " + std::to_string(cfg.device));
         const sycl::device dev = gpus[static_cast<size_t>(cfg.device)];
@@ -999,6 +1050,7 @@ int main(int argc, char** argv) {
         }
 
         HarnessContext h{dev, cfg.device, actual_bdf, cfg.video_vae, json_out, cfg.seed};
+        if (cfg.hd64_oracle) return run_hd64_oracle(h);
         return live ? run_mode2(h) : run_mode1(h);
     } catch (const CliError& e) {
         std::cerr << "test_ltx25_video_vae_gpu CLI FAIL (exit 2): " << e.what() << '\n';
@@ -1538,6 +1590,478 @@ int run_mode2(const HarnessContext& h) {
               << " pre_diffusion_ms=" << pre_diff_ms << " diffusion_ms=" << diff_ms
               << " total_ms=" << total_wall_ms << " vmhwm_bytes=" << rss.hwm_bytes
               << " checks_pass=" << logs.pass_count << " checks_fail=" << logs.fail_count << std::endl;
+    return pass ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// --hd64-oracle, part 1: both head_dim-64 attention kernels on the same inputs, against an independent CPU reference.
+// ---------------------------------------------------------------------------------------------------------------------
+constexpr int kHd64 = 64;
+constexpr double kNa3dRelL2 = 0.01, kNa3dMaxAbs = 0.05;             // each kernel against the CPU, and against each other
+constexpr double kDecoderRelL2 = 0.05, kDecoderMaxAbs = 0.25;       // the bounds Mode 1 holds the whole decoder to
+constexpr const char* kDecoderToleranceNote =
+    "Full 24-block BF16 decoder uses Mode-1 0.05/0.25 bound; direct Na3dXmx64Kernel cases enforce strict 0.01/0.05";
+
+struct Na3dCase {
+    const char* name;
+    std::array<int, 3> grid;        // frames, height, width
+    int heads;
+    std::array<int, 3> kernel;
+
+    size_t tokens() const { return static_cast<size_t>(grid[0]) * static_cast<size_t>(grid[1]) * static_cast<size_t>(grid[2]); }
+    size_t elems() const { return tokens() * static_cast<size_t>(heads) * kHd64; }
+    std::array<int, 3> window() const { return {std::min(kernel[0], grid[0]), std::min(kernel[1], grid[1]), std::min(kernel[2], grid[2])}; }
+};
+
+// Odd heights and widths, so that the 2 x 4 query tiles of the XMX kernel have a tail on both axes. The third case also clips a
+// window to the grid (5 frames to 3).
+constexpr std::array<Na3dCase, 3> kNa3dCases = {{{"t3_h5_w7_k3x5x5", {3, 5, 7}, 2, {3, 5, 5}},
+                                                 {"t4_h9_w11_k3x5x5", {4, 9, 11}, 2, {3, 5, 5}},
+                                                 {"t3_h7_w9_k5x5x5", {3, 7, 9}, 2, {5, 5, 5}}}};
+
+struct Na3dInputs {
+    std::vector<uint16_t> q, k, v;      // BF16 [tokens][heads][64]
+};
+
+// The amplitudes change with the token and the channel, so that a query or a key read from the wrong place shows. Scores have a
+// standard deviation near 2.5: neither uniform weights nor a single winner.
+Na3dInputs na3d_inputs(const Na3dCase& c, uint64_t seed) {
+    Na3dInputs in;
+    uint64_t rng = seed;
+    const size_t per_token = static_cast<size_t>(c.heads) * kHd64;
+    for (size_t i = 0; i < c.elems(); ++i) {
+        const float token = static_cast<float>(i / per_token) / static_cast<float>(c.tokens()), channel = static_cast<float>(i % kHd64) / kHd64;
+        in.q.push_back(lx::f32_to_bf16(uniform_signed(rng) * (0.7f + 0.5f * token)));
+        in.k.push_back(lx::f32_to_bf16(uniform_signed(rng) * (1.2f - 0.4f * token)));
+        in.v.push_back(lx::f32_to_bf16(uniform_signed(rng) * (0.5f + 0.4f * channel) + 0.4f * (token - 0.5f)));
+    }
+    return in;
+}
+
+// softmax(q k^T) v over the window, written from the definition: no code shared with the kernels or with Ltx25VideoVaeCpuOps.
+// Reads the exact BF16 inputs, sums in FP64 and returns FP32 that was never rounded to BF16. Q already carries the 1 / sqrt(64).
+std::vector<float> na3d_cpu_reference(const Na3dCase& c, const Na3dInputs& in) {
+    const auto widen = [](const std::vector<uint16_t>& x) {
+        std::vector<float> out;
+        for (const uint16_t e : x) out.push_back(lx::bf16_to_f32(e));
+        return out;
+    };
+    const std::vector<float> q = widen(in.q), k = widen(in.k), v = widen(in.v);
+    const auto [T, H, W] = c.grid;
+    const std::array<int, 3> n = c.window();
+    // Exactly n consecutive keys, centered on the query where the grid allows it.
+    const auto first_key = [](int at, int keys, int length) { return std::clamp(at - keys / 2, 0, length - keys); };
+    const auto row = [&](int t, int h, int w, int head) {
+        return (static_cast<size_t>((t * H + h) * W + w) * static_cast<size_t>(c.heads) + static_cast<size_t>(head)) * kHd64;
+    };
+    std::vector<float> out(c.elems());
+    for (int t = 0; t < T; ++t)
+        for (int h = 0; h < H; ++h)
+            for (int w = 0; w < W; ++w)
+                for (int head = 0; head < c.heads; ++head) {
+                    const float* query = q.data() + row(t, h, w, head);
+                    std::vector<size_t> keys;
+                    for (int a = 0; a < n[0]; ++a)
+                        for (int b = 0; b < n[1]; ++b)
+                            for (int d = 0; d < n[2]; ++d)
+                                keys.push_back(row(first_key(t, n[0], T) + a, first_key(h, n[1], H) + b, first_key(w, n[2], W) + d, head));
+                    std::vector<double> weight;
+                    for (const size_t key : keys) {
+                        double s = 0.0;
+                        for (size_t i = 0; i < kHd64; ++i) s += double{query[i]} * k[key + i];
+                        weight.push_back(s);
+                    }
+                    const double top = *std::max_element(weight.begin(), weight.end());
+                    double sum = 0.0;
+                    for (double& e : weight) sum += e = std::exp(e - top);
+                    for (size_t i = 0; i < kHd64; ++i) {
+                        double acc = 0.0;
+                        for (size_t j = 0; j < keys.size(); ++j) acc += weight[j] * v[keys[j] + i];
+                        out[row(t, h, w, head) + i] = static_cast<float>(acc / sum);
+                    }
+                }
+    return out;
+}
+
+// NaN and Inf are counted over both arrays; rel_l2 and max_abs cover the elements that are finite in both.
+struct OracleDiff {
+    double rel_l2 = 0.0, max_abs = 0.0;
+    uint64_t count = 0, nan_count = 0, inf_count = 0, differing = 0;
+    bool zero_reference = false;        // then rel_l2 is 0 for an exact match and null otherwise
+
+    bool within(double rel, double abs) const {
+        return count > 0 && nan_count == 0 && inf_count == 0 && std::isfinite(rel_l2) && std::isfinite(max_abs) && rel_l2 <= rel && max_abs <= abs;
+    }
+    std::string json() const {
+        return "{\"rel_l2\":" + finite_or_null(rel_l2) + ",\"max_abs\":" + finite_or_null(max_abs) + ",\"nan_count\":" + std::to_string(nan_count) +
+               ",\"inf_count\":" + std::to_string(inf_count) + ",\"differing_elements\":" + std::to_string(differing) +
+               ",\"count\":" + std::to_string(count) + ",\"zero_reference\":" + (zero_reference ? "true" : "false") + '}';
+    }
+};
+
+OracleDiff oracle_diff(const std::vector<float>& got, const std::vector<float>& want) {
+    require(got.size() == want.size() && !got.empty(), "oracle_diff: sizes differ or are zero");
+    OracleDiff d;
+    d.count = got.size();
+    double err = 0.0, ref = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const bool nan = std::isnan(got[i]) || std::isnan(want[i]), inf = std::isinf(got[i]) || std::isinf(want[i]);
+        d.nan_count += nan;
+        d.inf_count += inf;
+        d.differing += nan || got[i] != want[i];
+        if (nan || inf) continue;
+        const double e = double{got[i]} - double{want[i]};
+        err += e * e;
+        ref += double{want[i]} * double{want[i]};
+        d.max_abs = std::max(d.max_abs, std::abs(e));
+    }
+    d.rel_l2 = relative_l2(err, ref, d.max_abs);
+    d.zero_reference = ref == 0.0;
+    return d;
+}
+
+std::string bool_json(bool b) { return b ? "true" : "false"; }
+
+class Na3dBench {
+public:
+    using Xmx = lx::vae_gpu::Na3dXmx64Kernel;
+    using Spmd = lx::vae_gpu::Na3dKernel<2>;
+
+    Na3dBench(sycl::queue& queue, const Na3dCase& c, const Na3dInputs& in)
+        : q_(queue), c_(c), query_(queue, c.elems()), key_(queue, c.elems()), value_(queue, c.elems()), out_(queue, c.elems() + 2 * kGuard) {
+        for (const auto& [dst, src] : {std::pair{&query_, &in.q}, std::pair{&key_, &in.k}, std::pair{&value_, &in.v}}) {
+            require(src->size() == c.elems(), "NA3D input has the wrong size");
+            lx::ScopedHostStage<uint16_t> host(src->size(), {&q_});     // outlives a copy whose wait throws
+            std::copy(src->begin(), src->end(), host.vec().begin());
+            q_.memcpy(dst->get(), host.data(), host.size() * 2);
+            q_.wait_and_throw();
+        }
+        require(qkv_bits() % 64 == 0, "Q, K and V must be 64-byte aligned");
+        // The least alignment the XMX kernel accepts, not the 64 bytes the decoder happens to give it.
+        require(out_bits() % 16 == 0 && out_bits() % 64 != 0, "the output must be 16-byte but not 64-byte aligned");
+    }
+
+    // Runs one kernel in launches of `frames` frames. The whole output is poisoned again before every launch and read back after it, so
+    // that a write outside the slice shows wherever it lands: in a guard, or in an earlier or a later slice, whatever value it has.
+    std::vector<uint16_t> run(bool xmx, int frames) {
+        std::vector<uint16_t> result(c_.elems(), kUnwritten);
+        lx::ScopedHostStage<uint16_t> host(out_.size(), {&q_});
+        const size_t per_token = static_cast<size_t>(c_.heads) * kHd64;
+        lx::detail::each_vae_slice(c_.grid, frames, [&](const lx::Ltx25VaeSlice& s) {
+            std::fill(host.vec().begin(), host.vec().end(), kUnwritten);
+            q_.memcpy(out_.get(), host.data(), host.size() * 2);
+            q_.wait_and_throw();
+            uint16_t* const out = out_.get() + kGuard + s.first * per_token;
+            if (xmx) launch_xmx(s, out);
+            else launch_spmd(s, out);
+            q_.wait_and_throw();
+            q_.memcpy(host.data(), out_.get(), host.size() * 2);
+            q_.wait_and_throw();
+            const auto untouched = [](uint16_t e) { return e == kUnwritten; };
+            const auto begin = host.vec().cbegin() + static_cast<std::ptrdiff_t>(kGuard + s.first * per_token);
+            const auto end = begin + static_cast<std::ptrdiff_t>(s.rows * per_token);
+            outside_ok_ = outside_ok_ && std::all_of(host.vec().cbegin(), begin, untouched) && std::all_of(end, host.vec().cend(), untouched);
+            std::copy(begin, end, result.begin() + static_cast<std::ptrdiff_t>(s.first * per_token));
+        });
+        return result;
+    }
+
+    bool outside_ok() const { return outside_ok_; }     // no launch wrote outside its slice
+    int admitted() const { return admitted_; }
+    uintptr_t qkv_bits() const {
+        return reinterpret_cast<uintptr_t>(query_.get()) | reinterpret_cast<uintptr_t>(key_.get()) | reinterpret_cast<uintptr_t>(value_.get());
+    }
+    uintptr_t out_bits() const { return reinterpret_cast<uintptr_t>(out_.get() + kGuard); }
+
+private:
+    static constexpr int kGuard = 72;                   // 144 bytes: 16-byte aligned, not 64
+    static constexpr uint16_t kUnwritten = 0x7FC1;      // a NaN that no kernel writes: a skipped element counts as NaN
+
+    void launch_xmx(const lx::Ltx25VaeSlice& s, uint16_t* out) {
+        const std::array<int, 3> n = c_.window();
+        require(lx::ltx25_na3d_use_xmx(kHd64, n[2], s, qkv_bits(), reinterpret_cast<uintptr_t>(out)) == true,
+                "ltx25_na3d_use_xmx() refuses a launch this oracle needs");
+        ++admitted_;
+        const size_t per_frame = static_cast<size_t>(c_.grid[1]) * static_cast<size_t>(c_.grid[2]);
+        const lx::Ltx25Na3dGrid g = lx::ltx25_na3d_grid(c_.heads, s);
+        const auto bits = [](const lx::DevAlloc<uint16_t>& a) { return reinterpret_cast<const Xmx::bf*>(a.get()); };
+        q_.parallel_for(sycl::nd_range<3>({g.global[0], g.global[1], g.global[2]}, {g.local[0], g.local[1], g.local[2]}),
+                        Xmx{{}, bits(query_), bits(key_), bits(value_), out, static_cast<int>(s.first / per_frame), static_cast<int>(s.rows / per_frame),
+                            c_.heads, c_.grid[0], c_.grid[1], c_.grid[2], n[0], n[1], n[2]});
+    }
+    void launch_spmd(const lx::Ltx25VaeSlice& s, uint16_t* out) {
+        const std::array<int, 3> n = c_.window();
+        const uint32_t heads = static_cast<uint32_t>(c_.heads);
+        const auto pairs = [](const lx::DevAlloc<uint16_t>& a) { return reinterpret_cast<const uint32_t*>(a.get()); };
+        q_.parallel_for(sycl::nd_range<1>(s.rows * heads * lx::vae_gpu::kHeadWg, lx::vae_gpu::kHeadWg),
+                        Spmd{{}, pairs(query_), pairs(key_), pairs(value_), out, static_cast<uint32_t>(s.first), static_cast<uint32_t>(s.rows), heads,
+                             kHd64 / 2, c_.grid[0], c_.grid[1], c_.grid[2], n[0], n[1], n[2]});
+    }
+
+    sycl::queue& q_;
+    const Na3dCase& c_;
+    lx::DevAlloc<uint16_t> query_, key_, value_, out_;
+    bool outside_ok_ = true;
+    int admitted_ = 0;
+};
+
+// Returns the JSON of one case and adds its verdict to `logs`.
+std::string run_na3d_case(sycl::queue& q, const Na3dCase& c, uint64_t seed, CheckLog& logs) {
+    const Na3dInputs in = na3d_inputs(c, seed);
+    const std::vector<float> cpu = na3d_cpu_reference(c, in);
+    Na3dBench bench(q, c, in);
+    const std::vector<uint16_t> xmx_bits = bench.run(true, c.grid[0]), spmd_bits = bench.run(false, c.grid[0]);
+    // Again in launches of one frame, which must not change a bit: every query is computed on its own tile.
+    const bool xmx_repeat = bench.run(true, 1) == xmx_bits, spmd_repeat = bench.run(false, 1) == spmd_bits;
+
+    const auto widen = [](const std::vector<uint16_t>& x) {
+        std::vector<float> out;
+        for (const uint16_t e : x) out.push_back(lx::bf16_to_f32(e));
+        return out;
+    };
+    const auto sha = [](const std::vector<uint16_t>& x) { return json_escape(sha256_hex(x.data(), x.size() * 2)); };
+    const std::vector<float> xmx = widen(xmx_bits), spmd = widen(spmd_bits);
+    const OracleDiff xmx_cpu = oracle_diff(xmx, cpu), spmd_cpu = oracle_diff(spmd, cpu), xmx_spmd = oracle_diff(xmx, spmd);
+    const int launches = 1 + c.grid[0];
+    const bool ok = xmx_cpu.within(kNa3dRelL2, kNa3dMaxAbs) && spmd_cpu.within(kNa3dRelL2, kNa3dMaxAbs) && xmx_spmd.within(kNa3dRelL2, kNa3dMaxAbs) &&
+                    xmx_repeat && spmd_repeat && bench.outside_ok() && bench.admitted() == launches;
+    const std::array<int, 3> n = c.window();
+    std::ostringstream os;
+    os << "\"grid\":" << k3_json(c.grid) << ",\"heads\":" << c.heads << ",\"head_dim\":" << kHd64 << ",\"kernel\":" << k3_json(c.kernel)
+       << ",\"window\":" << k3_json(n) << ",\"tokens\":" << c.tokens() << ",\"qkv_shape\":[" << c.tokens() << ',' << c.heads << ',' << kHd64 << ']'
+       << ",\"seed\":" << seed
+       << ",\"q_sha256\":" << sha(in.q) << ",\"k_sha256\":" << sha(in.k) << ",\"v_sha256\":" << sha(in.v)
+       << ",\"xmx_admission\":{\"kw_eff\":" << n[2] << ",\"qkv_or_mod_64\":" << bench.qkv_bits() % 64 << ",\"out_mod_64\":" << bench.out_bits() % 64
+       << ",\"xmx_launches\":" << launches << ",\"admitted\":" << bench.admitted() << '}'
+       << ",\"xmx_sha256\":" << sha(xmx_bits) << ",\"spmd_sha256\":" << sha(spmd_bits) << ",\"cpu_sha256\":" << json_escape(sha256_f32(cpu))
+       << ",\"xmx_vs_cpu\":" << xmx_cpu.json() << ",\"spmd_vs_cpu\":" << spmd_cpu.json() << ",\"xmx_vs_spmd\":" << xmx_spmd.json()
+       << ",\"xmx_one_frame_launches_identical\":" << bool_json(xmx_repeat) << ",\"spmd_one_frame_launches_identical\":" << bool_json(spmd_repeat)
+       << ",\"no_write_outside_slice\":" << bool_json(bench.outside_ok());
+    logs.add(std::string("na3d_hd64_") + c.name, ok);
+    std::cout << "HD64_NA3D " << c.name << " ok=" << ok << " xmx_vs_cpu=" << xmx_cpu.json() << " spmd_vs_cpu=" << spmd_cpu.json()
+              << " xmx_vs_spmd=" << xmx_spmd.json() << std::endl;
+    return std::string("{\"name\":") + json_escape(c.name) + ",\"ok\":" + bool_json(ok) + ',' + os.str() + '}';
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// --hd64-oracle, part 2: a compact decoder whose every attention takes the XMX kernel.
+// ---------------------------------------------------------------------------------------------------------------------
+// The published stage depths and strides, hence 312 tensors. 64 channels in the last stage are one head. The last upsample keeps
+// 64 channels only with reduction 1; the published 2 would give 32, less than a head.
+lx::Ltx25VideoVaeConfig hd64_video_vae_config() {
+    lx::Ltx25VideoVaeConfig c = synthetic_video_vae_config();
+    c.in_channels = 64;
+    c.head_dim = kHd64;
+    c.stage_channels = {256, 128, 64, 64, 64};
+    c.upsamples.back().reduction = 1;
+    c.validate();
+    return c;
+}
+
+// Stand-in for the runner's operations: walks the decoder graph without launching anything and asks for every attention what the
+// runner asks.
+struct AdmissionProbe {
+    struct Stage {
+        std::string name;
+        std::array<int, 3> grid, window;
+        int heads = 0, launches = 0, admitted = 0, aligned = 0;     // aligned: Q, K, V to 64 bytes and the output to 16
+    };
+    int head_dim;
+    std::vector<Stage> stages;
+
+    using Buffers = lx::Ltx25VaeBuffers<uint16_t, uint32_t>;
+    void attention(const lx::Ltx25VaeBlock& b, const lx::Ltx25VaeSlice& s, const Buffers& buf, uint16_t* out) {
+        // "decoder.det_stages.2.0.attn.qkv" -> "det_stages.2", "decoder.diff_blocks.3.attn.qkv" -> "diff_blocks"
+        const size_t from = b.qkv.name.find('.') + 1, dot = b.qkv.name.find('.', from);
+        const std::string name = b.qkv.name.substr(from, (b.qkv.name[from + 1] == 'e' ? b.qkv.name.find('.', dot + 1) : dot) - from);
+        std::array<int, 3> window{};
+        for (size_t a = 0; a < 3; ++a) window[a] = std::min(b.kernel[a], s.grid[a]);
+        if (stages.empty() || stages.back().name != name) stages.push_back({name, s.grid, window, b.dim / head_dim});
+        const uintptr_t qkv = reinterpret_cast<uintptr_t>(buf.q) | reinterpret_cast<uintptr_t>(buf.k) | reinterpret_cast<uintptr_t>(buf.v);
+        ++stages.back().launches;
+        stages.back().admitted += lx::ltx25_na3d_use_xmx(head_dim, window[2], s, qkv, reinterpret_cast<uintptr_t>(out));
+        stages.back().aligned += qkv % 64 == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0;
+    }
+    void linear(const lx::Ltx25Conv&, const uint16_t*, uint16_t*, size_t) {}
+    void pre_norm(const lx::Ltx25VaeVector&, const uint16_t*, const uint16_t*, const uint16_t*, uint16_t*, size_t) {}
+    void split_qkv(const lx::Ltx25VaeBlock&, const lx::Ltx25VaeSlice&, const uint16_t*, const Buffers&) {}
+    void swiglu(uint16_t*, const uint16_t*, size_t) {}
+    void add(uint16_t*, const uint16_t*, size_t) {}
+    void shuffle(const lx::Ltx25VaeShuffle&, const uint16_t*, uint16_t*, size_t) {}
+    void euler(uint16_t*, const uint16_t*, size_t, float, float) {}
+};
+
+struct Admission {
+    std::vector<AdmissionProbe::Stage> stages;
+    lx::Ltx25VideoVaeMemory memory;     // of the probe's buffers, to be compared with the real runner's
+    bool offsets_aligned = false;       // every buffer starts on a 64-byte boundary of its allocation
+};
+
+// Card buffers of the runner's sizes, divided as Ltx25VideoVaeRunner's constructor divides them.
+Admission probe_admission(sycl::queue& q, const lx::Ltx25VideoVaeConfig& cfg, const lx::Ltx25LatentGrid& grid) {
+    const lx::Ltx25VideoVaeNet net(cfg);
+    const lx::Ltx25VideoVaeShape cap = lx::ltx25_video_vae_capacity(cfg, grid), shape(cfg, grid, true, true);
+    const lx::Ltx25VideoVaeMemory memory = lx::plan_ltx25_video_vae(cfg, cap);
+    const lx::DevAlloc<uint16_t> activations(q, static_cast<size_t>(memory.activations / 2));
+    const lx::DevAlloc<uint32_t> qkv(q, static_cast<size_t>(memory.qkv / 4));
+    AdmissionProbe::Buffers buf;
+    buf.latent = activations.get();
+    buf.x[0] = activations.get() + cap.latent;
+    buf.x[1] = buf.x[0] + cap.x[0];
+    buf.work = buf.x[1] + cap.x[1];
+    buf.pixels = buf.work + cap.work;
+    buf.output = buf.pixels + cap.pixels;
+    buf.modulation = activations.get();         // never read
+    buf.q = qkv.get();
+    buf.k = buf.q + cap.pairs;
+    buf.v = buf.k + cap.pairs;
+    AdmissionProbe probe{cfg.head_dim, {}};
+    const uint16_t* context = lx::run_ltx25_vae_context(probe, net, shape, buf);
+    lx::run_ltx25_vae_diffusion(probe, net, shape, context, buf);
+    // The runner's allocations are 64-byte aligned too (DevAlloc), so aligned offsets make its addresses aligned as well.
+    bool offsets_aligned = true;
+    for (const uint16_t* p : {buf.x[0], buf.x[1], buf.work, buf.pixels, buf.output}) offsets_aligned = offsets_aligned && (p - activations.get()) * 2 % 64 == 0;
+    for (const uint32_t* p : {buf.k, buf.v}) offsets_aligned = offsets_aligned && (p - qkv.get()) * 4 % 64 == 0;
+    return {std::move(probe.stages), memory, offsets_aligned};
+}
+
+std::string run_hd64_decoder(sycl::queue& q, uint64_t seed, CheckLog& logs) {
+    const lx::Ltx25VideoVaeConfig cfg = hd64_video_vae_config();
+    // Stage 1 is 1 x 3 tokens a frame and stage 2 is 2 x 6, so clipped windows and partial query tiles occur in the decoder too.
+    const lx::Ltx25LatentGrid grid{2, 1, 3};
+    const lx::Ltx25VideoVaeShape shape(cfg, grid, true, true);
+    const size_t rgb_n = shape.rgb_elems(cfg);
+    const std::vector<float> latent = random_f32(grid.cells() * static_cast<size_t>(cfg.in_channels), 1.0f, seed ^ 0x6401ULL);
+    const std::vector<float> noise = random_f32(rgb_n, 1.0f, seed ^ 0x6402ULL);
+
+    const Admission admission = probe_admission(q, cfg, grid);
+    const std::vector<AdmissionProbe::Stage>& stages = admission.stages;
+    int blocks = 0, launches = 0;
+    bool admitted = stages.size() == cfg.stage_channels.size(), aligned = admission.offsets_aligned && !stages.empty();
+    std::string stages_json;
+    for (const int d : cfg.stage_depths) blocks += d;
+    for (const AdmissionProbe::Stage& s : stages) {
+        launches += s.launches;
+        admitted = admitted && s.launches > 0 && s.admitted == s.launches;
+        aligned = aligned && s.aligned == s.launches;
+        stages_json += (stages_json.empty() ? "{\"stage\":" : ",{\"stage\":") + json_escape(s.name) + ",\"grid\":" + k3_json(s.grid) + ",\"window\":" +
+                       k3_json(s.window) + ",\"heads\":" + std::to_string(s.heads) + ",\"attention_launches\":" + std::to_string(s.launches) +
+                       ",\"xmx_admitted\":" + std::to_string(s.admitted) + ",\"buffers_aligned\":" + std::to_string(s.aligned) + '}';
+    }
+    admitted = admitted && launches >= blocks;
+    logs.add("hd64_decoder_every_stage_admits_xmx", admitted);
+    require(admitted, "ltx25_na3d_use_xmx() refuses an attention of the head_dim-64 decoder");
+
+    TempSafetensorsFile st("w64a_hd64_video_vae");
+    write_synthetic_video_vae(st, cfg);
+    using Clock = std::chrono::steady_clock;
+    const auto ms_since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    std::vector<float> cpu(rgb_n);
+    double cpu_ms = 0.0;
+    {
+        const lx::SingleSafetensorsFile file(st.path);
+        const lx::Ltx25VideoVaeCpuRef ref(file, cfg);
+        const auto t0 = Clock::now();
+        ref.forward_with_noise(latent, noise, cpu, grid, true, true);
+        cpu_ms = ms_since(t0);
+    }
+
+    constexpr int kPasses = 3;
+    std::vector<float> first;
+    std::string hashes, passes_ms;
+    std::set<std::string> distinct;
+    uint64_t device_bytes = 0;
+    bool same_plan = false;
+    {
+        const lx::SingleSafetensorsFile file(st.path);
+        lx::Ltx25VideoVaeRunner runner(q, file, grid, cfg);
+        device_bytes = runner.device_bytes();
+        const lx::Ltx25VideoVaeMemory &real = runner.memory(), &probed = admission.memory;
+        same_plan = real.weights == probed.weights && real.activations == probed.activations && real.qkv == probed.qkv && real.rope == probed.rope;
+        for (int i = 0; i < kPasses; ++i) {
+            std::vector<float> out(rgb_n);
+            const auto t0 = Clock::now();
+            runner.forward_with_noise(latent, noise, out, grid, true, true);
+            passes_ms += (i ? "," : "") + finite_or_null(ms_since(t0));
+            const std::string sha = sha256_f32(out);
+            distinct.insert(sha);
+            hashes += (i ? "," : "") + json_escape(sha);
+            if (i == 0) first = std::move(out);
+        }
+        q.wait_and_throw();
+    }
+
+    aligned = aligned && same_plan;
+    const OracleDiff d = oracle_diff(first, cpu);
+    const bool strict = d.within(kNa3dRelL2, kNa3dMaxAbs);      // recorded, not enforced: see decoder_tolerance_note
+    const bool repeat = distinct.size() == 1, ok = d.within(kDecoderRelL2, kDecoderMaxAbs) && rms_f32(first) > 0.0;
+    std::ostringstream os;
+    os << "\"config\":{\"in_channels\":" << cfg.in_channels << ",\"head_dim\":" << cfg.head_dim << ",\"stage_channels\":" << int_vec_json(cfg.stage_channels)
+       << ",\"stage_depths\":" << int_vec_json(cfg.stage_depths) << ",\"last_upsample_reduction\":" << cfg.upsamples.back().reduction << '}'
+       << ",\"latent_shape\":[1," << cfg.in_channels << ',' << grid.frames << ',' << grid.height << ',' << grid.width << ']'
+       << ",\"rgb_shape\":[1," << cfg.out_channels << ',' << shape.frames << ',' << shape.height << ',' << shape.width << ']'
+       << ",\"seed\":" << seed << ",\"latent_sha256\":" << json_escape(sha256_f32(latent)) << ",\"noise_sha256\":" << json_escape(sha256_f32(noise))
+       << ",\"stages\":[" << stages_json << ']'
+       << ",\"decoder_xmx_dispatch_proof\":\"admission_inferred\""
+       << ",\"admission_scope\":\"the runner's own predicate, over its graph and buffer layout; the runner does not count its launches\""
+       << ",\"buffer_alignment\":{\"ok\":" << bool_json(aligned) << ",\"qkv_mod\":64,\"out_mod\":16,\"offsets_64_byte_aligned\":" << bool_json(admission.offsets_aligned)
+       << ",\"runner_memory_plan_matches_probe\":" << bool_json(same_plan)
+       << ",\"scope\":\"addresses of the probe's buffers; the runner exposes its memory plan but not its addresses\"}"
+       << ",\"rel_l2\":" << finite_or_null(d.rel_l2) << ",\"max_abs\":" << finite_or_null(d.max_abs) << ",\"nan_count\":" << d.nan_count
+       << ",\"inf_count\":" << d.inf_count << ",\"rel_l2_bound\":" << kDecoderRelL2 << ",\"max_abs_bound\":" << kDecoderMaxAbs
+       << ",\"zero_reference\":" << bool_json(d.zero_reference) << ",\"passes_strict_001_005\":" << bool_json(strict)
+       << ",\"decoder_tolerance_note\":" << json_escape(kDecoderToleranceNote)
+       << ",\"gpu_sha256\":" << json_escape(sha256_f32(first)) << ",\"cpu_sha256\":" << json_escape(sha256_f32(cpu)) << ",\"pass_sha256\":[" << hashes << ']'
+       << ",\"repeat_sha256_equal\":" << bool_json(repeat) << ",\"pass_ms\":[" << passes_ms << "],\"cpu_reference_ms\":" << finite_or_null(cpu_ms)
+       << ",\"device_bytes\":" << device_bytes;
+    logs.add("hd64_decoder_vs_cpu_ref", ok);
+    logs.add("hd64_decoder_repeat_sha256_equal", repeat);
+    logs.add("hd64_decoder_buffers_aligned", aligned);
+    std::cout << "HD64_DECODER ok=" << ok << " passes_strict_001_005=" << strict << " aligned=" << aligned << " repeat=" << repeat << " cpu_ref_ms=" << cpu_ms << " diff=" << d.json() << std::endl;
+    return "{\"ok\":" + bool_json(ok && repeat && admitted && aligned) + ',' + os.str() + '}';
+}
+
+int run_hd64_oracle(const HarnessContext& h) {
+    RssMonitor rss_mon;
+    CheckLog logs;
+    std::string cases, decoder;
+    // Outside the scope below: the frees, the drains and the end of the queue and the context can fail too.
+    const auto latch = std::make_shared<lx::AsyncErrorLatch>();
+    {
+        const sycl::async_handler handler = lx::make_ltx25_async_handler(latch);
+        lx::PostFreeDrain post_free;
+        post_free.armed = true;
+        const sycl::context ctx(h.dev, handler);
+        sycl::queue q(ctx, h.dev, handler, sycl::property::queue::in_order{});
+        require(pci_bdf_of(q.get_device()) == h.bdf, "hd64 oracle: the queue is on another card");
+        for (size_t i = 0; i < kNa3dCases.size(); ++i)
+            cases += (i ? "," : "") + run_na3d_case(q, kNa3dCases[i], h.seed ^ (0xA3D0ULL + i), logs);
+        decoder = run_hd64_decoder(q, h.seed, logs);
+        q.wait_and_throw();
+        latch->throw_if_failed("hd64 oracle");
+    }
+    // Everything on the card is gone. The counter is the process's own, and nothing else has used the card, so it must be zero.
+    const uint64_t drain_or_free_failures = lx::g_ltx25_drain_or_free_failures.load(std::memory_order_acquire);
+    const bool async_ok = !latch->has_error(), teardown_ok = async_ok && drain_or_free_failures == 0;
+    logs.add("hd64_teardown_clean", teardown_ok, "\"async_error\":" + (async_ok ? std::string("null") : json_escape(latch->error_message())) +
+                                                     ",\"drain_or_free_failures\":" + std::to_string(drain_or_free_failures));
+    if (!teardown_ok) std::cerr << "hd64 oracle: teardown failed: drain_or_free_failures=" << drain_or_free_failures << " async_error=" << latch->error_message() << '\n';
+    const RssSample rss = rss_mon.finish();
+    logs.add("vmhwm_within_2_5gib_cap", rss.hwm_bytes <= kHwmCapBytes);
+
+    const bool pass = logs.all_ok();
+    std::ostringstream os;
+    os << "{\"mode\":" << json_escape(kHd64Name) << ",\"ok\":" << bool_json(pass) << ",\"bdf\":" << json_escape(h.bdf)
+       << ",\"device_index\":" << h.device_index << ",\"device_name\":" << json_escape(h.dev.get_info<sycl::info::device::name>())
+       << ",\"driver_version\":" << json_escape(h.dev.get_info<sycl::info::device::driver_version>())
+       << ",\"seed\":" << h.seed << ",\"canonical_build_flags\":" << json_escape(kCanonicalBuildFlags)
+       << ",\"cpu_reference\":\"exact BF16 inputs, FP64 sums, FP32 result\""
+       << ",\"na3d_rel_l2_bound\":" << kNa3dRelL2 << ",\"na3d_max_abs_bound\":" << kNa3dMaxAbs
+       << ",\"na3d_cases\":[" << cases << "],\"decoder\":" << decoder << ",\"vmhwm_bytes\":" << rss.hwm_bytes
+       << ",\"checks_pass\":" << logs.pass_count << ",\"checks_fail\":" << logs.fail_count << ",\"checks\":" << logs.to_json_array() << "}\n";
+    if (!h.json_out.empty()) write_json_atomic(h.json_out, os.str());
+    std::cout << "HD64_ORACLE_RESULT ok=" << (pass ? 1 : 0) << " bdf=" << h.bdf << " vmhwm_bytes=" << rss.hwm_bytes << " checks_pass=" << logs.pass_count
+              << " checks_fail=" << logs.fail_count << std::endl;
     return pass ? 0 : 1;
 }
 

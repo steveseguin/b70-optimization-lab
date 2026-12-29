@@ -284,5 +284,196 @@ class RenderHardwareMdTest(unittest.TestCase):
         self.assertIn("25.00", md_ls)
 
 
+
+class RenderProfilingSourceTest(unittest.TestCase):
+    def st(self, med: float, n: int = 10) -> dict:
+        return {"n": n, "min": med, "p10": med, "median": med, "mean": med, "p90": med, "max": med}
+
+    def full_fixture(self, source: str | None = "device") -> dict:
+        import copy
+        data = copy.deepcopy(make_b50_fixture())
+        data["vram_bw"] = [r for r in data["vram_bw"] if r["op"] in ("ro_default", "wo_streaming", "wo_default")]
+        for r in data["vram_bw"]:
+            r["size_mib"] = 512
+            if source is not None:
+                r["profiling_source"] = source
+        for key in ("cache_sweep", "slm_bw", "compute_peaks", "gemm_bf16_xmx", "gemv_m1"):
+            for r in data[key]:
+                if source is not None:
+                    r["profiling_source"] = source
+                elif "profiling_source" in r:
+                    del r["profiling_source"]
+        return data
+
+    @staticmethod
+    def row_for(md: str, prefix: str, occurrence: int = 0) -> str:
+        matches = [ln for ln in md.splitlines() if ln.startswith(prefix)]
+        return matches[occurrence]
+
+    def test_device_source_is_qualified_and_shown_everywhere(self) -> None:
+        md = render_hardware_md.render(self.full_fixture("device"))
+        ro = self.row_for(md, "| `ro_default` |")
+        self.assertIn("**Physical GDDR read ceiling**", ro)
+        self.assertIn("`device`", ro)
+        self.assertIn("`device`", self.row_for(md, "| `read` |"))
+        self.assertIn("`device`", self.row_for(md, "| `bf16_xmx_dpas` |"))
+        self.assertIn("`device`", self.row_for(md, "| `4096x4096` | 512 |"))
+        gemv_line = self.row_for(md, "| `bf16` | `4096x4096` |")
+        self.assertIn("`device`", gemv_line)
+        cache_line = self.row_for(md, "| `4 MiB` |")
+        self.assertEqual(cache_line.count("`device`"), 2)
+
+    def test_host_fallback_never_labeled_physical_ceiling(self) -> None:
+        md = render_hardware_md.render(self.full_fixture("host_fallback"))
+        for prefix in ("| `ro_default` |", "| `wo_streaming` |"):
+            ln = self.row_for(md, prefix)
+            self.assertIn("host_fallback", ln)
+            self.assertNotIn("Physical GDDR read ceiling", ln)
+            self.assertNotIn("**Physical", ln)
+        # Host-timed numbers are still shown, honestly tagged, alongside the section's caveat.
+        self.assertIn("450.12", self.row_for(md, "| `ro_default` |"))
+        self.assertIn("host_fallback", self.row_for(md, "| `read` |"))
+        self.assertIn("host_fallback", self.row_for(md, "| `int8_xmx_dpas` |"))
+        gemm_ln = self.row_for(md, "| `4096x4096` | 512 |")
+        self.assertIn("host_fallback", gemm_ln)
+        self.assertIn("250.0", gemm_ln)
+
+    def test_unavailable_and_zero_n_suppress_numbers_and_eff_gbps_zero(self) -> None:
+        data = self.full_fixture("unavailable")
+        # Even if stale nonzero numbers remain in JSON, unavailable rows must not display them.
+        data["gemm_bf16_xmx"][0]["eff_gbps_median"] = 333.3
+        md = render_hardware_md.render(data)
+        for prefix in ("| `ro_default` |", "| `read` |", "| `bf16_xmx_dpas` |", "| `bf16` | `4096x4096` |"):
+            ln = self.row_for(md, prefix)
+            self.assertIn("unavailable", ln)
+            self.assertIn("`unavailable`", ln)
+            self.assertNotIn("Physical GDDR read ceiling", ln)
+        gemm_ln = self.row_for(md, "| `4096x4096` | 512 |")
+        self.assertIn("unavailable", gemm_ln)
+        self.assertNotIn("333.3", gemm_ln)
+        self.assertNotIn("55.20", gemm_ln)
+
+        # Explicit n == 0 GEMM rows must render unavailable for eff_gbps_median=0.0 (never "0.0").
+        data2 = self.full_fixture("device")
+        g = data2["gemm_bf16_xmx"][0]
+        g["tfs_stats"] = self.st(0.0, n=0)
+        g["ms_stats"] = self.st(0.0, n=0)
+        g["eff_gbps_median"] = 0.0
+        data2["vram_bw"].append({
+            "op": "ro_default", "size_mib": 512, "profiling_source": "device",
+            "gbps_stats": self.st(0.0, n=0),
+        })
+        md2 = render_hardware_md.render(data2)
+        gemm_ln2 = self.row_for(md2, "| `4096x4096` | 512 |")
+        self.assertEqual(gemm_ln2.count("unavailable"), 3, gemm_ln2)
+        self.assertNotIn("| 0.0 |", gemm_ln2)
+        # n == 0 ro_default at DRAM-sized size must not be a physical ceiling even with source=device.
+        ro_zero = [ln for ln in md2.splitlines()
+                   if ln.startswith("| `ro_default` |") and "unavailable" in ln]
+        self.assertTrue(ro_zero)
+        for ln in ro_zero:
+            self.assertNotIn("Physical GDDR read ceiling", ln)
+
+        # n > 0 but zero/invalid latency, missing throughput or zero derived eff_gbps -> unavailable.
+        for patch in (
+            {"ms_stats": self.st(0.0, n=4)},
+            {"tfs_stats": None},
+            {"eff_gbps_median": 0.0},
+            {"eff_gbps_median": float("nan")},
+        ):
+            with self.subTest(patch=patch):
+                d = self.full_fixture("device")
+                d["gemm_bf16_xmx"][0].update(patch)
+                ln = self.row_for(render_hardware_md.render(d), "| `4096x4096` | 512 |")
+                cols = [c.strip() for c in ln.strip("|").split("|")]
+                self.assertEqual(cols[4], "unavailable", ln)
+
+    def test_unknown_legacy_and_mixed_sources_and_legit_zero(self) -> None:
+        # Legacy missing profiling_source -> unknown; never labeled a physical ceiling, but values preserved.
+        legacy = self.full_fixture(None)
+        legacy["schema"] = "b70-hw-calibration.v1"
+        md_legacy = render_hardware_md.render(legacy)
+        ro_leg = self.row_for(md_legacy, "| `ro_default` |")
+        self.assertIn("`unknown`", ro_leg)
+        self.assertIn("450.12", ro_leg)
+        self.assertNotIn("Physical GDDR read ceiling", ro_leg)
+        self.assertIn("`unknown`", self.row_for(md_legacy, "| `read` |"))
+
+        # Mixed sources: cache ro vs rw differ; compute keeps TF/s vs TOP/s and legit measured zero (n>0).
+        mixed = self.full_fixture("device")
+        mixed["vram_bw"][0]["profiling_source"] = "host_fallback"
+        mixed["cache_sweep"][0]["profiling_source"] = "host_fallback"  # ws=4096 ro
+        mixed["compute_peaks"][0]["stats"] = self.st(0.0, n=8)
+        md_mix = render_hardware_md.render(mixed)
+        self.assertNotIn("Physical GDDR read ceiling", self.row_for(md_mix, "| `ro_default` |"))
+        self.assertIn("`host_fallback`", self.row_for(md_mix, "| `ro_default` |"))
+        c4096 = self.row_for(md_mix, "| `4 KiB` |")
+        self.assertIn("`host_fallback`", c4096)
+        self.assertIn("`device`", c4096)
+        bf16_ln = self.row_for(md_mix, "| `bf16_xmx_dpas` |")
+        int8_ln = self.row_for(md_mix, "| `int8_xmx_dpas` |")
+        self.assertIn("0.00", bf16_ln)
+        self.assertNotIn("unavailable", bf16_ln)
+        self.assertIn("`TF/s`", bf16_ln)
+        self.assertIn("`TOP/s`", int8_ln)
+        self.assertNotIn("TOP/s", bf16_ln)
+
+        # DRAM vs cache working sets: 32 MiB device ro_default is cache-sized; 256 MiB is DRAM-sized.
+        dram_vs_cache = self.full_fixture("device")
+        dram_vs_cache["vram_bw"].append({
+            "op": "ro_default", "size_mib": 32, "profiling_source": "device",
+            "gbps_stats": self.st(499.0, n=10),
+        })
+        md_dc = render_hardware_md.render(dram_vs_cache)
+        ro_256 = self.row_for(md_dc, "| `ro_default` |")
+        self.assertIn("**Physical GDDR read ceiling**", ro_256)
+        # Now with 32 MiB as max only:
+        only_small = self.full_fixture("device")
+        for r in only_small["vram_bw"]:
+            r["size_mib"] = 32
+        md_small = render_hardware_md.render(only_small)
+        self.assertNotIn("Physical GDDR read ceiling", self.row_for(md_small, "| `ro_default` |"))
+
+    def test_non_int_or_nonpositive_n_and_zero_median_not_ceilings(self) -> None:
+        for bad_n in (True, False, 1.5, "10", 0, -3):
+            with self.subTest(n=bad_n):
+                self.assertFalse(render_hardware_md.has_positive_n({"n": bad_n, "median": 10.0}))
+        self.assertTrue(render_hardware_md.has_positive_n({"n": 5, "median": 10.0}))
+        self.assertEqual(render_hardware_md.stat_text({"n": -1, "median": 12.3}), "unavailable")
+        self.assertEqual(render_hardware_md.stat_text({"n": 0, "median": 12.3}), "unavailable")
+        self.assertEqual(render_hardware_md.stat_text({"n": 4, "median": 12.3}), "12.30")
+
+        for bad_med in (0.0, -5.0):
+            data = self.full_fixture("device")
+            for r in data["vram_bw"]:
+                if r["op"] in ("ro_default", "wo_streaming"):
+                    r["gbps_stats"] = self.st(bad_med, n=8)
+            md = render_hardware_md.render(data)
+            ro = self.row_for(md, "| `ro_default` |")
+            wo = self.row_for(md, "| `wo_streaming` |")
+            self.assertNotIn("Physical GDDR read ceiling", ro)
+            self.assertNotIn("physical DRAM write ceiling reference", wo)
+            self.assertIn("not a device-measured write ceiling", wo)
+
+    def test_launch_sync_bursts_profiling_source_and_row_stat_text(self) -> None:
+        data = self.full_fixture("device")
+        data["launch_sync"]["bursts"] = [
+            {"n": 10, "profiling_source": "device",
+             "submit_us_per_k": self.st(21.2), "wall_us_per_k": self.st(21.5),
+             "gpu_kernel_dur_us": self.st(0.612), "gpu_inter_kernel_gap_us": self.st(20.125)},
+            {"n": 50, "profiling_source": "unavailable",
+             "submit_us_per_k": self.st(22.2), "wall_us_per_k": self.st(22.5),
+             "gpu_kernel_dur_us": self.st(9.99), "gpu_inter_kernel_gap_us": self.st(8.88)},
+        ]
+        md = render_hardware_md.render(data)
+        self.assertIn(
+            "| Burst N | Submit µs/kernel | Wall µs/kernel | GPU kernel µs | GPU inter-kernel gap µs | Profiling source |",
+            md,
+        )
+        b_dev = self.row_for(md, "| 10 | ")
+        self.assertEqual(b_dev, "| 10 | 21.200 | 21.500 | 0.612 | 20.125 | `device` |")
+        b_unav = self.row_for(md, "| 50 | ")
+        self.assertEqual(b_unav, "| 50 | 22.200 | 22.500 | unavailable | unavailable | `unavailable` |")
+
 if __name__ == "__main__":
     unittest.main()

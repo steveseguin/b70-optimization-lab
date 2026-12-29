@@ -37,6 +37,7 @@ OP_NOTES = {
 
 # Above this working-set size we treat measurements as DRAM-resident rather than cache-sized.
 DRAM_RESIDENT_MIN_MIB = 64
+PROFILING_SOURCES = ("device", "host_fallback", "unavailable")
 
 
 def is_num(val: Any) -> bool:
@@ -68,8 +69,8 @@ def stat_field(obj: Any, key: str) -> Any:
 
 
 def stat_text(st: Any, key: str = "median", prec: int = 2) -> str:
-    """Format one stats field; render empty (n=0) or missing stats as 'unavailable'."""
-    if isinstance(st, dict) and is_int(st.get("n")) and st["n"] == 0:
+    """Format one stats field; render empty (n<=0) or missing stats as 'unavailable'."""
+    if isinstance(st, dict) and is_int(st.get("n")) and st["n"] <= 0:
         return "unavailable"
     val = st.get(key) if isinstance(st, dict) else (st if key == "median" else None)
     out = fnum(val, prec)
@@ -119,6 +120,59 @@ def mib_budget_text(val: Any) -> str:
 def prefer_largest(rows: list[dict[str, Any]], key: str) -> Any:
     vals = [r.get(key) for r in rows if isinstance(r, dict) and is_num(r.get(key))]
     return max(vals) if vals else None
+
+
+def profiling_source_of(row: Any) -> str:
+    """Normalize a row's profiling_source to device | host_fallback | unavailable | unknown (legacy/missing)."""
+    if isinstance(row, dict) and row.get("profiling_source") in PROFILING_SOURCES:
+        return str(row["profiling_source"])
+    return "unknown"
+
+
+def has_positive_n(st: Any) -> bool:
+    """Explicit n must be an int > 0 (never bool/float/str or <= 0); legacy stats without n fall back."""
+    if isinstance(st, dict) and "n" in st:
+        n = st.get("n")
+        return is_int(n) and n > 0
+    return True
+
+
+def row_stat_text(row: dict[str, Any], st: Any, key: str = "median", prec: int = 2) -> str:
+    """Format a stat belonging to a timed row, suppressing unavailable / n=0 placeholders."""
+    if profiling_source_of(row) == "unavailable" or not has_positive_n(st):
+        return "unavailable"
+    return stat_text(st, key, prec)
+
+
+def is_device_measured_row(row: dict[str, Any], st: Any) -> bool:
+    """True only for device-timestamped rows with samples and a finite numeric median."""
+    if profiling_source_of(row) != "device" or not has_positive_n(st):
+        return False
+    m = med(st)
+    if not (is_num(m) and float(m) > 0.0):
+        return False
+    return row_stat_text(row, st, "median") not in ("unavailable", "-")
+
+
+def gemm_eff_gbps_text(row: dict[str, Any]) -> str:
+    """Derived GEMM effective GB/s is unavailable unless n>0 and latency/throughput are positive and valid."""
+    if profiling_source_of(row) == "unavailable":
+        return "unavailable"
+    ms_st = row.get("ms_stats")
+    tfs_st = row.get("tfs_stats")
+    if not has_positive_n(ms_st) or not has_positive_n(tfs_st):
+        return "unavailable"
+    ms_med = med(ms_st)
+    tfs_med = med(tfs_st)
+    eff = row.get("eff_gbps_median")
+    if not (is_num(ms_med) and float(ms_med) > 0.0):
+        return "unavailable"
+    if not (is_num(tfs_med) and float(tfs_med) > 0.0):
+        return "unavailable"
+    if not (is_num(eff) and float(eff) > 0.0):
+        return "unavailable"
+    return fnum(eff, 1)
+
 
 
 def render(data: dict[str, Any], title: str | None = None) -> str:
@@ -190,35 +244,51 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
         lines += [
             f"Measured on an idle GPU with **high-entropy PRNG incompressible fills** (`{size_mib_label(pref_size)}` working set):",
             "",
-            f"| Operation (`{size_mib_label(pref_size)}` working set) | Median GB/s | Max GB/s | Min GB/s | Interpretation |",
-            "| --- | ---: | ---: | ---: | --- |",
+            "Only `profiling_source=device` rows with `n > 0` are device-timestamped ceilings; "
+            "`host_fallback`, `unavailable` and legacy `unknown` rows are never physical DRAM read ceilings.",
+            "",
+            f"| Operation (`{size_mib_label(pref_size)}` working set) | Median GB/s | Max GB/s | Min GB/s | Profiling source | Interpretation |",
+            "| --- | ---: | ---: | ---: | --- | --- |",
         ]
         for r in primary:
             op = str(r.get("op", "?"))
             st = r.get("gbps_stats")
+            src = profiling_source_of(r)
+            measured = has_positive_n(st) and row_stat_text(r, st, "median") not in ("unavailable", "-")
             note = OP_NOTES.get(op, "")
             if op == "ro_default":
-                note = ("**Physical GDDR read ceiling** (primary reference)" if dram_sized
-                        else "Default-hint read at cache-sized working set — not a physical DRAM ceiling")
-            elif op == "wo_streaming" and not dram_sized:
-                note = "Write-only streaming at cache-sized working set — not a physical DRAM ceiling"
-            src_tag = r.get("profiling_source")
-            if isinstance(src_tag, str) and src_tag in ("host_fallback", "unavailable"):
-                note += f" (`profiling_source={src_tag}`)"
+                if dram_sized and is_device_measured_row(r, st):
+                    note = "**Physical GDDR read ceiling** (primary reference)"
+                elif not dram_sized:
+                    note = "Default-hint read at cache-sized working set — not a physical DRAM ceiling"
+                else:
+                    note = (f"Default-hint read at DRAM-sized working set — NOT a device-measured ceiling "
+                            f"(profiling_source={src}, samples {'present' if measured else 'unavailable'})")
+            elif op == "wo_streaming":
+                if not dram_sized:
+                    note = "Write-only streaming at cache-sized working set — not a physical DRAM ceiling"
+                elif not (src == "device" and measured and is_num(med(st)) and float(med(st)) > 0.0):
+                    note = f"Write-only streaming (not a device-measured write ceiling; profiling_source={src})"
+            if op == "wo_default" and not measured:
+                note = "L2 coalescing artifact — NOT a DRAM write ceiling (no valid timed samples)"
             lines.append(
-                f"| `{op}` | **{stat_text(st, 'median', 2)}** | {stat_text(st, 'max', 2)} | "
-                f"{stat_text(st, 'min', 2)} | {note} |"
+                f"| `{op}` | **{row_stat_text(r, st, 'median', 2)}** | {row_stat_text(r, st, 'max', 2)} | "
+                f"{row_stat_text(r, st, 'min', 2)} | `{src}` | {note} |"
             )
         other_sizes = sorted({r.get("size_mib") for r in vram_rows
                               if is_num(r.get("size_mib")) and r.get("size_mib") != pref_size})
         for sz in other_sizes:
             by_op = {str(r.get("op")): r for r in vram_rows if is_num(r.get("size_mib")) and r.get("size_mib") == sz}
-            ro = stat_text(by_op.get("ro_default", {}).get("gbps_stats"))
-            wo = stat_text(by_op.get("wo_streaming", {}).get("gbps_stats"))
-            cp = stat_text(by_op.get("copy_default", {}).get("gbps_stats"))
+
+            def cross(op_name: str) -> str:
+                row = by_op.get(op_name)
+                if row is None:
+                    return "unavailable"
+                return f"{row_stat_text(row, row.get('gbps_stats'))} (`{profiling_source_of(row)}`)"
+
             lines.append(
-                f"\nCross-check at `{size_mib_label(sz)}`: `ro_default` {ro} GB/s, "
-                f"`wo_streaming` {wo} GB/s, `copy_default` {cp} GB/s."
+                f"\nCross-check at `{size_mib_label(sz)}`: `ro_default` {cross('ro_default')} GB/s, "
+                f"`wo_streaming` {cross('wo_streaming')} GB/s, `copy_default` {cross('copy_default')} GB/s."
             )
     else:
         lines.append("_Not measured (vram section not selected)._")
@@ -254,12 +324,20 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
             if is_int(ws):
                 by_ws.setdefault(ws, {})[str(r.get("mode"))] = r
         if by_ws:
-            lines += ["| Working set | Read-only median GB/s | Read-write median GB/s |", "| --- | ---: | ---: |"]
+            lines += [
+                "| Working set | Read-only median GB/s | RO profiling_source | Read-write median GB/s | RW profiling_source |",
+                "| --- | ---: | --- | ---: | --- |",
+            ]
             for ws in sorted(by_ws):
                 entry = by_ws[ws]
+                ro_r = entry.get("ro", {})
+                rw_r = entry.get("rw", {})
+                ro_src = profiling_source_of(ro_r) if ro_r else "unavailable"
+                rw_src = profiling_source_of(rw_r) if rw_r else "unavailable"
+                ro_val = row_stat_text(ro_r, ro_r.get("gbps_stats")) if ro_r else "unavailable"
+                rw_val = row_stat_text(rw_r, rw_r.get("gbps_stats")) if rw_r else "unavailable"
                 lines.append(
-                    f"| `{ws_label(ws)}` | {stat_text(entry.get('ro', {}).get('gbps_stats'))} | "
-                    f"{stat_text(entry.get('rw', {}).get('gbps_stats'))} |"
+                    f"| `{ws_label(ws)}` | {ro_val} | `{ro_src}` | {rw_val} | `{rw_src}` |"
                 )
             lines.append("")
         else:
@@ -267,10 +345,14 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
     else:
         lines += ["_Cache sweep not measured._", ""]
     if slm_rows:
-        lines += ["| SLM mode | Median TB/s | Max TB/s | Min TB/s |", "| --- | ---: | ---: | ---: |"]
+        lines += ["| SLM mode | Median TB/s | Max TB/s | Min TB/s | Profiling source |", "| --- | ---: | ---: | ---: | --- |"]
         for r in slm_rows:
             st = r.get("tbps_stats")
-            lines.append(f"| `{r.get('mode', '?')}` | **{stat_text(st, 'median', 3)}** | {stat_text(st, 'max', 3)} | {stat_text(st, 'min', 3)} |")
+            lines.append(
+                f"| `{r.get('mode', '?')}` | **{row_stat_text(r, st, 'median', 3)}** | "
+                f"{row_stat_text(r, st, 'max', 3)} | {row_stat_text(r, st, 'min', 3)} | "
+                f"`{profiling_source_of(r)}` |"
+            )
     elif data.get("schema") == "b70-hw-calibration.v1":
         lines.append("_SLM bandwidth unavailable in source._")
     else:
@@ -282,12 +364,22 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
     peaks = [r for r in peaks if isinstance(r, dict)]
     lines += ["## 4. Compute Peaks, GEMM & GEMV", ""]
     if peaks:
-        lines += ["| Compute engine / kernel | Peak median | Max | Unit |", "| --- | ---: | ---: | --- |"]
+        lines += [
+            "| Compute engine / kernel | Peak median | Max | Unit | Profiling source |",
+            "| --- | ---: | ---: | --- | --- |",
+        ]
         for r in peaks:
             st = r.get("stats")
             unit = str(r.get("unit", ""))
-            lines.append(f"| `{r.get('name', '?')}` | **{stat_text(st, 'median', 2)}** | {stat_text(st, 'max', 2)} | `{unit}` |")
-        lines.append("\nPeak units are reported per row (`TF/s` and `TOP/s` are distinct and must never be mixed or summed).")
+            lines.append(
+                f"| `{r.get('name', '?')}` | **{row_stat_text(r, st, 'median', 2)}** | "
+                f"{row_stat_text(r, st, 'max', 2)} | `{unit}` | `{profiling_source_of(r)}` |"
+            )
+        lines.append(
+            "\nPeak units are reported per row (`TF/s` and `TOP/s` are distinct and must never be mixed or summed). "
+            "Only `profiling_source=device` rows with `n > 0` are device-measured peaks; `host_fallback` rows use "
+            "host wall time, `unknown` rows are legacy/untagged, and `unavailable`/`n=0` rows have no measurement."
+        )
     else:
         lines.append("_Compute peaks not measured._")
     lines.append("")
@@ -298,14 +390,15 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
         lines += [
             "Unstaged memory-backed BF16 XMX GEMM baseline (`MT=2, NT=2`, lower-bound reference — not tuned Arcane kernels):",
             "",
-            "| Shape (`N×K`) | M | Median latency (ms) | Median TF/s | Effective GB/s |",
-            "| --- | ---: | ---: | ---: | ---: |",
+            "| Shape (`N×K`) | M | Median latency (ms) | Median TF/s | Effective GB/s | Profiling source |",
+            "| --- | ---: | ---: | ---: | ---: | --- |",
         ]
         for r in gemm_rows:
             m_val = r.get("M") if not isinstance(r.get("M"), bool) else "-"
             lines.append(
-                f"| `{r.get('shape', '?')}` | {m_val} | {stat_text(r.get('ms_stats'), 'median', 4)} | "
-                f"{stat_text(r.get('tfs_stats'), 'median', 2)} | {fnum(r.get('eff_gbps_median'), 1)} |"
+                f"| `{r.get('shape', '?')}` | {m_val} | {row_stat_text(r, r.get('ms_stats'), 'median', 4)} | "
+                f"{row_stat_text(r, r.get('tfs_stats'), 'median', 2)} | {gemm_eff_gbps_text(r)} | "
+                f"`{profiling_source_of(r)}` |"
             )
         lines.append("")
 
@@ -315,13 +408,14 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
         lines += [
             "Naive `M=1` one-thread-per-row GEMV baseline (cold L2 via 128 MiB flush where budget allows):",
             "",
-            "| Dtype | Shape (`N×K`) | Median GB/s | Median µs |",
-            "| --- | --- | ---: | ---: |",
+            "| Dtype | Shape (`N×K`) | Median GB/s | Median µs | Profiling source |",
+            "| --- | --- | ---: | ---: | --- |",
         ]
         for r in gemv_rows:
             lines.append(
-                f"| `{r.get('dtype', '?')}` | `{r.get('shape', '?')}` | {stat_text(r.get('gbps_stats'), 'median', 1)} | "
-                f"{stat_text(r.get('us_stats'), 'median', 1)} |"
+                f"| `{r.get('dtype', '?')}` | `{r.get('shape', '?')}` | "
+                f"{row_stat_text(r, r.get('gbps_stats'), 'median', 1)} | "
+                f"{row_stat_text(r, r.get('us_stats'), 'median', 1)} | `{profiling_source_of(r)}` |"
             )
         lines.append("")
 
@@ -345,15 +439,20 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
         lines.append("")
         bursts = ls.get("bursts") if isinstance(ls.get("bursts"), list) else []
         if bursts:
-            lines += ["| Burst N | Submit µs/kernel | Wall µs/kernel | GPU kernel µs | GPU inter-kernel gap µs |", "| ---: | ---: | ---: | ---: | ---: |"]
+            lines += [
+                "| Burst N | Submit µs/kernel | Wall µs/kernel | GPU kernel µs | GPU inter-kernel gap µs | Profiling source |",
+                "| ---: | ---: | ---: | ---: | ---: | --- |",
+            ]
             for b in bursts:
                 if not isinstance(b, dict):
                     continue
                 bn = b.get("n") if not isinstance(b.get("n"), bool) else "-"
                 lines.append(
                     f"| {bn} | {stat_text(b.get('submit_us_per_k'), 'median', 3)} | "
-                    f"{stat_text(b.get('wall_us_per_k'), 'median', 3)} | {stat_text(b.get('gpu_kernel_dur_us'), 'median', 3)} | "
-                    f"{stat_text(b.get('gpu_inter_kernel_gap_us'), 'median', 3)} |"
+                    f"{stat_text(b.get('wall_us_per_k'), 'median', 3)} | "
+                    f"{row_stat_text(b, b.get('gpu_kernel_dur_us'), 'median', 3)} | "
+                    f"{row_stat_text(b, b.get('gpu_inter_kernel_gap_us'), 'median', 3)} | "
+                    f"`{profiling_source_of(b)}` |"
                 )
             lines.append("")
     else:

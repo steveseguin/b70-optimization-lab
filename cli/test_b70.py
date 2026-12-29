@@ -4451,7 +4451,13 @@ class TestArcaneV21Catalog(unittest.TestCase):
                 "architectures": ["DFlash2DraftModel"],
                 "block_size": 8,
                 "hidden_size": 2048,
+                "intermediate_size": 6144,
                 "num_hidden_layers": 5,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "vocab_size": 248320,
+                "sliding_window": 2048,
                 "dflash_config": {
                     "target_layer_ids": [19, 23, 27, 31, 35],
                     "mask_token_id": 248077,
@@ -5134,6 +5140,253 @@ class TestWave21QUnslothDsv41(unittest.TestCase):
             )
             self.assertNotIn("DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file", dl_files)
             self.assertEqual(pulled.ple_path, str(spaced_ple))
+
+
+class TestVramCapPlannerWave64(unittest.TestCase):
+    """Wave-64 #719: native-parity VRAM cap parsing, precedence and capped fit budgets."""
+
+    def setUp(self):
+        from b70_cli import gpu_profiles
+        self.gpu_profiles = gpu_profiles
+        # Isolate from any ambient VRAM cap variables in the test runner's environment.
+        names = ("B70_VRAM_CAP_MIB", "B70_DSV41_VRAM_CAP_MIB")
+        saved = {k: os.environ.pop(k) for k in names if k in os.environ}
+
+        def restore_env():
+            for k in names:
+                os.environ.pop(k, None)
+            os.environ.update(saved)
+
+        self.addCleanup(restore_env)
+
+    def gpu(self, idx: int, key: str = "b70") -> hardware.GpuInfo:
+        p = self.gpu_profiles.GPU_PROFILES[key]
+        return hardware.GpuInfo(
+            idx, f"0000:{idx + 1:02x}:00.0", "0x8086", f"0x{p.pci_ids[0]:04x}",
+            p.name, key == "b70", float(p.assumed_vram_gib),
+        )
+
+    def entry(self, *, dsv41: bool = False, tp: bool = True) -> catalog.ModelEntry:
+        if dsv41:
+            return catalog.ModelEntry(
+                id="deepseek-v4.1-flash-1214", name="DeepSeek-V4.1-Flash-1214", tier=1,
+                engine="b70-universal", architecture="deepseek41", local_path=None,
+                size_bytes=150 * 1024**3,
+            )
+        return catalog.ModelEntry(
+            id="fixture-tp" if tp else "fixture-single", name="Fixture Model", tier=1,
+            engine="b70-universal", architecture="qwen35" if tp else "llama",
+            local_path=None, size_bytes=20 * 1024**3,
+        )
+
+    def estimate(self, entry, gpus, env: dict[str, str], **opt_kwargs):
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=gpus), \
+                mock.patch.dict(os.environ, env, clear=False):
+            for k in ("B70_VRAM_CAP_MIB", "B70_DSV41_VRAM_CAP_MIB"):
+                if k not in env:
+                    os.environ.pop(k, None)
+            return planner.estimate_model_info(entry, planner.LaunchOptions(**opt_kwargs))
+
+    def test_uncapped_and_scalar_caps_on_b70_b50_b60(self):
+        expectations = {
+            # key: (phys_total, phys_safe, phys_hard, cap16384_safe_hard, cap24576_total_safe_hard)
+            "b70": (32.0, 28.0, 31.5, (16.0, 15.5, 15.5), (24.0, 23.5, 23.5)),
+            "b60": (24.0, 21.0, 23.5, (16.0, 15.5, 15.5), (24.0, 21.0, 23.5)),
+            "b50": (16.0, 14.0, 15.5, (16.0, 14.0, 15.5), (16.0, 14.0, 15.5)),
+        }
+        for key, (pt, ps, ph, c16, c24) in expectations.items():
+            for dsv41 in (False, True):
+                with self.subTest(sku=key, dsv41=dsv41):
+                    gpus = [self.gpu(i, key) for i in range(6)]
+                    entry = self.entry(dsv41=dsv41)
+                    base = self.estimate(entry, gpus, {}, cards=list(range(6)))
+                    self.assertIsNone(base["vram_cap_mib_per_rank"])
+                    self.assertAlmostEqual(base["capacity_per_rank_gib"], pt)
+                    self.assertAlmostEqual(base["safe_budget_per_rank_gib"], ps)
+                    self.assertAlmostEqual(base["hard_budget_per_rank_gib"], ph)
+                    self.assertEqual(base["gpu_profile"], key)
+
+                    for cap_val, exp in (("16384", c16), ("24576", c24), ("0016384", c16)):
+                        info = self.estimate(entry, gpus, {"B70_VRAM_CAP_MIB": cap_val}, cards=list(range(6)))
+                        et, es, eh = exp
+                        self.assertEqual(info["gpu_profile"], key)
+                        self.assertAlmostEqual(info["capacity_per_rank_gib"], et)
+                        self.assertAlmostEqual(info["safe_budget_per_rank_gib"], es)
+                        self.assertAlmostEqual(info["hard_budget_per_rank_gib"], eh)
+                        self.assertAlmostEqual(info["physical_capacity_per_rank_gib"], pt)
+                        n_sel = 6 if dsv41 else 4
+                        self.assertEqual(info["selected_gpu_safe_budgets_gib"], [es] * n_sel)
+                        self.assertEqual(info["selected_gpu_hard_budgets_gib"], [eh] * n_sel)
+                        self.assertTrue(any("VRAM cap active" in w for w in info["warnings"]))
+                        if int(cap_val) / 1024.0 > pt:
+                            self.assertTrue(any("exceeds physical VRAM" in w for w in info["warnings"]))
+
+    def test_vector_cap_rank_order_with_reordered_cards(self):
+        # Physical card 0 = B50 (16 GiB), card 1 = B70 (32 GiB); --cards 1,0 selects [B70, B50].
+        gpus = [self.gpu(0, "b50"), self.gpu(1, "b70")]
+        entry = self.entry(tp=True)
+        info = self.estimate(entry, gpus, {"B70_VRAM_CAP_MIB": "32768,16384"}, cards=[1, 0])
+        self.assertEqual(info["cards"], [1, 0])
+        # Rank 0 (card 1, B70) gets 32768 -> safe stays 28.0; rank 1 (card 0, B50) gets 16384 -> safe 14.0.
+        self.assertEqual(info["vram_cap_mib_per_rank"], [32768, 16384])
+        self.assertEqual(info["selected_gpu_safe_budgets_gib"], [28.0, 14.0])
+        self.assertEqual(info["selected_gpu_hard_budgets_gib"], [31.5, 15.5])
+        self.assertAlmostEqual(info["safe_budget_per_rank_gib"], 14.0)
+        self.assertAlmostEqual(info["hard_budget_per_rank_gib"], 15.5)
+
+        swapped = self.estimate(entry, gpus, {"B70_VRAM_CAP_MIB": "16384,32768"}, cards=[1, 0])
+        # Rank 0 (B70) capped to 16 -> 15.5 safe; rank 1 (B50) cap 32 >= phys -> safe 14.0.
+        self.assertEqual(swapped["selected_gpu_safe_budgets_gib"], [15.5, 14.0])
+        self.assertEqual(swapped["selected_gpu_hard_budgets_gib"], [15.5, 15.5])
+
+    def test_above_physical_cap_clamps_and_preserves_labels(self):
+        gpus = [self.gpu(i, "b60") for i in range(2)]
+        info = self.estimate(self.entry(), gpus, {"B70_VRAM_CAP_MIB": "65536"}, cards=[0, 1])
+        self.assertEqual(info["gpu_profile"], "b60")
+        self.assertIn("B60", " ".join(info["warnings"]))
+        self.assertAlmostEqual(info["capacity_per_rank_gib"], 24.0)
+        self.assertAlmostEqual(info["physical_capacity_per_rank_gib"], 24.0)
+        self.assertAlmostEqual(info["safe_budget_per_rank_gib"], 21.0)
+        self.assertAlmostEqual(info["hard_budget_per_rank_gib"], 23.5)
+        self.assertTrue(any("exceeds physical VRAM" in w and "clamped" in w for w in info["warnings"]))
+
+        # Offline (no detected devices) also honors caps and keeps the B70 hardware label.
+        off = self.estimate(self.entry(), [], {"B70_VRAM_CAP_MIB": "16384"}, cards=[0])
+        self.assertEqual(off["gpu_profile"], "b70")
+        self.assertAlmostEqual(off["safe_budget_per_rank_gib"], 15.5)
+        self.assertAlmostEqual(off["capacity_per_rank_gib"], 16.0)
+
+    def test_strict_invalid_cap_tokens_and_counts_raise_valueerror(self):
+        bad_values = [
+            "0", "00", "16777217", "4294967296", "99999999999999999999999", "+16384", "-1", "-16384",
+            " ", " 16384", "16384 ", "16384\n", "\t16384", "16384MiB", "16k", "abc", "0x4000", "1e4",
+            "16384.5", ",", ",,", "16384,", ",16384", "16384,,16384", "16384, 16384", "16384,0",
+            "16384;16384", "16384,16384,", "١٦٣٨٤",
+        ]
+        entry_ds = self.entry(dsv41=True)
+        entry_tp = self.entry(tp=True)
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=[]):
+            for bad in bad_values:
+                for env_name in ("B70_VRAM_CAP_MIB", "B70_DSV41_VRAM_CAP_MIB"):
+                    with self.subTest(bad=bad, env=env_name):
+                        with mock.patch.dict(os.environ, {env_name: bad}, clear=True):
+                            with self.assertRaises(ValueError):
+                                planner.estimate_model_info(entry_ds, planner.LaunchOptions(cards=[0, 1]))
+                            if env_name == "B70_VRAM_CAP_MIB":
+                                with self.assertRaises(ValueError):
+                                    planner.estimate_model_info(entry_tp, planner.LaunchOptions(cards=[0, 1]))
+                                with self.assertRaises(ValueError):
+                                    planner._dsv41_may_stream_1214(
+                                        entry_ds, planner.LaunchOptions(), 6, 10 * 1024**3, cards=list(range(6)))
+
+            for bad_count in ("16384,24576", "1,2,3"):
+                with mock.patch.dict(os.environ, {"B70_VRAM_CAP_MIB": bad_count}, clear=True):
+                    with self.assertRaises(ValueError):
+                        planner.estimate_model_info(entry_tp, planner.LaunchOptions(cards=[0, 1, 2, 3]))
+
+        # Direct parser checks: rank count bounds, unset/empty, list cardinality, leading zeros.
+        self.assertIsNone(planner._parse_vram_cap_mib(None, 0))
+        self.assertIsNone(planner._parse_vram_cap_mib("", 99))
+        self.assertEqual(planner._parse_vram_cap_mib("0016384", 3), [16384] * 3)
+        self.assertEqual(planner._parse_vram_cap_mib("16777216", 1), [16777216])
+        for ranks in (0, 9, -1, True):
+            with self.assertRaises(ValueError):
+                planner._parse_vram_cap_mib("16384", ranks)
+        with self.assertRaises(ValueError):
+            planner._parse_vram_cap_mib("16384,16384", 1)
+
+    def test_dual_cap_precedence_and_cross_validation(self):
+        entry = self.entry(dsv41=True)
+        gpus = [self.gpu(i, "b70") for i in range(6)]
+        info = self.estimate(
+            entry, gpus,
+            {"B70_DSV41_VRAM_CAP_MIB": "12288", "B70_VRAM_CAP_MIB": "16384"},
+            cards=list(range(6)),
+        )
+        self.assertEqual(info["vram_cap_env"], "B70_DSV41_VRAM_CAP_MIB")
+        self.assertAlmostEqual(info["capacity_per_rank_gib"], 12.0)
+        self.assertAlmostEqual(info["safe_budget_per_rank_gib"], 11.5)
+        self.assertTrue(any("overrides B70_VRAM_CAP_MIB" in w for w in info["warnings"]))
+
+        # Universal alone applies to DeepSeek-V4.1 when DS-specific var is unset.
+        uni_only = self.estimate(entry, gpus, {"B70_VRAM_CAP_MIB": "16384"}, cards=list(range(6)))
+        self.assertEqual(uni_only["vram_cap_env"], "B70_VRAM_CAP_MIB")
+        self.assertAlmostEqual(uni_only["safe_budget_per_rank_gib"], 15.5)
+
+        # Invalid loser must still raise, never fall back to uncapped or to the winner.
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=gpus):
+            for env in (
+                {"B70_DSV41_VRAM_CAP_MIB": "12288", "B70_VRAM_CAP_MIB": "16384,"},
+                {"B70_DSV41_VRAM_CAP_MIB": "12288", "B70_VRAM_CAP_MIB": "1,2"},
+                {"B70_DSV41_VRAM_CAP_MIB": "12288x", "B70_VRAM_CAP_MIB": "16384"},
+                {"B70_DSV41_VRAM_CAP_MIB": "bad", "B70_VRAM_CAP_MIB": "worse"},
+            ):
+                with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                    with self.assertRaises(ValueError):
+                        planner.estimate_model_info(entry, planner.LaunchOptions(cards=list(range(6))))
+                    with self.assertRaises(ValueError):
+                        planner._dsv41_may_stream_1214(
+                            entry, planner.LaunchOptions(), 6, 10 * 1024**3, cards=list(range(6)))
+
+        # Non-DeepSeek models honor universal cap and do not read the DS-specific variable.
+        non_ds = self.estimate(
+            self.entry(tp=True), gpus[:2],
+            {"B70_DSV41_VRAM_CAP_MIB": "not-a-cap", "B70_VRAM_CAP_MIB": "16384"},
+            cards=[0, 1],
+        )
+        self.assertEqual(non_ds["vram_cap_env"], "B70_VRAM_CAP_MIB")
+        self.assertAlmostEqual(non_ds["safe_budget_per_rank_gib"], 15.5)
+
+    def test_streaming_decision_uses_effective_capped_budgets(self):
+        entry = self.entry(dsv41=True)
+        opts = planner.LaunchOptions()
+        gib = 1024**3
+        b70s = [self.gpu(i, "b70") for i in range(6)]
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=b70s), \
+                mock.patch.dict(os.environ, {"B70_DSV41_TIER0_MAX_MIB": ""}, clear=True):
+            self.assertFalse(planner._dsv41_may_stream_1214(entry, opts, 6, 150 * gib, cards=list(range(6))))
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=b70s), \
+                mock.patch.dict(os.environ, {"B70_VRAM_CAP_MIB": "16384", "B70_DSV41_TIER0_MAX_MIB": ""}, clear=True):
+            self.assertTrue(planner._dsv41_may_stream_1214(entry, opts, 6, 150 * gib, cards=list(range(6))))
+        # DS cap 24576 overrides universal 16384: 6 x 23.5 = 141 GiB < 150 GiB -> still streams;
+        # 6 x 23.5 = 141 GiB > 130 GiB -> does not stream at 130 GiB.
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=b70s), \
+                mock.patch.dict(os.environ, {"B70_DSV41_VRAM_CAP_MIB": "24576", "B70_VRAM_CAP_MIB": "16384",
+                                             "B70_DSV41_TIER0_MAX_MIB": ""}, clear=True):
+            self.assertFalse(planner._dsv41_may_stream_1214(entry, opts, 6, 130 * gib, cards=list(range(6))))
+            self.assertTrue(planner._dsv41_may_stream_1214(entry, opts, 6, 150 * gib, cards=list(range(6))))
+        # Reordered --cards on asymmetric [B50, B70*5] with vector cap in rank order:
+        # cards=[1,0,2,3,4,5] puts B70 (card 1) on rank 0 and B50 (card 0) on rank 1.
+        mixed = [self.gpu(0, "b50")] + [self.gpu(i, "b70") for i in range(1, 6)]
+        cards = [1, 0, 2, 3, 4, 5]
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=mixed), \
+                mock.patch.dict(os.environ, {"B70_DSV41_VRAM_CAP_MIB": "16384,32768,32768,32768,32768,32768",
+                                             "B70_DSV41_TIER0_MAX_MIB": ""}, clear=True):
+            # Rank budgets: min(28, 15.5)=15.5 on B70 rank 0 + 14.0 on B50 rank 1 + 4*28 = 141.5 < 145 -> streams.
+            self.assertTrue(planner._dsv41_may_stream_1214(entry, opts, 6, 145 * gib, cards=cards))
+        with mock.patch.object(planner, "detect_intel_gpus", return_value=mixed), \
+                mock.patch.dict(os.environ, {"B70_DSV41_VRAM_CAP_MIB": "32768,16384,32768,32768,32768,32768",
+                                             "B70_DSV41_TIER0_MAX_MIB": ""}, clear=True):
+            # Swapped caps: 28.0 on B70 rank 0 + min(14, 15.5)=14.0 on B50 rank 1 + 4*28 = 154.0 > 145 -> fits.
+            self.assertFalse(planner._dsv41_may_stream_1214(entry, opts, 6, 145 * gib, cards=cards))
+
+    def test_cap_guards_missing_card_and_zero_vram(self):
+        entry = self.entry(tp=True)
+        # Missing requested card: physical capacity is unknown (0), so no "physical 0 GiB" cap warning.
+        missing = self.estimate(
+            entry, [self.gpu(0, "b70")], {"B70_VRAM_CAP_MIB": "65536"}, cards=[1],
+        )
+        self.assertIsNone(missing["physical_capacity_per_rank_gib"])
+        self.assertEqual(missing["safe_budget_per_rank_gib"], 0)
+        self.assertFalse(any("exceeds physical VRAM" in w for w in missing["warnings"]))
+
+        # Detected discrete GPU reporting 0 GiB must keep effective capacity at 0 under a cap.
+        zero_gpu = self.gpu(0, "b70")
+        zero_gpu.vram_gib = 0.0
+        zero = self.estimate(entry, [zero_gpu], {"B70_VRAM_CAP_MIB": "16384"}, cards=[0])
+        self.assertEqual(zero["capacity_per_rank_gib"] or 0, 0)
+        self.assertEqual(zero["safe_budget_per_rank_gib"] or 0, 0)
+        self.assertTrue(any("Using effective capacity 0.00 GiB" in w for w in zero["warnings"]))
 
 
 if __name__ == "__main__":

@@ -197,6 +197,86 @@ def _gpu_is_supported_arc(g: Any) -> bool:
     return bool(getattr(g, "is_b70", False) or getattr(g, "is_supported_arc", False) is True)
 
 
+MAX_VRAM_CAP_MIB = 1 << 24  # 16 TiB; matches b70::kMaxVramCapMib
+MAX_VRAM_CAP_RANKS = 8
+_UNIVERSAL_VRAM_CAP_ENV = "B70_VRAM_CAP_MIB"
+_DSV41_VRAM_CAP_ENV = "B70_DSV41_VRAM_CAP_MIB"
+
+
+def _parse_vram_cap_mib(
+    raw: str | None, ranks: int, env_name: str = _UNIVERSAL_VRAM_CAP_ENV,
+) -> list[int] | None:
+    """Strict mirror of b70::parse_vram_cap_mib (arcane/include/runtime/device.hpp).
+
+    Unset or exactly "" means no cap (None). Non-empty values must be ASCII decimal positive
+    integer MiB tokens in [1, 16777216], separated by commas with no spaces or empty tokens,
+    with count 1 (replicated) or exactly `ranks` (where ranks is in [1, 8]). Index r is rank r.
+    """
+    if raw is None or raw == "":
+        return None
+    if isinstance(ranks, bool) or not isinstance(ranks, int) or not 1 <= ranks <= MAX_VRAM_CAP_RANKS:
+        raise ValueError(f"{env_name}: rank count outside [1, {MAX_VRAM_CAP_RANKS}]")
+    caps: list[int] = []
+    for tok in raw.split(","):
+        if not tok or not tok.isascii() or not tok.isdigit():
+            raise ValueError(f"{env_name}: '{tok}' is not a MiB count in [1, {MAX_VRAM_CAP_MIB}]")
+        value = int(tok)
+        if value < 1 or value > MAX_VRAM_CAP_MIB:
+            raise ValueError(f"{env_name}: '{tok}' is not a MiB count in [1, {MAX_VRAM_CAP_MIB}]")
+        caps.append(value)
+    if len(caps) != 1 and len(caps) != ranks:
+        raise ValueError(f"{env_name}: {len(caps)} values for {ranks} ranks (give 1 or {ranks})")
+    if len(caps) == 1:
+        caps = caps * ranks
+    return caps
+
+
+def _resolve_vram_caps_mib(ranks: int, *, deepseek: bool) -> dict[str, Any]:
+    """Resolve VRAM cap env vars with native precedence (resolve_dsv41_vram_caps).
+
+    For DeepSeek-V4.1 BOTH B70_DSV41_VRAM_CAP_MIB and B70_VRAM_CAP_MIB are validated when set,
+    even when the DeepSeek-specific cap wins, so a typo never falls back to an uncapped fit.
+    """
+    if deepseek:
+        ds_caps = _parse_vram_cap_mib(
+            os.environ.get(_DSV41_VRAM_CAP_ENV), ranks, _DSV41_VRAM_CAP_ENV)
+        uni_caps = _parse_vram_cap_mib(
+            os.environ.get(_UNIVERSAL_VRAM_CAP_ENV), ranks, _UNIVERSAL_VRAM_CAP_ENV)
+        if ds_caps is not None:
+            return {
+                "caps": ds_caps, "env_var": _DSV41_VRAM_CAP_ENV,
+                "overrides": uni_caps is not None, "from_universal": False,
+            }
+        return {
+            "caps": uni_caps,
+            "env_var": _UNIVERSAL_VRAM_CAP_ENV if uni_caps is not None else None,
+            "overrides": False, "from_universal": uni_caps is not None,
+        }
+    uni_caps = _parse_vram_cap_mib(os.environ.get(_UNIVERSAL_VRAM_CAP_ENV), ranks, _UNIVERSAL_VRAM_CAP_ENV)
+    return {
+        "caps": uni_caps,
+        "env_var": _UNIVERSAL_VRAM_CAP_ENV if uni_caps is not None else None,
+        "overrides": False, "from_universal": uni_caps is not None,
+    }
+
+
+def _apply_vram_cap_budgets_gib(
+    phys_total_gib: float, phys_safe_gib: float, phys_hard_gib: float, cap_mib: int | None,
+) -> tuple[float, float, float]:
+    """Return (eff_total_gib, eff_safe_gib, eff_hard_gib) with DeviceContext's 512 MiB reserve.
+
+    Uncapped budgets are returned unchanged. Effective total is min(phys_total, cap/1024),
+    hard budget is min(phys_hard, max(0, cap/1024 - 0.5)), and safe budget is min(phys_safe, eff_hard).
+    """
+    if cap_mib is None:
+        return phys_total_gib, phys_safe_gib, phys_hard_gib
+    cap_gib = cap_mib / 1024.0
+    eff_total = min(phys_total_gib, cap_gib)
+    eff_hard = min(phys_hard_gib, max(0.0, cap_gib - HARD_VRAM_RESERVE_GIB))
+    eff_safe = min(phys_safe_gib, eff_hard)
+    return eff_total, eff_safe, eff_hard
+
+
 def _selected_rank_safe_budgets_gib(ranks: int, cards: Sequence[int] | None = None) -> list[float]:
     """Per-rank safe VRAM budgets (GiB) from the selected GPUs' profiles/capacities.
 
@@ -241,17 +321,12 @@ def _dsv41_may_stream_1214(
     # Honor B70_DSV41_VRAM_CAP_MIB / B70_VRAM_CAP_MIB when set so simulated smaller rigs
     # (e.g. 6x B60 on 6x B70s) predict offload and disable unsafe auto-DSpark in Lossless mode.
     raw_budgets = _selected_rank_safe_budgets_gib(ranks, cards)
-    cap_env = (os.environ.get("B70_DSV41_VRAM_CAP_MIB", "").strip()
-               or os.environ.get("B70_VRAM_CAP_MIB", "").strip())
-    if cap_env:
-        try:
-            vals = [int(tok) for tok in cap_env.split(",")]
-            if len(vals) == 1 and vals[0] > 0:
-                vals = vals * max(0, ranks)
-            if len(vals) == ranks and all(v > 0 for v in vals):
-                raw_budgets = [min(b, max(0.0, (v / 1024.0) - 0.5)) for b, v in zip(raw_budgets, vals)]
-        except ValueError:
-            pass
+    caps_mib = _resolve_vram_caps_mib(ranks, deepseek=True)["caps"]
+    if caps_mib is not None:
+        raw_budgets = [
+            min(b, max(0.0, m / 1024.0 - HARD_VRAM_RESERVE_GIB))
+            for b, m in zip(raw_budgets, caps_mib)
+        ]
     budget = sum(raw_budgets) * _GIB
     cap = os.environ.get("B70_DSV41_TIER0_MAX_MIB", "").strip()
     return (ranks < DEEPSEEK41_EP_CARDS or (weights is not None and weights > budget)
@@ -3160,6 +3235,28 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     # EP requires independent device memory on every selected rank.
     if dsv41 and any(g.profile.shared_memory for g in group):
         raise ValueError("DeepSeek-V4.1-Flash needs discrete GPU memory pools. A shared-memory GPU cannot supply them")
+    # Strict native VRAM cap resolution: invalid syntax in any honored variable raises ValueError.
+    if opts.cards:
+        cap_ranks = max(1, len(chosen))
+    elif opts.gpus:
+        cap_ranks = opts.gpus
+    elif dsv41:
+        cap_ranks = min(len(group), DEEPSEEK41_EP_CARDS) or DEEPSEEK41_EP_CARDS
+    else:
+        cap_ranks = min(len(group), 4) or 1
+    cap_info = _resolve_vram_caps_mib(cap_ranks, deepseek=dsv41)
+    caps_mib: list[int] | None = cap_info["caps"]
+
+    def cap_for_rank(r: int) -> int | None:
+        return caps_mib[r] if caps_mib is not None and r < len(caps_mib) else None
+
+    def capped_gpu_budgets(g: Any, avail_ram: float, m: int | None) -> tuple[float, float, float]:
+        shared = bool(g.profile.shared_memory)
+        phys_safe = float(g.safe_vram_gib(avail_ram))
+        phys_hard = float(g.hard_vram_gib(avail_ram))
+        phys_total = phys_safe if shared else float(g.vram_gib or 0.0)
+        return _apply_vram_cap_budgets_gib(phys_total, phys_safe, phys_hard, m)
+
     ram = 0
     free = [g.index for g in group if not g.busy]
     hard_budget = 0.0
@@ -3197,6 +3294,53 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             notes.append("Shared memory. Capacity is the conservative host RAM budget.")
         if profile.key == "a770":
             notes.append("A770 PCI ID covers 8 and 16 GiB. Assuming 8 GiB until capacity is known.")
+    physical_capacity = capacity
+    if caps_mib is not None:
+        if group and selected_safe_budgets:
+            n_active = max(1, min(cap_ranks, len(group)))
+            eff = [capped_gpu_budgets(group[r], ram, cap_for_rank(r)) for r in range(n_active)]
+            capacity = eff[0][0] if profile.shared_memory else min(t[0] for t in eff)
+            selected_safe_budgets = [t[1] for t in eff]
+            selected_hard_budgets = [t[2] for t in eff]
+            budget = min(selected_safe_budgets)
+            hard_budget = min(selected_hard_budgets)
+        elif not group and profile.key == "b70":
+            n_active = min(cap_ranks, len(caps_mib))
+            eff = [
+                _apply_vram_cap_budgets_gib(
+                    float(profile.assumed_vram_gib), profile.safe_vram_gib(), profile.hard_vram_gib(), m)
+                for m in caps_mib[:n_active]
+            ]
+            capacity = min(t[0] for t in eff)
+            budget = min(t[1] for t in eff)
+            hard_budget = min(t[2] for t in eff)
+            physical_capacity = float(profile.assumed_vram_gib)
+            selected_safe_budgets = [t[1] for t in eff]
+            selected_hard_budgets = [t[2] for t in eff]
+        notes.append(
+            f"VRAM cap active from {cap_info['env_var']} in rank order ({len(caps_mib)} rank(s)): "
+            f"{', '.join(str(m) + ' MiB' for m in caps_mib)}. "
+            f"Using effective capacity {capacity:.2f} GiB, safe {budget:.2f} GiB, hard {hard_budget:.2f} GiB "
+            f"(512 MiB hard reserve); hardware labels ({profile.key}, {profile.name}) and physical capacity "
+            "are unchanged."
+        )
+        if cap_info["overrides"]:
+            notes.append("B70_DSV41_VRAM_CAP_MIB overrides B70_VRAM_CAP_MIB (both validated).")
+        over_phys = []
+        if group and selected_safe_budgets:
+            for r in range(min(cap_ranks, len(group))):
+                m = cap_for_rank(r)
+                phys_t = (float(group[r].safe_vram_gib(ram)) if group[r].profile.shared_memory
+                          else float(group[r].vram_gib or group[r].profile.assumed_vram_gib))
+                if m is not None and m / 1024.0 > phys_t:
+                    card_label = (chosen[r] if opts.cards and r < len(chosen) else group[r].index)
+                    over_phys.append(f"rank {r} (card {card_label}: cap {m} MiB > physical {phys_t:g} GiB)")
+        elif physical_capacity > 0:
+            for r, m in enumerate(caps_mib[:cap_ranks]):
+                if m / 1024.0 > float(profile.assumed_vram_gib or physical_capacity or 0):
+                    over_phys.append(f"rank {r} (cap {m} MiB > physical {physical_capacity:g} GiB)")
+        if over_phys:
+            notes.append("VRAM cap exceeds physical VRAM (clamped to physical): " + "; ".join(over_phys) + ".")
     if profile.key != "b70" and profile.key != UNKNOWN.key:
         skus = sorted({g.profile.name for g in group}) or [profile.name]
         notes.append(
@@ -3273,7 +3417,9 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
             used = (weight or 0) + (kv or 0) + rank_extras
         estimates[n] = (weight, kv, used)
     if dsv41 and per_rank_used is not None and opts.cards and len(group) == DEEPSEEK41_EP_CARDS:
-        fits_ep6 = all(per_rank_used[r] <= int(group[r].safe_vram_gib(ram) * _GIB)
+        rank_safe = (selected_safe_budgets if len(selected_safe_budgets) == DEEPSEEK41_EP_CARDS
+                     else [g.safe_vram_gib(ram) for g in group])
+        fits_ep6 = all(per_rank_used[r] <= int(rank_safe[r] * _GIB)
                        for r in range(DEEPSEEK41_EP_CARDS))
         recommended = DEEPSEEK41_EP_CARDS if fits_ep6 and supports_ctx(DEEPSEEK41_EP_CARDS) else None
     else:
@@ -3306,8 +3452,13 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
     selected_gpus = ([by_index[i] for i in cards if i in by_index]
                      if dsv41 and len(cards) == DEEPSEEK41_EP_CARDS else [])
     if len(selected_gpus) == DEEPSEEK41_EP_CARDS:
-        cap_r = [g.safe_vram_gib(ram) if g.profile.shared_memory else g.vram_gib for g in selected_gpus]
-        bud_r = [g.safe_vram_gib(ram) for g in selected_gpus]
+        if caps_mib is not None:
+            eff_g = [capped_gpu_budgets(selected_gpus[r], ram, cap_for_rank(r)) for r in range(DEEPSEEK41_EP_CARDS)]
+            cap_r = [t[0] for t in eff_g]
+            bud_r = [t[1] for t in eff_g]
+        else:
+            cap_r = [g.safe_vram_gib(ram) if g.profile.shared_memory else g.vram_gib for g in selected_gpus]
+            bud_r = [g.safe_vram_gib(ram) for g in selected_gpus]
     else:
         cap_r = [capacity] * DEEPSEEK41_EP_CARDS
         bud_r = [budget] * DEEPSEEK41_EP_CARDS
@@ -3338,7 +3489,8 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         notes.append("Missing size or attention dimensions. Card count is a lower bound and headroom is unknown.")
     fits_vram_val = safe_remaining >= 0 if budget and (complete or safe_remaining < 0) else None
     if dsv41 and per_rank_used is not None and len(selected_gpus) == DEEPSEEK41_EP_CARDS:
-        hard_bud_r = [g.hard_vram_gib(ram) for g in selected_gpus]
+        hard_bud_r = ([t[2] for t in eff_g] if caps_mib is not None
+                      else [g.hard_vram_gib(ram) for g in selected_gpus])
         hard_remaining_bytes = min(int(hard_bud_r[r] * _GIB) - per_rank_used[r] for r in range(DEEPSEEK41_EP_CARDS))
         hard_remaining_gib = hard_remaining_bytes / _GIB if fits_vram_val is not None else None
     else:
@@ -3387,6 +3539,9 @@ def estimate_model_info(entry: ModelEntry, opts: LaunchOptions) -> dict[str, Any
         "recommended_cards_hard": recommended_hard,
         "gpu_profile": profile.key, "build_target": profile.build_target,
         "capacity_per_rank_gib": capacity or None, "kv_dtype": dtype,
+        "physical_capacity_per_rank_gib": (physical_capacity or None) if caps_mib is not None else (capacity or None),
+        "vram_cap_mib_per_rank": list(caps_mib) if caps_mib is not None else None,
+        "vram_cap_env": cap_info["env_var"],
         "safe_budget_per_rank_gib": budget,
         "hard_budget_per_rank_gib": hard_budget or None,
         "hard_vram_reserve_gib": HARD_VRAM_RESERVE_GIB,
