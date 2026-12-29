@@ -22,6 +22,7 @@
 #include "../src/models/qwen4_wide_cache_api.hpp"
 #include "../src/models/dsv41_wide_cache_api.hpp"
 #include "../src/models/inkling2_wide_cache_api.hpp"
+#include "../src/models/muse_wide_cache_api.hpp"
 #include "../include/runtime/muse_spec_policy.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
@@ -428,10 +429,20 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
             return wide_ok && eng.graph->supports_slot_prefill() &&
                    (b70::qwen4_supports_wide_prefix_cache(eng.graph.get()) ||
-                    b70::dsv41_supports_wide_prefix_cache(eng.graph.get()));
+                    b70::dsv41_supports_wide_prefix_cache(eng.graph.get()) ||
+                    b70::muse_supports_wide_prefix_cache(eng.graph.get()));
         else if constexpr (std::is_same_v<Engine, CliInklingEngine>)
             return wide_ok && eng.graph->supports_slot_prefill() &&
                    b70::inkling2_supports_wide_prefix_cache(eng.graph.get());
+#endif
+        return false;
+    };
+    // Wave-P1B: wide_sampling=1 -> `WS <slot> reset|k=v ...` sets the sampling of one slot for WC, W and WN. Muse only, and not through
+    // the pack ABI, which has no hook for it.
+    auto wide_sampling_ok = [&]() {
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+        if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
+            return wide_ok && b70::muse_supports_wide_sampling(eng.graph.get());
 #endif
         return false;
     };
@@ -448,12 +459,13 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
-                " prefix_ckpt=%d wide_cone=%d cancel=%d%s\n",
+                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
-                json.supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, cancel_ok ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
+                json.supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, cancel_ok ? 1 : 0,
+                wide_sampling_ok() ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -766,7 +778,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR") && json.active()) {
+        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR" || cmd == "WS") && json.active()) {
             reply("@@ERR bad_sampling structured output requires single-sequence F and G");
         } else if (cmd == "WR") {
             // WR <slot> <lcp_hint> <tok,tok,...> leaves at least one row for WC.
@@ -816,6 +828,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
                     res = b70::qwen4_restore_wide_slot_prefix(graph, slot, toks.data(), n, lcp_hint);
                     if (!res.supported) restore(b70::dsv41_restore_wide_slot_prefix);
+                    if (!res.supported) restore(b70::muse_restore_wide_slot_prefix);
                 } else if constexpr (std::is_same_v<Engine, CliInklingEngine>) {
                     restore(b70::inkling2_restore_wide_slot_prefix);
                 }
@@ -837,6 +850,48 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 failed(e);
             }
 #endif
+        } else if (cmd == "WS") {
+            // WS <slot> reset | WS <slot> k=v ... (the keys of S). It holds until the next WS of the slot or R; the other slots go on.
+            // A refusal keeps the previous parameters.
+            if (!wide_sampling_ok()) {
+                reply("@@ERR no_wide_sampling");
+                continue;
+            }
+            // The setters change nothing before all that can throw is done, and no K/V at all. So whatever goes wrong here, also without
+            // memory, refuses this WS alone and needs no reset.
+            try {
+                int slot = -1;
+                b70::sampler::SamplingParams p;
+                std::string err;
+                if (fields.size() < 3 || !b70::cli::parse_int(fields[1], slot)) {
+                    err = "WS expects <slot> reset or <slot> key=value ...";
+                } else if (slot < 0 || slot >= eng.wide_slots) {
+                    err = "slot " + std::to_string(slot) + " is out of range";
+                } else {
+                    const std::vector<std::string_view> params(fields.begin() + 1, fields.end());   // the slot stands in for the "S"
+                    err = parse_sampling_command(params, p);
+                }
+                if (!err.empty()) {
+                    reply("@@ERR bad_sampling " + one_line(err));
+                    continue;
+                }
+                if (needs_reset) {
+                    reply("@@ERR needs_reset");
+                    continue;
+                }
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+                if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {   // the only one that wide_sampling_ok() lets through
+                    if (b70::ModelGraphBase::sampling_needed(p)) b70::muse_set_slot_sampling(eng.graph.get(), slot, p);
+                    else b70::muse_reset_slot_sampling(eng.graph.get(), slot);
+                }
+#endif
+                reply("@@OK");
+            } catch (const std::bad_alloc&) {
+                std::fputs("@@ERR bad_sampling out of memory\n", stdout);
+                std::fflush(stdout);
+            } catch (const std::exception& e) {
+                reply("@@ERR bad_sampling " + one_line(e.what()));
+            }
         } else if (cmd == "WC") {
             // Wave-14A (#128 arm B): WC <slot> <pos0> <compute_logits 0|1> <tok,tok,...> feeds one slot's
             // contiguous prompt rows [pos0, pos0 + n). Reply "@@WCOK <next|-1> <ms>".

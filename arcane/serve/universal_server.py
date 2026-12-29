@@ -5376,6 +5376,7 @@ class EngineWorker:
     has_g2 = False
     supports_cancel = False
     supports_sampling = False
+    supports_wide_sampling = False
     _sampling_active = False
     supports_json_schema = False
     supports_prefix_ckpt = False
@@ -5627,6 +5628,7 @@ class EngineWorker:
             if line.startswith("@@READY"):
                 self.supports_g2 = self.has_g2 = self.capabilities.get("g2") == "1"
                 self.supports_sampling = self.capabilities.get("sampling") == "1"
+                self.supports_wide_sampling = self.capabilities.get("wide_sampling") == "1"
                 self.supports_json_schema = self.capabilities.get("json_schema") == "1"
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
@@ -6380,6 +6382,25 @@ class EngineWorker:
             raise WorkerError(f"Invalid wide-restore reply: {line!r}")
         return restored, lcp_target
 
+    def wide_set_sampling(self, slot: int, sampling: bytes | None) -> None:
+        """WS (Wave-P1B): sampling of one wide slot, from an `S ...` command line or None for greedy, until its next WS or R."""
+        if sampling is None:
+            command = f"WS {slot} reset\n".encode("ascii")
+        elif (isinstance(sampling, bytes)
+              and sampling.startswith(b"S ")
+              and len(sampling) > 3
+              and sampling.endswith(b"\n")
+              and sampling.count(b"\n") == 1
+              and b"\r" not in sampling
+              and bool(sampling[2:-1].strip())):
+            command = f"WS {slot} ".encode("ascii") + sampling[2:]
+        else:
+            raise ChatRequestError("WS needs exactly one newline-terminated S <nonempty-params> line")
+        reply = _exchange_line(self, command).strip()
+        if reply != b"@@OK":
+            _check_request_error(reply)
+            raise WorkerError(f"Unexpected slot-sampling reply: {reply!r}")
+
     def wide_mtp_step(self, entries: list[tuple[int, int, int, int]]) -> list[list[int]]:
         if not entries:
             return []
@@ -7113,6 +7134,10 @@ class ContinuousBatchScheduler:
                 burst_chunk = self._prefill_chunk
             self._prefill_burst_chunk = burst_chunk
         self._wide_cache = caps.get("wide_cache") == "1" and self._prefill_chunk > 0
+        # Wave-P1B: sampled requests share the wide batch. The engine keeps the parameters of each slot until WS or R;
+        # slot_last_ws mirrors them (no entry: greedy).
+        self._wide_sampling = caps.get("wide_sampling") == "1"
+        self.slot_last_ws: dict[int, bytes] = {}
         try:
             streak = int(os.environ.get("B70_WIDE_MAX_LEADER_STREAK", str(self._MAX_LEADER_STREAK)))
         except ValueError:
@@ -7168,6 +7193,10 @@ class ContinuousBatchScheduler:
     def wide_cache_enabled(self) -> bool:
         return self._wide_cache
 
+    @property
+    def wide_sampling_enabled(self) -> bool:
+        return self._wide_sampling
+
     def submit(
         self,
         prompt_ids: list[int],
@@ -7184,13 +7213,22 @@ class ContinuousBatchScheduler:
             stop_ids=set(stop_ids),
             sampling=sampling,
             json_cmd=json_cmd,
-            requires_f=requires_f or sampling is not None or json_cmd is not None,
+            requires_f=(requires_f or json_cmd is not None
+                        or (sampling is not None and not self._wide_sampling)),
             cancel_event=cancel_event if cancel_event is not None else threading.Event(),
         )
         if req.max_tokens <= 0 and json_cmd is None:
             req.out_queue.put(("done", ("length", 0)))
             return req
         with self._cond:
+            if (req.sampling is not None and req.requires_f and self._wide_sampling
+                    and not getattr(self.worker, "supports_sampling", False)):
+                # WS applies only to wide slots. An exclusive F/G transaction would skip S and run greedy.
+                req.out_queue.put(("err", ChatRequestError(
+                    "Exclusive F/G requests cannot use non-greedy sampling on a wide-sampling-only worker "
+                    "(wide_sampling=1, sampling=0); omit sampling or use wide-batch decoding"
+                )))
+                return req
             if self._stopped:
                 req.out_queue.put(("err", WorkerUnavailable("Continuous batch scheduler is stopped")))
                 return req
@@ -7382,7 +7420,12 @@ class ContinuousBatchScheduler:
             try:
                 # R must succeed before J/S reset and the first wide command.
                 if getattr(self.worker, "_sampling_active", False) or getattr(self.worker, "_json_active", False):
-                    self.worker.reset()
+                    self._reset_worker()
+                if self._wide_sampling and self._sync_slot_sampling():
+                    speculative = [req for req in speculative if self._active.get(req.slot) is req]
+                    plain = [req for req in plain if self._active.get(req.slot) is req]
+                    if chunk_req is not None and self._active.get(chunk_req.slot) is not chunk_req:
+                        chunk_req = None
                 # All eligible decoders share one WM, then at most one slot's prompt
                 # chunk (WC), then at most one W/WN before the next admission round.
                 if speculative:
@@ -7402,9 +7445,34 @@ class ContinuousBatchScheduler:
                     self._release_slot(slot)
                 self._recover_worker()
 
+    def _reset_worker(self) -> None:
+        # R also makes every slot greedy. If it fails, the worker is retired or reset again.
+        self.slot_last_ws.clear()
+        self.worker.reset()
+
+    def _sync_slot_sampling(self) -> bool:
+        """Give every active slot the sampling of its request, before its first WR, WC or W. True if a request was refused."""
+        refused = False
+        for slot, req in list(self._active.items()):
+            if self.slot_last_ws.get(slot) == req.sampling or req.cancel_event.is_set():
+                continue
+            try:
+                self.worker.wide_set_sampling(slot, req.sampling)
+            except ChatRequestError as exc:
+                # The engine kept the slot's previous parameters, and the other slots are not concerned.
+                req.out_queue.put(("err", exc))
+                self._release_slot(slot)
+                refused = True
+                continue
+            if req.sampling is None:
+                self.slot_last_ws.pop(slot, None)
+            else:
+                self.slot_last_ws[slot] = req.sampling
+        return refused
+
     def _recover_worker(self) -> None:
         try:
-            self.worker.reset()
+            self._reset_worker()
             self.recovery_resets += 1
         except Exception as exc:
             self.worker.ready = False
@@ -7421,6 +7489,14 @@ class ContinuousBatchScheduler:
                 req.out_queue.put(("tok", token))
 
         try:
+            # Exclusive F/G may keep a live KP prefix without sending R. Reset per-slot WS state with
+            # acknowledged WS commands before dropping the mirror so later greedy wide slots stay greedy.
+            if (self._wide_sampling and getattr(self.worker, "ready", True)
+                    and not getattr(self.worker, "broken", False)):
+                for slot, params in list(self.slot_last_ws.items()):
+                    if params is not None:
+                        self.worker.wide_set_sampling(slot, None)
+            self.slot_last_ws.clear()
             req.observer = _PrefillObserver(lambda restored: req.out_queue.put(("prefill", restored)))
             count, reason = self.worker.generate_with_reason(
                 req.prompt_ids, req.max_tokens, sorted(req.stop_ids), on_token,
@@ -7432,7 +7508,7 @@ class ContinuousBatchScheduler:
             if self._wide_cache or _vision_enabled(self.worker):
                 # Clear prompt_had_picture_ (or any single-sequence state) before returning to wide WR/WC.
                 try:
-                    self.worker.reset()
+                    self._reset_worker()
                 except Exception as reset_exc:
                     self.worker.ready = False
                     self.worker.broken = True
@@ -7791,7 +7867,8 @@ class ReplicaWorker:
     ) -> tuple[int, str]:
         if self.scheduler is not None:
             # When wide_cache is enabled, ContinuousBatchScheduler emits ("prefill", restored) once WR runs.
-            if (sampling is None and json_cmd is None and not requires_f and on_prefill is not None
+            if ((sampling is None or getattr(self.scheduler, "wide_sampling_enabled", False))
+                    and json_cmd is None and not requires_f and on_prefill is not None
                     and not getattr(self.scheduler, "wide_cache_enabled", False)):
                 on_prefill(0)
 
@@ -10592,7 +10669,9 @@ def make_http_handler(
             "client_capabilities": {
                 "chat": chat,
                 "text_parts": chat,
-                "sampling": chat and all(getattr(r.engine, "supports_sampling", False) for r in live),
+                "sampling": chat and all(getattr(r.engine, "supports_sampling", False)
+                                         or (getattr(r.engine, "supports_wide_sampling", False)
+                                             and getattr(r, "scheduler", None) is not None) for r in live),
                 "thinking_control": chat and thinking,
                 "vision": chat and vision,
                 "audio_input": chat and bool(audio_helper),
@@ -11327,29 +11406,53 @@ def make_http_handler(
                     if images and not _vision_enabled(primary_eng):
                         messages = vision_helper.splice(messages, image_urls, images)
                         images = {}
-                replica = pool.acquire()
-                eng = replica.engine
-                sampling = None
-                if getattr(eng, "supports_sampling", False):
-                    sampling = _sampling_command(req)
-                    unsupported = [p for p in _non_greedy_params(req)
-                                   if p in ("presence_penalty", "frequency_penalty")]
-                    if unsupported:
-                        issue = "unsupported sampling parameters: " + ", ".join(unsupported)
-                        if strict_params:
-                            raise UnsupportedInput(issue)
-                        extra_hdrs["X-Arcane-Warning"] = issue
-                else:
-                    unsupported = _non_greedy_params(req)
-                    if unsupported:
-                        names = ", ".join(unsupported)
+
+                def add_warning(issue: str) -> None:
+                    prior = extra_hdrs.get("X-Arcane-Warning")
+                    if prior and issue in prior:
+                        return
+                    extra_hdrs["X-Arcane-Warning"] = f"{prior}; {issue}" if prior else issue
+
+                def validate_sampling(target: ReplicaWorker) -> bytes | None:
+                    target_eng = target.engine
+                    result: bytes | None = None
+                    if (getattr(target_eng, "supports_sampling", False)
+                            or getattr(target_eng, "supports_wide_sampling", False)):
+                        result = _sampling_command(req)
+                        unsupported = [p for p in _non_greedy_params(req)
+                                       if p in ("presence_penalty", "frequency_penalty")]
+                        if unsupported:
+                            issue = "unsupported sampling parameters: " + ", ".join(unsupported)
+                            if strict_params:
+                                raise UnsupportedInput(issue)
+                            add_warning(issue)
+                    else:
+                        unsupported = _non_greedy_params(req)
+                        if unsupported:
+                            names = ", ".join(unsupported)
+                            if strict_params:
+                                raise UnsupportedInput(
+                                    f"This engine build does not support non-greedy sampling (sampling=0): {names}"
+                                )
+                            add_warning(
+                                f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
+                            )
+                    if (result is not None and not getattr(target_eng, "supports_sampling", False)
+                            and (json_cmd is not None or bool(images) or target.scheduler is None)):
+                        # WS configures wide slots only; exclusive F/G (JSON/grammar, images, single-slot) skips S.
                         if strict_params:
                             raise UnsupportedInput(
-                                f"This engine build does not support non-greedy sampling (sampling=0): {names}"
+                                "This request requires single-sequence F/G decoding, which does not support "
+                                "non-greedy sampling on a wide-sampling-only engine (wide_sampling=1, sampling=0)"
                             )
-                        extra_hdrs["X-Arcane-Warning"] = (
-                            f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
-                        )
+                        add_warning("non-greedy sampling parameters ignored on exclusive F/G path "
+                                    "(engine wide_sampling=1, sampling=0)")
+                        result = None
+                    return result
+
+                replica = pool.acquire()
+                eng = replica.engine
+                sampling = validate_sampling(replica)
                 tool_parser = None
                 # Constrained output is literal JSON. Even a complete tool call or
                 # reasoning delimiter inside a string is ordinary answer content.
@@ -11463,6 +11566,8 @@ def make_http_handler(
                 if affinity and prompt_ids:
                     replica = pool.acquire(prompt_ids, current=replica, framing=framing)
                     eng = replica.engine
+                    # Prefix affinity can move sampling onto a replica that cannot serve it.
+                    sampling = validate_sampling(replica)
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
                     raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
@@ -11604,8 +11709,10 @@ def make_http_handler(
                     return count, reason
 
                 def ollama_timings(completed: int) -> dict[str, Any]:
-                    # Sampled, constrained and image requests use F/G even on wide replicas.
-                    native_prefill = replica.scheduler is None or sampling is not None or json_cmd is not None or bool(images)
+                    # Constrained and image requests use F/G even on wide replicas, and so do sampled ones without WS.
+                    native_prefill = (replica.scheduler is None or json_cmd is not None or bool(images)
+                                      or (sampling is not None
+                                          and not getattr(replica.scheduler, "wide_sampling_enabled", False)))
                     return clock.fields(len(prompt_ids), completed, cached_tokens, native_prefill, observer)
 
                 def usage_for(completed: int) -> dict[str, Any]:

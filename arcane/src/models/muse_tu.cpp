@@ -1,5 +1,6 @@
 #include "model_factories.hpp"
 #include "muse_glimmer_graph.hpp"
+#include "muse_wide_cache_api.hpp"
 
 namespace b70 {
 
@@ -24,6 +25,42 @@ std::unique_ptr<ModelGraphBase> make_muse_glimmer_graph(const GGUFFile& gguf, co
                                               spec_k == -1 ? 3 : spec_k, spec_explicit,
                                               vision_path);
 }
+
+#ifndef B70_XE_LPG
+bool muse_supports_wide_prefix_cache(const ModelGraphBase* g) noexcept {
+    const auto* graph = dynamic_cast<const MuseGlimmerGraph*>(g);
+    return graph && graph->supports_wide_prefix_cache();
+}
+bool muse_restore_wide_slot_prefix(ModelGraphBase* g, int slot, const int32_t* tokens, int n,
+                                   int lcp_hint, int& out_restored, int& out_lcp_target) {
+    auto* graph = dynamic_cast<MuseGlimmerGraph*>(g);
+    return graph && graph->restore_wide_slot_prefix(slot, tokens, n, lcp_hint, out_restored, out_lcp_target);
+}
+bool muse_supports_wide_sampling(const ModelGraphBase* g) noexcept {
+    const auto* graph = dynamic_cast<const MuseGlimmerGraph*>(g);
+    return graph && graph->supports_wide_sampling();
+}
+void muse_set_slot_sampling(ModelGraphBase* g, int slot, const sampler::SamplingParams& p) {
+    auto* graph = dynamic_cast<MuseGlimmerGraph*>(g);
+    if (!graph) throw std::runtime_error("Muse: slot sampling needs a Muse graph");
+    graph->set_slot_sampling(slot, p);
+}
+void muse_reset_slot_sampling(ModelGraphBase* g, int slot) {
+    auto* graph = dynamic_cast<MuseGlimmerGraph*>(g);
+    if (!graph) throw std::runtime_error("Muse: slot sampling needs a Muse graph");
+    graph->reset_slot_sampling(slot);
+}
+#else   // one slot
+bool muse_supports_wide_prefix_cache(const ModelGraphBase*) noexcept { return false; }
+bool muse_restore_wide_slot_prefix(ModelGraphBase*, int, const int32_t*, int, int, int&, int&) { return false; }
+bool muse_supports_wide_sampling(const ModelGraphBase*) noexcept { return false; }
+void muse_set_slot_sampling(ModelGraphBase*, int, const sampler::SamplingParams&) {
+    throw std::runtime_error("Muse: slot sampling is not available on Xe-LPG");
+}
+void muse_reset_slot_sampling(ModelGraphBase*, int) {
+    throw std::runtime_error("Muse: slot sampling is not available on Xe-LPG");
+}
+#endif
 
 } // namespace b70
 

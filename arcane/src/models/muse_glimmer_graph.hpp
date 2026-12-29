@@ -11,6 +11,7 @@
 #include "xe2_q4k_muse_vnni_dpas.hpp"
 #include "muse_glimmer_int8_fast.hpp"
 #include "xe2_host_cache.hpp"
+#include "prefix_lcp_tracker.hpp"
 #include "muse_glimmer_dflash.hpp"
 #include "muse_glimmer_multislot.hpp"
 #include "muse_glimmer_fp4_kv.hpp"
@@ -657,6 +658,39 @@ inline void stage_chunk_to_host(const HcStagePlan& plan, size_t ci, const uint8_
     }
 }
 } // namespace hc_plan
+
+// Wave-P1B: when a slot saves the prefix it shares with its peers (serve `WR`). The rules of ink_wide_cache_detail.
+namespace wide_cache {
+// Rows after which WC has to stop for a checkpoint, 0 for none. At least one row of the prompt stays behind it.
+inline int lcp_target(size_t planned, size_t restored, int n, size_t minimum, int hint, int ctx, bool enabled) noexcept {
+    if (!enabled || n < 2 || ctx < 2) return 0;
+    const size_t lo = std::max(minimum, restored + PrefixLcpTracker::kMinGainTokens);
+    const size_t hi = size_t(std::min(n, ctx) - 1);
+    if (lo > hi) return 0;
+    if (hint > 0) planned = std::max(planned, std::clamp(size_t(hint), lo, hi));
+    return planned >= lo && planned <= hi ? int(planned) : 0;
+}
+// A chunk at 0 keeps the target of a WR just before it that restored nothing. Anything else restarts the slot.
+inline constexpr bool clear_lcp_on_pos0(bool armed, size_t saved) noexcept { return !armed || saved > 0; }
+// Length of the longest saved prefix of a prompt, itself excluded: a peer may have saved the shared one since the WR of this slot, and
+// the snapshot of the whole prompt must not evict it. HostPrefixCache has no lookup that leaves its hits() and misses() alone: each call
+// here counts as one of them in B70_HOST_CACHE_STATS, but does not change the order of eviction.
+inline size_t shared_prefix(HostPrefixCache& cache, const HostCacheKey& key, const std::vector<int32_t>& ids) {
+    if (ids.size() < 2) return 0;
+    const HostCacheEntry* hit = cache.find_longest_prefix(key, ids.data(), ids.size() - 1, /*touch=*/false, /*allow_exact_without_next=*/true);
+    return hit ? hit->tokens.size() : 0;
+}
+// Whether a slot can go back to target_pos. A snapshot of `pos` tokens brings the ring rows from restore_floor = max(0, pos - window) on, and
+// those before it may be of an earlier request. The query at target_pos reads from live_lo(target_pos) on, and the later ones from no
+// earlier: after a restore of 3000 with a window of 2048 the floor is 952, so 2999 is fine and 2998 is not. A restart at 0 reads no old row.
+inline constexpr bool restore_floor_ok(int target_pos, int restore_floor, int window) noexcept {
+    return restore_floor <= 0 || target_pos <= 0 || gemma4_ring::live_lo(target_pos, window) >= restore_floor;
+}
+// Room for `add` more tokens, so that appending them cannot throw. Grows as push_back() does, not by one token per step.
+inline void reserve_append(std::vector<int32_t>& hist, size_t add) {
+    if (hist.capacity() - hist.size() < add) hist.reserve(std::max(hist.size() + add, 2 * hist.size()));
+}
+} // namespace wide_cache
 
 struct TreeDeviceMeta;
 struct TreeWideMeta;
@@ -1567,10 +1601,31 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool hc_stats_ = env_flag("B70_HOST_CACHE_STATS", false);
     std::vector<int32_t> hc_hist_;
     PrefillCacheStats hc_last_{};
+#ifndef B70_XE_LPG
+    // Wave-P1B, several slots only, one element per slot. The snapshots are those of one slot, so WR can load one into any other.
+    PrefixLcpTracker prefix_lcp_;                      // prompts seen by WR. Survives reset(), as hc_cache_ does
+    std::vector<std::vector<int32_t>> slot_hc_hist_;   // the tokens behind the K/V of the slot, whoever wrote them (WC, W, WR, F)
+    std::vector<uint8_t> slot_hc_hist_ok_;             // 0: unknown until the slot restarts
+    std::vector<int> slot_lcp_target_;                 // save a checkpoint when the slot holds as many tokens. 0: none
+    std::vector<size_t> slot_lcp_saved_;               // length of the entry this prompt restored or saved
+    std::vector<uint8_t> slot_lcp_armed_;              // a WR, and no chunk since
+    std::vector<int> slot_restore_floor_;              // first ring row that the last WR loaded. 0: the slot has every row it wrote
+    // Serve `WS`. The histories hold the tokens of the slot while its sampling is active, and are empty otherwise.
+    std::vector<sampler::SamplingParams> slot_sampling_;
+    std::vector<std::vector<int32_t>> slot_sampling_history_;
+#endif
 
     bool hc_active() const noexcept { return hc_cache_.enabled(); }
+    // Whether the CLI can reach the calls of muse_wide_cache_api.hpp (WR, WS). The pack ABI has no hook for them.
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+    static constexpr bool kWideSlotApi = true;
+#else
+    static constexpr bool kWideSlotApi = false;
+#endif
+    // parse_host_cache_env() turns the cache off for several slots, which most graphs cannot restore. These can.
+    int hc_env_slots() const noexcept { return (kWideSlotApi && slots_ > 1 && tp_ == 1 && !assistant_) ? 1 : slots_; }
     void init_host_cache() {
-        const HostCacheEnvConfig ec = parse_host_cache_env(slots_, hc_serve_mode_);
+        const HostCacheEnvConfig ec = parse_host_cache_env(hc_env_slots(), hc_serve_mode_);
         if (!hc_warned_) {
             if (ec.invalid_flag)
                 std::fprintf(stderr, "[Muse] unknown B70_HOST_CACHE=%s; using auto\n", ec.raw_flag.c_str());
@@ -1837,8 +1892,94 @@ class MuseGlimmerGraph final : public ModelGraph {
         }
     }
 
+    // The target's K/V rows of positions [0, pos) on rank r to `dst`, and from `src` with the ring's twins: `target_bytes` of
+    // rank_snapshot_bytes(). In a SlotView they are those of its slot.
+    void download_hc_target(int r, int pos, uint8_t* dst, size_t target_bytes) {
+        auto& q = devs_[size_t(r)].q;
+        const bool use_stage = hc_pinned_stage_env_ && ensure_hc_stage();
+        if (use_stage && r == 0 && q.is_in_order() && !devs_[size_t(r)].discard_events) {
+            try {
+                std::vector<HcIoPiece> bulk, swa;
+                collect_hc_io_pieces(r, pos, false, bulk, swa, target_bytes);
+                const auto bulk_plan = muse::hc_plan::make_bulk_stage_plan(bulk);
+                const auto swa_plan = muse::hc_plan::make_packed_stage_plan(swa);
+                if (!muse::hc_plan::validate_stage_plan(bulk, bulk_plan) ||
+                    !muse::hc_plan::validate_stage_plan(swa, swa_plan))
+                    throw std::logic_error("Muse HC: invalid save staging plan");
+                with_host_cache_copy_batch(q, [&] {
+                    run_hc_staged_plan<false>(q, bulk, bulk_plan, dst, target_bytes);
+                    run_hc_staged_plan<false>(q, swa, swa_plan, dst, target_bytes);
+                });
+                return;
+            } catch (const std::bad_alloc&) {
+                // Clean recopy of the full target region into this rank's private blob below.
+            }
+        }
+        // B70_MUSE_HC_PINNED_STAGE=0 (or unavailable staging) rollback: exact original direct q.memcpy path.
+        size_t off = 0;
+        with_host_cache_copy_batch(q, [&] {
+            const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
+            for (const Layer& w : ranks_[size_t(r)].layers) {
+                visit_layer_kv(w, layer_kv_fmt(w.plan), global_fp4_, pos, kv_dim, ring_.cap,
+                    [&](uint8_t* primary, uint8_t*, size_t bytes) {
+                        q.memcpy(dst + off, primary, bytes);
+                        off += bytes;
+                    });
+            }
+        });
+        if (off != target_bytes)
+            throw std::logic_error("Muse HC: snapshot target size drift");
+    }
+    void upload_hc_target(int r, int pos, const uint8_t* src, size_t target_bytes) {
+        auto& q = devs_[size_t(r)].q;
+        const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
+        // Poison writes only non-live stale rows; safe after all live rows of the layer (and twins) are restored.
+        const auto poison = [&](const Layer& w) {
+            if (ring_.poison == gemma4_ring::PoisonOld::Off || w.plan.window <= 0) return;
+            const bool lq8 = layer_q8_kv(w.plan);
+            void* k_buf = lq8 ? static_cast<void*>(w.k_q8) : static_cast<void*>(w.keys);
+            void* v_buf = lq8 ? static_cast<void*>(w.v_q8) : static_cast<void*>(w.values);
+            gemma4_ring::launch_poison(q, ring_.poison, lq8, k_buf, v_buf,
+                                       w.k_sc, w.v_sc, pos - 1, 1, w.plan.window, ring_.cap, kv_dim);
+        };
+        const bool use_stage = hc_pinned_stage_env_ && ensure_hc_stage();
+        if (use_stage && r == 0 && q.is_in_order() && !devs_[size_t(r)].discard_events) {
+            try {
+                std::vector<HcIoPiece> bulk, swa;
+                collect_hc_io_pieces(r, pos, true, bulk, swa, target_bytes);
+                const auto bulk_plan = muse::hc_plan::make_bulk_stage_plan(bulk);
+                const auto swa_plan = muse::hc_plan::make_packed_stage_plan(swa);
+                if (!muse::hc_plan::validate_stage_plan(bulk, bulk_plan) ||
+                    !muse::hc_plan::validate_stage_plan(swa, swa_plan))
+                    throw std::logic_error("Muse HC: invalid restore staging plan");
+                with_host_cache_copy_batch(q, [&] {
+                    run_hc_staged_plan<true>(q, bulk, bulk_plan, src, target_bytes);
+                    run_hc_staged_plan<true>(q, swa, swa_plan, src, target_bytes);
+                    for (const Layer& w : ranks_[size_t(r)].layers) poison(w);
+                });
+                return;
+            } catch (const std::bad_alloc&) {
+            }
+        }
+        // B70_MUSE_HC_PINNED_STAGE=0 (or unavailable staging) rollback: exact original direct q.memcpy path.
+        size_t off = 0;
+        with_host_cache_copy_batch(q, [&] {
+            for (const Layer& w : ranks_[size_t(r)].layers) {
+                visit_layer_kv(w, layer_kv_fmt(w.plan), global_fp4_, pos, kv_dim, ring_.cap,
+                    [&](uint8_t* primary, uint8_t* twin, size_t bytes) {
+                        q.memcpy(primary, src + off, bytes);
+                        if (twin) q.memcpy(twin, src + off, bytes);
+                        off += bytes;
+                    });
+                poison(w);
+            }
+        });
+        if (off != target_bytes)
+            throw std::logic_error("Muse HC: restore target size drift");
+    }
+
     bool save_host_snapshot(int32_t next_tok) {
-        if (!hc_active() || !hc_hist_ok_ || pos_ <= 0 || pos_ > ctx_ ||
+        if (!supports_host_prefill() || !hc_hist_ok_ || pos_ <= 0 || pos_ > ctx_ ||
             size_t(pos_) < hc_cache_.min_tokens() || hc_hist_.size() != size_t(pos_))
             return false;
         if (assistant_ && assistant_->committed() != pos_) return false;
@@ -1894,56 +2035,13 @@ class MuseGlimmerGraph final : public ModelGraph {
         } catch (const std::bad_alloc&) {
             return false;
         }
-        const bool use_stage = hc_pinned_stage_env_ && ensure_hc_stage();
         for (int r = 0; r < tp_; ++r) {
-            auto& q = devs_[size_t(r)].q;
             uint8_t* dst = entry.rank_blobs[size_t(r)].data();
             if (entry.rank_blobs[size_t(r)].count != rank_total_bytes[size_t(r)] || !dst)
                 throw std::logic_error("Muse HC: snapshot rank blob bounds mismatch");
-            bool staged_done = false;
-            if (use_stage && r == 0 && q.is_in_order() && !devs_[size_t(r)].discard_events) {
-                try {
-                    std::vector<HcIoPiece> bulk, swa;
-                    collect_hc_io_pieces(r, pos_, false, bulk, swa, rank_target_bytes[size_t(r)]);
-                    const auto bulk_plan = muse::hc_plan::make_bulk_stage_plan(bulk);
-                    const auto swa_plan = muse::hc_plan::make_packed_stage_plan(swa);
-                    if (!muse::hc_plan::validate_stage_plan(bulk, bulk_plan) ||
-                        !muse::hc_plan::validate_stage_plan(swa, swa_plan))
-                        throw std::logic_error("Muse HC: invalid save staging plan");
-                    with_host_cache_copy_batch(q, [&] {
-                        run_hc_staged_plan<false>(q, bulk, bulk_plan, dst, rank_target_bytes[size_t(r)]);
-                        run_hc_staged_plan<false>(q, swa, swa_plan, dst, rank_target_bytes[size_t(r)]);
-                    });
-                    staged_done = true;
-                } catch (const std::bad_alloc&) {
-                    // Clean recopy of the full target region into this rank's private blob below.
-                    staged_done = false;
-                }
-            }
-            if (staged_done) {
-                if (r == 0 && assistant_) {
-                    const size_t wrote = assistant_->save_host_cache(pos_, dst + rank_target_bytes[0]);
-                    if (wrote != df2_bytes)
-                        throw std::logic_error("Muse HC: snapshot DFlash-2 size drift");
-                }
-                continue;
-            }
-            // B70_MUSE_HC_PINNED_STAGE=0 (or unavailable staging) rollback: exact original direct q.memcpy path.
-            size_t off = 0;
-            with_host_cache_copy_batch(q, [&] {
-                const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
-                for (const Layer& w : ranks_[size_t(r)].layers) {
-                    visit_layer_kv(w, layer_kv_fmt(w.plan), global_fp4_, pos_, kv_dim, ring_.cap,
-                        [&](uint8_t* primary, uint8_t*, size_t bytes) {
-                            q.memcpy(dst + off, primary, bytes);
-                            off += bytes;
-                        });
-                }
-            });
-            if (off != rank_target_bytes[size_t(r)])
-                throw std::logic_error("Muse HC: snapshot target size drift");
+            download_hc_target(r, pos_, dst, rank_target_bytes[size_t(r)]);
             if (r == 0 && assistant_) {
-                const size_t wrote = assistant_->save_host_cache(pos_, dst + off);
+                const size_t wrote = assistant_->save_host_cache(pos_, dst + rank_target_bytes[0]);
                 if (wrote != df2_bytes)
                     throw std::logic_error("Muse HC: snapshot DFlash-2 size drift");
             }
@@ -1978,65 +2076,8 @@ class MuseGlimmerGraph final : public ModelGraph {
         last_fused_head_ = false;
 #endif
         last_scores_ = 0;
-        const bool use_stage = hc_pinned_stage_env_ && ensure_hc_stage();
-        for (int r = 0; r < tp_; ++r) {
-            auto& q = devs_[size_t(r)].q;
-            const uint8_t* src = entry.rank_blobs[size_t(r)].data();
-            bool staged_done = false;
-            if (use_stage && r == 0 && q.is_in_order() && !devs_[size_t(r)].discard_events) {
-                try {
-                    std::vector<HcIoPiece> bulk, swa;
-                    collect_hc_io_pieces(r, pos, true, bulk, swa, rank_target_bytes[size_t(r)]);
-                    const auto bulk_plan = muse::hc_plan::make_bulk_stage_plan(bulk);
-                    const auto swa_plan = muse::hc_plan::make_packed_stage_plan(swa);
-                    if (!muse::hc_plan::validate_stage_plan(bulk, bulk_plan) ||
-                        !muse::hc_plan::validate_stage_plan(swa, swa_plan))
-                        throw std::logic_error("Muse HC: invalid restore staging plan");
-                    with_host_cache_copy_batch(q, [&] {
-                        run_hc_staged_plan<true>(q, bulk, bulk_plan, src, rank_target_bytes[size_t(r)]);
-                        run_hc_staged_plan<true>(q, swa, swa_plan, src, rank_target_bytes[size_t(r)]);
-                        // Poison writes only non-live stale rows; safe after all live SWA rows (and twins) are restored.
-                        if (ring_.poison != gemma4_ring::PoisonOld::Off) {
-                            const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
-                            for (Layer& w : ranks_[size_t(r)].layers) {
-                                if (w.plan.window <= 0) continue;
-                                const bool lq8 = layer_q8_kv(w.plan);
-                                void* k_buf = lq8 ? static_cast<void*>(w.k_q8) : static_cast<void*>(w.keys);
-                                void* v_buf = lq8 ? static_cast<void*>(w.v_q8) : static_cast<void*>(w.values);
-                                gemma4_ring::launch_poison(q, ring_.poison, lq8, k_buf, v_buf,
-                                                           w.k_sc, w.v_sc, pos - 1, 1, w.plan.window, ring_.cap, kv_dim);
-                            }
-                        }
-                    });
-                    staged_done = true;
-                } catch (const std::bad_alloc&) {
-                    staged_done = false;
-                }
-            }
-            if (staged_done) continue;
-            // B70_MUSE_HC_PINNED_STAGE=0 (or unavailable staging) rollback: exact original direct q.memcpy path.
-            size_t off = 0;
-            with_host_cache_copy_batch(q, [&] {
-                const int kv_dim = ranks_[size_t(r)].layout.heads.kv_dim_loc;
-                for (Layer& w : ranks_[size_t(r)].layers) {
-                    visit_layer_kv(w, layer_kv_fmt(w.plan), global_fp4_, pos, kv_dim, ring_.cap,
-                        [&](uint8_t* primary, uint8_t* twin, size_t bytes) {
-                            q.memcpy(primary, src + off, bytes);
-                            if (twin) q.memcpy(twin, src + off, bytes);
-                            off += bytes;
-                        });
-                    if (ring_.poison != gemma4_ring::PoisonOld::Off && w.plan.window > 0) {
-                        const bool lq8 = layer_q8_kv(w.plan);
-                        void* k_buf = lq8 ? static_cast<void*>(w.k_q8) : static_cast<void*>(w.keys);
-                        void* v_buf = lq8 ? static_cast<void*>(w.v_q8) : static_cast<void*>(w.values);
-                        gemma4_ring::launch_poison(q, ring_.poison, lq8, k_buf, v_buf,
-                                                   w.k_sc, w.v_sc, pos - 1, 1, w.plan.window, ring_.cap, kv_dim);
-                    }
-                }
-            });
-            if (off != rank_target_bytes[size_t(r)])
-                throw std::logic_error("Muse HC: restore target size drift");
-        }
+        for (int r = 0; r < tp_; ++r)
+            upload_hc_target(r, pos, entry.rank_blobs[size_t(r)].data(), rank_target_bytes[size_t(r)]);
         if (assistant_) {
             assistant_->restore_host_cache(pos, entry.df2_valid_from,
                                            entry.rank_blobs[0].data() + rank_target_bytes[0], df2_bytes);
@@ -2801,6 +2842,17 @@ public:
         if (slots_ > 1) {
             slot_pos_.assign(size_t(slots_), 0);
             slot_ring_.assign(size_t(slots_), ring_);
+#ifndef B70_XE_LPG
+            const size_t n = size_t(slots_);
+            slot_hc_hist_.resize(n);
+            slot_hc_hist_ok_.assign(n, 1);
+            slot_lcp_target_.assign(n, 0);
+            slot_lcp_saved_.assign(n, 0);
+            slot_lcp_armed_.assign(n, 0);
+            slot_restore_floor_.assign(n, 0);
+            slot_sampling_.resize(n);
+            slot_sampling_history_.resize(n);
+#endif
         }
         if (!draft)
             set_runtime_option("prompt_lookup", slots_ > 1 ? 0 : std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
@@ -3228,9 +3280,11 @@ public:
         init_host_cache();
 #ifndef B70_XE_LPG
         if (slots_ > 1)
-            std::fprintf(stderr, "[Muse] slots: %d of %d tokens, K/V %.2f GiB. Greedy only; host prefix cache and prompt lookup are off; wide_fast_paths=%d\n",
+            // wide_cache: as under --serve, which set_serve_mode() has yet to announce.
+            std::fprintf(stderr, "[Muse] slots: %d of %d tokens, K/V %.2f GiB. Prompt lookup is off; wide_cache=%d wide_sampling=%d wide_fast_paths=%d\n",
                          slots_, ctx_, double(muse::slots_kv_bytes(cfg_, ranks_[0].layout, ctx_, slots_, quality_.q8_kv, hybrid_kv_, global_fp4_)) /
                                            double(size_t(1) << 30),
+                         int(supports_wide_batch() && parse_host_cache_env(hc_env_slots(), true).enabled), int(supports_wide_sampling()),
                          int(wide_fast_paths_));
         iq_luts_guard.armed = false;
 #endif
@@ -3263,7 +3317,8 @@ public:
         hc_serve_mode_ = serve;
         init_host_cache();
     }
-    bool supports_host_prefill() const override { return hc_active(); }
+    // F and KP keep one sequence, with hc_hist_ and next tokens. Several slots share the cache through WR instead.
+    bool supports_host_prefill() const override { return slots_ == 1 && hc_active(); }
     PrefillCacheStats last_prefill_stats() const override { return hc_last_; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         hc_last_ = {};
@@ -3280,7 +3335,7 @@ public:
         const size_t lookup_n = sampling ? (n - 1) : n;
         size_t restored = 0;
         int32_t next_tok = -1;
-        if (hc_active() && pos_ == 0 && lookup_n > 0) {
+        if (supports_host_prefill() && pos_ == 0 && lookup_n > 0) {
             const size_t first_img = muse::hc_plan::first_picture_token(tokens, n);
             const HostCacheEntry* hit = nullptr;
             if (first_img < lookup_n) {
@@ -3329,7 +3384,7 @@ public:
                 hc_last_.evaluated = off - restored;
                 return -1;
             }
-            if (hc_active()) {
+            if (supports_host_prefill()) {
                 const double t0 = now_s();
                 if (save_host_snapshot(sampling ? -1 : next_tok)) hc_last_.keep_ms = (now_s() - t0) * 1e3;
             }
@@ -3474,7 +3529,7 @@ public:
     void finish_request() override { finish_request_impl(/*allow_save=*/!last_req_cancelled_); }
     void finish_request_impl(bool allow_save) {
         double finish_keep_ms = 0.0;
-        if (allow_save && hc_active() && hc_hist_ok_ && pos_ > 0) {
+        if (allow_save && supports_host_prefill() && hc_hist_ok_ && pos_ > 0) {
             const double t0 = now_s();
             try {
                 if (save_host_snapshot(/*next_tok=*/-1)) finish_keep_ms = (now_s() - t0) * 1e3;
@@ -3579,6 +3634,14 @@ public:
         hc_hist_.clear();
         hc_hist_ok_ = true;
         hc_last_ = {};
+#ifndef B70_XE_LPG
+        if (slots_ > 1)
+            for (int s = 0; s < slots_; ++s) {
+                rewind_slot(s, 0);
+                clear_slot_lcp(s);
+                slot_sampling_[size_t(s)] = {};
+            }
+#endif
         lookup_.clear();
         sampling_history.clear();
         if (first_err) std::rethrow_exception(first_err);
@@ -3608,6 +3671,72 @@ public:
     bool supports_wide_mask() const override { return supports_wide_batch(); }
     bool supports_slot_prefill() const noexcept override { return tp_ == 1 && slots_ > 1 && !assistant_; }
 
+    // Wave-P1B, serve `WR`: load the longest saved prefix of a prompt into a slot. The prompt goes on at out_restored, with prefill_slot_chunk().
+    // A chunk that ends at out_lcp_target (0: none) without logits saves what the slot then holds, for the prompts that share it.
+    bool supports_wide_prefix_cache() const noexcept { return supports_wide_batch() && hc_active(); }
+    bool restore_wide_slot_prefix(int slot, const int32_t* tokens, int n, int lcp_hint, int& out_restored, int& out_lcp_target) {
+        if (!supports_wide_prefix_cache()) return false;
+        check_slot_call();
+        check_slot(slot);
+        if (!tokens || n < 2 || n > ctx_ || lcp_hint < 0)
+            throw std::invalid_argument("Muse wide prefix: 2..ctx tokens and a hint >= 0 required");
+        check_vocab(tokens, n);
+        int restored = 0;
+        // Never the whole prompt: WC needs a row to score.
+        if (const HostCacheEntry* hit = hc_cache_.find_longest_prefix(hc_key(0), tokens, size_t(n - 1), /*touch=*/true,
+                                                                      /*allow_exact_without_next=*/true)) {
+            restore_slot_snapshot(slot, *hit);
+            restored = int(hit->tokens.size());
+        }
+        const bool lcp_on = host_cache_lcp_enabled();
+        const size_t minimum = hc_cache_.min_tokens();
+        const size_t planned = prefix_lcp_.plan_checkpoint(tokens, size_t(n), size_t(restored), minimum, lcp_on);
+        const int target = muse::wide_cache::lcp_target(planned, size_t(restored), n, minimum, lcp_hint, ctx_, lcp_on);
+        slot_lcp_target_[size_t(slot)] = target;
+        slot_lcp_saved_[size_t(slot)] = size_t(restored);
+        slot_lcp_armed_[size_t(slot)] = 1;
+        out_restored = restored;
+        out_lcp_target = target;
+        // Last, and optional: without memory for it, only later prompts miss a checkpoint.
+        if (lcp_on) {
+            try { prefix_lcp_.record(tokens, size_t(n)); }
+            catch (const std::bad_alloc&) {}
+        }
+        return true;
+    }
+
+    // Wave-P1B, serve `WS`: sampling of one slot, in WC and W, until the next call or reset(). The tokens are those of a graph with one slot
+    // under set_sampling(). supports_sampling() stays false: that one is for the whole graph, and the calls of the slots refuse it.
+    bool supports_wide_sampling() const noexcept { return kWideSlotApi && supports_wide_batch(); }
+    bool slot_sampling_active(int slot) const noexcept {
+        return slot >= 0 && size_t(slot) < slot_sampling_.size() && sampling_needed(slot_sampling_[size_t(slot)]);
+    }
+    // If it throws, the slot keeps its parameters and its history.
+    void set_slot_sampling(int slot, const sampler::SamplingParams& p) {
+        if (!supports_wide_sampling()) throw std::runtime_error("Muse: no slots, start with --slots 2..16 on one card");
+        check_slot(slot);
+        if (const std::string why = sampler::validate_sampling_params(p); !why.empty()) throw std::invalid_argument(why);
+        const size_t s = size_t(slot);
+        sampler::SamplingParams own = p;
+        own.banned_tokens = nullptr;   // not owned, as in set_sampling()
+        own.n_banned = 0;
+        // The slot may hold tokens already, as after a WR. A chunk or step at position 0 drops those of an earlier request.
+        std::vector<int32_t> seen;
+        if (const size_t held = size_t(slot_pos_[s]); held && sampling_needed(own)) {
+            if (slot_hc_hist_ok_[s] && slot_hc_hist_[s].size() == held) {
+                seen = slot_hc_hist_[s];
+            } else if (slot_sampling_active(slot) && slot_sampling_history_[s].size() == held) {
+                slot_sampling_[s] = own;   // append_slot_history() ran out of memory, but this history is complete
+                return;
+            } else {
+                throw std::runtime_error("Muse: slot history unavailable for mid-slot sampling");
+            }
+        }
+        slot_sampling_[s] = own;
+        slot_sampling_history_[s].swap(seen);
+    }
+    void reset_slot_sampling(int slot) { set_slot_sampling(slot, {}); }
+
     void forward_wide_batch(const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out) override {
         forward_wide_batch_masked(tokens, slots, pos_arr, B, nullptr, out);
     }
@@ -3626,6 +3755,7 @@ public:
         std::array<gemma4_ring::Config, muse::kMaxWideSlots> rings{};
         std::array<int, muse::kMaxWideSlots> ring_pos{};
         for (int b = 0; b < B; ++b) {
+            check_restore_floor(slots[b], pos_arr[b]);
             rings[size_t(b)] = slot_ring_[size_t(slots[b])];
             ring_pos[size_t(b)] = gemma4_ring::translate(rings[size_t(b)], pos_arr[b], 1);
         }
@@ -3647,10 +3777,15 @@ public:
         staged_out.fill(-1);
         std::array<uint8_t, muse::kMaxWideSlots> staged_need{};
         for (int b = 0; b < B; ++b) staged_need[size_t(b)] = (!needs_logits || needs_logits[b]) ? 1u : 0u;
+        // Every slot has one row at most. Once all have room for its token, nothing after forward() can throw.
+        for (int b = 0; b < B; ++b) reserve_slot_histories(slots[b], 1);
         // If the step fails, the slots still hold the tokens before their rows.
         for (int b = 0; b < B; ++b) {
             slot_ring_[size_t(slots[b])] = rings[size_t(b)];
             slot_pos_[size_t(slots[b])] = pos_arr[b];
+            rewind_slot(slots[b], pos_arr[b]);
+            if (pos_arr[b] == 0) clear_slot_lcp(slots[b]);
+            if (staged_need[size_t(b)] && slot_sampling_active(slots[b])) step.sampled |= 1u << b;
         }
         sync_slot0();
         const ProfStep prof(*this, prof_decode_, B);
@@ -3663,6 +3798,8 @@ public:
         }
         for (int b = 0; b < B; ++b) {
             slot_pos_[size_t(slots[b])] = pos_arr[b] + 1;
+            append_slot_history(slots[b], tokens + b, 1);
+            append_slot_sampling_history(slots[b], tokens + b, 1);
             if (any_needed && staged_need[size_t(b)]) staged_out[size_t(b)] = next[size_t(b)];
         }
         sync_slot0();
@@ -3671,26 +3808,50 @@ public:
     // A prompt chunk of one slot, on the kernels and with the bits of forward_chunk(). M: up to max_prefill_chunk().
     int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
         check_slot_call();
-        if (slot < 0 || slot >= slots_) throw std::out_of_range("Muse slot prefill: slot out of range");
+        check_slot(slot);
+        const size_t s = size_t(slot);
         if (!tokens || M < 1 || M > prefill_rows())
             throw std::invalid_argument("Muse slot prefill: chunks of 1.." + std::to_string(prefill_rows()) + " tokens");
-        if (pos0 < 0 || pos0 > slot_pos_[size_t(slot)] || M > ctx_ - pos0)
+        if (pos0 < 0 || pos0 > slot_pos_[s] || M > ctx_ - pos0)
             throw std::invalid_argument("Muse slot prefill: position outside the slot or the context");
         check_vocab(tokens, M);
+        check_restore_floor(slot, pos0);
         {   // As above: refuse before the first change. forward() translates again.
-            auto ring = slot_ring_[size_t(slot)];
+            auto ring = slot_ring_[s];
             (void)gemma4_ring::translate(ring, pos0, M);
         }
-        const ProfStep prof(*this, M > 1 ? prof_prefill_ : prof_decode_, M);
-        const SlotView view(*this, slot, pos0);
+        if (pos0 == 0 && muse::wide_cache::clear_lcp_on_pos0(slot_lcp_armed_[s] != 0, slot_lcp_saved_[s])) clear_slot_lcp(slot);
+        slot_lcp_armed_[s] = 0;
+        rewind_slot(slot, pos0);
         int32_t next = -1;
-        try {
-            forward(tokens, M, compute_logits ? 1 : 0, &next);
-        } catch (...) {
-            last_scores_ = 0;
-            throw;
+        {
+            const ProfStep prof(*this, M > 1 ? prof_prefill_ : prof_decode_, M);
+            const SlotView view(*this, slot, pos0);
+            SlotSamplingScope sampling(*this, slot, tokens, M);
+            try {
+                forward(tokens, M, compute_logits ? 1 : 0, &next);
+            } catch (...) {
+                last_scores_ = 0;
+                throw;
+            }
+            sampling.keep();
+            slot_pos_[s] = pos0 + M;   // before ~SlotView(), which copies that of slot 0 to pos_
         }
-        slot_pos_[size_t(slot)] = pos0 + M;
+        append_slot_history(slot, tokens, M);
+        // The snapshots take a SlotView of their own, and two of them would shift the pointers twice: only from here on.
+        if (const int target = slot_lcp_target_[s]; target > 0 && slot_pos_[s] >= target) {
+            if (slot_pos_[s] == target && !compute_logits && save_slot_snapshot(slot, -1, 0)) slot_lcp_saved_[s] = size_t(target);
+            slot_lcp_target_[s] = 0;
+        }
+        if (compute_logits) {
+            if (hc_active()) {
+                // Not slot_lcp_saved_: that entry may be gone since, or a peer may have saved a longer one. If it is still there, this
+                // finds it or a longer one.
+                const size_t protect = muse::wide_cache::shared_prefix(hc_cache_, hc_key(0), slot_hc_hist_[s]);
+                save_slot_snapshot(slot, slot_sampling_active(slot) ? -1 : next, protect);
+            }
+            clear_slot_lcp(slot);
+        }
         return next;
     }
 #endif
@@ -3862,6 +4023,7 @@ private:
     // The rows of a wide step, for the layers with full attention and for those with the ring.
     struct SlotStep {
         muse::WideSlotTable full{}, swa{};
+        uint32_t sampled = 0;   // bit per row: its token is wanted, and the sampling of its slot is active
     };
     void sync_slot0() noexcept {
         pos_ = slot_pos_[0];
@@ -3869,7 +4031,63 @@ private:
     }
     void check_slot_call() const {
         if (!supports_wide_batch()) throw std::runtime_error("Muse: no slots, start with --slots 2..16 on one card");
-        if (logits_selection_active()) throw std::invalid_argument("Muse: several slots are greedy only");
+        if (logits_selection_active()) throw std::invalid_argument("Muse: several slots take sampling per slot only (WS), and no structured output");
+    }
+    void check_slot(int slot) const {
+        if (slot < 0 || slot >= slots_) throw std::out_of_range("Muse: slot out of range");
+    }
+    // Refuses a step back to ring rows that the last WR did not load. The ring's own guard only knows the rows overwritten since.
+    void check_restore_floor(int slot, int pos) const {
+        const size_t s = size_t(slot);
+        if (pos < slot_pos_[s] && !muse::wide_cache::restore_floor_ok(pos, slot_restore_floor_[s], ring_.window))
+            throw std::runtime_error("Muse: rewind of slot " + std::to_string(slot) + " to position " + std::to_string(pos) +
+                                     " needs window rows before " + std::to_string(slot_restore_floor_[s]) + ", which its snapshot did not have");
+    }
+    // Room for n more tokens. Throws only for the sampling history: without the other, append_slot_history() gives up the snapshots.
+    void reserve_slot_histories(int slot, int n) {
+        const size_t s = size_t(slot);
+        if (slot_sampling_active(slot)) muse::wide_cache::reserve_append(slot_sampling_history_[s], size_t(n));
+        if (!slot_hc_hist_ok_[s]) return;
+        try { muse::wide_cache::reserve_append(slot_hc_hist_[s], size_t(n)); }
+        catch (const std::bad_alloc&) {}
+    }
+    // The slot is about to continue at `pos`, or to restart at 0. Its sampling stays.
+    void rewind_slot(int slot, int pos) noexcept {
+        const size_t s = size_t(slot), n = size_t(pos);
+        if (slot_hc_hist_[s].size() > n) slot_hc_hist_[s].resize(n);
+        if (slot_sampling_history_[s].size() > n) slot_sampling_history_[s].resize(n);
+        if (!n) {
+            slot_hc_hist_ok_[s] = 1;
+            slot_restore_floor_[s] = 0;
+        }
+    }
+    void clear_slot_lcp(int slot) noexcept {
+        const size_t s = size_t(slot);
+        slot_lcp_target_[s] = 0;
+        slot_lcp_saved_[s] = 0;
+        slot_lcp_armed_[s] = 0;
+    }
+    // Tokens that are in the K/V of the slot now. Without memory for them the slot only loses its snapshots.
+    void append_slot_history(int slot, const int32_t* tokens, int n) noexcept {
+        auto& hist = slot_hc_hist_[size_t(slot)];
+        if (!slot_hc_hist_ok_[size_t(slot)]) return;
+        try { hist.insert(hist.end(), tokens, tokens + n); }
+        catch (...) { hist.clear(); slot_hc_hist_ok_[size_t(slot)] = 0; }
+    }
+    void append_slot_sampling_history(int slot, const int32_t* tokens, int n) {
+        auto& hist = slot_sampling_history_[size_t(slot)];
+        if (slot_sampling_active(slot)) hist.insert(hist.end(), tokens, tokens + n);
+    }
+    // sampling_row_history() of a slot.
+    std::vector<int32_t> slot_row_history(int slot, const int32_t* anc = nullptr, size_t n_anc = 0) const {
+        const auto& p = slot_sampling_[size_t(slot)];
+        const auto& hist = slot_sampling_history_[size_t(slot)];
+        std::vector<int32_t> h;
+        if (!p.has_rep()) return h;
+        const size_t keep = p.repetition_last_n < 0 ? hist.size() : std::min(hist.size(), size_t(p.repetition_last_n));
+        h.assign(hist.end() - std::ptrdiff_t(keep), hist.end());
+        if (anc && n_anc) h.insert(h.end(), anc, anc + n_anc);
+        return h;
     }
     void check_vocab(const int32_t* tokens, int n) const {
         if (std::any_of(tokens, tokens + n, [&](int32_t t) { return t < 0 || t >= cfg_.vocab_size; }))
@@ -3908,6 +4126,103 @@ private:
         MuseGlimmerGraph& g_;
         size_t slot_;
     };
+    // forward() of one slot samples as set_sampling() would have it: that state and the slot's change places. As UniversalEngine::prefill(),
+    // it records the tokens of the chunk before their last row is sampled. They go again unless keep() says that the chunk is done.
+    class SlotSamplingScope {
+    public:
+        SlotSamplingScope(MuseGlimmerGraph& graph, int slot, const int32_t* tokens, int M)
+            : g_(graph), slot_(size_t(slot)), before_(graph.slot_sampling_history_[size_t(slot)].size()) {
+            g_.append_slot_sampling_history(slot, tokens, M);   // may throw, with nothing changed
+            swap();
+        }
+        ~SlotSamplingScope() {
+            swap();
+            if (!kept_) g_.slot_sampling_history_[slot_].resize(before_);
+        }
+        void keep() noexcept { kept_ = true; }
+        SlotSamplingScope(const SlotSamplingScope&) = delete;
+        SlotSamplingScope& operator=(const SlotSamplingScope&) = delete;
+
+    private:
+        void swap() noexcept {
+            std::swap(g_.sampling_, g_.slot_sampling_[slot_]);
+            g_.sampling_history.swap(g_.slot_sampling_history_[slot_]);
+        }
+        MuseGlimmerGraph& g_;
+        size_t slot_, before_;
+        bool kept_ = false;
+    };
+
+    // The K/V of a snapshot into a slot, whatever it held. If that fails, the slot is empty.
+    void restore_slot_snapshot(int slot, const HostCacheEntry& hit) {
+        const size_t s = size_t(slot);
+        const int pos = int(hit.tokens.size());
+        if (pos <= 0 || pos > ctx_ || hit.rank_blobs.size() != 1)
+            throw std::runtime_error("Muse HC: invalid slot snapshot length or rank count");
+        const size_t bytes = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[0].layout, pos, quality_.q8_kv, false, 0, hybrid_kv_, global_fp4_);
+        if (hit.rank_blobs[0].count != bytes || !hit.rank_blobs[0].data())
+            throw std::runtime_error("Muse HC: slot snapshot layout mismatch");
+        last_split_head_ = last_fused_head_ = false;
+        last_scores_ = 0;
+        const SlotView view(*this, slot, 0);
+        try {
+            slot_hc_hist_[s] = hit.tokens;
+            if (slot_sampling_active(slot)) slot_sampling_history_[s] = hit.tokens;
+            upload_hc_target(0, pos, hit.rank_blobs[0].data(), bytes);
+        } catch (...) {
+            ring_.hw = ring_.last_lo = 0;
+            rewind_slot(slot, 0);
+            slot_hc_hist_ok_[s] = 0;
+            clear_slot_lcp(slot);
+            throw;
+        }
+        // ~SlotView() copies ring_ to slot_ring_[slot], and the position of slot 0 to pos_: both have to be right before it runs.
+        ring_.hw = pos;
+        ring_.last_lo = gemma4_ring::live_lo(pos - 1, ring_.window);
+        slot_pos_[s] = pos;
+        slot_hc_hist_ok_[s] = 1;
+        slot_restore_floor_[s] = ring_.last_lo;   // max(0, pos - window), the first row of plan_swa_slice()
+    }
+    // Saves what the slot holds. protect: length of a saved prefix of it that must not make room for it. False: not saved, nothing lost.
+    bool save_slot_snapshot(int slot, int32_t next_tok, size_t protect) {
+        const size_t s = size_t(slot);
+        const int pos = slot_pos_[s];
+        const auto& ids = slot_hc_hist_[s];
+        if (!supports_wide_prefix_cache() || !slot_hc_hist_ok_[s] || pos <= 0 || pos > ctx_ ||
+            size_t(pos) < hc_cache_.min_tokens() || ids.size() != size_t(pos))
+            return false;
+        const size_t bytes = muse::hc_plan::rank_snapshot_bytes(cfg_, ranks_[0].layout, pos, quality_.q8_kv, false, 0, hybrid_kv_, global_fp4_);
+        HostCacheEntry entry;
+        entry.key = hc_key(0);   // no pictures with several slots
+        if (const size_t budget = hc_cache_.max_bytes(); bytes > budget && !hc_oversize_warned_) {   // as in save_host_snapshot()
+            hc_oversize_warned_ = true;
+            size_t suggest_mb = 1024;
+            while (suggest_mb < (size_t(1) << 20) && (suggest_mb << 20) < bytes) suggest_mb <<= 1;
+            std::fprintf(stderr,
+                         "[Muse] Host prefix cache oversize skip: slot %d, %d tokens, %.1f MiB exceeds B70_HOST_CACHE_MB=%zu; "
+                         "set B70_HOST_CACHE_MB>=%zu to cache it\n",
+                         slot, pos, double(bytes) / double(1u << 20), budget >> 20, suggest_mb);
+        }
+        if (!hc_cache_.prepare_slot(entry.key, ids.data(), ids.size(), bytes, next_tok, protect)) return false;
+        try {
+            entry.tokens = ids;
+            entry.next_tok = next_tok;
+            entry.rank_blobs.resize(1);
+            entry.rank_blobs[0].resize(bytes);
+            if (entry.rank_blobs[0].count != bytes || !entry.rank_blobs[0].data()) throw std::bad_alloc();
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        {
+            const SlotView view(*this, slot, pos);
+            download_hc_target(0, pos, entry.rank_blobs[0].data(), bytes);
+        }
+        try {
+            return hc_cache_.insert(std::move(entry), protect);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
 
     void compact_path(const int* path_rows, int count) {
         const int ring_pos = pos_ - gemma4_ring::ring_shift(pos_, ring_.window, ring_.cap);
@@ -3959,7 +4274,7 @@ private:
 #ifndef B70_XE_LPG
         record_draft_context(tokens, size_t(n));
 #endif
-        if (hc_active() && hc_hist_ok_) {
+        if (supports_host_prefill() && hc_hist_ok_) {
             try { hc_hist_.insert(hc_hist_.end(), tokens, tokens + n); }
             catch (...) { hc_hist_.clear(); hc_hist_ok_ = false; }
         }
@@ -3968,6 +4283,10 @@ private:
         if (slots_ > 1) {   // the calls without a slot run on slot 0
             slot_pos_[0] = pos_;
             slot_ring_[0] = ring_;
+#ifndef B70_XE_LPG
+            append_slot_history(0, tokens, n);
+            append_slot_sampling_history(0, tokens, n);
+#endif
         }
     }
 
@@ -5353,7 +5672,8 @@ private:
         };
 #ifndef B70_XE_LPG
         bool head_rounded = head_records;   // whether the scratch has these rows: then the head need not round them
-        if (!sampling_active() && !split && kq_head_argmax(queue, scores, head_records)) {
+        const bool any_slot_sampled = multi && multi->sampled;
+        if (!sampling_active() && !any_slot_sampled && !split && kq_head_argmax(queue, scores, head_records)) {
             last_fused_head_ = true;
             prof.end();
             read_picks();
@@ -5372,6 +5692,39 @@ private:
             project(queue, head_, a.norm, logits_, scores);
         prof.span("pick");
         const int V = cfg_.vocab_size;
+        const size_t up_bytes = size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float);
+#ifndef B70_XE_LPG
+        if (any_slot_sampled) {
+            // Every row under the parameters of its slot. The greedy ones read their logits raw, and sample_rows() writes the softcap into the
+            // row it takes alone, so no row meets it twice. Each row has its own element of picks_ (and its own parts).
+            const auto sampled = [&](int m) { return (multi->sampled >> m & 1u) != 0; };
+            bool any_greedy = false;
+            for (int m = 0; m < scores; ++m) {
+                if (sampled(m)) continue;
+                any_greedy = true;
+                launch_gemma4_softcap_argmax(queue, logits_ + size_t(m) * V, 1, V, cfg_.final_logit_softcap,
+                                             part_vals_ + size_t(m) * kGemma4ArgmaxParts, part_ids_ + size_t(m) * kGemma4ArgmaxParts,
+                                             picks_ + m, nullptr, cfg_.logit_scale);
+            }
+            prof.span("sample");
+            std::array<uint32_t, muse::kMaxWideSlots> got{};
+            for (int m = 0; m < scores; ++m) {
+                if (!sampled(m)) continue;
+                const int slot = multi->full.slot[m];
+                const uint64_t at = uint64_t(std::max(multi->full.pos[m], 0));
+                // decode_step() records the token it feeds before it samples the next one. Here that waits for the step to succeed, so the
+                // row takes its token along. With B70_MUSE_FAST_SAMPLE=0 this is MuseSampleLogits and sample_rows_1rank() on the row.
+                muse::fsample::sample_rows(queue, logits_ + size_t(m) * V, 1, V, {cfg_.final_logit_softcap, cfg_.logit_scale},
+                                           slot_sampling_[size_t(slot)], &at, {slot_row_history(slot, tokens + m, 1)}, &got[size_t(m)],
+                                           {a.up, up_bytes, picks_ + m, picks_pinned_ ? picks_pinned_ + m : nullptr}, &sampler_scratch_);
+            }
+            prof.end();
+            if (any_greedy) read_picks();
+            for (int m = 0; m < scores; ++m)
+                if (sampled(m)) out[m] = got[size_t(m)] == sampler::kNoToken ? 0 : static_cast<int32_t>(got[size_t(m)]);
+            return;
+        }
+#endif
         if (!sampling_active()) {
             launch_gemma4_softcap_argmax(queue, logits_, scores, V, cfg_.final_logit_softcap,
                                           part_vals_, part_ids_, picks_, nullptr, cfg_.logit_scale);
@@ -5389,7 +5742,7 @@ private:
         prof.span("sample");
         const auto sample_fast = [&](const uint64_t* at, const std::vector<std::vector<int32_t>>& hist, uint32_t* got) {
             muse::fsample::sample_rows(queue, logits_, scores, V, {cfg_.final_logit_softcap, cfg_.logit_scale}, sampling_, at, hist, got,
-                                       {a.up, size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float), picks_, picks_pinned_}, &sampler_scratch_);
+                                       {a.up, up_bytes, picks_, picks_pinned_}, &sampler_scratch_);
         };
         if (scores == 1) {
             if (fast_sample) {
