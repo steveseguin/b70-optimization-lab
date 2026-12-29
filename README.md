@@ -215,22 +215,22 @@ is not identical (66.14 dB PSNR). [How we checked](results/wave63-minimax-vae-bf
 
 ### [Prefill and decode speeds](https://neural.download/#recent-benchmarks)
 
-Source builds, December 27 and 28, 2026, one chat at a time.
+Source builds, December 2026, one chat at a time.
 
-**Muse Glimmer 1.5 30B on one B70.** Weights: UD-Q5_K_XL. Draft: DFlash-2 Q4_K_M. [Test details](results/muse-glimmer-1x-3quant-scorecard.md)
+**Muse Glimmer 1.5 30B on one B70.** Weights: UD-Q4_K_XL (14.6 GiB). Draft: DFlash-2 Q4_K_M. [Test details](results/muse-glimmer-1x-3quant-scorecard.md)
 
 | Test | Lossless | Balanced |
 | --- | ---: | ---: |
-| Prefill, 8K prompt | 784.3 | 1,953.6* |
-| Prefill, 262K prompt | 469.5 | 962.0* |
-| Decode with draft, 12 short prompts | 55.5 | 128.6 |
-| Decode without draft, 8K prompt | 23.8 | 24.7* |
-| Decode without draft, 262K prompt | 12.1 | 19.0* |
+| Prefill, 8K prompt | 734.5 | 1,775.5* |
+| Prefill, 262K prompt | 451.7 | 914.5* |
+| Decode with draft, 12 short prompts | 63.5 | 168.1 |
+| Decode without draft, 8K prompt | 33.1 | 35.0* |
+| Decode without draft, 262K prompt | 14.1 | 24.5* |
 
 \* Uses 8-bit memory (Q8_0 KV). The other numbers use full 16-bit KV.
 
 **DeepSeek V4.1 Flash 1214 on six B70s.** Weights: UD-IQ2_XXS (about 2-bit) with MXFP8 Engram. Draft: DSpark Q8_0, up to
-five tokens at a time. Full 16-bit KV in both modes. Test details: [prefill](results/deepseek41-wave49.md), [decode](results/deepseek41-wave33.md)
+five tokens at a time. Full 16-bit KV in both modes. Prefill and decode are from separate builds: [prefill](results/deepseek41-wave49.md), [decode](results/deepseek41-wave33.md)
 
 | Test | Lossless | Balanced |
 | --- | ---: | ---: |

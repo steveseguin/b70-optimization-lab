@@ -753,22 +753,22 @@ b70 run lfm3-1.7b</pre></div>
         <p class="bench-note"><a href="docs/release-notes/arcane-v2.7-universal.md">Test details</a></p>
       </article>
     </div>
-    <p class="bench-kind" style="margin-top:34px;">Source builds · Dec 27–28, 2026 · one chat at a time</p>
+    <p class="bench-kind" style="margin-top:34px;">Source builds · December 2026 · one chat at a time</p>
     <p class="bench-note"><strong>Lossless</strong> gives the same words these weights give without our shortcuts. <strong>Balanced</strong> is faster, but answers can change.</p>
     <div class="bench-grid">
       <article>
         <p class="bench-kind">1 B70 · Chat and long documents</p>
         <h3>Muse Glimmer 1.5 30B</h3>
-        <p class="bench-spec"><strong>Weights</strong> UD-Q5_K_XL, 20.3 GiB<br><strong>Draft</strong> DFlash-2, Q4_K_M</p>
+        <p class="bench-spec"><strong>Weights</strong> UD-Q4_K_XL, 14.6 GiB<br><strong>Draft</strong> DFlash-2, Q4_K_M</p>
         <table>
           <caption>Tokens per second</caption>
           <thead><tr><th scope="col">Test</th><th scope="col">Lossless</th><th scope="col">Balanced</th></tr></thead>
           <tbody>
-            <tr><th scope="row">Prefill, 8K prompt</th><td>784.3</td><td>1,953.6*</td></tr>
-            <tr><th scope="row">Prefill, 262K prompt</th><td>469.5</td><td>962.0*</td></tr>
-            <tr><th scope="row">Decode with draft, short prompts</th><td>55.5</td><td>128.6</td></tr>
-            <tr><th scope="row">Decode without draft, 8K prompt</th><td>23.8</td><td>24.7*</td></tr>
-            <tr><th scope="row">Decode without draft, 262K prompt</th><td>12.1</td><td>19.0*</td></tr>
+            <tr><th scope="row">Prefill, 8K prompt</th><td>734.5</td><td>1,775.5*</td></tr>
+            <tr><th scope="row">Prefill, 262K prompt</th><td>451.7</td><td>914.5*</td></tr>
+            <tr><th scope="row">Decode with draft, short prompts</th><td>63.5</td><td>168.1</td></tr>
+            <tr><th scope="row">Decode without draft, 8K prompt</th><td>33.1</td><td>35.0*</td></tr>
+            <tr><th scope="row">Decode without draft, 262K prompt</th><td>14.1</td><td>24.5*</td></tr>
           </tbody>
         </table>
         <p class="bench-note">* 8-bit KV. The rest use full 16-bit KV. <a href="results/muse-glimmer-1x-3quant-scorecard.md">Test details</a></p>
@@ -788,7 +788,7 @@ b70 run lfm3-1.7b</pre></div>
             <tr><th scope="row">Decode with draft, prose</th><td>56.3</td><td>87.0</td></tr>
           </tbody>
         </table>
-        <p class="bench-note">Full 16-bit KV. A 2K prompt took <a href="data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json">4.29 s</a> to its first token in Lossless. An earlier 12-task test ran at <a href="#source-runs">45.9 with the draft and 32.3 without</a>. Test details: <a href="results/deepseek41-wave49.md">prefill</a>, <a href="results/deepseek41-wave33.md">decode</a></p>
+        <p class="bench-note">Full 16-bit KV. A 2K prompt took <a href="data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json">4.29 s</a> to its first token in Lossless. An earlier 12-task test ran at <a href="#source-runs">45.9 with the draft and 32.3 without</a>. Separate builds: <a href="results/deepseek41-wave49.md">prefill</a>, <a href="results/deepseek41-wave33.md">decode</a></p>
       </article>
     </div>
   </div>
