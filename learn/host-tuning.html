@@ -90,7 +90,7 @@
     </tbody>
   </table></div>
   <p>Small waits add up. A <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/notes/2026-09-01-qwen38-fp8-mtp1-shape-profiler-r61.md">profile of eight decode steps</a> counted 1,056 operations per worker just to combine results across the two cards. Each synchronization gives the CPU another opportunity to delay the next step.</p>
-  <p>To repeat this historical check, use the <a href="../experiments/qwen38-27b-b70/scripts/qwen38-fp8-host-submission-latency-probe.py">probe script</a> inside the matching R139 vLLM image with one B70 visible. It imports that image’s XPU kernels. Compare the output with the <a href="../experiments/qwen38-27b-b70/data/2026-09-02-qwen38-host-submission-latency-probe-two-b70-host.json">EPYC probe data</a>.</p>
+  <p>To repeat this historical check, use the <a href="../experiments/qwen38-27b-b70/scripts/qwen38-fp8-host-submission-latency-probe.py">probe script</a> inside the matching R139 vLLM image with one B70 visible. It imports that image’s XPU kernels. Compare the output with the <a href="../experiments/qwen38-27b-b70/data/2026-09-02-qwen38-host-submission-latency-probe-two-b70-host.json">EPYC probe data (JSON)</a>.</p>
   <pre class="command"><code>python3 qwen38-fp8-host-submission-latency-probe.py probe.json
 cat probe.json</code></pre>
   </details>

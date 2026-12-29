@@ -366,11 +366,11 @@ Tests from before December 29 used source builds. A dash means not measured.
 | Model | Weights and draft | B70 cards | Prefill | Lossless decode | Balanced decode (lossy) | Test |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | Qwen4 35B-A3B | XeBit4 + DFlash-2 | 1 | 12,543.2 Balanced (4K) | 267.3 | — | [Six prompts, Dec 28](results/wave63-minimax-vae-bf16-dblaze-v4.md) |
-| Qwen4 35B-A3B | XeBit4 + DFlash-2 | 2 | — | 372.8 | — | [Three short prompts, Dec 14](docs/release-notes/arcane-v2.0b-gqa-splitk-minv-gemma4-mtp259-qwen4-373-tok405-receipts.json) (JSON) |
+| Qwen4 35B-A3B | XeBit4 + DFlash-2 | 2 | — | 372.8 | — | Three short prompts, Dec 14 · [data (JSON)](docs/release-notes/arcane-v2.0b-gqa-splitk-minv-gemma4-mtp259-qwen4-373-tok405-receipts.json) |
 | Qwen4 35B-A3B | XeBit4 + DFlash-2 | 4 | — | 428.8 | — | [Six prompts, Dec 28](results/wave63-minimax-vae-bf16-dblaze-v4.md) |
 | Qwen4 35B-A3B | UD-Q4_K_XL + DFlash-2 | 1 | 12,034.7 Balanced (4K) | 224.2 | — | [Six prompts, Dec 28](results/wave63-minimax-vae-bf16-dblaze-v4.md) |
-| Qwen4 35B-A3B | GSQ-RCO-IQ3_S + DFlash-2 | 1 | — | 219.9 | — | [Three short prompts, Dec 14](docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json) (JSON) |
-| Qwen4 35B-A3B | GSQ-RCO-IQ3_S + DFlash-2 | 2 | — | 293.8 | — | [Three short prompts, Dec 14](docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json) (JSON) |
+| Qwen4 35B-A3B | GSQ-RCO-IQ3_S + DFlash-2 | 1 | — | 219.9 | — | Three short prompts, Dec 14 · [data (JSON)](docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json) |
+| Qwen4 35B-A3B | GSQ-RCO-IQ3_S + DFlash-2 | 2 | — | 293.8 | — | Three short prompts, Dec 14 · [data (JSON)](docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json) |
 | Muse Glimmer 1.5 30B | UD-Q5_K_XL + DFlash-2 | 1 | 784.3 / 1,953.6\* (8K) | 55.5 | 128.6 | [12 prompts, Dec 27](results/muse-glimmer-1x-3quant-scorecard.md) |
 | Muse Glimmer 1.5 30B | UD-Q4_K_XL + DFlash-2 | 1 | 734.5 / 1,775.5\* (8K) | 63.5 | 168.1 | [12 prompts, Dec 27](results/muse-glimmer-1x-3quant-scorecard.md) |
 | Muse Glimmer 1.5 30B | GSQ-RCO-IQ3_XXS + DFlash-2 | 1 | 233.1 / 652.1\* (8K) | 64.5 | 141.9 | [12 prompts, Dec 27](results/muse-glimmer-1x-3quant-scorecard.md) |
@@ -383,15 +383,15 @@ Tests from before December 29 used source builds. A dash means not measured.
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 4 | — | 249.6 | — | [One prompt, Dec 22](results/code-swarm-wave26b.md) |
 | LFM2.5 24B-A2B | Q8_0 + DSpark | 1 | 706.7 / 706.6 (2K) | 165.5 | 152.3 | [Five prompts, Dec 29](results/lfm25-dspark-wave67.md) |
 | LFM2.5 2.6B | Q8_0, no draft | 1 | 3,413.2 / 3,864.7 (2K) | 128.7 | 131.9 | [One prompt, Dec 28](results/lfm25-1x-wave2.md) |
-| LFM3 1.7B | NVFP4, no draft | 1 | 6,911.5 / 6,929.0 (1K) | 112.4 | 110.5 | [One prompt, Dec 17](docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json) (JSON) |
+| LFM3 1.7B | NVFP4, no draft | 1 | 6,911.5 / 6,929.0 (1K) | 112.4 | 110.5 | One prompt, Dec 17 · [data (JSON)](docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json) |
 | LFM2-VL 1.6B | Q8_0, table picture | 1 | — | 218.5 | — | [One picture, Dec 20](notes/2026-12-20-multi-model-vision-benchmark.md) |
-| Gemma 4 26B-A4B | UD-Q8_K_XL + MTP | 1 | — | 160.5 | — | [Three prompts, Dec 14](docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json) (JSON) |
-| Gemma 4 26B-A4B | UD-Q8_K_XL + MTP | 2 | — | 220.5 | — | [Three prompts, Dec 14](docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json) (JSON) |
+| Gemma 4 26B-A4B | UD-Q8_K_XL + MTP | 1 | — | 160.5 | — | Three prompts, Dec 14 · [data (JSON)](docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json) |
+| Gemma 4 26B-A4B | UD-Q8_K_XL + MTP | 2 | — | 220.5 | — | Three prompts, Dec 14 · [data (JSON)](docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json) |
 | Qwen3.8 27B | Q4_K_M + MTP | 1 | — | 50.5 | 67.9 | [One short prompt on v2.8](results/ikc-phase0c-wave71.md) |
 | GLM-4.7-Flash 30B-A3B | UD-Q4_K_XL, no draft | 1 | — | 100.0 | 100.3 | [One short prompt on v2.8](results/ikc-phase0c-wave71.md) |
 | MiniCPM5 2B | Q4_K_M, no draft | 1 | — | 179.0 | 173.2 | [One short prompt on v2.8](results/ikc-phase0c-wave71.md) |
-| DeepSeek-Coder-V2-Lite | Q4_K_M, no draft | 1 | — | 146.5 | — | [One code prompt, Dec 17](docs/release-notes/arcane-v2.2f-deepseek41-1214-q8-dual-qkv-0ulp-q6k-wqb-mt16-receipts.json) (JSON) |
-| DeepSeek-Coder-V2-Lite | Q4_K_M, no draft | 2 | — | 166.9 | — | [One code prompt, Dec 17](docs/release-notes/arcane-v2.2f-deepseek41-1214-q8-dual-qkv-0ulp-q6k-wqb-mt16-receipts.json) (JSON) |
+| DeepSeek-Coder-V2-Lite | Q4_K_M, no draft | 1 | — | 146.5 | — | One code prompt, Dec 17 · [data (JSON)](docs/release-notes/arcane-v2.2f-deepseek41-1214-q8-dual-qkv-0ulp-q6k-wqb-mt16-receipts.json) |
+| DeepSeek-Coder-V2-Lite | Q4_K_M, no draft | 2 | — | 166.9 | — | One code prompt, Dec 17 · [data (JSON)](docs/release-notes/arcane-v2.2f-deepseek41-1214-q8-dual-qkv-0ulp-q6k-wqb-mt16-receipts.json) |
 
 \* Uses 8-bit KV with extra engine settings, listed in the test. We have no speed test of Ornith 1.5, Ternary-Bonsai 2.5 or
 the Qwen3.5 models from a recent build.
