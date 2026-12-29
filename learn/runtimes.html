@@ -57,28 +57,28 @@
 <header class="hero"><div class="wrap">
   <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 07 <span>/</span> Arcane</p>
   <h1>Running Arcane on Intel Arc</h1>
-  <p>The runtime loads the weights and runs the model. The server receives your requests. Match the two before you test a new feature or compare two machines.</p>
+  <p>Pick an engine, build it yourself if you need to, and check that your cards talk to each other directly.</p>
 </div></header>
 
 <main id="main"><div class="wrap">
 <div class="reading">
   <aside class="contents" aria-label="Page contents">
     <strong>On this page</strong>
-    <a href="#choice">Choose a runtime</a>
+    <a href="#choice">Which one to use</a>
     <a href="#current-build">Build from source</a>
     <a href="#multi-gpu">Multi-GPU checks</a>
-    <a href="#prefix-cache">Cache isolation</a>
+    <a href="#prefix-cache">Prompt cache</a>
   </aside>
   <article class="prose">
-  <h2 id="choice">Which runtime fits your model?</h2>
-  <p><strong>Arcane</strong> uses a unified C++/SYCL/ESIMD binary for Intel Xe2. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md#dispatch-and-translation-units">build</a> links eight translation units that share GPU kernels. The loader recognizes 20 GGUF <a href="models.html">architecture keys</a>, plus Qwen4 safetensors.</p>
-  <p><strong>Replaying an older result?</strong> Match the recipe’s runtime. The <a href="../guides.html?q=llama.cpp">llama.cpp recipes</a> use SYCL builds for GGUF files. The <a href="../guides.html?q=vLLM">vLLM XPU recipes</a> pin containers, batching settings and patches. The same model name can hide different weight formats and arithmetic.</p>
-  <aside class="callout key"><strong class="tag">Which version do I have?</strong>
-    <p>The <a href="../downloads.html#universal-release">Linux download</a> includes the Intel runtime libraries. You need a GPU driver and weights. Lab tests of source builds can be newer than the download, so check which one a result used.</p>
-  </aside>
+  <h2 id="choice">Which one should you use?</h2>
+  <ul>
+    <li><strong>Arcane</strong> for the newest models on Intel Xe2 cards like the B70. The <a href="../downloads.html">download</a> includes the Intel libraries, so you only need the GPU driver and a model.</li>
+    <li><strong>llama.cpp</strong> or <strong>vLLM</strong> to repeat one of our <a href="../guides.html">older recipes</a>. Use the exact version the recipe names, because the same model name can hide different weights and settings.</li>
+  </ul>
+  <p>Not sure if Arcane can load your file? Check the <a href="models.html">model guide</a>.</p>
 
-  <h2 id="current-build">Use a matching engine and server</h2>
-  <p>Install the <a href="../downloads.html#cli-install">b70 CLI</a> and follow the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#use-your-build-with-b70">B70 build instructions</a>. From the repository root in Bash with Intel oneAPI installed, point this shell at the engine, server and shared files in the same checkout.</p>
+  <h2 id="current-build">Build from source</h2>
+  <p>You only need this for changes that are newer than the download. Install the <a href="../downloads.html#cli-install">b70 command</a> and Intel oneAPI, then run this from the repository root. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#use-your-build-with-b70">build guide</a> has the details.</p>
   <pre class="command"><code>source /opt/intel/oneapi/setvars.sh
 B70_REUSE_OBJ=1 bash arcane/scripts/build.sh arcane/build/b70_engine
 export B70_ENGINE_DIR="$(mktemp -d)"
@@ -87,46 +87,44 @@ ln -s "$PWD/arcane/serve" "$B70_ENGINE_DIR/serve"
 ln -s "$PWD/arcane/share" "$B70_ENGINE_DIR/share"
 export B70_UNIVERSAL_ENGINE_DIR="$B70_ENGINE_DIR"
 b70 doctor</code></pre>
-  <p>Continue in this shell. The universal loader checks <code>B70_UNIVERSAL_ENGINE_DIR</code> first. Use <code>--no-engine</code> when pulling just the weights. When finished, stop the server and run <code>unset B70_UNIVERSAL_ENGINE_DIR B70_ENGINE_DIR</code> to restore normal discovery.</p>
-  <p>For one GPU, start with the <a href="../guides.html#api">client recipes</a>. Check <code>/health</code> for the effective quality mode, cache precision and media capabilities. Open <code>/ui</code> on a <code>b70 serve</code> launch to try <a href="../guides.html#multimodal">image, video or audio input</a>. The direct Python server exposes the APIs only.</p>
+  <p>Stay in this terminal, and add <code>--no-engine</code> when you pull a model. To go back to the download, stop the server and run <code>unset B70_UNIVERSAL_ENGINE_DIR B70_ENGINE_DIR</code>.</p>
 
-  <h2 id="multi-gpu">Direct Level Zero GPU P2P</h2>
-  <p>Tensor parallelism (TP) splits one model across cards. TP2 uses two cards and TP4 uses four. Each layer needs results from its peers. Direct peer-to-peer (P2P) access lets cards exchange those results over PCIe. Host staging copies them through system RAM.</p>
+  <h2 id="multi-gpu">Check that your cards talk directly</h2>
+  <p>When a model is split across cards, they swap results at every layer. That is fastest when the cards can reach each other over PCIe. Otherwise the data goes through system RAM. Arcane tries the direct path first and falls back by itself.</p>
 
-  <h3 id="rebar">1. Verify Resizable BAR on every selected card</h3>
-  <p>List the display devices on Linux. Replace the example PCI addresses in the loop with the full addresses of your B70s. Run it once with <code>pciutils</code> installed.</p>
+  <h3 id="rebar">1. Check Resizable BAR on every card</h3>
+  <p>Swap in the PCI addresses of your own B70s.</p>
   <pre class="command"><code>lspci -Dnn | grep -Ei 'VGA|3D controller|Display controller'
 for device in 0000:03:00.0 0000:23:00.0; do
   echo "$device"
   sudo lspci -s "$device" -vv |
     grep -Ei 'Resizable BAR|current size|prefetchable|LnkSta:'
 done</code></pre>
-  <p>Look for the large prefetchable memory region. On a 32 GiB B70 with a full mapping, expect <code>[size=32G]</code> and a Resizable BAR <strong>current size</strong> of 32 GB. A list of supported sizes alone proves nothing about the active mapping. If you see 256 MB, check the platform’s Resizable BAR configuration. A full BAR still needs a working peer path.</p>
+  <p>You want a <strong>current size</strong> of 32 GB. A list of supported sizes does not count. If you see 256 MB, turn on Resizable BAR in your BIOS settings.</p>
 
-  <h3 id="p2p">2. Check the path Arcane actually used</h3>
-  <p>Start Qwen4-35B-A3B UD-Q4_K_XL on two B70s. This diagnostic turns off drafting, vision and prefix reuse to isolate card communication. The default <code>--p2p auto</code> tries Level Zero peer access and falls back to host staging if necessary.</p>
+  <h3 id="p2p">2. See which path Arcane used</h3>
+  <p>Start Qwen4 on two cards. Drafting, vision and the prompt cache are off here, to keep the test simple.</p>
   <pre class="command"><code>b70 pull qwen4-35b-a3b --no-engine
 B70_HOST_CACHE=0 b70 serve qwen4-35b-a3b --cards 0,1 --slots 1 \
   --quality lossless --no-drafter --no-vision --p2p auto --port 8001</code></pre>
-  <p>In another terminal, check the current worker’s log. Match the <code>Loaded</code> line’s PCI addresses to the cards you checked above. The <code>p2p</code> field in <code>/health</code> reports the requested policy. The log tells you whether direct transfers were enabled.</p>
-  <pre class="command"><code>curl -fsS http://127.0.0.1:8001/health
-log=$(b70 ps --port 8001 --json |
+  <p>Then look in the log from another terminal:</p>
+  <pre class="command"><code>log=$(b70 ps --port 8001 --json |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["active"]["log_path"])')
 grep -E 'Loaded|Direct GPU P2P|P2P disabled' "$log"</code></pre>
   <ul>
-    <li><code>Direct GPU P2P AllReduce enabled</code> confirms peer access. On eligible Qwen4 TP2 and TP4 layers, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/tp_p2p_hc_fused.hpp">fused P2P reduction, Hyper-Connection (HC) combine and grouped RMSNorm</a> run in one kernel. It keeps the same summation order and avoids writing and rereading intermediate values. No extra flag is needed.</li>
-    <li><code>Direct GPU P2P AllReduce unavailable</code> gives the fallback reason. Save that line with the PCI addresses and compare with the host path below.</li>
+    <li><code>Direct GPU P2P AllReduce enabled</code> means the cards talk directly.</li>
+    <li><code>Direct GPU P2P AllReduce unavailable</code> means they don't, and the line says why.</li>
   </ul>
-
-  <h3>3. Compare with host staging</h3>
-  <p>Send a <a href="../guides.html#openai">greedy chat request</a> using <code>"model":"qwen4-35b-a3b"</code>. Stop the first server with Ctrl+C. Restart with <code>--p2p off</code> (alias <code>--no-p2p</code>) and look for <code>P2P disabled</code>.</p>
+  <details class="archive"><summary>Compare the two paths</summary>
+  <p>Send a <a href="../guides.html#openai">chat request</a> with <code>"model":"qwen4-35b-a3b"</code>. Stop the server with Ctrl+C, start it again with <code>--p2p off</code>, and send the same request. Look for <code>P2P disabled</code> in the log, and check that both answers match before you compare speeds.</p>
   <pre class="command"><code>B70_HOST_CACHE=0 b70 serve qwen4-35b-a3b --cards 0,1 --slots 1 \
   --quality lossless --no-drafter --no-vision --p2p off --port 8001</code></pre>
-  <p>Repeat the same request on the fresh worker. Check output agreement before comparing latency. For TP4, stop the worker and use <code>--cards 0,1,2,3</code> in both commands. To isolate just the fused kernel, keep <code>--p2p auto</code> on a confirmed direct path and add <code>B70_TP_P2P_HC_FUSED=0</code> before <code>b70 serve</code>. Stop each test with Ctrl+C.</p>
+  <p>For four cards, use <code>--cards 0,1,2,3</code> in both commands. On the direct path, Arcane also <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/tp_p2p_hc_fused.hpp">joins three steps into one</a>. To measure that alone, keep <code>--p2p auto</code> and put <code>B70_TP_P2P_HC_FUSED=0</code> before <code>b70 serve</code>.</p>
+  </details>
 
   <h2 id="prefix-cache">Was the prompt read from scratch?</h2>
-  <p>For regular single-slot Qwen4 chat, omit <code>B70_HOST_CACHE=0</code> to allow <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#qwen4-prefix-reuse-over-http">HostPrefixCache</a>. Each worker keeps its own snapshots in host RAM, with separate state for each card. A new TP4 worker starts cold even if a TP2 worker just saw the same conversation. Separate replicas also have independent caches.</p>
-  <p>To test reuse, send the full conversation twice to one worker. Read <code>usage.prompt_tokens_details.cached_tokens</code> in the second response. A positive value confirms a hit. Missing accounting leaves reuse unknown. Keep replay timing separate from fresh-prompt tests. Stop the server with Ctrl+C when done.</p>
+  <p>Arcane can reuse a conversation it has already read, which makes the next reply start sooner. To check, send the full conversation twice to the same server and read <code>usage.prompt_tokens_details.cached_tokens</code> in the second response. A number above zero means part of it was reused.</p>
+  <p>Each server keeps its own <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#qwen4-prefix-reuse-over-http">cache</a> in system RAM and starts empty. For a fair speed test, turn it off with <code>B70_HOST_CACHE=0</code>.</p>
   </article>
 </div>
 
