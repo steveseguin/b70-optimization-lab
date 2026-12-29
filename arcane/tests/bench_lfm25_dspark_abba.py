@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-66 Track C: Card-4 ABBA benchmark & parity harness for LiquidAI 328M DSpark on LFM2.5-24B-A2B Q8_0 (Issue #716).
+"""Wave-67 Track C: Card-4 ABBA benchmark & parity harness for LiquidAI 328M DSpark on LFM2.5-24B-A2B Q8_0 (Issue #716).
 
 Design notes:
 - Speaks the real Arcane `b70_engine --serve` protocol (arcane/tools/b70_engine.cpp):
@@ -16,6 +16,9 @@ Design notes:
   block with `--lookup 5` and NO `--draft` (b70_engine rejects `--lookup > 0` combined with `--draft`).
   All arms pin `--kv f16`, `--temp 0`, `--slots 1`, `B70_HOST_CACHE=0`, `B70_PROMPT_LOOKUP=0` (except explicit
   `--lookup 5`), `B70_DSPARK_STATS=1`, and verify `restored=0, eval=<n_prompt>` on every `@@FED` (uncached prefill).
+  `--pmin` accepts one float or a comma list in [0,1] swept via `B70_LFM3_DSPARK_PMIN`: every (mode, prompt_len, p_min, k)
+  combination runs as its own matched ABBA block, and Markdown tables report `p_min`, `prefill_tok_s`, decode `tok/s`,
+  `speedup`, `AL`, `parity`, and `VRAM` together.
 - Quality classes (Issue #716):
     lossless : every candidate arm's full committed token IDs must equal target_only's (A0 and A1), SHA-256 included.
     balanced : records exact parity, common-prefix agreement and SHA-256, but NEVER gates on or claims bit-exactness.
@@ -33,8 +36,10 @@ from __future__ import annotations
 import argparse
 import atexit
 from collections import Counter
+import contextlib
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import math
 import os
@@ -72,7 +77,7 @@ ABBA_LABELS = ("A0", "B0", "B1", "A1")
 ABBA_ROLES = ("target", "cand", "cand", "target")
 
 ISSUE = "#716"
-WAVE = "Wave-66 Track C"
+WAVE = "Wave-67 Track C"
 LICENSE_ID = "lfm1.0"
 LICENSE_NOTE = (
     "LiquidAI lfm1.0 license (LFM Open License v1.0): personal research and evaluation use only; "
@@ -368,6 +373,7 @@ RE_DSPARK_PROSE = re.compile(
     r"(?:\s*\([^)]*\))?(?:\s*,\s*([-+]?\d+(?:\.\d+)?)\s*tokens/step)?",
     re.IGNORECASE,
 )
+RE_DSPARK_PM_BANNER = re.compile(r"^\[LFM3\].*\bDSpark\b", re.IGNORECASE)
 
 
 def _is_nondecreasing_triplets(trips: Sequence[Sequence[int]]) -> bool:
@@ -394,10 +400,13 @@ def parse_dspark_stats(stderr_text: str, prior_cum: dict[str, dict[str, int]] | 
         records sharing an explicit `counter=` id whose values never decrease are cumulative snapshots.
         Cumulative snapshots are converted to consecutive deltas (relative to `prior_cum` when supplied) so
         overlapping cumulative totals are never double-summed, both within a chunk and across job slices.
+      - Unknown extra `key=value` fields on stats lines are ignored safely. `p_min=` (on stats records or on the
+        `[LFM3] DSpark drafter ... p_min=...` banner) is reported separately as `p_min` and never affects `present`.
     AL is always `(accepted + steps) / steps` from the effective (delta) counters whenever `steps > 0`;
     reported `AL` is kept only as `al_reported_mean` for diagnostics and never preferred as an unweighted mean.
     """
     records: list[dict[str, Any]] = []
+    banner_pmins: list[float] = []
     last_line = ""
     for raw_ln in (stderr_text or "").splitlines():
         ln = raw_ln.strip()
@@ -411,6 +420,7 @@ def parse_dspark_stats(stderr_text: str, prior_cum: dict[str, dict[str, int]] | 
         ):
             continue
         kv = dict(RE_KV_NUM.findall(ln))
+        pm_inline = _first_num(kv, ("p_min", "pmin"))
         drafted = _first_num(kv, ("drafted", "proposed", "draft_tokens"), integer=True)
         accepted = _first_num(kv, ("accepted", "accept_tokens"), integer=True)
         steps = _first_num(kv, ("steps", "n_steps", "verify_steps"), integer=True)
@@ -422,6 +432,8 @@ def parse_dspark_stats(stderr_text: str, prior_cum: dict[str, dict[str, int]] | 
             if accepted is None:
                 accepted = float(prose_m.group(3))
         if drafted is None and accepted is None and steps is None:
+            if pm_inline is not None and RE_DSPARK_PM_BANNER.search(ln):
+                banner_pmins.append(pm_inline)
             continue
         al_val = _first_num(kv, ("AL", "al", "avg_accept_len", "tok_per_step"))
         if al_val is None and prose_m is not None and prose_m.group(4) is not None:
@@ -448,6 +460,7 @@ def parse_dspark_stats(stderr_text: str, prior_cum: dict[str, dict[str, int]] | 
             "early_stops": int(es_val) if es_val is not None else None,
             "conf": conf_val,
             "ms": ms_val,
+            "p_min": pm_inline,
             "counter_key": counter_key,
             "cumulative": bool(explicit_cum or prose_session_cum),
             "_explicit_counter": "counter" in kv,
@@ -522,6 +535,10 @@ def parse_dspark_stats(stderr_text: str, prior_cum: dict[str, dict[str, int]] | 
     al_reported = mean_or_none([r["al"] for r in records if r["al"] is not None])
     al_computed = ((tot_accepted + tot_steps) / float(tot_steps)) if tot_steps > 0 else None
     al = al_computed if al_computed is not None else al_reported
+    pm_vals = [float(r["p_min"]) for r in records if r.get("p_min") is not None]
+    if not pm_vals and banner_pmins:
+        pm_vals = banner_pmins
+    pm_eff = (sum(pm_vals) / len(pm_vals)) if pm_vals else None
     return {
         "present": bool(records),
         "n_records": len(records),
@@ -530,6 +547,7 @@ def parse_dspark_stats(stderr_text: str, prior_cum: dict[str, dict[str, int]] | 
         "steps": tot_steps,
         "early_stops": tot_es,
         "al": round(al, 6) if al is not None else None,
+        "p_min": round(pm_eff, 6) if pm_eff is not None else None,
         "al_reported_mean": round(al_reported, 6) if al_reported is not None else None,
         "al_computed": round(al_computed, 6) if al_computed is not None else None,
         "conf_mean": round(float(mean_or_none([r["conf"] for r in records if r["conf"] is not None])), 6)
@@ -685,7 +703,11 @@ def arm_aggregate(arm: dict[str, Any], prompt_names: Sequence[str]) -> dict[str,
     for p in prompt_names:
         all_itls.extend((jobs[p] or {}).get("itl_ms") or [])
     stats = arm.get("dspark_stats") or {}
+    pmin_val = arm.get("p_min")
+    if pmin_val is None:
+        pmin_val = (arm.get("arm_spec") or {}).get("pmin")
     return {
+        "p_min": float(pmin_val) if pmin_val is not None else None,
         "decode_tok_s": mean_or_none([_job_field(jobs, p, "decode_tok_s") for p in prompt_names]),
         "prefill_tok_s": mean_or_none([_job_field(jobs, p, "prefill_tok_s") for p in prompt_names]),
         "completed_tok_s": (completed / decode_wall) if decode_wall > 0 and completed > 0 else None,
@@ -1680,6 +1702,16 @@ def run_arm(arm_spec: dict[str, Any], mode: str, prompt_ids_map: dict[str, list[
     for k in ("drafted", "accepted", "steps", "early_stops", "accept_rate"):
         if dspark_stats.get(k) is not None:
             agg[k] = dspark_stats[k]
+    requested_pmin = arm_spec.get("pmin") if arm_spec.get("kind") == "dspark" else None
+    if dspark_stats.get("p_min") is not None:
+        eff_pmin: float | None = float(dspark_stats["p_min"])
+    elif requested_pmin is not None:
+        eff_pmin = float(requested_pmin)
+    elif arm_spec.get("kind") == "dspark":
+        eff_pmin = 0.0  # lfm3_graph.hpp default when B70_LFM3_DSPARK_PMIN is unset
+    else:
+        eff_pmin = None
+    agg["p_min"] = eff_pmin
 
     if not bdf_ok:
         raise CampaignAbortError(
@@ -1696,6 +1728,8 @@ def run_arm(arm_spec: dict[str, Any], mode: str, prompt_ids_map: dict[str, list[
         "ok": bool(ok),
         "arm_name": arm_name,
         "arm_spec": arm_spec,
+        "p_min": eff_pmin,
+        "requested_pmin": requested_pmin,
         "mode": mode,
         "cmd": cmd,
         "env_overrides": {
@@ -1742,6 +1776,8 @@ def _merge_job_stats(prev: dict[str, Any] | None, sub: dict[str, Any]) -> dict[s
         else (prev.get("al") if prev.get("al") is not None else sub.get("al"))
     )
     out["accept_rate"] = round(acc / dr, 6) if dr > 0 else None
+    if sub.get("p_min") is not None:
+        out["p_min"] = sub["p_min"]
     return out
 
 
@@ -1783,9 +1819,10 @@ def run_abba_block(mode: str, requested_prompt_len: int, prompt_names: Sequence[
         arms[label] = arm
         print(
             f"  {label} {arm['arm_name']}: decode={arm['aggregate']['decode_tok_s']} tok/s "
+            f"prefill={arm['aggregate']['prefill_tok_s']} tok/s "
             f"comp_tok_s={round(arm['aggregate']['completed_tok_s'] or 0, 3)} "
-            f"AL={arm['aggregate']['al']} vram={arm['vram_peak_gib']} "
-            f"faults_cum={arm['TOTAL_NEW_GPU_FAULTS']}",
+            f"p_min={arm['aggregate'].get('p_min')} AL={arm['aggregate']['al']} "
+            f"vram={arm['vram_peak_gib']} faults_cum={arm['TOTAL_NEW_GPU_FAULTS']}",
             flush=True,
         )
         if not arm["ok"]:
@@ -1807,6 +1844,21 @@ def run_abba_block(mode: str, requested_prompt_len: int, prompt_names: Sequence[
 
     b_aggs = [arms[lbl]["aggregate"] for lbl in ("B0", "B1") if lbl in arms]
     cand_al = mean_or_none([a.get("al") for a in b_aggs])
+    b_pmins = [a.get("p_min") for a in b_aggs if a.get("p_min") is not None]
+    if b_pmins:
+        cand_pmin: float | None = mean_or_none(b_pmins)
+    elif cand_spec.get("pmin") is not None:
+        cand_pmin = float(cand_spec["pmin"])
+    elif cand_spec["kind"] == "dspark":
+        cand_pmin = 0.0
+    else:
+        cand_pmin = None
+    b_vrams = [
+        (arms[lbl]["aggregate"].get("vram_peak_gib") or arms[lbl].get("vram_peak_gib"))
+        for lbl in ("B0", "B1")
+        if lbl in arms and (arms[lbl]["aggregate"].get("vram_peak_gib") or arms[lbl].get("vram_peak_gib")) is not None
+    ]
+    cand_vram_max = max(float(v) for v in b_vrams) if b_vrams else None
     al_ok = bool(cand_al is not None and cand_al > 1.0) if cand_spec["kind"] == "dspark" else None
     prompt_sha_ok = True
     for lbl, arm in arms.items():
@@ -1837,6 +1889,9 @@ def run_abba_block(mode: str, requested_prompt_len: int, prompt_names: Sequence[
         "ctx": ctx,
         "candidate": arm_display_name(cand_spec),
         "candidate_spec": cand_spec,
+        "p_min": round(cand_pmin, 6) if cand_pmin is not None else None,
+        "requested_pmin": cand_spec.get("pmin"),
+        "vram_cand_max_gib": cand_vram_max,
         "abba_order": list(ABBA_LABELS),
         "prompt_names": list(prompt_names),
         "prompt_sha256": {p: sha_ids(prompt_ids_map[p]) for p in prompt_names},
@@ -1901,7 +1956,7 @@ def write_outputs(result: dict[str, Any], out_json: Path | str | None,
 def render_markdown(r: dict[str, Any]) -> str:
     meta = r.get("metadata") or {}
     lines: list[str] = [
-        "# Wave-66 Track C — LFM2.5-24B-A2B DSpark ABBA & Parity Receipt (Issue #716)",
+        f"# {meta.get('wave', WAVE)} — LFM2.5-24B-A2B DSpark ABBA & Parity Receipt (Issue #716)",
         "",
         f"**Overall result:** `{'PASS' if r.get('pass') else 'FAIL'}`  |  "
         f"**TOTAL_NEW_GPU_FAULTS:** `{r.get('TOTAL_NEW_GPU_FAULTS', -1)}`  |  "
@@ -1919,22 +1974,40 @@ def render_markdown(r: dict[str, Any]) -> str:
         "",
         "## ABBA Blocks",
         "",
-        "| Block | Mode | Req P | Eff P | Candidate | Control dec tok/s | Cand dec tok/s | Dec speedup | Comp tok/s ratio | AL | Lossless exact | Prefix agr | SHA match | Pass |",
-        "|---|---|---:|---:|---|---:|---:|---:|---:|---:|---|---:|---|---|",
+        "A = `target_only` mean (A0/A1), B = candidate mean (B0/B1). `prefill_tok_s` and decode `tok/s` are in tokens/s; "
+        "`p_min` is the effective DSpark cutoff (`n/a` for non-DSpark candidates); `parity` is the mode parity gate "
+        "(`lossless` = full committed token-ID match incl. EOS vs A0/A1; `balanced` = non-bit-exact allowed, see note below); "
+        "`VRAM GiB` is the max across B0/B1.",
+        "",
+        "| Block | Mode | Eff P | Candidate | p_min | prefill_tok_s A | prefill_tok_s B | Prefill speedup | Decode tok/s A | Decode tok/s B | tok/s speedup | Comp ratio | AL | parity | Lossless exact | VRAM GiB | Pass |",
+        "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---|",
     ]
     for b in r.get("blocks") or []:
-        sp_dec = b.get("speedups", {}).get("decode_tok_s") or {}
-        sp_cmp = b.get("speedups", {}).get("completed_tok_s") or {}
-        par = b.get("parity") or {}
-        dec_ratio = sp_dec.get("ratio")
-        cmp_ratio = sp_cmp.get("ratio")
+        speedups = b.get("speedups") or {}
+        sp_dec = speedups.get("decode_tok_s") or {}
+        sp_pre = speedups.get("prefill_tok_s") or {}
+        sp_cmp = speedups.get("completed_tok_s") or {}
+        par = b.get("parity")
+        arms_map = b.get("arms") or {}
+        b_vrams = [
+            (arms_map[l].get("vram_peak_gib") if arms_map[l].get("vram_peak_gib") is not None
+             else (arms_map[l].get("aggregate") or {}).get("vram_peak_gib"))
+            for l in ("B0", "B1")
+            if isinstance(arms_map.get(l), dict)
+        ]
+        b_vrams = [float(v) for v in b_vrams if isinstance(v, (int, float))]
+        vram_val = max(b_vrams) if b_vrams else b.get("vram_cand_max_gib")
+        pmin_val = b.get("p_min")
+        if pmin_val is None and b.get("candidate_spec") is not None:
+            pmin_val = (b.get("candidate_spec") or {}).get("pmin")
         lines.append(
-            f"| `{b.get('block_id')}` | {b.get('mode')} | {b.get('requested_prompt_len')} | "
-            f"{b.get('effective_prompt_len')} | `{b.get('candidate')}` | "
+            f"| `{b.get('block_id')}` | {b.get('mode')} | {b.get('effective_prompt_len')} | "
+            f"`{b.get('candidate')}` | {_fmt(pmin_val)} | "
+            f"{_fmt(sp_pre.get('control_mean'))} | {_fmt(sp_pre.get('candidate_mean'))} | {_fmt_ratio(sp_pre.get('ratio'))} | "
             f"{_fmt(sp_dec.get('control_mean'))} | {_fmt(sp_dec.get('candidate_mean'))} | "
-            f"{_fmt_ratio(dec_ratio)} | {_fmt_ratio(cmp_ratio)} | {_fmt(b.get('candidate_al'))} | "
-            f"{par.get('exact_all') if par else 'n/a'} | {_fmt(par.get('mean_prefix_agreement')) if par else 'n/a'} | "
-            f"{par.get('sha256_match_all') if par else 'n/a'} | {'PASS' if b.get('pass') else 'FAIL'} |"
+            f"{_fmt_ratio(sp_dec.get('ratio'))} | {_fmt_ratio(sp_cmp.get('ratio'))} | {_fmt(b.get('candidate_al'))} | "
+            f"{par.get('parity_ok') if par else 'n/a'} | {par.get('exact_all') if par else 'n/a'} | "
+            f"{_fmt(vram_val)} | {'PASS' if b.get('pass') else 'FAIL'} |"
         )
     lines.append("")
     if r.get("smoke"):
@@ -2059,20 +2132,30 @@ def selected_modes(mode_arg: str) -> list[str]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    epilog = """Wave-67 examples (Card 4 default, fresh process per arm, --kv f16, G2 full-ID parity):
+  # p_min sweep at specs 5,7 in balanced mode on P2048 (default ctx 20480):
+  python3 -B arcane/tests/bench_lfm25_dspark_abba.py --pmin 0.0,0.25,0.35,0.45 --specs 5,7 --mode balanced --prompt-len 2048 --out-json /tmp/w67_sweep_bal.json --out-md /tmp/w67_sweep_bal.md
+  # Same p_min sweep in lossless mode (strict full committed token-ID parity gate):
+  python3 -B arcane/tests/bench_lfm25_dspark_abba.py --pmin 0.0,0.25,0.35,0.45 --specs 5,7 --mode lossless --prompt-len 2048 --out-json /tmp/w67_sweep_loss.json --out-md /tmp/w67_sweep_loss.md
+  # Full P2048 + P16384 ABBA across lossless and balanced:
+  python3 -B arcane/tests/bench_lfm25_dspark_abba.py --pmin 0.35 --specs 5,7 --mode both --prompt-len both --out-json /tmp/w67_abba_full.json --out-md /tmp/w67_abba_full.md
+"""
+    ap = argparse.ArgumentParser(
+        description=__doc__, epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--engine", default=DEFAULT_ENGINE, help="b70_engine binary path (default: %(default)s)")
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Target GGUF (default: %(default)s)")
     ap.add_argument("--draft", default=DEFAULT_DRAFT, help="LiquidAI 328M DSpark GGUF (default: %(default)s)")
     ap.add_argument("--card", type=int, default=DEFAULT_CARD, help="Card index passed via --card (default: %(default)s)")
     ap.add_argument("--bdf", default=DEFAULT_BDF, help="Expected PCI BDF verified via @@CAP pci_bdfs= and stderr (default: %(default)s)")
-    ap.add_argument("--mode", choices=("lossless", "balanced", "both"), default="both", help="Quality mode (default: both)")
+    ap.add_argument("--mode", choices=("lossless", "balanced", "both"), default="both", help="Quality mode: lossless (exact full token-ID gate), balanced (records parity, no bit-exact gate), or both (default: %(default)s)")
     ap.add_argument("--prompts", default=",".join(ALL_PROMPTS), help=f"Comma list from {','.join(ALL_PROMPTS)} (default: all 5)")
-    ap.add_argument("--ctx", type=int, default=DEFAULT_CTX, help="Context size (default: 20480; also supports 2048, 16384, 32768)")
-    ap.add_argument("--prompt-len", choices=PROMPT_LEN_CHOICES, default=DEFAULT_PROMPT_LEN, help="Prompt length 2048 | 16384 | both (default: 2048)")
+    ap.add_argument("--ctx", type=int, default=DEFAULT_CTX, help="Context size (default: %(default)s, fits P16384 + --gen 192; also supports 2048, 32768)")
+    ap.add_argument("--prompt-len", choices=PROMPT_LEN_CHOICES, default=DEFAULT_PROMPT_LEN, help="Prompt length: 2048 | 16384 | both (default: %(default)s)")
     ap.add_argument("--gen", type=int, default=DEFAULT_GEN, help="Max tokens to generate per prompt (default: %(default)s)")
-    ap.add_argument("--specs", default=DEFAULT_SPECS, help="Comma list of DSpark draft depths (default: 3,5,7)")
+    ap.add_argument("--specs", default=DEFAULT_SPECS, help="Comma list of LFM DSpark draft depths k in 1..7 (default: %(default)s; e.g. 5,7)")
     ap.add_argument("--include-lookup", action="store_true", help="Also compare prompt lookup via --lookup 5 (separate ABBA blocks)")
-    ap.add_argument("--pmin", default=None, help="Optional float or comma list for B70_LFM3_DSPARK_PMIN sweep (each in [0,1])")
+    ap.add_argument("--pmin", default=None, help="Single float or comma list in [0,1] for B70_LFM3_DSPARK_PMIN sweep, e.g. 0.0,0.25,0.35,0.45 (default: unset = engine default 0.0; every p_min pairs with each --specs depth and --mode in its own ABBA block)")
     ap.add_argument("--prof", action="store_true", help="Set B70_PROF=1 on arms and parse [B70_PROF:...] section breakdowns")
     ap.add_argument("--out-json", default=None, help="Output JSON receipt path")
     ap.add_argument("--out-md", default=None, help="Output Markdown report path")
@@ -2096,7 +2179,7 @@ def validate_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None
         ap.error("--timeout must be a finite positive number of seconds")
     try:
         args.prompt_list = ["code"] if args.smoke else parse_csv_prompts(args.prompts)
-        args.spec_list = [7] if args.smoke else parse_csv_ints(args.specs, 1, 32, "--specs")
+        args.spec_list = [7] if args.smoke else parse_csv_ints(args.specs, 1, 7, "--specs")
         args.pmin_list = [None] if args.smoke else parse_pmin_values(args.pmin)
     except ValueError as exc:
         ap.error(str(exc))
@@ -2656,6 +2739,25 @@ def run_self_test() -> int:
     m_al = _merge_job_stats({"present": True, "drafted": 500, "accepted": 450, "steps": 100, "early_stops": 0, "ms_sum": 0.0, "n_records": 1, "al": 5.5}, st2)
     ck(m_al["al"] is not None and m_al["al_computed"] is not None and abs(m_al["al"] - m_al["al_computed"]) < 1e-9, "_merge_job_stats prefers al_computed")
 
+    # Wave-67: B70_DSPARK_STATS=1 with extra/new key=value fields and p_min reporting.
+    banner_pm = "[LFM3] DSpark drafter /d.gguf on card 4: k=5 p_min=0.350 draft_mib=700.0 target_kv=f16 host_cache=off\n"
+    st_extra = parse_dspark_stats(
+        banner_pm
+        + "[DSPARK_STATS] steps=20 drafted=100 accepted=80 al=5.0000 early_stops=3 avg_conf=0.8125 p_min=0.35 tree_nodes=12 accept_hist=1,2,3 mode=lossless\n"
+        + "[DSPARK_STATS] steps=10 drafted=40 accepted=10 al=2.0000 early_stops=1 avg_conf=0.70 new_metric=99.5\n"
+    )
+    ck(st_extra["present"] and st_extra["steps"] == 30 and st_extra["drafted"] == 140 and st_extra["accepted"] == 90, "dspark stats ignores unknown extra fields without corrupting counters")
+    ck(st_extra["p_min"] is not None and abs(st_extra["p_min"] - 0.35) < 1e-9, "dspark stats extracts p_min from stats records")
+    st_banner_only = parse_dspark_stats(banner_pm)
+    ck(not st_banner_only["present"] and st_banner_only["steps"] == 0 and st_banner_only["p_min"] == 0.35, "drafter banner p_min parsed without counting banner as a stats record")
+    st_banner_fallback = parse_dspark_stats(
+        banner_pm + "[DSPARK_STATS] steps=10 drafted=50 accepted=40 al=5.0 early_stops=0 avg_conf=0.8\n"
+    )
+    ck(st_banner_fallback["p_min"] == 0.35 and st_banner_fallback["steps"] == 10, "dspark stats falls back to banner p_min when stats line omits p_min")
+    st_pm2 = parse_dspark_stats("[DSPARK_STATS] steps=10 drafted=40 accepted=20 al=3.0 p_min=0.5\n")
+    m_pm = _merge_job_stats(_merge_job_stats(None, st_extra), st_pm2)
+    ck(_merge_job_stats(None, st_extra)["p_min"] == 0.35 and _merge_job_stats(_merge_job_stats(None, st_extra), st_banner_only)["p_min"] == 0.35 and m_pm["p_min"] == 0.5, "_merge_job_stats preserves and updates p_min across job slices")
+
     prof_txt = (
         "[B70_PROF:lfm3_decode] steps=10 tokens=50 wall=12.500 ms/step gpu_busy=11.0 ms/step gpu_span=11.5 ms/step\n"
         "[B70_PROF:lfm3_decode] gemm_decode     6.0000   60.0000  48.00%  12.0   0.1  500.0\n"
@@ -2738,10 +2840,41 @@ def run_self_test() -> int:
     ck(ns.card == 4 and ns.bdf == DEFAULT_BDF and ns.ctx == 20480 and ns.gen == 192 and ns.timeout == 180.0, "CLI default card/bdf/ctx/gen/timeout match spec")
     ck(ns.mode == "both" and ns.prompts == "code,math,prose,tool,long_edit" and ns.specs == "3,5,7" and ns.prompt_len == "2048", "CLI default mode/prompts/specs/prompt-len match spec")
 
-    # 6b. JournalCheckError fail-closed + stderr-before-mid-check ordering (offline, monkeypatched) ------
-    import contextlib
-    import io
+    # Wave-67 CLI combinations: --pmin sweep x --specs 5,7 x --mode lossless|balanced x --prompt-len 2048|16384|both.
+    ck(parse_pmin_values("0.0,0.25,0.35,0.45") == [0.0, 0.25, 0.35, 0.45], "parse_pmin_values parses 4-point p_min sweep including 0.0")
+    ck(parse_pmin_values("0.35") == [0.35] and parse_pmin_values("0.25, 0.25") == [0.25] and parse_pmin_values("") == [None], "parse_pmin_values handles single float, dedupe, and empty")
+    for bad_pm in ("nan", "inf", "-0.01", "1.0001", "abc"):
+        try:
+            parse_pmin_values(bad_pm)
+            ck(False, f"parse_pmin_values must reject {bad_pm!r}")
+        except ValueError:
+            ck(True, f"parse_pmin_values rejects {bad_pm!r}")
+    for m_name in ("lossless", "balanced"):
+        ap_w = build_parser()
+        ns_w = ap_w.parse_args(["--pmin", "0.0,0.25,0.35,0.45", "--specs", "5,7", "--mode", m_name, "--prompt-len", "both"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            validate_args(ap_w, ns_w)
+        ck(ns_w.pmin_list == [0.0, 0.25, 0.35, 0.45] and ns_w.spec_list == [5, 7] and ns_w.mode_list == [m_name] and ns_w.prompt_len_list == [2048, 16384], f"Wave-67 CLI validates --pmin sweep --specs 5,7 --mode {m_name} --prompt-len both")
+    for pl_arg, pl_exp in (("2048", [2048]), ("16384", [16384]), ("both", [2048, 16384])):
+        ap_w = build_parser()
+        ns_w = ap_w.parse_args(["--pmin", "0.35", "--specs", "5,7", "--mode", "both", "--prompt-len", pl_arg])
+        with contextlib.redirect_stderr(io.StringIO()):
+            validate_args(ap_w, ns_w)
+        ck(ns_w.prompt_len_list == pl_exp and ns_w.mode_list == ["lossless", "balanced"] and ns_w.pmin_list == [0.35], f"--prompt-len {pl_arg} and --mode both select expected sweep axes")
+    for bad_cli in (["--specs", "8"], ["--specs", "0"], ["--pmin", "1.5"], ["--pmin", "nan"]):
+        ap_w = build_parser()
+        ns_w = ap_w.parse_args(bad_cli)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                validate_args(ap_w, ns_w)
+            ck(False, f"validate_args must reject {bad_cli}")
+        except SystemExit:
+            ck(True, f"validate_args rejects out-of-range {bad_cli}")
+    a_pm = make_arm_spec("dspark", spec_k=5, pmin=0.25)
+    ck(arm_display_name(a_pm) == "dspark_s5_pmin0.25" and make_arm_env(a_pm, base_env={})["B70_LFM3_DSPARK_PMIN"] == "0.25", "pmin arm name and env B70_LFM3_DSPARK_PMIN consistent for k=5 pmin=0.25")
+    ck(make_arm_spec("dspark", spec_k=5)["pmin"] is None and "B70_LFM3_DSPARK_PMIN" not in make_arm_env(make_arm_spec("dspark", spec_k=5), base_env={}), "unset pmin omits B70_LFM3_DSPARK_PMIN so engine default applies")
 
+    # 6b. JournalCheckError fail-closed + stderr-before-mid-check ordering (offline, monkeypatched) ------
     mod_j = sys.modules[__name__]
     real_kf = mod_j.kernel_fault_lines
     real_sc = mod_j.ServeClient
@@ -2846,6 +2979,94 @@ def run_self_test() -> int:
             ck(arm_c["jobs"]["code"]["dspark_stats"]["steps"] == 40 and arm_c["jobs"]["code"]["dspark_stats"]["drafted"] == 100, "job 1 slice captures first cumulative snapshot delta from process start")
             ck(arm_c["jobs"]["math"]["dspark_stats"]["steps"] == 60 and arm_c["jobs"]["math"]["dspark_stats"]["drafted"] == 150, "job 2 tail slice captures only S2-S1 delta (not cumulative S2)")
             ck(arm_c["dspark_stats"]["steps"] == 100 and arm_c["dspark_stats"]["drafted"] == 250 and arm_c["aggregate"]["steps"] == 100, "arm full-process stats and aggregate never double-sum cumulative snapshots")
+
+            # (f) Wave-67: run_arm reports effective p_min from stderr banner and prefill_tok_s in aggregate.
+            class _PminServeClient(_CumServeClient):
+                def generate(self, prompt_ids, count, timeout_s, after_reset_ack=None):
+                    self.n_gen += 1
+                    pm_str = f"{arm_pm_val:.3f}"
+                    with self.stderr_path.open("a", encoding="utf-8") as fh:
+                        fh.write(f"[LFM3] DSpark drafter /d.gguf on card 4: k=7 p_min={pm_str} draft_mib=700.0 target_kv=f16 host_cache=off\n")
+                        fh.write("[DSPARK_STATS] steps=10 drafted=70 accepted=55 al=6.5 early_stops=1 avg_conf=0.91 p_min=" + pm_str + " new_knob=42\n")
+                    return {
+                        "committed_tokens": 10, "gen_ids": [1] * 10, "decode_tok_s": 140.0,
+                        "prefill_tok_s": 1200.0, "ttft_ms": 8.0, "gen_wall_s": 0.07, "job_wall_s": 0.2,
+                    }
+            arm_pm_val = 0.35
+            mod_j.ServeClient = _PminServeClient
+            mod_j.kernel_fault_lines = lambda *a, **k: ([], "fake")
+            ap_pm = build_parser()
+            ns_pm = ap_pm.parse_args([
+                "--engine", str(dummy_e), "--model", str(dummy_m), "--draft", str(dummy_d),
+                "--ctx", "4096", "--pmin", "0.35", "--specs", "7", "--mode", "lossless",
+            ])
+            with contextlib.redirect_stderr(io.StringIO()):
+                validate_args(ap_pm, ns_pm)
+            st_pm_arm = {"journal_baseline": [], "stderr_fault_count": 0, "journal_new_count": 0, "TOTAL_NEW_GPU_FAULTS": 0}
+            arm_pm_r = run_arm(
+                make_arm_spec("dspark", spec_k=7, pmin=0.35), "lossless", {"code": [1, 2]}, ["code"],
+                8, ns_pm, st_pm_arm, tdp, "t_pmin",
+            )
+            ck(arm_pm_r["ok"] and arm_pm_r["p_min"] == 0.35 and arm_pm_r["aggregate"]["p_min"] == 0.35, "run_arm reports effective p_min on arm and aggregate")
+            ck(arm_pm_r["aggregate"]["prefill_tok_s"] == 1200.0 and arm_pm_r["dspark_stats"]["steps"] == 10, "run_arm aggregate exposes prefill_tok_s and parses new-field DSPARK_STATS")
+            ck(arm_pm_r["env_overrides"].get("B70_LFM3_DSPARK_PMIN") == "0.35", "run_arm env_overrides records B70_LFM3_DSPARK_PMIN")
+
+            # (g) Wave-67: run_live expands (mode, prompt_len, pmin, spec) sweep into matched ABBA blocks offline.
+            real_rab = mod_j.run_abba_block
+            real_mtf = mod_j.make_tokenize_fn
+            grid_calls: list[tuple] = []
+            def fake_rab(mode, req_pl, prompt_names, base_ids, cand_spec, args_ns, state_d, log_dir_p, block_idx):
+                grid_calls.append((mode, req_pl, cand_spec.get("pmin"), int(cand_spec.get("spec") or 0)))
+                return {
+                    "block_id": f"b{block_idx:03d}_{mode}_P{req_pl}_{arm_display_name(cand_spec)}",
+                    "mode": mode, "requested_prompt_len": req_pl, "effective_prompt_len": req_pl,
+                    "candidate": arm_display_name(cand_spec), "candidate_spec": cand_spec,
+                    "p_min": cand_spec.get("pmin"), "pass": True, "candidate_al": 4.3,
+                    "speedups": {
+                        "decode_tok_s": {"control_mean": 80.0, "candidate_mean": 130.0, "ratio": 1.625},
+                        "prefill_tok_s": {"control_mean": 1000.0, "candidate_mean": 1100.0, "ratio": 1.1},
+                        "completed_tok_s": {"ratio": 1.4},
+                    },
+                    "parity": {"parity_ok": True, "exact_all": True, "mean_prefix_agreement": 1.0},
+                    "vram_cand_max_gib": 24.6,
+                }
+            try:
+                mod_j.run_abba_block = fake_rab
+                mod_j.make_tokenize_fn = lambda *a, **k: (lambda s: [(ord(ch) % 200) + 1 for ch in s if not ch.isspace()])
+                mod_j.check_no_competing_engine = lambda: None
+                ap_g = build_parser()
+                ns_g = ap_g.parse_args([
+                    "--engine", str(dummy_e), "--model", str(dummy_m), "--draft", str(dummy_d),
+                    "--out-json", str(tdp / "grid.json"), "--out-md", str(tdp / "grid.md"), "--log-dir", str(tdp / "grid_logs"),
+                    "--pmin", "0.0,0.35", "--specs", "5,7", "--mode", "both", "--prompt-len", "both", "--prompts", "code",
+                ])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    validate_args(ap_g, ns_g)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_g = run_live(ns_g)
+                exp_grid = {
+                    (m, pl, pm, k)
+                    for m in ("lossless", "balanced") for pl in (2048, 16384)
+                    for pm in (0.0, 0.35) for k in (5, 7)
+                }
+                ck(rc_g == 0 and len(grid_calls) == 16 and set(grid_calls) == exp_grid, "run_live expands 2 modes x 2 prompt_lens x 2 pmin x specs(5,7) into 16 matched ABBA blocks")
+                grid_md = (tdp / "grid.md").read_text(encoding="utf-8")
+                ck("p_min" in grid_md and "prefill_tok_s" in grid_md and "lossless" in grid_md and "balanced" in grid_md, "run_live sweep Markdown summary renders both modes, p_min and prefill_tok_s")
+
+                grid_calls.clear()
+                ns_g2 = ap_g.parse_args([
+                    "--engine", str(dummy_e), "--model", str(dummy_m), "--draft", str(dummy_d),
+                    "--out-json", str(tdp / "grid2.json"), "--out-md", str(tdp / "grid2.md"), "--log-dir", str(tdp / "grid2_logs"),
+                    "--pmin", "0.25", "--specs", "5,7", "--mode", "lossless", "--prompt-len", "16384", "--prompts", "code",
+                ])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    validate_args(ap_g, ns_g2)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_g2 = run_live(ns_g2)
+                ck(rc_g2 == 0 and grid_calls == [("lossless", 16384, 0.25, 5), ("lossless", 16384, 0.25, 7)], "single pmin sweep at P16384 lossless runs specs 5 and 7 in order")
+            finally:
+                mod_j.run_abba_block = real_rab
+                mod_j.make_tokenize_fn = real_mtf
     finally:
         mod_j.kernel_fault_lines = real_kf
         mod_j.ServeClient = real_sc
@@ -2930,8 +3151,6 @@ def run_self_test() -> int:
             },
         }
 
-    import contextlib
-    import io
     try:
         mod.run_arm = fake_run_arm
         with contextlib.redirect_stdout(io.StringIO()):
@@ -2962,6 +3181,45 @@ def run_self_test() -> int:
         ck(b_bal["pass"] and not b_bal["parity"]["exact_all"] and b_bal["parity"]["bit_exact_claimed"] is False, "run_abba_block balanced divergent output passes without bit-exact claim")
         ck(b_sm["pass"] and b_sm["candidate_al_ok"] is True, "run_abba_block smoke gates on parity + AL > 1.0")
         ck(not b_div["pass"] and not b_div["parity"]["parity_ok"], "run_abba_block fails lossless block when candidate diverges post-reject")
+
+        # Wave-67: Markdown summary tables expose p_min, prefill_tok_s, tok/s, speedup, AL, parity, VRAM with clean columns.
+        def fake_run_arm_pre(arm_spec, mode, prompt_ids_map, prompt_names, gen, args_ns, state_d, log_dir_p, tag):
+            r = fake_run_arm(arm_spec, mode, prompt_ids_map, prompt_names, gen, args_ns, state_d, log_dir_p, tag)
+            is_c = arm_spec["kind"] != "target_only"
+            pm = (float(arm_spec["pmin"]) if arm_spec.get("pmin") is not None else 0.0) if arm_spec["kind"] == "dspark" else None
+            r["p_min"] = pm
+            r["aggregate"]["p_min"] = pm
+            for job in r["jobs"].values():
+                job["prefill_tok_s"] = 1250.0 if is_c else 1000.0
+            r["aggregate"]["prefill_tok_s"] = 1250.0 if is_c else 1000.0
+            return r
+        mod.run_arm = fake_run_arm_pre
+        ns_p16k = argparse.Namespace(ctx=20480, gen=64, smoke=False, timeout=10.0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            blk_p1 = run_abba_block("lossless", 2048, ["code"], {"code": [42] * 2048}, make_arm_spec("dspark", 5, pmin=0.35), ns_p16k, {"TOTAL_NEW_GPU_FAULTS": 0}, Path("/tmp"), 20)
+            blk_p2 = run_abba_block("balanced", 16384, ["code"], {"code": [42] * 16384}, make_arm_spec("dspark", 7, pmin=0.45), ns_p16k, {"TOTAL_NEW_GPU_FAULTS": 0}, Path("/tmp"), 21)
+            blk_lu = run_abba_block("balanced", 2048, ["code"], {"code": [42] * 2048}, make_arm_spec("lookup", lookup_k=5), ns_p16k, {"TOTAL_NEW_GPU_FAULTS": 0}, Path("/tmp"), 22)
+        mod.run_arm = fake_run_arm
+        ck(blk_p1["pass"] and blk_p1["p_min"] == 0.35 and abs(blk_p1["speedups"]["prefill_tok_s"]["ratio"] - 1.25) < 1e-6, "run_abba_block carries p_min=0.35 and prefill_tok_s ABBA ratio 1.25")
+        ck(blk_p2["pass"] and blk_p2["p_min"] == 0.45 and blk_p2["effective_prompt_len"] == 16384, "P16384 balanced block carries p_min=0.45 without ctx clamp at default ctx 20480")
+        ck(blk_lu["p_min"] is None, "lookup candidate block has p_min None")
+
+        w67_md = render_markdown({
+            "metadata": dict(lic_meta, wave=WAVE), "pass": True, "smoke": False,
+            "TOTAL_NEW_GPU_FAULTS": 0, "blocks": [blk_p1, blk_p2, blk_lu],
+        })
+        md_lines = w67_md.splitlines()
+        hdr_idx = next(i for i, ln in enumerate(md_lines) if ln.startswith("| Block |"))
+        hdr_cells = [c.strip() for c in md_lines[hdr_idx].strip().strip("|").split("|")]
+        for req_col in ("p_min", "prefill_tok_s", "tok/s", "speedup", "AL", "parity", "VRAM"):
+            ck(any(req_col in c for c in hdr_cells), f"Markdown ABBA header includes {req_col!r} column")
+        pipe_lines = [ln for ln in md_lines if ln.startswith("|")]
+        ck(len(pipe_lines) == 2 + 3 and all(ln.count("|") == pipe_lines[0].count("|") for ln in pipe_lines), "Markdown ABBA table header, separator, and all rows have identical pipe-column count")
+        pm_col = hdr_cells.index("p_min")
+        data_rows = [[c.strip() for c in ln.strip().strip("|").split("|")] for ln in md_lines[hdr_idx + 2:hdr_idx + 5]]
+        ck(data_rows[0][pm_col] == "0.3500" and data_rows[1][pm_col] == "0.4500" and data_rows[2][pm_col] == "n/a", "Markdown p_min column renders candidate cutoffs and n/a for lookup")
+        ck("1.2500x" in w67_md and "1.5000x" in w67_md and "1250.0000" in w67_md and "24.0000" in w67_md, "Markdown renders prefill speedup, decode speedup, prefill_tok_s and VRAM values")
+        ck("lfm1.0" in w67_md and "Wave-67" in w67_md, "Wave-67 Markdown keeps lfm1.0 license and wave tag")
 
         def fake_run_arm_fault(*a, **kw):
             a[6]["TOTAL_NEW_GPU_FAULTS"] = 1
