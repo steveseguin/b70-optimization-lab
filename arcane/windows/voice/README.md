@@ -29,3 +29,20 @@ py -3 -I arcane/windows/voice/check_live.py --port 8001 --out arcane/build/voice
 Select a specific Studio model with `--model ID`. For only the HTTP and streaming speech checks, use `--barge none`. The client starts no processes and leaves server shutdown to the caller.
 
 The client checks browser preflight headers and a synthetic Kokoro to Whisper round trip. It sends the same 24 kHz recording in a burst and in paced 20 ms frames. Only the paced result measures timing against a real-time input clock. Realtime tests inject speech at accelerated speed, check explicit cancellation and a second spoken interruption, then check truncation and late audio. This tests the local protocol without opening an external site, playing audio or capturing a microphone.
+
+## Measure conversational latency on Xe-LPG
+
+Run [measure_realtime.py](measure_realtime.py) with the local engine, native voice binary, GGUF and a **new** output directory. This starts two fresh pairs of loopback services. Each pair uses a single 32K worker with greedy decoding, lossless mode, FP16 KV and no draft.
+
+```powershell
+py -3 -B arcane/windows/voice/measure_realtime.py `
+  arcane/build/windows-xe-lpg/arcane.exe arcane/build/voice-win/arcane-voice.exe `
+  C:\Models\Arcane\Qwen3-0.6B-Q4_K_M.gguf arcane/build/voice-timing-01 `
+  --expect-reuse --interrupt
+```
+
+The probe synthesizes three questions with Kokoro and sends them at microphone speed in 20 ms packets. Each worker's `rows.json` records the input hash, transcript, generated IDs, prefix counters and six elapsed times in milliseconds. They cover speech end to VAD stop, final transcription, first visible token, first TTS request, first returned PCM and the first audio event received by the client. The total excludes device playback. Speech end is the end of the last 10 ms block with a peak of at least −40 dBFS. The default test fails on silent turns or changes in input, transcript or token IDs between runs.
+
+Use `--expect-reuse` with a model that supports a warm prefix. Use `--interrupt` to add manual and spoken cancellation checks with accelerated input and compare the common generated prefixes. The spoken check measures loopback processing after injecting the interruption. A real microphone also needs time to capture the speech onset.
+
+Studio's realtime VAD waits for 384 ms of silence by default. For users who pause more often, try `--hold 480` or set `session.turn_detection.silence_duration_ms` to 480 in a `session.update` with `type` set to `server_vad` inside `turn_detection`. The standalone transcription stream keeps its original 480 ms hold and partial transcripts.
