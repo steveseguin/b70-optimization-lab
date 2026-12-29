@@ -648,7 +648,10 @@ struct Rig {
     sycl::queue& q;
     Buffer<half> k, v;
     Buffer<float> x, out;
-    explicit Rig(sycl::queue& q) : q(q), k(q, size_t(kRows) * kRow), v(q, k.n), x(q, size_t(32) * kE), out(q, x.n + kGuard / 4) {}
+    b70::GqaSplitKWorkspace splitk_ws;
+    explicit Rig(sycl::queue& q) : q(q), k(q, size_t(kRows) * kRow), v(q, k.n), x(q, size_t(32) * kE), out(q, x.n + kGuard / 4) {
+        splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
+    }
     // NaN outside the rows that some query of the call sees.
     void load(const Case& c, const Cache& kv, const std::vector<float>& qs) {
         int lo = c.pos;
@@ -673,22 +676,22 @@ struct Rig {
     }
 };
 // splits 0: as the graph calls it. gq: with the merge that writes records.
-bool attend(sycl::queue& q, const Case& c, const float* x, const half* k, const half* v, float* out, int splits = 0, const mu::GqaGateQuant& gq = {}, bool* merged = nullptr) {
+bool attend(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const float* x, const half* k, const half* v, float* out, int splits = 0, const mu::GqaGateQuant& gq = {}, bool* merged = nullptr) {
     if (c.M > 16) {
         const auto meta = c.plan ? mu::tree_wide_meta(*c.plan) : mu::TreeWideMeta{};
         const auto* m = c.plan ? &meta : nullptr;
-        if (!splits) return mu::try_launch_muse_gqa16_xmx_wide(q, x, k, v, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, m, gq, merged);
+        if (!splits) return mu::try_launch_muse_gqa16_xmx_wide(q, splitk_ws, x, k, v, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, m, gq, merged);
         mu::GqaXmxWideArgs a;
         if (!mu::gqa16_xmx_prepare(a, x, k, v, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, m, splits)) return false;
-        mu::submit_gqa16_xmx<16, 1, 2, 1, true>(q, a, out);
+        mu::submit_gqa16_xmx<16, 1, 2, 1, true>(q, a, out, splitk_ws);
         return true;
     }
     const auto meta = c.plan ? mu::tree_device_meta(*c.plan) : mu::TreeDeviceMeta{};
     const auto* m = c.plan ? &meta : nullptr;
-    if (!splits) return mu::try_launch_muse_gqa16_xmx(q, x, k, v, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, m, gq, merged);
+    if (!splits) return mu::try_launch_muse_gqa16_xmx(q, splitk_ws, x, k, v, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, m, gq, merged);
     mu::GqaXmxArgs a;
     if (!mu::gqa16_xmx_prepare(a, x, k, v, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, m, splits)) return false;
-    mu::submit_gqa16_xmx<16, 1, 2, 1, false>(q, a, out);
+    mu::submit_gqa16_xmx<16, 1, 2, 1, false>(q, a, out, splitk_ws);
     return true;
 }
 
@@ -772,7 +775,7 @@ void attention_numerics(Rig& r) {
             r.load(c, kv, qs);
             const auto want = reference(c, qs, kv);
             const auto judge = [&](int splits) {
-                const auto got = r.run(c.size(), at, [&] { check(attend(r.q, c, r.x.p, r.k.p, r.v.p, r.out.p, splits), at + " was refused"); });
+                const auto got = r.run(c.size(), at, [&] { check(attend(r.q, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, r.out.p, splits), at + " was refused"); });
                 const double e = rel(got.data(), want.data(), want.size());
                 check(e < cap, at + " splits=" + std::to_string(splits) + " relL2 " + std::to_string(e));
                 double& w = c.M > 16 ? worst : worst16;
@@ -796,7 +799,7 @@ void attention_numerics(Rig& r) {
                 df::finalize_tree_plan(head);
                 n.plan = &head;
             }
-            const auto low = r.run(n.size(), at, [&] { check(attend(r.q, n, r.x.p, r.k.p, r.v.p, r.out.p, 1), at + " narrow was refused"); });
+            const auto low = r.run(n.size(), at, [&] { check(attend(r.q, r.splitk_ws, n, r.x.p, r.k.p, r.v.p, r.out.p, 1), at + " narrow was refused"); });
             check(!std::memcmp(got.data(), low.data(), low.size() * 4), at + ": rows 0 .. 15 are those of 16 rows");
             same += low.size();
         };
@@ -839,7 +842,7 @@ void attention_numerics(Rig& r) {
                         const int rows[2] = {9, 27};
                         for (int p : rows) r.q.memcpy(r.v.p + size_t(pos + p) * kRow, poison.data(), kRow * 2).wait_and_throw();
                         const std::string at = "poisoned V " + c.name() + " splits=" + std::to_string(splits);
-                        const auto got = r.run(c.size(), at, [&] { check(attend(r.q, c, r.x.p, r.k.p, r.v.p, r.out.p, splits), at); });
+                        const auto got = r.run(c.size(), at, [&] { check(attend(r.q, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, r.out.p, splits), at); });
                         bool ok = true;
                         for (int m = 0; m < 32; ++m) {
                             bool sees = false;
@@ -859,7 +862,7 @@ void attention_numerics(Rig& r) {
             Case window = good, linear = good;
             window.swa = 299, linear.plan = nullptr;
             for (const Case& c : {window, linear})
-                check(rel(r.run(c.size(), "control", [&] { must(attend(r.q, c, r.x.p, r.k.p, r.v.p, r.out.p)); }).data(), want.data(), want.size()) > 3 * cap, "the limit must reject a wrong window or mask");
+                check(rel(r.run(c.size(), "control", [&] { must(attend(r.q, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, r.out.p)); }).data(), want.data(), want.size()) > 3 * cap, "the limit must reject a wrong window or mask");
         }
 
         // The same text in a ring, with its twin rows and NaN in every other row: the bits of the flat history.
@@ -879,8 +882,8 @@ void attention_numerics(Rig& r) {
                         for (size_t j = 0; j < kRow; ++j)
                             hk[size_t(copy) * kRow + j] = half(kv.k[size_t(t) * kRow + j]), hv[size_t(copy) * kRow + j] = half(kv.v[size_t(t) * kRow + j]);
                 rk.put(hk), rv.put(hv);
-                const auto a = r.run(flat.size(), "flat", [&] { must(attend(r.q, flat, r.x.p, r.k.p, r.v.p, r.out.p)); });
-                const auto b = r.run(flat.size(), "ring", [&] { must(attend(r.q, at, r.x.p, rk.p, rv.p, r.out.p)); });
+                const auto a = r.run(flat.size(), "flat", [&] { must(attend(r.q, r.splitk_ws, flat, r.x.p, r.k.p, r.v.p, r.out.p)); });
+                const auto b = r.run(flat.size(), "ring", [&] { must(attend(r.q, r.splitk_ws, at, r.x.p, rk.p, rv.p, r.out.p)); });
                 check(std::all_of(a.begin(), a.end(), [](float f) { return std::isfinite(f); }) && !std::memcmp(a.data(), b.data(), a.size() * 4),
                       "ring M=" + std::to_string(M) + " pos=" + std::to_string(pos) + " at row " + std::to_string(at.pos) + " has the bits of the flat history");
                 wrapped += at.pos != pos;
@@ -888,8 +891,8 @@ void attention_numerics(Rig& r) {
         std::printf("NUM  attn ring: 20 calls, %d of them at another row than their position, 0-ULP: %s\n", wrapped, failures ? "see FAIL" : "yes");
     }
     sycl::queue loose(r.q.get_context(), r.q.get_device());
-    check(!attend(loose, {32, 2048, kWindow}, r.x.p, r.k.p, r.v.p, r.out.p), "an out-of-order queue is refused");
-    check(!attend(r.q, {32, 2048, kWindow}, r.x.p + 4, r.k.p, r.v.p, r.out.p), "unaligned Q is refused");
+    check(!attend(loose, r.splitk_ws, {32, 2048, kWindow}, r.x.p, r.k.p, r.v.p, r.out.p), "an out-of-order queue is refused");
+    check(!attend(r.q, r.splitk_ws, {32, 2048, kWindow}, r.x.p + 4, r.k.p, r.v.p, r.out.p), "unaligned Q is refused");
 }
 
 // ---- the merge behind it ----------------------------------------------------------------------------------------------------
@@ -972,13 +975,13 @@ void merge_numerics(Rig& r) {
                     const size_t n = i8::scratch_bytes(M, kE, mode);
                     const std::string at = std::string("attention + merge ") + i8::mode_name(mode) + " " + c.name();
                     q.memset(rec.p, 0x11, rec.n);
-                    must(attend(q, c, r.x.p, r.k.p, r.v.p, attn.p));
+                    must(attend(q, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, attn.p));
                     must(i8::try_attn_gate_quant(q, attn.p, gate.p, rec.p, cap, M, kE, mode) || !i8::full_tiles(M));
                     const auto want = rec.get(n);
                     q.memset(rec.p, 0x11, rec.n);
                     q.memset(attn.p, 0x5a, attn.n * 4);
                     bool merged = false;
-                    must(attend(q, c, r.x.p, r.k.p, r.v.p, attn.p, 0, gq, &merged));
+                    must(attend(q, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, attn.p, 0, gq, &merged));
                     q.wait_and_throw();
                     const int tiles = (pos + 15) / 16 + (M > 16 ? 2 : 1);
                     check(merged == (mu::gqa16_xmx_splits(M, tiles) > 1 && i8::full_tiles(M)), at + ": merged when there are splits and no empty tile");
@@ -1011,7 +1014,7 @@ void attention_bench(Rig& r, uint8_t* flush, const Options& o) {
         for (bool tree : {false, true}) {
             const Case narrow{16, pos, kWindow, tree ? &t16[4].plan : nullptr, "narrow"}, wide{32, pos, kWindow, tree ? &t32[4].plan : nullptr, "wide"};
             const std::string at = std::string("attn ") + (tree ? "tree" : "linear") + " @" + std::to_string(pos);
-            const auto arm = [&](const Case& c, int splits) { return [&, c, splits](int l) { must(attend(q, c, r.x.p, k[l]->p, v[l]->p, r.out.p, splits)); }; };
+            const auto arm = [&](const Case& c, int splits) { return [&, c, splits](int l) { must(attend(q, r.splitk_ws, c, r.x.p, k[l]->p, v[l]->p, r.out.p, splits)); }; };
             std::vector<Arm> arms{{"M=16", arm(narrow, 0)}, {"M=32 (graph)", arm(wide, 0)}};
             if (o.sweep) for (int s : {4, 6, 8, 11, 15}) if (s <= pos / 16) arms.push_back({"M=32 s=" + std::to_string(s), arm(wide, s)});
             const auto us = bench(q, flush, at, arms, kLayers, o.rounds);
@@ -1019,8 +1022,8 @@ void attention_bench(Rig& r, uint8_t* flush, const Options& o) {
             if (!tree) continue;
             for (Mode mode : {Mode::p32, Mode::p256}) {
                 const mu::GqaGateQuant g{gate.p, rec.p, cap, mode};
-                const auto merged = [&](const Case& c) { return [&, c](int l) { bool m = false; must(attend(q, c, r.x.p, k[l]->p, v[l]->p, r.out.p, 0, g, &m) && m); }; };
-                const auto apart = [&](int l) { must(attend(q, wide, r.x.p, k[l]->p, v[l]->p, r.out.p) && i8::try_attn_gate_quant(q, r.out.p, gate.p, rec.p, cap, 32, kE, mode)); };
+                const auto merged = [&](const Case& c) { return [&, c](int l) { bool m = false; must(attend(q, r.splitk_ws, c, r.x.p, k[l]->p, v[l]->p, r.out.p, 0, g, &m) && m); }; };
+                const auto apart = [&](int l) { must(attend(q, r.splitk_ws, wide, r.x.p, k[l]->p, v[l]->p, r.out.p) && i8::try_attn_gate_quant(q, r.out.p, gate.p, rec.p, cap, 32, kE, mode)); };
                 const auto u = bench(q, flush, at + " +merge " + i8::mode_name(mode), {{"M=16 fused", merged(narrow)}, {"M=32 fused", merged(wide)}, {"M=32 3 launches", apart}}, kLayers, o.rounds);
                 std::printf("WIDE %-18s M=16 %8.1f us | M=32 %8.1f us ratio %.3f, with the merge %s\n", at.c_str(), u[0] / kLayers, u[1] / kLayers, u[1] / u[0], i8::mode_name(mode));
             }

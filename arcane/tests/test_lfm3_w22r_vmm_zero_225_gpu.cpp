@@ -299,7 +299,7 @@ void write_layer(sycl::queue& q, b70::VmmKvPool& pool, sycl::half* scales, int m
     }
 }
 
-void attention(sycl::queue& q, b70::VmmKvPool& pool, sycl::half* scales, int max_rows,
+void attention(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, b70::VmmKvPool& pool, sycl::half* scales, int max_rows,
                bool q8, int layer, const float* dq, float* out, int M, int pos) {
     const int ks = 2 * layer, vs = ks + 1;
     if (q8) {
@@ -308,18 +308,19 @@ void attention(sycl::queue& q, b70::VmmKvPool& pool, sycl::half* scales, int max
         b70::launch_gqa_attn_impl<true>(q, dq, nullptr, nullptr,
             static_cast<int8_t*>(pool.slot_ptr(ks)), ksc,
             static_cast<int8_t*>(pool.slot_ptr(vs)), vsc,
-            out, M, pos, kHeads, kKvHeads, kHeadDim, kScale, 0);
+            out, M, pos, kHeads, kKvHeads, kHeadDim, kScale, 0, nullptr, 0, &splitk_ws);
     } else {
         b70::launch_gqa_attn_impl<false>(q, dq,
             static_cast<sycl::half*>(pool.slot_ptr(ks)), static_cast<sycl::half*>(pool.slot_ptr(vs)),
             nullptr, nullptr, nullptr, nullptr,
-            out, M, pos, kHeads, kKvHeads, kHeadDim, kScale, 0);
+            out, M, pos, kHeads, kKvHeads, kHeadDim, kScale, 0, nullptr, 0, &splitk_ws);
     }
 }
 
 struct Inputs {
     sycl::queue& q;
     float *dq, *dk, *dv, *out_ref, *out_opt;
+    b70::GqaSplitKWorkspace splitk_ws;
     explicit Inputs(sycl::queue& q_) : q(q_) {
         dq = sycl::malloc_device<float>(size_t{kMaxM} * kQDim, q);
         dk = sycl::malloc_device<float>(size_t{kMaxM} * kKvDim, q);
@@ -346,8 +347,8 @@ void upload(Inputs& in, int M, int pos) {
 }
 
 size_t compare_attention(Pair& p, Inputs& in, int layer, int M, int pos, bool negative) {
-    attention(p.q, *p.ref, p.ref_sc, p.max_rows, p.q8, layer, in.dq, in.out_ref, M, pos);
-    attention(p.q, *p.opt, p.opt_sc, p.max_rows, p.q8, layer, in.dq, in.out_opt, M, pos);
+    attention(p.q, in.splitk_ws, *p.ref, p.ref_sc, p.max_rows, p.q8, layer, in.dq, in.out_ref, M, pos);
+    attention(p.q, in.splitk_ws, *p.opt, p.opt_sc, p.max_rows, p.q8, layer, in.dq, in.out_opt, M, pos);
     std::vector<float> a(static_cast<size_t>(M) * kQDim), b(a.size());
     p.q.memcpy(a.data(), in.out_ref, a.size() * sizeof(float));
     p.q.memcpy(b.data(), in.out_opt, b.size() * sizeof(float));
@@ -392,6 +393,7 @@ void run_suite(sycl::queue& q, bool q8, b70::lfm3_vmm_zero::Poison mode, bool re
     const size_t native = kPage / row_bytes(q8);
     Pair p(q, q8, target + 1);
     Inputs in(q);
+    in.splitk_ws.reserve(q, b70::gqa_splitk_workspace_floats(8, target + 1, kHeads, kHeadDim));
     size_t creates_ref = 0, creates_opt = 0;
     if (recycled) {
         p.grow(target + 1, mode);

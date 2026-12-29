@@ -614,6 +614,8 @@ void gate_tests(sycl::queue& q, const Options& o, uint8_t* flush) {
 
 // ---- merge -----------------------------------------------------------------------------------------------------------------
 void merge_tests(sycl::queue& q, const Options& o, uint8_t* flush) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     constexpr size_t kParts = size_t(32) * 32 * 31;
     Rounded r(q, kWo);
     const size_t cap = r.s.n - kGuard;
@@ -676,8 +678,8 @@ void merge_tests(sycl::queue& q, const Options& o, uint8_t* flush) {
     const auto attend = [&](int l, int M, int pos, bool fuse) {
         const mu::GqaGateQuant g = fuse ? mu::GqaGateQuant{gate.p, r.s.p, cap, i8::Mode::p256, true} : mu::GqaGateQuant{};
         bool merged = false;
-        if (M > 16) must(mu::try_launch_muse_gqa16_xmx_wide(q, x.p, k[l]->p, v[l]->p, attn.p, M, pos, 32, 2, 128, scale, 2048, nullptr, g, &merged));
-        else must(mu::try_launch_muse_gqa16_xmx(q, x.p, k[l]->p, v[l]->p, attn.p, M, pos, 32, 2, 128, scale, 2048, nullptr, g, &merged));
+        if (M > 16) must(mu::try_launch_muse_gqa16_xmx_wide(q, splitk_ws, x.p, k[l]->p, v[l]->p, attn.p, M, pos, 32, 2, 128, scale, 2048, nullptr, g, &merged));
+        else must(mu::try_launch_muse_gqa16_xmx(q, splitk_ws, x.p, k[l]->p, v[l]->p, attn.p, M, pos, 32, 2, 128, scale, 2048, nullptr, g, &merged));
         return merged;
     };
     for (int M : {2, 5, 8, 9, 16, 17, 31, 32})
@@ -690,7 +692,7 @@ void merge_tests(sycl::queue& q, const Options& o, uint8_t* flush) {
     {   // A refused merge leaves the attention output, as before.
         bool merged = true;
         q.memset(attn.p, 0x5a, attn.n * 4);
-        must(mu::try_launch_muse_gqa16_xmx(q, x.p, k[0]->p, v[0]->p, attn.p, 16, 2048, 32, 2, 128, scale, 2048, nullptr,
+        must(mu::try_launch_muse_gqa16_xmx(q, splitk_ws, x.p, k[0]->p, v[0]->p, attn.p, 16, 2048, 32, 2, 128, scale, 2048, nullptr,
                                            {gate.p, r.s.p, kq::scratch_bytes(16, kWo) - 1, i8::Mode::p256, true}, &merged));
         const auto got = attn.get(size_t(16) * kWo);
         attend(0, 16, 2048, false);

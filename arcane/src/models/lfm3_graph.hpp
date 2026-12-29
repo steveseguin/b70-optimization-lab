@@ -751,6 +751,8 @@ public:
         d_k = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, kv_dim));
         d_v = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, kv_dim));
         d_attn = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_embd));
+        if (detail::gqa_splitk_supported_hd(cfg.head_dim))
+            gqa_splitk_ws.reserve(dev->q, gqa_splitk_workspace_floats(8, max_ctx, cfg.n_heads, cfg.head_dim));
         d_head_gate = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_heads));
         d_gate = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_ff));
         d_up = dev->alloc_dev<float>(elems(MAX_PREFILL_CHUNK, cfg.n_ff));
@@ -1810,22 +1812,22 @@ private:
                             if (!q8_kv) {
                                 launch_gqa_attn_impl<false>(dev->q, q, swa_stage_k_f16_, swa_stage_v_f16_,
                                     nullptr, nullptr, nullptr, nullptr, out, rows, staged_pos,
-                                    cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
+                                    cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa, nullptr, 0, &gqa_splitk_ws);
                             } else {
                                 launch_gqa_attn_impl<true>(dev->q, q, nullptr, nullptr,
                                     swa_stage_k_q8_, swa_stage_k_sc_, swa_stage_v_q8_, swa_stage_v_sc_,
-                                    out, rows, staged_pos, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
+                                    out, rows, staged_pos, cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa, nullptr, 0, &gqa_splitk_ws);
                             }
                         } else if (!q8_kv) {
                             if (cfg.head_dim != 128 || !launch_lfm3_swa_ring512_gqa_splitk_128<false>(
-                                    dev->q, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
+                                    dev->q, gqa_splitk_ws, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                     out, rows, logical_pos, cfg.n_heads, kv_heads, attn_scale, swa))
                                 launch_lfm3_swa_ring512_gqa_attn<false>(dev->q, q, lw.k_f16, lw.v_f16,
                                     nullptr, nullptr, nullptr, nullptr, out, rows, logical_pos,
                                     cfg.n_heads, kv_heads, cfg.head_dim, attn_scale, swa);
                         } else {
                             if (cfg.head_dim != 128 || !launch_lfm3_swa_ring512_gqa_splitk_128<true>(
-                                    dev->q, q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
+                                    dev->q, gqa_splitk_ws, q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                     out, rows, logical_pos, cfg.n_heads, kv_heads, attn_scale, swa))
                                 launch_lfm3_swa_ring512_gqa_attn<true>(dev->q, q, nullptr, nullptr,
                                     lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, out, rows, logical_pos,
@@ -1846,11 +1848,11 @@ private:
                     } else if (!q8_kv) {
                         launch_gqa_attn_impl<false>(dev->q, q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                    out, rows, cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim,
-                                                   attn_scale, swa);
+                                                   attn_scale, swa, nullptr, 0, &gqa_splitk_ws);
                     } else {
                         launch_gqa_attn_impl<true>(dev->q, q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                   out, rows, cur_pos + m, cfg.n_heads, kv_heads, cfg.head_dim,
-                                                  attn_scale, swa);
+                                                  attn_scale, swa, nullptr, 0, &gqa_splitk_ws);
                     }
                 }
                 if (lw.w_head_gate.ptr) {
@@ -2265,6 +2267,7 @@ private:
     int32_t* d_argmax = nullptr;
     float *d_x = nullptr, *d_norm = nullptr, *d_op = nullptr, *d_bcx = nullptr, *d_y = nullptr;
     float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr, *d_head_gate = nullptr;
+    b70::GqaSplitKWorkspace gqa_splitk_ws;
     float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_logits = nullptr;
     float *d_router_logits = nullptr, *d_exp_wts = nullptr, *d_moe_act = nullptr;
     int32_t* d_exp_ids = nullptr;

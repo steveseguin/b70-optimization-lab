@@ -510,7 +510,7 @@ inline void launch_muse_gqa_tree_short(sycl::queue& q, const MuseTreeAttention& 
 
 template<bool Q8_KV>
 inline void launch_muse_gqa_tree(
-    sycl::queue& q, const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
+    sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
     int swa_window, TreeDeviceMeta meta) {
@@ -529,7 +529,7 @@ inline void launch_muse_gqa_tree(
     }
     // The shared merge expects dense rows. On straddling trees its zero-mass
     // placeholders are replaced in order by the short kernel below.
-    // Sub-batch rows whenever M * n_heads * splits * 130 exceeds the 8 MiB scratch pool
+    // Sub-batch rows whenever M * n_heads * splits * 130 exceeds the 8 MiB workspace
     // (e.g. 1x B70 n_heads=32, splits=32, M=16 splits into 15 + 1 with 0 B extra VRAM).
     if (splits) {
         const size_t per_row_floats = size_t(n_heads) * splits * 130;
@@ -541,7 +541,7 @@ inline void launch_muse_gqa_tree(
         for (int m0 = 0; m0 < M; m0 += max_sub_m) {
             const int sub_m = std::min(max_sub_m, M - m0);
             const size_t parts = size_t(sub_m) * n_heads * splits;
-            float* po = detail::gqa_splitk_scratch_pool().acquire(q, parts * 130);
+            float* po = splitk_ws.ensure(q, parts * 130);
             float* ms = po + parts * 128;
             MuseTreeAttention sub = a;
             sub.Q = Q + size_t(m0) * n_heads * 128;

@@ -100,8 +100,10 @@ void check_sliding_window() {
     dev.q.memset(k, 0, rows * dim * sizeof(sycl::half));
     dev.q.memcpy(v, values.data(), values.size() * sizeof(sycl::half));
     dev.q.wait_and_throw();
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(dev.q, b70::gqa_splitk_workspace_floats(queries, rows, 1, dim, width));
     b70::launch_gqa_attn_impl<false>(dev.q, q, k, v, nullptr, nullptr, nullptr, nullptr,
-                                     out, queries, width - 1, 1, 1, dim, 1.0f, width);
+                                     out, queries, width - 1, 1, 1, dim, 1.0f, width, nullptr, 0, &splitk_ws);
     std::vector<float> actual(queries * dim);
     dev.q.memcpy(actual.data(), out, actual.size() * sizeof(float));
     dev.q.wait_and_throw();

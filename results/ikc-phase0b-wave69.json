@@ -1,0 +1,48 @@
+{
+  "wave": "Wave-69",
+  "phase": "IKC Phase 0b",
+  "date_utc": "2026-12-29",
+  "base_commit": "a8e32f2378",
+  "models": {
+    "opus": "W69",
+    "kimi": "W69",
+    "astra": "W69",
+    "carbon": "W69"
+  },
+  "playbook": "no-change (IKC Phase 0b HostPolicy xe2_gqa_splitk global pool removal)",
+  "migrated_sites_total": 13,
+  "migrated_headers": {
+    "arcane/src/models/lfm3_swa_kv_ring.hpp": 1,
+    "arcane/src/models/muse_glimmer_fp4_kv.hpp": 3,
+    "arcane/src/models/muse_glimmer_gqa16_decode.hpp": 7,
+    "arcane/src/models/muse_glimmer_multislot.hpp": 1,
+    "arcane/src/models/muse_glimmer_tree.hpp": 1
+  },
+  "allowlist_after": {
+    "env_headers": 65,
+    "mutable_sites": 12,
+    "mutable_headers": 6,
+    "violations": 0,
+    "stale": 0
+  },
+  "binary": {
+    "sha256": "66789cf275928c4b23f31d04c45f8d9d7cb87b7c4da25a4ffa407108cda498c8",
+    "baseline_sha256": "9acd88c3cd3907b720d5bb5dfddde05a1896c60a9328f2e97e84e29cf30af319",
+    "dual_installed": true
+  },
+  "zeinfo_baseline": {
+    "images": 71,
+    "kernels": 6413,
+    "spills": 6,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 31,
+    "new_or_changed": []
+  },
+  "tests": {
+    "test_ikc_phase0b_gqa_splitk_cpu": {"checks": 41275, "fails": 0, "sanitizers": "ASan+UBSan+LSan"},
+    "test_ikc_phase0b_gqa_splitk_overlap_gpu": {"kernels": 9, "spills": 0, "priv": 0, "tb": 0, "cases": 70, "checks": 5174, "fails": 0, "ulp": 0},
+    "test_gqa_splitk_minvariance_gpu": {"kernels": 115, "spills": 0, "cases": 105, "ulp": 0},
+    "card4_smoke_lfm25": {"model": "LFM2.5-24B-A2B-Q8_0.gguf", "card_bdf": "0000:a3:00.0", "mode": "lossless", "kv": "f16", "decode_tok_s": 158.17, "vram_gib": 23.80, "pre_faults": 229, "post_faults": 229, "total_new_gpu_faults": 0}
+  },
+  "total_new_gpu_faults": 0
+}

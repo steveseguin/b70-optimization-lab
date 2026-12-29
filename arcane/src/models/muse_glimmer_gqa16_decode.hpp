@@ -182,9 +182,9 @@ struct MuseGqa16PartKernel {
 };
 
 template <bool Q8_KV, bool TREE, int NSG>
-inline void submit_gqa16(sycl::queue& q, const MuseTreeAttention& a, float* out, int rows, int splits, int wide_splits) {
+inline void submit_gqa16(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const MuseTreeAttention& a, float* out, int rows, int splits, int wide_splits) {
     const size_t heads = size_t(rows) * a.n_heads, parts = heads * splits;
-    float* po = detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+    float* po = splitk_ws.ensure(q, parts * kGqa16RowSplitFloats);
     float* ms = po + parts * 128;
     using Part = MuseGqa16PartKernel<Q8_KV, TREE, NSG>;
     prof_emit(q.submit([&](sycl::handler& h) {
@@ -204,7 +204,7 @@ inline void submit_gqa16(sycl::queue& q, const MuseTreeAttention& a, float* out,
 // and for trees in which none does. force_splits > 0 replaces the count of Schedule::Wide, for measurements.
 template <bool Q8_KV>
 [[nodiscard]] inline bool try_launch_muse_gqa16(
-    sycl::queue& q, const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
+    sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
     int swa_window, const TreeDeviceMeta* meta, Schedule schedule, int force_splits = 0) {
@@ -247,8 +247,8 @@ template <bool Q8_KV>
         sub.m_base = m0;
         float* const sub_out = out + size_t(m0) * n_heads * 128;
         const auto submit = [&]<bool TREE>() {
-            if (a.gqa_ratio == 16) submit_gqa16<Q8_KV, TREE, 16>(q, sub, sub_out, rows, splits, wide);
-            else submit_gqa16<Q8_KV, TREE, 8>(q, sub, sub_out, rows, splits, wide);
+            if (a.gqa_ratio == 16) submit_gqa16<Q8_KV, TREE, 16>(q, splitk_ws, sub, sub_out, rows, splits, wide);
+            else submit_gqa16<Q8_KV, TREE, 8>(q, splitk_ws, sub, sub_out, rows, splits, wide);
         };
         if (meta) submit.template operator()<true>();
         else submit.template operator()<false>();
@@ -813,12 +813,12 @@ inline bool attn_gate_kq_quant_ok(const float* x, const float* gate, const void*
 
 // True: the records in `gq` took the place of `out`, which was not written.
 template <int H_WG, int T_WG, int IN_FLIGHT, int AHEAD = 0, bool WIDE = false>
-inline bool submit_gqa16_xmx(sycl::queue& q, GqaXmxArgsOf<WIDE> a, float* out, float* pre_scratch = nullptr, const GqaGateQuant& gq = {}) {
+inline bool submit_gqa16_xmx(sycl::queue& q, GqaXmxArgsOf<WIDE> a, float* out, GqaSplitKWorkspace& splitk_ws, const GqaGateQuant& gq = {}) {
     const size_t rows = size_t(a.M), parts = rows * kXmxHeads * size_t(a.splits), tiles = (rows + kXmxRows - 1) / kXmxRows;
     a.out = out;
     a.ms = nullptr;
     if (a.splits > 1) {
-        a.out = pre_scratch ? pre_scratch : detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        a.out = splitk_ws.ensure(q, parts * kGqa16RowSplitFloats);
         a.ms = a.out + parts * 128;
     }
     const size_t t_wg = (tiles % size_t(T_WG) == 0) ? size_t(T_WG) : 1;
@@ -878,7 +878,7 @@ template <bool WIDE, class Meta>
 // False: nothing was submitted, take try_launch_muse_gqa16 or what lies behind it. With gq the launch may write the records of
 // out * sigmoid(gate) instead of `out`; *merged then becomes true.
 template <bool WIDE, class Meta>
-[[nodiscard]] inline bool try_launch_gqa16_xmx_as(sycl::queue& q, const float* Q, const sycl::half* K, const sycl::half* V, float* out,
+[[nodiscard]] inline bool try_launch_gqa16_xmx_as(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const sycl::half* K, const sycl::half* V, float* out,
                                                     int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
                                                     int swa_window, const Meta* meta, const GqaGateQuant& gq, bool* merged) {
     GqaXmxArgsOf<WIDE> a;
@@ -888,25 +888,25 @@ template <bool WIDE, class Meta>
     float* scratch = nullptr;
     if (a.splits > 1) {
         const size_t parts = size_t(a.M) * kXmxHeads * size_t(a.splits);
-        scratch = detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        scratch = splitk_ws.ensure(q, parts * kGqa16RowSplitFloats);
         if (!scratch || (reinterpret_cast<uintptr_t>(scratch) & 63u) != 0) return false;
     }
-    const bool records = submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, a, out, scratch, merged ? gq : GqaGateQuant{});
+    const bool records = submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, a, out, splitk_ws, merged ? gq : GqaGateQuant{});
     if (merged) *merged = records;
     return true;
 }
-[[nodiscard]] inline bool try_launch_muse_gqa16_xmx(sycl::queue& q, const float* Q, const sycl::half* K, const sycl::half* V, float* out,
+[[nodiscard]] inline bool try_launch_muse_gqa16_xmx(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const sycl::half* K, const sycl::half* V, float* out,
                                                     int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
                                                     int swa_window, const TreeDeviceMeta* meta, const GqaGateQuant& gq = {},
                                                     bool* merged = nullptr) {
-    return try_launch_gqa16_xmx_as<false>(q, Q, K, V, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
+    return try_launch_gqa16_xmx_as<false>(q, splitk_ws, Q, K, V, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
 }
 // 17 .. 32 rows. There is no other path for them: the caller must treat a refusal as an error. meta null: linear.
-[[nodiscard]] inline bool try_launch_muse_gqa16_xmx_wide(sycl::queue& q, const float* Q, const sycl::half* K, const sycl::half* V, float* out,
+[[nodiscard]] inline bool try_launch_muse_gqa16_xmx_wide(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const sycl::half* K, const sycl::half* V, float* out,
                                                          int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
                                                          int swa_window, const TreeWideMeta* meta, const GqaGateQuant& gq = {},
                                                          bool* merged = nullptr) {
-    return try_launch_gqa16_xmx_as<true>(q, Q, K, V, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
+    return try_launch_gqa16_xmx_as<true>(q, splitk_ws, Q, K, V, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2428,12 +2428,12 @@ inline bool gqa16_q8_slm_v2_enabled() noexcept {
 
 // True: the records in `gq` took the place of `out`, which was not written.
 template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false>
-inline bool submit_gqa16_xmx_q8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* out, float* pre_scratch = nullptr, const GqaGateQuant& gq = {}) {
+inline bool submit_gqa16_xmx_q8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* out, GqaSplitKWorkspace& splitk_ws, const GqaGateQuant& gq = {}) {
     const size_t rows = size_t(a.M), heads = size_t(a.n_heads), parts = rows * heads * size_t(a.splits);
     a.out = out;
     a.ms = nullptr;
     if (a.splits > 1) {
-        a.out = pre_scratch ? pre_scratch : detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        a.out = splitk_ws.ensure(q, parts * kGqa16RowSplitFloats);
         a.ms = a.out + parts * 128;
     }
     prof_emit(q.parallel_for(sycl::nd_range<3>({(rows + kXmxRows - 1) / kXmxRows, size_t(a.splits), heads}, {1, 1, size_t(H_WG)}),
@@ -2451,7 +2451,7 @@ inline bool submit_gqa16_xmx_q8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* o
 }
 // The same with the S8 kernels: Wave 2T V2 by default (v2=true), or Wave 2P when v2=false / B70_MUSE_GQA16_Q8_S8_V2=0.
 template <int H_WG, int GRF, int AHEAD = 1, bool WIDE = false>
-inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* out, float* pre_scratch = nullptr,
+inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float* out, GqaSplitKWorkspace& splitk_ws,
                                    const GqaGateQuant& gq = {}, bool v2 = gqa16_q8_s8_v2_enabled(), bool slm = false) {
     using Roles = EsimdGqa16SplitKQ8Roles<WIDE>;
     const bool roles = v2 && slm && a.n_kv_heads == 2 && gqa16_q8_slm_twg_enabled() && gqa16_q8_slm_v2_enabled();
@@ -2462,7 +2462,7 @@ inline bool submit_gqa16_xmx_q8_s8(sycl::queue& q, GqaXmxQ8ArgsOf<WIDE> a, float
     a.out = out;
     a.ms = nullptr;
     if (a.splits > 1) {
-        a.out = pre_scratch ? pre_scratch : detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        a.out = splitk_ws.ensure(q, parts * kGqa16RowSplitFloats);
         a.ms = a.out + parts * 128;
     }
     const sycl::nd_range<3> range({(rows + kXmxRows - 1) / kXmxRows, size_t(a.splits), heads}, {1, 1, size_t(H_WG)});
@@ -2693,7 +2693,7 @@ inline bool gqa16_m1_fast_enabled() noexcept {
 // force_splits: 0 takes gqa16_m1_auto_splits, else 1 .. kGqa16M1MaxSplits (more than there are tiles of 32 keys leaves some empty).
 // Up to two launches (the partitions and GqaSplitKMergeKernel<128>), not waited for. False: nothing was submitted.
 // Reads no environment: the callers decide by gqa16_m1_fast_enabled().
-[[nodiscard]] inline bool try_launch_gqa16_m1_s8(sycl::queue& q, const float* Q, const GqaQ8Cache& c, float* out, int kv_pos, int n_heads,
+[[nodiscard]] inline bool try_launch_gqa16_m1_s8(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const GqaQ8Cache& c, float* out, int kv_pos, int n_heads,
                                                  int n_kv_heads, int head_dim, float scale, int swa_window, int force_splits = 0) {
     GqaXmxQ8Args a;
     if (!q.is_in_order() || n_kv_heads != 2 || force_splits < 0 || force_splits > kGqa16M1MaxSplits ||
@@ -2704,7 +2704,7 @@ inline bool gqa16_m1_fast_enabled() noexcept {
     a.out = out, a.ms = nullptr;
     const size_t parts = size_t(n_heads) * size_t(a.splits);
     if (a.splits > 1) {
-        a.out = detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        a.out = splitk_ws.ensure(q, parts * kGqa16RowSplitFloats);
         if (!a.out || (reinterpret_cast<uintptr_t>(a.out) & 63u) != 0) return false;
         a.ms = a.out + parts * 128;
     }
@@ -2720,13 +2720,13 @@ inline bool gqa16_m1_fast_enabled() noexcept {
 // use_s8_dpas: the S8 kernel (V2 of Wave 2U by default, B70_MUSE_GQA16_Q8_S8_V2=0 for Wave 2P), else that of Wave 2K.
 // m1_fast: one linear row takes try_launch_gqa16_m1_s8 where EsimdGqa16SplitKQ8Roles would run. The older switches still win.
 template <bool WIDE, class Meta>
-[[nodiscard]] inline bool try_launch_gqa16_xmx_q8_as(sycl::queue& q, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
+[[nodiscard]] inline bool try_launch_gqa16_xmx_q8_as(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
                                                      int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window, const Meta* meta,
                                                      const GqaGateQuant& gq, bool* merged, bool use_s8_dpas = false, bool m1_fast = false) {
     if constexpr (!WIDE) {
         if (m1_fast && use_s8_dpas && M == 1 && !meta && n_kv_heads == 2 && detail::gqa_splitk_enabled() && gqa16_q8_s8_v2_enabled() &&
             gqa16_q8_slm_enabled() && gqa16_q8_slm_twg_enabled() && gqa16_q8_slm_v2_enabled() &&
-            try_launch_gqa16_m1_s8(q, Q, c, out, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window)) {
+            try_launch_gqa16_m1_s8(q, splitk_ws, Q, c, out, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window)) {
             if (merged) *merged = false;                       // the merge that gates takes two rows or more
             return true;
         }
@@ -2737,29 +2737,29 @@ template <bool WIDE, class Meta>
         return false;
     float* scratch = nullptr;
     if (a.splits > 1) {
-        scratch = detail::gqa_splitk_scratch_pool().acquire(q, size_t(M) * size_t(n_heads) * size_t(a.splits) * kGqa16RowSplitFloats);
+        scratch = splitk_ws.ensure(q, size_t(M) * size_t(n_heads) * size_t(a.splits) * kGqa16RowSplitFloats);
         if (!scratch || (reinterpret_cast<uintptr_t>(scratch) & 63u) != 0) return false;
     }
     const GqaGateQuant records_to = merged ? gq : GqaGateQuant{};
     const bool records = use_s8_dpas ? submit_gqa16_xmx_q8_s8<16, kGqa16Q8Grf, kGqa16Q8Ahead, WIDE>(
-                                           q, a, out, scratch, records_to, gqa16_q8_s8_v2_enabled(), gqa16_q8_slm_enabled())
-                                     : submit_gqa16_xmx_q8<16, kGqa16Q8Grf, kGqa16Q8Ahead, WIDE>(q, a, out, scratch, records_to);
+                                           q, a, out, splitk_ws, records_to, gqa16_q8_s8_v2_enabled(), gqa16_q8_slm_enabled())
+                                     : submit_gqa16_xmx_q8<16, kGqa16Q8Grf, kGqa16Q8Ahead, WIDE>(q, a, out, splitk_ws, records_to);
     if (merged) *merged = records;
     return true;
 }
-[[nodiscard]] inline bool try_launch_muse_gqa16_xmx_q8(sycl::queue& q, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
+[[nodiscard]] inline bool try_launch_muse_gqa16_xmx_q8(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
                                                        int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window,
                                                        const TreeDeviceMeta* meta, const GqaGateQuant& gq = {}, bool* merged = nullptr,
                                                        bool use_s8_dpas = false, bool m1_fast = false) {
-    return try_launch_gqa16_xmx_q8_as<false>(q, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged, use_s8_dpas,
+    return try_launch_gqa16_xmx_q8_as<false>(q, splitk_ws, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged, use_s8_dpas,
                                              m1_fast);
 }
 // 17 .. 32 rows; meta null: linear.
-[[nodiscard]] inline bool try_launch_muse_gqa16_xmx_q8_wide(sycl::queue& q, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
+[[nodiscard]] inline bool try_launch_muse_gqa16_xmx_q8_wide(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const GqaQ8Cache& c, float* out, int M, int kv_pos,
                                                             int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window,
                                                             const TreeWideMeta* meta, const GqaGateQuant& gq = {}, bool* merged = nullptr,
                                                             bool use_s8_dpas = false) {
-    return try_launch_gqa16_xmx_q8_as<true>(q, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged, use_s8_dpas);
+    return try_launch_gqa16_xmx_q8_as<true>(q, splitk_ws, Q, c, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged, use_s8_dpas);
 }
 
 } // namespace b70::muse

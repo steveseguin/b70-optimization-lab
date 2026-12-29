@@ -1054,7 +1054,7 @@ struct EsimdGqa16M1Fp4S8Kernel {
 };
 
 // The FP4 counterpart of try_launch_gqa16_m1_s8, with the same arguments, splits and result.
-[[nodiscard]] inline bool try_launch_gqa16_m1_fp4_s8(sycl::queue& q, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, int kv_pos,
+[[nodiscard]] inline bool try_launch_gqa16_m1_fp4_s8(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, int kv_pos,
                                                      int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window = 0,
                                                      int force_splits = 0) {
     if (!q.is_in_order() || force_splits < 0 || force_splits > kGqa16M1MaxSplits ||
@@ -1063,7 +1063,7 @@ struct EsimdGqa16M1Fp4S8Kernel {
     Gqa16M1Fp4Args a{Q, c, out, nullptr, kv_pos, lo, force_splits ? force_splits : gqa16_m1_auto_splits(kv_pos + 1 - lo), scale};
     const size_t parts = size_t(n_heads) * size_t(a.splits);
     if (a.splits > 1) {
-        a.out = detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        a.out = splitk_ws.ensure(q, parts * kGqa16RowSplitFloats);
         if (!a.out || (reinterpret_cast<uintptr_t>(a.out) & 63u) != 0) return false;
         a.ms = a.out + parts * 128;
     }
@@ -1191,7 +1191,7 @@ struct MuseGqa16Fp4VerifyKernel {
 };
 
 template <bool WIDE, class Meta>
-[[nodiscard]] inline bool try_launch_gqa16_fp4_verify_as(sycl::queue& q, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, int M,
+[[nodiscard]] inline bool try_launch_gqa16_fp4_verify_as(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, int M,
                                                          int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window,
                                                          const Meta* meta, const GqaGateQuant& gq, bool* merged) {
     GqaXmxQ8ArgsOf<WIDE> a;
@@ -1203,7 +1203,7 @@ template <bool WIDE, class Meta>
     const size_t rows = size_t(M), heads = size_t(n_heads), parts = rows * heads * size_t(a.splits);
     a.out = out, a.ms = nullptr;
     if (a.splits > 1) {
-        a.out = detail::gqa_splitk_scratch_pool().acquire(q, parts * kGqa16RowSplitFloats);
+        a.out = splitk_ws.ensure(q, parts * kGqa16RowSplitFloats);
         if (!a.out || (reinterpret_cast<uintptr_t>(a.out) & 63u) != 0) return false;
         a.ms = a.out + parts * 128;
     }
@@ -1226,17 +1226,17 @@ template <bool WIDE, class Meta>
 }
 // 1 .. 16 rows that all follow the same kv_pos keys: a tree, or linear with meta null. False: nothing was submitted, and FP4 has no other
 // kernel for a tree. gq, merged: as try_launch_muse_gqa16_xmx_q8; *merged true: the records took the place of `out`.
-[[nodiscard]] inline bool try_launch_muse_gqa16_fp4_verify(sycl::queue& q, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, int M,
+[[nodiscard]] inline bool try_launch_muse_gqa16_fp4_verify(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, int M,
                                                            int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale, int swa_window,
                                                            const TreeDeviceMeta* meta, const GqaGateQuant& gq = {}, bool* merged = nullptr) {
-    return try_launch_gqa16_fp4_verify_as<false>(q, Q, c, fmt, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
+    return try_launch_gqa16_fp4_verify_as<false>(q, splitk_ws, Q, c, fmt, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
 }
 // 17 .. 32 rows.
-[[nodiscard]] inline bool try_launch_muse_gqa16_fp4_verify_wide(sycl::queue& q, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out,
+[[nodiscard]] inline bool try_launch_muse_gqa16_fp4_verify_wide(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out,
                                                                 int M, int kv_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
                                                                 int swa_window, const TreeWideMeta* meta, const GqaGateQuant& gq = {},
                                                                 bool* merged = nullptr) {
-    return try_launch_gqa16_fp4_verify_as<true>(q, Q, c, fmt, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
+    return try_launch_gqa16_fp4_verify_as<true>(q, splitk_ws, Q, c, fmt, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
 }
 
 // ---- One row of each of up to eight slots ---------------------------------------------------------------------------------------------
@@ -1287,7 +1287,7 @@ struct MuseGqa16WideFp4Kernel {
 
 // launch_muse_gqa16_wide for FP4. Q and out [rows, 32, 128]. t: from build_wide_slot_table with swa_window 0. Two launches; throws before
 // it submits.
-inline void launch_muse_gqa16_wide_fp4(sycl::queue& q, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, const WideSlotTable& t,
+inline void launch_muse_gqa16_wide_fp4(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, const WideSlotTable& t,
                                        int n_heads, int n_kv_heads, int head_dim, float scale) {
     if (!q.is_in_order()) throw std::invalid_argument("Muse gqa16_wide_fp4 needs an in-order queue");
     if (t.rows < 1 || t.rows > kMaxWideSlots || t.swa_window != 0 || t.scratch_floats(n_heads) > detail::kGqaSplitkRowCapFloats)
@@ -1304,7 +1304,7 @@ inline void launch_muse_gqa16_wide_fp4(sycl::queue& q, const float* Q, const Fp4
     }
     if (sum != size_t(t.total_splits)) throw std::invalid_argument("Muse gqa16_wide_fp4: slot table");
 
-    float* const po = detail::gqa_splitk_scratch_pool().acquire(q, t.scratch_floats(n_heads));
+    float* const po = splitk_ws.ensure(q, t.scratch_floats(n_heads));
     if (!po || (reinterpret_cast<uintptr_t>(po) & 63u) != 0) throw std::runtime_error("Muse gqa16_wide_fp4: no scratch");
     float* const ms = po + size_t(t.total_splits) * n_heads * 128;
     with_fmt(fmt, [&]<Fp4ScaleFmt F>() {

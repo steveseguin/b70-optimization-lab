@@ -315,14 +315,14 @@ void launch_twg(sycl::queue& q, const mu::GqaXmxQ8ArgsOf<WIDE>& a) {
 }
 
 template <bool WIDE>
-void launch_direct(sycl::queue& q, const mu::GqaXmxQ8ArgsOf<WIDE>& a, float* out, int mode) {
+void launch_direct(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const mu::GqaXmxQ8ArgsOf<WIDE>& a, float* out, int mode) {
     auto b = a;
     if (mode == kRolesFit) b.splits = mu::EsimdGqa16SplitKQ8Roles<WIDE>::fit_splits(b);
     b.out = out;
     b.ms = nullptr;
     if (b.splits > 1) {
         const size_t parts = size_t(b.M) * b.n_heads * size_t(b.splits);
-        b.out = b70::detail::gqa_splitk_scratch_pool().acquire(q, parts * mu::kGqa16RowSplitFloats);
+        b.out = splitk_ws.reserve(q, parts * mu::kGqa16RowSplitFloats);
         b.ms = b.out + parts * 128;
     }
     const sycl::nd_range<3> range({(size_t(b.M) + mu::kXmxRows - 1) / mu::kXmxRows, size_t(b.splits), size_t(b.n_heads)},
@@ -359,9 +359,12 @@ struct Rig {
     Buffer<int8_t> k, v;
     Buffer<half> ks, vs;
     Buffer<float> x, out;
+    b70::GqaSplitKWorkspace splitk_ws;
     explicit Rig(sycl::queue& q)
         : q(q), k(q, size_t(kRowsCap) * kKvHeads * kHd), v(q, k.n), ks(q, k.n / 32), vs(q, k.n / 32),
-          x(q, kOutFloats), out(q, kOutFloats + kGuardFloats) {}
+          x(q, kOutFloats), out(q, kOutFloats + kGuardFloats) {
+        splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
+    }
     mu::GqaQ8Cache cache() const { return {k.p, ks.p, v.p, vs.p}; }
     void upload(const HostCache& h, const std::vector<float>& qv) {
         k.put(h.k);
@@ -382,7 +385,7 @@ struct Rig {
     template <bool WIDE>
     std::vector<float> run(const mu::GqaXmxQ8ArgsOf<WIDE>& a, int mode) {
         q.memset(out.p, 0x5a, out.n * sizeof(float)).wait_and_throw();
-        launch_direct<WIDE>(q, a, out.p, mode);
+        launch_direct<WIDE>(q, splitk_ws, a, out.p, mode);
         return finish(size_t(a.M) * a.n_heads * kHd);
     }
 };
@@ -513,7 +516,7 @@ void public_dispatch_and_edge_poison(Rig& r) {
             if (!ok) continue;
             direct = r.run<false>(a, expect_mode);
             r.q.memset(r.out.p, 0x5a, r.out.n * sizeof(float)).wait_and_throw();
-            ok = mu::try_launch_muse_gqa16_xmx_q8(r.q, r.x.p, r.cache(), r.out.p, c.M, c.pos, kHeads, kKvHeads, kHd,
+            ok = mu::try_launch_muse_gqa16_xmx_q8(r.q, r.splitk_ws, r.x.p, r.cache(), r.out.p, c.M, c.pos, kHeads, kKvHeads, kHd,
                                                   kScale, c.swa, nullptr, {}, nullptr, true);
         } else {
             mu::GqaXmxQ8WideArgs a{};
@@ -522,7 +525,7 @@ void public_dispatch_and_edge_poison(Rig& r) {
             if (!ok) continue;
             direct = r.run<true>(a, expect_mode);
             r.q.memset(r.out.p, 0x5a, r.out.n * sizeof(float)).wait_and_throw();
-            ok = mu::try_launch_muse_gqa16_xmx_q8_wide(r.q, r.x.p, r.cache(), r.out.p, c.M, c.pos, kHeads, kKvHeads, kHd,
+            ok = mu::try_launch_muse_gqa16_xmx_q8_wide(r.q, r.splitk_ws, r.x.p, r.cache(), r.out.p, c.M, c.pos, kHeads, kKvHeads, kHd,
                                                        kScale, c.swa, nullptr, {}, nullptr, true);
         }
         check(ok, "public dispatch launched M=" + std::to_string(M));
@@ -925,7 +928,7 @@ int run_dispatch_env_child(bool exp_v2, bool exp_twg, bool exp_slm, bool exp_s8)
                         direct = r.run<false>(a, public_mode(M));
                     }
                     r.q.memset(r.out.p, 0x5a, r.out.n * sizeof(float)).wait_and_throw();
-                    ok = mu::try_launch_muse_gqa16_xmx_q8(r.q, r.x.p, r.cache(), r.out.p, M, c.pos, kHeads, kKvHeads, kHd,
+                    ok = mu::try_launch_muse_gqa16_xmx_q8(r.q, r.splitk_ws, r.x.p, r.cache(), r.out.p, M, c.pos, kHeads, kKvHeads, kHd,
                                                           kScale, c.swa, nullptr, {}, nullptr, true);
                 } else {
                     mu::GqaXmxQ8WideArgs a{};
@@ -942,7 +945,7 @@ int run_dispatch_env_child(bool exp_v2, bool exp_twg, bool exp_slm, bool exp_s8)
                         direct = r.run<true>(a, public_mode(M));
                     }
                     r.q.memset(r.out.p, 0x5a, r.out.n * sizeof(float)).wait_and_throw();
-                    ok = mu::try_launch_muse_gqa16_xmx_q8_wide(r.q, r.x.p, r.cache(), r.out.p, M, c.pos, kHeads, kKvHeads, kHd,
+                    ok = mu::try_launch_muse_gqa16_xmx_q8_wide(r.q, r.splitk_ws, r.x.p, r.cache(), r.out.p, M, c.pos, kHeads, kKvHeads, kHd,
                                                                kScale, c.swa, nullptr, {}, nullptr, true);
                 }
                 check(ok, "child public try_launch ok");
@@ -1090,6 +1093,7 @@ constexpr int kBenchFp16 = 100;   // FP16 EsimdGqa16SplitK reference timing arm 
 template <int M, bool WIDE>
 void bench_config(sycl::queue& q, const std::vector<Layer>& layers, Buffer<float>& x, Buffer<float>& out,
                   Buffer<uint8_t>& flush, int rounds) {
+    b70::GqaSplitKWorkspace splitk_ws;
     constexpr int splits = M == 16 ? 31 : 15;
     const bool have_fp16 = layers[0].k16 != nullptr && layers[0].v16 != nullptr;
     const std::vector<int> modes = have_fp16 ? std::vector<int>{kSlmT2, kRolesFit, kBenchFp16, kV2}
@@ -1121,15 +1125,15 @@ void bench_config(sycl::queue& q, const std::vector<Layer>& layers, Buffer<float
             // The one allocation that is left: the scratch of the most splits. Outside work on the queue, so that its failure is no other.
             q.wait_and_throw();
             try {
-                (void)b70::detail::gqa_splitk_scratch_pool().acquire(q, size_t(M) * kHeads * size_t(splits) * mu::kGqa16RowSplitFloats);
+                (void)splitk_ws.reserve(q, size_t(M) * kHeads * size_t(splits) * mu::kGqa16RowSplitFloats);
             } catch (const std::exception& e) {
                 throw AllocationError(std::string("split scratch: ") + e.what());
             }
             const auto launch_arm = [&](int arm, int l) {
                 if (modes[arm] == kBenchFp16)
-                    mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, args16[l], out.p);
+                    mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, args16[l], out.p, splitk_ws);
                 else
-                    launch_direct<WIDE>(q, args[l], out.p, modes[arm]);
+                    launch_direct<WIDE>(q, splitk_ws, args[l], out.p, modes[arm]);
             };
             for (int arm = 0; arm < n_modes; ++arm)
                 for (int l = 0; l < kBenchLayers; ++l) launch_arm(arm, l);

@@ -41,7 +41,7 @@ struct Side {
 };
 
 template <bool Q8>
-void step(sycl::queue& q, Side& s, const float* dq, const float* dk, const float* dv, float* out, int M, int pos,
+void step(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, Side& s, const float* dq, const float* dk, const float* dv, float* out, int M, int pos,
           bool ring, int cap) {
     if constexpr (!Q8) launch_kv_write_f16(q, dk, dv, s.k16, s.v16, M, pos, NKV, HD);
     else launch_kv_write_q8(q, dk, dv, s.k8, s.ksc, s.v8, s.vsc, M, pos, NKV, HD);
@@ -49,12 +49,14 @@ void step(sycl::queue& q, Side& s, const float* dq, const float* dk, const float
         if constexpr (!Q8) R::launch_mirror(q, false, s.k16, s.v16, nullptr, nullptr, pos, M, cap, KVD);
         else R::launch_mirror(q, true, s.k8, s.v8, s.ksc, s.vsc, pos, M, cap, KVD);
     }
-    if constexpr (!Q8) launch_gqa_attn_impl<false>(q, dq, s.k16, s.v16, nullptr, nullptr, nullptr, nullptr, out, M, pos, NH, NKV, HD, 1.0f, W);
-    else launch_gqa_attn_impl<true>(q, dq, nullptr, nullptr, s.k8, s.ksc, s.v8, s.vsc, out, M, pos, NH, NKV, HD, 1.0f, W);
+    if constexpr (!Q8) launch_gqa_attn_impl<false>(q, dq, s.k16, s.v16, nullptr, nullptr, nullptr, nullptr, out, M, pos, NH, NKV, HD, 1.0f, W, nullptr, 0, &splitk_ws);
+    else launch_gqa_attn_impl<true>(q, dq, nullptr, nullptr, s.k8, s.ksc, s.v8, s.vsc, out, M, pos, NH, NKV, HD, 1.0f, W, nullptr, 0, &splitk_ws);
 }
 
 template <bool Q8>
 int parity(sycl::queue& q) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::gqa_splitk_workspace_floats(8, W, NH, HD, W));
     const int cap = R::ring_cap(W);
     Side lin, rng;
     lin.alloc(q, CTX);
@@ -82,9 +84,9 @@ int parity(sycl::queue& q) {
         for (float& x : hk) x = nd(rng_);
         for (float& x : hv) x = nd(rng_);
         q.memcpy(dq, hq.data(), hq.size() * 4); q.memcpy(dk, hk.data(), hk.size() * 4); q.memcpy(dv, hv.data(), hv.size() * 4);
-        step<Q8>(q, lin, dq, dk, dv, o1, M, pos, false, cap);
+        step<Q8>(q, splitk_ws, lin, dq, dk, dv, o1, M, pos, false, cap);
         const int rp = R::translate(cfg, pos, M);
-        step<Q8>(q, rng, dq, dk, dv, o2, M, rp, true, cap);
+        step<Q8>(q, splitk_ws, rng, dq, dk, dv, o2, M, rp, true, cap);
         q.wait();
         h1.resize(size_t(M) * NH * HD); h2.resize(h1.size());
         q.memcpy(h1.data(), o1, h1.size() * 4); q.memcpy(h2.data(), o2, h2.size() * 4).wait();
@@ -108,6 +110,8 @@ int parity(sycl::queue& q) {
 
 template <bool Q8>
 void abba(sycl::queue& q) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::gqa_splitk_workspace_floats(8, W, NH, HD, W));
     const int cap = R::ring_cap(W);
     Side lin, rng;
     lin.alloc(q, CTX);
@@ -124,8 +128,8 @@ void abba(sycl::queue& q) {
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < iters; ++i) {
             const int pos = pos0 + i;
-            if (ring) step<Q8>(q, rng, dq, dk, dv, o, 1, R::translate(cfg, pos, 1), true, cap);
-            else step<Q8>(q, lin, dq, dk, dv, o, 1, pos, false, cap);
+            if (ring) step<Q8>(q, splitk_ws, rng, dq, dk, dv, o, 1, R::translate(cfg, pos, 1), true, cap);
+            else step<Q8>(q, splitk_ws, lin, dq, dk, dv, o, 1, pos, false, cap);
         }
         q.wait();
         return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;

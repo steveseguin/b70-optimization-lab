@@ -230,8 +230,11 @@ struct Rig {
     Buffer<half> ks, vs;
     Buffer<float> x, out;
     int loaded = -1;
+    b70::GqaSplitKWorkspace splitk_ws;
     Rig(sycl::queue& q)
-        : q(q), kv(kProfiles), k(q, size_t(kRows) * 2 * kHd), v(q, k.n), ks(q, k.n / 32), vs(q, k.n / 32), x(q, size_t(512) * 32 * kHd), out(q, x.n + kGuard / 4) {}
+        : q(q), kv(kProfiles), k(q, size_t(kRows) * 2 * kHd), v(q, k.n), ks(q, k.n / 32), vs(q, k.n / 32), x(q, size_t(512) * 32 * kHd), out(q, x.n + kGuard / 4) {
+        splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
+    }
     const Cache& cache(Profile p) {
         if (!kv[p]) kv[p] = std::make_unique<Cache>(p);
         return *kv[p];
@@ -441,8 +444,8 @@ const std::vector<Fa2Variant> kFa2Variants = {
 bool fa2_old(sycl::queue& q, const mu::Fa2Q8Args& a) {   // GqaFlashAttnExtXmxKernel<true>, from 32 rows
     return launch_gqa_fa_xmx_ext_if_applicable<true>(q, a.Q, nullptr, nullptr, a.K, a.Ksc, a.V, a.Vsc, a.out, a.M, a.pos0, a.n_heads, a.n_kv_heads, kHd, a.scale, a.swa_window);
 }
-bool any_old(sycl::queue& q, const mu::Fa2Q8Args& a) {
-    launch_gqa_attn_impl<true>(q, a.Q, nullptr, nullptr, a.K, a.Ksc, a.V, a.Vsc, a.out, a.M, a.pos0, a.n_heads, a.n_kv_heads, kHd, a.scale, a.swa_window);
+bool any_old(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const mu::Fa2Q8Args& a) {
+    launch_gqa_attn_impl<true>(q, a.Q, nullptr, nullptr, a.K, a.Ksc, a.V, a.Vsc, a.out, a.M, a.pos0, a.n_heads, a.n_kv_heads, kHd, a.scale, a.swa_window, nullptr, 0, &splitk_ws);
     return true;
 }
 void fa2_tests(Rig& r) {
@@ -467,7 +470,7 @@ void fa2_tests(Rig& r) {
         judge("", r.run(c, at, [&] { return mu::try_launch_fa2_128_q8(r.q, a, kHd); }));
         for (const auto& v : kFa2Variants) if (c.s.ratio() % v.h_wg == 0) judge(v.name, r.run(c, at, [&] { v.submit(r.q, a); return true; }));
         if (p == kNormal) {
-            const Err e = compare(r.run(c, at + " old", [&] { return c.M >= 32 ? fa2_old(r.q, a) : any_old(r.q, a); }), want);
+            const Err e = compare(r.run(c, at + " old", [&] { return c.M >= 32 ? fa2_old(r.q, a) : any_old(r.q, r.splitk_ws, a); }), want);
             check(e.rel < kRelCap && e.max < kAbsCap, at + " old kernel relL2 " + std::to_string(e.rel));
             worst[p][2] = std::max(worst[p][2], e.rel);
         }
@@ -492,46 +495,46 @@ void fa2_tests(Rig& r) {
 
 // ---- decode and verification attention --------------------------------------------------------------------------------------
 template <int GRF, int AHEAD>
-void submit_decode(sycl::queue& q, const mu::GqaXmxQ8Args* a, const mu::GqaXmxQ8WideArgs* w, float* out) {
-    if (w) mu::submit_gqa16_xmx_q8<16, GRF, AHEAD, true>(q, *w, out);
-    else mu::submit_gqa16_xmx_q8<16, GRF, AHEAD, false>(q, *a, out);
+void submit_decode(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const mu::GqaXmxQ8Args* a, const mu::GqaXmxQ8WideArgs* w, float* out) {
+    if (w) mu::submit_gqa16_xmx_q8<16, GRF, AHEAD, true>(q, *w, out, splitk_ws);
+    else mu::submit_gqa16_xmx_q8<16, GRF, AHEAD, false>(q, *a, out, splitk_ws);
 }
-struct DecodeVariant { const char* name; void (*submit)(sycl::queue&, const mu::GqaXmxQ8Args*, const mu::GqaXmxQ8WideArgs*, float*); };
+struct DecodeVariant { const char* name; void (*submit)(sycl::queue&, b70::GqaSplitKWorkspace&, const mu::GqaXmxQ8Args*, const mu::GqaXmxQ8WideArgs*, float*); };
 const std::vector<DecodeVariant> kDecodeVariants = {
     {"graph", submit_decode<mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead>},
 #ifdef B70_MUSE_2K_SWEEP
     {"a0", submit_decode<128, 0>},
 #endif
 };
-bool decode(sycl::queue& q, const Case& c, const float* x, const mu::GqaQ8Cache& kv, float* out, const DecodeVariant& v, int splits) {
+bool decode(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const float* x, const mu::GqaQ8Cache& kv, float* out, const DecodeVariant& v, int splits) {
     if (c.M > 16) {
         const auto meta = c.plan ? mu::tree_wide_meta(*c.plan) : mu::TreeWideMeta{};
         mu::GqaXmxQ8WideArgs a;
         if (!mu::gqa16_xmx_q8_prepare<true>(a, x, kv, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, c.plan ? &meta : nullptr, splits)) return false;
-        v.submit(q, nullptr, &a, out);
+        v.submit(q, splitk_ws, nullptr, &a, out);
         return true;
     }
     const auto meta = c.plan ? mu::tree_device_meta(*c.plan) : mu::TreeDeviceMeta{};
     mu::GqaXmxQ8Args a;
     if (!mu::gqa16_xmx_q8_prepare<false>(a, x, kv, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, c.plan ? &meta : nullptr, splits)) return false;
-    v.submit(q, &a, nullptr, out);
+    v.submit(q, splitk_ws, &a, nullptr, out);
     return true;
 }
-bool decode_graph(sycl::queue& q, const Case& c, const float* x, const mu::GqaQ8Cache& kv, float* out, const mu::GqaGateQuant& gq = {}, bool* merged = nullptr) {
+bool decode_graph(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const float* x, const mu::GqaQ8Cache& kv, float* out, const mu::GqaGateQuant& gq = {}, bool* merged = nullptr) {
     if (c.M > 16) {
         const auto meta = c.plan ? mu::tree_wide_meta(*c.plan) : mu::TreeWideMeta{};
-        return mu::try_launch_muse_gqa16_xmx_q8_wide(q, x, kv, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, c.plan ? &meta : nullptr, gq, merged);
+        return mu::try_launch_muse_gqa16_xmx_q8_wide(q, splitk_ws, x, kv, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, c.plan ? &meta : nullptr, gq, merged);
     }
     const auto meta = c.plan ? mu::tree_device_meta(*c.plan) : mu::TreeDeviceMeta{};
-    return mu::try_launch_muse_gqa16_xmx_q8(q, x, kv, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, c.plan ? &meta : nullptr, gq, merged);
+    return mu::try_launch_muse_gqa16_xmx_q8(q, splitk_ws, x, kv, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, c.plan ? &meta : nullptr, gq, merged);
 }
 // What the graph ran before: MuseGqa16PartKernel<true>, and behind it the kernels for short rows.
-bool decode_old(sycl::queue& q, const Case& c, const float* x, const mu::GqaQ8Cache& kv, float* out) {
+bool decode_old(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const float* x, const mu::GqaQ8Cache& kv, float* out) {
     const auto meta = c.plan ? mu::tree_device_meta(*c.plan) : mu::TreeDeviceMeta{};
-    if (mu::try_launch_muse_gqa16<true>(q, x, nullptr, nullptr, kv.k, kv.k_sc, kv.v, kv.v_sc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, c.plan ? &meta : nullptr,
+    if (mu::try_launch_muse_gqa16<true>(q, splitk_ws, x, nullptr, nullptr, kv.k, kv.k_sc, kv.v, kv.v_sc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, c.plan ? &meta : nullptr,
                                         mu::Schedule::Wide)) return true;
-    if (c.plan) mu::launch_muse_gqa_tree<true>(q, x, nullptr, nullptr, kv.k, kv.k_sc, kv.v, kv.v_sc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, meta);
-    else launch_gqa_attn_impl<true>(q, x, nullptr, nullptr, kv.k, kv.k_sc, kv.v, kv.v_sc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa);
+    if (c.plan) mu::launch_muse_gqa_tree<true>(q, splitk_ws, x, nullptr, nullptr, kv.k, kv.k_sc, kv.v, kv.v_sc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, meta);
+    else launch_gqa_attn_impl<true>(q, x, nullptr, nullptr, kv.k, kv.k_sc, kv.v, kv.v_sc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, nullptr, 0, &splitk_ws);
     return true;
 }
 void decode_tests(Rig& r) {
@@ -551,16 +554,16 @@ void decode_tests(Rig& r) {
             worst[p][0] = std::max(worst[p][0], e.rel), worst[p][1] = std::max(worst[p][1], e.max);
             ++launches;
         };
-        judge("dispatch", r.run(c, at, [&] { return decode_graph(r.q, c, r.x.p, r.args(), r.out.p); }));
+        judge("dispatch", r.run(c, at, [&] { return decode_graph(r.q, r.splitk_ws, c, r.x.p, r.args(), r.out.p); }));
         const int tiles = (c.pos - c.first() + 15) / 16 + (c.M + 15) / 16;
         for (const auto& v : kDecodeVariants)
             for (int splits : {0, 1, 2, 8, 16}) {
                 if (splits <= tiles && splits <= mu::gqa16_max_splits(c.M, c.s.H))
-                    judge(std::string(v.name) + " s" + std::to_string(splits), r.run(c, at, [&] { return decode(r.q, c, r.x.p, r.args(), r.out.p, v, splits); }));
-                else check(!decode(r.q, c, r.x.p, r.args(), r.out.p, v, splits), at + " refuses " + std::to_string(splits) + " splits");
+                    judge(std::string(v.name) + " s" + std::to_string(splits), r.run(c, at, [&] { return decode(r.q, r.splitk_ws, c, r.x.p, r.args(), r.out.p, v, splits); }));
+                else check(!decode(r.q, r.splitk_ws, c, r.x.p, r.args(), r.out.p, v, splits), at + " refuses " + std::to_string(splits) + " splits");
             }
         if (p == kNormal && c.M <= 16) {
-            const Err e = compare(r.run(c, at + " old", [&] { return decode_old(r.q, c, r.x.p, r.args(), r.out.p); }), want);
+            const Err e = compare(r.run(c, at + " old", [&] { return decode_old(r.q, r.splitk_ws, c, r.x.p, r.args(), r.out.p); }), want);
             check(e.rel < kRelCap, at + " old kernel relL2 " + std::to_string(e.rel));
             worst[p][2] = std::max(worst[p][2], e.rel);
         }
@@ -604,7 +607,7 @@ void decode_tests(Rig& r) {
                     const std::string at = std::string("gate and quant p32=") + (p32 ? "1 " : "0 ") + c.name();
                     const auto qs = queries(c, r.cache(kNormal));
                     r.load(c, kNormal, qs, {});
-                    const auto plain = r.run(c, at, [&] { return decode_graph(r.q, c, r.x.p, r.args(), r.out.p); });
+                    const auto plain = r.run(c, at, [&] { return decode_graph(r.q, r.splitk_ws, c, r.x.p, r.args(), r.out.p); });
                     const bool shape_ok = p32 ? kq::p32_shape_ok(M, kWo) : kq::int8_shape_ok(M, kWo);
                     const int tiles = (pos - c.first() + 15) / 16 + (M + 15) / 16;
                     const bool expect = shape_ok && mu::gqa16_xmx_splits(M, tiles) >= 2;
@@ -614,7 +617,7 @@ void decode_tests(Rig& r) {
                         must(mu::try_attn_gate_kq_quant(r.q, copy.p, gate.p, ref.p, cap, M, kWo, p32));
                     }
                     bool merged = false;
-                    const auto got = r.run(c, at, [&] { return decode_graph(r.q, c, r.x.p, r.args(), r.out.p, {gate.p, rec.p, cap, mu::i8fast::Mode::p256, true, p32}, &merged); });
+                    const auto got = r.run(c, at, [&] { return decode_graph(r.q, r.splitk_ws, c, r.x.p, r.args(), r.out.p, {gate.p, rec.p, cap, mu::i8fast::Mode::p256, true, p32}, &merged); });
                     check(merged == expect, at + ": merged");
                     check(rec.get(cap) == ref.get(cap), at + ": the rows differ from those of separate launches");
                     if (merged) {
@@ -633,13 +636,13 @@ void decode_tests(Rig& r) {
     {   // One K/V head: the merge that rounds knows 32 heads only.
         const Case c{{16, 1}, 8, 2047, 2048};
         r.load(c, kNormal, queries(c, r.cache(kNormal)), {});
-        const auto plain = r.run(c, "16 heads", [&] { return decode_graph(r.q, c, r.x.p, r.args(), r.out.p); });
+        const auto plain = r.run(c, "16 heads", [&] { return decode_graph(r.q, r.splitk_ws, c, r.x.p, r.args(), r.out.p); });
         bool merged = true;
-        const auto got = r.run(c, "16 heads", [&] { return decode_graph(r.q, c, r.x.p, r.args(), r.out.p, {gate.p, rec.p, cap, mu::i8fast::Mode::p256, true, true}, &merged); });
+        const auto got = r.run(c, "16 heads", [&] { return decode_graph(r.q, r.splitk_ws, c, r.x.p, r.args(), r.out.p, {gate.p, rec.p, cap, mu::i8fast::Mode::p256, true, true}, &merged); });
         check(!merged && plain == got, "16 heads: no merge with the gate");
     }
     sycl::queue loose(r.q.get_context(), r.q.get_device());
-    check(!decode_graph(loose, {{32, 2}, 8, 128, 0}, r.x.p, r.args(), r.out.p), "gqa16 refuses an out-of-order queue");
+    check(!decode_graph(loose, r.splitk_ws, {{32, 2}, 8, 128, 0}, r.x.p, r.args(), r.out.p), "gqa16 refuses an out-of-order queue");
 }
 
 // ---- times ------------------------------------------------------------------------------------------------------------------
@@ -698,6 +701,8 @@ void bench(sycl::queue& q, Buffer<uint8_t>& flush, const std::string& at, const 
     std::fflush(stdout);
 }
 void bench_tests(sycl::queue& q, const Options& o) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     ++stages;
     Buffer<uint8_t> flush(q, kFlush);
     Layers kv(q);
@@ -717,10 +722,10 @@ void bench_tests(sycl::queue& q, const Options& o) {
         for (int pos : {2048, 8192, 16384, 32768}) {
             const Case c{{32, 2}, M, pos, 0};
             const auto cache = [&](int l) { return mu::GqaQ8Cache{kv.k[l]->p, kv.ks[l]->p, kv.v[l]->p, kv.vs[l]->p}; };
-            std::vector<Arm> arms{{"old q8 (gqa16 simt)", [&](int l) { must(decode_old(q, c, x.p, cache(l), out.p)); }},
-                                  {"q8 (graph)", [&](int l) { must(decode_graph(q, c, x.p, cache(l), out.p)); }},
-                                  {"f16 xmx", [&](int l) { must(mu::try_launch_muse_gqa16_xmx(q, x.p, kv.k16[l]->p, kv.v16[l]->p, out.p, M, pos, 32, 2, kHd, kScale, 0, nullptr)); }}};
-            for (size_t i = 1; i < kDecodeVariants.size(); ++i) arms.push_back({kDecodeVariants[i].name, [&, i](int l) { must(decode(q, c, x.p, cache(l), out.p, kDecodeVariants[i], 0)); }});
+            std::vector<Arm> arms{{"old q8 (gqa16 simt)", [&](int l) { must(decode_old(q, splitk_ws, c, x.p, cache(l), out.p)); }},
+                                  {"q8 (graph)", [&](int l) { must(decode_graph(q, splitk_ws, c, x.p, cache(l), out.p)); }},
+                                  {"f16 xmx", [&](int l) { must(mu::try_launch_muse_gqa16_xmx(q, splitk_ws, x.p, kv.k16[l]->p, kv.v16[l]->p, out.p, M, pos, 32, 2, kHd, kScale, 0, nullptr)); }}};
+            for (size_t i = 1; i < kDecodeVariants.size(); ++i) arms.push_back({kDecodeVariants[i].name, [&, i](int l) { must(decode(q, splitk_ws, c, x.p, cache(l), out.p, kDecodeVariants[i], 0)); }});
             bench(q, flush, "gqa16 M=" + std::to_string(M) + " pos=" + std::to_string(pos), arms, o.rounds);
         }
 }
@@ -728,6 +733,8 @@ void bench_tests(sycl::queue& q, const Options& o) {
 
 // Codex P1 regression: a masked future key with scale >= 512 triggers k_cold/v_cold; visible safe keys must stay bit-identical.
 void causal_invariance_test(sycl::queue& q) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     constexpr int H = 32, KV = 2, M = 16, T = 16;
     Buffer<float> x(q, size_t(M) * H * kHd), out0(q, size_t(M) * H * kHd), out1(q, size_t(M) * H * kHd);
     Buffer<int8_t> k(q, size_t(T) * KV * kHd), v(q, size_t(T) * KV * kHd);
@@ -755,7 +762,7 @@ void causal_invariance_test(sycl::queue& q) {
         }
         ks.put(sc);
         must(mu::try_launch_fa2_128_q8(q, {x.p, k.p, v.p, ks.p, vs.p, out0.p, M, 0, H, KV, 0, 1.0f / 128.0f}, kHd));
-        must(mu::try_launch_muse_gqa16_xmx_q8(q, x.p, {k.p, ks.p, v.p, vs.p}, out1.p, M, 0, H, KV, kHd, 1.0f / 128.0f, 0, nullptr));
+        must(mu::try_launch_muse_gqa16_xmx_q8(q, splitk_ws, x.p, {k.p, ks.p, v.p, vs.p}, out1.p, M, 0, H, KV, kHd, 1.0f / 128.0f, 0, nullptr));
         q.wait_and_throw();
         return std::pair{out0.get(out0.n), out1.get(out1.n)};
     };

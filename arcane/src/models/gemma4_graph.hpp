@@ -473,6 +473,7 @@ public:
         float* d_v = nullptr;
         sycl::float2* d_swa_rope_table = nullptr;
         float* d_attn = nullptr;
+        b70::GqaSplitKWorkspace gqa_splitk_ws;
         float* d_gate = nullptr;
         float* d_up = nullptr;
         float* d_act = nullptr;
@@ -546,6 +547,7 @@ public:
     float* d_v = nullptr;
     sycl::float2* d_swa_rope_table = nullptr;
     float* d_attn = nullptr;
+    b70::GqaSplitKWorkspace gqa_splitk_ws;
     float* d_gate = nullptr;
     float* d_up = nullptr;
     float* d_act = nullptr;
@@ -1022,6 +1024,15 @@ public:
             if (swa_table_rope_dim)
                 rk.d_swa_rope_table = d.alloc_dev<sycl::float2>(chunk * (swa_table_rope_dim / 2));
             rk.d_attn = d.alloc_dev<float>(chunk * max_q_dim);
+#ifndef B70_XE_LPG
+            size_t split_floats = 0;
+            for (const auto& lw : rk.layers) {
+                if (!lw.attn_skip)
+                    split_floats = std::max(split_floats, gqa_splitk_workspace_floats(
+                        8, max_ctx, lw.n_heads, lw.head_dim, lw.is_swa ? cfg.swa_window : 0));
+            }
+            rk.gqa_splitk_ws.reserve(d.q, split_floats);
+#endif
             rk.d_gate = d.alloc_dev<float>(chunk * max_gate_ff);
             rk.d_up   = d.alloc_dev<float>(chunk * max_ff);
             rk.d_act  = d.alloc_dev<float>(chunk * max_ff);
@@ -2899,10 +2910,10 @@ private:
                         } else
                         if (!q8_kv) {
                             launch_gqa_attn_impl<false>(q, rk.d_q, kv_src.k_f16, kv_src.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                        rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                                                        rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, nullptr, 0, &rk.gqa_splitk_ws);
                         } else {
                             launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
-                                                       rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win);
+                                                       rk.d_attn, M, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, nullptr, 0, &rk.gqa_splitk_ws);
                         }
                     }
 

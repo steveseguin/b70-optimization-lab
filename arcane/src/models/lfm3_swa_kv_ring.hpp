@@ -450,7 +450,7 @@ struct Lfm3SwaRing512GqaSplitKPart128Kernel {
 
 template <bool Q8_KV>
 inline bool launch_lfm3_swa_ring512_gqa_splitk_128(
-    sycl::queue& q, const float* Q,
+    sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q,
     const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale, int swa_window
@@ -482,7 +482,8 @@ inline bool launch_lfm3_swa_ring512_gqa_splitk_128(
     const size_t heads = size_t(M) * n_heads;
     const size_t total_floats = heads * size_t(max_splits) * (HD + 2);
     if (total_floats > detail::kGqaSplitkRowCapFloats) return false; // graph then uses its exact generic path
-    float* scratch = detail::gqa_splitk_scratch_pool().acquire(q, total_floats);
+    float* scratch = splitk_ws.ensure(q, total_floats);
+    if (detail::gqa_splitk_scratch_conflicts(scratch, total_floats, Q, out, M, n_heads, HD)) return false;
     float* part_o = scratch;
     float* part_ms = scratch + heads * size_t(max_splits) * HD;
     const int head_groups = (n_heads + NSG - 1) / NSG;

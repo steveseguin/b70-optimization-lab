@@ -468,6 +468,7 @@ struct Mtp {
     float *d_attn = nullptr, *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_logits = nullptr;
     float* d_h = h_buf.data();
     float* d_hin = hin_buf.data();
+    struct {} gqa_splitk_ws;
 @MTP@
 };
 

@@ -38,6 +38,8 @@ T* alloc_shared(sycl::queue& q, size_t n) {
 
 template <bool Q8>
 void run_case(sycl::queue& q, const int* slot_ids, const int* logical, int B, bool swa, const char* tag) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     ++g_cases;
     const int W = swa ? kSwaWindow : 0;
     const int cap = swa ? gemma4_ring::ring_cap(kSwaWindow) : 0;
@@ -154,7 +156,7 @@ void run_case(sycl::queue& q, const int* slot_ids, const int* logical, int B, bo
     WideKv kv{a.k, a.v, a.kq, a.ks, a.vq, a.vs};
     const auto t0 = std::chrono::steady_clock::now();
     launch_qk_prep_wide<Q8>(q, a.Q, a.K, a.V, nq, nk, kv, t, kHeads, kKvHeads, kHeadDim, 1e-5f, swa, 5e5f, cap);
-    launch_muse_gqa16_wide<Q8>(q, a.Q, kv, a.O, t, kHeads, kKvHeads, kHeadDim, attn_scale);
+    launch_muse_gqa16_wide<Q8>(q, splitk_ws, a.Q, kv, a.O, t, kHeads, kKvHeads, kHeadDim, attn_scale);
     q.wait_and_throw();
     const double wide_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 
@@ -187,7 +189,7 @@ void run_case(sycl::queue& q, const int* slot_ids, const int* logical, int B, bo
             launch_kv_write_q8(q, K, V, k_q, k_s, v_q, v_s, 1, phys[b], kKvHeads, kHeadDim);
             if (swa) gemma4_ring::launch_mirror(q, true, k_q, v_q, k_s, v_s, phys[b], 1, cap, kKvDim);
         }
-        if (try_launch_muse_gqa16<Q8>(q, Q, k_f, v_f, k_q, k_s, v_q, v_s, O, 1, phys[b], kHeads, kKvHeads, kHeadDim, attn_scale, W, nullptr, Schedule::Serial)) {
+        if (try_launch_muse_gqa16<Q8>(q, splitk_ws, Q, k_f, v_f, k_q, k_s, v_q, v_s, O, 1, phys[b], kHeads, kKvHeads, kHeadDim, attn_scale, W, nullptr, Schedule::Serial)) {
             ++splitk_refs;
         } else {
             launch_gqa_attn_kernel<Q8, 16, false>(q, Q, k_f, v_f, k_q, k_s, v_q, v_s, O, 1, phys[b], nullptr, nullptr, 0, kHeads, kKvHeads, kHeadDim, attn_scale, W);

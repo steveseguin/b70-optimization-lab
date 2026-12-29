@@ -1267,6 +1267,14 @@ jobs:
             -o "$RUNNER_TEMP/test_ikc_phase0a_cpp_negatives"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_ikc_phase0a_cpp_negatives"
           bash -n tools/xe_calib/build_xe_calib.sh
+      - name: Test Wave-69 IKC Phase 0b gqa_splitk CPU & allowlist checks
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY -Iarcane/include \
+            arcane/tests/test_ikc_phase0b_gqa_splitk_cpu.cpp -o "$RUNNER_TEMP/test_ikc_phase0b_gqa_splitk_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_ikc_phase0b_gqa_splitk_cpu"
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --strict-allowlist
 
   windows-engine-pipe:
     runs-on: windows-latest

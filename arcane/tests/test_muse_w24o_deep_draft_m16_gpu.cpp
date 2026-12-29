@@ -1,6 +1,6 @@
 // Wave-24O (#543): host policy/tree/KS checks and Card-5 GPU verification for
 // native 16-row (--spec 1..15) Muse Glimmer 1.5 DFlash-2, 16-node DDTree,
-// Split-K sub-batching inside the 8 MiB ScratchPool, forward in-place KV/tap
+// Split-K sub-batching inside the 8 MiB workspace, forward in-place KV/tap
 // compaction, and 2-M-tile Dpas*2M ESIMD kernels.
 #define B70_MUSE_DDTREE_STANDALONE
 #include "muse_glimmer_tree.hpp"
@@ -393,6 +393,8 @@ static void test_dpas_2m(sycl::queue& q) {
 }
 
 static void test_tree_16_gpu(sycl::queue& q) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     Mem mem(q);
     std::mt19937 rng(9916);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
@@ -432,9 +434,9 @@ static void test_tree_16_gpu(sycl::queue& q) {
         const float scale = 1.f / std::sqrt(float(D));
 
         for (bool q8 : {false, true}) {
-            if (q8) launch_muse_gqa_tree<true>(q, q_d, kf, vf, kq, ks, vq, vs, out_tree, M, kv_pos,
+            if (q8) launch_muse_gqa_tree<true>(q, splitk_ws, q_d, kf, vf, kq, ks, vq, vs, out_tree, M, kv_pos,
                                                n_heads, n_kv_heads, D, scale, window, meta);
-            else launch_muse_gqa_tree<false>(q, q_d, kf, vf, kq, ks, vq, vs, out_tree, M, kv_pos,
+            else launch_muse_gqa_tree<false>(q, splitk_ws, q_d, kf, vf, kq, ks, vq, vs, out_tree, M, kv_pos,
                                              n_heads, n_kv_heads, D, scale, window, meta);
             // Serial oracle: run each node m as a 1-row single-node tree over its own physical path.
             for (int m = 0; m < M; ++m) {
@@ -464,10 +466,10 @@ static void test_tree_16_gpu(sycl::queue& q) {
                 df::finalize_tree_plan(single);
                 const float* qm = q_d + size_t(m) * n_heads * D;
                 float* om = out_ref + size_t(m) * n_heads * D;
-                if (q8) launch_muse_gqa_tree<true>(q, qm, kfd, vfd, kqd, ksd, vqd, vsd, om, 1,
+                if (q8) launch_muse_gqa_tree<true>(q, splitk_ws, qm, kfd, vfd, kqd, ksd, vqd, vsd, om, 1,
                                                    kv_pos + plan.depth[m], n_heads, n_kv_heads, D, scale,
                                                    window, tree_device_meta(single));
-                else launch_muse_gqa_tree<false>(q, qm, kfd, vfd, kqd, ksd, vqd, vsd, om, 1,
+                else launch_muse_gqa_tree<false>(q, splitk_ws, qm, kfd, vfd, kqd, ksd, vqd, vsd, om, 1,
                                                  kv_pos + plan.depth[m], n_heads, n_kv_heads, D, scale,
                                                  window, tree_device_meta(single));
             }

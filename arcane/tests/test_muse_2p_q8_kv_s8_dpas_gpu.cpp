@@ -4,7 +4,7 @@
 // Wave-2P API under test (implemented in the two headers by Wave-2P):
 //   [[nodiscard]] bool b70::muse::try_launch_fa2_128_q8_s8(sycl::queue&, const Fa2Q8Args&, int head_dim)
 //   bool b70::muse::submit_gqa16_xmx_q8_s8<H_WG, GRF, AHEAD, WIDE>(sycl::queue&, GqaXmxQ8ArgsOf<WIDE>, float* out,
-//                                                                 float* pre_scratch = nullptr, const GqaGateQuant& = {})
+//                                                                 b70::GqaSplitKWorkspace&, const GqaGateQuant& = {})
 //
 // Groups (default: all):
 //   refuse  host and device refusals (head_dim, out-of-order queue, misaligned pointers, bad geometry)
@@ -436,9 +436,14 @@ struct Rig {
           x(q, kOutFloats),
           out(q, kOutFloats + kGuardFloats),
           out_w2k(q, kOutFloats + kGuardFloats),
-          out_fp16(q, kOutFloats + kGuardFloats) {}
+          out_fp16(q, kOutFloats + kGuardFloats) {
+#ifndef B70_MUSE_2T_FA2_ONLY
+        splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
+#endif
+    }
 
 #ifndef B70_MUSE_2T_FA2_ONLY
+    b70::GqaSplitKWorkspace splitk_ws;
     mu::GqaQ8Cache gqa_cache() const { return {k.p, ks.p, v.p, vs.p}; }
 #endif
 
@@ -528,7 +533,7 @@ struct Rig {
     std::vector<float> gqa_s8(const mu::GqaXmxQ8ArgsOf<WIDE>& a, bool v2 = true) {
         prefill_out(out);
         auto b = a;
-        (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, nullptr, mu::GqaGateQuant{}, v2);
+        (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, splitk_ws, mu::GqaGateQuant{}, v2);
         return finish(out, size_t(a.M) * a.n_heads * kHd);
     }
 
@@ -536,7 +541,7 @@ struct Rig {
     std::vector<float> gqa_s8_env(const mu::GqaXmxQ8ArgsOf<WIDE>& a) {
         prefill_out(out);
         auto b = a;
-        (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, nullptr, mu::GqaGateQuant{});
+        (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, splitk_ws, mu::GqaGateQuant{});
         return finish(out, size_t(a.M) * a.n_heads * kHd);
     }
 
@@ -544,7 +549,7 @@ struct Rig {
     std::vector<float> gqa_w2k(const mu::GqaXmxQ8ArgsOf<WIDE>& a) {
         prefill_out(out_w2k);
         auto b = a;
-        (void)mu::submit_gqa16_xmx_q8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out_w2k.p, nullptr, mu::GqaGateQuant{});
+        (void)mu::submit_gqa16_xmx_q8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out_w2k.p, splitk_ws, mu::GqaGateQuant{});
         return finish(out_w2k, size_t(a.M) * a.n_heads * kHd);
     }
 
@@ -552,7 +557,7 @@ struct Rig {
     std::vector<float> gqa_f16(const mu::GqaXmxArgsOf<WIDE>& a) {
         prefill_out(out_fp16);
         auto b = a;
-        (void)mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, b, out_fp16.p, nullptr, mu::GqaGateQuant{});
+        (void)mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, b, out_fp16.p, splitk_ws, mu::GqaGateQuant{});
         return finish(out_fp16, size_t(a.M) * 32 * kHd);
     }
 #endif
@@ -1247,7 +1252,7 @@ std::vector<float> run_q8_wide_direct(Rig& r, const mu::GqaXmxQ8WideArgs& a, con
     r.prefill_out(r.out);
     const auto meta = c.plan ? mu::tree_wide_meta(*c.plan) : mu::TreeWideMeta{};
     const mu::GqaQ8Cache kv{r.k.p, r.ks.p, r.v.p, r.vs.p};
-    const bool ok = mu::try_launch_muse_gqa16_xmx_q8_wide(r.q, a.Q, kv, r.out.p, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa,
+    const bool ok = mu::try_launch_muse_gqa16_xmx_q8_wide(r.q, r.splitk_ws, a.Q, kv, r.out.p, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa,
                                                          c.plan ? &meta : nullptr, mu::GqaGateQuant{}, nullptr, use_s8);
     auto res = r.finish(r.out, size_t(c.M) * c.s.H * kHd);
     return ok ? res : std::vector<float>();
@@ -1705,6 +1710,8 @@ void bench_muse_tests(sycl::queue& q, int rounds) {
 
 #ifndef B70_MUSE_2T_FA2_ONLY
 void bench_gqa16_s8_tests(sycl::queue& q, int rounds) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     std::printf("== bench_gqa16_s8 (M=16 KV=2, cold-DRAM ABBA, %d rounds, 13 layers) ==\n", rounds);
     Buffer<uint8_t> flush(q, kFlushBytes);
     const Shape s{32, 2};
@@ -1740,7 +1747,7 @@ void bench_gqa16_s8_tests(sycl::queue& q, int rounds) {
                 auto run_layer = [&](bool v2) {
                     q.memset(out.p, 0, n * sizeof(float)).wait_and_throw();
                     auto a = aq[l];
-                    (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, nullptr, mu::GqaGateQuant{}, v2);
+                    (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, splitk_ws, mu::GqaGateQuant{}, v2);
                     q.wait_and_throw();
                     return out.get(n);
                 };
@@ -1751,15 +1758,15 @@ void bench_gqa16_s8_tests(sycl::queue& q, int rounds) {
         std::vector<Arm> arms{
             {"V2=0-w2p-s8", false, [&, aq](int l) mutable {
                  auto a = aq[l];
-                 (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, nullptr, mu::GqaGateQuant{}, false);
+                 (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, splitk_ws, mu::GqaGateQuant{}, false);
              }},
             {"V2=1-q8s8v2", false, [&, aq](int l) mutable {
                  auto a = aq[l];
-                 (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, nullptr, mu::GqaGateQuant{}, true);
+                 (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, splitk_ws, mu::GqaGateQuant{}, true);
              }},
             {"f16-xmx", true, [&, af](int l) mutable {
                  auto a = af[l];
-                 (void)mu::submit_gqa16_xmx<16, 1, 2, 1, false>(q, a, out.p, nullptr, mu::GqaGateQuant{});
+                 (void)mu::submit_gqa16_xmx<16, 1, 2, 1, false>(q, a, out.p, splitk_ws, mu::GqaGateQuant{});
              }},
         };
         bench_abba(q, flush, "gqa16-s8 M=16 pos=" + std::to_string(pos) + " s=" + std::to_string(splits),
@@ -1828,6 +1835,8 @@ void bench_tests(sycl::queue& q, int rounds) {
         }
     }
 #ifndef B70_MUSE_2T_FA2_ONLY
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     {
         // GQA16 Q8 prepare supports KV in {1, 2}; probe requested KV=4 first and fall back explicitly.
         alignas(64) static float f[64];
@@ -1863,15 +1872,15 @@ void bench_tests(sycl::queue& q, int rounds) {
             std::vector<Arm> arms{
                 {"w2k-q8", false, [&, aq](int l) mutable {
                      auto a = aq[l];
-                     (void)mu::submit_gqa16_xmx_q8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, a, out.p, nullptr, mu::GqaGateQuant{});
+                     (void)mu::submit_gqa16_xmx_q8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, a, out.p, splitk_ws, mu::GqaGateQuant{});
                  }},
                 {"w2p-s8", false, [&, aq](int l) mutable {
                      auto a = aq[l];
-                     (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, a, out.p, nullptr, mu::GqaGateQuant{});
+                     (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, a, out.p, splitk_ws, mu::GqaGateQuant{});
                  }},
                 {"f16-xmx", true, [&, af](int l) mutable {
                      auto a = af[l];
-                     (void)mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, a, out.p, nullptr, mu::GqaGateQuant{});
+                     (void)mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, a, out.p, splitk_ws, mu::GqaGateQuant{});
                  }},
             };
             bench_abba(q, flush, "gqa M=" + std::to_string(M) + " pos=" + std::to_string(pos) + " s=" + std::to_string(splits) +

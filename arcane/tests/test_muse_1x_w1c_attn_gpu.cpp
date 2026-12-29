@@ -343,9 +343,11 @@ struct Rig {
     Buffer<half> k, v, ksc, vsc;
     Buffer<int8_t> kq, vq;
     Buffer<float> x, out;
+    b70::GqaSplitKWorkspace splitk_ws;
     Rig(sycl::queue& q, const Cache& kv)
         : q(q), kv(kv), k(q, kv.k.size()), v(q, kv.v.size()), ksc(q, kv.ksc.size()), vsc(q, kv.vsc.size()), kq(q, kv.kq.size()),
           vq(q, kv.vq.size()), x(q, size_t(512) * 32 * kHd), out(q, size_t(512) * 32 * kHd + kGuard / 4) {
+        splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
         kq.put(kv.kq);
         vq.put(kv.vq);
         q.wait_and_throw();
@@ -567,21 +569,21 @@ struct DecodeArgs {
 };
 // What the graph launched before: the tree kernels, or linear rows eight at a time.
 template <bool Q8>
-bool decode_baseline(sycl::queue& q, const Case& c, const DecodeArgs& a, const float* x, float* out) {
+bool decode_baseline(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const DecodeArgs& a, const float* x, float* out) {
     if (c.meta) {
-        mu::launch_muse_gqa_tree<Q8>(q, x, a.k, a.v, a.kq, a.ksc, a.vq, a.vsc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, *c.meta);
+        mu::launch_muse_gqa_tree<Q8>(q, splitk_ws, x, a.k, a.v, a.kq, a.ksc, a.vq, a.vsc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa, *c.meta);
         return true;
     }
     for (int m = 0; m < c.M; m += 8) {
         const size_t off = size_t(m) * c.s.H * kHd;
         if (!b70::launch_gqa_splitk_if_applicable<Q8>(q, x + off, a.k, a.v, a.kq, a.ksc, a.vq, a.vsc, out + off, std::min(8, c.M - m),
-                                                      c.pos + m, c.s.H, c.s.KV, kHd, kScale, c.swa)) return false;
+                                                      c.pos + m, c.s.H, c.s.KV, kHd, kScale, c.swa, splitk_ws.data(), splitk_ws.capacity_floats())) return false;
     }
     return true;
 }
 template <bool Q8>
-bool decode_new(sycl::queue& q, const Case& c, const DecodeArgs& a, const float* x, float* out, Schedule s, int splits = 0) {
-    return mu::try_launch_muse_gqa16<Q8>(q, x, a.k, a.v, a.kq, a.ksc, a.vq, a.vsc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa,
+bool decode_new(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const DecodeArgs& a, const float* x, float* out, Schedule s, int splits = 0) {
+    return mu::try_launch_muse_gqa16<Q8>(q, splitk_ws, x, a.k, a.v, a.kq, a.ksc, a.vq, a.vsc, out, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa,
                                          c.meta, s, splits);
 }
 
@@ -601,17 +603,17 @@ void decode_numerics(Rig& r) {
             const auto qs = queries(c, kd);
             r.load(c, qs, Q8);
             if (!split_rows || (!c.meta && split_rows < c.M)) {
-                check(!decode_new<Q8>(r.q, c, a, r.x.p, r.out.p, Schedule::Serial) &&
-                      !decode_new<Q8>(r.q, c, a, r.x.p, r.out.p, Schedule::Wide), at + " must be left to the old path");
+                check(!decode_new<Q8>(r.q, r.splitk_ws, c, a, r.x.p, r.out.p, Schedule::Serial) &&
+                      !decode_new<Q8>(r.q, r.splitk_ws, c, a, r.x.p, r.out.p, Schedule::Wide), at + " must be left to the old path");
                 ++refused;
                 return;
             }
             const auto want = reference(c, qs, kd, vd);
-            const auto base = r.run(c, at + " baseline", [&] { return decode_baseline<Q8>(r.q, c, a, r.x.p, r.out.p); });
-            const auto serial = r.run(c, at + " serial", [&] { return decode_new<Q8>(r.q, c, a, r.x.p, r.out.p, Schedule::Serial); });
+            const auto base = r.run(c, at + " baseline", [&] { return decode_baseline<Q8>(r.q, r.splitk_ws, c, a, r.x.p, r.out.p); });
+            const auto serial = r.run(c, at + " serial", [&] { return decode_new<Q8>(r.q, r.splitk_ws, c, a, r.x.p, r.out.p, Schedule::Serial); });
             const bool same = std::memcmp(base.data(), serial.data(), base.size() * 4) == 0;
             check(same, at + " serial differs from the baseline bits");
-            const auto wide = r.run(c, at + " wide", [&] { return decode_new<Q8>(r.q, c, a, r.x.p, r.out.p, Schedule::Wide); });
+            const auto wide = r.run(c, at + " wide", [&] { return decode_new<Q8>(r.q, r.splitk_ws, c, a, r.x.p, r.out.p, Schedule::Wide); });
             const Err e[2] = {compare(base, want), compare(wide, want)};
             for (int i = 0; i < 2; ++i) {
                 check(e[i].rel < kFp32Cap, at + (i ? " wide" : " baseline") + " relL2 " + std::to_string(e[i].rel));
@@ -620,7 +622,7 @@ void decode_numerics(Rig& r) {
             }
             if (c.M == 16 && c.pos == 251)
                 for (int splits : {1, 3, 15, 99}) {
-                    const auto got = r.run(c, at + " forced", [&] { return decode_new<Q8>(r.q, c, a, r.x.p, r.out.p, Schedule::Wide, splits); });
+                    const auto got = r.run(c, at + " forced", [&] { return decode_new<Q8>(r.q, r.splitk_ws, c, a, r.x.p, r.out.p, Schedule::Wide, splits); });
                     check(compare(got, want).rel < kFp32Cap, at + " with splits=" + std::to_string(splits));
                 }
             ++cases;
@@ -650,13 +652,13 @@ void decode_bench(Rig& r, const Options& o) {
             const auto args = [&](int l) { return DecodeArgs{ring.k[l]->p, ring.v[l]->p, nullptr, nullptr, nullptr, nullptr}; };
             const auto must = [](bool ok) { if (!ok) throw std::runtime_error("a decode kernel refused the benchmark shape"); };
             std::vector<Arm> arms{
-                {"baseline", [&](int l) { must(decode_baseline<false>(r.q, c, args(l), r.x.p, r.out.p)); }},
-                {"serial", [&](int l) { must(decode_new<false>(r.q, c, args(l), r.x.p, r.out.p, Schedule::Serial)); }},
-                {"wide", [&](int l) { must(decode_new<false>(r.q, c, args(l), r.x.p, r.out.p, Schedule::Wide)); }}};
+                {"baseline", [&](int l) { must(decode_baseline<false>(r.q, r.splitk_ws, c, args(l), r.x.p, r.out.p)); }},
+                {"serial", [&](int l) { must(decode_new<false>(r.q, r.splitk_ws, c, args(l), r.x.p, r.out.p, Schedule::Serial)); }},
+                {"wide", [&](int l) { must(decode_new<false>(r.q, r.splitk_ws, c, args(l), r.x.p, r.out.p, Schedule::Wide)); }}};
             if (o.sweep)
                 for (int s : {1, 2, 4, 6, 8, 12, 16, 21, 31})
                     arms.push_back({"splits=" + std::to_string(s),
-                                    [&, s](int l) { must(decode_new<false>(r.q, c, args(l), r.x.p, r.out.p, Schedule::Wide, s)); }});
+                                    [&, s](int l) { must(decode_new<false>(r.q, r.splitk_ws, c, args(l), r.x.p, r.out.p, Schedule::Wide, s)); }});
             const auto t = abba(r.q, flush, arms, o.rounds);
             for (size_t i = 0; i < arms.size(); ++i)
                 std::printf("ABBA gqa16 M=%-2d pos=%-4d %-6s %-10s %8.3f ms/52L %7.1f us/L x%.2f\n", M, pos, is_tree ? "tree" : "linear",

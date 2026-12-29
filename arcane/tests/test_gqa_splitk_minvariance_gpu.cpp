@@ -103,10 +103,12 @@ int main() {
         {512, 16, 8,    0, 2382, true,  false},
     };
 
+    b70::GqaSplitKWorkspace splitk_ws;
     size_t checked = 0;
     for (const auto& c : cases) {
         const float scale = 1.0f / std::sqrt(static_cast<float>(c.hd));
         const size_t row_elems = static_cast<size_t>(c.n_heads) * c.hd;
+        splitk_ws.reserve(q, b70::gqa_splitk_workspace_floats(MAX_M, c.pos0 + MAX_M, c.n_heads, c.hd, c.swa_window));
         float* sc = c.use_small_fd_scratch ? d_fd_scratch.ptr : nullptr;
         size_t sc_n = c.use_small_fd_scratch ? SMALL_FD_FLOATS : 0;
 
@@ -116,13 +118,13 @@ int main() {
                     q, d_Q.ptr + static_cast<size_t>(m) * row_elems,
                     nullptr, nullptr, d_kq8.ptr, d_ksc.ptr, d_vq8.ptr, d_vsc.ptr,
                     d_out_ref.ptr + static_cast<size_t>(m) * row_elems,
-                    1, c.pos0 + m, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n);
+                    1, c.pos0 + m, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws);
             } else {
                 b70::launch_gqa_attn_impl<false>(
                     q, d_Q.ptr + static_cast<size_t>(m) * row_elems,
                     d_kf16.ptr, d_vf16.ptr, nullptr, nullptr, nullptr, nullptr,
                     d_out_ref.ptr + static_cast<size_t>(m) * row_elems,
-                    1, c.pos0 + m, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n);
+                    1, c.pos0 + m, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws);
             }
         }
         q.wait_and_throw();
@@ -134,11 +136,11 @@ int main() {
                 if (c.q8_kv) {
                     b70::launch_gqa_attn_impl<true>(
                         q, d_Q.ptr, nullptr, nullptr, d_kq8.ptr, d_ksc.ptr, d_vq8.ptr, d_vsc.ptr,
-                        d_out_bat.ptr, M, c.pos0, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n);
+                        d_out_bat.ptr, M, c.pos0, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws);
                 } else {
                     b70::launch_gqa_attn_impl<false>(
                         q, d_Q.ptr, d_kf16.ptr, d_vf16.ptr, nullptr, nullptr, nullptr, nullptr,
-                        d_out_bat.ptr, M, c.pos0, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n);
+                        d_out_bat.ptr, M, c.pos0, c.n_heads, c.n_kv_heads, c.hd, scale, c.swa_window, sc, sc_n, &splitk_ws);
                 }
             }
             q.wait_and_throw();

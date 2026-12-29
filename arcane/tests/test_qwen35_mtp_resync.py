@@ -58,6 +58,7 @@ struct Qwen35Mtp {
             vocab=8, n_ff=4, max_ctx=256;
         float rope_theta=1, rms_eps=1;
     } t;
+    struct {} gqa_splitk_ws;
     bool fused_gu = false;
     int draft_vocab = 8;
     float state[2]{-2,-1}, shifted[128]{};

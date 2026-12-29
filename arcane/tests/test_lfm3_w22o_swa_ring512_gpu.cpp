@@ -189,7 +189,7 @@ void launch_attention(sycl::queue& q, bool q8, bool ring, const float* Q,
                                                           out, M, pos0, kHeads, kKvHeads, kHd, kScale, kWindow);
 }
 
-void graph_ring_attention(sycl::queue& q, bool q8, const float* Q,
+void graph_ring_attention(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, bool q8, const float* Q,
                           const float* K, const float* V,
                           sycl::half* kf, sycl::half* vf, int8_t* kq, sycl::half* ks,
                           int8_t* vq, sycl::half* vs,
@@ -202,9 +202,9 @@ void graph_ring_attention(sycl::queue& q, bool q8, const float* Q,
         else
             b70::launch_lfm3_swa_ring512_kv_write_q8(q, K, V, kq, ks, vq, vs, M, pos0, kKvHeads, kHd);
         const bool split = !q8
-            ? b70::launch_lfm3_swa_ring512_gqa_splitk_128<false>(q, Q, kf, vf, nullptr, nullptr, nullptr, nullptr,
+            ? b70::launch_lfm3_swa_ring512_gqa_splitk_128<false>(q, splitk_ws, Q, kf, vf, nullptr, nullptr, nullptr, nullptr,
                                                                  out, M, pos0, kHeads, kKvHeads, kScale, kWindow)
-            : b70::launch_lfm3_swa_ring512_gqa_splitk_128<true>(q, Q, nullptr, nullptr, kq, ks, vq, vs,
+            : b70::launch_lfm3_swa_ring512_gqa_splitk_128<true>(q, splitk_ws, Q, nullptr, nullptr, kq, ks, vq, vs,
                                                                 out, M, pos0, kHeads, kKvHeads, kScale, kWindow);
         if (!split) launch_attention(q, q8, true, Q, kf, vf, kq, ks, vq, vs, out, M, pos0);
         return;
@@ -213,16 +213,18 @@ void graph_ring_attention(sycl::queue& q, bool q8, const float* Q,
     if (!q8) {
         b70::launch_lfm3_swa_ring512_prefill_f16(q, K, V, kf, vf, skf, svf, M, pos0, kWindow, kKvHeads, kHd);
         b70::launch_gqa_attn_impl<false>(q, Q, skf, svf, nullptr, nullptr, nullptr, nullptr,
-                                         out, M, staged_pos, kHeads, kKvHeads, kHd, kScale, kWindow);
+                                         out, M, staged_pos, kHeads, kKvHeads, kHd, kScale, kWindow, nullptr, 0, &splitk_ws);
     } else {
         b70::launch_lfm3_swa_ring512_prefill_q8(q, K, V, kq, ks, vq, vs, skq, sks, svq, svs,
                                                 M, pos0, kWindow, kKvHeads, kHd);
         b70::launch_gqa_attn_impl<true>(q, Q, nullptr, nullptr, skq, sks, svq, svs,
-                                        out, M, staged_pos, kHeads, kKvHeads, kHd, kScale, kWindow);
+                                        out, M, staged_pos, kHeads, kKvHeads, kHd, kScale, kWindow, nullptr, 0, &splitk_ws);
     }
 }
 
 void parity_case(sycl::queue& q, int total, const Schedule& schedule, bool q8, int repeats, int case_id) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::gqa_splitk_workspace_floats(8, kWindow, kHeads, kHd, kWindow));
     const int linear_rows = total;
     Shared<sycl::half> lkf(q, size_t(linear_rows) * kKvDim), lvf(q, size_t(linear_rows) * kKvDim);
     Shared<sycl::half> rkf(q, size_t(512) * kKvDim, true), rvf(q, size_t(512) * kKvDim, true);
@@ -262,13 +264,13 @@ void parity_case(sycl::queue& q, int total, const Schedule& schedule, bool q8, i
             if (!q8) {
                 b70::launch_kv_write_f16(q, K.ptr, V.ptr, lkf.ptr, lvf.ptr, M, pos, kKvHeads, kHd);
                 b70::launch_gqa_attn_impl<false>(q, Q.ptr, lkf.ptr, lvf.ptr, nullptr, nullptr, nullptr, nullptr,
-                                                 out_l.ptr, M, pos, kHeads, kKvHeads, kHd, kScale, kWindow);
+                                                 out_l.ptr, M, pos, kHeads, kKvHeads, kHd, kScale, kWindow, nullptr, 0, &splitk_ws);
             } else {
                 b70::launch_kv_write_q8(q, K.ptr, V.ptr, lk.ptr, lks.ptr, lv.ptr, lvs.ptr, M, pos, kKvHeads, kHd);
                 b70::launch_gqa_attn_impl<true>(q, Q.ptr, nullptr, nullptr, lk.ptr, lks.ptr, lv.ptr, lvs.ptr,
-                                                out_l.ptr, M, pos, kHeads, kKvHeads, kHd, kScale, kWindow);
+                                                out_l.ptr, M, pos, kHeads, kKvHeads, kHd, kScale, kWindow, nullptr, 0, &splitk_ws);
             }
-            graph_ring_attention(q, q8, Q.ptr, K.ptr, V.ptr,
+            graph_ring_attention(q, splitk_ws, q8, Q.ptr, K.ptr, V.ptr,
                                  rkf.ptr, rvf.ptr, rk.ptr, rks.ptr, rv.ptr, rvs.ptr,
                                  skf.ptr, svf.ptr, skq.ptr, sks.ptr, svq.ptr, svs.ptr, out_r.ptr, M, pos);
             q.wait_and_throw();
@@ -308,6 +310,8 @@ void parity_case(sycl::queue& q, int total, const Schedule& schedule, bool q8, i
 }
 
 void extra_edge_checks(sycl::queue& q) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::gqa_splitk_workspace_floats(8, kWindow, kHeads, kHd, kWindow));
     Shared<float> K(q, size_t(256) * kKvDim), V(q, K.count), Q(q, size_t(256) * kHeads * kHd);
     Shared<float> out_l(q, Q.count), out_r(q, Q.count);
     Shared<sycl::half> lkf(q, size_t(800) * kKvDim), lvf(q, size_t(800) * kKvDim);
@@ -337,9 +341,9 @@ void extra_edge_checks(sycl::queue& q) {
         b70::launch_gqa_attn_impl<false>(q, Q.ptr + size_t(m) * kHeads * kHd, lkf.ptr, lvf.ptr,
                                          nullptr, nullptr, nullptr, nullptr,
                                          out_l.ptr + size_t(m) * kHeads * kHd, 1, 126 + m,
-                                         kHeads, kKvHeads, kHd, kScale, kWindow);
+                                         kHeads, kKvHeads, kHd, kScale, kWindow, nullptr, 0, &splitk_ws);
         if (!b70::launch_lfm3_swa_ring512_gqa_splitk_128<false>(
-                q, Q.ptr + size_t(m) * kHeads * kHd, rkf.ptr, rvf.ptr, nullptr, nullptr, nullptr, nullptr,
+                q, splitk_ws, Q.ptr + size_t(m) * kHeads * kHd, rkf.ptr, rvf.ptr, nullptr, nullptr, nullptr, nullptr,
                 out_r.ptr + size_t(m) * kHeads * kHd, 1, 126 + m, kHeads, kKvHeads, kScale, kWindow)) {
             launch_attention(q, false, true, Q.ptr + size_t(m) * kHeads * kHd, rkf.ptr, rvf.ptr,
                              nullptr, nullptr, nullptr, nullptr, out_r.ptr + size_t(m) * kHeads * kHd, 1, 126 + m);
@@ -355,11 +359,11 @@ void extra_edge_checks(sycl::queue& q) {
         const int staged_pos = pos >= swa ? swa - 1 : pos;
         b70::launch_kv_write_f16(q, K.ptr, V.ptr, lkf.ptr, lvf.ptr, M, pos, kv_heads64, hd64);
         b70::launch_gqa_attn_impl<false>(q, Q.ptr, lkf.ptr, lvf.ptr, nullptr, nullptr, nullptr, nullptr,
-                                         out_l.ptr, M, pos, heads64, kv_heads64, hd64, kScale, swa);
+                                         out_l.ptr, M, pos, heads64, kv_heads64, hd64, kScale, swa, nullptr, 0, &splitk_ws);
         b70::launch_lfm3_swa_ring512_prefill_f16(q, K.ptr, V.ptr, rkf.ptr, rvf.ptr, skf.ptr, svf.ptr,
                                                  M, pos, swa, kv_heads64, hd64);
         b70::launch_gqa_attn_impl<false>(q, Q.ptr, skf.ptr, svf.ptr, nullptr, nullptr, nullptr, nullptr,
-                                         out_r.ptr, M, staged_pos, heads64, kv_heads64, hd64, kScale, swa);
+                                         out_r.ptr, M, staged_pos, heads64, kv_heads64, hd64, kScale, swa, nullptr, 0, &splitk_ws);
         q.wait_and_throw();
         require(std::memcmp(out_l.ptr, out_r.ptr, size_t(M) * heads64 * hd64 * sizeof(float)) == 0, "hd64 M>swa wrap");
     }
@@ -392,6 +396,8 @@ double measure_us(sycl::queue& q, int rounds, F&& fn) {
 }
 
 void gpu_bench(sycl::queue& q, bool ring, int ctx, bool q8) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::gqa_splitk_workspace_floats(8, kWindow, kHeads, kHd, kWindow));
     const int rows = ctx + 512;
     const size_t cache_rows = ring ? 512u : size_t(rows);
     Shared<sycl::half> kf(q, cache_rows * kKvDim), vf(q, cache_rows * kKvDim);
@@ -415,17 +421,17 @@ void gpu_bench(sycl::queue& q, bool ring, int ctx, bool q8) {
     q.wait_and_throw();
     auto attn = [&](int M, int pos) {
         if (ring) {
-            graph_ring_attention(q, q8, Q.ptr, K.ptr, V.ptr,
+            graph_ring_attention(q, splitk_ws, q8, Q.ptr, K.ptr, V.ptr,
                                  kf.ptr, vf.ptr, kq.ptr, ks.ptr, vq.ptr, vs.ptr,
                                  skf.ptr, svf.ptr, skq.ptr, sks.ptr, svq.ptr, svs.ptr, out.ptr, M, pos);
         } else if (!q8) {
             b70::launch_kv_write_f16(q, K.ptr, V.ptr, kf.ptr, vf.ptr, M, pos, kKvHeads, kHd);
             b70::launch_gqa_attn_impl<false>(q, Q.ptr, kf.ptr, vf.ptr, nullptr, nullptr, nullptr, nullptr,
-                                             out.ptr, M, pos, kHeads, kKvHeads, kHd, kScale, kWindow);
+                                             out.ptr, M, pos, kHeads, kKvHeads, kHd, kScale, kWindow, nullptr, 0, &splitk_ws);
         } else {
             b70::launch_kv_write_q8(q, K.ptr, V.ptr, kq.ptr, ks.ptr, vq.ptr, vs.ptr, M, pos, kKvHeads, kHd);
             b70::launch_gqa_attn_impl<true>(q, Q.ptr, nullptr, nullptr, kq.ptr, ks.ptr, vq.ptr, vs.ptr,
-                                            out.ptr, M, pos, kHeads, kKvHeads, kHd, kScale, kWindow);
+                                            out.ptr, M, pos, kHeads, kKvHeads, kHd, kScale, kWindow, nullptr, 0, &splitk_ws);
         }
     };
     auto prefill = [&] { attn(256, ctx); };

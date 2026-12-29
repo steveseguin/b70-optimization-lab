@@ -39,6 +39,7 @@ struct queue {
 }
 
 namespace b70 {
+struct GqaSplitKWorkspace {};
 bool xebit4_int8_prefill_enabled() { return false; }
 namespace hc_glue {
 void copy_slice(sycl::queue& q, bool restore, void* dev, uint8_t* host, size_t n, bool, void*, int) {

@@ -500,6 +500,7 @@ public:
     float* d_tmp = nullptr;
     float* d_q = nullptr;
     float* d_attn = nullptr;
+    b70::GqaSplitKWorkspace gqa_splitk_ws;
     float* d_gate = nullptr;
     float* d_up = nullptr;
     float* d_act = nullptr;
@@ -820,6 +821,13 @@ public:
         d_tmp = dev.alloc_dev<float>(static_cast<size_t>(n_embd));
         d_q = dev.alloc_dev<float>(static_cast<size_t>(max_q));
         d_attn = dev.alloc_dev<float>(static_cast<size_t>(max_q));
+#ifndef B70_XE_LPG
+        size_t split_floats = 0;
+        for (const auto& lw : layers)
+            split_floats = std::max(split_floats, gqa_splitk_workspace_floats(
+                1, std::numeric_limits<int>::max(), n_heads, lw.head_dim, lw.is_swa ? swa_window - 1 : 0));
+        gqa_splitk_ws.reserve(dev.q, split_floats);
+#endif
         d_gate = dev.alloc_dev<float>(static_cast<size_t>(2) * n_ff);   // [gate | up] when fused
         d_up = dev.alloc_dev<float>(static_cast<size_t>(n_ff));
         d_act = dev.alloc_dev<float>(static_cast<size_t>(n_ff));
@@ -1247,10 +1255,10 @@ public:
                 const int win = lw.is_swa ? swa_window - 1 : 0;
                 if (kv.k_q8) {
                     launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, d_attn,
-                                               1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win);
+                                               1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws);
                 } else {
                     launch_gqa_attn_impl<false>(q, d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr, d_attn,
-                                                1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win);
+                                                1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws);
                 }
                 launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, n_embd, q_dim, 1);
                 if (fused) {

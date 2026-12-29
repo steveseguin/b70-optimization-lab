@@ -542,9 +542,9 @@ template <bool Q8> void write(sycl::queue& q, Side& s, const float* dk, const fl
     if constexpr (!Q8) launch_kv_write_f16(q, dk, dv, s.k16, s.v16, M, pos, NKV, HD);
     else launch_kv_write_q8(q, dk, dv, s.k8, s.ksc, s.v8, s.vsc, M, pos, NKV, HD);
 }
-template <bool Q8> void attn(sycl::queue& q, Side& s, const float* dq, float* out, int M, int pos) {
-    if constexpr (!Q8) launch_gqa_attn_impl<false>(q, dq, s.k16, s.v16, nullptr, nullptr, nullptr, nullptr, out, M, pos, NH, NKV, HD, 1.0f, W);
-    else launch_gqa_attn_impl<true>(q, dq, nullptr, nullptr, s.k8, s.ksc, s.v8, s.vsc, out, M, pos, NH, NKV, HD, 1.0f, W);
+template <bool Q8> void attn(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, Side& s, const float* dq, float* out, int M, int pos) {
+    if constexpr (!Q8) launch_gqa_attn_impl<false>(q, dq, s.k16, s.v16, nullptr, nullptr, nullptr, nullptr, out, M, pos, NH, NKV, HD, 1.0f, W, nullptr, 0, &splitk_ws);
+    else launch_gqa_attn_impl<true>(q, dq, nullptr, nullptr, s.k8, s.ksc, s.v8, s.vsc, out, M, pos, NH, NKV, HD, 1.0f, W, nullptr, 0, &splitk_ws);
 }
 
 struct Totals { long calls = 0, compares = 0, mismatches = 0, nan_outputs = 0, audits = 0, audit_bad = 0, stale_rows = 0; };
@@ -580,6 +580,8 @@ long audit(sycl::queue& q, const Side& lin, const Side& rng, R::PoisonOld mode, 
 template <bool Q8>
 int sequence(sycl::queue& q, Side& lin, Side& rng, R::Config& cfg, R::PoisonOld mode, int chunk_cap, uint32_t seed,
              float* dq, float* dq2, float* dk, float* dv, float* o1, float* o2, float* r1, float* r2, Totals& t) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::gqa_splitk_workspace_floats(8, W, NH, HD, W));
     std::mt19937 gen(seed);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> hq, hq2, hk, hv, a, b;
@@ -599,8 +601,8 @@ int sequence(sycl::queue& q, Side& lin, Side& rng, R::Config& cfg, R::PoisonOld 
             q.memcpy(dk, hk.data(), hk.size() * 4); q.memcpy(dv, hv.data(), hv.size() * 4);
             // Linear reference: owner write + owner attention + shared-reader attention.
             write<Q8>(q, lin, dk, dv, M, pos);
-            attn<Q8>(q, lin, dq, o1, M, pos);
-            attn<Q8>(q, lin, dq2, r1, M, pos);
+            attn<Q8>(q, splitk_ws, lin, dq, o1, M, pos);
+            attn<Q8>(q, splitk_ws, lin, dq2, r1, M, pos);
             // Ring: owner translate + write + mirror + poison; the shared reader translates again (same rp).
             const int rp = R::translate(cfg, pos, M);
             write<Q8>(q, rng, dk, dv, M, rp);
@@ -611,10 +613,10 @@ int sequence(sycl::queue& q, Side& lin, Side& rng, R::Config& cfg, R::PoisonOld 
                 if constexpr (!Q8) R::launch_poison(q, mode, false, rng.k16, rng.v16, nullptr, nullptr, ppos, M, W, cfg.cap, KVD);
                 else R::launch_poison(q, mode, true, rng.k8, rng.v8, rng.ksc, rng.vsc, ppos, M, W, cfg.cap, KVD);
             }
-            attn<Q8>(q, rng, dq, o2, M, rp);
+            attn<Q8>(q, splitk_ws, rng, dq, o2, M, rp);
             const int rp2 = R::translate(cfg, pos, M);
             if (rp2 != rp) { std::printf("reader translate %d != %d\n", rp2, rp); ++bad; }
-            attn<Q8>(q, rng, dq2, r2, M, rp2);
+            attn<Q8>(q, splitk_ws, rng, dq2, r2, M, rp2);
             q.wait_and_throw();
             for (auto [x, y, who] : {std::tuple{o1, o2, "owner"}, std::tuple{r1, r2, "reader"}}) {
                 a.resize(size_t(M) * NH * HD); b.resize(a.size());

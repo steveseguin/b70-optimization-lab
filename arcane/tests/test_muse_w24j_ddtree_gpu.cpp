@@ -369,6 +369,8 @@ template<bool Q8> void compact(sycl::queue& q) {
 }
 
 template<bool Q8> void attention(sycl::queue& q, int w) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     const size_t before = checked;
     Buffers mem(q);
     std::mt19937 rng(278);
@@ -428,7 +430,7 @@ template<bool Q8> void attention(sycl::queue& q, int w) {
                 launch_qk_prep_tree(q, tq, tk, v, qn, kn, tree.k_f16, tree.v_f16, M, NH, NK, HD, eps,
                                     w != 0, pos, theta, row, w ? C : 0, meta);
             }
-            launch_muse_gqa_tree<Q8>(q, tq, tree.k_f16, tree.v_f16, tree.k_q8, tree.k_sc, tree.v_q8, tree.v_sc,
+            launch_muse_gqa_tree<Q8>(q, splitk_ws, tq, tree.k_f16, tree.v_f16, tree.k_q8, tree.k_sc, tree.v_q8, tree.v_sc,
                                      to, M, row, NH, NK, HD, scale, w, meta);
             // DFS guarantees slots below d still hold exactly the current ancestors.
             for (int m = 0; m < M; ++m) {
@@ -456,7 +458,8 @@ template<bool Q8> void attention(sycl::queue& q, int w) {
                 }
                 // The two M=1 HD128 branches of launch_gqa_attn_impl, without instantiating other head sizes.
                 if (!detail::gqa_splitk_enabled() || !detail::launch_gqa_splitk_hd<Q8, HD>(
-                        q, a, x.k_f16, x.v_f16, x.k_q8, x.k_sc, x.v_q8, x.v_sc, out, 1, p, NH, NK, scale, w))
+                        q, a, x.k_f16, x.v_f16, x.k_q8, x.k_sc, x.v_q8, x.v_sc, out, 1, p, NH, NK, scale, w,
+                        splitk_ws.data(), splitk_ws.capacity_floats()))
                     launch_gqa_attn_kernel<Q8, 16, false>(q, a, x.k_f16, x.v_f16, x.k_q8, x.k_sc, x.v_q8, x.v_sc,
                                                          out, 1, p, nullptr, nullptr, 0, NH, NK, HD, scale, w);
             }

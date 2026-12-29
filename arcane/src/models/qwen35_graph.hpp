@@ -309,6 +309,7 @@ public:
         float* d_k = nullptr;
         float* d_v = nullptr;
         float* d_attn = nullptr;
+        b70::GqaSplitKWorkspace gqa_splitk_ws;
 
         float* d_qkv = nullptr;
         float* d_z = nullptr;
@@ -1338,6 +1339,10 @@ public:
             rk.d_k         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
             rk.d_v         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
             rk.d_attn      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
+#ifndef B70_XE_LPG
+            if (detail::gqa_splitk_supported_hd(cfg.head_dim))
+                rk.gqa_splitk_ws.reserve(devs[r].q, gqa_splitk_workspace_floats(8, max_ctx, h_local, cfg.head_dim));
+#endif
             rk.d_qkv       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * conv_dim_loc);
             rk.d_z         = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * v_dim_loc);
             rk.d_alpha_raw = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * hv_local);
@@ -2119,11 +2124,11 @@ public:
                 if (!q8_kv) {
                     launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
                     launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
-                                                rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
+                                                rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws);
                 } else {
                     launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, kv_local, cfg.head_dim);
                     launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
-                                               rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0);
+                                               rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws);
                 }
 
                 launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);

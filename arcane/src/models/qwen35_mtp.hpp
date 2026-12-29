@@ -120,6 +120,7 @@ public:
     int32_t* d_argmax = nullptr;
     float *d_emb = nullptr, *d_cat = nullptr, *d_x = nullptr, *d_norm = nullptr;
     float *d_qfull = nullptr, *d_q = nullptr, *d_qgate = nullptr, *d_k = nullptr, *d_v = nullptr, *d_attn = nullptr;
+    b70::GqaSplitKWorkspace gqa_splitk_ws;
     float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_logits = nullptr;
     float *d_router_logits = nullptr, *d_exp_wts = nullptr, *d_moe_act = nullptr, *d_shexp_out = nullptr;
     int32_t* d_exp_ids = nullptr;
@@ -328,6 +329,10 @@ private:
         d_k = dev.alloc_dev<float>(R * kvd);
         d_v = dev.alloc_dev<float>(R * kvd);
         d_attn = dev.alloc_dev<float>(R * qd);
+#ifndef B70_XE_LPG
+        if (detail::gqa_splitk_supported_hd(t.head_dim))
+            gqa_splitk_ws.reserve(dev.q, gqa_splitk_workspace_floats(8, t.max_ctx, t.n_heads, t.head_dim));
+#endif
         const int dense_ff = std::max(t.n_ff, t.shexp_ff);
         if (dense_ff > 0) {
             d_gate = dev.alloc_dev<float>(R * (fused_gu ? 2 : 1) * dense_ff);
@@ -457,7 +462,7 @@ public:
         launch_rope(q, d_k, M, t.n_kv_heads, t.head_dim, t.rope_dim, pos0 + rope_delta, t.rope_theta, true, nullptr);
         launch_kv_write_f16(q, d_k, d_v, k_f16, v_f16, M, pos0, t.n_kv_heads, t.head_dim);
         launch_gqa_attn_impl<false>(q, d_q, k_f16, v_f16, nullptr, nullptr, nullptr, nullptr, d_attn, M, pos0,
-                                    t.n_heads, t.n_kv_heads, t.head_dim, attn_scale, 0);
+                                    t.n_heads, t.n_kv_heads, t.head_dim, attn_scale, 0, nullptr, 0, &gqa_splitk_ws);
         launch_mul_sigmoid_gate(q, d_attn, d_qgate, static_cast<size_t>(M) * qd);
         launch_gemm(q, wo.type, wo.ptr, d_attn, d_x, E, qd, M, nullptr, true);
 

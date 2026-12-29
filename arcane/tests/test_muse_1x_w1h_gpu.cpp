@@ -140,6 +140,8 @@ void old_merge(sycl::queue& q, const float* po, const float* ms, float* attn, in
     must(i8::try_attn_gate_quant(q, attn, g.gate, g.rec, g.cap, M, kE, g.mode));
 }
 void merge_tests(sycl::queue& q, const Options& o, uint8_t* flush) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
     constexpr size_t kParts = size_t(kMaxM) * 32 * kMaxSplits;
     constexpr int kCopies = 6;
     Buffer<float> po(q, kParts * 128), ms(q, kParts * 2), gate(q, size_t(kMaxM) * kE), attn(q, size_t(kMaxM) * kE);
@@ -231,7 +233,7 @@ void merge_tests(sycl::queue& q, const Options& o, uint8_t* flush) {
     const auto attend = [&](int l, int M, int pos, Mode mode, bool fuse) {
         const mu::GqaGateQuant g{gate.p, rec.p, cap, mode};
         bool merged = false;
-        must(mu::try_launch_muse_gqa16_xmx(q, x.p, k[l]->p, v[l]->p, attn.p, M, pos, 32, 2, 128, kScale, 2048, nullptr, fuse ? g : mu::GqaGateQuant{}, &merged));
+        must(mu::try_launch_muse_gqa16_xmx(q, splitk_ws, x.p, k[l]->p, v[l]->p, attn.p, M, pos, 32, 2, 128, kScale, 2048, nullptr, fuse ? g : mu::GqaGateQuant{}, &merged));
         must(merged == fuse);
         if (!fuse) must(i8::try_attn_gate_quant(q, attn.p, gate.p, rec.p, cap, M, kE, mode));
     };

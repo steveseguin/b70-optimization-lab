@@ -391,7 +391,7 @@ std::vector<double> reference(const Case& c, const std::vector<float>& q, const 
 
 struct XmxVariant {
     const char* name;
-    void (*submit)(sycl::queue&, mu::GqaXmxArgs, float*, float*);
+    decltype(&mu::submit_gqa16_xmx<16, 1, 2, 1>) submit;
 };
 constexpr XmxVariant kXmx[] = {
     {"h16-t1-f2-a1", mu::submit_gqa16_xmx<16, 1, 2, 1>}, {"h16-t1-f2-a2", mu::submit_gqa16_xmx<16, 1, 2, 2>},
@@ -399,32 +399,35 @@ constexpr XmxVariant kXmx[] = {
     {"h16-t1-f2", mu::submit_gqa16_xmx<16, 1, 2>},       {"h16-t1-f1", mu::submit_gqa16_xmx<16, 1, 1>},
     {"h8-t1-f2", mu::submit_gqa16_xmx<8, 1, 2>},         {"h8-t1-f2-a1", mu::submit_gqa16_xmx<8, 1, 2, 1>},
 };
-void run_xmx(sycl::queue& q, const XmxVariant& v, const Case& c, const float* x, const half* k, const half* val, float* out, int splits) {
+void run_xmx(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const XmxVariant& v, const Case& c, const float* x, const half* k, const half* val, float* out, int splits) {
     mu::GqaXmxArgs a;
     if (!mu::gqa16_xmx_prepare(a, x, k, val, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, c.meta, splits))
         throw std::runtime_error("gqa16 xmx refused " + c.name());
-    v.submit(q, a, out, nullptr);
+    v.submit(q, a, out, splitk_ws, {});
 }
-bool run_graph(sycl::queue& q, const Case& c, const float* x, const half* k, const half* v, float* out) {
-    return mu::try_launch_muse_gqa16_xmx(q, x, k, v, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, c.meta);
+bool run_graph(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const float* x, const half* k, const half* v, float* out) {
+    return mu::try_launch_muse_gqa16_xmx(q, splitk_ws, x, k, v, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, c.meta);
 }
-bool run_gqa16(sycl::queue& q, const Case& c, const float* x, const half* k, const half* v, float* out, mu::Schedule s) {
-    return mu::try_launch_muse_gqa16<false>(q, x, k, v, nullptr, nullptr, nullptr, nullptr, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa,
+bool run_gqa16(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const float* x, const half* k, const half* v, float* out, mu::Schedule s) {
+    return mu::try_launch_muse_gqa16<false>(q, splitk_ws, x, k, v, nullptr, nullptr, nullptr, nullptr, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa,
                                             c.meta, s);
 }
 // MuseGqa16PartKernel with Schedule::Serial. It leaves linear rows and trees below 128 keys to others: there the tree kernel.
-void run_serial(sycl::queue& q, const Case& c, const float* x, const half* k, const half* v, float* out) {
-    if (run_gqa16(q, c, x, k, v, out, mu::Schedule::Serial)) return;
+void run_serial(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const Case& c, const float* x, const half* k, const half* v, float* out) {
+    if (run_gqa16(q, splitk_ws, c, x, k, v, out, mu::Schedule::Serial)) return;
     const auto meta = c.meta ? *c.meta : trees(c.M)[0].meta;
-    mu::launch_muse_gqa_tree<false>(q, x, k, v, nullptr, nullptr, nullptr, nullptr, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, meta);
+    mu::launch_muse_gqa_tree<false>(q, splitk_ws, x, k, v, nullptr, nullptr, nullptr, nullptr, out, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, meta);
 }
 
 struct Rig {
     sycl::queue& q;
     Buffer<half> k, v;
     Buffer<float> x, out;
+    b70::GqaSplitKWorkspace splitk_ws;
     explicit Rig(sycl::queue& q)
-        : q(q), k(q, size_t(kRows) * kKv * kHd), v(q, k.n), x(q, size_t(512) * kHeads * kHd), out(q, x.n + kGuard / 4) {}
+        : q(q), k(q, size_t(kRows) * kKv * kHd), v(q, k.n), x(q, size_t(512) * kHeads * kHd), out(q, x.n + kGuard / 4) {
+        splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
+    }
     // NaN outside the rows that some query of the call sees.
     void load(const Case& c, const Cache& kv, const std::vector<float>& qs) {
         int lo = c.start(0);
@@ -467,7 +470,7 @@ void attention_numerics(Rig& r) {
             const auto qs = queries(c, kv, outliers);
             r.load(c, kv, qs);
             const auto want = reference(c, qs, kv);
-            const auto serial = r.run(c.size(), at + " serial", [&] { run_serial(r.q, c, r.x.p, r.k.p, r.v.p, r.out.p); });
+            const auto serial = r.run(c.size(), at + " serial", [&] { run_serial(r.q, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, r.out.p); });
             const Err b = distance(serial, want);
             const auto judge = [&](const std::string& arm, const std::vector<float>& got) {
                 const Err s = distance(got, serial), f = distance(got, want);
@@ -481,7 +484,7 @@ void attention_numerics(Rig& r) {
             };
             base_fp64 = {std::max(base_fp64.rel, b.rel), std::max(base_fp64.max, b.max)};
             bool taken = false;
-            judge("graph", r.run(c.size(), at + " graph", [&] { taken = run_graph(r.q, c, r.x.p, r.k.p, r.v.p, r.out.p); }));
+            judge("graph", r.run(c.size(), at + " graph", [&] { taken = run_graph(r.q, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, r.out.p); }));
             check(taken, at + " was refused");
             if (all) {
                 mu::GqaXmxArgs a;
@@ -492,7 +495,7 @@ void attention_numerics(Rig& r) {
                     std::vector<float> first;
                     for (const XmxVariant& v : kXmx) {
                         const std::string arm = std::string(v.name) + " splits=" + std::to_string(splits);
-                        const auto got = r.run(c.size(), at + " " + arm, [&] { run_xmx(r.q, v, c, r.x.p, r.k.p, r.v.p, r.out.p, splits); });
+                        const auto got = r.run(c.size(), at + " " + arm, [&] { run_xmx(r.q, r.splitk_ws, v, c, r.x.p, r.k.p, r.v.p, r.out.p, splits); });
                         if (first.empty()) judge(arm, first = got);
                         else check(std::memcmp(got.data(), first.data(), got.size() * 4) == 0, at + " " + arm + " has the bits of the first shape");
                     }
@@ -535,7 +538,7 @@ void attention_numerics(Rig& r) {
             std::vector<half> poison(row, half(std::numeric_limits<float>::infinity()));
             r.q.memcpy(r.v.p + size_t(c.pos + 1) * row, poison.data(), row * sizeof(half)).wait_and_throw();
             const auto want = reference(c, qs, kv);
-            const auto got = r.run(c.size(), "masked inf future V", [&] { run_xmx(r.q, kXmx[0], c, r.x.p, r.k.p, r.v.p, r.out.p, 1); });
+            const auto got = r.run(c.size(), "masked inf future V", [&] { run_xmx(r.q, r.splitk_ws, kXmx[0], c, r.x.p, r.k.p, r.v.p, r.out.p, 1); });
             bool ok = true;
             for (int h = 0; h < kHeads * kHd; ++h) {
                 const float g = got[size_t(h)], w = want[size_t(h)];
@@ -555,7 +558,7 @@ void attention_numerics(Rig& r) {
             r.load(good, kv, qs);
             const auto want = reference(good, qs, kv);
             for (const Case& c : {window, linear}) {
-                const Err e = distance(r.run(c.size(), "control", [&] { check(run_graph(r.q, c, r.x.p, r.k.p, r.v.p, r.out.p), "control accepted"); }), want);
+                const Err e = distance(r.run(c.size(), "control", [&] { check(run_graph(r.q, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, r.out.p), "control accepted"); }), want);
                 std::printf("NUM  attn control %-8s relL2 %.2e\n", c.meta ? "window" : "mask", e.rel);
                 check(e.rel > 3 * kCapNormal, "the limit must reject a wrong window or mask");
             }
@@ -583,16 +586,16 @@ void attention_numerics(Rig& r) {
                 rk.put(hk);
                 rv.put(hv);
                 r.q.wait_and_throw();
-                const auto a = r.run(flat.size(), "flat", [&] { check(run_graph(r.q, flat, r.x.p, r.k.p, r.v.p, r.out.p), "flat accepted"); });
-                const auto b = r.run(flat.size(), "ring", [&] { check(run_graph(r.q, wrapped, r.x.p, rk.p, rv.p, r.out.p), "ring accepted"); });
+                const auto a = r.run(flat.size(), "flat", [&] { check(run_graph(r.q, r.splitk_ws, flat, r.x.p, r.k.p, r.v.p, r.out.p), "flat accepted"); });
+                const auto b = r.run(flat.size(), "ring", [&] { check(run_graph(r.q, r.splitk_ws, wrapped, r.x.p, rk.p, rv.p, r.out.p), "ring accepted"); });
                 check(std::isfinite(distance(a, a).rel) && std::memcmp(a.data(), b.data(), a.size() * 4) == 0,
                       "ring pos=" + std::to_string(pos) + " at row " + std::to_string(at) + " has the bits of the flat history");
             }
     }
     sycl::queue loose(r.q.get_context(), r.q.get_device());
     const Case c{16, 2048, kWindow};
-    check(!run_graph(loose, c, r.x.p, r.k.p, r.v.p, r.out.p), "gqa16 xmx refuses an out-of-order queue");
-    check(!run_graph(r.q, c, r.x.p + 4, r.k.p, r.v.p, r.out.p), "gqa16 xmx refuses unaligned Q on the device");
+    check(!run_graph(loose, r.splitk_ws, c, r.x.p, r.k.p, r.v.p, r.out.p), "gqa16 xmx refuses an out-of-order queue");
+    check(!run_graph(r.q, r.splitk_ws, c, r.x.p + 4, r.k.p, r.v.p, r.out.p), "gqa16 xmx refuses unaligned Q on the device");
 }
 
 // K and V of 52 layers, as in the model.
@@ -617,9 +620,9 @@ void attention_bench(Rig& r, const Cache& kv, const Layers& w, uint8_t* flush, c
         r.x.put(queries(c, kv, false));
         r.q.wait_and_throw();
         const auto must = [](bool ok) { if (!ok) throw std::runtime_error("a kernel refused the benchmark shape"); };
-        std::vector<Arm> arms{{"serial", [&](int l) { run_serial(r.q, c, r.x.p, w.k[l]->p, w.v[l]->p, r.out.p); }},
-                              {"wide (1E)", [&](int l) { must(run_gqa16(r.q, c, r.x.p, w.k[l]->p, w.v[l]->p, r.out.p, mu::Schedule::Wide)); }},
-                              {"graph", [&](int l) { must(run_graph(r.q, c, r.x.p, w.k[l]->p, w.v[l]->p, r.out.p)); }}};
+        std::vector<Arm> arms{{"serial", [&](int l) { run_serial(r.q, r.splitk_ws, c, r.x.p, w.k[l]->p, w.v[l]->p, r.out.p); }},
+                              {"wide (1E)", [&](int l) { must(run_gqa16(r.q, r.splitk_ws, c, r.x.p, w.k[l]->p, w.v[l]->p, r.out.p, mu::Schedule::Wide)); }},
+                              {"graph", [&](int l) { must(run_graph(r.q, r.splitk_ws, c, r.x.p, w.k[l]->p, w.v[l]->p, r.out.p)); }}};
         mu::GqaXmxArgs a;
         must(mu::gqa16_xmx_prepare(a, r.x.p, r.k.p, r.v.p, r.out.p, c.M, c.pos, kHeads, kKv, kHd, kScale, c.swa, c.meta));
         const int most = std::min(a.prefix + 1, mu::gqa16_max_splits(c.M, kHeads));
@@ -627,7 +630,7 @@ void attention_bench(Rig& r, const Cache& kv, const Layers& w, uint8_t* flush, c
         if (o.sweep) counts = {1, 2, 4, 6, 8, 11, 16, 21, 24, most};
         for (const XmxVariant& v : kXmx)
             for (int s : counts)
-                if (s <= most) arms.push_back({std::string(v.name) + " s=" + std::to_string(s), [&, s](int l) { run_xmx(r.q, v, c, r.x.p, w.k[l]->p, w.v[l]->p, r.out.p, s); }});
+                if (s <= most) arms.push_back({std::string(v.name) + " s=" + std::to_string(s), [&, s](int l) { run_xmx(r.q, r.splitk_ws, v, c, r.x.p, w.k[l]->p, w.v[l]->p, r.out.p, s); }});
         report(c.name(), arms, abba(r.q, flush, arms, kLayers, o.rounds), kLayers, 0, "splits=" + std::to_string(a.splits));
     }
 }

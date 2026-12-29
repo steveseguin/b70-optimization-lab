@@ -686,10 +686,10 @@ static bool opus_fa2_fp4_launch(sycl::queue& q, int fmt, const Fp4DeviceKv& kv, 
     return fp4::try_launch_fa2_128_fp4_s8(q, args, to_fp4_fmt(fmt), 128);
 }
 
-static bool opus_m1_fp4_launch(sycl::queue& q, int fmt, const Fp4DeviceKv& kv, const float* Q, float* out,
+static bool opus_m1_fp4_launch(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, int fmt, const Fp4DeviceKv& kv, const float* Q, float* out,
                                int kv_pos, int n_heads, int n_kv_heads, int swa_window, float scale, int splits) {
     const fp4::Fp4Cache cache{kv.kc.p, kv.ks.p, kv.vc.p, kv.vs.p};
-    return fp4::try_launch_gqa16_m1_fp4_s8(q, Q, cache, to_fp4_fmt(fmt), out,
+    return fp4::try_launch_gqa16_m1_fp4_s8(q, splitk_ws, Q, cache, to_fp4_fmt(fmt), out,
                                            kv_pos, n_heads, n_kv_heads, 128, scale, swa_window, splits);
 }
 
@@ -707,6 +707,10 @@ static void opus_compact_fp4_launch(sycl::queue& q, int fmt, const std::vector<F
 #endif  // B70_W2AO_FP4KV_READY
 
 void gpu_attention_and_compact_tests(sycl::queue& q) {
+#if B70_W2AO_FP4KV_READY
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
+#endif
     constexpr int kH = 32, kKV = 2, kHD = 128;
     constexpr float kScale = 0.08838834764831845f;
 
@@ -821,7 +825,7 @@ void gpu_attention_and_compact_tests(sycl::queue& q) {
 #if B70_W2AO_FP4KV_READY
             for (int splits : {64, 128, 256}) {
                 q.memset(dout.p, 0, qv.size() * sizeof(float)).wait_and_throw();
-                const bool launched = opus_m1_fp4_launch(q, fmt, dkv, dq.p, dout.p, kv_pos, kH, kKV, swa, kScale, splits);
+                const bool launched = opus_m1_fp4_launch(q, splitk_ws, fmt, dkv, dq.p, dout.p, kv_pos, kH, kKV, swa, kScale, splits);
                 q.wait_and_throw();
                 const auto out_full = dout.get(qv.size());
                 const Cmp c_orig = cmp_vec(out_full, ref_orig);
@@ -957,7 +961,7 @@ void gpu_attention_and_compact_tests(sycl::queue& q) {
         check(cv_rt.rel_l2 <= 0.25, std::string("QkPrepFp4Kernel V round-trip relL2 ") + fmt_name(fmt));
         // MuseGqa16Fp4VerifyKernel linear smoke (M=8, kv_pos=0, null tree meta).
         q.memset(dout.p, 0, q_in.size() * sizeof(float)).wait_and_throw();
-        const bool vok = fp4::try_launch_muse_gqa16_fp4_verify(q, dq.p, cache, f, dout.p, M, 0, n_h, n_kv, hd, 0.08838834764831845f, 0, nullptr);
+        const bool vok = fp4::try_launch_muse_gqa16_fp4_verify(q, splitk_ws, dq.p, cache, f, dout.p, M, 0, n_h, n_kv, hd, 0.08838834764831845f, 0, nullptr);
         q.wait_and_throw();
         check(vok, std::string("MuseGqa16Fp4VerifyKernel launched ") + fmt_name(fmt));
         const auto vout = dout.get(q_in.size());

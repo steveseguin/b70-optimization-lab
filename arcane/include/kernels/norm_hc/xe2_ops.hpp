@@ -2679,7 +2679,8 @@ inline void launch_gqa_attn_impl(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
     float scale, int swa_window = 0,
-    float* split_scratch = nullptr, size_t split_scratch_floats = 0
+    float* split_scratch = nullptr, size_t split_scratch_floats = 0,
+    GqaSplitKWorkspace* splitk_ws = nullptr
 ) {
 #ifndef B70_XE_LPG
     if constexpr (!Q8_KV) {
@@ -2716,19 +2717,34 @@ inline void launch_gqa_attn_impl(
     }
     if (M > 1 && M <= 8 && pos0 >= 0 && swa_window >= 0 &&
         detail::gqa_splitk_enabled() && detail::gqa_splitk_straddles_128(pos0, M, swa_window)) {
+        // A single-row check cannot see scratch aliasing a different row of this batch.
+        const float* scratch = splitk_ws ? splitk_ws->data() : split_scratch;
+        const size_t used = gqa_splitk_workspace_floats(1, pos0 + M, n_heads, head_dim, swa_window);
+        if (scratch && used && detail::gqa_splitk_scratch_conflicts(scratch, used, Q, out, M, n_heads, head_dim)) {
+            splitk_ws = nullptr;
+            split_scratch = nullptr;
+            split_scratch_floats = 0;
+        }
         for (int m = 0; m < M; ++m) {
             launch_gqa_attn_impl<Q8_KV>(
                 q, Q + static_cast<size_t>(m) * n_heads * head_dim,
                 k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
                 out + static_cast<size_t>(m) * n_heads * head_dim,
                 1, pos0 + m, n_heads, n_kv_heads, head_dim, scale, swa_window,
-                split_scratch, split_scratch_floats);
+                split_scratch, split_scratch_floats, splitk_ws);
         }
         return;
     }
+    // Dedicated split-K storage must not enable HD256 flash decode or change
+    // its split count. Qwen4 already supplies reusable scratch for both paths.
+    if (splitk_ws) {
+        split_scratch = splitk_ws->reserve(q, 0);
+        split_scratch_floats = splitk_ws->capacity_floats();
+    }
     if (launch_gqa_splitk_if_applicable<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window)) {
+            M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window,
+            split_scratch, split_scratch_floats)) {
         return;
     }
 #endif

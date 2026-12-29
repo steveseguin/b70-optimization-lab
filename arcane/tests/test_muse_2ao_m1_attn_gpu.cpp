@@ -389,6 +389,8 @@ struct DeviceCase {
 };
 
 void run_matrix(sycl::queue& q, bool quick, bool run_m1s8_enabled, bool do_sweep) {
+    b70::GqaSplitKWorkspace splitk_ws;
+    splitk_ws.reserve(q, b70::detail::kGqaSplitkRowCapFloats);
 #if !B70_W2AO_M1S8_READY
     (void)run_m1s8_enabled;
 #endif
@@ -574,7 +576,7 @@ void run_matrix(sycl::queue& q, bool quick, bool run_m1s8_enabled, bool do_sweep
         }
     }
     check(all_pass_cells == total_cells, "M1_MATRIX_SUMMARY full cell pass coverage");
-    // Direct production launcher smoke (exercises try_launch_gqa16_m1_s8 + gqa16_m1_auto_splits + scratch pool).
+    // Direct production launcher smoke (exercises try_launch_gqa16_m1_s8 + gqa16_m1_auto_splits + workspace).
     {
         HostQ8Cache lk = make_cache(65536 + 2, 0x99aau);
         Buffer<int8_t> lk_k(q, lk.k.size()), lk_v(q, lk.v.size());
@@ -584,7 +586,7 @@ void run_matrix(sycl::queue& q, bool quick, bool run_m1s8_enabled, bool do_sweep
         dc.q_buf.put(lq);
         dc.reset_guards();
         const mu::GqaQ8Cache lc{lk_k.p, lk_ks.p, lk_v.p, lk_vs.p};
-        const bool launched = mu::try_launch_gqa16_m1_s8(q, dc.q_buf.p, lc, dc.out_buf.p, 65536, kHeads, kKvHeads, kHd,
+        const bool launched = mu::try_launch_gqa16_m1_s8(q, splitk_ws, dc.q_buf.p, lc, dc.out_buf.p, 65536, kHeads, kKvHeads, kHd,
                                                          kScale, 0, 0);
         q.wait_and_throw();
         check(launched, "try_launch_gqa16_m1_s8 auto splits=0 launched");

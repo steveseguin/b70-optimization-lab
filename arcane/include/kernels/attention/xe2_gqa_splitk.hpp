@@ -1,41 +1,35 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+#ifndef B70_SHARED_HOST_ONLY
 #include "device.hpp"
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
-#include <algorithm>
 #include <cmath>
-#include <cstddef>
-#include <cstdint>
 #include <cstdlib>
-#include <limits>
-#include <memory>
-#include <mutex>
+#include <optional>
 #include <stdexcept>
-#include <vector>
+#include <utility>
+#endif
 
 namespace b70 {
 namespace detail {
 
-inline bool gqa_splitk_enabled() {
-    static const bool enabled = [] {
-        const char* s = std::getenv("B70_GQA_SPLITK");
-        return s == nullptr || (s[0] != '0' && s[0] != 'f' && s[0] != 'F');
-    }();
-    return enabled;
-}
-
 inline constexpr int kGqaSplitkMaxSplits = 32;
 inline constexpr int kGqaSplitkMinKeys = 64;
 inline constexpr int kGqaSplitkNsg = 8;
-inline constexpr size_t kGqaSplitkRowCapFloats = 2u * 1024u * 1024u; // 8 MiB/device cap (never grows ScratchPool)
+inline constexpr size_t kGqaSplitkRowCapFloats = 2u * 1024u * 1024u; // 8 MiB per generic split-K chunk
 
 // Exact M=1 split count for one query row with active history length `row_len` (`end - start`).
 // Keeping split count and partition boundaries a function ONLY of `row_len` preserves 0-ULP M-invariance
 // across M=1 serial decode and M=2..8 speculative verify.
 inline constexpr int gqa_splitk_row_splits(int row_len, int n_heads, int hd) noexcept {
     if (row_len < 128 || n_heads <= 0 || hd <= 0) return 0;
-    const size_t min_floats = static_cast<size_t>(n_heads) * static_cast<size_t>(hd + 2);
+    const uint64_t min_floats = uint64_t(n_heads) * (uint64_t(hd) + 2);
     if (min_floats > kGqaSplitkRowCapFloats) return 0;
     const int head_groups = (n_heads + kGqaSplitkNsg - 1) / kGqaSplitkNsg;
     int splits = std::min(kGqaSplitkMaxSplits, std::max(1, (128 + head_groups - 1) / head_groups));
@@ -56,6 +50,114 @@ inline constexpr bool gqa_splitk_straddles_128(int pos0, int M, int swa_window) 
         else missing_splitk = true;
     }
     return has_splitk && missing_splitk;
+}
+
+inline bool gqa_splitk_ranges_overlap_or_wrap(const void* a, size_t ab, const void* b, size_t bb) noexcept {
+    const auto pa = reinterpret_cast<uintptr_t>(a);
+    const auto pb = reinterpret_cast<uintptr_t>(b);
+    if (ab > UINTPTR_MAX - pa || bb > UINTPTR_MAX - pb) return true;
+    return ab && bb && pa < pb + bb && pb < pa + ab;
+}
+
+inline bool gqa_splitk_scratch_conflicts(const float* scratch, size_t used_floats,
+                                        const float* Q, const float* out, int M, int n_heads, int head_dim) noexcept {
+    if (M <= 0 || n_heads <= 0 || head_dim <= 0 || size_t(n_heads) > SIZE_MAX / sizeof(float) / size_t(head_dim))
+        return true;
+    const size_t row_bytes = size_t(n_heads) * head_dim * sizeof(float);
+    if (size_t(M) > SIZE_MAX / row_bytes || used_floats > SIZE_MAX / sizeof(float)) return true;
+    const size_t used = used_floats * sizeof(float), tensor = size_t(M) * row_bytes;
+    return gqa_splitk_ranges_overlap_or_wrap(scratch, used, Q, tensor) ||
+           gqa_splitk_ranges_overlap_or_wrap(scratch, used, out, tensor);
+}
+
+} // namespace detail
+
+inline constexpr size_t gqa_splitk_workspace_floats(
+    int max_m, int max_seq_len, int n_heads, int head_dim, int swa_window = 0) noexcept {
+    if (max_m <= 0 || max_seq_len <= 0 || n_heads <= 0 || head_dim <= 0 || swa_window < 0) return 0;
+    const int row_len = swa_window > 0 ? std::min(max_seq_len, swa_window) : max_seq_len;
+    const int splits = detail::gqa_splitk_row_splits(row_len, n_heads, head_dim);
+    if (splits <= 0) return 0;
+    // row_splits bounds the entire product by the cap. Limit M before multiplying.
+    const size_t row_floats = size_t(n_heads) * size_t(splits) * (size_t(head_dim) + 2);
+    const size_t chunk_m = std::min(size_t(max_m), detail::kGqaSplitkRowCapFloats / row_floats);
+    return chunk_m * row_floats;
+}
+
+#ifndef B70_SHARED_HOST_ONLY
+// One owner per in-order submission stream. Reserve the largest chunk before
+// dispatch so reuse needs neither synchronization nor allocation between layers.
+struct GqaSplitKWorkspace {
+    GqaSplitKWorkspace() = default;
+    GqaSplitKWorkspace(const GqaSplitKWorkspace&) = delete;
+    GqaSplitKWorkspace& operator=(const GqaSplitKWorkspace&) = delete;
+    GqaSplitKWorkspace(GqaSplitKWorkspace&& other) noexcept
+        : bound_q_(std::move(other.bound_q_)), ptr_(std::exchange(other.ptr_, nullptr)),
+          cap_floats_(std::exchange(other.cap_floats_, 0)) {
+        other.bound_q_.reset();
+    }
+    GqaSplitKWorkspace& operator=(GqaSplitKWorkspace&& other) noexcept {
+        if (this != &other) {
+            release();
+            bound_q_ = std::move(other.bound_q_);
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            cap_floats_ = std::exchange(other.cap_floats_, 0);
+            other.bound_q_.reset();
+        }
+        return *this;
+    }
+    ~GqaSplitKWorkspace() { release(); }
+
+    float* reserve(sycl::queue& q, size_t floats) {
+        if (!q.is_in_order()) throw std::logic_error("GqaSplitKWorkspace requires an in-order queue");
+        if (floats > SIZE_MAX / sizeof(float)) throw std::overflow_error("GQA split-K workspace size overflow");
+        if (!bound_q_) bound_q_.emplace(q);
+        if (q != *bound_q_) throw std::logic_error("GqaSplitKWorkspace used with a different queue");
+        if (floats <= cap_floats_) return ptr_;
+        if (ptr_) {
+            bound_q_->wait_and_throw();
+            sycl::free(ptr_, bound_q_->get_context());
+            ptr_ = nullptr;
+            cap_floats_ = 0;
+        }
+        const size_t want = std::max(floats, size_t(512u * 1024u));
+        ptr_ = sycl::malloc_device<float>(want, q);
+        if (!ptr_) throw std::runtime_error("GQA split-K workspace allocation failed");
+        cap_floats_ = want;
+        return ptr_;
+    }
+    float* ensure(sycl::queue& q, size_t floats) { return reserve(q, floats); }
+    void release() noexcept {
+        if (ptr_) {
+            try { bound_q_->wait(); } catch (...) {}
+            try { sycl::free(ptr_, bound_q_->get_context()); } catch (...) {}
+            ptr_ = nullptr;
+            cap_floats_ = 0;
+        }
+        bound_q_.reset();
+    }
+    float* data() const noexcept { return ptr_; }
+    size_t capacity_floats() const noexcept { return cap_floats_; }
+    size_t capacity_bytes() const noexcept { return cap_floats_ * sizeof(float); }
+
+private:
+    std::optional<sycl::queue> bound_q_;
+    float* ptr_ = nullptr;
+    size_t cap_floats_ = 0;
+};
+
+namespace detail {
+
+inline constexpr bool gqa_splitk_supported_hd(int hd) noexcept {
+    return hd == 128 || hd == 256 || hd == 512;
+}
+
+inline bool gqa_splitk_enabled() {
+    static const bool enabled = [] {
+        const char* s = std::getenv("B70_GQA_SPLITK");
+        return s == nullptr || (s[0] != '0' && s[0] != 'f' && s[0] != 'F');
+    }();
+    return enabled;
 }
 
 template <bool Q8_KV, int HD>
@@ -273,96 +375,6 @@ struct GqaSplitKMergeKernel {
     }
 };
 
-struct GqaSplitKScratchPool {
-    struct Entry {
-        sycl::device dev;
-        sycl::context ctx;
-        sycl::queue queue;
-        float* ptr = nullptr;
-        size_t cap = 0;
-        Entry(sycl::device d, sycl::context c, sycl::queue q)
-            : dev(std::move(d)), ctx(std::move(c)), queue(std::move(q)) {}
-    };
-    std::mutex mu;
-    std::vector<std::unique_ptr<Entry>> entries;
-
-    ~GqaSplitKScratchPool() {
-        for (auto& e : entries) {
-            try { e->queue.wait(); } catch (...) {}
-            if (e->ptr) { try { sycl::free(e->ptr, e->ctx); } catch (...) {} }
-        }
-    }
-
-    float* acquire(sycl::queue& q, size_t floats) {
-        // Wave-13B: allocate the full 8 MiB MAX_SCRATCH_FLOATS cap on first use so multi-card
-        // TP graphs (e.g. Gemma-4 L28/L29 rank-0 full attention) never grow/wait mid-forward,
-        // and NEVER hold `mu` across `queue.wait()` (avoids AB-BA deadlock with TpP2pGpuBarrier!).
-        constexpr size_t DEFAULT_CAP_FLOATS = 2u * 1024u * 1024u;
-        const size_t want = std::max(floats, DEFAULT_CAP_FLOATS);
-        const auto dev = q.get_device();
-        const auto ctx = q.get_context();
-        for (;;) {
-            std::optional<sycl::queue> wait_q;
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                Entry* found = nullptr;
-                for (auto& e : entries) {
-                    if (e->dev == dev && e->ctx == ctx) { found = e.get(); break; }
-                }
-                if (!found) {
-                    entries.push_back(std::make_unique<Entry>(dev, ctx, q));
-                    found = entries.back().get();
-                }
-                if (found->cap >= floats && found->queue == q) {
-                    return found->ptr;
-                }
-                if (found->ptr) {
-                    // Drain prior queue outside `mu` before freeing or switching queues.
-                    wait_q.emplace(found->queue);
-                } else {
-                    found->queue = q;
-                    found->ptr = sycl::malloc_device<float>(want, q);
-                    if (!found->ptr) throw std::runtime_error("GQA Split-K scratch allocation failed");
-                    found->cap = want;
-                    return found->ptr;
-                }
-            }
-            if (wait_q.has_value()) {
-                wait_q->wait();
-                if (*wait_q != q) q.wait();
-                std::lock_guard<std::mutex> lock(mu);
-                Entry* found = nullptr;
-                for (auto& e : entries) {
-                    if (e->dev == dev && e->ctx == ctx) { found = e.get(); break; }
-                }
-                if (!found) continue;
-                if (found->queue != *wait_q) continue;
-                if (found->cap < floats) {
-                    if (found->ptr) {
-                        sycl::free(found->ptr, found->ctx);
-                        found->ptr = nullptr;
-                        found->cap = 0;
-                    }
-                    found->queue = q;
-                    found->ptr = sycl::malloc_device<float>(want, q);
-                    if (!found->ptr) throw std::runtime_error("GQA Split-K scratch allocation failed");
-                    found->cap = want;
-                    return found->ptr;
-                }
-                if (found->queue == *wait_q) {
-                    found->queue = q;
-                    return found->ptr;
-                }
-            }
-        }
-    }
-};
-
-inline GqaSplitKScratchPool& gqa_splitk_scratch_pool() {
-    static GqaSplitKScratchPool pool;
-    return pool;
-}
-
 template <bool Q8_KV, int HD>
 inline bool launch_gqa_splitk_hd(
     sycl::queue& q, const float* Q,
@@ -370,41 +382,77 @@ inline bool launch_gqa_splitk_hd(
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads,
-    float scale, int swa_window) {
-    int max_splits = 0;
-    int min_splits = std::numeric_limits<int>::max();
-    for (int m = 0; m < M; ++m) {
-        const int64_t end = static_cast<int64_t>(pos0) + m + 1;
-        const int64_t start = (swa_window > 0 && end > swa_window) ? end - swa_window : 0;
-        const int64_t rl = end - start;
-        const int rl_i = rl > std::numeric_limits<int>::max() ? std::numeric_limits<int>::max() : static_cast<int>(rl);
-        const int rs = gqa_splitk_row_splits(rl_i, n_heads, HD);
-        max_splits = std::max(max_splits, rs);
-        min_splits = std::min(min_splits, rs);
-    }
-    if (min_splits <= 0 || max_splits <= 0) return false;
-    const size_t heads = static_cast<size_t>(M) * n_heads;
-    const size_t row_floats = static_cast<size_t>(n_heads) * static_cast<size_t>(max_splits) * (HD + 2);
-    const size_t total_floats = static_cast<size_t>(M) * row_floats;
-    if (M > 1 && total_floats > kGqaSplitkRowCapFloats) {
-        const int chunk_m = std::max(1, static_cast<int>(kGqaSplitkRowCapFloats / row_floats));
-        for (int off = 0; off < M; off += chunk_m) {
-            const int sub_m = std::min(chunk_m, M - off);
-            if (!launch_gqa_splitk_hd<Q8_KV, HD>(
-                    q, Q + static_cast<size_t>(off) * n_heads * HD,
-                    k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-                    out + static_cast<size_t>(off) * n_heads * HD,
-                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window)) {
-                return false;
+    float scale, int swa_window, float* split_scratch, size_t split_scratch_floats) {
+    if (!split_scratch || !Q || !out || M <= 0 || pos0 < 0 || pos0 > std::numeric_limits<int>::max() - M ||
+        swa_window < 0 || n_heads <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads != 0 || !q.is_in_order())
+        return false;
+    // Active length and split count are nondecreasing. Reject a short first
+    // row and validate both full tensor spans before submitting ANY chunk.
+    const int first = swa_window ? std::min(pos0 + 1, swa_window) : pos0 + 1;
+    const int last = swa_window ? std::min(pos0 + M, swa_window) : pos0 + M;
+    const int max_splits = gqa_splitk_row_splits(last, n_heads, HD);
+    if (first < 128 || max_splits <= 0) return false;
+    const size_t row_floats = size_t(n_heads) * max_splits * (HD + 2);
+    const size_t cap = std::min(kGqaSplitkRowCapFloats, split_scratch_floats);
+    if (cap < row_floats) return false;
+    const int chunk_m = std::min(M, static_cast<int>(cap / row_floats));
+    if (gqa_splitk_scratch_conflicts(split_scratch, size_t(chunk_m) * row_floats, Q, out, M, n_heads, HD))
+        return false;
+    {
+        const size_t used_bytes = size_t(chunk_m) * row_floats * sizeof(float);
+        const int64_t end_pos = static_cast<int64_t>(pos0) + M;
+        const int64_t start_pos = (swa_window > 0 && static_cast<int64_t>(pos0) + 1 > swa_window)
+                                    ? static_cast<int64_t>(pos0) + 1 - swa_window : 0;
+        const size_t kv_stride = static_cast<size_t>(n_kv_heads) * static_cast<size_t>(HD);
+        if (end_pos > 0 && start_pos >= 0 && end_pos > start_pos && kv_stride > 0) {
+            const size_t s0 = static_cast<size_t>(start_pos);
+            const size_t n_pos = static_cast<size_t>(end_pos - start_pos);
+            if constexpr (!Q8_KV) {
+                if (kv_stride > SIZE_MAX / sizeof(sycl::half) ||
+                    s0 > SIZE_MAX / (kv_stride * sizeof(sycl::half)) ||
+                    n_pos > SIZE_MAX / (kv_stride * sizeof(sycl::half))) return false;
+                const size_t off_b = s0 * kv_stride * sizeof(sycl::half);
+                const size_t len_b = n_pos * kv_stride * sizeof(sycl::half);
+                if (gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
+                        reinterpret_cast<const uint8_t*>(k_f16) + off_b, len_b) ||
+                    gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
+                        reinterpret_cast<const uint8_t*>(v_f16) + off_b, len_b)) return false;
+            } else {
+                const size_t sc_stride = static_cast<size_t>(n_kv_heads) * static_cast<size_t>(HD / 32);
+                if (s0 > SIZE_MAX / kv_stride || n_pos > SIZE_MAX / kv_stride ||
+                    sc_stride > SIZE_MAX / sizeof(sycl::half) ||
+                    s0 > SIZE_MAX / (sc_stride * sizeof(sycl::half)) ||
+                    n_pos > SIZE_MAX / (sc_stride * sizeof(sycl::half))) return false;
+                const size_t off_q = s0 * kv_stride, len_q = n_pos * kv_stride;
+                const size_t off_s = s0 * sc_stride * sizeof(sycl::half), len_s = n_pos * sc_stride * sizeof(sycl::half);
+                if (gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
+                        reinterpret_cast<const uint8_t*>(k_q8) + off_q, len_q) ||
+                    gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
+                        reinterpret_cast<const uint8_t*>(v_q8) + off_q, len_q) ||
+                    gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
+                        reinterpret_cast<const uint8_t*>(k_sc) + off_s, len_s) ||
+                    gqa_splitk_ranges_overlap_or_wrap(split_scratch, used_bytes,
+                        reinterpret_cast<const uint8_t*>(v_sc) + off_s, len_s)) return false;
             }
+        }
+    }
+    if (M > chunk_m) {
+        for (int off = 0; off < M; ) {
+            const int sub_m = std::min(chunk_m, M - off);
+            const size_t offset = size_t(off) * n_heads * HD;
+            if (!launch_gqa_splitk_hd<Q8_KV, HD>(
+                    q, Q + offset, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out + offset,
+                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window, split_scratch, cap))
+                return false;
+            off += sub_m;
         }
         return true;
     }
+    const size_t heads = size_t(M) * n_heads;
     const int head_groups = (n_heads + kGqaSplitkNsg - 1) / kGqaSplitkNsg;
     const size_t part_o_floats = heads * static_cast<size_t>(max_splits) * HD;
-    float* scratch = gqa_splitk_scratch_pool().acquire(q, total_floats);
-    float* part_o = scratch;
-    float* part_ms = scratch + part_o_floats;
+    float* part_o = split_scratch;
+    float* part_ms = split_scratch + part_o_floats;
     const int gqa_ratio = n_heads / n_kv_heads;
 
     prof_emit(q.parallel_for(
@@ -426,11 +474,11 @@ bool launch_gqa_splitk_if_applicable(
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
-    float scale, int swa_window = 0) {
+    float scale, int swa_window = 0, float* split_scratch = nullptr, size_t split_scratch_floats = 0) {
     if (!detail::gqa_splitk_enabled() || !q.is_in_order() || Q == nullptr || out == nullptr ||
         M < 1 || M > 8 || pos0 < 0 || pos0 > std::numeric_limits<int>::max() - M || pos0 + M < 128 ||
         n_heads < 1 || n_kv_heads < 1 || n_heads % n_kv_heads != 0 || swa_window < 0 ||
-        (head_dim != 128 && head_dim != 256 && head_dim != 512)) return false;
+        !detail::gqa_splitk_supported_hd(head_dim)) return false;
     if constexpr (!Q8_KV) {
         if (k_f16 == nullptr || v_f16 == nullptr ||
             (reinterpret_cast<uintptr_t>(k_f16) & 15u) != 0u ||
@@ -442,12 +490,14 @@ bool launch_gqa_splitk_if_applicable(
     }
     if (head_dim == 128)
         return detail::launch_gqa_splitk_hd<Q8_KV, 128>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            out, M, pos0, n_heads, n_kv_heads, scale, swa_window);
+            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats);
     if (head_dim == 256)
         return detail::launch_gqa_splitk_hd<Q8_KV, 256>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            out, M, pos0, n_heads, n_kv_heads, scale, swa_window);
+            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats);
     return detail::launch_gqa_splitk_hd<Q8_KV, 512>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-        out, M, pos0, n_heads, n_kv_heads, scale, swa_window);
+        out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats);
 }
+
+#endif // B70_SHARED_HOST_ONLY
 
 } // namespace b70

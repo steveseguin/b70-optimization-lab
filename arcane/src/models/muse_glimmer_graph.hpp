@@ -703,6 +703,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     struct Rank {
         muse::Layout layout;
+        b70::GqaSplitKWorkspace gqa_splitk_ws;
         DevWeight embedding;
         std::vector<Layer> layers;
         float *x, *norm, *q, *k, *v, *gate, *attn, *ff_gate, *up, *full;
@@ -2682,6 +2683,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         a.v = scratch(h.kv_dim_loc);
         a.gate = scratch(h.q_dim_loc);
         a.attn = scratch(h.q_dim_loc);
+        a.gqa_splitk_ws.reserve(d.q, detail::kGqaSplitkRowCapFloats);
         a.ff_gate = scratch(a.layout.ff_local);
         a.up = scratch(a.layout.ff_local);
         a.full = gather_ ? scratch(cfg_.n_ff) : nullptr;
@@ -4787,13 +4789,13 @@ private:
             if (meta || wide || (M == 1 ? !gqa16_m1_fast_ : verify_mode_on() && M <= muse::df2::kVerifyTreeMaxRows)) {
                 const muse::GqaGateQuant gq = M > 1 ? merge_target() : muse::GqaGateQuant{};
                 launched = wide || M > muse::df2::max_rows
-                    ? !meta && muse::fp4kv::try_launch_muse_gqa16_fp4_verify_wide(queue, a.q, fp4, fmt, attn, M, kv_pos, h.h_local, h.kv_local, D, scale,
+                    ? !meta && muse::fp4kv::try_launch_muse_gqa16_fp4_verify_wide(queue, a.gqa_splitk_ws, a.q, fp4, fmt, attn, M, kv_pos, h.h_local, h.kv_local, D, scale,
                                                                          0, wide, gq, &gated_records)
-                    : muse::fp4kv::try_launch_muse_gqa16_fp4_verify(queue, a.q, fp4, fmt, attn, M, kv_pos, h.h_local, h.kv_local, D, scale, 0,
+                    : muse::fp4kv::try_launch_muse_gqa16_fp4_verify(queue, a.gqa_splitk_ws, a.q, fp4, fmt, attn, M, kv_pos, h.h_local, h.kv_local, D, scale, 0,
                                                                     meta, gq, &gated_records);
                 if (launched) merged_records(gq);
             } else if (M == 1)
-                launched = muse::fp4kv::try_launch_gqa16_m1_fp4_s8(queue, a.q, fp4, fmt, attn, kv_pos, h.h_local, h.kv_local, D, scale);
+                launched = muse::fp4kv::try_launch_gqa16_m1_fp4_s8(queue, a.gqa_splitk_ws, a.q, fp4, fmt, attn, kv_pos, h.h_local, h.kv_local, D, scale);
             else {
                 const muse::fp4kv::Fa2Fp4Args fa{a.q, fp4, attn, M, kv_pos, h.h_local, h.kv_local, 0, scale};
                 // a.up: the x that the projections of a.norm kept there is given up above, and the feed-forward block writes it before it reads it.
@@ -4819,15 +4821,15 @@ private:
                     if constexpr (Q8) {
                         const muse::GqaQ8Cache kv{w.k_q8, w.k_sc, w.v_q8, w.v_sc};
                         const bool use_s8 = q8_kv_s8_on();
-                        launched = wide ? muse::try_launch_muse_gqa16_xmx_q8_wide(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                        launched = wide ? muse::try_launch_muse_gqa16_xmx_q8_wide(queue, a.gqa_splitk_ws, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                                   scale, w.plan.window, wide, gq, &gated_records, use_s8)
-                                        : muse::try_launch_muse_gqa16_xmx_q8(queue, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                        : muse::try_launch_muse_gqa16_xmx_q8(queue, a.gqa_splitk_ws, a.q, kv, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                              scale, w.plan.window, meta, gq, &gated_records, use_s8,
                                                                              gqa16_m1_fast_);
                     } else {
-                        launched = wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                        launched = wide ? muse::try_launch_muse_gqa16_xmx_wide(queue, a.gqa_splitk_ws, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                                scale, w.plan.window, wide, gq, &gated_records)
-                                        : muse::try_launch_muse_gqa16_xmx(queue, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
+                                        : muse::try_launch_muse_gqa16_xmx(queue, a.gqa_splitk_ws, a.q, w.keys, w.values, attn, M, kv_pos, h.h_local, h.kv_local, D,
                                                                           scale, w.plan.window, meta, gq, &gated_records);
                     }
                     if (launched) {
@@ -4841,12 +4843,12 @@ private:
             if (M <= muse::df2::max_rows &&
                 muse::gqa16_decode_policy_enabled(gqa16_decode_, meta != nullptr, fused, verify_mode_on(),
                                                   muse::muse_verify_chunk_cap(M) == M) &&
-                muse::try_launch_muse_gqa16<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc, attn, M, kv_pos,
+                muse::try_launch_muse_gqa16<Q8>(queue, a.gqa_splitk_ws, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc, attn, M, kv_pos,
                                                 h.h_local, h.kv_local, D, scale, w.plan.window, meta,
                                                 lossless ? muse::Schedule::Serial : muse::Schedule::Wide))
                 return;
             if (meta) {
-                muse::launch_muse_gqa_tree<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
+                muse::launch_muse_gqa_tree<Q8>(queue, a.gqa_splitk_ws, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
                     attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window, *meta);
                 return;
             }
@@ -4869,16 +4871,19 @@ private:
                 kv_pos + 1 >= 128) {
                 if (M <= kVerifyChunkMax) {
                     if (launch_gqa_splitk_if_applicable<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
-                                                            attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window))
+                                                            attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window,
+                                                            a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats()))
                         return;
                 } else {
                     const int step0 = 8;
                     if (launch_gqa_splitk_if_applicable<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
-                                                            attn, step0, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window)) {
+                                                            attn, step0, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window,
+                                                            a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats())) {
                         const size_t off = size_t(step0) * h.q_dim_loc;
                         if (!launch_gqa_splitk_if_applicable<Q8>(queue, a.q + off, w.keys, w.values, w.k_q8, w.k_sc,
                                                                  w.v_q8, w.v_sc, attn + off, M - step0, kv_pos + step0,
-                                                                 h.h_local, h.kv_local, D, scale, w.plan.window))
+                                                                 h.h_local, h.kv_local, D, scale, w.plan.window,
+                                                                 a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats()))
                             throw std::logic_error("Muse: second linear split-K chunk unexpectedly declined");
                         return;
                     }
@@ -4888,17 +4893,17 @@ private:
                 const size_t off = size_t(m) * h.q_dim_loc;
                 launch_gqa_attn_impl<Q8>(queue, a.q + off, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
                                          attn + off, rows, kv_pos + m, h.h_local, h.kv_local, D, scale,
-                                         w.plan.window);
+                                         w.plan.window, nullptr, 0, &a.gqa_splitk_ws);
             }
         };
         prof.span("attention");
 #ifndef B70_XE_LPG
         if (lfp4) {
-            if (multi) muse::fp4kv::launch_muse_gqa16_wide_fp4(queue, a.q, fp4, *global_fp4_, attn, *multi, h.h_local, h.kv_local, D, scale);
+            if (multi) muse::fp4kv::launch_muse_gqa16_wide_fp4(queue, a.gqa_splitk_ws, a.q, fp4, *global_fp4_, attn, *multi, h.h_local, h.kv_local, D, scale);
             else attend_fp4();
         } else if (multi) {
-            if (lq8) muse::launch_muse_gqa16_wide<true>(queue, a.q, slices, attn, *multi, h.h_local, h.kv_local, D, scale);
-            else muse::launch_muse_gqa16_wide<false>(queue, a.q, slices, attn, *multi, h.h_local, h.kv_local, D, scale);
+            if (lq8) muse::launch_muse_gqa16_wide<true>(queue, a.gqa_splitk_ws, a.q, slices, attn, *multi, h.h_local, h.kv_local, D, scale);
+            else muse::launch_muse_gqa16_wide<false>(queue, a.gqa_splitk_ws, a.q, slices, attn, *multi, h.h_local, h.kv_local, D, scale);
         } else
 #endif
         if (lq8) attend.template operator()<true>();

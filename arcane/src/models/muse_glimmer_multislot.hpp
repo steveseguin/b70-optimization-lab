@@ -586,7 +586,7 @@ struct MuseGqa16WideMergeKernel {
 
 // Q and out [rows, n_heads, 128]. Two launches for all rows of the table, whatever their lengths. Throws before it submits.
 template <bool Q8_KV, int NSG = 16>
-inline void launch_muse_gqa16_wide(sycl::queue& q, const float* Q, const WideKv& kv, float* out, const WideSlotTable& t,
+inline void launch_muse_gqa16_wide(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const WideKv& kv, float* out, const WideSlotTable& t,
                                    int n_heads, int n_kv_heads, int head_dim, float scale) {
     if (!q.is_in_order()) throw std::invalid_argument("Muse gqa16_wide needs an in-order queue");
     if (!Q || !out || !wide_kv_ok<Q8_KV>(kv)) throw std::invalid_argument("Muse gqa16_wide: buffer");
@@ -608,7 +608,7 @@ inline void launch_muse_gqa16_wide(sycl::queue& q, const float* Q, const WideKv&
         if (size_t(t.row_split_off[m]) != sum) throw std::invalid_argument("Muse gqa16_wide: slot table");
     if (sum != size_t(t.total_splits)) throw std::invalid_argument("Muse gqa16_wide: slot table");
 
-    float* const po = detail::gqa_splitk_scratch_pool().acquire(q, t.scratch_floats(n_heads));
+    float* const po = splitk_ws.ensure(q, t.scratch_floats(n_heads));
     float* const ms = po + size_t(t.total_splits) * n_heads * 128;
     using Part = MuseGqa16WidePartKernel<Q8_KV, NSG>;
     prof_emit(q.submit([&](sycl::handler& h) {
