@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -20,7 +21,11 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -108,7 +113,12 @@ struct Registrar {
 
 std::string temp_dir() {
     static std::string dir = []() {
-        const auto p = fs::temp_directory_path() / ("arcane_voice_test_" + std::to_string(::getpid()));
+#ifdef _WIN32
+        const auto pid = ::_getpid();
+#else
+        const auto pid = ::getpid();
+#endif
+        const auto p = fs::temp_directory_path() / ("arcane_voice_test_" + std::to_string(pid));
         fs::create_directories(p);
         return p.string();
     }();
@@ -763,6 +773,28 @@ TEST_CASE(weights_safetensors_typed_views_roundtrip) {
     } // st destroyed here — TensorView keeps fd alive via shared_ptr
     CHECK(saved_view.read_f32().size() == 12);
     CHECK_NEAR(saved_view.read_f32()[5], -3.5f + 5 * 0.75, 1e-6);
+}
+
+TEST_CASE(weights_shared_file_concurrent_positional_reads) {
+    const auto p = make_synthetic_safetensors(temp_dir() + "/mixed shapes \xe9\x9f\xb3.safetensors");
+    std::vector<weights::TensorView> views;
+    {
+        weights::SafeTensorsFile st(p);
+        for (const auto* name : {"w_i8", "w_f16", "w_u8", "w_f32"}) views.push_back(st.tensor(name));
+    }
+    std::vector<std::vector<uint8_t>> expected;
+    for (const auto& view : views) expected.push_back(view.read_raw());
+    std::vector<std::future<bool>> workers;
+    for (size_t i = 0; i < views.size(); ++i) {
+        workers.push_back(std::async(std::launch::async, [&, i] {
+            for (size_t n = 0; n < 128; ++n) {
+                const auto idx = (i + n) % views.size();
+                if (views[idx].read_raw() != expected[idx]) return false;
+            }
+            return true;
+        }));
+    }
+    for (auto& worker : workers) CHECK(worker.get());
 }
 
 TEST_CASE(weights_rejects_truncated_and_corrupt_files) {

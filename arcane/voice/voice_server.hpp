@@ -1,6 +1,6 @@
 #pragma once
 // arcane/voice/voice_server.hpp
-// Pure-POSIX, zero-third-party-dependency C++20 HTTP/1.1 + RFC 6455 WebSocket server
+// Zero-third-party-dependency C++20 HTTP/1.1 + RFC 6455 WebSocket server
 // exposing the six Arcane Voice interface hooks:
 //   GET  /health
 //   GET  /v1/audio/voices            (alias /audio/voices)
@@ -8,7 +8,7 @@
 //   POST /v1/audio/transcriptions    (alias /audio/transcriptions)
 //   WS   /v1/audio/transcriptions/stream
 // plus Pairing-token auth, exact-origin CORS / PNA, DNS-rebinding Host guard and DoS caps.
-// Uses only C++20 stdlib, POSIX sockets/poll/fcntl and local arcane/voice headers.
+// Uses only C++20 stdlib, native sockets and local arcane/voice headers.
 
 #include <algorithm>
 #include <array>
@@ -32,17 +32,10 @@
 #include <utility>
 #include <vector>
 
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
+#include "voice_socket.hpp"
+#ifdef _WIN32
+#include "win_token.hpp"
+#endif
 
 #include "audio_io.hpp"
 #include "g2p_en.hpp"
@@ -563,7 +556,7 @@ inline const char* reason_phrase(int status) {
     }
 }
 
-inline bool send_all(int fd, const void* data, size_t n, int timeout_ms = kWriteTimeoutMs) {
+inline bool send_all(net::Socket fd, const void* data, size_t n, int timeout_ms = kWriteTimeoutMs) {
     const auto* p = static_cast<const uint8_t*>(data);
     size_t off = 0;
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -571,17 +564,17 @@ inline bool send_all(int fd, const void* data, size_t n, int timeout_ms = kWrite
         const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
         if (rem <= 0) return false;
         pollfd pfd{fd, POLLOUT, 0};
-        const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem, 10000)));
-        if (pr < 0) { if (errno == EINTR) continue; return false; }
-        if (pr == 0) continue;
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+        const int pr = net::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem, net::io_wait_ms)));
+        if (pr < 0) { if (net::interrupted()) continue; return false; }
+        if (pr == 0 && !net::probe_after_timeout) continue;
+        if (pfd.revents & net::write_errors) return false;
 #ifdef MSG_DONTWAIT
-        const int sflags = MSG_NOSIGNAL | MSG_DONTWAIT;
+        const int sflags = net::send_flags | MSG_DONTWAIT;
 #else
-        const int sflags = MSG_NOSIGNAL;
+        const int sflags = net::send_flags;
 #endif
-        const ssize_t s = ::send(fd, p + off, n - off, sflags);
-        if (s < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return false; }
+        const auto s = net::send(fd, p + off, n - off, sflags);
+        if (s < 0) { if (net::retry_io()) continue; return false; }
         if (s == 0) return false;
         off += static_cast<size_t>(s);
     }
@@ -589,22 +582,22 @@ inline bool send_all(int fd, const void* data, size_t n, int timeout_ms = kWrite
 }
 
 // Reads up to n bytes into buf (at least 1 byte). Returns number of bytes read (0 on timeout/EOF/err).
-inline size_t recv_chunk(int fd, uint8_t* buf, size_t n, Clock::time_point deadline) {
+inline size_t recv_chunk(net::Socket fd, uint8_t* buf, size_t n, Clock::time_point deadline) {
     for (;;) {
         const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
         if (rem <= 0) return 0;
         pollfd pfd{fd, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem, 10000)));
-        if (pr < 0) { if (errno == EINTR) continue; return 0; }
-        if (pr == 0) continue;
-        const ssize_t r = ::recv(fd, buf, n, 0);
-        if (r < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; return 0; }
+        const int pr = net::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(rem, net::io_wait_ms)));
+        if (pr < 0) { if (net::interrupted()) continue; return 0; }
+        if (pr == 0 && !net::probe_after_timeout) continue;
+        const auto r = net::recv(fd, buf, n, 0);
+        if (r < 0) { if (net::retry_io()) continue; return 0; }
         if (r == 0) return 0;
         return static_cast<size_t>(r);
     }
 }
 
-inline bool recv_exact(int fd, uint8_t* buf, size_t n) {
+inline bool recv_exact(net::Socket fd, uint8_t* buf, size_t n) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(kReadTimeoutMs);
     size_t off = 0;
     while (off < n) {
@@ -690,37 +683,43 @@ public:
         if (::getaddrinfo(cfg_.host.c_str(), port_str, &hints, &res) != 0 || res == nullptr) {
             throw std::runtime_error("cannot resolve bind host: " + cfg_.host);
         }
-        int fd = -1;
+        net::Socket fd = net::invalid;
         for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
 #ifdef SOCK_CLOEXEC
             fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
 #else
             fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 #endif
-            if (fd < 0) continue;
+            if (fd == net::invalid) continue;
+#ifdef _WIN32
+            // Windows SO_REUSEADDR can steal a live listener's address.
+            bool opt_ok = ::SetHandleInformation(reinterpret_cast<HANDLE>(fd), HANDLE_FLAG_INHERIT, 0) &&
+                          net::option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
             ::fcntl(fd, F_SETFD, FD_CLOEXEC);
-            int one = 1;
-            bool opt_ok = ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0;
+            bool opt_ok = net::option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
             if (opt_ok && ai->ai_family == AF_INET6) {
-                int off_v6 = 0;
-                opt_ok = ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off_v6, sizeof(off_v6)) == 0;
+                opt_ok = net::option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0);
             }
-            if (opt_ok && ::bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && ::listen(fd, 128) == 0) break;
-            ::close(fd);
-            fd = -1;
+            if (opt_ok && ::bind(fd, ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen)) == 0 && ::listen(fd, 128) == 0) break;
+            net::close(fd);
+            fd = net::invalid;
         }
         ::freeaddrinfo(res);
-        if (fd < 0) throw std::runtime_error("failed to bind/listen on " + cfg_.host);
+        if (fd == net::invalid) throw std::runtime_error("failed to bind/listen on " + cfg_.host);
+#ifndef _WIN32
         const int lfl = ::fcntl(fd, F_GETFL, 0);
         if (lfl < 0 || ::fcntl(fd, F_SETFL, lfl | O_NONBLOCK) != 0) {
-            ::close(fd);
+            net::close(fd);
             throw std::runtime_error("fcntl(O_NONBLOCK) failed on listen socket");
         }
 
+#endif
         sockaddr_storage ss{};
         socklen_t slen = sizeof(ss);
         if (::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &slen) != 0) {
-            ::close(fd);
+            net::close(fd);
             throw std::runtime_error("getsockname failed");
         }
         uint16_t bound_port_local = 0;
@@ -745,37 +744,42 @@ public:
             }
             if (::inet_ntop(AF_INET6, &a, ip_buf, sizeof(ip_buf)) != nullptr) bound_ip_local = ip_buf;
         } else {
-            ::close(fd);
+            net::close(fd);
             throw std::runtime_error("unexpected bound socket family");
         }
         bound_ip_ = std::move(bound_ip_local);
 
+#ifdef _WIN32
+        if (!accept_wait_.start(fd)) {
+            net::close(fd);
+            accept_wait_.reset();
+            throw std::runtime_error("cannot create Windows listener events");
+        }
+#else
         int pfd[2];
 #if defined(__linux__) && defined(O_CLOEXEC)
         if (::pipe2(pfd, O_CLOEXEC | O_NONBLOCK) != 0) {
 #else
         if (::pipe(pfd) != 0) {
 #endif
-            ::close(fd);
+            net::close(fd);
             throw std::runtime_error("pipe failed");
         }
         for (int p : pfd) {
             ::fcntl(p, F_SETFD, FD_CLOEXEC);
             ::fcntl(p, F_SETFL, O_NONBLOCK);
         }
-        listen_fd_ = fd;
         wake_r_ = pfd[0];
         wake_w_ = pfd[1];
+#endif
+        listen_fd_ = fd;
         stopping_.store(false, std::memory_order_release);
         try {
             accept_thread_ = std::thread([this] { accept_loop(); });
         } catch (...) {
             started_ = false;
             bound_port_.store(0, std::memory_order_release);
-            ::close(listen_fd_);
-            ::close(wake_r_);
-            ::close(wake_w_);
-            listen_fd_ = wake_r_ = wake_w_ = -1;
+            close_listener();
             stopping_.store(true, std::memory_order_release);
             throw;
         }
@@ -808,7 +812,11 @@ public:
             tts_stopping_ = true;
         }
         tts_cv_.notify_all();
+#ifdef _WIN32
+        accept_wait_.stop();
+#else
         if (wake_w_ >= 0) { const char b = 'x'; (void)!::write(wake_w_, &b, 1); }
+#endif
 
         std::thread accept_th = std::move(accept_thread_);
         lk.unlock();
@@ -831,7 +839,7 @@ public:
         if (accept_th.joinable()) accept_th.join();
         {
             std::lock_guard<std::mutex> lk(workers_mu_);
-            for (int fd : active_fds_) ::shutdown(fd, SHUT_RDWR);
+            for (net::Socket fd : active_fds_) ::shutdown(fd, net::both);
         }
         std::vector<std::unique_ptr<WorkerEntry>> workers;
         {
@@ -848,9 +856,7 @@ public:
         }
         {
             std::lock_guard<std::mutex> llk(lifecycle_mu_);
-            if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
-            if (wake_r_ >= 0) { ::close(wake_r_); wake_r_ = -1; }
-            if (wake_w_ >= 0) { ::close(wake_w_); wake_w_ = -1; }
+            close_listener();
         }
     }
 
@@ -871,6 +877,9 @@ public:
 private:
     // ---------------- Token loading & constant-time auth ----------------
     static std::string read_token_file(const std::string& path) {
+#ifdef _WIN32
+        const std::string data = win::read_private_file(path);
+#else
         struct FdGuard {
             int fd;
             ~FdGuard() { if (fd >= 0) ::close(fd); }
@@ -893,6 +902,7 @@ private:
             data.append(buf, static_cast<size_t>(r));
             if (data.size() > 64 * 1024) throw std::runtime_error("--auth-token-file too large");
         }
+#endif
         const std::string_view trimmed = detail::trim_view(data);
         if (trimmed.empty()) throw std::runtime_error("--auth-token-file is empty");
         return std::string(trimmed);
@@ -1025,7 +1035,7 @@ private:
         }
     }
 
-    bool write_http_response(int fd, const detail::HttpRequest& req, detail::HttpResponse resp) const {
+    bool write_http_response(net::Socket fd, const detail::HttpRequest& req, detail::HttpResponse resp) const {
         apply_cors(req, resp);
         const bool is_head = req.method == "HEAD";
         const bool no_body = resp.status == 204;
@@ -1059,7 +1069,7 @@ private:
     // ---------------- Socket read / header parsing ----------------
     // Returns 0 on parsed request, -1 on clean EOF or idle timeout with zero bytes (no response),
     // and 1 when error_status holds an HTTP error status to send before closing.
-    int read_http_headers(int fd, std::string& leftover, detail::HttpRequest& req, int& error_status) {
+    int read_http_headers(net::Socket fd, std::string& leftover, detail::HttpRequest& req, int& error_status) {
         size_t scan_from = 0;
         size_t hend = std::string::npos;
         const auto deadline = Clock::now() + std::chrono::milliseconds(kReadTimeoutMs);
@@ -1166,7 +1176,7 @@ private:
         return 0;
     }
 
-    bool read_body(int fd, std::string& leftover, size_t content_length, std::string& out) const {
+    bool read_body(net::Socket fd, std::string& leftover, size_t content_length, std::string& out) const {
         out.clear();
         out.reserve(std::min(content_length, size_t(65536)));
         if (!leftover.empty()) {
@@ -1303,13 +1313,13 @@ private:
         if (!req_id.empty()) resp.set("X-Arcane-Request-Id", req_id);
     }
 
-    bool client_disconnected(int fd) const {
+    bool client_disconnected(net::Socket fd) const {
         if (stopping_.load(std::memory_order_acquire)) return true;
         // Half-close (SHUT_WR) by the client is NOT a barge-in: only hard close/error disconnects.
         pollfd pfd{fd, 0, 0};
-        const int r = ::poll(&pfd, 1, 0);
-        if (r < 0) return errno != EINTR;
-        return r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+        const int r = net::poll(&pfd, 1, 0);
+        if (r < 0) return !net::interrupted();
+        return r > 0 && (pfd.revents & net::write_errors) != 0;
     }
 
     // Splits input into sentence-sized strings for incremental PCM streaming.
@@ -1340,7 +1350,7 @@ private:
 
     // Non-streaming or chunked PCM streaming synthesis. For streaming, returns true when the
     // streaming response (or abort) was fully handled on fd directly (caller must close fd).
-    bool handle_speech(int fd, const detail::HttpRequest& req, detail::HttpResponse& resp, bool& raw_streamed) {
+    bool handle_speech(net::Socket fd, const detail::HttpRequest& req, detail::HttpResponse& resp, bool& raw_streamed) {
         raw_streamed = false;
         if (tts_ == nullptr || g2p_ == nullptr) {
             resp.set_error(503, "tts not loaded");
@@ -1464,7 +1474,7 @@ private:
                 return true;
             }
             const double first_synth_ms = std::chrono::duration<double, std::milli>(Clock::now() - first_t0).count();
-            if (first_res.samples.empty()) { ::shutdown(fd, SHUT_RDWR); raw_streamed = true; return true; }
+            if (first_res.samples.empty()) { ::shutdown(fd, net::both); raw_streamed = true; return true; }
 
             // HTTP/1.0 clients must not receive chunked encoding: stream close-delimited PCM.
             std::string hdr = http10
@@ -1504,20 +1514,20 @@ private:
             raw_streamed = true;
             {
                 const auto pcm = encode_pcm16_le(first_res.samples);
-                if (!send_chunk_bytes(pcm.data(), pcm.size())) { ::shutdown(fd, SHUT_RDWR); return true; }
+                if (!send_chunk_bytes(pcm.data(), pcm.size())) { ::shutdown(fd, net::both); return true; }
             }
             for (size_t idx = 1; idx < all_ids.size(); ++idx) {
                 // Barge-in guard before EVERY synthesize_ids chunk (POLLHUP/POLLERR/stop; SHUT_WR is fine).
-                if (client_disconnected(fd)) { ::shutdown(fd, SHUT_RDWR); return true; }
+                if (client_disconnected(fd)) { ::shutdown(fd, net::both); return true; }
                 tts::SynthResult r;
                 try {
                     r = tts_->synthesize_ids(all_ids[idx], voice, sopt);
                 } catch (const std::exception&) {
-                    ::shutdown(fd, SHUT_RDWR);
+                    ::shutdown(fd, net::both);
                     return true;
                 }
                 const auto pcm = encode_pcm16_le(r.samples);
-                if (!send_chunk_bytes(pcm.data(), pcm.size())) { ::shutdown(fd, SHUT_RDWR); return true; }
+                if (!send_chunk_bytes(pcm.data(), pcm.size())) { ::shutdown(fd, net::both); return true; }
             }
             if (!http10) (void)detail::send_all(fd, "0\r\n\r\n", 5);
             return true;
@@ -1952,7 +1962,7 @@ private:
     // ---------------- WebSocket session ----------------
     class WsSession {
     public:
-        WsSession(int fd, stt::WhisperSTT* stt, const vad::SileroV5Runner* vad_tmpl)
+        WsSession(net::Socket fd, stt::WhisperSTT* stt, const vad::SileroV5Runner* vad_tmpl)
             : fd_(fd), stt_(stt), vad_tmpl_(vad_tmpl) {
             rebuild_vad_or_throw();
         }
@@ -2093,7 +2103,7 @@ private:
             if (!detail::send_all(fd_, frame.data(), frame.size())) {
                 // A partial frame on the wire desyncs the stream: abort the session immediately.
                 write_failed_.store(true, std::memory_order_release);
-                ::shutdown(fd_, SHUT_RDWR);
+                ::shutdown(fd_, net::both);
             }
         }
 
@@ -2121,7 +2131,7 @@ private:
             uint8_t body[2] = {static_cast<uint8_t>(code >> 8), static_cast<uint8_t>(code & 0xFF)};
             std::vector<uint8_t> f = encode_ws_frame(0x8, body, 2);
             detail::send_all(fd_, f.data(), f.size(), 2000);
-            ::shutdown(fd_, SHUT_WR);
+            ::shutdown(fd_, net::write_side);
         }
 
         void echo_close_and_finish(const uint8_t* data, size_t n) {
@@ -2132,7 +2142,7 @@ private:
             }
             std::vector<uint8_t> f = encode_ws_frame(0x8, data, n);
             detail::send_all(fd_, f.data(), f.size(), 2000);
-            ::shutdown(fd_, SHUT_WR);
+            ::shutdown(fd_, net::write_side);
         }
 
         std::unique_ptr<stt::StreamingVadStt> make_vad(const stt::StreamingConfig& cfg) {
@@ -2434,7 +2444,7 @@ private:
             }
         }
 
-        int fd_;
+        net::Socket fd_;
         stt::WhisperSTT* stt_;
         const vad::SileroV5Runner* vad_tmpl_;
         std::mutex send_mu_;
@@ -2494,24 +2504,45 @@ private:
         for (auto& w : finished) if (w->t.joinable()) w->t.join();
     }
 
+    void close_listener() {
+        net::close(listen_fd_);
+        listen_fd_ = net::invalid;
+#ifdef _WIN32
+        accept_wait_.reset();
+#else
+        ::close(wake_r_);
+        ::close(wake_w_);
+        wake_r_ = wake_w_ = -1;
+#endif
+    }
+
     void accept_loop() {
         for (;;) {
             if (stopping_.load(std::memory_order_acquire)) break;
+#ifdef _WIN32
+            if (!accept_wait_.ready(listen_fd_) || stopping_.load(std::memory_order_acquire)) break;
+#else
             pollfd fds[2] = {{listen_fd_, POLLIN, 0}, {wake_r_, POLLIN, 0}};
             const int pr = ::poll(fds, 2, -1);
             if (pr < 0) { if (errno == EINTR) continue; if (stopping_.load()) break; continue; }
             if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) break;
             if (stopping_.load(std::memory_order_acquire)) break;
             if (!(fds[0].revents & POLLIN)) continue;
+#endif
             for (;;) {
                 sockaddr_storage peer{};
                 socklen_t plen = sizeof(peer);
 #if defined(__linux__) && defined(SOCK_CLOEXEC)
-                int cfd = ::accept4(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen, SOCK_CLOEXEC);
+                net::Socket cfd = ::accept4(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen, SOCK_CLOEXEC);
 #else
-                int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen);
+                net::Socket cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &plen);
 #endif
-                if (cfd < 0) {
+                if (cfd == net::invalid) {
+#ifdef _WIN32
+                    const int err = ::WSAGetLastError();
+                    if (err == WSAEINTR || err == WSAECONNRESET || err == WSAECONNABORTED) continue;
+                    if (err == WSAEMFILE || err == WSAENOBUFS) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#else
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                     if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
@@ -2520,13 +2551,23 @@ private:
                         break;
                     }
                     if (errno == ECONNABORTED) continue;
+#endif
                     break; // listener closed on stop or fatal error
                 }
                 struct CfdGuard {
-                    int fd;
-                    ~CfdGuard() { if (fd >= 0) ::close(fd); }
+                    net::Socket fd;
+                    ~CfdGuard() { if (fd != net::invalid) net::close(fd); }
                 } cg{cfd};
                 try {
+#ifdef _WIN32
+                    // Accepted sockets inherit the listener's WSAEventSelect.
+                    // Detach it and keep nonblocking I/O for absolute deadlines.
+                    u_long nonblocking = 1;
+                    if (::WSAEventSelect(cfd, nullptr, 0) != 0 ||
+                        !::SetHandleInformation(reinterpret_cast<HANDLE>(cfd), HANDLE_FLAG_INHERIT, 0) ||
+                        ::ioctlsocket(cfd, FIONBIO, &nonblocking) != 0 ||
+                        !net::option(cfd, IPPROTO_TCP, TCP_NODELAY, 1)) continue;
+#else
                     ::fcntl(cfd, F_SETFD, FD_CLOEXEC);
                     const int cfl = ::fcntl(cfd, F_GETFL, 0);
                     if (cfl < 0 || ((cfl & O_NONBLOCK) != 0 && ::fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK) != 0)) {
@@ -2540,14 +2581,28 @@ private:
                         continue;
                     }
 
+#endif
                     reap_finished_workers();
                     {
-                        std::lock_guard<std::mutex> lk(workers_mu_);
+                        std::unique_lock<std::mutex> lk(workers_mu_);
                         if (stopping_.load(std::memory_order_acquire)) break;
                         if (http_conns_ >= cfg_.max_http_conns) {
                             static constexpr char k503[] =
                                 "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n";
-                            (void)::send(cfd, k503, sizeof(k503) - 1, MSG_NOSIGNAL);
+#ifdef _WIN32
+                            // closesocket with unread request bytes can reset the connection
+                            // before the peer receives the 503. Finish the response and drain
+                            // one bounded header read without holding the workers lock.
+                            lk.unlock();
+                            if (detail::send_all(cfd, k503, sizeof(k503) - 1, 100)) {
+                                ::shutdown(cfd, SD_SEND);
+                                uint8_t discard[kMaxHttpHeaderBytes];
+                                (void)detail::recv_chunk(cfd, discard, sizeof(discard),
+                                                         Clock::now() + std::chrono::milliseconds(15));
+                            }
+#else
+                            (void)::send(cfd, k503, sizeof(k503) - 1, net::send_flags);
+#endif
                             continue; // cg closes cfd
                         }
                         auto entry = std::make_unique<WorkerEntry>();
@@ -2567,7 +2622,7 @@ private:
                             if (!workers_.empty() && !workers_.back()->t.joinable()) workers_.pop_back();
                             throw;
                         }
-                        cg.fd = -1; // ownership transferred to worker thread
+                        cg.fd = net::invalid; // ownership transferred to worker thread
                     }
                     if (stopping_.load(std::memory_order_acquire)) break;
                 } catch (...) {
@@ -2578,7 +2633,7 @@ private:
         }
     }
 
-    void connection_entry(int fd) {
+    void connection_entry(net::Socket fd) {
         bool counted_http = true, counted_ws = false;
         try {
             std::string leftover;
@@ -2784,7 +2839,7 @@ private:
             if (counted_http) --http_conns_;
             if (counted_ws) --ws_conns_;
         }
-        ::close(fd);
+        net::close(fd);
     }
 
     ServerConfig cfg_;
@@ -2804,7 +2859,13 @@ private:
     uint64_t server_gen_ = 0;
     uint64_t stopped_gen_ = 0;
     std::atomic<bool> stopping_{false};
-    int listen_fd_ = -1, wake_r_ = -1, wake_w_ = -1;
+    net::Socket listen_fd_ = net::invalid;
+#ifdef _WIN32
+    net::Runtime winsock_;
+    net::AcceptWait accept_wait_;
+#else
+    int wake_r_ = -1, wake_w_ = -1;
+#endif
     std::atomic<uint16_t> bound_port_{0};
     bool loopback_ = true;
     std::string bound_ip_;
@@ -2816,7 +2877,7 @@ private:
     };
     std::mutex workers_mu_;
     std::vector<std::unique_ptr<WorkerEntry>> workers_;
-    std::unordered_set<int> active_fds_;
+    std::unordered_set<net::Socket> active_fds_;
     size_t http_conns_ = 0, ws_conns_ = 0;
 
     std::mutex tts_mu_;

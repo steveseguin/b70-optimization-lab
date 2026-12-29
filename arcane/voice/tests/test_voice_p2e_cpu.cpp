@@ -30,7 +30,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
-#include <unistd.h>
+#include "test_temp.hpp"
 #include <utility>
 #include <vector>
 
@@ -109,9 +109,7 @@ std::string need_file(const std::string& rel) {
 struct TempDir {
     std::string path;
     TempDir() {
-        std::string t = (fs::temp_directory_path() / "arcane_p2e_XXXXXX").string();
-        if (!::mkdtemp(t.data())) throw std::runtime_error("mkdtemp failed");
-        path = t;
+        path = voice_test_temp("arcane_p2e_");
     }
     ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
 };

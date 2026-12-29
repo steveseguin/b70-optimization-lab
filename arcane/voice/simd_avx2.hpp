@@ -14,10 +14,20 @@
 #include <stdexcept>
 #include <vector>
 
-#if defined(__x86_64__) && !defined(ARCANE_VOICE_NO_AVX2)
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(ARCANE_VOICE_NO_AVX2)
 #define ARCANE_VOICE_SIMD_X86 1
 #include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+// cl emits explicit intrinsics without /arch:AVX2. Keep them out of the
+// baseline entry points, including when the linker runs code generation.
+#define ARCANE_VOICE_TARGET_AVX2 __declspec(noinline)
+#else
 #define ARCANE_VOICE_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
+#endif
 #else
 #define ARCANE_VOICE_SIMD_X86 0
 #define ARCANE_VOICE_TARGET_AVX2
@@ -381,7 +391,12 @@ ARCANE_VOICE_TARGET_AVX2 inline void f32_to_f16(const float* src, uint16_t* dst,
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
         __m256 v = _mm256_loadu_ps(src + i);
+#if defined(_MSC_VER) && !defined(__clang__)
+        // F16C ignores bits 7:3. cl diagnoses _MM_FROUND_NO_EXC as out of range.
+        __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+#else
         __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+#endif
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h);
     }
     for (; i < n; ++i) dst[i] = f32_to_f16_bits_scalar(src[i]);
@@ -638,9 +653,21 @@ ARCANE_VOICE_TARGET_AVX2 inline void snake_f32(const float* x, float* y, size_t 
 inline bool has_avx2_fma_f16c() {
 #if ARCANE_VOICE_SIMD_X86
     static const bool supported = []() {
+#if defined(_MSC_VER)
+        int regs[4]{};
+        __cpuid(regs, 0);
+        if (regs[0] < 7) return false;
+        __cpuidex(regs, 1, 0);
+        // FMA, OSXSAVE, AVX and F16C. XGETBV is safe only after OSXSAVE.
+        constexpr int required = (1 << 12) | (1 << 27) | (1 << 28) | (1 << 29);
+        if ((regs[2] & required) != required || (_xgetbv(0) & 6) != 6) return false;
+        __cpuidex(regs, 7, 0);
+        return (regs[1] & (1 << 5)) != 0;
+#else
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
                __builtin_cpu_supports("f16c");
+#endif
     }();
     return supported;
 #else

@@ -25,7 +25,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
+#include "test_temp.hpp"
 #include <vector>
 
 #include "../audio_io.hpp"
@@ -104,9 +104,7 @@ std::string need_file(const std::string& rel) {
 struct TempDir {
     std::string path;
     TempDir() {
-        std::string t = (fs::temp_directory_path() / "arcane_p2d_XXXXXX").string();
-        if (!::mkdtemp(t.data())) throw std::runtime_error("mkdtemp failed");
-        path = t;
+        path = voice_test_temp("arcane_p2d_");
     }
     ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
 };

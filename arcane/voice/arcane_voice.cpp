@@ -19,8 +19,10 @@
 #include <string_view>
 #include <vector>
 
+#ifndef _WIN32
 #include <pthread.h>
 #include <unistd.h>
+#endif
 
 #include "audio_io.hpp"
 #include "g2p_en.hpp"
@@ -32,6 +34,43 @@
 namespace {
 
 using namespace arcane::voice;
+
+#ifdef _WIN32
+// The console callback runs on a separate Windows thread. Signal the serving
+// thread, which owns the models and joins the HTTP workers before returning.
+struct ConsoleStop {
+    static const win::Handle requested, stopped;
+    static BOOL WINAPI control(DWORD reason) {
+        if (reason != CTRL_C_EVENT && reason != CTRL_BREAK_EVENT && reason != CTRL_CLOSE_EVENT) return FALSE;
+        ::SetEvent(requested.fd);
+        // Windows terminates a closing console process when its handler returns.
+        if (reason == CTRL_CLOSE_EVENT) ::WaitForSingleObject(stopped.fd, 4000);
+        return TRUE;
+    }
+    ConsoleStop() {
+        if (!requested.fd || !stopped.fd || !::SetConsoleCtrlHandler(control, TRUE))
+            throw std::runtime_error("cannot install console shutdown handler");
+    }
+    void wait() const {
+        if (::WaitForSingleObject(requested.fd, INFINITE) != WAIT_OBJECT_0)
+            throw std::runtime_error("console shutdown wait failed");
+    }
+    ~ConsoleStop() {
+        ::SetEvent(stopped.fd);
+        ::SetConsoleCtrlHandler(control, FALSE);
+    }
+};
+const win::Handle ConsoleStop::requested(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+const win::Handle ConsoleStop::stopped(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+
+std::string windows_weights_dir() {
+    std::wstring exe(32768, L'\0');
+    const DWORD count = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    if (!count || count >= exe.size()) throw std::runtime_error("could not locate voice executable");
+    exe.resize(count);
+    return (std::filesystem::path(exe).parent_path() / "voice-data").string();
+}
+#endif
 using Clock = std::chrono::steady_clock;
 
 constexpr const char* kDefaultText = "Hello world, this is Arcane Voice running completely bare metal.";
@@ -46,7 +85,11 @@ struct Args {
     bool serve = false, allow_private_network = false;
     std::string text, in, out, dict;
     std::string voice = "af_heart";
+#ifdef _WIN32
+    std::string weights_dir = windows_weights_dir();
+#else
     std::string weights_dir = "/mnt/raid-models/models/voice";
+#endif
     std::string host = "127.0.0.1", cors_origins, auth_token_file;
     int port = 0;
     size_t max_ws_sessions = 4, max_tts_queue = 8, stt_threads = 6, tts_threads = 6;
@@ -65,13 +108,22 @@ void print_usage(std::FILE* f) {
         "  --tts                 synthesize --text to --out as 24 kHz PCM16 WAV\n"
         "  --stt                 transcribe --in FILE.wav (English); with --text, also report the word error rate\n"
         "  --verify              check the staged weights end to end; exit status 1 on failure\n"
+#ifdef _WIN32
+        "  --serve               run HTTP/1.1 + WebSocket server until Ctrl+C or Ctrl+Break\n\n"
+#else
         "  --serve               run HTTP/1.1 + WebSocket server until SIGINT/SIGTERM\n\n"
+#endif
         "Server options (--serve):\n"
         "  --host HOST           bind host, default 127.0.0.1\n"
         "  --port N              bind port (0 = ephemeral), default 0\n"
         "  --cors-origins LIST   comma-separated exact origins or '*'\n"
         "  --allow-private-network  allow Private Network Access (needs explicit --cors-origins)\n"
+#ifdef _WIN32
+        "  --auth-token-file F   private file for this user, SYSTEM and Administrators only\n"
+        "                        (or ARCANE_STUDIO_TOKEN env)\n"
+#else
         "  --auth-token-file F   0600 token file (or ARCANE_STUDIO_TOKEN env)\n"
+#endif
         "  --max-ws-sessions N   max concurrent WebSocket sessions, default 4\n"
         "  --max-tts-queue N     max queued TTS requests, default 8\n"
         "  --stt-threads N       Whisper worker threads in --serve, default 6\n"
@@ -82,7 +134,11 @@ void print_usage(std::FILE* f) {
         "  --out FILE.wav        output audio for --tts\n"
         "  --voice NAME          af_heart (default), af_bella, am_adam\n"
         "  --speed X             0.25 to 4.0, default 1.0\n"
+#ifdef _WIN32
+        "  --weights-dir DIR     default voice-data beside arcane-voice.exe\n"
+#else
         "  --weights-dir DIR     default /mnt/raid-models/models/voice\n"
+#endif
         "  --dict FILE.tsv       custom pronunciations (word<TAB>ARPAbet or IPA)\n"
         "  --threads N           default: half the logical CPUs, up to 16\n"
         "  --seed N              excitation noise seed, default 0\n"
@@ -514,6 +570,9 @@ int main(int argc, char** argv) {
                 throw UsageError(e.what());
             }
 
+#ifdef _WIN32
+            ConsoleStop stop;
+#else
             // Block SIGINT/SIGTERM in the main thread BEFORE loading any models or spawning
             // worker/accept threads so every thread inherits a blocked mask and signals are
             // consumed synchronously via sigwait() (no async signal handler races).
@@ -531,6 +590,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("sigaction(SIGPIPE) failed");
             }
 
+#endif
             g2p::G2P g = load_g2p(a);
             Args ka = a;
             ka.threads = a.tts_threads;
@@ -553,11 +613,16 @@ int main(int argc, char** argv) {
             std::printf("listening: %s\n", srv.url().c_str());
             std::fflush(stdout);
 
+#ifdef _WIN32
+            stop.wait();
+            srv.stop();
+#else
             int sig = 0;
             int sr;
             do { sr = ::sigwait(&sig_set, &sig); } while (sr == EINTR);
             srv.stop();
             if (sr != 0) throw std::runtime_error("sigwait failed: " + std::string(std::strerror(sr)));
+#endif
             return 0;
         }
         g2p::G2P g;

@@ -53,7 +53,9 @@ namespace detail {
 inline constexpr double kPi = 3.14159265358979323846;
 
 inline void cpu_relax() noexcept {
-#if defined(__x86_64__)
+#if defined(_MSC_VER) && defined(_M_X64)
+    _mm_pause();
+#elif defined(__x86_64__)
     __builtin_ia32_pause();
 #endif
 }
