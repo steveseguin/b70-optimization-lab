@@ -623,6 +623,23 @@ public:
             const double x = static_cast<double>(i) / 4096.0;
             win_table_[i] = audio_detail::bessel_i0(beta_ * std::sqrt(std::max(0.0, 1.0 - x * x))) / i0_beta;
         }
+        // Integer and half-integer steps have only one or two exact phases
+        // (48/24 kHz to 16 kHz, for example). Cache the original double taps
+        // and their ordered sums for the lifetime of this resampler.
+        if ((uint64_t{in_sr_} * 2) % out_sr_ == 0) {
+            const size_t phases = in_sr_ % out_sr_ == 0 ? 1 : 2;
+            phase_taps_.reserve(phases * (2 * radius_ + 1));
+            const auto r = static_cast<long long>(radius_);
+            for (size_t phase = 0; phase < phases; ++phase) {
+                for (long long j = -r; j <= r; ++j) {
+                    const double x = static_cast<double>(j) - 0.5 * static_cast<double>(phase);
+                    const double kx = x * cutoff_;
+                    const double h = audio_detail::sinc_pi(kx) * cutoff_ * window_at(std::abs(x) / static_cast<double>(radius_));
+                    phase_taps_.push_back(h);
+                    phase_sums_[phase] += h;
+                }
+            }
+        }
         // buf_ holds stream samples starting at absolute index origin_ (initially 0).
     }
 
@@ -703,13 +720,31 @@ private:
             }
             double acc = 0.0;
             double wsum = 0.0;
-            for (long long j = -static_cast<long long>(radius_); j <= static_cast<long long>(radius_); ++j) {
-                const double x = static_cast<double>(center + j) - t;
-                const double kx = x * cutoff_;
-                const double h = audio_detail::sinc_pi(kx) * cutoff_ * window_at(std::abs(x) / static_cast<double>(radius_));
-                const double s = static_cast<double>(sample_at(center + j));
-                acc += h * s;
-                wsum += h;
+            // Below 2^52 both the half steps and all center+j integers are
+            // exactly representable. Retain the original formula beyond it.
+            if (!phase_taps_.empty() && t < 0x1p52) {
+                const size_t phase = t == static_cast<double>(center) ? 0 : 1;
+                const size_t width = 2 * radius_ + 1;
+                const double* taps = phase_taps_.data() + phase * width;
+                const long long first = center - static_cast<long long>(radius_);
+                const long long rel = first - static_cast<long long>(origin_);
+                if (rel >= 0 && static_cast<size_t>(rel) + width <= buf_.size()) {
+                    const float* samples = buf_.data() + rel;
+                    for (size_t k = 0; k < width; ++k) acc += taps[k] * static_cast<double>(samples[k]);
+                } else {
+                    for (size_t k = 0; k < width; ++k)
+                        acc += taps[k] * static_cast<double>(sample_at(first + static_cast<long long>(k)));
+                }
+                wsum = phase_sums_[phase];
+            } else {
+                for (long long j = -static_cast<long long>(radius_); j <= static_cast<long long>(radius_); ++j) {
+                    const double x = static_cast<double>(center + j) - t;
+                    const double kx = x * cutoff_;
+                    const double h = audio_detail::sinc_pi(kx) * cutoff_ * window_at(std::abs(x) / static_cast<double>(radius_));
+                    const double s = static_cast<double>(sample_at(center + j));
+                    acc += h * s;
+                    wsum += h;
+                }
             }
             const double val = (std::abs(wsum) > 1e-12) ? (acc / wsum) : 0.0;
             out.push_back(static_cast<float>(val));
@@ -730,6 +765,8 @@ private:
     size_t radius_;
     double beta_, step_, cutoff_;
     std::vector<double> win_table_;
+    std::vector<double> phase_taps_;
+    std::array<double, 2> phase_sums_{};
     std::vector<float> buf_;
     size_t origin_ = 0; // absolute stream index of buf_[0]
     uint64_t total_in_fed_ = 0;

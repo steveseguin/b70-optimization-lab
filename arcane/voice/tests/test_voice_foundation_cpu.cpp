@@ -350,6 +350,90 @@ TEST_CASE(resample_linear_dc_and_length) {
     CHECK(resample_linear(dc, 16000, 16000) == dc);
 }
 
+// Independent pre-cache formula. Keep both sums in the original left-to-right
+// order and include every zero-padded tap in the normalization.
+std::vector<float> reference_kaiser(const std::vector<float>& input, uint32_t src, uint32_t dst,
+                                    size_t radius, double beta, double scale) {
+    const double step = static_cast<double>(src) / dst;
+    const double cutoff = scale * std::min(1.0, static_cast<double>(dst) / src);
+    std::vector<double> window(4097);
+    for (size_t i = 0; i < window.size(); ++i) {
+        const double x = static_cast<double>(i) / 4096.0;
+        window[i] = audio_detail::bessel_i0(beta * std::sqrt(std::max(0.0, 1.0 - x * x))) /
+                    audio_detail::bessel_i0(beta);
+    }
+    const auto at = [&](double x) {
+        if (!(x >= 0.0 && x < 1.0)) return 0.0;
+        const double f = x * 4096.0;
+        const size_t i = static_cast<size_t>(f);
+        return window[i] + (f - static_cast<double>(i)) * (window[i + 1] - window[i]);
+    };
+    std::vector<float> out(static_cast<size_t>(std::llround(static_cast<double>(input.size()) * dst / src)));
+    for (size_t i = 0; i < out.size(); ++i) {
+        const double t = static_cast<double>(i) * step;
+        const auto center = static_cast<long long>(std::floor(t));
+        double acc = 0.0, wsum = 0.0;
+        for (long long j = -static_cast<long long>(radius); j <= static_cast<long long>(radius); ++j) {
+            const long long index = center + j;
+            const double x = static_cast<double>(index) - t;
+            const double h = audio_detail::sinc_pi(x * cutoff) * cutoff * at(std::abs(x) / static_cast<double>(radius));
+            const double s = index >= 0 && static_cast<size_t>(index) < input.size() ? input[static_cast<size_t>(index)] : 0.0f;
+            acc += h * s;
+            wsum += h;
+        }
+        out[i] = static_cast<float>(std::abs(wsum) > 1e-12 ? acc / wsum : 0.0);
+    }
+    return out;
+}
+
+TEST_CASE(kaiser_exact_taps_match_uncached_stream_and_flush) {
+    struct Case { uint32_t src, dst; size_t radius; double beta, scale; };
+    const Case cases[] = {
+        {24000, 16000, 32, 8.6, 0.9}, {48000, 16000, 32, 8.6, 0.9},
+        {24000, 16000, 13, 0.0, 1.0}, {48000, 16000, 37, 12.5, 0.83},
+        {8000, 16000, 1, 8.6, 0.9}, {16000, 16000, 8, 50.0, 0.75},
+        {44100, 16000, 32, 8.6, 0.9}, {16000, 24000, 19, 8.6, 0.9},
+    };
+    std::mt19937 rng(7357);
+    std::vector<float> input(4099);
+    for (float& v : input) v = static_cast<float>(static_cast<int>(rng() & 65535) - 32768) / 32768.0f;
+    input.front() = -1.0f;
+    input.back() = 1.0f;
+    for (const auto& c : cases) {
+        const auto expected = reference_kaiser(input, c.src, c.dst, c.radius, c.beta, c.scale);
+        KaiserResampler rs(c.src, c.dst, c.radius, c.beta, c.scale);
+        const double step = static_cast<double>(c.src) / c.dst;
+        for (bool chunked : {false, true}) {
+            rs.reset();
+            size_t consumed = 0, produced = 0;
+            auto check = [&](const std::vector<float>& part) {
+                CHECK(produced + part.size() <= expected.size());
+                CHECK_MSG(part.empty() || std::memcmp(part.data(), expected.data() + produced,
+                                                      part.size() * sizeof(float)) == 0,
+                          "Kaiser bit mismatch at output block " << produced << " for " << c.src << " -> " << c.dst);
+                produced += part.size();
+            };
+            while (consumed < input.size()) {
+                const auto n = chunked ? std::min<size_t>(1 + rng() % 117, input.size() - consumed) : input.size();
+                check(rs.push(input.data() + consumed, n));
+                consumed += n;
+                CHECK(std::floor(static_cast<double>(produced) * step) + c.radius >= consumed);
+                if (produced) CHECK(std::floor(static_cast<double>(produced - 1) * step) + c.radius < consumed);
+            }
+            check(rs.flush());
+            CHECK(produced == expected.size() && rs.flush().empty());
+        }
+        // Reset mid-stream discards both history and the fractional position.
+        rs.reset();
+        (void)rs.push(input.data(), 97);
+        rs.reset();
+        CHECK(rs.push(input.data(), 1).empty());
+        const auto tiny = rs.flush();
+        const auto ref = reference_kaiser({input[0]}, c.src, c.dst, c.radius, c.beta, c.scale);
+        CHECK(tiny.size() == ref.size() && (tiny.empty() || std::memcmp(tiny.data(), ref.data(), tiny.size() * sizeof(float)) == 0));
+    }
+}
+
 TEST_CASE(resample_kaiser_sinc_tone_preservation_and_streaming) {
     struct Case { uint32_t in_sr, out_sr; double freq; };
     const Case cases[] = {
