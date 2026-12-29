@@ -1,11 +1,11 @@
 // Raw Muse I-quant projection qualification on Windows Xe-LPG.
-// Check real GGUF rows, an incomplete subgroup batch and either side of the M=8 tile.
+// Check real GGUF rows, an incomplete subgroup batch and all prompt tile tails.
 #if !defined(_WIN32) || !defined(B70_XE_LPG)
 #error "Windows Xe-LPG probe only"
 #endif
 #include "device.hpp"
 #include "gguf.hpp"
-#include "iquant_lut_cache.hpp"
+#include "xe_lpg_muse.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -63,12 +63,11 @@ void check(sycl::queue& q, const TensorInfo& t) {
     Buffer<float> input(q,x.size()), output(q,n*9+2*guard);
     q.memcpy(w.p,raw,n*stride);
     q.memcpy(input.p,x.data(),x.size()*sizeof(float)).wait_and_throw();
-    const auto* lut = iq::device_lut(q);
-    if (!lut) throw std::runtime_error("no device LUT");
-    for (int m:{1,8,9}) {
+    const DevWeight weight{.ptr=w.p, .type=t.type, .N=n, .K=k, .nbytes=n*stride};
+    for (int m:{1,2,3,4,5,6,7,8,9}) {
         std::vector<float> y(n*9+2*guard,-99999.f);
         q.memcpy(output.p,y.data(),y.size()*sizeof(float));
-        if (!try_launch_iquant_gemm(q,lut,Type,w.p,input.p,output.p+guard,n,k,m))
+        if (!xe_lpg_muse::try_iquant(q,weight,input.p,output.p+guard,m))
             throw std::runtime_error("launch refused");
         q.memcpy(y.data(),output.p,y.size()*sizeof(float)).wait_and_throw();
         for (int i=0; i<int(y.size()); ++i) {
@@ -82,7 +81,7 @@ void check(sycl::queue& q, const TensorInfo& t) {
             }
         }
     }
-    std::printf("PASS %s %s K=%d N=%d M=1,8,9\n",t.name.c_str(),ggml_type_name(Type),k,n);
+    std::printf("PASS %s %s K=%d N=%d M=1..9\n",t.name.c_str(),ggml_type_name(Type),k,n);
 }
 } // namespace
 
