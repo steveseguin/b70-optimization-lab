@@ -7,6 +7,7 @@
 #include "dense_graph.hpp"
 #include "dense_prefix_ckpt.hpp"
 #include "gemma4_graph.hpp"   // Issue #385: also the Xe-LPG dense Gemma 4 path
+#include "other_models_wide_cache_api.hpp"
 
 #include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
 
@@ -141,6 +142,25 @@ void engine_apply_xebit4_int8_prefill(QualityMode m) {
     set_xebit4_int8_prefill_enabled(xebit4_int8_prefill_for_mode(m));
 }
 #endif
+
+// ---- Wave-P2A: the slot fork behind b70_engine's FK. Not on Xe-LPG, and the pack ABI has no hook for it.
+bool other_supports_fork_slot_kv(const ModelGraphBase* g) noexcept {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    if (const auto* dense = dynamic_cast<const DenseGraph*>(g)) return dense->supports_fork_slot_kv();
+    if (const auto* gemma = dynamic_cast<const Gemma4Graph*>(g)) return gemma->supports_fork_slot_kv();
+#endif
+    (void)g;
+    return false;
+}
+
+bool other_fork_slot_kv(ModelGraphBase* g, int src_slot, int n_pos, const int* dst_slots, int n_dst, bool copy_swa_tail) {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    if (auto* dense = dynamic_cast<DenseGraph*>(g)) return dense->fork_slot_kv(src_slot, n_pos, dst_slots, n_dst, copy_swa_tail);
+    if (auto* gemma = dynamic_cast<Gemma4Graph*>(g)) return gemma->fork_slot_kv(src_slot, n_pos, dst_slots, n_dst, copy_swa_tail);
+#endif
+    (void)g; (void)src_slot; (void)n_pos; (void)dst_slots; (void)n_dst; (void)copy_swa_tail;
+    return false;
+}
 
 // ---- Wave-18N (Issue #416): the DenseGraph behind b70_engine's PC save|load (runtime/dense_prefix_ckpt.hpp).
 static_assert(DenseGraph::kCkptFlagEsimdHcUp == pckpt::kFlagEsimdHcUp &&

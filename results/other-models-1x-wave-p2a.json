@@ -1,0 +1,95 @@
+{
+  "wave": "Wave-P2A",
+  "title": "Other-Models (Dense/Gemma4) Batched Single-Launch fork_slot_kv + WC/WN + FK",
+  "date_utc": "2026-12-29",
+  "base_commit": "15c68e1263",
+  "upstream_rebased_over": "b914fdd817",
+  "models": {
+    "opus": "impl",
+    "kimi": "none(track-b-p2b)",
+    "astra": "r1+r2+r3-xhigh-audit(PASS)",
+    "carbon": "scout+r1+r2-audit"
+  },
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "scope": [
+    "arcane/src/models/other_models_wide_cache_api.hpp",
+    "arcane/src/models/dense_graph.hpp",
+    "arcane/src/models/gemma4_graph.hpp",
+    "arcane/src/models/other_models_tu.cpp",
+    "arcane/tools/b70_engine.cpp",
+    "arcane/tests/test_other_fork_kv_cpu.cpp",
+    "playbook/PATTERNS.md"
+  ],
+  "binary": {
+    "sha256": "762729616df091e724ece11e35c7dda56be6663dc4b673d37c18196d44f73a4d",
+    "backup_p1b_sha256": "7ce0cec1e5acaffc8e3a5cf4c979d38cffe70ddec061a423594667242bd2bdb9",
+    "installed": [
+      "/home/steve/llm-optimizations/arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "symlink": "/home/steve/llm-optimizations/arcane/build/arcane -> b70_engine"
+  },
+  "zeinfo": {
+    "images": 71,
+    "images_delta": 0,
+    "kernels": 6423,
+    "kernels_delta": 2,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 17,
+    "private_delta": 0,
+    "thread_buffer_kernels": 42,
+    "thread_buffer_delta": 0,
+    "new_or_changed": []
+  },
+  "env_check": {
+    "ok": true,
+    "scanned": 65,
+    "total_env_headers": 22,
+    "mutable_sites": 7,
+    "violations": [],
+    "stale_allowlist": []
+  },
+  "tests": {
+    "icpx_syntax_only": ["PASS_XE2", "PASS_LPG", "PASS_DYN", "PASS_MAIN"],
+    "test_other_fork_kv_cpu": {"passed": 96528, "failed": 0}
+  },
+  "audits": {
+    "carbon_r1": {"id": "adb915ce", "p0": 0, "p1": 0, "p2": 6, "verdict": "PASS"},
+    "astra_r1": {"task": "task-23157", "p0": 0, "p1": 4, "p2": 5, "verdict": "FAIL"},
+    "carbon_r2": {"id": "ab36c56e", "p0": 0, "p1": 1, "p2": 4, "verdict": "FAIL"},
+    "astra_r2": {"task": "task-23208", "p0": 0, "p1": 1, "p2": 2, "verdict": "FAIL"},
+    "astra_r3": {"task": "task-23257", "p0": 0, "p1": 0, "p2": 1, "verdict": "PASS"}
+  },
+  "live_card0_smoke": {
+    "model": "/mnt/raid-models/models/unsloth--Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf",
+    "mode": "lossless",
+    "kv": "f16",
+    "slots": 8,
+    "ctx": 4096,
+    "cap": {
+      "fork_kv": "1",
+      "slot_chunk": "1",
+      "wide_mask": "1",
+      "cancel": "1",
+      "json_schema": "1"
+    },
+    "shared_n_pos": 80,
+    "shared_wc_ms": 73.85,
+    "fk_first_ms": 1.43,
+    "fk_warm_ms": 0.41,
+    "refusal_checks_ok": true,
+    "refusal_count": 7,
+    "all_slots_match_s0": true,
+    "s0_matches_serial": true,
+    "distinct_8lang_outputs": 8,
+    "fanout_8lang_wc_suffix_ttft_ms": 231.62,
+    "fanout_8lang_decode_15steps_ms": 466.12,
+    "fanout_8lang_agg_tok_s": 257.45,
+    "rollback_env0_cap": "0",
+    "rollback_env0_reply": "@@ERR no_fork_kv",
+    "stderr_faults": [],
+    "journal_new_gpu_faults": 0,
+    "status": "PASS"
+  }
+}

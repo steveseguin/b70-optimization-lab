@@ -16,6 +16,7 @@
 #include "hc_glue.hpp"
 #include "dense_prefix_ckpt.hpp"
 #include "prof_step.hpp"
+#include "other_models_wide_cache_api.hpp"
 #endif
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -33,6 +35,91 @@
 
 #ifndef B70_SHARED_HOST_ONLY
 namespace b70 {
+
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+// Wave-P2A (serve `FK`), also for Gemma4Graph: rows of one slot, read once into registers and stored to every destination slot, all
+// planes in one launch. Spans and slots are read from device memory: a table in the kernel arguments, indexed at run time, would be
+// copied to private memory.
+namespace fork_kv {
+
+template <class T>
+struct ForkKvBroadcastKernel {
+    static_assert(sizeof(T) == kWideBytes || sizeof(T) == kNarrowBytes);
+    const ForkSpan* spans;
+    const uint32_t* dst_slots;
+    uint32_t n_spans, n_dst, src_slot;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<kLanes>};
+    }
+
+    static T load(const uint8_t* at) {
+        T v{};
+        std::memcpy(&v, at, sizeof(T));
+        return v;
+    }
+    static void store(uint8_t* at, T v) { std::memcpy(at, &v, sizeof(T)); }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const uint64_t group = it.get_group(0);
+        const ForkSpan* const span = spans + find_span(spans, n_spans, group);
+        uint8_t* const base = span->base;
+        const uint64_t stride = span->slot_stride, bytes = span->bytes;
+        constexpr uint64_t step = uint64_t(kLanes) * sizeof(T);
+        const uint64_t o0 = item_offset(group - span->first_group, static_cast<uint32_t>(it.get_local_id(0)), sizeof(T));
+        const uint64_t o1 = o0 + step, o2 = o1 + step, o3 = o2 + step;
+        // bytes is a multiple of sizeof(T), so an element is wholly inside the rows or wholly outside.
+        const bool b0 = o0 < bytes, b1 = o1 < bytes, b2 = o2 < bytes, b3 = o3 < bytes;
+        const uint8_t* const src = base + src_slot * stride;
+        static_assert(kItemReads == 4);
+        T v0{}, v1{}, v2{}, v3{};
+        if (b0) v0 = load(src + o0);
+        if (b1) v1 = load(src + o1);
+        if (b2) v2 = load(src + o2);
+        if (b3) v3 = load(src + o3);
+        for (uint32_t d = 0; d < n_dst; ++d) {
+            uint8_t* const dst = base + dst_slots[d] * stride;
+            if (b0) store(dst + o0, v0);
+            if (b1) store(dst + o1, v1);
+            if (b2) store(dst + o2, v2);
+            if (b3) store(dst + o3, v3);
+        }
+    }
+};
+
+inline size_t scratch_bytes(const ForkPlan& plan) noexcept { return plan.span_bytes() + kMaxDst * sizeof(uint32_t); }
+
+// Copies and waits. `scratch`: device memory of scratch_bytes(plan) that holds nothing live, so the fork allocates none.
+inline void launch(sycl::queue& q, const ForkPlan& plan, int src_slot, const int* dst_slots, int n_dst, void* scratch) {
+    if (!q.is_in_order()) throw std::invalid_argument("fork_kv::launch requires an in-order queue");
+    std::vector<uint8_t> host(scratch_bytes(plan));   // read by the copy below until the wait
+    std::copy_n(reinterpret_cast<const uint8_t*>(plan.spans.data()), plan.span_bytes(), host.data());
+    std::array<uint32_t, kMaxDst> slots{};
+    std::copy_n(dst_slots, n_dst, slots.begin());
+    std::copy_n(reinterpret_cast<const uint8_t*>(slots.data()), sizeof(slots), host.data() + plan.span_bytes());
+    auto* const spans = static_cast<const ForkSpan*>(scratch);
+    auto* const slot_table = reinterpret_cast<const uint32_t*>(spans + plan.spans.size());
+    auto run = [&]<class T>(const ForkSpan* first, uint32_t n, uint64_t groups) {
+        if (n == 0) return;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(groups) * kGroupItems, kGroupItems),
+                                 ForkKvBroadcastKernel<T>{first, slot_table, n, static_cast<uint32_t>(n_dst),
+                                                          static_cast<uint32_t>(src_slot)}));
+    };
+    try {
+        q.memcpy(scratch, host.data(), host.size());
+        run.template operator()<sycl::uint4>(spans, plan.n_wide, plan.wide_groups);
+        run.template operator()<uint16_t>(spans + plan.n_wide, plan.n_narrow, plan.narrow_groups);
+        q.wait_and_throw();
+    } catch (...) {
+        try { q.wait(); } catch (...) {}
+        throw;
+    }
+}
+
+} // namespace fork_kv
+#endif
 
 class DenseGraph final : public ModelGraph {
 public:
@@ -684,6 +771,94 @@ public:
     int max_wide_slots() const override { return wide_slots; }
     int slot_ctx_limit() const override { return slot_ctx; }
 
+    // ---- Wave-P2A: chunked prompts for one wide slot (serve `WC`) and the slot fork (serve `FK`).
+    // Xe-LPG keeps feeding its slots by W: WC has not been qualified there.
+    bool supports_slot_prefill() const noexcept override {
+#ifdef B70_XE_LPG
+        return false;
+#else
+        return wide_slots > 1;
+#endif
+    }
+    // A prompt chunk of one slot, on the kernels and with the bits of forward_chunk(). Greedy, like W. pos0 is at most the slot's
+    // length: an earlier one drops the rows from there on, and 0 starts a new sequence.
+    int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
+        if (!supports_slot_prefill()) throw std::runtime_error("slot prefill unsupported");
+        if (json_active()) throw std::invalid_argument("Dense JSON output requires a single sequence");
+        if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Dense slot prefill: slot out of range");
+        if (M < 1 || M > MAX_PREFILL_CHUNK)
+            throw std::invalid_argument("Dense slot prefill: chunks of 1.." + std::to_string(MAX_PREFILL_CHUNK) + " tokens");
+        if (pos0 < 0 || pos0 > wide_slot_len[slot] || M > slot_ctx - pos0)
+            throw std::out_of_range("Dense slot prefill: position outside the slot or the context");
+        validate_input_tokens(tokens, M);
+        // Only slot zero shares KV with serial decode. If the pass fails, the slot still holds the rows before pos0.
+        if (slot == 0) clear_serial_state();
+        wide_slot_len[slot] = pos0;
+        int32_t next = -1;
+        {
+            const SlotView view(*this, slot, pos0);
+            run_rows(tokens, M, compute_logits ? 1 : 0);
+            if (compute_logits) {
+                auto& q = devs[0].q;
+                launch_argmax(q, ranks[0].d_logits, cfg.vocab_size, ranks[0].d_argmax);
+                q.memcpy(&next, ranks[0].d_argmax, sizeof(next)).wait_and_throw();
+            }
+        }
+        wide_slot_len[slot] = pos0 + M;
+        return next;
+    }
+
+    // See other_fork_slot_kv(). There is no sliding window here, so every layer copies all n_pos rows.
+    bool supports_fork_slot_kv() const noexcept {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+        return tp == 1 && wide_slots > 1 && fork_kv_on_;
+#else
+        return false;
+#endif
+    }
+    bool fork_slot_kv(int src_slot, int n_pos, const int* dst_slots, int n_dst, bool /*copy_swa_tail*/ = true) {
+        if (!supports_fork_slot_kv()) return false;
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+        fork_kv::check_args(src_slot, n_pos, dst_slots, n_dst, wide_slots, slot_ctx, wide_slot_len.data());
+        std::vector<fork_kv::ForkPlane> planes;
+        planes.reserve(ranks[0].layers.size() * 4);
+        const size_t kv_dim = static_cast<size_t>(kv_local) * cfg.head_dim;
+        auto add = [&](void* base, size_t row_bytes) {
+            planes.push_back({base, static_cast<uint32_t>(row_bytes), static_cast<uint64_t>(row_bytes) * slot_ctx, 0u,
+                              static_cast<uint32_t>(n_pos)});
+        };
+        for (auto& lw : ranks[0].layers) {
+            if (!q8_kv) {
+                add(lw.k_f16, kv_dim * sizeof(sycl::half));
+                add(lw.v_f16, kv_dim * sizeof(sycl::half));
+            } else {
+                add(lw.k_q8, kv_dim);
+                add(lw.v_q8, kv_dim);
+                add(lw.k_sc, kv_dim / 32 * sizeof(sycl::half));
+                add(lw.v_sc, kv_dim / 32 * sizeof(sycl::half));
+            }
+        }
+        const auto plan = fork_kv::make_plan(planes);
+        // d_x holds nothing between two forwards: every one starts by writing it.
+        if (fork_kv::scratch_bytes(plan) > static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd * sizeof(float))
+            throw std::length_error("Dense slot fork: descriptors exceed the scratch");
+        if (!devs[0].q.is_in_order())
+            throw std::invalid_argument("fork_kv::launch requires an in-order queue");
+        // Nothing has changed up to here. A copy that fails leaves the destinations empty.
+        for (int i = 0; i < n_dst; ++i) {
+            wide_slot_len[dst_slots[i]] = 0;
+            if (dst_slots[i] == 0) clear_serial_state();
+        }
+        hc.invalidate();
+        fork_kv::launch(devs[0].q, plan, src_slot, dst_slots, n_dst, ranks[0].d_x);
+        for (int i = 0; i < n_dst; ++i) wide_slot_len[dst_slots[i]] = n_pos;
+        return true;
+#else
+        (void)src_slot; (void)n_pos; (void)dst_slots; (void)n_dst;
+        return false;
+#endif
+    }
+
     // ---- Wave-18N checkpoint helpers (state and the prefill hook are declared with prefill_tokens above).
     // Bits of dense_prefix_ckpt.hpp kFlag* (static_assert in other_models_tu.cpp): what can change prefill's KV bytes.
     static constexpr uint32_t kCkptFlagEsimdHcUp = 1u << 0;
@@ -748,6 +923,43 @@ public:
     bool ckpt_armed() const noexcept { return armed_ckpt_.has_value(); }
 
 private:
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    const bool fork_kv_on_ = env_flag("B70_OTHER_FORK_KV", true);   // 0: no fork_kv=1 in @@CAP, and FK is refused
+#endif
+    // While it lives, the serial path works on one slot at pos: K/V pointers at that slot's rows (kernels capture them at launch).
+    // Afterwards the serial sequence is as before, unless it was in slot 0: then prefill_slot_chunk() has dropped it, as W does.
+    struct SlotView {
+        DenseGraph& g;
+        const std::ptrdiff_t rows;
+        const int serial_pos;
+        SlotView(DenseGraph& graph, int slot, int pos)
+            : g(graph), rows(std::ptrdiff_t(slot) * graph.slot_ctx), serial_pos(graph.cur_pos) {
+            shift(rows);
+            g.cur_pos = pos;
+        }
+        ~SlotView() {
+            shift(-rows);
+            g.cur_pos = serial_pos;
+        }
+        SlotView(const SlotView&) = delete;
+        SlotView& operator=(const SlotView&) = delete;
+
+    private:
+        void shift(std::ptrdiff_t n) noexcept {
+            const std::ptrdiff_t values = n * g.kv_local * g.cfg.head_dim, scales = values / 32;
+            for (auto& rk : g.ranks) {
+                for (auto& lw : rk.layers) {
+                    if (lw.k_f16) lw.k_f16 += values;
+                    if (lw.v_f16) lw.v_f16 += values;
+                    if (lw.k_q8) lw.k_q8 += values;
+                    if (lw.v_q8) lw.v_q8 += values;
+                    if (lw.k_sc) lw.k_sc += scales;
+                    if (lw.v_sc) lw.v_sc += scales;
+                }
+            }
+        }
+    };
+
     int rope_factor_kind_ = 0;   // 0 none, 1 rope_factors_short, 2 rope_factors_long (fixed by slot_ctx at load)
 
     // PrefixCkptArmed::resume. The staged rows are reused only by an empty sequence whose prompt extends them by at
@@ -911,6 +1123,11 @@ private:
         if (!in_prefill_) validate_input_tokens(tokens, M);
         if (M > slot_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(slot_ctx) + ")");
         if (cur_pos == 0) wide_slot_len[0] = 0;  // A new serial sequence overwrites any wide prefix.
+        run_rows(tokens, M, logits_rows);
+    }
+
+    // The checked rows at cur_pos: the serial sequence, or one slot in a SlotView.
+    void run_rows(const int32_t* tokens, int M, int logits_rows) {
         // Single-sequence verify uses decode-family arithmetic through the final projection.
         // Regular multi-row prefill retains its existing dispatch.
         VerifyScope scope(logits_rows > 1 || M == 1);
@@ -1037,6 +1254,15 @@ public:
     void forward_wide_batch(
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
+        forward_wide_batch_masked(tokens, slots, pos_arr, B, nullptr, out_next_tokens);
+    }
+    // The head runs for every row or for none, so a scored row keeps the bits of W at the same B. -1 for rows that need no logits.
+    // B70_WIDE_SKIP_UNUSED_LM=0 always runs it.
+    bool supports_wide_mask() const override { return true; }
+    void forward_wide_batch_masked(
+        const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, const uint8_t* needs_logits,
+        int32_t* out_next_tokens
+    ) override {
         if (json_active()) throw std::invalid_argument("Dense JSON output requires a single sequence");
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
         if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Dense: null wide batch buffer");
@@ -1061,14 +1287,23 @@ public:
 
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];
-        ProfSection prof(q0, prof_.step);
-        prof.next("head_norm");
-        launch_rmsnorm(q0, r0.d_x, r0.output_norm, r0.d_norm, B, cfg.n_embd, cfg.rms_eps);
-        prof.next("head", r0.lm_head.nbytes);
-        launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, B);
-        prof.host("sample");
-        launch_argmax_batched(q0, r0.d_logits, B, cfg.vocab_size, r0.d_argmax);
-        q0.memcpy(out_next_tokens, r0.d_argmax, sizeof(int32_t) * B).wait_and_throw();
+        static const bool skip_unused = env_flag("B70_WIDE_SKIP_UNUSED_LM", true);
+        const bool any_needed = !needs_logits || !skip_unused ||
+                                std::any_of(needs_logits, needs_logits + B, [](uint8_t need) { return need != 0; });
+        if (any_needed) {
+            ProfSection prof(q0, prof_.step);
+            prof.next("head_norm");
+            launch_rmsnorm(q0, r0.d_x, r0.output_norm, r0.d_norm, B, cfg.n_embd, cfg.rms_eps);
+            prof.next("head", r0.lm_head.nbytes);
+            launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, B);
+            prof.host("sample");
+            launch_argmax_batched(q0, r0.d_logits, B, cfg.vocab_size, r0.d_argmax);
+            q0.memcpy(out_next_tokens, r0.d_argmax, sizeof(int32_t) * B).wait_and_throw();
+        } else {
+            q0.wait_and_throw();
+        }
+        for (int b = 0; needs_logits && b < B; ++b)
+            if (!needs_logits[b]) out_next_tokens[b] = -1;
         for (int s = 0; s < wide_slots; ++s)
             if (next_len[s]) wide_slot_len[s] = next_len[s];
     }

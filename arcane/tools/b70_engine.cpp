@@ -23,6 +23,7 @@
 #include "../src/models/dsv41_wide_cache_api.hpp"
 #include "../src/models/inkling2_wide_cache_api.hpp"
 #include "../src/models/muse_wide_cache_api.hpp"
+#include "../src/models/other_models_wide_cache_api.hpp"
 #include "../include/runtime/muse_spec_policy.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
@@ -383,7 +384,8 @@ static std::unique_ptr<b70::pckpt::Session> open_prefix_ckpt(b70::UniversalEngin
     return session;
 }
 
-static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std::vector<int32_t>& toks) {
+static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std::vector<int32_t>& toks,
+                                     size_t max_count = 0) {
     if (rest.empty()) return "empty token list";
     for (;;) {
         const size_t comma = rest.find(',');
@@ -391,6 +393,8 @@ static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std
         int t = -1;
         if (!b70::cli::parse_int(item, t) || t < 0 || t >= vocab_limit)
             return "'" + std::string(item) + "' is not a token id";
+        if (max_count > 0 && toks.size() >= max_count)
+            return "too many entries (max " + std::to_string(max_count) + ")";
         toks.push_back(t);
         if (comma == std::string_view::npos) return {};
         rest.remove_prefix(comma + 1);
@@ -446,6 +450,15 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
 #endif
         return false;
     };
+    // Wave-P2A: fork_kv=1 -> `FK <src> <n_pos> <dst,dst,...>` copies the first n_pos K/V rows of one slot to 1..16 others, which then go
+    // on at n_pos (one prompt, many translations). Dense and Gemma 4 on one card. B70_OTHER_FORK_KV=0 turns it off.
+    auto fork_kv_ok = [&]() {
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+        if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
+            return wide_ok && b70::other_supports_fork_slot_kv(eng.graph.get());
+#endif
+        return false;
+    };
     // Wave-36 (#641): WC takes <future_tokens>, and DeepSeek-V4.1 skips the blocks a cold prompt does not need yet.
     const auto env_is_zero = [](const char* name) {
         const char* v = std::getenv(name);
@@ -459,13 +472,13 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
-                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d%s\n",
+                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
                 json.supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, cancel_ok ? 1 : 0,
-                wide_sampling_ok() ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
+                wide_sampling_ok() ? 1 : 0, fork_kv_ok() ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -778,7 +791,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR" || cmd == "WS") && json.active()) {
+        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json.active()) {
             reply("@@ERR bad_sampling structured output requires single-sequence F and G");
         } else if (cmd == "WR") {
             // WR <slot> <lcp_hint> <tok,tok,...> leaves at least one row for WC.
@@ -892,6 +905,59 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 reply("@@ERR bad_sampling " + one_line(e.what()));
             }
+        } else if (cmd == "FK") {
+            // FK <src_slot> <n_pos> <dst0,dst1,...> -> "@@FKOK <n_dst> <n_pos> <ms>". The source must hold n_pos rows. A refusal
+            // changes nothing.
+            if (!fork_kv_ok()) {
+                reply("@@ERR no_fork_kv");
+                continue;
+            }
+            int src = -1, n_pos = -1;
+            std::vector<int32_t> dst;
+            std::string err;
+            if (fields.size() != 4 || !b70::cli::parse_int(fields[1], src) || !b70::cli::parse_int(fields[2], n_pos)) {
+                err = "FK expects <src_slot> <n_pos> <dst,dst,...>";
+            } else if (src < 0 || src >= eng.wide_slots) {
+                err = "slot " + std::to_string(src) + " is out of range";
+            } else if (n_pos < 1 || n_pos > eng.max_ctx) {
+                err = "n_pos must be 1..ctx";
+            } else if (const std::string perr = parse_wide_tokens(fields[3], eng.wide_slots, dst, b70::fork_kv::kMaxDst);
+                       !perr.empty()) {
+                err = "FK destinations invalid: " + perr + " (1.." + std::to_string(b70::fork_kv::kMaxDst) +
+                      " slots below " + std::to_string(eng.wide_slots) + ")";
+            }
+            if (!err.empty()) {
+                reply("@@ERR bad_wide_args " + err);
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                bool forked = false;
+                if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)   // the only one that fork_kv_ok() lets through
+                    forked = b70::other_fork_slot_kv(eng.graph.get(), src, n_pos, dst.data(), static_cast<int>(dst.size()));
+                if (!forked) {
+                    reply("@@ERR no_fork_kv");
+                    continue;
+                }
+                if (std::find(dst.begin(), dst.end(), 0) != dst.end()) {
+                    eng.cur_pos = eng.graph->current_pos();
+                    live_tokens.clear();
+                    pending_tok = -1;
+                }
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::printf("@@FKOK %zu %d %.2f\n", dst.size(), n_pos, ms);
+                std::fflush(stdout);
+            } catch (const std::invalid_argument& e) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));   // the graph checks the whole request before it changes a slot
+            } catch (const std::exception& e) {
+                failed(e);
+            }
+#endif
         } else if (cmd == "WC") {
             // Wave-14A (#128 arm B): WC <slot> <pos0> <compute_logits 0|1> <tok,tok,...> feeds one slot's
             // contiguous prompt rows [pos0, pos0 + n). Reply "@@WCOK <next|-1> <ms>".
@@ -944,7 +1010,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 if (slot == 0) {
                     eng.cur_pos = eng.graph->current_pos();
                     live_tokens.clear();
-                    pending_tok = next;
+                    // Wide prefill does not populate serial sampling_history, and Dense clears serial state:
+                    // disallow G/G2 serial continuation after WC (same contract as W/WN).
+                    pending_tok = -1;
                 }
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 std::printf("@@WCOK %d %.2f\n", next, ms);

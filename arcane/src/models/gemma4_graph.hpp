@@ -445,6 +445,10 @@ public:
     int n_layer_kv_from_start = 0;
     int cur_pos = 0;
     std::array<int, MAX_WIDE_BATCH> wide_slot_len{};
+    // Wave-P2A: a slot forked with only the tail of its sliding-window layers lacks their earlier rows, so it restarts at 0 or goes on
+    // from this position or a later one, and it is no source for a shorter or full-prefix fork. 0: every row is there. Cleared on
+    // reset(), hc_before_restore(), and whenever a slot restarts at position 0.
+    std::array<int, MAX_WIDE_BATCH> wide_slot_floor{};
 
     // devs[r] = card of rank r. Rank 0 owns lm_head, the sampler, the MTP drafter, PLE and the VMM KV; its per-rank
     // state is the plain members below, ranks 1.. live in peers (same member names, see run_layers).
@@ -1156,6 +1160,7 @@ public:
         mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
 #endif
         wide_slot_len.fill(0);
+        wide_slot_floor.fill(0);
         hc.on_reset();
         // TP > 1: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
         // apart). Drain first so no reduce still reads the buffers whose phase is being reset.
@@ -1545,11 +1550,22 @@ public:
     void hc_before_restore(int pos) {
         cur_pos = 0;
         wide_slot_len[0] = 0;
+        wide_slot_floor[0] = 0;
         ensure_vmm_kv(0, pos);
     }
     void hc_after_restore(int pos) {
         cur_pos = pos;
         wide_slot_len[0] = pos;
+        bool omitted = false;
+        for (const Layer& lw : rank_layers(0)) {
+            if (!lw.has_kv || lw.attn_skip) continue;
+            const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
+            if (swa_snapshot_row0(hc_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, pos, kv_dim) > 0) {
+                omitted = true;
+                break;
+            }
+        }
+        wide_slot_floor[0] = omitted ? pos : 0;
         if (hc_poison_mode != SwaPoisonMode::Off) hc_poison_omitted_swa(pos);
     }
     // Test mode only: fill the unsaved SWA rows [0, row0) of K and V (and both Q8_0 planes) with a deterministic
@@ -1618,6 +1634,7 @@ public:
         if (first_non_vocab(tokens, static_cast<size_t>(M)) != static_cast<size_t>(M))
             return forward_multimodal(tokens, static_cast<size_t>(M), MAX_PREFILL_CHUNK, compute_logits);
         if (M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid text chunk size");
+        if (cur_pos == 0) wide_slot_floor[0] = 0;
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
         run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
         return finish_chunk(tokens, M, M - 1, compute_logits);
@@ -1700,12 +1717,23 @@ public:
     void forward_wide_batch(
         const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, int32_t* out_next_tokens
     ) override {
+        forward_wide_batch_masked(tokens, slots, pos_arr, B, nullptr, out_next_tokens);
+    }
+    // The head runs for every row or for none, so a scored row keeps the bits of W at the same B. -1 for rows that need no logits.
+    // B70_WIDE_SKIP_UNUSED_LM=0 always runs it.
+    bool supports_wide_mask() const override { return supports_wide_batch(); }
+    void forward_wide_batch_masked(
+        const int32_t* tokens, const int32_t* slots, const int32_t* pos_arr, int B, const uint8_t* needs_logits,
+        int32_t* out_next_tokens
+    ) override {
         if (swa_ring_.active)
             throw std::runtime_error("Gemma4 wide K/V path is not supported with B70_GEMMA4_SWA_KV_RING=1");
         if (tp > 1) throw std::runtime_error("Gemma4 wide batching runs on one card (TP=" + std::to_string(tp) + ")");
         if (B <= 0 || B > wide_slots || B > MAX_BATCH) throw std::runtime_error("Invalid wide batch size");
         if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Null Gemma4 wide batch buffer");
         std::array<bool, MAX_WIDE_BATCH> seen{};
+        std::array<int, MAX_WIDE_BATCH> saved_slots{};
+        std::array<int, MAX_WIDE_BATCH> saved_pos{};
         for (int b = 0; b < B; ++b) {
             const int slot = slots[b];
             if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Gemma4 wide slot out of range");
@@ -1715,16 +1743,28 @@ public:
             if (pos < 0 || pos >= slot_ctx || pos > wide_slot_len[slot]) {
                 throw std::out_of_range("Gemma4 wide position outside valid KV prefix");
             }
+            check_slot_floor(slot, pos);
+            saved_slots[b] = slot;
+            saved_pos[b] = pos;
         }
         validate_token_ids(tokens, B, cfg.vocab_size);  // each wide row is a separate sequence
         hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
 #ifndef B70_XE_LPG
         mtp_h_valid_ = false;
 #endif
+        for (int b = 0; b < B; ++b) rewind_slot(saved_slots[b], saved_pos[b]);
         ProfStep prof_step(this, prof_decode_, B);
-        run_layers(tokens, slots, pos_arr, B, true);
+        run_layers(tokens, saved_slots.data(), saved_pos.data(), B, true);
 
         auto& q = dev.q;
+        static const bool skip_unused = env_flag("B70_WIDE_SKIP_UNUSED_LM", true);
+        if (needs_logits && skip_unused && std::none_of(needs_logits, needs_logits + B, [](uint8_t need) { return need != 0; })) {
+            q.wait_and_throw();
+            for (int b = 0; b < B; ++b) wide_slot_len[saved_slots[b]] = saved_pos[b] + 1;
+            cur_pos = wide_slot_len[0];
+            std::fill_n(out_next_tokens, B, -1);
+            return;
+        }
         launch_rmsnorm(q, d_x, output_norm, d_norm, B, cfg.n_embd, cfg.rms_eps);
         {
             Gemma4ProfSpan ps(q, active_prof_, "lm_head");
@@ -1741,8 +1781,122 @@ public:
         }
         q.memcpy(out_next_tokens, d_argmax, sizeof(int32_t) * B);
         q.wait_and_throw();
-        for (int b = 0; b < B; ++b) wide_slot_len[slots[b]] = pos_arr[b] + 1;
+        for (int b = 0; needs_logits && b < B; ++b)
+            if (!needs_logits[b]) out_next_tokens[b] = -1;
+        for (int b = 0; b < B; ++b) wide_slot_len[saved_slots[b]] = saved_pos[b] + 1;
         cur_pos = wide_slot_len[0];
+    }
+
+    // ---- Wave-P2A: chunked prompts for one wide slot (serve `WC`) and the slot fork (serve `FK`).
+    bool supports_slot_prefill() const noexcept override { return tp == 1 && wide_slots > 1 && !swa_ring_.active; }
+    // A prompt chunk of one slot, on the kernels and with the bits of forward_chunk(). Greedy, like W. pos0 is at most the slot's
+    // length: an earlier one drops the rows from there on, and 0 starts a new sequence.
+    int32_t prefill_slot_chunk(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits) override {
+        if (!supports_slot_prefill()) throw std::runtime_error("slot prefill unsupported");
+        if (json_active()) throw std::invalid_argument("Gemma4 JSON output requires a single sequence");
+        if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Gemma4 slot prefill: slot out of range");
+        if (!tokens || M < 1 || M > MAX_PREFILL_CHUNK)
+            throw std::invalid_argument("Gemma4 slot prefill: chunks of 1.." + std::to_string(MAX_PREFILL_CHUNK) + " tokens");
+        if (pos0 < 0 || pos0 > wide_slot_len[slot] || M > slot_ctx - pos0)
+            throw std::out_of_range("Gemma4 slot prefill: position outside the slot or the context");
+        check_slot_floor(slot, pos0);
+        validate_token_ids(tokens, M, cfg.vocab_size);
+        hc.invalidate();
+#ifndef B70_XE_LPG
+        mtp_h_valid_ = false;
+#endif
+        rewind_slot(slot, pos0);
+        if (slot == 0) sampling_history.clear();
+        int32_t next = -1;
+        {
+            ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
+            const SlotView view(*this, slot, pos0);
+            run_layers(tokens, nullptr, nullptr, M, false, !compute_logits && skip_kv_shared_suffix);
+            if (compute_logits) {
+                launch_rmsnorm(dev.q, d_x + static_cast<size_t>(M - 1) * cfg.n_embd, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
+                next = score_and_sample_from_d_norm();
+            } else {
+                dev.q.wait_and_throw();
+            }
+        }
+        wide_slot_len[slot] = pos0 + M;
+        cur_pos = wide_slot_len[0];
+        return next;
+    }
+
+    // See other_fork_slot_kv(). Only the layers that own K/V are copied: the others read an owner's.
+    bool supports_fork_slot_kv() const noexcept {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+        return tp == 1 && wide_slots > 1 && !swa_ring_.active && fork_kv_on_;
+#else
+        return false;
+#endif
+    }
+    bool fork_slot_kv(int src_slot, int n_pos, const int* dst_slots, int n_dst, bool copy_swa_tail = true) {
+        if (!supports_fork_slot_kv()) return false;
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+        fork_kv::check_args(src_slot, n_pos, dst_slots, n_dst, wide_slots, slot_ctx, wide_slot_len.data());
+        // The source may be a fork itself: below its floor, its sliding-window rows are missing.
+        int floor = wide_slot_floor[src_slot];
+        if (n_pos < floor)
+            throw std::invalid_argument("slot fork: slot " + std::to_string(src_slot) + " can be forked at " + std::to_string(floor) +
+                                        " positions or more, not at " + std::to_string(n_pos));
+        if (!copy_swa_tail && floor > 0)
+            throw std::invalid_argument("slot fork: slot " + std::to_string(src_slot) +
+                                        " is missing earlier sliding-window rows; cannot copy full prefix");
+        std::vector<fork_kv::ForkPlane> planes;
+        planes.reserve(static_cast<size_t>(n_layer_kv_from_start) * 4);
+        for (const Layer& lw : layers) {
+            if (!lw.has_kv) continue;
+            const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * lw.head_dim;
+            const int row0 = swa_snapshot_row0(copy_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, n_pos, kv_dim);
+            if (row0 > 0) floor = n_pos;
+            auto add = [&](void* base, size_t row_bytes) {
+                planes.push_back({base, static_cast<uint32_t>(row_bytes), static_cast<uint64_t>(row_bytes) * slot_ctx,
+                                  static_cast<uint32_t>(row0), static_cast<uint32_t>(n_pos - row0)});
+            };
+            if (!q8_kv) {
+                add(lw.k_f16, kv_dim * sizeof(sycl::half));
+                add(lw.v_f16, kv_dim * sizeof(sycl::half));
+            } else {
+                add(lw.k_q8, kv_dim);
+                add(lw.v_q8, kv_dim);
+                add(lw.k_sc, kv_dim / 32 * sizeof(sycl::half));
+                add(lw.v_sc, kv_dim / 32 * sizeof(sycl::half));
+            }
+        }
+        const auto plan = fork_kv::make_plan(planes);
+        // d_x holds nothing between two forwards: every one starts by writing it.
+        if (fork_kv::scratch_bytes(plan) > static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd * sizeof(float))
+            throw std::length_error("Gemma4 slot fork: descriptors exceed the scratch");
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!vmm_groups.empty() && n_pos > vmm_committed[src_slot])
+            throw std::invalid_argument("slot fork: the source rows are not mapped");
+#endif
+        if (!dev.q.is_in_order())
+            throw std::invalid_argument("fork_kv::launch requires an in-order queue");
+        // Map every destination first. This leaves the rows and lengths of all slots as they are, also if memory runs out.
+        for (int i = 0; i < n_dst; ++i) ensure_vmm_kv(dst_slots[i], n_pos);
+        // Nothing has changed up to here. A copy that fails leaves the destinations empty.
+        hc.invalidate();
+#ifndef B70_XE_LPG
+        mtp_h_valid_ = false;
+#endif
+        for (int i = 0; i < n_dst; ++i) {
+            rewind_slot(dst_slots[i], 0);
+            if (dst_slots[i] == 0) sampling_history.clear();
+        }
+        fork_kv::launch(dev.q, plan, src_slot, dst_slots, n_dst, d_x);
+        for (int i = 0; i < n_dst; ++i) {
+            wide_slot_len[dst_slots[i]] = n_pos;
+            wide_slot_floor[dst_slots[i]] = floor;
+        }
+        cur_pos = wide_slot_len[0];
+        return true;
+#else
+        (void)src_slot; (void)n_pos; (void)dst_slots; (void)n_dst; (void)copy_swa_tail;
+        return false;
+#endif
     }
 
     void attach_vision(const std::string& mmproj) {
@@ -2407,6 +2561,59 @@ private:
     ProfAccum prof_prefill_{"gemma4_prefill", prof_on_};
     ProfAccum prof_decode_{"gemma4_decode", prof_on_};
     ProfAccum* active_prof_ = nullptr;   // set for one forward / MTP step; run_layers and the drafter read it
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    const bool fork_kv_on_ = env_flag("B70_OTHER_FORK_KV", true);   // 0: no fork_kv=1 in @@CAP, and FK is refused
+#endif
+    int kv_slot_ = 0;   // whose K/V the serial path maps and writes; not 0 only in a SlotView
+
+    void check_slot_floor(int slot, int pos) const {
+        if (pos != 0 && pos < wide_slot_floor[slot])
+            throw std::out_of_range("Gemma4 slot " + std::to_string(slot) + " was forked at " + std::to_string(wide_slot_floor[slot]) +
+                                    " positions: it can restart at 0, not rewind to " + std::to_string(pos));
+    }
+    // Before a pass writes rows of the slot from pos on. If the pass fails, the slot still holds the rows before pos.
+    void rewind_slot(int slot, int pos) noexcept {
+        wide_slot_len[slot] = pos;
+        if (pos == 0) wide_slot_floor[slot] = 0;
+        if (slot == 0) cur_pos = pos;
+    }
+
+    // While it lives, the serial path (TP = 1) works on one slot at pos, greedily: K/V pointers at that slot's rows (kernels capture
+    // them at launch). The slots of a paged K/V plane are slot_ctx rows apart as well, see init_vmm_kv().
+    struct SlotView {
+        Gemma4Graph& g;
+        const std::ptrdiff_t rows;
+        const sampler::SamplingParams sampling;
+        SlotView(Gemma4Graph& graph, int slot, int pos)
+            : g(graph), rows(std::ptrdiff_t(slot) * graph.slot_ctx), sampling(graph.sampling_) {
+            shift(rows);
+            g.kv_slot_ = slot;
+            g.cur_pos = pos;
+            g.sampling_ = {};
+        }
+        ~SlotView() {
+            shift(-rows);
+            g.kv_slot_ = 0;
+            g.cur_pos = g.wide_slot_len[0];
+            g.sampling_ = sampling;
+        }
+        SlotView(const SlotView&) = delete;
+        SlotView& operator=(const SlotView&) = delete;
+
+    private:
+        void shift(std::ptrdiff_t n) noexcept {
+            for (Layer& lw : g.layers) {
+                const std::ptrdiff_t values = n * lw.n_kv_heads * lw.head_dim, scales = values / 32;
+                if (lw.k_f16) lw.k_f16 += values;
+                if (lw.v_f16) lw.v_f16 += values;
+                if (lw.k_q8) lw.k_q8 += values;
+                if (lw.v_q8) lw.v_q8 += values;
+                if (lw.k_sc) lw.k_sc += scales;
+                if (lw.v_sc) lw.v_sc += scales;
+            }
+        }
+    };
+
     struct ProfStep {
         Gemma4Graph* g = nullptr;
         ProfAccum* acc = nullptr;
@@ -2659,7 +2866,7 @@ private:
         if (wide) {
             for (int m = 0; m < M; ++m) ensure_vmm_kv(slots[m], pos_arr[m] + 1);
         } else {
-            ensure_vmm_kv(0, cur_pos + rows);
+            ensure_vmm_kv(kv_slot_, cur_pos + rows);
         }
         const int writer_ple_dim = n_layer_kv_from_start * cfg.n_embd_per_layer;
         const bool prefix_ple = has_ple && trim_ple_token_staging && !wide && kv_only &&
