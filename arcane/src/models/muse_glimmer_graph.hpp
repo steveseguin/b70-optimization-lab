@@ -18,9 +18,10 @@
 #include "muse_glimmer_fp4_kv.hpp"
 #include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
-#if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
-#include "xe_lpg_muse_tiles.hpp"
-#include "xe_lpg_muse_upload.hpp"
+#if defined(_WIN32) && defined(B70_XE_LPG)
+// Keep Windows dispatch separate from the B70 graph.
+// Preserve byte offsets in this file. The G31 ESIMD bitcode embeds them even for Windows-only dispatch edits.
+#include "../../windows/xe_lpg_muse.hpp"
 #endif
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
@@ -257,8 +258,8 @@ inline constexpr bool muse_matrix_type_ok(uint32_t t) noexcept {
         case GGML_IQ3_XXS: case GGML_IQ3_S: case GGML_Q2_0:
 #ifndef B70_XE_LPG
             return true;
-#else
-            return false;   // launch_gemm has no Xe-LPG kernel for them (Q2_0 runs via try_launch_iquant_gemm on BMG only)
+#elif defined(_WIN32)
+            return xe_lpg_muse::raw_iquant(t);
 #endif
         default: return false;
     }
@@ -4932,7 +4933,7 @@ private:
         }
 #endif
 #if defined(_WIN32) && defined(B70_XE_LPG)
-        // Raw block headers were checked at load. Keep small prompts and verification on their original paths.
+        if (xe_lpg_muse::try_iquant(queue, w, src, dst, M)) return;
         static const bool use_tiles = env_flag("B70_XE_LPG_MUSE_TILES", true);
         if (use_tiles && M >= 16 && !verify_mode_on() &&
             xe_lpg_muse::try_prefill<2>(queue, w, src, dst, M, uniform_q4k_, ::b70::prof_emit)) return;
