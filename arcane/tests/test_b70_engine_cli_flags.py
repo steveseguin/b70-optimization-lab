@@ -256,6 +256,65 @@ class EngineCliTest(unittest.TestCase):
                     self.assertIn(f"dflash={draft} ", proc.stdout)
                     self.assertNotIn("ERROR", proc.stderr)
 
+    def test_muse_multislot_rejects_non_greedy_sampling(self):
+        """Issue #712: Muse Phase A (--slots > 1) is greedy-only and fails before dispatch/load."""
+        env = {"TEST_DETECTED_ARCH": "muse-glimmer"}
+        non_greedy = [
+            ("--temp", "0.7"),
+            ("--temp", "0.05", "--top-p", "0.9"),
+            ("--repeat-penalty", "1.15"),
+            ("--temp", "0", "--repeat-penalty", "1.2"),
+        ]
+        for binary in (self.exe, self.dynamic_exe):
+            with self.subTest(binary=binary.name):
+                for flags in non_greedy:
+                    for slots in (2, 4, 8):
+                        with self.subTest(flags=flags, slots=slots, mode="print-dispatch"):
+                            p = self.cli("--slots", str(slots), *flags, "--print-dispatch",
+                                         code=2, env=env, binary=binary)
+                            self.assertNotIn("DISPATCH", p.stdout)
+                            self.assertIn(f"--slots {slots} (Phase A)", p.stderr)
+                            self.assertIn("greedy decoding only", p.stderr)
+                        with self.subTest(flags=flags, slots=slots, mode="serve-preload"):
+                            # fake.gguf does not exist: exit 2 with this guard proves rejection before weight load.
+                            p = self.cli("--slots", str(slots), *flags, "--serve",
+                                         code=2, env=env, binary=binary)
+                            self.assertNotIn("DISPATCH", p.stdout)
+                            self.assertIn(f"--slots {slots} (Phase A)", p.stderr)
+                            self.assertIn("greedy decoding only", p.stderr)
+
+                # Single-slot Muse (explicit --slots 1 and default slots) keeps legitimate sampling.
+                for slot_args in (("--slots", "1"), ()):
+                    p = self.cli(*slot_args, "--temp", "0.7", "--top-p", "0.9", "--print-dispatch",
+                                 env=env, binary=binary)
+                    self.assertIn("DISPATCH ", p.stdout)
+                    self.assertIn(" slots=1 ", p.stdout)
+                    self.assertNotIn("ERROR", p.stderr)
+
+                # Multi-slot Muse with default / greedy / neutral sampling stays allowed.
+                for slots in (2, 4, 8):
+                    for neutral in ((), ("--temp", "0"), ("--temp", "0", "--top-p", "1", "--repeat-penalty", "1"),
+                                    ("--temp", "0", "--repeat-penalty", "1.3", "--repeat-last-n", "0")):
+                        with self.subTest(slots=slots, neutral=neutral):
+                            p = self.cli("--slots", str(slots), *neutral, "--print-dispatch",
+                                         env=env, binary=binary)
+                            self.assertIn("DISPATCH ", p.stdout)
+                            self.assertIn(f" slots={slots} ", p.stdout)
+                            self.assertNotIn("greedy decoding only", p.stderr)
+
+                # Non-greedy sampling on other architectures is untouched by the Muse guard.
+                p = self.cli("--temp", "0.7", "--print-dispatch",
+                             env={"TEST_DETECTED_ARCH": "qwen3"}, binary=binary)
+                self.assertIn("DISPATCH ", p.stdout)
+
+        # Xe-LPG keeps its --slots 1 ceiling (most_slots = 1) before the Phase A sampling guard.
+        src = (ARCANE / "tools/b70_engine.cpp").read_text()
+        muse_block = src[src.index('\n    if (detected_arch == "muse-glimmer") {') + 1:]
+        muse_block = muse_block[:muse_block.index("    // Wave-13B: Gemma-4 tensor parallel")]
+        self.assertIn("constexpr int most_slots = 1;", muse_block)
+        self.assertLess(muse_block.index("constexpr int most_slots = 1;"),
+                        muse_block.index("supports greedy decoding only"))
+
     def test_caller_flags(self):
         planner = ast.parse((ARCANE.parent / "cli/b70_cli/planner.py").read_text())
         server = ast.parse((ARCANE / "serve/universal_server.py").read_text())

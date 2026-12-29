@@ -5509,5 +5509,172 @@ class TestVramCapPlannerWave64(unittest.TestCase):
         self.assertTrue(any("Using effective capacity 0.00 GiB" in w for w in zero["warnings"]))
 
 
+class TestMuseMultislotPlannerWave70B(unittest.TestCase):
+    """Issue #713: managed b70 exposes Muse Phase A --slots 2..8 only on capable Xe2 workers."""
+
+    LEGACY_ERR = "Architecture 'muse-glimmer' requires --slots 1; use --replicas for concurrent requests."
+    LEGACY_ELF = b"\x7fELF Architectures: muse-glimmer\nUsage: --lookup"
+    CAPABLE_ELF = (b"\x7fELF Architectures: muse-glimmer\n"
+                   b"Usage: b70_engine --model f --slots 2..8 and no --draft\x00")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.cache_dir = self.tmp / "cache"
+        self.cache_dir.mkdir()
+        self.draft_gguf = self.tmp / "drafter.gguf"
+        self.draft_gguf.write_bytes(b"draft")
+        self.model_gguf = self.tmp / "muse.gguf"
+        self.model_gguf.write_bytes(b"GGUF\x00\x00\x00\x00")
+        base = next(e for e in catalog.built_in_catalog() if e.architecture == "muse-glimmer")
+        self.entry = dataclasses.replace(base, local_path=str(self.model_gguf))
+        env_patch = mock.patch.dict(os.environ, {"B70_HOME": str(self.tmp / "home")})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for key in ("B70_UNIVERSAL_ENGINE_BIN", "B70_UNIVERSAL_ENGINE_DIR", "B70_ENGINE_DIR"):
+            os.environ.pop(key, None)
+
+    def _bundle(self, engine_bytes: bytes = CAPABLE_ELF, manifest: dict | None = None,
+                manifest_name: str = "manifest.json") -> Path:
+        root = self.tmp / "bundle"
+        (root / "bin").mkdir(parents=True, exist_ok=True)
+        (root / "serve").mkdir(parents=True, exist_ok=True)
+        engine = downloader.universal_engine_binary(root)
+        engine.write_bytes(engine_bytes)
+        (root / "serve" / "universal_server.py").write_text(
+            'ARCH = "muse-glimmer"\n'
+            'ap.add_argument("--mode")\nap.add_argument("--kv")\n'
+            'ap.add_argument("--slots")\nap.add_argument("--draft")\n'
+            'ap.add_argument("--lookup")\nap.add_argument("--vision")\n'
+            'ap.add_argument("--spec")\n',
+            encoding="utf-8",
+        )
+        for mname in ("manifest.json", "runtime-manifest.json"):
+            (root / mname).unlink(missing_ok=True)
+        if manifest is not None:
+            (root / manifest_name).write_text(json.dumps(manifest), encoding="utf-8")
+        return root
+
+    def _plan(self, root: Path, free_cards=(0, 1, 2, 3), **kwargs):
+        with mock.patch.object(planner, "find_installed_universal_engine", return_value=root):
+            return planner.B70UniversalAdapter().plan(
+                self.entry, planner.LaunchOptions(**kwargs), list(free_cards)
+            )
+
+    def _build_plan(self, root: Path, free_cards=(0, 1, 2, 3), **kwargs):
+        with mock.patch.object(planner, "find_installed_universal_engine", return_value=root):
+            return planner.build_launch_plan(
+                self.entry, planner.LaunchOptions(**kwargs), free_cards=list(free_cards)
+            )
+
+    @staticmethod
+    def _arg(cmd: list[str], flag: str) -> str:
+        return cmd[cmd.index(flag) + 1]
+
+    def test_legacy_mock_worker_still_rejected_verbatim(self):
+        root = self._bundle(self.LEGACY_ELF)
+        for slots in (2, 4, 8):
+            with self.assertRaises(ValueError) as ctx:
+                self._plan(root, slots=slots)
+            self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+        with self.assertRaises(ValueError) as ctx:
+            self._build_plan(root, slots=2)
+        self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+    def test_capable_worker_allows_slots_2_to_8_on_one_card(self):
+        root = self._bundle()
+        for slots in (2, 4, 8):
+            for kwargs in ({"slots": slots}, {"slots": slots, "gpus": 1}):
+                with self.subTest(slots=slots, kwargs=kwargs):
+                    plan = self._plan(root, free_cards=[3, 5, 6], **kwargs)
+                    self.assertEqual(plan.cards, [3])
+                    self.assertEqual(self._arg(plan.command, "--slots"), str(slots))
+                    self.assertEqual(plan.concurrency, slots)
+                    self.assertEqual(self._arg(plan.command, "--kv"), "f16")
+                    for absent in ("--draft", "--lookup", "--vision", "--mtp", "--replicas"):
+                        self.assertNotIn(absent, plan.command)
+        built = self._build_plan(root, free_cards=[2], slots=8)
+        self.assertEqual(self._arg(built.command, "--slots"), "8")
+        self.assertEqual(built.cards, [2])
+
+    def test_invalid_combinations_rejected_on_capable_worker(self):
+        root = self._bundle()
+        cases = [
+            ({"slots": 9}, "1..8"),
+            ({"slots": 32}, "1..8"),
+            ({"slots": 2, "gpus": 2}, "1 card"),
+            ({"slots": 4, "gpus": 4}, "1 card"),
+            ({"slots": 2, "cards": [0, 1]}, "1 card"),
+            ({"slots": 2, "replica_cards": "0,1"}, "1 card"),
+            ({"slots": 2, "draft": str(self.draft_gguf)}, "--draft"),
+            ({"slots": 2, "lookup": 4}, "--lookup"),
+            ({"slots": 2, "use_vision": True}, "--vision"),
+            ({"slots": 2, "prefix_cache_dir": str(self.cache_dir)}, "prefix"),
+            ({"slots": 2, "prefix_cache_dir": str(self.cache_dir), "prefix_cache_max_bytes": 4096}, "prefix"),
+            ({"slots": 2, "mtp": 2}, "MTP|Muse Glimmer"),
+            ({"slots": 2, "mtp_adaptive": True}, "MTP|Muse Glimmer"),
+            ({"slots": 2, "quality": "lossless", "kv": "q8_0"}, "kv q8_0"),
+        ]
+        for kwargs, pattern in cases:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    self._plan(root, **kwargs)
+
+    def test_kv_and_quality_constraints_preserved(self):
+        root = self._bundle()
+        for slots in (None, 4):
+            with self.assertRaisesRegex(ValueError, "kv q8_0"):
+                self._plan(root, slots=slots, quality="lossless", kv="q8_0")
+            with self.assertRaisesRegex(ValueError, "kv q8_0"):
+                self._build_plan(root, slots=slots, quality="lossless", kv="q8_0")
+            with self.assertRaises(ValueError):
+                self._build_plan(root, slots=slots, quality="lossless", kv="fp4")
+            # Non-lossless Muse keeps FP16 KV unless --kv q8_0 is explicit.
+            plan = self._plan(root, slots=slots, quality="balanced")
+            self.assertEqual(self._arg(plan.command, "--kv"), "f16")
+            q8 = self._plan(root, slots=slots, quality="balanced", kv="q8_0")
+            self.assertEqual(self._arg(q8.command, "--kv"), "q8_0")
+            self.assertEqual(self._arg(q8.command, "--mode"), "balanced")
+            lossless = self._plan(root, slots=slots, quality="lossless")
+            self.assertEqual(self._arg(lossless.command, "--kv"), "f16")
+            self.assertEqual(self._arg(lossless.command, "--mode"), "lossless")
+
+    def test_xe_lpg_worker_or_manifest_stays_slots_1(self):
+        lpg_elf = (b"\x7fELF Architectures: muse-glimmer\n"
+                   b"Arcane Xe-LPG SIMD worker Usage: --slots 2..8 and no --draft\x00")
+        root = self._bundle(lpg_elf)
+        with self.assertRaises(ValueError) as ctx:
+            self._plan(root, slots=2)
+        self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+        # Even a binary with the Phase A marker is refused if the bundle manifest marks Xe-LPG.
+        for mname, manifest in (
+            ("manifest.json", {"xe_lpg": True}),
+            ("runtime-manifest.json", {"target": "xe-lpg", "capabilities": {"muse_multislot": True}}),
+        ):
+            root = self._bundle(self.CAPABLE_ELF, manifest=manifest, manifest_name=mname)
+            with self.subTest(manifest=manifest), self.assertRaises(ValueError) as ctx:
+                self._plan(root, slots=2)
+            self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+    def test_manifest_capability_and_default_profiles(self):
+        # Manifest capability without the binary marker is honored on non-LPG workers.
+        root = self._bundle(self.LEGACY_ELF, manifest={"capabilities": {"muse_multislot": True}})
+        plan = self._plan(root, slots=3)
+        self.assertEqual(self._arg(plan.command, "--slots"), "3")
+
+        # Default slots=None and concurrent profile must stay at eff_slots=1 (never auto-opt into Phase A).
+        capable = self._bundle(self.CAPABLE_ELF)
+        for opts_kwargs in ({}, {"slots": None}, {"slots": 1},
+                            {"slots": None, "profile": "concurrent"},
+                            {"slots": None, "profile": "concurrent", "concurrency": 64}):
+            with self.subTest(opts=opts_kwargs):
+                p = self._plan(capable, free_cards=[3], **opts_kwargs)
+                self.assertEqual(p.concurrency, 1)
+                self.assertNotIn("--slots", p.command)
+                self.assertEqual(len(p.cards), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

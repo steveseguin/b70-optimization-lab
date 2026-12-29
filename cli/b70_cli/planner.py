@@ -554,6 +554,71 @@ def _engine_supports_lookup(engine_bin: Path) -> bool:
         return False
 
 
+_MUSE_MULTISLOT_MARKER = b"--slots 2..8 and no --draft"
+
+
+def _muse_manifest_is_xe_lpg(manifest: dict[str, Any]) -> bool:
+    if manifest.get("xe_lpg") is True or manifest.get("b70_xe_lpg") is True:
+        return True
+    for key in ("target", "arch_target", "backend", "profile", "platform", "variant"):
+        value = manifest.get(key)
+        if isinstance(value, str) and ("xe-lpg" in value.lower() or "xe_lpg" in value.lower()):
+            return True
+    return False
+
+
+def _muse_multislot_supported(engine_root: Path | None) -> bool:
+    """True only when the actual selected worker supports Muse Phase A --slots 2..8 on Xe2.
+
+    Wave-2AN b70_engine embeds "--slots 2..8 and no --draft" in its usage/error strings. Xe-LPG
+    builds compile that same error string while capping Muse at --slots 1, so an Xe-LPG binary
+    or manifest is always refused. A manifest capability entry also counts for non-LPG workers.
+    """
+    if engine_root is None:
+        return False
+    engine_root = Path(engine_root)
+    manifest_capable = False
+    for name in ("manifest.json", "runtime-manifest.json"):
+        mpath = engine_root / name
+        if not mpath.is_file():
+            continue
+        try:
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        if _muse_manifest_is_xe_lpg(manifest):
+            return False
+        caps = manifest.get("capabilities")
+        caps = caps if isinstance(caps, dict) else {}
+        if manifest.get("muse_multislot") is True or caps.get("muse_multislot") is True:
+            manifest_capable = True
+        for key in ("muse_max_slots", "muse_glimmer_max_slots"):
+            val = manifest.get(key)
+            if type(val) is int and 2 <= val <= 8:
+                manifest_capable = True
+
+    binary = universal_engine_binary(engine_root)
+    marker_found = False
+    try:
+        if not binary.is_file() or binary.stat().st_size == 0:
+            return manifest_capable
+        with binary.open("rb") as fh:
+            tail = b""
+            while chunk := fh.read(1024 * 1024):
+                data = tail + chunk
+                low = data.lower()
+                if b"xe-lpg" in low or b"xe_lpg" in low:
+                    return False
+                if _MUSE_MULTISLOT_MARKER in data:
+                    marker_found = True
+                tail = data[-64:]
+    except OSError:
+        return False
+    return marker_found or manifest_capable
+
+
 def _server_supports_flag(server_py: Path, flag: str) -> bool:
     if not server_py.is_file():
         return False
@@ -962,6 +1027,11 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
         if entry.architecture.lower() == DEEPSEEK41_ARCH:
             if opts.kv not in ("f16", "fp4"):
                 raise ValueError("--kv for deepseek41 must be f16 or fp4 (--kv q8_0 is not supported; fp4 requires balanced/speed)")
+        elif entry.architecture.lower() == "muse-glimmer":
+            if opts.kv not in ("f16", "q8", "q8_0"):
+                raise ValueError("--kv for muse-glimmer must be f16 or q8_0")
+            if opts.kv in ("q8", "q8_0") and opts.quality == "lossless":
+                raise ValueError("muse-glimmer --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
         elif _select_adapter(entry).name != "inkling2":
             raise ValueError("--kv overrides are supported for Inkling-2 only")
     if (opts.embed_host or opts.moe_host_gb is not None) and entry.architecture.lower() != DEEPSEEK41_ARCH:
@@ -1780,10 +1850,39 @@ class B70UniversalAdapter:
                 f"--spec sets the DeepSeek-V4.1 DSpark depth; arch='{arch_low}' uses --mtp (MTP drafters) or "
                 "--dflash-spec (Qwen4 DFlash-2)"
             )
-        if opts.slots is not None and (opts.slots < 1 or opts.slots > 32):
+        if opts.slots is not None and (type(opts.slots) is not int or opts.slots < 1 or opts.slots > 32):
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
         single_slot = arch_low in B70_UNIVERSAL_LFM_ARCHS or arch_low == "muse-glimmer"
-        if single_slot and opts.slots not in (None, 1):
+        if arch_low == "muse-glimmer" and opts.slots not in (None, 1):
+            legacy_err = f"Architecture '{arch_low}' requires --slots 1; use --replicas for concurrent requests."
+            if not 2 <= opts.slots <= 8:
+                raise ValueError(
+                    f"Muse Glimmer Phase A supports --slots 1..8 (got {opts.slots}); use --replicas for concurrent requests."
+                )
+            if not _muse_multislot_supported(find_installed_universal_engine()):
+                raise ValueError(legacy_err)
+            if opts.gpus is not None and opts.gpus != 1:
+                raise ValueError("Muse Glimmer --slots 2..8 requires 1 card per replica")
+            if draft_path is not None:
+                raise ValueError("Muse Glimmer --slots 2..8 does not support --draft; omit --draft or use --slots 1.")
+            if (opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None
+                    or opts.mtp_tau_cum is not None or opts.mtp_weights is not None):
+                raise ValueError("Muse Glimmer --slots 2..8 does not support MTP options (--mtp/--mtp-adaptive).")
+            if opts.lookup:
+                raise ValueError("Muse Glimmer --slots 2..8 does not support --lookup.")
+            if opts.use_vision is True or opts.use_vision not in (False, None, "auto"):
+                raise ValueError("Muse Glimmer --slots 2..8 does not support --vision.")
+            if opts.prefix_cache_dir or opts.prefix_cache_max_bytes is not None:
+                raise ValueError("Muse Glimmer --slots 2..8 does not support host prefix caching (--prefix-cache-dir).")
+            temp = getattr(opts, "temperature", getattr(opts, "temp", None))
+            top_p = getattr(opts, "top_p", None)
+            top_k = getattr(opts, "top_k", None)
+            min_p = getattr(opts, "min_p", None)
+            rep = getattr(opts, "repetition_penalty", None)
+            if ((temp is not None and temp > 0) or (top_p is not None and top_p != 1.0)
+                    or top_k not in (None, 0) or min_p not in (None, 0) or rep not in (None, 1)):
+                raise ValueError("Muse Glimmer --slots 2..8 supports greedy decoding only.")
+        elif single_slot and opts.slots not in (None, 1):
             raise ValueError(
                 f"Architecture '{arch_low}' requires --slots 1; use --replicas for concurrent requests."
             )
@@ -1851,15 +1950,24 @@ class B70UniversalAdapter:
                 raise ValueError("Installed Arcane bundle does not support --dflash-spec; update the B70 runtime release.")
 
         quality_warning: str | None = None
+        if arch_low == "muse-glimmer":
+            if opts.kv not in (None, "f16", "q8", "q8_0"):
+                raise ValueError(f"--kv for muse-glimmer must be f16 or q8_0 (got {opts.kv!r})")
+            if opts.kv in ("q8", "q8_0") and opts.quality == "lossless":
+                raise ValueError("muse-glimmer --kv q8_0 is not supported with lossless quality (use --quality balanced or --kv f16)")
         if opts.quality == "lossless":
             kv_arg = "f16"
             mode_arg = "lossless"
             effective_quality = "lossless"
             fidelity_badge = "LOSSLESS | FP16 KV | IEEE strict (Arcane Xe2)"
         elif arch_low == "muse-glimmer":
-            kv_arg = "f16"
             mode_arg = effective_quality = opts.quality
-            fidelity_badge = f"{mode_arg.upper()} | FP16 KV | Arcane Xe2"
+            if opts.kv in ("q8", "q8_0"):
+                kv_arg = "q8_0"
+                fidelity_badge = f"{mode_arg.upper()} | Q8_0 KV | Arcane Xe2"
+            else:
+                kv_arg = "f16"
+                fidelity_badge = f"{mode_arg.upper()} | FP16 KV | Arcane Xe2"
         elif opts.quality == "balanced":
             kv_arg = "q8"
             mode_arg = "balanced"
@@ -1958,6 +2066,8 @@ class B70UniversalAdapter:
             if (any(n not in (1, 2, 4) for n in widths) or len(set(cards)) != len(cards)
                     or any(type(c) is not int or c < 0 for c in cards)):
                 raise ValueError("Muse Glimmer needs 1, 2 or 4 distinct non-negative cards per replica")
+            if eff_slots > 1 and any(n != 1 for n in widths):
+                raise ValueError("Muse Glimmer --slots 2..8 requires 1 card per replica")
             if opts.gpus is not None and any(n != opts.gpus for n in widths):
                 raise ValueError("Muse Glimmer --gpus must match the number of cards per replica")
             muse_tp = max(widths) > 1

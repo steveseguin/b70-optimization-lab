@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.7.1-universal"
+VERSION="v2.8-universal"
 TAG=""
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"

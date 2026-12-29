@@ -2582,6 +2582,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1, or one card with --slots 2..8 and no --draft\n");
             return 2;
         }
+        // Issue #712: Phase A wide-batch decoding is greedy-only. Reject non-greedy sampling before
+        // --print-dispatch and before any weights load (single-slot Muse sampling stays supported).
+        if ((slots > 1 || requested_slots > 1) && b70::ModelGraphBase::sampling_needed(cli_sampling)) {
+            std::fprintf(stderr, "ERROR: muse-glimmer --slots %d (Phase A) supports greedy decoding only (remove sampling flags or use --slots 1)\n", slots);
+            return 2;
+        }
         // Muse keeps FP16 in every mode unless a compressed target cache was requested.
         q8_kv = kv_explicit && q8_kv;
         if (q8_kv && mode_explicit && mode_requested == b70::QualityMode::Lossless) {

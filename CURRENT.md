@@ -1,5 +1,12 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-70B — Muse Multi-Slot CLI Guards (`#712`, `#713`) + Unified Rebuild Including Wave-2AV (`b70_engine` `ccea4674`, `.ze_info` `+0/+0/+0` `new_or_changed=[]`, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=W70A kimi=W70B astra=W70A carbon=W70B
+  - playbook: no-change (Wave-70B Muse multi-slot CLI/planner guards #712 and #713)
+  - **`#712` (`arcane/tools/b70_engine.cpp`, `arcane/tests/test_b70_engine_cli_flags.py`):** Rejects non-greedy sampling (`ModelGraphBase::sampling_needed(cli_sampling)`) for Muse `--slots > 1` BEFORE `--print-dispatch` returns `0` and before weight load (exit `2`, preserving single-slot sampling, neutral flags, `B70_XE_LPG`, and other arches). Verified live on built binary (`--slots 2 --temp 0.7 --print-dispatch` → exit `2`, `--temp 0` → exit `0`).
+  - **`#713` (`cli/b70_cli/planner.py`, `cli/test_b70.py`):** Gates explicit Muse `--slots 2..8` to capable Xe2 1-card-per-replica workers (bounded ELF marker/manifest check, no draft/MTP/lookup/vision/host-prefix-cache/non-greedy, Lossless F16 preserved; legacy mock workers still raise verbatim `"requires --slots 1"`; `slots=None` and `profile="concurrent"` remain `eff_slots=1`). Carbon Pro audit `PASS` (`0/0/5`, folded `P2-5(c)` `bool` check & `P2-2` multi-replica `--cards`). Zero edits to `muse_glimmer_graph.hpp` (left `#733`/`#714` to `steve-b70s` lane).
+  - **Build, `.ze_info` & Smoke:** `make-release.sh` default `VERSION="v2.8-universal"`. Dual-installed `b70_engine` SHA `ccea4674c4e8e3b3ed05aec0b21891987b44e7a6e4a64e9f401e9944e320bfee` (`images=71 (+0), kernels=6421 (+8 Wave-2AV), spills=6 (+0), priv=19 (+0), tb=31 (+0), new_or_changed=[]`), `arcane_ltx25` `59/59` `0/0/0` (`b5f584fb...`), `arcane_minimax_h3` `56/56` `0/0/0` (`cdc3ee89...`). Card-4 solo Muse Lossless smoke: `36.92 tok/s`, `VRAM=14.32 GiB`, `PRE_FAULTS=229 POST_FAULTS=229 DIFF=0`. Tests: `cli/test_b70.py` `168` OK, `test_muse_glimmer_stage1_cpu.py` `7/7`, `test_b70_engine_cli_flags.py` `14/14`, `test_muse_w24i_vision_cli_server_cpu.py` `10/10`.
+
 - Dec 29 (UTC) **Wave-70A — Zero-GPU Validator, CLI, CI Hygiene & Site Fixes (`#737`, `#732`, `#717`, `#735`, `llms.txt:15`, PR `#736` DeepSeek Speed-Card Mismatch Fixed):**
   - models: opus=W70A kimi=W69 astra=W70A carbon=W70A
   - playbook: no-change (Wave-70A validator, CLI, CI hygiene, and site/receipt fixes)
