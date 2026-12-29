@@ -6,6 +6,9 @@
 // Bit-identical (0-ULP) to the shipped kernel: same FP16 activations, same DPAS sums over 16 K, same order of additions.
 // The shipped work-group gives K block b to thread b % 8 and adds the eight partial sums at the end; one thread forms
 // them here one after another (the running total waits in SLM). The weight stays the in-place XMX tile layout.
+#ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
+#endif
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>

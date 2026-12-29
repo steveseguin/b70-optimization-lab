@@ -145,6 +145,8 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "qwen4_wide_ctx.hpp"
 #include "qwen35_vision.hpp"
 #include "device.hpp"
+#include "iq3s_gu_stats_sink.hpp"
+#include "kernel_plan_config.hpp"
 #include "safetensors.hpp"
 #include "tp_allreduce.hpp"
 #include "tp_p2p_hc_fused.hpp"
@@ -1323,6 +1325,7 @@ public:
         // Largest safe exclusive token position across every K/V buffer for each sequence.
         std::array<int, MAX_WIDE_SLOTS> vmm_slot_committed{};
 #endif
+        GdnXmxWorkspace gdn_xmx_ws;  // chunk records of the S = 128 XMX GDN prefill, grown on first use
         unsigned reducer_phase = 0; // Both host reducers rendezvous before a phase can be used again.
         DevWeight tok_embd;
         DenseWeight lm_head;                // vocab-sharded [E, v_count]
@@ -6794,7 +6797,8 @@ private:
     static void launch_packed_dense(sycl::queue& q, const DenseWeight& w, const float* x, float* y,
                                     int n, int k, int rows, const float* bias, bool add) {
         if (n != w.N || k != w.K ||
-            !dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, w.type, w.ptr, x, y, n, k, rows, bias, add))
+            !dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, w.type, w.ptr, x, y, n, k, rows, bias, add,
+                nullptr, 0, kernel_plan::dense_dpas_plan(rows), ::b70::prof_emit))
             throw std::logic_error("Qwen4: invalid surface or shape for packed dense weight");
     }
 
@@ -8761,7 +8765,8 @@ private:
         }
         launch_gdn_step_qwen4_impl<128>(q, Q, K, V, g, beta, state, rk.d_gdn_out,
                                         M, hk_local, hv_local, hv_off, nullptr, stride,
-                                        ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k);
+                                        ssm_ring ? n_ssm_slabs : 0, rk.active_ssm_slab, final_dst, hf_v_per_k, 0u,
+                                        &rk.gdn_xmx_ws);
     }
 
     // Flattened verify rows are contiguous within each slot. Row zero is always
@@ -9597,7 +9602,7 @@ private:
             if (!replayed && S == 128) {
                 launch_gdn_step_qwen4_impl<128>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                 ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
-                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4);
+                                                nullptr, 0, 0, 0, nullptr, hf_v_per_k, row_map4, &rk.gdn_xmx_ws);
             } else if (!replayed) {
                 launch_gdn_step_qwen4_impl<64>(q, q_buf, k_buf, v_buf, g_buf, beta_buf,
                                                ssm_ptr, rk.d_gdn_out, k, hk_local, hv_local, hv_off,
@@ -10116,7 +10121,8 @@ private:
                             rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi)) {
                         (void)iquant_moe_small_m::prepare_and_launch_gate_up(
                             q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
-                            rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, 0, false);
+                            rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi, 0, false,
+                            iq3s_gu_stats_sink());
                     } else if (wide) {
                         launch_moe_gate_up_act_scalar(q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up, rk.d_cur,
                                                       rk.d_exp_ids, rk.d_moe_act, M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi);
@@ -10208,7 +10214,7 @@ private:
                                         pr->add_event(l_dn, down, exp_active_est * dn_exp_bytes * width / cfg.n_embd);
                                         pr->add_event(l_dn, reduce, 0);
                                     }
-                                });
+                                }, kernel_plan::kquant_down_plan());
                         }
                         if (layout.uses(MoeReader::Iq12)) {
                             const iq12_moe_dpas::MoeIq12ScratchM8 ws12{
@@ -10232,7 +10238,8 @@ private:
                         return kquant_moe_dpas::launch_kquant_moe_ffn_dpas_m8(
                             q, lw.w_gate_exps.type, lw.w_down_exps.type, lw.w_gate_exps.ptr, up, lw.w_down_exps.ptr,
                             rk.d_cur + row, ids, wts, p_out + row, ws,
-                            rows, eff_top_k, cfg.n_embd, l_ff, cfg.n_embd, false, e_lo, e_hi);
+                            rows, eff_top_k, cfg.n_embd, l_ff, cfg.n_embd, false, e_lo, e_hi,
+                            kernel_plan::kquant_down_plan());
                     }();
                     if (pr) {
                         const double experts = std::min<double>(l_exp, double(rows * eff_top_k) / l_ep_w);
@@ -10296,7 +10303,7 @@ private:
                             q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up_exps,
                             rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
-                            use_iq_grouped_dn ? cfg.n_embd : 0, false);
+                            use_iq_grouped_dn ? cfg.n_embd : 0, false, iq3s_gu_stats_sink());
                     }
                     try_shexp_dpas_gu(nullptr);
                     launch_iq_down(iq_plan);
@@ -10378,7 +10385,7 @@ private:
                             q, lw.w_gate_exps.type, false, lw.w_gate_exps.ptr, up_exps,
                             rk.d_cur, rk.d_exp_ids, rk.d_moe_act,
                             M, eff_top_k, l_ff, cfg.n_embd, e_lo, e_hi,
-                            use_iq_grouped_dn ? cfg.n_embd : 0, false);
+                            use_iq_grouped_dn ? cfg.n_embd : 0, false, iq3s_gu_stats_sink());
                     }
                     launch_iq_down(iq_plan);
                 } else {

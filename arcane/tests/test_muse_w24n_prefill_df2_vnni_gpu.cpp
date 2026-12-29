@@ -1,6 +1,6 @@
 // Wave-24N: host/AOT/Card-5 gate for 0x41804180u VNNI unpack, WG=128 pack,
 // generalized choose_ks, DFlash-2 p.fc (K=33280), and same_input reuse.
-#include "xe2_q4k_muse_vnni_dpas.hpp"
+#include "../src/models/xe2_q4k_muse_vnni_dpas.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>

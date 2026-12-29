@@ -49,6 +49,28 @@ SHARED_MODELS = PACK_INTERFACES | {
     MODELS + name for name in ("model_graph.hpp", "model_sampling.hpp", "model_factories.hpp")
 }
 
+# Model-private kernels demoted from include/kernels/ live in src/models/ without family filename prefixes.
+MODEL_KERNEL_OWNERS = {
+    MODELS + name: MODELS + owner
+    for owner, names in (
+        ("inkling2_tu.cpp", (
+            "xe2_swa_relpe.hpp", "xe2_swa_relpe_q8.hpp", "xe2_swa_relpe_q8_xmx.hpp", "xe2_swa_relpe_q4.hpp",
+            "xe2_inkling_ops.hpp", "xe2_inkling_wide_fast.hpp",
+        )),
+        ("qwen4_tu.cpp", (
+            "long_qsa.hpp", "xe2_qsa_decode.hpp", "router_quarters.hpp", "xe2_iquant_moe_small_m.hpp",
+            "xe2_gdn_fused.hpp", "gdn_spans.hpp", "xe2_gdn_ba_fused.hpp", "xe2_hc_dpas_m8.hpp",
+            "xe_lpg_qwen4_expert.hpp",
+        )),
+        ("muse_tu.cpp", ("xe2_q4k_muse_bf16x2_dpas.hpp", "xe2_q4k_muse_vnni_dpas.hpp")),
+        ("other_models_tu.cpp", ("xe2_f32_smalln.hpp", "xe2_gemma4_moe_esimd.hpp")),
+        ("qwen35_tu.cpp", ("xe2_ptq1.hpp", "q4_0_p_repack.hpp")),
+        ("lfm3_tu.cpp", ("xe2_q8p_gate_up_r2.hpp",)),
+        ("mla_moe_tu.cpp", ("xe2_mla_attn.hpp",)),
+    )
+    for name in names
+}
+
 # Exceptions apply to a single (consumer TU, direct includer, dependency)
 # triple. The same header reached through a second edge must still be reviewed.
 KNOWN = {
@@ -134,6 +156,15 @@ def boundary(tu: str, parent: str, child: str) -> str | None:
     if child.endswith(".cpp"):
         return "included implementation file"
     if (child.startswith(MODELS) or name.endswith("_graph.hpp")) and child not in SHARED_MODELS:
+        if child in MODEL_KERNEL_OWNERS:
+            owner = MODEL_KERNEL_OWNERS[child]
+            if tu != owner:
+                return f"cross-model include owned by {owner}"
+            bridge = (parent == "include/runtime/tp_p2p_ink.hpp"
+                      and child == MODELS + "xe2_inkling_ops.hpp")
+            if (parent.startswith("include/") and not bridge) or parent in SHARED_MODELS:
+                return "shared header imports private model code"
+            return None
         for family, prefixes in OWNERS.items():
             if any(name.startswith(prefix + "_") or name == prefix + ".hpp" for prefix in prefixes):
                 owner = MODELS + family + "_tu.cpp"

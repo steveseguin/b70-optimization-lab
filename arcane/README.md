@@ -90,7 +90,7 @@ below are engine limits for compatible shapes with enough VRAM.
 | [Qwen4](src/models/qwen4_graph.hpp) · `qwen4exp` | 35B-A3B UD-Q4_K_XL or GSQ-RCO-IQ3_S GGUF, XeBit4 or BF16 safetensors | TP 1/2/4, up to 64 plain slots or 8 with drafts | Block 40 MTP or DFlash-2 with optional DDTree. Images and video. |
 | [Inkling-2](src/models/inkling2_graph.hpp) · `inkling2`, `inkling2_loop` | Mini UD-IQ4_XS, GSQ-RCO-IQ2_S, mixed NVFP4 experts | TP 1/2/4 on one slot. [Wide](src/models/inkling2_wide.hpp) uses one card and up to 32 slots. | Single sequence supports DFlash-2, images and prefix files. Wide uses plain text decoding. |
 | [Qwen3.5 family](src/models/qwen35_graph.hpp) · `qwen35`, `qwen35moe` | Qwen3.5/3.6/3.8 and Ornith-1.5 9B or 35B-A3B, including Q4_K_M | TP 1/2/4, one slot | Embedded `nextn` or external MTP. Images and video with compatible weights. |
-| [Ternary-Bonsai](src/models/ptq10_ops.hpp) · `qwen35` | 2.5-27B with Prism rotations and PTQ1_0 | One card, one slot | Embedded MTP. Reduced-precision [XMX prefill](include/kernels/quant/xe2_ptq1.hpp) is limited to eligible lossy work. |
+| [Ternary-Bonsai](src/models/ptq10_ops.hpp) · `qwen35` | 2.5-27B with Prism rotations and PTQ1_0 | One card, one slot | Embedded MTP. Reduced-precision [XMX prefill](src/models/xe2_ptq1.hpp) is limited to eligible lossy work. |
 | [Gemma-4](src/models/gemma4_graph.hpp) · `gemma4` | 26B-A4B MoE (UD-Q8_K_XL), 12B dense, E4B with per-layer embeddings | TP 1/2/4 for compatible 26B and 12B models on one slot. E4B and wide batches use one card. | Assistant MTP and 12B `gemma4uv` images each need one slot. |
 | [MLA MoE](src/models/mla_moe_graph.hpp) · `glm4moelite`, `deepseek2` | GLM-4.7-Flash UD-Q4_K_XL, DeepSeek-Coder-V2-Lite Q4_K_M | TP 1/2/4, one slot | Absorbed-latent FlashMLA and PromptLookup. |
 | [DeepSeek-V4.1-Flash](src/models/deepseek41_graph.hpp) · `deepseek41` | 748B-A16B, including 1214 `UD-IQ2_XXS` (153.95 GiB) and `UD-Q3_K_XL` (262.92 GiB) with a separate 188.83 GiB MXFP8 Engram file. Also GSQ-RCO and AD-IQ1_M. | One slot and FP16 KV. Six B70s fit the IQ2 backbone (`--cards 0,1,2,3,4,5`). Results that stream experts are [held](../results/2026-12-19-glimmer-deepseek.md#checks) while an assisted fault is investigated. | CSA/HCA/SWA/Lightning attention, F=4 HyperConnection, NVMe Engram (`--ple`) and optional DSpark (`--spec 5`). |
@@ -99,7 +99,7 @@ below are engine limits for compatible shapes with enough VRAM.
 | [LFM](src/models/lfm3_graph.hpp) · `lfm3`, `lfm2`, `lfm2moe` | LFM3 NVFP4, LFM2/2.5 dense or MoE, LFM2-VL Q8_0 or Q2_K | One card, one slot | PromptLookup. LFM2-VL uses an `lfm2` or `lfm2v` image projector. |
 | [DenseGraph](src/models/dense_graph.hpp) · `llama`, `qwen2`, `qwen3`, `qwen3moe`, `phi3`, `minicpm5` | Llama, Qwen2/3, Qwen3 MoE, Phi3 and MiniCPM5-2B Q4_K_M | TP 1/2/4, up to 64 slots | PromptLookup on one slot. |
 
-[Arcane's FlashMLA implementation](include/kernels/attention/xe2_mla_attn.hpp)
+[Arcane's FlashMLA implementation](src/models/xe2_mla_attn.hpp)
 keeps 512 latent values and 64 rotary features per position and layer. The
 [GLM-4.7-Flash checks](../docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json)
 compare prefill and verified lookup with the reference path.
@@ -155,7 +155,7 @@ graph checks the type and dimensions of each tensor it uses.
 
 **Qwen4 safetensors export compatibility.** Even if `config.json` declares
 `Qwen4MoeForConditionalGeneration`, Arcane needs the native tensor names and
-[grouped Gated DeltaNet layout](src/models/qwen4_graph.hpp#L3550-L3606).
+[grouped Gated DeltaNet layout](src/models/qwen4_graph.hpp#L3553-L3609).
 When `quantization_config.format_version` is `"xebit_qwen4/1"`, the
 [loader](include/loaders/safetensors.hpp#L736-L780) selects XeBit4. In each
 Gated DeltaNet layer, `linear_attn.in_proj_qkv`, `linear_attn.in_proj_z` and
@@ -182,7 +182,7 @@ model directory. Arcane tries the JSON first and falls back to
 **Qwen4 wide context.** With multiple slots, Qwen4 uses dense attention.
 By default, the model's indexer top-k (usually 2,048 tokens) caps each slot.
 To try 8K per slot on builds with the
-[wide-context override](src/models/qwen4_graph.hpp#L3962-L3982), set
+[wide-context override](src/models/qwen4_graph.hpp#L3965-L3985), set
 `B70_WIDE_SLOT_CTX=8192` in the server environment and request `--ctx 8192`
 or higher. Check `slot_ctx` in the `[Qwen4Graph] Wide-batch` startup line.
 The runtime limits the override to the smallest of the requested context,

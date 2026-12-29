@@ -25,6 +25,7 @@
 // Host-safe under -DB70_SHARED_HOST_ONLY: the geometry check and the RGB file reader.
 
 #include "gguf.hpp"
+#include "kernel_plan_config.hpp"
 #include "platform.hpp"
 #include "inkling2_cache.hpp"   // ink_state::Xxh64, copy_wait, DrainOnThrow
 
@@ -713,7 +714,7 @@ public:
         const float* pixd = QKV;
         if (xmx)
             note("patch", vit_xe2::matmul(q, patch, pixd, X + C, nullptr, nullptr, C, KP, P,
-                                         false, vit_xe2::Activation::none));
+                                         false, vit_xe2::Activation::none, ::b70::vit_fast_fp16_enabled()));
         note("patch", q.submit([&](sycl::handler& hd) {
             detail::PatchEmbed k{{}, pixd, patch, pos, cls, clsp, X, wp, hp, xmx,
                                  sycl::local_accessor<float, 1>(xmx ? 1 : KP, hd)};
@@ -757,13 +758,13 @@ private:
         return v;
     }
     sycl::queue& q;
-    const bool gpu_preproc = vit_preproc::enabled();
+    const bool gpu_preproc = ::b70::kernel_plan::vit_gpu_preproc_enabled();
     std::function<void*(size_t)> alloc_rgb;
     uint8_t* d_rgb_extra = nullptr;
     // Both historical scalar layouts remain available. Exact also selects the original attention reduction.
     const bool xmx = [] {
         const char* v = std::getenv("INK_VISION_MM");
-        return vit_xe2::enabled() && (!v || !*v || std::strcmp(v, "xmx") == 0);
+        return ::b70::kernel_plan::vit_xmx_enabled() && (!v || !*v || std::strcmp(v, "xmx") == 0);
     }();
     const bool lane_per_token = [] {
         const char* v = std::getenv("INK_VISION_MM");
@@ -793,7 +794,7 @@ private:
             constexpr auto activation = EPI == detail::EPI_GELU ? vit_xe2::Activation::gelu_erf
                                                                 : vit_xe2::Activation::none;
             note("matmul", vit_xe2::matmul(q, m.w, x, y, bias, scale, m.rows, m.cols, n,
-                                          EPI == detail::EPI_RESIDUAL, activation));
+                                          EPI == detail::EPI_RESIDUAL, activation, ::b70::vit_fast_fp16_enabled()));
             return;
         }
         if (lane_per_token) {

@@ -14,11 +14,6 @@
 
 namespace b70::vit_preproc {
 
-inline bool enabled() {
-    const char* value = std::getenv("B70_VIT_GPU_PREPROC");
-    return !value || std::strcmp(value, "0") != 0;
-}
-
 // Grow only between completed encodes. Account through the same DeviceContext
 // as activations, but let the encoder release this allocation when it grows.
 class DeviceBytes {

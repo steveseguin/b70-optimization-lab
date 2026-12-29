@@ -5259,18 +5259,21 @@ private:
                 if (M <= kVerifyChunkMax) {
                     if (launch_gqa_splitk_if_applicable<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
                                                             attn, M, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window,
-                                                            a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats()))
+                                                            a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats(),
+                                                            detail::gqa_splitk_enabled(), ::b70::prof_emit))
                         return;
                 } else {
                     const int step0 = 8;
                     if (launch_gqa_splitk_if_applicable<Q8>(queue, a.q, w.keys, w.values, w.k_q8, w.k_sc, w.v_q8, w.v_sc,
                                                             attn, step0, kv_pos, h.h_local, h.kv_local, D, scale, w.plan.window,
-                                                            a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats())) {
+                                                            a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats(),
+                                                            detail::gqa_splitk_enabled(), ::b70::prof_emit)) {
                         const size_t off = size_t(step0) * h.q_dim_loc;
                         if (!launch_gqa_splitk_if_applicable<Q8>(queue, a.q + off, w.keys, w.values, w.k_q8, w.k_sc,
                                                                  w.v_q8, w.v_sc, attn + off, M - step0, kv_pos + step0,
                                                                  h.h_local, h.kv_local, D, scale, w.plan.window,
-                                                                 a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats()))
+                                                                 a.gqa_splitk_ws.data(), a.gqa_splitk_ws.capacity_floats(),
+                                                            detail::gqa_splitk_enabled(), ::b70::prof_emit))
                             throw std::logic_error("Muse: second linear split-K chunk unexpectedly declined");
                         return;
                     }

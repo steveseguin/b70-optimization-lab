@@ -9,7 +9,6 @@
 //   3. Batched SIMD16 Weight-Reusing GEMM fallback (M=2..7 or K-quants).
 //   4. Fused 3D MoE Expert GEMV/GEMM (Gate+Up+GeGLU/SwiGLU & Deterministic Weighted Down-Reduce).
 //   5. GPU Embedding Lookup (with optional scale) & Deterministic Argmax.
-
 #include "gguf.hpp"
 #include <string_view>
 
@@ -18,7 +17,8 @@
 #include "xe2_xebit4.hpp"
 #include "xe2_gguf_moe_fast.hpp"
 #include "xe2_iquant_gguf.hpp"
-
+#include "iq3s_gu_stats_sink.hpp"
+#include "kernel_plan_config.hpp"
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
@@ -10036,7 +10036,7 @@ inline void launch_gemm(
             if (M >= 1 && M <= 8 && ::b70::dispatch_m(M) <= 8) {
                 const int max_ch = ::b70::verify_chunk_cap(M, ::b70::kVerifyChunkMax);
                 if (max_ch == M) {
-                    if (try_launch_q6k_esimd_small_m(q, W, X, Y, N, K, M, bias, add_to_y)) break;
+                    if (try_launch_q6k_esimd_small_m(q, W, X, Y, N, K, M, bias, add_to_y, nullptr, kernel_plan::gguf_fast_esimd_enabled(), ::b70::prof_emit)) break;
                 } else {
                     int off = 0;
                     bool ok = true;
@@ -10044,7 +10044,7 @@ inline void launch_gemm(
                         const int ch = std::min(M - off, max_ch);
                         const float* x_p = X + static_cast<size_t>(off) * static_cast<size_t>(K);
                         float* y_p = Y + static_cast<size_t>(off) * static_cast<size_t>(N);
-                        if (!try_launch_q6k_esimd_small_m(q, W, x_p, y_p, N, K, ch, bias, add_to_y)) {
+                        if (!try_launch_q6k_esimd_small_m(q, W, x_p, y_p, N, K, ch, bias, add_to_y, nullptr, kernel_plan::gguf_fast_esimd_enabled(), ::b70::prof_emit)) {
                             ok = false;
                             break;
                         }
@@ -10910,7 +10910,7 @@ inline void launch_moe_gate_up_act_scalar(
         case GGML_IQ3_S:
             if (!try_launch_iquant_moe_gate_up_act(q, wtype, use_geglu, W_gate, W_up, X,
                                                    exp_ids, act_out, M, top_k, FF_exp, K,
-                                                   exp_lo, exp_hi)) {
+                                                   exp_lo, exp_hi, iquant_detail::iq3s_skip_nonlocal_slm_default(), iq3s_gu_stats_sink())) {
                 throw std::runtime_error("launch_moe_gate_up_act failed for I-quant type: " + std::to_string(wtype));
             }
             break;
@@ -15576,7 +15576,8 @@ inline void launch_moe_down_reduce(
         return;
     }
     if ((wtype == GGML_Q5_K || wtype == GGML_Q6_K) && M >= 1 && M <= 8 && ::b70::dispatch_m(M) <= 8 &&
-        try_launch_gguf_moe_down_esimd(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi)) {
+        try_launch_gguf_moe_down_esimd(q, wtype, W_down, act_in, exp_ids, exp_wts, out, M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi,
+                                       nullptr, kernel_plan::gguf_fast_esimd_enabled(), ::b70::prof_emit)) {
         return;
     }
     static const bool use_xmx     = env_flag("B70_XMX_PREFILL", true);

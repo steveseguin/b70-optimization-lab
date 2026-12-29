@@ -25,6 +25,7 @@
 #include "qwen4_df2_fast.hpp"
 #include "qwen4_df2_wide.hpp"
 #include "device.hpp"
+#include "kernel_plan_config.hpp"
 #include "safetensors.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_df2_attn.hpp"
@@ -3500,7 +3501,8 @@ private:
             if (lm.dense_dpas_repacked) {
                 // Keep the full head's K reduction order for both shortlist views.
                 if (!::b70::dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(
-                        q, w.type, weights, x, y, rows, E, m, nullptr, false, nullptr, w.N))
+                        q, w.type, weights, x, y, rows, E, m, nullptr, false, nullptr, w.N,
+                        ::b70::kernel_plan::dense_dpas_plan(m), ::b70::prof_emit))
                     throw std::logic_error("qdf2: invalid dense DPAS LM-head launch");
             } else if (counts) {
                 project_draft_batch(q, w.type, weights, x, y, rows, E, counts, n_items, m);

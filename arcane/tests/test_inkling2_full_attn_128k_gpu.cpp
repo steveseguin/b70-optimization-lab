@@ -1,7 +1,7 @@
 // Card-5 0-ULP parity, boundary, and 128K KV-sweep benchmark test for b70::swa_relpe::launch_attn_full.
 // Compile with Arcane's exact FP flags:
 //   -O3 -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
-#include "../include/kernels/attention/xe2_swa_relpe.hpp"
+#include "../src/models/xe2_swa_relpe.hpp"
 
 #include <algorithm>
 #include <bit>

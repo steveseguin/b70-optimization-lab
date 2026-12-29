@@ -48,7 +48,7 @@ operations to the worker. The graph advertises which optional operations it impl
   (9B dense and 35B-A3B MoE). The [MTP implementation](src/models/qwen35_mtp.hpp)
   accepts a compatible `nextn` block in the target or an external drafter. The dense
   Ternary-Bonsai-2.5-27B `PTQ1_0` path uses [Prism rotations](src/models/ptq10_ops.hpp)
-  on one card. [Ternary kernels](include/kernels/quant/xe2_ptq1.hpp) keep lossless
+  on one card. [Ternary kernels](src/models/xe2_ptq1.hpp) keep lossless
   and verification work off the optional reduced-precision XMX prefill path.
 - [**Gemma4Graph**](src/models/gemma4_graph.hpp) (`gemma4`) handles 26B-A4B MoE,
   12B dense and E4B with per-layer embeddings (PLE). It tracks local and global
@@ -57,7 +57,7 @@ operations to the worker. The graph advertises which optional operations it impl
   reads target KV. The [12B image encoder](src/models/gemma4_vision.hpp) expects `gemma4uv`.
 - [**MlaMoeGraph**](src/models/mla_moe_graph.hpp) runs GLM-4.7-Flash (`glm4moelite`)
   and DeepSeek-Coder-V2-Lite (`deepseek2`) on 1, 2 or 4 cards with one slot.
-  [Multi-head latent attention](include/kernels/attention/xe2_mla_attn.hpp) caches a
+  [Multi-head latent attention](src/models/xe2_mla_attn.hpp) caches a
   512-element latent vector and 64 rotary features per position and layer.
 - [**MuseGlimmerGraph**](src/models/muse_glimmer_graph.hpp) (`muse-glimmer`) serves
   one text sequence on one, two or four cards. It partitions output channels

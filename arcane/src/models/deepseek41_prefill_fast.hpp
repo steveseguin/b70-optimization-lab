@@ -10,6 +10,7 @@
 #endif
 #ifndef B70_SHARED_HOST_ONLY
 #include "device.hpp"
+#include "kernel_plan_config.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #ifndef B70_DSV41_Q5K_PREFILL_LIGHT
 #include "deepseek41_moe_hits.hpp"
@@ -302,7 +303,8 @@ inline bool launch_dsv41_kquant_prefill_mt(sycl::queue& q, uint32_t wtype, const
             q, wtype, W, X + size_t(first) * K, Y + size_t(first) * N, N, K, count, nullptr, false));
     });
     return row == M || dp::launch_dense_dpas_m8(q, wtype, W, X + size_t(row) * K, Y + size_t(row) * N,
-                                               N, K, M - row, nullptr, false, nullptr, N);
+                                               N, K, M - row, nullptr, false, nullptr, N,
+                                               ::b70::kernel_plan::dense_dpas_plan(M - row), ::b70::prof_emit);
 }
 
 // Each work-group stages two 16-column tiles for four 8-row panels.

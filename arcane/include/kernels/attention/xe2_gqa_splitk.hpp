@@ -6,11 +6,10 @@
 #include <limits>
 
 #ifndef B70_SHARED_HOST_ONLY
-#include "device.hpp"
+#include "prof_hook.hpp"
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <cmath>
-#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -150,14 +149,6 @@ namespace detail {
 
 inline constexpr bool gqa_splitk_supported_hd(int hd) noexcept {
     return hd == 128 || hd == 256 || hd == 512;
-}
-
-inline bool gqa_splitk_enabled() {
-    static const bool enabled = [] {
-        const char* s = std::getenv("B70_GQA_SPLITK");
-        return s == nullptr || (s[0] != '0' && s[0] != 'f' && s[0] != 'F');
-    }();
-    return enabled;
 }
 
 template <bool Q8_KV, int HD>
@@ -382,7 +373,8 @@ inline bool launch_gqa_splitk_hd(
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads,
-    float scale, int swa_window, float* split_scratch, size_t split_scratch_floats) {
+    float scale, int swa_window, float* split_scratch, size_t split_scratch_floats,
+    ProfEmitFn emit = nullptr) {
     if (!split_scratch || !Q || !out || M <= 0 || pos0 < 0 || pos0 > std::numeric_limits<int>::max() - M ||
         swa_window < 0 || n_heads <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads != 0 || !q.is_in_order())
         return false;
@@ -442,7 +434,7 @@ inline bool launch_gqa_splitk_hd(
             const size_t offset = size_t(off) * n_heads * HD;
             if (!launch_gqa_splitk_hd<Q8_KV, HD>(
                     q, Q + offset, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out + offset,
-                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window, split_scratch, cap))
+                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window, split_scratch, cap, emit))
                 return false;
             off += sub_m;
         }
@@ -455,18 +447,21 @@ inline bool launch_gqa_splitk_hd(
     float* part_ms = split_scratch + part_o_floats;
     const int gqa_ratio = n_heads / n_kv_heads;
 
-    prof_emit(q.parallel_for(
+    const sycl::event part_ev = q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * max_splits * kGqaSplitkNsg * 16, kGqaSplitkNsg * 16),
         GqaSplitKPartKernel<Q8_KV, HD>{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            part_o, part_ms, M, pos0, n_heads, n_kv_heads, gqa_ratio, max_splits, swa_window, scale}));
-    prof_emit(q.parallel_for(
+            part_o, part_ms, M, pos0, n_heads, n_kv_heads, gqa_ratio, max_splits, swa_window, scale});
+    if (emit) emit(part_ev);
+    const sycl::event merge_ev = q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * kGqaSplitkNsg * 16, kGqaSplitkNsg * 16),
-        GqaSplitKMergeKernel<HD>{part_o, part_ms, out, n_heads, max_splits}));
+        GqaSplitKMergeKernel<HD>{part_o, part_ms, out, n_heads, max_splits});
+    if (emit) emit(merge_ev);
     return true;
 }
 
 } // namespace detail
 
+// enabled: the caller's B70_GQA_SPLITK switch (::b70::detail::gqa_splitk_enabled(), runtime/kernel_plan_config.hpp).
 template <bool Q8_KV>
 bool launch_gqa_splitk_if_applicable(
     sycl::queue& q, const float* Q,
@@ -474,8 +469,9 @@ bool launch_gqa_splitk_if_applicable(
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
-    float scale, int swa_window = 0, float* split_scratch = nullptr, size_t split_scratch_floats = 0) {
-    if (!detail::gqa_splitk_enabled() || !q.is_in_order() || Q == nullptr || out == nullptr ||
+    float scale, int swa_window = 0, float* split_scratch = nullptr, size_t split_scratch_floats = 0,
+    bool enabled = true, ProfEmitFn emit = nullptr) {
+    if (!enabled || !q.is_in_order() || Q == nullptr || out == nullptr ||
         M < 1 || M > 8 || pos0 < 0 || pos0 > std::numeric_limits<int>::max() - M || pos0 + M < 128 ||
         n_heads < 1 || n_kv_heads < 1 || n_heads % n_kv_heads != 0 || swa_window < 0 ||
         !detail::gqa_splitk_supported_hd(head_dim)) return false;
@@ -490,12 +486,12 @@ bool launch_gqa_splitk_if_applicable(
     }
     if (head_dim == 128)
         return detail::launch_gqa_splitk_hd<Q8_KV, 128>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats);
+            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit);
     if (head_dim == 256)
         return detail::launch_gqa_splitk_hd<Q8_KV, 256>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats);
+            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit);
     return detail::launch_gqa_splitk_hd<Q8_KV, 512>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-        out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats);
+        out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit);
 }
 
 #endif // B70_SHARED_HOST_ONLY

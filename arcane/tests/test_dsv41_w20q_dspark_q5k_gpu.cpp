@@ -205,7 +205,8 @@ void decode(sycl::queue& q, std::mt19937& rng, int N, int K) {
     check(dp::repack_dense_to_xmx_gpu_inplace(q, GGML_Q5_K, w.p, N, K), "repack");
     Buffer<float> x(q, inputs(8*K, rng)), ref(q, 8*N), y(q, 8*N);
     auto base = [&](int m) {
-        if (!dp::launch_dense_dpas_m8(q, GGML_Q5_K, w.p, x.p, ref.p, N, K, m))
+        if (!dp::launch_dense_dpas_m8(q, GGML_Q5_K, w.p, x.p, ref.p, N, K, m, nullptr, false, nullptr, 0,
+                                      ::b70::kernel_plan::dense_dpas_plan(m), ::b70::prof_emit))
             throw std::runtime_error("Q5_K reference");
     };
     VerifyScope scope;
@@ -230,7 +231,7 @@ void decode(sycl::queue& q, std::mt19937& rng, int N, int K) {
             base(m);
             const Acc acc = compare(rows, ref.read(m*N));
             check(acc.cos >= 0.999999, "Q5_K cosine");
-            if (dp::select_cfg(GGML_Q5_K, N, K, m).wg_k == WK) check(acc.exact, "Q5_K exact split");
+            if (dp::select_cfg(GGML_Q5_K, N, K, m, verify_mode_on()).wg_k == WK) check(acc.exact, "Q5_K exact split");
             const auto [a,b] = abba(q, [&]{base(m);}, [&]{run(m);});
             std::printf("ABBA N=%d K=%d WG=%d,%d M=%d %.3f -> %.3f us %.4fx exact=%d cos=%.10f max_abs=%.8g\n",
                         N,K,WN,WK,m,a,b,a/b,acc.exact,acc.cos,acc.max_abs);
@@ -251,7 +252,8 @@ void decode(sycl::queue& q, std::mt19937& rng, int N, int K) {
             const bool ran=pf::try_launch_dsv41_q5k_decode(q,w.p,x.p,y.p,m,N,K,exact);
             check(ran==!(exact && N==25600 && m==1),"nd dispatch");
             if (!ran) {
-                check(dp::launch_dense_dpas_m8(q,GGML_Q5_K,w.p,x.p,y.p,N,K,m),"exact engram fallback");
+                check(dp::launch_dense_dpas_m8(q,GGML_Q5_K,w.p,x.p,y.p,N,K,m,nullptr,false,nullptr,0,
+                                               ::b70::kernel_plan::dense_dpas_plan(m), ::b70::prof_emit),"exact engram fallback");
             }
             const auto a=compare(y.read(m*N),ref.read(m*N));
             check(exact ? a.exact : a.cos>=0.999999,"nd parity");

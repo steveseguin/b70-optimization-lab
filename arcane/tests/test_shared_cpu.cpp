@@ -16,13 +16,13 @@
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
-#include "xe2_gdn_fused.hpp"
-#include "xe2_qsa_decode.hpp"
+#include "../src/models/xe2_gdn_fused.hpp"
+#include "../src/models/xe2_qsa_decode.hpp"
 #include "dispatch_m.hpp"
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "../tools/b70_cli_args.hpp"
-#include "xe2_inkling_ops.hpp"
+#include "../src/models/xe2_inkling_ops.hpp"
 #include "xe2_sampler.hpp"
 #include "../src/models/inkling2_vision.hpp"   // includes inkling2_cache.hpp
 

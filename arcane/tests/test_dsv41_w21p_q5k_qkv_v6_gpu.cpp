@@ -359,7 +359,8 @@ int graph_project(sycl::queue& q, const uint8_t* W, const hf* xh, const float* s
     }
     // project_dense: dsv41_fast::kquant::mt_wins(Q5_K) needs N >= 4096 and K in [2048, 4096] (never wq_a / wkv).
     check(!(N >= 4096 && K >= 2048 && K <= 4096 && M >= 16), "K-quant MT route is not expected for wq_a / wkv");
-    check(dp::launch_dense_dpas_m8(q, GGML_Q5_K, W, xf, y, N, K, M, nullptr, false, nullptr, N), "M8 DPAS route");
+    check(dp::launch_dense_dpas_m8(q, GGML_Q5_K, W, xf, y, N, K, M, nullptr, false, nullptr, N,
+                                   ::b70::kernel_plan::dense_dpas_plan(M), ::b70::prof_emit), "M8 DPAS route");
     return kM8;
 }
 

@@ -3,6 +3,8 @@
 #include "model_sampling.hpp"
 #include "device.hpp"
 #include "hc_glue.hpp"
+#include "kernel_plan_config.hpp"
+#include "prof_step.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
@@ -72,6 +74,7 @@ class MlaMoeGraph final : public ModelGraph {
     const bool prefill_dpas = env_flag("B70_MLA_PREFILL_DPAS", true);
     const int prefill_dpas_min_wgs = env_int("B70_MLA_PREFILL_DPAS_MIN_WGS", 0);
     bool in_prefill = false;
+    GraphProf prof_{"mla_moe"};   // B70_PROF=1: printed to stderr after every request
     RuntimePromptLookup lookup_;
     QualityMode quality_mode_ = QualityMode::Lossless;
     DecodeWire decode_wire_ = DecodeWire::Auto;
@@ -254,6 +257,7 @@ public:
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
+        try { prof_.report(); } catch (...) {}
     }
 
 private:
@@ -350,7 +354,8 @@ private:
 
     void project(sycl::queue& q, const DenseWeight& w, const float* x, float* out, int M, bool add = false) const {
         if (w.packed) {
-            if (!dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, w.type, w.ptr, x, out, w.N, w.K, M, nullptr, add))
+            if (!dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, w.type, w.ptr, x, out, w.N, w.K, M, nullptr, add,
+                                                               nullptr, 0, kernel_plan::dense_dpas_plan(M), ::b70::prof_emit))
                 throw std::logic_error("MLA: invalid packed dense projection");
         } else {
             // Verification uses the serial decode reader. Ordinary prefill can project the full chunk.
@@ -472,14 +477,16 @@ private:
         }
     }
 
-    void attention(sycl::queue& q, Rank& rk, const Layer& l, int M, int pos0) const {
+    void attention(sycl::queue& q, Rank& rk, const Layer& l, int M, int pos0, ProfSection& prof) const {
         const int qk = cfg.key_length_mla, nope = qk - rope, value = cfg.value_length_mla;
         const auto fmt = q8_kv ? mla::MlaKvFormat::Q8_0 : mla::MlaKvFormat::FP16;
         const bool exact2 = quality_mode_ == QualityMode::Lossless;
         const bool use_prefill_dpas = !verify_mode_on() && prefill_dpas &&
             mla::mla_prefill_dpas_profitable(M, pos0, heads, exact2, prefill_dpas_min_wgs);
+        prof.next("attn_norm");
         launch_rmsnorm(q, rk.x, l.attn_norm, rk.norm, M, cfg.n_embd, cfg.rms_eps);
         const float* q_input = rk.norm;
+        prof.next("qkv", l.wqa.nbytes + l.wq.nbytes + l.wkv.nbytes);
         if (cfg.q_lora_rank) {
             project(q, l.wqa, rk.norm, rk.qa, M);
             launch_rmsnorm(q, rk.qa, l.qa_norm, rk.qa, M, cfg.q_lora_rank, cfg.rms_eps);
@@ -487,13 +494,16 @@ private:
         }
         project(q, l.wq, q_input, rk.q_raw, M);
         project(q, l.wkv, rk.norm, rk.kv, M);
+        prof.span("q_absorb");   // the MLA kernels do not report events: time them between barriers
         require_launch(mla::launch_mla_head_gemv(q, l.wk_b_q8, l.wk_b, rk.q_raw, rk.q_absorbed,
                        M, heads, latent, nope, heads * qk, qk, heads * kv_width, kv_width,
                        exact2, head_gemm_xmx), "Q absorption");
+        prof.span("rope_kv");
         require_launch(mla::launch_mla_rope_kv_write(q, rk.q_raw, rk.q_absorbed, rk.kv, rk.kv + latent,
                        fmt, l.kv_f16, l.kv_q8, l.kv_sc, M, heads, latent, rope, pos0, yarn,
                        kv_width, latent, kv_width, kv_width, kv_width, scale_width, l.kv_norm, cfg.rms_eps,
                        nullptr, 0u, nullptr, nullptr, qk, nope), "RoPE and latent KV write");
+        prof.span("attention");
         if (use_prefill_dpas) {
             require_launch(mla::launch_mla_absorbed_prefill_dpas(q, rk.q_absorbed, fmt,
                            l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat, M, pos0, heads, cfg.mla_attn_scale, exact2),
@@ -514,9 +524,11 @@ private:
                 off += step;
             }
         }
+        prof.span("v_proj");
         require_launch(mla::launch_mla_head_gemv(q, l.wv_b_q8, l.wv_b, rk.o_lat, rk.o_v, M, heads,
                        value, latent, heads * latent, latent, heads * value, value,
                        exact2, head_gemm_xmx), "value projection");
+        prof.next("wo", l.wo.nbytes);
         project(q, l.wo, rk.o_v, tp == 1 ? rk.x : rk.partial, M, tp == 1);
     }
 
@@ -525,9 +537,10 @@ private:
                (quality_mode_ == QualityMode::Lossless && lossless_exact_iquant_moe);
     }
 
-    void ffn(int r, const Layer& l, int M, bool bf16) {
+    void ffn(int r, const Layer& l, int M, bool bf16, ProfSection& prof) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
+        prof.next("ffn_norm");
         launch_rmsnorm(q, rk.x, l.ffn_norm, rk.norm, M, cfg.n_embd, cfg.rms_eps);
         const bool routed = l.router.ptr != nullptr;
         // In lossless mode keep x + (routed + shared) parenthesized as before.
@@ -535,10 +548,13 @@ private:
         float* out = direct ? rk.x : rk.partial;
         if (routed) {
             const int top = active_moe_top_k(), local = cfg.expert_count / tp;
+            prof.next("moe_router", l.router.nbytes);
             project(q, l.router, rk.norm, rk.router_logits, M);
+            prof.span("moe_route");
             require_launch(mla::launch_mla_moe_route(q, rk.router_logits, M, cfg.expert_count, top,
                            static_cast<mla::MlaMoeGatingFunc>(cfg.expert_gating_func), cfg.expert_weights_norm,
                            cfg.expert_weights_scale, rk.ids, rk.wts, l.bias), "expert routing");
+            prof.next("moe_ffn_xmx");   // prof_set_sub_phase() may split it into moe_gate_up and moe_down
             for (int off = 0; off < M;) {
                 const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
                 const size_t row = size_t(off) * cfg.n_embd, pair = size_t(off) * top;
@@ -551,14 +567,21 @@ private:
             }
         }
         if (l.wgate.ptr) {
+            prof.next(routed ? "shexp_gate_up" : "gate_up", l.wgate.nbytes + l.wup.nbytes);
             project(q, l.wgate, rk.norm, rk.gate, M);
             project(q, l.wup, rk.norm, rk.up, M);
             launch_swiglu(q, rk.gate, rk.up, rk.act, M, l.wgate.N);
+            prof.next(routed ? "shexp_down" : "down", l.wdown.nbytes);
             project(q, l.wdown, rk.act, out, M, routed || direct);
         }
         const size_t count = size_t(M) * cfg.n_embd;
-        if (tp > 1) sum_and_add_residual_rank(r, count, bf16);
-        else if (!direct) launch_add_inplace(q, rk.x, out, count);
+        if (tp > 1) {
+            prof.sync("tp_allreduce_ffn");
+            sum_and_add_residual_rank(r, count, bf16);
+        } else if (!direct) {
+            prof.next("ffn_add");
+            launch_add_inplace(q, rk.x, out, count);
+        }
     }
 
 public:
@@ -620,6 +643,8 @@ private:
                 VerifyScope scope(verify);
                 auto& q = devs[r].q;
                 auto& rk = ranks[r];
+                ProfSection prof(q, prof_.rank(r));
+                prof.next("embed");
                 InlineTokens8 in{};
                 if (M <= 8) std::copy_n(tokens, M, in.ids);
                 else {
@@ -629,15 +654,21 @@ private:
                 launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr, M <= 8 ? nullptr : rk.tokens,
                                     rk.x, M, cfg.n_embd, 1.0f, in);
                 for (const auto& l : rk.layers) {
-                    attention(q, rk, l, M, cur_pos);
-                    if (tp > 1) sum_and_add_residual_rank(r, count, bf16);
-                    ffn(r, l, M, bf16);
+                    attention(q, rk, l, M, cur_pos, prof);
+                    if (tp > 1) {
+                        prof.sync("tp_allreduce_attn");
+                        sum_and_add_residual_rank(r, count, bf16);
+                    }
+                    ffn(r, l, M, bf16, prof);
                 }
                 if (logits_rows > 0) {
                     const float* x = rk.x + size_t(M - logits_rows) * cfg.n_embd;
+                    prof.next("head_norm");
                     launch_rmsnorm(q, x, rk.output_norm, rk.norm, logits_rows, cfg.n_embd, cfg.rms_eps);
+                    prof.next("head", rk.lm_head.nbytes);
                     project(q, rk.lm_head, rk.norm, rk.logits, logits_rows);
                 }
+                prof.end();
                 if (tp > 1 && tp_comm.p2p_gpu_pending[r]) {
                     tp_comm.enqueue_p2p_timeout(r, q);
                     q.wait_and_throw();
@@ -657,6 +688,8 @@ private:
     }
 
     void sample_logits(int first_row, int rows, int pos, int32_t* out, const JsonVerifyPlan* plan = nullptr) {
+        ProfSection prof(devs[0].q, prof_.step);
+        prof.host("sample");
         auto& shards = sample_shards_;
         uint32_t start = 0;
         for (int r = 0; r < tp; ++r) {
@@ -719,8 +752,10 @@ private:
     }
 
 public:
+    void set_prof_prefill(bool on) noexcept override { prof_.in_prefill = on; }
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (json_engine_ && json_engine_->stopped()) return -1;
+        const ProfStep step(prof_, devs[0].q, in_prefill || prof_.in_prefill || M > 1, M);
         forward_rows(tokens, M, compute_logits ? 1 : 0);
         int32_t next = -1;
         if (compute_logits) sample_logits(0, 1, cur_pos + M - 1, &next);
@@ -734,6 +769,7 @@ public:
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
         if (max_new <= 0 || cur_pos >= max_ctx || (json_engine_ && json_engine_->stopped())) return;
+        ProfStep step(prof_, devs[0].q, /*is_prefill=*/false, 0);
         const int cap = std::min({lookup_draft_k_, max_new - 1, std::max(0, max_ctx - cur_pos - 1),
                                   kVerifyChunkMax - 1});
         int32_t batch[kVerifyChunkMax] = {cur_tok};
@@ -745,6 +781,7 @@ public:
             ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()), cur_tok, cap, batch + 1) : 0;
         if (nd == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            step.tokens = 1;
             return;
         }
         int32_t sampled[kVerifyChunkMax];
@@ -761,6 +798,7 @@ public:
                sampled[accepted] == batch[accepted + 1]) ++accepted;
         // The last emitted token is the next anchor. KV beyond the committed prefix is overwritten.
         out_tokens.assign(sampled, sampled + accepted + 1);
+        step.tokens = accepted + 1;
         commit_tokens(batch, accepted + 1);
         if (out_drafted) *out_drafted = nd;
         if (out_accepted) *out_accepted = accepted;
@@ -796,6 +834,7 @@ public:
         return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_limit);
     }
     void finish_request() override {
+        prof_.report();
         if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, -1);
     }
     int hc_wide_slots() const { return wide_slots; }

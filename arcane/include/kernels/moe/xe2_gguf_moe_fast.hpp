@@ -8,14 +8,18 @@
 // the extra word stays inside the block (or its following scale plane).
 // All expert reductions are IEEE FP32 in ascending k order.
 
-#include "device.hpp"
-#include "gguf.hpp"
+#include "ggml_types.hpp"
+#include "prof_hook.hpp"
 
+#include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace b70 {
 namespace gguf_fast_detail {
@@ -369,11 +373,6 @@ struct Q6KSmallMEsimdKernel {
     }
 };
 
-inline bool enabled() {
-    static const bool on = env_flag("B70_GGUF_FAST_ESIMD", true);
-    return on;
-}
-
 inline bool aligned_wx(const uint8_t* W, const float* X) {
     return (reinterpret_cast<uintptr_t>(W) & 15u) == 0u
         && (reinterpret_cast<uintptr_t>(X) & 15u) == 0u;
@@ -382,7 +381,7 @@ inline bool aligned_wx(const uint8_t* W, const float* X) {
 } // namespace gguf_fast_detail
 
 // Returns false without launching when the shape/type/alignment is unsupported
-// or B70_GGUF_FAST_ESIMD=0. No handler dependencies are installed: this is safe
+// or the caller passes enabled = false (B70_GGUF_FAST_ESIMD=0). No handler dependencies are installed: this is safe
 // for in-order queues and for callers that discard the optional event.
 inline bool try_launch_gguf_moe_down_esimd(
     sycl::queue& q, uint32_t wtype,
@@ -391,10 +390,10 @@ inline bool try_launch_gguf_moe_down_esimd(
     int M, int top_k, int E, int FF_exp,
     bool add_to_out = false,
     int exp_lo = 0, int exp_hi = 1 << 30,
-    sycl::event* out_ev = nullptr
+    sycl::event* out_ev = nullptr, bool enabled = true, ProfEmitFn emit = nullptr
 ) {
     using namespace gguf_fast_detail;
-    if (!enabled() || M < 1 || M > 8 || top_k != 8 || E <= 0 || (E % 8) != 0
+    if (!enabled || M < 1 || M > 8 || top_k != 8 || E <= 0 || (E % 8) != 0
         || (FF_exp != 256 && FF_exp != 512)
         || (wtype != GGML_Q5_K && wtype != GGML_Q6_K) || !W_down || !act_in || !exp_ids || !exp_wts || !out
         || exp_lo < 0 || exp_hi < exp_lo || !aligned_wx(W_down, act_in)) return false;
@@ -431,7 +430,7 @@ inline bool try_launch_gguf_moe_down_esimd(
                                          total_rows, E, exp_lo, exp_hi, add_to_out});
         }
     }
-    prof_emit(ev);
+    if (emit) emit(ev);
     if (out_ev) *out_ev = ev;
     return true;
 }
@@ -441,10 +440,10 @@ inline bool try_launch_q6k_esimd_small_m(
     const uint8_t* W, const float* X, float* Y,
     int N, int K, int M,
     const float* bias = nullptr, bool add_to_y = false,
-    sycl::event* out_ev = nullptr
+    sycl::event* out_ev = nullptr, bool enabled = true, ProfEmitFn emit = nullptr
 ) {
     using namespace gguf_fast_detail;
-    if (!enabled() || K != 2048 || M < 1 || M > 8
+    if (!enabled || K != 2048 || M < 1 || M > 8
         || !(N >= 16384 || N == 320)
         || !W || !X || !Y || !aligned_wx(W, X)) return false;
 
@@ -467,7 +466,7 @@ inline bool try_launch_q6k_esimd_small_m(
         case 7: ev = run(std::integral_constant<int, 7>{}); break;
         default: ev = run(std::integral_constant<int, 8>{}); break;
     }
-    prof_emit(ev);
+    if (emit) emit(ev);
     if (out_ev) *out_ev = ev;
     return true;
 }

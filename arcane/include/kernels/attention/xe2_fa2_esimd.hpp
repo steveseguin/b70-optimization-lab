@@ -559,12 +559,8 @@ inline bool try_launch_esimd_fa2_256_grf(
     const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale,
-    sycl::event* out_ev = nullptr
+    sycl::event* out_ev = nullptr, bool enabled = true
 ) {
-    static const bool enabled = [] {
-        const char* v = std::getenv("B70_FA2_ESIMD");
-        return v == nullptr || std::strcmp(v, "0") != 0;
-    }();
     if (!enabled || M <= 0 || pos0 < 0 || n_kv_heads <= 0 || n_heads <= 0) return false;
     if (n_heads % n_kv_heads != 0) return false;
     const int gqa = n_heads / n_kv_heads;
@@ -612,17 +608,18 @@ inline bool try_launch_esimd_fa2_256_grf(
 
 } // namespace detail
 
+// enabled: the caller's B70_FA2_ESIMD switch (runtime/kernel_plan_config.hpp).
 template <bool Q8_KV>
 inline bool try_launch_esimd_fa2_256(
     sycl::queue& q,
     const float* Q, const sycl::half* k_f16, const sycl::half* v_f16,
     const int8_t* k_q8, const sycl::half* k_sc, const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, float scale,
-    sycl::event* out_ev = nullptr
+    sycl::event* out_ev = nullptr, bool enabled = true
 ) {
     return detail::try_launch_esimd_fa2_256_grf<Q8_KV, B70_FA2_ESIMD_GRF>(
         q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-        out, M, pos0, n_heads, n_kv_heads, scale, out_ev);
+        out, M, pos0, n_heads, n_kv_heads, scale, out_ev, enabled);
 }
 
 } // namespace b70

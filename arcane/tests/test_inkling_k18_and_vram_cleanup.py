@@ -26,7 +26,7 @@ def method(text, signature):
 
 def source():
     graph, wide = [(ARCANE / f"src/models/inkling2_{name}.hpp").read_text() for name in ("graph", "wide")]
-    ops = (INCLUDE / "kernels/quant/xe2_inkling_ops.hpp").read_text()
+    ops = (ARCANE / "src/models/xe2_inkling_ops.hpp").read_text()
     nv = (INCLUDE / "kernels/quant/xe2_nvfp4.hpp").read_text()
     dm = (INCLUDE / "kernels/norm_hc/xe2_depth_mix.hpp").read_text()
     tp = (INCLUDE / "runtime/tp_p2p_ink.hpp").read_text()

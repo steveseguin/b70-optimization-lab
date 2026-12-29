@@ -17,6 +17,7 @@
 
 #ifndef B70_SHARED_HOST_ONLY
   #include "device.hpp"
+  #include "kernel_plan_config.hpp"
   #include "xe2_fa2_esimd.hpp"
   #include "xe2_gdn_xmx.hpp"
   #include "xe2_gqa_fa_xmx_ext.hpp"
@@ -2135,7 +2136,8 @@ inline void launch_gqa_flash_attn_256_xmx(
     if (use_fa2 && M >= 32) {
         sycl::event ev_fa2;
         if (try_launch_esimd_fa2_256<Q8_KV>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-                                            out, M, pos0, n_heads, n_kv_heads, scale, &ev_fa2)) {
+                                            out, M, pos0, n_heads, n_kv_heads, scale, &ev_fa2,
+                                            kernel_plan::fa2_esimd_enabled<Q8_KV>())) {
             prof_emit(std::move(ev_fa2));
             return;
         }
@@ -2703,7 +2705,8 @@ inline void launch_gqa_attn_impl(
     }
     if (launch_gqa_fa_xmx_ext_if_applicable<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window)) {
+            M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window,
+            kernel_plan::gqa_fa_xmx_plan<Q8_KV>(), ::b70::prof_emit)) {
         return;
     }
     static const bool use_flash_dec = env_flag("B70_FLASH_DECODE", true);
@@ -2744,7 +2747,7 @@ inline void launch_gqa_attn_impl(
     if (launch_gqa_splitk_if_applicable<Q8_KV>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
             M, pos0, n_heads, n_kv_heads, head_dim, scale, swa_window,
-            split_scratch, split_scratch_floats)) {
+            split_scratch, split_scratch_floats, detail::gqa_splitk_enabled(), ::b70::prof_emit)) {
         return;
     }
 #endif
@@ -4493,13 +4496,16 @@ inline void launch_gdn_step_qwen4_impl(
     int ring_active = 0,
     float* final_only_dst = nullptr,    // non-null => read ssm_state (untouched!), write ONLY final S_M to final_only_dst
     int hf_v_per_k = 0,
-    uint32_t row_map4 = 0u              // Wave-8I: != 0 => step m reads input row nibble m (DDTree path replay, M <= 8)
+    uint32_t row_map4 = 0u,             // Wave-8I: != 0 => step m reads input row nibble m (DDTree path replay, M <= 8)
+    GdnXmxWorkspace* gdn_ws = nullptr   // scratch of the S = 128 XMX prefill; null => chunkwise prefill instead
 ) {
     if (row_map4 != 0u && M > 8) throw std::invalid_argument("launch_gdn_step_qwen4_impl: row map needs M <= 8");
+    (void)gdn_ws;
     if constexpr (S_CONST == 128) {
         static const bool use_chunk_gdn = env_flag("B70_GDN_CHUNK", true);
         if (use_chunk_gdn && M >= 16 && ring_n_slabs <= 1 && state_snaps == nullptr && final_only_dst == nullptr) {
-            if (try_launch_gdn_xmx_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k)) {
+            if (try_launch_gdn_xmx_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k,
+                                               nullptr, gdn_ws)) {
                 return;
             }
             launch_gdn_chunkwise_prefill_128(q, Q, K, V, g, beta, ssm_state, out, M, H_k, H_v, hv_offset, hf_v_per_k);

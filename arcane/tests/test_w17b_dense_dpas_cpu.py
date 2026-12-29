@@ -16,7 +16,7 @@ HEADER = INC / "kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 # gets a CPU thread. The queue can also record large shapes without running them.
 HOST = r"""
 #include "gguf.hpp"
-#include "dispatch_m.hpp"
+#include "kernel_plan_config.hpp"
 #include <array>
 #include <barrier>
 #include <cassert>
@@ -60,7 +60,8 @@ struct queue {
 }
 namespace b70 {
 int emitted = 0;
-void prof_emit(sycl::event e) { assert(e.id == ++emitted); }
+using ProfEmitFn = sycl::event (*)(sycl::event);
+sycl::event prof_emit(sycl::event e) { assert(e.id == ++emitted); return e; }
 }
 
 namespace sycl::ext::intel::esimd {
@@ -257,13 +258,14 @@ void dispatch() {
             const int n = std::min(geom,80);
             const int split = original_split(t,geom,k,verify ? 1 : m);
             const int tiles = split==4 && geom>=32 ? 2 : 1;
-            auto cfg = d::select_cfg(t,geom,k,m);
+            auto cfg = d::select_cfg(t,geom,k,m,verify_mode_on());
             assert(cfg.wg_k==split && cfg.n_tiles==tiles);
             if (tiles==2) assert(cfg.wg_n==(geom>=4096 && k%1024==0 ? 2 : 1));
             sycl::queue q;
             sycl::event last{};
             emitted = 0;
-            assert(d::launch_dense_dpas_m8(q,t,w,x,y,n,k,m,nullptr,false,&last,geom==n ? 0 : geom));
+            assert(d::launch_dense_dpas_m8(q,t,w,x,y,n,k,m,nullptr,false,&last,geom==n ? 0 : geom,
+                                           kernel_plan::dense_dpas_plan(m),prof_emit));
             int row = 0;
             for (auto c : q.calls) {
                 int left = m-row;
@@ -298,10 +300,12 @@ void dispatch() {
         sycl::queue q0, q1;
         setenv(tail_flag, "0", 1);
         emitted = 0;
-        assert(d::launch_dense_dpas_m8(q0, GGML_Q4_K, w, x, y, 80, 4352, m, nullptr, false, nullptr, 4096));
+        assert(d::launch_dense_dpas_m8(q0, GGML_Q4_K, w, x, y, 80, 4352, m, nullptr, false, nullptr, 4096,
+                                       kernel_plan::dense_dpas_plan(m), prof_emit));
         setenv(tail_flag, "1", 1);
         emitted = 0;
-        assert(d::launch_dense_dpas_m8(q1, GGML_Q4_K, w, x, y, 80, 4352, m, nullptr, false, nullptr, 4096));
+        assert(d::launch_dense_dpas_m8(q1, GGML_Q4_K, w, x, y, 80, 4352, m, nullptr, false, nullptr, 4096,
+                                       kernel_plan::dense_dpas_plan(m), prof_emit));
         if (q1.calls.size() < q0.calls.size()) {
             assert(q0.calls.size() - q1.calls.size() == 1);
             ++saved_launches;
@@ -418,7 +422,8 @@ void parity(int k, std::mt19937& rng) {
         emitted = 0;
         std::copy_n(initial,n*max_m,y);
         std::fill_n(y+n*m,16,-1234.f);
-        assert(d::launch_dense_dpas_m8(q,T,packed.data(),x,y,n,k,m,add ? bias : nullptr,add,nullptr,geom));
+        assert(d::launch_dense_dpas_m8(q,T,packed.data(),x,y,n,k,m,add ? bias : nullptr,add,nullptr,geom,
+                                       kernel_plan::dense_dpas_plan(m),prof_emit));
         const int split = original_split(T,geom,k,verify ? 1 : m);
         for (int pos=0; pos<n*m; ++pos) {
             auto ref = [&](int lanes) {

@@ -24,6 +24,7 @@ int main() {
 #include "xe2_gemv.hpp"
 #endif
 #include "deepseek41_dspark_core.hpp"
+#include "kernel_plan_config.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #include "xe2_dsv41_lossless_q6k.hpp"
 
@@ -108,7 +109,8 @@ enum class Mode { Lossless, Balanced };
 
 void head_rows(sycl::queue& q, Mode mode, uint8_t* w, int N, const float* x, float* y, int M) {
     const bool ok = mode == Mode::Balanced
-        ? dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, GGML_Q6_K, w, x, y, N, K, M, nullptr, false, nullptr, V)
+        ? dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, GGML_Q6_K, w, x, y, N, K, M, nullptr, false, nullptr, V,
+                                                        ::b70::kernel_plan::dense_dpas_plan(M), ::b70::prof_emit)
         : dsv41_lossless_q6k::try_launch_dsv41_lossless_multirow_q6k(q, w, x, y, M, N, K, M < 5 ? 2 : 0);
     if (!ok) throw std::runtime_error("head kernel declined");
 }

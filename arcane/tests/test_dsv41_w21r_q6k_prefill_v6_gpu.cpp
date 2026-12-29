@@ -414,7 +414,8 @@ const char* shipped_dense(sycl::queue& q, const uint8_t* W, const float* X, floa
         prof_emit(dp::launch_dense_dpas_slice<8, 2, 1, 4, 4, false>(q, GGML_Q6_K, W, X, Y, N, K, M, nullptr, false));
         return "MT";
     }
-    check(dp::launch_dense_dpas_m8(q, GGML_Q6_K, W, X, Y, N, K, M, nullptr, false, nullptr, N), "M8 DPAS route");
+    check(dp::launch_dense_dpas_m8(q, GGML_Q6_K, W, X, Y, N, K, M, nullptr, false, nullptr, N,
+                                   ::b70::kernel_plan::dense_dpas_plan(M), ::b70::prof_emit), "M8 DPAS route");
     return "M8";
 }
 

@@ -366,7 +366,7 @@ class ArcaneTree(unittest.TestCase):
         headers = self.report["headers"]
         self.assertEqual(headers["include/kernels/sampling/sampler_params.hpp"]["fanout"], len(analyzer.TUS))
         self.assertNotIn(MAIN, headers["include/kernels/sampling/xe2_sampler.hpp"]["tus"])
-        self.assertIn(Q35, headers["include/kernels/quant/q4_0_p_repack.hpp"]["tus"])
+        self.assertIn(Q35, headers["src/models/q4_0_p_repack.hpp"]["tus"])
         self.assertEqual(headers["src/models/gemma4_mtp.hpp"]["tus"], ["src/models/other_models_tu.cpp"])
         self.assertTrue(analyzer.boundary(MAIN, "src/models/model_graph.hpp",
                                          "include/kernels/sampling/xe2_sampler.hpp"))

@@ -1,7 +1,7 @@
 // Wave-24R: Host + standalone Card 4,5 GPU test for Megatron K-sharded VNNI Q4_K packing
 // and TpRowGather::allreduce_sum (FP32 & BF16 uncapped GPU mailbox + host fallback).
 #include "tp_row_gather.hpp"
-#include "xe2_q4k_muse_vnni_dpas.hpp"
+#include "../src/models/xe2_q4k_muse_vnni_dpas.hpp"
 
 #include <algorithm>
 #include <array>

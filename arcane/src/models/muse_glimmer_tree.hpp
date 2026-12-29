@@ -4,6 +4,8 @@
 #ifndef B70_XE_LPG
 #include "muse_glimmer_dflash_host.hpp"
 #ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
+#include "kernel_plan_config.hpp"
 #include "xe2_gqa_splitk.hpp"
 #endif
 #include <algorithm>

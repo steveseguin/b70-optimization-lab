@@ -1,7 +1,7 @@
 #pragma once
 // #306: one LFM dense dispatch, two independent Q8_0_P matrices. Keep the
 // accumulator order and odd-row handling of GemvQ8PR2EsimdKernel in xe2_gemv.hpp.
-#include "../../loaders/gguf.hpp"
+#include "gguf.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #include "xe2_gemv.hpp"
 #endif

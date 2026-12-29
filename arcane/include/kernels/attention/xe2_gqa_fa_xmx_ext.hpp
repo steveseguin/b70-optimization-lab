@@ -18,7 +18,8 @@
 //       * HD=256, H_WG=2 (8 SGs): 26.0 KB/WG (kv 16.6 KB + s 8.2 KB + p 1.0 KB + alpha/inv 128 B)
 //       * HD=512, H_WG=1 (8 SGs): 41.8 KB/WG (kv 33.0 KB + s 8.2 KB + p 512 B + alpha/inv 64 B)
 
-#include "device.hpp"
+#include "kernel_plan_types.hpp"
+#include "prof_hook.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -400,12 +401,12 @@ inline void launch_gqa_fa_xmx_ext_kernel(
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads,
-    int gqa_ratio, float scale, int swa_window
+    int gqa_ratio, float scale, int swa_window, ProfEmitFn emit = nullptr
 ) {
     using KType = GqaFlashAttnExtXmxKernel<Q8_KV, HD, H_WG>;
     const int n_h_groups = n_heads / KType::H_WG;
     const int n_q_blocks = (M + KType::BQ - 1) / KType::BQ;
-    prof_emit(q.submit([&](sycl::handler& h) {
+    const sycl::event ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::half, 1> kv_slm(KType::BK * KType::KV_STRIDE, h);
         sycl::local_accessor<float, 1>      s_slm(KType::NSG * KType::BQ * KType::BK, h);
         sycl::local_accessor<sycl::half, 1> p_slm(KType::H_WG * KType::BQ * KType::BK, h);
@@ -420,11 +421,13 @@ inline void launch_gqa_fa_xmx_ext_kernel(
             KType{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
                   M, pos0, n_heads, n_kv_heads, gqa_ratio, swa_window, scale,
                   kv_slm, s_slm, p_slm, alpha_slm, inv_slm});
-    }));
+    });
+    if (emit) emit(ev);
 }
 
 } // namespace detail
 
+// plan: ::b70::kernel_plan::gqa_fa_xmx_plan() (B70_FA_XMX, B70_FA_XMX_EXT, B70_FA_XMX_Q8).
 template <bool Q8_KV>
 inline bool launch_gqa_fa_xmx_ext_if_applicable(
     sycl::queue& q, const float* Q,
@@ -432,15 +435,9 @@ inline bool launch_gqa_fa_xmx_ext_if_applicable(
     const int8_t* k_q8, const sycl::half* k_sc,
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
-    float scale, int swa_window = 0
+    float scale, int swa_window = 0, const GqaFaXmxPlan& plan = {}, ProfEmitFn emit = nullptr
 ) {
-    static const bool use_fa_xmx     = env_flag("B70_FA_XMX", true);
-    static const bool use_fa_xmx_ext = env_flag("B70_FA_XMX_EXT", true);
-    if (!use_fa_xmx || !use_fa_xmx_ext) return false;
-    if constexpr (Q8_KV) {
-        static const bool use_fa_xmx_q8 = env_flag("B70_FA_XMX_Q8", true);
-        if (!use_fa_xmx_q8) return false;
-    }
+    if (!plan.allows(Q8_KV)) return false;
 
     if (!q.is_in_order() || Q == nullptr || out == nullptr ||
         (reinterpret_cast<uintptr_t>(out) & 3u) != 0u ||
@@ -474,20 +471,20 @@ inline bool launch_gqa_fa_xmx_ext_if_applicable(
         if ((gqa_ratio % 4) == 0) {
             detail::launch_gqa_fa_xmx_ext_kernel<Q8_KV, 128, 4>(
                 q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-                M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window);
+                M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window, emit);
         } else {
             detail::launch_gqa_fa_xmx_ext_kernel<Q8_KV, 128, 2>(
                 q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-                M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window);
+                M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window, emit);
         }
     } else if (head_dim == 256) {
         detail::launch_gqa_fa_xmx_ext_kernel<Q8_KV, 256, 2>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window);
+            M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window, emit);
     } else {
         detail::launch_gqa_fa_xmx_ext_kernel<Q8_KV, 512, 1>(
             q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out,
-            M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window);
+            M, pos0, n_heads, n_kv_heads, gqa_ratio, scale, swa_window, emit);
     }
     return true;
 }

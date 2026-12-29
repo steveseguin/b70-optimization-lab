@@ -38,7 +38,7 @@
 #include "xe2_swa_relpe_q8.hpp"
 #include "xe2_swa_relpe_q8_xmx.hpp"
 #endif
-#include "../../include/kernels/attention/xe2_swa_relpe_q4.hpp"
+#include "xe2_swa_relpe_q4.hpp"
 
 #include <algorithm>
 #include <array>

@@ -84,6 +84,7 @@
 #include "model_sampling.hpp"
 #include "prompt_lookup.hpp"
 #include "device.hpp"
+#include "kernel_plan_config.hpp"
 #include "hc_glue.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
@@ -869,7 +870,8 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
                 return;
             // Raw kernels cannot read the in-place XMX tiles.
             if (!dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(
-                    q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, nullptr, w.N))
+                    q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, nullptr, w.N,
+                    kernel_plan::dense_dpas_plan(M), ::b70::prof_emit))
                 throw std::runtime_error("DeepSeek41: cannot dispatch packed K-quant dense projection");
             return;
         }
@@ -5695,7 +5697,7 @@ private:
         // Dense V6 reads only the packed halves. The input sums may still be needed by another projection.
         if (q5k_prefill_v6_ && v6::q5k_v6_cfg(w.N, w.K, 1, M) != 0 && can_project_q5k(w, M) &&
             q.is_in_order() && v6::valid_v6_io(w.ptr, x_hf, y, nullptr, nullptr, M, w.N, w.K, 1, w.K, w.N)) {
-            v6::launch_dsv41_q5k_v6_c2(q, w.ptr, x_hf, y, nullptr, nullptr, M, w.N, w.K, 1, w.K, w.N);
+            v6::launch_dsv41_q5k_v6_c2(q, w.ptr, x_hf, y, nullptr, nullptr, M, w.N, w.K, 1, w.K, w.N, ::b70::prof_emit);
             return true;
         }
 #endif
@@ -5742,7 +5744,8 @@ private:
     bool try_project_q6k_v6_buf(sycl::queue& q, const DevWeight& w, const sycl::half* x_hf, float* y, int M) const {
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
         return can_project_q6k_v6(q, w, x_hf, y, M) &&
-               dsv41_q6k_v6::try_launch_dsv41_q6k_v6_c2(q, w.ptr, x_hf, y, nullptr, M, w.N, w.K, 1, w.K, w.N);
+               dsv41_q6k_v6::try_launch_dsv41_q6k_v6_c2(q, w.ptr, x_hf, y, nullptr, M, w.N, w.K, 1, w.K, w.N,
+                                                         ::b70::prof_emit);
 #else
         (void)q; (void)w; (void)x_hf; (void)y; (void)M;
         return false;
@@ -6052,7 +6055,7 @@ private:
                 v6::valid_v6_io(wo_a.ptr, attn_hf, nullptr, rk.q5k_hf, rk.q5k_sx,
                                 M, kOLora, kOGroupIn, kOGroups, kQDim, kOCat)) {
                 v6::launch_dsv41_q5k_v6_c2(q, wo_a.ptr, attn_hf, nullptr, rk.q5k_hf, rk.q5k_sx,
-                                           M, kOLora, kOGroupIn, kOGroups, kQDim, kOCat);
+                                           M, kOLora, kOGroupIn, kOGroups, kQDim, kOCat, ::b70::prof_emit);
                 woa_v6 = true;
             }
 #endif
@@ -6077,7 +6080,8 @@ private:
             const bool can_wo_b_q6k = wo_b.K == kOCat && wo_b.N == kEmbd &&
                 can_project_q6k_v6(q, wo_b, rk.q5k_hf, out, M);
             if (!dsv41_q6k_v6::try_launch_dsv41_q6k_v6_c2(q, wo_a.ptr, attn_hf, can_wo_b_q6k ? nullptr : cat,
-                                                          rk.q5k_hf, M, kOLora, kOGroupIn, kOGroups, kQDim, kOCat))
+                                                          rk.q5k_hf, M, kOLora, kOGroupIn, kOGroups, kQDim, kOCat,
+                                                          ::b70::prof_emit))
                 throw std::logic_error("DeepSeek41: Q6_K wo_a prefill V6 rejected after eligibility check");
             if (can_wo_b_q6k) {
                 if (!try_project_q6k_v6_buf(q, wo_b, rk.q5k_hf, out, M))

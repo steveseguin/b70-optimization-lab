@@ -459,7 +459,7 @@ template<bool Q8> void attention(sycl::queue& q, int w) {
                 // The two M=1 HD128 branches of launch_gqa_attn_impl, without instantiating other head sizes.
                 if (!detail::gqa_splitk_enabled() || !detail::launch_gqa_splitk_hd<Q8, HD>(
                         q, a, x.k_f16, x.v_f16, x.k_q8, x.k_sc, x.v_q8, x.v_sc, out, 1, p, NH, NK, scale, w,
-                        splitk_ws.data(), splitk_ws.capacity_floats()))
+                        splitk_ws.data(), splitk_ws.capacity_floats(), ::b70::prof_emit))
                     launch_gqa_attn_kernel<Q8, 16, false>(q, a, x.k_f16, x.v_f16, x.k_q8, x.k_sc, x.v_q8, x.v_sc,
                                                          out, 1, p, nullptr, nullptr, 0, NH, NK, HD, scale, w);
             }

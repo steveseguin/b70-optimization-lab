@@ -1,6 +1,6 @@
 // tests/test_inkling2_w23d_swa_tail_191.cpp — Wave-23D Track B (#191): Card-4 SYCL verification of Inkling's
 // 1,040-row SWA snapshot tail (WinDecK M=1,8 and WinTileK M=9,13,64) against an FP16-qNaN-poisoned 2,048-slot ring.
-#include "xe2_swa_relpe.hpp"
+#include "../src/models/xe2_swa_relpe.hpp"
 
 #include <sycl/sycl.hpp>
 

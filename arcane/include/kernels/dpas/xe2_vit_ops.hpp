@@ -1,6 +1,5 @@
 #pragma once
 
-#include "dispatch_m.hpp"   // ::b70::vit_fast_fp16_enabled() (host-only switch read by the launcher)
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -23,11 +22,6 @@ using bf = sycl::ext::oneapi::bfloat16;
 using hf = sycl::half;
 
 enum class Activation { none, gelu_tanh, gelu_erf };
-
-inline bool enabled() {
-    const char* value = std::getenv("B70_VIT_XMX");
-    return !value || std::strcmp(value, "0") != 0;
-}
 
 struct EsimdProps {
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -157,10 +151,11 @@ struct Gelu {
     }
 };
 
+// fast_fp16: the caller's precision mode (::b70::vit_fast_fp16_enabled()). The default is the exact 2-pass kernel.
 template<class WT>
 inline sycl::event matmul(sycl::queue& q, const WT* w, const float* x, float* y,
                           const float* bias, const float* scale, int rows, int cols,
-                          int n, bool add_to_y, Activation activation) {
+                          int n, bool add_to_y, Activation activation, bool fast_fp16 = false) {
     if (!q.is_in_order()) throw std::logic_error("ViT GEMM requires an in-order queue");
     if (rows <= 0 || cols <= 0 || n <= 0 || rows % 16 || cols % 16 ||
         size_t(cols) * sizeof(WT) < 64 ||
@@ -172,11 +167,12 @@ inline sycl::event matmul(sycl::queue& q, const WT* w, const float* x, float* y,
     constexpr size_t group_channels = 16 * blocks * wg_c, group_tokens = 8 * blocks * wg_m;
     const sycl::nd_range<2> range({(size_t(rows) + group_channels - 1) / group_channels * wg_c,
                                    (size_t(n) + group_tokens - 1) / group_tokens * wg_m}, {wg_c, wg_m});
-    // Balanced / speed (::b70::vit_fast_fp16_enabled()) run 16-bit weights 1-pass; F32 weights and
+    // Balanced / speed (fast_fp16) run 16-bit weights 1-pass; F32 weights and
     // lossless keep the exact 2-pass kernel (no Gemm<float, true> is ever instantiated).
+    (void)fast_fp16;
     sycl::event event;
     if constexpr (!std::is_same_v<WT, float>) {
-        if (::b70::vit_fast_fp16_enabled())
+        if (fast_fp16)
             event = q.parallel_for(range, Gemm<WT, true>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});
         else
             event = q.parallel_for(range, Gemm<WT, false>{{}, w, x, y, bias, scale, rows, cols, n, add_to_y});

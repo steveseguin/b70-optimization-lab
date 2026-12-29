@@ -3,7 +3,7 @@
 //   -foffload-fp32-prec-sqrt -fsycl-targets=intel_gpu_bmg_g31 -Iarcane/include{,/runtime,/loaders}
 //   -Iarcane/include/kernels/{dpas,moe,attention,ssm,norm_hc,quant,sampling} <this-file> -o wide
 // NEO 26.44, ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 ONEAPI_DEVICE_SELECTOR=level_zero:5 ./wide
-#include "kernels/ssm/xe2_gdn_fused.hpp"
+#include "../src/models/xe2_gdn_fused.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>

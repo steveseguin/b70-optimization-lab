@@ -1,6 +1,7 @@
 // #307. methods.inc contains the production graph, including forward_rows,
 // attention, sum_and_add_residual_rank, sampling, commit and prefill. Device
 // launches below record dispatch and model causal KV with a rolling checksum.
+#include "prof_step_stub.hpp"
 #include "xe2_host_cache.hpp"
 #include "support.inc"
 
@@ -105,7 +106,8 @@ struct TPAllReduce {
 
 struct MlaMoeGraph : ModelGraph {
     static constexpr int TP_MAX_RANKS = 4;
-    struct DevWeight { int N = 0, type = 0; void* ptr = nullptr; };
+    struct DevWeight { int N = 0, type = 0; void* ptr = nullptr; size_t nbytes = 0; };
+    GraphProf prof_{"mla_moe"};
     struct InlineTokens8 { int32_t ids[8]; };
     struct {
         int n_embd = 2048, vocab_size = vocab, key_length_mla = 192, value_length_mla = 128;
@@ -131,7 +133,7 @@ struct MlaMoeGraph : ModelGraph {
         emit(kv[r].data(), 0, bytes, false);
         return bytes;
     }
-    void ffn(int r, const auto&, int M, bool bf16) {
+    void ffn(int r, const auto&, int M, bool bf16, ProfSection&) {
         if (tp > 1) sum_and_add_residual_rank(r, size_t(M)*cfg.n_embd, bf16);
         else assert(!bf16);
     }

@@ -169,7 +169,13 @@ def check_sources():
     launch = launch[:launch.index("if (activation == Activation::none)")]
     guard = launch.index("if constexpr (!std::is_same_v<WT, float>)")
     assert launch.count("Gemm<WT, true>") == 1 and launch.index("Gemm<WT, true>") > guard
-    assert "::b70::vit_fast_fp16_enabled()" in launch
+    # The launcher takes the mode from its caller; every model hands it the switch on each 16-bit GEMM.
+    assert "bool fast_fp16 = false)" in launch and "if (fast_fp16)" in launch
+    for name, calls in (("qwen35_vision.hpp", 1), ("inkling2_vision.hpp", 2), ("lfm3_vision.hpp", 1)):
+        text = re.sub(r"//[^\n]*", "", (MODELS / name).read_text(encoding="utf-8"))
+        launches = re.findall(r"vit_xe2::matmul(?:<WT>)?\(q,[^;]*;", text)
+        assert len(launches) == calls, (name, len(launches))
+        assert all("::b70::vit_fast_fp16_enabled())" in c for c in launches), name
     assert "grf_size<128>" in ops and "sub_group_size<1>" in ops
 
     engine = (ARCANE / "src/engine.hpp").read_text(encoding="utf-8")

@@ -360,7 +360,8 @@ void projections(sycl::queue& q, uint32_t type, Shape shape, std::mt19937& rng) 
                 const float* xg = G == 8 ? gx.p + size_t(g) * M * K : x.p;
                 float* yg = G == 8 ? gy.p + size_t(g) * M * N : y.p;
                 const bool ok = mt ? launch_dsv41_kquant_prefill_mt(q, type, wg, xg, yg, N, K, M)
-                                   : dp::launch_dense_dpas_m8(q, type, wg, xg, yg, N, K, M, nullptr, false, nullptr, N);
+                                   : dp::launch_dense_dpas_m8(q, type, wg, xg, yg, N, K, M, nullptr, false, nullptr, N,
+                                                              ::b70::kernel_plan::dense_dpas_plan(M), ::b70::prof_emit);
                 if (!ok) throw std::runtime_error("dense projection rejected");
             }
             if (G == 8) launch_dsv41_interleave_wo_a_out(q, gy.p, y.p, M);
@@ -392,7 +393,7 @@ void projections(sycl::queue& q, uint32_t type, Shape shape, std::mt19937& rng) 
         // The default M8 path uses 2 or 16 K workers for some shapes.
         // Require exact parity wherever it uses the same four-way split.
         const bool exact = std::memcmp(fast.data(), old.data(), count * sizeof(float)) == 0;
-        check(exact || dp::select_cfg(type, N, K, M).wg_k != 4, "same-split dense bit mismatch");
+        check(exact || dp::select_cfg(type, N, K, M, verify_mode_on()).wg_k != 4, "same-split dense bit mismatch");
         std::printf("mt_exact=%d mt_vs_m8=%.3g/%.12f mt_vs_fp32=%.3g/%.12f ",
                     int(exact), eb.rel_rmse, eb.cos, ef.rel_rmse, ef.cos);
         if (G == 8) {

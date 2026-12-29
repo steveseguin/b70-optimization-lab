@@ -294,45 +294,48 @@ struct EsimdDsv41Q5KPrefillV6Kernel {
 
 template<int WN, bool GROUPED, bool CAT_HF>
 inline sycl::event launch_v6_c1(sycl::queue& q, const uint8_t* W, const sycl::half* X, float* Y, sycl::half* YH,
-                                float* YS, int M, int N, int K, int G, int x_pitch, int y_pitch) {
+                                float* YS, int M, int N, int K, int G, int x_pitch, int y_pitch,
+                                ProfEmitFn emit = nullptr) {
     using Kernel = EsimdDsv41Q5KPrefillV6Kernel<kWm, WN, GROUPED, CAT_HF>;
     if (N % (32 * WN)) throw std::invalid_argument("DSV41 Q5_K V6 C1: N not a multiple of the work-group width");
     const size_t n_wg = size_t(N / (32 * WN)) * size_t(G);
     const size_t m_wg = (size_t(M) + kRowsWg - 1) / kRowsWg;
     const sycl::nd_range<2> grid({n_wg * Kernel::THREADS, m_wg}, {size_t(Kernel::THREADS), 1});
-    return ::b70::prof_emit(q.parallel_for(grid, Kernel{W, X, Y, YH, YS, M, N, K, x_pitch, y_pitch}));
+    const sycl::event ev = q.parallel_for(grid, Kernel{W, X, Y, YH, YS, M, N, K, x_pitch, y_pitch});
+    return emit ? emit(ev) : ev;
 }
 
 // Candidate C1 entry. Dense: G = 1, x_pitch = K, y_pitch = N, YH = YS = null.
 // Grouped wo_a: G = 8 with YH + YS (Y optional), pitches 8 * K and 8 * N.
+// emit: the caller's profiling hook (::b70::prof_emit), called once per launch.
 inline sycl::event launch_dsv41_q5k_v6(sycl::queue& q, const uint8_t* W, const sycl::half* X, float* Y,
                                        sycl::half* YH, float* YS, int M, int N, int K, int G, int x_pitch,
-                                       int y_pitch) {
+                                       int y_pitch, ProfEmitFn emit = nullptr) {
     if (!q.is_in_order() || !valid_v6_io(W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch) || (G == 8) != bool(YH))
         throw std::invalid_argument("DSV41 Q5_K V6 invalid launch arguments");
     const int wn = c1_wn(N, M, G);
     if (G == 8) {
         switch (wn) {
-            case 8: return launch_v6_c1<8, true, true>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
-            case 4: return launch_v6_c1<4, true, true>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
-            case 2: return launch_v6_c1<2, true, true>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
-            default: return launch_v6_c1<1, true, true>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
+            case 8: return launch_v6_c1<8, true, true>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
+            case 4: return launch_v6_c1<4, true, true>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
+            case 2: return launch_v6_c1<2, true, true>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
+            default: return launch_v6_c1<1, true, true>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
         }
     }
     switch (wn) {
-        case 8: return launch_v6_c1<8, false, false>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
-        case 4: return launch_v6_c1<4, false, false>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
-        case 2: return launch_v6_c1<2, false, false>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
-        default: return launch_v6_c1<1, false, false>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
+        case 8: return launch_v6_c1<8, false, false>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
+        case 4: return launch_v6_c1<4, false, false>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
+        case 2: return launch_v6_c1<2, false, false>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
+        default: return launch_v6_c1<1, false, false>(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
     }
 }
 
 // Candidate C2 entry: same arguments and bits as launch_dsv41_q5k_v6, wave-split row chunks.
 inline sycl::event launch_dsv41_q5k_v6_c2(sycl::queue& q, const uint8_t* W, const sycl::half* X, float* Y,
                                           sycl::half* YH, float* YS, int M, int N, int K, int G, int x_pitch,
-                                          int y_pitch) {
+                                          int y_pitch, ProfEmitFn emit = nullptr) {
     const int rows = c2_rows_per_launch(N, M, G);
-    if (!rows) return launch_dsv41_q5k_v6(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch);
+    if (!rows) return launch_dsv41_q5k_v6(q, W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch, emit);
     if (!q.is_in_order() || !valid_v6_io(W, X, Y, YH, YS, M, N, K, G, x_pitch, y_pitch))
         throw std::invalid_argument("DSV41 Q5_K V6 C2 invalid launch arguments");
     sycl::event ev;
@@ -340,7 +343,7 @@ inline sycl::event launch_dsv41_q5k_v6_c2(sycl::queue& q, const uint8_t* W, cons
         const size_t r = size_t(r0);
         ev = launch_dsv41_q5k_v6(q, W, X + r * size_t(x_pitch), Y ? Y + r * size_t(y_pitch) : nullptr,
                                  YH ? YH + r * size_t(y_pitch) : nullptr, YS ? YS + r * size_t(y_pitch / 32) : nullptr,
-                                 M - r0 < rows ? M - r0 : rows, N, K, G, x_pitch, y_pitch);
+                                 M - r0 < rows ? M - r0 : rows, N, K, G, x_pitch, y_pitch, emit);
     }
     return ev;
 }

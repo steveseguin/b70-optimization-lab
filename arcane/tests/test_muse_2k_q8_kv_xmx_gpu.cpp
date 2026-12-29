@@ -442,7 +442,8 @@ const std::vector<Fa2Variant> kFa2Variants = {
 #endif
 };
 bool fa2_old(sycl::queue& q, const mu::Fa2Q8Args& a) {   // GqaFlashAttnExtXmxKernel<true>, from 32 rows
-    return launch_gqa_fa_xmx_ext_if_applicable<true>(q, a.Q, nullptr, nullptr, a.K, a.Ksc, a.V, a.Vsc, a.out, a.M, a.pos0, a.n_heads, a.n_kv_heads, kHd, a.scale, a.swa_window);
+    return launch_gqa_fa_xmx_ext_if_applicable<true>(q, a.Q, nullptr, nullptr, a.K, a.Ksc, a.V, a.Vsc, a.out, a.M, a.pos0, a.n_heads, a.n_kv_heads, kHd, a.scale, a.swa_window,
+                                                     ::b70::kernel_plan::gqa_fa_xmx_plan<true>(), ::b70::prof_emit);
 }
 bool any_old(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const mu::Fa2Q8Args& a) {
     launch_gqa_attn_impl<true>(q, a.Q, nullptr, nullptr, a.K, a.Ksc, a.V, a.Vsc, a.out, a.M, a.pos0, a.n_heads, a.n_kv_heads, kHd, a.scale, a.swa_window, nullptr, 0, &splitk_ws);

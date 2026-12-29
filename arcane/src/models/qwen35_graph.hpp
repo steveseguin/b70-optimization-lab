@@ -21,6 +21,7 @@
 
 #include "model_sampling.hpp"
 #include "device.hpp"
+#include "kernel_plan_config.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
@@ -548,7 +549,8 @@ public:
             // An MTP shortlist is a prefix of whole 16-row bands. Retain the
             // full shard's reduction geometry while writing only N logits.
             if (N > w.N || K != w.K || !dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(
-                    q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, nullptr, w.N))
+                    q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, nullptr, w.N,
+                    kernel_plan::dense_dpas_plan(M), ::b70::prof_emit))
                 throw std::logic_error("Qwen35: invalid surface or shape for packed dense weight");
             return;
         }
@@ -1967,7 +1969,7 @@ public:
             if (layout.down == MoeReader::Kquant) {
                 kquant_moe_dpas::launch_kquant_moe_ffn_dpas_m8(
                     q, gu.type, dn.type, gu.ptr, up, dn.ptr, x, ids, wts, output + row,
-                    ws, rows, top, e, ff, e, residual, lo, hi);
+                    ws, rows, top, e, ff, e, residual, lo, hi, kernel_plan::kquant_down_plan());
                 continue;
             }
             const iq3_moe_dpas::MoeIq3ScratchM8 ws3{ws, grids->iq3s, grids->iq3xxs};

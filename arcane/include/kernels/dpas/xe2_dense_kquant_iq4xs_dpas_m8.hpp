@@ -14,8 +14,9 @@
 //     hardware row masking and computes FP32 row sums prior to half conversion.
 //   - Request grf_size<128>. Recheck register allocation for new shapes in .ze_info.
 
-#include "device.hpp"  // GGML types and per-slice profiling
-#include "dispatch_m.hpp"
+#include "ggml_types.hpp"
+#include "kernel_plan_types.hpp"
+#include "prof_hook.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -940,10 +941,11 @@ struct LaunchCfg {
 
 // Only widen N where the original split was four. A different split changes
 // both the FP32 block accumulation and the final sum, even for a head prefix.
-inline LaunchCfg select_cfg(uint32_t wtype, int N, int K, int M = 8) {
+// verify: the caller runs inside a VerifyScope (::b70::verify_mode_on()).
+inline LaunchCfg select_cfg(uint32_t wtype, int N, int K, int M = 8, bool verify = false) {
     const int nb = K / 256;
     // Qwen3.8-27B (K=5120) must use the serial five-way split in VerifyScope.
-    if (K > 4096 && N >= 4096 && (nb % 5) == 0 && (M <= 4 || ::b70::verify_mode_on()))
+    if (K > 4096 && N >= 4096 && (nb % 5) == 0 && (M <= 4 || verify))
         return {1, 1, 5};
     if (N >= 65536) return K > 4096 ? LaunchCfg{1, 1, 8} : LaunchCfg{1, 8, 1};
     if (K <= 4096) {
@@ -1018,12 +1020,15 @@ inline sycl::event dispatch_cfg_rc(
     return launch_dense_dpas_slice<RC, 1, 1, 16>(q, wtype, W, X, Y, N, K, M_slice, bias, add_to_y);
 }
 
+// plan: ::b70::kernel_plan::dense_dpas_plan(M). A default plan ignores the B70_DENSE_DPAS_* options and the
+// caller's verify scope. emit: ::b70::prof_emit, called once per launched slice.
 inline bool launch_dense_dpas_m8(
     sycl::queue& q, uint32_t wtype,
     const uint8_t* W, const float* X, float* Y,
     int N, int K, int M,
     const float* bias = nullptr, bool add_to_y = false,
-    sycl::event* out_ev = nullptr, int geometry_rows = 0
+    sycl::event* out_ev = nullptr, int geometry_rows = 0,
+    const DenseDpasPlan& plan = {}, ProfEmitFn emit = nullptr
 ) {
     // A prefix or tail of a full head must use that head's K-split to reproduce
     // the same sums. N is always the actual row count and output stride.
@@ -1037,10 +1042,10 @@ inline bool launch_dense_dpas_m8(
     }
 
     // Select once for the entire batch, including any short final slice.
-    const LaunchCfg cfg = select_cfg(wtype, geometry_rows, K, M);
+    const LaunchCfg cfg = select_cfg(wtype, geometry_rows, K, M, plan.verify);
     int row = 0;
     auto finish = [&](const sycl::event& ev, int count) {
-        ::b70::prof_emit(ev);
+        if (emit) emit(ev);
         row += count;
         if (out_ev && row == M) *out_ev = ev;
     };
@@ -1048,8 +1053,7 @@ inline bool launch_dense_dpas_m8(
     // four-way reduction already applies (B70_DENSE_DPAS_PREFILL_MT=0 disables for A/B).
     // Wave-18F (#400): bounded final MT_M=3 panel default-on for rem in [17..23] (2 WGs/Xe-core <= 32 KiB SLM);
     // rem in [25..31] stays on MT3(24) + tail because MT_M=4 exceeds 32 KiB SLM (34,816 B).
-    if (M >= 16 && !::b70::verify_mode_on() && cfg.n_tiles == 2 && cfg.wg_k == 4 &&
-        ::b70::env_flag("B70_DENSE_DPAS_PREFILL_MT", true)) {
+    if (M >= 16 && !plan.verify && cfg.n_tiles == 2 && cfg.wg_k == 4 && plan.prefill_mt) {
         auto prefill = [&]<int MT_M, bool BOUNDED = false>(int count) {
             const float* xp = X + static_cast<size_t>(row) * K;
             float* yp = Y + static_cast<size_t>(row) * N;
@@ -1060,7 +1064,7 @@ inline bool launch_dense_dpas_m8(
         const int rem = M - row;
         if (rem >= 24)
             prefill.template operator()<3>(24);
-        else if (rem >= 17 && ::b70::env_flag("B70_DENSE_DPAS_BOUNDED_TAIL", true))
+        else if (rem >= 17 && plan.bounded_tail)
             prefill.template operator()<3, true>(rem);
         else if (rem >= 16)
             prefill.template operator()<2>(16);

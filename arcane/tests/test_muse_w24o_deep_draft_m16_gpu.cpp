@@ -5,7 +5,7 @@
 #define B70_MUSE_DDTREE_STANDALONE
 #include "muse_glimmer_tree.hpp"
 #include "muse_glimmer_dflash.hpp"
-#include "xe2_q4k_muse_vnni_dpas.hpp"
+#include "../src/models/xe2_q4k_muse_vnni_dpas.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>

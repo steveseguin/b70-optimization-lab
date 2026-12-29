@@ -81,6 +81,7 @@ CPP = r"""
 #include "dispatch_m.hpp"
 #include "lfm3_swa_kv_ring.hpp"
 #include "prompt_lookup.hpp"
+#include "prof_step_stub.hpp"
 #include "xe2_sampler.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -570,6 +571,7 @@ struct MlaMoeGraph : ModelGraph {
     } tp_comm;
     int tp, cur_pos=0, reject=-1;
     bool in_prefill=false, warm=false, dead=false;
+    GraphProf prof_{"mla_moe"};
     const uint8_t* restore_blob=nullptr;
     hc_glue::GraphHostCache hc;
     std::vector<Device> devs;
@@ -777,7 +779,7 @@ class LookupPolishCPU(unittest.TestCase):
     def test_lookup_and_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "lookup"
-            includes = [f"-I{ARCANE / d}" for d in ("include/runtime", "include/kernels/sampling", "src/models")]
+            includes = [f"-I{ARCANE / d}" for d in ("include/runtime", "include/kernels/sampling", "src/models", "tests")]
             subprocess.run(["g++", *FLAGS, *includes, "-x", "c++", "-", "-o", str(exe)],
                            input=fixture(ARCANE), text=True, check=True)
             env = dict(os.environ, ARCANE_JSON_MASK_RANK_LOCAL="0")

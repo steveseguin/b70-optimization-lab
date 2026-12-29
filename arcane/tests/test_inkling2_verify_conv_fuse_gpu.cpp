@@ -2,7 +2,7 @@
 // FP with -ffp-contract=off. TP sources are distinct local device buffers.
 // Timings are medians of summed SYCL kernel times, excluding submission gaps.
 #include "tp_p2p_ink.hpp"
-#include "xe2_swa_relpe.hpp"
+#include "../src/models/xe2_swa_relpe.hpp"
 
 #include <algorithm>
 #include <array>

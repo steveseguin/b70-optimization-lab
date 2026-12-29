@@ -15,6 +15,7 @@
 #include "xe2_ops.hpp"
 #include "hc_glue.hpp"
 #include "dense_prefix_ckpt.hpp"
+#include "prof_step.hpp"
 #endif
 
 #include <algorithm>
@@ -537,6 +538,7 @@ public:
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
+        try { prof_.report(); } catch (...) {}
     }
 
     void reset() override {
@@ -639,6 +641,7 @@ public:
     std::vector<int32_t> ckpt_hist_;             // tokens behind KV rows [0, cur_pos), kept only while ckpt_enabled_
     std::optional<PrefixCkptArmed> armed_ckpt_;  // staged by PC load; the next prefill consumes or drops it
     void finish_request() override {
+        prof_.report();
         if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
     }
     int hc_wide_slots() const noexcept { return wide_slots; }
@@ -919,7 +922,10 @@ private:
         auto& q = devs[0].q;
         auto& r = ranks[0];
         const float* x = r.d_x + size_t(M - logits_rows) * cfg.n_embd;
+        ProfSection prof(q, prof_.step);
+        prof.next("head_norm");
         launch_rmsnorm(q, x, r.output_norm, r.d_norm, logits_rows, cfg.n_embd, cfg.rms_eps);
+        prof.next("head", r.lm_head.nbytes);
         launch_gemm(q, r.lm_head.type, r.lm_head.ptr, r.d_norm, r.d_logits, cfg.vocab_size, cfg.n_embd, logits_rows);
     }
 
@@ -942,6 +948,8 @@ private:
         forward_rows(tokens, M, M);
         auto& q = devs[0].q;
         auto& r = ranks[0];
+        ProfSection prof(q, prof_.step);
+        prof.host("sample");
         if (!logits_selection_active()) {
             launch_argmax_batched(q, r.d_logits, M, cfg.vocab_size, r.d_argmax);
             q.memcpy(sampled, r.d_argmax, size_t(M) * sizeof(*sampled)).wait_and_throw();
@@ -968,13 +976,17 @@ private:
     }
 
 public:
+    void set_prof_prefill(bool on) noexcept override { prof_.in_prefill = on; }
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         if (json_engine_ && json_engine_->stopped()) return -1;
+        const ProfStep step(prof_, devs[0].q, in_prefill_ || prof_.in_prefill || M > 1, M);
         forward_rows(tokens, M, compute_logits ? 1 : 0);
         int32_t next_tok = -1;
         if (compute_logits) {
             auto& q = devs[0].q;
             auto& r = ranks[0];
+            ProfSection prof(q, prof_.step);
+            prof.host("sample");
             if (logits_selection_active()) next_tok = sample_target_row(r.d_logits, cur_pos + M);
             else {
                 launch_argmax(q, r.d_logits, cfg.vocab_size, r.d_argmax);
@@ -992,12 +1004,14 @@ public:
         if (out_accepted) *out_accepted = 0;
         if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
         validate_input_tokens(&cur_tok, 1);  // propose() updates the lookup index.
+        ProfStep step(prof_, devs[0].q, /*is_prefill=*/false, 0);
         const int cap = std::min({lookup_draft_k_, max_new - 1, slot_ctx - cur_pos - 1});
         int32_t batch[kVerifyChunkMax] = {cur_tok};
         int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
                                            cur_tok, cap, batch + 1) : 0;
         if (nd == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+            step.tokens = 1;
             return;
         }
         int32_t sampled[kVerifyChunkMax];
@@ -1013,6 +1027,7 @@ public:
         while (accepted < nd && !is_stop(sampled[accepted], stops) && sampled[accepted] == batch[accepted + 1])
             ++accepted;
         out_tokens.assign(sampled, sampled + accepted + 1);
+        step.tokens = accepted + 1;
         commit_tokens(batch, accepted + 1);
         if (out_drafted) *out_drafted = nd;
         if (out_accepted) *out_accepted = accepted;
@@ -1041,12 +1056,17 @@ public:
         if (next_len[0]) clear_serial_state();
         for (int s = 0; s < wide_slots; ++s)
             if (next_len[s] == 1) wide_slot_len[s] = 0;
+        const ProfStep step(prof_, devs[0].q, /*is_prefill=*/false, B);
         run_layers(tokens, slots, pos_arr, B, /*decode=*/true);
 
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];
+        ProfSection prof(q0, prof_.step);
+        prof.next("head_norm");
         launch_rmsnorm(q0, r0.d_x, r0.output_norm, r0.d_norm, B, cfg.n_embd, cfg.rms_eps);
+        prof.next("head", r0.lm_head.nbytes);
         launch_gemm(q0, r0.lm_head.type, r0.lm_head.ptr, r0.d_norm, r0.d_logits, cfg.vocab_size, cfg.n_embd, B);
+        prof.host("sample");
         launch_argmax_batched(q0, r0.d_logits, B, cfg.vocab_size, r0.d_argmax);
         q0.memcpy(out_next_tokens, r0.d_argmax, sizeof(int32_t) * B).wait_and_throw();
         for (int s = 0; s < wide_slots; ++s)
@@ -1054,6 +1074,8 @@ public:
     }
 
 private:
+    GraphProf prof_{"dense"};   // B70_PROF=1: printed to stderr after every request
+
     size_t host_wire_elems() const {
         return std::min(allreduce.bf16_cap, size_t(kVerifyChunkMax) * cfg.n_embd);
     }
@@ -1134,6 +1156,8 @@ private:
             DrafterScope ds(drafter);
             auto& q = devs[r].q;
             auto& rk = ranks[r];
+            ProfSection prof(q, prof_.rank(r));
+            prof.next("embed");
             InlineTokens8 in{};
             if (!wide && M <= 8) {
                 std::copy_n(tokens, M, in.ids);
@@ -1149,7 +1173,9 @@ private:
             }
 
             for (const auto& lw : rk.layers) {
+                prof.next("attn_norm");
                 launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                prof.next("qkv", lw.fused_qkv ? lw.wqkv.nbytes : lw.wq.nbytes + lw.wk.nbytes + lw.wv.nbytes);
                 if (lw.fused_qkv) {
                     launch_gemm(q, lw.wqkv.type, lw.wqkv.ptr, rk.d_norm, rk.d_qkv, q_dim_loc + 2 * kv_dim_loc, cfg.n_embd, M);
                     launch_split_qkv(q, rk.d_qkv, rk.d_q, rk.d_k, rk.d_v, M, q_dim_loc, kv_dim_loc);
@@ -1158,6 +1184,7 @@ private:
                     launch_gemm(q, lw.wk.type, lw.wk.ptr, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M, lw.bk);
                     launch_gemm(q, lw.wv.type, lw.wv.ptr, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M, lw.bv);
                 }
+                prof.next("qk_norm_rope_kv");
                 if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
                 if (lw.k_norm) launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_local, cfg.head_dim, cfg.rms_eps);
 
@@ -1166,10 +1193,12 @@ private:
                     launch_rope_wide(q, rk.d_k, M, kv_local, cfg.head_dim, cfg.rope_dim, rk.d_pos, cfg.rope_theta, cfg.rope_neox, rk.rope_factors);
                     if (!q8_kv) {
                         launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, kv_local, cfg.head_dim);
+                        prof.next("attention");
                         launch_gqa_attn_wide_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                          rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     } else {
                         launch_kv_write_wide_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, rk.d_slots, rk.d_pos, slot_ctx, kv_local, cfg.head_dim);
+                        prof.next("attention");
                         launch_gqa_attn_wide_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                         rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     }
@@ -1184,6 +1213,7 @@ private:
                     // Flash decode and split-K choose a reduction tree using both width and position.
                     // Dispatch each verify query at its serial width and absolute position.
                     const int rows = verify_mode_on() ? 1 : M;
+                    prof.next("attention");
                     for (int m = 0; m < M; m += rows) {
                         const size_t off = size_t(m) * q_dim_loc;
                         if (!q8_kv)
@@ -1195,18 +1225,25 @@ private:
                     }
                 }
 
+                prof.next("wo", lw.wo.nbytes);
                 if (tp == 1) launch_gemm(q, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
                 else         launch_gemm(q, lw.wo.type, lw.wo.ptr, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
-                if (tp > 1) sum_and_add_residual_rank(r, x_elems, bf16);
+                if (tp > 1) {
+                    prof.sync("tp_allreduce_attn");
+                    sum_and_add_residual_rank(r, x_elems, bf16);
+                }
 
+                prof.next("ffn_norm");
                 launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
 #ifndef B70_XE_LPG
                 if (lw.is_moe) {
                     int e_lo = r * exp_local;
                     int e_hi = e_lo + exp_local;
+                    prof.next("moe_router", lw.w_router.nbytes);
                     launch_gemm(q, lw.w_router.type, lw.w_router.ptr, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
                     launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
                                      false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts);
+                    prof.next("moe_ffn_xmx");   // prof_set_sub_phase() may split it into moe_gate_up and moe_down
                     launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, false,
                                    lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
                                    rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act,
@@ -1215,6 +1252,7 @@ private:
                 } else
 #endif
                 {
+                    prof.next("gate_up", lw.fused_ffn ? lw.wup.nbytes : lw.wgate.nbytes + lw.wup.nbytes);
                     if (lw.fused_ffn) {
                         launch_gemm(q, lw.wup.type, lw.wup.ptr, rk.d_norm, rk.d_gate, 2 * ff_local, cfg.n_embd, M);
                         launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, ff_local, true);
@@ -1223,11 +1261,16 @@ private:
                         launch_gemm(q, lw.wup.type,   lw.wup.ptr,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
                         launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
                     }
+                    prof.next("down", lw.wdown.nbytes);
                     if (tp == 1) launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
                     else         launch_gemm(q, lw.wdown.type, lw.wdown.ptr, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
                 }
-                if (tp > 1) sum_and_add_residual_rank(r, x_elems, bf16);
+                if (tp > 1) {
+                    prof.sync("tp_allreduce_ffn");
+                    sum_and_add_residual_rank(r, x_elems, bf16);
+                }
             }
+            prof.end();
             if (r > 0) q.wait_and_throw();
         };
         if (tp == 1) submit_rank(0);

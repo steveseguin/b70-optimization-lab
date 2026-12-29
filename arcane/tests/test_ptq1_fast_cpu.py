@@ -427,7 +427,7 @@ int main() {
 class Ptq1FastCPU(unittest.TestCase):
     def test_kernels(self):
         # Compile both real headers, substituting the CPU implementation for SYCL.
-        headers = (ARCANE / "src/models/ptq10_ops.hpp", ARCANE / "include/kernels/quant/xe2_ptq1.hpp")
+        headers = (ARCANE / "src/models/ptq10_ops.hpp", ARCANE / "src/models/xe2_ptq1.hpp")
         code = HOST_SYCL + HOST_ESIMD
         for path in headers:
             code += f'\n#line 1 "{path}"\n' + "\n".join(

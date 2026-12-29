@@ -1,6 +1,6 @@
 // Wave-24L: standalone host/AOT/Card-5 gate for Muse uniform-Q4_K VNNI tiles.
-#include "xe2_q4k_muse_vnni_dpas.hpp"
-#include "xe2_q4k_muse_bf16x2_dpas.hpp"
+#include "../src/models/xe2_q4k_muse_vnni_dpas.hpp"
+#include "../src/models/xe2_q4k_muse_bf16x2_dpas.hpp"
 #include <algorithm>
 #include <bit>
 #include <chrono>

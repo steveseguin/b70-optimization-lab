@@ -132,7 +132,7 @@ void launch_ref(sycl::queue& q, const float* Q, const sycl::half* k, const sycl:
                 int M, int pos0, int n_heads, int n_kv_heads, int swa, float scale) {
     b70::detail::launch_gqa_fa_xmx_ext_kernel<false, 128, 4>(
         q, Q, k, v, nullptr, nullptr, nullptr, nullptr, out,
-        M, pos0, n_heads, n_kv_heads, n_heads / n_kv_heads, scale, swa);
+        M, pos0, n_heads, n_kv_heads, n_heads / n_kv_heads, scale, swa, ::b70::prof_emit);
 }
 
 bool launch_exact(sycl::queue& q, const float* Q, const sycl::half* k, const sycl::half* v, float* out,

@@ -22,6 +22,7 @@
 
 #include "device.hpp"
 #include "gguf.hpp"
+#include "kernel_plan_config.hpp"
 #include "kernels/dpas/xe2_vit_ops.hpp"
 #include "kernels/dpas/xe2_vit_preproc.hpp"
 
@@ -713,8 +714,8 @@ private:
     int C, NH, HD, HALF, FF, NL, PS, MERGE, GRID, KP, MC;
     int cached_gh_ = 0, cached_gw_ = 0;
     float* d_pos_cache = nullptr;
-    const bool use_xmx = vit_xe2::enabled();
-    const bool use_gpu_preproc = vit_preproc::enabled();
+    const bool use_xmx = kernel_plan::vit_xmx_enabled();
+    const bool use_gpu_preproc = kernel_plan::vit_gpu_preproc_enabled();
     const float *d_pos_table = nullptr, *d_axis_trig = nullptr;
     vit_preproc::DeviceBytes d_preproc_extra;
     vit_preproc::TapCache taps;
@@ -983,7 +984,8 @@ private:
             constexpr auto activation = EPI == detail::EPI_GELU_TANH ? vit_xe2::Activation::gelu_tanh :
                                         EPI == detail::EPI_GELU_ERF ? vit_xe2::Activation::gelu_erf :
                                                                      vit_xe2::Activation::none;
-            vit_xe2::matmul(q, w, x, y, bias, nullptr, rows, cols, n, EPI == detail::EPI_RESIDUAL, activation);
+            vit_xe2::matmul(q, w, x, y, bias, nullptr, rows, cols, n, EPI == detail::EPI_RESIDUAL, activation,
+                            ::b70::vit_fast_fp16_enabled());
             return;
         }
         using K = detail::Matmul<EPI, WT>;

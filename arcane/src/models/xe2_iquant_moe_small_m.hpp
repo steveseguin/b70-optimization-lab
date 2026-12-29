@@ -923,7 +923,8 @@ inline PreparedPlan prepare_and_launch_gate_up(
     const int32_t* exp_ids, float* act_out,
     int M, int top_k, int FF_exp, int K,
     int exp_lo, int exp_hi, int E_for_down_slot,
-    bool zero_oob_slots = false
+    bool zero_oob_slots = false,
+    iquant_detail::iq3s_gu_stats* out_stats = nullptr
 ) {
     if (!can_launch_gate_up(q, w_gu_type, W_gate, W_up, X, exp_ids, act_out, M, top_k, FF_exp, K, exp_lo, exp_hi) ||
         E_for_down_slot < 0) {
@@ -1012,8 +1013,8 @@ inline PreparedPlan prepare_and_launch_gate_up(
         default:
             throw std::runtime_error("iquant_moe_small_m: unsupported gate/up wtype " + std::to_string(w_gu_type));
     }
-    if (w_gu_type == GGML_IQ3_S && iquant_detail::iq3s_gu_stats::enabled())
-        iquant_detail::iq3s_gu_stats::get().grouped_small_m_calls.fetch_add(1, std::memory_order_relaxed);
+    if (w_gu_type == GGML_IQ3_S && out_stats)
+        out_stats->grouped_small_m_calls.fetch_add(1, std::memory_order_relaxed);
     return pp;
 }
 
@@ -1147,7 +1148,8 @@ inline void launch_ffn(
     const float* X, const int32_t* exp_ids, const float* exp_wts,
     float* act_scratch, float* out,
     int M, int top_k, int FF_exp, int E, int K,
-    bool add_to_out, int exp_lo, int exp_hi
+    bool add_to_out, int exp_lo, int exp_hi,
+    iquant_detail::iq3s_gu_stats* out_stats = nullptr
 ) {
     if (!can_launch_ffn(q, w_gu_type, w_down_type, W_gate, W_up, W_down, X, exp_ids, exp_wts,
                         act_scratch, out, M, top_k, FF_exp, E, K, exp_lo, exp_hi)) {
@@ -1157,7 +1159,7 @@ inline void launch_ffn(
                                M, top_k, E, FF_exp, exp_lo, exp_hi)) {
         const PreparedPlan pp = prepare_and_launch_gate_up(
             q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, act_scratch,
-            M, top_k, FF_exp, K, exp_lo, exp_hi, 0, /*zero_oob_slots=*/false);
+            M, top_k, FF_exp, K, exp_lo, exp_hi, 0, /*zero_oob_slots=*/false, out_stats);
         launch_verify_down_and_reduce(
             q, w_down_type, W_down, act_scratch, exp_ids, exp_wts, out,
             M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, pp);
@@ -1165,7 +1167,7 @@ inline void launch_ffn(
     }
     const PreparedPlan pp = prepare_and_launch_gate_up(
         q, w_gu_type, use_geglu, W_gate, W_up, X, exp_ids, act_scratch,
-        M, top_k, FF_exp, K, exp_lo, exp_hi, E, /*zero_oob_slots=*/false);
+        M, top_k, FF_exp, K, exp_lo, exp_hi, E, /*zero_oob_slots=*/false, out_stats);
     launch_down_and_reduce(
         q, w_down_type, W_down, act_scratch, exp_ids, exp_wts, out,
         M, top_k, E, FF_exp, add_to_out, exp_lo, exp_hi, pp);

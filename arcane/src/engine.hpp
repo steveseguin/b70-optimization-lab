@@ -664,8 +664,14 @@ public:
         }
         struct PrefillFutureGuard {
             ModelGraphBase* g;
-            ~PrefillFutureGuard() { if (g) g->set_prefill_future_tokens(0); }
+            ~PrefillFutureGuard() {
+                if (g) {
+                    g->set_prefill_future_tokens(0);
+                    g->set_prof_prefill(false);
+                }
+            }
         } future_guard{graph.get()};
+        if (graph) graph->set_prof_prefill(true);
         size_t off = 0;
         int32_t next_tok = -1;
         bool cancelled = false;
@@ -713,6 +719,11 @@ public:
             prior_history = graph->sampling_history;
             graph->sampling_history_append(suffix, n);
         }
+        struct ProfPrefillGuard {
+            ModelGraphBase* g;
+            ~ProfPrefillGuard() { if (g) g->set_prof_prefill(false); }
+        } prof_prefill_guard{graph.get()};
+        graph->set_prof_prefill(true);
         const size_t eff_chunk = static_cast<size_t>(prefill_chunk_rows());
         size_t off = 0;
         int32_t next_tok = -1;

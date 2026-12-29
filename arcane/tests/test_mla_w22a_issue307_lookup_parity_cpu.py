@@ -20,7 +20,7 @@ def extract(tmp):
     graph = (MODELS / "mla_moe_graph.hpp").read_text()
     runtime = ARCANE / "include/runtime"
     kernels = ARCANE / "include/kernels"
-    attn = (kernels / "attention/xe2_mla_attn.hpp").read_text()
+    attn = (MODELS / "xe2_mla_attn.hpp").read_text()
     sampler = (kernels / "sampling/xe2_sampler.hpp").read_text()
     tp = (runtime / "tp_allreduce.hpp").read_text()
     hc = (runtime / "hc_glue.hpp").read_text()
@@ -73,7 +73,7 @@ class MlaLookupParity(unittest.TestCase):
             subprocess.run([
                 "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
-                "-no-pie", "-DB70_SHARED_HOST_ONLY", *include_flags(), f"-I{MODELS}", f"-I{tmp}",
+                "-no-pie", "-DB70_SHARED_HOST_ONLY", *include_flags(), f"-I{MODELS}", f"-I{SOURCE.parent}", f"-I{tmp}",
                 SOURCE, "-o", exe,
             ], check=True, env=env)
             subprocess.run([exe], cwd=tmp, check=True, env=env)

@@ -18,7 +18,7 @@ ARCANE = Path(__file__).resolve().parents[1]
 MODEL = Path(os.getenv("ARCANE_PTQ1_GGUF",
                        "/media/steve/extended-ssd/llm-models/canary-bench-p2/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"))
 GRAPH = "src/models/qwen35_graph.hpp"
-KERNEL = "include/kernels/quant/xe2_ptq1.hpp"
+KERNEL = "src/models/xe2_ptq1.hpp"
 
 DRIVER = r"""
 #include <iostream>

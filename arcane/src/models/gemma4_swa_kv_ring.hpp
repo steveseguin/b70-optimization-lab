@@ -28,6 +28,7 @@
 // of positions below lo are gone, so a rewind whose window starts below the previous call's lo is refused loudly.
 #if !defined(B70_GEMMA4_RING_HOST_ONLY) && !defined(B70_SHARED_HOST_ONLY)
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 #include <climits>
 #include <cstdint>

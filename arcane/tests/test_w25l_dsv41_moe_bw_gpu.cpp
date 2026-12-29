@@ -80,6 +80,7 @@ std::vector<Hit> routes(int m, int draw) {
 #ifdef TEST_GPU_MODE
 uint8_t* flush_buf = nullptr;
 constexpr size_t kFlush = 256ull << 20;
+int last_gu_launches = 0;   // GateUp launches of the newest Bench::run
 
 const char* tname(uint32_t t) {
     switch (t) {
@@ -101,7 +102,7 @@ T sample(sycl::queue& q, const std::function<void()>& run) {
         q.wait_and_throw();
         t.wall = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - h0).count();
     }
-    t.ngu = dp::tls_last_gu_launches;
+    t.ngu = last_gu_launches;
     t.ndn = int(acc.pending.size()) - t.ngu;
     check(t.ngu >= 1 && t.ndn >= 1, "event split");
     auto st = [&](size_t i) { return double(acc.pending[i].ev.get_profiling_info<sycl::info::event_profiling::command_start>()); };
@@ -203,7 +204,7 @@ struct Fixture {
         auto p = dp::prepare_dsv41_routed_moe_dpas_meta(q, h.data(), int(h.size()), m, experts, ws, stage, true,
                                                         dp::supports_m16(WT, WT, c.slm, ws.m16_all));
         check(dp::launch_dsv41_routed_moe_dpas_prepared(q, WT, bytes(gate), bytes(up), WT, bytes(down),
-            nullptr, nullptr, nullptr, p, experts, FF, E, 10.0f, ws, xh, c.slm, c.rc4, yh), "launch");
+            nullptr, nullptr, nullptr, p, experts, FF, E, 10.0f, ws, xh, c.slm, c.rc4, yh, &last_gu_launches), "launch");
     }
 
     std::vector<hf> out(int m, const std::function<void()>& fn) {

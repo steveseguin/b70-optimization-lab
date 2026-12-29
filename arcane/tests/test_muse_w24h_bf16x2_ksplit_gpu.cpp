@@ -1,5 +1,5 @@
 // Wave-24H Track A: Muse bf16x2 K-split parity, policy, and Card-5 ABBA gate.
-#include "xe2_q4k_muse_bf16x2_dpas.hpp"
+#include "../src/models/xe2_q4k_muse_bf16x2_dpas.hpp"
 
 #include <algorithm>
 #include <array>

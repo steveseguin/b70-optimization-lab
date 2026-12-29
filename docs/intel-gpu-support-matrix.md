@@ -263,17 +263,17 @@ many groups run concurrently.
 
 | Kernel | Decision in the source | What needs to change |
 | --- | --- | --- |
-| QSA decode | [`kThreadBudget = 2048`](../arcane/include/kernels/attention/xe2_qsa_decode.hpp#L96-L112) assumes 32 × 8 × 8 at 128 registers. `pick_parts_for` tries 4, 2, then 1 part per head. [Dense direct dispatch](../arcane/include/kernels/attention/xe2_qsa_decode.hpp#L1331-L1344) uses half the budget and at least 64 keys in FP16. | Derive both thresholds from one per-device budget. Preserve the block-length and precision checks. |
-| XeBit4 prefill | [INT8](../arcane/include/kernels/quant/xe2_xebit4.hpp#L3110-L3128) and [FP16](../arcane/include/kernels/quant/xe2_xebit4.hpp#L3160-L3189) decline grids below 32 WGs. The [cooperative route](../arcane/include/kernels/quant/xe2_xebit4.hpp#L3520-L3543) repeats those tests. | Share the grid threshold across all three places. Preserve padding, alignment and [K-split checks](../arcane/include/kernels/quant/xe2_xebit4.hpp#L3627-L3644). Splitting a sum can change rounding. |
-| Gated DeltaNet (GDN) prefill | [`gdn_xmx_default_npair`](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L1051-L1068) chooses 16, 8 or 4 pairs from the value-head count, targeting at least 32 WGs. | Compare only legal variants. The [sequence grid](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L1100-L1116) has `H_v × 16 / NPAIR` groups. |
+| QSA decode | [`kThreadBudget = 2048`](../arcane/src/models/xe2_qsa_decode.hpp#L96-L112) assumes 32 × 8 × 8 at 128 registers. `pick_parts_for` tries 4, 2, then 1 part per head. [Dense direct dispatch](../arcane/src/models/xe2_qsa_decode.hpp#L1331-L1344) uses half the budget and at least 64 keys in FP16. | Derive both thresholds from one per-device budget. Preserve the block-length and precision checks. |
+| XeBit4 prefill | [INT8](../arcane/include/kernels/quant/xe2_xebit4.hpp#L3087-L3105) and [FP16](../arcane/include/kernels/quant/xe2_xebit4.hpp#L3137-L3166) decline grids below 32 WGs. The [cooperative route](../arcane/include/kernels/quant/xe2_xebit4.hpp#L3497-L3520) repeats those tests. | Share the grid threshold across all three places. Preserve padding, alignment and [K-split checks](../arcane/include/kernels/quant/xe2_xebit4.hpp#L3604-L3621). Splitting a sum can change rounding. |
+| Gated DeltaNet (GDN) prefill | [`gdn_xmx_default_npair`](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L1080-L1097) chooses 16, 8 or 4 pairs from the value-head count, targeting at least 32 WGs. | Compare only legal variants. The [sequence grid](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L1126-L1142) has `H_v × 16 / NPAIR` groups. |
 
 ### Shared local memory
 
-The default [split FP16 GDN path](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L1119-L1135)
-uses [two parts](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L172-L176).
-Substituting `NP = 2` into the [sequence kernel layout](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L303-L327)
+The default [split FP16 GDN path](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L1145-L1161)
+uses [two parts](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L174-L178).
+Substituting `NP = 2` into the [sequence kernel layout](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L305-L329)
 gives `SLM_TOT = 60,608 + 4,096 × NPAIR` bytes per WG. These are
-[requested sizes](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L440-L444),
+[requested sizes](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L442-L446),
 computed from the source.
 
 | Thread pairs | Requested bytes | Fits 64 KiB? | Fits 128 KiB? |
@@ -282,17 +282,17 @@ computed from the source.
 |            8 |          93,376 | No           | Yes           |
 |           16 |         126,144 | No           | Yes           |
 
-**Even four pairs exceed 64 KiB.** The [launcher](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L1157-L1175)
+**Even four pairs exceed 64 KiB.** The [launcher](../arcane/include/kernels/ssm/xe2_gdn_xmx.hpp#L1184-L1202)
 checks size and alignment but lacks a device SLM check. On a 64 KiB target,
 exclude oversized variants and test the existing
-[chunkwise fallback](../arcane/include/kernels/norm_hc/xe2_ops.hpp#L4447-L4455)
+[chunkwise fallback](../arcane/include/kernels/norm_hc/xe2_ops.hpp#L4450-L4458)
 for parity, or retile the split kernel. Preserve the split precision.
 
 Check each specialization individually. For example, the
-[MLA decode layout](../arcane/include/kernels/attention/xe2_mla_attn.hpp#L478-L509)
+[MLA decode layout](../arcane/src/models/xe2_mla_attn.hpp#L478-L509)
 asserts a 128 KiB ceiling, yet its [FP16 variant with four groups, five heads
-per group and two rows](../arcane/include/kernels/attention/xe2_mla_attn.hpp#L1923-L1948)
-requests 64,160 bytes. The [HC down projection](../arcane/include/kernels/norm_hc/xe2_hc_dpas_m8.hpp#L255-L273)
+per group and two rows](../arcane/src/models/xe2_mla_attn.hpp#L1923-L1948)
+requests 64,160 bytes. The [HC down projection](../arcane/src/models/xe2_hc_dpas_m8.hpp#L255-L273)
 requests 32 KiB. A compile-time ceiling alone says little about occupancy.
 
 ### Subgroups, XMX and arithmetic
@@ -301,18 +301,18 @@ requests 32 KiB. A compile-time ceiling alone says little about occupancy.
   Its [Q8_0 code](../arcane/include/kernels/dpas/xe2_gemv.hpp#L2152-L2189)
   pairs `lane` with `lane + 16` and [reduces within the subgroup](../arcane/include/kernels/dpas/xe2_gemv.hpp#L2287-L2296).
   Changing only `sub_group_size` would break the indexing. The
-  [ViT ESIMD kernel](../arcane/include/kernels/dpas/xe2_vit_ops.hpp#L32-L60)
+  [ViT ESIMD kernel](../arcane/include/kernels/dpas/xe2_vit_ops.hpp#L26-L54)
   uses explicit vectors with `sub_group_size<1>`. Handle that path separately.
 
 - **Matrix shape and depth.** [Dense joint matrices](../arcane/include/kernels/dpas/xe2_gemv.hpp#L2875-L2885)
   multiply 8×16 by packed 16×16 into 8×16 FP32 accumulators. The
-  [quantized ESIMD path](../arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp#L597-L604)
-  calls [`xmx::dpas<8, RC, float>`](../arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp#L681-L689).
+  [quantized ESIMD path](../arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp#L598-L605)
+  calls [`xmx::dpas<8, RC, float>`](../arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp#L682-L690).
   The first argument is systolic depth 8. The repeat count is 4 or 8.
   [Intel's DPAS header](https://raw.githubusercontent.com/intel/llvm/sycl/sycl/include/sycl/ext/intel/esimd/xmx/dpas.hpp)
   checks depth at compile time. A smaller core count does not imply a smaller depth.
 
-- **G31 numerical behavior.** [Gemma MoE](../arcane/include/kernels/moe/xe2_gemma4_moe_esimd.hpp#L16-L26)
+- **G31 numerical behavior.** [Gemma MoE](../arcane/src/models/xe2_gemma4_moe_esimd.hpp#L16-L26)
   follows the G31 compiler's `tanh` lowering and uses an explicit add to control
   rounding. Recheck this operator and the [XeBit4 register and spill requirements](../arcane/include/kernels/quant/xe2_xebit4.hpp#L4-L10)
   for each compiler and device image.
@@ -360,7 +360,7 @@ The line references below identify the proposal in `w17c_multi_intel_gpu.diff`
    exports each partial buffer's allocation and imports it into each reader's context with its
    original offset. The [self-test](../arcane/include/runtime/tp_allreduce.hpp#L1876-L1920)
    checks alignment, rank tags and sums. On setup failure, release mappings,
-   report the reason and [stage through the host](../arcane/src/models/qwen4_graph.hpp#L4344-L4360).
+   report the reason and [stage through the host](../arcane/src/models/qwen4_graph.hpp#L4347-L4363).
    Keep [Inkling's separate exchange-pool checks](../arcane/include/runtime/tp_p2p_ink.hpp#L1399-L1434).
    Compare automatic selection against [`--no-p2p` or `B70_TP_P2P=0`](../arcane/tools/b70_engine.cpp#L1070-L1074)
    with the same [FP32 reduction order](../arcane/include/runtime/tp_allreduce.hpp#L4-L13).

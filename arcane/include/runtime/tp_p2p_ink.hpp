@@ -42,7 +42,7 @@
 #include "tp_allreduce.hpp"   // Wave-9L mailbox protocol (TpP2pGpuBarrier)
 #include "tp_p2p_ink_host.hpp"
 #include "ze_dyn_loader.hpp"
-#include "xe2_inkling_ops.hpp"
+#include "../../src/models/xe2_inkling_ops.hpp"
 
 #include <array>
 #include <cstddef>

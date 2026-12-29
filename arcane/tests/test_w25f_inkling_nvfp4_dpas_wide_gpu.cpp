@@ -12,7 +12,7 @@
 //        -Wno-overriding-option -I arcane/include{,/runtime,/loaders,/kernels/{moe,quant,dpas,attention,ssm,norm_hc,sampling}}
 //        arcane/tests/test_w25f_inkling_nvfp4_dpas_wide_gpu.cpp -o /tmp/test_w25f_nvfp4_wide
 // Run: ZE_AFFINITY_MASK=5 ZES_ENABLE_SYSMAN=1 timeout 180 /tmp/test_w25f_nvfp4_wide [--parity] [--bench]
-#include "xe2_inkling_ops.hpp"
+#include "../src/models/xe2_inkling_ops.hpp"
 #include "xe2_nvfp4_moe_dpas_m8.hpp"
 #include "xe2_nvfp4_moe_dpas_wide.hpp"
 

@@ -51,6 +51,7 @@
 
 #ifndef B70_SHARED_HOST_ONLY
 #include "device.hpp"
+#include "dispatch_m.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 
@@ -128,7 +129,7 @@ inline int q8p_wg_k(int N, int K) noexcept {
 }
 // K split of the shipped XMX dense launcher. Its N_TILES / WG_N only regroup tiles; WG_K fixes each output's sums.
 inline int q6k_wg_k(int N, int K, int M) noexcept {
-    const int w = b70::dense_kquant_iq4xs_dpas::select_cfg(GGML_Q6_K, N, K, M).wg_k;
+    const int w = b70::dense_kquant_iq4xs_dpas::select_cfg(GGML_Q6_K, N, K, M, b70::verify_mode_on()).wg_k;
     return (w == 2 || w == 4 || w == 16) ? w : 0;
 }
 

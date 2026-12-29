@@ -35,9 +35,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace b70 {
@@ -1017,36 +1019,66 @@ struct GdnXmxFusedKernel {
     }
 };
 
-// Grow-only per-(context, device) scratch for the Kernel A -> Kernel B records.
-struct GdnXmxScratchPool {
-    struct Entry { sycl::context ctx; sycl::device dev; uint8_t* ptr; size_t cap; };
-    std::mutex mu;
-    std::vector<Entry> entries;
-    uint8_t* get(sycl::queue& q, size_t bytes) {
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto& e : entries) {
-            if (e.ctx == q.get_context() && e.dev == q.get_device()) {
-                if (e.cap < bytes) {
-                    q.wait();
-                    if (e.ptr) sycl::free(e.ptr, e.ctx);
-                    e.ptr = nullptr;
-                    e.cap = 0;
-                    uint8_t* np = sycl::malloc_device<uint8_t>(bytes, q);
-                    e.ptr = np;
-                    e.cap = np ? bytes : 0;
-                }
-                return e.ptr;
-            }
-        }
-        uint8_t* p = sycl::malloc_device<uint8_t>(bytes, q);
-        entries.push_back(Entry{q.get_context(), q.get_device(), p, p ? bytes : 0});
-        return p;
+// Scratch for the Kernel A -> Kernel B records. One owner per in-order submission stream (the pattern of
+// GqaSplitKWorkspace). It grows on demand and only a growth waits, so a warm workspace adds no synchronization.
+struct GdnXmxWorkspace {
+    GdnXmxWorkspace() = default;
+    GdnXmxWorkspace(const GdnXmxWorkspace&) = delete;
+    GdnXmxWorkspace& operator=(const GdnXmxWorkspace&) = delete;
+    GdnXmxWorkspace(GdnXmxWorkspace&& other) noexcept
+        : bound_q_(std::move(other.bound_q_)), ptr_(std::exchange(other.ptr_, nullptr)),
+          cap_bytes_(std::exchange(other.cap_bytes_, 0)) {
+        other.bound_q_.reset();
     }
+    GdnXmxWorkspace& operator=(GdnXmxWorkspace&& other) noexcept {
+        if (this != &other) {
+            release();
+            bound_q_ = std::move(other.bound_q_);
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            cap_bytes_ = std::exchange(other.cap_bytes_, 0);
+            other.bound_q_.reset();
+        }
+        return *this;
+    }
+    ~GdnXmxWorkspace() { release(); }
+
+    uint8_t* reserve(sycl::queue& q, size_t bytes) {
+        if (!q.is_in_order()) throw std::logic_error("GdnXmxWorkspace requires an in-order queue");
+        if (!bound_q_) bound_q_.emplace(q);
+        if (q != *bound_q_) throw std::logic_error("GdnXmxWorkspace used with a different queue");
+        if (bytes <= cap_bytes_) return ptr_;
+        if (ptr_) {
+            bound_q_->wait_and_throw();
+            sycl::free(ptr_, bound_q_->get_context());
+            ptr_ = nullptr;
+            cap_bytes_ = 0;
+        }
+        ptr_ = sycl::malloc_device<uint8_t>(bytes, q);
+        if (!ptr_) throw std::runtime_error("GDN XMX workspace allocation failed");
+        cap_bytes_ = bytes;
+        return ptr_;
+    }
+    uint8_t* ensure(sycl::queue& q, size_t bytes) { return reserve(q, bytes); }
+    void release() noexcept {
+        if (ptr_) {
+            bool drained = false;
+            try { bound_q_->wait(); drained = true; } catch (...) {}
+            if (drained) {
+                try { sycl::free(ptr_, bound_q_->get_context()); } catch (...) {}
+            }
+            ptr_ = nullptr;
+            cap_bytes_ = 0;
+        }
+        bound_q_.reset();
+    }
+    uint8_t* data() const noexcept { return ptr_; }
+    size_t capacity_bytes() const noexcept { return cap_bytes_; }
+
+private:
+    std::optional<sycl::queue> bound_q_;
+    uint8_t* ptr_ = nullptr;
+    size_t cap_bytes_ = 0;
 };
-inline GdnXmxScratchPool& gdn_xmx_scratch_pool() {
-    static GdnXmxScratchPool* pool = new GdnXmxScratchPool();   // never destroyed (no free after context teardown)
-    return *pool;
-}
 
 // Work-group shape: keep >= 32 work-groups (one per B70 Xe-core) where possible.
 inline int gdn_xmx_default_npair(int H_v) {
@@ -1055,14 +1087,14 @@ inline int gdn_xmx_default_npair(int H_v) {
     return 4;
 }
 
-// Always launches (no env gate). Tokens are processed in segments of seg_tokens (multiple of 16) so the scratch stays
+// Always launches (no env gate) on an in-order queue, with scratch from ws. Tokens are processed in segments of seg_tokens (multiple of 16) so the scratch stays
 // bounded (seg/16 * H_v * 2304 B; 18.9 MB at seg = 4096, H_v = 32). Returns the last event.
 inline sycl::event launch_gdn_xmx_prefill_128(
     sycl::queue& q,
     const float* Q, const float* K, const float* V,
     const float* g, const float* beta,
     const float* state_in, float* state_out, float* out,
-    int M, int H_k, int H_v, int hv_offset, int hf_v_per_k,
+    int M, int H_k, int H_v, int hv_offset, int hf_v_per_k, GdnXmxWorkspace& ws,
     int npair = 0, int prec = GDN_XMX_F16X3, int seg_tokens = 4096, bool fused = false
 ) {
     if (npair == 0) npair = gdn_xmx_default_npair(H_v);
@@ -1076,10 +1108,7 @@ inline sycl::event launch_gdn_xmx_prefill_128(
     const bool use_fused = false;
 #endif
     uint8_t* scr = nullptr;
-    if (!use_fused) {
-        scr = gdn_xmx_scratch_pool().get(q, static_cast<size_t>(seg / 16) * H_v * gdnx_detail::ITEM_BYTES);
-        if (!scr) throw std::runtime_error("launch_gdn_xmx_prefill_128: scratch allocation failed");
-    }
+    if (!use_fused) scr = ws.reserve(q, static_cast<size_t>(seg / 16) * H_v * gdnx_detail::ITEM_BYTES);
     sycl::event ev;
     for (int m0 = 0; m0 < M; m0 += seg) {
         const int Ms = std::min(seg, M - m0);
@@ -1137,7 +1166,7 @@ inline sycl::event launch_gdn_xmx_prefill_128(
 }
 
 // Drop-in for launch_gdn_chunkwise_prefill_128 (in-place ssm_state) or the final-only form (final_dst != nullptr:
-// read ssm_state, write S_M to final_dst only). Returns false (nothing launched) when B70_GDN_XMX=0, M is below
+// read ssm_state, write S_M to final_dst only). Returns false (nothing launched) when ws is null, B70_GDN_XMX=0, M is below
 // B70_GDN_XMX_MIN_M (default 64), or a pointer is not 64-byte aligned (2D LSC surfaces).
 // B70_GDN_XMX_PREC: 0 fp16, 1 fp16 hi/lo split (default), 2 bf16, 3 bf16 hi/lo split.
 // B70_GDN_XMX_NPAIR: XMX thread pairs per work-group (8 state rows each), 0 auto | 4 | 8 | 16.  B70_GDN_XMX_SEG: tokens per segment (default 4096).
@@ -1152,7 +1181,8 @@ inline bool try_launch_gdn_xmx_prefill_128(
     float* ssm_state, float* out,
     int M, int H_k, int H_v, int hv_offset = 0,
     int hf_v_per_k = 0,
-    float* final_dst = nullptr
+    float* final_dst = nullptr,
+    GdnXmxWorkspace* ws = nullptr
 ) {
     static const bool enabled = env_flag("B70_GDN_XMX", true);
     static const int min_m = env_int("B70_GDN_XMX_MIN_M", 64);
@@ -1160,7 +1190,7 @@ inline bool try_launch_gdn_xmx_prefill_128(
     static const int npair_env = env_int("B70_GDN_XMX_NPAIR", 0);
     static const int seg_env = env_int("B70_GDN_XMX_SEG", 4096);
     static const bool fused = env_flag("B70_GDN_XMX_FUSED", false);
-    if (!enabled || !q.is_in_order()) return false;
+    if (!enabled || !ws || !q.is_in_order()) return false;
     if (M < min_m || M < 1 || M > (1 << 24) || H_k <= 0 || H_v <= 0 || H_k > 32768 || H_v > 32768) return false;
     if (hv_offset < 0 || hf_v_per_k < 0) return false;
     if (static_cast<uint64_t>(M) * static_cast<uint64_t>(H_v) > (1ull << 29)) return false;
@@ -1171,7 +1201,7 @@ inline bool try_launch_gdn_xmx_prefill_128(
     if (final_dst && !a64(final_dst)) return false;
     const int npair = (npair_env == 4 || npair_env == 8 || npair_env == 16) ? npair_env : 0;
     launch_gdn_xmx_prefill_128(q, Q, K, V, g, beta, ssm_state, final_dst ? final_dst : ssm_state, out,
-                               M, H_k, H_v, hv_offset, hf_v_per_k, npair, prec, seg_env, fused);
+                               M, H_k, H_v, hv_offset, hf_v_per_k, *ws, npair, prec, seg_env, fused);
     return true;
 }
 

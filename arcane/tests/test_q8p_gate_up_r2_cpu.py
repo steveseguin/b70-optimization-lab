@@ -254,7 +254,7 @@ def main():
 
     dpas = ARCANE / "include/kernels/dpas"
     split = kernel_body((dpas / "xe2_gemv.hpp").read_text(encoding="utf-8"), "GemvQ8PR2EsimdKernel")
-    grouped = kernel_body((dpas / "xe2_q8p_gate_up_r2.hpp").read_text(encoding="utf-8"),
+    grouped = kernel_body((ARCANE / "src/models/xe2_q8p_gate_up_r2.hpp").read_text(encoding="utf-8"),
                           "GemvQ8PGateUpR2EsimdKernel")
     # Instrument the actual output indices without changing the stored values.
     grouped = re.sub(r"\bY\[([^\]]+)\]", r"output(Y, \1)", grouped)

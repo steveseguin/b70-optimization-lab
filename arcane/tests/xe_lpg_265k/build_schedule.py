@@ -12,7 +12,7 @@ import build_xe_lpg_qwen4_chat as chat  # noqa: E402
 
 KERNELS = TESTS.parent / "include/kernels"
 SHARED = KERNELS / "dpas/xe2_gemv.hpp"
-EXPERT = KERNELS / "moe/xe_lpg_qwen4_expert.hpp"
+EXPERT = TESTS.parent / "src/models/xe_lpg_qwen4_expert.hpp"
 CHECK = [
     "launch_moe_group_plan",
     "SortedMoeGateUpActScalarKernelILj12ELb0E",

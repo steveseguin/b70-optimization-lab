@@ -13,7 +13,7 @@
 //        -Iarcane/include -Iarcane/include/runtime -Iarcane/include/kernels/attention \
 //        arcane/tests/test_w25g_swa_relpe_q8_gpu.cpp -o /tmp/test_w25g_swa_relpe_q8
 // Run: ZE_AFFINITY_MASK=5 ZES_ENABLE_SYSMAN=1 timeout 180 /tmp/test_w25g_swa_relpe_q8 [--no-bench]
-#include "xe2_swa_relpe_q8.hpp"
+#include "../src/models/xe2_swa_relpe_q8.hpp"
 
 #include <algorithm>
 #include <bit>

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     graph = (ROOT / "src/models/mla_moe_graph.hpp").read_text()
-    kernels = (ROOT / "include/kernels/attention/xe2_mla_attn.hpp").read_text()
+    kernels = (ROOT / "src/models/xe2_mla_attn.hpp").read_text()
     attention = graph.split("void attention(", 1)[1].split("void ffn(", 1)[0]
     gemm = kernels.split("struct MlaHeadGemmXmxKernel", 1)[1].split("} // namespace detail", 1)[0]
     forward = graph.split("void forward_rows(", 1)[1].split("void sample_logits(", 1)[0]

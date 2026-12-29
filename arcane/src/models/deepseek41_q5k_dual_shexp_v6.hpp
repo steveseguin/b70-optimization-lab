@@ -38,6 +38,9 @@
 #include <limits>
 #include <stdexcept>
 
+#ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
+#endif
 #include "xe2_dsv41_q5k_prefill_v6.hpp"
 
 namespace b70::dsv41_q5k_dual_shexp_v6 {

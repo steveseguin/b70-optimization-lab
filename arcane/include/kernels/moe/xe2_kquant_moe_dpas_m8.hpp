@@ -4,6 +4,8 @@
 // Wave-16B (Carbon Pro) extends expert widths and reads GGML_Q8_0 down weights in place
 // (source SHA256 768a33fb2fa9af5b1e88c21bacd96ebc05b5212d8e974c54c781886631b3a485).
 // Each 16-row tile occupies exactly the same storage as the original GGUF blocks.
+#include "kernel_plan_types.hpp"
+
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -20,22 +22,6 @@
 #include <stdexcept>
 
 namespace b70::kquant_moe_dpas {
-
-inline bool kquant_env_flag(const char* name, bool def) noexcept {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return def;
-    return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
-           std::strcmp(v, "FALSE") != 0 && std::strcmp(v, "off") != 0 &&
-           std::strcmp(v, "OFF") != 0;
-}
-
-inline bool grouped_down_nt2_enabled() noexcept {
-    return kquant_env_flag("B70_KQUANT_GROUPED_DOWN_NT2", true);
-}
-
-inline bool k45_down_nt2_enabled() noexcept {
-    return kquant_env_flag("B70_KQUANT_K45_DOWN_NT2", true);
-}
 
 namespace es  = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
@@ -1332,7 +1318,8 @@ inline DpasEvents launch_q80_moe_down_dpas_m8(
 // still occupies a full E rows, while the slot buffer only holds this stripe.
 inline sycl::event launch_grouped_down_stripe(
     sycl::queue& q, uint32_t type, const void* weights, const MoeDpasScratchM8& ws,
-    const int32_t* tile_starts, size_t max_tiles, int E, int FF, int first_col, int width
+    const int32_t* tile_starts, size_t max_tiles, int E, int FF, int first_col, int width,
+    const KquantDownPlan& plan = {}
 ) {
     if (!q.is_in_order() || width <= 0 || width % 32 || first_col < 0 ||
         first_col % 32 || first_col > E - width || !ggml_kquant_block_bytes(type))
@@ -1340,8 +1327,8 @@ inline sycl::event launch_grouped_down_stripe(
     const size_t row_bytes = static_cast<size_t>(FF / 256) * ggml_kquant_block_bytes(type);
     const size_t exp_bytes = row_bytes * E;
     const auto* stripe = static_cast<const uint8_t*>(weights) + first_col * row_bytes;
-    const bool nt2_grouped = grouped_down_nt2_enabled();
-    const bool nt2_k45 = nt2_grouped && k45_down_nt2_enabled();
+    const bool nt2_grouped = plan.grouped_nt2;
+    const bool nt2_k45 = nt2_grouped && plan.k45_nt2;
     auto launch = [&]<uint32_t WT, int Threads>() {
         if constexpr (WT == GGML_Q6_K) {
             if (nt2_grouped) {
@@ -1411,7 +1398,7 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
     const float* X, const int32_t* exp_ids, const float* exp_wts, float* out,
     const MoeDpasScratchM8& ws,
     int M, int top_k, int E, int FF_exp, int K,
-    bool add_to_out = false, int exp_lo = 0, int exp_hi = 256
+    bool add_to_out = false, int exp_lo = 0, int exp_hi = 256, const KquantDownPlan& plan = {}
 ) {
     const size_t max_u = static_cast<size_t>(M * top_k);
     const size_t eb_gu_dw = static_cast<size_t>(K / 256) * ggml_kquant_block_bytes(gu_wtype) * static_cast<size_t>(FF_exp) / 4u;
@@ -1439,7 +1426,7 @@ inline DpasEvents launch_kquant_moe_ffn_dpas_m8(
                 q, W_down, ws.d_act_hf, ws, max_u, E, FF_exp);
         }
         const size_t eb_dn_b = static_cast<size_t>(FF_exp / 256) * ggml_kquant_block_bytes(dn_wtype) * static_cast<size_t>(E);
-        const bool nt2_k45 = ((E % 32) == 0) && k45_down_nt2_enabled();
+        const bool nt2_k45 = ((E % 32) == 0) && plan.k45_nt2;
         auto down45 = [&]<uint32_t WT, int Threads>() {
             if (nt2_k45) {
                 return q.parallel_for(
@@ -1490,7 +1477,7 @@ inline DpasEvents launch_kquant_moe_grouped_prefill(
     const int32_t* ids, const float* weights, float* out, const MoeDpasScratchM8& ws,
     const int32_t* tile_starts, size_t max_tiles, size_t down_scratch_floats,
     int M, int top_k, int E, int FF, int K, int lo, int hi,
-    ReportStripe report_stripe
+    ReportStripe report_stripe, const KquantDownPlan& plan = {}
 ) {
     if (M <= 8 || !q.is_in_order() || (FF != 256 && FF != 512) ||
         !ggml_kquant_block_bytes(dn_type) || !can_launch_kquant_moe_dpas_m8(
@@ -1515,7 +1502,8 @@ inline DpasEvents launch_kquant_moe_grouped_prefill(
     sycl::event down, reduce;
     for (int first = 0; first < E; first += stripe) {
         const int width = std::min(stripe, E - first);
-        down = launch_grouped_down_stripe(q, dn_type, W_down, ws, tile_starts, max_tiles, E, FF, first, width);
+        down = launch_grouped_down_stripe(q, dn_type, W_down, ws, tile_starts, max_tiles, E, FF, first, width,
+                                          plan);
         reduce = launch_grouped_reduce_stripe(q, ws.d_down_slot, ids, weights, out, M, top_k, E, lo, hi, first, width);
         report_stripe(down, reduce, width);
     }

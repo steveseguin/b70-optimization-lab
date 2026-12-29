@@ -3,7 +3,7 @@
 // Pass the UD-Q4_K_XL first GGUF shard. The default tests one trunk layer per
 // quantization pair. Use --all or --layer N to select others. No generation,
 // shared expert or residual is included in this routed-expert operator check.
-#include "xe_lpg_qwen4_expert.hpp"
+#include "../src/models/xe_lpg_qwen4_expert.hpp"
 #include "xe2_ops.hpp"
 
 #include <algorithm>

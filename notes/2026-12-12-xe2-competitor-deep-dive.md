@@ -84,12 +84,12 @@ throughout. A driver can stage a pageable transfer synchronously. Measure overla
 At visible length `L`, `B=floor(L/4)` complete groups compete for 512 positions. The first sparse row is
 **L=2,052**. Attend the selected groups and the remaining `L mod 4` tokens. For four index heads the score is
 `sum_h max(0, dot(q_h,k_pool)) / sqrt(128)`. Matching the set is insufficient. Reordering keys changes the
-FP32 online softmax. [Arcane’s row plan](../arcane/include/kernels/attention/xe2_qsa_decode.hpp#L51-L115) gives sparse rows 16 chains and dense rows up to 32.
+FP32 online softmax. [Arcane’s row plan](../arcane/src/models/xe2_qsa_decode.hpp#L51-L115) gives sparse rows 16 chains and dense rows up to 32.
 Mixed verify rows can straddle the transition. Tree visibility follows each row’s logical depth.
 
 | Selection path | Launch and memory budget | Ordering contract |
 | --- | --- | --- |
-| [Arcane fast](../arcane/include/kernels/attention/xe2_qsa_decode.hpp#L1096-L1291) | One launch, one WG/row, SG16, GRF128. WG256 with 4/8/16/32 keys per lane through 8,192 blocks, WG1024 with 16/32 through 32,768. Eight nibble passes over registers. Four packed 64-bit histogram words per SG plus two 32-bit state words in local memory. | Key is `v > 0 ? bits(v) : 0`. Lowest block ID wins ties. One packed greater/equal scan emits the entire set in ascending ID order. |
+| [Arcane fast](../arcane/src/models/xe2_qsa_decode.hpp#L1096-L1291) | One launch, one WG/row, SG16, GRF128. WG256 with 4/8/16/32 keys per lane through 8,192 blocks, WG1024 with 16/32 through 32,768. Eight nibble passes over registers. Four packed 64-bit histogram words per SG plus two 32-bit state words in local memory. | Key is `v > 0 ? bits(v) : 0`. Lowest block ID wins ties. One packed greater/equal scan emits the entire set in ascending ID order. |
 | [Arcane fallback](../arcane/include/kernels/norm_hc/xe2_ops.hpp#L6052-L6149) | One WG256 per row, 72 B dynamic SLM. Eight full histogram traversals with local atomics, then a count and an emit traversal. At 262,144 scores that is 10 MiB of source-level score reads/row before caching. | Retains ascending order. The 32,769th **complete** block triggers fallback. |
 | [tolewis #7350](https://github.com/ashhart/TensorFold/pull/7350) · [kernel](https://github.com/ashhart/TensorFold/blob/a834609124c43dba0c854c0fced66268fd63c61f/zig/kernels/xpu/flashnext/fn_ctrl_fast.cl#L199-L590) | Under `XPU_CTRL_FAST`, four launches become one WG256/row at GRF128. Three 2,048-word arrays plus 39 words give 24,732 B declared, 24,736 B emitted. Adjacent lanes coalesce histogram atomics. Refine in SLM if ≤2,048 candidates, else rescan. | Float flip for signed keys. Emit strictly greater blocks ascending, **then** equal blocks ascending, expanded into token IDs. An early tie at ID 0 and a larger score at ID 1 give opposite traversal orders. |
 | [xe-serve current](https://github.com/SergiioB/xe-serve/blob/7673686f5c70dc4375b8d9001a13ad379e3b026d/kernels/qwen4_ops.cl#L1037-L1518) | WG256 SG16 GRF128. `hist/collect/select` use 8,192 / 8,288 / 24,864 B. One launch for short rows or three for split rows. Whole rows up to 4,096 keys repurpose both halves of candidate storage. | Clamp sign-bit words to zero, refine 11+10+10 bits, stable scan in group order. More than 2,048 ties can stream through emission. Positive NaN payloads still differ from Arcane’s comparison. |
@@ -243,8 +243,8 @@ Each lane keeps 8×8 state floats. Local arrays need `4×(256+266×2)=3,152 B`, 
 It scales Q before the dot, rounds β and the recurrent output to BF16 and rounds again in gated norm.
 
 [Arcane’s ordinary fused chain](../arcane/src/models/qwen4_graph.hpp#L7624-L7677) already covers eligible M=1–15 with ring, replay and tree
-variants. [S=128 geometry](../arcane/include/kernels/ssm/xe2_gdn_fused.hpp#L308-L358) uses one WG1024
-per value head, SG16 GRF128, 2×8 state floats per lane. [Dynamic storage](../arcane/include/kernels/ssm/xe2_gdn_fused.hpp#L122-L127)
+variants. [S=128 geometry](../arcane/src/models/xe2_gdn_fused.hpp#L308-L358) uses one WG1024
+per value head, SG16 GRF128, 2×8 state floats per lane. [Dynamic storage](../arcane/src/models/xe2_gdn_fused.hpp#L122-L127)
 is `4×(914M+256)+4` B including the last-reader flag, 4,684 B at M=1. Grouping both V heads could remove
 the shared Q/K arrival counter but quadruples per-lane state. Retain Arcane’s post-dot scaling and FP32 order.
 

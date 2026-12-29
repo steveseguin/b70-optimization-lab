@@ -1680,9 +1680,6 @@ inline constexpr int kMinM16Tiles = 12;
 inline constexpr int kDecRc8WgN = 4;
 // Wave-25L Track A: largest M that the s32_bw tile plans (Dsv41MoeDpasWorkspace::s32_bw) apply to.
 inline constexpr int kS32BwMaxM = 64;
-// Test hook: GateUp kernel launches enqueued by the last launch_dsv41_routed_moe_dpas_prepared on this thread
-// (the first that many emitted events are GateUp, the rest DownScale). Host-only bookkeeping.
-inline thread_local int tls_last_gu_launches = 0;
 
 // Card-5 repeated cold-DRAM ABBA: these RC8 pairs cleared 1.04x at both hit counts.
 // RC4 regressed everywhere; all other RC8 pairs missed 1.04x at 512 hits on repeat.
@@ -1906,6 +1903,10 @@ inline Dsv41MoEDpasPreparedPlan prepare_dsv41_routed_moe_dpas_meta(
     return plan;
 }
 
+// out_gu_launches (optional, host only): number of GateUp kernel launches this call enqueued.
+// When prepacked_x_hf is null, one FP32->FP16 packing event is emitted before GateUp; the next
+// *out_gu_launches events are GateUp, and the remaining events are DownScale.
+// Reset to 0 on entry, before the arguments are checked.
 inline bool launch_dsv41_routed_moe_dpas_prepared(
     sycl::queue& q,
     uint32_t gu_type, const uint8_t* w_gate, const uint8_t* w_up,
@@ -1917,11 +1918,12 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
     const hf* prepacked_x_hf = nullptr,
     bool use_slm_a = true,
     bool use_rc4 = true,
-    hf* out_hf = nullptr
+    hf* out_hf = nullptr,
+    int* out_gu_launches = nullptr
 ) {
     using namespace detail;
     using iq3_moe_dpas::aligned16;
-    tls_last_gu_launches = 0;
+    if (out_gu_launches) *out_gu_launches = 0;
 
     const int n_hits = plan.n_hits;
     const int M = plan.M;
@@ -2049,7 +2051,6 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
         auto launch_gu = [&]<uint32_t WT, bool ACT_OUT_FP32, int RC, bool SLM_A, bool Packed,
                              int WN = 8, int WK = 1, int NT = 1>(int offset, int count) {
             using Kernel = EsimdDsv41GateUpDpasKernel<WT, ACT_OUT_FP32, RC, SLM_A, Packed, WN, WK, NT>;
-            ++tls_last_gu_launches;
             const uint32_t* lut = Packed ? ws.d_packed2b : ws.lut_for<WT>();
             if (!aligned16(lut)) throw std::invalid_argument("launch_dsv41_routed_moe_dpas: null gate/up LUT");
             const size_t out_tiles = (static_cast<size_t>(FF / 16) + NT - 1u) / NT;
@@ -2060,6 +2061,7 @@ inline bool launch_dsv41_routed_moe_dpas_prepared(
                        x_hf_src, lut, d_u_exp, d_u_cnt, d_u_tok, d_u_slot, plan.gu_inl,
                        ws.d_act_hf, fallback_act_f32, exp_dw_gu, FF, E, clamp_exp, offset, plan.stride()});
             ::b70::prof_emit(ev_gu);
+            if (out_gu_launches) ++*out_gu_launches;
         };
         auto dispatch_gu = [&]<uint32_t WT, bool ACT_OUT_FP32, bool SLM_A>() {
             // Only the experimental RC2 path needs the compressed IQ1 LUT on decode.
@@ -2221,14 +2223,16 @@ inline bool launch_dsv41_routed_moe_dpas(
     const hf* prepacked_x_hf = nullptr,
     bool use_slm_a = true,
     bool use_rc4 = true,
-    hf* out_hf = nullptr
+    hf* out_hf = nullptr,
+    int* out_gu_launches = nullptr
 ) {
     const Dsv41MoEDpasPreparedPlan plan =
         prepare_dsv41_routed_moe_dpas_meta(q, hits, n_hits, M, n_local_experts, ws, host_stage,
                                           false, supports_m16(gu_type, dn_type, use_slm_a, ws.m16_all));
     return launch_dsv41_routed_moe_dpas_prepared(
         q, gu_type, w_gate, w_up, dn_type, w_down, x, out, fallback_act_f32,
-        plan, n_local_experts, FF, E, clamp_exp, ws, prepacked_x_hf, use_slm_a, use_rc4, out_hf);
+        plan, n_local_experts, FF, E, clamp_exp, ws, prepacked_x_hf, use_slm_a, use_rc4, out_hf,
+        out_gu_launches);
 }
 
 } // namespace b70::dsv41_moe_dpas

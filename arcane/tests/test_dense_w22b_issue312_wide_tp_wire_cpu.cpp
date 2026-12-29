@@ -2,6 +2,7 @@
 // rank partials instead of model projections to isolate the TP wire from GEMM dispatch.
 #include "gguf.hpp"
 #include "model_graph.hpp"
+#include "prof_step_stub.hpp"
 #include "prompt_lookup.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_host_cache.hpp"
@@ -140,7 +141,7 @@ struct TPAllReduce {
     }
 };
 
-struct DevWeight { int type = 0; void* ptr = nullptr; };
+struct DevWeight { int type = 0; void* ptr = nullptr; size_t nbytes = 0; };
 struct InlineTokens8 { int32_t ids[8]; };
 void launch_add_inplace(sycl::queue&, float* x, const float* p, size_t n) {
     for (size_t i = 0; i < n; ++i) x[i] += p[i];

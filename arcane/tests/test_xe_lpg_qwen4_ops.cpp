@@ -141,7 +141,8 @@ void recurrent(sycl::queue& q, const GGUFFile& gg) {
         }
     }
     Buffer<> d_q(q,query), d_k(q,key), d_v(q,value), d_state(q,initial), raw(q,M*V), out(q,M*V);
-    launch_gdn_step_qwen4_impl<S>(q,d_q.p,d_k.p,d_v.p,g.p,beta.p,d_state.p,raw.p,M,HK,HV);
+    GdnXmxWorkspace gdn_ws;
+    launch_gdn_step_qwen4_impl<S>(q,d_q.p,d_k.p,d_v.p,g.p,beta.p,d_state.p,raw.p,M,HK,HV,0,nullptr,0,0,0,nullptr,0,0u,&gdn_ws);
     launch_gated_rmsnorm_sigmoid_strided(q,raw.p,d_z.p,3*V,2*V,d_norm.p,out.p,M,HV,S,eps);
     const Vec step = out.read(), final_state = d_state.read();
     check("GDN recurrent output", result, raw.read(), 5.e-7f);

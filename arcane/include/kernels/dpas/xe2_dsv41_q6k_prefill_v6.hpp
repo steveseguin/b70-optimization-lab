@@ -338,28 +338,31 @@ struct EsimdDsv41Q6KPrefillV6Kernel {
 
 template<int WN, bool GROUPED>
 inline sycl::event launch_q6k_v6_c1(sycl::queue& q, const uint8_t* W, const sycl::half* X, float* Y, sycl::half* YH,
-                                    int M, int N, int K, int G, int x_pitch, int y_pitch) {
+                                    int M, int N, int K, int G, int x_pitch, int y_pitch,
+                                    ProfEmitFn emit = nullptr) {
     using Kernel = EsimdDsv41Q6KPrefillV6Kernel<WN, GROUPED>;
     const size_t n_wg = size_t(N / (32 * WN)) * size_t(G);
     const size_t m_wg = (size_t(M) + kRowsWg - 1) / kRowsWg;
     const sycl::nd_range<2> grid({n_wg * Kernel::THREADS, m_wg}, {size_t(Kernel::THREADS), 1});
-    return ::b70::prof_emit(q.parallel_for(grid, Kernel{W, X, Y, YH, M, N, K, x_pitch, y_pitch}));
+    const sycl::event ev = q.parallel_for(grid, Kernel{W, X, Y, YH, M, N, K, x_pitch, y_pitch});
+    return emit ? emit(ev) : ev;
 }
 
 // One C1 launch. Dense: G = 1, x_pitch = K, y_pitch = N, YH = null. Grouped wo_a: G = 8 with YH (Y optional),
 // pitches 8 * K and 8 * N. wn = 0 picks c1_wn. Throws on invalid arguments.
 inline sycl::event launch_dsv41_q6k_v6(sycl::queue& q, const void* Wv, const sycl::half* X, float* Y, sycl::half* YH,
-                                       int M, int N, int K, int G, int x_pitch, int y_pitch, int wn = 0) {
+                                       int M, int N, int K, int G, int x_pitch, int y_pitch, int wn = 0,
+                                       ProfEmitFn emit = nullptr) {
     const auto* W = static_cast<const uint8_t*>(Wv);
     if (!wn) wn = c1_wn(N, M, G);
     if (!q.is_in_order() || !valid_v6_io(W, X, Y, YH, M, N, K, G, x_pitch, y_pitch) || !wn_ok(N, wn))
         throw std::invalid_argument("DSV41 Q6_K V6 invalid launch arguments");
     auto go = [&]<bool GR>() {
         switch (wn) {
-            case 8: return launch_q6k_v6_c1<8, GR>(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch);
-            case 4: return launch_q6k_v6_c1<4, GR>(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch);
-            case 2: return launch_q6k_v6_c1<2, GR>(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch);
-            default: return launch_q6k_v6_c1<1, GR>(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch);
+            case 8: return launch_q6k_v6_c1<8, GR>(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, emit);
+            case 4: return launch_q6k_v6_c1<4, GR>(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, emit);
+            case 2: return launch_q6k_v6_c1<2, GR>(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, emit);
+            default: return launch_q6k_v6_c1<1, GR>(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, emit);
         }
     };
     return G == 8 ? go.template operator()<true>() : go.template operator()<false>();
@@ -368,9 +371,9 @@ inline sycl::event launch_dsv41_q6k_v6(sycl::queue& q, const void* Wv, const syc
 // Same arguments and bits as launch_dsv41_q6k_v6; C2 wave-split row chunks where the V6 rule applies.
 inline sycl::event launch_dsv41_q6k_v6_c2(sycl::queue& q, const void* W, const sycl::half* X, float* Y,
                                           sycl::half* YH, int M, int N, int K, int G, int x_pitch, int y_pitch,
-                                          int wn = 0) {
+                                          int wn = 0, ProfEmitFn emit = nullptr) {
     const int rows = c2_rows_per_launch(N, M, G);
-    if (!rows) return launch_dsv41_q6k_v6(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, wn);
+    if (!rows) return launch_dsv41_q6k_v6(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, wn, emit);
     if (!wn) wn = c1_wn(N, M, G);
     if (!q.is_in_order() || !valid_v6_io(W, X, Y, YH, M, N, K, G, x_pitch, y_pitch) || !wn_ok(N, wn))
         throw std::invalid_argument("DSV41 Q6_K V6 C2 invalid launch arguments");
@@ -379,7 +382,7 @@ inline sycl::event launch_dsv41_q6k_v6_c2(sycl::queue& q, const void* W, const s
         const size_t r = size_t(r0);
         ev = launch_dsv41_q6k_v6(q, W, X + r * size_t(x_pitch), Y ? Y + r * size_t(y_pitch) : nullptr,
                                  YH ? YH + r * size_t(y_pitch) : nullptr, M - r0 < rows ? M - r0 : rows, N, K, G,
-                                 x_pitch, y_pitch, wn);
+                                 x_pitch, y_pitch, wn, emit);
     }
     return ev;
 }
@@ -387,24 +390,28 @@ inline sycl::event launch_dsv41_q6k_v6_c2(sycl::queue& q, const void* W, const s
 #endif  // !B70_SHARED_HOST_ONLY && !B70_XE_LPG
 
 #ifndef B70_SHARED_HOST_ONLY
+// emit: the caller's profiling hook (::b70::prof_emit).
 // Graph entry: false (nothing launched) unless q6k_v6_cfg enables (N, K, G, M) and the I/O is valid.
 inline bool try_launch_dsv41_q6k_v6_c2(sycl::queue& q, const void* W, const sycl::half* X, float* Y, sycl::half* YH,
-                                       int M, int N, int K, int G, int x_pitch, int y_pitch) {
+                                       int M, int N, int K, int G, int x_pitch, int y_pitch,
+                                       ProfEmitFn emit = nullptr) {
 #ifdef B70_XE_LPG
     (void)q; (void)W; (void)X; (void)Y; (void)YH; (void)M; (void)N; (void)K; (void)G; (void)x_pitch; (void)y_pitch;
+    (void)emit;
     return false;
 #else
     const int cfg = q6k_v6_cfg(N, K, G, M);
     if (!cfg || !q.is_in_order() || !wn_ok(N, cfg_wn(cfg)) || !valid_v6_io(W, X, Y, YH, M, N, K, G, x_pitch, y_pitch))
         return false;
-    if (cfg_c2(cfg)) launch_dsv41_q6k_v6_c2(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, cfg_wn(cfg));
-    else launch_dsv41_q6k_v6(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, cfg_wn(cfg));
+    if (cfg_c2(cfg)) launch_dsv41_q6k_v6_c2(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, cfg_wn(cfg), emit);
+    else launch_dsv41_q6k_v6(q, W, X, Y, YH, M, N, K, G, x_pitch, y_pitch, cfg_wn(cfg), emit);
     return true;
 #endif
 }
 #else
 template<class Queue>
-inline bool try_launch_dsv41_q6k_v6_c2(Queue&, const void*, const void*, float*, void*, int, int, int, int, int, int) {
+inline bool try_launch_dsv41_q6k_v6_c2(Queue&, const void*, const void*, float*, void*, int, int, int, int, int, int,
+                                       std::nullptr_t = nullptr) {
     return false;
 }
 #endif

@@ -33,6 +33,7 @@ CPP = r"""
 #include "gguf.hpp"
 #include "prompt_lookup.hpp"
 #include "model_graph.hpp"
+#include "prof_step_stub.hpp"
 #include <cassert>
 #include <map>
 #include <random>
@@ -159,6 +160,7 @@ struct DenseGraph : ModelGraphBase {
     bool in_prefill_ = false, q8_kv = false;
     QualityMode quality_mode_ = QualityMode::Lossless;
     DecodeWire decode_wire_ = DecodeWire::Auto;
+    GraphProf prof_{"dense"};
     RuntimePromptLookup lookup_;
     std::vector<int32_t> lookup_hist_;
     struct {
@@ -181,7 +183,7 @@ struct DenseGraph : ModelGraphBase {
     } allreduce;
     struct {
         struct { void reset() {} float* cur() { return nullptr; } } p2p_partial;
-        struct { int type = 0; float* ptr = nullptr; } lm_head;
+        struct { int type = 0; float* ptr = nullptr; size_t nbytes = 0; } lm_head;
         float x[256]{}, *d_x = x, *d_norm = x, *d_logits = x, *output_norm = x, *d_partial = x;
         int32_t d_argmax[64]{};
     } ranks[1];
@@ -370,7 +372,7 @@ def main():
         subprocess.run([*cxx, *flags, "-std=c++20", "-O2", "-ffp-contract=off", "-UNDEBUG",
                         "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", "-DB70_SHARED_HOST_ONLY",
                         f"-I{ROOT}/include/runtime", f"-I{ROOT}/include/loaders",
-                        f"-I{ROOT}/src/models", f"-I{ROOT}/include/kernels/sampling", "-x", "c++", "-", "-o", exe],
+                        f"-I{ROOT}/src/models", f"-I{ROOT}/include/kernels/sampling", f"-I{ROOT}/tests", "-x", "c++", "-", "-o", exe],
                        input=harness(), text=True, check=True)
         env = os.environ.copy()
         env.pop("B70_LFM3_FAST_CONV", None)

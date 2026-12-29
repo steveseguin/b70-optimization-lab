@@ -258,6 +258,9 @@ public:
     // immediately before any generation/draft step; graphs with finite drafter KV windows
     // (e.g. Qwen4 DFlash-2) may skip populating drafter context rows outside that window.
     virtual void set_prefill_future_tokens(int /*n_future_tokens*/) {}
+    // Profiler-only prefill hint for paths that bypass prefill_tokens() (uncached single-rank prefill, prefill_append).
+    // Never changes wire precision or arithmetic.
+    virtual void set_prof_prefill(bool /*on*/) noexcept {}
     // Optional graph-managed prompt prefill with host-RAM prefix reuse and request-end state keep.
     virtual void set_serve_mode(bool /*serve*/) {}
     virtual bool supports_host_prefill() const { return false; }

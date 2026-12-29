@@ -17,6 +17,7 @@
 
 #include <sycl/sycl.hpp>
 #include "kernels/attention/xe2_gqa_splitk.hpp"
+#include "runtime/kernel_plan_config.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -164,7 +165,7 @@ bool launch_on(sycl::queue& q, const StreamTask& t, const float* Q_ptr, float* o
             t.d_kf.p, t.d_vf.p, t.d_kq.p, t.d_ks.p, t.d_vq.p, t.d_vs.p,
             out_ptr + static_cast<size_t>(off) * row_stride,
             sub_m, t.pos0 + off, t.spec.nh, t.spec.nkv, t.spec.hd,
-            t.scale, t.spec.swa, scratch, scratch_floats);
+            t.scale, t.spec.swa, scratch, scratch_floats, b70::detail::gqa_splitk_enabled());
         if (!ok) all_ok = false;
     }
     return all_ok;

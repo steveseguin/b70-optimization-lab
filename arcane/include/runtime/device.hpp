@@ -175,6 +175,7 @@ struct ProfAccum {
         double bytes = 0.0;
         bool count_in_busy = true;
         bool detail_only = false; // own row only: not in busy / tp_sync / span / gaps (a span row already covers it)
+        bool is_span = false;     // elapsed barrier interval: tracked separately from kernel events / launch counts
     };
     struct Row {
         double ms = 0.0;
@@ -185,6 +186,10 @@ struct ProfAccum {
         double ms = 0.0;
         long calls = 0;
     };
+    struct SpanRow {
+        double ms = 0.0;
+        long count = 0;
+    };
     struct GapRow {
         double ms = 0.0;
         long count = 0;
@@ -194,6 +199,7 @@ struct ProfAccum {
     std::string tag;
     std::vector<EvRec> pending;
     std::map<std::string, Row> rows;
+    std::map<std::string, SpanRow> span_rows;
     std::map<std::string, HostRow> host_rows;
     std::map<std::string, GapRow> gap_rows;
     double busy_ms = 0.0;
@@ -212,6 +218,7 @@ struct ProfAccum {
     void reset_all() {
         pending.clear();
         rows.clear();
+        span_rows.clear();
         host_rows.clear();
         gap_rows.clear();
         busy_ms = 0.0;
@@ -232,6 +239,12 @@ struct ProfAccum {
                        double bytes = 0.0, bool count_in_busy = false) {
         if (!on) return;
         pending.push_back(EvRec{label, std::move(last_ev), std::move(first_ev), bytes, count_in_busy});
+    }
+
+    // Record an elapsed barrier-to-barrier GPU span without counting it as a kernel launch or busy kernel time.
+    void add_elapsed_span(const char* label, sycl::event first_ev, sycl::event last_ev) {
+        if (!on) return;
+        pending.push_back(EvRec{label, std::move(last_ev), std::move(first_ev), 0.0, false, true, true});
     }
 
     // A kernel already covered by a span row (e.g. the P2P reduce inside its tp_allreduce_* sync pair): its own row
@@ -275,6 +288,12 @@ struct ProfAccum {
             }
             if (b < a) b = a;
             double dms = static_cast<double>(b - a) * 1e-6;
+            if (rec.is_span) {
+                auto& sr = span_rows[rec.label];
+                sr.ms += dms;
+                sr.count++;
+                continue;
+            }
             auto& r = rows[rec.label];
             r.ms += dms;
             r.bytes += rec.bytes;
@@ -357,6 +376,23 @@ struct ProfAccum {
                 "[B70_PROF:%s] %-24s %9.3f %9.3f %6.2f%% %8.1f %9.2f %9.1f\n",
                 tag.c_str(), lbl.c_str(), ms_s, ms_t, pct, lnch_s, us_l, gbps
             );
+        }
+
+        if (!span_rows.empty()) {
+            std::vector<std::pair<std::string, SpanRow>> ssorted(span_rows.begin(), span_rows.end());
+            std::sort(ssorted.begin(), ssorted.end(), [](const auto& a, const auto& b) {
+                return a.second.ms > b.second.ms;
+            });
+            std::fprintf(f, "[B70_PROF:%s:spans] %-24s %9s %9s %8s %9s\n",
+                         tag.c_str(), "span_bucket", "ms/step", "ms/tok", "span/stp", "us/span");
+            for (const auto& [lbl, sr] : ssorted) {
+                double ms_s = sr.ms * inv_s;
+                double ms_t = sr.ms * inv_t;
+                double c_s = static_cast<double>(sr.count) * inv_s;
+                double us_c = sr.count > 0 ? (1e3 * sr.ms / static_cast<double>(sr.count)) : 0.0;
+                std::fprintf(f, "[B70_PROF:%s:spans] %-24s %9.3f %9.3f %8.1f %9.2f\n",
+                             tag.c_str(), lbl.c_str(), ms_s, ms_t, c_s, us_c);
+            }
         }
 
         if (!host_rows.empty()) {

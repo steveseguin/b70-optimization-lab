@@ -1476,7 +1476,8 @@ private:
         if (dense_xmx_ && N != kVocab) {
             // The XMX launcher picks its K split, hence its sum order, from the row count: ask for the full head's.
             if (!dense_kquant_iq4xs_dpas::launch_dense_dpas_m8(q, output_w_.type, w, x, y, N, kEmbd, nd, nullptr, false,
-                                                               nullptr, kVocab))
+                                                               nullptr, kVocab, ::b70::kernel_plan::dense_dpas_plan(nd),
+                                                               ::b70::prof_emit))
                 throw std::runtime_error("DSpark: cannot dispatch the packed head slice");
             return;
         }

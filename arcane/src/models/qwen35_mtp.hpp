@@ -26,6 +26,7 @@
 
 #include "model_graph.hpp"
 #include "device.hpp"
+#include "kernel_plan_config.hpp"
 #include "ptq10_ops.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
@@ -406,7 +407,7 @@ public:
                 kquant_moe_dpas::launch_kquant_moe_ffn_dpas_m8(
                     q, w_gate_exps.type, w_down_exps.type, w_gate_exps.ptr, w_up_exps.ptr, w_down_exps.ptr,
                     d_norm + row, d_exp_ids + pair, d_exp_wts + pair, d_x + row, ws, rows, top, e, ff, e,
-                    /*add_to_out=*/true, 0, t.expert_count);
+                    /*add_to_out=*/true, 0, t.expert_count, kernel_plan::kquant_down_plan());
             }
         } else {
             launch_moe_ffn(q, w_gate_exps.type, w_down_exps.type, false, w_gate_exps.ptr, w_up_exps.ptr,

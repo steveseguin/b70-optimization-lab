@@ -1,7 +1,7 @@
 // Card-5 0-ULP parity and latency test for b70::iquant_moe_small_m.
 // Compile with Arcane's exact FP flags:
 //   -O3 -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
-#include "../include/kernels/moe/xe2_iquant_moe_small_m.hpp"
+#include "../src/models/xe2_iquant_moe_small_m.hpp"
 
 #include <algorithm>
 #include <array>

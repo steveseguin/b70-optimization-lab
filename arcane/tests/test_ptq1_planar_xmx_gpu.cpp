@@ -1,7 +1,7 @@
 // Wave-17W standalone Card 5 gate. Run with ZE_AFFINITY_MASK=5 or ONEAPI_DEVICE_SELECTOR=level_zero:5.
 #include "device.hpp"
 #include "models/ptq10_ops.hpp"
-#include "xe2_ptq1.hpp"
+#include "../src/models/xe2_ptq1.hpp"
 
 #include <algorithm>
 #include <bit>

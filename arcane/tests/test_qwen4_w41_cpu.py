@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = ROOT / "arcane" / "src"
 MODELS = SRC_DIR / "models"
 GRAPH_HEADER = MODELS / "qwen4_graph.hpp"
-SPANS_HEADER = ROOT / "arcane" / "include" / "kernels" / "ssm" / "gdn_spans.hpp"
+SPANS_HEADER = ROOT / "arcane" / "src" / "models" / "gdn_spans.hpp"
 
 
 # ---------------------------------------------------------------------------

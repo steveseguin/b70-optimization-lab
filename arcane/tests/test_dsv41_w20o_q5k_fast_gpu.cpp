@@ -244,7 +244,8 @@ void dense_tests(sycl::queue& q, std::mt19937& rng) {
         Floats x(size_t(8) * s.K);
         for (auto& v : x) v = dist(rng);
         Buffer<float> dx(q, x), yb(q, size_t(8) * s.N), yc(q, size_t(8) * s.N);
-        auto base = [&](int M) { check(dp::launch_dense_dpas_m8(q, GGML_Q5_K, w.p, dx.p, yb.p, s.N, s.K, M), "base"); };
+        auto base = [&](int M) { check(dp::launch_dense_dpas_m8(q, GGML_Q5_K, w.p, dx.p, yb.p, s.N, s.K, M, nullptr, false, nullptr, 0,
+                                                                       ::b70::kernel_plan::dense_dpas_plan(M), ::b70::prof_emit), "base"); };
         base(8);
         const Floats ref8 = yb.read(size_t(8) * s.N);
         const int nb = s.K / 256;
@@ -307,7 +308,8 @@ void woa_tests(sycl::queue& q, std::mt19937& rng) {
         df::launch_dsv41_deinterleave_wo_a_in(q, dx.p, tin.p, M);
         for (int g = 0; g < G; ++g)
             check(dp::launch_dense_dpas_m8(q, GGML_Q5_K, w.p + g * gbytes, tin.p + size_t(g) * M * K,
-                                           tout.p + size_t(g) * M * N, N, K, M),
+                                           tout.p + size_t(g) * M * N, N, K, M, nullptr, false, nullptr, 0,
+                                           ::b70::kernel_plan::dense_dpas_plan(M), ::b70::prof_emit),
                   "base g");
         df::launch_dsv41_interleave_wo_a_out(q, tout.p, yb.p, M);
     };

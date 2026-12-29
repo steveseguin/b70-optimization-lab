@@ -8,6 +8,7 @@
 #include "inkling2_wide.hpp"
 #include "inkling2_wide_cache_api.hpp"
 #include "../../tools/b70_cli_args.hpp"
+#include "kernel_plan_config.hpp"
 #include "platform.hpp"
 
 #include <algorithm>
@@ -208,7 +209,7 @@ NativeInklingEngine::NativeInklingEngine(const std::string& path, const std::vec
         if (!vision_path.empty()) {
             g->attach_vision(vision_path);
             const char* mm = std::getenv("INK_VISION_MM");
-            if (vit_xe2::enabled() && (!mm || !*mm || std::strcmp(mm, "xmx") == 0)) mode = requested;
+            if (::b70::kernel_plan::vit_xmx_enabled() && (!mm || !*mm || std::strcmp(mm, "xmx") == 0)) mode = requested;
             std::fprintf(stderr, "[b70_engine] Inkling-2 image encoder %s on card %d (%.0f MiB, up to %d rows per picture)\n",
                          vision_path.c_str(), cards[0], double(g->vision_vram_bytes()) / double(1u << 20),
                          g->max_picture_rows());

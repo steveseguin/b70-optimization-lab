@@ -38,6 +38,7 @@
 
 #include "xe2_dsv41_q5k_prefill_v6.hpp"
 #ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
 #include "xe2_dsv41_attn.hpp"
 #endif
 

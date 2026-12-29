@@ -20,6 +20,7 @@
 
 #include "device.hpp"
 #include "gguf.hpp"
+#include "kernel_plan_config.hpp"
 #ifndef B70_XE_LPG
 #include "kernels/dpas/xe2_vit_ops.hpp"
 #endif
@@ -864,7 +865,7 @@ public:
 private:
     DeviceContext& dc;
     sycl::queue& q;
-    const bool gpu_preproc = vit_preproc::enabled();
+    const bool gpu_preproc = kernel_plan::vit_gpu_preproc_enabled();
     vit_preproc::TapCache taps;
     vit_preproc::DeviceBytes d_rgb_extra;
     size_t ff_bytes = 0;
@@ -877,7 +878,7 @@ private:
 #ifdef B70_XE_LPG
     [[maybe_unused]] const bool use_xmx = false;   // Issue #417: no XMX on Xe-LPG; SIMT Gemm / Attention run
 #else
-    const bool use_xmx = vit_xe2::enabled();
+    const bool use_xmx = kernel_plan::vit_xmx_enabled();
 #endif
     size_t dev_bytes = 0;
     double last_s = 0.0;
@@ -903,7 +904,8 @@ private:
                              ((reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(bias)) & 15u) == 0;
         if (use_xmx && aligned && !(add && gelu)) {
             vit_xe2::matmul<WT>(q, w, x, y, bias, nullptr, rows, cols, n, add,
-                                gelu ? vit_xe2::Activation::gelu_tanh : vit_xe2::Activation::none);
+                                gelu ? vit_xe2::Activation::gelu_tanh : vit_xe2::Activation::none,
+                                ::b70::vit_fast_fp16_enabled());
             return;
         }
 #endif

@@ -1374,7 +1374,8 @@ inline size_t ceil_div_sz(size_t a, size_t b) {
     return a == 0 ? 0 : (a - 1) / b + 1;
 }
 
-// Reader coverage only. Counting aligned groups requires a synchronous router readback.
+// Reader coverage only, owned by the caller (runtime/iq3s_gu_stats_sink.hpp for the engine).
+// Counting aligned groups requires a synchronous router readback.
 struct iq3s_gu_stats {
     std::atomic<uint64_t> raw_calls_m1{0}, raw_calls_m_gt1{0}, grouped_small_m_calls{0};
     std::atomic<uint64_t> groups_total{0}, groups_aligned{0};
@@ -1386,11 +1387,6 @@ struct iq3s_gu_stats {
             return e && std::strcmp(e, "1") == 0;
         }();
         return on;
-    }
-
-    static iq3s_gu_stats& get() {
-        static iq3s_gu_stats stats;
-        return stats;
     }
 
     void record_raw(sycl::queue& q, const int32_t* ids, int M, int top_k, int elo, int ehi,
@@ -1485,7 +1481,9 @@ template <uint32_t T>
 inline void gate_typed(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint8_t* Wu,
                        const float* X, const int32_t* ids, float* out, int M, int top_k,
                        int FF, int K, int elo, int ehi, const DeviceLut* lut,
-                       bool fast = moe_fast_default<T>(), bool skip_nonlocal_slm = iq3s_skip_nonlocal_slm_default()) {
+                       bool fast = moe_fast_default<T>(), bool skip_nonlocal_slm = iq3s_skip_nonlocal_slm_default(),
+                       iq3s_gu_stats* out_stats = nullptr) {
+    (void)out_stats;
     const size_t rb = row_bytes(T, K);
     const size_t ebg = rb * (Wu ? static_cast<size_t>(FF) : static_cast<size_t>(FF) * 2u);
     const size_t ebu = rb * static_cast<size_t>(FF);
@@ -1515,8 +1513,8 @@ inline void gate_typed(sycl::queue& q, bool geglu, const uint8_t* Wg, const uint
                              (jobs % static_cast<size_t>(WG_SG)) == 0 &&
                              jobs <= static_cast<size_t>(std::numeric_limits<uint32_t>::max());
         use_skip_slm = fast && skip_nonlocal_slm && aligned;
-        if (iq3s_gu_stats::enabled())
-            iq3s_gu_stats::get().record_raw(q, ids, M, top_k, elo, ehi, jobs, jobs_per_mk, aligned, use_skip_slm, fast);
+        if (out_stats)
+            out_stats->record_raw(q, ids, M, top_k, elo, ehi, jobs, jobs_per_mk, aligned, use_skip_slm, fast);
     }
     auto run = [&](auto geglu_c, auto fast_c, auto skip_c) {
         launch_nd(q, jobs, GateUpKernel<T, decltype(geglu_c)::value, decltype(fast_c)::value, decltype(skip_c)::value>{
@@ -1631,7 +1629,8 @@ inline bool try_launch_iquant_moe_gate_up_act(
     sycl::queue& q, uint32_t wtype, bool use_geglu,
     const uint8_t* W_gate, const uint8_t* W_up, const float* X,
     const int32_t* exp_ids, float* act_out, int M, int top_k, int FF_exp, int K,
-    int exp_lo = 0, int exp_hi = 1 << 30, bool skip_nonlocal_slm = iquant_detail::iq3s_skip_nonlocal_slm_default()
+    int exp_lo = 0, int exp_hi = 1 << 30, bool skip_nonlocal_slm = iquant_detail::iq3s_skip_nonlocal_slm_default(),
+    iquant_detail::iq3s_gu_stats* out_stats = nullptr   // IQ3_S only: counts this launch (forces a router readback)
 ) {
     using namespace iquant_detail;
     if (!supported(wtype) || !W_gate || !X || !exp_ids || !act_out ||
@@ -1656,7 +1655,7 @@ inline bool try_launch_iquant_moe_gate_up_act(
         case GGML_IQ2_S: gate_typed<GGML_IQ2_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         case GGML_IQ3_XXS: gate_typed<GGML_IQ3_XXS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         case GGML_IQ3_S: gate_typed<GGML_IQ3_S>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut,
-                                                moe_fast_default<GGML_IQ3_S>(), skip_nonlocal_slm); break;
+                                                moe_fast_default<GGML_IQ3_S>(), skip_nonlocal_slm, out_stats); break;
         case GGML_IQ4_XS: gate_typed<GGML_IQ4_XS>(q,use_geglu,W_gate,W_up,X,exp_ids,act_out,M,top_k,FF_exp,K,exp_lo,exp_hi,lut); break;
         default: return false;
     }

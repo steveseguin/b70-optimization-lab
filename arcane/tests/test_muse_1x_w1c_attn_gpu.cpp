@@ -14,6 +14,7 @@
 // K and V are random with NaN in every row that no query may see, so a read outside the window reaches the output.
 #include "muse_glimmer_fa2_128.hpp"
 #include "muse_glimmer_gqa16_decode.hpp"
+#include "kernel_plan_config.hpp"
 #include "xe2_gqa_fa_xmx_ext.hpp"
 
 #include <algorithm>
@@ -444,7 +445,8 @@ constexpr Variant kVariants[] = {
 };
 bool fa2_baseline(sycl::queue& q, const mu::Fa2Args& a) {
     return b70::launch_gqa_fa_xmx_ext_if_applicable<false>(q, a.Q, a.K, a.V, nullptr, nullptr, nullptr, nullptr, a.out, a.M, a.pos0,
-                                                           a.n_heads, a.n_kv_heads, kHd, a.scale, a.swa_window);
+                                                           a.n_heads, a.n_kv_heads, kHd, a.scale, a.swa_window,
+                                                           ::b70::kernel_plan::gqa_fa_xmx_plan<false>(), ::b70::prof_emit);
 }
 
 void fa2_numerics(Rig& r) {
@@ -577,7 +579,8 @@ bool decode_baseline(sycl::queue& q, b70::GqaSplitKWorkspace& splitk_ws, const C
     for (int m = 0; m < c.M; m += 8) {
         const size_t off = size_t(m) * c.s.H * kHd;
         if (!b70::launch_gqa_splitk_if_applicable<Q8>(q, x + off, a.k, a.v, a.kq, a.ksc, a.vq, a.vsc, out + off, std::min(8, c.M - m),
-                                                      c.pos + m, c.s.H, c.s.KV, kHd, kScale, c.swa, splitk_ws.data(), splitk_ws.capacity_floats())) return false;
+                                                      c.pos + m, c.s.H, c.s.KV, kHd, kScale, c.swa, splitk_ws.data(), splitk_ws.capacity_floats(),
+                                                      ::b70::detail::gqa_splitk_enabled(), ::b70::prof_emit)) return false;
     }
     return true;
 }

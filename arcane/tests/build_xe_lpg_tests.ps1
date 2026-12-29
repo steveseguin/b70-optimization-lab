@@ -4,8 +4,8 @@
 param(
     [Parameter(Mandatory)][string]$BuildDir,
     [Parameter(Mandatory)][string]$OutputDir,
-    [ValidateSet('qwen4_expert','qwen4_ops','qwen4_q6_head','muse_tiles','muse_draft')]
-    [string[]]$Tests = @('qwen4_expert','qwen4_ops','qwen4_q6_head','muse_tiles','muse_draft')
+    [ValidateSet('qwen4_expert','qwen4_ops','muse_tiles','muse_draft')]
+    [string[]]$Tests = @('qwen4_expert','qwen4_ops','muse_tiles','muse_draft')
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -34,10 +34,6 @@ try {
         if ($LASTEXITCODE) { throw "Build failed for $stem ($LASTEXITCODE)" }
         if ($test.StartsWith('qwen4_')) {
             $preset = @('--' + $test.Replace('_','-'))
-            if ($test -eq 'qwen4_q6_head') {
-                $preset = @('--match','launch_gemm_typedILj14ELi8ELb0E','--match','Q6HeadKernelILi1E',
-                            '--match','Q6HeadKernelILi2E','--match','Q6HeadKernelILi4E')
-            }
             & python "$PSScriptRoot/check_xe_lpg_images.py" "$stem.exe" @preset --json "$stem.json"
             if ($LASTEXITCODE) { throw "Offline compilation failed for $stem" }
         }

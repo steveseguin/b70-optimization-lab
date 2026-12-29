@@ -24,6 +24,9 @@
 #include <limits>
 #include <stdexcept>
 
+#ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
+#endif
 #include "deepseek41_q5k_qkv_v6.hpp"
 #include "xe2_dsv41_q6k_prefill_v6.hpp"
 

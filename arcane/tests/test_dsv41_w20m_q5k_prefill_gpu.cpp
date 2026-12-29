@@ -331,7 +331,8 @@ bool w20k(sycl::queue& q, Proj& p, const float* x, float* y, int M) {
     if (p.G == 8) return launch_dsv41_kquant_grouped_wo_a(q, GGML_Q5_K, p.w->p, x, y, M);
     if (kquant::mt_wins(GGML_Q5_K, p.N, p.K, M))
         return launch_dsv41_kquant_prefill_mt(q, GGML_Q5_K, p.w->p, x, y, p.N, p.K, M);
-    return dp::launch_dense_dpas_m8(q, GGML_Q5_K, p.w->p, x, y, p.N, p.K, M, nullptr, false, nullptr, p.N);
+    return dp::launch_dense_dpas_m8(q, GGML_Q5_K, p.w->p, x, y, p.N, p.K, M, nullptr, false, nullptr, p.N,
+                                    ::b70::kernel_plan::dense_dpas_plan(M), ::b70::prof_emit);
 }
 
 void m8(sycl::queue& q, Proj& p, int M) {
@@ -341,7 +342,7 @@ void m8(sycl::queue& q, Proj& p, int M) {
         const float* xg = p.G == 8 ? p.gx->p + size_t(g) * M * p.K : p.x->p;
         float* yg = p.G == 8 ? p.gy->p + size_t(g) * M * p.N : p.y->p;
         if (!dp::launch_dense_dpas_m8(q, GGML_Q5_K, p.w->p + g * group_bytes, xg, yg, p.N, p.K, M,
-                                      nullptr, false, nullptr, p.N))
+                                      nullptr, false, nullptr, p.N, ::b70::kernel_plan::dense_dpas_plan(M), ::b70::prof_emit))
             throw std::runtime_error("M8 rejected");
     }
     if (p.G == 8) launch_dsv41_interleave_wo_a_out(q, p.gy->p, p.y->p, M);

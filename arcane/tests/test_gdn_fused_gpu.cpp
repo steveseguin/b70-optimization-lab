@@ -20,7 +20,7 @@
 //        experiments/own-xpu-runtime/shared/test_gdn_fused_gpu.cpp -o test_gdn_fused_gpu
 // Run on ONE card:  ZE_AFFINITY_MASK=<card> ./test_gdn_fused_gpu [gate | bench [iters]]
 // gate exits 0 only when every case has 0 mismatches (prints "GATE ... => PASS").
-#include "xe2_gdn_fused.hpp"
+#include "../src/models/xe2_gdn_fused.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -214,6 +214,7 @@ ChainOut run_chain(sycl::queue& q, const ChainCase& cs, const ChainInputs& in, b
     Dev<int8_t> d_sg(q, in.signs.size());
     Dev<float> d_qkvz(q, static_cast<size_t>(M) * in_stride), d_z(q, static_cast<size_t>(M) * v_dim);
     Dev<float> d_out(q, static_cast<size_t>(M) * v_dim), d_tmp(q, static_cast<size_t>(M) * v_dim);
+    GdnXmxWorkspace gdn_ws;
     Dev<float> d_q(q, static_cast<size_t>(M) * qk_dim), d_k(q, static_cast<size_t>(M) * qk_dim), d_v(q, static_cast<size_t>(M) * v_dim);
     Dev<float> d_g(q, static_cast<size_t>(M) * G.H_v), d_b(q, static_cast<size_t>(M) * G.H_v);
     // DC-GDN replay slice: Q[MV * qk] | K[MV * qk] | V[MV * v] | g[MV * hv] | beta[MV * hv] (graph layout).
@@ -268,7 +269,7 @@ ChainOut run_chain(sycl::queue& q, const ChainCase& cs, const ChainInputs& in, b
                                                             G.hf, sg_s, 0);
                 } else {   // the graph's M > 8 chain: sequential recurrence + separate gated norm (no FWHT)
                     launch_gdn_step_qwen4_impl<SC>(q, q_buf, k_buf, v_buf, g_buf, b_buf, ssm_in, d_tmp.p, M, G.H_k, G.H_v,
-                                                   G.hv_off, nullptr, ssm_stride, ssm_ring ? n_ssm : 0, as, final_dst, G.hf);
+                                                   G.hv_off, nullptr, ssm_stride, ssm_ring ? n_ssm : 0, as, final_dst, G.hf, 0u, &gdn_ws);
                     launch_gated_rmsnorm_sigmoid_strided(q, d_tmp.p, z_ptr, z_stride, z_off, d_norm.p, d_out.p, M, G.H_v,
                                                          SC, kEps);
                 }
@@ -312,7 +313,7 @@ ChainOut run_chain(sycl::queue& q, const ChainCase& cs, const ChainInputs& in, b
             with_s(S, [&](auto s_tag) {
                 constexpr int SC = decltype(s_tag)::value;
                 launch_gdn_step_qwen4_impl<SC>(q, q_buf, k_buf, v_buf, g_buf, b_buf, ssm_ptr, d_gout.p, k, G.H_k, G.H_v,
-                                               G.hv_off, nullptr, 0, 0, 0, nullptr, G.hf, row_map4);
+                                               G.hv_off, nullptr, 0, 0, 0, nullptr, G.hf, row_map4, &gdn_ws);
             });
         };
         if (cs.mode == Mode::Ring) {
