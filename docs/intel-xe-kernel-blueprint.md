@@ -154,7 +154,7 @@ Split execution correctness from machine-specific operating guardrails so foreig
 
 ## 8. Phased Roadmap, Pilot #1 & External Adapter #1
 
-> **Status summary (Wave-62 / current tree):** Pilot #1, Pilot #2, the `AGENTS.md` trim, G3 video ops graduation, and the strict per-variant G2 gate are all **DONE**. External Adapter #1 (`llama.cpp` SYCL) and **G4 (Tier B facade)** remain **upcoming / deferred**.
+> **Status summary (Wave-65 / current tree):** Pilot #1, Pilot #2, the `AGENTS.md` trim, G3 video ops graduation, the strict per-variant G2 gate, and **G4 (Tier B L0/AOT facade, `@status: experimental`)** are all **DONE**. External Adapter #1 (`llama.cpp` SYCL) remains **upcoming / not started**.
 
 1. **Pilot #1 — Internal, `@status: experimental` — DONE (Dec 27 `bb67ac6df3`):**
    - Landed [`xetile16_v0.hpp`](../arcane/include/kernels/registry/xetile16_v0.hpp) (`xetile16_v0`) on the `@status: experimental` shelf across Muse `iqfast`, `k23fast`, and `q4kraw` (`1` consumer: Muse), deduplicating the shared `band_map` / tile-permutation & descriptor contract with a clean pre-refactor rollback path.
@@ -170,8 +170,9 @@ Split execution correctness from machine-specific operating guardrails so foreig
    - Targets **Tier A headers first** (C++/SYCL codebase) or **Tier B** if consuming prebuilt AOT modules.
    - Local development as a pinned outbound patch (GGUF-native, pack-on-upload from read-only `mmap`; never a base for Arcane code) is pre-authorized. External PRs or publication outside the lab repo require owner approval.
    - Defer PyTorch/`vLLM-XPU` adapters until the contract survives `llama.cpp`.
-6. **G4 — Optional Tier B Facade — DEFERRED / UPCOMING:**
-   - Per Section 7 G4, remains deferred pending further Tier B feasibility/ABI checks and owner scheduling: a 1-family-per-TU L0/AOT module (`plan()`/`append()`) starting with 1 fused span + canonical ops, gated on measured Tier B vs Tier A overhead tables.
+6. **G4 — Optional Tier B Facade — DONE (Wave-65, `@status: experimental`):**
+   - Landed [`arcane_tier_b_v0.h`](../arcane/include/tier_b/arcane_tier_b_v0.h), [`tier_b_v0_kernels.hpp`](../arcane/include/kernels/tier_b/tier_b_v0_kernels.hpp), [`tier_b_v0_free_funcs.cpp`](../arcane/src/tier_b/tier_b_v0_free_funcs.cpp), and [`arcane_tier_b_v0.cpp`](../arcane/src/tier_b/arcane_tier_b_v0.cpp) (`plan()`/`append()` C-ABI facade linking neither `libsycl` nor `libur_`, plus standalone runners under `arcane/tests/tier_b/`).
+   - Verified on Card 4 (`0000:a3:00.0`, NEO driver `17014558`, `icpx 2026.1.1`, `ocloc 26.22`/`26.44` × `imm`/`reg`) across `rms_norm_row`, `vec_scale_add`, and `fused_residual_rms_norm`: `20/20` gates pass, `0-ULP` parity across all arms/oracles/signed-zero/NaN-payload/event-chain, `abi_identical=true`, `0/0/0` spills/priv/ptmb, `0` GPU faults, `36,384` ASan/UBSan/LSan CPU checks, and Tier B `reg` halving burst submit cost (`~1.9 -> ~0.9 µs/launch`). Empirically verified Intel NEO `17014558` tracks device USM per driver/device across same-device contexts, so cross-context USM isolation stays caller-enforced on NEO alongside `zeEventPoolGetDevices`. Receipts: [`results/tier-b-g4-facade-wave65.md`](../results/tier-b-g4-facade-wave65.md) and [`results/tier-b-g4-facade-wave65.json`](../results/tier-b-g4-facade-wave65.json).
 7. **Companion Open Tooling:**
    - Live static/CI gate: [`arcane/tests/arcane_kernel_gate.py`](../arcane/tests/arcane_kernel_gate.py) + [`arcane/tests/kernel_gate_env_allowlist.json`](../arcane/tests/kernel_gate_env_allowlist.json) + [`arcane/tests/arcane_zeinfo.py`](../arcane/tests/arcane_zeinfo.py).
    - Promote the `b70_hw_calib` methodology (whose verified measurements already populate [`playbook/hardware/intel-bmg-g31.md`](../playbook/hardware/intel-bmg-g31.md)) into the portable in-repo [`tools/xe_calib/`](../tools/xe_calib/README.md) tool (**DONE in Wave-52** — `bmg_g31` & `bmg_g21` `0/0/0` spills, `xe-calib.v1`, auto VRAM/PCIe safety clamps, Markdown renderer).

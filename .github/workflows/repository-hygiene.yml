@@ -1226,6 +1226,19 @@ jobs:
             arcane/tests/test_minimax_h3_duet_pingpong_cpu.cpp -o "$RUNNER_TEMP/test_minimax_h3_duet_pingpong_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minimax_h3_duet_pingpong_cpu"
           python3 -B -m unittest arcane.tests.test_arcane_zeinfo_g2 arcane.tests.test_arcane_zeinfo_cpu
+      - name: Test Wave-65 Tier B G4 C-ABI facade CPU & header gates
+        timeout-minutes: 3
+        run: |
+          sudo apt-get install -y --no-install-recommends libze-dev
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DTIER_B_V0_HOST_ONLY -DB70_SHARED_HOST_ONLY -Iarcane/include \
+            arcane/tests/tier_b/test_tier_b_facade_cpu.cpp arcane/src/tier_b/arcane_tier_b_v0.cpp \
+            -o "$RUNNER_TEMP/test_tier_b_facade_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_tier_b_facade_cpu"
+          gcc -std=c11 -fsyntax-only -Wall -Wextra -Werror -fshort-enums -x c arcane/include/tier_b/arcane_tier_b_v0.h
+          gcc -std=c99 -fsyntax-only -Wall -Wextra -Werror -x c arcane/include/tier_b/arcane_tier_b_v0.h
+          python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
+            arcane/include/kernels/tier_b/tier_b_v0_kernels.hpp
 
   windows-engine-pipe:
     runs-on: windows-latest

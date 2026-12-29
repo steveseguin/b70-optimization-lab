@@ -1,0 +1,1562 @@
+{
+  "wave": "Wave-65",
+  "status": "PASS",
+  "date_utc": "2026-12-29",
+  "models": {
+    "opus": "W65",
+    "kimi": "W65",
+    "astra": "W65",
+    "carbon": "W65"
+  },
+  "playbook": "updated(playbook/hardware/intel-bmg-g31.md, playbook/PATTERNS.md, playbook/ANTI-PATTERNS.md)",
+  "total_new_gpu_faults": 0,
+  "dmesg_fault_diff": "CLEAN",
+  "cpu_asan_ubsan_lsan_checks": 36384,
+  "cpu_asan_ubsan_lsan_failed": 0,
+  "track_a_g4": {
+    "ok": true,
+    "static_ok": true,
+    "gpu": "passed",
+    "missing_or_failed_runs": {},
+    "missing_or_failed_abi_reports": [],
+    "bdf": "0000:a3:00.0",
+    "toolchain": {
+      "icpx": "Intel(R) oneAPI DPC++/C++ Compiler 2026.1.1 (2026.1.1.20260724)",
+      "ocloc_a": "26.22.38646.7",
+      "ocloc_b": "26.44.40734.8"
+    },
+    "gates": {
+      "c_header": "pass",
+      "host_only": "pass",
+      "env_check": "pass",
+      "env_check_tree": "pass",
+      "abi_simt": "pass",
+      "abi_esimd": "pass",
+      "facade_cpu": "pass",
+      "tier_a_spill": "pass",
+      "facade_no_sycl": "pass",
+      "runner_no_sycl": "pass",
+      "contract_22": "pass",
+      "contract_44": "pass",
+      "run_tier_a_first": "pass",
+      "run_tier_b_22_imm": "pass",
+      "run_tier_b_22_reg": "pass",
+      "run_tier_b_44_imm": "pass",
+      "run_tier_b_44_reg": "pass",
+      "run_tier_a_last": "pass",
+      "all_arms_identical": "pass",
+      "gpu_faults": "pass"
+    },
+    "abi": {
+      "simt": {
+        "ok": true,
+        "abi_identical": true,
+        "explicit_args_identical": true,
+        "spill_gate_ok": true,
+        "a": {
+          "label": "26.22.38646.7",
+          "file": "simt_22.zebin"
+        },
+        "b": {
+          "label": "26.44.40734.8",
+          "file": "simt_44.zebin"
+        },
+        "diffs": [],
+        "spills": [],
+        "kernels": {
+          "__sycl_kernel_arcane_tb_fused_residual_rms_norm": {
+            "26.22.38646.7": {
+              "payload_arguments": [
+                {
+                  "arg_index": 0,
+                  "offset": 0,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 1,
+                  "offset": 8,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 2,
+                  "offset": 16,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 3,
+                  "offset": 24,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 4,
+                  "offset": 32,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 5,
+                  "offset": 40,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": 6,
+                  "offset": 44,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": 7,
+                  "offset": 48,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                }
+              ],
+              "binding_table_indices": [],
+              "per_thread_payload_arguments": [
+                {
+                  "arg_type": "local_id",
+                  "offset": 0,
+                  "size": 64
+                }
+              ],
+              "execution_env": {
+                "grf_count": 128,
+                "simd_size": 32,
+                "slm_size": 128,
+                "barrier_count": null,
+                "required_work_group_size": [
+                  32,
+                  1,
+                  1
+                ],
+                "offset_to_skip_per_thread_data_load": 128,
+                "inline_data_payload_size": 32,
+                "spill_mem_size": 0,
+                "private_mem_size": 0,
+                "scratch_mem_size": 0
+              },
+              "per_thread_memory_buffers": [],
+              "spill_fill_bytes": 0
+            },
+            "26.44.40734.8": {
+              "payload_arguments": [
+                {
+                  "arg_index": 0,
+                  "offset": 0,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 1,
+                  "offset": 8,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 2,
+                  "offset": 16,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 3,
+                  "offset": 24,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 4,
+                  "offset": 32,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 5,
+                  "offset": 40,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": 6,
+                  "offset": 44,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": 7,
+                  "offset": 48,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                }
+              ],
+              "binding_table_indices": [],
+              "per_thread_payload_arguments": [
+                {
+                  "arg_type": "local_id",
+                  "offset": 0,
+                  "size": 64
+                }
+              ],
+              "execution_env": {
+                "grf_count": 128,
+                "simd_size": 32,
+                "slm_size": 128,
+                "barrier_count": null,
+                "required_work_group_size": [
+                  32,
+                  1,
+                  1
+                ],
+                "offset_to_skip_per_thread_data_load": 128,
+                "inline_data_payload_size": 32,
+                "spill_mem_size": 0,
+                "private_mem_size": 0,
+                "scratch_mem_size": 0
+              },
+              "per_thread_memory_buffers": [],
+              "spill_fill_bytes": 0
+            }
+          },
+          "__sycl_kernel_arcane_tb_rms_norm_row": {
+            "26.22.38646.7": {
+              "payload_arguments": [
+                {
+                  "arg_index": 0,
+                  "offset": 0,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 1,
+                  "offset": 8,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 2,
+                  "offset": 16,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 3,
+                  "offset": 24,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": 4,
+                  "offset": 28,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                }
+              ],
+              "binding_table_indices": [],
+              "per_thread_payload_arguments": [
+                {
+                  "arg_type": "local_id",
+                  "offset": 0,
+                  "size": 64
+                }
+              ],
+              "execution_env": {
+                "grf_count": 128,
+                "simd_size": 32,
+                "slm_size": 128,
+                "barrier_count": null,
+                "required_work_group_size": [
+                  32,
+                  1,
+                  1
+                ],
+                "offset_to_skip_per_thread_data_load": 128,
+                "inline_data_payload_size": 32,
+                "spill_mem_size": 0,
+                "private_mem_size": 0,
+                "scratch_mem_size": 0
+              },
+              "per_thread_memory_buffers": [],
+              "spill_fill_bytes": 0
+            },
+            "26.44.40734.8": {
+              "payload_arguments": [
+                {
+                  "arg_index": 0,
+                  "offset": 0,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 1,
+                  "offset": 8,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 2,
+                  "offset": 16,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 3,
+                  "offset": 24,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": 4,
+                  "offset": 28,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                }
+              ],
+              "binding_table_indices": [],
+              "per_thread_payload_arguments": [
+                {
+                  "arg_type": "local_id",
+                  "offset": 0,
+                  "size": 64
+                }
+              ],
+              "execution_env": {
+                "grf_count": 128,
+                "simd_size": 32,
+                "slm_size": 128,
+                "barrier_count": null,
+                "required_work_group_size": [
+                  32,
+                  1,
+                  1
+                ],
+                "offset_to_skip_per_thread_data_load": 128,
+                "inline_data_payload_size": 32,
+                "spill_mem_size": 0,
+                "private_mem_size": 0,
+                "scratch_mem_size": 0
+              },
+              "per_thread_memory_buffers": [],
+              "spill_fill_bytes": 0
+            }
+          }
+        }
+      },
+      "esimd": {
+        "ok": true,
+        "abi_identical": true,
+        "explicit_args_identical": true,
+        "spill_gate_ok": true,
+        "a": {
+          "label": "26.22.38646.7",
+          "file": "esimd_22.zebin"
+        },
+        "b": {
+          "label": "26.44.40734.8",
+          "file": "esimd_44.zebin"
+        },
+        "diffs": [],
+        "spills": [],
+        "kernels": {
+          "__sycl_kernel_arcane_tb_vec_scale_add": {
+            "26.22.38646.7": {
+              "payload_arguments": [
+                {
+                  "arg_index": 0,
+                  "offset": 24,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 1,
+                  "offset": 32,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 2,
+                  "offset": 40,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 3,
+                  "offset": 48,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": 0,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": null,
+                  "offset": 0,
+                  "size": 12,
+                  "arg_type": "local_size",
+                  "is_implicit": true,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": null,
+                  "offset": 16,
+                  "size": 8,
+                  "arg_type": "private_base_stateless",
+                  "is_implicit": true,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                }
+              ],
+              "binding_table_indices": [],
+              "per_thread_payload_arguments": [
+                {
+                  "arg_type": "packed_local_ids",
+                  "offset": 0,
+                  "size": 6
+                }
+              ],
+              "execution_env": {
+                "grf_count": 128,
+                "simd_size": 1,
+                "slm_size": null,
+                "barrier_count": null,
+                "required_work_group_size": null,
+                "offset_to_skip_per_thread_data_load": 128,
+                "inline_data_payload_size": null,
+                "spill_mem_size": 0,
+                "private_mem_size": 0,
+                "scratch_mem_size": 0
+              },
+              "per_thread_memory_buffers": [],
+              "spill_fill_bytes": 0
+            },
+            "26.44.40734.8": {
+              "payload_arguments": [
+                {
+                  "arg_index": 0,
+                  "offset": 24,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 1,
+                  "offset": 32,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 2,
+                  "offset": 40,
+                  "size": 8,
+                  "arg_type": "arg_bypointer",
+                  "is_implicit": false,
+                  "source_offset": null,
+                  "addrmode": "stateless",
+                  "addrspace": "global"
+                },
+                {
+                  "arg_index": 3,
+                  "offset": 48,
+                  "size": 4,
+                  "arg_type": "arg_byvalue",
+                  "is_implicit": false,
+                  "source_offset": 0,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": null,
+                  "offset": 0,
+                  "size": 12,
+                  "arg_type": "local_size",
+                  "is_implicit": true,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                },
+                {
+                  "arg_index": null,
+                  "offset": 16,
+                  "size": 8,
+                  "arg_type": "private_base_stateless",
+                  "is_implicit": true,
+                  "source_offset": null,
+                  "addrmode": null,
+                  "addrspace": null
+                }
+              ],
+              "binding_table_indices": [],
+              "per_thread_payload_arguments": [
+                {
+                  "arg_type": "packed_local_ids",
+                  "offset": 0,
+                  "size": 6
+                }
+              ],
+              "execution_env": {
+                "grf_count": 128,
+                "simd_size": 1,
+                "slm_size": null,
+                "barrier_count": null,
+                "required_work_group_size": null,
+                "offset_to_skip_per_thread_data_load": 128,
+                "inline_data_payload_size": null,
+                "spill_mem_size": 0,
+                "private_mem_size": 0,
+                "scratch_mem_size": 0
+              },
+              "per_thread_memory_buffers": [],
+              "spill_fill_bytes": 0
+            }
+          }
+        }
+      }
+    },
+    "tier_a": {
+      "tier_a_first": {
+        "tier": "A",
+        "ok": true,
+        "bdf": "0000:a3:00.0",
+        "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+        "driver": "1.18.40734+8",
+        "ordering": "in_order_queue",
+        "single_samples": 100,
+        "iters": 200,
+        "reps": 15,
+        "output_floats": 327680,
+        "oracle_bit_mismatches": 0,
+        "oracle_signed_zero_mismatches": 0,
+        "oracle_nan_payload_mismatches": 0,
+        "repeat_bit_mismatches": 0,
+        "fused_vs_unfused_bit_mismatches": 0,
+        "teardown_ok": true,
+        "ops": [
+          {
+            "op": "rms_norm_row",
+            "launches": 1,
+            "single_us": 22.955,
+            "burst_submit_us_per_op": 1.89745,
+            "burst_submit_us_per_launch": 1.89745,
+            "burst_wall_us_per_op": 15.2762
+          },
+          {
+            "op": "vec_scale_add",
+            "launches": 1,
+            "single_us": 5.405,
+            "burst_submit_us_per_op": 1.96141,
+            "burst_submit_us_per_launch": 1.96141,
+            "burst_wall_us_per_op": 1.9782
+          },
+          {
+            "op": "unfused_vec_then_rms",
+            "launches": 2,
+            "single_us": 14.8,
+            "burst_submit_us_per_op": 3.8103,
+            "burst_submit_us_per_launch": 1.90515,
+            "burst_wall_us_per_op": 9.4406
+          },
+          {
+            "op": "fused_residual_rms_norm",
+            "launches": 1,
+            "single_us": 14.22,
+            "burst_submit_us_per_op": 1.95655,
+            "burst_submit_us_per_launch": 1.95655,
+            "burst_wall_us_per_op": 9.28471
+          }
+        ]
+      },
+      "tier_a_last": {
+        "tier": "A",
+        "ok": true,
+        "bdf": "0000:a3:00.0",
+        "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+        "driver": "1.18.40734+8",
+        "ordering": "in_order_queue",
+        "single_samples": 100,
+        "iters": 200,
+        "reps": 15,
+        "output_floats": 327680,
+        "oracle_bit_mismatches": 0,
+        "oracle_signed_zero_mismatches": 0,
+        "oracle_nan_payload_mismatches": 0,
+        "repeat_bit_mismatches": 0,
+        "fused_vs_unfused_bit_mismatches": 0,
+        "teardown_ok": true,
+        "ops": [
+          {
+            "op": "rms_norm_row",
+            "launches": 1,
+            "single_us": 12.73,
+            "burst_submit_us_per_op": 1.82615,
+            "burst_submit_us_per_launch": 1.82615,
+            "burst_wall_us_per_op": 8.49951
+          },
+          {
+            "op": "vec_scale_add",
+            "launches": 1,
+            "single_us": 5.385,
+            "burst_submit_us_per_op": 1.92325,
+            "burst_submit_us_per_launch": 1.92325,
+            "burst_wall_us_per_op": 1.9394
+          },
+          {
+            "op": "unfused_vec_then_rms",
+            "launches": 2,
+            "single_us": 14.76,
+            "burst_submit_us_per_op": 3.78855,
+            "burst_submit_us_per_launch": 1.89428,
+            "burst_wall_us_per_op": 9.41426
+          },
+          {
+            "op": "fused_residual_rms_norm",
+            "launches": 1,
+            "single_us": 14.01,
+            "burst_submit_us_per_op": 1.904,
+            "burst_submit_us_per_launch": 1.904,
+            "burst_wall_us_per_op": 9.27191
+          }
+        ]
+      }
+    },
+    "tier_b": {
+      "tier_b_22_imm": {
+        "tier": "B",
+        "ok": true,
+        "bdf": "0000:a3:00.0",
+        "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+        "driver_version": 17014558,
+        "zebin_simt": "/mnt/fast-ai/tmp/w65_g4/g4/simt_22.zebin",
+        "zebin_esimd": "/mnt/fast-ai/tmp/w65_g4/g4/esimd_22.zebin",
+        "list_mode": "imm",
+        "ordering": "event_chain",
+        "single_samples": 100,
+        "iters": 200,
+        "reps": 15,
+        "output_floats": 327680,
+        "compared_with_tier_a": true,
+        "tier_a_bit_mismatches": 0,
+        "oracle_bit_mismatches": 0,
+        "oracle_signed_zero_mismatches": 0,
+        "oracle_nan_payload_mismatches": 0,
+        "repeat_bit_mismatches": 0,
+        "fused_vs_unfused_bit_mismatches": 0,
+        "event_chain_ok": true,
+        "event_chain_bit_mismatches": 0,
+        "bad_calls_refused": 8,
+        "bad_calls": 8,
+        "foreign_context_usm": "ok",
+        "foreign_context_usm_refused": false,
+        "teardown_ok": true,
+        "ops": [
+          {
+            "op": "rms_norm_row",
+            "launches": 1,
+            "single_us": 16.42,
+            "burst_submit_us_per_op": 1.72605,
+            "burst_submit_us_per_launch": 1.72605,
+            "burst_wall_us_per_op": 9.2477
+          },
+          {
+            "op": "vec_scale_add",
+            "launches": 1,
+            "single_us": 6.59,
+            "burst_submit_us_per_op": 1.8306,
+            "burst_submit_us_per_launch": 1.8306,
+            "burst_wall_us_per_op": 1.85225
+          },
+          {
+            "op": "unfused_vec_then_rms",
+            "launches": 2,
+            "single_us": 16.08,
+            "burst_submit_us_per_op": 3.4995,
+            "burst_submit_us_per_launch": 1.74975,
+            "burst_wall_us_per_op": 9.25941
+          },
+          {
+            "op": "fused_residual_rms_norm",
+            "launches": 1,
+            "single_us": 14.735,
+            "burst_submit_us_per_op": 1.9462,
+            "burst_submit_us_per_launch": 1.9462,
+            "burst_wall_us_per_op": 9.0675
+          }
+        ]
+      },
+      "tier_b_22_reg": {
+        "tier": "B",
+        "ok": true,
+        "bdf": "0000:a3:00.0",
+        "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+        "driver_version": 17014558,
+        "zebin_simt": "/mnt/fast-ai/tmp/w65_g4/g4/simt_22.zebin",
+        "zebin_esimd": "/mnt/fast-ai/tmp/w65_g4/g4/esimd_22.zebin",
+        "list_mode": "reg",
+        "ordering": "event_chain",
+        "single_samples": 100,
+        "iters": 200,
+        "reps": 15,
+        "output_floats": 327680,
+        "compared_with_tier_a": true,
+        "tier_a_bit_mismatches": 0,
+        "oracle_bit_mismatches": 0,
+        "oracle_signed_zero_mismatches": 0,
+        "oracle_nan_payload_mismatches": 0,
+        "repeat_bit_mismatches": 0,
+        "fused_vs_unfused_bit_mismatches": 0,
+        "event_chain_ok": true,
+        "event_chain_bit_mismatches": 0,
+        "bad_calls_refused": 8,
+        "bad_calls": 8,
+        "foreign_context_usm": "ok",
+        "foreign_context_usm_refused": false,
+        "teardown_ok": true,
+        "ops": [
+          {
+            "op": "rms_norm_row",
+            "launches": 1,
+            "single_us": 20.36,
+            "burst_submit_us_per_op": 0.8961,
+            "burst_submit_us_per_launch": 0.8961,
+            "burst_wall_us_per_op": 11.4854
+          },
+          {
+            "op": "vec_scale_add",
+            "launches": 1,
+            "single_us": 9.61,
+            "burst_submit_us_per_op": 0.9363,
+            "burst_submit_us_per_launch": 0.9363,
+            "burst_wall_us_per_op": 1.8136
+          },
+          {
+            "op": "unfused_vec_then_rms",
+            "launches": 2,
+            "single_us": 18.77,
+            "burst_submit_us_per_op": 1.83595,
+            "burst_submit_us_per_launch": 0.917975,
+            "burst_wall_us_per_op": 11.0721
+          },
+          {
+            "op": "fused_residual_rms_norm",
+            "launches": 1,
+            "single_us": 17.725,
+            "burst_submit_us_per_op": 1.14735,
+            "burst_submit_us_per_launch": 1.14735,
+            "burst_wall_us_per_op": 10.2092
+          }
+        ]
+      },
+      "tier_b_44_imm": {
+        "tier": "B",
+        "ok": true,
+        "bdf": "0000:a3:00.0",
+        "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+        "driver_version": 17014558,
+        "zebin_simt": "/mnt/fast-ai/tmp/w65_g4/g4/simt_44.zebin",
+        "zebin_esimd": "/mnt/fast-ai/tmp/w65_g4/g4/esimd_44.zebin",
+        "list_mode": "imm",
+        "ordering": "event_chain",
+        "single_samples": 100,
+        "iters": 200,
+        "reps": 15,
+        "output_floats": 327680,
+        "compared_with_tier_a": true,
+        "tier_a_bit_mismatches": 0,
+        "oracle_bit_mismatches": 0,
+        "oracle_signed_zero_mismatches": 0,
+        "oracle_nan_payload_mismatches": 0,
+        "repeat_bit_mismatches": 0,
+        "fused_vs_unfused_bit_mismatches": 0,
+        "event_chain_ok": true,
+        "event_chain_bit_mismatches": 0,
+        "bad_calls_refused": 8,
+        "bad_calls": 8,
+        "foreign_context_usm": "ok",
+        "foreign_context_usm_refused": false,
+        "teardown_ok": true,
+        "ops": [
+          {
+            "op": "rms_norm_row",
+            "launches": 1,
+            "single_us": 18.48,
+            "burst_submit_us_per_op": 1.66965,
+            "burst_submit_us_per_launch": 1.66965,
+            "burst_wall_us_per_op": 10.753
+          },
+          {
+            "op": "vec_scale_add",
+            "launches": 1,
+            "single_us": 6.515,
+            "burst_submit_us_per_op": 1.7864,
+            "burst_submit_us_per_launch": 1.7864,
+            "burst_wall_us_per_op": 1.80715
+          },
+          {
+            "op": "unfused_vec_then_rms",
+            "launches": 2,
+            "single_us": 16.02,
+            "burst_submit_us_per_op": 3.52725,
+            "burst_submit_us_per_launch": 1.76363,
+            "burst_wall_us_per_op": 9.31105
+          },
+          {
+            "op": "fused_residual_rms_norm",
+            "launches": 1,
+            "single_us": 14.81,
+            "burst_submit_us_per_op": 2.0103,
+            "burst_submit_us_per_launch": 2.0103,
+            "burst_wall_us_per_op": 9.161
+          }
+        ]
+      },
+      "tier_b_44_reg": {
+        "tier": "B",
+        "ok": true,
+        "bdf": "0000:a3:00.0",
+        "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+        "driver_version": 17014558,
+        "zebin_simt": "/mnt/fast-ai/tmp/w65_g4/g4/simt_44.zebin",
+        "zebin_esimd": "/mnt/fast-ai/tmp/w65_g4/g4/esimd_44.zebin",
+        "list_mode": "reg",
+        "ordering": "event_chain",
+        "single_samples": 100,
+        "iters": 200,
+        "reps": 15,
+        "output_floats": 327680,
+        "compared_with_tier_a": true,
+        "tier_a_bit_mismatches": 0,
+        "oracle_bit_mismatches": 0,
+        "oracle_signed_zero_mismatches": 0,
+        "oracle_nan_payload_mismatches": 0,
+        "repeat_bit_mismatches": 0,
+        "fused_vs_unfused_bit_mismatches": 0,
+        "event_chain_ok": true,
+        "event_chain_bit_mismatches": 0,
+        "bad_calls_refused": 8,
+        "bad_calls": 8,
+        "foreign_context_usm": "ok",
+        "foreign_context_usm_refused": false,
+        "teardown_ok": true,
+        "ops": [
+          {
+            "op": "rms_norm_row",
+            "launches": 1,
+            "single_us": 15.375,
+            "burst_submit_us_per_op": 0.8914,
+            "burst_submit_us_per_launch": 0.8914,
+            "burst_wall_us_per_op": 9.41515
+          },
+          {
+            "op": "vec_scale_add",
+            "launches": 1,
+            "single_us": 9.55,
+            "burst_submit_us_per_op": 0.9506,
+            "burst_submit_us_per_launch": 0.9506,
+            "burst_wall_us_per_op": 1.82825
+          },
+          {
+            "op": "unfused_vec_then_rms",
+            "launches": 2,
+            "single_us": 18.82,
+            "burst_submit_us_per_op": 1.81136,
+            "burst_submit_us_per_launch": 0.905678,
+            "burst_wall_us_per_op": 11.1071
+          },
+          {
+            "op": "fused_residual_rms_norm",
+            "launches": 1,
+            "single_us": 17.735,
+            "burst_submit_us_per_op": 1.1556,
+            "burst_submit_us_per_launch": 1.1556,
+            "burst_wall_us_per_op": 10.4198
+          }
+        ]
+      }
+    },
+    "overhead": [
+      {
+        "run": "tier_b_22_imm",
+        "list_mode": "imm",
+        "op": "rms_norm_row",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 17.8425,
+          "tier_b": 16.42,
+          "tier_b_minus_a_us": -1.4224999999999994
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.8618000000000001,
+          "tier_b": 1.72605,
+          "tier_b_minus_a_us": -0.13575000000000004
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.8618000000000001,
+          "tier_b": 1.72605,
+          "tier_b_minus_a_us": -0.13575000000000004
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 11.887855,
+          "tier_b": 9.2477,
+          "tier_b_minus_a_us": -2.640155
+        }
+      },
+      {
+        "run": "tier_b_22_imm",
+        "list_mode": "imm",
+        "op": "vec_scale_add",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 5.395,
+          "tier_b": 6.59,
+          "tier_b_minus_a_us": 1.1950000000000003
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.9423300000000001,
+          "tier_b": 1.8306,
+          "tier_b_minus_a_us": -0.11173000000000011
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.9423300000000001,
+          "tier_b": 1.8306,
+          "tier_b_minus_a_us": -0.11173000000000011
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 1.9588,
+          "tier_b": 1.85225,
+          "tier_b_minus_a_us": -0.10655000000000014
+        }
+      },
+      {
+        "run": "tier_b_22_imm",
+        "list_mode": "imm",
+        "op": "unfused_vec_then_rms",
+        "launches": 2,
+        "single_us": {
+          "tier_a": 14.780000000000001,
+          "tier_b": 16.08,
+          "tier_b_minus_a_us": 1.2999999999999972
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 3.799425,
+          "tier_b": 3.4995,
+          "tier_b_minus_a_us": -0.299925
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.899715,
+          "tier_b": 1.74975,
+          "tier_b_minus_a_us": -0.14996500000000013
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 9.427430000000001,
+          "tier_b": 9.25941,
+          "tier_b_minus_a_us": -0.16802000000000028
+        }
+      },
+      {
+        "run": "tier_b_22_imm",
+        "list_mode": "imm",
+        "op": "fused_residual_rms_norm",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 14.115,
+          "tier_b": 14.735,
+          "tier_b_minus_a_us": 0.6199999999999992
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.930275,
+          "tier_b": 1.9462,
+          "tier_b_minus_a_us": 0.015924999999999967
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.930275,
+          "tier_b": 1.9462,
+          "tier_b_minus_a_us": 0.015924999999999967
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 9.278310000000001,
+          "tier_b": 9.0675,
+          "tier_b_minus_a_us": -0.21081000000000039
+        }
+      },
+      {
+        "run": "tier_b_22_reg",
+        "list_mode": "reg",
+        "op": "rms_norm_row",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 17.8425,
+          "tier_b": 20.36,
+          "tier_b_minus_a_us": 2.5174999999999983
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.8618000000000001,
+          "tier_b": 0.8961,
+          "tier_b_minus_a_us": -0.9657000000000001
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.8618000000000001,
+          "tier_b": 0.8961,
+          "tier_b_minus_a_us": -0.9657000000000001
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 11.887855,
+          "tier_b": 11.4854,
+          "tier_b_minus_a_us": -0.4024549999999998
+        }
+      },
+      {
+        "run": "tier_b_22_reg",
+        "list_mode": "reg",
+        "op": "vec_scale_add",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 5.395,
+          "tier_b": 9.61,
+          "tier_b_minus_a_us": 4.215
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.9423300000000001,
+          "tier_b": 0.9363,
+          "tier_b_minus_a_us": -1.00603
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.9423300000000001,
+          "tier_b": 0.9363,
+          "tier_b_minus_a_us": -1.00603
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 1.9588,
+          "tier_b": 1.8136,
+          "tier_b_minus_a_us": -0.1452
+        }
+      },
+      {
+        "run": "tier_b_22_reg",
+        "list_mode": "reg",
+        "op": "unfused_vec_then_rms",
+        "launches": 2,
+        "single_us": {
+          "tier_a": 14.780000000000001,
+          "tier_b": 18.77,
+          "tier_b_minus_a_us": 3.9899999999999984
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 3.799425,
+          "tier_b": 1.83595,
+          "tier_b_minus_a_us": -1.9634749999999999
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.899715,
+          "tier_b": 0.917975,
+          "tier_b_minus_a_us": -0.9817400000000001
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 9.427430000000001,
+          "tier_b": 11.0721,
+          "tier_b_minus_a_us": 1.6446699999999996
+        }
+      },
+      {
+        "run": "tier_b_22_reg",
+        "list_mode": "reg",
+        "op": "fused_residual_rms_norm",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 14.115,
+          "tier_b": 17.725,
+          "tier_b_minus_a_us": 3.610000000000001
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.930275,
+          "tier_b": 1.14735,
+          "tier_b_minus_a_us": -0.7829249999999999
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.930275,
+          "tier_b": 1.14735,
+          "tier_b_minus_a_us": -0.7829249999999999
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 9.278310000000001,
+          "tier_b": 10.2092,
+          "tier_b_minus_a_us": 0.930889999999998
+        }
+      },
+      {
+        "run": "tier_b_44_imm",
+        "list_mode": "imm",
+        "op": "rms_norm_row",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 17.8425,
+          "tier_b": 18.48,
+          "tier_b_minus_a_us": 0.6374999999999993
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.8618000000000001,
+          "tier_b": 1.66965,
+          "tier_b_minus_a_us": -0.19215000000000004
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.8618000000000001,
+          "tier_b": 1.66965,
+          "tier_b_minus_a_us": -0.19215000000000004
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 11.887855,
+          "tier_b": 10.753,
+          "tier_b_minus_a_us": -1.134855
+        }
+      },
+      {
+        "run": "tier_b_44_imm",
+        "list_mode": "imm",
+        "op": "vec_scale_add",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 5.395,
+          "tier_b": 6.515,
+          "tier_b_minus_a_us": 1.12
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.9423300000000001,
+          "tier_b": 1.7864,
+          "tier_b_minus_a_us": -0.15593000000000012
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.9423300000000001,
+          "tier_b": 1.7864,
+          "tier_b_minus_a_us": -0.15593000000000012
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 1.9588,
+          "tier_b": 1.80715,
+          "tier_b_minus_a_us": -0.15165000000000006
+        }
+      },
+      {
+        "run": "tier_b_44_imm",
+        "list_mode": "imm",
+        "op": "unfused_vec_then_rms",
+        "launches": 2,
+        "single_us": {
+          "tier_a": 14.780000000000001,
+          "tier_b": 16.02,
+          "tier_b_minus_a_us": 1.2399999999999984
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 3.799425,
+          "tier_b": 3.52725,
+          "tier_b_minus_a_us": -0.27217499999999983
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.899715,
+          "tier_b": 1.76363,
+          "tier_b_minus_a_us": -0.136085
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 9.427430000000001,
+          "tier_b": 9.31105,
+          "tier_b_minus_a_us": -0.11638000000000126
+        }
+      },
+      {
+        "run": "tier_b_44_imm",
+        "list_mode": "imm",
+        "op": "fused_residual_rms_norm",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 14.115,
+          "tier_b": 14.81,
+          "tier_b_minus_a_us": 0.6950000000000003
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.930275,
+          "tier_b": 2.0103,
+          "tier_b_minus_a_us": 0.08002500000000001
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.930275,
+          "tier_b": 2.0103,
+          "tier_b_minus_a_us": 0.08002500000000001
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 9.278310000000001,
+          "tier_b": 9.161,
+          "tier_b_minus_a_us": -0.11731000000000158
+        }
+      },
+      {
+        "run": "tier_b_44_reg",
+        "list_mode": "reg",
+        "op": "rms_norm_row",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 17.8425,
+          "tier_b": 15.375,
+          "tier_b_minus_a_us": -2.467500000000001
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.8618000000000001,
+          "tier_b": 0.8914,
+          "tier_b_minus_a_us": -0.9704000000000002
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.8618000000000001,
+          "tier_b": 0.8914,
+          "tier_b_minus_a_us": -0.9704000000000002
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 11.887855,
+          "tier_b": 9.41515,
+          "tier_b_minus_a_us": -2.4727049999999995
+        }
+      },
+      {
+        "run": "tier_b_44_reg",
+        "list_mode": "reg",
+        "op": "vec_scale_add",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 5.395,
+          "tier_b": 9.55,
+          "tier_b_minus_a_us": 4.155000000000001
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.9423300000000001,
+          "tier_b": 0.9506,
+          "tier_b_minus_a_us": -0.9917300000000001
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.9423300000000001,
+          "tier_b": 0.9506,
+          "tier_b_minus_a_us": -0.9917300000000001
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 1.9588,
+          "tier_b": 1.82825,
+          "tier_b_minus_a_us": -0.13055000000000017
+        }
+      },
+      {
+        "run": "tier_b_44_reg",
+        "list_mode": "reg",
+        "op": "unfused_vec_then_rms",
+        "launches": 2,
+        "single_us": {
+          "tier_a": 14.780000000000001,
+          "tier_b": 18.82,
+          "tier_b_minus_a_us": 4.039999999999999
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 3.799425,
+          "tier_b": 1.81136,
+          "tier_b_minus_a_us": -1.9880649999999997
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.899715,
+          "tier_b": 0.905678,
+          "tier_b_minus_a_us": -0.9940370000000001
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 9.427430000000001,
+          "tier_b": 11.1071,
+          "tier_b_minus_a_us": 1.6796699999999998
+        }
+      },
+      {
+        "run": "tier_b_44_reg",
+        "list_mode": "reg",
+        "op": "fused_residual_rms_norm",
+        "launches": 1,
+        "single_us": {
+          "tier_a": 14.115,
+          "tier_b": 17.735,
+          "tier_b_minus_a_us": 3.619999999999999
+        },
+        "burst_submit_us_per_op": {
+          "tier_a": 1.930275,
+          "tier_b": 1.1556,
+          "tier_b_minus_a_us": -0.774675
+        },
+        "burst_submit_us_per_launch": {
+          "tier_a": 1.930275,
+          "tier_b": 1.1556,
+          "tier_b_minus_a_us": -0.774675
+        },
+        "burst_wall_us_per_op": {
+          "tier_a": 9.278310000000001,
+          "tier_b": 10.4198,
+          "tier_b_minus_a_us": 1.1414899999999992
+        }
+      }
+    ],
+    "fusion": {
+      "tier_a_first": {
+        "single_us": {
+          "unfused": 14.8,
+          "fused": 14.22,
+          "saved_us": 0.5800000000000001
+        },
+        "burst_submit_us_per_op": {
+          "unfused": 3.8103,
+          "fused": 1.95655,
+          "saved_us": 1.8537499999999998
+        },
+        "burst_wall_us_per_op": {
+          "unfused": 9.4406,
+          "fused": 9.28471,
+          "saved_us": 0.15588999999999942
+        }
+      },
+      "tier_a_last": {
+        "single_us": {
+          "unfused": 14.76,
+          "fused": 14.01,
+          "saved_us": 0.75
+        },
+        "burst_submit_us_per_op": {
+          "unfused": 3.78855,
+          "fused": 1.904,
+          "saved_us": 1.88455
+        },
+        "burst_wall_us_per_op": {
+          "unfused": 9.41426,
+          "fused": 9.27191,
+          "saved_us": 0.14235000000000042
+        }
+      },
+      "tier_b_22_imm": {
+        "single_us": {
+          "unfused": 16.08,
+          "fused": 14.735,
+          "saved_us": 1.3449999999999989
+        },
+        "burst_submit_us_per_op": {
+          "unfused": 3.4995,
+          "fused": 1.9462,
+          "saved_us": 1.5533
+        },
+        "burst_wall_us_per_op": {
+          "unfused": 9.25941,
+          "fused": 9.0675,
+          "saved_us": 0.19191000000000003
+        }
+      },
+      "tier_b_22_reg": {
+        "single_us": {
+          "unfused": 18.77,
+          "fused": 17.725,
+          "saved_us": 1.0449999999999982
+        },
+        "burst_submit_us_per_op": {
+          "unfused": 1.83595,
+          "fused": 1.14735,
+          "saved_us": 0.6885999999999999
+        },
+        "burst_wall_us_per_op": {
+          "unfused": 11.0721,
+          "fused": 10.2092,
+          "saved_us": 0.8629000000000016
+        }
+      },
+      "tier_b_44_imm": {
+        "single_us": {
+          "unfused": 16.02,
+          "fused": 14.81,
+          "saved_us": 1.209999999999999
+        },
+        "burst_submit_us_per_op": {
+          "unfused": 3.52725,
+          "fused": 2.0103,
+          "saved_us": 1.51695
+        },
+        "burst_wall_us_per_op": {
+          "unfused": 9.31105,
+          "fused": 9.161,
+          "saved_us": 0.15005000000000024
+        }
+      },
+      "tier_b_44_reg": {
+        "single_us": {
+          "unfused": 18.82,
+          "fused": 17.735,
+          "saved_us": 1.0850000000000009
+        },
+        "burst_submit_us_per_op": {
+          "unfused": 1.81136,
+          "fused": 1.1556,
+          "saved_us": 0.6557600000000001
+        },
+        "burst_wall_us_per_op": {
+          "unfused": 11.1071,
+          "fused": 10.4198,
+          "saved_us": 0.6873000000000005
+        }
+      }
+    },
+    "notes": [
+      "Timings are recorded, not a speed verdict: one process per arm, Tier A before and after Tier B.",
+      "Tier A orders launches with an in-order queue, Tier B with an explicit event chain.",
+      "Tier A device code comes from the ocloc that icpx finds on PATH.",
+      "The operations are synthetic and have no model consumer, so the family stays experimental."
+    ]
+  },
+  "track_b": {
+    "issue_701": {
+      "files": [
+        "playbook/hardware/intel-bmg-g31.md",
+        "playbook/PATTERNS.md",
+        "playbook/ANTI-PATTERNS.md"
+      ],
+      "summary": "Separated measured 2-card 1-peer (20.422/20.419/20.345 GB/s), isolated W46 Probe 46P (28.675/28.674/28.535/26.135 GB/s), and derived W44 26.61/18.11 GB/s estimates with exact formula; completion-cap labeled unconfirmed hypothesis.",
+      "audit": "Carbon Pro PASS_WITH_FIXES (0/1/5) -> all fixes applied"
+    },
+    "pr_581": {
+      "files": [
+        "suggestions/findings/sources.md"
+      ],
+      "summary": "Folded 12 new Dec 23-28 sections from PR #581, updated LyriC-spec row, kept Last checked 2026-12-27, kept AGPL-3.0 urakozz/intel-arc-inference-server absent, 0 duplicate headings, 0 broken links."
+    }
+  },
+  "track_c_wave66_spec": {
+    "issue": "#716",
+    "target_gguf": "LiquidAI/LFM2.5-24B-A2B-GGUF@d790f111166905bfb36a81e12a403701ac23a1ca/LFM2.5-24B-A2B-Q8_0.gguf",
+    "target_bytes": 25493732640,
+    "target_sha256": "f09bf094a8a138c5b645598ca1abb6696a0fde26662d7af649b0713fdef330b6",
+    "dspark_gguf": "LiquidAI/LFM2.5-24B-A2B-DSpark-GGUF@9222226d8d0fea777a25988e7389e543e99e4e0d/LFM2.5-24B-A2B-DSpark-F16.gguf",
+    "dspark_bytes": 663691296,
+    "dspark_sha256": "0cd847ca049aeabf53cb41d62091ae20eb50245cf89594c75af204784a1b1a0f",
+    "license": "lfm1.0"
+  }
+}
