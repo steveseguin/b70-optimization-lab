@@ -1,5 +1,12 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-IKC1C — Tier B Q8P Facade & ESIMD Free-Function Kernel Staging (5 New Files, `82/82` `0`-Spill, Live BMG-G31 Bit-Exact `0.0` GEMM & `M`-Invariant QKV, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=impl kimi=none astra=audit-xhigh(1/2/5-fixed) carbon=r1-pass(0/0/5)+r2-pass(0/0/2)
+  - playbook: updated(playbook/hardware/intel-bmg-g31.md)
+  - **Isolation:** Strictly 5 new files under `arcane/{include,src,tests}/tier_b/`; zero edits under `arcane/include/kernels/**`, `tools/ikc/*.py`, or `arcane_tier_b_v0.{h,cpp}`. *(No `ocloc 26.22` on `steve-b70s`; N/N+1 ABI comparison pending a `26.22` host/binary.)*
+  - **Real `.ze_info` ABI + Dual Audits:** Astra 6.3 `xhigh` (`task-25870`, `1/2/5`) caught **P0-1** (`icpx 2026.3.0` + `ocloc 26.44.40734.11` emits 1 implicit `private_base_stateless` at offset `0`/`8 B` + explicit args from offset `8`, NOT v0's `local_size 0/12` + `offset 24`), **P1-1** (UB pointer arithmetic in QKV CPU model `fold_tree`), and **P1-2** (missing `slm_size`/`barrier_count`/`localMemSize` validation). All fixed + `es::simd` non-`const` `select()` fix + `Buffer::~Buffer()` cleanup + `std::isfinite` checks. Carbon Pro R1 (`8c5367bf`, `0/0/5 PASS`), R2 Delta (`5580e5e4`, `0/0/2 PASS`). `-fsycl-device-code-split=off` bundles all 20 default (`54` total) / 48 full (`82` total) kernels in 1 `.zebin` with `0` spills/priv/ptmb and clean `ocloc` logs.
+  - **Gates & Live Card-0 L0 Smoke (`libarcane_tier_b_q8p.so` + `libze_loader`, zero `libsycl`):** C99 & C11 `-fshort-enums` PASS, `test_tier_b_q8p_cpu 32,659/0`, `test_tier_b_facade_cpu` linked with Q8P `36,384/0`, `env-check --no-allowlist 66/0/0/0/0`, `zebin_check all_q8p rc=0 mask=0x18` (Tier A only `rc=6`). Live BMG-G31: 6/6 GEMM cases incl. `NT=2` & small-K `512`/`256` **`max_abs=0.000e+00 rel_l2=0.000e+00`**; fused QKV `rel_l2=1.351e-08`, `row0_bit_diff(M1 vs M4)=0`, `row0_bit_diff(M1 vs M8)=0`; `TOTAL_NEW_GPU_FAULTS=0`. **Receipts:** [`results/ikc-tierb-q8p-staging-steve-b70s.md`](results/ikc-tierb-q8p-staging-steve-b70s.md), [`results/ikc-tierb-q8p-staging-steve-b70s.json`](results/ikc-tierb-q8p-staging-steve-b70s.json).
+
 - Dec 29 (UTC) **Wave-IKC1D — Real Vulkan Backend Profile on B70 (`0000:43:00.0`, `tools/ikc/profiles/vulkan/`, `17/17 OK`, Zero Core Edits, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=none kimi=impl astra=none carbon=audit(1-round-5p1-fixed)
   - playbook: updated(playbook/hardware/intel-bmg-g31.md)

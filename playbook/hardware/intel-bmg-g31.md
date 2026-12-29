@@ -164,6 +164,10 @@ Verified from `check_lsc_block_2d_restrictions` (`memory.hpp`, oneAPI 2026.3):
   - `VK_KHR_pipeline_executable_properties` exposes 12 `UINT64` stats including **`Spill Count`**, **`Fill Count`** (instruction counts), and **`Scratch Memory Size`**, with **no spill-bytes statistic** — never map `Spill Count` or `Scratch Memory Size` to `spill_bytes`; report `spill_bytes: null/unsupported` honestly.
   - Querying `VK_EXT_pci_bus_info` requires instance `apiVersion >= 1.1` and `VK_KHR_get_physical_device_properties2` enabled (otherwise ANV reports `0000:00:00.0`).
   - Spec-compliant pipeline stats capture requires chaining `VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR { .pipelineExecutableInfo = VK_TRUE }` on `VkDeviceCreateInfo.pNext` and setting `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR` on `VkComputePipelineCreateInfo.flags`.
+- **ESIMD free-function `.ze_info` ABI & `sycl-post-link` split (`icpx 2026.3.0` + `ocloc 26.44.40734.11`, Wave-IKC1C):**
+  - Without `-fsycl-device-code-split=off`, `sycl-post-link` splits ESIMD free-function kernels into separate `.spv`/`.zebin` images grouped by `work_group_size<1, WK>` (plus a separate image for any pulled-in Tier A functor kernels). Pass `-fsycl-device-code-split=off` to emit all free-function kernels into a single `.zebin` (`all48.zebin`: 82/82 kernels `0` spill/priv/ptmb).
+  - Observed `.ze_info` payload layout differs from older v0 ESIMD free-function images: **1 implicit arg** (`private_base_stateless` at offset `0`, `8 B`; NO `local_size`), explicit args starting at offset `8`, `required_work_group_size: null` (SPIR-V still encodes `(WK, 1, 1)`). Always verify `.ze_info` payload offsets against real `ocloc` output rather than reusing synthetic mocks from another kernel family.
+  - Small-K (`K=256, 512`) `lsc_load_2d` Q8P scale surfaces (`16 B`/`32 B` pitch) executed bit-exactly (`max_abs=0.0`, `rel_l2=0.0`, `0` faults) on BMG-G31 silicon in Wave-IKC1C; cross-driver/future-gen qualification still applies.
 
 ## 7. Sources & Cross-References
 
