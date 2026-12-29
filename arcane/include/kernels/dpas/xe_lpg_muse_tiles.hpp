@@ -93,6 +93,15 @@ inline bool try_prefill(sycl::queue& q, const DevWeight& w, const float* x, floa
         w.N < 1 || w.N % R || w.K < 1 || w.K % 256 || m < 1 || m > 256 ||
         (uintptr_t(w.ptr) & 3u) || w.nbytes != size_t(w.N) * (w.K / 256) * 144)
         return false;
+#if defined(_WIN32) && defined(B70_XE_LPG) && defined(B70_XE_LPG_MUSE_SELECTIVE_R2)
+    // #709. On the 265K, only the 256-row K/V projection lost at 16/17 or
+    // had an inconclusive 32-token result. Return to the graph's lossless
+    // SIMD path before submitting work. The 31-token tail benefits from R2.
+    if constexpr (R == 2) {
+        if (w.N == 256 && w.K == 6656 && (m == 16 || m == 17 || m == 32))
+            return false;
+    }
+#endif
     auto run = [&]<int T>() {
         constexpr int wg = Prompt<T, R>::wg;
         constexpr size_t band = Prompt<T, R>::band;
