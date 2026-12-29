@@ -41,7 +41,8 @@
 // VNNI blocks of 16 rows x 32 K (code_at()): neither side transposes anything.
 // UnpackKernel (Wave-2AS) packs codes directly into VNNI dwords: integer/pair-LUT for Q3_K/Q2_K/Q2_0/IQ1_*/IQ4_XS, FP16 SLM grids for IQ3_*/IQ2_*.
 // No memory of its own: the caller lends dead buffers (Room), and plan() refuses what does not fit or overlaps. No switches are read here.
-// Kernels: 11 UnpackKernel, 2 QuantKernel, 4 StripQ8pTeamKernel. Four more than Wave-2AP: QuantKernel256, UnpackKernel<Q2_K>, chain and mins. None
+// gemm_v2 (Wave-2AT): other strips and one more GEMM for `chain`, with the same bits. See pick_split_v2() and test_muse_2at_strip_gemm_gpu.cpp.
+// Kernels: 11 UnpackKernel, 2 QuantKernel, 5 StripQ8pTeamKernel, one of them for gemm_v2. Without that one, four more than Wave-2AP: QuantKernel256, UnpackKernel<Q2_K>, chain and mins. None
 // more for chain_all, which UnpackKernel is told at run time.
 #include "muse_glimmer_iquant_fast.hpp"
 #include "muse_glimmer_k23_fast.hpp"
@@ -205,8 +206,40 @@ inline constexpr size_t min_strip_bytes(uint32_t t, int N, int K, bool use_p32 =
 // At 200 TOPS that is 20 us, half of what the host needs to submit two launches. Both numbers are estimates, not measurements. No choice changes
 // a bit of y.
 inline constexpr long long kLaunch = 16000;
+// gemm_v2 (Wave-2AT), for `chain` alone. With K in parts a narrower last strip is charged as a full one, and equal estimates go to strips without a
+// rest: `down` takes 4 x 1664 rows at 512 rows of x, not 3 x 1920 + 896 (GEMM +2 to +6%). In one part (`wo`) the narrow strip is as cheap as pick_split()
+// has it, and 4 x 1664 lost 2 to 6%. Up to 256 rows of x are one team along M: 2048 rows of W leave half of the card's threads idle, so strips have up to
+// 4096 rows there, and kL2SetOneTeam bytes. {}: nothing fits, the other estimate decides.
+inline constexpr int kMaxChunkOneTeam = 4096;
+inline constexpr size_t kL2SetOneTeam = size_t(16) << 20;
+inline constexpr Split pick_split_v2(uint32_t t, int M, int N, int K, size_t room, size_t l2_set, bool sums, bool chain_all) noexcept {
+    const int all = pad64(N), least = std::min(all, kMinChunk), gy = (M + kTeamRows - 1) / kTeamRows;
+    const int most = std::min(all, gy == 1 ? kMaxChunkOneTeam : kMaxChunk);
+    const size_t l2 = gy == 1 && l2_set == kL2Set ? kL2SetOneTeam : l2_set;
+    const auto wave = [&](int n) {
+        const int per_core = ((n + kTeamCols - 1) / kTeamCols * gy + kCores - 1) / kCores;
+        return (long long)(per_core / 2 * 8 + per_core % 2 * 5);
+    };
+    Split best;
+    long long best_cost = 0;
+    bool best_rest = false;
+    each_part(K, [&](int parts, int k) {   // from few parts to many
+        const size_t row = strip_row_bytes(t, k, false, chain_all), act = act_bytes(M, k, false, sums), y = size_t(M) * sizeof(float);
+        for (int n = most; n >= least; n -= 64) {
+            if (size_t(n) * row > room || size_t(n) * (row + y) + act > l2) continue;
+            const int last = N % n;
+            const long long full = wave(n) * K + parts * kLaunch;
+            const long long cost = N / n * full + (!last ? 0 : parts > 1 ? full : wave(last) * K + kLaunch);
+            const bool rest = last != 0, same = best.n && cost == best_cost && rest == best_rest;
+            if (!best.n || cost < best_cost || (cost == best_cost && rest < best_rest) || (same && k == best.k)) best = {n, k}, best_cost = cost, best_rest = rest;
+        }
+    });
+    return best;
+}
 inline constexpr Split pick_split(uint32_t t, int M, int N, int K, size_t room, bool use_p32 = true, size_t l2_set = kL2Set,
-                                  bool include_sums = false, bool chain_all = false) noexcept {
+                                  bool include_sums = false, bool chain_all = false, bool gemm_v2 = false) noexcept {
+    if (gemm_v2 && math_of(t, use_p32, chain_all) == Math::chain)
+        if (const Split v2 = pick_split_v2(t, M, N, K, room, l2_set, include_sums, chain_all); v2.n) return v2;
     const int all = pad64(N), least = std::min(all, kMinChunk), gy = (M + kTeamRows - 1) / kTeamRows;
     const auto wave = [&](int n) {
         const int per_core = ((n + kTeamCols - 1) / kTeamCols * gy + kCores - 1) / kCores;
@@ -245,6 +278,13 @@ static_assert(split_is(pick_split(GGML_Q2_K, 512, 6656, 19968, size_t(28) << 20,
 // chain_all: as Q3_K.
 static_assert(split_is(pick_split(GGML_IQ2_S, 512, 19968, 6656, size_t(8) << 20, false, kL2Set, true, true), 2048, 3328));
 static_assert(split_is(pick_split(GGML_IQ2_S, 512, 6656, 19968, size_t(28) << 20, false, kL2Set, false, true), 1920, 4096));
+// gemm_v2, and never for p32 or mins.
+static_assert(split_is(pick_split(GGML_IQ2_S, 512, 19968, 6656, size_t(8) << 20, false, kL2Set, true, true, true), 2048, 3328));
+static_assert(split_is(pick_split(GGML_IQ2_S, 512, 6656, 19968, size_t(28) << 20, false, kL2Set, false, true, true), 1664, 4096));
+static_assert(split_is(pick_split(GGML_IQ2_S, 512, 6656, 4096, size_t(36) << 20, false, kL2Set, false, true, true), 1920, 4096));
+static_assert(split_is(pick_split(GGML_IQ2_S, 256, 19968, 6656, size_t(8) << 20, false, kL2Set, true, true, true), 3328, 2304));
+static_assert(split_is(pick_split(GGML_IQ2_S, 256, 6656, 19968, size_t(28) << 20, false, kL2Set, false, true, true), 3328, 3328));
+static_assert(split_is(pick_split(GGML_IQ3_S, 512, 6656, 19968, size_t(28) << 20, true, kL2Set, false, false, true), 1664, 4096));
 
 struct Room {
     void* p = nullptr;
@@ -275,6 +315,7 @@ struct Request {
     ActKey* kept = nullptr;     // of the caller. Needs a room of its own for `act`
     size_t l2_set = kL2Set;
     bool chain_all = false;     // p256 for the I-quants and Q2_0 too, with WEIGHTS rounded to int8. use_p32 goes before it
+    bool gemm_v2 = false;       // chain: the strips of pick_split_v2() and scales loaded ahead of the DPAS. The same bits, no change for p32 and mins
 };
 struct Plan {
     int chunk = 0;              // rows of W per strip, a multiple of 64. 0: refused
@@ -304,7 +345,7 @@ inline Plan plan(const Request& r, const Room& luts = {}) noexcept {
     if (act > (inside ? r.strip.bytes : r.act.bytes)) return {};
     const size_t room = r.strip.bytes - (inside ? act : 0);
     if (room < min_strip_bytes(r.type, r.N, r.K, r.use_p32, r.chain_all)) return {};
-    const Split split = pick_split(r.type, r.M, r.N, r.K, room, r.use_p32, r.l2_set, sums, r.chain_all);
+    const Split split = pick_split(r.type, r.M, r.N, r.K, room, r.use_p32, r.l2_set, sums, r.chain_all, r.gemm_v2);
     if (!split.n) return {};
     const size_t strip = strip_bytes(r.type, split.n, split.k, r.use_p32, r.chain_all);
     if (strip > room) return {};
@@ -946,10 +987,11 @@ ESIMD_INLINE void mac(Acc& acc, const es::simd<int32_t, 128>& bias, const es::si
 
 using Dots = es::simd<int32_t, 128>;   // [8 rows of x][16 columns of y]
 
-template <class T, bool TWO, Math MATH = Math::p32>
+// AHEAD (gemm_v2): sum_256 loads the scales of x and the units before the DPAS, not behind them, where every thread waits for them.
+template <class T, bool TWO, Math MATH = Math::p32, bool AHEAD = false>
 struct StripQ8pTeamKernel : Props {
     static constexpr bool P32 = MATH == Math::p32, MINS = MATH == Math::mins;
-    static_assert(!TWO || P32);
+    static_assert((!TWO || P32) && (!AHEAD || MATH == Math::chain));
     static constexpr int MT = T::MT, NT = T::NT, WM = T::WM, XB = T::XB, WN = 2, WG = WM * WN, NB = 3, DS = TWO ? 2 : 1;
     static constexpr int ROWS = 8 * MT * WM, COLS = 16 * NT * WN, CT = NT * WN, KC = 256, KB = KC / 32, UNITS = CT * (KC / 64);
     // A buffer: codes, then the scales of p32, or units, or units, -dmin and mins.
@@ -1007,6 +1049,14 @@ struct StripQ8pTeamKernel : Props {
             #pragma unroll
             for (int i = 0; i < MT; ++i) t[c][i] = kBias;
         }
+        es::simd<float, 8 * MT> s;
+        F16 units[NT];
+        const auto scales = [&]() SYCL_ESIMD_FUNCTION {
+            s = es::block_load<float, 8 * MT>(a.s + size_t(b) * a.mpad + m0, kAl64);
+            #pragma unroll
+            for (int c = 0; c < NT; ++c) units[c] = es::slm_block_load<float, 16>(buf + UOFF + uint32_t(ln * NT + c) * 64u, kAl64);
+        };
+        if constexpr (AHEAD) scales();
         #pragma unroll 1
         for (int j = 0; j < KB; j += XB) {
             es::simd<uint32_t, 64 * MT * XB> x = esx::lsc_load_2d<uint32_t, 8, 8 * MT, XB, false, false>(   // rows from M on read as zero
@@ -1027,7 +1077,7 @@ struct StripQ8pTeamKernel : Props {
             }
         }
         // To FP32 as in mac(), exact up to the one rounding of d * dot.
-        const es::simd<float, 8 * MT> s = es::block_load<float, 8 * MT>(a.s + size_t(b) * a.mpad + m0, kAl64);
+        if constexpr (!AHEAD) s = es::block_load<float, 8 * MT>(a.s + size_t(b) * a.mpad + m0, kAl64);
         es::simd<uint32_t, 64 * MT> side;
         if constexpr (MINS)
             side = esx::lsc_load_2d<uint32_t, 8, 8 * MT, 1, false, false>(
@@ -1035,7 +1085,9 @@ struct StripQ8pTeamKernel : Props {
         #pragma unroll
         for (int c = 0; c < NT; ++c) {
             const uint32_t col = uint32_t(ln * NT + c);
-            const F16 d = es::slm_block_load<float, 16>(buf + UOFF + col * 64u, kAl64);
+            F16 d;
+            if constexpr (AHEAD) d = units[c];
+            else d = es::slm_block_load<float, 16>(buf + UOFF + col * 64u, kAl64);
             [[maybe_unused]] const F16 off = d * -kBiasF;
             F16 low;
             es::simd<uint8_t, 512> lw;
@@ -1230,7 +1282,10 @@ template <class Tile = dev::Wide, class Watch = NoWatch>
                 case Math::p32:
                     two ? gemm(std::type_identity<StripQ8pTeamKernel<Tile, true>>{}) : gemm(std::type_identity<StripQ8pTeamKernel<Tile, false>>{});
                     break;
-                case Math::chain: gemm(std::type_identity<StripQ8pTeamKernel<Tile, false, Math::chain>>{}); break;
+                case Math::chain:
+                    r.gemm_v2 ? gemm(std::type_identity<StripQ8pTeamKernel<Tile, false, Math::chain, true>>{})
+                              : gemm(std::type_identity<StripQ8pTeamKernel<Tile, false, Math::chain>>{});
+                    break;
                 case Math::mins: gemm(std::type_identity<StripQ8pTeamKernel<Tile, false, Math::mins>>{}); break;
             }
         }

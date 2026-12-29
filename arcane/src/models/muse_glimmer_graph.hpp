@@ -42,6 +42,7 @@
 #ifndef B70_XE_LPG
 #include "muse_glimmer_k23_fast.hpp"
 #include "muse_glimmer_iq_strip_q8p.hpp"
+#include "muse_glimmer_iq_m16_int8.hpp"
 #include "muse_glimmer_q4k_raw_fast.hpp"
 #endif
 #include "muse_glimmer_vision.hpp"
@@ -973,13 +974,23 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-2AR, B70_MUSE_IQ_STRIP_CHAIN_ALL = 1 (default) | 0: p256 for the I-quants and Q2_0 too, whose WEIGHTS are then rounded to int8 on a scale per
     // 256 K. All matrices of a group share one rounded x. 0 is Wave-2AQ. Nothing without v2 or with P32 = 1.
     const bool iq_strip_chain_all_ = iq_strip_v2_ && !iq_strip_p32_ && env_flag("B70_MUSE_IQ_STRIP_CHAIN_ALL", true);
+    // Wave-2AT, B70_MUSE_IQ_STRIP_GEMM_V2 = 1 (default) | 0: other strips and earlier scale loads for the GEMM of p256, with the same bits. 0 is Wave-2AS.
+    const bool iq_strip_gemm_v2_ = env_flag("B70_MUSE_IQ_STRIP_GEMM_V2", true);
     size_t q2k_permuted_matrices_ = 0;     // of k23_permuted_matrices_
     // The rounded x that the borrowed buffer holds (single-rank only; TP workers never touch it). Only between the projections of one group in layer():
     // cleared before a.norm is new and before anything else can write a.up or a.gate, and by every non-permuted projection.
     muse::iqstrip::ActKey iq_strip_act_{};
     void invalidate_iq_strip_act() noexcept {
-        if (tp_ == 1) iq_strip_act_ = {};
+        if (tp_ == 1) iq_strip_act_ = {}, iq_m16_act_ = {};
     }
+    // Wave-2AT, B70_MUSE_IQ_M16_FAST = 1 (default) | 0: 2 to 16 rows of x, decoding with a drafter and its verification among them, on the permuted
+    // I-quant, Q2_0, Q3_K and Q2_K matrices go through muse_glimmer_iq_m16_int8.hpp, with x packed once per group in dead activation buffers (0 B).
+    // One card and one slot, not in Lossless, and only where the FP16 DPAS kernels would run, which take whatever it refuses. One row stays there too.
+    const bool iq_m16_fast_ = env_flag("B70_MUSE_IQ_M16_FAST", true);
+    muse::iqm16::PackKey iq_m16_act_{};    // the packed x of a group. As iq_strip_act_, and cleared with it
+    // B70_MUSE_IQ_M16_STATS = 0 (default) | 1: a line per request with the projections that took this path, 0 of them included.
+    const bool iq_m16_stats_ = env_flag("B70_MUSE_IQ_M16_STATS", false);
+    size_t iq_m16_dispatches_ = 0;         // since the last report
     // B70_MUSE_IQ_STRIP_STATS = 0 (default) | 1: a line per request with the projections that took this path, 0 of them included.
     const bool iq_strip_stats_ = env_flag("B70_MUSE_IQ_STRIP_STATS", false);
     size_t iq_strip_dispatches_ = 0;       // since the last report
@@ -1004,6 +1015,8 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (iq_strip_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_strip_stats: dispatches=%zu\n", iq_strip_dispatches_);
         if ((iq_strip_stats_ || q8p_narrow_stats_) && iq_strip_ran_)
             std::fprintf(stderr, "[Muse] q8p_narrow_stats: dispatches=%zu\n", q8p_narrow_dispatches_);
+        if (iq_m16_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_m16_stats: dispatches=%zu\n", iq_m16_dispatches_);
+        iq_m16_dispatches_ = 0;
         iq_strip_dispatches_ = 0;
         q8p_narrow_dispatches_ = 0;
         iq_strip_ran_ = false;
@@ -2928,11 +2941,13 @@ public:
                      k23_permuted_matrices_, k23_dpas_on_ ? "on" : "off",
                      k23_permuted_matrices_ ? " (lossless exact)" : "");
         log_iq_strip();   // the engine sets the mode after this: set_quality_mode() logs it again if `active` changes
+        std::fprintf(stderr, "[Muse] IQ strip gemm: gemm_v2=%d\n", int(iq_strip_gemm_v2_));
         std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s\n",
                      q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off",
                      q4k_raw_permuted_matrices_ ? " (exact FP32 vs GemvMRKernel/B70_XMX_PREFILL=0)" : "");
         std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d, q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
                      q8p_narrow_wk_, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
+        std::fprintf(stderr, "[Muse] IQ m16: iq_m16_fast=%d (M=2..%d, Balanced/Speed only, Lossless excluded)\n", int(iq_m16_fast_), muse::iqm16::kMaxRows);
         if (kq_q5k_ + kq_q6k_ + q8p_matrices_)
             std::fprintf(stderr, "[Muse] exact prefill (0-ULP): SLM team %s (M>=32, 65 wide), qkv/gate BF16 split reuse %s (M>=8)%s\n",
                          exact_team_prefill_ ? "on" : "off", exact_reuse_p_ ? "on" : "off",
@@ -4340,7 +4355,7 @@ private:
         const size_t heads = size_t(muse::kPrefill) * a.layout.heads.q_dim_loc * sizeof(float);   // attn and gate, 8 MiB each
         const size_t ff = size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float);             // up, 39 MiB
         muse::iqstrip::Request r{.type = w.type, .w = w.ptr, .x = src, .y = dst, .M = M, .N = w.N, .K = w.K, .strip = {}, .act = {},
-                                 .min_m = iq_strip_min_m_, .use_p32 = iq_strip_p32_, .chain_all = iq_strip_chain_all_};
+                                 .min_m = iq_strip_min_m_, .use_p32 = iq_strip_p32_, .chain_all = iq_strip_chain_all_, .gemm_v2 = iq_strip_gemm_v2_};
         if (src == a.norm && (dst == a.q || dst == a.k || dst == a.v || dst == a.gate)) r.strip = {a.attn, heads}, r.act = {a.up, ff};
         else if (src == a.norm && (dst == a.ff_gate || dst == a.up)) r.strip = {a.attn, heads}, r.act = {a.gate, heads};
         else if ((src == a.attn || src == a.ff_gate) && dst == a.norm) r.strip = {a.up, ff};
@@ -4352,8 +4367,32 @@ private:
             r.sums = q2k_permuted_matrices_ > 0;   // so that a Q2_K matrix of a group finds the x that the others have rounded. p32 ignores it
         }
         if (!muse::iqstrip::try_launch(queue, a.iq_luts, r)) return false;
+        iq_m16_act_ = {};   // the strip or its x may lie where the packed x was
         if (shared) iq_strip_act_ = kept;
         ++iq_strip_dispatches_;
+        return true;
+    }
+
+    // project() for 2 to 16 rows, verification too. false: nothing was launched. It borrows less than 1 MiB of what iq_strip_project() does:
+    //   Q, K, V, gate   up.   ff_gate, up   gate.   wo, down   up
+    bool iq_m16_project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M) {
+        if (tp_ != 1) return false;   // never touch graph-wide iq_m16_act_ from parallel TP workers
+        muse::iqm16::PackKey kept = std::exchange(iq_m16_act_, {});   // nothing is kept unless this ends in a launch of a group
+        if (!iq_m16_fast_ || M < 2 || M > muse::iqm16::kMaxRows || slots_ != 1 || gather_ || quality_.mode == QualityMode::Lossless ||
+            &queue != &devs_[0].q) return false;
+        const auto& a = ranks_[0];
+        const size_t heads = size_t(muse::kPrefill) * a.layout.heads.q_dim_loc * sizeof(float);
+        const size_t ff = size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float);
+        muse::iqm16::Request r{.type = w.type, .w = w.ptr, .x = src, .y = dst, .M = M, .N = w.N, .K = w.K};
+        const bool qkv = src == a.norm && (dst == a.q || dst == a.k || dst == a.v || dst == a.gate);
+        const bool gate_up = src == a.norm && (dst == a.ff_gate || dst == a.up);
+        if (gate_up) r.room = a.gate, r.room_bytes = heads;
+        else if (qkv || ((src == a.attn || src == a.ff_gate) && dst == a.norm)) r.room = a.up, r.room_bytes = ff;
+        else return false;
+        if (!qkv && !gate_up) kept = {};
+        if (!muse::iqm16::try_launch(queue, a.iq_luts, r, kept)) return false;
+        if (qkv || gate_up) iq_m16_act_ = kept;
+        ++iq_m16_dispatches_;
         return true;
     }
 #endif
@@ -4402,7 +4441,7 @@ private:
                 throw std::logic_error("Muse: iq_permuted project on an unknown queue");
             bool ok = false;
             if (muse::iq_use_dpas(quality_.mode == QualityMode::Lossless, iq_dpas_on_)) {
-                ok = iq_strip_project(queue, w, src, dst, M) ||
+                ok = iq_strip_project(queue, w, src, dst, M) || iq_m16_project(queue, w, src, dst, M) ||
                      muse::iqfast::launch_fast_dpas(queue, ranks_[iq_rank].iq_luts, w.type, w.ptr, src, dst, M, w.N, w.K);
             } else if (w.type == GGML_IQ4_XS && !::b70::verify_mode_on() && M > 1 && (M % 8) == 1) {
                 // Raw launch_gemm splits off the trailing single row of an M%8==1 prompt chunk through GEMV arithmetic
@@ -4426,7 +4465,7 @@ private:
             if (!known_queue)
                 throw std::logic_error("Muse: k23_permuted project on an unknown queue");
             const bool ok = muse::k23_use_dpas(k23_dpas_on_, quality_.mode == QualityMode::Lossless)
-                ? iq_strip_project(queue, w, src, dst, M) || muse::k23fast::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K)
+                ? iq_strip_project(queue, w, src, dst, M) || iq_m16_project(queue, w, src, dst, M) || muse::k23fast::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K)
                 : muse::k23fast::launch_exact_fp32(queue, w.type, w.ptr, src, dst, M, w.N, w.K);
             if (!ok)
                 throw std::logic_error("Muse: k23_permuted GEMM launch failed for " + std::string(ggml_type_name(w.type)));

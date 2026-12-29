@@ -322,11 +322,20 @@ template <int N>
 ESIMD_INLINE es::simd<uint32_t, N> load(const uint32_t* p) SYCL_ESIMD_FUNCTION {
     return es::block_load<uint32_t, N>(p, es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>});
 }
-// One 256-byte piece of a tile. Threads 0 to 7 together fetch (nearly) all of it.
+// One 256-byte piece of a tile. Threads 0 to 7 together fetch all of it. A tile of IQ4_XS has 544 dwords, a ninth piece of 128 bytes. Until Wave-2AT
+// thread 7 took dwords 480 to 543 and nobody 448 to 479. With `ninth` it takes 448 to 543. On `gate` and `up` (K = 6656, 16 rows of x) that saves
+// 2.6%, but on `down` (K = 19968) one more message per tile costs 4%: long_k() keeps the old pieces there.
+inline constexpr bool long_k(int K) { return K > 8192; }
 template <int DW>
-ESIMD_INLINE void prefetch_piece(const uint32_t* tile, int thread) SYCL_ESIMD_FUNCTION {
-    es::prefetch<uint32_t, 64>(tile + (thread == 7 ? DW - 64 : std::min(thread * 64, DW - 64)),
-                               es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>});
+ESIMD_INLINE void prefetch_piece(const uint32_t* tile, int thread, bool ninth = true) SYCL_ESIMD_FUNCTION {
+    constexpr auto hints = es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
+    if constexpr (DW > 512) {
+        static_assert(DW == 544);
+        es::prefetch<uint32_t, 64>(tile + (thread == 7 && !ninth ? DW - 64 : thread * 64), hints);
+        if (thread == 7 && ninth) es::prefetch<uint32_t, 32>(tile + 512, hints);
+    } else {
+        es::prefetch<uint32_t, 64>(tile + std::min(thread * 64, DW - 64), hints);
+    }
 }
 inline constexpr int AHEAD = 3;   // tiles
 // The IQ1 grid in SLM: 8 codes v + 2 of 2 bits per entry, in place of 8 int8 v.
@@ -805,8 +814,8 @@ struct DpasKernel {
         const uint32_t* const tiles = nb ? a.W + size_t(band) * band_dw : a.W;
         auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
             if (b >= nb) return;
-            prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, ib);
-            if (both) prefetch_piece<F::TILE>(tiles + band_dw + size_t(b) * F::TILE, ib);
+            prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, ib, !long_k(a.K));
+            if (both) prefetch_piece<F::TILE>(tiles + band_dw + size_t(b) * F::TILE, ib, !long_k(a.K));
         };
         #pragma unroll
         for (int b = 0; b < AHEAD; ++b) prefetch(b);
@@ -896,7 +905,7 @@ struct DpasKernel64 {
         const int band = int(it.get_group(0)) * BANDS + team, m0 = int(it.get_group(1)) * MT, nb = band < a.N / 16 ? a.K / 256 : 0;
         const uint32_t* const tiles = a.W + size_t(band) * size_t(a.K / 256) * F::TILE;
         auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
-            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, ib);
+            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, ib, !long_k(a.K));
         };
         #pragma unroll
         for (int b = 0; b < AHEAD; ++b) prefetch(b);
@@ -999,7 +1008,7 @@ struct ExactKernel {
         const bool live = band < a.N / 16;
         const uint32_t* const tiles = a.W + size_t(band) * size_t(nb) * F::TILE;
         auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
-            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, ib);
+            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, ib, !long_k(a.K));
         };
         if (live) {
             #pragma unroll
@@ -1088,7 +1097,7 @@ struct Iq4xsExactGemvKernel {
         const bool live = band < a.N / 16;
         const uint32_t* const tiles = a.W + size_t(band) * size_t(nb) * F::TILE;
         auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
-            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, t);
+            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, t, !long_k(a.K));
         };
         if (live) {
             #pragma unroll
@@ -1189,7 +1198,7 @@ struct Iq4xsExactPrefillKernel {
         const bool live = band < a.N / 16;
         const uint32_t* const tiles = a.W + size_t(band) * size_t(nb) * F::TILE;
         auto prefetch = [&](int b) SYCL_ESIMD_FUNCTION {
-            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, t);
+            if (b < nb) prefetch_piece<F::TILE>(tiles + size_t(b) * F::TILE, t, !long_k(a.K));
         };
         if (live) {
             #pragma unroll

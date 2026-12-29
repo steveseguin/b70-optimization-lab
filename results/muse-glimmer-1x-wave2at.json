@@ -1,0 +1,481 @@
+{
+  "wave": "2AT",
+  "date_utc": "2026-12-28",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (BMG-G31, 0000:43:00.0, 32 GiB GDDR6, card 0)",
+  "kv_cache": "f16 (full 16-bit KV)",
+  "base_head": "be783b8715250c120e5aaf58d224e0f117a2e145",
+  "base_origin_main": "be783b8715250c120e5aaf58d224e0f117a2e145",
+  "base_wave": "2AS",
+  "git_state": "Uncommitted on main at HEAD == origin/main == be783b8715250c120e5aaf58d224e0f117a2e145 (Wave-2AS close-out baseline was 983631c4a85824257d69b9f6802faa5109bdc86f with uncommitted Wave-2AS headers; Wave-2AT production binary built from working tree) with 3 modified tracked headers and 5 untracked files per wave scope; Step-6 close-out touched docs/playbook/receipts only (no git commit, git push, build, icpx, ocloc, or GPU benchmark).",
+  "overall_ok": true,
+  "pass": true,
+  "overall_ok_explanation": "Harness pass=True, overall_ok=True, and marker WAVE_2AT_ABBA_PASS=1. All 6 live card-0 sections passed (iq_m16_decode, iq_prefill, quality, ll_parity, golden, rollback 5/5), with TOTAL_NEW_GPU_FAULTS=0 (journal=0, stderr=0) and postflight_binary_sha_match=True.",
+  "models": "opus=TrackA-M16+TrackB-GemmV2 kimi=PickSplitCPU-ABBA-Step6 astra=audit-high+reaudit-xhigh-fast carbon=Scout-Audit-DeltaReAudit",
+  "playbook": "updated(playbook/PATTERNS.md, playbook/ANTI-PATTERNS.md)",
+  "stamps": {
+    "models": "opus=TrackA-M16+TrackB-GemmV2 kimi=PickSplitCPU-ABBA-Step6 astra=audit-high+reaudit-xhigh-fast carbon=Scout-Audit-DeltaReAudit",
+    "playbook": "updated(playbook/PATTERNS.md, playbook/ANTI-PATTERNS.md)",
+    "verbatim": [
+      "models: opus=TrackA-M16+TrackB-GemmV2 kimi=PickSplitCPU-ABBA-Step6 astra=audit-high+reaudit-xhigh-fast carbon=Scout-Audit-DeltaReAudit",
+      "playbook: updated(playbook/PATTERNS.md, playbook/ANTI-PATTERNS.md)"
+    ]
+  },
+  "scope": {
+    "modified_tracked_files": [
+      "arcane/src/models/muse_glimmer_graph.hpp",
+      "arcane/src/models/muse_glimmer_iq_strip_q8p.hpp",
+      "arcane/src/models/muse_glimmer_iquant_fast.hpp"
+    ],
+    "new_untracked_files": [
+      "arcane/src/models/muse_glimmer_iq_m16_int8.hpp",
+      "arcane/tests/bench_muse_2at_abba.py",
+      "arcane/tests/test_muse_2at_iq_m16_gpu.cpp",
+      "arcane/tests/test_muse_2at_pick_split_cpu.cpp",
+      "arcane/tests/test_muse_2at_strip_gemm_gpu.cpp"
+    ],
+    "closeout_files_edited": [
+      "results/muse-glimmer-1x-wave2at.json",
+      "results/muse-glimmer-1x-wave2at.md",
+      "CURRENT.md",
+      "playbook/PATTERNS.md",
+      "playbook/ANTI-PATTERNS.md"
+    ],
+    "forbidden_edits_avoided": "Step-6 close-out edited only the 5 docs/playbook/receipt files above. Zero C++/Python/test/script files were modified and no icpx, ocloc, build.sh, GPU benchmark, git commit, or git push was run."
+  },
+  "binary": {
+    "path": "/home/steve/llm-optimizations/arcane/build/b70_engine",
+    "sha256": "b0eb8aa6fb0e14d1295dea7c2f062fc8a87b5029bcf723c8a2698ce2fce62996",
+    "baseline_sha256_wave2as": "31a78311ca4ea9b6e15bcffb92e2668a699e1e183995247cb2b272143b87e521",
+    "dual_installed": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "arcane_symlink": "arcane/build/arcane -> b70_engine",
+    "arcane_symlink_intact": true,
+    "dual_install_verified_on_disk_in_closeout": true,
+    "postflight_binary_sha_match": true
+  },
+  "ze_info": {
+    "source": "/tmp/muse_2at/zeinfo_2at.json",
+    "sha256": "b0eb8aa6fb0e14d1295dea7c2f062fc8a87b5029bcf723c8a2698ce2fce62996",
+    "baseline_sha256_wave2as": "31a78311ca4ea9b6e15bcffb92e2668a699e1e183995247cb2b272143b87e521",
+    "baseline_kernels_wave2as": 6340,
+    "images": 69,
+    "images_delta_vs_wave2as": 0,
+    "kernels": 6389,
+    "kernels_delta_vs_wave2as_6340": 49,
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 17,
+    "private_kernels_delta": 0,
+    "thread_buffer_kernels": 42,
+    "thread_buffer_kernels_delta": 0,
+    "new_or_changed": []
+  },
+  "implementation": {
+    "track_a_iq_m16_fast": {
+      "env_flag": "B70_MUSE_IQ_M16_FAST",
+      "default": 1,
+      "rollback_value": 0,
+      "m_range": "2..16 (M=1 stays on the existing exact kernel by design; not benchmarked)",
+      "mode_scope": "Balanced/Speed only, Lossless and verify-mode excluded",
+      "header": "arcane/src/models/muse_glimmer_iq_m16_int8.hpp (new); prefetch fix in muse_glimmer_iquant_fast.hpp; wiring in muse_glimmer_graph.hpp",
+      "routing_1b_int8_p32": ["IQ3_XXS", "IQ1_S", "Q3_K", "Q2_K"],
+      "routing_1a_fp16_ksplit": ["IQ3_S", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ4_XS", "Q2_0"],
+      "projection_routing": {
+        "gate_up_wq_wk_wv_attn_gate": "new 1A/1B path for all 11 types",
+        "down": "new path for Q2_K, Q3_K and IQ1_S only (other types stay on legacy kernel)",
+        "wo": "new path for Q2_K only (other types stay on legacy kernel)"
+      },
+      "extra_vram_bytes": 0,
+      "scratch_borrowing": "borrows dead a.up and a.gate activation buffers as scratch with checked-span and overlap guards (zero new allocations)",
+      "guards": "address/size overflow-safe span checks and LUT overlap checks on room and y vs {l.base, kBytes} enforced whenever l.base is live in the same context/device, including k23 (Q2_K/Q3_K) types where pack is not in LUT space",
+      "iq4xs_prefetch_fix": {
+        "dwords": "448..479",
+        "closed_on": ["gate_up", "wq", "wk", "wv", "wo"],
+        "gap_kept_on": ["down (K > 8192 long-K old kernel)"],
+        "reason": "closing the gap on old down kernel costs ~4% (down cold M=16 139.9-140.6 us -> 140.3-140.4 us after fix vs earlier gap-closed build baseline slowdown), while short-K gate_up improved 170.3-171.0 -> 166.8-168.1 us cold"
+      },
+      "arithmetic_note": "1A FP16 path relL2 ~2.0e-4 to 2.1e-4 (matches baseline); 1B INT8 p32 path relL2 5.6e-3 to 5.8e-3 typical (max 6.62e-3 at M=2, limit 8e-3) — lossy activation p32 rounding, never Lossless"
+    },
+    "track_b_gemm_v2": {
+      "env_flag": "B70_MUSE_IQ_STRIP_GEMM_V2",
+      "default": 1,
+      "rollback_value": 0,
+      "header": "arcane/src/models/muse_glimmer_iq_strip_q8p.hpp (StripQ8pTeamKernel) and muse_glimmer_graph.hpp",
+      "scope": "Only the 256-K chain path changes; Q2_K, p32, Lossless and verify rows untouched. Adds 0 B of VRAM.",
+      "changes": {
+        "hoisted_s_d_loads": "Hoisted s/d scale loads ahead of dpas in StripQ8pTeamKernel (one extra GEMM kernel in production image; strip/split delta kernels net +49 in whole-image .ze_info)",
+        "strip_splits": {
+          "down_M512": "3x1920+896 -> 4x1664",
+          "down_M256": "4x1664, k=5120 -> 2x3328 (k=3328)",
+          "gate_up_M256": "2048x3328 -> 3328x2304",
+          "wo_M256": "1664x4096 -> 3328x2048",
+          "wo_M512": "unchanged (4x1664 on wo at M=512 lost 2-6% at 20 reps)",
+          "qkv_gate": "unchanged at M=512 and M=256"
+        },
+        "l2_working_set_cap": "Largest working set 14.80 MiB (under the 16 MiB cap; wider M=256 strips avoid leaving half of hardware threads idle on 2048-row strips)"
+      },
+      "parity_contract": "0-ULP bit-exact cross-arm token parity on live P2048 (cross_arm_bit_exact_ok=True, sha12=a035bd5b990f on all four arms)"
+    }
+  },
+  "defaults_and_rollbacks": {
+    "B70_MUSE_IQ_M16_FAST": "default 1 (=0 restores legacy M=2..16 decode path; verified 0 dispatches and exact parity vs A0/A1 control)",
+    "B70_MUSE_IQ_STRIP_GEMM_V2": "default 1 (=0 restores Wave-2AS strip splits and kernel; verified exact parity)",
+    "other_defaults_unchanged": "B70_MUSE_Q8P_NARROW_WK=13, B70_MUSE_IQ_STRIP_CHAIN_ALL=1, B70_MUSE_IQ_STRIP_V2=1, B70_MUSE_IQ_STRIP_Q8P=1, B70_MUSE_Q4K_RAW_FAST=false"
+  },
+  "standalone_card0_verification": {
+    "track_a_m16": {
+      "test_binary": "test_muse_2at_iq_m16_gpu (/tmp/muse_2at/test_m16_reverify)",
+      "kernels": 157,
+      "max_kernels_per_build": 28,
+      "codegen_spills_private_threadbuffer": "0/0/0 (across all groups; final group 2 rebuild also 0/0/0)",
+      "gpu_checks": "0 failures in all six groups at M=16, 8 and 2; group 2 (Q2_K, IQ4_XS) rebuilt after final prefetch edit (78 checks, 0 failures) and re-verified",
+      "group0_exact1": {
+        "flag": "--exact 1 (group 0)",
+        "kernels": 28,
+        "codegen": "0/0/0",
+        "result": "0 failures"
+      },
+      "relL2": {
+        "baseline_and_1a": "2.0e-4 to 2.1e-4",
+        "1b_typical": "5.6e-3 to 5.8e-3",
+        "max_observed": 6.62e-3,
+        "max_at": "M=2 (1B)",
+        "limit": 8e-3,
+        "pass": "relL2 <= 6.62e-3 everywhere"
+      },
+      "bad_flags_exit_code": 2
+    },
+    "track_b_gemm_v2": {
+      "sweep_test": {
+        "name": "test_muse_2at_strip_gemm_gpu sweep",
+        "checks": 1408,
+        "failures": 0,
+        "kernels": 22,
+        "codegen": "0/0/0",
+        "log": "/tmp/muse_2at/tb/sweep_final.log (checks=1408 failures=0 PASS)"
+      },
+      "try_launch_sweep": {
+        "build_flag": "-DB70_2AT_SWEEP=0",
+        "checks": 224,
+        "failures": 0,
+        "kernels": 19,
+        "codegen": "0/0/0"
+      },
+      "iq_strip_v3_regression": {
+        "test": "test_muse_2ar_iq_strip_v3_gpu (gemm_v2=0; guards, exact, parity)",
+        "checks": 17970,
+        "failures": 0,
+        "breakdown": "guards 12,103 + exact 3,293 + parity 2,574",
+        "kernels": 30,
+        "codegen": "0/0/0",
+        "note": "A scratch run with gemm_v2=1 across all 11 types passed guards once the test's 14 MiB plan limit was raised to 16 MiB for M=256 (repo test keeps gemm_v2=0)."
+      },
+      "pick_split_cpu": {
+        "test": "test_muse_2at_pick_split_cpu (production split, 0 and 1)",
+        "checks": 7477983,
+        "failures": 0,
+        "log": "/tmp/muse_2at/tb/cpu.log"
+      },
+      "bad_or_duplicate_arm_ids_exit_code": 2,
+      "gpu_faults": 0
+    },
+    "static_and_harness": {
+      "muse_tu_syntax_only": {
+        "result": "0 errors",
+        "reverify_rc": 0,
+        "log": "/tmp/muse_2at/syntax_reverify.log (empty) and syntax.rc (rc=0)"
+      },
+      "env_check_strict_allowlist": {
+        "ok": true,
+        "scanned": 88,
+        "violations": [],
+        "stale_allowlist": [],
+        "source": "/tmp/muse_2at/env_check_reverify.json (and env_check_prebuild.json ok=true)"
+      },
+      "abba_self_test": {
+        "command": "python3 -B arcane/tests/bench_muse_2at_abba.py --self-test",
+        "checks": 172,
+        "failures": 0,
+        "log": "/tmp/muse_2at/kimi_abba_2at_fixes.log"
+      }
+    }
+  },
+  "standalone_perf": {
+    "track_a_m16_highlights": {
+      "source": "/tmp/muse_2at/opus_track_a.log (and run0.log..run5.log)",
+      "floor_gbs": 596.9,
+      "units": "cold/warm us, cold/warm GB/s, net cold/warm speedup including pack step vs baseline",
+      "rows": [
+        {"type_shape": "IQ3_S gate_up", "baseline_us": "144.4/144.8", "baseline_gbs": "396/394", "a_us": "122.9/122.3", "b_us": "124.7/125.1", "net_1a": "1.155/1.164", "net_1b": "1.137/1.137"},
+        {"type_shape": "IQ3_S down (stays legacy)", "baseline_us": "124.0/125.5", "baseline_gbs": "461/455", "a_us": "129.7/128.3", "b_us": "126.6/125.3", "net_1a": "0.930/0.951", "net_1b": "0.950/0.971"},
+        {"type_shape": "IQ3_S wq", "baseline_us": "32.7/22.0", "baseline_gbs": "358/533", "a_us": "29.2/20.2", "b_us": "28.9/20.7", "net_1a": "1.051/0.995", "net_1b": "1.055/0.965"},
+        {"type_shape": "IQ3_S wk", "baseline_us": "25.1/16.1", "baseline_gbs": "58/91", "a_us": "7.2/5.2", "b_us": "6.8/5.0", "net_1a": "2.728/2.236", "net_1b": "2.820/2.268"},
+        {"type_shape": "IQ3_S wo (stays legacy)", "baseline_us": "31.6/21.0", "baseline_gbs": "371/557", "a_us": "32.9/25.1", "b_us": "33.1/26.0", "net_1a": "0.913/0.784", "net_1b": "0.903/0.753"},
+        {"type_shape": "IQ3_XXS gate_up (1B routed)", "baseline_us": "131.2/131.1", "baseline_gbs": "388/388", "a_us": "111.1/109.7", "b_us": "106.0/105.3", "net_1a": "1.159/1.173", "net_1b": "1.211/1.218"},
+        {"type_shape": "IQ3_XXS down (stays legacy)", "baseline_us": "112.1/112.0", "baseline_gbs": "454/454", "a_us": "120.1/116.8", "b_us": "110.2/108.3", "net_1a": "0.906/0.930", "net_1b": "0.982/0.998"},
+        {"type_shape": "IQ3_XXS wq", "baseline_us": "30.2/21.5", "baseline_gbs": "346/486", "a_us": "26.8/19.2", "b_us": "26.2/17.9", "net_1a": "1.049/1.014", "net_1b": "1.067/1.075"},
+        {"type_shape": "IQ3_XXS wk (1B routed)", "baseline_us": "23.9/15.6", "baseline_gbs": "55/84", "a_us": "6.8/5.0", "b_us": "6.9/4.9", "net_1a": "2.716/2.229", "net_1b": "2.656/2.229"},
+        {"type_shape": "IQ3_XXS wo (stays legacy)", "baseline_us": "29.7/20.2", "baseline_gbs": "352/516", "a_us": "31.2/23.9", "b_us": "28.9/21.1", "net_1a": "0.903/0.789", "net_1b": "0.964/0.878"},
+        {"type_shape": "IQ2_S gate_up (1A routed)", "baseline_us": "124.2/121.9", "baseline_gbs": "343/349", "a_us": "113.4/111.2", "b_us": "127.0/125.1", "net_1a": "1.074/1.075", "net_1b": "0.960/0.956"},
+        {"type_shape": "IQ2_S down (stays legacy)", "baseline_us": "106.6/103.3", "baseline_gbs": "400/412", "a_us": "114.9/111.8", "b_us": "130.1/127.9", "net_1a": "0.900/0.895", "net_1b": "0.796/0.784"},
+        {"type_shape": "IQ2_S wq (1A routed)", "baseline_us": "30.1/19.5", "baseline_gbs": "290/448", "a_us": "26.4/18.4", "b_us": "29.0/22.1", "net_1a": "1.060/0.956", "net_1b": "0.968/0.806"},
+        {"type_shape": "IQ2_S wk (1A routed)", "baseline_us": "24.6/14.5", "baseline_gbs": "44/75", "a_us": "7.2/5.1", "b_us": "7.8/5.5", "net_1a": "2.674/2.042", "net_1b": "2.460/1.883"},
+        {"type_shape": "IQ2_S wo (stays legacy)", "baseline_us": "30.8/20.6", "baseline_gbs": "283/423", "a_us": "30.3/21.7", "b_us": "34.4/26.0", "net_1a": "0.963/0.880", "net_1b": "0.848/0.738"},
+        {"type_shape": "Q3_K gate_up (1B routed)", "baseline_us": "148.9/151.6", "baseline_gbs": "384/377", "a_us": "126.8/125.6", "b_us": "120.6/120.2", "net_1a": "1.155/1.187", "net_1b": "1.212/1.238"},
+        {"type_shape": "Q3_K down (1B routed)", "baseline_us": "142.0/140.2", "baseline_gbs": "402/407", "a_us": "131.4/130.0", "b_us": "121.9/119.9", "net_1a": "1.052/1.049", "net_1b": "1.129/1.132"},
+        {"type_shape": "Q3_K wq (1B routed)", "baseline_us": "32.8/22.7", "baseline_gbs": "357/516", "a_us": "29.6/19.6", "b_us": "28.2/18.9", "net_1a": "1.038/1.051", "net_1b": "1.079/1.076"},
+        {"type_shape": "Q3_K wk (1B routed)", "baseline_us": "24.6/17.0", "baseline_gbs": "60/86", "a_us": "7.1/5.0", "b_us": "6.2/4.5", "net_1a": "2.703/2.429", "net_1b": "2.929/2.537"},
+        {"type_shape": "Q3_K wo (stays legacy)", "baseline_us": "33.0/22.4", "baseline_gbs": "355/523", "a_us": "32.3/23.5", "b_us": "29.7/21.8", "net_1a": "0.971/0.889", "net_1b": "1.041/0.941"},
+        {"type_shape": "Q2_K gate_up (1B routed)", "baseline_us": "146.0/144.5", "baseline_gbs": "299/302", "a_us": "113.6/111.2", "b_us": "94.2/92.2", "net_1a": "1.262/1.275", "net_1b": "1.513/1.529"},
+        {"type_shape": "Q2_K down (1B routed)", "baseline_us": "142.5/145.6", "baseline_gbs": "306/300", "a_us": "119.5/116.2", "b_us": "98.5/96.0", "net_1a": "1.158/1.215", "net_1b": "1.392/1.457"},
+        {"type_shape": "Q2_K wq (1B routed)", "baseline_us": "33.6/25.9", "baseline_gbs": "266/345", "a_us": "25.7/20.0", "b_us": "21.1/16.1", "net_1a": "1.213/1.177", "net_1b": "1.442/1.415"},
+        {"type_shape": "Q2_K wk (1B routed)", "baseline_us": "27.0/19.3", "baseline_gbs": "41/58", "a_us": "6.5/4.9", "b_us": "5.3/4.3", "net_1a": "3.176/2.797", "net_1b": "3.649/3.016"},
+        {"type_shape": "Q2_K wo (1B routed)", "baseline_us": "31.6/24.5", "baseline_gbs": "283/365", "a_us": "28.9/22.5", "b_us": "24.3/18.6", "net_1a": "1.033/1.012", "net_1b": "1.206/1.195"},
+        {"type_shape": "IQ4_XS gate_up* (1A routed)", "baseline_us": "168.9/171.1", "baseline_gbs": "418/413", "a_us": "135.0/135.9", "b_us": "138.3/139.8", "net_1a": "1.232/1.240", "net_1b": "1.201/1.204"},
+        {"type_shape": "IQ4_XS down* (stays legacy)", "baseline_us": "145.6/146.9", "baseline_gbs": "485/481", "a_us": "139.4/136.6", "b_us": "142.8/141.4", "net_1a": "1.018/1.048", "net_1b": "0.993/1.012"},
+        {"type_shape": "IQ4_XS wq* (1A routed)", "baseline_us": "36.5/23.8", "baseline_gbs": "397/610", "a_us": "31.4/23.8", "b_us": "31.7/24.8", "net_1a": "1.093/0.922", "net_1b": "1.080/0.885"},
+        {"type_shape": "IQ4_XS wk* (1A routed)", "baseline_us": "25.6/16.5", "baseline_gbs": "71/110", "a_us": "7.4/5.3", "b_us": "7.3/5.6", "net_1a": "2.723/2.260", "net_1b": "2.723/2.143"},
+        {"type_shape": "IQ4_XS wo* (stays legacy)", "baseline_us": "36.5/26.5", "baseline_gbs": "397/547", "a_us": "34.2/28.8", "b_us": "35.0/30.1", "net_1a": "1.017/0.869", "net_1b": "0.989/0.828"}
+      ],
+      "iq4xs_caveat": "*IQ4_XS rows used an earlier prefetch version whose down baseline was ~4% slower, flattering IQ4_XS down net figures; final code keeps the dword 448..479 gap on down.",
+      "gate_up_cold_net_summary": "1.07-1.51x across the six main types on routed choice (IQ2_XS 1.083/0.952, IQ2_XXS 1.043/0.987, IQ1_S 1.136/1.354, IQ1_M 1.232/1.228, Q2_0 1.152/0.914 cold net 1A/1B); M=8 gate_up cold net as routed 1.13-1.44x on the six main types",
+      "wk_speedup_summary": "wk cold speedup 2.67-3.65x across types (legacy kernel left most of the card idle on narrow N=256 K=6656)",
+      "warm_wq_note": "Warm wq on routed option slightly slower than baseline when weights already in L2 for IQ3_S (0.995x/0.965x), IQ2_S (0.956x) and IQ4_XS (0.922x) — overall still wins via gate_up/wk/down routing.",
+      "prefetch_fix_table": {
+        "gate_up_M16_cold_us": "170.3-171.0 -> 166.8-168.1",
+        "down_M16_cold_us": "139.9-140.6 -> 140.3-140.4 (gap deliberately kept on down; closing gap cost ~4%)"
+      }
+    },
+    "track_b_gemm_v2": {
+      "source": "/tmp/muse_2at/opus_track_b.log",
+      "summary_16_cells_25_reps": [
+        {"arm": "M=512 cold", "gemm_us": "6830.6 -> 6514.0", "tops": "192.1 -> 201.4", "gemm_pct": "+4.9%", "proj_us": "9942.7 -> 9635.2", "proj_pct": "+3.2%"},
+        {"arm": "M=512 warm", "gemm_us": "6806.9 -> 6512.0", "tops": "192.8 -> 201.5", "gemm_pct": "+4.5%", "proj_us": "9648.9 -> 9345.2", "proj_pct": "+3.2%"},
+        {"arm": "M=256 cold", "gemm_us": "4747.0 -> 3604.7", "tops": "138.2 -> 182.0", "gemm_pct": "+31.7%", "proj_us": "7403.4 -> 6143.9", "proj_pct": "+20.5%"},
+        {"arm": "M=256 warm", "gemm_us": "4694.1 -> 3571.4", "tops": "139.8 -> 183.7", "gemm_pct": "+31.4%", "proj_us": "7104.6 -> 5871.1", "proj_pct": "+21.0%"}
+      ],
+      "no_cell_regressed_25_reps": true,
+      "gemm_gain_by_shape_pct": {
+        "gate_up": {"M512": "+5.8 to +8.4%", "M256": "+17 to +22%"},
+        "down": {"M512": "+2.7 to +4.2%", "M256": "+48 to +54%"},
+        "qkv_gate": {"M512": "+3.8 to +4.8%", "M256": "+3.2 to +6.1%"},
+        "wo": {"M512": "+0.8 to +2.7%", "M256": "+22 to +26%"}
+      },
+      "sweep_table_8_reps_pct_vs_baseline": [
+        {"config": "gemm_v2 (shipped)", "512_cold": "+6.3", "512_warm": "+5.2", "256_cold": "+28.7", "256_warm": "+27.8", "verdict": "shipped"},
+        {"config": "hoist only", "512_cold": "+3.8", "512_warm": "+4.7", "256_cold": "+7.0", "256_warm": "+6.2", "verdict": "included"},
+        {"config": "full unroll", "512_cold": "+4.3", "512_warm": "+2.8", "256_cold": "+3.1", "256_warm": "+3.0", "verdict": "no gain on top of hoist"},
+        {"config": "kPanel=2 / 8", "512_cold": "+2.2 / +2.7", "512_warm": "-0.2 / +0.6", "256_cold": "+0.1 / 0.0", "256_warm": "-0.9 / -0.4", "verdict": "noise"},
+        {"config": "XB=1 / XB=4", "512_cold": "-6.6 / -0.4", "512_warm": "-7.9 / -1.7", "256_cold": "-1.2 / -3.2", "256_warm": "-1.2 / -3.5", "verdict": "dropped"},
+        {"config": "ping-pong x/w loads", "512_cold": "-4.4", "512_warm": "-5.7", "256_cold": "-6.7", "256_warm": "-6.6", "verdict": "dropped"},
+        {"config": "NB=2", "512_cold": "-14.1", "512_warm": "-14.8", "256_cold": "-12.8", "256_warm": "-12.3", "verdict": "dropped"},
+        {"config": "KC=128", "512_cold": "-4.2", "512_warm": "-5.3", "256_cold": "-5.6", "256_warm": "-6.0", "verdict": "dropped"},
+        {"config": "KC=128 + NB=2", "512_cold": "-29.6", "512_warm": "-30.2", "256_cold": "-34.2", "256_warm": "-34.5", "verdict": "dropped"}
+      ],
+      "sweep_notes": [
+        "All arms except shipped gemm_v2 use strips of at most 2048 rows; the XB=2, NB=3, KC=256, kPanel=4 copy itself reads +1.3 to +1.6%.",
+        "Panel-M not tested (applies only when M > N; no Muse shape reaches that at M <= 512).",
+        "CPU candidate split counting x and y against strip room cut gate_up to 1024 rows and cost ~15%; shipped split uses <= 14.80 MiB weight working set under 16 MiB L2 cap.",
+        "4x1664 on wo at M=512 lost 2-6% at 20 reps, so wo M=512 keeps old strips.",
+        "M=512 GEMM is L1-x-load bound: disabling L1 cache on x costs -17%; next lever is reducing x traffic (wider 16x48 thread tile or 8x64 WN=1)."
+      ]
+    }
+  },
+  "audits": {
+    "track_initial": "Codex Astra audit (high, read-only): initial VERDICT: BLOCK (P1 address overflow, cross-arm quality/prefill parity gates, PROF DF2 gate, per-job counters, unreaped PID, LUT overlap; fixed and re-audited).",
+    "reaudit_xhigh": "Codex Astra re-audit (xhigh): VERDICT: BLOCK with 2 P1 remaining (P1-1 LUT overlap check skipped on Q2_K/Q3_K k23 when pack is separate; P1-5 narrow rollback record-count enforcement) plus P2-10 mock fidelity; all folded.",
+    "dual_delta_reaudit": {
+      "carbon_pro": "VERDICT: PASS (delta re-audit of folded fixes and scope)",
+      "codex_astra_6_3": {
+        "model": "gpt-6.3-astra",
+        "effort_and_tier": "xhigh --service-tier fast",
+        "verdict": "VERDICT: PASS",
+        "verified_rows": {
+          "P1-1": "PASS — try_launch LUT overlap check runs for k23 (Q2_K/Q3_K) too; rejects room=l.base and y=l.base at M=2, N=16, K=256",
+          "P1-5": "PASS — rollback per-job dispatch record-count enforcement rejects [0, 0] for 1 job in both run and reference arms",
+          "P2-10": "PASS — mock stats lines match C++ strip-only/narrow OR-gating and M16 eligibility across all 4 flag combinations"
+        },
+        "receipt_msg": "/tmp/muse_2at/astra_final_msg.txt (VERDICT: PASS in /tmp/muse_2at/astra_final.log)"
+      }
+    }
+  },
+  "live_card0_abba": {
+    "receipt_path": "/tmp/muse_2at/abba_2at/run_20261228_222229/receipt.json",
+    "run_log": "/tmp/muse_2at/abba_2at_run.log",
+    "script": "arcane/tests/bench_muse_2at_abba.py",
+    "elapsed_s": 371.7,
+    "overall_ok": true,
+    "pass": true,
+    "marker": "WAVE_2AT_ABBA_PASS=1",
+    "binary_sha256": "b0eb8aa6fb0e14d1295dea7c2f062fc8a87b5029bcf723c8a2698ce2fce62996",
+    "postflight_binary_sha_match": true,
+    "total_new_gpu_faults": 0,
+    "journal_faults": 0,
+    "stderr_faults": 0,
+    "latched_journal_faults": 0,
+    "latched_stderr_faults": 0,
+    "faults_ok": true,
+    "unreaped_pid": null,
+    "gpu_fault_abort": null,
+    "campaign_abort": null,
+    "vram_resolution_gib": 0.01,
+    "section_pass": {
+      "iq_m16_decode": true,
+      "iq_prefill": true,
+      "quality": true,
+      "ll_parity": true,
+      "golden": true,
+      "rollback": true
+    },
+    "iq_m16_decode": {
+      "pass": true,
+      "arithmetic": "balanced_df2_spec15_abba(iq_m16_fast_0 vs iq_m16_fast_1), B70_MUSE_IQ_STRIP_GEMM_V2=1 on all arms, --kv f16, gen=128",
+      "abba_order": ["0", "1", "1", "0"],
+      "runs": [
+        {"label": "A0", "IQ_M16_FAST": 0, "code_tok_s": 135.669, "math_tok_s": 233.683, "prose_tok_s": 113.969, "m16_disp": 0, "mean_decode_tok_s": 161.107, "vram_gib": 14.11, "sha12": {"code": "051759a01385", "math": "63eccb280e00", "prose": "5565db6978a0"}},
+        {"label": "B0", "IQ_M16_FAST": 1, "code_tok_s": 150.53, "math_tok_s": 252.376, "prose_tok_s": 119.763, "m16_disp": 6540, "mean_decode_tok_s": 174.223, "vram_gib": 14.11, "sha12": {"code": "5700de320fa7", "math": "63eccb280e00", "prose": "adae2cf26694"}},
+        {"label": "B1", "IQ_M16_FAST": 1, "code_tok_s": 150.664, "math_tok_s": 252.132, "prose_tok_s": 119.873, "m16_disp": 6540, "mean_decode_tok_s": 174.223, "vram_gib": 14.11, "sha12": {"code": "5700de320fa7", "math": "63eccb280e00", "prose": "adae2cf26694"}},
+        {"label": "A1", "IQ_M16_FAST": 0, "code_tok_s": 135.544, "math_tok_s": 232.791, "prose_tok_s": 113.681, "m16_disp": 0, "mean_decode_tok_s": 160.672, "vram_gib": 14.11, "sha12": {"code": "051759a01385", "math": "63eccb280e00", "prose": "5565db6978a0"}}
+      ],
+      "mean_decode_tok_s_a0_b0_b1_a1": [161.107, 174.223, 174.223, 160.672],
+      "summary": {
+        "mean_a": 160.8895,
+        "mean_b": 174.223,
+        "speedup": 1.082874,
+        "gain_pct": 8.2874
+      },
+      "per_prompt_means_a_to_b_tok_s": {
+        "code": [135.6065, 150.597],
+        "math": [233.237, 252.254],
+        "prose": [113.825, 119.818]
+      },
+      "a_arms_iq_m16_dispatches": [0, 0],
+      "b_arms_iq_m16_dispatches": [6540, 6540],
+      "iq_m16_dispatch_gate_ok": true,
+      "speed_gate_mean_b_ge_a": true,
+      "repeatability_ok": true,
+      "repeat_a0_a1_ok": true,
+      "repeat_b0_b1_ok": true,
+      "vram_check": {"vram_a": 14.11, "vram_b": 14.11, "delta_gib": 0.0, "delta_bytes": 0, "zero_extra_vram": true},
+      "quality_vs_control": {
+        "pass": true,
+        "m16_dispatch_gate_ok": true,
+        "code": {"pass": true, "prefix_agreement": 0.9688, "jaccard": 0.956, "common_prefix_tokens": 124, "diverged": true, "sha256_equal": false, "non_degenerate": true},
+        "math": {"pass": true, "prefix_agreement": 1.0, "jaccard": 1.0, "common_prefix_tokens": 128, "diverged": false, "sha256_equal": true, "non_degenerate": true},
+        "prose": {"pass": true, "prefix_agreement": 0.5391, "jaccard": 0.6822, "common_prefix_tokens": 69, "diverged": true, "sha256_equal": false, "non_degenerate": true},
+        "explanation": "Lossy 1B INT8 p32 activation rounding changes greedy token streams on code (124/128 common prefix) and prose (69/128 common prefix); harness warns on benign divergence and hard-gates non-degeneracy. Long-prompt quality (>=940 tokens) and NIAH are 3/3 exact SHA-equal."
+      },
+      "prof_df2": {
+        "muse_decode_found": true,
+        "decode_tok_s_m16_0": 177.51,
+        "decode_tok_s_m16_1": 180.52,
+        "ratio_1_vs_0": 1.016957,
+        "m16_disp": [0, 436],
+        "wall_ms_per_step": [81.685, 78.897],
+        "4gemm_ms_per_step": {
+          "gate_up": [14.666, 11.952],
+          "down": [6.589, 6.189],
+          "qkv_gate": [4.738, 4.283],
+          "wo": [1.949, 1.898],
+          "total": [27.942, 24.322]
+        },
+        "sha12_both": "2d15072c8789",
+        "vram_gib": "14.11 -> 14.11 (0.0 GiB delta)"
+      }
+    },
+    "iq_prefill": {
+      "pass": true,
+      "arithmetic": "balanced_abba(gemm_v2_0 vs gemm_v2_1; P2048 Balanced GSQ-RCO-IQ3_XXS, --kv f16, IQ_M16_FAST=1 on all arms; also reported vs Wave-2AS 2000.812 tok/s baseline)",
+      "runs": [
+        {"label": "A0", "GEMM_V2": 0, "pf_tok_s": 1989.277, "prefill_ms": 1029.52, "sha12": "a035bd5b990f", "iq_strip_disp": 1232, "iq_m16_disp": 0, "vram_gib": 12.29},
+        {"label": "B0", "GEMM_V2": 1, "pf_tok_s": 2021.698, "prefill_ms": 1013.01, "sha12": "a035bd5b990f", "iq_strip_disp": 1232, "iq_m16_disp": 0, "vram_gib": 12.29},
+        {"label": "B1", "GEMM_V2": 1, "pf_tok_s": 2017.237, "prefill_ms": 1015.25, "sha12": "a035bd5b990f", "iq_strip_disp": 1232, "iq_m16_disp": 0, "vram_gib": 12.29},
+        {"label": "A1", "GEMM_V2": 0, "pf_tok_s": 1987.674, "prefill_ms": 1030.35, "sha12": "a035bd5b990f", "iq_strip_disp": 1232, "iq_m16_disp": 0, "vram_gib": 12.29}
+      ],
+      "mean_a_tok_s": 1988.4755,
+      "mean_b_tok_s": 2019.4675,
+      "mean_a_tok_s_rounded": 1988.48,
+      "mean_b_tok_s_rounded": 2019.47,
+      "gemm_v2_1_vs_gemm_v2_0_ratio": 1.015586,
+      "gain_pct_vs_gemm_v2_0": 1.5586,
+      "wave2as_baseline_tok_s": 2000.812,
+      "gemm_v2_1_vs_wave2as_baseline_ratio": 1.009324,
+      "cross_arm_bit_exact_ok": true,
+      "rb_equal": true,
+      "b_rep_ok": true,
+      "dispatches_positive_ok": true,
+      "vram": {"a_gib": 12.29, "b_gib": 12.29, "delta_gib": 0.0, "delta_bytes": 0},
+      "prof_2461": {
+        "tokens": 2461,
+        "steps": 5,
+        "tok_per_step": 492.2,
+        "prefill_tok_s_0_to_1": [1594.9, 1621.9],
+        "wall_ms_per_step_0_to_1": [244.695, 241.692],
+        "gpu_busy_ms_per_step_0_to_1": [226.904, 223.778],
+        "iq_strip_dispatches_both": 1540,
+        "iq_m16_dispatches_both": 0,
+        "gemm4_table": [
+          {"bucket": "gate_up", "ms_0": 106.666, "ms_1": 104.558, "delta_ms": -2.108, "ratio_1_vs_0": 0.980237, "launches_per_step": 4264.0, "gbps_0": 45.2, "gbps_1": 46.1},
+          {"bucket": "down", "ms_0": 56.136, "ms_1": 55.46, "delta_ms": -0.676, "ratio_1_vs_0": 0.987958, "launches_per_step": 2055.2, "gbps_0": 47.7, "gbps_1": 48.3},
+          {"bucket": "qkv_gate", "ms_0": 27.624, "ms_1": 27.267, "delta_ms": -0.357, "ratio_1_vs_0": 0.987076, "launches_per_step": 970.0, "gbps_0": 40.2, "gbps_1": 40.8},
+          {"bucket": "wo", "ms_0": 12.136, "ms_1": 12.009, "delta_ms": -0.127, "ratio_1_vs_0": 0.989535, "launches_per_step": 461.0, "gbps_0": 49.0, "gbps_1": 49.5},
+          {"bucket": "total_4_gemm", "ms_0": 202.562, "ms_1": 199.294, "delta_ms": -3.268, "ratio_1_vs_0": 0.983867}
+        ]
+      }
+    },
+    "quality": {
+      "pass": true,
+      "arithmetic": "balanced_greedy_temp0 (legacy_off IQ_M16_FAST=0+GEMM_V2=0 vs w2at_default 1+1)",
+      "prompt_tokens": {"code": 948, "math": 964, "prose": 940},
+      "sha12_both_arms": {"code": "4053c38add5b", "math": "ac626418e183", "prose": "c3b6122b637a"},
+      "sha256_exact_3_of_3": true,
+      "prefix_agr": 1.0,
+      "jaccard": 1.0,
+      "warnings": 0,
+      "niah": {
+        "pass": true,
+        "niah_pass_legacy_off": true,
+        "niah_pass_w2at_default": true,
+        "needle": "ARCANE-KEY-7391-DELTA",
+        "prompt_tokens": 1790,
+        "text_sha256_both": "dab04a25f451bbff5a4e6de17b08a9650373820aac13dd6f7db8dde2afe47294"
+      }
+    },
+    "ll_parity": {
+      "pass": true,
+      "arithmetic": "exact_lossless long_prose (940 prompt tokens)",
+      "sha_exact": true,
+      "sha256_exact_match": true,
+      "long_prose_sha256_both": "9107b79e8909248e8dab8ea9116ffd5a6c6055b8be8b4209e30b201fe21f15e8",
+      "active": [0, 0],
+      "strip_disp": [0, 0],
+      "m16_disp": [0, 0],
+      "narrow_disp": [0, 0]
+    },
+    "golden": {
+      "pass": true,
+      "arithmetic": "exact_lossless with defaults IQ_M16_FAST=1 and GEMM_V2=1",
+      "models": {
+        "UD-Q5_K_XL": {"pass": true, "shas_ok": true, "df2_sha_ok": true, "df2_parity": true, "m16_zero": true, "plain_iq_m16_dispatches": 0, "df2_iq_m16_dispatches": 0},
+        "UD-Q4_K_XL": {"pass": true, "shas_ok": true, "df2_sha_ok": true, "df2_parity": true, "m16_zero": true, "plain_iq_m16_dispatches": 0, "df2_iq_m16_dispatches": 0}
+      }
+    },
+    "rollback": {
+      "pass": true,
+      "checks_passed": 5,
+      "checks_total": 5,
+      "total_new_gpu_faults": 0,
+      "checks": {
+        "iq_m16_fast_0_rollback": true,
+        "iq_strip_gemm_v2_0_rollback": true,
+        "narrow_wk_0_rollback": true,
+        "chain_all_0_rollback": true,
+        "iq_strip_q8p_0_rollback": true
+      },
+      "all_parity_vs_ref": true
+    }
+  }
+}
