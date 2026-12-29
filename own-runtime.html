@@ -303,7 +303,7 @@
       <tbody>
       <tr><td>4 cards, 64K context</td><td><strong>94.26</strong></td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">October 31 test</a></td></tr>
       <tr><td>4 cards, 128K context</td><td><strong>78.2 to 78.5</strong></td><td>A 121,854-token prompt took 213 seconds to read, then it wrote at 84 tok/s. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Test</a></td></tr>
-      <tr><td>2 cards, 64K context</td><td><strong>66.21</strong></td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json">Test</a></td></tr>
+      <tr><td>2 cards, 64K context</td><td><strong>66.21</strong></td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json">Raw data (JSON)</a></td></tr>
       </tbody>
     </table></div>
     <p>Decode is for twelve short prompts, up to 512 tokens each. The rows use different builds, so they don't show what adding cards is worth.</p>
@@ -322,16 +322,16 @@
       </tbody>
     </table></div>
     <p>A shorter test, capped at 128 tokens, reached 63.6 on two cards and 37.6 on one.</p>
-    <p><strong>What these don't prove:</strong> only the first 128 tokens were checked against a reference, and that reference used 16-bit internal state. So we can't say that the output is as good as full precision. <a href="archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md">Why</a></p>
-    <p><strong>Saving a chat:</strong> on one card, a saved session came back in 0.46 seconds after a restart, instead of 36.75 seconds to read it again, and carried on with the same words. On two cards this stayed an experiment. <a href="archive/own-xpu-runtime-legacy/stage2/packet179-session-swap/one-card/evidence/device-p179-checkpoint-A-b/summary.json">Test</a> · <a href="archive/own-xpu-runtime-legacy/SESSION-SWAP-DESIGN.md">Design</a></p>
+    <p><strong>What these don't prove:</strong> only the first 128 tokens were checked against a reference, and that reference used 16-bit internal state. So we can't say that the output is as good as full precision. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md">Why</a></p>
+    <p><strong>Saving a chat:</strong> on one card, a saved session came back in 0.46 seconds after a restart, instead of 36.75 seconds to read it again, and carried on with the same words. On two cards this stayed an experiment. <a href="archive/own-xpu-runtime-legacy/stage2/packet179-session-swap/one-card/evidence/device-p179-checkpoint-A-b/summary.json">Raw data (JSON)</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/SESSION-SWAP-DESIGN.md">Design</a></p>
   </section>
 
   <section id="old-engine-source">
     <h2>Source code</h2>
     <p>These two snapshots are for research and need your own model files and Intel libraries. For normal use, get the <a href="downloads.html#universal-release">current download</a>.</p>
     <ul>
-      <li><a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz" download>October 25 source</a> (2.28 MB), rebuilt and run on our machine. <a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz.manifest.json">Manifest</a></li>
-      <li><a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz" download>Later October source</a> (2.90 MB), not rebuilt or run from this copy. <a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz.manifest.json">Manifest</a></li>
+      <li><a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz" download>October 25 source</a> (2.28 MB), rebuilt and run on our machine. <a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz.manifest.json">Manifest (JSON)</a></li>
+      <li><a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz" download>Later October source</a> (2.90 MB), not rebuilt or run from this copy. <a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz.manifest.json">Manifest (JSON)</a></li>
     </ul>
     <p><a href="downloads/own-engine/SHA256SUMS">Checksums</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/archive/own-xpu-runtime-legacy">Every experiment, including the ones that didn't work</a></p>
   </section>
@@ -345,7 +345,7 @@
       <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><b>Flash-Next on two cards</b><span>Our October engine</span></a>
       <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html"><b>Flash-Next on one card</b><span>Our October engine</span></a>
       <a href="learn/runtimes.html"><b>Runtime guide</b><span>Choosing Arcane, llama.cpp or vLLM</span></a>
-      <a href="archive/own-xpu-runtime-legacy/README.md"><b>Engine history</b><span>How the engine was built, on GitHub</span></a>
+      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/README.md"><b>Engine history</b><span>How the engine was built, on GitHub</span></a>
     </div>
   </div>
 

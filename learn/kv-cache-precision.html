@@ -91,7 +91,7 @@
       <tr><td>FP8</td><td>Eight-bit floating point. This also changes precision and requires its own quality checks.</td></tr>
     </tbody>
   </table></div>
-  <p>In the <a href="../docs/release-notes/arcane-v2.0-sweep-receipts.json">Arcane v2.0 test</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling kept FP16 KV and changed other calculations instead. <strong>Balanced and Speed can both change answers.</strong> Check <code>mode</code> and <code>kv</code> at <code>/health</code>.</p>
+  <p>In the <a href="../downloads.html#release-results">Arcane v2.0 test</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling kept FP16 KV and changed other calculations instead. <strong>Balanced and Speed can both change answers.</strong> Check <code>mode</code> and <code>kv</code> at <code>/health</code>.</p>
 
   <h2 id="budget">If the next turn no longer fits</h2>
   <p>Try fewer slots, a shorter history or a supported split across GPUs. Compare the resulting output with the original task. If you change weight formats, treat the new checkpoint as a separate model. Recheck quality before measuring throughput.</p>
