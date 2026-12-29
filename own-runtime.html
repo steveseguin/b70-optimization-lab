@@ -51,7 +51,7 @@
   .prose li + li { margin-top: 12px; }
   .prose .callout { background: var(--card-soft); }
   .prose .tag { font-size: 12px; }
-  #modes, #b70-universal, #lab-update, #engine-archive { margin-top: 40px; padding-top: 26px; border-top: 1px solid var(--line); }
+  #modes, #b70-universal, #engine-archive { margin-top: 40px; padding-top: 26px; border-top: 1px solid var(--line); }
   #deepseek-v41, #current-sc117, .related { margin-top: 32px; border-top: 1px solid var(--line); }
   details > summary { padding-block: 12px; font-weight: 700; cursor: pointer; color: var(--spot-dark); }
 
@@ -142,7 +142,7 @@
     <g stroke="white" stroke-linecap="round"><path d="M150 47l49 24-49 24-49-24zM150 57l28 14-28 14-28-14z"/><path d="M110 60 96 53m29 0-14-7m29 0-14-7m64 21 14-7m-29 0 14-7m-29 0 14-7m16 43 14 7m-29 0 14 7m-29 0 14 7m-64-21-14 7m29 0-14 7m29 0-14 7"/></g>
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
-  <p class="eyebrow">Intel Arc Pro B70 · Unified Xe2 Engine</p>
+  <p class="eyebrow">The engine behind this site</p>
   <h1>Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.7.1<!-- ARCANE_LIVE_DATA:END --></h1>
   <p>One inference engine for Intel Arc GPUs. It runs chat and image models, and makes video with sound. See how the engine, the <code>b70</code> command and the Windows app fit together.</p>
   <div class="run-links">
@@ -158,7 +158,7 @@
 
   <section id="architecture">
     <h2>How the pieces fit together</h2>
-    <p>Everything on this site runs on one engine called <strong>Arcane</strong>. The other names — <code>b70</code> and <strong>Arcane Desktop</strong> — are just friendlier ways to install and talk to that same engine.</p>
+    <p>Arcane is the engine. The <code>b70</code> command and Arcane Desktop are two ways to use it.</p>
 
     <figure class="arch-figure">
       <svg class="arch-svg" viewBox="0 0 960 410" role="img" aria-labelledby="arch-diagram-title arch-diagram-desc">
@@ -227,81 +227,65 @@
         <text x="663" y="373" class="arch-pill-title">Experimental · Other Intel Arc</text>
         <text x="663" y="392" class="arch-pill-sub">Xe-LPG iGPU &amp; B-series · driver only</text>
       </svg>
-      <figcaption>One engine binary powers every interface. You only need the Intel GPU driver installed on your machine — Arcane ships its own SYCL and Level Zero libraries.</figcaption>
+      <figcaption>You only need the Intel GPU driver. Arcane brings its own Intel libraries.</figcaption>
     </figure>
 
     <div class="arch-cards">
       <div class="arch-card">
         <h3>Arcane</h3>
-        <p>The <strong>engine binary</strong> (<code>bin/arcane</code>) that loads model weights and runs the AI math directly on your Intel GPU. You never need to install Intel oneAPI.</p>
+        <p>The engine itself. It loads a model and runs it on your Intel cards.</p>
       </div>
       <div class="arch-card">
         <h3>b70 CLI</h3>
-        <p>An optional <strong>Linux helper command</strong> (like <code>ollama</code> for Arcane). Run <code>b70 run qwen4-35b-a3b</code> and it downloads Arcane, fetches the model, and starts the local API and web UI.</p>
+        <p>A Linux command. <code>b70 run qwen4-35b-a3b</code> downloads everything and starts a chat.</p>
       </div>
       <div class="arch-card">
         <h3>Arcane Desktop</h3>
-        <p>The <strong>Windows preview app</strong> that wraps the same engine behind a native chat, voice, and projects interface so you don’t need to touch a terminal.</p>
+        <p>A Windows preview app with chat, voice and projects. No terminal needed.</p>
       </div>
     </div>
   </section>
 
   <section id="modes">
     <h2>Three quality modes</h2>
-    <p>Arcane lets you trade strict numerical exactness for speed and context capacity with a single flag:</p>
+    <p>Choose one with <code>--quality</code>.</p>
     <div class="mode-grid">
       <div class="mode-card lossless">
         <span class="mode-tag">Default · 0-ULP</span>
         <h3>Lossless</h3>
-        <p>Keeps the full <strong>FP16 KV cache</strong> and verifies every drafted token against exact decoding at your chosen weight precision. Same tokens, just faster.</p>
+        <p>The same words your weights would give without our shortcuts. Uses full 16-bit KV.</p>
       </div>
       <div class="mode-card">
         <span class="mode-tag">Opt-in · Higher speed</span>
         <h3>Balanced</h3>
-        <p>Enables <strong>Q8_0 KV cache</strong> and/or XMX DPAS and partial TP reductions for faster prefill, faster decode, and longer contexts with minimal quality change.</p>
+        <p>Faster, with room for longer chats. Many models use 8-bit KV here. Answers can change.</p>
       </div>
       <div class="mode-card speed">
         <span class="mode-tag">Opt-in · Max throughput</span>
         <h3>Speed</h3>
-        <p>Turns on more aggressive low-precision paths for peak single-user and multi-slot throughput when raw speed matters more than bit-exactness.</p>
+        <p>The fastest and least exact, for the models that support it.</p>
       </div>
     </div>
   </section>
 
   <section id="b70-universal">
-    <h2>Inside the unified Xe2 engine</h2>
-    <p>Each model family has its own layer execution plan, sharing one <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">C++20/SYCL/ESIMD runtime</a> and GPU kernel library. All supported models and measured speeds live in one place each so nothing drifts out of sync:</p>
-    <div class="callout key">
-      <span class="tag">Where to look next</span>
-      <p><strong>Models &amp; card fit:</strong> <a href="index.html#supported-models">See what runs on Arcane →</a><br>
-         <strong>Benchmarks &amp; charts:</strong> <a href="downloads.html#release-results">Release tables, lab results &amp; charts →</a></p>
-    </div>
+    <h2>What makes it fast</h2>
     <ul>
-      <li><strong>Speculative drafting.</strong> DFlash-2 (with tree verification via DDTree), MTP heads (including the optional Qwen4 “1207” weights), DSpark for DeepSeek-V4.1, and PromptLookup for copy-heavy coding and refactoring tasks.</li>
-      <li><strong>Repeatable sampling.</strong> With <a href="learn/speculative-methods.html">seeded Philox Gumbel-max sampling</a>, every random draw depends on <code>(seed, position, vocab_id)</code> — rejecting a draft never shifts later draws.</li>
-      <li><strong>Unified 2 MiB Paged KV.</strong> The GPU’s hardware MMU maps KV pages on demand as conversations grow (tested up to 262K on 1× Qwen4 and 512K configured on Inkling).</li>
-      <li><strong>Direct Level Zero P2P &amp; 3-tier offload.</strong> Cards read peers’ memory directly with fused HC combines, expert-parallel <code>EP=6</code> for DeepSeek-V4.1, and optional VRAM + host-RAM + NVMe <code>O_DIRECT</code> tiering when a model exceeds VRAM.</li>
-      <li><strong>Native multimodal.</strong> Xe2 XMX DPAS vision encoder (ViT) for images, 3D M-RoPE for multi-frame video, and optional speech transcription via <code>--audio-helper asr</code> on <code>POST /v1/audio/transcriptions</code>.</li>
-      <li><strong>Video with sound.</strong> Two more programs in the same download make video: <code>arcane_minimax_h3</code> for MiniMax-H3 and <code>arcane_ltx25</code> for LTX 2.5. Start them with <a href="downloads.html#native-video"><code>b70 video</code></a>.</li>
-      <li><strong>Standard APIs &amp; built-in UI.</strong> OpenAI, Ollama, and Anthropic-compatible endpoints plus a built-in playground at <code>GET /ui</code> (<code>b70 ui</code>).</li>
+      <li><strong>Drafting.</strong> A small helper guesses the next few words and the main model checks them. Arcane supports DFlash-2, MTP, DSpark and prompt lookup. <a href="learn/speculative-methods.html">How drafting works</a></li>
+      <li><strong>Cards that talk directly.</strong> With two or more cards, each one reads the others’ memory without going through the CPU.</li>
+      <li><strong>Memory that grows with the chat.</strong> Arcane adds 2 MiB at a time instead of reserving it all up front. <a href="downloads.html#context">Tested context sizes</a></li>
+      <li><strong>Room for models bigger than your cards.</strong> DeepSeek V4.1 can spill into system RAM and an NVMe drive.</li>
+      <li><strong>Pictures, speech and video.</strong> Chat models can read images, and MiniMax-H3 and LTX 2.5 make video with sound.</li>
+      <li><strong>Works with your apps.</strong> It speaks the OpenAI, Ollama and Anthropic APIs, and has its own dashboard.</li>
     </ul>
-  </section>
-
-  <section id="lab-update">
-    <!-- ARCANE_LIVE_DATA:headline -->
-    <p class="lab-check">
-      <strong>Versioned lab test · Wave 63</strong>
-      <a href="docs/release-notes/arcane-v2.7.1-universal-release-receipts.json">Lab measurements</a>
-    </p>
-    <!-- /ARCANE_LIVE_DATA:headline -->
-    <p><a href="index.html#recent-benchmarks">See newer source builds</a> for Muse Glimmer and DeepSeek prefill and decode speeds.</p>
+    <p><a href="index.html#supported-models">Models it runs</a> · <a href="index.html#recent-benchmarks">Speeds</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">Technical design</a></p>
   </section>
 
   <section id="engine-archive">
     <details class="archive-drawer">
       <summary>
-        <span class="drawer-title">Historical engine archive</span>
-        <span class="drawer-sub">Oct–Nov 2026 standalone Flash-Next, SC117 &amp; pre-v1.6 DeepSeek logs</span>
+        <span class="drawer-title">Older engine tests</span>
+        <span class="drawer-sub">October and November 2026, before Arcane v1.6</span>
       </summary>
       <div class="drawer-body">
   <section id="deepseek-v41">
@@ -539,12 +523,10 @@
   <div class="related">
     <h2>Keep going</h2>
     <div class="related-grid">
-      <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><b>Two-card package</b><span>Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, two GPUs</span></a>
-      <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html"><b>One-card package</b><span>Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, one GPU</span></a>
-      <a href="docs/own-runtime.md"><b>Flash-Next evidence</b><span>Earlier builds, tests and limitations</span></a>
-      <a href="archive/own-xpu-runtime-legacy/SESSION-SWAP-DESIGN.md"><b>Session-swap design</b><span>The checkpoint/restore contract (v1.2; one-card operations qualified 2026-10-22)</span></a>
+      <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><b>Flash-Next on two cards</b><span>Our October engine</span></a>
+      <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html"><b>Flash-Next on one card</b><span>Our October engine</span></a>
       <a href="learn/runtimes.html"><b>Runtime guide</b><span>Choosing Arcane, llama.cpp or vLLM</span></a>
-      <a href="archive/own-xpu-runtime-legacy/README.md"><b>Engine campaign</b><span>Packets, scoreboard, and design docs in the lab repo</span></a>
+      <a href="archive/own-xpu-runtime-legacy/README.md"><b>Engine history</b><span>How the engine was built, on GitHub</span></a>
     </div>
   </div>
 
@@ -553,7 +535,7 @@
 <footer><div class="wrap">
   <span>Independent community lab. Intel has no affiliation with this site.</span>
   <span><a href="learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-  <span class="lab-stamp">Versioned lab results · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.7.1 · Wave-63 · 2026-12-29 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Versioned lab results · <a href="index.html#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.7.1 · Wave-63 · 2026-12-29 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 </body>
 </html>

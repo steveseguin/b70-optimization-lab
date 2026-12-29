@@ -77,6 +77,10 @@
     #model-search :is(label, span) { grid-column: 1/-1; }
   }
   @media (max-width: 600px) { .guide-cards { grid-template-columns: minmax(0, 1fr); } }
+  .library-more { margin-top: 14px; border: 1.5px solid var(--line); background: var(--card); padding: 0 18px; }
+  .library-more > summary { cursor: pointer; padding: 14px 0; font: 700 16px/1.3 var(--body); }
+  .library-more[open] { padding-bottom: 18px; }
+  .library-more > ul { margin: 0; padding-left: 18px; line-height: 1.6; }
 </style>
 </head>
 <body>
@@ -120,16 +124,16 @@
     <span role="status" id="model-count"></span>
   </div>
   <h2 class="section-title" id="arcane-models">Models that run on Arcane</h2>
-  <p class="section-note">Newest support comes first. Each card lists the weight formats and B70 card counts we tested. Pick one to get a command or see its results.</p>
+  <p class="section-note">Newest first, with the weights and card counts we tested. Pick one to get a command or see its results.</p>
   <div class="arcane-models-grid">
     <a class="arcane-model-card" href="../downloads.html#native-video"><span class="am-kicker">Video + stereo sound · Deeply tuned</span><h3>MiniMax-H3</h3><p>BF16 (pruned) with an INT8 text encoder: <strong>2 or 6 cards</strong></p><p>Two clips at a time per pair of cards</p><p class="am-meta">Video commands →</p></a>
     <a class="arcane-model-card" href="../downloads.html#native-video"><span class="am-kicker">Video + stereo sound · Deeply tuned</span><h3>LTX 2.5 22B</h3><p>BF16 distilled: <strong>4 or 6 cards</strong></p><p>Sound and picture in one run</p><p class="am-meta">Video commands →</p></a>
-    <a class="arcane-model-card" href="../results/nemochonk-1x-wave7.md"><span class="am-kicker">Chat · Tuned</span><h3>NemoChonk Nano 95B-A7B Preview</h3><p>UD-Q4_K_XL: <strong>1 card</strong></p><p>MTP draft. Experts sit in about 45 GiB of system RAM. Source build only</p><p class="am-meta">Test results →</p></a>
+    <a class="arcane-model-card" href="../results/nemochonk-1x-wave7.md"><span class="am-kicker">Chat · Tuned</span><h3>NemoChonk Nano 95B-A7B Preview</h3><p>UD-Q4_K_XL: <strong>1 card</strong></p><p>MTP draft. Build from source, with about 45 GiB of system RAM</p><p class="am-meta">Test results →</p></a>
     <a class="arcane-model-card" href="../results/2026-12-19-glimmer-deepseek.md"><span class="am-kicker">Chat, images · Deeply tuned</span><h3>Muse Glimmer 1.5 30B</h3><p>INT4 Q4_K: <strong>1, 2 or 4 cards</strong><br>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS: <strong>1 card</strong></p><p>DFlash-2 draft</p><p class="am-meta">Test results →</p></a>
     <a class="arcane-model-card" href="../docs/release-notes/arcane-v2.6-universal.md"><span class="am-kicker">Chat, code · Deeply tuned</span><h3>DeepSeek V4.1 Flash 1214 748B</h3><p>UD-IQ2_XXS: <strong>1 to 6 cards</strong><br>UD-Q3_K_XL: <strong>4 or 6 cards</strong><br>GSQ-RCO-IQ2_XXS: <strong>6 cards</strong></p><p>DSpark draft. Uses system RAM and NVMe when the cards are full</p><p class="am-meta">Test results →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=qwen4&amp;cards=1#configurator"><span class="am-kicker">Chat, images, video input · Deeply tuned</span><h3>Qwen4 35B-A3B</h3><p>XeBit4, UD-Q4_K_XL, GSQ-RCO-IQ3_S: <strong>1, 2 or 4 cards</strong><br>BF16: <strong>4 cards</strong></p><p>DFlash-2 or MTP draft. Also tested as six one-card copies</p><p class="am-meta">Build launch command →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=inkling&amp;cards=1#configurator"><span class="am-kicker">Chat, images · Deeply tuned</span><h3>Inkling-2-Mini</h3><p>UD-IQ4_XS with NVFP4 experts: <strong>1, 2 or 4 cards</strong><br>GSQ-RCO-IQ2_S: <strong>1 card</strong></p><p>DFlash-2 draft. Also tested as six one-card copies</p><p class="am-meta">Build launch command →</p></a>
-    <a class="arcane-model-card" href="../results/lfm25-1x-wave2.md"><span class="am-kicker">Chat · Tuned</span><h3>LFM2.5 24B-A2B and 2.6B</h3><p>Q8_0: <strong>1 card</strong></p><p>Prompt lookup. The 24B model also has a DSpark draft, in source builds only: faster on short prompts, slower on long ones</p><p class="am-meta">Test results →</p></a>
+    <a class="arcane-model-card" href="../results/lfm25-1x-wave2.md"><span class="am-kicker">Chat · Tuned</span><h3>LFM2.5 24B-A2B and 2.6B</h3><p>Q8_0: <strong>1 card</strong></p><p>Prompt lookup, or DSpark in source builds</p><p class="am-meta">Test results →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=lfm3&amp;cards=1#configurator"><span class="am-kicker">Small chat model · Tuned</span><h3>LFM3 1.7B</h3><p>NVFP4: <strong>1 card</strong></p><p>Prompt lookup</p><p class="am-meta">Build launch command →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=lfm2&amp;cards=1#configurator"><span class="am-kicker">Images, reading text in screenshots · Tuned</span><h3>LFM2-VL 1.6B</h3><p>Q8_0: <strong>1 card</strong></p><p>Can act as an image helper for a text model</p><p class="am-meta">Build launch command →</p></a>
     <a class="arcane-model-card" href="../downloads.html?model=gemma&amp;cards=1#configurator"><span class="am-kicker">Chat · Tuned</span><h3>Gemma 4 26B-A4B</h3><p>UD-Q8_K_XL: <strong>1 or 2 cards</strong></p><p>MTP draft</p><p class="am-meta">Build launch command →</p></a>
@@ -140,18 +144,21 @@
     <a class="arcane-model-card" href="../downloads.html?model=bonsai&amp;cards=1#configurator"><span class="am-kicker">Chat in under 6 GiB · Tuned</span><h3>Ternary-Bonsai 2.5 27B</h3><p>PTQ1_0: <strong>1 card</strong></p><p>MTP draft</p><p class="am-meta">Build launch command →</p></a>
     <a class="arcane-model-card" href="../docs/release-notes/arcane-v2.2g-deepseek41-1214-moe-prefill-hot8-dense-tp4-kv-rep-receipts.json"><span class="am-kicker">Small chat model · Runs</span><h3>MiniCPM5 2B</h3><p>Q4_K_M: <strong>1, 2 or 4 cards</strong></p><p>Up to 16 chats in one batch tested</p><p class="am-meta">Test results →</p></a>
   </div>
-  <p class="section-note"><strong>Also runs:</strong> Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B (a Gemma 4 E4B model), Qwen2.5-Coder 0.5B and SmolLM2 135M.</p>
-  <h2 class="section-title" id="untested-models">Should work, but we have not tested it</h2>
-  <ul class="section-note">
-    <li><strong>MiniMax-H3 on four cards.</strong> The program takes any even number of cards. We ran two and six.</li>
-    <li><strong>DeepSeek V4.1 Flash 1214 in other sizes: UD-IQ1_S, UD-IQ1_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q4_K_XL, UD-Q8_K_XL, Q8_0, BF16 and AD-IQ1_M.</strong> Same loader and model code as the tested files. All but AD-IQ1_M are in the catalog. The engine also accepts seven or eight cards.</li>
-    <li><strong>Gemma 4 26B-A4B on four cards, and Google&#x27;s own Gemma 4 E4B files.</strong> The engine can split Gemma 4 across four cards, and a different E4B model passed our tests.</li>
-    <li><strong>Qwen3.8 27B UD-IQ4_XS, LFM2.5 24B-A2B Q4_K_M, LFM2.5 8B-A1B Q4_K_M, LFM3 1.7B Q8_0 and MiniCPM5 2B Q8_0.</strong> In the catalog. Same model family as a tested file, in a weight format the loader reads.</li>
-    <li><strong>Other Llama, Qwen2, Qwen3, Qwen3 MoE and Phi-3 GGUF files.</strong> The loader recognizes these families. We have only checked a few small ones.</li>
-    <li><strong>Arc Pro B60 and B50.</strong> Only simulated so far, by limiting the memory of a B70. The download is built for the B70.</li>
-  </ul>
-  <h2 class="section-title" id="families">Model families</h2>
-  <p class="section-note">Compare versions and sizes. TP shows how many cards split the work for one model.</p>
+  <p class="section-note"><strong>Also runs:</strong> Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B, Qwen2.5-Coder 0.5B and SmolLM2 135M.</p>
+  <details class="library-more" id="untested-models">
+    <summary>Should work, but not tested yet</summary>
+      <ul>
+        <li><strong>MiniMax-H3</strong> on four cards</li>
+        <li><strong>DeepSeek V4.1 Flash 1214</strong> in UD-IQ1_S, UD-IQ1_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q4_K_XL, UD-Q8_K_XL, Q8_0, BF16 and AD-IQ1_M</li>
+        <li><strong>Gemma 4 26B-A4B</strong> on four cards, and Google’s own <strong>Gemma 4 E4B</strong> files</li>
+        <li><strong>Qwen3.8 27B</strong> UD-IQ4_XS, <strong>LFM2.5 24B-A2B</strong> and <strong>8B-A1B</strong> Q4_K_M, <strong>LFM3 1.7B</strong> Q8_0, <strong>MiniCPM5 2B</strong> Q8_0</li>
+        <li>Other <strong>Llama, Qwen2, Qwen3, Qwen3 MoE and Phi-3</strong> GGUF files</li>
+        <li><strong>Arc Pro B60 and B50</strong> cards, which we have only simulated</li>
+      </ul>
+  </details>
+  <details class="library-more" id="families">
+    <summary>Compare all 24 model families</summary>
+  <p class="section-note">TP is how many cards share the work.</p>
   <div class="guide-cards">
     <a class="guide-card family-card" href="deepseek-coder-v2.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>DeepSeek Coder V2 · Lite Instruct</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target only</p></div></a>
     <a class="guide-card family-card" href="deepseek-v4.html"><div class="gc-top"><div class="gc-n">1 revision · 1 packet</div><h3>DeepSeek V4 · Flash 180B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · target / MTP0–4 / DSpark5–8</p></div></a>
@@ -178,8 +185,10 @@
     <a class="guide-card family-card" href="qwen-35b.html"><div class="gc-top"><div class="gc-n">1 revision · 2 packets</div><h3>Qwen3.6 35B A3B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · MTP 0–4</p></div></a>
     <a class="guide-card family-card" href="qwen-flash-next.html"><div class="gc-top"><div class="gc-n">3 revisions · 15 packets</div><h3>Qwen3.8 Flash-Next · 125B-A6B</h3></div><div class="gc-body"><p class="gc-meta"><strong>TP 1 / 2 / 4</strong> · MTP 0–4</p></div></a>
   </div>
-  <h2 class="section-title" id="setups">Lab setup archive (35 packets)</h2>
-  <p class="section-note">Historical setup packets covering earlier <code>llama.cpp</code>, <code>vLLM</code>, <code>ComfyUI</code>, and pre-Arcane runtime experiments. Each result belongs to the listed runtime and weights.</p>
+  </details>
+  <details class="library-more" id="setups">
+    <summary>Older lab setups (35)</summary>
+  <p class="section-note">Recipes for <code>llama.cpp</code>, <code>vLLM</code>, <code>ComfyUI</code> and our engines before Arcane.</p>
   <div class="guide-cards">
     <a class="guide-card" href="gemma4-26b-a4b-q8-b70-125tps-20260701.html"><div class="gc-top"><div class="gc-n">Candidate package · llama.cpp SYCL</div><h3>Gemma 4 26B A4B UD-Q8_K_XL on one Intel Arc Pro B70</h3></div><div class="gc-body"><p>Gemma 4 26B A4B</p><p class="gc-meta"><strong>122.16 tok/s</strong>Measured · 1× B70 · UD-Q8_K_XL + Q4_0 MTP</p></div></a>
     <a class="guide-card" href="inkling-2-mini-iq4xs-ownrt-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe2 SYCL/ESIMD/XMX runtime (ink_run + ink_run_multi + DFlash2/DSpark)</div><h3>Inkling-2-Mini UD-IQ4_XS — own Xe runtime, one B70 (Plain, DSpark &amp; DFlash2)</h3></div><div class="gc-body"><p>Inkling-2-Mini UD-IQ4_XS UD-IQ4_XS quantized weights (+ optional lossless DFlash2 Q8_0 or DSpark Q8_0 drafter, auto-detected)</p><p class="gc-meta"><strong>strict headline pending</strong>1× B70 · UD-IQ4_XS</p></div></a>
@@ -217,6 +226,7 @@
     <a class="guide-card" href="qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe runtime (bundle 8 / packet165)</div><h3>Qwen3.8 Flash-Next UD-IQ3_XXS — own runtime, two GPUs</h3></div><div class="gc-body"><p>Qwen3.8 Flash-Next UD-IQ3_XXS UD-IQ3_XXS quantized weights</p><p class="gc-meta"><strong>strict headline pending</strong>2× B70 · UD-IQ3_XXS</p></div></a>
     <a class="guide-card" href="sc117-iq3s-b70-research-draft-20261028.html"><div class="gc-top"><div class="gc-n">Candidate package · Own Xe/SYCL runtime; BMG-G31 AOT</div><h3>SC117 Flash-Next IQ3_S — dedicated draft, three or four B70 cards</h3></div><div class="gc-body"><p>Build the research runtime for three or four B70 cards. Source and model files are pinned; the latest dedicated-draft launcher still needs expert adaptation.</p><p class="gc-meta"><strong>strict headline pending</strong>4× B70 · IQ3_S mixed GSQ-RCO</p></div></a>
   </div>
+  </details>
 </div></main>
 <footer><div class="wrap">
   <span>Unofficial lab, not affiliated with Intel.</span>
@@ -233,6 +243,7 @@
     );
     function filter() {
       const term = normalize(query.value);
+      if (term) document.querySelectorAll('#families, #setups').forEach(el => { el.open = true; });
       const totals = groups.map(cards => {
         let matches = 0;
         for (const {card, text} of cards) {
@@ -253,6 +264,12 @@
     });
     filter();
     search.hidden = false;
+    const openForHash = () => {
+      const target = location.hash && document.getElementById(location.hash.slice(1));
+      if (target && target.tagName === 'DETAILS') { target.open = true; target.scrollIntoView(); }
+    };
+    window.addEventListener('hashchange', openForHash);
+    openForHash();
   })();
 </script>
 </body>

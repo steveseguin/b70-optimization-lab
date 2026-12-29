@@ -175,14 +175,13 @@
     <g stroke="white" stroke-linecap="round"><path d="m98 65 42-21 62 31-42 21zM115 65l17 9m-5-15 39 20m-27-26 39 20" stroke-width="3"/></g>
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
-  <p class="eyebrow">Archived · Pre-Arcane multi-runtime recipes</p>
+  <p class="eyebrow">Archive · Before Arcane</p>
   <h1>Archived recipes</h1>
-  <p>This page is archived. Multi-runtime setup recipes (vLLM-XPU, llama.cpp, and early lab scripts) are superseded by <strong>Arcane</strong> and the <strong>b70 CLI</strong> — head to <a href="downloads.html">Downloads</a> for current models, commands, and benchmarks. The Arcane cookbook and historical packet browser remain below so existing links continue to work.</p>
+  <p>Older recipes for vLLM and llama.cpp, kept for reference. For current models and commands, go to <a href="downloads.html">Downloads</a>.</p>
   <div class="run-links">
     <a href="#catalog">Find model recipes ↓</a>
     <a href="#multimodal">Media setup</a>
     <a href="#api">API examples</a>
-    <a href="#charts">Benchmark charts</a>
   </div>
 </div></header>
 
@@ -307,14 +306,13 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
       </div>
     </details>
     <div class="book-links">
-      <a href="#charts">Arcane benchmark charts →</a>
       <a href="learn/runtimes.html#multi-gpu">Multi-GPU P2P &amp; PCIe BAR checks →</a>
       <a href="learn/speculative-methods.html#field-guide">Speculative decoding field guide →</a>
     </div>
   </section>
 
   <div class="library-intro" id="catalog">
-    <div><h2>Recipes</h2><p class="sub">Each speed applies to one set of weights, settings and software. Open “Test details” for the workload and checks still pending. Expert recipes may need testing on a fresh PC.</p></div>
+    <div><h2>Recipes</h2><p class="sub">Each speed belongs to one setup. Open “Test details” to see how it was measured.</p></div>
     <div class="summary" id="catalog-summary">Loading catalog…</div>
   </div>
 
@@ -332,76 +330,9 @@ curl -fsS http://127.0.0.1:8001/api/tags</code></pre>
     <noscript><p class="load-error">This searchable view needs JavaScript. Browse the <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/packages">package directory on GitHub</a>.</p></noscript>
   </section>
 
-  <section class="chart-set" id="charts" aria-labelledby="charts-title">
-    <h2 id="charts-title">Arcane benchmark charts</h2>
-    <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
-    <div class="chart-gallery chart-gallery-featured">
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-six-b70-code-swarm-selected.svg" aria-label="Open full-size chart for six-card aggregate code-swarm decode and prefill">
-          <b>6× B70 aggregate code-swarm</b>
-          <img src="docs/assets/arcane-six-b70-code-swarm-selected.svg" width="1600" height="1165" alt="Six-card Intel Arc Pro B70 aggregate decode and prompt-processing throughput across Qwen4, Inkling-2-Mini and DeepSeek-V4.1-Flash-1214" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          Total speed for many requests at once on six cards. The bars use different prompts and settings, so they do not show which model is faster.
-          <a href="results/code-swarm-wave27e.md">Newest six-card report →</a>
-        </figcaption>
-      </figure>
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.5-b70-single-decode-prefill-chart.png" aria-label="Open full-size chart for single-user decode and uncached prefill">
-          <b>Decode &amp; uncached prefill</b>
-          <img src="docs/assets/arcane-v2.5-b70-single-decode-prefill-chart.png" width="3000" height="2940" alt="Single-user decode and uncached prompt-processing rates across Qwen4, Inkling-2-Mini, Muse Glimmer 1.5, Gemma 4, Qwen3.8, DeepSeek-V4.1-Flash-1214 and Ternary-Bonsai-2.5" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          One-user writing speed and fresh prompt reading speed for each model. Lossless, Balanced and Speed results are marked on the chart.
-          <a href="downloads.html#lab-results">Lab measurements →</a>
-        </figcaption>
-      </figure>
-    </div>
-    <div class="chart-gallery">
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
-          <b>Single-user decode</b>
-          <img src="docs/assets/arcane-v2.0-b70-qwen4-chart.png" width="3150" height="3122" alt="Qwen4, Inkling, Qwen3.8, Gemma 4, Bonsai and DeepSeek-V4.1 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          The 8K panels average three short prompts across 16 runnable B70 configurations from Arcane v2.0.
-          <a href="downloads.html#release-results">8K release table →</a>
-        </figcaption>
-      </figure>
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
-          <b>Long context</b>
-          <img src="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" width="3150" height="2801" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
-          <a href="docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json">Long-context tests →</a>
-        </figcaption>
-      </figure>
-      <figure>
-        <a class="chart-image" href="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
-          <b>Vision and OCR</b>
-          <img src="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
-        </a>
-        <figcaption>
-          Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
-          <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Vision results →</a>
-        </figcaption>
-      </figure>
-    </div>
-    <div id="lab-update">
-      <!-- ARCANE_LIVE_DATA:headline -->
-      <p class="lab-check">
-        <strong>Versioned lab test · Wave 27E</strong>
-        <a href="docs/release-notes/arcane-v2.5-universal-release-receipts.json">Lab measurements</a>
-      </p>
-      <!-- /ARCANE_LIVE_DATA:headline -->
-    </div>
-  </section>
-
-  <aside class="boundary">
-    <h2>Where to find Arcane results</h2>
-    <p>The <a href="downloads.html#release-results">Arcane v2.0 tests</a> separate the default Lossless mode (FP16 KV) from Balanced and Speed, both of which can change answers. See <a href="own-runtime.html">how Arcane works</a> for drafting, long context, and <a href="downloads.html#multimodal">image, video and speech setup</a>. Experiments without a complete recipe stay in the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/guide-catalog.json">lab records</a>.</p>
+  <aside class="boundary" id="charts">
+    <h2 id="lab-update">Looking for Arcane?</h2>
+    <p>See its <a href="index.html#recent-benchmarks">newest speeds</a>, <a href="index.html#charts">charts</a> and <a href="own-runtime.html">how it works</a>. Tests without a full recipe are in the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/guide-catalog.json">lab records</a>.</p>
   </aside>
 </div></main>
 
