@@ -787,15 +787,36 @@ class MinimaxH3StaticAndBuildTests(unittest.TestCase):
         self.assertIn("audio_vae/diffusion_pytorch_model.safetensors", text)
 
     def test_kernel_gate_env_check_zero_violations(self):
+        gate = str(REPO_ROOT / "arcane/tests/arcane_kernel_gate.py")
+        headers = [
+            *sorted(str(p) for p in (REPO_ROOT / "arcane/src/models").glob("minimax_h3_*.hpp")),
+            str(REPO_ROOT / "arcane/include/kernels/video/xe2_video_ops.hpp"),
+            str(REPO_ROOT / "arcane/include/kernels/video/xe2_video_l0_gemm.hpp"),
+            str(REPO_ROOT / "arcane/include/kernels/video/xe2_video_l0_fa2.hpp"),
+        ]
         proc = subprocess.run(
-            [sys.executable, "-B", str(REPO_ROOT / "arcane/tests/arcane_kernel_gate.py"),
-             "env-check", "--no-allowlist", str(REPO_ROOT / "arcane/tools/arcane_minimax_h3.cpp")],
+            [sys.executable, "-B", gate, "env-check", "--no-allowlist", *headers],
             capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         data = json.loads(proc.stdout)
         self.assertTrue(data["ok"])
         self.assertEqual(data["violations"], [])
+
+        # Standalone CLI binary: allow only its documented posix_spawnp(::environ) passthrough (line 950).
+        cli_proc = subprocess.run(
+            [sys.executable, "-B", gate, "env-check", "--no-allowlist",
+             str(REPO_ROOT / "arcane/tools/arcane_minimax_h3.cpp")],
+            capture_output=True, text=True, timeout=60,
+        )
+        cli_data = json.loads(cli_proc.stdout)
+        self.assertEqual(len(cli_data["violations"]), 1, cli_data)
+        self.assertEqual(cli_data["violations"][0]["kind"], "direct", cli_data)
+        self.assertEqual(cli_data["violations"][0]["tokens"], ["environ"], cli_data)
+        self.assertTrue(cli_data["violations"][0]["direct_getenv"], cli_data)
+        cli_src = (REPO_ROOT / "arcane/tools/arcane_minimax_h3.cpp").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"\benviron\b", cli_src)), 1, "expected only posix_spawnp(::environ) passthrough")
+        self.assertIn("::posix_spawnp(", cli_src)
 
     def test_build_and_release_scripts_and_workflow_wiring(self):
         scripts = REPO_ROOT / "arcane/scripts"

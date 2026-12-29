@@ -1249,6 +1249,24 @@ jobs:
           python3 -B arcane/tests/bench_lfm25_dspark_abba.py --self-test
           python3 -B arcane/tests/arcane_kernel_gate.py env-check --no-allowlist \
             arcane/src/models/lfm3_dspark_core.hpp arcane/src/models/lfm3_dspark.hpp
+      - name: Test Wave-68 IKC Phase 0a offline gates, lints, zipapp, and C++ negatives
+        timeout-minutes: 5
+        run: |
+          python3 -B arcane/tests/test_ikc_phase0a_negatives.py
+          python3 -B arcane/tests/test_ikc_lints.py
+          python3 -B arcane/tests/arcane_kernel_gate.py g0-validate --all
+          python3 -B tools/ikc/build_pyz.py --out "$RUNNER_TEMP/ikc.pyz"
+          (cd "$RUNNER_TEMP" && python3 -I -S "$RUNNER_TEMP/ikc.pyz" check --demo)
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iarcane/include \
+            arcane/tests/test_ikc_phase0a_cpp_negatives.cpp arcane/src/tier_b/arcane_tier_b_v0.cpp \
+            -o "$RUNNER_TEMP/test_ikc_phase0a_cpp_negatives_nosan"
+          "$RUNNER_TEMP/test_ikc_phase0a_cpp_negatives_nosan"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include \
+            arcane/tests/test_ikc_phase0a_cpp_negatives.cpp arcane/src/tier_b/arcane_tier_b_v0.cpp \
+            -o "$RUNNER_TEMP/test_ikc_phase0a_cpp_negatives"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_ikc_phase0a_cpp_negatives"
+          bash -n tools/xe_calib/build_xe_calib.sh
 
   windows-engine-pipe:
     runs-on: windows-latest

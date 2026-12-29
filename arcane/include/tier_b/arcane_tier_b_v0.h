@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT-0 OR Apache-2.0 */
 /* Arcane Tier B v0: C interface to the Tier B kernel family over Level Zero.
  *
  * @status: experimental (docs/intel-xe-kernel-blueprint.md, G4). C99 and later, C++. No SYCL object or header
@@ -113,7 +114,8 @@ ARCANE_TB_API const char* arcane_tb_status_string(arcane_tb_status_t status);
 
 /* The Level Zero entry points the library uses. Each member has the signature of the function it is named after.
  * Pass NULL to arcane_tb_module_create to take them from libze_loader.so.1; pass a table to run on a mock or on an
- * already loaded driver. Every member is required and struct_size must be sizeof(arcane_tb_l0_ops_t). */
+ * already loaded driver. Every member is required and struct_size must be at least sizeof(arcane_tb_l0_ops_t)
+ * (>= minimum: callers may append fields in later versions; trailing fields beyond the known prefix are ignored). */
 typedef struct arcane_tb_l0_ops {
     size_t struct_size;
     ze_result_t(ZE_APICALL* zeModuleCreate)(ze_context_handle_t, ze_device_handle_t, const ze_module_desc_t*,
@@ -151,6 +153,8 @@ ARCANE_TB_API arcane_tb_status_t arcane_tb_zebin_check(const uint8_t* zebin, siz
 
 /* Runs arcane_tb_zebin_check, creates the Level Zero module and checks each kernel's driver-reported properties.
  * ze_context and ze_device are a ze_context_handle_t and a ze_device_handle_t; Level Zero must be initialised.
+ * TODO(experimental ABI migration): these opaque void* ze_context / ze_device handles must migrate to typed L0
+ * handles (ze_context_handle_t / ze_device_handle_t) before Tier B leaves @status: experimental.
  * Neither `ops` nor `zebin` is referenced after the call. On failure *out_module is NULL. */
 ARCANE_TB_API arcane_tb_status_t arcane_tb_module_create(const arcane_tb_l0_ops_t* ops_or_null, void* ze_context,
                                                          void* ze_device, const uint8_t* zebin, size_t zebin_bytes,

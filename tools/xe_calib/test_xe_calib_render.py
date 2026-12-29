@@ -292,6 +292,8 @@ class RenderProfilingSourceTest(unittest.TestCase):
     def full_fixture(self, source: str | None = "device") -> dict:
         import copy
         data = copy.deepcopy(make_b50_fixture())
+        data["input_fill"] = "high_entropy_prng"
+        data["write_fill"] = "high_entropy_prng_lowbias32"
         data["vram_bw"] = [r for r in data["vram_bw"] if r["op"] in ("ro_default", "wo_streaming", "wo_default")]
         for r in data["vram_bw"]:
             r["size_mib"] = 512
@@ -474,6 +476,262 @@ class RenderProfilingSourceTest(unittest.TestCase):
         self.assertEqual(b_dev, "| 10 | 21.200 | 21.500 | 0.612 | 20.125 | `device` |")
         b_unav = self.row_for(md, "| 50 | ")
         self.assertEqual(b_unav, "| 50 | 22.200 | 22.500 | unavailable | unavailable | `unavailable` |")
+
+
+class Phase0aCalibrationRenderRegressionTest(unittest.TestCase):
+    """Phase 0a regressions: GDDR ceiling floor, n=0.0/false, PRNG label, versions, split timing domains."""
+
+    def st(self, med: float, n: int = 10) -> dict:
+        return {"n": n, "min": med, "p10": med, "median": med, "mean": med, "p90": med, "max": med}
+
+    @staticmethod
+    def ro_rows(md: str) -> list[str]:
+        return [ln for ln in md.splitlines() if ln.startswith("| `ro_default` |")]
+
+    def test_64_mib_is_never_physical_gddr_ceiling(self) -> None:
+        data = make_b50_fixture()
+        data["input_fill"] = "high_entropy_prng"
+        data["write_fill"] = "high_entropy_prng_lowbias32"
+        for r in data["vram_bw"]:
+            r["size_mib"] = 64
+            r["profiling_source"] = "device"
+        md = render_hardware_md.render(data)
+        for ln in self.ro_rows(md):
+            self.assertNotIn("Physical GDDR read ceiling", ln)
+            self.assertIn("partial-L2", ln)
+
+        # 128 MiB (>= DRAM_RESIDENT_MIN_MIB) device-measured row still qualifies.
+        for r in data["vram_bw"]:
+            r["size_mib"] = 128
+        md128 = render_hardware_md.render(data)
+        self.assertIn("**Physical GDDR read ceiling**", self.ro_rows(md128)[0])
+        self.assertEqual(render_hardware_md.DRAM_RESIDENT_MIN_MIB, 128)
+
+    def test_device_row_missing_explicit_n_is_not_physical_ceiling(self) -> None:
+        data = make_b50_fixture()
+        for r in data["vram_bw"]:
+            r["size_mib"] = 512
+            r["profiling_source"] = "device"
+        # Codex repro: median present, no "n" key, tagged device.
+        for r in data["vram_bw"]:
+            r["gbps_stats"] = {"median": 12.3}
+        md = render_hardware_md.render(data)
+        for ln in self.ro_rows(md):
+            self.assertNotIn("**Physical GDDR read ceiling**", ln)
+
+        for bad_n in (0.0, False, True, -1.0, 5.0, "10"):
+            data["vram_bw"][0]["gbps_stats"] = {"n": bad_n, "median": 450.12}
+            self.assertEqual(render_hardware_md.stat_text({"n": bad_n, "median": 12.3}), "unavailable")
+            self.assertEqual(render_hardware_md.stat_text({"n": bad_n, "median": 12.3}, "median", 3), "unavailable")
+        # Non-nested stat_text calls (PCIe, launch_sync) also suppress n=0.0 and n=False.
+        data2 = make_b50_fixture()
+        data2["launch_sync"]["single_submit_wait_us"] = {"n": 0.0, "median": 28.31, "min": 1, "p90": 2, "max": 3}
+        data2["pcie_transfer"][0]["gbps_stats"] = {"n": False, "median": 26.8, "min": 1, "max": 2}
+        md2 = render_hardware_md.render(data2)
+        self.assertNotIn("28.31", md2)
+        self.assertNotIn("26.800", md2)
+
+    def test_prng_label_and_legacy_fill_provenance(self) -> None:
+        legacy = make_b50_fixture()  # no input_fill metadata -> legacy/unverified
+        md_leg = render_hardware_md.render(legacy)
+        self.assertNotIn("Measured on an idle GPU with **high-entropy PRNG incompressible fills**", md_leg)
+        self.assertIn("not recorded as high-entropy PRNG", md_leg)
+        self.assertIn("FlatCCS", md_leg)
+        self.assertIn("legacy or unverified fill file", md_leg)
+
+        legacy["input_fill"] = "uniform_0x3c"
+        md_uni = render_hardware_md.render(legacy)
+        self.assertIn("not recorded as high-entropy PRNG", md_uni)
+
+        prng = make_b50_fixture()
+        prng["input_fill"] = "high_entropy_prng"
+        prng["write_fill"] = "high_entropy_prng_lowbias32"
+        md_prng = render_hardware_md.render(prng)
+        self.assertIn("Measured on an idle GPU with **high-entropy PRNG incompressible fills**", md_prng)
+        self.assertIn("input_fill=high_entropy_prng", md_prng)
+
+    def test_compiler_and_ocloc_versions_and_ikc_profile_schema(self) -> None:
+        data = make_b50_fixture()
+        data["compiler_version"] = "Intel(R) oneAPI DPC++ Compiler 2025.3.2 (clang 21.1.0)"
+        data["ocloc_version"] = "26.44.40734.8"
+        data["hw_profile"] = {
+            "schema": "ikc.hw-profile.v1",
+            "compiler_version": "Intel(R) oneAPI DPC++ Compiler 2025.3.2",
+            "ocloc_version": "26.44.40734.8",
+        }
+        md = render_hardware_md.render(data)
+        self.assertIn("| Compiler version | `Intel(R) oneAPI DPC++ Compiler 2025.3.2 (clang 21.1.0)` |", md)
+        self.assertIn("| ocloc version | `26.44.40734.8` |", md)
+
+        # Standalone ikc.hw-profile.v1 schema also renders cleanly.
+        data2 = make_b50_fixture()
+        data2["schema"] = "ikc.hw-profile.v1"
+        data2["hw_profile"] = {"schema": "ikc.hw-profile.v1", "compiler_version": "c1", "ocloc_version": "o1"}
+        md2 = render_hardware_md.render(data2)
+        self.assertIn("schema `ikc.hw-profile.v1`", md2)
+        self.assertIn("| Compiler version | `c1` |", md2)
+        self.assertIn("| ocloc version | `o1` |", md2)
+
+        # Missing versions render '-' rather than 'None' or 'False'.
+        data3 = make_b50_fixture()
+        data3["compiler_version"] = False
+        md3 = render_hardware_md.render(data3)
+        self.assertIn("| Compiler version | - |", md3)
+        self.assertNotIn("`False`", md3)
+
+    def test_separated_host_fallback_and_dropped_device_timestamps(self) -> None:
+        data = make_b50_fixture()
+        data["input_fill"] = "high_entropy_prng"
+        data["write_fill"] = "high_entropy_prng_lowbias32"
+        for r in data["vram_bw"]:
+            r["size_mib"] = 512
+            r["profiling_source"] = "device"
+            r["dropped_device_samples"] = 0
+            r["gpu_ms_stats"] = self.st(0.5, n=10)
+            r["host_ms_stats"] = self.st(0.7, n=10)
+        md = render_hardware_md.render(data)
+        self.assertIn("**Physical GDDR read ceiling**", self.ro_rows(md)[0])
+        self.assertIn("never mixed", md)
+
+        # A row tagged device but reporting dropped device samples is NOT clean device-measured data.
+        data["vram_bw"][0]["dropped_device_samples"] = 2
+        data["vram_bw"][0]["gbps_stats"] = self.st(450.12, n=10)
+        md_drop = render_hardware_md.render(data)
+        self.assertNotIn("Physical GDDR read ceiling", self.ro_rows(md_drop)[0])
+        self.assertIn("unavailable", self.ro_rows(md_drop)[0])
+
+        # host_fallback rows show host stats tagged host_fallback and never claim a physical ceiling.
+        data["vram_bw"][0]["profiling_source"] = "host_fallback"
+        data["vram_bw"][0]["dropped_device_samples"] = 10
+        md_host = render_hardware_md.render(data)
+        self.assertIn("`host_fallback`", self.ro_rows(md_host)[0])
+        self.assertNotIn("Physical GDDR read ceiling", self.ro_rows(md_host)[0])
+
+    def test_uniform_fill_never_earns_read_or_write_ceiling_labels(self) -> None:
+        import copy
+        base = make_b50_fixture()
+        for r in base["vram_bw"]:
+            r["size_mib"] = 512
+            r["profiling_source"] = "device"
+            r["dropped_device_samples"] = 0
+
+        uniform = copy.deepcopy(base)
+        uniform["input_fill"] = "uniform_0x3c"
+        uniform["write_fill"] = "uniform_0x3c"
+        md = render_hardware_md.render(uniform)
+        ro = next(ln for ln in md.splitlines() if ln.startswith("| `ro_default` |"))
+        wo = next(ln for ln in md.splitlines() if ln.startswith("| `wo_streaming` |"))
+        self.assertNotIn("Physical GDDR read ceiling", ro)
+        self.assertNotIn("physical DRAM write ceiling reference", wo)
+        self.assertIn("input fill not verified high-entropy PRNG", ro)
+        self.assertIn("write fill not verified high-entropy PRNG", wo)
+
+        # Missing PRNG write_fill only blocks write ceilings; missing PRNG input_fill only blocks read ceilings.
+        partial_r = copy.deepcopy(base)
+        partial_r["input_fill"] = "high_entropy_prng"
+        partial_r["write_fill"] = "uniform_0x3c"
+        md_r = render_hardware_md.render(partial_r)
+        ro_r = next(ln for ln in md_r.splitlines() if ln.startswith("| `ro_default` |"))
+        wo_r = next(ln for ln in md_r.splitlines() if ln.startswith("| `wo_streaming` |"))
+        self.assertIn("Physical GDDR read ceiling", ro_r)
+        self.assertNotIn("physical DRAM write ceiling reference", wo_r)
+
+        partial_w = copy.deepcopy(base)
+        partial_w["input_fill"] = "uniform_0x3c"
+        partial_w["write_fill"] = "high_entropy_prng_lowbias32"
+        md_w = render_hardware_md.render(partial_w)
+        ro_w = next(ln for ln in md_w.splitlines() if ln.startswith("| `ro_default` |"))
+        wo_w = next(ln for ln in md_w.splitlines() if ln.startswith("| `wo_streaming` |"))
+        self.assertNotIn("Physical GDDR read ceiling", ro_w)
+        self.assertIn("physical DRAM write ceiling reference", wo_w)
+
+        # Legacy missing input_fill on a device row is also not a physical read ceiling.
+        md_leg = render_hardware_md.render(base)
+        ro_leg = next(ln for ln in md_leg.splitlines() if ln.startswith("| `ro_default` |"))
+        self.assertNotIn("Physical GDDR read ceiling", ro_leg)
+
+    def test_dropped_device_samples_strict_validation_and_derived_metrics(self) -> None:
+        import copy
+        base = make_b50_fixture()
+        base["input_fill"] = "high_entropy_prng"
+        base["write_fill"] = "high_entropy_prng_lowbias32"
+        base["vram_bw"][0].update(size_mib=512, profiling_source="device", dropped_device_samples=0)
+        g = base["gemm_bf16_xmx"][0]
+        g.update(profiling_source="device", dropped_device_samples=0)
+        md0 = render_hardware_md.render(base)
+        ro0 = next(ln for ln in md0.splitlines() if ln.startswith("| `ro_default` |"))
+        self.assertIn("Physical GDDR read ceiling", ro0)
+        gemm0 = next(ln for ln in md0.splitlines() if ln.startswith("| `4096x4096` | 512 |"))
+        self.assertIn("250.0", gemm0)
+
+        for bad in (1, 2, 1.0, 0.0, True, False, "1", None, -1, -2.0):
+            with self.subTest(dropped=bad):
+                d = copy.deepcopy(base)
+                d["vram_bw"][0]["dropped_device_samples"] = bad
+                d["gemm_bf16_xmx"][0]["dropped_device_samples"] = bad
+                md = render_hardware_md.render(d)
+                ro = next(ln for ln in md.splitlines() if ln.startswith("| `ro_default` |"))
+                self.assertNotIn("Physical GDDR read ceiling", ro)
+                self.assertIn("unavailable", ro)
+                gemm_ln = next(ln for ln in md.splitlines() if ln.startswith("| `4096x4096` | 512 |"))
+                cols = [c.strip() for c in gemm_ln.strip("|").split("|")]
+                self.assertEqual(cols[4], "unavailable", gemm_ln)
+                self.assertNotIn("250.0", gemm_ln)
+                self.assertEqual(render_hardware_md.gemm_eff_gbps_text(d["gemm_bf16_xmx"][0]), "unavailable")
+
+        # Device GEMM row with positive drops suppresses eff_gbps_median even if stats are nonzero.
+        d_pos = copy.deepcopy(base)
+        d_pos["gemm_bf16_xmx"][0]["dropped_device_samples"] = 3
+        self.assertEqual(render_hardware_md.gemm_eff_gbps_text(d_pos["gemm_bf16_xmx"][0]), "unavailable")
+
+    def test_driver_version_resolution_and_actual_ikc_hw_profile_shape(self) -> None:
+        # Exact shape emitted by xe_calib.cpp's "hw_profile" object, rendered standalone as ikc.hw-profile.v1.
+        emitted_profile = {
+            "schema": "ikc.hw-profile.v1",
+            "compiler_version": "Intel(R) oneAPI DPC++ Compiler 2026.1.1",
+            "ocloc_version": "26.44.40734.11",
+            "driver_version": "1.18.40734+11",
+            "aot_target": "bmg_g31",
+        }
+        md_standalone = render_hardware_md.render(emitted_profile)
+        self.assertIn("| Driver version | 1.18.40734+11 |", md_standalone)
+        self.assertIn("| Compiler version | `Intel(R) oneAPI DPC++ Compiler 2026.1.1` |", md_standalone)
+        self.assertIn("| ocloc version | `26.44.40734.11` |", md_standalone)
+
+        # Full xe-calib.v1 shape nests that profile under "hw_profile".
+        full = make_b50_fixture()
+        full["hw_profile"] = dict(emitted_profile)
+        full["device"].pop("driver_version", None)
+        full["driver_version"] = "top-level-driver"
+        md_full = render_hardware_md.render(full)
+        self.assertIn("| Driver version | top-level-driver |", md_full)
+
+        full["device"]["driver_version"] = "device-driver"
+        md_dev = render_hardware_md.render(full)
+        self.assertIn("| Driver version | device-driver |", md_dev)
+
+        del full["device"]["driver_version"]
+        del full["driver_version"]
+        md_hw = render_hardware_md.render(full)
+        self.assertIn("| Driver version | 1.18.40734+11 |", md_hw)
+
+    def test_gemv_renders_actual_flush_bytes_not_hardcoded_128_mib(self) -> None:
+        data = make_b50_fixture()
+        data["gemv_m1"][0].update(flush_bytes=16 * 1024 * 1024, flush_mode="unavailable")
+        md = render_hardware_md.render(data)
+        gemv_hdr = next(ln for ln in md.splitlines() if ln.startswith("Naive `M=1`"))
+        self.assertIn("16 MiB", gemv_hdr)
+        self.assertNotIn("128 MiB", gemv_hdr)
+        self.assertIn("flush_mode", gemv_hdr)
+        self.assertIn("unavailable", gemv_hdr)
+
+        data2 = make_b50_fixture()
+        data2["gemv_m1"][0].update(flush_bytes=192 * 1024 * 1024, flush_mode="read_only_cold_dram")
+        md2 = render_hardware_md.render(data2)
+        gemv_hdr2 = next(ln for ln in md2.splitlines() if ln.startswith("Naive `M=1`"))
+        self.assertIn("192 MiB", gemv_hdr2)
+        self.assertIn("read_only_cold_dram", gemv_hdr2)
+
 
 if __name__ == "__main__":
     unittest.main()

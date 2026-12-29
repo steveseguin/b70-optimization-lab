@@ -1,13 +1,14 @@
 {
   "name": "xetile16_v0_pilot1",
   "status": "experimental",
+  "status_scope": "Pack and unpack only; downstream arithmetic contracts are in downstream_compute_oracle_bindings.",
   "layout_id": "xetile16_v0",
   "oracle_id": "xetile16_v0_gguf_bytes_identity",
   "numerics_mode": "EXACT",
-  "reference_arithmetic_bound": true,
+  "oracle_kind": "byte_bijection",
   "nan_policy": "bit_exact_raw_bytes_including_nan_and_neg_zero",
   "fma_policy": "none_integer_halfword_permutation",
-  "input_domain": "12 GGML types (IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS, IQ2_XS, IQ2_XXS, Q2_0, IQ1_M, IQ1_S, Q3_K, Q2_K, Q4_K); N>0, N%16==0, K>0, K%256==0, K<=1048576",
+  "input_domain": "the 12 block types of Muse Glimmer (IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS, IQ2_XS, IQ2_XXS, Q2_0, IQ1_M, IQ1_S, Q3_K, Q2_K, Q4_K); N>0, N%16==0, K>0, K%256==0, K<=1048576",
   "tail_policy": "fail_closed_reject_non_divisible_N_mod_16_or_K_mod_256",
   "workload_buckets": [
     "iqfast_pack_unpack_9types",
@@ -23,6 +24,7 @@
     "k23fast_exact_M1_to_M1048576": { "mode": "EXACT", "oracle_id": "k23fast_exact_fp32" },
     "k23fast_dpas_M2_to_M24_and_wide_M25plus": { "mode": "LOSSY", "oracle_id": "k23fast_fast_dpas" },
     "q4kraw_exact_M_le_7_or_verify": { "mode": "EXACT", "oracle_id": "q4kraw_exact_fp32" },
+    "q4kraw_fp32_chain_M_ge_8_ordinary": { "mode": "EXACT", "oracle_id": "q4kraw_fp32_chain_m8_plus" },
     "q4kraw_dpas_M2_to_M24_and_wide_M25plus": { "mode": "LOSSY", "oracle_id": "q4kraw_fast_dpas" }
   },
   "temp_device_scratch_bytes": 67113216,

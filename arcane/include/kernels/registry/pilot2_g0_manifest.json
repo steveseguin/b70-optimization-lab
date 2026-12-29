@@ -1,10 +1,11 @@
 {
   "name": "xetile16_v0_pilot2",
   "status": "stable",
+  "status_scope": "Pack and unpack only. The MoE arithmetic that reads the packed weights is experimental, see downstream_compute_oracle_bindings.",
   "layout_id": "xetile16_v0",
   "oracle_id": "xetile16_v0_gguf_bytes_identity",
   "numerics_mode": "EXACT",
-  "reference_arithmetic_bound": true,
+  "oracle_kind": "byte_bijection",
   "nan_policy": "bit_exact_raw_bytes_including_nan_and_neg_zero",
   "fma_policy": "none_integer_halfword_permutation",
   "input_domain": "7 GGML types (IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S); 1<=n_experts<=512, N>0, N%16==0, K>0, K%256==0; K<=2048 for IQ3_*, K<=2304 for IQ2_*/IQ1_*",
@@ -15,8 +16,8 @@
   ],
   "downstream_compute_oracle_bindings": {
     "note": "Kernel arithmetic evolves independently of layout_id xetile16_v0 (docs/intel-xe-kernel-blueprint.md §4.2). Lossless reads raw unpermuted weights.",
-    "iq3_moe_dpas_M1_to_M8": { "mode": "LOSSY", "oracle_id": "qwen4_iq3_iq12_moe_dpas" },
-    "iq12_moe_dpas_M1_to_M8": { "mode": "LOSSY", "oracle_id": "qwen4_iq3_iq12_moe_dpas" }
+    "iq3_moe_dpas_M1_to_M8": { "status": "experimental", "mode": "LOSSY", "oracle_id": "qwen4_iq3_iq12_moe_dpas" },
+    "iq12_moe_dpas_M1_to_M8": { "status": "experimental", "mode": "LOSSY", "oracle_id": "qwen4_iq3_iq12_moe_dpas" }
   },
   "temp_device_scratch_bytes": 0,
   "temp_host_scratch_bytes": 0,

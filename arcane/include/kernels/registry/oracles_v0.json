@@ -1,86 +1,231 @@
 {
   "schema": "arcane-xe-oracle-registry-v0",
-  "status": "stable",
-  "note": "Numerics namespace is intentionally independent of layout_id versioning (docs/intel-xe-kernel-blueprint.md \u00a74.2).",
+  "registry_version": "0.3.0",
+  "canonical_schema": "ikc.oracle.v1",
+  "note": "Status lives on each oracle. There is no registry-wide status. Oracle IDs are versioned apart from layout IDs (docs/intel-xe-kernel-blueprint.md §4.2).",
+  "schema_bridge": {
+    "note": "The arcane-*-v0 names stay valid inside Arcane. Entries here carry both names where both exist, with equal values. Export to ikc.oracle.v1 uses the canonical name.",
+    "called_lossless": "lossless",
+    "rel_l2_bound": "rel_l2",
+    "max_abs_bound": "max_abs",
+    "reference": "reference_spec + reference_impl_bindings[]",
+    "ggml_id": "type_key"
+  },
+  "rules": {
+    "byte_bijection": "EXACT identity of stored bytes: unpack(pack(x)) == x. No arithmetic, so no reference_arithmetic_bound and no lossless label.",
+    "arithmetic_bound": "EXACT arithmetic with reference_arithmetic_bound: true matches the unchanged model's own reference arithmetic. Only this kind may set lossless: true.",
+    "arithmetic_unbound": "EXACT arithmetic with reference_arithmetic_bound: false matches a written formula or kernel that is not what the unchanged model runs. lossless must be false.",
+    "bounded_and_lossy": "lossless is false. A LOSSY entry needs a passing task_gate_id to become stable; an experimental one may carry task_gate_policy waived_with_rationale.",
+    "unmeasured": "error_bound_status declared_limit_unmeasured caps an entry at experimental and fails conformance.",
+    "portability": "reference_spec, reduction_tree and fma_policy name no engine, compiler flag or environment variable. Those belong in reference_impl_bindings[]."
+  },
+  "enums": {
+    "status": ["draft", "experimental", "stable", "deprecated"],
+    "oracle_kind": ["byte_bijection", "arithmetic"],
+    "fma_policy": {
+      "none": "No floating-point arithmetic.",
+      "fma_required": "Every multiply-accumulate rounds once.",
+      "fma_forbidden": "Every product and every sum rounds by itself.",
+      "rounded_products_then_fma_accumulate": "Inner products round by themselves; the scaled accumulate rounds once.",
+      "unspecified": "Free within the declared error bound."
+    }
+  },
+  "type_keys": {
+    "IQ3_S": { "type_name": "IQ3_S", "block_elems": 256, "block_bytes": 110, "type_namespace": "ggml" },
+    "IQ3_XXS": { "type_name": "IQ3_XXS", "block_elems": 256, "block_bytes": 98, "type_namespace": "ggml" },
+    "IQ2_S": { "type_name": "IQ2_S", "block_elems": 256, "block_bytes": 82, "type_namespace": "ggml" },
+    "IQ4_XS": { "type_name": "IQ4_XS", "block_elems": 256, "block_bytes": 136, "type_namespace": "ggml" },
+    "IQ2_XS": { "type_name": "IQ2_XS", "block_elems": 256, "block_bytes": 74, "type_namespace": "ggml" },
+    "IQ2_XXS": { "type_name": "IQ2_XXS", "block_elems": 256, "block_bytes": 66, "type_namespace": "ggml" },
+    "Q2_0": { "type_name": "Q2_0", "block_elems": 64, "block_bytes": 18, "type_namespace": "arcane" },
+    "IQ1_M": { "type_name": "IQ1_M", "block_elems": 256, "block_bytes": 56, "type_namespace": "ggml" },
+    "IQ1_S": { "type_name": "IQ1_S", "block_elems": 256, "block_bytes": 50, "type_namespace": "ggml" },
+    "Q3_K": { "type_name": "Q3_K", "block_elems": 256, "block_bytes": 110, "type_namespace": "ggml" },
+    "Q2_K": { "type_name": "Q2_K", "block_elems": 256, "block_bytes": 84, "type_namespace": "ggml" },
+    "Q4_K": { "type_name": "Q4_K", "block_elems": 256, "block_bytes": 144, "type_namespace": "ggml" },
+    "MXFP4": { "type_name": "MXFP4", "block_elems": 32, "block_bytes": 17, "type_namespace": "ggml" },
+    "BF16": { "type_name": "BF16", "block_elems": 1, "block_bytes": 2, "type_namespace": "ggml" },
+    "F32": { "type_name": "F32", "block_elems": 1, "block_bytes": 4, "type_namespace": "ggml" }
+  },
+  "prng_specs": {
+    "splitmix64_signed_24bit_v0": {
+      "state_step": "state += 0x9e3779b97f4a7c15; z = state; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9; z = (z ^ (z >> 27)) * 0x94d049bb133111eb; z = z ^ (z >> 31)",
+      "value": "FP32: (z >> 40) * 2^-24 * 2 - 1, in [-1, 1), then * scale, then rounded to BF16",
+      "default_seed": 20261228,
+      "source": "arcane/tests/test_xe2_video_ops_gpu.cpp:435-452"
+    },
+    "splitmix64_signed_53bit_v0": {
+      "state_step": "as splitmix64_signed_24bit_v0",
+      "value": "FP64: (z >> 11) * 2^-52 - 1, in [-1, 1), rounded to FP32, then to BF16",
+      "default_seed": 20261228,
+      "source": "arcane/tests/test_minimax_h3_dit_m1_gpu.cpp:345-353"
+    }
+  },
   "oracles": [
     {
       "oracle_id": "xetile16_v0_gguf_bytes_identity",
+      "status": "stable",
+      "status_note": "MXFP4 is in the domain, but its layout type stays experimental in layouts_v0.json.",
       "mode": "EXACT",
-      "reference_arithmetic_bound": true,
-      "reference": "Raw GGUF 16-row band halfwords; pack/unpack bijection unpack(pack(x)) == x",
-      "input_domain": "12 GGML types (IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS, IQ2_XS, IQ2_XXS, Q2_0, IQ1_M, IQ1_S, Q3_K, Q2_K, Q4_K); N>0, N%16==0, K>0, K%256==0, K<=1048576; arbitrary raw 16-bit halfword payloads",
+      "oracle_kind": "byte_bijection",
+      "type_keys": ["IQ3_S", "IQ3_XXS", "IQ2_S", "IQ4_XS", "IQ2_XS", "IQ2_XXS", "Q2_0", "IQ1_M", "IQ1_S", "Q3_K", "Q2_K", "Q4_K", "MXFP4"],
+      "reference_spec": "The raw file bytes of a band of 16 rows, seen as 16-bit halfwords. unpack(pack(x)) == x for every bit pattern, and pack(x) has the registered packed bytes.",
+      "input_domain": "13 block types (IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS, IQ2_XS, IQ2_XXS, Q2_0, IQ1_M, IQ1_S, Q3_K, Q2_K, Q4_K, MXFP4); N>0, N%16==0, K>0, K%256==0, K<=1048576; arbitrary raw 16-bit halfword payloads",
       "reduction_tree": "none (bijective halfword permutation)",
       "denormals": "preserved bit-exact",
       "signed_zero": "preserved bit-exact (-0.0f / -0.0h unchanged)",
       "nan_policy": "bit_exact_raw_bytes_including_nan_and_neg_zero",
-      "fma_policy": "none_integer_halfword_permutation"
+      "fma_policy": "none",
+      "golden_ref": "arcane/include/kernels/registry/packed_bytes_v0_sha256.json",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "b70::kernels::registry::xetile16_v0::raw_pos", "file": "arcane/include/kernels/registry/xetile16_v0.hpp" }
+      ]
     },
     {
       "oracle_id": "iqfast_exact_fp32",
+      "status": "stable",
       "mode": "EXACT",
+      "oracle_kind": "arithmetic",
       "reference_arithmetic_bound": true,
-      "reference": "iquant_detail::GemmKernel (Q2_0: Q20GemmKernel) for 8 IQ/Q2_0 types (excludes IQ4_XS)",
+      "lossless": true,
+      "called_lossless": true,
+      "type_keys": ["IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS", "Q2_0", "IQ1_M", "IQ1_S"],
+      "reference_spec": "y[m][n] = sum over k of W[n][k] * x[m][k] in FP32. Column k belongs to chain k % 16; each chain accumulates in ascending k; the 16 chains are then added pairwise at distances 8, 4, 2, 1; +0.0 is added last.",
       "input_domain": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, Q2_0, IQ1_M, IQ1_S; N>0, N%16==0, K>0, K%256==0, K<=1048576, 1<=M<=1048576; finite FP32 activations and GGUF weights (non-finite scale oracle tested separately)",
+      "excluded": "IQ4_XS, whose reference arithmetic differs: iqfast_iq4xs_exact_prefill and iqfast_iq4xs_exact_gemv.",
       "reduction_tree": "16-lane K chains followed by 8-4-2-1 tree reduction",
       "denormals": "IEEE FP32 preserved (no FTZ)",
       "signed_zero": "canonicalized_to_+0.0f",
       "nan_policy": "nan_payload_not_promised",
-      "fma_policy": "fp32_fma_required_disabled_under_B70_NO_FMA"
+      "fma_policy": "fma_required",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "iquant_detail::GemmKernel", "types": ["IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ1_S"], "file": "arcane/include/kernels/quant/xe2_iquant_gguf.hpp" },
+        { "engine": "arcane", "symbol": "Q20GemmKernel", "types": ["Q2_0"], "file": "arcane/include/kernels/quant/xe2_iquant_gguf.hpp", "build_note": "Not available in builds with B70_NO_FMA or INK_NO_FMA, where the reference rounds twice." }
+      ]
     },
     {
       "oracle_id": "iqfast_iq4xs_exact_prefill",
+      "status": "stable",
       "mode": "EXACT",
+      "oracle_kind": "arithmetic",
       "reference_arithmetic_bound": true,
-      "reference": "launch_gemm_typed<GGML_IQ4_XS, 8> (explicit vISA mul for products + accumulator esx::fma per muse_glimmer_iquant_fast.hpp:1249-1250)",
-      "input_domain": "IQ4_XS; N>0, N%16==0, K>0, K%256==0, K<=1048576, prefill/non-GEMV M; finite FP32 activations and GGUF weights",
-      "reduction_tree": "IQ4_XS 4-group x 2-lane rounded product sum + accumulator esx::fma",
+      "lossless": true,
+      "called_lossless": true,
+      "type_keys": ["IQ4_XS"],
+      "reference_spec": "y[m][n] = sum over k of W[n][k] * x[m][k] in FP32. The two products of a pair of code groups round by themselves and are added; the group scale times that sum is accumulated with one rounding.",
+      "input_domain": "IQ4_XS; N>0, N%16==0, K>0, K%256==0, K<=1048576, prefill/non-GEMV M (M>=2 outside verify mode, without the trailing row of an M%8==1 chunk); finite FP32 activations and GGUF weights",
+      "reduction_tree": "4 groups x 2 lanes: rounded product sum, then fused accumulate",
       "denormals": "IEEE FP32 preserved (no FTZ)",
       "signed_zero": "matches reference (no extra canonicalization beyond reference)",
       "nan_policy": "nan_payload_not_promised",
-      "fma_policy": "explicit_visa_mul_for_products_plus_accumulator_fma"
+      "fma_policy": "rounded_products_then_fma_accumulate",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "launch_gemm_typed<GGML_IQ4_XS, 8>", "file": "arcane/include/kernels/dpas/xe2_gemv.hpp", "note": "Explicit vISA mul for the products and esx::fma for the accumulator (muse_glimmer_iquant_fast.hpp:1249-1259)." }
+      ]
     },
     {
       "oracle_id": "iqfast_iq4xs_exact_gemv",
+      "status": "stable",
       "mode": "EXACT",
+      "oracle_kind": "arithmetic",
       "reference_arithmetic_bound": true,
-      "reference": "GemvIq4xsMrKernel (explicit vISA mul preventing VC mad contraction)",
-      "input_domain": "IQ4_XS; N>0, N%16==0, K>0, K%256==0, K<=1048576, decode/verify M; finite FP32 activations and GGUF weights",
-      "reduction_tree": "GemvIq4xsMrKernel lane/subgroup reduction",
+      "lossless": true,
+      "called_lossless": true,
+      "type_keys": ["IQ4_XS"],
+      "reference_spec": "y[m][n] = sum over k of W[n][k] * x[m][k] in FP32 with every product rounded by itself. The order of the lane sums is that of the bound reference kernel.",
+      "input_domain": "IQ4_XS; N>0, N%16==0, K>0, K%256==0, K<=1048576, decode/verify M (M==1, any M in verify mode, and the trailing row of an M%8==1 chunk); finite FP32 activations and GGUF weights",
+      "reduction_tree": "lane sums within a subgroup, then across subgroups, in the order of the bound reference kernel",
       "denormals": "IEEE FP32 preserved (no FTZ)",
       "signed_zero": "matches reference (no extra canonicalization beyond reference)",
       "nan_policy": "nan_payload_not_promised",
-      "fma_policy": "explicit_visa_mul_no_fma_contraction"
+      "fma_policy": "fma_forbidden",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "GemvIq4xsMrKernel", "file": "arcane/include/kernels/dpas/xe2_gemv.hpp", "note": "Explicit vISA mul keeps the vector compiler from contracting to mad." }
+      ]
     },
     {
       "oracle_id": "k23fast_exact_fp32",
+      "status": "stable",
       "mode": "EXACT",
+      "oracle_kind": "arithmetic",
       "reference_arithmetic_bound": true,
-      "reference": "GemvMRKernel<GGML_Q3_K|GGML_Q2_K>",
+      "lossless": true,
+      "called_lossless": true,
+      "type_keys": ["Q3_K", "Q2_K"],
+      "reference_spec": "As iqfast_exact_fp32: 16 ascending chains over k, pairwise sums at distances 8, 4, 2, 1, and +0.0 added last.",
       "input_domain": "Q3_K, Q2_K; N>0, N%16==0, K>0, K%256==0, K<=1048576, 1<=M<=1048576; finite FP32 activations and GGUF weights",
       "reduction_tree": "16-lane K chains followed by 8-4-2-1 tree reduction",
       "denormals": "IEEE FP32 preserved (no FTZ)",
       "signed_zero": "canonicalized_to_+0.0f",
       "nan_policy": "nan_payload_not_promised",
-      "fma_policy": "fp32_fma_required_disabled_under_B70_NO_FMA"
+      "fma_policy": "fma_required",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "GemvMRKernel<GGML_Q3_K>, GemvMRKernel<GGML_Q2_K>", "file": "arcane/include/kernels/dpas/xe2_gemv.hpp", "build_note": "Not available in builds with B70_NO_FMA or INK_NO_FMA, where the reference rounds twice." }
+      ]
     },
     {
       "oracle_id": "q4kraw_exact_fp32",
+      "status": "stable",
       "mode": "EXACT",
+      "oracle_kind": "arithmetic",
       "reference_arithmetic_bound": true,
-      "reference": "GemvMRKernel<GGML_Q4_K> (M<=7 or verify mode; XMX M>=8 differs outside verify)",
+      "lossless": true,
+      "called_lossless": true,
+      "type_keys": ["Q4_K"],
+      "reference_spec": "As iqfast_exact_fp32: 16 ascending chains over k, pairwise sums at distances 8, 4, 2, 1, and +0.0 added last.",
       "input_domain": "Q4_K; N>0, N%16==0, K>0, K%256==0, K<=1048576, M<=7 or verify mode; finite FP32 activations and GGUF weights",
+      "excluded": "Ordinary (non-verify) M>=8. The unchanged model runs a different kernel with other bits there: q4kraw_fp32_chain_m8_plus.",
       "reduction_tree": "16-lane K chains followed by 8-4-2-1 tree reduction",
       "denormals": "IEEE FP32 preserved (no FTZ)",
       "signed_zero": "canonicalized_to_+0.0f",
       "nan_policy": "nan_payload_not_promised",
-      "fma_policy": "fp32_fma_required_disabled_under_B70_NO_FMA"
+      "fma_policy": "fma_required",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "GemvMRKernel<GGML_Q4_K>", "file": "arcane/include/kernels/dpas/xe2_gemv.hpp", "build_note": "Not available in builds with B70_NO_FMA or INK_NO_FMA, where the reference rounds twice." }
+      ]
+    },
+    {
+      "oracle_id": "q4kraw_fp32_chain_m8_plus",
+      "status": "experimental",
+      "mode": "EXACT",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["Q4_K"],
+      "reference_spec": "The formula of q4kraw_exact_fp32, at row counts where the unchanged model does not use it.",
+      "input_domain": "Q4_K; N>0, N%16==0, K>0, K%256==0, K<=1048576, M>=8 outside verify mode; finite FP32 activations and GGUF weights",
+      "domain_note": "From 8 rows on, outside verify mode, ordinary launch_gemm runs the two-plane BF16 XMX kernel (xe2_gemv.hpp:9870) except where prefer_simd_wide (xe2_gemv.hpp:9751-9755: Md <= eff_simd_max with (N<=256 && K<=2048) || (K<=512 && N<=2048)) skips dispatch_xmx_wide. Matching this formula is therefore not matching the unchanged model across M>=8, and no lossless claim is allowed. The difference between the two was printed by the test but not recorded.",
+      "reduction_tree": "16-lane K chains followed by 8-4-2-1 tree reduction",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "canonicalized_to_+0.0f",
+      "nan_policy": "nan_payload_not_promised",
+      "fma_policy": "fma_required",
+      "evidence": {
+        "test": "arcane/tests/test_muse_2am_q4k_raw_gpu.cpp:572-581 compares bits with GemvMRKernel at M up to 512",
+        "rel_l2_vs_unchanged_model": null
+      },
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "GemvMRKernel<GGML_Q4_K>", "file": "arcane/include/kernels/dpas/xe2_gemv.hpp" }
+      ]
     },
     {
       "oracle_id": "iqfast_fast_dpas",
+      "status": "experimental",
       "mode": "LOSSY",
+      "oracle_kind": "arithmetic",
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["IQ3_S", "IQ3_XXS", "IQ2_S", "IQ4_XS", "IQ2_XS", "IQ2_XXS", "Q2_0", "IQ1_M", "IQ1_S"],
       "reference": "iqfast_exact_fp32",
+      "reference_by_domain": [
+        { "types": ["IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS", "Q2_0", "IQ1_M", "IQ1_S"], "reference": "iqfast_exact_fp32" },
+        { "types": ["IQ4_XS"], "reference": "iqfast_iq4xs_exact_prefill" }
+      ],
       "input_domain": "9 IQ/Q2_0 types; unit-variance Gaussian + heavy-tail outlier test activations clamped to FP16 max 65504; M>=2 (MT=16 or MT=32 wide)",
+      "input_domain_source": "arcane/tests/test_muse_2aj_iquant_gpu.cpp:804-806",
       "act_dtype": "fp16_clamped_65504",
+      "fma_policy": "unspecified",
       "error_metric": "rel_l2",
       "error_bound": 0.001,
       "observed_max_rel_l2": {
@@ -88,42 +233,69 @@
         "vs_fp64": 0.000345,
         "source": "results/muse-glimmer-1x-wave2ak.md:68"
       },
-      "called_lossless": false
+      "task_gate_policy": "waived_with_rationale",
+      "task_gate_rationale": "The error bound is measured, but no task gate ID is registered for it. Muse Glimmer is the only consumer."
     },
     {
       "oracle_id": "k23fast_fast_dpas",
+      "status": "experimental",
       "mode": "LOSSY",
+      "oracle_kind": "arithmetic",
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["Q3_K", "Q2_K"],
       "reference": "k23fast_exact_fp32",
       "input_domain": "Q3_K, Q2_K; unit-variance Gaussian + heavy-tail outlier test activations clamped to FP16 max 65504; M>=2 (Q3_K wide MT=32, Q2_K MT=16)",
       "act_dtype": "fp16_clamped_65504",
+      "fma_policy": "unspecified",
       "error_metric": "rel_l2",
       "error_bound": 0.001,
       "observed_max_rel_l2": {
         "vs_exact_fp32": 0.000306,
         "source": "results/muse-glimmer-1x-wave2al.md"
       },
-      "called_lossless": false
+      "task_gate_policy": "waived_with_rationale",
+      "task_gate_rationale": "The error bound is measured, but no task gate ID is registered for it. Muse Glimmer is the only consumer."
     },
     {
       "oracle_id": "q4kraw_fast_dpas",
+      "status": "experimental",
       "mode": "LOSSY",
+      "oracle_kind": "arithmetic",
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["Q4_K"],
       "reference": "q4kraw_exact_fp32",
+      "reference_by_domain": [
+        { "M": "2..7, or verify mode", "reference": "q4kraw_exact_fp32" },
+        { "M": ">=8 outside verify mode", "reference": "q4kraw_fp32_chain_m8_plus" }
+      ],
       "input_domain": "Q4_K; unit-variance Gaussian + heavy-tail outlier test activations clamped to FP16 max 65504; M>=2 (MT=16 or MT=32 wide)",
+      "input_domain_source": "arcane/tests/test_muse_2am_q4k_raw_gpu.cpp:283-296,638-703",
       "act_dtype": "fp16_clamped_65504",
+      "fma_policy": "unspecified",
       "error_metric": "rel_l2",
       "error_bound": 0.001,
       "observed_max_rel_l2": {
         "vs_exact_fp32": 0.000291,
         "source": "results/muse-glimmer-1x-wave2am.md"
       },
-      "called_lossless": false
+      "task_gate_policy": "waived_with_rationale",
+      "task_gate_rationale": "The error bound is measured, but no task gate ID is registered for it. Muse Glimmer is the only consumer."
     },
     {
       "oracle_id": "qwen4_iq3_iq12_moe_dpas",
+      "status": "experimental",
+      "status_note": "Capped at experimental: the relative L2 error was never measured. Fails conformance until it is, IQ1_S included.",
       "mode": "LOSSY",
-      "reference": "Raw-GGUF grouped I-quant MoE readers of xe2_iquant_gguf.hpp (Lossless path: FP32 activations, raw unpermuted weights)",
-      "input_domain": "xe2_iq3_moe_dpas_m8 (IQ3_S, IQ3_XXS) and xe2_iq12_moe_dpas_m8 (IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S); 1<=M<=8, 1<=top_k<=8, E=2048, FF in {256, 512}; unit-variance Gaussian + heavy-tail outlier activations clamped to FP16 max 65504",
+      "oracle_kind": "arithmetic",
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ1_S"],
+      "reference_spec": "Compare against the engine's unpermuted FP32 reference MoE reader path (see reference_impl_bindings).",
+      "input_domain": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S; 1<=M<=8, 1<=top_k<=8, E=2048, FF in {256, 512}; unit-variance Gaussian + heavy-tail outlier activations clamped to FP16 max 65504",
       "act_dtype": "fp16_clamped_65504",
+      "fma_policy": "unspecified",
       "error_metric": "rel_l2",
       "error_bound": 0.001,
       "error_bound_status": "declared_limit_unmeasured",
@@ -133,19 +305,422 @@
         "types": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M (rel_l2 unavailable; IQ1_S has no recorded measurement)",
         "source": "notes/2026-12-06-master-tracker-and-north-star.md:487,523"
       },
-      "called_lossless": false
+      "task_gate_policy": "waived_with_rationale",
+      "task_gate_rationale": "Microbenchmark-only entry until the error is measured.",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "grouped I-quant MoE readers", "file": "arcane/include/kernels/quant/xe2_iquant_gguf.hpp" }
+      ],
+      "kernel_files": ["arcane/include/kernels/moe/xe2_iq3_moe_dpas_m8.hpp", "arcane/include/kernels/moe/xe2_iq12_moe_dpas_m8.hpp"]
     },
     {
       "oracle_id": "nemochonk_mxfp4_exact_fp32",
+      "status": "experimental",
+      "status_note": "NemoChonk is the only MXFP4 consumer of the tiled layout.",
       "mode": "EXACT",
+      "oracle_kind": "arithmetic",
       "reference_arithmetic_bound": true,
-      "reference": "b70::nemochonk::mxfp4_row_dot",
-      "input_domain": "MXFP4 (ggml_id=39); N>0, N%16==0, K>0, K%256==0, K<=1048576; NemoChonk ExpertUp N=4096 K=hidden=768 and ExpertDown N=hidden=768 K=4096; M in {1,2,3,4,8,9,64}; ExpertGroup n_groups >= 1 (tested with 1, 6, 8, and 10 groups, including 10-group M1 and 8x8 M64 workloads) with per-group count in 1..8 and multiple expert slots; E8M0 scales including subnormals e=0 and e=1 plus e=0xFF (tested with scaled-down activations 2^-20 to keep products/sums finite); -0.0f and FP32 subnormal activations",
+      "lossless": true,
+      "called_lossless": true,
+      "type_keys": ["MXFP4"],
+      "reference_spec": "Blocks of 32 values in ascending order. Per block, the low and the high 16 values each form one ascending FP32 chain; total += (low + high) * half the block scale. The expert's up projection then applies the clamped squared ReLU.",
+      "input_domain": "MXFP4; N>0, N%16==0, K>0, K%256==0, K<=1048576; NemoChonk ExpertUp N=4096 K=hidden=768 and ExpertDown N=hidden=768 K=4096; M in {1,2,3,4,8,9,64}; ExpertGroup n_groups >= 1 (tested with 1, 6, 8, and 10 groups, including 10-group M1 and 8x8 M64 workloads) with per-group count in 1..8 and multiple expert slots; E8M0 scales including subnormals e=0 and e=1 plus e=0xFF (tested with scaled-down activations 2^-20 to keep products/sums finite); -0.0f and FP32 subnormal activations",
       "reduction_tree": "exact ascending block order b=0..n_blocks-1: per block separate ascending j=0..15 lo (low nibbles) and hi (high nibbles) chains lo += code(lo)*x[j], hi += code(hi)*x[j+16]; total += (lo + hi) * e8m0_half(blk[0]); ExpertUp applies clamped_relu2(total); output row scatter y[jobs[j].out*hidden + i]",
       "denormals": "IEEE FP32 preserved (no FTZ); e8m0_half subnormal scale powers e=0 (2^-128) and e=1 (2^-127) preserved bit-exact",
-      "signed_zero": "matches b70::nemochonk::mxfp4_row_dot and clamped_relu2 bit-exact (-0.0f inputs exercised; compared by memcmp == 0)",
+      "signed_zero": "matches the bound reference bit-exact (-0.0f inputs exercised; compared by memcmp == 0)",
       "nan_policy": "finite_domain_only (non-finite inputs excluded; e=0xFF blocks use 2^-20-scaled finite activations so (lo+hi)*2^127 never overflows to Inf/NaN)",
-      "fma_policy": "fp32_fma_disabled_build_with_-ffp-contract=off_matching_reference_expression_order"
+      "fma_policy": "fma_forbidden",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "b70::nemochonk::mxfp4_row_dot, clamped_relu2", "file": "arcane/src/models/nemochonk_ops.hpp", "build_note": "Built with -ffp-contract=off, in the order of the reference expression." }
+      ]
+    },
+    {
+      "oracle_id": "tier_b_v0.rms_norm_row.ref_v0",
+      "status": "experimental",
+      "mode": "EXACT",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["F32"],
+      "reference_spec": "Per row: column i belongs to lane i % 32; acc = fma(x, x, acc) from +0 in ascending i; the 32 lanes are added as a balanced pairwise tree; mean = sum / k; inv = 1 / sqrt(mean + eps); out = (x * inv) * gamma. Division and square root are correctly rounded. No other contraction.",
+      "input_domain": "FP32 [rows, k], k%32==0; finite inputs with finite sums. Fixture: 64 rows x k=1024, eps=1e-6; values from mix(i*0x9e3779b9+seed), seed 0x11 for x and 0x22 for gamma, exponents 2^-8..2^7, plus rows of zeros, signed zeros and subnormals",
+      "reduction_tree": "32 ascending lanes, then a balanced pairwise tree",
+      "rounding": "round_to_nearest_even",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "follows the formula",
+      "nan_policy": "finite_domain_only (NaN payloads not promised)",
+      "fma_policy": "fma_required",
+      "fma_policy_scope": "The sum of squares only. The other products round by themselves.",
+      "evidence": { "result": "0-ULP on the fixture", "source": "results/tier-b-g4-facade-wave65.md" },
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "tier_b_v0::host::rms_norm_row_ref", "file": "arcane/include/kernels/tier_b/tier_b_v0_kernels.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "tier_b_v0.vec_scale_add.ref_v0",
+      "status": "experimental",
+      "mode": "EXACT",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["F32"],
+      "reference_spec": "out[i] = fma(alpha, x[i], y[i]) in FP32.",
+      "input_domain": "FP32 [n], n%512==0; finite inputs and results. Fixture: 64 x 1024 values, alpha=0.7310586; values from mix(i*0x9e3779b9+seed), seed 0x33 for x and 0x44 for y, exponents 2^-8..2^7, plus rows of zeros, signed zeros and subnormals",
+      "reduction_tree": "none (elementwise)",
+      "rounding": "round_to_nearest_even",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "follows the formula",
+      "nan_policy": "finite_domain_only (NaN payloads not promised)",
+      "fma_policy": "fma_required",
+      "evidence": { "result": "0-ULP on the fixture", "source": "results/tier-b-g4-facade-wave65.md" },
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "tier_b_v0::host::vec_scale_add_ref", "file": "arcane/include/kernels/tier_b/tier_b_v0_kernels.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "tier_b_v0.fused_residual_rms_norm.ref_v0",
+      "status": "experimental",
+      "mode": "EXACT",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["F32"],
+      "reference_spec": "The residual sum, then the row norm of that sum. Both outputs have the bits of the two separate operations.",
+      "compose": {
+        "steps": ["tier_b_v0.vec_scale_add.ref_v0", "tier_b_v0.rms_norm_row.ref_v0"],
+        "intermediate_rounding": "f32"
+      },
+      "input_domain": "FP32 [rows, k], k%32==0 and rows*k%512==0; finite inputs with finite sums. Fixture: 64 rows x k=1024, eps=1e-6, alpha=0.7310586; values from mix(i*0x9e3779b9+seed), seed 0x33 for residual x, 0x44 for residual y and 0x22 for gamma, exponents 2^-8..2^7, plus rows of zeros, signed zeros and subnormals",
+      "reduction_tree": "that of tier_b_v0.rms_norm_row.ref_v0",
+      "rounding": "round_to_nearest_even",
+      "denormals": "IEEE FP32 preserved (no FTZ)",
+      "signed_zero": "follows the formulas",
+      "nan_policy": "finite_domain_only (NaN payloads not promised)",
+      "fma_policy": "fma_required",
+      "fma_policy_scope": "The residual sum and the sum of squares. The other products round by themselves.",
+      "evidence": { "result": "0-ULP on the fixture", "source": "results/tier-b-g4-facade-wave65.md" },
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "tier_b_v0::host::fused_residual_rms_norm_ref", "file": "arcane/include/kernels/tier_b/tier_b_v0_kernels.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "ltx25_cpu_reference_video_ops_bundle",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16", "F32"],
+      "reference_spec": "The set of the ten video oracles below. Each operation is judged by its own bound. The bound here is the largest of them.",
+      "bundle_of": [
+        "xe2_video_ops_cpu_bf16_gemm_fp32_accum",
+        "xe2_video_ops_cpu_bidir_attn_fp32_softmax",
+        "xe2_video_ops_cpu_apply_rope_split_half",
+        "xe2_video_ops_cpu_adaln_rms_modulate_eps_1e_6_affine_false",
+        "xe2_video_ops_cpu_gated_residual_add",
+        "xe2_video_ops_cpu_gelu_tanh",
+        "xe2_video_ops_cpu_silu",
+        "xe2_video_ops_cpu_layer_norm_eps_gt_0_affine_false",
+        "ltx25_dit_run_av_block_cpu_ref",
+        "minimax_h3_types_run_minimax_h3_block_cpu_ref"
+      ],
+      "reference_precision": "fp32",
+      "input_domain": "Finite BF16 inputs of the bundled oracles, each with its own pinned generator and seed",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in any output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.01,
+      "rel_l2_bound": 0.01,
+      "max_abs": 0.05,
+      "max_abs_bound": 0.05,
+      "task_gate_id": "ltx25_basic_av_block_0_84_tensor_cpu_golden_and_exact_repeat_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_*", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "xe2_video_ops_cpu_bf16_gemm_fp32_accum",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16", "F32"],
+      "reference_spec": "C[m][n] = act(sum over k of A[m][k] * W[n][k] + bias[n]): BF16 inputs, FP32 accumulation, act either none or tanh-GELU, output rounded to BF16 or kept in FP32. With BF16 output the sum is also rounded to BF16 before tanh-GELU.",
+      "reference_precision": "fp32",
+      "fp64_qualification": "arcane/tests/test_ltx25_dit_cpu.cpp:349-383 checks this reference against an FP64 formula",
+      "input_domain": "Finite BF16; generator splitmix64_signed_24bit_v0, seed 20261228; shapes and scales as in run_primitive_tests (arcane/tests/test_xe2_video_ops_gpu.cpp:993-1105)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.005,
+      "rel_l2_bound": 0.005,
+      "max_abs": 0.05,
+      "max_abs_bound": 0.05,
+      "tighter_variant": "FP32 output on the XMX route is held to 0.002 / 0.01 (test_xe2_video_ops_gpu.cpp:1105)",
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_bf16_gemm", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "xe2_video_ops_cpu_bidir_attn_fp32_softmax",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16"],
+      "reference_spec": "Non-causal attention per head: softmax over all keys of q.k / sqrt(head_dim) in FP32, times the values, rounded to BF16. The optional factor gate_scale * sigmoid(gate) is rounded to BF16 after the sigmoid, after the scale and after the final product.",
+      "reference_precision": "fp32",
+      "fp64_qualification": "arcane/tests/test_ltx25_dit_cpu.cpp:407-436 checks this reference against an FP64 formula",
+      "input_domain": "Finite BF16, head_dim 64 or 128, self, cross and gated forms; FP32 dot products and value sums must not overflow; generator splitmix64_signed_24bit_v0, seed 20261228 (arcane/tests/test_xe2_video_ops_gpu.cpp:993-1157)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.005,
+      "rel_l2_bound": 0.005,
+      "max_abs": 0.05,
+      "max_abs_bound": 0.05,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_bidir_attn", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "xe2_video_ops_cpu_apply_rope_split_half",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16", "F32"],
+      "reference_spec": "Rotates the pairs (i, i + D/2) of each head by the cos/sin table: a' = c*a - s*b, b' = s*a + c*b. Each product is rounded to the table's own type (BF16 or FP32), the result to BF16.",
+      "reference_precision": "fp32",
+      "fp64_qualification": "arcane/tests/test_ltx25_dit_cpu.cpp:502-523 checks this reference against an FP64 formula, with an FP32 table",
+      "input_domain": "Finite BF16, even head_dim; generator splitmix64_signed_24bit_v0, seed 20261228 (arcane/tests/test_xe2_video_ops_gpu.cpp:993-1178)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.002,
+      "rel_l2_bound": 0.002,
+      "max_abs": 0.01,
+      "max_abs_bound": 0.01,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_apply_rope_split_half", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "xe2_video_ops_cpu_adaln_rms_modulate_eps_1e_6_affine_false",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16"],
+      "reference_spec": "rmsnorm(x) * (1 + scale[row]) + shift[row], or without the norm; eps 1e-6, no learned weight, row = token / tokens_per_row. Table sums and the normalized x are rounded to BF16 first.",
+      "reference_precision": "fp32",
+      "fp64_qualification": "arcane/tests/test_ltx25_dit_cpu.cpp:544-582 checks this reference against an FP64 formula",
+      "input_domain": "Finite BF16; generator splitmix64_signed_24bit_v0, seed 20261228 (arcane/tests/test_xe2_video_ops_gpu.cpp:993-1203)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.003,
+      "rel_l2_bound": 0.003,
+      "max_abs": 0.02,
+      "max_abs_bound": 0.02,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_adaln_rms_modulate", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "xe2_video_ops_cpu_gated_residual_add",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16"],
+      "reference_spec": "x += gate[row] * y in FP32, rounded to BF16. With round_product, the product is rounded to BF16 before the sum.",
+      "reference_precision": "fp32",
+      "fp64_qualification": "arcane/tests/test_ltx25_dit_cpu.cpp:583-601 checks this reference with an FP64 sum; the product there is FP32",
+      "input_domain": "Finite BF16; generator splitmix64_signed_24bit_v0, seed 20261228 (arcane/tests/test_xe2_video_ops_gpu.cpp:1206-1223)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.002,
+      "rel_l2_bound": 0.002,
+      "max_abs": 0.01,
+      "max_abs_bound": 0.01,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_gated_residual_add", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "xe2_video_ops_cpu_gelu_tanh",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16"],
+      "reference_spec": "0.5 * u * (1 + tanh(sqrt(2/pi) * (u + 0.044715 * u^3))), u = x + optional bias rounded to BF16, in FP32, rounded to BF16.",
+      "reference_precision": "fp32",
+      "fp64_qualification": "arcane/tests/test_ltx25_dit_cpu.cpp:627-641 checks this reference against an FP64 formula",
+      "input_domain": "Finite BF16, with and without bias; generator splitmix64_signed_24bit_v0, seed 20261228 (arcane/tests/test_xe2_video_ops_gpu.cpp:1225-1238)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.002,
+      "rel_l2_bound": 0.002,
+      "max_abs": 0.01,
+      "max_abs_bound": 0.01,
+      "task_gate_id": "ltx25_synthetic_and_real_block_0_cpu_golden_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_gelu_tanh", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "xe2_video_ops_cpu_silu",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16"],
+      "reference_spec": "x / (1 + exp(-x)) in FP32, rounded to BF16. In place allowed.",
+      "reference_precision": "fp32",
+      "fp64_qualification": null,
+      "input_domain": "Finite BF16, scale 2.0, shapes 130x257 and 64x1024; generator splitmix64_signed_24bit_v0, seed 0x5111 (arcane/tests/test_ltx25_pipeline_gpu.cpp:1060-1098)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.002,
+      "rel_l2_bound": 0.002,
+      "max_abs": 0.01,
+      "max_abs_bound": 0.01,
+      "task_gate_id": "ltx25_pipeline_mode1_silu_and_layer_norm_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_silu", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "xe2_video_ops_cpu_layer_norm_eps_gt_0_affine_false",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16"],
+      "reference_spec": "(x - mean(x)) / sqrt(var(x) + eps) per token in FP32, eps > 0, no learned weight, rounded to BF16. In place allowed.",
+      "reference_precision": "fp32",
+      "fp64_qualification": null,
+      "input_domain": "Finite BF16, scale 2.0, eps 1e-6, shapes 130x257 and 64x1024; generator splitmix64_signed_24bit_v0, seed 0x5112 (arcane/tests/test_ltx25_pipeline_gpu.cpp:1120-1160)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.01,
+      "rel_l2_bound": 0.01,
+      "max_abs": 0.05,
+      "max_abs_bound": 0.05,
+      "task_gate_id": "ltx25_pipeline_mode1_silu_and_layer_norm_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "vid::cpu_layer_norm", "file": "arcane/include/kernels/video/xe2_video_ops.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "ltx25_dit_run_av_block_cpu_ref",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16", "F32"],
+      "reference_spec": "One LTX 2.5 audio-video block of 84 tensors, built from the operations above. Video and audio outputs are compared separately.",
+      "reference_precision": "fp32",
+      "input_domain": "Synthetic 84-tensor block (v_dim 128, a_dim 64, 64 video and 12 audio tokens); generator splitmix64_signed_24bit_v0; base = 20261228 + 99991, weights from base ^ 0x5a5aa5a5, inputs from base + 77 (arcane/tests/test_xe2_video_ops_gpu.cpp:1242-1311,1431)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.01,
+      "rel_l2_bound": 0.01,
+      "max_abs": 0.05,
+      "max_abs_bound": 0.05,
+      "evidence": {
+        "result": "rel_l2 0.0000 on the synthetic block",
+        "source": "results/ltx25-m1b-dit-wave54.md",
+        "reference_qualification": "arcane/tests/test_ltx25_dit_cpu.cpp:142-146,855-856 holds this reference to PyTorch CPU BF16 values of a small synthetic block within 0.0025 / 0.01"
+      },
+      "task_gate_id": "ltx25_synthetic_84_tensor_cpu_golden_and_real_block_0_repeat_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "run_av_block_cpu_ref", "file": "arcane/src/models/ltx25_dit.hpp" }
+      ]
+    },
+    {
+      "oracle_id": "minimax_h3_types_run_minimax_h3_block_cpu_ref",
+      "status": "experimental",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "type_keys": ["BF16", "F32"],
+      "reference_spec": "One MiniMax-H3 DiT block of 10 tensors, built from the operations above plus per-head RMS norms of queries and keys.",
+      "reference_precision": "fp32",
+      "input_domain": "Synthetic 10-tensor block; generator splitmix64_signed_53bit_v0, base seed 20261228; weights from seed ^ 0xD170, inputs from seed ^ 0xD171 (arcane/tests/test_minimax_h3_dit_m1_gpu.cpp:880-881,920)",
+      "denormals": "not promised (bounded comparison)",
+      "signed_zero": "not promised (bounded comparison)",
+      "nan_policy": "finite_domain_only (zero NaN and Inf allowed in the output)",
+      "fma_policy": "unspecified",
+      "rel_l2": 0.01,
+      "rel_l2_bound": 0.01,
+      "max_abs": 0.05,
+      "max_abs_bound": 0.05,
+      "observed_synthetic": {
+        "vs_this_reference": { "rel_l2": 0.0005381, "max_abs": 0.0078125 },
+        "vs_independent_fp32": { "rel_l2": 0.0027429, "max_abs": 0.0109789 },
+        "source": "results/wave64-oracles-hygiene.md"
+      },
+      "task_gate_id": "minimax_h3_m1_dit_block0_and_te_card4_gate",
+      "real_weight_parity": "deferred",
+      "reference_impl_bindings": [
+        { "engine": "arcane", "symbol": "run_minimax_h3_block_cpu_ref", "file": "arcane/src/models/minimax_h3_types.hpp" }
+      ]
     }
   ]
 }

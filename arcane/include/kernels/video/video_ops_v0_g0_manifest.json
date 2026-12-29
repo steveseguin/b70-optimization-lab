@@ -1,21 +1,56 @@
 {
   "name": "xe2_video_ops_v0",
-  "status": "stable",
-  "@status": "stable",
+  "status": "experimental",
+  "status_note": "Experimental until real-weight parity against PyTorch is measured (real_weight_parity below). Two model families use these operations, but every numeric check so far uses synthetic inputs.",
   "consumers": ["ltx25", "minimax_h3"],
   "layout_id": "bf16_row_major_2d_and_vnni_bf16_weight_pack_v0",
   "oracle_id": "ltx25_cpu_reference_video_ops_bundle",
   "numerics_mode": "BOUNDED",
-  "reference_arithmetic_bound": true,
+  "oracle_kind": "arithmetic",
+  "reference_arithmetic_bound": false,
+  "lossless": false,
   "called_lossless": false,
   "task_gate_id": "ltx25_basic_av_block_0_84_tensor_cpu_golden_and_exact_repeat_gate",
-  "rel_l2_bound": 0.005,
+  "rel_l2": 0.01,
+  "rel_l2_bound": 0.01,
+  "max_abs": 0.05,
   "max_abs_bound": 0.05,
-  "bound_precedence": "operation_specific_downstream_compute_oracle_bindings_override_top_level_defaults (e.g., 0.002-0.005 primitives, 0.01 full 84-tensor synthetic block)",
+  "bound_precedence": "The top level states the loosest bound of any operation below: 0.01 for the two full blocks and layer_norm. Each operation is judged by its own, mostly tighter bound in downstream_compute_oracle_bindings. These are the bounds the GPU tests enforce (test_xe2_video_ops_gpu.cpp:1081-1311, test_ltx25_pipeline_gpu.cpp:1097-1160).",
   "nan_policy": "fail_closed_zero_nan_and_inf_on_all_outputs_and_receipts; inputs_must_be_finite_bf16_with_attention_non_overflow_domain",
-  "fma_policy": "xmx_dpas_bf16xbf16_fp32_accum_and_fp32_fma_reference;-ffp-contract=off_in_harness; EXACT refers only to exact_repeat_bitwise_parity never cross-oracle lossless",
-  "input_domain": "Finite BF16 tensors (BF16-rounded activations and weights; 6 learned AdaLN tables total — 2 main 9-row, 2 prompt 2-row, 2 cross-attn 5-row — stored F32 and cast to BF16 on load). Production video hidden=4096 (32 heads x HD=128), audio hidden=2048 (32 heads x HD=64), ff_hidden=16384 video / 8192 audio, context dims 4096 video / 2048 audio. Workload frames=19 latent temporal frames: Stage A video spatial latent 4x4 -> patches_per_frame=16, M_video=19*16=304; Stage B spatial latent 8x8 -> patches_per_frame=64, M_video=19*64=1216; audio M_audio=151 tokens (patches_per_frame=1); text context M_text=1024 rows. Attention domain requires finite BF16 inputs whose FP32 Q*K dot products and unnormalized weighted V sums do not overflow (e.g. |Q|,|K| <= 1e16, |V| <= 1e30). Primitive GEMM arbitrary M>=1, N>0, K>0 (XMX route via launch_bf16_xmx_gemm / 3-arg submit_xmx_gemm<Out,Act,Layout> when choose_gemm_route()==Xmx, SpmdGemmKernel fallback otherwise); bidir_attn HD in {64,128}, M_q>=1, M_k>=1 (self M_q==M_k and cross M_q!=M_k, gated and ungated), non-causal bidirectional softmax with per-head gate_scale * sigmoid(logit) (gate_scale=2.0f for LTX 2.5). Synthetic 84-tensor CPU golden config: v_heads=2, v_head_dim=64 (v_dim=128), a_heads=1, a_head_dim=64 (a_dim=64), v_context_dim=128, a_context_dim=64, ff_mult=4, frames=4, height=4, width=4 (v_tokens=64, patches_per_frame=16), audio_tokens=12, context tokens 16/16; standalone primitive attention tests cover HD=64 and HD=128 self/cross/gated. Deterministic PRNG seeds only.",
-  "tail_policy": "XMX GEMM via launch_bf16_xmx_gemm / 3-arg gpu::submit_xmx_gemm<Out,Act,Layout> (internal RB=4, CB=2) only when choose_gemm_route()==Xmx (K>=32, K%8==0 for 16B Xe2 lsc_load_2d pitch alignment, N%32==0, 64B A/W alignment, 4B bias alignment, 16B out alignment), otherwise SpmdGemmKernel fallback with any M,N,K tail and alignment (fail-closed on non-positive dims, null pointers, overlap, or size overflow); bidir_attn fail-closed unless HD in {64,128}, M_q,M_k>0, 64B Q/K/V alignment, 16B out alignment, finite gate_scale, and non-overflowing softmax denominator; rope_split_half fail-closed unless head_dim%2==0 and cos/sin tables cover [tokens, heads*head_dim/2]; CompressedTimestep AdaLN/gate fail-closed unless tokens_per_row>0, rows*tokens_per_row==tokens, and checked stride extents fit.",
+  "fma_policy": "mixed_precision_bf16_operands_fp32_accum_reference_no_fma_contraction; EXACT refers only to exact_repeat_bitwise_parity never cross-oracle lossless",
+  "input_domain": "Finite BF16 tensors (BF16-rounded activations and weights; 6 learned AdaLN tables total — 2 main 9-row, 2 prompt 2-row, 2 cross-attn 5-row — stored F32 and cast to BF16 on load). Production video hidden=4096 (32 heads x HD=128), audio hidden=2048 (32 heads x HD=64), ff_hidden=16384 video / 8192 audio, context dims 4096 video / 2048 audio. Workload frames=19 latent temporal frames: Stage A video spatial latent 4x4 -> patches_per_frame=16, M_video=19*16=304; Stage B spatial latent 8x8 -> patches_per_frame=64, M_video=19*64=1216; audio M_audio=151 tokens (patches_per_frame=1); text context M_text=1024 rows. Attention domain requires finite BF16 inputs whose FP32 Q*K dot products and unnormalized weighted V sums do not overflow (e.g. |Q|,|K| <= 1e16, |V| <= 1e30). Primitive GEMM arbitrary M>=1, N>0, K>0 (XMX route via launch_bf16_xmx_gemm / 3-arg submit_xmx_gemm<Out,Act,Layout> when choose_gemm_route()==Xmx, SpmdGemmKernel fallback otherwise); bidir_attn HD in {64,128}, M_q>=1, M_k>=1 (self M_q==M_k and cross M_q!=M_k, gated and ungated), non-causal bidirectional softmax with per-head gate_scale * sigmoid(logit) (gate_scale=2.0f for LTX 2.5). Synthetic 84-tensor CPU golden config: v_heads=2, v_head_dim=64 (v_dim=128), a_heads=1, a_head_dim=64 (a_dim=64), v_context_dim=128, a_context_dim=64, ff_mult=4, frames=4, height=4, width=4 (v_tokens=64, patches_per_frame=16), audio_tokens=12, context tokens 16/16; standalone primitive attention tests cover HD=64 and HD=128 self/cross/gated. Random inputs come from splitmix64 with default seed 20261228; seed offsets and scaling are in the prng block.",
+  "prng": {
+    "algorithm": "splitmix64",
+    "state_step": "state += 0x9e3779b97f4a7c15; z = state; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9; z = (z ^ (z >> 27)) * 0x94d049bb133111eb; z = z ^ (z >> 31)",
+    "default_seed": 20261228,
+    "ltx25": {
+      "value": "FP32: (z >> 40) * 2^-24 * 2 - 1, times the scale of the tensor, rounded to BF16",
+      "primitives": "seed",
+      "synthetic_84_tensor_block": "base = seed + 99991; weights from base ^ 0x5a5aa5a5; inputs from base + 77",
+      "microbenchmark": "seed + 555, then ^ 0x123456789abcdef0",
+      "silu": "0x5111, scale 2.0",
+      "layer_norm": "0x5112, scale 2.0",
+      "source": "arcane/tests/test_xe2_video_ops_gpu.cpp:435-452, arcane/tests/test_ltx25_pipeline_gpu.cpp:446-463,1064,1124"
+    },
+    "minimax_h3": {
+      "value": "FP64: (z >> 11) * 2^-52 - 1, times the scale of the tensor, rounded to FP32, then to BF16",
+      "synthetic_block": "weights from seed ^ 0xD170, inputs from seed ^ 0xD171",
+      "live_block_inputs": "seed ^ 0xD172",
+      "source": "arcane/tests/test_minimax_h3_dit_m1_gpu.cpp:348-353,880-881,920,944"
+    }
+  },
+  "reference_precision": {
+    "gpu_comparison": "FP32. The GPU kernels are compared with the FP32 CPU references (vid::cpu_* and the two run_*_block_cpu_ref functions), which round to BF16 at the documented steps.",
+    "fp64_qualification": "FP64 is used only to check those CPU references: test_ltx25_dit_cpu.cpp:349-641 covers gemm, attention, RoPE, AdaLN, residual (FP32 product, FP64 sum) and tanh-GELU. SiLU and layer_norm have no FP64 check. No GPU result is compared with FP64.",
+    "pytorch_qualification": "The LTX 2.5 block reference is held to PyTorch CPU BF16 values of a small synthetic block within 0.0025 / 0.01 (test_ltx25_dit_cpu.cpp:142-146,855-856)."
+  },
+  "real_weight_parity": {
+    "state": "deferred",
+    "measured": "With real weights: finite outputs, identical repeats, memory and tensor counts. MiniMax-H3 at M=19348 also gave the same bits from the ESIMD and the 256-GRF kernels.",
+    "missing": "A numeric comparison of a real-weight block against PyTorch, for either model family.",
+    "rule": "No @status: stable claim before this comparison passes."
+  },
+  "tail_policy": "XMX GEMM via launch_bf16_xmx_gemm / 3-arg gpu::submit_xmx_gemm<Out,Act,Layout> (32- or 16-column tiles, see gemm_geometry) only when choose_gemm_route()==Xmx (K>=32, K%8==0 for 16B Xe2 lsc_load_2d pitch alignment, N%32==0, 64B A/W alignment, 4B bias alignment, 16B out alignment), otherwise SpmdGemmKernel fallback with any M,N,K tail and alignment (fail-closed on non-positive dims, null pointers, overlap, or size overflow); bidir_attn fail-closed unless HD in {64,128}, M_q,M_k>0, 64B Q/K/V alignment, 16B out alignment, finite gate_scale, and non-overflowing softmax denominator; rope_split_half fail-closed unless head_dim%2==0 and cos/sin tables cover [tokens, heads*head_dim/2]; CompressedTimestep AdaLN/gate fail-closed unless tokens_per_row>0, rows*tokens_per_row==tokens, and checked stride extents fit.",
   "supported_shapes": {
     "bf16_xmx_gemm": {
       "equation": "C[M,N] = A[M,K] @ B[N,K]^T (+ bias[N]) (+ optional gelu_tanh)",
@@ -115,6 +150,48 @@
       "adaln": "one launch per run of tokens with the same modality and timestep (rows=1, tokens_per_row=run length), normalize=false"
     }
   },
+  "gemm_geometry": {
+    "file": "arcane/include/kernels/video/xe2_video_ops.hpp",
+    "route": "choose_gemm_route(), lines 542-548. Both tile sizes need N % 32 == 0; the 16-column kernel does not widen the accepted shapes.",
+    "selection": "submit_xmx_gemm(), lines 1314-1321. The 16-column kernel runs when the output is BF16, there is no activation and narrow_gemm(M, N) holds. All other XMX calls run the 32-column kernel.",
+    "narrow_gemm": "lines 581-587: ceil(M/32) * (N/32) <= 512, a quarter of the 2048 hardware threads",
+    "wide_32_col": { "kernel": "XmxGemmKernel", "lines": "732-785", "rows": 32, "cols": 32, "RB": 4, "CB": 2, "input_tiles_per_load": 1 },
+    "narrow_16_col": { "kernel": "XmxGemmNarrowKernel", "lines": "787-852", "rows": 16, "cols": 16, "RB": 2, "KB": 4, "input_tiles_per_load": 4 },
+    "fallback": { "kernel": "SpmdGemmKernel", "first_line": 854, "rows": 8, "cols": 4 },
+    "bits": "Both XMX kernels run the same chain of DPAS steps for every output, so their results are bit-identical (lines 581-583, 799).",
+    "examples": "M=151 N=2048 is 320 threads: 16 columns. M=304 N=4096 is 1280 threads: 32 columns. M=304 N=32 is 10 threads: 16 columns.",
+    "grid": "gemm_grid(), lines 564-579",
+    "grf": "128 (lines 621-630)"
+  },
+  "l0_256grf_siblings": {
+    "note": "Two optional kernels with 256 registers per thread, launched through Level Zero directly. Both headers are experimental and outside the 128-GRF contract of this manifest. When a runner launches nothing, the caller uses the kernel of xe2_video_ops.hpp.",
+    "ordering_constraint": {
+      "queue": "The SYCL queue must be in-order and backed by an immediate command list. Otherwise the runner refuses it.",
+      "launch": "Launches go onto that immediate command list without events, so they are ordered only against SYCL kernels.",
+      "rule": "After a launch, submit a SYCL kernel before the next SYCL copy or wait, or call drain(). A SYCL copy or wait right after a launch may not wait for it.",
+      "threads": "One runner per queue, used by the one thread that submits to that queue.",
+      "errors": "A driver error is latched: failed() stays true. Do not fall back to another kernel after that.",
+      "source": "lines 12-17 of both headers"
+    },
+    "xe2_video_l0_gemm": {
+      "file": "arcane/include/kernels/video/xe2_video_l0_gemm.hpp",
+      "status": "experimental",
+      "grf": 256,
+      "build_option": "-ze-opt-large-register-file (line 234)",
+      "consumers": ["ltx25", "minimax_h3"],
+      "shapes": "lines 48-54: M >= 64, N >= 256, K >= 256, K % 32 == 0; row-major weights from M >= 304, N >= 4096, K >= 4096; packed weights from M >= 1024, N >= 4096, K >= 8192",
+      "alignment": "A, weights and C 64 bytes; bias 16 bytes"
+    },
+    "xe2_video_l0_fa2": {
+      "file": "arcane/include/kernels/video/xe2_video_l0_fa2.hpp",
+      "status": "experimental",
+      "grf": 256,
+      "build_option": "-ze-opt-large-register-file (line 219)",
+      "consumers": ["minimax_h3"],
+      "shapes": "lines 46-50: head_dim 128, 8 query rows per thread, 96 key rows per step",
+      "alignment": "Q, K, V and O 64 bytes; O must not overlap Q, K or V"
+    }
+  },
   "workload_buckets": [
     "stage_a_video_M304",
     "stage_b_video_M1216",
@@ -130,7 +207,7 @@
     "minimax_h3_packed_M19348": { "M": 19348, "K": 5376, "N_projections": [21504, 28672], "K_down_projections": [7168, 14336], "attn_hd": 128, "attn_heads": 56 }
   },
   "downstream_compute_oracle_bindings": {
-    "note": "Mode 1 GPU primitives and the synthetic 84-tensor block are BOUNDED against Track A pure-CPU reference helpers (xe2_video_ops.hpp cpu_* and ltx25_dit.hpp run_av_block_cpu_ref). Mode 2 real Block 0 qualifies repeatability, finiteness, VmHWM, and tensor/byte counts (full real-weight PyTorch numerical parity is deferred to the Wave-55 end-to-end gate). Native BF16 XMX GEMM and FA2 are never labeled lossless. Bitwise EXACT is asserted separately for repeat determinism.",
+    "note": "Mode 1 GPU primitives and the synthetic 84-tensor block are BOUNDED against Track A pure-CPU reference helpers (xe2_video_ops.hpp cpu_* and ltx25_dit.hpp run_av_block_cpu_ref). Mode 2 real Block 0 qualifies repeatability, finiteness, VmHWM, and tensor/byte counts (numeric parity with PyTorch on real weights was deferred to the Wave-55 end-to-end gate and is still open, see real_weight_parity). Native BF16 XMX GEMM and FA2 are never labeled lossless. Bitwise EXACT is asserted separately for repeat determinism.",
     "bf16_xmx_gemm": {
       "mode": "BOUNDED",
       "oracle_id": "xe2_video_ops_cpu_bf16_gemm_fp32_accum",
@@ -205,7 +282,7 @@
       "rel_l2_bound": 0.01,
       "max_abs_bound": 0.05,
       "task_gate_id": "ltx25_synthetic_84_tensor_cpu_golden_and_real_block_0_repeat_gate",
-      "real_weight_mode2_scope": "real_weight_repeatability_and_finiteness (full real-weight PyTorch numerical parity deferred to Wave-55 end-to-end gate)",
+      "real_weight_mode2_scope": "real_weight_repeatability_and_finiteness (numeric parity with PyTorch on real weights still open, see real_weight_parity)",
       "called_lossless": false,
       "repeat_parity": "EXACT bitwise SHA-256 equality across repeat invocations of the same GPU runner"
     },
@@ -215,7 +292,7 @@
       "rel_l2_bound": 0.01,
       "max_abs_bound": 0.05,
       "task_gate_id": "minimax_h3_m1_dit_block0_and_te_card4_gate",
-      "real_weight_mode2_scope": "real_weight_repeatability_and_finiteness (full real-weight parity deferred to Wave-60 end-to-end gate)",
+      "real_weight_mode2_scope": "real_weight_repeatability_and_finiteness (numeric parity with PyTorch on real weights still open, see real_weight_parity)",
       "called_lossless": false,
       "repeat_parity": "EXACT bitwise SHA-256 equality across repeat invocations of the same GPU runner"
     }

@@ -44,9 +44,20 @@ using clk = std::chrono::steady_clock;
 
 static constexpr uint64_t kKiB = 1024ull;
 static constexpr uint64_t kMiB = 1024ull * kKiB;
+static constexpr size_t kSinkSlots = 16384;  // >= max global work-item count of any kernel storing to a global sink
 
 #ifndef XE_CALIB_TARGET
 #define XE_CALIB_TARGET "unknown"
+#endif
+#ifndef XE_CALIB_COMPILER_VERSION
+#ifdef __clang_version__
+#define XE_CALIB_COMPILER_VERSION __clang_version__
+#else
+#define XE_CALIB_COMPILER_VERSION "unknown"
+#endif
+#endif
+#ifndef XE_CALIB_OCLOC_VERSION
+#define XE_CALIB_OCLOC_VERSION "unknown"
 #endif
 
 static double now_us(clk::time_point a, clk::time_point b) {
@@ -68,32 +79,49 @@ static double event_us(const sycl::event& e) {
     return 0.0;
 }
 
-// Tracks where timed samples came from so host fallback is explicit in JSON.
-struct TimingSource {
-    bool any_device = false;
-    bool any_host = false;
-    bool any_unavail = false;
-    const char* label() const {
-        if (any_unavail || (!any_device && !any_host)) return "unavailable";
-        if (any_host) return "host_fallback";
-        return "device";
-    }
-};
+// Collects device event-timestamp durations and host wall durations into strictly separate vectors.
+// They are NEVER mixed in one stats vector, and "device" is reported only when EVERY rep has a valid
+// device timestamp (zero dropped events and zero host-fallback substitutions).
+struct TimedSamples {
+    std::vector<double> dev_us;
+    std::vector<double> host_us;
+    size_t reps = 0;
 
-static double timed_us(const sycl::event& ev, clk::time_point t0, clk::time_point t1, TimingSource& src) {
-    const double dev_us = event_us(ev);
-    if (dev_us > 0.0 && std::isfinite(dev_us)) {
-        src.any_device = true;
-        return dev_us;
+    void add(const sycl::event& ev, clk::time_point t0, clk::time_point t1) {
+        ++reps;
+        const double d = event_us(ev);
+        const double h = now_us(t0, t1);
+        if (d > 0.0 && std::isfinite(d)) dev_us.push_back(d);
+        if (h > 0.0 && std::isfinite(h)) host_us.push_back(h);
     }
-    const double hus = now_us(t0, t1);
-    if (hus > 0.0 && std::isfinite(hus)) {
-        src.any_host = true;
-        return hus;
+    bool all_device() const { return reps > 0 && dev_us.size() == reps; }
+    bool dropped_device() const { return dev_us.size() != reps; }
+    const char* source() const {
+        if (all_device()) return "device";
+        if (!host_us.empty()) return "host_fallback";
+        return "unavailable";
     }
-    src.any_unavail = true;
-    return 0.0;
-}
+    template <class F>
+    static std::vector<double> project(const std::vector<double>& us, F fn) {
+        std::vector<double> out;
+        out.reserve(us.size());
+        for (double u : us) {
+            const double v = fn(u);
+            if (std::isfinite(v)) out.push_back(v);
+        }
+        return out;
+    }
+    template <class F>
+    std::vector<double> primary(F fn) const {
+        if (std::strcmp(source(), "device") == 0) return project(dev_us, fn);
+        if (std::strcmp(source(), "host_fallback") == 0) return project(host_us, fn);
+        return {};
+    }
+    template <class F>
+    std::vector<double> device_only(F fn) const { return project(dev_us, fn); }
+    template <class F>
+    std::vector<double> host_only(F fn) const { return project(host_us, fn); }
+};
 
 static std::string json_escape(const std::string& s) {
     std::string out;
@@ -227,10 +255,33 @@ struct VramReadKernel : EsimdProps {
         const size_t stride = it.get_global_range(0);
         es::simd<uint32_t, 64> acc = 0u;
         for (size_t i = gid; i < n_vec64; i += stride) {
-            acc ^= es::block_load<uint32_t, 64>(src + i * 64, props);
+            // Non-cancelling multiply-add accumulation (XOR across repeated data can cancel to zero).
+            acc = acc * 1664525u + es::block_load<uint32_t, 64>(src + i * 64, props);
         }
         uint32_t x = es::reduce<uint32_t>(acc, std::plus<>{});
-        if (x == 0xdeadbeefu) sink[gid & 63u] = x;
+        sink[gid] = x;  // unconditional, disjoint per-worker store (prevents DCE without 64-slot contention)
+    }
+};
+
+// Read-only cold-DRAM cache flush: reads a large high-entropy buffer with L2 allocation (L2::cached) so L2
+// lines of benchmark operands are evicted by demand loads rather than bypassed or overwritten. L1 streaming
+// hint avoids polluting L1. Non-cancelling multiply-add reduction defeats dead-code elimination.
+struct ColdDramFlushKernel : EsimdProps {
+    const uint32_t* src;
+    uint32_t* sink;
+    size_t n_vec64;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr auto props = es::properties{es::alignment<64>,
+                                              es::cache_hint_L1<es::cache_hint::streaming>,
+                                              es::cache_hint_L2<es::cache_hint::cached>};
+        const size_t gid = it.get_global_id(0);
+        const size_t stride = it.get_global_range(0);
+        es::simd<uint32_t, 64> acc = 0u;
+        for (size_t i = gid; i < n_vec64; i += stride) {
+            acc = acc * 1664525u + es::block_load<uint32_t, 64>(src + i * 64, props);
+        }
+        const uint32_t x = es::reduce<uint32_t>(acc, std::plus<>{});
+        sink[gid] = x;  // unconditional, disjoint per-worker store
     }
 };
 
@@ -315,11 +366,12 @@ struct CacheReadKernel : EsimdProps {
         es::simd<uint32_t, 64> acc = 0u;
         for (int r = 0; r < iters; ++r) {
             for (size_t idx = begin; idx < end; ++idx) {
-                acc ^= es::block_load<uint32_t, 64>(buf + idx * 64, props);
+                // Never XOR identical cached contents across iters (even iters would self-cancel to 0).
+                acc = acc * 1664525u + es::block_load<uint32_t, 64>(buf + idx * 64, props);
             }
         }
         uint32_t x = es::reduce<uint32_t>(acc, std::plus<>{});
-        if (x == 0xdeadbeefu) sink[gid & 63u] = x;
+        sink[gid] = x;  // unconditional, disjoint per-worker store (works for any iters parity)
     }
 };
 
@@ -391,10 +443,10 @@ struct SlmBwKernel : EsimdProps {
             es::simd<uint32_t, 64> r2 = es::slm_block_load<uint32_t, 64>(base + 512u, al);
             es::simd<uint32_t, 64> r3 = es::slm_block_load<uint32_t, 64>(base + 768u, al);
             uint32_t x = es::reduce<uint32_t>(r0 ^ r1 ^ r2 ^ r3 ^ a0 ^ a1 ^ a2 ^ a3, std::plus<>{});
-            if (x == 0xdeadbeefu) sink[it.get_global_id(0) & 63u] = x;
+            sink[it.get_global_id(0)] = x;
         } else {
             uint32_t x = es::reduce<uint32_t>(a0 ^ a1 ^ a2 ^ a3, std::plus<>{});
-            if (x == 0xdeadbeefu) sink[it.get_global_id(0) & 63u] = x;
+            sink[it.get_global_id(0)] = x;
         }
     }
 };
@@ -423,7 +475,7 @@ struct XmxFloatPeakKernel : EsimdProps {
         }
         float s = es::reduce<float>(c0, std::plus<>{}) + 3.0f * es::reduce<float>(c1, std::plus<>{})
                 + 5.0f * es::reduce<float>(c2, std::plus<>{}) + 7.0f * es::reduce<float>(c3, std::plus<>{});
-        if (s == -123456.0f) sink[it.get_global_id(0) & 63u] = s;
+        sink[it.get_global_id(0)] = s;
     }
 };
 
@@ -449,7 +501,7 @@ struct XmxInt8PeakKernel : EsimdProps {
                    ^ uint32_t(es::reduce<int32_t>(c1, std::plus<>{})) * 3u
                    ^ uint32_t(es::reduce<int32_t>(c2, std::plus<>{})) * 5u
                    ^ uint32_t(es::reduce<int32_t>(c3, std::plus<>{})) * 7u;
-        if (s == 0xdeadbeefu) sink[it.get_global_id(0) & 63u] = static_cast<int32_t>(s);
+        sink[it.get_global_id(0)] = static_cast<int32_t>(s);
     }
 };
 
@@ -478,7 +530,7 @@ struct VecFmaPeakKernel : EsimdProps {
             }
         }
         float s = float(es::reduce<float>(es::simd<float, 32>(a0 + a1 + a2 + a3), std::plus<>{}));
-        if (s == -123456.0f) sink[gid & 63u] = s;
+        sink[gid] = s;
     }
 };
 
@@ -1126,10 +1178,13 @@ static std::vector<sycl::device> enumerate_gpus() {
     return devs;
 }
 
-static void flush_l2(sycl::queue& q, uint32_t* flush_buf, size_t n_vec64) {
-    if (n_vec64 < 64) return;
-    q.parallel_for(sycl::nd_range<1>({n_vec64}, {64}),
-                   VramWriteKernel<true>{{}, flush_buf, n_vec64, 0x13579bdfu}).wait();
+// Read-only cold-DRAM flush sized well above L2 (~24 MiB on B70), never L2-uncached writes.
+static void flush_cold_dram(sycl::queue& q, const uint32_t* flush_src, uint32_t* sink, size_t flush_bytes) {
+    const size_t n_vec64 = flush_bytes / 256;
+    if (n_vec64 == 0) return;
+    const size_t grid = std::min<size_t>(16384, std::max<size_t>(64, (n_vec64 / 64) * 64));
+    q.parallel_for(sycl::nd_range<1>({grid}, {64}),
+                   ColdDramFlushKernel{{}, flush_src, sink, n_vec64}).wait();
 }
 
 // ============================================================================
@@ -1160,33 +1215,36 @@ static std::string run_vram_bw(sycl::queue& q, const Options& opt, const WorkPla
         const size_t n_vec = bytes / 256;
         auto bench_bw = [&](const char* op, int byte_mult, auto launch_fn) {
             for (int w = 0; w < warmups; ++w) launch_fn().wait();
-            std::vector<double> gbps, ms_gpu, ms_host;
-            TimingSource tsrc;
+            TimedSamples ts;
             for (int r = 0; r < reps; ++r) {
                 auto t0 = clk::now();
                 auto ev = launch_fn();
                 ev.wait();
-                auto t1 = clk::now();
-                double hus = now_us(t0, t1);
-                double us = timed_us(ev, t0, t1, tsrc);
-                if (us > 0.0 && std::isfinite(us)) {
-                    ms_gpu.push_back(us / 1000.0);
-                    if (hus > 0.0) ms_host.push_back(hus / 1000.0);
-                    gbps.push_back(double(bytes * byte_mult) / (us * 1000.0));
-                }
+                ts.add(ev, t0, clk::now());
             }
+            const double total_bytes = double(bytes) * double(byte_mult);
+            const auto gbps_of = [total_bytes](double us) { return total_bytes / (us * 1000.0); };
+            const auto ms_of = [](double us) { return us / 1000.0; };
+            const auto prim_gbps = ts.primary(gbps_of);
+            auto st = compute_stats(prim_gbps);
+            const auto gpu_st = compute_stats(ts.device_only(ms_of));  // device timestamps ONLY
+            const auto host_st = compute_stats(ts.host_only(ms_of));   // host wall time ONLY
+            const auto host_gbps_st = compute_stats(ts.host_only(gbps_of));
+            const char* src = ts.source();
             if (!first) js << ",\n";
             first = false;
-            auto st = compute_stats(gbps);
             js << "    {\"op\": \"" << op << "\", \"size_mib\": " << mb
                << ", \"byte_mult\": " << byte_mult
-               << ", \"profiling_source\": \"" << tsrc.label() << "\""
+               << ", \"profiling_source\": \"" << src << "\""
+               << ", \"sample_reps\": " << ts.reps
+               << ", \"dropped_device_samples\": " << (ts.reps - ts.dev_us.size())
                << ", \"gbps_stats\": " << fmt_stats(st, 2)
-               << ", \"gpu_ms_stats\": " << fmt_stats(compute_stats(ms_gpu), 4)
-               << ", \"host_ms_stats\": " << fmt_stats(compute_stats(ms_host), 4)
-               << ", \"raw_gbps\": " << fmt_vec(gbps, 2) << "}";
+               << ", \"gpu_ms_stats\": " << fmt_stats(gpu_st, 4)
+               << ", \"host_ms_stats\": " << fmt_stats(host_st, 4)
+               << ", \"host_gbps_stats\": " << fmt_stats(host_gbps_st, 2)
+               << ", \"raw_gbps\": " << fmt_vec(prim_gbps, 2) << "}";
             std::cout << "  " << op << " " << mb << " MiB: median=" << std::fixed << std::setprecision(2)
-                      << st.median << " GB/s (max=" << st.max << ")\n";
+                      << st.median << " GB/s (max=" << st.max << ", source=" << src << ")\n";
         };
         bench_bw("ro_streaming", 1, [&]() {
             return q.parallel_for(sycl::nd_range<1>({vram_grid}, {64}), VramReadKernel<true>{{}, buf.a, buf.sink_u32, n_vec});
@@ -1243,26 +1301,27 @@ static std::string run_cache_sweep(sycl::queue& q, const Options& opt, const Wor
                 return q.parallel_for(sycl::nd_range<1>({grid}, {64}), CacheRwKernel{{}, buf.c, n_vec, iters});
             };
             for (int w = 0; w < warmups; ++w) run_one().wait();
-            std::vector<double> gbps;
-            const double mult = is_ro ? 1.0 : 2.0;
-            TimingSource tsrc;
+            const double traffic = total_bytes * (is_ro ? 1.0 : 2.0);
+            const auto gbps_of = [traffic](double us) { return traffic / (us * 1000.0); };
+            TimedSamples ts;
             for (int r = 0; r < reps; ++r) {
                 auto t0 = clk::now();
                 auto ev = run_one();
                 ev.wait();
-                double us = timed_us(ev, t0, clk::now(), tsrc);
-                if (us > 0.0 && std::isfinite(us)) {
-                    gbps.push_back((total_bytes * mult) / (us * 1000.0));
-                }
+                ts.add(ev, t0, clk::now());
             }
-            auto st = compute_stats(gbps);
+            const auto prim = ts.primary(gbps_of);
+            auto st = compute_stats(prim);
             if (!first) js << ",\n";
             first = false;
             js << "    {\"mode\": \"" << mode << "\", \"ws_bytes\": " << ws
                << ", \"grid\": " << grid << ", \"active_workers\": " << active_workers << ", \"iters\": " << iters
-               << ", \"profiling_source\": \"" << tsrc.label() << "\""
+               << ", \"profiling_source\": \"" << ts.source() << "\""
+               << ", \"dropped_device_samples\": " << (ts.reps - ts.dev_us.size())
                << ", \"gbps_stats\": " << fmt_stats(st, 2)
-               << ", \"raw_gbps\": " << fmt_vec(gbps, 2) << "}";
+               << ", \"device_gbps_stats\": " << fmt_stats(compute_stats(ts.device_only(gbps_of)), 2)
+               << ", \"host_gbps_stats\": " << fmt_stats(compute_stats(ts.host_only(gbps_of)), 2)
+               << ", \"raw_gbps\": " << fmt_vec(prim, 2) << "}";
             std::cout << "  cache " << mode << " " << (ws >= (1ull<<20) ? std::to_string(ws>>20) + "M" : std::to_string(ws>>10) + "K")
                       << ": median=" << std::fixed << std::setprecision(1) << st.median << " GB/s\n";
         }
@@ -1297,23 +1356,24 @@ static std::string run_slm_bw(sycl::queue& q, const Options& opt, size_t lmem_by
             return q.parallel_for(sycl::nd_range<1>({wgs * local}, {local}), SlmBwKernel<true>{{}, buf.sink_u32, iters});
         };
         for (int w = 0; w < warmups; ++w) run_slm().wait();
-        std::vector<double> tbps;
-        TimingSource tsrc;
+        const auto tbps_of = [bytes](double us) { return bytes / (us * 1e6); };
+        TimedSamples ts;
         for (int r = 0; r < reps; ++r) {
             auto t0 = clk::now();
             auto ev = run_slm();
             ev.wait();
-            double us = timed_us(ev, t0, clk::now(), tsrc);
-            if (us > 0.0 && std::isfinite(us)) {
-                tbps.push_back(bytes / (us * 1e6));
-            }
+            ts.add(ev, t0, clk::now());
         }
-        auto st = compute_stats(tbps);
+        const auto prim = ts.primary(tbps_of);
+        auto st = compute_stats(prim);
         if (!first) js << ",\n";
         first = false;
-        js << "    {\"mode\": \"" << mode << "\", \"profiling_source\": \"" << tsrc.label() << "\""
+        js << "    {\"mode\": \"" << mode << "\", \"profiling_source\": \"" << ts.source() << "\""
+           << ", \"dropped_device_samples\": " << (ts.reps - ts.dev_us.size())
            << ", \"tbps_stats\": " << fmt_stats(st, 3)
-           << ", \"raw_tbps\": " << fmt_vec(tbps, 3) << "}";
+           << ", \"device_tbps_stats\": " << fmt_stats(compute_stats(ts.device_only(tbps_of)), 3)
+           << ", \"host_tbps_stats\": " << fmt_stats(compute_stats(ts.host_only(tbps_of)), 3)
+           << ", \"raw_tbps\": " << fmt_vec(prim, 3) << "}";
         std::cout << "  slm " << mode << ": median=" << std::fixed << std::setprecision(2) << st.median << " TB/s\n";
     }
     js << "\n  ]";
@@ -1389,10 +1449,22 @@ static std::string run_launch_sync(sycl::queue& q, const Options& opt) {
                 }
             }
         }
+        const size_t expected_dur = size_t(n) * size_t(burst_reps);
+        const size_t expected_gap = size_t(n > 1 ? n - 1 : 0) * size_t(burst_reps);
+        const bool dur_ok = gpu_dur.size() == expected_dur && expected_dur > 0;
+        const bool gap_ok = gpu_gap.size() == expected_gap;
+        // "device" ONLY when no burst timestamp was dropped for either duration or inter-kernel gap.
+        const char* src = (dur_ok && gap_ok) ? "device" : "unavailable";
         if (!first) js << ",\n";
         first = false;
         js << "      {\"n\": " << n
-           << ", \"profiling_source\": \"" << (gpu_dur.empty() ? "unavailable" : "device") << "\""
+           << ", \"profiling_source\": \"" << src << "\""
+           << ", \"gpu_kernel_dur_profiling_source\": \"" << (dur_ok ? "device" : "unavailable") << "\""
+           << ", \"gpu_inter_kernel_gap_profiling_source\": \"" << (gap_ok ? "device" : "unavailable") << "\""
+           << ", \"expected_kernel_durations\": " << expected_dur
+           << ", \"valid_kernel_durations\": " << gpu_dur.size()
+           << ", \"expected_gaps\": " << expected_gap
+           << ", \"valid_gaps\": " << gpu_gap.size()
            << ", \"submit_us_per_k\": " << fmt_stats(compute_stats(submit_per_k), 3)
            << ", \"wall_us_per_k\": " << fmt_stats(compute_stats(wall_per_k), 3)
            << ", \"gpu_kernel_dur_us\": " << fmt_stats(compute_stats(gpu_dur), 3)
@@ -1403,6 +1475,87 @@ static std::string run_launch_sync(sycl::queue& q, const Options& opt) {
     }
     js << "\n    ]\n  }";
     return js.str();
+}
+
+// Deterministic SplitMix64 high-entropy fills (FlatCCS-incompressible, no uniform 0x3c/0x5a patterns).
+static uint64_t splitmix64(uint64_t& state) {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static void fill_host_prng(void* dst, size_t bytes, uint64_t seed) {
+    uint64_t s = seed ? seed : 1ull;
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t off = 0;
+    while (off + sizeof(uint64_t) <= bytes) {
+        const uint64_t v = splitmix64(s);
+        std::memcpy(p + off, &v, sizeof(v));
+        off += sizeof(uint64_t);
+    }
+    if (off < bytes) {
+        const uint64_t v = splitmix64(s);
+        std::memcpy(p + off, &v, bytes - off);
+    }
+}
+
+// Bounded finite floating-point operand fills for GEMM/GEMV: uniform values in (-1, 1), never NaN/Inf/subnormal.
+static float prng_unit_float(uint64_t& s) {
+    return float(splitmix64(s) >> 40) * (1.0f / 16777216.0f);  // [0, 1) from 24 random bits
+}
+
+static uint16_t float_to_bf16_rne(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+static void fill_device_uniform_f32(sycl::queue& q, void* dst, size_t count, uint64_t seed) {
+    if (!dst || count == 0) return;
+    const size_t chunk = std::min<size_t>(count, size_t(1) << 18);  // 1 MiB staging chunks
+    std::vector<float> staging(chunk);
+    uint64_t s = seed ? seed : 1ull;
+    for (size_t off = 0; off < count; off += chunk) {
+        const size_t n = std::min(chunk, count - off);
+        for (size_t i = 0; i < n; ++i) staging[i] = 2.0f * prng_unit_float(s) - 1.0f;
+        q.memcpy(static_cast<uint8_t*>(dst) + off * sizeof(float), staging.data(), n * sizeof(float)).wait();
+    }
+}
+
+static void fill_device_uniform_bf16(sycl::queue& q, void* dst, size_t count, uint64_t seed) {
+    if (!dst || count == 0) return;
+    const size_t chunk = std::min<size_t>(count, size_t(1) << 19);  // 1 MiB staging chunks
+    std::vector<uint16_t> staging(chunk);
+    uint64_t s = seed ? seed : 1ull;
+    for (size_t off = 0; off < count; off += chunk) {
+        const size_t n = std::min(chunk, count - off);
+        for (size_t i = 0; i < n; ++i) staging[i] = float_to_bf16_rne(2.0f * prng_unit_float(s) - 1.0f);
+        q.memcpy(static_cast<uint8_t*>(dst) + off * sizeof(uint16_t), staging.data(), n * sizeof(uint16_t)).wait();
+    }
+}
+
+// Dual BF16/FP16-safe weights: random sign, FP16 exponent e16 in [1,15] (normal FP16 in [2^-14, 2)), random mantissa.
+// Bit 14 is always 0 so BF16 exponent (e16<<3)|top3mant lies in [8,127] -> normal BF16 in (0, 2), never NaN/Inf/subnormal.
+static void fill_device_bounded_bf16_fp16(sycl::queue& q, void* dst, size_t bytes, uint64_t seed) {
+    if (!dst || bytes < sizeof(uint16_t)) return;
+    const size_t total_u16 = bytes / sizeof(uint16_t);
+    const size_t chunk = std::min<size_t>(total_u16, size_t(1) << 19);  // 1 MiB staging chunks
+    std::vector<uint16_t> staging(chunk);
+    uint64_t s = seed ? seed : 1ull;
+    for (size_t off = 0; off < total_u16; off += chunk) {
+        const size_t n = std::min(chunk, total_u16 - off);
+        for (size_t i = 0; i < n; i += 2) {
+            const uint64_t w = splitmix64(s);
+            for (size_t j = 0; j < 2 && i + j < n; ++j) {
+                const uint32_t r = static_cast<uint32_t>(j == 0 ? w : (w >> 32));
+                staging[i + j] = static_cast<uint16_t>(((r & 1u) << 15) | (((r >> 1) % 15u + 1u) << 10) |
+                                                       ((r >> 6) & 0x3ffu));
+            }
+        }
+        q.memcpy(static_cast<uint8_t*>(dst) + off * sizeof(uint16_t), staging.data(), n * sizeof(uint16_t)).wait();
+    }
 }
 
 static std::string run_pcie_transfer(sycl::queue& q, const Options& opt, const WorkPlan& plan,
@@ -1416,8 +1569,8 @@ static std::string run_pcie_transfer(sycl::queue& q, const Options& opt, const W
     QueueDrain drain_q_before_pinned_free{q};
     uint8_t* hp = static_cast<uint8_t*>(h_pinned.p);
     uint8_t* hg = static_cast<uint8_t*>(h_page.p);
-    std::memset(hp, 0x5a, max_pcie);
-    std::memset(hg, 0x3c, max_pcie);
+    fill_host_prng(hp, max_pcie, 0x5a5a123456789abcULL);
+    fill_host_prng(hg, max_pcie, 0x3c3c9876543210feULL);
     uint8_t* d_pcie = reinterpret_cast<uint8_t*>(buf.c);
 
     std::ostringstream js;
@@ -1469,7 +1622,7 @@ static std::string run_pcie_transfer(sycl::queue& q, const Options& opt, const W
         // Inner-scope drain guards run before h_pinned2 on unwind (both queues drained).
         QueueDrain drain_q_inner_before_free{q};
         QueueDrain drain_q2_inner_before_free{q2};
-        std::memset(h_pinned2.p, 0x77, max_bidir);
+        fill_host_prng(h_pinned2.p, max_bidir, 0x7777abcdef012345ULL);
         uint8_t* hp2 = static_cast<uint8_t*>(h_pinned2.p);
         uint8_t* d_pcie2 = reinterpret_cast<uint8_t*>(buf.b);
         const int reps = opt.quick ? 4 : 10;
@@ -1518,26 +1671,27 @@ static std::string run_compute_peaks(sycl::queue& q, const Options& opt, const S
         const int warmups = opt.quick ? 1 : 3;
         const int reps = opt.quick ? 4 : 10;
         for (int w = 0; w < warmups; ++w) fn().wait();
-        std::vector<double> tps;
-        TimingSource tsrc;
+        const double total_ops = ops_per_thread_iter * double(grid) * double(iters);
+        const auto rate_of = [total_ops](double us) { return total_ops / (us * 1e6); };
+        TimedSamples ts;
         for (int r = 0; r < reps; ++r) {
             auto t0 = clk::now();
             auto ev = fn();
             ev.wait();
-            double us = timed_us(ev, t0, clk::now(), tsrc);
-            double total_ops = ops_per_thread_iter * double(grid) * double(iters);
-            if (us > 0.0 && std::isfinite(us)) {
-                tps.push_back(total_ops / (us * 1e6));
-            }
+            ts.add(ev, t0, clk::now());
         }
-        auto st = compute_stats(tps);
+        const auto prim = ts.primary(rate_of);
+        auto st = compute_stats(prim);
         if (!first) js << ",\n";
         first = false;
         js << "    {\"name\": \"" << name << "\", \"unit\": \"" << unit
            << "\", \"grid\": " << grid << ", \"iters\": " << iters
-           << ", \"profiling_source\": \"" << tsrc.label() << "\""
+           << ", \"profiling_source\": \"" << ts.source() << "\""
+           << ", \"dropped_device_samples\": " << (ts.reps - ts.dev_us.size())
            << ", \"stats\": " << fmt_stats(st, 2)
-           << ", \"raw\": " << fmt_vec(tps, 2) << "}";
+           << ", \"device_stats\": " << fmt_stats(compute_stats(ts.device_only(rate_of)), 2)
+           << ", \"host_stats\": " << fmt_stats(compute_stats(ts.host_only(rate_of)), 2)
+           << ", \"raw\": " << fmt_vec(prim, 2) << "}";
         std::cout << "  peak " << name << ": median=" << std::fixed << std::setprecision(2)
                   << st.median << " " << unit << "\n";
     };
@@ -1597,31 +1751,34 @@ static std::string run_gemm_bf16(sycl::queue& q, const Options& opt, const WorkP
                                       Bf16GemmXmxKernel{{}, d_A, d_B, d_C, M, sh.N, sh.K});
             };
             for (int w = 0; w < warmups; ++w) run_g().wait();
-            std::vector<double> tfs, ms_v;
             const double flops = 2.0 * double(M) * double(sh.N) * double(sh.K);
             const double bytes = double(size_t(M) * size_t(sh.K) * 2 + size_t(sh.N) * size_t(sh.K) * 2 +
                                         size_t(M) * size_t(sh.N) * 4);
-            TimingSource tsrc;
+            const auto tfs_of = [flops](double us) { return flops / (us * 1e6); };
+            const auto ms_of = [](double us) { return us / 1000.0; };
+            TimedSamples ts;
             for (int r = 0; r < reps; ++r) {
                 auto t0 = clk::now();
                 auto ev = run_g();
                 ev.wait();
-                double us = timed_us(ev, t0, clk::now(), tsrc);
-                if (us > 0.0 && std::isfinite(us)) {
-                    ms_v.push_back(us / 1000.0);
-                    tfs.push_back(flops / (us * 1e6));
-                }
+                ts.add(ev, t0, clk::now());
             }
-            auto st = compute_stats(tfs);
+            // ms_stats and tfs_stats both come from the exact same single-domain sample set.
+            const auto ms_v = ts.primary(ms_of);
+            const auto tfs_v = ts.primary(tfs_of);
+            auto st = compute_stats(tfs_v);
             auto stm = compute_stats(ms_v);
-            double gbps_med = stm.median > 0 ? bytes / (stm.median * 1e6) : 0.0;
+            double gbps_med = (stm.n > 0 && stm.median > 0) ? bytes / (stm.median * 1e6) : 0.0;
             if (!first) js << ",\n";
             first = false;
             js << "    {\"shape\": \"" << sh.tag << "\", \"M\": " << M
                << ", \"N\": " << sh.N << ", \"K\": " << sh.K
-               << ", \"profiling_source\": \"" << tsrc.label() << "\""
+               << ", \"profiling_source\": \"" << ts.source() << "\""
+               << ", \"dropped_device_samples\": " << (ts.reps - ts.dev_us.size())
                << ", \"tfs_stats\": " << fmt_stats(st, 2)
                << ", \"ms_stats\": " << fmt_stats(stm, 4)
+               << ", \"device_ms_stats\": " << fmt_stats(compute_stats(ts.device_only(ms_of)), 4)
+               << ", \"host_ms_stats\": " << fmt_stats(compute_stats(ts.host_only(ms_of)), 4)
                << ", \"eff_gbps_median\": " << std::fixed << std::setprecision(1) << gbps_med
                << ", \"raw_ms\": " << fmt_vec(ms_v, 4) << "}";
             std::cout << "  gemm bf16 " << sh.tag << " M=" << M << ": " << std::fixed << std::setprecision(2)
@@ -1638,40 +1795,50 @@ static std::string run_gemv_m1(sycl::queue& q, const Options& opt, const WorkPla
     std::cout << "[gemv] gemv_m1...\n";
     const int warmups = opt.quick ? 2 : 3;
     const int reps = opt.quick ? 4 : 10;
-    const size_t flush_bytes = std::min<size_t>(plan.buf_bytes, 128ull << 20);
-    const size_t flush_vecs = flush_bytes / 256;
+    // buf.b is disjoint from GEMV's weight source buf.a and activation d_x: reading it cold evicts L2
+    // without dirtying or touching the timed GEMV operands. Only >= 32 MiB (above B70's ~24 MiB L2) may
+    // be reported as read_only_cold_dram; smaller flush buffers mark the cold flush explicitly unavailable.
+    constexpr size_t kMinColdFlushBytes = 32ull << 20;
+    const size_t flush_bytes = std::min<size_t>(plan.buf_bytes, 256ull << 20);
+    const bool cold_flush_ok = flush_bytes >= kMinColdFlushBytes;
+    const char* flush_mode = cold_flush_ok ? "read_only_cold_dram" : "unavailable";
     std::ostringstream js;
     js << "[\n";
     bool first = true;
     for (const auto& sh : plan.shapes) {
         const size_t g = ((size_t(sh.N) + 63) / 64) * 64;
         auto run_gemv = [&](const char* dt, auto fn, size_t wbytes) {
-            for (int w = 0; w < warmups; ++w) { flush_l2(q, buf.c, flush_vecs); fn().wait(); }
-            std::vector<double> gbps_v, us_v;
+            for (int w = 0; w < warmups; ++w) {
+                if (cold_flush_ok) flush_cold_dram(q, buf.b, buf.sink_u32, flush_bytes);
+                fn().wait();
+            }
             const double bytes = double(size_t(sh.N) * size_t(sh.K) * wbytes);
-            TimingSource tsrc;
+            const auto gbps_of = [bytes](double us) { return bytes / (us * 1000.0); };
+            const auto us_of = [](double us) { return us; };
+            TimedSamples ts;
             for (int r = 0; r < reps; ++r) {
-                flush_l2(q, buf.c, flush_vecs);
+                if (cold_flush_ok) flush_cold_dram(q, buf.b, buf.sink_u32, flush_bytes);
                 auto t0 = clk::now();
                 auto ev = fn();
                 ev.wait();
-                double us = timed_us(ev, t0, clk::now(), tsrc);
-                if (us > 0.0 && std::isfinite(us)) {
-                    us_v.push_back(us);
-                    gbps_v.push_back(bytes / (us * 1000.0));
-                }
+                ts.add(ev, t0, clk::now());
             }
-            auto st = compute_stats(gbps_v);
+            const auto us_v = ts.primary(us_of);
+            auto st = compute_stats(ts.primary(gbps_of));
             if (!first) js << ",\n";
             first = false;
             js << "    {\"dtype\": \"" << dt << "\", \"shape\": \"" << sh.tag
                << "\", \"N\": " << sh.N << ", \"K\": " << sh.K
-               << ", \"profiling_source\": \"" << tsrc.label() << "\""
+               << ", \"profiling_source\": \"" << ts.source() << "\""
+               << ", \"dropped_device_samples\": " << (ts.reps - ts.dev_us.size())
+               << ", \"flush_mode\": \"" << flush_mode << "\", \"flush_bytes\": " << flush_bytes
                << ", \"gbps_stats\": " << fmt_stats(st, 2)
                << ", \"us_stats\": " << fmt_stats(compute_stats(us_v), 2)
+               << ", \"device_us_stats\": " << fmt_stats(compute_stats(ts.device_only(us_of)), 2)
+               << ", \"host_us_stats\": " << fmt_stats(compute_stats(ts.host_only(us_of)), 2)
                << ", \"raw_us\": " << fmt_vec(us_v, 2) << "}";
             std::cout << "  gemv " << dt << " " << sh.tag << ": " << std::fixed << std::setprecision(1)
-                      << st.median << " GB/s (" << compute_stats(us_v).median << " us)\n";
+                      << st.median << " GB/s (" << compute_stats(us_v).median << " us, source=" << ts.source() << ")\n";
         };
         run_gemv("bf16", [&]() {
             return q.parallel_for(sycl::nd_range<1>({g}, {64}), GemvM1Kernel<bf16>{{}, reinterpret_cast<const bf16*>(buf.a), d_x, d_y, sh.N, sh.K});
@@ -1751,9 +1918,9 @@ int main(int argc, char** argv) {
         DevAlloc dbuf_a(plan.buf_bytes, 4096, q);
         DevAlloc dbuf_b(plan.buf_bytes, 4096, q);
         DevAlloc dbuf_c(plan.buf_bytes, 4096, q);
-        DevAlloc dsink_u32(64 * sizeof(uint32_t), 64, q);
-        DevAlloc dsink_f32(64 * sizeof(float), 64, q);
-        DevAlloc dsink_i32(64 * sizeof(int32_t), 64, q);
+        DevAlloc dsink_u32(kSinkSlots * sizeof(uint32_t), 64, q);
+        DevAlloc dsink_f32(kSinkSlots * sizeof(float), 64, q);
+        DevAlloc dsink_i32(kSinkSlots * sizeof(int32_t), 64, q);
         DevAlloc dseed_f32(64 * sizeof(float), 64, q);
         DevAlloc d_A(plan.dA_bytes > 0 ? plan.dA_bytes : 256, 64, q);
         DevAlloc d_C(plan.dC_bytes > 0 ? plan.dC_bytes : 256, 64, q);
@@ -1783,19 +1950,30 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 64; ++i) h_seeds[static_cast<size_t>(i)] = 1.0f + 0.001f * float(i);
         q.memcpy(buf.seed_f32, h_seeds.data(), 64 * sizeof(float)).wait();
 
-        if (plan.dA_bytes > 0) {
-            q.memset(d_A.p, 0x3c, plan.dA_bytes).wait();
-        }
-        if (plan.dX_bytes > 0) {
-            q.memset(d_x.p, 0x3c, plan.dX_bytes).wait();
-        }
-
         const std::string s_vram = run_vram_bw(q, opt, plan, buf);
         const std::string s_cache = run_cache_sweep(q, opt, plan, buf);
         const std::string s_slm = run_slm_bw(q, opt, lmem_bytes, max_wg, buf);
         const std::string s_launch = run_launch_sync(q, opt);
         const std::string s_pcie = run_pcie_transfer(q, opt, plan, buf);
         const std::string s_compute = run_compute_peaks(q, opt, buf);
+
+        // Bounded finite GEMM/GEMV operands (uniform (-1,1) FP32/BF16, dual BF16/FP16 normal weights):
+        // never raw random float bits (NaN/Inf/subnormal spikes). Raw bandwidth buffers above keep
+        // unrestricted SplitMix64/lowbias32 PRNG bytes, so input_fill=high_entropy_prng stays truthful.
+        if (opt.sec_gemm && plan.dA_bytes > 0) {
+            fill_device_uniform_bf16(q, d_A.p, plan.dA_bytes / sizeof(bf16), 0xd14a55aa55aaULL);
+        }
+        if (opt.sec_gemv && plan.dX_bytes > 0) {
+            fill_device_uniform_f32(q, d_x.p, plan.dX_bytes / sizeof(float), 0x5eedc0ffee123456ULL);
+        }
+        if ((opt.sec_gemm || opt.sec_gemv) && !plan.shapes.empty()) {
+            size_t max_w_bytes = 0;
+            for (const auto& sh : plan.shapes)
+                max_w_bytes = std::max(max_w_bytes, size_t(sh.N) * size_t(sh.K) * sizeof(bf16));
+            fill_device_bounded_bf16_fp16(q, buf.a, std::min(max_w_bytes, plan.buf_bytes),
+                                          0x4f1d2b3c4a596877ULL);
+        }
+
         const std::string s_gemm = run_gemm_bf16(q, opt, plan, buf,
                                                 static_cast<bf16*>(d_A.p), static_cast<float*>(d_C.p));
         const std::string s_gemv = run_gemv_m1(q, opt, plan, buf,
@@ -1813,12 +1991,27 @@ int main(int argc, char** argv) {
         js << "  \"max_vram_mib\": " << plan.budget_mib << ",\n";
         js << "  \"max_pcie_mib\": " << plan.pcie_max_mib << ",\n";
         js << "  \"aot_target\": \"" << json_escape(XE_CALIB_TARGET) << "\",\n";
+        js << "  \"compiler_version\": \"" << json_escape(XE_CALIB_COMPILER_VERSION) << "\",\n";
+        js << "  \"ocloc_version\": \"" << json_escape(XE_CALIB_OCLOC_VERSION) << "\",\n";
+        js << "  \"compatible_profiles\": [\"xe-calib.v1\", \"ikc.hw-profile.v1\"],\n";
+        js << "  \"input_fill\": \"high_entropy_prng\",\n";
+        js << "  \"write_fill\": \"high_entropy_prng_lowbias32\",\n";
+        const bool cold_flush_ok_top = opt.sec_gemv && std::min<size_t>(plan.buf_bytes, 256ull << 20) >= (32ull << 20);
+        js << "  \"flush_mode\": \"" << (cold_flush_ok_top ? "read_only_cold_dram" : "unavailable") << "\",\n";
+        js << "  \"gemm_gemv_operand_fill\": \"bounded_finite_activations_pm1_weights_pm2\",\n";
+        js << "  \"hw_profile\": {\n";
+        js << "    \"schema\": \"ikc.hw-profile.v1\",\n";
+        js << "    \"compiler_version\": \"" << json_escape(XE_CALIB_COMPILER_VERSION) << "\",\n";
+        js << "    \"ocloc_version\": \"" << json_escape(XE_CALIB_OCLOC_VERSION) << "\",\n";
+        js << "    \"driver_version\": \"" << json_escape(driver_ver) << "\",\n";
+        js << "    \"aot_target\": \"" << json_escape(XE_CALIB_TARGET) << "\"\n";
+        js << "  },\n";
         js << "  \"memory_plan\": {\n";
         js << "    \"gmem_quarter_mib\": " << ((gmem_bytes / 4) >> 20) << ",\n";
         js << "    \"max_vram_mib_requested\": " << opt.max_vram_mib_arg << ",\n";
         js << "    \"max_pcie_mib_requested\": " << opt.max_pcie_mib_arg << ",\n";
         js << "    \"shared_buffer_mib\": " << (plan.buf_bytes >> 20) << ",\n";
-        const size_t dev_alloc_total = 3 * plan.buf_bytes + 4 * 256
+        const size_t dev_alloc_total = 3 * plan.buf_bytes + (3 * kSinkSlots + 64) * sizeof(uint32_t)
             + std::max<size_t>(plan.dA_bytes, 256) + std::max<size_t>(plan.dC_bytes, 256)
             + std::max<size_t>(plan.dX_bytes, 256) + std::max<size_t>(plan.dY_bytes, 256);
         js << "    \"total_device_alloc_bytes\": " << dev_alloc_total << ",\n";

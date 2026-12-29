@@ -55,6 +55,12 @@ JOBS=$((10#$JOBS))
 export MAKEFLAGS="-j$JOBS"
 export CMAKE_BUILD_PARALLEL_LEVEL="$JOBS"
 
+# Invalidate any stale .zeinfo.json next to ${OUT} BEFORE compiler discovery, NEO setup or any compile,
+# so an early failure can never leave a previous probe report masquerading as this build's result.
+OUT_DIR="$(dirname "$OUT")"
+mkdir -p "$OUT_DIR"
+rm -f "${OUT}.zeinfo.json"
+
 # Ensure icpx is discoverable without requiring a login shell.
 if ! command -v icpx >/dev/null 2>&1 && [[ -x /opt/intel/oneapi/compiler/latest/bin/icpx ]]; then
   export PATH="/opt/intel/oneapi/compiler/latest/bin:$PATH"
@@ -73,8 +79,6 @@ if [[ -z "${TMPDIR:-}" && -d /mnt/fast-ai && -w /mnt/fast-ai ]]; then
   fi
 fi
 
-OUT_DIR="$(dirname "$OUT")"
-mkdir -p "$OUT_DIR"
 TMP_OUT="${OUT}.build.$$"
 ZEINFO_TMP="${TMP_OUT}.zeinfo.json"
 BUILD_LOG="${TMP_OUT}.build.log"
@@ -122,6 +126,10 @@ if [[ "$TARGET" != spir64 ]]; then
     echo "ERROR: ocloc --version failed: $OCLOC_VERSION_OUT" >&2
     exit 1
   fi
+  # Normalize CRLF (and any lone CR) before extracting line 1 for both the version gate and JSON recording.
+  OCLOC_VERSION_OUT="${OCLOC_VERSION_OUT//$'\r\n'/$'\n'}"
+  OCLOC_VERSION_OUT="${OCLOC_VERSION_OUT//$'\r'/$'\n'}"
+  OCLOC_VERSION_LINE="${OCLOC_VERSION_OUT%%$'\n'*}"
   printf '%s\n' "$OCLOC_VERSION_OUT"
   if printf '%s\n' "$OCLOC_VERSION_OUT" | grep -E 'Spill memory used|spilled around' >/dev/null; then
     echo "ERROR: ocloc output reports spill memory usage" >&2
@@ -132,12 +140,31 @@ if [[ "$TARGET" != spir64 ]]; then
       echo "ERROR: resolved ocloc '$OCLOC_BIN' is not the staged NEO wrapper" >&2
       exit 1
     fi
-    if ! [[ "$OCLOC_VERSION_OUT" =~ (^|[[:space:]])26\.44(\.|[[:space:]]|$) ]]; then
-      echo "ERROR: B70_USE_NEO2644_OCLOC=1 requires ocloc version 26.44*, got: $OCLOC_VERSION_OUT" >&2
+  fi
+  if [[ "$NEO_OCLOC_ACTIVE" == "1" || "$TARGET" == "bmg_g21" ]]; then
+    # Validate the exact actual version line recorded in JSON — never a later warning mentioning 26.44.
+    if ! [[ "$OCLOC_VERSION_LINE" =~ ^(ocloc[[:space:]]+version[[:space:]]+|ocloc[[:space:]]+|v)?26\.44(\.[0-9]+)*([[:space:]]|$) ]]; then
+      if [[ "$TARGET" == "bmg_g21" ]]; then
+        echo "ERROR: target bmg_g21 requires ocloc 26.44* (system ocloc 26.22 segfaulted on G21 AOT linking). Use B70_USE_NEO2644_OCLOC=1 (or stage NEO 26.44 on PATH). Version line: $OCLOC_VERSION_LINE" >&2
+      else
+        echo "ERROR: B70_USE_NEO2644_OCLOC=1 requires ocloc version 26.44*, version line: $OCLOC_VERSION_LINE" >&2
+      fi
       exit 1
     fi
   fi
+else
+  OCLOC_VERSION_LINE="spir64-jit-driver"
 fi
+
+# Record exact compiler and ocloc version strings in the calibration JSON (compiler_version / ocloc_version).
+CXX_VERSION_OUT="$("$CXX_BIN" --version 2>&1 || true)"
+CXX_VERSION_OUT="${CXX_VERSION_OUT//$'\r\n'/$'\n'}"
+CXX_VERSION_OUT="${CXX_VERSION_OUT//$'\r'/$'\n'}"
+CXX_VERSION_LINE="${CXX_VERSION_OUT%%$'\n'*}"
+[[ -n "$CXX_VERSION_LINE" ]] || CXX_VERSION_LINE="unknown"
+esc_cpp() { local s="$1"; s="${s//$'\r'/}"; s="${s//$'\n'/}"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; printf '%s' "$s"; }
+CXX_VERSION_DEF="$(esc_cpp "$CXX_VERSION_LINE")"
+OCLOC_VERSION_DEF="$(esc_cpp "$OCLOC_VERSION_LINE")"
 
 FLAGS=(
   -fsycl -O2 -std=c++20
@@ -146,6 +173,8 @@ FLAGS=(
   -foffload-fp32-prec-div -foffload-fp32-prec-sqrt
   -Wno-overriding-option
   "-DXE_CALIB_TARGET=\"$TARGET\""
+  "-DXE_CALIB_COMPILER_VERSION=\"$CXX_VERSION_DEF\""
+  "-DXE_CALIB_OCLOC_VERSION=\"$OCLOC_VERSION_DEF\""
   "-fsycl-targets=$SYCL_TARGET"
 )
 
@@ -189,9 +218,15 @@ for name in ("spills", "private_kernels", "thread_buffer_kernels"):
 print(f"==> .ze_info gate: images={image_count} kernels={kernel_count} "
       f"spills=0 private=0 thread_buffer=0")
 PY
-  cp "$ZEINFO_TMP" "${OUT}.zeinfo.json"
+else
+  rm -f "$ZEINFO_TMP"
 fi
 
+# Stage executable permissions on the temp binary, publish the binary first, then publish .zeinfo.json LAST
+# so a new report is never observed next to a stale binary.
+chmod 0755 "$TMP_OUT"
 mv -f "$TMP_OUT" "$OUT"
-chmod +x "$OUT"
+if [[ "$TARGET" != spir64 ]]; then
+  mv -f "$ZEINFO_TMP" "${OUT}.zeinfo.json"
+fi
 echo "==> Built $OUT"

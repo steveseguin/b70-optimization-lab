@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT-0 OR Apache-2.0
 #pragma once
 // @status: experimental (synthetic operations, no model consumer yet; docs/intel-xe-kernel-blueprint.md, G4)
 //

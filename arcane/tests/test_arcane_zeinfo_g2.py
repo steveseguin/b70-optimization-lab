@@ -132,7 +132,7 @@ class ZeInfoG2Tests(unittest.TestCase):
         self.assertEqual(good_totals["thread_buffer_kernels"], swap_totals["thread_buffer_kernels"])
         self.assertEqual(good_totals["spills"], swap_totals["spills"])
 
-        manifest = {"targets": [{"name": "SharedK", "image_index": 1, "count": 1}]}
+        manifest = {"allow_unlisted": True, "targets": [{"name": "SharedK", "image_index": 1, "count": 1}]}
         b1, m1, l1 = self.write_case(good_bin, manifest)
         ok = self.run_strict(b1, m1, l1)
         self.assertEqual(ok["status"], "pass", ok)
@@ -158,7 +158,7 @@ class ZeInfoG2Tests(unittest.TestCase):
             elf_image([clean("LegacyKernel")]),
             elf_image([legacy_dirty("TargetKernel")]),
         )
-        dm = ["TargetKernel"]
+        dm = {"allow_unlisted": True, "targets": ["TargetKernel"]}
         _, md, ld = self.write_case(d_good, dm, log_name="ocloc-d.log")
         self.assertEqual(self.run_strict(self.tmp / "image.bin", md, ld)["status"], "pass")
         bswap, ms, ls = self.write_case(d_swap, dm, log_name="ocloc-ds.log")
@@ -194,7 +194,7 @@ class ZeInfoG2Tests(unittest.TestCase):
         self.assertIn("simd_size", dup_rows[0])
 
         # Targeting image 1 ignores legacy DupK in image 0 and UnrelatedLegacy in image 1.
-        m = {"targets": [{"name": "DupK", "image_index": 1}]}
+        m = {"allow_unlisted": True, "targets": [{"name": "DupK", "image_index": 1}]}
         b, mp, lp = self.write_case(blob, m)
         r = self.run_strict(b, mp, lp)
         self.assertEqual(r["status"], "pass", r)
@@ -334,6 +334,7 @@ class ZeInfoG2Tests(unittest.TestCase):
         b, mp, lp = self.write_case(blob, {"targets": [
             {"name": "K0", "image_index": 0, "count": 1},
             {"name": "K1"},
+            {"name": "Common", "image_index": 0},
             {"name": "Common", "image_index": 1, "multiplicity": 1},
         ]}, log_text="ocloc completed cleanly\n", ocloc_exit=0)
         r = self.run_strict(b, mp, lp, ocloc_exit=0)
@@ -345,7 +346,7 @@ class ZeInfoG2Tests(unittest.TestCase):
         self.assertEqual(r["failures"], [])
 
         # Other supported manifest shapes (mapping and list of names) also pass.
-        for idx, mdata in enumerate(({"K0": 1, "K1": 1}, ["K0", "K1"])):
+        for idx, mdata in enumerate(({"K0": 1, "K1": 1, "Common": 2}, ["K0", "K1", {"name": "Common", "count": 2}])):
             with self.subTest(manifest_shape=mdata):
                 _, mp2, lp2 = self.write_case(blob, mdata, log_name=f"ocloc-shape-{idx}.log")
                 self.assertEqual(self.run_strict(b, mp2, lp2)["status"], "pass")
@@ -420,7 +421,7 @@ class ZeInfoG2Tests(unittest.TestCase):
         r_base = ze.scan(bpath)
         self.assertEqual(set(r_base), {
             "sha256", "images", "kernels", "spills", "spill_kernels",
-            "private_kernels", "thread_buffer_kernels",
+            "private_kernels", "thread_buffer_kernels", "resource_kernels",
         })
         self.assertEqual(r_base["spills"], 1)
         self.assertEqual(ze.added_spills(r_base, r_base), [])
@@ -428,10 +429,10 @@ class ZeInfoG2Tests(unittest.TestCase):
         self.assertEqual(ze.added_spills(new_report, r_base), [])
         self.assertEqual(ze.added_spills(r_base, new_report), [("Spilled", 32, 0)])
 
-        # CLI default JSON has exact legacy schema and exit 0.
+        # CLI preserves the report on failure so a baseline can still be saved.
         p1 = subprocess.run([sys.executable, "-B", str(SCRIPT), str(bpath)],
                             capture_output=True, text=True, timeout=30)
-        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertEqual(p1.returncode, 1, p1.stderr)
         self.assertEqual(json.loads(p1.stdout), r_base)
 
         # CLI --baseline exit 0 when no new spills; exit 1 when a new/changed spill appears.

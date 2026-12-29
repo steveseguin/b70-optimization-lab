@@ -11,7 +11,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-SUPPORTED_SCHEMAS = {"xe-calib.v1", "b70-hw-calibration.v1"}
+SUPPORTED_SCHEMAS = {"xe-calib.v1", "b70-hw-calibration.v1", "ikc.hw-profile.v1"}
 
 OP_ORDER = [
     "ro_default",
@@ -25,7 +25,7 @@ OP_ORDER = [
 ]
 
 OP_NOTES = {
-    "ro_default": "Read-only, default cache hint; physical GDDR read ceiling reference",
+    "ro_default": "Read-only, default cache hint; physical GDDR read ceiling reference (at DRAM-resident size)",
     "ro_streaming": "Read-only, L1 streaming + L2 uncached hint",
     "wo_streaming": "Write-only streaming; physical DRAM write ceiling reference at DRAM-resident sizes",
     "wo_default": "L2 coalescing artifact (write-combining / dirty-line coalescing) — NOT a DRAM write ceiling",
@@ -35,9 +35,13 @@ OP_NOTES = {
     "sycl_memcpy_d2d": "SYCL runtime device-to-device memcpy",
 }
 
-# Above this working-set size we treat measurements as DRAM-resident rather than cache-sized.
-DRAM_RESIDENT_MIN_MIB = 64
+# Minimum working-set size treated as DRAM-resident for physical GDDR ceiling labels. B70 has ~24 MiB of L2
+# and still shows partial-L2 hits at 64 MiB (cyclic ~5,335 GB/s vs ~596.9 GB/s single-pass DRAM). 64 MiB is
+# therefore never labeled a physical GDDR read ceiling; require >= 128 MiB.
+DRAM_RESIDENT_MIN_MIB = 128
 PROFILING_SOURCES = ("device", "host_fallback", "unavailable")
+PRNG_INPUT_FILLS = ("high_entropy_prng", "high_entropy_prng_lowbias32")
+PRNG_WRITE_FILLS = ("high_entropy_prng_lowbias32", "high_entropy_prng")
 
 
 def is_num(val: Any) -> bool:
@@ -69,9 +73,11 @@ def stat_field(obj: Any, key: str) -> Any:
 
 
 def stat_text(st: Any, key: str = "median", prec: int = 2) -> str:
-    """Format one stats field; render empty (n<=0) or missing stats as 'unavailable'."""
-    if isinstance(st, dict) and is_int(st.get("n")) and st["n"] <= 0:
-        return "unavailable"
+    """Format one stats field; explicit n must be an int > 0 (rejects n=0.0, n=False, negative n) else unavailable."""
+    if isinstance(st, dict) and "n" in st:
+        n = st["n"]
+        if not is_int(n) or n <= 0:
+            return "unavailable"
     val = st.get(key) if isinstance(st, dict) else (st if key == "median" else None)
     out = fnum(val, prec)
     if out == "-" and isinstance(st, dict):
@@ -137,16 +143,34 @@ def has_positive_n(st: Any) -> bool:
     return True
 
 
+def has_dropped_device_samples(row: Any) -> bool:
+    """True when a row reports positive drops or an explicit drop count that is not exact int 0 (rejects 1.0/bool/str)."""
+    if not isinstance(row, dict):
+        return False
+    for key in ("dropped_device_samples", "dropped_device_count"):
+        if key in row:
+            v = row[key]
+            if not is_int(v) or v != 0:
+                return True
+    return False
+
+
 def row_stat_text(row: dict[str, Any], st: Any, key: str = "median", prec: int = 2) -> str:
-    """Format a stat belonging to a timed row, suppressing unavailable / n=0 placeholders."""
-    if profiling_source_of(row) == "unavailable" or not has_positive_n(st):
+    """Format a stat belonging to a timed row, suppressing unavailable / n=0 / mixed-domain placeholders."""
+    src = profiling_source_of(row)
+    if src == "unavailable" or not has_positive_n(st):
+        return "unavailable"
+    # A row tagged "device" that reports dropped device samples is not a clean device-timestamped measurement.
+    if src == "device" and has_dropped_device_samples(row):
         return "unavailable"
     return stat_text(st, key, prec)
 
 
 def is_device_measured_row(row: dict[str, Any], st: Any) -> bool:
-    """True only for device-timestamped rows with samples and a finite numeric median."""
-    if profiling_source_of(row) != "device" or not has_positive_n(st):
+    """True only for device-timestamped rows with explicit n>0, no dropped device samples and positive median."""
+    if profiling_source_of(row) != "device" or has_dropped_device_samples(row):
+        return False
+    if not (isinstance(st, dict) and is_int(st.get("n")) and st["n"] > 0):
         return False
     m = med(st)
     if not (is_num(m) and float(m) > 0.0):
@@ -156,7 +180,8 @@ def is_device_measured_row(row: dict[str, Any], st: Any) -> bool:
 
 def gemm_eff_gbps_text(row: dict[str, Any]) -> str:
     """Derived GEMM effective GB/s is unavailable unless n>0 and latency/throughput are positive and valid."""
-    if profiling_source_of(row) == "unavailable":
+    src = profiling_source_of(row)
+    if src == "unavailable" or (src == "device" and has_dropped_device_samples(row)):
         return "unavailable"
     ms_st = row.get("ms_stats")
     tfs_st = row.get("tfs_stats")
@@ -188,11 +213,28 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
         title = f"Hardware Calibration: {dev_name} ({bdf})"
 
     lines: list[str] = [f"# {title}", ""]
+    hw_profile = data.get("hw_profile") if isinstance(data.get("hw_profile"), dict) else {}
+    compiler_ver = data.get("compiler_version") or hw_profile.get("compiler_version")
+    ocloc_ver = data.get("ocloc_version") or hw_profile.get("ocloc_version")
+    input_fill = data.get("input_fill")
+    write_fill = data.get("write_fill")
+    prng_recorded = isinstance(input_fill, str) and input_fill in PRNG_INPUT_FILLS
+    write_prng_recorded = isinstance(write_fill, str) and write_fill in PRNG_WRITE_FILLS
+    driver_ver = next(
+        (v for v in (dev.get("driver_version"), data.get("driver_version"), hw_profile.get("driver_version"))
+         if isinstance(v, str) and v),
+        "-",
+    )
+
     meta_bits = [f"schema `{schema}`"]
     if data.get("tool_version"):
         meta_bits.append(f"tool `{data['tool_version']}`")
     if data.get("aot_target"):
         meta_bits.append(f"target `{data['aot_target']}`")
+    if isinstance(compiler_ver, str) and compiler_ver:
+        meta_bits.append(f"compiler `{compiler_ver}`")
+    if isinstance(ocloc_ver, str) and ocloc_ver:
+        meta_bits.append(f"ocloc `{ocloc_ver}`")
     meta_bits.append(f"quick=`{str(quick).lower()}`")
     lines.append("Generated by `xe_calib` / `render_hardware_md.py` (" + ", ".join(meta_bits) + ").")
     lines.append("")
@@ -211,7 +253,9 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
         ("Device", dev_name),
         ("PCI BDF", f"`{bdf}`"),
         ("sysfs BDF verified", f"`{sysfs_verified_str}`"),
-        ("Driver version", dev.get("driver_version") if dev.get("driver_version") is not None else "-"),
+        ("Driver version", driver_ver),
+        ("Compiler version", f"`{compiler_ver}`" if isinstance(compiler_ver, str) and compiler_ver else "-"),
+        ("ocloc version", f"`{ocloc_ver}`" if isinstance(ocloc_ver, str) and ocloc_ver else "-"),
         ("Compute units (SYCL max_compute_units)", dev.get("max_compute_units") if dev.get("max_compute_units") is not None and not isinstance(dev.get("max_compute_units"), bool) else "-"),
         ("Global memory", f"{human_bytes(gmem)}" + (f" (`{gmem}` bytes)" if is_int(gmem) else "")),
         ("Local (SLM) memory", f"{human_bytes(lmem)}" + (f" (`{lmem}` bytes)" if is_int(lmem) else "")),
@@ -241,11 +285,24 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
         order_map = {op: i for i, op in enumerate(OP_ORDER)}
         primary.sort(key=lambda r: order_map.get(str(r.get("op")), 99))
         dram_sized = is_num(pref_size) and float(pref_size) >= DRAM_RESIDENT_MIN_MIB
+        if prng_recorded:
+            lead = (
+                f"Measured on an idle GPU with **high-entropy PRNG incompressible fills** "
+                f"(recorded `input_fill={data.get('input_fill')}`) at `{size_mib_label(pref_size)}` working set:"
+            )
+        else:
+            lead = (
+                f"Working set `{size_mib_label(pref_size)}` — input fill provenance is **not recorded as high-entropy PRNG** "
+                "(legacy or unverified fill file); do not assume fills were FlatCCS-incompressible:"
+            )
         lines += [
-            f"Measured on an idle GPU with **high-entropy PRNG incompressible fills** (`{size_mib_label(pref_size)}` working set):",
+            lead,
             "",
-            "Only `profiling_source=device` rows with `n > 0` are device-timestamped ceilings; "
-            "`host_fallback`, `unavailable` and legacy `unknown` rows are never physical DRAM read ceilings.",
+            f"Physical DRAM ceilings additionally require working set `>= {DRAM_RESIDENT_MIN_MIB} MiB` (well above ~24 MiB L2; "
+            "64 MiB still has partial-L2 hits and is never labeled a physical GDDR ceiling). "
+            "Only `profiling_source=device` rows with explicit integer `n > 0` and zero dropped device samples are device-timestamped; "
+            "`host_fallback`, `unavailable` and legacy `unknown` rows are never physical DRAM ceilings. "
+            "In new files `gbps_stats` matches `profiling_source`, while `gpu_ms_stats` holds device-only samples and `host_ms_stats` host-wall-only samples (never mixed).",
             "",
             f"| Operation (`{size_mib_label(pref_size)}` working set) | Median GB/s | Max GB/s | Min GB/s | Profiling source | Interpretation |",
             "| --- | ---: | ---: | ---: | --- | --- |",
@@ -257,18 +314,26 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
             measured = has_positive_n(st) and row_stat_text(r, st, "median") not in ("unavailable", "-")
             note = OP_NOTES.get(op, "")
             if op == "ro_default":
-                if dram_sized and is_device_measured_row(r, st):
+                if dram_sized and is_device_measured_row(r, st) and prng_recorded:
                     note = "**Physical GDDR read ceiling** (primary reference)"
                 elif not dram_sized:
-                    note = "Default-hint read at cache-sized working set — not a physical DRAM ceiling"
-                else:
+                    note = (f"Default-hint read below the {DRAM_RESIDENT_MIN_MIB} MiB DRAM-residency floor "
+                            "(cache/partial-L2 working set) — not a physical GDDR ceiling")
+                elif not is_device_measured_row(r, st):
                     note = (f"Default-hint read at DRAM-sized working set — NOT a device-measured ceiling "
                             f"(profiling_source={src}, samples {'present' if measured else 'unavailable'})")
+                else:
+                    note = ("Default-hint read at DRAM-sized working set — NOT a physical ceiling "
+                            f"(input fill not verified high-entropy PRNG: input_fill={input_fill!r})")
             elif op == "wo_streaming":
                 if not dram_sized:
-                    note = "Write-only streaming at cache-sized working set — not a physical DRAM ceiling"
-                elif not (src == "device" and measured and is_num(med(st)) and float(med(st)) > 0.0):
+                    note = (f"Write-only streaming below the {DRAM_RESIDENT_MIN_MIB} MiB DRAM-residency floor "
+                            "— not a physical DRAM write ceiling")
+                elif not is_device_measured_row(r, st):
                     note = f"Write-only streaming (not a device-measured write ceiling; profiling_source={src})"
+                elif not write_prng_recorded:
+                    note = ("Write-only streaming at DRAM-sized working set — NOT a write ceiling "
+                            f"(write fill not verified high-entropy PRNG: write_fill={write_fill!r})")
             if op == "wo_default" and not measured:
                 note = "L2 coalescing artifact — NOT a DRAM write ceiling (no valid timed samples)"
             lines.append(
@@ -296,11 +361,12 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
         "",
         "**Mandatory bandwidth caveats (read before using these numbers in rooflines):**",
         "",
-        "- **FlatCCS lossless compression:** Intel GPUs transparently compress clean/compressible memory contents. "
-        "Uniform or repeating buffer fills (including lane-broadcast `seed + gid`) compress under **FlatCCS** and can "
-        "report fake `~1,000+ GB/s` DRAM bandwidth. `xe_calib` fills initial buffers (`FillRandomKernel`) and timed "
-        "write-only kernels (`VramWriteKernel`) with nonrepeating per-vector/per-lane lowbias32 PRNG values so lines "
-        "are high-entropy and incompressible; never compare FlatCCS-inflated runs against PRNG physical ceilings.",
+        "- **FlatCCS lossless compression and fill provenance:** Intel GPUs transparently compress clean/compressible memory contents. "
+        "Uniform or repeating buffer fills (including lane-broadcast `seed + gid` or constant `0x3c` byte fills) compress under **FlatCCS** and can "
+        "report fake `~1,000+ GB/s` DRAM bandwidth. Builds of `xe_calib` that record `input_fill=high_entropy_prng` fill buffers and timed "
+        "write-only kernels with nonrepeating lowbias32 PRNG values and SplitMix64 PRNG activations so lines "
+        "are high-entropy and incompressible; legacy or unrecorded `input_fill` files above do NOT carry that PRNG guarantee — "
+        "never compare FlatCCS-inflated or fill-unverified runs against PRNG physical ceilings.",
         "- **`wo_default` L2 coalescing artifact and cache-sized working sets:** `wo_default` is an L2 coalescing artifact "
         "(write-combining / L2 dirty-line coalescing), and cache-sized working sets are not physical DRAM ceilings. "
         "Never use `wo_default` as a DRAM write ceiling or write floor, and only quote working sets well above cache "
@@ -405,8 +471,18 @@ def render(data: dict[str, Any], title: str | None = None) -> str:
     gemv_rows = data.get("gemv_m1") if isinstance(data.get("gemv_m1"), list) else []
     gemv_rows = [r for r in gemv_rows if isinstance(r, dict)]
     if gemv_rows:
+        flush_sizes = sorted({int(r["flush_bytes"]) for r in gemv_rows
+                              if is_int(r.get("flush_bytes")) and r["flush_bytes"] > 0})
+        flush_modes = sorted({str(r["flush_mode"]) for r in gemv_rows
+                              if isinstance(r.get("flush_mode"), str) and r["flush_mode"]})
+        size_txt = ", ".join(human_bytes(s) for s in flush_sizes) if flush_sizes else "unrecorded"
+        mode_txt = ", ".join(f"`{m}`" for m in flush_modes) if flush_modes else "`unavailable`"
+        cold_note = ""
+        if any(r.get("flush_mode") != "read_only_cold_dram" or not (is_int(r.get("flush_bytes")) and r["flush_bytes"] >= 32 * 1024 * 1024)
+               for r in gemv_rows):
+            cold_note = " Rows with `flush_mode=unavailable` or flush `< 32 MiB` did not have cold L2 eviction."
         lines += [
-            "Naive `M=1` one-thread-per-row GEMV baseline (cold L2 via 128 MiB flush where budget allows):",
+            f"Naive `M=1` one-thread-per-row GEMV baseline (L2 flush mode {mode_txt}, flush buffer {size_txt}):{cold_note}",
             "",
             "| Dtype | Shape (`N×K`) | Median GB/s | Median µs | Profiling source |",
             "| --- | --- | ---: | ---: | --- |",

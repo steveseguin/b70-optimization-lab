@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT-0 OR Apache-2.0
 #pragma once
 // @status: stable (Pilot #2 graduated for muse_glimmer/qwen4; shared by qwen35/deepseek41 via xe2_iq{3,12}_moe_dpas_m8.hpp; nemochonk MXFP4 extension in qualification; see docs/intel-xe-kernel-blueprint.md §7–§8)
 //
@@ -222,28 +223,51 @@ inline std::vector<uint32_t> band_map(uint32_t t, int K) {
     return map;
 }
 
-// Caller-workspace in-place band permutation.
+// True when [pa, pa + na) and [pb, pb + nb) overlap, or if either range would wrap uintptr_t
+// (fail closed). Pure integer arithmetic: never dereferences either pointer.
+inline bool ranges_overlap_or_wrap(const void* a, uint64_t na, const void* b, uint64_t nb) noexcept {
+    const std::uintptr_t pa = reinterpret_cast<std::uintptr_t>(a);
+    const std::uintptr_t pb = reinterpret_cast<std::uintptr_t>(b);
+    if (na > static_cast<uint64_t>(UINTPTR_MAX - pa) || nb > static_cast<uint64_t>(UINTPTR_MAX - pb)) return true;
+    if (na == 0 || nb == 0) return false;  // an empty interval never overlaps another interval
+    const std::uintptr_t ea = pa + static_cast<std::uintptr_t>(na);
+    const std::uintptr_t eb = pb + static_cast<std::uintptr_t>(nb);
+    return pa < eb && pb < ea;
+}
+
+// Caller-workspace in-place band permutation. Zero heap allocation on this path (band index table on stack).
 // Buffer contract:
 //   - data must be writable for N * (K / 256) * block_bytes_per_256(t) bytes.
 //   - scratch must be writable for at least required_scratch_hw(t, K) uint16_t elements
-//     and must NOT alias data.
-//   - Fails closed (returns false without mutating data) on invalid pointers, shape,
-//     or undersized scratch (allocation failure inside band_map() throws before mutation).
+//     and its address range must NOT overlap data's address range (touching half-open ends are fine).
+//   - Fails closed (returns false without any write or memcpy to data or scratch) on invalid pointers,
+//     invalid shape, undersized scratch, overlapping ranges or address-range wrap.
 template <bool Inverse>
 inline bool convert_cpu(uint32_t t, void* data, int N, int K, uint16_t* scratch, size_t scratch_hw) {
     if (!data || !scratch || !valid_shape(t, N, K)) return false;
     const size_t band = required_scratch_hw(t, K);
     if (band == 0 || scratch_hw < band) return false;
-    const auto map = band_map(t, K);
-    if (map.empty()) return false;
+    if (scratch_hw > UINT64_MAX / 2) return false;
+    const uint64_t data_bytes = static_cast<uint64_t>(N / kTileRows) * static_cast<uint64_t>(band) * 2ull;
+    const uint64_t scratch_bytes = static_cast<uint64_t>(scratch_hw) * 2;
+    if (ranges_overlap_or_wrap(data, data_bytes, scratch, scratch_bytes)) return false;
+
     const size_t bhw = block_hw(t);
+    const size_t tile_hw = static_cast<size_t>(kTileRows) * bhw;
+    std::array<uint32_t, static_cast<size_t>(kTileRows) * kMaxBlockHw> map{};
+    const size_t row_hw = static_cast<size_t>(K / kTileCols) * bhw;
+    for (size_t i = 0; i < tile_hw; ++i) {
+        const RawPos rp = raw_pos(t, i);
+        if (!valid_raw_pos(rp)) return false;
+        map[i] = static_cast<uint32_t>(rp.row * row_hw + rp.field);
+    }
     const size_t nb = static_cast<size_t>(K / kTileCols);
     auto* p = static_cast<uint8_t*>(data);
     for (int n = 0; n < N / kTileRows; ++n, p += band * 2) {
         std::memcpy(scratch, p, band * 2);
         for (size_t b = 0; b < nb; ++b) {
-            for (size_t i = 0; i < map.size(); ++i) {
-                const size_t tiled = b * map.size() + i;
+            for (size_t i = 0; i < tile_hw; ++i) {
+                const size_t tiled = b * tile_hw + i;
                 const size_t raw = b * bhw + map[i];
                 std::memcpy(p + 2 * (Inverse ? raw : tiled), &scratch[Inverse ? tiled : raw], 2);
             }

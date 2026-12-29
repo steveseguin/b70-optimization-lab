@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT-0 OR Apache-2.0
 // Tier B v0 facade (arcane/include/tier_b/arcane_tier_b_v0.h): plain C++ over Level Zero, no SYCL.
 //
 //   g++ -std=c++20 -O2 -fPIC -shared -fvisibility=hidden arcane_tier_b_v0.cpp -o libarcane_tier_b_v0.so -ldl
@@ -161,8 +162,22 @@ std::string_view ze_info_text(const uint8_t* elf, size_t bytes) {
     valid(read(18, uint16_t{}) == 205);                         // e_machine EM_INTELGT, as ocloc writes it
     valid(read(20, uint32_t{}) == 1);                           // e_version = EV_CURRENT
     const uint64_t table = read(40, uint64_t{});
-    const uint64_t stride = read(58, uint16_t{}), count = read(60, uint16_t{}), names = read(62, uint16_t{});
-    valid(stride == 64 && names < count);
+    const uint64_t stride = read(58, uint16_t{});
+    uint64_t count = read(60, uint16_t{});
+    uint64_t names = read(62, uint16_t{});
+    valid(stride == 64);
+    valid(table != 0);  // reject missing section header tables (e_shoff == 0)
+    // Extended section numbering (gABI): e_shnum == 0 takes the real section count from sh[0].sh_size, and
+    // e_shstrndx == SHN_XINDEX (0xffff) takes the real section-name string-table index from sh[0].sh_link.
+    if (count == 0 || names == 0xffff) {
+        need(table, 64);  // sh[0] must be fully inside the file before reading any of its fields
+        if (count == 0) count = read(table + 32, uint64_t{});   // sh[0].sh_size
+        if (names == 0xffff) names = read(table + 40, uint32_t{});  // sh[0].sh_link
+    }
+    // Section 0 is SHN_UNDEF (never a string table): its sh_size holds the extended section count, so treating
+    // section 0 as a string table would reinterpret the section count as string-table byte length.
+    valid(count > 0 && names > 0 && names < count);
+    valid(count <= UINT64_MAX / stride);  // stride * count cannot overflow
     need(table, stride * count);
     const auto section = [&](uint64_t i) {
         const uint64_t at = table + i * stride, pos = read(at + 24, uint64_t{}), n = read(at + 32, uint64_t{});
@@ -171,15 +186,16 @@ std::string_view ze_info_text(const uint8_t* elf, size_t bytes) {
     };
     const std::string_view strings = section(names);
     std::string_view found;
-    int hits = 0;
-    for (uint64_t i = 0; i < count; ++i) {
+    bool have_found = false;
+    for (uint64_t i = 1; i < count; ++i) {  // skip section 0 by construction
         const uint32_t at = read(table + i * stride, uint32_t{});
         if (at >= strings.size()) continue;
         if (!strings.substr(at).starts_with(std::string_view(".ze_info\0", 9))) continue;  // with its terminator
+        valid(!have_found);  // reject a second hit immediately (never overflow a hit counter)
         found = section(i);
-        ++hits;
+        have_found = true;
     }
-    valid(hits == 1);
+    valid(have_found);
     return found;
 }
 
@@ -364,6 +380,7 @@ void check_payload(const std::vector<Entry>& payload, const KernelAbi& abi) {
         if (index < pointers) {
             valid(type == "arg_bypointer" && size == 8 && offset == begin + 8 * index);
             valid(text_of(e, "addrmode") == "stateless" && text_of(e, "addrspace") == "global");
+            valid(one_of(text_of(e, "access_type"), {"readwrite", "readonly", "writeonly"}));
         } else {
             valid(type == "arg_byvalue" && size == 4 && offset == begin + 8 * pointers + 4 * (index - pointers));
         }
@@ -388,7 +405,7 @@ void check_per_thread_payload(const std::vector<Entry>& entries, const KernelAbi
 }
 
 void check_contract(const KernelInfo& kernel, const KernelAbi& abi) {
-    bool env = false, payload = false;
+    bool env = false, payload = false, per_thread = false;
     for (const Section& s : kernel.sections) {
         if (s.key == "execution_env") {
             valid(!s.list && s.entries.size() == 1);
@@ -401,9 +418,11 @@ void check_contract(const KernelInfo& kernel, const KernelAbi& abi) {
         } else if (s.key == "per_thread_payload_arguments") {
             valid(s.list);
             check_per_thread_payload(s.entries, abi);
+            per_thread = true;
         } else {  // no binding tables, no per-thread memory buffers, no inline samplers
             valid(s.key == "user_attributes" && !s.list && s.entries.size() == 1);
             for (const auto& [key, value] : s.entries[0]) {
+                valid(one_of(key, {"reqd_work_group_size", "intel_reqd_sub_group_size", "reqd_sub_group_size"}));
                 if (key == "reqd_work_group_size")
                     valid(number_list(value) == std::vector<int>{static_cast<int>(abi.group_size), 1, 1});
                 if (one_of(key, {"intel_reqd_sub_group_size", "reqd_sub_group_size"}))
@@ -411,7 +430,7 @@ void check_contract(const KernelInfo& kernel, const KernelAbi& abi) {
             }
         }
     }
-    valid(env && payload);
+    valid(env && payload && per_thread);
 }
 
 uint32_t check_zebin(const uint8_t* zebin, size_t bytes) {
@@ -485,8 +504,9 @@ namespace {
 
 void load_ops(arcane_tb_module& m, const arcane_tb_l0_ops_t* given) {
     if (given) {
-        require(given->struct_size == sizeof m.l0, ARCANE_TB_ERR_ABI_MISMATCH);
-        m.l0 = *given;
+        // Prefix-extensible vtable: accept any struct_size >= our known prefix and never touch trailing fields.
+        require(given->struct_size >= sizeof m.l0, ARCANE_TB_ERR_ABI_MISMATCH);
+        std::memcpy(&m.l0, given, sizeof m.l0);
 #define TIER_B_REQUIRE(fn) require(m.l0.fn != nullptr, ARCANE_TB_ERR_INVALID_ARG);
         TIER_B_L0_FUNCTIONS(TIER_B_REQUIRE)
         return;

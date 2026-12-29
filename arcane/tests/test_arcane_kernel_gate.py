@@ -21,7 +21,7 @@ class TestEnvCheck(unittest.TestCase):
         (ker / "clean.hpp").write_text(
             '// getenv("FAKE_COMMENT")\n'
             '/* env_int("BLOCK_COMMENT") */\n'
-            'inline const char* s = "std::getenv(\\"LITERAL\\")";\n'
+            'inline const char* const s = "std::getenv(\\"LITERAL\\")";\n'
             "inline int ok(int x) { return x + 1; }\n",
             encoding="utf-8",
         )
@@ -68,21 +68,10 @@ class TestEnvCheck(unittest.TestCase):
             inc = self._make_tree(tmp)
             ker = inc / "kernels"
             al = tmp / "allow.json"
-            code, _ = gate.cmd_env_check(
-                gate.build_parser().parse_args(
-                    [
-                        "env-check",
-                        "--root",
-                        str(ker),
-                        "--include-root",
-                        str(inc),
-                        "--allowlist",
-                        str(al),
-                        "--write-allowlist",
-                    ]
-                )
-            )
-            self.assertEqual(code, 0)
+            al.write_text(json.dumps({"headers": [
+                f"include/kernels/{name}.hpp"
+                for name in ("direct_getenv", "direct_wrap", "mid", "transitive")
+            ]}))
             code, res = gate.cmd_env_check(
                 gate.build_parser().parse_args(
                     [
@@ -283,16 +272,17 @@ class TestAbbaCi(unittest.TestCase):
             self.assertAlmostEqual(got, expected, delta=1e-4)
 
     def test_pass_inconclusive_fail_and_aa(self) -> None:
+        plan = ["--order-seed", "1", "--block-order", "ABBA,ABBA,BAAB",
+                "--buckets", "x,x,x", "--expected-buckets", "x",
+                "--aa-samples", "1.002,0.998,1.001,0.999,1.003,0.997"]
         c, r = gate.cmd_abba_ci(
             gate.build_parser().parse_args(
                 [
-                    "abba-ci",
+                    "abba-ci", *plan,
                     "--native",
                     "10.05,10.04,10.06,10.05,10.04,10.06",
                     "--candidate",
                     "10.00,10.00,10.00,10.00,10.00,10.00",
-                    "--aa-samples",
-                    "1.002,0.998,1.001,0.999,1.003,0.997",
                 ]
             )
         )
@@ -304,21 +294,21 @@ class TestAbbaCi(unittest.TestCase):
         c, r = gate.cmd_abba_ci(
             gate.build_parser().parse_args(
                 [
-                    "abba-ci",
+                    "abba-ci", *plan,
                     "--native",
-                    "10.5,9.6,10.4,9.7,10.3,9.8",
+                    "10.5,10.4,9.6,9.7,10.3,9.8",
                     "--candidate",
                     "10.0,10.0,10.0,10.0,10.0,10.0",
                 ]
             )
         )
-        self.assertEqual(c, 1)
+        self.assertEqual(c, 4)
         self.assertEqual(r["verdict"], "INCONCLUSIVE_NOISE")
 
         c, r = gate.cmd_abba_ci(
             gate.build_parser().parse_args(
                 [
-                    "abba-ci",
+                    "abba-ci", *plan,
                     "--native",
                     "9.85,9.84,9.86,9.85,9.84,9.86",
                     "--candidate",
@@ -333,6 +323,10 @@ class TestAbbaCi(unittest.TestCase):
 class TestG0Validate(unittest.TestCase):
     def _run(self, obj: dict):
         with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "layouts_v0.json").write_text(json.dumps({"layout_id": "xetile16_v0"}))
+            (Path(td) / "oracles_v0.json").write_text(json.dumps({"oracles": {
+                "muse_gguf_cpu_ref_v0": {}, "my_fast_kernel": {}, "ref": {}
+            }}))
             p = Path(td) / "g0.json"
             p.write_text(json.dumps(obj), encoding="utf-8")
             return gate.cmd_g0_validate(gate.build_parser().parse_args(["g0-validate", str(p)]))

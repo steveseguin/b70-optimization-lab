@@ -1,5 +1,5 @@
 #pragma once
-// @status: stable (consumers: ltx25, minimax_h3)
+// @status: experimental (pending real-weight PyTorch parity; consumers: ltx25, minimax_h3)
 //
 // kernels/video/xe2_video_ops.hpp — BF16 building blocks for video diffusion transformers on Xe2 (BMG-G31).
 //

@@ -1,45 +1,166 @@
 {
   "schema": "arcane-xe-layout-registry-v0",
-  "status": "stable",
-  "consumers": ["muse_glimmer", "qwen4", "nemochonk"],
-  "shared_transitive_consumers": ["qwen35", "deepseek41"],
-  "arch": "xe2_bmg_g31",
-  "layout_id": "xetile16_v0",
-  "header": "arcane/include/kernels/registry/xetile16_v0.hpp",
-  "tile": [16, 256],
-  "tail_policy": "fail_closed_reject",
-  "extra_resident_vram_bytes": 0,
-  "host_mmap_safe": "pack_on_upload",
-  "temp_scratch": {
-    "fast_loader_cpu": { "device_bytes": 0, "host_bytes": 100667904, "formula": "3 * 32 MiB ring buffers + <= 4,608 B band_map" },
-    "convert_cpu_standalone": { "device_bytes": 0, "host_bytes": 9441792, "formula": "band_bytes (<= 9,437,184 B at Q4_K K=1<<20) + band_map (<= 4,608 B)" },
-    "convert_gpu_iqfast": { "device_bytes": 67113216, "host_bytes": 4352, "formula": "step*band*2 (<= 64 MiB) + dmap (<= 4,352 B at IQ4_XS)" },
-    "convert_gpu_k23fast": { "device_bytes": 33557952, "host_bytes": 3520, "formula": "step*band*2 (<= 32 MiB) + dmap (<= 3,520 B at Q3_K)" },
-    "convert_gpu_q4kraw": { "device_bytes": 33559040, "host_bytes": 4608, "formula": "step*band*2 (<= 32 MiB) + dmap (<= 4,608 B at Q4_K)" },
-    "convert_gpu_iq3_iq12_slm": { "device_bytes": 0, "host_bytes": 0, "formula": "0 B extra global VRAM; peak SLM = 14,080 B/WG (IQ3_S, K=2048) / 11,808 B/WG (IQ2_S, K=2304)" }
+  "registry_version": "0.3.0",
+  "canonical_schema": "ikc.layout.v1",
+  "note": "Status lives on each layout and on each of its types. There is no registry-wide status. Layout IDs are versioned apart from oracle IDs (docs/intel-xe-kernel-blueprint.md §4.2).",
+  "schema_bridge": {
+    "note": "The arcane-*-v0 names stay valid inside Arcane. Entries here carry both names where both exist, with equal values. Export to ikc.layout.v1 uses the canonical name.",
+    "extra_resident_vram_bytes": "extra_resident_bytes",
+    "temp_device_scratch_bytes": "device_temp_bytes",
+    "temp_host_scratch_bytes": "host_temp_bytes",
+    "host_mmap_safe": "mmap_policy",
+    "ggml_id": "type_key"
   },
-  "buffer_contract": {
-    "writable_data_extent": "n_experts * N * (K / 256) * block_bytes_per_256(t) bytes (single-matrix callers: n_experts=1)",
-    "aliasing": "caller scratch and data must not overlap",
-    "cpu_alignment": "byte-safe via memcpy; caller should pass valid non-null writable extent",
-    "gpu_alignment": "4-byte aligned data pointer for iqfast/k23fast/q4kraw; 2-byte aligned data pointer for iq3/iq12 SLM repack; in-order SYCL queue required",
-    "cpu_failure_semantics": "fail closed before mutating data on invalid pointer/type/shape/undersized scratch or allocation failure",
-    "gpu_failure_semantics": "returns false without modifying data on precondition/allocation failure; if a device copy/kernel throws mid-loop or in-place SLM kernel throws, caller must discard/reload data"
+  "enums": {
+    "status": ["draft", "experimental", "stable", "deprecated"],
+    "tail_policy": ["pad_zero", "pad_canonical", "fail_closed_reject"],
+    "failure_atomicity": ["atomic_no_mutation", "invalidate_on_midflight_error"],
+    "mmap_policy": ["pack_on_upload", "in_place_allowed"]
   },
-  "baseline_packed_sha256_ref": "arcane/include/kernels/registry/packed_bytes_v0_sha256.json",
-  "types": [
-    { "name": "IQ3_S",   "ggml_id": 21, "block_bytes_256": 110, "block_hw": 55, "dword_fields": 27, "tile_dw": 440, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
-    { "name": "IQ3_XXS", "ggml_id": 18, "block_bytes_256":  98, "block_hw": 49, "dword_fields": 24, "tile_dw": 392, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
-    { "name": "IQ2_S",   "ggml_id": 22, "block_bytes_256":  82, "block_hw": 41, "dword_fields": 20, "tile_dw": 328, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
-    { "name": "IQ4_XS",  "ggml_id": 23, "block_bytes_256": 136, "block_hw": 68, "dword_fields": 33, "tile_dw": 544, "hw_tail_rule": "field=0,1",        "consumer_path": "iqfast" },
-    { "name": "IQ2_XS",  "ggml_id": 17, "block_bytes_256":  74, "block_hw": 37, "dword_fields": 18, "tile_dw": 296, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
-    { "name": "IQ2_XXS", "ggml_id": 16, "block_bytes_256":  66, "block_hw": 33, "dword_fields": 16, "tile_dw": 264, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
-    { "name": "Q2_0",    "ggml_id": 42, "block_bytes_256":  72, "block_hw": 36, "dword_fields": 16, "tile_dw": 288, "hw_tail_rule": "field=0,9,18,27",  "consumer_path": "iqfast" },
-    { "name": "IQ1_M",   "ggml_id": 29, "block_bytes_256":  56, "block_hw": 28, "dword_fields": 14, "tile_dw": 224, "hw_tail_rule": "none",             "consumer_path": "iqfast" },
-    { "name": "IQ1_S",   "ggml_id": 19, "block_bytes_256":  50, "block_hw": 25, "dword_fields": 12, "tile_dw": 200, "hw_tail_rule": "field=0",          "consumer_path": "iqfast" },
-    { "name": "Q3_K",    "ggml_id": 11, "block_bytes_256": 110, "block_hw": 55, "dword_fields": 27, "tile_dw": 440, "hw_tail_rule": "field=54",         "consumer_path": "k23fast" },
-    { "name": "Q2_K",    "ggml_id": 10, "block_bytes_256":  84, "block_hw": 42, "dword_fields": 21, "tile_dw": 336, "hw_tail_rule": "none",             "consumer_path": "k23fast" },
-    { "name": "Q4_K",    "ggml_id": 12, "block_bytes_256": 144, "block_hw": 72, "dword_fields": 36, "tile_dw": 576, "hw_tail_rule": "none",             "consumer_path": "q4kraw" },
-    { "name": "MXFP4",   "ggml_id": 39, "block_bytes_256": 136, "block_hw": 68, "dword_fields": 34, "tile_dw": 544, "hw_tail_rule": "none",             "consumer_path": "nemochonk_mxfp4" }
+  "type_key_contract": {
+    "block_bytes": "Bytes of one native block of the source format, as ggml_block_bytes() returns them (arcane/include/loaders/gguf.hpp:137-176). Never the bytes per 256 columns.",
+    "block_elems": "Elements of one native block, as ggml_block_elems() returns them (arcane/include/loaders/gguf.hpp:96-135).",
+    "type_namespace": "ggml: the number in ggml_id is used as in upstream GGML. arcane: the number is local to Arcane and must not be exchanged.",
+    "block_bytes_256": "Legacy per-type field: block_bytes * (256 / block_elems). Q2_0 is 18 * 4 = 72 and MXFP4 is 17 * 8 = 136."
+  },
+  "layouts": [
+    {
+      "layout_id": "xetile16_v0",
+      "status": "stable",
+      "status_note": "Stable for the 12 types whose own status is stable. MXFP4 is experimental: NemoChonk is its only consumer.",
+      "arch": "xe2_bmg_g31",
+      "header": "arcane/include/kernels/registry/xetile16_v0.hpp",
+      "consumers": ["muse_glimmer", "qwen4", "nemochonk"],
+      "shared_transitive_consumers": ["qwen35", "deepseek41"],
+      "mapping": "Bijection on 16-bit halfwords within one tile of 16 rows x 256 columns, bands of 16 rows one after another. raw_pos() of the header defines it.",
+      "tile": [16, 256],
+      "shape_rule": "N > 0, N % 16 == 0, K > 0, K % 256 == 0, K <= 1048576",
+      "alignment_bytes": 4,
+      "alignment_bytes_by_path": {
+        "cpu": 1,
+        "gpu_iqfast_k23fast_q4kraw": 4,
+        "gpu_nemochonk_mxfp4": 4,
+        "gpu_iq3_iq12_slm": 2
+      },
+      "tail_policy": "fail_closed_reject",
+      "extra_resident_bytes": 0,
+      "extra_resident_vram_bytes": 0,
+      "host_temp_bytes": 100667904,
+      "device_temp_bytes": 67113216,
+      "temp_bytes_scope": "Largest value over the temp_scratch paths below, each path taken by itself.",
+      "failure_atomicity": "invalidate_on_midflight_error",
+      "failure_atomicity_by_path": {
+        "cpu": "atomic_no_mutation",
+        "gpu_precondition_or_allocation_failure": "atomic_no_mutation",
+        "gpu_device_error_after_submission": "invalidate_on_midflight_error"
+      },
+      "mmap_policy": "pack_on_upload",
+      "host_mmap_safe": "pack_on_upload",
+      "temp_scratch": {
+        "fast_loader_cpu": { "device_bytes": 0, "host_bytes": 100667904, "formula": "3 * 32 MiB ring buffers + <= 4,608 B band_map" },
+        "convert_cpu_standalone": { "device_bytes": 0, "host_bytes": 9441792, "formula": "band_bytes (<= 9,437,184 B at Q4_K K=1<<20) + band_map (<= 4,608 B)" },
+        "convert_gpu_iqfast": { "device_bytes": 67113216, "host_bytes": 4352, "formula": "step*band*2 (<= 64 MiB) + dmap (<= 4,352 B at IQ4_XS)" },
+        "convert_gpu_k23fast": { "device_bytes": 33557952, "host_bytes": 3520, "formula": "step*band*2 (<= 32 MiB) + dmap (<= 3,520 B at Q3_K)" },
+        "convert_gpu_q4kraw": { "device_bytes": 33559040, "host_bytes": 4608, "formula": "step*band*2 (<= 32 MiB) + dmap (<= 4,608 B at Q4_K)" },
+        "convert_gpu_iq3_iq12_slm": { "device_bytes": 0, "host_bytes": 0, "formula": "0 B extra global VRAM; peak SLM = 14,080 B/WG (IQ3_S, K=2048) / 11,808 B/WG (IQ2_S, K=2304)" },
+        "nemochonk_mxfp4": {
+          "device_bytes": 0,
+          "host_bytes": 39168,
+          "formula": "16 * (K/256) * 136 + 4352 B (39,168 B at NemoChonk max K=4096; 8,917,248 B at registry ceiling K=1,048,576)",
+          "source": "arcane/include/kernels/registry/nemochonk_mxfp4_g0_manifest.json, temp_host_scratch_formula"
+        }
+      },
+      "buffer_contract": {
+        "writable_data_extent": "n_experts * N * (K / 256) * block_bytes_per_256(t) bytes (single-matrix callers: n_experts=1)",
+        "aliasing": "caller scratch and data must not overlap",
+        "cpu_alignment": "byte-safe via memcpy; caller should pass valid non-null writable extent",
+        "gpu_alignment": "4-byte aligned data pointer for iqfast/k23fast/q4kraw; 4-byte aligned, non-overlapping source and destination for nemochonk_mxfp4; 2-byte aligned data pointer for iq3/iq12 SLM repack; in-order SYCL queue required",
+        "cpu_failure_semantics": "fail closed before mutating data on invalid pointer/type/shape/undersized scratch or allocation failure",
+        "gpu_failure_semantics": "returns false without modifying data on precondition/allocation failure; if a device copy/kernel throws mid-loop or in-place SLM kernel throws, caller must discard/reload data"
+      },
+      "identity_oracle_id": "xetile16_v0_gguf_bytes_identity",
+      "baseline_packed_sha256_ref": "arcane/include/kernels/registry/packed_bytes_v0_sha256.json",
+      "baseline_packed_sha256_coverage": "26 hashes: 13 types x shapes 16x256 and 32x512. Key: <consumer path prefix>_<type name>_<N>x<K>.",
+      "types": [
+        { "name": "IQ3_S",   "status": "stable", "type_key": { "type_name": "IQ3_S",   "block_elems": 256, "block_bytes": 110, "type_namespace": "ggml" }, "ggml_id": 21, "block_bytes_256": 110, "block_hw": 55, "dword_fields": 27, "tile_dw": 440, "hw_tail_rule": "field=0",         "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_IQ3_S" },
+        { "name": "IQ3_XXS", "status": "stable", "type_key": { "type_name": "IQ3_XXS", "block_elems": 256, "block_bytes": 98,  "type_namespace": "ggml" }, "ggml_id": 18, "block_bytes_256": 98,  "block_hw": 49, "dword_fields": 24, "tile_dw": 392, "hw_tail_rule": "field=0",         "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_IQ3_XXS" },
+        { "name": "IQ2_S",   "status": "stable", "type_key": { "type_name": "IQ2_S",   "block_elems": 256, "block_bytes": 82,  "type_namespace": "ggml" }, "ggml_id": 22, "block_bytes_256": 82,  "block_hw": 41, "dword_fields": 20, "tile_dw": 328, "hw_tail_rule": "field=0",         "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_IQ2_S" },
+        { "name": "IQ4_XS",  "status": "stable", "type_key": { "type_name": "IQ4_XS",  "block_elems": 256, "block_bytes": 136, "type_namespace": "ggml" }, "ggml_id": 23, "block_bytes_256": 136, "block_hw": 68, "dword_fields": 33, "tile_dw": 544, "hw_tail_rule": "field=0,1",       "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_IQ4_XS" },
+        { "name": "IQ2_XS",  "status": "stable", "type_key": { "type_name": "IQ2_XS",  "block_elems": 256, "block_bytes": 74,  "type_namespace": "ggml" }, "ggml_id": 17, "block_bytes_256": 74,  "block_hw": 37, "dword_fields": 18, "tile_dw": 296, "hw_tail_rule": "field=0",         "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_IQ2_XS" },
+        { "name": "IQ2_XXS", "status": "stable", "type_key": { "type_name": "IQ2_XXS", "block_elems": 256, "block_bytes": 66,  "type_namespace": "ggml" }, "ggml_id": 16, "block_bytes_256": 66,  "block_hw": 33, "dword_fields": 16, "tile_dw": 264, "hw_tail_rule": "field=0",         "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_IQ2_XXS" },
+        { "name": "Q2_0",    "status": "stable", "type_key": { "type_name": "Q2_0",    "block_elems": 64,  "block_bytes": 18,  "type_namespace": "arcane" }, "ggml_id": 42, "block_bytes_256": 72, "block_hw": 36, "dword_fields": 16, "tile_dw": 288, "hw_tail_rule": "field=0,9,18,27", "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_Q2_0" },
+        { "name": "IQ1_M",   "status": "stable", "type_key": { "type_name": "IQ1_M",   "block_elems": 256, "block_bytes": 56,  "type_namespace": "ggml" }, "ggml_id": 29, "block_bytes_256": 56,  "block_hw": 28, "dword_fields": 14, "tile_dw": 224, "hw_tail_rule": "none",            "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_IQ1_M" },
+        { "name": "IQ1_S",   "status": "stable", "type_key": { "type_name": "IQ1_S",   "block_elems": 256, "block_bytes": 50,  "type_namespace": "ggml" }, "ggml_id": 19, "block_bytes_256": 50,  "block_hw": 25, "dword_fields": 12, "tile_dw": 200, "hw_tail_rule": "field=0",         "consumer_path": "iqfast", "packed_sha256_prefix": "iqfast_IQ1_S" },
+        { "name": "Q3_K",    "status": "stable", "type_key": { "type_name": "Q3_K",    "block_elems": 256, "block_bytes": 110, "type_namespace": "ggml" }, "ggml_id": 11, "block_bytes_256": 110, "block_hw": 55, "dword_fields": 27, "tile_dw": 440, "hw_tail_rule": "field=54",        "consumer_path": "k23fast", "packed_sha256_prefix": "k23fast_Q3_K" },
+        { "name": "Q2_K",    "status": "stable", "type_key": { "type_name": "Q2_K",    "block_elems": 256, "block_bytes": 84,  "type_namespace": "ggml" }, "ggml_id": 10, "block_bytes_256": 84,  "block_hw": 42, "dword_fields": 21, "tile_dw": 336, "hw_tail_rule": "none",            "consumer_path": "k23fast", "packed_sha256_prefix": "k23fast_Q2_K" },
+        { "name": "Q4_K",    "status": "stable", "type_key": { "type_name": "Q4_K",    "block_elems": 256, "block_bytes": 144, "type_namespace": "ggml" }, "ggml_id": 12, "block_bytes_256": 144, "block_hw": 72, "dword_fields": 36, "tile_dw": 576, "hw_tail_rule": "none",            "consumer_path": "q4kraw", "packed_sha256_prefix": "q4kraw_Q4_K" },
+        { "name": "MXFP4",   "status": "experimental", "type_key": { "type_name": "MXFP4", "block_elems": 32, "block_bytes": 17, "type_namespace": "ggml" }, "ggml_id": 39, "block_bytes_256": 136, "block_hw": 68, "dword_fields": 34, "tile_dw": 544, "hw_tail_rule": "none", "consumer_path": "nemochonk_mxfp4", "packed_sha256_prefix": "nemochonk_MXFP4" }
+      ]
+    },
+    {
+      "layout_id": "bf16_row_major_2d_and_vnni_bf16_weight_pack_v0",
+      "status": "experimental",
+      "status_note": "Experimental with the video operations that use it: real-weight parity against PyTorch is still deferred. The header ships no unpack function and no packed-byte hashes, so level L (pack/unpack round trip) is not claimed yet.",
+      "arch": "xe2_bmg_g31",
+      "header": "arcane/include/kernels/video/xe2_video_ops.hpp",
+      "consumers": ["ltx25", "minimax_h3"],
+      "mapping": "Two forms of one BF16 matrix [N, K]: plain rows, or DPAS operand-B tiles. The caller names the form with WeightLayout (xe2_video_ops.hpp:80-101).",
+      "shape_rule": "N > 0, K > 0. The XMX route also needs K >= 32, K % 8 == 0 and N % 32 == 0 (xe2_video_ops.hpp:542-548); other shapes take the fallback kernel.",
+      "alignment_bytes": 64,
+      "alignment_note": "64 bytes for A and the weights on the XMX route, 4 for the bias, 16 for the output. The fallback kernel takes natural alignment.",
+      "tail_policy": "pad_zero",
+      "extra_resident_bytes": 0,
+      "extra_resident_vram_bytes": 0,
+      "extra_resident_bytes_formula": "row_major_2d: 0. vnni_weight_pack: 2 * (ceil(N/16)*16 * ceil(K/16)*16 - N*K), which is 0 when N and K are multiples of 16, as in every registered workload bucket. The packed copy replaces the row-major one.",
+      "host_temp_bytes": 0,
+      "device_temp_bytes": 0,
+      "temp_bytes_scope": "The pack itself. The loader's upload staging (at most 16 MiB) belongs to the consumer and is declared in video_ops_v0_g0_manifest.json.",
+      "failure_atomicity": "invalidate_on_midflight_error",
+      "failure_atomicity_note": "Out of place: the source is never written. Bad ranges, overlap and size overflow throw before submission. After a device error the destination must be discarded.",
+      "mmap_policy": "pack_on_upload",
+      "host_mmap_safe": "pack_on_upload",
+      "forms": {
+        "row_major_2d": {
+          "weight_layout": "RowMajor",
+          "index": "n * K + k",
+          "bytes": "2 * N * K",
+          "mmap_policy": "in_place_allowed",
+          "note": "The stored bytes unchanged. No padding is added."
+        },
+        "vnni_weight_pack": {
+          "weight_layout": "Vnni16",
+          "shape": "[ceil(N/16)][ceil(K/16)][8][16][2]",
+          "tile": [16, 16],
+          "tile_bytes": 512,
+          "index": "((n/16) * ceil(K/16) + k/16) * 256 + (k%16)/2 * 32 + (n%16) * 2 + k%2",
+          "bytes": "2 * ceil(N/16)*16 * ceil(K/16)*16",
+          "tail_policy": "pad_zero",
+          "mmap_policy": "pack_on_upload",
+          "pack_reference": "cpu_pack_bf16_vnni (xe2_video_ops.hpp:189-202)",
+          "pack_device": "launch_pack_bf16_vnni (xe2_video_ops.hpp:1338-1355): out of place, streams rows, first % 16 == 0",
+          "unpack_reference": null
+        }
+      },
+      "types": [
+        { "name": "BF16", "status": "experimental", "type_key": { "type_name": "BF16", "block_elems": 1, "block_bytes": 2, "type_namespace": "ggml" }, "ggml_id": 30 }
+      ]
+    }
+  ],
+  "reference_layouts": [
+    {
+      "canonical_id": "ikc:layout/q8_0-planar@1",
+      "status": "draft",
+      "registered_here": false,
+      "note": "Pointer only. This is the first vendor-neutral Core layout of docs/ikc-consensus-plan.md §3, and its specification belongs under spec/ikc/. It has no v0 layout_id here, so no v0 manifest may name it as one.",
+      "source_type_key": { "type_name": "Q8_0", "block_elems": 32, "block_bytes": 34, "type_namespace": "ggml" },
+      "arcane_equivalent": {
+        "type_key": { "type_name": "Q8_0_P", "block_elems": 32, "block_bytes": 34, "type_namespace": "arcane" },
+        "ggml_id": 1008,
+        "planes": ["int8 codes [N][K]", "FP16 scales [N][K/32]"],
+        "scale_plane_offset": "weight_rows * K bytes. weight_rows is the stored row count, also when a call computes fewer rows (N < weight_rows).",
+        "source": "arcane/include/loaders/gguf.hpp:69"
+      },
+      "mmap_policy": "pack_on_upload"
+    }
   ]
 }
