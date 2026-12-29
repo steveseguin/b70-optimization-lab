@@ -1,5 +1,12 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-NC8 — NemoChonk `UD-Q4_K_XL` Double-Buffered H2D Pipelining, `gdp_rec_v2` Profiling, `HC_FUSE` Attribution & 3 Deferred Astra P2s (`68.54 tok/s` `PREWARM=ram` vs `68.62` `pipe=0`, `0-ULP` Exact, `.ze_info` `+0/+0/+0`, Dual Audit `PASS`, `5/5` Rollbacks, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=impl(nemochonk_ops+nemochonk_graph)+r2-fix kimi=trackB(test_nemochonk_nc8_cpu+bench_nemochonk_nc8_abba) astra=r1-xhigh(0/1/2)+r2-xhigh(0/0/0 PASS) carbon=audit(0/0/1 PASS)
+  - playbook: updated(playbook/PATTERNS.md, playbook/ANTI-PATTERNS.md)
+  - **Scope & Hygiene:** Base `10170fd03d` (Phase-3B). Strictly 4 files (`arcane/src/models/nemochonk_{ops,graph}.hpp`, `arcane/tests/test_nemochonk_nc8_cpu.cpp`, `arcane/tests/bench_nemochonk_nc8_abba.py`). Dual-installed `b70_engine` SHA `bca3875959593276394987ba5a878125dc813f1fd1d5f716dac7837b861421a7`, `.ze_info` `71/6423/19/17/42 new_or_changed=[]`.
+  - **Key Findings:** (1) `HC_FUSE=1, HC_V2=1` wins on `busy + hc->hc gap` (`2.834` vs `3.036` vs `3.190 ms/step`) — kept ON. (2) Conditional `sycl::event rec_ev` closes NC7's `2.655 ms/step` unprofiled `gdp_rec_v2` gap (`gdp_prep_rec` = `3.026 ms/step`, `96.0/step`). (3) Clean-host `PREWARM=ram` `gen=128` A/B is flat (`R4` `pipe=0` `68.62 tok/s` vs `R5` `pipe=1` `68.54 tok/s`, `-0.12%`, exact full-line SHA `46ccaa37…`) because `half_slots=30` gives `26.8` `h2d_submit` calls across `28` layers (`< 1` batch/layer); `B70_NEMOCHONK_H2D_PIPELINED=1` stays default (verified race-free across `135M` schedules, `0` spills, `0 B` VRAM, `0-ULP`, fires on `> 30`-miss prefill/cold layers). `5/5` rollback smokes exact (`c5ed0c68…`), `0` faults.
+  - **Receipts:** [`results/nemochonk-1x-wave8.md`](results/nemochonk-1x-wave8.md) and [`results/nemochonk-1x-wave8.json`](results/nemochonk-1x-wave8.json).
+
 - Dec 29 (UTC) **Wave-73D1 — IKC Phase 2D Part 1 (Zero-GPU Shared Contracts, `ikc:layout/q8_0-planar@1` Bijection, Direct-Consumer Scanner & Phase 2 Ledgers v1; `env-check 66/0/0/0/0`, Astra R1→R7 `0/11/7 → PASS 0/0/0`):**
   - models: opus=W73D1 kimi=W73D1 astra=W73D1 carbon=W73D1
   - playbook: no-change(zero GPU/kernel tuning; static IKC Phase 2D Part 1 contracts, host q8_0_planar bijection, and Phase 2 ledger/consumer tooling)

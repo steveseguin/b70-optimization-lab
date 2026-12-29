@@ -288,14 +288,15 @@ public:
                      "experts (%.0f MiB), kv=f16 xetile16=%d prefetch=%d direct_dma=%d cache_slots=%d mtp=%d "
                      "hnorm_post=%d q8_fast=%d shadow=%d gdp_fuse=%d "
                      "ram_interleave=%d async_h2d=%d l0_h2d=%d q8_fuse=%d batched_argmax=%d down_retile=%d hc_fuse=%d "
-                     "fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d\n",
+                     "fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d h2d_pipelined=%d\n",
                      card, double(dev->total_vram_bytes) / double(1u << 30), double(host_expert_bytes) / double(1u << 30),
                      half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20), int(opt.xetile16),
                      int(opt.prefetch), int(opt.direct_dma), cache.slots(), mtp_draft_count(),
                      int(mtp && opt.mtp_hnorm_post), int(!q8_planar.empty()), int(mtp ? mtp->shadow_mode : nemochonk::q8fast::Shadow::off),
                      int(opt.gdp_fuse), int(ram_interleaved), int(h2d != nullptr), int(l0_copy.ready()),
                      int(q8_fused()), int(opt.batched_argmax), int(opt.down_retile), int(opt.hc_fuse),
-                     int(opt.fast_route), int(q8_v2_active()), int(gdp_v2_active()), int(hc_v2_active()));
+                     int(opt.fast_route), int(q8_v2_active()), int(gdp_v2_active()), int(hc_v2_active()),
+                     int(h2d_pipe_active()));
         std::fprintf(stderr,
                      "[nemochonk] expert cache: %.0f MiB, %.1f%% of the experts, advise=%d prewarm=%s\n",
                      double(cache.slots()) * double(nemochonk::kExpertBytes) / double(1u << 20),
@@ -560,6 +561,7 @@ private:
         bool ram_interleave = false, async_h2d = true, l0_h2d = true, q8_fuse = true, batched_argmax = true;
         bool down_retile = false, hc_fuse = true, fast_route = true;
         bool q8_v2 = true, gdp_v2 = true, hc_v2 = true;   // in effect: q8_v2_active() and so on
+        bool h2d_pipelined = true;                        // in effect: h2d_pipe_active()
         nemochonk::q8fast::Shadow shadow_head = nemochonk::q8fast::Shadow::q1;
 
         static Options from_env() {
@@ -599,6 +601,7 @@ private:
             o.ram_interleave = flag("B70_NEMOCHONK_RAM_INTERLEAVE", o.ram_interleave);
             o.async_h2d = flag("B70_NEMOCHONK_ASYNC_H2D", o.async_h2d);
             o.l0_h2d = flag("B70_NEMOCHONK_L0_H2D", o.l0_h2d);
+            o.h2d_pipelined = flag("B70_NEMOCHONK_H2D_PIPELINED", o.h2d_pipelined);
             o.q8_fuse = flag("B70_NEMOCHONK_Q8_FUSE", o.q8_fuse);   // in effect: q8_fused()
             o.batched_argmax = flag("B70_NEMOCHONK_BATCHED_ARGMAX", o.batched_argmax);
             o.down_retile = flag("B70_NEMOCHONK_DOWN_RETILE", o.down_retile);
@@ -1636,6 +1639,8 @@ private:
     bool q8_v2_active() const { return opt.q8_v2 && !q8_planar.empty(); }
     bool gdp_v2_active() const { return opt.gdp_fuse && opt.gdp_v2; }
     bool hc_v2_active() const { return opt.hc_fuse && opt.hc_v2; }
+    // B70_NEMOCHONK_H2D_PIPELINED as it is in effect. It needs the thread of B70_NEMOCHONK_ASYNC_H2D.
+    bool h2d_pipe_active() const { return h2d != nullptr && opt.h2d_pipelined; }
     // The bits of launch_gemm() in VerifyScope, whatever the mode. Row m of y starts at m * pitch.
     void gemm_planar(const DevWeight& w, const float* x, float* y, int M, int pitch) {
         nemochonk::q8fast::launch_planar_gemm(dev->q, w.ptr, x, y, w.N, w.K, M, pitch, verify_chunk_cap(8, 8), kEmit,
@@ -1771,8 +1776,18 @@ private:
             ScopedProfSink sink(prof, "gdp_prep_rec");
             if (opt.gdp_fuse) {
                 prof_emit(launch_gdp_conv_state_l2(q, d_raw, L.conv_state, L.conv, d_mixed, M, snap_conv, conv_elems));
-                prof_emit(launch_gdp_rec_gate_norm(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_gate, L.ssm_norm, d_inner, M,
-                                                   snap_state, state_elems, gdp_v2_active()));
+                // GDP_V2 launches the recurrence and the gate norm separately and returns the second event.
+                if (prof && gdp_v2_active()) {
+                    sycl::event rec_ev;
+                    const sycl::event gn_ev =
+                        launch_gdp_rec_gate_norm(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_gate, L.ssm_norm, d_inner, M, snap_state,
+                                                 state_elems, true, /*gdp_v2_variant=*/3, &rec_ev);
+                    prof_emit(rec_ev);
+                    prof_emit(gn_ev);
+                } else {
+                    prof_emit(launch_gdp_rec_gate_norm(q, d_mixed, d_beta, d_alpha, L.dt_b, L.a, L.state, d_gate, L.ssm_norm, d_inner, M, snap_state,
+                                                       state_elems, gdp_v2_active()));
+                }
             } else {
                 prof_emit(launch_gdp_conv(q, d_raw, L.conv_state, L.conv, d_mixed, M));
                 prof_emit(launch_gdp_conv_state(q, d_raw, L.conv_state, M, snap_conv, conv_elems));
@@ -1860,6 +1875,8 @@ private:
     void latent_moe(const Layer& L, int M) {
         using namespace nemochonk;
         sycl::queue& q = dev->q;
+        const bool pipelined = h2d_pipe_active();
+        const SettleOnUnwind settle{pipelined ? h2d.get() : nullptr};   // an error here leaves no job of this block behind
         if (!opt.prefetch) route(L, M);
         {
             ScopedProfSink sink(prof, "shexp");
@@ -1890,12 +1907,16 @@ private:
             const size_t half = next_half;
             next_half ^= 1;
             if (!h2d) {
-                copy_experts(L, at, end, half, half_read[half], handoff.copy);
+                copy_experts(L, at, end, half, half_read[half], handoff.copy[half]);
             } else {
-                if (at != p.hits)   // the first batch is part of the job route() posted
-                    h2d->post([this, &L, at, end, half, free = half_read[half]] { copy_experts(L, at, end, half, free, handoff.copy); });
-                HostTimer t(prof, "h2d_wait");
-                h2d->finish();
+                if (at != p.hits && !pipelined) post_batch(L, at, end, half);   // the first batch is part of the job route() posted
+                {
+                    HostTimer t(prof, "h2d_wait");
+                    h2d->finish();
+                }
+                // The next batch fills the other half while this one is installed and run. The last reader of that half was launched one
+                // batch ago, or by an earlier block, so the thread waits for nothing this one has yet to launch.
+                if (pipelined && end < p.experts) post_batch(L, end, batch_end(p, end), half ^ 1);
             }
             take_copy(half, size_t(end - at));
             if (at < p.cached) {
@@ -2045,17 +2066,25 @@ private:
         return t;
     }
 
+    // Waits for the job of the h2d thread, if there is one, when latent_moe() is left. Only an error leaves one, and that error is the
+    // one that counts. drain_both() then waits for the copies themselves.
+    struct SettleOnUnwind {
+        nemochonk::OneJobThread* thread;
+        ~SettleOnUnwind() { if (thread) (void)thread->settle(); }
+    };
+
     // Copy timings and events for the main thread, which alone keeps the profile.
     struct CopyLog {
         double advise_ms = 0.0, stage_ms = 0.0, free_ms = 0.0, submit_ms = 0.0;
         bool advised = false, staged = false;
         std::vector<std::pair<sycl::event, size_t>> events;   // with B70_PROF, and not through Level Zero
     };
-    // What the copies of a block hand to latent_moe(). Belongs to the h2d thread while it has a job; `plan` is final once announced.
+    // What the copies of a block hand to latent_moe(). Belongs to the h2d thread while it has a job, except that `plan` is final once
+    // announced and that a job only touches the copy log of the staging half it fills: the main thread reads the other one meanwhile.
     struct Handoff {
         Plan plan;
         double ids_ms = 0.0, plan_ms = 0.0;
-        CopyLog copy;
+        std::array<CopyLog, 2> copy;   // per staging half
     } handoff;
 
     void l0_read_ids(int M) {   // ids_ready has been waited for
@@ -2081,8 +2110,13 @@ private:
             handoff.plan_ms = ms_since(t0);
             const Plan p = handoff.plan;
             h2d->announce();   // from here on `uses` is only read, by both threads
-            if (p.hits < p.experts) copy_experts(L, p.hits, batch_end(p, p.hits), half, free, handoff.copy);
+            if (p.hits < p.experts) copy_experts(L, p.hits, batch_end(p, p.hits), half, free, handoff.copy[half]);
         });
+    }
+
+    // The job of a later batch: uses[at, end) into `half`.
+    void post_batch(const Layer& L, int at, int end, size_t half) {
+        h2d->post([this, &L, at, end, half, free = half_read[half]] { copy_experts(L, at, end, half, free, handoff.copy[half]); });
     }
 
     // Reads h_ids; writes cache, uses and h_tables[tables].
@@ -2229,12 +2263,13 @@ private:
         log.submit_ms = ms_since(t0);
     }
 
-    // On the main thread, once copy_experts() of `half` has returned: whatever is launched from now on sees its n experts.
+    // On the main thread, once copy_experts() of `half` has returned: whatever is launched from now on sees its n experts. The h2d thread
+    // may be filling the other half by now, so nothing of that one is touched here or in install(), run_cached() and run_raw().
     void take_copy(size_t half, size_t n) {
         if (opt.prefetch && !l0_copy.ready()) dev->q.ext_oneapi_submit_barrier({half_copied[half]});
         h2d_bytes += n * nemochonk::kExpertBytes;
         if (!prof) return;
-        const CopyLog& log = handoff.copy;
+        const CopyLog& log = handoff.copy[half];
         if (log.advised) prof->add_host("advise_willneed", log.advise_ms);
         if (log.staged) prof->add_host("stage_cpu_memcpy", log.stage_ms);
         if (l0_copy.ready()) prof->add_host("h2d_half_wait", log.free_ms);

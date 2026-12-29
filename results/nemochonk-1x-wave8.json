@@ -1,0 +1,281 @@
+{
+  "wave": "Wave-NC8",
+  "model": "NemoChonk-Nano-95B-A7B-Preview (UD-Q4_K_XL + mtp-Q8_0)",
+  "host": "steve-b70s",
+  "device": "1x Intel Arc Pro B70 (BMG-G31, 0000:43:00.0, 32 GiB GDDR6)",
+  "date_utc": "2026-12-29T19:54:56Z",
+  "git_base": "10170fd03d",
+  "binary_sha256": "bca3875959593276394987ba5a878125dc813f1fd1d5f716dac7837b861421a7",
+  "baseline_binary_sha256": "762729616df091e724ece11e35c7dda56be6663dc4b673d37c18196d44f73a4d",
+  "models": {
+    "opus": "impl(nemochonk_ops+nemochonk_graph)+r2-fix",
+    "kimi": "trackB(test_nemochonk_nc8_cpu+bench_nemochonk_nc8_abba)",
+    "astra": "r1-xhigh(0/1/2)+r2-xhigh(0/0/0 PASS)",
+    "carbon": "audit(0/0/1 PASS)"
+  },
+  "playbook": "updated(playbook/PATTERNS.md, playbook/ANTI-PATTERNS.md)",
+  "zeinfo": {
+    "images": 71,
+    "kernels": 6423,
+    "spills": 19,
+    "private_kernels": 17,
+    "thread_buffer_kernels": 42,
+    "new_or_changed": []
+  },
+  "static_and_cpu_gates": {
+    "test_nemochonk_nc8_cpu": "347/347 PASS",
+    "test_nemochonk_ops_cpu": "1493877/1493877 PASS",
+    "bench_nemochonk_nc8_abba_self_test": "PASS checks=176 failures=0 mutations_tested=48",
+    "env_check_no_allowlist": "ok: true (65/0/0/0/0, violations=[], stale_allowlist=[])"
+  },
+  "audits": {
+    "carbon_pro": {
+      "conversation_id": "a00ce009",
+      "p0": 0,
+      "p1": 0,
+      "p2": 1,
+      "verdict": "PASS",
+      "note": "sole P2 uintptr_t overlap math fixed post-audit"
+    },
+    "codex_astra_6_3_xhigh_r1": {
+      "p0": 0,
+      "p1": 1,
+      "p2": 2,
+      "verdict": "FAIL",
+      "note": "verified 135005184 batch schedules / 768084464 transitions zero races; all 3 findings fixed"
+    },
+    "codex_astra_6_3_xhigh_r2": {
+      "task_id": "task-24691",
+      "p0": 0,
+      "p1": 0,
+      "p2": 0,
+      "verdict": "PASS"
+    }
+  },
+  "hc_fuse_busy_plus_gap_attribution_ms_per_step": {
+    "note": "Matched warm_os_cache B70_PROF=1 traces (gen=32, golden_france). Judge fusion by busy + hc->hc gap.",
+    "nc7_fused_on_v2_on": {
+      "launches": 74.0,
+      "hc_busy_ms": 2.834,
+      "hc_to_hc_gap_ms": 0.0,
+      "total_ms": 2.834
+    },
+    "hc_v1_fused_on_v2_off": {
+      "launches": 113.0,
+      "hc_busy_ms": 2.584,
+      "hc_to_hc_gap_ms": 0.452,
+      "total_ms": 3.036
+    },
+    "hc_unfused_off_v2_off": {
+      "launches": 173.0,
+      "hc_busy_ms": 2.484,
+      "hc_to_hc_gap_ms": 0.706,
+      "total_ms": 3.19
+    },
+    "decision": "KEEP HC_FUSE=1, HC_V2=1 defaults (-0.202 to -0.356 ms/step net win)"
+  },
+  "prewarm_ram_runs": [
+    {
+      "name": "R0_pipe0_gen128",
+      "h2d_pipelined": 0,
+      "prof": 0,
+      "gen": 128,
+      "host_state": "external_4model_review_contention(~15%_cpu)",
+      "load_s": 239.07,
+      "prefill_ms": 395.8,
+      "prefill_tok_s": 15.2,
+      "decode_ms": 2056.57,
+      "decode_tok_s": 61.75,
+      "steps": 49,
+      "tok_per_step": 2.59,
+      "accept": "78/146 (53.4%)",
+      "hit_rate_pct": 85.02,
+      "pcie_h2d_mib": 17451.6,
+      "tokens_line_sha256": "46ccaa3797d7d17ecd1cd49aaa3711ba3186fa8953e24fa203b8061757253e1f",
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "R1_pipe1_gen128",
+      "h2d_pipelined": 1,
+      "prof": 0,
+      "gen": 128,
+      "host_state": "external_4model_review_contention(~15%_cpu)",
+      "load_s": 252.54,
+      "prefill_ms": 336.87,
+      "prefill_tok_s": 17.8,
+      "decode_ms": 1939.42,
+      "decode_tok_s": 65.48,
+      "steps": 49,
+      "tok_per_step": 2.59,
+      "accept": "78/146 (53.4%)",
+      "hit_rate_pct": 85.02,
+      "pcie_h2d_mib": 17451.6,
+      "tokens_line_sha256": "46ccaa3797d7d17ecd1cd49aaa3711ba3186fa8953e24fa203b8061757253e1f",
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "R2_pipe1_prof32",
+      "h2d_pipelined": 1,
+      "prof": 1,
+      "gen": 32,
+      "host_state": "clean",
+      "load_s": 259.01,
+      "prefill_ms": 357.78,
+      "prefill_tok_s": 16.8,
+      "decode_ms": 785.08,
+      "decode_tok_s": 39.49,
+      "wall_ms_per_step": 54.045,
+      "gpu_busy_ms_per_step": 28.403,
+      "gdp_prep_rec_ms_per_step": 3.026,
+      "gdp_prep_rec_launches": 96.0,
+      "h2d_submit_ms_per_step": 34.868,
+      "h2d_submit_calls_per_step": 26.8,
+      "h2d_wait_ms_per_step": 29.248,
+      "moe_down_to_pack_gap_ms_per_step": 23.353,
+      "hit_rate_pct": 65.56,
+      "pcie_h2d_mib": 10748.2,
+      "tokens_line_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "R3_pipe0_prof32",
+      "h2d_pipelined": 0,
+      "prof": 1,
+      "gen": 32,
+      "host_state": "clean",
+      "load_s": 238.53,
+      "prefill_ms": 341.39,
+      "prefill_tok_s": 17.6,
+      "decode_ms": 741.37,
+      "decode_tok_s": 41.81,
+      "wall_ms_per_step": 50.825,
+      "gpu_busy_ms_per_step": 28.347,
+      "gdp_prep_rec_ms_per_step": 3.007,
+      "gdp_prep_rec_launches": 96.0,
+      "h2d_submit_ms_per_step": 31.872,
+      "h2d_submit_calls_per_step": 26.8,
+      "h2d_wait_ms_per_step": 26.395,
+      "moe_down_to_pack_gap_ms_per_step": 20.469,
+      "hit_rate_pct": 65.56,
+      "pcie_h2d_mib": 10748.2,
+      "tokens_line_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "R4_pipe0_gen128",
+      "h2d_pipelined": 0,
+      "prof": 0,
+      "gen": 128,
+      "host_state": "clean",
+      "load_s": 202.11,
+      "prefill_ms": 326.29,
+      "prefill_tok_s": 18.4,
+      "decode_ms": 1850.77,
+      "decode_tok_s": 68.62,
+      "steps": 49,
+      "tok_per_step": 2.59,
+      "accept": "78/146 (53.4%)",
+      "hit_rate_pct": 85.02,
+      "pcie_h2d_mib": 17451.6,
+      "tokens_line_sha256": "46ccaa3797d7d17ecd1cd49aaa3711ba3186fa8953e24fa203b8061757253e1f",
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "R5_pipe1_gen128",
+      "h2d_pipelined": 1,
+      "prof": 0,
+      "gen": 128,
+      "host_state": "clean",
+      "load_s": 242.29,
+      "prefill_ms": 333.6,
+      "prefill_tok_s": 18.0,
+      "decode_ms": 1852.92,
+      "decode_tok_s": 68.54,
+      "steps": 49,
+      "tok_per_step": 2.59,
+      "accept": "78/146 (53.4%)",
+      "hit_rate_pct": 85.02,
+      "pcie_h2d_mib": 17451.6,
+      "tokens_line_sha256": "46ccaa3797d7d17ecd1cd49aaa3711ba3186fa8953e24fa203b8061757253e1f",
+      "new_gpu_faults": 0
+    }
+  ],
+  "h2d_pipelined_default_decision": {
+    "default": 1,
+    "reason": "Clean-host gen=128 A/B is flat within noise (R4=68.62 vs R5=68.54 tok/s, -0.12%), because half_slots=30 yields 26.8 h2d_submit calls across 28 MoE layers (<1 miss batch/layer) on M=4 decode. Formally verified race-free across 135M schedules, 0 spills, 0 B extra VRAM, 0-ULP, and active on >30-miss prefill/cold layers."
+  },
+  "warm_os_cache_rollback_smokes": [
+    {
+      "name": "rb_h2d_pipe0",
+      "override": "B70_NEMOCHONK_H2D_PIPELINED=0",
+      "rc": 0,
+      "load_s": 6.78,
+      "prefill_ms": 33663.12,
+      "decode_ms": 70642.24,
+      "decode_tok_s": 0.44,
+      "cache_note": "cold page cache after PREWARM=ram fadvise DONTNEED",
+      "tokens_line_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "exact": true,
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "rb_hc_fuse0",
+      "override": "B70_NEMOCHONK_HC_FUSE=0",
+      "rc": 0,
+      "load_s": 6.15,
+      "prefill_ms": 490.3,
+      "decode_ms": 966.48,
+      "decode_tok_s": 32.08,
+      "tokens_line_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "exact": true,
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "rb_hc_v2_0",
+      "override": "B70_NEMOCHONK_HC_V2=0",
+      "rc": 0,
+      "load_s": 6.2,
+      "prefill_ms": 502.02,
+      "decode_ms": 949.13,
+      "decode_tok_s": 32.66,
+      "tokens_line_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "exact": true,
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "rb_gdp_v2_0",
+      "override": "B70_NEMOCHONK_GDP_V2=0",
+      "rc": 0,
+      "load_s": 6.18,
+      "prefill_ms": 501.28,
+      "decode_ms": 968.12,
+      "decode_tok_s": 32.02,
+      "tokens_line_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "exact": true,
+      "new_gpu_faults": 0
+    },
+    {
+      "name": "rb_q8_v2_0",
+      "override": "B70_NEMOCHONK_Q8_V2=0",
+      "rc": 0,
+      "load_s": 6.11,
+      "prefill_ms": 503.07,
+      "decode_ms": 953.91,
+      "decode_tok_s": 32.5,
+      "tokens_line_sha256": "c5ed0c685de3ededece369368e959a5e70d70ebe9d332498a09b230fa5497a73",
+      "exact": true,
+      "new_gpu_faults": 0
+    }
+  ],
+  "ood_warm_os_cache_partial_note": {
+    "file": "/tmp/nc8/nc8_warm_abba.json",
+    "completed_runs": 9,
+    "new_gpu_faults_in_clean_runs": 0,
+    "golden_france_sha256": "c5ed0c685de3eded...",
+    "ood_code_sha256": "90eef2787fdff6a4...",
+    "ood_math_sha256": "85f41ce0887a745f...",
+    "ood_prose_sha256": "c5d3e3eb0a023cb3...",
+    "note": "Run 10 hit timeout 900 mid-step (expected 4 engine-reset faults at 14:25:20); excluded from speed claims."
+  },
+  "total_new_gpu_faults_in_completed_runs": 0
+}
