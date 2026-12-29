@@ -507,6 +507,17 @@ private:
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 
+    int prefill_chunk_rows() const {
+        const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
+        return std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
+    }
+    // A prefill records its whole prompt before it samples. After a cancel keep only the tokens the graph committed.
+    void rewind_sampling_history(std::vector<int32_t>&& prior, const int32_t* toks, size_t committed) {
+        if (!graph || !graph->sampling_active()) return;
+        graph->sampling_history = std::move(prior);
+        graph->sampling_history_append(toks, committed);
+    }
+
 public:
     UniversalEngine(const std::string& gguf_path, int card, int ctx_limit, bool use_q8_kv, int num_slots = 1)
         : UniversalEngine(gguf_path, std::vector<int>{card}, ctx_limit, use_q8_kv, num_slots) {}
@@ -627,17 +638,28 @@ public:
     int32_t prefill(const std::vector<int32_t>& toks) {
         if (graph && !toks.empty()) graph->prepare_kv_append(toks.size());
         last_prefill = {};
+        if (graph) graph->set_last_prefill_cancelled(false);
         if (toks.empty()) return -1;
+        const int start = graph ? graph->current_pos() : 0;
+        std::vector<int32_t> prior_history;
         if (graph && graph->sampling_active()) {
-            if (graph->current_pos() == 0) graph->sampling_history.clear();
+            if (start == 0) graph->sampling_history.clear();
+            prior_history = graph->sampling_history;
             graph->sampling_history_append(toks.data(), toks.size());
         }
-        const int g_max = graph ? graph->max_prefill_chunk() : MAX_PREFILL_CHUNK;
-        const int max_chunk = std::max(1, std::min(g_max, env_int("B70_PREFILL_CHUNK", g_max)));
+        const int max_chunk = prefill_chunk_rows();
         if (graph && graph->supports_host_prefill()) {
             const int32_t next_tok = graph->prefill_tokens(toks.data(), toks.size(), max_chunk);
             cur_pos = graph->current_pos();
             last_prefill = graph->last_prefill_stats();
+            if (graph->last_prefill_cancelled()) {
+                // Whatever path the graph took (host cache, PC resume, pictures): restored + evaluated == new rows.
+                const size_t committed = static_cast<size_t>(std::max(0, cur_pos - start));
+                last_prefill.restored = std::min(last_prefill.restored, committed);
+                last_prefill.evaluated = committed - last_prefill.restored;
+                rewind_sampling_history(std::move(prior_history), toks.data(), committed);
+                return -1;
+            }
             return next_tok;
         }
         struct PrefillFutureGuard {
@@ -646,7 +668,8 @@ public:
         } future_guard{graph.get()};
         size_t off = 0;
         int32_t next_tok = -1;
-        while (off < toks.size()) {
+        bool cancelled = false;
+        while (off < toks.size() && !(cancelled = graph && graph->cancel_requested())) {
             int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_chunk), toks.size() - off));
             bool is_last = (off + chunk == toks.size());
             const size_t rem = toks.size() - (off + static_cast<size_t>(chunk));
@@ -659,8 +682,52 @@ public:
             next_tok = forward_chunk(toks.data() + off, chunk, is_last);
             off += chunk;
         }
+        if (cancelled || (graph && graph->cancel_requested())) {   // the second poll: an X during the last chunk
+            graph->set_last_prefill_cancelled(true);
+            last_prefill.restored = 0;
+            last_prefill.evaluated = off;
+            last_prefill.restore_ms = 0.0;
+            rewind_sampling_history(std::move(prior_history), toks.data(), off);
+            return -1;
+        }
         last_prefill.restored = 0;
         last_prefill.evaluated = toks.size();
+        return next_tok;
+    }
+
+    // Wave-P0 (serve `KP`): evaluate suffix[0, n) behind the live rows [0, cur_pos), without a reset, a host-cache
+    // lookup or a snapshot. A cancel keeps the chunks already committed: cur_pos == last_prefill.restored + evaluated.
+    // No set_prefill_future_tokens hint: graphs use it to skip drafter rows, and a cancel can end the prompt anywhere.
+    // It bypasses prefill_tokens() and so a graph's in_prefill state, which on TP Dense / MLA-MoE picks the FP32 wire
+    // for a one-row chunk: the caller checks that the graph has none (serve_append_ok in b70_engine.cpp).
+    int32_t prefill_append(const int32_t* suffix, size_t n) {
+        last_prefill = {};
+        graph->set_last_prefill_cancelled(false);
+        if (!suffix || n == 0) return -1;
+        const int orig_pos = graph->current_pos();
+        if (n > static_cast<size_t>(std::max(0, max_ctx - orig_pos)))
+            throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        graph->prepare_kv_append(n);
+        std::vector<int32_t> prior_history;
+        if (graph->sampling_active()) {
+            prior_history = graph->sampling_history;
+            graph->sampling_history_append(suffix, n);
+        }
+        const size_t eff_chunk = static_cast<size_t>(prefill_chunk_rows());
+        size_t off = 0;
+        int32_t next_tok = -1;
+        bool cancelled = false;
+        while (off < n && !(cancelled = graph->cancel_requested())) {
+            const size_t chunk = std::min(eff_chunk, n - off);
+            next_tok = forward_chunk(suffix + off, static_cast<int>(chunk), off + chunk == n);   // also sets cur_pos
+            off += chunk;
+        }
+        if (cancelled || graph->cancel_requested()) {   // the second poll: an X during the last chunk
+            graph->set_last_prefill_cancelled(true);
+            next_tok = -1;
+            rewind_sampling_history(std::move(prior_history), suffix, off);
+        }
+        last_prefill = {.restored = static_cast<size_t>(orig_pos), .evaluated = off, .restore_ms = 0.0, .keep_ms = 0.0};
         return next_tok;
     }
 

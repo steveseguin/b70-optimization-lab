@@ -3255,6 +3255,7 @@ public:
     PrefillCacheStats last_prefill_stats() const override { return hc_last_; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         hc_last_ = {};
+        set_last_prefill_cancelled(false);
         if (n == 0) return -1;
         if (!tokens) throw std::invalid_argument("Muse: null prompt tokens");
         check_append(n);
@@ -3301,11 +3302,20 @@ public:
         if (restored < n) {
             const int eff_chunk = std::clamp(max_chunk, 1, prefill_rows());
             size_t off = restored;
-            while (off < n) {
+            bool cancelled = false;
+            while (off < n && !(cancelled = cancel_requested())) {
                 const int chunk = int(std::min<size_t>(size_t(eff_chunk), n - off));
                 const bool is_last = (off + size_t(chunk) == n);
                 next_tok = forward_chunk(tokens + off, chunk, is_last);
                 off += size_t(chunk);
+            }
+            if (cancelled || cancel_requested()) {   // the second poll: an X during the last chunk
+                // Rows [0, pos_) stay live; no snapshot, so the reply is not delayed.
+                set_last_prefill_cancelled(true);
+                prefill_.reset();   // the prompt ends here, not at the target prepare() set
+                hc_last_.restored = restored;
+                hc_last_.evaluated = off - restored;
+                return -1;
             }
             if (hc_active()) {
                 const double t0 = now_s();
@@ -3449,7 +3459,7 @@ public:
     int mtp_draft_count() const override { return assistant_ ? spec_k_ : lookup_k_; }
     const char* spec_kind() const override { return assistant_ ? "dflash2" : (lookup_k_ ? "lookup" : "none"); }
     void set_spec_stats(bool on) override { spec_stats_ = on; }
-    void finish_request() override { finish_request_impl(/*allow_save=*/true); }
+    void finish_request() override { finish_request_impl(/*allow_save=*/!last_req_cancelled_); }
     void finish_request_impl(bool allow_save) {
         double finish_keep_ms = 0.0;
         if (allow_save && hc_active() && hc_hist_ok_ && pos_ > 0) {

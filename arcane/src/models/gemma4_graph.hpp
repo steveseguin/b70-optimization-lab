@@ -1348,8 +1348,13 @@ public:
         if (n > static_cast<size_t>(slot_ctx - cur_pos)) throw std::out_of_range("Gemma4 context limit exceeded");
         // Validate the entire request before a cache restore or the first asynchronous copy.
         if (first_non_vocab(tokens, n) != n) {
+            const int start = cur_pos;
             const int32_t next = forward_multimodal(tokens, n, max_chunk, true);
-            hc.last.evaluated = n;
+            hc.last.evaluated = static_cast<size_t>(cur_pos - start);
+            if (cancel_requested()) {   // stopped between two parts, or an X during the last one
+                set_last_prefill_cancelled(true);
+                return -1;
+            }
             return next;
         }
         const bool sampling = sampling_active() || json_active();
@@ -1415,6 +1420,8 @@ public:
             }
         }
         const int32_t next = hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+        // The KV may stop short of the prompt, or have no snapshot to pair with: store nothing under this prompt.
+        if (last_prefill_cancelled()) return -1;
         if (exact_prefix_h_enabled_ && hc.active(wide_slots) && hc.hist_ok && !swa_ring_.active &&
             hc.last.evaluated > 0 && cur_pos == static_cast<int>(n) &&
             n >= hc.cache.min_tokens() && hc.hist.size() == n && cfg.n_embd > 0) {
@@ -2096,6 +2103,7 @@ private:
         hc.invalidate();
         int32_t next = -1;
         for (const Part& part : parts) {
+            if (cancel_requested()) return -1;   // whole parts only; prefill_tokens reports the cancel
             const bool last = logits && part.offset + part.count == n;
             const auto* ids = tokens + part.offset;
             if (!part.picture) {

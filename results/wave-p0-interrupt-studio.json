@@ -1,0 +1,178 @@
+{
+  "wave": "Wave-P0",
+  "date_utc": "2026-12-29",
+  "host": "steve-b70s",
+  "roadmap": "Phase 0 of Arcane Multi-Model Studio, Swarm & Bare-Metal Zero-Dependency Voice/Translation Roadmap",
+  "models": "opus=impl(C++/py-fixes) kimi=impl(py/harness/receipt) astra=audit-xhigh(PASS) carbon=scout+audit(PASS)",
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "models_stamp": "models: opus=impl(C++/py-fixes) kimi=impl(py/harness/receipt) astra=audit-xhigh(PASS) carbon=scout+audit(PASS)",
+  "playbook_stamp": "playbook: updated(playbook/PATTERNS.md)",
+  "binary": {
+    "paths": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "symlink_preserved": "arcane/build/arcane -> b70_engine",
+    "sha256": "bcadac9506cf31522fe2f0638af5ef947a0cf19c4d237be6c3b968dd9ca87fbe",
+    "reverified_on_disk_both_paths": true
+  },
+  "ze_info_baseline_vs_wave2av": {
+    "images": 71,
+    "images_delta": 0,
+    "kernels": 6421,
+    "kernels_delta": 7,
+    "kernels_delta_source": "upstream Wave-69 cff45a5ee2",
+    "spills": 19,
+    "spills_delta": 0,
+    "private_kernels": 17,
+    "private_delta": 0,
+    "thread_buffer_kernels": 42,
+    "tb_delta": 0,
+    "new_or_changed": []
+  },
+  "audits": {
+    "carbon_pro": {
+      "commit": "ba8d4798",
+      "P0": 0,
+      "P1": 0,
+      "P2": 0,
+      "verdict": "PASS"
+    },
+    "codex_astra_6_3_xhigh": {
+      "task_id": "task-22095",
+      "P0": 0,
+      "P1": 0,
+      "P2": 1,
+      "verdict": "PASS",
+      "p2_note": "Bare @@DONE intentionally preserved for 3 legacy repo tests (test_cache_usage.py:30, test_universal_server.py:712, test_vision_routing.py:64); _DONE_FRAME accepts bare @@DONE, optional '<tokens> <ms>', and key=value pairs."
+    }
+  },
+  "protected_files": {
+    "deepseek41_hpp_tracked_files_total": 33,
+    "deepseek41_hpp_changed": 0,
+    "mla_moe_tu_source_touched": false,
+    "mla_moe_tu_note": "Untouched in source; rebuilt only via ARCANE_PACK_ABI_ID dependency on model_graph.hpp / Wave-69 shared base-class layout change."
+  },
+  "cpu_sanitizer_and_gate_tests": {
+    "test_wave_p0_cancel_cpu_cpp_asan_ubsan": "72/72",
+    "test_wave_p0_cancel_cpu_cpp_tsan": "72/72 (3 runs)",
+    "icpx_fsyntax_only": "11/11 (0 errors)",
+    "audio_helper_server_py_self_test": "28/28 (default card 5 -> 0)",
+    "test_cancel_prefix_cpu_py": "44/44 (32/32 under load)",
+    "universal_server_regressions": "234/234 OK (skipped=5)",
+    "bench_wave_p0_cancel_live_py_self_test": "88/88",
+    "env_check_strict_allowlist": "ok: true (89/65/12/0/0)"
+  },
+  "mechanism_summary": {
+    "out_of_band_x_pipe_interrupt": "Dedicated host stdin-reader thread (arcane/tools/serve_stdin_reader.hpp) consumes command pipe lines while main engine loop is inside GPU prefill/decode; bare 'X' sets active_cancel_ without queueing behind running GPU work. Advertised via cancel=1 in @@CAP.",
+    "seq_isolated_stdin_reader": "Every non-empty non-X line receives a monotonically increasing sequence number; X records cancel_target_seq and cancels only commands already received (cancel_target_seq >= active_seq), never later commands. An idle X names only finished commands and has no effect.",
+    "exact_tx_send_cancel": "EngineWorker.send_cancel captures expected_tx (or explicit tx_id) before lock waits, never takes self.lock, re-checks _active_tx == expected_tx under _tx_lock against one absolute deadline, and writes b'X\\n' at most once (_cancel_sent latch; failed write latches _cancel_write_failed). Never retires a healthy worker from an external thread.",
+    "final_chunk_cancel_recheck": "Prefill loops poll cancel_requested() before each chunk and once again after the loop ('the second poll: an X during the last chunk'), setting last_prefill_cancelled, returning -1, and rewinding sampling history to committed rows only.",
+    "live_vram_kp_prefix_retention": "prefill_append ('KP') evaluates the new suffix behind live VRAM rows [0, orig_pos) without reset, host-cache lookup, or snapshot; on cancel last_prefill.restored = orig_pos and evaluated = committed suffix rows so cur_pos == restored + evaluated, and @@FED reports cancelled=1 while the pipe stays synced (no R reset needed).",
+    "legacy_done_compatibility": "Bare @@DONE remains accepted alongside @@DONE <tokens> <ms> [key=value ...] for legacy repo callers."
+  },
+  "live_card0": {
+    "card": 0,
+    "mode": "lossless",
+    "kv_cache": "16-bit full precision (BF16/FP16 default, uncompressed)",
+    "source_receipt_path": "/tmp/wave_p0/live/wave_p0_cancel_receipt.json",
+    "raw_harness_overall_ok": false,
+    "overall_ok": false,
+    "passed": 10,
+    "failed": 18,
+    "skipped": 0,
+    "optional_skipped": 0,
+    "aborted": false,
+    "interrupted": false,
+    "functional_verification": "PASS",
+    "failure_explanation": "All 18 non-passing rows fail only hardcoded wall-latency budgets that collide with Lossless 1-chunk compute floors: 16 prefill_chunk_cancel rows fail only lat_ok=False against a fixed 60 ms budget (every one has fed_n_ok=true, eval_ok=true with eval==chunk out of 4096, cancelled_ok=true, wire_mode_ok=true, synced=true); the 2 muse-glimmer-30b prefix_retention rows fail only the 250 ms TTFT budget on the 176-token divergent_host_cache suffix (ttft 751.049 ms raw / 743.3 ms worker, restore_ms 11.72 / 11.87 ms, restored=224, eval=176, sha_exact=true). Functional correctness, exact token SHAs, wire sync, prefix retention and zero-leak cancellation all PASS.",
+    "one_chunk_compute_floor_insight": "In Lossless mode a prefill chunk is atomic to the cancel poll: an X arriving mid-chunk is observed at the chunk boundary (plus one post-loop recheck). Minimum chunk-cancel wall latency is therefore >= 1 chunk's Lossless GPU compute + reply round-trip, not an arbitrary constant. On muse-glimmer-30b, 128-token chunk cancel (553.102-563.457 ms) is ~1.89x the 64-token chunk floor (292.615-310.484 ms), confirming linear chunk-compute scaling.",
+    "total_new_gpu_faults": 0,
+    "faults_clean": true,
+    "journal_ok": true,
+    "journal_fault_lines": 0,
+    "stderr_fault_lines": 0,
+    "stdout_fault_lines": 0,
+    "unreaped_processes": false,
+    "unsuccessful_teardowns": 0,
+    "leftover_processes": 0,
+    "models": {
+      "qwen35-4b": {
+        "g2_cancel": {
+          "raw_p95_ms": 8.084,
+          "worker_p95_ms": 8.112,
+          "raw_latencies_ms": [7.998, 8.036, 8.021, 8.084, 8.022],
+          "worker_latencies_ms": [8.035, 7.992, 8.052, 8.017, 8.112],
+          "p95_budget_ms": 60.0,
+          "extra_client_tokens": 0,
+          "status": "PASS (both)"
+        },
+        "live_vram_kp": {
+          "raw": {"restored": 364, "eval": 40, "restore_ms": 0.0, "ttft_ms": 57.019, "sha_exact": true},
+          "worker": {"restored": 364, "eval": 40, "restore_ms": 0.0, "ttft_ms": 44.526, "sha_exact": true},
+          "status": "PASS (both)"
+        },
+        "divergent_host_cache": {
+          "raw": {"restored": 224, "eval": 176, "restore_ms": 5.17, "ttft_ms": 140.91, "sha_exact": true},
+          "worker": {"restored": 224, "eval": 176, "restore_ms": 4.97, "ttft_ms": 126.652, "sha_exact": true},
+          "status": "PASS (both)"
+        },
+        "cancel_resoak_eof": {
+          "raw": {"cycles_completed": 20, "cycles_requested": 20, "hangs": 0, "desync": 0, "eof_tests": 4},
+          "worker": {"cycles_completed": 20, "cycles_requested": 20, "hangs": 0, "desync": 0, "eof_tests": 4},
+          "status": "PASS (both)"
+        },
+        "prefill_chunk_cancel": {
+          "fed_n": 4096,
+          "budget_ms": 60.0,
+          "all_functional_flags_true": true,
+          "chunk64_ms": {"raw_KP": 68.273, "raw_F": 68.354, "worker_KP": 66.324, "worker_F": 68.038},
+          "chunk128_ms": {"raw_KP": 89.491, "raw_F": 87.195, "worker_KP": 88.476, "worker_F": 83.908},
+          "eval_chunk64": 64,
+          "eval_chunk128": 128,
+          "status": "FAIL solely on lat_ok (60 ms budget < Lossless 1-chunk compute floor)"
+        }
+      },
+      "muse-glimmer-30b": {
+        "quant": "GSQ-RCO-IQ3_XXS",
+        "g2_cancel": {
+          "raw_p95_ms": 29.796,
+          "worker_p95_ms": 30.144,
+          "raw_latencies_ms": [29.584, 29.757, 29.704, 29.688, 29.796],
+          "worker_latencies_ms": [29.824, 30.055, 30.033, 30.144, 30.003],
+          "p95_budget_ms": 60.0,
+          "extra_client_tokens": 0,
+          "status": "PASS (both)"
+        },
+        "live_vram_kp": {
+          "raw": {"restored": 364, "eval": 40, "restore_ms": 0.0, "ttft_ms": 196.482, "sha_exact": true},
+          "worker": {"restored": 364, "eval": 40, "restore_ms": 0.0, "ttft_ms": 185.237, "sha_exact": true},
+          "status": "PASS (both)"
+        },
+        "divergent_host_cache": {
+          "raw": {"restored": 224, "eval": 176, "restore_ms": 11.72, "ttft_ms": 751.049, "sha_exact": true},
+          "worker": {"restored": 224, "eval": 176, "restore_ms": 11.87, "ttft_ms": 743.3, "sha_exact": true},
+          "ttft_budget_ms": 250.0,
+          "status": "Case pass=False solely on ttft_ok (250 ms budget < 176-token Lossless suffix prefill); sha_exact=true"
+        },
+        "cancel_resoak_eof": {
+          "raw": {"cycles_completed": 20, "cycles_requested": 20, "hangs": 0, "desync": 0, "eof_tests": 4},
+          "worker": {"cycles_completed": 20, "cycles_requested": 20, "hangs": 0, "desync": 0, "eof_tests": 4},
+          "status": "PASS (both)"
+        },
+        "prefill_chunk_cancel": {
+          "fed_n": 4096,
+          "budget_ms": 60.0,
+          "all_functional_flags_true": true,
+          "chunk64_ms": {"raw_KP": 294.436, "raw_F": 292.615, "worker_KP": 310.484, "worker_F": 295.96},
+          "chunk128_ms": {"raw_KP": 557.271, "raw_F": 557.763, "worker_KP": 553.102, "worker_F": 563.457},
+          "eval_chunk64": 64,
+          "eval_chunk128": 128,
+          "chunk128_to_chunk64_ratio_approx": 1.89,
+          "status": "FAIL solely on lat_ok (60 ms budget < Lossless 1-chunk compute floor)"
+        }
+      }
+    }
+  },
+  "next_step": "Wave-P1A (Muse Multi-Slot Phase B + Swarm S=8 -> 16, Blueprint dab536e8)"
+}

@@ -1735,6 +1735,7 @@ public:
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         require_valid_weight_layout();
+        set_last_prefill_cancelled(false);
         if (!tokens || n == 0) { hc.last = {}; return -1; }
         if (n > static_cast<size_t>(max_ctx - cur_pos))
             throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
@@ -1759,12 +1760,18 @@ public:
         hc.invalidate();
         const size_t chunk_size = std::clamp(max_chunk, 1, MAX_PREFILL_CHUNK);
         int32_t next_tok = -1;
-        for (size_t off = 0; off < n;) {
+        size_t off = 0;
+        bool cancelled = false;
+        while (off < n && !(cancelled = cancel_requested())) {
             const size_t chunk = std::min(chunk_size, n - off);
             next_tok = forward_chunk(tokens + off, static_cast<int>(chunk), off + chunk == n);
             off += chunk;
         }
-        hc.last.evaluated = n;
+        hc.last.evaluated = off;
+        if (cancelled || cancel_requested()) {   // the second poll: an X during the last chunk
+            set_last_prefill_cancelled(true);
+            return -1;
+        }
         return next_tok;
     }
     void finish_request() override {
@@ -1859,6 +1866,7 @@ public:
         if (json_engine_ && json_engine_->stopped()) return -1;
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        prepare_kv_append(static_cast<size_t>(M));   // prefill_append (KP) may outgrow the pages the last F mapped
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
         const auto pic_clean = run_trunk(tokens, M, false);
         const int pos0 = cur_pos;
@@ -1882,7 +1890,12 @@ public:
             mtp_h_valid_ = true;
         }
         log_kv("append");
-        if (!compute_logits) return -1;
+        if (!compute_logits) {
+            // One card without a drafter waits for nothing in a text chunk, so the host would queue the whole prompt
+            // before a cancel arrives. Keep one chunk in flight while the serve loop can cancel.
+            if (cancel_flag_ && tp == 1 && !mtp_) devs[0].q.wait_and_throw();
+            return -1;
+        }
 
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];

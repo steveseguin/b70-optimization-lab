@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -262,6 +263,17 @@ public:
     virtual bool supports_host_prefill() const { return false; }
     virtual int32_t prefill_tokens(const int32_t* /*tokens*/, size_t /*n*/, int /*max_chunk*/) { return -1; }
     virtual PrefillCacheStats last_prefill_stats() const { return {}; }
+    // Wave-P0 cooperative cancel (serve `X`). The worker owns the flag; prefill loops poll it before each chunk and
+    // after the last one, and stop with last_prefill_cancelled() set, leaving rows [0, current_pos()) valid. Null
+    // outside the serve loop and for graphs it does not advertise cancel=1 for.
+    void set_cancel_flag(const std::atomic<bool>* f) noexcept { cancel_flag_ = f; }
+    bool cancel_requested() const noexcept { return cancel_flag_ && cancel_flag_->load(std::memory_order_acquire); }
+    void set_last_prefill_cancelled(bool v) noexcept { last_prefill_cancelled_ = v; }
+    bool last_prefill_cancelled() const noexcept { return last_prefill_cancelled_; }
+    // Set by the serve loop around finish_request() of a cancelled request: clear the request's counters, but save no
+    // snapshot (its D2H copy would delay the next command).
+    void set_last_req_cancelled(bool v) noexcept { last_req_cancelled_ = v; }
+    bool last_req_cancelled() const noexcept { return last_req_cancelled_; }
     virtual void finish_request() {}
 
     // Optional built-in Multi-Token Prediction (MTP) speculative decoding (e.g. Qwen4 blk.40)
@@ -345,6 +357,9 @@ protected:
     sampler::SamplingParams sampling_{};
     std::unique_ptr<json_schema::Engine> json_engine_;
     uint32_t json_mask_bits_ = 0;
+    const std::atomic<bool>* cancel_flag_ = nullptr;
+    bool last_prefill_cancelled_ = false;
+    bool last_req_cancelled_ = false;
 };
 
 } // namespace b70

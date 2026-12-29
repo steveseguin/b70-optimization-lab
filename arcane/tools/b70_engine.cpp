@@ -26,12 +26,14 @@
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
 #include "b70_cli_args.hpp"
+#include "serve_stdin_reader.hpp"
 #include "tokenizer_pipe.hpp"
 #include "platform.hpp"
 #include "dense_prefix_ckpt.hpp"
 #include "ple_compat_check.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <chrono>
@@ -41,6 +43,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -292,6 +295,33 @@ static bool serve_host_cache_active(const b70::UniversalEngine& eng) {
     return eng.graph->supports_host_prefill() && b70::parse_host_cache_env(eng.wide_slots, true).enabled;
 }
 
+// Wave-P0: cancel=1 only where every single-sequence prefill path polls cancel_requested() between chunks. Elsewhere an
+// X would wait for the whole prompt, so the loop ignores it (cancel=0).
+template <class Engine>
+static bool serve_cancel_ok(const Engine& eng) {
+    if constexpr (!std::is_same_v<Engine, b70::UniversalEngine>) {
+        return false;   // native Inkling-2 runs its own prefill
+    } else {
+        const std::string& arch = eng.cfg.arch;
+        auto is = [&](std::initializer_list<const char*> names) {
+            return std::any_of(names.begin(), names.end(), [&](const char* a) { return arch == a; });
+        };
+        if (is({"qwen4exp", "deepseek41", "deepseek2", "glm4moelite"})) return false;
+        if (!eng.graph->supports_host_prefill()) return true;   // UniversalEngine::prefill's own loop
+        if (is({"lfm2", "lfm2moe", "lfm3"})) return !eng.graph->supports_vision();   // its picture loop does not poll
+        return is({"qwen35", "qwen35moe", "muse-glimmer", "gemma4",
+                   "llama", "qwen2", "qwen3", "phi3", "qwen3moe", "minicpm5"});   // the last six: DenseGraph
+    }
+}
+
+// KP may append with forward_chunk() directly only where a prefill chunk needs no graph state of its own. On TP, Dense
+// and MLA-MoE send a one-row chunk over the decode wire (BF16) unless their prefill_tokens() marks it as prefill.
+template <class Engine>
+static bool serve_append_ok(const Engine& eng) {
+    const std::string& arch = eng.cfg.arch;
+    return eng.cards.size() == 1 || arch == "qwen35" || arch == "qwen35moe" || arch == "muse-glimmer";
+}
+
 static const char* engine_kv_name(const b70::UniversalEngine& eng) { return eng.kv_name(); }
 static const char* engine_kv_name(const CliInklingEngine& eng) {
 #ifdef B70_XE_LPG
@@ -378,6 +408,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
     // WC accepted. Older parsers ignore unknown k=v tokens.
     // Wave-18N (#416): prefix_ckpt=1 -> PC save|load|delete <id> and PC purge (--prefix-cache-dir Dense workers).
+    // Wave-P0: cancel=1 -> `X` cancels the commands received before it (@@FED ... cancelled=1, @@DONE ...
+    // reason=cancelled for G2), and `KP <tok> ...` is an F of the whole prompt that keeps a live prefix. cancel=0 ->
+    // `X` is read and ignored, without a reply.
+    const bool cancel_ok = serve_cancel_ok(eng);
     const bool wide_ok = eng.graph->supports_wide_batch() && eng.wide_slots > 1;
     // The Xe-LPG worker excludes these model bridges.
     auto wide_cache_ok = [&]() {
@@ -414,12 +448,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
-                " prefix_ckpt=%d wide_cone=%d%s\n",
+                " prefix_ckpt=%d wide_cone=%d cancel=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
-                json.supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
+                json.supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, cancel_ok ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -439,9 +473,22 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     const int vocab_limit = eng.cfg.vocab_size > 0 ? eng.cfg.vocab_size : std::numeric_limits<int>::max();
     int32_t pending_tok = -1;
     bool needs_reset = false;
+    // Token ids behind KV rows [0, cur_pos); empty with cur_pos > 0 after a wide command, which KP answers with a reset.
+    std::vector<int32_t> live_tokens;
+    std::atomic<bool> active_cancel{false};
+    struct CancelFlagGuard {
+        b70::ModelGraphBase& graph;
+        ~CancelFlagGuard() { graph.set_cancel_flag(nullptr); }
+    } cancel_flag_guard{*eng.graph};
+    if (cancel_ok) eng.graph->set_cancel_flag(&active_cancel);
+    b70::serve::ServeStdinReader reader(b70::serve::ServeStdinReader::ProcessStdin{}, &active_cancel);
+    auto is_cancelled = [&] { return cancel_ok && active_cancel.load(std::memory_order_acquire); };
     std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) continue;
+    while (reader.pop(line)) {
+        struct ActiveCommand {
+            b70::serve::ServeStdinReader& reader;
+            ~ActiveCommand() { reader.clear_active(); }
+        } active_command{reader};
         auto fields = b70::cli::split_fields(line);
         if (fields.empty()) continue;
         const std::string cmd(fields[0]);
@@ -452,6 +499,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         auto failed = [&](const std::exception& e) {
             needs_reset = true;
             pending_tok = -1;
+            live_tokens.clear();
             // Graphs propagate sampler failures after aborting/joining TP
             // peers. No worker barrier is live at this command boundary.
             if (dynamic_cast<const b70::sampler::JsonDeadEnd*>(&e))
@@ -460,6 +508,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
         };
         if (cmd == "Q") {
+            live_tokens.clear();
             try { eng.reset(); } catch (...) {}
             reply("@@BYE");
             break;
@@ -475,6 +524,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 if (r.sequence_failed) {
                     needs_reset = true;
                     pending_tok = -1;
+                    live_tokens.clear();
                 }
                 reply(r.line);
             }
@@ -564,6 +614,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             }
         } else if (cmd == "R") {
             pending_tok = -1;
+            live_tokens.clear();
             try {
                 eng.reset();
                 eng.graph->json_reset();  // retain the schema and stop overlay until J reset
@@ -594,10 +645,15 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>");
                 continue;
             }
+            if (is_cancelled()) {
+                reply("@@ERR cancelled");
+                continue;
+            }
             try {
                 std::string out;
                 eng.add_picture(key, w, h, std::string(fields[4]), out);
-                reply(out);
+                // An X during the encode: the picture stays registered under its key; cur_pos and live_tokens did not move.
+                reply(is_cancelled() ? "@@ERR cancelled" : out);
             } catch (const b70::NoVisionError&) {
                 reply("@@ERR no_vision");
             } catch (const std::invalid_argument& e) {
@@ -605,7 +661,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 reply("@@ERR failed I: " + one_line(e.what()));
             }
-        } else if (cmd == "F") {
+        } else if (cmd == "F" || cmd == "KP") {
+            // KP <whole prompt>: like R + F, but rows already live stay in place when they are a prefix of the prompt.
+            const bool keep_prefix = cmd == "KP";
             // A staged PC load is consumed by the graph's prefill or dropped here, whatever this F's outcome.
             struct DropStaged {
                 b70::pckpt::Session* s;
@@ -616,32 +674,94 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             // refused with parse_token_fields' own message.
             std::string err = b70::cli::parse_token_fields(fields, 1, std::numeric_limits<int>::max(), toks);
             if (err.empty() && toks.empty() && json.active()) err = "empty structured prompt";
+            if (err.empty() && toks.empty() && keep_prefix) err = "KP needs the whole prompt";
+            const int first_pos = keep_prefix ? 0 : eng.cur_pos;
             for (size_t i = 0; err.empty() && i < toks.size(); ++i)
                 if (toks[i] >= vocab_limit && !eng.is_picture(toks[i]))
                     err = "token " + std::to_string(toks[i]) + " is outside the vocabulary";
-            if (err.empty() && toks.size() > static_cast<size_t>(std::max(0, eng.max_ctx - eng.cur_pos)))
+            if (err.empty() && toks.size() > static_cast<size_t>(std::max(0, eng.max_ctx - first_pos)))
                 err = "prompt of " + std::to_string(toks.size()) + " tokens does not fit the context (" +
-                      std::to_string(eng.max_ctx - eng.cur_pos) + " positions left)";
+                      std::to_string(eng.max_ctx - first_pos) + " positions left)";
             if (!err.empty()) {
                 reply("@@ERR bad_request " + err);
                 continue;
             }
-            if (needs_reset) {
+            if (needs_reset && !keep_prefix) {
                 pending_tok = -1;
                 reply("@@ERR needs_reset");
                 continue;
             }
+            if (is_cancelled()) {   // cancelled while queued: the sequence is untouched
+                pending_tok = -1;
+                std::printf("@@FED %zu -1 0.00 restored=0 eval=0 restore_ms=0.00 cancelled=1\n", toks.size());
+                std::fflush(stdout);
+                continue;
+            }
             try {
                 auto t0 = std::chrono::steady_clock::now();
-                pending_tok = eng.prefill(toks);
-                if (json.active() && (pending_tok < 0 || pending_tok >= vocab_limit))
+                size_t restored = 0, evaluated = 0;
+                double restore_ms = 0.0;
+                bool reused = false;
+                if (keep_prefix) {
+                    // Reuse the live rows only when they are a whole prefix of the prompt: recurrent state cannot rewind.
+                    const size_t lcp = !needs_reset && b70::serve::live_tracked(live_tokens, eng.cur_pos)
+                                           ? b70::serve::lcp_len(live_tokens, toks) : 0;
+                    const bool whole = eng.cur_pos > 0 && lcp == static_cast<size_t>(eng.cur_pos) &&
+                                       eng.graph->current_pos() == eng.cur_pos && !json.active();
+                    if (whole && lcp == toks.size() && !eng.graph->sampling_active() && pending_tok >= 0) {
+                        restored = lcp;   // the pending greedy prediction already answers this prompt
+                        reused = true;
+                    } else if constexpr (requires { eng.prefill_append(toks.data(), toks.size()); }) {
+                        if (whole && lcp < toks.size() && serve_append_ok(eng) && (!ckpt || !ckpt->armed()) &&
+                            std::none_of(toks.begin() + static_cast<std::ptrdiff_t>(lcp), toks.end(),
+                                         [&](int32_t t) { return eng.is_picture(t); })) {
+                            // The repetition window is the tail of everything fed, whatever earlier requests recorded.
+                            if (eng.graph->sampling_active()) eng.graph->sampling_history = live_tokens;
+                            eng.graph->set_last_prefill_cancelled(false);
+                            pending_tok = -1;
+                            pending_tok = eng.prefill_append(toks.data() + lcp, toks.size() - lcp);
+                            if (!b70::serve::sync_after_prefill(live_tokens, {toks.begin() + static_cast<std::ptrdiff_t>(lcp),
+                                                                              toks.end()}, static_cast<int>(lcp), eng.cur_pos))
+                                throw std::runtime_error("KP: the sequence position does not match the prompt");
+                            restored = eng.last_prefill.restored;
+                            evaluated = eng.last_prefill.evaluated;
+                            reused = true;
+                        }
+                    }
+                }
+                if (!reused) {
+                    if (keep_prefix) {
+                        live_tokens.clear();
+                        pending_tok = -1;
+                        // A reset drops a prefix staged by PC load, which needs an empty sequence anyway: use it.
+                        const bool staged = ckpt && ckpt->armed() && !needs_reset && eng.cur_pos == 0 &&
+                                            eng.graph->current_pos() == 0;
+                        if (!staged) {
+                            needs_reset = true;   // until the reset has succeeded
+                            eng.reset();
+                        }
+                        eng.graph->json_reset();
+                        needs_reset = false;
+                    }
+                    const int prev_pos = eng.cur_pos;
+                    eng.graph->set_last_prefill_cancelled(false);   // for engines whose prefill never polls the flag
+                    pending_tok = eng.prefill(toks);
+                    (void)b70::serve::sync_after_prefill(live_tokens, toks, prev_pos, eng.cur_pos);
+                    restored = eng.last_prefill.restored;
+                    evaluated = eng.last_prefill.evaluated;
+                    restore_ms = eng.last_prefill.restore_ms;
+                }
+                // Also an X after the graph's last poll. Either way the committed rows stay in live_tokens for the next KP.
+                const bool cancelled = eng.graph->last_prefill_cancelled() || is_cancelled();
+                eng.graph->set_last_prefill_cancelled(false);
+                if (cancelled) pending_tok = -1;
+                else if (json.active() && (pending_tok < 0 || pending_tok >= vocab_limit))
                     throw b70::sampler::JsonDeadEnd();
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                // The elapsed time covers the whole F, including any prefix restore.
-                const auto& pf = eng.last_prefill;
-                std::printf("@@FED %zu %d %.2f restored=%zu eval=%zu restore_ms=%.2f\n", toks.size(), pending_tok, ms,
-                            pf.restored, pf.evaluated, pf.restore_ms);
+                // The elapsed time covers the whole command, including any reset or prefix restore.
+                std::printf("@@FED %zu %d %.2f restored=%zu eval=%zu restore_ms=%.2f%s\n", toks.size(), pending_tok, ms,
+                            restored, evaluated, restore_ms, cancelled ? " cancelled=1" : "");
                 std::fflush(stdout);
             } catch (const std::exception& e) {
                 failed(e);
@@ -706,6 +826,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
                 if (slot == 0 && res.restored > 0) {
                     eng.cur_pos = eng.graph->current_pos();
+                    live_tokens.clear();
                     pending_tok = -1;
                 }
                 const double ms = std::chrono::duration<double, std::milli>(
@@ -767,6 +888,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
                 if (slot == 0) {
                     eng.cur_pos = eng.graph->current_pos();
+                    live_tokens.clear();
                     pending_tok = next;
                 }
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -861,6 +983,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                         pending_tok = wide_mtp_session ? (speculative ? output[i].back() : out_next[i]) : -1;
                     }
                 if (wide_mtp_session || touched_slot0) eng.cur_pos = eng.graph->current_pos();
+                live_tokens.clear();
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (speculative) {
@@ -925,11 +1048,16 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             int32_t cur = pending_tok;
             pending_tok = -1;
             bool ended_early = false;
+            bool cancelled = is_cancelled();   // before the pending token goes out
             std::vector<int32_t> step_toks;
+            auto track_step = [&](int32_t fed, const int32_t* out, size_t n_out, int prev_pos) {
+                // The tokens of this request stay valid either way; only a later KP or F could build on the wrong rows.
+                if (!b70::serve::sync_after_step(live_tokens, fed, out, n_out, prev_pos, eng.cur_pos)) needs_reset = true;
+            };
             char out_buf[256];
             try {
                 if (eng.mtp_draft_count() > 0) step_toks.reserve(size_t(eng.mtp_draft_count()) + 1);
-                if (gen_n < max_gen && cur >= 0) {
+                if (!cancelled && gen_n < max_gen && cur >= 0) {
                     if (constrained) eng.graph->json_commit(cur);
                     if (is_stop(cur)) {
                         std::printf("@@EOS %d\n", cur);
@@ -943,10 +1071,14 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 }
                 // Feeding `cur` writes position cur_pos, so a step is legal while cur_pos < max_ctx; a speculative
                 // step emits at most as many tokens as positions remain.
-                while (gen_n < max_gen && cur >= 0 && eng.cur_pos < eng.max_ctx) {
+                while (!cancelled && gen_n < max_gen && cur >= 0 && eng.cur_pos < eng.max_ctx) {
+                    if ((cancelled = is_cancelled())) break;
+                    const int prev_pos = eng.cur_pos;
                     if (eng.mtp_draft_count() > 0) {
                         const int rem = std::min(max_gen - gen_n, eng.max_ctx - eng.cur_pos);
                         eng.decode_step_mtp(cur, rem, step_toks, nullptr, nullptr, &stops);
+                        track_step(cur, step_toks.data(), step_toks.size(), prev_pos);
+                        if ((cancelled = is_cancelled())) break;
                         if (step_toks.empty()) { ended_early = true; break; }
                         int bpos = 0;
                         bool stopped = false;
@@ -970,7 +1102,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                         }
                         if (stopped) break;
                     } else {
-                        cur = eng.decode_step(cur);
+                        const int32_t fed = cur;
+                        cur = eng.decode_step(fed);
+                        track_step(fed, &cur, 1, prev_pos);
+                        if ((cancelled = is_cancelled())) break;
                         if (constrained) eng.graph->json_commit(cur);
                         if (cur < 0) break;
                         if (is_stop(cur)) {
@@ -990,18 +1125,23 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             }
             auto t1 = std::chrono::steady_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            const bool context_limit = !ended_early && cur >= 0 && gen_n < max_gen && eng.cur_pos >= eng.max_ctx;
+            const bool context_limit = !cancelled && !ended_early && cur >= 0 && gen_n < max_gen && eng.cur_pos >= eng.max_ctx;
             std::printf("@@DONE %d %.2f%s%s\n", gen_n, ms,
-                        cmd == "G2" && context_limit ? " reason=context" : "",
+                        cmd != "G2" ? "" : cancelled ? " reason=cancelled" : context_limit ? " reason=context" : "",
                         constrained ? (json.complete() ? " json_complete=1" : " json_complete=0") : "");
             std::fflush(stdout);
+            // A cancelled request clears its counters but saves no snapshot: the client is waiting for the next command,
+            // and the rows stay live.
+            eng.graph->set_last_req_cancelled(cancelled);
             try {
                 eng.finish_request();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[b70_engine] WARN: finish_request failed: %s\n", e.what());
                 needs_reset = true;
                 pending_tok = -1;
+                live_tokens.clear();
             }
+            eng.graph->set_last_req_cancelled(false);
         } else {
             reply("@@ERR unknown_cmd");
         }

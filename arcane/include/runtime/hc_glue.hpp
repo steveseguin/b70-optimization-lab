@@ -177,6 +177,8 @@ inline HostCacheKey make_key(bool q8_kv) noexcept {
 template <class G>
 bool save_snapshot(G& g, int32_t next_tok) {
     GraphHostCache& hc = g.hc;
+    if constexpr (requires { g.last_req_cancelled(); })
+        if (g.last_req_cancelled()) return false;   // finish_request() of a cancelled request
     if (!hc.active(g.hc_wide_slots()) || !hc.hist_ok) return false;
     const int pos = g.current_pos();
     if (pos <= 0 || pos > g.hc_max_ctx() || static_cast<size_t>(pos) < hc.cache.min_tokens()) return false;
@@ -240,12 +242,24 @@ void restore_snapshot(G& g, const HostCacheEntry& entry) {
     g.hc.hist_ok = true;
 }
 
+// Wave-P0 cancel hooks of ModelGraphBase. A G without them (test mocks) is never cancelled.
+template <class G>
+bool cancel_polled(const G& g) noexcept {
+    if constexpr (requires { g.cancel_requested(); }) return g.cancel_requested();
+    else return false;
+}
+template <class G>
+void mark_prefill_cancelled(G& g, bool v) noexcept {
+    if constexpr (requires { g.set_last_prefill_cancelled(v); }) g.set_last_prefill_cancelled(v);
+}
+
 // Same contract as Qwen4Graph::prefill_tokens: restore only at cur_pos == 0 from an entry whose whole
 // token list is a prefix of the prompt, evaluate the rest, keep the end state.
 template <class G>
 int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_cap) {
     GraphHostCache& hc = g.hc;
     hc.last = {};
+    mark_prefill_cancelled(g, false);
     if (!tokens || n == 0) return -1;
     const int cur = g.current_pos();
     if (n > static_cast<size_t>(std::max(0, g.hc_max_ctx() - cur)))
@@ -277,7 +291,8 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
             ~FutureGuard() { g.set_prefill_future_tokens(0); }
         } guard{g};
         size_t off = restored;
-        while (off < n) {
+        bool cancelled = false;
+        while (off < n && !(cancelled = cancel_polled(g))) {
             const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(eff_chunk), n - off));
             const bool is_last = (off + static_cast<size_t>(chunk) == n);
             const size_t rem = n - (off + static_cast<size_t>(chunk));
@@ -286,9 +301,26 @@ int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_
             next_tok = g.forward_chunk(tokens + off, chunk, is_last);
             off += static_cast<size_t>(chunk);
         }
-        if (hc.active(g.hc_wide_slots()) && !sampling) {
+        if (cancelled || cancel_polled(g)) {   // the second poll: an X during the last chunk
+            // Rows [0, current_pos()) stay live on the device. No snapshot: its D2H copy would delay the reply.
+            mark_prefill_cancelled(g, true);
+            hc.last.restored = restored;
+            hc.last.evaluated = off - restored;
+            return -1;
+        }
+        // A sampled or constrained pick is never stored: next_tok = -1 serves only as a strict prefix, or as an exact
+        // one for a caller that re-evaluates the last row (find_longest_prefix allow_exact_without_next).
+        // Gemma4 saves a sampled prompt itself right after this call, paired with its terminal hidden row, and takes
+        // "already saved" to mean an unrelated entry. Leave that save to the graph whenever it will do it.
+        const bool graph_saves = sampling && [&] {
+            if constexpr (requires { g.exact_prefix_h_enabled_; })
+                return g.exact_prefix_h_enabled_ && static_cast<size_t>(g.current_pos()) == n;
+            else
+                return false;
+        }();
+        if (hc.active(g.hc_wide_slots()) && !graph_saves) {
             const double t0 = now_s();
-            if (save_snapshot(g, next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
+            if (save_snapshot(g, sampling ? -1 : next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
         }
     }
     hc.last.restored = restored;

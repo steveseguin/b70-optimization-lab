@@ -354,7 +354,7 @@ def resolve_device(device: str, card: int, torch: Any) -> str:
 class HFTranscriber:
     """Whisper / Qwen3-ASR through ``transformers`` on one torch device; callers serialize ``transcribe``."""
 
-    def __init__(self, model: str, device: str = "auto", card: int = 5, dtype: str = "auto",
+    def __init__(self, model: str, device: str = "auto", card: int = 0, dtype: str = "auto",
                  batch: int = 8) -> None:
         import torch  # noqa: PLC0415  (lazy: --help/--self-test never import torch)
         import transformers  # noqa: PLC0415
@@ -742,8 +742,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Hugging Face ID, local directory, or alias: " + ", ".join(sorted(MODEL_ALIASES)))
     ap.add_argument("--device", default="auto", help="auto (xpu:<card> > cuda:0 > cpu), xpu, cpu, cuda:N, xpu:N")
     # A string default goes through type=int, so a malformed $ARCANE_AUDIO_HELPER_CARD is a clean usage error.
-    ap.add_argument("--card", type=int, default=os.environ.get("ARCANE_AUDIO_HELPER_CARD", "") or "5",
-                    help="XPU card for --device auto/xpu (default: $ARCANE_AUDIO_HELPER_CARD or 5)")
+    ap.add_argument("--card", type=int, default=os.environ.get("ARCANE_AUDIO_HELPER_CARD", "") or "0",
+                    help="XPU card for --device auto/xpu (default: $ARCANE_AUDIO_HELPER_CARD or 0)")
     ap.add_argument("--dtype", choices=DTYPES, default="auto", help="auto: fp16 on xpu/cuda, fp32 on cpu")
     ap.add_argument("--batch", type=int, default=8, help="Whisper windows per generate() call")
     ap.add_argument("--max-audio-seconds", type=float, default=DEFAULT_MAX_AUDIO_SECONDS,

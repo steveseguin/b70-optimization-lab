@@ -2141,6 +2141,19 @@ def _check_request_error(reply: bytes) -> None:
         raise ChatRequestError(reply.decode("utf-8", errors="replace").strip())
 
 
+def _reply_needs_reset(reply: bytes) -> bool:
+    """Whether an @@ERR left sequence state requiring R before reuse (pipe reply itself is terminal)."""
+    fields = reply.split(None, 2)
+    if len(fields) < 2 or fields[0] != b"@@ERR":
+        return False
+    code = fields[1].lower()
+    if code in (b"needs_reset", b"json_dead_end"):
+        return True
+    return reply.lower().startswith((
+        b"@@err failed kp:", b"@@err failed f:", b"@@err failed g:", b"@@err failed g2:",
+    ))
+
+
 TOOL_DIALECT_CHOICES = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3", "muse_atem",
                         "mistral_deepseek", "deepseek_dsml", "generic_json", "off")
 
@@ -5277,7 +5290,7 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt")
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel")
 
 _PREFIX_CACHE_DEFAULT_BYTES = 536870912
 
@@ -5331,6 +5344,14 @@ class WorkerPipeError(WorkerError):
     """A native engine pipe failed independently of the HTTP client socket."""
 
 
+class _ClientCallbackError(BaseException):
+    """Wrap a caller callback exception so transport cleanup never retires a healthy engine."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        super().__init__(str(error))
+
+
 class _StartupCancelled(BaseException):
     """Unwind at a point where every launched child has a cleanup owner."""
 
@@ -5342,11 +5363,18 @@ def _check_startup(cancel: threading.Event | None) -> None:
 
 _DEFAULT_DRAIN_TIMEOUT = 30.0
 _DEFAULT_STALL_TIMEOUT = 300.0
+_CANCEL_POLL_INTERVAL_S = 0.015
+_CANCEL_DRAIN_CAP_S = 5.0
+# "@@FED <rows> <next token or -1> <ms> ..." and "@@DONE [<tokens> <ms>] [key=value ...]", as b70_engine prints them.
+_FED_FRAME = re.compile(rb"@@FED [0-9]{1,10} -?[0-9]{1,10} [0-9]+(?:\.[0-9]+)?(?: .*)?")
+_DONE_FRAME = re.compile(rb"@@DONE(?: [0-9]{1,10} [0-9]+(?:\.[0-9]+)?)?(?: [^\s=]+=\S*)*")
+_MAX_TOKEN_ID = 0x7FFFFFFF
 
 
 class EngineWorker:
     recovery_resets = 0
     has_g2 = False
+    supports_cancel = False
     supports_sampling = False
     _sampling_active = False
     supports_json_schema = False
@@ -5354,6 +5382,17 @@ class EngineWorker:
     _json_active = False
     _json_command: bytes | None = None
     broken = False
+    _stdin_closed = False
+    _cancel_sent = False
+    _cancel_write_failed = False
+    # Cancellable transactions, guarded by _tx_lock. The sequence never repeats, so a delayed send_cancel()
+    # can tell the request it was aimed at from any later one.
+    _tx_seq: int = 0
+    _active_tx: int | None = None
+    _retired = False
+    # Signals this worker had to send its child, also recorded on self.proc.
+    sigterm_sent = False
+    sigkill_sent = False
     _drain_deadline: float | None = None
     _drain_timeout = _DEFAULT_DRAIN_TIMEOUT
     _stall_timeout: float | None = None
@@ -5496,6 +5535,13 @@ class EngineWorker:
         self.card_spec = card_spec
         self._rx_buf = bytearray()
         self.lock = threading.Lock()
+        self._tx_lock = threading.RLock()
+        self._stdin_closed = False
+        self._cancel_sent = False
+        self._cancel_write_failed = False
+        self._tx_seq = 0
+        self._active_tx = None
+        self.supports_cancel = False
         self.arch = "llama"
         self.ctx = ctx
         self.has_native_ctx = False
@@ -5583,6 +5629,7 @@ class EngineWorker:
                 self.supports_sampling = self.capabilities.get("sampling") == "1"
                 self.supports_json_schema = self.capabilities.get("json_schema") == "1"
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
+                self.supports_cancel = self.capabilities.get("cancel") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 reported_wide_mtp = None
@@ -5697,8 +5744,11 @@ class EngineWorker:
     def _retire_locked(self) -> None:
         # Queued callers may already hold reservations. Close the untagged
         # pipe before releasing the lock, even with supervisor exit disabled.
+        # _pipe_error() marks the worker broken without closing anything, so
+        # `broken` says nothing about whether this cleanup has already run.
         self.ready, self.broken = False, True
-        if getattr(self, "proc", None) is not None:
+        if getattr(self, "proc", None) is not None and not self._retired:
+            self._retired = True
             try:
                 self._close_locked(abort=True)
             except Exception as cleanup:
@@ -5711,7 +5761,134 @@ class EngineWorker:
         self._retire_locked()
         return WorkerPipeError(f"b70_engine {operation} timed out")
 
+    def _get_tx_lock(self):
+        tx_lock = getattr(self, "_tx_lock", None)
+        if tx_lock is None:
+            tx_lock = self._tx_lock = threading.RLock()
+        return tx_lock
+
     def _write_all(self, data: bytes) -> None:
+        # Serialize pipe writes independently of self.lock so send_cancel() from another
+        # thread never blocks on a running transaction and never interleaves command bytes.
+        with self._get_tx_lock():
+            self._write_all_guarded(data)
+
+    def send_cancel(self, timeout: float = 1.0, tx_id: int | None = None) -> bool:
+        """Write X for the request that is active now, without self.lock; never retires from an external thread.
+
+        `tx_id` names the request to cancel; by default it is the one active when this is called. One absolute
+        deadline covers lock waits and the pipe write. False means that this call did not cancel anything:
+        unsupported, retired, out of time, or the request ended before X could be written.
+        """
+        deadline = time.monotonic() + timeout
+        # Read before the first lock wait. The request may end, and another one start, while this call waits.
+        # With no transaction active on both sides X is an idle X, which names only finished commands.
+        expected_tx = self._active_tx if tx_id is None else tx_id
+        if not getattr(self, "supports_cancel", False):
+            return False
+        tx_lock = self._get_tx_lock()
+        # A long prompt write holds _tx_lock for as long as the engine takes to read it.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0 or not tx_lock.acquire(timeout=remaining):
+            return False
+        try:
+            if (self._active_tx != expected_tx or getattr(self, "broken", False)
+                    or getattr(self, "_stdin_closed", False)):
+                return False
+        finally:
+            tx_lock.release()
+        proc = getattr(self, "proc", None)
+        if proc is not None:
+            try:
+                if proc.poll() is not None:
+                    return False
+            except Exception:
+                return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0 or not tx_lock.acquire(timeout=remaining):
+            return False
+        try:
+            if self._active_tx != expected_tx:
+                return False
+            return self._send_cancel_tx(deadline - time.monotonic())
+        finally:
+            tx_lock.release()
+
+    def _send_cancel_tx(self, timeout: float = 1.0) -> bool:
+        """Transaction-latched cancel write under _tx_lock. True iff X is on the wire (at most once)."""
+        deadline = time.monotonic() + timeout
+        tx_lock = self._get_tx_lock()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0 or not tx_lock.acquire(timeout=remaining):
+            return False
+        try:
+            if getattr(self, "_cancel_sent", False):
+                return True
+            # After a failed write the state of the pipe is unknown. Only the lock owner may act on that.
+            if (getattr(self, "_cancel_write_failed", False) or getattr(self, "broken", False)
+                    or getattr(self, "_stdin_closed", False) or getattr(self, "_in_fd", None) is None):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False   # nothing was written, so the pipe is still good
+            if not self._write_cancel_bytes_locked(b"X\n", remaining):
+                self._cancel_write_failed = True
+                return False
+            self._cancel_sent = True
+            return True
+        finally:
+            tx_lock.release()
+
+    def _cancel_sent_flag(self) -> bool:
+        with self._get_tx_lock():
+            return bool(getattr(self, "_cancel_sent", False))
+
+    def _cancel_write_failed_flag(self) -> bool:
+        with self._get_tx_lock():
+            return bool(getattr(self, "_cancel_write_failed", False))
+
+    def _write_cancel_bytes_locked(self, data: bytes, timeout: float) -> bool:
+        """Bounded raw write holding _tx_lock; ignores _drain_deadline and pipe error helpers."""
+        deadline = time.monotonic() + timeout
+        pipe_writer = getattr(self, "_pipe_writer", None)
+        if pipe_writer is not None:
+            try:
+                pipe_writer.write(data, deadline)
+                return True
+            except Exception:
+                return False
+        fd = getattr(self, "_in_fd", None)
+        if fd is None:
+            return False
+        mv = memoryview(data)
+        total = 0
+        while total < mv.nbytes:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(fd, selectors.EVENT_WRITE)
+                    if not sel.select(left):
+                        return False
+            except (OSError, ValueError):
+                return False
+            try:
+                written = os.write(fd, mv[total:])
+            except BlockingIOError:
+                continue
+            except InterruptedError:
+                continue
+            except OSError:
+                return False
+            if written <= 0:
+                return False
+            total += written
+        return True
+
+    def _write_all_guarded(self, data: bytes) -> None:
+        if getattr(self, "_stdin_closed", False) and data != b"Q\n":
+            raise self._pipe_error("b70_engine stdin closed")
         if self.broken and data != b"Q\n":
             raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
         mv = memoryview(data)
@@ -6032,13 +6209,21 @@ class EngineWorker:
         with self.lock:
             self._reset_locked()
 
-    def _reset_locked(self) -> None:
-        self._write_all(b"R\n")
-        reply = self._readline_bytes().strip()
-        if reply != b"@@OK":
-            raise WorkerError(f"b70_engine reset failed: {reply!r}")
-        self._set_json_locked(None)
-        self._set_sampling_locked(None)
+    def _reset_locked(self, deadline: float | None = None) -> None:
+        """R plus the constraint resets. `deadline` is an absolute limit that can only shorten the current one."""
+        prev_deadline = self._drain_deadline
+        if deadline is not None:
+            default_deadline = prev_deadline if prev_deadline is not None else time.monotonic() + self._drain_timeout
+            self._drain_deadline = min(default_deadline, deadline)
+        try:
+            self._write_all(b"R\n")
+            reply = self._readline_bytes().strip()
+            if reply != b"@@OK":
+                raise WorkerError(f"b70_engine reset failed: {reply!r}")
+            self._set_json_locked(None)
+            self._set_sampling_locked(None)
+        finally:
+            self._drain_deadline = prev_deadline
 
     def _set_json_locked(self, command: bytes | None) -> None:
         # R rewinds the JSON cursor but retains the compiled schema and its stop IDs.
@@ -6068,9 +6253,16 @@ class EngineWorker:
             self._sampling_active = command is not None
 
     def _recover_request(self, *, f_pending: bool = False, g_pending: bool = False,
-                         batch: list[bytes] | None = None, remaining_tokens: int = 0) -> None:
-        """Drain outstanding replies and reset a failed single-slot transaction under lock."""
-        self._drain_deadline = time.monotonic() + self._drain_timeout
+                         batch: list[bytes] | None = None, remaining_tokens: int = 0,
+                         deadline: float | None = None) -> None:
+        """Drain outstanding replies and reset a failed single-slot transaction under lock.
+
+        `deadline` is an absolute limit from the caller. Nothing here may extend the drain past it."""
+        def drain_deadline() -> float:
+            fresh = time.monotonic() + self._drain_timeout
+            return fresh if deadline is None else min(fresh, deadline)
+
+        self._drain_deadline = drain_deadline()
         try:
             if f_pending and not self._readline_bytes():
                 raise EOFError("Missing prefill reply")
@@ -6087,7 +6279,7 @@ class EngineWorker:
                 progress = sum(line.startswith(b"@@TOK ") and line[6:].isdigit() for line in batch)
                 if 0 < progress <= remaining_tokens:
                     remaining_tokens -= progress
-                    self._drain_deadline = time.monotonic() + self._drain_timeout
+                    self._drain_deadline = drain_deadline()
             # The wide scheduler owns its own reset. For one slot, finish R
             # under the same lock and deadline, before even a queued E/TC.
             if getattr(self, "slots", 1) == 1:
@@ -6239,6 +6431,12 @@ class EngineWorker:
             if stop_s:
                 json_cmd += b" stops=" + stop_s.replace(" ", ",").encode("ascii")
             json_cmd += b"\n"
+        if getattr(self, "supports_cancel", False):
+            return self._generate_cancellable(
+                prompt_ids, max_tokens, stop_s, on_token, on_flush, on_prefill,
+                sampling=sampling, json_cmd=json_cmd, cancel_event=cancel_event,
+                session_id=session_id,
+            )
         # Pipeline R + F + G in ONE single pipe write (zero intermediate IPC round-trips before TTFT!).
         req_wire = (
             "R\nF "
@@ -6348,6 +6546,351 @@ class EngineWorker:
             truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
             return gen_n, "length" if truncated else "stop"
 
+    @staticmethod
+    def _cancel_requested(cancel_event: threading.Event | None) -> bool:
+        if cancel_event is None:
+            return False
+        if isinstance(cancel_event, _StreamCancel):
+            cancel_event.poll_client()
+        return cancel_event.is_set()
+
+    def _generate_cancellable(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        stop_s: str,
+        on_token: Callable[[int], None],
+        on_flush: Callable[[], None] | None,
+        on_prefill: Callable[[int | None], None] | None,
+        *,
+        sampling: bytes | None,
+        json_cmd: bytes | None,
+        cancel_event: threading.Event | None,
+        session_id: str,
+    ) -> tuple[int, str]:
+        """Unpipelined KP -> G2 transaction with engine X cancellation and live VRAM prefix retention."""
+        cancel_drain_budget = min(self._drain_timeout, _CANCEL_DRAIN_CAP_S)
+        poll_interval = _CANCEL_POLL_INTERVAL_S
+        with self.lock:
+            prev_deadline = self._drain_deadline
+            with self._get_tx_lock():
+                idle_write_failed = self._cancel_write_failed
+                if not idle_write_failed:
+                    self._tx_seq += 1
+                    self._active_tx = self._tx_seq
+                    self._cancel_sent = False
+            if idle_write_failed:
+                # An X sent between requests failed, so the state of the pipe is unknown.
+                self._retire_locked()
+                raise WorkerPipeError("prior idle cancel write failed; worker retired")
+            pc_staged = False
+            x_sent = False
+            cancel_deadline: float | None = None
+            callback_error: BaseException | None = None
+
+            def start_local_cancel() -> bool:
+                """Mark cancel started once, computing one absolute drain deadline (never reset)."""
+                nonlocal x_sent, cancel_deadline
+                if not x_sent:
+                    x_sent = True
+                    cancel_deadline = time.monotonic() + cancel_drain_budget
+                return True
+
+            def cancelled_exit() -> BaseException:
+                """The caller's own callback error wins over the cancellation it caused."""
+                if callback_error is not None:
+                    return _ClientCallbackError(callback_error)
+                return concurrent.futures.CancelledError()
+
+            def check_cancel_write() -> None:
+                """A failed X write (ours or an external one) leaves the pipe unusable: retire under self.lock."""
+                if self._cancel_write_failed_flag():
+                    self._retire_locked()
+                    raise cancelled_exit()
+
+            def callbacks_stopped() -> bool:
+                """No client callback may start once the request is cancelled, even within one batch."""
+                return (x_sent or callback_error is not None
+                        or (cancel_event is not None and cancel_event.is_set())
+                        or self._cancel_sent_flag() or self._cancel_write_failed_flag())
+
+            def cancel_before_kp() -> BaseException:
+                """A PC load staged after R stays armed until F/KP or R disarms it, so a cancel must send R."""
+                if pc_staged:
+                    start_local_cancel()
+                    try:
+                        self._reset_locked(deadline=cancel_deadline)
+                    except Exception as exc:
+                        print(f"[universal_server] ERROR reset after cancel failed ({type(exc).__name__}), "
+                              "worker needs restart", file=sys.stderr, flush=True)
+                        self._retire_locked()
+                return concurrent.futures.CancelledError()
+
+            def fail_protocol(kind: str, raw: bytes) -> WorkerPipeError:
+                self._retire_locked()
+                return self._pipe_error(f"malformed b70_engine {kind} reply: {raw!r}")
+
+            try:
+                if self.broken:
+                    raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
+                if self._cancel_requested(cancel_event):
+                    raise concurrent.futures.CancelledError()
+                configure = (bool(session_id) or json_cmd is not None or self._json_active or
+                             (self.supports_sampling and (sampling is not None or self._sampling_active)))
+                if configure:
+                    self._write_all(b"R\n")
+                    ok = self._readline_bytes().decode("ascii", errors="replace").strip()
+                    if ok != "@@OK":
+                        self._recover_request()
+                        raise WorkerError(f"b70_engine reset failed: {ok!r}")
+                    try:
+                        self._set_json_locked(json_cmd)
+                        if max_tokens == 0:
+                            return 0, "length"
+                        self._set_sampling_locked(sampling)
+                        if session_id:
+                            loaded = self.pc_command("load", session_id)
+                            pc_staged = bool(loaded.get("ok", True))
+                    except Exception:
+                        if not self.broken:
+                            self._recover_request()
+                        raise
+                check_cancel_write()
+                if self._cancel_requested(cancel_event) or self._cancel_sent_flag():
+                    raise cancel_before_kp()
+
+                # Plain requests never send R here: KP reuses the live VRAM prefix (or the engine
+                # resets / host-cache-restores internally). Never pipeline G2 with KP. Check the
+                # cancel latch atomically with the KP write so external X cannot slip in between.
+                kp_wire = ("KP " + " ".join(str(t) for t in prompt_ids) + "\n").encode("ascii")
+                with self._get_tx_lock():
+                    check_cancel_write()
+                    if self._cancel_sent:
+                        raise cancel_before_kp()
+                    self._write_all_guarded(kp_wire)
+                pc_staged = False  # KP consumes/drops any staged checkpoint regardless of outcome
+
+                fed: bytes | None = None
+                last_progress = time.monotonic()
+                while True:
+                    check_cancel_write()
+                    if not x_sent and (self._cancel_sent_flag() or self._cancel_requested(cancel_event)):
+                        if self._send_cancel_tx() or self._cancel_sent_flag():
+                            start_local_cancel()
+                        else:
+                            self._retire_locked()
+                            raise concurrent.futures.CancelledError()
+                    if x_sent and cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                        self._retire_locked()
+                        raise concurrent.futures.CancelledError()
+                    self._drain_deadline = (cancel_deadline if x_sent and cancel_deadline is not None
+                                            else time.monotonic() + poll_interval)
+                    try:
+                        line = self._readline_bytes()
+                    except TimeoutError:
+                        if x_sent:
+                            continue
+                        if self._stall_timeout is not None and time.monotonic() - last_progress >= self._stall_timeout:
+                            raise self._stalled("stdout reply")
+                        continue
+                    except EOFError:
+                        self._retire_locked()
+                        raise self._pipe_error("b70_engine stdout closed during prefill") from None
+                    finally:
+                        self._drain_deadline = prev_deadline
+                    if not line or not line.endswith(b"\n"):
+                        self._retire_locked()
+                        raise self._pipe_error("b70_engine stdout closed during prefill")
+                    last_progress = time.monotonic()
+                    stripped = line.strip()
+                    if stripped.startswith(b"@@FED"):
+                        if not _FED_FRAME.fullmatch(stripped):
+                            raise fail_protocol("prefill", stripped)
+                        fed = stripped
+                        break
+                    if stripped.startswith(b"@@ERR"):
+                        # @@ERR is terminal for KP regardless of x_sent. Reset only when sequence
+                        # state requires it; pipe framing is synced once the error line is consumed.
+                        check_cancel_write()
+                        if self._cancel_sent_flag() or self._cancel_requested(cancel_event):
+                            start_local_cancel()
+                        if _reply_needs_reset(stripped) and not self.broken:
+                            # A cancelled request keeps its one deadline through the reset.
+                            self._recover_request(deadline=cancel_deadline)
+                        if x_sent or self._cancel_sent_flag() or self._cancel_requested(cancel_event):
+                            raise concurrent.futures.CancelledError()
+                        _check_request_error(stripped)
+                        raise WorkerError(stripped.decode("utf-8", errors="replace"))
+
+                assert fed is not None
+                fed_fields = fed.split()
+                cancel_requested = self._cancel_requested(cancel_event)   # polls the client socket
+                check_cancel_write()
+                cached_tokens = (
+                    fed_cached_tokens(fed.decode("ascii", errors="replace"), len(prompt_ids))
+                    if on_prefill is not None else None
+                )
+                if cancel_requested or b"cancelled=1" in fed_fields or callbacks_stopped():
+                    # @@FED is KP's terminal line; G2 was never sent, so the pipe is synced and
+                    # the evaluated prefix stays live in VRAM. Never send R here.
+                    raise concurrent.futures.CancelledError()
+                if on_prefill is not None:
+                    try:
+                        on_prefill(cached_tokens)
+                    except BaseException as exc:
+                        raise _ClientCallbackError(exc) from None
+                if self._cancel_requested(cancel_event):
+                    # Client went away after KP completed but before G2: engine is idle and pipe is synced.
+                    raise concurrent.futures.CancelledError()
+
+                g_wire = (
+                    f"{'G2' if self.has_g2 else 'G'} {max_tokens}"
+                    + (f" {stop_s}" if stop_s else "")
+                    + "\n"
+                ).encode("ascii")
+                # Linearize external X vs G2 under _tx_lock: either X lands before G2 (and we skip
+                # G2, leaving the idle pipe synced) or X lands after G2 and cancels that G2.
+                with self._get_tx_lock():
+                    check_cancel_write()
+                    if self._cancel_sent:
+                        raise concurrent.futures.CancelledError()
+                    self._write_all_guarded(g_wire)
+
+                gen_n = 0
+                first_id = None
+                saw_eos = False
+                context_limit = False
+                json_incomplete = False
+                cancelled_reason = False
+                done = False
+
+                last_progress = time.monotonic()
+                while not done:
+                    if not x_sent:
+                        check_cancel_write()
+                        latched = self._cancel_sent_flag()
+                        want_cancel = (callback_error is not None or latched
+                                       or self._cancel_requested(cancel_event))
+                        if want_cancel:
+                            if latched:
+                                start_local_cancel()
+                            elif b"@@DONE" in self._rx_buf and callback_error is None:
+                                # @@DONE already buffered; no idle X needed, drain local tail.
+                                start_local_cancel()
+                            elif self._send_cancel_tx():
+                                start_local_cancel()
+                            else:
+                                self._retire_locked()
+                                raise cancelled_exit()
+                    if x_sent and cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                        self._retire_locked()
+                        raise cancelled_exit()
+                    self._drain_deadline = (cancel_deadline if x_sent and cancel_deadline is not None
+                                            else time.monotonic() + poll_interval)
+                    try:
+                        lines = self._read_lines_batch()
+                    except TimeoutError:
+                        if x_sent:
+                            continue
+                        if self._stall_timeout is not None and time.monotonic() - last_progress >= self._stall_timeout:
+                            raise self._stalled("stdout reply")
+                        continue
+                    except EOFError:
+                        self._retire_locked()
+                        raise self._pipe_error("b70_engine stdout closed during generation") from None
+                    finally:
+                        self._drain_deadline = prev_deadline
+                    last_progress = time.monotonic()
+                    if not lines:
+                        self._retire_locked()
+                        raise self._pipe_error("b70_engine stdout closed during generation")
+                    batch_emitted = False
+                    for raw in lines:
+                        if raw.startswith(b"@@TOK"):
+                            # isdigit() also refuses a sign, so an ID is never negative. IDs are int32.
+                            if not (raw.startswith(b"@@TOK ") and raw[6:].isdigit() and len(raw) <= 16
+                                    and int(raw[6:]) <= _MAX_TOKEN_ID):
+                                raise fail_protocol("token", raw)
+                            tid = int(raw[6:])
+                            # Nothing may come between this check and the callback.
+                            if callbacks_stopped():
+                                continue
+                            try:
+                                on_token(tid)
+                            except BaseException as exc:
+                                callback_error = exc
+                            else:
+                                batch_emitted = True
+                            if not gen_n:
+                                first_id = tid
+                            gen_n += 1
+                        elif raw.startswith(b"@@EOS"):
+                            if not x_sent and callback_error is None:
+                                saw_eos = True
+                        elif raw.startswith(b"@@DONE"):
+                            if not _DONE_FRAME.fullmatch(raw):
+                                raise fail_protocol("completion", raw)
+                            fields = raw.split()
+                            if b"reason=cancelled" in fields:
+                                cancelled_reason = True
+                            if isinstance(on_prefill, _PrefillObserver):
+                                on_prefill.receipt = fed, first_id, fields
+                            context_limit = self.has_g2 and b"reason=context" in fields
+                            json_incomplete = json_cmd is not None and b"json_complete=0" in fields
+                            done = True
+                            break
+                        elif raw.startswith(b"@@ERR"):
+                            check_cancel_write()
+                            if (callback_error is not None or self._cancel_sent_flag()
+                                    or self._cancel_requested(cancel_event)):
+                                start_local_cancel()
+                            if _reply_needs_reset(raw) and not self.broken:
+                                self._recover_request(deadline=cancel_deadline)
+                            if callback_error is not None:
+                                raise _ClientCallbackError(callback_error)
+                            if x_sent or self._cancel_sent_flag() or self._cancel_requested(cancel_event):
+                                raise concurrent.futures.CancelledError()
+                            _check_request_error(raw)
+                            raise WorkerError(raw.decode("utf-8", errors="replace"))
+                    if batch_emitted and on_flush is not None and not callbacks_stopped():
+                        try:
+                            on_flush()
+                        except BaseException as exc:
+                            callback_error = exc
+
+                check_cancel_write()
+                # Every exit below consumed @@DONE, so the pipe is synced and KV stays live.
+                if callback_error is not None:
+                    raise _ClientCallbackError(callback_error)
+                if cancelled_reason or x_sent or self._cancel_sent_flag() or self._cancel_requested(cancel_event):
+                    raise concurrent.futures.CancelledError()
+                if session_id:
+                    try:
+                        self.pc_command("save", session_id)
+                    except ChatRequestError:
+                        pass
+                    finally:
+                        self._reset_locked()
+                    check_cancel_write()
+                truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
+                return gen_n, "length" if truncated else "stop"
+            except _ClientCallbackError as exc:
+                raise exc.error from None
+            except (WorkerPipeError, OSError):
+                # _pipe_error() already set `broken`; the process and its descriptors still need closing.
+                self._retire_locked()
+                raise
+            finally:
+                self._drain_deadline = prev_deadline
+                with self._get_tx_lock():
+                    write_failed = self._cancel_write_failed
+                    self._active_tx = None
+                    self._cancel_sent = False
+                    self._cancel_write_failed = False
+                if write_failed:
+                    # An external X write failed after the last check above, on whichever path led here.
+                    self._retire_locked()
+
     def generate(
         self,
         prompt_ids: list[int],
@@ -6390,27 +6933,40 @@ class EngineWorker:
                     except Exception:
                         pass
                 self.proc.terminate()
+                self.sigterm_sent = self.proc.sigterm_sent = True
                 try:
                     self.proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
+                    self.sigkill_sent = self.proc.sigkill_sent = True
                     self.proc.wait(timeout=3)
         finally:
-            if self._pipe_writer is not None:
-                self._pipe_writer.close()
-            if self._pipe_readers is not None:
-                # A failed terminate/wait can leave a reader blocked in os.read.
-                # Only join after reaping, or we'd hold the transaction lock forever.
-                if self.proc.returncode is None:
-                    self._pipe_readers.stopping.set()
-                else:
-                    self._pipe_readers.close()
-            for pipe in (self.proc.stdin, self.proc.stdout):
-                if pipe is not None:
+            # Serialize descriptor closure with send_cancel(); flag closed BEFORE closing stdin.
+            with self._get_tx_lock():
+                self._stdin_closed = True
+                if self._pipe_writer is not None:
+                    self._pipe_writer.close()
+                stdin = getattr(self.proc, "stdin", None)
+                if stdin is not None:
                     try:
-                        pipe.close()
+                        stdin.close()
                     except Exception:
                         pass
+            # A failed terminate/wait can leave the child running and a reader blocked in os.read. Joining it
+            # would hold the transaction lock forever, and closing stdout would break the pipe under a live child.
+            # A later close() finishes the job once the child is reaped.
+            reaped = self.proc.returncode is not None or self.proc.poll() is not None
+            if self._pipe_readers is not None:
+                if reaped:
+                    self._pipe_readers.close()
+                else:
+                    self._pipe_readers.stopping.set()
+            stdout = getattr(self.proc, "stdout", None)
+            if reaped and stdout is not None:
+                try:
+                    stdout.close()
+                except Exception:
+                    pass
 
 
 class _StreamCancel(threading.Event):
