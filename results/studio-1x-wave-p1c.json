@@ -1,0 +1,303 @@
+{
+  "wave": "Wave-P1C",
+  "date_utc": "2026-12-29",
+  "title": "Composable Multi-Model Studio Host (ModelRegistry + residency manager, pure Python stdlib, zero GPU rebuild)",
+  "base_commit": "378735fcb1",
+  "base_wave": "Wave-P1B",
+  "functional_verification": "PASS",
+  "models": "opus=impl+r2-fix+r3-fix kimi=tests+r2-fix+r3-fix+receipt astra=r1+r2+r3-xhigh-audit carbon=scout+r1+r2+r3-audit",
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "model_attribution": {
+    "opus": "impl+r2-fix+r3-fix",
+    "kimi": "tests+r2-fix+r3-fix+receipt",
+    "astra": "r1+r2+r3-xhigh-audit",
+    "carbon": "scout+r1+r2+r3-audit"
+  },
+  "host": "steve-b70s",
+  "card": 0,
+  "pci_bdf": "0000:43:00.0",
+  "scope": {
+    "kind": "Composable Multi-Model Studio Host",
+    "components": [
+      "arcane/serve/residency.py",
+      "arcane/serve/universal_server.py ModelRegistry integration",
+      "arcane/serve/examples/arcane-studio.example.json",
+      "arcane/serve/test_residency_cpu.py"
+    ],
+    "pure_python_stdlib": true,
+    "gpu_rebuild": false,
+    "c_plus_plus_edits": 0,
+    "zero_edits_paths": [
+      "arcane/include/**",
+      "protected C++ / kernel paths"
+    ],
+    "opt_in_flag": "--studio-config",
+    "orphans": 0,
+    "total_new_gpu_faults": 0
+  },
+  "changed_files": {
+    "new": [
+      "arcane/serve/residency.py",
+      "arcane/serve/examples/arcane-studio.example.json",
+      "arcane/serve/test_residency_cpu.py"
+    ],
+    "modified": [
+      "arcane/serve/universal_server.py"
+    ],
+    "total_files": 4,
+    "tracked_diff_stat_vs_base": {
+      "command": "git diff --stat 378735fcb1",
+      "output": " arcane/serve/universal_server.py | 869 ++++++++++++++++++++++++++++++++++-----\n 1 file changed, 770 insertions(+), 99 deletions(-)",
+      "insertions": 770,
+      "deletions": 99,
+      "note": "git diff --stat on the base commit lists tracked modified files only; the 3 new files were untracked at measurement time."
+    },
+    "new_file_line_counts": {
+      "arcane/serve/residency.py": 1094,
+      "arcane/serve/test_residency_cpu.py": 2195,
+      "arcane/serve/examples/arcane-studio.example.json": 75
+    }
+  },
+  "tests_and_gates": {
+    "test_residency_cpu": {
+      "tests": 47,
+      "result": "OK",
+      "time_sleep_calls": 0,
+      "skips": 0,
+      "includes_description_5_pre_acquire_regression": true
+    },
+    "targeted_suite": {
+      "files": [
+        "test_residency_cpu.py",
+        "test_muse_wide_sampling_serve.py",
+        "test_universal_server.py"
+      ],
+      "passed": 269,
+      "total": 269,
+      "status": "OK"
+    },
+    "full_arcane_serve_suite": {
+      "files": 40,
+      "passed": 749,
+      "total": 749,
+      "status": "PASS"
+    },
+    "legacy_parity_without_studio_config": {
+      "identical_replies": 108,
+      "total": 108
+    },
+    "residency_py_absent_parity": {
+      "passed": 243,
+      "total": 243
+    },
+    "tool_request_combinations": 8960,
+    "cpu_eviction_stress_requests": 8900,
+    "cpu_eviction_stress_result": "clean"
+  },
+  "audits": {
+    "rounds": [
+      {
+        "round": 1,
+        "carbon_pro": {
+          "commit": "3882a622",
+          "p0": 0,
+          "p1": 3,
+          "p2": 10,
+          "verdict": "FAIL"
+        },
+        "codex_astra_6_3_xhigh": {
+          "task": "task-22915",
+          "p0": 0,
+          "p1": 5,
+          "p2": 10,
+          "verdict": "FAIL"
+        },
+        "resolution": "folded in R2"
+      },
+      {
+        "round": 2,
+        "carbon_pro": {
+          "commit": "c5a0ff90",
+          "p0": 0,
+          "p1": 0,
+          "p2": 1,
+          "verdict": "PASS"
+        },
+        "codex_astra_6_3_xhigh": {
+          "task": "task-22965",
+          "p0": 0,
+          "p1": 3,
+          "p2": 8,
+          "verdict": "FAIL"
+        },
+        "resolution": "folded in R3"
+      },
+      {
+        "round": 3,
+        "carbon_pro": {
+          "commit": "2f4c2cba",
+          "p0": 0,
+          "p1": 0,
+          "p2": 2,
+          "verdict": "VERDICT: PASS"
+        },
+        "codex_astra_6_3_xhigh": {
+          "task": "task-22993",
+          "p0": 0,
+          "p1": 1,
+          "p2": 2
+        },
+        "r3_sole_remaining_p1": {
+          "issue": "_precheck_tools missing description text check on tool_calls: [{\"name\":\"f\",\"description\":5}]",
+          "fix": "2 lines in universal_server.py:2559-2563 (fn.get(\"description\") is not None and not isinstance(fn[\"description\"], str) -> ChatRequestError)",
+          "verification": "2 new assertions in test_h9; targeted suite 269/269 OK"
+        }
+      }
+    ],
+    "deferred_non_blocking_items": [
+      "make-release.sh 1-line residency.py copy (for Phase 5 release)",
+      "pre-pool hang cleanup in shared EngineWorker.__init__ / _build_one (single-model path)",
+      "forced close() past _CLOSE_DRAIN_S=1.0 skipping closed pool's in-memory counter (residency.py:777,972-975)",
+      "documented handleless oldest-lease fallback caveat (residency.py:965-971; server always passes handle=lease.handle)",
+      "Studio holding a lane slot across slow image fetch (universal_server.py:11703-11734)"
+    ]
+  },
+  "live_card0_smoke": {
+    "source": "/tmp/wave_p1c/live_smoke_p1c.json",
+    "orphans": 0,
+    "total_new_gpu_faults": 0,
+    "port": 18091,
+    "journal_cursor_start": "s=2fecdeb779434dd48dfb894ccb7631b6;i=21a44d1;b=b543999a60b54b8188682e057d6aa8b3;m=56b25ef3fb;t=663c561485e11;x=2827841b46e8a694",
+    "boot_s": 14.51,
+    "token_mode": "0o600",
+    "token_leaked": false,
+    "health_models": {
+      "muse-gsq-iq3xxs": {
+        "state": "ready",
+        "kind": "llm",
+        "roles": [
+          "main"
+        ],
+        "in_flight": 0,
+        "queued": 0,
+        "pinned": true,
+        "card": "0",
+        "vram_mib": 11500,
+        "vram_est_mib": 11500
+      },
+      "qwen3.5-4b-q4km": {
+        "state": "ready",
+        "kind": "llm",
+        "roles": [
+          "fast",
+          "translator"
+        ],
+        "in_flight": 0,
+        "queued": 0,
+        "pinned": true,
+        "card": "0",
+        "vram_mib": 3200,
+        "vram_est_mib": 3200
+      }
+    },
+    "mem_available_mib": 107509,
+    "auth_checks": {
+      "api_version_query": 200,
+      "traversal_401": 401,
+      "models_noauth": 401,
+      "models_bearer": 200,
+      "tags_pair_header": 200,
+      "model_ids": [
+        "muse-gsq-iq3xxs",
+        "main",
+        "qwen3.5-4b-q4km",
+        "fast",
+        "translator"
+      ],
+      "tag_names": [
+        "muse-gsq-iq3xxs",
+        "main",
+        "qwen3.5-4b-q4km",
+        "fast",
+        "translator"
+      ]
+    },
+    "pna_checks": {
+      "allow_origin_status": 204,
+      "allow_pna_header": "true",
+      "allow_origin_header": "https://socialstream.ninja",
+      "foreign_has_pna": false,
+      "foreign_has_acao": false
+    },
+    "concurrent": {
+      "fast": {
+        "status": 200,
+        "x_arcane_model": "qwen3.5-4b-q4km",
+        "x_arcane_lane": "translation",
+        "chunks": 9,
+        "aborted": false,
+        "first_chunk_ms": 250.5,
+        "elapsed_ms": 440.1,
+        "text": "Buenos días, ¿cómo estás?"
+      },
+      "main": {
+        "status": 200,
+        "x_arcane_model": "muse-gsq-iq3xxs",
+        "x_arcane_lane": "interactive",
+        "chunks": 93,
+        "aborted": false,
+        "first_chunk_ms": 591.0,
+        "elapsed_ms": 3247.3,
+        "text": "We need to respond: Write one crisp sentence explaining GPU memory bandwidth.\n\nWe need to consider instruction? The user prompt is simple. Probably just output one sentence.\n\nBut maybe there's hidden trap? The system? The user wants one crisp sentence explaining GPU memory bandwidth.\n\nWe should output: \"GPU memory bandwidth is the rate at which data can be transferred between the GPU and its memory, measured in bytes per second.\"\n\nThat's one sentence.\n\nCrisp sentence.\n\nProbably that's it"
+      }
+    },
+    "barge_in": {
+      "main_aborted": {
+        "status": 200,
+        "x_arcane_model": "muse-gsq-iq3xxs",
+        "x_arcane_lane": "interactive",
+        "chunks": 4,
+        "aborted": true,
+        "first_chunk_ms": 658.8,
+        "elapsed_ms": 791.3,
+        "text": "We need to write"
+      },
+      "fast_peer": {
+        "status": 200,
+        "x_arcane_model": "qwen3.5-4b-q4km",
+        "x_arcane_lane": "interactive",
+        "chunks": 32,
+        "aborted": false,
+        "first_chunk_ms": 116.5,
+        "elapsed_ms": 757.7,
+        "text": "OK, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10"
+      },
+      "drained_to_zero": true,
+      "followup_main": {
+        "status": 200,
+        "x_arcane_model": "muse-gsq-iq3xxs",
+        "x_arcane_lane": "interactive",
+        "chunks": 13,
+        "aborted": false,
+        "first_chunk_ms": 312.9,
+        "elapsed_ms": 663.9,
+        "text": "We need to reply with single word: READY.\n\nProbably user"
+      }
+    },
+    "vram_log_lines": [
+      "[Muse] slots: 4 of 16384 tokens, K/V 1.43 GiB. Prompt lookup is off; wide_cache=1 wide_sampling=1 wide_fast_paths=1",
+      "[b70_engine] Loaded Muse Glimmer 1.5 30B GSQ-RCO (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=16384 slots=4 kv=q8_0 mode=balanced mtp=0 | VRAM=10.82 GiB | 7.53s",
+      "[b70_engine] Loaded Qwen3.5-4B (arch=qwen35, L=32, E=2560, FF=9216, H=16/4, HD=256, V=248320) on card(s) 0 [0000:43:00.0] (TP=1) | ctx=4096 slots=1 kv=f16 mode=balanced mtp=0 | VRAM=2.81 GiB | 4.01s"
+    ],
+    "orphaned_b70_engine": [],
+    "journal_new_gpu_faults": 0,
+    "journal_fault_hits": [],
+    "stderr_gpu_faults": []
+  },
+  "receipts": {
+    "markdown": "results/studio-1x-wave-p1c.md",
+    "json": "results/studio-1x-wave-p1c.json",
+    "raw_live_smoke": "/tmp/wave_p1c/live_smoke_p1c.json"
+  },
+  "server_left_running": false
+}

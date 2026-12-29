@@ -55,10 +55,23 @@ from urllib.request import url2pathname
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
 
 _FORCE_NON_SELECT_PIPES = False
+
+
+def _residency() -> Any:
+    """Studio, pairing-token and private-network support, imported on first use.
+
+    Existing bundles ship this server without residency.py, and single-model serving must keep working there.
+    """
+    if __package__:
+        from . import residency
+    else:
+        import residency
+    return residency
 
 
 def _use_non_select_pipes() -> bool:
@@ -2494,6 +2507,86 @@ def _format_muse_segments(messages: list[dict], tools: list | None = None, tool_
     return segs
 
 
+def _check_tool_history(req: dict, messages: list[dict]) -> bool:
+    """Reject legacy function calls and misplaced tool fields. True if the messages have tool calls or results."""
+    if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
+        raise ChatRequestError("Legacy functions/function_call is not supported; "
+                               "use tools and tool_choice for chat function calls")
+    history = False
+    for m in messages:
+        role = m.get("role")
+        if role == "function" or m.get("function_call") is not None:
+            raise ChatRequestError("Legacy function call history is not supported; use tool_calls and tool results")
+        calls = m.get("tool_calls")
+        if calls is not None and (role != "assistant" or not isinstance(calls, list)):
+            raise ChatRequestError("tool_calls must be a list on an assistant message")
+        if m.get("tool_call_id") is not None and role != "tool":
+            raise ChatRequestError("tool_call_id belongs on a tool message")
+        if calls or role == "tool":
+            history = True
+    return history
+
+
+def _check_tool_result(m: dict) -> tuple[str | None, str | None]:
+    """The validated (tool_call_id, name) of a tool message."""
+    if m.get("content") is None:
+        raise ChatRequestError("A tool result needs content")
+    cid = m.get("tool_call_id")
+    if cid is not None and (not isinstance(cid, str) or not cid):
+        raise ChatRequestError("tool_call_id must be a nonempty string")
+    name = m.get("name")
+    if name is not None and not isinstance(name, str):
+        raise ChatRequestError("Tool result name must be a string")
+    return cid, name
+
+
+def _precheck_tools(req: dict, messages: list[dict]) -> None:
+    """Reject tool input that is invalid for every model, before a studio loads one for it.
+
+    Names and namespaces follow the loosest dialect (ATEM). ToolPrompt.prepare still applies the model's own rules.
+    """
+    history = _check_tool_history(req, messages)
+    tools, choice = req.get("tools"), req.get("tool_choice")
+    if tools in (None, []) and choice in (None, "none") and not history:
+        return
+    if tools is not None and not isinstance(tools, list):
+        raise ChatRequestError("tools must be a list of function definitions")
+
+    def function(tool: Any) -> dict:
+        if not isinstance(tool, dict) or tool.get("type", "function") != "function":
+            raise ChatRequestError("Only function tools are supported")
+        fn = tool.get("function", tool)
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+            raise ChatRequestError("A function tool needs a valid name")
+        if fn.get("description") is not None and not isinstance(fn["description"], str):
+            raise ChatRequestError("A function tool description must be text")
+        return fn
+
+    functions = []
+    for tool in tools or []:
+        if isinstance(tool, dict) and tool.get("type") == "namespace":
+            functions += [fn for _, group in _muse_groups([tool]) for fn in group]
+        else:
+            functions.append(function(tool))
+    names = [fn["name"] for fn in functions]
+    if len(set(names)) != len(names):
+        raise ChatRequestError("Tool names must be unique")
+    if any(not isinstance(fn.get("parameters", {}), dict) for fn in functions):
+        raise ChatRequestError("Tool parameters must be a JSON schema object")
+    if isinstance(choice, dict):
+        if function(choice)["name"] not in names:
+            raise ChatRequestError("tool_choice names an undeclared function")
+    elif choice not in (None, "auto", "none") and not (choice == "required" and names):
+        raise ChatRequestError("tool_choice must select an available function, auto, required or none")
+    for m in messages:
+        for call in m.get("tool_calls") or []:
+            _history_arguments(function(call))
+            if not isinstance(call.get("id"), (str, type(None))):
+                raise ChatRequestError("Tool call IDs must be strings")
+        if m.get("role") == "tool":
+            _check_tool_result(m)
+
+
 class ToolPrompt:
     """Keep generated protocol delimiters separate from untrusted message and schema text."""
 
@@ -2559,21 +2652,7 @@ class ToolPrompt:
     def prepare(self, req: dict, messages: list[dict], *, native: bool, arch: str) -> list[dict]:
         tools = req.get("tools")
         choice = req.get("tool_choice")
-        if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
-            raise ChatRequestError("Legacy functions/function_call is not supported; "
-                                   "use tools and tool_choice for chat function calls")
-        history = False
-        for m in messages:
-            role = m.get("role")
-            if role == "function" or m.get("function_call") is not None:
-                raise ChatRequestError("Legacy function call history is not supported; use tool_calls and tool results")
-            calls = m.get("tool_calls")
-            if calls is not None and (role != "assistant" or not isinstance(calls, list)):
-                raise ChatRequestError("tool_calls must be a list on an assistant message")
-            if m.get("tool_call_id") is not None and role != "tool":
-                raise ChatRequestError("tool_call_id belongs on a tool message")
-            if calls or role == "tool":
-                history = True
+        history = _check_tool_history(req, messages)
         if tools in (None, []) and choice in (None, "none") and not history:
             return messages
         if self.dialect in ("none", "off"):
@@ -2660,14 +2739,7 @@ class ToolPrompt:
                     else:
                         raise ChatRequestError("Assistant tool call history requires text or content parts")
             if m.get("role") == "tool":
-                if m.get("content") is None:
-                    raise ChatRequestError("A tool result needs content")
-                cid = m.get("tool_call_id")
-                if cid is not None and (not isinstance(cid, str) or not cid):
-                    raise ChatRequestError("tool_call_id must be a nonempty string")
-                name = m.get("name")
-                if name is not None and not isinstance(name, str):
-                    raise ChatRequestError("Tool result name must be a string")
+                cid, name = _check_tool_result(m)
                 name = name or id_names.get(cid)
                 if muse_native:
                     if not (name or cid):
@@ -5439,6 +5511,7 @@ class EngineWorker:
         prefill_borrow: bool | None = None,
         extra_env: Mapping[str, str] | None = None,
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+        env_override: Mapping[str, str] | None = None,
     ):
         if not math.isfinite(stall_timeout) or stall_timeout <= 0:
             raise ValueError("--stall-timeout must be finite and greater than zero")
@@ -5521,6 +5594,8 @@ class EngineWorker:
         if extra_env:
             for k, v in extra_env.items():
                 proc_env.setdefault(k, v)
+        if env_override:
+            proc_env.update(env_override)
         # Forward adaptive MTP hints via env too for graceful compatibility with Wave-4A builds
         if mtp_adaptive:
             proc_env.setdefault("B70_MTP_ADAPTIVE", "1")
@@ -7057,6 +7132,15 @@ class _StreamCancel(threading.Event):
                 return
 
 
+class _QueueCancel(_StreamCancel):
+    """A _StreamCancel for waits that only look at is_set()."""
+
+    def is_set(self) -> bool:
+        if not super().is_set():
+            self.poll_client()
+        return super().is_set()
+
+
 @dataclass(eq=False)
 class _BatchRequest:
     prompt_ids: list[int]
@@ -8206,13 +8290,15 @@ def _spawn_replicas(
     xeh: str | None = None,
     prefill_borrow: bool | None = None,
     expected_arch: str = "",
+    env_override: Mapping[str, str] | None = None,
 ) -> ReplicaPool:
-    default_env = _multi_replica_default_env(len(card_groups), slots, os.environ)
+    environ = {**os.environ, **env_override} if env_override else os.environ
+    default_env = _multi_replica_default_env(len(card_groups), slots, environ)
     if default_env:
         summary = " ".join(f"{k}={v}" for k, v in sorted(default_env.items()))
         print(f"[universal_server] Multi-replica low-RAM defaults ({len(card_groups)} replicas): {summary}",
               file=sys.stderr, flush=True)
-    wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, os.environ, model_path=gguf)
+    wide_ctx_env = _wide_slot_ctx_default_env(expected_arch, slots, ctx, environ, model_path=gguf)
     if wide_ctx_env:
         default_env.update(wide_ctx_env)
         print(f"[universal_server] Wide Qwen4 default: B70_WIDE_SLOT_CTX={wide_ctx_env['B70_WIDE_SLOT_CTX']} "
@@ -8256,6 +8342,7 @@ def _spawn_replicas(
             drain_timeout=drain_timeout,
             stall_timeout=stall_timeout,
             **({"extra_env": default_env} if default_env else {}),
+            **({"env_override": env_override} if env_override else {}),
         )
         try:
             # The GGUF determined the FP16 KV and draft options before
@@ -9371,7 +9458,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Opt in to the local arcane_tokenizer CPU helper; falls back to worker tokenizer")
     ap.add_argument("--tokhelper", default="", help="Optional legacy tokhelper path; omit or pass 'native' for built-in GGUF tokenizer")
     ap.add_argument("--on-card", default="")
-    ap.add_argument("--model", required=True, help="Path to GGUF file")
+    ap.add_argument("--model", default="", help="Path to GGUF file (required without --studio-config)")
+    ap.add_argument("--studio-config", default="", metavar="PATH",
+                    help="Serve every model in this JSON config (IDs, roles, budgets, priority lanes) instead of "
+                         "--model; see examples/arcane-studio.example.json")
     ap.add_argument("--ple", default="", help="Optional secondary shard / PLE GGUF path")
     ap.add_argument("--mtp-weights", help="Qwen4 layer 40 drafter override (GGUF, safetensors file, or shard directory; defaults to B70_MTP_WEIGHTS)")
     ap.add_argument("--model-name", default="b70-model")
@@ -9454,6 +9544,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--port", type=int, default=8001)
     ap.add_argument("--cors-origins", default=os.environ.get("ARCANE_CORS_ORIGINS", "*"),
                     help="Comma-separated browser origins or * (default ARCANE_CORS_ORIGINS or *)")
+    ap.add_argument("--allow-private-network", action="store_true",
+                    help="Let the exact --cors-origins pages reach this server from a public site "
+                         "(Chrome Private Network Access); refused with --cors-origins '*'")
+    ap.add_argument("--auth-token-file", default="", metavar="PATH",
+                    help="Require the pairing token in this file as Authorization: Bearer or X-Arcane-Pair-Token. "
+                         "A missing file is created with mode 0600. ARCANE_STUDIO_TOKEN takes precedence")
     ap.add_argument("--tts-helper", metavar="URL_OR_SPEC",
                     help="Speech synthesis via tts[:model[@device]], http(s)://host[:port][/v1] "
                          "or cmd:program {text} {wav}")
@@ -9948,6 +10044,21 @@ def _parse_structured_output(req: dict, ollama: bool, anthropic: bool = False) -
     _validate_json_schema(schema)
     payload = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     return b"J schema_hex " + payload.encode("utf-8").hex().encode("ascii")
+
+
+def _parse_stops(req: dict) -> tuple[list[str], list[int]]:
+    """The validated (stop strings, stop_token_ids) of a request."""
+    text_stops = req.get("stop")
+    if text_stops is None:
+        text_stops = []
+    elif isinstance(text_stops, str):
+        text_stops = [text_stops]
+    if not isinstance(text_stops, list) or any(not isinstance(s, str) or not s for s in text_stops):
+        raise ChatRequestError("stop must be a nonempty string or a list of nonempty strings")
+    extra_ids = req.get("stop_token_ids", [])
+    if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
+        raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
+    return text_stops, extra_ids
 
 
 def _check_json_thinking(body: dict) -> None:
@@ -10552,6 +10663,17 @@ def _video_receipt_media_files(receipt: Any, json_file: Path, output_root: Path)
     return sorted(found)
 
 
+def _active_qwen35_framing(eng: Any, model_name: str, chat_framing: str) -> str | None:
+    if eng.arch in QWEN35_ARCHS and "deepseek" not in model_name.lower() and not getattr(eng, "native_text_chat", ""):
+        return _qwen35_chat_framing(chat_framing)
+    return None
+
+
+def _merge_header_names(base: str, extra: str) -> str:
+    names = {name.strip().lower(): name.strip() for name in reversed(f"{base}, {extra}".split(",")) if name.strip()}
+    return ", ".join(reversed(names.values()))
+
+
 def make_http_handler(
     pool: ReplicaPool,
     tok: Any,
@@ -10579,16 +10701,25 @@ def make_http_handler(
     video_minimax_h3_binary: str | None = None,
     video_minimax_h3_model_dir: str | None = None,
     video_vae_dir: str | None = None,
+    registry: Any = None,
+    cors_config: Any = None,
+    allow_private_network: bool = False,
+    auth_token: str = "",
+    auth_exempt_paths: tuple[str, ...] = ("/health", "/api/version"),
 ) -> type[BaseHTTPRequestHandler]:
+    """Serve one model from `pool`, or every model of `registry` (a residency.ModelRegistry)."""
+    residency = (_residency() if registry is not None or cors_config is not None or allow_private_network
+                 or auth_token else None)
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
     eff_video_model_dir = str(Path(video_model_dir).expanduser().resolve()) if video_model_dir else ""
     eff_video_h3_model_dir = str(Path(video_minimax_h3_model_dir).expanduser().resolve()) if video_minimax_h3_model_dir else ""
     eff_video_vae_dir = str(Path(video_vae_dir).expanduser().resolve()) if video_vae_dir else ""
     eff_video_output_dir = Path(video_output_dir).expanduser().resolve() if video_output_dir else (Path.cwd() / "video_outputs").resolve()
-    primary_eng = pool.primary.engine
-    active_framing = (_qwen35_chat_framing(qwen35_chat_framing)
-                      if primary_eng.arch in QWEN35_ARCHS and "deepseek" not in model_name.lower()
-                      and not getattr(primary_eng, "native_text_chat", "") else None)
+    if registry is not None:
+        pool = registry
+    # A studio may have no model loaded yet. Its requests bind their own model in _post.
+    primary_eng = pool.primary.engine if registry is None else SimpleNamespace(arch="")
+    active_framing = _active_qwen35_framing(primary_eng, model_name, qwen35_chat_framing)
 
     def checkpoint_key(session_id: str) -> str:
         # Keep existing filenames for preserve. The opt-in namespace must fit even a 64-byte session ID.
@@ -10602,6 +10733,11 @@ def make_http_handler(
     if cors_origins is None:
         cors_origins = os.environ.get("ARCANE_CORS_ORIGINS", "*")
     origins = {origin.strip() for origin in cors_origins.split(",") if origin.strip()}
+    if residency is not None:
+        if cors_config is None:
+            cors_config = residency.CorsConfig(tuple(sorted(origins)), allow_private_network)
+        cors_config.validate()
+        origins = set(cors_config.origins)
     wildcard = origins == {"*"}
     if isinstance(audio_helper, str):
         audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
@@ -10625,6 +10761,55 @@ def make_http_handler(
     checkpoint_eot = -1
     if getattr(primary_eng, "supports_json_schema", False) and getattr(primary_eng, "eot_id", -1) < 0:
         checkpoint_eot = _checkpoint_eot_id(getattr(primary_eng, "model_path", ""))
+    # What _post needs to know about the model it serves.
+    default_binding = (pool, primary_eng, tok, model_name, card_groups, chat_template, active_framing,
+                       active_dialect, checkpoint_eot)
+    studio_eots: dict[str, int] = {}  # Guarded by registry._lock.
+
+    def studio_binding(entry: Any, replica: Any = None) -> tuple:
+        """default_binding for a studio model this request holds a lease on, so it cannot be evicted meanwhile."""
+        spec = entry.spec
+        with registry._lock:
+            entry_pool, entry_tok = entry.pool, entry.tok
+            if (entry.state != "ready" or entry_pool is None or entry_pool.all_retired()
+                    or (replica is not None and (getattr(replica, "broken", False) or ReplicaPool._retired(replica)))):
+                raise residency.ModelUnavailableError(f"model {spec.id!r} stopped; see the server log")
+            eng = entry_pool.primary.engine
+            template, framing, dialect = entry.chat_template, entry.active_framing, entry.active_dialect
+            eot = studio_eots.get(spec.id)
+        if eot is None:
+            eot = (_checkpoint_eot_id(spec.model_path) if getattr(eng, "supports_json_schema", False)
+                   and getattr(eng, "eot_id", -1) < 0 else -1)
+            with registry._lock:
+                studio_eots[spec.id] = eot
+        return (entry_pool, eng, entry_tok, spec.id, [spec.card], template or "", framing or None,
+                dialect or "none", eot)
+
+    def studio_tag_details(entry: Any) -> dict[str, Any]:
+        """The entry's Ollama details. A model that was never loaded has its checkpoint read once, not per alias."""
+        spec = entry.spec
+        if not entry.tag_details and spec.model_path:
+            details, size, digest = ollama_model_details(spec.model_path, gguf_architecture(spec.model_path))
+            with registry._lock:
+                if not entry.tag_details:
+                    entry.tag_details, entry.tag_size, entry.tag_digest = details, size, digest
+        return entry.tag_details
+
+    def studio_failure(exc: Exception) -> tuple[int, str, dict[str, str]] | None:
+        """(status, code, headers) for a routing, budget or queue error. _json adds Retry-After to every 503."""
+        if registry is None:
+            return None
+        if isinstance(exc, residency.ModelNotFoundError):
+            return 404, "model_not_found", {}
+        if isinstance(exc, residency.BudgetExceededError):
+            return 503, exc.reason, {"Retry-After": str(exc.retry_after_s)}
+        if isinstance(exc, residency.RequestCancelledError):
+            return 503, "request_cancelled", {}
+        if isinstance(exc, residency.PriorityQueueTimeoutError):
+            return 503, "lane_timeout", {}
+        if isinstance(exc, residency.ModelUnavailableError):
+            return 503, "model_unavailable", {}
+        return None
 
     # One bounded snapshot per listener. Never retain prompts, exception text,
     # client-supplied request IDs or paths in the public health endpoint.
@@ -10698,6 +10883,11 @@ def make_http_handler(
             origin = "*" if wildcard else request_headers.get("Origin")
             if not wildcard:
                 self.send_header("Vary", "Origin")
+            policy: dict[str, str] = {}
+            if cors_config is not None:
+                policy = cors_config.headers_for(
+                    origin, request_headers.get("Access-Control-Request-Private-Network", "").strip().lower() == "true",
+                    getattr(self, "command", None) == "OPTIONS")
             if origin in origins:
                 req_path = urlsplit(getattr(self, "path", "")).path
                 live_route = req_path == _LIVE_PATH or req_path.startswith(_LIVE_PATH + "/")
@@ -10711,14 +10901,19 @@ def make_http_handler(
                     allowed += ", X-Arcane-Session"
                 if live_route:
                     allowed += ", X-Turn-Id, X-Audio-Language"
+                exposed = ("X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                           "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
+                           "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
+                           + (", Retry-After" if admission or live_route
+                              or req_path == "/v1/videos/generations" else "")
+                           + (", X-Arcane-Admission" if admission else ""))
+                if policy:
+                    allowed = _merge_header_names(allowed, policy.get("Access-Control-Allow-Headers", ""))
+                    exposed = _merge_header_names(exposed, policy.get("Access-Control-Expose-Headers", ""))
+                    if "Access-Control-Allow-Private-Network" in policy:
+                        self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Access-Control-Allow-Headers", allowed)
-                self.send_header("Access-Control-Expose-Headers",
-                                 "X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
-                                 "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
-                                 "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
-                                 + (", Retry-After" if admission or live_route
-                                    or req_path == "/v1/videos/generations" else "")
-                                 + (", X-Arcane-Admission" if admission else ""))
+                self.send_header("Access-Control-Expose-Headers", exposed)
             super().end_headers()
 
         def do_OPTIONS(self) -> None:
@@ -10727,7 +10922,9 @@ def make_http_handler(
 
         def _json(self, code: int, obj: Any, extra_headers: dict[str, str] | None = None,
                   *, failure: str | None = None) -> None:
-            if code in (400, 500, 502, 503) and self.path != "/health":
+            if registry is not None and code == 503:
+                extra_headers = {"Retry-After": "2", **(extra_headers or {})}
+            if code in (400, 500, 502, 503) and urlsplit(self.path).path != "/health":
                 with errors_lock:
                     errors["http_502_503" if code in (502, 503) else f"http_{code}"] += 1
                     if failure == "context_length_exceeded":
@@ -10754,8 +10951,143 @@ def make_http_handler(
                       file=sys.stderr, flush=True)
                 self.close_connection = True
 
+        def _authorized(self) -> bool:
+            """Check the pairing token, if one is configured. Sends the 401 itself."""
+            if not auth_token or residency.verify_request(self.path, self.command, self.headers, auth_token,
+                                                          auth_exempt_paths):
+                return True
+            self._json(401, {"error": {"code": "unauthorized", "message": "missing or invalid pairing token"}},
+                       {"WWW-Authenticate": "Bearer"})
+            return False
+
+        def _studio_get(self, path: str) -> None:
+            if path == "/v1/models":
+                self._json(200, {"object": "list", "data": registry.models_list()})
+                return
+            if path == "/api/tags":
+                for entry in registry.entries.values():
+                    studio_tag_details(entry)
+                self._json(200, {"models": registry.tags_list()})
+                return
+            health = registry.health_summary()
+            self._json(503 if health["status"] == "error" else 200, {
+                **health,
+                "error_counts": error_counts(),
+                "version": ARCANE_API_VERSION,
+                "studio": True,
+                "audio_helper": bool(audio_helper),
+                "audio_live_input": live_manager is not None,
+                "tts_helper": bool(tts_helper),
+                **(admission.health_summary() if admission else {}),
+            })
+
+        def _studio_error(self, exc: Exception, path: str, headers: dict[str, str] | None = None) -> bool:
+            """Send a routing, budget or queue error in the client's dialect. False if exc is something else."""
+            failure = studio_failure(exc)
+            if failure is None:
+                return False
+            status, code, extra = failure
+            kind = "server_error" if status == 503 else "invalid_request_error"
+            if path == "/v1/messages":
+                kind = "overloaded_error" if status == 503 else "not_found_error"
+            self._json(status, self._studio_error_body(path, str(exc), kind, code), {**(headers or {}), **extra},
+                       failure=code)
+            return True
+
+        def _studio_error_body(self, path: str, message: str, kind: str, code: str) -> dict[str, Any]:
+            """An error in the client's dialect: Ollama, Anthropic or OpenAI."""
+            if path.startswith("/api/"):
+                return {"error": message, "code": code}
+            error = {"message": message, "type": kind, "code": code}
+            return {"type": "error", "error": error} if path == "/v1/messages" else {"error": error}
+
+        def _studio_route(self, path: str, req: dict, headers: dict[str, str]) -> tuple[Any, str] | None:
+            """Pick the requested model without loading it: (entry, lane). None if already answered.
+
+            Fills in the routing headers as soon as they are known, so error responses carry them too.
+            """
+            try:
+                entry = registry.resolve(req.get("model", req.get("name")) if path.startswith("/api/")
+                                         else req.get("model"))
+                spec = entry.spec
+                headers["X-Arcane-Model"] = spec.id
+                lane = self.headers.get("X-Arcane-Priority", "").strip().lower() or spec.default_lane
+                if lane not in registry.config.lanes.ranks:
+                    raise ChatRequestError("X-Arcane-Priority must be one of "
+                                           + ", ".join(registry.config.lanes.ranks))
+                headers["X-Arcane-Lane"] = lane
+                if spec.kind != "llm":
+                    self._json(501, self._studio_error_body(
+                        path, f"model {spec.id!r} is a {spec.kind} model and cannot generate text",
+                        "invalid_request_error", "unsupported_model_kind"), headers)
+                    return None
+                if path == "/api/show":
+                    self._studio_show(entry, headers)
+                    return None
+                return entry, lane
+            except ChatRequestError:
+                raise
+            except Exception as exc:
+                if not self._studio_error(exc, path, headers):
+                    # The message can name local paths, so only the log gets it.
+                    print(f"[universal_server] ERROR model lookup failed: {type(exc).__name__}: {exc}",
+                          file=sys.stderr, flush=True)
+                    self._studio_error(residency.ModelUnavailableError("The model is unavailable; see the server log"),
+                                       path, headers)
+                return None
+
+        def _studio_load(self, spec: Any, stream: bool, load: Callable[[Any], Any]) -> Any:
+            """Run load(cancel_event), which may queue and start an engine. Raises only errors _studio_error knows."""
+            client = getattr(self, "connection", None)
+            # Same rule as during generation: only wide streams treat a half-closed connection as a disconnect.
+            half_close = not stream or spec.slots == 1
+            cancel = (_QueueCancel(client, getattr(self, "server", None), allow_half_close=half_close)
+                      if isinstance(client, socket.socket) else None)
+            try:
+                return load(cancel)
+            except Exception as exc:
+                if studio_failure(exc) is not None:
+                    raise
+                # The engine failed to start. Its message can name local paths, so only the log gets it.
+                print(f"[universal_server] ERROR model load failed: {type(exc).__name__}: {exc}",
+                      file=sys.stderr, flush=True)
+                raise residency.ModelUnavailableError("The model is unavailable; see the server log") from exc
+
+        def _studio_show(self, entry: Any, headers: dict[str, str]) -> None:
+            spec = entry.spec
+            with registry._lock:
+                eng = entry.pool.primary.engine if entry.state == "ready" and entry.pool is not None else None
+            # A loaded engine knows best. For a cold model read the checkpoint: describing it must not load it.
+            arch = getattr(eng, "arch", "") or gguf_architecture(spec.model_path)
+            template = entry.chat_template or resolve_chat_template(spec.model_path, arch)[0]
+            details = studio_tag_details(entry)
+            native_ctx = entry.native_ctx_len or _model_native_context_length(spec.model_path, arch)
+            dialect = entry.active_dialect or (detect_tool_dialect(template, arch) if tool_dialect == "auto"
+                                               else tool_dialect)
+            capabilities = ["completion"]
+            if dialect not in (None, "none", "off"):
+                capabilities.append("tools")
+            if (eng is not None and _vision_enabled(eng)) or vision_helper is not None:
+                capabilities.append("vision")
+            try:
+                modified = datetime.fromtimestamp(os.path.getmtime(spec.model_path), timezone.utc)
+            except OSError:
+                modified = datetime.now(timezone.utc)
+            parameters = f"num_ctx {getattr(eng, 'ctx', None) or spec.ctx}"
+            self._json(200, {
+                "modelfile": f"FROM {spec.id}\nPARAMETER {parameters}", "parameters": parameters,
+                "template": template, "details": details,
+                "model_info": {"general.architecture": arch,
+                               **({f"{arch}.context_length": native_ctx} if native_ctx else {})},
+                "modified_at": modified.isoformat().replace("+00:00", "Z"),
+                "capabilities": capabilities,
+            }, headers)
+
         def do_GET(self) -> None:
-            if urlsplit(self.path).path in ("/v1/audio/voices", "/audio/voices"):
+            if not self._authorized():
+                return
+            path = urlsplit(self.path).path
+            if path in ("/v1/audio/voices", "/audio/voices"):
                 if not tts_helper:
                     self._json(400, {"error": {"message": _TTS_HELPER_HINT, "type": "invalid_request_error",
                                                "code": "unsupported_input"}})
@@ -10765,17 +11097,20 @@ def make_http_handler(
                 except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
                     self._json(502, {"error": {"message": f"TTS helper unavailable: {exc}", "type": "server_error"}})
                 return
-            if self.path == "/api/version":
+            if path == "/api/version":
                 self._json(200, {"version": ARCANE_API_VERSION})
                 return
-            if self.path == "/api/tags":
+            if registry is not None and path in ("/health", "/v1/models", "/api/tags"):
+                self._studio_get(path)
+                return
+            if path == "/api/tags":
                 self._json(200, {"models": [{
                     "name": model_name, "model": model_name,
                     "modified_at": modified_at.isoformat().replace("+00:00", "Z"), "size": tag_size,
                     "digest": tag_digest, "details": tag_details,
                 }]})
                 return
-            if self.path not in ("/health", "/v1/models"):
+            if path not in ("/health", "/v1/models"):
                 self._json(404, {"error": {"message": "Not found"}})
                 return
             phealth = pool.health_summary()
@@ -10784,7 +11119,7 @@ def make_http_handler(
                 # Older single-worker adapters omit pool counts.
                 ready = int(ReplicaPool._usable(pool.primary))
             features = client_features(phealth, ready)
-            if self.path == "/health":
+            if path == "/health":
                 status = "error" if not ready else "ready" if ready == phealth.get("replicas", 1) else "degraded"
                 cards_display = ";".join(card_groups) if len(card_groups) > 1 else card_groups[0]
                 self._json(200 if ready else 503, {
@@ -10914,6 +11249,9 @@ def make_http_handler(
             self._json(200, result)
 
         def do_POST(self) -> None:
+            if not self._authorized():
+                self._discard_upload()
+                return
             path = urlsplit(self.path).path
             if path == "/v1/videos/generations":
                 return self._video_generations()
@@ -10932,8 +11270,13 @@ def make_http_handler(
                     error = {"error": message}
                 else:
                     error = {"error": {"code": "server_busy", "message": message}}
-                self._json(503, error, {"Retry-After": "1", "X-Arcane-Admission": "rejected"},
-                           failure="server_busy")
+                rejected = {"Retry-After": "1" if registry is None else "2", "X-Arcane-Admission": "rejected"}
+                if registry is not None:
+                    # The body is unread, so the model is unknown. The lane may be in the headers.
+                    lane = self.headers.get("X-Arcane-Priority", "").strip().lower()
+                    if lane in registry.config.lanes.ranks:
+                        rejected["X-Arcane-Lane"] = lane
+                self._json(503, error, rejected, failure="server_busy")
                 self._discard_upload()
 
         def _discard_upload(self) -> None:
@@ -10958,6 +11301,8 @@ def make_http_handler(
                     remaining -= len(chunk)
 
         def do_DELETE(self) -> None:
+            if not self._authorized():
+                return
             self._live_request(urlsplit(self.path).path, delete=True)
 
         def _live_request(self, path: str, *, delete: bool = False) -> None:
@@ -11024,7 +11369,9 @@ def make_http_handler(
                 if client is not None and client.disconnected:
                     self.close_connection = True
                     return
-                self._json(exc.status, exc.body, {"Retry-After": "1"} if exc.status == 503 else None)
+                # A studio's _json adds its own Retry-After.
+                self._json(exc.status, exc.body,
+                           {"Retry-After": "1"} if exc.status == 503 and registry is None else None)
                 if unread:
                     self._discard_upload()
             except (ValueError, TypeError, RecursionError):
@@ -11210,6 +11557,10 @@ def make_http_handler(
             if path == _LIVE_PATH or path.startswith(_LIVE_PATH + "/"):
                 return self._live_request(path)
             clock = _GenerationClock(time.perf_counter_ns())
+            (pool, primary_eng, tok, model_name, card_groups, chat_template, active_framing, active_dialect,
+             checkpoint_eot) = default_binding
+            entry, lane, lease = None, "", None  # Studio only: the routed model, its priority lane and reservation.
+            route_hdrs: dict[str, str] = {}
             ollama = path in ("/api/chat", "/api/show", "/api/generate")
             ollama_generate = path == "/api/generate"
             anthropic = path == "/v1/messages"
@@ -11229,6 +11580,12 @@ def make_http_handler(
             def ollama_event(*args, **kwargs) -> dict:
                 event = _ollama_event(*args, **kwargs)
                 return _ollama_generate_event(event) if ollama_generate else event
+
+            def require_json_schema(engine: Any) -> None:
+                if not getattr(engine, "supports_json_schema", False):
+                    field = "format" if ollama else "output_config.format" if anthropic else "response_format"
+                    raise UnsupportedInput(f"{field} is not supported by this model or engine "
+                                           "(JSON constrained decoding requires json_schema=1)")
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length < 0:
@@ -11280,6 +11637,12 @@ def make_http_handler(
                 if checkpoint:
                     self._checkpoint(req)
                     return
+                if registry is not None:  # Before the session ID, so that its errors carry the routing headers.
+                    routed = self._studio_route(path, req, route_hdrs)
+                    if routed is None:
+                        return
+                    entry, lane = routed
+                    model_name = entry.spec.id
                 session_id = ""
                 if "X-Arcane-Session" in self.headers:
                     if len(self.headers.get_all("X-Arcane-Session")) != 1:
@@ -11290,7 +11653,7 @@ def make_http_handler(
                     if session_id and session_id != key:
                         raise ChatRequestError("X-Arcane-Session and arcane_session disagree")
                     session_id = key
-                if ollama:
+                if registry is None and ollama:
                     requested = req.get("model", req.get("name", model_name))
                     if not isinstance(requested, str) or requested.removesuffix(":latest") != model_name.removesuffix(":latest"):
                         self._json(404, {"error": f"model '{requested}' not found"})
@@ -11324,10 +11687,8 @@ def make_http_handler(
                     req["stream"] = _parse_strict_bool(req.get("stream", False), "stream")
                 json_cmd = _parse_structured_output(req, ollama, anthropic)
                 if json_cmd is not None:
-                    if not getattr(primary_eng, "supports_json_schema", False):
-                        field = "format" if ollama else "output_config.format" if anthropic else "response_format"
-                        raise UnsupportedInput(f"{field} is not supported by this model or engine "
-                                               "(JSON constrained decoding requires json_schema=1)")
+                    if registry is None:
+                        require_json_schema(primary_eng)
                     _check_json_thinking(body)
                     if "stop_token_ids" in body:
                         req["stop_token_ids"] = body["stop_token_ids"]
@@ -11338,22 +11699,41 @@ def make_http_handler(
                 max_tokens = _MAX_GENERATION_TOKENS if req.get(limit_field) is None else req[limit_field]
                 if not ollama and (type(max_tokens) is not int or not 0 <= max_tokens <= _MAX_GENERATION_TOKENS):
                     raise ChatRequestError(f"{limit_field} must be an integer between 0 and {_MAX_GENERATION_TOKENS}")
+                if registry is not None:
+                    # Reject whatever does not depend on the model now. Loading it can evict a healthy one.
+                    chat = req.get("messages", []) if path != "/v1/completions" else []
+                    if not isinstance(chat, list) or any(not isinstance(m, dict) for m in chat):
+                        raise ChatRequestError("messages must be a list of message objects")
+                    if path != "/v1/completions":
+                        _precheck_tools(req, chat)
+                    _parse_stops(req)
+                    _sampling_command(req)
             except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                 error = error_body(str(exc))
                 if isinstance(exc, UnsupportedInput) and not (ollama or anthropic):
                     error["error"]["code"] = "unsupported_input"
-                self._json(400, error)
+                self._json(400, error, route_hdrs)
                 return
             stream = req["stream"]
             stream_opts = req.get("stream_options")
             include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage", False))
             req_id = self.headers.get("X-Request-Id")
             extra_hdrs = {"X-Request-Id": req_id} if req_id else {}
+            extra_hdrs.update(route_hdrs)
 
             if ollama and not req["messages"]:
                 # Arcane's workers live for the server's lifetime. Acknowledge Ollama
                 # load/unload probes without acquiring a replica or generating a turn.
                 unload = re.fullmatch(r"0+(?:\.0+)?(?:ns|us|µs|ms|s|m|h)?", str(keep_alive).strip())
+                if entry is not None and not unload:
+                    # Studio residency follows the config: "load" really loads, "unload" is only acknowledged.
+                    try:
+                        self._studio_load(entry.spec, stream, lambda cancel: registry.ensure_loaded(
+                            entry, retry_failed=False, cancel_event=cancel))
+                    except Exception as exc:
+                        if not self._studio_error(exc, path, extra_hdrs):
+                            raise
+                        return
                 event = ollama_event(model_name, {}, "unload" if unload else "load",
                                      {"prompt_tokens": 0, "completion_tokens": 0})
                 if stream:
@@ -11384,6 +11764,16 @@ def make_http_handler(
                 return trace_id
 
             try:
+                if entry is not None:
+                    phase = "queue"
+                    lease = self._studio_load(entry.spec, stream, lambda cancel: registry.acquire(
+                        entry.spec.id, lane=lane, cancel_event=cancel))
+                    entry, replica = lease
+                    phase = "prepare"
+                    (pool, primary_eng, tok, model_name, card_groups, chat_template, active_framing, active_dialect,
+                     checkpoint_eot) = studio_binding(entry, replica)
+                    if json_cmd is not None:
+                        require_json_schema(primary_eng)
                 is_chat = ollama or anthropic or path == "/v1/chat/completions"
                 framing = active_framing if is_chat else None
                 images: dict[str, Any] = {}
@@ -11397,8 +11787,8 @@ def make_http_handler(
                     tool_prompt = ToolPrompt(active_dialect, chat_template)
                     messages = tool_prompt.prepare(req, messages, arch=primary_eng.arch,
                                                    native=bool(getattr(primary_eng, "native_text_chat", "")))
-                    # Audio transcription, image fetch/decode/resize and helper OCR all run here: before a
-                    # replica is counted and before any GPU image lock is held.
+                    # Audio transcription, image fetch/decode/resize and helper OCR all run here: before any GPU
+                    # image lock is held and, except in a studio, before a replica is counted.
                     messages = _transcribe_chat_audio(messages, audio_helper)
                     messages, image_urls = _mark_chat_images(messages, primary_eng, vision_helper,
                                                              audio_helper=audio_helper, video_audio=video_audio)
@@ -11450,7 +11840,8 @@ def make_http_handler(
                         result = None
                     return result
 
-                replica = pool.acquire()
+                if registry is None:
+                    replica = pool.acquire()
                 eng = replica.engine
                 sampling = validate_sampling(replica)
                 tool_parser = None
@@ -11463,17 +11854,8 @@ def make_http_handler(
                 native_chat = getattr(eng, "native_text_chat", "")
                 # Reject malformed stops before a native tokenizer would have
                 # to wait for the shared engine pipe.
-                text_stops = req.get("stop")
-                if text_stops is None:
-                    text_stops = []
-                elif isinstance(text_stops, str):
-                    text_stops = [text_stops]
-                if not isinstance(text_stops, list) or any(not isinstance(s, str) or not s for s in text_stops):
-                    raise ChatRequestError("stop must be a nonempty string or a list of nonempty strings")
+                text_stops, extra_ids = _parse_stops(req)
                 matcher = _StopStrings(text_stops)
-                extra_ids = req.get("stop_token_ids", [])
-                if not isinstance(extra_ids, list) or any(type(t) is not int or t < 0 for t in extra_ids):
-                    raise ChatRequestError("stop_token_ids must be a list of nonnegative token IDs")
                 if is_chat:
                     if tool_prompt.call_tools and json_cmd is None:
                         tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
@@ -12046,6 +12428,8 @@ def make_http_handler(
             except Exception as exc:
                 trace_id = log_request_failure(exc)
                 headers = {**extra_hdrs, "X-Arcane-Trace-Id": trace_id}
+                if self._studio_error(exc, path, headers):
+                    return
                 if isinstance(exc, WorkerError):
                     status = 503 if isinstance(exc, WorkerUnavailable) else 502
                     error = error_body(str(exc), "api_error" if anthropic else "server_error")
@@ -12055,9 +12439,13 @@ def make_http_handler(
                              else {"error": str(exc) if ollama else {"message": str(exc)}})
                 self._json(status, error, extra_headers=headers, failure=f"{type(exc).__name__} id={trace_id}")
             finally:
-                image_request.close()
-                if replica is not None:
-                    pool.release(replica, gen_tokens=gen_n)
+                try:
+                    image_request.close()
+                finally:
+                    if lease is not None:
+                        registry.release(entry, replica, gen_tokens=gen_n, handle=lease.handle)
+                    elif replica is not None:
+                        pool.release(replica, gen_tokens=gen_n)
 
     return Handler
 
@@ -12074,11 +12462,321 @@ def _register_close(stack: ExitStack, label: str, close: Callable[[], None]) -> 
     stack.push(cleanup)
 
 
+def _make_tokenizer(args: argparse.Namespace, eng: EngineWorker, model_path: str) -> tuple[Any, str]:
+    want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
+    if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp" or eng.native_text_chat):
+        return NativeEngineTokenizer(eng), "native"
+    if want_legacy:
+        try:
+            return TokHelper(args.tokhelper, model_path), "tokhelper"
+        except Exception as exc:
+            if not eng.has_native_tok:
+                raise
+            print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
+    if eng.has_native_tok:
+        return NativeEngineTokenizer(eng), "native"
+    raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
+
+
+def _attach_cpu_tokenizer(args: argparse.Namespace, tok: Any, model_path: str) -> None:
+    if not args.native_tokenizer_helper or not isinstance(tok, NativeEngineTokenizer):
+        return
+    try:
+        tok.cpu_helper = NativeTokenizerSidecar(args.native_tokenizer_helper, model_path, tok.pieces)
+        print("[universal_server] native CPU tokenizer helper enabled", file=sys.stderr, flush=True)
+    except (OSError, EOFError, ValueError):
+        print("[universal_server] native CPU tokenizer unavailable; using worker tokenizer",
+              file=sys.stderr, flush=True)
+
+
+def _load_chat_template(model_path: str, arch: str) -> str:
+    chat_template, source = resolve_chat_template(model_path, arch)
+    if source.startswith("builtin:"):
+        print(f"[universal_server] model ships no chat_template (chat_template.jinja / tokenizer_config.json); "
+              f"using built-in {source[8:]} template for arch={arch}", file=sys.stderr, flush=True)
+    return chat_template
+
+
+def _process_vram_mib(pid: int) -> int:
+    """VRAM one process holds, from the driver's DRM fdinfo. 0 where the driver does not report it."""
+    clients: dict[str, int] = {}
+    with suppress(OSError):
+        for info in Path(f"/proc/{pid}/fdinfo").iterdir():
+            with suppress(OSError, ValueError):
+                client, used = "", 0
+                for line in info.read_text(encoding="ascii", errors="replace").splitlines():
+                    key, _, value = line.partition(":")
+                    if key == "drm-client-id":
+                        client = value.strip()
+                    elif key.startswith("drm-total-vram"):
+                        amount, _, unit = value.strip().partition(" ")
+                        used += int(amount) * {"KiB": 1024, "MiB": 1024 ** 2}.get(unit.strip(), 1)
+                if client:
+                    clients[client] = used  # Duplicated fds share one client.
+    return sum(clients.values()) // 1024 ** 2
+
+
+# Settings that describe one model or need one fixed model. A studio config sets them per model or not at all.
+_SINGLE_MODEL_FLAGS = (
+    "ple", "mtp_weights", "card", "cards", "replicas", "replica_cards", "ctx", "kv", "mode", "speed_topk",
+    "speed_delta", "decode_wire", "p2p", "embed_host", "moe_host_gb", "xeh", "prefill_borrow", "mtp", "lookup",
+    "mtp_adaptive", "mtp_tau", "mtp_tau_cum", "slots", "dflash", "dflash_spec", "draft", "vision",
+    "prefix_cache_dir", "prefix_cache_max_bytes", "vision_helper", "video_model_dir", "video_minimax_h3_model_dir",
+)
+
+
+def _studio_engine_options(spec: Any) -> tuple[str, str, str]:
+    """Validate one configured model against its checkpoint: (arch, mode, kv)."""
+    if not spec.model_path or not Path(spec.model_path).exists():
+        raise ValueError(f"model {spec.id!r}: model_path does not exist: {spec.model_path or '(unset)'}")
+    if spec.mode not in ("lossless", "balanced", "speed") or spec.kv not in ("f16", "q8", "q8_0", "fp4"):
+        raise ValueError(f"model {spec.id!r}: unsupported mode {spec.mode!r} or kv {spec.kv!r}")
+    arch = gguf_architecture(spec.model_path)
+    try:
+        if spec.slots > max_slots_for(arch):
+            raise ValueError(f"slots must be 1..{max_slots_for(arch)} (got {spec.slots})")
+        mode, kv = resolve_mode_kv(spec.mode, spec.kv, arch)
+        if arch == "muse-glimmer":
+            validate_muse_args([spec.card], spec.slots, "", -1, False, "", None)
+        elif arch == "deepseek41":
+            validate_deepseek41_args([spec.card], spec.slots, "", -1, None, "", None, xeh=None, prefill_borrow=None)
+    except ValueError as exc:
+        raise ValueError(f"model {spec.id!r}: {exc}") from exc
+    return arch, mode, kv
+
+
+def _studio_spawn_fn(args: argparse.Namespace, stop: threading.Event) -> Callable[[Any], dict[str, Any]]:
+    """spawn_fn for ModelRegistry: one engine with its tokenizer, template and tool dialect."""
+    residency = _residency()
+
+    def spawn(spec: Any) -> dict[str, Any]:
+        arch, mode, kv = _studio_engine_options(spec)
+        print(f"[universal_server] loading {spec.id} on card {spec.card}", file=sys.stderr, flush=True)
+        with ExitStack() as cleanup:
+            try:
+                pool = _spawn_replicas(
+                    engine_bin=args.engine_bin, on_card=args.on_card or None, card_groups=[spec.card],
+                    gguf=spec.model_path, expected_arch=arch, ctx=spec.ctx, kv=kv, mtp=-1, slots=spec.slots, ple="",
+                    mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None, dflash_spec=None, mode=mode,
+                    startup_cancel=stop, drain_timeout=args.drain_timeout, stall_timeout=args.stall_timeout,
+                    env_override=spec.env)
+            except _StartupCancelled as exc:
+                # A request thread, unlike main(), does not handle this BaseException.
+                raise WorkerUnavailable("The server is shutting down") from exc
+            eng = pool.primary.engine
+
+            def close_pool(_exc_type, error, _traceback) -> None:
+                try:
+                    pool.close()
+                except Exception as exc:
+                    print(f"[universal_server] {spec.id} cleanup failed: {exc}", file=sys.stderr, flush=True)
+                    # The engine may still be alive. Hand it to the registry, which keeps its memory on the books.
+                    raise residency.SpawnCleanupError(
+                        f"{error}; cleanup failed: {exc}", pool,
+                        max(_process_vram_mib(eng.proc.pid), spec.vram_est_mib)) from error
+
+            cleanup.push(close_pool)
+            tok, _ = _make_tokenizer(args, eng, spec.model_path)
+            _register_close(cleanup, f"{spec.id} tokenizer", tok.close)
+            _attach_cpu_tokenizer(args, tok, spec.model_path)
+            template = _load_chat_template(spec.model_path, eng.arch)
+            details, size, digest = ollama_model_details(spec.model_path, eng.arch)
+            loaded = {
+                "pool": pool, "tok": tok, "chat_template": template,
+                "active_dialect": (detect_tool_dialect(template, eng.arch) if args.tool_dialect == "auto"
+                                   else args.tool_dialect),
+                "active_framing": _active_qwen35_framing(eng, spec.id, args.qwen35_chat_framing),
+                "tag_details": details, "tag_size": size, "tag_digest": digest,
+                "native_ctx_len": _model_native_context_length(spec.model_path, eng.arch),
+                # Scratch memory can still grow after loading, so never budget below the configured estimate.
+                "measured_vram_mib": max(_process_vram_mib(eng.proc.pid), spec.vram_est_mib),
+            }
+            cleanup.pop_all()  # The registry owns the engine from here on.
+            return loaded
+    return spawn
+
+
+def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio: Any,
+                  access: dict[str, Any]) -> int:
+    """main() for --studio-config: a ModelRegistry instead of one ReplicaPool."""
+    residency = _residency()
+    if args.model:
+        print("[universal_server] --studio-config is set; ignoring --model", file=sys.stderr, flush=True)
+    clash = [name for name in _SINGLE_MODEL_FLAGS if getattr(args, name) != ap.get_default(name)]
+    if clash:
+        ap.error("--studio-config cannot be combined with " + ", ".join("--" + c.replace("_", "-") for c in clash))
+    if args.video_audio and not args.audio_helper:
+        ap.error("--video-audio requires --audio-helper")
+    try:
+        if args.audio_helper:
+            parse_audio_helper_spec(args.audio_helper)
+        if args.tts_helper:
+            parse_tts_helper_spec(args.tts_helper)
+        for spec in studio.models:
+            if spec.kind == "llm":
+                _studio_engine_options(spec)
+            else:
+                print(f"[universal_server] {spec.id}: {spec.kind} models are listed but not loaded; "
+                      "use --audio-helper / --tts-helper", file=sys.stderr, flush=True)
+    except ValueError as exc:
+        ap.error(str(exc))
+
+    with suppress(_StartupCancelled), ExitStack() as resources:
+        stop = threading.Event()
+        srv = None
+
+        def _sig(*_a):
+            if stop.is_set():
+                return
+            stop.set()
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                previous = signal.signal(sig, _sig)
+            except ValueError as exc:  # An embedded caller outside the main thread.
+                print(f"[universal_server] signal handlers unavailable: {exc}", file=sys.stderr, flush=True)
+                break
+            resources.callback(signal.signal, sig, previous)
+
+        registry = residency.ModelRegistry(studio, _studio_spawn_fn(args, stop))
+        _register_close(resources, "model registry", registry.close)
+        audio_helper = tts_helper = None
+        if args.audio_helper:
+            audio_helper = AudioHelper.from_spec(args.audio_helper, idle_ttl=args.audio_helper_idle_ttl,
+                                                 startup_cancel=stop)
+            _register_close(resources, "audio helper", audio_helper.close)
+        _check_startup(stop)
+        if args.tts_helper:
+            tts_helper = TtsHelper.from_spec(args.tts_helper, idle_ttl=args.tts_helper_idle_ttl, startup_cancel=stop)
+            _register_close(resources, "TTS helper", tts_helper.close)
+        for spec in studio.models:
+            _check_startup(stop)
+            if spec.pin and spec.kind == "llm":
+                try:
+                    registry.ensure_loaded(registry.resolve(spec.id))
+                except Exception as exc:
+                    _check_startup(stop)
+                    print(f"[universal_server] error: cannot load pinned model {spec.id}: {exc}",
+                          file=sys.stderr, flush=True)
+                    return 1
+        _check_startup(stop)
+
+        handler_cls = make_http_handler(
+            pool=registry, tok=None, tok_mode="native", model_name="", card_groups=[], default_card=0,
+            strict_params=args.strict_params, tool_dialect=args.tool_dialect,
+            qwen35_chat_framing=args.qwen35_chat_framing, audio_helper=audio_helper, tts_helper=tts_helper,
+            max_live_audio_sessions=args.max_live_audio_sessions, video_audio=args.video_audio,
+            max_in_flight=args.max_in_flight, registry=registry, **access)
+        listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
+        if args.exit_on_replica_exhaustion:
+            listener.replica_exhausted = lambda: not stop.is_set() and bool(registry.all_retired())
+        _register_close(resources, "HTTP listener", listener.server_close)
+        # Runs before server_close joins the handlers, which may be waiting for a slot.
+        _register_close(resources, "request queue", registry.stop_accepting)
+        for label, helper in (("audio commands", audio_helper), ("TTS commands", tts_helper)):
+            if helper is not None and helper.kind == "cmd":
+                _register_close(resources, label, helper.close)
+
+        if any(spec.idle_ttl_s > 0 and not spec.pin for spec in studio.models):
+            reaper_stop = threading.Event()
+
+            def reap() -> None:
+                while not reaper_stop.wait(1.0):
+                    for model_id in registry.reap_idle():
+                        print(f"[universal_server] unloaded idle model {model_id}", file=sys.stderr, flush=True)
+
+            reaper = threading.Thread(target=reap, name="studio-idle-reaper", daemon=True)
+            reaper.start()
+            resources.callback(reaper.join)
+            resources.callback(reaper_stop.set)
+
+        _check_startup(stop)
+        names = ", ".join(f"{e.spec.id}={e.state}" for e in registry.entries.values())
+        print(f"[universal_server] Ready: studio ({names}) on http://{args.host}:{listener.server_address[1]}",
+              file=sys.stderr, flush=True)
+        srv = listener
+        if not stop.is_set():
+            try:
+                srv.serve_forever(poll_interval=0.5)
+            except _ReplicaPoolExhausted:
+                if not stop.is_set():
+                    print("[universal_server] ERROR all models failed; exiting for supervisor restart",
+                          file=sys.stderr, flush=True)
+                    return 1
+    return 0
+
+
+def _access_options(ap: argparse.ArgumentParser, args: argparse.Namespace, studio: Any,
+                    given: Callable[[str], bool]) -> dict[str, Any]:
+    """CORS, private-network and pairing-token arguments for make_http_handler. Empty when none is in use."""
+    env_token = os.environ.get("ARCANE_STUDIO_TOKEN", "").strip()
+    if studio is None and not (args.allow_private_network or args.auth_token_file or env_token):
+        return {}
+    try:
+        residency = _residency()
+        origins = tuple(o.strip() for o in args.cors_origins.split(",") if o.strip())
+        auth = residency.AuthConfig()
+        if studio is not None:
+            auth = studio.auth
+            if not given("--cors-origins"):
+                origins = studio.cors.origins
+            if not auth.token_file:
+                auth.token_file = "~/.config/arcane/studio.token"
+        if args.auth_token_file:
+            auth.token_file = args.auth_token_file
+        cors = residency.CorsConfig(origins, args.allow_private_network
+                                    or (studio is not None and studio.cors.allow_private_network))
+        cors.validate()
+        token = residency.load_or_create_token(auth)
+    except ImportError as exc:
+        ap.error(f"this bundle has no residency.py, which these options need: {exc}")
+    except ValueError as exc:
+        ap.error(str(exc) + ("; pass exact origins with --cors-origins" if args.allow_private_network else ""))
+    except OSError as exc:
+        ap.error(f"cannot use the pairing token file: {exc}")
+    if token:
+        source = (f"${auth.token_env}" if os.environ.get(auth.token_env, "").strip()
+                  else str(Path(auth.token_file).expanduser()))
+        print(f"[universal_server] pairing token required (from {source})", file=sys.stderr, flush=True)
+    if cors.allow_private_network:
+        if args.host in ("", "0.0.0.0", "::"):
+            print(f"[universal_server] WARNING: --allow-private-network with --host {args.host or '(all)'} exposes this "
+                  "server to the whole network, not just this computer. Use --host 127.0.0.1.",
+                  file=sys.stderr, flush=True)
+        if not token:
+            print("[universal_server] WARNING: --allow-private-network without a pairing token; "
+                  "add --auth-token-file PATH", file=sys.stderr, flush=True)
+    return {"cors_config": cors, "auth_token": token, "auth_exempt_paths": auth.exempt_paths}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    if not args.model and not args.studio_config:
+        ap.error("the following arguments are required: --model")
+
+    def given(flag: str) -> bool:
+        return any(a == flag or a.startswith(flag + "=") for a in (sys.argv[1:] if argv is None else argv))
+
+    studio = None
+    if args.studio_config:
+        try:
+            studio = _residency().load_studio_config(args.studio_config)
+        except ImportError as exc:
+            ap.error(f"this bundle has no residency.py, which --studio-config needs: {exc}")
+        except ValueError as exc:
+            ap.error(str(exc))
+        if not given("--host"):
+            args.host = studio.host
+        if not given("--port"):
+            args.port = studio.port
+    access = _access_options(ap, args, studio, given)
     if args.native_tokenizer_helper and args.tokhelper and args.tokhelper.lower() != "native":
         ap.error("--native-tokenizer-helper cannot be combined with a legacy --tokhelper")
+    if studio is not None:
+        return _serve_studio(ap, args, studio, access)
 
     if args.mtp < -1 or args.mtp > 7:
         ap.error(f"--mtp must be -1 (auto) or 0..7 (got {args.mtp})")
@@ -12218,35 +12916,10 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"[universal_server] error: {exc}", file=sys.stderr, flush=True)
             return 2
-        tok_mode = "native"
-        tok: Any = None
-        want_legacy = bool(args.tokhelper and args.tokhelper.lower() != "native" and Path(args.tokhelper).is_file())
-        if eng.has_native_tok and (not want_legacy or eng.arch == "qwen4exp" or eng.native_text_chat):
-            tok = NativeEngineTokenizer(eng)
-        elif want_legacy:
-            try:
-                tok = TokHelper(args.tokhelper, args.model)
-                tok_mode = "tokhelper"
-            except Exception as exc:
-                if eng.has_native_tok:
-                    print(f"[universal_server] tokhelper failed ({exc}); using native b70_engine GGUF tokenizer", file=sys.stderr, flush=True)
-                    tok = NativeEngineTokenizer(eng)
-                else:
-                    raise
-        elif eng.has_native_tok:
-            tok = NativeEngineTokenizer(eng)
-        else:
-            raise RuntimeError("Neither native b70_engine tokenizer nor --tokhelper is available")
-
+        tok, tok_mode = _make_tokenizer(args, eng, args.model)
         _register_close(resources, "tokenizer", tok.close)
         _check_startup(stop)
-        if args.native_tokenizer_helper and isinstance(tok, NativeEngineTokenizer):
-            try:
-                tok.cpu_helper = NativeTokenizerSidecar(args.native_tokenizer_helper, args.model, tok.pieces)
-                print("[universal_server] native CPU tokenizer helper enabled", file=sys.stderr, flush=True)
-            except (OSError, EOFError, ValueError):
-                print("[universal_server] native CPU tokenizer unavailable; using worker tokenizer",
-                      file=sys.stderr, flush=True)
+        _attach_cpu_tokenizer(args, tok, args.model)
         _check_startup(stop)
         vision_helper = None
         if args.vision_helper:
@@ -12281,10 +12954,7 @@ def main(argv: list[str] | None = None) -> int:
             if tts_helper.kind != "cmd":
                 _register_close(resources, "TTS helper", tts_helper.close)
             _check_startup(stop)
-        chat_template, template_source = resolve_chat_template(args.model, eng.arch)
-        if template_source.startswith("builtin:"):
-            print(f"[universal_server] model ships no chat_template (chat_template.jinja / tokenizer_config.json); "
-                  f"using built-in {template_source[8:]} template for arch={eng.arch}", file=sys.stderr, flush=True)
+        chat_template = _load_chat_template(args.model, eng.arch)
         sibling_video_bin = Path(args.engine_bin).expanduser().resolve().with_name(
             "arcane_ltx25.exe" if os.name == "nt" else "arcane_ltx25")
         sibling_h3_bin = Path(args.engine_bin).expanduser().resolve().with_name(
@@ -12316,6 +12986,7 @@ def main(argv: list[str] | None = None) -> int:
             video_minimax_h3_binary=args.video_minimax_h3_binary or (str(sibling_h3_bin) if (sibling_h3_bin.is_file() and os.access(sibling_h3_bin, os.X_OK)) else None),
             video_minimax_h3_model_dir=args.video_minimax_h3_model_dir or None,
             video_vae_dir=args.video_vae_dir or None,
+            **access,
         )
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
         if args.exit_on_replica_exhaustion:
