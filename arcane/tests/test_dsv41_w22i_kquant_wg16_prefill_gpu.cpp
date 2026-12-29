@@ -9,6 +9,7 @@
 #define B70_DSV41_KQUANT_PF_STANDALONE 1
 #endif
 #include "deepseek41_lossless_prefill_slice.hpp"
+#include "dsv41_plan_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -78,8 +79,9 @@ void host_checks() {
     // 4. Env toggle contract.
     const char* env = std::getenv("B70_DSV41_LOSSLESS_KQUANT_WG16");
     const bool expect_on = !(env && std::strcmp(env, "0") == 0);
-    require(q6d::pf_wg16_env_enabled() == expect_on, "q6 env toggle");
-    require(q5d::pf_wg16_env_enabled() == expect_on, "q5 env toggle");
+    const auto plan = b70::kernel_plan::dsv41_plan();
+    require(q6d::pf_wg16_env_enabled(plan) == expect_on, "q6 env toggle");
+    require(q5d::pf_wg16_env_enabled(plan) == expect_on, "q5 env toggle");
 
     // Dummy alignment checks remain active.
     constexpr uintptr_t T = uintptr_t(1) << 40;
@@ -209,18 +211,19 @@ void dispatch_kernel(sycl::queue& q, const FamSpec& f, const uint8_t* w0, const 
 
 void dispatch_public(sycl::queue& q, const FamSpec& f, const uint8_t* w0, const uint8_t* w1,
                      const float* x, float* y0, float* y1, int M) {
+    const auto plan = b70::kernel_plan::dsv41_plan();
     if (f.is_q6) {
         if (f.fam == q6::pf::multi)
-            require(q6::try_launch_dsv41_lossless_prefill_multirow_q6k(q, w0, x, y0, M, f.N, f.K), "pub q6 multi");
+            require(q6::try_launch_dsv41_lossless_prefill_multirow_q6k(q, w0, x, y0, M, f.N, f.K, plan), "pub q6 multi");
         else if (f.fam == q6::pf::woa)
-            require(q6::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, w0, x, y0, M), "pub q6 woa");
+            require(q6::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, w0, x, y0, M, plan), "pub q6 woa");
         else
-            require(q6::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, w0, w1, x, y0, y1, M), "pub q6 qkv");
+            require(q6::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, w0, w1, x, y0, y1, M, plan), "pub q6 qkv");
     } else {
         if (f.fam == q5::pf::multi)
-            require(q5::try_launch_dsv41_lossless_prefill_multirow_q5k(q, w0, x, y0, M, f.N, f.K), "pub q5 multi");
+            require(q5::try_launch_dsv41_lossless_prefill_multirow_q5k(q, w0, x, y0, M, f.N, f.K, plan), "pub q5 multi");
         else
-            require(shx::try_launch_dsv41_lossless_prefill_dual_shexp_q5k(q, w0, w1, x, y0, 10.0f, M, 2304, 5120),
+            require(shx::try_launch_dsv41_lossless_prefill_dual_shexp_q5k(q, w0, w1, x, y0, 10.0f, M, 2304, 5120, plan),
                     "pub q5 shexp");
     }
 }

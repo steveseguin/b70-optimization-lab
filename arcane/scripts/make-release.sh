@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.8-universal"
+VERSION="v2.9-universal"
 TAG=""
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
@@ -289,6 +289,18 @@ if [[ -f "$ENG_ROOT/serve/tts_helper_server.py" ]]; then
   cp -p "$ENG_ROOT/serve/tts_helper_server.py" "$STAGE/serve/tts_helper_server.py"
   chmod 0755 "$STAGE/serve/tts_helper_server.py"
 fi
+for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py; do
+  if [[ -f "$ENG_ROOT/serve/$helper_mod" ]]; then
+    cp -p "$ENG_ROOT/serve/$helper_mod" "$STAGE/serve/$helper_mod"
+    chmod 0644 "$STAGE/serve/$helper_mod"
+  fi
+done
+if [[ -f "$STAGE/serve/residency.py" && ! -f "$STAGE/serve/host_ram.py" ]]; then
+  echo "ERROR: serve/residency.py requires serve/host_ram.py" >&2; exit 1
+fi
+if [[ -f "$STAGE/serve/realtime_bridge.py" && ! -f "$STAGE/serve/ws_stdlib.py" ]]; then
+  echo "ERROR: serve/realtime_bridge.py requires serve/ws_stdlib.py" >&2; exit 1
+fi
 if [[ -f "$ENG_ROOT/serve/examples/tts_browser_demo.html" ]]; then
   mkdir -p "$STAGE/serve/examples"
   cp -p "$ENG_ROOT/serve/examples/tts_browser_demo.html" "$STAGE/serve/examples/tts_browser_demo.html"
@@ -506,6 +518,10 @@ manifest = {
         "entrypoint": finfo("serve/universal_server.py"),
         **({"audio_helper": finfo("serve/audio_helper_server.py")} if (stage / "serve/audio_helper_server.py").is_file() else {}),
         **({"tts_helper": finfo("serve/tts_helper_server.py")} if (stage / "serve/tts_helper_server.py").is_file() else {}),
+        **({"host_ram": finfo("serve/host_ram.py")} if (stage / "serve/host_ram.py").is_file() else {}),
+        **({"residency": finfo("serve/residency.py")} if (stage / "serve/residency.py").is_file() else {}),
+        **({"ws_stdlib": finfo("serve/ws_stdlib.py")} if (stage / "serve/ws_stdlib.py").is_file() else {}),
+        **({"realtime_bridge": finfo("serve/realtime_bridge.py")} if (stage / "serve/realtime_bridge.py").is_file() else {}),
         "on_card": finfo("scripts/on-card.sh"),
         "smoke_test": finfo("scripts/smoke-test.sh"),
     },
@@ -546,6 +562,11 @@ fi
 if [[ -f "$UNP/serve/tts_helper_server.py" ]]; then
   python3 -m py_compile "$UNP/serve/tts_helper_server.py"
 fi
+for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py; do
+  if [[ -f "$UNP/serve/$helper_mod" ]]; then
+    python3 -m py_compile "$UNP/serve/$helper_mod"
+  fi
+done
 check_verify=("$UNP/bin/arcane" "$UNP/lib/libur_loader.so.0")
 for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
   [[ -f "$UNP/lib/$opt_lib" ]] && check_verify+=("$UNP/lib/$opt_lib")
