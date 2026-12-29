@@ -577,7 +577,7 @@ def pull_model(
         draft_dir = Path(dflash).expanduser().resolve()
         reason = qwen4_dflash_config_error(draft_dir)
         if reason:
-            raise ValueError(f"--dflash expects a Qwen4 DFlash-2 directory or dblaze|radixark: {reason}: {draft_dir}")
+            raise ValueError(f"--dflash expects a Qwen4 DFlash-2 directory or dblaze|dblaze-v4|radixark: {reason}: {draft_dir}")
 
     if include_engine and entry.engine == "inkling2":
         if not explicit_inkling2_worker(entry.architecture) and not find_installed_inkling2_engine():

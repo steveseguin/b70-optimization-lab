@@ -89,7 +89,7 @@ def main():
         time.sleep(float(sleep_file.read_text(encoding="utf-8").strip()))
     rc_file = here / "mock-rc.txt"
     rc = int(rc_file.read_text(encoding="utf-8").strip()) if rc_file.is_file() else 0
-    bool_flags = {"--no-256grf", "--no-audio-overlap", "--no-mp4", "--duet", "--skip-te", "--skip-vae"}
+    bool_flags = {"--no-256grf", "--no-audio-overlap", "--no-mp4", "--duet", "--vae-bf16", "--skip-te", "--skip-vae"}
     opts = {}
     flags = set()
     it = iter(argv)
@@ -221,7 +221,7 @@ class MinimaxH3CliTests(unittest.TestCase):
         self.assertIn(str(self.mock_ltx), buf.getvalue())
         self.assertNotIn("arcane_minimax_h3", buf.getvalue())
         with contextlib.redirect_stderr(io.StringIO()):
-            for extra in (["--duet"], ["--steps", "8"], ["--vae-dir", str(self.vae_dir)],
+            for extra in (["--duet"], ["--vae-bf16"], ["--steps", "8"], ["--vae-dir", str(self.vae_dir)],
                           ["--cards", "0000:03:00.0"], ["--jobs-file", str(self.jobs_file)]):
                 if "--jobs-file" in extra:
                     args = [
@@ -282,6 +282,13 @@ class MinimaxH3CliTests(unittest.TestCase):
 
         (self.bin_dir / "mock-rc.txt").write_text("7", encoding="utf-8")
         self.assertEqual(cli_main.main(self.base_args() + ["--binary", str(self.mock_h3)]), 7)
+
+    def test_vae_bf16_is_opt_in_and_forwarded(self):
+        for extra in ([], ["--vae-bf16"]):
+            self.assertEqual(cli_main.main(self.base_args() + extra + ["--binary", str(self.mock_h3)]), 0)
+        default, opted = self.read_argv_log()
+        self.assertNotIn("--vae-bf16", default)
+        self.assertEqual(opted.count("--vae-bf16"), 1)
 
     def test_binary_located_beside_b70_engine_and_symlink_x_ok(self):
         fake_engine = self.bin_dir / "b70_engine"
@@ -479,6 +486,7 @@ class MinimaxH3HttpTests(unittest.TestCase):
             ("seed", [-1, "42", True]),
             ("steps", [0, 201, True, "10"]),
             ("duet", ["yes", 1]),
+            ("vae_bf16", ["true", 0, 1, [True]]),
             ("no_256grf", ["yes"]),
             ("no_audio_overlap", [True, "yes"]),
             ("tokens", ["101,102", [101, "x"], [101, -2], [], [True], [151936]]),
@@ -496,6 +504,7 @@ class MinimaxH3HttpTests(unittest.TestCase):
         bad_payloads.append(ltx_cards)
         ltx_steps = {"model": "ltx-2.5", "tokens": [1, 2], "steps": 8}
         bad_payloads.append(ltx_steps)
+        bad_payloads.append({"model": "ltx-2.5", "tokens": [2, 1, 3], "vae_bf16": True})
         missing = self.valid_payload()
         del missing["tokens"]
         bad_payloads.append(missing)
@@ -685,6 +694,24 @@ class MinimaxH3HttpTests(unittest.TestCase):
         self.assertEqual(self.post(port, ok)[0], 200)
         self.assert_no_leftover_temp_tokens()
 
+    def test_vae_bf16_forwarded_only_when_true_and_rejected_for_ltx(self):
+        port = self.start_server()
+        for value in (True, False, None):
+            payload = self.valid_payload()
+            payload["vae_bf16"] = value
+            self.assertEqual(self.post(port, payload)[0], 200, value)
+        self.assertEqual(self.post(port, self.valid_payload())[0], 200)
+        self.assertEqual([argv.count("--vae-bf16") for argv in self.read_log("h3")], [1, 0, 0, 0])
+
+        ltx = {"model": "ltx-2.5", "tokens": [2, 1, 3], "width": 256, "height": 256, "frames": 25}
+        status, body = self.post(port, {**ltx, "vae_bf16": True})
+        self.assertEqual(status, 400, body)
+        self.assertIn("vae_bf16", body["error"]["message"])
+        self.assertEqual(self.read_log("ltx"), [])
+        self.assertEqual(self.post(port, {**ltx, "vae_bf16": False})[0], 200)
+        self.assertNotIn("--vae-bf16", self.read_log("ltx")[0])
+        self.assert_no_leftover_temp_tokens()
+
     def test_timeout_sigterm_before_sigkill_escalation_h3(self):
         if os.name == "nt":
             self.skipTest("POSIX process-group signal check")
@@ -745,11 +772,12 @@ class MinimaxH3StaticAndBuildTests(unittest.TestCase):
             "l0_fa2s.back().init(",
             "as_minimax_h3_fa2_hooks", "--model-dir", "--vae-dir", "--tokens-file", "--jobs-file", "--out", "--json",
             "--cards", "--splits", "--steps", "--seed", "--width", "--height", "--frames", "--256grf", "--no-256grf",
-            "--duet", "--skip-te", "--skip-vae", "--no-mp4", "--version", "--help",
+            "--duet", "--vae-bf16", "--skip-te", "--skip-vae", "--no-mp4", "--version", "--help",
+            "bool use_256grf = true, duet = false, vae_bf16 = false", "vo.bf16_gemm = cli.vae_bf16;",
             "shift_video = 12.0f", "shift_audio = 3.0f",
         ):
             self.assertIn(needle, text, needle)
-        for key in ("version", "cards", "steps", "seed", "duet", "load_ms", "te_ms", "dit_ms", "vvae_ms", "avae_ms",
+        for key in ("version", "cards", "steps", "seed", "duet", "vae_bf16", "load_ms", "te_ms", "dit_ms", "vvae_ms", "avae_ms",
                     "mux_ms", "total_ms", "vmhwm_mib", "vram_freed_pct", "sha256", "video_latents", "audio_latents",
                     "rgb24", "wav", "mp4"):
             self.assertIn(f'"{key}"', text, key)

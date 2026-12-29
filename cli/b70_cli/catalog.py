@@ -244,6 +244,13 @@ QWEN4_DFLASH2_DRAFTERS = {
         "dir_name": "DBlaze-FT-Qwen4-35B-A3B",
         "files": [("config.json", 2109), ("model.safetensors", 790326352)],
     },
+    "dblaze-v4": {
+        "aliases": ("dblaze_v4",),
+        "hf_repo": "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4",
+        "revision": "99772ed0c7b45cf7c1a4cced3c1a8891c884301b",
+        "dir_name": "DBlaze-V4-Qwen4-35B-A3B",
+        "files": [("config.json", 2098), ("model.safetensors", 790326352)],
+    },
     "radixark": {
         "aliases": ("dflash2",),
         "hf_repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -1202,11 +1209,13 @@ def find_qwen4_dflash_dirs(
                 if qwen4_dflash_config_error(d) is None:
                     resolved = d.resolve()
                     if resolved != rp:
-                        matches.append((("dblaze" in name) != prefer_dblaze, name,
+                        is_dblaze = "dblaze" in name
+                        is_optin_v4 = "dblaze-v4" in name or "dblaze_v4" in name
+                        matches.append(((is_dblaze != prefer_dblaze), is_optin_v4, name,
                                         str(resolved if resolve_paths else d)))
         except OSError:
             continue
-    return list(dict.fromkeys(path for _, _, path in sorted(matches)))
+    return list(dict.fromkeys(path for _, _, _, path in sorted(matches)))
 
 
 _QUANT_DIR_PREFIXES = ("ud-", "ud_", "q", "iq", "bf16", "fp16", "fp32")

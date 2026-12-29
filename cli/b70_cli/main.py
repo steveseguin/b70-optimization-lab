@@ -158,7 +158,7 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     )
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
     p.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (.gguf or .gguf_file) for DeepSeek-V4.1 or Qwen4.")
-    p.add_argument("--dflash", metavar="DIR|dblaze|radixark",
+    p.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                    help="Choose a Qwen4 DFlash-2 drafter by name or local directory (1..8 slots).")
     p.add_argument("--dflash-spec", type=int, choices=range(1, 8),
                    help="Maximum drafts per step for an explicit or auto-discovered Qwen4 DFlash-2 drafter.")
@@ -1644,7 +1644,8 @@ def _cmd_video_minimax_h3(args: argparse.Namespace) -> int:
                         ("--seed", args.seed)):
         if value is not None:
             cmd.extend((flag, str(value)))
-    for flag, enabled in (("--duet", args.duet), ("--no-256grf", args.no_256grf), ("--no-mp4", args.no_mp4)):
+    for flag, enabled in (("--duet", args.duet), ("--vae-bf16", args.vae_bf16), ("--no-256grf", args.no_256grf),
+                          ("--no-mp4", args.no_mp4)):
         if enabled:
             cmd.append(flag)
 
@@ -1676,6 +1677,8 @@ def cmd_video(args: argparse.Namespace) -> int:
         raise ValueError("--jobs-file, --vae-dir and --cards require --model minimax-h3")
     if args.duet or args.steps is not None:
         raise ValueError("--duet and --steps require --model minimax-h3")
+    if args.vae_bf16:
+        raise ValueError("--vae-bf16 requires --model minimax-h3")
     for label, value in (("--model-dir", args.model_dir), ("--tokens-file", args.tokens_file), ("--out", args.out)):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{label} must be a non-empty path")
@@ -1769,7 +1772,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("model", nargs="?", help="Model ID (e.g. inkling-2-mini) or hf:org/repo:file.gguf.")
     p_pull.add_argument("--models-dir", default=None, help="Destination directory for models.")
     p_pull.add_argument("--no-drafter", action="store_true", help="Skip speculative drafter download.")
-    p_pull.add_argument("--dflash", metavar="DIR|dblaze|radixark",
+    p_pull.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                         help="Use a local Qwen4 drafter or download one by name (XeBit4 defaults to dblaze, GGUF to radixark).")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
     p_pull.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (skips downloading default Engram shard).")
@@ -1898,6 +1901,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_video.add_argument("--out", required=True, help="Output prefix for the generated media files.")
     p_video.add_argument("--vae-dir", default=None, help="MiniMax-H3 official VAE directory (defaults to --model-dir).")
     p_video.add_argument("--duet", action="store_true", help="MiniMax-H3 2-card pair ping-pong micro-batching.")
+    p_video.add_argument("--vae-bf16", action="store_true",
+                         help="MiniMax-H3 opt-in fast BF16 Video VAE (lossy; the default decoder is strict FP32).")
     p_video.add_argument("--steps", type=int, default=None, help="MiniMax-H3 Euler NFE steps in 1..200 (default 50).")
     p_video.add_argument("--cards", default=None, help="MiniMax-H3 comma-separated PCI BDFs (strict 0xE2xx cards).")
     p_video.add_argument("--devices", default=None, help="Optional comma-separated GPU indices (e.g. 0,1,2,3,4,5).")

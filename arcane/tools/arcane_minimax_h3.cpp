@@ -638,6 +638,8 @@ constexpr const char* kUsage =
     "  --no-256grf            use the ESIMD kernels instead of both L0 runners\n"
     "  --duet                 run N/2 concurrent 2-card pairs (up to 3 pairs on 6 cards); a pair with 2 or more jobs overlaps\n"
     "                         them two at a time (staggered ping-pong between its cards, same output bits)\n"
+    "  --vae-bf16             opt-in fast Video VAE: BF16 XMX for the ViT block linears, less card memory. Lossy: pixels differ\n"
+    "                         slightly from the default, which stays strict FP32\n"
     "  --skip-te              diagnostic synthetic text states instead of loading the text encoder\n"
     "  --skip-vae             save denoised latents only; skip VAE decode, RGB/WAV and MP4\n"
     "  --no-mp4               do not run ffmpeg mux\n"
@@ -659,7 +661,7 @@ struct Cli {
     int steps = 50;
     uint64_t seed = 42;
     int width = 960, height = 544, frames = 124;
-    bool use_256grf = true, duet = false, skip_te = false, skip_vae = false, mp4 = true;
+    bool use_256grf = true, duet = false, vae_bf16 = false, skip_te = false, skip_vae = false, mp4 = true;
 
     std::string dit_path() const { return (fs::path(model_dir) / "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors").string(); }
     std::string te_path() const {
@@ -735,6 +737,7 @@ Cli parse_cli(int argc, char** argv) {
             c.use_256grf = false;
         }
         else if (flag == "--duet") c.duet = true;
+        else if (flag == "--vae-bf16") c.vae_bf16 = true;
         else if (flag == "--skip-te") c.skip_te = true;
         else if (flag == "--skip-vae") c.skip_vae = true;
         else if (flag == "--no-mp4") c.mp4 = false;
@@ -1474,6 +1477,7 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
                 h3::MiniMaxH3VideoVaeOptions vo;
                 vo.vram_reserve_bytes = kVramReserveBytes;
                 vo.async_latch = vl[i];
+                vo.bf16_gemm = cli.vae_bf16;
                 vrun.push_back(h3::make_minimax_h3_video_vae_runner(vq[i], cli.vvae_index_path(), vcfg, vo));
             }
             h3::MiniMaxH3AudioVaeOptions ao;
@@ -1595,6 +1599,7 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
         .integer("audio_sample_rate", static_cast<uint64_t>(audio_sr))
         .flag("use_256grf", cli.use_256grf)
         .integer("l0_launches", l0_launches)
+        .flag("vae_bf16", cli.vae_bf16)
         .flag("skip_te", cli.skip_te)
         .flag("skip_vae", cli.skip_vae)
         .raw("jobs", json_array(job_json, [](const std::string& s) { return s; }));

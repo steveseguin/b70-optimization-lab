@@ -154,18 +154,25 @@ Split execution correctness from machine-specific operating guardrails so foreig
 
 ## 8. Phased Roadmap, Pilot #1 & External Adapter #1
 
-1. **Pilot #1 — Internal, `@status: experimental` (after in-flight Muse Wave-2AM settles):**
-   - Deduplicate the shared `band_map` / tile-permutation & descriptor contract into `arcane/include/kernels/registry/` across Muse `iqfast`, `k23fast`, and `q4kraw` (resolve uncommitted Wave-2AM edits first).
-   - Counts as **1 consumer** (Muse), so it lands on the `@status: experimental` shelf (experimental-shelf deduplication per Section 7).
-   - Required checks (Section 5 G2 criteria): valid-range / canonical-padded `unpack(pack(x)) == x`, packed weight bytes matching **each path's own pre-refactor baseline** (not cross-format equality), explicit tail/divisibility handling, streaming memory-cap check with separate peak host/device scratch accounting, fail-closed rollback on error, **zero-diff ISA + identical launch geometry** across all 3 GPU paths, all-variant spill audit, and `>= 2` fresh-process E2E sanity per arm.
-2. **Pilot #2 — Second Internal Consumer → First `stable` Graduation:**
-   - Adopt the descriptor/layout contract in a second distinct model family — **Qwen4 or Gemma-4** (avoiding `DeepSeek-V4.1` / `mla_moe_tu.o` to stay disjoint from the 6-card host) — to earn `stable` status.
-   - `AGENTS.md` (`35,143` B) already exceeds Codex's `32,768`-B default instruction cap; trim `AGENTS.md` before adding any short pointer to this blueprint.
-3. **External Adapter #1 — `llama.cpp` SYCL (Local Prototype First; Publication Owner-Gated):**
+> **Status summary (Wave-62 / current tree):** Pilot #1, Pilot #2, the `AGENTS.md` trim, G3 video ops graduation, and the strict per-variant G2 gate are all **DONE**. External Adapter #1 (`llama.cpp` SYCL) and **G4 (Tier B facade)** remain **upcoming / deferred**.
+
+1. **Pilot #1 — Internal, `@status: experimental` — DONE (Dec 27 `bb67ac6df3`):**
+   - Landed [`xetile16_v0.hpp`](../arcane/include/kernels/registry/xetile16_v0.hpp) (`xetile16_v0`) on the `@status: experimental` shelf across Muse `iqfast`, `k23fast`, and `q4kraw` (`1` consumer: Muse), deduplicating the shared `band_map` / tile-permutation & descriptor contract with a clean pre-refactor rollback path.
+   - Passed the Section 5 G2 criteria: valid-range / canonical-padded `unpack(pack(x)) == x`, packed weight bytes matching each path's own pre-refactor baseline, explicit tail/divisibility handling, streaming memory-cap accounting with separate peak host/device scratch, fail-closed rollback on error, zero-diff ISA + identical launch geometry across all 3 GPU paths, all-variant spill audit, and `>= 2` fresh-process E2E sanity per arm.
+2. **Pilot #2 — Second Internal Consumer → First `stable` Graduation — DONE (Wave-51 `30222d9ef9`):**
+   - `xetile16_v0` graduated to **`@status: stable`** across **Muse Glimmer + Qwen4** (`2` distinct model families; receipts in [`results/qwen4-1x-pilot2-wave51.md`](../results/qwen4-1x-pilot2-wave51.md)).
+   - **`AGENTS.md` trim — DONE (Wave-51 `30222d9ef9`):** trimmed from `35,143` B to `30,181` B (under Codex's `32,768`-B default instruction cap).
+3. **G3 Video Ops Graduation — DONE (Wave-59 `681aa099dc`):**
+   - [`xe2_video_ops.hpp`](../arcane/include/kernels/video/xe2_video_ops.hpp) graduated to **`@status: stable`** across **LTX 2.5 + MiniMax-H3** (`ltx25` + `minimax_h3` consumers, odd-`M` `BidirAttn` padding and G0 manifest binding).
+4. **Strict Per-Variant G2 Spill Gate — DONE (`#707`, Wave-62 `fbc05dc165` / `dc677d509e`):**
+   - [`arcane_zeinfo.py`](../arcane/tests/arcane_zeinfo.py) gained `--strict-g2` for per-variant `.ze_info` / `ocloc` spill enforcement across all kernel variants, and passes on the real `arcane_minimax_h3` binary (**`49/49`** variants clean).
+5. **External Adapter #1 — `llama.cpp` SYCL — UPCOMING / NOT STARTED (Local Prototype First; Publication Owner-Gated):**
    - Targets **Tier A headers first** (C++/SYCL codebase) or **Tier B** if consuming prebuilt AOT modules.
    - Local development as a pinned outbound patch (GGUF-native, pack-on-upload from read-only `mmap`; never a base for Arcane code) is pre-authorized. External PRs or publication outside the lab repo require owner approval.
    - Defer PyTorch/`vLLM-XPU` adapters until the contract survives `llama.cpp`.
-4. **Companion Open Tooling:**
+6. **G4 — Optional Tier B Facade — DEFERRED / UPCOMING:**
+   - Per Section 7 G4, remains deferred pending further Tier B feasibility/ABI checks and owner scheduling: a 1-family-per-TU L0/AOT module (`plan()`/`append()`) starting with 1 fused span + canonical ops, gated on measured Tier B vs Tier A overhead tables.
+7. **Companion Open Tooling:**
    - Live static/CI gate: [`arcane/tests/arcane_kernel_gate.py`](../arcane/tests/arcane_kernel_gate.py) + [`arcane/tests/kernel_gate_env_allowlist.json`](../arcane/tests/kernel_gate_env_allowlist.json) + [`arcane/tests/arcane_zeinfo.py`](../arcane/tests/arcane_zeinfo.py).
    - Promote the `b70_hw_calib` methodology (whose verified measurements already populate [`playbook/hardware/intel-bmg-g31.md`](../playbook/hardware/intel-bmg-g31.md)) into the portable in-repo [`tools/xe_calib/`](../tools/xe_calib/README.md) tool (**DONE in Wave-52** — `bmg_g31` & `bmg_g21` `0/0/0` spills, `xe-calib.v1`, auto VRAM/PCIe safety clamps, Markdown renderer).
    - Hardware-decoupled `playbook/` (`PATTERNS.md`, `ANTI-PATTERNS.md`, `hardware/<arch>.md`).

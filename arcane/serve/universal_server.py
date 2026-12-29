@@ -9548,7 +9548,7 @@ _VIDEO_BODY_MAX_BYTES = 4 * 1024 * 1024
 _VIDEO_ALLOWED_FIELDS = frozenset({
     "tokens", "tokens_file", "prompt", "model", "width", "height", "frames", "fps", "seed",
     "devices", "cards", "steps", "duet", "out", "output", "output_prefix",
-    "no_256grf", "no_audio_overlap", "no_mp4",
+    "no_256grf", "no_audio_overlap", "no_mp4", "vae_bf16",
 })
 
 
@@ -9728,7 +9728,7 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
         if not canon or len(canon) > 32:
             raise ValueError("cards must contain 1 to 32 unique PCI BDF strings")
         out_params["cards"] = ",".join(canon)
-    for name in ("no_256grf", "no_audio_overlap", "no_mp4", "duet"):
+    for name in ("no_256grf", "no_audio_overlap", "no_mp4", "duet", "vae_bf16"):
         if name in req and req[name] is not None:
             if type(req[name]) is not bool:
                 raise ValueError(f"{name} must be a boolean")
@@ -9737,6 +9737,8 @@ def _validate_video_request(req: dict[str, Any], model_dir: Path, output_dir: Pa
             out_params[name] = False
     if not is_h3 and out_params["duet"]:
         raise ValueError("duet is only supported for minimax-h3")
+    if not is_h3 and out_params["vae_bf16"]:
+        raise ValueError("vae_bf16 is only supported for minimax-h3")
     if is_h3 and out_params["no_audio_overlap"]:
         raise ValueError("no_audio_overlap is only supported for ltx-2.5")
     if is_h3 and out_params["duet"] and "cards" in out_params and len(out_params["cards"].split(",")) % 2 != 0:
@@ -10490,7 +10492,7 @@ def make_http_handler(
                     for flag in ("cards", "width", "height", "frames", "seed", "steps"):
                         if flag in params:
                             cmd.extend(("--" + flag, str(params[flag])))
-                    for flag in ("duet", "no_256grf", "no_mp4"):
+                    for flag in ("duet", "vae_bf16", "no_256grf", "no_mp4"):
                         if params.get(flag):
                             cmd.append("--" + flag.replace("_", "-"))
                 else:

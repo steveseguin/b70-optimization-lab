@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Arcane contributors.
 // SPDX-License-Identifier: MIT-0
 //
-// models/minimax_h3_video_vae_tu.cpp — compiles the MiniMax-H3 FP32 video VAE decoder (kernels and runner).
+// models/minimax_h3_video_vae_tu.cpp — compiles the MiniMax-H3 video VAE decoder (kernels and runner).
 // Independent of every other model TU.
 //
-// Kernels: 9 (limit: fewer than 20). Strict FP32, zero environment reads.
+// Kernels: 17 (limit: fewer than 20). Zero environment reads. 1 to 9 are strict FP32 and the only ones the default submits.
 //   1. SgemmKernel               SLM register-tiled FP32 SGEMM BM=64 BN=64 BK=16, bounds-checked tails, bias, optional SiLU
 //   2. FlashAttnHd64Kernel       tiled FP32 FlashAttention for head_dim=64, online softmax, explicit j==0 init (no -inf)
 //   3. NormKernel                RMSNorm (with or without weight) and LayerNorm (weight + bias)
@@ -14,12 +14,18 @@
 //   7. PackLatentKernel          NCTHW tile gather -> channel-last [tokens, C] with optional latent denormalization
 //   8. SgemmTileKernel           ESIMD FP32 SGEMM, 12x64 register tile, 2D block loads (default when aligned64 and act == 0)
 //   9. FlashAttnTileKernel       ESIMD FP32 FlashAttention for head_dim=64, 8 queries x 16 keys (default when aligned64)
+//  10. F32ToBf16Kernel           rounds GEMM inputs to BF16, 8 values per work-item (bf16_gemm only)
+//  11-17. xe2_video_ops.hpp      XmxGemm x4 (activation, layout), SpmdGemm x2 (layout), PackVnni. bf16_gemm submits only the two
+//                                XmxGemm without activation, and PackVnni at load; the launcher instantiates the others.
 // Kernels 1 and 2 are the fallback for unaligned buffers or unsupported shapes. 8 and 9 fuse mul+add into mad (FP32 with one
 // rounding), and 9 uses hardware exp2 (native_exp2, ~4 ULP) on scaled deltas, so results can differ from 1 and 2 in the last bits.
 
 #include "minimax_h3_video_vae.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
+
+#include <optional>
+#include <span>
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -33,6 +39,8 @@ namespace {
 
 namespace syclex = sycl::ext::oneapi::experimental;
 namespace syclix = sycl::ext::intel::experimental;
+
+namespace vops = vid::gpu;
 
 struct Spmd128 {
     auto get(syclex::properties_tag) const { return syclex::properties{syclix::grf_size<128>}; }
@@ -471,6 +479,22 @@ struct PackLatentKernel : Spmd128 {
     }
 };
 
+// Nearest-even, as the host rounding of the weights. dst must be 16-byte aligned.
+struct F32ToBf16Kernel : vops::SpmdKernel {
+    const float* src;
+    uint16_t* dst;
+    size_t units; // of vops::kWide values
+
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t u = it.get_global_linear_id();
+        if (u >= units) return;
+        float v[vops::kWide];
+#pragma unroll
+        for (int i = 0; i < vops::kWide; ++i) v[i] = src[u * vops::kWide + static_cast<size_t>(i)];
+        vops::store_wide(dst + u * vops::kWide, v); // rounds with vid::f32_to_bf16
+    }
+};
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Launch helpers (in-order queue, no wait inside; caller waits and checks latch)
 // ---------------------------------------------------------------------------------------------------------------------
@@ -567,10 +591,25 @@ void run_pack_latent(sycl::queue& q, const float* z, const float* mean, const fl
     });
 }
 
+// Rounds src [rows][dim] into dst.
+void run_f32_to_bf16(sycl::queue& q, const float* src, uint16_t* dst, int rows, int dim) {
+    video_vae_detail::check(src != nullptr && dst != nullptr && rows > 0 && dim > 0 && dim % vops::kWide == 0 && vid::aligned16(dst),
+                            "invalid BF16 rounding arguments");
+    const size_t units = static_cast<size_t>(rows) * static_cast<size_t>(dim / vops::kWide);
+    constexpr size_t wg = vops::kWg;
+    q.parallel_for(sycl::nd_range<1>((units + wg - 1) / wg * wg, wg), F32ToBf16Kernel{{}, src, dst, units});
+}
+
+// A block linear: FP32 (w, b), or BF16 (w16, b16) under bf16_gemm. The other pair is null.
+struct LinearDev {
+    const float *w = nullptr, *b = nullptr;
+    vid::Bf16Weights w16;
+    const uint16_t* b16 = nullptr;
+};
+
 struct BlockDev {
     const float *norm1_w, *norm2_w, *scale1, *scale2;
-    const float *qw, *qb, *kw, *kb, *vw, *vb, *ow, *ob;
-    const float *ff0w, *ff0b, *ff2w, *ff2b;
+    LinearDev q, k, v, o, ff0, ff2;
 };
 
 void upload_tensor(sycl::queue& q, const MiniMaxH3VideoPreadReader& reader, const ltx25::StTensor& t, float* dst, size_t chunk,
@@ -585,6 +624,30 @@ void upload_tensor(sycl::queue& q, const MiniMaxH3VideoPreadReader& reader, cons
     }
 }
 
+// Rounds an FP32 tensor on the host and uploads it to dst, a slice at a time. A Vnni16 weight goes through `pack`, which holds
+// the whole matrix, and is packed on the card.
+void upload_tensor_bf16(sycl::queue& q, const MiniMaxH3VideoPreadReader& reader, const ltx25::StTensor& t, const VideoVaeWeightSlot& slot,
+                        uint16_t* dst, const ltx25::DevAlloc<uint16_t>& pack, size_t chunk, std::byte* stage,
+                        ltx25::ScopedHostStage<uint16_t>& stage16, const std::shared_ptr<ltx25::AsyncErrorLatch>& latch) {
+    const bool packed = slot.layout == vid::WeightLayout::Vnni16;
+    video_vae_detail::check_runtime(t.bytes % 4 == 0 && chunk % 4 == 0 && stage16.size() >= chunk / 4 && (!packed || pack.size() >= t.elems),
+                                    "BF16 staging too small for " + t.name);
+    uint16_t* const rows = packed ? pack.get() : dst;
+    for (uint64_t off = 0; off < t.bytes;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(chunk, t.bytes - off));
+        reader.read(t, off, stage, n);
+        ltx25::convert_f32_to_bf16(stage, std::span<uint16_t>(stage16.data(), n / 4));
+        q.memcpy(rows + off / 4, stage16.data(), n / 2);
+        q.wait_and_throw();
+        latch->throw_if_failed("video VAE BF16 weight upload");
+        off += n;
+    }
+    if (!packed) return;
+    vid::launch_pack_bf16_vnni(q, rows, dst, 0, slot.n, slot.n, slot.k);
+    q.wait_and_throw();
+    latch->throw_if_failed("video VAE BF16 weight packing");
+}
+
 } // namespace
 
 struct MiniMaxH3VideoVaeRunner::Impl {
@@ -595,6 +658,8 @@ struct MiniMaxH3VideoVaeRunner::Impl {
     const float *pq_w = nullptr, *pq_b = nullptr, *pin_w = nullptr, *pin_b = nullptr, *reg_tok = nullptr;
     const float *norm_out_w = nullptr, *norm_out_b = nullptr, *pout_w = nullptr, *pout_b = nullptr;
     std::vector<BlockDev> blocks;
+    ltx25::DevAlloc<uint16_t> weights_bf16, act_bf16; // bf16_gemm only: block linears, and the rounded input of the current one
+    bool bf16_gemm = false;
 
     ltx25::DevAlloc<float> x, norm, qbuf, kbuf, vbuf, attn, proj, ffn, glu, tokens_out, cos_dev, sin_dev, mean_dev, std_dev, z_dev;
     std::unique_ptr<ltx25::ScopedHostStage<float>> host_tokens; // download target; leaked when the queue cannot be drained
@@ -623,14 +688,10 @@ MiniMaxH3VideoVaeRunner::MiniMaxH3VideoVaeRunner(const sycl::queue& queue, const
     const auto bound = shards.bind_decoder(cfg_);
     video_vae_detail::check_runtime(specs.size() == bound.size(), "bound tensor count mismatch");
 
-    std::map<std::string, size_t> offset_by_name;
-    uint64_t total_weight_floats = 0;
-    for (size_t i = 0; i < specs.size(); ++i) {
-        // 2D block loads need 64-byte bases; post_quant_conv (600 floats) would shift every later tensor by 32 bytes.
-        total_weight_floats = video_vae_detail::checked_add_u64(total_weight_floats, 15, "video VAE weight padding") & ~uint64_t{15};
-        offset_by_name.emplace(specs[i].name, static_cast<size_t>(total_weight_floats));
-        total_weight_floats = video_vae_detail::checked_add_u64(total_weight_floats, bound[i].tensor->elems, "video VAE weights");
-    }
+    const VideoVaeWeightPlan plan = video_vae_weight_plan(cfg_, options.bf16_gemm);
+    video_vae_detail::check_runtime(plan.slots.size() == specs.size(), "weight plan does not match the tensor specs");
+    std::map<std::string, size_t> index_by_name;
+    for (size_t i = 0; i < specs.size(); ++i) index_by_name.emplace(specs[i].name, i);
 
     const int D = cfg_.dim(), C = cfg_.latent_channels, FF = cfg_.ffn_inner(), POD = cfg_.proj_out_dim();
     const size_t norm_slm_bytes = (static_cast<size_t>(D) + 64) * sizeof(float);
@@ -654,17 +715,46 @@ MiniMaxH3VideoVaeRunner::MiniMaxH3VideoVaeRunner(const sycl::queue& queue, const
         scratch_floats, video_vae_detail::checked_mul_u64(2, elems(max_s, rd_half), "video VAE scratch"), "video VAE scratch");
     scratch_floats = video_vae_detail::checked_add_u64(scratch_floats, static_cast<uint64_t>(2) * C, "video VAE scratch");
     scratch_floats = video_vae_detail::checked_add_u64(scratch_floats, z_elems, "video VAE scratch");
-    const uint64_t wt_bytes = video_vae_detail::checked_mul_u64(total_weight_floats, 4, "video VAE weights bytes");
+    const uint64_t wt_bytes = video_vae_detail::checked_mul_u64(plan.f32_elems, 4, "video VAE weights bytes");
     const uint64_t sc_bytes = video_vae_detail::checked_mul_u64(scratch_floats, 4, "video VAE scratch bytes");
     device_bytes_ = video_vae_detail::checked_add_u64(
         video_vae_detail::checked_add_u64(wt_bytes, sc_bytes, "video VAE device_bytes"), options.upload_chunk, "video VAE device_bytes");
+    const uint64_t act_elems = options.bf16_gemm ? elems(max_s, std::max(D, FF)) : 0;
+    if (options.bf16_gemm) {
+        uint64_t bf16_elems = video_vae_detail::checked_add_u64(plan.bf16_elems, act_elems, "video VAE BF16 buffers");
+        bf16_elems = video_vae_detail::checked_add_u64(bf16_elems, plan.pack_elems, "video VAE BF16 buffers");
+        device_bytes_ = video_vae_detail::checked_add_u64(
+            device_bytes_, video_vae_detail::checked_mul_u64(bf16_elems, 2, "video VAE BF16 bytes"), "video VAE device_bytes");
+    }
     ltx25::require_free_vram(q_, device_bytes_, options.vram_reserve_bytes);
 
     impl_ = std::make_unique<Impl>(q_);
     impl_->post_free_.armed = true;
-    impl_->weights = ltx25::DevAlloc<float>(q_, static_cast<size_t>(total_weight_floats));
+    impl_->weights = ltx25::DevAlloc<float>(q_, static_cast<size_t>(plan.f32_elems));
+    if (options.bf16_gemm) {
+        impl_->bf16_gemm = true;
+        impl_->weights_bf16 = ltx25::DevAlloc<uint16_t>(q_, static_cast<size_t>(plan.bf16_elems));
+        impl_->act_bf16 = ltx25::DevAlloc<uint16_t>(q_, static_cast<size_t>(act_elems));
+    }
 
-    auto wp = [&](const std::string& name) -> const float* { return impl_->weights.get() + offset_by_name.at(name); };
+    auto wp = [&](const std::string& name) -> const float* {
+        const VideoVaeWeightSlot& s = plan.slots[index_by_name.at(name)];
+        video_vae_detail::check_runtime(!s.bf16, name + " is not stored in FP32");
+        return impl_->weights.get() + s.offset;
+    };
+    auto linear = [&](const std::string& name) {
+        LinearDev l;
+        if (!options.bf16_gemm) {
+            l.w = wp(name + ".weight");
+            l.b = wp(name + ".bias");
+            return l;
+        }
+        const VideoVaeWeightSlot &w = plan.slots[index_by_name.at(name + ".weight")], &b = plan.slots[index_by_name.at(name + ".bias")];
+        video_vae_detail::check_runtime(w.bf16 && b.bf16, name + " is not stored in BF16");
+        l.w16 = {impl_->weights_bf16.get() + w.offset, w.layout};
+        l.b16 = impl_->weights_bf16.get() + b.offset;
+        return l;
+    };
     impl_->pq_w = wp("post_quant_conv.weight");
     impl_->pq_b = wp("post_quant_conv.bias");
     impl_->pin_w = wp("decoder.proj_in.weight");
@@ -679,9 +769,8 @@ MiniMaxH3VideoVaeRunner::MiniMaxH3VideoVaeRunner(const sycl::queue& queue, const
         const std::string p = "decoder.transformer_blocks." + std::to_string(b) + ".";
         impl_->blocks[static_cast<size_t>(b)] = {
             wp(p + "norm1.weight"), wp(p + "norm2.weight"), wp(p + "scale1"), wp(p + "scale2"),
-            wp(p + "attn.to_q.weight"), wp(p + "attn.to_q.bias"), wp(p + "attn.to_k.weight"), wp(p + "attn.to_k.bias"),
-            wp(p + "attn.to_v.weight"), wp(p + "attn.to_v.bias"), wp(p + "attn.to_out.0.weight"), wp(p + "attn.to_out.0.bias"),
-            wp(p + "ff.net.0.proj.weight"), wp(p + "ff.net.0.proj.bias"), wp(p + "ff.net.2.weight"), wp(p + "ff.net.2.bias"),
+            linear(p + "attn.to_q"), linear(p + "attn.to_k"), linear(p + "attn.to_v"), linear(p + "attn.to_out.0"),
+            linear(p + "ff.net.0.proj"), linear(p + "ff.net.2"),
         };
     }
 
@@ -719,9 +808,20 @@ MiniMaxH3VideoVaeRunner::MiniMaxH3VideoVaeRunner(const sycl::queue& queue, const
         (void)fptr;
         readers.emplace(fname, std::make_unique<MiniMaxH3VideoPreadReader>(shards.dir + fname));
     }
+    std::optional<ltx25::ScopedHostStage<uint16_t>> stage16;
+    ltx25::DevAlloc<uint16_t> pack; // whole row-major matrix on its way to Vnni16; freed when the constructor returns
+    if (options.bf16_gemm) {
+        stage16.emplace(options.upload_chunk / 4, std::initializer_list<sycl::queue*>{&q_});
+        if (plan.pack_elems > 0) pack = ltx25::DevAlloc<uint16_t>(q_, static_cast<size_t>(plan.pack_elems));
+    }
     for (size_t i = 0; i < specs.size(); ++i) {
-        float* dst = impl_->weights.get() + offset_by_name.at(specs[i].name);
-        upload_tensor(q_, *readers.at(bound[i].shard_name), *bound[i].tensor, dst, options.upload_chunk, stage.data(), latch_);
+        const VideoVaeWeightSlot& slot = plan.slots[i];
+        const MiniMaxH3VideoPreadReader& reader = *readers.at(bound[i].shard_name);
+        if (slot.bf16)
+            upload_tensor_bf16(q_, reader, *bound[i].tensor, slot, impl_->weights_bf16.get() + slot.offset, pack, options.upload_chunk,
+                               stage.data(), *stage16, latch_);
+        else
+            upload_tensor(q_, reader, *bound[i].tensor, impl_->weights.get() + slot.offset, options.upload_chunk, stage.data(), latch_);
     }
     q_.wait_and_throw();
     latch_->throw_if_failed("video VAE load complete");
@@ -781,24 +881,38 @@ void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h
             impl_->rope_w = w_lat;
         }
 
+        // The input of the next block linears. Under bf16_gemm it is rounded once, however many linears read it.
+        const float* in = nullptr;
+        const auto set_input = [&](const float* a, int k) {
+            in = a;
+            if (impl_->bf16_gemm) run_f32_to_bf16(q_, a, impl_->act_bf16.get(), S, k);
+        };
+        const auto linear = [&](const LinearDev& l, float* out, int n, int k) {
+            if (impl_->bf16_gemm) vid::launch_bf16_xmx_gemm<float>(q_, impl_->act_bf16.get(), l.w16, l.b16, out, S, n, k);
+            else run_sgemm(q_, in, l.w, l.b, out, S, n, k, 0);
+        };
         for (int b = 0; b < cfg_.decoder_num_layers; ++b) {
             const BlockDev& bw = impl_->blocks[static_cast<size_t>(b)];
             run_norm(q_, impl_->x.get(), bw.norm1_w, nullptr, impl_->norm.get(), S, D, eps, 0);
-            run_sgemm(q_, impl_->norm.get(), bw.qw, bw.qb, impl_->qbuf.get(), S, D, D, 0);
-            run_sgemm(q_, impl_->norm.get(), bw.kw, bw.kb, impl_->kbuf.get(), S, D, D, 0);
-            run_sgemm(q_, impl_->norm.get(), bw.vw, bw.vb, impl_->vbuf.get(), S, D, D, 0);
+            set_input(impl_->norm.get(), D);
+            linear(bw.q, impl_->qbuf.get(), D, D);
+            linear(bw.k, impl_->kbuf.get(), D, D);
+            linear(bw.v, impl_->vbuf.get(), D, D);
             run_norm(q_, impl_->qbuf.get(), nullptr, nullptr, impl_->qbuf.get(), S * H, HD, eps, 1); // norm_q: no affine
             run_norm(q_, impl_->kbuf.get(), nullptr, nullptr, impl_->kbuf.get(), S * H, HD, eps, 1); // norm_k: no affine
             run_rope(q_, impl_->qbuf.get(), impl_->cos_dev.get(), impl_->sin_dev.get(), S, H, HD, rd_half);
             run_rope(q_, impl_->kbuf.get(), impl_->cos_dev.get(), impl_->sin_dev.get(), S, H, HD, rd_half);
             run_flash_attn_hd64(q_, impl_->qbuf.get(), impl_->kbuf.get(), impl_->vbuf.get(), impl_->attn.get(), 1, S, H);
-            run_sgemm(q_, impl_->attn.get(), bw.ow, bw.ob, impl_->proj.get(), S, D, D, 0);
+            set_input(impl_->attn.get(), D);
+            linear(bw.o, impl_->proj.get(), D, D);
             run_layerscale_residual(q_, impl_->x.get(), impl_->proj.get(), bw.scale1, S, D);
 
             run_norm(q_, impl_->x.get(), bw.norm2_w, nullptr, impl_->norm.get(), S, D, eps, 0);
-            run_sgemm(q_, impl_->norm.get(), bw.ff0w, bw.ff0b, impl_->ffn.get(), S, 2 * FF, D, 0);
+            set_input(impl_->norm.get(), D);
+            linear(bw.ff0, impl_->ffn.get(), 2 * FF, D);
             run_glu(q_, impl_->ffn.get(), impl_->glu.get(), S, FF);
-            run_sgemm(q_, impl_->glu.get(), bw.ff2w, bw.ff2b, impl_->proj.get(), S, D, FF, 0);
+            set_input(impl_->glu.get(), FF);
+            linear(bw.ff2, impl_->proj.get(), D, FF);
             run_layerscale_residual(q_, impl_->x.get(), impl_->proj.get(), bw.scale2, S, D);
         }
 

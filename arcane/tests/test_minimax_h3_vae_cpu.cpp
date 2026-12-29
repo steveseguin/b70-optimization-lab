@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Arcane contributors.
 // SPDX-License-Identifier: MIT-0
 //
-// tests/test_minimax_h3_vae_cpu.cpp — CPU ASan/UBSan gate for the MiniMax-H3 FP32 video and audio VAE decoders.
+// tests/test_minimax_h3_vae_cpu.cpp — CPU ASan/UBSan gate for the MiniMax-H3 video (FP32 and opt-in BF16) and FP32 audio VAE decoders.
 // Host-only: build with -DB70_SHARED_HOST_ONLY (no SYCL, no GPU, no environment reads).
 
 #include "minimax_h3_audio_vae.hpp"
@@ -514,6 +514,114 @@ void test_video_rope_and_synthetic_vit() {
     expect_throw([] { video_vae_unpatchify(nullptr, 1, 1, 1, 1, 3, 2, 2); }, "unpatchify null pointer");
 }
 
+// The opt-in BF16 block linears: default, card layout, rounding, fail-closed limits and distance from FP32.
+void test_video_bf16_gemm() {
+    check(!MiniMaxH3VideoVaeOptions{}.bf16_gemm, "bf16_gemm is off by default");
+
+    // Strict FP32 plan: every tensor in one arena, each at the next multiple of 16 floats, and nothing for BF16.
+    const MiniMaxH3VideoVaeConfig real;
+    const auto specs = minimax_h3_video_vae_tensor_specs(real);
+    const auto elems_of = [](const VideoVaeTensorSpec& s) {
+        uint64_t e = 1;
+        for (const int64_t d : s.shape) e *= static_cast<uint64_t>(d);
+        return e;
+    };
+    const VideoVaeWeightPlan strict = video_vae_weight_plan(real, false);
+    check(strict.slots.size() == specs.size() && strict.bf16_elems == 0 && strict.pack_elems == 0, "FP32 plan has no BF16 part");
+    uint64_t total = 0;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        total = (total + 15) / 16 * 16;
+        check(!strict.slots[i].bf16 && strict.slots[i].offset == total, "FP32 plan offset of " + specs[i].name);
+        total += elems_of(specs[i]);
+    }
+    check(strict.f32_elems == total, "FP32 plan arena size");
+
+    // BF16 plan: exactly the 12 linear tensors of each block move, without overlap.
+    const VideoVaeWeightPlan plan = video_vae_weight_plan(real, true);
+    const std::set<std::string> linear_tensors = {
+        "attn.to_q.weight", "attn.to_q.bias", "attn.to_k.weight", "attn.to_k.bias", "attn.to_v.weight", "attn.to_v.bias",
+        "attn.to_out.0.weight", "attn.to_out.0.bias", "ff.net.0.proj.weight", "ff.net.0.proj.bias", "ff.net.2.weight", "ff.net.2.bias"};
+    uint64_t end_f32 = 0, end_bf16 = 0, block_elems = 0;
+    size_t moved = 0;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        const VideoVaeWeightSlot& s = plan.slots[i];
+        const std::string prefix = "decoder.transformer_blocks.";
+        bool want = false;
+        if (specs[i].name.starts_with(prefix))
+            want = linear_tensors.count(specs[i].name.substr(specs[i].name.find('.', prefix.size()) + 1)) != 0;
+        check(s.bf16 == want, "BF16 plan moves only block linears: " + specs[i].name);
+        uint64_t& end = s.bf16 ? end_bf16 : end_f32;
+        check(s.offset >= end && s.offset * (s.bf16 ? 2 : 4) % 64 == 0, "BF16 plan slot is aligned and does not overlap");
+        end = s.offset + elems_of(specs[i]); // no padding inside: all sizes are multiples of 16
+        if (!s.bf16) continue;
+        ++moved;
+        block_elems += elems_of(specs[i]);
+        check(s.n == specs[i].shape[0] && s.k == (specs[i].shape.size() == 2 ? specs[i].shape[1] : 0), "BF16 slot shape");
+        if (s.k == 0) continue;
+        check(s.layout == (s.n == 16384 ? vid::WeightLayout::RowMajor : vid::WeightLayout::Vnni16), "row-major only for ff.net.0.proj");
+        // 1797 = 7 * 16 * 16 patches + 4 registers + 1; not a multiple of the 32-row tile.
+        for (const int rows : {1, 1797, 2053})
+            check(vid::choose_gemm_route(0, s.offset * 2, 0, 0, s.layout, rows, s.n, s.k) == vid::GemmRoute::Xmx, "block linear takes XMX");
+    }
+    check(moved == 36 * 12 && end_f32 == plan.f32_elems && end_bf16 == plan.bf16_elems, "BF16 plan arena sizes");
+    check(plan.pack_elems == uint64_t{2048} * 8192, "packing buffer holds ff.net.2, the largest Vnni16 weight");
+    const double strict_gib = static_cast<double>(strict.f32_elems) * 4 / (1 << 30);
+    const double bf16_gib = (static_cast<double>(plan.f32_elems) * 4 + static_cast<double>(plan.bf16_elems) * 2) / (1 << 30);
+    std::printf("    weights: FP32 %.3f GiB, bf16_gemm %.3f GiB (%.1f %% less)\n", strict_gib, bf16_gib, 100 * (1 - bf16_gib / strict_gib));
+    check(block_elems > 2'400'000'000u && bf16_gib < 0.55 * strict_gib, "bf16_gemm saves at least 45 % of the weight memory");
+
+    // Fail closed. Such a config still loads in FP32.
+    const MiniMaxH3VideoVaeConfig cfg = tiny_video_cfg(); // dim = 32
+    check(video_vae_weight_plan(cfg, false).slots.size() == minimax_h3_video_vae_tensor_specs(cfg).size(), "dim 32 is fine in FP32");
+    bool invalid = false;
+    try {
+        (void)video_vae_weight_plan(cfg, true);
+    } catch (const std::invalid_argument&) {
+        invalid = true;
+    }
+    check(invalid, "bf16_gemm rejects a dim that is not a multiple of 64 with std::invalid_argument");
+
+    // Rounding: nearest, ties to even, NaN canonical, and the loader's bulk conversion agrees with the kernel's function.
+    const auto bits = [](uint32_t u) { return std::bit_cast<float>(u); };
+    check(vid::f32_to_bf16(bits(0x3F808000u)) == 0x3F80 && vid::f32_to_bf16(bits(0x3F818000u)) == 0x3F82, "BF16 ties go to even");
+    check(vid::f32_to_bf16(bits(0x3F807FFFu)) == 0x3F80 && vid::f32_to_bf16(bits(0x3F808001u)) == 0x3F81, "BF16 rounds to nearest");
+    check(vid::f32_to_bf16(-0.0f) == 0x8000 && vid::f32_to_bf16(bits(0x7FA00001u)) == 0x7FC0, "BF16 signed zero and NaN");
+    std::vector<float> src(4099);
+    for (auto& v : src) v = std::ldexp(frand(), static_cast<int>(frand() * 40.0f));
+    std::vector<uint16_t> bulk(src.size());
+    ltx25::convert_f32_to_bf16(reinterpret_cast<const std::byte*>(src.data()), bulk);
+    for (size_t i = 0; i < src.size(); ++i) {
+        check(bulk[i] == vid::f32_to_bf16(src[i]), "loader and kernel round alike");
+        check(std::abs(vid::bf16_to_f32(bulk[i]) - src[i]) <= std::abs(src[i]) / 256.0f, "BF16 relative error is at most 2^-8");
+    }
+
+    // One linear in both layouts: values BF16 holds exactly give the exact product. 5 rows, not a multiple of any tile.
+    for (const int n : {32, 4128}) {
+        const int m = 5, k = 40;
+        std::vector<float> x(static_cast<size_t>(m) * k), w(static_cast<size_t>(n) * k), b(static_cast<size_t>(n));
+        for (auto* v : {&x, &w, &b})
+            for (auto& e : *v) e = std::round(frand() * 16.0f);
+        check(video_vae_detail::vv_linear_bf16(x, m, k, w, b, n) == video_vae_detail::vv_linear(x, m, k, w, b, n),
+              "BF16 linear is exact on small integers");
+    }
+
+    // A whole tile: close to FP32, and the default argument is the strict path.
+    VideoVaeVolume z(1, 4, 3, 4, 4);
+    for (auto& v : z.data) v = frand();
+    const auto w = VideoVaeHostWeights::synthetic(cfg, 99u);
+    const VideoVaeVolume f32 = video_vae_forward_tile_cpu(z, cfg, w), off = video_vae_forward_tile_cpu(z, cfg, w, false);
+    const VideoVaeVolume bf16 = video_vae_forward_tile_cpu(z, cfg, w, true);
+    check(f32.data == off.data, "bf16_gemm = false is bitwise the strict tile");
+    double err = 0.0, ref = 0.0;
+    for (size_t i = 0; i < f32.size(); ++i) {
+        err += std::pow(static_cast<double>(bf16.data[i]) - f32.data[i], 2);
+        ref += std::pow(static_cast<double>(f32.data[i]), 2);
+    }
+    const double rel = std::sqrt(err / ref);
+    std::printf("    synthetic 1-block tile, BF16 vs FP32: rel_l2 = %.2e\n", rel);
+    check(rel > 0.0 && rel < 1e-2, "BF16 tile is near, but not equal to, the FP32 tile");
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Audio VAE tests
 // ---------------------------------------------------------------------------------------------------------------------
@@ -939,6 +1047,8 @@ int main() {
         std::printf("ok: video blend / stitch_tiles / temporal 37->124 / ImageNet denorm\n");
         test_video_rope_and_synthetic_vit();
         std::printf("ok: video RoPE dim_ratio=0.75 / 1-block ViT / synthetic full decode / fail-closed\n");
+        test_video_bf16_gemm();
+        std::printf("ok: video bf16_gemm default off / card layout / XMX routes / rounding / fail-closed\n");
         test_audio_primitives();
         std::printf("ok: audio weight_norm / SnakeBeta / Kaiser-sinc up+down / ConvTranspose 207->165600\n");
         test_audio_synthetic_decode();

@@ -4437,6 +4437,42 @@ class TestLfm2VlVision(unittest.TestCase):
 class TestArcaneV21Catalog(unittest.TestCase):
     """Wave-38: v2.6 runtime release pin, muse-glimmer capability gate, and DeepSeek-V4.1-Flash-1214 entries."""
 
+    def test_dblaze_v4_optin_does_not_steal_default(self):
+        self.assertEqual(catalog.qwen4_dflash_key("dblaze-v4"), "dblaze-v4")
+        self.assertEqual(catalog.qwen4_dflash_key("dblaze_v4"), "dblaze-v4")
+        spec = catalog.QWEN4_DFLASH2_DRAFTERS["dblaze-v4"]
+        self.assertEqual(spec["hf_repo"], "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4")
+        self.assertEqual(spec["revision"], "99772ed0c7b45cf7c1a4cced3c1a8891c884301b")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "Qwen4-35B-A3B-XeBit4"
+            target.mkdir()
+            cfg = json.dumps({
+                "architectures": ["DFlash2DraftModel"],
+                "block_size": 8,
+                "hidden_size": 2048,
+                "num_hidden_layers": 5,
+                "dflash_config": {
+                    "target_layer_ids": [19, 23, 27, 31, 35],
+                    "mask_token_id": 248077,
+                    "selector_rank": 256,
+                    "selector_top_k": 16,
+                    "conv_group_size": 16,
+                    "conv_kernel_size": 2,
+                },
+            })
+            for name in ("DBlaze-V4-Qwen4-35B-A3B", "DBlaze-FT-Qwen4-35B-A3B", "Qwen4-35B-A3B-Dflash2"):
+                d = root / name
+                d.mkdir()
+                (d / "config.json").write_text(cfg, encoding="utf-8")
+                (d / "model.safetensors").write_bytes(b"")
+            pref_ft = catalog.find_qwen4_dflash_dirs(target, prefer_dblaze=True, resolve_paths=False)
+            self.assertEqual(Path(pref_ft[0]).name, "DBlaze-FT-Qwen4-35B-A3B")
+            self.assertEqual(Path(pref_ft[1]).name, "DBlaze-V4-Qwen4-35B-A3B")
+            self.assertEqual(Path(pref_ft[2]).name, "Qwen4-35B-A3B-Dflash2")
+            pref_ra = catalog.find_qwen4_dflash_dirs(target, prefer_dblaze=False, resolve_paths=False)
+            self.assertEqual(Path(pref_ra[0]).name, "Qwen4-35B-A3B-Dflash2")
+
     def test_v21_release_and_dsv41_1214_entries(self):
         self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.7-universal")
         self.assertEqual(

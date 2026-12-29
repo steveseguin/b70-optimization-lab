@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.7-universal"
+VERSION="v2.7.1-universal"
 TAG=""
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
@@ -74,6 +74,27 @@ for pair in "brand:$BRAND" "version:$VERSION" "tag:$TAG" "gpu_target:$GPU_TARGET
     exit 2
   fi
 done
+
+REPO_ROOT="$(cd "$ENG_ROOT/.." && pwd)"
+COMMIT_FULL="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null || echo unknown)"
+# Optional tag provenance gate (#731): when ARCANE_CHECK_TAG is set, it MUST resolve strictly under
+# refs/tags/ and its dereferenced commit MUST equal the packaged COMMIT_FULL or we refuse to package.
+if [[ -n "${ARCANE_CHECK_TAG:-}" ]]; then
+  if [[ "$ARCANE_CHECK_TAG" == -* || ! "$ARCANE_CHECK_TAG" =~ ^[A-Za-z0-9._/-]+$ || "$ARCANE_CHECK_TAG" == *..* ]]; then
+    echo "ERROR: invalid ARCANE_CHECK_TAG '$ARCANE_CHECK_TAG' (#731)." >&2
+    exit 2
+  fi
+  if TAG_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify "refs/tags/${ARCANE_CHECK_TAG}^{commit}" 2>/dev/null)"; then
+    if [[ "$TAG_COMMIT" != "$COMMIT_FULL" ]]; then
+      echo "ERROR: ARCANE_CHECK_TAG 'refs/tags/$ARCANE_CHECK_TAG' dereferences to $TAG_COMMIT != packaged COMMIT_FULL $COMMIT_FULL; refusing to package (#731)." >&2
+      exit 1
+    fi
+    echo "==> Tag provenance verified: refs/tags/$ARCANE_CHECK_TAG^{commit} == COMMIT_FULL ($COMMIT_FULL)"
+  else
+    echo "ERROR: ARCANE_CHECK_TAG 'refs/tags/$ARCANE_CHECK_TAG' does not exist in $REPO_ROOT; refusing to package (#731)." >&2
+    exit 1
+  fi
+fi
 
 for f in "$ENGINE_BIN" "$ENG_ROOT/serve/universal_server.py"; do
   [[ -f "$f" ]] || { echo "ERROR: missing $f" >&2; exit 1; }
@@ -414,7 +435,7 @@ Zero-oneAPI Linux x86_64 release bundle for ${GPU_LABEL} (\`${SYCL_TARGET}\`, \`
 - **Precision contract:** \`--kv f16 --mode lossless\` is the default. \`--mode balanced\` and \`--mode speed\` are opt-in non-lossless modes.
 EOF
 
-REPO_COMMIT="$(git -C "$ENG_ROOT/.." rev-parse HEAD 2>/dev/null || echo unknown)"
+REPO_COMMIT="$COMMIT_FULL"
 python3 - "$STAGE" "$VERSION" "$TAG" "$GPU_TARGET" "$OS_LABEL" "$ARCH" "$REPO_COMMIT" "$BRAND" "$SYCL_TARGET" "$GPU_LABEL" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
@@ -555,3 +576,27 @@ done
 bash "$UNP/scripts/smoke-test.sh"
 ls -lh "$TARBALL" "$OUT_DIR/manifest.json" "$OUT_DIR/SHA256SUMS.txt"
 echo "==> Zero-oneAPI Arcane verification PASSED cleanly!"
+
+GITHUB_REPO="$(git -C "$REPO_ROOT" config --get remote.origin.url 2>/dev/null | sed -E 's#^(https://github\.com/|git@github\.com:)##; s#\.git$##' || true)"
+GITHUB_REPO="${GITHUB_REPO:-steveseguin/b70-optimization-lab}"
+cat <<EOF
+
+==> Post-package tag & provenance reminder (#731) — verify the tag before publishing $TARBALL:
+  1. Create an ANNOTATED tag on the exact packaged COMMIT_FULL ($COMMIT_FULL) and verify it locally:
+       git -C "$REPO_ROOT" tag -a -m "Arcane $TAG release" "$TAG" "$COMMIT_FULL"
+       git -C "$REPO_ROOT" rev-parse --verify "$TAG^{commit}"   # MUST print: $COMMIT_FULL
+       git -C "$REPO_ROOT" ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}"   # peeled ^{} line MUST equal $COMMIT_FULL
+     (Re-packaging with an existing local tag also enforces this: ARCANE_CHECK_TAG="$TAG" $0 ...)
+
+  2. Verify GitHub API tag dereference (annotated tag object -> commit) after pushing:
+       git -C "$REPO_ROOT" push origin "$TAG"
+       OBJ_SHA="\$(gh api repos/$GITHUB_REPO/git/ref/tags/$TAG --jq .object.sha)"
+       OBJ_TYPE="\$(gh api repos/$GITHUB_REPO/git/ref/tags/$TAG --jq .object.type)"
+       if [ "\$OBJ_TYPE" = "tag" ]; then gh api "repos/$GITHUB_REPO/git/tags/\$OBJ_SHA" --jq .object.sha; else echo "\$OBJ_SHA"; fi
+     # The resulting commit SHA MUST equal: $COMMIT_FULL (or simply: gh api repos/$GITHUB_REPO/commits/$TAG --jq .sha)
+
+  3. Check release-critical video sources are present on the tag ref (local + GitHub):
+       git -C "$REPO_ROOT" cat-file -e "$TAG:arcane/tools/arcane_ltx25.cpp" && git -C "$REPO_ROOT" cat-file -e "$TAG:arcane/tools/arcane_minimax_h3.cpp" && echo "local tag sources OK"
+       gh api "repos/$GITHUB_REPO/contents/arcane/tools/arcane_ltx25.cpp?ref=$TAG" --jq .path
+       gh api "repos/$GITHUB_REPO/contents/arcane/tools/arcane_minimax_h3.cpp?ref=$TAG" --jq .path
+EOF
