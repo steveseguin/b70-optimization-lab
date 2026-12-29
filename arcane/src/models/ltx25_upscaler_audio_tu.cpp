@@ -12,11 +12,23 @@
 #include "ltx25_e2e.hpp"
 #include "ltx25_video_vae_handle.hpp"
 
+#include <optional>
+
 namespace b70::ltx25 {
 
 #ifndef B70_SHARED_HOST_ONLY
 
 namespace {
+
+bool ltx25_aux_dev_prof_on() noexcept {
+    return ltx25_dev_prof_enabled();
+}
+
+sycl::property_list ltx25_aux_queue_props() {
+    return ltx25_aux_dev_prof_on()
+        ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+        : sycl::property_list{sycl::property::queue::in_order{}};
+}
 
 Ltx25LatentGrid latent_grid(const Ltx25E2eGrid& g) { return {g.frames, g.height, g.width}; }
 
@@ -53,7 +65,31 @@ public:
                       Ltx25E2eVideoTimings* timings) override {
         if (!loaded_) throw std::logic_error("LTX 2.5 aux backend: unloaded");
         loaded_->async_latch->throw_if_failed("video_vae entry");
-        video().decode(latent_unnorm, x_t_noise, out_rgb, grid, timings);
+        // Resolve/initialize video() BEFORE the starting barrier: sequential lazy loading, model replacement and
+        // release of upscaler/audio must never be charged to video VAE device time.
+        Ltx25VideoVaeHandle& vae = video();
+        sycl::queue& q = loaded_->queue;
+        const bool prof_on = ltx25_dev_prof_enabled() && q.has_property<sycl::property::queue::enable_profiling>();
+        std::optional<sycl::event> b0, b1;
+        if (prof_on) b0 = q.ext_oneapi_submit_barrier();
+        {
+            // Per-backend stage sums: decode's inner video VAE stages write straight into this backend's own accumulators,
+            // never a process-wide global snapshot delta that could mix concurrent backends.
+            Ltx25VaeDevStageScope stage_scope(&vae_stage_sums_);
+            vae.decode(latent_unnorm, x_t_noise, out_rgb, grid, timings);
+        }
+        if (prof_on) {
+            b1 = q.ext_oneapi_submit_barrier();
+            b1->wait_and_throw();
+            uint64_t ta = 0, tb = 0;
+            try {
+                ta = b0->get_profiling_info<sycl::info::event_profiling::command_start>();
+                tb = b1->get_profiling_info<sycl::info::event_profiling::command_end>();
+            } catch (...) {
+                ta = tb = 0;
+            }
+            if (tb > ta) video_dev_ms_ += static_cast<double>(tb - ta) * 1e-6;
+        }
         loaded_->async_latch->throw_if_failed("video_vae");
     }
 
@@ -66,10 +102,55 @@ public:
         // The runner takes an empty output as "not wanted".
         if (out_stereo_48k.size() != 2 * static_cast<size_t>(samples)) throw std::invalid_argument("LTX 2.5 aux backend: the audio output has the wrong size");
         Ltx25AudioTimings t;
+        sycl::queue& q = al.queue;
+        const bool prof_on = ltx25_dev_prof_enabled() && q.has_property<sycl::property::queue::enable_profiling>();
+        std::optional<sycl::event> b0, b1;
+        if (prof_on) b0 = q.ext_oneapi_submit_barrier();
         runner.forward(audio_latent_norm, latent_frames, {.waveform_48k = out_stereo_48k}, timings ? &t : nullptr);
+        if (prof_on) {
+            b1 = q.ext_oneapi_submit_barrier();
+            b1->wait_and_throw();
+            uint64_t ta = 0, tb = 0;
+            try {
+                ta = b0->get_profiling_info<sycl::info::event_profiling::command_start>();
+                tb = b1->get_profiling_info<sycl::info::event_profiling::command_end>();
+            } catch (...) {
+                ta = tb = 0;
+            }
+            if (tb > ta) audio_dev_ms_ += static_cast<double>(tb - ta) * 1e-6;
+        }
         al.async_latch->throw_if_failed("audio_vae");
         if (timings) *timings = {t.decoder_ms, t.vocoder_ms, t.bwe_ms};
         return samples;
+    }
+
+    // Video VAE and audio VAE fields are written by their own caller threads only and read after join.
+    Ltx25E2eDevProf dev_prof_video_vae_snapshot() const override {
+        Ltx25E2eDevProf out;
+        out.enabled = ltx25_aux_dev_prof_on();
+        out.video_vae_ms = video_dev_ms_;
+        out.video_upload_ms = vae_stage_sums_.upload.load(std::memory_order_relaxed);
+        out.video_context_ms = vae_stage_sums_.context.load(std::memory_order_relaxed);
+        out.video_diffusion_ms = vae_stage_sums_.diffusion.load(std::memory_order_relaxed);
+        out.video_download_ms = vae_stage_sums_.download.load(std::memory_order_relaxed);
+        return out;
+    }
+
+    Ltx25E2eDevProf dev_prof_audio_vae_snapshot() const override {
+        Ltx25E2eDevProf out;
+        out.enabled = ltx25_aux_dev_prof_on();
+        out.audio_vae_ms = audio_dev_ms_;
+        return out;
+    }
+
+    void dev_prof_reset() override {
+        // Runs on the generation caller thread before any video/audio decode threads start.
+        video_dev_ms_ = 0.0;
+        audio_dev_ms_ = 0.0;
+        vae_stage_sums_.upload.store(0.0, std::memory_order_relaxed);
+        vae_stage_sums_.context.store(0.0, std::memory_order_relaxed);
+        vae_stage_sums_.diffusion.store(0.0, std::memory_order_relaxed);
+        vae_stage_sums_.download.store(0.0, std::memory_order_relaxed);
     }
 
     void unload() override {
@@ -100,7 +181,7 @@ private:
         explicit Loaded(const sycl::device& device)
             : async_latch(std::make_shared<AsyncErrorLatch>()),
               handler_(make_ltx25_async_handler(async_latch)),
-              queue(sycl::context(device, handler_), device, handler_, sycl::property::queue::in_order{}) {
+              queue(sycl::context(device, handler_), device, handler_, ltx25_aux_queue_props()) {
             post_free.armed = true;
         }
         std::shared_ptr<AsyncErrorLatch> async_latch;
@@ -166,6 +247,9 @@ private:
     bool sequential_;
     std::unique_ptr<Loaded> loaded_;
     std::unique_ptr<Loaded> audio_loaded_;
+    detail::Ltx25VaeDevStageSums vae_stage_sums_;   // per-backend instance sums (reset per generation)
+    double video_dev_ms_ = 0.0;
+    double audio_dev_ms_ = 0.0;                     // strictly separate from video_dev_ms_ (overlapping threads)
 };
 
 } // namespace

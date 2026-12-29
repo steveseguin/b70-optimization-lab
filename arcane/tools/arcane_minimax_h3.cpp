@@ -6,7 +6,7 @@
 // Links only the five disjoint MiniMax-H3 translation units:
 //   src/models/minimax_h3_dit_tu.cpp, minimax_h3_pipeline_tu.cpp, minimax_h3_te_tu.cpp,
 //   minimax_h3_video_vae_tu.cpp, minimax_h3_audio_vae_tu.cpp
-// plus this file. Never links b70_engine or the LLM TUs, compiles zero kernels here, and reads no environment variables.
+// plus this file. Never links b70_engine or the LLM TUs, compiles zero kernels here, and reads only the cached B70_PROF flag.
 //
 //   arcane_minimax_h3 --model-dir DIR --tokens-file FILE --out PREFIX [--json FILE]
 //   arcane_minimax_h3 --model-dir DIR --jobs-file jobs.jsonl --out PREFIX --duet [--cards BDF,...]
@@ -38,10 +38,12 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -73,6 +75,10 @@ namespace ltx = b70::ltx25;
 namespace vid = b70::kernels::video;
 using Clock = std::chrono::steady_clock;
 using MiniMaxH3TeRunner = h3::MiniMaxH3TextEncoder;
+
+bool h3_cli_prof_on() noexcept {
+    return h3::minimax_h3_dit_dev_prof_enabled();
+}
 
 constexpr const char* kVersion = "0.1.0";
 constexpr uint64_t kVramReserveBytes = uint64_t{1} << 30;
@@ -1509,8 +1515,22 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
                 });
                 try {
                     const auto v0 = Clock::now();
+                    // Card-0 queue device span over the whole VAE decode: never double-counts concurrent cards and
+                    // never mixes the overlapping audio VAE (which records its own queue span separately).
+                    const bool vv_prof = h3_cli_prof_on() && !vq.empty() && vq[0].has_property<sycl::property::queue::enable_profiling>();
+                    std::optional<sycl::event> vv_b0, vv_b1;
+                    if (vv_prof) vv_b0 = vq[0].ext_oneapi_submit_barrier();
                     video = decode_video_on_cards(vptrs, vcfg, outcomes[j].video_latents.data(), geom.latent_frames,
                                                   geom.latent_height, geom.latent_width, vae_group);
+                    if (vv_prof) {
+                        vv_b1 = vq[0].ext_oneapi_submit_barrier();
+                        vv_b1->wait_and_throw();
+                        try {
+                            const uint64_t ta = vv_b0->get_profiling_info<sycl::info::event_profiling::command_start>();
+                            const uint64_t tb = vv_b1->get_profiling_info<sycl::info::event_profiling::command_end>();
+                            if (tb >= ta) h3::minimax_h3_video_vae_dev_prof_add_total(static_cast<double>(tb - ta) * 1e-6);
+                        } catch (...) {}
+                    }
                     vvae_job_ms = ms_between(v0, Clock::now());
                 } catch (...) {
                     vae_group.record(std::current_exception());
@@ -1603,6 +1623,46 @@ JsonObject run(const Cli& cli, const std::vector<JobSpec>& jobs) {
         .flag("skip_te", cli.skip_te)
         .flag("skip_vae", cli.skip_vae)
         .raw("jobs", json_array(job_json, [](const std::string& s) { return s; }));
+
+    // Device-timestamp report: B70_PROF=1 only (B70_PROF=0 JSON and stderr are unchanged).
+    if (h3_cli_prof_on()) {
+        const h3::MinimaxH3DitDevProf dit = h3::minimax_h3_dit_dev_prof_snapshot();
+        const h3::MinimaxH3VideoVaeDevProf vv = h3::minimax_h3_video_vae_dev_prof_snapshot();
+        const h3::MinimaxH3AudioVaeDevProf av = h3::minimax_h3_audio_vae_dev_prof_snapshot();
+        const double te_dev = h3::minimax_h3_te_dev_prof_snapshot_ms();
+        const double nsteps = static_cast<double>(dit.steps ? dit.steps : 1);
+        if (dit.steps > 0 || dit.incomplete_steps > 0) {
+            std::fprintf(stderr,
+                         "[B70_PROF:minimax_h3_dit] steps=%llu incomplete_steps=%llu dev_ms_total=%.3f dev_ms_step=%.3f embed_ms=%.3f hop_ms=%.3f blocks_ms=%.3f final_layer_ms=%.3f\n",
+                         static_cast<unsigned long long>(dit.steps), static_cast<unsigned long long>(dit.incomplete_steps),
+                         dit.dev_ms_total, dit.dev_ms_total / nsteps,
+                         dit.embed_ms / nsteps, dit.hop_ms / nsteps, dit.blocks_ms / nsteps, dit.final_layer_ms / nsteps);
+        }
+        std::fprintf(stderr, "[B70_PROF:minimax_h3_video_vae] dev_ms_total=%.3f upload_pack_ms=%.3f blocks_ms=%.3f norm_out_proj_download_ms=%.3f decodes=%llu\n",
+                     vv.dev_ms_total, vv.upload_pack_ms, vv.blocks_ms, vv.norm_out_proj_download_ms,
+                     static_cast<unsigned long long>(vv.decodes));
+        std::fprintf(stderr, "[B70_PROF:minimax_h3_audio_vae] dev_ms_total=%.3f decodes=%llu\n",
+                     av.dev_ms_total, static_cast<unsigned long long>(av.decodes));
+        if (te_dev > 0.0) std::fprintf(stderr, "[B70_PROF:minimax_h3_te] dev_ms_total=%.3f\n", te_dev);
+
+        receipt.raw("dev_prof", JsonObject()
+                                    .raw("minimax_h3_dit", JsonObject()
+                                                             .integer("steps", dit.steps)
+                                                             .integer("incomplete_steps", dit.incomplete_steps)
+                                                             .number("dev_ms_total", dit.dev_ms_total).number("dev_ms_step", dit.dev_ms_total / nsteps)
+                                                             .number("embed_ms", dit.embed_ms / nsteps).number("hop_ms", dit.hop_ms / nsteps)
+                                                             .number("blocks_ms", dit.blocks_ms / nsteps).number("final_layer_ms", dit.final_layer_ms / nsteps)
+                                                             .number("embed_total_ms", dit.embed_ms).number("hop_total_ms", dit.hop_ms)
+                                                             .number("blocks_total_ms", dit.blocks_ms).number("final_layer_total_ms", dit.final_layer_ms).text())
+                                    .raw("minimax_h3_video_vae", JsonObject()
+                                                                    .number("dev_ms_total", vv.dev_ms_total)
+                                                                    .number("upload_pack_ms", vv.upload_pack_ms).number("blocks_ms", vv.blocks_ms)
+                                                                    .number("norm_out_proj_download_ms", vv.norm_out_proj_download_ms)
+                                                                    .integer("decodes", vv.decodes).integer("tile_calls", vv.tile_calls).text())
+                                    .raw("minimax_h3_audio_vae", JsonObject().number("dev_ms_total", av.dev_ms_total)
+                                                                             .integer("decodes", av.decodes).text())
+                                    .raw("minimax_h3_te", JsonObject().number("dev_ms_total", te_dev).text()).text());
+    }
 
     std::cout << "ok total_ms=" << number_text(total_ms) << " dit_ms=" << number_text(dit_ms)
               << " vvae_ms=" << number_text(vvae_ms) << " avae_ms=" << number_text(avae_ms)

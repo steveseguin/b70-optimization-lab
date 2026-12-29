@@ -126,6 +126,15 @@ struct Graph {
     struct { Queue* bcs_q = nullptr; } offload_[1];
     struct { int32_t argmax[kVerifyMax]; } ranks[1]{};
     struct Comm { void reset_gpu_route_state() {} } *ep_comm = nullptr;
+    // B70_PROF=1 step spans, off here.
+    struct DevSpanStats {} dev_draft_;
+    struct DevSpanStep {
+        DevSpanStep(Graph&, DevSpanStats&) {}
+        void submit_end() {}
+        void stop() {}
+        void commit() {}
+    };
+    const bool dev_prof_ = false;
     struct Block { int il = 0, owner = 0, ratio = 2; bool kv_source = true; } blocks[1];
     struct { sycl::half ring_f16[kSwa]; } windows[1]{};
     sycl::half saved[kLinearVerifyMax - 1]{};

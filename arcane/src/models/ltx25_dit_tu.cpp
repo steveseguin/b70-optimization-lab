@@ -7,6 +7,18 @@ namespace b70::ltx25 {
 
 #ifndef B70_SHARED_HOST_ONLY
 
+// Cached B70_PROF reader (1/true/yes/on case-insensitive, default false). Sole cached LTX env reader definition.
+bool ltx25_dev_prof_enabled() noexcept {
+    static const bool on = []() {
+        const char* v = std::getenv("B70_PROF");
+        if (!v || !*v) return false;
+        std::string s(v);
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s == "1" || s == "true" || s == "yes" || s == "on";
+    }();
+    return on;
+}
+
 namespace {
 
 uint64_t free_memory(const sycl::device& d) {
@@ -18,10 +30,13 @@ public:
     DitBackend(const std::string& path, const std::vector<sycl::device>& devices, const Ltx25ModelLimits& limits, const Ltx25PipelineOptions& options)
         : loaded_(std::make_unique<Loaded>()) {
         const sycl::async_handler handler = make_ltx25_async_handler(loaded_->async_latch);
+        const sycl::property_list q_props = ltx25_dev_prof_enabled()
+            ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+            : sycl::property_list{sycl::property::queue::in_order{}};
         for (const sycl::device& d : devices) bytes_.push_back(free_memory(d));
         for (const sycl::device& d : devices) {
             sycl::context ctx(d, handler);
-            loaded_->queues.emplace_back(ctx, d, handler, sycl::property::queue::in_order{});
+            loaded_->queues.emplace_back(ctx, d, handler, q_props);
         }
         loaded_->post_free.armed = true;
         const SingleSafetensorsFile file(path);         // only the constructor below reads it
@@ -51,8 +66,56 @@ public:
         Ltx25PipelineModel& m = model();
         loaded_->async_latch->throw_if_failed("dit forward entry");
         const std::span<const float> one(&sigma, 1);
-        m.forward(v_lat, a_lat, {one, one}, v_vel, a_vel);
+        const Ltx25StepTiming& st = m.forward(v_lat, a_lat, {one, one}, v_vel, a_vel);
         loaded_->async_latch->throw_if_failed("dit forward");
+        if (prof_on_) {
+            if (st.dev_total_ms > 0.0 && st.dev_incomplete_steps == 0) {
+                ++prof_steps_;
+                const size_t idx = prof_stage_ ? 1u : 0u;
+                prof_total_ms_ += st.dev_total_ms;
+                prof_stage_ms_[idx] += st.dev_total_ms;
+                prof_prepare_ms_ += st.dev_prepare_ms;
+                prof_hop_ms_ += st.dev_hop_ms + st.dev_broadcast_ms;
+                prof_output_ms_ += st.dev_output_ms;
+                prof_self_attn_ms_ += st.dev_self_attn_ms;
+                prof_text_attn_ms_ += st.dev_text_attn_ms;
+                prof_cross_attn_ms_ += st.dev_cross_attn_ms;
+                prof_ffn_ms_ += st.dev_ffn_ms;
+            } else {
+                ++prof_incomplete_steps_;
+            }
+        }
+    }
+
+    void dev_prof_dit_stage(int stage) override {
+        prof_on_ = ltx25_dev_prof_enabled();
+        if (stage == 0) {
+            prof_steps_ = 0;
+            prof_incomplete_steps_ = 0;
+            prof_total_ms_ = prof_stage_ms_[0] = prof_stage_ms_[1] = 0.0;
+            prof_prepare_ms_ = prof_hop_ms_ = prof_output_ms_ = 0.0;
+            prof_self_attn_ms_ = prof_text_attn_ms_ = prof_cross_attn_ms_ = prof_ffn_ms_ = 0.0;
+        }
+        prof_stage_ = stage == 1 ? 1 : 0;
+    }
+
+    Ltx25E2eDevProf dev_prof_dit_snapshot() const override {
+        Ltx25E2eDevProf out;
+        out.enabled = prof_on_;
+        out.dit_steps = prof_steps_;
+        out.dit_incomplete_steps = prof_incomplete_steps_;
+        out.dit_dev_ms_total = prof_total_ms_;
+        out.dit_stage_a_ms = prof_stage_ms_[0];
+        out.dit_stage_b_ms = prof_stage_ms_[1];
+        const double n = static_cast<double>(prof_steps_ ? prof_steps_ : 1);
+        out.prepare_ms = prof_prepare_ms_ / n;
+        out.self_attn_ms = prof_self_attn_ms_ / n;
+        out.text_attn_ms = prof_text_attn_ms_ / n;
+        out.cross_attn_ms = prof_cross_attn_ms_ / n;
+        out.ffn_ms = prof_ffn_ms_ / n;
+        out.hop_ms = prof_hop_ms_ / n;
+        out.output_ms = prof_output_ms_ / n;
+        return out;
     }
 
     void unload() override {
@@ -89,6 +152,13 @@ private:
     }
     std::unique_ptr<Loaded> loaded_;
     std::vector<uint64_t> bytes_;
+    bool prof_on_ = ltx25_dev_prof_enabled();
+    int prof_stage_ = 0;
+    uint64_t prof_steps_ = 0;
+    uint64_t prof_incomplete_steps_ = 0;
+    double prof_total_ms_ = 0.0, prof_stage_ms_[2] = {0.0, 0.0};
+    double prof_prepare_ms_ = 0.0, prof_hop_ms_ = 0.0, prof_output_ms_ = 0.0;
+    double prof_self_attn_ms_ = 0.0, prof_text_attn_ms_ = 0.0, prof_cross_attn_ms_ = 0.0, prof_ffn_ms_ = 0.0;
 };
 
 } // namespace

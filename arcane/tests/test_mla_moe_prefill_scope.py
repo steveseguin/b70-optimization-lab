@@ -37,7 +37,7 @@ def main():
         + "\n}"
     )
     exact = extract(attention, r"const bool exact2\s*=[^;]+;")
-    assert attention.count("exact2, head_gemm_xmx)") == 2
+    assert attention.count("exact2, head_gemm_xmx, prof_.step ? ::b70::prof_emit : nullptr)") == 2
     assert attention.count("launch_mla_absorbed_prefill_dpas(") == 1
     verify = extract(forward, r"const bool verify\s*=[^;]+;")
     scope = extract(forward, r"VerifyScope scope\([^;]+;")

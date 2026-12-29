@@ -993,8 +993,8 @@ public:
             q.memcpy(hmap, padded.data(), padded.size() * sizeof(int32_t));
             q.wait_and_throw();   // a queue wait: rank queues may discard events
             for (const TileRun& r : runs)
-                q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(r.end - r.first) * (E / 256) * 64, 64),
-                               detail::GatherCompactQ6K{tg.head, hmap, hsub, static_cast<size_t>(r.first)});
+                prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(r.end - r.first) * (E / 256) * 64, 64),
+                                         detail::GatherCompactQ6K{tg.head, hmap, hsub, static_cast<size_t>(r.first)}));
             q.wait_and_throw();
             last_prep.launches = static_cast<int>(runs.size());
             shortlist = std::move(hs);
@@ -1027,8 +1027,8 @@ public:
             dev_tail_padded.clear();
             q.memcpy(hmap, full_map.data(), full_map.size() * sizeof(int32_t));
             q.wait_and_throw();
-            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(next_vh / 16) * (E / 256) * 64, 64),
-                           detail::GatherCompactQ6K{tg.head, hmap, hsub, 0});
+            prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(next_vh / 16) * (E / 256) * 64, 64),
+                                     detail::GatherCompactQ6K{tg.head, hmap, hsub, 0}));
             q.wait_and_throw();
             prefix_ready = true;
             tail_valid = true;
@@ -1072,8 +1072,8 @@ public:
             q.memcpy(hmap + base_vh, tail_padded.data(), tail_padded.size() * sizeof(int32_t));
             q.wait_and_throw();
             for (const TileRun& r : runs)
-                q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(r.end - r.first) * (E / 256) * 64, 64),
-                               detail::GatherCompactQ6K{tg.head, hmap, hsub, static_cast<size_t>(base_vh / 16) + r.first});
+                prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(r.end - r.first) * (E / 256) * 64, 64),
+                                         detail::GatherCompactQ6K{tg.head, hmap, hsub, static_cast<size_t>(base_vh / 16) + r.first}));
             q.wait_and_throw();
             dev_tail_padded = std::move(tail_padded);
         } else {
@@ -1115,22 +1115,22 @@ public:
         const df2_attn::Plan plan = df2_attn::plan_for(nk, ATTN_NCH_CAP);
         ProfAccum* acc = prof_sub_sink().acc;
         {
-            ScopedProfSink s_l0(acc, "drafter norm+conv");
+            ScopedProfSink s_l0(acc, "drafter_norm_conv");
             rms(x, layers[0].attn_norm, hh, B, q4_half());
         }
         for (int l = 0; l < NL; ++l) {
             const Layer& L = layers[l];
-            ScopedProfSink s0(acc, "drafter norm+conv");
+            ScopedProfSink s0(acc, "drafter_norm_conv");
             conv_projection(L.attn_cproj);
             conv0(hh, L.attn_base, q8_mode ? xc : nullptr, q4_half());
-            ScopedProfSink s1(acc, "drafter qkv");
+            ScopedProfSink s1(acc, "drafter_qkv");
 #ifndef B70_XE_LPG
             if (planar_q4)
                 fast::launch<fast::Kind::Qkv>(q, {L.wq.plane, L.wk.plane, L.wv.plane, half_x, nullptr, qb, kb, vb, nullptr});
             else
 #endif
                 mm_jobs({job(L.wq, xc, qb), job(L.wk, xc, kb), job(L.wv, xc, vb)}, E, B, true, true);
-            ScopedProfSink s2(acc, "drafter attention");
+            ScopedProfSink s2(acc, "drafter_attention");
             submit_hd(static_cast<size_t>(B) * (HQ + HKV), [&](sycl::handler& h, sycl::nd_range<1> nr) {
                 sycl::local_accessor<float, 1> slm(HD / SG + HD, h);
                 h.parallel_for(nr, detail::QkNormRopeK{qb, kb, L.q_norm, L.k_norm, inv_freq, P0, slm});
@@ -1150,20 +1150,20 @@ public:
                 prof_emit(ev_span);
                 if (launches > 1) prof_emit(ev_comb);
             }
-            ScopedProfSink s3(acc, "drafter wo");
+            ScopedProfSink s3(acc, "drafter_wo");
 #ifndef B70_XE_LPG
             if (planar_q4)
                 fast::launch<fast::Kind::Out>(q, {L.wo.plane, nullptr, nullptr, nullptr, ah, ao, nullptr, nullptr, nullptr});
             else
 #endif
                 mm(L.wo, ah, B, ao);
-            ScopedProfSink s4(acc, "drafter norm+conv");
+            ScopedProfSink s4(acc, "drafter_norm_conv");
             conv_res_norm(ao, L.attn_base, L.ffn_norm, hh, q4_half());
             conv_projection(L.ffn_cproj);
             // Fused SiLU writes half_x for down. Feed it from the idle parts
             // buffer so no work-group overwrites another group's input.
             conv0(hh, L.ffn_base, q8_mode ? xc : nullptr, planar_q4 ? parts : q4_half());
-            ScopedProfSink s5(acc, "drafter gate/up");
+            ScopedProfSink s5(acc, "drafter_gate_up");
 #ifndef B70_XE_LPG
             if (planar_q4) {
                 fast::launch<fast::Kind::GateUp>(q, {L.gate.plane, L.up.plane, nullptr, parts, nullptr,
@@ -1175,17 +1175,17 @@ public:
                 prof_emit(q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * F, 256),
                                          detail::SiluMulK{gt, up, q8_mode ? gt : nullptr, q4_half()}));
             }
-            ScopedProfSink s6(acc, "drafter down");
+            ScopedProfSink s6(acc, "drafter_down");
             mm(L.down, gt, B, ao, true);
             if (l + 1 < NL) {
-                ScopedProfSink s7(acc, "drafter norm+conv");
+                ScopedProfSink s7(acc, "drafter_norm_conv");
                 conv_res_norm(ao, L.ffn_base, layers[l + 1].attn_norm, hh, q4_half());
             } else {
-                ScopedProfSink s7(acc, "drafter head");
+                ScopedProfSink s7(acc, "drafter_head");
                 conv_res_norm_parts(ao, L.ffn_base, out_norm, y + E, parts, n);
             }
         }
-        ScopedProfSink s8(acc, "drafter head");
+        ScopedProfSink s8(acc, "drafter_head");
         const float* yd = y + E;   // slots 1..n
         {   // ConvResNormK<true> already split the shared head/selector input.
             inkling_ops::ProjectionList projections{};
@@ -1195,7 +1195,7 @@ public:
             projections.n = 2;
             inkling_ops::dense_detail::compact_rows(q, projections, n, E, true);
         }
-        ScopedProfSink s9(acc, "drafter select");
+        ScopedProfSink s9(acc, "drafter_select");
         {
             const int scan_n = layout_is_split ? Vs_scan : Vs;
             const int span = 1 + (scan_n - 1) / TOPK_AG;

@@ -496,19 +496,21 @@ private:
         }
         project(q, l.wq, q_input, rk.q_raw, M);
         project(q, l.wkv, rk.norm, rk.kv, M);
-        prof.span("q_absorb");   // the MLA kernels do not report events: time them between barriers
+        prof.next("q_absorb");
         require_launch(mla::launch_mla_head_gemv(q, l.wk_b_q8, l.wk_b, rk.q_raw, rk.q_absorbed,
                        M, heads, latent, nope, heads * qk, qk, heads * kv_width, kv_width,
-                       exact2, head_gemm_xmx), "Q absorption");
-        prof.span("rope_kv");
+                       exact2, head_gemm_xmx, prof_.step ? ::b70::prof_emit : nullptr), "Q absorption");
+        prof.next("rope_kv");
         require_launch(mla::launch_mla_rope_kv_write(q, rk.q_raw, rk.q_absorbed, rk.kv, rk.kv + latent,
                        fmt, l.kv_f16, l.kv_q8, l.kv_sc, M, heads, latent, rope, pos0, yarn,
                        kv_width, latent, kv_width, kv_width, kv_width, scale_width, l.kv_norm, cfg.rms_eps,
-                       nullptr, 0u, nullptr, nullptr, qk, nope), "RoPE and latent KV write");
-        prof.span("attention");
+                       nullptr, 0u, nullptr, nullptr, qk, nope,
+                       prof_.step ? ::b70::prof_emit : nullptr), "RoPE and latent KV write");
+        prof.next("attention");
         if (use_prefill_dpas) {
             require_launch(mla::launch_mla_absorbed_prefill_dpas(q, rk.q_absorbed, fmt,
-                           l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat, M, pos0, heads, cfg.mla_attn_scale, exact2),
+                           l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat, M, pos0, heads, cfg.mla_attn_scale, exact2,
+                           prof_.step ? ::b70::prof_emit : nullptr),
                            "latent prefill attention");
         } else {
             for (int off = 0; off < M;) {
@@ -521,15 +523,15 @@ private:
                 require_launch(mla::launch_mla_absorbed_decode(q, rk.q_absorbed + head_offset * kv_width,
                                fmt, l.kv_f16, l.kv_q8, l.kv_sc, rk.o_lat + head_offset * latent,
                                step, pos0 + off, heads, latent, rope, cfg.mla_attn_scale, kv_width, scale_width,
-                               rk.attn_scratch, scratch_floats, allow_dpas),
+                               rk.attn_scratch, scratch_floats, allow_dpas, prof_.step ? ::b70::prof_emit : nullptr),
                                "latent attention");
                 off += step;
             }
         }
-        prof.span("v_proj");
+        prof.next("v_proj");
         require_launch(mla::launch_mla_head_gemv(q, l.wv_b_q8, l.wv_b, rk.o_lat, rk.o_v, M, heads,
                        value, latent, heads * latent, latent, heads * value, value,
-                       exact2, head_gemm_xmx), "value projection");
+                       exact2, head_gemm_xmx, prof_.step ? ::b70::prof_emit : nullptr), "value projection");
         prof.next("wo", l.wo.nbytes);
         project(q, l.wo, rk.o_v, tp == 1 ? rk.x : rk.partial, M, tp == 1);
     }
@@ -552,10 +554,11 @@ private:
             const int top = active_moe_top_k(), local = cfg.expert_count / tp;
             prof.next("moe_router", l.router.nbytes);
             project(q, l.router, rk.norm, rk.router_logits, M);
-            prof.span("moe_route");
+            prof.next("moe_route");
             require_launch(mla::launch_mla_moe_route(q, rk.router_logits, M, cfg.expert_count, top,
                            static_cast<mla::MlaMoeGatingFunc>(cfg.expert_gating_func), cfg.expert_weights_norm,
-                           cfg.expert_weights_scale, rk.ids, rk.wts, l.bias), "expert routing");
+                           cfg.expert_weights_scale, rk.ids, rk.wts, l.bias,
+                           nullptr, 6.103515625e-5f, prof_.step ? ::b70::prof_emit : nullptr), "expert routing");
             prof.next("moe_ffn_xmx");   // prof_set_sub_phase() may split it into moe_gate_up and moe_down
             for (int off = 0; off < M;) {
                 const int n = verify_chunk_cap(M - off, kVerifyChunkMax);

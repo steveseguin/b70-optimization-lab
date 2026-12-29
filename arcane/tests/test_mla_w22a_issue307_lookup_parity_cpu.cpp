@@ -32,20 +32,21 @@ struct Row {
     bool verify, prefill, allow_dpas, use_dpas;
     bool operator==(const Row&) const = default;
 };
+namespace b70 { inline void prof_emit() {} }   // passed on by the graph, never called here
 namespace mla {
 enum class MlaKvFormat { FP16, Q8_0 };
 static std::vector<Row> rows;
 bool launch_mla_head_gemv(auto&&...) { return true; }
 bool launch_mla_rope_kv_write(auto&&...) { return true; }
 bool launch_mla_absorbed_prefill_dpas(sycl::queue& q, float*, MlaKvFormat, auto, auto, auto, float*,
-                                      int M, int pos, int, float, bool) {
+                                      int M, int pos, int, float, bool, auto) {
     if (!q.id)
         for (int i = 0; i < M; ++i) rows.push_back({pos+i, verify_mode_on(), true, false, false});
     return true;
 }
 bool launch_mla_absorbed_decode(sycl::queue& q, const float* Q, MlaKvFormat kv_fmt,
         const sycl::half* kv_lat_f16, const int8_t* kv_lat_q8, sycl::half*, float*, int M, int pos,
-        int, int, int, float, int kv_stride, int, float*, size_t, bool allow_dpas) {
+        int, int, int, float, int kv_stride, int, float*, size_t, bool allow_dpas, auto) {
 #include "dpas.inc"
     for (int i = 0; i < M; ++i) {
         assert(detail::mla_split_block_size(pos+1) == detail::mla_split_block_size(pos+i+1));

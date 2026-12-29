@@ -19,8 +19,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -263,8 +265,65 @@ struct Ltx25E2eVideoTimings {
     double upload_ms = 0.0, context_ms = 0.0, diffusion_ms = 0.0, download_ms = 0.0;
 };
 
+// Cached B70_PROF gate defined in ltx25_dit_tu.cpp (zero getenv tokens in this header).
+bool ltx25_dev_prof_enabled() noexcept;
+
+// Shared video-VAE device stage sums type. Decode writes into a per-backend instance supplied through a thread-local
+// scoped target when AuxBackend calls decode (so concurrent backends never mix stage sums); the process-wide fallback
+// remains only for direct standalone runner users that do not install a target.
+namespace detail {
+struct Ltx25VaeDevStageSums {
+    std::atomic<double> upload{0.0}, context{0.0}, diffusion{0.0}, download{0.0};
+};
+} // namespace detail
+
+inline thread_local detail::Ltx25VaeDevStageSums* ltx25_vae_dev_stage_tls_target = nullptr;
+
+struct Ltx25VaeDevStageScope {
+    detail::Ltx25VaeDevStageSums* prev = nullptr;
+    explicit Ltx25VaeDevStageScope(detail::Ltx25VaeDevStageSums* s) noexcept : prev(ltx25_vae_dev_stage_tls_target) {
+        ltx25_vae_dev_stage_tls_target = s;
+    }
+    ~Ltx25VaeDevStageScope() { ltx25_vae_dev_stage_tls_target = prev; }
+    Ltx25VaeDevStageScope(const Ltx25VaeDevStageScope&) = delete;
+    Ltx25VaeDevStageScope& operator=(const Ltx25VaeDevStageScope&) = delete;
+};
+
+inline detail::Ltx25VaeDevStageSums& ltx25_video_vae_dev_stage_sums() {
+    static detail::Ltx25VaeDevStageSums s;
+    return s;
+}
+
+inline detail::Ltx25VaeDevStageSums& ltx25_video_vae_active_stage_sums() {
+    return ltx25_vae_dev_stage_tls_target ? *ltx25_vae_dev_stage_tls_target : ltx25_video_vae_dev_stage_sums();
+}
+
+struct Ltx25VaeDevStageSnapshot {
+    double upload_ms = 0.0, context_ms = 0.0, diffusion_ms = 0.0, download_ms = 0.0;
+};
+
+inline Ltx25VaeDevStageSnapshot ltx25_video_vae_dev_stage_snapshot() {
+    auto& s = ltx25_video_vae_active_stage_sums();
+    return {s.upload.load(std::memory_order_relaxed), s.context.load(std::memory_order_relaxed),
+            s.diffusion.load(std::memory_order_relaxed), s.download.load(std::memory_order_relaxed)};
+}
+
 struct Ltx25E2eAudioTimings {
     double decoder_ms = 0.0, vocoder_ms = 0.0, bwe_ms = 0.0;
+};
+
+// Device-timestamp spans (B70_PROF=1 only; plain host PODs so this header stays SYCL- and env-free).
+// enabled stays false when B70_PROF=0 and nothing is printed or added to receipts.
+struct Ltx25E2eDevProf {
+    bool enabled = false;
+    uint64_t dit_steps = 0;
+    uint64_t dit_incomplete_steps = 0;                          // steps with any missing constituent device timestamp
+    double dit_dev_ms_total = 0.0, dit_dev_ms_step = 0.0;
+    double dit_stage_a_ms = 0.0, dit_stage_b_ms = 0.0;               // stage A / stage B device-span sums (ms)
+    double prepare_ms = 0.0, self_attn_ms = 0.0, text_attn_ms = 0.0, cross_attn_ms = 0.0, ffn_ms = 0.0, hop_ms = 0.0, output_ms = 0.0;
+    double video_vae_ms = 0.0, video_upload_ms = 0.0, video_context_ms = 0.0, video_diffusion_ms = 0.0, video_download_ms = 0.0;
+    double audio_vae_ms = 0.0;
+    double te_dev_ms = 0.0;                                         // text encoder only: never mixed into DiT/VAE
 };
 
 struct Ltx25E2eTimings {
@@ -276,6 +335,7 @@ struct Ltx25E2eTimings {
     double export_ms = 0.0;                                             // for the caller to fill in
     Ltx25E2eVideoTimings video_detail;                                  // decode_video() breakdown
     Ltx25E2eAudioTimings audio_detail;                                  // full decode_audio() breakdown (independent of overlap)
+    Ltx25E2eDevProf dev_prof;                                           // populated by backends only when B70_PROF=1
 };
 
 struct Ltx25E2eResult {
@@ -414,6 +474,8 @@ class Ltx25TextBackend {
 public:
     virtual ~Ltx25TextBackend() = default;
     virtual Ltx25EncodedPrompt encode(const std::vector<int>& tokens) = 0;          // BOS + text, no padding
+    virtual double dev_prof_te_ms() const { return 0.0; }                            // B70_PROF=1 device span sum, else 0
+    virtual void dev_prof_reset() {}                                                 // per-generation reset on caller thread
     virtual void unload() {}
     virtual std::vector<uint64_t> device_bytes() const { return {}; }               // per card
 };
@@ -431,6 +493,9 @@ public:
     virtual void set_clip(const Ltx25E2eClip& clip) = 0;
     virtual void forward(std::span<const float> v_lat, std::span<const float> a_lat, float sigma, std::span<float> v_vel, std::span<float> a_vel) = 0;
     virtual Ltx25E2eL0GemmStats l0_gemm_stats() const { return {}; }
+    // stage 0 = Stage A (resets per-run accumulators), stage 1 = Stage B. No-ops unless B70_PROF=1.
+    virtual void dev_prof_dit_stage(int) {}
+    virtual Ltx25E2eDevProf dev_prof_dit_snapshot() const { return {}; }
     virtual void unload() {}
     virtual std::vector<uint64_t> device_bytes() const { return {}; }               // per card
 };
@@ -451,6 +516,9 @@ public:
                              Ltx25E2eAudioTimings* timings = nullptr) = 0;
     // True when decode_video() and decode_audio() execute on independent devices/queues and may run concurrently.
     virtual bool can_overlap_video_audio() const { return false; }
+    virtual Ltx25E2eDevProf dev_prof_video_vae_snapshot() const { return {}; }
+    virtual Ltx25E2eDevProf dev_prof_audio_vae_snapshot() const { return {}; }
+    virtual void dev_prof_reset() {}                                                 // per-generation reset before VAE threads
     virtual void unload() {}
     virtual uint64_t device_bytes() const { return 0; }
 };
@@ -528,6 +596,10 @@ inline Ltx25E2eResult run_ltx25_e2e(Ltx25TextBackend& text, Ltx25DitBackend& dit
     if (tokens.empty()) throw std::invalid_argument("LTX 2.5: the prompt has no tokens");
     if (aux.video_in_channels() != cfg.video_channels) throw std::invalid_argument("LTX 2.5: the video VAE has another number of latent channels");
 
+    // Reset per-generation profiling accumulators on every generation (TE, Video VAE, Audio VAE; DiT resets at stage 0).
+    text.dev_prof_reset();
+    aux.dev_prof_reset();
+
     const Ltx25E2eNoiseOverrides none;
     const Ltx25E2eNoiseOverrides& custom = overrides ? *overrides : none;
     const Ltx25E2eNoise generator(cfg.seed);
@@ -580,6 +652,7 @@ inline Ltx25E2eResult run_ltx25_e2e(Ltx25TextBackend& text, Ltx25DitBackend& dit
     init_noise(custom.stage_a_init, Stream::StageAInit, r.video_latent_a, r.audio_latent_a);
     dit.set_clip(cfg.clip_a());
     if (check_cancel) check_cancel();
+    dit.dev_prof_dit_stage(0);
     detail::e2e_denoise(dit, r.video_latent_a, r.audio_latent_a, SIGMAS_A, cfg, step_noise(custom.stage_a_step, Stream::StageAStep), check_cancel);
     require_finite(r.video_latent_a, "the stage A video latent");
     require_finite(r.audio_latent_a, "the stage A audio latent");
@@ -631,6 +704,7 @@ inline Ltx25E2eResult run_ltx25_e2e(Ltx25TextBackend& text, Ltx25DitBackend& dit
 
     dit.set_clip(cfg.clip_b());
     if (check_cancel) check_cancel();
+    dit.dev_prof_dit_stage(1);
     detail::e2e_denoise(dit, r.video_latent_b, r.audio_latent_b, SIGMAS_B, cfg, step_noise(custom.stage_b_step, Stream::StageBStep), check_cancel);
     require_finite(r.video_latent_b, "the stage B video latent");
     require_finite(r.audio_latent_b, "the stage B audio latent");
@@ -698,6 +772,47 @@ inline Ltx25E2eResult run_ltx25_e2e(Ltx25TextBackend& text, Ltx25DitBackend& dit
     require_finite(r.audio_48k, "the audio");
     lap(t.audio_vae_ms);
     r.audio_overlapped = audio_started;
+
+    // Device-timestamp snapshots (zero-initialized defaults from every non-profiling backend).
+    const Ltx25E2eDevProf dp = dit.dev_prof_dit_snapshot();
+    const Ltx25E2eDevProf vp = aux.dev_prof_video_vae_snapshot();
+    const Ltx25E2eDevProf ap = aux.dev_prof_audio_vae_snapshot();
+    Ltx25E2eDevProf& out_p = t.dev_prof;
+    out_p.dit_steps = dp.dit_steps;
+    out_p.dit_incomplete_steps = dp.dit_incomplete_steps;
+    out_p.dit_dev_ms_total = dp.dit_dev_ms_total;
+    out_p.dit_dev_ms_step = dp.dit_steps ? dp.dit_dev_ms_total / static_cast<double>(dp.dit_steps) : 0.0;
+    out_p.dit_stage_a_ms = dp.dit_stage_a_ms;
+    out_p.dit_stage_b_ms = dp.dit_stage_b_ms;
+    out_p.prepare_ms = dp.prepare_ms;
+    out_p.self_attn_ms = dp.self_attn_ms;
+    out_p.text_attn_ms = dp.text_attn_ms;
+    out_p.cross_attn_ms = dp.cross_attn_ms;
+    out_p.ffn_ms = dp.ffn_ms;
+    out_p.hop_ms = dp.hop_ms;
+    out_p.output_ms = dp.output_ms;
+    out_p.video_vae_ms = vp.video_vae_ms;
+    out_p.video_upload_ms = vp.video_upload_ms;
+    out_p.video_context_ms = vp.video_context_ms;
+    out_p.video_diffusion_ms = vp.video_diffusion_ms;
+    out_p.video_download_ms = vp.video_download_ms;
+    out_p.audio_vae_ms = ap.audio_vae_ms;
+    out_p.te_dev_ms = text.dev_prof_te_ms();
+    out_p.enabled = dp.enabled || vp.enabled || ap.enabled;
+    if (out_p.enabled) {
+        if (out_p.dit_steps > 0 || out_p.dit_incomplete_steps > 0) {
+            std::fprintf(stderr,
+                         "[B70_PROF:ltx25_dit] steps=%llu incomplete_steps=%llu dev_ms_total=%.3f dev_ms_step=%.3f prepare_ms=%.3f self_attn_ms=%.3f text_attn_ms=%.3f cross_attn_ms=%.3f ffn_ms=%.3f hop_ms=%.3f output_ms=%.3f stage_a_dev_ms_total=%.3f stage_b_dev_ms_total=%.3f\n",
+                         static_cast<unsigned long long>(out_p.dit_steps), static_cast<unsigned long long>(out_p.dit_incomplete_steps),
+                         out_p.dit_dev_ms_total, out_p.dit_dev_ms_step,
+                         out_p.prepare_ms, out_p.self_attn_ms, out_p.text_attn_ms, out_p.cross_attn_ms, out_p.ffn_ms, out_p.hop_ms, out_p.output_ms,
+                         out_p.dit_stage_a_ms, out_p.dit_stage_b_ms);
+        }
+        std::fprintf(stderr, "[B70_PROF:ltx25_video_vae] dev_ms_total=%.3f upload_ms=%.3f context_ms=%.3f diffusion_ms=%.3f download_ms=%.3f\n",
+                     out_p.video_vae_ms, out_p.video_upload_ms, out_p.video_context_ms, out_p.video_diffusion_ms, out_p.video_download_ms);
+        std::fprintf(stderr, "[B70_PROF:ltx25_audio_vae] dev_ms_total=%.3f\n", out_p.audio_vae_ms);
+        if (out_p.te_dev_ms > 0.0) std::fprintf(stderr, "[B70_PROF:ltx25_te] dev_ms_total=%.3f\n", out_p.te_dev_ms);
+    }
     return r;
 }
 

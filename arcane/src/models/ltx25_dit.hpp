@@ -23,7 +23,10 @@
 //   dtypes     the six tables are stored F32 and cast to BF16 before use, everything else is BF16.
 // Not supported: attention masks, guide tokens, the STG value passthrough, and batches of more than one clip.
 
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <stdexcept>
 #include "kernels/video/xe2_video_l0_gemm.hpp"
 #include "kernels/video/xe2_video_ops.hpp"
 #include "ltx25_loader.hpp"
@@ -31,6 +34,9 @@
 namespace b70::ltx25 {
 
 namespace vid = b70::kernels::video;
+
+// Cached B70_PROF gate (1/true/yes/on, case-insensitive, default false). Defined in ltx25_dit_tu.cpp; no env reads here.
+bool ltx25_dev_prof_enabled() noexcept;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Config
@@ -540,6 +546,25 @@ inline void check_ltx25_inputs(const Ltx25AvBlockInputs& in) {
     if (in.video_to_audio) time(in.a_cross_gate, in.a_tokens, "a_cross_gate does not cover the audio tokens");
 }
 
+// Per-card device-time accumulators for one block-runner pass (zeroed per run; null when B70_PROF=0).
+struct Ltx25BlockDevProf {
+    double self_attn_ms = 0.0, text_attn_ms = 0.0, cross_attn_ms = 0.0, ffn_ms = 0.0;
+    uint64_t incomplete_steps = 0;              // missing/invalid constituent device timestamps in this pass
+};
+
+// Generic no-op fallbacks so CPU references and custom test Ops never need profiling methods.
+template <class Ops>
+auto ltx25_block_prof_begin(Ops& ops, double Ltx25BlockDevProf::*slot) {
+    if constexpr (requires { ops.prof_begin(slot); }) return ops.prof_begin(slot);
+    else return 0;
+}
+
+template <class Ops, class Span>
+void ltx25_block_prof_end(Ops& ops, Span& span) {
+    if constexpr (requires { ops.prof_end(span); }) { ops.prof_end(span); }
+    else { (void)ops; (void)span; }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The block. Ops runs each step in order; the CPU reference and the card execute exactly this sequence.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -579,21 +604,26 @@ void run_ltx25_av_block(Ops& ops, const Ltx25AvBlockConfig& c, const Ltx25AvBloc
     };
     const auto self_attention = [&](uint16_t* x, uint16_t* norm, int m, int dim, const Site& site, const uint16_t* table,
                                     const Ltx25Timestep& t) {
+        auto prof_s = ltx25_block_prof_begin(ops, &Ltx25BlockDevProf::self_attn_ms);
         ops.adaln(x, norm, ada(table, 1, t, 1, 9, dim), ada(table, 0, t, 0, 9, dim), m, dim, c.ada_eps, true);
         attend(site, norm, m, dim, norm, m, dim);
         ops.residual(x, norm, ada(table, 2, t, 2, 9, dim), m, dim, false);
+        ltx25_block_prof_end(ops, prof_s);
     };
     const auto text_attention = [&](uint16_t* x, uint16_t* norm, int m, int dim, const uint16_t* context, int n, int context_dim,
                                     const Site& site, const uint16_t* table, const Ltx25Timestep& t, const uint16_t* prompt_table,
                                     const Ltx25Timestep& prompt) {
+        auto prof_s = ltx25_block_prof_begin(ops, &Ltx25BlockDevProf::text_attn_ms);
         ops.adaln(x, norm, ada(table, 7, t, 7, 9, dim), ada(table, 6, t, 6, 9, dim), m, dim, c.ada_eps, true);
         ops.adaln(context, s.context, ada(prompt_table, 1, prompt, 1, 2, context_dim), ada(prompt_table, 0, prompt, 0, 2, context_dim),
                   n, context_dim, c.ada_eps, false);
         attend(site, norm, m, dim, s.context, n, context_dim);
         ops.residual(x, norm, ada(table, 8, t, 8, 9, dim), m, dim, true);
+        ltx25_block_prof_end(ops, prof_s);
     };
     const auto feed_forward = [&](uint16_t* x, uint16_t* norm, int m, int dim, int hidden, const Ltx25Linear& up, vid::WeightLayout up_layout,
                                   const Ltx25Linear& down, const uint16_t* table, const Ltx25Timestep& t) {
+        auto prof_s = ltx25_block_prof_begin(ops, &Ltx25BlockDevProf::ffn_ms);
         ops.adaln(x, norm, ada(table, 4, t, 4, 9, dim), ada(table, 3, t, 3, 9, dim), m, dim, c.ada_eps, true);
         for (int first = 0; first < m; first += s.ff_rows) {
             const int rows = std::min(s.ff_rows, m - first);
@@ -602,6 +632,7 @@ void run_ltx25_av_block(Ops& ops, const Ltx25AvBlockConfig& c, const Ltx25AvBloc
             gemm(s.ff, down, part, rows, dim, hidden, vid::Activation::None);
         }
         ops.residual(x, norm, ada(table, 5, t, 5, 9, dim), m, dim, false);
+        ltx25_block_prof_end(ops, prof_s);
     };
 
     const bool audio = in.a_tokens > 0;
@@ -623,6 +654,7 @@ void run_ltx25_av_block(Ops& ops, const Ltx25AvBlockConfig& c, const Ltx25AvBloc
             ops.adaln(in.ax, s.a_norm, ada(w.ca_audio_table, first, in.a_cross, first, 4, A),
                       ada(w.ca_audio_table, first + 1, in.a_cross, first + 1, 4, A), ma, A, c.ada_eps, true);
         };
+        auto prof_cs = ltx25_block_prof_begin(ops, &Ltx25BlockDevProf::cross_attn_ms);
         if (in.audio_to_video) {
             modulate_pair(0);
             attend({w.audio_to_video, c.a_heads, c.a_head_dim, &rope.v_cross, &rope.a_cross}, s.v_norm, mv, V, s.a_norm, ma, A);
@@ -633,6 +665,7 @@ void run_ltx25_av_block(Ops& ops, const Ltx25AvBlockConfig& c, const Ltx25AvBloc
             attend({w.video_to_audio, c.a_heads, c.a_head_dim, &rope.a_cross, &rope.v_cross}, s.a_norm, ma, A, s.v_norm, mv, V);
             ops.residual(in.ax, s.a_norm, ada(w.ca_audio_table, 4, in.a_cross_gate, 0, 1, A), ma, A, false);
         }
+        ltx25_block_prof_end(ops, prof_cs);
     }
     feed_forward(in.vx, s.v_norm, mv, V, c.v_ff(), w.ff_in, ltx25_ff_in_layout(c, w.layout), w.ff_out, w.scale_shift_table, in.v_time);
     if (audio) feed_forward(in.ax, s.a_norm, ma, A, c.a_ff(), w.audio_ff_in, w.layout, w.audio_ff_out, w.audio_scale_shift_table, in.a_time);
@@ -698,9 +731,48 @@ inline bool drain_ltx25_l0(Ltx25L0Gemm* l0) noexcept {
     return false;
 }
 
+struct Ltx25ProfSpan {
+    std::optional<sycl::event> b0;          // disengaged unless profiling is active (zero heap alloc when B70_PROF=0)
+    double Ltx25BlockDevProf::*slot = nullptr;
+    bool active = false;
+};
+
 struct Ltx25GpuOps {
     sycl::queue& q_;
     Ltx25L0Gemm* l0_gemm_ = nullptr;        // of the same queue; null runs every product on the ESIMD kernels
+    Ltx25BlockDevProf* dev_prof = nullptr;   // non-null only when profiling enabled; stack pair read on sync and dropped at once
+
+    sycl::queue* ltx25_prof_queue() { return (dev_prof && q_.has_property<sycl::property::queue::enable_profiling>()) ? &q_ : nullptr; }
+
+    Ltx25ProfSpan prof_begin(double Ltx25BlockDevProf::*slot) {
+        Ltx25ProfSpan s;
+        if (!ltx25_prof_queue()) return s;
+        s.b0 = q_.ext_oneapi_submit_barrier();
+        s.slot = slot;
+        s.active = true;
+        return s;
+    }
+
+    void prof_end(Ltx25ProfSpan& s) {
+        if (!s.active) return;
+        s.active = false;
+        std::optional<sycl::event> b0 = std::move(s.b0);
+        sycl::event b1 = q_.ext_oneapi_submit_barrier();
+        b1.wait_and_throw();
+        if (!drain_ltx25_l0(l0_gemm_))
+            throw std::runtime_error("LTX 2.5: Level Zero drain failed during block profiling");
+        if (!dev_prof) return;
+        uint64_t a = 0, b = 0;
+        try {
+            a = b0->get_profiling_info<sycl::info::event_profiling::command_start>();
+            b = b1.get_profiling_info<sycl::info::event_profiling::command_end>();
+        } catch (...) {
+            ++dev_prof->incomplete_steps;   // only unavailable timestamps are treated as missing measurements
+            return;
+        }
+        if (b >= a) dev_prof->*s.slot += static_cast<double>(b - a) * 1e-6;
+        else ++dev_prof->incomplete_steps;
+    }
 
     void gemm(const uint16_t* a, vid::Bf16Weights w, const uint16_t* bias, uint16_t* out, int m, int n, int k, vid::Activation act) {
         if (l0_gemm_) {
@@ -845,6 +917,8 @@ public:
             ~L0DrainGuard() { if (active && !drain_ltx25_l0(self.l0_gemm_)) self.quarantine(); }
         } l0_drain{*this};
         Ltx25GpuOps ops{q_, l0_gemm_};
+        dev_prof_ = {};
+        if (q_.has_property<sycl::property::queue::enable_profiling>()) ops.dev_prof = &dev_prof_;
         for (int b = first; b < end; ++b)
             run_ltx25_av_block(ops, cfg_, blocks_[static_cast<size_t>(b - first_)], in, rope_, scratch_);
         q_.wait_and_throw();        // every block ends with a SYCL kernel, so this covers the Level Zero launches too
@@ -855,6 +929,7 @@ public:
         l0_drain.active = false;
     }
     void run(const Ltx25AvBlockInputs& in) { run(in, first_, end_); }
+    const Ltx25BlockDevProf& dev_prof_last() const { return dev_prof_; }
     // Drops ownership of all device buffers without freeing (used when a cross-card peer drain fails).
     void quarantine() noexcept {
         quarantined_ = true;
@@ -922,6 +997,7 @@ private:
     bool quarantined_ = false;
     Ltx25AvScratch scratch_;
     Ltx25RopeViews rope_;
+    Ltx25BlockDevProf dev_prof_{};
     std::vector<Ltx25AvBlockWeights> blocks_;
     PostFreeDrain post_free_;                   // before the allocations: runs after they are freed
     std::vector<DevAlloc<uint16_t>> block_mem_;

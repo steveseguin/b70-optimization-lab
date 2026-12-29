@@ -553,6 +553,38 @@ struct MiniMaxH3CpuOps {
     void swiglu(const uint16_t* x, uint16_t* out, int tokens, int ffn) { minimax_h3_swiglu_cpu(x, out, tokens, ffn); }
 };
 
+// Device-timestamp profiling snapshots (plain PODs; populated only when B70_PROF=1, never retained event vectors).
+struct MinimaxH3DitDevProf {
+    uint64_t steps = 0;                             // complete denoiser job steps (duet jobs included, 2 per schedule step)
+    uint64_t incomplete_steps = 0;                  // count of missing constituent device timestamps observed
+    double dev_ms_total = 0.0;                      // sum over complete job steps of full-step wall-aligned device span
+    double embed_ms = 0.0, hop_ms = 0.0, blocks_ms = 0.0, final_layer_ms = 0.0; // summed device spans over complete jobs
+};
+
+struct MinimaxH3VideoVaeDevProf {
+    uint64_t decodes = 0, tile_calls = 0;
+    double dev_ms_total = 0.0;                      // card-0 queue device span summed across VAE decode calls
+    double upload_pack_ms = 0.0, blocks_ms = 0.0, norm_out_proj_download_ms = 0.0; // tile stage device spans summed across cards/tiles
+};
+
+struct MinimaxH3AudioVaeDevProf {
+    uint64_t decodes = 0;
+    double dev_ms_total = 0.0;                      // strictly separate from video VAE and TE
+};
+
+// Cross-TU profiling accumulators (defined in minimax_h3_dit_tu.cpp so standalone DiT tests link cleanly; no env reads here).
+bool minimax_h3_dit_dev_prof_enabled() noexcept;               // cached B70_PROF gate (1/true/yes/on, default false)
+void minimax_h3_dit_dev_prof_add_stage(int kind, double ms);   // kinds: 0=embed, 1=hop, 2=blocks, 3=final_layer
+void minimax_h3_dit_dev_prof_add_step(double span_ms, uint64_t jobs, bool complete); // full-step span + job step count
+void minimax_h3_dit_dev_prof_note_incomplete();               // record one missing constituent device timestamp
+MinimaxH3DitDevProf minimax_h3_dit_dev_prof_snapshot();
+void minimax_h3_video_vae_dev_prof_add_tile_stage(int kind, double ms); // kinds: 0=upload_pack, 1=blocks, 2=norm_out_proj_download
+void minimax_h3_video_vae_dev_prof_add_total(double ms);
+MinimaxH3VideoVaeDevProf minimax_h3_video_vae_dev_prof_snapshot();
+void minimax_h3_audio_vae_dev_prof_add(double ms);
+MinimaxH3AudioVaeDevProf minimax_h3_audio_vae_dev_prof_snapshot();
+double minimax_h3_te_dev_prof_snapshot_ms();
+
 // Plain loops, for small configs. Updates in.x. t_table is FP32 [adaln_table_rows][8].
 inline void run_minimax_h3_block_cpu_ref(const MiniMaxH3DitConfig& c, const MiniMaxH3BlockWeights& w, const MiniMaxH3BlockInputs& in,
                                          const float* t_table, const MiniMaxH3Rope& rope, int gemm_rows = 0) {

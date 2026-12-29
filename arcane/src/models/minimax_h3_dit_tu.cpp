@@ -10,9 +10,25 @@
 //   minimax_h3_dit.hpp   4   SwiGlu, AdalnLerpProjF32, SplitQkv, Rope96
 #include "minimax_h3_dit.hpp"
 
+#include <atomic>
+#include <cstdlib>
+#include <optional>
+#include <string>
+
 namespace b70::minimax_h3 {
 
 #ifndef B70_SHARED_HOST_ONLY
+
+bool minimax_h3_dit_dev_prof_enabled() noexcept {
+    static const bool on = []() {
+        const char* v = std::getenv("B70_PROF");
+        if (!v || !*v) return false;
+        std::string s(v);
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s == "1" || s == "true" || s == "yes" || s == "on";
+    }();
+    return on;
+}
 
 namespace {
 
@@ -20,11 +36,129 @@ using detail::require;
 using detail::sz;
 using vid::detail::ranges_overlap;
 
+bool h3_dit_prof_on() noexcept {
+    return minimax_h3_dit_dev_prof_enabled();
+}
+
+double h3_dit_span_ms(const std::optional<sycl::event>& a, const std::optional<sycl::event>& b, bool* ok_out) noexcept {
+    if (ok_out) *ok_out = false;
+    if (!a || !b) return 0.0;
+    uint64_t ta = 0, tb = 0;
+    try {
+        ta = a->get_profiling_info<sycl::info::event_profiling::command_start>();
+        tb = b->get_profiling_info<sycl::info::event_profiling::command_end>();
+    } catch (...) {
+        return 0.0;     // only timestamp queries may fail soft; queue waits/drains run outside this catch
+    }
+    if (tb < ta) return 0.0;
+    if (ok_out) *ok_out = true;
+    return static_cast<double>(tb - ta) * 1e-6;
+}
+
+struct H3DitDevAccum {
+    std::atomic<uint64_t> steps{0}, incomplete_steps{0};
+    std::atomic<double> total{0.0}, embed{0.0}, hop{0.0}, blocks{0.0}, final_layer{0.0};
+};
+
+H3DitDevAccum& h3_dit_accum() {
+    static H3DitDevAccum a;
+    return a;
+}
+
+// Per-thread step completeness flag: a failed block/stage timestamp marks only this thread's current step (or the
+// active per-duet sink when inside a duet worker/caller lambda) — zero shared cross-duet flag, zero serial cross-talk.
+thread_local bool t_h3_step_incomplete = false;
+thread_local std::atomic<bool>* t_h3_duet_inc_sink = nullptr;
+
 sycl::nd_range<2> range_of(const vid::RowGrid& g) {
     return sycl::nd_range<2>({g.global[0], g.global[1]}, {g.local[0], g.local[1]});
 }
 
 } // namespace
+
+void minimax_h3_dit_dev_prof_add_stage(int kind, double ms) {
+    if (!minimax_h3_dit_dev_prof_enabled() || ms <= 0.0) return;
+    H3DitDevAccum& a = h3_dit_accum();
+    switch (kind) {
+        case 0: a.embed.fetch_add(ms, std::memory_order_relaxed); break;
+        case 1: a.hop.fetch_add(ms, std::memory_order_relaxed); break;
+        case 2: a.blocks.fetch_add(ms, std::memory_order_relaxed); break;
+        case 3: a.final_layer.fetch_add(ms, std::memory_order_relaxed); break;
+        default: break;
+    }
+}
+
+void minimax_h3_dit_dev_prof_step_begin() noexcept {
+    t_h3_step_incomplete = false;
+}
+
+std::atomic<bool>* minimax_h3_dit_dev_prof_set_incomplete_sink(std::atomic<bool>* sink) noexcept {
+    std::atomic<bool>* prev = t_h3_duet_inc_sink;
+    t_h3_duet_inc_sink = sink;
+    return prev;
+}
+
+std::atomic<bool>* minimax_h3_dit_dev_prof_push_clear(bool* prev_step_inc) noexcept {
+    std::atomic<bool>* prev_sink = t_h3_duet_inc_sink;
+    if (prev_step_inc) *prev_step_inc = t_h3_step_incomplete;
+    t_h3_duet_inc_sink = nullptr;
+    t_h3_step_incomplete = false;
+    return prev_sink;
+}
+
+void minimax_h3_dit_dev_prof_pop_clear(std::atomic<bool>* prev_sink, bool prev_step_inc) noexcept {
+    t_h3_duet_inc_sink = prev_sink;
+    t_h3_step_incomplete = prev_step_inc;
+}
+
+void minimax_h3_dit_dev_prof_add_duet_step(double span_ms, uint64_t jobs, bool complete) {
+    if (!minimax_h3_dit_dev_prof_enabled() || jobs == 0) return;
+    H3DitDevAccum& a = h3_dit_accum();
+    // Duets track constituent completeness exclusively in their stack-local atomic sink (never t_h3_step_incomplete).
+    if (complete && span_ms > 0.0) {
+        a.total.fetch_add(span_ms, std::memory_order_relaxed);
+        a.steps.fetch_add(jobs, std::memory_order_relaxed);
+    } else {
+        a.incomplete_steps.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void minimax_h3_dit_dev_prof_add_step(double span_ms, uint64_t jobs, bool complete) {
+    if (!minimax_h3_dit_dev_prof_enabled() || jobs == 0) return;
+    H3DitDevAccum& a = h3_dit_accum();
+    // `span_ms` is the elapsed span of the bracketed unit (one forward step, or the whole duet loop), recorded ONCE;
+    // `jobs` is the job-step count it covers (1 for forward, 2*steps_executed for duet). Missing constituent
+    // timestamps set t_h3_step_incomplete (or the per-duet sink for worker threads) and fail this step at most once.
+    if (complete && !t_h3_step_incomplete && span_ms > 0.0) {
+        a.total.fetch_add(span_ms, std::memory_order_relaxed);
+        a.steps.fetch_add(jobs, std::memory_order_relaxed);
+    } else {
+        a.incomplete_steps.fetch_add(1, std::memory_order_relaxed);
+    }
+    t_h3_step_incomplete = false;
+}
+
+void minimax_h3_dit_dev_prof_note_incomplete() {
+    if (!minimax_h3_dit_dev_prof_enabled()) return;
+    if (t_h3_duet_inc_sink != nullptr) {
+        t_h3_duet_inc_sink->store(true, std::memory_order_release);
+    } else {
+        t_h3_step_incomplete = true;
+    }
+}
+
+MinimaxH3DitDevProf minimax_h3_dit_dev_prof_snapshot() {
+    H3DitDevAccum& a = h3_dit_accum();
+    MinimaxH3DitDevProf out;
+    out.steps = a.steps.load(std::memory_order_relaxed);
+    out.incomplete_steps = a.incomplete_steps.load(std::memory_order_relaxed);
+    out.dev_ms_total = a.total.load(std::memory_order_relaxed);
+    out.embed_ms = a.embed.load(std::memory_order_relaxed);
+    out.hop_ms = a.hop.load(std::memory_order_relaxed);
+    out.blocks_ms = a.blocks.load(std::memory_order_relaxed);
+    out.final_layer_ms = a.final_layer.load(std::memory_order_relaxed);
+    return out;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Launchers
@@ -295,8 +429,14 @@ void MiniMaxH3BlockRunner::run(const MiniMaxH3BlockInputs& in, int first, int en
         }
     } l0_drain{*this};
     MiniMaxH3GpuOps ops{q_, l0_gemm_, l0_fa2_};
+    // Bracket on the SYCL queue with ext_oneapi_submit_barrier() so L0 256-GRF GEMM/FA2 work on the queue's immediate
+    // command list is inside the device span; all drain_l0() calls below are retained unchanged.
+    const bool prof_on = h3_dit_prof_on() && q_.has_property<sycl::property::queue::enable_profiling>();
+    std::optional<sycl::event> blk_b0, blk_b1;
+    if (prof_on) blk_b0 = q_.ext_oneapi_submit_barrier();
     for (int b = first; b < end; ++b)
         run_minimax_h3_block(ops, cfg_, blocks_[sz(b - first_)], in, t_table_.get(), cos_.get(), sin_.get(), scratch_);
+    if (prof_on) blk_b1 = q_.ext_oneapi_submit_barrier();
     try {
         q_.wait_and_throw();        // every block ends with a SYCL kernel, so this covers the Level Zero launches too
     } catch (...) {
@@ -308,6 +448,12 @@ void MiniMaxH3BlockRunner::run(const MiniMaxH3BlockInputs& in, int first, int en
     l0_drain.active = false;
     if (!drain_l0()) throw std::runtime_error("MiniMax-H3: draining the Level Zero launches failed; the runner is quarantined");
     check_async("MiniMax-H3 run");
+    if (prof_on) {
+        bool ok = false;
+        const double ms = h3_dit_span_ms(blk_b0, blk_b1, &ok);
+        if (ok && ms > 0.0) minimax_h3_dit_dev_prof_add_stage(2, ms);
+        else minimax_h3_dit_dev_prof_note_incomplete();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -317,7 +463,10 @@ sycl::queue make_minimax_h3_queue(const sycl::device& device, const std::shared_
     require(latch != nullptr, "the queue needs an error latch");
     const sycl::async_handler handler = ltx25::make_ltx25_async_handler(latch);
     const sycl::context context(device, handler);
-    return sycl::queue(context, device, handler, sycl::property::queue::in_order{});
+    const sycl::property_list props = h3_dit_prof_on()
+        ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+        : sycl::property_list{sycl::property::queue::in_order{}};
+    return sycl::queue(context, device, handler, props);
 }
 
 std::unique_ptr<MiniMaxH3BlockRunner> make_minimax_h3_block_runner(const sycl::queue& queue, const std::string& path, int first, int end,

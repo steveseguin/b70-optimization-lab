@@ -15,7 +15,10 @@ Covers Astra xhigh findings P1-1..P1-10 and P2-1..P2-4:
   validation, ledger separation, provenance preservation, and drift-proof
   in-memory regeneration of both checked-in result JSONs.
 """
+import contextlib
+import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
@@ -1540,6 +1543,659 @@ class R4RegressionTests(unittest.TestCase):
             self.assertEqual(row["direct_symbol_families"], ["fam_a"])
             self.assertFalse(row["g3_eligible"])
 
+
+class Phase2D2LedgerMergeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.baselines = json.loads((ROOT / ledgers_mod.DEFAULT_BASELINES).read_text(encoding="utf-8"))
+        cls.roster_ids = [f["id"] for f in json.loads((ROOT / ledgers_mod.DEFAULT_ROSTER).read_text(encoding="utf-8"))["families"]]
+        cls.base_rows = {}
+        for side, kind in (("lossless_ledger", "lossless"), ("optin_ledger", "optin")):
+            for r in cls.baselines[side]:
+                cls.base_rows[(r["family"], kind)] = r
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.manifests = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _entry(self, fam, kind="lossless", t_total=12.5):
+        brow = self.base_rows[(fam, kind)]
+        is_video = brow.get("modality") == "video"
+        kv = brow.get("kv")
+        if is_video:
+            mode = "EXACT" if (fam == "ltx25" or kind == "lossless") else "LOSSY"
+        elif kind == "lossless":
+            mode = "lossless"
+        else:
+            mt = ledgers_mod._token_values(str(brow.get("flags") or ""), "mode")
+            mode = sorted(mt)[0] if mt else ("LOSSY" if "vae-bf16" in str(brow.get("flags")) else "optin")
+        sha = brow.get("tokens_sha256")
+        prof0 = {
+            "rc": 0, "mode": mode, "kv": kv, "prof_lines": 0,
+            "new_gpu_faults": 0, "journal_new_faults": 0, "journal_new_errors": 0, "journal_available": True,
+        }
+        prof1 = {
+            "rc": 0, "mode": mode, "kv": kv, "t_total_dev_ms_step": t_total,
+            "new_gpu_faults": 0, "journal_new_faults": 0, "journal_new_errors": 0, "journal_available": True,
+        }
+        if kind == "lossless" and not is_video and isinstance(sha, str):
+            prof0["tokens_sha256"] = sha
+            prof1["tokens_sha256"] = sha
+        breakdown = {"op_buckets_ms_step": {"attn": 4.0}, "collective_waits_ms_step": 0.5}
+        entry = {
+            "mode": mode,
+            "kv": kv,
+            "t_total_dev_ms_step": t_total,
+            "t_total_dev_status": "measured_phase2d2_device_timestamps",
+            "prof0": prof0,
+            "prof1": prof1,
+            "dev_prof_breakdown": breakdown,
+        }
+        if is_video:
+            breakdown["video_vae_ms"] = 40.0
+            breakdown["dit_dev_ms_step"] = float(t_total) if isinstance(t_total, (int, float)) and not isinstance(t_total, bool) and t_total > 0 else None
+            oh = ({"rgb_frames": "a" * 64, "audio_48k": "b" * 64} if fam == "ltx25"
+                  else {"rgb24": "c" * 64, "wav": "d" * 64})
+            prof0["receipt_ok"] = True
+            prof1["receipt_ok"] = True
+            prof0["output_hashes"] = dict(oh)
+            prof1["output_hashes"] = dict(oh)
+            if fam == "ltx25":
+                sw = kind == "optin"
+                entry["use_l0_256grf_gemm"] = sw
+                prof0["use_l0_256grf_gemm"] = sw
+                prof1["use_l0_256grf_gemm"] = sw
+            elif fam == "minimax_h3":
+                sw = kind == "optin"
+                entry["vae_bf16"] = sw
+                prof0["vae_bf16"] = sw
+                prof1["vae_bf16"] = sw
+        if isinstance(sha, str):
+            entry["tokens_sha256"] = sha
+        return entry
+
+    def _build(self, payload, with_campaign=True):
+        p = copy.deepcopy(payload)
+        if with_campaign and isinstance(p, dict):
+            p.setdefault("aborted", False)
+            p.setdefault("ok", True)
+            p.setdefault("journal_available", True)
+            p.setdefault("TOTAL_NEW_GPU_FAULTS", 0)
+            p.setdefault("TOTAL_NEW_JOURNAL_ERRORS", 0)
+        return ledgers_mod.build_ledgers(
+            copy.deepcopy(self.baselines), {}, {}, self.manifests,
+            roster_ids=self.roster_ids, root=self.root, phase2d2=p,
+        )
+
+    def _row(self, doc, fam, kind="lossless"):
+        key = "lossless_ledger" if kind == "lossless" else "optin_ledger"
+        return next(r for r in doc[key] if r["family"] == fam)
+
+    def test_v2_positive_merge_share_recompute_and_dynamic_gaps(self):
+        payload = {
+            "families": {
+                "deepseek41": {"lossless": self._entry("deepseek41", "lossless", t_total=100.0)},
+                "ltx25": {"lossless": self._entry("ltx25", "lossless", t_total=1800.0)},
+                "minimax_h3": {"optin": self._entry("minimax_h3", "optin", t_total=9000.0)},
+            }
+        }
+        doc = self._build(payload)
+        self.assertEqual(doc["schema"], "ikc-ledgers-phase2-v2")
+
+        d_ll = self._row(doc, "deepseek41", "lossless")
+        self.assertAlmostEqual(d_ll["t_total_dev_ms_step"], 100.0)
+        self.assertEqual(d_ll["t_total_dev_status"], "measured_phase2d2_device_timestamps")
+        self.assertEqual(d_ll["dev_prof_breakdown"]["collective_waits_ms_step"], 0.5)
+        # P1-12: DeepSeek supplied collective-wait / H2D values NEVER populate the ledger columns.
+        self.assertIsNone(d_ll["collective_waits_ms_step"])
+        self.assertIsNone(d_ll["h2d_staging_ms_step"])
+        self.assertTrue(d_ll["source_receipt"])
+        self.assertIsNotNone(d_ll["S_contracted"])
+        self.assertIsNone(d_ll["S_g2_passed"])
+        self.assertIn("S_g2_passed is null", d_ll["phase2_gap_reason"])
+        self.assertNotIn("deepseek41 RAM-safe device span missing", d_ll["phase2_gap_reason"])
+
+        ltx = self._row(doc, "ltx25", "lossless")
+        self.assertIsNone(ltx["kv"])
+        self.assertAlmostEqual(ltx["t_total_dev_ms_step"], 1800.0)
+
+        h3_opt = self._row(doc, "minimax_h3", "optin")
+        self.assertAlmostEqual(h3_opt["t_total_dev_ms_step"], 9000.0)
+        self.assertEqual(h3_opt["quality_class"], "LOSSY")
+
+        # Contracted share uses the updated full-device denominator (recomputed, never cached from baseline).
+        self.manifests = [{
+            "name": "m_stab", "status": "experimental",
+            "workload_buckets": ["b_a"],
+            "oracle_kind": "arithmetic", "numerics_mode": "EXACT", "mode": "EXACT",
+            "oracle_id": "iqfast_exact_fp32",
+            "reference_arithmetic_bound": True, "lossless": True, "called_lossless": True,
+        }]
+        b = copy.deepcopy(self.baselines)
+        b_row = next(r for r in b["lossless_ledger"] if r["family"] == "deepseek41")
+        b_row["g2_buckets"] = [{
+            "ms_step": 50.0, "measured": True, "lossless": True, "g2_passed": True,
+            "contracted": True, "manifest_name": "m_stab", "workload_bucket": "b_a",
+            "numerics_mode": "EXACT", "receipt": str(self.root / "nonexistent.json"),
+        }]
+        payload2 = {
+            "aborted": False, "ok": True, "journal_available": True,
+            "TOTAL_NEW_GPU_FAULTS": 0, "TOTAL_NEW_JOURNAL_ERRORS": 0,
+            "deepseek41": {"lossless": self._entry("deepseek41", "lossless", t_total=200.0)},
+        }
+        # Also accept top-level family mapping without families wrapper.
+        doc2 = ledgers_mod.build_ledgers(
+            b, {}, {}, self.manifests, roster_ids=self.roster_ids, root=self.root, phase2d2=payload2,
+        )
+        r2 = self._row(doc2, "deepseek41", "lossless")
+        self.assertAlmostEqual(r2["t_total_dev_ms_step"], 200.0)
+        self.assertAlmostEqual(r2["S_contracted"], 0.25)
+        self.assertIsNone(r2["S_g2_passed"])  # unverified G2 receipt never counts
+
+        # deepseek41 optin not measured -> remaining gap item narrows ledgers to optin_ledger.
+        gaps = {g["id"]: g for g in doc["phase2_gaps"]}
+        self.assertEqual(gaps["deepseek41_ram_safe_device_span_and_optin"]["ledgers"], ["optin_ledger"])
+        self.assertIn("nemochonk_host_ram_waiver", gaps)
+        self.assertIn("s_g2_passed_verified_g2_receipts", gaps)
+
+    def test_v2_negative_fail_closed_rejections(self):
+        def bad_rc_prof1(e):
+            e["prof1"]["rc"] = 1
+
+        def bad_rc_prof0(e):
+            e["prof0"]["rc"] = 124
+
+        def bad_rc_bool(e):
+            e["rc"] = False
+
+        def bad_mode_entry(e):
+            e["mode"] = "balanced"
+
+        def bad_mode_run(e):
+            e["prof1"]["mode"] = "LOSSY"
+
+        def bad_kv_llm(e):
+            e["kv"] = "q8_0"
+
+        def bad_kv_run(e):
+            e["prof0"]["kv"] = "fp8"
+
+        def bad_sha_prof0(e):
+            e["prof0"]["tokens_sha256"] = "0" * 64
+
+        def bad_sha_prof1(e):
+            e["prof1"]["tokens_sha256"] = "f" * 64
+
+        def bad_sha_top(e):
+            e["tokens_sha256"] = ""
+
+        mutators = [
+            ("rc_prof1", bad_rc_prof1), ("rc_prof0", bad_rc_prof0), ("rc_bool", bad_rc_bool),
+            ("mode_entry", bad_mode_entry), ("mode_run", bad_mode_run),
+            ("kv_llm", bad_kv_llm), ("kv_run", bad_kv_run),
+            ("sha_prof0", bad_sha_prof0), ("sha_prof1", bad_sha_prof1), ("sha_top", bad_sha_top),
+        ]
+        for name, mut in mutators:
+            with self.subTest(case=name):
+                e = self._entry("deepseek41", "lossless", t_total=25.0)
+                mut(e)
+                doc = self._build({"families": {"deepseek41": {"lossless": e}}})
+                row = self._row(doc, "deepseek41", "lossless")
+                self.assertIsNone(row["t_total_dev_ms_step"])
+                self.assertIsNone(row["S_contracted"])
+                self.assertIsNone(row["S_g2_passed"])
+                self.assertTrue(row.get("phase2d2_status", "").startswith("rejected:"))
+
+        # Video kv=None on lossless cannot be laundered with a KV value.
+        with self.subTest(case="video_kv_nonnull"):
+            e = self._entry("ltx25", "lossless")
+            e["kv"] = "f16"
+            doc = self._build({"ltx25": {"lossless": e}})
+            self.assertIsNone(self._row(doc, "ltx25", "lossless")["t_total_dev_ms_step"])
+
+        # Opt-In flags (balanced) rejected on lossless ledger even with lossless-shaped KV.
+        with self.subTest(case="optin_into_lossless"):
+            e = self._entry("deepseek41", "optin")
+            e["kv"] = "f16"
+            doc = self._build({"deepseek41": {"lossless": e}})
+            self.assertIsNone(self._row(doc, "deepseek41", "lossless")["t_total_dev_ms_step"])
+
+        for bad_t in (float("nan"), float("inf"), float("-inf"), -1.0, 0.0, True, False, "12.5"):
+            with self.subTest(case=f"t_total={bad_t!r}"):
+                e = self._entry("deepseek41", "lossless", t_total=25.0)
+                e["t_total_dev_ms_step"] = bad_t  # masks a valid prof1 value: must still fail closed
+                doc = self._build({"families": {"deepseek41": {"lossless": e}}})
+                row = self._row(doc, "deepseek41", "lossless")
+                self.assertIsNone(row["t_total_dev_ms_step"])
+                self.assertIsNone(row["S_g2_passed"])
+                self.assertTrue(row.get("phase2d2_status", "").startswith("rejected:"))
+
+        with self.subTest(case="t_total_fallback_nan"):
+            e = self._entry("deepseek41", "lossless")
+            del e["t_total_dev_ms_step"]
+            e["prof1"]["t_total_dev_ms_step"] = float("nan")
+            doc = self._build({"families": {"deepseek41": {"lossless": e}}})
+            self.assertIsNone(self._row(doc, "deepseek41", "lossless")["t_total_dev_ms_step"])
+
+    def test_v2_nemochonk_waiver_and_g2_never_laundered(self):
+        fake_nc = {
+            "rc": 0, "mode": "lossless", "kv": "f16", "t_total_dev_ms_step": 5.0,
+            "tokens_sha256": self.base_rows[("nemochonk", "lossless")]["tokens_sha256"],
+            "prof0": {"rc": 0, "mode": "lossless", "kv": "f16",
+                      "tokens_sha256": self.base_rows[("nemochonk", "lossless")]["tokens_sha256"]},
+            "prof1": {"rc": 0, "mode": "lossless", "kv": "f16",
+                      "tokens_sha256": self.base_rows[("nemochonk", "lossless")]["tokens_sha256"]},
+            "g2_buckets": [{"ms_step": 5.0, "g2_passed": True}],
+        }
+        doc = self._build({"families": {"nemochonk": {"lossless": fake_nc}}})
+        for kind in ("lossless", "optin"):
+            r = self._row(doc, "nemochonk", kind)
+            self.assertEqual(r["status"], "host_ram_unavailable_on_6card_lab")
+            self.assertEqual(r["waiver"], "host_ram_unavailable_on_6card_lab")
+            self.assertEqual(r["pinned_receipt"], "results/nemochonk-1x-wave7.md")
+            self.assertEqual(r["source_receipt"], "results/nemochonk-1x-wave7.md")
+            self.assertIsNone(r["t_total_dev_ms_step"])
+            self.assertIsNone(r["S_g2_passed"])
+            self.assertNotIn("g2_buckets", r)
+            self.assertIn("host_ram_unavailable_on_6card_lab", r["phase2_gap_reason"])
+            self.assertIn("results/nemochonk-1x-wave7.md", r["phase2_gap_reason"])
+
+    def test_cli_default_byte_identical_and_phase2d2_schema(self):
+        v1_out = self.root / "v1.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = ledgers_mod.main(["--root", str(ROOT), "--out", str(v1_out)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(v1_out.read_bytes(), (ROOT / "results/ikc-ledgers-phase2-v1.json").read_bytes())
+
+        p2d2 = {
+            "aborted": False, "ok": True, "journal_available": True,
+            "TOTAL_NEW_GPU_FAULTS": 0, "TOTAL_NEW_JOURNAL_ERRORS": 0,
+            "families": {"deepseek41": {"lossless": self._entry("deepseek41", "lossless", t_total=77.0)}},
+        }
+        p2d2_path = self.root / "live.json"
+        p2d2_path.write_text(json.dumps(p2d2), encoding="utf-8")
+        v2_out = self.root / "v2.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = ledgers_mod.main([
+                "--root", str(ROOT), "--phase2d2", str(p2d2_path),
+                "--schema", "ikc-ledgers-phase2-v2", "--out", str(v2_out),
+            ])
+        self.assertEqual(rc, 0)
+        v2 = json.loads(v2_out.read_text(encoding="utf-8"))
+        self.assertEqual(v2["schema"], "ikc-ledgers-phase2-v2")
+        self.assertAlmostEqual(self._row(v2, "deepseek41", "lossless")["t_total_dev_ms_step"], 77.0)
+
+    def test_p0_2_campaign_fault_abort_and_unknown_totals_reject_whole_merge(self):
+        # Six otherwise-valid lossless arms so partial-campaign merging would be obvious.
+        base = {
+            "aborted": False, "ok": True, "journal_available": True,
+            "TOTAL_NEW_GPU_FAULTS": 0, "TOTAL_NEW_JOURNAL_ERRORS": 0,
+            "families": {
+                fam: {"lossless": self._entry(fam, "lossless", t_total=25.0)}
+                for fam in ("dense", "mla_moe", "inkling2", "deepseek41", "ltx25", "minimax_h3")
+            },
+        }
+        muts = [
+            # Campaign-level failures.
+            lambda d: d.update(aborted=True),
+            lambda d: d.update(aborted=None),
+            lambda d: d.update(ok=False),
+            lambda d: d.update(ok=None),
+            lambda d: d.update(TOTAL_NEW_GPU_FAULTS=1),
+            lambda d: d.update(TOTAL_NEW_GPU_FAULTS=-1),
+            lambda d: d.update(TOTAL_NEW_GPU_FAULTS=None),
+            lambda d: d.update(TOTAL_NEW_GPU_FAULTS=True),
+            lambda d: d.pop("TOTAL_NEW_GPU_FAULTS"),
+            lambda d: d.update(TOTAL_NEW_JOURNAL_ERRORS=2),
+            lambda d: d.pop("TOTAL_NEW_JOURNAL_ERRORS"),
+            lambda d: d.update(total_new_gpu_faults=3),
+            lambda d: d.update(journal_available=False),
+            # Six Astra R2 campaign-fault fixtures (+ variants): per-run fault -> whole campaign rejected.
+            lambda d: d["families"]["ltx25"]["lossless"]["prof1"].update(new_gpu_faults=1),
+            lambda d: d["families"]["ltx25"]["lossless"]["prof0"].update(journal_new_faults=None),
+            lambda d: [r.pop(k, None) for r in (d["families"]["ltx25"]["lossless"]["prof1"],)
+                       for k in ("new_gpu_faults", "journal_new_faults", "journal_new_errors")],
+            lambda d: d["families"]["ltx25"]["lossless"]["prof1"].update(journal_new_errors=1),
+            lambda d: d["families"]["ltx25"]["lossless"]["prof1"].update(journal_available=False),
+            lambda d: d["families"]["ltx25"]["lossless"]["prof0"].update(journal_new_errors=None),
+            lambda d: d["families"]["ltx25"]["lossless"]["prof0"].update(new_gpu_faults=True),
+            lambda d: d["families"]["ltx25"]["lossless"]["prof1"].pop("journal_new_errors"),
+            # Earlier arms otherwise clean: fault in one later run must still reject the ENTIRE campaign (0 merged).
+            lambda d: d["families"]["minimax_h3"]["lossless"]["prof1"].update(journal_new_errors=1),
+        ]
+        for i, mut in enumerate(muts):
+            with self.subTest(case=f"camp_{i}"):
+                d = copy.deepcopy(base)
+                mut(d)
+                doc = self._build(d, with_campaign=False)
+                self.assertTrue(doc["phase2d2_campaign_rejected"])
+                self.assertEqual(doc["phase2d2_merged_records"], 0)
+                for side in ("lossless_ledger", "optin_ledger"):
+                    for r in doc[side]:
+                        if r["family"] != "nemochonk":
+                            self.assertTrue(r["phase2d2_status"].startswith("rejected:"))
+                self.assertIsNone(self._row(doc, "deepseek41", "lossless")["t_total_dev_ms_step"])
+                # CLI refuses to write any v2 file on campaign fault and exits non-zero.
+                p = self.root / f"bad_{i}.json"
+                p.write_text(json.dumps(d), encoding="utf-8")
+                out = self.root / f"should_not_exist_{i}.json"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = ledgers_mod.main(["--root", str(ROOT), "--phase2d2", str(p), "--out", str(out)])
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(out.exists())
+
+    def test_p1_6_both_runs_and_all_three_shas_required(self):
+        cases = []
+        e = self._entry("deepseek41", "lossless"); del e["prof0"]; cases.append(("no_prof0", e))
+        e = self._entry("deepseek41", "lossless"); e["prof0"] = None; cases.append(("null_prof0", e))
+        e = self._entry("deepseek41", "lossless"); del e["prof1"]; cases.append(("no_prof1", e))
+        e = self._entry("deepseek41", "lossless"); e["prof1"] = [1]; cases.append(("list_prof1", e))
+        e = self._entry("deepseek41", "lossless"); del e["tokens_sha256"]; cases.append(("no_top_sha", e))
+        e = self._entry("deepseek41", "lossless"); del e["prof0"]["tokens_sha256"]; cases.append(("no_p0_sha", e))
+        e = self._entry("deepseek41", "lossless"); del e["prof1"]["tokens_sha256"]; cases.append(("no_p1_sha", e))
+        e = self._entry("deepseek41", "lossless"); e["prof0"]["rc"] = False; cases.append(("bool_p0_rc", e))
+        for name, ent in cases:
+            with self.subTest(case=name):
+                doc = self._build({"families": {"deepseek41": {"lossless": ent}}})
+                self.assertIsNone(self._row(doc, "deepseek41", "lossless")["t_total_dev_ms_step"])
+
+    def test_p1_7_exact_mode_kv_ledger_and_duplicate_identity(self):
+        # bf16 != f16 and explicit null run kv on LLM rejected.
+        for mut in (
+            lambda e: e.update(kv="bf16"),
+            lambda e: e["prof1"].update(kv=None),
+            lambda e: e["prof0"].update(kv="fp16"),
+        ):
+            e = self._entry("deepseek41", "lossless")
+            mut(e)
+            self.assertIsNone(self._row(self._build({"families": {"deepseek41": {"lossless": e}}}), "deepseek41", "lossless")["t_total_dev_ms_step"])
+
+        # LOSSY against pinned balanced rejected on entry and runs.
+        for where in ("entry", "prof1"):
+            e = self._entry("deepseek41", "optin")
+            e["mode"] = "balanced"
+            if where == "entry":
+                e["mode"] = "LOSSY"
+            else:
+                e["prof1"]["mode"] = "LOSSY"
+            self.assertIsNone(self._row(self._build({"families": {"deepseek41": {"optin": e}}}), "deepseek41", "optin")["t_total_dev_ms_step"])
+
+        # Unknown or contradictory ledger IDs never try both ledgers.
+        for bad_lk in ("bogus", "optin"):
+            e = self._entry("deepseek41", "lossless")
+            e["ledger"] = bad_lk
+            doc = self._build({"families": {"deepseek41": {"lossless": e}}})
+            self.assertIsNone(self._row(doc, "deepseek41", "lossless")["t_total_dev_ms_step"])
+            self.assertTrue(self._row(doc, "deepseek41", "lossless")["phase2d2_status"].startswith("rejected:"))
+        e = self._entry("deepseek41", "lossless")  # no ledger field under a flat family key -> must not guess both
+        doc = self._build({"measurements": [{**e, "family": "deepseek41"}]})
+        self.assertIsNone(self._row(doc, "deepseek41", "lossless")["t_total_dev_ms_step"])
+
+        # Duplicate (family, ledger) records: later invalid duplicate must also discard earlier valid record.
+        good = self._entry("deepseek41", "lossless", t_total=11.0)
+        bad = self._entry("deepseek41", "lossless", t_total=float("nan"))
+        doc = self._build({
+            "families": {"deepseek41": {"lossless": good}},
+            "measurements": [{**bad, "family": "deepseek41", "ledger": "lossless"}],
+        })
+        r = self._row(doc, "deepseek41", "lossless")
+        self.assertIsNone(r["t_total_dev_ms_step"])
+        self.assertTrue(r["phase2d2_status"].startswith("rejected: duplicate"))
+        doc2 = self._build({"measurements": [
+            {**good, "family": "deepseek41", "ledger": "lossless"},
+            {**good, "family": "deepseek41", "ledger": "lossless"},
+        ]})
+        self.assertIsNone(self._row(doc2, "deepseek41", "lossless")["t_total_dev_ms_step"])
+
+        # Video switch mismatches rejected.
+        e = self._entry("ltx25", "lossless"); e["use_l0_256grf_gemm"] = True
+        self.assertIsNone(self._row(self._build({"families": {"ltx25": {"lossless": e}}}), "ltx25", "lossless")["t_total_dev_ms_step"])
+        e = self._entry("minimax_h3", "optin"); e["vae_bf16"] = False
+        self.assertIsNone(self._row(self._build({"families": {"minimax_h3": {"optin": e}}}), "minimax_h3", "optin")["t_total_dev_ms_step"])
+
+    def test_p1_8_nested_timings_and_no_prof0_denominator(self):
+        huge = 10 ** 4000
+        for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -3.0, True, "5", huge):
+            e = self._entry("deepseek41", "lossless", t_total=25.0)
+            e["prof1"]["t_total_dev_ms_step"] = bad
+            doc = self._build({"families": {"deepseek41": {"lossless": e}}})
+            self.assertIsNone(self._row(doc, "deepseek41", "lossless")["t_total_dev_ms_step"])
+        # No top-level timing, prof1 missing timing, prof0 valid -> never fall back to prof0.
+        e = self._entry("deepseek41", "lossless", t_total=25.0)
+        del e["t_total_dev_ms_step"]
+        del e["prof1"]["t_total_dev_ms_step"]
+        e["prof0"]["t_total_dev_ms_step"] = 25.0
+        self.assertIsNone(self._row(self._build({"families": {"deepseek41": {"lossless": e}}}), "deepseek41", "lossless")["t_total_dev_ms_step"])
+        # prof1-only timing IS allowed when top-level omitted.
+        e = self._entry("deepseek41", "lossless", t_total=31.0)
+        del e["t_total_dev_ms_step"]
+        self.assertAlmostEqual(
+            self._row(self._build({"families": {"deepseek41": {"lossless": e}}}), "deepseek41", "lossless")["t_total_dev_ms_step"],
+            31.0,
+        )
+        e = self._entry("deepseek41", "lossless", t_total=huge)
+        self.assertIsNone(self._row(self._build({"families": {"deepseek41": {"lossless": e}}}), "deepseek41", "lossless")["t_total_dev_ms_step"])
+
+    def test_p1_9_v2_default_out_and_schema_protection(self):
+        for rel in (
+            ledgers_mod.DEFAULT_BASELINES, ledgers_mod.DEFAULT_PHASE2A,
+            ledgers_mod.DEFAULT_CONSUMERS, ledgers_mod.DEFAULT_ROSTER,
+        ):
+            dst = self.root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes((ROOT / rel).read_bytes())
+        p2d2 = {
+            "aborted": False, "ok": True, "journal_available": True,
+            "TOTAL_NEW_GPU_FAULTS": 0, "TOTAL_NEW_JOURNAL_ERRORS": 0,
+            "families": {"deepseek41": {"lossless": self._entry("deepseek41", "lossless", t_total=77.0)}},
+        }
+        src = self.root / "in.json"
+        src.write_text(json.dumps(p2d2), encoding="utf-8")
+        frozen_v1 = self.root / ledgers_mod.DEFAULT_OUTPUT
+        frozen_v1.write_bytes(b"FROZEN_V1_SENTINEL\n")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = ledgers_mod.main(["--root", str(self.root), "--phase2d2", str(src)])
+        self.assertEqual(rc, 0)
+        v2_default = self.root / ledgers_mod.DEFAULT_OUTPUT_V2
+        self.assertTrue(v2_default.is_file())
+        self.assertEqual(frozen_v1.read_bytes(), b"FROZEN_V1_SENTINEL\n")
+
+        # Schema mismatch rejected (CLI and API), default path not touched.
+        v2_default.unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = ledgers_mod.main(["--root", str(self.root), "--phase2d2", str(src), "--schema", "ikc-ledgers-phase2-v1"])
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(v2_default.exists())
+        with self.assertRaises(ValueError):
+            ledgers_mod.build_ledgers(self.baselines, {}, {}, [], roster_ids=self.roster_ids, phase2d2=p2d2, schema="ikc-ledgers-phase2-v1")
+
+        # Explicit --out pointing at frozen v1 refused.
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = ledgers_mod.main(["--root", str(self.root), "--phase2d2", str(src), "--out", str(frozen_v1)])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(frozen_v1.read_bytes(), b"FROZEN_V1_SENTINEL\n")
+
+        # P1-9 reverse mismatch: --schema ikc-ledgers-phase2-v2 (or any non-v1) WITHOUT --phase2d2 fails closed.
+        for bad_schema in ("ikc-ledgers-phase2-v2", "custom-schema"):
+            v1_default = self.root / ledgers_mod.DEFAULT_OUTPUT
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = ledgers_mod.main(["--root", str(self.root), "--schema", bad_schema])
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(v1_default.read_bytes(), b"FROZEN_V1_SENTINEL\n")
+            out_custom = self.root / f"mislabeled_{bad_schema}.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc2 = ledgers_mod.main(["--root", str(self.root), "--schema", bad_schema, "--out", str(out_custom)])
+            self.assertNotEqual(rc2, 0)
+            self.assertFalse(out_custom.exists())
+            with self.assertRaises(ValueError):
+                ledgers_mod.build_ledgers(
+                    self.baselines, {}, {}, [], roster_ids=self.roster_ids, schema=bad_schema,
+                )
+
+    def test_p1_10_clears_stale_wave73a_accounting(self):
+        phase2a = json.loads((ROOT / ledgers_mod.DEFAULT_PHASE2A).read_text(encoding="utf-8"))
+        # Confirm baseline Wave-73A row had graphprof/gap fields before v2 merge.
+        v1 = ledgers_mod.build_ledgers(
+            copy.deepcopy(self.baselines), phase2a, {}, self.manifests,
+            roster_ids=self.roster_ids, root=ROOT,
+        )
+        before = self._row(v1, "mla_moe", "lossless")
+        self.assertIn("graphprof_lossless", before)
+        self.assertIsNotNone(before["unattributed_gap_ms_step"])
+
+        e = self._entry("mla_moe", "lossless", t_total=2.0)
+        payload = {"families": {"mla_moe": {"lossless": e}}}
+        payload.update(aborted=False, ok=True, journal_available=True, TOTAL_NEW_GPU_FAULTS=0, TOTAL_NEW_JOURNAL_ERRORS=0)
+        doc = ledgers_mod.build_ledgers(
+            copy.deepcopy(self.baselines), phase2a, {}, self.manifests,
+            roster_ids=self.roster_ids, root=ROOT, phase2d2=payload,
+        )
+        r = self._row(doc, "mla_moe", "lossless")
+        self.assertAlmostEqual(r["t_total_dev_ms_step"], 2.0)
+        self.assertIsNone(r["unattributed_gap_ms_step"])
+        self.assertIsNone(r["gpu_busy_ms_step"])
+        self.assertNotIn("graphprof_lossless", r)
+
+        e2 = self._entry("mla_moe", "lossless", t_total=3.0)
+        e2["gpu_busy_ms_step"] = 2.25
+        payload2 = {
+            "families": {"mla_moe": {"lossless": e2}}, "aborted": False, "ok": True, "journal_available": True,
+            "TOTAL_NEW_GPU_FAULTS": 0, "TOTAL_NEW_JOURNAL_ERRORS": 0,
+        }
+        doc2 = ledgers_mod.build_ledgers(
+            copy.deepcopy(self.baselines), phase2a, {}, self.manifests,
+            roster_ids=self.roster_ids, root=ROOT, phase2d2=payload2,
+        )
+        self.assertAlmostEqual(self._row(doc2, "mla_moe", "lossless")["gpu_busy_ms_step"], 2.25)
+
+    def test_p1_11_p1_12_and_p2_3_video_both_spans_deepseek_waits_and_nonfinite(self):
+        # Video requires BOTH DiT and VAE span; missing video_vae_ms fails closed and gap stays open.
+        e = self._entry("ltx25", "lossless", t_total=100.0)
+        del e["dev_prof_breakdown"]["video_vae_ms"]
+        doc = self._build({"families": {"ltx25": {"lossless": e}}})
+        r = self._row(doc, "ltx25", "lossless")
+        self.assertIsNone(r["t_total_dev_ms_step"])
+        self.assertTrue(r["phase2d2_status"].startswith("rejected:"))
+        self.assertEqual(self._row(self._build({"families": {"ltx25": {"lossless": self._entry("ltx25", "lossless")}}}), "ltx25", "lossless")["t_total_dev_ms_step"], 12.5)
+
+        # DeepSeek host waits stay in breakdown only, never in h2d_staging or collective_waits columns.
+        ds = self._entry("deepseek41", "lossless", t_total=50.0)
+        ds["dev_prof_breakdown"] = {
+            "engram_ms_step": 1.25, "ep_collective_ms_step": 3.5,
+            "h2d_staging_ms_step": None, "collective_waits_ms_step": None,
+        }
+        ds["incomplete_steps"] = 0
+        doc = self._build({"families": {"deepseek41": {"lossless": ds}}})
+        r = self._row(doc, "deepseek41", "lossless")
+        self.assertEqual(r["phase2d2_status"], "merged")
+        self.assertIsNone(r["h2d_staging_ms_step"])
+        self.assertIsNone(r["collective_waits_ms_step"])
+        self.assertAlmostEqual(r["dev_prof_breakdown"]["engram_ms_step"], 1.25)
+        self.assertAlmostEqual(r["dev_prof_breakdown"]["ep_collective_ms_step"], 3.5)
+
+        # P1-12: supplied non-null DeepSeek H2D / collective-wait values never populate ledger columns.
+        ds2 = self._entry("deepseek41", "lossless", t_total=50.0)
+        ds2["h2d_staging_ms_step"] = 12.0
+        ds2["collective_waits_ms_step"] = 9.0
+        ds2["dev_prof_breakdown"]["h2d_staging_ms_step"] = 7.5
+        ds2["dev_prof_breakdown"]["collective_waits_ms_step"] = 4.25
+        doc_ds2 = self._build({"families": {"deepseek41": {"lossless": ds2}}})
+        r_ds2 = self._row(doc_ds2, "deepseek41", "lossless")
+        self.assertEqual(r_ds2["phase2d2_status"], "merged")
+        self.assertIsNone(r_ds2["h2d_staging_ms_step"])
+        self.assertIsNone(r_ds2["collective_waits_ms_step"])
+        self.assertAlmostEqual(r_ds2["dev_prof_breakdown"]["h2d_staging_ms_step"], 7.5)
+
+        # P2-3: blank quality strings, huge ints, nested nonfinite, nested g2_buckets, incomplete_steps.
+        def set_q_blank(e): e["quality_class"] = ""
+        def set_q_ws(e): e["prof1"]["quality_class"] = "   "
+        def set_bd_nan(e): e["dev_prof_breakdown"]["nested"] = [{"x": float("nan")}]
+        def set_bd_huge(e): e["dev_prof_breakdown"]["nested"] = 10 ** 5000
+        def set_bd_g2(e): e["dev_prof_breakdown"]["g2_buckets"] = [{"ms_step": 1.0}]
+        def set_bd_g2_deep(e): e["dev_prof_breakdown"]["a"] = [{"b": {"g2_buckets": [{"ms_step": 1.0}]}}]
+        def set_incomplete(e): e["incomplete_steps"] = 2
+        def set_inc_bool(e): e["incomplete_steps"] = False
+        def set_inc_none(e): e["incomplete_steps"] = None
+        def set_inc_nested(e): e["prof1"]["dev_prof_json"] = {"dsv41_verify": {"steps": 17, "incomplete_steps": 17, "dev_ms_step": float("nan")}}
+        def set_inc_bd(e): e["dev_prof_breakdown"]["dsv41_phases_ms_step"] = {"dsv41_verify": {"incomplete_steps": 17}}
+        for i, mut in enumerate((set_q_blank, set_q_ws, set_bd_nan, set_bd_huge, set_bd_g2, set_bd_g2_deep,
+                                 set_incomplete, set_inc_bool, set_inc_none, set_inc_nested, set_inc_bd)):
+            e = self._entry("deepseek41", "lossless", t_total=50.0)
+            mut(e)
+            doc = self._build({"families": {"deepseek41": {"lossless": e}}})
+            self.assertIsNone(self._row(doc, "deepseek41", "lossless")["t_total_dev_ms_step"], f"case {i}")
+
+        # P2-3: blank baseline quality_class never raises IndexError; fails with clean ValueError or rejection.
+        b_blank = copy.deepcopy(self.baselines)
+        next(r for r in b_blank["lossless_ledger"] if r["family"] == "dense")["quality_class"] = "   "
+        with self.assertRaises(ValueError):
+            ledgers_mod.build_ledgers(b_blank, {}, {}, [], roster_ids=self.roster_ids)
+        ok_blank, _ = ledgers_mod.validate_phase2d2_record(
+            self._entry("ltx25", "lossless"), "lossless",
+            dict(self.base_rows[("ltx25", "lossless")], quality_class=""),
+        )
+        self.assertFalse(ok_blank)
+
+    def test_p1_7_and_p1_11_per_run_mode_switches_hashes_and_video_timings(self):
+        # Missing per-run mode on either run must fail even when entry/top-level mode is present.
+        for rk in ("prof0", "prof1"):
+            e = self._entry("deepseek41", "lossless")
+            del e[rk]["mode"]
+            self.assertIsNone(self._row(self._build({"families": {"deepseek41": {"lossless": e}}}), "deepseek41", "lossless")["t_total_dev_ms_step"])
+        # Video: receipt_ok missing/False, switch missing on run or only top-level, missing/mismatched hashes.
+        vid_mutations = [
+            lambda e: e["prof1"].update(receipt_ok=False),
+            lambda e: e["prof0"].pop("receipt_ok"),
+            lambda e: e["prof1"].pop("use_l0_256grf_gemm"),
+            lambda e: (e["prof0"].pop("use_l0_256grf_gemm"), e["prof1"].pop("use_l0_256grf_gemm")),
+            lambda e: e["prof1"].update(output_hashes={"rgb_frames": "z" * 64, "audio_48k": "b" * 64}),
+            lambda e: e["prof0"].update(output_hashes={}),
+            lambda e: e["prof0"].pop("output_hashes"),
+            lambda e: e["dev_prof_breakdown"].update(video_vae_ms=float("nan")),
+            lambda e: e["dev_prof_breakdown"].update(video_vae_ms=10 ** 4000),
+            lambda e: e["dev_prof_breakdown"].update(video_vae_ms=True),
+            lambda e: e["dev_prof_breakdown"].update(dit_dev_ms_step=0),
+            lambda e: e["dev_prof_breakdown"].update(dit_dev_ms_step=-1.0),
+            lambda e: e["dev_prof_breakdown"].update(video_vae_stages_ms={"upload_ms": float("inf")}),
+            lambda e: e["dev_prof_breakdown"].update(audio_vae_ms=-4),
+            lambda e: e["dev_prof_breakdown"].update(audio_vae_ms=False),
+            lambda e: e["dev_prof_breakdown"].update(audio_vae_ms="bogus"),
+        ]
+        for i, mut in enumerate(vid_mutations):
+            with self.subTest(video_case=i):
+                e = self._entry("ltx25", "lossless")
+                mut(e)
+                self.assertIsNone(self._row(self._build({"families": {"ltx25": {"lossless": e}}}), "ltx25", "lossless")["t_total_dev_ms_step"])
+            with self.subTest(minimax_video_case=i):
+                if i >= 13:
+                    em = self._entry("minimax_h3", "lossless")
+                    mut(em)
+                    self.assertIsNone(self._row(self._build({"families": {"minimax_h3": {"lossless": em}}}), "minimax_h3", "lossless")["t_total_dev_ms_step"])
+        # P2-3: 600-deep nested g2_buckets never raises RecursionError; blank Opt-In baseline quality_class raises ValueError.
+        deep = {"g2_buckets": {"x": 1}}
+        for _ in range(600):
+            deep = {"nested": deep}
+        e_deep = self._entry("deepseek41", "lossless")
+        e_deep["dev_prof_breakdown"]["deep_wrap"] = deep
+        ok_deep, _ = ledgers_mod.validate_phase2d2_record(e_deep, "lossless", self.base_rows[("deepseek41", "lossless")])
+        self.assertFalse(ok_deep)
+        b_opt_blank = copy.deepcopy(self.baselines)
+        next(r for r in b_opt_blank["optin_ledger"] if r["family"] == "dense")["quality_class"] = "   "
+        with self.assertRaises(ValueError):
+            ledgers_mod.build_ledgers(b_opt_blank, {}, {}, [], roster_ids=self.roster_ids)
+        # P1-11 merger side: verify phase with incomplete_steps=17 & nan timing fails closed even with valid decode.
+        e = self._entry("deepseek41", "lossless", t_total=1.1)
+        e["dev_prof_breakdown"]["dsv41_phases_ms_step"] = {
+            "dsv41_verify": {"steps": 17, "incomplete_steps": 17, "dev_ms_step": float("nan")},
+            "dsv41_decode": {"steps": 1, "incomplete_steps": 0, "dev_ms_step": 1.1},
+        }
+        # JSON dump/load roundtrip is not needed: merger rejects nonfinite inside breakdown or incomplete_steps directly.
+        self.assertIsNone(self._row(self._build({"families": {"deepseek41": {"lossless": e}}}), "deepseek41", "lossless")["t_total_dev_ms_step"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

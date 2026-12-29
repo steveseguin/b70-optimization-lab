@@ -3,6 +3,8 @@
 #include "ltx25_e2e.hpp"
 #include "ltx25_text_enc.hpp"
 
+#include <optional>
+
 namespace b70::ltx25 {
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -25,14 +27,21 @@ std::unique_ptr<Ltx25TextEncoder> make_ltx25_text_encoder(const std::string& pat
 
 namespace {
 
+bool ltx25_te_dev_prof_on() noexcept {
+    return ltx25_dev_prof_enabled();
+}
+
 class TextBackend final : public Ltx25TextBackend {
 public:
     TextBackend(const std::string& path, const std::vector<sycl::device>& devices, const Ltx25TextEncoderOptions& options)
         : loaded_(std::make_unique<Loaded>()) {
         const sycl::async_handler handler = make_ltx25_async_handler(loaded_->async_latch);
+        const sycl::property_list q_props = ltx25_te_dev_prof_on()
+            ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+            : sycl::property_list{sycl::property::queue::in_order{}};
         for (const sycl::device& d : devices) {
             sycl::context ctx(d, handler);
-            loaded_->queues.emplace_back(ctx, d, handler, sycl::property::queue::in_order{});
+            loaded_->queues.emplace_back(ctx, d, handler, q_props);
         }
         loaded_->post_free.armed = true;
         loaded_->encoder = make_ltx25_text_encoder(path, loaded_->queues, options);
@@ -48,11 +57,31 @@ public:
         const std::vector<int32_t> ids(tokens.begin(), tokens.end());
         Ltx25EncodeRequest request;
         request.tokens = ids;
+        sycl::queue& q0 = loaded_->queues.front();
+        const bool prof_on = ltx25_dev_prof_enabled() && q0.has_property<sycl::property::queue::enable_profiling>();
+        std::optional<sycl::event> b0, b1;
+        if (prof_on) b0 = q0.ext_oneapi_submit_barrier();
         Ltx25TextOutput out = loaded_->encoder->encode(request);
+        if (prof_on) {
+            b1 = q0.ext_oneapi_submit_barrier();
+            b1->wait_and_throw();
+            uint64_t ta = 0, tb = 0;
+            try {
+                ta = b0->get_profiling_info<sycl::info::event_profiling::command_start>();
+                tb = b1->get_profiling_info<sycl::info::event_profiling::command_end>();
+            } catch (...) {
+                ta = tb = 0;
+            }
+            if (tb > ta) te_dev_ms_ += static_cast<double>(tb - ta) * 1e-6;
+        }
         loaded_->async_latch->throw_if_failed("text encode");
         const Ltx25GemmaConfig& cfg = loaded_->encoder->config();
         return {std::move(out.video), std::move(out.audio), out.layout.n_real, cfg.video_dim, cfg.audio_dim};
     }
+
+    double dev_prof_te_ms() const override { return te_dev_ms_; }
+
+    void dev_prof_reset() override { te_dev_ms_ = 0.0; }
 
     void unload() override {
         if (!loaded_) return;
@@ -74,6 +103,7 @@ private:
     };
     std::unique_ptr<Loaded> loaded_;
     std::vector<uint64_t> bytes_;
+    double te_dev_ms_ = 0.0;                        // written only by the TE caller thread; strictly separate from DiT/VAE
 };
 
 } // namespace

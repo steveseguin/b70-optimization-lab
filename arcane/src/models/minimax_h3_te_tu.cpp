@@ -2,12 +2,15 @@
 //
 // All GPU kernel instantiations live in this TU (6 custom SPMD kernels + shared video ops GEMM/RMSNorm/RoPE instantiations,
 // strictly under the 30-kernel budget). Links standalone into libminimax_h3_te_tu.so; tests include minimax_h3_te.hpp and
-// call the non-inline launchers / MiniMaxH3TextEncoder methods so the test TU compiles 0 kernels of its own. Zero env reads.
+// call the non-inline launchers / MiniMaxH3TextEncoder methods so the test TU compiles 0 kernels of its own. Env read: cached B70_PROF only.
 
 #include "minimax_h3_te.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <cstring>
 
 #include <fcntl.h>
@@ -20,6 +23,22 @@ namespace {
 
 namespace ltx = b70::ltx25;
 namespace vid = h3_vid_ops;
+
+bool h3_te_dev_prof_on() noexcept {
+    static const bool on = []() {
+        const char* v = std::getenv("B70_PROF");
+        if (!v || !*v) return false;
+        std::string s(v);
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s == "1" || s == "true" || s == "yes" || s == "on";
+    }();
+    return on;
+}
+
+std::atomic<double>& h3_te_dev_ms_accum() {
+    static std::atomic<double> total{0.0};
+    return total;
+}
 
 // RAII file descriptor with strict pread-only reads; tensor payloads are never read through an mmap pointer.
 class PreadFile {
@@ -254,7 +273,10 @@ sycl::queue make_minimax_h3_te_queue(const sycl::device& dev,
         throw std::invalid_argument("make_minimax_h3_te_queue: non-null AsyncErrorLatch is required");
     const sycl::async_handler ah = ltx::make_ltx25_async_handler(latch);
     const sycl::context ctx({dev}, ah);
-    return sycl::queue(ctx, dev, ah, sycl::property::queue::in_order{});
+    const sycl::property_list props = h3_te_dev_prof_on()
+        ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+        : sycl::property_list{sycl::property::queue::in_order{}};
+    return sycl::queue(ctx, dev, ah, props);
 }
 
 namespace {
@@ -558,6 +580,10 @@ MiniMaxH3TextEncoder::MiniMaxH3TextEncoder(const sycl::queue& q, const ltx::Sing
 
 MiniMaxH3TextEncoder::~MiniMaxH3TextEncoder() = default;
 
+double minimax_h3_te_dev_prof_snapshot_ms() {
+    return h3_te_dev_ms_accum().load(std::memory_order_relaxed);
+}
+
 const minimax_h3_te_config& MiniMaxH3TextEncoder::config() const noexcept {
     static const minimax_h3_te_config kDefaultConfig{};
     return impl_ ? impl_->cfg : kDefaultConfig;
@@ -570,13 +596,28 @@ std::vector<uint16_t> MiniMaxH3TextEncoder::forward(const std::vector<int64_t>& 
     if (token_ids.empty() || token_ids.size() > static_cast<size_t>(impl_->max_tokens))
         throw std::invalid_argument("MiniMaxH3TextEncoder::forward: token_ids length outside [1, max_tokens]");
     const int tokens = static_cast<int>(token_ids.size());
+    const bool prof_on = h3_te_dev_prof_on() && impl_->q.has_property<sycl::property::queue::enable_profiling>();
+    std::optional<sycl::event> te_b0, te_b1;
+    if (prof_on) te_b0 = impl_->q.ext_oneapi_submit_barrier();
     forward_device(token_ids.data(), tokens, impl_->x->get());
     const size_t out_elems = token_ids.size() * static_cast<size_t>(impl_->cfg.hidden);
     std::vector<uint16_t> out(out_elems);
     {
         ltx::ScopedHostStage<uint16_t> out_stage(out_elems, {&impl_->q});
-        impl_->q.memcpy(out_stage.data(), impl_->x->get(), out_elems * sizeof(uint16_t)).wait_and_throw();
-        std::memcpy(out.data(), out_stage.data(), out_elems * sizeof(uint16_t));
+        if (prof_on) {
+            impl_->q.memcpy(out_stage.data(), impl_->x->get(), out_elems * sizeof(uint16_t));
+            te_b1 = impl_->q.ext_oneapi_submit_barrier();
+            te_b1->wait_and_throw();
+            std::memcpy(out.data(), out_stage.data(), out_elems * sizeof(uint16_t));
+            try {
+                const uint64_t ta = te_b0->get_profiling_info<sycl::info::event_profiling::command_start>();
+                const uint64_t tb = te_b1->get_profiling_info<sycl::info::event_profiling::command_end>();
+                if (tb >= ta) h3_te_dev_ms_accum().fetch_add(static_cast<double>(tb - ta) * 1e-6, std::memory_order_relaxed);
+            } catch (...) {}
+        } else {
+            impl_->q.memcpy(out_stage.data(), impl_->x->get(), out_elems * sizeof(uint16_t)).wait_and_throw();
+            std::memcpy(out.data(), out_stage.data(), out_elems * sizeof(uint16_t));
+        }
     }
     impl_->latch->throw_if_failed("TE forward output copy");
     return out;

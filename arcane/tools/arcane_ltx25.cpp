@@ -4,7 +4,7 @@
 // arcane/tools/arcane_ltx25.cpp — LTX 2.5 text to video and audio on 4 or 6 cards, from a file of prompt tokens.
 //
 // Links only the four LTX 2.5 translation units: src/models/ltx25_tu.cpp, ltx25_dit_tu.cpp, ltx25_upscaler_audio_tu.cpp and
-// ltx25_video_vae_tu.cpp. This file compiles no kernel and reads no environment variable. The factories refuse a card that does
+// ltx25_video_vae_tu.cpp. This file compiles no kernel and reads only the cached B70_PROF diagnostic flag. The factories refuse a card that does
 // not report its free memory, so the caller must set ZES_ENABLE_SYSMAN=1 where the driver needs it.
 //
 //   arcane_ltx25 --model-dir DIR --tokens-file FILE --out PREFIX [--json FILE]
@@ -31,6 +31,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -60,6 +61,10 @@ namespace {
 namespace fs = std::filesystem;
 namespace lx = b70::ltx25;
 using Clock = std::chrono::steady_clock;
+
+bool ltx25_cli_prof_on() noexcept {
+    return lx::ltx25_dev_prof_enabled();
+}
 
 constexpr const char* kVersion = "0.1.0";
 constexpr uint64_t kVramReserveBytes = uint64_t{1} << 30;
@@ -771,6 +776,26 @@ JsonObject run(const Cli& cli) {
     timings.raw("video_detail", JsonObject().number("upload_ms", v.upload_ms).number("context_ms", v.context_ms).number("diffusion_ms", v.diffusion_ms).number("download_ms", v.download_ms).text());
     timings.raw("audio_detail", JsonObject().number("decoder_ms", a.decoder_ms).number("vocoder_ms", a.vocoder_ms).number("bwe_ms", a.bwe_ms).text());
 
+    // Optional device-timestamp block: emitted ONLY when B70_PROF is enabled; B70_PROF=0 JSON stays byte-identical.
+    JsonObject dev_prof;
+    if (ltx25_cli_prof_on()) {
+        const lx::Ltx25E2eDevProf& p = t.dev_prof;
+        dev_prof.raw("ltx25_dit", JsonObject()
+                                     .integer("steps", p.dit_steps)
+                                     .integer("incomplete_steps", p.dit_incomplete_steps)
+                                     .number("dev_ms_total", p.dit_dev_ms_total).number("dev_ms_step", p.dit_dev_ms_step)
+                                     .number("stage_a_dev_ms_total", p.dit_stage_a_ms).number("stage_b_dev_ms_total", p.dit_stage_b_ms)
+                                     .number("prepare_ms", p.prepare_ms).number("self_attn_ms", p.self_attn_ms)
+                                     .number("text_attn_ms", p.text_attn_ms).number("cross_attn_ms", p.cross_attn_ms)
+                                     .number("ffn_ms", p.ffn_ms).number("hop_ms", p.hop_ms).number("output_ms", p.output_ms).text())
+                .raw("ltx25_video_vae", JsonObject()
+                                           .number("dev_ms_total", p.video_vae_ms).number("upload_ms", p.video_upload_ms)
+                                           .number("context_ms", p.video_context_ms).number("diffusion_ms", p.video_diffusion_ms)
+                                           .number("download_ms", p.video_download_ms).text())
+                .raw("ltx25_audio_vae", JsonObject().number("dev_ms_total", p.audio_vae_ms).text())
+                .raw("ltx25_te", JsonObject().number("dev_ms_total", p.te_dev_ms).text());
+    }
+
     const auto as_text = [](auto x) { return std::to_string(x); };
     JsonObject receipt;
     receipt.flag("ok", true).str("tool", "arcane_ltx25").str("version", kVersion);
@@ -784,6 +809,7 @@ JsonObject run(const Cli& cli) {
     receipt.raw("timings", timings.text()).raw("outputs_sha256", hashes.text());
     receipt.raw("files", json_array(files, [](const OutputFile& f) { return JsonObject().str("path", f.path).integer("bytes", f.bytes).str("sha256", f.sha256).text(); }));
     receipt.raw("planned_vram_bytes", json_array(planned, as_text)).integer("vmhwm_bytes", peak_host_bytes());
+    if (ltx25_cli_prof_on()) receipt.raw("dev_prof", dev_prof.text());
 
     check_cancel();
     std::cout << "ok total_generate_ms=" << number_text(t.total_generate_ms) << " stage_a_ms=" << number_text(t.stage_a_ms) << " stage_b_ms=" << number_text(t.stage_b_ms)

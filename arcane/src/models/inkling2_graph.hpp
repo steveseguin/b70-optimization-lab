@@ -349,8 +349,16 @@ class Inkling2Rank {
     ink2_tp::Collective* coll;
     // The context drains its queue before this upload buffer is destroyed.
     PageAlignedBuffer<int32_t> staged_ids;
-    ProfAccum decode_prof, prefill_prof;
-    ProfAccum* profile(int m) { return m == 1 ? &decode_prof : &prefill_prof; }
+    // B70_PROF=1: decode steps, prompt steps, and the rows of check(). Inkling2Graph::step names the phase, never the
+    // row count: a prompt can end in one row and a check has any number. The drafter and accept() have their own
+    // accumulators in Inkling2Graph.
+    enum class ProfPhase : uint8_t { Decode, Prefill, Verify };
+    ProfAccum decode_prof, prefill_prof, verify_prof;
+    ProfPhase cur_phase_ = ProfPhase::Decode;   // of the running run_step
+    ProfAccum* profile(ProfPhase p) {
+        return p == ProfPhase::Verify ? &verify_prof : p == ProfPhase::Prefill ? &prefill_prof : &decode_prof;
+    }
+    ProfAccum* profile(int /*m*/) { return profile(cur_phase_); }
     int capacity, batch;
     static constexpr size_t reserve_bytes = size_t(512) << 20;
     size_t memory_budget = 0;
@@ -567,7 +575,7 @@ class Inkling2Rank {
         return reinterpret_cast<const float*>(weights.at(name));
     }
     void dense(const std::string& key, const float* x, float* y, int m) {
-        ScopedProfSink sink(profile(m), key.ends_with("ffn_gate_inp.weight") ? "router projection" : "dense projection");
+        ScopedProfSink sink(profile(m), key.ends_with("ffn_gate_inp.weight") ? "router_proj" : "dense_proj");
         const auto& t = gg.require(key);
         const auto* addr = weights.at(key);
         if (auto it = scalar_layout.find(addr); it != scalar_layout.end())
@@ -616,9 +624,12 @@ class Inkling2Rank {
         const auto prefix = "blk." + std::to_string(physical) + ".";
         const auto gu = prefix + "ffn_gate_up_exps", down = prefix + "ffn_down_exps";
         dense(prefix + "ffn_gate_inp.weight", x, router_logits, m);
-        ScopedProfSink sink(profile(m), physical < 20 ? "nvfp4 experts" : "tail experts");
-        inkling_ops::route(dc.q, router_logits, weight_f32(prefix + "exp_probs_b.bias"),
-                           8.0f, route_ids, route_weights, m);
+        ScopedProfSink sink(profile(m), physical < 20 ? "nvfp4_experts" : "tail_experts");
+        {
+            ScopedProfSink route_sink(profile(m), "moe_route");
+            inkling_ops::route(dc.q, router_logits, weight_f32(prefix + "exp_probs_b.bias"),
+                               8.0f, route_ids, route_weights, m);
+        }
         if (!route_trace_path.empty()) [[unlikely]] trace_routes(physical, m);
         const auto *g = weights.at(gu + ".weight"), *d = weights.at(down + ".weight");
         const auto *gs = weights.contains(gu + ".scale") ? weight_f32(gu + ".scale") : nullptr;
@@ -799,7 +810,7 @@ class Inkling2Rank {
     // exchange of a step's rows (advance = false) reads the phase the first one used.
     template<class Consume> void exchange_at(int m, int rows, size_t offset, bool advance,
                                              const float* (&src)[ink_p2p::max_ranks], Consume&& consume) {
-        ScopedProfSink sink(profile(m), "tp exchange");
+        ScopedProfSink sink(profile(m), "tp_exchange");
         if (peers) {
             const int ph = advance ? phase : phase ^ 1;
             for (int k = 0; k < world; ++k) src[k] = peers->src(rank, k, ph) + offset;
@@ -1467,8 +1478,8 @@ class Inkling2Rank {
     static void copy_kv_rows_on(sycl::queue& q, const uint16_t* src, uint16_t* dst, size_t rows, size_t cols,
                                 size_t src_stride, size_t dst_stride) {
         const size_t blocks = rows * (cols / 16);
-        q.parallel_for(sycl::nd_range<1>{(blocks + 63) / 64 * 64, 64},
-                       CopyKvRows{{}, src, dst, src_stride, dst_stride, cols / 16, blocks});
+        prof_emit(q.parallel_for(sycl::nd_range<1>{(blocks + 63) / 64 * 64, 64},
+                                 CopyKvRows{{}, src, dst, src_stride, dst_stride, cols / 16, blocks}));
     }
     void copy_kv_rows(const uint16_t* src, uint16_t* dst, size_t rows, size_t cols, size_t src_stride, size_t dst_stride) {
         copy_kv_rows_on(dc.q, src, dst, rows, cols, src_stride, dst_stride);
@@ -1498,8 +1509,8 @@ class Inkling2Rank {
             const size_t items = std::max(chunks, std::max(head, tail));
             if (items > std::numeric_limits<size_t>::max() - (wg - 1))
                 throw std::overflow_error("Inkling VMM clear range");
-            q.parallel_for(sycl::nd_range<1>{(items + wg - 1) / wg * wg, wg},
-                           InkVmmClearKernel{{}, dst, head, chunks, tail});
+            prof_emit(q.parallel_for(sycl::nd_range<1>{(items + wg - 1) / wg * wg, wg},
+                                     InkVmmClearKernel{{}, dst, head, chunks, tail}));
         }
     };
 
@@ -2225,6 +2236,7 @@ class Inkling2Rank {
         const auto end = saved_boundaries.begin() + num_saved;
         const auto it = std::find(saved_boundaries.begin(), end, bank[0]);
         const float *inv_a = it != end ? decode_inv + size_t(it - saved_boundaries.begin()) * batch : nullptr;
+        ScopedProfSink sink(profile(m), "feedback_msg");
         feedback_mix.launch(queue(), bank[0], last, loop_query, loop_kv_query, inv_a,
                             bs.loop_messages, bs.decode_messages, m);
     }
@@ -2262,7 +2274,7 @@ class Inkling2Rank {
                 ctl.down[j] = w.down[j]; ctl.gain[j] = w.gain[j]; ctl.forget[j] = w.forget[j];
                 ctl.y[j] = bs.controlled + size_t(j) * cells;
             }
-            { ScopedProfSink control(profile(m), "feedback control"); depth_mix::launch_control(queue(), ctl, ::b70::prof_emit); }
+            { ScopedProfSink control(profile(m), "feedback_control"); depth_mix::launch_control(queue(), ctl, ::b70::prof_emit); }
             if (dumping()) dump_tensor("loop_q_inp-" + std::to_string(il), bs.controlled, block_width, m);
         }
         for (int j = 0; j < norm.nj; ++j) {
@@ -2270,6 +2282,7 @@ class Inkling2Rank {
             norm.j[j] = {x, block_width, w.norm[j], bs.normalized + size_t(j) * cells, block_width};
             if (m == 1) { norm.j[j].ps = cells; norm.j[j].parts = bs.proj_parts + 3 * j * cells; }
         }
+        ScopedProfSink sink(profile(m), "rmsnorm");
         depth_mix::launch_rmsnorm(queue(), norm, ::b70::prof_emit);
     }
 
@@ -2295,7 +2308,7 @@ class Inkling2Rank {
         const int lnh = hs ? nh : query_heads, lnkv = hs ? nkv : kv_heads, h0 = hs ? head0 : 0, k0 = hs ? kvh0 : 0;
         auto &q = queue();
         {
-            ScopedProfSink projections(profile(m), "dense projection");
+            ScopedProfSink projections(profile(m), "qkv_proj");
             const size_t cells = size_t(m) * block_width;
             const size_t stride = m == 1 ? 3 * cells : inkling_ops::projection_part_cells(m, block_width);
             inkling_ops::ProjectionList jobs{};
@@ -2306,7 +2319,7 @@ class Inkling2Rank {
                 const int plane = inputs[j] == inputs[0] ? 0 : j;
                 const auto addr = weights.at(name);
                 if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
-                    ScopedProfSink scalar(profile(m), "scalar attention projection");
+                    ScopedProfSink scalar(profile(m), "scalar_attn_proj");
                     inkling_ops::packed_scalar(q,addr,it->second,rows,block_width,inputs[j],m,dst,expert_hidden);
                     return;
                 }
@@ -2351,7 +2364,10 @@ class Inkling2Rank {
         prep.R = bs.r; prep.Rc = bs.rc; prep.rel_clip = w.rclip + size_t(h0) * rel_width; prep.rel_clip_thr = 8.0f;
         prep.rel_bias = w.bias; prep.tab = m < 16 ? bs.table : nullptr; prep.tab_live = std::min(window,pos+m);
         ScopedProfSink sink(profile(m), "attention");
-        swa_relpe::launch_prep(queue(), prep);
+        {
+            ScopedProfSink prep_sink(profile(m), "attn_prep");
+            swa_relpe::launch_prep(queue(), prep);
+        }
         if (dumping() && !hs) {   // (a split layer holds a slice of the heads: these per-head rows are not dumped)
             const std::string suffix = dumping() ? "-" + std::to_string(il) : std::string{};
             dump_tensor("Qcur"+suffix, bs.q, head_width, query_heads, m);
@@ -2367,7 +2383,7 @@ class Inkling2Rank {
         attn.sink = bs.sink; attn.gate = bs.gate; attn.out = bs.att;
         if (full) swa_relpe::launch_attn_full<3>(queue(), attn, attn_workspace);
         else swa_relpe::launch_attn_window<3>(queue(), attn, attn_workspace);
-        ScopedProfSink output(profile(m), "attention output projection");
+        ScopedProfSink output(profile(m), "wo_proj");
         const auto key = w.prefix + "attn_output.weight";
         if (hs) {
             // Fold all twelve segments in one-card order, either replicated or by column or token owner.
@@ -2409,7 +2425,7 @@ class Inkling2Rank {
                 // Publish compact slices in the consumed phase. Only exchange advances phase.
                 const float *src_done[ink_p2p::max_ranks]{};
                 for (int k = 0; k < world; ++k) src_done[k] = peers->src(rank, k, ph) + done_at;
-                ScopedProfSink sink(profile(m), "tp exchange");
+                ScopedProfSink sink(profile(m), "tp_exchange");
                 peers->gpu_barrier(dc.q, rank, mailbox_seq);
                 static const bool col_tail_on = env_flag("B70_INK_TP_COL_WO_TAIL", true);
                 const bool use_tail = m == 1 && col_tail_on && tail.w != nullptr;
@@ -2427,7 +2443,7 @@ class Inkling2Rank {
                 // Its rendezvous follows every in-order gather, so no rank can reuse ph too soon.
                 const float *src_done[ink_p2p::max_ranks]{};
                 for (int k = 0; k < world; ++k) src_done[k] = peers->src(rank, k, ph) + done_at;
-                ScopedProfSink sink(profile(m), "tp exchange");
+                ScopedProfSink sink(profile(m), "tp_exchange");
                 peers->gpu_barrier(dc.q, rank, mailbox_seq);
                 ink_p2p::gather_wo_rows(q, world, src_done, m, bs.projected);
                 return false;
@@ -2543,6 +2559,7 @@ class Inkling2Rank {
             } else if (feedback) {
                 messages = bs.loop_messages;
                 const size_t row = size_t(2 * (p - 6)) * block_width;
+                ScopedProfSink sink(profile(m), "feedback_msg");
                 block_mix(bank, bank_last, loop_query + row, 2, m, bs.loop_messages);
                 block_mix(bank, bank_last, loop_kv_query + row, 2, m, bs.loop_messages + 2 * cells);
             }
@@ -2568,7 +2585,7 @@ class Inkling2Rank {
                 ctl.n = block_width; ctl.ntok = m; ctl.half = w.packed_control; ctl.z = bs.z;
                 ctl.cur[0] = bs.mixed; ctl.msg[0] = messages + cells; ctl.y[0] = bs.controlled;
                 ctl.down[0] = w.down[3]; ctl.gain[0] = w.gain[3]; ctl.forget[0] = w.forget[3];
-                { ScopedProfSink control(profile(m), "feedback control"); depth_mix::launch_control(queue(), ctl, ::b70::prof_emit); }
+                { ScopedProfSink control(profile(m), "feedback_control"); depth_mix::launch_control(queue(), ctl, ::b70::prof_emit); }
                 if (dumping()) dump_tensor("loop_ffn_inp"+suffix, bs.controlled, block_width, m);
                 depth_mix::NormArgs norm{};
                 norm.n = block_width; norm.nrows = m; norm.nj = 1; norm.eps = norm_epsilon;
@@ -2576,6 +2593,7 @@ class Inkling2Rank {
                 if (m == 1 && p < 20 && compact_nv) {
                     norm.j[0].parts = bs.proj_parts; norm.j[0].ps = block_width;
                 }
+                ScopedProfSink norm_sink(profile(m), "rmsnorm");
                 depth_mix::launch_rmsnorm(queue(), norm, ::b70::prof_emit);
             } else {
                 mix.norm = true; mix.norm_w[0] = w.ffn_norm; mix.y[0] = bs.normalized;
@@ -2617,6 +2635,7 @@ class Inkling2Rank {
         : gg(file), dc(context), rank(r), world(tp), coll(collective),
           decode_prof(r ? "inkling-decode-r" + std::to_string(r) : std::string("inkling-decode")),
           prefill_prof(r ? "inkling-prefill-r" + std::to_string(r) : std::string("inkling-prefill")),
+          verify_prof(r ? "inkling-verify-r" + std::to_string(r) : std::string("inkling-verify")),
           capacity(ctx), batch(std::min(ctx, max_step)) {
         official_layout = is_official_layout(gg);
         bf16_embedding = gg.require("token_embd.weight").type == GGML_BF16;
@@ -2816,11 +2835,17 @@ class Inkling2Rank {
     // slice. ids_out (one card) receives the arg-max of the last row, or of every row when keep; at TP > 1 the
     // rank's picks go to pick_host instead. before_wait runs on this rank's queue before the final wait.
     void run_step(const int32_t* tokens, int m, int position, int rows, bool keep, int32_t* ids_out,
-                  bool capture_taps, const std::function<void()>& before_wait) {
+                  bool capture_taps, const std::function<void()>& before_wait, ProfPhase phase_now) {
         const uint32_t initial_seq = mailbox_seq;
         keep_states = keep;
-        auto* prof = profile(m);
-        ScopedProfSink sink(prof, "depth mix and controls");
+        struct PhaseScope {   // every profile(m) below files this step's launches under its phase
+            ProfPhase& cur;
+            const ProfPhase prev;
+            PhaseScope(ProfPhase& c, ProfPhase v) : cur(c), prev(std::exchange(c, v)) {}
+            ~PhaseScope() { cur = prev; }
+        } phase_scope(cur_phase_, phase_now);
+        auto* prof = profile(phase_now);
+        ScopedProfSink sink(prof, "depth_mix");
         const auto start = prof->on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::copy_n(tokens, m, staged_ids.data());
         bool pics = false;
@@ -2845,6 +2870,7 @@ class Inkling2Rank {
             depth_mix::NormArgs a{};
             a.nj = 1; a.nrows = j - i; a.n = width; a.eps = norm_epsilon;
             a.j[0] = {rows0, width, weight_f32("token_embd_norm.weight"), rows0, width};
+            ScopedProfSink norm_sink(prof, "rmsnorm");
             depth_mix::launch_rmsnorm(dc.q, a, ::b70::prof_emit);
             i = j;
         }
@@ -2852,7 +2878,7 @@ class Inkling2Rank {
         keep_states = false;
         const int id_count = rows ? (keep ? rows : 1) : 0;
         if (rows) {
-            ScopedProfSink head(prof, "output head");
+            ScopedProfSink head(prof, "output_head");
             if (head_type == GGML_Q6_K) {
                 const auto* head_w = reinterpret_cast<const uint32_t*>(weights.at("output.weight")) +
                                      inkling_ops::head_bytes(1, width) / sizeof(uint32_t) * size_t(head_sliced ? 0 : head_first);
@@ -2896,6 +2922,7 @@ public:
     ~Inkling2Rank() {
         decode_prof.report(stderr);
         prefill_prof.report(stderr);
+        verify_prof.report(stderr);
         // The graph drained every queue and closed every peer import of this buffer before the ranks go.
         if (pooled_partials) {
             try { dc.q.wait(); } catch (...) {}
@@ -3716,6 +3743,7 @@ public:
         for (auto& rk : ranks) {
             rk->mailbox_seq = 0;
             rk->mailbox_timeout = 0;
+            for (auto* a : {&rk->decode_prof, &rk->prefill_prof, &rk->verify_prof}) a->pending.clear();
         }
         coll.resync();
         resync_exchange();
@@ -3739,10 +3767,18 @@ public:
 
     int32_t forward_chunk(const int32_t* tokens, int m, bool compute_logits) override {
         const int rows = dump_head ? m : compute_logits ? 1 : 0;
-        step(tokens, m, rows, false);
+        const bool hinted = std::exchange(prompt_hint_, false), more = future_tokens > 0;
+        prompt_closing_ = hinted;   // also when the step throws: the feed loop still makes its closing call
+        step(tokens, m, rows, false, nullptr, hinted || position == 0);
+        prompt_closing_ = hinted && !more;
         return compute_logits ? checked_ids[0] : -1;
     }
-    void set_prefill_future_tokens(int n_future_tokens) override { future_tokens = std::max(0, n_future_tokens); }
+    // The prompt loop calls this before every chunk and once more when it ends. The last call feeds nothing, so the
+    // one-row step after it is decode.
+    void set_prefill_future_tokens(int n_future_tokens) override {
+        future_tokens = std::max(0, n_future_tokens);
+        prompt_hint_ = !std::exchange(prompt_closing_, false);
+    }
 
     // Check rows: tokens[0] is the newest committed token, tokens[1..m) the guesses. ids[i] is the target's
     // choice after row i, from the same per-row arithmetic as a one-row step. The position advances by m
@@ -3767,7 +3803,7 @@ public:
                 rk->dc.q.memcpy(rk->bs.conv[rk->block_parity], rk->conv_tok + size_t(k - 1) * conv_all,
                                 conv_all * sizeof(float));
         if (df2) {
-            ScopedProfSink sink(&accept_prof, "drafter context");
+            ScopedProfSink sink(&accept_prof, "drafter_context");
             df2->inject(r0().taps, pos0, k);
             if (keep_tap_ring_) ring_put(pos0, k, r0().taps);   // #187
         }
@@ -4160,12 +4196,17 @@ private:
         if (sp.prep_len < 0 || size_t(sp.prep_len) > seen.size())
             throw std::logic_error("Inkling DFlash-2 shortlist: the history prefix changed before preparation");
         const auto t0 = std::chrono::steady_clock::now();
-        df2->prepare(seen.data(), size_t(sp.prep_len));
+        {
+            ScopedProfSink sink(&draft_prof, "drafter_shortlist");
+            df2->prepare(seen.data(), size_t(sp.prep_len));
+        }
         sp.tprep = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         // prepare() waits for its uploads and gathers internally. Amortize this setup over actual draft calls.
         if (draft_prof.on) {
-            draft_prof.add_host("drafter shortlist", sp.tprep * 1000.0);
-            draft_prof.wall_ms += sp.tprep * 1000.0;
+            draft_prof.add_host("drafter_shortlist", sp.tprep * 1000.0);
+            // Fold the gathers here: other steps may run before the next draft, which must not count into its GPU span.
+            draft_prof.collect(sp.tprep * 1000.0, 0);
+            --draft_prof.steps;
         }
         sp.prep = df2->last_prepare();
         sp.prepared = true;
@@ -4173,6 +4214,8 @@ private:
     std::unique_ptr<ink_df2::Drafter> df2;
     std::vector<int32_t> seen;     // DFlash-2 request history: prompt and committed tokens
     int future_tokens = 0;
+    // Profiler phase of a one-row forward_chunk: announced as a prompt chunk, and whether the loop's closing call is due.
+    bool prompt_hint_ = false, prompt_closing_ = false;
     bool spec_stats = false;
     bool spec_dirty = false;       // the current request ran a drafted or plain step since its stats were printed
     std::ostream* gen_sink = nullptr;
@@ -4230,7 +4273,11 @@ private:
         }
     }
 
-    void step(const int32_t* tokens, int m, int rows, bool is_check, const JsonVerifyPlan* plan = nullptr) {
+    // is_prompt only files a one-row step under the prompt's profile. Several unchecked rows are always a prompt.
+    void step(const int32_t* tokens, int m, int rows, bool is_check, const JsonVerifyPlan* plan = nullptr,
+              bool is_prompt = false) {
+        using ProfPhase = Inkling2Rank::ProfPhase;
+        const ProfPhase phase = is_check ? ProfPhase::Verify : is_prompt || m > 1 ? ProfPhase::Prefill : ProfPhase::Decode;
         if (!usable) throw std::logic_error("Reset Inkling2Graph after a failed forward");
         if (checked_rows) throw std::logic_error("Accept the checked Inkling rows first");
         if (!tokens || m < 1 || m > batch || m > capacity - position)
@@ -4263,8 +4310,8 @@ private:
             // Keep the callback and continue capturing checks for the subsequent accept().
             capture_taps = skip < m;
             ring_from = std::min(m, std::max(skip, m - ink_df2::WIN));
-            inject = [this, m, skip, keep_ring] {
-                ScopedProfSink inj(r0().profile(m), "drafter context");
+            inject = [this, m, skip, keep_ring, phase] {
+                ScopedProfSink inj(r0().profile(phase), "drafter_context");
                 df2->inject(r0().taps, position, m, skip);
                 if (!keep_ring) return;
                 const int from = std::max(skip, m - ink_df2::WIN);
@@ -4274,9 +4321,16 @@ private:
         const std::function<void()> none;
         try {
             coll.run([&](int r) {
-                ranks[size_t(r)]->ensure_vmm_kv_rank(position + m);
-                ranks[size_t(r)]->run_step(tokens, m, position, rows, keep, checked_ids.data(),
-                                          capture_taps, r == 0 ? inject : none);
+                auto& rk = *ranks[size_t(r)];
+                {   // K/V page growth belongs to the step that needs it: its launches and its time
+                    ProfAccum* prof = rk.profile(phase);
+                    ScopedProfSink sink(prof, "kv_grow");
+                    const double t0 = prof->on ? now_s() : 0.0;
+                    rk.ensure_vmm_kv_rank(position + m);
+                    if (prof->on) prof->wall_ms += (now_s() - t0) * 1e3;
+                }
+                rk.run_step(tokens, m, position, rows, keep, checked_ids.data(),
+                            capture_taps, r == 0 ? inject : none, phase);
             });
         } catch (...) {
             drain_all();

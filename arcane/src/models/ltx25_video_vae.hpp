@@ -18,9 +18,13 @@
 // a time, which bounds the workspace without changing the result.
 
 #include "ltx25_upscaler.hpp"
+#include "ltx25_e2e.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <optional>
 #include <numbers>
+#include <string>
 
 namespace b70::ltx25 {
 
@@ -917,6 +921,7 @@ inline void check_vae_spans(const Ltx25VideoVaeConfig& c, const Ltx25VideoVaeSha
     if (latent != g.cells() * static_cast<size_t>(c.in_channels)) throw std::invalid_argument("LTX 2.5 video VAE: the latent has the wrong size");
     if (rgb != s.rgb_elems(c)) throw std::invalid_argument("LTX 2.5 video VAE: the noise or the video has the wrong size");
 }
+
 } // namespace detail
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1638,6 +1643,20 @@ private:
         if (!s.fits(cap_) || row > host_.size()) throw std::invalid_argument("Ltx25VideoVaeRunner: the latent exceeds the limits");
         detail::VaeClock clock(timings);
         const QueueDrain drain(q_);
+        const bool dev_prof_on = q_.has_property<sycl::property::queue::enable_profiling>();
+        std::optional<sycl::event> up0, up1, cx0, cx1, df0, df1, dl0, dl1;
+        const auto read_pair = [](const std::optional<sycl::event>& a, const std::optional<sycl::event>& b, std::atomic<double>& slot) {
+            if (!a || !b) return;
+            uint64_t ta = 0, tb = 0;
+            try {
+                ta = a->get_profiling_info<sycl::info::event_profiling::command_start>();
+                tb = b->get_profiling_info<sycl::info::event_profiling::command_end>();
+            } catch (...) {
+                return;     // missing timestamp only; queue waits above propagate sync failures
+            }
+            if (tb >= ta) slot.fetch_add(static_cast<double>(tb - ta) * 1e-6, std::memory_order_relaxed);
+        };
+        auto& dsums = ltx25_video_vae_active_stage_sums();
         try {
             const auto lap = [&](double Ltx25VideoVaeTimings::*slot) {
                 if (clock) q_.wait_and_throw();
@@ -1648,6 +1667,7 @@ private:
                 const size_t step = host_.size() / elems_per_unit;
                 for (size_t i = 0; i < units; i += step) fn(i, std::min(step, units - i));
             };
+            if (dev_prof_on) up0 = q_.ext_oneapi_submit_barrier();
             staged(static_cast<size_t>(s.padded_frames) * static_cast<size_t>(g.height) * static_cast<size_t>(g.width), channels, [&](size_t first, size_t n) {
                 ltx25_vae_latent_rows<uint16_t>(c, g, latent, first, n, host_.data());
                 q_.memcpy(latent_ + first * channels, host_.data(), n * channels * 2);
@@ -1659,13 +1679,19 @@ private:
                 q_.memcpy(buf_.pixels + first * row, host_.data(), n * row * 2);
                 q_.wait_and_throw();
             });
+            if (dev_prof_on) up1 = q_.ext_oneapi_submit_barrier();
             lap(&Ltx25VideoVaeTimings::upload_ms);
+            if (dev_prof_on) { up1->wait_and_throw(); read_pair(up0, up1, dsums.upload); up0.reset(); up1.reset(); cx0 = q_.ext_oneapi_submit_barrier(); }
 
             Ops ops{*this};
             const uint16_t* context = run_ltx25_vae_context(ops, net_, s, buf_);
+            if (dev_prof_on) cx1 = q_.ext_oneapi_submit_barrier();
             lap(&Ltx25VideoVaeTimings::context_ms);
+            if (dev_prof_on) { cx1->wait_and_throw(); read_pair(cx0, cx1, dsums.context); cx0.reset(); cx1.reset(); df0 = q_.ext_oneapi_submit_barrier(); }
             const uint16_t* video = run_ltx25_vae_diffusion(ops, net_, s, context, buf_);
+            if (dev_prof_on) df1 = q_.ext_oneapi_submit_barrier();
             q_.wait_and_throw();
+            if (dev_prof_on) { read_pair(df0, df1, dsums.diffusion); df0.reset(); df1.reset(); dl0 = q_.ext_oneapi_submit_barrier(); }
             lap(&Ltx25VideoVaeTimings::diffusion_ms);
 
             staged(rows, row, [&](size_t first, size_t n) {
@@ -1673,7 +1699,9 @@ private:
                 q_.wait_and_throw();
                 ltx25_vae_unpatchify<uint16_t>(c, s, first, n, host_.data(), rgb);
             });
+            if (dev_prof_on) dl1 = q_.ext_oneapi_submit_barrier();
             lap(&Ltx25VideoVaeTimings::download_ms);
+            if (dev_prof_on) { dl1->wait_and_throw(); read_pair(dl0, dl1, dsums.download); dl0.reset(); dl1.reset(); }
         } catch (...) {
             if (!QueueDrain::drain(q_)) poisoned_ = true;
             throw;

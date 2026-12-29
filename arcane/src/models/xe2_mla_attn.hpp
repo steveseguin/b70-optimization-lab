@@ -29,6 +29,7 @@
 
 #include "dispatch_m.hpp"
 #include "platform.hpp"
+#include "prof_hook.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -1757,7 +1758,8 @@ inline bool launch_mla_rope_kv_write(
     float*                c_kv_normed_out  = nullptr,
     float*                k_pe_out         = nullptr,
     int                   q_src_head_stride = 0,  // Q_src head stride (default: q_head_stride)
-    int                   q_src_pe_offset   = -1  // Q_src q_pe offset (default: q_pe_offset)
+    int                   q_src_pe_offset   = -1, // Q_src q_pe offset (default: q_pe_offset)
+    ProfEmitFn            emit              = nullptr   // receives the submitted event (null: no profiling)
 ) {
     if (!q.is_in_order() || M <= 0 || H_local < 0 || kv_lora_rank <= 0 || (kv_lora_rank % 32) != 0 ||
         qk_rope <= 0 || (qk_rope % 32) != 0 || pos0 < 0 || !c_kv || !k_pe) {
@@ -1785,7 +1787,7 @@ inline bool launch_mla_rope_kv_write(
     const bool fuse_norm = (kv_a_norm_w != nullptr);
 
     auto launch = [&]<MlaKvFormat FMT, bool FN>() {
-        q.parallel_for(
+        const sycl::event ev = q.parallel_for(
             sycl::nd_range<1>(n_wgs * wg_sgs * 16u, wg_sgs * 16u),
             detail::MlaRopeKvWriteKernel<FMT, FN>{
                 Q_src, Q_dst, c_kv, kv_a_norm_w, k_pe, rope_factors,
@@ -1793,6 +1795,7 @@ inline bool launch_mla_rope_kv_write(
                 M, H_local, kv_lora_rank, qk_rope, q_head_stride, q_pe_offset,
                 c_kv_stride, k_pe_stride, kv_stride, sc_stride, pos0, pos_map4, rms_eps, resolved,
                 q_src_head_stride, q_src_pe_offset});
+        if (emit) emit(ev);
     };
 
     if (kv_fmt == MlaKvFormat::FP16) {
@@ -1834,7 +1837,8 @@ inline bool launch_mla_absorbed_decode(
     int               sc_stride    = 18,
     float*            scratch_buf  = nullptr,
     size_t            scratch_floats = 0,
-    bool              allow_dpas     = true   // false: exact FP32 SIMT part kernel (--mode lossless)
+    bool              allow_dpas     = true,  // false: exact FP32 SIMT part kernel (--mode lossless)
+    ProfEmitFn        emit           = nullptr   // receives each submitted event (part, merge)
 ) {
     if (!q.is_in_order() || !Q || !out || M < 1 || M > 8 || pos0 < 0 ||
         H_local < 1 || H_local > 20 || kv_lora_rank != 512 || qk_rope != 64 ||
@@ -1884,11 +1888,12 @@ inline bool launch_mla_absorbed_decode(
             const int m_blocks = (M + MR - 1) / MR;
             const size_t n_wgs = static_cast<size_t>(m_blocks) * static_cast<size_t>(n_splits);
             const size_t wg_t  = static_cast<size_t>(HG * MR * 8);
-            q.parallel_for(
+            const sycl::event ev = q.parallel_for(
                 sycl::nd_range<2>(sycl::range<2>(n_wgs, wg_t), sycl::range<2>(1u, wg_t)),
                 detail::MlaAbsorbedDecodeDpasPartKernel<FMT, HG, MR, WF>{
                     Q, kv_lat_f16, kv_lat_q8, kv_lat_sc, part_o, part_ms,
                     M, pos0, H_local, n_splits, blk, kv_stride, sc_stride, scale});
+            if (emit) emit(ev);
         };
         auto dpas_mr = [&]<MlaKvFormat FMT, int HG, int MR>() {
             if (write_final) dpas_part.template operator()<FMT, HG, MR, true>();
@@ -1913,11 +1918,12 @@ inline bool launch_mla_absorbed_decode(
             const int m_blocks = (M + MR - 1) / MR;
             const size_t n_wgs = static_cast<size_t>(m_blocks) * static_cast<size_t>(n_splits);
             const size_t wg_t  = static_cast<size_t>(WG_Q * 16);
-            q.parallel_for(
+            const sycl::event ev = q.parallel_for(
                 sycl::nd_range<2>(sycl::range<2>(n_wgs, wg_t), sycl::range<2>(1u, wg_t)),
                 detail::MlaAbsorbedDecodePartKernel<FMT, WG_Q, HPG, MR, WF>{
                     Q, kv_lat_f16, kv_lat_q8, kv_lat_sc, part_o, part_ms,
                     M, pos0, H_local, n_splits, blk, kv_stride, sc_stride, scale});
+            if (emit) emit(ev);
         };
 
         auto dispatch_mr = [&]<MlaKvFormat FMT, int WG_Q, int HPG, int MR>() {
@@ -1950,9 +1956,10 @@ inline bool launch_mla_absorbed_decode(
 
     if (!write_final) {
         const size_t total_heads = static_cast<size_t>(M) * static_cast<size_t>(H_local);
-        q.parallel_for(
+        const sycl::event ev = q.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(total_heads, 16u), sycl::range<2>(1u, 16u)),
             detail::MlaAbsorbedDecodeMergeKernel{part_o, part_ms, out, H_local, n_splits});
+        if (emit) emit(ev);
     }
     return true;
 }
@@ -1976,7 +1983,7 @@ inline bool mla_prefill_dpas_profitable(
 inline bool launch_mla_absorbed_prefill_dpas(
     sycl::queue& q, const float* Q, MlaKvFormat kv_fmt, const sycl::half* kv_lat_f16,
     const int8_t* kv_lat_q8, const sycl::half* kv_lat_sc, float* out,
-    int M, int pos0, int H_local, float scale, bool exact2
+    int M, int pos0, int H_local, float scale, bool exact2, ProfEmitFn emit = nullptr
 ) {
     const auto aligned = [](const void* p) { return p && (reinterpret_cast<uintptr_t>(p) & 63u) == 0u; };
     if (!q.is_in_order() || !aligned(Q) || !aligned(out) || M < 16 || verify_mode_on() ||
@@ -1990,9 +1997,10 @@ inline bool launch_mla_absorbed_prefill_dpas(
         constexpr size_t wg = Kernel::WG_THREADS;
         const size_t rows = (M + M_BLOCK - 1) / M_BLOCK;
         const size_t groups = (H_local + Kernel::RC - 1) / Kernel::RC;
-        q.parallel_for(sycl::nd_range<2>({rows, groups * wg}, {1u, wg}),
+        const sycl::event ev = q.parallel_for(sycl::nd_range<2>({rows, groups * wg}, {1u, wg}),
             Kernel{{Q, kv_lat_f16, kv_lat_q8, kv_lat_sc, out, nullptr,
                     M, pos0, H_local, 1, pos0 + M, 576, 18, scale}});
+        if (emit) emit(ev);
     };
     auto dispatch = [&]<MlaKvFormat FMT>() {
         if (exact2) launch.template operator()<FMT, true>();
@@ -2018,7 +2026,8 @@ inline bool launch_mla_moe_route(
     float*           out_wts,                    // [M, top_k]
     const float*     exp_probs_b     = nullptr,  // [n_experts] selection bias (noaux_tc), weights stay unbiased!
     const float*     gate_inp_bias   = nullptr,  // optional pre-gating logit bias [n_experts]
-    float            norm_eps        = 6.103515625e-5f   // llama.cpp weights_sum clamp (smallest normal F16)
+    float            norm_eps        = 6.103515625e-5f,  // llama.cpp weights_sum clamp (smallest normal F16)
+    ProfEmitFn       emit            = nullptr
 ) {
     if (!q.is_in_order() || !logits || !out_ids || !out_wts ||
         M <= 0 || n_experts <= 0 || n_experts > 512 || top_k <= 0 || top_k > 16 || top_k > n_experts) {
@@ -2033,21 +2042,23 @@ inline bool launch_mla_moe_route(
         if (esimd64_ok) {
             const size_t wg   = (M >= 16) ? 16u : 1u;
             const size_t glob = ((static_cast<size_t>(M) + wg - 1u) / wg) * wg;
-            q.parallel_for(
+            const sycl::event ev = q.parallel_for(
                 sycl::nd_range<1>(glob, wg),
                 detail::MlaMoeRoute64EsimdKernel<GF>{
                     logits, gate_inp_bias, exp_probs_b, out_ids, out_wts,
                     M, n_experts, top_k, norm_topk, routed_scaling_factor, norm_eps});
+            if (emit) emit(ev);
             return;
         }
         auto launch_sg = [&]<int U_MAX>() {
             constexpr size_t WG_SG = 4u;
             const size_t n_wgs = static_cast<size_t>((M + 3) / 4);
-            q.parallel_for(
+            const sycl::event ev = q.parallel_for(
                 sycl::nd_range<1>(n_wgs * WG_SG * 16u, WG_SG * 16u),
                 detail::MlaMoeRouteSg16Kernel<GF, U_MAX>{
                     logits, gate_inp_bias, exp_probs_b, out_ids, out_wts,
                     M, n_experts, top_k, norm_topk, routed_scaling_factor, norm_eps});
+            if (emit) emit(ev);
         };
         if      (n_experts <= 128) launch_sg.template operator()<8>();
         else if (n_experts <= 256) launch_sg.template operator()<16>();
@@ -2084,7 +2095,8 @@ inline bool launch_mla_head_gemv(
     int            y_row_stride,
     int            y_head_stride,
     bool           exact2 = true,
-    bool           head_gemm_xmx = env_flag("B70_MLA_HEAD_GEMM_XMX", true)
+    bool           head_gemm_xmx = env_flag("B70_MLA_HEAD_GEMM_XMX", true),
+    ProfEmitFn     emit = nullptr
 ) {
     if (!q.is_in_order() || !W || !X || !Y || M <= 0 || H_local <= 0 || N <= 0 || K <= 0 ||
         (w_q8 && (K % 32) != 0) || (!w_q8 && (reinterpret_cast<uintptr_t>(W) & 3u) != 0u)) {
@@ -2102,8 +2114,9 @@ inline bool launch_mla_head_gemv(
             constexpr size_t wg = Kernel::WG_THREADS;
             const size_t rows = (M + M_WG - 1) / M_WG;
             const size_t cols = (N + Kernel::N_WG - 1) / Kernel::N_WG;
-            q.parallel_for(sycl::nd_range<3>({rows * wg, cols, size_t(H_local)}, {wg, 1u, 1u}),
+            const sycl::event ev = q.parallel_for(sycl::nd_range<3>({rows * wg, cols, size_t(H_local)}, {wg, 1u, 1u}),
                 Kernel{W, X, Y, M, N, K, row_bytes, x_row_stride, x_head_stride, y_row_stride, y_head_stride});
+            if (emit) emit(ev);
         };
         auto tile = [&]<bool Q8, bool EXACT2>() {
             if (M <= 64) gemm.template operator()<Q8, EXACT2, 64>();
@@ -2124,11 +2137,12 @@ inline bool launch_mla_head_gemv(
     const size_t n_wgs = (tasks + SG_PER_WG - 1u) / SG_PER_WG;
     const size_t head_bytes = row_bytes * static_cast<size_t>(N);
     auto launch = [&]<bool Q8>() {
-        q.parallel_for(
+        const sycl::event ev = q.parallel_for(
             sycl::nd_range<1>(n_wgs * SG_PER_WG * 16u, SG_PER_WG * 16u),
             detail::MlaHeadGemvKernel<Q8, NB>{
                 W, X, Y, M, H_local, N, K, row_bytes, head_bytes,
                 x_row_stride, x_head_stride, y_row_stride, y_head_stride, n_blocks});
+        if (emit) emit(ev);
     };
     if (w_q8) launch.template operator()<true>();
     else      launch.template operator()<false>();

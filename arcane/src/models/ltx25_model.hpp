@@ -30,6 +30,7 @@
 // Not supported: attention masks, guide keyframes, reference audio, STG, clips without audio, and batches.
 
 #include <functional>
+#include <optional>
 #include <unordered_set>
 #include "ltx25_dit.hpp"
 
@@ -859,6 +860,10 @@ struct Ltx25StepTiming {
     std::array<double, kLtx25MaxCards> hop_ms{};            // hop i leaves card i; the last one returns to card 0
     double output_ms = 0.0;                                 // norm, projection and download on card 0
     double total_ms = 0.0;
+    // Device timestamps (B70_PROF=1 only; all zero otherwise). Block op buckets are summed across cards.
+    double dev_total_ms = 0.0, dev_prepare_ms = 0.0, dev_broadcast_ms = 0.0, dev_hop_ms = 0.0, dev_output_ms = 0.0;
+    double dev_self_attn_ms = 0.0, dev_text_attn_ms = 0.0, dev_cross_attn_ms = 0.0, dev_ffn_ms = 0.0;
+    uint64_t dev_incomplete_steps = 0;                          // count of missing constituent device timestamp pairs
 };
 
 struct Ltx25ModelLimits {
@@ -1107,6 +1112,9 @@ public:
         Ltx25ModelGpuOps ops{{head.q, head.l0_gemm}};
         timing_ = {};
         timing_.cards = cards();
+        const bool prof_on = head.q.has_property<sycl::property::queue::enable_profiling>();
+        std::optional<sycl::event> step_b0, prep_b0, prep_b1, out_b0, out_b1;
+        if (prof_on) { step_b0 = head.q.ext_oneapi_submit_barrier(); prep_b0 = head.q.ext_oneapi_submit_barrier(); }
         const auto start = Clock::now();
         auto mark = start;
         const auto lap = [&] {
@@ -1132,24 +1140,39 @@ public:
             drain_failed_ = true;
             throw std::runtime_error("Ltx25PipelineModel: L0 GEMM drain failed in forward() prepare");
         }
+        if (prof_on) prep_b1 = head.q.ext_oneapi_submit_barrier();
         head.q.wait_and_throw();
+        if (prof_on) {
+            bool ok = false;
+            timing_.dev_prepare_ms = prof_span_ms(prep_b0, prep_b1, &ok);
+            if (!ok) ++timing_.dev_incomplete_steps;
+        }
         timing_.prepare_ms = lap();
 
-        for (size_t i = 1; i < cards_.size(); ++i) transfer(head, *cards_[i], {{head.time, cards_[i]->time, time_elems}});
+        for (size_t i = 1; i < cards_.size(); ++i) transfer(head, *cards_[i], {{head.time, cards_[i]->time, time_elems}}, prof_on ? &timing_.dev_broadcast_ms : nullptr, &timing_.dev_incomplete_steps);
         timing_.broadcast_ms = lap();
 
         for (size_t i = 0; i < cards_.size(); ++i) {
             Card& card = *cards_[i];
             plan_ltx25_time_block(cfg_, vr, ar, card.time, time);
             card.runner->run(ltx25_block_inputs(clip_, context_tokens_, vr, ar, card.vx, card.ax, card.v_context, card.a_context, time));
+            if (prof_on) {
+                const Ltx25BlockDevProf& bd = card.runner->dev_prof_last();
+                timing_.dev_self_attn_ms += bd.self_attn_ms;
+                timing_.dev_text_attn_ms += bd.text_attn_ms;
+                timing_.dev_cross_attn_ms += bd.cross_attn_ms;
+                timing_.dev_ffn_ms += bd.ffn_ms;
+                timing_.dev_incomplete_steps += bd.incomplete_steps;
+            }
             timing_.blocks_ms[i] = lap();
             if (cards_.size() == 1) break;
             Card& next = *cards_[(i + 1) % cards_.size()];
-            transfer(card, next, {{card.vx, next.vx, width(vm) * width(V())}, {card.ax, next.ax, width(am) * width(A())}});
+            transfer(card, next, {{card.vx, next.vx, width(vm) * width(V())}, {card.ax, next.ax, width(am) * width(A())}}, prof_on ? &timing_.dev_hop_ms : nullptr, &timing_.dev_incomplete_steps);
             timing_.hop_ms[i] = lap();
             ++timing_.hops;
         }
 
+        if (prof_on) out_b0 = head.q.ext_oneapi_submit_barrier();
         run_ltx25_output(ops, cfg_, non_block_, head.vx, head.ax, vm, am, vr, ar, head_, v_tokens_, a_tokens_);
         if (!drain_ltx25_l0(head.l0_gemm)) {
             drain_failed_ = true;
@@ -1157,7 +1180,15 @@ public:
         }
         head.q.memcpy(stage_owner_->data(), v_tokens_, v_elems * 2);
         head.q.memcpy(stage_owner_->data() + v_elems, a_tokens_, a_elems * 2);
+        if (prof_on) out_b1 = head.q.ext_oneapi_submit_barrier();
         head.q.wait_and_throw();
+        if (prof_on) {
+            bool ok_out = false, ok_total = false;
+            timing_.dev_output_ms = prof_span_ms(out_b0, out_b1, &ok_out);
+            timing_.dev_total_ms = prof_span_ms(step_b0, out_b1, &ok_total);
+            if (!ok_out) ++timing_.dev_incomplete_steps;
+            if (!ok_total) ++timing_.dev_incomplete_steps;
+        }
         ltx25_unpatchify_video(stage_owner_->data(), cfg_.video_channels, v_velocity);
         ltx25_unpatchify_audio(stage_owner_->data() + v_elems, cfg_.audio_channels, cfg_.audio_bins, a_velocity);
         timing_.output_ms = lap();
@@ -1235,12 +1266,40 @@ private:
         return ok;
     }
 
+    static double prof_span_ms(const std::optional<sycl::event>& a, const std::optional<sycl::event>& b, bool* ok_out = nullptr) noexcept {
+        if (ok_out) *ok_out = false;
+        if (!a || !b) return 0.0;
+        uint64_t ta = 0, tb = 0;
+        try {
+            ta = a->get_profiling_info<sycl::info::event_profiling::command_start>();
+            tb = b->get_profiling_info<sycl::info::event_profiling::command_end>();
+        } catch (...) {
+            return 0.0;         // only timestamp query failures are recoverable as missing measurements
+        }
+        if (tb < ta) return 0.0;
+        if (ok_out) *ok_out = true;
+        return static_cast<double>(tb - ta) * 1e-6;
+    }
+
     // Both queues are idle before and after.
-    void transfer(Card& from, Card& to, std::initializer_list<Move> moves) {
+    void transfer(Card& from, Card& to, std::initializer_list<Move> moves, double* dev_ms_out = nullptr,
+                  uint64_t* missing_out = nullptr) {
+        const bool prof_from = dev_ms_out && from.q.has_property<sycl::property::queue::enable_profiling>();
+        const bool prof_to = dev_ms_out && to.q.has_property<sycl::property::queue::enable_profiling>();
+        const auto add_span = [](double* dst, uint64_t* miss, const std::optional<sycl::event>& a, const std::optional<sycl::event>& b) {
+            bool ok = false;
+            const double ms = prof_span_ms(a, b, &ok);
+            if (ok) { if (dst) *dst += ms; }
+            else if (miss) ++*miss;
+        };
         if (hop_ == Ltx25Hop::PeerToPeer) {
+            std::optional<sycl::event> p0, p1;
             try {
+                if (prof_from) p0 = from.q.ext_oneapi_submit_barrier();
                 for (const Move& m : moves) from.q.memcpy(m.dst, m.src, m.elems * 2);
+                if (prof_from) p1 = from.q.ext_oneapi_submit_barrier();
                 from.q.wait_and_throw();
+                if (prof_from) add_span(dev_ms_out, missing_out, p0, p1);
             } catch (...) {
                 const bool df = QueueDrain::drain(from.q);
                 const bool dt = QueueDrain::drain(to.q);
@@ -1249,19 +1308,26 @@ private:
             }
             return;
         }
+        std::optional<sycl::event> d0, d1, h0, h1;
         try {
+            if (prof_from) d0 = from.q.ext_oneapi_submit_barrier();
             size_t at = 0;
             for (const Move& m : moves) {
                 from.q.memcpy(stage_owner_->data() + at, m.src, m.elems * 2);
                 at += m.elems;
             }
+            if (prof_from) d1 = from.q.ext_oneapi_submit_barrier();
             from.q.wait_and_throw();
+            if (prof_from) add_span(dev_ms_out, missing_out, d0, d1);
+            if (prof_to) h0 = to.q.ext_oneapi_submit_barrier();
             at = 0;
             for (const Move& m : moves) {
                 to.q.memcpy(m.dst, stage_owner_->data() + at, m.elems * 2);
                 at += m.elems;
             }
+            if (prof_to) h1 = to.q.ext_oneapi_submit_barrier();
             to.q.wait_and_throw();
+            if (prof_to) add_span(dev_ms_out, missing_out, h0, h1);
         } catch (...) {
             const bool df = QueueDrain::drain(from.q);
             const bool dt = QueueDrain::drain(to.q);
