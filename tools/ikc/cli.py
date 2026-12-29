@@ -16,8 +16,17 @@ def profiles():
             data = json.loads(manifest.read_text(encoding="utf-8"))
             if data["profile_id"] != child.name:
                 raise ValueError(f"profile ID mismatch in {manifest}")
+            if "default" in data and not isinstance(data["default"], bool):
+                raise ValueError(f"profile 'default' must be a boolean in {manifest}")
             manifests[child.name] = data
     return dict(sorted(manifests.items()))
+
+
+def default_profile(available):
+    flagged = [k for k, v in available.items() if v.get("default") is True]
+    if len(flagged) > 1:
+        raise ValueError(f"multiple default profiles declared: {', '.join(flagged)}")
+    return flagged[0] if flagged else (next(iter(available)) if len(available) == 1 else None)
 
 
 def profile(name):
@@ -30,7 +39,7 @@ def build_parser(root=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     available = profiles()
-    default = next(iter(available)) if len(available) == 1 else None
+    default = default_profile(available)
     for name, data in available.items():
         if data.get("register_gates"):
             profile(name).register(sub, root or Path.cwd())

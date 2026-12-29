@@ -1,6 +1,7 @@
 {
   "schema": "ikc.profile.v1",
   "profile_id": "intel-xe",
+  "default": true,
   "register_gates": true,
   "description": "Intel Xe AOT images and compiler logs",
   "backend_caps": {"spill_bytes": true, "ptmb": true}

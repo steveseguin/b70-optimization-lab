@@ -1,5 +1,12 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-IKC1A — `steve-b70s` NEO `40734.11` `19.75 µs/k` Launch-Latency Anomaly SOLVED + Frozen IKC Core Baseline (`tools/ikc/cli.py:33`, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=none kimi=none astra=none carbon=ikc-track1-scout(07dfaf69)
+  - playbook: updated(playbook/hardware/intel-bmg-g31.md)
+  - **BadRAM preflight:** `offline_blocks=[53, 54, 56, 57]` (`8,192 MiB`), `memory55=online` (`packet58.md` contract: `54/56` mandatory), `edac_mc_count=0`, `cmdline_persist=false`, `MemAvailable=109,485 MiB`.
+  - **NEO `40734.11` `19.751 µs/k` Root Cause Solved:** `probe_neo40734_launch` (`0/0/0` spills/priv/tb, SHA `2cad02b9…`, solo Card 0 `0000:43:00.0`, `rms_norm_row max_rel_err=2.127e-07`, `TOTAL_NEW_GPU_FAULTS=0`) proves `sycl_prof_off` `N=500` burst is **`2.566 µs/k`** (`v2_imm`) / **`1.689 µs/k`** (`v1_reg`), raw L0 is **`1.981`** (`l0_imm`) / **`0.404 µs/k`** (`l0_reg`, `+0.34–0.39 µs/k` prof-on), while both `sycl_prof_on` and `sycl_prof_on_no_store` jump to `19.83–19.86 µs/k` (`v2_imm`) / `22.54–22.83 µs/k` (`v1_reg`) — matching `zeDeviceGetGlobalTimestamps = 16.13–16.71 µs/call` inside `icpx 2026.3.0`'s UR adapter. Clean speed (`B70_PROF=0`) and raw L0 Tier B are unaffected.
+  - **Frozen IKC Core Baseline:** Added `"default": true` to `tools/ikc/profiles/intel-xe/profile.json`, vendor-neutral `default_profile()` + bool validation + fail-closed multi-default check in `tools/ikc/cli.py`, and `arcane/tests/test_ikc_multi_profile_default.py` (`6/6 OK`). Gates: `lint_core 0`, `ikc_lints 12/12`, `phase0a_negatives PASS`, `ikc.pyz 29K check --demo pass`; `test_ikc_phase2d_tooling 46/47` (sole pre-existing Wave-H1B drift: `dense_graph.hpp` `release_kernel_scratch()` moved `dense` count `1->2` in `results/ikc-direct-consumers-phase2-v0.json`, untouched per Wave-73E isolation). **Receipts:** [`results/ikc-neo40734-launch-steve-b70s.md`](results/ikc-neo40734-launch-steve-b70s.md), [`results/ikc-neo40734-launch-steve-b70s.json`](results/ikc-neo40734-launch-steve-b70s.json).
+
 - Dec 29 (UTC) **Wave-H1B — Generalized `other_models_tu.o` `WR` + `HostKvChecksumSidecar` + `DenseGraph` Anonymous-RAM `PARK`/`UNPARK` (`742–757 ms` `UNPARK` vs `2.07 s` Cold, `5.80/2.09 ms` Warm Restore, `0-ULP` Exact, `.ze_info` `+0/+0/+0`, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=track-b-cpp kimi=track-a-py+h1b-cpu-test astra=track-b-r2-aliasing-catch(filter-hit) carbon=scout+track-a-r4-pass+track-b-r2-pass
   - playbook: updated(playbook/PATTERNS.md,playbook/hardware/intel-bmg-g31.md)
