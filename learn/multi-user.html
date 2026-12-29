@@ -107,7 +107,7 @@
     </tbody>
   </table></div>
   <p>With 64 streams, the average share was <strong>16.24 tok/s</strong>. Only 27 of the 64 answers repeated exactly. At two users even the total dipped. This setup replayed recorded GPU operations at 1, 32 and 64 users and paid the <a href="host-tuning.html#capture">individual launch cost</a> at the other sizes.</p>
-  <p>The <a href="../docs/qwen36-35b-aggregate-throughput-evidence.md">experiment notes</a> distinguish this seven-point sweep from a later two-point test. The <a href="../data/qwen36-35b-autoround-b70-concurrency-20260824.json">raw results</a> include both repeat rates at each size. Output repeatability remains open.</p>
+  <p>The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/qwen36-35b-aggregate-throughput-evidence.md">experiment notes</a> distinguish this seven-point sweep from a later two-point test. The <a href="../data/qwen36-35b-autoround-b70-concurrency-20260824.json">raw results</a> include both repeat rates at each size. Output repeatability remains open.</p>
   <div id="multi-user"
     data-ml-model="qwen3.6_35b_a3b" data-ml-quant="AutoRound INT4" data-ml-quant-label="AutoRound INT4"
     data-ml-runtime="vllm" data-ml-runtime-label="vLLM XPU" data-ml-cards="1"
@@ -138,7 +138,7 @@
       <tr><th scope="row" class="num" data-label="Requests">128</th><td class="num" data-label="Plain">1,085.3 (128/128)</td><td class="num" data-label="MTP 1">894.8 (121/128)</td><td class="num" data-label="MTP 2">815.0 (121/128)</td><td class="num" data-label="MTP 4">584.7 (117/128)</td></tr>
     </tbody>
   </table></div>
-  <p>At four requests, drafting four tokens ahead helped and all four answers matched. At 64 requests, plain decoding finished more tokens per second and matched all 64. At 96, even plain decoding missed one. The <a href="../repro/qwen38-27b-autoround-int4-b70/README.md">recipe</a> documents the server limits for each test. The <a href="../experiments/qwen38-27b-b70/data/2026-09-05-qwen38-int4-graph-capture-tp2-mtp4-r247-result.json">run data</a> records where the outputs split.</p>
+  <p>At four requests, drafting four tokens ahead helped and all four answers matched. At 64 requests, plain decoding finished more tokens per second and matched all 64. At 96, even plain decoding missed one. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/qwen38-27b-autoround-int4-b70/README.md">recipe</a> documents the server limits for each test. The <a href="../experiments/qwen38-27b-b70/data/2026-09-05-qwen38-int4-graph-capture-tp2-mtp4-r247-result.json">run data</a> records where the outputs split.</p>
   </details>
   <h2 id="identity-kernel">Check the answers at each batch size</h2>
   <p>Changing the number of rows can select a different matrix kernel. When two candidate tokens have nearly equal scores, a small rounding difference can change which one wins. Where a request sits in a batch can also matter. Repeating one question cannot establish that every prompt will behave the same way.</p>

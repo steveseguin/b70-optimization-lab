@@ -5,11 +5,11 @@
 // Wave-21Z: -DB70_DSV41_KQUANT_PF_STANDALONE (fast standalone kernel tests only) drops
 // xe2_gemv.hpp; the decode kernels then take the same work-group shape and kernel
 // properties from the local stand-ins below. Engine TUs are unchanged.
-#include "dispatch_m.hpp"
-#include "gguf.hpp"
+#include "dsv41_plan_types.hpp"
+#include "ggml_types.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #ifdef B70_DSV41_KQUANT_PF_STANDALONE
-#include "device.hpp"  // prof_emit
+#include "prof_sink.hpp"  // prof_emit
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #else
 #include "xe2_gemv.hpp"
@@ -19,7 +19,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -178,12 +177,8 @@ inline void accumulate_rows(const uint8_t* const (&w)[R], const float* x, int K,
 }
 
 struct W22lDecCfg { int wg_sg; int r; };
-inline bool w22l_env_enabled() noexcept {
-    static const bool on = [] {
-        const char* s = std::getenv("B70_DSV41_LOSSLESS_Q5K_W22L");
-        return !(s && s[0] == '0' && s[1] == '\0');
-    }();
-    return on;
+inline bool w22l_env_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_q5k_w22l;
 }
 // Filled only by cells passing both fresh Card-5 cold-DRAM ABBA processes.
 inline constexpr W22lDecCfg q5k_w22l_multi_cfg(int N, int K, int M, bool enabled = true) noexcept {
@@ -424,10 +419,11 @@ inline void submit_w22l_slm(sycl::queue& q, const W22lSlmArgs& a) {
 
 #ifndef B70_SHARED_HOST_ONLY
 [[nodiscard]] inline bool try_launch_dsv41_lossless_q5k_multi_row(
-    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K, int R = 0) {
+    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K, int R = 0,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     // Measured Card-5 defaults: R=2 everywhere except sh_down M=1 (R=4).
     if (R == 0) {
-        const auto c = detail::q5k_w22l_multi_cfg(N, K, M, detail::w22l_env_enabled());
+        const auto c = detail::q5k_w22l_multi_cfg(N, K, M, detail::w22l_env_enabled(plan));
         if (c.r != 0 && N % (c.wg_sg * c.r) == 0 &&
             detail::valid_multi_io(q.is_in_order(), w, x, out, M, N, K, c.r)) {
 #ifdef B70_XE_LPG
@@ -562,12 +558,8 @@ inline constexpr bool pf_geometry_ok(int family, int N, int K, PfCfg c, int wgsg
            (family != pf::shexp || K == kqkv) && (c.mt * pf::kc / 4) % (wgsg * pf_sg) == 0 &&
            2 * c.mt * pf::kc * sizeof(float) <= 16384;
 }
-inline bool pf_wg16_env_enabled() noexcept {
-    static const bool on = [] {
-        const char* s = std::getenv("B70_DSV41_LOSSLESS_KQUANT_WG16");
-        return !(s && s[0] == '0' && s[1] == '\0');
-    }();
-    return on;
+inline bool pf_wg16_env_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.lossless_kquant_wg16;
 }
 // Wave-22I: selective WG_SG=16 only on verified >=1.05x Q5_K cell (shexp M=128); multi/wo_b/sh_down stay WG_SG=8.
 inline constexpr bool pf_use_wg16(int family, int N, int K, int M, int mt, int r) noexcept {
@@ -737,9 +729,9 @@ inline void submit_prefill(sycl::queue& q, const PfArgs& a, int band) {
 }
 
 template<int FAM>
-inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
+inline void submit_prefill_default(sycl::queue& q, const PfArgs& a, const Dsv41Plan& plan) {
     constexpr PfCfg c = pf_cfg(FAM);
-    if (pf_wg16_env_enabled() && pf_use_wg16(FAM, a.N, a.K, a.M, c.mt, c.r) &&
+    if (pf_wg16_env_enabled(plan) && pf_use_wg16(FAM, a.N, a.K, a.M, c.mt, c.r) &&
         pf_geometry_ok(FAM, a.N, a.K, c, 16)) {
         submit_prefill<FAM, c.mt, c.r, 16>(q, a, c.band);
         return;
@@ -752,13 +744,15 @@ inline void submit_prefill_default(sycl::queue& q, const PfArgs& a) {
 #ifndef B70_SHARED_HOST_ONLY
 // M = 9 .. 512 only; a false return means nothing was submitted.
 [[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_multirow_q5k(
-    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K) {
+    sycl::queue& q, const void* w, const float* x, float* out, int M, int N, int K,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (!detail::valid_pf_multi_io(q.is_in_order(), w, x, out, M, N, K) ||
         !detail::pf_geometry_ok(pf::multi, N, K, detail::pf_cfg(pf::multi))) return false;
 #ifdef B70_XE_LPG
+    (void)plan;
     return false;
 #else
-    detail::submit_prefill_default<pf::multi>(q, {static_cast<const uint8_t*>(w), nullptr, x, out, M, N, K, 0.0f});
+    detail::submit_prefill_default<pf::multi>(q, {static_cast<const uint8_t*>(w), nullptr, x, out, M, N, K, 0.0f}, plan);
     return true;
 #endif
 }

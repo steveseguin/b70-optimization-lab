@@ -291,19 +291,21 @@ inline void hc_init(const float* embd, float* streams, int M, int D) {
 
 inline void hc_read_norm(const float* streams, const float* w, const float* rms_w, float* out, int M, int D, float eps) {
     std::vector<float> v(static_cast<size_t>(D));
+    const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
     for (int m = 0; m < M; ++m) {
         const float* s = streams + size_t(m) * kStreams * D;
-        for (int d = 0; d < D; ++d) v[d] = w[0] * s[d] + w[1] * s[D + d] + w[2] * s[2 * D + d];
+        for (int d = 0; d < D; ++d) v[d] = w[0] * s[d] + w[1] * s[pitch + d] + w[2] * s[pitch2 + d];
         rms_norm(v.data(), rms_w, out + size_t(m) * D, D, eps);
     }
 }
 
 // S_new[so] = sum_si mix[so * 3 + si] * S[si] + write_w[so] * u
 inline void hc_write(float* streams, const float* mix, const float* write_w, const float* u, int M, int D) {
+    const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
     for (int m = 0; m < M; ++m)
         for (int d = 0; d < D; ++d) {
             float* s = streams + size_t(m) * kStreams * D + d;
-            const float a = s[0], b = s[D], c = s[2 * D], x = u[size_t(m) * D + d];
+            const float a = s[0], b = s[pitch], c = s[pitch2], x = u[size_t(m) * D + d];
             for (int so = 0; so < kStreams; ++so)
                 s[size_t(so) * D] = ((mix[so * 3] * a + mix[so * 3 + 1] * b) + mix[so * 3 + 2] * c) + write_w[so] * x;
         }
@@ -629,6 +631,56 @@ private:
     Stats stats_;
 };
 
+// Pure host validation helpers (also compiled under -DB70_SHARED_HOST_ONLY for standalone CPU tests).
+inline bool hc_ranges_overlap(const void* a, size_t asz, const void* b, size_t bsz) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
+    return pa <= pb ? (pb - pa) < asz : (pa - pb) < bsz;
+}
+// snap / snap_stride: rollback copies of the state after tokens 0 .. M - 2. snap_stride counts floats and must cover
+// one layer's state; anything less throws, and so does a stride whose M - 1 slots overflow size_t in bytes.
+inline bool gdp_snap_stride_ok(size_t snap_stride, size_t layer_floats, int M) {
+    if (M <= 1) return true;
+    return snap_stride >= layer_floats && snap_stride <= std::numeric_limits<size_t>::max() / sizeof(float) / size_t(M - 1);
+}
+inline void validate_gdp_rec_gate_norm_args(const float* mixed, const float* beta_raw, const float* alpha_raw,
+                                            const float* dt_b, const float* a, const float* S, const float* gate,
+                                            const float* norm_w, const float* out, int M, const float* snap,
+                                            size_t snap_stride) {
+    if (M < 1) throw std::invalid_argument("launch_gdp_rec_gate_norm: M must be positive");
+    if (!mixed || !beta_raw || !alpha_raw || !dt_b || !a || !S || !gate || !norm_w || !out)
+        throw std::invalid_argument("launch_gdp_rec_gate_norm: null pointer argument");
+    if (snap && M > 1 && !gdp_snap_stride_ok(snap_stride, size_t(kGdpStateElems), M))
+        throw std::invalid_argument("launch_gdp_rec_gate_norm: snap_stride " + std::to_string(snap_stride) +
+                                    " is invalid for one layer's state or overflows M-1 steps in bytes");
+    // Option B (variants 2/3) writes pre-gate last_o into out before stage 2 reads gate/norm_w in place.
+    const size_t osz = size_t(M) * size_t(kGdpInner) * sizeof(float);
+    if (hc_ranges_overlap(out, osz, gate, osz) || hc_ranges_overlap(out, osz, norm_w, size_t(kGdpInner) * sizeof(float)))
+        throw std::invalid_argument("launch_gdp_rec_gate_norm: out overlaps gate or norm_w");
+    // Every variant writes out while the recurrence may still read its inputs, the state or write the snapshots.
+    const size_t rows = size_t(M), heads = size_t(kGdpHeads), layer = size_t(kGdpStateElems) * sizeof(float);
+    if (hc_ranges_overlap(out, osz, mixed, rows * size_t(kGdpChannels) * sizeof(float))
+        || hc_ranges_overlap(out, osz, beta_raw, rows * heads * size_t(kGdpSteps) * sizeof(float))
+        || hc_ranges_overlap(out, osz, alpha_raw, rows * heads * sizeof(float))
+        || hc_ranges_overlap(out, osz, dt_b, heads * sizeof(float)) || hc_ranges_overlap(out, osz, a, heads * sizeof(float))
+        || hc_ranges_overlap(out, osz, S, layer))
+        throw std::invalid_argument("launch_gdp_rec_gate_norm: out overlaps mixed, beta_raw, alpha_raw, dt_b, a or S");
+    // Slot by slot using integer addresses (avoid forming out-of-object pointers on synthetic max-stride tests).
+    if (snap && M > 1) {
+        const size_t last = size_t(M - 2) * snap_stride * sizeof(float);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(snap);
+        constexpr uintptr_t kMaxAddr = std::numeric_limits<uintptr_t>::max();
+        if (last > kMaxAddr - base || layer - 1 > kMaxAddr - base - last)
+            throw std::invalid_argument("launch_gdp_rec_gate_norm: snapshot address overflow");
+        const uintptr_t out_lo = reinterpret_cast<uintptr_t>(out);
+        for (int m = 0; m < M - 1; ++m) {
+            const uintptr_t slot_lo = base + size_t(m) * snap_stride * sizeof(float);
+            const bool overlap = out_lo <= slot_lo ? (slot_lo - out_lo) < osz : (out_lo - slot_lo) < layer;
+            if (overlap)
+                throw std::invalid_argument("launch_gdp_rec_gate_norm: out overlaps snap");
+        }
+    }
+}
+
 #ifndef B70_SHARED_HOST_ONLY
 // ---- Kernels -------------------------------------------------------------------------------------------------------
 
@@ -663,7 +715,7 @@ struct HcInitKernel : KernelBase {
         if (d >= size_t(D)) return;
         const float v = embd[m * D + d];
         float* s = streams + m * kStreams * D + d;
-        s[0] = v; s[D] = v; s[2 * D] = v;
+        s[0] = v; s[size_t(D)] = v; s[size_t(2) * size_t(D)] = v;
     }
 };
 
@@ -675,11 +727,12 @@ struct HcReadNormKernel : KernelBase {
         const size_t m = it.get_global_id(0);
         const int lane = static_cast<int>(it.get_local_id(1));
         const float* s = streams + m * kStreams * D;
+        const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
         float* o = out + m * D;
         const float w0 = w[0], w1 = w[1], w2 = w[2];
         float acc = 0.0f;
         for (int d = lane; d < D; d += kLanes) {
-            const float v = w0 * s[d] + w1 * s[D + d] + w2 * s[2 * D + d];
+            const float v = w0 * s[d] + w1 * s[pitch + d] + w2 * s[pitch2 + d];
             o[d] = v;
             acc += v * v;
         }
@@ -1344,13 +1397,14 @@ struct HcRead2NormKernel : KernelBase {
         const size_t m = it.get_global_id(0);
         const int lane = static_cast<int>(it.get_local_id(1));
         const float* s = streams + m * kStreams * D;
+        const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
         float* o1 = out1 + m * D;
         float* o2 = out2 + m * D;
         const float w10 = w1[0], w11 = w1[1], w12 = w1[2];
         const float w20 = w2[0], w21 = w2[1], w22 = w2[2];
         float acc1 = 0.0f, acc2 = 0.0f;
         for (int d = lane; d < D; d += kLanes) {
-            const float s0 = s[d], s1 = s[D + d], s2 = s[2 * D + d];
+            const float s0 = s[d], s1 = s[pitch + d], s2 = s[pitch2 + d];
             const float v1 = w10 * s0 + w11 * s1 + w12 * s2;
             const float v2 = w20 * s0 + w21 * s1 + w22 * s2;
             o1[d] = v1;
@@ -1383,6 +1437,7 @@ struct HcWriteReadNormKernel : KernelBase {
         const size_t m = it.get_global_id(0);
         const int lane = static_cast<int>(it.get_local_id(1));
         float* s_base = streams + m * kStreams * D;
+        const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
         const float* u_row = u + m * D;
         float* o = out + m * D;
         const float m0 = mix[0], m1 = mix[1], m2 = mix[2];
@@ -1393,13 +1448,13 @@ struct HcWriteReadNormKernel : KernelBase {
         float acc = 0.0f;
         for (int d = lane; d < D; d += kLanes) {
             float* s = s_base + d;
-            const float a = s[0], b = s[D], c = s[2 * D], x = u_row[d];
+            const float a = s[0], b = s[pitch], c = s[pitch2], x = u_row[d];
             const float s0 = ((m0 * a + m1 * b) + m2 * c) + w0 * x;
             const float s1 = ((m3 * a + m4 * b) + m5 * c) + w1 * x;
             const float s2 = ((m6 * a + m7 * b) + m8 * c) + w2 * x;
             s[0] = s0;
-            s[D] = s1;
-            s[2 * D] = s2;
+            s[pitch] = s1;
+            s[pitch2] = s2;
             const float v = r0 * s0 + r1 * s1 + r2 * s2;
             o[d] = v;
             acc += v * v;
@@ -1445,11 +1500,12 @@ struct HcReadNormV2Kernel : KernelBase {
         const size_t m = it.get_global_id(0);
         const int lane = static_cast<int>(it.get_local_id(1));
         const float* s = streams + m * kStreams * D;
+        const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
         const float w0 = w[0], w1 = w[1], w2 = w[2];
         float acc = 0.0f;
         #pragma unroll 4
         for (int d = lane; d < D; d += kLanes) {
-            const float v = w0 * s[d] + w1 * s[D + d] + w2 * s[2 * D + d];
+            const float v = w0 * s[d] + w1 * s[pitch + d] + w2 * s[pitch2 + d];
             vslm[d] = v;
             acc += v * v;
         }
@@ -1472,12 +1528,13 @@ struct HcRead2NormV2Kernel : KernelBase {
         const size_t m = it.get_global_id(0);
         const int lane = static_cast<int>(it.get_local_id(1));
         const float* s = streams + m * kStreams * D;
+        const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
         const float w10 = w1[0], w11 = w1[1], w12 = w1[2];
         const float w20 = w2[0], w21 = w2[1], w22 = w2[2];
         float acc1 = 0.0f, acc2 = 0.0f;
         #pragma unroll 4
         for (int d = lane; d < D; d += kLanes) {
-            const float s0 = s[d], s1 = s[D + d], s2 = s[2 * D + d];
+            const float s0 = s[d], s1 = s[pitch + d], s2 = s[pitch2 + d];
             const float v1 = w10 * s0 + w11 * s1 + w12 * s2;
             const float v2 = w20 * s0 + w21 * s1 + w22 * s2;
             v1s[d] = v1;
@@ -1510,6 +1567,7 @@ struct HcWriteReadNormV2Kernel : KernelBase {
         const size_t m = it.get_global_id(0);
         const int lane = static_cast<int>(it.get_local_id(1));
         float* s_base = streams + m * kStreams * D;
+        const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
         const float* u_row = u + m * D;
         const float m0 = mix[0], m1 = mix[1], m2 = mix[2];
         const float m3 = mix[3], m4 = mix[4], m5 = mix[5];
@@ -1520,13 +1578,13 @@ struct HcWriteReadNormV2Kernel : KernelBase {
         #pragma unroll 4
         for (int d = lane; d < D; d += kLanes) {
             float* s = s_base + d;
-            const float a = s[0], b = s[D], c = s[2 * D], x = u_row[d];
+            const float a = s[0], b = s[pitch], c = s[pitch2], x = u_row[d];
             const float s0 = ((m0 * a + m1 * b) + m2 * c) + w0 * x;
             const float s1 = ((m3 * a + m4 * b) + m5 * c) + w1 * x;
             const float s2 = ((m6 * a + m7 * b) + m8 * c) + w2 * x;
             s[0] = s0;
-            s[D] = s1;
-            s[2 * D] = s2;
+            s[pitch] = s1;
+            s[pitch2] = s2;
             const float v = r0 * s0 + r1 * s1 + r2 * s2;
             vslm[d] = v;
             acc += v * v;
@@ -1557,6 +1615,7 @@ struct HcWriteRead2NormV2Kernel : KernelBase {
         const size_t m = it.get_global_id(0);
         const int lane = static_cast<int>(it.get_local_id(1));
         float* s_base = streams + m * kStreams * D;
+        const size_t pitch = size_t(D), pitch2 = size_t(2) * size_t(D);
         const float* u_row = u + m * D;
         const float m0 = mix[0], m1 = mix[1], m2 = mix[2];
         const float m3 = mix[3], m4 = mix[4], m5 = mix[5];
@@ -1568,13 +1627,13 @@ struct HcWriteRead2NormV2Kernel : KernelBase {
         #pragma unroll 4
         for (int d = lane; d < D; d += kLanes) {
             float* s = s_base + d;
-            const float a = s[0], b = s[D], c = s[2 * D], x = u_row[d];
+            const float a = s[0], b = s[pitch], c = s[pitch2], x = u_row[d];
             const float s0 = ((m0 * a + m1 * b) + m2 * c) + ww0 * x;
             const float s1 = ((m3 * a + m4 * b) + m5 * c) + ww1 * x;
             const float s2 = ((m6 * a + m7 * b) + m8 * c) + ww2 * x;
             s[0] = s0;
-            s[D] = s1;
-            s[2 * D] = s2;
+            s[pitch] = s1;
+            s[pitch2] = s2;
             const float v1 = w10 * s0 + w11 * s1 + w12 * s2;
             const float v2 = w20 * s0 + w21 * s1 + w22 * s2;
             v1s[d] = v1;
@@ -1948,10 +2007,6 @@ inline sycl::nd_range<1> flat_range(size_t n) {
 inline sycl::event launch_hc_init(sycl::queue& q, const float* embd, float* streams, int M, int D) {
     return q.parallel_for(lanes_range(M, D), HcInitKernel(embd, streams, D));
 }
-inline bool hc_ranges_overlap(const void* a, size_t asz, const void* b, size_t bsz) {
-    const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
-    return pa <= pb ? (pb - pa) < asz : (pa - pb) < bsz;
-}
 inline sycl::event launch_hc_read_norm(sycl::queue& q, const float* streams, const float* w, const float* rms_w, float* out,
                                        int M, int D, float eps, bool hc_v2 = false) {
     if (hc_v2) {
@@ -2107,13 +2162,12 @@ inline sycl::event launch_gdp_conv(sycl::queue& q, const float* raw, const float
     return q.parallel_for(lanes_range(M, kGdpChannels), GdpConvKernel(raw, state, conv_w, mixed, kGdpChannels));
 }
 // snap / snap_stride here and in launch_gdp_recurrence: rollback copies of the state after tokens 0 .. M - 2 (see the
-// kernels). snap_stride counts floats and must cover one layer's state; anything less throws.
+// kernels). gdp_snap_stride_ok() is hoisted above for standalone host tests.
 inline sycl::event launch_gdp_conv_state(sycl::queue& q, const float* raw, float* state, int M, float* snap = nullptr,
                                          size_t snap_stride = 0) {
-    if (snap && M > 1 && (snap_stride < size_t(kConvKernel - 1) * size_t(kGdpChannels)
-                          || snap_stride > std::numeric_limits<size_t>::max() / size_t(M - 1)))
+    if (snap && M > 1 && !gdp_snap_stride_ok(snap_stride, size_t(kConvKernel - 1) * size_t(kGdpChannels), M))
         throw std::invalid_argument("launch_gdp_conv_state: snap_stride " + std::to_string(snap_stride) +
-                                    " is invalid for one layer's state or overflows M-1 steps");
+                                    " is invalid for one layer's state or overflows M-1 steps in bytes");
     return q.parallel_for(flat_range(kGdpChannels), GdpConvStateKernel(raw, state, kGdpChannels, M, snap, snap_stride));
 }
 inline sycl::event launch_gdp_l2_norm(sycl::queue& q, float* mixed, int M) {
@@ -2130,10 +2184,9 @@ inline void launch_gdp_prepare(sycl::queue& q, const float* raw, float* state, c
 inline sycl::event launch_gdp_recurrence(sycl::queue& q, const float* mixed, const float* beta_raw, const float* alpha_raw,
                                          const float* dt_b, const float* a, float* S, float* out, int M,
                                          float* snap = nullptr, size_t snap_stride = 0) {
-    if (snap && M > 1 && (snap_stride < size_t(kGdpHeads) * size_t(kGdpKey) * size_t(kGdpValue)
-                          || snap_stride > std::numeric_limits<size_t>::max() / size_t(M - 1)))
+    if (snap && M > 1 && !gdp_snap_stride_ok(snap_stride, size_t(kGdpStateElems), M))
         throw std::invalid_argument("launch_gdp_recurrence: snap_stride " + std::to_string(snap_stride) +
-                                    " is invalid for one layer's state or overflows M-1 steps");
+                                    " is invalid for one layer's state or overflows M-1 steps in bytes");
     return q.parallel_for(lanes_range(kGdpHeads),
                           GdpRecurrenceKernel(mixed, beta_raw, alpha_raw, dt_b, a, S, out, M, snap, snap_stride));
 }
@@ -2144,34 +2197,18 @@ inline sycl::event launch_gdp_gate_norm(sycl::queue& q, float* out, const float*
 // 0-ULP fusions of the GDP prepare chain (conv + conv_state + l2_norm) and recurrence + gate_norm.
 inline sycl::event launch_gdp_conv_state_l2(sycl::queue& q, const float* raw, float* state, const float* conv_w,
                                             float* mixed, int M, float* snap = nullptr, size_t snap_stride = 0) {
-    if (snap && M > 1 && (snap_stride < size_t(kConvKernel - 1) * size_t(kGdpChannels)
-                          || snap_stride > std::numeric_limits<size_t>::max() / size_t(M - 1)))
+    if (snap && M > 1 && !gdp_snap_stride_ok(snap_stride, size_t(kConvKernel - 1) * size_t(kGdpChannels), M))
         throw std::invalid_argument("launch_gdp_conv_state_l2: snap_stride " + std::to_string(snap_stride) +
-                                    " is invalid for one layer's state or overflows M-1 steps");
+                                    " is invalid for one layer's state or overflows M-1 steps in bytes");
     return submit_slm(q, lanes_range(size_t(kGdpChannels / kGdpKey)), kLanes, [&](LocalF l) {
         return GdpConvStateL2Kernel(raw, state, conv_w, mixed, M, snap, snap_stride, l);
     });
 }
-inline void validate_gdp_rec_gate_norm_args(const float* mixed, const float* beta_raw, const float* alpha_raw,
-                                            const float* dt_b, const float* a, const float* S, const float* gate,
-                                            const float* norm_w, const float* out, int M, const float* snap,
-                                            size_t snap_stride) {
-    if (M < 1) throw std::invalid_argument("launch_gdp_rec_gate_norm: M must be positive");
-    if (!mixed || !beta_raw || !alpha_raw || !dt_b || !a || !S || !gate || !norm_w || !out)
-        throw std::invalid_argument("launch_gdp_rec_gate_norm: null pointer argument");
-    if (snap && M > 1 && (snap_stride < size_t(kGdpHeads) * size_t(kGdpKey) * size_t(kGdpValue)
-                          || snap_stride > std::numeric_limits<size_t>::max() / size_t(M - 1)))
-        throw std::invalid_argument("launch_gdp_rec_gate_norm: snap_stride " + std::to_string(snap_stride) +
-                                    " is invalid for one layer's state or overflows M-1 steps");
-    // Option B (variants 2/3) writes pre-gate last_o into out before stage 2 reads gate/norm_w in place.
-    const size_t osz = size_t(M) * size_t(kGdpInner) * sizeof(float);
-    if (hc_ranges_overlap(out, osz, gate, osz) || hc_ranges_overlap(out, osz, norm_w, size_t(kGdpInner) * sizeof(float)))
-        throw std::invalid_argument("launch_gdp_rec_gate_norm: out overlaps gate or norm_w");
-}
 inline sycl::event launch_gdp_rec_gate_norm_impl(sycl::queue& q, const float* mixed, const float* beta_raw,
                                                  const float* alpha_raw, const float* dt_b, const float* a, float* S,
                                                  const float* gate, const float* norm_w, float* out, int M,
-                                                 float* snap, size_t snap_stride, bool gdp_v2, int gdp_v2_variant) {
+                                                 float* snap, size_t snap_stride, bool gdp_v2, int gdp_v2_variant,
+                                                 sycl::event* rec_ev_out = nullptr) {
     validate_gdp_rec_gate_norm_args(mixed, beta_raw, alpha_raw, dt_b, a, S, gate, norm_w, out, M, snap, snap_stride);
     if (gdp_v2_variant < 0 || gdp_v2_variant > 3 || (gdp_v2 && gdp_v2_variant == 0))
         throw std::invalid_argument("launch_gdp_rec_gate_norm: gdp_v2_variant must be 1 (Option A 24x64), 2 (Option B "
@@ -2213,6 +2250,7 @@ inline sycl::event launch_gdp_rec_gate_norm_impl(sycl::queue& q, const float* mi
                                               tile, aux));
         });
     }
+    if (rec_ev_out) *rec_ev_out = rec_ev;
     return q.submit([&](sycl::handler& h) {
         h.depends_on(rec_ev);
         LocalF l(kLanes, h);
@@ -2222,13 +2260,15 @@ inline sycl::event launch_gdp_rec_gate_norm_impl(sycl::queue& q, const float* mi
 // Backward-compatible entry point: default gdp_v2=false runs the exact Wave-NC5 kernel. With gdp_v2=true,
 // gdp_v2_variant selects 1 (Option A 24x64 single launch), 2 (Option B 96x16 + gate norm) or 3 (Option B 48x32 + gate norm,
 // measured fastest on Card 0 cold-DRAM 32L ABBA: 1.0986x at M=4 and 1.0267x at M=1 vs NC5).
+// rec_ev_out (optional, for profiling): the recurrence event of variants 2 and 3, which launch twice. The single-launch
+// variants leave it alone.
 inline sycl::event launch_gdp_rec_gate_norm(sycl::queue& q, const float* mixed, const float* beta_raw,
                                             const float* alpha_raw, const float* dt_b, const float* a, float* S,
                                             const float* gate, const float* norm_w, float* out, int M,
                                             float* snap = nullptr, size_t snap_stride = 0, bool gdp_v2 = false,
-                                            int gdp_v2_variant = 3) {
+                                            int gdp_v2_variant = 3, sycl::event* rec_ev_out = nullptr) {
     return launch_gdp_rec_gate_norm_impl(q, mixed, beta_raw, alpha_raw, dt_b, a, S, gate, norm_w, out, M, snap,
-                                         snap_stride, gdp_v2, gdp_v2 ? gdp_v2_variant : 0);
+                                         snap_stride, gdp_v2, gdp_v2 ? gdp_v2_variant : 0, rec_ev_out);
 }
 // Env-free named entry point for A/B sweeps: variant in {1, 2, 3} always runs the corresponding GDP V2 recipe.
 inline sycl::event launch_gdp_rec_gate_norm_v2(sycl::queue& q, const float* mixed, const float* beta_raw,

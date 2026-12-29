@@ -19,7 +19,7 @@ import bisect
 import codecs
 import collections
 import concurrent.futures
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from fractions import Fraction
 import hashlib
@@ -50,7 +50,7 @@ import tempfile
 import threading
 import time
 import uuid
-from urllib.parse import parse_qs, unquote_to_bytes, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, unquote_to_bytes, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import url2pathname
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as _ThreadingHTTPServer
@@ -72,6 +72,39 @@ def _residency() -> Any:
     else:
         import residency
     return residency
+
+
+def _voice_bridge() -> tuple[Any, Any]:
+    """(ws_stdlib, realtime_bridge), imported only for --voice-server: existing bundles ship without them."""
+    if __package__:
+        from . import realtime_bridge, ws_stdlib
+    else:
+        import realtime_bridge
+        import ws_stdlib
+    return ws_stdlib, realtime_bridge
+
+
+def _voice_server_url(value: str) -> str:
+    """Normalized http://HOST:PORT of an `arcane-voice --serve` on this computer.
+
+    The pairing token is sent there in the clear, so only loopback is accepted. Errors never quote the value: a
+    mistyped URL can contain credentials.
+    """
+    try:
+        parts = urlsplit(value.strip())
+        host, port = parts.hostname or "", parts.port
+        local = host == "localhost"
+        if not local and "%" not in host:
+            address = ipaddress.ip_address(host)
+            # arcane-voice compares the Host header as text, so it must get [::1] for [0:0:0:0:0:0:0:1].
+            local, host = address.is_loopback, str(address)
+    except ValueError:
+        local, port = False, None
+    if not (local and port and parts.scheme == "http" and parts.path in ("", "/") and "@" not in parts.netloc
+            and not parts.query and not parts.fragment):
+        raise ValueError("the voice server must be a loopback URL of the form http://HOST:PORT, "
+                         "for example http://127.0.0.1:8002")
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
 
 
 def _use_non_select_pipes() -> bool:
@@ -3986,6 +4019,7 @@ _FFMPEG_VIDEO_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"
 _AUDIO_FORMATS = ("wav", "mp3", "ogg", "flac", "m4a", "webm", "aac")
 _AUDIO_BYTES = 32 * 1024 * 1024
 _TRANSCRIPTION_BODY_BYTES = 64 * 1024 * 1024
+_VOICE_TRANSCRIPTION_BODY_BYTES = 32 * 1024 * 1024 + 64 * 1024  # voice_server.hpp: kMaxTranscribeBodyBytes
 _AUDIO_HELPER_HINT = (
     "Audio input requires --audio-helper asr (managed XPU/CPU Whisper or Qwen3-ASR), "
     "--audio-helper whisper:<model.bin>, or --audio-helper http://HOST:PORT/v1/audio/transcriptions"
@@ -4205,13 +4239,15 @@ class _PipeWriter:
                 item = self._requests.get()
                 if item is None or self._stopping.is_set():
                     break
-                data, reply = item
+                data, reply, deadline = item
                 remaining = None
                 try:
                     remaining = memoryview(data)
                     while remaining:
                         if self._stopping.is_set():
                             raise BrokenPipeError("engine writer stopped")
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError("engine stdin write timed out")
                         written = os.write(self._fd, remaining)
                         if written <= 0:
                             raise BrokenPipeError("engine stdin closed")
@@ -4235,14 +4271,19 @@ class _PipeWriter:
         # EngineWorker's lock serializes every call. A full queue signals
         # that the wire is already unusable; do not wait for queue capacity.
         try:
-            self._requests.put_nowait((data, reply))
+            self._requests.put_nowait((data, reply, deadline))
         except queue.Full:
             raise BrokenPipeError("engine stdin writer already busy") from None
-        timeout = None if deadline is None else max(0, deadline - time.monotonic())
-        try:
-            reply.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
-            raise TimeoutError("engine stdin write timed out") from None
+        while True:
+            timeout = 0.2 if deadline is None else max(0.0, min(0.2, deadline - time.monotonic()))
+            try:
+                reply.result(timeout=timeout)
+                return
+            except concurrent.futures.TimeoutError:
+                if self._stopping.is_set():
+                    raise BrokenPipeError("engine writer stopped") from None
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("engine stdin write timed out") from None
 
     def close(self) -> None:
         self._stopping.set()
@@ -5480,6 +5521,19 @@ class EngineWorker:
     _pipe_readers: _PipeReaders | None = None
     _pipe_writer: _PipeWriter | None = None
     _pipe_tail: bytes | None = b""
+    # Retirement from outside self.lock. `_aborted` ends the lock owner's pipe waits, and a byte in the pipe wakes one
+    # that is already blocked: EOF may never come, because a grandchild can hold the engine's stdout open.
+    _aborted = False
+    _abort_r: int | None = None
+    _abort_w: int | None = None
+    _abort_lock = threading.Lock()  # shared by all workers: nobody may write to a descriptor that was just recycled
+    _retire_lock_wait = 3.0
+    _tx_close_wait = 0.1
+    # Descriptors that another thread may still use when the worker is retired. Closing them would let their numbers be
+    # reused under that thread: stdin waits for the owner of _tx_lock, stdout and the abort pipe for that of self.lock.
+    _close_stdin_deferred = False
+    _close_stdout_deferred = False
+    _last_rx_line_at = 0.0  # when stdout last completed a line: a waiter can tell a busy engine from a silent one
 
     def __init__(
         self,
@@ -5623,6 +5677,7 @@ class EngineWorker:
         self._cancel_write_failed = False
         self._tx_seq = 0
         self._active_tx = None
+        self._last_rx_line_at = time.monotonic()
         self.supports_cancel = False
         self.supports_fork_kv = False
         self.arch = "llama"
@@ -5675,15 +5730,17 @@ class EngineWorker:
             assert self.proc.stdin and self.proc.stdout
             self._in_fd = self.proc.stdin.fileno()
             self._out_fd = self.proc.stdout.fileno()
+            if not _use_non_select_pipes():
+                self._open_abort_pipe()
             self._wait_until_ready()
             self._startup_cancel = None
+            # A long F or WC can exceed the pipe capacity. A writable fd alone
+            # does not bound a blocking write of the entire command.
+            if os.name == "nt":
+                self._pipe_writer = _PipeWriter(self._in_fd)
+            elif not _use_non_select_pipes() and isinstance(self.proc.stdin, io.FileIO):
+                os.set_blocking(self._in_fd, False)
             if self.slots == 1:
-                # A long F can exceed the pipe capacity. A writable fd alone
-                # does not bound a blocking write of the entire command.
-                if os.name == "nt":
-                    self._pipe_writer = _PipeWriter(self._in_fd)
-                elif not _use_non_select_pipes() and isinstance(self.proc.stdin, io.FileIO):
-                    os.set_blocking(self._in_fd, False)
                 self._stall_timeout = stall_timeout
         except BaseException:
             # The replica pool cannot close a worker whose constructor failed.
@@ -5839,12 +5896,53 @@ class EngineWorker:
             except Exception as cleanup:
                 print(f"[universal_server] ERROR failed to close retired worker ({type(cleanup).__name__})",
                       file=sys.stderr, flush=True)
+        elif self._close_stdin_deferred or self._close_stdout_deferred:
+            self._close_pipes(reaped=self.proc.poll() is not None, tx_timeout=self._tx_close_wait)
 
     def _stalled(self, operation: str) -> WorkerPipeError:
         print(f"[universal_server] ERROR engine {operation} stalled for {self._stall_timeout}s "
               f"cards={self.card_spec} pid={self.proc.pid}, retiring worker", file=sys.stderr, flush=True)
         self._retire_locked()
         return WorkerPipeError(f"b70_engine {operation} timed out")
+
+    def _open_abort_pipe(self) -> None:
+        self._abort_r, self._abort_w = os.pipe()
+        os.set_blocking(self._abort_r, False)
+        os.set_blocking(self._abort_w, False)
+
+    def _signal_abort(self) -> None:
+        """End every pipe wait of the owner of self.lock, now and later. Never blocks."""
+        self._aborted = True
+        with self._abort_lock:
+            abort_w = getattr(self, "_abort_w", None)
+            if abort_w is not None:
+                with suppress(OSError):  # BlockingIOError: it is full, so it is readable
+                    os.write(abort_w, b"x")
+        if self._pipe_readers is not None:
+            # Same form as an EOF, but the consumer looks at _aborted first. A full queue has nobody waiting on it.
+            with suppress(queue.Full):
+                self._pipe_readers.chunks.put_nowait((-1, None))
+        if self._pipe_writer is not None:
+            self._pipe_writer._stopping.set()
+
+    def _wait_pipe(self, fd: int, event: int, timeout: float | None) -> bool:
+        """Wait until `fd` is ready. False after `timeout`; WorkerPipeError once the worker is being retired."""
+        abort_r = getattr(self, "_abort_r", None)
+        aborted = False
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(fd, event)
+                if abort_r is not None:
+                    sel.register(abort_r, selectors.EVENT_READ)
+                ready = sel.select(timeout)
+                if abort_r is not None:
+                    aborted = any(key.fd == abort_r for key, _ in ready)
+        except (OSError, ValueError):
+            if not getattr(self, "_aborted", False):  # else retirement closed the descriptors meanwhile
+                raise
+        if aborted or getattr(self, "_aborted", False):
+            raise self._pipe_error("b70_engine retired")
+        return bool(ready)
 
     def _get_tx_lock(self):
         tx_lock = getattr(self, "_tx_lock", None)
@@ -5855,8 +5953,44 @@ class EngineWorker:
     def _write_all(self, data: bytes) -> None:
         # Serialize pipe writes independently of self.lock so send_cancel() from another
         # thread never blocks on a running transaction and never interleaves command bytes.
-        with self._get_tx_lock():
-            self._write_all_guarded(data)
+        # The wait for the lock and the write share one deadline.
+        deadline, expired = limit = self._write_deadline(data)
+        tx_lock = self._get_tx_lock()
+        if not tx_lock.acquire(timeout=-1 if deadline is None else max(0.0, deadline - time.monotonic())):
+            raise expired()
+        try:
+            self._write_all_guarded(data, limit)
+        finally:
+            self._release_tx(tx_lock)
+
+    def _write_deadline(self, data: bytes) -> tuple[float | None, Callable[[], Exception]]:
+        """The absolute limit for writing `data`, and what makes the error to raise once it has passed."""
+        quit_deadline = getattr(self, "_quit_write_deadline", None) if data == b"Q\n" else None
+        if quit_deadline is not None:
+            return quit_deadline, lambda: TimeoutError("b70_engine quit write timed out")
+        if self._drain_deadline is not None:
+            return self._drain_deadline, lambda: TimeoutError("Engine drain timed out")
+        return (None if self._stall_timeout is None else time.monotonic() + self._stall_timeout,
+                lambda: self._stalled("stdin write"))
+
+    def _close_stdin(self) -> None:
+        """Under _tx_lock."""
+        self._close_stdin_deferred = False
+        stdin = getattr(self.proc, "stdin", None)
+        if stdin is not None:
+            with suppress(Exception):
+                stdin.close()
+
+    def _release_tx(self, tx_lock) -> None:
+        """Release _tx_lock, and close stdin under it if a retirement could not wait for this thread."""
+        tx_lock.release()
+        # Look at the flag after the release. _close_pipes() sets it before it tries the lock again, so either that
+        # attempt succeeds or the thread that made it fail sees the flag here.
+        if self._close_stdin_deferred and tx_lock.acquire(blocking=False):
+            try:
+                self._close_stdin()
+            finally:
+                tx_lock.release()
 
     def send_cancel(self, timeout: float = 1.0, tx_id: int | None = None) -> bool:
         """Write X for the request that is active now, without self.lock; never retires from an external thread.
@@ -5881,7 +6015,7 @@ class EngineWorker:
                     or getattr(self, "_stdin_closed", False)):
                 return False
         finally:
-            tx_lock.release()
+            self._release_tx(tx_lock)
         proc = getattr(self, "proc", None)
         if proc is not None:
             try:
@@ -5897,7 +6031,7 @@ class EngineWorker:
                 return False
             return self._send_cancel_tx(deadline - time.monotonic())
         finally:
-            tx_lock.release()
+            self._release_tx(tx_lock)
 
     def _send_cancel_tx(self, timeout: float = 1.0) -> bool:
         """Transaction-latched cancel write under _tx_lock. True iff X is on the wire (at most once)."""
@@ -5922,7 +6056,7 @@ class EngineWorker:
             self._cancel_sent = True
             return True
         finally:
-            tx_lock.release()
+            self._release_tx(tx_lock)
 
     def _cancel_sent_flag(self) -> bool:
         with self._get_tx_lock():
@@ -5971,7 +6105,8 @@ class EngineWorker:
             total += written
         return True
 
-    def _write_all_guarded(self, data: bytes) -> None:
+    def _write_all_guarded(self, data: bytes,
+                           limit: tuple[float | None, Callable[[], Exception]] | None = None) -> None:
         if getattr(self, "_stdin_closed", False) and data != b"Q\n":
             raise self._pipe_error("b70_engine stdin closed")
         if self.broken and data != b"Q\n":
@@ -5979,39 +6114,30 @@ class EngineWorker:
         mv = memoryview(data)
         total = 0
         n = len(mv)
-        quit_deadline = getattr(self, "_quit_write_deadline", None) if data == b"Q\n" else None
-        deadline = quit_deadline if quit_deadline is not None else self._drain_deadline
-        if deadline is None and self._stall_timeout is not None:
-            deadline = time.monotonic() + self._stall_timeout
+        deadline, expired = limit or self._write_deadline(data)
         if self._pipe_writer is not None:
             try:
                 self._pipe_writer.write(data, deadline)
             except TimeoutError:
-                if quit_deadline is not None:
-                    raise TimeoutError("b70_engine quit write timed out") from None
-                if self._drain_deadline is not None:
-                    raise TimeoutError("Engine drain timed out") from None
-                raise self._stalled("stdin write") from None
+                raise expired() from None
             except OSError as exc:
                 raise self._pipe_error("b70_engine stdin write failed") from exc
             return
         while total < n:
+            if getattr(self, "_aborted", False):
+                raise self._pipe_error("b70_engine retired")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise expired()
             try:
                 try:
                     written = os.write(self._in_fd, mv[total:])
                 except BlockingIOError:
-                    if deadline is None:
-                        raise
-                    with selectors.DefaultSelector() as sel:
-                        sel.register(self._in_fd, selectors.EVENT_WRITE)
-                        left = deadline - time.monotonic()
-                        if left > 0 and sel.select(left):
-                            continue
-                    if quit_deadline is not None:
-                        raise TimeoutError("b70_engine quit write timed out")
-                    if self._drain_deadline is not None:
-                        raise TimeoutError("Engine drain timed out")
-                    raise self._stalled("stdin write")
+                    left = None if deadline is None else deadline - time.monotonic()
+                    if (left is None or left > 0) and self._wait_pipe(self._in_fd, selectors.EVENT_WRITE, left):
+                        continue
+                    if left is None:  # an interrupted wait
+                        continue
+                    raise expired()
             except TimeoutError:
                 raise
             except OSError as exc:
@@ -6028,6 +6154,8 @@ class EngineWorker:
             self._pipe_readers.start(self._out_fd)
         while True:
             _check_startup(self._startup_cancel)
+            if getattr(self, "_aborted", False):
+                raise self._pipe_error("b70_engine retired")
             timeout = None
             deadline = self._drain_deadline if self._drain_deadline is not None else self._reply_deadline
             if deadline is not None:
@@ -6045,6 +6173,8 @@ class EngineWorker:
                     continue
                 raise TimeoutError("Engine drain timed out") from None
             _check_startup(self._startup_cancel)
+            if getattr(self, "_aborted", False):
+                raise self._pipe_error("b70_engine retired")
             if isinstance(chunk, Exception):
                 raise self._pipe_error("b70_engine stdout read failed") from chunk
             self._pipe_tail = chunk
@@ -6056,25 +6186,27 @@ class EngineWorker:
         return data
 
     def _read_direct_pipe(self, size: int) -> bytes:
+        if getattr(self, "_aborted", False):
+            raise self._pipe_error("b70_engine retired")
         # A signal is delivered to the main thread, even when a replica is
         # waiting for @@READY in a ThreadPoolExecutor thread.
         if self._startup_cancel is not None:
-            with selectors.DefaultSelector() as sel:
-                sel.register(self._out_fd, selectors.EVENT_READ)
-                while not sel.select(0.2):
-                    _check_startup(self._startup_cancel)
+            while not self._wait_pipe(self._out_fd, selectors.EVENT_READ, 0.2):
                 _check_startup(self._startup_cancel)
+            _check_startup(self._startup_cancel)
         deadline = self._drain_deadline if self._drain_deadline is not None else self._reply_deadline
-        if deadline is not None:
-            try:
-                with selectors.DefaultSelector() as sel:
-                    sel.register(self._out_fd, selectors.EVENT_READ)
-                    left = deadline - time.monotonic()
-                    readable = left > 0 and sel.select(left)
-            except OSError as exc:
-                raise self._pipe_error("b70_engine stdout wait failed") from exc
-            if not readable:
-                raise TimeoutError("Engine drain timed out")
+        try:
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0 or not self._wait_pipe(self._out_fd, selectors.EVENT_READ, left):
+                    raise TimeoutError("Engine drain timed out")
+            elif getattr(self, "_abort_r", None) is not None:
+                while not self._wait_pipe(self._out_fd, selectors.EVENT_READ, None):
+                    pass
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            raise self._pipe_error("b70_engine stdout wait failed") from exc
         try:
             return os.read(self._out_fd, size)
         except OSError as exc:
@@ -6098,12 +6230,15 @@ class EngineWorker:
             raise self._stalled("stdout reply") from exc
         if b"\n" in chunk:
             self._reply_deadline = None
+            if self._stall_timeout is None:  # else it has one slot and no scheduler, whose _wait_drained() reads this
+                self._last_rx_line_at = time.monotonic()
         if not chunk:
             if self._drain_deadline is not None:
                 raise EOFError("Engine terminated during drain")
             # Startup reports the exit code itself. Once ready, even a partial
-            # final line (e.g. @@FED without a newline) is a lost reply.
-            if getattr(self, "ready", False):
+            # final line (e.g. @@FED without a newline) is a lost reply. So it is
+            # when a health check has cleared `ready` on a worker that broke.
+            if getattr(self, "ready", False) or getattr(self, "broken", False):
                 raise self._pipe_error("b70_engine stdout closed")
         return chunk
 
@@ -6290,9 +6425,65 @@ class EngineWorker:
         raise WorkerError(f"Checkpoint command failed: {reply.decode('utf-8', errors='replace')}")
 
     def reset(self) -> None:
-        """Clear all sequences and restore unconstrained greedy decoding for wide slots."""
-        with self.lock:
-            self._reset_locked()
+        """Clear all sequences and restore unconstrained greedy decoding for wide slots.
+
+        Always bounded, by the stall limit or, for a multi-slot worker, which has none, by the drain limit. A worker
+        that does not answer in time is retired, and its lease can then end. The wait for the lock, the writes and the
+        replies share one budget.
+        """
+        budget = self._drain_timeout if self._stall_timeout is None else self._stall_timeout
+        deadline = time.monotonic() + budget
+        if not self.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            self._retire_unresponsive()
+            raise WorkerPipeError("b70_engine reset timed out: another command has no reply")
+        try:
+            if time.monotonic() >= deadline:
+                self._retire_locked()
+                raise WorkerPipeError("b70_engine reset timed out: no time left after another command")
+            prev_deadline = self._drain_deadline
+            self._drain_deadline = deadline
+            try:
+                self._reset_locked()
+            except (TimeoutError, EOFError, WorkerPipeError) as exc:
+                self._retire_locked()
+                if isinstance(exc, WorkerPipeError):
+                    raise
+                raise WorkerPipeError(f"b70_engine reset got no reply ({type(exc).__name__})") from exc
+            finally:
+                self._drain_deadline = prev_deadline
+        finally:
+            self.lock.release()
+
+    def _retire_unresponsive(self) -> None:
+        """Retire without self.lock: its owner waits for a reply that does not come. Wake it, then end the engine.
+
+        The worker is always retired when this returns. Its descriptors are closed too, except those that a stuck lock
+        owner may still use: see _close_pipes().
+        """
+        self.broken = True
+        self._signal_abort()
+        for stop, sent in ((self.proc.terminate, "sigterm_sent"), (self.proc.kill, "sigkill_sent")):
+            with suppress(OSError):
+                stop()
+                setattr(self, sent, True)
+                setattr(self.proc, sent, True)
+            if self.lock.acquire(timeout=self._retire_lock_wait):
+                try:
+                    self._retire_locked()
+                finally:
+                    self.lock.release()
+                return
+        # The owner of the lock is stuck outside the pipe, in a callback for example. It can no longer use the pipe:
+        # everything that reads or writes looks at _aborted first.
+        self._retired, self.ready = True, False
+        with suppress(subprocess.TimeoutExpired, OSError):
+            self.proc.wait(timeout=1)
+        self._close_pipes(reaped=True, tx_timeout=1.0, lock_held=False)
+        if self.lock.acquire(blocking=False):  # its owner has let go meanwhile
+            try:
+                self._retire_locked()
+            finally:
+                self.lock.release()
 
     def _reset_locked(self, deadline: float | None = None) -> None:
         """R plus the constraint resets. `deadline` is an absolute limit that can only shorten the current one."""
@@ -6558,7 +6749,10 @@ class EngineWorker:
         json_cmd: bytes | None = None,
         cancel_event: threading.Event | None = None,
         session_id: str = "",
+        *,
+        on_tx_id: Callable[[int], None] | None = None,
     ) -> tuple[int, str]:
+        """on_tx_id gets the ID that send_cancel() takes. A worker without engine cancellation never calls it."""
         if not 0 <= max_tokens <= _MAX_GENERATION_TOKENS:
             raise ChatRequestError(f"max_tokens must be between 0 and {_MAX_GENERATION_TOKENS}")
         room = _generation_room(self, len(prompt_ids))
@@ -6580,7 +6774,7 @@ class EngineWorker:
             return self._generate_cancellable(
                 prompt_ids, max_tokens, stop_s, on_token, on_flush, on_prefill,
                 sampling=sampling, json_cmd=json_cmd, cancel_event=cancel_event,
-                session_id=session_id,
+                session_id=session_id, on_tx_id=on_tx_id,
             )
         # Pipeline R + F + G in ONE single pipe write (zero intermediate IPC round-trips before TTFT!).
         req_wire = (
@@ -6712,6 +6906,7 @@ class EngineWorker:
         json_cmd: bytes | None,
         cancel_event: threading.Event | None,
         session_id: str,
+        on_tx_id: Callable[[int], None] | None = None,
     ) -> tuple[int, str]:
         """Unpipelined KP -> G2 transaction with engine X cancellation and live VRAM prefix retention."""
         cancel_drain_budget = min(self._drain_timeout, _CANCEL_DRAIN_CAP_S)
@@ -6722,7 +6917,7 @@ class EngineWorker:
                 idle_write_failed = self._cancel_write_failed
                 if not idle_write_failed:
                     self._tx_seq += 1
-                    self._active_tx = self._tx_seq
+                    tx_id = self._active_tx = self._tx_seq
                     self._cancel_sent = False
             if idle_write_failed:
                 # An X sent between requests failed, so the state of the pipe is unknown.
@@ -6778,6 +6973,12 @@ class EngineWorker:
             try:
                 if self.broken:
                     raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
+                if on_tx_id is not None:
+                    # Not under _tx_lock: the callback may take locks whose owners are in send_cancel().
+                    try:
+                        on_tx_id(tx_id)
+                    except BaseException as exc:
+                        raise _ClientCallbackError(exc) from None
                 if self._cancel_requested(cancel_event):
                     raise concurrent.futures.CancelledError()
                 configure = (bool(session_id) or json_cmd is not None or self._json_active or
@@ -7086,32 +7287,55 @@ class EngineWorker:
                     self.sigkill_sent = self.proc.sigkill_sent = True
                     self.proc.wait(timeout=3)
         finally:
-            # Serialize descriptor closure with send_cancel(); flag closed BEFORE closing stdin.
-            with self._get_tx_lock():
-                self._stdin_closed = True
-                if self._pipe_writer is not None:
-                    self._pipe_writer.close()
-                stdin = getattr(self.proc, "stdin", None)
-                if stdin is not None:
-                    try:
-                        stdin.close()
-                    except Exception:
-                        pass
             # A failed terminate/wait can leave the child running and a reader blocked in os.read. Joining it
             # would hold the transaction lock forever, and closing stdout would break the pipe under a live child.
             # A later close() finishes the job once the child is reaped.
-            reaped = self.proc.returncode is not None or self.proc.poll() is not None
-            if self._pipe_readers is not None:
-                if reaped:
-                    self._pipe_readers.close()
-                else:
-                    self._pipe_readers.stopping.set()
-            stdout = getattr(self.proc, "stdout", None)
-            if reaped and stdout is not None:
-                try:
+            self._close_pipes(reaped=self.proc.returncode is not None or self.proc.poll() is not None,
+                              tx_timeout=self._tx_close_wait)
+
+    def _close_pipes(self, *, reaped: bool, tx_timeout: float = -1, lock_held: bool = True) -> None:
+        """Close what no other thread can be using. The rest is left to the lock owners, or to a later close().
+
+        Without _tx_lock in time, its owner closes stdin in _release_tx(). Without self.lock (`lock_held` is false),
+        its owner may be reading stdout or waiting on the abort pipe.
+        """
+        # Serialize descriptor closure with send_cancel(); flag closed BEFORE closing stdin.
+        tx_lock = self._get_tx_lock()
+        serialized = tx_lock.acquire(timeout=tx_timeout)
+        try:
+            self._stdin_closed = True
+            if self._pipe_writer is not None:
+                self._pipe_writer.close()
+            if serialized:
+                self._close_stdin()
+            else:
+                self._close_stdin_deferred = True
+        finally:
+            if serialized:
+                tx_lock.release()
+        if not serialized and tx_lock.acquire(blocking=False):  # released before its owner could see the flag
+            self._release_tx(tx_lock)
+        if self._pipe_readers is not None:
+            if reaped:
+                self._pipe_readers.close()
+            else:
+                self._pipe_readers.stopping.set()
+        if not lock_held:
+            self._close_stdout_deferred = True
+            return
+        stdout = getattr(self.proc, "stdout", None)
+        if reaped:
+            self._close_stdout_deferred = False
+            if stdout is not None:
+                with suppress(Exception):
                     stdout.close()
-                except Exception:
-                    pass
+        with self._abort_lock:
+            abort_fds = getattr(self, "_abort_r", None), getattr(self, "_abort_w", None)
+            self._abort_r = self._abort_w = None
+            for fd in abort_fds:
+                if fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
 
 
 class _StreamCancel(threading.Event):
@@ -7263,6 +7487,12 @@ class _BatchRequest:
     wr_checked: bool = False
     lcp_target: int = 0
     restored_tokens: int = 0
+    # `running` is set, under the scheduler's lock, when the scheduler thread takes the request, and `drained` once the
+    # engine is done with it: its slot is free again, or its exclusive F/G has ended, and any reset after it as well.
+    # on_tx_id gets the ID of the engine transaction, which only an exclusive request has.
+    on_tx_id: Callable[[int], None] | None = None
+    running: bool = False
+    drained: threading.Event = field(default_factory=threading.Event)
 
 
 class ContinuousBatchScheduler:
@@ -7394,6 +7624,7 @@ class ContinuousBatchScheduler:
         sampling: bytes | None = None,
         requires_f: bool = False,
         json_cmd: bytes | None = None,
+        on_tx_id: Callable[[int], None] | None = None,
     ) -> _BatchRequest:
         req = _BatchRequest(
             prompt_ids=list(prompt_ids) if prompt_ids else [0],
@@ -7404,6 +7635,7 @@ class ContinuousBatchScheduler:
             requires_f=(requires_f or json_cmd is not None
                         or (sampling is not None and not self._wide_sampling)),
             cancel_event=cancel_event if cancel_event is not None else threading.Event(),
+            on_tx_id=on_tx_id,
         )
         if req.max_tokens <= 0 and json_cmd is None:
             req.out_queue.put(("done", ("length", 0)))
@@ -7464,10 +7696,19 @@ class ContinuousBatchScheduler:
         on_prefill: Callable[[int | None], None] | None = None,
         requires_f: bool = False,
         json_cmd: bytes | None = None,
+        *,
+        on_tx_id: Callable[[int], None] | None = None,
     ) -> tuple[int, str]:
+        """Return, or raise, once the engine is done with the request, so that the caller's lease covers all of it.
+
+        A cancelled request that still waits for its turn ends at once. In a wide batch it ends after the native step
+        that is running, because the other slots share that step. The exception is an HTTP client that hung up.
+
+        on_tx_id: see EngineWorker. It is called on the scheduler thread, and only for an exclusive request.
+        """
         cancel = cancel_event if cancel_event is not None else threading.Event()
         req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel,
-                          sampling=sampling, requires_f=requires_f, json_cmd=json_cmd)
+                          sampling=sampling, requires_f=requires_f, json_cmd=json_cmd, on_tx_id=on_tx_id)
         gen_n = 0
         try:
             while True:
@@ -7499,14 +7740,42 @@ class ContinuousBatchScheduler:
         except BaseException:
             cancel.set()
             with self._cond:
+                if req in self._waiting:  # not started: do not wait for the requests before it
+                    self._waiting.remove(req)
+                    self.waiting_count = len(self._waiting)
                 self._cond.notify_all()
             raise
         finally:
             cancel.set()
+            # Also after success, because a reset can follow an exclusive request. But #438: an HTTP client that hung up
+            # gives its permit back even during a long native step. (server_close() does not count as a hang-up.)
+            hung_up = isinstance(cancel, _StreamCancel) and cancel.disconnected and not req.requires_f
+            if req.running and not hung_up:
+                self._wait_drained(req)
+
+    def _wait_drained(self, req: _BatchRequest) -> None:
+        """Wait until the engine is done with `req`. One that says nothing for the whole drain limit is retired.
+
+        A multi-slot worker has no stall limit, so nothing else ends a step without a reply. Complete lines buy time: an
+        engine without X may have to finish a long exclusive generation. Part of a line does not.
+        """
+        limit = getattr(self.worker, "_drain_timeout", _DEFAULT_DRAIN_TIMEOUT)
+        wait_started = time.monotonic()
+        while True:
+            last_line = max(wait_started, getattr(self.worker, "_last_rx_line_at", wait_started))
+            remaining = last_line + limit - time.monotonic()
+            if req.drained.wait(timeout=max(0.0, remaining)):
+                return
+            if remaining <= 0:
+                self.worker._retire_unresponsive()  # wakes the scheduler thread, which then releases the slot
+                req.drained.wait(timeout=5.0)
+                return
 
     def _release_slot(self, slot: int) -> None:
-        self._active.pop(slot, None)
+        req = self._active.pop(slot, None)
         self._free_slots.append(slot)
+        if req is not None:
+            req.drained.set()
 
     @staticmethod
     def _notify_cancelled(req: _BatchRequest) -> None:
@@ -7570,6 +7839,7 @@ class ContinuousBatchScheduler:
                         w.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
                     for req in self._active.values():
                         req.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
+                        req.drained.set()
                     self._active.clear()
                     while self._fork_jobs:
                         self._fail_fork_job_locked(
@@ -7593,6 +7863,7 @@ class ContinuousBatchScheduler:
                         if self._waiting[0].requires_f:
                             if not self._active:
                                 single = self._waiting.popleft()
+                                single.running = True
                                 admitted = True
                             break
                         req = self._next_waiting()
@@ -7610,6 +7881,7 @@ class ContinuousBatchScheduler:
                         req.cur_tok = -1
                         req.gen_count = 0
                         req.phase = "prefill"
+                        req.running = True
                         self._active[slot] = req
                         admitted = True
                     if admitted:
@@ -7620,7 +7892,10 @@ class ContinuousBatchScheduler:
                 self.waiting_count = len(self._waiting)
 
             if single is not None:
-                self._run_single(single)
+                try:
+                    self._run_single(single)
+                finally:
+                    single.drained.set()
                 continue
             if fork_job is not None:
                 self._run_fork_fanout(fork_job)
@@ -7676,10 +7951,11 @@ class ContinuousBatchScheduler:
                         self._step(batch, False)
             except Exception as exc:
                 # All slots share one engine reset, including a cohort that did not run yet.
-                for slot, req in list(self._active.items()):
+                for req in self._active.values():
                     req.out_queue.put(("err", exc))
-                    self._release_slot(slot)
                 self._recover_worker()
+                for slot in list(self._active):  # not before the reset: it belongs to the leases of these requests
+                    self._release_slot(slot)
 
     def _reset_worker(self) -> None:
         # R also makes every slot greedy. If it fails, the worker is retired or reset again.
@@ -7738,7 +8014,8 @@ class ContinuousBatchScheduler:
                 req.prompt_ids, req.max_tokens, sorted(req.stop_ids), on_token,
                 sampling=req.sampling,
                 **({"json_cmd": req.json_cmd} if req.json_cmd is not None else {}),
-                on_prefill=req.observer,
+                on_prefill=req.observer, cancel_event=req.cancel_event,
+                **({"on_tx_id": req.on_tx_id} if req.on_tx_id is not None else {}),
             )
             req.out_queue.put(("done", (reason, count)))
             if self._wide_cache or _vision_enabled(self.worker):
@@ -8310,7 +8587,14 @@ class ReplicaWorker:
         requires_f: bool = False,
         json_cmd: bytes | None = None,
         session_id: str = "",
+        *,
+        on_tx_id: Callable[[int], None] | None = None,
     ) -> tuple[int, str]:
+        """on_tx_id: see EngineWorker. Wide slots have no transaction of their own; there cancel_event cancels.
+
+        A multi-slot worker runs some requests exclusively (sampling without wide_sampling, JSON, pictures). Those have
+        a transaction and report it.
+        """
         if self.scheduler is not None:
             # When wide_cache is enabled, ContinuousBatchScheduler emits ("prefill", restored) once WR runs.
             if ((sampling is None or getattr(self.scheduler, "wide_sampling_enabled", False))
@@ -8325,6 +8609,7 @@ class ReplicaWorker:
             return self.scheduler.generate_with_reason(
                 prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event,
                 sampling=sampling, on_prefill=on_prefill, requires_f=requires_f, json_cmd=json_cmd,
+                **({"on_tx_id": on_tx_id} if on_tx_id is not None else {}),
             )
         # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
         return self.engine.generate_with_reason(
@@ -8333,6 +8618,7 @@ class ReplicaWorker:
             **({"cancel_event": cancel_event} if cancel_event is not None else {}),
             **({"sampling": sampling} if sampling is not None else {}),
             **({"json_cmd": json_cmd} if json_cmd is not None else {}),
+            **({"on_tx_id": on_tx_id} if on_tx_id is not None else {}),
         )
 
     def close(self) -> None:
@@ -9917,6 +10203,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "or cmd:program {text} {wav}")
     ap.add_argument("--tts-helper-idle-ttl", type=_audio_idle_ttl, default=0, metavar="SECONDS",
                     help="Load managed TTS on demand and reap after this many idle seconds (0 keeps it loaded)")
+    ap.add_argument("--voice-server", default=os.environ.get("ARCANE_VOICE_SERVER") or None, metavar="URL",
+                    help="Loopback http://HOST:PORT of a running arcane-voice --serve. Adds the WebSocket endpoints "
+                         "/v1/realtime and /v1/audio/transcriptions/stream, and serves /v1/audio/speech, voices and "
+                         "transcriptions where no --tts-helper / --audio-helper does. It gets this server's pairing "
+                         "token (default ARCANE_VOICE_SERVER, else voice_server in --studio-config)")
     ap.add_argument("--vision-helper", default="", metavar="URL_OR_SPEC",
                     help="Secondary vision model for text-only primaries: an OpenAI-compatible URL "
                          "(http://127.0.0.1:PORT[/v1]) or a managed '<model.gguf>::<mmproj.gguf>' / catalog ID")
@@ -10605,6 +10896,182 @@ class _ReplicaPoolExhausted(Exception):
     """Unwind the standalone serve loop so its registered cleanup can run."""
 
 
+class _RealtimeSessions:
+    """The stop events of the open WebSocket sessions, so that server_close() ends them all at once.
+
+    Also the threads that generate for them. A session stops waiting for its thread after a while, because an engine
+    without cancellation can take long to finish. The thread holds the lease, and server_close() waits for it here.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stops: set[Any] = set()
+        self._generators: set[threading.Thread] = set()
+        self._closed = False
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._stops)
+
+    @contextmanager
+    def register(self, stop: Any):
+        with self._lock:
+            self._stops.add(stop)
+            closed = self._closed
+        if closed:
+            stop.set()
+        try:
+            yield stop
+        finally:
+            with self._lock:
+                self._stops.discard(stop)
+
+    def track_generator(self) -> bool:
+        """Called by a session's LLM thread before it takes a lease. False: the server is closing, so it must not.
+
+        close() comes before join_generators(), so that one sees every thread that got True here. A thread leaves the
+        set when it has ended.
+        """
+        with self._lock:
+            if self._closed:
+                return False
+            self._generators = {t for t in self._generators if t.is_alive()} | {threading.current_thread()}
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            stops = list(self._stops)
+        for stop in stops:
+            stop.set()
+
+    def join_generators(self) -> None:
+        """Wait for the LLM threads of sessions that have ended, and so for their leases.
+
+        Their turns are cancelled, so the worker's own drain and stall limits bound this, as they do for HTTP requests.
+        """
+        with self._lock:
+            generators = list(self._generators)
+        for thread in generators:
+            thread.join()
+
+
+class _RealtimeTurn:
+    """The engine lease of one voice turn, as realtime_bridge.LeasedLlm sees it."""
+
+    def __init__(self, replica: ReplicaWorker, binding: tuple, *, strict_params: bool = False) -> None:
+        self.replica, self.strict_params = replica, strict_params
+        (self.pool, _, self.tok, self.model_name, _, self.chat_template, self.framing, _, _) = binding
+        self.tokens = 0
+
+    def send_cancel(self, timeout: float, tx_id: int) -> bool:
+        # Barge-in waits for this call. If X cannot be written at once, the turn's cancel event still gets it sent.
+        return self.replica.engine.send_cancel(timeout=min(timeout, 0.05), tx_id=tx_id)
+
+    def prompt(self, messages: list[dict]) -> tuple[list[int], list[int], list[str], dict[int, str], Any]:
+        """(prompt IDs, stop IDs, stop strings, marker IDs, output splitter), formatted as _post does it.
+
+        Thinking is off, or at its minimum where the model always thinks: nobody hears it, it only delays the answer.
+        """
+        eng, tok, framing = self.replica.engine, self.tok, self.framing
+        arch, native = eng.arch, getattr(eng, "native_text_chat", "")
+        in_think, marker_ids, stop_strs = False, {}, []
+        if arch in LFM_NATIVE_ARCHS and not native:
+            raise UnsupportedInput(f"{arch} chat requires an Arcane bundle with native chat encoding")
+        if native:
+            in_think = native == "lfm2" and lfm2_template_opens_think(self.chat_template or "")
+            helper = getattr(tok, "cpu_helper", None)
+            prompt_ids, stop_ids = eng.encode_native_text_chat(
+                messages, in_think, **({"helper": helper} if helper is not None else {}),
+                **({"effort": "low"} if native == "muse-glimmer" else {}))
+        else:
+            if arch == "muse-glimmer":
+                segs = _format_muse_segments(messages, effort="low")
+                stop_strs = ["<|eot|>", "<|end_of_text|>"]
+            else:
+                segs, stop_strs, in_think = format_chat_segments(arch, messages, self.model_name,
+                                                                 qwen35_chat_framing=framing or "preserve")
+            prompt_ids, stop_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing), []
+        if eng.eos_id >= 0:
+            stop_ids = [*stop_ids, eng.eos_id]
+        long_stops = []
+        for text in stop_strs:
+            ids = encode_chat_segments(tok, [(text, True)], worker=eng, framing=framing)
+            if len(ids) == 1:
+                stop_ids.append(ids[0])
+            elif ids:
+                long_stops.append(text)
+        splitter: Any = ThinkStreamSplitter(in_think)
+        if arch in INKLING2_ARCHS:
+            marker_ids, splitter = inkling_marker_ids(tok, worker=eng), InklingStreamSplitter()
+        elif arch == "muse-glimmer":
+            splitter = MuseStreamSplitter()
+            for marker in ("<|start|>", "<|message|>", "<|eom|>"):
+                ids = encode_chat_segments(tok, [(marker, True)], worker=eng, framing=framing)
+                if len(ids) == 1 and not tok.piece_bytes(ids[0]):
+                    marker_ids[ids[0]] = marker
+        return prompt_ids, list(dict.fromkeys(stop_ids)), long_stops, marker_ids, splitter
+
+    def generate(self, messages: list[dict], *, on_text: Callable[[str], None], on_tx_id: Callable[[int], None],
+                 cancel_event: threading.Event, sampling: dict | None, max_tokens: int) -> str:
+        """LeasedLlm's generate(): returns the finish reason once the engine is drained.
+
+        sampling=None stays None down to the engine: a single-slot worker then sends no S or R, and KP can keep the
+        live rows. It does so only if all of them are a prefix of the new prompt. With Qwen3.5 they never are after an
+        answer: the generation prompt ends with an empty <think> block, which the chat format (here as in
+        /v1/chat/completions) leaves out of the answers in the history. Each turn then prefills the whole prompt.
+
+        An engine that cannot sample refuses the turn with --strict-params and otherwise stays greedy, as for HTTP.
+        """
+        prompt_ids, stop_ids, stop_strs, marker_ids, splitter = self.prompt(messages)
+        affinity = len(self.pool.replicas) > 1
+        if affinity:  # Go back to the replica that has this conversation in its cache.
+            self.replica = self.pool.acquire(prompt_ids, current=self.replica, framing=self.framing)
+        eng, scheduler = self.replica.engine, self.replica.scheduler
+        command = None
+        if sampling is not None and (getattr(eng, "supports_sampling", False) or (
+                scheduler is not None and getattr(eng, "supports_wide_sampling", False))):
+            command = _sampling_command(sampling)
+        elif self.strict_params and sampling is not None and (names := _non_greedy_params(sampling)):
+            raise UnsupportedInput("This engine build does not support non-greedy sampling (sampling=0): "
+                                   + ", ".join(names))
+        room = _generation_room(eng, len(prompt_ids), wide=scheduler is not None)
+        if room is not None:
+            max_tokens = min(max_tokens, room)
+        utf8, matcher = Utf8StreamDecoder(), _StopStrings(stop_strs)
+
+        def emit(text: str) -> None:
+            visible = splitter.push(text)[1]
+            if visible:
+                on_text(visible)
+
+        def on_token(tid: int) -> None:
+            self.tokens += 1
+            if matcher.matched:
+                return
+            marker = marker_ids.get(tid)
+            emit(utf8.push(matcher.push(marker.encode("utf-8") if marker else self.tok.piece_bytes(tid))))
+            if matcher.matched:
+                cancel_event.set()  # The answer is complete. End the generation, as a client's cancel would.
+
+        try:
+            _, reason = self.replica.generate_with_reason(
+                prompt_ids, max_tokens, stop_ids, on_token, cancel_event=cancel_event, sampling=command,
+                on_tx_id=on_tx_id)
+        except concurrent.futures.CancelledError:
+            if not matcher.matched:
+                raise
+            reason = "stop"
+        if affinity and command is None:
+            self.pool.remember_prompt(self.replica, prompt_ids, framing=self.framing)
+        if not matcher.matched:
+            emit(utf8.push(matcher.pending))
+        emit(utf8.flush())
+        if tail := splitter.flush()[1]:
+            on_text(tail)
+        return reason
+
+
 class ThreadingHTTPServer(_ThreadingHTTPServer):
     # ThreadingMixIn tracks non-daemon threads and joins them in server_close.
     daemon_threads = False
@@ -10638,6 +11105,10 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
         live = getattr(self.RequestHandlerClass, "live_audio", None)
         if live is not None:
             live.close()
+        # Before SHUT_RD, so that WebSocket clients get a Close frame (1001) and not a dead connection.
+        sessions = getattr(self.RequestHandlerClass, "realtime_sessions", None)
+        if sessions is not None:
+            sessions.close()
         with self._clients_lock:
             self.closing_clients = True
             for client in self._clients:
@@ -10646,6 +11117,8 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
                 except OSError:
                     pass
         super().server_close()
+        if sessions is not None:  # Every session has ended, but its last generation may still be draining.
+            sessions.join_generators()
 
 
 _VIDEO_GENERATION_LOCK = threading.Lock()
@@ -11069,8 +11542,21 @@ def make_http_handler(
     allow_private_network: bool = False,
     auth_token: str = "",
     auth_exempt_paths: tuple[str, ...] = ("/health", "/api/version"),
+    voice_server: str = "",
+    voice_token: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
-    """Serve one model from `pool`, or every model of `registry` (a residency.ModelRegistry)."""
+    """Serve one model from `pool`, or every model of `registry` (a residency.ModelRegistry).
+
+    voice_server is the loopback URL of an `arcane-voice --serve`. It gets voice_token, by default auth_token.
+    """
+    ws = bridge = None
+    if voice_server:
+        voice_server = _voice_server_url(voice_server)
+        ws, bridge = _voice_bridge()
+        voice_token = auth_token if voice_token is None else voice_token
+        if not (voice_token.isascii() and voice_token.isprintable()):
+            # http.client would refuse it later, with an error message that quotes it.
+            raise ValueError("the pairing token for the voice server must be printable ASCII")
     residency = (_residency() if registry is not None or cors_config is not None or allow_private_network
                  or auth_token else None)
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
@@ -11102,6 +11588,12 @@ def make_http_handler(
         cors_config.validate()
         origins = set(cors_config.origins)
     wildcard = origins == {"*"}
+
+    def ws_origin_allowed(origin: str) -> bool:
+        # A page may open a WebSocket without any CORS check, so this is the only one. "*" would let every website
+        # use a paired browser's token; private-network access already refuses "*" (CorsConfig.validate).
+        return not auth_token if wildcard else origin in origins
+
     if isinstance(audio_helper, str):
         audio_helper = AudioHelper.from_spec(audio_helper) if audio_helper else None
         if audio_helper is not None and audio_helper.kind in ("asr", "whisper"):
@@ -11174,6 +11666,8 @@ def make_http_handler(
             return 503, "model_unavailable", {}
         return None
 
+    voice_capabilities = {"realtime": bool(voice_server), "stt_stream_ws": bool(voice_server)}
+
     # One bounded snapshot per listener. Never retain prompts, exception text,
     # client-supplied request IDs or paths in the public health endpoint.
     errors_lock = threading.Lock()
@@ -11225,14 +11719,27 @@ def make_http_handler(
                 "audio_input": chat and bool(audio_helper),
                 "json_schema": chat and getattr(primary_eng, "supports_json_schema", False)
                                and all(getattr(r.engine, "supports_json_schema", False) for r in live),
-                "tts": bool(tts_helper),
-                "audio_transcriptions": bool(audio_helper),
+                "tts": bool(tts_helper or voice_server),
+                "audio_transcriptions": bool(audio_helper or voice_server),
                 "audio_live_input": live_manager is not None,
+                **voice_capabilities,
             },
         }
 
+    def realtime_entry(requested: str) -> Any:
+        """The studio model for a voice session: the requested one, else the fast role, else main, else the default."""
+        if requested:
+            return registry.resolve(requested)
+        for role in ("fast", "main"):
+            with suppress(residency.ModelNotFoundError):
+                entry = registry.resolve(role)
+                if entry.spec.kind == "llm":
+                    return entry
+        return registry.resolve(None)
+
     class Handler(BaseHTTPRequestHandler):
         live_audio = live_manager
+        realtime_sessions = _RealtimeSessions()
         video_lock = _VIDEO_GENERATION_LOCK
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
@@ -11264,10 +11771,13 @@ def make_http_handler(
                     allowed += ", X-Arcane-Session"
                 if live_route:
                     allowed += ", X-Turn-Id, X-Audio-Language"
+                if voice_server and req_path.startswith(("/v1/audio/", "/audio/")):
+                    allowed += ", X-Sample-Rate, X-Response-Format, X-Arcane-Request-Id"  # what _voice_proxy forwards
                 exposed = ("X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                            "X-Arcane-Warning, X-Arcane-Lane, X-Arcane-Model, "
                            "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
-                           "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
+                           "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend, "
+                           "X-Arcane-Audio-Duration-Ms, X-Arcane-Audio-Synth-Ms"
                            + (", Retry-After" if admission or live_route
                               or req_path == "/v1/videos/generations" else "")
                            + (", X-Arcane-Admission" if admission else ""))
@@ -11336,6 +11846,7 @@ def make_http_handler(
             health = registry.health_summary()
             self._json(503 if health["status"] == "error" else 200, {
                 **health,
+                "capabilities": {**health["capabilities"], **voice_capabilities},
                 "error_counts": error_counts(),
                 "version": ARCANE_API_VERSION,
                 "studio": True,
@@ -11447,11 +11958,196 @@ def make_http_handler(
                 "capabilities": capabilities,
             }, headers)
 
+        def _ws_refused(self) -> bool:
+            """Check everything that a WebSocket route needs before the 101. Sends the JSON error itself."""
+            def refuse(status: int, code: str, message: str, headers: dict[str, str] | None = None) -> bool:
+                self._json(status, {"error": {"code": code, "message": message, "type": "invalid_request_error"}},
+                           headers)
+                return True
+
+            if not voice_server:
+                return refuse(501, "voice_server_required", "This endpoint requires --voice-server http://HOST:PORT")
+            try:
+                ws.check_upgrade(self.command, self.headers, self.request_version)
+            except ws.HandshakeError as exc:
+                return refuse(exc.status, "websocket_upgrade_required" if exc.status == 426 else "bad_handshake",
+                              str(exc), {"Upgrade": "websocket", "Sec-WebSocket-Version": "13"}
+                              if exc.status == 426 else None)
+            origin = self.headers.get("Origin")
+            if origin is not None and not ws_origin_allowed(origin):
+                return refuse(403, "origin_not_allowed", "Origin not allowed; list it in the CORS origins")
+            if not auth_token or residency.verify_request(self.path, self.command, self.headers, auth_token,
+                                                          auth_exempt_paths):
+                return False
+            # Browsers cannot set headers on a WebSocket. They offer the token as a subprotocol or in the URL.
+            _, offered = ws.negotiate_protocol(", ".join(self.headers.get_all("Sec-WebSocket-Protocol") or ()), ())
+            in_url = parse_qs(urlsplit(self.path).query).get("token", [None])[0]
+            if any([ws.token_matches(given, auth_token) for given in (offered, in_url)]):
+                return False
+            return refuse(401, "unauthorized", "missing or invalid pairing token", {"WWW-Authenticate": "Bearer"})
+
+        @contextmanager
+        def _realtime_lease(self, entry: Any, cancel_event: threading.Event):
+            """One turn's engine lease: LeasedLlm's lease(). Between turns a session holds no slot.
+
+            Taken and released on the session's LLM thread, so it lasts until the generation is over, even if the
+            session has given up waiting for that.
+            """
+            if not self.realtime_sessions.track_generator() or cancel_event.is_set():
+                raise concurrent.futures.CancelledError
+            with admission.admit() if admission else nullcontext(True) as accepted:
+                if not accepted:
+                    raise WorkerUnavailable("Generation capacity is full.")
+                if registry is None:
+                    turn = _RealtimeTurn(pool.acquire(), default_binding, strict_params=strict_params)
+                    try:
+                        yield turn
+                    finally:
+                        pool.release(turn.replica, gen_tokens=turn.tokens)
+                    return
+                lease = self._studio_load(entry.spec, True, lambda _cancel: registry.acquire(
+                    entry.spec.id, lane="interactive", cancel_event=cancel_event))
+                leased, replica = lease
+                turn = None
+                try:
+                    turn = _RealtimeTurn(replica, studio_binding(leased, replica), strict_params=strict_params)
+                    yield turn
+                finally:
+                    registry.release(leased, turn.replica if turn else replica,
+                                     gen_tokens=turn.tokens if turn else 0, handle=lease.handle)
+
+        def _realtime(self) -> None:
+            """GET /v1/realtime: a voice session over this server's models and --voice-server."""
+            if self._ws_refused():
+                return
+            entry, model = None, model_name
+            if registry is not None:
+                try:
+                    entry = realtime_entry(parse_qs(urlsplit(self.path).query).get("model", [""])[0].strip())
+                except residency.ModelNotFoundError as exc:
+                    self._studio_error(exc, "/v1/realtime")
+                    return
+                model = entry.spec.id
+                if entry.spec.kind != "llm":
+                    self._json(501, self._studio_error_body(
+                        "/v1/realtime", f"model {model!r} is a {entry.spec.kind} model and cannot generate text",
+                        "invalid_request_error", "unsupported_model_kind"))
+                    return
+            llm = bridge.LeasedLlm(lambda cancel_event: self._realtime_lease(entry, cancel_event),
+                                   _RealtimeTurn.generate)
+            self.close_connection = True
+            with self.realtime_sessions.register(ws.StopEvent()) as stop:
+                bridge.serve_realtime(self, llm=llm, voice_url=voice_server, voice_token=voice_token,
+                                      allow_origin=ws_origin_allowed, stop_event=stop, model=model)
+
+        def _transcription_stream(self) -> None:
+            """GET /v1/audio/transcriptions/stream: relayed to --voice-server, which never sees the client's token."""
+            if self._ws_refused():
+                return
+            self.close_connection = True
+            with self.realtime_sessions.register(ws.StopEvent()) as stop:
+                client = ws.ws_upgrade(self, protocols=("realtime",), allow_origin=ws_origin_allowed, stop_event=stop)
+                if client is not None:
+                    ws.ws_reverse_proxy(
+                        client, "ws" + voice_server.removeprefix("http") + "/v1/audio/transcriptions/stream",
+                        headers={"Authorization": f"Bearer {voice_token}"} if voice_token else None)
+
+        def _voice_proxy(self, path: str, max_body: int = 0) -> None:
+            """Forward one /v1/audio request to --voice-server and relay its answer, chunk by chunk if it is chunked."""
+            def fail(status: int, message: str) -> None:
+                self._json(status, {"error": {"message": message, "type": "server_error" if status == 502
+                                              else "invalid_request_error"}})
+
+            # The voice server refuses repeated headers too. Forwarding one of them would hide that they disagree.
+            for name in ("Content-Length", "Transfer-Encoding", "Content-Type", "X-Sample-Rate", "X-Response-Format"):
+                if len(self.headers.get_all(name) or ()) > 1:
+                    return fail(400, f"Duplicate {name} header")
+            url = urlsplit(self.path)
+            headers = {name: self.headers[name] for name in ("Content-Type", "X-Sample-Rate", "X-Response-Format",
+                                                             "X-Arcane-Request-Id") if name in self.headers}
+            if voice_token:
+                headers["Authorization"] = f"Bearer {voice_token}"
+            body = None
+            if self.command == "POST":
+                if "Transfer-Encoding" in self.headers:
+                    return fail(501, "Transfer-Encoding is not supported on requests; send Content-Length")
+                length = (self.headers.get("Content-Length") or "").strip()
+                if not length:
+                    return fail(411, "Content-Length is required")
+                if not (length.isascii() and length.isdigit()):
+                    return fail(400, "Content-Length must be a nonnegative integer")
+                length = length.lstrip("0") or "0"
+                if len(length) > 12 or int(length) > max_body:
+                    fail(413, f"Request body exceeds {max_body // 1024} KiB")
+                    return self._discard_upload()  # or the client may see a reset instead of the 413
+                body = self.rfile.read(int(length))
+                if len(body) != int(length):
+                    return fail(400, "Truncated request body")
+            query = urlencode([(k, v) for k, v in parse_qsl(url.query, keep_blank_values=True) if k != "token"])
+            upstream = urlsplit(voice_server)
+            conn = http.client.HTTPConnection(upstream.hostname, upstream.port, timeout=300.0)
+            # The voice server can work for long before its headers, and between chunks. A client that leaves meanwhile
+            # must not keep its synthesis slot, so watch for that from before the request to the end of the answer.
+            cancel = _StreamCancel(self.connection, getattr(self, "server", None))
+            watcher = None
+            started = False
+            try:
+                conn.connect()
+                watcher = threading.Thread(target=cancel.watch_speech, args=(conn.sock,), name="voice-proxy",
+                                           daemon=True)
+                watcher.start()
+                conn.request(self.command, path + ("?" + query if query else ""), body, headers)
+                with conn.getresponse() as response:
+                    if response.status in (401, 403):  # about our token, not the client's
+                        return fail(502, "The voice server refused this server; both need the same pairing token")
+                    relayed = {k: v for k, v in response.getheaders()
+                               if k.lower().startswith("x-arcane-") or k.lower() == "retry-after"}
+                    content_type = response.getheader("Content-Type", "application/octet-stream")
+                    if response.chunked:
+                        started = True
+                        self._relay_chunks(response, cancel, content_type, relayed)
+                        return
+                    raw = response.read()
+                    if cancel.disconnected:
+                        self.close_connection = True
+                    else:
+                        self._send_body(response.status, raw, content_type, relayed)
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                if started or cancel.disconnected:
+                    self.close_connection = True  # Without the last chunk the client sees that it is incomplete.
+                else:
+                    fail(502, f"The voice server is unavailable ({type(exc).__name__})")
+            finally:
+                cancel.set()
+                if watcher is not None:
+                    watcher.join()
+                conn.close()
+
+        def _relay_chunks(self, response: http.client.HTTPResponse, cancel: _StreamCancel, content_type: str,
+                          headers: dict[str, str]) -> None:
+            chunked = self.request_version not in ("HTTP/0.9", "HTTP/1.0")  # those end with the connection
+            self.send_response(response.status)
+            for name, value in {"Content-Type": content_type, **({"Transfer-Encoding": "chunked"} if chunked else {}),
+                                **headers, "Connection": "close"}.items():
+                self.send_header(name, value)
+            self.end_headers()
+            while chunk := response.read1(16384):
+                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n" if chunked else chunk)
+            if chunked and not cancel.disconnected:
+                self.wfile.write(b"0\r\n\r\n")
+
         def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            # These two authenticate WebSocket clients in more ways than _authorized knows.
+            if path in ("/v1/realtime", "/realtime"):
+                return self._realtime()
+            if path in ("/v1/audio/transcriptions/stream", "/audio/transcriptions/stream"):
+                return self._transcription_stream()
             if not self._authorized():
                 return
-            path = urlsplit(self.path).path
             if path in ("/v1/audio/voices", "/audio/voices"):
+                if voice_server and not tts_helper:
+                    return self._voice_proxy("/v1/audio/voices")
                 if not tts_helper:
                     self._json(400, {"error": {"message": _TTS_HELPER_HINT, "type": "invalid_request_error",
                                                "code": "unsupported_input"}})
@@ -11523,7 +12219,7 @@ def make_http_handler(
                     "features": {"audio_transcription": bool(audio_helper), "audio_live_input": live_manager is not None},
                     **({"audio_live_limits": live_manager.limits} if live_manager else {}),
                     "tts_helper": bool(tts_helper),
-                    "tts": tts_helper.metadata() if tts_helper else {"enabled": False},
+                    "tts": tts_helper.metadata() if tts_helper else {"enabled": bool(voice_server)},
                     "prefix_checkpoint": {
                         "enabled": bool(getattr(primary_eng, "supports_prefix_ckpt", False)),
                         "dir_configured": bool(prefix_cache_dir),
@@ -11533,6 +12229,9 @@ def make_http_handler(
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],
                     **phealth,
+                    # The native view of the workers. Without a voice server it stays exactly that.
+                    **({"capabilities": {**phealth.get("capabilities", {}), **voice_capabilities}}
+                       if voice_server else {}),
                     **(admission.health_summary() if admission else {}),
                     **features,
                 })
@@ -12376,6 +13075,10 @@ def make_http_handler(
                     or path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
+            if voice_server and speech and not tts_helper:
+                return self._voice_proxy("/v1/audio/speech", _TTS_BODY_BYTES)
+            if voice_server and transcription and not audio_helper:
+                return self._voice_proxy("/v1/audio/transcriptions", _VOICE_TRANSCRIPTION_BODY_BYTES)
 
             def error_body(message: str, kind: str = "invalid_request_error") -> dict:
                 if anthropic:
@@ -13556,6 +14259,33 @@ def _access_options(ap: argparse.ArgumentParser, args: argparse.Namespace, studi
     return {"cors_config": cors, "auth_token": token, "auth_exempt_paths": auth.exempt_paths}
 
 
+def _voice_options(ap: argparse.ArgumentParser, args: argparse.Namespace) -> dict[str, str]:
+    """The voice_server argument for make_http_handler. Empty when no voice server is configured."""
+    url, source = args.voice_server, "--voice-server"
+    if url is None and args.studio_config:
+        # load_studio_config has validated the file, but does not know this setting and warns that it ignores it.
+        try:
+            url = json.loads(Path(args.studio_config).expanduser().read_text(encoding="utf-8")).get("voice_server")
+        except (OSError, ValueError) as exc:
+            ap.error(f"cannot read the studio config again: {exc}")
+        source = "voice_server in the studio config"
+    if url is None:
+        return {}
+    try:
+        if not isinstance(url, str):
+            raise ValueError("it must be a string")
+        if not url:
+            return {}
+        url = _voice_server_url(url)
+        _voice_bridge()
+    except ImportError as exc:
+        ap.error(f"this bundle lacks a module that {source} needs: {exc}")
+    except ValueError as exc:
+        ap.error(f"{source}: {exc}")
+    print(f"[universal_server] voice server {url} (from {source})", file=sys.stderr, flush=True)
+    return {"voice_server": url}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
@@ -13577,7 +14307,7 @@ def main(argv: list[str] | None = None) -> int:
             args.host = studio.host
         if not given("--port"):
             args.port = studio.port
-    access = _access_options(ap, args, studio, given)
+    access = {**_access_options(ap, args, studio, given), **_voice_options(ap, args)}
     if args.native_tokenizer_helper and args.tokhelper and args.tokhelper.lower() != "native":
         ap.error("--native-tokenizer-helper cannot be combined with a legacy --tokhelper")
     if studio is not None:

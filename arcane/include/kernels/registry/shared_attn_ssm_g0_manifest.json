@@ -1,0 +1,178 @@
+{
+  "name": "shared_attn_ssm_g0",
+  "status": "experimental",
+  "status_scope": "G0 static contract declaration for 7 attention/SSM headers plus shared attention-prep/KV slices of xe2_ops and projection/GEMV slices of xe2_gemv. Zero GPU G2 timing or G2-pass receipts in Wave-73D1; numeric error bounds are unmeasured on their registered oracles so conformance=True fails closed on unmeasured registered oracle.",
+  "header": "arcane/include/kernels/attention/xe2_gqa_splitk.hpp",
+  "headers": [
+    "arcane/include/kernels/attention/xe2_df2_attn.hpp",
+    "arcane/include/kernels/attention/xe2_gqa_splitk.hpp",
+    "arcane/include/kernels/attention/xe2_fa2_esimd.hpp",
+    "arcane/include/kernels/attention/xe2_gqa_fa_xmx_ext.hpp",
+    "arcane/include/kernels/attention/xe2_qsa_score_fast.hpp",
+    "arcane/include/kernels/attention/xe2_qsa_sparse_fast.hpp",
+    "arcane/include/kernels/ssm/xe2_gdn_xmx.hpp",
+    "arcane/include/kernels/norm_hc/xe2_ops.hpp",
+    "arcane/include/kernels/dpas/xe2_gemv.hpp"
+  ],
+  "slice_scope": {
+    "xe2_ops.hpp": "shared attention/SSM norm, RoPE, QKV split, FP16 KV write and GDN conv/gate/recurrent prep slices only (launch_rmsnorm, launch_head_rmsnorm, launch_rope, launch_split_qkv, launch_kv_write_f16, launch_conv1d_silu_split, launch_gdn_beta_g); Qwen4-only QSA KV slices and unrelated slices excluded",
+    "xe2_gemv.hpp": "shared projection/GEMV slices used by attention/SSM paths only (launch_gemv_bf16_esimd, launch_qkv_bf16_esimd, launch_gemv_mr/kpar, launch_qkv_xmx_shared); whole-header GEMV G2 and MoE down-reduce paths not claimed"
+  },
+  "layout_id": "fp_row_major_contiguous_v0",
+  "layout_note": "Describes the 16-bit KV G0 slice (contiguous FP16 KV rows/rings and FP32 activations/state rows). Template Q8_KV=true variants in gqa_splitk/fa2/gqa_fa_xmx exist but are outside this 16-bit KV storage slice. GDN recurrent state is FP32 [H_v][128][128] (xe2_gdn_xmx.hpp:16-23, 336-337).",
+  "oracle_id": "xe2_gqa_splitk",
+  "numerics_mode": "BOUNDED",
+  "oracle_kind": "arithmetic",
+  "reference_arithmetic_bound": false,
+  "lossless": false,
+  "called_lossless": false,
+  "rel_l2_bound": 0.01,
+  "max_abs_bound": 0.05,
+  "bounds_status": "schema_required_numeric_placeholder_unmeasured_not_a_validated_bound",
+  "bounds_note": "contracts.py requires numeric rel_l2/rel_l2_bound and max_abs/max_abs_bound keys on BOUNDED manifests and number() rejects null for BOUNDS keys; 0.01 and 0.05 here are non-authoritative schema placeholders only, never measured or claimed bounds. All 9 bound arithmetic oracles omit numeric bound keys and carry the unmeasured marker in oracles_v0.json, so conformance=True fails closed with 'unmeasured registered oracle'.",
+  "task_gate_id": "ikc_phase2d_shared_attn_ssm_g0_declaration_only",
+  "task_gate_note": "Registration identifier only, NOT a passing GPU task gate result. Lossless stays false and status experimental until measured.",
+  "input_domain": "Per-header domains in header_contracts and oracles_v0.json (no blanket BF16 claim: df2_attn uses FP16 ring + F32 block rows; fa2/fa_xmx/splitk use FP32 Q/out and FP16 KV; qsa_score uses float Q, half K, float scores; gdn_xmx uses FP32 state with FP16/BF16-family DPAS operands per GdnXmxPrec). Finite activations only; bounds unmeasured.",
+  "tail_policy": "per_header_fail_closed_shape_guards",
+  "workload_buckets": [
+    "xe2_df2_attn_declared",
+    "xe2_gqa_splitk_declared",
+    "xe2_fa2_esimd_declared",
+    "xe2_gqa_fa_xmx_ext_declared",
+    "xe2_qsa_score_fast_declared",
+    "xe2_qsa_sparse_fast_declared",
+    "xe2_gdn_xmx_declared",
+    "xe2_ops_shared_attn_ssm_slice_declared",
+    "xe2_gemv_shared_proj_slice_declared"
+  ],
+  "header_contracts": {
+    "xe2_df2_attn.hpp": {
+      "dtypes": "FP16 KV ring (const sycl::half* K, V) + F32 block K/V rows (const float* kb, vb), FP32 Q (const float* q) and FP32 out; no BF16 (xe2_df2_attn.hpp:4-6, 52-58)",
+      "math": "One DFlash-2 verify block (<=8 slots) online FP32 softmax with CH dimension-split Q.K dot chains and log-sum-exp span merge (CombK); symbol b70::df2_attn::launch"
+    },
+    "xe2_gqa_splitk.hpp": {
+      "dtypes": "FP32 Q and out; FP16 K/V for Q8_KV=false (separate Q8_KV=true int8+half-scale template mode); HD in {128,256,512}, M=1..8",
+      "math": "Split-K online softmax partials (unnormalized O, max_s, sum_e) plus global-max log-sum-exp merge; symbol b70::launch_gqa_splitk_if_applicable"
+    },
+    "xe2_fa2_esimd.hpp": {
+      "dtypes": "FP32 Q converted to sycl::half for XMX DPAS; FP16 K/V (Q8_KV=false) or Q8 KV with half scales; FP32 scores/max/sum/out; NO BF16; HD=256, GQA ratio 4 or 8",
+      "math": "ESIMD FA2-style online softmax with longest-block-first scheduling and FP16 XMX DPAS (P also cast to half); symbol b70::try_launch_esimd_fa2_256"
+    },
+    "xe2_gqa_fa_xmx_ext.hpp": {
+      "dtypes": "FP32 Q/out, FP16 KV (or Q8 KV staged/dequantized to FP16); joint_matrix FP16 DPAS with FP32 MatC accumulators and FP32 softmax state; NO BF16",
+      "math": "Extended XMX GQA causal/SWA prefill attention for M>=32, HD in {128,256,512}; symbol b70::launch_gqa_fa_xmx_ext_if_applicable"
+    },
+    "xe2_qsa_score_fast.hpp": {
+      "dtypes": "float Q index query (const float* q_idx), half pooled keys (const sycl::half* k_pooled), float scores (float* scores) at lines 28-30; NO BF16",
+      "math": "Per pooled block, 4-head SG-reduced dot products with ReLU max(dot,0), summed over the 4 heads and multiplied by scale (1/sqrt(128)); QSA block scoring, NOT softmax"
+    },
+    "xe2_qsa_sparse_fast.hpp": {
+      "dtypes": "FP32 Q and out, FP16 K/V (V cast half->float), int32 top_blocks, FP32 scores/softmax state/partials; Q8_KV=true template disabled in public wrapper (line 236)",
+      "math": "Sparse attention over top_blocks selected 4-token blocks plus seq_len%4 tail tokens (or dense seq_len when nv<=n_top_pool), online softmax with SPLITS=4 partial merge; symbol b70::launch_qsa_sparse_attn_256_fast_if_applicable"
+    },
+    "xe2_gdn_xmx.hpp": {
+      "dtypes": "FP32 recurrent state (128x128 per v-head), FP32 Q/K/V/g/beta and FP32 output; DPAS operands FP16 or BF16 (single or 3-product X3) per GdnXmxPrec enum",
+      "math": "Chunkwise WY-form Gated DeltaNet prefill (M, T=(I+M)^-1 FP32 solve, W, U, v_new, out, S state update), no softmax"
+    }
+  },
+  "downstream_compute_oracle_bindings": {
+    "note": "Non-lossless bounded bindings only; all 9 arithmetic oracles have unmeasured bounds so conformance=True fails closed. Full FP16/BF16 KV is orthogonal to kernel arithmetic mode and remains required for lossless ledgers.",
+    "xe2_df2_attn_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_df2_attn"
+    },
+    "xe2_gqa_splitk_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_gqa_splitk"
+    },
+    "xe2_fa2_esimd_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_fa2_esimd"
+    },
+    "xe2_gqa_fa_xmx_ext_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_gqa_fa_xmx_ext"
+    },
+    "xe2_qsa_score_fast_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_qsa_score_fast"
+    },
+    "xe2_qsa_sparse_fast_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_qsa_sparse_fast"
+    },
+    "xe2_gdn_xmx_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_gdn_xmx"
+    },
+    "xe2_ops_shared_attn_ssm_slice_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_ops_shared_attn_ssm_slice"
+    },
+    "xe2_gemv_shared_proj_slice_declared": {
+      "mode": "BOUNDED",
+      "lossless": false,
+      "called_lossless": false,
+      "oracle_id": "xe2_gemv_shared_proj_slice"
+    }
+  },
+  "temp_device_scratch_bytes": 27262976,
+  "temp_host_scratch_bytes": 0,
+  "extra_resident_bytes": 0,
+  "scratch_note": "Temporary device workspaces are caller-owned or pool-owned and shape-dependent, NOT 0 B as a bundle-wide claim. The scalar temp_device_scratch_bytes (27,262,976 B) is an explicitly labeled envelope equal to the GQA split-K row cap (8,388,608 B = 2,097,152 floats) plus a representative default-segment GDN workspace reserve (18,874,368 B at seg=4096, H_v=32). Actual per-launch bytes follow the exact formulas in temp_scratch below; launch_qkv_xmx_shared additionally acquires NONZERO global device scratch from XmxScratchPool (see xe2_gemv_launch_qkv_xmx_shared_pool entry), while individual paths can need 0 B global workspace (nch==1 df2, register-only GEMV, prep slices), and on-chip SLM usage is listed separately and never counted as global VRAM.",
+  "temp_scratch": {
+    "xe2_gqa_splitk_workspace": {
+      "device_bytes_formula": "4 * chunk_m * n_heads * splits * (HD + 2) bytes",
+      "device_bytes_cap_bytes": 8388608,
+      "device_bytes_min_reserve_bytes": 2097152,
+      "device_bytes_example_H32_HD128_swa0_seq32k_M1": "splits from gqa_splitk_row_splits (capped by min(32, ...)), row_floats = n_heads*splits*(HD+2); chunk_m = min(max_m, floor(2,097,152 / row_floats)); bytes = 4 * chunk_m * row_floats",
+      "formula": "gqa_splitk_workspace_floats (lines 74-83): row_len = swa_window>0 ? min(max_seq_len, swa_window) : max_seq_len; splits = detail::gqa_splitk_row_splits(row_len, n_heads, head_dim); row_floats = n_heads*splits*(head_dim+2); chunk_m = min(max_m, floor(2,097,152 / row_floats)); returns chunk_m * row_floats floats -> multiply by 4 for bytes. Launch check lines 376-391 requires split_scratch_floats >= row_floats and non-overlap with Q/out, sub-batching M into chunks of chunk_m rows sharing the same workspace. Internal partition: part_o (M*n_heads*splits*HD floats) followed by part_ms (M*n_heads*splits*2 floats).",
+      "allocation_and_ownership": "Caller-owned GqaSplitKWorkspace or external float buffer; GqaSplitKWorkspace::reserve allocates sycl::malloc_device<float>(max(want, 512*1024), q) (2 MiB minimum reserve; line 123) on an in-order queue after freeing prior allocation, or launch_gqa_splitk_if_applicable uses caller's split_scratch pointer."
+    },
+    "xe2_gdn_xmx_workspace": {
+      "device_bytes_formula": "(seg / 16) * H_v * 2304 bytes",
+      "device_bytes_example_seg4096_Hv32": 18874368,
+      "formula": "Non-fused path (lines 1111-1112): ws.reserve(q, size_t(seg/16) * H_v * gdnx_detail::ITEM_BYTES) where ITEM_BYTES = 2304 B per (16-token chunk slot, v-head) record (lines 16, 166-172: T^T FP32, P^T hi/lo VNNI halves, gamma, Kdec, beta vectors + padding). seg_tokens rounded down to multiple of 16 (min 16); seg = min(rounded_seg_tokens, ((M+15)/16)*16). At seg=4096, H_v=32: 256 * 32 * 2304 = 18,874,368 B. Optional use_fused=true path skips workspace reservation (scr stays null).",
+      "allocation_and_ownership": "Caller-owned GdnXmxWorkspace::reserve (lines 1046-1060): on growth calls bound_q_->wait_and_throw(), sycl::free(old), then exact-size sycl::malloc_device<uint8_t>(bytes, q) at line 1057 (no minimum rounding); persistent 128x128 FP32 ssm_state per v-head (65,536 B/v-head) is caller state, not temp workspace."
+    },
+    "xe2_df2_attn_partial_buffers": {
+      "device_bytes_formula": "nch > 1 ? 4 * hkv * nr * nch_ld * (HD + 2) = 520 * hkv * nr * nch_ld bytes (HD=128) : 0",
+      "formula": "Caller-owned Geom.pO [hkv][nr][nch_ld][HD] floats plus pM and pL each [hkv][nr][nch_ld] floats (lines 70-76); required non-null and sized for plan.nch when plan.nch > 1 (checked lines 410-411). nch==1 writes final out directly with 0 B partial workspace."
+    },
+    "xe2_gemv_launch_qkv_xmx_shared_pool": {
+      "device_bytes_formula": "2 * (A_PARTS * Mpad * K) + 4 * (HAS_DMIN ? Mpad * (K/32) : 0) + 8 * ks_one bytes, where Mpad = ceil(M / M_TILE) * M_TILE (M_TILE = MT*8 = 8, 16 or 32), plane = Mpad * K, ks_one = (ks_kv > 1 ? ks_kv * M * Nkv : 0) so 2*ks_one floats * 4 B = 8*ks_one B",
+      "device_bytes_example_Q8_0_M1_K2048_Nkv512": 98304,
+      "formula": "launch_qkv_xmx_shared_typed (xe2_gemv.hpp:5611-5626) calls gemv_xmx_pool(plan).acquire(q, need_p, need_sx, dP, dSX, need_ks, &dKS) unconditionally before Q/K/V launches with need_p = A_PARTS * plane bfloat16 elements (2 B each -> 2*need_p B), need_sx = HAS_DMIN ? Mpad*(K/32) : 0 float elements (4 B each -> 4*need_sx B; HAS_DMIN true for Q4_K/Q5_K, false for Q8_0_P/Q8_0/BF16 per xe2_gemv.hpp:2797), and need_ks = 2*ks_one float elements where ks_one = ks_kv*M*Nkv if ks_kv > 1 else 0 (ks_kv in {1,4,8} chosen in launch_qkv_xmx_shared at :5709-5711 -> 8*ks_one B). A_PARTS = 1 when FORCE_FP16 and xmx_wtype_uses_fp16(WType), else 2 (xe2_gemv.hpp:2798-2799). Concrete example for default Q8_0, M=1, K=2048, Nkv=512 (MT=1 -> Mpad=8, A_PARTS=2, HAS_DMIN=false -> 0 B sx, ks_kv=8 -> ks_one=4096, need_ks=8192 floats): dP = 65,536 B + dSX = 0 B + dKS = 32,768 B = 98,304 B nonzero global device scratch.",
+      "allocation_and_ownership": "Global device USM allocated via sycl::malloc_device in XmxScratchPool::acquire (arcane/include/runtime/xmx_scratch_pool.hpp:70-85): p_buf = malloc_device<bfloat16>(need_p), sx_buf = malloc_device<float>(need_sx), ks_buf = malloc_device<float>(need_ks). Pool is selected by gemv_xmx_pool(plan) (xe2_gemv.hpp:67-69): caller-supplied plan.xmx_pool if non-null, otherwise the process-wide static xmx_scratch_pool(). Buffers are cached per queue/device/context in Entry and capacities p_cap/sx_cap/ks_cap grow monotonically (old buffer drained and freed only on growth, lines 73-86), so this nonzero pooled global device memory persists across launches and is NOT 0 B even though individual kernel launches take non-owning pointers. On-chip c_slm is SLM, not global VRAM."
+    },
+    "other_paths_global_scratch": {
+      "device_bytes": 0,
+      "formula": "Excluding launch_qkv_xmx_shared (whose pooled global scratch is listed separately above), xe2_fa2_esimd, xe2_gqa_fa_xmx_ext, xe2_qsa_score_fast, xe2_qsa_sparse_fast, the registered xe2_ops norm/KV/conv prep slices and register/SLM-only GEMV slices (e.g. launch_gemv_bf16_esimd, launch_qkv_bf16_esimd decode GEMV) allocate 0 B of temporary global device workspace themselves (scores, Q, out, top_blocks and caller outputs are ordinary tensor buffers, not temporary scratch). Their temporary on-chip SLM is listed under slm_scratch_bytes_per_wg and is not global device VRAM."
+    }
+  },
+  "slm_scratch_bytes_per_wg": {
+    "note": "On-chip SLM per work-group (not global device scratch):",
+    "xe2_df2_attn": "4,192 B (SLM_FLOATS = WG*RH + 3*RH = 1,048 floats)",
+    "xe2_fa2_esimd": "18,432 B (FP16 KV path); 40,960 B (Q8_KV GQA=4) or 16,384 B (Q8_KV GQA=8 FULL_HEAD) — formula lines 35-57",
+    "xe2_gqa_fa_xmx_ext": "64*(HD+4) + 1024*NSG + 576*H_WG B (five local_accessors at lines 410-414): e.g. 18,944 B at HD128/H_WG4, 25,984 B at HD256/H_WG2, 41,792 B at HD512/H_WG1",
+    "xe2_qsa_score_fast": "4,096 B (16,16) or 8,192 B (32,64) half K SLM; 2,048 B float Q SLM for M1 variant",
+    "xe2_qsa_sparse_fast": "part_o + part_ms local_accessors (SPLITS=4): 16,384+192=16,576 B at GQA=4, or 32,768+384=33,152 B at GQA=8",
+    "xe2_ops_and_xe2_gemv_slices": "xe2_ops launch_rmsnorm ssum 1,024 B/WG (other fused slices have own local SLM); BF16 decode GEMV is register-only (0 SLM), K-parallel/XMX slices stage partial sums in local SLM"
+  }
+}

@@ -11,6 +11,7 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include "device.hpp"
 #include "kernel_plan_config.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 #ifndef B70_DSV41_Q5K_PREFILL_LIGHT
 #include "deepseek41_moe_hits.hpp"
@@ -633,14 +634,15 @@ inline bool launch_dsv41_q8p_fp16_prepacked(sycl::queue& q, const uint8_t* W, co
     }
 #endif
     const auto* p_bf = reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(P);
+    const GemvPlan gplan = kernel_plan::gemv_runtime_plan();
     if (N < 1024) {
         const int Mpad = ((M + 15) / 16) * 16;
         return try_launch_esimd_xmx_q8p_fp16<GGML_Q8_0_P, 2, 4, false, true>(
-            q, W, p_bf, Y, nullptr, N, K, M, Mpad, false, 1);
+            q, W, p_bf, Y, nullptr, N, K, M, Mpad, false, 1, gplan);
     }
     const int Mpad = ((M + 31) / 32) * 32;
     return try_launch_esimd_xmx_q8p_fp16<GGML_Q8_0_P, 4, 8, false, true>(
-        q, W, p_bf, Y, nullptr, N, K, M, Mpad, false, 1);
+        q, W, p_bf, Y, nullptr, N, K, M, Mpad, false, 1, gplan);
 }
 
 inline void launch_dsv41_q8p_fp16_grouped_wo_a(sycl::queue& q, const uint8_t* W, const sycl::half* P,
@@ -797,16 +799,18 @@ inline bool launch_lossless_q8_0_m32_exact(
             if (N <= 128) run_kpar(std::integral_constant<int, 16>{});
             else          run_kpar(std::integral_constant<int, 8>{});
         } else {
-            if (chunk == 32)      dispatch_gemv_mr<GGML_Q8_0, 32>(q, W, xc, yc, N, K, nullptr, false);
-            else if (chunk == 16) dispatch_gemv_mr<GGML_Q8_0, 16>(q, W, xc, yc, N, K, nullptr, false);
-            else if (chunk == 8)  dispatch_gemv_mr<GGML_Q8_0, 8>(q, W, xc, yc, N, K, nullptr, false);
-            else if (chunk == 7)  dispatch_gemv_mr<GGML_Q8_0, 7>(q, W, xc, yc, N, K, nullptr, false);
-            else if (chunk == 6)  dispatch_gemv_mr<GGML_Q8_0, 6>(q, W, xc, yc, N, K, nullptr, false);
-            else if (chunk == 5)  dispatch_gemv_mr<GGML_Q8_0, 5>(q, W, xc, yc, N, K, nullptr, false);
-            else if (chunk == 4)  dispatch_gemv_mr<GGML_Q8_0, 4>(q, W, xc, yc, N, K, nullptr, false);
-            else if (chunk == 3)  dispatch_gemv_mr<GGML_Q8_0, 3>(q, W, xc, yc, N, K, nullptr, false);
-            else if (chunk == 2)  dispatch_gemv_mr<GGML_Q8_0, 2>(q, W, xc, yc, N, K, nullptr, false);
-            else                  dispatch_gemv_mr<GGML_Q8_0, 1>(q, W, xc, yc, N, K, nullptr, false);
+            const GemvPlan gplan = kernel_plan::gemv_runtime_plan();
+            const bool drafter = drafter_mode_on();
+            if (chunk == 32)      dispatch_gemv_mr<GGML_Q8_0, 32>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else if (chunk == 16) dispatch_gemv_mr<GGML_Q8_0, 16>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else if (chunk == 8)  dispatch_gemv_mr<GGML_Q8_0, 8>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else if (chunk == 7)  dispatch_gemv_mr<GGML_Q8_0, 7>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else if (chunk == 6)  dispatch_gemv_mr<GGML_Q8_0, 6>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else if (chunk == 5)  dispatch_gemv_mr<GGML_Q8_0, 5>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else if (chunk == 4)  dispatch_gemv_mr<GGML_Q8_0, 4>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else if (chunk == 3)  dispatch_gemv_mr<GGML_Q8_0, 3>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else if (chunk == 2)  dispatch_gemv_mr<GGML_Q8_0, 2>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
+            else                  dispatch_gemv_mr<GGML_Q8_0, 1>(q, W, xc, yc, N, K, nullptr, false, gplan, drafter);
         }
         off += chunk;
     }
@@ -3777,7 +3781,8 @@ inline bool try_launch_dsv41_lossless_strided_woa_q5k(sycl::queue& q, const void
         for (int off = 0; off < M;) {  // project_rows
             const int n = verify_chunk_cap(M - off, kVerifyChunkMax);
             launch_gemm(q, GGML_Q5_K, wg, x + size_t(off) * kWoaK, y + size_t(off) * kWoaN, kWoaN, kWoaK, n,
-                        nullptr, false, false, false, false);
+                        nullptr, false, false, false, false,
+                        kernel_plan::gemv_runtime_plan(), drafter_mode_on());
             off += n;
         }
     }

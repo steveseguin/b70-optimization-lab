@@ -1,6 +1,8 @@
 // Wave-21L Track B (Z160). CPU lane oracle and opt-in Card 5 reference gate.
 #include "xe2_dsv41_lossless_q5k.hpp"
 #ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_moe.hpp"
 #endif
 
@@ -231,7 +233,8 @@ struct MultiFamily {
                     q.memset(out, 0xff, bytes);
                     if (R == 0) baseline(q, probe.w, probe.x, out, shape.N, shape.K, M);
                     else require(q5::try_launch_dsv41_lossless_q5k_multi_row(
-                                     q, probe.w, probe.x, out, M, shape.N, shape.K, R), "multi launch declined");
+                                     q, probe.w, probe.x, out, M, shape.N, shape.K, R,
+                                     b70::kernel_plan::dsv41_plan()), "multi launch declined");
                     q.memcpy(host.data(), out, bytes).wait_and_throw();
                     for (size_t i = size_t(M) * shape.N; i < capacity; ++i)
                         require(std::bit_cast<uint32_t>(host[i]) == UINT32_MAX, "multi output tail overwritten");
@@ -267,7 +270,8 @@ struct MultiFamily {
             for (int R : {2, 4}) {
                 auto candidate = [&](int i) {
                     require(q5::try_launch_dsv41_lossless_q5k_multi_row(
-                        q, slots[i].w, slots[i].x, b + i * stride, M, shape.N, shape.K, R), "multi ABBA launch declined");
+                        q, slots[i].w, slots[i].x, b + i * stride, M, shape.N, shape.K, R,
+                        b70::kernel_plan::dsv41_plan()), "multi ABBA launch declined");
                 };
                 q.memset(a, 0xff, out_bytes);
                 q.memset(b, 0xff, out_bytes);

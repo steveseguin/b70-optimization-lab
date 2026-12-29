@@ -1,0 +1,298 @@
+{
+  "wave": "Phase-3B",
+  "title": "Realtime & Voice Studio Wiring + Live 3-Tenant 1x B70 Co-Residency Soak",
+  "base_commit": "0913a5a1bf",
+  "models": "opus=impl+r1-fix+r2-fix+r4-fix+r5-fix kimi=test-ecosystem-bridges+r1-fix+r2-fix+r4-fix astra=r1+r2+r3+r4+r5+r6-xhigh-audit(PASS) carbon=scout+r1+r2+r3+r4-audit(PASS)",
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "engine_binary_sha256": "762729616df091e724ece11e35c7dda56be6663dc4b673d37c18196d44f73a4d",
+  "voice_binary": "/tmp/wave_p2/cmake_p2f/arcane-voice",
+  "files": [
+    "arcane/serve/universal_server.py",
+    "arcane/serve/examples/arcane-studio.phase3.example.json",
+    "arcane/serve/test_phase3b_wire_cpu.py",
+    "arcane/serve/test_ecosystem_bridges.py"
+  ],
+  "measured_vram_gib": {
+    "muse-gsq-iq3xxs": {
+      "vram_gib": 11.01,
+      "load_s": 7.56,
+      "ctx": 8192,
+      "slots": 4,
+      "kv": "f16",
+      "mode": "balanced",
+      "est_mib": 14336
+    },
+    "qwen3.5-4b-q4km": {
+      "vram_gib": 2.81,
+      "load_s": 4.01,
+      "ctx": 4096,
+      "slots": 1,
+      "kv": "f16",
+      "mode": "balanced",
+      "est_mib": 3200
+    },
+    "qwen3-4b-q4km": {
+      "vram_gib": 6.91,
+      "load_s": 2.07,
+      "ctx": 4096,
+      "slots": 8,
+      "kv": "f16",
+      "mode": "lossless",
+      "est_mib": 8192
+    },
+    "total_gib": 20.73,
+    "card_total_gib": 32.0,
+    "free_gib": 11.27
+  },
+  "audits": {
+    "carbon_pro_r4": "P0=0 P1=0 P2=2 VERDICT: PASS",
+    "codex_astra_r5_posix_and_r6_pipewriter": "P0=0 P1=0 P2=0 VERDICT: PASS",
+    "progression": [
+      "R1: Carbon 0/1/8 FAIL, Astra 0/3/16 FAIL",
+      "R2: Carbon 0/0/3 FAIL, Astra 0/3/8 FAIL",
+      "R3: Carbon 0/0/0 PASS, Astra 0/3/4 FAIL",
+      "R4: Carbon 0/0/2 PASS, Astra 0/3/1 FAIL",
+      "R5: Astra 0/1/1 FAIL (sole P1: Windows _PipeWriter deadline tuple; POSIX/deferred-close/drain/timed-poll all PASS)",
+      "R6: Astra 0/0/0 PASS (3-line _PipeWriter deadline fix + test)"
+    ]
+  },
+  "unit_tests": {
+    "test_phase3b_wire_cpu": "68/68 OK (x3 post-R6, 0 leaked threads, clean stderr)",
+    "test_ecosystem_bridges": "24/24 OK (post enable_thinking=false soak fix)",
+    "test_ws_realtime_cpu": "105/105 OK",
+    "combined_197": "197/197 OK in 16.858s"
+  },
+  "live_gpu_faults_new": 0,
+  "orphans_after_shutdown": 0,
+  "mem_available_mib": {
+    "before": 105739,
+    "end": 105015,
+    "post_stop": 109366
+  },
+  "live_suite": {
+    "suite": "Phase-3B Ecosystem Bridge Suite",
+    "mode": "live",
+    "url": "http://127.0.0.1:38625",
+    "timestamp_utc": "2026-12-29T18:26:22.398506+00:00",
+    "pass": true,
+    "failed_checks": [],
+    "duration_s": 45.494,
+    "checks": {
+      "health": {
+        "pass": true,
+        "duration_ms": 2.02,
+        "ok": true,
+        "status": 200,
+        "realtime": true,
+        "stt_stream_ws": true
+      },
+      "cors_pna": {
+        "pass": true,
+        "duration_ms": 4.66,
+        "ok": true,
+        "preflights": {
+          "https://socialstream.ninja": {
+            "status": 204,
+            "acao": "https://socialstream.ninja",
+            "acapn": "true",
+            "vary": "Origin",
+            "ok": true
+          },
+          "https://caption.ninja": {
+            "status": 204,
+            "acao": "https://caption.ninja",
+            "acapn": "true",
+            "vary": "Origin",
+            "ok": true
+          },
+          "https://tts.rocks": {
+            "status": 204,
+            "acao": "https://tts.rocks",
+            "acapn": "true",
+            "vary": "Origin",
+            "ok": true
+          }
+        },
+        "foreign_http_acao": null,
+        "foreign_http_ok": true,
+        "ws_foreign_rejects": {
+          "/v1/audio/transcriptions/stream": {
+            "rejected": true,
+            "status": 403
+          },
+          "/v1/realtime": {
+            "rejected": true,
+            "status": 403
+          }
+        }
+      },
+      "voices": {
+        "pass": true,
+        "duration_ms": 1.51,
+        "ok": true,
+        "status": 200,
+        "voice_count": 3,
+        "default_voice": "af_heart",
+        "has_target_voices": true
+      },
+      "tts_speech_and_stt_roundtrip": {
+        "pass": true,
+        "duration_ms": 3125.45,
+        "ok": true,
+        "wav": {
+          "ok": true,
+          "status": 200,
+          "wav_sample_rate": 24000,
+          "wav_channels": 1,
+          "pcm_bytes": 183600,
+          "total_ms": 383.52,
+          "expose_has_audio_headers": true,
+          "stt_roundtrip": {
+            "status": 200,
+            "stt_ms": 214.65,
+            "reference": "hello world this is the arcane voice bridge test",
+            "hypothesis": "Hello world, this is the Arcane Voice Bridge Test.",
+            "wer": 0.2222
+          }
+        },
+        "pcm_stream": {
+          "status": 200,
+          "ttfa_ms": 563.26,
+          "total_ms": 564.36,
+          "pcm_bytes": 272400,
+          "sample_rate_hdr": "24000",
+          "channels_hdr": "1",
+          "format_hdr": "s16le",
+          "transfer_encoding": "chunked",
+          "expose_ok": true
+        },
+        "multi_voice": {
+          "af_heart": {
+            "status": 200,
+            "pcm_bytes": 122400,
+            "total_ms": 272.18
+          },
+          "af_bella": {
+            "status": 200,
+            "pcm_bytes": 135600,
+            "total_ms": 533.78
+          },
+          "am_adam": {
+            "status": 200,
+            "pcm_bytes": 136800,
+            "total_ms": 804.02
+          }
+        },
+        "barge_in_complete": false,
+        "barge_in_slot_released": true
+      },
+      "translate_live_8lang": {
+        "pass": true,
+        "duration_ms": 6444.22,
+        "ok": true,
+        "status": 200,
+        "ttft_ms": 315.34,
+        "total_ms": 3251.57,
+        "distinct_outputs": 8,
+        "non_empty_langs": 8,
+        "saw_done": true,
+        "done_langs": 8,
+        "mode": "fork_kv",
+        "fork_kv_available": true,
+        "fork_kv_parity": {
+          "same_langs": true,
+          "all_non_empty": true,
+          "exact_text_match_count": 8
+        },
+        "translations_sample": {
+          "French": " \"Bonjour \u00e0 tous, merci de participer \u00e0 notre diffusion en direct aujourd'hui.\"\n",
+          "Spanish": " \"Buenos d\u00edas a todos, gracias por unirse a nuestro vivo stream hoy.\"\n\nNow, plea",
+          "German": " \"Guten Morgen, alle zusammen, vielen Dank, dass ihr heute zu unserem Live-Strea",
+          "Japanese": " \"\u7686\u3055\u3093\u3001\u3053\u3093\u306b\u3061\u306f\u3002\u4eca\u65e5\u306f\u7686\u69d8\u306e\u3054\u53c2\u52a0\u3042\u308a\u304c\u3068\u3046\u3054\u3056\u3044\u307e\u3059\u3002\"\n\nI need to translate the given source text int",
+          "Korean": " \"\uc548\ub155\ud558\uc138\uc694, \ubaa8\ub450 \ubd84\uaed8 \uc624\ub298 \uc624\ud508 \ucc44\ud305\uc5d0 \ucc38\uc5ec\ud574 \uc8fc\uc154\uc11c \uac10\uc0ac\ud569\ub2c8\ub2e4.\"\n\nCheck the translation for accuracy and",
+          "Portuguese": " \"Bom dia a todos, obrigado por estarem conosco hoje no vivo.\"\n\nNow, the user ha",
+          "Italian": " \"Buongiorno a tutti, grazie per aver partecipato alla nostra diretta oggi.\"\n\nNo",
+          "Dutch": " \"Goede dag iedereen, bedankt dat u bij ons live stream bent gebleven.\"\n\nNow, th"
+        }
+      },
+      "stt_stream_ws": {
+        "pass": true,
+        "duration_ms": 782.57,
+        "ok": true,
+        "ready_ok": true,
+        "speech_start_seen": true,
+        "vad_seen": true,
+        "partial_seen": true,
+        "partial_or_stable_seen": true,
+        "stable_events": 3,
+        "final_seen": true,
+        "final_text": "Hello world, this is the Arcane Voice Bridge Test.",
+        "vad_start_latency_ms": 1.69,
+        "first_partial_latency_ms": 124.04,
+        "final_after_speech_end_ms": 744.74,
+        "reset_ack_seqs": [
+          501,
+          502
+        ],
+        "reset_rtt_ms": 1.12
+      },
+      "realtime_ws": {
+        "pass": true,
+        "duration_ms": 2960.43,
+        "ok": true,
+        "commit_to_first_audio_delta_ms": 1047.82,
+        "turn_latency_target_ms": 450,
+        "turn_latency_target_met": false,
+        "t_cancel_to_response_done_cancelled_ms": 1.16,
+        "barge_in_target_ms": 60,
+        "barge_in_target_met": true,
+        "transcription_completed_ms": 263.38,
+        "transcript": "Please explain in detail how suspension bridges carry heavy traffic across wide rivers. Describe the towers, main cables and charges, and road deck in separate parts. Then compare suspension bridges with cable-stayed bridges and give three historical examples.",
+        "done_status": "cancelled",
+        "spoken_only_truncate": true,
+        "post_cancel_audio_deltas": 0
+      },
+      "soak": {
+        "pass": true,
+        "duration_ms": 32172.93,
+        "ok": true,
+        "skipped": false,
+        "soak_s": 30.0,
+        "counts": {
+          "tts": 65,
+          "chat": 20,
+          "realtime_barge_in": 31,
+          "frames": 1192
+        },
+        "errors": [],
+        "unfinished_workers": [],
+        "active_workloads_ok": true,
+        "health_after_status": 200,
+        "client_rss_kib_start": 39264,
+        "client_rss_kib_end": 42260,
+        "client_rss_delta_kib": 2996,
+        "health_mem_start": {
+          "mem_available_mib": 105739,
+          "models": {
+            "muse-gsq-iq3xxs": 14336,
+            "qwen3.5-4b-q4km": 3200,
+            "qwen3-4b-q4km": 8192
+          }
+        },
+        "health_mem_end": {
+          "mem_available_mib": 105015,
+          "models": {
+            "muse-gsq-iq3xxs": 14336,
+            "qwen3.5-4b-q4km": 3200,
+            "qwen3-4b-q4km": 8192
+          }
+        }
+      }
+    }
+  },
+  "notes": [
+    "Qwen3.5 chat template appends <think>\\n\\n</think>\\n\\n on generation and omits it from assistant history, so greedy KP prefix restore is 0 on turn 2 for qwen35 (non-thinking qwen3 restores prompt+2 tokens).",
+    "Default /v1/realtime in test_ecosystem_bridges.py hits main (30B muse-gsq-iq3xxs), so commit_to_first_audio_delta_ms=1047.82 ms includes 263.38 ms CPU Whisper + 30B TTFT + CPU Kokoro synth; barge-in cancel completed in 1.16 ms with 0 post-cancel audio deltas.",
+    "Run 1 failed only worker_chat (text_len=0) because max_tokens=32 on muse-gsq-iq3xxs was consumed inside <think>; Run 2 passed 100% with max_tokens=64 and chat_template_kwargs.enable_thinking=false."
+  ]
+}

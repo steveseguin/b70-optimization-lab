@@ -1,0 +1,1917 @@
+{
+  "schema": "ikc-direct-consumers-phase2-v0",
+  "wave": "Wave-73D1",
+  "part": "73D1-B",
+  "scope": {
+    "families_source": "spec/ikc/roster_12_families_v0.json",
+    "family_count": 12,
+    "families": [
+      "qwen4",
+      "muse_glimmer",
+      "deepseek41",
+      "inkling2",
+      "gemma4",
+      "qwen35",
+      "lfm3",
+      "dense",
+      "mla_moe",
+      "ltx25",
+      "minimax_h3",
+      "nemochonk"
+    ],
+    "kernel_header_root": "arcane/include/kernels",
+    "kernel_headers_scanned": 66,
+    "registry_headers_included": true,
+    "registry_header_count": 2,
+    "registry_note": "All .hpp files under the kernel include root are scanned, including registry/ layout headers. Per-row is_registry_layout_header flags and summary.non_registry_* fields separate them.",
+    "path_encoding": "Paths are plain repository-relative UTF-8 POSIX strings in 'header' and 'g0_manifests' (no hex encoding).",
+    "family_root_rule": "Own model files match '<family>_' or '<family>.' prefixes in the model source dir plus documented model-local extra prefixes, plus family-specific tool entry files (arcane_<family>.cpp or <family>_*.cpp). Shared multi-family engine drivers and shared model factory files are never attributed to all families, so shared-driver call sites do not inflate direct_symbol_families.",
+    "family_root_file_counts": {
+      "qwen4": 34,
+      "muse_glimmer": 26,
+      "deepseek41": 32,
+      "inkling2": 11,
+      "gemma4": 10,
+      "qwen35": 5,
+      "lfm3": 12,
+      "dense": 2,
+      "mla_moe": 2,
+      "ltx25": 15,
+      "minimax_h3": 12,
+      "nemochonk": 4
+    },
+    "symbol_rule": "Symbols declared at top-level / namespace scope in the header only (functions, structs/classes, enums, typedefs/usings; function-body local variables and block-scope declarations are never extracted; namespace names are not counted as symbol uses). Unqualified tokens are matched per source file only when that file's include closure reaches the header and length >= 5 minus generic blocklist applies. Namespace-qualified references (ns::sym / ::ns::sym after return or other keywords / alias::sym, resolved via namespace aliases and nested namespaces) match declared symbols of the target header namespace including short names like launch and plan_for. Comments, string literals, raw strings, char literals (with C++14 numeric digit separators like 0xAB'CD lexed inside numeric tokens) and member-access selectors are excluded.",
+    "reachability_rule": "A family is in direct_symbol_families for header H only when H is in that family's transitive_include_families, and per-file symbol matches require H in that file's own include closure.",
+    "g3_rule": "g3_eligible == (len(direct_symbol_families) >= 2). It is static direct-symbol reuse only: it does NOT certify G0-G2 receipts, env purity or mutable-state purity.",
+    "has_g0_manifest_rule": "True when any discovered *_g0_manifest.json names this header in header/headers or references a layout_id whose registry header equals this header; g0_manifests lists their repository-relative paths."
+  },
+  "summary": {
+    "total_headers": 66,
+    "non_registry_headers": 64,
+    "g3_eligible_headers": 19,
+    "non_registry_g3_eligible_headers": 18,
+    "headers_with_g0_manifest": 17,
+    "non_registry_headers_with_g0_manifest": 15,
+    "g3_eligible_and_g0_headers": 11,
+    "g3_eligible_without_g0_headers": 8
+  },
+  "headers": [
+    {
+      "header_id": "908f10021117a27a",
+      "header": "arcane/include/kernels/attention/xe2_df2_attn.hpp",
+      "header_path_sha256": "908f10021117a27a6698d8f6173a8441a4c6c1060442c2b39a8ba5ebfa7ef362",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "inkling2"
+      ],
+      "direct_include_count": 3,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "inkling2"
+      ],
+      "transitive_count": 3,
+      "direct_symbol_families": [
+        "qwen4",
+        "muse_glimmer",
+        "inkling2"
+      ],
+      "direct_symbol_count": 3,
+      "matched_symbol_count_by_family": {
+        "qwen4": 5,
+        "muse_glimmer": 3,
+        "inkling2": 4
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "50a5e1ff591b8555",
+      "header": "arcane/include/kernels/attention/xe2_dsv41_attn.hpp",
+      "header_path_sha256": "50a5e1ff591b855578b154d71333989f5988292c73c71b93826fea5e9eb7f445",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 37
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "3d696995ebdc55c1",
+      "header": "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_fast.hpp",
+      "header_path_sha256": "3d696995ebdc55c1871469412fbe482d105121881a35696776e473056dd85bbf",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 4
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "edca1b71cc087077",
+      "header": "arcane/include/kernels/attention/xe2_dsv41_lossless_mla_v4.hpp",
+      "header_path_sha256": "edca1b71cc08707772d9ae8ca3e14c9994f64010e1ef153e49d10f63a71b1f30",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 1
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "e9be1438421d64c6",
+      "header": "arcane/include/kernels/attention/xe2_dsv41_mla_dpas.hpp",
+      "header_path_sha256": "e9be1438421d64c6779a2d9964487c9f8e90222a28ec075028dd149c3dccbe0f",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 11
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "dbc42d57ef94bf7c",
+      "header": "arcane/include/kernels/attention/xe2_dsv41_mla_qtile.hpp",
+      "header_path_sha256": "dbc42d57ef94bf7c06d8208ecfc9b47ee8880dfc93f3c638a2378eeb8faf0d69",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 4
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "41416f473490de7b",
+      "header": "arcane/include/kernels/attention/xe2_dsv41_qkv_norm_rope_fuse.hpp",
+      "header_path_sha256": "41416f473490de7b971e4534ba611a08e5a21a05a0f8fa751f9c3cda8718e7c6",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 2
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "ca122682fe99bee3",
+      "header": "arcane/include/kernels/attention/xe2_dsv41_tree_attn.hpp",
+      "header_path_sha256": "ca122682fe99bee38458647f54133757f12a8960c8ba411946030d30daec6803",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 8
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "5466c567944fa6e9",
+      "header": "arcane/include/kernels/attention/xe2_dsv41_wide_attn.hpp",
+      "header_path_sha256": "5466c567944fa6e924828a7371111e28dc79e2af86059c52d30dfaaae28ce4b7",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 16
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "3b4cfd37e50e5595",
+      "header": "arcane/include/kernels/attention/xe2_fa2_esimd.hpp",
+      "header_path_sha256": "3b4cfd37e50e5595e48232c3d42aed0d90654af5c8b14569356a8fcbccf44440",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "transitive_count": 7,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "0529b2028cbee92b",
+      "header": "arcane/include/kernels/attention/xe2_gqa_fa_xmx_ext.hpp",
+      "header_path_sha256": "0529b2028cbee92bcd223efa3ce03f7c52f063590f763144e673013d101a4a03",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "transitive_count": 7,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "76ebe4ea2ba5fe92",
+      "header": "arcane/include/kernels/attention/xe2_gqa_splitk.hpp",
+      "header_path_sha256": "76ebe4ea2ba5fe9276fed5a5153f88db02f565423130500b8014400986843747",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "muse_glimmer"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "transitive_count": 7,
+      "direct_symbol_families": [
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense"
+      ],
+      "direct_symbol_count": 5,
+      "matched_symbol_count_by_family": {
+        "muse_glimmer": 3,
+        "gemma4": 2,
+        "qwen35": 3,
+        "lfm3": 6,
+        "dense": 3
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "8f9725f3d4f06412",
+      "header": "arcane/include/kernels/attention/xe2_qsa_score_fast.hpp",
+      "header_path_sha256": "8f9725f3d4f06412bc85829e79b2e3363fdc1542bedb257d166daaf12868c5dd",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "transitive_count": 7,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "021cf9ceaee0b934",
+      "header": "arcane/include/kernels/attention/xe2_qsa_sparse_fast.hpp",
+      "header_path_sha256": "021cf9ceaee0b93447c62786a1d3ade56c48acaaa0aac402d77de558391084af",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "transitive_count": 7,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "71b9dd741ed93a8d",
+      "header": "arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp",
+      "header_path_sha256": "71b9dd741ed93a8d10b4d069dd5978c43973db301faa1f3263131fa11815a381",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "qwen35",
+        "mla_moe"
+      ],
+      "direct_include_count": 5,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "qwen35",
+        "mla_moe"
+      ],
+      "transitive_count": 5,
+      "direct_symbol_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "qwen35",
+        "mla_moe"
+      ],
+      "direct_symbol_count": 5,
+      "matched_symbol_count_by_family": {
+        "qwen4": 4,
+        "muse_glimmer": 2,
+        "deepseek41": 8,
+        "qwen35": 6,
+        "mla_moe": 4
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_dpas_moe_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "49da6311f42fd8df",
+      "header": "arcane/include/kernels/dpas/xe2_dsv41_q5k_prefill_v6.hpp",
+      "header_path_sha256": "49da6311f42fd8dfb6a1740378a3de69c1a141fb6e86a6ec1fed8aa750a52c60",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 6
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "1af557f9e3251e53",
+      "header": "arcane/include/kernels/dpas/xe2_dsv41_q6k_prefill_v6.hpp",
+      "header_path_sha256": "1af557f9e3251e53c78ebc0d411dd140b60e9e3c9af632c0e80d473604c2cb47",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 8
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "980d92f8c2832143",
+      "header": "arcane/include/kernels/dpas/xe2_gemv.hpp",
+      "header_path_sha256": "980d92f8c283214379c52167a17f8b5f188c9e57f3f4ac8ac83ecb8a98d98a07",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "direct_include_count": 9,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "transitive_count": 9,
+      "direct_symbol_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "gemma4",
+        "qwen35",
+        "lfm3"
+      ],
+      "direct_symbol_count": 6,
+      "matched_symbol_count_by_family": {
+        "qwen4": 19,
+        "muse_glimmer": 5,
+        "deepseek41": 5,
+        "gemma4": 4,
+        "qwen35": 3,
+        "lfm3": 2
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "3ce54f0e61a63107",
+      "header": "arcane/include/kernels/dpas/xe2_q40p_dpas_m8.hpp",
+      "header_path_sha256": "3ce54f0e61a6310794902ecd1b1280f5bca5c745aa5b74a6b80eb5b672b48225",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "qwen4"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "qwen4": 5
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "0d488421e1c4603c",
+      "header": "arcane/include/kernels/dpas/xe2_q4k_uniform.hpp",
+      "header_path_sha256": "0d488421e1c4603c8cb24af2cbbd2d316ee8ccbc3034fba59d7d11d8839b1375",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "muse_glimmer"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "muse_glimmer"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "muse_glimmer"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "muse_glimmer": 4
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "d42f8361973806b5",
+      "header": "arcane/include/kernels/dpas/xe2_q8p_dpas_m8.hpp",
+      "header_path_sha256": "d42f8361973806b5c77c5ba38a7f9acb083a40096bfa547d3071455f4dc8649d",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "deepseek41",
+        "gemma4",
+        "qwen35"
+      ],
+      "direct_include_count": 4,
+      "transitive_include_families": [
+        "qwen4",
+        "deepseek41",
+        "gemma4",
+        "qwen35",
+        "mla_moe"
+      ],
+      "transitive_count": 5,
+      "direct_symbol_families": [
+        "qwen4",
+        "deepseek41",
+        "gemma4",
+        "qwen35"
+      ],
+      "direct_symbol_count": 4,
+      "matched_symbol_count_by_family": {
+        "qwen4": 2,
+        "deepseek41": 2,
+        "gemma4": 1,
+        "qwen35": 2
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "2c76e499833addae",
+      "header": "arcane/include/kernels/dpas/xe2_q8p_qkv_grouped_m8.hpp",
+      "header_path_sha256": "2c76e499833addaee440d0ef6bbd9231fb30d1fca0b0db94efa03a1590d4d251",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "qwen4"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "qwen4": 2
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "8be1a19dd6815e87",
+      "header": "arcane/include/kernels/dpas/xe2_vit_ops.hpp",
+      "header_path_sha256": "8be1a19dd6815e874276f87605247aa1dd053f27f1813b6ab63ac16369f813e9",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "inkling2",
+        "qwen35",
+        "lfm3"
+      ],
+      "direct_include_count": 3,
+      "transitive_include_families": [
+        "qwen4",
+        "inkling2",
+        "qwen35",
+        "lfm3"
+      ],
+      "transitive_count": 4,
+      "direct_symbol_families": [
+        "inkling2",
+        "qwen35",
+        "lfm3"
+      ],
+      "direct_symbol_count": 3,
+      "matched_symbol_count_by_family": {
+        "inkling2": 3,
+        "qwen35": 3,
+        "lfm3": 3
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "5044b130f2e644e1",
+      "header": "arcane/include/kernels/dpas/xe2_vit_preproc.hpp",
+      "header_path_sha256": "5044b130f2e644e1c0095ee2a6c27c788eb74bd1326133326c1aa2ad4bccca5e",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "inkling2",
+        "qwen35",
+        "lfm3"
+      ],
+      "direct_include_count": 3,
+      "transitive_include_families": [
+        "qwen4",
+        "inkling2",
+        "qwen35",
+        "lfm3"
+      ],
+      "transitive_count": 4,
+      "direct_symbol_families": [
+        "inkling2",
+        "qwen35",
+        "lfm3"
+      ],
+      "direct_symbol_count": 3,
+      "matched_symbol_count_by_family": {
+        "inkling2": 1,
+        "qwen35": 6,
+        "lfm3": 6
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "26b3ea7e6bece545",
+      "header": "arcane/include/kernels/dpas/xe_lpg_gemma_policy.hpp",
+      "header_path_sha256": "26b3ea7e6bece545c6a0c27dca577d6acd981a598e40654f2c9f47b144fbd253",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "gemma4"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "gemma4"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "gemma4": 1
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "5da3e8a864590de8",
+      "header": "arcane/include/kernels/dpas/xe_lpg_gemma_tiles.hpp",
+      "header_path_sha256": "5da3e8a864590de825844a7f1c950ab4838fa37fe7df5eadc141360bd546f377",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "gemma4"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "5002480cb4501dd8",
+      "header": "arcane/include/kernels/dpas/xe_lpg_muse_tiles.hpp",
+      "header_path_sha256": "5002480cb4501dd879de4e7db0ad73e963434c8c79503aaf5e779326bafd7c9f",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "muse_glimmer"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "muse_glimmer"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "muse_glimmer"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "muse_glimmer": 1
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "5a20b31c495c1a26",
+      "header": "arcane/include/kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp",
+      "header_path_sha256": "5a20b31c495c1a26b7c9808a140f26f153381da3f03031836858053341d66795",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 23
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "0c69393b7b372529",
+      "header": "arcane/include/kernels/moe/xe2_dsv41_lossless_q5k.hpp",
+      "header_path_sha256": "0c69393b7b372529554646ad0e0aa771061d277af67aa14392d21e08151e88d0",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 6
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "db49789159c4c1ef",
+      "header": "arcane/include/kernels/moe/xe2_dsv41_lossless_q6k.hpp",
+      "header_path_sha256": "db49789159c4c1ef64f35fc4b59dcb61d1d0d3f3bcde320b5befd78138356223",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 13
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "43079ef3b1e401bb",
+      "header": "arcane/include/kernels/moe/xe2_dsv41_lossless_q8_0.hpp",
+      "header_path_sha256": "43079ef3b1e401bb9f732b8270ddf5efc49802ca95b2e2e729f58ce074b0dc3e",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 11
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "2143d10233e1b8ee",
+      "header": "arcane/include/kernels/moe/xe2_dsv41_lossless_shexp.hpp",
+      "header_path_sha256": "2143d10233e1b8eeae43850341ea6a15f5dabf2a8b1edd1ac765e95c34e9d0cf",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 2
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "650ffa0c85deada4",
+      "header": "arcane/include/kernels/moe/xe2_dsv41_moe.hpp",
+      "header_path_sha256": "650ffa0c85deada421bc5d7419ed8aae807f2bafeaf23cdcae50520e69aca9fc",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 8
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "c23a300919e66256",
+      "header": "arcane/include/kernels/moe/xe2_dsv41_mxfp4_moe.hpp",
+      "header_path_sha256": "c23a300919e662568c684907012cf4a0815ce6381d465c9919e87150190ce9dc",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 11
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "bb7d193421141c0b",
+      "header": "arcane/include/kernels/moe/xe2_gguf_moe_fast.hpp",
+      "header_path_sha256": "bb7d193421141c0bf7b1bfd0b39ec52f495abc16eca2813de29530100b64f194",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "transitive_count": 9,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_dpas_moe_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "9f91a99427e9d64e",
+      "header": "arcane/include/kernels/moe/xe2_iq12_moe_dpas_m8.hpp",
+      "header_path_sha256": "9f91a99427e9d64eae30b9047f576f1e01118323174e030267cfbc45266e1809",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "qwen35"
+      ],
+      "direct_include_count": 2,
+      "transitive_include_families": [
+        "qwen4",
+        "deepseek41",
+        "qwen35",
+        "mla_moe"
+      ],
+      "transitive_count": 4,
+      "direct_symbol_families": [
+        "qwen4",
+        "qwen35"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "qwen4": 6,
+        "qwen35": 7
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_dpas_moe_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "2fe8b8d5d904c08f",
+      "header": "arcane/include/kernels/moe/xe2_iq3_moe_dpas_m8.hpp",
+      "header_path_sha256": "2fe8b8d5d904c08f2aeccbc0c7923aa7fd90ed811ab435b518a104ab9bfa4b2c",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4",
+        "deepseek41",
+        "qwen35",
+        "mla_moe"
+      ],
+      "transitive_count": 4,
+      "direct_symbol_families": [
+        "qwen4",
+        "qwen35"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "qwen4": 8,
+        "qwen35": 8
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_dpas_moe_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "c73e32ca2355d18a",
+      "header": "arcane/include/kernels/moe/xe2_kquant_moe_dpas_m8.hpp",
+      "header_path_sha256": "c73e32ca2355d18a7a665756859a9f90123f5ddcdc8f3097ad9f3b4c11ced4b1",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "qwen35"
+      ],
+      "direct_include_count": 2,
+      "transitive_include_families": [
+        "qwen4",
+        "deepseek41",
+        "qwen35",
+        "mla_moe"
+      ],
+      "transitive_count": 4,
+      "direct_symbol_families": [
+        "qwen4",
+        "qwen35"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "qwen4": 6,
+        "qwen35": 6
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_dpas_moe_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "310b684bb202c343",
+      "header": "arcane/include/kernels/moe/xe2_nvfp4_moe_dpas_m8.hpp",
+      "header_path_sha256": "310b684bb202c343fe889e073d0b3f61044ecbbe9b0cdc4b266604022da68389",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "inkling2"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "inkling2"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "inkling2"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "inkling2": 3
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "dbbe9b14dd0305d3",
+      "header": "arcane/include/kernels/moe/xe2_nvfp4_moe_dpas_wide.hpp",
+      "header_path_sha256": "dbbe9b14dd0305d39273158ffc3feb35fcdc066e8c14139aeff19e4cfdacf3b7",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "inkling2"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "inkling2"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "inkling2"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "inkling2": 5
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "6553683142863586",
+      "header": "arcane/include/kernels/moe/xe2_q80p_shexp_dpas_m8.hpp",
+      "header_path_sha256": "65536831428635869adb24209dd694d593abfaecac7b47ef4765c6f40f9bf851",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "qwen4"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "qwen4": 4
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "b9db09b0c7a37446",
+      "header": "arcane/include/kernels/moe/xe2_shexp_dpas_m8.hpp",
+      "header_path_sha256": "b9db09b0c7a37446dfedf9087e75c9444d9992fd9bc5fe73e8a963d430e747f6",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "qwen4"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "qwen4": 5
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "354710699b13c466",
+      "header": "arcane/include/kernels/norm_hc/xe2_depth_mix.hpp",
+      "header_path_sha256": "354710699b13c46674598c3a17414d2a84a33af5c6703e696e54f870735d6007",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "inkling2"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "inkling2"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "inkling2"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "inkling2": 10
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "f530796cb356fdef",
+      "header": "arcane/include/kernels/norm_hc/xe2_dsv41_hc.hpp",
+      "header_path_sha256": "f530796cb356fdefc8ba201f87d97969e0dff2bf16779e47685fbe3ac21e3bfa",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 14
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "8b4d38859552be55",
+      "header": "arcane/include/kernels/norm_hc/xe2_ops.hpp",
+      "header_path_sha256": "8b4d38859552be55976d3f16bc302363d5b2785227d94497ad7c0a06f3e64deb",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "direct_include_count": 7,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "transitive_count": 7,
+      "direct_symbol_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "direct_symbol_count": 7,
+      "matched_symbol_count_by_family": {
+        "qwen4": 77,
+        "muse_glimmer": 6,
+        "gemma4": 16,
+        "qwen35": 19,
+        "lfm3": 7,
+        "dense": 14,
+        "mla_moe": 3
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "9cc46977e4573250",
+      "header": "arcane/include/kernels/quant/xe2_dsv41_kv_fp4.hpp",
+      "header_path_sha256": "9cc46977e4573250100ca442e658670cd0e1b8ada057d44e14cb902bdbcd4b72",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 5
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "9497f041a7f89f40",
+      "header": "arcane/include/kernels/quant/xe2_dsv41_mxfp4.hpp",
+      "header_path_sha256": "9497f041a7f89f405af76100d0bc2ab3ae23b7946d2d98a4d44b0a63bbcae0eb",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 8
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "25ca4ed0917e3f24",
+      "header": "arcane/include/kernels/quant/xe2_dsv41_woa_strided.hpp",
+      "header_path_sha256": "25ca4ed0917e3f2428c639bae4b033888fba1a4df1493cf7f99a98e691e69411",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "deepseek41"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "deepseek41",
+        "mla_moe"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "deepseek41"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "deepseek41": 1
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "0d52a2a0d0744c9e",
+      "header": "arcane/include/kernels/quant/xe2_iquant_gguf.hpp",
+      "header_path_sha256": "0d52a2a0d0744c9e20ed4846713fb67aecbec5c01f33121d794347a9ea4c12b2",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2"
+      ],
+      "direct_include_count": 4,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "transitive_count": 10,
+      "direct_symbol_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2"
+      ],
+      "direct_symbol_count": 4,
+      "matched_symbol_count_by_family": {
+        "qwen4": 6,
+        "muse_glimmer": 2,
+        "deepseek41": 12,
+        "inkling2": 8
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "6a03acb4843a940b",
+      "header": "arcane/include/kernels/quant/xe2_nvfp4.hpp",
+      "header_path_sha256": "6a03acb4843a940b145abf5f7f445d3c35b00bb2c910886da2e5610c5f69bf58",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "inkling2"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "inkling2"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "inkling2"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "inkling2": 30
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "5874341ced407656",
+      "header": "arcane/include/kernels/quant/xe2_xebit4.hpp",
+      "header_path_sha256": "5874341ced40765649a03e5f41a5a89bbb1c90756a843f2b38dc401ae27be584",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4",
+        "inkling2"
+      ],
+      "direct_include_count": 2,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "transitive_count": 10,
+      "direct_symbol_families": [
+        "qwen4"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "qwen4": 22
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "326318b4f40b3f99",
+      "header": "arcane/include/kernels/quant/xe2_xebit4_dpas_m8.hpp",
+      "header_path_sha256": "326318b4f40b3f99492c33dd675a008e71d0cf59e548e74b01d898145371d779",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "qwen4"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "qwen4": 1
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "97963c0cb6ef06af",
+      "header": "arcane/include/kernels/registry/q8_0_planar_v0.hpp",
+      "header_path_sha256": "97963c0cb6ef06afa8150d26978fb8e5da783e9a37a62e813a85b972d8b21f69",
+      "is_registry_layout_header": true,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [],
+      "transitive_count": 0,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/q8_0_planar_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "b725f7ebb22af9f6",
+      "header": "arcane/include/kernels/registry/xetile16_v0.hpp",
+      "header_path_sha256": "b725f7ebb22af9f63202c86f533c72e943bd83d4c85ca9f482a1f688ec78f7c2",
+      "is_registry_layout_header": true,
+      "direct_include_families": [
+        "muse_glimmer",
+        "nemochonk"
+      ],
+      "direct_include_count": 2,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "qwen35",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "transitive_count": 6,
+      "direct_symbol_families": [
+        "muse_glimmer",
+        "nemochonk"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "muse_glimmer": 11,
+        "nemochonk": 3
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/nemochonk_mxfp4_g0_manifest.json",
+        "arcane/include/kernels/registry/pilot1_g0_manifest.json",
+        "arcane/include/kernels/registry/pilot2_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "a00e887cf59dd901",
+      "header": "arcane/include/kernels/sampling/json_schema_mask.hpp",
+      "header_path_sha256": "a00e887cf59dd90166348a4a7b3509e7ed748c764ea3640a99a1d82cab9beaa6",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "transitive_count": 10,
+      "direct_symbol_families": [
+        "qwen4",
+        "deepseek41",
+        "inkling2",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "direct_symbol_count": 7,
+      "matched_symbol_count_by_family": {
+        "qwen4": 1,
+        "deepseek41": 1,
+        "inkling2": 1,
+        "qwen35": 1,
+        "lfm3": 1,
+        "dense": 1,
+        "mla_moe": 1
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "0ba96531fc41208c",
+      "header": "arcane/include/kernels/sampling/sampler_params.hpp",
+      "header_path_sha256": "0ba96531fc41208c071d4be2ec4e96bb2b178ffb2a4a891d16899b39eba4f21d",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "transitive_count": 10,
+      "direct_symbol_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2",
+        "gemma4",
+        "qwen35",
+        "dense",
+        "mla_moe"
+      ],
+      "direct_symbol_count": 8,
+      "matched_symbol_count_by_family": {
+        "qwen4": 2,
+        "muse_glimmer": 3,
+        "deepseek41": 2,
+        "inkling2": 1,
+        "gemma4": 1,
+        "qwen35": 2,
+        "dense": 1,
+        "mla_moe": 3
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "c54d96771d90bca9",
+      "header": "arcane/include/kernels/sampling/xe2_sampler.hpp",
+      "header_path_sha256": "c54d96771d90bca9a0e11ab050fe23b2244fbc19f9b0dbed1ce0758e214a8e8f",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "muse_glimmer"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe",
+        "nemochonk"
+      ],
+      "transitive_count": 10,
+      "direct_symbol_families": [
+        "qwen4",
+        "muse_glimmer",
+        "deepseek41",
+        "inkling2",
+        "gemma4",
+        "qwen35",
+        "mla_moe"
+      ],
+      "direct_symbol_count": 7,
+      "matched_symbol_count_by_family": {
+        "qwen4": 1,
+        "muse_glimmer": 21,
+        "deepseek41": 1,
+        "inkling2": 1,
+        "gemma4": 3,
+        "qwen35": 1,
+        "mla_moe": 1
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "97af791943b50d5c",
+      "header": "arcane/include/kernels/ssm/xe2_gdn_replay_esimd.hpp",
+      "header_path_sha256": "97af791943b50d5c97fe4e8ac907cdc824796e4f11b4f9233b349fb304d8d1f5",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "qwen4"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "qwen4": 1
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "ac216e435dad9930",
+      "header": "arcane/include/kernels/ssm/xe2_gdn_xmx.hpp",
+      "header_path_sha256": "ac216e435dad99302a26c699ba2baaaabb55f31751a302f056ec89043f6979a4",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen4"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen4",
+        "muse_glimmer",
+        "gemma4",
+        "qwen35",
+        "lfm3",
+        "dense",
+        "mla_moe"
+      ],
+      "transitive_count": 7,
+      "direct_symbol_families": [
+        "qwen4",
+        "qwen35"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "qwen4": 5,
+        "qwen35": 3
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json"
+      ]
+    },
+    {
+      "header_id": "21e0212a4f64b652",
+      "header": "arcane/include/kernels/ssm/xe2_qwen35_gdn_fused.hpp",
+      "header_path_sha256": "21e0212a4f64b6528f04f0e92f04f9f051990902ca79403224b83bd8d2209a69",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "qwen35"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "qwen35"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "qwen35"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "qwen35": 4
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "e6385afdae0fae71",
+      "header": "arcane/include/kernels/tier_b/tier_b_v0_kernels.hpp",
+      "header_path_sha256": "e6385afdae0fae71e2fc7aaea9093bb755bbc7771ec35976a5f350c0322cf8a3",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [],
+      "transitive_count": 0,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "b1a1f79b299c5a49",
+      "header": "arcane/include/kernels/video/xe2_bf16_fa2_hd128_256grf_spv.hpp",
+      "header_path_sha256": "b1a1f79b299c5a496b3e3eae28e50e45486095e2aa37a2fdb94a91039c30f1ac",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "minimax_h3"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "09673d788ee9f63e",
+      "header": "arcane/include/kernels/video/xe2_bf16_xmx_256grf_spv.hpp",
+      "header_path_sha256": "09673d788ee9f63e28f1248e720394227fd3e4f0b44e1d3e2d40373003794ec3",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [
+        "ltx25",
+        "minimax_h3"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "dacadde8e06b952e",
+      "header": "arcane/include/kernels/video/xe2_video_l0_fa2.hpp",
+      "header_path_sha256": "dacadde8e06b952eaca656feb26952ceb01feb7699cb50c9c19395e5cfe2ea51",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "minimax_h3"
+      ],
+      "direct_include_count": 1,
+      "transitive_include_families": [
+        "minimax_h3"
+      ],
+      "transitive_count": 1,
+      "direct_symbol_families": [
+        "minimax_h3"
+      ],
+      "direct_symbol_count": 1,
+      "matched_symbol_count_by_family": {
+        "minimax_h3": 3
+      },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "49baa73049bdd635",
+      "header": "arcane/include/kernels/video/xe2_video_l0_gemm.hpp",
+      "header_path_sha256": "49baa73049bdd63578bcb6f8da2c7689256976c699c0d2eac76a6037292691a9",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "ltx25",
+        "minimax_h3"
+      ],
+      "direct_include_count": 2,
+      "transitive_include_families": [
+        "ltx25",
+        "minimax_h3"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "ltx25",
+        "minimax_h3"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "ltx25": 1,
+        "minimax_h3": 1
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "46610d16fcbab833",
+      "header": "arcane/include/kernels/video/xe2_video_ops.hpp",
+      "header_path_sha256": "46610d16fcbab833c6e06163f45021224d0ee18968bfccdc8698e6d0156e50b2",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "ltx25",
+        "minimax_h3"
+      ],
+      "direct_include_count": 2,
+      "transitive_include_families": [
+        "ltx25",
+        "minimax_h3"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "ltx25",
+        "minimax_h3"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "ltx25": 33,
+        "minimax_h3": 22
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": true,
+      "g0_manifests": [
+        "arcane/include/kernels/video/video_ops_v0_g0_manifest.json"
+      ]
+    }
+  ]
+}

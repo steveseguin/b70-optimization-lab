@@ -3,6 +3,7 @@
 #ifndef B70_XE_LPG
 #error "Build this test for Xe-LPG"
 #endif
+#include "platform.hpp"
 #include "xe2_gemv.hpp"
 #include <cstdio>
 #include <cstring>

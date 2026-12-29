@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #ifndef B70_SHARED_HOST_ONLY
-#include "dispatch_m.hpp"
+#include "dsv41_plan_types.hpp"
 #include "xe2_gemv.hpp"
 #endif
 
@@ -61,16 +61,15 @@ struct Dsv41LosslessWoA1LaunchKernel {
 // VerifyScope keeps M=8 on raw GEMV. Preserve the caller's XMX fallback
 // outside that scope, where launch_gemm can instead split K four ways.
 [[nodiscard]] inline bool launch_dsv41_lossless_strided_woa_1launch_q5k(
-    sycl::queue& q, const void* weights, const float* attn, float* cat, int M) {
+    sycl::queue& q, const void* weights, const float* attn, float* cat, int M,
+    const Dsv41Plan& plan = Dsv41Plan{}) {
     if (!q.is_in_order() || !woa_1launch::valid_io(weights, attn, cat, M)) return false;
 #ifdef B70_XE_LPG
+    (void)plan;
     // Xe-LPG uses launch_gemm_typed<Q5_K, 8> with a different lane map.
     return false;
 #else
-    if (dispatch_m(M) == 8) {
-        static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
-        if (use_xmx) return false;
-    }
+    if (plan.family_rows(M) == 8 && plan.xmx_prefill) return false;
     with_rows_1to8(M, [&](auto rows) {
         using Kernel = woa_1launch::Dsv41LosslessWoA1LaunchKernel<decltype(rows)::value>;
         constexpr size_t local = woa_1launch::wg_rows * B70_SG;

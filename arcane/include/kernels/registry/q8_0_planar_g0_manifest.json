@@ -1,0 +1,70 @@
+{
+  "name": "q8_0_planar_g0",
+  "status": "experimental",
+  "status_scope": "Pack/unpack byte-bijection contract only. Downstream GEMM arithmetic is governed separately by the bounded non-lossless FP16 DPAS oracle q8_planar_gemm_fp16_dpas_v0 (numeric bounds not measured in Wave-73D1 and intentionally not declared here) and is not claimed lossless.",
+  "header": "arcane/include/kernels/registry/q8_0_planar_v0.hpp",
+  "headers": [
+    "arcane/include/kernels/registry/q8_0_planar_v0.hpp"
+  ],
+  "consumers": [],
+  "consumers_note": "Consumer wiring and G2 timing are outside this zero-GPU registration wave.",
+  "layout_id": "q8_0_planar_v0",
+  "oracle_id": "q8_0_planar_v0_gguf_bytes_identity",
+  "numerics_mode": "EXACT",
+  "oracle_kind": "byte_bijection",
+  "nan_policy": "bit_exact_raw_bytes_including_nan_and_neg_zero",
+  "fma_policy": "none_plane_split_permutation",
+  "input_domain": "Q8_0 source blocks (32 elements, 34 bytes) into int8 code plane [N][K] and FP16 scale plane [N][K/32]; N > 0, K > 0, K % 64 == 0",
+  "tail_policy": "fail_closed_reject_non_divisible_K_mod_64",
+  "workload_buckets": [
+    "q8_0_planar_pack_cpu",
+    "q8_0_planar_roundtrip_cpu",
+    "q8_0_planar_golden_sha256"
+  ],
+  "downstream_compute_oracle_bindings": {
+    "note": "Only byte-bijection pack/unpack identity is bound EXACT here. Downstream GEMM compute uses oracle q8_planar_gemm_fp16_dpas_v0 (BOUNDED, lossless=false, FP64 reference over FP16-clamped operands, bounds unmeasured in Wave-73D1 and omitted in oracles_v0.json); that separate arithmetic oracle is intentionally not bound as a passing oracle inside this byte-bijection manifest.",
+    "q8_0_planar_pack_cpu": {
+      "mode": "EXACT",
+      "oracle_id": "q8_0_planar_v0_gguf_bytes_identity"
+    },
+    "q8_0_planar_roundtrip_cpu": {
+      "mode": "EXACT",
+      "oracle_id": "q8_0_planar_v0_gguf_bytes_identity"
+    },
+    "q8_0_planar_golden_sha256": {
+      "mode": "EXACT",
+      "oracle_id": "q8_0_planar_v0_gguf_bytes_identity"
+    }
+  },
+  "temp_device_scratch_bytes": 0,
+  "temp_host_scratch_bytes": 0,
+  "extra_resident_bytes": 0,
+  "temp_scratch": {
+    "out_of_place_pack_unpack": {
+      "functions": [
+        "pack_q8_0_to_planar",
+        "unpack_planar_to_q8_0"
+      ],
+      "kernel_allocated_device_bytes": 0,
+      "kernel_allocated_host_bytes": 0,
+      "device_bytes": 0,
+      "host_bytes": 0,
+      "formula": "0 B temporary scratch: caller supplies non-overlapping src and dst each of packed_bytes(N, K) = N * (K / 32) * 34 bytes"
+    },
+    "inplace_pack_unpack_caller_scratch": {
+      "functions": [
+        "pack_q8_0_to_planar_inplace",
+        "unpack_planar_to_q8_0_inplace"
+      ],
+      "kernel_allocated_device_bytes": 0,
+      "kernel_allocated_host_bytes": 0,
+      "device_bytes": 0,
+      "host_bytes": 0,
+      "caller_scratch_bytes_formula": "N * (K / 32) * 2 = N * K / 16",
+      "formula": "inplace_scratch_bytes(N, K) = scale_plane_bytes(N, K) = N * (K / 32) * 2 = N * K / 16 bytes (1/17 of packed_bytes). Kernel itself allocates 0 B, but the caller MUST supply caller_scratch of at least N * K / 16 bytes lying wholly outside data[0 .. packed_bytes). Caller scratch must be HOST-ACCESSIBLE memory only (device-only USM pointers are disallowed because host std::memcpy/std::memmove is used). Scalar temp_*_scratch_bytes fields above report kernel-allocated bytes (0); caller-supplied in-place scratch is nonzero and given by this formula.",
+      "reference": "arcane/include/kernels/registry/q8_0_planar_v0.hpp:79-84 (scale_plane_bytes and inplace_scratch_bytes), in-place implementations lines 114-148"
+    }
+  },
+  "baseline_packed_sha256_ref": "arcane/include/kernels/registry/q8_0_planar_v0_sha256.json",
+  "notes": "References q8_0_planar_v0.hpp, q8_0_planar_v0_sha256.json and test_q8_0_planar_v0_cpu.cpp owned by parallel Track A; files referenced without editing."
+}

@@ -21,6 +21,7 @@
 
 #include "model_sampling.hpp"
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "kernel_plan_config.hpp"
 #include "tp_allreduce.hpp"
 #include "xe2_gemv.hpp"
@@ -557,7 +558,8 @@ public:
         if (w.type == GGML_Q8_0_P && M <= 8 && q8p_dpas_active() &&
             K == w.K && q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, w.N, ::b70::prof_emit))
             return;
-        launch_gemm(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y);
+        launch_gemm(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, false, false, std::nullopt,
+                    kernel_plan::gemv_runtime_plan(), drafter_mode_on());
     }
 
     void launch_prism_gemm(sycl::queue& q, RankState& rk, const DenseWeight& w,
@@ -1944,7 +1946,7 @@ public:
         if (layout.down == MoeReader::Raw) {
             launch_moe_ffn(q, gu.type, dn.type, false, gu.ptr, up, dn.ptr,
                            rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, dst,
-                           M, top, ff, e, residual, lo, hi);
+                           M, top, ff, e, residual, lo, hi, 0, std::nullopt, false, kernel_plan::gemv_runtime_plan());
             return;
         }
         if (!moe_dpas_enabled || quality_mode == QualityMode::Lossless)
@@ -1977,7 +1979,7 @@ public:
             if (layout.gu == MoeReader::Raw) {
                 raw_act = rk.d_moe_act;
                 launch_moe_gate_up_act(q, gu.type, false, gu.ptr, up, x, ids, raw_act,
-                                       rows, top, ff, e, lo, hi);
+                                       rows, top, ff, e, lo, hi, false, kernel_plan::gemv_runtime_plan());
             }
             if (iq12) {
                 const iq12_moe_dpas::MoeIq12ScratchM8 ws12{ws, grids->iq2s, grids->iq2xs, grids->iq2xxs, grids->iq1m};

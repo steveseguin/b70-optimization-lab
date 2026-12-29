@@ -1,0 +1,182 @@
+{
+  "wave": "Wave-73D1",
+  "phase": "IKC Phase 2D Part 1",
+  "date_utc": "2026-12-29",
+  "host": "steve-TURIND8-2L2T",
+  "base_commit": "60405860778f3fc792b9e03f4c4460af03a1092f",
+  "models": {
+    "opus": "W73D1",
+    "kimi": "W73D1",
+    "astra": "W73D1",
+    "carbon": "W73D1"
+  },
+  "playbook": "no-change(zero GPU/kernel tuning; static IKC Phase 2D Part 1 contracts, host q8_0_planar bijection, and Phase 2 ledger/consumer tooling)",
+  "gpu_rebuild": false,
+  "gpu_runs": 0,
+  "env_check": {
+    "strict_allowlist": {
+      "ok": true,
+      "scanned": 66,
+      "total_env_headers": 0,
+      "direct_getenv": 0,
+      "direct_any": 0,
+      "transitive_only": 0,
+      "mutable_sites": 0,
+      "violations": [],
+      "stale_allowlist": []
+    },
+    "no_allowlist": {
+      "ok": true,
+      "scanned": 66,
+      "total_env_headers": 0,
+      "direct_getenv": 0,
+      "direct_any": 0,
+      "transitive_only": 0,
+      "mutable_sites": 0,
+      "violations": [],
+      "stale_allowlist": []
+    }
+  },
+  "hard_boundaries": {
+    "stage3a_dsv41_headers_on_disk": 21,
+    "stage3a_dsv41_demotions": 0,
+    "video_edits": 0,
+    "ikc_core_python_edits_outside_bindings": 0,
+    "legacy_spec_ikc_copies_absent": true,
+    "unmeasured_stable_claims": 0,
+    "external_ikc_publication": false
+  },
+  "artifacts": {
+    "direct_consumers": {
+      "path": "results/ikc-direct-consumers-phase2-v0.json",
+      "bytes": 56589,
+      "sha256": "c3ec3b8c60486b8e40685541e224fdb73ce89e1bfb528bdf78d513efd7e3b6f1",
+      "summary": {
+        "total_headers": 66,
+        "non_registry_headers": 64,
+        "g3_eligible_headers": 19,
+        "non_registry_g3_eligible_headers": 18,
+        "headers_with_g0_manifest": 17,
+        "non_registry_headers_with_g0_manifest": 15,
+        "g3_eligible_and_g0_headers": 11,
+        "g3_eligible_without_g0_headers": 8
+      }
+    },
+    "phase2_ledgers": {
+      "path": "results/ikc-ledgers-phase2-v1.json",
+      "bytes": 40765,
+      "sha256": "432a9667ba31ec204e2c3581ab7d0bfff1ca7ee0665ae9a0e0835def0b5f3d9a",
+      "summary": {
+        "lossless_rows": 12,
+        "optin_rows": 12,
+        "total_rows": 24,
+        "lossless_measured_t_total": 7,
+        "optin_measured_t_total": 5,
+        "s_contracted_non_null_rows": 12,
+        "s_g2_passed_non_null_rows": 0,
+        "g0_manifests_discovered": 7,
+        "g0_manifests_stable": 1,
+        "g0_manifests_non_stable": 6,
+        "direct_g3_eligible_headers": 19,
+        "direct_g3_eligible_non_registry_headers": 18
+      },
+      "phase2_gaps": [
+        "inkling2_split_decode_prefill_draft",
+        "deepseek41_ram_safe_device_span_and_optin",
+        "ltx25_minimax_h3_dit_vae_spans",
+        "dense_mla_moe_optin_and_op_level_buckets",
+        "nemochonk_host_ram_waiver"
+      ]
+    },
+    "q8_0_planar_v0_golden_sha256": "arcane/include/kernels/registry/q8_0_planar_v0_sha256.json",
+    "phase3_tierb_spec": "docs/ikc-phase3-tierb-q8p-spec.md"
+  },
+  "tracks": {
+    "73D1_A": {
+      "owner": "claude-opus-5-6",
+      "deliverables": [
+        "arcane/include/kernels/registry/q8_0_planar_v0.hpp",
+        "arcane/include/kernels/registry/q8_0_planar_v0_sha256.json",
+        "arcane/tests/test_q8_0_planar_v0_cpu.cpp",
+        "docs/ikc-phase3-tierb-q8p-spec.md"
+      ],
+      "canonical_id": "ikc:layout/q8_0-planar@1",
+      "golden_vectors": 6
+    },
+    "73D1_B": {
+      "owner": "kimi-k3.2-flash",
+      "deliverables": [
+        "arcane/include/kernels/registry/layouts_v0.json",
+        "arcane/include/kernels/registry/oracles_v0.json",
+        "arcane/include/kernels/registry/q8_0_planar_g0_manifest.json",
+        "arcane/include/kernels/registry/shared_dpas_moe_g0_manifest.json",
+        "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json",
+        "tools/ikc/bindings/scan_direct_consumers.py",
+        "tools/ikc/bindings/build_phase2_ledgers.py",
+        "arcane/tests/test_ikc_phase2d_tooling.py",
+        "results/ikc-direct-consumers-phase2-v0.json",
+        "results/ikc-ledgers-phase2-v1.json",
+        ".github/workflows/repository-hygiene.yml"
+      ]
+    },
+    "73D2_scout": {
+      "owner": "gemini-4-carbon-pro",
+      "conversation_id": "4e5c1862-1dfc-434c-ad59-cbc0c90bf7b3",
+      "scope": "Read-only live instrumentation plan for Wave-73D2 (inkling2, deepseek41, ltx25, minimax_h3, mla_moe, dense capture-only, nemochonk waiver)"
+    }
+  },
+  "verification": {
+    "test_q8_0_planar_v0_cpu_asan_ubsan_lsan": {
+      "checks": 402,
+      "fails": 0,
+      "golden_sha256_matches": 6
+    },
+    "test_ikc_phase2d_tooling": {
+      "tests": 47,
+      "status": "OK"
+    },
+    "g0_validate_all": {
+      "ok": true,
+      "manifests": 7
+    },
+    "check_static_fail_closed": {
+      "shared_attn_ssm_g0_manifest_rc": 1,
+      "shared_dpas_moe_g0_manifest_rc": 1
+    },
+    "lint_core_errors": 0,
+    "test_ikc_lints": "12/12 OK",
+    "test_ikc_phase0a_negatives": "120/120 OK",
+    "test_arcane_kernel_gate": "10/10 OK",
+    "ikc_pyz_demo": "pass",
+    "check_doc_links": "504 checked, 0 new broken"
+  },
+  "astra_audit_progression": {
+    "R1": "BLOCK 0/11/7",
+    "R2": "BLOCK 0/8/6",
+    "R3": "BLOCK 0/5/5",
+    "R4": "BLOCK 0/2/1",
+    "R5": "BLOCK 0/2/0",
+    "R6": "BLOCK 0/1/0",
+    "R7": "PASS 0/0/0"
+  },
+  "waves_changed_files": [
+    ".github/workflows/repository-hygiene.yml",
+    "CURRENT.md",
+    "arcane/include/kernels/registry/layouts_v0.json",
+    "arcane/include/kernels/registry/oracles_v0.json",
+    "arcane/include/kernels/registry/q8_0_planar_g0_manifest.json",
+    "arcane/include/kernels/registry/q8_0_planar_v0.hpp",
+    "arcane/include/kernels/registry/q8_0_planar_v0_sha256.json",
+    "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json",
+    "arcane/include/kernels/registry/shared_dpas_moe_g0_manifest.json",
+    "arcane/tests/test_ikc_phase2d_tooling.py",
+    "arcane/tests/test_q8_0_planar_v0_cpu.cpp",
+    "docs/ikc-phase3-tierb-q8p-spec.md",
+    "results/ikc-direct-consumers-phase2-v0.json",
+    "results/ikc-ledgers-phase2-v1.json",
+    "results/ikc-phase2d1-wave73d1.json",
+    "results/ikc-phase2d1-wave73d1.md",
+    "tools/ikc/bindings/build_phase2_ledgers.py",
+    "tools/ikc/bindings/scan_direct_consumers.py"
+  ]
+}

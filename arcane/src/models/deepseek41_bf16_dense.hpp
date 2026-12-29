@@ -7,6 +7,7 @@
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
 #include "platform.hpp"
+#include "gemv_plan_runtime.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -355,7 +356,7 @@ namespace b70 {
     if (dispatch_m(M) == 8 && env_flag("B70_XMX_PREFILL", true)) return false;
     with_rows_1to8(M, [&](auto rows) {
         using Kernel = d::LosslessWoaKernel<decltype(rows)::value>;
-        const int local = bf16_decode_workgroup();
+        const int local = bf16_decode_workgroup(16, kernel_plan::gemv_runtime_plan());
         prof_emit(q.parallel_for(
             sycl::nd_range<1>(size_t(dsv41_bf16_dense::y_pitch), size_t(local)),
             Kernel{static_cast<const uint16_t*>(weights), attn, cat}));

@@ -1,0 +1,61 @@
+{
+  "wave": "Wave-P2F",
+  "title": "Bare-Metal Zero-Dependency POSIX HTTP/1.1 + RFC 6455 WebSocket Voice Server",
+  "date_utc": "2026-12-29",
+  "base_commit": "45740c508b",
+  "models": "opus=none(track-b-p3a) kimi=impl+r1-fix+r2-fix astra=r1+r2+r3+r4-xhigh-audit(PASS) carbon=r1+r2+r3+r4-audit(PASS)",
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "scope": [
+    "arcane/voice/CMakeLists.txt",
+    "arcane/voice/arcane_voice.cpp",
+    "arcane/voice/stt_whisper.hpp",
+    "arcane/voice/voice_server.hpp",
+    "arcane/voice/tests/test_voice_p2f_cpu.cpp"
+  ],
+  "gpu_rebuild": false,
+  "third_party_deps": [],
+  "mmap_used": false,
+  "zmm_count": 0,
+  "ldd_libs": [
+    "linux-vdso.so.1",
+    "libstdc++.so.6",
+    "libm.so.6",
+    "libgcc_s.so.1",
+    "libc.so.6",
+    "/lib64/ld-linux-x86-64.so.2"
+  ],
+  "verification": {
+    "cmake_ctest": {
+      "passed": 4,
+      "total": 4,
+      "real_s": 22.91,
+      "foundation_s": 0.12,
+      "p2d_s": 2.69,
+      "p2e_s": 6.46,
+      "p2f_s": 13.62,
+      "require_weights": true
+    },
+    "gpp_matrix": {
+      "portable": "28/28 passed, 0 failed, 0 skipped, 823 checks",
+      "scalar": "28/28 passed, 0 failed, 0 skipped, 906 checks",
+      "avx2": "28/28 passed, 0 failed, 0 skipped, 820 checks",
+      "asan_ubsan_lsan": "28/28 passed, 0 failed, 0 skipped, 899 checks (0 leaks, 0 UB)",
+      "tsan_no_aslr": "27/28 passed, 0 data races (halt_on_error=1), 1174 checks (sole wall-clock fail: 400x25ms=10s poll loop under TSan overhead vs 30s TSan limit)"
+    }
+  },
+  "audits": {
+    "r1": { "carbon": "P0=0 P1=3 P2=12 FAIL", "astra_xhigh": "P0=0 P1=9 P2=27 FAIL" },
+    "r2": { "carbon": "P0=0 P1=0 P2=4 PASS", "astra_xhigh": "P0=0 P1=3 P2=17 FAIL" },
+    "r3": { "carbon": "P0=0 P1=1 P2=4 FAIL", "astra_xhigh": "P0=0 P1=2 P2=7 FAIL" },
+    "r4": { "carbon": "P0=0 P1=0 P2=1 PASS", "astra_xhigh": "P0=0 P1=0 P2=1 PASS" }
+  },
+  "deferred_p2": [
+    "voice_server.hpp:670 start_locked() visibility is public: (internal callers only; move to private: in future cleanup)"
+  ],
+  "cross_contracts": {
+    "reset_ack": "ordered {\"type\":\"reset_ack\",\"seq\":<uint64>} after clearing state and completing vad_->reset()",
+    "manual_vad_off_limit": "30s source-sample cap before resampler_->push(); emits {\"type\":\"error\",\"code\":\"audio_limit_exceeded\",...}",
+    "tts_headers": "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Synth-Ms (+ Access-Control-Expose-Headers)",
+    "vad_transition_hook": "on_vad_transition fires before blocking Whisper transcription"
+  }
+}

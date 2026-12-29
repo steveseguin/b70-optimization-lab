@@ -15,6 +15,8 @@ from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 import errno
 import hmac
+import importlib
+import importlib.util
 import json
 import math
 import os
@@ -26,6 +28,19 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Iterator
+
+if __package__:
+    host_ram = importlib.import_module(".host_ram", __package__)
+else:
+    _hr_spec = importlib.util.spec_from_file_location(
+        "_arcane_serve_host_ram", Path(__file__).with_name("host_ram.py"))
+    if _hr_spec is None or _hr_spec.loader is None:
+        raise ImportError("cannot load sibling host_ram.py")
+    host_ram = importlib.util.module_from_spec(_hr_spec)
+    sys.modules[_hr_spec.name] = host_ram
+    _hr_spec.loader.exec_module(host_ram)
+probe_host_ram_integrity = host_ram.probe_host_ram_integrity
+read_swap_usage_mib = host_ram.read_swap_usage_mib
 
 MODEL_KINDS = ("llm", "stt", "tts")
 LANES = ("interactive", "translation", "background")
@@ -116,6 +131,11 @@ class ModelSpec:
     default_lane: str = "interactive"
     max_concurrent: int = 0  # 0 means slots
     reserve_slots_for_higher: int = 0  # 0 means the lane policy's background reserve
+    host_kv_cache_mib: int = 0
+    prewarm_ram_mib: int = 0
+
+    def effective_host_ram_mib(self) -> int:
+        return max(self.host_ram_est_mib, self.prewarm_ram_mib + self.host_kv_cache_mib)
 
 
 @dataclass
@@ -145,6 +165,9 @@ class BudgetConfig:
     mem_available_floor_mib: int = 8192
     max_concurrent_loads: int = 1
     second_process_margin_mib: int = 512
+    warm_ram_budget_mib: int = 0
+    max_swap_growth_mib: int = 0
+    ram_integrity_strict: bool = False
 
 
 @dataclass
@@ -399,7 +422,8 @@ def _parse_model(raw: Any, index: int, lanes: LanePolicy) -> ModelSpec:
             value = _number(value, label, integer=False)
         elif key in ("ctx", "slots"):
             value = _number(value, label, minimum=1)
-        elif key in ("vram_est_mib", "host_ram_est_mib", "max_concurrent", "reserve_slots_for_higher"):
+        elif key in ("vram_est_mib", "host_ram_est_mib", "max_concurrent", "reserve_slots_for_higher",
+                     "host_kv_cache_mib", "prewarm_ram_mib"):
             value = _number(value, label)
         elif key == "card":
             value = ",".join(_canonical_cards(value if type(value) is int else _text(value, label), label))
@@ -454,7 +478,10 @@ def load_studio_config(path: str | Path) -> StudioConfig:
     budget_raw = _table(raw.get("budget"), "budget")
     known = {f.name for f in fields(BudgetConfig)}
     _warn_unknown(budget_raw, known, "budget")
-    budget = BudgetConfig(**{k: _number(v, f"budget.{k}") for k, v in budget_raw.items() if k in known})
+    budget = BudgetConfig(**{
+        k: (_boolean(v, f"budget.{k}") if k == "ram_integrity_strict" else _number(v, f"budget.{k}"))
+        for k, v in budget_raw.items() if k in known
+    })
     if budget.max_concurrent_loads != 1:
         raise StudioConfigError("budget.max_concurrent_loads must be 1: models load one at a time")
 
@@ -619,7 +646,9 @@ class ModelRegistry:
     def __init__(self, config: StudioConfig, spawn_fn: Callable[[ModelSpec], Any], *,
                  mem_available_mib_fn: Callable[[], int] = read_mem_available_mib,
                  vram_free_mib_fn: Callable[[str], int] | None = None,
-                 clock_fn: Callable[[], float] = time.monotonic) -> None:
+                 clock_fn: Callable[[], float] = time.monotonic,
+                 swap_used_mib_fn: Callable[[], int] | None = None,
+                 ram_integrity_fn: Callable[[], Any] | None = None) -> None:
         if not config.models:
             raise StudioConfigError("models must not be empty")
         self.config = config
@@ -627,6 +656,11 @@ class ModelRegistry:
         self._mem_available = mem_available_mib_fn
         self._vram_free = vram_free_mib_fn
         self._clock = clock_fn
+        self._swap_used = swap_used_mib_fn or read_swap_usage_mib
+        self._ram_integrity_fn = ram_integrity_fn or probe_host_ram_integrity
+        self._baseline_swap_mib: int | None = self._safe_swap_used_mib()
+        self._integrity_cache: tuple[float, Any] | None = None
+        self._integrity_cache_ttl_s = 30.0
         self._names = _name_index(config.models)
         for spec in config.models:
             _cards(spec)  # A bad card must fail here, not in the middle of a request.
@@ -670,9 +704,74 @@ class ModelRegistry:
     def _card_share(self, entry: ModelEntry) -> int:
         return math.ceil(self._vram_mib(entry) / len(_cards(entry.spec)))
 
+    def _safe_swap_used_mib(self) -> int | None:
+        try:
+            value = self._swap_used()
+        except (RuntimeError, OSError, ValueError, TypeError):
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
+    def _swap_growth_with_baseline(self, used: int | None) -> tuple[int, int | None]:
+        with self._lock:
+            if used is not None and self._baseline_swap_mib is None:
+                self._baseline_swap_mib = used
+            baseline = self._baseline_swap_mib
+        if used is None or baseline is None:
+            return 0, baseline
+        return max(0, used - baseline), baseline
+
+    def _swap_growth_mib(self, used: int | None = None) -> int:
+        if used is None:
+            used = self._safe_swap_used_mib()
+        growth, _ = self._swap_growth_with_baseline(used)
+        return growth
+
+    def _cached_ram_integrity(self) -> Any:
+        now = self._clock()
+        with self._lock:
+            cached = self._integrity_cache
+            if cached is not None and 0.0 <= now - cached[0] < self._integrity_cache_ttl_s:
+                return cached[1]
+        report = self._ram_integrity_fn()
+        with self._lock:
+            cur = self._integrity_cache
+            if cur is None or now >= cur[0]:
+                self._integrity_cache = (now, report)
+        return report
+
+    def _check_ram_integrity_strict(self, spec: ModelSpec) -> None:
+        if not self.config.budget.ram_integrity_strict:
+            return
+        report = self._ram_integrity_fn()  # Bypass the health cache for admission decisions.
+        self._integrity_cache = (self._clock(), report)
+        if not report.available:
+            detail = report.error or "host RAM integrity probe unavailable"
+            print(f"[residency] WARNING host RAM integrity ({spec.id}): {detail}", file=sys.stderr, flush=True)
+            raise BudgetExceededError(
+                f"{spec.id} refused on host RAM integrity: {detail}",
+                "host_ram_integrity",
+            )
+        if report.offline_blocks and not report.cmdline_has_badram_persistence:
+            raise BudgetExceededError(
+                f"{spec.id} refused on host RAM integrity: offline memory blocks {list(report.offline_blocks)} "
+                "lack persistent memmap=/badram= kernel cmdline fencing",
+                "host_ram_integrity",
+            )
+        for warning in report.warnings:
+            print(f"[residency] WARNING host RAM integrity ({spec.id}): {warning}", file=sys.stderr, flush=True)
+        if report.error:
+            print(f"[residency] WARNING host RAM integrity ({spec.id}): {report.error}", file=sys.stderr, flush=True)
+
     def _shortfall(self, entry: ModelEntry) -> tuple[str, str, str] | None:
         """(reason, card, message) for the first budget this model breaks, or None when it fits."""
         spec, budget = entry.spec, self.config.budget
+        swap_growth = self._swap_growth_mib()
+        if swap_growth > budget.max_swap_growth_mib:
+            return ("swap_growth_exceeded", "",
+                    f"{spec.id} blocked by swap growth: {swap_growth} MiB used above the "
+                    f"{self._baseline_swap_mib} MiB baseline exceeds the {budget.max_swap_growth_mib} MiB limit")
         cards = _cards(spec)
         need = math.ceil(spec.vram_est_mib / len(cards))
         for card in cards:
@@ -685,10 +784,12 @@ class ModelRegistry:
                 return ("insufficient_vram", card,
                         f"{spec.id} needs {need} MiB of VRAM on card {card}; {max(0, free)} MiB is available")
         available = self._mem_available()
-        if available - spec.host_ram_est_mib < budget.mem_available_floor_mib:
+        host_need = spec.effective_host_ram_mib()
+        floor_with_warm = budget.mem_available_floor_mib + budget.warm_ram_budget_mib
+        if available - host_need < floor_with_warm:
             return ("insufficient_host_ram", "",
-                    f"{spec.id} needs {spec.host_ram_est_mib} MiB of host RAM above the "
-                    f"{budget.mem_available_floor_mib} MiB floor; {available} MiB is available")
+                    f"{spec.id} needs {host_need} MiB of host RAM above the {budget.mem_available_floor_mib} MiB "
+                    f"floor plus {budget.warm_ram_budget_mib} MiB warm budget; {available} MiB is available")
         return None
 
     def _claim_victim(self, entry: ModelEntry, card: str) -> ModelEntry | None:
@@ -721,6 +822,9 @@ class ModelRegistry:
         while (short := self._shortfall(entry)) is not None:
             reason, card, message = short
             self._check_wanted(cancel_event)
+            if reason == "swap_growth_exceeded":
+                # Swap growth is a host-wide alarm; evicting healthy idle models cannot fix it.
+                raise BudgetExceededError(message, reason)
             # A stopped engine frees its memory without costing a healthy model its place.
             if not self._drop_retired(entry):
                 victim = self._claim_victim(entry, card)
@@ -854,6 +958,7 @@ class ModelRegistry:
             if spec.kind == "llm" and (spec.vram_est_mib <= 0 or spec.host_ram_est_mib <= 0):
                 raise BudgetExceededError(f"{spec.id} needs a positive vram_est_mib and host_ram_est_mib",
                                           "missing_budget_estimate")
+            self._check_ram_integrity_strict(spec)
             self._make_room(entry, cancel_event)
             self._check_wanted(cancel_event)
             with self._lock:
@@ -1029,15 +1134,36 @@ class ModelRegistry:
             llms = [e for e in self.entries.values() if e.spec.kind == "llm"]
             failed = [e for e in llms if e.state == "error"
                       or (e.state == "ready" and e.pool is not None and e.pool.all_retired())]
+            resident_host_mib = sum(e.spec.effective_host_ram_mib() for e in self.entries.values()
+                                    if self._resident(e))
         try:
             available: int | None = self._mem_available()
         except (RuntimeError, OSError):
             available = None
+        budget = self.config.budget
+        swap_used = self._safe_swap_used_mib()
+        swap_growth, baseline_swap = self._swap_growth_with_baseline(swap_used)
+        try:
+            integrity_dict = self._cached_ram_integrity().to_dict()
+        except Exception as exc:
+            integrity_dict = {"available": False, "error": str(exc) or type(exc).__name__}
+        host_ram_budget = {
+            "mem_available_mib": available,
+            "floor_mib": budget.mem_available_floor_mib,
+            "warm_ram_budget_mib": budget.warm_ram_budget_mib,
+            "swap_used_mib": swap_used,
+            "baseline_swap_mib": baseline_swap,
+            "swap_growth_mib": swap_growth,
+            "max_swap_growth_mib": budget.max_swap_growth_mib,
+            "resident_host_ram_mib": resident_host_mib,
+        }
         summary.update({
             "status": "error" if llms and len(failed) == len(llms) else "degraded" if failed else "ready",
             "mem_available_mib": available,
             "in_flight": sum(m["in_flight"] for m in models.values()),
             "models": models,
+            "host_ram_integrity": integrity_dict,
+            "host_ram_budget": host_ram_budget,
         })
         return summary
 

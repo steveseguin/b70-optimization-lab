@@ -1,6 +1,9 @@
 // Wave-21K Track C (Z159). CPU lane oracle and opt-in Card 5 reference gate.
 #include "xe2_dsv41_lossless_shexp.hpp"
 #ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
+#include "dsv41_plan_config.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_dsv41_moe.hpp"
 #endif
 
@@ -221,18 +224,22 @@ void gpu_tests() {
     auto* tmp_g = dev.alloc_dev<float>(8 * FF);
     auto* tmp_u = dev.alloc_dev<float>(8 * FF);
     auto baseline = [&](Slot s, int M, float limit, float* dst) {
-        launch_gemm(q, GGML_Q5_K, s.gate, s.x, tmp_g, FF, K, M, nullptr, false, false, false, false);
-        launch_gemm(q, GGML_Q5_K, s.up, s.x, tmp_u, FF, K, M, nullptr, false, false, false, false);
+        const auto gplan = b70::kernel_plan::gemv_runtime_plan();
+        launch_gemm(q, GGML_Q5_K, s.gate, s.x, tmp_g, FF, K, M, nullptr, false, false, false, false, gplan);
+        launch_gemm(q, GGML_Q5_K, s.up, s.x, tmp_u, FF, K, M, nullptr, false, false, false, false, gplan);
         dsv41::launch_dsv41_swiglu_clamp(q, tmp_g, tmp_u, dst, size_t(M) * FF, limit);
     };
     auto fused = [&](Slot s, int M, float limit, float* dst) {
-        require(sh::try_launch_dsv41_lossless_dual_shexp(q, s.gate, s.up, s.x, dst, limit, M, FF, K),
+        require(sh::try_launch_dsv41_lossless_dual_shexp(q, s.gate, s.up, s.x, dst, limit, M, FF, K,
+                                                         b70::kernel_plan::dsv41_plan()),
                 "fused launch declined");
     };
     sycl::queue unordered(dev.ctx, device);
-    require(!sh::try_launch_dsv41_lossless_dual_shexp(unordered, probe.gate, probe.up, probe.x, out, 10, 1, FF, K),
+    require(!sh::try_launch_dsv41_lossless_dual_shexp(unordered, probe.gate, probe.up, probe.x, out, 10, 1, FF, K,
+                                                      b70::kernel_plan::dsv41_plan()),
             "unordered queue");
-    require(!sh::try_launch_dsv41_lossless_dual_shexp(q, probe.gate, probe.up, probe.x, out, 10, 8, FF, K),
+    require(!sh::try_launch_dsv41_lossless_dual_shexp(q, probe.gate, probe.up, probe.x, out, 10, 8, FF, K,
+                                                      b70::kernel_plan::dsv41_plan()),
             "outside VerifyScope M=8 must preserve XMX fallback");
     VerifyScope scope;
     require(verify_chunk_width() == 8, "expected full-width lossless reference");

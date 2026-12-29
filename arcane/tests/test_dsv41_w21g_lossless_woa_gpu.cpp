@@ -1,6 +1,9 @@
 // Wave-21G #440. The host build has no SYCL dependency.
 #include "xe2_dsv41_woa_strided.hpp"
 #ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
+#include "dsv41_plan_config.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 #include "deepseek41_prefill_fast.hpp"
 #endif
@@ -123,7 +126,8 @@ Floats make_input(Pattern pattern, std::mt19937& rng) {
 void project_rows(sycl::queue& q, const uint8_t* w, const float* x, float* y, int M) {
     for (int off = 0; off < M;) {
         const int count = verify_chunk_cap(M - off, kVerifyChunkMax);
-        launch_gemm(q, GGML_Q5_K, w, x + off * K, y + off * N, N, K, count, nullptr, false, false, false, false);
+        launch_gemm(q, GGML_Q5_K, w, x + off * K, y + off * N, N, K, count, nullptr, false, false, false, false,
+                    b70::kernel_plan::gemv_runtime_plan());
         off += count;
     }
 }
@@ -164,9 +168,9 @@ void gpu_tests() {
     auto* y = dev.alloc_dev<float>(8 * YP);
     q.memcpy(w, weights.data(), weights.size()).wait_and_throw();
     sycl::queue unordered(dev.ctx, device);
-    require(!pf::launch_dsv41_lossless_strided_woa_1launch_q5k(unordered, w, x, y, 1), "unordered queue");
-    require(!pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, w, x, x, 2), "overlap");
-    require(!pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, w, x, y, 8), "non-verify XMX fallback");
+    require(!pf::launch_dsv41_lossless_strided_woa_1launch_q5k(unordered, w, x, y, 1, b70::kernel_plan::dsv41_plan()), "unordered queue");
+    require(!pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, w, x, x, 2, b70::kernel_plan::dsv41_plan()), "overlap");
+    require(!pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, w, x, y, 8, b70::kernel_plan::dsv41_plan()), "non-verify XMX fallback");
     // Lossless graph scope is essential at M=8. Without it launch_gemm
     // selects a different reduction (XMX K-split) with default settings.
     VerifyScope scope;
@@ -191,7 +195,7 @@ void gpu_tests() {
                 require(pf::try_launch_dsv41_lossless_strided_woa_q5k(q, w, x, y, M, sin, sout), "20R declined");
             };
             auto candidate = [&] {
-                require(pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, w, x, y, M), "one-launch declined");
+                require(pf::launch_dsv41_lossless_strided_woa_1launch_q5k(q, w, x, y, M, b70::kernel_plan::dsv41_plan()), "one-launch declined");
             };
             auto capture = [&](auto launch) {
                 Floats host(8 * YP);

@@ -41,8 +41,7 @@
 </script>
 <link rel="stylesheet" href="site.css">
 <style>
-  #current-sc117 .data { width: 100%; min-width: 680px; table-layout: fixed; }
-  #current-sc117 .data th, #current-sc117 .data td { white-space: normal; vertical-align: top; }
+  #engine-archive .data :is(th, td) { white-space: normal; vertical-align: top; }
 
   .prose.col { max-width: none; overflow-wrap: anywhere; }
   .prose :is(p, ul, .callout) { max-width: 80ch; }
@@ -52,7 +51,7 @@
   .prose .callout { background: var(--card-soft); }
   .prose .tag { font-size: 12px; }
   #modes, #b70-universal, #engine-archive { margin-top: 40px; padding-top: 26px; border-top: 1px solid var(--line); }
-  #deepseek-v41, #current-sc117, .related { margin-top: 32px; border-top: 1px solid var(--line); }
+  #engine-archive .drawer-body > section, .related { margin-top: 32px; border-top: 1px solid var(--line); }
   details > summary { padding-block: 12px; font-weight: 700; cursor: pointer; color: var(--spot-dark); }
 
   /* Theme-adaptive architecture diagram */
@@ -288,234 +287,54 @@
         <span class="drawer-sub">October and November 2026, before Arcane v1.6</span>
       </summary>
       <div class="drawer-body">
+  <p>These tests used the engines that came before Arcane, each built for one model. Speeds are for one person, with the most likely word picked each time. Don't compare them with the current speeds, because the builds and tests differ.</p>
+
   <section id="deepseek-v41">
-    <h2>DeepSeek V4.1 Flash on six cards · November 2026</h2>
-    <p>In a separate test before Arcane v1.6, the UD-IQ2_XXS build read a <strong>194,000-token prompt in 302 seconds</strong>, then generated 1,024 tokens at <strong>130.3 tok/s</strong> with DSpark. All 1,024 matched plain decoding on the same request. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Request timings and token comparison</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Six-card server and setup</a>.</p>
+    <h2>DeepSeek V4.1 Flash · six cards · November</h2>
+    <p>With UD-IQ2_XXS weights and a DSpark draft, it read a 194,000-token prompt in <strong>302 seconds</strong>, then wrote 1,024 tokens at <strong>130.3 tok/s</strong>. The text matched a run without the draft.</p>
+    <p><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Test details</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Setup</a></p>
   </section>
 
   <section id="current-sc117">
-    <h2>SC117 Flash-Next on four cards · October 2026</h2>
-    <p>Compiling the kernels ahead of time for B70 cut startup by <strong>142 seconds</strong> in both matched comparisons. On two fresh servers with 65,536 positions available, decode averaged <strong>94.26 tok/s</strong> across the two suite medians. The outputs matched the reference. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">October 31 measurements and build settings</a>.</p>
-    <p>The model is <a href="https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF">SC117’s IQ3_S quantization of Qwen3.8 Flash-Next</a> (125B total, about 6B active per token), with the official FP8 multi-token draft. Activations, recurrent state and the attention cache stay in 32-bit floats; decoding is greedy. In an earlier split-layer configuration, <strong>four cards decoded at 87.63–87.76 tok/s</strong> on fresh servers, 1.32× two cards (66.42), with identical outputs at a 64K context. The two-card service build reaches 66.21 tok/s at 64K, and a separate four-card layout holds a <strong>262,144-token context</strong>.</p>
-    <div class="scroller" tabindex="0" role="region" aria-label="SC117 comparisons"><table class="data">
-      <thead><tr><th>Setup</th><th>Result</th><th>Output checks</th></tr></thead>
+    <h2>Qwen3.8 Flash-Next, SC117 weights · October</h2>
+    <p>IQ3_S weights with the official FP8 draft. The chat memory stayed at full 32-bit precision.</p>
+    <div class="scroller" tabindex="0" role="region" aria-label="SC117 Flash-Next results"><table class="data">
+      <thead><tr><th>Setup</th><th>Decode (tok/s)</th><th>Details</th></tr></thead>
       <tbody>
-      <tr><td>Four B70s, as below plus faster hyper-connection kernels (64K context)</td><td><strong>87.76 / 87.63 tok/s</strong> median decode on two fresh servers, against 84.61 / 84.58 for the same build without them (1.037×); every one of the twelve prompts is faster</td><td>All 5,965 output tokens and draft hits identical to build B19 on every server. The hyper-connection norm now runs as one launch, the step before it is merged into that launch, and a compiler-placement fix speeds up one projection; each step’s arithmetic is unchanged. A first attempt changed the draft model’s input and was stopped by the server’s own startup check; the fix and a new check are in the result. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/hc-kernels-2026-10-30/RESULT.md">Result</a></td></tr>
-      <tr><td>Four B70s, each pipeline stage split exactly across two cards, with fewer fixed per-kernel costs (64K context)</td><td><strong>84.47 / 84.51 tok/s</strong> median decode on two fresh servers, against 78.90 / 78.60 for the previous settings the same day (1.073×); every one of the twelve prompts is faster</td><td>All 5,965 output tokens and draft hits identical to build B19 on every server; no cached prompt tokens. Two changes: each card now runs a layer’s expert gate and up projections as one launch (on half the experts per card, two launches each paid a fixed minimum), and the host tidies finished GPU work while the cards keep computing instead of before it replies. One step went from 10.4 to 9.7 ms. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/fixed-cost-2026-10-30/RESULT.md">Result</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/stage-overhead-2026-10-30/RESULT.md">where the four-card overhead goes</a></td></tr>
-      <tr><td>Same split, previous settings (attention by key/value group, both output heads, three rank-0 trims, one SYCL context per card; 64K context)</td><td><strong>78.29–78.62 tok/s</strong> median decode on two fresh servers; two cards: 66.42</td><td>All 5,965 output tokens and draft hits identical to build B19 on every server; no cached prompt tokens. Giving each card its own SYCL context avoids a runtime kernel-cache thrash between the two cards: host page faults during decode fell from about 80,000 per server to zero, the slowest step from 31–42 ms to about 13 ms, and host memory no longer grows while serving (+1.7% decode). <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/fault-ladder-2026-10-29/RESULT.md">Result</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/fault-ladder-2026-10-29/results/summary.json">summary</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/qsa-split-2026-10-29/RESULT.md">attention split</a></td></tr>
-      <tr><td>Same four-card split at a 128K (131,072-token) context</td><td><strong>78.23 / 78.51 tok/s</strong> on the twelve prompts; after a 121,854-token prompt, first token at <strong>213.0 / 213.1 s</strong> (353.6 s on October 29), then <strong>84 tok/s</strong></td><td>All twelve outputs equal build B19; the long prompt’s 512 outputs equal the 262K three-target layout’s exactly. It now reads the long prompt faster than the 262K layout (241–251 s) and writes the answer 1.7× faster. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Prompt-reading result</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-balance-2026-10-31/RESULT.md">balance step</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-tp-overhead-2026-10-30/RESULT.md">GDN step</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-draft-batch-2026-10-30/RESULT.md">batched draft</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-host-2026-10-30/RESULT.md">previous step</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-speed-2026-10-29/RESULT.md">earlier step</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/ctx131072-2026-10-29/RESULT.md">128K result</a></td></tr>
-      <tr><td>Two B70s, LAN chat service (build B19, 64K context)</td><td><strong>66.21 tok/s</strong> median decode; 76.1% of draft guesses accepted</td><td>Every output token and draft hit matched the previous build; both state comparisons showed zero differences. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json">Suite receipt</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/rank0-gdn-c43/RESULT.md">build result</a></td></tr>
-      <tr><td>Three target B70s plus one draft B70 (draft depth 3, 64K context)</td><td><strong>58.57 tok/s</strong> decode across all 5,953 intervals</td><td>All 5,965 outputs match the CPU-checked reference answers. Depth 2 was 14% slower and is closed. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/pp4-review-2026-10-28/dedicated-depth2-gate/full12-r2-paired-summary.json">Paired summary</a></td></tr>
-      <tr><td>Same layout, 262K context, one 121,854-token prompt</td><td>First token after <strong>250.8 s</strong> (about 486 prompt tokens/s), then 48.5 tok/s for 512 outputs</td><td>Alternative layer cuts (0/16/32/48) saved 4.85% request time but decoded more slowly; both layouts produced identical outputs and final engine state. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/pp4-review-2026-10-28/equal16-topology-screen/equal16-r1-evidence/summary.json">Long-prompt summary</a></td></tr>
-      <tr><td>Two target B70s plus one draft B70 (three cards)</td><td>Correctness gate only; speed not benchmarked</td><td>All 1,536 outputs match the CPU-checked references across cold resets.</td></tr>
+      <tr><td>4 cards, 64K context</td><td><strong>94.26</strong></td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">October 31 test</a></td></tr>
+      <tr><td>4 cards, 128K context</td><td><strong>78.2 to 78.5</strong></td><td>A 121,854-token prompt took 213 seconds to read, then it wrote at 84 tok/s. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Test</a></td></tr>
+      <tr><td>2 cards, 64K context</td><td><strong>66.21</strong></td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json">Raw data (JSON)</a></td></tr>
       </tbody>
     </table></div>
-    <p>Each short-prompt row covers the same twelve prompts, capped at 512 generated tokens, with no cached prompt tokens. These are lab observations, not certified records. The two-card and four-card rows use different builds and timing observers, so they are not a matched speed comparison.</p>
-    <p><strong>How four cards got faster:</strong> splitting the 48 layers into a pipeline does not shorten one token’s path, so the split now also happens inside each layer. The October 25 version broke even because every split needed a copy step costing 13–26 µs. Kernels now write their rows straight into the other card’s memory (about 2–3 µs per exchange), each card has its own submission thread, and the recurrent layers split by key group. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/2026-10-25-exact-tp-closeout.md">Closeout</a>.</p>
-    <p><strong>Agreement with the reference model:</strong> the October 28 build orders tied expert scores the same way as the CPU reference and matched all 5,965 CPU-checked tokens. The two-card service build (B19) predates that change, and six near-tie positions still differ from the CPU reference there.</p>
-    <p><strong>Try it (expert research recipe):</strong> the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">October 28 SC117 recipe</a> pins the source, model downloads, build and the two- and three-target layouts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/RESULTS.md">Results</a> · <a href="models/sc117-iq3s-b70-research-draft-20261028.html">model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/EXPLAINER.md">how the engine works</a>. That research recipe required manual setup on the lab host. The two-card chat service runs from the lab’s <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/serving/lan/README.md">service scripts</a>, which are specific to the lab host.</p>
-    <details>
-      <summary>Earlier SC117 results and source snapshots (October 25)</summary>
-      <p>The SC117 IQ3_S engine writes at about <strong>48 tokens a second on two cards</strong>. The four-card parent-capture scheduler measured <strong>44.9679 tok/s</strong>, an <strong>8.62% gain</strong> over its matched four-card baseline of 41.3990 tok/s, with all twelve answers unchanged.</p>
-    <div class="scroller" tabindex="0" role="region" aria-label="October 25 SC117 results"><table class="data">
-      <thead><tr><th>SC117 setup</th><th>Median decode</th><th>Output checks</th></tr></thead>
-      <tbody><tr><td>Two B70s, normal MTP service</td><td>47.9706 tok/s</td><td>All 5,965 output tokens match; zero cached prompt tokens.</td></tr>
-      <tr><td>Four B70s, earlier live-draft overlap</td><td>42.31 tok/s</td><td>All 5,965 output tokens match; twelve cold requests in the same workers.</td></tr>
-      <tr><td>Four B70s, matched balanced baseline</td><td>41.3990 tok/s</td><td>All 5,965 output tokens match; twelve checked cold resets in the same workers. The final request’s 2,065 target buffers also match.</td></tr><tr><td>Four B70s, parent-capture overlap (provider stage0)</td><td><strong>44.9679 tok/s</strong></td><td>All 5,965 output IDs and final 2,065 target buffers match. Preceding two-request gate also matches all 73 draft allocations per request.</td></tr></tbody>
-    </table></div>
-    <p>These are ordinary medians across twelve prompts, capped at 512 generated tokens; one answer ended earlier. Decode counts intervals between the first and last generated token, excluding the wait for the first token. The four-card controllers observe committed outputs; the two-card service reports its native decode interval. The timing observers differ, so these are research observations, not a certified record or a controlled two-versus-four-card speedup claim. The 8.62% four-card comparison uses the same controller observer. All use SC117 IQ3_S weights, greedy decoding and F32 activations, attention cache and recurrent state. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/continuation-2026-10-25/parent-capture-suite-proof/RESULT.md">October 25 suite results</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/continuation-2026-10-25/persistent-suite-b-proof/RESULT.md">Earlier four-card measurement</a>.</p>
-    <p>A flat-copy screen reached 45.1979 tok/s (+0.511%) and stays off by default without promotion or an extra draft-state gate. Remote-provider placements at 42.6283 and 43.2659 tok/s lost to stage0 capture; the latter is a different-cut screen without a same-cut short-gate claim. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/continuation-2026-10-25/provider-relocation-results/RESULT.md">Placement results</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/continuation-2026-10-25/recursive-flat-screen/RESULT.md">Copy screen</a>.</p>
-    <p>The rolling scheduler uses actual predictions from the existing draft model, with no training. The measured run omits diagnostic byte readbacks while retaining mandatory restoration and error checks. Earlier bounded runs with full diagnostics established target and draft parity and recovery from wrong guesses. In this twelve-request run, full target-state comparison covers only the final request; its draft state is authenticated, without an independent long-run draft-state parity claim. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/continuation-2026-10-25/ring-rolling-depth2-proof/RESULT.md">Bounded rolling state proof</a>.</p>
-    <p><strong>Independent-reference fidelity remains unresolved:</strong> six of 5,965 teacher-forced CPU-reference positions disagree. Matching earlier GPU output does not resolve them. Earlier two-card optimization improved the ordinary suite median from 27.92 to 47.89 tok/s; the later 47.97 observation confirms that range. A separate 3,000-token prompt took about 31 seconds to read; no standard prefill benchmark or context curve is claimed here.</p>
-    <p>The standalone deployment recipe has now passed bounded two- and four-card target-only runs from a separately extracted build with generated local model configuration. Both matched all 32 tokens and 2,065 target buffers. This is validation on the lab host; clean-host installation and a portable chat service remain pending. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/engine/deployment/README.md">Deployment recipe and limits</a>.</p>
-    <p>The earlier 9d downloadable source passed a standalone four-card live-draft run: all 32 output tokens, 2,065 target buffers, 73 draft allocations and 117 true-pair inputs match the accepted reference. It uses the generated local model configuration and its own launch controller. This proves the bounded recipe on the lab host; it does not measure portable speed or certify installation on another machine. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/engine/deployment/LIVE.md">Live-draft recipe</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/continuation-2026-10-25/portable-live/pp4-proof/RESULT.md">Portable live proof</a>.</p>
-    <p><strong>Source available; complete portable release pending.</strong> The engine, experiments and build commands are on GitHub. A committed source archive rebuilt successfully in a separate directory on the lab host. Model profiles and local build configuration are now separate, and the installed weights passed full authentication. The generated-header standalone runtime has passed bounded two- and four-card checks on this host. A portable chat service, clean-host reproduction and remaining fidelity checks are still required for a complete service release.</p>
-    <p><a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz" download>Download the research engine source (2.28 MB)</a> &middot; <a href="downloads/own-engine/SHA256SUMS">SHA256 checksum</a> &middot; <a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz.manifest.json">Source manifest</a>. This earlier 294-file snapshot predates rolling and persistent-request work. It includes canonical C++ source, build tools, model profiles, deployment preparation and the standalone live-draft controller with its Python dependencies. It rebuilt from a separate extracted tree using authenticated local model configuration. Model weights, tokenizer and Intel runtime dependencies are external; a portable HTTP service and clean-host installation remain pending.</p>
-    <p><a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz" download>October research source (2.90 MB, 485 files)</a> &middot; <a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz.manifest.json">Source manifest</a> &middot; <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-capture-replay.md">Capture configuration and replay scope</a>. This snapshot adds capture notifications, persistent rolling and optional provider placement (default stage0). All 484 payload hashes and isolated imports pass; 230 native source hashes match build <code>be61a3b986c2</code>. This extracted snapshot has not been rebuilt or GPU-qualified. The older 9d download and its standalone live proof remain unchanged.</p>
-    <p>These October snapshots document the Flash-Next implementation. The later <a href="#deepseek-v41">six-card DeepSeek V4.1 result</a> has its own engine configuration and deployment instructions.</p>
-    <p><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">October results, limitations and four-card plan</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/archive/own-xpu-runtime-legacy/engine">Engine source and build instructions</a> · <a href="https://skindeep.ai/own-runtime.html">SkinDeep overview</a></p>
-    </details>
+    <p>Decode is for twelve short prompts, up to 512 tokens each. The rows use different builds, so they don't show what adding cards is worth.</p>
+    <p>All three gave the same words. Six of the 5,965 tokens differ from a reference run on the CPU, each where two words were almost equally likely. A separate October 28 build matched all of them.</p>
+    <p>Setup is for experts and was only proven on our own machine. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">Recipe</a> · <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">All results and limits</a></p>
   </section>
-  <h2>Earlier Flash-Next tests with Unsloth weights</h2>
-  <p>These October tests used Unsloth UD-IQ3_XXS weights and an earlier Flash-Next engine. Their timings and quality checks apply only to those builds.</p>
 
-  <p><strong>October 24 precision qualification:</strong> The CPU oracle uses the custom BF16 recurrent-state contract. Even first-128-token agreement does not establish equivalence to reference FP32 recurrence or no additional quality loss. Historical timings and internal parity remain measured; reference fidelity is unqualified. Retained P195/P165 two-card sources confirm BF16 rounding of recurrent state on each token; the exact one-card source-to-object audit remains incomplete. <a href="archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md">Source audit and scope</a>.</p>
+  <section id="flash-next-unsloth">
+    <h2>Qwen3.8 Flash-Next, Unsloth weights · October</h2>
+    <p>UD-IQ3_XXS weights and a 4,096-token context, writing up to 512 tokens.</p>
+    <div class="scroller" tabindex="0" role="region" aria-label="Unsloth Flash-Next results"><table class="data">
+      <thead><tr><th>Setup</th><th>Prefill (tok/s)</th><th>Decode (tok/s)</th></tr></thead>
+      <tbody>
+      <tr><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html">2 cards</a></td><td>75.9</td><td><strong>58.6</strong></td></tr>
+      <tr><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html">1 card</a></td><td>32.6 to 32.8</td><td><strong>31.5 to 31.8</strong></td></tr>
+      </tbody>
+    </table></div>
+    <p>A shorter test, capped at 128 tokens, reached 63.6 on two cards and 37.6 on one.</p>
+    <p><strong>What these don't prove:</strong> only the first 128 tokens were checked against a reference, and that reference used 16-bit internal state. So we can't say that the output is as good as full precision. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md">Why</a></p>
+    <p><strong>Saving a chat:</strong> on one card, a saved session came back in 0.46 seconds after a restart, instead of 36.75 seconds to read it again, and carried on with the same words. On two cards this stayed an experiment. <a href="archive/own-xpu-runtime-legacy/stage2/packet179-session-swap/one-card/evidence/device-p179-checkpoint-A-b/summary.json">Raw data (JSON)</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/SESSION-SWAP-DESIGN.md">Design</a></p>
+  </section>
 
-  <div class="tldr">
-    <h2>Scope of the October tests</h2>
+  <section id="old-engine-source">
+    <h2>Source code</h2>
+    <p>These two snapshots are for research and need your own model files and Intel libraries. For normal use, get the <a href="downloads.html#universal-release">current download</a>.</p>
     <ul>
-      <li><strong>The research build required manual setup.</strong> The source archives include build recipes and verification tools.</li>
-      <li><strong>It is fast where measured:</strong> 58.557–58.632 tok/s decode on two B70s and 31.510–31.782 tok/s on one, with prompt reading at 75.884–75.973 and 32.595–32.752 tok/s respectively — every figure from sealed, receipted runs.</li>
-      <li><strong>Internal exactness has a defined scope.</strong> These runs preserve the custom baseline; matching it does not establish reference-FP32 recurrent fidelity.</li>
-      <li><strong>Checkpoint/restore works on one card:</strong> on 2026-10-22 a one-card session was saved at 256 tokens, restored in a fresh process and continued; the merged output matched an uninterrupted run byte for byte, twice. Restore took 0.46 s where re-reading the prompt took 36.75 s. Later the same day a second engine revision passed the harder test: restore a saved session, add a new 126-token turn, and the answer matched a fresh one-shot run byte for byte; saving again after a restore and resuming from that second save matched too.</li>
-      <li><strong>The reference checks covered 128 tokens.</strong> The full 512-token tests used a 4,096-token window. Only the one-card portable rebuild had passed on the GPU at that point.</li>
+      <li><a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz" download>October 25 source</a> (2.28 MB), rebuilt and run on our machine. <a href="downloads/own-engine/ownrt-source-9d6320c1b.tar.gz.manifest.json">Manifest (JSON)</a></li>
+      <li><a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz" download>Later October source</a> (2.90 MB), not rebuilt or run from this copy. <a href="downloads/own-engine/ownrt-source-e6f89fbce.tar.gz.manifest.json">Manifest (JSON)</a></li>
     </ul>
-  </div>
-
-  <h2>October 23 closeout</h2>
-  <p>The October 23 one-card capped record was <strong>37.595605 tok/s</strong>, with all twelve 128-token answers exact. The separate two-card capped record is <strong>63.611824 tok/s</strong>. These are different tests from the full-512 measurements below. The <a href="repro/qwen38-flash-next-iq3xxs-ownrt-tp1-b70/LATEST.md">updated recipe</a> provides exact settings, source-build guidance and a read-only record verifier.</p>
-  <p>A separate <a href="archive/own-xpu-runtime-legacy/stage2/packet201-streaming-serving/RESULT.md">streaming and checkpoint test</a> completed sixteen turns and 1,484 tokens in one loaded owner: seven SSE replies and nine ordinary JSON replies, with matching outputs and retained final state. It is a bounded experimental serving result, not a new speed record or a portable server installer.</p>
-  <p>The later prefill and expert-sharing candidates remain research-only. The final CPU arithmetic proof passed 100 checks across 17 cases after an exact NaN-sign fix; both failures are retained. No native speed improvement is claimed, and none of that work replaces the measured recipe. This optimization round is closed at the owner's request.</p>
-
-  <h2>How the Flash-Next engine worked</h2>
-  <p>The lab designed this SYCL engine around Qwen3.8 Flash-Next’s 48 layers. It handled 36 gated delta net layers and 12 full-attention layers, with a cache for the experts selected on each token.</p>
-  <p>Direct access to the model’s working memory also let the lab save a session, restart the process and check that the answer continued exactly where it left off. The tests below cover that earlier engine.</p>
-
-  <h2>Historical measurements</h2>
-  <p>Check the output length and reference for each row before comparing speeds. The tests used different builds and generation limits.</p>
-  <div class="scroller" tabindex="0" role="region" aria-label="Historical performance and output checks"><table class="data">
-    <thead><tr><th>Lane</th><th>Profile</th><th class="num">Decode (tok/s)</th><th class="num">Prompt reading (tok/s)</th><th>Exactness</th></tr></thead>
-    <tbody>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70</td>
-        <td>full512, 4,096 ctx, sealed packet165</td>
-        <td class="num best">58.557–58.632 (fresh suites); requalified 58.724 / 58.676 on 2026-10-20</td>
-        <td class="num">75.884–75.973</td>
-        <td>Oracle checks first 128 tokens; full 6,495-token arrays repeat-exact across loads and identical to the original sealed qualification</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 1×B70</td>
-        <td>full512, 4,096 ctx, sealed packet165</td>
-        <td class="num">31.510–31.782; requalified 31.766 / 31.774</td>
-        <td class="num">32.595–32.752</td>
-        <td>Same discipline as the two-card lane</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70, checkpoint engine TP2 (packet184, 2026-10-22)</td>
-        <td>save at K=256; fresh-process restore + 128 tokens; append a 126-token turn; restore-then-save; resume; repeat append</td>
-        <td class="num">save 128.8 MB in 1.85 s; restore 2.32 s + first token 92 ms vs 59.3 s cold prefix; append 14 ms per token</td>
-        <td class="num">—</td>
-        <td>34/34 gates on two cards: merged output and draft guesses equal the uninterrupted reference; re-saved state byte-identical to a one-shot run on both ranks (216 blobs). Label experimental-two-card.</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 1×B70, portable source rebuild (packet178)</td>
-        <td>full512, 4,096 ctx, binary rebuilt from the packet's own sources</td>
-        <td class="num">31.83 / 31.81 (two fresh loads, 2026-10-22)</td>
-        <td class="num">not re-measured on this row</td>
-        <td>Oracle-128 exact; all 12 outputs identical across the two loads and identical to the sealed packet165 line, so the rebuild reproduces the published one-card line</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 1×B70, checkpoint engine (packet179)</td>
-        <td>save at token 256, fresh-process restore, 128 more tokens</td>
-        <td class="num">restore 0.46 s + 6.78 s to finish, vs 36.75 s cold prompt re-read; reference load 31.85</td>
-        <td class="num">—</td>
-        <td>Merged 384 tokens equal the uninterrupted reference at [0:384); two independent restores identical; oracle-128 exact. Same-generation resume only; label was still experimental at this revision</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 1×B70, checkpoint engine v2 (packet180)</td>
-        <td>save at 256 tokens, restore + a new 126-token turn + 128 tokens; re-save, resume + 64</td>
-        <td class="num">restore 0.41–0.46 s; the 127 new input tokens took 5.59 s after restore vs 16.0 s to read all 469 from cold; reference load 31.78</td>
-        <td class="num">—</td>
-        <td>New-turn answer equals the one-shot reference at [0:128]; the re-saved session resumes to match [128:192]; repeat identical and the re-saved state byte-identical; inspect and delete tools passed (36/36 gates, 2026-10-22); label flipped by packet181 below</td>
-      </tr>
-      <tr>
-        <td>Flash-Next records (approved on LocalMaxxing)</td>
-        <td>128-token capped suites</td>
-        <td class="num">63.611824 two-card (packet195) · 37.595605 one-card (packet196 diet/max23; was 36.602512), both October 23</td>
-        <td class="num">—</td>
-        <td>Capped-record scope stated on the package pages</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 1×B70, 23 GB expert-cache capacity screen (packet58-onecard-cache23, 2026-10-23)</td>
-        <td>K1a, K1b, then one load max/max23/max/max23/max, 12×128 each</td>
-        <td class="num">max 35.892/35.929/35.925; max23 36.546/36.569 (+1.72 %)</td>
-        <td class="num">—</td>
-        <td>Every view exact, drift 0.01 %. Screen win: 1.5 GB more admitted device expert cache (21.55 → 23.05 GB, plan re-partitioned from the record run's own lifetime receipts, DRM guard unchanged) removes 12.9 % of the per-token fills. The subsequent cache23 record reached 36.602512 tok/s; the diet/max23 successor reached 37.595605.</td>
-      </tr>
-      <tr>
-        <td>Flash-Next one-card expert kernel, 1×B70 micro (packet58-onecard-diet-micro, 2026-10-23)</td>
-        <td>exact instruction diet of the one-card halfcache gate/up kernel against production: cold and warm, both orders, fresh production control</td>
-        <td class="num">0.78× cold (57.2 vs 73.2 µs), 0.75× warm (36.9 vs 48.9 µs)</td>
-        <td class="num">—</td>
-        <td>Bit-identical on every claimed stratum on device; 12–16 µs saved per layer on a line where 11.4 µs is worth +2 %. The integrated one-card diet/max23 line subsequently qualified at 37.595605 tok/s (packet196).</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70, exact expert instruction diet in the record engine (packet194, 2026-10-23)</td>
-        <td>one load k3x / k3x+diet / k3x / k3x+diet / k3x, 12×128 + incident64 per view</td>
-        <td class="num">k3x 62.168/62.155/62.193; k3x+diet 63.474/63.413 (+1.96 %)</td>
-        <td class="num">—</td>
-        <td>Every view exact, drift 0.06 %. The bit-identical gate/up instruction diet saves 10.8–11.8 µs per layer on both ranks (hit cycle 13.54 → 13.28 ms). The subsequent record chain is retained separately; see the approved-record row above.</td>
-      </tr>
-      <tr>
-        <td>Flash-Next expert kernels, one-card micro (packet192 + packet193, 2026-10-23)</td>
-        <td>issue-floor decomposition (cold / L2-warm / no-load) of the record gate/up and down kernels, then exact instruction-diet candidates against production in both orders</td>
-        <td class="num">gate/up 73.8 / 46.4 / 44.7 µs, down 45.9 / 33.8 / 33.3; exp-diet 0.78× cold, 0.77× warm</td>
-        <td class="num">—</td>
-        <td>Both record expert kernels are instruction-issue bound. The exact gate/up instruction diet (same arithmetic order, bit-identical on every claimed stratum) saves 11–16 µs per layer; it was subsequently qualified in the two-card packet195 and one-card packet196 record chains. The epilogue and down-kernel variants did not clear the bar.</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70, per-class attribution on the record line (packet191, 2026-10-23)</td>
-        <td>sites-on smoke, then one load off/on/off/on/off, 12×128 + incident64 per view</td>
-        <td class="num">off 62.198/62.166/62.184; on 58.266/58.238</td>
-        <td class="num">—</td>
-        <td>Every view exact, drift 0.05 %. The class table was withheld by its completeness rule (host layer scopes overlap and do not compare to device kernel sums). Raw per-layer costs on both ranks: dense 154 µs, experts 105, route and small GEMVs 76, HC 68, recurrence 30, attention 17–20, norms 16; no measured excess over the earlier packet110 floors once the recording cost is allowed for.</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70, k3x screen (packet189, 2026-10-22)</td>
-        <td>one load, V3/k3x/V3/k3x/V3, 12×128 + incident64 per view; fresh V3 reference from packet188</td>
-        <td class="num">V3 60.615/60.444/60.498 (fresh 60.505); k3x 62.242/62.225 (+2.66 %)</td>
-        <td class="num">—</td>
-        <td>Every view exact, drift 0.28 %; chain rule met. k3x is packet188's third boundary layer plus the rank-0 trims with the 20,480-byte handoff export back on the copy engine (0.053 ms instead of 0.592). Hit cycle 14.06 → 13.53 ms; no kill rule fired. The subsequent record chain is retained separately; see the approved-record row above.</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70, k3 + trims screen (packet188, 2026-10-22)</td>
-        <td>fresh V3 control, then one load, V3/k3+trims/V3/k3+trims/V3, 12×128 + incident64 per view</td>
-        <td class="num">fresh V3 60.505; V3 60.526/60.536/60.540; k3+trims 60.564/60.382 (−0.26 %)</td>
-        <td class="num">—</td>
-        <td>Loss as built; every view exact, drift 0.058 %. The third boundary layer (GDN 26) costs 0.459 ms per hit on rank 0, equal to what it saves on rank 1, and the 20,480-byte handoff export grew 0.54 ms because the kernel-I/O key sent it through a per-byte kernel instead of the copy engine. With the export back on the copy engine the composite prices +2.7 % (packet189 k3x in preparation).</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70, S1 dense-scales screen (packet183, 2026-10-22)</td>
-        <td>one load, expanded/S1/expanded/S1/expanded, 12×128 + incident64 per view</td>
-        <td class="num">controls 58.617/58.587/58.630; S1 54.987/54.985 (−6.2 %)</td>
-        <td class="num">—</td>
-        <td>Loss; every view exact, drift 0.072 %. Reading 46 fewer scale bytes per 256 weights cost as much as the opposite change in packet175b: these lanes pay per-group inner-loop work, not bytes. S1 and S2 closed.</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70, V3 screen (packet186, 2026-10-22)</td>
-        <td>one load, un-split/V3/un-split/V3/un-split, 12×128 + incident64 per view, plus two fresh split-head controls</td>
-        <td class="num">un-split 57.83/57.80/57.84; V3 60.57/60.53; split-head controls 58.60/58.44</td>
-        <td class="num">—</td>
-        <td>Every view exact, draft proposals identical, drift 0.26 %. +3.3 % over the record line; chain rule met. V3 = full target head on rank 1 plus layers 24–25 run on rank 0 for the verified token plus the static snapshot. The subsequent record chain is retained separately; see the approved-record row above.</td>
-      </tr>
-      <tr>
-        <td>Flash-Next UD-IQ3_XXS, 2×B70, un-split target head measurement (packet185, 2026-10-22)</td>
-        <td>five fresh loads, split/full/split/full/split head, 12×128 + incident64 each</td>
-        <td class="num">split 58.601/58.536/58.621; full head on rank 1 57.737/57.756 (−1.5 %)</td>
-        <td class="num">—</td>
-        <td>Every view exact, drift 0.145 %. Measured: un-split cost on rank 1 0.222 ms, decoupled rank gap 0.851 ms, rank-0 suffix-head service 0.403 ms per cycle. Decision: build V3 (full head on rank 1 plus two layers moved to rank 0; packet186).</td>
-      </tr>
-      <tr>
-        <td>Qwen3.8 27B, GGUF-comparable lane (packet44)</td>
-        <td>128-token 12-prompt suite</td>
-        <td class="num">37.59 / 37.77 @ 4,096 ctx · 37.71 / 37.70 @ 32,768 ctx (llama.cpp reference on the same suite: 28.49)</td>
-        <td class="num">—</td>
-        <td>12/12 requests bit-exact at both capacities</td>
-      </tr>
-    </tbody>
-  </table></div>
-  <div class="callout warn">
-    <span class="tag">Pending, on purpose</span>
-    <p>Strict quality promotion for the full512 profiles is <strong>pending</strong> and labeled as such on the packages. Oracle coverage beyond 128 tokens is an explicit, declared gap. The portable source rebuild (42 translation units) produces a binary with a different hash than the sealed historical one, so it needed its own device qualification: the <strong>one-card</strong> rebuild passed on 2026-10-22 (31.83 / 31.81 tok/s, outputs identical to the sealed line; <a href="notes/2026-10-21-own-runtime-window-pin-guard-refusal.md">window record</a>). The <strong>two-card</strong> rebuild has not been run on device yet, so the two-card package's published numbers still belong to the sealed historical binary — and the package says so.</p>
-  </div>
-
-  <h2>How the October builds were checked</h2>
-  <p>The campaign's discipline: sealed sources, admission-checked device windows, fresh-process determinism, oracle prefixes, and fail-closed comparisons. An output that cannot be shown byte-identical to its oracle — or to an independent repeat run — does not get published as a result. That is why the table can carry a requalification at all: on 2026-10-20 the sealed full512 profiles were re-measured fresh — 58.724 / 58.676 tok/s two-card and 31.766 / 31.774 one-card — with outputs identical to the original sealed qualification. On 2026-10-22 the same gate was applied to two new binaries on one card: the portable rebuild (packet178) and the checkpoint engine (packet179, a relink of the sealed sources). Both produced all 12 suite outputs identical to each other and to the sealed line, at 31.83 / 31.81 and 31.85 tok/s.</p>
-
-  <h2>Flash-Next session restore <span class="badge lab">Qualified on one card</span></h2>
-  <p>The Flash-Next engine could save a session and resume generation in a new process. The contract — save/inspect/restore/delete, compatibility checks, prefix-plus-delta rules, and the exactness gates — is written down in the <a href="archive/own-xpu-runtime-legacy/SESSION-SWAP-DESIGN.md">session-swap design</a> (v1.2).</p>
-  <p><strong>What passed on 2026-10-22 (one card, same-generation resume):</strong> a request ran to token 256 and was saved (1.10 s, 68.8 MB in 128 state blobs). Two separate fresh processes each restored it and decoded 128 more tokens. Both merged 384-token outputs equal the uninterrupted reference run at [0:384), the two restores are identical to each other, and the first 128 tokens match the oracle. Restore took 0.46 s; re-reading the same 256-token prefix from cold took 36.75 s. That is the design's gates 1–4 (restart-and-continue, repeat determinism, cold-start comparison, admission discipline). Receipts: <a href="archive/own-xpu-runtime-legacy/stage2/packet179-session-swap/one-card/evidence/device-p179-checkpoint-A-b/summary.json">packet179 checkpoint row</a>.</p>
-  <p><strong>What passed later on 2026-10-22 (packet180, one card):</strong> the second engine revision adds the operations the integration review asked for: append a new turn to a restored session, restore then save again under a new id, one manifest source of truth (a tampered side file is refused before any device upload), one shared lock for save/restore/delete, and inspect in a single-JSON or metadata-only form. On device: a session saved at 256 tokens was restored in a fresh process, given a new 126-token turn, and its 128-token answer equals a fresh one-shot run of the whole input; the re-saved session resumed for 64 more tokens and matched too; a repeat produced identical tokens and a byte-identical saved state. Restore took 0.41–0.46 s and the appended turn's prefill 5.59 s, against 16.0 s to read all 469 tokens from cold. Receipts: <a href="archive/own-xpu-runtime-legacy/stage2/packet180-session-swap-v2/one-card/evidence/device-p180-lifecycle-A-b/summary.json">packet180 lifecycle row</a>.</p>
-  <p><strong>Label:</strong> a third revision the same day (packet181, relink only) writes <code>label: "qualified-one-card"</code> into every saved state, with a record of which packets qualified which operation, and still restores the earlier experimental files; it passed the same two device rows (31.83 tok/s; 43/43 lifecycle gates; <a href="archive/own-xpu-runtime-legacy/stage2/packet181-session-swap-v3/one-card/evidence/device-p181-lifecycle-A-b/summary.json">receipt</a>). A separate <a href="archive/own-xpu-runtime-legacy/stage2/packet184-twocard-checkpoint/v5/evidence/device-lifecycle-B-p184/summary.json">two-card experiment</a> passed its own checks and kept its experimental label. The appended turn's 5.59 s is the cost of a fresh process with an empty expert cache (the reference run's first 126 positions took 5.68 s); in a long-running server the same append runs at the warm rate.</p>
-
-  <h2>Limits of the October Flash-Next tests</h2>
-  <ul>
-    <li><strong>Sampling.</strong> The reference runs always picked the highest-scoring token. Arcane’s seeded sampler came later.</li>
-    <li><strong>Users.</strong> The packet165 controller served one request at a time. Its rates describe a single user.</li>
-    <li><strong>Context.</strong> The full512 tests used one 4,096-token window. There is no context curve for that setup.</li>
-    <li><strong>Checkpoints.</strong> Append and re-save passed on one card. The separate two-card work remained experimental.</li>
-    <li><strong>Installation.</strong> These archives reproduce research builds. For the unified runtime, use the <a href="downloads.html#universal-release">current universal bundle</a>.</li>
-  </ul>
+    <p><a href="downloads/own-engine/SHA256SUMS">Checksums</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/tree/main/archive/own-xpu-runtime-legacy">Every experiment, including the ones that didn't work</a></p>
+  </section>
       </div>
     </details>
   </section>
@@ -526,7 +345,7 @@
       <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><b>Flash-Next on two cards</b><span>Our October engine</span></a>
       <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html"><b>Flash-Next on one card</b><span>Our October engine</span></a>
       <a href="learn/runtimes.html"><b>Runtime guide</b><span>Choosing Arcane, llama.cpp or vLLM</span></a>
-      <a href="archive/own-xpu-runtime-legacy/README.md"><b>Engine history</b><span>How the engine was built, on GitHub</span></a>
+      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/README.md"><b>Engine history</b><span>How the engine was built, on GitHub</span></a>
     </div>
   </div>
 

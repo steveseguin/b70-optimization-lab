@@ -7,6 +7,7 @@
 
 #ifdef TEST_GPU_MODE
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
 #endif
@@ -413,7 +414,7 @@ void test_h3_wo_a_and_q8p_reuse(sycl::queue& q, std::mt19937& rng) {
                     const int n = std::min(M - off, kVerifyChunkMax);
                     launch_gemm(q, GGML_Q8_0, wg, d_grp_in.p + size_t(off) * 4096u,
                                 d_grp_out.p + size_t(off) * kOLora, kOLora, 4096, n,
-                                nullptr, false, false, false, false);
+                                nullptr, false, false, false, false, b70::kernel_plan::gemv_runtime_plan());
                 }
                 insert_wo_a_group_out(q, d_grp_out.p, d_cat_ref.p, M, g);
             }
@@ -525,7 +526,8 @@ void test_h4_lossless_m32_and_global_hits(sycl::queue& q, DeviceContext& dev, st
             VerifyScope sc(true);
             for (int off = 0; off < 256; off += kVerifyChunkMax) {
                 launch_gemm(q, GGML_Q8_0, dw.p, dx.p + size_t(off) * 5120u, dy_ref.p + size_t(off) * 2304u,
-                            2304, 5120, kVerifyChunkMax, nullptr, false, false, false, false);
+                            2304, 5120, kVerifyChunkMax, nullptr, false, false, false, false,
+                            b70::kernel_plan::gemv_runtime_plan());
             }
         }, 4);
         const double t_m32 = bench_us(q, [&] {

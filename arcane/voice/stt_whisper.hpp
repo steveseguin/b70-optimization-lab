@@ -1150,7 +1150,12 @@ public:
                 self.vad_.reset_state();
             }
         } guard{*this};
-        if (in_speech_) finalize(events);
+        if (in_speech_) {
+            // ResetGuard above is already armed: callback or recognizer failure still closes
+            // the utterance and resets VAD state.
+            notify_vad(false, last_prob_);
+            finalize(events);
+        }
         return events;
     }
 
@@ -1165,7 +1170,18 @@ public:
 
     bool in_speech() const noexcept { return in_speech_; }
 
+    // Optional lifecycle hook fired synchronously on speech_start/speech_end transitions,
+    // before any blocking transcribe_() decode runs for the transition. Defaults to empty.
+    using VadTransitionFn = std::function<void(bool in_speech, uint64_t t_ms, float prob)>;
+    void set_on_vad_transition(VadTransitionFn cb) { on_vad_transition_ = std::move(cb); }
+
 private:
+    void notify_vad(bool in_speech, float prob) {
+        if (on_vad_transition_) {
+            on_vad_transition_(in_speech, samples_seen_ * 1000 / WhisperSTT::kSampleRate, prob);
+        }
+    }
+
     float score(const std::vector<float>& frame) {
         float p = 0.0f;
         if (score_) {
@@ -1188,6 +1204,7 @@ private:
         std::vector<float> frame = pending_;
         frame.resize(kFrame, 0.0f);
         const float p = score(frame);
+        last_prob_ = p;
         pending_.clear();
         frame.resize(n);
         samples_seen_ += n;
@@ -1197,11 +1214,20 @@ private:
             if (ring_.size() > cfg_.pre_roll_frames + cfg_.onset_frames) ring_.pop_front();
             onset_run_ = p >= cfg_.onset_prob ? onset_run_ + 1 : 0;
             if (onset_run_ < cfg_.onset_frames) return;
-            in_speech_ = true;
-            for (const auto& f : ring_) audio_.insert(audio_.end(), f.begin(), f.end());
+            // Commit the ring_ drain and onset state BEFORE notifying so a throwing callback
+            // never leaves in_speech_ == true with an un-drained pre-roll ring or stale counters.
+            const size_t prev_audio_size = audio_.size();
+            try {
+                for (const auto& f : ring_) audio_.insert(audio_.end(), f.begin(), f.end());
+            } catch (...) {
+                audio_.resize(prev_audio_size);
+                throw;
+            }
             frames_since_decode_ = ring_.size();
             ring_.clear();
             has_speech_ = true;
+            in_speech_ = true;
+            notify_vad(true, p);
         } else {
             audio_.insert(audio_.end(), frame.begin(), frame.end());
             ++frames_since_decode_;
@@ -1209,10 +1235,13 @@ private:
             quiet_run_ = quiet ? quiet_run_ + 1 : 0;
             has_speech_ = has_speech_ || !quiet;
             if (quiet_run_ >= cfg_.overhang_frames) {
+                // Arm EndGuard BEFORE notify_vad so a throwing transition callback cannot
+                // leave a half-closed utterance open.
                 struct EndGuard {
                     StreamingVadStt& self;
                     ~EndGuard() { self.end_utterance(); }
                 } guard{*this};
+                notify_vad(false, p);
                 finalize(events);
                 return;
             }
@@ -1294,6 +1323,8 @@ private:
     bool in_speech_ = false, has_speech_ = false, emitted_ = false;
     size_t onset_run_ = 0, quiet_run_ = 0, frames_since_decode_ = 0;
     std::vector<std::string> last_words_, stable_;
+    VadTransitionFn on_vad_transition_;
+    float last_prob_ = 0.0f;
 };
 
 enum class Compounds { strict, joined_or_split };

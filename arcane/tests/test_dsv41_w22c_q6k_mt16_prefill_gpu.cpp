@@ -4,6 +4,7 @@
 //   --gpu        Card 5 (0000:e3:00.0): MT=8 vs MT=16 vs shipped auto launcher memcmp == 0 for M in PARITY_M
 //   --gpu-abba   cold-DRAM (>= 256 MiB ring) A/B/B/A: A = MT=8 vs B = MT=16 across M in {16, 32, 64, 256, 512};
 //                reports pf_use_mt16 policy bit so test runner verifies pf_use_mt16 iff min_two_runs >= 1.05x.
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_lossless_q6k.hpp"
 
 #include <algorithm>
@@ -61,7 +62,8 @@ void host_checks() {
         require(q6d::pf_use_mt16(q6::pf::multi, q6d::nq_b, q6d::kq_b, m) == (ok_m && m >= 16), "wq_b policy");
         require(!q6d::pf_use_mt16(q6::pf::multi, q6d::nq, q6d::kqkv, m), "wq_a unchanged");
     }
-    require(q6d::pf_mt16_env_enabled() == env_on("B70_DSV41_LOSSLESS_Q6K_MT16"), "env override matches");
+    require(q6d::pf_mt16_env_enabled(b70::kernel_plan::dsv41_plan()) == env_on("B70_DSV41_LOSSLESS_Q6K_MT16"),
+            "env override matches");
 }
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
@@ -183,17 +185,19 @@ void launch_explicit(sycl::queue& q, const Shape& s, const Slot& p, float* y0, f
 
 void launch_shipped(sycl::queue& q, const Shape& s, const Slot& p, float* y0, float* y1, int M) {
     bool ok = false;
+    const auto dplan = b70::kernel_plan::dsv41_plan();
     if (s.fam == q6::pf::multi)
-        ok = q6::try_launch_dsv41_lossless_prefill_multirow_q6k(q, p.w0, p.x, y0, M, s.n0, s.K);
+        ok = q6::try_launch_dsv41_lossless_prefill_multirow_q6k(q, p.w0, p.x, y0, M, s.n0, s.K, dplan);
     else if (s.fam == q6::pf::dual_qkv)
-        ok = q6::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, p.w0, p.w1, p.x, y0, y1, M);
+        ok = q6::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, p.w0, p.w1, p.x, y0, y1, M, dplan);
     else
-        ok = q6::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, p.w0, p.x, y0, M);
+        ok = q6::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, p.w0, p.x, y0, M, dplan);
     require(ok, "shipped launcher failed");
 }
 
 void parity(sycl::queue& q) {
-    require(q6d::pf_mt16_env_enabled(), "B70_DSV41_LOSSLESS_Q6K_MT16 must be enabled for parity");
+    require(q6d::pf_mt16_env_enabled(b70::kernel_plan::dsv41_plan()),
+            "B70_DSV41_LOSSLESS_Q6K_MT16 must be enabled for parity");
     for (const Shape& s : kShapes) {
         Slot p = alloc_slot(q, s, true);
         gen_slot(q, s, p, 0x22c0 + s.fam * 32 + s.K);

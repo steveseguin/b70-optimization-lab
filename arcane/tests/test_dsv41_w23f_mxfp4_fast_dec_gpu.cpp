@@ -1,3 +1,4 @@
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_mxfp4_moe.hpp"
 #include <algorithm>
 #include <chrono>
@@ -24,11 +25,11 @@ static void host_tests() {
     int checks = 0;
     static_assert(sizeof(moe::Mxfp4MoeInlinePlan36) == 304);
     static_assert(sizeof(moe::Mxfp4MoeInlineHit36) == 16);
-    require(moe::fast_mxfp4_dec_enabled(), "fast decode default"); ++checks;
+    require(moe::fast_mxfp4_dec_enabled(b70::kernel_plan::dsv41_plan()), "fast decode default"); ++checks;
     setenv("B70_DSV41_MXFP4_FAST_DEC", "0", 1);
-    require(!moe::fast_mxfp4_dec_enabled(), "fast decode off"); ++checks;
+    require(!moe::fast_mxfp4_dec_enabled(b70::kernel_plan::dsv41_plan()), "fast decode off"); ++checks;
     setenv("B70_DSV41_MXFP4_FAST_DEC", "1", 1);
-    require(moe::fast_mxfp4_dec_enabled(), "fast decode on"); ++checks;
+    require(moe::fast_mxfp4_dec_enabled(b70::kernel_plan::dsv41_plan()), "fast decode on"); ++checks;
     unsetenv("B70_DSV41_MXFP4_FAST_DEC");
 
     const int32_t tok[] = {1,0,1,0,1,0};
@@ -151,7 +152,7 @@ struct GpuCase {
     }
     void in_line(bool dpas, bool gate_up) {
         moe::run_mxfp4_moe_bank_inline(q, dpas, gate_up, dwg, gs, dwu, gs, dwd, ds, dx, da, dout,
-                                       plan, E, FF, K, M, 7.0f);
+                                       plan, E, FF, K, M, 7.0f, false, b70::kernel_plan::dsv41_plan());
     }
     std::vector<float> read(float* p, size_t count) {
         std::vector<float> v(count);
@@ -194,13 +195,13 @@ static void prime_runtime() {
         moe::run_mxfp4_moe_bank(q, dpas, true, w0, stride, w1, stride, w0, stride, x, act, out, d,
                                 1, N, NK, 1, 7.0f);
         moe::run_mxfp4_moe_bank_inline(q, dpas, true, w0, stride, w1, stride, w0, stride, x, act, out,
-                                       p, 1, N, NK, 1, 7.0f);
+                                       p, 1, N, NK, 1, 7.0f, false, b70::kernel_plan::dsv41_plan());
     }
     // Initialize the other three Lossless specializations on dummy weights too.
     for (int M : {2, 4, 7}) {
         single_expert_plan(p, M);
         moe::run_mxfp4_moe_bank_inline(q, false, true, w0, stride, w1, stride, w0, stride, x, act, out,
-                                       p, 1, N, NK, M, 7.0f);
+                                       p, 1, N, NK, M, 7.0f, false, b70::kernel_plan::dsv41_plan());
     }
     q.wait_and_throw();
     sycl::free(w0,q); sycl::free(w1,q); sycl::free(x,q); sycl::free(act,q); sycl::free(out,q); sycl::free(meta,q);

@@ -27,6 +27,7 @@
 #define B70_SHARED_HOST_ONLY 1
 #endif
 #endif
+#include "gemv_plan_runtime.hpp"
 #include "gguf.hpp"
 #include "xe2_gemv.hpp"
 #include "kernels/quant/xe2_dsv41_mxfp4.hpp"
@@ -842,10 +843,11 @@ void gpu_gemm(sycl::queue& q) {
         // VerifyScope: rows of an M = 6 launch are bit-identical to each row run alone at M = 1.
         {
             VerifyScope vs(true);
-            launch_gemm(q, t, w.p, x.p, y.p, N, K, 6);
+            const GemvPlan plan = kernel_plan::gemv_runtime_plan();   // carries the scope into the launcher
+            launch_gemm(q, t, w.p, x.p, y.p, N, K, 6, nullptr, false, false, false, std::nullopt, plan);
             const auto six = read(q, y.p, size_t(6) * N);
             for (int m = 0; m < 6; ++m) {
-                launch_gemm(q, t, w.p, x.p + size_t(m) * K, y1.p, N, K, 1);
+                launch_gemm(q, t, w.p, x.p + size_t(m) * K, y1.p, N, K, 1, nullptr, false, false, false, std::nullopt, plan);
                 const auto one = read(q, y1.p, size_t(N));
                 check(std::memcmp(one.data(), six.data() + size_t(m) * N, N * sizeof(float)) == 0,
                       std::string("VerifyScope ") + ggml_type_name(t) + " M=6 row " + std::to_string(m) + " vs M=1");

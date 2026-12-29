@@ -6,6 +6,7 @@
 #error "Qwen4 Xe-LPG experts require the Windows SIMD worker"
 #endif
 
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 
 namespace b70::xe_lpg_qwen4 {
@@ -39,7 +40,8 @@ inline void launch_ffn(sycl::queue& q, uint32_t gu_type, uint32_t down_type,
     };
     auto down = [&]<uint32_t Type>() {
         launch_moe_down_reduce_typed<Type>(q, W_down, d_moe_act_scratch, exp_ids, exp_wts,
-                                           out, M, top_k, E, FF_exp, false, 0, expert_count);
+                                           out, M, top_k, E, FF_exp, false, 0, expert_count,
+                                           kernel_plan::gemv_runtime_plan());
     };
     if (gu_type == GGML_Q4_K) gate_up.template operator()<GGML_Q4_K>();
     else gate_up.template operator()<GGML_Q5_K>();

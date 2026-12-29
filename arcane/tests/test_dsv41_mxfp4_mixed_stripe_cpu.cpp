@@ -19,6 +19,7 @@
 #endif
 
 #include "gguf.hpp"
+#include "dsv41_plan_config.hpp"
 #include "../src/models/deepseek41_graph.hpp"
 #include "../include/kernels/moe/xe2_dsv41_mxfp4_moe.hpp"
 
@@ -69,7 +70,7 @@ struct EnvGuard {
 
 // Mirrors ExpertBank's MXFP4 layout bookkeeping in DeepSeek41Graph (can_stripe_mxfp4 + sync_moe_xmx_layout):
 // can_stripe_mxfp4 checks every MXFP4 tensor's striped eligibility and expert stride; dsv41_mxfp4_bank_striped
-// gates on all-MXFP4 or symmetric DPAS IQ gate/up + MXFP4 down, want_packed, and the env lever.
+// gates on all-MXFP4 or symmetric DPAS IQ gate/up + MXFP4 down, want_packed, and the env lever (via Dsv41Plan).
 struct BankGeom {
     uint32_t gate_type, up_type, down_type;
     const void* gate_ptr;
@@ -96,7 +97,8 @@ bool can_stripe_bank(const BankGeom& b) {
 
 bool bank_stripes(const BankGeom& b, bool want_packed) {
     return gd::dsv41_mxfp4_bank_striped(b.gate_type, b.up_type, b.down_type, want_packed,
-                                        mxm::mxfp4_striped_enabled(), can_stripe_bank(b));
+                                        mxm::mxfp4_striped_enabled(b70::kernel_plan::dsv41_plan()),
+                                        can_stripe_bank(b));
 }
 
 BankGeom make_bank(uint32_t g, uint32_t u, uint32_t d, const void* gp, const void* up, const void* dp,
@@ -118,7 +120,8 @@ int main() {
     {
         EnvGuard env("B70_DSV41_MXFP4_STRIPED");
         unsetenv("B70_DSV41_MXFP4_STRIPED");
-        check(mxm::mxfp4_striped_enabled(), "default B70_DSV41_MXFP4_STRIPED is enabled");
+        check(mxm::mxfp4_striped_enabled(b70::kernel_plan::dsv41_plan()),
+              "default B70_DSV41_MXFP4_STRIPED is enabled");
 
         const BankGeom q4k_down_mxfp4 = make_bank(uint32_t(GGML_Q4_K), uint32_t(GGML_Q4_K), uint32_t(GGML_MXFP4), p0, p0, p0);
         // #611 main repro: Q4_K gate/up + MXFP4 down must never stripe in any mode or env setting.
@@ -126,7 +129,8 @@ int main() {
         check(!bank_stripes(q4k_down_mxfp4, kSpeed), "Q4_K/MXFP4 Speed stays raw");
         check(!bank_stripes(q4k_down_mxfp4, kLossless), "Q4_K/MXFP4 Lossless stays raw");
         setenv("B70_DSV41_MXFP4_STRIPED", "0", 1);
-        check(!mxm::mxfp4_striped_enabled(), "B70_DSV41_MXFP4_STRIPED=0 parsed off");
+        check(!mxm::mxfp4_striped_enabled(b70::kernel_plan::dsv41_plan()),
+              "B70_DSV41_MXFP4_STRIPED=0 parsed off");
         check(!bank_stripes(q4k_down_mxfp4, kBalanced), "Q4_K/MXFP4 Balanced STRIPED=0 stays raw");
         check(!bank_stripes(q4k_down_mxfp4, kSpeed), "Q4_K/MXFP4 Speed STRIPED=0 stays raw");
         check(!bank_stripes(q4k_down_mxfp4, kLossless), "Q4_K/MXFP4 Lossless STRIPED=0 stays raw");

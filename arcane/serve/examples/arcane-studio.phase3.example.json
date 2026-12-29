@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "host": "127.0.0.1",
+  "port": 8001,
+  "voice_server": "http://127.0.0.1:8002",
+  "auth": {
+    "token_env": "ARCANE_STUDIO_TOKEN",
+    "token_file": "~/.config/arcane/studio.token",
+    "exempt_paths": ["/health", "/api/version"]
+  },
+  "cors": {
+    "origins": [
+      "https://socialstream.ninja",
+      "https://tts.rocks",
+      "https://caption.ninja"
+    ],
+    "allow_private_network": true
+  },
+  "budget": {
+    "card_total_mib": 32656,
+    "vram_reserve_mib": 1024,
+    "mem_available_floor_mib": 8192,
+    "max_concurrent_loads": 1,
+    "second_process_margin_mib": 512
+  },
+  "lanes": {
+    "interactive": { "rank": 0, "aging_s": 0 },
+    "translation": { "rank": 1, "aging_s": 10 },
+    "background": { "rank": 2, "aging_s": 30, "reserve_slots": 2 }
+  },
+  "models": [
+    {
+      "id": "muse-gsq-iq3xxs",
+      "roles": ["main"],
+      "kind": "llm",
+      "model_path": "/home/steve/.local/share/b70/models/ISTA-DASLab--Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+      "card": "0",
+      "ctx": 8192,
+      "kv": "f16",
+      "mode": "balanced",
+      "slots": 4,
+      "pin": true,
+      "idle_ttl_s": 0,
+      "vram_est_mib": 14336,
+      "host_ram_est_mib": 6700,
+      "default_lane": "interactive",
+      "env": {
+        "B70_MUSE_HOST_EMBED": "1",
+        "B70_HOST_CACHE_MB": "4096",
+        "B70_MUSE_HC_PINNED_STAGE": "0"
+      }
+    },
+    {
+      "id": "qwen3.5-4b-q4km",
+      "roles": ["fast"],
+      "kind": "llm",
+      "model_path": "/home/steve/.local/share/b70/models/unsloth--Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf",
+      "card": "0",
+      "ctx": 4096,
+      "kv": "f16",
+      "mode": "balanced",
+      "slots": 1,
+      "pin": true,
+      "idle_ttl_s": 0,
+      "vram_est_mib": 3200,
+      "host_ram_est_mib": 1024,
+      "default_lane": "interactive",
+      "env": {
+        "B70_HOST_CACHE_MB": "512"
+      }
+    },
+    {
+      "id": "qwen3-4b-q4km",
+      "roles": ["translator"],
+      "kind": "llm",
+      "model_path": "/mnt/raid-models/models/unsloth--Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf",
+      "card": "0",
+      "ctx": 4096,
+      "kv": "f16",
+      "mode": "lossless",
+      "slots": 8,
+      "pin": true,
+      "idle_ttl_s": 0,
+      "vram_est_mib": 8192,
+      "host_ram_est_mib": 1024,
+      "default_lane": "translation",
+      "env": {
+        "B70_HOST_CACHE_MB": "512"
+      }
+    }
+  ]
+}

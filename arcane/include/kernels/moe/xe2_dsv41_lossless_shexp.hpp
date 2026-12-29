@@ -6,8 +6,8 @@
 // shares the Q5_K prefill kernel of xe2_dsv41_lossless_q5k.hpp. With
 // -DB70_DSV41_KQUANT_PF_STANDALONE (fast standalone kernel tests only) xe2_gemv.hpp is
 // dropped and the decode kernel takes the same shape and properties from local stand-ins.
-#include "dispatch_m.hpp"
-#include "gguf.hpp"
+#include "dsv41_plan_types.hpp"
+#include "ggml_types.hpp"
 #include "xe2_dsv41_lossless_q5k.hpp"
 #ifndef B70_SHARED_HOST_ONLY
 #ifndef B70_DSV41_KQUANT_PF_STANDALONE
@@ -268,16 +268,14 @@ inline void submit_w22l_shexp(sycl::queue& q, const uint8_t* gate, const uint8_t
 // launch_gemm can select four-way XMX K-split for M=8 even with fp16 disabled.
 [[nodiscard]] inline bool try_launch_dsv41_lossless_dual_shexp(
     sycl::queue& q, const void* w_gate_q5k, const void* w_up_q5k, const float* x, float* act_out,
-    float clamp_limit, int M, int FF, int K) {
+    float clamp_limit, int M, int FF, int K, const Dsv41Plan& plan = Dsv41Plan{}) {
     if (!detail::valid_io(q.is_in_order(), w_gate_q5k, w_up_q5k, x, act_out, clamp_limit, M, FF, K))
         return false;
 #ifdef B70_XE_LPG
+    (void)plan;
     return false;
 #else
-    if (dispatch_m(M) == 8) {
-        static const bool use_xmx = env_flag("B70_XMX_PREFILL", true);
-        if (use_xmx) return false;
-    }
+    if (plan.family_rows(M) == 8 && plan.xmx_prefill) return false;
     dsv41_lossless_q5k::detail::with_m_1to8(M, [&](auto rows) {
         using Kernel = detail::Dsv41LosslessDualShexpKernel<decltype(rows)::value>;
         constexpr size_t local = Kernel::Raw::WG_SG * detail::shexp_sg;
@@ -315,16 +313,17 @@ inline bool valid_pf_io(bool in_order, const void* gate, const void* up, const v
 // M = 9 .. 512 only; a false return means nothing was submitted.
 [[nodiscard]] inline bool try_launch_dsv41_lossless_prefill_dual_shexp_q5k(
     sycl::queue& q, const void* gate, const void* up, const float* x, float* out, float limit,
-    int M, int FF, int K) {
+    int M, int FF, int K, const Dsv41Plan& plan = Dsv41Plan{}) {
     if (!detail::valid_pf_io(q.is_in_order(), gate, up, x, out, limit, M, FF, K) ||
         !detail::q5d::pf_geometry_ok(detail::q5pf::shexp, FF, K, detail::q5d::pf_cfg(detail::q5pf::shexp)))
         return false;
 #ifdef B70_XE_LPG
+    (void)plan;
     return false;
 #else
     detail::q5d::submit_prefill_default<detail::q5pf::shexp>(
         q, {static_cast<const uint8_t*>(gate), static_cast<const uint8_t*>(up), x, out, M, detail::ff, detail::k,
-            limit});
+            limit}, plan);
     return true;
 #endif
 }

@@ -23,6 +23,7 @@
 #include "model_graph.hpp"
 #include "device.hpp"
 #include "tp_allreduce.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "xe2_gemv.hpp"
 #if defined(_WIN32) && defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include "xe_lpg_gemma_dispatch.hpp"
@@ -2363,7 +2364,8 @@ private:
         if (quality_mode == QualityMode::Lossless &&
             gemma_xe1::try_project(gemma_tiles, q, w, x, y, N, K, M)) return;
 #endif
-        b70::launch_gemm(q, w.type, w.ptr, x, y, N, K, M);
+        b70::launch_gemm(q, w.type, w.ptr, x, y, N, K, M, nullptr, false, false, false, std::nullopt,
+                         kernel_plan::gemv_runtime_plan(), drafter_mode_on());
     }
 
     // ---- Wave-14A fused dense gate + up ----
@@ -2961,7 +2963,8 @@ private:
                 const float sqrt_e_ple = std::sqrt(static_cast<float>(cfg.n_embd_per_layer));
                 if (prefix_ple_proj) {
                     b70::launch_gemm(q, ple_model_proj.type, ple_model_proj.ptr, rk.d_x, d_ple_proj,
-                                     writer_ple_dim, cfg.n_embd, M);
+                                     writer_ple_dim, cfg.n_embd, M, nullptr, false, false, false, std::nullopt,
+                                     kernel_plan::gemv_runtime_plan(), drafter_mode_on());
                     prof_emit(launch_gemma4_ple_prepare_local<false>(q, d_ple_proj, d_ple_tok, ple_proj_norm, d_ple_all,
                         M, n_layer_kv_from_start, cfg.n_embd_per_layer, proj_eps, inv_sqrt2, sqrt_e_ple));
                 } else {
@@ -3223,7 +3226,8 @@ private:
                         launch_moe_ffn(q, lw.w_gate_exps.type, lw.w_down_exps.type, true,
                                        lw.w_gate_exps.ptr, lw.fused_moe_gu ? nullptr : lw.w_up_exps.ptr, lw.w_down_exps.ptr,
                                        rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, moe_out,
-                                       M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, e_lo, e_hi);
+                                       M, cfg.expert_used_count, cfg.expert_ff_len, cfg.n_embd, false, e_lo, e_hi,
+                                       0, std::nullopt, false, kernel_plan::gemv_runtime_plan());
                     }
                     if (!tp1) {
                         // ONE collective for both branches; each is summed before its own (non-linear) post-norm.

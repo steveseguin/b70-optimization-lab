@@ -1,0 +1,41 @@
+{
+  "wave": "Wave-P3A",
+  "title": "Pure-Stdlib RFC 6455 WebSocket Library + OpenAI /v1/realtime Voice-to-Voice Bridge",
+  "date_utc": "2026-12-29",
+  "base_commit": "15f7b20f14",
+  "models": "opus=impl+r2-fix+r3-fix kimi=none(track-a-p2f) astra=r1+r2+r3+r4+r5+r6-xhigh-audit(PASS) carbon=scout+r1+r2+r3+r4+r5+r6-audit(PASS)",
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "scope": [
+    "arcane/serve/ws_stdlib.py",
+    "arcane/serve/realtime_bridge.py",
+    "arcane/serve/test_ws_realtime_cpu.py"
+  ],
+  "gpu_rebuild": false,
+  "universal_server_modified": false,
+  "third_party_deps": [],
+  "verification": {
+    "unittest_tests": 105,
+    "normal_5x": "5/5 OK (~3.5 s each)",
+    "python_O": "105/105 OK",
+    "setswitchinterval_1e6_3x": "3/3 OK (105/105 each)",
+    "leaked_threads": 0,
+    "sleep_calls": 0,
+    "bare_asserts": 0,
+    "mutation_checks": "12/12 R2 + 2/2 R6 in-memory reverts failed matching tests"
+  },
+  "audits": {
+    "r1": { "carbon": "P0=0 P1=1 P2=12 FAIL (test race)", "astra_xhigh": "P0=0 P1=7 P2=14 FAIL" },
+    "r2": { "carbon": "P0=0 P1=0 P2=7 PASS", "astra_xhigh": "P0=0 P1=6 P2=10 FAIL" },
+    "r3": { "carbon": "P0=0 P1=0 P2=5 PASS", "astra_xhigh": "P0=0 P1=3 P2=1 FAIL" },
+    "r4": { "carbon": "P0=0 P1=0 P2=0 PASS", "astra_xhigh": "P0=0 P1=2 P2=2 FAIL" },
+    "r5": { "carbon": "P0=0 P1=0 P2=0 PASS", "astra_xhigh": "P0=0 P1=1 P2=2 FAIL" },
+    "r6": { "carbon": "P0=0 P1=0 P2=0 PASS (post 1-char >= fix)", "astra_xhigh": "P0=0 P1=0 P2=0 PASS" }
+  },
+  "cross_contracts": {
+    "reset_ack": "sends {\"type\":\"reset\",\"seq\":N} and gates stale STT events until matching {\"type\":\"reset_ack\",\"seq\":N}",
+    "manual_vad_off_limit": "enforces 30s cap and forwards audio_limit_exceeded without silent truncation",
+    "tts_headers": "validates X-Arcane-Audio-Sample-Rate/Channels/Sample-Format",
+    "commit_error_filter": "consumes awaiting commit only on commit_failed/transcribe_failed (not append/audio errors)",
+    "barge_in_drain": "private turn.halted flag + per-turn audio:<epoch> tag + WebSocket.drain() waiting for both queue and in-flight sendall"
+  }
+}

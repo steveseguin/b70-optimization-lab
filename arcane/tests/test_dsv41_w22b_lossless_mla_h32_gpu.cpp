@@ -5,6 +5,7 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include "xe2_dsv41_attn.hpp"
 #endif
+#include "dsv41_plan_config.hpp"
 #include "xe2_dsv41_lossless_mla_fast.hpp"
 
 #include <algorithm>
@@ -55,11 +56,11 @@ int main() {
     req(select_lossless_mla_fast_dispatch(32, 2, 512, false) == LosslessMlaW22BVariant::h16_t24, "dispatch w21x k512");
 
     unsetenv("B70_DSV41_LOSSLESS_MLA_W22B");
-    req(lossless_mla_w22b_enabled(), "env unset -> true");
+    req(lossless_mla_w22b_enabled(b70::kernel_plan::dsv41_plan()), "env unset -> true");
     setenv("B70_DSV41_LOSSLESS_MLA_W22B", "0", 1);
-    req(!lossless_mla_w22b_enabled(), "env 0 -> false");
+    req(!lossless_mla_w22b_enabled(b70::kernel_plan::dsv41_plan()), "env 0 -> false");
     setenv("B70_DSV41_LOSSLESS_MLA_W22B", "1", 1);
-    req(lossless_mla_w22b_enabled(), "env 1 -> true");
+    req(lossless_mla_w22b_enabled(b70::kernel_plan::dsv41_plan()), "env 1 -> true");
     unsetenv("B70_DSV41_LOSSLESS_MLA_W22B");
 
     alignas(16) unsigned char qbuf[16]{};
@@ -264,7 +265,7 @@ struct ParityBuffers {
             RawWindowCache cache{ring_fast.p, kRingHalfs * sizeof(sycl::half)};
             const bool launched = try_launch_attend_and_update_window_lossless_fast(
                 q, cache, query.p, kv.p, sinks.p, comp_p, topk_p, k_sel, pos0, M, ratio, scratch_fast.p,
-                out_fast.p, true);
+                out_fast.p, true, b70::kernel_plan::dsv41_plan());
             require_ok(launched == (want != LosslessMlaW22BVariant::none),
                        label + ": try_launch disagrees with dispatch table w22b=" + std::to_string(w22b));
             if (launched) {
@@ -296,7 +297,8 @@ void guards(sycl::queue& q, ParityBuffers& b, int& checks) {
     auto call = [&](int M, int ratio, int k_sel, const sycl::half* comp, const int32_t* topk) {
         RawWindowCache cache{b.ring_fast.p, kRingHalfs * sizeof(sycl::half)};
         return try_launch_attend_and_update_window_lossless_fast(
-            q, cache, b.query.p, b.kv.p, b.sinks.p, comp, topk, k_sel, 0, M, ratio, b.scratch_fast.p, b.out_fast.p);
+            q, cache, b.query.p, b.kv.p, b.sinks.p, comp, topk, k_sel, 0, M, ratio, b.scratch_fast.p, b.out_fast.p,
+            true, b70::kernel_plan::dsv41_plan());
     };
     require_ok(!call(513, 1, 0, b.comp.p, b.topk.p), "M=513 must return false");
     ++checks;

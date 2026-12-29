@@ -26,6 +26,7 @@
 
 #include "model_graph.hpp"
 #include "device.hpp"
+#include "gemv_plan_runtime.hpp"
 #include "kernel_plan_config.hpp"
 #include "ptq10_ops.hpp"
 #include "xe2_gemv.hpp"
@@ -37,6 +38,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -393,6 +395,13 @@ public:
         return s;
     }
 
+    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment.
+    static void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
+                            int N, int K, int M, const float* bias = nullptr, bool add_to_y = false) {
+        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, bias, add_to_y, false, false, std::nullopt,
+                           kernel_plan::gemv_runtime_plan(), drafter_mode_on());
+    }
+
     void run_moe_ffn(sycl::queue& q, int M) {
         const int e = t.n_embd, top = t.expert_used_count, ff = t.expert_ff_len;
         launch_gemm(q, w_router.type, w_router.ptr, d_norm, d_router_logits, t.expert_count, e, M);
@@ -413,7 +422,8 @@ public:
         } else {
             launch_moe_ffn(q, w_gate_exps.type, w_down_exps.type, false, w_gate_exps.ptr, w_up_exps.ptr,
                            w_down_exps.ptr, d_norm, d_exp_ids, d_exp_wts, d_moe_act, d_x, M, top, ff, e,
-                           /*add_to_out=*/true, 0, t.expert_count);
+                           /*add_to_out=*/true, 0, t.expert_count, 0, std::nullopt, false,
+                           kernel_plan::gemv_runtime_plan());
         }
         if (w_gate_shexp.ptr) {
             const int sff = t.shexp_ff;

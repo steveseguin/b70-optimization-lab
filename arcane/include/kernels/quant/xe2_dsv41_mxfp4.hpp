@@ -23,15 +23,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
 
-#if __has_include("runtime/dsv41_ep.hpp")
-#include "runtime/dsv41_ep.hpp"
+#include "dsv41_plan_types.hpp"
+
+#if __has_include("runtime/dsv41_ep_types.hpp")
+#include "runtime/dsv41_ep_types.hpp"
 #else
-#include "dsv41_ep.hpp"
+#include "dsv41_ep_types.hpp"
 #endif
 
 #ifndef B70_SHARED_HOST_ONLY
@@ -524,12 +525,8 @@ inline sycl::event launch_hits_fast(sycl::queue& q, Mxfp4RoutedHitsFastKernel<P,
 }
 #endif  // B70_XE_LPG
 
-inline bool fast_mxfp4_enabled() noexcept {
-    static const bool on = [] {
-        const char* s = std::getenv("B70_DSV41_DSPARK_FAST_MXFP4");
-        return !(s && s[0] == '0' && s[1] == '\0');
-    }();
-    return on;
+inline bool fast_mxfp4_enabled(const Dsv41Plan& plan = Dsv41Plan{}) noexcept {
+    return plan.dspark_fast_mxfp4;
 }
 
 inline size_t checked_mul_sz(size_t a, size_t b, const char* msg) {

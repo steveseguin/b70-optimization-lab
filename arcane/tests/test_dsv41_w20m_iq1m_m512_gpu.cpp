@@ -1,5 +1,7 @@
 // Wave-20M. Test the production planner on the host and both IQ1 encodings on Card 4.
+#include "dsv41_ep.hpp"
 #include "kernels/moe/xe2_dsv41_iquant_moe_dpas.hpp"
+#include "platform.hpp"
 #include <chrono>
 #include <cstdio>
 #include <numeric>
