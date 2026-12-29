@@ -9,6 +9,7 @@
 #define B70_DSV41_KQUANT_PF_STANDALONE 1
 #endif
 #include "deepseek41_lossless_prefill_slice.hpp"
+#include "dsv41_plan_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -78,8 +79,9 @@ void host_checks() {
     // 4. Env toggle contract.
     const char* env = std::getenv("B70_DSV41_LOSSLESS_KQUANT_WG16");
     const bool expect_on = !(env && std::strcmp(env, "0") == 0);
-    require(q6d::pf_wg16_env_enabled() == expect_on, "q6 env toggle");
-    require(q5d::pf_wg16_env_enabled() == expect_on, "q5 env toggle");
+    const auto plan = b70::kernel_plan::dsv41_plan();
+    require(q6d::pf_wg16_env_enabled(plan) == expect_on, "q6 env toggle");
+    require(q5d::pf_wg16_env_enabled(plan) == expect_on, "q5 env toggle");
 
     // Dummy alignment checks remain active.
     constexpr uintptr_t T = uintptr_t(1) << 40;
