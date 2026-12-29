@@ -1,0 +1,1212 @@
+{
+  "schema": "ikc-phase3-qual-v1",
+  "wave": "Wave-IKC2A",
+  "host": "steve-b70s",
+  "bdf": "0000:43:00.0",
+  "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "driver": "1.18.40734+11",
+  "compiler": "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0 (2026.3.0.20261206)",
+  "ocloc": "26.44.40734.11",
+  "ocloc_n_minus_1_26_22_present": false,
+  "ocloc_n_minus_1_note": "Only ocloc 26.44.40734.11 is installed on steve-b70s; N/N+1 26.22 ABI check remains pending on a 26.22 host/binary.",
+  "core_baseline_commit": "2afd494a60",
+  "core_diff_empty": true,
+  "profiling_env": {
+    "B70_PROF": 0
+  },
+  "total_new_gpu_faults": 0,
+  "models": {
+    "opus": "task-26120",
+    "kimi": "task-26121",
+    "carbon": "61f4664e",
+    "astra": "task-26148"
+  },
+  "playbook": "updated(playbook/ANTI-PATTERNS.md)",
+  "audits": {
+    "carbon_pro_r1": {
+      "id": "61f4664e",
+      "verdict": "FAIL (P0=0, P1=1, P2=6)",
+      "resolved": true
+    },
+    "codex_astra_r1": {
+      "id": "task-26148",
+      "effort": "high",
+      "verdict": "FAIL (P0=0, P1=6, P2=2)",
+      "resolved": true
+    },
+    "resolution": "Added cross-tier Python equality gate, full M=1..8 bit-invariance + shortlist checks, pre-alloc GGUF extent/4 GiB cap, eps/alignment validation, output inode overwrite guard, bounded timeout on journalctl, dash exit check, -Werror (-Wno-deprecated-declarations on Tier A SYCL only), spec \u00a74.4 4-process Tier A/B/B/A campaign, timing_caveat prose, and burst_kernel_speedup reporting. Re-verified live: RUN_IKC2A_R2_EXIT=0, TOTAL_NEW_GPU_FAULTS=0."
+  },
+  "spills": {
+    "all48_zebin": {
+      "ok": true,
+      "distinct_kernels": 48,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "ocloc_nonzero_spills": []
+    },
+    "tier_a_runner": {
+      "ok": true,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "ocloc_nonzero_spills": []
+    }
+  },
+  "gguf": {
+    "path": "/mnt/raid-models/models/nvme-offload-20261108/qwen35-9b-q8-gguf/Qwen3.5-9B-Q8_0.gguf",
+    "bytes": 9527502048,
+    "file_sha256_checked_here": false,
+    "architecture": "qwen35",
+    "data_offset": 10968288,
+    "rms_eps": 9.999999974752427e-07,
+    "tensors": [
+      {
+        "name": "blk.3.attn_q.weight",
+        "k": 4096,
+        "rows": 8192,
+        "offset": 2880228608,
+        "fnv1a64": "111e9fe2821e2bc9"
+      },
+      {
+        "name": "blk.3.attn_k.weight",
+        "k": 4096,
+        "rows": 1024,
+        "offset": 2857928960,
+        "fnv1a64": "f72a44d723b70565"
+      },
+      {
+        "name": "blk.3.attn_v.weight",
+        "k": 4096,
+        "rows": 1024,
+        "offset": 2915881216,
+        "fnv1a64": "2bcff99fd39ca288"
+      },
+      {
+        "name": "blk.3.attn_norm.weight",
+        "k": 4096,
+        "rows": 1,
+        "offset": 2862386432,
+        "fnv1a64": "5ffc2bf7dd0bfaea"
+      }
+    ]
+  },
+  "gguf_file_sha256_pinned": "809626574d0cb43d4becfa56169980da2bb448f2299270f7be443cb89d0a6ae4",
+  "domains": [
+    {
+      "name": "prng_std1",
+      "generator": "splitmix64, sum of 12 uniforms, std 1",
+      "seed": 20261229,
+      "rows": 8,
+      "spikes_pm16": 0,
+      "max_abs_x": 4.312648773193359,
+      "max_abs_normalized_x": 5.233416747294767,
+      "values_beyond_65504": 0
+    },
+    {
+      "name": "prng_outlier_pm16",
+      "generator": "splitmix64, sum of 12 uniforms, std 1",
+      "seed": 20261230,
+      "rows": 8,
+      "spikes_pm16": 128,
+      "max_abs_x": 16,
+      "max_abs_normalized_x": 15.826076784395365,
+      "values_beyond_65504": 0
+    }
+  ],
+  "measured_max_over_domains": [
+    {
+      "op": "q8_planar_gemm",
+      "projection": "Q",
+      "max_abs": 0.0018004391417889565,
+      "rel_l2": 0.00020784169634260386,
+      "max_rel_err_floor": 0.07141807510378481
+    },
+    {
+      "op": "q8_planar_gemm",
+      "projection": "K",
+      "max_abs": 0.001068368171218026,
+      "rel_l2": 0.00021536468150419168,
+      "max_rel_err_floor": 0.05840411797072953
+    },
+    {
+      "op": "q8_planar_gemm",
+      "projection": "V",
+      "max_abs": 0.0013013226737399464,
+      "rel_l2": 0.0002070874873806123,
+      "max_rel_err_floor": 0.04794192819306974
+    },
+    {
+      "op": "rms_norm_q8_planar_qkv",
+      "projection": "Q",
+      "max_abs": 0.001774166287499046,
+      "rel_l2": 0.00020649612996889835,
+      "max_rel_err_floor": 0.09584139103904123
+    },
+    {
+      "op": "rms_norm_q8_planar_qkv",
+      "projection": "K",
+      "max_abs": 0.0013476189510375214,
+      "rel_l2": 0.00021540640261859324,
+      "max_rel_err_floor": 0.09233457645539923
+    },
+    {
+      "op": "rms_norm_q8_planar_qkv",
+      "projection": "V",
+      "max_abs": 0.0012169832086805776,
+      "rel_l2": 0.00021437215990387554,
+      "max_rel_err_floor": 0.07093458681279122
+    },
+    {
+      "op": "unfused_norm32_3_gemm",
+      "projection": "Q",
+      "max_abs": 0.001774166287499046,
+      "rel_l2": 0.0002107686958332882,
+      "max_rel_err_floor": 0.08158209854788787
+    },
+    {
+      "op": "unfused_norm32_3_gemm",
+      "projection": "K",
+      "max_abs": 0.001125515005220623,
+      "rel_l2": 0.00022740026032000532,
+      "max_rel_err_floor": 0.06978541996679906
+    },
+    {
+      "op": "unfused_norm32_3_gemm",
+      "projection": "V",
+      "max_abs": 0.0012169832086805776,
+      "rel_l2": 0.00021416420259168725,
+      "max_rel_err_floor": 0.0718824890685249
+    },
+    {
+      "op": "unfused_norm256_3_gemm",
+      "projection": "Q",
+      "max_abs": 0.001774166287499046,
+      "rel_l2": 0.0002107686958332882,
+      "max_rel_err_floor": 0.08158209854788787
+    },
+    {
+      "op": "unfused_norm256_3_gemm",
+      "projection": "K",
+      "max_abs": 0.001125515005220623,
+      "rel_l2": 0.00022740026032000532,
+      "max_rel_err_floor": 0.06978541996679906
+    },
+    {
+      "op": "unfused_norm256_3_gemm",
+      "projection": "V",
+      "max_abs": 0.0012169832086805776,
+      "rel_l2": 0.00021416420259168725,
+      "max_rel_err_floor": 0.0718824890685249
+    },
+    {
+      "op": "unfused_norm32_grouped_qkv",
+      "projection": "Q",
+      "max_abs": 0.001774166287499046,
+      "rel_l2": 0.00020945252418976532,
+      "max_rel_err_floor": 0.09584139103904123
+    },
+    {
+      "op": "unfused_norm32_grouped_qkv",
+      "projection": "K",
+      "max_abs": 0.0013476189510375214,
+      "rel_l2": 0.00022009649138765786,
+      "max_rel_err_floor": 0.09233457645539923
+    },
+    {
+      "op": "unfused_norm32_grouped_qkv",
+      "projection": "V",
+      "max_abs": 0.0012169832086805776,
+      "rel_l2": 0.0002143612837397266,
+      "max_rel_err_floor": 0.0718625467123471
+    },
+    {
+      "op": "unfused_norm256_grouped_qkv",
+      "projection": "Q",
+      "max_abs": 0.001774166287499046,
+      "rel_l2": 0.00020945252418976532,
+      "max_rel_err_floor": 0.09584139103904123
+    },
+    {
+      "op": "unfused_norm256_grouped_qkv",
+      "projection": "K",
+      "max_abs": 0.0013476189510375214,
+      "rel_l2": 0.00022009649138765786,
+      "max_rel_err_floor": 0.09233457645539923
+    },
+    {
+      "op": "unfused_norm256_grouped_qkv",
+      "projection": "V",
+      "max_abs": 0.0012169832086805776,
+      "rel_l2": 0.00021437215990387554,
+      "max_rel_err_floor": 0.0718625467123471
+    }
+  ],
+  "cross_tier_equality": {
+    "runs": 4,
+    "order": [
+      "tier_a_1",
+      "tier_b_1",
+      "tier_b_2",
+      "tier_a_2"
+    ],
+    "tensor_hashes_matched": 4,
+    "shared_output_fnv1a64_matched": "12/12",
+    "bit_checks_passed": {
+      "tier_a_1": "152/152",
+      "tier_b_1": "132/132",
+      "tier_b_2": "132/132",
+      "tier_a_2": "152/152"
+    }
+  },
+  "timing_caveat": "Every call reads the same weights, so part of them can remain in device cache; compare arms, do not read as cold layer cost.",
+  "profiling_caveat": "SYCL enable_profiling on NEO 40734.11 adds ~16-19 us/launch host timestamp overhead, which inflates multi-launch span when GPU completes faster than host submits. Compare burst_kernel_speedup alongside burst_speedup.",
+  "fused_vs_unfused_tier_a": {
+    "tier_a_1": [
+      {
+        "m": 1,
+        "baseline": "norm256+3_gemm",
+        "baseline_launches": 4,
+        "fused_launches": 1,
+        "single_speedup": 1.2377258181725461,
+        "single_kernel_speedup": 0.9907122913930926,
+        "burst_speedup": 1.0881196070539774,
+        "burst_kernel_speedup": 0.9784737971593876
+      },
+      {
+        "m": 4,
+        "baseline": "norm256+3_gemm",
+        "baseline_launches": 4,
+        "fused_launches": 1,
+        "single_speedup": 1.2755847761741363,
+        "single_kernel_speedup": 1.0279618618539959,
+        "burst_speedup": 1.1163297421619658,
+        "burst_kernel_speedup": 1.0183499136765077
+      },
+      {
+        "m": 5,
+        "baseline": "norm256+grouped_qkv",
+        "baseline_launches": 2,
+        "fused_launches": 1,
+        "single_speedup": 1.1218985074626866,
+        "single_kernel_speedup": 0.8967761194029851,
+        "burst_speedup": 0.8941148313261954,
+        "burst_kernel_speedup": 0.8918265653533917
+      },
+      {
+        "m": 8,
+        "baseline": "norm256+grouped_qkv",
+        "baseline_launches": 2,
+        "fused_launches": 1,
+        "single_speedup": 1.1662308646067345,
+        "single_kernel_speedup": 0.9347770043825728,
+        "burst_speedup": 0.9344457755939055,
+        "burst_kernel_speedup": 0.9324383077813249
+      }
+    ],
+    "tier_a_2": [
+      {
+        "m": 1,
+        "baseline": "norm256+3_gemm",
+        "baseline_launches": 4,
+        "fused_launches": 1,
+        "single_speedup": 1.2343968127490041,
+        "single_kernel_speedup": 0.9906996015936255,
+        "burst_speedup": 1.0924574081116456,
+        "burst_kernel_speedup": 0.9780426878757129
+      },
+      {
+        "m": 4,
+        "baseline": "norm256+3_gemm",
+        "baseline_launches": 4,
+        "fused_launches": 1,
+        "single_speedup": 1.2751932408218782,
+        "single_kernel_speedup": 1.0272302802809348,
+        "burst_speedup": 1.1183873719310846,
+        "burst_kernel_speedup": 1.0172828469168564
+      },
+      {
+        "m": 5,
+        "baseline": "norm256+grouped_qkv",
+        "baseline_launches": 2,
+        "fused_launches": 1,
+        "single_speedup": 1.1246917718034042,
+        "single_kernel_speedup": 0.9002417945464556,
+        "burst_speedup": 0.8923459829376978,
+        "burst_kernel_speedup": 0.8897688147209803
+      },
+      {
+        "m": 8,
+        "baseline": "norm256+grouped_qkv",
+        "baseline_launches": 2,
+        "fused_launches": 1,
+        "single_speedup": 1.1622078909295996,
+        "single_kernel_speedup": 0.9335965277948064,
+        "burst_speedup": 0.9362773244024243,
+        "burst_kernel_speedup": 0.9331706204354698
+      }
+    ],
+    "verdicts": {
+      "M=1": {
+        "baseline": "norm256+3_gemm",
+        "launches": "4->1",
+        "burst_span": "1.088-1.093x",
+        "burst_kernel_sum": "0.978x",
+        "verdict": "profiling_gap_mirage_unfused_faster_kernel_time"
+      },
+      "M=4": {
+        "baseline": "norm256+3_gemm",
+        "launches": "4->1",
+        "burst_span": "1.116-1.118x",
+        "burst_kernel_sum": "1.017-1.018x",
+        "verdict": "fused_wins_modest"
+      },
+      "M=5": {
+        "baseline": "norm256+grouped_qkv",
+        "launches": "2->1",
+        "burst_span": "0.892-0.894x",
+        "burst_kernel_sum": "0.890-0.892x",
+        "verdict": "unfused_wins_closed"
+      },
+      "M=8": {
+        "baseline": "norm256+grouped_qkv",
+        "launches": "2->1",
+        "burst_span": "0.934-0.936x",
+        "burst_kernel_sum": "0.932-0.933x",
+        "verdict": "unfused_wins_closed"
+      }
+    }
+  },
+  "runs": {
+    "tier_a_1": [
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_a",
+        "path": "gemm_q",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 53.2295,
+        "single_kernel_median_us": 53.2295,
+        "burst_span_median_us": 54.11875,
+        "burst_kernel_median_us": 53.76987
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm32",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 28.438,
+        "single_kernel_median_us": 28.438,
+        "burst_span_median_us": 28.586979999999997,
+        "burst_kernel_median_us": 28.467665
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm256",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 1.875,
+        "single_kernel_median_us": 1.875,
+        "burst_span_median_us": 20.579169999999998,
+        "burst_kernel_median_us": 1.7864350000000002
+      },
+      {
+        "op": "unfused_rms_norm_qkv",
+        "arm": "tier_a",
+        "path": "norm256+3_gemm",
+        "m": 1,
+        "launches_per_call": 4,
+        "single_span_median_us": 97.0835,
+        "single_kernel_median_us": 77.7085,
+        "burst_span_median_us": 86.771875,
+        "burst_kernel_median_us": 77.631705
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_a",
+        "path": "fused",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 78.437,
+        "single_kernel_median_us": 78.437,
+        "burst_span_median_us": 79.74479500000001,
+        "burst_kernel_median_us": 79.339585
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_a",
+        "path": "gemm_q",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.6355,
+        "single_kernel_median_us": 54.6355,
+        "burst_span_median_us": 55.447395,
+        "burst_kernel_median_us": 55.090145
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm32",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 29.375,
+        "single_kernel_median_us": 29.375,
+        "burst_span_median_us": 29.019270000000002,
+        "burst_kernel_median_us": 28.901515
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm256",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 1.875,
+        "single_kernel_median_us": 1.875,
+        "burst_span_median_us": 20.578645,
+        "burst_kernel_median_us": 1.844265
+      },
+      {
+        "op": "unfused_rms_norm_qkv",
+        "arm": "tier_a",
+        "path": "norm256+3_gemm",
+        "m": 4,
+        "launches_per_call": 4,
+        "single_span_median_us": 97.396,
+        "single_kernel_median_us": 78.489,
+        "burst_span_median_us": 86.45625,
+        "burst_kernel_median_us": 78.48185000000001
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_a",
+        "path": "fused",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 76.354,
+        "single_kernel_median_us": 76.354,
+        "burst_span_median_us": 77.446875,
+        "burst_kernel_median_us": 77.06766499999999
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_a",
+        "path": "gemm_q",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.5835,
+        "single_kernel_median_us": 54.5835,
+        "burst_span_median_us": 55.39427,
+        "burst_kernel_median_us": 55.015150000000006
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm32",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 30.313000000000002,
+        "single_kernel_median_us": 30.313000000000002,
+        "burst_span_median_us": 29.203645,
+        "burst_kernel_median_us": 29.083855
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm256",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 1.875,
+        "single_kernel_median_us": 1.875,
+        "burst_span_median_us": 20.586979999999997,
+        "burst_kernel_median_us": 1.821345
+      },
+      {
+        "op": "unfused_rms_norm_qkv",
+        "arm": "tier_a",
+        "path": "norm256+grouped_qkv",
+        "m": 5,
+        "launches_per_call": 2,
+        "single_span_median_us": 93.959,
+        "single_kernel_median_us": 75.105,
+        "burst_span_median_us": 76.565105,
+        "burst_kernel_median_us": 76.02038
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_a",
+        "path": "fused",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 83.75,
+        "single_kernel_median_us": 83.75,
+        "burst_span_median_us": 85.632295,
+        "burst_kernel_median_us": 85.241215
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_a",
+        "path": "gemm_q",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 55.104,
+        "single_kernel_median_us": 55.104,
+        "burst_span_median_us": 56.03906,
+        "burst_kernel_median_us": 55.665665
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm32",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 31.562,
+        "single_kernel_median_us": 31.562,
+        "burst_span_median_us": 29.339585000000003,
+        "burst_kernel_median_us": 29.221865
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm256",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 1.875,
+        "single_kernel_median_us": 1.875,
+        "burst_span_median_us": 20.563025000000003,
+        "burst_kernel_median_us": 1.8515800000000002
+      },
+      {
+        "op": "unfused_rms_norm_qkv",
+        "arm": "tier_a",
+        "path": "norm256+grouped_qkv",
+        "m": 8,
+        "launches_per_call": 2,
+        "single_span_median_us": 95,
+        "single_kernel_median_us": 76.146,
+        "burst_span_median_us": 77.553645,
+        "burst_kernel_median_us": 77.01408
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_a",
+        "path": "fused",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 81.459,
+        "single_kernel_median_us": 81.459,
+        "burst_span_median_us": 82.99427,
+        "burst_kernel_median_us": 82.59429
+      }
+    ],
+    "tier_b_1": [
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_imm",
+        "path": "gemm_q",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.0625,
+        "single_kernel_median_us": 54.0625,
+        "burst_span_median_us": 54.665625,
+        "burst_kernel_median_us": 54.22968750000001
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_imm",
+        "path": "fused",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 80.3125,
+        "single_kernel_median_us": 80.3125,
+        "burst_span_median_us": 81.48541666666667,
+        "burst_kernel_median_us": 81.04635416666666
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_reg",
+        "path": "gemm_q",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 53.854166666666664,
+        "single_kernel_median_us": 53.854166666666664,
+        "burst_span_median_us": 54.703125,
+        "burst_kernel_median_us": 54.21458333333332
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_reg",
+        "path": "fused",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 81.25,
+        "single_kernel_median_us": 81.25,
+        "burst_span_median_us": 81.80520833333333,
+        "burst_kernel_median_us": 81.36197916666669
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_imm",
+        "path": "gemm_q",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.791666666666664,
+        "single_kernel_median_us": 54.791666666666664,
+        "burst_span_median_us": 55.6109375,
+        "burst_kernel_median_us": 55.1848958333333
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_imm",
+        "path": "fused",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 77.1875,
+        "single_kernel_median_us": 77.1875,
+        "burst_span_median_us": 78.38177083333333,
+        "burst_kernel_median_us": 77.9270833333334
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_reg",
+        "path": "gemm_q",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.791666666666664,
+        "single_kernel_median_us": 54.791666666666664,
+        "burst_span_median_us": 55.69375,
+        "burst_kernel_median_us": 55.24479166666662
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_reg",
+        "path": "fused",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 77.91666666666667,
+        "single_kernel_median_us": 77.91666666666667,
+        "burst_span_median_us": 78.57239583333333,
+        "burst_kernel_median_us": 78.12083333333335
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_imm",
+        "path": "gemm_q",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 55.15625,
+        "single_kernel_median_us": 55.15625,
+        "burst_span_median_us": 56.0140625,
+        "burst_kernel_median_us": 55.57031249999998
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_imm",
+        "path": "fused",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 88.125,
+        "single_kernel_median_us": 88.125,
+        "burst_span_median_us": 89.02291666666666,
+        "burst_kernel_median_us": 88.56093750000002
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_reg",
+        "path": "gemm_q",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 55.15625,
+        "single_kernel_median_us": 55.15625,
+        "burst_span_median_us": 55.784375,
+        "burst_kernel_median_us": 55.32968749999999
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_reg",
+        "path": "fused",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 88.28125,
+        "single_kernel_median_us": 88.28125,
+        "burst_span_median_us": 89.14583333333334,
+        "burst_kernel_median_us": 88.68854166666664
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_imm",
+        "path": "gemm_q",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 56.145833333333336,
+        "single_kernel_median_us": 56.145833333333336,
+        "burst_span_median_us": 57.0921875,
+        "burst_kernel_median_us": 56.65260416666669
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_imm",
+        "path": "fused",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 83.4375,
+        "single_kernel_median_us": 83.4375,
+        "burst_span_median_us": 84.8515625,
+        "burst_kernel_median_us": 84.37708333333335
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_reg",
+        "path": "gemm_q",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 56.145833333333336,
+        "single_kernel_median_us": 56.145833333333336,
+        "burst_span_median_us": 56.79270833333333,
+        "burst_kernel_median_us": 56.32291666666665
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_reg",
+        "path": "fused",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 85.10416666666667,
+        "single_kernel_median_us": 85.10416666666667,
+        "burst_span_median_us": 84.89270833333335,
+        "burst_kernel_median_us": 84.43124999999995
+      }
+    ],
+    "tier_b_2": [
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_imm",
+        "path": "gemm_q",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 53.958333333333336,
+        "single_kernel_median_us": 53.958333333333336,
+        "burst_span_median_us": 54.58229166666667,
+        "burst_kernel_median_us": 54.15208333333333
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_imm",
+        "path": "fused",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 80.3125,
+        "single_kernel_median_us": 80.3125,
+        "burst_span_median_us": 81.5296875,
+        "burst_kernel_median_us": 81.08541666666667
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_reg",
+        "path": "gemm_q",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 53.958333333333336,
+        "single_kernel_median_us": 53.958333333333336,
+        "burst_span_median_us": 54.721875,
+        "burst_kernel_median_us": 54.28802083333334
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_reg",
+        "path": "fused",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 81.45833333333333,
+        "single_kernel_median_us": 81.45833333333333,
+        "burst_span_median_us": 81.89322916666667,
+        "burst_kernel_median_us": 81.45364583333338
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_imm",
+        "path": "gemm_q",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.791666666666664,
+        "single_kernel_median_us": 54.791666666666664,
+        "burst_span_median_us": 55.62604166666667,
+        "burst_kernel_median_us": 55.17604166666664
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_imm",
+        "path": "fused",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 77.23958333333334,
+        "single_kernel_median_us": 77.23958333333334,
+        "burst_span_median_us": 78.371875,
+        "burst_kernel_median_us": 77.91770833333331
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_reg",
+        "path": "gemm_q",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.895833333333336,
+        "single_kernel_median_us": 54.895833333333336,
+        "burst_span_median_us": 55.62760416666667,
+        "burst_kernel_median_us": 55.18489583333335
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_reg",
+        "path": "fused",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 77.8125,
+        "single_kernel_median_us": 77.8125,
+        "burst_span_median_us": 78.540625,
+        "burst_kernel_median_us": 78.09062499999997
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_imm",
+        "path": "gemm_q",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 55.104166666666664,
+        "single_kernel_median_us": 55.104166666666664,
+        "burst_span_median_us": 56.03020833333333,
+        "burst_kernel_median_us": 55.595833333333346
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_imm",
+        "path": "fused",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 88.38541666666666,
+        "single_kernel_median_us": 88.38541666666666,
+        "burst_span_median_us": 89.2765625,
+        "burst_kernel_median_us": 88.81406250000002
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_reg",
+        "path": "gemm_q",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 55.104166666666664,
+        "single_kernel_median_us": 55.104166666666664,
+        "burst_span_median_us": 55.8921875,
+        "burst_kernel_median_us": 55.4375
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_reg",
+        "path": "fused",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 88.69791666666666,
+        "single_kernel_median_us": 88.69791666666666,
+        "burst_span_median_us": 89.22083333333335,
+        "burst_kernel_median_us": 88.76041666666664
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_imm",
+        "path": "gemm_q",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 56.145833333333336,
+        "single_kernel_median_us": 56.145833333333336,
+        "burst_span_median_us": 57.08541666666667,
+        "burst_kernel_median_us": 56.64479166666665
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_imm",
+        "path": "fused",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 83.54166666666667,
+        "single_kernel_median_us": 83.54166666666667,
+        "burst_span_median_us": 85.0015625,
+        "burst_kernel_median_us": 84.5296875
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_b_reg",
+        "path": "gemm_q",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 56.145833333333336,
+        "single_kernel_median_us": 56.145833333333336,
+        "burst_span_median_us": 56.83177083333333,
+        "burst_kernel_median_us": 56.36718749999998
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_b_reg",
+        "path": "fused",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 85.05208333333334,
+        "single_kernel_median_us": 85.05208333333334,
+        "burst_span_median_us": 85.0078125,
+        "burst_kernel_median_us": 84.54374999999996
+      }
+    ],
+    "tier_a_2": [
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_a",
+        "path": "gemm_q",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 53.229,
+        "single_kernel_median_us": 53.229,
+        "burst_span_median_us": 54.166145,
+        "burst_kernel_median_us": 53.804635
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm32",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 28.646,
+        "single_kernel_median_us": 28.646,
+        "burst_span_median_us": 28.586460000000002,
+        "burst_kernel_median_us": 28.46717
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm256",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 1.7710000000000001,
+        "single_kernel_median_us": 1.7710000000000001,
+        "burst_span_median_us": 20.576565000000002,
+        "burst_kernel_median_us": 1.7833350000000001
+      },
+      {
+        "op": "unfused_rms_norm_qkv",
+        "arm": "tier_a",
+        "path": "norm256+3_gemm",
+        "m": 1,
+        "launches_per_call": 4,
+        "single_span_median_us": 96.82300000000001,
+        "single_kernel_median_us": 77.708,
+        "burst_span_median_us": 87.12916999999999,
+        "burst_kernel_median_us": 77.629615
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_a",
+        "path": "fused",
+        "m": 1,
+        "launches_per_call": 1,
+        "single_span_median_us": 78.4375,
+        "single_kernel_median_us": 78.4375,
+        "burst_span_median_us": 79.75520999999999,
+        "burst_kernel_median_us": 79.37242
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_a",
+        "path": "gemm_q",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.687,
+        "single_kernel_median_us": 54.687,
+        "burst_span_median_us": 55.496875,
+        "burst_kernel_median_us": 55.146365
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm32",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 29.5835,
+        "single_kernel_median_us": 29.5835,
+        "burst_span_median_us": 29.01875,
+        "burst_kernel_median_us": 28.898465
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm256",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 1.875,
+        "single_kernel_median_us": 1.875,
+        "burst_span_median_us": 20.58542,
+        "burst_kernel_median_us": 1.84478
+      },
+      {
+        "op": "unfused_rms_norm_qkv",
+        "arm": "tier_a",
+        "path": "norm256+3_gemm",
+        "m": 4,
+        "launches_per_call": 4,
+        "single_span_median_us": 97.5,
+        "single_kernel_median_us": 78.541,
+        "burst_span_median_us": 86.679685,
+        "burst_kernel_median_us": 78.481215
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_a",
+        "path": "fused",
+        "m": 4,
+        "launches_per_call": 1,
+        "single_span_median_us": 76.459,
+        "single_kernel_median_us": 76.459,
+        "burst_span_median_us": 77.50417,
+        "burst_kernel_median_us": 77.14788
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_a",
+        "path": "gemm_q",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 54.479,
+        "single_kernel_median_us": 54.479,
+        "burst_span_median_us": 55.420835,
+        "burst_kernel_median_us": 55.04897
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm32",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 30.834,
+        "single_kernel_median_us": 30.834,
+        "burst_span_median_us": 29.203645,
+        "burst_kernel_median_us": 29.08438
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm256",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 1.875,
+        "single_kernel_median_us": 1.875,
+        "burst_span_median_us": 20.60781,
+        "burst_kernel_median_us": 1.820335
+      },
+      {
+        "op": "unfused_rms_norm_qkv",
+        "arm": "tier_a",
+        "path": "norm256+grouped_qkv",
+        "m": 5,
+        "launches_per_call": 2,
+        "single_span_median_us": 93.959,
+        "single_kernel_median_us": 75.208,
+        "burst_span_median_us": 76.569795,
+        "burst_kernel_median_us": 76.01311000000001
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_a",
+        "path": "fused",
+        "m": 5,
+        "launches_per_call": 1,
+        "single_span_median_us": 83.542,
+        "single_kernel_median_us": 83.542,
+        "burst_span_median_us": 85.807295,
+        "burst_kernel_median_us": 85.43018000000001
+      },
+      {
+        "op": "q8_planar_gemm",
+        "arm": "tier_a",
+        "path": "gemm_q",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 55.208,
+        "single_kernel_median_us": 55.208,
+        "burst_span_median_us": 56.04167,
+        "burst_kernel_median_us": 55.667655
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm32",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 31.5625,
+        "single_kernel_median_us": 31.5625,
+        "burst_span_median_us": 29.340625,
+        "burst_kernel_median_us": 29.223955
+      },
+      {
+        "op": "rms_norm",
+        "arm": "tier_a",
+        "path": "norm256",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 1.875,
+        "single_kernel_median_us": 1.875,
+        "burst_span_median_us": 20.575525000000003,
+        "burst_kernel_median_us": 1.8479249999999998
+      },
+      {
+        "op": "unfused_rms_norm_qkv",
+        "arm": "tier_a",
+        "path": "norm256+grouped_qkv",
+        "m": 8,
+        "launches_per_call": 2,
+        "single_span_median_us": 94.792,
+        "single_kernel_median_us": 76.146,
+        "burst_span_median_us": 77.65104000000001,
+        "burst_kernel_median_us": 77.05264
+      },
+      {
+        "op": "rms_norm_q8_planar_qkv",
+        "arm": "tier_a",
+        "path": "fused",
+        "m": 8,
+        "launches_per_call": 1,
+        "single_span_median_us": 81.562,
+        "single_kernel_median_us": 81.562,
+        "burst_span_median_us": 82.93594000000002,
+        "burst_kernel_median_us": 82.570795
+      }
+    ]
+  },
+  "vulkan_rival_p": {
+    "p_method_status": "PASS",
+    "p_method_receipt": "results/ikc-vulkan-b70-steve-b70s.json",
+    "rival": "llama.cpp b13808 (3e9bf4a132b4) build-vulkan KHR_coopmat",
+    "rival_receipt": "results/ikc-phase4-llamacpp-baseline-steve-b70s.json",
+    "rival_q8_0_n8_tflops": 1.83,
+    "ikc_vulkan_vec_shader_tflops": 0.176,
+    "status": "unmet_native_fallback",
+    "note": "Methodology shader q8_planar_gemm_vec does not use KHR_coopmat; rival P against frozen llama.cpp b13808 Vulkan is honestly reported unmet / native_fallback pending a coopmat shader or owner waiver."
+  },
+  "oracles_updated": [
+    {
+      "oracle_id": "q8_planar_gemm_fp16_dpas_v0",
+      "status": "experimental",
+      "lossless": false,
+      "rel_l2_bound": 0.0005,
+      "max_abs_bound": 0.003,
+      "task_gate_id": "q8_planar_gemm_real_weight_tasks_v0",
+      "task_gate_status": "proposed_unpassed"
+    },
+    {
+      "oracle_id": "rms_norm_q8_planar_qkv_fp16_dpas_v0",
+      "status": "experimental",
+      "lossless": false,
+      "rel_l2_bound": 0.0005,
+      "max_abs_bound": 0.003,
+      "task_gate_id": "rms_norm_q8_planar_qkv_real_weight_tasks_v0",
+      "task_gate_status": "proposed_unpassed"
+    }
+  ]
+}

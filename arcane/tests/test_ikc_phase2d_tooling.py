@@ -920,10 +920,13 @@ class RegistryOracleAndManifestTests(unittest.TestCase):
             self.assertIn(oid, self.oracles)
         for oid in ARITHMETIC_15_IDS:
             o = self.oracles[oid]
-            self.assertEqual(o.get("error_bound_status"), UNMEASURED, oid)
+            if oid == "q8_planar_gemm_fp16_dpas_v0":
+                self.assertEqual(o.get("error_bound_status"), "measured_on_qwen35_9b_q8_0_blk3", oid)
+            else:
+                self.assertEqual(o.get("error_bound_status"), UNMEASURED, oid)
+                for key in BOUNDS_KEYS:
+                    self.assertNotIn(key, o, f"{oid} must omit {key} (no placeholder or null numeric bound)")
             self.assertNotEqual(o.get("bounds_status"), "declared_unverified_no_gpu_in_wave73d1", oid)
-            for key in BOUNDS_KEYS:
-                self.assertNotIn(key, o, f"{oid} must omit {key} (no placeholder or null numeric bound)")
             self.assertIs(o["lossless"], False, oid)
             self.assertIs(o["called_lossless"], False, oid)
             self.assertEqual(o["status"], "experimental", oid)
@@ -976,11 +979,16 @@ class RegistryOracleAndManifestTests(unittest.TestCase):
         self.assertNotIn("q8_planar_gemm_dpas_bounded_v0", self.oracles)
         o = self.oracles["q8_planar_gemm_fp16_dpas_v0"]
         self.assertEqual(o["mode"], "BOUNDED")
+        self.assertEqual(o["status"], "experimental")
         self.assertIs(o["lossless"], False)
         self.assertIs(o["called_lossless"], False)
-        self.assertEqual(o["error_bound_status"], UNMEASURED)
-        for key in BOUNDS_KEYS:
-            self.assertNotIn(key, o)
+        self.assertEqual(o["error_bound_status"], "measured_on_qwen35_9b_q8_0_blk3")
+        self.assertEqual(o["rel_l2"], o["rel_l2_bound"])
+        self.assertEqual(o["max_abs"], o["max_abs_bound"])
+        self.assertEqual(o["task_gate_id"], "q8_planar_gemm_real_weight_tasks_v0")
+        self.assertIn("Q", o["measured_max_over_domains"])
+        self.assertIn("K", o["measured_max_over_domains"])
+        self.assertIn("V", o["measured_max_over_domains"])
         self.assertIn("FP64", o["reference_spec"])
         self.assertIn("65504", o["reference_spec"])
         self.assertIn("FP16", o["reference_spec"])
@@ -990,6 +998,17 @@ class RegistryOracleAndManifestTests(unittest.TestCase):
             and b["symbol"] == "launch_q8p_dpas_m8"
             for b in bindings
         ))
+        fused = self.oracles["rms_norm_q8_planar_qkv_fp16_dpas_v0"]
+        self.assertEqual(fused["mode"], "BOUNDED")
+        self.assertEqual(fused["status"], "experimental")
+        self.assertIs(fused["lossless"], False)
+        self.assertIs(fused["called_lossless"], False)
+        self.assertEqual(fused["error_bound_status"], "measured_on_qwen35_9b_q8_0_blk3")
+        self.assertEqual(fused["rel_l2"], fused["rel_l2_bound"])
+        self.assertEqual(fused["max_abs"], fused["max_abs_bound"])
+        self.assertEqual(fused["task_gate_id"], "rms_norm_q8_planar_qkv_real_weight_tasks_v0")
+        for proj in ("Q", "K", "V"):
+            self.assertIn(proj, fused["measured_max_over_domains"])
         q8_manifest_text = (REG_DIR / "q8_0_planar_g0_manifest.json").read_text(encoding="utf-8")
         self.assertIn("q8_planar_gemm_fp16_dpas_v0", q8_manifest_text)
         self.assertNotIn("q8_planar_gemm_dpas_bounded_v0", q8_manifest_text)

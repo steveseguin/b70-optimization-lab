@@ -1,5 +1,14 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-IKC2A — Phase 3 Real-Weight Qualification (`4`-Process Tier A/B/B/A, `12/12` Bit-Exact `output_fnv1a64`, `0` Spills, Both `BOUNDED` Oracles Measured, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=task-26120 kimi=task-26121 carbon=61f4664e astra=task-26148
+  - playbook: updated(playbook/ANTI-PATTERNS.md)
+  - **Live Card-0 (`0000:43:00.0`, `Qwen3.5-9B-Q8_0.gguf` `blk.3.{q,k,v,attn_norm}`, `B70_PROF=0`, `-Werror`):** `tier_a_1 → tier_b_1 → tier_b_2 → tier_a_2` all `PASS` (`152/152` & `132/132` bit checks covering full `M=1..8` + shortlist `N=512`), automated cross-tier gate **`4 runs, 4 tensor hashes, 12/12 bit-exact output_fnv1a64`**, `all48.zebin` (`48` kernels) & Tier A `spills=0, priv=0, tb=0`, `TOTAL_NEW_GPU_FAULTS=0`. Core diff vs `2afd494a60` empty.
+  - **Measured Bounds & Oracles (`oracles_v0.json`, both `experimental`, `lossless: false`):** `q8_planar_gemm_fp16_dpas_v0` (`Q/K/V` worst `max_abs=1.800e-3`, `rel_l2=2.154e-4`) and `rms_norm_q8_planar_qkv_fp16_dpas_v0` (`Q/K/V` worst `max_abs=1.774e-3`, `rel_l2=2.154e-4`), both capped at `rel_l2<=5e-4, max_abs<=3e-3` pending proposed unpassed model task gates.
+  - **Tier B vs A Parity (`q8_planar_gemm` Q, 2-proc mean `burst_span`):** `M=1` `54.14` vs `54.62/54.71`, `M=4` `55.47` vs `55.62/55.66`, `M=5` `55.41` vs `56.02/55.84`, `M=8` `56.04` vs `57.09/56.81 µs` (`0.3–1.9%`).
+  - **§3.2 Fused QKV Verdict (both `burst_span` & `burst_kernel_sum`):** `M=1` (`norm256+3_gemm`, `4→1`) `burst_span=1.088–1.093×` **but `burst_kernel_sum=0.978×`** (NEO `40734.11` `enable_profiling` gap mirage on `norm256`: `1.8 µs` kernel vs `20.6 µs` span); `M=4` `burst_k=1.017–1.018×` (`burst_span=1.116–1.118×`, modest fused win); `M=5,8` (`norm256+grouped_qkv`, `2→1`) `burst_k=0.890–0.892× / 0.932–0.933×` (**closed for `M=5..8`**).
+  - **Honest Gaps:** Vulkan rival `P` vs `llama.cpp b13808` (`KHR_coopmat`, `1.83 TF`) unmet/`native_fallback` (`P-method` PASS at `0.176 TF`). `ocloc 26.22` N/N+1 pending (only `26.44.40734.11` on host). **Receipts:** [`results/ikc-phase3-qual-steve-b70s.md`](results/ikc-phase3-qual-steve-b70s.md), [`results/ikc-phase3-qual-steve-b70s.json`](results/ikc-phase3-qual-steve-b70s.json).
+
 - Dec 29 (UTC) **Wave-IKC1E — Pinned External `llama.cpp b13808` (`3e9bf4a132b4`) SYCL + Vulkan Baselines on `steve-b70s` (`Qwen3.5-9B-Q8_0` `63.05 tok/s` / `pp512 3,419 tok/s`, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=none kimi=none astra=none carbon=none *(external baseline run; `IKC2A` next uses full rotation)*
   - playbook: no-change(external pinned llama.cpp b13808 baseline capture for Phase 3 Vulkan rival P and Phase 4 SYCL adapter; zero Arcane kernel edits)
