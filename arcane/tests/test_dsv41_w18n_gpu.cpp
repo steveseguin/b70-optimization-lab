@@ -1,6 +1,7 @@
 // Wave-18N standalone Card 5 checks. Use Arcane's include paths, C++20, -O2 -fsycl
 // -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt.
 // Run with ONEAPI_DEVICE_SELECTOR=level_zero:5. Timings are operator diagnostics.
+#include "device.hpp"
 #include "dispatch_m.hpp"
 #include "xe2_dsv41_attn.hpp"
 #include "xe2_gemv.hpp"
@@ -160,7 +161,7 @@ void test_q8p(sycl::queue& q, std::mt19937& rng, int N, int K) {
             if (!fast) {
                 launch_gemm(q, GGML_Q8_0_P, weights.p, x.p, y.p, N, K, M, nullptr, false, false, false, false);
             } else if (M <= 32 && N <= 5120) {
-                check(q8p_dpas::launch_q8p_dpas_m8(q, GGML_Q8_0_P, weights.p, x.p, y.p, N, K, M, nullptr, false, N),
+                check(q8p_dpas::launch_q8p_dpas_m8(q, GGML_Q8_0_P, weights.p, x.p, y.p, N, K, M, nullptr, false, N, ::b70::prof_emit),
                       "Q8P M8 declined");
             } else {
                 launch_gemm_normed_xmx(q, GGML_Q8_0_P, weights.p, x.p, y.p, N, K, M, false, nullptr, false, true);

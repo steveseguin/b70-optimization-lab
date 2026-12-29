@@ -33,7 +33,7 @@ MOE_HEADER = MODELS / "deepseek41_lossless_moe_pf_fast.hpp"
 MLA_HEADER = MODELS / "deepseek41_mla_int8_fast.hpp"
 GRAPH_HEADER = MODELS / "deepseek41_graph.hpp"
 HC_HEADER = ROOT / "arcane" / "include" / "runtime" / "xe2_host_cache.hpp"
-GGUF_HEADER = ROOT / "arcane" / "include" / "loaders" / "gguf.hpp"
+GGUF_HEADER = ROOT / "arcane" / "include" / "loaders" / "ggml_types.hpp"
 
 GRAPH_REPO = "arcane/src/models/deepseek41_graph.hpp"
 MOE_REPO = "arcane/src/models/deepseek41_lossless_moe_pf_fast.hpp"
@@ -164,7 +164,7 @@ class DeepSeek41W34CpuTests(unittest.TestCase):
 
         gguf_src = GGUF_HEADER.read_text(encoding="utf-8")
         self.assertIsNotNone(re.search(r"\bGGML_IQ2_XS\s*=\s*17\b", gguf_src),
-                             "GGML_IQ2_XS == 17 in gguf.hpp")
+                             "GGML_IQ2_XS == 17 in ggml_types.hpp")
         print("W34 hygiene guards & supported_block() compat PASS", flush=True)
 
     def test_host_cache_key_zero_new_bits(self) -> None:

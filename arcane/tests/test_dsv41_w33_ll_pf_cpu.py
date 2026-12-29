@@ -36,7 +36,7 @@ SLICE_HEADER = MODELS / "deepseek41_lossless_prefill_slice.hpp"
 PF_BASE_HEADER = MODELS / "deepseek41_lossless_pf_fast.hpp"
 GRAPH_HEADER = MODELS / "deepseek41_graph.hpp"
 HC_HEADER = ROOT / "arcane" / "include" / "runtime" / "xe2_host_cache.hpp"
-GGUF_HEADER = ROOT / "arcane" / "include" / "loaders" / "gguf.hpp"
+GGUF_HEADER = ROOT / "arcane" / "include" / "loaders" / "ggml_types.hpp"
 
 GRAPH_REPO = "arcane/src/models/deepseek41_graph.hpp"
 HC_REPO = "arcane/include/runtime/xe2_host_cache.hpp"
@@ -85,7 +85,7 @@ CPP_SIMULATION = r'''
 #include <string_view>
 #include <vector>
 
-// GGML type IDs mirrored from arcane/include/loaders/gguf.hpp (checked against gguf.hpp in Python).
+// GGML type IDs mirrored from arcane/include/loaders/ggml_types.hpp (checked against ggml_types.hpp in Python).
 enum GgmlType : uint32_t {
     GGML_Q5_K = 13,
     GGML_Q6_K = 14,
@@ -586,7 +586,7 @@ class DeepSeek41W33LlPfCpuTests(unittest.TestCase):
         for name, val in (("GGML_Q5_K", 13), ("GGML_Q6_K", 14), ("GGML_IQ2_XXS", 16), ("GGML_IQ2_XS", 17),
                           ("GGML_IQ3_XXS", 18), ("GGML_IQ1_S", 19), ("GGML_IQ2_S", 22), ("GGML_IQ1_M", 29)):
             self.assertIsNotNone(re.search(rf"\b{name}\s*=\s*{val}\b", gguf_src),
-                                 f"{name} == {val} in gguf.hpp matches C++ simulation enum")
+                                 f"{name} == {val} in ggml_types.hpp matches C++ simulation enum")
         print("W33 baseline anchors & GGML IDs PASS", flush=True)
 
     def test_cpp_asan_ubsan_simulation(self) -> None:

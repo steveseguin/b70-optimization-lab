@@ -38,6 +38,7 @@ template <class T> constexpr T* head_lanes_for(T* scratch, size_t capacity, int 
 
 #ifndef B70_SHARED_HOST_ONLY
 #include "gguf.hpp"
+#include "device.hpp"
 #include "xe2_nvfp4.hpp"
 #include "xe2_depth_mix.hpp"
 #include "xe2_swa_relpe.hpp"
@@ -3284,7 +3285,7 @@ inline void direct_project(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *
                            float beta, float lb, int task_limit = 0, int row_group_limit = 0) {
     if (M < 1 || M > 32 || !W || !in || !out) throw std::invalid_argument("Inkling direct tail rows");
     const int tiles = M <= 8 ? M * 8 : nvfp4::max_tiles_for(M, 8, 128);
-    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q, ws, in, size_t(cols), Gate ? 8 : 1, M, cols, tiles);
+    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q, ws, in, size_t(cols), Gate ? 8 : 1, M, cols, tiles, ::b70::prof_emit);
     const int tasks = (M > 8 ? 2 : 1) * tiles;
     const int groups = rows / 16 / (Gate ? 1 : 4);
     const int task_n = task_limit > 0 ? sycl::min(tasks, task_limit) : tasks;
@@ -3400,7 +3401,7 @@ inline void prompt_project(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *
                            const float *sums, const float *esc, float *out, int m,
                            int rows, int cols, float beta, float lb) {
     const int mt = nvfp4::max_tiles_for(m,8,128);
-    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q,ws,in,cols,Gate ? 8 : 1,m,cols,mt);
+    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q,ws,in,cols,Gate ? 8 : 1,m,cols,mt, ::b70::prof_emit);
     const size_t blocks = rows/(Gate ? 64 : 128);
     prof_emit(q.submit([&](sycl::handler &h) {
         sycl::local_accessor<float,1> gates(Gate ? 4*8*16 : 1,h);
@@ -3516,7 +3517,7 @@ struct PairedPromptTail :dense_detail::KernelProperties {
 template<bool Gate,int T>
 inline void pair_project(sycl::queue&q,nvfp4::Workspace&ws,const uint8_t*w,const float*in,const float*sums,const float*esc,float*out,int m,float beta,float lb){
     int mt=nvfp4::max_tiles_for(m,8,128);constexpr int cols=Gate?2304:1152,rows=Gate?1152:2304;
-    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q,ws,in,cols,Gate?8:1,m,cols,mt);
+    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q,ws,in,cols,Gate?8:1,m,cols,mt, ::b70::prof_emit);
     constexpr size_t groups=rows/(Gate?64:128),wg=256;
     prof_emit(q.submit([&](sycl::handler&h){
         sycl::local_accessor<float,1> gates(Gate?8*16*16:1,h);
@@ -3561,7 +3562,7 @@ template<bool Gate, int T>
 inline void check_project(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *W, const float *in, const float *sums,
                           const float *esc, float *out, int M, int rows, int cols, float beta, float lb) {
     const int tiles = M * 8;   // a token routes to an expert at most once: one tile per distinct expert
-    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q, ws, in, size_t(cols), Gate ? 8 : 1, M, cols, tiles);
+    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q, ws, in, size_t(cols), Gate ? 8 : 1, M, cols, tiles, ::b70::prof_emit);
     const int segments = (cols + 255) / 256;
     const size_t wg = 16u * segments * (Gate ? 2 : 1);
     prof_emit(q.submit([&](sycl::handler &cgh) {
@@ -3578,7 +3579,7 @@ inline void wide_project(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *W,
                          float beta, float lb) {
     if (M <= 8 || M > 32) throw std::invalid_argument("Inkling wide tail rows");
     const int tiles = nvfp4::max_tiles_for(M, 8, 128);
-    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q, ws, in, size_t(cols), Gate ? 8 : 1, M, cols, tiles);
+    nvfp4::detail::launch_split<nvfp4::detail::ROWS_TILES>(q, ws, in, size_t(cols), Gate ? 8 : 1, M, cols, tiles, ::b70::prof_emit);
     const int segments = (cols + 255) / 256;
     const size_t wg = 16u * segments * (Gate ? 2 : 1);
     prof_emit(q.submit([&](sycl::handler &cgh) {
@@ -4191,7 +4192,7 @@ struct RouteOffsets : dense_detail::KernelProperties {
 
 inline void group_routes(sycl::queue& q,nvfp4::Workspace& ws,const int32_t* ids,int m,int32_t* offsets) {
     if (m < 9 || !offsets) {
-        nvfp4::detail::launch_group(q,ws,ids,m*8,0,128);
+        nvfp4::detail::launch_group(q,ws,ids,m*8,0,128, ::b70::prof_emit);
         return;
     }
     int blocks=(m*8+255)/256;
@@ -4276,20 +4277,20 @@ inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t 
     if (m <= 32 && gu_raw && dn_raw) {
         // grids bounded by this step's tiles (mt, as the input split above), not the workspace capacity
         launch_wide_full_raw<KIND_GATEUP>(q, ws, reinterpret_cast<const uint32_t*>(gu), gu_raw,
-                                          ff, e, ws.parts, grouped_hidden, nullptr, gs, mt);
+                                          ff, e, ws.parts, grouped_hidden, nullptr, gs, mt, 4.0f, 25.0f, ::b70::prof_emit);
         launch_wide_full_raw<KIND_PLAIN>(q, ws, reinterpret_cast<const uint32_t*>(dn), dn_raw,
-                                         e, ff, grouped_hidden, nullptr, ws.y, nullptr, mt);
+                                         e, ff, grouped_hidden, nullptr, ws.y, nullptr, mt, 4.0f, 25.0f, ::b70::prof_emit);
     } else if (m <= 32) {
         // Wide batches average only a few slots per expert. Pick DPAS 1/2/4/8 from each tile's live count and skip
         // the second RC8 half when it is empty; the partial layout and ascending segment folds are unchanged.
         ProdK<8,2,KIND_GATEUP,ROWS_TILES,1,1,0,true,true> gate;
         bind(gate, gu, 2*ff, e);
         gate.nout = ff; gate.P = ws.parts; gate.Hp = grouped_hidden; gate.escale = gs;
-        launch_prod(q,gate,mt,ff/16);
+        launch_prod(q,gate,mt,ff/16, ::b70::prof_emit);
         ProdK<8,2,KIND_PLAIN,ROWS_TILES,1,1,0,true,true> down;
         bind(down, dn, e, ff);
         down.nout = e; down.P = grouped_hidden; down.Y = ws.y; down.ldy = e;
-        launch_prod(q,down,mt,e/16);
+        launch_prod(q,down,mt,e/16, ::b70::prof_emit);
     } else if (m >= 512 && gu_raw && dn_raw) {
         const int max_super = (m*k)/64 + nexp;
         // During prefill, the small-M hidden parts are available for the plan.
@@ -4304,11 +4305,11 @@ inline void compact_prefill(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t 
         compact_prefill_detail::GateTile gate;
         bind(gate, gu, 2*ff, e);
         gate.nout = ff; gate.P = ws.parts; gate.Hp = grouped_hidden; gate.escale = gs;
-        launch_prod(q,gate,mt,ff/16);
+        launch_prod(q,gate,mt,ff/16, ::b70::prof_emit);
         ProdK<8,2,KIND_PLAIN,ROWS_TILES,1,1,0,true> down;
         bind(down, dn, e, ff);
         down.nout = e; down.P = grouped_hidden; down.Y = ws.y; down.ldy = e;
-        launch_prod(q,down,mt,e/16);
+        launch_prod(q,down,mt,e/16, ::b70::prof_emit);
     }
     if (skip_combine) return;  // exact TP exchanges the unweighted slot rows in ws.y
     CombineK combine;
@@ -4528,9 +4529,9 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
     if (ws.max_tiles < nvfp4::max_tiles_for(M, 8, 128)) throw std::invalid_argument("Inkling expert workspace capacity");
     if (gt == GGML_NVFP4 && dt == GGML_NVFP4) {
         nvfp4::launch_nvfp4_moe_gate_up_act(q, &ws, reinterpret_cast<const uint32_t*>(gu), X,
-            ids, gs, H, M, 8, FF, E, {nvfp4::Act::SITU, beta, lb}, 0, 128, false, format);
+            ids, gs, H, M, 8, FF, E, {nvfp4::Act::SITU, beta, lb}, 0, 128, false, format, nullptr, false, ::b70::prof_emit);
         nvfp4::launch_nvfp4_moe_down_reduce(q, &ws, reinterpret_cast<const uint32_t*>(dn), H,
-            ids, wt, ds, out, M, 8, E, FF, false, 0, 128, true, format, write_y, nullptr, skip_combine);
+            ids, wt, ds, out, M, 8, E, FF, false, 0, 128, true, format, write_y, nullptr, skip_combine, ::b70::prof_emit);
         return;
     }
     if (!(gt == GGML_Q4_K || gt == GGML_Q5_K || gt == GGML_IQ4_XS) || !(dt == GGML_Q5_0 || dt == GGML_IQ4_NL))
@@ -4549,7 +4550,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
     };
     if (M == 1) run.template operator()<1>();
     else if (M <= 8) {
-        nvfp4::detail::launch_group(q,ws,ids,M*8,0,128);
+        nvfp4::detail::launch_group(q,ws,ids,M*8,0,128, ::b70::prof_emit);
         using namespace expert_fast_detail;
         if (gt == GGML_IQ4_XS) check_project<true,GGML_IQ4_XS>(q,ws,gu,X,nullptr,gs,H,M,FF,E,beta,lb);
         else if (gt == GGML_Q5_K) check_project<true,GGML_Q5_K>(q,ws,gu,X,ws.y,gs,H,M,FF,E,beta,lb);
@@ -4558,7 +4559,7 @@ inline void experts(sycl::queue &q, nvfp4::Workspace &ws, const uint8_t *gu, int
         else check_project<false,GGML_Q5_0>(q,ws,dn,H,nullptr,nullptr,ws.y,M,E,FF,beta,lb);
     } else {
         if (M >= 256 && group_offsets) group_routes(q,ws,ids,M,group_offsets);
-        else nvfp4::detail::launch_group(q,ws,ids,M*8,0,128);
+        else nvfp4::detail::launch_group(q,ws,ids,M*8,0,128, ::b70::prof_emit);
         if (M <= 32) {
             using namespace expert_fast_detail;
             if (gt == GGML_IQ4_XS) wide_project<true,GGML_IQ4_XS>(q,ws,gu,X,nullptr,gs,H,M,FF,E,beta,lb);

@@ -2,7 +2,7 @@
 // Carbon Pro, Wave-15E Track C. FP16 VNNI unpack and contiguous-K DPAS
 // from xebit4_dpas_kernels.hpp (SHA256 402f28673497d3da0861ab5a83859df5773a0e8933489970b230a3653904d575).
 
-#include "gguf.hpp"
+#include "ggml_types.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>

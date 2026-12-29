@@ -30,10 +30,10 @@
 // halfwords: bit-identical values, half the bytes; pack_ctl_down_host / pack_ctl_out_host certify and lay them out).
 //
 // Kernel rules: grf_size<128>, SG16, 0 B spill / private / scratch (audited), no depends_on (launchers assume an
-// in-order queue; every submission goes through b70::prof_emit), no reinterpret_cast type punning, nullable pointers
+// in-order queue; every submission goes to the caller's ProfEmitFn), no reinterpret_cast type punning, nullable pointers
 // only offset on the paths that use them, grids and offsets in size_t and checked on the host.
 
-#include "device.hpp"
+#include "prof_hook.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -642,7 +642,7 @@ template <class F> inline void dispatch_mv(int n, const char *who, F &&f) {
 
 inline constexpr int LIVE_MAX = 5;  // states the table kernel takes (Win #62's MIX_LIVE)
 
-inline void launch_mix(sycl::queue &q, const MixArgs &a) {
+inline void launch_mix(sycl::queue &q, const MixArgs &a, ProfEmitFn emit = nullptr) {
     using namespace detail;
     const char *who = "launch_mix";
     const bool save = a.save_slot >= 0, tab = a.tinv != nullptr;
@@ -687,7 +687,7 @@ inline void launch_mix(sycl::queue &q, const MixArgs &a) {
         need(groups >= 1 && groups <= (size_t)std::numeric_limits<int>::max(), who, "grid");
         dispatch_mv(b.n, who, [&]<int MV, bool FULL>() {
             auto go = [&]<int NS, bool NORM>() {
-                ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+                const sycl::event ev = q.submit([&](sycl::handler &h) {
                     const sycl::nd_range<1> r(mul_ck(groups, WG, who), WG);
                     const sycl::local_accessor<float, 1> slm((size_t)(3 + SAVE_QG) * NSG, h);
                     if constexpr (MV <= 12) {  // (MV 16: the run-time role test only; without it 4 states + norm spill)
@@ -698,7 +698,8 @@ inline void launch_mix(sycl::queue &q, const MixArgs &a) {
                     }
                     h.parallel_for(r, MixLiveK<MV, FULL, NS, NORM, true>{b, slm, sld, qld, old, yld, nA, ng > 0 ? ng : 1,
                                                                          qg_packed});
-                }));
+                });
+                (void)(emit ? emit(ev) : ev);
             };
             auto ns_go = [&]<bool NORM>() {
                 switch (b.ns) {
@@ -719,10 +720,11 @@ inline void launch_mix(sycl::queue &q, const MixArgs &a) {
     }
     if (a.nq >= 1)
         dispatch_mv(a.n, who, [&]<int MV, bool FULL>() {
-            ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+            const sycl::event ev = q.submit([&](sycl::handler &h) {
                 MixK<MV, FULL> k{a, sycl::local_accessor<float, 1>((size_t)NSG * MIX_MAX * NQ_MAX + (size_t)NQ_MAX * MIX_MAX, h), sld, qld, old, yld};
                 h.parallel_for(sycl::nd_range<1>(mul_ck((size_t)a.ntok, WG, who), WG), k);
-            }));
+            });
+            (void)(emit ? emit(ev) : ev);
         });
     if (save) {  // the general kernel above has no save role: a save-only table launch of the current state
         MixArgs b = a;
@@ -732,7 +734,7 @@ inline void launch_mix(sycl::queue &q, const MixArgs &a) {
     }
 }
 
-inline void launch_rmsnorm(sycl::queue &q, const detail::NormArgs &a) {
+inline void launch_rmsnorm(sycl::queue &q, const detail::NormArgs &a, ProfEmitFn emit = nullptr) {
     using namespace detail;
     const char *who = "launch_rmsnorm";
     need(a.nj >= 1 && a.nj <= 4 && a.nrows >= 1 && a.n >= 16 && a.n <= WG * MV_MAX && a.n % 16 == 0, who, "shape");
@@ -744,13 +746,14 @@ inline void launch_rmsnorm(sycl::queue &q, const detail::NormArgs &a) {
         need(!J.parts || J.ps >= mul_ck((size_t)a.nrows, J.y_ld, who), who, "parts plane stride");
     }
     dispatch_mv(a.n, who, [&]<int MV, bool FULL>() {
-        ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+        const sycl::event ev = q.submit([&](sycl::handler &h) {
             NormK<MV, FULL> k{a, sycl::local_accessor<float, 1>(NSG, h)};
             h.parallel_for(sycl::nd_range<1>(mul_ck(groups, WG, who), WG), k);
-        }));
+        });
+        (void)(emit ? emit(ev) : ev);
     });
 }
-inline void launch_residual(sycl::queue &q, const detail::ResArgs &a) {
+inline void launch_residual(sycl::queue &q, const detail::ResArgs &a, ProfEmitFn emit = nullptr) {
     using namespace detail;
     const char *who = "launch_residual";
     need(a.ntok >= 1 && a.n >= 16 && a.n <= WG * MV_MAX && a.n % 16 == 0 && a.x && a.r, who, "shape");
@@ -759,10 +762,11 @@ inline void launch_residual(sycl::queue &q, const detail::ResArgs &a) {
     need(ld >= (size_t)a.n && yld >= (size_t)a.n, who, "row strides");
     need(!a.parts || a.ps >= mul_ck((size_t)a.ntok, yld, who), who, "parts plane stride");
     dispatch_mv(a.n, who, [&]<int MV, bool FULL>() {
-        ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+        const sycl::event ev = q.submit([&](sycl::handler &h) {
             ResK<MV, FULL> k{a, sycl::local_accessor<float, 1>(NSG, h), ld, yld};
             h.parallel_for(sycl::nd_range<1>(mul_ck((size_t)a.ntok, WG, who), WG), k);
-        }));
+        });
+        (void)(emit ? emit(ev) : ev);
     });
 }
 using ResArgs = detail::ResArgs;
@@ -1061,7 +1065,7 @@ struct CtlOutK {
 } // namespace detail
 
 // both control kernels (down, then gain / forget + output) for nm modules of ntok tokens
-inline void launch_control(sycl::queue &q, const CtlArgs &a) {
+inline void launch_control(sycl::queue &q, const CtlArgs &a, ProfEmitFn emit = nullptr) {
     using namespace detail;
     const char *who = "launch_control";
     need(a.ntok >= 1 && a.nm >= 1 && a.nm <= 4 && a.n >= 16 && a.n % 16 == 0 && a.n <= WG * MV_MAX, who, "shape");
@@ -1089,12 +1093,13 @@ inline void launch_control(sycl::queue &q, const CtlArgs &a) {
             const int nrg = RANK / RG;
             const size_t groups = mul_ck(mul_ck(((size_t)a.ntok + TB - 1) / TB, (size_t)a.nm, who), (size_t)nrg, who);
             need(groups <= (size_t)std::numeric_limits<int>::max(), who, "grid");
-            ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+            const sycl::event ev = q.submit([&](sycl::handler &h) {
                 sycl::local_accessor<float, 1> xs((size_t)TB * MV * 512, h), red((size_t)2 * TB * NSG, h),
                     sc(DIRECT ? 1 : (size_t)TB * RG * MV * SG, h);
                 if (a.half) h.parallel_for(sycl::nd_range<1>(mul_ck(groups, WG, who), WG), CtlDownK<true, MV, FULL, TB, RG, DIRECT>{a, xs, red, sc, ld, nrg});
                 else h.parallel_for(sycl::nd_range<1>(mul_ck(groups, WG, who), WG), CtlDownK<false, MV, FULL, TB, RG, DIRECT>{a, xs, red, sc, ld, nrg});
-            }));
+            });
+            (void)(emit ? emit(ev) : ev);
         };
         const size_t tmn = tm;  // (token, module) pairs: the shape that runs fastest for each (card 5 sweep)
         if (tmn <= 6) down.template operator()<1, 4, false>();
@@ -1115,8 +1120,9 @@ inline void launch_control(sycl::queue &q, const CtlArgs &a) {
         const size_t groups = mul_ck(mul_ck(((size_t)a.ntok + TB - 1) / TB, (size_t)a.nm, who), (size_t)nwg, who);
         need(groups <= (size_t)std::numeric_limits<int>::max(), who, "grid");
         const sycl::nd_range<1> nr(mul_ck(groups, (size_t)SG * NSGO, who), (size_t)SG * NSGO);
-        if (a.half) ::b70::prof_emit(q.parallel_for(nr, CtlOutK<true, TB, NSGO>{a, ld, nwg}));
-        else ::b70::prof_emit(q.parallel_for(nr, CtlOutK<false, TB, NSGO>{a, ld, nwg}));
+        const sycl::event ev = a.half ? q.parallel_for(nr, CtlOutK<true, TB, NSGO>{a, ld, nwg})
+                                      : q.parallel_for(nr, CtlOutK<false, TB, NSGO>{a, ld, nwg});
+        (void)(emit ? emit(ev) : ev);
     };
     if (tm <= 8) out.template operator()<1, 4>();
     else if (tm <= 32) out.template operator()<2, 4>();

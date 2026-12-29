@@ -98,7 +98,7 @@ void test_shape(sycl::queue& q, uint32_t type, int K, int N, int groups = 1) {
                 auto* in = input.p + first * K;
                 auto* out = output.p + first * N;
                 const bool ok = q8
-                    ? q8p_dpas::launch_q8p_dpas_m8(q, GGML_Q8_0_P, w, in, out, N, K, width, nullptr, false, N)
+                    ? q8p_dpas::launch_q8p_dpas_m8(q, GGML_Q8_0_P, w, in, out, N, K, width, nullptr, false, N, ::b70::prof_emit)
                     : dense::launch_dense_dpas_m8(q, type, w, in, out, N, K, width, nullptr, false, nullptr, N);
                 check(ok, "DPAS launch declined");
             }

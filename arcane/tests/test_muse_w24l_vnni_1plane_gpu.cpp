@@ -432,21 +432,21 @@ void gpu_tests(sycl::queue& q) {
         }
         auto check_simt = [&]<int M>() {
             // R=0 exercises production dispatch alongside the forced row counts.
-            b70::q4k_uniform::project(q,*raw[0],x,a[0],M);
+            b70::q4k_uniform::project(q,*raw[0],x,a[0],M, ::b70::prof_emit);
             for (int r : {0,1,2,4}) {
                 poison();
                 if (r) vnni::simt_project_m<M>(q,packed[0],x,y[0],n,k,r);
                 else vnni::simt_project(q,packed[0],x,y[0],n,k,M);
                 exact(q,a[0],y[0],M*n,"SIMT 0-ULP project");
             }
-            b70::q4k_uniform::project4(q,raw,x,a,M);
+            b70::q4k_uniform::project4(q,raw,x,a,M, ::b70::prof_emit);
             for (int r : {0,1,2,4}) {
                 poison();
                 if (r) vnni::simt_project4_m<M>(q,packed,x,y,ns,k,r);
                 else vnni::simt_project4(q,packed,x,y,ns,k,M);
                 for (int i = 0; i < 4; ++i) exact(q,a[i],y[i],M*ns[i],"SIMT 0-ULP project4");
             }
-            b70::q4k_uniform::gate_up_swiglu(q,*raw[0],*raw[1],x,a[0],M);
+            b70::q4k_uniform::gate_up_swiglu(q,*raw[0],*raw[1],x,a[0],M, ::b70::prof_emit);
             for (int r : {0,1,2,4}) {
                 poison();
                 if (r) vnni::simt_gate_m<M>(q,packed[0],packed[1],x,y[0],n,k,r);
@@ -609,13 +609,13 @@ void benchmark(sycl::queue& q) {
             Matrix up(q,n,k,71);
             auto compare = [&]<int M>() {
                 simt_abba(q,name,"project",n,k,M,y,
-                    [&]{ b70::q4k_uniform::project(q,matrix.weight,x,y,M); },
+                    [&]{ b70::q4k_uniform::project(q,matrix.weight,x,y,M, ::b70::prof_emit); },
                     [&](int r){
                         if (r) vnni::simt_project_m<M>(q,w,x,y,n,k,r);
                         else vnni::simt_project(q,w,x,y,n,k,M);
                     });
                 simt_abba(q,name,"gate_up",n,k,M,y,
-                    [&]{ b70::q4k_uniform::gate_up_swiglu(q,matrix.weight,up.weight,x,y,M); },
+                    [&]{ b70::q4k_uniform::gate_up_swiglu(q,matrix.weight,up.weight,x,y,M, ::b70::prof_emit); },
                     [&](int r){
                         if (r) vnni::simt_gate_m<M>(q,w,up.pw.as<uint8_t>(),x,y,n,k,r);
                         else vnni::simt_gate_up_swiglu(q,w,up.pw.as<uint8_t>(),x,y,n,k,M);
@@ -630,7 +630,7 @@ void benchmark(sycl::queue& q) {
             // Every timed projection includes its own input pack. Run forward then
             // reverse so each pair of methods is ordered A B B A.
             const std::function<void()> methods[] = {
-                [&]{ b70::q4k_uniform::project(q,matrix.weight,x,y,m); },
+                [&]{ b70::q4k_uniform::project(q,matrix.weight,x,y,m, ::b70::prof_emit); },
                 [&]{ vnni::dpas_project(q,w,x,p,sx,part,y,n,k,m,2,ks,false,false); },
                 [&]{ vnni::dpas_project(q,w,x,p,sx,part,y,n,k,m,1,ks,false,false); },
                 [&]{ vnni::dpas_project(q,w,x,p,sx,part,y,n,k,m,1,ks,false,true); },
@@ -703,7 +703,7 @@ void benchmark(sycl::queue& q) {
                 off += M*widths[i];
             }
             simt_abba(q,tp == 1 ? "qkvg_tp1" : "qkvg_tp4","project4",width,k,M,dst[0],
-                [&]{ b70::q4k_uniform::project4(q,raw,x,dst,M); },
+                [&]{ b70::q4k_uniform::project4(q,raw,x,dst,M, ::b70::prof_emit); },
                 [&](int r){
                     if (r) vnni::simt_project4_m<M>(q,w,x,dst,widths,k,r);
                     else vnni::simt_project4(q,w,x,dst,widths,k,M);

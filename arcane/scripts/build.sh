@@ -184,8 +184,8 @@ if [ "$DYNAMIC_PACKS" = 1 ]; then
     {
       printf '%s\n' "$SYCL_TARGETS" "${COMMON_FLAGS[*]}" "${HOST_FLAGS[*]}" "${B70_CFLAGS:-}" "$TOOLCHAIN_ID"
       cd "$HERE" && sha256sum "$ONEAPI_LIB/libsycl.so" \
-        include/runtime/{pack_abi,dense_prefix_ckpt,dispatch_m,platform,adaptive_mtp_config}.hpp \
-        include/loaders/{gguf,safetensors}.hpp \
+        include/runtime/{pack_abi,dense_prefix_ckpt,dispatch_m,platform,adaptive_mtp_config,device_weight,prof_hook}.hpp \
+        include/loaders/{gguf,ggml_types,safetensors}.hpp \
         include/kernels/sampling/{sampler_params,json_schema_mask}.hpp \
         src/models/{model_factories,model_graph,qwen4_wide_cache_api,dsv41_wide_cache_api,inkling2_wide_cache_api}.hpp
     } | sha256sum

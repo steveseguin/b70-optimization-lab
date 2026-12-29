@@ -110,6 +110,7 @@ void require(bool ok, const std::string& what) {
 } // namespace
 
 #ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
 #include "xe2_q4k_uniform.hpp"
 #include <chrono>
 #include <cstring>
@@ -301,9 +302,9 @@ void accuracy_tests(sycl::queue& q) {
             y4[j] = yowned[j].get(); r4[j] = rowned[j].get();
         }
         for (int m = 4; m <= 8; ++m) {
-            b70::q4k_uniform::project(q, wg, x.p, ref.p, m);
+            b70::q4k_uniform::project(q, wg, x.p, ref.p, m, ::b70::prof_emit);
             const auto reference = ref.read();
-            b70::q4k_uniform::gate_up_swiglu(q, gg, ug, x.p, ref.p, m);
+            b70::q4k_uniform::gate_up_swiglu(q, gg, ug, x.p, ref.p, m, ::b70::prof_emit);
             const auto gate_reference = ref.read();
             const DevWeight* w4[4] = {nullptr, nullptr, nullptr, nullptr};
             DevWeight descriptors[4] = {weight(*wb[0], widths[0], k), weight(*wb[1], widths[1], k),
@@ -311,7 +312,7 @@ void accuracy_tests(sycl::queue& q) {
             for (int j = 0; j < 4; ++j) w4[j] = &descriptors[j];
             float* yp[4] = {y4[0]->p, y4[1]->p, y4[2]->p, y4[3]->p};
             float* rp[4] = {r4[0]->p, r4[1]->p, r4[2]->p, r4[3]->p};
-            b70::q4k_uniform::project4(q, w4, x.p, rp, m);
+            b70::q4k_uniform::project4(q, w4, x.p, rp, m, ::b70::prof_emit);
             std::array<std::vector<float>, 4> reference4;
             for (int j = 0; j < 4; ++j) reference4[j] = r4[j]->read();
             for (int ks : {1, 2, 4, 8}) {
@@ -408,7 +409,7 @@ void bench_project(const char* op, int n, int k, const std::vector<int>& splits,
                 std::printf("CAP_SKIP op=%s M=%d N=%d K=%d KS=%d\n", op, m, n, k, ks);
                 continue;
             }
-            auto uniform = [&] { b70::q4k_uniform::project(q, descriptor, x.p, y.p, m); };
+            auto uniform = [&] { b70::q4k_uniform::project(q, descriptor, x.p, y.p, m, ::b70::prof_emit); };
             auto candidate = [&] { launch_project(q, w.p, x.p, packed.p, sums.p, partials.p, y.p, n, k, m, ks); };
             print_abba(op, m, n, k, ks, abba(q, uniform, candidate), cells);
         }
@@ -442,7 +443,7 @@ void bench_project4(const std::array<int, 4>& widths, int k, const std::vector<i
                 std::printf("CAP_SKIP op=project4 M=%d N=%d K=%d KS=%d\n", m, total, k, ks);
                 continue;
             }
-            auto uniform = [&] { b70::q4k_uniform::project4(q, descriptors, x.p, yp, m); };
+            auto uniform = [&] { b70::q4k_uniform::project4(q, descriptors, x.p, yp, m, ::b70::prof_emit); };
             auto candidate = [&] { launch_project4(q, wp, x.p, packed.p, sums.p, partials.p, yp, widths.data(), k, m, ks); };
             print_abba("project4", m, total, k, ks, abba(q, uniform, candidate), cells);
         }
@@ -465,7 +466,7 @@ void bench_gate(int n, int k, const std::vector<int>& splits, int& cells) {
                 std::printf("CAP_SKIP op=gate_up M=%d N=%d K=%d KS=%d\n", m, n, k, ks);
                 continue;
             }
-            auto uniform = [&] { b70::q4k_uniform::gate_up_swiglu(q, gd, ud, x.p, y.p, m); };
+            auto uniform = [&] { b70::q4k_uniform::gate_up_swiglu(q, gd, ud, x.p, y.p, m, ::b70::prof_emit); };
             auto candidate = [&] { launch_gate(q, g.p, u.p, x.p, packed.p, sums.p, partials.p, y.p, n, k, m, ks); };
             print_abba("gate_up", m, n, k, ks, abba(q, uniform, candidate), cells);
         }

@@ -3,9 +3,10 @@
 // element mapping, 4-term dot products and accumulator order as GemvMR.
 // Valid only after checking *every* block of the actual device weights.
 #include <numeric>
-#include "gguf.hpp"
+#include "ggml_types.hpp"
 #ifndef B70_SHARED_HOST_ONLY
-#include "device.hpp"
+#include "device_weight.hpp"
+#include "prof_hook.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #endif
 
@@ -119,11 +120,13 @@ struct UniformQ4K {
 };
 
 template<int M, int R, int WG = 8>
-inline void launch(sycl::queue& q, const uint8_t* w, const float* x, float* y, int n, int k) {
+inline void launch(sycl::queue& q, const uint8_t* w, const float* x, float* y, int n, int k,
+                   ProfEmitFn emit = nullptr) {
     if (n % R || k % 256) throw std::invalid_argument("Uniform Q4_K expects full rows");
     const size_t groups = (n + WG * R - 1) / (WG * R);
-    prof_emit(q.parallel_for(sycl::nd_range<1>(groups * 16 * WG, 16 * WG),
-                             UniformQ4K<M, R, WG>{w, x, y, n, k}));
+    const sycl::event ev = q.parallel_for(sycl::nd_range<1>(groups * 16 * WG, 16 * WG),
+                                          UniformQ4K<M, R, WG>{w, x, y, n, k});
+    (void)(emit ? emit(ev) : ev);
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +264,8 @@ inline int tile_rows(int rows, int k, int m, int divides) {
 }
 
 template<int M>
-inline void launch4(sycl::queue& q, const DevWeight* const (&w)[4], const float* x, float* const (&y)[4]) {
+inline void launch4(sycl::queue& q, const DevWeight* const (&w)[4], const float* x, float* const (&y)[4],
+                    ProfEmitFn emit = nullptr) {
     constexpr int WG = 8;
     const int K = w[0]->K;
     int rows = 0, divides = 0;
@@ -273,10 +277,11 @@ inline void launch4(sycl::queue& q, const DevWeight* const (&w)[4], const float*
     auto go = [&]<int R>() {
         int g[5] = {0};
         for (int j = 0; j < 4; ++j) g[j + 1] = g[j] + (w[j]->N + WG * R - 1) / (WG * R);
-        prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(g[4]) * 16 * WG, 16 * WG),
-                                 UniformQ4K4<M, R, WG>{w[0]->ptr, w[1]->ptr, w[2]->ptr, w[3]->ptr, y[0], y[1], y[2],
-                                                       y[3], w[0]->N, w[1]->N, w[2]->N, w[3]->N, g[1], g[2], g[3],
-                                                       x, K}));
+        const sycl::event ev = q.parallel_for(sycl::nd_range<1>(size_t(g[4]) * 16 * WG, 16 * WG),
+                                              UniformQ4K4<M, R, WG>{w[0]->ptr, w[1]->ptr, w[2]->ptr, w[3]->ptr, y[0], y[1], y[2],
+                                                                    y[3], w[0]->N, w[1]->N, w[2]->N, w[3]->N, g[1], g[2], g[3],
+                                                                    x, K});
+        (void)(emit ? emit(ev) : ev);
     };
     switch (tile_rows(rows, K, M, divides)) {
         case 4: return go.template operator()<4>();
@@ -286,51 +291,56 @@ inline void launch4(sycl::queue& q, const DevWeight* const (&w)[4], const float*
 }
 
 template<int M>
-inline void launch_gate_up(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* x, float* y) {
+inline void launch_gate_up(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* x, float* y,
+                           ProfEmitFn emit = nullptr) {
     constexpr int WG = 8;
     if (gate.type != GGML_Q4_K || up.type != GGML_Q4_K || gate.N != up.N || gate.K != up.K || gate.K % 256 || gate.N < 1)
         throw std::invalid_argument("Uniform Q4_K gate/up: shape");
-    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t((gate.N + WG - 1) / WG) * 16 * WG, 16 * WG),
-                             UniformQ4KGateUp<M, WG>{gate.ptr, up.ptr, x, y, gate.N, gate.K}));
+    const sycl::event ev = q.parallel_for(sycl::nd_range<1>(size_t((gate.N + WG - 1) / WG) * 16 * WG, 16 * WG),
+                                          UniformQ4KGateUp<M, WG>{gate.ptr, up.ptr, x, y, gate.N, gate.K});
+    (void)(emit ? emit(ev) : ev);
 }
 
 // Q, K, V and gate projections of one input in one launch.
-inline void project4(sycl::queue& q, const DevWeight* const (&w)[4], const float* x, float* const (&y)[4], int m) {
+inline void project4(sycl::queue& q, const DevWeight* const (&w)[4], const float* x, float* const (&y)[4], int m,
+                     ProfEmitFn emit = nullptr) {
     switch (m) {
-        case 1: return launch4<1>(q, w, x, y);
-        case 2: return launch4<2>(q, w, x, y);
-        case 3: return launch4<3>(q, w, x, y);
-        case 4: return launch4<4>(q, w, x, y);
-        case 5: return launch4<5>(q, w, x, y);
-        case 6: return launch4<6>(q, w, x, y);
-        case 7: return launch4<7>(q, w, x, y);
-        case 8: return launch4<8>(q, w, x, y);
+        case 1: return launch4<1>(q, w, x, y, emit);
+        case 2: return launch4<2>(q, w, x, y, emit);
+        case 3: return launch4<3>(q, w, x, y, emit);
+        case 4: return launch4<4>(q, w, x, y, emit);
+        case 5: return launch4<5>(q, w, x, y, emit);
+        case 6: return launch4<6>(q, w, x, y, emit);
+        case 7: return launch4<7>(q, w, x, y, emit);
+        case 8: return launch4<8>(q, w, x, y, emit);
         default: throw std::invalid_argument("Uniform Q4_K expects M=1..8");
     }
 }
 
 // SwiGLU(gate x, up x) in one launch; y may not alias x.
-inline void gate_up_swiglu(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* x, float* y, int m) {
+inline void gate_up_swiglu(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* x, float* y, int m,
+                           ProfEmitFn emit = nullptr) {
     switch (m) {
-        case 1: return launch_gate_up<1>(q, gate, up, x, y);
-        case 2: return launch_gate_up<2>(q, gate, up, x, y);
-        case 3: return launch_gate_up<3>(q, gate, up, x, y);
-        case 4: return launch_gate_up<4>(q, gate, up, x, y);
-        case 5: return launch_gate_up<5>(q, gate, up, x, y);
-        case 6: return launch_gate_up<6>(q, gate, up, x, y);
-        case 7: return launch_gate_up<7>(q, gate, up, x, y);
-        case 8: return launch_gate_up<8>(q, gate, up, x, y);
+        case 1: return launch_gate_up<1>(q, gate, up, x, y, emit);
+        case 2: return launch_gate_up<2>(q, gate, up, x, y, emit);
+        case 3: return launch_gate_up<3>(q, gate, up, x, y, emit);
+        case 4: return launch_gate_up<4>(q, gate, up, x, y, emit);
+        case 5: return launch_gate_up<5>(q, gate, up, x, y, emit);
+        case 6: return launch_gate_up<6>(q, gate, up, x, y, emit);
+        case 7: return launch_gate_up<7>(q, gate, up, x, y, emit);
+        case 8: return launch_gate_up<8>(q, gate, up, x, y, emit);
         default: throw std::invalid_argument("Uniform Q4_K expects M=1..8");
     }
 }
 
 // Rows per subgroup from tile_rows (above).
-inline void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int m) {
+inline void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int m,
+                    ProfEmitFn emit = nullptr) {
     auto run = [&]<int M>() {
         switch (tile_rows(w.N, w.K, M, w.N)) {
-            case 4: return launch<M, 4>(q, w.ptr, x, y, w.N, w.K);
-            case 2: return launch<M, 2>(q, w.ptr, x, y, w.N, w.K);
-            default: return launch<M, 1>(q, w.ptr, x, y, w.N, w.K);
+            case 4: return launch<M, 4>(q, w.ptr, x, y, w.N, w.K, emit);
+            case 2: return launch<M, 2>(q, w.ptr, x, y, w.N, w.K, emit);
+            default: return launch<M, 1>(q, w.ptr, x, y, w.N, w.K, emit);
         }
     };
     switch (m) {

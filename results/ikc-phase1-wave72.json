@@ -1,0 +1,295 @@
+{
+  "schema": "ikc.phase1-receipt.v1",
+  "wave": "Wave-72",
+  "date_utc": "2026-12-29",
+  "host": "steve-TURIND8-2L2T",
+  "base_commit": "dce22cd743",
+  "models": {
+    "opus": "W72",
+    "kimi": "W72",
+    "astra": "W72",
+    "carbon": "W72"
+  },
+  "playbook": "no-change(IKC Phase 1 chokepoint split, decoupled Card-4 oracle tests, and 5/12 direct-family G0-G2 receipts)",
+  "environment": {
+    "compiler": "icpx 2026.1.1 (2026.1.1.20260724)",
+    "ocloc_build": "26.44.40734.8 (IGC 2.43.9, /mnt/fast-ai/neo-26.44)",
+    "system_neo": "26.22.38646.7 (1.15.38646+7)",
+    "hardware": "6x Intel Arc Pro B70 (Card 4 = 0000:a3:00.0; 15 GiB host RAM + 35 GiB swap)"
+  },
+  "track_1a_chokepoint_split": {
+    "new_env_free_headers": [
+      "arcane/include/loaders/ggml_types.hpp",
+      "arcane/include/runtime/device_weight.hpp",
+      "arcane/include/runtime/prof_hook.hpp"
+    ],
+    "chokepoint_freed_headers": [
+      "arcane/include/kernels/dpas/xe2_q4k_uniform.hpp",
+      "arcane/include/kernels/dpas/xe2_q8p_dpas_m8.hpp",
+      "arcane/include/kernels/dpas/xe2_q8p_qkv_grouped_m8.hpp",
+      "arcane/include/kernels/dpas/xe_lpg_muse_tiles.hpp",
+      "arcane/include/kernels/moe/xe2_shexp_dpas_m8.hpp",
+      "arcane/include/kernels/norm_hc/xe2_depth_mix.hpp",
+      "arcane/include/kernels/quant/xe2_nvfp4.hpp",
+      "arcane/include/kernels/quant/xe2_xebit4_dpas_m8.hpp",
+      "arcane/include/kernels/ssm/xe2_qwen35_gdn_fused.hpp"
+    ],
+    "env_allowlist_before": 65,
+    "env_allowlist_after": 56,
+    "env_allowlist_added": 0,
+    "mutable_state_sites": 12,
+    "explicit_prof_emit_call_sites": 87,
+    "explicit_prof_emit_breakdown": {
+      "production": 51,
+      "tests": 36
+    },
+    "video_headers_modified": 0,
+    "dsv41_headers_demoted": 0,
+    "dsv41_demotion_hold": "Held 0/21 xe2_dsv41_* headers pending Stage 3A Hy4.1 reuse inventory.",
+    "static_checks": {
+      "env_check_strict_allowlist": {
+        "ok": true,
+        "scanned": 89,
+        "total_env_headers": 56,
+        "transitive_only": 16,
+        "mutable_sites": 12,
+        "violations": [],
+        "stale_allowlist": []
+      },
+      "env_check_no_allowlist_12_headers": {
+        "total_env_headers": 0
+      },
+      "g0_validate_all": {
+        "ok": true,
+        "manifests_passed": 4,
+        "manifests_total": 4
+      },
+      "phase0a_negatives_tests": "120/120 OK",
+      "host_only_syntax_check": "ALL_3_HEADERS_ALL_3_MODES_OK"
+    }
+  },
+  "binary_and_zeinfo": {
+    "baseline_v28_sha256": "ccea4674c4e8e3b3ed05aec0b21891987b44e7a6e4a64e9f401e9944e320bfee",
+    "candidate_w72_sha256": "2c99f7ce7825ce063642b6c2b7be78243b7cf6517dfcce8160cb28b66f848970",
+    "dual_installed_match": true,
+    "b70_engine_zeinfo": {
+      "images": 71,
+      "images_delta": 0,
+      "kernels": 6421,
+      "kernels_delta": 0,
+      "spills": 6,
+      "spills_delta": 0,
+      "private_kernels": 19,
+      "private_kernels_delta": 0,
+      "thread_buffer_kernels": 31,
+      "thread_buffer_kernels_delta": 0,
+      "new_or_changed": []
+    },
+    "embedded_zebin_scan": {
+      "zeinfo_variants_base": 6421,
+      "zeinfo_variants_cand": 6421,
+      "zeinfo_variants_exact_match": true,
+      "text_sections_total": 6407,
+      "text_sections_identical": 6385,
+      "text_sections_diff_count": 22,
+      "text_sections_note": "6,407 unique kernel names in .text.* scan vs 6,421 (image_index, name) .ze_info variants (14 repeated names across images; all 6,421 .ze_info variants match exactly).",
+      "freed_header_text_diffs": 0,
+      "zero_diff_isa_shortcut_claimed": false,
+      "diff_families": [
+        "swa_relpe_q4::AttentionK<false> (+64 B)",
+        "dsv41_f32_fast (1 kernel, same length)",
+        "dsv41_mla_fast (18 kernels, +-64 B)",
+        "muse::iqstrip::dev::UnpackKernel<19|29,32> (+64 B)"
+      ],
+      "note": "No kernels from the 9 chokepoint-freed headers changed bytes; full live A/A-calibrated ABBA CI was executed without --zero-diff-isa-receipt bypass."
+    },
+    "arcane_ltx25": {
+      "sha256": "b5f584fbcaa7dfc58d1f355d5853ad85833af7751c60ee38e50b4a79ca38112b",
+      "byte_identical_to_v28": true,
+      "images": 59,
+      "kernels": 59,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "arcane_minimax_h3": {
+      "sha256": "cdc3ee895e7e530c0172de5c5f0b4801e8d49c63ff335dce2ae97a956b1635ef",
+      "byte_identical_to_v28": true,
+      "images": 56,
+      "kernels": 56,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "arcane_tokenizer": {
+      "sha256": "e3fac7e64aa716104879c24123fc1a67f76cfcfdbd95ee268163d0fffec3d99d",
+      "byte_identical_to_v28": true
+    }
+  },
+  "gpu_faults": {
+    "run1_new_gpu_faults": 0,
+    "run1_new_journal_errors": 0,
+    "rerun_new_gpu_faults": 0,
+    "rerun_new_journal_errors": 0,
+    "total_new_gpu_faults": 0,
+    "card4_standalone_faults_delta": 0
+  },
+  "direct_families_g0_g2": {
+    "qwen4": {
+      "status": "PASS",
+      "card": 4,
+      "arm": "lossless",
+      "kv": "f16",
+      "timing_domain": "host_wall_decode_ms",
+      "exact_sha256": "245b03662ed73f49fcbcac72b145d67cf79b051fc9b0197a0c07881a7da807df",
+      "all_runs_exact_sha_ok": true,
+      "prof0_clean": true,
+      "prof1_buckets_populated": true,
+      "prof1_decode_rows": 31,
+      "prof1_launches_per_step": 858.7,
+      "initial_n4_run": {
+        "verdict": "INCONCLUSIVE_UNDERPOWERED",
+        "n_blocks": 4,
+        "n_pairs": 8,
+        "geom_mean_ratio": 1.0011675095076242,
+        "student_t_lcb": 0.9939142390426694,
+        "bootstrap_lcb": 0.9980143434522072,
+        "n_required_80pct_power": 5
+      },
+      "powered_n8_rerun": {
+        "verdict": "PASS",
+        "n_blocks": 8,
+        "n_pairs": 16,
+        "threshold": 0.99,
+        "geom_mean_ratio": 1.0016545703471145,
+        "log_std": 0.004166251123899976,
+        "t_critical": 1.8945786050971947,
+        "student_t_lcb": 0.9988631502291828,
+        "bootstrap_lcb": 0.999505500314673,
+        "smoke_base_ms": [262.53, 261.63],
+        "smoke_cand_ms": [265.32, 263.22],
+        "smoke_base_tok_s": [239.97, 240.8],
+        "smoke_cand_tok_s": [237.45, 239.35]
+      },
+      "oracle_qwen4_iq3_iq12_moe_dpas": {
+        "status": "experimental",
+        "mode": "LOSSY",
+        "error_bound": 0.001,
+        "error_bound_status": "measured_within_normal_domain",
+        "card4_kernels": 138,
+        "spills_priv_tb": "0/0/0",
+        "cases_per_type": 24,
+        "normal_bounded_pass": true,
+        "normal_bounded_overall_max_rel_l2": 0.0004394259066,
+        "normal_bounded_min_cosine": 0.9999998868,
+        "normal_bounded_swiglu_fp16_overflows": 0,
+        "normal_bounded_per_type": {
+          "IQ3_S": 0.000433731328,
+          "IQ3_XXS": 0.0003924727954,
+          "IQ2_S": 0.0004075077418,
+          "IQ2_XS": 0.0004047992371,
+          "IQ2_XXS": 0.0004394259066,
+          "IQ1_M": 0.0004141816281,
+          "IQ1_S": 0.0004086499854
+        },
+        "stress_fp16_max_pass": false,
+        "stress_fp16_max_overall_max_rel_l2": 0.9999988804,
+        "stress_fp16_max_min_rel_l2": 0.9983404724,
+        "stress_fp16_max_swiglu_fp16_overflows": 504048,
+        "stress_fp16_max_nan": 0,
+        "stress_fp16_max_inf": 0,
+        "stress_cause": "production FP16 SwiGLU intermediate clamp in xe2_iq3_moe_dpas_m8.hpp:491-493 and xe2_iq12_moe_dpas_m8.hpp:630-632"
+      }
+    },
+    "muse_glimmer": {
+      "status": "PASS",
+      "card": 4,
+      "arm": "lossless",
+      "kv": "f16",
+      "timing_domain": "host_wall_decode_ms",
+      "exact_sha256": "a6c741b95331b20d411d1413f06ddd2cb82086f98e6c986c22a74d5497d665f2",
+      "all_runs_exact_sha_ok": true,
+      "prof0_clean": true,
+      "prof1_buckets_populated": true,
+      "prof1_muse_decode_rows": 26,
+      "prof1_launches_per_step": 514.8,
+      "abba": {
+        "verdict": "PASS",
+        "n_blocks": 4,
+        "n_pairs": 8,
+        "threshold": 0.99,
+        "geom_mean_ratio": 0.9997036518489361,
+        "log_std": 0.0005072167693823918,
+        "t_critical": 2.3533634347986663,
+        "student_t_lcb": 0.9991071740363497,
+        "bootstrap_lcb": 0.9992880053354032,
+        "smoke_base_ms": [794.55, 794.03],
+        "smoke_cand_ms": [803.93, 794.89],
+        "smoke_base_tok_s": [79.29, 79.34],
+        "smoke_cand_tok_s": [78.36, 79.26]
+      },
+      "q8p_shortlist_card4": {
+        "cases_passed": 28,
+        "cases_total": 28,
+        "shortlist": "12/12",
+        "geometry": "16/16",
+        "max_abs_err": 0,
+        "kernels": 34,
+        "spills_priv_tb": "0/0/0"
+      }
+    },
+    "nemochonk": {
+      "status": "experimental",
+      "oracle_status": "experimental",
+      "oracle_id": "nemochonk_mxfp4_exact_fp32",
+      "timing_basis": "gpu_device_event_ms (sycl_event_profiling_command_end_minus_command_start_ms)",
+      "card": 4,
+      "checks_passed": 311,
+      "failures": 0,
+      "kernels": 26,
+      "spills_priv_tb": "0/0/0",
+      "aa_cold_geom_mean_range": [0.99777, 1.006072],
+      "aa_warm_geom_mean_range": [0.985176, 1.009991],
+      "buckets_cold_speedup": {
+        "mxfp4_pack_gpu": 1.864,
+        "mxfp4_expert_up_M1": 2.968,
+        "mxfp4_expert_down_M1": 2.191,
+        "mxfp4_expert_up_M8": 6.590,
+        "mxfp4_expert_down_M8": 4.217,
+        "mxfp4_expert_up_M64": 11.016,
+        "mxfp4_expert_down_M64": 7.061
+      },
+      "buckets_warm_speedup": {
+        "mxfp4_pack_gpu": 2.588,
+        "mxfp4_expert_up_M1": 2.970,
+        "mxfp4_expert_down_M1": 2.262,
+        "mxfp4_expert_up_M8": 6.677,
+        "mxfp4_expert_down_M8": 4.531,
+        "mxfp4_expert_up_M64": 11.313,
+        "mxfp4_expert_down_M64": 7.549
+      },
+      "e2e_note": "Full-model NemoChonk remains pinned from Phase 0c (host_ram_unavailable_on_6card_lab)."
+    },
+    "ltx25": {
+      "status": "PASS",
+      "topology": "4x B70 --no-256grf",
+      "cards": [0, 1, 2, 3],
+      "repeat_hash_parity": true,
+      "canonical_sha256": "a44ba0612dffaf5a3699f6fd8a845676ea494fbe7fcfb17f71d8b4c6ad9f9d51",
+      "hash_entry_count": 6,
+      "reps_total_ms": [5011.50621, 4997.71055],
+      "spills_priv_tb": "0/0/0 (59/59 kernels)"
+    },
+    "minimax_h3": {
+      "status": "PASS",
+      "topology": "2x B70 FP32 VAE --no-mp4",
+      "cards": ["0000:03:00.0", "0000:23:00.0"],
+      "repeat_hash_parity": true,
+      "canonical_sha256": "0337218c88b049138b75d3d9a0c41d54470012c7b9742f3650c6bda2377cb24e",
+      "hash_keys": ["video_latents", "audio_latents", "rgb24", "wav"],
+      "reps_total_ms": [97270.87805, 97657.804006],
+      "spills_priv_tb": "0/0/0 (56/56 kernels)",
+      "note": "Initial run hit harness rejection of empty 'mp4': '' under --no-mp4; harness updated to pop empty 'mp4' only when '--no-mp4' is present."
+    }
+  }
+}

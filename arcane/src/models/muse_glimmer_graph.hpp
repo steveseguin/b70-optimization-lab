@@ -4571,7 +4571,7 @@ private:
             muse::muse_verify_chunk_cap(M, verify_rows()) == M) {
             for (int m0 = 0; m0 < M; ) {
                 const int step = std::min(8, M - m0);
-                q4k_uniform::project(queue, w, src + size_t(m0) * w.K, dst + size_t(m0) * w.N, step);
+                q4k_uniform::project(queue, w, src + size_t(m0) * w.K, dst + size_t(m0) * w.N, step, ::b70::prof_emit);
                 m0 += step;
             }
             return;
@@ -4592,7 +4592,7 @@ private:
         // Raw block headers were checked at load. Keep small prompts and verification on their original paths.
         static const bool use_tiles = env_flag("B70_XE_LPG_MUSE_TILES", true);
         if (use_tiles && M >= 16 && !verify_mode_on() &&
-            xe_lpg_muse::try_prefill<2>(queue, w, src, dst, M, uniform_q4k_)) return;
+            xe_lpg_muse::try_prefill<2>(queue, w, src, dst, M, uniform_q4k_, ::b70::prof_emit)) return;
 #endif
         // Lossless keeps IQ3_S / IQ4_XS off the kernels that round the activations to one 16-bit plane (from 64 rows). No other type reads this.
         launch_gemm(queue, w.type, w.ptr, src, dst, w.N, w.K, M, nullptr, false, false, false,
@@ -4716,7 +4716,7 @@ private:
                     const int step = std::min(8, M - m0);
                     float* const out_m[4] = {out[0] + size_t(m0) * in[0]->N, out[1] + size_t(m0) * in[1]->N,
                                              out[2] + size_t(m0) * in[2]->N, out[3] + size_t(m0) * in[3]->N};
-                    q4k_uniform::project4(queue, in, a.norm + size_t(m0) * E, out_m, step);
+                    q4k_uniform::project4(queue, in, a.norm + size_t(m0) * E, out_m, step, ::b70::prof_emit);
                     m0 += step;
                 }
             }
@@ -5098,7 +5098,7 @@ private:
                 for (int m0 = 0; m0 < M; ) {
                     const int step = std::min(8, M - m0);
                     q4k_uniform::gate_up_swiglu(queue, w.ff_gate, w.up, a.norm + size_t(m0) * E,
-                                                ff_gate + size_t(m0) * w.ff_gate.N, step);
+                                                ff_gate + size_t(m0) * w.ff_gate.N, step, ::b70::prof_emit);
                     m0 += step;
                 }
             }

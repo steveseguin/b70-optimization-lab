@@ -50,6 +50,7 @@
 #include "xe2_dsv41_attn.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
+#include "device.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
 #include "xe2_dense_kquant_iq4xs_dpas_m8.hpp"
 

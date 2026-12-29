@@ -553,7 +553,7 @@ public:
             return;
         }
         if (w.type == GGML_Q8_0_P && M <= 8 && q8p_dpas_active() &&
-            K == w.K && q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, w.N))
+            K == w.K && q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y, w.N, ::b70::prof_emit))
             return;
         launch_gemm(q, w.type, w.ptr, X, Y, N, K, M, bias, add_to_y);
     }
@@ -3158,7 +3158,7 @@ private:
             args.z = replay ? nullptr : rk.d_z;
             args.norm = replay ? nullptr : lw.ssm_norm;
             args.out = replay ? nullptr : rk.d_gdn_norm;
-            qwen35_gdn::launch(q, args, M, replay);
+            qwen35_gdn::launch(q, args, M, replay, ::b70::prof_emit);
             return;
         }
         launch_conv1d_silu_split(q, qkv_rows, lw.ssm_conv1d, conv_st, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, M, qk_dim, v_dim_loc);

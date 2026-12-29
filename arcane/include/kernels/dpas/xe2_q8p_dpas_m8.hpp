@@ -13,7 +13,8 @@
 //     M-independent (NT, WG_K) selection for 0-ULP VerifyScope determinism.
 //   - grf_size<128>. Carbon measured zero spill in the standalone Card-5 kernels.
 
-#include "device.hpp"
+#include "ggml_types.hpp"
+#include "prof_hook.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -341,7 +342,7 @@ inline sycl::event dispatch_cfg_rc(
 template <bool Generalized>
 inline void launch_slices(sycl::queue& q, const uint8_t* W, const float* X, float* Y,
                           int N, int K, int M, const float* bias, bool add_to_y,
-                          int weight_rows, Config cfg, sycl::event* out_ev) {
+                          int weight_rows, Config cfg, sycl::event* out_ev, ProfEmitFn emit = nullptr) {
     const auto* scales = reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(weight_rows) * K);
     for (int row = 0; row < M;) {
         const int count = std::min(8, M - row);
@@ -350,7 +351,7 @@ inline void launch_slices(sycl::queue& q, const uint8_t* W, const float* X, floa
         auto ev = count <= 4
             ? dispatch_cfg_rc<4, Generalized>(q, W, scales, xp, yp, N, K, count, cfg, bias, add_to_y)
             : dispatch_cfg_rc<8, Generalized>(q, W, scales, xp, yp, N, K, count, cfg, bias, add_to_y);
-        ::b70::prof_emit(ev);
+        (void)(emit ? emit(ev) : ev);
         row += count;
         if (out_ev && row == M) *out_ev = ev;
     }
@@ -359,11 +360,12 @@ inline void launch_slices(sycl::queue& q, const uint8_t* W, const float* X, floa
 // Existing Qwen API: weight_rows locates the physical scale plane even for a shortlist.
 inline bool launch_q8p_dpas_m8(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
-    int N, int K, int M, const float* bias = nullptr, bool add_to_y = false, int weight_rows = 0
+    int N, int K, int M, const float* bias = nullptr, bool add_to_y = false, int weight_rows = 0,
+    ProfEmitFn emit = nullptr
 ) {
     if (!can_launch_q8p_dpas_m8(q, wtype, W, X, Y, N, K, M, bias, weight_rows)) return false;
     if (weight_rows == 0) weight_rows = N;
-    launch_slices<false>(q, W, X, Y, N, K, M, bias, add_to_y, weight_rows, {1, select_wg_k(weight_rows, K)}, nullptr);
+    launch_slices<false>(q, W, X, Y, N, K, M, bias, add_to_y, weight_rows, {1, select_wg_k(weight_rows, K)}, nullptr, emit);
     return true;
 }
 
@@ -371,12 +373,13 @@ inline bool launch_q8p_dpas_m8(
 // reduction order and must agree between serial decode and the target verify pass.
 inline bool launch_q8p_dpas_m8(
     sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
-    int N, int K, int M, const float* bias, bool add_to_y, sycl::event* out_ev, int geometry_rows
+    int N, int K, int M, const float* bias, bool add_to_y, sycl::event* out_ev, int geometry_rows,
+    ProfEmitFn emit = nullptr
 ) {
     if (!is_q8p_dpas_eligible(wtype, W, N, K) || M < 1 || geometry_rows < N || !q.is_in_order() ||
         !X || (reinterpret_cast<uintptr_t>(X) & 63u) != 0 || !Y ||
         ((reinterpret_cast<uintptr_t>(Y) | reinterpret_cast<uintptr_t>(bias)) & 15u) != 0) return false;
-    launch_slices<true>(q, W, X, Y, N, K, M, bias, add_to_y, N, select_config(geometry_rows, K), out_ev);
+    launch_slices<true>(q, W, X, Y, N, K, M, bias, add_to_y, N, select_config(geometry_rows, K), out_ev, emit);
     return true;
 }
 

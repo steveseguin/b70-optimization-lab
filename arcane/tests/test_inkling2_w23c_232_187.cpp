@@ -11,6 +11,7 @@
 // single groups, alternating, stray high bits), NQA 56 (and 53, 128 at n = 2304).
 // Bench (argument "bench"): one Inkling decode step's six boundary saves at n = 2304, NQA = 56 (masks 0x7f 0x7e 0x38
 // 0x38 0x78 0x60 vs all 0), interleaved A B B A rounds, wall and kernel (event) time per step.
+#include "device.hpp"
 #include "xe2_depth_mix.hpp"
 
 #include <sycl/sycl.hpp>
@@ -123,7 +124,7 @@ Result run_arm(Bufs &b, const Case &c, uint32_t arm_mask) {
         s.ntok = M; s.n = n; s.ns = 1; s.nq = 0; s.st[0] = b.state(blk); s.st_ld = size_t(n);
         s.T = T; s.t0 = t0; s.tinv = b.tinv; s.tsc = b.tsc; s.NQA = b.nqa; s.qall = b.qall;
         s.save_slot = blk; s.save_qg_mask = arm_mask;
-        dm::launch_mix(q, s);
+        dm::launch_mix(q, s, ::b70::prof_emit);
     }
     dm::MixArgs a{};
     a.ntok = M; a.n = n; a.ns = c.NS; a.nq = c.nq;
@@ -142,7 +143,7 @@ Result run_arm(Bufs &b, const Case &c, uint32_t arm_mask) {
     a.tinv = b.tinv; a.tsc = b.tsc; a.T = T; a.t0 = t0; a.NQA = b.nqa; a.qi0 = c.qi0;
     for (int s = 0; s + 1 < c.NS; ++s) a.slot[s] = s;
     a.save_slot = c.NS - 1; a.qall = b.qall; a.save_qg_mask = arm_mask;
-    dm::launch_mix(q, a);
+    dm::launch_mix(q, a, ::b70::prof_emit);
     q.wait_and_throw();
     Result r;
     r.tinv.resize(size_t(NSLOT) * TMAX);
@@ -273,7 +274,7 @@ int refusals(sycl::queue &q) {
     int ok = 0;
     auto expect_throw = [&](const char *what, dm::MixArgs s) {
         try {
-            dm::launch_mix(q, s);
+            dm::launch_mix(q, s, ::b70::prof_emit);
             std::printf("REFUSE-MISSING %s\n", what);
         } catch (const std::runtime_error &e) {
             ++ok;
@@ -306,7 +307,7 @@ int bench(sycl::queue &q) {
                 s.ntok = M; s.n = n; s.ns = 1; s.nq = 0; s.st[0] = b.state(src % NSLOT);
                 s.T = MAXM; s.t0 = 0; s.tinv = b.tinv; s.tsc = b.tsc; s.NQA = nqa; s.qall = b.qall;
                 s.save_slot = src % NSLOT; s.save_qg_mask = selective ? sel[src] : 0u;
-                dm::launch_mix(q, s);
+                dm::launch_mix(q, s, ::b70::prof_emit);
             }
         };
         auto sample = [&](bool selective, double &wall_us, double &dev_us) {

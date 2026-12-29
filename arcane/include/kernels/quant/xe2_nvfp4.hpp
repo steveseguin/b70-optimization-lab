@@ -38,7 +38,7 @@
 // queue), no reinterpret_cast type punning (weights are uint32 words, vector loads via sycl::vec::load on decorated
 // global multi_ptrs), nullable pointers are only offset on the paths that use them.
 
-#include "device.hpp"
+#include "prof_hook.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -1596,7 +1596,8 @@ template <int KIND> inline const char* wide_full_raw_shape_error(int rows, int c
 template <int KIND>
 inline void launch_wide_full_raw(sycl::queue& q, const Workspace& ws, const uint32_t* W, const uint32_t* raw,
                                  int rows, int cols, const uint16_t* P, uint16_t* Hp, float* Y, const float* escale,
-                                 int tile_bound = 0, float beta = 4.0f, float lb = 25.0f) {
+                                 int tile_bound = 0, float beta = 4.0f, float lb = 25.0f,
+                                 ProfEmitFn emit = nullptr) {
     if (const char* err = wide_full_raw_shape_error<KIND>(rows, cols)) throw std::invalid_argument(err);
     const size_t out_rows = KIND == KIND_GATEUP ? size_t(2) * size_t(rows) : size_t(rows);
     WideFullRawK<KIND> k;
@@ -1607,8 +1608,9 @@ inline void launch_wide_full_raw(sycl::queue& q, const Workspace& ws, const uint
     k.P = P; k.Hp = Hp; k.Y = Y; k.escale = escale; k.beta = beta; k.lb = lb;
     const int units = KIND == KIND_GATEUP ? rows / 16 : rows / 32;
     const int tiles = tile_bound > 0 && tile_bound < ws.max_tiles ? tile_bound : ws.max_tiles;
-    ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(tiles) * 2,
-                                                       static_cast<size_t>(units / 4) * 64}, {1, 64}), k));
+    const sycl::event ev = q.parallel_for(sycl::nd_range<2>({static_cast<size_t>(tiles) * 2,
+                                                             static_cast<size_t>(units / 4) * 64}, {1, 64}), k);
+    (void)(emit ? emit(ev) : ev);
 }
 } // namespace detail
 inline int max_tiles_for(int max_tokens, int top_k, int n_exp) {
@@ -1681,59 +1683,69 @@ inline int seg_workers_m1(int nseg) {
 }
 
 template <class K>
-inline void launch_prod(sycl::queue &q, const K &k0, int nsrc, int nfb) {
+inline void launch_prod(sycl::queue &q, const K &k0, int nsrc, int nfb,
+                        ProfEmitFn emit = nullptr) {
     const size_t lanes = (size_t)K::GS * (size_t)k0.nw * (size_t)SG;
     const size_t slm = (size_t)k0.nseg * (size_t)K::G * (size_t)K::R * 16u;
     if (lanes > 1024u || slm * sizeof(float) > 131072u)
         throw std::runtime_error("nvfp4::launch_prod: shape exceeds Xe2 WG/SLM limits");
-    ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+    const sycl::event ev = q.submit([&](sycl::handler &h) {
         K k = k0;
         k.part = sycl::local_accessor<float, 1>(sycl::range<1>(slm), h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)nsrc, (size_t)nfb * lanes), sycl::range<2>(1, lanes)), k);
-    }));
+    });
+    (void)(emit ? emit(ev) : ev);
 }
 
 template <int AIN, bool CMP>
 inline void launch_down1(sycl::queue &q, const typename Down1K<AIN, CMP>::Base &base, const float *wts,
-                         const float *escale, float *out, int E, bool add, bool full, bool write_y) {
+                         const float *escale, float *out, int E, bool add, bool full, bool write_y,
+                         ProfEmitFn emit = nullptr) {
     Down1K<AIN, CMP> k;
     k.p = base; k.wts = wts; k.escale = escale; k.out = out; k.E = E; k.add = add; k.full = full; k.store_y = write_y;
     const size_t lanes = (size_t)base.top_k * SG, slm = (size_t)base.top_k * 16u;
     if (lanes > 1024u) throw std::runtime_error("nvfp4::launch_down1: top_k exceeds the work-group limit");
-    ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+    const sycl::event ev = q.submit([&](sycl::handler &h) {
         k.p.part = sycl::local_accessor<float, 1>(sycl::range<1>(slm), h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>(1, (size_t)(E / 16) * lanes), sycl::range<2>(1, lanes)), k);
-    }));
+    });
+    (void)(emit ? emit(ev) : ev);
 }
 
-inline void launch_group(sycl::queue &q, Workspace &ws, const int32_t *ids, int nslots, int exp_lo, int nexp) {
+inline void launch_group(sycl::queue &q, Workspace &ws, const int32_t *ids, int nslots, int exp_lo, int nexp,
+                         ProfEmitFn emit = nullptr) {
     if (nexp <= 0 || nexp > 4096) throw std::runtime_error("nvfp4: grouping supports 1..4096 local experts");
-    ::b70::prof_emit(q.submit([&](sycl::handler &h) {
+    const sycl::event ev = q.submit([&](sycl::handler &h) {
         GroupK k;
         k.ids = ids; k.nslots = nslots; k.exp_lo = exp_lo; k.nexp = nexp;
         k.ntiles = ws.ntiles; k.tile_exp = ws.tile_exp; k.tile_n = ws.tile_n; k.tile_slot = ws.tile_slot;
         k.max_tiles = ws.max_tiles;
         k.cnt = sycl::local_accessor<int32_t, 1>(sycl::range<1>((size_t)3 * nexp), h);
         h.parallel_for(sycl::nd_range<1>(1024, 1024), k);
-    }));
+    });
+    (void)(emit ? emit(ev) : ev);
 }
 
 template <int ROWS>
-inline void launch_split(sycl::queue &q, Workspace &ws, const float *X, size_t ldx, int xdiv, int M, int K, int ntiles_host) {
+inline void launch_split(sycl::queue &q, Workspace &ws, const float *X, size_t ldx, int xdiv, int M, int K, int ntiles_host,
+                         ProfEmitFn emit = nullptr) {
     SplitK<ROWS> k;
     k.X = X; k.ldx = ldx; k.xdiv = xdiv; k.M = M; k.steps = K / 16;
     k.ntiles = ws.ntiles; k.tile_n = ws.tile_n; k.tile_slot = ws.tile_slot; k.P = ws.parts;
     const size_t lanes = (size_t)k.steps * SG, wg = 256;
-    ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)ntiles_host, (lanes + wg - 1) / wg * wg), sycl::range<2>(1, wg)), k));
+    const sycl::event ev = q.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)ntiles_host, (lanes + wg - 1) / wg * wg), sycl::range<2>(1, wg)), k);
+    (void)(emit ? emit(ev) : ev);
 }
 
 inline void launch_split_rows(sycl::queue &q, Workspace &ws, const float *X, size_t ldx, int M, int K, const int32_t *ids,
-                              int top_k, int exp_lo, int exp_hi) {
+                              int top_k, int exp_lo, int exp_hi,
+                              ProfEmitFn emit = nullptr) {
     SplitRowsK k;
     k.X = X; k.ldx = ldx; k.M = M; k.rc = rc_for(M); k.steps = K / 16; k.P = ws.xparts;
     k.ids = ids; k.top_k = top_k; k.nslots = M * top_k; k.exp_lo = exp_lo; k.exp_hi = exp_hi; k.lead = ws.lead;
     const size_t lanes = (size_t)k.steps * SG, wg = 256;
-    ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>((lanes + wg - 1) / wg * wg, wg), k));
+    const sycl::event ev = q.parallel_for(sycl::nd_range<1>((lanes + wg - 1) / wg * wg, wg), k);
+    (void)(emit ? emit(ev) : ev);
 }
 
 inline void check_act(const ActParams &ap) {
@@ -1772,7 +1784,8 @@ template <class F> inline void with_rc(int M, F &&f) {
 // Dense: Y[m][n] = sum_k X[m][k] W[n][k] (+ bias[n]); W = NVT tiles of N x K. M <= 8: no workspace needed (ws may be
 // null); M > 8: ws with max_tokens >= M and max_k >= K.
 inline void launch_nvfp4_gemm(sycl::queue &q, Workspace *ws, const uint32_t *Wt, const float *X, float *Y, int N, int K,
-                              int M, const float *bias = nullptr) {
+                              int M, const float *bias = nullptr,
+                              ProfEmitFn emit = nullptr) {
     using namespace detail;
     if (!shape_ok(N, K) || M <= 0) throw std::runtime_error("nvfp4 gemm: N % 16, K % 64, M > 0 required");
     const int steps = K / 16, nseg = (steps + SEG - 1) / SEG;
@@ -1788,25 +1801,25 @@ inline void launch_nvfp4_gemm(sycl::queue &q, Workspace *ws, const uint32_t *Wt,
                 if (N % 32 == 0) {
                     ProdK<RC, 1, KIND_PLAIN, ROWS_DENSE, 0, 2> k;
                     fill(k);
-                    launch_prod(q, k, 1, N / 32);
+                    launch_prod(q, k, 1, N / 32, emit);
                     return;
                 }
             }
             {
                 ProdK<RC, 1, KIND_PLAIN, ROWS_DENSE, 0, 1> k;
                 fill(k);
-                launch_prod(q, k, 1, N / 16);
+                launch_prod(q, k, 1, N / 16, emit);
             }
         });
         return;
     }
     if (!ws || M > ws->max_tiles * TS || K > ws->max_k) throw std::runtime_error("nvfp4 gemm: workspace too small");
     const int nt = (M + TS - 1) / TS;
-    launch_split<ROWS_DENSE>(q, *ws, X, (size_t)K, 1, M, K, nt);
+    launch_split<ROWS_DENSE>(q, *ws, X, (size_t)K, 1, M, K, nt, emit);
     ProdK<8, 2, KIND_PLAIN, ROWS_DENSE, 1> k;
     fill(k);
     k.P = ws->parts;
-    launch_prod(q, k, nt, N / 16);
+    launch_prod(q, k, nt, N / 16, emit);
 }
 
 // MoE gate|up + activation. Wt: NVT tiles of the shard's experts (expert e at Wt + (e - exp_lo) * tile_words(2 FF, K);
@@ -1819,7 +1832,8 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                                          const int32_t *exp_ids, const float *escale, float *H, int M, int top_k, int FF,
                                          int K, ActParams ap = {}, int exp_lo = 0, int exp_hi = 1 << 30,
                                          bool reuse_grouping = false, WeightFormat format = WeightFormat::NVT,
-                                         const uint32_t *raw_gu = nullptr, bool skip_h_write = false) {
+                                         const uint32_t *raw_gu = nullptr, bool skip_h_write = false,
+                                         ProfEmitFn emit = nullptr) {
     using namespace detail;
     check_act(ap);
     const bool pre = (M > 8) || (M > 0 && top_k > 0 && (size_t)M * (size_t)top_k > (size_t)SMALL_SLOTS);
@@ -1850,20 +1864,20 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
             if (M == 1) {
                 const int nw_c = std::min(nseg, 32);
                 if (wsok) {
-                    launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi);
+                    launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi, emit);
                     ProdK<1, 1, KIND_GATEUP, ROWS_LEADER, 1, 2, 1, true> k;
                     fill(k); k.nw = nw_c; k.P = ws->xparts; k.Hp = ws->hparts;
-                    launch_prod(q, k, nslots, FF / 16);
+                    launch_prod(q, k, nslots, FF / 16, emit);
                     ws->has_small_hparts = true;
                 } else {
                     ProdK<1, 1, KIND_GATEUP, ROWS_LEADER, 0, 2, 1, true> k;
                     fill(k); k.nw = nw_c;
-                    launch_prod(q, k, nslots, FF / 16);
+                    launch_prod(q, k, nslots, FF / 16, emit);
                 }
             } else {
                 if (!wsok) throw std::runtime_error("nvfp4 compact: M=2..8 requires a workspace");
                 if (!q.is_in_order()) throw std::invalid_argument("nvfp4 compact list requires an in-order queue");
-                launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi);
+                launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi, emit);
                 const int leaders = std::min(nslots, eff_exp_hi - exp_lo);
                 const int nw_list = seg_workers(nseg, GuListK<true>::GS);
                 if (nw_list == nseg && nw_list >= M) {
@@ -1872,7 +1886,7 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                         fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
                         if (skip_h_write) k.Y = nullptr;
                         k.raw = raw_gu; k.raw_estride = (size_t)(2 * FF) * (K / 64);
-                        launch_prod(q, k, leaders, FF / 16);
+                        launch_prod(q, k, leaders, FF / 16, emit);
                     };
                     // K = 2304: compile-time 144 steps and nine full segments. M <= 4 also removes the unreachable
                     // high-overlap path. Larger tiles still share SLM between gate and up for n > 4.
@@ -1884,7 +1898,7 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                     fill(k); k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
                     if (skip_h_write) k.Y = nullptr;
                     k.raw = raw_gu; k.raw_estride = (size_t)(2 * FF) * (K / 64);
-                    launch_prod(q, k, leaders, FF / 16);
+                    launch_prod(q, k, leaders, FF / 16, emit);
                 }
                 ws->has_small_lead = true; ws->has_small_hparts = true;
             }
@@ -1900,14 +1914,14 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                 fill(k);
                 k.nw = seg_workers_m1(nseg);
                 if (wsok) k.Hp = ws->hparts;
-                launch_prod(q, k, nslots, nfb);
+                launch_prod(q, k, nslots, nfb, emit);
                 if (wsok) ws->has_small_hparts = true;
             } else { // the rows split once and the leader list built once (SplitRowsK); per-expert tiles
-                launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi);
+                launch_split_rows(q, *ws, X, (size_t)K, M, K, exp_ids, top_k, exp_lo, eff_exp_hi, emit);
                 ProdK<8, 1, KIND_GATEUP, ROWS_LIST, 2, BS> k;
                 fill(k);
                 k.P = ws->xparts; k.apitch = rc_for(M); k.Hp = ws->hparts; k.lead = ws->lead;
-                launch_prod(q, k, nslots, nfb);
+                launch_prod(q, k, nslots, nfb, emit);
                 ws->has_small_lead = true;
                 ws->has_small_hparts = true;
             }
@@ -1919,7 +1933,7 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                 constexpr int RC = decltype(tag)::value;
                 ProdK<RC, 1, KIND_GATEUP, ROWS_LEADER, 0, RC == 8 ? 1 : 2> k;
                 fill(k);
-                launch_prod(q, k, nslots, FF / 16);
+                launch_prod(q, k, nslots, FF / 16, emit);
             });
         }
         return;
@@ -1929,7 +1943,7 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
                            ws->gu_ids == exp_ids && ws->gu_M == M && ws->gu_top_k == top_k &&
                            ws->gu_exp_lo == exp_lo && ws->gu_exp_hi == eff_exp_hi;
     if (!can_reuse) {
-        launch_group(q, *ws, exp_ids, nslots, exp_lo, nexp);
+        launch_group(q, *ws, exp_ids, nslots, exp_lo, nexp, emit);
         ws->has_small_lead = false;
         ws->has_small_hparts = false;
         ws->has_prefill_group = true;
@@ -1937,11 +1951,11 @@ inline void launch_nvfp4_moe_gate_up_act(sycl::queue &q, Workspace *ws, const ui
         ws->gu_exp_lo = exp_lo; ws->gu_exp_hi = eff_exp_hi; ws->gu_ids = exp_ids;
     }
     const int mt = std::min(ws->max_tiles, max_tiles_for(M, top_k, nexp));
-    launch_split<ROWS_TILES>(q, *ws, X, (size_t)K, top_k, M, K, mt);
+    launch_split<ROWS_TILES>(q, *ws, X, (size_t)K, top_k, M, K, mt, emit);
     ProdK<8, 2, KIND_GATEUP, ROWS_TILES, 1> k;
     fill(k);
     k.P = ws->parts; k.ntiles = ws->ntiles; k.tile_exp = ws->tile_exp; k.tile_n = ws->tile_n; k.tile_slot = ws->tile_slot;
-    launch_prod(q, k, mt, FF / 16);
+    launch_prod(q, k, mt, FF / 16, emit);
 }
 
 // MoE down + ordered weighted reduce. Wt: NVT tiles of the shard's experts (E x FF each); H [M * top_k][FF];
@@ -1956,7 +1970,8 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
                                          int M, int top_k, int E, int FF, bool add_to_out = false, int exp_lo = 0,
                                          int exp_hi = 1 << 30, bool from_gate_up = false,
                                          WeightFormat format = WeightFormat::NVT, bool write_y = false,
-                                         const uint32_t *raw_dn = nullptr, bool skip_combine = false) {
+                                         const uint32_t *raw_dn = nullptr, bool skip_combine = false,
+                                         ProfEmitFn emit = nullptr) {
     using namespace detail;
     const bool pre = (M > 8) || (M > 0 && top_k > 0 && (size_t)M * (size_t)top_k > (size_t)SMALL_SLOTS);
     if (pre && format != WeightFormat::NVT) throw std::runtime_error("nvfp4 compact: prefill requires the NVT layout");
@@ -1988,21 +2003,21 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
                 if (use_m1_hp) {
                     ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 1, 1, 1, true> k;
                     fill(k); k.P = ws->hparts;
-                    launch_down1<1, true>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y);
+                    launch_down1<1, true>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y, emit);
                 } else {
                     ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 0, 1, 1, true> k;
                     fill(k);
-                    launch_down1<0, true>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y);
+                    launch_down1<0, true>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y, emit);
                 }
             } else {
                 if (use_m1_hp) {
                     ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 1, 1, 1, false> k;
                     fill(k); k.P = ws->hparts;
-                    launch_down1<1, false>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y);
+                    launch_down1<1, false>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y, emit);
                 } else {
                     ProdK<1, 1, KIND_PLAIN, ROWS_LEADER, 0, 1, 1, false> k;
                     fill(k);
-                    launch_down1<0, false>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y);
+                    launch_down1<0, false>(q, k, exp_wts, escale, out, E, add_to_out, exp_lo == 0 && eff_exp_hi == ws->n_exp, write_y, emit);
                 }
             }
             return;
@@ -2017,7 +2032,7 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
                     auto run = [&](auto k) {
                         fill(k); k.P = ws->hparts; k.lead = ws->lead;
                         k.raw = raw_dn; k.raw_estride = (size_t)E * (FF / 64);
-                        launch_prod(q, k, leaders, nfb);
+                        launch_prod(q, k, leaders, nfb, emit);
                     };
                     if (BS == 2 && steps == 72 && nseg == 5) run(DnListK<true, true>{});
                     else if (BS == 2 && nseg == 5) run(DnListK<true>{});
@@ -2025,7 +2040,7 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
                 } else {
                     ProdK<8, 1, KIND_PLAIN, ROWS_LIST, 1, BS> k;
                     fill(k); k.P = ws->hparts; k.lead = ws->lead;
-                    launch_prod(q, k, nslots, nfb);
+                    launch_prod(q, k, nslots, nfb, emit);
                 }
             } else if constexpr (BS <= 2) { // H split on the fly (RC 8: one block per sub-group, no room for two)
                 with_rc(M, [&](auto tag) {
@@ -2034,11 +2049,11 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
                     if (format == WeightFormat::COMPACT) {
                         ProdK<RC, 1, KIND_PLAIN, ROWS_LEADER, 0, BSX, -1, true> k;
                         fill(k);
-                        launch_prod(q, k, nslots, E / (16 * BSX));
+                        launch_prod(q, k, nslots, E / (16 * BSX), emit);
                     } else {
                         ProdK<RC, 1, KIND_PLAIN, ROWS_LEADER, 0, BSX> k;
                         fill(k);
-                        launch_prod(q, k, nslots, E / (16 * BSX));
+                        launch_prod(q, k, nslots, E / (16 * BSX), emit);
                     }
                 });
             }
@@ -2052,7 +2067,7 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
         const int nexp = eff_exp_hi - exp_lo;
         const bool reuse_grp = gu_match && ws->has_prefill_group;
         if (!reuse_grp) {
-            launch_group(q, *ws, exp_ids, nslots, exp_lo, nexp);
+            launch_group(q, *ws, exp_ids, nslots, exp_lo, nexp, emit);
             ws->has_small_lead = false;
             ws->has_small_hparts = false;
             ws->has_prefill_group = true;
@@ -2060,17 +2075,18 @@ inline void launch_nvfp4_moe_down_reduce(sycl::queue &q, Workspace *ws, const ui
             ws->gu_exp_lo = exp_lo; ws->gu_exp_hi = eff_exp_hi; ws->gu_ids = exp_ids;
         }
         const int mt = std::min(ws->max_tiles, max_tiles_for(M, top_k, nexp));
-        launch_split<ROWS_TILES>(q, *ws, H, (size_t)FF, 1, M, FF, mt);
+        launch_split<ROWS_TILES>(q, *ws, H, (size_t)FF, 1, M, FF, mt, emit);
         ProdK<8, 2, KIND_PLAIN, ROWS_TILES, 1> k;
         fill(k);
         k.P = ws->parts; k.ntiles = ws->ntiles; k.tile_exp = ws->tile_exp; k.tile_n = ws->tile_n; k.tile_slot = ws->tile_slot;
-        launch_prod(q, k, mt, E / 16);
+        launch_prod(q, k, mt, E / 16, emit);
     }
     CombineK c;
     c.Y = ws->y; c.ids = exp_ids; c.wts = exp_wts; c.escale = escale; c.out = out; c.M = M; c.top_k = top_k; c.E = E;
     c.exp_lo = exp_lo; c.exp_hi = eff_exp_hi; c.add = add_to_out; c.full = exp_lo == 0 && eff_exp_hi == ws->n_exp;
     const size_t wg = 256;
-    ::b70::prof_emit(q.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)M, ((size_t)E + wg - 1) / wg * wg), sycl::range<2>(1, wg)), c));
+    const sycl::event ev = q.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t)M, ((size_t)E + wg - 1) / wg * wg), sycl::range<2>(1, wg)), c);
+    (void)(emit ? emit(ev) : ev);
 }
 
 } // namespace b70::nvfp4

@@ -379,7 +379,7 @@ void grouped(sycl::queue& q, std::mt19937& rng) {
                 if (bf16) {
                     // Same BF16 family that launch_gemm selects for these VerifyScope rows.
                     dispatch_gemv_mr<GGML_BF16,M>(q,reinterpret_cast<const uint8_t*>(w.p+g*N*K),in,out,N,K);
-                } else if (!q8p_dpas::launch_q8p_dpas_m8(q,GGML_Q8_0_P,p.p+g*bytes,in,out,N,K,M,nullptr,false,N))
+                } else if (!q8p_dpas::launch_q8p_dpas_m8(q,GGML_Q8_0_P,p.p+g*bytes,in,out,N,K,M,nullptr,false,N, ::b70::prof_emit))
                     throw std::runtime_error("Q8P reference");
                 if (M>1) dsv41_attn::insert_wo_a_group_out(q,gy.p,ref.p,M,g);
             }

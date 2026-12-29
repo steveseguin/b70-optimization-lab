@@ -2,7 +2,7 @@
 // Carbon Pro, Wave-15G Track C: XeBit4 FP16 gate/up + sigmoid gate and FWHT/down + add.
 // Source shexp_dpas_kernels.hpp SHA-256 5f06381370e5c22eee12b831c631e878ffbd9f0bc52b2005249a57e80906a085.
 // Qwen4 only. DPAS narrows the rotated input and intermediate activations to FP16.
-#include "gguf.hpp"
+#include "ggml_types.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>

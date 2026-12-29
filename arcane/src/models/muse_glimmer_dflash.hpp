@@ -1216,7 +1216,7 @@ class Assistant : private History {
         if (uniform_ && n <= max_rows && w.type == GGML_Q4_K) {
             for (int m0 = 0; m0 < n; ) {
                 const int step = std::min(8, n - m0);
-                q4k_uniform::project(*p.q, w, src + size_t(m0) * w.K, dst + size_t(m0) * w.N, step);
+                q4k_uniform::project(*p.q, w, src + size_t(m0) * w.K, dst + size_t(m0) * w.N, step, ::b70::prof_emit);
                 m0 += step;
             }
             return;
@@ -1400,7 +1400,7 @@ class Assistant : private History {
                 for (int m0 = 0; m0 < n; ) {
                     const int step = std::min(8, n - m0);
                     q4k_uniform::gate_up_swiglu(*p.q, w.gate, w.up, p.conv + size_t(m0) * embd,
-                                                swiglu_out + size_t(m0) * w.gate.N, step);
+                                                swiglu_out + size_t(m0) * w.gate.N, step, ::b70::prof_emit);
                     m0 += step;
                 }
             }

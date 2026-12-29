@@ -1054,7 +1054,7 @@ private:
                 save.T = batch; save.tinv = decode_inv; save.tsc = decode_scores; save.NQA = query_count;
                 save.qall = decode_queries; save.save_slot = int(num_saved);
                 save.save_qg_mask = kept;   // 0: every group
-                depth_mix::launch_mix(dc.q, save);
+                depth_mix::launch_mix(dc.q, save, ::b70::prof_emit);
                 saved_boundaries[num_saved++] = ptr;
             }
         }
@@ -1063,7 +1063,7 @@ private:
     void block_mix(const BlockList &saved, const float *cur, const float *query, int queries, int m, float *out) {
         auto mix = block_mix_args(saved, cur, query, queries, m);
         for (int j = 0; j < queries; ++j) mix.out[j] = out + size_t(j) * m * block_width;
-        depth_mix::launch_mix(dc.q, mix);
+        depth_mix::launch_mix(dc.q, mix, ::b70::prof_emit);
     }
 
     void prepare_decode_messages(const BlockList &bank, const float *last, int m) {
@@ -1079,7 +1079,7 @@ private:
         ScopedProfSink sink(prof, "feedback control");
         if (wide_fast_ctl_on && fast_rows && inkling_wide_fast::control_supported(ctl))
             inkling_wide_fast::launch_control(dc.q, ctl, prof_emit);
-        else depth_mix::launch_control(dc.q, ctl);
+        else depth_mix::launch_control(dc.q, ctl, ::b70::prof_emit);
     }
 
     void attention_inputs(const BlockList &saved, const VisitWeights &w, const float *cur, bool full,
@@ -1096,7 +1096,7 @@ private:
                 mix.norm_w[j] = w.norm[j];
                 if (m == 1) { mix.ps = cells; mix.parts[j] = bs.proj_parts + 3 * size_t(j) * cells; }
             }
-            depth_mix::launch_mix(dc.q, mix);
+            depth_mix::launch_mix(dc.q, mix, ::b70::prof_emit);
             return;
         }
         depth_mix::NormArgs norm{};
@@ -1120,7 +1120,7 @@ private:
             norm.j[j] = {x, block_width, w.norm[j], bs.normalized + size_t(j) * cells, block_width};
             if (m == 1) { norm.j[j].ps = cells; norm.j[j].parts = bs.proj_parts + 3 * size_t(j) * cells; }
         }
-        depth_mix::launch_rmsnorm(dc.q, norm);
+        depth_mix::launch_rmsnorm(dc.q, norm, ::b70::prof_emit);
     }
 
     static bool needs_parts(const inkling_ops::ProjectionList &jobs, int m) {
@@ -1439,7 +1439,7 @@ private:
             auto mix = block_mix_args(saved, ffn_input, w.ffn_query, 1, m);
             if (feedback) {
                 mix.out[0] = bs.mixed;
-                depth_mix::launch_mix(dc.q, mix);
+                depth_mix::launch_mix(dc.q, mix, ::b70::prof_emit);
                 depth_mix::CtlArgs ctl{};
                 ctl.n = block_width; ctl.ntok = m; ctl.half = w.packed_control; ctl.z = bs.z;
                 ctl.cur[0] = bs.mixed; ctl.msg[0] = messages + cells; ctl.y[0] = bs.controlled;
@@ -1449,11 +1449,11 @@ private:
                 norm.n = block_width; norm.nrows = m; norm.nj = 1; norm.eps = norm_epsilon;
                 norm.j[0] = {bs.controlled, block_width, w.ffn_norm, bs.normalized, block_width};
                 if (m == 1 && p < 20 && compact_nv) { norm.j[0].parts = bs.proj_parts; norm.j[0].ps = block_width; }
-                depth_mix::launch_rmsnorm(dc.q, norm);
+                depth_mix::launch_rmsnorm(dc.q, norm, ::b70::prof_emit);
             } else {
                 mix.norm = true; mix.norm_w[0] = w.ffn_norm; mix.y[0] = bs.normalized;
                 if (m == 1 && p < 20 && compact_nv) { mix.parts[0] = bs.proj_parts; mix.ps = block_width; }
-                depth_mix::launch_mix(dc.q, mix);
+                depth_mix::launch_mix(dc.q, mix, ::b70::prof_emit);
             }
             float *next = il % 6 == 5 ? bs.boundary[size_t(il / 6)] : bs.rolling[il % 2];
             const size_t state = size_t(il) * conv_stride + 3 * (2 * kv_width + block_width);
@@ -1467,7 +1467,7 @@ private:
         }
         auto mix = block_mix_args(saved, cur, final_query, 1, m);
         mix.norm = true; mix.norm_w[0] = final_norm; mix.y[0] = bs.normalized;
-        depth_mix::launch_mix(dc.q, mix);
+        depth_mix::launch_mix(dc.q, mix, ::b70::prof_emit);
         return bs.normalized;
     }
 
@@ -1488,7 +1488,7 @@ private:
         depth_mix::NormArgs a{};
         a.nj = 1; a.nrows = m; a.n = width; a.eps = norm_epsilon;
         a.j[0] = {embedding, width, weight_f32("token_embd_norm.weight"), embedding, width};
-        depth_mix::launch_rmsnorm(q, a);
+        depth_mix::launch_rmsnorm(q, a, ::b70::prof_emit);
         float* final = forward_blocks(embedding, plan);
         if (plan.rows) {
             ScopedProfSink head(prof, "output head");

@@ -2199,7 +2199,7 @@ private:
         if (quality_mode != QualityMode::Lossless && w.N == N && w.K == K) {
             // Gemma passes a complete rank-local weight at every M, including a fused gate/up or vocab shard.
             if (w.type == GGML_Q8_0_P && q8p_dpas_enabled && M <= 8 &&
-                q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, N, K, M, nullptr, false, nullptr, N)) return;
+                q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, N, K, M, nullptr, false, nullptr, N, ::b70::prof_emit)) return;
             // VerifyScope selects the same F32 reduction as serial decode. Prefill uses the actual batch size.
             if (w.type == GGML_F32 && dispatch_m(M) >= 2 &&
                 f32_smalln::launch_f32_smalln(q, reinterpret_cast<const float*>(w.ptr), x, y, N, K, M)) return;

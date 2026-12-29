@@ -6,6 +6,7 @@
 #include "deepseek41_prefill_fast.hpp"
 
 #ifdef TEST_GPU_MODE
+#include "device.hpp"
 #include "xe2_dsv41_iquant_moe_dpas.hpp"
 #include "xe2_q8p_dpas_m8.hpp"
 #endif

@@ -151,7 +151,7 @@ Floats rand_floats(size_t n, std::mt19937& rng) {
 // Baselines
 // ---------------------------------------------------------------------------------------------------------------------
 void base_q8p(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int N, int K, int M) {
-    require(q8::launch_q8p_dpas_m8(q, GGML_Q8_0_P, W, X, Y, N, K, M, nullptr, false, N), "baseline Q8_0_P declined");
+    require(q8::launch_q8p_dpas_m8(q, GGML_Q8_0_P, W, X, Y, N, K, M, nullptr, false, N, ::b70::prof_emit), "baseline Q8_0_P declined");
 }
 template <int RC, int NT, int WN, int WK>
 void q6_slice(sycl::queue& q, const uint8_t* W, const float* X, float* Y, int N, int K, int M) {

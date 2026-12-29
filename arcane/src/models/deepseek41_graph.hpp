@@ -877,7 +877,7 @@ inline void project_dense(sycl::queue& q, const DevWeight& w, const float* x, fl
             // The M8 launcher slices wider batches internally (winning N <= 5120 at M=9..32;
             // wider N=32768/20480 uses the single-pass GEMM path at M=9..32 and EsimdXmx at M>=33).
             if (M <= 8 || verify_mode_on() || (q8p_fp16_prefill && M <= 32 && w.N <= 5120)) {
-                if (q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, w.N))
+                if (q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, w.N, w.K, M, nullptr, false, w.N, ::b70::prof_emit))
                     return;
             } else if (q8p_fp16_prefill && w.N >= 128) {
                 const bool can_reuse = reuse_p && !verify_mode_on() && M >= 64 && (M % 32) == 0 && w.N >= 1024;

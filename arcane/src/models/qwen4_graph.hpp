@@ -6875,7 +6875,7 @@ private:
                               const float* bias = nullptr, bool add = false) const {
         if (!bias && !add && try_wide_verify_dense(q, w, x, y, n, k, M, wide)) return;
         if (w.type == GGML_Q8_0_P && use_q8p_m8(M, wide) && n == w.N && k == w.K &&
-            q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, n, k, M, bias, add)) return;
+            q8p_dpas::launch_q8p_dpas_m8(q, w.type, w.ptr, x, y, n, k, M, bias, add, 0, ::b70::prof_emit)) return;
         launch_gemm_normed_xmx(q, w, x, y, n, k, M, reuse, bias, add, !wide);
     }
 
@@ -8203,7 +8203,7 @@ private:
                 q, lw.wq.type, lw.wq.ptr, rk.d_qfull, 2 * q_dim_loc,
                 lw.wk.type, lw.wk.ptr, rk.d_k, kv_dim_loc,
                 lw.wv.type, lw.wv.ptr, rk.d_v, kv_dim_loc,
-                rk.d_cur, cfg.n_embd, M);
+                rk.d_cur, cfg.n_embd, M, ::b70::prof_emit);
         } else {
             if (!kv_only) {
                 ScopedProfSink _(pr, l_qkv, static_cast<double>(lw.wq.nbytes));

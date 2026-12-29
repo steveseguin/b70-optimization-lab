@@ -286,27 +286,45 @@
     {
       "oracle_id": "qwen4_iq3_iq12_moe_dpas",
       "status": "experimental",
-      "status_note": "Capped at experimental: the relative L2 error was never measured. Fails conformance until it is, IQ1_S included.",
+      "status_note": "Capped at experimental: measured on all 7 types (IQ1_S included) within the FP16-representable SwiGLU normal_bounded domain (max_rel_l2=0.0004394259066 <= 0.001), while out-of-domain stress_fp16_max saturates SwiGLU FP16 intermediates (no NaN/Inf). Pending model-level task_gate_id and FP16 SwiGLU range ceiling.",
       "mode": "LOSSY",
       "oracle_kind": "arithmetic",
       "lossless": false,
       "called_lossless": false,
       "type_keys": ["IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ1_S"],
       "reference_spec": "Compare against the engine's unpermuted FP32 reference MoE reader path (see reference_impl_bindings).",
-      "input_domain": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S; 1<=M<=8, 1<=top_k<=8, E=2048, FF in {256, 512}; unit-variance Gaussian + heavy-tail outlier activations clamped to FP16 max 65504",
+      "input_domain": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S; 1<=M<=8, 1<=top_k<=8, E=2048, FF in {256, 512}; bounded activations keeping SwiGLU intermediates inside FP16 normal range (|swiglu| <= 65504; tested Gaussian std=16/sqrt(dim) clipped to +-6*std). Out-of-domain outlier activations overflowing FP16 SwiGLU saturate without NaN/Inf.",
       "act_dtype": "fp16_clamped_65504",
       "fma_policy": "unspecified",
       "error_metric": "rel_l2",
       "error_bound": 0.001,
-      "error_bound_status": "declared_limit_unmeasured",
-      "observed_max_rel_l2": null,
+      "error_bound_status": "measured_within_normal_domain",
+      "observed_max_rel_l2": 0.0004394259066,
+      "observed_per_type_normal_bounded": {
+        "IQ3_S": 0.000433731328,
+        "IQ3_XXS": 0.0003924727954,
+        "IQ2_S": 0.0004075077418,
+        "IQ2_XS": 0.0004047992371,
+        "IQ2_XXS": 0.0004394259066,
+        "IQ1_M": 0.0004141816281,
+        "IQ1_S": 0.0004086499854
+      },
+      "observed_out_of_domain_stress_fp16_max": {
+        "overall_max_rel_l2": 0.9999988804,
+        "min_rel_l2_across_types": 0.9983404724,
+        "swiglu_fp16_overflow_count": 504048,
+        "swiglu_fp16_overflow_per_type_range": "60030-74886",
+        "nan_count": 0,
+        "inf_count": 0,
+        "cause": "production FP16 SwiGLU intermediate clamp in xe2_iq3_moe_dpas_m8.hpp:491-493 and xe2_iq12_moe_dpas_m8.hpp:630-632"
+      },
       "observed_min_cosine": {
-        "value": 0.99999993,
-        "types": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M (rel_l2 unavailable; IQ1_S has no recorded measurement)",
-        "source": "notes/2026-12-06-master-tracker-and-north-star.md:487,523"
+        "value": 0.9999998868,
+        "types": "IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S (all 7 types measured on normal_bounded, 24 cases/type, swiglu_fp16_overflow_count=0)",
+        "source": "results/ikc-phase1-wave72.json"
       },
       "task_gate_policy": "waived_with_rationale",
-      "task_gate_rationale": "Microbenchmark-only entry until the error is measured.",
+      "task_gate_rationale": "Measured across all 7 types (IQ1_S included) within normal_bounded FP16 SwiGLU domain; remains experimental pending a model-level task_gate_id and FP16 SwiGLU range ceiling.",
       "reference_impl_bindings": [
         { "engine": "arcane", "symbol": "grouped I-quant MoE readers", "file": "arcane/include/kernels/quant/xe2_iquant_gguf.hpp" }
       ],

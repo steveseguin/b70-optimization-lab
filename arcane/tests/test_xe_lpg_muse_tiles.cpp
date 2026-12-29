@@ -10,6 +10,8 @@
 //   $env:ONEAPI_DEVICE_SELECTOR = 'level_zero:*'
 //   & $exe C:\models\Arcane\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf 2
 // Generated activations with real weights. Timings are diagnostic, in ms.
+#include "device.hpp"
+#include "gguf.hpp"
 #include "xe_lpg_muse_tiles.hpp"
 #include "xe2_gemv.hpp"
 #include <algorithm>
@@ -40,8 +42,8 @@ struct DeviceArray {
 template<int R>
 void project(sycl::queue& q, const DevWeight& w, const float* x, float* y, int m, bool decode) {
     if (decode)
-        return q4k_uniform::launch<1, R>(q, w.ptr, x, y, w.N, w.K);
-    if (!xe_lpg_muse::try_prefill<R>(q, w, x, y, m, true))
+        return q4k_uniform::launch<1, R>(q, w.ptr, x, y, w.N, w.K, ::b70::prof_emit);
+    if (!xe_lpg_muse::try_prefill<R>(q, w, x, y, m, true, ::b70::prof_emit))
         throw std::logic_error("rejected a validated prompt shape");
 }
 
@@ -74,9 +76,9 @@ int check(sycl::queue& q, const TensorInfo& t, int pairs) {
     DevWeight uneven = w;
     uneven.N -= 1;
     uneven.nbytes -= ggml_row_bytes(t.type, k);
-    if (xe_lpg_muse::try_prefill<1>(q, w, x.ptr, y, 1, false) ||
-        xe_lpg_muse::try_prefill<2>(q, uneven, x.ptr, y, 1, true) ||
-        xe_lpg_muse::try_prefill<4>(q, w, x.ptr, y, 0, true))
+    if (xe_lpg_muse::try_prefill<1>(q, w, x.ptr, y, 1, false, ::b70::prof_emit) ||
+        xe_lpg_muse::try_prefill<2>(q, uneven, x.ptr, y, 1, true, ::b70::prof_emit) ||
+        xe_lpg_muse::try_prefill<4>(q, w, x.ptr, y, 0, true, ::b70::prof_emit))
         throw std::logic_error("failed the dispatch guard checks");
 
     int checks = 0;
@@ -92,7 +94,7 @@ int check(sycl::queue& q, const TensorInfo& t, int pairs) {
         std::vector<uint32_t> ref(count), got(count);
         auto launch = [&](int r) {
             if (!r) {
-                if (decode) return q4k_uniform::project(q, w, x.ptr, y, 1);
+                if (decode) return q4k_uniform::project(q, w, x.ptr, y, 1, ::b70::prof_emit);
                 return launch_gemm(q, w.type, w.ptr, x.ptr, y, n, k, m);
             }
             if (r == 1) return project<1>(q, w, x.ptr, y, m, decode);

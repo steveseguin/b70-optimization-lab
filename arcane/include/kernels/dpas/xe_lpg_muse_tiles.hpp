@@ -86,7 +86,8 @@ struct Prompt {
 // Only after q4k_uniform::check has verified the same device bytes. Caller
 // dispatches this at prompt projection sites without bias or accumulation.
 template<int R>
-inline bool try_prefill(sycl::queue& q, const DevWeight& w, const float* x, float* y, int m, bool uniform) {
+inline bool try_prefill(sycl::queue& q, const DevWeight& w, const float* x, float* y, int m, bool uniform,
+                        ProfEmitFn emit = nullptr) {
     static_assert(R == 1 || R == 2 || R == 4);
     if (!uniform || w.type != GGML_Q4_K || !w.ptr || !x || !y ||
         w.N < 1 || w.N % R || w.K < 1 || w.K % 256 || m < 1 || m > 256 ||
@@ -98,8 +99,9 @@ inline bool try_prefill(sycl::queue& q, const DevWeight& w, const float* x, floa
         const size_t groups = (size_t(w.N) + wg * R - 1) / (wg * R);
         const size_t tiles = (m + T - 1) / T;
         const sycl::range<3> grid{(tiles + band - 1) / band, groups * wg, std::min(tiles, band) * 16};
-        prof_emit(q.parallel_for(sycl::nd_range<3>(grid, {1, wg, 16}),
-                                 Prompt<T, R>{reinterpret_cast<const uint32_t*>(w.ptr), x, y, w.N, w.K, m}));
+        const sycl::event ev = q.parallel_for(sycl::nd_range<3>(grid, {1, wg, 16}),
+                                              Prompt<T, R>{reinterpret_cast<const uint32_t*>(w.ptr), x, y, w.N, w.K, m});
+        (void)(emit ? emit(ev) : ev);
     };
     if (m <= 2) run.template operator()<2>();
     else if (m <= 4) run.template operator()<4>();

@@ -18,8 +18,8 @@
     "mmap_policy": ["pack_on_upload", "in_place_allowed"]
   },
   "type_key_contract": {
-    "block_bytes": "Bytes of one native block of the source format, as ggml_block_bytes() returns them (arcane/include/loaders/gguf.hpp:137-176). Never the bytes per 256 columns.",
-    "block_elems": "Elements of one native block, as ggml_block_elems() returns them (arcane/include/loaders/gguf.hpp:96-135).",
+    "block_bytes": "Bytes of one native block of the source format, as ggml_block_bytes() returns them (arcane/include/loaders/ggml_types.hpp:131-170). Never the bytes per 256 columns.",
+    "block_elems": "Elements of one native block, as ggml_block_elems() returns them (arcane/include/loaders/ggml_types.hpp:90-129).",
     "type_namespace": "ggml: the number in ggml_id is used as in upstream GGML. arcane: the number is local to Arcane and must not be exchanged.",
     "block_bytes_256": "Legacy per-type field: block_bytes * (256 / block_elems). Q2_0 is 18 * 4 = 72 and MXFP4 is 17 * 8 = 136."
   },
@@ -158,7 +158,7 @@
         "ggml_id": 1008,
         "planes": ["int8 codes [N][K]", "FP16 scales [N][K/32]"],
         "scale_plane_offset": "weight_rows * K bytes. weight_rows is the stored row count, also when a call computes fewer rows (N < weight_rows).",
-        "source": "arcane/include/loaders/gguf.hpp:69"
+        "source": "arcane/include/loaders/ggml_types.hpp:63"
       },
       "mmap_policy": "pack_on_upload"
     }

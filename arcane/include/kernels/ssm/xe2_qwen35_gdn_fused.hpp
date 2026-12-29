@@ -2,7 +2,8 @@
 
 // Qwen3.5-family decode, short verify and accepted-prefix replay. One work-group
 // owns a V head's recurrent matrix. Q/K heads are replicated on each TP rank.
-#include "device.hpp"
+#include "ggml_types.hpp"
+#include "prof_hook.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <cmath>
 #include <limits>
@@ -246,17 +247,18 @@ struct Qwen35GdnFusedKernel {
 };
 
 template<int M, bool Replay>
-inline void submit(sycl::queue& q, const Args& a) {
+inline void submit(sycl::queue& q, const Args& a, ProfEmitFn emit = nullptr) {
     using Kernel = Qwen35GdnFusedKernel<M, Replay>;
     const size_t groups = static_cast<size_t>(std::max(a.hk, a.hv));
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(a.S));
-    prof_emit(q.submit([&](sycl::handler& h) {
+    const sycl::event ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<typename Kernel::Local, 1> shared(1, h);
         h.parallel_for(sycl::nd_range<1>(groups * Kernel::WG, Kernel::WG), Kernel{a, q_scale, shared});
-    }));
+    });
+    (void)(emit ? emit(ev) : ev);
 }
 
-inline void launch(sycl::queue& q, const Args& a, int M, bool replay) {
+inline void launch(sycl::queue& q, const Args& a, int M, bool replay, ProfEmitFn emit = nullptr) {
     if (!eligible(q, a.S, a.hk, a.hv, a.hv_total, a.hv_offset, M) ||
         !a.qkv || !a.conv_w || !a.conv_state || !a.ssm_state || !a.qk_arrive || a.qk_arrive_count < size_t(a.hk))
         throw std::invalid_argument("Qwen35 fused GDN requires an in-order queue, valid head geometry and state");
@@ -269,8 +271,8 @@ inline void launch(sycl::queue& q, const Args& a, int M, bool replay) {
         throw std::invalid_argument("Qwen35 fused GDN requires both gate inputs");
     }
     auto run = [&]<int Rows>() {
-        if (replay) submit<Rows, true>(q, a);
-        else        submit<Rows, false>(q, a);
+        if (replay) submit<Rows, true>(q, a, emit);
+        else        submit<Rows, false>(q, a, emit);
     };
     switch (M) {
         case 1: run.template operator()<1>(); break;

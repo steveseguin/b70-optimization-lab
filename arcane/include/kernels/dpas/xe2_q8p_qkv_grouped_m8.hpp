@@ -7,6 +7,7 @@
 // Q8_0_P Q/K/V launches whenever all three shards qualify and share the same WG_K.
 
 #include "xe2_q8p_dpas_m8.hpp"
+#include "prof_hook.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -195,7 +196,7 @@ inline bool launch_q8p_qkv_grouped_m8(
     uint32_t q_type, const uint8_t* Wq, float* Yq, int Nq,
     uint32_t k_type, const uint8_t* Wk, float* Yk, int Nk,
     uint32_t v_type, const uint8_t* Wv, float* Yv, int Nv,
-    const float* X, int K, int M
+    const float* X, int K, int M, ProfEmitFn emit = nullptr
 ) {
     if (!can_launch_q8p_qkv_grouped_m8(q, q_type, Wq, Yq, Nq, k_type, Wk, Yk, Nk,
                                        v_type, Wv, Yv, Nv, X, K, M)) {
@@ -215,7 +216,7 @@ inline bool launch_q8p_qkv_grouped_m8(
         case 5:  ev = launch_q8p_qkv_grouped_wgk<8, 5>(q, Wq, Dq, Yq, Nq, Wk, Dk, Yk, Nk, Wv, Dv, Yv, Nv, X, K, M, plan.g_q, plan.g_qk, plan.g_total); break;
         default: ev = launch_q8p_qkv_grouped_wgk<8, 4>(q, Wq, Dq, Yq, Nq, Wk, Dk, Yk, Nk, Wv, Dv, Yv, Nv, X, K, M, plan.g_q, plan.g_qk, plan.g_total); break;
     }
-    ::b70::prof_emit(ev);
+    (void)(emit ? emit(ev) : ev);
     return true;
 }
 

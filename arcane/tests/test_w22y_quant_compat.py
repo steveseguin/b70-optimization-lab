@@ -2,7 +2,7 @@
 """Wave-22Y Track B: Universal dequant_row, 21-format embed lookup, MXFP4/Q5_0 GEMM/MoE, and graph quant compat.
 
 --check (default, under 30 s, no GPU):
-  - Source contracts across gguf.hpp, xe2_iquant_gguf.hpp, xe2_gemv.hpp, and the widened model graphs.
+  - Source contracts across ggml_types.hpp, xe2_iquant_gguf.hpp, xe2_gemv.hpp, and the widened model graphs.
   - Host -O2 and ASan/UBSan builds of test_w22y_quant_compat.cpp (-DB70_SHARED_HOST_ONLY=1, verbatim Dsv41 predicates).
   - icpx -fsyntax-only (-DW22Y_SYNTAX_LIGHT=1) for BMG-G31 and Xe-LPG (-DB70_XE_LPG=1).
 
@@ -32,7 +32,7 @@ from arcane_include import include_flags  # noqa: E402
 
 SOURCE = Path(__file__).resolve().with_suffix(".cpp")
 ARCANE = SOURCE.parents[1]
-GGUF = ARCANE / "include/loaders/gguf.hpp"
+GGUF = ARCANE / "include/loaders/ggml_types.hpp"
 IQUANT = ARCANE / "include/kernels/quant/xe2_iquant_gguf.hpp"
 GEMV = ARCANE / "include/kernels/dpas/xe2_gemv.hpp"
 DSV41 = ARCANE / "src/models/deepseek41_graph.hpp"

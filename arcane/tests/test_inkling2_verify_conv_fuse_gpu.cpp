@@ -215,13 +215,13 @@ struct Fixture {
                 // Recreate the pre-Wave-17T specialization choices. Calling the
                 // new launchers twice would compare fixed steps with themselves.
                 auto base = [&] {
-                    launch_split_rows(q, ws, x, C, m, C, ids, 8, 0, E);
+                    launch_split_rows(q, ws, x, C, m, C, ids, 8, 0, E, ::b70::prof_emit);
                     auto gate = [&](auto k) {
                         k.W = gu; k.estride = nv::tile_words(C, C); k.K = C; k.steps = 144;
                         k.nseg = k.nw = 9; k.nout = F; k.top_k = 8; k.M = m;
                         k.Y = h; k.ldy = F; k.escale = gs; k.act = int(nv::Act::SITU);
                         k.P = ws.xparts; k.apitch = rc_for(m); k.Hp = ws.hparts; k.lead = ws.lead;
-                        launch_prod(q, k, leaders, F / 16);
+                        launch_prod(q, k, leaders, F / 16, ::b70::prof_emit);
                     };
                     if (m <= 4) gate(GuListK<true, true, true>{});
                     else gate(GuListK<true>{});
@@ -229,15 +229,15 @@ struct Fixture {
                     k.W = dn; k.estride = nv::tile_words(C, F); k.K = F; k.steps = 72;
                     k.nseg = k.nw = 5; k.nout = C; k.top_k = 8; k.M = m;
                     k.Y = ws.y; k.ldy = C; k.P = ws.hparts; k.lead = ws.lead;
-                    launch_prod(q, k, leaders, C / 32);
+                    launch_prod(q, k, leaders, C / 32, ::b70::prof_emit);
                     sum();
                 };
                 constexpr auto fmt = nv::WeightFormat::COMPACT;
                 auto fused = [&] {
                     nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, m, 8, F, C, {}, 0, E, false,
-                                                      fmt, nullptr, true);
+                                                      fmt, nullptr, true, ::b70::prof_emit);
                     nv::launch_nvfp4_moe_down_reduce(q, &ws, dn, h, ids, wt, ds, tmp, m, 8, C, F, false,
-                                                     0, E, true, fmt, true, nullptr, true);
+                                                     0, E, true, fmt, true, nullptr, true, ::b70::prof_emit);
                     fused_sum();
                 };
                 reference(base);
@@ -245,7 +245,7 @@ struct Fixture {
                     q.memcpy(slots, ws.y, m * 8 * C * 4);
                     q.memcpy(saved_h, h, m * 8 * F * 4);
                     q.memset(h, 0xff, rows * 8 * F * 4);
-                    nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, m, 8, F, C, {}, 0, E, false, fmt);
+                    nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, m, 8, F, C, {}, 0, E, false, fmt, nullptr, false, ::b70::prof_emit);
                     equal(q, "default H", saved_h, h, m * 8 * F);
                 }
                 q.memset(h, 0xff, rows * 8 * F * 4);
@@ -265,7 +265,7 @@ struct Fixture {
             bool threw = false;
             try {
                 nv::launch_nvfp4_moe_gate_up_act(q, &ws, gu, x, ids, gs, h, bad_m, 8, F, C, {}, 0, E, false,
-                                                  bad_fmt, nullptr, true);
+                                                  bad_fmt, nullptr, true, ::b70::prof_emit);
             } catch (const std::invalid_argument &) {
                 threw = true;
             }

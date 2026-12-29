@@ -222,7 +222,7 @@ void gpu_tests(sycl::queue& q) {
 
         for (int m : sh.ms) {
             if (m <= 8) {
-                b70::q4k_uniform::project(q, raw_dw, dx.as<float>(), y0.as<float>(), m);
+                b70::q4k_uniform::project(q, raw_dw, dx.as<float>(), y0.as<float>(), m, ::b70::prof_emit);
                 vnni::simt_project(q, pw.as<uint8_t>(), dx.as<float>(), y1.as<float>(), n, k, m);
                 const auto a = read_vec(q, y0.as<float>(), size_t(m) * n);
                 const auto b = read_vec(q, y1.as<float>(), size_t(m) * n);
@@ -281,7 +281,7 @@ void gpu_tests(sycl::queue& q) {
         Buffer dx(q, hx.size() * 4), y0(q, 8 * n * 4), y1(q, 8 * n * 4);
         q.memcpy(dx.p, hx.data(), hx.size() * 4);
         for (int m : {1, 2, 4, 8}) {
-            b70::q4k_uniform::gate_up_swiglu(q, dwg, dwu, dx.as<float>(), y0.as<float>(), m);
+            b70::q4k_uniform::gate_up_swiglu(q, dwg, dwu, dx.as<float>(), y0.as<float>(), m, ::b70::prof_emit);
             vnni::simt_gate_up_swiglu(q, dpg.as<uint8_t>(), dpu.as<uint8_t>(),
                                       dx.as<float>(), y1.as<float>(), n, k, m);
             const auto a = read_vec(q, y0.as<float>(), size_t(m) * n);
