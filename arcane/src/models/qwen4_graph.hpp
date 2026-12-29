@@ -195,6 +195,7 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 #include "xe2_q8p_qkv_grouped_m8.hpp"
 #include "xe2_shexp_dpas_m8.hpp"
 #include "xe2_xebit4_dpas_m8.hpp"
+#include "ram_integrity.hpp"
 #include "xe2_host_cache.hpp"
 #include "prefix_lcp_tracker.hpp"
 #include "xe2_qsa_decode.hpp"
@@ -2050,6 +2051,10 @@ public:
     }
 
     PrefixLcpTracker prefix_lcp_;  // Token hints survive reset. HostCacheKey still governs every restore.
+    // B70_QWEN4_RAM_INTEGRITY=0: snapshots are restored unchecked. B70_RAM_INTEGRITY_STRICT=1: a damaged one is an error, not a miss.
+    const bool host_ram_integrity_ = env_flag("B70_QWEN4_RAM_INTEGRITY", true);
+    const bool host_ram_strict_ = env_flag("B70_RAM_INTEGRITY_STRICT", false);
+    ram_integrity::HostKvChecksumSidecar host_sidecar_;  // digests of the snapshots in host_cache
     HostPrefixCache host_cache;
     bool host_cache_serve_mode = false;
     bool host_cache_prompt_only = false;
@@ -5730,6 +5735,17 @@ public:
 
     bool supports_wide_prefix_cache() const noexcept { return wide_host_cache_active(); }
 
+    bool insert_host_snapshot(HostCacheEntry&& entry, size_t protected_prefix_len) {
+        return host_ram_integrity_
+            ? ram_integrity::insert_with_digests(host_sidecar_, host_cache, std::move(entry), protected_prefix_len)
+            : host_cache.insert(std::move(entry), protected_prefix_len);
+    }
+    // Every hit passes here before its first byte goes to a card. Null: a miss, or a snapshot that changed in memory and is now gone.
+    const HostCacheEntry* checked_host_hit(const HostCacheEntry* hit) {
+        if (!hit || !host_ram_integrity_) return hit;
+        return ram_integrity::hit_is_intact(host_sidecar_, host_cache, *hit, "qwen4", host_ram_strict_) ? hit : nullptr;
+    }
+
     WidePrefixRestoreResult restore_wide_slot_prefix(int slot, const int32_t* tokens, int n, int lcp_hint) {
         if (!wide_host_cache_active()) return {};
         require_valid_weight_layout();
@@ -5741,8 +5757,8 @@ public:
         // returning to the pipe, so no cache insertion can invalidate this hit.
         int restored = 0;
         const auto key = current_host_cache_key();
-        if (const auto* hit = host_cache.find_longest_prefix(key, tokens, static_cast<size_t>(n - 1),
-                                                             /*touch=*/true, /*allow_exact_without_next=*/true)) {
+        if (const auto* hit = checked_host_hit(host_cache.find_longest_prefix(key, tokens, static_cast<size_t>(n - 1),
+                                                                              /*touch=*/true, /*allow_exact_without_next=*/true))) {
             restore_slot_host_snapshot(slot, *hit);
             restored = static_cast<int>(hit->tokens.size());
         }
@@ -5801,8 +5817,14 @@ public:
         const size_t lookup_n = reuse_prediction ? n : n - 1;
         if (track_prompt && lookup_n > 0) {
             const HostCacheKey key = current_host_cache_key();
-            if (const HostCacheEntry* hit = host_cache.find_longest_prefix(key, tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/!reuse_prediction)) {
-                const double rt0 = now_s();
+            const HostCacheEntry* hit = host_cache.find_longest_prefix(key, tokens, lookup_n, /*touch=*/true, /*allow_exact_without_next=*/!reuse_prediction);
+            const double rt0 = now_s();
+            // The standalone host-cache harnesses have no checksums.
+            hit = [hit](auto& graph) {
+                if constexpr (requires { graph.checked_host_hit(hit); }) return graph.checked_host_hit(hit);
+                else return hit;
+            }(*this);
+            if (hit) {
                 try {
                     restore_host_snapshot(*hit);
                 } catch (...) {
@@ -6045,6 +6067,14 @@ private:
             }
         }(*this);
         host_cache.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
+        [&](auto& graph) {
+            if constexpr (requires { graph.host_sidecar_.clear(); }) {
+                if (!host_cache.enabled()) graph.host_sidecar_.clear();
+                else if (!host_cache_logged)
+                    std::fprintf(stderr, "[Qwen4] ram_integrity=%d strict=%d (checksums of the saved state)\n",
+                                 int(graph.host_ram_integrity_), int(graph.host_ram_integrity_ && graph.host_ram_strict_));
+            }
+        }(*this);
         if (host_cache.enabled() && !host_cache_logged) {
             host_cache_logged = true;
             std::fprintf(stderr, "[Qwen4] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable%s)\n",
@@ -6265,7 +6295,13 @@ private:
         });
 
         try {
-            return host_cache.insert(std::move(entry), protected_prefix_len);
+            // The standalone host-cache harness has no checksums.
+            return [&](auto& graph) {
+                if constexpr (requires { graph.insert_host_snapshot(std::move(entry), protected_prefix_len); })
+                    return graph.insert_host_snapshot(std::move(entry), protected_prefix_len);
+                else
+                    return graph.host_cache.insert(std::move(entry), protected_prefix_len);
+            }(*this);
         } catch (const std::bad_alloc&) {
             return false;
         }
@@ -6275,6 +6311,10 @@ private:
         const int pos = static_cast<int>(entry.tokens.size());
         if (pos <= 0 || pos > slot_ctx || entry.rank_blobs.size() != static_cast<size_t>(tp)) {
             throw std::runtime_error("Qwen4: invalid cached prefix length or rank count");
+        }
+        if (df2 != nullptr && (entry.df2_ring_lo < 0 || entry.df2_ring_hi < entry.df2_ring_lo ||
+                               entry.df2_ring_hi - entry.df2_ring_lo > qdf2::RING)) {
+            throw std::runtime_error("Qwen4: invalid cached df2 ring bounds");
         }
         allreduce.run_parallel([&](int r) {
             ensure_vmm_kv_rank(r, slot, pos);
@@ -6286,11 +6326,21 @@ private:
                 rk.active_ple_slab = 0;
                 rk.dc_used = false;
             }
+            const auto& blob = entry.rank_blobs[static_cast<size_t>(r)];
+            const size_t blob_bytes = blob.count;
+            uint8_t* src_base = const_cast<uint8_t*>(blob.data());
+            const size_t need = visit_rank_snapshot_slices(
+                r, pos, entry.key.has_mtp, entry.df2_ring_lo, entry.df2_ring_hi, /*capture_mode=*/false,
+                [](void*, size_t, size_t, bool) {}, slot, state_slab, ssm_slab);
+            if (!src_base || need > blob_bytes) {
+                throw std::runtime_error("Qwen4: cached prefix blob smaller than computed restore size");
+            }
             with_host_cache_copy_batch(devs[r].q, [&] {
-                uint8_t* src_base = const_cast<uint8_t*>(entry.rank_blobs[static_cast<size_t>(r)].data());
                 visit_rank_snapshot_slices(
                     r, pos, entry.key.has_mtp, entry.df2_ring_lo, entry.df2_ring_hi, /*capture_mode=*/false,
                     [&](void* dev_ptr, size_t off, size_t bytes, bool is_vmm_kv) {
+                        if (off > blob_bytes || bytes > blob_bytes - off)
+                            throw std::runtime_error("Qwen4: cached prefix slice out of bounds");
                         copy_slice_rank(r, /*to_dev=*/true, dev_ptr, src_base + off, bytes, is_vmm_kv);
                     }, slot, state_slab, ssm_slab);
             });

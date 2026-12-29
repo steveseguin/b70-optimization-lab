@@ -10,6 +10,7 @@
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
 #include "xe2_q4k_muse_vnni_dpas.hpp"
 #include "muse_glimmer_int8_fast.hpp"
+#include "ram_integrity.hpp"
 #include "xe2_host_cache.hpp"
 #include "prefix_lcp_tracker.hpp"
 #include "muse_glimmer_dflash.hpp"
@@ -1593,6 +1594,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     } stats_;
     std::vector<int32_t> history_;
     HostPrefixCache hc_cache_;
+    // B70_MUSE_RAM_INTEGRITY=0: snapshots are restored unchecked. B70_RAM_INTEGRITY_STRICT=1: a damaged one is an error, not a miss.
+    const bool hc_ram_integrity_ = env_flag("B70_MUSE_RAM_INTEGRITY", true);
+    const bool hc_ram_strict_ = env_flag("B70_RAM_INTEGRITY_STRICT", false);
+    ram_integrity::HostKvChecksumSidecar hc_sidecar_;   // digests of the snapshots in hc_cache_
     uint32_t vision_epoch_ = 1;   // decode_wire_req bits [2..31]; 0 is reserved for text-only keys
     bool hc_oversize_warned_ = false;
     const bool hc_pinned_stage_env_ = env_flag("B70_MUSE_HC_PINNED_STAGE", false);
@@ -1637,12 +1642,26 @@ class MuseGlimmerGraph final : public ModelGraph {
             hc_warned_ = ec.invalid_flag || ec.invalid_mb_flag || ec.invalid_min_flag;
         }
         hc_cache_.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
-        if (!hc_cache_.enabled()) hc_hist_.clear();
+        if (!hc_cache_.enabled()) {
+            hc_hist_.clear();
+            hc_sidecar_.clear();
+        }
         if (hc_cache_.enabled() && !hc_logged_) {
             hc_logged_ = true;
             std::fprintf(stderr, "[Muse] Host prefix cache enabled (budget=%zu MiB, min_tokens=%zu, pageable ring)\n",
                          hc_cache_.max_bytes() >> 20, hc_cache_.min_tokens());
+            std::fprintf(stderr, "[Muse] ram_integrity=%d strict=%d (checksums of the saved K/V)\n", int(hc_ram_integrity_),
+                         int(hc_ram_integrity_ && hc_ram_strict_));
         }
+    }
+    bool insert_hc_snapshot(HostCacheEntry&& entry, size_t protect = 0) {
+        return hc_ram_integrity_ ? ram_integrity::insert_with_digests(hc_sidecar_, hc_cache_, std::move(entry), protect)
+                                 : hc_cache_.insert(std::move(entry), protect);
+    }
+    // Every hit passes here before its first byte goes to a card. Null: a miss, or a snapshot that changed in memory and is now gone.
+    const HostCacheEntry* checked_hc_hit(const HostCacheEntry* hit) {
+        if (!hit || !hc_ram_integrity_) return hit;
+        return ram_integrity::hit_is_intact(hc_sidecar_, hc_cache_, *hit, "muse", hc_ram_strict_) ? hit : nullptr;
     }
     // The mode in the key also covers the int8 and XMX attention kernels: the target never runs them in Lossless, and the rest follows from
     // the mode and from B70_MUSE_INT8_*, B70_MUSE_FA2_128 and B70_MUSE_GQA16_XMX, which are fixed for the life of the graph and of this cache
@@ -2048,7 +2067,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             }
         }
         try {
-            return hc_cache_.insert(std::move(entry));
+            return insert_hc_snapshot(std::move(entry));
         } catch (const std::bad_alloc&) {
             return false;
         }
@@ -3352,8 +3371,9 @@ public:
                                                        /*allow_exact_without_next=*/fb.allow_exact_without_next);
                 }
             }
+            const double t0 = now_s();
+            hit = checked_hc_hit(hit);
             if (hit) {
-                const double t0 = now_s();
                 try {
                     restore_host_snapshot(*hit);
                 } catch (...) {
@@ -3455,7 +3475,10 @@ public:
             // image-bearing entries stay unreachable under the new epoch. Keep live history only if it
             // has no old-projector picture embeddings already baked into its KV.
             const uint32_t next_ep = muse::hc_plan::next_vision_epoch(vision_epoch_);
-            if (next_ep <= vision_epoch_) hc_cache_.clear();   // wrap-only clear prevents aliasing old epoch-1 entries
+            if (next_ep <= vision_epoch_) {   // wrap-only clear prevents aliasing old epoch-1 entries
+                hc_cache_.clear();
+                hc_sidecar_.clear();
+            }
             vision_epoch_ = next_ep;
             if (muse::hc_plan::first_picture_token(hc_hist_) < hc_hist_.size()) {
                 hc_hist_.clear();
@@ -3684,8 +3707,8 @@ public:
         check_vocab(tokens, n);
         int restored = 0;
         // Never the whole prompt: WC needs a row to score.
-        if (const HostCacheEntry* hit = hc_cache_.find_longest_prefix(hc_key(0), tokens, size_t(n - 1), /*touch=*/true,
-                                                                      /*allow_exact_without_next=*/true)) {
+        if (const HostCacheEntry* hit = checked_hc_hit(hc_cache_.find_longest_prefix(hc_key(0), tokens, size_t(n - 1), /*touch=*/true,
+                                                                                     /*allow_exact_without_next=*/true))) {
             restore_slot_snapshot(slot, *hit);
             restored = int(hit->tokens.size());
         }
@@ -4219,7 +4242,7 @@ private:
             download_hc_target(0, pos, entry.rank_blobs[0].data(), bytes);
         }
         try {
-            return hc_cache_.insert(std::move(entry), protect);
+            return insert_hc_snapshot(std::move(entry), protect);
         } catch (const std::bad_alloc&) {
             return false;
         }

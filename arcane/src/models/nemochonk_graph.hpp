@@ -46,6 +46,10 @@
 //                                                    weights that are in planar order, with or without Q8_FUSE
 //   B70_NEMOCHONK_GDP_V2            1 | 0            the second version of the fused GDP mixer. Needs GDP_FUSE
 //   B70_NEMOCHONK_HC_V2             1 | 0            the second version of the fused stream reads and writes. Needs HC_FUSE
+//   B70_NEMOCHONK_RAM_INTEGRITY     1 | 0            checksums of the experts once prewarm=ram has read them, and one full check of the
+//                                                    memory against them; a difference is an error. Needs PREWARM=ram
+//   B70_NEMOCHONK_RAM_VERIFY_H2D    0 | 1            1: also checks every missing expert right before its copy. Slows decode. Needs
+//                                                    RAM_INTEGRITY
 // The banner prints what is in effect: a lever whose precondition is missing shows 0.
 //
 // Drafter (block 40 of the MTP file, one stream). Its slot i holds the pair (token i + 1, hidden state of token i), so with
@@ -63,6 +67,7 @@
 #include "xe2_gemv.hpp"
 #include "nemochonk_ops.hpp"
 #include "nemochonk_q8_fast.hpp"
+#include "ram_integrity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -281,6 +286,7 @@ public:
             std::fprintf(stderr, "[nemochonk] l0_h2d off: no usable Level Zero command list on a copy engine; copies stay on the SYCL queue\n");
         reset();
         prewarm();
+        check_ram_experts();
         if (opt.prefetch && opt.async_h2d) h2d = std::make_unique<nemochonk::OneJobThread>();   // the last member: it ends first
         const char* prewarm_name[] = {"0", "mmap", "ram"};
         std::fprintf(stderr,
@@ -288,7 +294,7 @@ public:
                      "experts (%.0f MiB), kv=f16 xetile16=%d prefetch=%d direct_dma=%d cache_slots=%d mtp=%d "
                      "hnorm_post=%d q8_fast=%d shadow=%d gdp_fuse=%d "
                      "ram_interleave=%d async_h2d=%d l0_h2d=%d q8_fuse=%d batched_argmax=%d down_retile=%d hc_fuse=%d "
-                     "fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d h2d_pipelined=%d\n",
+                     "fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d h2d_pipelined=%d ram_integrity=%d ram_verify_h2d=%d\n",
                      card, double(dev->total_vram_bytes) / double(1u << 30), double(host_expert_bytes) / double(1u << 30),
                      half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20), int(opt.xetile16),
                      int(opt.prefetch), int(opt.direct_dma), cache.slots(), mtp_draft_count(),
@@ -296,7 +302,7 @@ public:
                      int(opt.gdp_fuse), int(ram_interleaved), int(h2d != nullptr), int(l0_copy.ready()),
                      int(q8_fused()), int(opt.batched_argmax), int(opt.down_retile), int(opt.hc_fuse),
                      int(opt.fast_route), int(q8_v2_active()), int(gdp_v2_active()), int(hc_v2_active()),
-                     int(h2d_pipe_active()));
+                     int(h2d_pipe_active()), int(!ram_digests.empty()), int(ram_verify_h2d_active()));
         std::fprintf(stderr,
                      "[nemochonk] expert cache: %.0f MiB, %.1f%% of the experts, advise=%d prewarm=%s\n",
                      double(cache.slots()) * double(nemochonk::kExpertBytes) / double(1u << 20),
@@ -562,6 +568,7 @@ private:
         bool down_retile = false, hc_fuse = true, fast_route = true;
         bool q8_v2 = true, gdp_v2 = true, hc_v2 = true;   // in effect: q8_v2_active() and so on
         bool h2d_pipelined = true;                        // in effect: h2d_pipe_active()
+        bool ram_integrity = false, ram_verify_h2d = false;   // the first follows prewarm=ram when unset
         nemochonk::q8fast::Shadow shadow_head = nemochonk::q8fast::Shadow::q1;
 
         static Options from_env() {
@@ -610,6 +617,8 @@ private:
             o.q8_v2 = flag("B70_NEMOCHONK_Q8_V2", o.q8_v2);
             o.gdp_v2 = flag("B70_NEMOCHONK_GDP_V2", o.gdp_v2);
             o.hc_v2 = flag("B70_NEMOCHONK_HC_V2", o.hc_v2);
+            o.ram_integrity = flag("B70_NEMOCHONK_RAM_INTEGRITY", o.prewarm == Prewarm::Ram);
+            o.ram_verify_h2d = flag("B70_NEMOCHONK_RAM_VERIFY_H2D", o.ram_verify_h2d);
             if (const std::string v = text("B70_NEMOCHONK_MTP_SHADOW_HEAD"); !v.empty())
                 o.shadow_head = static_cast<nemochonk::q8fast::Shadow>(number("B70_NEMOCHONK_MTP_SHADOW_HEAD", v, 0, 2, "0, 1 or 2"));
             if (const std::string v = text("B70_NEMOCHONK_STAGE_MB"); !v.empty())
@@ -845,6 +854,9 @@ private:
 
     // Prewarm. The buffer replaces the mappings; its thread is behind it, so it ends before anything it reads.
     PageAlignedBuffer<uint8_t> ram_experts;
+    // One digest for each up or down half of an expert, in the order of ram_experts. Only prewarm=ram with interleave keeps the two halves
+    // of an expert together, but a half is one piece in either layout. Written by the constructor alone.
+    ram_integrity::SlabDigestTable ram_digests;
     std::jthread prewarm_thread;
 
     // ---- Load ------------------------------------------------------------------------------------------------------
@@ -1589,6 +1601,50 @@ private:
         });
     }
 
+    // B70_NEMOCHONK_RAM_INTEGRITY. Digests of what prewarm=ram has put in memory, then every byte read again and compared. It finds cells
+    // that do not hold what they were given, and gives RAM_VERIFY_H2D its digests; a byte that was wrong before the first pass looks right.
+    void check_ram_experts() {
+        if (!opt.ram_integrity || opt.prewarm != Prewarm::Ram || !ram_experts.ptr) return;
+        const auto blocks = ram_integrity::probe_linux_offline_memory_blocks();
+        auto t0 = Clock::now();
+        ram_digests.compute(ram_experts.ptr, host_expert_bytes, nemochonk::kUpBytes);
+        const double hash_ms = ms_since(t0);
+        t0 = Clock::now();
+        const auto bad = ram_digests.verify_all(ram_experts.ptr, host_expert_bytes, nemochonk::kUpBytes);
+        std::fprintf(stderr,
+                     "[nemochonk] ram_integrity: experts=%zu bytes=%.2f GiB hash_ms=%.1f verify_ms=%.1f ok=%d | offline_mem_blocks=%zu (%s) "
+                     "offline_mib=%zu cmdline_persist=%d\n",
+                     host_expert_bytes / nemochonk::kExpertBytes, double(host_expert_bytes) / double(1u << 30), hash_ms, ms_since(t0),
+                     int(bad.ok), blocks.offline_blocks.size(),
+                     blocks.available ? ram_integrity::format_blocks(blocks.offline_blocks).c_str() : "unknown", blocks.offline_mib,
+                     int(blocks.cmdline_has_badram_persistence));
+        if (!blocks.offline_blocks.empty() && !blocks.cmdline_has_badram_persistence)
+            std::fprintf(stderr,
+                         "[nemochonk] ram_integrity: WARNING: memory blocks %s are offline, but the kernel command line has no memmap= or "
+                         "badram=. A reboot brings them back unless a boot service takes them offline again\n",
+                         ram_integrity::format_blocks(blocks.offline_blocks).c_str());
+        if (!bad.ok)
+            throw std::runtime_error("NemoChonk: the experts in host memory changed after they were read (" + ram_integrity::format_mismatch(bad) +
+                                     "); the memory of this host is not reliable");
+    }
+    // B70_NEMOCHONK_RAM_VERIFY_H2D as it is in effect. Fails closed in verify_ram_half() if ram_digests was unexpectedly emptied/corrupted.
+    bool ram_verify_h2d_active() const { return opt.ram_verify_h2d && opt.ram_integrity && opt.prewarm == Prewarm::Ram; }
+    // Throws unless the half of an expert at p, inside ram_experts, is what was loaded.
+    void verify_ram_half(const Layer& L, int expert, const uint8_t* p, const char* which) const {
+        if (!ram_digests.consistent() || ram_digests.slab_bytes != nemochonk::kUpBytes || ram_digests.total_bytes != host_expert_bytes)
+            throw std::logic_error("NemoChonk: ram_digests table inconsistent or uninitialized during ram_verify_h2d");
+        if (!ram_experts.ptr || !p) throw std::logic_error("NemoChonk: null expert pointer during ram_verify_h2d");
+        const uintptr_t base = reinterpret_cast<uintptr_t>(ram_experts.ptr);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        if (addr < base || addr - base >= host_expert_bytes)
+            throw std::logic_error("NemoChonk: expert pointer outside ram_experts during ram_verify_h2d");
+        const size_t at = static_cast<size_t>(addr - base);
+        if (at % ram_digests.slab_bytes != 0) throw std::logic_error("NemoChonk: an expert in memory does not start on a digest");
+        if (const auto bad = ram_digests.verify_slab(at / ram_digests.slab_bytes, p, ram_digests.slab_bytes); !bad.ok)
+            throw std::runtime_error("NemoChonk: ram_verify_h2d: " + std::string(which) + " half of expert " + std::to_string(expert) + " of MoE layer " +
+                                     std::to_string(L.moe_index) + " changed in host memory (" + ram_integrity::format_mismatch(bad) + ")");
+    }
+
     // ---- Forward ---------------------------------------------------------------------------------------------------
 
     // Waits for the h2d thread, its copies and both queues, whatever the first one reports, and returns the first error. The thread comes
@@ -2208,6 +2264,13 @@ private:
             }
             log.advised = true;
             log.advise_ms = ms_since(t0);
+        }
+        if (ram_verify_h2d_active()) {   // the whole batch before its first copy
+            for (size_t i = 0; i < n; ++i) {
+                const int expert = uses[size_t(at) + i].expert;
+                verify_ram_half(L, expert, up(i), "up");
+                verify_ram_half(L, expert, down(i), "down");
+            }
         }
         uint8_t* host = nullptr;
         if (!opt.direct_dma) {
