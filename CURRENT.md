@@ -1,5 +1,12 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-IKC2C — Local `IKC v1.0` Freeze / Owner Sign-Off Packet (`21` SHA-256 Receipts, `248/248` Tests, `ikc.pyz` `39,697 B`, Core Diff Empty; NO Tags/Deploy/PR):**
+  - models: opus=none(ikc2b) kimi=task-26489 astra=none(ikc2b) carbon=none(ikc2b)
+  - playbook: no-change(local IKC v1.0 freeze and owner sign-off rollup packet; zero kernel or runtime edits)
+  - **LOCAL OWNER SIGN-OFF PACKET ONLY (Authorization Boundary #4 strictly honored):** NO `git push --tags`, NO `neural.download/ikc` deploy, NO public `ikc.pyz` upload, NO upstream `llama.cpp` PR.
+  - **Gates Green on `7ee753fee6` (frozen Core baseline `2afd494a60`, `git diff 2afd494a60 -- tools/ikc/*.py` empty):** `lint_core 0`, `test_ikc_lints 12/12`, `test_ikc_multi_profile_default 6/6`, `test_ikc_offline_profiles 34/34`, `test_ikc_phase0a_negatives 120/120`, `test_ikc_phase2d_tooling 59/59`, `test_ikc_vulkan_profile 17/17` (**`248/248 OK`**), `env-check --no-allowlist 66/0/0/0/0`. Ephemeral `/tmp/ikc.pyz` (`39,697 B`, SHA `fce02495…`, deleted): `check --demo` **`0.07s` `rc=0`** (`4/4` faults caught); 4-profile `scan` (`amd-rocm`, `nvidia-cuda`, `vulkan`, `intel-xe` `82` variants `0.10s`) all `rc=0`. Card 0 idle (`CARD0_IDLE=1`).
+  - **7 Honest Remaining Owner Sign-Off Gates:** (1) `ocloc 26.22` N/N+1 pending, (2) Mesa `25.2.8` ANV `spill_bytes=null/unsupported`, (3) Vulkan rival `P` unmet/`native_fallback` vs `llama.cpp b13808` `KHR_coopmat`, (4) Phase 2 `S_g2_passed` numeric closure (`22/24` `S_contracted`), (5) Tier B Q8P + both `BOUNDED` oracles stay `experimental` pending model task gates, (6) Phase 4 `llama.cpp` SYCL adapter (`M=2..8` `pass` `1.013–1.053×`; `M=1` & `M>8` `native_fallback` — v2 needs direct native-reorder consumption), (7) Boundary #4 external publication gates. **Packets:** [`results/ikc-v1.0-signoff-packet-steve-b70s.md`](results/ikc-v1.0-signoff-packet-steve-b70s.md), [`results/ikc-v1.0-signoff-packet-steve-b70s.json`](results/ikc-v1.0-signoff-packet-steve-b70s.json) (`25,708 B`, `21` pinned Phase 0a–4 receipt SHA-256s).
+
 - Dec 29 (UTC) **Wave-IKC2B — Phase 4 Local Pinned `llama.cpp b13808` SYCL Tier A Adapter (`174/174`, SHA-Identical 64-Tok, `M=2..8` `1.013–1.053×` PASS / `M=1` & `M>8` Honest `native_fallback`, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=task-26327 kimi=none(ikc2a+ikc2c) carbon=b3ba091a astra=task-26411
   - playbook: updated(playbook/ANTI-PATTERNS.md)

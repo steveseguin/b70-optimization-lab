@@ -1,0 +1,713 @@
+{
+  "schema": "ikc-v1.0-signoff-packet-v1",
+  "title": "IKC v1.0 Freeze / Owner Sign-Off Packet",
+  "wave": "Wave-IKC2C",
+  "date_utc": "2026-12-29",
+  "release_candidate": "IKC v1.0 (local freeze candidate — not a git tag, pending owner sign-off on all 7 remaining gates)",
+  "packet_scope": "LOCAL OWNER SIGN-OFF PACKET ONLY",
+  "local_only": true,
+  "internal_only": true,
+  "git_tag_created": false,
+  "external_publication": false,
+  "authorization_boundary_4": {
+    "policy_reference": "AGENTS.md Authorization Boundary & Anti-Guardrail Policy — item 4 (publishing externally outside the lab repository requires explicit owner approval)",
+    "label": "LOCAL OWNER SIGN-OFF PACKET ONLY",
+    "git_push_tags": false,
+    "neural_download_ikc_deploy": false,
+    "public_ikc_pyz_upload": false,
+    "upstream_llamacpp_pr": false,
+    "statement": "LOCAL OWNER SIGN-OFF PACKET ONLY — NO git push --tags, NO neural.download/ikc deploy, NO public ikc.pyz upload, NO upstream llama.cpp PR without Steve's explicit sign-off."
+  },
+  "host": {
+    "name": "steve-b70s",
+    "gpu": "1× Intel Arc Pro B70",
+    "bdf": "0000:43:00.0",
+    "compiler": "icpx 2026.3.0 (2026.3.0.20261206)",
+    "ocloc": "26.44.40734.11",
+    "level_zero": "1.18.40734+11",
+    "mesa_anv": "25.2.8-0ubuntu0.24.04.5",
+    "ram_usable": "117.65 GiB non-ECC DDR4",
+    "memory_blocks": {
+      "offline_blocks": [
+        53,
+        54,
+        56,
+        57
+      ],
+      "memory55": "online"
+    },
+    "card0_idle": "CARD0_IDLE=1"
+  },
+  "frozen_ikc_core_baseline": {
+    "commit": "2afd494a60",
+    "diff_command": "git diff 2afd494a60 -- tools/ikc/*.py",
+    "diff_empty": true
+  },
+  "repo_head_pre_wave_ikc2c": {
+    "commit": "7ee753fee6",
+    "full_sha": "7ee753fee674de8407320947ce43c167b215fc0c",
+    "includes": [
+      {
+        "wave": "Wave-73E",
+        "label": "ikc-v0.9-internal",
+        "commit": "bbd24c73a7"
+      },
+      {
+        "wave": "Wave-74",
+        "label": "arcane-v2.9-universal",
+        "commit": "a19f809688"
+      },
+      {
+        "wave": "Wave-IKC2A",
+        "commit": "21c1032079"
+      },
+      {
+        "wave": "Wave-IKC2B",
+        "commit": "7ee753fee6"
+      }
+    ]
+  },
+  "models": {
+    "opus": "none(ikc2b)",
+    "kimi": "ikc2c",
+    "astra": "none(ikc2b)",
+    "carbon": "none(ikc2b)"
+  },
+  "playbook": "no-change(local IKC v1.0 freeze and owner sign-off rollup packet; zero kernel or runtime edits)",
+  "ikc_pyz_smoke": {
+    "measurement_source": "Wave-IKC2C verified measurements on 7ee753fee6",
+    "build_command": "python3 -B tools/ikc/build_pyz.py --out /tmp/ikc.pyz",
+    "path": "/tmp/ikc.pyz (ephemeral — deleted after smoke, never committed or published)",
+    "bytes": 39697,
+    "under_5mb": true,
+    "sha256": "fce024951a5d8573d30cabed1cc3c8d2a074e6a71dbb5d5f3519e00d3b8a58b9",
+    "check_demo": {
+      "command": "python3 -I -S /tmp/ikc.pyz check --demo",
+      "ok": true,
+      "status": "pass",
+      "caught": [
+        "corrupted_packing",
+        "fma_drift",
+        "spill",
+        "invalid_timing"
+      ],
+      "wall_s": 0.07,
+      "rc": 0
+    },
+    "scan_profiles": [
+      {
+        "profile": "amd-rocm",
+        "target": "amd_clean.hsaco",
+        "status": "pass",
+        "spill_bytes": {
+          "value": 0,
+          "status": "pass"
+        },
+        "rc": 0
+      },
+      {
+        "profile": "nvidia-cuda",
+        "target": "ptxas_clean.log",
+        "status": "pass",
+        "spill_bytes": {
+          "value": 0,
+          "status": "pass"
+        },
+        "rc": 0
+      },
+      {
+        "profile": "vulkan",
+        "target": "results/ikc-vulkan-b70-steve-b70s.json",
+        "status": "pass",
+        "spill_bytes": {
+          "value": null,
+          "status": "unsupported"
+        },
+        "rc": 0
+      },
+      {
+        "profile": "intel-xe",
+        "target": "/tmp/ikc2a_qual/all48.zebin",
+        "status": "pass",
+        "variants": 82,
+        "wall_s": 0.1,
+        "rc": 0
+      }
+    ],
+    "deleted_after_smoke": true
+  },
+  "static_and_unit_tests": {
+    "executed_on_commit": "7ee753fee6",
+    "lint_core": {
+      "tool": "tools/ikc/lint_core.py",
+      "errors": 0,
+      "result": "0 errors"
+    },
+    "suites": [
+      {
+        "file": "arcane/tests/test_ikc_lints.py",
+        "passed": 12,
+        "total": 12,
+        "result": "12/12 OK",
+        "seconds": 1.343
+      },
+      {
+        "file": "arcane/tests/test_ikc_multi_profile_default.py",
+        "passed": 6,
+        "total": 6,
+        "result": "6/6 OK",
+        "seconds": 0.006
+      },
+      {
+        "file": "arcane/tests/test_ikc_offline_profiles.py",
+        "passed": 34,
+        "total": 34,
+        "result": "34/34 OK",
+        "seconds": 1.102
+      },
+      {
+        "file": "arcane/tests/test_ikc_phase0a_negatives.py",
+        "passed": 120,
+        "total": 120,
+        "result": "120/120 OK",
+        "seconds": 0.539
+      },
+      {
+        "file": "arcane/tests/test_ikc_phase2d_tooling.py",
+        "passed": 59,
+        "total": 59,
+        "result": "59/59 OK",
+        "seconds": 24.734
+      },
+      {
+        "file": "arcane/tests/test_ikc_vulkan_profile.py",
+        "passed": 17,
+        "total": 17,
+        "result": "17/17 OK",
+        "seconds": 2.005
+      }
+    ],
+    "total_passed": 248,
+    "total_tests": 248,
+    "total_result": "248/248 OK",
+    "env_check": {
+      "command": "arcane/tests/arcane_kernel_gate.py env-check --no-allowlist",
+      "ok": true,
+      "scanned": 66,
+      "total_env_headers": 0,
+      "direct_getenv": 0,
+      "direct_any": 0,
+      "transitive_only": 0,
+      "mutable_sites": 0,
+      "violations": [],
+      "stale_allowlist": []
+    }
+  },
+  "rollups": {
+    "phase3_qual": {
+      "receipt": "results/ikc-phase3-qual-steve-b70s.json",
+      "total_new_gpu_faults": 0,
+      "spills": {
+        "all48_zebin": {
+          "ok": true,
+          "distinct_kernels": 48,
+          "spills": 0,
+          "private_kernels": 0,
+          "thread_buffer_kernels": 0,
+          "ocloc_nonzero_spills": []
+        },
+        "tier_a_runner": {
+          "ok": true,
+          "spills": 0,
+          "private_kernels": 0,
+          "thread_buffer_kernels": 0,
+          "ocloc_nonzero_spills": []
+        }
+      },
+      "cross_tier_equality": {
+        "runs": 4,
+        "order": [
+          "tier_a_1",
+          "tier_b_1",
+          "tier_b_2",
+          "tier_a_2"
+        ],
+        "tensor_hashes_matched": 4,
+        "shared_output_fnv1a64_matched": "12/12",
+        "bit_checks_passed": {
+          "tier_a_1": "152/152",
+          "tier_b_1": "132/132",
+          "tier_b_2": "132/132",
+          "tier_a_2": "152/152"
+        }
+      },
+      "measured_worst_bounds": [
+        {
+          "op": "q8_planar_gemm",
+          "projection": "K",
+          "max_abs": 0.001068368171218026,
+          "rel_l2": 0.00021536468150419168,
+          "max_rel_err_floor": 0.05840411797072953
+        },
+        {
+          "op": "q8_planar_gemm",
+          "projection": "Q",
+          "max_abs": 0.0018004391417889565,
+          "rel_l2": 0.00020784169634260386,
+          "max_rel_err_floor": 0.07141807510378481
+        },
+        {
+          "op": "q8_planar_gemm",
+          "projection": "V",
+          "max_abs": 0.0013013226737399464,
+          "rel_l2": 0.0002070874873806123,
+          "max_rel_err_floor": 0.04794192819306974
+        },
+        {
+          "op": "rms_norm_q8_planar_qkv",
+          "projection": "K",
+          "max_abs": 0.0013476189510375214,
+          "rel_l2": 0.00021540640261859324,
+          "max_rel_err_floor": 0.09233457645539923
+        },
+        {
+          "op": "rms_norm_q8_planar_qkv",
+          "projection": "Q",
+          "max_abs": 0.001774166287499046,
+          "rel_l2": 0.00020649612996889835,
+          "max_rel_err_floor": 0.09584139103904123
+        },
+        {
+          "op": "rms_norm_q8_planar_qkv",
+          "projection": "V",
+          "max_abs": 0.0012169832086805776,
+          "rel_l2": 0.00021437215990387554,
+          "max_rel_err_floor": 0.07093458681279122
+        },
+        {
+          "op": "unfused_norm256_3_gemm",
+          "projection": "K",
+          "max_abs": 0.001125515005220623,
+          "rel_l2": 0.00022740026032000532,
+          "max_rel_err_floor": 0.06978541996679906
+        },
+        {
+          "op": "unfused_norm256_3_gemm",
+          "projection": "Q",
+          "max_abs": 0.001774166287499046,
+          "rel_l2": 0.0002107686958332882,
+          "max_rel_err_floor": 0.08158209854788787
+        },
+        {
+          "op": "unfused_norm256_3_gemm",
+          "projection": "V",
+          "max_abs": 0.0012169832086805776,
+          "rel_l2": 0.00021416420259168725,
+          "max_rel_err_floor": 0.0718824890685249
+        },
+        {
+          "op": "unfused_norm256_grouped_qkv",
+          "projection": "K",
+          "max_abs": 0.0013476189510375214,
+          "rel_l2": 0.00022009649138765786,
+          "max_rel_err_floor": 0.09233457645539923
+        },
+        {
+          "op": "unfused_norm256_grouped_qkv",
+          "projection": "Q",
+          "max_abs": 0.001774166287499046,
+          "rel_l2": 0.00020945252418976532,
+          "max_rel_err_floor": 0.09584139103904123
+        },
+        {
+          "op": "unfused_norm256_grouped_qkv",
+          "projection": "V",
+          "max_abs": 0.0012169832086805776,
+          "rel_l2": 0.00021437215990387554,
+          "max_rel_err_floor": 0.0718625467123471
+        },
+        {
+          "op": "unfused_norm32_3_gemm",
+          "projection": "K",
+          "max_abs": 0.001125515005220623,
+          "rel_l2": 0.00022740026032000532,
+          "max_rel_err_floor": 0.06978541996679906
+        },
+        {
+          "op": "unfused_norm32_3_gemm",
+          "projection": "Q",
+          "max_abs": 0.001774166287499046,
+          "rel_l2": 0.0002107686958332882,
+          "max_rel_err_floor": 0.08158209854788787
+        },
+        {
+          "op": "unfused_norm32_3_gemm",
+          "projection": "V",
+          "max_abs": 0.0012169832086805776,
+          "rel_l2": 0.00021416420259168725,
+          "max_rel_err_floor": 0.0718824890685249
+        },
+        {
+          "op": "unfused_norm32_grouped_qkv",
+          "projection": "K",
+          "max_abs": 0.0013476189510375214,
+          "rel_l2": 0.00022009649138765786,
+          "max_rel_err_floor": 0.09233457645539923
+        },
+        {
+          "op": "unfused_norm32_grouped_qkv",
+          "projection": "Q",
+          "max_abs": 0.001774166287499046,
+          "rel_l2": 0.00020945252418976532,
+          "max_rel_err_floor": 0.09584139103904123
+        },
+        {
+          "op": "unfused_norm32_grouped_qkv",
+          "projection": "V",
+          "max_abs": 0.0012169832086805776,
+          "rel_l2": 0.0002143612837397266,
+          "max_rel_err_floor": 0.0718625467123471
+        }
+      ],
+      "oracles_updated": [
+        {
+          "oracle_id": "q8_planar_gemm_fp16_dpas_v0",
+          "status": "experimental",
+          "lossless": false,
+          "rel_l2_bound": 0.0005,
+          "max_abs_bound": 0.003,
+          "task_gate_id": "q8_planar_gemm_real_weight_tasks_v0",
+          "task_gate_status": "proposed_unpassed"
+        },
+        {
+          "oracle_id": "rms_norm_q8_planar_qkv_fp16_dpas_v0",
+          "status": "experimental",
+          "lossless": false,
+          "rel_l2_bound": 0.0005,
+          "max_abs_bound": 0.003,
+          "task_gate_id": "rms_norm_q8_planar_qkv_real_weight_tasks_v0",
+          "task_gate_status": "proposed_unpassed"
+        }
+      ],
+      "vulkan_rival_p": {
+        "p_method_status": "PASS",
+        "p_method_receipt": "results/ikc-vulkan-b70-steve-b70s.json",
+        "rival": "llama.cpp b13808 (3e9bf4a132b4) build-vulkan KHR_coopmat",
+        "rival_receipt": "results/ikc-phase4-llamacpp-baseline-steve-b70s.json",
+        "rival_q8_0_n8_tflops": 1.83,
+        "ikc_vulkan_vec_shader_tflops": 0.176,
+        "status": "unmet_native_fallback",
+        "note": "Methodology shader q8_planar_gemm_vec does not use KHR_coopmat; rival P against frozen llama.cpp b13808 Vulkan is honestly reported unmet / native_fallback pending a coopmat shader or owner waiver."
+      },
+      "gguf_sha256_pinned": "809626574d0cb43d4becfa56169980da2bb448f2299270f7be443cb89d0a6ae4",
+      "timing_caveat": "Every call reads the same weights, so part of them can remain in device cache; compare arms, do not read as cold layer cost.",
+      "profiling_caveat": "SYCL enable_profiling on NEO 40734.11 adds ~16-19 us/launch host timestamp overhead, which inflates multi-launch span when GPU completes faster than host submits. Compare burst_kernel_speedup alongside burst_speedup."
+    },
+    "phase4_llamacpp_sycl_adapter": {
+      "receipt": "results/ikc-phase4-llamacpp-sycl-adapter-steve-b70s.json",
+      "llamacpp_tag": "b13808",
+      "llamacpp_commit": "3e9bf4a132b462e7400ad94fc9e012d27633d1df",
+      "adapter_patch_bundle_sha256": "172ba2c1c29a8f269cecaa42fee067c4cd18ab580656ef8654e66610b87336e8",
+      "llamacpp_code_copied_into_arcane": false,
+      "upstream_pr_opened": false,
+      "total_new_gpu_faults": 0,
+      "test_backend_ops_passed": "174/174",
+      "test_backend_ops_migrated_dispatches": {
+        "m1": 21,
+        "m2_4": 17,
+        "m5_8": 19,
+        "other": 0
+      },
+      "llama_completion_exact_match": true,
+      "llama_completion_sha256": "e31857715d7234a3c46333d64fe0b98c8b88da6819b799d2ab572d78201e7c92",
+      "llama_completion_arm1_migrated": {
+        "m1": 15697,
+        "m2_4": 244,
+        "m5_8": 0,
+        "other": 0
+      },
+      "llama_bench_pp512_geo_mean_speedup": 1.001775,
+      "llama_bench_tg128": {
+        "arm0_avg_tok_s": [
+          62.902486,
+          62.899382
+        ],
+        "arm1_avg_tok_s": [
+          60.440388,
+          60.480981
+        ],
+        "geo_mean_speedup": 0.961205,
+        "lcb95_2blk": 0.95902,
+        "lcb95_6rep": 0.960517,
+        "verdict": "native_fallback",
+        "reason": "M=1 Q8P slightly slower (0.972x) plus disables native M=1 GLU fusion"
+      },
+      "bucket_summary": {
+        "M=1": {
+          "shapes": 1,
+          "geo_mean_speedup": 0.971888,
+          "min_lcb95": 0.970805,
+          "max_lcb95": 0.970805,
+          "pass_count": 0
+        },
+        "M=2..4": {
+          "shapes": 3,
+          "geo_mean_speedup": 1.020056,
+          "min_lcb95": 1.010104,
+          "max_lcb95": 1.027117,
+          "pass_count": 3
+        },
+        "M=5..8": {
+          "shapes": 2,
+          "geo_mean_speedup": 1.052176,
+          "min_lcb95": 1.051167,
+          "max_lcb95": 1.052361,
+          "pass_count": 2
+        },
+        "M>8": {
+          "shapes": 45,
+          "geo_mean_speedup": 0.909142,
+          "min_lcb95": 0.409603,
+          "max_lcb95": 1.00063,
+          "pass_count": 10
+        }
+      },
+      "per_bucket_verdicts": {
+        "M=1": "native_fallback (0.9719x kernel, 0.9612x E2E tg128 due to GLU unfusion)",
+        "M=2..4": "pass (3/3 shapes, 1.0133-1.0327x, LCB95=1.0101-1.0271) — conditional on solving shared-tensor reorder",
+        "M=5..8": "pass (2/2 shapes, 1.0514-1.0529x, LCB95=1.0512-1.0524) — conditional on solving shared-tensor reorder",
+        "M>8": "native_fallback (out-of-place shadow copy starved native reorder: 18/51 shapes regressed <0.98x, min 0.427x)"
+      },
+      "m_gt8_root_cause": "Intercepting n=1..8 via an out-of-place shadow copy prevents llama.cpp opt_for_reorder() from reordering the shared src0 tensor before subsequent n=32..256 calls, causing up to 0.427x regression (10.97->25.84 us on k=2048,n=32). Future v2 should run directly on llama.cpp native reorder layout (0 B extra VRAM, 0 pack_ms)."
+    },
+    "vulkan_b70": {
+      "receipt": "results/ikc-vulkan-b70-steve-b70s.json",
+      "ok": true,
+      "device_name": "Intel(R) Graphics (BMG G31)",
+      "driver_info": "Mesa 25.2.8-0ubuntu0.24.04.5",
+      "capability_check": {
+        "spill_bytes": false,
+        "spill_count": true,
+        "pipeline_executable_properties": true,
+        "exposes_spill_bytes_stat": false,
+        "exposes_spill_count_stat": true
+      },
+      "X": {
+        "backend_caps": {
+          "spill_bytes": false,
+          "spill_count": true,
+          "scratch_bytes": false,
+          "private_bytes": false
+        },
+        "spill_bytes": {
+          "value": null,
+          "status": "unsupported"
+        },
+        "spill_count": {
+          "value": 0,
+          "status": "pass"
+        },
+        "total_fill_count": 0,
+        "note": "spill_bytes null/unsupported; ANV reports Spill Count only"
+      },
+      "L_ok": true,
+      "N_ok": true,
+      "P_method": {
+        "label": "P-method (methodology validation only, not rival P)",
+        "ok": true,
+        "order": "ABBA",
+        "blocks": 24,
+        "ratio_naive_over_vec": 1.659586,
+        "mean_naive_ns": 316706.8065,
+        "mean_vec_ns": 190834.8206,
+        "ikc_vulkan_vec_shader_tflops": 0.176
+      }
+    },
+    "phase2_ledgers": {
+      "receipt": "results/ikc-ledgers-phase2-v2.json",
+      "status": "merged",
+      "summary": {
+        "lossless_rows": 12,
+        "optin_rows": 12,
+        "total_rows": 24,
+        "lossless_measured_t_total": 11,
+        "optin_measured_t_total": 11,
+        "s_contracted_non_null_rows": 22,
+        "s_g2_passed_non_null_rows": 0,
+        "g0_manifests_discovered": 7,
+        "g0_manifests_stable": 1,
+        "g0_manifests_non_stable": 6,
+        "direct_g3_eligible_headers": 19,
+        "direct_g3_eligible_non_registry_headers": 18
+      },
+      "s_contracted_rule": "S_contracted = T_G1 / T_total_dev: sum of measured non-fallback contracted bucket ms_step (backed by a real manifest and listed in its workload_buckets) divided by full t_total_dev_ms_step (NOT minus native_fallback).",
+      "s_g2_passed_rule": "S_g2_passed = T_G2_nonfallback / T_G1: measured non-fallback G2-passed contracted time (from stable manifests with valid JSON dict verification/evidence receipt files on disk) divided by T_G1 (contracted_sum). Null when T_G1 == 0 or when no verified G2 evidence exists (never 0.0 without G2 evidence).",
+      "phase2_gap_ids": [
+        "dense_mla_moe_optin_and_op_level_buckets",
+        "nemochonk_host_ram_waiver",
+        "s_g2_passed_verified_g2_receipts"
+      ]
+    }
+  },
+  "remaining_owner_signoff_gate_count": 7,
+  "remaining_owner_signoff_gates": [
+    {
+      "id": 1,
+      "title": "ocloc 26.22 N/N+1 ABI comparison pending",
+      "status": "pending",
+      "detail": "Only ocloc 26.44.40734.11 is installed on steve-b70s (ocloc_n_minus_1_26_22_present=false); the ocloc 26.22 vs 26.44 N/N+1 ABI comparison remains pending a 26.22 host/binary.",
+      "evidence": "results/ikc-phase3-qual-steve-b70s.json#ocloc_n_minus_1_note"
+    },
+    {
+      "id": 2,
+      "title": "Mesa 25.2.8 ANV spill_bytes=null/unsupported",
+      "status": "driver_limitation_honest_null",
+      "detail": "Mesa 25.2.8-0ubuntu0.24.04.5 ANV does not expose spill-bytes stats: spill_bytes={value:null, status:unsupported} (honest driver limitation); spill_count={value:0, status:pass}.",
+      "evidence": "results/ikc-vulkan-b70-steve-b70s.json#X"
+    },
+    {
+      "id": 3,
+      "title": "Vulkan rival P vs frozen llama.cpp b13808 KHR_coopmat unmet",
+      "status": "unmet_native_fallback",
+      "detail": "P-method PASS at 0.176 TFLOPS (methodology validation only); rival P against frozen llama.cpp b13808 KHR_coopmat (1.83 TFLOPS at n=8) is unmet / native_fallback pending a KHR_coopmat shader or explicit owner waiver.",
+      "evidence": "results/ikc-phase3-qual-steve-b70s.json#vulkan_rival_p; results/ikc-vulkan-b70-steve-b70s.json#P_method"
+    },
+    {
+      "id": 4,
+      "title": "Phase 2 S_g2_passed numeric closure",
+      "status": "pending_numeric_closure",
+      "detail": "0 unverified claims recorded (s_g2_passed_non_null_rows=0/24 — never populated with unverified G2 evidence); 22/24 S_contracted measured (s_contracted_non_null_rows=22, lossless_measured_t_total=11, optin_measured_t_total=11). Numeric S_g2_passed closure requires verified G2 receipts from stable manifests on disk.",
+      "evidence": "results/ikc-ledgers-phase2-v2.json#summary"
+    },
+    {
+      "id": 5,
+      "title": "Tier B kernels remain experimental at v1.0",
+      "status": "experimental",
+      "detail": "Tier B Q8P + q8_planar_gemm_fp16_dpas_v0 + rms_norm_q8_planar_qkv_fp16_dpas_v0 remain experimental (lossless=false) at v1.0 pending model task gates q8_planar_gemm_real_weight_tasks_v0 and rms_norm_q8_planar_qkv_real_weight_tasks_v0 (both proposed_unpassed).",
+      "evidence": "results/ikc-phase3-qual-steve-b70s.json#oracles_updated"
+    },
+    {
+      "id": 6,
+      "title": "Phase 4 llama.cpp SYCL Tier A adapter per-bucket verdicts",
+      "status": "mixed_per_bucket_native_fallback",
+      "detail": "M=2..4 pass 1.013–1.033× (exact 1.0133–1.0327×, 3/3 shapes); M=5..8 pass 1.051–1.053× (exact 1.0514–1.0529×, 2/2 shapes); M=1 native_fallback 0.972× kernel (0.9719×) / 0.961× E2E tg128 (0.9612×) due to GLU unfusion; M>8 native_fallback due to 18/51 shared-tensor reorder regressions <0.98× down to 0.427× (10.97→25.84 µs on k=2048,n=32). v2 needs direct native-reorder layout consumption.",
+      "evidence": "results/ikc-phase4-llamacpp-sycl-adapter-steve-b70s.json#per_bucket_verdicts"
+    },
+    {
+      "id": 7,
+      "title": "Authorization Boundary #4 publication gates",
+      "status": "owner_approval_required_not_authorized",
+      "detail": "NO git push --tags, NO neural.download/ikc deploy, NO public ikc.pyz upload, and NO upstream llama.cpp PR without Steve's explicit sign-off.",
+      "evidence": "AGENTS.md Authorization Boundary #4"
+    }
+  ],
+  "receipt_count": 21,
+  "receipts_scope_note": "All 21 pre-existing results/ikc-*.json files on disk, sizes and SHA-256 computed directly from file bytes with Python. Excludes the sign-off packet JSON itself (results/ikc-v1.0-signoff-packet-steve-b70s.json).",
+  "receipts": [
+    {
+      "path": "results/ikc-direct-consumers-phase2-v0.json",
+      "bytes": 56589,
+      "sha256": "d6ddafe0bc1ed5712f60e1c0f7d2334632d9af86309f4105e5faaee20dfacb52"
+    },
+    {
+      "path": "results/ikc-ledgers-phase2-v1.json",
+      "bytes": 40765,
+      "sha256": "432a9667ba31ec204e2c3581ab7d0bfff1ca7ee0665ae9a0e0835def0b5f3d9a"
+    },
+    {
+      "path": "results/ikc-ledgers-phase2-v2.json",
+      "bytes": 62191,
+      "sha256": "3a21306788d566b7621114e12e9cdb5e4d1e5ee390586e977032c4cc64b89034"
+    },
+    {
+      "path": "results/ikc-nemochonk-qual-steve-b70s.json",
+      "bytes": 11737,
+      "sha256": "9dbc8d589a11b5325d40887a0537a9604d4354b39dd7c68f54aba5aec8230d0b"
+    },
+    {
+      "path": "results/ikc-neo40734-launch-steve-b70s.json",
+      "bytes": 105397,
+      "sha256": "f13f37ddddea913374e7445252fbc9cced9bd404bc918516bf6f9d8ad59dfaec"
+    },
+    {
+      "path": "results/ikc-phase0a-wave68.json",
+      "bytes": 2541,
+      "sha256": "656ba98635756d36854eeb683d1c0f2da4121f221876e776fdc632528bd65df3"
+    },
+    {
+      "path": "results/ikc-phase0b-wave69.json",
+      "bytes": 1767,
+      "sha256": "ea25114014501bc42f37899040f2ae1b62f171f0c97984a73e04d8e25761c54a"
+    },
+    {
+      "path": "results/ikc-phase0c-wave71.json",
+      "bytes": 187909,
+      "sha256": "326c325fac0bce446af69a71934ca5a0d22ff07ca186fd45a20121e86f865218"
+    },
+    {
+      "path": "results/ikc-phase1-wave72.json",
+      "bytes": 10759,
+      "sha256": "cb449b4a24f42d8d15bc5c10fdc3558884964e7a74a2db3573514b8c6c7b666a"
+    },
+    {
+      "path": "results/ikc-phase2a-wave73a.json",
+      "bytes": 24277,
+      "sha256": "e9f013dedeaa869f2adac279c62ab54d3dca9ccc74f1d93ae75864c672d8fe93"
+    },
+    {
+      "path": "results/ikc-phase2b-wave73b.json",
+      "bytes": 16269,
+      "sha256": "3b77785fdd0ef6432bab070b9fbb0733caec4c1d8de766d6d0670ccb77c76377"
+    },
+    {
+      "path": "results/ikc-phase2c-wave73c.json",
+      "bytes": 13765,
+      "sha256": "e75936fcd7aaadf2ab553e21701f1c8a998cf661c63035b3b6e2c4532d47010b"
+    },
+    {
+      "path": "results/ikc-phase2d1-wave73d1.json",
+      "bytes": 6231,
+      "sha256": "dfda31e8337d70be77d71795b3e78bc51a30add343f7a1e28735580223ce214f"
+    },
+    {
+      "path": "results/ikc-phase2d2-wave73d2-live.json",
+      "bytes": 319984,
+      "sha256": "dee376f849da93c81baf0bff424e28230c3e18e72cf36aca2d665a183d1df473"
+    },
+    {
+      "path": "results/ikc-phase2d2-wave73d2.json",
+      "bytes": 4605,
+      "sha256": "e6bdbd963515fd9c3509af7def2d4900b0d7ad27ba02ec8522905a35a8ba713a"
+    },
+    {
+      "path": "results/ikc-phase3-qual-steve-b70s.json",
+      "bytes": 37369,
+      "sha256": "93ae3cc1c1bd765615298e1c29519fdd742b7d47df2bddf3a8806ab5dd7c667a"
+    },
+    {
+      "path": "results/ikc-phase4-llamacpp-baseline-steve-b70s.json",
+      "bytes": 4468,
+      "sha256": "2f40c7298072f2918ceb91209c3f481f83977a3da1aa12206d4bce4d895f54b8"
+    },
+    {
+      "path": "results/ikc-phase4-llamacpp-sycl-adapter-steve-b70s.json",
+      "bytes": 10354,
+      "sha256": "6d441e52b3df3c8f57107c98ae3f6014b8c2c2a933e227008d4b675e853b36a0"
+    },
+    {
+      "path": "results/ikc-tierb-q8p-staging-steve-b70s.json",
+      "bytes": 4046,
+      "sha256": "db3a4632e56661d296e163c05bdc7de01b32d49e48bbb61ee70ab21bfa043aac"
+    },
+    {
+      "path": "results/ikc-v0.9-internal-wave73e.json",
+      "bytes": 3788,
+      "sha256": "8a16e5f1937f6dfa0d21c81a8937ec375d00dd7a140d0fbda79189c28b466089"
+    },
+    {
+      "path": "results/ikc-vulkan-b70-steve-b70s.json",
+      "bytes": 13098,
+      "sha256": "c0e6376fa3b70833371e10f22248a9107647041867bf2a9dca7f9a407b8f051f"
+    }
+  ]
+}
