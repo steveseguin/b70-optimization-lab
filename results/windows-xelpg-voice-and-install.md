@@ -45,4 +45,17 @@ The expanded serving selection passed 295 Windows tests with 12 skips and 344 WS
 
 Two fresh [Studio checks](../arcane/windows/check_gateway.py) repeated the 63 answer with identical IDs and EOS. Each then interrupted two longer generations. Both pairs matched over the common 38 and 37 generated IDs respectively. Each gateway and voice process exited zero and its Windows job had no active members. The PCM digest above repeated. In these runs HTTP TTS real-time factors were 0.1280 and 0.1310, STT 0.0522 and 0.0533. Paced final transcripts followed clip end by 202 and 187 ms. Manual cancellation took 1.07 and 0.67 ms. Speech-triggered cancellation took 4.26 and 6.27 ms, with the follow-up recognized both times and zero stale packets after acknowledgement. The interval from injected input end to first audio was much longer, 1.39–1.53 s with explicit turn completion and 2.22–2.26 s with automatic turn detection. These timings are for a synthetic local test, with accelerated input for the interruption turns.
 
+## Final serving regression check
+
+After the IKC1B sync, the [native Windows pipe job](https://github.com/steveseguin/b70-optimization-lab/actions/runs/52625274845) passed. The full WSL serving suite ran 1,065 tests in 78.629 s, with 1,056 passes and nine skips. The checkout used Ubuntu Python 3.12.3, the distribution's Pillow 10.2.0 and FFmpeg for the optional image and video fixtures. The Python server itself still uses the standard library.
+
+Run from the repository root in WSL.
+
+```bash
+cd arcane/serve
+PYTHONPATH="$(cd ../.. && pwd)" python3 -B -m unittest discover -v
+```
+
+The explicit import path matters. The [earlier Linux CI run](https://github.com/steveseguin/b70-optimization-lab/actions/runs/52621862087) failed to import `arcane` in `test_host_ram_cpu.py` during discovery from that directory. That failure reproduced without PYTHONPATH. The 21 host RAM tests passed in WSL from the root with `python3 -B -m unittest arcane.serve.test_host_ram_cpu`. On native Windows this separate Linux sysfs test module reported 22 assertion failures including subtests, most explicitly reporting an unsupported platform. The Windows Studio launch tests exercise physical RAM admission via GlobalMemoryStatusEx. The Linux host RAM probe, test and CI workflow were left unchanged.
+
 [GPU measurements, Desktop and vision](windows-xelpg-muse-and-models.md)
