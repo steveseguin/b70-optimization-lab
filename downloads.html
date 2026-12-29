@@ -976,7 +976,7 @@ b70 ui</pre>
     if (model === 'bonsai' && cards === 1 && quality !== 'speed') {
       rate(lossless ? '43.89' : '38.91', 'decode');
       rate(lossless ? '127.8' : '678.3', 'prefill');
-      return source(lossless ? 'Lab test ↗' : 'Lab test ↗',
+      return source('Lab test ↗',
         notes + (lossless ? 'w-mla-bonsai-receipts.json' : 'y-ptq1-xmx-serving-receipts.json'),
         'Embedded MTP depth 3 · 256 input tokens for prefill.');
     }
