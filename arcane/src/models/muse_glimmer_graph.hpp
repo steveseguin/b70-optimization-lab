@@ -22,6 +22,7 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "pinned_host_store.hpp"
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -723,7 +724,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 
     ModelConfig cfg_;
     int ctx_, pos_ = 0, tp_;
-    // Wave-2AN, --slots 2..8 on one card without drafter, prompt lookup or pictures: independent sequences of up to ctx_ tokens.
+    // Wave-2AN, --slots 2..16 on one card without drafter, prompt lookup or pictures: independent sequences of up to ctx_ tokens.
     // slot_pos_ and slot_ring_ stay empty with one slot. Otherwise pos_ and ring_ are those of slot 0, but in a SlotView.
     int slots_ = 1;
     muse::Quality quality_;
@@ -860,10 +861,11 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool p32_direct_ff_ = env_flag("B70_MUSE_P32_DIRECT_FF", false);
     // Wave-2C, B70_MUSE_KQ_XMX = 1 (default) | 0: Q5_K and Q6_K matrices as XMX tiles in their own memory. 0 keeps them raw, on
     // launch_gemm. The exact kernels on the tiles have the bits of launch_gemm and run in every mode; Balanced and Speed take
-    // 8-bit activations from B70_MUSE_KQ_MIN_M rows on. Below 5 rows the exact ones are about as fast on Q5_K and up to 1.3x
-    // faster on Q6_K (card 0).
+    // 8-bit activations from B70_MUSE_KQ_MIN_M rows on. Below 4 rows the exact ones are about as fast on Q5_K and up to 1.3x
+    // faster on Q6_K (card 0). Wave-P1A: 4 instead of 5, for 4 slots of UD-Q5_K_XL in Balanced: 98.95 instead of 87.08 tok/s, 40.42 ms per
+    // step instead of 45.94. It holds for every pass of 4 rows, a draft of 3 with one slot too. 5 is the old threshold.
     const bool kq_xmx_on_ = env_flag("B70_MUSE_KQ_XMX", true);
-    const int kq_min_m_ = env_int("B70_MUSE_KQ_MIN_M", 5);
+    const int kq_min_m_ = env_int("B70_MUSE_KQ_MIN_M", 4);
     size_t kq_q5k_ = 0, kq_q6k_ = 0;
     // Wave-2N, B70_MUSE_BAL_M16 = 1 (default) | 0: a target with Q5_K, Q6_K or Q8_0 projections drafts 15 deep in Balanced, as in Speed: on
     // UD-Q5_K_XL a step of 16 rows takes 47.4 ms and one of 8 rows 46.7. 0, --spec, B70_MUSE_DEPTH_ADAPT and B70_MUSE_BAL_SPEC keep theirs.
@@ -913,9 +915,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool kq_fuse_head_norm_ = env_flag("B70_MUSE_KQ_FUSE_HEAD_NORM", true);
     bool last_fused_head_ = false;   // logits_ holds partials of the last forward
     // Wave-2D, B70_MUSE_Q8P_XMX = 1 (default) | 0: Q8_0 projections planar, in the same number of bytes, on muse::q8p. 0 keeps them
-    // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
+    // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on
+    // (4 since Wave-P1A, with B70_MUSE_KQ_MIN_M; 5 before).
     const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
-    const int q8p_min_m_ = env_int("B70_MUSE_Q8P_MIN_M", 5);
+    const int q8p_min_m_ = env_int("B70_MUSE_Q8P_MIN_M", 4);
     // Wave-2AS, B70_MUSE_Q8P_NARROW_WK = 0 | 13 (default) | 26: narrow Q8_0_P (width <= 512, K > 4096, K/256 divisible by WK, up to 16 rows)
     // splits 256-K tiles over 13 or 26 threads with AHEAD=true prefetch. Balanced/Speed only (Lossless never runs q8p int8). 0 = legacy.
     const int q8p_narrow_wk_ = [] {
@@ -952,9 +955,14 @@ class MuseGlimmerGraph final : public ModelGraph {
 #endif
     const bool k23_dpas_on_ = muse::k23fast::env_k23_dpas_enabled();
     size_t k23_permuted_matrices_ = 0;
+    // Wave-P1A, B70_MUSE_WIDE_FAST_PATHS = 1 (default) | 0: with several slots, IQ_STRIP_Q8P and FP4_PF_SLAB below also for the prompt chunks of a
+    // slot, and IQ_M16_FAST for these and for the steps of 2 to 16 slots. All three borrow activation buffers, which the slots share and none
+    // keeps from one pass to the next (0 B). 0: one slot only, as before. Nothing in Lossless, and nothing changes with one slot.
+    const bool wide_fast_paths_ = env_flag("B70_MUSE_WIDE_FAST_PATHS", true);
+    bool slots_fast_paths() const noexcept { return slots_ == 1 || wide_fast_paths_; }
     // Wave-2AP, B70_MUSE_IQ_STRIP_Q8P = 1 (default) | 0: from B70_MUSE_IQ_STRIP_Q8P_MIN_M (default 256) rows on, permuted I-quant, Q2_0 and Q3_K
-    // (v2: and Q2_K) matrices run on 8-bit activations and a strip of int8 weights in dead activation buffers (muse_glimmer_iq_strip_q8p.hpp, 0 B). One card
-    // and one slot, not in Lossless, never to decode or verify, and only where the FP16 DPAS kernels would run, which take whatever it refuses.
+    // (v2: and Q2_K) matrices run on 8-bit activations and a strip of int8 weights in dead activation buffers (muse_glimmer_iq_strip_q8p.hpp, 0 B). One card,
+    // several slots only with WIDE_FAST_PATHS, not in Lossless, never to decode or verify, and only where the FP16 DPAS kernels would run, which take whatever it refuses.
     const bool iq_strip_q8p_ = env_flag("B70_MUSE_IQ_STRIP_Q8P", true);
     const int iq_strip_min_m_ = [] {
         const char* s = std::getenv("B70_MUSE_IQ_STRIP_Q8P_MIN_M");
@@ -987,7 +995,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     }
     // Wave-2AT, B70_MUSE_IQ_M16_FAST = 1 (default) | 0: 2 to 16 rows of x, decoding with a drafter and its verification among them, on the permuted
     // I-quant, Q2_0, Q3_K and Q2_K matrices go through muse_glimmer_iq_m16_int8.hpp, with x packed once per group in dead activation buffers (0 B).
-    // One card and one slot, not in Lossless, and only where the FP16 DPAS kernels would run, which take whatever it refuses. One row stays there too.
+    // One card, several slots only with WIDE_FAST_PATHS, not in Lossless, and only where the FP16 DPAS kernels would run, which take whatever it refuses. One row stays there too.
     const bool iq_m16_fast_ = env_flag("B70_MUSE_IQ_M16_FAST", true);
     muse::iqm16::PackKey iq_m16_act_{};    // the packed x of a group. As iq_strip_act_, and cleared with it
     // B70_MUSE_IQ_M16_STATS = 0 (default) | 1: a line per request with the projections that took this path, 0 of them included.
@@ -1016,7 +1024,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool iq_strip_logged_active_ = false;  // what the last banner said
     // Whether prompt chunks of min_m rows can take it in the mode of now.
     bool iq_strip_active() const noexcept {
-        return iq_strip_q8p_ && slots_ == 1 && tp_ == 1 && quality_.mode != QualityMode::Lossless &&
+        return iq_strip_q8p_ && slots_fast_paths() && tp_ == 1 && quality_.mode != QualityMode::Lossless &&
                ((iq_permuted_matrices_ > 0 && iq_dpas_on_) ||
                 (k23_permuted_matrices_ > (iq_strip_p32_ ? q2k_permuted_matrices_ : 0) && k23_dpas_on_));
     }
@@ -1028,9 +1036,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     }
     // At the end of a request, or of the graph. One line per request, whichever of finish_request(), reset() and the destructor comes first.
     const bool q8p_narrow_stats_ = env_flag("B70_MUSE_Q8P_NARROW_STATS", false);
-    size_t q8p_narrow_dispatches_ = 0;     // since the last report
+    std::atomic<size_t> q8p_narrow_dispatches_{0};     // since the last report
     // Wave-2AU, B70_MUSE_FP4_PF_SLAB = 1 (default) | 0: with FP4 K/V (F16 scales), prompt chunks of 32 to 512 rows unpack the cache by slabs into a.up,
-    // which is dead there (0 B), and attend to those, with the bits of the kernel that unpacks per tile. One card and one slot, not in Lossless.
+    // which is dead there (0 B), and attend to those, with the bits of the kernel that unpacks per tile. One card, several slots
+    // only with WIDE_FAST_PATHS, not in Lossless.
     // B70_MUSE_FP4_PF_SLAB_STATS = 0 (default) | 1: a line per request with the attention steps that took this path, 0 of them included.
     const bool fp4_pf_slab_ = env_flag("B70_MUSE_FP4_PF_SLAB", true);
     const bool fp4_pf_slab_stats_ = env_flag("B70_MUSE_FP4_PF_SLAB_STATS", false);
@@ -1041,8 +1050,9 @@ class MuseGlimmerGraph final : public ModelGraph {
     size_t df2_shadow_dispatches_ = 0, df2_shadow_pool_dispatches_ = 0;   // since the last report
     void report_iq_strip() noexcept {
         if (iq_strip_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_strip_stats: dispatches=%zu\n", iq_strip_dispatches_);
+        const size_t q8p_narrow = q8p_narrow_dispatches_.exchange(0, std::memory_order_relaxed);
         if ((iq_strip_stats_ || q8p_narrow_stats_) && iq_strip_ran_)
-            std::fprintf(stderr, "[Muse] q8p_narrow_stats: dispatches=%zu\n", q8p_narrow_dispatches_);
+            std::fprintf(stderr, "[Muse] q8p_narrow_stats: dispatches=%zu\n", q8p_narrow);
         if (iq_m16_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_m16_stats: dispatches=%zu\n", iq_m16_dispatches_);
         if (fp4_pf_slab_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] fp4_pf_slab_stats: dispatches=%zu\n", fp4_pf_slab_dispatches_);
         fp4_pf_slab_dispatches_ = 0;
@@ -1054,7 +1064,6 @@ class MuseGlimmerGraph final : public ModelGraph {
         df2_shadow_dispatches_ = df2_shadow_pool_dispatches_ = 0;
         iq_m16_dispatches_ = 0;
         iq_strip_dispatches_ = 0;
-        q8p_narrow_dispatches_ = 0;
         iq_strip_ran_ = false;
     }
     // Wave-2AM / Wave-2AS: B70_MUSE_Q4K_RAW_FAST stays default OFF (opt-in =1) to preserve historical Lossless M>=8 two-plane BF16 XMX
@@ -2205,7 +2214,8 @@ class MuseGlimmerGraph final : public ModelGraph {
         // Split-K attention is capped. XMX uses two BF16 input planes and a
         // float sum per 32 columns. The assistant's FC reads all five taps.
         const size_t widest = assistant_bytes ? std::max(c.n_ff, muse::df2::features) : c.n_ff;
-        const size_t workspace = detail::kGqaSplitkRowCapFloats + muse::kPrefill * (widest + widest / 32);
+        const size_t splitk_cap_floats = slots_ == muse::kMaxWideSlots ? muse::kWideScratchFloats : detail::kGqaSplitkRowCapFloats;
+        const size_t workspace = splitk_cap_floats + muse::kPrefill * (widest + widest / 32);
 #ifndef B70_XE_LPG
         const size_t desc_bytes = slots_ == 1 ? c.n_layers * sizeof(muse::MuseLayerKvDesc) : 0;
         const size_t bf16x2_max_k = size_t(bf16x2_max_k_);
@@ -2718,7 +2728,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         a.v = scratch(h.kv_dim_loc);
         a.gate = scratch(h.q_dim_loc);
         a.attn = scratch(h.q_dim_loc);
-        a.gqa_splitk_ws.reserve(d.q, detail::kGqaSplitkRowCapFloats);
+        a.gqa_splitk_ws.reserve(d.q, slots_ == muse::kMaxWideSlots ? muse::kWideScratchFloats : detail::kGqaSplitkRowCapFloats);
         a.ff_gate = scratch(a.layout.ff_local);
         a.up = scratch(a.layout.ff_local);
         a.full = gather_ ? scratch(cfg_.n_ff) : nullptr;
@@ -2749,6 +2759,7 @@ public:
             throw std::invalid_argument("Muse: one, two or four cards required");
 #ifndef B70_XE_LPG
         constexpr int most_slots = muse::kMaxWideSlots;
+        static_assert(most_slots <= muse::df2::max_rows);   // a step scores a row per slot, on the buffers of a verification step
 #else
         constexpr int most_slots = 1;
 #endif
@@ -3215,11 +3226,12 @@ public:
                      target_raw_s, q8p_s, repack_s, draft_s, total_s, fast_load_active ? "on" : "off");
         if (gather_) gather_->init(devs_, muse::kPrefill, max_gather_shard(), cfg_.n_ff);
         init_host_cache();
-        if (slots_ > 1)
-            std::fprintf(stderr, "[Muse] slots: %d of %d tokens, K/V %.2f GiB. Greedy only; host prefix cache and prompt lookup are off\n",
-                         slots_, ctx_, double(muse::slots_kv_bytes(cfg_, ranks_[0].layout, ctx_, slots_, quality_.q8_kv, hybrid_kv_, global_fp4_)) /
-                                           double(size_t(1) << 30));
 #ifndef B70_XE_LPG
+        if (slots_ > 1)
+            std::fprintf(stderr, "[Muse] slots: %d of %d tokens, K/V %.2f GiB. Greedy only; host prefix cache and prompt lookup are off; wide_fast_paths=%d\n",
+                         slots_, ctx_, double(muse::slots_kv_bytes(cfg_, ranks_[0].layout, ctx_, slots_, quality_.q8_kv, hybrid_kv_, global_fp4_)) /
+                                           double(size_t(1) << 30),
+                         int(wide_fast_paths_));
         iq_luts_guard.armed = false;
 #endif
     }
@@ -3856,7 +3868,7 @@ private:
         ring_ = slot_ring_[0];
     }
     void check_slot_call() const {
-        if (!supports_wide_batch()) throw std::runtime_error("Muse: no slots, start with --slots 2..8 on one card");
+        if (!supports_wide_batch()) throw std::runtime_error("Muse: no slots, start with --slots 2..16 on one card");
         if (logits_selection_active()) throw std::invalid_argument("Muse: several slots are greedy only");
     }
     void check_vocab(const int32_t* tokens, int n) const {
@@ -3877,6 +3889,7 @@ private:
             shift(-std::ptrdiff_t(slot_));
             g_.slot_ring_[slot_] = g_.ring_;
             g_.sync_slot0();
+            g_.invalidate_iq_strip_act();   // forward() does it too, on entry
         }
         SlotView(const SlotView&) = delete;
         SlotView& operator=(const SlotView&) = delete;
@@ -4067,7 +4080,7 @@ private:
                                       : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same, p32_room, p32))
                 return false;
             if (m.type == GGML_Q8_0_P && !gate_up && !p32 && muse::q8p::narrow_wk_shape(m.width(), K, M, q8p_narrow_wk_))
-                ++q8p_narrow_dispatches_;
+                q8p_narrow_dispatches_.fetch_add(1, std::memory_order_relaxed);
             a.kq_tag.set(s.use, x, M, K, p32);
             return true;
         }
@@ -4413,7 +4426,7 @@ private:
     bool iq_strip_project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M) {
         if (tp_ != 1) return false;   // never touch graph-wide iq_strip_act_ from parallel TP workers
         muse::iqstrip::ActKey kept = std::exchange(iq_strip_act_, {});   // nothing is kept unless this ends in a launch of a group
-        if (!iq_strip_q8p_ || M < iq_strip_min_m_ || verify_mode_on() || slots_ != 1 || gather_ ||
+        if (!iq_strip_q8p_ || M < iq_strip_min_m_ || verify_mode_on() || !slots_fast_paths() || gather_ ||
             quality_.mode == QualityMode::Lossless || &queue != &devs_[0].q) return false;
         const auto& a = ranks_[0];
         const size_t heads = size_t(muse::kPrefill) * a.layout.heads.q_dim_loc * sizeof(float);   // attn and gate, 8 MiB each
@@ -4442,7 +4455,7 @@ private:
     bool iq_m16_project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M) {
         if (tp_ != 1) return false;   // never touch graph-wide iq_m16_act_ from parallel TP workers
         muse::iqm16::PackKey kept = std::exchange(iq_m16_act_, {});   // nothing is kept unless this ends in a launch of a group
-        if (!iq_m16_fast_ || M < 2 || M > muse::iqm16::kMaxRows || slots_ != 1 || gather_ || quality_.mode == QualityMode::Lossless ||
+        if (!iq_m16_fast_ || M < 2 || M > muse::iqm16::kMaxRows || !slots_fast_paths() || gather_ || quality_.mode == QualityMode::Lossless ||
             &queue != &devs_[0].q) return false;
         const auto& a = ranks_[0];
         const size_t heads = size_t(muse::kPrefill) * a.layout.heads.q_dim_loc * sizeof(float);
@@ -4854,7 +4867,7 @@ private:
             else {
                 const muse::fp4kv::Fa2Fp4Args fa{a.q, fp4, attn, M, kv_pos, h.h_local, h.kv_local, 0, scale};
                 // a.up: the x that the projections of a.norm kept there is given up above, and the feed-forward block writes it before it reads it.
-                launched = fp4_pf_slab_ && tp_ == 1 && slots_ == 1 && !verify_mode_on() && quality_.mode != QualityMode::Lossless &&
+                launched = fp4_pf_slab_ && tp_ == 1 && slots_fast_paths() && !verify_mode_on() && quality_.mode != QualityMode::Lossless &&
                     muse::fp4kv::try_launch_fa2_128_fp4_slab(queue, fa, fmt, D, a.up, size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float));
                 if (launched) ++fp4_pf_slab_dispatches_;
                 else launched = muse::fp4kv::try_launch_fa2_128_fp4_s8(queue, fa, fmt, D);

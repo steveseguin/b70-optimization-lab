@@ -423,7 +423,7 @@ inline sycl::event launch_qk_prep_tree_fp4(sycl::queue& q, Fp4ScaleFmt fmt, floa
     return submit_qk_prep_fp4(q, fmt, qb, kb, vb, q_norm, k_norm, c, M, h_local, kv_local, head_dim, eps, rope, theta,
                               Fp4TreeRows<Meta>{pos0, row0, meta});
 }
-// One row of each of up to eight slots (launch_qk_prep_wide). t: from build_wide_slot_table with swa_window 0 and the rows of a slice of
+// One row of each of up to kMaxWideSlots slots (launch_qk_prep_wide). t: from build_wide_slot_table with swa_window 0 and the rows of a slice of
 // Fp4SlotLayout::kv_rows_pad4().
 inline sycl::event launch_qk_prep_wide_fp4(sycl::queue& q, Fp4ScaleFmt fmt, float* qb, float* kb, const float* vb, const float* q_norm,
                                            const float* k_norm, const Fp4Cache& c, const WideSlotTable& t, int h_local, int kv_local,
@@ -1239,7 +1239,7 @@ template <bool WIDE, class Meta>
     return try_launch_gqa16_fp4_verify_as<true>(q, splitk_ws, Q, c, fmt, out, M, kv_pos, n_heads, n_kv_heads, head_dim, scale, swa_window, meta, gq, merged);
 }
 
-// ---- One row of each of up to eight slots ---------------------------------------------------------------------------------------------
+// ---- One row of each of up to sixteen slots -------------------------------------------------------------------------------------------
 
 struct Gqa16WideFp4Args {
     const float* Q;              // [rows, 32, 128]
@@ -1290,7 +1290,7 @@ struct MuseGqa16WideFp4Kernel {
 inline void launch_muse_gqa16_wide_fp4(sycl::queue& q, GqaSplitKWorkspace& splitk_ws, const float* Q, const Fp4Cache& c, Fp4ScaleFmt fmt, float* out, const WideSlotTable& t,
                                        int n_heads, int n_kv_heads, int head_dim, float scale) {
     if (!q.is_in_order()) throw std::invalid_argument("Muse gqa16_wide_fp4 needs an in-order queue");
-    if (t.rows < 1 || t.rows > kMaxWideSlots || t.swa_window != 0 || t.scratch_floats(n_heads) > detail::kGqaSplitkRowCapFloats)
+    if (t.rows < 1 || t.rows > kMaxWideSlots || t.swa_window != 0 || t.scratch_floats(n_heads) > kWideScratchFloats)
         throw std::invalid_argument("Muse gqa16_wide_fp4: unsupported shape");
     size_t sum = 0;
     for (int m = 0; m < kMaxWideSlots; ++m) {

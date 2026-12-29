@@ -390,7 +390,12 @@ void test_real_and_fp4_slots_kv_bytes() {
     must_throw([&] { (void)muse::slots_kv_bytes(cfg, shard, -1, 1, false, false); }, "slots_kv_bytes negative ctx S=1");
     must_throw([&] { (void)muse::slots_kv_bytes(cfg, shard, -1, 8, true, true); }, "slots_kv_bytes negative ctx S=8");
     must_throw([&] { (void)muse::slots_kv_bytes(cfg, shard, 262144, 0, true, true); }, "slots_kv_bytes slots=0 invalid");
-    must_throw([&] { (void)muse::slots_kv_bytes(cfg, shard, 262144, 9, true, true); }, "slots_kv_bytes slots=9 > kMaxWideSlots");
+    must_throw([&] { (void)muse::slots_kv_bytes(cfg, shard, 262144, 17, true, true); }, "slots_kv_bytes slots=17 > kMaxWideSlots");
+    {
+        const size_t s16 = muse::slots_kv_bytes(cfg, shard, 262144, 16, true, true);
+        const size_t s1_256k = muse::slots_kv_bytes(cfg, shard, 262144, 1, true, true);
+        check(u128(s1_256k) * 16u == s16 && s16 > s1_256k, "slots_kv_bytes slots=16 valid and exact 16x S=1");
+    }
 
     // Large but valid 1M x S=8 values must not wrap and must scale linearly in S (1M hyb_q8 S=1 ~7.23 GiB).
     const size_t s1 = muse::slots_kv_bytes(cfg, shard, 1048576, 1, true, true);
@@ -452,8 +457,8 @@ void test_track_a_crosscheck_hook(const b70::ModelConfig& cfg, const muse::Layou
         check(k_fp4.has_mtp && k_fp4.q8_kv && !(k_hybq8 == k_fp4), "fp4_hc_key_fields separates hyb_fp4 vs hyb_q8");
         check(muse::hc_plan::vision_epoch_from_wire(k_fp4.decode_wire_req) == ep, "fp4_hc_key_fields preserves vision_epoch");
     }
-    // Verify Fp4SlotLayout odd-length pad4 alignment across S=1..8 and parse helpers fail closed.
-    for (int S = 1; S <= 8; ++S) {
+    // Verify Fp4SlotLayout odd-length pad4 alignment across S=1..16 and parse helpers fail closed.
+    for (int S = 1; S <= 16; ++S) {
         for (int rows : {1, 2, 3, 4, 5, 127, 129}) {
             for (auto fmt : {muse::fp4kv::Fp4ScaleFmt::F16, muse::fp4kv::Fp4ScaleFmt::E8M0}) {
                 const muse::fp4kv::Fp4SlotLayout lay{S, rows, shard.heads.kv_dim_loc, fmt};

@@ -554,30 +554,36 @@ def _engine_supports_lookup(engine_bin: Path) -> bool:
         return False
 
 
-_MUSE_MULTISLOT_MARKER = b"--slots 2..8 and no --draft"
+# The slot range in the usage/error string of b70_engine, and the most slots that worker takes: 16 since Wave-P1A.
+_MUSE_MULTISLOT_MARKERS = {b"--slots 2..8 and no --draft": 8, b"--slots 2..16 and no --draft": 16}
 
 
 def _muse_manifest_is_xe_lpg(manifest: dict[str, Any]) -> bool:
-    if manifest.get("xe_lpg") is True or manifest.get("b70_xe_lpg") is True:
-        return True
-    for key in ("target", "arch_target", "backend", "profile", "platform", "variant"):
-        value = manifest.get(key)
-        if isinstance(value, str) and ("xe-lpg" in value.lower() or "xe_lpg" in value.lower()):
+    caps = manifest.get("capabilities")
+    sources = (manifest, caps) if isinstance(caps, dict) else (manifest,)
+    for src in sources:
+        if src.get("xe_lpg") is True or src.get("b70_xe_lpg") is True:
             return True
+        for key in ("target", "arch_target", "backend", "profile", "platform", "variant"):
+            value = src.get(key)
+            if isinstance(value, str) and ("xe-lpg" in value.lower() or "xe_lpg" in value.lower()):
+                return True
     return False
 
 
-def _muse_multislot_supported(engine_root: Path | None) -> bool:
-    """True only when the actual selected worker supports Muse Phase A --slots 2..8 on Xe2.
+def _muse_multislot_limit(engine_root: Path | None) -> int:
+    """The most Muse --slots the actual selected worker supports on one Xe2 card: 8 or 16, or 0 without multi-slot.
 
-    Wave-2AN b70_engine embeds "--slots 2..8 and no --draft" in its usage/error strings. Xe-LPG
+    b70_engine embeds "--slots 2..8 and no --draft" (Wave-2AN) or "2..16" (Wave-P1A) in its usage/error strings. Xe-LPG
     builds compile that same error string while capping Muse at --slots 1, so an Xe-LPG binary
-    or manifest is always refused. A manifest capability entry also counts for non-LPG workers.
+    or manifest is always refused. A manifest capability entry also counts for non-LPG workers, as 8 slots
+    unless it names a number.
     """
     if engine_root is None:
-        return False
+        return 0
     engine_root = Path(engine_root)
-    manifest_capable = False
+    explicit_limit = 0
+    bool_multislot = False
     for name in ("manifest.json", "runtime-manifest.json"):
         mpath = engine_root / name
         if not mpath.is_file():
@@ -589,34 +595,37 @@ def _muse_multislot_supported(engine_root: Path | None) -> bool:
         if not isinstance(manifest, dict):
             continue
         if _muse_manifest_is_xe_lpg(manifest):
-            return False
+            return 0
         caps = manifest.get("capabilities")
         caps = caps if isinstance(caps, dict) else {}
         if manifest.get("muse_multislot") is True or caps.get("muse_multislot") is True:
-            manifest_capable = True
+            bool_multislot = True
         for key in ("muse_max_slots", "muse_glimmer_max_slots"):
-            val = manifest.get(key)
-            if type(val) is int and 2 <= val <= 8:
-                manifest_capable = True
+            for src in (manifest, caps):
+                val = src.get(key)
+                if type(val) is int and 2 <= val <= 16:
+                    explicit_limit = max(explicit_limit, val)
+    manifest_limit = explicit_limit if explicit_limit else (8 if bool_multislot else 0)
 
     binary = universal_engine_binary(engine_root)
-    marker_found = False
+    binary_limit = 0
     try:
         if not binary.is_file() or binary.stat().st_size == 0:
-            return manifest_capable
+            return manifest_limit
         with binary.open("rb") as fh:
             tail = b""
             while chunk := fh.read(1024 * 1024):
                 data = tail + chunk
                 low = data.lower()
                 if b"xe-lpg" in low or b"xe_lpg" in low:
-                    return False
-                if _MUSE_MULTISLOT_MARKER in data:
-                    marker_found = True
+                    return 0
+                for marker, slots in _MUSE_MULTISLOT_MARKERS.items():
+                    if marker in data:
+                        binary_limit = max(binary_limit, slots)
                 tail = data[-64:]
     except OSError:
-        return False
-    return marker_found or manifest_capable
+        return 0
+    return binary_limit if binary_limit else manifest_limit
 
 
 def _server_supports_flag(server_py: Path, flag: str) -> bool:
@@ -1855,25 +1864,26 @@ class B70UniversalAdapter:
         single_slot = arch_low in B70_UNIVERSAL_LFM_ARCHS or arch_low == "muse-glimmer"
         if arch_low == "muse-glimmer" and opts.slots not in (None, 1):
             legacy_err = f"Architecture '{arch_low}' requires --slots 1; use --replicas for concurrent requests."
-            if not 2 <= opts.slots <= 8:
-                raise ValueError(
-                    f"Muse Glimmer Phase A supports --slots 1..8 (got {opts.slots}); use --replicas for concurrent requests."
-                )
-            if not _muse_multislot_supported(find_installed_universal_engine()):
+            most_slots = _muse_multislot_limit(find_installed_universal_engine())
+            if not most_slots:
                 raise ValueError(legacy_err)
+            if not 2 <= opts.slots <= most_slots:
+                raise ValueError(
+                    f"This Muse Glimmer worker supports --slots 1..{most_slots} (got {opts.slots}); use --replicas for concurrent requests."
+                )
             if opts.gpus is not None and opts.gpus != 1:
-                raise ValueError("Muse Glimmer --slots 2..8 requires 1 card per replica")
+                raise ValueError("Muse Glimmer --slots > 1 requires 1 card per replica")
             if draft_path is not None:
-                raise ValueError("Muse Glimmer --slots 2..8 does not support --draft; omit --draft or use --slots 1.")
+                raise ValueError("Muse Glimmer --slots > 1 does not support --draft; omit --draft or use --slots 1.")
             if (opts.mtp not in (None, 0) or opts.mtp_adaptive or opts.mtp_tau is not None
                     or opts.mtp_tau_cum is not None or opts.mtp_weights is not None):
-                raise ValueError("Muse Glimmer --slots 2..8 does not support MTP options (--mtp/--mtp-adaptive).")
+                raise ValueError("Muse Glimmer --slots > 1 does not support MTP options (--mtp/--mtp-adaptive).")
             if opts.lookup:
-                raise ValueError("Muse Glimmer --slots 2..8 does not support --lookup.")
+                raise ValueError("Muse Glimmer --slots > 1 does not support --lookup.")
             if opts.use_vision is True or opts.use_vision not in (False, None, "auto"):
-                raise ValueError("Muse Glimmer --slots 2..8 does not support --vision.")
+                raise ValueError("Muse Glimmer --slots > 1 does not support --vision.")
             if opts.prefix_cache_dir or opts.prefix_cache_max_bytes is not None:
-                raise ValueError("Muse Glimmer --slots 2..8 does not support host prefix caching (--prefix-cache-dir).")
+                raise ValueError("Muse Glimmer --slots > 1 does not support host prefix caching (--prefix-cache-dir).")
             temp = getattr(opts, "temperature", getattr(opts, "temp", None))
             top_p = getattr(opts, "top_p", None)
             top_k = getattr(opts, "top_k", None)
@@ -1881,7 +1891,7 @@ class B70UniversalAdapter:
             rep = getattr(opts, "repetition_penalty", None)
             if ((temp is not None and temp > 0) or (top_p is not None and top_p != 1.0)
                     or top_k not in (None, 0) or min_p not in (None, 0) or rep not in (None, 1)):
-                raise ValueError("Muse Glimmer --slots 2..8 supports greedy decoding only.")
+                raise ValueError("Muse Glimmer --slots > 1 supports greedy decoding only.")
         elif single_slot and opts.slots not in (None, 1):
             raise ValueError(
                 f"Architecture '{arch_low}' requires --slots 1; use --replicas for concurrent requests."
@@ -2067,7 +2077,7 @@ class B70UniversalAdapter:
                     or any(type(c) is not int or c < 0 for c in cards)):
                 raise ValueError("Muse Glimmer needs 1, 2 or 4 distinct non-negative cards per replica")
             if eff_slots > 1 and any(n != 1 for n in widths):
-                raise ValueError("Muse Glimmer --slots 2..8 requires 1 card per replica")
+                raise ValueError("Muse Glimmer --slots > 1 requires 1 card per replica")
             if opts.gpus is not None and any(n != opts.gpus for n in widths):
                 raise ValueError("Muse Glimmer --gpus must match the number of cards per replica")
             muse_tp = max(widths) > 1

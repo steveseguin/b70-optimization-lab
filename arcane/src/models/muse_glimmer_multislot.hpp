@@ -1,14 +1,15 @@
 #pragma once
-// Muse Glimmer 1.5 on one card, --slots 2..8: one token of up to eight independent sequences per step.
+// Muse Glimmer 1.5 on one card, --slots 2..16: one token of up to sixteen independent sequences per step.
 //
 // Every slot owns a slice of each layer's K/V buffer. A step of B rows then differs from a verification step of B rows only
 // where a row meets its history: the slice, the RoPE position and the ring row. That is QkPrepWideKernel and the attention
 // below. Everything else is the shared code of the graph.
 //
 // Bits (Lossless FP16): a row matches a one-row Lossless decode step on its own cache, whatever the other rows are.
-//   (Balanced/Speed M=1 may use XMX / Schedule::Wide / KQ M=5 thresholds; qualify those modes separately.)
+//   (Balanced/Speed M=1 may use XMX / Schedule::Wide / KQ M=4 thresholds; qualify those modes separately.)
 //   - QkPrepWideKernel repeats QkPrepKernel (FP16), or launch_head_rmsnorm + launch_rope + launch_kv_write_q8 + the ring mirror.
-//   - Rows of 128 keys and more repeat MuseGqa16PartKernel under Schedule::Serial and GqaSplitKMergeKernel<128>.
+//   - Rows of 128 keys and more repeat MuseGqa16PartKernel under Schedule::Serial and GqaSplitKMergeKernel<128>, keeping all
+//     32 partitions across B=1..16 for 32 heads (0-ULP identical to a one-row step; slots_==16 reserves +128 KiB Muse-local scratch).
 //   - Shorter ones, which those refuse, repeat launch_gqa_attn_kernel<Q8, 16, false>: 16 interleaved key stripes. The stripes
 //     take the place of the splits, so rows of both kinds share a launch. With B70_GQA_SPLITK=0 every row is of this kind.
 // The host part needs no SYCL (B70_SHARED_HOST_ONLY).
@@ -21,12 +22,13 @@
 
 namespace b70::muse {
 
-inline constexpr int kMaxWideSlots = 8;
+inline constexpr int kMaxWideSlots = 16;
 inline constexpr int kWideHeadDim = 128;
 inline constexpr int kWideStripes = 16;                         // of a short row
 inline constexpr int kWideShortKeys = 128;                      // rows with fewer keys are short
 inline constexpr size_t kWideRowSplitFloats = 128 + 2;          // kGqa16RowSplitFloats
-inline constexpr size_t kWideScratchFloats = 2u * 1024u * 1024u;   // detail::kGqaSplitkRowCapFloats
+inline constexpr size_t kWideScratchFloats =
+    size_t(kMaxWideSlots) * 32u * 32u * kWideRowSplitFloats;   // 2,129,920 floats (+128 KiB over 2 Mi floats / 8 MiB for slots_==16)
 
 // The K/V of one layer: `slots` slices of kv_rows_pad4() rows, one behind the other. Four rows of 256 values have 64 bytes of
 // Q8_0 scales, so every slice starts as aligned as the buffer.
@@ -72,7 +74,7 @@ inline bool validate_wide_batch(int slots, int ctx, const int* slot_pos, const i
         return false;
     };
     if (err) *err = nullptr;
-    if (slots < 1 || slots > kMaxWideSlots) return fail("slot count outside 1..8");
+    if (slots < 1 || slots > kMaxWideSlots) return fail("slot count outside 1..16");
     if (ctx < 1) return fail("no context");
     if (B <= 0 || B > slots) return fail("batch size outside 1..slots");
     if (!slot_pos || !tokens || !slot_ids || !pos_arr) return fail("null batch buffer");
@@ -124,22 +126,36 @@ struct WideSlotTable {
         v = i == 5 ? a[5] : v;
         v = i == 6 ? a[6] : v;
         v = i == 7 ? a[7] : v;
+        v = i == 8 ? a[8] : v;
+        v = i == 9 ? a[9] : v;
+        v = i == 10 ? a[10] : v;
+        v = i == 11 ? a[11] : v;
+        v = i == 12 ? a[12] : v;
+        v = i == 13 ? a[13] : v;
+        v = i == 14 ? a[14] : v;
+        v = i == 15 ? a[15] : v;
         return v;
     }
     // The row of partition s, s < total_splits.
     constexpr int row_of_split(uint32_t s) const noexcept {
         return int(s >= row_split_off[1]) + int(s >= row_split_off[2]) + int(s >= row_split_off[3]) + int(s >= row_split_off[4]) +
-               int(s >= row_split_off[5]) + int(s >= row_split_off[6]) + int(s >= row_split_off[7]);
+               int(s >= row_split_off[5]) + int(s >= row_split_off[6]) + int(s >= row_split_off[7]) + int(s >= row_split_off[8]) +
+               int(s >= row_split_off[9]) + int(s >= row_split_off[10]) + int(s >= row_split_off[11]) + int(s >= row_split_off[12]) +
+               int(s >= row_split_off[13]) + int(s >= row_split_off[14]) + int(s >= row_split_off[15]);
     }
     // First physical row of the slice of row m.
     constexpr size_t base_row(int m) const noexcept { return size_t(pick(slot, m)) * size_t(kv_stride_rows); }
     constexpr size_t scratch_floats(int n_heads) const noexcept { return size_t(total_splits) * size_t(n_heads) * kWideRowSplitFloats; }
 };
 static_assert(std::is_trivially_copyable_v<WideSlotTable> && std::is_standard_layout_v<WideSlotTable>);
-static_assert(sizeof(WideSlotTable) == 184);
+static_assert(sizeof(WideSlotTable) == 344);
 
 // kv_pos: `pos` itself for full attention, gemma4_ring::translate() of it for the ring. splitk: detail::gqa_splitk_enabled().
-// Rows get the partitions of a one-row step. Eight rows of 32 heads need 256 at most, half of the scratch.
+// Rows get the partitions of a one-row step, wide_serial_splits(), as long as B times as many fit in the scratch.
+// For 32 heads kWideScratchFloats holds 512 partitions per head: all B=1..16 rows keep their full at most 32 (16 * 32 = 512),
+// matching a one-row step bit-for-bit. MuseGlimmerGraph reserves kWideScratchFloats only when slots_ == 16 (+128 KiB), keeping
+// slots_ <= 15 at 0 B extra VRAM. Higher head counts still fail closed or cap cleanly via per_row_cap.
+// The kWideStripes stripes of a short row are never capped: each is a fixed set of keys, and one less would leave keys out.
 // False, with `err`: the table is unchanged.
 inline bool build_wide_slot_table(WideSlotTable& table, const int* slot_ids, const int* pos_arr, const int* kv_pos, int B,
                                   int n_heads, int swa_window, size_t kv_stride_rows, bool splitk = true, const char** err = nullptr) {
@@ -155,6 +171,7 @@ inline bool build_wide_slot_table(WideSlotTable& table, const int* slot_ids, con
     t.rows = B;
     t.swa_window = swa_window;
     t.kv_stride_rows = kv_stride_rows;
+    const int per_row_cap = std::max(1, int((kWideScratchFloats / (size_t(n_heads) * kWideRowSplitFloats)) / size_t(B)));
     uint32_t seen = 0;
     for (int b = 0; b < B; ++b) {
         const int s = slot_ids[b];
@@ -166,6 +183,8 @@ inline bool build_wide_slot_table(WideSlotTable& table, const int* slot_ids, con
         if (!splits) {
             t.striped |= 1u << b;
             splits = std::min(kWideStripes, len);
+        } else {
+            splits = std::min(splits, per_row_cap);
         }
         t.slot[b] = s;
         t.pos[b] = pos_arr[b];
@@ -191,7 +210,7 @@ inline bool build_wide_slot_table(WideSlotTable& table, const int* slot_ids, con
 
 namespace b70::muse {
 
-static_assert(kWideRowSplitFloats == kGqa16RowSplitFloats && kWideScratchFloats == detail::kGqaSplitkRowCapFloats);
+static_assert(kWideRowSplitFloats == kGqa16RowSplitFloats && kWideScratchFloats >= detail::kGqaSplitkRowCapFloats);
 static_assert([] {
     for (const int heads : {8, 16, 32, 64})
         for (int len = 0; len <= 2200; ++len)
@@ -591,9 +610,9 @@ inline void launch_muse_gqa16_wide(sycl::queue& q, GqaSplitKWorkspace& splitk_ws
     if (!q.is_in_order()) throw std::invalid_argument("Muse gqa16_wide needs an in-order queue");
     if (!Q || !out || !wide_kv_ok<Q8_KV>(kv)) throw std::invalid_argument("Muse gqa16_wide: buffer");
     if (head_dim != kWideHeadDim || n_heads < 1 || n_heads > 1024 || n_kv_heads < 1 || n_heads != n_kv_heads * NSG ||
-        t.rows < 1 || t.rows > kMaxWideSlots || t.swa_window < 0 || t.scratch_floats(n_heads) > detail::kGqaSplitkRowCapFloats)
+        t.rows < 1 || t.rows > kMaxWideSlots || t.swa_window < 0 || t.scratch_floats(n_heads) > kWideScratchFloats)
         throw std::invalid_argument("Muse gqa16_wide: unsupported shape");
-    const size_t max_splits = detail::kGqaSplitkRowCapFloats / (size_t(n_heads) * kWideRowSplitFloats);
+    const size_t max_splits = kWideScratchFloats / (size_t(n_heads) * kWideRowSplitFloats);
     size_t sum = 0;
     for (int m = 0; m < t.rows; ++m) {
         if (t.slot[m] < 0 || t.slot[m] >= kMaxWideSlots || t.kv_pos[m] < 0 ||

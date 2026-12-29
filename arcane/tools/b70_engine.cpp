@@ -1896,7 +1896,7 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..8 no --draft, FP16 KV default),\n"
+                "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..16 no --draft, FP16 KV default),\n"
                 "                 nemochonk (NemoChonk-Nano-95B-A7B: one card, --slots 1, FP16 KV, host-RAM MXFP4 experts),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
@@ -2710,16 +2710,16 @@ int main(int argc, char** argv) {
 #endif
 
     if (detected_arch == "muse-glimmer") {
-        // Wave-2AN: --slots 2..8 on one card, target only. --vision has already required one slot, --lookup too.
+        // Wave-2AN, Wave-P1A: --slots 2..16 on one card, target only. --vision has already required one slot, --lookup too.
 #ifdef B70_XE_LPG
         constexpr int most_slots = 1;
 #else
-        const int most_slots = cards.size() == 1 && draft_path.empty() ? 8 : 1;
+        const int most_slots = cards.size() == 1 && draft_path.empty() ? 16 : 1;
 #endif
         if ((cards.size() != 1 && cards.size() != 2 && cards.size() != 4) || requested_slots < 1 || requested_slots > most_slots ||
             slots < 1 || slots > most_slots || force_wide ||
             (wide_bench > 0 && (requested_slots == 1 || wide_bench > requested_slots))) {
-            std::fprintf(stderr, "ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1, or one card with --slots 2..8 and no --draft\n");
+            std::fprintf(stderr, "ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1, or one card with --slots 2..16 and no --draft\n");
             return 2;
         }
         // Issue #712: Phase A wide-batch decoding is greedy-only. Reject non-greedy sampling before
