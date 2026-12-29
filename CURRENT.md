@@ -1,5 +1,10 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Release `arcane-v2.8-universal` Published (Tag `58e767c2cc3d536b41d55f970908e6228a5b7b6b`, Tarball `95,886,755` B / `92 MiB`, SHA-256 `fd3a4b03725afc93faa82e54b19001721b07e77a2837d71ac174d6601c01b244`, Zero-oneAPI Card-4 `LFM2.5` Smoke `156.73 tok/s`, `DIFF=0`):**
+  - models: opus=W70 kimi=W70 astra=W70 carbon=W70
+  - playbook: no-change (release packaging, receipts, CLI pin, and site refresh)
+  - Freshly built `bin/arcane` (`ccea4674...`, `71/6421`, `6/19/31`, `new_or_changed=[]`), `bin/arcane_ltx25` (`b5f584fb...`, `59/59 0/0/0`), `bin/arcane_minimax_h3` (`cdc3ee89...`, `56/56 0/0/0`), `bin/arcane_tokenizer` (`e3fac7e6...`). Tag provenance verified via `ARCANE_CHECK_TAG` + GitHub API; `SHA256SUMS.txt` OK; `env -i` `smoke-test.sh` & Card-4 real generation PASS (`TOTAL_NEW_GPU_FAULTS=0`). Updated `cli/b70_cli/catalog.py`, `downloads.html` (incl. `6× UD-Q3_K_XL` hold note), `README.md`, `index.html`, `own-runtime.html`, `llms.txt`, and `data/arcane-live-benchmarks.json`. Notes: [`docs/release-notes/arcane-v2.8-universal.md`](docs/release-notes/arcane-v2.8-universal.md).
+
 - Dec 29 (UTC) **Wave-70B — Muse Multi-Slot CLI Guards (`#712`, `#713`) + Unified Rebuild Including Wave-2AV (`b70_engine` `ccea4674`, `.ze_info` `+0/+0/+0` `new_or_changed=[]`, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=W70A kimi=W70B astra=W70A carbon=W70B
   - playbook: no-change (Wave-70B Muse multi-slot CLI/planner guards #712 and #713)

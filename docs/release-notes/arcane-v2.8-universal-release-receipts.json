@@ -1,0 +1,93 @@
+{
+  "wave": "Wave-70B",
+  "version": "v2.8-universal",
+  "timestamp_utc": "2026-12-29T08:03:00Z",
+  "status": "passed",
+  "release_state": "published on GitHub Releases as arcane-v2.8-universal",
+  "model_stamp": "models: opus=W70 kimi=W70 astra=W70 carbon=W70",
+  "total_new_gpu_faults": 0,
+  "tag": "arcane-v2.8-universal",
+  "commit": "58e767c2cc",
+  "commit_full": "58e767c2cc3d536b41d55f970908e6228a5b7b6b",
+  "provenance_note": "Annotated tag arcane-v2.8-universal dereferences directly to 58e767c2cc3d536b41d55f970908e6228a5b7b6b. All binaries (bin/arcane, bin/arcane_ltx25, bin/arcane_minimax_h3, bin/arcane_tokenizer) were freshly built from this exact commit.",
+  "asset": {
+    "name": "arcane-v2.8-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "bytes": 95886755,
+    "size_display": "92 MiB",
+    "sha256": "fd3a4b03725afc93faa82e54b19001721b07e77a2837d71ac174d6601c01b244"
+  },
+  "manifest": {
+    "bytes": 4241,
+    "size_display": "4.2K",
+    "sha256": "a73517ef0c1766717f364bd0b8cb5f61e4ddc910318d275d3c52165673b91ac5"
+  },
+  "sha256sums_txt": {
+    "bytes": 201,
+    "sha256": "bff78c6c5d722f16c27ac8e57311d53c70b3d917f4e39e88f02a167cf520d961",
+    "check_output": "arcane-v2.8-universal-bmg_g31-ubuntu2404-x86_64.tar.gz: OK, manifest.json: OK"
+  },
+  "binaries": {
+    "arcane": {
+      "path": "bin/arcane",
+      "bytes": 293355536,
+      "size_display": "280 MiB",
+      "sha256": "ccea4674c4e8e3b3ed05aec0b21891987b44e7a6e4a64e9f401e9944e320bfee",
+      "built_from_commit": "58e767c2cc3d536b41d55f970908e6228a5b7b6b",
+      "zeinfo": {
+        "images": 71,
+        "kernels": 6421,
+        "spills": 6,
+        "private_kernels": 19,
+        "thread_buffer_kernels": 31,
+        "new_or_changed": []
+      }
+    },
+    "arcane_tokenizer": {
+      "path": "bin/arcane_tokenizer",
+      "bytes": 375440,
+      "sha256": "e3fac7e64aa716104879c24123fc1a67f76cfcfdbd95ee268163d0fffec3d99d"
+    },
+    "arcane_ltx25": {
+      "path": "bin/arcane_ltx25",
+      "bytes": 2801864,
+      "sha256": "b5f584fbcaa7dfc58d1f355d5853ad85833af7751c60ee38e50b4a79ca38112b",
+      "zeinfo": {
+        "images": 59,
+        "kernels": 59,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "arcane_minimax_h3": {
+      "path": "bin/arcane_minimax_h3",
+      "bytes": 2919232,
+      "sha256": "cdc3ee895e7e530c0172de5c5f0b4801e8d49c63ff335dce2ae97a956b1635ef",
+      "zeinfo": {
+        "images": 56,
+        "kernels": 56,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "universal_server_py": {
+      "path": "serve/universal_server.py",
+      "bytes": 577246,
+      "sha256": "9fbff64048534f65ad35fbad9f24c5236bc1119a9ef28fe9056cb1dc6e3fd212"
+    }
+  },
+  "zero_oneapi_smoke": {
+    "smoke_test_sh": "passed",
+    "lfm25_card4_lossless_gen16": {
+      "card_bdf": "0000:a3:00.0",
+      "decode_tok_s": 156.73,
+      "vram_gib": 23.80,
+      "pre_faults": 229,
+      "post_faults": 229,
+      "total_new_gpu_faults": 0
+    }
+  },
+  "fixes_included": [737, 735, 732, 717, 712, 713],
+  "notes": "LFM2.5-24B-A2B and its DSpark drafter use lfm1.0 (personal research/eval, NOT unrestricted OSS). IKC remains internal/pre-publication."
+}

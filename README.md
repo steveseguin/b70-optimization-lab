@@ -5,7 +5,7 @@ video with sound, on one card or several. The [b70 command](cli/README.md) downl
 terminal and serves an API that works with OpenAI, Ollama and Anthropic apps.
 
 This repository also holds the source code, the tests and the results behind each release.
-The newest release is **<!-- ARCANE_LIVE_DATA:START version -->v2.7.1<!-- ARCANE_LIVE_DATA:END -->**.
+The newest release is **<!-- ARCANE_LIVE_DATA:START version -->v2.8<!-- ARCANE_LIVE_DATA:END -->**.
 
 | I want to… | Start here |
 | --- | --- |
@@ -84,7 +84,7 @@ Other models in this lab run on vLLM, llama.cpp or ComfyUI instead of Arcane. Br
 ## 60-second quickstart
 
 You need one B70, Ubuntu 24.04 on x86-64, an Intel GPU driver with Level Zero,
-Python 3 and curl. The [prebuilt <!-- ARCANE_LIVE_DATA:START version -->v2.7.1<!-- ARCANE_LIVE_DATA:END --> bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.7.1-universal)
+Python 3 and curl. The [prebuilt <!-- ARCANE_LIVE_DATA:START version -->v2.8<!-- ARCANE_LIVE_DATA:END --> bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.8-universal)
 includes the Intel runtime libraries. The first download takes longer.
 
 **1. Install the command and check the machine.** If you already have a checkout, use
@@ -171,7 +171,7 @@ OpenAI chat accepts `tools` and `tool_choice`. The client executes calls streame
 
 ### Video with sound
 
-The <!-- ARCANE_LIVE_DATA:START version -->v2.7.1<!-- ARCANE_LIVE_DATA:END --> bundle includes two video makers: **MiniMax-H3** (two or more cards, in pairs) and **LTX 2.5**
+The <!-- ARCANE_LIVE_DATA:START version -->v2.8<!-- ARCANE_LIVE_DATA:END --> bundle includes two video makers: **MiniMax-H3** (two or more cards, in pairs) and **LTX 2.5**
 (four or six cards). They are for advanced users today, because they take a file of prompt
 **token numbers** instead of plain text. You also need to download the model files yourself.
 
@@ -182,7 +182,7 @@ b70 video --model ltx-2.5 --model-dir /models/ltx-2.5 --tokens-file prompt.token
 
 Add `--dry-run` to see the full command without running it. With six cards, `--duet` makes two MiniMax-H3
 clips at a time on each pair. `--vae-bf16` speeds up the last step with a tiny loss in picture accuracy.
-[Release notes](docs/release-notes/arcane-v2.7.1-universal.md) · [Video speeds](#video)
+[Release notes](docs/release-notes/arcane-v2.8-universal.md) · [Video speeds](#video)
 
 ## Choose a quality mode
 
@@ -203,7 +203,7 @@ Each group used its own prompts and builds, so compare numbers within a group on
 
 ### Video
 
-MiniMax-H3 was measured for v2.7.1 and LTX 2.5 for v2.7.
+MiniMax-H3 was measured earlier for v2.7.1 and LTX 2.5 for v2.7.
 
 | Model | Cards | Weights | What it made | Time |
 | --- | ---: | --- | --- | ---: |
