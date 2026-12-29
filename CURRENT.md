@@ -1,5 +1,14 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-P3A — Pure-Stdlib RFC 6455 WebSocket + OpenAI `/v1/realtime` Bridge (`arcane/serve/{ws_stdlib.py,realtime_bridge.py,test_ws_realtime_cpu.py}`; Zero Third-Party Deps, Zero `.sleep`, Zero Bare `assert`s, `105/105` × 5 Normal / `-O` / `3×` `1e-6` Switch-Interval, Dual R6 Audit `0/0/0 PASS`):**
+  - models: opus=impl+r2-fix+r3-fix kimi=none(track-a-p2f) astra=r1+r2+r3+r4+r5+r6-xhigh-audit(PASS) carbon=scout+r1+r2+r3+r4+r5+r6-audit(PASS)
+  - playbook: updated(playbook/PATTERNS.md)
+  - **Scope & Hygiene:** Base `15f7b20f14` (Wave-P2F). Strictly 3 new pure-stdlib Python files under `arcane/serve/` (zero edits to `universal_server.py`, zero GPU rebuild, zero third-party deps).
+  - **Key Capabilities:** RFC 6455 server/client framing + `ws_connect()` + `ws_reverse_proxy()` (incremental UTF-8, non-echoing `Sec-WebSocket-Protocol` tokens, `drain()` waiting for both outbound queue and in-flight `sendall()`, `last_rx` idle check, `1011` upstream drop, `_same_origin` `http`/`https` guard); `/v1/realtime` state machine (`IDLE..CLOSED`, private `turn.halted` separate from shared LLM cancel `Event`, per-turn `audio:<epoch>` tags, active `truncate` inside `_end_turn()`, sequenced `reset`/`reset_ack` gating, FIFO expired manual-commit tombstones, commit/transcribe-only error popping, per-utterance `response.create` with overlapping rejection, immediate `_maybe_respond()` after skipping wordless A, rollover timestamp preservation, exact-`start_ms` boundary `>=` matching `<` across committed and listening B, nested `<think>` depth stripper, `X-Arcane-Audio-*` validation, explicit VAD defaults, total 2 s HTTP connect deadline).
+  - **Audits (6 rounds):** R1 Carbon `0/1/12` / Astra `0/7/14` → R2 Carbon `0/0/7 PASS` / Astra `0/6/10` → R3 Carbon `0/0/5 PASS` / Astra `0/3/1` → R4 Carbon `0/0/0 PASS` / Astra `0/2/2` → R5 Carbon `0/0/0 PASS` / Astra `0/1/2` → **R6 Astra `xhigh` `task-24227` `0/0/0 VERDICT: PASS` & Carbon Pro `26a27f83` `0/0/0 VERDICT: PASS`** (post 1-char `t1_ms >= self._start_ms` fix + regression test).
+  - **Verification:** `105/105 OK` × 5 normal (`~3.5 s` each), `105/105 OK` `-O`, `105/105 OK` × 3 `sys.setswitchinterval(1e-6)`, `0` leaked threads, `0` bare `assert`s.
+  - **Receipts:** [`results/realtime-bridge-wave-p3a.md`](results/realtime-bridge-wave-p3a.md) and [`results/realtime-bridge-wave-p3a.json`](results/realtime-bridge-wave-p3a.json).
+
 - Dec 29 (UTC) **Wave-P2F — Bare-Metal Zero-Dependency POSIX HTTP/1.1 + RFC 6455 WebSocket Voice Server (`arcane/voice/`; `4/4` CTest `22.91 s`, `28/28` Portable/Scalar/AVX2/ASan+UBSan+LSan, `0` TSan Races, `ldd` Stdlib-Only, `ZMM=0`, R4 Dual Audit `PASS`):**
   - models: opus=none(track-b-p3a) kimi=impl+r1-fix+r2-fix astra=r1+r2+r3+r4-xhigh-audit(PASS) carbon=r1+r2+r3+r4-audit(PASS)
   - playbook: updated(playbook/PATTERNS.md)
