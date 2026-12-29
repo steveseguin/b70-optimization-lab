@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT-0
+// SPDX-License-Identifier: MIT-0 OR Apache-2.0
 #pragma once
 // @status: experimental (layout_id q8_0_planar_v0 = ikc:layout/q8_0-planar@1; see docs/ikc-phase3-tierb-q8p-spec.md)
 //

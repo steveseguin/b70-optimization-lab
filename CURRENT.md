@@ -1,5 +1,11 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-73E — `ikc-v0.9-internal` Internal Freeze (SPDX `MIT-0 OR Apache-2.0`, Consumer Inventory Refresh, `ikc.pyz` Smoke `36,184 B`, Phase 3/4 Handed Off to `steve-b70s`; Zero GPU / Zero External Pub):**
+  - models: opus=W73D2 kimi=W73E astra=W73E carbon=W73D2
+  - playbook: no-change(IKC v0.9 internal freeze, SPDX alignment, direct-consumer inventory refresh, and Phase 3/4 handoff docs; zero GPU runs or kernel edits)
+  - **Internal Milestone Only (`ikc-v0.9-internal`):** Freezes verified Phase 0a–2D2 baseline (base `6f505a6a54`) to unlock `steve-b70s`'s Track 2 (`NO` GitHub Release, `NO` `neural.download/ikc`, `NO` public `ikc.pyz`). Aligned `arcane/include/kernels/registry/q8_0_planar_v0.hpp:1` SPDX to `MIT-0 OR Apache-2.0` + registered in `tools/ikc/bindings/lint_policy.json` (`q8_0_planar_v0_cpu 402/0` ASan+UBSan+LSan). Refreshed `results/ikc-direct-consumers-phase2-v0.json` (`56,589 B`, `d6ddafe0…`, sole Wave-H1B delta `dense: 1→2`). Ephemeral `/tmp/ikc.pyz` (`36,184 B`, `abb175f6…`) passed `python3 -I -S check --demo` (`4/4` faults caught; deleted).
+  - **Docs, Handoff & Boundaries:** Updated `docs/ikc-consensus-plan.md`, `docs/ikc-phase3-tierb-q8p-spec.md`, and `docs/README.md` noting **IKC Phase 3 & Phase 4 handed off to `steve-b70s`** (not abandoned). Zero edits to `tools/ikc/cli.py`, Core `tools/ikc/*.py`, or any `steve-b70s` / Windows off-limits path. Next on this 6-card host: **`arcane-v2.9-universal` → `Hy4.1-flash` (`#649`) → `6×` DeepSeek-V4.1-Flash**. Receipts: [`results/ikc-v0.9-internal-wave73e.md`](results/ikc-v0.9-internal-wave73e.md), [`results/ikc-v0.9-internal-wave73e.json`](results/ikc-v0.9-internal-wave73e.json).
+
 - Dec 29 (UTC) **Wave-IKC1C — Tier B Q8P Facade & ESIMD Free-Function Kernel Staging (5 New Files, `82/82` `0`-Spill, Live BMG-G31 Bit-Exact `0.0` GEMM & `M`-Invariant QKV, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=impl kimi=none astra=audit-xhigh(1/2/5-fixed) carbon=r1-pass(0/0/5)+r2-pass(0/0/2)
   - playbook: updated(playbook/hardware/intel-bmg-g31.md)

@@ -15,6 +15,7 @@ and guides live.
 | Find a compatible checkpoint | [Arcane models and slots](../arcane/README.md#supported-models) · [Weight formats](../arcane/README.md#weight-formats) · [Model recipes](model-recipes.md) |
 | Understand a benchmark | [Arcane charts](#arcane-charts-and-receipts) · [Quality modes](../arcane/README.md#quality-modes) · [Lab scoreboard](../results/scoreboard.md) |
 | Build or extend the engine | [Build instructions](../arcane/README.md#from-this-checkout) · [Architecture](../arcane/ARCHITECTURE.md) · [Intel Xe kernel blueprint](intel-xe-kernel-blueprint.md) · [Contributing](../CONTRIBUTING.md) |
+| Inspect IKC contracts (internal v0.9) | [IKC consensus plan](ikc-consensus-plan.md) · [Phase 3 Tier B / Q8P spec](ikc-phase3-tierb-q8p-spec.md) · [Wave-73E freeze receipt](../results/ikc-v0.9-internal-wave73e.md) |
 | Resume lab work | [Current host state](../CURRENT.md) · [Working rules](../AGENTS.md) · [Model effort index](model-effort-index.md) |
 
 ![Arcane request flow from the CLI, HTTP APIs and worker pipe to the model graph, shared kernels and runtime features](assets/arcane-architecture-overview.svg)
