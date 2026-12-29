@@ -1,0 +1,82 @@
+{
+  "wave": "Wave-P2D",
+  "date_utc": "2026-12-29",
+  "base_commit": "fd8bd6bfb3",
+  "models": {
+    "opus": "impl",
+    "kimi": "r1-fix",
+    "astra": "r1+r2-xhigh-audit(PASS)",
+    "carbon": "scout+r1+r2-audit(PASS)"
+  },
+  "playbook": "no-change(CPU-only zero-dep Silero VAD v6.3 + Kokoro-82M TTS + CLI; no GPU kernel or hardware-ceiling changes)",
+  "scope": [
+    "arcane/voice/g2p_en.hpp",
+    "arcane/voice/vad_silero.hpp",
+    "arcane/voice/tts_kokoro.hpp",
+    "arcane/voice/arcane_voice.cpp",
+    "arcane/voice/CMakeLists.txt",
+    "arcane/voice/LICENSES.md",
+    "arcane/voice/tests/test_voice_p2d_cpu.cpp",
+    "results/voice-wave-p2d.json",
+    "results/voice-wave-p2d.md",
+    "CURRENT.md"
+  ],
+  "gpu_rebuild": false,
+  "third_party_deps": [],
+  "mmap_used": false,
+  "zmm_instructions": 0,
+  "env_gate": {
+    "ok": true,
+    "scanned": 65,
+    "total_env_headers": 22,
+    "direct_getenv": 11,
+    "direct_any": 18,
+    "transitive_only": 4,
+    "mutable_sites": 7,
+    "violations": [],
+    "stale_allowlist": []
+  },
+  "weights": {
+    "silero_vad_v6_3_git_blob_sha1": "060928077315b47a43d9793aafc5f31b31a46a33",
+    "silero_vad_v6_3_sha256": "64cf7fecff23d5f1c4053940a94290b21959efae78b32b6e535f69758591797d",
+    "kokoro_82m_sha256": "a58fd93e954f4d2db08f4ae37cfbcaa2cd66d6ec1921ba59c3578d7817ef8580",
+    "kokoro_config_sha256": "5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f"
+  },
+  "audits": {
+    "r1": {"carbon": "0/1/10 FAIL", "astra_xhigh": "0/3/11 FAIL"},
+    "r2": {"carbon": "0/0/0 PASS", "astra_xhigh": "0/0/6 PASS"}
+  },
+  "test_matrix": {
+    "foundation_avx2": "41/41 (89083 assertions)",
+    "foundation_scalar": "41/41 (89066 assertions)",
+    "foundation_portable": "41/41 (89083 assertions)",
+    "foundation_asan_ubsan": "41/41 (89083 assertions)",
+    "p2d_avx2": "27/27 (0 skipped, 229648 checks)",
+    "p2d_scalar": "27/27 (0 skipped, 229640 checks)",
+    "p2d_portable": "27/27 (0 skipped, 229648 checks)",
+    "p2d_asan_ubsan": "27/27 (0 skipped, 229648 checks)",
+    "cmake_ctest": "2/2 PASS (2.77s)"
+  },
+  "kokoro_live_cli": {
+    "text": "Hello world, this is Arcane Voice running completely bare metal.",
+    "voice": "af_heart",
+    "sample_rate": 24000,
+    "samples": 109200,
+    "duration_s": 4.55,
+    "wav_bytes": 218444,
+    "wav_sha256": "57e3dc346d904f4411712c6cac7a5fc4ed4b4f3b940a7758243c0a42265d2218",
+    "synth_ms_portable_cli": 253.3,
+    "rtf_portable_cli": 0.0557,
+    "synth_ms_cmake_release": 229.0,
+    "rtf_cmake_release": 0.0503,
+    "peak": 0.3973,
+    "rms": 0.0466,
+    "non_finite": 0,
+    "repeat_bit_identical": true,
+    "silero_silence_max": 0.039,
+    "silero_tone_300hz_max": 0.749,
+    "silero_kokoro_wav_mean": 0.7671,
+    "silero_kokoro_wav_max": 1.0,
+    "silero_kokoro_segments_s": [[0.35, 1.09], [1.38, 4.1]]
+  }
+}

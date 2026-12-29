@@ -70,18 +70,18 @@ inline std::vector<std::string> split_ws(std::string_view sv) {
 inline const std::unordered_map<std::string_view, std::string_view>& arpabet_ipa_map() {
     static const std::unordered_map<std::string_view, std::string_view> m = {
         // Consonants (Kokoro / misaki American English inventory).
-        // Note: affricate/diphthong multi-char tokens (tʃ / dʒ / eɪ / aɪ / oʊ / aʊ / ɔɪ) are
-        // mapped as IPA strings here; alignment with Kokoro v1.0 single-token vocab IDs
-        // will be verified when tokenizer wiring lands in Wave-P2D.
-        {"B", "b"}, {"CH", "tʃ"}, {"D", "d"}, {"DH", "ð"}, {"F", "f"},
-        {"G", "ɡ"}, {"HH", "h"}, {"JH", "dʒ"}, {"K", "k"}, {"L", "l"},
+        // Affricates CH/JH and diphthong OY use Kokoro's single-token symbols (ʧ, ʤ, Y)
+        // directly so adjacent ARPAbet phones (T SH, AO + IH) never fuse into an affricate
+        // or OY diphthong when their IPA strings are concatenated without separators.
+        {"B", "b"}, {"CH", "ʧ"}, {"D", "d"}, {"DH", "ð"}, {"F", "f"},
+        {"G", "ɡ"}, {"HH", "h"}, {"JH", "ʤ"}, {"K", "k"}, {"L", "l"},
         {"M", "m"}, {"N", "n"}, {"NG", "ŋ"}, {"P", "p"}, {"R", "ɹ"},
         {"S", "s"}, {"SH", "ʃ"}, {"T", "t"}, {"TH", "θ"}, {"V", "v"},
         {"W", "w"}, {"Y", "j"}, {"Z", "z"}, {"ZH", "ʒ"},
         // Vowels (base unstressed form; stress/0 handled specially below)
         {"AA", "ɑ"}, {"AE", "æ"}, {"AO", "ɔ"}, {"AW", "aʊ"}, {"AY", "aɪ"},
         {"EH", "ɛ"}, {"EY", "eɪ"}, {"IH", "ɪ"}, {"IY", "i"}, {"OW", "oʊ"},
-        {"OY", "ɔɪ"}, {"UH", "ʊ"}, {"UW", "u"},
+        {"OY", "Y"}, {"UH", "ʊ"}, {"UW", "u"},
     };
     return m;
 }

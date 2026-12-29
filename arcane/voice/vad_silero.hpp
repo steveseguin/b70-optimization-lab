@@ -3,7 +3,7 @@
 // Stage 1 zero-weight real-time VAD (20 ms frames = 320 samples @ 16 kHz):
 // energy (dBFS) + ZCR + spectral flatness (via simd_avx2 FFT), adaptive noise floor,
 // 200 ms (10-frame) pre-roll ring, configurable onset/hangover, and clean events.
-// Also defines the clean Stage-2 hook for Silero VAD v5 Conv1d+LSTM (no onnxruntime).
+// Stage 2: Silero VAD v6.3 neural VAD (STFT conv + 4x Conv1d + LSTMCell, no onnxruntime).
 
 #include <algorithm>
 #include <cmath>
@@ -311,42 +311,137 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Stage 2 hook placeholder for Silero VAD v5 (Conv1d + LSTM, no onnxruntime).
-// Holds configuration, converted F32 weight buffers bound from safetensors, and
-// LSTM state tensors; model graph execution is wired in Stage 2.
+// Stage 2: Silero VAD v6.3 (16 kHz) forward pass over the 15 published F32 tensors.
+//
+//   [64 context | 512 new] -> reflect-pad right 64 -> stft_conv (k=256, s=128) -> [258, 4]
+//   magnitude -> [129, 4]
+//   conv1 s=1 -> [128, 4]   conv2 s=2 -> [64, 2]   conv3 s=2 -> [64, 1]   conv4 s=1 -> [128, 1]
+//   (all k=3, pad=1, ReLU) -> LSTMCell(128) -> ReLU(h) -> final_conv (1x1) -> sigmoid
+//
+// The last 64 input samples and the LSTM (h, c) pair carry over between calls.
 // ---------------------------------------------------------------------------
 struct SileroV5Config {
     uint32_t sample_rate = 16000;
-    size_t window_samples = 512; // Silero v5 uses 512-sample context window @ 16 kHz (512 + 64 context)
-    size_t context_samples = 64;
+    size_t window_samples = 512; // new samples per call (32 ms @ 16 kHz)
+    size_t context_samples = 64; // samples carried over from the previous call
     size_t lstm_hidden = 128;
-    size_t lstm_layers = 2;
+    size_t lstm_layers = 1;      // v6.3 uses a single LSTMCell
 };
 
 class SileroV5Runner {
 public:
+    static constexpr size_t kWindow = 512;
+    static constexpr size_t kContext = 64;
+    static constexpr size_t kReflectPad = 64;
+    static constexpr size_t kPadded = kContext + kWindow + kReflectPad; // 640
+    static constexpr size_t kStftKernel = 256;
+    static constexpr size_t kStftHop = 128;
+    static constexpr size_t kBins = 129;
+    static constexpr size_t kFrames = (kPadded - kStftKernel) / kStftHop + 1; // 4
+    static constexpr size_t kHidden = 128;
+
+    struct TensorSpec {
+        const char* name;
+        std::vector<int64_t> shape;
+    };
+
+    // The complete tensor set of silero_vad_16k.safetensors.
+    static const std::vector<TensorSpec>& required_tensors() {
+        static const std::vector<TensorSpec> specs = {
+            {"stft_conv.weight", {258, 1, 256}},
+            {"conv1.weight", {128, 129, 3}}, {"conv1.bias", {128}},
+            {"conv2.weight", {64, 128, 3}},  {"conv2.bias", {64}},
+            {"conv3.weight", {64, 64, 3}},   {"conv3.bias", {64}},
+            {"conv4.weight", {128, 64, 3}},  {"conv4.bias", {128}},
+            {"lstm_cell.weight_ih", {512, 128}}, {"lstm_cell.weight_hh", {512, 128}},
+            {"lstm_cell.bias_ih", {512}},        {"lstm_cell.bias_hh", {512}},
+            {"final_conv.weight", {1, 128, 1}},  {"final_conv.bias", {1}},
+        };
+        return specs;
+    }
+
     explicit SileroV5Runner(SileroV5Config cfg = {}) : cfg_(cfg) {
         reset_state();
+        refresh_ready();
+    }
+
+    // Copies re-resolve the cached weight pointers against their own buffers.
+    // Copy-and-swap: allocation failure leaves the destination completely unchanged.
+    SileroV5Runner(const SileroV5Runner& o)
+        : cfg_(o.cfg_), named_weights_(o.named_weights_), named_shapes_(o.named_shapes_),
+          h_state_(o.h_state_), c_state_(o.c_state_), context_(o.context_) {
+        refresh_ready();
+    }
+    SileroV5Runner& operator=(const SileroV5Runner& o) {
+        if (this != &o) {
+            SileroV5Runner tmp(o);
+            swap(tmp);
+        }
+        return *this;
+    }
+
+    void swap(SileroV5Runner& o) noexcept {
+        using std::swap;
+        swap(cfg_, o.cfg_);
+        swap(named_weights_, o.named_weights_);
+        swap(named_shapes_, o.named_shapes_);
+        swap(ptr_, o.ptr_);
+        swap(ready_, o.ready_);
+        swap(h_state_, o.h_state_);
+        swap(c_state_, o.c_state_);
+        swap(context_, o.context_);
     }
 
     const SileroV5Config& config() const noexcept { return cfg_; }
-    // Stage-2 Conv1d+LSTM graph execution is not implemented yet, so never claim ready.
-    bool ready() const noexcept { return false; }
+    // True only when every required tensor is bound with its exact shape and element count.
+    bool ready() const noexcept { return ready_; }
     // True once at least one weight tensor has been bound/loaded into the runner.
     bool has_weights() const noexcept { return !named_weights_.empty(); }
 
-    // Bind a named weight tensor (e.g. "conv1.weight", "lstm.weight_ih_l0") from safetensors.
+    // Load the full 15-tensor set. All-or-nothing: on a missing tensor or a shape
+    // mismatch this throws and leaves previously bound weights and state untouched.
+    void load(const weights::SafeTensorsFile& st) {
+        std::unordered_map<std::string, std::vector<float>> w;
+        std::unordered_map<std::string, std::vector<int64_t>> sh;
+        for (const auto& spec : required_tensors()) {
+            const weights::TensorView view = st.tensor(spec.name, spec.shape);
+            if (view.dtype() != weights::DType::F32) {
+                throw std::invalid_argument(std::string("silero: expected F32 tensor: ") + spec.name);
+            }
+            w[spec.name] = view.read_f32();
+            for (float f : w[spec.name]) {
+                if (!std::isfinite(f)) {
+                    throw std::invalid_argument(std::string("silero: non-finite value in tensor: ") + spec.name);
+                }
+            }
+            sh[spec.name] = view.shape();
+        }
+        named_weights_ = std::move(w);
+        named_shapes_ = std::move(sh);
+        refresh_ready();
+        reset_state();
+    }
+
+    void load(const std::string& path) { load(weights::SafeTensorsFile(path)); }
+
+    // Bind one named weight tensor from safetensors.
     void bind_tensor(const weights::SafeTensorsFile& st, const std::string& name,
                      const std::vector<int64_t>& expected_shape = {}) {
         const weights::TensorView view = expected_shape.empty() ? st.tensor(name)
                                                                 : st.tensor(name, expected_shape);
-        named_weights_[name] = view.read_f32();
-        named_shapes_[name] = view.shape();
+        if (view.dtype() != weights::DType::F32) {
+            throw std::invalid_argument("silero: expected F32 tensor: " + name);
+        }
+        set_weight(name, view.read_f32(), view.shape());
     }
 
     void set_weight(const std::string& name, std::vector<float> data, std::vector<int64_t> shape) {
+        for (float f : data) {
+            if (!std::isfinite(f)) throw std::invalid_argument("silero: non-finite weight value for " + name);
+        }
         named_weights_[name] = std::move(data);
         named_shapes_[name] = std::move(shape);
+        refresh_ready();
     }
 
     const std::vector<float>* weight(const std::string& name) const noexcept {
@@ -355,26 +450,140 @@ public:
     }
 
     void reset_state() {
-        const size_t n = cfg_.lstm_layers * cfg_.lstm_hidden;
-        h_state_.assign(n, 0.0f);
-        c_state_.assign(n, 0.0f);
+        h_state_.assign(kHidden, 0.0f);
+        c_state_.assign(kHidden, 0.0f);
+        context_.assign(kContext, 0.0f);
     }
 
-    // Stage-2 integration hook: Conv1d frontend + LSTM inference will be wired here.
-    // Until wired, returns NaN (never a fabricated probability) and sets err message.
-    float infer_frame(const float* /*samples*/, size_t /*n*/, std::string* err = nullptr) const noexcept {
-        if (err) {
-            *err = "SileroV5Runner::infer_frame: Stage-2 Conv1d+LSTM graph not wired yet; "
-                   "use vad::EnergyVad (Stage 1) for zero-weight real-time VAD";
+    // Speech probability in [0, 1] for the next 512 samples of a 16 kHz mono stream.
+    // On error returns NaN, sets *err, and leaves the stream state unchanged.
+    float infer_frame(const float* samples, size_t n, std::string* err = nullptr) {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        auto fail = [&](const char* msg) {
+            if (err) *err = std::string("SileroV5Runner::infer_frame: ") + msg;
+            return nan;
+        };
+        if (!ready_) return fail("not ready; all 15 Silero v6.3 tensors must be bound with exact shapes");
+        if (samples == nullptr || n != kWindow) return fail("expected exactly 512 samples at 16 kHz");
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(samples[i])) return fail("non-finite input sample");
         }
-        return std::numeric_limits<float>::quiet_NaN();
+
+        // Context + new samples, then reflection padding on the right (edge not repeated).
+        constexpr size_t kChunk = kContext + kWindow;
+        std::vector<float> x(kPadded);
+        std::copy(context_.begin(), context_.end(), x.begin());
+        std::copy(samples, samples + n, x.begin() + static_cast<std::ptrdiff_t>(kContext));
+        for (size_t i = 0; i < kReflectPad; ++i) x[kChunk + i] = x[kChunk - 2 - i];
+
+        std::vector<float> spec = conv1d(x, 1, ptr_.stft, nullptr, 2 * kBins, kStftKernel, kStftHop, 0);
+        std::vector<float> a(kBins * kFrames);
+        for (size_t i = 0; i < a.size(); ++i) {
+            const float re = spec[i];
+            const float im = spec[kBins * kFrames + i];
+            a[i] = std::hypot(re, im);
+        }
+        static constexpr size_t kCh[5] = {kBins, 128, 64, 64, 128};
+        static constexpr size_t kStride[4] = {1, 2, 2, 1};
+        for (size_t l = 0; l < 4; ++l) { // time steps 4 -> 4 -> 2 -> 1 -> 1
+            a = conv1d(a, kCh[l], ptr_.conv_w[l], ptr_.conv_b[l], kCh[l + 1], 3, kStride[l], 1);
+            for (float& v : a) v = std::max(v, 0.0f);
+        }
+
+        // LSTMCell, PyTorch gate order [input, forget, cell, output].
+        std::vector<float> gates(4 * kHidden);
+        for (size_t i = 0; i < gates.size(); ++i) gates[i] = ptr_.b_ih[i] + ptr_.b_hh[i];
+        simd::gemv_f32(ptr_.w_ih, a.data(), gates.data(), 4 * kHidden, kHidden, true);
+        simd::gemv_f32(ptr_.w_hh, h_state_.data(), gates.data(), 4 * kHidden, kHidden, true);
+        std::vector<float> h(kHidden), c(kHidden);
+        float logit = ptr_.out_b[0];
+        for (size_t i = 0; i < kHidden; ++i) {
+            const float gi = sigmoid(gates[i]);
+            const float gf = sigmoid(gates[kHidden + i]);
+            const float gg = std::tanh(gates[2 * kHidden + i]);
+            const float go = sigmoid(gates[3 * kHidden + i]);
+            c[i] = gf * c_state_[i] + gi * gg;
+            h[i] = go * std::tanh(c[i]);
+            logit += ptr_.out_w[i] * std::max(h[i], 0.0f); // decoder: ReLU -> 1x1 conv
+        }
+        if (!std::isfinite(logit)) return fail("non-finite pre-sigmoid logit");
+        const float prob = sigmoid(logit);
+        if (!std::isfinite(prob)) return fail("non-finite output (corrupt weights?)");
+
+        h_state_ = std::move(h);
+        c_state_ = std::move(c);
+        std::copy(samples + n - kContext, samples + n, context_.begin());
+        if (err) err->clear();
+        return prob;
     }
 
 private:
+    struct WeightPtrs {
+        const float* stft = nullptr;
+        const float* conv_w[4] = {};
+        const float* conv_b[4] = {};
+        const float *w_ih = nullptr, *w_hh = nullptr, *b_ih = nullptr, *b_hh = nullptr;
+        const float *out_w = nullptr, *out_b = nullptr;
+    };
+
+    static float sigmoid(float v) { return 1.0f / (1.0f + std::exp(-v)); }
+
+    // Signals here are at most 4 frames long after the STFT, so vectorize over the kernel
+    // window: gather [in_ch][k] for each output step and take one dot product per channel.
+    static std::vector<float> conv1d(const std::vector<float>& in, size_t in_ch, const float* w, const float* b,
+                                     size_t out_ch, size_t k, size_t stride, size_t pad) {
+        const size_t len = in.size() / in_ch;
+        const size_t out_len = simd::conv1d_out_len(len, k, stride, 1, pad);
+        std::vector<float> out(out_ch * out_len), win(in_ch * k), y(out_ch);
+        for (size_t t = 0; t < out_len; ++t) {
+            for (size_t c = 0; c < in_ch; ++c) {
+                for (size_t j = 0; j < k; ++j) {
+                    const size_t pos = t * stride + j; // in padded coordinates
+                    win[c * k + j] = pos >= pad && pos - pad < len ? in[c * len + pos - pad] : 0.0f;
+                }
+            }
+            simd::gemv_f32(w, win.data(), y.data(), out_ch, in_ch * k);
+            for (size_t o = 0; o < out_ch; ++o) out[o * out_len + t] = y[o] + (b ? b[o] : 0.0f);
+        }
+        return out;
+    }
+
+    void refresh_ready() {
+        ready_ = false;
+        ptr_ = WeightPtrs{};
+        if (cfg_.sample_rate != 16000 || cfg_.window_samples != kWindow ||
+            cfg_.context_samples != kContext || cfg_.lstm_hidden != kHidden || cfg_.lstm_layers != 1) {
+            return;
+        }
+        for (const auto& spec : required_tensors()) {
+            const auto w = named_weights_.find(spec.name);
+            const auto s = named_shapes_.find(spec.name);
+            if (w == named_weights_.end() || s == named_shapes_.end() || s->second != spec.shape) return;
+            size_t numel = 1;
+            for (int64_t d : spec.shape) numel *= static_cast<size_t>(d);
+            if (w->second.size() != numel) return;
+        }
+        auto p = [&](const char* name) { return named_weights_.find(name)->second.data(); };
+        ptr_.stft = p("stft_conv.weight");
+        ptr_.conv_w[0] = p("conv1.weight"); ptr_.conv_b[0] = p("conv1.bias");
+        ptr_.conv_w[1] = p("conv2.weight"); ptr_.conv_b[1] = p("conv2.bias");
+        ptr_.conv_w[2] = p("conv3.weight"); ptr_.conv_b[2] = p("conv3.bias");
+        ptr_.conv_w[3] = p("conv4.weight"); ptr_.conv_b[3] = p("conv4.bias");
+        ptr_.w_ih = p("lstm_cell.weight_ih"); ptr_.w_hh = p("lstm_cell.weight_hh");
+        ptr_.b_ih = p("lstm_cell.bias_ih");   ptr_.b_hh = p("lstm_cell.bias_hh");
+        ptr_.out_w = p("final_conv.weight");  ptr_.out_b = p("final_conv.bias");
+        ready_ = true;
+    }
+
     SileroV5Config cfg_;
     std::unordered_map<std::string, std::vector<float>> named_weights_;
     std::unordered_map<std::string, std::vector<int64_t>> named_shapes_;
-    std::vector<float> h_state_, c_state_;
+    WeightPtrs ptr_;
+    bool ready_ = false;
+    std::vector<float> h_state_, c_state_, context_;
 };
+
+using SileroVadConfig = SileroV5Config;
+using SileroVadRunner = SileroV5Runner;
 
 } // namespace arcane::voice::vad
