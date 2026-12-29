@@ -5,7 +5,7 @@ video with sound, on one card or several. The [b70 command](cli/README.md) downl
 terminal and serves an API that works with OpenAI, Ollama and Anthropic apps.
 
 This repository also holds the source code, the tests and the results behind each release.
-The newest release is **<!-- ARCANE_LIVE_DATA:START version -->v2.8<!-- ARCANE_LIVE_DATA:END -->**.
+The newest release is **<!-- ARCANE_LIVE_DATA:START version -->v2.9<!-- ARCANE_LIVE_DATA:END -->**.
 
 | I want to… | Start here |
 | --- | --- |
@@ -84,7 +84,7 @@ Other models in this lab run on vLLM, llama.cpp or ComfyUI instead of Arcane. Br
 ## 60-second quickstart
 
 You need one B70, Ubuntu 24.04 on x86-64, an Intel GPU driver with Level Zero,
-Python 3 and curl. The [prebuilt <!-- ARCANE_LIVE_DATA:START version -->v2.8<!-- ARCANE_LIVE_DATA:END --> bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.8-universal)
+Python 3 and curl. The [prebuilt <!-- ARCANE_LIVE_DATA:START version -->v2.9<!-- ARCANE_LIVE_DATA:END --> bundle](https://github.com/steveseguin/b70-optimization-lab/releases/tag/arcane-v2.9-universal)
 includes the Intel runtime libraries. The first download takes longer.
 
 **1. Install the command and check the machine.** If you already have a checkout, use
@@ -171,7 +171,7 @@ OpenAI chat accepts `tools` and `tool_choice`. The client executes calls streame
 
 ### Video with sound
 
-The <!-- ARCANE_LIVE_DATA:START version -->v2.8<!-- ARCANE_LIVE_DATA:END --> bundle includes two video makers: **MiniMax-H3** (two or more cards, in pairs) and **LTX 2.5**
+The <!-- ARCANE_LIVE_DATA:START version -->v2.9<!-- ARCANE_LIVE_DATA:END --> bundle includes two video makers: **MiniMax-H3** (two or more cards, in pairs) and **LTX 2.5**
 (four or six cards). They are for advanced users today, because they take a file of prompt
 **token numbers** instead of plain text. You also need to download the model files yourself.
 
@@ -182,7 +182,7 @@ b70 video --model ltx-2.5 --model-dir /models/ltx-2.5 --tokens-file prompt.token
 
 Add `--dry-run` to see the full command without running it. With six cards, `--duet` makes two MiniMax-H3
 clips at a time on each pair. `--vae-bf16` speeds up the last step with a tiny loss in picture accuracy.
-[Release notes](docs/release-notes/arcane-v2.8-universal.md) · [Video speeds](#video)
+[Release notes](docs/release-notes/arcane-v2.9-universal.md) · [Video speeds](#video)
 
 ## Choose a quality mode
 
@@ -240,7 +240,7 @@ with 16-bit KV and no draft. The report doesn't give the prompt length. [Test de
 | UD-Q4_K_XL | 107.9 | 273.6 |
 
 Each copy of the model needs its own card. Drafts, prompt lookup and images don't work in this mode, and `b70` always picks the
-most likely word. Source builds can run [up to 16 chats](results/muse-glimmer-1x-wave-p1a.md), which v2.8 can't.
+most likely word. Arcane v2.9+ also supports [up to 16 chats](results/muse-glimmer-1x-wave-p1a.md) (v2.8 was capped at 8).
 
 **DeepSeek V4.1 Flash 1214 on six B70s.** Weights: UD-IQ2_XXS (about 2-bit) with MXFP8 Engram. Draft: DSpark Q8_0, up to
 five tokens at a time. Full 16-bit KV in both modes. Prefill and decode are from separate builds: [prefill](results/deepseek41-wave49.md), [decode](results/deepseek41-wave33.md)
