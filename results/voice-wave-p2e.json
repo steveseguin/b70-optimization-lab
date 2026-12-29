@@ -1,0 +1,89 @@
+{
+  "wave": "Wave-P2E",
+  "date_utc": "2026-12-29",
+  "base_commit": "1108fb2fba",
+  "models": {
+    "opus": "impl",
+    "kimi": "r1-fix+r2-fix",
+    "astra": "r1+r2+r3+r4-xhigh-audit(PASS)",
+    "carbon": "scout+r1+r2+r3-audit"
+  },
+  "playbook": "no-change(CPU-only zero-dep Whisper-tiny.en STT + StreamingVadStt; no GPU kernel or hardware-ceiling changes)",
+  "scope": [
+    "arcane/voice/CMakeLists.txt",
+    "arcane/voice/arcane_voice.cpp",
+    "arcane/voice/audio_io.hpp",
+    "arcane/voice/tts_kokoro.hpp",
+    "arcane/voice/stt_whisper.hpp",
+    "arcane/voice/tests/test_voice_p2e_cpu.cpp",
+    "results/voice-wave-p2e.json",
+    "results/voice-wave-p2e.md",
+    "CURRENT.md"
+  ],
+  "gpu_rebuild": false,
+  "third_party_deps": [],
+  "mmap_used": false,
+  "zmm_instructions": 0,
+  "weights": {
+    "whisper_tiny_en_dir": "/mnt/raid-models/models/voice/whisper-tiny-en",
+    "whisper_tiny_en_sha256": "db59695928ded6043adaef491a53ef4e12da9611184d77c53baa691a60b958ad",
+    "tensors": 167,
+    "parameters": 37760256,
+    "license": "Apache-2.0"
+  },
+  "audits": {
+    "r1": {"carbon": "0/1/9 FAIL", "astra_xhigh": "0/6/9 FAIL"},
+    "r2": {"carbon": "0/0/0 PASS", "astra_xhigh": "0/1/8 FAIL"},
+    "r3": {"carbon": "0/0/2 FAIL(test-only)", "astra_xhigh": "0/1/2 FAIL"},
+    "r4": {"astra_xhigh": "0/0/0 PASS"},
+    "deferred_p2": ["audio_io.hpp:121,209-212 trailing 1-7 byte incomplete chunk header (avoid touching Wave-P2B parser)"]
+  },
+  "test_matrix": {
+    "foundation_4_matrix": "41/41 each (Portable/Scalar/AVX2/ASan+UBSan+LSan)",
+    "p2d_4_matrix": "27/27 each (Portable/Scalar/AVX2/ASan+UBSan+LSan)",
+    "p2e_portable": "29/29 (0 skipped, 87050 checks)",
+    "p2e_scalar": "29/29 (0 skipped, 87050 checks)",
+    "p2e_avx2": "29/29 (0 skipped, 87050 checks)",
+    "p2e_asan_ubsan_lsan": "29/29 (0 skipped, 87050 checks)",
+    "p2e_tsan": "26/26 (0 data races, R1 fix pass)",
+    "cmake_ctest": "3/3 PASS (8.81s)"
+  },
+  "benchmarks": {
+    "whisper_load_ms": 149,
+    "kokoro_verify_ms": 225.3,
+    "kokoro_verify_rtf": 0.0495,
+    "hello_world_4_55s": {
+      "heard": "Hello world, this is Arcane Voice running completely bare metal.",
+      "whisper_ms": 115.8,
+      "rtf": 0.0255,
+      "mel_ms": 1.5,
+      "encoder_ms": 59.7,
+      "decoder_ms": 52.4,
+      "tokens": 12,
+      "wer_strict": 0.0,
+      "wer_compound_norm": 0.0
+    },
+    "pangram_4_475s": {
+      "said": "The quick brown fox jumps over the lazy dog near the river bank.",
+      "heard": "The quick brown fox jumps over the lazy dog near the riverbank.",
+      "whisper_ms": 117.4,
+      "rtf": 0.0262,
+      "mel_ms": 1.4,
+      "encoder_ms": 57.2,
+      "decoder_ms": 56.8,
+      "tokens": 14,
+      "wer_strict": 0.1538,
+      "wer_compound_norm": 0.0,
+      "note": "matches reference mini_whisper verbatim ('riverbank' vs 'river bank')"
+    },
+    "streaming_round_trip": {
+      "partial_events": 12,
+      "stable_events": 8,
+      "final_events": 2,
+      "wer_strict": 0.0
+    },
+    "slaney_mel_max_abs_err": 1.86265e-9,
+    "cached_decoder_vs_fp64_max_err": 5.79186e-6,
+    "resample_24k_to_16k_note_ms": "56-61 (KaiserResampler)"
+  }
+}

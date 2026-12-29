@@ -33,7 +33,7 @@ endif()
 
 if(ARCANE_VOICE_TESTS)
   enable_testing()
-  foreach(name test_voice_foundation_cpu test_voice_p2d_cpu)
+  foreach(name test_voice_foundation_cpu test_voice_p2d_cpu test_voice_p2e_cpu)
     add_executable(${name} tests/${name}.cpp)
     target_link_libraries(${name} PRIVATE arcane_voice_headers)
     set_target_properties(${name} PROPERTIES CXX_EXTENSIONS OFF)

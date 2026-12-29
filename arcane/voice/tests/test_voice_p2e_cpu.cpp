@@ -1,0 +1,1677 @@
+// arcane/voice/tests/test_voice_p2e_cpu.cpp
+// gtest-free CPU tests for Whisper-tiny.en speech-to-text, the VAD-gated streaming front end
+// and the in-memory WAV helpers. The networks are compared against a double-precision reference
+// written here from the definitions, on a small random checkpoint with awkward dimensions.
+// Tests that need the staged weights print SKIPPED when the weights are absent, or fail if
+// ARCANE_VOICE_REQUIRE_WEIGHTS=1. Weights root: $ARCANE_VOICE_WEIGHTS_DIR.
+//
+// Build: g++ -std=c++20 -O2 -Wall -Wextra -Werror
+//          arcane/voice/tests/test_voice_p2e_cpu.cpp -o /tmp/test_voice_p2e -pthread
+// Scalar: add -DARCANE_VOICE_NO_AVX2=1.
+// -DARCANE_VOICE_POISON_BUFFERS=1 fills new matrices with NaN to expose uninitialized reads.
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#include "../audio_io.hpp"
+#include "../g2p_en.hpp"
+#include "../stt_whisper.hpp"
+#include "../tts_kokoro.hpp"
+#include "../vad_silero.hpp"
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace arcane::voice;
+using namespace arcane::voice::stt;
+using detail::Mat;
+using detail::ThreadPool;
+
+constexpr const char* kDefaultText = "Hello world, this is Arcane Voice running completely bare metal.";
+constexpr const char* kPangram = "The quick brown fox jumps over the lazy dog near the river bank.";
+
+struct Skip : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct TestCase {
+    std::string name;
+    std::function<void()> fn;
+};
+std::vector<TestCase>& registry() {
+    static std::vector<TestCase> r;
+    return r;
+}
+struct Registrar {
+    Registrar(const char* n, std::function<void()> f) { registry().push_back({n, std::move(f)}); }
+};
+size_t g_checks = 0;
+
+#define TEST_CASE(name) \
+    static void test_##name(); \
+    static ::Registrar reg_##name(#name, test_##name); \
+    static void test_##name()
+
+#define CHECK_MSG(cond, msg) do { \
+    ++g_checks; \
+    if (!(cond)) { \
+        std::ostringstream o_; \
+        o_ << "line " << __LINE__ << ": " #cond " | " << msg; \
+        throw std::runtime_error(o_.str()); \
+    } \
+} while (0)
+#define CHECK(cond) CHECK_MSG(cond, "")
+#define CHECK_THROWS_WITH(expr, needle) do { \
+    ++g_checks; \
+    std::string got_ = "no exception"; \
+    try { (void)(expr); } catch (const std::exception& e_) { got_ = e_.what(); } \
+    if (got_.find(needle) == std::string::npos) { \
+        throw std::runtime_error("line " + std::to_string(__LINE__) + ": expected throw containing '" + \
+                                 std::string(needle) + "', got: " + got_); \
+    } \
+} while (0)
+
+std::string weights_dir() {
+    const char* e = std::getenv("ARCANE_VOICE_WEIGHTS_DIR");
+    return e ? e : "/mnt/raid-models/models/voice";
+}
+std::string need_file(const std::string& rel) {
+    const std::string p = weights_dir() + "/" + rel;
+    if (!fs::exists(p)) {
+        const char* req = std::getenv("ARCANE_VOICE_REQUIRE_WEIGHTS");
+        if (req && std::string(req) == "1") throw std::runtime_error("required weights missing: " + p);
+        throw Skip("weights not found: " + p);
+    }
+    return p;
+}
+
+struct TempDir {
+    std::string path;
+    TempDir() {
+        std::string t = (fs::temp_directory_path() / "arcane_p2e_XXXXXX").string();
+        if (!::mkdtemp(t.data())) throw std::runtime_error("mkdtemp failed");
+        path = t;
+    }
+    ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
+};
+
+void write_text(const std::string& path, const std::string& s) {
+    std::ofstream f(path, std::ios::binary);
+    f << s;
+    if (!f) throw std::runtime_error("cannot write " + path);
+}
+
+weights::json_detail::JsonValue parse_json(const std::string& s) {
+    return weights::json_detail::Parser(s.data(), s.data() + s.size()).parse_root();
+}
+
+std::vector<float> randn(size_t n, float s, uint32_t seed) {
+    std::mt19937 g(seed);
+    std::normal_distribution<float> d(0.0f, s);
+    std::vector<float> v(n);
+    for (float& x : v) x = d(g);
+    return v;
+}
+
+bool same_bits(const Mat& a, const Mat& b) {
+    if (a.channels() != b.channels() || a.length() != b.length()) return false;
+    for (size_t c = 0; c < a.channels(); ++c) {
+        for (size_t t = 0; t < a.length(); ++t) {
+            if (!std::isfinite(a.row(c)[t]) || !std::isfinite(b.row(c)[t])) return false;
+        }
+        if (std::memcmp(a.row(c), b.row(c), a.length() * sizeof(float)) != 0) return false;
+    }
+    return true;
+}
+
+bool all_finite(const std::vector<float>& v) {
+    for (float x : v) if (!std::isfinite(x)) return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// audio_io in-memory helpers
+// ---------------------------------------------------------------------------
+TEST_CASE(wav_bytes_match_files) {
+    TempDir tmp;
+    std::vector<float> x = randn(70001 * 2, 0.4f, 1); // crosses the 65536-sample write batch
+    x[5] = std::numeric_limits<float>::quiet_NaN();
+    x[6] = 7.0f;
+    write_wav_pcm16(tmp.path + "/a.wav", x, 24000, 2);
+    std::ifstream f(tmp.path + "/a.wav", std::ios::binary);
+    const std::vector<uint8_t> file((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const std::vector<uint8_t> mem = encode_wav_pcm16(x, 24000, 2);
+    CHECK(mem == file && mem.size() == 44 + x.size() * 2);
+    const std::vector<uint8_t> pcm = encode_pcm16_le(x);
+    CHECK(std::equal(pcm.begin(), pcm.end(), mem.begin() + 44, mem.end()));
+    CHECK(encode_pcm16_le({1.0f, -1.0f, 0.0f}) == (std::vector<uint8_t>{0xFF, 0x7F, 0x01, 0x80, 0, 0}));
+    CHECK(encode_pcm16_le({}).empty());
+
+    const WavData a = read_wav(tmp.path + "/a.wav"), b = read_wav_bytes(mem);
+    CHECK(a.samples == b.samples && b.samples.size() == 70001);
+    CHECK(b.sample_rate == 24000 && b.channels == 1 && b.source_channels == 2);
+}
+
+TEST_CASE(wav_bytes_extensible_and_malformed) {
+    // WAVE_FORMAT_EXTENSIBLE, 16-bit PCM, preceded by an odd-sized chunk that needs a pad byte.
+    std::vector<uint8_t> w = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'j', 'u', 'n', 'k', 1, 0, 0, 0, 9, 0,
+                              'f', 'm', 't', ' ', 40, 0, 0, 0, 0xFE, 0xFF, 1, 0, 0x80, 0x3E, 0, 0, 0, 0x7D, 0, 0,
+                              2, 0, 16, 0, 22, 0, 16, 0, 4, 0, 0, 0, 1, 0, 0, 0,
+                              0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+                              'd', 'a', 't', 'a', 4, 0, 0, 0, 0, 0x40, 0, 0xC0};
+    w[4] = static_cast<uint8_t>(w.size() - 8);
+    const WavData d = read_wav_bytes(w);
+    CHECK(d.sample_rate == 16000 && d.samples == (std::vector<float>{0.5f, -0.5f}));
+
+    const std::vector<uint8_t> good = encode_wav_pcm16(std::vector<float>(100, 0.25f), 16000);
+    for (size_t n = 0; n < good.size(); ++n) { // truncation at every byte is an error, never a crash
+        const std::vector<uint8_t> cut(good.begin(), good.begin() + static_cast<std::ptrdiff_t>(n));
+        CHECK_THROWS_WITH(read_wav_bytes(cut), "WAV");
+    }
+    CHECK_THROWS_WITH(read_wav_bytes(nullptr, 4), "null");
+    CHECK_THROWS_WITH(read_wav_bytes(good, 0.001), "duration");
+    CHECK_THROWS_WITH(read_wav_bytes(good, 0.0), "max_duration_sec");
+    CHECK_THROWS_WITH(encode_wav_pcm16({0.0f}, 0), "sample_rate");
+
+    // Inflated declared RIFF size: complete data payload, but trailing RIFF bytes missing.
+    TempDir tmp;
+    std::vector<uint8_t> inflated = good;
+    const uint32_t rsize = static_cast<uint32_t>(inflated.size() - 8 + 64);
+    inflated[4] = static_cast<uint8_t>(rsize & 0xFF);
+    inflated[5] = static_cast<uint8_t>((rsize >> 8) & 0xFF);
+    inflated[6] = static_cast<uint8_t>((rsize >> 16) & 0xFF);
+    inflated[7] = static_cast<uint8_t>((rsize >> 24) & 0xFF);
+    CHECK_THROWS_WITH(read_wav_bytes(inflated), "RIFF");
+    write_text(tmp.path + "/inflated.wav", std::string(inflated.begin(), inflated.end()));
+    CHECK_THROWS_WITH(read_wav(tmp.path + "/inflated.wav"), "RIFF");
+    CHECK_THROWS_WITH(read_wav_bytes(good.data(), static_cast<size_t>(std::numeric_limits<std::streamoff>::max()) + 1),
+                      "stream range");
+    CHECK_THROWS_WITH(audio_detail::MemoryStreamBuf(good.data(), std::numeric_limits<size_t>::max()), "streamoff");
+
+    CHECK_THROWS_WITH(encode_pcm16_le(nullptr, 4), "null");
+    float dummy = 0.0f;
+    CHECK_THROWS_WITH(encode_pcm16_le(&dummy, std::numeric_limits<size_t>::max() / 2 + 1), "too large");
+}
+
+// ---------------------------------------------------------------------------
+// Log-mel front end
+// ---------------------------------------------------------------------------
+TEST_CASE(slaney_filters_match_preprocessor_config) {
+    const auto cfg = detail::read_json(need_file("whisper-tiny-en/preprocessor_config.json"));
+    const auto& want = cfg.at("mel_filters").arr;
+    CHECK(want.size() == 80);
+    const std::vector<float> fb = LogMel::slaney_filters(80);
+    double worst = 0.0, peak = 0.0;
+    for (size_t m = 0; m < 80; ++m) {
+        CHECK(want[m].arr.size() == 201);
+        for (size_t k = 0; k < 201; ++k) {
+            const double w = std::strtod(want[m].arr[k].text.c_str(), nullptr);
+            const double err = std::fabs(w - static_cast<double>(fb[m * 201 + k]));
+            CHECK(std::isfinite(w) && std::isfinite(err));
+            worst = std::max(worst, err);
+            peak = std::max(peak, w);
+        }
+    }
+    std::cout << "  max_abs_err " << worst << " (largest weight " << peak << ")\n";
+    CHECK_MSG(worst < 1e-6 && peak > 0.02, "max_abs_err " << worst);
+    // The HTK-scale filterbank in simd_avx2.hpp is a different function and must not be used here.
+    const auto htk = simd::mel_filterbank(80, 400, 16000);
+    double diff = 0.0;
+    for (size_t k = 0; k < 201; ++k) {
+        const double d = std::fabs(static_cast<double>(htk[40][k] - fb[40 * 201 + k]));
+        CHECK(std::isfinite(d));
+        diff = std::max(diff, d);
+    }
+    CHECK(diff > 1e-3);
+}
+
+// Log-mel straight from the definition, in double precision.
+std::vector<double> naive_log_mel(std::vector<float> pcm, size_t frames) {
+    const size_t len = frames * 160;
+    pcm.resize(len, 0.0f);
+    const auto at = [&](long i) { // reflection without repeating the edge sample
+        const long n = static_cast<long>(len);
+        if (i < 0) i = -i;
+        if (i >= n) i = 2 * (n - 1) - i;
+        return static_cast<double>(pcm[static_cast<size_t>(i)]);
+    };
+    const std::vector<float> fb = LogMel::slaney_filters(80);
+    std::vector<double> out(80 * frames);
+    double top = -1e9;
+    for (size_t t = 0; t < frames; ++t) {
+        double power[201];
+        for (size_t k = 0; k < 201; ++k) {
+            double re = 0.0, im = 0.0;
+            for (size_t n = 0; n < 400; ++n) {
+                const double w = 0.5 - 0.5 * std::cos(2.0 * tts::detail::kPi * static_cast<double>(n) / 400.0);
+                const double v = w * at(static_cast<long>(t * 160 + n) - 200);
+                const double a = 2.0 * tts::detail::kPi * static_cast<double>((k * n) % 400) / 400.0;
+                re += v * std::cos(a);
+                im -= v * std::sin(a);
+            }
+            power[k] = re * re + im * im;
+        }
+        for (size_t m = 0; m < 80; ++m) {
+            double e = 0.0;
+            for (size_t k = 0; k < 201; ++k) e += static_cast<double>(fb[m * 201 + k]) * power[k];
+            out[m * frames + t] = std::log10(std::max(e, 1e-10));
+            top = std::max(top, out[m * frames + t]);
+        }
+    }
+    for (double& v : out) v = (std::max(v, top - 8.0) + 4.0) / 4.0;
+    return out;
+}
+
+TEST_CASE(log_mel_matches_naive_reference) {
+    const LogMel mel;
+    ThreadPool pool(4), one(1);
+    constexpr size_t kFrames = 60;
+    std::vector<float> noisy = randn(kFrames * 160, 0.05f, 2);
+    for (size_t i = 0; i < noisy.size(); ++i) noisy[i] += 0.5f * std::sin(0.17f * static_cast<float>(i));
+    std::vector<float> brief(noisy.begin(), noisy.begin() + 3333); // needs zero padding
+    std::vector<float> longer = noisy;                             // must be truncated
+    longer.resize(noisy.size() + 777, 0.9f);
+    for (const auto& pcm : {noisy, brief, longer}) {
+        const Mat got = mel(pool, pcm.data(), pcm.size(), kFrames);
+        const std::vector<double> want = naive_log_mel(pcm, kFrames);
+        CHECK(got.channels() == 80 && got.length() == kFrames);
+        double worst = 0.0;
+        for (size_t m = 0; m < 80; ++m) {
+            for (size_t t = 0; t < kFrames; ++t) {
+                const double err = std::fabs(static_cast<double>(got.row(m)[t]) - want[m * kFrames + t]);
+                CHECK(std::isfinite(got.row(m)[t]) && std::isfinite(err));
+                worst = std::max(worst, err);
+            }
+        }
+        CHECK_MSG(worst < 2e-4, "log-mel max error " << worst);
+        CHECK(same_bits(got, mel(one, pcm.data(), pcm.size(), kFrames)));
+    }
+    // Silence sits on the 1e-10 floor: (-10 + 4) / 4.
+    const std::vector<float> zero(1600, 0.0f);
+    const Mat s = mel(pool, zero.data(), zero.size(), 3000);
+    for (size_t t = 0; t < 3000; t += 7) CHECK(s.row(t % 80)[t] == -1.5f);
+}
+
+TEST_CASE(log_mel_rejects_invalid_sizes_and_samples) {
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    CHECK_THROWS_WITH(LogMel(0), "n_mels");
+    CHECK_THROWS_WITH(LogMel(max_sz), "n_mels");
+    CHECK_THROWS_WITH(LogMel(max_sz / LogMel::kBins + 1), "n_mels");
+    const LogMel mel;
+    ThreadPool pool(2);
+    std::vector<float> pcm(1600, 0.1f);
+    CHECK_THROWS_WITH(mel(pool, pcm.data(), pcm.size(), max_sz), "overflow");
+    CHECK_THROWS_WITH(mel(pool, pcm.data(), pcm.size(), max_sz / LogMel::kHop + 1), "overflow");
+    CHECK_THROWS_WITH(mel(pool, nullptr, 160, 10), "null");
+    const Mat empty_pcm_ok = mel(pool, nullptr, 0, 10);
+    CHECK(empty_pcm_ok.channels() == 80 && empty_pcm_ok.length() == 10);
+    pcm[17] = std::numeric_limits<float>::quiet_NaN();
+    CHECK_THROWS_WITH(mel(pool, pcm.data(), pcm.size(), 10), "non-finite");
+    pcm[17] = std::numeric_limits<float>::infinity();
+    CHECK_THROWS_WITH(mel(pool, pcm.data(), pcm.size(), 10), "non-finite");
+
+    // A 1e20 impulse squares to 1e40 in F32, overflowing the power spectrum to +Inf.
+    std::vector<float> impulse(1600, 0.0f);
+    impulse[0] = 1e20f;
+    bool overflow_threw = false;
+    try {
+        (void)mel(pool, impulse.data(), impulse.size(), 10);
+    } catch (const std::runtime_error& e) {
+        overflow_threw = std::string(e.what()).find("non-finite") != std::string::npos;
+    }
+    CHECK(overflow_threw);
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer
+// ---------------------------------------------------------------------------
+TEST_CASE(tokenizer_byte_map_and_utf8_repair) {
+    const auto u2b = WhisperTokenizer::unicode_to_byte();
+    CHECK(u2b.size() == 256);
+    std::vector<bool> seen(256, false);
+    for (const auto& [cp, b] : u2b) { CHECK(!seen[b]); seen[b] = true; CHECK(cp < 256 + 68); }
+    CHECK(u2b.at(0x120) == ' ' && u2b.at(0x10A) == '\n' && u2b.at('A') == 'A' && u2b.at(0x143) == 0xAD);
+
+    const std::string R = "\xEF\xBF\xBD";
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"plain", "plain"},
+        {"caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80", "caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80"},
+        {"a\x80z", "a" + R + "z"},            // stray continuation
+        {"\xE2\x82", R},                      // truncated sequence: one replacement
+        {"\xE2\x82z", R + "z"},
+        {"\xF0\x9F\x98", R},
+        {"\xC0\xAF", R + R},                  // overlong
+        {"\xE0\x80\x80", R + R + R},
+        {"\xED\xA0\x80", R + R + R},          // surrogate
+        {"\xF4\x90\x80\x80", R + R + R + R},  // above U+10FFFF
+        {"\xFF\xFE", R + R},
+        {"\xC3\xC3\xA9", R + "\xC3\xA9"},
+    };
+    for (const auto& [in, want] : cases) CHECK_MSG(WhisperTokenizer::sanitize_utf8(in) == want, "input " << in);
+    CHECK(WhisperTokenizer::trim(" \n a b\t ") == "a b" && WhisperTokenizer::trim("  ").empty());
+
+    // "\u0120" is a space, "\u00c3" + "\u00a9" are the two bytes of e-acute.
+    const auto vocab = parse_json(R"({"\u0120Hi":0,"\u00c3":1,"\u00a9":2,"!":3,"<|endoftext|>":4})");
+    const WhisperTokenizer tok(vocab, 4);
+    CHECK(tok.text_tokens() == 4);
+    CHECK(tok.decode({0, 1, 2, 3}) == "Hi\xC3\xA9!");
+    CHECK(tok.decode_bytes({0, 1, 2}) == " Hi\xC3\xA9");
+    CHECK(tok.decode({0, 1}) == "Hi" + R && tok.decode({2, 3}) == R + "!");
+    CHECK(tok.decode({4, 0, 50257, 50363}) == "Hi" && tok.decode({}).empty());
+    CHECK_THROWS_WITH(tok.decode({-1}), "negative");
+    CHECK_THROWS_WITH(WhisperTokenizer(vocab, 6), "cover");
+    CHECK_THROWS_WITH(WhisperTokenizer(parse_json(R"({"a":0,"b":0})"), 1), "duplicate");
+    CHECK_THROWS_WITH(WhisperTokenizer(parse_json(R"({"a b":0})"), 1), "byte-encoded");
+}
+
+TEST_CASE(tokenizer_real_vocab) {
+    const WhisperTokenizer tok = WhisperTokenizer::from_file(need_file("whisper-tiny-en/vocab.json"));
+    CHECK(tok.text_tokens() == 50256);
+    CHECK(tok.decode({15496, 995}) == "Hello world");
+    CHECK(tok.decode({50257, 50362, 15496, 995, 50256}) == "Hello world");
+    // Every timestamp token in added_tokens.json agrees with timestamp_ms.
+    size_t n = 0;
+    for (const auto& [name, id] : detail::read_json(need_file("whisper-tiny-en/added_tokens.json")).obj) {
+        const int v = static_cast<int>(id.as_u64());
+        const bool ts = name.size() > 2 && std::isdigit(static_cast<unsigned char>(name[2]));
+        CHECK_MSG(ts == WhisperTokenizer::is_timestamp(v), name);
+        if (!ts) continue;
+        CHECK_MSG(WhisperTokenizer::timestamp_ms(v) == std::lround(std::strtod(name.c_str() + 2, nullptr) * 1000.0), name);
+        ++n;
+    }
+    CHECK(n == 1501);
+    CHECK_THROWS_WITH(WhisperTokenizer::timestamp_ms(50362), "timestamp");
+    CHECK_THROWS_WITH(WhisperTokenizer::timestamp_ms(51864), "timestamp");
+}
+
+// ---------------------------------------------------------------------------
+// Networks: small random checkpoint against a double-precision reference
+// ---------------------------------------------------------------------------
+struct Tensor {
+    std::vector<size_t> shape;
+    std::vector<float> data;
+    std::string dtype = "F32";
+};
+using Checkpoint = std::map<std::string, Tensor>;
+
+void write_checkpoint(const std::string& path, const Checkpoint& ts) {
+    std::string h = "{";
+    size_t off = 0;
+    for (const auto& [name, t] : ts) {
+        std::string sh;
+        for (size_t d : t.shape) sh += (sh.empty() ? "" : ",") + std::to_string(d);
+        const size_t bytes = t.data.size() * (t.dtype == "F16" ? 2 : 4);
+        h += (h.size() > 1 ? ",\"" : "\"") + name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[" + sh +
+             "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+        off += bytes;
+    }
+    h += "}";
+    std::ofstream f(path, std::ios::binary);
+    const uint64_t n = h.size();
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f.write(h.data(), static_cast<std::streamsize>(h.size()));
+    for (const auto& [name, t] : ts) {
+        f.write(reinterpret_cast<const char*>(t.data.data()), static_cast<std::streamsize>(t.data.size() * (t.dtype == "F16" ? 2 : 4)));
+    }
+    if (!f) throw std::runtime_error("cannot write " + path);
+}
+
+// Head dim 6, 37 positions: neither a multiple of the 4x24 microkernel.
+constexpr size_t kD = 18, kH = 3, kFfn = 26, kEncL = 2, kDecL = 2, kMels = 7, kSrc = 37, kTgt = 70, kVocab = 601;
+
+std::string tiny_config(const std::string& extra = "") {
+    return R"({"d_model":18,"encoder_attention_heads":3,"decoder_attention_heads":3,"encoder_ffn_dim":26,)"
+           R"("decoder_ffn_dim":26,"encoder_layers":2,"decoder_layers":2,"num_mel_bins":7,"max_source_positions":37,)"
+           R"("max_target_positions":70,"vocab_size":601,"activation_function":"gelu","decoder_start_token_id":590,)"
+           R"("eos_token_id":589,"suppress_tokens":[1,2],"begin_suppress_tokens":[3])" + extra + "}";
+}
+
+Checkpoint tiny_checkpoint() {
+    Checkpoint c;
+    uint32_t seed = 100;
+    const auto add = [&](const std::string& n, std::vector<size_t> shape, float s) {
+        size_t numel = 1;
+        for (size_t d : shape) numel *= d;
+        c[n] = {std::move(shape), randn(numel, s, ++seed)};
+    };
+    const auto norm = [&](const std::string& p) {
+        add(p + ".weight", {kD}, 0.3f);
+        for (float& v : c[p + ".weight"].data) v += 1.0f;
+        add(p + ".bias", {kD}, 0.2f);
+    };
+    const auto linear = [&](const std::string& p, size_t in, size_t out, bool bias) {
+        add(p + ".weight", {out, in}, 1.3f / std::sqrt(static_cast<float>(in)));
+        if (bias) add(p + ".bias", {out}, 0.2f);
+    };
+    const auto attn = [&](const std::string& p) {
+        linear(p + ".q_proj", kD, kD, true);
+        linear(p + ".k_proj", kD, kD, false);
+        linear(p + ".v_proj", kD, kD, true);
+        linear(p + ".out_proj", kD, kD, true);
+    };
+    add("model.encoder.conv1.weight", {kD, kMels, 3}, 0.4f);
+    add("model.encoder.conv1.bias", {kD}, 0.2f);
+    add("model.encoder.conv2.weight", {kD, kD, 3}, 0.3f);
+    add("model.encoder.conv2.bias", {kD}, 0.2f);
+    add("model.encoder.embed_positions.weight", {kSrc, kD}, 0.5f);
+    add("model.decoder.embed_tokens.weight", {kVocab, kD}, 0.7f);
+    add("model.decoder.embed_positions.weight", {kTgt, kD}, 0.5f);
+    norm("model.encoder.layer_norm");
+    norm("model.decoder.layer_norm");
+    for (size_t i = 0; i < kEncL + kDecL; ++i) {
+        const bool dec = i >= kEncL;
+        const std::string p = std::string(dec ? "model.decoder" : "model.encoder") + ".layers." + std::to_string(dec ? i - kEncL : i);
+        attn(p + ".self_attn");
+        norm(p + ".self_attn_layer_norm");
+        if (dec) {
+            attn(p + ".encoder_attn");
+            norm(p + ".encoder_attn_layer_norm");
+        }
+        linear(p + ".fc1", kD, kFfn, true);
+        linear(p + ".fc2", kFfn, kD, true);
+        norm(p + ".final_layer_norm");
+    }
+    return c;
+}
+
+// Textbook Whisper in double precision: time-major [T][C], full-sequence attention, no cache.
+struct NaiveWhisper {
+    const Checkpoint& c;
+    using V = std::vector<double>;
+
+    const std::vector<float>& w(const std::string& n) const { return c.at(n).data; }
+    V linear(const V& x, const std::string& p, size_t in, size_t out) const {
+        const size_t len = x.size() / in;
+        const auto& m = w(p + ".weight");
+        const auto b = c.find(p + ".bias");
+        V y(len * out);
+        for (size_t t = 0; t < len; ++t) for (size_t o = 0; o < out; ++o) {
+            double a = b == c.end() ? 0.0 : static_cast<double>(b->second.data[o]);
+            for (size_t i = 0; i < in; ++i) a += static_cast<double>(m[o * in + i]) * x[t * in + i];
+            y[t * out + o] = a;
+        }
+        return y;
+    }
+    V norm(V x, const std::string& p) const {
+        for (size_t t = 0; t < x.size() / kD; ++t) {
+            double* r = x.data() + t * kD;
+            double mean = 0.0, var = 0.0;
+            for (size_t i = 0; i < kD; ++i) mean += r[i] / kD;
+            for (size_t i = 0; i < kD; ++i) var += (r[i] - mean) * (r[i] - mean) / kD;
+            for (size_t i = 0; i < kD; ++i) {
+                r[i] = (r[i] - mean) / std::sqrt(var + 1e-5) * static_cast<double>(w(p + ".weight")[i]) + static_cast<double>(w(p + ".bias")[i]);
+            }
+        }
+        return x;
+    }
+    static void gelu(V& x) { for (double& v : x) v = 0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0))); }
+    static void add(V& x, const V& y) { for (size_t i = 0; i < x.size(); ++i) x[i] += y[i]; }
+
+    V attention(const V& q_in, const V& kv_in, const std::string& p, bool causal) const {
+        constexpr size_t dh = kD / kH;
+        const V q = linear(q_in, p + ".q_proj", kD, kD), k = linear(kv_in, p + ".k_proj", kD, kD), v = linear(kv_in, p + ".v_proj", kD, kD);
+        const size_t nq = q.size() / kD, nk = k.size() / kD;
+        V ctx(q.size(), 0.0);
+        for (size_t h = 0; h < kH; ++h) for (size_t t = 0; t < nq; ++t) {
+            const size_t lim = causal ? t + 1 : nk;
+            V s(lim, 0.0);
+            double sum = 0.0;
+            for (size_t u = 0; u < lim; ++u) {
+                for (size_t i = h * dh; i < (h + 1) * dh; ++i) s[u] += q[t * kD + i] * k[u * kD + i];
+                sum += s[u] = std::exp(s[u] / std::sqrt(static_cast<double>(dh)));
+            }
+            for (size_t u = 0; u < lim; ++u) for (size_t i = h * dh; i < (h + 1) * dh; ++i) ctx[t * kD + i] += s[u] / sum * v[u * kD + i];
+        }
+        return linear(ctx, p + ".out_proj", kD, kD);
+    }
+    void feed_forward(V& x, const std::string& p) const {
+        V f = linear(norm(x, p + ".final_layer_norm"), p + ".fc1", kD, kFfn);
+        gelu(f);
+        add(x, linear(f, p + ".fc2", kFfn, kD));
+    }
+    V conv(const V& x, const std::string& p, size_t in, size_t stride) const { // kernel 3, padding 1
+        const size_t len = x.size() / in, out_len = (len - 1) / stride + 1;
+        V y(out_len * kD);
+        for (size_t t = 0; t < out_len; ++t) for (size_t o = 0; o < kD; ++o) {
+            double a = static_cast<double>(w(p + ".bias")[o]);
+            for (size_t i = 0; i < in; ++i) for (size_t j = 0; j < 3; ++j) {
+                const size_t pos = t * stride + j;
+                if (pos >= 1 && pos - 1 < len) a += static_cast<double>(w(p + ".weight")[(o * in + i) * 3 + j]) * x[(pos - 1) * in + i];
+            }
+            y[t * kD + o] = a;
+        }
+        return y;
+    }
+    V encode(const Mat& mel) const {
+        V x(mel.length() * kMels);
+        for (size_t t = 0; t < mel.length(); ++t) for (size_t m = 0; m < kMels; ++m) x[t * kMels + m] = static_cast<double>(mel.row(m)[t]);
+        x = conv(x, "model.encoder.conv1", kMels, 1);
+        gelu(x);
+        x = conv(x, "model.encoder.conv2", kD, 2);
+        gelu(x);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += static_cast<double>(w("model.encoder.embed_positions.weight")[i]);
+        for (size_t l = 0; l < kEncL; ++l) {
+            const std::string p = "model.encoder.layers." + std::to_string(l);
+            const V h = norm(x, p + ".self_attn_layer_norm");
+            add(x, attention(h, h, p + ".self_attn", false));
+            feed_forward(x, p);
+        }
+        return norm(x, "model.encoder.layer_norm");
+    }
+    V decode(const std::vector<int>& ids, const V& enc) const { // logits [T][vocab]
+        const auto& e = w("model.decoder.embed_tokens.weight");
+        V x(ids.size() * kD);
+        for (size_t t = 0; t < ids.size(); ++t) for (size_t i = 0; i < kD; ++i) {
+            x[t * kD + i] = static_cast<double>(e[static_cast<size_t>(ids[t]) * kD + i]) + static_cast<double>(w("model.decoder.embed_positions.weight")[t * kD + i]);
+        }
+        for (size_t l = 0; l < kDecL; ++l) {
+            const std::string p = "model.decoder.layers." + std::to_string(l);
+            const V h = norm(x, p + ".self_attn_layer_norm");
+            add(x, attention(h, h, p + ".self_attn", true));
+            add(x, attention(norm(x, p + ".encoder_attn_layer_norm"), enc, p + ".encoder_attn", false));
+            feed_forward(x, p);
+        }
+        x = norm(x, "model.decoder.layer_norm");
+        V y(ids.size() * kVocab, 0.0);
+        for (size_t t = 0; t < ids.size(); ++t) for (size_t v = 0; v < kVocab; ++v) for (size_t i = 0; i < kD; ++i) {
+            y[t * kVocab + v] += static_cast<double>(e[v * kD + i]) * x[t * kD + i];
+        }
+        return y;
+    }
+};
+
+Mat random_mel(size_t channels, size_t frames, uint32_t seed) {
+    const std::vector<float> v = randn(channels * frames, 0.8f, seed);
+    Mat m(channels, frames);
+    for (size_t c = 0; c < channels; ++c) std::copy_n(v.data() + c * frames, frames, m.row(c));
+    return m;
+}
+
+TEST_CASE(kernels_match_definitions) {
+    for (float x : {-3.0f, -0.7f, 0.0f, 0.4f, 2.5f}) {
+        float y = x;
+        detail::gelu(&y, 1);
+        const double want = 0.5 * static_cast<double>(x) * (1.0 + std::erf(static_cast<double>(x) / std::sqrt(2.0)));
+        CHECK(std::fabs(static_cast<double>(y) - want) < 3e-7);
+    }
+    const size_t rows = 41, stride = 48;
+    for (size_t cols : {1, 8, 13, 48}) {
+        std::vector<float> a = randn(rows * stride, 6.0f, 7);
+        const std::vector<float> in = a;
+        detail::softmax_columns(a.data(), stride, rows, cols);
+        for (size_t t = 0; t < stride; ++t) {
+            double sum = 0.0;
+            for (size_t i = 0; i < rows; ++i) sum += std::exp(static_cast<double>(in[i * stride + t]));
+            for (size_t i = 0; i < rows; ++i) {
+                const float got = a[i * stride + t];
+                if (t >= cols) CHECK(got == in[i * stride + t]);
+                else CHECK(std::fabs(static_cast<double>(got) - std::exp(static_cast<double>(in[i * stride + t])) / sum) < 2e-6);
+            }
+        }
+    }
+}
+
+TEST_CASE(synthetic_whisper_matches_fp64_reference) {
+    TempDir tmp;
+    const Checkpoint ck = tiny_checkpoint();
+    write_checkpoint(tmp.path + "/model.safetensors", ck);
+    write_text(tmp.path + "/config.json", tiny_config());
+    ThreadPool pool(5), one(1);
+    // no_timestamps comes from generation_config.json, which also overrides the suppression lists.
+    write_text(tmp.path + "/generation_config.json",
+               R"({"no_timestamps_token_id":591,"suppress_tokens":[5,6,7],"is_multilingual":false})");
+    const WhisperModel model(tmp.path, pool), single(tmp.path, one);
+    CHECK(model.tensors() == ck.size() && ck.size() == 7 + 4 + kEncL * 15 + kDecL * 24);
+    CHECK(model.config().suppress == (std::vector<int>{5, 6, 7}) && model.config().begin_suppress == std::vector<int>{3});
+    CHECK(model.config().sot == 590 && model.config().eot == 589 && model.config().no_timestamps == 591);
+
+    const Mat mel = random_mel(kMels, 2 * kSrc, 9);
+    const NaiveWhisper ref{ck};
+    const Mat enc = model.encode(mel);
+    const std::vector<double> enc_ref = ref.encode(mel);
+    double worst = 0.0;
+    for (size_t c = 0; c < kD; ++c) for (size_t t = 0; t < kSrc; ++t) {
+        const double err = std::fabs(static_cast<double>(enc.row(c)[t]) - enc_ref[t * kD + c]);
+        CHECK(std::isfinite(enc.row(c)[t]) && std::isfinite(err));
+        worst = std::max(worst, err);
+    }
+    CHECK_MSG(worst < 2e-5, "encoder max error " << worst);
+    CHECK(same_bits(enc, model.encode(mel)) && same_bits(enc, single.encode(mel)));
+
+    // The cached decoder has to match the uncached full-sequence reference at every position,
+    // up to the last one the context allows.
+    std::vector<int> ids;
+    for (size_t i = 0; i < kTgt; ++i) ids.push_back(static_cast<int>((i * 211 + 590) % kVocab));
+    const std::vector<double> want = ref.decode(ids, enc_ref);
+    WhisperModel::DecoderState st = model.start(enc);
+    std::vector<std::vector<float>> steps;
+    double worst_dec = 0.0;
+    for (size_t t = 0; t < kTgt; ++t) {
+        std::vector<float> lg(kVocab);
+        model.step(st, ids[t], lg.data(), kVocab);
+        for (size_t v = 0; v < kVocab; ++v) {
+            const double err = std::fabs(static_cast<double>(lg[v]) - want[t * kVocab + v]);
+            CHECK(std::isfinite(lg[v]) && std::isfinite(err));
+            worst_dec = std::max(worst_dec, err);
+        }
+        steps.push_back(std::move(lg));
+    }
+    std::cout << "  max error vs FP64: encoder " << worst << ", cached decoder logits " << worst_dec << "\n";
+    CHECK_MSG(worst_dec < 1e-4, "decoder max error " << worst_dec);
+    CHECK_THROWS_WITH(model.step(st, 1, nullptr, 0), "full");
+
+    // Recomputing any prefix from scratch gives the same bits as continuing the cache, also when
+    // intermediate logits are skipped, only some rows are requested, or one thread is used.
+    for (size_t n : {size_t{1}, size_t{2}, size_t{33}, size_t{64}, kTgt}) {
+        WhisperModel::DecoderState fresh = single.start(enc);
+        std::vector<float> lg(kVocab - 9);
+        for (size_t t = 0; t < n; ++t) single.step(fresh, ids[t], t + 1 == n ? lg.data() : nullptr, lg.size());
+        CHECK(all_finite(lg) && all_finite(steps[n - 1]));
+        CHECK_MSG(std::memcmp(lg.data(), steps[n - 1].data(), lg.size() * sizeof(float)) == 0, "prefix " << n);
+    }
+    // Decoder state validation: owner identity, layer count, and every per-layer buffer.
+    {
+        WhisperModel::DecoderState fresh_default;
+        CHECK_THROWS_WITH(model.step(fresh_default, 1, nullptr, 0), "decoder state");
+        auto wrong_owner = model.start(enc);
+        CHECK_THROWS_WITH(single.step(wrong_owner, 1, nullptr, 0), "decoder state");
+        auto bad = model.start(enc);
+        bad.layers[0].self_k.clear();
+        CHECK_THROWS_WITH(model.step(bad, 1, nullptr, 0), "cache buffer");
+        bad = model.start(enc);
+        bad.layers[1].self_v.resize(7);
+        CHECK_THROWS_WITH(model.step(bad, 1, nullptr, 0), "cache buffer");
+        bad = model.start(enc);
+        bad.layers[0].cross_k.resize(3);
+        CHECK_THROWS_WITH(model.step(bad, 1, nullptr, 0), "cache buffer");
+        bad = model.start(enc);
+        bad.layers[0].cross_v = Mat();
+        CHECK_THROWS_WITH(model.step(bad, 1, nullptr, 0), "cache buffer");
+        bad = model.start(enc);
+        bad.layers.pop_back();
+        CHECK_THROWS_WITH(model.step(bad, 1, nullptr, 0), "decoder state");
+        static_assert(!std::is_copy_constructible_v<WhisperModel> && !std::is_copy_assignable_v<WhisperModel>);
+    }
+    WhisperModel::DecoderState st2 = model.start(enc);
+    CHECK_THROWS_WITH(model.step(st2, static_cast<int>(kVocab), nullptr, 0), "range");
+    CHECK_THROWS_WITH(model.step(st2, -1, nullptr, 0), "range");
+    CHECK_THROWS_WITH(model.encode(random_mel(kMels, 2 * kSrc - 1, 9)), "shape");
+}
+
+TEST_CASE(mat_move_and_decoder_state_validation) {
+    // Mat moves transfer storage and leave the source empty (no dangling dimensions over null storage).
+    Mat src(4, 9);
+    for (size_t c = 0; c < 4; ++c) for (size_t t = 0; t < 9; ++t) src.row(c)[t] = static_cast<float>(c * 10 + t);
+    Mat moved(std::move(src));
+    CHECK(src.channels() == 0 && src.length() == 0 && src.stride() == 0 && src.data() == nullptr);
+    CHECK(moved.channels() == 4 && moved.length() == 9 && moved.row(3)[8] == 38.0f);
+    Mat assigned;
+    assigned = std::move(moved);
+    CHECK(moved.channels() == 0 && moved.length() == 0 && moved.stride() == 0 && moved.data() == nullptr);
+    CHECK(assigned.channels() == 4 && assigned.length() == 9 && assigned.row(3)[8] == 38.0f);
+
+    TempDir tmp;
+    write_checkpoint(tmp.path + "/model.safetensors", tiny_checkpoint());
+    write_text(tmp.path + "/config.json", tiny_config());
+    write_text(tmp.path + "/generation_config.json", R"({"no_timestamps_token_id":591})");
+    ThreadPool pool(2);
+    WhisperModel model(tmp.path, pool);
+    const Mat enc = model.encode(random_mel(kMels, 2 * kSrc, 11));
+
+    // The exact audit P1 repro: moving cross_v out must fail validation, not pass with null storage.
+    auto st = model.start(enc);
+    auto saved = std::move(st.layers[0].cross_v);
+    CHECK(saved.data() != nullptr);
+    CHECK(st.layers[0].cross_v.channels() == 0 && st.layers[0].cross_v.length() == 0);
+    bool invalid_arg = false;
+    try {
+        model.step(st, 1, nullptr, 0);
+    } catch (const std::invalid_argument&) {
+        invalid_arg = true;
+    }
+    CHECK(invalid_arg);
+
+    // Per-instance monotonic owner token: a new model constructed at the exact same address
+    // (same geometry and weights) must still reject the old model's DecoderState.
+    std::optional<WhisperModel> holder;
+    holder.emplace(tmp.path, pool);
+    const void* first_addr = static_cast<const void*>(&*holder);
+    auto stale = holder->start(enc);
+    holder.reset();
+    holder.emplace(tmp.path, pool);
+    CHECK(static_cast<const void*>(&*holder) == first_addr);
+    bool stale_threw_invalid_arg = false;
+    try {
+        holder->step(stale, 1, nullptr, 0);
+    } catch (const std::invalid_argument& e) {
+        stale_threw_invalid_arg = std::string(e.what()).find("different model") != std::string::npos;
+    }
+    CHECK(stale_threw_invalid_arg);
+    auto fresh_st = holder->start(enc);
+    holder->step(fresh_st, 1, nullptr, 0); // current owner's state still runs normally
+}
+
+TEST_CASE(loader_rejects_bad_checkpoints) {
+    TempDir tmp;
+    ThreadPool pool(1);
+    const Checkpoint good = tiny_checkpoint();
+    const std::string gen = R"({"no_timestamps_token_id":591})";
+    const auto load = [&](const Checkpoint& c, const std::string& cfg, const std::string& g) {
+        write_checkpoint(tmp.path + "/model.safetensors", c);
+        write_text(tmp.path + "/config.json", cfg);
+        write_text(tmp.path + "/generation_config.json", g);
+        return WhisperModel(tmp.path, pool).tensors();
+    };
+    CHECK(load(good, tiny_config(), gen) == good.size());
+    const std::string kq = "model.encoder.layers.0.self_attn.k_proj";
+    Checkpoint c = good;
+    c.erase("model.decoder.layers.1.encoder_attn.v_proj.bias");
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "not found");
+    c = good;
+    c[kq + ".bias"] = {{kD}, std::vector<float>(kD, 0.0f)}; // Whisper has no key bias
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "unexpected tensor: " + kq + ".bias");
+    c = good;
+    c["proj_out.weight"] = c["model.decoder.embed_tokens.weight"]; // the output projection is tied
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "unexpected tensor: proj_out.weight");
+    c = good;
+    c[kq + ".weight"].dtype = "F16";
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "expected F32 tensor: " + kq);
+    c = good;
+    c[kq + ".weight"].data[5] = std::numeric_limits<float>::quiet_NaN();
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "non-finite value in tensor: " + kq);
+    c = good;
+    c[kq + ".weight"].shape = {kD * kD};
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "shape mismatch");
+    // Both weight and bias [1] used to pass when width was derived from weight.numel().
+    c = good;
+    c["model.encoder.layer_norm.weight"] = {{1}, {1.0f}};
+    c["model.encoder.layer_norm.bias"] = {{1}, {0.0f}};
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "shape mismatch");
+    c = good;
+    c["model.decoder.layers.0.final_layer_norm.bias"] = {{1}, {0.0f}};
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "shape mismatch");
+    c = good;
+    c["model.decoder.layer_norm.weight"].shape = {kD, 1};
+    CHECK_THROWS_WITH(load(c, tiny_config(), gen), "shape mismatch");
+
+    CHECK_THROWS_WITH(load(good, tiny_config(), R"({"no_timestamps_token_id":591,"is_multilingual":true})"), "English-only");
+    CHECK_THROWS_WITH(load(good, tiny_config(), R"({"is_multilingual":0})"), "is_multilingual");
+    CHECK_THROWS_WITH(load(good, tiny_config(), R"({"is_multilingual":"false"})"), "is_multilingual");
+    CHECK_THROWS_WITH(load(good, tiny_config(R"(,"is_multilingual":1)"), gen), "is_multilingual");
+    CHECK_THROWS_WITH(load(good, tiny_config(R"(,"scale_embedding":"false")"), gen), "scale_embedding");
+    CHECK_THROWS_WITH(load(good, tiny_config(), R"({"no_timestamps_token_id":591,"suppress_tokens":7})"), "suppress_tokens");
+    CHECK_THROWS_WITH(load(good, tiny_config(), R"({"no_timestamps_token_id":591,"begin_suppress_tokens":{"a":1}})"),
+                      "begin_suppress_tokens");
+    CHECK_THROWS_WITH(load(good, tiny_config(), R"({"no_timestamps_token_id":591,"suppress_tokens":["x"]})"), "integer");
+    CHECK_THROWS_WITH(load(good, tiny_config(), "{"), "generation_config.json");
+    CHECK_THROWS_WITH(load(good, tiny_config(), "[1,2]"), "generation_config.json");
+    CHECK_THROWS_WITH(load(good, tiny_config(), R"({"no_timestamps_token_id":591,"max_initial_timestamp_index":"50"})"),
+                      "integer");
+    {
+        // Default max_initial_timestamp_index is 50 when absent, and loaded when present.
+        write_checkpoint(tmp.path + "/model.safetensors", good);
+        write_text(tmp.path + "/config.json", tiny_config());
+        write_text(tmp.path + "/generation_config.json", gen);
+        CHECK(WhisperConfig::load(tmp.path).max_initial_timestamp_index == 50);
+        write_text(tmp.path + "/generation_config.json",
+                   R"({"no_timestamps_token_id":591,"max_initial_timestamp_index":12})");
+        CHECK(WhisperConfig::load(tmp.path).max_initial_timestamp_index == 12);
+        // Existing generation_config.json that is a directory (unreadable as a file) fails closed.
+        fs::remove(tmp.path + "/generation_config.json");
+        fs::create_directory(tmp.path + "/generation_config.json");
+        bool dir_threw = false;
+        try { (void)WhisperModel(tmp.path, pool); } catch (const std::exception& e) {
+            dir_threw = std::string(e.what()).find("generation_config.json") != std::string::npos;
+        }
+        CHECK(dir_threw);
+        fs::remove(tmp.path + "/generation_config.json");
+    }
+    CHECK_THROWS_WITH(load(good, tiny_config(), R"({"no_timestamps_token_id":601})"), "outside the vocabulary");
+    CHECK_THROWS_WITH(load(good, tiny_config(), "{}"), "no-timestamps");
+    CHECK_THROWS_WITH(load(good, tiny_config(R"(,"scale_embedding":true)"), gen), "scale_embedding");
+    std::string bad = tiny_config();
+    bad.replace(bad.find("gelu"), 4, "relu");
+    CHECK_THROWS_WITH(load(good, bad, gen), "gelu");
+    CHECK_THROWS_WITH(load(good, "{", gen), "config.json");
+}
+
+TEST_CASE(config_null_and_symlink_guards) {
+    TempDir tmp;
+    const Checkpoint good = tiny_checkpoint();
+    write_checkpoint(tmp.path + "/model.safetensors", good);
+
+    // Explicit JSON null on any typed optional field is rejected (never defaults or cfg fallback).
+    const std::vector<std::pair<std::string, std::string>> null_gens = {
+        {R"({"is_multilingual":null,"no_timestamps_token_id":591})", "is_multilingual"},
+        {R"({"suppress_tokens":null,"no_timestamps_token_id":591})", "suppress_tokens"}, // config.json carries suppress_tokens [1,2]; must NOT fall back
+        {R"({"begin_suppress_tokens":null,"no_timestamps_token_id":591})", "begin_suppress_tokens"},
+        {R"({"max_initial_timestamp_index":null,"no_timestamps_token_id":591})", "max_initial_timestamp_index"},
+        {R"({"no_timestamps_token_id":null})", "no_timestamps_token_id"},
+    };
+    for (const auto& [g, key] : null_gens) {
+        write_text(tmp.path + "/config.json", tiny_config());
+        write_text(tmp.path + "/generation_config.json", g);
+        bool threw = false;
+        std::string msg;
+        try { (void)WhisperConfig::load(tmp.path); } catch (const std::invalid_argument& e) { threw = true; msg = e.what(); }
+        CHECK_MSG(threw && msg.find(key) != std::string::npos, "expected key '" << key << "' in error for " << g << ", got: " << msg);
+    }
+    const std::vector<std::pair<std::string, std::string>> null_cfg_texts = {
+        {tiny_config(R"(,"is_multilingual":null)"), "is_multilingual"},
+        {tiny_config(R"(,"scale_embedding":null)"), "scale_embedding"},
+    };
+    for (const auto& [cfg_text, key] : null_cfg_texts) {
+        write_text(tmp.path + "/config.json", cfg_text);
+        write_text(tmp.path + "/generation_config.json", R"({"no_timestamps_token_id":591})");
+        bool threw = false;
+        try { (void)WhisperConfig::load(tmp.path); } catch (const std::invalid_argument& e) {
+            threw = std::string(e.what()).find(key) != std::string::npos;
+        }
+        CHECK_MSG(threw, "expected null rejection naming " << key);
+    }
+    for (const auto& [needle, key] : std::vector<std::pair<std::string, std::string>>{
+             {R"("suppress_tokens":[1,2])", "suppress_tokens"},
+             {R"("begin_suppress_tokens":[3])", "begin_suppress_tokens"}}) {
+        std::string cfg_text = tiny_config();
+        cfg_text.replace(cfg_text.find(needle), needle.size(), "\"" + key + "\":null");
+        write_text(tmp.path + "/config.json", cfg_text);
+        write_text(tmp.path + "/generation_config.json", R"({"no_timestamps_token_id":591})");
+        bool threw = false;
+        try { (void)WhisperConfig::load(tmp.path); } catch (const std::invalid_argument& e) {
+            threw = std::string(e.what()).find(key) != std::string::npos;
+        }
+        CHECK_MSG(threw, "expected null rejection naming " << key);
+    }
+    // Absent optional fields still use their defaults.
+    write_text(tmp.path + "/config.json", tiny_config());
+    write_text(tmp.path + "/generation_config.json", R"({"no_timestamps_token_id":591})");
+    CHECK(WhisperConfig::load(tmp.path).max_initial_timestamp_index == 50);
+    fs::remove(tmp.path + "/generation_config.json");
+    // Dangling symlink check below expects generation_config.json absent apart from the link.
+
+    // A dangling generation_config.json symlink (and a symlink loop) fail closed, not as "absent".
+    const std::string gen_link = tmp.path + "/generation_config.json";
+    fs::create_symlink(tmp.path + "/nonexistent_gen_target.json", gen_link);
+    CHECK(fs::is_symlink(fs::symlink_status(gen_link)));
+    bool dangling_threw = false;
+    try { (void)WhisperConfig::load(tmp.path); } catch (const std::runtime_error& e) {
+        dangling_threw = std::string(e.what()).find("generation_config.json") != std::string::npos;
+    }
+    CHECK(dangling_threw);
+    fs::remove(gen_link);
+    fs::create_symlink(gen_link, gen_link); // self-referencing symlink loop
+    bool loop_threw = false;
+    try { (void)WhisperConfig::load(tmp.path); } catch (const std::runtime_error&) { loop_threw = true; }
+    CHECK(loop_threw);
+    fs::remove(gen_link);
+    // A symlink to a real, valid generation_config.json still loads normally.
+    write_text(tmp.path + "/real_gen.json", R"({"no_timestamps_token_id":591,"suppress_tokens":[5]})");
+    fs::create_symlink(tmp.path + "/real_gen.json", gen_link);
+    const WhisperConfig linked = WhisperConfig::load(tmp.path);
+    CHECK(linked.no_timestamps == 591 && linked.suppress == std::vector<int>{5});
+}
+
+// ---------------------------------------------------------------------------
+// Batch windows and WER
+// ---------------------------------------------------------------------------
+TEST_CASE(long_audio_is_cut_at_the_quietest_point) {
+    using S = WhisperSTT;
+    CHECK(S::split_windows({}).empty());
+    CHECK(S::split_windows(std::vector<float>(480000, 0.1f)) == (std::vector<std::pair<size_t, size_t>>{{0, 480000}}));
+
+    std::vector<float> x(1300000, 0.3f);
+    std::fill(x.begin() + 440000, x.begin() + 441000, 0.001f); // the pause in reach of the first cut
+    std::fill(x.begin() + 100000, x.begin() + 101000, 0.0f);   // quieter, but out of reach
+    const auto w = S::split_windows(x);
+    CHECK(w.size() >= 3 && w.front().first == 0 && w.back().second == x.size());
+    CHECK_MSG(w[0].second >= 440160 && w[0].second <= 440840, "first cut " << w[0].second);
+    for (size_t i = 0; i < w.size(); ++i) {
+        CHECK(w[i].second > w[i].first && w[i].second - w[i].first <= S::kWindowSamples);
+        if (i) CHECK(w[i].first == w[i - 1].second);
+        if (i + 1 < w.size()) CHECK(w[i].second - w[i].first >= 432000);
+    }
+    // Nothing quieter anywhere: the cut stays within one frame of the nominal 28.5 s.
+    CHECK(std::llabs(static_cast<long long>(S::split_windows(std::vector<float>(480001, 0.0f))[0].second) - 456000) <= 320);
+}
+
+TEST_CASE(word_error_rate_definition) {
+    CHECK(word_error_rate("Hello, world!", "hello world") == 0.0);
+    CHECK(word_error_rate("a b c d", "a x c") == 0.5);
+    CHECK(word_error_rate("a b", "a b c d e") == 1.5);
+    CHECK(word_error_rate("don't stop", "dont stop") == 0.5);
+    constexpr auto kLoose = Compounds::joined_or_split;
+    CHECK(word_error_rate("near the river bank", "near the riverbank") == 0.5);
+    CHECK(word_error_rate("near the river bank", "near the riverbank", kLoose) == 0.0);
+    CHECK(word_error_rate("a riverbank here", "a river bank here", kLoose) == 0.0);
+    CHECK(word_error_rate("the river bank", "the riverboat", kLoose) == 2.0 / 3.0); // real errors still count
+    CHECK(word_error_rate("a b c d", "a x c", kLoose) == 0.5 && word_error_rate("ab", "a b c", kLoose) == 1.0);
+    CHECK(word_error_rate("", "") == 0.0 && word_error_rate("", "a") == 1.0 && word_error_rate("a", "") == 1.0);
+}
+
+namespace {
+double matrix_wer_ref(const std::string& reference, const std::string& hypothesis, Compounds compounds) {
+    const auto words = [](const std::string& s) {
+        std::string t;
+        for (unsigned char c : s) {
+            t.push_back(std::isalnum(c) || c == '\'' || c >= 0x80 ? static_cast<char>(std::tolower(c)) : ' ');
+        }
+        return g2p::detail::split_ws(t);
+    };
+    const auto r = words(reference), h = words(hypothesis);
+    if (r.empty()) return h.empty() ? 0.0 : 1.0;
+    const bool variants = compounds == Compounds::joined_or_split;
+    std::vector<std::vector<size_t>> d(r.size() + 1, std::vector<size_t>(h.size() + 1));
+    for (size_t i = 0; i <= r.size(); ++i) d[i][0] = i;
+    for (size_t j = 0; j <= h.size(); ++j) d[0][j] = j;
+    for (size_t i = 1; i <= r.size(); ++i) {
+        for (size_t j = 1; j <= h.size(); ++j) {
+            size_t best = std::min({d[i - 1][j - 1] + (r[i - 1] != h[j - 1]), d[i - 1][j] + 1, d[i][j - 1] + 1});
+            if (variants && i >= 2 && r[i - 2] + r[i - 1] == h[j - 1]) best = std::min(best, d[i - 2][j - 1]);
+            if (variants && j >= 2 && h[j - 2] + h[j - 1] == r[i - 1]) best = std::min(best, d[i - 1][j - 2]);
+            d[i][j] = best;
+        }
+    }
+    return static_cast<double>(d[r.size()][h.size()]) / static_cast<double>(r.size());
+}
+} // namespace
+
+TEST_CASE(word_error_rate_three_row_parity) {
+    const std::vector<std::string> vocab = {"a", "b", "ab", "aa", "ba", "c", "abc", "Don't"};
+    std::mt19937 rng(12345);
+    const auto make_seq = [&](size_t len) {
+        std::string s;
+        for (size_t i = 0; i < len; ++i) {
+            if (i) s += (i % 5 == 0 ? "," : " ");
+            s += vocab[rng() % vocab.size()];
+        }
+        return s;
+    };
+    for (size_t trial = 0; trial < 400; ++trial) {
+        const std::string r = make_seq(rng() % 16), h = make_seq(rng() % 16);
+        for (Compounds mode : {Compounds::strict, Compounds::joined_or_split}) {
+            CHECK_MSG(word_error_rate(r, h, mode) == matrix_wer_ref(r, h, mode), "r=" << r << " h=" << h);
+        }
+    }
+    for (const auto& [r, h] : std::vector<std::pair<std::string, std::string>>{
+             {"", ""}, {"", "a b"}, {"a b", ""}, {"a a", "aa"}, {"ab a", "a ba"}}) {
+        for (Compounds mode : {Compounds::strict, Compounds::joined_or_split}) {
+            CHECK(word_error_rate(r, h, mode) == matrix_wer_ref(r, h, mode));
+        }
+    }
+}
+
+TEST_CASE(timestamp_rules_basic_grammar) {
+    constexpr size_t kTs = 10, kEot = 5, kN = 210;
+    const float ninf = detail::kNegInf;
+
+    // Initial position: text masked, timestamps above max_initial_timestamp_index masked.
+    std::vector<float> l(kN, 0.0f);
+    l[kTs + 80] = 50.0f;
+    l[kTs + 50] = 1.0f;
+    WhisperSTT::apply_timestamp_rules(l, {}, kTs, kEot, 50);
+    for (size_t i = 0; i < kTs; ++i) CHECK(l[i] == ninf);
+    CHECK(l[kTs + 80] == ninf && l[kTs + 50] == 1.0f);
+    std::fill(l.begin(), l.end(), 0.0f);
+    l[kTs + 80] = 50.0f;
+    WhisperSTT::apply_timestamp_rules(l, {}, kTs, kEot, 100);
+    CHECK(l[kTs + 80] == 50.0f);
+
+    // Single timestamp after text: must emit a second timestamp, text (< eot) masked, eot allowed,
+    // and timestamps strictly earlier than the last one masked (equal one still allowed).
+    // Low timestamp scores keep the logsumexp step from masking the text/eot region.
+    l.assign(kN, -100.0f);
+    for (size_t i = 0; i < kTs; ++i) l[i] = 0.0f;
+    WhisperSTT::apply_timestamp_rules(l, {3, static_cast<int>(kTs + 20)}, kTs, kEot, 50);
+    for (size_t i = 0; i < kEot; ++i) CHECK(l[i] == ninf);
+    CHECK(l[kEot] == 0.0f && l[kTs - 1] == ninf);
+    CHECK(l[kTs + 19] == ninf && l[kTs + 20] == -100.0f && l[kTs + 21] == -100.0f);
+
+    // Two consecutive timestamps: timestamps masked next, text allowed.
+    l.assign(kN, 0.0f);
+    WhisperSTT::apply_timestamp_rules(l, {static_cast<int>(kTs + 20), static_cast<int>(kTs + 20)}, kTs, kEot, 50);
+    for (size_t i = kTs; i < kN; ++i) CHECK(l[i] == ninf);
+    CHECK(l[0] == 0.0f && l[kEot] == 0.0f && l[kTs - 1] == ninf);
+
+    // Text follows a timestamp: timestamps strictly after (prev + 1) still allowed, prev itself masked.
+    l.assign(kN, -100.0f);
+    for (size_t i = 0; i < kTs; ++i) l[i] = 0.0f;
+    WhisperSTT::apply_timestamp_rules(l, {static_cast<int>(kTs + 20), 3}, kTs, kEot, 50);
+    CHECK(l[kTs + 20] == ninf && l[kTs + 21] == -100.0f);
+
+    // Logsumexp probability preference: timestamps win over low text scores, lose to high text scores.
+    l.assign(kN, 0.0f);
+    WhisperSTT::apply_timestamp_rules(l, {2}, kTs, kEot, 50);
+    CHECK(l[2] == ninf && l[kTs] == 0.0f);
+    l.assign(kN, 0.0f);
+    l[2] = 100.0f;
+    WhisperSTT::apply_timestamp_rules(l, {2}, kTs, kEot, 50);
+    CHECK(l[2] == 100.0f && l[kTs - 1] == ninf);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming logic with a scripted scorer and recognizer
+// ---------------------------------------------------------------------------
+// Every sample of frame i carries the frame's speech probability plus i * 1e-4, so the
+// recognizer can tell exactly which frames it was handed.
+struct Script {
+    static constexpr size_t F = StreamingVadStt::kFrame;
+    std::vector<float> pcm;
+    void frames(size_t n, float prob) {
+        for (size_t i = 0; i < n; ++i) {
+            const float v = prob + 1e-4f * static_cast<float>(pcm.size() / F);
+            pcm.insert(pcm.end(), F, v);
+        }
+    }
+    static float score(const float* x, size_t) { return x[0] >= 0.89f ? 0.9f : x[0] >= 0.39f ? 0.4f : 0.0f; }
+};
+
+struct Decode {
+    size_t first, frames;
+};
+
+TEST_CASE(streaming_pre_roll_onset_and_overhang) {
+    Script s;
+    s.frames(20, 0.0f); // 0-19
+    s.frames(1, 0.9f);  // 20: a single loud frame must not open an utterance
+    s.frames(9, 0.0f);  // 21-29
+    s.frames(10, 0.9f); // 30-39
+    s.frames(14, 0.0f); // 40-53: one frame short of the overhang
+    s.frames(1, 0.4f);  // 54: above the offset threshold, so the silence count restarts
+    s.frames(40, 0.0f); // 55-94: closes on 69
+    const auto run = [&](size_t chunk, std::vector<Decode>& calls) {
+        StreamingConfig cfg;
+        cfg.partial_interval_frames = 0;
+        StreamingVadStt v([&](const std::vector<float>& a) {
+            const float base = a[0] >= 0.89f ? 0.9f : 0.0f;
+            calls.push_back({static_cast<size_t>(std::lround((a[0] - base) * 1e4f)), a.size() / Script::F});
+            return std::string("text");
+        }, Script::score, cfg);
+        std::vector<SttEvent> ev;
+        for (size_t i = 0; i < s.pcm.size(); i += chunk) {
+            const auto e = v.push(s.pcm.data() + i, std::min(chunk, s.pcm.size() - i));
+            ev.insert(ev.end(), e.begin(), e.end());
+        }
+        CHECK(!v.in_speech() && v.flush().empty());
+        return ev;
+    };
+    for (size_t chunk : {size_t{1}, size_t{160}, size_t{512}, size_t{1000}, s.pcm.size()}) { // chunking must not matter
+        std::vector<Decode> calls;
+        const auto ev = run(chunk, calls);
+        CHECK(ev.size() == 1 && calls.size() == 1);
+        CHECK_MSG(calls[0].first == 23, "7 pre-roll frames before frame 30, got start " << calls[0].first);
+        CHECK_MSG(calls[0].frames == 69 - 23 + 1, "15 quiet frames after frame 54, got " << calls[0].frames);
+        CHECK(ev[0].type == "final" && ev[0].text == "text" && ev[0].rev == 1);
+        CHECK(ev[0].t0_ms == 23 * 32 && ev[0].t1_ms == 70 * 32);
+    }
+}
+
+TEST_CASE(streaming_rollover_flush_and_reset) {
+    Script s;
+    s.frames(3, 0.0f);
+    s.frames(1000, 0.9f); // 32 s of speech
+    std::vector<size_t> sizes;
+    StreamingConfig cfg;
+    cfg.partial_interval_frames = 0;
+    StreamingVadStt v([&](const std::vector<float>& a) { sizes.push_back(a.size()); return std::string("x"); }, Script::score, cfg);
+    auto ev = v.push(s.pcm);
+    CHECK(ev.size() == 1 && sizes[0] == 28 * 16000 && ev[0].type == "final");
+    CHECK(ev[0].t0_ms == 0 && ev[0].t1_ms == 28000 && v.in_speech());
+    v.push(std::vector<float>(100, 0.9f)); // a partial frame must survive the flush
+    const auto tail = v.flush();
+    CHECK(tail.size() == 1 && sizes[1] == s.pcm.size() - 448000 + 100); // nothing lost, nothing repeated
+    CHECK(tail[0].t0_ms == 28000 && tail[0].t1_ms == (s.pcm.size() + 100) / 16 && tail[0].rev == 2);
+    CHECK(!v.in_speech() && v.flush().empty());
+
+    // Speech that ends exactly at the rollover leaves only silence: no extra utterance.
+    v.reset();
+    sizes.clear();
+    Script e;
+    e.frames(875, 0.9f);
+    e.frames(40, 0.0f);
+    ev = v.push(e.pcm);
+    CHECK(ev.size() == 1 && ev[0].rev == 1 && ev[0].t1_ms == 28000 && sizes.size() == 1 && !v.in_speech());
+
+    // reset() drops buffered audio and restarts time.
+    v.push(s.pcm.data(), 40 * Script::F + 7);
+    CHECK(v.in_speech());
+    v.reset();
+    CHECK(!v.in_speech() && v.flush().empty());
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK_THROWS_WITH(v.push(&nan, 1), "non-finite");
+    CHECK_THROWS_WITH(v.push(nullptr, 3), "null");
+    cfg.offset_prob = 0.9f;
+    CHECK_THROWS_WITH(StreamingVadStt([](const std::vector<float>&) { return std::string(); }, Script::score, cfg), "configuration");
+    CHECK_THROWS_WITH(StreamingVadStt([](const std::vector<float>&) { return std::string(); }, StreamingVadStt::ScoreFn{},
+                                      StreamingConfig{}).push(std::vector<float>(512, 0.0f)), "not ready");
+}
+
+TEST_CASE(streaming_local_agreement) {
+    const std::vector<std::string> hyps = {
+        "the cat",             // nothing to agree with yet
+        "the cat sat on",      // "the cat" agreed
+        "the cat sat in a",    // "the cat sat"
+        "a cat sat in a hat",  // contradicts the stable prefix: it must neither shrink nor change
+        "a cat sat in a hat",  // still contradicts it
+        "the cat sat in a hat",
+        "the cat sat in a hat today", // "the cat sat in a hat"
+        "the cat sat in a hat today.", // final of the first utterance
+        "the dog", "the dog", // second utterance starts over
+        "the dog",
+    };
+    size_t next = 0;
+    StreamingConfig cfg;
+    cfg.partial_interval_frames = 10;
+    StreamingVadStt v([&](const std::vector<float>&) { return hyps.at(next++); }, Script::score, cfg);
+    Script s;
+    s.frames(58, 0.9f); // decodes at 10, 20, ... 70 frames, then closes at 73
+    s.frames(15, 0.0f);
+    s.frames(20, 0.9f);
+    std::vector<SttEvent> ev = v.push(s.pcm);
+    const auto rest = v.flush();
+    ev.insert(ev.end(), rest.begin(), rest.end());
+    CHECK_MSG(next == hyps.size(), "decoded " << next << " times");
+
+    std::vector<std::string> stable;
+    uint64_t rev = 0, t1 = 0;
+    size_t finals = 0;
+    std::string prefix;
+    for (const auto& e : ev) {
+        CHECK(e.rev == rev + 1 && e.t0_ms <= e.t1_ms && e.t1_ms >= t1);
+        rev = e.rev;
+        t1 = e.t1_ms;
+        if (e.type == "stable") {
+            CHECK_MSG(e.text.size() > prefix.size() && e.text.compare(0, prefix.size(), prefix) == 0, "stable prefix " << e.text);
+            prefix = e.text;
+            stable.push_back(e.text);
+        } else if (e.type == "final") {
+            ++finals;
+            prefix.clear();
+        } else {
+            CHECK(e.type == "partial");
+        }
+    }
+    CHECK(finals == 2);
+    CHECK_MSG(stable == (std::vector<std::string>{"the cat", "the cat sat", "the cat sat in a hat", "the dog"}), stable.size());
+    CHECK(ev.back().type == "final" && ev.back().text == "the dog");
+}
+
+TEST_CASE(streaming_rollover_silence_and_config_guards) {
+    // Audit P1-5 repro: partial_interval_frames=5, rollover at 28 s, then 15 quiet frames.
+    // The recognizer always returns non-empty text, so any silence-only partial decode emits an event.
+    StreamingConfig cfg;
+    cfg.partial_interval_frames = 5;
+    StreamingVadStt v([](const std::vector<float>&) { return std::string("alpha beta"); }, Script::score, cfg);
+    Script loud;
+    loud.frames(900, 0.9f);
+    std::vector<SttEvent> ev;
+    bool saw_rollover = false;
+    for (size_t f = 0; f < 900; ++f) {
+        auto e = v.push(loud.pcm.data() + f * Script::F, Script::F);
+        const bool has_final = std::any_of(e.begin(), e.end(), [](const SttEvent& x) { return x.type == "final"; });
+        ev.insert(ev.end(), e.begin(), e.end());
+        if (has_final) {
+            saw_rollover = true;
+            break;
+        }
+    }
+    CHECK(saw_rollover && !ev.empty() && v.in_speech());
+    Script quiet;
+    quiet.frames(15, 0.0f);
+    const auto tail = v.push(quiet.pcm);
+    CHECK_MSG(tail.empty(), "orphaned events after rollover: " << tail.size());
+    CHECK(v.flush().empty() && !v.in_speech());
+
+    // Subtraction-based config validation cannot be bypassed by size_t wrap.
+    StreamingConfig bad;
+    bad.pre_roll_frames = std::numeric_limits<size_t>::max();
+    CHECK_THROWS_WITH(StreamingVadStt([](const std::vector<float>&) { return std::string(); }, Script::score, bad),
+                      "configuration");
+    bad.pre_roll_frames = std::numeric_limits<size_t>::max() - 1;
+    bad.onset_frames = 4;
+    CHECK_THROWS_WITH(StreamingVadStt([](const std::vector<float>&) { return std::string(); }, Script::score, bad),
+                      "configuration");
+}
+
+TEST_CASE(streaming_scorer_and_transcribe_exception_safety) {
+    StreamingConfig cfg;
+    cfg.partial_interval_frames = 0;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float bad : {nan, inf, -inf, 1.25f, -0.25f}) {
+        StreamingVadStt v_bad([](const std::vector<float>&) { return std::string("x"); },
+                              [bad](const float*, size_t) { return bad; }, cfg);
+        bool got_runtime_error = false;
+        try {
+            (void)v_bad.push(std::vector<float>(512, 0.1f));
+        } catch (const std::runtime_error&) {
+            got_runtime_error = true;
+        }
+        CHECK_MSG(got_runtime_error, "expected std::runtime_error for VAD score " << bad);
+    }
+
+    // A scorer error must not lose the pending frame: flush() retries the same frame.
+    int score_calls = 0;
+    StreamingVadStt flaky([](const std::vector<float>&) { return std::string("retried"); },
+                          [&](const float*, size_t) -> float {
+                              if (++score_calls == 1) throw std::runtime_error("scorer boom");
+                              return 0.9f;
+                          }, cfg);
+    bool push_threw = false;
+    try {
+        (void)flaky.push(std::vector<float>(512, 0.5f));
+    } catch (const std::runtime_error&) {
+        push_threw = true;
+    }
+    CHECK(push_threw && score_calls == 1);
+    (void)flaky.flush();
+    CHECK(score_calls == 2);
+
+    // A recognizer error in flush() still resets utterance and VAD state.
+    bool fail_transcribe = true;
+    StreamingVadStt ft([&](const std::vector<float>&) -> std::string {
+        if (fail_transcribe) throw std::runtime_error("transcribe boom");
+        return std::string("clean");
+    }, Script::score, cfg);
+    Script s;
+    s.frames(5, 0.9f);
+    (void)ft.push(s.pcm);
+    CHECK(ft.in_speech());
+    bool flush_threw = false;
+    try {
+        (void)ft.flush();
+    } catch (const std::runtime_error&) {
+        flush_threw = true;
+    }
+    CHECK(flush_threw && !ft.in_speech());
+    fail_transcribe = false;
+    CHECK(ft.flush().empty()); // no leftover audio re-decoded
+
+    Script s2;
+    s2.frames(6, 0.9f);
+    (void)ft.push(s2.pcm);
+    const auto ev = ft.flush();
+    CHECK(ev.size() == 1 && ev[0].type == "final" && ev[0].text == "clean");
+    CHECK(ev[0].t1_ms > ev[0].t0_ms);
+}
+
+TEST_CASE(streaming_flush_and_rollover_exception_safety) {
+    // 1. Scorer exception in flush() with an open utterance and a partial tail must keep both
+    // intact; a retry produces the exact same decode and event times as a clean control stream.
+    StreamingConfig cfg;
+    cfg.partial_interval_frames = 0;
+    bool fail_score = false;
+    std::vector<size_t> flaky_sizes, ctrl_sizes;
+    StreamingVadStt flaky(
+        [&](const std::vector<float>& a) { flaky_sizes.push_back(a.size()); return std::string("ok"); },
+        [&](const float* p, size_t n) -> float {
+            if (fail_score) throw std::runtime_error("scorer boom");
+            return Script::score(p, n);
+        }, cfg);
+    StreamingVadStt ctrl(
+        [&](const std::vector<float>& a) { ctrl_sizes.push_back(a.size()); return std::string("ok"); },
+        Script::score, cfg);
+    Script s;
+    s.frames(20, 0.9f);
+    const std::vector<float> tail(200, 0.5f);
+    (void)flaky.push(s.pcm);
+    (void)flaky.push(tail);
+    (void)ctrl.push(s.pcm);
+    (void)ctrl.push(tail);
+    CHECK(flaky.in_speech());
+    fail_score = true;
+    bool flush_score_threw = false;
+    try { (void)flaky.flush(); } catch (const std::runtime_error&) { flush_score_threw = true; }
+    CHECK(flush_score_threw && flaky.in_speech()); // utterance was NOT discarded
+    fail_score = false;
+    const auto ev_retry = flaky.flush();
+    const auto ev_ctrl = ctrl.flush();
+    CHECK(!flaky.in_speech() && ev_retry.size() == 1 && ev_ctrl.size() == 1);
+    CHECK_MSG(flaky_sizes == ctrl_sizes && ev_retry[0].t0_ms == ev_ctrl[0].t0_ms &&
+                  ev_retry[0].t1_ms == ev_ctrl[0].t1_ms && ev_retry[0].text == ev_ctrl[0].text,
+              "retried flush lost speech: " << flaky_sizes.size() << " vs " << ctrl_sizes.size());
+
+    // 2. Overhang finalize() recognizer exception: end_utterance() still runs via RAII guard.
+    StreamingConfig ocfg = cfg;
+    ocfg.overhang_frames = 3;
+    bool fail_transcribe = true;
+    std::vector<size_t> osizes;
+    StreamingVadStt ov([&](const std::vector<float>& a) -> std::string {
+        if (fail_transcribe) throw std::runtime_error("transcribe boom");
+        osizes.push_back(a.size());
+        return std::string("ok");
+    }, Script::score, ocfg);
+    Script os;
+    os.frames(12, 0.9f);
+    (void)ov.push(os.pcm);
+    CHECK(ov.in_speech());
+    Script quiet;
+    quiet.frames(3, 0.0f);
+    bool overhang_threw = false;
+    try { (void)ov.push(quiet.pcm); } catch (const std::runtime_error&) { overhang_threw = true; }
+    CHECK(overhang_threw && !ov.in_speech()); // closed by guard despite the throw
+    fail_transcribe = false;
+    osizes.clear();
+    Script next;
+    next.frames(10, 0.9f);
+    (void)ov.push(next.pcm);
+    const auto oev = ov.flush();
+    CHECK_MSG(osizes == (std::vector<size_t>{10 * Script::F}) && oev.size() == 1 && oev[0].type == "final",
+              "overhang throw merged utterances: decoded " << osizes.size() << " utterances");
+
+    // 3. Rollover finalize() recognizer exception: clear_audio() still runs via RAII guard,
+    // so later frames cannot exceed max_utterance_samples or merge with the failed utterance.
+    StreamingConfig rcfg = cfg;
+    rcfg.max_utterance_samples = 16 * Script::F;
+    fail_transcribe = true;
+    std::vector<size_t> rsizes;
+    StreamingVadStt rv([&](const std::vector<float>& a) -> std::string {
+        if (fail_transcribe) throw std::runtime_error("transcribe boom");
+        rsizes.push_back(a.size());
+        return std::string("ok");
+    }, Script::score, rcfg);
+    Script rl;
+    rl.frames(60, 0.9f);
+    bool rollover_threw = false;
+    size_t consumed_frames = 0;
+    for (; consumed_frames < 60; ++consumed_frames) {
+        try {
+            (void)rv.push(rl.pcm.data() + consumed_frames * Script::F, Script::F);
+        } catch (const std::runtime_error&) {
+            rollover_threw = true;
+            ++consumed_frames; // this frame was already appended to audio_ and counted
+            break;
+        }
+    }
+    CHECK(rollover_threw && rv.in_speech());
+    fail_transcribe = false;
+    rsizes.clear();
+    Script post;
+    post.frames(10, 0.9f);
+    (void)rv.push(post.pcm);
+    const auto rev_ev = rv.flush();
+    for (size_t sz : rsizes) CHECK(sz > 0 && sz <= rcfg.max_utterance_samples);
+    CHECK_MSG(rsizes == (std::vector<size_t>{10 * Script::F}) && rev_ev.size() == 1,
+              "rollover throw left stale audio: sizes " << rsizes.size() << " count " << rev_ev.size());
+    CHECK(consumed_frames > 0 && rev_ev[0].t1_ms > rev_ev[0].t0_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Real weights
+// ---------------------------------------------------------------------------
+WhisperSTT& whisper() {
+    static std::unique_ptr<WhisperSTT> m;
+    if (!m) {
+        need_file("whisper-tiny-en/model.safetensors");
+        m = std::make_unique<WhisperSTT>(weights_dir() + "/whisper-tiny-en");
+    }
+    return *m;
+}
+
+// 16 kHz speech from Kokoro, synthesized once per sentence.
+std::vector<float> spoken(const std::string& text) {
+    static std::map<std::string, std::vector<float>> cache;
+    static std::unique_ptr<tts::KokoroTTS> model;
+    static g2p::G2P g;
+    if (!model) {
+        need_file("kokoro-82m/kokoro-v1_0.safetensors");
+        g.load_cmudict(need_file("cmudict/cmudict.dict"));
+        model = std::make_unique<tts::KokoroTTS>(weights_dir() + "/kokoro-82m");
+    }
+    auto& pcm = cache[text];
+    if (pcm.empty()) {
+        const tts::SynthResult r = model->synthesize_text(g, text, "af_heart");
+        pcm = resample_kaiser(r.samples, r.sample_rate, 16000);
+    }
+    return pcm;
+}
+
+// WER for the acceptance limits. Whisper scores "river bank" and "riverbank" almost equally, so the
+// limits ignore compound spelling; the strict figure is always printed next to it.
+double heard_wer(const std::string& reference, const std::string& text) {
+    const double wer = word_error_rate(reference, text, Compounds::joined_or_split);
+    std::cout << "  WER " << wer << " (strict " << word_error_rate(reference, text) << ")\n";
+    return wer;
+}
+
+void report(const char* tag, const Transcript& r) {
+    std::cout << "  " << tag << ": \"" << r.text << "\" " << r.timings.total_ms << " ms, RTF "
+              << r.timings.total_ms / 1000.0 / r.audio_s << "\n";
+}
+
+TEST_CASE(whisper_real_weights_load) {
+    WhisperSTT& stt = whisper();
+    const WhisperConfig& c = stt.config();
+    CHECK(stt.tensors() == 167 && stt.parameters() == 37760256);
+    CHECK(c.d_model == 384 && c.heads == 6 && c.head_dim() == 64 && c.ffn == 1536 && c.vocab == 51864);
+    CHECK(c.encoder_layers == 4 && c.decoder_layers == 4 && c.mel_frames() == 3000 && c.target_positions == 448);
+    CHECK(c.sot == 50257 && c.eot == 50256 && c.no_timestamps == 50362);
+    CHECK(c.max_initial_timestamp_index == 50);
+    CHECK(c.suppress.size() == 90 && c.begin_suppress == (std::vector<int>{220, 50256}));
+}
+
+TEST_CASE(kokoro_to_whisper_round_trip) {
+    const Transcript p = whisper().transcribe(spoken(kPangram));
+    report("pangram", p);
+    const double wp = heard_wer(kPangram, p.text);
+    const double strict_p = word_error_rate(kPangram, p.text);
+    CHECK_MSG(wp == 0.0 && strict_p <= 0.20, p.text << " strict " << strict_p);
+    const Transcript d = whisper().transcribe(spoken(kDefaultText));
+    report("default", d);
+    const double wd = heard_wer(kDefaultText, d.text);
+    const double strict_d = word_error_rate(kDefaultText, d.text);
+    CHECK_MSG(wd == 0.0 && strict_d == 0.0, d.text << " strict " << strict_d);
+    CHECK(d.segments.size() == 1 && d.segments[0].id == 0 && d.segments[0].text == d.text);
+    CHECK(d.segments[0].start_s == 0.0 && std::fabs(d.segments[0].end_s - d.audio_s) < 1e-9);
+}
+
+TEST_CASE(whisper_is_deterministic_and_thread_count_invariant) {
+    const std::vector<float> pcm = spoken(kPangram);
+    WhisperSTT& m = whisper();
+    WhisperSTT three(weights_dir() + "/whisper-tiny-en", WhisperOptions{3});
+    ThreadPool a(16), b(3);
+    const Mat mel = m.frontend()(a, pcm.data(), pcm.size(), 3000);
+    CHECK(same_bits(mel, three.frontend()(b, pcm.data(), pcm.size(), 3000)));
+    const Mat enc = m.run_locked([&](WhisperModel& w) { return w.encode(mel); });
+    CHECK(same_bits(enc, m.run_locked([&](WhisperModel& w) { return w.encode(mel); })) &&
+          same_bits(enc, three.run_locked([&](WhisperModel& w) { return w.encode(mel); })));
+    const auto logits = [&](WhisperSTT& s) {
+        return s.run_locked([&](WhisperModel& w) {
+            auto st = w.start(enc);
+            std::vector<float> all, lg(w.config().vocab);
+            for (int id : {50257, 50362, 383}) {
+                w.step(st, id, lg.data(), lg.size());
+                all.insert(all.end(), lg.begin(), lg.end());
+            }
+            return all;
+        });
+    };
+    const auto first = logits(m);
+    CHECK(all_finite(first));
+    CHECK(first == logits(m) && first == logits(three));
+    CHECK(m.transcribe(pcm).tokens == three.transcribe(pcm).tokens);
+}
+
+TEST_CASE(whisper_concurrent_transcribe_and_locked_model) {
+    WhisperSTT& m = whisper();
+    // Lock-free metadata access must not re-acquire mu_ inside run_locked() (nonrecursive mutex).
+    m.run_locked([&](WhisperModel& w) {
+        CHECK(m.tensors() == w.tensors() && m.parameters() == w.parameters());
+    });
+    std::vector<float> pcm = spoken(kPangram);
+    pcm.resize(32000); // 2 s slice keeps the concurrent test fast
+    ThreadPool mel_pool(2);
+    const Mat mel = m.frontend()(mel_pool, pcm.data(), pcm.size(), 3000);
+    std::atomic<bool> start{false}, ok{true};
+    std::atomic<int> transcribes_done{0}, model_calls_done{0};
+
+    std::thread t1([&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        try {
+            for (int i = 0; i < 3; ++i) {
+                const Transcript r = m.transcribe(pcm);
+                if (r.text.empty() || !std::isfinite(r.audio_s)) ok.store(false, std::memory_order_relaxed);
+                ++transcribes_done;
+            }
+        } catch (...) {
+            ok.store(false, std::memory_order_relaxed);
+        }
+    });
+    std::thread t2([&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        try {
+            for (int i = 0; i < 4; ++i) {
+                m.run_locked([&](WhisperModel& w) {
+                    const Mat enc = w.encode(mel);
+                    auto st = w.start(enc);
+                    std::vector<float> lg(w.config().vocab);
+                    w.step(st, w.config().sot, lg.data(), lg.size());
+                    w.step(st, w.config().no_timestamps, lg.data(), lg.size());
+                    if (!all_finite(lg)) ok.store(false, std::memory_order_relaxed);
+                });
+                ++model_calls_done;
+            }
+        } catch (...) {
+            ok.store(false, std::memory_order_relaxed);
+        }
+    });
+    start.store(true, std::memory_order_release);
+    t1.join();
+    t2.join();
+    CHECK(ok.load() && transcribes_done == 3 && model_calls_done == 4);
+}
+
+TEST_CASE(whisper_edge_inputs) {
+    WhisperSTT& m = whisper();
+    CHECK_THROWS_WITH(m.transcribe(std::vector<float>{}), "empty");
+    CHECK_THROWS_WITH(m.transcribe({}), "empty");
+    const Transcript quiet = m.transcribe(std::vector<float>(32000, 0.0f));
+    CHECK(quiet.text.empty() && quiet.segments.empty() && quiet.audio_s == 2.0);
+    CHECK_THROWS_WITH(m.transcribe({0.0f, std::numeric_limits<float>::infinity()}), "non-finite");
+    CHECK_THROWS_WITH(m.transcribe({0.0f, std::numeric_limits<float>::quiet_NaN()}), "non-finite");
+    CHECK(std::isfinite(m.transcribe(std::vector<float>(1, 0.5f)).timings.total_ms));
+}
+
+TEST_CASE(whisper_long_audio_and_timestamps) {
+    // Sentences with half-second pauses, a little over 50 s in total: two windows.
+    std::vector<float> pcm;
+    std::string reference;
+    for (size_t i = 0; pcm.size() < 50 * 16000; ++i) {
+        const char* text = i % 2 ? kPangram : "We walked along the quiet beach and watched the sun go down.";
+        const std::vector<float> s = spoken(text);
+        pcm.insert(pcm.end(), s.begin(), s.end());
+        pcm.insert(pcm.end(), 8000, 0.0f);
+        reference += std::string(text) + " ";
+    }
+    const Transcript r = whisper().transcribe(pcm);
+    const double wer = heard_wer(reference, r.text);
+    std::cout << "  " << r.audio_s << " s in " << r.segments.size() << " windows, "
+              << r.timings.total_ms << " ms\n";
+    CHECK(r.segments.size() == 2 && r.segments[0].end_s == r.segments[1].start_s && r.segments[1].id == 1);
+    CHECK(r.segments[0].end_s <= 30.0 && r.segments[0].end_s >= 27.0);
+    CHECK_MSG(wer <= 0.15 && word_error_rate(reference, r.text) <= 0.15, r.text);
+
+    TranscribeOptions opt;
+    opt.return_timestamps = true;
+    const Transcript t = whisper().transcribe(pcm, opt);
+    const double wer_ts = heard_wer(reference, t.text);
+    std::cout << "  with timestamps: " << t.segments.size() << " segments\n";
+    CHECK(t.segments.size() > 2);
+    double prev = 0.0;
+    for (size_t i = 0; i < t.segments.size(); ++i) {
+        const Segment& s = t.segments[i];
+        CHECK(s.id == i && s.start_s >= prev && s.end_s >= s.start_s && s.end_s <= t.audio_s && !s.text.empty());
+        prev = s.end_s;
+    }
+    CHECK_MSG(wer_ts <= 0.15 && word_error_rate(reference, t.text) <= 0.20, t.text);
+}
+
+TEST_CASE(streaming_real_weights_round_trip) {
+    vad::SileroV5Runner silero;
+    silero.load(need_file("silero-vad-v5/silero_vad_16k.safetensors"));
+    std::vector<float> pcm(12800, 0.0f); // 0.8 s of silence, two sentences 1 s apart, 1 s of silence
+    for (const char* text : {kDefaultText, kPangram}) {
+        const std::vector<float> s = spoken(text);
+        pcm.insert(pcm.end(), s.begin(), s.end());
+        pcm.insert(pcm.end(), 16000, 0.0f);
+    }
+    StreamingVadStt v(whisper(), silero);
+    std::vector<SttEvent> ev;
+    for (size_t i = 0; i < pcm.size(); i += 1600) {
+        const auto e = v.push(pcm.data() + i, std::min<size_t>(1600, pcm.size() - i));
+        ev.insert(ev.end(), e.begin(), e.end());
+    }
+    const auto rest = v.flush();
+    ev.insert(ev.end(), rest.begin(), rest.end());
+    std::string text, stable;
+    size_t finals = 0, partials = 0, stables = 0;
+    uint64_t rev = 0;
+    for (const auto& e : ev) {
+        CHECK(e.rev > rev && e.t0_ms <= e.t1_ms && e.t1_ms <= pcm.size() / 16);
+        rev = e.rev;
+        if (e.type == "partial") ++partials;
+        if (e.type == "stable") {
+            ++stables;
+            CHECK(e.text.size() > stable.size());
+            CHECK(e.text.compare(0, stable.size(), stable) == 0);
+            stable = e.text;
+        }
+        if (e.type == "final") {
+            ++finals;
+            stable.clear();
+            text += e.text + " ";
+            std::cout << "  final [" << e.t0_ms << ", " << e.t1_ms << "] ms: " << e.text << "\n";
+        }
+    }
+    const double wer = heard_wer(std::string(kDefaultText) + " " + kPangram, text);
+    std::cout << "  " << partials << " partial, " << stables << " stable, " << finals << " final\n";
+    CHECK(finals == 2 && partials >= 4 && stables >= 2);
+    const double strict_wer = word_error_rate(std::string(kDefaultText) + " " + kPangram, text);
+    CHECK_MSG(wer == 0.0 && strict_wer == 0.0, text << " strict " << strict_wer);
+}
+
+} // namespace
+
+int main() {
+    std::cout << "Running " << registry().size() << " Arcane Voice P2E tests (AVX2 runtime="
+              << (simd::has_avx2_fma_f16c() ? "yes" : "no") << ")\n";
+    size_t passed = 0, failed = 0, skipped = 0;
+    for (const auto& t : registry()) {
+        try {
+            t.fn();
+            ++passed;
+            std::cout << "[PASS] " << t.name << "\n";
+        } catch (const Skip& e) {
+            ++skipped;
+            std::cout << "[SKIPPED] " << t.name << ": " << e.what() << "\n";
+        } catch (const std::exception& e) {
+            ++failed;
+            std::cout << "[FAIL] " << t.name << ": " << e.what() << "\n";
+        }
+        std::cout.flush();
+    }
+    std::cout << "Summary: " << passed << " passed, " << failed << " failed, " << skipped << " skipped, "
+              << registry().size() << " total; " << g_checks << " checks\n";
+    return failed == 0 ? 0 : 1;
+}

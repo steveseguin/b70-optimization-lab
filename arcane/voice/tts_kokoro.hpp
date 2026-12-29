@@ -205,9 +205,26 @@ public:
         }
     }
 
+    Mat(Mat&& other) noexcept
+        : c_(std::exchange(other.c_, 0)),
+          t_(std::exchange(other.t_, 0)),
+          stride_(std::exchange(other.stride_, 0)),
+          buf_(std::move(other.buf_)) {}
+    Mat& operator=(Mat&& other) noexcept {
+        if (this != &other) {
+            c_ = std::exchange(other.c_, 0);
+            t_ = std::exchange(other.t_, 0);
+            stride_ = std::exchange(other.stride_, 0);
+            buf_ = std::move(other.buf_);
+        }
+        return *this;
+    }
+
     size_t channels() const noexcept { return c_; }
     size_t length() const noexcept { return t_; }
     size_t stride() const noexcept { return stride_; }
+    float* data() noexcept { return buf_.get(); }
+    const float* data() const noexcept { return buf_.get(); }
     float* row(size_t c) noexcept { return buf_.get() + c * stride_ + kLeft; }
     const float* row(size_t c) const noexcept { return buf_.get() + c * stride_ + kLeft; }
 

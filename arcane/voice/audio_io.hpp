@@ -16,6 +16,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <vector>
 
@@ -64,21 +65,39 @@ inline void write_bytes(std::ostream& os, const uint8_t* p, size_t n) {
     if (!os) throw std::runtime_error("WAV write failed (I/O error)");
 }
 
-} // namespace audio_detail
+// Seekable read-only stream buffer over caller-owned bytes (no copy).
+class MemoryStreamBuf : public std::streambuf {
+public:
+    MemoryStreamBuf(const uint8_t* data, size_t n) {
+        if (data == nullptr && n > 0) throw std::invalid_argument("MemoryStreamBuf: null data with n > 0");
+        if (n > static_cast<size_t>(std::numeric_limits<std::streamoff>::max())) {
+            throw std::invalid_argument("MemoryStreamBuf: size exceeds streamoff range");
+        }
+        static char empty_char = 0;
+        char* p = data ? const_cast<char*>(reinterpret_cast<const char*>(data)) : &empty_char;
+        setg(p, p, p + n);
+    }
 
-// Reads a RIFF/WAVE file and downmixes to mono F32.
-// Throws std::runtime_error on malformed headers, inconsistent chunk sizes,
-// unsupported formats, truncation, or duration exceeding max_duration_sec.
-inline WavData read_wav(const std::string& path, double max_duration_sec = 7200.0) {
+protected:
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which) override {
+        if (!(which & std::ios_base::in)) return pos_type(off_type(-1));
+        const off_type size = egptr() - eback();
+        const off_type base = dir == std::ios_base::beg ? 0 : dir == std::ios_base::end ? size : gptr() - eback();
+        if (off < -base || off > size - base) return pos_type(off_type(-1));
+        setg(eback(), eback() + base + off, egptr());
+        return pos_type(base + off);
+    }
+    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override {
+        return seekoff(off_type(pos), std::ios_base::beg, which);
+    }
+};
+
+// Parses a RIFF/WAVE stream positioned at its first byte (shared by read_wav and read_wav_bytes).
+inline WavData parse_wav(std::istream& f, uint64_t file_size, double max_duration_sec) {
     if (!(max_duration_sec > 0.0)) {
         throw std::invalid_argument("read_wav: max_duration_sec must be > 0");
     }
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) throw std::runtime_error("WAV open failed: " + path);
-    const std::streamsize end_pos = f.tellg();
-    if (end_pos < 12) throw std::runtime_error("WAV too small for RIFF header");
-    const uint64_t file_size = static_cast<uint64_t>(end_pos);
-    f.seekg(0, std::ios::beg);
+    if (file_size < 12) throw std::runtime_error("WAV too small for RIFF header");
 
     uint8_t hdr[12];
     if (!audio_detail::read_exact(f, hdr, 12)) throw std::runtime_error("WAV truncated RIFF header");
@@ -87,6 +106,9 @@ inline WavData read_wav(const std::string& path, double max_duration_sec = 7200.
     }
     const uint32_t riff_size = audio_detail::rd_u32(hdr + 4);
     if (riff_size < 4) throw std::runtime_error("WAV invalid RIFF size");
+    if (8ull + static_cast<uint64_t>(riff_size) > file_size) {
+        throw std::runtime_error("WAV truncated RIFF: declared RIFF size exceeds available bytes");
+    }
     const uint64_t limit = std::min<uint64_t>(file_size, 8ull + static_cast<uint64_t>(riff_size));
 
     bool have_fmt = false;
@@ -244,6 +266,36 @@ inline WavData read_wav(const std::string& path, double max_duration_sec = 7200.
     return out;
 }
 
+} // namespace audio_detail
+
+// Reads a RIFF/WAVE file and downmixes to mono F32.
+// Throws std::runtime_error on malformed headers, inconsistent chunk sizes,
+// unsupported formats, truncation, or duration exceeding max_duration_sec.
+inline WavData read_wav(const std::string& path, double max_duration_sec = 7200.0) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("WAV open failed: " + path);
+    const std::streamsize end_pos = f.tellg();
+    if (end_pos < 0) throw std::runtime_error("WAV size query failed: " + path);
+    f.seekg(0, std::ios::beg);
+    return audio_detail::parse_wav(f, static_cast<uint64_t>(end_pos), max_duration_sec);
+}
+
+// Same as read_wav for a complete WAV image in memory (e.g. an HTTP upload).
+inline WavData read_wav_bytes(const uint8_t* data, size_t n, double max_duration_sec = 7200.0) {
+    if (data == nullptr && n > 0) throw std::invalid_argument("read_wav_bytes: null data with n > 0");
+    if (n > static_cast<size_t>(std::numeric_limits<std::streamoff>::max()) ||
+        n > static_cast<size_t>(std::numeric_limits<std::streamsize>::max())) {
+        throw std::invalid_argument("read_wav_bytes: size exceeds stream range");
+    }
+    audio_detail::MemoryStreamBuf buf(data, n);
+    std::istream is(&buf);
+    return audio_detail::parse_wav(is, n, max_duration_sec);
+}
+
+inline WavData read_wav_bytes(const std::vector<uint8_t>& bytes, double max_duration_sec = 7200.0) {
+    return read_wav_bytes(bytes.data(), bytes.size(), max_duration_sec);
+}
+
 inline bool try_read_wav(const std::string& path, WavData& out, std::string* err = nullptr,
                          double max_duration_sec = 7200.0) {
     try {
@@ -257,8 +309,8 @@ inline bool try_read_wav(const std::string& path, WavData& out, std::string* err
 
 namespace audio_detail {
 
-inline void write_wav_header(std::ostream& os, uint16_t format_tag, uint16_t channels,
-                             uint32_t sample_rate, uint16_t bits_per_sample, uint32_t data_bytes) {
+inline std::vector<uint8_t> wav_header(uint16_t format_tag, uint16_t channels, uint32_t sample_rate,
+                                       uint16_t bits_per_sample, uint32_t data_bytes) {
     std::vector<uint8_t> h;
     h.reserve(44);
     const uint16_t block_align = static_cast<uint16_t>(channels * (bits_per_sample / 8));
@@ -276,6 +328,12 @@ inline void write_wav_header(std::ostream& os, uint16_t format_tag, uint16_t cha
     wr_u16(h, bits_per_sample);
     h.insert(h.end(), {'d', 'a', 't', 'a'});
     wr_u32(h, data_bytes);
+    return h;
+}
+
+inline void write_wav_header(std::ostream& os, uint16_t format_tag, uint16_t channels,
+                             uint32_t sample_rate, uint16_t bits_per_sample, uint32_t data_bytes) {
+    const std::vector<uint8_t> h = wav_header(format_tag, channels, sample_rate, bits_per_sample, data_bytes);
     write_bytes(os, h.data(), h.size());
 }
 
@@ -306,7 +364,42 @@ inline float sanitize_for_pcm_write(float s) noexcept {
     return s;
 }
 
+inline void append_pcm16_le(std::vector<uint8_t>& out, const float* samples, size_t n) {
+    for (size_t j = 0; j < n; ++j) {
+        const float c = std::clamp(sanitize_for_pcm_write(samples[j]), -1.0f, 1.0f);
+        const int32_t q = static_cast<int32_t>(std::lrint(static_cast<double>(c) * 32767.0));
+        wr_u16(out, static_cast<uint16_t>(static_cast<int16_t>(q)));
+    }
+}
+
 } // namespace audio_detail
+
+// Headerless little-endian PCM16 (clamped to [-1, 1]; NaN becomes 0).
+inline std::vector<uint8_t> encode_pcm16_le(const float* samples, size_t n) {
+    if (samples == nullptr && n > 0) throw std::invalid_argument("encode_pcm16_le: null samples with n > 0");
+    if (n > std::numeric_limits<size_t>::max() / 2) {
+        throw std::invalid_argument("encode_pcm16_le: sample count too large");
+    }
+    std::vector<uint8_t> out;
+    out.reserve(n * 2);
+    audio_detail::append_pcm16_le(out, samples, n);
+    return out;
+}
+
+inline std::vector<uint8_t> encode_pcm16_le(const std::vector<float>& samples) {
+    return encode_pcm16_le(samples.data(), samples.size());
+}
+
+// Complete PCM16 WAV image in memory; byte-identical to the file write_wav_pcm16 produces.
+inline std::vector<uint8_t> encode_wav_pcm16(const std::vector<float>& samples, uint32_t sample_rate,
+                                             uint16_t channels = 1) {
+    audio_detail::check_wav_write_args(samples, sample_rate, channels, 16);
+    std::vector<uint8_t> out =
+        audio_detail::wav_header(1, channels, sample_rate, 16, static_cast<uint32_t>(samples.size() * 2u));
+    out.reserve(out.size() + samples.size() * 2);
+    audio_detail::append_pcm16_le(out, samples.data(), samples.size());
+    return out;
+}
 
 inline void write_wav_pcm16(const std::string& path, const std::vector<float>& samples,
                             uint32_t sample_rate, uint16_t channels = 1) {
@@ -324,14 +417,7 @@ inline void write_wav_pcm16(const std::string& path, const std::vector<float>& s
     while (i < samples.size()) {
         const size_t n = std::min<size_t>(samples.size() - i, 65536);
         packed.clear();
-        packed.resize(n * 2);
-        for (size_t j = 0; j < n; ++j) {
-            const float c = std::clamp(audio_detail::sanitize_for_pcm_write(samples[i + j]), -1.0f, 1.0f);
-            const int32_t q = static_cast<int32_t>(std::lrint(static_cast<double>(c) * 32767.0));
-            const uint16_t u = static_cast<uint16_t>(static_cast<int16_t>(q));
-            packed[2 * j] = static_cast<uint8_t>(u & 0xFFu);
-            packed[2 * j + 1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
-        }
+        audio_detail::append_pcm16_le(packed, samples.data() + i, n);
         audio_detail::write_bytes(f, packed.data(), packed.size());
         i += n;
     }

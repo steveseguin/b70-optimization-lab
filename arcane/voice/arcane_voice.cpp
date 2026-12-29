@@ -1,5 +1,5 @@
 // arcane/voice/arcane_voice.cpp
-// Standalone Arcane Voice CLI: G2P, Silero VAD v6.3 and Kokoro-82M TTS on the CPU.
+// Standalone Arcane Voice CLI: G2P, Silero VAD v6.3, Kokoro-82M TTS and Whisper-tiny.en STT on the CPU.
 // Build: g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/voice/arcane_voice.cpp -o arcane_voice -pthread
 // (AVX2 kernels use per-function target attributes + runtime CPUID dispatch; or use CMakeLists.txt).
 
@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -18,6 +19,7 @@
 
 #include "audio_io.hpp"
 #include "g2p_en.hpp"
+#include "stt_whisper.hpp"
 #include "tts_kokoro.hpp"
 #include "vad_silero.hpp"
 
@@ -27,13 +29,14 @@ using namespace arcane::voice;
 using Clock = std::chrono::steady_clock;
 
 constexpr const char* kDefaultText = "Hello world, this is Arcane Voice running completely bare metal.";
+constexpr const char* kPangram = "The quick brown fox jumps over the lazy dog near the river bank.";
 
 struct UsageError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
 struct Args {
-    bool vad = false, g2p = false, tts = false, verify = false;
+    bool vad = false, g2p = false, tts = false, stt = false, verify = false;
     std::string text, in, out, dict;
     std::string voice = "af_heart";
     std::string weights_dir = "/mnt/raid-models/models/voice";
@@ -45,15 +48,16 @@ struct Args {
 
 void print_usage(std::FILE* f) {
     std::fputs(
-        "arcane-voice: CPU voice activity detection and text-to-speech\n\n"
+        "arcane-voice: CPU voice activity detection, text-to-speech and speech-to-text\n\n"
         "Modes (one or more):\n"
         "  --vad                 Silero VAD v6.3 over --in FILE.wav (without --in: built-in test signal)\n"
         "  --g2p                 print normalized text, IPA and Kokoro token ids for --text\n"
         "  --tts                 synthesize --text to --out as 24 kHz PCM16 WAV\n"
+        "  --stt                 transcribe --in FILE.wav (English); with --text, also report the word error rate\n"
         "  --verify              check the staged weights end to end; exit status 1 on failure\n\n"
         "Options:\n"
         "  --text STRING         input text\n"
-        "  --in FILE.wav         input audio for --vad (any rate; resampled to 16 kHz)\n"
+        "  --in FILE.wav         input audio for --vad and --stt (any rate; resampled to 16 kHz)\n"
         "  --out FILE.wav        output audio for --tts\n"
         "  --voice NAME          af_heart (default), af_bella, am_adam\n"
         "  --speed X             0.25 to 4.0, default 1.0\n"
@@ -61,7 +65,7 @@ void print_usage(std::FILE* f) {
         "  --dict FILE.tsv       custom pronunciations (word<TAB>ARPAbet or IPA)\n"
         "  --threads N           default: half the logical CPUs, up to 16\n"
         "  --seed N              excitation noise seed, default 0\n"
-        "  --repeat N            synthesize N times and report every run\n",
+        "  --repeat N            run --tts / --stt N times and report every run\n",
         f);
 }
 
@@ -82,12 +86,14 @@ Args parse_args(int argc, char** argv) {
         const size_t eq = raw.find('=');
         const std::string_view name = raw.substr(0, eq);
         const bool has_inline = eq != std::string_view::npos;
-        const bool is_flag = name == "--vad" || name == "--g2p" || name == "--tts" || name == "--verify";
+        const bool is_flag = name == "--vad" || name == "--g2p" || name == "--tts" || name == "--stt" ||
+                             name == "--verify";
         if (is_flag) {
             if (has_inline) throw UsageError(std::string(name) + " does not take a value");
             if (name == "--vad") a.vad = true;
             else if (name == "--g2p") a.g2p = true;
             else if (name == "--tts") a.tts = true;
+            else if (name == "--stt") a.stt = true;
             else a.verify = true;
             continue;
         }
@@ -105,7 +111,10 @@ Args parse_args(int argc, char** argv) {
             return std::string(next);
         };
         if (name == "--text") a.text = value();
-        else if (name == "--in") a.in = value();
+        else if (name == "--in") {
+            a.in = value();
+            if (a.in.empty()) throw UsageError("--in: empty path");
+        }
         else if (name == "--out") a.out = value();
         else if (name == "--voice") a.voice = value();
         else if (name == "--weights-dir") a.weights_dir = value();
@@ -116,12 +125,42 @@ Args parse_args(int argc, char** argv) {
         else if (name == "--repeat") a.repeat = parse_number<size_t>(name, value());
         else throw UsageError("unknown option '" + std::string(name) + "'");
     }
-    if (!(a.vad || a.g2p || a.tts || a.verify)) throw UsageError("choose --vad, --g2p, --tts or --verify");
+    if (!(a.vad || a.g2p || a.tts || a.stt || a.verify)) throw UsageError("choose --vad, --g2p, --tts, --stt or --verify");
     if (a.tts && a.out.empty()) throw UsageError("--tts needs --out FILE.wav");
     if (a.tts && a.text.empty()) throw UsageError("--tts needs --text");
+    if (a.stt && a.in.empty()) throw UsageError("--stt needs --in FILE.wav");
     if (a.repeat == 0) throw UsageError("--repeat must be at least 1");
     if (a.threads > 256) throw UsageError("--threads must be at most 256");
     if (!(a.speed >= 0.25 && a.speed <= 4.0)) throw UsageError("--speed must be between 0.25 and 4.0");
+    // Combined --tts and --vad/--stt must never truncate the input recording via --out,
+    // and must fail on a missing --in before synthesizing or writing --out.
+    if (a.tts && !a.in.empty() && !a.out.empty()) {
+        std::error_code ec_in, ec_out;
+        const bool in_exists = std::filesystem::exists(a.in, ec_in);
+        if (ec_in && ec_in != std::errc::no_such_file_or_directory) {
+            throw UsageError("cannot check --in path: " + ec_in.message());
+        }
+        if (!in_exists) throw UsageError("--in file does not exist: " + a.in);
+        const bool out_exists = std::filesystem::exists(a.out, ec_out);
+        if (ec_out && ec_out != std::errc::no_such_file_or_directory) {
+            throw UsageError("cannot check --out path: " + ec_out.message());
+        }
+        if (out_exists) {
+            std::error_code ec;
+            const bool same = std::filesystem::equivalent(a.in, a.out, ec);
+            if (ec && ec != std::errc::no_such_file_or_directory) {
+                throw UsageError("cannot compare --in and --out paths: " + ec.message());
+            }
+            if (same) throw UsageError("--out must not be the same file as --in (refusing to overwrite input)");
+        }
+        std::error_code ec_canon_in, ec_canon_out;
+        const std::filesystem::path canon_in = std::filesystem::weakly_canonical(a.in, ec_canon_in);
+        const std::filesystem::path canon_out = std::filesystem::weakly_canonical(a.out, ec_canon_out);
+        if (ec_canon_in || ec_canon_out) throw UsageError("cannot resolve --in and --out paths");
+        if (canon_in == canon_out) {
+            throw UsageError("--out must not be the same file as --in (refusing to overwrite input)");
+        }
+    }
     return a;
 }
 
@@ -167,6 +206,14 @@ std::unique_ptr<tts::KokoroTTS> load_kokoro(const Args& a) {
     std::printf("kokoro: %zu/%zu tensors bound, %zu weight-norm pairs fused, %zu threads, loaded in %.0f ms\n",
                 m->tensors_used(), m->tensors_total(), m->weight_norm_pairs(), m->threads(), ms_since(t0));
     for (const auto& n : m->unused_tensors()) std::printf("kokoro: not used for synthesis: %s\n", n.c_str());
+    return m;
+}
+
+std::unique_ptr<stt::WhisperSTT> load_whisper(const Args& a) {
+    const auto t0 = Clock::now();
+    auto m = std::make_unique<stt::WhisperSTT>(a.weights_dir + "/whisper-tiny-en", stt::WhisperOptions{a.threads});
+    std::printf("whisper: %zu tensors bound, %zu parameters, %zu threads, loaded in %.0f ms\n", m->tensors(),
+                m->parameters(), m->threads(), ms_since(t0));
     return m;
 }
 
@@ -288,9 +335,43 @@ void run_tts(const Args& a, const g2p::G2P& g, tts::KokoroTTS& model) {
                 r.samples.size(), r.sample_rate, r.tokens, l.peak, l.rms, l.bad);
 }
 
-// End-to-end check of the staged weights. Synthesized speech doubles as the VAD's
-// positive sample, so each network is checked against the other.
-bool run_verify(const Args& a, const g2p::G2P& g, tts::KokoroTTS& model) {
+void print_stt_timing(const char* label, const stt::Transcript& r) {
+    const auto& t = r.timings;
+    std::printf("%s: %.1f ms for %.3f s of audio, RTF %.4f (mel %.1f, encoder %.1f, decoder %.1f, %zu tokens)\n", label,
+                t.total_ms, r.audio_s, t.total_ms / 1000.0 / r.audio_s, t.mel_ms, t.encoder_ms, t.decoder_ms,
+                r.tokens.size());
+}
+
+void run_stt(const Args& a, stt::WhisperSTT& model) {
+    const WavData wav = read_wav(a.in);
+    if (wav.samples.empty()) throw std::runtime_error("no audio samples in " + a.in);
+    const auto t0 = Clock::now();
+    const std::vector<float> pcm = resample_kaiser(wav.samples, wav.sample_rate, 16000);
+    if (pcm.empty() || !(static_cast<double>(pcm.size()) / 16000.0 > 0.0)) {
+        throw std::runtime_error("resampled audio is empty (input recording too short): " + a.in);
+    }
+    std::printf("stt: %s: %zu samples @ %u Hz, resampled to 16 kHz in %.1f ms\n", a.in.c_str(), wav.samples.size(),
+                wav.sample_rate, ms_since(t0));
+    stt::Transcript r;
+    for (size_t i = 0; i < a.repeat; ++i) {
+        r = model.transcribe(pcm);
+        if (!(r.audio_s > 0.0) || !std::isfinite(r.audio_s)) {
+            throw std::runtime_error("non-positive STT audio duration");
+        }
+        print_stt_timing(("stt: run " + std::to_string(i + 1)).c_str(), r);
+    }
+    for (const auto& s : r.segments) std::printf("stt: [%7.2f s - %7.2f s] %s\n", s.start_s, s.end_s, s.text.c_str());
+    if (!a.text.empty()) {
+        std::printf("stt: word error rate %.4f strict, %.4f ignoring compound spelling\n",
+                    stt::word_error_rate(a.text, r.text),
+                    stt::word_error_rate(a.text, r.text, stt::Compounds::joined_or_split));
+    }
+    std::printf("text: %s\n", r.text.c_str());
+}
+
+// End-to-end check of the staged weights. Synthesized speech doubles as the positive sample
+// for the VAD and as the reference for Whisper, so the networks are checked against each other.
+bool run_verify(const Args& a, const g2p::G2P& g, tts::KokoroTTS& model, stt::WhisperSTT& whisper) {
     bool all_ok = true;
     auto check = [&](bool ok, const char* what, double value) {
         std::printf("[%s] %s (%.4f)\n", ok ? "PASS" : "FAIL", what, value);
@@ -318,8 +399,28 @@ bool run_verify(const Args& a, const g2p::G2P& g, tts::KokoroTTS& model) {
     check(again.samples == r.samples, "kokoro: repeat run is bit-identical, samples", static_cast<double>(again.samples.size()));
     const ScoreStats speech = stats(score_audio(runner, resample_kaiser(r.samples, r.sample_rate, 16000)));
     check(speech.max > 0.9f && speech.mean > 0.5f, "silero: synthesized speech detected, mean", static_cast<double>(speech.mean));
-    std::printf("kokoro: %.1f ms, RTF %.4f\nverify: %s\n", again.timings.total_ms,
-                again.timings.total_ms / 1000.0 / again.seconds(), all_ok ? "PASS" : "FAIL");
+    std::printf("kokoro: %.1f ms, RTF %.4f\n", again.timings.total_ms, again.timings.total_ms / 1000.0 / again.seconds());
+
+    check(whisper.tensors() == 167 && whisper.parameters() == 37760256,
+          "whisper: all 167 tensors bound, 37760256 parameters", static_cast<double>(whisper.tensors()));
+    for (const auto& [text, limit] : {std::pair{kDefaultText, 0.25}, std::pair{kPangram, 0.15}}) {
+        const bool reuse_default = std::string_view(text) == kDefaultText;
+        const tts::SynthResult extra = reuse_default ? tts::SynthResult{} : model.synthesize_text(g, text, a.voice);
+        const auto& spoken = reuse_default ? r : extra;
+        const std::vector<float> pcm = resample_kaiser(spoken.samples, spoken.sample_rate, 16000);
+        const stt::Transcript heard = whisper.transcribe(pcm);
+        // Whisper writes "riverbank" where the pangram has "river bank"; that is not a hearing error.
+        const double wer = stt::word_error_rate(text, heard.text, stt::Compounds::joined_or_split);
+        std::printf("round trip: said  \"%s\"\nround trip: heard \"%s\"\n", text, heard.text.c_str());
+        std::printf("round trip: word error rate %.4f strict, %.4f ignoring compound spelling\n",
+                    stt::word_error_rate(text, heard.text), wer);
+        print_stt_timing("whisper", heard);
+        check(wer <= limit, limit > 0.2 ? "round trip: WER ignoring compound spelling at most 0.25"
+                                        : "round trip: WER ignoring compound spelling at most 0.15", wer);
+        check(whisper.transcribe(pcm).tokens == heard.tokens, "whisper: repeat run gives identical tokens, count",
+              static_cast<double>(heard.tokens.size()));
+    }
+    std::printf("verify: %s\n", all_ok ? "PASS" : "FAIL");
     return all_ok;
 }
 
@@ -339,7 +440,10 @@ int main(int argc, char** argv) {
         if (a.g2p) run_g2p(a, g);
         if (a.vad) run_vad(a);
         if (a.tts) run_tts(a, g, *model);
-        if (a.verify && !run_verify(a, g, *model)) return 1;
+        std::unique_ptr<stt::WhisperSTT> whisper;
+        if (a.stt || a.verify) whisper = load_whisper(a);
+        if (a.stt) run_stt(a, *whisper);
+        if (a.verify && !run_verify(a, g, *model, *whisper)) return 1;
         return 0;
     } catch (const UsageError& e) {
         std::fprintf(stderr, "arcane-voice: %s\n\n", e.what());
