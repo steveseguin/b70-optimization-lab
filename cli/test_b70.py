@@ -4434,6 +4434,149 @@ class TestLfm2VlVision(unittest.TestCase):
         self.assertEqual(files["vision"], "mmproj-LFM2-VL-1.6B-F16.gguf")
 
 
+_QWEN4_FT = "DBlaze-FT-Qwen4-35B-A3B"
+_QWEN4_V4 = "DBlaze-V4-Qwen4-35B-A3B"
+_QWEN4_RA = "Qwen4-35B-A3B-Dflash2"
+
+
+def _qwen4_drafter(path: Path) -> Path:
+    path.mkdir(parents=True)
+    cfg = json.dumps({
+        "architectures": ["DFlash2DraftModel"],
+        "block_size": 8,
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "vocab_size": 248320,
+        "sliding_window": 2048,
+        "dflash_config": {
+            "target_layer_ids": [19, 23, 27, 31, 35],
+            "mask_token_id": 248077,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+        },
+    })
+    (path / "config.json").write_text(cfg, encoding="utf-8")
+    (path / "model.safetensors").write_bytes(b"weights")
+    return path
+
+
+class TestQwen4DFlashSelection(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.models = root / "models"
+        self.global_root = root / "other"
+        self.xe = self.models / "Qwen4-35B-A3B-XeBit4"
+        self.xe.mkdir(parents=True)
+        (self.xe / "config.json").write_text(json.dumps({"model_type": "qwen4exp"}))
+        (self.xe / "model.safetensors").write_bytes(b"weights")
+        self.gguf = _make_synthetic_gguf(self.models / "target.gguf", "qwen4exp", "Qwen4")
+        (root / "serve").mkdir()
+        (root / "serve/universal_server.py").write_text('ap.add_argument("--dflash")')
+        stack.enter_context(mock.patch.dict(os.environ, {"B70_HOME": str(root)}))
+        stack.enter_context(mock.patch.object(planner, "get_model_search_dirs", return_value=[self.global_root]))
+        stack.enter_context(mock.patch.object(planner, "_universal_bundle", return_value=root))
+        stack.enter_context(mock.patch.object(planner, "detect_intel_gpus", return_value=[]))
+        stack.enter_context(mock.patch.object(planner, "build_sycl_env", return_value={}))
+
+    def assert_drafter(self, entry, expected, selection=None):
+        if selection is None:
+            path = str(expected) if expected else None
+            self.assertEqual(entry.drafter_path, path)
+            self.assertEqual(planner._info_drafter(entry, entry.engine, {})["path"], path)
+        plan = planner.build_launch_plan(entry, planner.LaunchOptions(dflash=selection), free_cards=[0])
+        if expected is None:
+            self.assertNotIn("--dflash", plan.command)
+        else:
+            self.assertEqual(plan.command.count("--dflash"), 1)
+            self.assertEqual(plan.command[plan.command.index("--dflash") + 1], str(expected))
+            for label in (plan.topology_label, plan.fidelity_badge):
+                self.assertIn(f"dflash2={expected.name}", label)
+
+    def test_auto_by_target_and_installed_drafters(self):
+        _qwen4_drafter(self.models / _QWEN4_V4)
+        for install, xe, gguf in ((None, None, None), (_QWEN4_RA, _QWEN4_RA, _QWEN4_RA),
+                                  (_QWEN4_FT, _QWEN4_FT, _QWEN4_RA)):
+            if install:
+                _qwen4_drafter(self.models / install)
+            for target, expected in ((self.xe, xe), (self.gguf, gguf)):
+                with self.subTest(install=install, target=target):
+                    self.assert_drafter(catalog.resolve_model(str(target)), self.models / expected if expected else None)
+
+    def test_named_drafters_global_then_sibling_and_direct_paths(self):
+        for root in (self.global_root / "nested", self.models):
+            ft = _qwen4_drafter(root / _QWEN4_FT)
+            v4 = _qwen4_drafter(root / _QWEN4_V4)
+            ra = _qwen4_drafter(root / _QWEN4_RA)
+            entry = catalog.resolve_model(str(self.gguf))
+            for key, expected in (("dblaze-v4", v4), ("dblaze_v4", v4), ("dblaze", ft), ("radixark", ra),
+                                  (str(v4), v4), (os.path.relpath(v4), v4)):
+                with self.subTest(root=root, key=key):
+                    self.assert_drafter(entry, expected, key)
+
+    def test_named_drafters_never_fall_back(self):
+        for missing, keys in ((_QWEN4_V4, ("dblaze-v4", "dblaze_v4")), (_QWEN4_FT, ("dblaze",)),
+                              (_QWEN4_RA, ("radixark",))):
+            root = self.models / ("without-" + missing)
+            for name in (_QWEN4_FT, _QWEN4_RA, _QWEN4_V4):
+                if name != missing:
+                    _qwen4_drafter(root / name)
+            target = _make_synthetic_gguf(root / "target.gguf", "qwen4exp", "Qwen4")
+            with mock.patch.object(planner, "get_model_search_dirs", return_value=[root]):
+                for key in keys:
+                    for model in (target, self.xe):
+                        with self.subTest(key=key, model=model), self.assertRaises(FileNotFoundError):
+                            planner.normalize_dflash_dir(key, model)
+
+    def test_v4_name_survives_resolution_error(self):
+        with mock.patch.object(Path, "resolve", side_effect=OSError("unreadable link")):
+            self.assertTrue(catalog.is_qwen4_dblaze_v4_dir(_QWEN4_V4))
+            self.assertFalse(catalog.is_qwen4_dblaze_v4_dir(_QWEN4_FT))
+
+    def test_alias_and_resolved_names_both_control_selection(self):
+        for alias, destination in ((_QWEN4_FT, "Qwen4-B-Line-DBlaze-V4"), ("DBlaze_V4-link", "Qwen4-DFlash2"),
+                                   ("neutral", "Qwen4-B_Line_DBlaze_V4")):
+            with self.subTest(alias=alias):
+                real = _qwen4_drafter(self.models.parent / destination)
+                link = self.models / alias
+                link.symlink_to(real, target_is_directory=True)
+                self.assertTrue(catalog.is_qwen4_dblaze_v4_dir(link))
+                self.assertEqual(catalog.find_qwen4_dflash_dirs(self.xe, resolve_paths=False), [])
+                self.assert_drafter(catalog.resolve_model(str(self.gguf)), None)
+                self.assertEqual(planner.normalize_dflash_dir("dblaze-v4", self.xe), str(real))
+                for key in ("dblaze", "radixark"):
+                    with self.assertRaises(FileNotFoundError):
+                        planner.normalize_dflash_dir(key, self.xe)
+                link.unlink()
+
+    def test_resolved_qwen38_and_dblaze_names(self):
+        wrong = _qwen4_drafter(self.models.parent / "Qwen3.8-DFlash2")
+        (self.models / _QWEN4_V4).symlink_to(wrong, target_is_directory=True)
+        with self.assertRaises(FileNotFoundError):
+            planner.normalize_dflash_dir("dblaze-v4", self.xe)
+        ft = _qwen4_drafter(self.models.parent / _QWEN4_FT)
+        (self.models / _QWEN4_RA).symlink_to(ft, target_is_directory=True)
+        self.assertEqual(planner.normalize_dflash_dir("dblaze", self.xe), str(ft))
+        with self.assertRaises(FileNotFoundError):
+            planner.normalize_dflash_dir("radixark", self.xe)
+
+    def test_prefilled_v4_path_still_requires_opt_in(self):
+        v4 = _qwen4_drafter(self.models / _QWEN4_V4)
+        entry = catalog.resolve_model(str(self.xe))
+        entry.drafter_path = str(v4)
+        plan = planner.build_launch_plan(entry, planner.LaunchOptions(), free_cards=[0])
+        self.assertNotIn("--dflash", plan.command)
+        self.assertIsNone(planner._info_drafter(entry, entry.engine, {})["path"])
+        self.assert_drafter(entry, v4, "dblaze-v4")
+
+
 class TestArcaneV21Catalog(unittest.TestCase):
     """Wave-38: v2.6 runtime release pin, muse-glimmer capability gate, and DeepSeek-V4.1-Flash-1214 entries."""
 
@@ -4444,40 +4587,17 @@ class TestArcaneV21Catalog(unittest.TestCase):
         self.assertEqual(spec["hf_repo"], "nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4")
         self.assertEqual(spec["revision"], "99772ed0c7b45cf7c1a4cced3c1a8891c884301b")
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             target = root / "Qwen4-35B-A3B-XeBit4"
             target.mkdir()
-            cfg = json.dumps({
-                "architectures": ["DFlash2DraftModel"],
-                "block_size": 8,
-                "hidden_size": 2048,
-                "intermediate_size": 6144,
-                "num_hidden_layers": 5,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 2,
-                "head_dim": 128,
-                "vocab_size": 248320,
-                "sliding_window": 2048,
-                "dflash_config": {
-                    "target_layer_ids": [19, 23, 27, 31, 35],
-                    "mask_token_id": 248077,
-                    "selector_rank": 256,
-                    "selector_top_k": 16,
-                    "conv_group_size": 16,
-                    "conv_kernel_size": 2,
-                },
-            })
-            for name in ("DBlaze-V4-Qwen4-35B-A3B", "DBlaze-FT-Qwen4-35B-A3B", "Qwen4-35B-A3B-Dflash2"):
-                d = root / name
-                d.mkdir()
-                (d / "config.json").write_text(cfg, encoding="utf-8")
-                (d / "model.safetensors").write_bytes(b"")
-            pref_ft = catalog.find_qwen4_dflash_dirs(target, prefer_dblaze=True, resolve_paths=False)
-            self.assertEqual(Path(pref_ft[0]).name, "DBlaze-FT-Qwen4-35B-A3B")
-            self.assertEqual(Path(pref_ft[1]).name, "DBlaze-V4-Qwen4-35B-A3B")
-            self.assertEqual(Path(pref_ft[2]).name, "Qwen4-35B-A3B-Dflash2")
-            pref_ra = catalog.find_qwen4_dflash_dirs(target, prefer_dblaze=False, resolve_paths=False)
-            self.assertEqual(Path(pref_ra[0]).name, "Qwen4-35B-A3B-Dflash2")
+            for name in (_QWEN4_V4, _QWEN4_FT, _QWEN4_RA):
+                _qwen4_drafter(root / name)
+            ft, v4, ra = (str(root / name) for name in (_QWEN4_FT, _QWEN4_V4, _QWEN4_RA))
+            self.assertEqual(catalog.find_qwen4_dflash_dirs(target, resolve_paths=False), [ft, ra])
+            self.assertEqual(catalog.find_qwen4_dflash_dirs(target, resolve_paths=False, include_optin_v4=True),
+                             [ft, v4, ra])
+            self.assertEqual(catalog.find_qwen4_dflash_dirs(target, prefer_dblaze=False, resolve_paths=False),
+                             [ra, ft])
 
     def test_v21_release_and_dsv41_1214_entries(self):
         self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.7.1-universal")

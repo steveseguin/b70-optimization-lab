@@ -47,7 +47,7 @@ def _entries(doc, kind):
             raise ValueError(f"unknown status on {key}")
         if kind == "oracle":
             errors = []
-            _numerics(entry, {}, False, errors)
+            _numerics(entry, {}, False, errors, registry=True)
             for attr in entry.keys() & set(BOUNDS):
                 number(entry[attr], attr)
             if errors:
@@ -77,7 +77,41 @@ def _walk(value, path="$"):
             yield from _walk(v, f"{path}[{i}]")
 
 
-def _numerics(obj, oracle, top, errors):
+def _waived(obj):
+    if "task_gate_policy" not in obj:
+        return False
+    return obj.get("task_gate_policy") is not None
+
+
+def _lossy_gate(obj, oracle, errors, *, binding, registry):
+    """Check the declaration at G0. Evidence that the gate passed belongs to replay."""
+    if "task_gate_policy" in obj and obj["task_gate_policy"] != "waived_with_rationale":
+        errors.append("invalid task_gate_policy (expected 'waived_with_rationale')")
+    status = obj.get("status", "draft")
+    if status == "stable":
+        if not _string(obj.get("task_gate_id")):
+            errors.append("stable LOSSY requires an explicit task_gate_id")
+        if _waived(obj):
+            errors.append("stable LOSSY cannot waive task_gate_policy")
+        if not registry and (
+            _waived(oracle)
+            or oracle.get("status") != "stable"
+            or not _string(oracle.get("task_gate_id"))
+            or oracle.get("mode", oracle.get("numerics_mode")) != "LOSSY"
+        ):
+            errors.append("stable LOSSY cannot use a waived, non-stable, or ungated oracle")
+    elif status in ("draft", "experimental"):
+        fields = {"task_gate_id", "task_gate_policy"}
+        source = oracle if binding and fields.isdisjoint(obj) else obj
+        # Legacy v0 oracle stubs and their bare references can both omit status.
+        if ((registry or binding) and "status" not in obj and "status" not in oracle
+                and fields.isdisjoint(source)):
+            return
+        if not _string(source.get("task_gate_id")) and source.get("task_gate_policy") != "waived_with_rationale":
+            errors.append(f"{status} LOSSY requires task_gate_id or task_gate_policy=waived_with_rationale")
+
+
+def _numerics(obj, oracle, top, errors, *, registry=False):
     registered_mode = oracle.get("mode", oracle.get("numerics_mode"))
     mode = obj.get("numerics_mode", obj.get("mode", registered_mode))
     if (registered_mode and mode != registered_mode) or obj.get("mode", mode) != mode:
@@ -112,6 +146,8 @@ def _numerics(obj, oracle, top, errors):
                     errors.append(f"missing {k}")
     elif mode in ("BOUNDED", "LOSSY") and False not in labels:
         errors.append(f"{mode} requires lossless or called_lossless=false")
+    if mode == "LOSSY":
+        _lossy_gate(obj, oracle, errors, binding=not top and registered_mode == mode, registry=registry)
 
 
 def _validate(data, layouts, oracles, conformance):

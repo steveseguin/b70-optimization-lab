@@ -51,6 +51,7 @@ from .catalog import (
     find_qwen4_dflash_dirs,
     get_model_search_dirs,
     gguf_prism_quants,
+    is_qwen4_dblaze_v4_dir,
     qwen4_dflash_config_error,
     qwen4_dflash_key,
 )
@@ -335,9 +336,16 @@ def _dsv41_may_stream_1214(
 
 def _named_dflash_dirs(model_path: str | Path | None, key: str) -> Iterator[Path]:
     """Prefer siblings, then check other installations under the configured model roots."""
-    yield from map(Path, find_qwen4_dflash_dirs(model_path, prefer_dblaze=key == "dblaze", resolve_paths=False))
+    yield from map(Path, find_qwen4_dflash_dirs(
+        model_path, prefer_dblaze=key == "dblaze", resolve_paths=False, include_optin_v4=key == "dblaze-v4",
+    ))
     for root in get_model_search_dirs():
         yield from (cfg.parent for cfg in sorted(root.rglob("config.json")))
+
+
+def _auto_qwen4_dflash(path: str | None) -> bool:
+    """Apply the opt-in rule even to pre-populated catalog entries."""
+    return bool(path and not is_qwen4_dblaze_v4_dir(path) and qwen4_dflash_config_error(path) is None)
 
 
 def normalize_dflash_dir(
@@ -357,15 +365,28 @@ def normalize_dflash_dir(
     key = qwen4_dflash_key(raw, allow_cwd_path=allow_cwd_path)
     if key:
         for candidate in _named_dflash_dirs(model_path, key):
-            name = candidate.name.lower()
-            if "qwen38" in name or "qwen3.8" in name:
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError):
                 continue
-            matches = "dblaze" in name if key == "dblaze" else (
-                "dblaze" not in name and ("radixark" in name or name == "dflash2"
-                                          or ("qwen4" in name and "dflash2" in name))
-            )
+            names = (candidate.name.lower(), resolved.name.lower())
+            if any("qwen38" in name or "qwen3.8" in name for name in names):
+                continue
+            v4 = is_qwen4_dblaze_v4_dir(candidate)
+            dblaze = any("dblaze" in name for name in names)
+            if key == "dblaze-v4":
+                matches = v4
+            elif key == "dblaze":
+                matches = dblaze and not v4
+            elif key == "radixark":
+                matches = not v4 and not dblaze and any(
+                    "radixark" in name or name == "dflash2" or ("qwen4" in name and "dflash2" in name)
+                    for name in names
+                )
+            else:
+                continue
             if matches and qwen4_dflash_config_error(candidate) is None:
-                return str(candidate.resolve())
+                return str(resolved)
         raise FileNotFoundError(
             f"No compatible Qwen4 --dflash {key} directory found. Run 'b70 pull <model> --dflash {key}'."
         )
@@ -1821,7 +1842,7 @@ class B70UniversalAdapter:
                 raise ValueError("Installed Arcane bundle does not support --dflash; update the B70 runtime release.")
         elif (arch_low == "qwen4exp" and opts.use_drafter and opts.mtp is None and not opts.mtp_adaptive
               and mtp_weights_path is None and not opts.lookup and eff_slots <= 8
-              and qwen4_dflash_config_error(entry.drafter_path) is None and _server_supports_flag(server_py, "--dflash")):
+              and _auto_qwen4_dflash(entry.drafter_path) and _server_supports_flag(server_py, "--dflash")):
             eff_dflash = entry.drafter_path
         if opts.dflash_spec is not None:
             if eff_dflash is None:
@@ -3085,7 +3106,7 @@ def _info_drafter(entry: ModelEntry, backend: str, dims: dict[str, Any]) -> dict
             else:
                 path = find_dspark_drafter(entry.local_path)
         elif arch == "qwen4exp":
-            if qwen4_dflash_config_error(entry.drafter_path) is None:
+            if _auto_qwen4_dflash(entry.drafter_path):
                 kind, source, path = "DFlash-2", "external", entry.drafter_path
             else:
                 kind, source = "MTP", "automatic"

@@ -49,6 +49,11 @@ jobs:
       - name: Test fresh OpenAI concurrency warmups and cache evidence on CPU (issue 177)
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_bench_openai_concurrency_fresh_177_cpu.py
+      - name: Test Muse benchmark collection and suite accounting on CPU
+        timeout-minutes: 2
+        run: |
+          python3 -B arcane/tests/test_bench_xe_lpg_muse_cpu.py
+          python3 -B arcane/tests/test_bench_muse_suite_cpu.py
       - name: Smoke-test the b70 CLI quick-start installer
         run: python3 -B -m unittest -v cli/test_b70_installer.py
       - name: Test isolated local Arcane archive staging

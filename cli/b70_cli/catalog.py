@@ -1185,10 +1185,23 @@ def qwen4_dflash_config_error(path: str | Path | None) -> str | None:
     return None
 
 
+def is_qwen4_dblaze_v4_dir(path: str | Path) -> bool:
+    """A V4 name on either the link or its target makes this drafter opt-in."""
+    directory = Path(path).expanduser()
+    names = [directory.name.lower()]
+    try:
+        names.append(directory.resolve().name.lower())
+    except (OSError, RuntimeError):
+        pass
+    # These substrings also cover B-Line-DBlaze-V4 and B_Line_DBlaze_V4.
+    return any("dblaze-v4" in name or "dblaze_v4" in name for name in names)
+
+
 def find_qwen4_dflash_dirs(
     model_path: str | Path | None, *, prefer_dblaze: bool = True, resolve_paths: bool = True,
+    include_optin_v4: bool = False,
 ) -> list[str]:
-    """Search beside the target or quant folder, optionally keeping symlink names for selector matching."""
+    """Search beside the target or quant folder. Only an explicit V4 search includes V4."""
     if not model_path:
         return []
     rp = Path(model_path).expanduser().resolve()
@@ -1204,18 +1217,22 @@ def find_qwen4_dflash_dirs(
     for parent in parents:
         try:
             for d in parent.iterdir():
-                name = d.name.lower()
-                if not any(tag in name for tag in ("qwen4", "dflash", "dblaze")) or d == rp:
+                try:
+                    resolved = d.resolve() if d.is_symlink() else d
+                except (OSError, RuntimeError):
                     continue
-                if "qwen38" in name or "qwen3.8" in name:
+                names = (d.name.lower(), resolved.name.lower())
+                if resolved == rp or not any(tag in name for name in names for tag in ("qwen4", "dflash", "dblaze")):
+                    continue
+                if any("qwen38" in name or "qwen3.8" in name for name in names):
+                    continue
+                is_optin_v4 = is_qwen4_dblaze_v4_dir(d)
+                if is_optin_v4 and not include_optin_v4:
                     continue
                 if qwen4_dflash_config_error(d) is None:
-                    resolved = d.resolve()
-                    if resolved != rp:
-                        is_dblaze = "dblaze" in name
-                        is_optin_v4 = "dblaze-v4" in name or "dblaze_v4" in name
-                        matches.append(((is_dblaze != prefer_dblaze), is_optin_v4, name,
-                                        str(resolved if resolve_paths else d)))
+                    is_dblaze = any("dblaze" in name for name in names)
+                    matches.append((is_dblaze != prefer_dblaze, is_optin_v4, names[0],
+                                    str(resolved if resolve_paths else d)))
         except OSError:
             continue
     return list(dict.fromkeys(path for _, _, _, path in sorted(matches)))

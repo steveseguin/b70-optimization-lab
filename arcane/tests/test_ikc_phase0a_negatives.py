@@ -273,6 +273,76 @@ class G0(Fixtures):
                 code, result = self.gate("g0-validate", path)
                 self.assertEqual(code, 0, result)
 
+    def lossy(self, declaration, oracle, *, nested=False, error=None):
+        if nested:
+            path = self.manifest(downstream_compute_oracle_bindings=[dict(declaration, oracle_id="bound")])
+        else:
+            path = self.manifest(numerics_mode="LOSSY", act_dtype="i8", error_bound=.1,
+                                 lossless=False, oracle_id="bound", **declaration)
+        self.put("oracles_v0.json", {"oracles": {"O": {}, "bound": dict(mode="LOSSY", lossless=False, **oracle)}})
+        for args in (("g0-validate", path), ("check", "--static", path)):
+            with self.subTest(command=args[0], declaration=declaration, oracle=oracle):
+                code, result = self.gate(*args)
+                self.assertEqual(code, int(error is not None), result)
+                if error:
+                    self.assertIn(error, "\n".join(result["errors"]))
+
+    def test_stable_lossy_requires_own_gate(self):
+        for fields in ({}, {"task_gate_id": "  "}, {"task_gate_id": 1}):
+            self.lossy(dict(status="stable", **fields), stable_lossy, error="task_gate_id")
+
+    def test_stable_lossy_rejects_waiver(self):
+        for fields in (dict(status="stable"), stable_lossy):
+            self.lossy(dict(fields, task_gate_policy="waived_with_rationale"), stable_lossy,
+                       error="task_gate_policy")
+        for bad_policy in ("microbench_waived", "exempt", "  ", ["waived_with_rationale"], {"waived": True}, True, 1):
+            self.lossy(dict(stable_lossy, task_gate_policy=bad_policy), stable_lossy,
+                       error="task_gate_policy")
+
+    def test_stable_lossy_rejects_experimental_waiver(self):
+        for oracle in (waived_lossy, dict(waived_lossy, task_gate_id="T")):
+            self.lossy(stable_lossy, oracle, error="oracle")
+        self.lossy(stable_lossy, dict(status="experimental"), error="task_gate_id")
+        self.lossy(stable_lossy, dict(status="deprecated", task_gate_id="T"), error="oracle")
+        self.lossy(stable_lossy, {}, error="oracle")
+        self.lossy(stable_lossy, dict(task_gate_id="T"), error="oracle")
+        # Mode-less empty oracle stub referenced by stable LOSSY manifest must fail.
+        path = self.manifest(numerics_mode="LOSSY", act_dtype="i8", error_bound=.1,
+                             lossless=False, oracle_id="stub", **stable_lossy)
+        self.put("oracles_v0.json", {"oracles": {"O": {}, "stub": {"status": "stable", "task_gate_id": "T"}}})
+        for args in (("g0-validate", path), ("check", "--static", path)):
+            code, result = self.gate(*args)
+            self.assertEqual(code, 1, result)
+            self.assertIn("oracle", "\n".join(result["errors"]))
+
+    def test_stable_lossy_registry_declaration(self):
+        self.lossy(stable_lossy, dict(status="stable"), error="task_gate_id")
+        self.lossy(stable_lossy, dict(stable_lossy, task_gate_policy="waived_with_rationale"),
+                   error="task_gate_policy")
+
+    def test_stable_lossy_binding(self):
+        self.lossy(dict(status="stable", mode="LOSSY"), stable_lossy, nested=True,
+                   error="downstream_compute_oracle_bindings[0]")
+        self.lossy(dict(stable_lossy, numerics_mode="LOSSY"), waived_lossy, nested=True,
+                   error="downstream_compute_oracle_bindings[0]")
+        self.lossy(dict(stable_lossy, mode="LOSSY", task_gate_policy="waived_with_rationale"),
+                   stable_lossy, nested=True, error="task_gate_policy")
+        self.lossy(dict(status="stable"), stable_lossy, nested=True, error="task_gate_id")
+
+    def test_nonstable_lossy_needs_gate_or_waiver(self):
+        for fields in ({}, dict(status="draft"), dict(status="experimental")):
+            self.lossy(fields, waived_lossy, error="task_gate_id")
+        self.lossy(dict(status="experimental", task_gate_policy="waived"), waived_lossy,
+                   nested=True, error="task_gate_policy")
+        self.lossy(dict(status="experimental", mode="LOSSY"), {}, nested=True, error="task_gate_id")
+
+    def test_lossy_declarations(self):
+        self.lossy(stable_lossy, stable_lossy)
+        self.lossy(dict(stable_lossy, mode="LOSSY"), stable_lossy, nested=True)
+        self.lossy(waived_lossy, waived_lossy)
+        self.lossy(dict(status="experimental", mode="LOSSY"), waived_lossy, nested=True)
+        self.lossy(dict(waived_lossy, called_lossless=True), waived_lossy, error="lossless")
+
     def test_unmeasured_registered_oracle(self):
         path = self.manifest()
         entry = dict(evidence={"limits": [["declared_limit_unmeasured"]]})
@@ -287,6 +357,8 @@ class G0(Fixtures):
                     self.assertIn("$: unmeasured registered oracle", result["errors"])
 
 
+stable_lossy = dict(status="stable", task_gate_id="T")
+waived_lossy = dict(status="experimental", task_gate_policy="waived_with_rationale")
 bounded = dict(numerics_mode="BOUNDED", task_gate_id="T", rel_l2_bound=.1, max_abs_bound=.2)
 cases(G0, G0.reject, nan=dict(bounded, max_abs_bound=float("nan"), lossless=False),
       infinity=dict(bounded, rel_l2_bound=float("inf"), lossless=False),
