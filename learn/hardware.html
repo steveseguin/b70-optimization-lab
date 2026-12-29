@@ -56,7 +56,7 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 08 <span>/</span> Arcane v1.7a</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 08 <span>/</span> Arcane</p>
   <h1>Choosing hardware for local AI</h1>
   <p>Start with the model, the longest prompt you expect and the number of people who will use it at once. Those choices tell you how much memory to look for and which speed tests matter.</p>
 </div></header>
@@ -96,7 +96,7 @@
 
   <h2 id="pcie">Check the path between cards</h2>
   <p>Tensor parallelism splits work across cards that repeatedly exchange results. Check the motherboard’s lane allocation with all slots occupied. On the lab’s B70s, the GPU endpoint showed <code>2.5 GT/s x1</code> for an internal hop. The <a href="../docs/pcie-topology-and-llm-inference.md">upstream switch and root port</a> showed the actual host connection.</p>
-  <p>For Arcane v1.7a, verify <a href="runtimes.html#rebar">Resizable BAR</a> for each card and check the worker log for <a href="runtimes.html#p2p">direct Level Zero peer access</a>. In automatic mode the runtime can fall back to transfers through host memory. The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A Qwen4 check</a> found identical output with peer access enabled and disabled.</p>
+  <p>Before you run Arcane, verify <a href="runtimes.html#rebar">Resizable BAR</a> for each card and check the worker log for <a href="runtimes.html#p2p">direct Level Zero peer access</a>. In automatic mode the runtime can fall back to transfers through host memory. The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A Qwen4 check</a> found identical output with peer access enabled and disabled.</p>
 
   <h2 id="scaling">What did another B70 change?</h2>
   <p>These are mean single-user decode rates for <strong>Qwen4-35B-A3B XeBit4 with DFlash-2</strong> in the <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">Arcane v1.6 release sweep</a>. Only the card count changes across these three Lossless configurations.</p>

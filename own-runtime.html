@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arcane v2.7 — How the Unified Xe2 Engine Works — neural.download</title>
+<title>Arcane v2.7.1 — How the Unified Xe2 Engine Works — neural.download</title>
 <meta name="description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -17,7 +17,7 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/own-runtime.html">
-<meta property="og:title" content="Arcane v2.7 — How the Unified Xe2 Engine Works — neural.download">
+<meta property="og:title" content="Arcane v2.7.1 — How the Unified Xe2 Engine Works — neural.download">
 <meta property="og:description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
@@ -29,12 +29,12 @@
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/own-runtime.html">
-<meta name="twitter:title" content="Arcane v2.7 — How the Unified Xe2 Engine Works — neural.download">
+<meta name="twitter:title" content="Arcane v2.7.1 — How the Unified Xe2 Engine Works — neural.download">
 <meta name="twitter:description" content="See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding and multimodal support.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","headline":"Arcane v2.7 — How the Unified Xe2 Engine Works","description":"See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding, multimodal support, and Stage 4 Native Video.","url":"https://neural.download/own-runtime.html","dateModified":"2026-12-28","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","Arcane v2.7","b70 CLI","Arcane Desktop","Qwen4-35B-A3B","DeepSeek V4.1 Flash","LTX 2.5","MiniMax-H3"]}
+{"@context":"https://schema.org","@type":"TechArticle","headline":"Arcane v2.7.1 — How the Unified Xe2 Engine Works","description":"See how Arcane, the b70 CLI, and Arcane Desktop fit together on Intel Arc Pro B70. Explore Lossless, Balanced and Speed modes, P2P, paged KV, speculative decoding, multimodal support, and Stage 4 Native Video.","url":"https://neural.download/own-runtime.html","dateModified":"2026-12-28","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["local LLM inference","Intel Arc Pro B70","Arcane v2.7","b70 CLI","Arcane Desktop","Qwen4-35B-A3B","DeepSeek V4.1 Flash","LTX 2.5","MiniMax-H3"]}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Arcane v2.7","item":"https://neural.download/own-runtime.html"}]}
@@ -143,14 +143,14 @@
     <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
   </svg>
   <p class="eyebrow">Intel Arc Pro B70 · Unified Xe2 Engine</p>
-  <h1>Arcane v2.7</h1>
-  <p>One inference engine for Intel Arc GPUs. See how the engine binary, the <code>b70</code> CLI, and the Windows app fit together — without duplicating the model list or benchmark tables.</p>
+  <h1>Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.7.1<!-- ARCANE_LIVE_DATA:END --></h1>
+  <p>One inference engine for Intel Arc GPUs. It runs chat and image models, and makes video with sound. See how the engine, the <code>b70</code> command and the Windows app fit together.</p>
   <div class="run-links">
     <a href="downloads.html">Download &amp; install &rarr;</a>
     <a href="#architecture">How it fits together</a>
     <a href="#modes">Quality modes</a>
     <a href="#b70-universal">Engine features</a>
-    <a href="models/">Browse models</a>
+    <a href="index.html#supported-models">Supported models</a>
   </div>
 </div></header>
 
@@ -273,7 +273,7 @@
     <p>Each model family has its own layer execution plan, sharing one <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">C++20/SYCL/ESIMD runtime</a> and GPU kernel library. All supported models and measured speeds live in one place each so nothing drifts out of sync:</p>
     <div class="callout key">
       <span class="tag">Where to look next</span>
-      <p><strong>Models &amp; card fit:</strong> <a href="models/">Browse the model library →</a><br>
+      <p><strong>Models &amp; card fit:</strong> <a href="index.html#supported-models">See what runs on Arcane →</a><br>
          <strong>Benchmarks &amp; charts:</strong> <a href="downloads.html#release-results">Release tables, lab results &amp; charts →</a></p>
     </div>
     <ul>
@@ -282,6 +282,7 @@
       <li><strong>Unified 2 MiB Paged KV.</strong> The GPU’s hardware MMU maps KV pages on demand as conversations grow (tested up to 262K on 1× Qwen4 and 512K configured on Inkling).</li>
       <li><strong>Direct Level Zero P2P &amp; 3-tier offload.</strong> Cards read peers’ memory directly with fused HC combines, expert-parallel <code>EP=6</code> for DeepSeek-V4.1, and optional VRAM + host-RAM + NVMe <code>O_DIRECT</code> tiering when a model exceeds VRAM.</li>
       <li><strong>Native multimodal.</strong> Xe2 XMX DPAS vision encoder (ViT) for images, 3D M-RoPE for multi-frame video, and optional speech transcription via <code>--audio-helper asr</code> on <code>POST /v1/audio/transcriptions</code>.</li>
+      <li><strong>Video with sound.</strong> Two more programs in the same download make video: <code>arcane_minimax_h3</code> for MiniMax-H3 and <code>arcane_ltx25</code> for LTX 2.5. Start them with <a href="downloads.html#native-video"><code>b70 video</code></a>.</li>
       <li><strong>Standard APIs &amp; built-in UI.</strong> OpenAI, Ollama, and Anthropic-compatible endpoints plus a built-in playground at <code>GET /ui</code> (<code>b70 ui</code>).</li>
     </ul>
   </section>
