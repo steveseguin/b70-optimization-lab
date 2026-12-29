@@ -1,0 +1,348 @@
+{
+  "wave": "Wave-75M1",
+  "stage": "Stage 1 \u2014 Download, Tensor Census & Pinned llama.cpp-omni Oracle",
+  "timestamp_utc": "2026-12-29T23:49:25Z",
+  "models_stamp": "models: opus=W73D2 kimi=W75M1 astra=W74 carbon=W75M1",
+  "playbook": "no-change(MiniCPM-o 5.5 Stage 1 download, header-only census, and external llama.cpp-omni SYCL oracle)",
+  "status": "passed",
+  "total_new_gpu_faults": 0,
+  "host": "steve-TURIND8-2L2T",
+  "card_bdf": "0000:a3:00.0",
+  "hf_source_gguf": "openbmb/MiniCPM-o-5_5-gguf",
+  "hf_source_config": "openbmb/MiniCPM-o-5_5",
+  "license": "Apache-2.0",
+  "local_dir": "/mnt/fast-ai/llm-models/MiniCPM-o-5_5-gguf",
+  "total_bytes": 24663487616,
+  "total_gib": 22.9697,
+  "files": [
+    {
+      "path": "MiniCPM-o-5_5-Q4_K_M.gguf",
+      "bytes": 21166323776,
+      "gib": 19.7127,
+      "lfs_sha256": "20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b",
+      "verified": true
+    },
+    {
+      "path": "vision/MiniCPM-o-5_5-vision-F16.gguf",
+      "bytes": 1106898496,
+      "gib": 1.0309,
+      "lfs_sha256": "f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b",
+      "verified": true
+    },
+    {
+      "path": "audio/MiniCPM-o-5_5-audio-F16.gguf",
+      "bytes": 630791392,
+      "gib": 0.5875,
+      "lfs_sha256": "b7e0f0c105a0acfd4da33c858c50e69a2bb57f68f81d8fdf89f26cd386f45cef",
+      "verified": true
+    },
+    {
+      "path": "tts/MiniCPM-o-5_5-tts-F16.gguf",
+      "bytes": 837197888,
+      "gib": 0.7797,
+      "lfs_sha256": "124ecc2d496e5cd44a694bb47db9fbc2247d73be987e77ce979591f9be03f521",
+      "verified": true
+    },
+    {
+      "path": "tts/MiniCPM-o-5_5-projector-F16.gguf",
+      "bytes": 4331808,
+      "gib": 0.004,
+      "lfs_sha256": "3e60e7ecb957016c24c502f23358af95127116e6010445439ef063176f7353fd",
+      "verified": true
+    },
+    {
+      "path": "token2wav-gguf/encoder.gguf",
+      "bytes": 151338848,
+      "gib": 0.1409,
+      "lfs_sha256": "b8184d7a78d5bc40ae88aee946fdec898f4dd07f10fc966258dc951dc5db93b8",
+      "verified": true
+    },
+    {
+      "path": "token2wav-gguf/flow_matching.gguf",
+      "bytes": 458250144,
+      "gib": 0.4268,
+      "lfs_sha256": "f8d710a1bd986f2a4e8e826df42580f10b7f700150a653c4f6534d0bb8b00ad7",
+      "verified": true
+    },
+    {
+      "path": "token2wav-gguf/flow_extra.gguf",
+      "bytes": 13663232,
+      "gib": 0.0127,
+      "lfs_sha256": "df73ff4e43f7b1f96b8ffcf546c5d0fc49fa177c3d9f6d5c4b9acfe9e61c4905",
+      "verified": true
+    },
+    {
+      "path": "token2wav-gguf/causal_hift.gguf",
+      "bytes": 83079104,
+      "gib": 0.0774,
+      "lfs_sha256": "9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73",
+      "verified": true
+    },
+    {
+      "path": "token2wav-gguf/prompt_cache.gguf",
+      "bytes": 211612928,
+      "gib": 0.1971,
+      "lfs_sha256": "419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486",
+      "verified": true
+    }
+  ],
+  "thinker_census": {
+    "general_architecture": "qwen35moe",
+    "general_name": "MiniCPM-o-5_5",
+    "tensors": 733,
+    "kv_count": 39,
+    "dtypes": {
+      "F32": 301,
+      "Q4_K": 371,
+      "Q6_K": 61
+    },
+    "block_count": 40,
+    "gdn_layers": 30,
+    "full_attn_layers": 10,
+    "hidden_size": 2048,
+    "head_dim": 256,
+    "heads_q": 16,
+    "heads_kv": 2,
+    "experts": 256,
+    "experts_used": 8,
+    "expert_ff": 512,
+    "shared_expert_ff": 512,
+    "vocab_size": 248168,
+    "token_embd": "Q4_K [2048, 248168]",
+    "output_weight": "Q6_K [2048, 248168] (untied)",
+    "mtp_tensors_present": false,
+    "tokenizer_model": "gpt2",
+    "tokenizer_pre": "qwen35",
+    "bos_id": 248045,
+    "eos_id": 248046,
+    "pad_id": 248044,
+    "unk_id": 248077,
+    "think_start_id": 248068,
+    "think_end_id": 248069,
+    "tts_bos_id": 248100,
+    "tts_eos_id": 248101,
+    "unrecognized_llm_tensors": 0
+  },
+  "llama_cpp_omni_oracle": {
+    "repo": "https://github.com/OpenBMB/llama.cpp-omni",
+    "commit": "0f7114f0cbe46ae487f6befe2ccd38afaff20ff2",
+    "build_dir": "/mnt/fast-ai/ext/llama.cpp-omni-0f7114f0/build",
+    "fixtures_dir": "/mnt/fast-ai/ext/mco55-oracle-0f7114f0/fixtures",
+    "oracle_summary_sha256": "7e35119ac92ef1deb7fa8409c5af6689fadf1483a5af35ea583895807d7dfa8a",
+    "n_ctx": 8192,
+    "kv_type": "f16",
+    "flash_attn": false,
+    "sycl_weights_mib": 19902.66,
+    "sycl_recurrent_state_mib": 62.81,
+    "sycl_compute_buf_mib": 492.7,
+    "cpu_mapped_mib": 272.65,
+    "peak_rss_kb": 13445492,
+    "swap_delta_kb": 2286376,
+    "pre_faults": 0,
+    "post_faults": 0,
+    "cases": [
+      {
+        "name": "code_nothink",
+        "prompt_tokens": 31,
+        "gen_tokens": 64,
+        "prefill_ms": 5683.932,
+        "decode_ms": 1154.855,
+        "decode_tok_s": 54.55,
+        "top1": {
+          "id": 71093,
+          "logit": 24.219101
+        },
+        "logits_fnv64": "3a53e2518b0015e4",
+        "emb_fnv64": "5a9dbe7b0b6e21a3",
+        "emb_l2": 100.1049
+      },
+      {
+        "name": "math_nothink",
+        "prompt_tokens": 35,
+        "gen_tokens": 64,
+        "prefill_ms": 235.404,
+        "decode_ms": 783.187,
+        "decode_tok_s": 80.44,
+        "top1": {
+          "id": 1206,
+          "logit": 25.419370651
+        },
+        "logits_fnv64": "27cbe7a86046b2cd",
+        "emb_fnv64": "10a7c7e7356ebffc",
+        "emb_l2": 113.6705
+      },
+      {
+        "name": "prose_nothink",
+        "prompt_tokens": 24,
+        "gen_tokens": 64,
+        "prefill_ms": 151.573,
+        "decode_ms": 784.3,
+        "decode_tok_s": 80.33,
+        "top1": {
+          "id": 32,
+          "logit": 27.959436417
+        },
+        "logits_fnv64": "db5062b49f35534f",
+        "emb_fnv64": "251fa4ac914baa8c",
+        "emb_l2": 107.9024
+      },
+      {
+        "name": "code_think",
+        "prompt_tokens": 23,
+        "gen_tokens": 64,
+        "prefill_ms": 142.567,
+        "decode_ms": 777.071,
+        "decode_tok_s": 81.07,
+        "top1": {
+          "id": 1596,
+          "logit": 26.719999313
+        },
+        "logits_fnv64": "df068eea760a14ea",
+        "emb_fnv64": "0798f02fd982a6a2",
+        "emb_l2": 115.2442
+      },
+      {
+        "name": "math_think",
+        "prompt_tokens": 28,
+        "gen_tokens": 64,
+        "prefill_ms": 157.124,
+        "decode_ms": 776.943,
+        "decode_tok_s": 81.09,
+        "top1": {
+          "id": 1596,
+          "logit": 27.338569641
+        },
+        "logits_fnv64": "66b4e919ad123197",
+        "emb_fnv64": "60254ce7f1ca6ee0",
+        "emb_l2": 110.8818
+      },
+      {
+        "name": "prose_think",
+        "prompt_tokens": 22,
+        "gen_tokens": 64,
+        "prefill_ms": 145.473,
+        "decode_ms": 780.593,
+        "decode_tok_s": 80.71,
+        "top1": {
+          "id": 5170,
+          "logit": 22.008846283
+        },
+        "logits_fnv64": "27229fea5ff3798b",
+        "emb_fnv64": "2678585e3637d96c",
+        "emb_l2": 102.6357
+      },
+      {
+        "name": "multiturn_t1",
+        "prompt_tokens": 31,
+        "gen_tokens": 32,
+        "prefill_ms": 176.291,
+        "decode_ms": 382.823,
+        "decode_tok_s": 80.98,
+        "top1": {
+          "id": 2064,
+          "logit": 21.950111389
+        },
+        "logits_fnv64": "4b934b0bff9e01b5",
+        "emb_fnv64": "109c56837dbac977",
+        "emb_l2": 118.5382
+      },
+      {
+        "name": "multiturn_t2",
+        "prompt_tokens": 31,
+        "gen_tokens": 48,
+        "prefill_ms": 169.532,
+        "decode_ms": 579.528,
+        "decode_tok_s": 81.1,
+        "top1": {
+          "id": 7525,
+          "logit": 23.825279236
+        },
+        "logits_fnv64": "7aa7d0301933c9ce",
+        "emb_fnv64": "ab774a18739fe136",
+        "emb_l2": 105.5329
+      }
+    ]
+  },
+  "census_summary": {
+    "MiniCPM-o-5_5-Q4_K_M.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 733,
+      "kv_count": 39,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "MiniCPM-o-5_5-audio-F16.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 371,
+      "kv_count": 13,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "causal_hift.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 246,
+      "kv_count": 6,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "encoder.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 206,
+      "kv_count": 1,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "flow_extra.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 5,
+      "kv_count": 1,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "flow_matching.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 394,
+      "kv_count": 1,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "prompt_cache.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 5,
+      "kv_count": 1,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "MiniCPM-o-5_5-projector-F16.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 4,
+      "kv_count": 1,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "MiniCPM-o-5_5-tts-F16.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 197,
+      "kv_count": 23,
+      "dtypes": null,
+      "unrecognized_count": 0
+    },
+    "MiniCPM-o-5_5-vision-F16.gguf": {
+      "gguf_version": null,
+      "arch": null,
+      "tensors": 459,
+      "kv_count": 22,
+      "dtypes": null,
+      "unrecognized_count": 0
+    }
+  }
+}
