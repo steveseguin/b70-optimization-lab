@@ -999,7 +999,8 @@ claude --model ${id}`);
     const parts = [];
     if (direct) {
       const cards = Array.from({length:ranks}, (_, i) => i).join(',');
-      const binary = source ? 'arcane/build/arcane' : './bin/arcane';
+      // The bundle carries its own SYCL libraries; the binary needs this path to find them.
+      const binary = source ? 'arcane/build/arcane' : 'LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane';
       parts.push(`${binary} --model ${local}`, `--cards ${cards} --ctx 8192 --mode ${quality}`);
       if (quant === 'xebit4') parts.push('--ple "$HOME/models/Qwen4-35B-A3B-XeBit4/ngram_bf16.gguf"');
       if (flags) parts.push(flags);

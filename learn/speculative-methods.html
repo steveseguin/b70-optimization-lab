@@ -81,6 +81,8 @@
 
   <h2 id="field-guide">Test one drafter at a time</h2>
   <p>These examples run the engine directly. Set <code>B70_ENGINE_DIR</code> to the folder you unpacked from the <a href="../downloads.html#universal-release">download</a>, and point the paths at your own model files. Compare the <code>TOKENS</code> lines first, then the <code>DECODE</code> speed.</p>
+  <p>Run this once in the terminal you will use, so the engine finds the libraries that come with it:</p>
+  <pre class="command"><code>export LD_LIBRARY_PATH="$B70_ENGINE_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"</code></pre>
 
   <h3>Start with Qwen4 alone</h3>
   <p>Keep both UD-Q4_K_XL shards in the same folder and point at the first one. The Bash array keeps the target, two cards, prompt, context and greedy sampler fixed across the next three tests. Run the Qwen4 examples in the same terminal.</p>
