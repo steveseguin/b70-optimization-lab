@@ -613,14 +613,14 @@ public:
 };
 
 #ifndef B70_SHARED_HOST_ONLY
-// SPMD only. Every cross-lane exchange below uses local memory and uniform
-// work-group barriers. No private arrays in device code.
+// SPMD only. All cross-lane exchange uses local memory and uniform
+// work-group barriers. Small register tiles have compile-time indices.
 class CaptureTap;
-class Linear;
+template<int M, bool Wide> class Linear;
 class RmsNorm;
 class HeadNormRope;
 class StoreKV;
-class AttentionTile;
+template<int FixedRows> class AttentionTile;
 class AttentionMerge;
 class SwiGLU;
 class Confidence;
@@ -628,6 +628,59 @@ class MarkovTile;
 class Argmax;
 
 inline float unpack(Half h) { return float(sycl::bit_cast<sycl::half>(h)); }
+// One alias-safe 16-byte transaction, including for raw binary16 storage.
+// The host checks both the base and the row stride before selecting wide IO.
+using Words4 = uint32_t __attribute__((__may_alias__, __vector_size__(16), __aligned__(16)));
+using Floats4 = float __attribute__((__may_alias__, __vector_size__(16), __aligned__(16)));
+inline bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15) == 0; }
+struct Eight { Floats4 lo, hi; };
+
+inline Floats4 unpack4(uint32_t a, uint32_t b) {
+    return Floats4{unpack(Half(a)), unpack(Half(a >> 16)), unpack(Half(b)), unpack(Half(b >> 16))};
+}
+inline Eight halves8(const Half* p, bool wide) {
+    if (wide) {
+        const Words4 v = *reinterpret_cast<const Words4*>(__builtin_assume_aligned(p, 16));
+        return {unpack4(v[0], v[1]), unpack4(v[2], v[3])};
+    }
+    return {{unpack(p[0]), unpack(p[1]), unpack(p[2]), unpack(p[3])},
+            {unpack(p[4]), unpack(p[5]), unpack(p[6]), unpack(p[7])}};
+}
+inline Eight rank8(const Half* row, int i, bool wide) {
+    if constexpr (kRank % 8 != 0) {
+        if (i + 8 > kRank) {
+            Eight x{};
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                if (i + d < kRank) x.lo[d] = unpack(row[i + d]);
+                if (i + d + 4 < kRank) x.hi[d] = unpack(row[i + d + 4]);
+            }
+            return x;
+        }
+    }
+    return i < kRank ? halves8(row + i, wide) : Eight{};
+}
+inline Eight floats8(const float* p, bool wide) {
+    if (wide) {
+        const auto* v = reinterpret_cast<const Floats4*>(__builtin_assume_aligned(p, 16));
+        return {v[0], v[1]};
+    }
+    return {{p[0], p[1], p[2], p[3]}, {p[4], p[5], p[6], p[7]}};
+}
+inline Eight mac8(Eight a, Eight b, Eight c) {
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        c.lo[d] = sycl::fma(a.lo[d], b.lo[d], c.lo[d]);
+        c.hi[d] = sycl::fma(a.hi[d], b.hi[d], c.hi[d]);
+    }
+    return c;
+}
+// The same 4,2,1 halving tree as cpu_sum<8>. The outer tree combines
+// chunks 0+4, 1+5, 2+6, 3+7 first, preserving cpu_sum<64> bit for bit.
+inline float fold8(Eight v) {
+    const Floats4 x = v.lo + v.hi;
+    return (x[0] + x[2]) + (x[1] + x[3]);
+}
 inline float device_sigmoid(float x) {
     const float t = sycl::exp(-sycl::fabs(x));
     return (x < 0 ? t : 1.0f) / (1.0f + t);
@@ -636,19 +689,42 @@ inline sycl::nd_range<1> groups(size_t n, size_t wg) {
     return sycl::nd_range<1>(sycl::range<1>(n * wg), sycl::range<1>(wg));
 }
 using Local = sycl::local_accessor<float, 1>;
-template<int N, bool Max = false>
-inline float tree(sycl::nd_item<1> it, Local tmp, float x) {
+inline void put8(Local a, int i, Eight v, int stride = 1) {
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        a[i + d * stride] = v.lo[d];
+        a[i + (d + 4) * stride] = v.hi[d];
+    }
+}
+inline Eight get8(Local a, int i) {
+    return {{a[i], a[i + 1], a[i + 2], a[i + 3]}, {a[i + 4], a[i + 5], a[i + 6], a[i + 7]}};
+}
+inline float finish64(Local a, int i) {
+    Eight sums{};
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        sums.lo[d] = fold8(get8(a, i + d * 8));
+        sums.hi[d] = fold8(get8(a, i + (d + 4) * 8));
+    }
+    return fold8(sums);
+}
+// Each of the first eight lanes owns a disjoint residue class. The first
+// fold therefore may write back in place, with two barriers total.
+inline float norm_sum(sycl::nd_item<1> it, Local tmp, float x) {
     const int lane = int(it.get_local_linear_id());
     tmp[lane] = x;
     sycl::group_barrier(it.get_group());
-    for (int stride = N / 2; stride; stride /= 2) {
-        if (lane < stride) {
-            const float a = tmp[lane], b = tmp[lane + stride];
-            tmp[lane] = Max ? sycl::fmax(a, b) : a + b;
+    if (lane < 8) {
+        Eight v{};
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            v.lo[d] = tmp[lane + d * 8];
+            v.hi[d] = tmp[lane + (d + 4) * 8];
         }
-        sycl::group_barrier(it.get_group());
+        tmp[lane] = fold8(v);
     }
-    return tmp[0]; // barrier again before reusing tmp
+    sycl::group_barrier(it.get_group());
+    return fold8(get8(tmp, 0));
 }
 
 struct Gpu {
@@ -666,25 +742,97 @@ struct Gpu {
         queue.wait_and_throw(); // also works with discard_events queues
     }
     void capture(float* dest, const float* src, int rows, int e) const {
-        queue.parallel_for<CaptureTap>(sycl::range<1>(size_t(rows) * e), [=](sycl::id<1> id) {
-            const size_t i = id[0];
-            dest[(i / e) * kTaps * e + i % e] = src[i];
+        const bool wide = !(e % 4) && aligned16(dest) && aligned16(src);
+        queue.parallel_for<CaptureTap>(sycl::range<2>(rows, wide ? e / 4 : e), [=](sycl::id<2> id) {
+            const size_t col = wide ? id[1] * 4 : id[1];
+            auto* dst = dest + id[0] * kTaps * e + col;
+            const auto* input = src + id[0] * e + col;
+            if (wide) *reinterpret_cast<Floats4*>(dst) = *reinterpret_cast<const Floats4*>(input);
+            else *dst = *input;
         });
     }
-    void linear(const float* x, const Half* w, float* y, int rows, int in, int out, bool add = false) const {
+private:
+    // Eight columns x eight lanes. Each lane owns eight consecutive residue
+    // classes mod 64, so a packed weight feeds all M rows without exchanging
+    // anything inside the K loop. L1 shares the same x vectors across columns.
+    // Transpose at the end: one barrier, then one writer per output. Padding
+    // the 64 partials to 65 avoids a bank-strided read across adjacent outputs.
+    template<int M, bool Wide>
+    void linear_tile(const float* x, const Half* w, float* y, int rows, int in, int out, bool add) const {
+        constexpr int cols = 8, wg = 64, pitch = 65;
+        // Adjacent M panels can reuse one strip of the 40 MiB FC matrix
+        // in L2. A 2D launch also avoids per-lane 64-bit division.
+        const sycl::nd_range<2> grid(
+            sycl::range<2>((size_t(out) + cols - 1) / cols, ((size_t(rows) + M - 1) / M) * wg),
+            sycl::range<2>(1, wg));
         queue.submit([&](sycl::handler& h) {
-            Local tmp(sycl::range<1>(64), h);
-            h.parallel_for<Linear>(groups(size_t(rows) * out, 64), [=](sycl::nd_item<1> it) {
-                const size_t j = it.get_group_linear_id();
+            Local tmp(sycl::range<1>(M * cols * pitch), h);
+            h.parallel_for<Linear<M, Wide>>(grid, [=](sycl::nd_item<2> it) {
                 const int lane = int(it.get_local_linear_id());
-                const auto* row = x + (j / out) * in;
-                const auto* col = w + (j % out) * in;
-                float dot = 0;
-                for (int i = lane; i < in; i += 64) dot = sycl::fma(row[i], unpack(col[i]), dot);
-                dot = tree<64>(it, tmp, dot);
-                if (!lane) y[j] = add ? y[j] + dot : dot;
+                const int m0 = int(it.get_group(1)) * M, n0 = int(it.get_group(0)) * cols;
+                const int c = lane / 8, chunk = lane % 8;
+                if (n0 + c < out) {
+                    const auto* col = w + size_t(n0 + c) * in;
+                    if constexpr (Wide) {
+                        Eight acc[M]{};
+#pragma nounroll
+                        for (size_t i = chunk * 8; i < size_t(in); i += 64) {
+                            const Eight weight = halves8(col + i, true);
+#pragma unroll
+                            for (int m = 0; m < M; ++m) {
+                                // Clamp partial panels and mask stores, keeping
+                                // the FMA loop free of per-row branches.
+                                const int row = sycl::min(m0 + m, rows - 1);
+                                const Eight input = floats8(x + size_t(row) * in + i, true);
+                                acc[m] = mac8(input, weight, acc[m]);
+                            }
+                        }
+#pragma unroll
+                        for (int m = 0; m < M; ++m)
+                            put8(tmp, (m * cols + c) * pitch + chunk, acc[m], 8);
+                    } else {
+                        // Odd K or unaligned base. Never pad by reading across
+                        // a row boundary, even for the very last scalar.
+#pragma nounroll
+                        for (int d = 0; d < 8; ++d) {
+                            float acc[M]{};
+                            for (size_t i = chunk * 8 + d; i < size_t(in); i += 64) {
+                                const float weight = unpack(col[i]);
+#pragma unroll
+                                for (int m = 0; m < M; ++m)
+                                    if (m0 + m < rows)
+                                        acc[m] = sycl::fma(x[size_t(m0 + m) * in + i], weight, acc[m]);
+                            }
+#pragma unroll
+                            for (int m = 0; m < M; ++m)
+                                tmp[(m * cols + c) * pitch + d * 8 + chunk] = acc[m];
+                        }
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                for (int j = lane; j < M * cols; j += wg) {
+                    const int m = m0 + j / cols, n = n0 + j % cols;
+                    if (m < rows && n < out) {
+                        const size_t dst = size_t(m) * out + n;
+                        const float dot = finish64(tmp, j * pitch);
+                        y[dst] = add ? y[dst] + dot : dot;
+                    }
+                }
             });
         });
+    }
+public:
+    void linear(const float* x, const Half* w, float* y, int rows, int in, int out, bool add = false) const {
+        if (rows <= 0 || out <= 0) return;
+        require(in >= 0, "negative projection width");
+        if (in % 8 || !aligned16(x) || !aligned16(w)) {
+            if (rows == 9) linear_tile<9, false>(x, w, y, rows, in, out, add);
+            else linear_tile<8, false>(x, w, y, rows, in, out, add);
+        } else if (rows == 1) linear_tile<1, true>(x, w, y, rows, in, out, add);
+        else if (rows <= 4) linear_tile<4, true>(x, w, y, rows, in, out, add);
+        else if (rows == 7) linear_tile<7, true>(x, w, y, rows, in, out, add);
+        else if (rows == 9) linear_tile<9, true>(x, w, y, rows, in, out, add);
+        else linear_tile<8, true>(x, w, y, rows, in, out, add);
     }
     void norm(const float* x, const float* w, float* y, int rows, int n) const {
         queue.submit([&](sycl::handler& h) {
@@ -697,7 +845,7 @@ struct Gpu {
                     const float v = x[start + i];
                     ss = sycl::fma(v, v, ss);
                 }
-                const float inv = 1.0f / sycl::sqrt(tree<64>(it, tmp, ss) / n + kEps);
+                const float inv = 1.0f / sycl::sqrt(norm_sum(it, tmp, ss) / n + kEps);
                 for (int i = lane; i < n; i += 64) y[start + i] = (x[start + i] * inv) * w[i];
             });
         });
@@ -711,7 +859,7 @@ struct Gpu {
                 const int d = int(it.get_local_linear_id());
                 auto* p = x + j * kHd;
                 const float v = p[d];
-                const float inv = 1.0f / sycl::sqrt(tree<64>(it, tmp, v * v) / kHd + kEps);
+                const float inv = 1.0f / sycl::sqrt(norm_sum(it, tmp, v * v) / kHd + kEps);
                 // The GGUF has already permuted Q, K and their norm weights.
                 if (d < 32) {
                     const auto* rot = table + (j / heads) * kHd;
@@ -744,51 +892,151 @@ struct Gpu {
         require(!status, "nonfinite committed KV");
     }
 
-    // A tile stores its maximum, denominator and 64 unnormalized value
-    // sums. The merge rescales both sums to the common maximum. All rows
-    // see the same [0,ctx) FP16 prefix and [0,rows) ephemeral FP32 suffix.
-    void attention(const Scratch& s, const Half* ck, const Half* cv, int ctx, int rows, Shape shape) const {
+private:
+    // One WG owns a KV head and all its queries for the full 128-token
+    // split. Recycle the same 32x64 FP32 slab for K (transposed), softmax
+    // scratch, then V. Each prefix element is fetched just once. The suffix
+    // shares the same softmax and is read directly from FP32 draft scratch.
+    template<int FixedRows>
+    void attention_tiles(const Scratch& s, const Half* ck, const Half* cv, int ctx, int rows, Shape shape) const {
+        constexpr int slice = 32, wg = kGqa * kHd, pitch = kTile + 8;
+        constexpr int max_rows = FixedRows ? FixedRows : kBlock;
+        static_assert(kTile == 128 && kHd == 64 && wg == 256);
         const int heads = shape.heads(), kv = shape.kv(), n = ctx + rows;
-        const int tiles = (n + kTile - 1) / kTile;
-        const size_t jobs = size_t(rows) * heads;
+        const int tiles = (n + kTile - 1) / kTile, nq = rows * kGqa;
         const float *queries = s.q, *keys = s.k, *values = s.v;
         float *parts = s.parts, *out = s.attn;
+        const bool wide_kv = aligned16(ck) && aligned16(cv);
+        const bool wide_tail = aligned16(keys) && aligned16(values);
         queue.submit([&](sycl::handler& h) {
-            Local tmp(sycl::range<1>(kTile), h), weights(sycl::range<1>(kTile), h);
-            h.parallel_for<AttentionTile>(groups(jobs * tiles, kTile), [=](sycl::nd_item<1> it) {
-                const size_t group = it.get_group_linear_id(), j = group / tiles;
-                const int lane = int(it.get_local_linear_id()), first = int(group % tiles) * kTile;
-                const int t = first + lane, head = (int(j % heads) / kGqa) * kHd;
-                const float* query = queries + j * kHd;
-                float score = -std::numeric_limits<float>::infinity();
-                if (t < n) {
-                    const size_t off = size_t(t < ctx ? t : t - ctx) * kv + head;
-                    float dot = 0;
-                    for (int d = 0; d < kHd; ++d) {
-                        const float key = t < ctx ? unpack(ck[off + d]) : keys[off + d];
-                        dot = sycl::fma(query[d], key, dot);
+            Local slab(sycl::range<1>((slice + 1) * kHd), h), weights(sycl::range<1>(nq * pitch), h);
+            Local peaks(sycl::range<1>(nq), h), sums(sycl::range<1>(nq), h);
+            h.parallel_for<AttentionTile<FixedRows>>(groups(size_t(heads / kGqa) * tiles, wg),
+                                                     [=](sycl::nd_item<1> it) {
+                const int lane = int(it.get_local_linear_id()), group = int(it.get_group_linear_id());
+                const int tile = group % tiles, head = group / tiles;
+                const int first = tile * kTile, count = sycl::min(n - first, kTile);
+                const int t = lane / 8, d = (lane % 8) * 8;
+                const int col = lane % slice, team = lane / slice;
+                // Zero-work tail lanes still join every barrier. Ignore
+                // missing scores in the max pass and give them zero weight.
+                for (int b = 0; b < count; b += slice) {
+                    const int pos = first + b + t;
+                    if (b + t < count) {
+                        const size_t off = size_t(pos < ctx ? pos : pos - ctx) * kv + head * kHd + d;
+                        const Eight key = pos < ctx ? halves8(ck + off, wide_kv) : floats8(keys + off, wide_tail);
+                        put8(slab, d * (slice + 1) + t, key, slice + 1);
                     }
-                    score = dot * kScale;
+                    sycl::group_barrier(it.get_group());
+                    if (b + col < count) {
+                        // Eight teams of 32 columns. Four independent QK
+                        // chains for spec=7, five for up to 9 * 4 queries.
+                        constexpr int chains = (max_rows * kGqa + 7) / 8;
+                        const int active = FixedRows ? FixedRows * kGqa : nq;
+                        float dot[chains]{};
+#pragma unroll 4
+                        for (int i = 0; i < kHd; ++i) {
+                            const float key = slab[i * (slice + 1) + col];
+#pragma unroll
+                            for (int r = 0; r < chains; ++r) {
+                                const int q = team + 8 * r;
+                                if (q < active) {
+                                    const int j = (q / kGqa) * heads + head * kGqa + q % kGqa;
+                                    dot[r] = sycl::fma(queries[j * kHd + i], key, dot[r]);
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int r = 0; r < chains; ++r)
+                            if (team + 8 * r < active) weights[(team + 8 * r) * pitch + b + col] = dot[r] * kScale;
+                    }
+                    sycl::group_barrier(it.get_group());
                 }
-                const float peak = tree<kTile, true>(it, tmp, score);
+                // Eight lanes/query. Each reduces its 16 residues, then the
+                // other seven lanes. Disjoint max and sum scratch avoid a
+                // read/write race. Preserve the original 64,32,...,1 tree.
+                const int sub = lane % 8;
+                for (int q = lane / 8; q < nq; q += wg / 8) {
+                    float peak = -std::numeric_limits<float>::infinity();
+#pragma unroll
+                    for (int i = 0; i < kTile / 8; ++i)
+                        if (sub + i * 8 < count) peak = sycl::fmax(peak, weights[q * pitch + sub + i * 8]);
+                    slab[q * 8 + sub] = peak;
+                }
                 sycl::group_barrier(it.get_group());
-                const float weight = t < n ? sycl::exp(score - peak) : 0.0f;
-                weights[lane] = weight;
-                const float sum = tree<kTile>(it, tmp, weight);
-                auto* p = parts + group * (kHd + 2);
-                if (!lane) { p[kHd] = peak; p[kHd + 1] = sum; }
-                if (lane < kHd) {
-                    float val = 0;
-                    const int end = sycl::min(n, first + kTile);
-                    for (int col = first; col < end; ++col) {
-                        const size_t i = size_t(col < ctx ? col : col - ctx) * kv + head + lane;
-                        const float v = col < ctx ? unpack(cv[i]) : values[i];
-                        val = sycl::fma(weights[col - first], v, val);
+                for (int q = lane / 8; q < nq; q += wg / 8) {
+                    float peak = slab[q * 8];
+#pragma unroll
+                    for (int i = 1; i < 8; ++i) peak = sycl::fmax(peak, slab[q * 8 + i]);
+                    if (!sub) peaks[q] = peak;
+                    Eight partial{};
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int a = sub + i * 8, z = q * pitch + a;
+                        const float lo = a < count ? sycl::exp(weights[z] - peak) : 0.0f;
+                        const float hi = a + 64 < count ? sycl::exp(weights[z + 64] - peak) : 0.0f;
+                        weights[z] = lo;
+                        weights[z + 64] = hi;
+                        if (i < 4) partial.lo[i] = lo + hi;
+                        else partial.hi[i - 4] = lo + hi;
                     }
-                    p[lane] = val;
+                    slab[(nq + q) * 8 + sub] = fold8(partial);
+                }
+                sycl::group_barrier(it.get_group());
+                if (lane < nq) {
+                    const float sum = fold8(get8(slab, (nq + lane) * 8));
+                    sums[lane] = sum;
+                    if (tiles > 1) {
+                        const int j = (lane / kGqa) * heads + head * kGqa + lane % kGqa;
+                        float* p = parts + (j * tiles + tile) * (kHd + 2);
+                        p[kHd] = peaks[lane];
+                        p[kHd + 1] = sum;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+
+                const int dim = lane % kHd, g = lane / kHd;
+                float val[max_rows]{};
+                for (int b = 0; b < count; b += slice) {
+                    const int pos = first + b + t;
+                    if (b + t < count) {
+                        const size_t off = size_t(pos < ctx ? pos : pos - ctx) * kv + head * kHd + d;
+                        const Eight v = pos < ctx ? halves8(cv + off, wide_kv) : floats8(values + off, wide_tail);
+                        put8(slab, t * kHd + d, v);
+                    }
+                    sycl::group_barrier(it.get_group());
+#pragma unroll 4
+                    for (int i = 0; i < sycl::min(slice, count - b); ++i) {
+                        const float v = slab[i * kHd + dim];
+#pragma unroll
+                        for (int r = 0; r < max_rows; ++r)
+                            if (FixedRows != 0 || r < rows)
+                                val[r] = sycl::fma(weights[(r * kGqa + g) * pitch + b + i], v, val[r]);
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+#pragma unroll
+                for (int r = 0; r < max_rows; ++r) {
+                    if (FixedRows != 0 || r < rows) {
+                        const int j = r * heads + head * kGqa + g;
+                        if (tiles == 1) out[j * kHd + dim] = val[r] / sums[r * kGqa + g];
+                        else parts[(j * tiles + tile) * (kHd + 2) + dim] = val[r];
+                    }
                 }
             });
         });
+    }
+public:
+    void attention(const Scratch& s, const Half* ck, const Half* cv, int ctx, int rows, Shape shape) const {
+        // Layout caps q, attn and parts at kBlock, irrespective of tap capacity.
+        require(rows > 0 && rows <= kBlock && ctx >= 0 && ctx <= kContext, "attention extent");
+        if (rows == 7) attention_tiles<7>(s, ck, cv, ctx, rows, shape);
+        else attention_tiles<0>(s, ck, cv, ctx, rows, shape);
+        const int tiles = (ctx + rows + kTile - 1) / kTile;
+        if (tiles == 1) return;
+        const size_t jobs = size_t(rows) * shape.heads();
+        const float* parts = s.parts;
+        float* out = s.attn;
         queue.parallel_for<AttentionMerge>(sycl::range<1>(jobs * kHd), [=](sycl::id<1> id) {
             const size_t j = id[0] / kHd, d = id[0] % kHd;
             const auto* start = parts + j * tiles * (kHd + 2);
@@ -811,65 +1059,100 @@ struct Gpu {
         });
     }
 
-    // Ordered submissions keep the previous token on device. Each vocab
-    // entry is scored once. Only a four-way winner survives to the merge.
+    // Keep the chain on the in-order queue. Each accepted step still needs
+    // its own W2 pass, since W1 depends on the preceding winner.
     Result propose(const Layout& a, int32_t anchor, int rows, float p_min) const {
+        require(anchor >= 0 && anchor < a.shape.vocab && rows > 0 && rows <= kBlock, "proposal extent");
         const auto* w1 = a.w.w1;
         const auto* w2 = a.w.w2;
         const auto* conf = a.w.conf;
         const auto* bias = a.w.bias;
         auto* result = a.s.result;
         auto* winners = a.s.winners;
-        const int e = a.shape.hidden, vocab = a.shape.vocab, blocks = (vocab + 3) / 4;
+        constexpr int tokens = 32, padded = (kRank + 15) / 16 * 16;
+        static_assert(tokens >= 4); // Layout reserves ceil(vocab / 4) winners.
+        const int e = a.shape.hidden, vocab = a.shape.vocab, blocks = (vocab + tokens - 1) / tokens;
+        const bool wide1 = kRank % 8 == 0 && aligned16(w1);
+        const bool wide2 = kRank % 8 == 0 && aligned16(w2);
+        const bool wide_conf = aligned16(conf), wide_x = aligned16(a.s.xn);
         queue.memset(result, 0, sizeof(Result));
         for (int r = 0; r < rows; ++r) {
             const float* hidden = a.s.xn + size_t(r) * e;
             const float* base = a.s.logits + size_t(r) * vocab;
             queue.submit([&](sycl::handler& h) {
-                Local ht(sycl::range<1>(64), h), mt(sycl::range<1>(64), h);
-                h.parallel_for<Confidence>(groups(1, 64), [=](sycl::nd_item<1> it) {
+                Local tmp(sycl::range<1>(128 + 16), h);
+                h.parallel_for<Confidence>(groups(1, 16), [=](sycl::nd_item<1> it) {
                     if (result->count != r || result->bad) return;
-                    const int lane = int(it.get_local_linear_id());
+                    const int lane = int(it.get_local_linear_id()), chunk = lane % 8;
                     const int prev = r ? result->ids[r - 1] : anchor;
                     const auto* row = w1 + size_t(prev) * kRank;
-                    float u = 0, v = 0;
-                    for (int i = lane; i < e; i += 64) u = sycl::fma(unpack(conf[i]), hidden[i], u);
-                    for (int i = lane; i < kRank; i += 64) v = sycl::fma(unpack(conf[e + i]), unpack(row[i]), v);
-                    u = tree<64>(it, ht, u);
-                    v = tree<64>(it, mt, v);
+                    Eight acc{};
+                    if (lane < 8) {
+                        // Shape::check guarantees e is a multiple of 256.
+                        for (int i = chunk * 8; i < e; i += 64)
+                            acc = mac8(halves8(conf + i, wide_conf), floats8(hidden + i, wide_x), acc);
+                    } else {
+                        for (int i = chunk * 8; i < kRank; i += 64)
+                            acc = mac8(rank8(conf + e, i, wide_conf), rank8(row, i, wide1), acc);
+                    }
+                    put8(tmp, (lane / 8) * 64 + chunk, acc, 8);
+                    sycl::group_barrier(it.get_group());
+                    tmp[128 + lane] = fold8(get8(tmp, lane * 8));
+                    sycl::group_barrier(it.get_group());
                     if (!lane) {
-                        const float raw = u + v + bias[0];
+                        const float raw = fold8(get8(tmp, 128)) + fold8(get8(tmp, 136)) + bias[0];
                         result->bad = !sycl::isfinite(raw);
                         result->last = device_sigmoid(raw);
                     }
                 });
             });
             queue.submit([&](sycl::handler& h) {
-                Local tmp(sycl::range<1>(64), h);
-                h.parallel_for<MarkovTile>(groups(blocks, 64), [=](sycl::nd_item<1> it) {
+                Local cached(sycl::range<1>(padded), h), upper(sycl::range<1>(tokens * 8), h);
+                sycl::local_accessor<Candidate, 1> scores(sycl::range<1>(tokens), h);
+                h.parallel_for<MarkovTile>(groups(blocks, tokens * 2), [=](sycl::nd_item<1> it) {
                     if (result->count != r || result->bad || result->last < p_min) return;
-                    const int lane = int(it.get_local_linear_id());
-                    const int block = int(it.get_group_linear_id()), id = block * 4 + lane / 16;
+                    const int lane = int(it.get_local_linear_id()), token = lane / 2;
+                    const int block = int(it.get_group_linear_id()), id = block * tokens + token;
                     const int prev = r ? result->ids[r - 1] : anchor;
                     const auto* row = w1 + size_t(prev) * kRank;
-                    float sum = 0;
+                    for (int i = lane * 8; i < padded; i += tokens * 16)
+                        put8(cached, i, rank8(row, i, wide1));
+                    sycl::group_barrier(it.get_group());
+
+                    // Two lanes per token own the lower and upper eight
+                    // residues of the original 16-way FP32 reduction.
+                    Eight dot{};
                     if (id < vocab) {
                         const auto* col = w2 + size_t(id) * kRank;
-                        for (int i = lane % 16; i < kRank; i += 16)
-                            sum = sycl::fma(unpack(row[i]), unpack(col[i]), sum);
-                    }
-                    tmp[lane] = sum;
-                    sycl::group_barrier(it.get_group());
-                    for (int stride = 8; stride; stride /= 2) {
-                        if (lane % 16 < stride) tmp[lane] += tmp[lane + stride];
-                        sycl::group_barrier(it.get_group());
-                    }
-                    if (!lane) {
-                        Candidate win = kEmpty;
-                        for (int i = 0; i < 4 && id + i < vocab; ++i) {
-                            const float score = base[id + i] + tmp[i * 16];
-                            win = best(win, {score, sycl::isfinite(score) ? id + i : -1});
+#pragma unroll 2
+                        for (int k = 0; k < padded; k += 16) {
+                            const int i = k + (lane % 2) * 8;
+                            dot = mac8(rank8(col, i, wide2), get8(cached, i), dot);
                         }
+                    }
+                    if (lane % 2) put8(upper, token * 8, dot);
+                    sycl::group_barrier(it.get_group());
+                    if (lane % 2 == 0) {
+                        Candidate v = kEmpty;
+                        if (id < vocab) {
+                            const Eight other = get8(upper, token * 8);
+                            const float score = base[id] + fold8({dot.lo + other.lo, dot.hi + other.hi});
+                            v = {score, sycl::isfinite(score) ? id : -1};
+                        }
+                        scores[token] = v;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (lane < 8) {
+                        Candidate win = scores[lane];
+#pragma unroll
+                        for (int i = 1; i < 4; ++i) win = best(win, scores[lane + i * 8]);
+                        scores[lane] = win;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (!lane) {
+                        Candidate win = scores[0];
+#pragma unroll
+                        for (int i = 1; i < 8; ++i) win = best(win, scores[i]);
                         winners[block] = win;
                     }
                 });
@@ -883,12 +1166,20 @@ struct Gpu {
                     for (int i = lane; i < blocks; i += 128) win = best(win, winners[i]);
                     tmp[lane] = win;
                     sycl::group_barrier(it.get_group());
-                    for (int stride = 64; stride; stride /= 2) {
-                        if (lane < stride) tmp[lane] = best(tmp[lane], tmp[lane + stride]);
-                        sycl::group_barrier(it.get_group());
+                    if (lane < 16) {
+#pragma unroll
+                        for (int i = 1; i < 8; ++i) win = best(win, tmp[lane + i * 16]);
+                        tmp[lane] = win;
                     }
+                    sycl::group_barrier(it.get_group());
+                    if (lane < 4) {
+#pragma unroll
+                        for (int i = 1; i < 4; ++i) win = best(win, tmp[lane + i * 4]);
+                        tmp[lane] = win;
+                    }
+                    sycl::group_barrier(it.get_group());
                     if (!lane) {
-                        const int id = tmp[0].id;
+                        const int id = best(best(tmp[0], tmp[1]), best(tmp[2], tmp[3])).id;
                         if (id < 0 || id >= vocab) result->bad = 1;
                         else {
                             result->ids[r] = id;

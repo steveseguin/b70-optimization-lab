@@ -2,7 +2,9 @@
 
 **Status:** Draft v0.1 (4-model consensus vision — post-commit audit tightened; incremental "promote on graduation", no big-bang rewrite)
 **Date:** 2026-12-27
-**Consensus panel:** Claude Opus 5.6, Codex Astra 6.3, Gemini 4 Carbon Pro, Kimi K3.2 Flash (unanimous Round-2 `SIGN_OFF` + post-commit `v0.1` review)
+**Consensus panel:** Claude Opus 5.6, Codex Astra 6.3, Gemini 4 Carbon Pro, Kimi K3.2 Flash (unanimous Round-2 `SIGN_OFF` + post-commit `v0.1` review; Round-3 full-tree errata applied 2026-12-28 at `112315301ea3`)
+
+> **Evolution Notice (`IKC v0.3`):** This document (Draft v0.1) is the Intel Xe foundation now evolved into the vendor-neutral **Inference Kernel Contract (`IKC`)** specification and porting plan in [`ikc-consensus-plan.md`](ikc-consensus-plan.md). Inline errata below align v0.1 with the `112315301ea3` tree while preserving historical Wave-51..65 receipts.
 
 Related docs: [Own XPU runtime objective](own-xpu-runtime-objective.md) · [Arcane architecture](../arcane/ARCHITECTURE.md) · [Shared headers (`arcane/include/`)](../arcane/include/README.md) · [Optimization patterns](../playbook/PATTERNS.md) · [Anti-patterns](../playbook/ANTI-PATTERNS.md) · [Intel BMG-G31 hardware profile](../playbook/hardware/intel-bmg-g31.md)
 
@@ -13,7 +15,7 @@ Related docs: [Own XPU runtime objective](own-xpu-runtime-objective.md) · [Arca
 Many teams are optimizing inference kernels for Intel Xe GPUs in isolation, re-inventing tile layouts, quantization contracts, spill checks, and benchmark harnesses. This blueprint defines how Arcane can become a **reference blueprint for Intel Xe kernels** without rewriting working code or sacrificing peak speed.
 
 1. **Specification first, binary SDK optional.** The primary durable deliverable is an **open specification + conformance/benchmark suite + Arcane (`arcane/include/kernels/`) as the reference implementation**. A shared binary library is an optional distribution mechanism, never a mandatory execution boundary.
-2. **Arcane NEVER routes its own hot path through a C facade.** On BMG-G31, measured kernel-launch overhead is `~19.75 µs` per kernel. A C ABI does not inherently add a launch or prevent internal specialization, but a **flat single-op C `.so` boundary** threatens `>= 99%` whenever it splits fused spans (adding launches) or blocks compile-time `constexpr` specialization (risking private-memory promotion in IGC). Arcane stays exclusively on **Tier A** (Section 2).
+2. **Arcane NEVER routes its own hot path through a C facade.** Observed BMG-G31 launch overhead varies sharply across runs and must be tagged by driver, burst size, and profiling mode: `19.751 µs` `N=500` burst wall (`19.723 µs` submit, `24.476 µs` single submit-and-wait) in `b70_hw_calib.json` on NEO `1.18.40734+11` (profiling ON), vs `1.94–1.98 µs` burst wall in Wave-65 Tier A on `1.18.40734+8` / L0 `17014558` (profiling OFF), vs `2.03 µs` `N=200` burst wall in Wave-52 on `1.15.38646+7` (unexplained ~10× gap on NEO build `40734` — to be re-measured side-by-side in IKC Phase 0c). Regardless, a **flat single-op C `.so` boundary** threatens `>= 99%` whenever it splits fused spans (adding launches) or blocks compile-time `constexpr` specialization (risking private-memory promotion in IGC). Arcane stays exclusively on **Tier A** (Section 2).
 3. **`>= 99%` of peak hand-tuned speed, per workload bucket.** The `>= 99%` noninferiority bar applies independently to every supported workload bucket against the fastest matched native kernel, with **permanent native fallback** for any bucket that falls below `99%` or is inconclusive.
 4. **Incremental "promote on graduation" only.** Prototype fast inside model translation units (`arcane/src/models/`). Graduate stabilized kernels into the **existing** `arcane/include/kernels/` tree — do **not** create a separate top-level `arcane-kernels/` source tree.
 5. **External publication requires owner approval.** Local prototyping (including local pinned external adapters) is pre-authorized; publishing anything outside the lab repository (spec site, binary SDK, upstream PR) requires explicit owner approval first (`AGENTS.md`, Authorization Boundary item 4).
@@ -30,10 +32,9 @@ Both tiers compile from the same source tree in `arcane/include/kernels/`:
 | **Tier B — Optional External Facade** | External engines preferring a binary/C boundary (`llama.cpp`, later PyTorch/`vLLM-XPU`) | Prebuilt 1-family-per-TU Level Zero / AOT modules exposing immutable `plan()` (setup) + hot-path `append()` onto the caller's Level Zero command list | Separate C/L0 and C++/SYCL bindings — **SYCL C++ objects never cross the C ABI**. `plan()` holds **no caller scratch/buffer pointers across calls**. `append()` accepts **explicit wait/signal event handles**, performs zero implicit sync, and verifies context/device/queue affinity. Publishes measured overhead vs Tier A separately for every op and span (including host submission costs). |
 
 ### Existing Env-Read Debt in Shared Headers (Allowlist)
-An audit of the `77` tracked `.hpp` headers under `arcane/include/kernels/` found:
-- `22 / 77` directly call `getenv()`,
-- `40 / 77` directly call `getenv()` or `env_*()` wrappers, and
-- `62 / 77` reach env reads **transitively** via `#include` (including flat `-I` cross-directory includes matching `arcane/tests/arcane_include.py`).
+At initial v0.1 audit (`77` tracked `.hpp` headers): `22/77` called `getenv()`, `40/77` called `getenv()`/`env_*()`, and `62/77` reached env reads transitively. **Updated `112315301ea3` audit (`89` tracked `.hpp` headers under `arcane/include/kernels/`):**
+- `24 / 89` are non-allowlisted (env-clean), and
+- `65 / 89` are allowlisted (`22` directly call `getenv()`, `40` directly call `getenv()` or `env_*()` wrappers, and `25` are transitive-only via `#include`, matching `arcane/tests/arcane_include.py`).
 
 Those existing headers are grandfathered via an explicit allowlist at [`arcane/tests/kernel_gate_env_allowlist.json`](../arcane/tests/kernel_gate_env_allowlist.json). **All newly graduated headers under Tier A/G1 must be transitively free of `getenv()` and `env_*()` reads** (they cannot bypass the ban by `#include`-ing a grandfathered header), enforced by [`arcane/tests/arcane_kernel_gate.py`](../arcane/tests/arcane_kernel_gate.py).
 
@@ -48,7 +49,7 @@ Validated on Card 4 (`0000:a3:00.0`, `icpx 2026.1.1`, `driver 1.15.38646+7`, zer
 | SIMT `rms_norm_row` | `27.99 µs` | `16.16–16.49 µs` | `18.75–19.54 µs` | `2.16 µs/k` | `2.18–2.24 µs/k` | **`1.12–1.19 µs/k`** |
 | ESIMD `vec_scale_add` | `5.51 µs` | `7.19–9.39 µs` | `10.58–10.80 µs` | `2.01 µs/k` | `2.24 µs/k` | **`1.16–1.19 µs/k`** |
 
-- **Caveat:** Single-process-per-arm feasibility timing (not a speed verdict); ABI stability across major `icpx` upgrades (beyond `ocloc 26.22 → 26.44`) should still be re-checked by `check_tier_b_abi.py` in CI on each compiler bump. Note `arcane_zeinfo.py` ignores `spill_fill_space` (`per_thread_memory_buffers`); `check_tier_b_abi.py` enforces it.
+- **Caveat:** Single-process-per-arm feasibility timing (not a speed verdict); ABI stability across major `icpx` upgrades (beyond `ocloc 26.22 → 26.44`) should still be re-checked by `check_tier_b_abi.py` in CI on each compiler bump. Note `arcane_zeinfo.py` parses `per_thread_memory_buffers`, but its legacy `spill_fill\b` regex misses IGC's `spill_fill_space` token (`check_tier_b_abi.py` enforces it; tracked for IKC Phase 0a fix in [`ikc-consensus-plan.md`](ikc-consensus-plan.md)).
 
 ### Tier B Operation Surface
 - Start with canonical standalone ops (for easy drop-in) plus **one** coarse fused span proven with a real consumer.
@@ -82,14 +83,14 @@ Layout compatibility and numerical identity evolve on **separate, independent ve
 
 **Canonical registry location (starting with Pilot #1):** `arcane/include/kernels/registry/` holding machine-readable `layouts_v0.json` and `oracles_v0.json` paired with pure-CPU C++20 headers.
 
-### 4.1 Multi-Layout Registry (`v0` Draft — Not Frozen)
+### 4.1 Multi-Layout Registry (`v0` — `xetile16_v0` `@status: stable`, Registry Extensible)
 - `XeTile16` is the **first registered layout family**, not a monopoly. Future architectures and workloads remain free to register competing layouts (for example, `q8p_m8`, `q4k_muse_vnni`, `unsloth_bal_m16`/`m32`).
 - Every registered layout descriptor is:
   - **Arch-tagged** (e.g., `xe2_bmg_g31`) and **quant-type-tagged** (e.g., `band_map(type, K)`).
   - **Bijective** with pure-CPU/C `pack` and `unpack` reference functions asserting `unpack(pack(x)) == x` using **valid-range / canonical-padded equality** whenever `K` requires padding.
   - **Tail-explicit**: `band_map(type, K)` must document either an exact pad rule or fail-closed rejection for non-divisible dimensions.
   - **Streaming-capable**: pack per shard or per expert on low-RAM hosts instead of requiring a full second host copy.
-- **Honest memory claim:** **`0 B` extra resident weight VRAM beyond declared padding**. Peak temporary **device** and **host** repack scratch must be declared and recorded separately, with fail-closed rollback on conversion error so weights are never left half-converted.
+- **Honest memory claim:** **`0 B` extra resident weight VRAM beyond declared padding**. Peak temporary **device** and **host** repack scratch must be declared and recorded separately, with documented failure semantics (`atomic_no_mutation` rollback or `invalidate_on_midflight_error` discard/reload — matching `layouts_v0.json`, never leaving half-converted weights active).
 - **Read-only `mmap` engines** (such as `llama.cpp`) **pack-on-upload** into device buffers without mutating the host `mmap` region.
 
 ### 4.2 Named-Oracle Numerics Namespace
@@ -97,7 +98,7 @@ Bare labels like `EXACT_0ULP` or `FAST_DPAS` are retired from the specification 
 
 | Contract Mode | Required Fields | Rule |
 | --- | --- | --- |
-| `EXACT(oracle_id, input_domain)` | Named reference function **bound to the unchanged model's reference arithmetic** (never a self-chosen fast-kernel oracle), reduction tree, FMA behavior (`B70_NO_FMA`/`INK_NO_FMA`), denormals, signed zero, explicit NaN handling, declared input domain | **Bitwise equality** within `input_domain`. Only `EXACT` bound to the unchanged model's reference arithmetic may be labeled lossless. |
+| `EXACT(oracle_id, input_domain)` | `oracle_kind`: `byte_bijection` (pack/unpack identity; no arithmetic binding needed) vs `arithmetic` (`reference_arithmetic_bound: true` bound strictly to the unchanged model's reference arithmetic — never a self-chosen fast-kernel oracle — required for `lossless: true`). Reduction tree, abstract `fma_policy` enum (backend flags live in profiles, not env var names), denormals, signed zero, explicit NaN handling, declared input domain (see [`ikc-consensus-plan.md`](ikc-consensus-plan.md)) | **Bitwise equality** within `input_domain`. Only `EXACT` (`arithmetic`) bound to the unchanged model's reference arithmetic may be labeled lossless. |
 | `BOUNDED(oracle_id, input_domain, rel_l2, max_abs, task_gate_id)` | Named oracle, activation/outlier distribution in `input_domain`, tensor bounds, and a named passing task-quality gate | Never labeled lossless (tensor bounds alone do not prove task equivalence). Requires owner approval to become a default. |
 | `LOSSY(oracle_id, input_domain, act_dtype, error_bound)` | Named oracle, activation/outlier distribution, reduced activation/KV dtype, and error bound | Explicit lossy mode (e.g., INT8/FP8/FP4 activation or KV quantization). Opt-in or owner-approved default only. |
 
@@ -114,7 +115,7 @@ Bare labels like `EXACT_0ULP` or `FAST_DPAS` are retired from the specification 
   - Under **either** route, run a **fresh-process E2E sanity check** with **`>= 2` fresh processes per arm** against a **preregistered gross-regression threshold** derived from the bucket's A/A E2E noise band (capturing host-side descriptor and launch-cadence overhead on `< 50 µs` decode kernels without expecting two fresh processes to resolve `1%`).
 - **Mandatory static & runtime gates** (implemented in [`arcane/tests/arcane_kernel_gate.py`](../arcane/tests/arcane_kernel_gate.py)):
   - `arcane/tests/arcane_zeinfo.py` + `ocloc` stderr spill parsing (`Spill memory used`) across **every instantiated kernel variant** (not only default build flags).
-  - `priv=0`, `ptmb=False` (`per_thread_memory_buffers` absent in `.ze_info`, matching `arcane_zeinfo.py`), `TOTAL_NEW_GPU_FAULTS=0`.
+  - `priv=0`, `ptmb=False` (zero `per_thread_memory_buffers` entries — key absent or empty list `[]` in `.ze_info`, matching `arcane_zeinfo.py`), `TOTAL_NEW_GPU_FAULTS=0`.
   - Transitive env-read gate banning `getenv()` and `env_*()` inside newly graduated `arcane/include/kernels/` headers against [`arcane/tests/kernel_gate_env_allowlist.json`](../arcane/tests/kernel_gate_env_allowlist.json).
 
 ---
@@ -141,7 +142,7 @@ Split execution correctness from machine-specific operating guardrails so foreig
 | Gate | Requirement | Exit Evidence |
 | --- | --- | --- |
 | **G0 — Spec & Contract** | Layout ID and/or oracle ID, supported shapes, tail/pad rule, scratch/aliasing contract, CPU golden vectors, and upfront workload bucket list | Validated G0 manifest (`arcane_kernel_gate.py g0-validate`) + golden test vectors |
-| **G1 — Header Isolation** | Lives in `arcane/include/kernels/<family>/`; zero model includes, zero transitive `getenv()`/`env_*()` reads, zero mutable namespace-scope globals | Passes `-DB70_SHARED_HOST_ONLY` CPU test + `arcane_kernel_gate.py env-check` + decoupled `< 30`-kernel `< 60s` GPU test |
+| **G1 — Header Isolation** | Lives in `arcane/include/kernels/<family>/`; zero model includes, zero transitive `getenv()`/`env_*()` reads, zero mutable static/global state (including function-local `static` pools, mutex caches, and `thread_local` scratch) | Passes `-DB70_SHARED_HOST_ONLY` CPU test + `arcane_kernel_gate.py env-check` + decoupled `< 30`-kernel `< 60s` GPU test |
 | **G2 — Dual-Contract Proof** | Named-oracle `EXACT`/`BOUNDED`/`LOSSY` checks, `>= 99%` per bucket (Section 5), 0 spill (`.ze_info` + `ocloc` stderr across all variants), 0 GPU faults | ISA-equivalence + identical dispatch receipt, **or** paired-timing receipt (`abba-ci`) + all-variant spill audit + `>= 2` fresh processes per arm E2E sanity |
 | **G3 — Consumer & Shelf** | **`stable`** requires **`>= 2` real consumers**, where one consumer = a distinct model graph/family (within Arcane) or an external adapter (multiple quant paths inside one model count as **1** consumer). Single-consumer G2-passing headers sit on an explicit **`@status: experimental`** shelf (no premature ABI promise). | Recorded consumer list (`>= 2` for `stable`, `1` for `@status: experimental`) passing G0–G2 |
 | **G4 — Optional Tier B Facade** | Post-feasibility-spike (including compiler-upgrade ABI check) 1-family-per-TU L0/AOT module (`plan()`/`append()`), starting with 1 fused span + canonical ops | Measured Tier B vs Tier A overhead table (including host submission cost) per op and span |
@@ -172,10 +173,10 @@ Split execution correctness from machine-specific operating guardrails so foreig
    - Defer PyTorch/`vLLM-XPU` adapters until the contract survives `llama.cpp`.
 6. **G4 — Optional Tier B Facade — DONE (Wave-65, `@status: experimental`):**
    - Landed [`arcane_tier_b_v0.h`](../arcane/include/tier_b/arcane_tier_b_v0.h), [`tier_b_v0_kernels.hpp`](../arcane/include/kernels/tier_b/tier_b_v0_kernels.hpp), [`tier_b_v0_free_funcs.cpp`](../arcane/src/tier_b/tier_b_v0_free_funcs.cpp), and [`arcane_tier_b_v0.cpp`](../arcane/src/tier_b/arcane_tier_b_v0.cpp) (`plan()`/`append()` C-ABI facade linking neither `libsycl` nor `libur_`, plus standalone runners under `arcane/tests/tier_b/`).
-   - Verified on Card 4 (`0000:a3:00.0`, NEO driver `17014558`, `icpx 2026.1.1`, `ocloc 26.22`/`26.44` × `imm`/`reg`) across `rms_norm_row`, `vec_scale_add`, and `fused_residual_rms_norm`: `20/20` gates pass, `0-ULP` parity across all arms/oracles/signed-zero/NaN-payload/event-chain, `abi_identical=true`, `0/0/0` spills/priv/ptmb, `0` GPU faults, `36,384` ASan/UBSan/LSan CPU checks, and Tier B `reg` halving burst submit cost (`~1.9 -> ~0.9 µs/launch`). Empirically verified Intel NEO `17014558` tracks device USM per driver/device across same-device contexts, so cross-context USM isolation stays caller-enforced on NEO alongside `zeEventPoolGetDevices`. Receipts: [`results/tier-b-g4-facade-wave65.md`](../results/tier-b-g4-facade-wave65.md) and [`results/tier-b-g4-facade-wave65.json`](../results/tier-b-g4-facade-wave65.json).
+   - Verified on Card 4 (`0000:a3:00.0`, NEO driver `17014558`, `icpx 2026.1.1`, `ocloc 26.22`/`26.44` × `imm`/`reg`) across `rms_norm_row`, `vec_scale_add`, and `fused_residual_rms_norm`: `20/20` gates pass, `0-ULP` parity across all arms/oracles/signed-zero/finite + edge-value parity/event-chain (narrowed from NaN-payload wording per `tier_b_v0_kernels.hpp`), `abi_identical=true`, `0/0/0` spills/priv/ptmb, `0` GPU faults, `36,384` ASan/UBSan/LSan CPU checks, and Tier B `reg` halving burst submit cost (`~1.9 -> ~0.9 µs/launch`). Empirically verified Intel NEO `17014558` tracks device USM per driver/device across same-device contexts, so cross-context USM isolation stays caller-enforced on NEO alongside `zeEventPoolGetDevices` (detectable affinity checks & late-error poisoning aligned with [`ikc-consensus-plan.md`](ikc-consensus-plan.md)). Receipts: [`results/tier-b-g4-facade-wave65.md`](../results/tier-b-g4-facade-wave65.md) and [`results/tier-b-g4-facade-wave65.json`](../results/tier-b-g4-facade-wave65.json).
 7. **Companion Open Tooling:**
    - Live static/CI gate: [`arcane/tests/arcane_kernel_gate.py`](../arcane/tests/arcane_kernel_gate.py) + [`arcane/tests/kernel_gate_env_allowlist.json`](../arcane/tests/kernel_gate_env_allowlist.json) + [`arcane/tests/arcane_zeinfo.py`](../arcane/tests/arcane_zeinfo.py).
-   - Promote the `b70_hw_calib` methodology (whose verified measurements already populate [`playbook/hardware/intel-bmg-g31.md`](../playbook/hardware/intel-bmg-g31.md)) into the portable in-repo [`tools/xe_calib/`](../tools/xe_calib/README.md) tool (**DONE in Wave-52** — `bmg_g31` & `bmg_g21` `0/0/0` spills, `xe-calib.v1`, auto VRAM/PCIe safety clamps, Markdown renderer).
+   - Promote the `b70_hw_calib` methodology (whose verified measurements already populate [`playbook/hardware/intel-bmg-g31.md`](../playbook/hardware/intel-bmg-g31.md)) into the portable in-repo [`tools/xe_calib/`](../tools/xe_calib/README.md) tool (**DONE in Wave-52** — `bmg_g31` & `bmg_g21` `0/0/0` spills, `xe-calib.v1`, auto VRAM/PCIe safety clamps, Markdown renderer; note [`ikc-consensus-plan.md`](ikc-consensus-plan.md) Phase 0a tracks hardening `compiler_version`/`ocloc_version`, read-only flush, high-entropy PRNG inputs, and strict device-timestamp separation).
    - Hardware-decoupled `playbook/` (`PATTERNS.md`, `ANTI-PATTERNS.md`, `hardware/<arch>.md`).
 
 ---
