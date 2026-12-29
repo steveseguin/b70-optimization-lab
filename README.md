@@ -229,6 +229,17 @@ Source builds, December 2026, one chat at a time.
 
 \* Uses 8-bit memory (Q8_0 KV). The other numbers use full 16-bit KV.
 
+**Several Muse chats on one card.** Since v2.8, `--slots 8` runs up to eight chats at once. Speeds are for all of them together,
+with 16-bit KV and no draft. The report doesn't give the prompt length. [Test details](results/muse-glimmer-1x-wave2an.md)
+
+| Decode, 8 chats together | Lossless | Balanced |
+| --- | ---: | ---: |
+| UD-Q5_K_XL | 112.9 | 195.2 |
+| UD-Q4_K_XL | 107.9 | 273.6 |
+
+Each copy of the model needs its own card. Drafts, prompt lookup and images don't work in this mode, and `b70` always picks the
+most likely word. Source builds can run [up to 16 chats](results/muse-glimmer-1x-wave-p1a.md), which v2.8 can't.
+
 **DeepSeek V4.1 Flash 1214 on six B70s.** Weights: UD-IQ2_XXS (about 2-bit) with MXFP8 Engram. Draft: DSpark Q8_0, up to
 five tokens at a time. Full 16-bit KV in both modes. Prefill and decode are from separate builds: [prefill](results/deepseek41-wave49.md), [decode](results/deepseek41-wave33.md)
 

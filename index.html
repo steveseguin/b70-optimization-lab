@@ -124,9 +124,6 @@ Style genome (duotone-hixffp):
   .model-picker .native-observation small { display: block; white-space: normal; font-family: var(--body); font-size: 11.5px; font-weight: 400; line-height: 1.4; margin-top: 4px; color: var(--muted); }
   .research-links.native-result-link { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; margin-bottom: 20px; }
   .native-result-link .status { margin: 0; }
-  #flash-next-record p { max-width: 80ch; }
-  #flash-next-record h3 { margin: 28px 0 8px; }
-  #flash-next-record .pick-bars { max-width: 640px; }
   .section-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 16px 0 24px; }
   .section-actions a:not(.button) { border-bottom: 1px solid currentColor; font-size: 13px; }
   .guide-actions .icon-btn { padding: 5px 7px; line-height: 0; }
@@ -201,8 +198,6 @@ Style genome (duotone-hixffp):
   #small-quick { margin-top: 28px; }
   #small-quick > summary { cursor: pointer; font-weight: 700; padding: 14px 0; }
   .pick-val a { text-decoration: underline; text-underline-offset: 3px; }
-  .long-task-bars { max-width: 640px; margin: 14px 0; }
-  .long-task-bars .pick-note { margin: 8px 0 0; }
   @media (max-width: 420px) { .pick-bar-row { grid-template-columns: 90px minmax(12px, 1fr) 125px; } }
   .pick-note { margin: 2px 0 0; font-size: 11.5px; color: var(--muted); grid-column: 1 / -1; }
   .pick-links { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding-top: 2px; }
@@ -418,6 +413,8 @@ Style genome (duotone-hixffp):
   details.archive-drawer .drawer-body { padding: 6px 18px 22px; }
   details.archive-drawer .drawer-body > section { padding: 20px 0 8px; }
   details.archive-drawer .drawer-body > section > .wrap { padding: 0; max-width: none; }
+  #drawer-research p a:not(.button) { text-decoration: underline; text-underline-offset: 3px; }
+  #drawer-research tbody th { text-align: left; }
   .archive-stack, .archive-drawer, .drawer-body { min-width: 0; overflow-wrap: anywhere; }
 
   @media (max-width: 900px) {
@@ -772,6 +769,7 @@ b70 run lfm3-1.7b</pre></div>
           </tbody>
         </table>
         <p class="bench-note">* 8-bit KV. The rest use full 16-bit KV. <a href="results/muse-glimmer-1x-3quant-scorecard.md">Test details</a></p>
+        <p class="bench-note"><strong>Eight chats at once:</strong> with UD-Q5_K_XL weights, all eight together get 112.9 tok/s in Lossless and 195.2 in Balanced. 16-bit KV, no draft. The report doesn't give the prompt length. <a href="results/muse-glimmer-1x-wave2an.md">Test details</a></p>
       </article>
       <article>
         <p class="bench-kind">6 B70s · Chat and code</p>
@@ -1029,9 +1027,10 @@ b70 run lfm3-1.7b</pre></div>
       <details class="archive-drawer" id="drawer-featured">
         <summary>
           <span class="drawer-title">Older picks by task</span>
-          <span class="drawer-sub">Mostly vLLM, llama.cpp and ComfyUI setups</span>
+          <span class="drawer-sub">October 2026, before Arcane: vLLM, llama.cpp and ComfyUI</span>
         </summary>
         <div class="drawer-body">
+    <p class="bench-note"><strong>Setting up a B70 today?</strong> Start with <a href="#by-cards">Choose by card count</a> instead. The picks below are from October and mostly use other software. We keep them for comparison.</p>
 <!-- BEGIN GENERATED FEATURED PICKS -->
 <section id="featured">
   <div class="wrap">
@@ -1913,18 +1912,20 @@ b70 run lfm3-1.7b</pre></div>
     </aside>
 <section id="flash-next-record">
   <div class="wrap">
-    <h2>Flash-Next on one, two or four cards</h2>
-    <p><strong>Two-card own-runtime result:</strong> the IQ3_XXS version writes <strong>58.56&ndash;58.63 tok/s</strong> and reads a 512-token prompt at <strong>75.88&ndash;75.97 tok/s</strong> across two fresh loads. Full-output quality and portable replay checks remain pending. These are lab measurements using different weights and software from the four-card FP8 result below. Both the one- and two-card own-runtime setups need a computer with <strong>128 GiB of host RAM</strong> (system memory), not only the graphics cards.</p>
-    <div class="section-actions"><a class="button" href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html#text-observations">Two-card results and recipe</a><a class="button secondary" href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html#text-observations">One-card results</a><a class="button secondary" href="own-runtime.html">How the own runtime works</a></div>
-    <h3>Four-card FP8 result</h3>
-    <p>Qwen3.8 Flash-Next is a 125B model with about 6B parameters active per token. Its certified single-user FP8 result is <strong>46.854250 tok/s</strong> on four B70s, with one target-verified draft token and full BF16 KV. Lossless here means matching the registered target outputs; the inherited code-task miss remains in the quality report.</p>
-    <div class="pick-bars">
-      <div class="pick-bar-row"><span class="pick-bar-label"><a href="models/qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913.html">Current</a></span><div class="pick-track"><div class="pick-fill" style="width:100%"></div></div><span class="pick-val">46.85 tok/s</span></div>
-      <div class="pick-bar-row"><span class="pick-bar-label"><a href="models/qwen38-flash-next-fp8-tp4-mtp1-qsafused-b70-38tps-20260907.html">Previous</a></span><div class="pick-track"><div class="pick-fill" style="width:80.73%"></div></div><span class="pick-val">37.83 tok/s</span></div>
+    <h2>Qwen3.8 Flash-Next on one, two or four cards</h2>
+    <p>A 125B model that uses about 6B at a time. These tests are from September and October, for one user, and don't use Arcane.</p>
+    <div class="scroller" role="region" tabindex="0" aria-label="Flash-Next results">
+    <table>
+      <thead><tr><th scope="col">Setup</th><th scope="col">Weights</th><th scope="col" class="r">Prefill (tok/s)</th><th scope="col" class="r">Decode (tok/s)</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><a href="models/qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913.html">4 cards, vLLM</a></th><td>FP8, MTP draft</td><td class="num r">&mdash;</td><td class="num r">46.85</td></tr>
+        <tr><th scope="row"><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html#text-observations">2 cards, our October engine</a></th><td>UD-IQ3_XXS</td><td class="num r">75.9</td><td class="num r">58.6</td></tr>
+        <tr><th scope="row"><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html#text-observations">1 card, our October engine</a></th><td>UD-IQ3_XXS</td><td class="num r">32.6 to 32.8</td><td class="num r">31.5 to 31.8</td></tr>
+      </tbody>
+    </table>
     </div>
-    <p>Both bars use the fixed cold realistic suite and the median across prompt classes after the first token. One user, four cards; separate scale from the shared-chat results above. Prompt-reading speed at 512 tokens is not measured for this setup.</p>
-    <div class="section-actions"><a class="button" href="models/qwen-flash-next.html">Results and comparisons</a><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913/README.md">Expert reproduction guide</a></div>
-    <p class="sub">Expert lab replay; clean-host install and portable container still pending.</p>
+    <p>The FP8 and IQ3 rows use different weights and tests, so don't compare them directly. Output quality isn't fully checked for the IQ3 rows, which also need 128 GiB of system RAM. The FP8 setup still misses one coding task. All three are for experts.</p>
+    <p><a href="models/qwen-flash-next.html">More results</a> &middot; <a href="own-runtime.html#engine-archive">Our older engines</a></p>
   </div>
 </section>
 
@@ -1932,38 +1933,34 @@ b70 run lfm3-1.7b</pre></div>
   <div class="wrap">
     <h2>Continuous video on four B70s (ComfyUI)</h2>
     <p>This is an older ComfyUI setup. Arcane now has <a href="#recent-benchmarks">its own LTX 2.5 program</a> for single clips.</p>
-    <p><a href="models/ltx25-continuation-stream-b70-145f-20261010.html">LTX 2.5 continuation stream</a> makes six new seconds of 256×256 video per chunk. The measured early window took <strong>5.24 seconds per chunk</strong> (52 intervals before pacing began). This is a scoped timing observation, not a sustained speed guarantee.</p>
-    <p>Saved output hashes matched the reference chain for the compared chunks. The guide shows the progression, exact setup, memory limits and remaining seam/audio checks. The public runtime rebuild is incomplete; this is an expert lab replay.</p>
+    <p>It adds six new seconds of 256×256 video at a time, in about <strong>5.24 seconds</strong> each. That covers an early stretch of one run, not a long session. The joins between pieces and the sound still need checking.</p>
     <p><a class="button" href="models/ltx25-continuation-stream-b70-145f-20261010.html">Video results and limits</a> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/ltx25-continuation-stream-b70-145f-20261010/README.md">Reproduction guide and receipts</a></p>
   </div>
 </section>
 
 <section id="multi-user">
   <div class="wrap">
-    <p class="teaser-strip">
-      <span class="key"><span class="dot" aria-hidden="true">&#9679;</span> measured &middot; scoped multi-user test</span>
-      <strong>875 tok/s combined</strong> &mdash; two Arc Pro B70 cards serving 64 people at once with Qwen3.8-27B FP8, with no speculative decoding and short prompts. All tested token arrays matched their sequential references; two passes used one server, so this is not a fresh-server speed certification.
-      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/data/2026-10-07-fp8-two-card-multi-user/summary.json">Read the test receipt</a> &middot; <a href="learn/multi-user.html">How serving many users works</a>
-    </p>
+    <h2>64 people on two cards (vLLM)</h2>
+    <p>Two B70s wrote <strong>875 tok/s in total</strong> for 64 people at once. That was in October with Qwen3.8-27B FP8, short prompts and no draft. Each answer matched the one the model gives when it works alone. Both passes ran on one server start.</p>
+    <p><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/qwen38-27b-b70/data/2026-10-07-fp8-two-card-multi-user/summary.json">Test details</a> &middot; <a href="learn/multi-user.html">How serving many people works</a></p>
   </div>
 </section>
 
 <section id="long-tasks">
   <div class="wrap">
     <h2 id="t-long-tasks">Long agent tasks past the context limit <span class="key"><span class="dot" aria-hidden="true">&#9679;</span> measured &middot; free download</span></h2>
-    <p><strong>ctxkeeper</strong> is a small proxy you put between an agent and any OpenAI-compatible server (vLLM, llama.cpp and others). The model is shown a 32K view: its standing rules, notes it keeps up to date and the newest turns. Everything older is archived word for word and searchable, so a long task keeps going after its history has outgrown the window. Measured with Qwen3.8-27B FP8 on two B70s:</p>
-    <div class="pick-bars long-task-bars">
-      <p class="pick-note">Questions answered about a million-token history (more is better)</p>
-      <div class="pick-bar-row"><span class="pick-bar-label">ctxkeeper</span><div class="pick-track" aria-hidden="true"><div class="pick-fill spot" style="width:99.12%"></div></div><span class="pick-val">226 / 228<small>50 minutes</small></span></div>
-      <div class="pick-bar-row"><span class="pick-bar-label">200K window</span><div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:72.81%"></div></div><span class="pick-val">166 / 228<small>every rule question wrong; 228 minutes</small></span></div>
-      <p class="pick-note">Minutes to fix 40 real bugs, same score both ways: 40/40 fixed, every rule kept, 7/7 follow-up questions (less is better)</p>
-      <div class="pick-bar-row"><span class="pick-bar-label">ctxkeeper</span><div class="pick-track" aria-hidden="true"><div class="pick-fill spot" style="width:60.55%"></div></div><span class="pick-val">33 min<small>2.9M prompt tokens read</small></span></div>
-      <div class="pick-bar-row"><span class="pick-bar-label">262K window</span><div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:100%"></div></div><span class="pick-val">55 min<small>29.9M prompt tokens read</small></span></div>
+    <p><strong>ctxkeeper</strong> is a free add-on for coding agents. It shows the model only the rules, its notes and the newest turns, and keeps everything older searchable. We tested it with Qwen3.8-27B FP8 on two B70s:</p>
+    <div class="scroller" role="region" tabindex="0" aria-label="ctxkeeper results">
+    <table>
+      <thead><tr><th scope="col">Test</th><th scope="col">With ctxkeeper (32K view)</th><th scope="col">Without</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">228 questions about a million-token history</th><td>226 right, 50 minutes</td><td>166 right, 228 minutes (200K window)</td></tr>
+        <tr><th scope="row">Fixing 40 real bugs</th><td>40 fixed, 33 minutes</td><td>40 fixed, 55 minutes (262K window)</td></tr>
+      </tbody>
+    </table>
     </div>
-    <p><strong>Works with the agents people use.</strong> Twelve open-source coding agents were run through it on the same 40-bug task, among them Cline, Goose, OpenHands, OpenCode, Qwen Code, Kimi Code, Mistral Vibe, Hermes Agent and mini-swe-agent: eleven of the twelve fixed 39 or 40 of the 40 bugs, in 14 to 38 minutes (<a href="https://skindeep.ai/context-use.html#agents">every agent's result</a>).</p>
-    <p><strong>Fits on one card.</strong> On a single B70 with a 26K view, the same model fixed all 40 bugs, kept every rule and answered 7/7 in 21 minutes.</p>
-    <p>Public domain, Python standard library only; install with pip or Docker. One model on one machine so far: other models should work if they call tools reliably, but have not been measured.</p>
-    <p><a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/ctxkeeper-v1.3.0">Download ctxkeeper 1.3.0</a> <a class="button secondary" href="https://skindeep.ai/context-use.html">Download and setup guide</a> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/tools/ctxkeeper/README.md">Full instructions</a></p>
+    <p>Eleven of twelve coding agents fixed 39 or 40 of the bugs with it (<a href="https://skindeep.ai/context-use.html#agents">results</a>). We have only tested one model on one machine.</p>
+    <p><a class="button" href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/ctxkeeper-v1.3.0">Download ctxkeeper 1.3.0</a> <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/tools/ctxkeeper/README.md">Setup and full results</a></p>
   </div>
 </section>
 
