@@ -51,9 +51,9 @@ _MANUAL_WINDOW_S = 30          # arcane-voice buffers one Whisper window (480000
 _MIN_THRESHOLD = 0.15          # Silero's hysteresis: speech ends below threshold - 0.15, which must stay above 0
 _MIN_OFFSET_PROB = 0.05
 _VAD_FRAME_MS = 32
-# The tuning is what arcane-voice starts with. It is always sent, because arcane-voice keeps what a config leaves out.
+# Use a shorter silence hold for conversations. Send every setting on reset: STT retains omitted values.
 _VAD_DEFAULTS = {"type": "server_vad", "create_response": True, "interrupt_response": True,
-                 "threshold": 0.5, "prefix_padding_ms": 224, "silence_duration_ms": 480}
+                 "threshold": 0.5, "prefix_padding_ms": 224, "silence_duration_ms": 384}
 
 
 class RealtimeError(ValueError):
@@ -119,7 +119,8 @@ class ClauseSplitter:
     clause of only that is dropped.
     """
 
-    FIRST, LATER = (20, 60), (80, 200)
+    FIRST, LATER = (1, 60), (80, 200)
+    _LINK = frozenset("and are but can for from has have into its not our that the their this was when which will with you your".split())
     _WIDE = "。！？；，、"
     _STRONG, _SOFT = ".!?…。！？", ",;:—；，、"
     _ABBREVIATIONS = frozenset("mr mrs ms dr prof st vs etc e.g i.e no".split())
@@ -148,10 +149,24 @@ class ClauseSplitter:
     def _cut(self) -> int:
         buf, (low, high) = self._buf, self.FIRST if self._first else self.LATER
         soft = 0
+        # Only the opening phrase is latency-sensitive. Look at the prefix up
+        # to each completed word so token boundaries cannot change the cuts.
         for end in range(low, min(high, len(buf)) + 1):
             kind = self._boundary(buf, end)
-            if kind == "strong" or (kind == "soft" and self._first):
+            if kind == "strong":
                 return end
+            if self._first:
+                if kind == "soft" and (buf[end-1] in self._WIDE or len(buf[:end].split()) >= 2):
+                    return end
+                if end >= 18 and buf[end-1].isspace():
+                    words = buf[:end].split()
+                    if 4 <= len(words) <= 6 and words[-1].isalpha():
+                        # Don't strand articles, auxiliaries or prepositions at
+                        # the pause. Numbers and abbreviated titles wait too.
+                        last = words[-1].casefold()
+                        if (len(last) >= 4 and last not in self._LINK
+                                and (len(words) > 4 or end >= 20)):
+                            return end
             soft = end if kind else soft
         if len(buf) <= high:
             return 0
@@ -710,7 +725,10 @@ class RealtimeSession:
     def _stt_config(config: dict) -> dict:
         vad, tuning = config["turn_detection"], {}
         if vad is not None:
-            tuning = {"pre_roll_ms": int(vad["prefix_padding_ms"]), "overhang_ms": int(vad["silence_duration_ms"]),
+            # Realtime never displays Whisper partials. Decode each utterance once,
+            # and finish a wordless turn explicitly instead of waiting for a timeout.
+            tuning = {"partial_interval_ms": 0, "emit_empty_final": True,
+                      "pre_roll_ms": int(vad["prefix_padding_ms"]), "overhang_ms": int(vad["silence_duration_ms"]),
                       "onset_prob": vad["threshold"],
                       "offset_prob": max(_MIN_OFFSET_PROB, round(vad["threshold"] - _MIN_THRESHOLD, 4))}
         return {"vad": "off" if vad is None else "silero", "encoding": "pcm_s16le",

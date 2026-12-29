@@ -659,6 +659,28 @@ class TextTests(unittest.TestCase):
                          ["今天天气很好我们一起去公园散步然后回家吧。", "好的"])
         self.assertEqual(self.split("*** !!! ... --- *** !!! ... --- *** ", 1), [])
 
+    def test_opening_phrase_is_chunk_invariant(self):
+        for opening, rest in [
+            ("Yes, certainly, ", "we can try that now."),
+            ("In short: ", "it depends on the input."),
+            ("The pedals turn the wheels ", "and the bike moves forward."),
+            ("Change the active project ", "and show me progress."),
+            ("Your result is 3.14 ", "units.")]:
+            text = opening + rest
+            for size in range(1, len(text) + 1):
+                parts = self.split(text, size)
+                self.assertEqual("".join(parts), text)
+                if "3.14" in text:
+                    self.assertIn("3.14", parts[0])
+                else:
+                    self.assertEqual(parts[0], opening)
+
+    def test_opening_does_not_shorten_later_clauses(self):
+        stream = rt.ClauseSplitter()
+        self.assertEqual(stream.push("Yes. "), ["Yes. "])
+        self.assertEqual(stream.push("This is the longer follow up, and here is more. "), [])
+        self.assertEqual(stream.flush(), ["This is the longer follow up, and here is more. "])
+
     def test_truncate_clauses(self):
         clauses = [rt.Clause("Hello there. ", 0, 1000, 24000), rt.Clause("How are you today? ", 1000, 3000, 48000)]
         texts = lambda ms: [c.text for c in rt.truncate_clauses(clauses, ms)]
@@ -987,7 +1009,8 @@ class SessionTests(SessionCase):
         kind, stt = self.stt.calls[-2]
         self.assertAlmostEqual(stt.pop("offset_prob"), 0.45)
         self.assertEqual(stt, {"vad": "silero", "encoding": "pcm_s16le", "sample_rate": 16000, "onset_prob": 0.6,
-                               "pre_roll_ms": 200, "overhang_ms": 500})
+                               "pre_roll_ms": 200, "overhang_ms": 500,
+                               "partial_interval_ms": 0, "emit_empty_final": True})
         for bad in ({"temperature": float("nan")}, {"temperature": True}, {"voice": ""}, {"turn_detection": "off"},
                     {"voice": "ok", "max_response_output_tokens": 0}, {"output_audio_format": "g711_ulaw"},
                     {"turn_detection": {"interrupt_response": 1}}, None,
@@ -1108,7 +1131,7 @@ class SessionTests(SessionCase):
         self.assertEqual([text for _, text in self.transcripts()], ["One", "Two three"])
 
     def test_no_wait_for_a_final_after_a_full_window_and_silence(self):
-        for end in (28000, 28480):  # 480 ms of silence end an utterance, so nothing was said after 28000
+        for end in (28000, 28000 + rt._VAD_DEFAULTS["silence_duration_ms"]):
             for final_first in (True, False):
                 with self.subTest(end=end, final_first=final_first):
                     self.session(FakeLlm(["Ok."]))
@@ -1388,7 +1411,8 @@ class SessionTests(SessionCase):
         self.session()
         defaults = self.created["session"]["turn_detection"]
         self.assertEqual(self.stt.calls, [("config", {
-            "vad": "silero", "encoding": "pcm_s16le", "sample_rate": 24000, "pre_roll_ms": 224, "overhang_ms": 480,
+            "vad": "silero", "encoding": "pcm_s16le", "sample_rate": 24000, "pre_roll_ms": 224, "overhang_ms": 384,
+            "partial_interval_ms": 0, "emit_empty_final": True,
             "onset_prob": 0.5, "offset_prob": 0.35})])
         for vad in ({"threshold": 0.8, "silence_duration_ms": 900}, None, {"type": "server_vad"}):
             self.send("session.update", session={"turn_detection": vad})
