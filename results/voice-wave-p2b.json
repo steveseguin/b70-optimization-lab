@@ -1,0 +1,55 @@
+{
+  "wave": "Wave-P2B",
+  "title": "Zero-Dependency Clean-Room C++20 Arcane Voice Foundation",
+  "date_utc": "2026-12-29",
+  "base_commit": "7782fd5cee",
+  "models": {
+    "opus": "none(track-a-p2a)",
+    "kimi": "impl+r1-fix",
+    "astra": "partial-audit-xhigh(flagged-istft-overflow;false-positive-filter)",
+    "carbon": "r1+r2-audit(PASS)"
+  },
+  "playbook": "no-change(CPU-only zero-dep audio/DSP/safetensors/G2P foundation; no GPU kernel or hardware-ceiling changes)",
+  "scope": [
+    "arcane/voice/audio_io.hpp",
+    "arcane/voice/simd_avx2.hpp",
+    "arcane/voice/tensor_ops.hpp",
+    "arcane/voice/weights.hpp",
+    "arcane/voice/vad_silero.hpp",
+    "arcane/voice/g2p_en.hpp",
+    "arcane/voice/tests/test_voice_foundation_cpu.cpp"
+  ],
+  "gpu_rebuild": false,
+  "third_party_deps": [],
+  "mmap_used": false,
+  "avx512_used": false,
+  "zmm_count": 0,
+  "ldd_libs": ["linux-vdso.so.1", "libstdc++.so.6", "libm.so.6", "libgcc_s.so.1", "libc.so.6", "/lib64/ld-linux-x86-64.so.2"],
+  "tests": {
+    "avx2": {"passed": 41, "failed": 0, "assertions": 89083},
+    "scalar": {"passed": 41, "failed": 0, "assertions": 89066},
+    "asan_ubsan": {"passed": 41, "failed": 0, "assertions": 89083},
+    "portable_no_mavx2": {"passed": 41, "failed": 0, "assertions": 89083}
+  },
+  "audits": {
+    "carbon_r1": {"id": "568517ab", "p0": 2, "p1": 8, "p2": 11, "verdict": "FAIL"},
+    "carbon_r2": {"id": "6276d736", "p0": 0, "p1": 0, "p2": 10, "verdict": "PASS"},
+    "astra_xhigh": {
+      "task": "task-23207",
+      "exit": 1,
+      "note": "Exited on false-positive OpenAI cybersecurity content filter while reading parsers; flagged unchecked size_t math in istft before exit, which was fixed and re-verified across all 4 builds."
+    }
+  },
+  "post_r2_hardening": [
+    "simd_avx2.hpp:856 guarded padded.size() - hop_length underflow in stft",
+    "simd_avx2.hpp:876-890 checked size_t overflow in istft frames_span and left_pad + out_len + right_pad",
+    "audio_io.hpp:128 enforced 18u + cb_size <= sz for WAVE_FORMAT_EXTENSIBLE"
+  ],
+  "deferred_p2": [
+    "simd_avx2.hpp: center=false uses symmetric internal padding (differs from PyTorch unpadded center=False; align during Wave-P2D STT/TTS wiring)",
+    "simd_avx2.hpp: add >=16384 fft_inplace double-twiddle regression test",
+    "weights.hpp: shapes like [1e9, 1e9, 0] rejected before trailing zero dim",
+    "vad_silero.hpp: push(nullptr, n>0) silent return vs throw",
+    "g2p_en.hpp: malformed '-$-5', acronym-vs-custom-dict ordering, Kokoro v1.0 affricate/diphthong vocab check during Wave-P2D"
+  ]
+}
