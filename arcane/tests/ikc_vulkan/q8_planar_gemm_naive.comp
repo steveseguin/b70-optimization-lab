@@ -1,0 +1,49 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Naive baseline for P-method: one thread per output element, scalar loads, no tiling.
+// Layout: ikc:layout/q8_0-planar@1 (K % 64 == 0).
+//   planar byte layout = [N][K] int8 qs at byte 0, then [N][K/32] FP16 scales at byte N*K.
+// Both planes are read from a single uint storage buffer (scale plane starts at uint index (N*K)/4).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float x[]; } xb;
+layout(set = 0, binding = 1) readonly buffer WBuf { uint w[]; } wb;
+layout(set = 0, binding = 2) writeonly buffer YBuf { float y[]; } yb;
+layout(push_constant) uniform Push { uint m; uint n; uint k; uint aux; } pc;
+
+float load_qs(uint index) {
+    uint word = wb.w[index >> 2u];
+    uint byte_val = (word >> ((index & 3u) * 8u)) & 0xFFu;
+    int q = int(byte_val) - (byte_val >= 128u ? 256 : 0);
+    return float(q);
+}
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint total = pc.m * pc.n;
+    if (idx >= total) {
+        return;
+    }
+    const uint row = idx / pc.n;
+    const uint col = idx % pc.n;
+    const uint K = pc.k;
+    const uint nblocks = K / 32u;
+    const uint qs_row = col * K;
+    // K % 64 == 0 implies K/32 is even, so each row's scale block starts on an even scale index.
+
+    float acc = 0.0;
+    for (uint b = 0u; b < nblocks; ++b) {
+        uint sidx = col * nblocks + b;
+        uint s_word = (pc.n * K) / 4u + (sidx >> 1u);
+        uint packed_sc = wb.w[s_word];
+        uint half_bits = (packed_sc >> ((sidx & 1u) * 16u)) & 0xFFFFu;
+        float scale = unpackHalf2x16(half_bits).x;
+
+        for (uint j = 0u; j < 32u; ++j) {
+            uint k = b * 32u + j;
+            acc += xb.x[row * K + k] * (load_qs(qs_row + k) * scale);
+        }
+    }
+    yb.y[idx] = acc;
+}

@@ -1,5 +1,12 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-IKC1D — Real Vulkan Backend Profile on B70 (`0000:43:00.0`, `tools/ikc/profiles/vulkan/`, `17/17 OK`, Zero Core Edits, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=none kimi=impl astra=none carbon=audit(1-round-5p1-fixed)
+  - playbook: updated(playbook/hardware/intel-bmg-g31.md)
+  - **Mesa `25.2.8` ANV Capability Finding:** `VK_KHR_pipeline_executable_properties` exposes 12 `UINT64` stats including `Spill Count` and `Fill Count` (instruction counts, **no `spill_bytes` stat**) + `Scratch Memory Size`. `profile.json` sets `spill_bytes: false, spill_count: true, register_gates: false` (no `"default"` key); `probe()` returns `spill_bytes=null/unsupported` on count-only receipts, `5/unsupported` on raw SPIR-V/`spirv-val`, and `1/fail` on non-zero `exit_code`.
+  - **Live B70 (`0000:43:00.0`):** `L` (`ikc:layout/q8_0-planar@1`) exact golden SHA-256 bijection (`64x256` & `13x192`, non-mult-64 rejected); `N` (`BOUNDED`, FP64 ref) `rms_norm` `max_rel_err=1.53e-7` / `rel_l2=5.20e-8`, `q8_planar_gemm` `task_gate_pass=true` `nv_diff=0.0`; `P-method` (methodology only, not rival `P`) 24 ABBA blocks `naive/vec = 1.6596×` (A/A `1.0023`); `TOTAL_NEW_GPU_FAULTS=0`.
+  - **Audit & Gates:** Carbon Pro 1-round review (`05fd6c0a`, `0/5/5`) fixed in 1 pass (strict duplicate-key/`NaN`/sibling-conflict JSON parsing, non-zero `exit_code` first, `N%32!=0` OOB guard, `pipelineExecutableInfo` + `CAPTURE_STATISTICS_BIT_KHR`, full VkBuffer/host cleanup, deferred `fopen`, `bgy` poison, `UINT64` guard). `test_ikc_vulkan_profile 17/17`, `multi_profile_default 6/6`, `offline_profiles 34/34`, `ikc_lints 12/12`, `lint_core 0`, Core diff vs `2afd494a60` empty. **Receipts:** [`results/ikc-vulkan-b70-steve-b70s.md`](results/ikc-vulkan-b70-steve-b70s.md), [`results/ikc-vulkan-b70-steve-b70s.json`](results/ikc-vulkan-b70-steve-b70s.json).
+
 - Dec 29 (UTC) **Wave-73D2 — IKC Phase 2D Part 2 (Live `24/24` Device-Timestamp Capture, Phase 2 Ledgers v2 `11/12` + `11/12`, Astra R1→R7 `2/21/8 → PASS 0/0/0`, `.ze_info` `+0/+0/+0`, `TOTAL_NEW_GPU_FAULTS=0`):**
   - models: opus=W73D2 kimi=W73D2 astra=W73D2 carbon=W73D2
   - playbook: no-change(live device-timestamp instrumentation across inkling2/deepseek41/mla_moe/ltx25/minimax_h3 and Phase 2 Ledger v2 closure; no kernel arithmetic or tile changes)

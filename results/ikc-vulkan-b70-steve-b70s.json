@@ -1,0 +1,507 @@
+{
+  "schema": "ikc.vulkan.receipt.v1",
+  "profile_id": "vulkan",
+  "ok": true,
+  "device": {
+    "name": "Intel(R) Graphics (BMG G31)",
+    "pci_bdf": "0000:43:00.0",
+    "vendor_id": 32902,
+    "device_id": 57891,
+    "device_type": 2,
+    "api_version": "1.4.318",
+    "driver_version_hex": "0x6402008",
+    "driver_name": "Intel open-source Mesa driver",
+    "driver_info": "Mesa 25.2.8-0ubuntu0.24.04.5",
+    "queue_family": 1,
+    "timestamp_valid_bits": 64,
+    "timestamp_period_ns": 52.08333206,
+    "min_storage_buffer_offset_alignment": 4,
+    "max_compute_shared_memory_size": 131072
+  },
+  "capability_check": {
+    "spill_bytes": false,
+    "spill_count": true,
+    "pipeline_executable_properties": true,
+    "exposes_spill_bytes_stat": false,
+    "exposes_spill_count_stat": true
+  },
+  "pipelines": [
+    {
+      "name": "rms_norm_row",
+      "executables": [
+        {
+          "name": "compute",
+          "description": "SIMD32 compute shader",
+          "stages": 32,
+          "stats": [
+            {
+              "name": "Instruction Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 153
+            },
+            {
+              "name": "SEND Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 41
+            },
+            {
+              "name": "Loop Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 2
+            },
+            {
+              "name": "Cycle Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 9170
+            },
+            {
+              "name": "Spill Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Fill Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Scratch Memory Size",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Max dispatch width",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 32
+            },
+            {
+              "name": "Max live registers",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 32
+            },
+            {
+              "name": "Workgroup Memory Size",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 256
+            },
+            {
+              "name": "Source hash",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 1776542590
+            },
+            {
+              "name": "Non SSA regs after NIR",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 19
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "q8_planar_gemm_naive",
+      "executables": [
+        {
+          "name": "compute",
+          "description": "SIMD32 compute shader",
+          "stages": 32,
+          "stats": [
+            {
+              "name": "Instruction Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 486
+            },
+            {
+              "name": "SEND Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 46
+            },
+            {
+              "name": "Loop Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 1
+            },
+            {
+              "name": "Cycle Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 53652
+            },
+            {
+              "name": "Spill Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Fill Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Scratch Memory Size",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Max dispatch width",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 32
+            },
+            {
+              "name": "Max live registers",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 74
+            },
+            {
+              "name": "Workgroup Memory Size",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Source hash",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 4036788696
+            },
+            {
+              "name": "Non SSA regs after NIR",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 11
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "q8_planar_gemm_vec",
+      "executables": [
+        {
+          "name": "compute",
+          "description": "SIMD32 compute shader",
+          "stages": 32,
+          "stats": [
+            {
+              "name": "Instruction Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 359
+            },
+            {
+              "name": "SEND Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 25
+            },
+            {
+              "name": "Loop Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 1
+            },
+            {
+              "name": "Cycle Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 46940
+            },
+            {
+              "name": "Spill Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Fill Count",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Scratch Memory Size",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 0
+            },
+            {
+              "name": "Max dispatch width",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 32
+            },
+            {
+              "name": "Max live registers",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 216
+            },
+            {
+              "name": "Workgroup Memory Size",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 640
+            },
+            {
+              "name": "Source hash",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 4170348789
+            },
+            {
+              "name": "Non SSA regs after NIR",
+              "format": 2,
+              "format_name": "UINT64",
+              "value": 12
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "X": {
+    "backend_caps": {
+      "spill_bytes": false,
+      "spill_count": true,
+      "scratch_bytes": false,
+      "private_bytes": false
+    },
+    "spill_bytes": {
+      "value": null,
+      "status": "unsupported"
+    },
+    "spill_count": {
+      "value": 0,
+      "status": "pass"
+    },
+    "total_fill_count": 0,
+    "note": "spill_bytes null/unsupported; ANV reports Spill Count only"
+  },
+  "L": {
+    "canonical_id": "ikc:layout/q8_0-planar@1",
+    "ok": true,
+    "tail_policy": "fail_closed_reject",
+    "nonmultiple64_rejected": true,
+    "cases": [
+      {
+        "label": "golden_64x256",
+        "N": 64,
+        "K": 256,
+        "planar_sha256": "d78b35ed74eacdce3869d060b87e19da237612fbc260dc56f5995a7e1498f414",
+        "expected_planar_sha256": "d78b35ed74eacdce3869d060b87e19da237612fbc260dc56f5995a7e1498f414",
+        "raw_sha256": "4fe8811248aac18323492d3a9703eb42031d96115f3d7436a680b1d0311292bd",
+        "unpacked_sha256": "4fe8811248aac18323492d3a9703eb42031d96115f3d7436a680b1d0311292bd",
+        "golden_planar_match": true,
+        "golden_raw_match": true,
+        "bijection_match": true,
+        "unpack_equal": true,
+        "src_unmodified": true
+      },
+      {
+        "label": "non_tile_edge_13x192",
+        "N": 13,
+        "K": 192,
+        "planar_sha256": "d3b54cf2cf4798e603bd777d5a106bd93b0faae9f5619dc74971663620ec5b31",
+        "expected_planar_sha256": "d3b54cf2cf4798e603bd777d5a106bd93b0faae9f5619dc74971663620ec5b31",
+        "raw_sha256": "7abb944cddd637411530503ae1e8b15b290293e9d9bf3cc44066cd98800b950a",
+        "unpacked_sha256": "7abb944cddd637411530503ae1e8b15b290293e9d9bf3cc44066cd98800b950a",
+        "golden_planar_match": true,
+        "golden_raw_match": true,
+        "bijection_match": true,
+        "unpack_equal": true,
+        "src_unmodified": true
+      }
+    ]
+  },
+  "N": {
+    "ok": true,
+    "rms_norm_row": {
+      "oracle_kind": "BOUNDED",
+      "intermediate_rounding": "fp32",
+      "task_gate_id": "ikc-task-gate/vulkan-rms-norm-row-bounded-v1",
+      "task_gate_pass": true,
+      "max_rel_err": 1.53375475e-07,
+      "max_rel_err_tol": 0.0001,
+      "rel_l2": 5.19575788e-08,
+      "rel_l2_tol": 1e-05,
+      "nonfinite": 0
+    },
+    "q8_planar_gemm": {
+      "shape": {
+        "M": 8,
+        "K": 2048,
+        "N": 1024
+      },
+      "oracle_kind": "BOUNDED",
+      "intermediate_rounding": "fp32",
+      "task_gate_id": "ikc-task-gate/vulkan-q8-planar-gemm-bounded-v1",
+      "task_gate_pass": true,
+      "rel_floor_rule": "max(|ref|, 0.01*rms_ref)",
+      "rel_floor": 83.3955702,
+      "naive": {
+        "max_abs_err": 0.0624383971,
+        "max_rel_err_pure": 0.00136290781,
+        "max_rel_err_floor": 0.000192841845,
+        "rel_l2": 8.05676346e-07
+      },
+      "vec": {
+        "max_abs_err": 0.0624383971,
+        "max_rel_err_pure": 0.00136290781,
+        "max_rel_err_floor": 0.000192841845,
+        "rel_l2": 8.05676346e-07
+      },
+      "max_rel_err_floor_tol": 0.001,
+      "rel_l2_tol": 1e-05,
+      "nonfinite": 0,
+      "naive_vs_vec_max_abs_diff": 0.0
+    }
+  },
+  "P_method": {
+    "label": "P-method (methodology validation only, not rival P)",
+    "ok": true,
+    "timing_domain": "device_timestamp",
+    "timestamp_period_ns": 52.08333206,
+    "inner_reps": 8,
+    "blocks": 24,
+    "shape": {
+      "M": 8,
+      "K": 2048,
+      "N": 1024
+    },
+    "order": "ABBA",
+    "mean_naive_ns": 316706.8065,
+    "mean_vec_ns": 190834.8206,
+    "ratio_naive_over_vec": 1.659586,
+    "aa_calibration": {
+      "pairs": 16,
+      "mean_ratio": 1.002307,
+      "std_ratio": 0.016836,
+      "min_ratio": 0.980254,
+      "max_ratio": 1.0511
+    },
+    "native_ns": [
+      311445.3049,
+      312415.357,
+      314433.5861,
+      312630.2007,
+      314355.4611,
+      315449.211,
+      314700.5132,
+      312389.3153,
+      315553.3777,
+      315436.1902,
+      318346.3464,
+      314746.0861,
+      313489.5757,
+      319993.4818,
+      315911.4506,
+      319010.4089,
+      320585.9297,
+      324016.9192,
+      318958.3255,
+      313470.0444,
+      316738.2735,
+      314329.4194,
+      316497.3881,
+      319329.4193,
+      313229.159,
+      318886.711,
+      315624.9923,
+      320143.2214,
+      311113.2737,
+      320501.2943,
+      321835.9296,
+      320846.3463,
+      316855.461,
+      319661.4505,
+      319309.888,
+      317649.7318,
+      315703.1173,
+      312656.2424,
+      320885.4088,
+      311783.8466,
+      314680.9819,
+      312513.0132,
+      317350.2527,
+      318333.3256,
+      319602.8568,
+      317148.4298,
+      320703.1172,
+      320677.0755
+    ],
+    "candidate_ns": [
+      190657.5474,
+      190865.8808,
+      190136.7141,
+      190852.8599,
+      190039.0579,
+      191145.8287,
+      191855.4641,
+      190052.0787,
+      193144.5265,
+      190273.4329,
+      191035.1516,
+      191087.2349,
+      190846.3495,
+      191516.9224,
+      189505.2037,
+      191022.1308,
+      190436.1933,
+      190488.2766,
+      191861.9745,
+      193255.2036,
+      190332.0266,
+      190351.5579,
+      190175.7766,
+      190996.0891,
+      191328.1203,
+      191412.7557,
+      193222.6515,
+      189837.2349,
+      189244.787,
+      191692.7037,
+      191497.3912,
+      191393.2245,
+      190494.787,
+      191106.7662,
+      190820.3078,
+      190722.6516,
+      192330.7245,
+      192057.287,
+      189257.8079,
+      189882.8079,
+      190592.4433,
+      189921.8704,
+      189583.3287,
+      191354.162,
+      189212.235,
+      189759.11,
+      190696.6099,
+      190716.1412
+    ]
+  },
+  "host": "steve-b70s",
+  "models": "opus=none kimi=impl astra=none carbon=audit(1-round-5p1-fixed)",
+  "playbook": "updated(playbook/hardware/intel-bmg-g31.md)",
+  "total_new_gpu_faults": 0
+}

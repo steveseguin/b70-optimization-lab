@@ -1,0 +1,46 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// rms_norm_row Vulkan compute shader: one workgroup per row.
+// Oracle: BOUNDED (FP32 shader arithmetic vs FP64 host reference, explicit tolerances in runner).
+// Core Vulkan does not fix FMA contraction, division or sqrt rounding, so EXACT is never claimed.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float x[]; } xb;
+layout(set = 0, binding = 1) readonly buffer WBuf { float w[]; } wb;
+layout(set = 0, binding = 2) writeonly buffer YBuf { float y[]; } yb;
+layout(push_constant) uniform Push { uint m; uint n; uint k; uint aux; } pc;
+
+// pc.m = number of rows, pc.k = columns per row (row length). Weight vector wb.w has length pc.k.
+shared float sh_sum[64];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.m) {
+        return;
+    }
+    const uint K = pc.k;
+    const float eps = 1e-5;
+    const uint row_off = row * K;
+
+    float acc = 0.0;
+    for (uint j = tid; j < K; j += 64u) {
+        float v = xb.x[row_off + j];
+        acc += v * v;
+    }
+    sh_sum[tid] = acc;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sh_sum[tid] += sh_sum[tid + stride];
+        }
+        barrier();
+    }
+
+    float inv_rms = 1.0 / sqrt(sh_sum[0] / float(K) + eps);
+    for (uint j = tid; j < K; j += 64u) {
+        yb.y[row_off + j] = xb.x[row_off + j] * inv_rms * wb.w[j];
+    }
+}
