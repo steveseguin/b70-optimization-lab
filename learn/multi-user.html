@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>How fast is a shared GPU? — neural.download</title>
-<meta name="description" content="Compare combined throughput with individual wait times. Read Arcane v1.7a batching results and two vLLM tests that also checked the answers.">
+<meta name="description" content="Compare combined throughput with individual wait times. Read two vLLM tests that also checked the answers.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/multi-user.html">
 <meta property="og:title" content="How fast is a shared GPU? — neural.download">
-<meta property="og:description" content="Compare combined throughput with individual wait times. Read Arcane v1.7a batching results and two vLLM tests that also checked the answers.">
+<meta property="og:description" content="Compare combined throughput with individual wait times. Read two vLLM tests that also checked the answers.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/multi-user.html">
 <meta name="twitter:title" content="How fast is a shared GPU? — neural.download">
-<meta name="twitter:description" content="Compare combined throughput with individual wait times. Read Arcane v1.7a batching results and two vLLM tests that also checked the answers.">
+<meta name="twitter:description" content="Compare combined throughput with individual wait times. Read two vLLM tests that also checked the answers.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","name":"How fast is a shared GPU?","description":"Compare combined throughput with individual wait times. Read Arcane v1.7a batching results and two vLLM tests that also checked the answers.","url":"https://neural.download/learn/multi-user.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How fast is a shared GPU?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"TechArticle","name":"How fast is a shared GPU?","description":"Compare combined throughput with individual wait times. Read two vLLM tests that also checked the answers.","url":"https://neural.download/learn/multi-user.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"How fast is a shared GPU?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"How fast is a shared GPU?","item":"https://neural.download/learn/multi-user.html"}]}
@@ -56,7 +56,7 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 09 <span>/</span> Arcane v1.7a</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 09</p>
   <h1>How fast is a shared GPU?</h1>
   <p>A GPU can finish more work per second while each person waits longer. Measure how quickly each reply starts, how fast it streams and how many answers still match a single-user run.</p>
 </div></header>
@@ -67,7 +67,6 @@
     <strong>On this page</strong>
     <a href="#reading">Throughput and latency</a>
     <a href="#slots">Slots and replicas</a>
-    <a href="#inkling">Inkling on Arcane</a>
     <a href="#measured">One-card sweep</a>
     <a href="#qwen38-int4">Two-card sweep</a>
     <a href="#identity-kernel">Check the answers</a>
@@ -82,7 +81,7 @@
   </ul>
 
   <h2 id="slots">Choose how to share the cards</h2>
-  <p>In <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#cards-replicas-and-slots">Arcane v1.7a</a>, a slot holds one active sequence. A worker can advance several slots in one batch. A replica is another worker with its own copy of the weights. Tensor parallelism (TP) splits one model across multiple cards.</p>
+  <p>In <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#cards-replicas-and-slots">Arcane</a>, a slot holds one active sequence. A worker can advance several slots in one batch. A replica is another worker with its own copy of the weights. Tensor parallelism (TP) splits one model across multiple cards.</p>
   <div class="scroller" role="region" aria-label="Arcane options for batching or sharing GPUs" tabindex="0"><table class="data stack">
     <thead><tr><th scope="col">Goal</th><th scope="col">Option</th><th scope="col">What to check</th></tr></thead>
     <tbody>
@@ -92,14 +91,6 @@
     </tbody>
   </table></div>
   <p>Inkling-2-Mini’s wide path supports up to 32 plain text slots on one card. Its single-sequence path supports DFlash-2 and multi-card splits. Check the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">model limits</a> before combining flags.</p>
-
-  <h2 id="inkling">Two Inkling tests, two different questions</h2>
-  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A lab receipt</a> compares a batch of 16 before and after the K18 kernel change. All 768 tokens matched. Both rates below cover the <strong>whole batch</strong>.</p>
-  <div class="metrics">
-    <div class="metric"><b>375.07</b><span>Baseline · combined tok/s</span></div>
-    <div class="metric"><b>378.12</b><span>K18 · combined tok/s</span></div>
-  </div>
-  <p>A separate two-card Lossless test read 512 tokens at 1,920.8 tok/s and generated at 135.28 tok/s. Its output matched the one-card run. The <a href="../downloads.html#release-results">v1.6 single-user sweep</a> uses different prompts and has its own results.</p>
 
   <h2 id="measured">One B70 serving up to 64 requests</h2>
   <p>In August 2026 the lab ran Qwen3.6-35B-A3B AutoRound INT4 in vLLM XPU. Each request had 128 input tokens and 1,024 forced output tokens. The engine used greedy decoding with prefix caching off. The table shows two-run means, counting tokens after the first, and the number of identical answers across repeats.</p>
@@ -131,6 +122,8 @@
   </div>
 
   <h2 id="qwen38-int4">When does drafting help on two cards?</h2>
+  <p>Only for small groups, in this older vLLM test of Qwen3.8 27B. Drafting was faster up to 32 requests at once. At 64 and above, plain decoding was faster and more of its answers matched.</p>
+  <details class="archive"><summary>See the numbers</summary>
   <p>In September the lab tested Qwen3.8-27B AutoRound INT4 over HTTP with two B70s and vLLM XPU. These are historical <strong>warm-pass diagnostics</strong>. Each cell gives combined tok/s and, in parentheses, the number of replies matching the corresponding sequential answer. A dash means no measurement.</p>
   <div class="scroller" role="region" aria-label="Qwen3.8 two-card warm pass, aggregate tok/s and exact matches by draft depth" tabindex="0"><table class="data stack">
     <thead><tr><th scope="col">Requests</th><th scope="col">Plain</th><th scope="col">MTP 1</th><th scope="col">MTP 2</th><th scope="col">MTP 4</th></tr></thead>
@@ -146,7 +139,7 @@
     </tbody>
   </table></div>
   <p>At four requests, drafting four tokens ahead helped and all four answers matched. At 64 requests, plain decoding finished more tokens per second and matched all 64. At 96, even plain decoding missed one. The <a href="../repro/qwen38-27b-autoround-int4-b70/README.md">recipe</a> documents the server limits for each test. The <a href="../experiments/qwen38-27b-b70/data/2026-09-05-qwen38-int4-graph-capture-tp2-mtp4-r247-result.json">run data</a> records where the outputs split.</p>
-
+  </details>
   <h2 id="identity-kernel">Check the answers at each batch size</h2>
   <p>Changing the number of rows can select a different matrix kernel. When two candidate tokens have nearly equal scores, a small rounding difference can change which one wins. Where a request sits in a batch can also matter. Repeating one question cannot establish that every prompt will behave the same way.</p>
   <ol>

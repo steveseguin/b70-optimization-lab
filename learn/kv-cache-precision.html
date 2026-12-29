@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>KV cache precision and paging — neural.download</title>
-<meta name="description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
+<meta name="description" content="Learn why Arcane keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/kv-cache-precision.html">
 <meta property="og:title" content="KV cache precision and paging — neural.download">
-<meta property="og:description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
+<meta property="og:description" content="Learn why Arcane keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/kv-cache-precision.html">
 <meta name="twitter:title" content="KV cache precision and paging — neural.download">
-<meta name="twitter:description" content="Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
+<meta name="twitter:description" content="Learn why Arcane keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","name":"KV cache precision and paging","description":"Learn why Arcane v1.7a keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.","url":"https://neural.download/learn/kv-cache-precision.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"KV cache precision and paging","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"TechArticle","name":"KV cache precision and paging","description":"Learn why Arcane keeps FP16 KV by default, how hardware MMU mapping works in 2 MiB pages and which quality modes can change tokens.","url":"https://neural.download/learn/kv-cache-precision.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"KV cache precision and paging","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"KV cache precision and paging","item":"https://neural.download/learn/kv-cache-precision.html"}]}
@@ -55,7 +55,7 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 03 <span>/</span> Arcane v1.7a</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 03</p>
   <h1>KV cache precision and paging</h1>
   <p>The model needs a way to look back at earlier tokens. How it stores that history affects memory use, speed and the answers you get.</p>
 </div></header>
@@ -82,7 +82,7 @@
   </aside>
 
   <h2 id="precision">Keep the cache at full precision</h2>
-  <p>Arcane v1.7a defaults to <strong>Lossless with FP16 KV</strong>. A four-bit model can still use 16-bit keys and values. Other runtimes may use BF16 for a full 16-bit cache.</p>
+  <p>Arcane defaults to <strong>Lossless with FP16 KV</strong>. A four-bit model can still use 16-bit keys and values. Other runtimes may use BF16 for a full 16-bit cache.</p>
   <div class="scroller" role="region" aria-label="KV formats and their trade-offs" tabindex="0"><table class="data">
     <thead><tr><th scope="col">Format</th><th scope="col">Effect</th></tr></thead>
     <tbody>
@@ -91,7 +91,7 @@
       <tr><td>FP8</td><td>Eight-bit floating point. This also changes precision and requires its own quality checks.</td></tr>
     </tbody>
   </table></div>
-  <p>In the <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">v1.6 sweep</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling retained FP16 KV and changed expert calculations instead. <strong>Balanced and Speed are both lossy.</strong> Check <code>mode</code> and <code>kv</code> together at <code>/health</code>.</p>
+  <p>In the <a href="../docs/release-notes/arcane-v2.0-sweep-receipts.json">Arcane v2.0 test</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling kept FP16 KV and changed other calculations instead. <strong>Balanced and Speed can both change answers.</strong> Check <code>mode</code> and <code>kv</code> at <code>/health</code>.</p>
 
   <h2 id="budget">If the next turn no longer fits</h2>
   <p>Try fewer slots, a shorter history or a supported split across GPUs. Compare the resulting output with the original task. If you change weight formats, treat the new checkpoint as a separate model. Recheck quality before measuring throughput.</p>

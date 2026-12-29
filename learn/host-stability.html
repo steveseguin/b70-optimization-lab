@@ -55,7 +55,7 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 10b <span>/</span> Arcane v1.7a</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 10b</p>
   <h1>Why did the GPU job stop?</h1>
   <p>Start with what stopped. A single worker can disappear while the machine stays responsive. A computer that resets with every GPU idle calls for a different investigation.</p>
 </div></header>
@@ -93,6 +93,8 @@ cat /proc/pressure/memory</code></pre>
   <p>On the four-B70 machine, five hard lockups involved the CPU handling interrupts for the same GPU. The trace narrowed the search to that path. The card, slot and driver remained possible causes. The <a href="../docs/host-stability-and-fault-diagnosis.md">full investigation</a> also covers separate CPU idle stalls and missing crash logs.</p>
 
   <h2 id="ram">A small memory test can miss a bad chip</h2>
+  <p>On one of our hosts, 34 of 38 boots ended badly. A 64 GiB memory test passed, and a 104 GiB test then found 1,192 errors. Test all of your RAM.</p>
+  <details class="archive"><summary>What we found</summary>
   <p>Between September 13 and October 3, 2026, 34 of 38 boots on that machine ended uncleanly. Its main RAM lacked error correction. A quiet hardware log gave little reassurance. The B70’s own <a href="b70-ecc-and-vram.html">VRAM ECC setting</a> only covers memory on the card.</p>
   <div class="scroller" role="region" aria-label="Four-card host memory tests, September and October 2026" tabindex="0"><table class="data stack">
     <thead><tr><th scope="col">Test coverage</th><th scope="col">Observed result</th></tr></thead>
@@ -103,20 +105,21 @@ cat /proc/pressure/memory</code></pre>
     </tbody>
   </table></div>
   <p>One reset occurred during a memory-only test. The <a href="../tools/physmap_memtest.py">physical-address test</a> helped locate the bad regions. The lab isolated those blocks temporarily. The addresses apply only to that host. Replacing the faulty module is the lasting repair.</p>
-
+  </details>
   <h2 id="pressure">Where did the free RAM go?</h2>
+  <p>A process that uses several GPUs can also hold pages in main memory. Check <code>GPUActive</code> in <code>/proc/meminfo</code>.</p>
+  <details class="archive"><summary>What we found</summary>
   <p>A different failure appeared when a video process opened four GPUs. Its own memory use looked small, yet the kernel reported <strong>92.6 GiB</strong> under <code>GPUActive</code>. In that driver and runtime combination, shared GPU buffers also held pages in main memory.</p>
   <p>In the <a href="../docs/host-stability-and-fault-diagnosis.md#host-ram-that-vanishes-while-a-multi-gpu-process-runs">four-card follow-up</a>, disabling deferred backing for the process brought that reading down to <strong>3.6 GiB</strong>. All 10 placement checks and 115 timed clips matched their references. Check the driver version and memory counters before applying that specific workaround to another runtime.</p>
-
+  </details>
   <h2 id="uploads">Look at the moment the weights moved</h2>
+  <p>A container can swap while it loads a model even when the host has free memory. Set Docker’s <code>--memory-swap</code> equal to <code>--memory</code>.</p>
+  <details class="archive"><summary>What we found</summary>
   <p>On a separate two-card setup, a container swapped during model loading even with free memory on the host. Inspect <code>memory.events</code> and <code>memory.swap.peak</code> in the job’s cgroup. Size the memory limit for the working set. The lab set Docker’s <code>--memory-swap</code> equal to <code>--memory</code> to avoid container swap.</p>
   <p>After 58 clean starts, the <a href="../experiments/qwen38-27b-b70/notes/2026-10-04-gpu-fault-mtp-start.md">59th start faulted</a> with swap already excluded. Runtime logs traced the copy to a temporary mapping of host memory. Sending the large weights in 128 MiB pieces avoided that mapping on this stack and preserved the output.</p>
-
+  </details>
   <h2 id="resume">Verify recovery before timing again</h2>
   <p>After addressing the cause, run a short health check on the affected devices and inspect the new kernel messages. If a device is missing, fails the check or faults again, keep the evidence and investigate before launching more work. Once healthy, compare a fresh answer with the reference.</p>
-  <aside class="callout key"><strong class="tag">What a clean run establishes</strong>
-    <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Arcane v1.7a Wave-17A receipt</a> recorded zero new GPU faults. It separately checked that Qwen4 produced the same output with and without direct peer transfers. Report both checks for the specific run you measured.</p>
-  </aside>
   </article>
 </div>
 

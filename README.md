@@ -19,19 +19,18 @@ The newest release is **<!-- ARCANE_LIVE_DATA:START version -->v2.7.1<!-- ARCANE
 
 ## Supported models
 
-Newest support comes first. **Tested** means we ran that exact weight format on that many
-B70 cards and kept the results. Speeds are on the results pages and [further down](#intel-arc-pro-b70-benchmarks).
+Newest first. We ran every setup in this table on real B70 cards.
 
 | Model | Good for | Tested weights and B70 cards | Extras | Tuning | Details |
 | --- | --- | --- | --- | --- | --- |
 | **MiniMax-H3** | Video + stereo sound | BF16 (pruned) with an INT8 text encoder: **2 or 6 cards** | Two clips at a time per pair of cards | Deep | [Results](results/minimax-h3-duet-wave62.md) |
 | **LTX 2.5 22B** | Video + stereo sound | BF16 distilled: **4 or 6 cards** | Sound and picture in one run | Deep | [Results](results/ltx25-speed-wave58c.md) |
-| **NemoChonk Nano 95B-A7B Preview** | Chat | UD-Q4_K_XL: **1 card** | MTP draft. Experts sit in about 45 GiB of system RAM. Source build only | Tuned | [Results](results/nemochonk-1x-wave7.md) |
+| **NemoChonk Nano 95B-A7B Preview** | Chat | UD-Q4_K_XL: **1 card** | MTP draft. Build from source, with about 45 GiB of system RAM | Tuned | [Results](results/nemochonk-1x-wave7.md) |
 | **Muse Glimmer 1.5 30B** | Chat, images | INT4 Q4_K: **1, 2 or 4 cards**<br>UD-Q4_K_XL, UD-Q5_K_XL, GSQ-RCO-IQ3_XXS: **1 card** | DFlash-2 draft | Deep | [Results](results/2026-12-19-glimmer-deepseek.md) |
 | **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft. Uses system RAM and NVMe when the cards are full | Deep | [Results](docs/release-notes/arcane-v2.6-universal.md) |
 | **Qwen4 35B-A3B** | Chat, images, video input | XeBit4, UD-Q4_K_XL, GSQ-RCO-IQ3_S: **1, 2 or 4 cards**<br>BF16: **4 cards** | DFlash-2 or MTP draft. Also tested as six one-card copies | Deep | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
 | **Inkling-2-Mini** | Chat, images | UD-IQ4_XS with NVFP4 experts: **1, 2 or 4 cards**<br>GSQ-RCO-IQ2_S: **1 card** | DFlash-2 draft. Also tested as six one-card copies | Deep | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
-| **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup. The 24B model also has a DSpark draft, in source builds only: faster on short prompts, slower on long ones | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
+| **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup, or DSpark in source builds | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
 | **LFM3 1.7B** | Small chat model | NVFP4: **1 card** | Prompt lookup | Tuned | [Results](docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json) |
 | **LFM2-VL 1.6B** | Images, reading text in screenshots | Q8_0: **1 card** | Can act as an image helper for a text model | Tuned | [Results](docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json) |
 | **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards** | MTP draft | Tuned | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
@@ -42,26 +41,21 @@ B70 cards and kept the results. Speeds are on the results pages and [further dow
 | **Ternary-Bonsai 2.5 27B** | Chat in under 6 GiB | PTQ1_0: **1 card** | MTP draft | Tuned | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
 | **MiniCPM5 2B** | Small chat model | Q4_K_M: **1, 2 or 4 cards** | Up to 16 chats in one batch tested | Runs | [Results](docs/release-notes/arcane-v2.2g-deepseek41-1214-moe-prefill-hot8-dense-tp4-kv-rep-receipts.json) |
 
-**Tuning.** *Deep* means the model has its own GPU code and we keep measuring and speeding it up.
-*Tuned* means it has GPU code for its design and its answers were checked, with fewer speed tests.
-*Runs* means it uses our shared GPU code and its answers were checked. A **draft** is a small helper that
-guesses the next words so replies come faster.
+A **draft** is a small helper that guesses the next words to speed up replies. **Tuning:** *Deep* models get the
+most speed work, *Tuned* ones have some GPU code of their own, and *Runs* means shared code only.
 
-**Also runs:** Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B (a Gemma 4 E4B model), Qwen2.5-Coder 0.5B and SmolLM2 135M.
+**Also runs:** Ornith 1.5 9B, Qwen3.5 4B and 9B, DeepSeek-Coder-V2-Lite, Nemotron 3.5 Bolt E4B, Qwen2.5-Coder 0.5B and SmolLM2 135M.
 
 ### Should work, not tested yet
 
-We expect these to work because the engine accepts them. We have no test results for them,
-so please [tell us](CONTRIBUTING.md#before-opening-an-issue-discussion-or-pull-request) how they go.
+The engine accepts these, but we have no results yet. Please [tell us](CONTRIBUTING.md#before-opening-an-issue-discussion-or-pull-request) how they go.
 
-| Model or setup | Why we expect it to work |
-| --- | --- |
-| MiniMax-H3 on four cards | The program takes any even number of cards. We ran two and six. |
-| DeepSeek V4.1 Flash 1214 in other sizes: UD-IQ1_S, UD-IQ1_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q4_K_XL, UD-Q8_K_XL, Q8_0, BF16 and AD-IQ1_M | Same loader and model code as the tested files. All but AD-IQ1_M are in the catalog. The engine also accepts seven or eight cards. |
-| Gemma 4 26B-A4B on four cards, and Google's own Gemma 4 E4B files | The engine can split Gemma 4 across four cards, and a different E4B model passed our tests. |
-| Qwen3.8 27B UD-IQ4_XS, LFM2.5 24B-A2B Q4_K_M, LFM2.5 8B-A1B Q4_K_M, LFM3 1.7B Q8_0 and MiniCPM5 2B Q8_0 | In the catalog. Same model family as a tested file, in a weight format the loader reads. |
-| Other Llama, Qwen2, Qwen3, Qwen3 MoE and Phi-3 GGUF files | The loader recognizes these families. We have only checked a few small ones. |
-| Arc Pro B60 and B50 | Only simulated so far, by limiting the memory of a B70. The download is built for the B70. |
+- **MiniMax-H3** on four cards
+- **DeepSeek V4.1 Flash 1214** in UD-IQ1_S, UD-IQ1_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-IQ3_S, UD-Q4_K_XL, UD-Q8_K_XL, Q8_0, BF16 and AD-IQ1_M
+- **Gemma 4 26B-A4B** on four cards, and Google's own **Gemma 4 E4B** files
+- **Qwen3.8 27B** UD-IQ4_XS, **LFM2.5 24B-A2B** and **8B-A1B** Q4_K_M, **LFM3 1.7B** Q8_0, **MiniCPM5 2B** Q8_0
+- Other **Llama, Qwen2, Qwen3, Qwen3 MoE and Phi-3** GGUF files
+- **Arc Pro B60 and B50** cards, which we have only simulated
 
 <a id="supported-architectures"></a>
 
@@ -103,9 +97,7 @@ b70 doctor
 b70 list
 ```
 
-**2. Get one answer from a small model.** These are the same commands the installer prints. Qwen3.5 4B is
-about 3.5 GB with its image reader, so it can look at pictures too. `pull` fetches the engine and
-the model. `info` estimates memory use without loading anything.
+**2. Get one answer from a small model.** Qwen3.5 4B is about 3.5 GB and can also look at pictures.
 
 ```bash
 b70 pull qwen3.5-4b --vision
@@ -132,8 +124,7 @@ GGUF file, or a Qwen4 XeBit4 or BF16 folder, in place of the [model name](cli/b7
 
 ### Try the APIs
 
-With the server running, send a request from a second terminal. The **OpenAI, Ollama and
-Anthropic** styles all work on the same port. These examples only accept connections from your own machine.
+OpenAI, Ollama and Anthropic requests all work on the same port.
 
 ```bash
 # OpenAI chat
@@ -149,9 +140,7 @@ curl -fsS http://127.0.0.1:8001/v1/messages \
   --json '{"model":"inkling-2-mini","max_tokens":128,"messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
-For [JSON replies](docs/faq.md#constrained-json), first check that `/health` shows
-`capabilities.json_schema` as `true`. The same server can also turn speech into text
-(`--audio-helper`) and text into speech (`--tts-helper`).
+See also [JSON replies](docs/faq.md#constrained-json) and [speech](arcane/README.md#audio-on-the-main-port).
 
 ### Connect Open WebUI
 
@@ -167,11 +156,16 @@ OpenAI chat accepts `tools` and `tool_choice`. The client executes calls streame
 
 ### Multimodal inputs
 
+<details>
+<summary>How to send images, video clips and audio</summary>
+
 | Input | How to enable it | What reaches the model |
 | --- | --- | --- |
 | Images | Keep the matching `mmproj-*.gguf` beside the GGUF weights. For a compatible model with one slot, the CLI attaches it automatically. Use `--no-vision` to disable it. | Native image embeddings, or OCR and descriptions via a [vision helper](arcane/README.md#images-and-video) on a text model. |
 | Video input | Install FFmpeg and send `video_url`. Check `native_video` at `/health`. | Qwen4 and Qwen3.5-family video workers encode ordered frame pairs. Other vision paths get labeled stills. |
 | Audio | Start the current server with `--audio-helper asr`. Send `input_audio` in chat or upload a file to `POST /v1/audio/transcriptions`. | A speech helper supplies text. Add `--video-audio` to include the soundtrack of a clip. |
+
+</details>
 
 [Media formats and request bodies](arcane/README.md#http-and-multimodal-inputs) · [Troubleshooting](arcane/README.md#troubleshooting) · [Downloads](https://neural.download/downloads.html) · [Model guides](https://neural.download/guides.html)
 
@@ -192,53 +186,69 @@ clips at a time on each pair. `--vae-bf16` speeds up the last step with a tiny l
 
 ## Choose a quality mode
 
-Use `--quality` with `b70 run` or `b70 serve`. Lossless compares against plain decoding of the **same checkpoint and quantization**. Changing the weights changes the reference.
+Use `--quality` with `b70 run` or `b70 serve`.
 
-| Mode | KV cache | Effect on output |
+| Mode | KV cache | What you get |
 | --- | --- | --- |
-| **Lossless** · `--quality lossless` | Full FP16 | Default. The unchanged target verifies draft tokens using strict arithmetic. Use this mode for exact-token comparisons. |
-| **Balanced** · `--quality balanced` | Usually Q8_0 | Lossy. Many models reduce cache memory. Glimmer 1.5, DeepSeek 1214 and Inkling retain FP16 KV. Other changes to arithmetic can affect output. |
-| **Speed** · `--quality speed` | As in Balanced | Lossy. Qwen4 can relax draft acceptance or prune experts. DeepSeek 1214 defaults to keeping five of six routed experts with `DSpark p_min=0.30`. The Glimmer CLI falls back to Balanced. |
+| **Lossless** · `--quality lossless` | Full 16-bit | The default. The same words your weights would give without our shortcuts. |
+| **Balanced** · `--quality balanced` | Usually 8-bit | Faster, but answers can change. Glimmer 1.5, DeepSeek 1214 and Inkling keep 16-bit KV. |
+| **Speed** · `--quality speed` | As in Balanced | The fastest and least exact. Qwen4 and DeepSeek 1214 can skip some experts. Glimmer uses Balanced instead. |
 
 Use `--strict-quality` to reject a fallback. Check `mode` and `kv` at `/health` for the effective settings.
 
 ## Intel Arc Pro B70 benchmarks
 
-Speeds are in tokens per second, and a token is about three quarters of a word. **Reading** is how fast the model takes in
-your prompt. **Writing** is how fast it answers. Each group below used its own prompts and
-builds, so compare numbers within a group and not across groups.
+Speeds are in tokens per second. **Prefill** is how fast a model reads your prompt, and **decode** is how fast it writes.
+Each group used its own prompts and builds, so compare numbers within a group only.
 
 ### Video
 
 MiniMax-H3 was measured for v2.7.1 and LTX 2.5 for v2.7.
 
-| Model | Cards | What it made | Time | Compared with |
-| --- | ---: | --- | ---: | --- |
-| [MiniMax-H3](results/minimax-h3-duet-wave62.md) | 6 | 960×544, 124 frames, stereo sound, 50 steps | **170.87 s per clip** (six clips at once) | 396.6 s per clip in our older PyTorch setup on two cards |
-| [LTX 2.5](docs/release-notes/arcane-v2.7-universal.md) | 4 | 256×256, 145 frames, stereo sound | **4.95 s** | 5.24 s in ComfyUI on the same four cards |
+| Model | Cards | Weights | What it made | Time |
+| --- | ---: | --- | --- | ---: |
+| [MiniMax-H3](results/minimax-h3-duet-wave62.md) | 6 | Pruned BF16, INT8 text encoder | 960×544, 124 frames, stereo sound, 50 steps | **170.87 s per clip**, six clips at once |
+| [LTX 2.5](docs/release-notes/arcane-v2.7-universal.md) | 4 | BF16, distilled | 256×256, 145 frames, stereo sound | **4.95 s**. ComfyUI took 5.24 s on the same cards |
 
 The optional `--vae-bf16` decoder for MiniMax-H3 ran that step 2.55 times as fast on two cards. Its picture
 is not identical (66.14 dB PSNR). [How we checked](results/wave63-minimax-vae-bf16-dblaze-v4.md)
 
-### [Long prompts and first reply](https://neural.download/#recent-benchmarks)
+### [Prefill and decode speeds](https://neural.download/#recent-benchmarks)
 
-Source builds tested December 27 and 28, 2026. One user, Lossless mode, full 16-bit memory (KV).
+Source builds, December 2026, one chat at a time.
 
-<!-- ARCANE_LIVE_DATA:START recent_summary -->
-- [Muse Glimmer 1.5 30B](https://neural.download/results/muse-glimmer-1x-3quant-scorecard.json) on one B70, UD-Q4_K_XL, no draft. At 32,768 tokens the retrieval test read 698.7 and wrote 29.1 tokens/s. All 11 measured context and weight combinations retrieved the code. IQ3 at 262,144 was unmeasured.
-- DeepSeek V4.1 Flash 1214 on six B70s, UD-IQ2_XXS with MXFP8 and DSpark Q8_0 at depth 5. Median time to first token went from [5.17 s](https://neural.download/data/inference-results/fab5cb6fddce29e1ba3a65e43aa47a57a415f156fd1b0f9d7ee0139fce91a5c0.json) to [4.29 s](https://neural.download/data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json) across two builds with different settings. Each had three fresh 2,048-token prompts after warmup and the same 32-token output.
-<!-- ARCANE_LIVE_DATA:END -->
+**Muse Glimmer 1.5 30B on one B70.** Weights: UD-Q4_K_XL (14.6 GiB). Draft: DFlash-2 Q4_K_M. [Test details](results/muse-glimmer-1x-3quant-scorecard.md)
 
-**Newer than the release.** These source builds ran on one B70. The Muse Glimmer 1.5 tests
-used Balanced mode, which can change answers.
+| Test | Lossless | Balanced |
+| --- | ---: | ---: |
+| Prefill, 8K prompt | 734.5 | 1,775.5* |
+| Prefill, 262K prompt | 451.7 | 914.5* |
+| Decode with draft, 12 short prompts | 63.5 | 168.1 |
+| Decode without draft, 8K prompt | 33.1 | 35.0* |
+| Decode without draft, 262K prompt | 14.1 | 24.5* |
 
-- **Muse, very long prompts:** with UD-Q4_K_XL and squeezed 4-bit memory, it read a 262K-token prompt at
-  [909.4 tokens/s](results/muse-glimmer-1x-wave2au.md), up from 672.9 with the new code turned off. That cut the wait from 390 to 288 seconds.
-- **Muse, shorter prompts:** with IQ3_XXS, it read 2,048 tokens at [2,019.5 tokens/s](results/muse-glimmer-1x-wave2at.md). The same
-  work raised drafted writing from 160.9 to 174.2 tokens/s.
-- **LFM2.5 24B-A2B:** a DSpark draft raised writing from 143.9 to
-  [165.5 tokens/s](results/lfm25-dspark-wave67.md) on 2K prompts, in Lossless mode with the same answers. On a 16K prompt it was
-  slower than no draft, 59.4 against 88.7. The draft's license allows personal research and evaluation only.
+\* Uses 8-bit memory (Q8_0 KV). The other numbers use full 16-bit KV.
+
+**DeepSeek V4.1 Flash 1214 on six B70s.** Weights: UD-IQ2_XXS (about 2-bit) with MXFP8 Engram. Draft: DSpark Q8_0, up to
+five tokens at a time. Full 16-bit KV in both modes. Prefill and decode are from separate builds: [prefill](results/deepseek41-wave49.md), [decode](results/deepseek41-wave33.md)
+
+| Test | Lossless | Balanced |
+| --- | ---: | ---: |
+| Prefill, 2K prompt | 476.9 | 2,580.5 |
+| Prefill, 8K prompt | 645.8 | 3,485.0 |
+| Decode with draft, code | 62.9 | 93.1 |
+| Decode with draft, math | 89.6 | 141.2 |
+| Decode with draft, prose | 56.3 | 87.0 |
+
+In Lossless mode, the first token of a 2K prompt took [4.29 seconds](data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json).
+The [12-task test](#glimmer-15-and-deepseek-flash-1214) below also shows speeds without the draft.
+
+**Also new in source builds**
+
+- **Muse Glimmer 1.5, very long prompts:** with UD-Q4_K_XL and 4-bit KV in Balanced mode, it read a 262K-token prompt at
+  [909.4 tokens/s](results/muse-glimmer-1x-wave2au.md).
+- **LFM2.5 24B-A2B:** with a DSpark draft it wrote [165.5 tokens/s](results/lfm25-dspark-wave67.md) on 2K prompts, against
+  143.9 without. On a 16K prompt the draft was slower, 59.4 against 88.7. The draft's license is for personal research only.
 
 ### Glimmer 1.5 and DeepSeek Flash 1214 on 12 tasks
 
@@ -246,6 +256,9 @@ used Balanced mode, which can change answers.
 
 **Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-20<!-- ARCANE_LIVE_DATA:END --> UTC.** One chat at a time on 32 GiB B70s in Lossless mode. We ran the same
 [12 tasks](repro/gemma4-26b-a4b-q8-b70/realistic-suite-v1.json) with the main model alone, then with a draft helper.
+
+<details>
+<summary>Show the results</summary>
 
 <!-- ARCANE_LIVE_DATA:START native -->
 | Model and weights | B70s | Read 512 | First token | Target only | 1st 100 | Full reply | Gain |
@@ -258,6 +271,8 @@ used Balanced mode, which can change answers.
 
 Rates are in tokens/s. **Read 512** and **First token** use a separate 512-token prompt. **1st 100** covers the first 100
 tokens of a reply and **Full reply** covers all of it. Thinking and control tokens count. Loading the model does not.
+
+</details>
 
 <details>
 <summary>Settings and limits for this test</summary>
@@ -289,10 +304,8 @@ settings, so they do not show which model is faster.
 
 ### DeepSeek V4.1 Flash 1214 on one to six cards
 
-This 748B model fits on six cards at UD-IQ2_XXS. With fewer cards it keeps part of itself in system RAM and on
-an NVMe drive, so it still runs but slows down. Writing speeds are for one user with an 8K window,
-averaged over code, math and prose. They are **warm** runs. The first run is slower while the engine learns which parts to keep on
-the cards: in a [later test](docs/release-notes/arcane-v2.3k-deepseek41-1214-prob64-ddtree-receipts.json), a first run on four cards wrote 30.0 tokens/s.
+With fewer than six cards, part of this 748B model sits in system RAM and on an NVMe drive, so it slows down. These are
+UD-IQ2_XXS writing speeds for one user, after a warm-up. A [first run on four cards](docs/release-notes/arcane-v2.3k-deepseek41-1214-prob64-ddtree-receipts.json) wrote 30.0 tokens/s.
 
 | B70 cards | 6 | 5 | 4 | 3 | 2 | 1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -335,13 +348,12 @@ tokens. It found the answer, but one of 29 CPU checks differed. The
 
 ### Earlier release measurements
 
+<details>
+<summary>Arcane v2.0, Lossless, one user</summary>
+
 **Arcane v2.0-universal · Lossless · single-user writing speed in tokens/s**
 
-The [release sweep](docs/release-notes/arcane-v2.0-sweep-receipts.json) measures
-how fast one user receives generated tokens after prompt processing. Each cell
-averages three fixed prompts (code, math and prose), with a fresh process per
-prompt, a 256-token output cap and temperature 0. Inputs used **48–113 tokens**
-of the 8,192-token window. A dash marks an unmeasured configuration.
+Each cell averages three short prompts (code, math and prose). A dash means not measured. [Every run](docs/release-notes/arcane-v2.0-sweep-receipts.json)
 
 | Model | Weights | Draft method | 1× B70 | 2× B70 | 4× B70 | 6× B70 |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -354,19 +366,19 @@ of the 8,192-token window. A dash marks an unmeasured configuration.
 | Ternary-Bonsai-2.5-27B | PTQ1_0 | MTP | 83.4 | — | — | — |
 | DeepSeek-V4.1-Flash-1017 | UD-IQ2_XXS | DSpark | — | — | — | 42.5 |
 
-Prompt choice matters. The one-card XeBit4 mean of **313.1** spans **207.63 to
-376.38 tokens/s** across those three prompts. The sweep skipped four-card
-Qwen4 BF16. See the [benchmark script](scripts/bench_arcane_v16_chart_sweep.py)
-for the exact drafts and flags.
+The prompt matters: the one-card XeBit4 average of **313.1** spans 207.63 to 376.38 tokens/s.
+[Exact settings](scripts/bench_arcane_v16_chart_sweep.py)
 
 ![Qwen4-35B-A3B with DFlash-2. Blue shows Lossless decode, orange and green show the two lossy modes.](docs/assets/arcane-v2.0-b70-qwen4-chart-qwen4-35b-a3b-dflash-2.png)
 
 [Per-prompt measurements](docs/release-notes/arcane-v2.0-sweep-receipts.json) · [previous v2.0 sweep notes](docs/release-notes/arcane-v2.0-universal.md) · [previous v2.1 notes](docs/release-notes/arcane-v2.1-universal.md) · [v2.3 release notes](docs/release-notes/arcane-v2.3-universal.md) · [Lab scoreboard](results/scoreboard.md)
 
-<details>
-<summary>Compare the two lossy modes on the same prompts</summary>
+</details>
 
-Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed only for Qwen4. DeepSeek-V4.1-Flash keeps FP16 KV in Balanced while enabling XMX DPAS expert kernels. Two IQ3_S math responses in Speed mode ended cleanly at EOS (250 tokens on one card and 239 on two).
+<details>
+<summary>Arcane v2.0, Balanced and Speed</summary>
+
+Each cell shows **Balanced / Speed** decode in tokens/s.
 
 | Model and weights | 1× B70 | 2× B70 | 4× B70 | 6× B70 |
 | --- | ---: | ---: | ---: | ---: |
@@ -384,19 +396,14 @@ Each cell shows **Balanced / Speed** decode tokens/s. The sweep measured Speed o
 </details>
 
 <details>
-<summary>Explore filled context and image inputs in separate development tests</summary>
+<summary>Long prompts and images</summary>
 
-**Long prompts.** The [Wave 17E journal entry](notes/2026-12-06-master-tracker-and-north-star.md),
-[Wave 17E 128K receipts](docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json), and
-[Wave 17Q Inkling receipts](docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json)
-record separate cold tests with up to 128,000 real input tokens and a 192-token
-output cap. The release JSON above covers the short prompts and excludes filled-context runs.
+**Long prompts.** Tests with up to 128,000 real input tokens: [Qwen4](docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json) and
+[Inkling](docs/release-notes/arcane-v1.7q-inkling2-128k-full-attn-363-receipts.json).
 
 ![Decode tests at four filled context lengths, grouped by quality mode](docs/assets/arcane-v2.0-b70-long-context-128k-chart.png)
 
-**Vision.** The [image and OCR runs](docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json)
-measure a different workload. The [chart guide](docs/README.md#arcane-charts-and-receipts)
-explains the cached follow-up, replica tests and earlier measurements.
+**Images.** [Image and OCR tests](docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json) · [Chart guide](docs/README.md#arcane-charts-and-receipts)
 
 ![Image encoding and multimodal responses with separate replica and cached helper rows](docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png)
 
