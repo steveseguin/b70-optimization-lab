@@ -2405,6 +2405,45 @@ TEST_CASE(ws_config_u32_atomic_manual_timestamps_and_24k_resampler) {
     }
 }
 
+TEST_CASE(ws_silero_empty_final_is_opt_in_and_config_is_atomic) {
+    RunningServer rs(base_cfg(), true);
+    auto w = WsClient::connect_to(rs.port());
+    (void)w->recv_next_json("ready");
+    // Force VAD onset on digital silence. Whisper deterministically returns no words.
+    w->send_text(R"({"type":"config","sample_rate":16000,"onset_prob":0,"offset_prob":0,"partial_interval_ms":0})");
+    auto start = [&] {
+        w->send_binary(std::string(2048, '\0'));
+        CHECK(w->recv_next_json("vad").at("state").text == "speech_start");
+    };
+    auto commit = [&] {
+        w->send_text(R"({"type":"commit"})");
+        CHECK(w->recv_next_json("vad").at("state").text == "speech_end");
+        w->send_text(R"({"type":"ping"})");
+    };
+    start();
+    commit();
+    (void)w->recv_next_json("pong"); // direct clients retain the old default
+
+    w->send_text(R"({"type":"config","emit_empty_final":true})");
+    w->send_text(R"({"type":"config","pre_roll_ms":0})");
+    start();
+    for (const char* value : {"null", "1", "\"true\""}) {
+        w->send_text(std::string("{\"type\":\"config\",\"emit_empty_final\":") + value + "}");
+        (void)w->recv_next_json("error");
+    }
+    // No rejected update can discard the open utterance or turn off its final.
+    commit();
+    auto final = w->recv_next_json("final");
+    CHECK(final.at("text").text.empty() && final.at("reason").text == "commit");
+    CHECK(final.at("t1_ms").as_u64() - final.at("t0_ms").as_u64() == 64);
+    (void)w->recv_next_json("pong");
+
+    w->send_text(R"({"type":"config","emit_empty_final":false})");
+    start();
+    commit();
+    (void)w->recv_next_json("pong");
+}
+
 TEST_CASE(ws_silero_24k_commit_flushes_and_resets_resampler) {
     RunningServer rs(base_cfg(), true);
     const uint16_t p = rs.port();

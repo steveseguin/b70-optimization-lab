@@ -2220,6 +2220,10 @@ private:
                 }
                 vad_mode = it->second.text;
             }
+            if (auto it = root.obj.find("emit_empty_final"); it != root.obj.end()) {
+                if (it->second.kind != J::Kind::Bool) { send_error("emit_empty_final must be a boolean"); return; }
+                scfg.emit_empty_final = it->second.b;
+            }
             // Clamp reconstructed defaults to accepted maxima: 30000 ms rounds to 938 frames (30016 ms)
             // and 15000 ms rounds to 469 frames (15008 ms), which must stay valid on partial updates.
             const uint32_t cur_overhang_ms = static_cast<uint32_t>(std::min<size_t>(30000, scfg.overhang_frames * 32));

@@ -1165,6 +1165,64 @@ TEST_CASE(streaming_rollover_flush_and_reset) {
                                       StreamingConfig{}).push(std::vector<float>(512, 0.0f)), "not ready");
 }
 
+TEST_CASE(whisper_hypothesis_only_reuses_exact_right_padding) {
+    detail::WhisperHypothesis hypothesis;
+    std::vector<float> audio{0.7f};
+    int calls = 0;
+    bool fail = false;
+    const auto decode = [&](const std::vector<float>&) {
+        ++calls;
+        if (fail) throw std::runtime_error("decode failed");
+        return std::to_string(calls);
+    };
+    CHECK(hypothesis.recognize(audio, decode) == "1");
+    CHECK(hypothesis.recognize(audio, decode) == "1"); // immediate flush
+    audio.resize(777, 0.0f);
+    CHECK(hypothesis.recognize(audio, decode) == "1");
+    audio.push_back(-0.0f); // unlike padding, has the sign bit set
+    CHECK(hypothesis.recognize(audio, decode) == "2");
+    audio.push_back(std::numeric_limits<float>::denorm_min());
+    audio.resize(1801, 0.0f);
+    CHECK(hypothesis.recognize(audio, decode) == "3");
+    audio.push_back(1.0f / 32768.0f);
+    fail = true;
+    CHECK_THROWS_WITH(hypothesis.recognize(audio, decode), "decode failed");
+    fail = false;
+    CHECK(hypothesis.recognize(audio, decode) == "5");
+    hypothesis.clear();
+    CHECK(hypothesis.recognize(audio, decode) == "6");
+    CHECK(calls == 6);
+}
+
+TEST_CASE(streaming_empty_final_and_custom_callback_contract) {
+    const std::vector<float> speech(2 * Script::F, 0.9f), silence(3 * Script::F, 0.0f);
+    for (bool send_empty : {false, true}) {
+        StreamingConfig cfg;
+        cfg.partial_interval_frames = 0;
+        cfg.overhang_frames = 3;
+        cfg.emit_empty_final = send_empty;
+        StreamingVadStt v([](const std::vector<float>&) { return std::string(); }, Script::score, cfg);
+        CHECK(v.flush().empty());
+        CHECK(v.push(speech).empty());
+        const auto ev = v.push(silence);
+        CHECK(ev.size() == (send_empty ? 1u : 0u));
+        if (send_empty) {
+            CHECK(ev[0].type == "final" && ev[0].text.empty() && ev[0].rev == 1);
+            CHECK(ev[0].t0_ms == 0 && ev[0].t1_ms == 160);
+        }
+        CHECK(v.flush().empty());
+        CHECK(v.push(silence).empty() && v.flush().empty());
+    }
+    StreamingConfig cfg;
+    cfg.partial_interval_frames = 2;
+    int calls = 0;
+    StreamingVadStt custom([&](const std::vector<float>&) { return std::to_string(++calls); }, Script::score, cfg);
+    const auto partial = custom.push(speech);
+    CHECK(partial.size() == 1 && partial[0].text == "1");
+    const auto final = custom.flush();
+    CHECK(final.size() == 1 && final[0].text == "2" && calls == 2);
+}
+
 TEST_CASE(streaming_local_agreement) {
     const std::vector<std::string> hyps = {
         "the cat",             // nothing to agree with yet
@@ -1603,6 +1661,47 @@ TEST_CASE(whisper_long_audio_and_timestamps) {
         prev = s.end_s;
     }
     CHECK_MSG(wer_ts <= 0.15 && word_error_rate(reference, t.text) <= 0.20, t.text);
+}
+
+TEST_CASE(streaming_whisper_equal_padded_window_keeps_endpoint_and_resets) {
+    vad::SileroV5Runner silero;
+    silero.load(need_file("silero-vad-v5/silero_vad_16k.safetensors"));
+    auto speech = spoken(kDefaultText);
+    StreamingConfig cfg;
+    cfg.pre_roll_frames = 0;
+    cfg.onset_frames = 1;
+    cfg.onset_prob = cfg.offset_prob = 0.0f; // deterministic onset, explicit flush
+    cfg.emit_empty_final = true;
+    cfg.partial_interval_frames = (speech.size() + Script::F - 1) / Script::F;
+    speech.resize(cfg.partial_interval_frames * Script::F, 0.0f);
+    StreamingVadStt stream(whisper(), silero, cfg);
+    const auto partial = stream.push(speech);
+    CHECK(partial.size() == 1 && partial[0].type == "partial" && !partial[0].text.empty());
+    const std::vector<float> tail(2 * Script::F + 160, 0.0f);
+    CHECK(stream.push(tail).empty());
+    const auto final = stream.flush();
+    CHECK(final.size() == 1 && final[0].type == "final" && final[0].text == partial[0].text);
+    CHECK(final[0].t1_ms == partial[0].t1_ms + 74 && final[0].rev == partial[0].rev + 1);
+    auto reference = speech;
+    reference.insert(reference.end(), tail.begin(), tail.end());
+    CHECK(final[0].text == whisper().transcribe(reference).text);
+
+    // Drop an open utterance, then feed an equal-length but unrelated silent one.
+    CHECK(stream.push(speech).size() == 1);
+    stream.reset();
+    CHECK(stream.push(std::vector<float>(speech.size(), 0.0f)).empty());
+    const auto empty = stream.flush();
+    CHECK(empty.size() == 1 && empty[0].text.empty() && empty[0].rev == 1);
+
+    // Full windows roll over without a new onset. Neither the text nor its
+    // sample count can carry over to the next window of the same length.
+    cfg.max_utterance_samples = speech.size();
+    StreamingVadStt rollover(whisper(), silero, cfg);
+    const auto first = rollover.push(speech);
+    CHECK(first.size() == 1 && first[0].type == "final" && first[0].text == partial[0].text);
+    const auto second = rollover.push(std::vector<float>(speech.size(), 0.0f));
+    CHECK(second.size() == 1 && second[0].type == "final" && second[0].text.empty());
+    CHECK(second[0].t0_ms == first[0].t1_ms && rollover.flush().empty());
 }
 
 TEST_CASE(streaming_real_weights_round_trip) {

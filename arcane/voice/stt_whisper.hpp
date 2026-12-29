@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -24,6 +25,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1081,7 +1083,38 @@ struct StreamingConfig {
     size_t overhang_frames = 15; // consecutive frames below offset_prob that close it (480 ms)
     size_t max_utterance_samples = 28 * 16000; // forced rollover
     size_t partial_interval_frames = 20;       // re-decode an open utterance every 640 ms; 0 = finals only
+    bool emit_empty_final = false;             // acknowledge speech with no recognized words
 };
+
+namespace detail {
+// One utterance, one append-only PCM buffer. LogMel pads it to 30 seconds
+// with +0 before reflect-padding. Only identical padding can preserve the
+// encoder input. Never substitute a VAD decision or an amplitude threshold.
+class WhisperHypothesis {
+    size_t decoded_samples_ = 0;
+    std::string text_;
+
+public:
+    void clear() {
+        decoded_samples_ = 0;
+        text_.clear();
+    }
+
+    template<class Transcribe>
+    std::string recognize(const std::vector<float>& audio, const Transcribe& transcribe) {
+        if (decoded_samples_ && decoded_samples_ <= audio.size() &&
+            std::all_of(audio.data() + decoded_samples_, audio.data() + audio.size(),
+                        [](float v) { return std::bit_cast<uint32_t>(v) == 0; })) {
+            decoded_samples_ = audio.size();
+            return text_;
+        }
+        clear(); // a failed decode cannot fall back to an older partial
+        text_ = transcribe(audio);
+        decoded_samples_ = audio.size();
+        return text_;
+    }
+};
+} // namespace detail
 
 struct SttEvent {
     std::string type; // "partial": current hypothesis, may change; "stable": agreed prefix, only grows
@@ -1101,6 +1134,9 @@ public:
 
     StreamingVadStt(WhisperSTT& stt, const vad::SileroV5Runner& vad_template, StreamingConfig cfg = {})
         : StreamingVadStt([&stt](const std::vector<float>& pcm) { return stt.transcribe(pcm).text; }, ScoreFn{}, cfg) {
+        // Custom recognizers may depend on length or invocation count. Only
+        // the built-in, single-window Whisper path has the padding guarantee.
+        if (cfg_.partial_interval_frames != 0) whisper_hypothesis_.emplace();
         vad_ = vad_template;
         if (!vad_.ready()) throw std::invalid_argument("StreamingVadStt: VAD weights are not loaded");
         vad_.reset_state();
@@ -1259,11 +1295,15 @@ private:
         }
     }
 
+    std::string recognize() {
+        return whisper_hypothesis_ ? whisper_hypothesis_->recognize(audio_, transcribe_) : transcribe_(audio_);
+    }
+
     // LocalAgreement-2: a word becomes stable once two consecutive hypotheses agree on it and
     // on everything before it.
     void decode_partial(std::vector<SttEvent>& events) {
         frames_since_decode_ = 0;
-        const std::string text = transcribe_(audio_);
+        const std::string text = recognize();
         if (!text.empty() || emitted_) emit(events, "partial", text);
         std::vector<std::string> words = split_words(text);
         const size_t agreed = common_prefix(words, last_words_);
@@ -1278,8 +1318,8 @@ private:
 
     void finalize(std::vector<SttEvent>& events) {
         if (!has_speech_) return; // nothing but trailing silence after a rollover
-        const std::string text = transcribe_(audio_);
-        if (!text.empty() || emitted_) emit(events, "final", text);
+        const std::string text = recognize();
+        if (!text.empty() || emitted_ || cfg_.emit_empty_final) emit(events, "final", text);
     }
 
     void emit(std::vector<SttEvent>& events, const char* type, const std::string& text) {
@@ -1290,6 +1330,7 @@ private:
     }
 
     void clear_audio() {
+        if (whisper_hypothesis_) whisper_hypothesis_->clear();
         audio_.clear();
         last_words_.clear();
         stable_.clear();
@@ -1314,6 +1355,7 @@ private:
 
     StreamingConfig cfg_;
     TranscribeFn transcribe_;
+    std::optional<detail::WhisperHypothesis> whisper_hypothesis_;
     ScoreFn score_;
     vad::SileroV5Runner vad_;
     std::vector<float> pending_;           // samples short of a full frame
