@@ -46,12 +46,12 @@ exact card. The B70 build targets Battlemage G31. The B60, B50, B580 and
 B570 use the [experimental G21 build](../arcane/README.md#experimental-arc-b580b570-developer-build-battlemage-g21).
 Hardware detection alone doesn't establish that a model runs correctly.
 
-### What does “8-TU” or “7-TU” mean?
+### What does “9-TU” or “7-TU” mean?
 
 A **translation unit** is a source file compiled with its included headers.
-The current Arcane build links eight of them into **one engine**. Seven contain
-model code. The eighth handles command-line arguments and the worker loop.
-Older notes say 7-TU because NemoChonk's part came later.
+The current Arcane build links nine of them into **one engine**. Eight contain
+model code. The ninth handles command-line arguments and the worker loop.
+Older notes say 7-TU because the engine had fewer parts then.
 The optional CPU tokenizer builds separately.
 
 You can run any supported model with the same engine. For the file list and

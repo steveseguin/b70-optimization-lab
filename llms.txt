@@ -22,14 +22,48 @@ Newest first, on real B70 cards. Card counts are the setups that were run, not l
 
 - MiniMax-H3 (video with sound) — pruned BF16 with an INT8 text encoder, 2 or 6 cards
 - LTX 2.5 22B (video with sound) — BF16 distilled, 4 or 6 cards
-- NemoChonk Nano 95B-A7B Preview — UD-Q4_K_XL, 1 card with about 45 GiB of system RAM. Needs v2.8 or newer
+- NemoChonk Nano 95B-A7B Preview — UD-Q4_K_XL, 1 card with about 45 GiB of system RAM. Needs v2.8 or newer and the bin/arcane engine, not b70
 - Muse Glimmer 1.5 30B (images) — INT4 Q4_K on 1, 2 or 4 cards. UD-Q4_K_XL, UD-Q5_K_XL and GSQ-RCO-IQ3_XXS on 1 card
-- DeepSeek V4.1 Flash 1214 748B — UD-IQ2_XXS on 1 to 6 cards, UD-Q3_K_XL on 4 or 6, GSQ-RCO-IQ2_XXS on 6. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](https://neural.download/results/2026-12-19-glimmer-deepseek.md#checks). Use `--spec 0` there
+- DeepSeek V4.1 Flash 1214 748B — UD-IQ2_XXS on 1 to 6 cards, UD-Q3_K_XL on 4 or 6, GSQ-RCO-IQ2_XXS on 6. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](https://neural.download/results/2026-12-19-glimmer-deepseek.md#checks). Use `--no-drafter` there
 - Qwen4 35B-A3B (images, video input) — XeBit4, UD-Q4_K_XL and GSQ-RCO-IQ3_S on 1, 2 or 4 cards. BF16 on 4 cards
 - Inkling-2-Mini (images) — UD-IQ4_XS with NVFP4 experts on 1, 2 or 4 cards. GSQ-RCO-IQ2_S on 1 card
-- LFM2.5 24B-A2B and 2.6B — Q8_0 on 1 card. The 24B-A2B can use a DSpark draft in v2.8 or newer
+- LFM2.5 24B-A2B and 2.6B — Q8_0 on 1 card. The 24B-A2B can use a DSpark draft in the bin/arcane engine, v2.8 or newer
 
-## Release measurements
+## Newest speeds
+
+One chat, tokens per second. Where prefill has two numbers, they are Lossless / Balanced. Balanced is lossy. Every row has its own prompts, so the rows do not rank the models. * uses 8-bit KV with extra engine settings, listed in the test. [Same table on the site](https://neural.download/downloads.html#release-results)
+
+| Model | Weights and draft | Cards | Prefill | Lossless decode | Balanced decode | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen4 35B-A3B | XeBit4 + DFlash-2 | 1 | 12,543.2 Balanced (4K) | 267.3 | — | [Six prompts, Dec 28](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md) |
+| Qwen4 35B-A3B | XeBit4 + DFlash-2 | 2 | — | 372.8 | — | [Three short prompts, Dec 14](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0b-gqa-splitk-minv-gemma4-mtp259-qwen4-373-tok405-receipts.json) |
+| Qwen4 35B-A3B | XeBit4 + DFlash-2 | 4 | — | 428.8 | — | [Six prompts, Dec 28](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md) |
+| Qwen4 35B-A3B | UD-Q4_K_XL + DFlash-2 | 1 | 12,034.7 Balanced (4K) | 224.2 | — | [Six prompts, Dec 28](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md) |
+| Qwen4 35B-A3B | GSQ-RCO-IQ3_S + DFlash-2 | 1 | — | 219.9 | — | [Three short prompts, Dec 14](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json) |
+| Qwen4 35B-A3B | GSQ-RCO-IQ3_S + DFlash-2 | 2 | — | 293.8 | — | [Three short prompts, Dec 14](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0a-iq3s-moe-ssn426-receipts.json) |
+| Muse Glimmer 1.5 30B | UD-Q5_K_XL + DFlash-2 | 1 | 784.3 / 1,953.6* (8K) | 55.5 | 128.6 | [12 prompts, Dec 27](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md) |
+| Muse Glimmer 1.5 30B | UD-Q4_K_XL + DFlash-2 | 1 | 734.5 / 1,775.5* (8K) | 63.5 | 168.1 | [12 prompts, Dec 27](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md) |
+| Muse Glimmer 1.5 30B | GSQ-RCO-IQ3_XXS + DFlash-2 | 1 | 233.1 / 652.1* (8K) | 64.5 | 141.9 | [12 prompts, Dec 27](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-glimmer-1x-3quant-scorecard.md) |
+| Muse Glimmer 1.5 30B | INT4 Q4_K + DFlash-2 | 1 | — | 64.0 | 96.6 | [Four prompts, Dec 21](https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291) |
+| Muse Glimmer 1.5 30B | INT4 Q4_K + DFlash-2 | 2 | — | 100.3 | 156.4 | [Four prompts, Dec 21](https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291) |
+| Muse Glimmer 1.5 30B | INT4 Q4_K + DFlash-2 | 4 | — | 129.3 | 200.0 | [Four prompts, Dec 21](https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291) |
+| DeepSeek V4.1 Flash 1214 | UD-IQ2_XXS + DSpark | 6 | 645.8 / 3,485.0 (8K) | 69.0 | 103.4 | [Four prompts, Dec 25](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/deepseek41-wave33.md) |
+| NemoChonk Nano 95B | UD-Q4_K_XL + MTP | 1 | 22 to 31 (short) | 56.0 | — | [Three short prompts, Dec 28](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md) |
+| Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 1 | — | 157.3 | 171.9 | [One prompt, Dec 22](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md) |
+| Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 4 | — | 249.6 | — | [One prompt, Dec 22](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md) |
+| LFM2.5 24B-A2B | Q8_0 + DSpark | 1 | 706.7 / 706.6 (2K) | 165.5 | 152.3 | [Five prompts, Dec 29](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md) |
+| LFM2.5 2.6B | Q8_0, no draft | 1 | 3,413.2 / 3,864.7 (2K) | 128.7 | 131.9 | [One prompt, Dec 28](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-1x-wave2.md) |
+| LFM3 1.7B | NVFP4, no draft | 1 | 6,911.5 / 6,929.0 (1K) | 112.4 | 110.5 | [One prompt, Dec 17](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json) |
+| LFM2-VL 1.6B | Q8_0, table picture | 1 | — | 218.5 | — | [One picture, Dec 20](https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-20-multi-model-vision-benchmark.md) |
+| Gemma 4 26B-A4B | UD-Q8_K_XL + MTP | 1 | — | 160.5 | — | [Three prompts, Dec 14](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json) |
+| Gemma 4 26B-A4B | UD-Q8_K_XL + MTP | 2 | — | 220.5 | — | [Three prompts, Dec 14](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.0f-gemma4-softcap-argmax-240-receipts.json) |
+| Qwen3.8 27B | Q4_K_M + MTP | 1 | — | 50.5 | 67.9 | [One short prompt on v2.8](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md) |
+| GLM-4.7-Flash 30B-A3B | UD-Q4_K_XL, no draft | 1 | — | 100.0 | 100.3 | [One short prompt on v2.8](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md) |
+| MiniCPM5 2B | Q4_K_M, no draft | 1 | — | 179.0 | 173.2 | [One short prompt on v2.8](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/ikc-phase0c-wave71.md) |
+| DeepSeek-Coder-V2-Lite | Q4_K_M, no draft | 1 | — | 146.5 | — | [One code prompt, Dec 17](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.2f-deepseek41-1214-q8-dual-qkv-0ulp-q6k-wqb-mt16-receipts.json) |
+| DeepSeek-Coder-V2-Lite | Q4_K_M, no draft | 2 | — | 166.9 | — | [One code prompt, Dec 17](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.2f-deepseek41-1214-q8-dual-qkv-0ulp-q6k-wqb-mt16-receipts.json) |
+
+## Older release sweep (v2.0, December 13)
 
 [Arcane v2.0 sweep](https://neural.download/docs/release-notes/arcane-v2.0-sweep-receipts.json) · [Full results by mode](https://neural.download/downloads.html#release-results)
 
@@ -75,7 +109,7 @@ Arcane v2.0 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
 Arcane v2.8 · Wave-70B · 2026-12-29 UTC
 <!-- ARCANE_LIVE_DATA:END -->
 
-The source build links seven model translation units and one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.
+The source build links eight model translation units and one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.
 
 - [Wave-17A receipt](https://neural.download/docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json) — GPU MTP matched host MTP and plain decoding. A separate two-B70 Inkling-2-Mini Lossless test read 512 tokens at 1,920.8 tok/s and wrote at 135.28 tok/s, matching the single-card output. The receipt also covers K18 batching, LFM ShortConv, Qwen4 P2P and prompt-only cache restore.
 - [FlashMLA for MLA/MoE](https://neural.download/docs/release-notes/arcane-v1.6z-flashmla-multimodal-ux-receipts.json) — GLM-4.7-Flash UD-Q4_K_XL on one B70 in Lossless mode. XMX prefill reached 2,573.1 tok/s at 256 tokens and 2,465.4 tok/s at 1,024. PromptLookup depth five decoded at 231.3 tok/s.

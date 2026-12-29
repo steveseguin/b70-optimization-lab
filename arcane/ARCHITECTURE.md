@@ -8,7 +8,7 @@ scheduling and worker lifetimes. See the [README](README.md) for launch commands
 ## Dispatch and translation units
 
 The [AOT build](scripts/build.sh) and [development build](scripts/build_dev.sh) link
-**eight translation units (TUs)** into `b70_engine`. Seven compile model code. The eighth
+**nine translation units (TUs)** into `b70_engine`. Eight compile model code. The ninth
 owns the host CLI. The CPU tokenizer builds separately.
 
 | Translation unit | Responsibility |

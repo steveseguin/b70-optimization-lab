@@ -65,7 +65,7 @@ curl -fsS http://127.0.0.1:8001/v1/messages \
 | --- | --- |
 | [b70 daemon](../cli/b70_cli/daemon.py) | Serves `GET /ui`, selects the active model and forwards requests. |
 | [Python server](serve/universal_server.py) | Adapts HTTP requests, schedules slots and sends line-oriented commands to each worker over its `--serve` pipe. |
-| [Engine](src/engine.hpp) and [ModelGraph](src/models/model_graph.hpp) | Select a graph from checkpoint metadata. The [eight translation units](ARCHITECTURE.md#dispatch-and-translation-units) link into one executable. |
+| [Engine](src/engine.hpp) and [ModelGraph](src/models/model_graph.hpp) | Select a graph from checkpoint metadata. The [nine translation units](ARCHITECTURE.md#dispatch-and-translation-units) link into one executable. |
 | [Shared kernels](include/kernels/) | Implement operations such as attention, expert routing and sampling with SYCL, XMX matrix engines and explicit SIMD (ESIMD). |
 | [Runtime](include/runtime/) | Coordinates cards and manages memory. [Level Zero peer transfers](include/runtime/tp_allreduce.hpp) can fall back to host staging. [Virtual KV memory](include/runtime/xe2_vmm_kv.hpp) maps pages of at least 2 MiB. [Prefix snapshots](include/runtime/xe2_host_cache.hpp) live in host RAM. |
 
@@ -639,7 +639,7 @@ async function speak() {
 
 ## From this checkout
 
-Work from the repository root in Bash. The [eight translation units](ARCHITECTURE.md#dispatch-and-translation-units)
+Work from the repository root in Bash. The [nine translation units](ARCHITECTURE.md#dispatch-and-translation-units)
 link into **one engine**. Six model files cover Qwen4, Inkling, Qwen3.5, Glimmer,
 LFM and MLA. The seventh (`other_models_tu.cpp`) covers Gemma and DenseGraph.
 [`tools/b70_engine.cpp`](tools/b70_engine.cpp) owns the host CLI and worker loop.
