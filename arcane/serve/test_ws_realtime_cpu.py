@@ -336,6 +336,39 @@ class ConnectionTests(ThreadCheckedCase):
         with self.assertRaises(TypeError):
             ws.WebSocket(a, stop_event=threading.Event())
 
+    @unittest.skipUnless(sys.platform == "win32", "WinSock select wake-up")
+    def test_close_wakes_blocked_reader_and_writer_on_unresponsive_peer(self):
+        server, raw = self.raw_pair(send_timeout=8.0)
+        server._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        reading, writing = threading.Event(), threading.Event()
+        select = ws.selectors.DefaultSelector.select
+
+        def observe(selector, timeout=None):
+            # Both threads are now inside select() with the socket registered.
+            if threading.current_thread() is server._writer:
+                writing.set()
+            else:
+                reading.set()
+            return select(selector, timeout)
+
+        with unittest.mock.patch.object(ws.selectors.DefaultSelector, "select", observe):
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                blocked = pool.submit(server.recv, 8.0)
+                try:
+                    for _ in range(4):
+                        server.send(b"A" * (1 << 20))
+                    self.assertTrue(reading.wait(2))
+                    self.assertTrue(writing.wait(2))
+                    start = time.monotonic()
+                    server.close(timeout=0.05)
+                    self.assertLess(time.monotonic() - start, 1.0)
+                    self.assertIsInstance(blocked.exception(timeout=1), ws.WsClosed)
+                    self.assertFalse(server._writer.is_alive())
+                    self.assertTrue(all(wake.fileno() == -1 for wake in server._wake))
+                finally:
+                    raw.close()
+
     def test_recv_timeout_and_lost_peer(self):
         server, raw = self.raw_pair()
         with self.assertRaises(TimeoutError):
@@ -809,6 +842,30 @@ class SessionCase(ThreadCheckedCase):
         """Event types received, with runs of the same type collapsed."""
         kinds = [e["type"] for e in self.log]
         return [k for i, k in enumerate(kinds) if i == 0 or kinds[i - 1] != k]
+
+    @contextlib.contextmanager
+    def hold_next_audio(self, after_samples=0):
+        # Windows socketpair() uses TCP. The peer buffer can absorb several
+        # chunks even at SO_SNDBUF=4096. Hold a real send after dequeue so
+        # that these tests interrupt at the same boundary on every run.
+        if sys.platform != "win32":
+            yield
+            return
+        resume = threading.Event()
+        send = socket.socket.send
+
+        def slow_peer(sock, data, *args, **kwargs):
+            turn = self.s._turn
+            if (sock is self.s.ws._sock and self.s.ws._sending == "audio:1"
+                    and turn and turn.delivered > after_samples):
+                wait_for(resume)
+            return send(sock, data, *args, **kwargs)
+
+        with unittest.mock.patch.object(socket.socket, "send", slow_peer):
+            try:
+                yield
+            finally:
+                resume.set()
 
     def read_exactly(self, parser):
         """One message from self.raw, without taking any byte after it out of the socket."""
@@ -1457,18 +1514,18 @@ class SessionTests(SessionCase):
                         if events[-1]["type"] == kind:
                             return events[-1]
                 until("session.created")
-                self.stt.say("Go")
-                until("response.audio_transcript.delta")
-                # The writer is stuck in the first chunk, which is larger than the socket buffer.
-                self.assertTrue(draining.wait(WAIT))
-                self.assertEqual(self.s.state, "SPEAKING")
-                with self.s.ws._cond:
-                    self.assertTrue(self.s.ws._cond.wait_for(lambda: self.s._turn.delivered, WAIT))
-                    self.assertEqual({item.tag for item in self.s.ws._out}, {None, "audio:1"})
-                if barge_in:
-                    self.stt.vad("speech_start", 9000)
+                with self.hold_next_audio():
+                    self.stt.say("Go")
+                    until("response.audio_transcript.delta")
+                    self.assertTrue(draining.wait(WAIT))
+                    self.assertEqual(self.s.state, "SPEAKING")
                     with self.s.ws._cond:
-                        self.assertEqual({item.tag for item in self.s.ws._out}, {None})
+                        self.assertTrue(self.s.ws._cond.wait_for(lambda: self.s._turn.delivered, WAIT))
+                        self.assertEqual({item.tag for item in self.s.ws._out}, {None, "audio:1"})
+                    if barge_in:
+                        self.stt.vad("speech_start", 9000)
+                        with self.s.ws._cond:
+                            self.assertEqual({item.tag for item in self.s.ws._out}, {None})
                 done = until("response.done")["response"]
                 text = FIRST if barge_in else reply
                 self.assertEqual((done["status"], self.history()), (
@@ -1694,13 +1751,14 @@ class BargeInTests(SessionCase):
                 if events[-1]["type"] == kind:
                     return events[-1]
         until("session.created")
-        self.stt.say("Go")
-        until("response.audio.delta")  # all of the first clause
-        until("response.audio.delta")  # 256 ms of the second, and then the client stops reading: audio backs up
-        with self.s.ws._cond:
-            self.assertTrue(self.s.ws._cond.wait_for(lambda: len(self.s.ws._out) >= 8, WAIT))
-        self.stt.vad("speech_start", 9000)
-        self.assertEqual(self.s.ws.drop_queued("audio:1"), 0)  # flushed already
+        with self.hold_next_audio(240 * len(FIRST.strip()) + rt.AUDIO_CHUNK_BYTES // 2):
+            self.stt.say("Go")
+            until("response.audio.delta")  # all of the first clause
+            until("response.audio.delta")  # 256 ms of the second, then the client stops reading
+            with self.s.ws._cond:
+                self.assertTrue(self.s.ws._cond.wait_for(lambda: len(self.s.ws._out) >= 8, WAIT))
+            self.stt.vad("speech_start", 9000)
+            self.assertEqual(self.s.ws.drop_queued("audio:1"), 0)  # flushed already
         spoken = self.s.items[-1]
         done = until("response.done")
         self.assertEqual(done["response"]["status"], "cancelled")

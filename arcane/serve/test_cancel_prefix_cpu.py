@@ -191,7 +191,23 @@ class _PipeEngineSim:
             self.cond.notify_all()
 
     def _pump_stdin(self, timeout: float) -> None:
-        if not select.select([self.in_r], [], [], max(0.0, timeout))[0]:
+        if os.name == "nt":
+            # The real worker uses a blocking reader thread. Keep this single
+            # simulator thread responsive to both the pipe and its step timer.
+            import _winapi
+            import msvcrt
+            handle = msvcrt.get_osfhandle(self.in_r)
+            until = time.monotonic() + timeout
+            try:
+                while not _winapi.PeekNamedPipe(handle, 0)[0]:
+                    left = until - time.monotonic()
+                    if left <= 0 or not self._running:
+                        return
+                    time.sleep(min(0.002, left))
+            except BrokenPipeError:
+                self._running = False
+                return
+        elif not select.select([self.in_r], [], [], max(0.0, timeout))[0]:
             return
         data = os.read(self.in_r, 65536)
         if not data:
@@ -467,7 +483,10 @@ class _WorkerHarness:
         w._rx_buf = bytearray()
         w._in_fd = self.proc.stdin.fileno()
         w._out_fd = self.proc.stdout.fileno()
-        os.set_blocking(w._in_fd, False)   # as the constructor does for one slot
+        if os.name == "nt":
+            w._pipe_writer = server._PipeWriter(w._in_fd)
+        else:
+            os.set_blocking(w._in_fd, False)   # as the constructor does for one slot
         w._drain_timeout = drain_timeout
         w._stall_timeout = 10.0
         w.supports_cancel = supports_cancel
@@ -488,6 +507,8 @@ class _WorkerHarness:
         self.proc.on_poll = None
         self.sim.inject_eof()
         self.sim.thread.join(timeout=3.0)
+        if os.name == "nt":
+            self.engine._close_pipes(reaped=True)
         self.proc.stdin.close()
         self.proc.stdout.close()
 
@@ -544,7 +565,7 @@ def _record_writes(w: server.EngineWorker):
 
     def write(fd, data):
         written = real_write(fd, data)
-        if fd == w._in_fd:
+        if fd == (w._pipe_writer._fd if w._pipe_writer is not None else w._in_fd):
             writes.append(bytes(data[:written]))
         return written
 

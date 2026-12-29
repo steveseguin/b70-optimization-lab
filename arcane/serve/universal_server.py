@@ -60,6 +60,9 @@ from typing import Any, Callable, Mapping
 
 
 _FORCE_NON_SELECT_PIPES = False
+# A Windows supervisor can target a CREATE_NEW_PROCESS_GROUP server with
+# CTRL_BREAK_EVENT. Popen.terminate() skips Python cleanup on that platform.
+_SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT) + ((signal.SIGBREAK,) if os.name == "nt" else ())
 
 
 def _residency() -> Any:
@@ -5745,6 +5748,9 @@ class EngineWorker:
             env=proc_env,
             text=False,
             bufsize=0,
+            # Only the gateway should receive console interrupts. The child
+            # must stay alive to finish queued work and accept its Q command.
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
         )
         try:
             assert self.proc.stdin and self.proc.stdout
@@ -14315,6 +14321,23 @@ def _studio_spawn_fn(args: argparse.Namespace, stop: threading.Event) -> Callabl
     return spawn
 
 
+def _windows_mem_available_mib() -> int:
+    """Available physical memory for Studio admission, excluding the page file."""
+    import ctypes
+
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total_phys", ctypes.c_uint64), ("avail_phys", ctypes.c_uint64),
+                    ("other", ctypes.c_uint64 * 5)]
+
+    status = MemoryStatusEx()
+    status.length = ctypes.sizeof(status)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return status.avail_phys // (1024 * 1024)
+
+
 def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio: Any,
                   access: dict[str, Any]) -> int:
     """main() for --studio-config: a ModelRegistry instead of one ReplicaPool."""
@@ -14351,7 +14374,7 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
             if srv is not None:
                 threading.Thread(target=srv.shutdown, daemon=True).start()
 
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig in _SHUTDOWN_SIGNALS:
             try:
                 previous = signal.signal(sig, _sig)
             except ValueError as exc:  # An embedded caller outside the main thread.
@@ -14359,7 +14382,8 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
                 break
             resources.callback(signal.signal, sig, previous)
 
-        registry = residency.ModelRegistry(studio, _studio_spawn_fn(args, stop))
+        memory = {"mem_available_mib_fn": _windows_mem_available_mib} if os.name == "nt" else {}
+        registry = residency.ModelRegistry(studio, _studio_spawn_fn(args, stop), **memory)
         _register_close(resources, "model registry", registry.close)
         audio_helper = tts_helper = None
         if args.audio_helper:
@@ -14605,7 +14629,7 @@ def main(argv: list[str] | None = None) -> int:
                 threading.Thread(target=srv.shutdown, daemon=True).start()
 
         def install_signals():
-            for sig in (signal.SIGTERM, signal.SIGINT):
+            for sig in _SHUTDOWN_SIGNALS:
                 previous = signal.signal(sig, _sig)
                 resources.callback(signal.signal, sig, previous)
 
