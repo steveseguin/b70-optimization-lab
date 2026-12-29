@@ -1,0 +1,16 @@
+# Run after build_windows.ps1 -XeLpg in an x64 Intel oneAPI shell.
+$ErrorActionPreference='Stop'
+$root=(Resolve-Path "$PSScriptRoot\..").Path
+$inc = @('include','include/runtime','include/loaders','build/windows-xe-lpg/win32') +
+       @('dpas','moe','attention','ssm','norm_hc','quant','sampling' | ForEach-Object {"include/kernels/$_"})
+$flags=$inc | ForEach-Object {"-I$root/$_"}
+$dest="$root\build\windows-xe-lpg"
+Push-Location $dest
+try {
+    & icx @flags /EHsc /O2 /MD /bigobj /utf-8 -Qstd:c++20 -DB70_XE_LPG=1 -DNOMINMAX -DWIN32_LEAN_AND_MEAN `
+        -fsycl -fsycl-targets=spir64 -fsycl-max-parallel-link-jobs=4 -fsycl-device-code-split=per_kernel /fp:precise /clang:-ffp-contract=off `
+        -foffload-fp32-prec-div -foffload-fp32-prec-sqrt "$PSScriptRoot\muse_probe.cpp" /Fe:muse_probe.exe
+    if ($LASTEXITCODE) { throw "Probe build failed ($LASTEXITCODE)" }
+} finally {
+    Pop-Location
+}
