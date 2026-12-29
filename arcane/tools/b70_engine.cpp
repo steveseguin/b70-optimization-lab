@@ -48,6 +48,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -408,7 +409,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                            b70::pckpt::Session* prefix_ckpt = nullptr, const char* ep_p2p = nullptr) {
     // One worker per loaded model. Finish tokenizer validation before @@CAP,
     // outside any TP work, even when the graph supports constrained heads.
-    b70::EngineJson json(*eng.graph, eng.cfg, tok);
+    // Built again for the new graph after UNPARK, and never used while the model is parked.
+    std::optional<b70::EngineJson> json_state(std::in_place, *eng.graph, eng.cfg, tok);
     // g2=1 stays first for older parsers. sampling=1 only when this graph honours non-greedy S.
     // Wave-14A (#128): wide_mask=1 -> WN accepted (any wide graph; the default ignores the mask), slot_chunk=1 ->
     // WC accepted. Older parsers ignore unknown k=v tokens.
@@ -434,7 +436,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             return wide_ok && eng.graph->supports_slot_prefill() &&
                    (b70::qwen4_supports_wide_prefix_cache(eng.graph.get()) ||
                     b70::dsv41_supports_wide_prefix_cache(eng.graph.get()) ||
-                    b70::muse_supports_wide_prefix_cache(eng.graph.get()));
+                    b70::muse_supports_wide_prefix_cache(eng.graph.get()) ||
+                    b70::other_supports_wide_prefix_cache(eng.graph.get()));
         else if constexpr (std::is_same_v<Engine, CliInklingEngine>)
             return wide_ok && eng.graph->supports_slot_prefill() &&
                    b70::inkling2_supports_wide_prefix_cache(eng.graph.get());
@@ -459,6 +462,16 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
 #endif
         return false;
     };
+    // Wave-H1B: park=1 -> `PARK` copies the weights to anonymous RAM and empties the card, "@@PARKOK <bytes> <ms>"; `UNPARK` brings the
+    // model back without reading the disk, "@@UNPARKOK <ms>". In between only UNPARK and Q work, the rest answers "@@ERR parked".
+    // DenseGraph on one card. B70_OTHER_PARK=0 turns it off.
+    auto park_ok = [&]() {
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+        if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
+            return prefix_ckpt == nullptr && b70::other_supports_park(eng.graph.get());
+#endif
+        return false;
+    };
     // Wave-36 (#641): WC takes <future_tokens>, and DeepSeek-V4.1 skips the blocks a cold prompt does not need yet.
     const auto env_is_zero = [](const char* name) {
         const char* v = std::getenv(name);
@@ -472,13 +485,14 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
-                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d%s\n",
+                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
-                json.supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, cancel_ok ? 1 : 0,
-                wide_sampling_ok() ? 1 : 0, fork_kv_ok() ? 1 : 0, b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
+                json_state->supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, cancel_ok ? 1 : 0,
+                wide_sampling_ok() ? 1 : 0, fork_kv_ok() ? 1 : 0, park_ok() ? 1 : 0,
+                b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
@@ -502,9 +516,16 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     std::vector<int32_t> live_tokens;
     std::atomic<bool> active_cancel{false};
     struct CancelFlagGuard {
-        b70::ModelGraphBase& graph;
-        ~CancelFlagGuard() { graph.set_cancel_flag(nullptr); }
-    } cancel_flag_guard{*eng.graph};
+        Engine& eng;
+        ~CancelFlagGuard() { if (eng.graph) eng.graph->set_cancel_flag(nullptr); }   // no graph while parked
+    } cancel_flag_guard{eng};
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+    // The parked weights. Freed by UNPARK, or with this loop: Q, EOF or an exception.
+    struct FreeParked {
+        void operator()(b70::ParkedDenseHandle* h) const noexcept { b70::other_park_destroy(h); }
+    };
+    std::unique_ptr<b70::ParkedDenseHandle, FreeParked> parked_handle;
+#endif
     if (cancel_ok) eng.graph->set_cancel_flag(&active_cancel);
     b70::serve::ServeStdinReader reader(b70::serve::ServeStdinReader::ProcessStdin{}, &active_cancel);
     auto is_cancelled = [&] { return cancel_ok && active_cancel.load(std::memory_order_acquire); };
@@ -534,9 +555,88 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         };
         if (cmd == "Q") {
             live_tokens.clear();
-            try { eng.reset(); } catch (...) {}
+            if (eng.graph) {
+                try { eng.reset(); } catch (...) {}
+            }
             reply("@@BYE");
             break;
+        } else if (!eng.graph && cmd != "UNPARK") {
+            reply("@@ERR parked");   // before anything below looks at the graph
+        } else if (cmd == "PARK" || cmd == "UNPARK") {
+            if (fields.size() != 1) {
+                reply("@@ERR bad_request " + cmd + " takes no arguments");
+                continue;
+            }
+            if (eng.graph) {
+                if (cmd == "UNPARK") {
+                    reply("@@ERR not_parked");
+                    continue;
+                }
+                if (!park_ok()) {
+                    reply("@@ERR no_park");
+                    continue;
+                }
+                if (needs_reset) {   // the card may have failed: do not keep what it holds
+                    reply("@@ERR needs_reset");
+                    continue;
+                }
+                if (json_state->active()) {
+                    reply("@@ERR bad_sampling structured output is active: J reset before PARK");
+                    continue;
+                }
+            }
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
+                const auto t0 = std::chrono::steady_clock::now();
+                auto ms_since = [&] {
+                    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                };
+                if (cmd == "PARK") {
+                    // PARK drops every sequence and the host prefix cache. If the copy fails, the graph is as before.
+                    size_t bytes = 0;
+                    try {
+                        b70::ParkedDenseHandle* raw = nullptr;
+                        if (!b70::other_park_dense_weights(eng.graph.get(), &raw, &bytes)) {
+                            reply("@@ERR no_park");
+                            continue;
+                        }
+                        parked_handle.reset(raw);
+                    } catch (const std::exception& e) {
+                        reply("@@ERR failed PARK: " + one_line(e.what()));
+                        continue;
+                    }
+                    eng.graph.reset();
+                    json_state.reset();
+                    eng.cur_pos = 0;
+                    eng.total_vram_bytes = 0;
+                    live_tokens.clear();
+                    pending_tok = -1;
+                    std::printf("@@PARKOK %zu %.2f\n", bytes, ms_since());
+                    std::fflush(stdout);
+                    continue;
+                }
+                // The handle outlives a failure: the model stays parked, and UNPARK can be sent again.
+                try {
+                    auto graph = b70::other_unpark_dense_graph(parked_handle.get(), eng.cards, eng.max_ctx, eng.q8_kv, eng.wide_slots,
+                                                               eng.mode);
+                    graph->set_serve_mode(true);
+                    json_state.emplace(*graph, eng.cfg, tok);
+                    if (cancel_ok) graph->set_cancel_flag(&active_cancel);
+                    eng.graph = std::move(graph);
+                } catch (const std::exception& e) {
+                    reply("@@ERR failed UNPARK: " + one_line(e.what()));
+                    continue;
+                }
+                parked_handle.reset();
+                eng.total_vram_bytes = eng.graph->total_vram_bytes();
+                eng.cur_pos = 0;
+                live_tokens.clear();
+                pending_tok = -1;
+                needs_reset = false;
+                std::printf("@@UNPARKOK %.2f\n", ms_since());
+                std::fflush(stdout);
+            }
+#endif
         } else if (cmd == "PC") {
             // Wave-18N (#416): exact-prefix disk checkpoints. PC load stages a file for the next F (cur_pos stays 0);
             // that F restores rows [0, positions) when its prompt extends the saved tokens and evaluates the rest.
@@ -545,7 +645,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 continue;
             }
             if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {
-                const b70::pckpt::Reply r = ckpt->handle(fields, {needs_reset, pending_tok, json.active()});
+                const b70::pckpt::Reply r = ckpt->handle(fields, {needs_reset, pending_tok, json_state->active()});
                 if (r.sequence_failed) {
                     needs_reset = true;
                     pending_tok = -1;
@@ -625,13 +725,13 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 reply("@@ERR needs_reset");
             } else if (eng.cur_pos > 0 || pending_tok >= 0) {
                 reply("@@ERR bad_sampling reset sequence before changing structured output");
-            } else if (!json.supported() && !(fields.size() == 2 && fields[1] == "reset")) {
+            } else if (!json_state->supported() && !(fields.size() == 2 && fields[1] == "reset")) {
                 reply("@@ERR bad_sampling unsupported");
             } else {
                 // J is host-only and transactional. Invalid schemas leave
                 // the previous mode intact and require no worker recovery.
                 try {
-                    set_json_command(fields, json);
+                    set_json_command(fields, *json_state);
                     reply("@@OK");
                 } catch (const std::exception& e) {
                     reply("@@ERR bad_request J: " + one_line(e.what()));
@@ -698,7 +798,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             // Ids of pictures registered with I (ModelGraphBase::is_picture) are taken in a prompt; any other id >= vocab is
             // refused with parse_token_fields' own message.
             std::string err = b70::cli::parse_token_fields(fields, 1, std::numeric_limits<int>::max(), toks);
-            if (err.empty() && toks.empty() && json.active()) err = "empty structured prompt";
+            if (err.empty() && toks.empty() && json_state->active()) err = "empty structured prompt";
             if (err.empty() && toks.empty() && keep_prefix) err = "KP needs the whole prompt";
             const int first_pos = keep_prefix ? 0 : eng.cur_pos;
             for (size_t i = 0; err.empty() && i < toks.size(); ++i)
@@ -732,7 +832,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     const size_t lcp = !needs_reset && b70::serve::live_tracked(live_tokens, eng.cur_pos)
                                            ? b70::serve::lcp_len(live_tokens, toks) : 0;
                     const bool whole = eng.cur_pos > 0 && lcp == static_cast<size_t>(eng.cur_pos) &&
-                                       eng.graph->current_pos() == eng.cur_pos && !json.active();
+                                       eng.graph->current_pos() == eng.cur_pos && !json_state->active();
                     if (whole && lcp == toks.size() && !eng.graph->sampling_active() && pending_tok >= 0) {
                         restored = lcp;   // the pending greedy prediction already answers this prompt
                         reused = true;
@@ -780,7 +880,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 const bool cancelled = eng.graph->last_prefill_cancelled() || is_cancelled();
                 eng.graph->set_last_prefill_cancelled(false);
                 if (cancelled) pending_tok = -1;
-                else if (json.active() && (pending_tok < 0 || pending_tok >= vocab_limit))
+                else if (json_state->active() && (pending_tok < 0 || pending_tok >= vocab_limit))
                     throw b70::sampler::JsonDeadEnd();
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -791,7 +891,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 failed(e);
             }
-        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json.active()) {
+        } else if ((cmd == "W" || cmd == "WM" || cmd == "WN" || cmd == "WC" || cmd == "WR" || cmd == "FK" || cmd == "WS") && json_state->active()) {
             reply("@@ERR bad_sampling structured output requires single-sequence F and G");
         } else if (cmd == "WR") {
             // WR <slot> <lcp_hint> <tok,tok,...> leaves at least one row for WC.
@@ -842,6 +942,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     res = b70::qwen4_restore_wide_slot_prefix(graph, slot, toks.data(), n, lcp_hint);
                     if (!res.supported) restore(b70::dsv41_restore_wide_slot_prefix);
                     if (!res.supported) restore(b70::muse_restore_wide_slot_prefix);
+                    if (!res.supported) restore(b70::other_restore_wide_slot_prefix);
                 } else if constexpr (std::is_same_v<Engine, CliInklingEngine>) {
                     restore(b70::inkling2_restore_wide_slot_prefix);
                 }
@@ -1149,9 +1250,9 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 reply("@@ERR needs_reset");
                 continue;
             }
-            const bool constrained = json.active();
+            const bool constrained = json_state->active();
             if (constrained) {
-                if (!json.match_stops(stops)) {
+                if (!json_state->match_stops(stops)) {
                     reply("@@ERR bad_request G: stop ids do not match J");
                     continue;  // keep the pending prediction for a corrected request
                 }
@@ -1251,7 +1352,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             const bool context_limit = !cancelled && !ended_early && cur >= 0 && gen_n < max_gen && eng.cur_pos >= eng.max_ctx;
             std::printf("@@DONE %d %.2f%s%s\n", gen_n, ms,
                         cmd != "G2" ? "" : cancelled ? " reason=cancelled" : context_limit ? " reason=context" : "",
-                        constrained ? (json.complete() ? " json_complete=1" : " json_complete=0") : "");
+                        constrained ? (json_state->complete() ? " json_complete=1" : " json_complete=0") : "");
             std::fflush(stdout);
             // A cancelled request clears its counters but saves no snapshot: the client is waiting for the next command,
             // and the rows stay live.

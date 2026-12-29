@@ -146,10 +146,11 @@ class ModelEntry:
     chat_template: Any = None
     active_dialect: str = ""
     active_framing: str = ""
-    state: str = "cold"  # cold | loading | ready | draining | error
+    state: str = "cold"  # cold | loading | ready | draining | error | parked
     last_used_s: float = 0.0
     in_flight: int = 0
     measured_vram_mib: int = 0
+    parked_bytes: int = 0
     error: str = ""
     tag_details: dict[str, Any] = field(default_factory=dict)
     native_ctx_len: int = 0
@@ -694,7 +695,16 @@ class ModelRegistry:
 
     @staticmethod
     def _resident(entry: ModelEntry) -> bool:
-        return entry.pool is not None or entry.closing is not None
+        # Parked models keep their pool process alive in anonymous host RAM but hold zero VRAM.
+        return entry.state != "parked" and (entry.pool is not None or entry.closing is not None)
+
+    def _parked_ram_mib(self) -> int:
+        with self._lock:
+            total_bytes = sum(
+                (e.parked_bytes or e.spec.effective_host_ram_mib() * 1024 * 1024)
+                for e in self.entries.values() if e.state == "parked"
+            )
+        return math.ceil(total_bytes / (1024 * 1024))
 
     def _residents(self, card: str, exclude: ModelEntry) -> list[ModelEntry]:
         with self._lock:
@@ -764,6 +774,14 @@ class ModelRegistry:
         if report.error:
             print(f"[residency] WARNING host RAM integrity ({spec.id}): {report.error}", file=sys.stderr, flush=True)
 
+    def _other_parked_ram_mib(self, entry: ModelEntry | None) -> int:
+        with self._lock:
+            total_bytes = sum(
+                (e.parked_bytes or e.spec.effective_host_ram_mib() * 1024 * 1024)
+                for e in self.entries.values() if e.state == "parked" and e is not entry
+            )
+        return math.ceil(total_bytes / (1024 * 1024))
+
     def _shortfall(self, entry: ModelEntry) -> tuple[str, str, str] | None:
         """(reason, card, message) for the first budget this model breaks, or None when it fits."""
         spec, budget = entry.spec, self.config.budget
@@ -772,6 +790,20 @@ class ModelRegistry:
             return ("swap_growth_exceeded", "",
                     f"{spec.id} blocked by swap growth: {swap_growth} MiB used above the "
                     f"{self._baseline_swap_mib} MiB baseline exceeds the {budget.max_swap_growth_mib} MiB limit")
+        # Check host RAM headroom before VRAM so a host-RAM-short load unloads (never parks) victims.
+        # A parked model's own slabs already sit in anonymous RAM (already deducted from MemAvailable)
+        # and unparking releases its warm-budget share rather than claiming more, so only the floor applies.
+        is_parked = entry.state == "parked"
+        available = self._mem_available()
+        host_need = 0 if is_parked else spec.effective_host_ram_mib()
+        parked_ram_mib = self._other_parked_ram_mib(entry)
+        warm_headroom_mib = 0 if is_parked else max(0, budget.warm_ram_budget_mib - parked_ram_mib)
+        floor_with_warm = budget.mem_available_floor_mib + warm_headroom_mib
+        if available - host_need < floor_with_warm:
+            return ("insufficient_host_ram", "",
+                    f"{spec.id} needs {host_need} MiB of host RAM above the {budget.mem_available_floor_mib} MiB "
+                    f"floor plus {warm_headroom_mib} MiB remaining warm budget ({parked_ram_mib} MiB already parked "
+                    f"of {budget.warm_ram_budget_mib} MiB); {available} MiB is available")
         cards = _cards(spec)
         need = math.ceil(spec.vram_est_mib / len(cards))
         for card in cards:
@@ -783,13 +815,6 @@ class ModelRegistry:
             if need > free:
                 return ("insufficient_vram", card,
                         f"{spec.id} needs {need} MiB of VRAM on card {card}; {max(0, free)} MiB is available")
-        available = self._mem_available()
-        host_need = spec.effective_host_ram_mib()
-        floor_with_warm = budget.mem_available_floor_mib + budget.warm_ram_budget_mib
-        if available - host_need < floor_with_warm:
-            return ("insufficient_host_ram", "",
-                    f"{spec.id} needs {host_need} MiB of host RAM above the {budget.mem_available_floor_mib} MiB "
-                    f"floor plus {budget.warm_ram_budget_mib} MiB warm budget; {available} MiB is available")
         return None
 
     def _claim_victim(self, entry: ModelEntry, card: str) -> ModelEntry | None:
@@ -818,6 +843,81 @@ class ModelRegistry:
         if cancel_event is not None and cancel_event.is_set():
             raise RequestCancelledError("request cancelled while waiting to load")
 
+    def _claim_parked_victim(self, entry: ModelEntry) -> ModelEntry | None:
+        """Oldest idle unpinned parked model, marked draining. Parked slabs free RAM, never VRAM."""
+        with self._lock:
+            idle = [e for e in self.entries.values()
+                    if e is not entry and e.state == "parked" and e.pool is not None
+                    and e.in_flight == 0 and not e.spec.pin]
+            victim = min(idle, key=lambda e: e.last_used_s, default=None)
+            if victim is not None:
+                victim.state = "draining"
+            return victim
+
+    def _maybe_park(self, victim: ModelEntry) -> None:
+        """Park a claimed idle VRAM resident into warm host RAM when eligible, else leave it for _unload.
+
+        Fail closed on any park() error: close the pool completely so neither a wedged worker nor leaked
+        memory can remain beside the new load.
+        """
+        budget = self.config.budget
+        pool = victim.pool
+        if pool is None or budget.warm_ram_budget_mib <= 0:
+            return
+        supports = getattr(pool, "supports_park", None)
+        if not callable(supports):
+            return
+        try:
+            if not supports():
+                return
+        except Exception:
+            return
+        except BaseException:
+            self._unload(victim)
+            raise
+        parked_ram_mib = self._parked_ram_mib()
+        if parked_ram_mib + victim.spec.effective_host_ram_mib() > budget.warm_ram_budget_mib:
+            return
+        try:
+            available = self._mem_available()
+        except Exception:
+            # Keep victim "draining" so concurrent acquire() cannot grab a lease before caller unloads it.
+            return
+        except BaseException:
+            self._unload(victim)
+            raise
+        if (available < budget.mem_available_floor_mib
+                or available < budget.mem_available_floor_mib + max(0, budget.warm_ram_budget_mib - parked_ram_mib)):
+            # Host RAM is already short: caller unloads the victim fully instead of parking more into RAM.
+            return
+        if self._swap_growth_mib() > budget.max_swap_growth_mib:
+            with self._lock:
+                if victim.state == "draining" and victim.pool is not None:
+                    victim.state = "ready"
+            raise BudgetExceededError(
+                f"{victim.spec.id} blocked by swap growth before parking: swap usage exceeds the "
+                f"{budget.max_swap_growth_mib} MiB limit above baseline",
+                "swap_growth_exceeded",
+            )
+        try:
+            print(f"[residency] parking idle model {victim.spec.id}", file=sys.stderr, flush=True)
+            result = pool.park()
+            nbytes = int(result[0] if isinstance(result, (tuple, list)) else (result or 0))
+        except Exception as exc:
+            print(f"[residency] park failed for {victim.spec.id}: {exc}; closing pool cleanly",
+                  file=sys.stderr, flush=True)
+            with self._lock:
+                victim.parked_bytes = 0
+            self._unload(victim)
+            return
+        except BaseException:
+            self._unload(victim)
+            raise
+        with self._lock:
+            victim.parked_bytes = nbytes if nbytes > 0 else victim.spec.effective_host_ram_mib() * 1024 * 1024
+            victim.error = ""
+            victim.state = "parked"
+
     def _make_room(self, entry: ModelEntry, cancel_event: threading.Event | None = None) -> None:
         while (short := self._shortfall(entry)) is not None:
             reason, card, message = short
@@ -827,13 +927,24 @@ class ModelRegistry:
                 raise BudgetExceededError(message, reason)
             # A stopped engine frees its memory without costing a healthy model its place.
             if not self._drop_retired(entry):
-                victim = self._claim_victim(entry, card)
+                if reason == "insufficient_vram":
+                    victim = self._claim_victim(entry, card)
+                else:
+                    # Host RAM is short: reclaim anonymous slabs of parked models before killing live workers.
+                    victim = self._claim_parked_victim(entry) or self._claim_victim(entry, "")
                 if victim is None:
                     raise BudgetExceededError(message, reason)
-                print(f"[residency] evicting idle model {victim.spec.id} to load {entry.spec.id}",
-                      file=sys.stderr, flush=True)
                 try:
-                    self._unload(victim)
+                    if reason == "insufficient_vram":
+                        self._maybe_park(victim)
+                    with self._lock:
+                        still_draining = victim.state == "draining"
+                    if still_draining:
+                        print(f"[residency] evicting idle model {victim.spec.id} to load {entry.spec.id}",
+                              file=sys.stderr, flush=True)
+                        self._unload(victim)
+                except BudgetExceededError:
+                    raise
                 except Exception as exc:
                     # Its engine may still be alive and holding memory. Do not start another one beside it.
                     raise BudgetExceededError(f"{message}; {victim.spec.id} could not be unloaded", reason) from exc
@@ -845,18 +956,21 @@ class ModelRegistry:
 
     # Loading and unloading -----------------------------------------------------------------------------------
 
-    def _unload(self, entry: ModelEntry, state: str = "cold") -> None:
+    def _unload(self, entry: ModelEntry, state: str = "cold", *,
+                pool_stopped_by_unpark: bool = False) -> None:
         """Close an entry nobody can acquire any more. A failed model stays "error" and is never made cold again.
 
         The entry keeps its pool, which counts against the budget, until close() returns. If close() fails, the engine
         may still be alive: the entry becomes "error" and the exception is raised, so nothing is started in its place.
+        pool_stopped_by_unpark marks a pool whose live workers unpark() already closed after failing: their exit is
+        cleanup, not spontaneous engine retirement, so the entry may still cold-load.
         """
         with self._lock:
             tok, pool = entry.tok, entry.pool
             if entry.closing is not None or (tok is None and pool is None):
                 return  # Another thread is closing it, or it was never loaded.
             if entry.state != "error":
-                if pool is not None and pool.all_retired():
+                if not pool_stopped_by_unpark and pool is not None and pool.all_retired():
                     entry.state, entry.error = "error", _RETIRED
                 else:
                     entry.state = "draining"
@@ -875,6 +989,7 @@ class ModelRegistry:
                     failure = exc
         with self._changed:
             entry.closing = None
+            entry.parked_bytes = 0
             if failure is not None:
                 entry.state, entry.error = "error", f"cleanup failed: {failure}"
             else:
@@ -890,7 +1005,7 @@ class ModelRegistry:
         """Unload idle models whose engine already stopped, pinned or not. They stay "error" until a restart."""
         with self._lock:
             dead = [e for e in self.entries.values()
-                    if e is not exclude and e.state == "ready" and e.pool is not None and e.in_flight == 0
+                    if e is not exclude and e.state in ("ready", "parked") and e.pool is not None and e.in_flight == 0
                     and e.pool.all_retired()]
             for entry in dead:
                 entry.state, entry.error = "error", _RETIRED
@@ -924,7 +1039,7 @@ class ModelRegistry:
         with self._lock:
             if self._closing:
                 raise ModelUnavailableError("The server is shutting down")
-            retired = entry.state == "ready" and entry.pool is not None and entry.pool.all_retired()
+            retired = entry.state in ("ready", "parked") and entry.pool is not None and entry.pool.all_retired()
             if retired:
                 entry.state, entry.error = "error", _RETIRED
             if entry.state == "ready" and entry.pool is not None:
@@ -961,6 +1076,52 @@ class ModelRegistry:
             self._check_ram_integrity_strict(spec)
             self._make_room(entry, cancel_event)
             self._check_wanted(cancel_event)
+            if entry.state == "parked" and entry.pool is not None:
+                pool = entry.pool
+                try:
+                    pool.unpark()
+                except Exception as exc:
+                    was_retired = getattr(pool, "last_unpark_was_retired", None)
+                    if was_retired is not None:
+                        dead = bool(was_retired)
+                    else:
+                        try:
+                            dead = bool(pool.all_retired())
+                        except Exception:
+                            dead = False
+                    if dead:
+                        print(f"[residency] {spec.id}: {_RETIRED}", file=sys.stderr, flush=True)
+                        with self._lock:
+                            entry.state, entry.error = "error", _RETIRED
+                        with suppress(Exception):  # Logged and recorded by _unload.
+                            self._unload(entry, "error")
+                        raise ModelUnavailableError(
+                            f"model {spec.id!r} is unavailable after an engine failure; see the server log") from exc
+                    print(f"[residency] unpark failed for {spec.id}: {exc}; falling back to cold load",
+                          file=sys.stderr, flush=True)
+                    self._unload(entry, "cold", pool_stopped_by_unpark=(was_retired is False))
+                    with self._lock:
+                        unpark_failed_error = entry.state == "error"
+                    if unpark_failed_error:
+                        raise ModelUnavailableError(
+                            f"model {spec.id!r} is unavailable after an engine failure; see the server log") from exc
+                    self._check_wanted(cancel_event)
+                    self._make_room(entry, cancel_event)
+                    self._check_wanted(cancel_event)
+                except BaseException:
+                    with self._lock:
+                        entry.parked_bytes = 0
+                    self._unload(entry, "cold",
+                                 pool_stopped_by_unpark=(getattr(pool, "last_unpark_was_retired", None) is False))
+                    raise
+                else:
+                    with self._lock:
+                        entry.parked_bytes = 0
+                        entry.error = ""
+                        entry.measured_vram_mib = entry.measured_vram_mib or spec.vram_est_mib
+                        entry.last_used_s = self._clock()
+                        entry.state = "ready"
+                    return entry
             with self._lock:
                 entry.state, entry.error = "loading", ""
             try:
@@ -998,7 +1159,7 @@ class ModelRegistry:
             now = self._clock()
             with self._lock:
                 idle = [e for e in self.entries.values()
-                        if e.state == "ready" and e.pool is not None and e.in_flight == 0 and not e.spec.pin
+                        if e.state in ("ready", "parked") and e.pool is not None and e.in_flight == 0 and not e.spec.pin
                         and e.spec.idle_ttl_s > 0 and now - e.last_used_s >= e.spec.idle_ttl_s]
                 for entry in idle:
                     entry.state = "draining"
@@ -1130,12 +1291,14 @@ class ModelRegistry:
                 "state": e.state, "kind": e.spec.kind, "roles": list(e.spec.roles), "in_flight": e.in_flight,
                 "queued": queued[e.spec.id], "pinned": e.spec.pin, "card": e.spec.card,
                 "vram_mib": self._vram_mib(e) if self._resident(e) else 0, "vram_est_mib": e.spec.vram_est_mib,
+                "parked_bytes": e.parked_bytes if e.state == "parked" else 0,
             } for e in self.entries.values()}
             llms = [e for e in self.entries.values() if e.spec.kind == "llm"]
             failed = [e for e in llms if e.state == "error"
-                      or (e.state == "ready" and e.pool is not None and e.pool.all_retired())]
+                      or (e.state in ("ready", "parked") and e.pool is not None and e.pool.all_retired())]
             resident_host_mib = sum(e.spec.effective_host_ram_mib() for e in self.entries.values()
                                     if self._resident(e))
+            parked_ram_mib = self._parked_ram_mib()
         try:
             available: int | None = self._mem_available()
         except (RuntimeError, OSError):
@@ -1156,6 +1319,7 @@ class ModelRegistry:
             "swap_growth_mib": swap_growth,
             "max_swap_growth_mib": budget.max_swap_growth_mib,
             "resident_host_ram_mib": resident_host_mib,
+            "parked_ram_mib": parked_ram_mib,
         }
         summary.update({
             "status": "error" if llms and len(failed) == len(llms) else "degraded" if failed else "ready",
@@ -1190,7 +1354,7 @@ class ModelRegistry:
         """Model IDs when every LLM has failed, else []. Truthy exactly when ReplicaPool.all_retired() would be."""
         with self._lock:
             llms = [e for e in self.entries.values() if e.spec.kind == "llm"]
-            if all(e.state == "error" or (e.state == "ready" and e.pool is not None and e.pool.all_retired())
+            if all(e.state == "error" or (e.state in ("ready", "parked") and e.pool is not None and e.pool.all_retired())
                    for e in llms):
                 return [e.spec.id for e in llms]
             return []

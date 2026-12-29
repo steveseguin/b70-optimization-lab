@@ -1162,6 +1162,7 @@ public:
 #endif
         wide_slot_len.fill(0);
         wide_slot_floor.fill(0);
+        for (auto& st : slot_prefix_) st.reset();
         hc.on_reset();
         // TP > 1: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
         // apart). Drain first so no reduce still reads the buffers whose phase is being reset.
@@ -1309,6 +1310,30 @@ public:
         }
     };
     ExactPrefixHiddenCache hc_term_h_;
+    // Wave-H1B. Whether the CLI can reach WR (other_models_wide_cache_api.hpp). The pack ABI has no hook for it.
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+    static constexpr bool kWideSlotApi = true;
+#else
+    static constexpr bool kWideSlotApi = false;
+#endif
+    // parse_host_cache_env() turns the cache off for several slots, which most graphs cannot restore. This one can, on one card and
+    // with linear sliding-window rows.
+    int hc_env_slots() const noexcept { return kWideSlotApi && tp == 1 && wide_slots > 1 && !swa_ring_.active ? 1 : wide_slots; }
+    // The checksums of the saved K/V (insert_hc_snapshot(), checked_hc_hit()) live further down. A CPU test compiles this part of the
+    // graph without them.
+    template <class G>
+    static const HostCacheEntry* intact_hit(G& g, const HostCacheEntry* hit) {
+        if constexpr (requires { g.checked_hc_hit(hit); }) return g.checked_hc_hit(hit);
+        else return hit;
+    }
+    template <class G>
+    static void sync_hc_checks(G& g) {
+        if constexpr (requires { g.hc_sidecar_; }) {
+            if (!g.hc.cache.enabled()) g.hc_sidecar_.clear();
+            else std::fprintf(stderr, "[Gemma4] ram_integrity=%d strict=%d (checksums of the saved K/V)\n", int(g.hc_ram_integrity_),
+                              int(g.hc_ram_integrity_ && g.hc_ram_strict_));
+        }
+    }
     void set_serve_mode(bool serve) override {
         if (swa_ring_.active && serve) {
             const HostCacheEnvConfig hcfg = parse_host_cache_env(wide_slots, true);
@@ -1318,6 +1343,7 @@ public:
             }
             hc.serve_mode = false;
             hc_term_h_.clear();
+            sync_hc_checks(*this);
             if (!hc_swa_logged) {
                 hc_swa_logged = true;
                 std::fprintf(stderr,
@@ -1326,11 +1352,12 @@ public:
             return;
         }
         hc.serve_mode = serve;
-        hc.init("Gemma4", wide_slots);
-        if (!hc.active(wide_slots) || swa_ring_.active || !exact_prefix_h_enabled_) {
+        hc.init("Gemma4", hc_wide_slots());
+        sync_hc_checks(*this);
+        if (!hc.active(hc_wide_slots()) || swa_ring_.active || !exact_prefix_h_enabled_) {
             hc_term_h_.clear();
         }
-        if (hc.active(wide_slots) && !hc_swa_logged) {
+        if (hc.active(hc_wide_slots()) && !hc_swa_logged) {
             hc_swa_logged = true;
             std::fprintf(stderr, "[Gemma4] Host prefix cache SWA tail mode: %s (B70_GEMMA4_HC_SWA_TAIL)%s\n",
                          hc_swa_tail ? "on" : "off",
@@ -1338,7 +1365,7 @@ public:
                          : hc_poison_mode == SwaPoisonMode::Nan ? " poison=nan" : " poison=finite");
         }
     }
-    bool supports_host_prefill() const override { return vision_ || hc.active(wide_slots); }
+    bool supports_host_prefill() const override { return vision_ || hc.active(hc_wide_slots()); }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
 #ifndef B70_XE_LPG
@@ -1348,7 +1375,7 @@ public:
         mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
 #endif
         hc.last = {};
-        if (!hc.active(wide_slots)) hc_term_h_.clear();
+        if (!hc.active(hc_wide_slots())) hc_term_h_.clear();
         if (n == 0) return -1;
         if (!tokens) throw std::invalid_argument("Null Gemma4 prompt");
         if (n > static_cast<size_t>(slot_ctx - cur_pos)) throw std::out_of_range("Gemma4 context limit exceeded");
@@ -1364,13 +1391,14 @@ public:
             return next;
         }
         const bool sampling = sampling_active() || json_active();
-        if (exact_prefix_h_enabled_ && hc.active(wide_slots) && cur_pos == 0 && !swa_ring_.active &&
+        if (exact_prefix_h_enabled_ && hc.active(hc_wide_slots()) && cur_pos == 0 && !swa_ring_.active &&
             n >= hc.cache.min_tokens() && cfg.n_embd > 0) {
             const HostCacheKey key = hc_key();
             if (const std::vector<float>* term_h = hc_term_h_.find(key, tokens, n, /*touch=*/false);
                 term_h && term_h->size() == static_cast<size_t>(cfg.n_embd)) {
                 const HostCacheEntry* hit = hc.cache.find_longest_prefix(
                     key, tokens, n, /*touch=*/false, /*allow_exact_without_next=*/true);
+                if (hit && hit->tokens.size() == n) hit = intact_hit(*this, hit);   // null: damaged, and gone from the cache
                 if (hit && hit->tokens.size() == n) {
                     const double t0 = now_s();
                     try {
@@ -1428,7 +1456,7 @@ public:
         const int32_t next = hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
         // The KV may stop short of the prompt, or have no snapshot to pair with: store nothing under this prompt.
         if (last_prefill_cancelled()) return -1;
-        if (exact_prefix_h_enabled_ && hc.active(wide_slots) && hc.hist_ok && !swa_ring_.active &&
+        if (exact_prefix_h_enabled_ && hc.active(hc_wide_slots()) && hc.hist_ok && !swa_ring_.active &&
             hc.last.evaluated > 0 && cur_pos == static_cast<int>(n) &&
             n >= hc.cache.min_tokens() && hc.hist.size() == n && cfg.n_embd > 0) {
             const HostCacheKey key = hc_key();
@@ -1464,7 +1492,7 @@ public:
     }
     void finish_request() override {
         double finish_keep_ms = 0.0;
-        if (hc.hist_ok && hc.active(wide_slots)) {
+        if (hc.hist_ok && hc.active(hc_wide_slots())) {
             const auto t0 = std::chrono::steady_clock::now();
             if (hc_glue::save_snapshot(*this, /*next_tok=*/-1)) {
                 // Drop any orphaned prompt hidden row before pairing this decode-history KV snapshot with anything.
@@ -1472,7 +1500,7 @@ public:
             }
             finish_keep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
-        if (hc_stats && hc.active(wide_slots)) {
+        if (hc_stats && hc.active(hc_wide_slots())) {
             std::fprintf(stderr,
                          "[Gemma4-HC] req_done: pos=%d swa_tail=%d restored=%zu eval=%zu restore_ms=%.2f keep_ms=%.2f "
                          "finish_keep_ms=%.2f entries=%zu used_bytes=%zu max_bytes=%zu hits=%zu misses=%zu "
@@ -1492,7 +1520,7 @@ public:
         mtp_req_steps_ = mtp_req_drafted_ = mtp_req_accepted_ = mtp_req_tokens_ = 0;
 #endif
     }
-    int hc_wide_slots() const noexcept { return wide_slots; }
+    int hc_wide_slots() const noexcept { return hc_env_slots(); }
     int hc_max_ctx() const noexcept { return slot_ctx; }
     HostCacheKey hc_key() const noexcept {
         auto key = hc_glue::make_key(q8_kv);
@@ -1552,22 +1580,90 @@ public:
         cur_pos = 0;
         wide_slot_len[0] = 0;
         wide_slot_floor[0] = 0;
+        slot_prefix_[0].forget();   // the single sequence has a history of its own, hc.hist
         ensure_vmm_kv(0, pos);
     }
     void hc_after_restore(int pos) {
         cur_pos = pos;
         wide_slot_len[0] = pos;
-        bool omitted = false;
+        wide_slot_floor[0] = hc_snapshot_floor(pos);
+        if (hc_poison_mode != SwaPoisonMode::Off) hc_poison_omitted_swa(pos);
+    }
+    // wide_slot_floor of a slot that holds a restored snapshot of pos rows: pos if a layer lacks its earlier sliding-window rows.
+    int hc_snapshot_floor(int pos) {
         for (const Layer& lw : rank_layers(0)) {
             if (!lw.has_kv || lw.attn_skip) continue;
             const size_t kv_dim = static_cast<size_t>(lw.n_kv_heads) * static_cast<size_t>(lw.head_dim);
-            if (swa_snapshot_row0(hc_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, pos, kv_dim) > 0) {
-                omitted = true;
-                break;
-            }
+            if (swa_snapshot_row0(hc_swa_tail, lw.is_swa, cfg.swa_window, q8_kv, pos, kv_dim) > 0) return pos;
         }
-        wide_slot_floor[0] = omitted ? pos : 0;
-        if (hc_poison_mode != SwaPoisonMode::Off) hc_poison_omitted_swa(pos);
+        return 0;
+    }
+
+    // ---- Wave-H1B: serve `WR`, and the checksums of every saved prefix (single sequence and slots). The drivers are in dense_graph.hpp.
+    bool supports_wide_prefix_cache() const noexcept { return supports_slot_prefill() && hc_env_slots() == 1 && hc.active(1); }
+    bool restore_wide_slot_prefix(int slot, const int32_t* tokens, int n, int lcp_hint, int& out_restored, int& out_lcp_target) {
+        if (!supports_wide_prefix_cache()) return false;
+        if (json_active()) throw std::invalid_argument("Gemma4 JSON output requires a single sequence");
+        if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Gemma4 wide prefix: slot out of range");
+        if (!tokens || n < 2 || n > slot_ctx || lcp_hint < 0)
+            throw std::invalid_argument("Gemma4 wide prefix: 2..ctx tokens and a hint >= 0 required");
+        validate_token_ids(tokens, n, cfg.vocab_size);
+        wide_prefix::restore(*this, slot, tokens, n, lcp_hint, host_cache_lcp_enabled(), out_restored, out_lcp_target);
+        return true;
+    }
+    // B70_OTHER_RAM_INTEGRITY=0: snapshots are restored unchecked. B70_RAM_INTEGRITY_STRICT=1: a damaged one is an error, not a miss.
+    const bool hc_ram_integrity_ = env_flag("B70_OTHER_RAM_INTEGRITY", true);
+    const bool hc_ram_strict_ = env_flag("B70_RAM_INTEGRITY_STRICT", false);
+    ram_integrity::HostKvChecksumSidecar hc_sidecar_;   // digests of the snapshots in hc.cache
+    PrefixLcpTracker prefix_lcp_;                       // prompts seen by WR. Survives reset(), as hc.cache does
+    std::array<wide_prefix::SlotState, MAX_WIDE_BATCH> slot_prefix_;   // several slots only
+
+    bool insert_hc_snapshot(HostCacheEntry&& entry, size_t protect = 0) {
+        return hc_ram_integrity_ ? ram_integrity::insert_with_digests(hc_sidecar_, hc.cache, std::move(entry), protect)
+                                 : hc.cache.insert(std::move(entry), protect);
+    }
+    // Every hit passes here before its first byte goes to a card. Null: a miss, or a snapshot that changed in memory and is now gone.
+    const HostCacheEntry* checked_hc_hit(const HostCacheEntry* hit) {
+        if (!hit || !hc_ram_integrity_) return hit;
+        return ram_integrity::hit_is_intact(hc_sidecar_, hc.cache, *hit, "gemma4", hc_ram_strict_) ? hit : nullptr;
+    }
+    // The hooks of namespace wide_prefix.
+    void on_serial_restore(const HostCacheEntry&) const noexcept {}
+    int slot_rows(int slot) const noexcept { return wide_slot_len[static_cast<size_t>(slot)]; }
+    bool save_slot_rows(int slot, const std::vector<int32_t>& ids, int32_t next_tok, size_t protect) {
+        // A fork with only the sliding-window tail lacks rows that a whole-prefix snapshot needs. With hc_swa_tail it has all it saves.
+        if (!hc_swa_tail && wide_slot_floor[static_cast<size_t>(slot)] > 0) return false;
+        if (!hc_glue::save_rows(*this, ids, next_tok, protect, [&](auto&& copy) { with_slot(slot, copy); })) return false;
+        // As in finish_request(): the hidden row of a prompt belongs to the K/V that it was computed with.
+        hc_term_h_.erase(hc_key(), ids.data(), ids.size());
+        return true;
+    }
+    template <class Fn>
+    void with_slot(int slot, Fn&& fn) {
+        const SlotView view(*this, slot, 0);
+        fn();
+    }
+    // Whatever the slot held. If the copy fails, the slot is empty.
+    void load_slot_snapshot(int slot, const HostCacheEntry& entry) {
+        wide_prefix::check_layout(*this, entry);
+        const int pos = static_cast<int>(entry.tokens.size());
+        ensure_vmm_kv(slot, pos);   // may run out of memory: before the slot changes
+        if (slot == 0) {
+            hc.invalidate();
+            sampling_history.clear();
+        }
+#ifndef B70_XE_LPG
+        mtp_h_valid_ = false;
+#endif
+        rewind_slot(slot, 0);
+        slot_prefix_[static_cast<size_t>(slot)].reset();
+        with_slot(slot, [&] {
+            wide_prefix::copy_to_device(*this, entry);
+            if (hc_poison_mode != SwaPoisonMode::Off) hc_poison_omitted_swa(pos);
+        });
+        wide_slot_len[static_cast<size_t>(slot)] = pos;
+        wide_slot_floor[static_cast<size_t>(slot)] = hc_snapshot_floor(pos);
+        cur_pos = wide_slot_len[0];
     }
     // Test mode only: fill the unsaved SWA rows [0, row0) of K and V (and both Q8_0 planes) with a deterministic
     // poison so a gate proves nothing reads them. FP16: 0x7e00 (NaN) / 0x7bff (65504). Q8_0: data 0x7f (127) and
@@ -1686,7 +1782,7 @@ private:
     int32_t finish_chunk(const int32_t* tokens, int M, int last_row, bool compute_logits) {
         cur_pos += M;
         wide_slot_len[0] = cur_pos;
-        hc.on_tokens(wide_slots, tokens, M);
+        hc.on_tokens(hc_wide_slots(), tokens, M);
 #ifndef B70_XE_LPG
         mtp_h_valid_ = false;
 #endif
@@ -1735,6 +1831,7 @@ public:
         std::array<bool, MAX_WIDE_BATCH> seen{};
         std::array<int, MAX_WIDE_BATCH> saved_slots{};
         std::array<int, MAX_WIDE_BATCH> saved_pos{};
+        std::array<int32_t, MAX_WIDE_BATCH> saved_tok{};
         for (int b = 0; b < B; ++b) {
             const int slot = slots[b];
             if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Gemma4 wide slot out of range");
@@ -1749,19 +1846,20 @@ public:
             saved_pos[b] = pos;
         }
         validate_token_ids(tokens, B, cfg.vocab_size);  // each wide row is a separate sequence
+        std::copy_n(tokens, B, saved_tok.begin());
         hc.invalidate(); // slot-0 KV no longer tracks the single-sequence token history
 #ifndef B70_XE_LPG
         mtp_h_valid_ = false;
 #endif
         for (int b = 0; b < B; ++b) rewind_slot(saved_slots[b], saved_pos[b]);
         ProfStep prof_step(this, prof_decode_, B);
-        run_layers(tokens, saved_slots.data(), saved_pos.data(), B, true);
+        run_layers(saved_tok.data(), saved_slots.data(), saved_pos.data(), B, true);
 
         auto& q = dev.q;
         static const bool skip_unused = env_flag("B70_WIDE_SKIP_UNUSED_LM", true);
         if (needs_logits && skip_unused && std::none_of(needs_logits, needs_logits + B, [](uint8_t need) { return need != 0; })) {
             q.wait_and_throw();
-            for (int b = 0; b < B; ++b) wide_slot_len[saved_slots[b]] = saved_pos[b] + 1;
+            for (int b = 0; b < B; ++b) note_wide_row(saved_slots[b], saved_pos[b], saved_tok[b]);
             cur_pos = wide_slot_len[0];
             std::fill_n(out_next_tokens, B, -1);
             return;
@@ -1784,7 +1882,7 @@ public:
         q.wait_and_throw();
         for (int b = 0; needs_logits && b < B; ++b)
             if (!needs_logits[b]) out_next_tokens[b] = -1;
-        for (int b = 0; b < B; ++b) wide_slot_len[saved_slots[b]] = saved_pos[b] + 1;
+        for (int b = 0; b < B; ++b) note_wide_row(saved_slots[b], saved_pos[b], saved_tok[b]);
         cur_pos = wide_slot_len[0];
     }
 
@@ -1806,6 +1904,7 @@ public:
 #ifndef B70_XE_LPG
         mtp_h_valid_ = false;
 #endif
+        wide_prefix::begin_chunk(*this, slot, pos0);
         rewind_slot(slot, pos0);
         if (slot == 0) sampling_history.clear();
         int32_t next = -1;
@@ -1822,6 +1921,8 @@ public:
         }
         wide_slot_len[slot] = pos0 + M;
         cur_pos = wide_slot_len[0];
+        // The snapshots take a SlotView of their own, and two of them would shift the pointers twice: only from here on.
+        wide_prefix::end_chunk(*this, slot, pos0, tokens, M, compute_logits, next);
         return next;
     }
 
@@ -1885,12 +1986,14 @@ public:
 #endif
         for (int i = 0; i < n_dst; ++i) {
             rewind_slot(dst_slots[i], 0);
+            slot_prefix_[static_cast<size_t>(dst_slots[i])].reset();
             if (dst_slots[i] == 0) sampling_history.clear();
         }
         fork_kv::launch(dev.q, plan, src_slot, dst_slots, n_dst, d_x);
         for (int i = 0; i < n_dst; ++i) {
             wide_slot_len[dst_slots[i]] = n_pos;
             wide_slot_floor[dst_slots[i]] = floor;
+            slot_prefix_[static_cast<size_t>(dst_slots[i])].copy_from(slot_prefix_[static_cast<size_t>(src_slot)], n_pos);
         }
         cur_pos = wide_slot_len[0];
         return true;
@@ -2191,7 +2294,7 @@ public:
         // Rows [0, commit) hold cur_tok and the accepted drafts; later K/V rows are stale and get overwritten.
         cur_pos = P + commit;
         wide_slot_len[0] = cur_pos;
-        hc.on_tokens(wide_slots, toks, commit);
+        hc.on_tokens(hc_wide_slots(), toks, commit);
         q.memcpy(mtp_->d_h, d_norm + static_cast<size_t>(commit - 1) * cfg.n_embd,
                  static_cast<size_t>(cfg.n_embd) * sizeof(float));
         mtp_h_valid_ = true;
@@ -2576,8 +2679,17 @@ private:
     // Before a pass writes rows of the slot from pos on. If the pass fails, the slot still holds the rows before pos.
     void rewind_slot(int slot, int pos) noexcept {
         wide_slot_len[slot] = pos;
-        if (pos == 0) wide_slot_floor[slot] = 0;
+        if (pos == 0) {
+            wide_slot_floor[slot] = 0;
+            slot_prefix_[static_cast<size_t>(slot)].write(0, nullptr, 0);   // also if the pass fails and the serial path goes on in slot 0
+        }
         if (slot == 0) cur_pos = pos;
+    }
+
+    // W has written the row at pos of the slot.
+    void note_wide_row(int slot, int pos, int32_t token) noexcept {
+        wide_slot_len[slot] = pos + 1;
+        slot_prefix_[static_cast<size_t>(slot)].write(pos, &token, 1);
     }
 
     // While it lives, the serial path (TP = 1) works on one slot at pos, greedily: K/V pointers at that slot's rows (kernels capture
