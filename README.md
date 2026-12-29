@@ -31,7 +31,7 @@ B70 cards and kept the results. Speeds are on the results pages and [further dow
 | **DeepSeek V4.1 Flash 1214 748B** | Chat, code | UD-IQ2_XXS: **1 to 6 cards**<br>UD-Q3_K_XL: **4 or 6 cards**<br>GSQ-RCO-IQ2_XXS: **6 cards** | DSpark draft. Uses system RAM and NVMe when the cards are full | Deep | [Results](docs/release-notes/arcane-v2.6-universal.md) |
 | **Qwen4 35B-A3B** | Chat, images, video input | XeBit4, UD-Q4_K_XL, GSQ-RCO-IQ3_S: **1, 2 or 4 cards**<br>BF16: **4 cards** | DFlash-2 or MTP draft. Also tested as six one-card copies | Deep | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
 | **Inkling-2-Mini** | Chat, images | UD-IQ4_XS with NVFP4 experts: **1, 2 or 4 cards**<br>GSQ-RCO-IQ2_S: **1 card** | DFlash-2 draft. Also tested as six one-card copies | Deep | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
-| **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup | Tuned | [Results](results/lfm25-1x-wave2.md) |
+| **LFM2.5 24B-A2B and 2.6B** | Chat | Q8_0: **1 card** | Prompt lookup. The 24B model also has a DSpark draft, in source builds only: faster on short prompts, slower on long ones | Tuned | [Results](results/lfm25-1x-wave2.md) · [Draft](results/lfm25-dspark-wave67.md) |
 | **LFM3 1.7B** | Small chat model | NVFP4: **1 card** | Prompt lookup | Tuned | [Results](docs/release-notes/arcane-v2.2q-gemma4-swa-ring-242-lfm3-scale-fold-216-fresh-concurrency-177-receipts.json) |
 | **LFM2-VL 1.6B** | Images, reading text in screenshots | Q8_0: **1 card** | Can act as an image helper for a text model | Tuned | [Results](docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json) |
 | **Gemma 4 26B-A4B** | Chat | UD-Q8_K_XL: **1 or 2 cards** | MTP draft | Tuned | [Results](docs/release-notes/arcane-v2.0-sweep-receipts.json) |
@@ -229,12 +229,16 @@ Source builds tested December 27 and 28, 2026. One user, Lossless mode, full 16-
 - DeepSeek V4.1 Flash 1214 on six B70s, UD-IQ2_XXS with MXFP8 and DSpark Q8_0 at depth 5. Median time to first token went from [5.17 s](https://neural.download/data/inference-results/fab5cb6fddce29e1ba3a65e43aa47a57a415f156fd1b0f9d7ee0139fce91a5c0.json) to [4.29 s](https://neural.download/data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json) across two builds with different settings. Each had three fresh 2,048-token prompts after warmup and the same 32-token output.
 <!-- ARCANE_LIVE_DATA:END -->
 
-**Newer than the release.** These source builds of Muse Glimmer 1.5 ran on one B70 in Balanced mode, which can change answers.
+**Newer than the release.** These source builds ran on one B70. The Muse Glimmer 1.5 tests
+used Balanced mode, which can change answers.
 
-- **Very long prompts:** with UD-Q4_K_XL and squeezed 4-bit memory, it read a 262K-token prompt at
+- **Muse, very long prompts:** with UD-Q4_K_XL and squeezed 4-bit memory, it read a 262K-token prompt at
   [909.4 tokens/s](results/muse-glimmer-1x-wave2au.md), up from 672.9 with the new code turned off. That cut the wait from 390 to 288 seconds.
-- **Shorter prompts:** with IQ3_XXS, it read 2,048 tokens at [2,019.5 tokens/s](results/muse-glimmer-1x-wave2at.md). The same
+- **Muse, shorter prompts:** with IQ3_XXS, it read 2,048 tokens at [2,019.5 tokens/s](results/muse-glimmer-1x-wave2at.md). The same
   work raised drafted writing from 160.9 to 174.2 tokens/s.
+- **LFM2.5 24B-A2B:** a DSpark draft raised writing from 143.9 to
+  [165.5 tokens/s](results/lfm25-dspark-wave67.md) on 2K prompts, in Lossless mode with the same answers. On a 16K prompt it was
+  slower than no draft, 59.4 against 88.7. The draft's license allows personal research and evaluation only.
 
 ### Glimmer 1.5 and DeepSeek Flash 1214 on 12 tasks
 
