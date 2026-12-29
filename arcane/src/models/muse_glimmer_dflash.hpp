@@ -757,9 +757,9 @@ struct Bf16x2Scratch {
 using Bf16x2Provider = std::function<Bf16x2Scratch&(int, int)>;
 // logits = rows of x . head^T, where the target keeps its Q5_K / Q6_K head in tiles that launch_gemm cannot read.
 using KqHeadFn = std::function<void(const float* x, float* logits, int rows)>;
-// The same head and its best topk rows in one launch: rows x topk candidates and their counts. logits is scratch of logits_cap bytes.
-// False: nothing was submitted.
-using KqHeadTopKFn = std::function<bool(const float* x, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows)>;
+// The same head and its best out_k tokens in one launch: rows x out_k candidates, sorted and distinct, and their counts. logits is scratch of
+// logits_cap bytes. out_k is topk, or 16 to 64 for the pool of a sampled draft, which is_pool tells apart. False: nothing was submitted.
+using KqHeadTopKFn = std::function<bool(const float* x, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows, int out_k, bool is_pool)>;
 #endif
 // Rows of the target's token_embd that stay in host memory -> x.
 using HostEmbedFn = std::function<void(sycl::queue&, const int32_t* ids, float* x, int rows)>;
@@ -1729,9 +1729,24 @@ class Assistant : private History {
             // rows; this pass may use only the `proposals` ones it could fill anyway.
             constexpr size_t logits_cap = size_t(proposals) * size_t(vocab) * sizeof(float);
             if (!gumbel_pool_on && kq_head_topk_ && balanced_mode_ && n >= 2 &&
-                kq_head_topk_(p.s.norm, p.s.logits, logits_cap, cand_, counts_, n)) {
+                kq_head_topk_(p.s.norm, p.s.logits, logits_cap, cand_, counts_, n, topk, /*is_pool=*/false)) {
                 mark(r, "df2_selector");
                 mm(p, r, selector_, p.s.norm, p.s.gate, n);
+                mark(r, "df2_lattice");
+                finish(p.s.gate, gumbel);
+                mark(r, nullptr);
+                return;
+            }
+            // Wave-2AV: the pool of a sampled draft in the same way. It lies in p.conv, which no part of that launch touches.
+            const int k_pool = gumbel_pool_on ? df2_gumbel_pool_width(gumbel) : 0;
+            if (gumbel_pool_on && kq_head_topk_ && balanced_mode_ && n >= 2 && k_pool >= topk && k_pool <= 64 &&
+                kq_head_topk_(p.s.norm, p.s.logits, logits_cap, pool_cand, pool_counts, n, k_pool, /*is_pool=*/true)) {
+                mark(r, "df2_selector");
+                mm(p, r, selector_, p.s.norm, p.s.gate, n);
+                mark(r, "df2_topk");
+                ++gumbel_dispatches_;
+                prof_emit(p.q->parallel_for(sycl::nd_range<1>(size_t(n) * topk, topk),
+                    Df2GumbelPoolSelectKernel{pool_cand, pool_counts, cand_, counts_, n, k_pool, k_pool, gumbel}));
                 mark(r, "df2_lattice");
                 finish(p.s.gate, gumbel);
                 mark(r, nullptr);
@@ -1747,7 +1762,6 @@ class Assistant : private History {
 #ifndef B70_XE_LPG
             if (gumbel_pool_on) {
                 // Widen unary selection to K_pool in [16, 64] BEFORE truncation + Gumbel top-16 into cand_.
-                const int k_pool = df2_gumbel_pool_width(gumbel);
                 const size_t need_words = df2_topk_workspace_words(n, vocab, uint32_t(k_pool));
                 auto* const ws = reinterpret_cast<uint64_t*>(p.s.attn);
                 int pool_width = k_pool;

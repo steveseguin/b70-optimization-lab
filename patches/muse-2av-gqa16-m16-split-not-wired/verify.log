@@ -1,0 +1,16 @@
+GPU_MUSE_2AV_GQA16_M16 device=Intel(R) Arc(TM) Pro B70 Graphics in_order=1 hook_mode=wired(B70_2AV_TEST_GQA16_M16+B70_2AV_GQA16_WIRED)
+== verify: Q8_0 GQA16 M=1..16 vs CPU FP32 oracle (hook_mode=wired(B70_2AV_TEST_GQA16_M16+B70_2AV_GQA16_WIRED)) ==
+VERIFY M2_S1024_pos1022               M= 2 S=  1024 pos0=  1022 rows= 2 hook_ran=1 base_relL2=0.000226 cand_relL2=0.000351 cand_vs_base=0.000269 max_abs=9.505e-05 nan_inf=0 checks_so_far=29
+VERIFY M8_S1024_pos0_dense_causal     M= 8 S=  1024 pos0=     0 rows= 8 hook_ran=1 base_relL2=0.000127 cand_relL2=0.000258 cand_vs_base=0.000225 max_abs=1.924e-03 nan_inf=0 checks_so_far=52
+VERIFY M16_S1024_pos1008              M=16 S=  1024 pos0=  1008 rows=16 hook_ran=1 base_relL2=0.000229 cand_relL2=0.000356 cand_vs_base=0.000273 max_abs=1.259e-04 nan_inf=0 checks_so_far=75
+VERIFY M16_S4096_pos4080              M=16 S=  4096 pos0=  4080 rows=16 hook_ran=1 base_relL2=0.000236 cand_relL2=0.000360 cand_vs_base=0.000273 max_abs=6.081e-05 nan_inf=0 checks_so_far=98
+VERIFY M15_S16384_pos16369_odd        M=15 S= 16384 pos0= 16369 rows=15 hook_ran=1 base_relL2=0.000256 cand_relL2=0.000394 cand_vs_base=0.000298 max_abs=3.069e-05 nan_inf=0 checks_so_far=121
+VERIFY M16_S131072_sampled            M=16 S=131072 pos0=131056 rows= 7 hook_ran=1 base_relL2=0.000257 cand_relL2=0.000389 cand_vs_base=0.000295 max_abs=9.625e-06 nan_inf=0 checks_so_far=144
+VERIFY M1_S1024_pos1023               M= 1 S=  1024 pos0=  1023 rows= 1 hook_ran=1 base_relL2=0.000224 cand_relL2=0.000345 cand_vs_base=0.000266 max_abs=9.446e-05 nan_inf=0 checks_so_far=167
+VERIFY M1_S1024_pos0_dense            M= 1 S=  1024 pos0=     0 rows= 1 hook_ran=1 base_relL2=0.000000 cand_relL2=0.000224 cand_vs_base=0.000224 max_abs=1.953e-03 nan_inf=0 checks_so_far=190
+VERIFY M16_S16_pos0_tiny_hist         M=16 S=    16 pos0=     0 rows=16 hook_ran=1 base_relL2=0.000149 cand_relL2=0.000282 cand_vs_base=0.000239 max_abs=1.892e-03 nan_inf=0 checks_so_far=213
+VERIFY M16_S1024_subnormal_zero_sc    M=16 S=  1024 pos0=  1008 rows=16 hook_ran=1 base_relL2=0.000209 cand_relL2=0.000330 cand_vs_base=0.000256 max_abs=1.024e-04 nan_inf=0 checks_so_far=236
+VERIFY M8_S1024_pos0_zeroK            M= 8 S=  1024 pos0=     0 rows= 8 hook_ran=1 base_relL2=0.000000 cand_relL2=0.000198 cand_vs_base=0.000198 max_abs=9.766e-04 nan_inf=0 checks_so_far=259
+VERIFY M8_S1024_pos0_zeroV            M= 8 S=  1024 pos0=     0 rows= 8 hook_ran=1 base_relL2=0.000000 cand_relL2=0.000000 cand_vs_base=0.000000 max_abs=0.000e+00 nan_inf=0 checks_so_far=282
+VERIFY M2_S1024_pos1022_outlier       M= 2 S=  1024 pos0=  1022 rows= 2 hook_ran=1 base_relL2=0.000500 cand_relL2=0.000500 cand_vs_base=0.000000 max_abs=1.228e+00 nan_inf=0 checks_so_far=305
+GPU_MUSE_2AV_GQA16_M16 PASS checks=305 failures=0 hook_submits=13 hook_refusals=0

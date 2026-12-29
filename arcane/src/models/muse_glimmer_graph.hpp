@@ -34,6 +34,7 @@
 #include "muse_glimmer_fused.hpp"
 #include "muse_glimmer_gqa16_decode.hpp"
 #include "muse_glimmer_kq_int8.hpp"
+#include "muse_glimmer_shadow_head.hpp"
 #include "muse_glimmer_norm_fast.hpp"
 #include "muse_glimmer_q8p_int8.hpp"
 #include "muse_glimmer_sample.hpp"
@@ -992,6 +993,22 @@ class MuseGlimmerGraph final : public ModelGraph {
     // B70_MUSE_IQ_M16_STATS = 0 (default) | 1: a line per request with the projections that took this path, 0 of them included.
     const bool iq_m16_stats_ = env_flag("B70_MUSE_IQ_M16_STATS", false);
     size_t iq_m16_dispatches_ = 0;         // since the last report
+    // Wave-2AV, B70_MUSE_IQ_M16_V2 = 1 (default) | 0: if Q, K, V and the attention gate of a layer do not agree on FP16 or INT8 x, the first pack
+    // leaves both in a.up, for the same bits with a launch less. 0 is Wave-2AT. B70_MUSE_IQ_M16_V2_STATS = 0 (default) | 1: a line per request.
+    const bool iq_m16_v2_ = env_flag("B70_MUSE_IQ_M16_V2", true);
+    const bool iq_m16_v2_stats_ = env_flag("B70_MUSE_IQ_M16_V2_STATS", false);
+    muse::iqm16::V2Stats iq_m16_v2_seen_{};   // since the last report
+    bool iq_m16_both_ = false;             // of the Q, K, V and gate of now
+    void set_iq_m16_both(const Layer& w) noexcept {
+        if (tp_ != 1) return;   // as iq_m16_act_
+        iq_m16_both_ = false;
+        const MuseWeight* const in[4] = {&w.wq, &w.wk, &w.wv, &w.gate};
+        for (const MuseWeight* a : in)
+            for (const MuseWeight* b : in)
+                iq_m16_both_ |= iq_m16_v2_ && (a->iq_permuted || a->k23_permuted) && (b->iq_permuted || b->k23_permuted) &&
+                                muse::iqm16::worth_it(a->type, a->N, a->K) && muse::iqm16::worth_it(b->type, b->N, b->K) &&
+                                muse::iqm16::two_ariths(a->type, b->type);
+    }
     // B70_MUSE_IQ_STRIP_STATS = 0 (default) | 1: a line per request with the projections that took this path, 0 of them included.
     const bool iq_strip_stats_ = env_flag("B70_MUSE_IQ_STRIP_STATS", false);
     size_t iq_strip_dispatches_ = 0;       // since the last report
@@ -1018,6 +1035,10 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool fp4_pf_slab_ = env_flag("B70_MUSE_FP4_PF_SLAB", true);
     const bool fp4_pf_slab_stats_ = env_flag("B70_MUSE_FP4_PF_SLAB_STATS", false);
     size_t fp4_pf_slab_dispatches_ = 0;    // since the last report
+    // Wave-2AV, B70_MUSE_DF2_SHADOW_STATS = 0 (default) | 1: a line per request with the launches of the drafter's shadow head (B70_MUSE_DF2_SHADOW_HEAD), 0
+    // of them included, and how many of these were for the pool of a sampled draft, one of 16 candidates included.
+    const bool df2_shadow_stats_ = env_flag("B70_MUSE_DF2_SHADOW_STATS", false);
+    size_t df2_shadow_dispatches_ = 0, df2_shadow_pool_dispatches_ = 0;   // since the last report
     void report_iq_strip() noexcept {
         if (iq_strip_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_strip_stats: dispatches=%zu\n", iq_strip_dispatches_);
         if ((iq_strip_stats_ || q8p_narrow_stats_) && iq_strip_ran_)
@@ -1025,6 +1046,12 @@ class MuseGlimmerGraph final : public ModelGraph {
         if (iq_m16_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_m16_stats: dispatches=%zu\n", iq_m16_dispatches_);
         if (fp4_pf_slab_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] fp4_pf_slab_stats: dispatches=%zu\n", fp4_pf_slab_dispatches_);
         fp4_pf_slab_dispatches_ = 0;
+        if (iq_m16_v2_stats_ && iq_strip_ran_)
+            std::fprintf(stderr, "[Muse] iq_m16_v2_stats: dispatches=%zu packs_saved=%zu\n", iq_m16_v2_seen_.dispatches, iq_m16_v2_seen_.packs_saved);
+        iq_m16_v2_seen_ = {};
+        if (df2_shadow_stats_ && iq_strip_ran_)
+            std::fprintf(stderr, "[Muse] df2_shadow_stats: dispatches=%zu pool_dispatches=%zu\n", df2_shadow_dispatches_, df2_shadow_pool_dispatches_);
+        df2_shadow_dispatches_ = df2_shadow_pool_dispatches_ = 0;
         iq_m16_dispatches_ = 0;
         iq_strip_dispatches_ = 0;
         q8p_narrow_dispatches_ = 0;
@@ -1150,7 +1177,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     // Wave-2W, B70_MUSE_DF2_HEAD_FAST_LL = 1 (default) | 0: under B70_MUSE_DF2_FAST_DRAFT=1 in Lossless, allow the drafter's head
     // projection to use kq_int8 (target verification remains 100% exact 0-ULP). Small rows < min_m stay on SimtXmx.
     const bool df2_head_fast_ll_ = env_flag("B70_MUSE_DF2_HEAD_FAST_LL", true);
-    // Wave-2AF, B70_MUSE_DF2_SHADOW_HEAD = 0 (default) | 1, q2 | 2, q1: a 2-bit (357 MB) or 1-bit (179 MB) copy of a Q5_K head chooses bands of 16
+    // Wave-2AF, B70_MUSE_DF2_SHADOW_HEAD = 0 (default) | 1, q2 | 2, q1: a 2-bit (357 MB) or 1-bit (179 MB) copy of the head (Q5_K, IQ4_XS or uniform Q4_K) chooses bands of 16
     // rows, and the head itself scores these. Drafts only: a band that the copy misses can cost a draft, never change a token of the target.
     // ..._BM (default 32 with q2 and 64 with q1, 16 .. 128): bands per row. ..._CAP (default 512, 64 .. 512): bands of all rows together. It takes the
     // place of B70_MUSE_DF2_HEAD_TOPK and needs its room on the card on top of 64 MiB, or it stays off.
@@ -1158,6 +1185,13 @@ class MuseGlimmerGraph final : public ModelGraph {
     const int df2_shadow_bm_ = muse::kq::parse_shadow_bm(std::getenv("B70_MUSE_DF2_SHADOW_BM"), df2_shadow_mode_);
     const int df2_shadow_cap_ = muse::kq::parse_shadow_cap(std::getenv("B70_MUSE_DF2_SHADOW_CAP"));
     uint8_t* df2_shadow_buf_ = nullptr;   // belongs to devs_[0], which frees it. Null: off
+    // In which of the formats that a shadow can be made of the head is, if in any.
+    std::optional<muse::kq::ShadowSrc> df2_shadow_src() const noexcept {
+        if (head_.kq_xmx && head_.type == GGML_Q5_K) return muse::kq::ShadowSrc::q5k_kq;
+        if (head_.iq_permuted && head_.type == GGML_IQ4_XS) return muse::kq::ShadowSrc::iq4xs_perm;
+        if (head_.vnni_packed && head_.type == GGML_Q4_K) return muse::kq::ShadowSrc::q4k_vnni;
+        return std::nullopt;
+    }
     int df2_shortlist_ = 0;   // parsed only once head_topk is eligible (never breaks Q4_K / disabled configs)
     // B70_MUSE_DDTREE_FILL = 0 (default) | 1: a wide tree uses all its rows, unless B70_MUSE_DDTREE_CUT is set.
     // B70_MUSE_DDTREE_GRAFT = 1 (default) | 0: what followed the last tokens earlier in this context becomes a branch of the tree.
@@ -1305,7 +1339,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     // The shadow of head_ for df2_shadow_mode_, in at most `budget` bytes with 64 MiB to spare. False: nothing is left allocated, and `why`.
     bool init_df2_shadow(size_t budget, std::string& why) {
         auto& d = devs_[0];
-        if (!muse::kq::shadow_shape_ok(df2_shadow_mode_, head_.N, head_.K)) return why = "no shadow for the shape of this head", false;
+        const auto src = df2_shadow_src();
+        if (!src || !muse::kq::shadow_shape_ok(df2_shadow_mode_, head_.N, head_.K)) return why = "no shadow for the shape of this head", false;
         const size_t bytes = muse::kq::shadow_bytes(df2_shadow_mode_, head_.N, head_.K), spare = size_t(64) << 20;
         if (budget < bytes + spare)
             return why = "needs " + std::to_string((bytes + spare) >> 20) + " MiB, " + std::to_string(budget >> 20) + " MiB left. " +
@@ -1320,7 +1355,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             if (!buf) throw std::runtime_error("sycl::aligned_alloc_device OOM for DFlash-2 shadow head");
             d.allocs.push_back(buf);
             d.total_vram_bytes += bytes;
-            const bool ok = muse::kq::build_shadow_from_q5k(d.q, df2_shadow_mode_, head_.ptr, head_.N, head_.K, buf);
+            const bool ok = muse::shadow::build_shadow(d.q, *src, df2_shadow_mode_, head_.ptr, head_.N, head_.K, buf);
             d.q.wait_and_throw();
             if (!ok) {
                 rollback.release();
@@ -2958,6 +2993,7 @@ public:
         std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d, q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
                      q8p_narrow_wk_, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
         std::fprintf(stderr, "[Muse] IQ m16: iq_m16_fast=%d (M=2..%d, Balanced/Speed only, Lossless excluded)\n", int(iq_m16_fast_), muse::iqm16::kMaxRows);
+        std::fprintf(stderr, "[Muse] IQ m16 v2: iq_m16_v2=%d\n", int(iq_m16_v2_));
         if (kq_q5k_ + kq_q6k_ + q8p_matrices_)
             std::fprintf(stderr, "[Muse] exact prefill (0-ULP): SLM team %s (M>=32, 65 wide), qkv/gate BF16 split reuse %s (M>=8)%s\n",
                          exact_team_prefill_ ? "on" : "off", exact_reuse_p_ ? "on" : "off",
@@ -3110,16 +3146,17 @@ public:
                     project(devs_[0].q, head_, src, dst, rows);
                 });
             if (df2_shadow_mode_ != muse::kq::Shadow::off) {
-                std::string why = "it needs an int8 Q5_K head of the target on one card, B70_MUSE_KQ_MIN_M <= 15, and B70_MUSE_KQ_P32_ALL=0";
-                const bool fits = head_.kq_xmx && head_.type == GGML_Q5_K && !assistant_->split() && kq_int8_on() && !kq_p32_all_ && kq_min_m_ <= 15 &&
+                std::string why = "it needs a Q5_K, IQ4_XS or uniform Q4_K head of the target in tiles on one card, the int8 kernels, B70_MUSE_KQ_MIN_M <= 15, and B70_MUSE_KQ_P32_ALL=0";
+                const auto src = df2_shadow_src();
+                const bool fits = src && !assistant_->split() && kq_int8_on() && !kq_p32_all_ && kq_min_m_ <= 15 &&
                                   head_.K == cfg_.n_embd && head_.N == cfg_.vocab_size && cfg_.n_embd <= bf16x2_max_k_;
                 const char* const kind = df2_shadow_mode_ == muse::kq::Shadow::q2 ? "2-bit" : "1-bit";
                 // What preflight() left after the assistant that was loaded.
                 if (fits && init_df2_shadow(rank0_budget - std::min(rank0_budget, full_draft), why)) {
-                    assistant_->set_kq_head_topk([this](const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows) {
-                        return kq_head_topk(norm, logits, logits_cap, cand, counts, rows);
+                    assistant_->set_kq_head_topk([this](const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows, int out_k, bool is_pool) {
+                        return kq_head_topk(norm, logits, logits_cap, cand, counts, rows, out_k, is_pool);
                     });
-                    std::fprintf(stderr, "[Muse] DFlash-2 shadow head: %s, %d bands per row, at most %d, +%.1f MiB VRAM%s\n", kind, df2_shadow_bm_, df2_shadow_cap_,
+                    std::fprintf(stderr, "[Muse] DFlash-2 shadow head: %s of %s, %d bands per row, at most %d, +%.1f MiB VRAM%s\n", kind, muse::shadow::src_name(*src), df2_shadow_bm_, df2_shadow_cap_,
                                  double(muse::kq::shadow_bytes(df2_shadow_mode_, head_.N, head_.K)) / double(1u << 20),
                                  df2_head_topk_env_ ? ". B70_MUSE_DF2_HEAD_TOPK=1 is ignored" : "");
                 } else {
@@ -3141,8 +3178,8 @@ public:
                                      df2_shortlist_ / 64 * 64, why.c_str());
                 }
                 init_df2_bands();
-                assistant_->set_kq_head_topk([this](const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows) {
-                    return kq_head_topk(norm, logits, logits_cap, cand, counts, rows);
+                assistant_->set_kq_head_topk([this](const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows, int out_k, bool is_pool) {
+                    return kq_head_topk(norm, logits, logits_cap, cand, counts, rows, out_k, is_pool);
                 });
             }
             if (head_.kq_xmx)
@@ -4212,16 +4249,21 @@ private:
         a.kq_tag.set(s.use, a.norm, scores, head_.K);
         return true;
     }
-    // The drafter's candidates from the target's head. False: nothing was submitted.
-    bool kq_head_topk(const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows) {
+    // The drafter's candidates from the target's head, out_k per row: 16, or with a shadow up to 64. is_pool: they are the pool of a sampled
+    // draft, whatever out_k is, and count as such. False: nothing was submitted.
+    bool kq_head_topk(const float* norm, float* logits, size_t logits_cap, sampler::Cand* cand, uint32_t* counts, int rows, int out_k, bool is_pool) {
         if (!kq_int8_on() || (quality_.mode == QualityMode::Lossless && !(df2_fast_draft_ && df2_head_fast_ll_)) ||
-            rows < 2 || rows < kq_min_m_ || kq_use_p32(rows) || (!df2_base_bands_ && !df2_shadow_buf_) ||
+            rows < 2 || rows < kq_min_m_ || kq_use_p32(rows) || (!df2_shadow_buf_ && (!df2_base_bands_ || out_k != muse::kq::kDf2HeadTopK)) ||
             head_.K != cfg_.n_embd || head_.N != cfg_.vocab_size || cfg_.n_embd > bf16x2_max_k_) return false;
         auto& a = ranks_[0];
         auto& queue = devs_[0].q;
         auto& s = bf16x2_scratch(queue, cfg_.n_embd);
         const auto with_shadow = [&] {
+            const auto src = df2_shadow_src();
+            if (!src) return false;
             muse::kq::Df2ShadowArgs args;
+            args.src = *src;
+            args.out_k = out_k;
             args.mode = df2_shadow_mode_;
             args.shadow = df2_shadow_buf_;
             args.w = head_.ptr;
@@ -4237,7 +4279,7 @@ private:
             args.M = rows;
             args.keep = df2_shadow_bm_;
             args.cap = df2_shadow_cap_;
-            return muse::kq::try_df2_shadow_head_topk(queue, args);
+            return muse::shadow::try_head_topk(queue, args);
         };
         const auto with_bands = [&] {
             muse::kq::Df2HeadTopKArgs args;
@@ -4276,6 +4318,7 @@ private:
         // and forget x: a.norm soon holds other values, and nobody reads these rows again.
         a.kq_tag.set(s.use, norm, rows, cfg_.n_embd);
         a.kq_tag.x = nullptr;
+        if (df2_shadow_buf_) ++df2_shadow_dispatches_, df2_shadow_pool_dispatches_ += is_pool ? 1 : 0;
         return true;
     }
     // A kernel has just written the rounded rows of x, in the layout of kq_use_p32(M), but not x. The mark in s.use also keeps the BF16 and i8fast kernels off them.
@@ -4400,8 +4443,9 @@ private:
         if (gate_up) r.room = a.gate, r.room_bytes = heads;
         else if (qkv || ((src == a.attn || src == a.ff_gate) && dst == a.norm)) r.room = a.up, r.room_bytes = ff;
         else return false;
+        r.both = qkv && iq_m16_both_;
         if (!qkv && !gate_up) kept = {};
-        if (!muse::iqm16::try_launch(queue, a.iq_luts, r, kept)) return false;
+        if (!muse::iqm16::try_launch(queue, a.iq_luts, r, kept, &iq_m16_v2_seen_)) return false;
         if (qkv || gate_up) iq_m16_act_ = kept;
         ++iq_m16_dispatches_;
         return true;
@@ -4664,6 +4708,7 @@ private:
 #endif
 #ifndef B70_XE_LPG
             invalidate_iq_strip_act();   // a.norm is new
+            set_iq_m16_both(w);
 #endif
             if (!(done & 1u)) project(queue, w.wq, a.norm, a.q, M);
             if (!(done & 2u)) project(queue, w.wk, a.norm, a.k, M, share_prefill_pack && !(done & 1u) && w.wq.vnni_packed == w.wk.vnni_packed && w.wq.kq_xmx == w.wk.kq_xmx && w.wq.iq_permuted == w.wk.iq_permuted && w.wq.k23_permuted == w.wk.k23_permuted && w.wq.q4k_raw_permuted == w.wk.q4k_raw_permuted);

@@ -2210,6 +2210,7 @@ inline void launch_head_argmax_fold(sycl::queue& q, const float* parts, int widt
 // Wave-2O: exact top-16 over the contiguous front bands and an optional, arbitrarily ordered extra-band shortlist.
 // The partials and the device copy of the shortlist reuse logits_buf; no device allocation is made here.
 inline constexpr int kDf2HeadTopK = 16;
+inline constexpr int kDf2HeadMaxOutK = 64;    // Wave-2AV: of a shadow launch, for the pool that sampled drafts choose from
 inline constexpr int kDf2HeadMaxExtraBands = 512;
 inline constexpr uint16_t kNoBand = 0xFFFF;   // no band has this index, a vocabulary has at most 65535 of them
 
@@ -2314,9 +2315,9 @@ struct GatherRowsKernel {
 inline constexpr size_t kDf2HeadTopKExtraBytes = size_t(kDf2HeadMaxExtraBands) * sizeof(uint16_t);
 static_assert(kDf2HeadTopKExtraBytes % 64 == 0);
 inline constexpr size_t df2_head_topk_tail_bytes(bool permuted) noexcept { return (permuted ? 2 : 1) * kDf2HeadTopKExtraBytes; }
-inline constexpr size_t df2_head_topk_partials_bytes(int bands, int M) noexcept {
+inline constexpr size_t df2_head_topk_partials_bytes(int bands, int M, int out_k = kDf2HeadTopK) noexcept {
     const size_t groups = size_t(bands + 3) / 4;
-    const size_t bytes = groups * size_t(M) * size_t(kDf2HeadTopK) * sizeof(sampler::Cand);
+    const size_t bytes = groups * size_t(M) * size_t(out_k) * sizeof(sampler::Cand);
     return (bytes + 63u) & ~size_t(63u);
 }
 inline constexpr size_t df2_head_topk_extra_offset(size_t logits_cap, bool permuted = false) noexcept {
@@ -2378,6 +2379,7 @@ struct Df2HeadTopKPartKernel : Props {
     const uint8_t* base_w;          // these three with Perm only
     const uint32_t* base_tok_ids;
     const uint16_t* extra_skip;
+    int out_k = kDf2HeadTopK;       // 16 .. 64 candidates per row of x and group, in a stride of as many
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>();
@@ -2399,26 +2401,30 @@ struct Df2HeadTopKPartKernel : Props {
             acc[0] = valid ? Acc(0.0f) : Acc(-std::numeric_limits<float>::infinity());
             acc[1] = valid ? Acc(0.0f) : Acc(-std::numeric_limits<float>::infinity());
             if (valid) {
-                const unsigned width = unsigned(a.K) - 1u, height = unsigned(a.M) - 1u;
+                [[maybe_unused]] const unsigned width = unsigned(a.K) - 1u, height = unsigned(a.M) - 1u;
                 const es::simd<int32_t, 128> bias = kBias;
                 // `band` is the row block in both: the index itself in base_w.
                 const auto* const w = reinterpret_cast<const uint32_t*>(Perm && band_idx < base_bands ? base_w : a.w0);
                 #pragma unroll 1
                 for (int b = 0; b < a.K / 256; ++b) {
                     const es::simd<float, 16> s = es::block_load<float, 16>(a.scale + size_t(b) * a.pad, al64);
-                    Acc t[2];
-                    t[0] = 0.0f, t[1] = 0.0f;
-                    es::simd<float, 16> dsum = 0.0f;
-                    Q::template tile<L1C>(tile_at<Q>(w, a.K, band * 16, b),
-                        [&](int i, const es::simd<int8_t, 512>& v, es::simd<float, 16> d) SYCL_ESIMD_FUNCTION {
-                            es::simd<uint32_t, 128> x = esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(
-                                reinterpret_cast<const uint32_t*>(a.x), width, height, width, b * 64 + i * 8, 0);
-                            if (i & 1) d = -d;
-                            dsum += d;
-                            mac(t[0], bias, v, x.template bit_cast_view<int8_t>().template select<256, 1>(0), d);
-                            if (a.M > 8) mac(t[1], bias, v, x.template bit_cast_view<int8_t>().template select<256, 1>(256), d);
-                        });
-                    close_block<2>(acc, t, dsum, s);
+                    if constexpr (requires { Q::OWN_BLOCK; }) {   // a format with its own sum over 256 K
+                        Q::template block<L1C>(acc, tile_at<Q>(w, a.K, band * 16, b), a.x, a.K, a.M, b, s);
+                    } else {
+                        Acc t[2];
+                        t[0] = 0.0f, t[1] = 0.0f;
+                        es::simd<float, 16> dsum = 0.0f;
+                        Q::template tile<L1C>(tile_at<Q>(w, a.K, band * 16, b),
+                            [&](int i, const es::simd<int8_t, 512>& v, es::simd<float, 16> d) SYCL_ESIMD_FUNCTION {
+                                es::simd<uint32_t, 128> x = esx::lsc_load_2d<uint32_t, 8, 16, 1, false, false>(
+                                    reinterpret_cast<const uint32_t*>(a.x), width, height, width, b * 64 + i * 8, 0);
+                                if (i & 1) d = -d;
+                                dsum += d;
+                                mac(t[0], bias, v, x.template bit_cast_view<int8_t>().template select<256, 1>(0), d);
+                                if (a.M > 8) mac(t[1], bias, v, x.template bit_cast_view<int8_t>().template select<256, 1>(256), d);
+                            });
+                        close_block<2>(acc, t, dsum, s);
+                    }
                 }
             }
             if constexpr (Perm) {
@@ -2479,9 +2485,9 @@ struct Df2HeadTopKPartKernel : Props {
                     keys[c] = uint32_t(sampler::order_key(value, token) >> 32);
                 }
             }
-            sampler::Cand* const out = partials + (size_t(it.get_group(0)) * size_t(a.M) + size_t(r)) * kDf2HeadTopK;
+            sampler::Cand* const out = partials + (size_t(it.get_group(0)) * size_t(a.M) + size_t(r)) * size_t(out_k);
             #pragma unroll 1
-            for (int k = 0; k < kDf2HeadTopK; ++k) {
+            for (int k = 0; k < out_k; ++k) {
                 const uint32_t best_key = es::hmin<uint32_t>(keys);
                 es::simd<uint32_t, 64> tied_ids = ids;
                 tied_ids.merge(0xFFFFFFFFu, es::simd_mask<64>((ids == 0xFFFFFFFFu) | (keys != best_key)));
@@ -2501,7 +2507,7 @@ struct Df2HeadTopKPartKernel : Props {
     }
 };
 
-// One 256-thread work-group per row performs a 16-round k-way merge. Partial lists are already sorted by the sampler law.
+// One 256-thread work-group per row performs a k-way merge of out_k rounds. Partial lists are already sorted by the sampler law.
 // Only list heads occupy SLM; no per-thread array or dynamic register indexing is used.
 struct Df2HeadTopKMergeKernel {
     static constexpr int WG = 256;
@@ -2510,6 +2516,7 @@ struct Df2HeadTopKMergeKernel {
     uint32_t* counts;
     int M, groups;
     sycl::local_accessor<uint16_t, 1> heads;
+    int out_k = kDf2HeadTopK;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
@@ -2522,13 +2529,13 @@ struct Df2HeadTopKMergeKernel {
         for (int g = tid; g < groups; g += WG) heads[g] = 0;
         if (tid == 0) counts[m] = 0;
         sycl::group_barrier(group);
-        for (int k = 0; k < kDf2HeadTopK; ++k) {
+        for (int k = 0; k < out_k; ++k) {
             uint64_t best = sampler::kNoCut;
             int from = groups;
             for (int g = tid; g < groups; g += WG) {
                 const uint32_t at = heads[g];
-                if (at >= uint32_t(kDf2HeadTopK)) continue;
-                const sampler::Cand c = partials[(size_t(g) * size_t(M) + size_t(m)) * kDf2HeadTopK + at];
+                if (at >= uint32_t(out_k)) continue;
+                const sampler::Cand c = partials[(size_t(g) * size_t(M) + size_t(m)) * size_t(out_k) + at];
                 if (c.id == 0xFFFFFFFFu || !sampler::live_logit(c.logit)) continue;
                 const uint64_t key = sampler::order_key(c.logit, c.id);
                 if (key < best) best = key, from = g;
@@ -2538,7 +2545,7 @@ struct Df2HeadTopKMergeKernel {
             owner = sycl::reduce_over_group(group, owner, sycl::minimum<int>());
             if (root == sampler::kNoCut) break;
             if (tid == 0) {
-                out[size_t(m) * kDf2HeadTopK + k] = sampler::Cand{sampler::key_logit(root), uint32_t(root)};
+                out[size_t(m) * size_t(out_k) + size_t(k)] = sampler::Cand{sampler::key_logit(root), uint32_t(root)};
                 counts[m] = uint32_t(k + 1);
             }
             if (tid == owner % WG) ++heads[owner];
@@ -2651,18 +2658,16 @@ inline int parse_shadow_int(const char* v, int def, int lo, int hi) {
 inline int parse_shadow_bm(const char* v, Shadow m) { return parse_shadow_int(v, m == Shadow::q1 ? 64 : 32, 16, kShadowMaxKeep); }
 inline int parse_shadow_cap(const char* v) { return parse_shadow_int(v, kShadowMaxCap, kShadowMinCap, kShadowMaxCap); }
 
-// One thread per tile. Every pass takes the weights in the order of K, 16 rows at a time: w = fma(q, ds, -dm).
-template <bool IS_Q2>
-struct ShadowBuildKernel : Props {
-    static constexpr int WG = 16;
-    const uint32_t* w;
-    uint32_t *raw, *hdr;
-    int nb, bands;
-
-    // f(k4, k, w) for K = 32 * block + 4 * k4 + k, then end(block), for the four blocks of a half. Bit 0 of `block` is `odd`.
+// The weights of a tile of Q5_K, 16 rows at a time: w = fma(q, ds, -dm). muse_glimmer_shadow_head.hpp has the same for other formats.
+struct ShadowFromQ5 {
+    static constexpr int WORDS = Q5::WORDS;
+    const uint32_t* t;
+    es::simd<uint32_t, 64> head;
+    es::simd<uint32_t, 128> qh;
+    ESIMD_INLINE explicit ShadowFromQ5(const uint32_t* tile) SYCL_ESIMD_FUNCTION : t(tile), head(words<64>(tile)), qh(words<128>(tile + 64)) {}
+    // f(odd, k4, k, w) for K = 32 * block + 4 * k4 + k, then end(block), for the four blocks of a half. Bit 0 of `block` is `odd`.
     template <class F, class E>
-    ESIMD_INLINE static void half_of(const uint32_t* t, const es::simd<uint32_t, 64>& head, const es::simd<uint32_t, 128>& qh, int half, F&& f,
-                                     E&& end) SYCL_ESIMD_FUNCTION {
+    ESIMD_INLINE void half_of(int half, F&& f, E&& end) const SYCL_ESIMD_FUNCTION {
         #pragma unroll 1
         for (int v = half * 2; v < half * 2 + 2; ++v) {
             const es::simd<uint32_t, 128> ql = words<128>(t + 192 + v * 128);
@@ -2684,14 +2689,21 @@ struct ShadowBuildKernel : Props {
             }
         }
     }
+};
+// One thread per tile. Every pass takes the weights in the order of K, 16 rows at a time.
+template <bool IS_Q2, class Src = ShadowFromQ5>
+struct ShadowBuildKernel : Props {
+    static constexpr int WG = 16;
+    const uint32_t* w;
+    uint32_t *raw, *hdr;
+    int nb, bands;
+
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         constexpr auto al64 = es::properties{es::alignment<64>};
         const size_t id = it.get_global_id(0);
         if (id >= size_t(nb) * size_t(bands)) return;
         const size_t band = id / size_t(nb), b = id % size_t(nb), tile = b * size_t(bands) + band;
-        const uint32_t* const t = w + id * Q5::WORDS;
-        const es::simd<uint32_t, 64> head = words<64>(t);
-        const es::simd<uint32_t, 128> qh = words<128>(t + 64);
+        const Src src(w + id * Src::WORDS);
         const auto nothing = [](int) SYCL_ESIMD_FUNCTION {};
         if constexpr (IS_Q2) {
             es::simd<uint32_t, 16> scales = 0u;
@@ -2699,13 +2711,13 @@ struct ShadowBuildKernel : Props {
             for (int half = 0; half < 2; ++half) {
                 // Lloyd-Max for a Gaussian, then two rounds of least squares.
                 es::simd<float, 16> sum = 0.0f;
-                half_of(t, head, qh, half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION { sum = esx::fma<float, 16>(v, v, sum); }, nothing);
+                src.half_of(half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION { sum = esx::fma<float, 16>(v, v, sum); }, nothing);
                 es::simd<float, 16> s = es::sqrt_ieee(es::simd<float, 16>(sum * (1.0f / 128.0f))) * 0.4528f;
                 #pragma unroll 1
                 for (int round = 0; round < 2; ++round) {
                     const es::simd<float, 16> cut = s * 2.0f;
                     es::simd<float, 16> num = 0.0f, den = 0.0f;
-                    half_of(t, head, qh, half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
+                    src.half_of(half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
                         const es::simd<float, 16> a = es::abs(v);
                         const es::simd_mask<16> outer = a > cut;
                         es::simd<float, 16> q = 1.0f, qq = 1.0f;
@@ -2720,7 +2732,7 @@ struct ShadowBuildKernel : Props {
                 const es::simd<float, 16> cut = es::simd<float, 16>(d) * 2.0f;
                 scales |= es::simd<uint32_t, 16>(d.template bit_cast_view<uint16_t>()) << uint32_t(half * 16);
                 es::simd<uint32_t, 32> out = 0u;
-                half_of(t, head, qh, half, [&](int odd, int k4, int k, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
+                src.half_of(half, [&](int odd, int k4, int k, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
                     es::simd<uint32_t, 16> q = 3u;
                     q.merge(2u, v < cut), q.merge(1u, v < 0.0f), q.merge(0u, v < -cut);
                     if (odd) q ^= 3u;
@@ -2735,14 +2747,14 @@ struct ShadowBuildKernel : Props {
             es::simd<float, 16> sum = 0.0f;
             #pragma unroll 1
             for (int half = 0; half < 2; ++half)
-                half_of(t, head, qh, half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION { sum += es::simd<float, 16>(es::abs(v)); }, nothing);
+                src.half_of(half, [&](int, int, int, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION { sum += es::simd<float, 16>(es::abs(v)); }, nothing);
             es::simd<float, 16> s1 = sum * (1.0f / 256.0f);
             s1.merge(0.0f, !(s1 >= 0.0f));
             es::simd<hf, 16> d = es::simd<float, 16>(es::min(s1, es::simd<float, 16>(65504.0f)));
             es::simd<uint32_t, 16> out = 0u;
             #pragma unroll 1
             for (int half = 0; half < 2; ++half)
-                half_of(t, head, qh, half, [&](int odd, int k4, int k, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
+                src.half_of(half, [&](int odd, int k4, int k, const es::simd<float, 16>& v) SYCL_ESIMD_FUNCTION {
                     es::simd<uint32_t, 16> q = 0u;
                     q.merge(1u, v >= 0.0f);
                     if (odd) q ^= 1u;
@@ -2755,13 +2767,28 @@ struct ShadowBuildKernel : Props {
         }
     }
 };
-// w: N x K in the tiles of Q5_K. shadow: shadow_bytes() of device memory on a line of 256 bytes. False: nothing was submitted.
-[[nodiscard]] inline bool build_shadow_from_q5k(sycl::queue& q, Shadow mode, const uint8_t* w, int N, int K, uint8_t* shadow) {
+// Where the weights of a shadowed head lie: Q5_K in the tiles of this header, IQ4_XS in those of xetile16_v0, or uniform Q4_K in
+// PackedUniformQ4KTile16x256. The last two have their kernels in muse_glimmer_shadow_head.hpp.
+enum class ShadowSrc : int { q5k_kq = 0, iq4xs_perm = 1, q4k_vnni = 2 };
+// Bytes of N x K weights. 0: no such format, or not whole tiles of 16 rows and 256 K.
+inline constexpr size_t shadow_weight_bytes(ShadowSrc src, int N, int K) noexcept {
+    if (N < 16 || N % 16 || K < 256 || K % 256) return 0;
+    const size_t tiles = size_t(N / 16) * size_t(K / 256);
+    switch (src) {
+        case ShadowSrc::q5k_kq:     return tiles * size_t(Q5::WORDS) * 4;
+        case ShadowSrc::iq4xs_perm:                       // 136 bytes per row and 256 K
+        case ShadowSrc::q4k_vnni:   return tiles * 2176;   // the 144 of Q4_K, less scale codes, with FP32 for the scale and the minimum
+    }
+    return 0;
+}
+// w: N x K in the tiles that Src reads. shadow: shadow_bytes() of device memory on a line of 256 bytes. False: nothing was submitted.
+template <class Src>
+[[nodiscard]] inline bool build_shadow(sycl::queue& q, Shadow mode, const uint8_t* w, int N, int K, uint8_t* shadow) {
     if (!q.is_in_order() || !shadow_shape_ok(mode, N, K) || !shadow || (uintptr_t(shadow) & 255u)) return false;
-    const Span spans[] = {{shadow, shadow_bytes(mode, N, K)}, {w, weight_bytes(GGML_Q5_K, N, K)}};
+    const Span spans[] = {{shadow, shadow_bytes(mode, N, K)}, {w, size_t(N / 16) * size_t(K / 256) * size_t(Src::WORDS) * 4}};
     if (!spans_ok(spans, 1)) return false;
     const auto go = [&]<bool IS_Q2>() {
-        using Kr = ShadowBuildKernel<IS_Q2>;
+        using Kr = ShadowBuildKernel<IS_Q2, Src>;
         const int nb = K / 256, bands = N / 16;
         q.parallel_for(sycl::nd_range<1>(align_up(size_t(nb) * size_t(bands), Kr::WG), Kr::WG),
                        Kr{{}, reinterpret_cast<const uint32_t*>(w), reinterpret_cast<uint32_t*>(shadow),
@@ -2771,16 +2798,19 @@ struct ShadowBuildKernel : Props {
     else go.template operator()<false>();
     return true;
 }
+[[nodiscard]] inline bool build_shadow_from_q5k(sycl::queue& q, Shadow mode, const uint8_t* w, int N, int K, uint8_t* shadow) {
+    return build_shadow<ShadowFromQ5>(q, mode, w, N, K, shadow);
+}
 
 // The parts of logits_buf, each on a line of 64 bytes. The merge reads partials from its start.
 struct ShadowLayout {
     int slots;   // of `selected`: a multiple of 4
     size_t band_best, sums, seen, ranked, selected, count, order, bytes;
 };
-inline constexpr ShadowLayout shadow_layout(int bands, int K, int M, int cap) noexcept {
+inline constexpr ShadowLayout shadow_layout(int bands, int K, int M, int cap, int out_k = kDf2HeadTopK) noexcept {
     ShadowLayout l{};
     l.slots = int(align_up(size_t(cap), 4));
-    size_t at = df2_head_topk_partials_bytes(cap, M);
+    size_t at = df2_head_topk_partials_bytes(cap, M, out_k);
     const auto take = [&at](size_t bytes) { const size_t p = at; at += align_up(bytes, 64); return p; };
     l.band_best = take(size_t(M) * size_t(bands) * sizeof(float));                  // [M][bands]
     l.sums = take(size_t(K / 128) * kShadowMaxRows * sizeof(int32_t));              // [K / 128][16]
@@ -2793,6 +2823,7 @@ inline constexpr ShadowLayout shadow_layout(int bands, int K, int M, int cap) no
     return l;
 }
 static_assert(shadow_layout(12628, 6656, 15, 512).bytes < 1200000);   // of the 12 MB of 15 rows of logits
+static_assert(shadow_layout(12628, 6656, 15, 512, kDf2HeadMaxOutK).bytes < 2500000);
 
 // Pointers into logits_buf for one launch.
 struct ShadowWork {
@@ -2804,14 +2835,14 @@ struct ShadowWork {
     uint16_t* selected;
     uint32_t* count;
     uint32_t* order;
-    int bands, M, cap, slots;
+    int bands, M, cap, slots, out_k;
 };
-inline ShadowWork shadow_work(void* buf, int bands, int K, int M, int cap) noexcept {
-    const ShadowLayout l = shadow_layout(bands, K, M, cap);
+inline ShadowWork shadow_work(void* buf, int bands, int K, int M, int cap, int out_k = kDf2HeadTopK) noexcept {
+    const ShadowLayout l = shadow_layout(bands, K, M, cap, out_k);
     auto* const p = static_cast<uint8_t*>(buf);
     return {reinterpret_cast<sampler::Cand*>(p), reinterpret_cast<float*>(p + l.band_best), reinterpret_cast<int32_t*>(p + l.sums),
             reinterpret_cast<uint32_t*>(p + l.seen), reinterpret_cast<uint16_t*>(p + l.ranked), reinterpret_cast<uint16_t*>(p + l.selected),
-            reinterpret_cast<uint32_t*>(p + l.count), reinterpret_cast<uint32_t*>(p + l.order), bands, M, cap, l.slots};
+            reinterpret_cast<uint32_t*>(p + l.count), reinterpret_cast<uint32_t*>(p + l.order), bands, M, cap, l.slots, out_k};
 }
 
 // Sums of the int8 x per 128 K, zero for the rows from M to 15. One thread per 256 K. The first also clears `seen`: one launch less.
@@ -3097,26 +3128,30 @@ struct ShadowCompactKernel {
     }
 };
 
-// Stage 2: the arithmetic of the full launch, on the bands of `selected`.
-struct ShadowRescoreKernel : Df2HeadTopKPartKernel<Q5, kPastL2> {
+// Stage 2: the weights themselves, on the bands of `selected`. With Q5 it is the arithmetic of the full launch.
+template <class Q>
+struct ShadowRescoreKernel : Df2HeadTopKPartKernel<Q, kPastL2> {
+    using Part = Df2HeadTopKPartKernel<Q, kPastL2>;
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        es::slm_init<SLM>();
-        run<true>(it);
+        es::slm_init<Part::SLM>();
+        Part::template run<true>(it);
     }
 };
 
 struct Df2ShadowArgs {
     Shadow mode = Shadow::off;
-    const uint8_t* shadow = nullptr;     // build_shadow_from_q5k() of w
-    const uint8_t* w = nullptr;          // Q5_K in tiles (vocab x K)
+    ShadowSrc src = ShadowSrc::q5k_kq;
+    const uint8_t* shadow = nullptr;     // that of w: build_shadow_from_q5k(), .._iq4xs() or .._vnni_q4k()
+    const uint8_t* w = nullptr;          // vocab x K in the tiles of src
     const float* x = nullptr;            // [M, K]
     void* act_scratch = nullptr;         // kq::scratch_bytes(M, K)
     size_t act_cap = 0;
     float* logits_buf = nullptr;         // shadow_layout().bytes of room, and no logits afterwards
     size_t logits_cap = 0;
-    sampler::Cand* cand_out = nullptr;   // [M * 16]
+    sampler::Cand* cand_out = nullptr;   // [M * out_k]
     uint32_t* counts_out = nullptr;      // [M]
     int vocab = 0, K = 0, M = 0;         // M: 2 .. 16
+    int out_k = kDf2HeadTopK;            // candidates per row of x: 16 .. 64
     int keep = 32;                       // bands per row of x: 1 .. 128
     int cap = kShadowMaxCap;             // bands of all rows: M .. 512
     int bands() const noexcept { return vocab / 16; }
@@ -3124,18 +3159,18 @@ struct Df2ShadowArgs {
 };
 inline bool df2_shadow_ok(const Df2ShadowArgs& a) noexcept {
     if (!shadow_shape_ok(a.mode, a.vocab, a.K) || a.M < 2 || a.M > kShadowMaxRows || a.keep < 1 || a.keep > kShadowMaxKeep || a.cap < a.M || a.cap > kShadowMaxCap ||
-        !a.shadow || !a.w || !a.x || !a.act_scratch || !a.logits_buf || !a.cand_out || !a.counts_out ||
+        a.out_k < kDf2HeadTopK || a.out_k > kDf2HeadMaxOutK || !shadow_weight_bytes(a.src, a.vocab, a.K) || !a.shadow || !a.w || !a.x || !a.act_scratch || !a.logits_buf || !a.cand_out || !a.counts_out ||
         (uintptr_t(a.shadow) & 255u) || ((uintptr_t(a.w) | uintptr_t(a.x) | uintptr_t(a.act_scratch) | uintptr_t(a.logits_buf)) & 63u))
         return false;
-    const size_t act = scratch_bytes(a.M, a.K), room = shadow_layout(a.bands(), a.K, a.M, a.most()).bytes;
+    const size_t act = scratch_bytes(a.M, a.K), room = shadow_layout(a.bands(), a.K, a.M, a.most(), a.out_k).bytes;
     if (a.act_cap < act || a.logits_cap < room) return false;
     const Span spans[] = {
         {a.act_scratch, act},
         {a.logits_buf, room},
-        {a.cand_out, size_t(a.M) * kDf2HeadTopK * sizeof(sampler::Cand)},
+        {a.cand_out, size_t(a.M) * size_t(a.out_k) * sizeof(sampler::Cand)},
         {a.counts_out, size_t(a.M) * sizeof(uint32_t)},
         {a.x, row_floats(a.M, a.K)},
-        {a.w, weight_bytes(GGML_Q5_K, a.vocab, a.K)},
+        {a.w, shadow_weight_bytes(a.src, a.vocab, a.K)},
         {a.shadow, shadow_bytes(a.mode, a.vocab, a.K)},
     };
     return spans_ok(spans, 4);
@@ -3167,6 +3202,15 @@ inline void launch_shadow_select(sycl::queue& q, const ShadowWork& k, int keep) 
         h.parallel_for(sycl::nd_range<1>(ShadowCompactKernel::WG, ShadowCompactKernel::WG), ShadowCompactKernel{k, bits, hist});
     }));
 }
+inline void launch_shadow_merge(sycl::queue& q, const Df2ShadowArgs& a, const ShadowWork& k) {
+    prof_emit(q.submit([&](sycl::handler& h) {
+        const int groups = k.slots / 4;
+        sycl::local_accessor<uint16_t, 1> heads(sycl::range<1>(size_t(groups)), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(a.M) * Df2HeadTopKMergeKernel::WG, Df2HeadTopKMergeKernel::WG),
+                       Df2HeadTopKMergeKernel{k.partials, a.cand_out, a.counts_out, a.M, groups, heads, k.out_k});
+    }));
+}
+template <class Q = Q5>
 inline void launch_shadow_rescore(sycl::queue& q, const Df2ShadowArgs& a, const ShadowWork& k) {
     Args gemm{};
     gemm.w0 = a.w;
@@ -3175,25 +3219,25 @@ inline void launch_shadow_rescore(sycl::queue& q, const Df2ShadowArgs& a, const 
     gemm.x = static_cast<const int8_t*>(a.act_scratch);
     gemm.scale = reinterpret_cast<const float*>(gemm.x + size_t(a.M) * a.K);
     gemm.pad = pad32(a.M);
-    const int groups = k.slots / 4;
-    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(k.slots), ShadowRescoreKernel::WG),
-                             ShadowRescoreKernel{{{}, gemm, k.selected, k.partials, k.slots, 0, nullptr, nullptr, nullptr}}));
-    prof_emit(q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint16_t, 1> heads(sycl::range<1>(size_t(groups)), h);
-        h.parallel_for(sycl::nd_range<1>(size_t(a.M) * Df2HeadTopKMergeKernel::WG, Df2HeadTopKMergeKernel::WG),
-                       Df2HeadTopKMergeKernel{k.partials, a.cand_out, a.counts_out, a.M, groups, heads});
-    }));
+    using Kr = ShadowRescoreKernel<Q>;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(size_t(k.slots), Kr::WG),
+                             Kr{{{}, gemm, k.selected, k.partials, k.slots, 0, nullptr, nullptr, nullptr, k.out_k}}));
+    launch_shadow_merge(q, a, k);
 }
-// The candidates of try_df2_head_topk() over the whole vocabulary, but for the bands that the shadow misses. The host waits for nothing: the
-// number of bands stays on the device. False: nothing was submitted.
-[[nodiscard]] inline bool try_df2_shadow_head_topk(sycl::queue& q, const Df2ShadowArgs& a) {
-    if (!q.is_in_order() || !df2_shadow_ok(a)) return false;
-    const ShadowWork k = shadow_work(a.logits_buf, a.bands(), a.K, a.M, a.most());
+// Q: the format of a.w. The host waits for nothing: the number of bands stays on the device. False: nothing was submitted.
+template <class Q>
+[[nodiscard]] inline bool try_df2_shadow_topk(sycl::queue& q, const Df2ShadowArgs& a, ShadowSrc src) {
+    if (!q.is_in_order() || a.src != src || !df2_shadow_ok(a)) return false;
+    const ShadowWork k = shadow_work(a.logits_buf, a.bands(), a.K, a.M, a.most(), a.out_k);
     launch_quant(q, a.x, a.act_scratch, a.M, a.K);
     launch_shadow_scan(q, a, k);
     launch_shadow_select(q, k, a.keep);
-    launch_shadow_rescore(q, a, k);
+    launch_shadow_rescore<Q>(q, a, k);
     return true;
+}
+// The candidates of try_df2_head_topk() over the whole vocabulary, but for the bands that the shadow misses.
+[[nodiscard]] inline bool try_df2_shadow_head_topk(sycl::queue& q, const Df2ShadowArgs& a) {
+    return try_df2_shadow_topk<Q5>(q, a, ShadowSrc::q5k_kq);
 }
 
 // What the rounded rows in the graph's prefill_packed belong to. i8fast and the BF16 kernels write there too and only know
