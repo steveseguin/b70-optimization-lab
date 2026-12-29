@@ -103,15 +103,17 @@ b70 doctor
 b70 list
 ```
 
-**2. Get one answer from a small model.** LFM3 1.7B is a 1.2 GiB download. `pull` fetches
-the engine and the model. `info` estimates memory use without loading anything.
+**2. Get one answer from a small model.** These are the same commands the installer prints. Qwen3.5 4B is
+about 3.5 GB with its image reader, so it can look at pictures too. `pull` fetches the engine and
+the model. `info` estimates memory use without loading anything.
 
 ```bash
-b70 pull lfm3-1.7b
-b70 info lfm3-1.7b --ctx 8k
-b70 run lfm3-1.7b --ctx 8k --prompt "Explain a solar eclipse in one sentence."
+b70 pull qwen3.5-4b --vision
+b70 info qwen3.5-4b --ctx 8k
+b70 run qwen3.5-4b --ctx 8k --prompt "Explain a solar eclipse in one sentence."
 ```
 
+For a newer and smaller text-only model, use `lfm3-1.7b` and leave out `--vision`.
 For a back-and-forth chat, leave out `--prompt` and type `/exit` when done.
 
 **3. Move up to a bigger model and open the dashboard.** Inkling-2-Mini fits on one card.
