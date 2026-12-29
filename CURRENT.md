@@ -1,5 +1,14 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-P2F — Bare-Metal Zero-Dependency POSIX HTTP/1.1 + RFC 6455 WebSocket Voice Server (`arcane/voice/`; `4/4` CTest `22.91 s`, `28/28` Portable/Scalar/AVX2/ASan+UBSan+LSan, `0` TSan Races, `ldd` Stdlib-Only, `ZMM=0`, R4 Dual Audit `PASS`):**
+  - models: opus=none(track-b-p3a) kimi=impl+r1-fix+r2-fix astra=r1+r2+r3+r4-xhigh-audit(PASS) carbon=r1+r2+r3+r4-audit(PASS)
+  - playbook: updated(playbook/PATTERNS.md)
+  - **Scope & Hygiene:** Base `45740c508b` (Wave-P2E). Strictly 5 files under `arcane/voice/` (`CMakeLists.txt`, `arcane_voice.cpp`, `stt_whisper.hpp`, `voice_server.hpp`, `tests/test_voice_p2f_cpu.cpp`). Zero GPU rebuild, zero third-party deps (`ldd` stdlib-only), zero `mmap`, zero `%zmm`.
+  - **Key Capabilities & Cross-Contracts:** Pure-POSIX HTTP/1.1 + RFC 6455 WS server (`/health`, `/v1/audio/voices`, `/v1/audio/speech` buffered + chunked PCM streaming with `X-Arcane-Audio-*` + `Access-Control-Expose-Headers`, `/v1/audio/transcriptions` WAV/PCM/`audio/L16` BE/strict multipart with `[8000,192000]` Hz + 600 s + 9.6M-sample DoS caps, `/v1/audio/transcriptions/stream` WS with ordered `reset`/`reset_ack` strict `seq`, 30 s source-sample `audio_limit_exceeded`, Silero 24 kHz resampler flush+RAII reset delivering tail events before `vad_->flush()`, generation-counted `start_locked`/`stop_gen`/`run_forever()`, `pthread_sigmask(SIG_BLOCK)` + `sigwait()` shutdown, `O_NONBLOCK` `listen_fd_` + bounded `WorkerEntry` reaping).
+  - **Audits (4 rounds):** R1 Carbon `0/3/12` / Astra `0/9/27` → R2 Carbon `0/0/4 PASS` / Astra `0/3/17` → R3 Carbon `0/1/4` / Astra `0/2/7` → **R4 Carbon Pro `14df6e0a` `0/0/1` `VERDICT: PASS` & Codex Astra 6.3 `xhigh` `task-24100` `0/0/1` `VERDICT: PASS`** (sole deferred cosmetic P2: `start_locked()` visibility `public:` at `:670`).
+  - **Verification:** CMake Release CTest (`ARCANE_VOICE_REQUIRE_WEIGHTS=1`) **`4/4 PASS` (`22.91 s`, P2F `28/28` in `13.62 s`)**; `g++` Portable `28/28 (823)`, Scalar `28/28 (906)`, AVX2 `28/28 (820)`, ASan+UBSan+LSan `28/28 (899, 0 leaks/UB)`, TSan `no-ASLR` `27/28, 0 data races (1174)` (sole fail: `400×25 ms = 10 s` poll cap vs `10.23 s` TSan overhead); `ldd` stdlib-only; `ZMM_COUNT=0`.
+  - **Receipts:** [`results/voice-wave-p2f.md`](results/voice-wave-p2f.md) and [`results/voice-wave-p2f.json`](results/voice-wave-p2f.json).
+
 - Dec 29 (UTC) **Wave-P2E — Bare-Metal Zero-Dependency Whisper-tiny.en STT + `StreamingVadStt` + Kokoro→Whisper Round-Trip (`arcane/voice/`; `167/167` F32 Tensors, `115.8 ms` / `RTF 0.0255` = `39×` RT, Strict WER `0.0000` on Default & Streaming, `0.1538`/`0.0000` Compound on Pangram, `29/29` × 4 + CMake `ctest 3/3` + TSan `26/26`, Astra R4 `0/0/0 PASS`, `ZMM=0`):**
   - models: opus=impl kimi=r1-fix+r2-fix astra=r1+r2+r3+r4-xhigh-audit(PASS) carbon=scout+r1+r2+r3-audit
   - playbook: no-change(CPU-only zero-dep Whisper-tiny.en STT + StreamingVadStt; no GPU kernel or hardware-ceiling changes)

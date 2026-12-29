@@ -9,19 +9,25 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <csignal>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <pthread.h>
+#include <unistd.h>
 
 #include "audio_io.hpp"
 #include "g2p_en.hpp"
 #include "stt_whisper.hpp"
 #include "tts_kokoro.hpp"
 #include "vad_silero.hpp"
+#include "voice_server.hpp"
 
 namespace {
 
@@ -37,9 +43,13 @@ struct UsageError : std::runtime_error {
 
 struct Args {
     bool vad = false, g2p = false, tts = false, stt = false, verify = false;
+    bool serve = false, allow_private_network = false;
     std::string text, in, out, dict;
     std::string voice = "af_heart";
     std::string weights_dir = "/mnt/raid-models/models/voice";
+    std::string host = "127.0.0.1", cors_origins, auth_token_file;
+    int port = 0;
+    size_t max_ws_sessions = 4, max_tts_queue = 8, stt_threads = 6, tts_threads = 6;
     double speed = 1.0;
     uint64_t seed = 0;
     size_t threads = 0;
@@ -54,7 +64,18 @@ void print_usage(std::FILE* f) {
         "  --g2p                 print normalized text, IPA and Kokoro token ids for --text\n"
         "  --tts                 synthesize --text to --out as 24 kHz PCM16 WAV\n"
         "  --stt                 transcribe --in FILE.wav (English); with --text, also report the word error rate\n"
-        "  --verify              check the staged weights end to end; exit status 1 on failure\n\n"
+        "  --verify              check the staged weights end to end; exit status 1 on failure\n"
+        "  --serve               run HTTP/1.1 + WebSocket server until SIGINT/SIGTERM\n\n"
+        "Server options (--serve):\n"
+        "  --host HOST           bind host, default 127.0.0.1\n"
+        "  --port N              bind port (0 = ephemeral), default 0\n"
+        "  --cors-origins LIST   comma-separated exact origins or '*'\n"
+        "  --allow-private-network  allow Private Network Access (needs explicit --cors-origins)\n"
+        "  --auth-token-file F   0600 token file (or ARCANE_STUDIO_TOKEN env)\n"
+        "  --max-ws-sessions N   max concurrent WebSocket sessions, default 4\n"
+        "  --max-tts-queue N     max queued TTS requests, default 8\n"
+        "  --stt-threads N       Whisper worker threads in --serve, default 6\n"
+        "  --tts-threads N       Kokoro worker threads in --serve, default 6\n\n"
         "Options:\n"
         "  --text STRING         input text\n"
         "  --in FILE.wav         input audio for --vad and --stt (any rate; resampled to 16 kHz)\n"
@@ -87,13 +108,15 @@ Args parse_args(int argc, char** argv) {
         const std::string_view name = raw.substr(0, eq);
         const bool has_inline = eq != std::string_view::npos;
         const bool is_flag = name == "--vad" || name == "--g2p" || name == "--tts" || name == "--stt" ||
-                             name == "--verify";
+                             name == "--verify" || name == "--serve" || name == "--allow-private-network";
         if (is_flag) {
             if (has_inline) throw UsageError(std::string(name) + " does not take a value");
             if (name == "--vad") a.vad = true;
             else if (name == "--g2p") a.g2p = true;
             else if (name == "--tts") a.tts = true;
             else if (name == "--stt") a.stt = true;
+            else if (name == "--serve") a.serve = true;
+            else if (name == "--allow-private-network") a.allow_private_network = true;
             else a.verify = true;
             continue;
         }
@@ -123,9 +146,46 @@ Args parse_args(int argc, char** argv) {
         else if (name == "--seed") a.seed = parse_number<uint64_t>(name, value());
         else if (name == "--threads") a.threads = parse_number<size_t>(name, value());
         else if (name == "--repeat") a.repeat = parse_number<size_t>(name, value());
+        else if (name == "--host") {
+            a.host = value();
+            if (a.host.empty()) throw UsageError("--host must not be empty");
+        }
+        else if (name == "--port") {
+            const long long p = parse_number<long long>(name, value());
+            if (p < 0 || p > 65535) throw UsageError("--port must be between 0 and 65535");
+            a.port = static_cast<int>(p);
+        }
+        else if (name == "--cors-origins") a.cors_origins = value();
+        else if (name == "--auth-token-file") {
+            a.auth_token_file = value();
+            if (a.auth_token_file.empty()) throw UsageError("--auth-token-file must not be empty");
+        }
+        else if (name == "--max-ws-sessions") a.max_ws_sessions = parse_number<size_t>(name, value());
+        else if (name == "--max-tts-queue") a.max_tts_queue = parse_number<size_t>(name, value());
+        else if (name == "--stt-threads") a.stt_threads = parse_number<size_t>(name, value());
+        else if (name == "--tts-threads") a.tts_threads = parse_number<size_t>(name, value());
         else throw UsageError("unknown option '" + std::string(name) + "'");
     }
-    if (!(a.vad || a.g2p || a.tts || a.stt || a.verify)) throw UsageError("choose --vad, --g2p, --tts, --stt or --verify");
+    if (!(a.vad || a.g2p || a.tts || a.stt || a.verify || a.serve)) {
+        throw UsageError("choose --vad, --g2p, --tts, --stt, --verify or --serve");
+    }
+    if (a.serve) {
+        if (a.vad || a.g2p || a.tts || a.stt || a.verify) throw UsageError("--serve cannot be combined with other modes");
+        if (a.max_ws_sessions == 0) throw UsageError("--max-ws-sessions must be at least 1");
+        if (a.stt_threads == 0 || a.stt_threads > 256 || a.tts_threads == 0 || a.tts_threads > 256) {
+            throw UsageError("--stt-threads and --tts-threads must be in [1, 256]");
+        }
+        server::ServerConfig scfg;
+        scfg.cors_origins = a.cors_origins;
+        scfg.allow_private_network = a.allow_private_network;
+        scfg.max_ws_sessions = a.max_ws_sessions;
+        try {
+            server::validate_config(scfg);
+        } catch (const std::exception& e) {
+            throw UsageError(e.what());
+        }
+        return a;
+    }
     if (a.tts && a.out.empty()) throw UsageError("--tts needs --out FILE.wav");
     if (a.tts && a.text.empty()) throw UsageError("--tts needs --text");
     if (a.stt && a.in.empty()) throw UsageError("--stt needs --in FILE.wav");
@@ -433,6 +493,73 @@ int main(int argc, char** argv) {
             return 0;
         }
         const Args a = parse_args(argc, argv);
+        if (a.serve) {
+            server::ServerConfig scfg;
+            scfg.host = a.host;
+            scfg.port = static_cast<uint16_t>(a.port);
+            scfg.weights_dir = a.weights_dir;
+            scfg.cors_origins = a.cors_origins;
+            scfg.allow_private_network = a.allow_private_network;
+            scfg.auth_token_file = a.auth_token_file;
+            scfg.max_ws_sessions = a.max_ws_sessions;
+            scfg.max_tts_queue = a.max_tts_queue;
+            scfg.stt_threads = a.stt_threads;
+            scfg.tts_threads = a.tts_threads;
+
+            // Validate token file and server config before loading model weights.
+            try {
+                if (!a.auth_token_file.empty()) server::VoiceServer::validate_token_file(a.auth_token_file);
+                server::validate_config(scfg);
+            } catch (const std::exception& e) {
+                throw UsageError(e.what());
+            }
+
+            // Block SIGINT/SIGTERM in the main thread BEFORE loading any models or spawning
+            // worker/accept threads so every thread inherits a blocked mask and signals are
+            // consumed synchronously via sigwait() (no async signal handler races).
+            sigset_t sig_set;
+            ::sigemptyset(&sig_set);
+            ::sigaddset(&sig_set, SIGINT);
+            ::sigaddset(&sig_set, SIGTERM);
+            if (::pthread_sigmask(SIG_BLOCK, &sig_set, nullptr) != 0) {
+                throw std::runtime_error("pthread_sigmask(SIG_BLOCK) failed");
+            }
+            struct sigaction sa_pipe{};
+            sa_pipe.sa_handler = SIG_IGN;
+            ::sigemptyset(&sa_pipe.sa_mask);
+            if (::sigaction(SIGPIPE, &sa_pipe, nullptr) != 0) {
+                throw std::runtime_error("sigaction(SIGPIPE) failed");
+            }
+
+            g2p::G2P g = load_g2p(a);
+            Args ka = a;
+            ka.threads = a.tts_threads;
+            std::unique_ptr<tts::KokoroTTS> model = load_kokoro(ka);
+            Args sa = a;
+            sa.threads = a.stt_threads;
+            std::unique_ptr<stt::WhisperSTT> whisper = load_whisper(sa);
+            vad::SileroV5Runner silero;
+            silero.load(silero_path(a));
+            if (!silero.ready()) throw std::runtime_error("silero VAD failed to load all tensors");
+
+            server::VoiceServer srv(scfg, &g, model.get(), whisper.get(), &silero);
+            try {
+                // Validates server config and auth token file, then binds/listens.
+                srv.start();
+            } catch (...) {
+                srv.stop();
+                throw;
+            }
+            std::printf("listening: %s\n", srv.url().c_str());
+            std::fflush(stdout);
+
+            int sig = 0;
+            int sr;
+            do { sr = ::sigwait(&sig_set, &sig); } while (sr == EINTR);
+            srv.stop();
+            if (sr != 0) throw std::runtime_error("sigwait failed: " + std::string(std::strerror(sr)));
+            return 0;
+        }
         g2p::G2P g;
         std::unique_ptr<tts::KokoroTTS> model;
         if (a.g2p || a.tts || a.verify) g = load_g2p(a);
