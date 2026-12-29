@@ -72,7 +72,7 @@ static void unset_env_var(const char* key) {
 #endif
 }
 
-// --draft for deepseek41 (DSpark) and muse-glimmer (DFlash-2): an existing, readable, non-empty regular file, checked before any weight loads.
+// --draft for deepseek41 and LFM2.5 (DSpark) and muse-glimmer (DFlash-2): an existing, readable, non-empty regular file, checked before any weight loads.
 static bool readable_nonempty_file(const std::string& path) {
     std::error_code ec;
     const std::filesystem::path p(path);
@@ -1335,6 +1335,8 @@ int main(int argc, char** argv) {
     unset_env_var("B70_QWEN4_VISION_PATH");
     unset_env_var("B70_LFM_VISION_PATH");
     unset_env_var("B70_MUSE_VISION_PATH");
+    unset_env_var("B70_LFM3_DSPARK_DRAFT");
+    unset_env_var("B70_LFM3_DSPARK_K");
     // 1) M9: the retired Mega-Win #62 entry points (ink_run / ink_run_multi names, explicit submodes, positional
     //    `<gguf> <card> <tokens> ...` invocation) exit 2 with an explanation instead of running anything.
     const std::string prog_name = path_basename(argc > 0 ? argv[0] : nullptr);
@@ -1769,6 +1771,9 @@ int main(int argc, char** argv) {
                 "                  [--prefill-borrow | --no-prefill-borrow] (deepseek41: enable or disable borrowing during prefill)\n"
                 "                  [--draft <dspark-DeepSeek-V4.1-*.gguf> [--spec 1..5]]   (deepseek41 DSpark; --slots 1; default k=5;\n"
                 "                    lossless: the target verifies every draft; B70_DSV41_DSPARK_PMIN=0..1 confidence cut)\n"
+                "                  [--draft <LFM2.5-24B-A2B-DSpark-F16.gguf> [--spec 1..7]]   (lfm2moe DSpark; one card, --slots 1;\n"
+                "                    default k=7; lossless: the target verifies every draft; B70_LFM3_DSPARK_PMIN=0..1\n"
+                "                    confidence cut, default 0; --spec 0 without --draft runs the target alone)\n"
                 "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1; 0..5 on deepseek41)\n"
                 "                    Supported GGUF architectures: deepseek2, deepseek41, glm4moelite, llama, qwen2, qwen3,\n"
                 "                    qwen3moe, phi3, minicpm5, muse-glimmer, lfm3, lfm2 and lfm2moe.\n"
@@ -2006,7 +2011,7 @@ int main(int argc, char** argv) {
                                             "in lossless one-shot mode with FP16 KV and lookup disabled");
 #else
             // Issues #385 / #417: no drafter is built into the Xe-LPG worker. Fail before --print-dispatch or a load.
-            if (!draft_path.empty() || !dflash_dir.empty() || (mtp_explicit && mtp_draft > 0) || spec_explicit)
+            if (!draft_path.empty() || !dflash_dir.empty() || (mtp_explicit && mtp_draft > 0) || (spec_explicit && spec_k != 0))
                 throw std::invalid_argument(
                     "Xe-LPG worker does not support --draft, --dflash, --mtp, or --spec speculative drafters");
 #endif
@@ -2737,6 +2742,39 @@ int main(int argc, char** argv) {
     // Wave-12C: qwen35 + --draft <mtp-Qwen3.8-*.gguf> (official blk.N nextn drafter), one sequence, TP 1/2/4.
     int gemma_mtp_k = 0;
     int qwen35_mtp_k = 0;
+    // Issue #716: LFM2.5-24B-A2B + --draft <DSpark gguf>. --spec 0 without --draft is the target alone. The Xe-LPG
+    // worker has already refused --draft and --spec above.
+    int lfm_dspark_k = 0;
+    const bool is_lfm_family = detected_arch == "lfm2moe" || detected_arch == "lfm2" || detected_arch == "lfm3";
+    if (is_lfm_family && (!draft_path.empty() || spec_explicit)) {
+        if (draft_path.empty() && spec_k != 0) {
+            std::fprintf(stderr, "ERROR: %s --spec %d needs --draft <LFM2.5 DSpark gguf> (--spec 0 runs without a drafter)\n",
+                         detected_arch.c_str(), spec_k);
+            return 2;
+        }
+        if (!draft_path.empty()) {
+            if (spec_explicit && (spec_k < 1 || spec_k > 7)) {
+                std::fprintf(stderr, "ERROR: --spec must be 1..7 with an %s DSpark --draft (got %d)\n",
+                             detected_arch.c_str(), spec_k);
+                return 2;
+            }
+            if (cards.size() != 1 || slots != 1 || wide_bench > 0) {
+                std::fprintf(stderr, "ERROR: %s DSpark drafting runs one sequence on one card (--card N --slots 1, no --wide-bench)\n",
+                             detected_arch.c_str());
+                return 2;
+            }
+            if (!vision_path.empty() || !dflash_dir.empty() || mtp_draft > 0 || effective_lookup_k > 0) {
+                std::fprintf(stderr, "ERROR: %s --draft cannot be combined with --vision, --dflash, --mtp > 0 or --lookup > 0\n",
+                             detected_arch.c_str());
+                return 2;
+            }
+            if (!readable_nonempty_file(draft_path)) {
+                std::fprintf(stderr, "ERROR: --draft %s is not a readable, non-empty regular file\n", draft_path.c_str());
+                return 2;
+            }
+            lfm_dspark_k = spec_explicit ? spec_k : 7;
+        }
+    }
     const bool is_qwen35_family = (detected_arch == "qwen35" || detected_arch == "qwen35moe");
     if (is_qwen35_family && (!draft_path.empty() || spec_explicit || (mtp_explicit && mtp_draft != 0))) {
         if (spec_explicit && (spec_k < 1 || spec_k > 4)) {
@@ -2753,10 +2791,10 @@ int main(int argc, char** argv) {
         }
         qwen35_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 3);
         mtp_draft = 0;   // the depth travels via B70_QWEN35_MTP_K; UniversalEngine's --mtp is the Qwen4 blk.40 knob
-    } else if (!draft_path.empty() && detected_arch != "deepseek41" && detected_arch != "nemochonk") {
+    } else if (!draft_path.empty() && detected_arch != "deepseek41" && detected_arch != "nemochonk" && !is_lfm_family) {
         if (detected_arch != "gemma4") {
-            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, Inkling-2, Muse Glimmer, NemoChonk, or DeepSeek-V4.1 (DSpark) "
-                                 "target (got %s)\n",
+            std::fprintf(stderr, "ERROR: --draft needs a Gemma-4, Qwen3.5/3.8, Inkling-2, Muse Glimmer, NemoChonk, DeepSeek-V4.1 (DSpark), or "
+                                 "LFM2/LFM2.5/LFM3 (DSpark) target (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
         }
@@ -2800,6 +2838,7 @@ int main(int argc, char** argv) {
         }
         const int disp_spec = detected_arch == "deepseek41" ? dsv41_spec_k
                             : detected_arch == "nemochonk" ? nemochonk_mtp_k
+                            : is_lfm_family ? lfm_dspark_k
                             : !dflash_dir.empty() ? (detected_arch == "muse-glimmer" ? muse_disp_spec : spec_k)
                             : (is_qwen35_family && qwen35_mtp_k > 0 ? qwen35_mtp_k
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
@@ -2814,6 +2853,7 @@ int main(int argc, char** argv) {
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
                     effective_lookup_k, prefix_disp.c_str());
+        if (lfm_dspark_k > 0) std::printf(" draft=%s", draft_path.c_str());
         if (detected_arch == "deepseek41") {
             std::printf(" ep=%zu", cards.size());
             if (embed_host_explicit) std::printf(" embed_host=%d", int(embed_host_cli));
@@ -2891,6 +2931,8 @@ int main(int argc, char** argv) {
     unset_env_var("B70_QWEN35_MTP_K");
     unset_env_var("B70_DSV41_DSPARK_DRAFT");
     unset_env_var("B70_DSV41_DSPARK_K");
+    unset_env_var("B70_LFM3_DSPARK_DRAFT");
+    unset_env_var("B70_LFM3_DSPARK_K");
     unset_env_var("B70_NEMOCHONK_MTP_DRAFT");
     unset_env_var("B70_NEMOCHONK_MTP_K");
     if (detected_arch == "deepseek41" && dsv41_spec_k > 0) {
@@ -2900,6 +2942,17 @@ int main(int argc, char** argv) {
             !set_handoff_env("B70_DSV41_DSPARK_K", std::to_string(dsv41_spec_k).c_str()))
             return 2;
         std::fprintf(stderr, "[b70_engine] spec=dspark(k=%d) draft=%s\n", dsv41_spec_k, draft_path.c_str());
+    } else if (lfm_dspark_k > 0) {
+        unset_env_var("B70_GEMMA4_MTP_DRAFT");
+        unset_env_var("B70_GEMMA4_MTP_K");
+        unset_env_var("B70_PROMPT_LOOKUP");   // avoid inheriting lookup into Lfm3Graph after --draft --lookup 0
+        if (!set_handoff_env("B70_LFM3_DSPARK_DRAFT", draft_path.c_str()) ||
+            !set_handoff_env("B70_LFM3_DSPARK_K", std::to_string(lfm_dspark_k).c_str())) {
+            unset_env_var("B70_LFM3_DSPARK_DRAFT");
+            unset_env_var("B70_LFM3_DSPARK_K");
+            return 2;
+        }
+        std::fprintf(stderr, "[b70_engine] spec=dspark(k=%d) draft=%s\n", lfm_dspark_k, draft_path.c_str());
     } else if (is_qwen35_family && (!draft_path.empty() || qwen35_mtp_k > 0)) {
         unset_env_var("B70_GEMMA4_MTP_DRAFT");
         unset_env_var("B70_GEMMA4_MTP_K");
@@ -2925,6 +2978,12 @@ int main(int argc, char** argv) {
     }
 
     try {
+        struct LfmDsparkGuard {
+            ~LfmDsparkGuard() {
+                unset_env_var("B70_LFM3_DSPARK_DRAFT");
+                unset_env_var("B70_LFM3_DSPARK_K");
+            }
+        } lfm_dspark_guard;
         auto tok = load_tokenizer();
         // The factory consumes the path before loading weights. Also clear it on failures before dispatch.
         // Every platform (Issue #417): Windows used to skip this block and silently dropped --vision.

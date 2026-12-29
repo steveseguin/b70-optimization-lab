@@ -26,6 +26,10 @@
 #ifndef B70_XE_LPG
 #include "lfm3_attn_hd64.hpp"   // ESIMD, as above
 #endif
+#ifndef B70_XE_LPG
+#include "lfm3_dspark.hpp"      // Issue #716: LiquidAI 328M DSpark drafter; never in the Xe-LPG module
+#define B70_LFM3_HAS_DSPARK 1
+#endif
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
@@ -45,6 +49,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace b70 {
@@ -486,7 +491,7 @@ inline void launch_commit_conv_states(sycl::queue& q, float* state, const float*
 
 class Lfm3Graph final : public ModelGraph {
 public:
-    bool supports_prompt_lookup() const override { return true; }
+    bool supports_prompt_lookup() const override { return dspark_k_ == 0; }
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     bool supports_json_schema() const override { return true; }
     static constexpr int MAX_PREFILL_CHUNK = 256;
@@ -771,10 +776,21 @@ public:
 
     ~Lfm3Graph() override {
         try { prof_report(); } catch (...) {}
+#ifdef B70_LFM3_HAS_DSPARK
+        dspark_report();
+#endif
     }
 
     void reset() override {
         cur_pos = 0;
+#ifdef B70_LFM3_HAS_DSPARK
+        // With cur_pos, before anything below can throw. Host state only: old draft rows are never read again.
+        dspark_state_dirty_ = false;
+        if (dspark_) {
+            dspark_->reset();
+            dspark_report();
+        }
+#endif
         seq_had_picture_ = false;
         lookup_.clear();
         lookup_hist_.clear();
@@ -825,10 +841,13 @@ public:
 
     int current_pos() const override { return cur_pos; }
 
-    int mtp_draft_count() const override { return lookup_draft_k_; }
-    const char* spec_kind() const override { return lookup_draft_k_ > 0 ? "lookup" : "none"; }
+    int mtp_draft_count() const override { return dspark_k_ > 0 ? dspark_k_ : lookup_draft_k_; }
+    const char* spec_kind() const override {
+        return dspark_k_ > 0 ? "dspark" : (lookup_draft_k_ > 0 ? "lookup" : "none");
+    }
     bool set_runtime_option(const std::string& key, int val) override {
         if (key != "prompt_lookup" || cur_pos != 0 || val < 0 || val >= kVerifyChunkMax) return false;
+        if (val > 0 && dspark_k_ > 0) return false;   // one drafter at a time
         lookup_draft_k_ = val;
         lookup_.configure(val, max_ctx);
         return true;
@@ -849,7 +868,12 @@ public:
     // layers save their recurrent state. FP16 and Q8_0 data/scales use identical row ordering; VMM rows bounce
     // through d_up.
     hc_glue::GraphHostCache hc;
-    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("LFM3", 1); }
+    // A snapshot holds the target state only. With DSpark the cache is never switched on: a restored prefix would
+    // leave the draft KV behind cur_pos.
+    void set_serve_mode(bool serve) override {
+        hc.serve_mode = serve;
+        if (dspark_k_ == 0) hc.init("LFM3", 1);
+    }
     bool supports_host_prefill() const override { return hc.active(1) || vision_; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
@@ -893,6 +917,9 @@ public:
     }
     void finish_request() override {
         prof_report();
+#ifdef B70_LFM3_HAS_DSPARK
+        dspark_report();
+#endif
 #if defined(B70_HAS_L0_BCS_INTEROP)
         lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
 #endif
@@ -905,6 +932,7 @@ public:
     // encoder nothing here allocates and the text path is unchanged.
     void attach_vision(const std::string& mmproj) {
         if (vision_) throw std::logic_error("Lfm3Graph: an image encoder is attached already");
+        if (dspark_k_ > 0) throw std::invalid_argument("LFM: --vision cannot be combined with a DSpark --draft");
         const int slab_mb = env_int("B70_LFM_VISION_DEV_MB", 128);
         if (slab_mb < 8 || slab_mb > 65536) throw std::invalid_argument("B70_LFM_VISION_DEV_MB must be 8..65536");
         const size_t prev_allocs = dev->allocs.size(), prev_vram = dev->total_vram_bytes;
@@ -929,6 +957,47 @@ public:
         vision_path_ = mmproj;
     }
     bool has_vision() const { return bool(vision_); }
+
+#ifdef B70_LFM3_HAS_DSPARK
+    // ---- Issue #716: LiquidAI LFM2.5-24B-A2B-DSpark (--draft <gguf> [--spec 1..7]) ----
+    // The drafter reads the target's hidden state after 5 layers and proposes up to spec_k tokens; the target verifies
+    // every one, so the output is the target's own. It never reads the target's KV cache: FP16 is the default and
+    // --kv q8_0 (balanced) works too. Its own KV is always FP16.
+    // Invariant: dspark_->ctx_len() == cur_pos between calls. forward_rows checks it, commit_tokens and reset keep it.
+    void attach_dspark(const std::string& path, int spec_k) {
+        static_assert(MAX_PREFILL_CHUNK <= lfm3::dspark::kTapRows && kVerifyChunkMax - 1 <= lfm3::dspark::kBlock);
+        if (dspark_) throw std::logic_error("Lfm3Graph: a DSpark drafter is attached already");
+        if (cur_pos != 0) throw std::logic_error("Lfm3Graph: attach the DSpark drafter to an empty sequence");
+        if (spec_k < 1 || spec_k > kVerifyChunkMax - 1)
+            throw std::invalid_argument("LFM DSpark: the draft depth must be 1.." + std::to_string(kVerifyChunkMax - 1) +
+                                        " (got " + std::to_string(spec_k) + ")");
+        if (vision_) throw std::invalid_argument("LFM DSpark cannot be combined with --vision");
+        if (lookup_draft_k_ > 0) throw std::invalid_argument("LFM DSpark cannot be combined with prompt lookup");
+        if (cfg.n_layers != 40 || cfg.n_embd != 2048 || cfg.vocab_size != lfm3::dspark::kVocab)
+            throw std::invalid_argument("LFM DSpark needs the LFM2.5-24B-A2B target (40 layers, width 2048, vocabulary "
+                                        "128000); this " + cfg.arch + " has " + std::to_string(cfg.n_layers) + ", " +
+                                        std::to_string(cfg.n_embd) + " and " + std::to_string(cfg.vocab_size));
+        float p_min = 0.0f;
+        if (const char* env = std::getenv("B70_LFM3_DSPARK_PMIN"); env && *env) {
+            char* end = nullptr;
+            p_min = std::strtof(env, &end);
+            if (end == env || *end || !std::isfinite(p_min))
+                throw std::invalid_argument(std::string("B70_LFM3_DSPARK_PMIN must be a number, got ") + env);
+            p_min = std::clamp(p_min, 0.0f, 1.0f);
+        }
+        const bool stats = env_flag("B70_DSPARK_STATS", false);
+        dspark_ = std::make_unique<Lfm3DsparkDrafter>(*dev, path, max_ctx);
+        dspark_k_ = spec_k;
+        dspark_pmin_ = p_min;
+        dspark_stats_on_ = stats;
+        hc.cache.configure(false, 0);   // see set_serve_mode
+        hc.on_reset();
+        std::fprintf(stderr, "[LFM3] DSpark drafter %s on card %d: k=%d p_min=%.3f draft_mib=%.1f target_kv=%s "
+                     "host_cache=off\n", path.c_str(), dev->card_idx, dspark_k_, double(dspark_pmin_),
+                     double(dspark_->vram_bytes()) / double(1u << 20), q8_kv ? "q8_0" : "f16");
+    }
+    size_t dspark_vram_bytes() const { return dspark_ ? dspark_->vram_bytes() : 0; }   // also in total_vram_bytes()
+#endif
     size_t vision_vram_bytes() const {
         return vision_ ? vision_->device_bytes() + picture_slab_count_ * sizeof(float) : 0;
     }
@@ -1086,6 +1155,7 @@ public:
                             elems(MAX_PREFILL_CHUNK, cfg.n_ff) * sizeof(float));
     }
     void hc_before_restore(int pos) {
+        if (dspark_k_ > 0) throw std::logic_error("LFM3 host cache: a snapshot has no DSpark draft KV");
         cur_pos = 0;
         seq_had_picture_ = false;
         ensure_vmm_kv(pos);
@@ -1129,16 +1199,24 @@ public:
         if (out_drafted) *out_drafted = 0;
         if (out_accepted) *out_accepted = 0;
         if (max_new <= 0 || (json_engine_ && json_engine_->stopped())) return;
-        const int cap = std::min({lookup_draft_k_, max_new - 1, max_ctx - cur_pos - 1});
+        ProfStep step(*this, prof_decode_, 1);   // with the drafting; forward_chunk below then adds no step of its own
         int32_t batch[kVerifyChunkMax] = {cur_tok};
-        int nd = cap > 0 ? lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()),
-                                           cur_tok, cap, batch + 1) : 0;
+        int nd = 0;
+#ifdef B70_LFM3_HAS_DSPARK
+        const int dspark_cap = dspark_ ? std::min({dspark_k_, max_new - 1, max_ctx - cur_pos - 1}) : 0;
+        if (dspark_cap > 0) nd = draft_dspark(cur_tok, dspark_cap, batch + 1);
+        const bool dspark_early = nd < dspark_cap;   // p_min cut the block short
+#endif
+        const int cap = std::min({lookup_draft_k_, max_new - 1, max_ctx - cur_pos - 1});   // 0 with DSpark
+        if (cap > 0) nd = lookup_.propose(lookup_hist_.data(), int(lookup_hist_.size()), cur_tok, cap, batch + 1);
         if (nd == 0) {
             out_tokens.assign(1, forward_chunk(&cur_tok, 1, true));
+#ifdef B70_LFM3_HAS_DSPARK
+            if (dspark_cap > 0) note_dspark_step(0, 0, dspark_early);
+#endif
             return;
         }
         int32_t sampled[kVerifyChunkMax];
-        ProfStep step(*this, prof_decode_, 1);
         if (json_active()) {
             const auto plan = json_verify_plan(batch, nd + 1);
             if (!plan.rows()) {
@@ -1157,9 +1235,38 @@ public:
         step.tokens = committed;
         out_tokens.assign(sampled, sampled + committed);
         // At commit C the last DConv inputs occupy window[C .. C+DConv), even when C < DConv.
-        lfm3_detail::launch_commit_conv_states(dev->q, conv_states_, verify_windows_, conv_layers_,
-                                                d_conv(), cfg.n_embd, committed);
+        // Commit DSpark taps BEFORE mutating live ShortConv state so a nonfinite draft KV throw leaves conv_state intact.
+#ifdef B70_LFM3_HAS_DSPARK
+        bool dspark_committed = false;
+        if (dspark_) {
+            ProfScope prof(dev->q, prof_);
+            prof.span("dspark_commit");
+            try {
+                dspark_->commit_taps(dev->q, committed, cur_pos);
+            } catch (...) {
+                dspark_state_dirty_ = true;
+                throw;
+            }
+            dspark_committed = true;
+        }
+#endif
+        try {
+            lfm3_detail::launch_commit_conv_states(dev->q, conv_states_, verify_windows_, conv_layers_,
+                                                    d_conv(), cfg.n_embd, committed);
+        } catch (...) {
+#ifdef B70_LFM3_HAS_DSPARK
+            if (dspark_) dspark_state_dirty_ = true;
+#endif
+            throw;
+        }
+#ifdef B70_LFM3_HAS_DSPARK
+        commit_tokens(batch, committed, dspark_committed);
+#else
         commit_tokens(batch, committed);
+#endif
+#ifdef B70_LFM3_HAS_DSPARK
+        if (dspark_) note_dspark_step(nd, accepted, dspark_early);
+#endif
         if (out_drafted) *out_drafted = nd;
         if (out_accepted) *out_accepted = accepted;
     }
@@ -1179,7 +1286,60 @@ private:
             if (tokens[i] >= 0 && tokens[i] < cfg.vocab_size) lookup_hist_.push_back(tokens[i]);
     }
 
-    void commit_tokens(const int32_t* tokens, int n) {
+#ifdef B70_LFM3_HAS_DSPARK
+    // Returns 0..cap draft tokens. The queue is in order and the drafter works in its own buffers: d_x, d_norm and
+    // d_logits of the target stay as they are. Draft rows (at most 7) fit the by-value token path.
+    int draft_dspark(int32_t cur_tok, int cap, int32_t* drafts) {
+        ProfScope prof(dev->q, prof_);
+        prof.span("dspark_draft");
+        const auto embed = [this](sycl::queue&, const int32_t* ids, int M, float* dst) {
+            submit_token_embedding_into(ids, M, /*inline_tokens=*/true, dst);
+        };
+        // The drafter has applied its own output norm: only the target's head and its scale are left.
+        const auto head = [this](sycl::queue& q, const float* h, int M, float* logits) {
+            launch_gemm(q, lm_head.type, lm_head.ptr, h, logits, cfg.vocab_size, cfg.n_embd, M);
+            lfm3_detail::launch_scale(q, logits, elems(M, cfg.vocab_size), lm_head_scale);
+        };
+        const int nd = dspark_->draft_block(dev->q, cur_tok, cur_pos, cap, dspark_pmin_, embed, head, dspark_drafts_,
+                                            dspark_stats_on_ ? &dspark_confs_ : nullptr);
+        std::copy_n(dspark_drafts_.begin(), nd, drafts);
+        return nd;
+    }
+    // A finished step that asked for drafts. Steps without room for one (last token, full context) are not counted.
+    void note_dspark_step(int drafted, int accepted, bool early) {
+        if (!dspark_stats_on_) return;
+        ++dspark_req_.steps;
+        dspark_req_.drafted += uint64_t(drafted);
+        dspark_req_.accepted += uint64_t(accepted);
+        dspark_req_.early_stops += early;
+        for (int i = 0; i < drafted; ++i) dspark_req_.conf_sum += dspark_confs_[size_t(i)];
+    }
+    // B70_DSPARK_STATS=1: one line per request. al = tokens per step; avg_conf is over the verified drafts (nan: none).
+    void dspark_report() noexcept {
+        const auto r = std::exchange(dspark_req_, {});
+        if (!r.steps) return;
+        std::fprintf(stderr, "[DSPARK_STATS] steps=%llu drafted=%llu accepted=%llu al=%.4f early_stops=%llu avg_conf=%.4f\n",
+                     (unsigned long long)r.steps, (unsigned long long)r.drafted, (unsigned long long)r.accepted,
+                     double(r.accepted + r.steps) / double(r.steps), (unsigned long long)r.early_stops,
+                     r.drafted ? r.conf_sum / double(r.drafted) : std::numeric_limits<double>::quiet_NaN());
+    }
+#endif
+
+    void commit_tokens(const int32_t* tokens, int n, bool dspark_already_committed = false) {
+#ifdef B70_LFM3_HAS_DSPARK
+        if (dspark_ && !dspark_already_committed) {   // the first n captured rows enter the draft KV, the rejected ones are dropped
+            ProfScope prof(dev->q, prof_);
+            prof.span("dspark_commit");
+            try {
+                dspark_->commit_taps(dev->q, n, cur_pos);
+            } catch (...) {
+                dspark_state_dirty_ = true;
+                throw;
+            }
+        }
+#else
+        (void)dspark_already_committed;
+#endif
         if (lookup_draft_k_ > 0 && !in_prefill_) append_lookup_history(tokens, n);
         cur_pos += n;
         if (!seq_had_picture_) hc.on_tokens(1, tokens, n);
@@ -1196,6 +1356,12 @@ private:
         } else {
             validate_token_ids(tokens, M, cfg.vocab_size);
         }
+#ifdef B70_LFM3_HAS_DSPARK
+        if (dspark_state_dirty_)
+            throw std::logic_error("LFM3 DSpark state dirty after failed commit; reset() required");
+        // Drops the rows of a forward that never committed, and throws if the draft KV does not end at cur_pos.
+        if (dspark_) dspark_->commit_taps(dev->q, 0, cur_pos);
+#endif
         ensure_vmm_kv(cur_pos + M);
         if (q8p_banner_state_ < 0) print_q8p_banner();   // nobody has set a mode
         // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch.
@@ -1524,32 +1690,34 @@ private:
         }
     }
 
-    void submit_token_embedding(const int32_t* tokens, int M, bool inline_tokens) {
+    void submit_token_embedding(const int32_t* tokens, int M, bool inline_tokens) { submit_token_embedding_into(tokens, M, inline_tokens, d_x); }
+    // Target rows (dst = d_x) and DSpark draft rows share this lookup. d_tokens is used only without inline_tokens.
+    void submit_token_embedding_into(const int32_t* tokens, int M, bool inline_tokens, float* dst) {
 #ifndef B70_XE_LPG
         if (tok_embd.type == GGML_Q8_0_P) {
             const auto* w = static_cast<const uint8_t*>(tok_embd.ptr);
             if (inline_tokens) {
                 lfm3::q8p_moe::InlineIds8 few{};
                 std::copy_n(tokens, M, few.ids);
-                lfm3::q8p_moe::launch_embed_lookup_q8p(dev->q, w, nullptr, d_x, M, cfg.vocab_size, cfg.n_embd, few);
+                lfm3::q8p_moe::launch_embed_lookup_q8p(dev->q, w, nullptr, dst, M, cfg.vocab_size, cfg.n_embd, few);
                 return;
             }
             dev->q.memcpy(d_tokens, tokens, sizeof(int32_t) * static_cast<size_t>(M));
             dev->q.wait_and_throw();   // as below
-            lfm3::q8p_moe::launch_embed_lookup_q8p(dev->q, w, d_tokens, d_x, M, cfg.vocab_size, cfg.n_embd);
+            lfm3::q8p_moe::launch_embed_lookup_q8p(dev->q, w, d_tokens, dst, M, cfg.vocab_size, cfg.n_embd);
             return;
         }
 #endif
         if (inline_tokens) {
             InlineTokens8 captured{};
             std::copy_n(tokens, M, captured.ids);
-            launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, nullptr, d_x, M, cfg.n_embd, 1.0f, captured);
+            launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, nullptr, dst, M, cfg.n_embd, 1.0f, captured);
             return;
         }
         dev->q.memcpy(d_tokens, tokens, sizeof(int32_t) * static_cast<size_t>(M));
         // The caller may immediately reuse its pageable input, including after a no-logits chunk.
         dev->q.wait_and_throw();
-        launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, d_tokens, d_x, M, cfg.n_embd, 1.0f);
+        launch_embed_lookup(dev->q, tok_embd.type, tok_embd.ptr, d_tokens, dst, M, cfg.n_embd, 1.0f);
     }
 
     // verify_flags: bit 0 for verify rows, bit 1 (outer_verify) if verify mode was on before forward_rows.
@@ -1566,6 +1734,9 @@ private:
         const bool attn_hd64_fast = attn_hd64_fast_allowed(outer_verify) && !verifying;
 #endif
 
+#ifdef B70_LFM3_HAS_DSPARK
+        size_t tap = 0;   // next entry of target_layers(), which ascends
+#endif
         for (int l = 0; l < cfg.n_layers; ++l) {
             Layer& lw = layers[l];
             prof.span(lw.is_conv ? "shortconv" : "attention");   // with its norm and residual
@@ -1755,6 +1926,12 @@ private:
                 lfm3_detail::launch_post_norm_residual(dev->q, d_op, lw.sdown, lw.post_ffn_norm,
                                                        d_x, M, cfg.n_embd, cfg.rms_eps);
             }
+#ifdef B70_LFM3_HAS_DSPARK
+            if (dspark_ && tap < dspark_->target_layers().size() && l == dspark_->target_layers()[tap]) {
+                prof.span("dspark_tap");
+                dspark_->capture_tap(dev->q, int(tap++), d_x, M);
+            }
+#endif
         }
     }
 
@@ -1950,11 +2127,11 @@ private:
     lfm3::attn_hd64::Hd64EnvConfig attn_hd64_env_{};
 #endif
     // Whether head_dim 64 attention may leave the exact kernel; run_layers and hc_key() share it. Not in Lossless or under
-    // the verify mode of a caller. Not with prompt lookup either: its verify rows are exact, so serial steps have to be too.
+    // the verify mode of a caller. Not with prompt lookup or DSpark either: their verify rows are exact, so serial steps have to be too.
     bool attn_hd64_fast_allowed(bool outer_verify) const noexcept {
 #ifndef B70_XE_LPG
         return cfg.head_dim == lfm3::attn_hd64::kHd && attn_hd64_env_.enabled && quality_mode_ != QualityMode::Lossless &&
-               !outer_verify && lookup_draft_k_ == 0;
+               !outer_verify && lookup_draft_k_ == 0 && dspark_k_ == 0;
 #else
         (void)outer_verify;
         return false;
@@ -2046,6 +2223,7 @@ private:
     RuntimePromptLookup lookup_;
     int lookup_draft_k_ = 0;
     std::vector<int32_t> lookup_hist_;
+    int dspark_k_ = 0;   // DSpark draft depth; 0 without a drafter
     bool in_prefill_ = false;
     const bool inline_logits_embedding = [] {
         const char* env = std::getenv("B70_LFM3_INLINE_LOGITS_EMBED");
@@ -2059,6 +2237,19 @@ private:
     int vmm_slots = 0;
     int vmm_committed_pos = 0;
     bool vmm_healthy_ = true;
+#endif
+#ifdef B70_LFM3_HAS_DSPARK
+    // Declared after dev: the drafter frees its buffers through the live DeviceContext.
+    std::unique_ptr<Lfm3DsparkDrafter> dspark_;
+    float dspark_pmin_ = 0.0f;
+    bool dspark_stats_on_ = false;
+    bool dspark_state_dirty_ = false;
+    std::vector<int32_t> dspark_drafts_;
+    std::vector<float> dspark_confs_;
+    struct DsparkRequest {
+        uint64_t steps = 0, drafted = 0, accepted = 0, early_stops = 0;
+        double conf_sum = 0.0;
+    } dspark_req_;
 #endif
     DevWeight tok_embd, lm_head;
     float lm_head_scale = 1.0f;
