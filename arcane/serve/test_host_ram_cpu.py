@@ -18,8 +18,8 @@ if __package__:
     from . import host_ram as hr
     from . import residency as res
 else:
-    from arcane.serve import host_ram as hr
-    from arcane.serve import residency as res
+    import host_ram as hr
+    import residency as res
 
 
 BLOCK_SIZE_HEX = "80000000"  # 2 GiB per memory block
