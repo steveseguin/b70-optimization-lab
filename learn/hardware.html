@@ -68,7 +68,7 @@
     <a href="#fit">Memory and software</a>
     <a href="#cards">Compare hardware</a>
     <a href="#pcie">Check the PCIe path</a>
-    <a href="#scaling">One, two or four B70s</a>
+    <a href="#scaling">One or four B70s</a>
     <a href="#projected">Hardware projections</a>
   </aside>
   <article class="prose">
@@ -92,20 +92,19 @@
       <tr><th scope="row" data-label="Hardware">GB10 (DGX Spark)</th><td data-label="Memory">128 GB unified LPDDR5X</td><td data-label="Software">NVIDIA CUDA</td><td data-label="Evidence">Specifications only</td></tr>
     </tbody>
   </table></div>
-  <p>The <a href="../models/qwen38-27b-q4km-tp1-b70.html">one-B70 Qwen3.8-27B Q4_K_M recipe</a> measured 27.8 tok/s with llama.cpp and no speculation. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/boyter/arc-pro-b65-qwen38/README.md">Boyter reported about 22 tok/s on a B65</a> without MTP. The B65 report lacks the exact checkpoint, prompts and timing window. The <a href="assets/hw-b65-b70.svg">archived chart</a> shows those observations side by side, but they cannot establish a hardware speed ratio.</p>
+  <p>There is no fair side-by-side test yet. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/community/field-reports/boyter/arc-pro-b65-qwen38/README.md">Boyter reported about 22 tok/s on a B65</a> for Qwen3.8-27B without a draft, but the exact files and prompts are missing. Arcane is built for the B70. The B60, B50, B580 and B570 need an <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/intel-gpu-support-matrix.md">experimental source build</a>.</p>
 
   <h2 id="pcie">Check the path between cards</h2>
   <p>Tensor parallelism splits work across cards that repeatedly exchange results. Check the motherboard’s lane allocation with all slots occupied. On the lab’s B70s, the GPU endpoint showed <code>2.5 GT/s x1</code> for an internal hop. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/pcie-topology-and-llm-inference.md">upstream switch and root port</a> showed the actual host connection.</p>
   <p>Before you run Arcane, verify <a href="runtimes.html#rebar">Resizable BAR</a> for each card and check the worker log for <a href="runtimes.html#p2p">direct Level Zero peer access</a>. In automatic mode the runtime can fall back to transfers through host memory.</p>
 
   <h2 id="scaling">What did another B70 change?</h2>
-  <p><strong>Qwen4-35B-A3B XeBit4 with DFlash-2</strong>, one user, Lossless mode. <a href="../downloads.html#release-results">Arcane v2.0 test</a></p>
+  <p><strong>Qwen4-35B-A3B XeBit4 with DFlash-2</strong>, one user, Lossless mode, six prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Test details</a></p>
   <div class="metrics">
-    <div class="metric"><b>313.1</b><span>1× B70 · decode tok/s</span></div>
-    <div class="metric"><b>414.0</b><span>2× B70 · decode tok/s</span></div>
-    <div class="metric"><b>473.1</b><span>4× B70 · decode tok/s</span></div>
+    <div class="metric"><b>267.3</b><span>1× B70 · decode tok/s</span></div>
+    <div class="metric"><b>428.8</b><span>4× B70 · decode tok/s</span></div>
   </div>
-  <p>Four cards wrote about 1.5 times as fast as one, not four times. Extra cards help more when you need the memory or have <a href="multi-user.html#slots">several users</a>.</p>
+  <p>Four cards wrote about 1.6 times as fast as one, not four times. Extra cards help more when you need the memory or have <a href="multi-user.html#slots">several users</a>.</p>
 
   <h2 id="projected">Compare projected performance</h2>
   <p><strong>Projected, not measured.</strong> The <a href="https://mlbottleneck.com/">ML Bottleneck</a> planner uses hardware specifications, model architecture and runtime assumptions to estimate performance. Some of the lab’s B70 results helped calibrate it. Use the estimates to decide what to test.</p>

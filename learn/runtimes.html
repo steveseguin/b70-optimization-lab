@@ -72,7 +72,7 @@
   <article class="prose">
   <h2 id="choice">Which one should you use?</h2>
   <ul>
-    <li><strong>Arcane</strong> for the newest models on Intel Xe2 cards like the B70. The <a href="../downloads.html">download</a> includes the Intel libraries, so you only need the GPU driver and a model.</li>
+    <li><strong>Arcane</strong> for the newest models on the Intel Arc Pro B70. The <a href="../downloads.html">download</a> includes the Intel libraries, so you only need the GPU driver and a model.</li>
     <li><strong>llama.cpp</strong> or <strong>vLLM</strong> to repeat one of our <a href="../guides.html">older recipes</a>. Use the exact version the recipe names, because the same model name can hide different weights and settings.</li>
   </ul>
   <p>Not sure if Arcane can load your file? Check the <a href="models.html">model guide</a>.</p>
@@ -104,7 +104,7 @@ done</code></pre>
 
   <h3 id="p2p">2. See which path Arcane used</h3>
   <p>Start Qwen4 on two cards. Drafting, vision and the prompt cache are off here, to keep the test simple.</p>
-  <pre class="command"><code>b70 pull qwen4-35b-a3b --no-engine
+  <pre class="command"><code>b70 pull qwen4-35b-a3b
 B70_HOST_CACHE=0 b70 serve qwen4-35b-a3b --cards 0,1 --slots 1 \
   --quality lossless --no-drafter --no-vision --p2p auto --port 8001</code></pre>
   <p>Then look in the log from another terminal:</p>

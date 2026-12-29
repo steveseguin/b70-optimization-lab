@@ -74,7 +74,7 @@
   <p>Attention layers compute keys and values for each new token. A query uses the keys to find relevant earlier positions, then combines their values. Keeping those tensors on the GPU saves the work of recomputing them at every step.</p>
   <p>Model weights are shared across requests. Each independent conversation has its own history. Both a longer prompt and <a href="multi-user.html">more active conversations</a> can increase the memory needed for KV.</p>
 
-  <h2 id="paging">Hardware MMU and 2 MiB VMM pages</h2>
+  <h2 id="paging">Memory grows in 2 MiB pages</h2>
   <p>On supported paths, Arcane’s <strong>VMM paged KV</strong> reserves a contiguous range of virtual addresses for the cache. Level Zero maps physical GPU memory in 2 MiB pages as the sequence grows. The hardware memory management unit (MMU) translates the addresses when the kernel reads them.</p>
   <p>That lets a kernel see a continuous array even when the underlying memory arrives in pieces. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/include/runtime/xe2_vmm_kv.hpp">allocator</a> checks available memory as it maps pages. A long <a href="context-length.html">configured window</a> can still run out of space as you fill it.</p>
   <aside class="callout key"><strong class="tag">Three independent choices</strong>
@@ -88,10 +88,11 @@
     <tbody>
       <tr><td>FP16 or BF16</td><td>Full 16-bit storage. Match the reference runtime’s format.</td></tr>
       <tr><td>Q8_0</td><td>Quantized blocks with scale data. Conversion can add work and rounding can change the next token.</td></tr>
+      <tr><td>FP4</td><td>Only for DeepSeek V4.1 with <code>--kv fp4</code>, in Balanced or Speed. 3.6 times smaller than FP16, and lossy.</td></tr>
       <tr><td>FP8</td><td>Eight-bit floating point. This also changes precision and requires its own quality checks.</td></tr>
     </tbody>
   </table></div>
-  <p>In the <a href="../downloads.html#release-results">Arcane v2.0 test</a>, Balanced used Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. Inkling kept FP16 KV and changed other calculations instead. <strong>Balanced and Speed can both change answers.</strong> Check <code>mode</code> and <code>kv</code> at <code>/health</code>.</p>
+  <p>Balanced uses Q8_0 KV on Qwen4, Qwen3.8 and Gemma 4. DeepSeek V4.1, Muse Glimmer and one-chat Inkling keep FP16 KV and change other calculations instead. On Muse, <code>--kv q8_0</code> turns on 8-bit KV. <strong>Balanced and Speed can both change answers.</strong> Check <code>mode</code> and <code>kv</code> at <code>/health</code>.</p>
 
   <h2 id="budget">If the next turn no longer fits</h2>
   <p>Try fewer slots, a shorter history or a supported split across GPUs. Compare the resulting output with the original task. If you change weight formats, treat the new checkpoint as a separate model. Recheck quality before measuring throughput.</p>
@@ -101,7 +102,7 @@
 <section class="related">
   <h2>Keep reading</h2>
   <div class="related-grid">
-      <a href="context-length.html"><b>Context length →</b><span>Tell a configured window from a filled prompt and read the 128K chart.</span></a>
+      <a href="context-length.html"><b>Context length →</b><span>Tell a configured window from a filled prompt and see speeds up to 262K tokens.</span></a>
       <a href="multi-user.html"><b>Serving multiple users →</b><span>Compare one person’s wait with the total work a batch can finish.</span></a>
       <a href="quantization-and-speed.html"><b>Weight formats →</b><span>Compare XeBit4, GGUF and ternary weights without mixing up size, speed and quality.</span></a>
   </div>

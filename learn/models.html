@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Which model fits your job? — neural.download</title>
-<meta name="description" content="Choose among the 20 model families that Arcane reads. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
+<meta name="description" content="Choose among the model families that Arcane reads. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/models.html">
 <meta property="og:title" content="Which model fits your job? — neural.download">
-<meta property="og:description" content="Choose among the 20 model families that Arcane reads. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
+<meta property="og:description" content="Choose among the model families that Arcane reads. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/models.html">
 <meta name="twitter:title" content="Which model fits your job? — neural.download">
-<meta name="twitter:description" content="Choose among the 20 model families that Arcane reads. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
+<meta name="twitter:description" content="Choose among the model families that Arcane reads. Compare dense and MoE models, estimate VRAM and read image, video and audio results.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","name":"Which model fits your job?","description":"Choose among the 20 model families that Arcane reads. Compare dense and MoE models, estimate VRAM and read image, video and audio results.","url":"https://neural.download/learn/models.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Which model fits your job?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"TechArticle","name":"Which model fits your job?","description":"Choose among the model families that Arcane reads. Compare dense and MoE models, estimate VRAM and read image, video and audio results.","url":"https://neural.download/learn/models.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Which model fits your job?","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Which model fits your job?","item":"https://neural.download/learn/models.html"}]}
@@ -86,25 +86,29 @@
   <div class="scroller" role="region" aria-label="Selected Arcane model families" tabindex="0"><table class="data">
     <thead><tr><th scope="col">Family</th><th scope="col">Draft choice</th><th scope="col">Input to check</th></tr></thead>
     <tbody>
-      <tr><td>Qwen4-35B-A3B</td><td>DFlash-2 with DDTree or block 40 MTP</td><td>Images and native video with a projector</td></tr>
+      <tr><td>Qwen4-35B-A3B</td><td>DFlash-2 with DDTree or built-in MTP</td><td>Images and native video with a projector</td></tr>
       <tr><td>Qwen3.5, 3.6, 3.8 and Ornith</td><td>Compatible embedded or external MTP</td><td>Images and video on supported variants</td></tr>
-      <tr><td>Inkling-2-Mini</td><td>DFlash-2 on one slot</td><td>Images on one slot, text in wide mode</td></tr>
+      <tr><td>Inkling-2-Mini</td><td>DFlash-2 on one slot</td><td>Images on one slot, text only with several slots</td></tr>
       <tr><td>Gemma 4</td><td>Matching assistant MTP</td><td>12B image projector</td></tr>
       <tr><td>GLM-4.7-Flash, DeepSeek-Coder-V2-Lite</td><td>PromptLookup</td><td>Single-slot text</td></tr>
-      <tr><td>LFM family</td><td>PromptLookup</td><td>LFM2-VL for still images</td></tr>
+      <tr><td>Muse Glimmer 1.5</td><td>DFlash-2</td><td>Images on one slot</td></tr>
+      <tr><td>DeepSeek V4.1 Flash 1214</td><td>DSpark</td><td>Text only, best on six cards</td></tr>
+      <tr><td>NemoChonk Nano 95B</td><td>MTP</td><td>Text only, on the engine itself</td></tr>
+      <tr><td>MiniMax-H3 and LTX 2.5</td><td>None</td><td>These make <a href="../downloads.html#native-video">video</a></td></tr>
+      <tr><td>LFM family</td><td>PromptLookup. LFM2.5 24B-A2B can also use DSpark on the engine</td><td>LFM2-VL for still images</td></tr>
     </tbody>
   </table></div>
   <p>For other families, see the <a href="../models/">model library</a>. A recipe may use another runtime. Verify the weight format and software before comparing results.</p>
 
   <h2 id="multimodal">Vision, video and audio</h2>
   <p><strong>Still images.</strong> A vision transformer encodes the picture. A matching projector maps it into the language model’s input. A text-only model can instead use a helper that supplies a caption or extracted text. Try the <a href="../guides.html#multimodal">multimodal cookbook</a> and check the worker’s capabilities at <code>/health</code>.</p>
-  <p>In one test, Qwen4 on two cards read the text in a 512 × 512 picture correctly. <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Raw data (JSON)</a></p>
+  <p>In our newest picture test, Qwen4 on two cards read the text in a 512 × 512 picture correctly, in Lossless mode. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-20-multi-model-vision-benchmark.md">Test details</a></p>
   <div class="metrics">
-    <div class="metric"><b>40 ms</b><span>Cold image encoding</span></div>
-    <div class="metric"><b>87.7 ms</b><span>Prefill to first token</span></div>
-    <div class="metric"><b>158.8 ms</b><span>Reply generation</span></div>
+    <div class="metric"><b>46 ms</b><span>To take in the picture</span></div>
+    <div class="metric"><b>144 ms</b><span>To the first word</span></div>
+    <div class="metric"><b>461</b><span>Reply speed · tok/s</span></div>
   </div>
-  <p><strong>Video.</strong> Supported Qwen models read frames in order. In a four-frame test, that used half as many picture tokens as separate stills, but the model got the order of events wrong. Check the answers.</p>
+  <p><strong>Video.</strong> Supported Qwen models read frames in order. In a four-frame test, that used half as many picture tokens as separate stills, and Qwen4 and Ornith got the order of events right. The small Qwen3.5 4B did not, so check the answers.</p>
   <p><strong>Audio.</strong> A speech helper turns sound into text for the model. A 12-second clip took about half a second. See <a href="../guides.html#audio">audio setup</a>.</p>
   </article>
 </div>
