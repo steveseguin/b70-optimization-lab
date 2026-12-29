@@ -2855,6 +2855,12 @@ def _non_greedy_params(req: dict[str, Any]) -> list[str]:
             continue
         if type(value) not in (int, float):
             raise ChatRequestError(f"{name} must be a number")
+        try:
+            finite = math.isfinite(value)
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise ChatRequestError(f"{name} must be a finite number")
         if compare(value, neutral):
             requested.append(name)
     if requested and req.get("seed") is not None:
@@ -5362,7 +5368,7 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel")
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv")
 
 _PREFIX_CACHE_DEFAULT_BYTES = 536870912
 
@@ -5618,6 +5624,7 @@ class EngineWorker:
         self._tx_seq = 0
         self._active_tx = None
         self.supports_cancel = False
+        self.supports_fork_kv = False
         self.arch = "llama"
         self.ctx = ctx
         self.has_native_ctx = False
@@ -5707,6 +5714,7 @@ class EngineWorker:
                 self.supports_json_schema = self.capabilities.get("json_schema") == "1"
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
+                self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 reported_wide_mtp = None
@@ -6476,6 +6484,47 @@ class EngineWorker:
             _check_request_error(reply)
             raise WorkerError(f"Unexpected slot-sampling reply: {reply!r}")
 
+    def fork_slot_kv(self, src_slot: int, n_pos: int, dst_slots: list[int]) -> float:
+        """FK: copy KV [0, n_pos) of src_slot into each destination wide slot. Returns engine ms."""
+        if type(src_slot) is not int or src_slot < 0:
+            raise ValueError("src_slot must be a non-negative integer")
+        if type(n_pos) is not int or n_pos < 1:
+            raise ValueError("n_pos must be a positive integer")
+        if not isinstance(dst_slots, (list, tuple)) or not 1 <= len(dst_slots) <= 16:
+            raise ValueError("dst_slots must contain 1..16 destination slots")
+        dst_list = list(dst_slots)
+        if any(type(d) is not int or d < 0 for d in dst_list):
+            raise ValueError("destination slots must be non-negative integers")
+        slots = getattr(self, "slots", 0) or 0
+        if slots > 0 and (src_slot >= slots or any(d >= slots for d in dst_list)):
+            raise ValueError("src_slot and destination slots must be within worker slot bounds")
+        ctx = getattr(self, "ctx", 0) or 0
+        if ctx > 0 and n_pos > ctx:
+            raise ValueError("n_pos must not exceed worker context length")
+        if any(d == src_slot for d in dst_list):
+            raise ValueError("destination slots must differ from src_slot")
+        if len(set(dst_list)) != len(dst_list):
+            raise ValueError("destination slots must be unique")
+        dst_csv = ",".join(str(d) for d in dst_list)
+        try:
+            reply = _exchange_line(self, f"FK {src_slot} {n_pos} {dst_csv}\n".encode("ascii")).strip()
+        except ChatRequestError as exc:
+            raise WorkerError(str(exc)) from exc
+        fields = reply.split()
+        if len(fields) != 4 or fields[0] != b"@@FKOK":
+            raise WorkerError(f"Unexpected fork-KV reply: {reply!r}")
+        if not fields[1].isdigit() or not fields[2].isdigit():
+            raise WorkerError(f"Malformed fork-KV reply: {reply!r}")
+        try:
+            n_dst = int(fields[1])
+            n_pos_out = int(fields[2])
+            elapsed_ms = float(fields[3])
+        except ValueError as exc:
+            raise WorkerError(f"Malformed fork-KV reply: {reply!r}") from exc
+        if n_dst != len(dst_list) or n_pos_out != n_pos or not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+            raise WorkerError(f"Invalid fork-KV reply: {reply!r}")
+        return elapsed_ms
+
     def wide_mtp_step(self, entries: list[tuple[int, int, int, int]]) -> list[list[int]]:
         if not entries:
             return []
@@ -7121,6 +7170,9 @@ class _StreamCancel(threading.Event):
         self.disconnected = True
         self.set()
 
+    def is_closing(self) -> bool:
+        return bool(getattr(self.server, "closing_clients", False))
+
     def watch_speech(self, upstream: socket.socket) -> None:
         # The helper can be silent between sentences. Wake the blocking read
         # without waiting for another PCM chunk or draining the rest.
@@ -7139,6 +7191,56 @@ class _QueueCancel(_StreamCancel):
         if not super().is_set():
             self.poll_client()
         return super().is_set()
+
+
+class _LinkedCancel:
+    """Child cancel event view: parent cancellation propagates, child set() stays local."""
+
+    def __init__(self, child: threading.Event, parent: threading.Event) -> None:
+        self.child = child
+        self.parent = parent
+        self._next_poll = 0.0
+        self._owner_thread = threading.get_ident()
+
+    def is_set(self) -> bool:
+        if self.child.is_set():
+            return True
+        # Poll sockets only on the HTTP thread that owns this cancel view;
+        # the scheduler thread checks is_set() and must not peek HTTP sockets
+        # or advance the owner's poll throttle.
+        if (isinstance(self.parent, _StreamCancel)
+                and threading.get_ident() == self._owner_thread):
+            now = time.monotonic()
+            if now >= self._next_poll:
+                self._next_poll = now + 0.05
+                self.parent.poll_client()
+        if self.parent.is_set():
+            self.child.set()
+            return True
+        return self.child.is_set()
+
+    def set(self) -> None:
+        self.child.set()
+
+
+@dataclass(eq=False)
+class _ForkFanoutJob:
+    """Exclusive shared-prefix KV fork + lockstep WN translation job run on the scheduler thread."""
+
+    prefix_ids: list[int]
+    suffix_ids: list[list[int]]
+    langs: list[str]
+    max_tokens: int = 128
+    stop_ids: set[int] = field(default_factory=set)
+    stop_strings: list[str] = field(default_factory=list)
+    piece_bytes: Callable[[int], bytes] | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    out_queue: "queue.Queue[Any]" = field(default_factory=queue.Queue)
+    done: threading.Event = field(default_factory=threading.Event)
+    max_ctx: int = 0
+    total_gen: int = 0
+    stop_check: Callable[[], bool] | None = None
+    cancelled: bool = False
 
 
 @dataclass(eq=False)
@@ -7188,6 +7290,8 @@ class ContinuousBatchScheduler:
         self._pack_slots = (getattr(worker, "arch", None) == "qwen4exp"
                             and os.environ.get("B70_WIDE_PACK_SLOTS") == "1")
         self._active: dict[int, _BatchRequest] = {}
+        self._fork_jobs: collections.deque[_ForkFanoutJob] = collections.deque()
+        self._fork_yield_normal = False
         self._stopped = False
         # Wave-14A (#128): engine capabilities for masked W (WN) and one-slot prompt chunks (WC).
         caps = getattr(worker, "capabilities", None) or {}
@@ -7321,6 +7425,34 @@ class ContinuousBatchScheduler:
             self._cond.notify_all()
         return req
 
+    _FORK_MAX_DST = 16
+    _FORK_PREFILL_CHUNK = 256
+
+    def submit_fork_fanout(self, job: _ForkFanoutJob) -> _ForkFanoutJob:
+        """Run an exclusive shared-prefix fork fan-out on the scheduler thread.
+
+        Starts only after all active wide requests drain, so WC/FK/WN own slots 0..N-1
+        without an R reset and never overlap other clients' wide steps.
+        """
+        with self._cond:
+            if self._stopped:
+                self._fail_fork_job_locked(job, WorkerUnavailable("Continuous batch scheduler is stopped"))
+                return job
+            self._fork_jobs.append(job)
+            self._cond.notify_all()
+        return job
+
+    @staticmethod
+    def _fail_fork_job_locked(job: _ForkFanoutJob, exc: Exception) -> None:
+        job.cancelled = True
+        try:
+            job.out_queue.put({"lang": None, "delta": "", "done": True, "finish_reason": "error", "error": exc})
+            job.out_queue.put(None)
+        except Exception:
+            pass
+        finally:
+            job.done.set()
+
     def generate_with_reason(
         self,
         prompt_ids: list[int],
@@ -7419,6 +7551,7 @@ class ContinuousBatchScheduler:
     def _run_loop(self) -> None:
         while True:
             single = None
+            fork_job = None
             # 1. Reap any cancelled active slots before building the batch
             for s in list(self._active.keys()):
                 if self._active[s].cancel_event.is_set():
@@ -7426,7 +7559,7 @@ class ContinuousBatchScheduler:
 
             # 2. Wait for work when idle and admit waiting requests into any free slots
             with self._cond:
-                while not self._active and not self._waiting and not self._stopped:
+                while not self._active and not self._waiting and not self._fork_jobs and not self._stopped:
                     self.active_count = 0
                     self.waiting_count = 0
                     self._cond.wait(timeout=0.5)
@@ -7438,40 +7571,59 @@ class ContinuousBatchScheduler:
                     for req in self._active.values():
                         req.out_queue.put(("err", WorkerUnavailable("Server shutting down")))
                     self._active.clear()
+                    while self._fork_jobs:
+                        self._fail_fork_job_locked(
+                            self._fork_jobs.popleft(), WorkerUnavailable("Server shutting down"))
                     self.active_count = 0
                     self.waiting_count = 0
                     return
 
-                while self._free_slots and self._waiting:
-                    # J and S address the whole engine and only F accepts picture
-                    # tokens. Drain all W/WM slots before an exclusive R/F/G.
-                    if self._waiting[0].requires_f:
-                        if not self._active:
-                            single = self._waiting.popleft()
-                        break
-                    req = self._next_waiting()
-                    if req.cancel_event.is_set():
-                        self._notify_cancelled(req)
-                        continue
-                    if self._pack_slots:
-                        slot = min(self._free_slots)
-                        self._free_slots.remove(slot)
-                    else:
-                        slot = self._free_slots.popleft()
-                    req.slot = slot
-                    req.pos = 0
-                    req.prompt_idx = 0
-                    req.cur_tok = -1
-                    req.gen_count = 0
-                    req.phase = "prefill"
-                    self._active[slot] = req
+                # Exclusive barrier with a bounded turn for queued normal requests: one fork
+                # fan-out is never allowed to starve _waiting under a continuous fork stream.
+                serve_normal = (bool(self._waiting) and bool(self._free_slots)
+                                and (not self._fork_jobs or self._fork_yield_normal))
+                if self._fork_jobs and not self._active and not serve_normal:
+                    fork_job = self._fork_jobs.popleft()
+                    self._fork_yield_normal = True
+                elif not self._fork_jobs or serve_normal:
+                    admitted = False
+                    while self._free_slots and self._waiting:
+                        # J and S address the whole engine and only F accepts picture
+                        # tokens. Drain all W/WM slots before an exclusive R/F/G.
+                        if self._waiting[0].requires_f:
+                            if not self._active:
+                                single = self._waiting.popleft()
+                                admitted = True
+                            break
+                        req = self._next_waiting()
+                        if req.cancel_event.is_set():
+                            self._notify_cancelled(req)
+                            continue
+                        if self._pack_slots:
+                            slot = min(self._free_slots)
+                            self._free_slots.remove(slot)
+                        else:
+                            slot = self._free_slots.popleft()
+                        req.slot = slot
+                        req.pos = 0
+                        req.prompt_idx = 0
+                        req.cur_tok = -1
+                        req.gen_count = 0
+                        req.phase = "prefill"
+                        self._active[slot] = req
+                        admitted = True
+                    if admitted:
+                        self._fork_yield_normal = False
 
                 self._cond.notify_all()
-                self.active_count = len(self._active) + int(single is not None)
+                self.active_count = len(self._active) + int(single is not None) + int(fork_job is not None)
                 self.waiting_count = len(self._waiting)
 
             if single is not None:
                 self._run_single(single)
+                continue
+            if fork_job is not None:
+                self._run_fork_fanout(fork_job)
                 continue
             if not self._active:
                 continue
@@ -7603,6 +7755,216 @@ class ContinuousBatchScheduler:
             # peers have already drained, so recovery cannot erase their KV.
             self._recover_worker()
             req.out_queue.put(("err", exc))
+
+    def _run_fork_fanout(self, job: _ForkFanoutJob) -> None:
+        """Scheduler-thread body of an exclusive fork fan-out (slots 0..N-1)."""
+        cancel = getattr(job, "cancel_event", None)
+        out = getattr(job, "out_queue", None)
+        gen_count: list[int] = []
+
+        def safe_out(item: Any) -> None:
+            if out is None:
+                return
+            try:
+                out.put(item)
+            except Exception:
+                pass
+
+        def cancelled() -> bool:
+            if self._stopped or (cancel is not None and cancel.is_set()):
+                return True
+            stop_check = getattr(job, "stop_check", None)
+            if stop_check is not None and stop_check():
+                return True
+            if isinstance(cancel, _StreamCancel):
+                cancel.poll_client()
+                return cancel.is_set()
+            return False
+
+        def stop_cancelled() -> None:
+            job.cancelled = True
+
+        worker_touched = False
+        try:
+            max_tokens = max(1, int(job.max_tokens))
+            stop_ids = set(getattr(job, "stop_ids", ()) or ())
+            stop_strings = list(getattr(job, "stop_strings", ()) or ())
+            langs = list(job.langs)
+            suf_ids = [list(s) for s in job.suffix_ids]
+            prefix_ids = list(job.prefix_ids)
+            n = len(suf_ids)
+            if (not prefix_ids or n < 1 or n != len(langs) or n > self.max_slots
+                    or any(not s for s in suf_ids)):
+                raise ValueError("Invalid fork fan-out prefix, suffixes or language count")
+            gen_count = [0] * n
+
+            job_ctx = int(getattr(job, "max_ctx", 0) or 0)
+            worker_ctx = int(getattr(self.worker, "ctx", 0) or 0)
+            max_ctx = (min(job_ctx, worker_ctx) if job_ctx > 0 and worker_ctx > 0
+                       else (job_ctx or worker_ctx))
+            if max_ctx and len(prefix_ids) >= max_ctx:
+                raise ContextLengthExceeded("Shared prefix leaves no context room in this replica")
+            if max_ctx and any(len(prefix_ids) + len(s) >= max_ctx for s in suf_ids):
+                raise ContextLengthExceeded("Translation suffix leaves no context room in this replica")
+            # Same output budget as _generation_room: each generated token must fit below max_ctx.
+            gen_budget = [
+                min(max_tokens, max_ctx - (len(prefix_ids) + len(s))) if max_ctx else max_tokens
+                for s in suf_ids
+            ]
+
+            suf_pos = [0] * n
+            kv_pos = [len(prefix_ids)] * n
+            in_suffix = [True] * n
+            pending_tok: list[int | None] = [None] * n
+            done = [False] * n
+            decoders = [Utf8StreamDecoder() for _ in range(n)]
+            matchers = [_StopStrings(stop_strings) if stop_strings else None for _ in range(n)]
+
+            def emit_delta(i: int, text: str) -> None:
+                if text:
+                    safe_out({"lang": langs[i], "delta": text, "done": False, "finish_reason": None})
+
+            def finish(i: int, reason: str, extra_bytes: bytes = b"") -> None:
+                if done[i]:
+                    return
+                done[i] = True
+                dec = decoders[i]
+                tail = (dec.push(extra_bytes) if extra_bytes else "") + dec.flush()
+                if tail:
+                    safe_out({"lang": langs[i], "delta": tail, "done": False, "finish_reason": None})
+                safe_out({"lang": langs[i], "delta": "", "done": True, "finish_reason": reason})
+
+            def matcher_pending(i: int) -> bytes:
+                m = matchers[i]
+                if m is None or not m.pending:
+                    return b""
+                pending = m.pending
+                m.pending = b""
+                return pending
+
+            def consume_generated(i: int, next_tok: int) -> None:
+                pending_tok[i] = next_tok
+                if next_tok in stop_ids:
+                    finish(i, "stop", matcher_pending(i))
+                    return
+                gen_count[i] += 1
+                raw = piece_bytes(next_tok)
+                matcher = matchers[i]
+                visible = matcher.push(raw) if matcher is not None else raw
+                emit_delta(i, decoders[i].push(visible))
+                if matcher is not None and matcher.matched:
+                    finish(i, "stop")
+                elif gen_count[i] >= gen_budget[i] or (max_ctx and kv_pos[i] >= max_ctx):
+                    finish(i, "length", matcher_pending(i))
+
+            if cancelled():
+                stop_cancelled()
+                return
+
+            # Clear engine-wide J/S state before WC/FK/WN, and acknowledged per-slot WS before wide steps.
+            if (getattr(self.worker, "ready", True) and not getattr(self.worker, "broken", False)
+                    and (getattr(self.worker, "_sampling_active", False)
+                         or getattr(self.worker, "_json_active", False))):
+                worker_touched = True
+                self._reset_worker()
+            if (self._wide_sampling and getattr(self.worker, "ready", True)
+                    and not getattr(self.worker, "broken", False)):
+                for slot, params in list(self.slot_last_ws.items()):
+                    if params is not None and not cancelled():
+                        worker_touched = True
+                        self.worker.wide_set_sampling(slot, None)
+                        self.slot_last_ws.pop(slot, None)
+
+            if cancelled():
+                stop_cancelled()
+                return
+            if not getattr(self.worker, "ready", True) or getattr(self.worker, "broken", False):
+                raise WorkerUnavailable("Wide worker is not ready for fork fan-out")
+            piece_bytes = getattr(job, "piece_bytes", None)
+            if piece_bytes is None:
+                pieces = self.worker.load_vocab_pieces()
+                piece_bytes = lambda tid: pieces[tid] if 0 <= tid < len(pieces) else b""
+
+            # 1. Feed shared prefix once into slot 0 via <=256-token WC slices (need=0).
+            pos0 = 0
+            plen = len(prefix_ids)
+            while pos0 < plen:
+                if cancelled():
+                    stop_cancelled()
+                    return
+                chunk = prefix_ids[pos0:pos0 + self._FORK_PREFILL_CHUNK]
+                worker_touched = True
+                self.worker.wide_chunk_step(0, pos0, chunk, False)
+                pos0 += len(chunk)
+                if max_ctx and pos0 >= max_ctx and pos0 < plen:
+                    raise ContextLengthExceeded("Shared prefix exceeds worker context")
+
+            # 2. Fork slot 0's KV into slots 1..N-1 in batches of at most 16 destinations.
+            if n > 1:
+                dst_all = list(range(1, n))
+                for start in range(0, len(dst_all), self._FORK_MAX_DST):
+                    if cancelled():
+                        stop_cancelled()
+                        return
+                    worker_touched = True
+                    self.worker.fork_slot_kv(0, len(prefix_ids), dst_all[start:start + self._FORK_MAX_DST])
+
+            # 3. Lockstep WN suffix-feed + decode.
+            while not all(done):
+                if cancelled():
+                    stop_cancelled()
+                    break
+                entries: list[tuple[int, int, int, int]] = []
+                live: list[int] = []
+                for s in range(n):
+                    if done[s]:
+                        continue
+                    if max_ctx and kv_pos[s] >= max_ctx:
+                        finish(s, "length", matcher_pending(s))
+                        continue
+                    if in_suffix[s]:
+                        tok = suf_ids[s][suf_pos[s]]
+                        need = 1 if suf_pos[s] == len(suf_ids[s]) - 1 else 0
+                    else:
+                        tok = pending_tok[s]
+                        need = 1
+                    entries.append((s, kv_pos[s], int(tok), need))
+                    live.append(s)
+                if not live:
+                    break
+                worker_touched = True
+                toks = self.worker.wide_step_masked(entries)
+                if cancelled():
+                    stop_cancelled()
+                    break
+                if len(toks) != len(live):
+                    raise WorkerError(f"Wide fan-out reply length {len(toks)} != live slots {len(live)}")
+                for s, next_tok in zip(live, toks):
+                    if done[s]:
+                        continue
+                    if in_suffix[s]:
+                        suf_pos[s] += 1
+                        kv_pos[s] += 1
+                        if suf_pos[s] < len(suf_ids[s]):
+                            if max_ctx and kv_pos[s] >= max_ctx:
+                                finish(s, "length", matcher_pending(s))
+                            continue
+                        in_suffix[s] = False
+                    else:
+                        kv_pos[s] += 1
+                    consume_generated(s, next_tok)
+        except concurrent.futures.CancelledError:
+            stop_cancelled()
+        except Exception as exc:
+            if worker_touched:
+                self._recover_worker()
+            safe_out({"lang": None, "delta": "", "done": True, "finish_reason": "error", "error": exc})
+        finally:
+            try:
+                job.total_gen = getattr(job, "total_gen", 0) + sum(gen_count)
+            finally:
+                safe_out(None)
+                job.done.set()
 
     def _step(self, batch: list[_BatchRequest], use_mtp: bool) -> None:
         args = [(req.slot, req.pos, req.prompt_ids[req.prompt_idx] if req.phase == "prefill" else req.cur_tok)
@@ -10202,7 +10564,7 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
 
 _GENERATION_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages",
-    "/api/chat", "/api/generate",
+    "/api/chat", "/api/generate", "/v1/translate/live",
 })
 
 
@@ -10289,6 +10651,7 @@ class ThreadingHTTPServer(_ThreadingHTTPServer):
 _VIDEO_GENERATION_LOCK = threading.Lock()
 _VIDEO_TERM_GRACE_SECONDS = 10.0
 _VIDEO_BODY_MAX_BYTES = 4 * 1024 * 1024
+_TRANSLATE_BODY_MAX_BYTES = 4 * 1024 * 1024
 _VIDEO_ALLOWED_FIELDS = frozenset({
     "tokens", "tokens_file", "prompt", "model", "width", "height", "frames", "fps", "seed",
     "devices", "cards", "steps", "duet", "out", "output", "output_prefix",
@@ -10902,6 +11265,7 @@ def make_http_handler(
                 if live_route:
                     allowed += ", X-Turn-Id, X-Audio-Language"
                 exposed = ("X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                           "X-Arcane-Warning, X-Arcane-Lane, X-Arcane-Model, "
                            "X-Arcane-Audio-Sample-Rate, X-Arcane-Audio-Channels, "
                            "X-Arcane-Audio-Sample-Format, X-Arcane-Audio-Voice, X-Arcane-Audio-Backend"
                            + (", Retry-After" if admission or live_route
@@ -11553,7 +11917,448 @@ def make_http_handler(
                         os.unlink(tmp_tokens)
                 _VIDEO_GENERATION_LOCK.release()
 
+        def _translate_live(self) -> None:
+            path = "/v1/translate/live"
+            extra_hdrs: dict[str, str] = {}
+            lease = None
+            replica = None
+            entry = None
+            total_gen_n = 0
+            stream_started = False
+            fork_jobs: list[_ForkFanoutJob] = []
+            counted_jobs: set[int] = set()
+            client = getattr(self, "connection", None)
+            # Non-streaming requests tolerate TCP half-close (#609); SSE start_stream() tightens this.
+            cancel_ev = (_StreamCancel(client, getattr(self, "server", None), allow_half_close=True)
+                         if isinstance(client, socket.socket) else threading.Event())
+
+            def error_body(message: str, kind: str = "invalid_request_error") -> dict:
+                return {"error": {"message": message, "type": kind}}
+
+            def client_disconnected() -> bool:
+                return bool(getattr(cancel_ev, "disconnected", False))
+
+            def start_stream() -> None:
+                nonlocal stream_started
+                if stream_started:
+                    return
+                stream_started = True
+                if isinstance(cancel_ev, _StreamCancel):
+                    cancel_ev.allow_half_close = False
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                for name, value in extra_hdrs.items():
+                    self.send_header(name, value)
+                self.send_header("Connection", "close")
+                try:
+                    self.end_headers()
+                except OSError as exc:
+                    raise _ClientWriteError() from exc
+
+            class _ClientWriteError(Exception):
+                pass
+
+            def write_sse(obj: dict) -> None:
+                try:
+                    self.wfile.write(("data: " + json.dumps(obj) + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                except OSError as exc:
+                    raise _ClientWriteError() from exc
+
+            def write_done() -> None:
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError as exc:
+                    raise _ClientWriteError() from exc
+
+            def wait_fork_job(job: _ForkFanoutJob) -> None:
+                nonlocal total_gen_n
+                key = id(job)
+                if key not in counted_jobs:
+                    job.done.wait()
+                    total_gen_n += getattr(job, "total_gen", 0)
+                    counted_jobs.add(key)
+
+            try:
+                lengths = self.headers.get_all("Content-Length", [])
+                value = lengths[0].strip(" \t") if len(lengths) == 1 else ""
+                if ("Transfer-Encoding" in self.headers or len(lengths) != 1
+                        or not value.isascii() or not value.isdigit() or len(value) > 12):
+                    raise ChatRequestError("Expected a single nonnegative ASCII Content-Length")
+                length = int(value)
+                if length > _TRANSLATE_BODY_MAX_BYTES:
+                    raise ChatRequestError("Translation request body exceeds 4 MiB")
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ChatRequestError("Truncated request body")
+                try:
+                    req = json.loads(raw.decode("utf-8") or "{}")
+                except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+                    raise ChatRequestError("Invalid JSON body") from exc
+                if not isinstance(req, dict):
+                    raise ChatRequestError("Request must be a JSON object")
+
+                # Strict validation BEFORE registry.acquire / pool.acquire so bad requests never evict models.
+                source_text = req.get("source_text")
+                if not isinstance(source_text, str) or not source_text:
+                    raise ChatRequestError("source_text must be a non-empty string")
+                target_langs = req.get("target_langs")
+                if (not isinstance(target_langs, list) or not 1 <= len(target_langs) <= 32
+                        or any(not isinstance(x, str) or not x for x in target_langs)):
+                    raise ChatRequestError("target_langs must be a list of 1..32 non-empty strings")
+                if len(set(target_langs)) != len(target_langs):
+                    raise ChatRequestError("target_langs must not contain duplicates")
+                source_lang = req.get("source_lang")
+                if source_lang is not None and not isinstance(source_lang, str):
+                    raise ChatRequestError("source_lang must be a string")
+                instructions = req.get("instructions")
+                if instructions is not None and not isinstance(instructions, str):
+                    raise ChatRequestError("instructions must be a string")
+                prev_lines = req.get("prev_lines")
+                if prev_lines is not None and (not isinstance(prev_lines, list)
+                                               or any(not isinstance(x, str) for x in prev_lines)):
+                    raise ChatRequestError("prev_lines must be a list of strings")
+                max_tokens = req.get("max_tokens", 128)
+                if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
+                    raise ChatRequestError("max_tokens must be an integer between 1 and 4096")
+                if "stream" in req and type(req["stream"]) is not bool:
+                    raise ChatRequestError("stream must be a boolean")
+                stream = req.get("stream", True)
+                model_param = req.get("model")
+                if model_param is not None and (not isinstance(model_param, str) or not model_param):
+                    raise ChatRequestError("model must be a non-empty string")
+                text_stops, extra_ids = _parse_stops(req)
+                _sampling_command(req)  # Domain/finite validation even though translate runs greedy.
+                non_greedy = _non_greedy_params(req)
+                utf8_fields = [source_text, *target_langs, *text_stops]
+                utf8_fields.extend(x for x in (source_lang, instructions, model_param) if x is not None)
+                if prev_lines:
+                    utf8_fields.extend(prev_lines)
+                try:
+                    for text in utf8_fields:
+                        text.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise ChatRequestError("Request text and stop strings must be valid UTF-8 (no lone surrogates)") from exc
+                if non_greedy:
+                    issue = ("non-greedy sampling parameters ignored (live translate uses greedy wide slots): "
+                             + ", ".join(non_greedy))
+                    if strict_params:
+                        raise UnsupportedInput(issue)
+                    extra_hdrs["X-Arcane-Warning"] = issue
+
+                head_parts: list[str] = []
+                if instructions:
+                    head_parts.append(instructions)
+                if prev_lines:
+                    head_parts.extend(prev_lines)
+                src_label = f"Source ({source_lang}):" if source_lang else "Source:"
+                head_parts.append(f'{src_label} "{source_text}"')
+                prefix_text = "\n".join(head_parts) + "\n"
+                suffix_texts = [f"\nTarget language: {lang}\nTranslation:" for lang in target_langs]
+
+                checkpoint_eot_use = checkpoint_eot
+                resolved_model_name = model_name
+                tok_use = tok
+                if registry is not None:
+                    entry = registry.resolve(model_param)
+                    extra_hdrs["X-Arcane-Model"] = entry.spec.id
+                    extra_hdrs["X-Arcane-Lane"] = "translation"
+                    if entry.spec.kind != "llm":
+                        self._json(501, self._studio_error_body(
+                            path, f"model {entry.spec.id!r} is a {entry.spec.kind} model and cannot generate text",
+                            "invalid_request_error", "unsupported_model_kind"), extra_hdrs)
+                        return
+                    lease = self._studio_load(
+                        entry.spec, stream,
+                        lambda cancel: registry.acquire(entry.spec.id, lane="translation", cancel_event=cancel))
+                    entry, replica = lease
+                    binding = studio_binding(entry, replica)
+                    tok_use = binding[2]
+                    resolved_model_name = binding[3]
+                    checkpoint_eot_use = binding[8]
+                else:
+                    replica = pool.acquire()
+                eng = replica.engine
+                extra_hdrs["X-Arcane-Replica"] = str(getattr(replica, "index", 0))
+
+                # User text is data, never special-token syntax.
+                pieces = [(prefix_text, False)] + [(s, False) for s in suffix_texts]
+                encode_many = getattr(tok_use, "encode_many", None)
+                rows = None
+                if callable(encode_many):
+                    try:
+                        rows = encode_many(pieces, worker=eng)
+                    except TypeError:
+                        rows = encode_many(pieces)
+                if rows is None:
+                    rows = []
+                    for text, ps in pieces:
+                        enc = tok_use.encode
+                        try:
+                            rows.append(enc(text, parse_special=ps, worker=eng))
+                        except TypeError:
+                            try:
+                                rows.append(enc(text, parse_special=ps))
+                            except TypeError:
+                                rows.append(enc(text))
+                if len(rows) != len(pieces):
+                    raise WorkerError(f"Tokenizer returned {len(rows)} rows for {len(pieces)} segments")
+                prefix_ids = list(rows[0])
+                suf_ids = [list(r) for r in rows[1:]]
+                if not prefix_ids or any(not s for s in suf_ids):
+                    raise ChatRequestError("Tokenized translation prefix or suffix is empty")
+
+                stop_ids = list(extra_ids)
+                if getattr(eng, "eos_id", -1) >= 0:
+                    stop_ids.append(eng.eos_id)
+                eot = getattr(eng, "eot_id", -1)
+                if eot < 0:
+                    eot = checkpoint_eot_use if checkpoint_eot_use is not None else -1
+                if eot >= 0:
+                    stop_ids.append(eot)
+                max_ctx = getattr(eng, "ctx", 0) or 0
+                if max_ctx and any(len(prefix_ids) + len(s) >= max_ctx for s in suf_ids):
+                    raise ContextLengthExceeded("Translation prompt exceeds this replica's context length")
+
+                scheduler = getattr(replica, "scheduler", None)
+                max_slots = (getattr(eng, "max_slots", None)
+                             or getattr(scheduler, "max_slots", None)
+                             or getattr(eng, "slots", 1) or 1)
+                slots = max(1, int(max_slots))
+                use_fork = (
+                    bool(getattr(eng, "supports_fork_kv", False))
+                    and slots >= 2
+                    and scheduler is not None
+                    and callable(getattr(scheduler, "submit_fork_fanout", None))
+                )
+                mode = "fork_kv" if use_fork else "fallback"
+                usage_prompt = 0
+                collected: dict[str, list[str]] = {lang: [] for lang in target_langs}
+                finish_reasons: dict[str, str] = {}
+
+                def emit_ev(ev: dict) -> None:
+                    lang = ev.get("lang")
+                    delta = ev.get("delta") or ""
+                    done_flag = bool(ev.get("done"))
+                    reason = ev.get("finish_reason")
+                    if lang in collected:
+                        if delta:
+                            collected[lang].append(delta)
+                        if done_flag:
+                            finish_reasons[lang] = reason or "stop"
+                    if stream:
+                        start_stream()
+                        write_sse({"lang": lang, "delta": delta, "done": done_flag, "finish_reason": reason})
+
+                if use_fork:
+                    for start in range(0, len(target_langs), slots):
+                        if cancel_ev.is_set():
+                            break
+                        end = min(len(target_langs), start + slots)
+                        job = _ForkFanoutJob(
+                            prefix_ids=prefix_ids,
+                            suffix_ids=suf_ids[start:end],
+                            langs=target_langs[start:end],
+                            max_tokens=max_tokens,
+                            stop_ids=set(stop_ids),
+                            stop_strings=list(text_stops),
+                            piece_bytes=tok_use.piece_bytes,
+                            cancel_event=cancel_ev,
+                            max_ctx=max_ctx,
+                            stop_check=(cancel_ev.is_closing if isinstance(cancel_ev, _StreamCancel) else None),
+                        )
+                        scheduler.submit_fork_fanout(job)
+                        fork_jobs.append(job)
+                        usage_prompt += len(prefix_ids) + sum(len(s) for s in suf_ids[start:end])
+                        completed = False
+
+                        def process_fork_ev(ev: Any) -> bool:
+                            if ev is None:
+                                return True
+                            if ev.get("error") is not None:
+                                raise ev["error"]
+                            emit_ev(ev)
+                            return False
+
+                        try:
+                            while True:
+                                if isinstance(cancel_ev, _StreamCancel):
+                                    cancel_ev.poll_client()
+                                if cancel_ev.is_set() or job.cancelled:
+                                    break
+                                try:
+                                    ev = job.out_queue.get(timeout=0.05)
+                                except queue.Empty:
+                                    if not job.done.is_set():
+                                        continue
+                                    # job.done is set after the producer's final puts; drain
+                                    # anything that raced with our timed-out get.
+                                    while True:
+                                        try:
+                                            ev = job.out_queue.get_nowait()
+                                        except queue.Empty:
+                                            break
+                                        if process_fork_ev(ev):
+                                            break
+                                    completed = True
+                                    break
+                                if process_fork_ev(ev):
+                                    completed = True
+                                    break
+                        finally:
+                            if not completed:
+                                cancel_ev.set()
+                            wait_fork_job(job)
+                        if job.cancelled:
+                            break
+                else:
+                    for i, lang in enumerate(target_langs):
+                        if cancel_ev.is_set():
+                            break
+                        matcher = _StopStrings(text_stops) if text_stops else None
+                        dec = Utf8StreamDecoder()
+                        lang_cancel = threading.Event()
+                        linked_cancel = _LinkedCancel(lang_cancel, cancel_ev)
+                        matched_stop = False
+                        consumed = 0
+                        prompt_ids = prefix_ids + suf_ids[i]
+                        worker_ctx = int(getattr(eng, "ctx", 0) or 0)
+                        lang_max_new = max_tokens
+                        if worker_ctx > 0:
+                            try:
+                                room = _generation_room(eng, len(prompt_ids), wide=True)
+                            except ContextLengthExceeded:
+                                room = 0
+                            if room is not None:
+                                lang_max_new = min(lang_max_new, room)
+
+                        def on_tok(tid: int) -> None:
+                            nonlocal matched_stop, consumed
+                            if (matched_stop or (matcher is not None and matcher.matched)
+                                    or cancel_ev.is_set()):
+                                lang_cancel.set()
+                                return
+                            if isinstance(cancel_ev, _StreamCancel) and consumed % 16 == 0:
+                                cancel_ev.poll_client()
+                            if cancel_ev.is_set():
+                                lang_cancel.set()
+                                return
+                            piece = tok_use.piece_bytes(tid)
+                            visible = matcher.push(piece) if matcher is not None else piece
+                            consumed += 1
+                            delta = dec.push(visible)
+                            if delta:
+                                emit_ev({"lang": lang, "delta": delta,
+                                         "done": False, "finish_reason": None})
+                            if matcher is not None and matcher.matched:
+                                matched_stop = True
+                                lang_cancel.set()
+
+                        usage_prompt += len(prompt_ids)
+                        reason = "length"
+                        try:
+                            if lang_max_new > 0:
+                                _count, reason = replica.generate_with_reason(
+                                    prompt_ids, lang_max_new, stop_ids, on_tok,
+                                    cancel_event=linked_cancel,
+                                )
+                        except concurrent.futures.CancelledError:
+                            if not matched_stop:
+                                raise
+                            reason = "stop"
+                        finally:
+                            total_gen_n += consumed
+                        if cancel_ev.is_set() and not matched_stop:
+                            raise concurrent.futures.CancelledError()
+                        tail_b = (matcher.pending if (matcher is not None and not matcher.matched) else b"")
+                        tail_txt = dec.push(tail_b) + dec.flush()
+                        if tail_txt:
+                            emit_ev({"lang": lang, "delta": tail_txt, "done": False, "finish_reason": None})
+                        if matched_stop or (matcher is not None and matcher.matched):
+                            reason = "stop"
+                        emit_ev({"lang": lang, "delta": "", "done": True,
+                                 "finish_reason": reason if reason in ("stop", "length") else "stop"})
+
+                fanout_cancelled = any(j.cancelled for j in fork_jobs)
+                if stream:
+                    if cancel_ev.is_set() or fanout_cancelled or client_disconnected():
+                        self.close_connection = True
+                        return
+                    start_stream()
+                    write_done()
+                else:
+                    if cancel_ev.is_set() or fanout_cancelled or client_disconnected():
+                        self.close_connection = True
+                        return
+                    self._json(200, {
+                        "model": resolved_model_name,
+                        "translations": {
+                            lang: {"text": "".join(collected[lang]),
+                                   "finish_reason": finish_reasons.get(lang, "stop")}
+                            for lang in target_langs
+                        },
+                        "mode": mode,
+                        "usage": {"prompt_tokens": usage_prompt, "completion_tokens": total_gen_n},
+                    }, extra_hdrs)
+            except concurrent.futures.CancelledError:
+                cancel_ev.set()
+                self.close_connection = True
+            except _ClientWriteError:
+                # Write-side failure means the peer is gone; never answer an error with another frame.
+                cancel_ev.set()
+                self.close_connection = True
+            except ChatRequestError as exc:
+                body = error_body(str(exc))
+                if isinstance(exc, ContextLengthExceeded):
+                    body["error"]["code"] = "context_length_exceeded"
+                elif isinstance(exc, UnsupportedInput):
+                    body["error"]["code"] = "unsupported_input"
+                if not stream_started:
+                    if not client_disconnected():
+                        self._json(400, body, extra_hdrs)
+                    else:
+                        self.close_connection = True
+                    return
+                if not client_disconnected():
+                    try:
+                        write_sse(body)
+                        write_done()
+                    except _ClientWriteError:
+                        pass
+                self.close_connection = True
+            except Exception as exc:
+                if not stream_started and not client_disconnected():
+                    if self._studio_error(exc, path, extra_hdrs):
+                        return
+                status = (503 if isinstance(exc, WorkerUnavailable) else 502) if isinstance(exc, WorkerError) else 500
+                body = error_body(str(exc), "server_error")
+                if not stream_started:
+                    if not client_disconnected():
+                        self._json(status, body, extra_hdrs)
+                    else:
+                        self.close_connection = True
+                    return
+                if not client_disconnected():
+                    try:
+                        write_sse(body)
+                        write_done()
+                    except _ClientWriteError:
+                        pass
+                self.close_connection = True
+            finally:
+                cancel_ev.set()
+                for pending_job in fork_jobs:
+                    wait_fork_job(pending_job)
+                if lease is not None and registry is not None:
+                    registry.release(entry, replica, gen_tokens=total_gen_n, handle=lease.handle)
+                elif replica is not None:
+                    pool.release(replica, gen_tokens=total_gen_n)
+
         def _post(self, path: str) -> None:
+            if path == "/v1/translate/live":
+                return self._translate_live()
             if path == _LIVE_PATH or path.startswith(_LIVE_PATH + "/"):
                 return self._live_request(path)
             clock = _GenerationClock(time.perf_counter_ns())

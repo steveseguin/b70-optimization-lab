@@ -1,0 +1,66 @@
+{
+  "wave": "Wave-P2C",
+  "date_utc": "2026-12-29",
+  "base_commit": "37001fc3cb",
+  "models": {
+    "opus": "none(track-b-p2d)",
+    "kimi": "impl+r1-fix+r2-fix+r3-fix",
+    "astra": "r1+r2+r3+r4-xhigh-audit(PASS)",
+    "carbon": "scout+r1+r2+r3+r4-audit(PASS)"
+  },
+  "playbook": "updated(playbook/PATTERNS.md)",
+  "scope": [
+    "arcane/serve/universal_server.py",
+    "arcane/serve/test_translate_live_cpu.py",
+    "playbook/PATTERNS.md",
+    "results/translate-live-wave-p2c.json",
+    "results/translate-live-wave-p2c.md",
+    "CURRENT.md"
+  ],
+  "gpu_rebuild": false,
+  "binary_sha256": "762729616df091e724ece11e35c7dda56be6663dc4b673d37c18196d44f73a4d",
+  "env_gate": {
+    "ok": true,
+    "scanned": 65,
+    "total_env_headers": 22,
+    "direct_getenv": 11,
+    "direct_any": 18,
+    "transitive_only": 4,
+    "mutable_sites": 7,
+    "violations": [],
+    "stale_allowlist": []
+  },
+  "unit_tests": {
+    "test_translate_live_cpu": "55/55 (10x repeats = 550/550 OK)",
+    "serve_regressions": "269/269 OK",
+    "astra_r4_stress": "150/150 OK"
+  },
+  "audits": {
+    "r1": {"carbon": "1/5/7 FAIL", "astra_xhigh": "0/8/8 FAIL"},
+    "r2": {"carbon": "0/1/4 FAIL", "astra_xhigh": "0/3/11 FAIL"},
+    "r3": {"carbon": "0/2/3 FAIL", "astra_xhigh": "0/1/4 FAIL"},
+    "r4": {"carbon": "0/0/0 PASS", "astra_xhigh": "0/0/1 PASS"}
+  },
+  "live_smoke_card0": {
+    "model": "Qwen3-4B-Q4_K_M.gguf",
+    "flags": "--slots 8 --ctx 4096 --kv f16 --mode lossless",
+    "languages": ["Spanish", "French", "German", "Italian", "Portuguese", "Dutch", "Polish", "Japanese"],
+    "fork_kv_mode": "fork_kv",
+    "fork_json_mode": "fork_kv",
+    "fallback_mode": "fallback",
+    "fork_bad_status": 400,
+    "fork_sse_saw_done": true,
+    "fallback_sse_saw_done": true,
+    "fork_p50_ttft_ms": 268.29,
+    "fork_first_delta_span_ms": [268.26, 268.31],
+    "fallback_p50_ttft_ms": 1320.39,
+    "ttft_speedup": 4.92,
+    "fork_sse_total_ms": 1205.31,
+    "fallback_sse_total_ms": 2543.53,
+    "total_sse_speedup": 2.11,
+    "agg_tok_s": 212.4,
+    "all_parity_match": true,
+    "journal_new_gpu_faults": 0,
+    "status": "LIVE_SMOKE_P2C=PASS"
+  }
+}
