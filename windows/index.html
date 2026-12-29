@@ -78,7 +78,7 @@
   <section id="install" aria-labelledby="setup-title">
     <p class="eyebrow">Get started</p>
     <h2 id="setup-title">Set up Arcane Desktop</h2>
-    <p class="lead">Upgrading? Save drafts and quit Desktop from the tray. Choose <strong>Desktop only</strong> to keep your engine. Models, speech packs and drivers download separately.</p>
+    <p class="lead">Upgrading? Save your drafts and quit Desktop from the tray first.</p>
     <div class="availability" id="availability">
       <div>
         <strong id="release-status">Windows x64 · Desktop 0.13.0 + engine 0.1.0 · 24.0 MiB</strong>
@@ -94,25 +94,26 @@
       </li>
       <li>
         <h3>Choose a model</h3>
-        <p>Open a local file or select <strong>Download and open</strong>. New local profiles request a 32K context window. Existing profiles keep their saved settings.</p>
+        <p>Open a local file or select <strong>Download and open</strong>.</p>
         <a class="detail" href="#models">Compare starter models ↓</a>
       </li>
       <li>
         <h3>Ask about files</h3>
-        <p>Add a document or folder. Review the extracted text, then use <strong>Find lines</strong> to select a record. Check the files to include before you send.</p>
+        <p>Add a document or folder, and check which files to include before you send.</p>
         <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/project-documents.md">Supported formats ↗</a>
       </li>
     </ol>
-    <p><strong>Try a spreadsheet and a brief.</strong> Ask “Which orders exceeded the budget? Show the file and line for each.” Excel uses saved values. PDFs need searchable text and the Windows PDF filter. Use <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/creations.md">Make → Web page or app</a> to turn the answer into a dashboard.</p>
-    <p><strong>Measure your PC.</strong> After a local reply, choose <strong>Advanced → Save performance data…</strong> and open the JSON file in <a class="detail" href="https://mlbottleneck.com/checkpoints.html">ML Bottleneck ↗</a>. Compare time to first text, prompt reuse and generation speed in your browser. The <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/benchmarks.md">export guide ↗</a> explains what gets saved.</p>
+    <p><strong>Try this:</strong> add a spreadsheet and a brief, then ask “Which orders exceeded the budget? Show the file and line for each.” PDFs need searchable text.</p>
     <details class="more-tools">
-      <summary>Voice, vision and connected apps</summary>
+      <summary>Voice, pictures, connected apps and speed tests</summary>
+      <p><strong>Measure your PC.</strong> After a local reply, choose <strong>Advanced → Save performance data…</strong> and open the file in <a class="detail" href="https://mlbottleneck.com/checkpoints.html">ML Bottleneck ↗</a>. <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/benchmarks.md">What gets saved ↗</a></p>
+      <p><strong>Make a dashboard.</strong> Use <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/creations.md">Make → Web page or app</a> to turn an answer into a page.</p>
       <p><strong>Talk hands-free.</strong> Choose <strong>Skip to listening</strong> to interrupt a reply. For photos or <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/guide.md">camera guidance ↗</a>, use a compatible vision server or a newer local worker with a matching model and projector. The bundled Xe-LPG 0.1.0 engine handles text only.</p>
       <p><strong>Connect your apps.</strong> Enable local SSNapp in <strong>Apps</strong>. Try “Check SSNapp for new messages” or “Tell me whenever someone asks a question.” Alerts start only after you confirm. To use Arcane from Codex or another AI client, see the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/mcp.md">MCP setup guide ↗</a>.</p>
       <p><strong>Ask another computer.</strong> In <strong>Apps → Agents</strong>, <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/agents.md#share-this-pcs-ai">share a local model ↗</a> with a second Windows PC. Sharing starts off. Keep the invite private and compare codes on both PCs. For saved requests, wait for acceptance before going offline. For an unattended Windows or Linux computer, <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/agents/README.md">set up a worker ↗</a>.</p>
       <p>For <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/services.md">browser speech ↗</a>, go to <strong>Advanced → Local services → Browser API → Start server → Open demo</strong>. Use <strong>Copy address</strong> for your own browser app. The local API is off by default. For local memory and longer server chats, see the <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/docs/context.md">context guide ↗</a>.</p>
+      <p><strong>Upgrading a worker?</strong> Back up a 0.10 worker before upgrading. The new worker encrypts saved requests and replies in place. Keep the new key separate. Older versions cannot open the upgraded journal. <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/agents/README.md#upgrading-from-010">Find the backup folders ↗</a></p>
     </details>
-    <p><strong>Upgrading a worker?</strong> Back up a 0.10 worker before upgrading. The new worker encrypts saved requests and replies in place. Keep the new key separate. Older versions cannot open the upgraded journal. <a class="detail" href="https://github.com/steveseguin/arcane-desktop/blob/v0.13.0-preview.1/agents/README.md#upgrading-from-010">Find the backup folders ↗</a></p>
     <p class="files" id="files">
       <a id="desktop" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.13.0-preview.1/ArcaneDesktop-Setup-x64-0.13.0.exe">Desktop-only setup</a> ·
       <a id="portable" href="https://github.com/steveseguin/arcane-desktop/releases/download/v0.13.0-preview.1/ArcaneDesktop.exe">Portable Desktop (.exe)</a> ·
@@ -125,9 +126,9 @@
     <div>
       <p class="eyebrow">Compatibility</p>
       <h2 id="hardware-title">Will it run on my PC?</h2>
-      <p>Desktop needs 64-bit Windows and .NET Framework 4.8. Local GPU chat also needs an Intel driver with Level Zero and the x64 Visual C++ runtime. New engine installs offer user PATH and sign-in update checks, both on by default.</p>
+      <p>Desktop needs 64-bit Windows and .NET Framework 4.8. Local GPU chat also needs an Intel driver with Level Zero and the x64 Visual C++ runtime. The engine installer adds itself to your PATH and checks for updates at sign-in unless you turn those off.</p>
       <p>Windows voices work out of the box. Open <strong>… → Voice settings</strong> for optional speech packs. Choose TinyASR for an English microphone or Whisper for multilingual audio and recorded files. These CPU packs need Python 3.11 or newer.</p>
-      <p>Camera and voice tests used OBS Virtual Camera and synthesized speech. Physical webcam, microphone and speaker tests are pending.</p>
+      <p>We have not tested a real webcam, microphone or speakers yet, only virtual ones.</p>
       <a class="detail" href="https://www.intel.com/content/www/us/en/download-center/home.html">Intel driver downloads ↗</a>
     </div>
     <dl class="devices">
@@ -149,7 +150,7 @@
   <section id="models" aria-labelledby="models-title">
     <p class="eyebrow">Model library</p>
     <h2 id="models-title">Start small</h2>
-    <p class="lead">These models are available in the app. Downloads come from Hugging Face only when you choose one. Desktop checks the size and SHA-256 before saving.</p>
+    <p class="lead">These models are available in the app. Nothing downloads until you choose one.</p>
     <ul class="models">
       <li><h3>Qwen2.5 0.5B</h3><span>644 MiB · Q8_0</span><p>Our pick for a first chat. It handled follow-up questions better than the two smaller models in our test.</p></li>
       <li><h3>SmolLM2 135M</h3><span>138 MiB · Q8_0</span><p>The smallest download. Try it for a quick check that your GPU can generate text.</p></li>

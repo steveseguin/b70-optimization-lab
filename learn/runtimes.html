@@ -127,7 +127,6 @@ grep -E 'Loaded|Direct GPU P2P|P2P disabled' "$log"</code></pre>
   <h2 id="prefix-cache">Was the prompt read from scratch?</h2>
   <p>For regular single-slot Qwen4 chat, omit <code>B70_HOST_CACHE=0</code> to allow <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#qwen4-prefix-reuse-over-http">HostPrefixCache</a>. Each worker keeps its own snapshots in host RAM, with separate state for each card. A new TP4 worker starts cold even if a TP2 worker just saw the same conversation. Separate replicas also have independent caches.</p>
   <p>To test reuse, send the full conversation twice to one worker. Read <code>usage.prompt_tokens_details.cached_tokens</code> in the second response. A positive value confirms a hit. Missing accounting leaves reuse unknown. Keep replay timing separate from fresh-prompt tests. Stop the server with Ctrl+C when done.</p>
-  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave 17A Qwen4 tests</a> checked direct P2P against host staging and separately verified restoring a prompt-only snapshot. The two tests answer different questions. Cache hits bypass work and must be excluded from cold timing.</p>
   </article>
 </div>
 

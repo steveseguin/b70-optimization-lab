@@ -55,7 +55,7 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 08b <span>/</span> Arcane v1.7a</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 08b</p>
   <h1>How much VRAM can a B70 use?</h1>
   <p>A 32 GB Arc Pro B70 can report about 28 GB with error correction enabled. Check the active setting before deciding whether a model and its conversation history will fit.</p>
 </div></header>
@@ -88,13 +88,13 @@ xpu-smi config --device 0</code></pre>
   </aside>
 
   <h2 id="budget">Leave room for the last turn</h2>
-  <p>Arcane v1.7a defaults to Lossless with <a href="kv-cache-precision.html#precision">FP16 keys and values</a>. Even with four-bit weights, each conversation needs its own history. On supported paths, Arcane maps <a href="kv-cache-precision.html#paging">2 MiB pages</a> as the cache grows. A model can load successfully and run out of memory midway through a long answer.</p>
+  <p>Arcane defaults to Lossless with <a href="kv-cache-precision.html#precision">FP16 keys and values</a>. Even with four-bit weights, each conversation needs its own history. On supported paths, Arcane maps <a href="kv-cache-precision.html#paging">2 MiB pages</a> as the cache grows. A model can load successfully and run out of memory midway through a long answer.</p>
   <ol>
     <li>Check free memory on <strong>each</strong> selected GPU before loading weights, any draft model and any image projector.</li>
     <li>Try one slot with a representative prompt. Measure memory during prompt processing and again near the end of the reply.</li>
     <li>Add the other active conversations and check the busiest card. If space runs short, reduce slots or context, or use a supported <a href="runtimes.html#multi-gpu">multi-card split</a>.</li>
   </ol>
-  <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A tests</a> checked two-card Inkling output against one card. They did not measure the effect of ECC on memory use or speed.</p>
+
 
   <h2 id="change">If you change the setting</h2>
   <p>ECC persists across applications. Save your work and stop workloads on the selected card first. On Linux, check <code>xpu-smi config --help</code> for <code>--memoryecc</code>. The <a href="../docs/b70-ecc-and-vram.md">step-by-step guide</a> covers disabling and restoring it, and the <a href="https://intel.github.io/xpumanager/2.0/xpu-smi/config.html">XPU-SMI reference</a> lists the options.</p>

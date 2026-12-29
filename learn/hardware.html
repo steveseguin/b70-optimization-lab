@@ -96,16 +96,16 @@
 
   <h2 id="pcie">Check the path between cards</h2>
   <p>Tensor parallelism splits work across cards that repeatedly exchange results. Check the motherboard’s lane allocation with all slots occupied. On the lab’s B70s, the GPU endpoint showed <code>2.5 GT/s x1</code> for an internal hop. The <a href="../docs/pcie-topology-and-llm-inference.md">upstream switch and root port</a> showed the actual host connection.</p>
-  <p>Before you run Arcane, verify <a href="runtimes.html#rebar">Resizable BAR</a> for each card and check the worker log for <a href="runtimes.html#p2p">direct Level Zero peer access</a>. In automatic mode the runtime can fall back to transfers through host memory. The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A Qwen4 check</a> found identical output with peer access enabled and disabled.</p>
+  <p>Before you run Arcane, verify <a href="runtimes.html#rebar">Resizable BAR</a> for each card and check the worker log for <a href="runtimes.html#p2p">direct Level Zero peer access</a>. In automatic mode the runtime can fall back to transfers through host memory.</p>
 
   <h2 id="scaling">What did another B70 change?</h2>
-  <p>These are mean single-user decode rates for <strong>Qwen4-35B-A3B XeBit4 with DFlash-2</strong> in the <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">Arcane v1.6 release sweep</a>. Only the card count changes across these three Lossless configurations.</p>
+  <p><strong>Qwen4-35B-A3B XeBit4 with DFlash-2</strong>, one user, Lossless mode. <a href="../docs/release-notes/arcane-v2.0-sweep-receipts.json">Arcane v2.0 test</a></p>
   <div class="metrics">
-    <div class="metric"><b>306.1</b><span>1× B70 · decode tok/s</span></div>
-    <div class="metric"><b>395.9</b><span>2× B70 · decode tok/s</span></div>
-    <div class="metric"><b>473.4</b><span>4× B70 · decode tok/s</span></div>
+    <div class="metric"><b>313.1</b><span>1× B70 · decode tok/s</span></div>
+    <div class="metric"><b>414.0</b><span>2× B70 · decode tok/s</span></div>
+    <div class="metric"><b>473.1</b><span>4× B70 · decode tok/s</span></div>
   </div>
-  <p>Each fresh process answered one code, math or prose prompt at temperature zero with FP16 KV, an 8,192-token context limit and 256 output tokens. Doubling the cards did less than double the rate. For multiple people, compare <a href="multi-user.html#slots">batching and separate workers</a> as well.</p>
+  <p>Four cards wrote about 1.5 times as fast as one, not four times. Extra cards help more when you need the memory or have <a href="multi-user.html#slots">several users</a>.</p>
 
   <h2 id="projected">Compare projected performance</h2>
   <p><strong>Projected, not measured.</strong> The <a href="https://mlbottleneck.com/">ML Bottleneck</a> planner uses hardware specifications, model architecture and runtime assumptions to estimate performance. Some of the lab’s B70 results helped calibrate it. Use the estimates to decide what to test.</p>

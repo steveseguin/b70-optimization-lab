@@ -55,7 +55,7 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 04 <span>/</span> Arcane v1.7a</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 04</p>
   <h1>How much context did the model read?</h1>
   <p>An 8K window can hold a short question or pages of source code. The window tells you the limit. The number of tokens already inside it tells you how much history the model has to use.</p>
 </div></header>
@@ -72,21 +72,21 @@
   <article class="prose">
   <h2 id="window">Count the tokens you actually send</h2>
   <p>The model sees the system message, conversation, tool definitions and new input. An image can also occupy positions. Leave space for the reply. Use the tokenizer for that exact model or inspect the server’s prompt count.</p>
-  <p>The <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">Arcane v1.6 sweep</a> configured <code>ctx=8192</code>. Qwen4-35B-A3B XeBit4 received these short inputs with DFlash-2 and Lossless mode.</p>
+  <p>The <a href="../docs/release-notes/arcane-v2.0-sweep-receipts.json">Arcane v2.0 test</a> set an 8,192-token window, but its prompts for Qwen4 were much shorter:</p>
   <div class="metrics">
     <div class="metric"><b>72</b><span>Code · input tokens</span></div>
     <div class="metric"><b>89</b><span>Math · input tokens</span></div>
     <div class="metric"><b>62</b><span>Prose · input tokens</span></div>
   </div>
-  <p>Each request generated 256 tokens. The <a href="speculative-methods.html#release">release decode rates</a> describe those prompts. A model loaded with a much larger limit still has to read each document you send.</p>
+  <p>So those speeds describe short prompts, not a full window.</p>
 
   <h2 id="filled">What a filled context changes</h2>
-  <p>Start with the top panel for Lossless FP16 KV. Pick a single row so the model, weights and number of B70s stay fixed. The colors within that row show how fast the model generated a reply after reading different amounts of source code. Higher bars mean faster writing.</p>
+  <p>Pick one row. Its four colors show how fast the model wrote after reading 8K, 32K, 64K or 128K tokens of code. Longer bars mean faster writing.</p>
   <figure class="chart">
-    <a class="plot" href="../docs/assets/arcane-v1.6-b70-long-context-128k-chart.png"><img src="../docs/assets/arcane-v1.6-b70-long-context-128k-chart.png" width="3300" height="3814" alt="Archived Arcane v1.6 DFlash-2 decode at four filled prompt lengths, comparing Qwen4 and Inkling by GPU count and quality mode." loading="lazy" decoding="async"></a>
-    <figcaption>Archived v1.6 chart. The test reset the cache at each depth, read 8,192, 32,768, 65,536 or 128,000 tokens and generated 192 tokens at temperature zero. The lower panels use lossy modes. The <a href="../docs/release-notes/arcane-v1.6-sweep-receipts.json">short-prompt JSON</a> contains no matching filled-context rows. <a href="../docs/assets/arcane-v1.6-b70-long-context-128k-chart.png">Open full size</a></figcaption>
+    <a class="plot" href="../docs/assets/arcane-v2.0-b70-long-context-128k-chart.png"><img src="../docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" width="3150" height="2801" alt="Arcane v2.0 decode at four filled prompt lengths, comparing Qwen4 and Inkling by GPU count and quality mode." loading="lazy" decoding="async"></a>
+    <figcaption>Each test started cold and wrote 192 tokens. Balanced and Speed can change answers. <a href="../docs/assets/arcane-v2.0-b70-long-context-128k-chart.png">Open full size</a></figcaption>
   </figure>
-  <p>For four-card Qwen4 XeBit4 the longest prompt still allowed substantial decode throughput. The bars vary with depth. Treat each as its own observation. They cannot tell you the rate between those points or the wait before the first word.</p>
+  <p>On four cards, Qwen4 XeBit4 wrote at 433.9 tok/s after 8K tokens and 412.5 after 128K in Lossless mode. The chart does not show the wait before the first word.</p>
 
   <h2 id="latency">Measure the wait and the reply separately</h2>
   <ol>
@@ -96,7 +96,7 @@
   </ol>
 
   <h2 id="memory">Why a long window can still fill the card</h2>
-  <p>Arcane v1.7a can map <a href="kv-cache-precision.html#paging">2 MiB pages</a> as the KV cache grows. An address reservation costs less physical memory than a full history. Check free VRAM during prefill and again during generation, especially with several active slots.</p>
+  <p>Arcane can map <a href="kv-cache-precision.html#paging">2 MiB pages</a> as the KV cache grows. An address reservation costs less physical memory than a full history. Check free VRAM during prefill and again during generation, especially with several active slots.</p>
   <p>To test whether the model can use the whole document, put a unique fact near the beginning, middle or end and check whether it can retrieve that fact. Record this separately from speed.</p>
   </article>
 </div>

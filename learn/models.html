@@ -98,18 +98,14 @@
 
   <h2 id="multimodal">Vision, video and audio</h2>
   <p><strong>Still images.</strong> A vision transformer encodes the picture. A matching projector maps it into the language model’s input. A text-only model can instead use a helper that supplies a caption or extracted text. Try the <a href="../guides.html#multimodal">multimodal cookbook</a> and check the worker’s capabilities at <code>/health</code>.</p>
-  <p>On the <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Wave 16S OCR test</a>, two B70s ran Qwen4-35B-A3B XeBit4 with DFlash-2 in Lossless mode. The 512 × 512 image matched the expected text. Here is how that single turn broke down.</p>
+  <p>In one test, Qwen4 on two cards read the text in a 512 × 512 picture correctly. <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Test details</a></p>
   <div class="metrics">
     <div class="metric"><b>40 ms</b><span>Cold image encoding</span></div>
     <div class="metric"><b>87.7 ms</b><span>Prefill to first token</span></div>
     <div class="metric"><b>158.8 ms</b><span>Reply generation</span></div>
   </div>
-  <figure class="chart">
-    <a class="plot" href="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png"><img src="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Wave 16S B70 vision encoder and text generation results by model and image size. The Qwen4 OCR turn took 286.5 ms in total." loading="lazy" decoding="async"></a>
-    <figcaption>Read encoding time in milliseconds separately from text generation in tokens per second. The <a href="../docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Wave 16S rows</a> include cold and repeat timings. The chart retains an older 16P footer and a cached helper comparison. Use the cold rows for a new picture. <a href="../docs/assets/arcane-v1.6-b70-vision-multimodal-chart.png">Open full size</a></figcaption>
-  </figure>
-  <p><strong>Video.</strong> On supported Qwen models, paired frames and temporal positions preserve order. In the <a href="../docs/release-notes/arcane-v1.6q-video-receipts.json">four-frame Qwen3.5-4B Q4_K_M test</a>, native 512 × 512 video used 512 vision rows versus 1,024 for separate stills. The temporal-order check failed on this example. Test the answer as well as the memory use.</p>
-  <p><strong>Audio.</strong> A speech recognition helper sends a transcript to the language model. In the <a href="../docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">12-second audio test</a>, Whisper tiny.en ran on a separate XPU and passed text to two-card Qwen4. The cold end-to-end time was 508.28 ms. Transcript reuse has its own timing. See <a href="../guides.html#audio">audio setup</a> for a microphone or clip soundtrack.</p>
+  <p><strong>Video.</strong> Supported Qwen models read frames in order. In a <a href="../docs/release-notes/arcane-v1.6q-video-receipts.json">four-frame test</a>, that used half as many picture tokens as separate stills, but the model got the order of events wrong. Check the answers.</p>
+  <p><strong>Audio.</strong> A speech helper turns sound into text for the model. A <a href="../docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">12-second clip</a> took about half a second. See <a href="../guides.html#audio">audio setup</a>.</p>
   </article>
 </div>
 

@@ -55,7 +55,7 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 10 <span>/</span> Arcane v1.7a</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 10</p>
   <h1>Why the same GPUs run at different speeds</h1>
   <p>The lab ran the same two-card recipe on two machines. Both produced the expected answers, but one took nearly twice as long to write them. Timing a single GPU launch helped explain why.</p>
 </div></header>
@@ -76,13 +76,10 @@
   <p>Compare the same model file, binary, number of cards, cache precision, draft settings and prompt lengths. Start with one active request and fresh prompts. Check output tokens and verify zero cache hits on each run. Repeat on fresh workers before deciding a change helped.</p>
 
   <h2 id="arcane">Check which route Arcane used</h2>
-  <p>On Arcane v1.7a, a two-card job can exchange results directly over PCIe or stage them through host RAM. Match the worker’s PCI addresses to the cards you selected. With <code>--p2p auto</code>, the log records whether direct transfers actually ran. Follow the <a href="runtimes.html#p2p">two-card comparison</a> to test the same request with peer access disabled.</p>
-  <aside class="callout key"><strong class="tag">Two different checks</strong>
-    <p>The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">Wave-17A Qwen4 receipt</a> reports exact output for direct transfers versus host staging. It also checks restoring a saved prompt. A restored prompt skips work, so use <code>B70_HOST_CACHE=0</code> on both workers when measuring the transfer path.</p>
-  </aside>
-  <p>Moving work to the GPU can leave speed unchanged. In the same lab tests, Qwen3.8-27B Q4_K_M with three-token prediction ran at <strong>44.14 tok/s</strong> with the host driving the draft chain and <strong>44.12 tok/s</strong> with the GPU driving it. Both matched plain decoding. Those timings describe one implementation check, separate from the <a href="../downloads.html#release-results">v1.6 release sweep</a>.</p>
-
+  <p>A two-card job can exchange results directly over PCIe or stage them through host RAM. Match the worker’s PCI addresses to the cards you selected. With <code>--p2p auto</code>, the log records whether direct transfers actually ran. Follow the <a href="runtimes.html#p2p">two-card comparison</a> to test the same request with peer access disabled.</p>
   <h2 id="submission">Measure the cost of submitting work</h2>
+  <p>The CPU has to hand each small job to the GPU, and that takes time. In our test, one common step took 41.5 µs on an EPYC 9015 and 133.9 µs on a Threadripper PRO 5955WX.</p>
+  <details class="archive"><summary>See the test (vLLM, September 2026)</summary>
   <p>In a <a href="../experiments/qwen38-27b-b70/notes/2026-09-02-qwen38-fp8-r139-four-b70-host-replay.md">September 2026 vLLM XPU replay</a>, the lab used the same container image and two B70s on each host. The single-card probe timed a small kernel, then repeated the test while waiting for each launch to finish. Lower numbers mean less time spent on each operation.</p>
   <div class="scroller" role="region" aria-label="Host latency in microseconds inside the same vLLM image" tabindex="0"><table class="data stack">
     <thead><tr><th scope="col">Operation</th><th scope="col">EPYC 9015</th><th scope="col">Threadripper PRO 5955WX</th></tr></thead>
@@ -96,8 +93,10 @@
   <p>To repeat this historical check, use the <a href="../experiments/qwen38-27b-b70/scripts/qwen38-fp8-host-submission-latency-probe.py">probe script</a> inside the matching R139 vLLM image with one B70 visible. It imports that image’s XPU kernels. Compare the output with the <a href="../experiments/qwen38-27b-b70/data/2026-09-02-qwen38-host-submission-latency-probe-two-b70-host.json">EPYC probe data</a>.</p>
   <pre class="command"><code>python3 qwen38-fp8-host-submission-latency-probe.py probe.json
 cat probe.json</code></pre>
-
+  </details>
   <h2 id="capture">Why capturing two sizes mattered</h2>
+  <p>vLLM can record GPU steps and replay them with less CPU work. On the slower host, recording both sizes it needed raised decode from 28.94 to 51.32 tok/s. On the faster host it did not help.</p>
+  <details class="archive"><summary>See the test (vLLM, September 2026)</summary>
   <p>vLLM can record a sequence of GPU operations and replay it with less CPU work. In this Qwen3.8-27B FP8 test, one draft token meant the verifier sometimes needed two rows. Recording only the one-row case left the verification step running operation by operation.</p>
   <div class="scroller" role="region" aria-label="Threadripper host, two B70s, one request, MTP depth one" tabindex="0"><table class="data stack">
     <thead><tr><th scope="col">vLLM graph mode</th><th scope="col">Captured rows</th><th scope="col">Decode (tok/s)</th></tr></thead>
@@ -110,7 +109,7 @@ cat probe.json</code></pre>
   </table></div>
   <p>These are class-balanced median rates on the replay host. All 12 answers matched its plain-decoding reference. The <a href="../experiments/qwen38-27b-b70/notes/2026-09-02-qwen38-fp8-r139-four-b70-host-replay.md">original EPYC run</a> reached 54.63 tok/s with graphs off. In a <a href="../experiments/qwen38-27b-b70/notes/2026-09-01-qwen38-fp8-mtp1-xpugraph-r58-negative.md">separate EPYC test</a>, graph capture reduced decode from 51.81 to 51.23 tok/s.</p>
   <p>Recording extra shapes costs memory and startup time. Test the sizes you expect to serve, then repeat the output comparison with <a href="multi-user.html#identity-kernel">concurrent requests</a>. These graph settings belong to that vLLM image.</p>
-
+  </details>
   <h2 id="checks">Before changing the machine</h2>
   <ul>
     <li><strong>Slow load.</strong> Check storage and available host memory during the upload. Look for swap activity inside the container as well as on the host.</li>
