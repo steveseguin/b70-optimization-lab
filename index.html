@@ -499,20 +499,9 @@ Style genome (duotone-hixffp):
   .bench-grid th[scope=col] { font-size: 12px; letter-spacing: .025em; color: var(--muted); }
   .bench-grid caption { text-align: left; font: 700 13px/1.5 var(--mono); }
   .bench-grid td { font-weight: 700; }
-  .bench-grid fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
-  .bench-grid fieldset input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
-  .bench-grid fieldset label { display: inline-block; min-width: 64px; padding: 8px 12px; border: 1px solid var(--border-strong); font: 700 14px/1.35 var(--mono); text-align: center; cursor: pointer; }
-  .bench-grid fieldset label:hover { background: var(--accent-tint); }
-  .bench-grid fieldset input:checked + label { background: var(--spot); color: var(--paper); border-color: var(--spot); }
-  .bench-grid fieldset input:focus-visible + label { outline: 3px solid var(--ink); outline-offset: 2px; }
-  .bench-grid .rates { display: none; table-layout: fixed; }
-  #weights-Q4:checked ~ .rates-Q4, #weights-Q5:checked ~ .rates-Q5,
-  #weights-IQ3:checked ~ .rates-IQ3 { display: table; }
-  .rates td:not([colspan])::after { content: ""; display: block; position: absolute; left: 5%; width: calc(95% * var(--fraction)); bottom: 1px; height: 3px; background: var(--spot); }
-  .rates td[colspan] { font-weight: 400; color: var(--muted); }
+  .bench-spec { font-size: 15px; line-height: 1.6; }
   .bench-grid .arrival { display: flex; align-items: baseline; gap: .35em; font: 800 clamp(28px, 3.6vw, 44px)/1.15 var(--body); letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
   .arrival strong { color: var(--spot-dark); }
-  .bench-grid .arrival-label { font-size: 15px; margin-bottom: 12px; }
   .bench-xe1 { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; }
   @media (max-width: 800px) {
     .bench-grid { grid-template-columns: minmax(0, 1fr); }
@@ -708,13 +697,13 @@ b70 run lfm3-1.7b</pre></div>
 <section id="recent-benchmarks" aria-labelledby="recent-title">
   <div class="wrap">
         <h2 id="recent-title">How fast is it?</h2>
-    <p>Speeds are in tokens per second, and a token is about three quarters of a word. <strong>Read</strong> is how fast the model takes in your prompt. <strong>Write</strong> is how fast it answers. See <a href="#speeds">speeds for more models</a>.</p>
+    <p>Speeds are in tokens per second, and a token is about three quarters of a word. <strong>Prefill</strong> is how fast the model reads your prompt. <strong>Decode</strong> is how fast it writes the answer. See <a href="#speeds">speeds for more models</a>.</p>
     <div class="bench-grid">
       <article>
         <p class="bench-kind">6 B70s · Video with sound · v2.7.1</p>
         <h3>MiniMax-H3</h3>
         <p class="arrival"><strong>170.87 s</strong> per clip</p>
-        <p class="bench-note">Average for six clips. Each is 960×544 with 124 frames, stereo sound and 50 steps. Our older PyTorch setup took 396.6 s per clip on two cards.</p>
+        <p class="bench-note">Six clips made together in about 17 minutes, so this is the average. Each is 960×544 with 124 frames, stereo sound and 50 steps. Pruned BF16 weights with an INT8 text encoder.</p>
         <p class="bench-note"><a href="results/minimax-h3-duet-wave62.md">Test details</a></p>
       </article>
       <article>
@@ -725,69 +714,45 @@ b70 run lfm3-1.7b</pre></div>
         <p class="bench-note"><a href="docs/release-notes/arcane-v2.7-universal.md">Test details</a></p>
       </article>
     </div>
-    <p class="bench-kind" style="margin-top:34px;">Source builds · Dec 27–28, 2026 · one chat at a time in Lossless mode with full 16-bit KV</p>
+    <p class="bench-kind" style="margin-top:34px;">Source builds · Dec 27–28, 2026 · one chat at a time</p>
+    <p class="bench-note"><strong>Lossless</strong> gives the same words these weights give without our shortcuts. <strong>Balanced</strong> is faster, but answers can change. Both start from compressed weights, so neither matches the full-size model.</p>
     <div class="bench-grid">
       <article>
-        <p class="bench-kind">1 B70 · Long documents</p>
+        <p class="bench-kind">1 B70 · Chat and long documents</p>
         <h3>Muse Glimmer 1.5 30B</h3>
-        <fieldset>
-          <legend class="visually-hidden">Choose a weight format for Muse Glimmer</legend>
-          <!-- ARCANE_LIVE_DATA:START muse_context -->
-          <input type="radio" name="weights" id="weights-Q4" checked><label for="weights-Q4">Q4</label>
-          <input type="radio" name="weights" id="weights-Q5"><label for="weights-Q5">Q5</label>
-          <input type="radio" name="weights" id="weights-IQ3"><label for="weights-IQ3">IQ3</label>
-          <table class="rates rates-Q4">
-            <caption>UD-Q4_K_XL · tokens per second</caption>
-            <thead><tr><th scope="col">Context</th><th scope="col">Read</th><th scope="col">Write</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">8,192</th><td style="--fraction:0.9365">734.5</td><td style="--fraction:1.0000">33.1</td></tr>
-              <tr><th scope="row">32,768</th><td style="--fraction:0.8909">698.7</td><td style="--fraction:0.8781">29.1</td></tr>
-              <tr><th scope="row">131,072</th><td style="--fraction:0.7284">571.3</td><td style="--fraction:0.5986">19.8</td></tr>
-              <tr><th scope="row">262,144</th><td style="--fraction:0.5759">451.7</td><td style="--fraction:0.4248">14.1</td></tr>
-            </tbody>
-          </table>
-          <table class="rates rates-Q5">
-            <caption>UD-Q5_K_XL · tokens per second</caption>
-            <thead><tr><th scope="col">Context</th><th scope="col">Read</th><th scope="col">Write</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">8,192</th><td style="--fraction:1.0000">784.3</td><td style="--fraction:0.7194">23.8</td></tr>
-              <tr><th scope="row">32,768</th><td style="--fraction:0.9478">743.4</td><td style="--fraction:0.6534">21.7</td></tr>
-              <tr><th scope="row">131,072</th><td style="--fraction:0.7649">599.9</td><td style="--fraction:0.4835">16.0</td></tr>
-              <tr><th scope="row">262,144</th><td style="--fraction:0.5986">469.5</td><td style="--fraction:0.3638">12.1</td></tr>
-            </tbody>
-          </table>
-          <table class="rates rates-IQ3">
-            <caption>GSQ-RCO-IQ3_XXS · tokens per second</caption>
-            <thead><tr><th scope="col">Context</th><th scope="col">Read</th><th scope="col">Write</th></tr></thead>
-            <tbody>
-              <tr><th scope="row">8,192</th><td style="--fraction:0.2972">233.1</td><td style="--fraction:0.9346">31.0</td></tr>
-              <tr><th scope="row">32,768</th><td style="--fraction:0.2909">228.2</td><td style="--fraction:0.8352">27.7</td></tr>
-              <tr><th scope="row">131,072</th><td style="--fraction:0.2707">212.3</td><td style="--fraction:0.5752">19.1</td></tr>
-              <tr><th scope="row">262,144</th><td colspan="2">Not measured</td></tr>
-            </tbody>
-          </table>
-          <!-- ARCANE_LIVE_DATA:END -->
-        </fieldset>
-        <p class="bench-note">Choose a weight format to compare reading and writing speeds. Each column has its own scale.</p>
-        <p class="bench-note">Muse found the hidden code in all <a href="results/muse-glimmer-1x-3quant-scorecard.json">11 tests</a> without a draft model. The longest IQ3 test exceeded the time limit.</p>
-        <p class="bench-note"><strong>Newer build.</strong> With squeezed 4-bit memory in Balanced mode, which can change answers, Muse read a 262K-token prompt at 909.4 tok/s. <a href="results/muse-glimmer-1x-wave2au.md">Test details</a></p>
-      </article>
-      <article>
-        <p class="bench-kind">6 B70s · Time to first token</p>
-        <h3>DeepSeek V4.1 Flash 1214</h3>
-        <!-- ARCANE_LIVE_DATA:START deepseek_latency -->
-        <p class="arrival">5.17 s <span aria-hidden="true">→</span> <strong>4.29 s</strong></p>
-        <p class="arrival-label">The first token arrived sooner. Writing speed barely changed.</p>
-        <table aria-label="DeepSeek response time and generation rate">
-          <thead><tr><th scope="col">Build</th><th scope="col">First token</th><th scope="col">Write</th></tr></thead>
+        <p class="bench-spec"><strong>Weights</strong> UD-Q5_K_XL, 20.3 GiB<br><strong>Draft</strong> DFlash-2, Q4_K_M</p>
+        <table>
+          <caption>Tokens per second</caption>
+          <thead><tr><th scope="col">Test</th><th scope="col">Lossless</th><th scope="col">Balanced</th></tr></thead>
           <tbody>
-            <tr><th scope="row"><a href="data/inference-results/fab5cb6fddce29e1ba3a65e43aa47a57a415f156fd1b0f9d7ee0139fce91a5c0.json">Reference</a></th><td>5.17 s</td><td>76.6 tok/s</td></tr>
-            <tr><th scope="row"><a href="data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json">Dec 28</a></th><td>4.29 s</td><td>77.0 tok/s</td></tr>
+            <tr><th scope="row">Prefill, 8K prompt</th><td>784.3</td><td>1,953.6*</td></tr>
+            <tr><th scope="row">Prefill, 262K prompt</th><td>469.5</td><td>962.0*</td></tr>
+            <tr><th scope="row">Decode with draft, short prompts</th><td>55.5</td><td>128.6</td></tr>
+            <tr><th scope="row">Decode without draft, 8K prompt</th><td>23.8</td><td>24.7*</td></tr>
+            <tr><th scope="row">Decode without draft, 262K prompt</th><td>12.1</td><td>19.0*</td></tr>
           </tbody>
         </table>
-        <!-- ARCANE_LIVE_DATA:END -->
-        <p class="bench-note">Median of three runs per build after warmup. Each run read the same 2,048 tokens from scratch and produced the same 32 tokens. Write speed covers the final 31.</p>
-        <p class="bench-note">16K context, UD-IQ2_XXS + MXFP8, DSpark Q8_0 at depth 5. Builds and settings differ. <a href="https://mlbottleneck.com/checkpoints.html#lab">Explore all seven builds on ML Bottleneck</a></p>
+        <p class="bench-note">* Uses 8-bit memory (Q8_0 KV). The other numbers use full 16-bit KV.</p>
+        <p class="bench-note">The draft row averages 12 code, math and writing prompts. The model also found a hidden code in every long prompt, up to 262K tokens. <a href="results/muse-glimmer-1x-3quant-scorecard.md">Test details</a></p>
+      </article>
+      <article>
+        <p class="bench-kind">6 B70s · Chat and code</p>
+        <h3>DeepSeek V4.1 Flash 1214</h3>
+        <p class="bench-spec"><strong>Weights</strong> UD-IQ2_XXS (about 2-bit), MXFP8 Engram<br><strong>Draft</strong> DSpark Q8_0, up to 5 tokens at a time</p>
+        <table>
+          <caption>Tokens per second</caption>
+          <thead><tr><th scope="col">Test</th><th scope="col">Lossless</th><th scope="col">Balanced</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Prefill, 2K prompt</th><td>476.9</td><td>2,580.5</td></tr>
+            <tr><th scope="row">Prefill, 8K prompt</th><td>645.8</td><td>3,485.0</td></tr>
+            <tr><th scope="row">Decode with draft, code</th><td>62.9</td><td>93.1</td></tr>
+            <tr><th scope="row">Decode with draft, math</th><td>89.6</td><td>141.2</td></tr>
+            <tr><th scope="row">Decode with draft, prose</th><td>56.3</td><td>87.0</td></tr>
+          </tbody>
+        </table>
+        <p class="bench-note">Full 16-bit KV in both modes. In Lossless mode, the first token of a 2K prompt took <a href="data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json">4.29 seconds</a>.</p>
+        <p class="bench-note">Decode speed depends on how often the draft guesses right. An earlier 12-task Lossless test measured <a href="#source-runs">45.9 with the draft and 32.3 without it</a>.</p>
+        <p class="bench-note">Test details: <a href="results/deepseek41-wave49.md">prefill</a> · <a href="results/deepseek41-wave33.md">decode</a></p>
       </article>
     </div>
     <aside class="bench-xe1">

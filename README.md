@@ -212,30 +212,50 @@ builds, so compare numbers within a group and not across groups.
 
 MiniMax-H3 was measured for v2.7.1 and LTX 2.5 for v2.7.
 
-| Model | Cards | What it made | Time | Compared with |
-| --- | ---: | --- | ---: | --- |
-| [MiniMax-H3](results/minimax-h3-duet-wave62.md) | 6 | 960×544, 124 frames, stereo sound, 50 steps | **170.87 s per clip** (six clips at once) | 396.6 s per clip in our older PyTorch setup on two cards |
-| [LTX 2.5](docs/release-notes/arcane-v2.7-universal.md) | 4 | 256×256, 145 frames, stereo sound | **4.95 s** | 5.24 s in ComfyUI on the same four cards |
+| Model | Cards | Weights | What it made | Time |
+| --- | ---: | --- | --- | ---: |
+| [MiniMax-H3](results/minimax-h3-duet-wave62.md) | 6 | Pruned BF16, INT8 text encoder | 960×544, 124 frames, stereo sound, 50 steps | **170.87 s per clip**, six clips at once |
+| [LTX 2.5](docs/release-notes/arcane-v2.7-universal.md) | 4 | BF16, distilled | 256×256, 145 frames, stereo sound | **4.95 s**. ComfyUI took 5.24 s on the same cards |
 
 The optional `--vae-bf16` decoder for MiniMax-H3 ran that step 2.55 times as fast on two cards. Its picture
 is not identical (66.14 dB PSNR). [How we checked](results/wave63-minimax-vae-bf16-dblaze-v4.md)
 
-### [Long prompts and first reply](https://neural.download/#recent-benchmarks)
+### [Prefill and decode speeds](https://neural.download/#recent-benchmarks)
 
-Source builds tested December 27 and 28, 2026. One user, Lossless mode, full 16-bit memory (KV).
+Source builds tested December 27 and 28, 2026, with one chat at a time. **Prefill** is how fast the model reads your
+prompt. **Decode** is how fast it writes. Lossless gives the same words these weights give without our shortcuts.
+Balanced is faster, but answers can change. All speeds are in tokens/s.
 
-<!-- ARCANE_LIVE_DATA:START recent_summary -->
-- [Muse Glimmer 1.5 30B](https://neural.download/results/muse-glimmer-1x-3quant-scorecard.json) on one B70, UD-Q4_K_XL, no draft. At 32,768 tokens the retrieval test read 698.7 and wrote 29.1 tokens/s. All 11 measured context and weight combinations retrieved the code. IQ3 at 262,144 was unmeasured.
-- DeepSeek V4.1 Flash 1214 on six B70s, UD-IQ2_XXS with MXFP8 and DSpark Q8_0 at depth 5. Median time to first token went from [5.17 s](https://neural.download/data/inference-results/fab5cb6fddce29e1ba3a65e43aa47a57a415f156fd1b0f9d7ee0139fce91a5c0.json) to [4.29 s](https://neural.download/data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json) across two builds with different settings. Each had three fresh 2,048-token prompts after warmup and the same 32-token output.
-<!-- ARCANE_LIVE_DATA:END -->
+**Muse Glimmer 1.5 30B on one B70.** Weights: UD-Q5_K_XL. Draft: DFlash-2 Q4_K_M. [Test details](results/muse-glimmer-1x-3quant-scorecard.md)
 
-**Newer than the release.** These source builds ran on one B70. The Muse Glimmer 1.5 tests
-used Balanced mode, which can change answers.
+| Test | Lossless | Balanced |
+| --- | ---: | ---: |
+| Prefill, 8K prompt | 784.3 | 1,953.6* |
+| Prefill, 262K prompt | 469.5 | 962.0* |
+| Decode with draft, 12 short prompts | 55.5 | 128.6 |
+| Decode without draft, 8K prompt | 23.8 | 24.7* |
+| Decode without draft, 262K prompt | 12.1 | 19.0* |
 
-- **Muse, very long prompts:** with UD-Q4_K_XL and squeezed 4-bit memory, it read a 262K-token prompt at
-  [909.4 tokens/s](results/muse-glimmer-1x-wave2au.md), up from 672.9 with the new code turned off. That cut the wait from 390 to 288 seconds.
-- **Muse, shorter prompts:** with IQ3_XXS, it read 2,048 tokens at [2,019.5 tokens/s](results/muse-glimmer-1x-wave2at.md). The same
-  work raised drafted writing from 160.9 to 174.2 tokens/s.
+\* Uses 8-bit memory (Q8_0 KV). The other numbers use full 16-bit KV.
+
+**DeepSeek V4.1 Flash 1214 on six B70s.** Weights: UD-IQ2_XXS (about 2-bit) with MXFP8 Engram. Draft: DSpark Q8_0, up to
+five tokens at a time. Full 16-bit KV in both modes. Test details: [prefill](results/deepseek41-wave49.md), [decode](results/deepseek41-wave33.md)
+
+| Test | Lossless | Balanced |
+| --- | ---: | ---: |
+| Prefill, 2K prompt | 476.9 | 2,580.5 |
+| Prefill, 8K prompt | 645.8 | 3,485.0 |
+| Decode with draft, code | 62.9 | 93.1 |
+| Decode with draft, math | 89.6 | 141.2 |
+| Decode with draft, prose | 56.3 | 87.0 |
+
+In Lossless mode, the first token of a 2K prompt took [4.29 seconds](data/inference-results/c660787d9475eeade0a3132d88aa0f49131f22ac85b714ef3ec6fe6e9600a90c.json).
+Decode speed depends on how often the draft guesses right. The [12-task test](#glimmer-15-and-deepseek-flash-1214) below also shows speeds without it.
+
+**Also new in source builds**
+
+- **Muse Glimmer 1.5, very long prompts:** with UD-Q4_K_XL and 4-bit KV in Balanced mode, it read a 262K-token prompt at
+  [909.4 tokens/s](results/muse-glimmer-1x-wave2au.md).
 - **LFM2.5 24B-A2B:** a DSpark draft raised writing from 143.9 to
   [165.5 tokens/s](results/lfm25-dspark-wave67.md) on 2K prompts, in Lossless mode with the same answers. On a 16K prompt it was
   slower than no draft, 59.4 against 88.7. The draft's license allows personal research and evaluation only.
