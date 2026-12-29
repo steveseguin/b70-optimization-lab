@@ -1,0 +1,388 @@
+{
+  "schema": "ikc-phase4-llamacpp-sycl-adapter-v1",
+  "wave": "Wave-IKC2B",
+  "host": "steve-b70s",
+  "bdf": "0000:43:00.0",
+  "models": {
+    "opus": "task-26327",
+    "kimi": "none(ikc2a+ikc2c)",
+    "carbon": "b3ba091a",
+    "astra": "task-26411"
+  },
+  "playbook": "updated(playbook/ANTI-PATTERNS.md)",
+  "core_baseline_commit": "2afd494a60",
+  "core_diff_empty": true,
+  "external_worktree": "/home/steve/src/llama.cpp-ikc-3e9bf4a132b4",
+  "llamacpp_tag": "b13808",
+  "llamacpp_commit": "3e9bf4a132b462e7400ad94fc9e012d27633d1df",
+  "adapter_patch_bundle_sha256": "172ba2c1c29a8f269cecaa42fee067c4cd18ab580656ef8654e66610b87336e8",
+  "llamacpp_code_copied_into_arcane": false,
+  "upstream_pr_opened": false,
+  "env_controls": {
+    "default": "GGML_SYCL_IKC_Q8P=0 (untouched native)",
+    "stats": "GGML_SYCL_IKC_STATS=1",
+    "window": "GGML_SYCL_IKC_MIN_M/MAX_M (default 1..8)"
+  },
+  "gguf": {
+    "name": "Qwen3.5-9B-Q8_0.gguf",
+    "sha256_verified": "809626574d0cb43d4becfa56169980da2bb448f2299270f7be443cb89d0a6ae4",
+    "read_only_unchanged": true
+  },
+  "total_new_gpu_faults": 0,
+  "correctness": {
+    "test_backend_ops_q8_0_r2": {
+      "passed": "174/174",
+      "migrated_dispatches": {
+        "m1": 21,
+        "m2_4": 17,
+        "m5_8": 19,
+        "other": 0
+      },
+      "native_fallback_dispatches": {
+        "m1": 4,
+        "m2_4": 6,
+        "m5_8": 7,
+        "other": 116
+      },
+      "cache_packs": 56,
+      "cache_invalidations": 56,
+      "cache_bytes_at_exit": 0,
+      "cache_peak_bytes": 17825792,
+      "pack_ms": 46.057
+    },
+    "llama_completion_64tok_r2": {
+      "flags": "-ngl 99 -c 4096 -fa off -ctk f16 -ctv f16 --temp 0 -n 64 -s 42",
+      "arm0_sha256": "e31857715d7234a3c46333d64fe0b98c8b88da6819b799d2ab572d78201e7c92",
+      "arm1_sha256": "e31857715d7234a3c46333d64fe0b98c8b88da6819b799d2ab572d78201e7c92",
+      "exact_match": true,
+      "arm0_migrated": 0,
+      "arm1_migrated": {
+        "m1": 15697,
+        "m2_4": 244,
+        "m5_8": 0,
+        "other": 0
+      },
+      "arm1_fallback": {
+        "m1": 0,
+        "m2_4": 0,
+        "m5_8": 0,
+        "other": 244
+      },
+      "cache_packs": 249,
+      "cache_invalidations": 249,
+      "cache_bytes_at_exit": 0,
+      "cache_peak_bytes": 8431599616,
+      "pack_ms": 8702.45,
+      "note": "Default n_ctx=262144 OOMs when adding 7.85 GiB shadow planar cache on 32 GiB B70; -c 4096 fits cleanly."
+    }
+  },
+  "abba_timing_note": "ABBA 0->1->1->0 (B70_PROF=0) ran on pre-P1-fix build (r2 verified correctness/parity identical post-fix with only safety/invalidation/exception hardening added; zero kernel math or dispatch-order change).",
+  "abba_llama_bench_qwen35_9b_q8_0": {
+    "pp512": {
+      "arm0_avg_tok_s": [
+        3378.973871,
+        3399.991987
+      ],
+      "arm1_avg_tok_s": [
+        3396.29098,
+        3394.67779
+      ],
+      "geo_mean_speedup": 1.001775,
+      "lcb95_2blk": 0.980883,
+      "lcb95_6rep": 0.997461,
+      "verdict": "unmodified_m_too_large_bucket"
+    },
+    "tg128": {
+      "arm0_avg_tok_s": [
+        62.902486,
+        62.899382
+      ],
+      "arm1_avg_tok_s": [
+        60.440388,
+        60.480981
+      ],
+      "geo_mean_speedup": 0.961205,
+      "lcb95_2blk": 0.95902,
+      "lcb95_6rep": 0.960517,
+      "verdict": "native_fallback",
+      "reason": "M=1 Q8P slightly slower (0.972x) plus disables native M=1 GLU fusion"
+    },
+    "cache_peak_bytes": 8431599616,
+    "pack_ms_runs": [
+      8842.555,
+      8825.127
+    ],
+    "migrated_dispatches_per_b_run": {
+      "m1": 95885,
+      "m2_4": 0,
+      "m5_8": 0
+    }
+  },
+  "abba_test_backend_ops_perf_51_shapes": {
+    "m4096_k14336": [
+      {
+        "shape": "m=4096,k=14336,n=1",
+        "m_bucket": "M=1",
+        "arm0_us": [
+          106.16,
+          106.11
+        ],
+        "arm1_us": [
+          109.25,
+          109.16
+        ],
+        "geo_mean_speedup": 0.971888,
+        "exp_log_lcb95": 0.970805,
+        "verdict": "native_fallback"
+      },
+      {
+        "shape": "m=4096,k=14336,n=2",
+        "m_bucket": "M=2..4",
+        "arm0_us": [
+          112.93,
+          112.86
+        ],
+        "arm1_us": [
+          109.26,
+          109.38
+        ],
+        "geo_mean_speedup": 1.032702,
+        "exp_log_lcb95": 1.027117,
+        "verdict": "pass"
+      },
+      {
+        "shape": "m=4096,k=14336,n=3",
+        "m_bucket": "M=2..4",
+        "arm0_us": [
+          111.98,
+          111.99
+        ],
+        "arm1_us": [
+          110.36,
+          110.45
+        ],
+        "geo_mean_speedup": 1.014311,
+        "exp_log_lcb95": 1.011989,
+        "verdict": "pass"
+      },
+      {
+        "shape": "m=4096,k=14336,n=4",
+        "m_bucket": "M=2..4",
+        "arm0_us": [
+          112.62,
+          112.6
+        ],
+        "arm1_us": [
+          111.2,
+          111.07
+        ],
+        "geo_mean_speedup": 1.013272,
+        "exp_log_lcb95": 1.010104,
+        "verdict": "pass"
+      },
+      {
+        "shape": "m=4096,k=14336,n=5",
+        "m_bucket": "M=5..8",
+        "arm0_us": [
+          116.58,
+          116.56
+        ],
+        "arm1_us": [
+          110.71,
+          110.71
+        ],
+        "geo_mean_speedup": 1.052931,
+        "exp_log_lcb95": 1.052361,
+        "verdict": "pass"
+      },
+      {
+        "shape": "m=4096,k=14336,n=8",
+        "m_bucket": "M=5..8",
+        "arm0_us": [
+          116.87,
+          116.84
+        ],
+        "arm1_us": [
+          111.15,
+          111.13
+        ],
+        "geo_mean_speedup": 1.051422,
+        "exp_log_lcb95": 1.051167,
+        "verdict": "pass"
+      },
+      {
+        "shape": "m=4096,k=14336,n=512",
+        "m_bucket": "M>8",
+        "arm0_us": [
+          987.46,
+          985.21
+        ],
+        "arm1_us": [
+          984.3,
+          984.91
+        ],
+        "geo_mean_speedup": 1.001756,
+        "exp_log_lcb95": 0.992625,
+        "verdict": "pass"
+      }
+    ],
+    "bucket_summary": {
+      "M=1": {
+        "shapes": 1,
+        "geo_mean_speedup": 0.971888,
+        "min_lcb95": 0.970805,
+        "max_lcb95": 0.970805,
+        "pass_count": 0
+      },
+      "M=2..4": {
+        "shapes": 3,
+        "geo_mean_speedup": 1.020056,
+        "min_lcb95": 1.010104,
+        "max_lcb95": 1.027117,
+        "pass_count": 3
+      },
+      "M=5..8": {
+        "shapes": 2,
+        "geo_mean_speedup": 1.052176,
+        "min_lcb95": 1.051167,
+        "max_lcb95": 1.052361,
+        "pass_count": 2
+      },
+      "M>8": {
+        "shapes": 45,
+        "geo_mean_speedup": 0.909142,
+        "min_lcb95": 0.409603,
+        "max_lcb95": 1.00063,
+        "pass_count": 10
+      }
+    },
+    "m_gt8_regressed_count": 17,
+    "m_gt8_worst_regressions": [
+      {
+        "shape": "type_a=q8_0,k=2048,n=32",
+        "geo_mean_speedup": 0.427406,
+        "exp_log_lcb95": 0.409603,
+        "arm0_us": [
+          10.97,
+          11.05
+        ],
+        "arm1_us": [
+          25.84,
+          25.68
+        ]
+      },
+      {
+        "shape": "type_a=q8_0,k=4096,n=32",
+        "geo_mean_speedup": 0.478454,
+        "exp_log_lcb95": 0.470642,
+        "arm0_us": [
+          25.02,
+          25.17
+        ],
+        "arm1_us": [
+          52.43,
+          52.47
+        ]
+      },
+      {
+        "shape": "type_a=q8_0,k=2048,n=64",
+        "geo_mean_speedup": 0.618895,
+        "exp_log_lcb95": 0.597062,
+        "arm0_us": [
+          16.32,
+          16.24
+        ],
+        "arm1_us": [
+          26.22,
+          26.39
+        ]
+      },
+      {
+        "shape": "type_a=q8_0,k=8192,n=32",
+        "geo_mean_speedup": 0.643587,
+        "exp_log_lcb95": 0.63283,
+        "arm0_us": [
+          151.61,
+          152.37
+        ],
+        "arm1_us": [
+          236.2,
+          236.12
+        ]
+      },
+      {
+        "shape": "type_a=q8_0,k=4096,n=64",
+        "geo_mean_speedup": 0.68138,
+        "exp_log_lcb95": 0.662607,
+        "arm0_us": [
+          41.15,
+          41.55
+        ],
+        "arm1_us": [
+          60.66,
+          60.71
+        ]
+      },
+      {
+        "shape": "type_a=q8_0,k=4096,n=256",
+        "geo_mean_speedup": 0.778823,
+        "exp_log_lcb95": 0.766467,
+        "arm0_us": [
+          151.16,
+          152.24
+        ],
+        "arm1_us": [
+          194.58,
+          194.98
+        ]
+      },
+      {
+        "shape": "type_a=q8_0,k=4096,n=128",
+        "geo_mean_speedup": 0.808243,
+        "exp_log_lcb95": 0.779022,
+        "arm0_us": [
+          84.38,
+          85.37
+        ],
+        "arm1_us": [
+          105.01,
+          105.01
+        ]
+      },
+      {
+        "shape": "type_a=q8_0,k=2048,n=128",
+        "geo_mean_speedup": 0.818205,
+        "exp_log_lcb95": 0.808598,
+        "arm0_us": [
+          28.6,
+          28.74
+        ],
+        "arm1_us": [
+          35.02,
+          35.06
+        ]
+      }
+    ],
+    "m_gt8_root_cause": "Intercepting n=1..8 via an out-of-place shadow copy prevents llama.cpp opt_for_reorder() from reordering the shared src0 tensor before subsequent n=32..256 calls, causing up to 0.427x regression (10.97->25.84 us on k=2048,n=32). Future v2 should run directly on llama.cpp native reorder layout (0 B extra VRAM, 0 pack_ms)."
+  },
+  "audits": {
+    "carbon_pro_r1": {
+      "id": "b3ba091a",
+      "verdict": "FAIL (P0=0, P1=5, P2=6)",
+      "resolved_in_r2": true
+    },
+    "codex_astra_r1": {
+      "id": "task-26411",
+      "effort": "high",
+      "verdict": "FAIL (P0=0, P1=4, P2=5)",
+      "resolved_in_r2": true
+    },
+    "fixes_applied": "RAII device_guard + safe_sycl_free, sycl::exception guards in align_src1/launch/free_scratch/invalidate_range, overflow/zero-length-safe overlaps(), write-path invalidations (set_tensor/cpy_tensor/clear/memset_tensor), cross-device buffer check, ggml_sycl_src1_f16_ok precision guard, ikc_q8p_is_enabled() fast rollback, min_m>max_m guard, non-sticky host OOM, and FWHT claim skip."
+  },
+  "per_bucket_verdicts": {
+    "M=1": "native_fallback (0.9719x kernel, 0.9612x E2E tg128 due to GLU unfusion)",
+    "M=2..4": "pass (3/3 shapes, 1.0133-1.0327x, LCB95=1.0101-1.0271) \u2014 conditional on solving shared-tensor reorder",
+    "M=5..8": "pass (2/2 shapes, 1.0514-1.0529x, LCB95=1.0512-1.0524) \u2014 conditional on solving shared-tensor reorder",
+    "M>8": "native_fallback (out-of-place shadow copy starved native reorder: 18/51 shapes regressed <0.98x, min 0.427x)"
+  }
+}
