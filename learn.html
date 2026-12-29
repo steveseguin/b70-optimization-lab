@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Learn how to run local AI on Intel Arc — neural.download</title>
-<meta name="description" content="Explore Arcane v2.5 on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
+<meta name="description" content="Explore Arcane on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -18,7 +18,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn.html">
 <meta property="og:title" content="Learn how to run local AI on Intel Arc — neural.download">
-<meta property="og:description" content="Explore Arcane v2.5 on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
+<meta property="og:description" content="Explore Arcane on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -30,11 +30,11 @@
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn.html">
 <meta name="twitter:title" content="Learn how to run local AI on Intel Arc — neural.download">
-<meta name="twitter:description" content="Explore Arcane v2.5 on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
+<meta name="twitter:description" content="Explore Arcane on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"CollectionPage","name":"Learn how to run local AI on Intel Arc","description":"Explore Arcane v2.5 on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.","url":"https://neural.download/learn.html","dateModified":"2026-12-23","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"CollectionPage","name":"Learn how to run local AI on Intel Arc","description":"Explore Arcane on Intel Arc Pro B70. Choose weights, measure long prompts, compare verified drafting methods and try image, video and audio inputs.","url":"https://neural.download/learn.html","dateModified":"2026-12-23","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <link rel="stylesheet" href="site.css">
 </head>
@@ -59,22 +59,22 @@
     <div class="actions"><a href="#setup">Explore 13 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
   </div>
   <figure class="sample">
-    <p class="eyebrow">Arcane v2.5 · Decode in tok/s</p>
+    <p class="eyebrow">Arcane v2.0 · Decode in tok/s</p>
     <h2>Qwen4-35B-A3B</h2>
     <p>XeBit4 · DFlash-2 · Lossless · FP16 KV</p>
     <div class="reading-bar"><span>1× B70</span><meter min="0" max="500" value="313.1" aria-label="1 card decode, tokens per second"></meter><b>313.1</b></div>
     <div class="reading-bar"><span>2× B70</span><meter min="0" max="500" value="414.0" aria-label="2 card decode, tokens per second"></meter><b>414.0</b></div>
     <div class="reading-bar"><span>4× B70</span><meter min="0" max="500" value="473.1" aria-label="4 card decode, tokens per second"></meter><b>473.1</b></div>
-    <figcaption>Single-user Lossless mean (32 GiB VRAM/card). Uncached 1× P4096 prefill reaches 13,104 tok/s and 1× c=8 wide DFlash-2 hits 530.4 tok/s in Balanced/Speed. <a href="downloads.html#lab-results">View charts and evidence →</a></figcaption>
+    <figcaption>Single-user Lossless mean (32 GiB VRAM/card). Three short prompts, one user. <a href="downloads.html#lab-results">View charts and evidence →</a></figcaption>
   </figure>
 </div></header>
 
 <main id="main"><div class="wrap">
 <section id="cookbook" class="cookbook" aria-labelledby="cookbook-title">
   <div class="prose">
-    <p class="eyebrow">Arcane v2.5-universal</p>
+    <p class="eyebrow">One engine for every guide</p>
     <h2 id="cookbook-title">Arcane cookbook</h2>
-    <p>One unified C++/SYCL/ESIMD binary covers 19 architectures with bundled Intel runtime libraries. Use the <a href="downloads.html#universal-release">prebuilt v2.5 bundle</a> or <a href="learn/runtimes.html#current-build">build from source</a>. See the <a href="docs/release-notes/arcane-v2.5-universal.md">v2.5 release notes</a> and <a href="downloads.html#release-results">benchmark results</a>.</p>
+    <p>Arcane reads 20 families of model files and comes with the Intel libraries it needs. See <a href="index.html#supported-models">which models we tested</a>. Use the <a href="downloads.html#universal-release">ready-made download</a> or <a href="learn/runtimes.html#current-build">build from source</a>. See the <a href="docs/release-notes/arcane-v2.7.1-universal.md">v2.7.1 release notes</a> and <a href="downloads.html#release-results">benchmark results</a>.</p>
   </div>
   <div class="shortcuts">
     <a href="learn/runtimes.html#multi-gpu">Direct Level Zero GPU P2P and fused HC combine</a>
@@ -177,7 +177,7 @@
 
 <div class="prose">
   <aside class="callout key"><strong class="tag">Reading the evidence</strong>
-    <p>Start with <a href="learn/speculative-methods.html#quality">Lossless</a> to check output against the same weights with full 16-bit KV. Balanced and Speed can change answers. Follow <a href="downloads.html#lab-results">Lab measurements</a> and the <a href="docs/release-notes/arcane-v2.5-universal.md">v2.5 release notes</a> for the model, workload and result of each test.</p>
+    <p>Start with <a href="learn/speculative-methods.html#quality">Lossless</a> to check output against the same weights with full 16-bit KV. Balanced and Speed can change answers. Follow <a href="downloads.html#lab-results">Lab measurements</a> and the <a href="docs/release-notes/arcane-v2.7.1-universal.md">v2.7.1 release notes</a> for the model, workload and result of each test.</p>
   </aside>
 </div>
 </div></main>

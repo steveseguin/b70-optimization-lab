@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arcane v1.7a, llama.cpp and vLLM on Intel Arc — neural.download</title>
-<meta name="description" content="Choose an Arcane v1.7a source build or the v1.6 Linux bundle, inspect Level Zero peer access and compare a host-staged run.">
+<title>Arcane, llama.cpp and vLLM on Intel Arc — neural.download</title>
+<meta name="description" content="Choose the Arcane Linux download or a source build, inspect Level Zero peer access and compare a host-staged run.">
 <link rel="icon" href="../favicon.ico" sizes="32x32">
 <link rel="icon" href="../favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
@@ -17,8 +17,8 @@
 <meta property="og:site_name" content="neural.download">
 <meta property="og:locale" content="en_US">
 <meta property="og:url" content="https://neural.download/learn/runtimes.html">
-<meta property="og:title" content="Arcane v1.7a, llama.cpp and vLLM on Intel Arc — neural.download">
-<meta property="og:description" content="Choose an Arcane v1.7a source build or the v1.6 Linux bundle, inspect Level Zero peer access and compare a host-staged run.">
+<meta property="og:title" content="Arcane, llama.cpp and vLLM on Intel Arc — neural.download">
+<meta property="og:description" content="Choose the Arcane Linux download or a source build, inspect Level Zero peer access and compare a host-staged run.">
 <meta property="og:image" content="https://neural.download/og-image.png">
 <meta property="og:image:secure_url" content="https://neural.download/og-image.png">
 <meta property="og:image:type" content="image/png">
@@ -29,15 +29,15 @@
 <meta name="twitter:site" content="@xyster">
 <meta name="twitter:creator" content="@xyster">
 <meta name="twitter:url" content="https://neural.download/learn/runtimes.html">
-<meta name="twitter:title" content="Arcane v1.7a, llama.cpp and vLLM on Intel Arc — neural.download">
-<meta name="twitter:description" content="Choose an Arcane v1.7a source build or the v1.6 Linux bundle, inspect Level Zero peer access and compare a host-staged run.">
+<meta name="twitter:title" content="Arcane, llama.cpp and vLLM on Intel Arc — neural.download">
+<meta name="twitter:description" content="Choose the Arcane Linux download or a source build, inspect Level Zero peer access and compare a host-staged run.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Local AI on Intel Arc Pro B70">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"TechArticle","name":"Arcane v1.7a, llama.cpp and vLLM on Intel Arc","description":"Choose an Arcane v1.7a source build or the v1.6 Linux bundle, inspect Level Zero peer access and compare a host-staged run.","url":"https://neural.download/learn/runtimes.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Arcane v1.7a, llama.cpp and vLLM on Intel Arc","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
+{"@context":"https://schema.org","@type":"TechArticle","name":"Arcane, llama.cpp and vLLM on Intel Arc","description":"Choose the Arcane Linux download or a source build, inspect Level Zero peer access and compare a host-staged run.","url":"https://neural.download/learn/runtimes.html","dateModified":"2026-12-11","inLanguage":"en","isAccessibleForFree":true,"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"headline":"Arcane, llama.cpp and vLLM on Intel Arc","author":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"}}
 </script>
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Arcane v1.7a, llama.cpp and vLLM on Intel Arc","item":"https://neural.download/learn/runtimes.html"}]}
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"Learn","item":"https://neural.download/learn.html"},{"@type":"ListItem","position":3,"name":"Arcane, llama.cpp and vLLM on Intel Arc","item":"https://neural.download/learn/runtimes.html"}]}
 </script>
 <link rel="stylesheet" href="../site.css">
 </head>
@@ -55,7 +55,7 @@
 </div></div>
 
 <header class="hero"><div class="wrap">
-  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 07 <span>/</span> Arcane v1.7a</p>
+  <p class="breadcrumb"><a href="../learn.html">Learn</a> <span>/</span> Guide 07 <span>/</span> Arcane</p>
   <h1>Running Arcane on Intel Arc</h1>
   <p>The runtime loads the weights and runs the model. The server receives your requests. Match the two before you test a new feature or compare two machines.</p>
 </div></header>
@@ -71,10 +71,10 @@
   </aside>
   <article class="prose">
   <h2 id="choice">Which runtime fits your model?</h2>
-  <p><strong>Arcane v1.7a</strong> uses a unified C++/SYCL/ESIMD binary for Intel Xe2. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md#dispatch-and-translation-units">7-TU build</a> links six translation units for model code and one for the host command line. They share GPU kernels. The loader recognizes 17 GGUF architecture keys across <a href="models.html">17+ architectures and variants</a>, plus Qwen4 safetensors.</p>
+  <p><strong>Arcane</strong> uses a unified C++/SYCL/ESIMD binary for Intel Xe2. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md#dispatch-and-translation-units">build</a> links eight translation units that share GPU kernels. The loader recognizes 20 GGUF <a href="models.html">architecture keys</a>, plus Qwen4 safetensors.</p>
   <p><strong>Replaying an older result?</strong> Match the recipe’s runtime. The <a href="../guides.html?q=llama.cpp">llama.cpp recipes</a> use SYCL builds for GGUF files. The <a href="../guides.html?q=vLLM">vLLM XPU recipes</a> pin containers, batching settings and patches. The same model name can hide different weight formats and arithmetic.</p>
   <aside class="callout key"><strong class="tag">Which version do I have?</strong>
-    <p>The <a href="../downloads.html#universal-release">v1.6 Linux bundle</a> includes the Intel runtime libraries. You need a GPU driver and weights. The <a href="../docs/release-notes/arcane-v1.7a-7tu-gpumtp-k18-shortconv-receipts.json">v1.7a lab checks</a> cover a later source build. Use matching source for native video, audio helpers and standalone PromptLookup.</p>
+    <p>The <a href="../downloads.html#universal-release">Linux download</a> includes the Intel runtime libraries. You need a GPU driver and weights. Lab tests of source builds can be newer than the download, so check which one a result used.</p>
   </aside>
 
   <h2 id="current-build">Use a matching engine and server</h2>
