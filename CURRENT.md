@@ -1,5 +1,11 @@
 # Current Workspace State
 
+- Dec 29 (UTC) **Wave-IKC1E — Pinned External `llama.cpp b13808` (`3e9bf4a132b4`) SYCL + Vulkan Baselines on `steve-b70s` (`Qwen3.5-9B-Q8_0` `63.05 tok/s` / `pp512 3,419 tok/s`, `TOTAL_NEW_GPU_FAULTS=0`):**
+  - models: opus=none kimi=none astra=none carbon=none *(external baseline run; `IKC2A` next uses full rotation)*
+  - playbook: no-change(external pinned llama.cpp b13808 baseline capture for Phase 3 Vulkan rival P and Phase 4 SYCL adapter; zero Arcane kernel edits)
+  - **External Clone (outside repo):** `/home/steve/src/llama.cpp-ikc-3e9bf4a132b4` (`build-vulkan 399M`, `build-sycl 412M`, `/` `51G` free). Read-only GGUF SHA-256s pinned (`Qwen3-4B-Q4_K_M`: `f6f85177…`, `Qwen3.5-9B-Q8_0`: `80962657…` — `250/250` native `Q8_0` matrices, `K=4096/12288`).
+  - **Live Card-0 (`-ngl 99 -fa 0 -ctk f16 -ctv f16 -r 3`, `B70_PROF=0`):** Vulkan `Qwen3-4B-Q4_K_M` `pp512=803.72` / `tg128=69.99 tok/s`; SYCL `Qwen3-4B-Q4_K_M` `pp512=5,050.19` / `tg128=105.09` (`[15.47 cold, 150.00, 149.80]`); SYCL `Qwen3.5-9B-Q8_0` **`pp512=3,419.28 ± 15.97` / `tg128=63.05 ± 0.04 tok/s`**. `test-backend-ops` `RMS_NORM` (`121/121` Vk, `61/61` SYCL) & `MUL_MAT type_a=q8_0` (`m=4096,k=14336`: SYCL `n=8 116.78 µs / 8.05 TFLOPS` vs Vk `513.32 µs / 1.83 TFLOPS`). `TOTAL_NEW_GPU_FAULTS=0`. **Receipts:** [`results/ikc-phase4-llamacpp-baseline-steve-b70s.md`](results/ikc-phase4-llamacpp-baseline-steve-b70s.md), [`results/ikc-phase4-llamacpp-baseline-steve-b70s.json`](results/ikc-phase4-llamacpp-baseline-steve-b70s.json).
+
 - Dec 29 (UTC) **Wave-73E — `ikc-v0.9-internal` Internal Freeze (SPDX `MIT-0 OR Apache-2.0`, Consumer Inventory Refresh, `ikc.pyz` Smoke `36,184 B`, Phase 3/4 Handed Off to `steve-b70s`; Zero GPU / Zero External Pub):**
   - models: opus=W73D2 kimi=W73E astra=W73E carbon=W73D2
   - playbook: no-change(IKC v0.9 internal freeze, SPDX alignment, direct-consumer inventory refresh, and Phase 3/4 handoff docs; zero GPU runs or kernel edits)
