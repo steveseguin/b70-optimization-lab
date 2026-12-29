@@ -3,6 +3,7 @@
 // feeds bit-exact SG16 SIMT decode and coalesced Xe2 XMX verification/prefill.
 #include "xe2_q4k_uniform.hpp"
 #include "xe2_q4k_muse_bf16x2_dpas.hpp"
+#include "platform.hpp"
 #include <algorithm>
 #include <atomic>
 #include <thread>
