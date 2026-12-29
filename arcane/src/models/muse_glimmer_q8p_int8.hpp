@@ -581,8 +581,8 @@ template <int WK, int WM, Hint H = Hint::none, bool P32 = false, int MT = 2, int
 struct Q8SplitKernel : Props {
     static constexpr int WS = WM * WN, WG = WK * WS, TROWS = 8 * MT, ROWS = TROWS * WM, COLS = 16 * WN, kLocal = WG;
     static constexpr uint32_t PART = MT * 512u, SLM = WK > 1 ? uint32_t(WG) * PART : 64u;
-    static_assert(WM >= 1 && WN >= 1 && (WK == 1 || WK == 2 || WK == 3 || WK == 4 || WK == 6 || WK == 8) && WG <= 64 && SLM <= 64 * 1024 && (!P32 || WM == 1) &&
-                  (MT == 2 || (MT == 4 && WM == 1)));
+    static_assert(WM >= 1 && WN >= 1 && (WK == 1 || WK == 2 || WK == 3 || WK == 4 || WK == 6 || WK == 8 || WK == 13 || WK == 26) &&
+                  WG <= 64 && SLM <= 32 * 1024 && (!P32 || WM == 1) && (MT == 2 || (MT == 4 && WM == 1)));
     Args a;
 
     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
@@ -1107,7 +1107,19 @@ inline const FewRows& few_rows_env() {
     return on;
 }
 
-inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0) {
+// Narrow Q8_0_P matrices (wk / wk+wv, width <= 512) with K > 4096: 26 superblocks split exactly over 13 (2 per thread, SLM 13 KiB) or
+// 26 (1 per thread, SLM 26 KiB) threads per 16-column tile with AHEAD=true prefetch. Row reduction order is fixed for a given WK
+// (not the bits of WK=1: FP32 partial sums add in another order; Balanced / Speed only).
+inline constexpr bool narrow_wk_shape(int width, int K, int M, int narrow_wk) noexcept {
+    return (narrow_wk == 13 || narrow_wk == 26) && M >= 1 && M <= 16 && width > 0 && width <= 512 && (width % 16) == 0 &&
+           K > 4096 && (K % 256) == 0 && ((K / 256) % narrow_wk) == 0;
+}
+
+inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0, int narrow_wk = 0) {
+    if (!force_ks && narrow_wk_shape(width, a.K, a.M, narrow_wk)) {
+        if (narrow_wk == 13) return kq::submit<Q8SplitKernel<13, 1, Hint::none, false, 2, 1, true>>(q, a, width);
+        return kq::submit<Q8SplitKernel<26, 1, Hint::none, false, 2, 1, true>>(q, a, width);
+    }
     const bool m32 = kq::m32_split(a.M);   // a thread holds all 17 .. 32 rows when K is split (WK >= 2)
     if (a.M <= 16 && !force_ks) {
         if (a.K <= 4096 && a.K >= 2048 && (a.n0 | a.n1 | a.n2 | a.n3) % 32 == 0 && few_rows_env().wo_ahead)
@@ -1173,8 +1185,10 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
 // y[i] = x . W[i]^T. x and every output must not overlap the scratch, which holds kq::scratch_bytes(M, K), or kq::p32_scratch_bytes(M, K)
 // with p32_in. same: it still holds the rounded rows of this x in that layout, from here or from kq::try_int8, and x is not read.
 // force_ks: only for scales per 256 K.
+// narrow_wk: B70_MUSE_Q8P_NARROW_WK (read by the caller in muse_glimmer_graph.hpp; 0 = legacy int8_rows(), 13 or 26 for narrow_wk_shape()).
+// Never affects p32_in or force_ks; `same` reuse of the already-rounded rows in scratch is unchanged.
 [[nodiscard]] inline bool try_int8(sycl::queue& q, const Mats& mats, const float* x, void* scratch, size_t cap, int K, int M, bool same,
-                                   int force_ks = 0, bool p32_in = false) {
+                                   int force_ks = 0, bool p32_in = false, int narrow_wk = 0) {
     if (!q.is_in_order() || (p32_in && force_ks) || !q8p::int8_ok(mats, x, scratch, cap, K, M, same, p32_in)) return false;
     if (!same) {
         if (p32_in) kq::launch_quant_p32(q, x, scratch, M, K);
@@ -1185,7 +1199,7 @@ inline bool int8_p32_ok(const Mats& mats, const void* rows, size_t cap, int K, i
     a.scale = reinterpret_cast<const float*>(a.x + size_t(M) * K);
     a.pad = kq::pad32(M);
     if (p32_in) project_p32(q, a, mats.width());
-    else int8_rows(q, a, mats.width(), force_ks);
+    else int8_rows(q, a, mats.width(), force_ks, narrow_wk);
     return true;
 }
 

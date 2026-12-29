@@ -154,20 +154,11 @@ void test_mutual_exclusion_and_vnni_fallback_policy() {
 #if W2AM_HAVE_Q4K_RAW_HEADER
 void test_q4kraw_env_toggles() {
     using namespace b70::muse::q4kraw;
-    ::setenv("B70_MUSE_Q4K_RAW_FAST", "0", 1);
-    ::setenv("B70_MUSE_Q4K_RAW_DPAS", "1", 1);
-    check(!env_q4k_raw_fast_enabled(), "q4kraw FAST=0 disables master switch");
-    check(!env_q4k_raw_dpas_enabled(), "q4kraw DPAS=1 cannot enable DPAS when master FAST=0");
-    ::setenv("B70_MUSE_Q4K_RAW_FAST", "1", 1);
-    ::setenv("B70_MUSE_Q4K_RAW_DPAS", "0", 1);
-    check(env_q4k_raw_fast_enabled(), "q4kraw FAST=1 enables master switch");
-    check(!env_q4k_raw_dpas_enabled(), "q4kraw FAST=1 DPAS=0 keeps exact mode");
-    ::setenv("B70_MUSE_Q4K_RAW_DPAS", "1", 1);
-    check(env_q4k_raw_dpas_enabled(), "q4kraw FAST=1 DPAS=1 enables DPAS");
-    ::unsetenv("B70_MUSE_Q4K_RAW_DPAS");
-    check(!env_q4k_raw_dpas_enabled(), "q4kraw DPAS defaults to false when unset");
-    ::unsetenv("B70_MUSE_Q4K_RAW_FAST");
-    check(!env_q4k_raw_fast_enabled(), "q4kraw FAST defaults to false when unset");
+    // Env toggles moved to muse_glimmer_graph.hpp in Wave-2AS (zero getenv in q4k_raw_fast.hpp).
+    // Verify the explicit wide_dpas(M, mt16) selector contract directly.
+    check(!wide_dpas(1, false) && !wide_dpas(8, false) && !wide_dpas(24, false), "wide_dpas false for M <= 24");
+    check(wide_dpas(25, false) && wide_dpas(512, false), "wide_dpas true for M >= 25 when mt16=false");
+    check(!wide_dpas(25, true) && !wide_dpas(512, true), "wide_dpas false when mt16=true");
 }
 
 void test_q4kraw_shapes_and_band_map() {

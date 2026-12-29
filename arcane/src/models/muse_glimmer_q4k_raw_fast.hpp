@@ -37,13 +37,12 @@
 
 namespace b70::muse::q4kraw {
 
-// Both default OFF until the live ABBA. Callers cache once per graph construction.
-inline bool env_q4k_raw_fast_enabled() { return env_flag("B70_MUSE_Q4K_RAW_FAST", false); }
-inline bool env_q4k_raw_dpas_enabled() { return env_q4k_raw_fast_enabled() && env_flag("B70_MUSE_Q4K_RAW_DPAS", false); }
+// B70_MUSE_Q4K_RAW_FAST (default off) and B70_MUSE_Q4K_RAW_DPAS (default off) are read once per graph in
+// muse_glimmer_graph.hpp — this header reads no environment variables.
 
-// From 25 rows of x on launch_fast_dpas runs work-groups of two teams. B70_MUSE_IQ_DPAS_MT16=1 goes back to those of one team and 16 rows; the
-// bits of y are the same.
-inline bool wide_dpas(int M) { return M >= 25 && !env_flag("B70_MUSE_IQ_DPAS_MT16", false); }
+// From 25 rows of x on launch_fast_dpas runs work-groups of two teams. mt16 (B70_MUSE_IQ_DPAS_MT16=1, read by the caller) goes back to
+// those of one team and 16 rows; the bits of y are the same.
+inline bool wide_dpas(int M, bool mt16 = false) noexcept { return M >= 25 && !mt16; }
 
 inline constexpr bool supported_type(uint32_t t) { return t == GGML_Q4_K; }
 namespace xt16 = b70::kernels::registry::xetile16_v0;
@@ -502,12 +501,12 @@ inline bool launch_exact_fp32(sycl::queue& q, uint32_t type, const uint8_t* w, c
 
 // LOSSY from M = 2 on, y = W x or y += W x. w holds permuted tiles. One row goes to the exact kernel. false: nothing was launched.
 inline bool launch_fast_dpas(sycl::queue& q, uint32_t type, const uint8_t* w, const float* x, float* y, int M, int N, int K,
-                             bool add_to_y = false) {
+                             bool add_to_y = false, bool dpas_mt16 = false) {
     if (M == 1) return launch_exact_fp32(q, type, w, x, y, M, N, K, add_to_y);
     if (!valid_launch(q, type, w, x, y, M, N, K)) return false;
     const dev::Geometry a{reinterpret_cast<const uint32_t*>(w), x, y, M, N, K, add_to_y};
     if (M <= 8) submit<dev::Q4kDpasKernel<8, 1>, 8>(q, a);
-    else if (!wide_dpas(M)) submit<dev::Q4kDpasKernel<16, 1>, 16>(q, a);
+    else if (!wide_dpas(M, dpas_mt16)) submit<dev::Q4kDpasKernel<16, 1>, 16>(q, a);
     else submit<dev::Q4kDpasKernel<16, 2>, 16>(q, a);
     return true;
 }
@@ -517,7 +516,7 @@ inline bool launch_fast_dpas(sycl::queue& q, uint32_t type, const uint8_t* w, co
 inline bool permute_matrix_gpu(sycl::queue&, uint32_t, void*, int, int) { return false; }
 inline bool unpermute_matrix_gpu(sycl::queue&, uint32_t, void*, int, int) { return false; }
 inline bool launch_exact_fp32(sycl::queue&, uint32_t, const uint8_t*, const float*, float*, int, int, int, bool = false) { return false; }
-inline bool launch_fast_dpas(sycl::queue&, uint32_t, const uint8_t*, const float*, float*, int, int, int, bool = false) { return false; }
+inline bool launch_fast_dpas(sycl::queue&, uint32_t, const uint8_t*, const float*, float*, int, int, int, bool = false, bool = false) { return false; }
 
 #endif
 

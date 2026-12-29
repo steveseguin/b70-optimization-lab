@@ -39,6 +39,7 @@
 //
 // Scale planes are [block of K][row], not [row][block]: 16 rows are one cache line for the writer and for the reader. Codes lie as DPAS takes them, in
 // VNNI blocks of 16 rows x 32 K (code_at()): neither side transposes anything.
+// UnpackKernel (Wave-2AS) packs codes directly into VNNI dwords: integer/pair-LUT for Q3_K/Q2_K/Q2_0/IQ1_*/IQ4_XS, FP16 SLM grids for IQ3_*/IQ2_*.
 // No memory of its own: the caller lends dead buffers (Room), and plan() refuses what does not fit or overlaps. No switches are read here.
 // Kernels: 11 UnpackKernel, 2 QuantKernel, 4 StripQ8pTeamKernel. Four more than Wave-2AP: QuantKernel256, UnpackKernel<Q2_K>, chain and mins. None
 // more for chain_all, which UnpackKernel is told at run time.
@@ -492,6 +493,54 @@ ESIMD_INLINE U16 top_nibble(U16 w) SYCL_ESIMD_FUNCTION {
     return most >> 28u;
 }
 
+// Codes are made four to a dword, columns 4 j to 4 j + 3 of a row, which is a dword of the strip as DPAS takes it: nothing is transposed.
+using Rows = es::simd<uint16_t, 32>;   // two 16-bit lanes for each of the 16 rows
+ESIMD_INLINE U16 bytes4(U16 v) SYCL_ESIMD_FUNCTION { return v * 0x01010101u; }
+// Two's complement of four codes -128 .. 127 from their signed sum of c << 8 j. With 128 on top of each no byte borrows from the next.
+ESIMD_INLINE U16 wrap_bytes(U16 sum) SYCL_ESIMD_FUNCTION { return U16(sum + 0x80808080u) ^ 0x80808080u; }
+// t[x] for the 2 bits x of every byte; the other bits of x are ignored. t: a code in all four bytes.
+ESIMD_INLINE U16 pick4(U16 x, U16 t0, U16 t1, U16 t2, U16 t3) SYCL_ESIMD_FUNCTION {
+    constexpr es::bfn_t F = (es::bfn_t::x & es::bfn_t::z) | (es::bfn_t::y & ~es::bfn_t::z);
+    const U16 a = iqd::and_bits(x, 0x01010101u) * 255u, b = iqd::and_bits(x >> 1u, 0x01010101u) * 255u;
+    return es::bfn<F>(U16(es::bfn<F>(t3, t2, a)), U16(es::bfn<F>(t1, t0, a)), b);
+}
+// Four fields of 2 bits, in the low byte, to a byte each.
+ESIMD_INLINE U16 spread4(U16 v) SYCL_ESIMD_FUNCTION {
+    v = iqd::and_bits(v, 0xffu);
+    v = iqd::and_bits(v | (v << 12u), 0x000f000fu);
+    return iqd::and_bits(v | (v << 6u), 0x03030303u);
+}
+// The grids of iqfast are FP16. In SLM they are int8, four to a dword: half the bytes for every gather. IQ2_* have the values 8, 25 and 43 alone, and
+// v >> 4 = 0, 1, 2 in their place. All threads of the group together.
+template <int LUT_DW, int THREADS, bool INDEX>
+ESIMD_INLINE void grid8_to_slm(const uint32_t* grid, int tid) SYCL_ESIMD_FUNCTION {
+    constexpr int per = LUT_DW / THREADS, step = per < 64 ? per : 64;
+    static_assert(per * THREADS == LUT_DW && per % step == 0 && step >= 8);
+    #pragma unroll
+    for (int i = 0; i < per; i += step) {
+        const int at = tid * per + i;
+        es::simd<uint32_t, step> g = iqd::load<step>(grid + at);
+        es::simd<int16_t, step * 2> v = es::simd<hf, step * 2>(g.template bit_cast_view<hf>());   // integers: exact
+        if constexpr (INDEX) v >>= int16_t(4);
+        es::simd<uint8_t, step * 2> b = v.template bit_cast_view<uint8_t>().template select<step * 2, 2>(0);
+        es::slm_block_store<uint32_t, step / 2>(uint32_t(at) * 2u, es::simd<uint32_t, step / 2>(b.template bit_cast_view<uint32_t>()));
+    }
+    es::barrier();
+}
+inline constexpr bool grid_of_3(uint32_t t) noexcept { return t == GGML_IQ2_S || t == GGML_IQ2_XS || t == GGML_IQ2_XXS; }
+template <class Grid>
+inline constexpr bool grid_is(const Grid& g, bool (*ok)(int)) noexcept {
+    for (const auto v : g)
+        for (size_t j = 0; j < sizeof(v); ++j)
+            if (!ok(int(v >> (8 * j) & 255u))) return false;
+    return true;
+}
+inline constexpr bool ok_iq2(int v) noexcept { return v == 8 || v == 25 || v == 43; }
+static_assert(grid_is(iquant_detail::iq2s_grid, ok_iq2) && grid_is(iquant_detail::iq2xs_grid, ok_iq2) && grid_is(iquant_detail::iq2xxs_grid, ok_iq2));
+// Grid magnitude bounds (IQ3_* use Wave-2AR FP16 SLM path; IQ2_* verified for exact table range).
+static_assert(grid_is(iquant_detail::iq3s_grid, [](int v) { return v % 2 == 1 && v <= 15; }) &&
+              grid_is(iquant_detail::iq3xxs_grid, [](int v) { return (v % 8 == 4 && v <= 52) || v == 62; }));
+
 // The decoder of a type, its integer codes and their scale. In p32 a code is a value of the grid. In chain it is that times its scale, on one unit for
 // 256 K.
 template <uint32_t WType>
@@ -505,16 +554,19 @@ struct Codes {
     F f;
     bool p32;
     F16 inv, step;             // chain
-    es::simd<hf, 32> times;    // what a value of the grid is multiplied by, for both values of a pair
+    // code = value * times to the nearest integer, ties to even. Wave-2AR had it from an FP16 mad, 1.5 * 2^10 + v * times, whose one rounding is this
+    // one (VC makes a mad of a product and a sum under -ffp-contract=off too). See set_factor().
+    static constexpr bool IQ3 = WType == GGML_IQ3_S || WType == GGML_IQ3_XXS;
+    static constexpr bool FP16_GRID = IQ3 || grid_of_3(WType);
+    es::simd<hf, 32> times;    // IQ4_XS, IQ3_*, IQ2_*
+    U16 t0, t1, t2;            // IQ1_*, Q2_0: the codes of the few values, in all four bytes
     ESIMD_INLINE void block(const uint32_t* tile, bool use_p32) SYCL_ESIMD_FUNCTION {
         f.block(tile);
         p32 = use_p32;
-        times = hf(EIGHTHS ? 8.0f : 1.0f);
-        if (!p32) requant(tile);
+        if (p32) set_factor(F16(EIGHTHS ? 8.0f : 1.0f));
+        else requant(tile);
     }
     ESIMD_INLINE void iblock(const uint32_t* tile, int ib) SYCL_ESIMD_FUNCTION { f.iblock(tile, ib); }
-    template <int STEP>
-    ESIMD_INLINE void unpack(iqd::Vnni& w) SYCL_ESIMD_FUNCTION { f.template unpack<STEP>(w); }
     // inv and the unit of a row, from its largest scale s: values up to v times scales up to s fit in +-127 as they are, or v s becomes kTopCode.
     ESIMD_INLINE void requant(const uint32_t* tile) SYCL_ESIMD_FUNCTION {
         F16 d{};
@@ -612,12 +664,85 @@ struct Codes {
         if constexpr (!SINGLE) raw_s.merge(0.0f, inv == 0.0f);   // avoid Inf * 0 before multiplication
         F16 s = raw_s * inv;
         if constexpr (EIGHTHS) s *= 8.0f;
-        const es::simd<hf, 16> m = s;
-        times.template select<16, 2>(0) = m;
-        times.template select<16, 2>(1) = m;
+        set_factor(F16(es::simd<hf, 16>(s)));   // the 11 bits that the FP16 factor of Wave-2AR had
     }
     // FP16 whose low byte is the code: 1.5 * 2^10 + code. Exact in p32, to the nearest integer in chain.
     ESIMD_INLINE es::simd<hf, 32> biased(es::simd<hf, 32> v) SYCL_ESIMD_FUNCTION { return v * times + hf(1536.0f); }
+    // |V| m as four equal bytes: 6 + 11 bits, exact in FP32, and rounded once.
+    static ESIMD_INLINE U16 code_of(F16 m, float v) SYCL_ESIMD_FUNCTION {
+        F16 c = esx::fma<float, 16>(m, F16(v), F16(kBiasF));
+        return bytes4(iqd::and_bits(U16(c.template bit_cast_view<uint32_t>()), 0xffu));
+    }
+    ESIMD_INLINE void set_factor(F16 m) SYCL_ESIMD_FUNCTION {
+        if constexpr (WType == GGML_IQ4_XS || FP16_GRID) {
+            const es::simd<hf, 16> h = m;
+            times.template select<16, 2>(0) = h;
+            times.template select<16, 2>(1) = h;
+        } else if constexpr (EIGHTHS) {
+            t0 = code_of(m, 0.125f), t1 = code_of(m, 0.875f), t2 = code_of(m, 1.125f);
+        } else {
+            static_assert(WType == GGML_Q2_0);
+            t0 = code_of(m, -1.0f), t1 = code_of(m, 1.0f), t2 = code_of(m, 2.0f);
+        }
+    }
+    // Columns 4 J to 4 J + 3 of the 16 K of STEP go to out(J, dword).
+    template <int STEP, class Out>
+    ESIMD_INLINE void codes(Out out) SYCL_ESIMD_FUNCTION {
+        using iqd::and_bits, iqd::merge_bits, iqd::shift_left;
+        if constexpr (FP16_GRID) {
+            // Wave-2AR exact FP16 SLM grid path: f.unpack() XORs sign bits directly onto FP16 with zero uint8->hf conversion.
+            iqd::Vnni w;
+            f.template unpack<STEP>(w);
+            iqd::each<4>([&](auto j) SYCL_ESIMD_FUNCTION {
+                constexpr int J = j;
+                es::simd<hf, 32> h0 = biased(es::simd<hf, 32>(w.template select<32, 1>(2 * J * 32)));
+                es::simd<hf, 32> h1 = biased(es::simd<hf, 32>(w.template select<32, 1>((2 * J + 1) * 32)));
+                const U16 a0 = h0.template bit_cast_view<uint32_t>(), a1 = h1.template bit_cast_view<uint32_t>();
+                const U16 r0 = merge_bits(a0, a0 >> 8u, 0xffu), r1 = merge_bits(a1, a1 >> 8u, 0xffu);
+                out(j, merge_bits(r0, r1 << 16u, 0xffffu));
+            });
+        } else if constexpr (EIGHTHS) {
+            iqd::each<2>([&](auto g) SYCL_ESIMD_FUNCTION {
+                constexpr int G = g, L = 2 * STEP + G, UP = WType == GGML_IQ1_M ? 9 - 4 * L : 9 - 3 * L;
+                const U16 v = es::slm_gather<uint16_t, 16>(U16(and_bits(merge_bits(shift_left<1 - 8 * L>(f.q), shift_left<UP>(f.qh), 0x1ffu), 0xffeu)));
+                // v + 2 = 1, 2, 3. 8 (v + delta) is -7, 1, 9 or, with the sign, -9, -1, 7.
+                const U16 s = WType == GGML_IQ1_M ? U16(f.qh >> uint32_t(3 + 4 * L)) : U16(f.qh >> 15u);
+                const es::simd_mask<16> minus = (s & 1u) != 0u;
+                U16 a = t1, b = t0, c = t2;
+                a.merge(t2, minus);
+                c.merge(t1, minus);
+                a = U16(U16(a ^ 0x7f7f7f7fu) + 0x01010101u) ^ 0x80808080u;                     // negate biased-128 bytes
+                b.merge(U16(U16(U16(b ^ 0x7f7f7f7fu) + 0x01010101u) ^ 0x80808080u), minus);
+                iqd::each<2>([&](auto h) SYCL_ESIMD_FUNCTION {
+                    out(std::integral_constant<int, 2 * G + h>{}, pick4(spread4(v >> uint32_t(8 * h)), a, a, b, c));
+                });
+            });
+        } else if constexpr (WType == GGML_Q2_0) {
+            const U16 v = f.q.template select<16, 1>(STEP * 16), zero = 0u;
+            iqd::each<4>([&](auto j) SYCL_ESIMD_FUNCTION { out(j, pick4(spread4(v >> uint32_t(8 * j)), t0, zero, t1, t2)); });
+        } else {   // IQ4_XS, 7 + 11 bits: too wide for 16-bit integers. The mad is the one of Wave-2AR, off int8 pairs
+            static_assert(WType == GGML_IQ4_XS);
+            iqd::each<4>([&](auto j) SYCL_ESIMD_FUNCTION {
+                constexpr int J = j, H = 4 * STEP;
+                const U16 v = f.q.template select<16, 1>(J * 16);
+                es::simd<uint32_t, 32> ix;   // (code of byte 0 + 16 * code of byte 1) * 2, then of bytes 2 and 3
+                ix.template select<16, 1>(0) = and_bits(merge_bits(shift_left<1 - H>(v), shift_left<-3 - H>(v), 0x1fu), 0x1feu);
+                ix.template select<16, 1>(16) = and_bits(merge_bits(shift_left<-15 - H>(v), shift_left<-19 - H>(v), 0x1fu), 0x1feu);
+                es::simd<uint16_t, 32> two = es::slm_gather<uint16_t, 32>(ix);
+                U16 r;
+                iqd::each<2>([&](auto h) SYCL_ESIMD_FUNCTION {
+                    es::simd<uint16_t, 16> p = two.template select<16, 1>(h * 16);
+                    es::simd<hf, 32> c = es::simd<int8_t, 32>(p.template bit_cast_view<int8_t>());
+                    c = c * times + hf(1536.0f);
+                    const U16 w = c.template bit_cast_view<uint32_t>();
+                    const U16 n = merge_bits(w, w >> 8u, 0xffu);
+                    if constexpr (h == 0) r = n;
+                    else r = merge_bits(r, n << 16u, 0xffffu);
+                });
+                out(j, r);
+            });
+        }
+    }
     // p32 alone.
     template <int STEP>
     ESIMD_INLINE F16 scale(int ib) SYCL_ESIMD_FUNCTION {
@@ -631,23 +756,27 @@ template <>
 struct Codes<GGML_Q3_K> {
     using F = k23fast::dev::Fmt<GGML_Q3_K>;
     static constexpr int LUT_DW = 0, TILE = int(k23fast::tile_dw(GGML_Q3_K));
+    static constexpr bool FP16_GRID = false;
     F f;
-    es::simd<hf, 32> minus;   // 32 - s of the 16 rows, for both values of a pair
+    U16 minus;   // 32 - s of the 16 rows
     ESIMD_INLINE void block(const uint32_t*, bool) SYCL_ESIMD_FUNCTION {}
     ESIMD_INLINE void iblock(const uint32_t* tile, int ib) SYCL_ESIMD_FUNCTION { f.read(tile, ib); }
-    template <int STEP>
-    ESIMD_INLINE void unpack(iqd::Vnni& w) SYCL_ESIMD_FUNCTION { f.template unpack<STEP>(w); }
     // The 6 bits of Fmt::scale().
     template <int STEP>
     ESIMD_INLINE void sub_scale(int ib) SYCL_ESIMD_FUNCTION {
         const int sub = 2 * ib + STEP, byte = 8 * (sub & 3);
         const U16 sc = k23fast::dev::and_bits(
             k23fast::dev::merge_bits(f.lo >> uint32_t(byte + 4 * (sub >> 3)), (f.hi >> uint32_t(byte + 2 * (sub >> 2))) << 4u, 15u), 63u);
-        const es::simd<hf, 16> m = F16(32 - es::simd<int32_t, 16>(sc));
-        minus.select<16, 2>(0) = m;
-        minus.select<16, 2>(1) = m;
+        minus = 32u - sc;
     }
-    ESIMD_INLINE es::simd<hf, 32> biased(es::simd<hf, 32> v) SYCL_ESIMD_FUNCTION { return v * minus + hf(1536.0f); }
+    // (q + 4 hbit - 4) (32 - s) of four columns in one product, a sum of codes << 8 j modulo 2^32.
+    template <int STEP, class Out>
+    ESIMD_INLINE void codes(Out out) SYCL_ESIMD_FUNCTION {
+        iqd::each<4>([&](auto j) SYCL_ESIMD_FUNCTION {
+            const U16 v = k23fast::dev::and_bits(U16(f.c.template select<16, 1>((STEP * 4 + j) * 16)), 0x07070707u);
+            out(j, wrap_bytes(U16(v - 0x04040404u) * minus));
+        });
+    }
     template <int STEP>
     ESIMD_INLINE F16 scale(int) SYCL_ESIMD_FUNCTION { return -f.d; }
     ESIMD_INLINE F16 unit() SYCL_ESIMD_FUNCTION { return -f.d; }
@@ -656,20 +785,23 @@ template <>
 struct Codes<GGML_Q2_K> {
     using F = k23fast::dev::Fmt<GGML_Q2_K>;
     static constexpr int LUT_DW = 0, TILE = int(k23fast::tile_dw(GGML_Q2_K));
+    static constexpr bool FP16_GRID = false;
     F f;
-    es::simd<hf, 32> times;   // s of the 16 rows, for both values of a pair
+    U16 times;   // s of the 16 rows
     ESIMD_INLINE void block(const uint32_t*, bool) SYCL_ESIMD_FUNCTION {}
     ESIMD_INLINE void iblock(const uint32_t* tile, int ib) SYCL_ESIMD_FUNCTION { f.read(tile, ib); }
-    template <int STEP>
-    ESIMD_INLINE void unpack(iqd::Vnni& w) SYCL_ESIMD_FUNCTION { f.template unpack<STEP>(w); }
     // The 4 bits of Fmt::scale().
     template <int STEP>
     ESIMD_INLINE void sub_scale(int ib) SYCL_ESIMD_FUNCTION {
-        const es::simd<hf, 16> s = F16(k23fast::dev::and_bits(f.sc >> uint32_t(8 * (2 * (ib & 1) + STEP)), 15u));
-        times.select<16, 2>(0) = s;
-        times.select<16, 2>(1) = s;
+        times = k23fast::dev::and_bits(f.sc >> uint32_t(8 * (2 * (ib & 1) + STEP)), 15u);
     }
-    ESIMD_INLINE es::simd<hf, 32> biased(es::simd<hf, 32> v) SYCL_ESIMD_FUNCTION { return v * times + hf(1536.0f); }
+    // s q <= 45: no byte carries into the next.
+    template <int STEP, class Out>
+    ESIMD_INLINE void codes(Out out) SYCL_ESIMD_FUNCTION {
+        iqd::each<4>([&](auto j) SYCL_ESIMD_FUNCTION {
+            out(j, U16(k23fast::dev::and_bits(U16(f.c.template select<16, 1>((STEP * 4 + j) * 16)), 0x03030303u) * times));
+        });
+    }
     ESIMD_INLINE F16 unit() SYCL_ESIMD_FUNCTION { return F16(f.dd.bit_cast_view<hf>().select<16, 2>(0)); }
     ESIMD_INLINE F16 neg_min() SYCL_ESIMD_FUNCTION { return -F16(f.dd.bit_cast_view<hf>().select<16, 2>(1)); }
     // 16 m, then m, of the 16 blocks of 16 K, for 16 rows. A dword of the tile has four times s + 16 m.
@@ -685,12 +817,14 @@ struct Codes<GGML_Q2_K> {
     }
 };
 
-template <uint32_t WType>
+// Threads per group, a parameter for the sweep of test_muse_2as_unpack_gpu.cpp. Only this one is in production.
+inline constexpr int kUnpackWG = 32;
+template <uint32_t WType, int THREADS = kUnpackWG>
 struct UnpackKernel : Props {
     using C = Codes<WType>;
-    static constexpr int WG = 32, TILE = C::TILE, DS = two_scales(WType) ? 2 : 1;
-    static constexpr bool PACK = iqd::packed_grid(WType);
-    static constexpr uint32_t SLM = uint32_t(C::LUT_DW) * (PACK ? 1 : 4);
+    static constexpr int WG = THREADS, TILE = C::TILE, DS = two_scales(WType) ? 2 : 1;
+    static constexpr bool PACK = iqd::packed_grid(WType), FP16_GRID = C::FP16_GRID;
+    static constexpr uint32_t SLM = uint32_t(C::LUT_DW) * (PACK ? 1 : FP16_GRID ? 4 : 2);
     static_assert(SLM <= WG * 2048);
     const uint32_t *W, *grid;   // W: the first tile of the strip
     int8_t* codes;              // see code_at()
@@ -706,12 +840,8 @@ struct UnpackKernel : Props {
         const int nb = K / 256, t = int(it.get_global_id(0));
         const bool live = t < n / 16 * nb;   // the others still copy their part of the grid
         const uint32_t* const tile = W + (live ? (size_t(t / nb) * band + t % nb) * TILE : 0);
-        if (live)
-            iqd::each<(TILE + 63) / 64>([&](auto i) SYCL_ESIMD_FUNCTION {
-                constexpr int AT = i * 64 < TILE - 64 ? i * 64 : TILE - 64;
-                es::prefetch<uint32_t, 64>(tile + AT, es::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>});
-            });
-        iqd::grid_to_slm<C::LUT_DW, WG, PACK>(grid, int(it.get_local_id(0)));
+        if constexpr (PACK || FP16_GRID) iqd::grid_to_slm<C::LUT_DW, WG, PACK>(grid, int(it.get_local_id(0)));
+        else if constexpr (SLM > 0) grid8_to_slm<C::LUT_DW, WG, false>(grid, int(it.get_local_id(0)));
         if (!live) return;
         const int row0 = t / nb * 16, b = t % nb;
         C c;
@@ -720,10 +850,9 @@ struct UnpackKernel : Props {
         iqd::each<8>([&](auto i) SYCL_ESIMD_FUNCTION {
             constexpr int IB = i;
             c.iblock(tile, IB);
-            es::simd<uint16_t, 256> v;   // [8][16 rows][2 pairs of codes]
-            put<0, IB>(c, v);
-            put<1, IB>(c, v);
-            auto dw = v.template bit_cast_view<uint32_t>();
+            es::simd<uint32_t, 128> dw;   // [8][16 rows], four codes each
+            put<0, IB>(c, dw);
+            put<1, IB>(c, dw);
             es::block_store<uint32_t, 64>(out + IB * 128, es::simd<uint32_t, 64>(dw.template select<64, 1>(0)), kToL2);
             es::block_store<uint32_t, 64>(out + IB * 128 + 64, es::simd<uint32_t, 64>(dw.template select<64, 1>(64)), kToL2);
             if constexpr (!MINS)
@@ -760,18 +889,13 @@ struct UnpackKernel : Props {
             }
         }
     }
-    // 16 K of 16 rows, two codes to a halfword. Pairs 2 i and 2 i + 1 are the halves of the dwords of place i.
+    // 16 K of 16 rows, four codes to a dword.
     template <int STEP, int IB>
-    ESIMD_INLINE static void put(C& c, es::simd<uint16_t, 256>& v) SYCL_ESIMD_FUNCTION {
-        iqd::Vnni w;   // [8 pairs][16 rows][2]
-        c.template unpack<STEP>(w);
+    ESIMD_INLINE static void put(C& c, es::simd<uint32_t, 128>& v) SYCL_ESIMD_FUNCTION {
         c.template sub_scale<STEP>(IB);
-        iqd::each<8>([&](auto pair) SYCL_ESIMD_FUNCTION {
-            constexpr int P = STEP * 8 + pair;
-            es::simd<hf, 32> h = c.biased(es::simd<hf, 32>(w.template select<32, 1>(pair * 32)));
-            const U16 two = h.template bit_cast_view<uint32_t>();
-            U16 r = iqd::merge_bits(two, two >> 8u, 0xffu);
-            v.template select<16, 2>(P / 2 * 32 + P % 2) = r.template bit_cast_view<uint16_t>().template select<16, 2>(0);
+        c.template codes<STEP>([&](auto j, U16 four) SYCL_ESIMD_FUNCTION {
+            constexpr int AT = (STEP * 4 + decltype(j)::value) * 16;
+            v.template select<16, 1>(AT) = four;
         });
     }
 };

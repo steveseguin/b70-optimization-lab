@@ -913,6 +913,19 @@ class MuseGlimmerGraph final : public ModelGraph {
     // raw, on launch_gemm, with the same bits in Lossless. 8-bit activations from B70_MUSE_Q8P_MIN_M rows on.
     const bool q8p_xmx_on_ = env_flag("B70_MUSE_Q8P_XMX", true);
     const int q8p_min_m_ = env_int("B70_MUSE_Q8P_MIN_M", 5);
+    // Wave-2AS, B70_MUSE_Q8P_NARROW_WK = 0 | 13 (default) | 26: narrow Q8_0_P (width <= 512, K > 4096, K/256 divisible by WK, up to 16 rows)
+    // splits 256-K tiles over 13 or 26 threads with AHEAD=true prefetch. Balanced/Speed only (Lossless never runs q8p int8). 0 = legacy.
+    const int q8p_narrow_wk_ = [] {
+        const char* s = std::getenv("B70_MUSE_Q8P_NARROW_WK");
+        if (!s || !*s) return 13;
+        const bool leading_ws = (*s == ' ' || (*s >= '\t' && *s <= '\r'));
+        char* end = nullptr;
+        errno = 0;
+        const long v = leading_ws ? 0L : std::strtol(s, &end, 10);
+        if (!leading_ws && end != s && !*end && errno != ERANGE && (v == 0 || v == 13 || v == 26)) return int(v);
+        std::fprintf(stderr, "[Muse] WARN: B70_MUSE_Q8P_NARROW_WK=%s is invalid (want 0, 13 or 26); using 13\n", s);
+        return 13;
+    }();
     // Wave-2L, auto | 1 | 0, for the exact kernels on prompt chunks of 8 rows and more, that is for Lossless. The bits stay the same.
     // EXACT_TEAM_PREFILL: Q5_K / Q6_K tiles and Q8_0_P in work-groups that share the weights through SLM. EXACT_REUSE_P: Q, K, V and
     // the attention gate read one BF16 split of their x, raw Q5_K among them.
@@ -985,18 +998,26 @@ class MuseGlimmerGraph final : public ModelGraph {
                      int(iq_strip_logged_active_), iq_permuted_matrices_, k23_permuted_matrices_);
     }
     // At the end of a request, or of the graph. One line per request, whichever of finish_request(), reset() and the destructor comes first.
+    const bool q8p_narrow_stats_ = env_flag("B70_MUSE_Q8P_NARROW_STATS", false);
+    size_t q8p_narrow_dispatches_ = 0;     // since the last report
     void report_iq_strip() noexcept {
         if (iq_strip_stats_ && iq_strip_ran_) std::fprintf(stderr, "[Muse] iq_strip_stats: dispatches=%zu\n", iq_strip_dispatches_);
+        if ((iq_strip_stats_ || q8p_narrow_stats_) && iq_strip_ran_)
+            std::fprintf(stderr, "[Muse] q8p_narrow_stats: dispatches=%zu\n", q8p_narrow_dispatches_);
         iq_strip_dispatches_ = 0;
+        q8p_narrow_dispatches_ = 0;
         iq_strip_ran_ = false;
     }
-    // Wave-2AM: B70_MUSE_Q4K_RAW_FAST / B70_MUSE_Q4K_RAW_DPAS (both default off, =1 opt-in), read once at graph construction.
+    // Wave-2AM / Wave-2AS: B70_MUSE_Q4K_RAW_FAST stays default OFF (opt-in =1) to preserve historical Lossless M>=8 two-plane BF16 XMX
+    // prefill arithmetic (Astra P1-1). B70_MUSE_Q4K_RAW_DPAS stays default off (lossy FP16 activation DPAS, Balanced/Speed only).
+    // Both are read here in the graph header, never inside q4k_raw_fast.hpp.
 #if defined(B70_NO_FMA) || defined(INK_NO_FMA)
     static constexpr bool q4k_raw_fast_on_ = false;
 #else
-    const bool q4k_raw_fast_on_ = muse::q4kraw::env_q4k_raw_fast_enabled();
+    const bool q4k_raw_fast_on_ = env_flag("B70_MUSE_Q4K_RAW_FAST", false);
 #endif
-    const bool q4k_raw_dpas_on_ = q4k_raw_fast_on_ && muse::q4kraw::env_q4k_raw_dpas_enabled();
+    const bool q4k_raw_dpas_on_ = q4k_raw_fast_on_ && env_flag("B70_MUSE_Q4K_RAW_DPAS", false);
+    const bool q4k_dpas_mt16_ = env_flag("B70_MUSE_IQ_DPAS_MT16", false);
     size_t q4k_raw_permuted_matrices_ = 0;
     // B70_MUSE_KQ_PREFILL_512 = 1 (default) | 0: prompt chunks of 512 rows for Q5_K / Q6_K / Q8_0_P targets, as for Q4_K. Not in Lossless.
     const bool kq_prefill_512_ = env_flag("B70_MUSE_KQ_PREFILL_512", true);
@@ -2909,7 +2930,9 @@ public:
         log_iq_strip();   // the engine sets the mode after this: set_quality_mode() logs it again if `active` changes
         std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s\n",
                      q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off",
-                     q4k_raw_permuted_matrices_ ? " (exact FP32 vs GemvMRKernel/B70_XMX_PREFILL=0; opt-in)" : "");
+                     q4k_raw_permuted_matrices_ ? " (exact FP32 vs GemvMRKernel/B70_XMX_PREFILL=0)" : "");
+        std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d, q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
+                     q8p_narrow_wk_, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
         if (kq_q5k_ + kq_q6k_ + q8p_matrices_)
             std::fprintf(stderr, "[Muse] exact prefill (0-ULP): SLM team %s (M>=32, 65 wide), qkv/gate BF16 split reuse %s (M>=8)%s\n",
                          exact_team_prefill_ ? "on" : "off", exact_reuse_p_ ? "on" : "off",
@@ -3967,9 +3990,11 @@ private:
             need_records(records, same);
             a.kq_tag.x = nullptr;   // after a refusal nothing may be reused
             const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
-            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same, 0, p32)
+            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same, 0, p32, q8p_narrow_wk_)
                                       : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same, p32_room, p32))
                 return false;
+            if (m.type == GGML_Q8_0_P && !gate_up && !p32 && muse::q8p::narrow_wk_shape(m.width(), K, M, q8p_narrow_wk_))
+                ++q8p_narrow_dispatches_;
             a.kq_tag.set(s.use, x, M, K, p32);
             return true;
         }
@@ -4414,7 +4439,7 @@ private:
             if (!known_queue)
                 throw std::logic_error("Muse: q4k_raw_permuted project on an unknown queue");
             const bool ok = muse::q4k_raw_use_dpas(q4k_raw_dpas_on_, quality_.mode == QualityMode::Lossless)
-                ? muse::q4kraw::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K)
+                ? muse::q4kraw::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K, false, q4k_dpas_mt16_)
                 : muse::q4kraw::launch_exact_fp32(queue, w.type, w.ptr, src, dst, M, w.N, w.K);
             if (!ok)
                 throw std::logic_error("Muse: q4k_raw_permuted GEMM launch failed for " + std::string(ggml_type_name(w.type)));
