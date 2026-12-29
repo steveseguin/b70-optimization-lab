@@ -953,10 +953,13 @@ class MuseGlimmerGraph final : public ModelGraph {
         return muse::iqstrip::kMinRows;
     }();
     // Wave-2AQ, B70_MUSE_IQ_STRIP_V2 = 1 (default) | 0: Q3_K with a scale of x per 256 K instead of 32 K (p256), Q2_K matrices too, and x rounded once
-    // for those of Q, K, V and gate, and of ff_gate and up, that have the same arithmetic. I-quants and Q2_0 stay on 32 K (p32) in any case. 0 is
+    // for those of Q, K, V and gate, and of ff_gate and up, that have the same arithmetic. I-quants and Q2_0 stay on 32 K (p32) but for CHAIN_ALL. 0 is
     // Wave-2AP. B70_MUSE_IQ_STRIP_P32 = 0 (default) | 1: p32 for Q3_K also in v2, and so without Q2_K. p256 of the banner is this switch.
     const bool iq_strip_v2_ = env_flag("B70_MUSE_IQ_STRIP_V2", true);
     const bool iq_strip_p32_ = !iq_strip_v2_ || env_flag("B70_MUSE_IQ_STRIP_P32", false);
+    // Wave-2AR, B70_MUSE_IQ_STRIP_CHAIN_ALL = 1 (default) | 0: p256 for the I-quants and Q2_0 too, whose WEIGHTS are then rounded to int8 on a scale per
+    // 256 K. All matrices of a group share one rounded x. 0 is Wave-2AQ. Nothing without v2 or with P32 = 1.
+    const bool iq_strip_chain_all_ = iq_strip_v2_ && !iq_strip_p32_ && env_flag("B70_MUSE_IQ_STRIP_CHAIN_ALL", true);
     size_t q2k_permuted_matrices_ = 0;     // of k23_permuted_matrices_
     // The rounded x that the borrowed buffer holds (single-rank only; TP workers never touch it). Only between the projections of one group in layer():
     // cleared before a.norm is new and before anything else can write a.up or a.gate, and by every non-permuted projection.
@@ -977,8 +980,8 @@ class MuseGlimmerGraph final : public ModelGraph {
     }
     void log_iq_strip() {
         iq_strip_logged_active_ = iq_strip_active();
-        std::fprintf(stderr, "[Muse] IQ strip: iq_strip_q8p=%d (v2=%d, p256=%d, q2k=%d, min_m=%d, active=%d, iq_mats=%zu, k23_mats=%zu; Balanced/Speed prefill only, Lossless excluded)\n",
-                     int(iq_strip_q8p_), int(iq_strip_v2_), int(!iq_strip_p32_), int(!iq_strip_p32_ && q2k_permuted_matrices_ > 0), iq_strip_min_m_,
+        std::fprintf(stderr, "[Muse] IQ strip: iq_strip_q8p=%d (v2=%d, p256=%d, chain_all=%d, q2k=%d, min_m=%d, active=%d, iq_mats=%zu, k23_mats=%zu; Balanced/Speed prefill only, Lossless excluded)\n",
+                     int(iq_strip_q8p_), int(iq_strip_v2_), int(!iq_strip_p32_), int(iq_strip_chain_all_), int(!iq_strip_p32_ && q2k_permuted_matrices_ > 0), iq_strip_min_m_,
                      int(iq_strip_logged_active_), iq_permuted_matrices_, k23_permuted_matrices_);
     }
     // At the end of a request, or of the graph. One line per request, whichever of finish_request(), reset() and the destructor comes first.
@@ -4302,7 +4305,7 @@ private:
     //   wo, down        up: the SwiGLU of the last layer or of this one has read it
     // Everything else, such as the heads, stays on DpasKernel.
     // The first two groups share x: with v2 the first of a group that comes here rounds a.norm, and iq_strip_act_ tells the others. One that needs
-    // the other arithmetic, p32 or p256, does not match it and rounds a.norm again.
+    // the other arithmetic, p32 or p256, does not match it and rounds a.norm again. With chain_all all have the same.
     bool iq_strip_project(sycl::queue& queue, const MuseWeight& w, const float* src, float* dst, int M) {
         if (tp_ != 1) return false;   // never touch graph-wide iq_strip_act_ from parallel TP workers
         muse::iqstrip::ActKey kept = std::exchange(iq_strip_act_, {});   // nothing is kept unless this ends in a launch of a group
@@ -4312,7 +4315,7 @@ private:
         const size_t heads = size_t(muse::kPrefill) * a.layout.heads.q_dim_loc * sizeof(float);   // attn and gate, 8 MiB each
         const size_t ff = size_t(muse::kPrefill) * a.layout.ff_local * sizeof(float);             // up, 39 MiB
         muse::iqstrip::Request r{.type = w.type, .w = w.ptr, .x = src, .y = dst, .M = M, .N = w.N, .K = w.K, .strip = {}, .act = {},
-                                 .min_m = iq_strip_min_m_, .use_p32 = iq_strip_p32_};
+                                 .min_m = iq_strip_min_m_, .use_p32 = iq_strip_p32_, .chain_all = iq_strip_chain_all_};
         if (src == a.norm && (dst == a.q || dst == a.k || dst == a.v || dst == a.gate)) r.strip = {a.attn, heads}, r.act = {a.up, ff};
         else if (src == a.norm && (dst == a.ff_gate || dst == a.up)) r.strip = {a.attn, heads}, r.act = {a.gate, heads};
         else if ((src == a.attn || src == a.ff_gate) && dst == a.norm) r.strip = {a.up, ff};
@@ -4321,7 +4324,7 @@ private:
         if (shared) {
             r.same_input = true;
             r.kept = &kept;
-            r.sums = q2k_permuted_matrices_ > 0;   // so that the Q3_K and Q2_K matrices of a group find the same rounded x. p32 ignores it
+            r.sums = q2k_permuted_matrices_ > 0;   // so that a Q2_K matrix of a group finds the x that the others have rounded. p32 ignores it
         }
         if (!muse::iqstrip::try_launch(queue, a.iq_luts, r)) return false;
         if (shared) iq_strip_act_ = kept;
