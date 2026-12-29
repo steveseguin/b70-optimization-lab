@@ -82,6 +82,9 @@
   .prose code, .dl-btn, .axis-card { overflow-wrap:anywhere; }
   .prose summary { cursor:pointer; font-weight:700; }
   .prose details[open] > summary { margin-bottom:10px; }
+  .prose .result-drawer { border: 1.5px solid var(--line); background: var(--card); padding: 0 16px; margin: 10px 0; scroll-margin-top: 76px; }
+  .prose .result-drawer > summary { cursor: pointer; padding: 14px 0; font-weight: 700; }
+  .prose .result-drawer[open] { padding-bottom: 14px; }
   #configurator { margin-bottom:32px; font-size:15px; line-height:1.55; overflow-wrap:anywhere; }
   #configurator h2 { margin:0; }
   .cfg-top, .cfg-line { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px 16px; align-items:baseline; }
@@ -200,7 +203,7 @@
   </svg>
   <p class="eyebrow">Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.7.1<!-- ARCANE_LIVE_DATA:END --> · Linux and Windows</p>
   <h1>Download &amp; run</h1>
-  <p>On Linux, install the <code>b70</code> command to download the Arcane engine and models automatically, or get the files by hand below. On Windows, try the Arcane Desktop preview. <a href="own-runtime.html">See how Arcane works &rarr;</a></p>
+  <p>On Linux, the <code>b70</code> command sets everything up. On Windows, try the Arcane Desktop preview.</p>
   <div class="run-links">
     <a class="windows-link" href="windows/">Windows Desktop · 0.13.0 preview →</a>
     <a href="#cli-install">Quickstart (b70 CLI)</a>
@@ -348,8 +351,8 @@
   </div>
 
   <section id="cli-install">
-    <h2>1. Quickstart with the b70 CLI (recommended)</h2>
-    <p><strong><code>b70</code></strong> is the CLI launcher and model manager for <strong>Arcane</strong> (similar to <code>ollama</code>). You need Ubuntu 24.04 or newer on x86-64, an Intel Arc Pro B70 driver with Level Zero, <code>curl</code> and Python 3. <strong>You do not need Intel oneAPI.</strong> When you run <code>b70 pull &lt;model&gt;</code> (or <code>b70 pull --engine-only</code>), it automatically downloads, verifies, and installs the <a href="#universal-release"><code>arcane-v2.7.1-universal</code></a> engine bundle along with whichever model you pick.</p>
+    <h2>Install with the b70 command</h2>
+    <p><code>b70</code> downloads Arcane, fetches models and runs them, much like <code>ollama</code>. You need 64-bit Ubuntu 24.04 or newer, the Intel driver for your Arc Pro B70, <code>curl</code> and Python 3. You do not need Intel oneAPI.</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-install">Copy</button>
       <pre id="cmd-install">curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
@@ -358,7 +361,7 @@ b70 doctor
 b70 list
 b70 run lfm3-1.7b</pre>
     </div>
-    <p>The last line downloads a small 1.2&nbsp;GiB model and opens a chat. Then pick any name from <code>b70 list</code>. <code>inkling-2-mini</code> and <code>qwen4-35b-a3b</code> are good bigger models for one card. For the browser dashboard and an API that works with OpenAI, Anthropic and Ollama apps, start a local server:</p>
+    <p>The last line downloads a small 1.2&nbsp;GiB model and opens a chat. For more models, run <code>b70 list</code>. To get a browser dashboard and an API for your apps, start a server:</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-examples">Copy</button>
       <pre id="cmd-examples">b70 pull qwen4-35b-a3b
@@ -366,28 +369,24 @@ b70 serve qwen4-35b-a3b --gpus 1 -d
 b70 ui
 b70 top --once</pre>
     </div>
-    <p>Point any OpenAI client at <code>http://127.0.0.1:8001/v1</code>. Use <code>b70 ps</code> to inspect loaded models and <code>b70 stop</code> to free the cards before starting a different server. For images, video and speech, see <a href="#multimodal">multimodal setup</a>.</p>
-
+    <p>Point any OpenAI client at <code>http://127.0.0.1:8001/v1</code>. Ollama and Anthropic apps work too. Run <code>b70 stop</code> to free the cards.</p>
     <div class="axis-grid">
       <div class="axis-card">
         <h3>Quality</h3>
-        <p><code>--quality lossless</code> is the default. It keeps 16-bit KV and verifies draft tokens against the target model at the chosen weight precision.</p>
-        <p><code>--quality balanced</code> and <code>--quality speed</code> are opt-in lossy modes that unlock faster XMX kernels and (on supported models) Q8_0 KV.</p>
+        <p><code>--quality lossless</code> is the default. <code>balanced</code> and <code>speed</code> are faster, but answers can change.</p>
       </div>
       <div class="axis-card">
-        <h3>Cards &amp; workload</h3>
-        <p>Pick a card count with <code>--gpus 2</code> or specific cards with <code>--cards 0,1</code>. Single-user chat uses <code>--profile single</code> by default.</p>
-        <p>For multi-user serving, try <code>--profile concurrent --concurrency 4 --ctx-per-session 8k</code> or <code>--replicas N</code> for independent copies.</p>
+        <h3>Cards</h3>
+        <p>Use <code>--gpus 2</code> for a card count, or <code>--cards 0,1</code> to choose which ones.</p>
       </div>
       <div class="axis-card">
-        <h3>Models &amp; routing</h3>
-        <p>Use <code>b70 list</code> to browse the catalog and local files. Use <code>b70 switch</code> to swap models or <code>b70 load</code> to fill free cards.</p>
-        <p>Inspect any local GGUF or safetensors folder with <code>b70 inspect /path/to/model</code> before launching.</p>
+        <h3>Many users</h3>
+        <p>Try <code>--profile concurrent --concurrency 4 --ctx-per-session 8k</code>, or <code>--replicas N</code> for separate copies.</p>
       </div>
     </div>
     <details>
       <summary>Balance two Qwen4 replicas on separate cards</summary>
-      <p>Start with an empty daemon. Load two replicas with different aliases and send requests to <code>qwen4-35b-a3b</code> to route to the least busy card. Requesting an alias pins that worker.</p>
+      <p>Requests for <code>qwen4-35b-a3b</code> go to the less busy card. Ask for an alias to pick one yourself.</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-replicas">Copy</button>
         <pre id="cmd-replicas">b70 serve -d
@@ -399,22 +398,16 @@ b70 ps</pre>
   </section>
 
   <section id="inkling-release">
-    <h2 id="universal-release">2. Manual download: Arcane v2.7.1-universal tarball</h2>
-    <p style="margin-top:0;"><code>b70 pull</code> fetches and verifies this exact bundle automatically. Download it manually only if you want to run <code>bin/arcane</code>, <code>bin/arcane_ltx25</code>, <code>bin/arcane_minimax_h3</code>, or <code>serve/universal_server.py</code> directly without the <code>b70</code> CLI.</p>
+    <h2 id="universal-release">Download Arcane v2.7.1 by hand</h2>
+    <p style="margin-top:0;">You can skip this if you use <code>b70</code>, which downloads the same v2.7.1 file for you.</p>
     <div class="dl-card featured">
       <div class="dl-card-head">
         <div>
           <span class="dl-badge blue">arcane-v2.7.1-universal</span>
           <span class="dl-badge">Linux x86_64 · BMG-G31</span>
           <h3 style="margin:10px 0 4px;">Chat, image and video models for Intel Arc Pro B70</h3>
-          <p style="margin:0;color:var(--muted);">For Ubuntu 24.04 or newer. One download holds everything:</p>
-          <ul style="margin:8px 0 0;color:var(--muted);">
-            <li><code>bin/arcane</code> runs chat and image models.</li>
-            <li><code>bin/arcane_minimax_h3</code> and <code>bin/arcane_ltx25</code> make video with sound.</li>
-            <li><code>serve/universal_server.py</code> runs the API and the dashboard.</li>
-            <li>The Intel libraries it needs.</li>
-          </ul>
-          <p style="margin:10px 0 0;color:var(--muted);"><strong>New in v2.7.1:</strong> MiniMax-H3 makes clips 1.83 times as fast on six cards as in the first six-card test. A faster, slightly lossy video decoder and a second draft model for Qwen4 are there if you turn them on. The chat engine is the same as in v2.7.</p>
+          <p style="margin:0;color:var(--muted);">For Ubuntu 24.04 or newer. Holds the chat and image engine, both video programs, the API server and the Intel libraries.</p>
+          <p style="margin:10px 0 0;color:var(--muted);"><strong>New in v2.7.1:</strong> much faster MiniMax-H3 video on six cards. The chat engine is the same as in v2.7.</p>
         </div>
       </div>
 
@@ -424,31 +417,58 @@ b70 ps</pre>
         <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7.1-universal/SHA256SUMS.txt">SHA256SUMS.txt</a>
         <a class="dl-btn ghost" href="https://github.com/steveseguin/b70-optimization-lab/releases/download/arcane-v2.7.1-universal/manifest.json">manifest.json</a>
       </div>
-      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd</code> (93,616,463 bytes) · <a href="docs/release-notes/arcane-v2.7.1-universal.md">Full v2.7.1 release notes</a> · <a href="docs/release-notes/arcane-v2.7.1-universal-release-receipts.json">v2.7.1 lab receipts JSON</a> · <a href="docs/release-notes/arcane-v2.7-universal.md">Previous v2.7 notes</a></p>
+      <p class="sha-line"><strong>Tarball SHA-256:</strong> <code>ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd</code> (93,616,463 bytes) · <a href="docs/release-notes/arcane-v2.7.1-universal.md">Full v2.7.1 release notes</a> · <a href="docs/release-notes/arcane-v2.7.1-universal-release-receipts.json">v2.7.1 lab receipts JSON</a></p>
 
       <h4 style="margin:18px 0 6px;">Verify before unpacking</h4>
-      <p>Run this in the download directory. The CLI checks the release hash automatically.</p>
       <div class="code-box">
         <button class="copy-btn" type="button" data-copy-target="cmd-runtime">Copy</button>
         <pre id="cmd-runtime">file=arcane-v2.7.1-universal-bmg_g31-ubuntu2404-x86_64.tar.gz
 sha=ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd
 printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</pre>
       </div>
-      <p>For an existing CLI install, <code>b70 pull --engine-only</code> installs the bundle pinned by the running CLI without fetching model weights; refresh the CLI first (<code>bash scripts/install-b70.sh</code>, see the <a href="cli/README.md#install">CLI installation guide</a>) so older installs pick up the v2.7.1 release. See the <a href="docs/release-notes/arcane-v2.7.1-universal.md">v2.7.1 release notes</a> for file checksums and tests, and the <a href="docs/release-notes/arcane-v2.6-universal.md">v2.6 release notes</a> for the last big DeepSeek and Muse update.</p>
+      <p>Already have <code>b70</code>? Run the install command again, then <code>b70 pull --engine-only</code>, to move to v2.7.1.</p>
     </div>
 
     <h3 id="native-video">Make a video</h3>
-    <p>The <code>b70 video</code> command runs MiniMax-H3 on two or more cards, or LTX 2.5 on four or six. It is for advanced users today: you supply the model files, and a text file of prompt <strong>token numbers</strong> instead of plain words. Add <code>--dry-run</code> to check the command first.</p>
+    <p>MiniMax-H3 needs two or more cards and LTX 2.5 needs four or six. This is for advanced users today: you supply the model files, and a file of prompt <strong>token numbers</strong> instead of words. Add <code>--dry-run</code> to check the command first.</p>
     <div class="code-box">
       <button class="copy-btn" type="button" data-copy-target="cmd-video">Copy</button>
       <pre id="cmd-video">b70 video --model minimax-h3 --model-dir /models/minimax-h3 --tokens-file prompt.tokens --out clip
 b70 video --model ltx-2.5 --model-dir /models/ltx-2.5 --tokens-file prompt.tokens --out clip --devices 0,1,2,3</pre>
     </div>
-    <p>With an even number of cards, <code>--duet</code> makes two MiniMax-H3 clips at a time on each pair. <code>--vae-bf16</code> speeds up the last step with a very small loss in picture accuracy. <a href="docs/release-notes/arcane-v2.7.1-universal.md">Speeds and checks</a></p>
+    <p>Add <code>--duet</code> to make two MiniMax-H3 clips at a time on each pair of cards. <code>--vae-bf16</code> speeds up the last step with a very small loss in picture accuracy. <a href="docs/release-notes/arcane-v2.7.1-universal.md">Speeds and checks</a></p>
 
-    <h3 id="release-v21-results">DeepSeek V4.1 Flash 1214 on one to six cards</h3>
-    <p>Speeds in tokens per second for one user, from source builds in December 2026 with 16-bit KV and the DSpark draft. These are warm runs, and a first run is slower. They were not measured again on the newest release. With fewer than six cards, part of the model sits in system RAM or on an NVMe drive. Our Lossless check for those setups is on hold while we look into a fault. The <a href="docs/release-notes/arcane-v2.6-universal.md">v2.6 release notes</a> have newer six-card tests.</p>
-    <div class="table-wrap" tabindex="0" role="region" aria-labelledby="release-v21-results">
+  </section>
+
+  <section id="multimodal">
+    <h2>Pictures, video clips and speech</h2>
+    <p>Add <code>--vision</code> once when you download a model that can see. After that, drop a picture or video clip into the dashboard. For a small image model, use <code>lfm2-vl-1.6b</code> in both commands.</p>
+    <div class="code-box">
+      <button class="copy-btn" type="button" data-copy-target="cmd-vision">Copy</button>
+      <pre id="cmd-vision">b70 pull qwen4-35b-a3b --vision
+b70 serve qwen4-35b-a3b --gpus 1 -d
+b70 ui</pre>
+    </div>
+    <p>Pictures need Pillow, and video clips need FFmpeg and ffprobe. In API requests, send <code>image_url</code> or <code>video_url</code>. <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Image tests</a> · <a href="docs/release-notes/arcane-v1.6q-video-receipts.json">Video tests</a></p>
+    <details>
+      <summary>Add speech to text</summary>
+      <p>This puts a speech helper on card 0 beside a small model. It needs PyTorch, Transformers and NumPy. Run <code>b70 stop</code> first if a server is already running.</p>
+    <div class="code-box">
+      <button class="copy-btn" type="button" data-copy-target="cmd-audio">Copy</button>
+      <pre id="cmd-audio">ARCANE_AUDIO_HELPER_CARD=0 b70 serve qwen3.5-4b --audio-helper asr --video-audio -d
+b70 ui</pre>
+    </div>
+      <p>Drop audio into the dashboard, or pick the same server in Open WebUI. <a href="docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">Speech tests</a></p>
+    </details>
+  </section>
+
+  <section id="results">
+    <h2 id="t-results">Speed results</h2>
+    <p id="charts">The <a href="index.html#recent-benchmarks">home page</a> has the newest speeds and <a href="index.html#charts">charts</a>. Open a table for the full numbers.</p>
+    <details class="result-drawer" id="release-v21-results">
+      <summary>DeepSeek V4.1 Flash 1214 on one to six cards</summary>
+    <p>Tokens per second for one user, from December 2026 source builds with 16-bit KV and the DSpark draft. A first run is slower. With fewer than six cards, part of the model sits in system RAM or on an NVMe drive, and our Lossless check for those setups is on hold while we look into a fault. The <a href="docs/release-notes/arcane-v2.6-universal.md">v2.6 release notes</a> have newer six-card tests.</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="DeepSeek speeds">
       <table class="dl-table" aria-label="DeepSeek V4.1 Flash 1214 speeds on one to six B70 cards">
         <thead>
           <tr>
@@ -498,10 +518,11 @@ b70 video --model ltx-2.5 --model-dir /models/ltx-2.5 --tokens-file prompt.token
         </tbody>
       </table>
     </div>
-
-    <h3 id="release-results">What the v2.0 binary measured</h3>
-    <p>These are single-user means in tokens per second (tok/s). Each code, math and prose prompt ran once in a fresh process with an 8,192-token window, temperature zero and 256 output tokens. Prefill averages the three recorded prompt-reading rates (48–113 input tokens, depending on the model). Decode measures writing the answer.</p>
-    <div class="table-wrap" tabindex="0" role="region" aria-labelledby="release-results">
+    </details>
+    <details class="result-drawer" id="release-results">
+      <summary>v2.0 release test: Qwen4, Inkling, Gemma, Qwen3.8 and more</summary>
+    <p>Tokens per second for one user, averaged over a code, a math and a prose prompt. The prompts are short, at 48 to 113 tokens.</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="v2.0 speeds">
       <table class="dl-table" aria-label="Arcane v2.0 single-user prefill and decode in tokens per second">
         <thead>
           <tr>
@@ -597,81 +618,13 @@ b70 video --model ltx-2.5 --model-dir /models/ltx-2.5 --tokens-file prompt.token
         </tbody>
       </table>
     </div>
-    <p>A dash means we did not measure it. The four-card Qwen4 BF16 run was skipped. All 39 measured configurations passed the <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">release sweep</a> with zero new GPU faults.</p>
-    <p><strong>Choosing a drafter.</strong> The CLI ID <code>qwen4-35b-a3b</code> selects UD-Q4_K_XL. The Qwen4 runs above used the direct engine with <code>--dflash</code> pointing to a DFlash-2 directory and <code>--spec 7</code>. Gemma 4, Qwen3.8 and Ternary-Bonsai-2.5 used MTP depth 3; DeepSeek-V4.1-Flash used DSpark-MXFP4 depth 5. See the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/scripts/bench_arcane_v16_chart_sweep.py">exact sweep settings</a>.</p>
-    <section class="chart-set" id="charts" aria-labelledby="charts-title">
-      <h3 id="charts-title">Arcane benchmark charts</h3>
-      <p class="chart-note">Open any chart at full size. Lossless uses FP16 KV. Balanced and Speed can change answers.</p>
-      <div class="chart-gallery chart-gallery-featured">
-        <figure>
-          <a class="chart-image" href="docs/assets/arcane-six-b70-code-swarm-selected.svg" aria-label="Open full-size chart for six-card aggregate code-swarm decode and prefill">
-            <b>Six cards, many requests at once</b>
-            <img src="docs/assets/arcane-six-b70-code-swarm-selected.svg" width="1600" height="1165" alt="Six-card Intel Arc Pro B70 aggregate decode and prompt-processing throughput across Qwen4, Inkling-2-Mini and DeepSeek-V4.1-Flash-1214" loading="lazy" decoding="async">
-          </a>
-          <figcaption>
-            Total speed for many requests at once on six cards. The bars use different prompts and settings, so they do not show which model is faster.
-            <a href="results/code-swarm-wave27e.md">Newest six-card report →</a>
-          </figcaption>
-        </figure>
-        <figure>
-          <a class="chart-image" href="docs/assets/arcane-v2.5-b70-single-decode-prefill-chart.png" aria-label="Open full-size chart for single-user decode and uncached prefill">
-            <b>Writing and reading speed</b>
-            <img src="docs/assets/arcane-v2.5-b70-single-decode-prefill-chart.png" width="3000" height="2940" alt="Single-user decode and uncached prompt-processing rates across Qwen4, Inkling-2-Mini, Muse Glimmer 1.5, Gemma 4, Qwen3.8, DeepSeek-V4.1-Flash-1214 and Ternary-Bonsai-2.5" loading="lazy" decoding="async">
-          </a>
-          <figcaption>
-            One-user writing speed and fresh prompt reading speed for each model. Lossless, Balanced and Speed results are marked on the chart.
-            <a href="#lab-results">Lab measurements →</a>
-          </figcaption>
-        </figure>
-      </div>
-      <div class="chart-gallery">
-        <figure>
-          <a class="chart-image" href="docs/assets/arcane-v2.0-b70-qwen4-chart.png" aria-label="Open full-size chart for single-user decode">
-            <b>Writing speed for one user</b>
-            <img src="docs/assets/arcane-v2.0-b70-qwen4-chart.png" width="3150" height="3122" alt="Qwen4, Inkling, Qwen3.8, Gemma 4, Bonsai and DeepSeek-V4.1 decode rates by weight format, mode and card count" loading="lazy" decoding="async">
-          </a>
-          <figcaption>
-            Three short prompts averaged across 16 B70 setups from Arcane v2.0.
-            <a href="#release-results">8K release table →</a>
-          </figcaption>
-        </figure>
-        <figure>
-          <a class="chart-image" href="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" aria-label="Open full-size chart for long context">
-            <b>Long context</b>
-            <img src="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png" width="3150" height="2801" alt="Qwen4 and Inkling decode rates after four different prompt lengths" loading="lazy" decoding="async">
-          </a>
-          <figcaption>
-            Compare reply speeds after 8,192, 32,768, 65,536 and 128,000 tokens of code. Each reply is 192 tokens long.
-            <a href="docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json">Long-context tests →</a>
-          </figcaption>
-        </figure>
-        <figure>
-          <a class="chart-image" href="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" aria-label="Open full-size chart for vision and OCR">
-            <b>Vision and OCR</b>
-            <img src="docs/assets/arcane-v2.0-b70-vision-multimodal-chart.png" width="3540" height="6064" alt="Image processing and reply speeds for OCR, tables and browser screenshots" loading="lazy" decoding="async">
-          </a>
-          <figcaption>
-            Compare image processing time and reply speed on invoices, tables and screenshots. The helper test includes a cached follow-up.
-            <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Vision results →</a>
-          </figcaption>
-        </figure>
-      </div>
-      <div id="lab-update">
-        <!-- ARCANE_LIVE_DATA:headline -->
-        <p class="lab-check">
-          <strong>Versioned lab test · Wave 63</strong>
-          <a href="docs/release-notes/arcane-v2.7.1-universal-release-receipts.json">Lab measurements</a>
-        </p>
-        <!-- /ARCANE_LIVE_DATA:headline -->
-        <p><a href="index.html#recent-benchmarks">See newer source builds</a> for Muse Glimmer and DeepSeek prefill and decode speeds.</p>
-      </div>
-    </section>
-  </section>
-
-  <section id="lab-results">
-    <h2 id="t-lab-results">3. More lab results</h2>
-    <p>These tests used other prompts, card layouts and source builds than the table above, so compare rows with care. Prefill is reading speed and decode is writing speed. Lossless is the reference for each model’s own weights.</p>
-    <div class="table-wrap" tabindex="0" role="region" aria-labelledby="t-lab-results">
+    <p>A dash means not measured. <a href="docs/release-notes/arcane-v2.0-sweep-receipts.json">All results from the v2.0 test</a></p>
+    <p>Qwen4 and Inkling used DFlash-2, DeepSeek used DSpark, and the rest used MTP. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/scripts/bench_arcane_v16_chart_sweep.py">Exact settings</a></p>
+    </details>
+    <details class="result-drawer" id="lab-results">
+      <summary>More lab results, including many users at once</summary>
+    <p>Each test used its own prompts and build, so compare rows with care.</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Lab speeds">
       <table class="dl-table" aria-label="Post-release Arcane measurements by model and workload">
         <thead>
           <tr>
@@ -779,75 +732,36 @@ b70 video --model ltx-2.5 --model-dir /models/ltx-2.5 --tokens-file prompt.token
         </tbody>
       </table>
     </div>
-    <p>PromptLookup proposes text already in the input. DFlash-2 and multi-token prediction (MTP) use a draft model or prediction head. In Lossless mode the target model verifies the proposed tokens. Compare <code>b70 run glm-4.7-flash-ud-q4-k-xl --lookup 5</code> with lookup disabled, or try <code>b70 run ornith-1.5-35b-a3b-q4-k-m --mtp 2</code> on a compatible build.</p>
     <p>For four-card Qwen3.8-27B, the <a href="docs/release-notes/arcane-v1.6t-p2p-push-receipts.json">card-to-card transfer test</a> compared two P2P paths on code and math prompts. The standard path averaged 122.62 tok/s with Q4_K_M and MTP in Lossless mode.</p>
-
-    <h3 id="context">How much context can you configure?</h3>
-    <p>Arcane uses the GPU’s hardware MMU to allocate KV cache memory in <strong>2 MiB pages</strong> as needed. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L222-L233">paged KV checks</a> verified matching output at these window settings. They did not measure full-window memory use or throughput at those lengths.</p>
+    </details>
+    <details class="result-drawer" id="context">
+      <summary>Long prompts: tested context sizes</summary>
+    <p>These window sizes passed our output checks. The tests did not fill the whole window. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-06-master-tracker-and-north-star.md#L222-L233">Checks</a></p>
     <ul>
-      <li><strong>Qwen4 XeBit4</strong> passed at 128K on four cards and 262,144 tokens (about 262K) on one, including a single-card DFlash-2 check.</li>
-      <li><strong>Inkling-2-Mini</strong> passed with 512K configured on one card.</li>
-      <li><strong>LFM3-1.7B NVFP4</strong> reported <a href="https://github.com/steveseguin/b70-optimization-lab/issues/212">1.23 GiB with 256K configured</a>. The number of occupied positions was unreported.</li>
+      <li><strong>Qwen4 XeBit4:</strong> 262K on one card, 128K on four</li>
+      <li><strong>Inkling-2-Mini:</strong> 512K on one card</li>
+      <li><strong>LFM3-1.7B NVFP4:</strong> 256K on one card, <a href="https://github.com/steveseguin/b70-optimization-lab/issues/212">using 1.23 GiB</a></li>
     </ul>
-    <p>In a separate <a href="docs/assets/arcane-v2.0-b70-long-context-128k-chart.png">filled-context test</a>, four B70s running Qwen4 XeBit4 with DFlash-2 read 128,000 tokens cold and wrote 192 tokens at <strong>412.5 tok/s</strong> in Lossless mode. <a href="docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json">Long-prompt measurements</a></p>
-    <p>For other native GGUFs including Phi-4, Qwen3, Mistral and Gemma 4, see <a href="own-runtime.html#b70-universal">earlier engine tests</a>. See also the <a href="models/inkling-2-mini.html">Inkling model page</a> and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/inkling2/SCOREBOARD.md">historical Inkling results</a>.</p>
-  </section>
-
-  <section id="multimodal">
-    <h2>4. Images, video &amp; audio</h2>
-    <p><strong>The current universal bundle includes the multimodal runtime, ViT, ASR, and GPU TTS helpers</strong> out of the box via <code>b70 pull --engine-only</code>. To test a custom source build instead, stage its <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/scripts/make-release.sh">tarball</a> with <code>b70 pull --engine-only --tarball /path/to/arcane.tar.gz</code> and set <code>B70_ENGINE_DIR</code> before starting the server.</p>
-    <div class="axis-grid">
-      <div class="axis-card">
-        <h3>Images</h3>
-        <p>The native Xe2 XMX DPAS vision transformer (ViT) reads pictures on the GPU. <strong>LFM2-VL-1.6B Q8_0</strong> encoded a 1024 × 1024 table image in <a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">179 ms</a> on one B70. In Lossless mode it then took 323.7 ms to produce the first token and decoded at 219.5 tok/s.</p>
-        <p><a href="docs/release-notes/arcane-v1.6s-vit-gdn-receipts.json">Image tests</a> include Inkling, Qwen4, Qwen3.5 and Ornith. Install Pillow for image input.</p>
-      </div>
-      <div class="axis-card">
-        <h3>Video</h3>
-        <p>Qwen4, Qwen3.5, Qwen3.8 and Ornith process multiple frames together. <strong>3D M-RoPE</strong> tracks where and when each patch appears.</p>
-        <p>Install FFmpeg and ffprobe for <a href="docs/release-notes/arcane-v1.6q-video-receipts.json">multi-frame video</a>. Use <code>video_url</code> for clips or <code>image_url</code> for stills in chat requests.</p>
-      </div>
-      <div class="axis-card">
-        <h3>Speech</h3>
-        <p>With <code>--audio-helper asr</code>, Open WebUI can post microphone recordings to <code>POST /v1/audio/transcriptions</code> on the main API port. The helper transcribes speech for the model.</p>
-        <p>Add <code>--video-audio</code> for soundtracks. See the <a href="docs/release-notes/arcane-v1.6r-preproc-audio-receipts.json">Whisper and Qwen4 test</a>.</p>
-      </div>
-    </div>
-
-    <h3>Try the built-in playground</h3>
-    <p>Download the model’s vision projector (<code>mmproj</code>) once with <code>--vision</code>. On compatible single-slot launches, <code>b70 run</code> and <code>b70 serve</code> attach the local file automatically. No launch flag is needed. Use <code>--no-vision</code> to opt out.</p>
-    <div class="code-box">
-      <button class="copy-btn" type="button" data-copy-target="cmd-vision">Copy</button>
-      <pre id="cmd-vision">b70 pull qwen4-35b-a3b --vision
-b70 serve qwen4-35b-a3b --gpus 1 -d
-b70 ui</pre>
-    </div>
-    <p>Open the printed URL (<code>GET /ui</code> on <code>b70d</code>). Check the capability badges, then drop an image or video into chat. For a small image model, use <code>lfm2-vl-1.6b</code> in both commands. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/cli/b70_cli/dashboard.py">Dashboard source</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/cli/test_w16n_vision_cli.py">Projector checks</a></p>
-    <p>To try speech too, stop the previous server with <code>b70 stop</code> and use the launch below. The example puts transcription on card 0 and uses the small Qwen3.5 4B model, which leaves room for it. The <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/audio_helper_server.py">managed helper</a> needs PyTorch, Transformers and NumPy. You can also pass an OpenAI-compatible transcription URL to <code>--audio-helper</code>.</p>
-    <div class="code-box">
-      <button class="copy-btn" type="button" data-copy-target="cmd-audio">Copy</button>
-      <pre id="cmd-audio">ARCANE_AUDIO_HELPER_CARD=0 b70 serve qwen3.5-4b --audio-helper asr --video-audio -d
-b70 ui</pre>
-    </div>
-    <p>Drop audio into the playground or select the same server in Open WebUI. Use <code>b70 stop</code> when finished. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/test_universal_server.py">Main-port transcription tests</a></p>
+    <p>In a full 128,000-token test, four cards running Qwen4 XeBit4 with DFlash-2 wrote at <strong>412.5 tok/s</strong> in Lossless mode. <a href="docs/release-notes/arcane-v1.7e-128k-mla338-win344-receipts.json">Test details</a></p>
+    </details>
   </section>
 
   <section id="other-tools">
-    <h2>5. Companion tools &amp; source builds</h2>
+    <h2>Other tools</h2>
     <div class="axis-grid">
       <div class="axis-card">
-        <h3>ctxkeeper v1.3.0</h3>
-        <p>Keep older turns searchable outside the active context window. After installing ctxkeeper, attach it with <code>b70 serve &lt;model&gt; --ctxkeeper</code>.</p>
+        <h3>ctxkeeper</h3>
+        <p>Keeps older parts of a long chat searchable. Install it, then run <code>b70 serve &lt;model&gt; --ctxkeeper</code>.</p>
         <p><a href="https://github.com/steveseguin/b70-optimization-lab/releases/tag/ctxkeeper-v1.3.0">GitHub Release (v1.3.0)</a> · <a href="index.html#long-tasks">Measured results</a></p>
       </div>
       <div class="axis-card">
         <h3>Arcane Desktop (Windows preview)</h3>
-        <p>Use a local model to search document excerpts, save projects and compare your PC’s chat speeds with ML Bottleneck.</p>
+        <p>A Windows app for local chat and questions about your documents.</p>
         <p><a href="windows/">Windows Desktop · 0.13.0 preview →</a></p>
       </div>
       <div class="axis-card">
         <h3>Build Arcane from source</h3>
-        <p>Compile the unified C++/SYCL/ESIMD binary directly from this checkout with Intel oneAPI when testing custom kernels or unreleased changes.</p>
+        <p>For unreleased changes. This one does need Intel oneAPI.</p>
         <p><a href="arcane/README.md#from-this-checkout">Build instructions</a> · <a href="models/">Model catalog</a></p>
       </div>
     </div>
@@ -857,7 +771,7 @@ b70 ui</pre>
 
 <footer class="site-footer"><div class="wrap">
   <p><strong>neural.download</strong> · Community Intel Arc Pro B70 Optimization Lab · <a href="https://github.com/steveseguin/b70-optimization-lab/releases">All GitHub Releases</a> · <a href="index.html">Home</a></p>
-  <span class="lab-stamp">Versioned lab results · <a href="#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.7.1 · Wave-63 · 2026-12-29 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
+  <span class="lab-stamp">Versioned lab results · <a href="#results"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.7.1 · Wave-63 · 2026-12-29 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 
 <script>
@@ -1210,6 +1124,19 @@ claude --model ${id}`);
   field('builder').hidden = false;
   field('link').hidden = false;
 })();
+
+const openForHash = () => {
+  const target = location.hash && document.getElementById(location.hash.slice(1));
+  if (!target) return;
+  for (let el = target; el; el = el.parentElement) if (el.tagName === 'DETAILS') el.open = true;
+  target.scrollIntoView();
+};
+window.addEventListener('hashchange', openForHash);
+document.addEventListener('click', event => {
+  const link = event.target.closest('a[href^="#"]');
+  if (link && link.hash === location.hash) openForHash();
+});
+openForHash();
 
 document.querySelectorAll('.copy-btn').forEach(btn => {
   btn.addEventListener('click', async () => {
