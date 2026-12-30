@@ -224,6 +224,7 @@ inline OpsDispatchPlan ops_dispatch_plan() noexcept {
         r.fa_xmx = gqa_fa_xmx_plan<Q8_KV>();
         r.splitk = gqa_splitk_enabled();
         r.splitk_esimd = false; // opt-in per non-Lossless caller via gqa_splitk_esimd_enabled()
+        r.splitk_dpas = env_flag("B70_GQA_SPLITK_DPAS", true); // rollback B70_GQA_SPLITK_DPAS=0 -> E7 SLM
         r.fd_gqa8 = env_flag("B70_FD_GQA8", true);
         r.flash_decode = env_flag("B70_FLASH_DECODE", true);
         r.flash_decode_wide = env_flag("B70_FLASH_DECODE_WIDE", true);
