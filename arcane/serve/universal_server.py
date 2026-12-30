@@ -5837,6 +5837,10 @@ class EngineWorker:
     _drain_deadline: float | None = None
     _drain_timeout = _DEFAULT_DRAIN_TIMEOUT
     _stall_timeout: float | None = None
+    _prefill_stall_timeout: float | None = None
+    _reply_timeout_override: float | None = None
+    _reply_phase: str = ""
+    _reply_command: str = ""
     _reply_deadline: float | None = None
     _startup_cancel: threading.Event | None = None
     _pipe_readers: _PipeReaders | None = None
@@ -5892,10 +5896,13 @@ class EngineWorker:
         prefill_borrow: bool | None = None,
         extra_env: Mapping[str, str] | None = None,
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+        prefill_stall_timeout: float | None = None,
         env_override: Mapping[str, str] | None = None,
     ):
         if not math.isfinite(stall_timeout) or stall_timeout <= 0:
             raise ValueError("--stall-timeout must be finite and greater than zero")
+        if prefill_stall_timeout is not None and (not math.isfinite(prefill_stall_timeout) or prefill_stall_timeout <= 0):
+            raise ValueError("--prefill-stall-timeout must be finite and greater than zero")
         if not math.isfinite(drain_timeout) or drain_timeout <= 0:
             raise ValueError("--drain-timeout must be finite and greater than zero")
         self._drain_timeout = drain_timeout
@@ -6073,6 +6080,7 @@ class EngineWorker:
                 os.set_blocking(self._in_fd, False)
             if self.slots == 1:
                 self._stall_timeout = stall_timeout
+                self._prefill_stall_timeout = prefill_stall_timeout
         except BaseException:
             # The replica pool cannot close a worker whose constructor failed.
             try:
@@ -6275,11 +6283,33 @@ class EngineWorker:
         elif self._close_stdin_deferred or self._close_stdout_deferred:
             self._close_pipes(reaped=self.proc.poll() is not None, tx_timeout=self._tx_close_wait)
 
-    def _stalled(self, operation: str) -> WorkerPipeError:
-        print(f"[universal_server] ERROR engine {operation} stalled for {self._stall_timeout}s "
+    def _effective_prefill_stall_timeout(self) -> float | None:
+        """Separate single-slot prefill stall budget (#568); inherits _stall_timeout when unset."""
+        if self._stall_timeout is None:
+            return None
+        return self._stall_timeout if self._prefill_stall_timeout is None else self._prefill_stall_timeout
+
+    @staticmethod
+    def _wire_command_label(data: bytes) -> str:
+        """Extract only the wire command opcode (never prompt or user text) for stall logs."""
+        first_line = data.split(b"\n", 1)[0]
+        opcode = first_line.split(b" ", 1)[0]
+        if opcode and opcode.isascii() and len(opcode) <= 16:
+            return opcode.decode("ascii", errors="replace")
+        return ""
+
+    def _stalled(self, operation: str, *, phase: str = "", command: str = "",
+                 timeout: float | None = None) -> WorkerPipeError:
+        effective = self._stall_timeout if timeout is None else timeout
+        extra = ""
+        if phase:
+            extra += f" phase={phase}"
+        if command:
+            extra += f" cmd={command}"
+        print(f"[universal_server] ERROR engine {operation} stalled for {effective}s{extra} "
               f"cards={self.card_spec} pid={self.proc.pid}, retiring worker", file=sys.stderr, flush=True)
         self._retire_locked()
-        return WorkerPipeError(f"b70_engine {operation} timed out")
+        return WorkerPipeError(f"b70_engine {operation} timed out" + (f" ({phase})" if phase else ""))
 
     def _open_abort_pipe(self) -> None:
         self._abort_r, self._abort_w = os.pipe()
@@ -6343,11 +6373,12 @@ class EngineWorker:
         """The absolute limit for writing `data`, and what makes the error to raise once it has passed."""
         quit_deadline = getattr(self, "_quit_write_deadline", None) if data == b"Q\n" else None
         if quit_deadline is not None:
-            return quit_deadline, lambda: TimeoutError("b70_engine quit write timed out")
+            return quit_deadline, lambda: TimeoutError("b70_engine quit write timed out (phase=quit cmd=Q)")
         if self._drain_deadline is not None:
             return self._drain_deadline, lambda: TimeoutError("Engine drain timed out")
+        cmd_label = self._wire_command_label(data)
         return (None if self._stall_timeout is None else time.monotonic() + self._stall_timeout,
-                lambda: self._stalled("stdin write"))
+                lambda: self._stalled("stdin write", phase="write", command=cmd_label, timeout=self._stall_timeout))
 
     def _close_stdin(self) -> None:
         """Under _tx_lock."""
@@ -6591,10 +6622,12 @@ class EngineWorker:
     def _read_pipe(self, size: int) -> bytes:
         # A process-free caller can supply synchronous reads until it needs a timed wait.
         timed = self._startup_cancel is not None or self._drain_deadline is not None
-        # #565: the HTTP thread holds the only transaction lock even before
+        # #565 / #568: the HTTP thread holds the only transaction lock even before
         # recovery. Time one complete reply, never the queue or the whole G.
-        if self._stall_timeout is not None and not timed and self._reply_deadline is None:
-            self._reply_deadline = time.monotonic() + self._stall_timeout
+        reply_budget = (self._reply_timeout_override
+                        if self._reply_timeout_override is not None else self._stall_timeout)
+        if reply_budget is not None and not timed and self._reply_deadline is None:
+            self._reply_deadline = time.monotonic() + reply_budget
         try:
             if self._pipe_readers is not None or (_use_non_select_pipes() and (hasattr(self, "proc") or timed)):
                 chunk = self._read_threaded_pipe(size)
@@ -6603,7 +6636,8 @@ class EngineWorker:
         except TimeoutError as exc:
             if self._drain_deadline is not None or self._reply_deadline is None:
                 raise
-            raise self._stalled("stdout reply") from exc
+            raise self._stalled("stdout reply", phase=self._reply_phase, command=self._reply_command,
+                                timeout=reply_budget) from exc
         if b"\n" in chunk:
             self._reply_deadline = None
             if self._stall_timeout is None:  # else it has one slot and no scheduler, whose _wait_drained() reads this
@@ -7283,7 +7317,15 @@ class EngineWorker:
                         self._recover_request()
                     raise
                 self._write_all(req_wire[2:])
-            fed = self._readline_bytes().strip()
+            self._reply_timeout_override = self._effective_prefill_stall_timeout()
+            self._reply_phase = "prefill"
+            self._reply_command = "F"
+            try:
+                fed = self._readline_bytes().strip()
+            finally:
+                self._reply_timeout_override = None
+                self._reply_phase = ""
+                self._reply_command = ""
             if not fed.startswith(b"@@FED"):
                 self._recover_request(g_pending=True)
                 _check_request_error(fed)
@@ -7299,6 +7341,8 @@ class EngineWorker:
             try:
                 if on_prefill is not None:
                     on_prefill(fed_cached_tokens(fed.decode("ascii", errors="replace"), len(prompt_ids)))
+                self._reply_phase = "decode"
+                self._reply_command = "G2" if self.has_g2 else "G"
                 while not done:
                     if cancel_event is not None and cancel_event.is_set():
                         raise concurrent.futures.CancelledError()
@@ -7345,6 +7389,9 @@ class EngineWorker:
                 if not self.broken:
                     self._recover_request(g_pending=True, batch=lines, remaining_tokens=max_tokens - gen_n)
                 raise
+            finally:
+                self._reply_phase = ""
+                self._reply_command = ""
             if session_id and cancel_event is not None and cancel_event.is_set():
                 raise concurrent.futures.CancelledError()
             truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
@@ -7501,8 +7548,9 @@ class EngineWorker:
                     except TimeoutError:
                         if x_sent:
                             continue
-                        if self._stall_timeout is not None and time.monotonic() - last_progress >= self._stall_timeout:
-                            raise self._stalled("stdout reply")
+                        prefill_budget = self._effective_prefill_stall_timeout()
+                        if prefill_budget is not None and time.monotonic() - last_progress >= prefill_budget:
+                            raise self._stalled("stdout reply", phase="prefill", command="KP", timeout=prefill_budget)
                         continue
                     except EOFError:
                         self._retire_locked()
@@ -7604,7 +7652,8 @@ class EngineWorker:
                         if x_sent:
                             continue
                         if self._stall_timeout is not None and time.monotonic() - last_progress >= self._stall_timeout:
-                            raise self._stalled("stdout reply")
+                            raise self._stalled("stdout reply", phase="decode",
+                                                command="G2" if self.has_g2 else "G", timeout=self._stall_timeout)
                         continue
                     except EOFError:
                         self._retire_locked()
@@ -9567,6 +9616,7 @@ def _spawn_replicas(
     prefix_cache_max_bytes: int | None = None,
     drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
     stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+    prefill_stall_timeout: float | None = None,
     embed_host: bool | None = None,
     moe_host_gb: str | None = None,
     xeh: str | None = None,
@@ -9623,6 +9673,7 @@ def _spawn_replicas(
             prefix_cache_max_bytes=prefix_cache_max_bytes,
             drain_timeout=drain_timeout,
             stall_timeout=stall_timeout,
+            prefill_stall_timeout=prefill_stall_timeout,
             **({"extra_env": default_env} if default_env else {}),
             **({"env_override": env_override} if env_override else {}),
         )
@@ -10764,9 +10815,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "(B70_SERVER_DRAIN_TIMEOUT, default %(default)s seconds)")
     ap.add_argument("--stall-timeout", type=_drain_seconds, metavar="SECONDS",
                     default=os.environ.get("B70_SERVER_STALL_TIMEOUT", _DEFAULT_STALL_TIMEOUT),
-                    help="Single-slot worker timeout per reply (including prefill) or POSIX pipe write. "
-                         "Increase for slow long-context prefills "
+                    help="Single-slot worker timeout per reply or pipe write; decode/write/quit always use this "
                          "(B70_SERVER_STALL_TIMEOUT, default %(default)s seconds)")
+    _prefill_stall_env = os.environ.get("B70_PREFILL_STALL_TIMEOUT") or os.environ.get("B70_SERVER_PREFILL_STALL_TIMEOUT")
+    ap.add_argument("--prefill-stall-timeout", type=_drain_seconds, metavar="SECONDS",
+                    default=_prefill_stall_env if _prefill_stall_env else None,
+                    help="Optional separate single-slot prefill (F/KP -> @@FED) stall budget without relaxing "
+                         "decode, write or quit stall protection "
+                         "(B70_PREFILL_STALL_TIMEOUT, default: inherit --stall-timeout)")
     ap.add_argument(
         "--replica-cards",
         default="",
@@ -14733,6 +14789,7 @@ def _studio_spawn_fn(args: argparse.Namespace, stop: threading.Event) -> Callabl
                     mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None, dflash_spec=None, mode=mode,
                     vision=getattr(spec, "vision_path", "") or "",
                     startup_cancel=stop, drain_timeout=args.drain_timeout, stall_timeout=args.stall_timeout,
+                    prefill_stall_timeout=getattr(args, "prefill_stall_timeout", None),
                     env_override=spec.env)
             except _StartupCancelled as exc:
                 # A request thread, unlike main(), does not handle this BaseException.
@@ -15138,6 +15195,7 @@ def main(argv: list[str] | None = None) -> int:
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
             drain_timeout=args.drain_timeout,
             stall_timeout=args.stall_timeout,
+            prefill_stall_timeout=getattr(args, "prefill_stall_timeout", None),
         )
         _register_close(resources, "replica pool", pool.close)
         _check_startup(stop)

@@ -152,21 +152,40 @@ int main(int argc, char** argv) {
     if (argc == 5 && std::strcmp(argv[1], "--host-env-child") == 0)
         return run_host_env_child(std::strcmp(argv[2], "1") == 0, std::strcmp(argv[3], "1") == 0, std::strcmp(argv[4], "1") == 0);
 
-    // IEEE-754 signed-zero underflow arithmetic model: scale 2^-24, alternating -1/0 across SIMD lanes,
-    // X = 2^-126 -> every even lane FMA rounds -2^-150 to -0.0f (0x80000000); absent-bias +0.0f normalizes to +0.0f (0x00000000).
+    // IEEE-754 signed-zero underflow arithmetic models:
+    //   1) Wide SimtXmxQ80* pairs (2l, 2l+1): alternating -1, 0 -> each lane gets -1*x + 0*x = -2^-126 -> fma(2^-24, -2^-126, acc) -> -0.0f.
+    //   2) Narrow SimtQ80PKpar pairs (l, l+16): 16x(-1), 16x(0) -> each lane gets -1*x + 0*x = -2^-126 -> -0.0f;
+    //      whereas alternating -1, 0 pairs (l, l+16)=(-1,-1) -> -2^-149 (non-zero FP32 subnormal 0x80000001).
     {
         const float scale = std::ldexp(1.0f, -24);
         const float x = std::ldexp(1.0f, -126);
-        float even_lane = -0.0f;
-        for (int i = 0; i < 32; i += 2) {
-            even_lane = std::fma(-1.0f * scale, x, even_lane);
-        }
-        uint32_t raw_bits = 0, norm_bits = 0;
-        std::memcpy(&raw_bits, &even_lane, 4);
-        const float norm = even_lane + 0.0f;
-        std::memcpy(&norm_bits, &norm, 4);
-        host_check(raw_bits == 0x80000000u, "underflow counterexample reaches -0.0f before normalization");
-        host_check(norm_bits == 0x00000000u, "absent-bias +0.0f normalizes -0.0f to +0.0f (0x00000000)");
+        auto sim_block = [&](auto code_fn, bool pair_split16) -> uint32_t {
+            float lane0 = 0.0f;
+            const float w0 = float(code_fn(0));
+            const float w1 = float(code_fn(pair_split16 ? 16 : 1));
+            const float both = (w0 * x) + (w1 * x);
+            lane0 = std::fma(scale, both, -0.0f);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &lane0, 4);
+            return bits;
+        };
+        const auto alt_code = [](int i) { return (i & 1) ? 0 : -1; };
+        const auto half_code = [](int i) { return i < 16 ? -1 : 0; };
+        const uint32_t wide_raw = sim_block(alt_code, /*pair_split16=*/false);
+        const uint32_t narrow_raw = sim_block(half_code, /*pair_split16=*/true);
+        const uint32_t narrow_alt_subnormal = sim_block(alt_code, /*pair_split16=*/true);
+        float wide_f = 0.0f, narrow_f = 0.0f;
+        std::memcpy(&wide_f, &wide_raw, 4);
+        std::memcpy(&narrow_f, &narrow_raw, 4);
+        const float wide_norm = wide_f + 0.0f, narrow_norm = narrow_f + 0.0f;
+        uint32_t wide_norm_bits = 0, narrow_norm_bits = 0;
+        std::memcpy(&wide_norm_bits, &wide_norm, 4);
+        std::memcpy(&narrow_norm_bits, &narrow_norm, 4);
+        host_check(wide_raw == 0x80000000u, "wide (2l,2l+1) alternating -1,0 reaches -0.0f before normalization");
+        host_check(wide_norm_bits == 0x00000000u, "wide absent-bias +0.0f normalizes -0.0f to +0.0f");
+        host_check(narrow_raw == 0x80000000u, "narrow (l,l+16) 16x(-1),16x(0) reaches -0.0f before normalization");
+        host_check(narrow_norm_bits == 0x00000000u, "narrow absent-bias +0.0f normalizes -0.0f to +0.0f");
+        host_check(narrow_alt_subnormal == 0x80000001u, "narrow (l,l+16) alternating -1,0 stays non-zero subnormal -2^-149");
     }
 
     char exe_buf[4096];
@@ -622,8 +641,10 @@ void exact_m9_31_inprocess(sycl::queue& q, size_t& neg_zero_inputs) {
         exact_check_one(q, raw.p, w.p, x_exact.p, y_ref, z, N, K, M, false, 0, "P1.3 neg-w all -0.0f");
     }
 
-    // Wave-2AA / #685 signed-zero underflow counterexample: scale 0x0001 (2^-24), alternating codes -1,0,
-    // X = 2^-126 -> every lane FMA rounds -2^-150 to -0.0f; GemvMRKernel stores tot + 0.0f == +0.0f.
+    // Wave-2AA / #685 signed-zero underflow counterexample: scale 0x0001 (2^-24), X = 2^-126 -> every lane FMA
+    // rounds -2^-150 to -0.0f, and absent-bias +0.0f normalizes to +0.0f (0x00000000).
+    // Wide N > 512 (SimtXmxQ80*) pairs (2l, 2l+1) -> alternating (-1, 0); narrow N <= 512 (SimtQ80PKpar) pairs
+    // (l, l+16) -> 16x(-1), 16x(0) so every lane sums (-1*x + 0*x) instead of (-1*x + -1*x) = -2^-149 subnormal.
     // Keep N=512 narrow control (family 1) alongside eligible actual wide N=528 and N=4096 (family 0):
     // M = 6..8 hit SimtXmxQ80M8, 4/5 hit Fast, 9/11/16 hit Col16, 22..24 chunk 16 + tail, and force_cols = 1, 2
     // cover the baseline SimtXmxQ80 rollback configurations.
@@ -633,7 +654,10 @@ void exact_m9_31_inprocess(sycl::queue& q, size_t& neg_zero_inputs) {
         std::vector<uint8_t> uf(q8::weight_bytes(N, K));
         for (size_t b = 0; b < uf.size(); b += 34) {
             uf[b] = 0x01; uf[b + 1] = 0x00;   // FP16 2^-24
-            for (int i = 0; i < 32; ++i) uf[b + 2 + i] = uint8_t(int8_t((i & 1) ? 0 : -1));
+            for (int i = 0; i < 32; ++i) {
+                const bool neg_code = (N > 512) ? ((i & 1) == 0) : (i < 16);
+                uf[b + 2 + i] = uint8_t(int8_t(neg_code ? -1 : 0));
+            }
         }
         Buffer<uint8_t> raw(q, uf.size()), w(q, uf.size());
         raw.put(uf);
@@ -725,13 +749,16 @@ int run_exact_env_child(bool exp_ahead, bool exp_fast, bool exp_m8) {
                 }
             }
         }
-        // Wide signed-zero underflow check inside every (AHEAD, FAST, M8) child process at N=528 (wide) and N=512 (narrow control).
+        // Signed-zero underflow check inside every (AHEAD, FAST, M8) child process at N=528 (wide) and N=512 (narrow control).
         for (int N : {512, 528}) {
             const int K = 1280;
             std::vector<uint8_t> uf(q8::weight_bytes(N, K));
             for (size_t b = 0; b < uf.size(); b += 34) {
                 uf[b] = 0x01; uf[b + 1] = 0x00;
-                for (int i = 0; i < 32; ++i) uf[b + 2 + i] = uint8_t(int8_t((i & 1) ? 0 : -1));
+                for (int i = 0; i < 32; ++i) {
+                    const bool neg_code = (N > 512) ? ((i & 1) == 0) : (i < 16);
+                    uf[b + 2 + i] = uint8_t(int8_t(neg_code ? -1 : 0));
+                }
             }
             Buffer<uint8_t> raw(q, uf.size()), w(q, uf.size());
             raw.put(uf);
@@ -1105,13 +1132,46 @@ void int8_bits(sycl::queue& q) {
     Buffer<float> x(q, hx.size()), y(q, size_t(512) * W), z(q, size_t(512) * W);
     x.put(hx);
     const auto single = [&](float* out, int M, bool same, int ks = 0) { must(q8::try_int8(q, one(w.p, out, N), x.p, scratch.p, scratch.n, K, M, same, ks)); };
-    // A row does not depend on the others up to 32 rows.
+    // Row-bit invariance within each WK regime (Wave-2J B70_MUSE_Q8P_QKV_KS1 routes M <= 16 to WK = 1 and
+    // M = 17..32 to WK = split_ks(N, K) = 4, which intentionally sums the 26 K-tiles in a different FP32 order:
+    // relL2 ~ 1e-7, not bit-identical). Verify exact bit identity within M <= 16 (default WK = 1), within
+    // M = 17..32 (default WK = 4), across all M = 2..31 under a fixed WK = split_ks(N, K), and tight FP32
+    // agreement across the M = 16 vs M = 32 WK transition.
     single(y.p, 32, false);
-    const auto want = y.get(size_t(32) * N);
-    for (int M : {2, 3, 8, 9, 16, 17, 24, 31}) {
+    const auto want32 = y.get(size_t(32) * N);
+    single(y.p, 16, false);
+    const auto want16 = y.get(size_t(16) * N);
+    for (int M : {2, 3, 8, 9, 16}) {
         single(z.p, M, false);
         const auto got = z.get(size_t(M) * N);
-        check(!std::memcmp(got.data(), want.data(), got.size() * 4), "int8 row bits " + shape(N, K, M));
+        check(!std::memcmp(got.data(), want16.data(), got.size() * 4), "int8 row bits (M<=16) " + shape(N, K, M));
+    }
+    for (int M : {17, 24, 31}) {
+        single(z.p, M, false);
+        const auto got = z.get(size_t(M) * N);
+        check(!std::memcmp(got.data(), want32.data(), got.size() * 4), "int8 row bits (M>16) " + shape(N, K, M));
+    }
+    {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < want16.size(); ++i) {
+            const double d = double(want16[i]) - double(want32[i]);
+            num += d * d;
+            den += double(want32[i]) * double(want32[i]);
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-300));
+        check(std::isfinite(rel) && rel < 1e-5,
+              "int8 WK=1 vs WK=4 cross-regime relL2=" + std::to_string(rel) + " " + shape(N, K, 16));
+    }
+    {
+        const int fixed_ks = q8::split_ks(N, K);
+        single(y.p, 32, false, fixed_ks);
+        const auto want_fixed = y.get(size_t(32) * N);
+        for (int M : {2, 3, 8, 9, 16, 17, 24, 31}) {
+            single(z.p, M, false, fixed_ks);
+            const auto got = z.get(size_t(M) * N);
+            check(!std::memcmp(got.data(), want_fixed.data(), got.size() * 4),
+                  "int8 row bits (fixed ks=" + std::to_string(fixed_ks) + ") " + shape(N, K, M));
+        }
     }
     for (int M : {2, 5, 16, 32, 33, 64, 129, 256, 257, 512}) {
         // One launch for four matrices, and the rounded rows once for all, against single launches with the same split.
