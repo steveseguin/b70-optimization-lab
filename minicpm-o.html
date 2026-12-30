@@ -209,7 +209,8 @@
     <div class="callout warn">
       <span class="tag">Audio and speech need the engine for now</span>
       <p>The <code>b70</code> server is for chat. It can’t use this model’s own listening, speaking or interruption yet. Those work in the Arcane engine with the command below. We tested v2.10 with pictures there, but not through the server.</p>
-      <p>A server newer than v2.10 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5g-baseline-turind8.md">has now passed a picture test</a>: on two pictures it gave the same replies as the engine, word for word. Small text in pictures is still hit and miss. It read a third of the words we checked in a 1080p picture.</p>
+      <p>A server newer than v2.10 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5g-baseline-turind8.md">has now passed a picture test</a>: on two pictures it gave the same replies as the engine, word for word.</p>
+      <p><strong>Small text needs a big picture.</strong> In a separate test it read all six codes from a 1080p screenshot, apart from some spacing and capitals, but only one or none at 448 px. In the server test it read a third of the words we checked in a 1080p picture. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5g-ocr-duplex-gate-turind8.md">Text reading test</a></p>
     </div>
 
     <h3>Use every part with the engine</h3>
