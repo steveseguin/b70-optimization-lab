@@ -26,7 +26,7 @@ MAIN = "tools/b70_engine.cpp"
 OWNERS = {
     "inkling2": ("inkling2",),
     "qwen4": ("qwen4",),
-    "qwen35": ("qwen35", "ptq10"),
+    "qwen35": ("qwen35", "ptq10", "minicpmo"),
     "other_models": ("dense", "gemma4", "other_models"),
     "mla_moe": ("mla_moe", "deepseek41", "dsv41"),
     "lfm3": ("lfm3",),
