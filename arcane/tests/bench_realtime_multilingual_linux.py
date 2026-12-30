@@ -9,6 +9,8 @@ Barge-in measures response.cancel -> response.done(status="cancelled") and post-
 Clock B (speech_end_to_first_audio_delta_ms): real-time paced PCM streaming with server VAD enabled
 (silence_duration_ms=384 by default, with the bridge's speculative_silence_ms derived from it). `speech_end` is
 measured at client receipt of `input_audio_buffer.speech_stopped`; Clock A and Clock B are never conflated.
+Alongside client-receipt Clock B, each run reports three end-of-clip references (scheduled_clip_end,
+last_source_pcm_sent, last_voiced_pcm_sent; none is speaker playback latency; see AUDIO_END_NOTE).
 
 Multilingual + noise/silence STT suite: POST /v1/audio/transcriptions with multipart WAV uploads:
   - pure digital silence and low-level fan / white / pink hiss (hallucination check: empty transcript expected);
@@ -133,6 +135,15 @@ def _normalize_rms(values: list[float], target_rms: float) -> bytes:
 
 def silence_pcm(duration_s: float, rate: int = 16000) -> bytes:
     return b"\x00\x00" * int(round(duration_s * rate))
+
+
+def last_voiced_sample_end_bytes(pcm: bytes, threshold: int = 256) -> int:
+    """Byte offset immediately after the last PCM16LE sample with abs(sample) >= threshold (0 if none)."""
+    end = len(pcm) - (len(pcm) % 2)
+    for off in range(end - 2, -1, -2):
+        if abs(int.from_bytes(pcm[off:off + 2], "little", signed=True)) >= threshold:
+            return off + 2
+    return 0
 
 
 def noise_pcm(duration_s: float, rate: int, kind: str = "white", target_rms: float = 0.002, seed: int = 0) -> bytes:
@@ -661,6 +672,31 @@ def obtain_prompt_pcm(voice_url: str, token: str, timeout_s: float, text: str, v
 
 AUDIO_DELTA_TYPES = frozenset({"response.audio.delta", "response.output_audio.delta"})
 
+VOICED_SAMPLE_THRESHOLD = 256
+AUDIO_END_NOTE = (
+    "Clock B end-of-clip references (none is speaker playback latency): "
+    "scheduled_clip_end = theoretical paced clip end t_start + len(pcm)/(rate*2.0) "
+    "(explicitly NOT actual send completion and NOT speaker playback latency); "
+    "last_source_pcm_sent = client monotonic send timestamp immediately after conn.send append returns on the "
+    "final frame containing any byte of source pcm (actual client end-send of source PCM, still not speaker playback); "
+    "last_voiced_pcm_sent = client send timestamp immediately after conn.send append returns on the final frame "
+    "containing any byte before voiced_end_bytes (last PCM16LE sample with abs(sample) >= threshold=256, so embedded "
+    "trailing silence before source pcm end is reported separately as embedded_trailing_silence_ms; also not speaker "
+    "playback latency). Client-receipt Clock B speech_end_to_first_audio_delta_ms remains from client receipt of "
+    "input_audio_buffer.speech_stopped."
+)
+CLOCK_B_RUN_AUDIO_END_KEYS = (
+    "scheduled_clip_end_to_speech_stopped_ms",
+    "scheduled_clip_end_to_first_audio_delta_ms",
+    "last_source_pcm_sent_to_speech_stopped_ms",
+    "last_source_pcm_sent_to_first_audio_delta_ms",
+    "last_voiced_pcm_sent_to_speech_stopped_ms",
+    "last_voiced_pcm_sent_to_first_audio_delta_ms",
+    "embedded_trailing_silence_ms",
+)
+CLOCK_B_RUN_TIMING_KEYS = ("speech_end_to_first_audio_delta_ms", *CLOCK_B_RUN_AUDIO_END_KEYS)
+RECEIPT_SCHEMA_VERSION = 2
+
 
 def _ws_url(base_url: str, protocol: str, model: str) -> str:
     parts = urlsplit(base_url)
@@ -844,7 +880,7 @@ def run_barge_in(args, pcm: bytes, rate: int, language: str, ws_url: str) -> dic
         guard_end = time.monotonic() + 0.3
         while time.monotonic() < guard_end:
             try:
-                _, ev = conn.next_event(guard_end - time.monotonic())
+                t_ev, ev = conn.next_event(guard_end - time.monotonic())
             except TimeoutError:
                 break
             if (ev.get("type") in AUDIO_DELTA_TYPES and ev.get("response_id") == response_id
@@ -868,12 +904,15 @@ def run_barge_in(args, pcm: bytes, rate: int, language: str, ws_url: str) -> dic
         conn.close()
 
 
-def run_clock_b_once(args, pcm: bytes, rate: int, language: str, run_index: int) -> dict:
+def run_clock_b_once(args, pcm: bytes, rate: int, language: str, run_index: int,
+                     clock=time.perf_counter, mono_clock=time.monotonic,
+                     sleeper=time.sleep, conn_factory=RtConn) -> dict:
     ws_url = args.ws_url or _ws_url(args.base_url, args.protocol, args.model)
     silence_ms = args.silence_duration_ms
     vad = {"type": "server_vad", "create_response": True, "interrupt_response": True,
            "silence_duration_ms": silence_ms}
-    conn = RtConn(ws_url, timeout_s=args.timeout_s, token=args.token, origin=args.origin)
+    conn = conn_factory(ws_url, timeout_s=args.timeout_s, token=args.token, origin=args.origin)
+    voiced_end_bytes = last_voiced_sample_end_bytes(pcm, threshold=VOICED_SAMPLE_THRESHOLD)
     try:
         conn.next_event(args.timeout_s)
         conn.send("session.update", session=_base_session_update(
@@ -888,8 +927,11 @@ def run_clock_b_once(args, pcm: bytes, rate: int, language: str, run_index: int)
         tail_s = max(1.2, silence_ms * 2.5 / 1000.0)
         stream = pcm + silence_pcm(tail_s, rate)
         frame_bytes = int(rate * 0.02) * 2  # 20 ms frames, real-time paced
-        t_start = time.perf_counter()
-        t_speech_end_wall = t_start + len(pcm) / (rate * 2.0)
+        t_start = clock()
+        # Theoretical paced clip-end estimate only: NOT actual send completion and NOT speaker playback latency.
+        t_scheduled_clip_end = t_start + len(pcm) / (rate * 2.0)
+        t_last_source_pcm_sent = None
+        t_last_voiced_pcm_sent = None
         # Drain VAD/queue events concurrently in small slices while pacing frames out on schedule.
         pending_events: list[tuple[float, dict]] = []
 
@@ -906,25 +948,47 @@ def run_clock_b_once(args, pcm: bytes, rate: int, language: str, run_index: int)
         pos = 0
         while pos < len(stream):
             target = t_start + pos / (rate * 2.0)
-            now = time.perf_counter()
+            now = clock()
             if now < target:
-                time.sleep(min(0.02, target - now))
+                sleeper(min(0.02, target - now))
                 continue
+            # pos is the frame's first byte offset before incrementing: a frame holds source pcm iff pos < len(pcm),
+            # and bytes before voiced_end_bytes iff pos < voiced_end_bytes (overwritten per match -> final frame).
+            has_source_pcm = pos < len(pcm)
+            has_voiced_pcm = voiced_end_bytes > 0 and pos < voiced_end_bytes
             conn.send("input_audio_buffer.append", audio=base64.b64encode(stream[pos:pos + frame_bytes]).decode("ascii"))
+            t_sent = clock()
+            if has_source_pcm:
+                t_last_source_pcm_sent = t_sent
+            if has_voiced_pcm:
+                t_last_voiced_pcm_sent = t_sent
             pos += frame_bytes
             drain_nonblocking()
 
-        # Continue until first audio delta and response.done (or deadline).
-        deadline = time.monotonic() + args.turn_timeout_s
+        # Continue until first audio delta and a terminal event (response.done or error), or deadline.
+        deadline = mono_clock() + args.turn_timeout_s
         t_speech_stopped = t_first_audio = t_transcript = None
         transcript = ""
         breakdown = None
         done_status = None
         done_response_id = None
         response_id = None
+        error_ev = None
+        timed_out = False
+        done_received = False
         all_events = pending_events
         idx = 0
-        while time.monotonic() < deadline and done_status is None:
+
+        def _valid_pcm_delta(ev: dict) -> bool:
+            raw = ev.get("delta")
+            if not isinstance(raw, str) or not raw:
+                return False
+            try:
+                return bool(base64.b64decode(raw, validate=True))
+            except ValueError:
+                return False
+
+        while mono_clock() < deadline and not done_received and error_ev is None:
             while idx < len(all_events):
                 t_ev, ev = all_events[idx]
                 idx += 1
@@ -935,35 +999,69 @@ def run_clock_b_once(args, pcm: bytes, rate: int, language: str, run_index: int)
                     transcript = str(ev.get("transcript") or "")
                     t_transcript = t_ev
                 elif kind in AUDIO_DELTA_TYPES and t_first_audio is None:
-                    t_first_audio = t_ev
-                    response_id = ev.get("response_id")
+                    ev_rid = ev.get("response_id")
+                    if _valid_pcm_delta(ev) and isinstance(ev_rid, str) and ev_rid:
+                        t_first_audio = t_ev
+                        response_id = ev_rid
                 elif kind == "arcane.latency":
                     breakdown = ev.get("latency")
                 elif kind == "response.done":
-                    r = ev.get("response") or {}
-                    rid = r.get("id") if isinstance(r, dict) else None
-                    if response_id is not None and rid is not None and rid == response_id:
-                        done_status = r.get("status")
-                        done_response_id = rid
-                elif kind == "error" and t_first_audio is None:
-                    raise RuntimeError(f"Clock B error event: {ev.get('error')}")
-            if done_status is not None:
+                    r = ev.get("response")
+                    r = r if isinstance(r, dict) else {}
+                    done_status = r.get("status")
+                    done_response_id = r.get("id")
+                    done_received = True
+                    # Terminal event: never process buffered events after response.done (e.g. late audio).
+                    break
+                elif kind == "error":
+                    error_ev = ev.get("error") if ev.get("error") is not None else "realtime error event"
+                    break
+            if done_received or error_ev is not None:
+                if done_received and error_ev is None:
+                    # Timing/audio processing stopped at response.done; any terminal error already buffered
+                    # in the same batch still invalidates completion (audio -> done -> error).
+                    for _, trailing_ev in all_events[idx:]:
+                        if trailing_ev.get("type") == "error":
+                            error_ev = (trailing_ev.get("error") if trailing_ev.get("error") is not None
+                                        else "realtime error event")
+                            break
                 break
             # Pull more events directly with a bounded wait, keeping the reader thread's receipt timestamp.
-            t_ev, ev = conn.next_event(max(0.05, deadline - time.monotonic()))
+            try:
+                t_ev, ev = conn.next_event(max(0.05, deadline - mono_clock()))
+            except TimeoutError:
+                timed_out = True
+                break
             all_events.append((t_ev, ev))
 
+        # Negative deltas (first audio before a reference timestamp) are preserved, never clamped.
         speech_end_ms = ((t_first_audio - t_speech_stopped) * 1000.0) if (t_first_audio is not None and t_speech_stopped is not None) else None
-        audio_end_to_stopped_ms = ((t_speech_stopped - t_speech_end_wall) * 1000.0) if t_speech_stopped is not None else None
-        audio_end_to_audio_ms = ((t_first_audio - t_speech_end_wall) * 1000.0) if t_first_audio is not None else None
+        sched_stopped_ms = ((t_speech_stopped - t_scheduled_clip_end) * 1000.0) if t_speech_stopped is not None else None
+        sched_audio_ms = ((t_first_audio - t_scheduled_clip_end) * 1000.0) if t_first_audio is not None else None
+        src_stopped_ms = ((t_speech_stopped - t_last_source_pcm_sent) * 1000.0) if (t_speech_stopped is not None and t_last_source_pcm_sent is not None) else None
+        src_audio_ms = ((t_first_audio - t_last_source_pcm_sent) * 1000.0) if (t_first_audio is not None and t_last_source_pcm_sent is not None) else None
+        voiced_stopped_ms = ((t_speech_stopped - t_last_voiced_pcm_sent) * 1000.0) if (t_speech_stopped is not None and t_last_voiced_pcm_sent is not None) else None
+        voiced_audio_ms = ((t_first_audio - t_last_voiced_pcm_sent) * 1000.0) if (t_first_audio is not None and t_last_voiced_pcm_sent is not None) else None
         completed_ok = (speech_end_ms is not None and done_status == "completed"
-                        and response_id is not None and done_response_id == response_id)
+                        and isinstance(response_id, str) and bool(response_id)
+                        and done_response_id == response_id and error_ev is None)
+        err_out = error_ev
+        if err_out is None and timed_out:
+            err_out = "TimeoutError: no matching response.done(completed) before event stream stalled"
         return {
             "run": run_index + 1, "ok": completed_ok,
             "speech_end_to_first_audio_delta_ms": round(speech_end_ms, 2) if speech_end_ms is not None else None,
-            "audio_end_sent_to_speech_stopped_ms": round(audio_end_to_stopped_ms, 2) if audio_end_to_stopped_ms is not None else None,
-            "audio_end_sent_to_first_audio_delta_ms": round(audio_end_to_audio_ms, 2) if audio_end_to_audio_ms is not None else None,
+            "scheduled_clip_end_to_speech_stopped_ms": round(sched_stopped_ms, 2) if sched_stopped_ms is not None else None,
+            "scheduled_clip_end_to_first_audio_delta_ms": round(sched_audio_ms, 2) if sched_audio_ms is not None else None,
+            "last_source_pcm_sent_to_speech_stopped_ms": round(src_stopped_ms, 2) if src_stopped_ms is not None else None,
+            "last_source_pcm_sent_to_first_audio_delta_ms": round(src_audio_ms, 2) if src_audio_ms is not None else None,
+            "last_voiced_pcm_sent_to_speech_stopped_ms": round(voiced_stopped_ms, 2) if voiced_stopped_ms is not None else None,
+            "last_voiced_pcm_sent_to_first_audio_delta_ms": round(voiced_audio_ms, 2) if voiced_audio_ms is not None else None,
+            "embedded_trailing_silence_ms": round((len(pcm) - voiced_end_bytes) / (rate * 2.0) * 1000.0, 2),
+            "voiced_end_bytes": voiced_end_bytes, "source_pcm_bytes": len(pcm),
+            "response_id": response_id, "done_response_id": done_response_id,
             "transcript": transcript, "done_status": done_status, "latency_breakdown": breakdown,
+            "error": err_out,
         }
     finally:
         conn.close()
@@ -984,6 +1082,9 @@ def run_clock_b(args, clips: list[dict], language: str) -> dict:
     return {
         "clock": "B", "metric": "speech_end_to_first_audio_delta_ms",
         "speech_end_reference": "client receipt of input_audio_buffer.speech_stopped",
+        "audio_end_note": AUDIO_END_NOTE,
+        "audio_end_references": ["scheduled_clip_end", "last_source_pcm_sent", "last_voiced_pcm_sent"],
+        "voiced_sample_threshold": VOICED_SAMPLE_THRESHOLD,
         "silence_duration_ms": args.silence_duration_ms,
         "speculative_silence_ms": expected_speculative_ms(args.silence_duration_ms),
         "speech_end_to_first_audio_delta_ms": vals,
@@ -1083,6 +1184,25 @@ def summarize_silence_noise(rows: list[dict]) -> tuple[bool, list[str]]:
     return bool(halluc_free_all), errors
 
 
+def summarize_snr_and_language_request_errors(stt: dict) -> list[str]:
+    """Unexpected SNR and language-sweep HTTP/request failures.
+
+    Explicit HTTP 400 rejections in language_sweep are expected for unsupported languages and are preserved.
+    """
+    errors = []
+    for r in stt.get("snr") or []:
+        if not r.get("ok"):
+            errors.append(
+                f"snr request failed: condition={r.get('condition')} language={r.get('language')} "
+                f"status={r.get('http_status')} error={r.get('error')}")
+    for r in stt.get("language_sweep") or []:
+        if not r.get("ok") and r.get("http_status") != 400:
+            errors.append(
+                f"language_sweep request failed: language={r.get('language')} "
+                f"status={r.get('http_status')} error={r.get('error')}")
+    return errors
+
+
 def latency_targets_met(clock_a: dict, clock_b: dict, target_ms: float, only: str = "all") -> bool:
     """Whether configured latency targets pass (used by --strict)."""
     if only in ("all", "clock-a"):
@@ -1124,9 +1244,12 @@ STAGE_LATENCY_KEYS = (
 
 
 def validate_receipt(r: dict) -> list[str]:
+    """Validate a v2 receipt (schema_version=2); legacy v1 receipts are explicitly rejected."""
     errs: list[str] = []
     if not isinstance(r, dict):
         return ["receipt must be a dict"]
+    if r.get("schema_version") != RECEIPT_SCHEMA_VERSION:
+        errs.append(f"schema_version must be {RECEIPT_SCHEMA_VERSION} (legacy v1 receipts are rejected)")
     if r.get("kind") != "arcane.realtime_multilingual_bench":
         errs.append("kind mismatch")
     if r.get("mode") not in ("live", "self-test"):
@@ -1134,17 +1257,55 @@ def validate_receipt(r: dict) -> list[str]:
     for key in ("schema_version", "ok", "config", "clock_a", "clock_b", "stt_suite"):
         if key not in r:
             errs.append(f"missing key {key}")
+
+    def _is_finite_num(v) -> bool:
+        return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+    def _is_nullable_finite(v) -> bool:
+        return v is None or _is_finite_num(v)
+
     ca, cb, stt = r.get("clock_a"), r.get("clock_b"), r.get("stt_suite")
     if isinstance(ca, dict):
-        if "commit_to_first_audio_delta_ms" not in ca or not isinstance(ca["commit_to_first_audio_delta_ms"], list):
+        ca_vals = ca.get("commit_to_first_audio_delta_ms")
+        if not isinstance(ca_vals, list):
             errs.append("clock_a.commit_to_first_audio_delta_ms must be a list")
+        elif not all(_is_finite_num(v) for v in ca_vals):
+            errs.append("clock_a.commit_to_first_audio_delta_ms entries must be finite numbers")
+        for k in ("cold_ms", "warm_mean_ms"):
+            if k in ca and not _is_nullable_finite(ca[k]):
+                errs.append(f"clock_a.{k} must be a finite number or null")
+        ca_turns = ca.get("turns")
+        if isinstance(ca_turns, list):
+            for turn_idx, turn in enumerate(ca_turns):
+                if isinstance(turn, dict) and "commit_to_first_audio_delta_ms" in turn:
+                    if not _is_nullable_finite(turn["commit_to_first_audio_delta_ms"]):
+                        errs.append(f"clock_a.turns[{turn_idx}].commit_to_first_audio_delta_ms must be finite or null")
         if "speech_end_to_first_audio_delta_ms" in ca:
             errs.append("Clock B key leaked into clock_a")
     if isinstance(cb, dict):
-        if "speech_end_to_first_audio_delta_ms" not in cb or not isinstance(cb["speech_end_to_first_audio_delta_ms"], list):
+        cb_vals = cb.get("speech_end_to_first_audio_delta_ms")
+        if not isinstance(cb_vals, list):
             errs.append("clock_b.speech_end_to_first_audio_delta_ms must be a list")
+        elif not all(_is_finite_num(v) for v in cb_vals):
+            errs.append("clock_b.speech_end_to_first_audio_delta_ms entries must be finite numbers")
+        if "mean_ms" in cb and not _is_nullable_finite(cb["mean_ms"]):
+            errs.append("clock_b.mean_ms must be a finite number or null")
         if "commit_to_first_audio_delta_ms" in cb:
             errs.append("Clock A key leaked into clock_b")
+        cb_runs = cb.get("runs")
+        if cb_runs is not None:
+            if not isinstance(cb_runs, list):
+                errs.append("clock_b.runs must be a list")
+            else:
+                for run_idx, run in enumerate(cb_runs):
+                    if not isinstance(run, dict):
+                        errs.append(f"clock_b.runs[{run_idx}] must be a dict")
+                        continue
+                    for k in CLOCK_B_RUN_TIMING_KEYS:
+                        if k not in run:
+                            errs.append(f"clock_b.runs[{run_idx}] missing {k}")
+                        elif not _is_nullable_finite(run[k]):
+                            errs.append(f"clock_b.runs[{run_idx}].{k} must be a finite number or null")
     if isinstance(stt, dict):
         for key in ("silence_noise", "snr", "language_sweep"):
             if not isinstance(stt.get(key), list):
@@ -1227,25 +1388,42 @@ def run_self_test() -> dict:
 
     check("speculative_formula", expected_speculative_ms(384) == 128 and expected_speculative_ms(352) == 96)
 
-    # JSON receipt schema and Clock A/B separation
+    # JSON receipt schema (v2) and Clock A/B separation
     sample_receipt = {
-        "schema_version": 1, "kind": "arcane.realtime_multilingual_bench", "mode": "live", "ok": True,
+        "schema_version": RECEIPT_SCHEMA_VERSION, "kind": "arcane.realtime_multilingual_bench", "mode": "live", "ok": True,
         "config": {},
-        "clock_a": {"commit_to_first_audio_delta_ms": [420.0, 390.0]},
-        "clock_b": {"speech_end_to_first_audio_delta_ms": [410.0]},
+        "clock_a": {"commit_to_first_audio_delta_ms": [420.0, 390.0], "cold_ms": 420.0, "warm_mean_ms": 390.0},
+        "clock_b": {"speech_end_to_first_audio_delta_ms": [410.0], "mean_ms": 410.0},
         "stt_suite": {"silence_noise": [], "snr": [], "language_sweep": []},
     }
     check("receipt_schema_valid", validate_receipt(sample_receipt) == [], validate_receipt(sample_receipt))
+    legacy_v1 = json.loads(json.dumps(sample_receipt))
+    legacy_v1["schema_version"] = 1
+    check("legacy_v1_receipt_explicitly_rejected", bool(validate_receipt(legacy_v1)))
     bad = json.loads(json.dumps(sample_receipt))
     bad["clock_b"]["commit_to_first_audio_delta_ms"] = [1.0]
     check("receipt_clocks_separated", bool(validate_receipt(bad)))
+    for field_path in (
+        ("clock_a", "commit_to_first_audio_delta_ms", 0),
+        ("clock_a", "cold_ms"),
+        ("clock_a", "warm_mean_ms"),
+        ("clock_b", "speech_end_to_first_audio_delta_ms", 0),
+        ("clock_b", "mean_ms"),
+    ):
+        for bad_num in (float("nan"), float("inf"), float("-inf"), True, "410"):
+            bad_timing = json.loads(json.dumps(sample_receipt))
+            target = bad_timing[field_path[0]]
+            for part in field_path[1:-1]:
+                target = target[part]
+            target[field_path[-1]] = bad_num
+            check(f"primary_timing_nonfinite_rejected_{field_path}_{bad_num!r}", bool(validate_receipt(bad_timing)))
 
     # Stage breakdown keys contract
     check("stage_keys_defined", len(STAGE_LATENCY_KEYS) == 6 and STAGE_LATENCY_KEYS[-1] == "total_first_audio_ms")
 
     # Preliminary ok must be populated before validate_receipt on a live-shaped receipt, then merged.
     live_receipt = {
-        "schema_version": 1, "kind": "arcane.realtime_multilingual_bench", "mode": "live", "ok": False,
+        "schema_version": RECEIPT_SCHEMA_VERSION, "kind": "arcane.realtime_multilingual_bench", "mode": "live", "ok": False,
         "config": {"target_ms": 500.0},
         "clock_a": {"commit_to_first_audio_delta_ms": [450.0, 410.0], "cold_ms": 450.0, "warm_mean_ms": 410.0,
                     "target_ms": 500.0, "cold_target_met": True, "warm_target_met": True},
@@ -1389,6 +1567,7 @@ def run_self_test() -> dict:
     cb_args = types.SimpleNamespace(ws_url="ws://127.0.0.1:9/v1/realtime", silence_duration_ms=384,
                                    timeout_s=1.0, token="", origin="", turn_timeout_s=1.0,
                                    instructions="brief", voice="af_heart", protocol="p3a")
+    cb_valid_b64 = base64.b64encode(b"\x01\x00" * 120).decode("ascii")
 
     def _cb_conn_cls(done_ev: dict):
         class FakeRtConn:
@@ -1399,7 +1578,7 @@ def run_self_test() -> dict:
                     (now, {"type": "session.created"}),
                     (now, {"type": "session.updated"}),
                     (now, {"type": "input_audio_buffer.speech_stopped"}),
-                    (now + 0.4, {"type": "response.audio.delta", "response_id": "resp_ok"}),
+                    (now + 0.4, {"type": "response.audio.delta", "response_id": "resp_ok", "delta": cb_valid_b64}),
                     (now + 0.5, done_ev),
                 ):
                     self.q.put((t_ev, ev))
@@ -1419,20 +1598,382 @@ def run_self_test() -> dict:
         return FakeRtConn
 
     fake_now = [1000.0]
-    with unittest.mock.patch.object(time, "perf_counter", lambda: fake_now[0]), \
-            unittest.mock.patch.object(time, "sleep", lambda d: fake_now.__setitem__(0, fake_now[0] + max(d, 0.0))):
-        for done_ev, should_pass in (
-            ({"type": "response.done", "response": {"id": "resp_ok", "status": "completed"}}, True),
-            ({"type": "response.done", "response": {"status": "completed"}}, False),
-            ({"type": "response.done", "response": {"id": "resp_other", "status": "completed"}}, False),
-        ):
-            with unittest.mock.patch.dict(globals(), {"RtConn": _cb_conn_cls(done_ev)}):
+    for done_ev, should_pass in (
+        ({"type": "response.done", "response": {"id": "resp_ok", "status": "completed"}}, True),
+        ({"type": "response.done", "response": {"status": "completed"}}, False),
+        ({"type": "response.done", "response": {"id": "resp_other", "status": "completed"}}, False),
+    ):
+        fake_now[0] = 1000.0
+        cb_run = run_clock_b_once(
+            cb_args, b"\x01\x00" * 1600, 16000, "", 0,
+            clock=lambda: fake_now[0],
+            mono_clock=lambda: fake_now[0],
+            sleeper=lambda d: fake_now.__setitem__(0, fake_now[0] + max(d, 1e-4)),
+            conn_factory=_cb_conn_cls(done_ev))
+        cb_accepted = bool(cb_run["ok"] and cb_run["done_status"] == "completed")
+        check(f"clock_b_done_id_check_{done_ev['response'].get('id', 'missing')}", cb_accepted is should_pass)
+
+    # 3b. Issue #784: transmitted audio-end semantics (zero-sleep fake clock + fake connection).
+    check("last_voiced_sample_end_bytes_exact",
+          last_voiced_sample_end_bytes(b"") == 0
+          and last_voiced_sample_end_bytes(b"\x00\x00" * 100) == 0
+          and last_voiced_sample_end_bytes(b"\x00\x01" + b"\x00\x00" * 10) == 2
+          and last_voiced_sample_end_bytes(b"\x01\x00") == 0  # +1 below threshold 256
+          and last_voiced_sample_end_bytes(b"\xff\xff") == 0  # -1 abs below 256
+          and last_voiced_sample_end_bytes(b"\x00\xff") == 2  # -256 abs == threshold
+          and last_voiced_sample_end_bytes(b"\xd4\xfe" + b"\x00\x00" * 4) == 2  # -300 abs >= 256
+          and last_voiced_sample_end_bytes(b"\x01") == 0)  # trailing half-sample ignored
+
+    class _CbFakeClock:
+        def __init__(self, start_s: float = 1000.0):
+            self.ns = int(round(start_s * 1_000_000_000))
+
+        def now(self) -> float:
+            return self.ns / 1_000_000_000.0
+
+        def sleep(self, d: float) -> None:
+            self.ns += max(1, int(round(d * 1_000_000_000)))
+
+    def _run_cb_fake(pcm: bytes, rate: int = 24000, *,
+                     t_first_audio_ns=None, t_speech_stopped_ns=None, include_audio: bool = True,
+                     include_speech_stopped: bool = True, done_status="completed", done_id="resp_x",
+                     audio_response_id="resp_x", error_event=None, send_cost_ns: int = 1_000_000,
+                     final_source_hold_to_clip_end: bool = False, final_source_extra_ns: int = 0,
+                     frame4_extra_ns: int = 0):
+        fc = _CbFakeClock(1000.0)
+        t_start_ns = fc.ns
+        t_sched_end_ns = t_start_ns + len(pcm) * 1_000_000_000 // (rate * 2)
+        frame_bytes = int(rate * 0.02) * 2
+        state: dict = {"append_frames": [], "send_end_ns": [], "fc": fc}
+
+        class FakeClockBConn:
+            def __init__(self, url, *, timeout_s, token, origin):
+                self.q: queue.Queue = queue.Queue()
+                self.error = None
+                self._session_events = [
+                    (t_start_ns / 1e9, {"type": "session.created"}),
+                    (t_start_ns / 1e9, {"type": "session.updated"}),
+                ]
+                self._turn_events_queued = False
+
+            def _queue_turn_events(self) -> None:
+                evs: list[tuple[int, dict]] = []
+                if include_speech_stopped and t_speech_stopped_ns is not None:
+                    evs.append((t_speech_stopped_ns, {"type": "input_audio_buffer.speech_stopped"}))
+                if include_audio and t_first_audio_ns is not None:
+                    evs.append((t_first_audio_ns, {"type": "response.audio.delta",
+                                                   "response_id": audio_response_id,
+                                                   "delta": cb_valid_b64}))
+                if error_event is not None:
+                    evs.append(((t_first_audio_ns or t_sched_end_ns) + 1_000_000, error_event))
+                if done_status is not None:
+                    resp = {"status": done_status}
+                    if done_id is not None:
+                        resp["id"] = done_id
+                    evs.append(((t_first_audio_ns or t_sched_end_ns) + 50_000_000, {"type": "response.done", "response": resp}))
+                evs.sort(key=lambda pair: pair[0])
+                for t_ns, ev in evs:
+                    self.q.put((t_ns / 1e9, ev))
+
+            def send(self, kind: str, **fields) -> None:
+                if kind == "input_audio_buffer.append":
+                    payload = base64.b64decode(fields["audio"])
+                    frame_pos = sum(n for _, n in state["append_frames"])
+                    idx = len(state["append_frames"])
+                    state["append_frames"].append((frame_pos, len(payload)))
+                    if idx == 0 and not self._turn_events_queued:
+                        self._turn_events_queued = True
+                        self._queue_turn_events()
+                    fc.ns += send_cost_ns
+                    if final_source_hold_to_clip_end and frame_pos + frame_bytes >= len(pcm) and frame_pos < len(pcm):
+                        fc.ns = max(fc.ns, t_sched_end_ns) + final_source_extra_ns
+                    if idx == 3 and frame4_extra_ns:
+                        fc.ns += frame4_extra_ns
+                    state["send_end_ns"].append(fc.ns)
+
+            def next_event(self, timeout_s: float):
+                if self._session_events:
+                    return self._session_events.pop(0)
                 try:
-                    cb_run = run_clock_b_once(cb_args, b"\x01\x00" * 1600, 16000, "", 0)
-                    cb_accepted = bool(cb_run["ok"] and cb_run["done_status"] == "completed")
-                except TimeoutError:
-                    cb_accepted = False
-            check(f"clock_b_done_id_check_{done_ev['response'].get('id', 'missing')}", cb_accepted is should_pass)
+                    return self.q.get_nowait()
+                except queue.Empty:
+                    raise TimeoutError("fake clock B event queue exhausted")
+
+            def close(self) -> None:
+                pass
+
+        run_args = types.SimpleNamespace(
+            ws_url="ws://127.0.0.1:9/v1/realtime", base_url="http://127.0.0.1:9", protocol="p3a", model="",
+            silence_duration_ms=384, timeout_s=1.0, token="", origin="", turn_timeout_s=30.0,
+            instructions="brief", voice="af_heart")
+        out = run_clock_b_once(run_args, pcm, rate, "", 0, clock=fc.now, mono_clock=fc.now,
+                               sleeper=fc.sleep, conn_factory=FakeClockBConn)
+        return out, state, t_sched_end_ns
+
+    # Case 1: Delayed send (+50 ms stall inside conn.send on final source PCM frame) shifts only the send reference.
+    pcm_1s = b"\xe8\x03" * 24000  # 1.0 s voiced at 24 kHz, 50 full 20 ms frames
+    t0_ns = int(1000.0 * 1_000_000_000)
+    t_clip_ns = t0_ns + 1_000_000_000
+    cb_base, _, _ = _run_cb_fake(
+        pcm_1s, t_speech_stopped_ns=t_clip_ns + 384_000_000, t_first_audio_ns=t_clip_ns + 684_000_000,
+        final_source_hold_to_clip_end=True, final_source_extra_ns=0)
+    cb_stall, _, _ = _run_cb_fake(
+        pcm_1s, t_speech_stopped_ns=t_clip_ns + 384_000_000, t_first_audio_ns=t_clip_ns + 684_000_000,
+        final_source_hold_to_clip_end=True, final_source_extra_ns=50_000_000)
+    cb_diff = cb_stall["scheduled_clip_end_to_first_audio_delta_ms"] - cb_stall["last_source_pcm_sent_to_first_audio_delta_ms"]
+    check("cb_784_delayed_send_50ms_delta", abs(cb_diff - 50.0) < 0.01, cb_diff)
+    check("cb_784_delayed_send_unchanged_response_ts",
+          cb_base["scheduled_clip_end_to_first_audio_delta_ms"] == cb_stall["scheduled_clip_end_to_first_audio_delta_ms"]
+          and cb_base["speech_end_to_first_audio_delta_ms"] == cb_stall["speech_end_to_first_audio_delta_ms"]
+          and cb_stall["last_source_pcm_sent_to_first_audio_delta_ms"] == 634.0,
+          (cb_base, cb_stall))
+
+    # Case 2: Frame boundary — 2.5 frames = 2400 source bytes -> recorded on frame 3, never frame 4+.
+    pcm_2p5 = b"\xe8\x03" * 1200  # 2400 bytes at 24 kHz = 2.5 * 960-byte frames
+    cb_b, st_b, _ = _run_cb_fake(
+        pcm_2p5, t_speech_stopped_ns=t0_ns + 434_000_000, t_first_audio_ns=t0_ns + 700_000_000,
+        frame4_extra_ns=7_000_000)
+    t_audio_ns = t0_ns + 700_000_000
+    exp_f3_ms = round((t_audio_ns - st_b["send_end_ns"][2]) / 1e6, 2)
+    wrong_f4_ms = round((t_audio_ns - st_b["send_end_ns"][3]) / 1e6, 2)
+    check("cb_784_partial_frame_3_not_4",
+          exp_f3_ms != wrong_f4_ms
+          and cb_b["last_source_pcm_sent_to_first_audio_delta_ms"] == exp_f3_ms
+          and st_b["append_frames"][2] == (1920, 960)
+          and st_b["append_frames"][3][0] == 2880 >= len(pcm_2p5)
+          and [i for i, (p, _) in enumerate(st_b["append_frames"]) if p < len(pcm_2p5)] == [0, 1, 2],
+          (cb_b["last_source_pcm_sent_to_first_audio_delta_ms"], exp_f3_ms, wrong_f4_ms))
+
+    # Case 3: Embedded trailing silence (100 ms zeros inside source pcm) and voiced reference separation.
+    pcm_voiced_300ms = b"\xe8\x03" * 7200  # 300 ms * 24 kHz = 7200 samples = 14400 bytes
+    pcm_emb = pcm_voiced_300ms + b"\x00\x00" * 2400  # +100 ms zeros (4800 bytes) = 20 frames total
+    cb_e, st_e, _ = _run_cb_fake(
+        pcm_emb, t_speech_stopped_ns=t0_ns + 700_000_000, t_first_audio_ns=t0_ns + 900_000_000)
+    voiced_gap_ms = round((st_e["send_end_ns"][19] - st_e["send_end_ns"][14]) / 1e6, 2)
+    exp_voiced_to_audio = round((t0_ns + 900_000_000 - st_e["send_end_ns"][14]) / 1e6, 2)
+    check("cb_784_embedded_trailing_silence_100ms",
+          cb_e["embedded_trailing_silence_ms"] == 100.0 and cb_e["voiced_end_bytes"] == 14400
+          and voiced_gap_ms == 100.0
+          and cb_e["last_voiced_pcm_sent_to_first_audio_delta_ms"] == exp_voiced_to_audio
+          and abs((cb_e["last_voiced_pcm_sent_to_first_audio_delta_ms"]
+                   - cb_e["last_source_pcm_sent_to_first_audio_delta_ms"]) - 100.0) < 0.01,
+          cb_e)
+
+    # Case 4: First audio before clip end -> negative deltas preserved, never clamped to 0, ok=True.
+    cb_neg, st_n, _ = _run_cb_fake(
+        pcm_1s, t_speech_stopped_ns=t_clip_ns - 240_000_000, t_first_audio_ns=t_clip_ns - 40_000_000,
+        done_status="completed", done_id="resp_early", audio_response_id="resp_early")
+    check("cb_784_negative_delta_preserved_and_ok",
+          cb_neg["scheduled_clip_end_to_first_audio_delta_ms"] == -40.0
+          and cb_neg["last_source_pcm_sent_to_first_audio_delta_ms"] == round(
+              (t_clip_ns - 40_000_000 - st_n["send_end_ns"][49]) / 1e6, 2)
+          and cb_neg["last_source_pcm_sent_to_first_audio_delta_ms"] < 0
+          and cb_neg["speech_end_to_first_audio_delta_ms"] == 200.0
+          and cb_neg["ok"] is True and cb_neg["done_status"] == "completed"
+          and cb_neg["response_id"] == cb_neg["done_response_id"] == "resp_early",
+          cb_neg)
+
+    # Case 5: Missing / failed response variants -> ok=False and excluded from run_clock_b aggregates.
+    fail_runs = {}
+    fail_cases = {
+        "status_failed": dict(done_status="failed", done_id="resp_x"),
+        "status_cancelled": dict(done_status="cancelled", done_id="resp_x"),
+        "mismatched_response_id": dict(done_status="completed", done_id="resp_other"),
+        "error_event": dict(done_status=None, error_event={"type": "error", "error": {"message": "boom"}}),
+        "missing_first_audio": dict(include_audio=False, done_status=None),
+        "missing_speech_stopped": dict(include_speech_stopped=False, done_status="completed", done_id="resp_x"),
+    }
+    for label, kw in fail_cases.items():
+        fr, _, _ = _run_cb_fake(
+            pcm_1s, t_speech_stopped_ns=t_clip_ns + 384_000_000, t_first_audio_ns=t_clip_ns + 684_000_000, **kw)
+        fail_runs[label] = fr
+        check(f"cb_784_not_ok_{label}", fr["ok"] is False, fr)
+
+    good_agg = dict(cb_base, run=1, ok=True)
+    agg_pool = [good_agg, fail_runs["status_failed"], fail_runs["mismatched_response_id"],
+                fail_runs["error_event"], fail_runs["missing_first_audio"], fail_runs["missing_speech_stopped"]]
+    cb_agg_args = types.SimpleNamespace(voice_url="http://127.0.0.1:9", token="", timeout_s=1.0,
+                                       clock_b_runs=len(agg_pool), silence_duration_ms=384, target_ms=500.0,
+                                       voice="af_heart")
+    pool_iter = iter(agg_pool)
+    with unittest.mock.patch.dict(globals(), {
+        "obtain_prompt_pcm": lambda *a, **k: (pcm_1s, "fake_pcm", ""),
+        "run_clock_b_once": lambda *a, **k: next(pool_iter),
+    }):
+        cb_agg = run_clock_b(cb_agg_args, [], "")
+    check("cb_784_failed_runs_excluded_from_aggregates",
+          cb_agg["speech_end_to_first_audio_delta_ms"] == [cb_base["speech_end_to_first_audio_delta_ms"]]
+          and cb_agg["mean_ms"] == cb_base["speech_end_to_first_audio_delta_ms"]
+          and len(cb_agg["runs"]) == len(agg_pool)
+          and sum(1 for r in cb_agg["runs"] if not r["ok"]) == 5
+          and cb_agg["audio_end_references"] == ["scheduled_clip_end", "last_source_pcm_sent", "last_voiced_pcm_sent"]
+          and "scheduled_clip_end" in cb_agg["audio_end_note"]
+          and "last_source_pcm_sent" in cb_agg["audio_end_note"]
+          and "last_voiced_pcm_sent" in cb_agg["audio_end_note"],
+          cb_agg["speech_end_to_first_audio_delta_ms"])
+
+    cb_receipt_rt = json.loads(json.dumps({
+        "schema_version": RECEIPT_SCHEMA_VERSION, "kind": "arcane.realtime_multilingual_bench", "mode": "live", "ok": True,
+        "config": {},
+        "clock_a": {"commit_to_first_audio_delta_ms": [300.0], "cold_ms": 300.0, "warm_mean_ms": None},
+        "clock_b": cb_agg,
+        "stt_suite": {"silence_noise": [], "snr": [], "language_sweep": []},
+    }))
+    check("cb_784_new_fields_receipt_validate_and_serialize", validate_receipt(cb_receipt_rt) == [],
+          validate_receipt(cb_receipt_rt))
+    cb_receipt_bad = json.loads(json.dumps(cb_receipt_rt))
+    del cb_receipt_bad["clock_b"]["runs"][0]["last_voiced_pcm_sent_to_first_audio_delta_ms"]
+    check("cb_784_missing_new_field_fails_schema", bool(validate_receipt(cb_receipt_bad)))
+    for bad_val in (float("inf"), float("-inf"), float("nan"), True, "300"):
+        cb_receipt_nonfinite = json.loads(json.dumps(cb_receipt_rt))
+        cb_receipt_nonfinite["clock_b"]["runs"][0]["scheduled_clip_end_to_first_audio_delta_ms"] = bad_val
+        check(f"clock_b_nonfinite_or_nonnum_rejected_{bad_val!r}", bool(validate_receipt(cb_receipt_nonfinite)))
+        cb_run_primary_nonfinite = json.loads(json.dumps(cb_receipt_rt))
+        cb_run_primary_nonfinite["clock_b"]["runs"][0]["speech_end_to_first_audio_delta_ms"] = bad_val
+        check(f"clock_b_run_primary_nonfinite_rejected_{bad_val!r}",
+              bool(validate_receipt(cb_run_primary_nonfinite)))
+        cb_mean_nonfinite = json.loads(json.dumps(cb_receipt_rt))
+        cb_mean_nonfinite["clock_b"]["mean_ms"] = bad_val
+        check(f"clock_b_mean_nonfinite_rejected_{bad_val!r}", bool(validate_receipt(cb_mean_nonfinite)))
+
+    # Clock B response.done with no prior audio delta (failed/cancelled before first token) must break promptly.
+    cb_early_fail, _, _ = _run_cb_fake(
+        pcm_1s, t_speech_stopped_ns=t_clip_ns + 10_000_000, t_first_audio_ns=t_clip_ns + 684_000_000,
+        include_audio=False, done_status="failed", done_id="resp_early_fail")
+    check("clock_b_response_done_before_first_audio_no_stall",
+          cb_early_fail["ok"] is False and cb_early_fail["done_status"] == "failed"
+          and cb_early_fail["done_response_id"] == "resp_early_fail"
+          and cb_early_fail["error"] is None,
+          cb_early_fail)
+
+    # Terminal-event, audio-payload and response_id fail-closed matrix for Clock B.
+    def _run_cb_sequence(turn_events_s, pcm: bytes = pcm_1s, *, clock_fn=None):
+        fc = _CbFakeClock(1000.0)
+
+        class SeqConn:
+            def __init__(self, url, *, timeout_s, token, origin):
+                self.q: queue.Queue = queue.Queue()
+                self.error = None
+                self._session_events = [
+                    (1000.0, {"type": "session.created"}),
+                    (1000.0, {"type": "session.updated"}),
+                ]
+                self._turn_queued = False
+
+            def send(self, kind: str, **fields) -> None:
+                if kind == "input_audio_buffer.append":
+                    if not self._turn_queued:
+                        self._turn_queued = True
+                        for t_s, ev in turn_events_s:
+                            self.q.put((t_s, ev))
+                    fc.ns += 1_000_000
+
+            def next_event(self, timeout_s: float):
+                if self._session_events:
+                    return self._session_events.pop(0)
+                try:
+                    return self.q.get_nowait()
+                except queue.Empty:
+                    raise TimeoutError("sequence exhausted")
+
+            def close(self) -> None:
+                pass
+
+        seq_args = types.SimpleNamespace(
+            ws_url="ws://127.0.0.1:9/v1/realtime", base_url="http://127.0.0.1:9", protocol="p3a", model="",
+            silence_duration_ms=384, timeout_s=1.0, token="", origin="", turn_timeout_s=5.0,
+            instructions="brief", voice="af_heart")
+        return run_clock_b_once(seq_args, pcm, 24000, "", 0,
+                                clock=clock_fn or fc.now, mono_clock=fc.now,
+                                sleeper=fc.sleep, conn_factory=SeqConn)
+
+    def _cb_audio_ev(rid="resp_t", delta=cb_valid_b64, omit_rid=False, omit_delta=False):
+        ev = {"type": "response.audio.delta"}
+        if not omit_rid:
+            ev["response_id"] = rid
+        if not omit_delta:
+            ev["delta"] = delta
+        return ev
+
+    def _cb_done_ev(rid="resp_t", status="completed"):
+        resp = {"status": status}
+        if rid is not None:
+            resp["id"] = rid
+        return {"type": "response.done", "response": resp}
+
+    _ss_ev = (1000.5, {"type": "input_audio_buffer.speech_stopped"})
+    done_audio = _run_cb_sequence([
+        _ss_ev, (1000.6, _cb_done_ev("resp_late")), (1000.7, _cb_audio_ev("resp_late"))])
+    check("clock_b_done_before_audio_late_audio_ignored_and_rejected",
+          done_audio["ok"] is False and done_audio["speech_end_to_first_audio_delta_ms"] is None
+          and done_audio["response_id"] is None and done_audio["done_status"] == "completed",
+          done_audio)
+
+    audio_done_error = _run_cb_sequence([
+        _ss_ev, (1000.6, _cb_audio_ev("resp_ad")), (1000.7, _cb_done_ev("resp_ad")),
+        (1000.8, {"type": "error", "error": {"message": "post-audio terminal error"}})])
+    check("clock_b_audio_done_error_fails_closed",
+          audio_done_error["ok"] is False and audio_done_error["error"] is not None,
+          audio_done_error)
+
+    audio_error_done = _run_cb_sequence([
+        _ss_ev, (1000.6, _cb_audio_ev("resp_ed")), (1000.7, {"type": "error", "error": "terminal error"}),
+        (1000.8, _cb_done_ev("resp_ed"))])
+    check("clock_b_error_terminal_stops_before_done_and_fails_closed",
+          audio_error_done["ok"] is False and audio_error_done["error"] is not None
+          and audio_error_done["done_status"] is None,
+          audio_error_done)
+
+    for label, audio_ev, done_id in (
+        ("missing_delta", _cb_audio_ev("resp_v", omit_delta=True), "resp_v"),
+        ("empty_delta_string", _cb_audio_ev("resp_v", delta=""), "resp_v"),
+        ("base64_of_empty_pcm", _cb_audio_ev("resp_v", delta=base64.b64encode(b"").decode("ascii")), "resp_v"),
+        ("invalid_base64_delta", _cb_audio_ev("resp_v", delta="!!!not-base64!!!"), "resp_v"),
+        ("empty_response_id_matching_done_empty", _cb_audio_ev("", delta=cb_valid_b64), ""),
+        ("empty_response_id_missing_on_delta", _cb_audio_ev(None, omit_rid=True), None),
+        ("missing_response_id_key_with_done", _cb_audio_ev(None, omit_rid=True), "resp_x"),
+    ):
+        bad_audio_run = _run_cb_sequence([
+            _ss_ev, (1000.6, audio_ev), (1000.7, _cb_done_ev(done_id))])
+        check(f"clock_b_invalid_audio_or_rid_rejected_{label}",
+              bad_audio_run["ok"] is False and bad_audio_run["speech_end_to_first_audio_delta_ms"] is None
+              and bad_audio_run["response_id"] is None,
+              bad_audio_run)
+
+    # Preemption-sensitive clock: advancing on every clock() call must not split source/voiced on same frame.
+    clk_extra = [0.0]
+
+    def _preempting_clock():
+        clk_extra[0] += 0.007
+        return 1000.0 + clk_extra[0]
+
+    shared_ts_run = _run_cb_sequence(
+        [_ss_ev, (1000.9, _cb_audio_ev("resp_ts")), (1001.4, _cb_done_ev("resp_ts"))],
+        clock_fn=_preempting_clock)
+    check("clock_b_single_clock_sample_shared_source_and_voiced",
+          shared_ts_run["ok"] is True
+          and shared_ts_run["last_source_pcm_sent_to_first_audio_delta_ms"]
+          == shared_ts_run["last_voiced_pcm_sent_to_first_audio_delta_ms"],
+          shared_ts_run)
+
+    # Non-strict mode keeps non-strict exit code contract (errors == []), while ok / functional_ok stay strict.
+    failed_cb_only = {
+        "clock": "B", "metric": "speech_end_to_first_audio_delta_ms",
+        "speech_end_to_first_audio_delta_ms": [], "mean_ms": None,
+        "runs": [dict(cb_early_fail, run=1)],
+    }
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="rt_cb_fail_rcpt_") as td_cb:
+        cb_out = Path(td_cb) / "cb_failed.json"
+        with unittest.mock.patch.dict(globals(), {"run_clock_b": lambda *a, **k: failed_cb_only}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_cb_fail = main(["--only", "clock-b", "--out", str(cb_out)])
+        cb_rec = json.loads(cb_out.read_text(encoding="utf-8"))
+    check("failed_clock_b_runs_strict_ok_and_functional_ok",
+          rc_cb_fail == 0 and cb_rec["ok"] is False and cb_rec["functional_ok"] is False
+          and cb_rec["errors"] == [],
+          {"rc": rc_cb_fail, "ok": cb_rec.get("ok"), "functional_ok": cb_rec.get("functional_ok"),
+           "errors": cb_rec.get("errors")})
 
     # 4. Silence gate strict JSON object with string 'text'.
     for status, raw, exp_ok in (
@@ -1463,6 +2004,56 @@ def run_self_test() -> dict:
               and all(r["ok"] is False and r["hallucination_free"] is False for r in stt_bad["silence_noise"]),
               (stt_bad["silence_noise"], errs_bad))
         check(f"silence_bad_json_main_errors_rc_{bad_raw!r}", rc_stt != 0 and hfa_bad is False, rc_stt)
+
+    # Unexpected SNR / language-sweep failures propagate to functional_ok, ok, and --strict exit codes;
+    # explicit language-sweep HTTP 400 unsupported-language rejections remain expected.
+    stt_gate_args = types.SimpleNamespace(
+        silence_languages="auto", hiss_rms=0.002, voice_url="http://127.0.0.1:9", token="", stt_timeout_s=1.0,
+        audio_dir="", language_sweep="en,fr", voice="af_heart")
+    fake_clips = {"en": [{"pcm": b"\xe8\x03" * 1600, "rate": 16000, "ref": "hello", "lang": "en", "path": "fake/en.wav"}]}
+
+    def _stt_gate_post(mode):
+        calls = {"n": 0}
+
+        def _post(base_url, wav_bytes, language, timeout_s, token=""):
+            idx = calls["n"]
+            calls["n"] += 1
+            status = 200
+            if mode == "snr500" and idx == 5:  # one of the four SNR requests (indices 4..7)
+                status = 500
+            elif mode == "lang500" and idx >= 8 and language == "fr":
+                status = 500
+            elif mode == "lang400" and idx >= 8 and language == "fr":
+                status = 400
+            ok = status == 200
+            return {"ok": ok, "http_status": status, "accepted": ok, "latency_ms": 1.0,
+                    "transcript": "" if idx < 4 else ("hello" if ok else ""),
+                    "detected_language": "en" if ok else None, "no_speech_prob": None,
+                    "error": None if ok else f"HTTP {status}"}
+        return _post
+
+    with tempfile.TemporaryDirectory(prefix="rt_stt_gate_") as td_stt:
+        for mode, expect_gate_ok in (("snr500", False), ("lang500", False), ("lang400", True)):
+            with unittest.mock.patch.dict(globals(), {
+                "post_transcription": _stt_gate_post(mode),
+                "discover_clips": lambda *a, **k: fake_clips,
+            }):
+                stt_suite_res = run_stt_suite(stt_gate_args)
+            stt_gate_errs = summarize_snr_and_language_request_errors(stt_suite_res)
+            with unittest.mock.patch.dict(globals(), {"run_stt_suite": lambda *a, _s=stt_suite_res, **k: _s}):
+                for strict_flag in (False, True):
+                    out_path = Path(td_stt) / f"{mode}_{strict_flag}.json"
+                    argv = ["--only", "stt", "--out", str(out_path)] + (["--strict"] if strict_flag else [])
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc_gate = main(argv)
+                    rec_gate = json.loads(out_path.read_text(encoding="utf-8"))
+                    check(f"stt_gate_{mode}_strict_{strict_flag}",
+                          (rec_gate["functional_ok"] is True and rec_gate["ok"] is True and rc_gate == 0)
+                          if expect_gate_ok else
+                          (rec_gate["functional_ok"] is False and rec_gate["ok"] is False and rc_gate == 1
+                           and bool(rec_gate["errors"]) and bool(stt_gate_errs)),
+                          {"rc": rc_gate, "functional_ok": rec_gate.get("functional_ok"),
+                           "ok": rec_gate.get("ok"), "errors": rec_gate.get("errors")})
 
     return {
         "mode": "self-test", "passed": len(checks), "failed": 0, "checks": checks,
@@ -1511,7 +2102,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         receipt = {
-            "schema_version": 1, "kind": "arcane.realtime_multilingual_bench", "mode": "self-test",
+            "schema_version": RECEIPT_SCHEMA_VERSION, "kind": "arcane.realtime_multilingual_bench", "mode": "self-test",
             "started_utc": _datetime.datetime.now(_datetime.timezone.utc).isoformat(), "config": {},
             "clock_a": {"commit_to_first_audio_delta_ms": []},
             "clock_b": {"speech_end_to_first_audio_delta_ms": []},
@@ -1534,7 +2125,7 @@ def main(argv: list[str] | None = None) -> int:
 
     started = time.perf_counter()
     receipt = {
-        "schema_version": 1, "kind": "arcane.realtime_multilingual_bench", "mode": "live",
+        "schema_version": RECEIPT_SCHEMA_VERSION, "kind": "arcane.realtime_multilingual_bench", "mode": "live",
         "started_utc": _datetime.datetime.now(_datetime.timezone.utc).isoformat(),
         "config": {"base_url": args.base_url, "voice_url": args.voice_url, "protocol": args.protocol,
                    "turns": args.turns, "silence_duration_ms": args.silence_duration_ms,
@@ -1576,7 +2167,7 @@ def main(argv: list[str] | None = None) -> int:
         stt = receipt.get("stt_suite") or {}
         # Failed silence/noise HTTP requests fail the run, not just the rate of empty transcripts.
         _, silence_req_errors = summarize_silence_noise(stt.get("silence_noise") or [])
-        for err in silence_req_errors:
+        for err in silence_req_errors + summarize_snr_and_language_request_errors(stt):
             if err not in errors:
                 errors.append(err)
         receipt["errors"] = errors

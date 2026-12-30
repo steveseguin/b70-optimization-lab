@@ -19,6 +19,13 @@
 // one x share one QuantKernel, whatever the types of its matrices (B70_MUSE_Q8P_XMX, test_muse_2d_q8p_int8_gpu.cpp).
 #include "muse_glimmer_kq_int8.hpp"
 #include "muse_glimmer_loader.hpp"
+#include "muse_narrow_wk_policy.hpp"
+
+namespace b70::muse::q8p {
+using ::muse::q8p::narrow_wk_shape;
+using ::muse::q8p::effective_narrow_wk;
+using ::muse::q8p::narrow_wk_admitted;
+} // namespace b70::muse::q8p
 
 #if !defined(B70_SHARED_HOST_ONLY) && !defined(B70_XE_LPG)
 #include <cstdlib>
@@ -1108,7 +1115,6 @@ inline const FewRows& few_rows_env() {
     return on;
 }
 
-#include "muse_narrow_wk_policy.hpp"
 
 // Narrow Q8_0_P matrices (wk / wk+wv, width <= 512) with K > 4096: narrow_wk_shape() is defined in
 // muse_narrow_wk_policy.hpp (host-only, shared with MuseGlimmerGraph and CPU regression tests).
