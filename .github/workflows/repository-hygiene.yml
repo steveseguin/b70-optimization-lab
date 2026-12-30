@@ -76,6 +76,12 @@ jobs:
       - name: Test CLI -> daemon -> universal_server.py end-to-end launch contract
         timeout-minutes: 2
         run: python3 -B -m unittest -v cli/test_b70_server_launch_contract.py
+      - name: Test DeepSeek-V4.1 per-session radix prefix cache v2.12 CPU oracle
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_dsv41_radix_prefix_cache_v212_cpu.cpp -o /tmp/test_dsv41_radix_v212
+          /tmp/test_dsv41_radix_v212
+          rm -f /tmp/test_dsv41_radix_v212
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2
