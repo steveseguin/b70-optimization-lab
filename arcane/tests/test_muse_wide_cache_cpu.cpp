@@ -464,9 +464,9 @@ void contracts() {
     CHECK(ws_span.find("parse_sampling_command") < ws_span.find("catch (const std::exception& e)"));
     CHECK(ws_span.find("needs_reset = true") == std::string::npos);
 
-    // Structured output (json.active()) refuses both WR and WS alongside W/WC.
-    require_all(cli, "b70_engine.cpp json.active() refusal",
-                {"cmd == \"WS\") && json.active()",
+    // Structured output (json_state->active()) refuses both WR and WS alongside W/WC.
+    require_all(cli, "b70_engine.cpp json_state->active() refusal",
+                {"cmd == \"WS\") && json_state->active()",
                  "\"@@ERR bad_sampling structured output requires single-sequence F and G\""});
 
     // ---- muse_glimmer_graph.hpp contracts ----

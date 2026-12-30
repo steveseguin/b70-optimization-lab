@@ -17,7 +17,7 @@
 #include "../include/runtime/deepseek41_speed_cone.hpp"
 #include "../include/runtime/dsv41_ep_p2p_policy.hpp"   // SYCL-free (Issue #505)
 #include "../src/models/model_factories.hpp"
-#include "../src/models/qwen35_tap.hpp"   // SYCL-free (--dump-logits / --dump-hidden)
+#include "../src/models/qwen35_tap.hpp"   // SYCL-free (DUMP, A, SNAP, REWIND, CANVAS, TTS_*)
 #include "../include/runtime/muse_df2_validate.hpp"   // pure-CPU DFlash-2 GGUF admission (shared host-only header)
 #include "../src/models/qwen4_dflash2_host.hpp"
 #include "../src/models/qwen4_wide_cache_api.hpp"
@@ -26,6 +26,7 @@
 #include "../src/models/muse_wide_cache_api.hpp"
 #include "../src/models/other_models_wide_cache_api.hpp"
 #include "../include/runtime/muse_spec_policy.hpp"
+#include "../include/runtime/muse_kv_layout.hpp"
 #include "tp_p2p_ink_host.hpp"
 #include "xe2_host_cache.hpp"
 #include "b70_cli_args.hpp"
@@ -36,6 +37,7 @@
 #include "ple_compat_check.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -88,6 +90,13 @@ static bool readable_nonempty_file(const std::string& path) {
     if (ec || size == 0) return false;
     std::ifstream f(p, std::ios::binary);
     return f.good();
+}
+// The files of a --token2wav directory (MiniCPM-o 5.5 token2wav-gguf).
+static std::vector<std::string> token2wav_files(const std::string& dir) {
+    std::vector<std::string> out;
+    for (const char* name : {"encoder.gguf", "flow_extra.gguf", "flow_matching.gguf", "prompt_cache.gguf", "causal_hift.gguf"})
+        out.push_back((std::filesystem::path(dir) / name).string());
+    return out;
 }
 
 // "1,2,3" (empty items skipped): every item a decimal integer >= 0. Returns "" or the reason.
@@ -395,6 +404,11 @@ static const char* engine_kv_name(const CliInklingEngine& eng) {
 #endif
 }
 
+static std::string engine_actual_kv_layout(const b70::UniversalEngine& eng) { return eng.actual_kv_layout(); }
+static std::string engine_actual_kv_layout(const CliInklingEngine& eng) { return engine_kv_name(eng); }
+static std::string engine_actual_kv_scale(const b70::UniversalEngine& eng) { return eng.actual_kv_scale(); }
+static std::string engine_actual_kv_scale(const CliInklingEngine&) { return {}; }
+
 static bool serve_host_cache_active(const CliInklingEngine& eng) {
     return eng.host_cache_active();
 }
@@ -465,7 +479,8 @@ static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std
 // prefix_ckpt (Wave-18N): the PC command session, UniversalEngine only; every other engine answers no_prefix_ckpt.
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
-                           b70::pckpt::Session* prefix_ckpt = nullptr, const char* ep_p2p = nullptr) {
+                           b70::pckpt::Session* prefix_ckpt = nullptr, const char* ep_p2p = nullptr,
+                           const std::vector<std::string>& protected_paths = {}) {
     // One worker per loaded model. Finish tokenizer validation before @@CAP,
     // outside any TP work, even when the graph supports constrained heads.
     // Built again for the new graph after UNPARK, and never used while the model is parked.
@@ -540,25 +555,38 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                               b70::env_flag("B70_DSV41_CAUSAL_CONE_PREFILL", true) &&
                               !env_is_zero("B70_DSV41_WIDE_CONE");
     const bool video_ok = eng.graph->supports_video();
+    const auto* audio_cap = dynamic_cast<const b70::Qwen35AudioInterface*>(eng.graph.get());
+    const auto* tts_cap = dynamic_cast<const b70::Qwen35TtsInterface*>(eng.graph.get());
+    const auto* duplex_cap = dynamic_cast<const b70::Qwen35DuplexInterface*>(eng.graph.get());
     b70::pckpt::Session* ckpt = nullptr;
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
-                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d%s\n",
-                eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) ? 1 : 0,
+                " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d"
+                " tts=%d token2wav=%d duplex=%d kv_layout=1%s\n",
+                eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) && !(tts_cap && tts_cap->supports_tts()) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
                 (eng.wide_slots == 1 && eng.graph->supports_prompt_lookup()) ? 1 : 0, video_ok ? 1 : 0,
                 json_state->supported() ? 1 : 0, ckpt ? 1 : 0, wide_cone_ok ? 1 : 0, cancel_ok ? 1 : 0,
                 wide_sampling_ok() ? 1 : 0, fork_kv_ok() ? 1 : 0, park_ok() ? 1 : 0,
+                audio_cap && audio_cap->supports_audio() ? 1 : 0,
+                tts_cap && tts_cap->supports_tts() ? 1 : 0, tts_cap && tts_cap->supports_token2wav() ? 1 : 0,
+                duplex_cap && duplex_cap->supports_duplex() ? 1 : 0,
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
+    // Wave-2AO (#714): kv_layout= (and optional kv_scale=) report the loaded graph's actual KV layout
+    // separately from legacy requested/engine-level kv=.
     const bool wide_mtp_session = eng.graph->supports_wide_mtp();
     const bool wide_df2 = wide_mtp_session && std::string_view(eng.spec_kind()) == "dflash2";
     const char* kv_str = engine_kv_name(eng);
-    std::printf("@@READY arch=%s ctx=%d kv=%s vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d",
-                eng.cfg.arch.c_str(), eng.max_ctx, kv_str,
+    const std::string kv_layout_str = engine_actual_kv_layout(eng);
+    const std::string kv_scale_str = engine_actual_kv_scale(eng);
+    std::printf("@@READY arch=%s ctx=%d kv=%s kv_layout=%s",
+                eng.cfg.arch.c_str(), eng.max_ctx, kv_str, kv_layout_str.c_str());
+    if (!kv_scale_str.empty()) std::printf(" kv_scale=%s", kv_scale_str.c_str());
+    std::printf(" vocab=%d eos=%d tp=%zu slots=%d mtp=%d mtp_adaptive=%d tok=%d spec=%s wide_mtp=%d",
                 eng.cfg.vocab_size, eng.cfg.eos_id, eng.cards.size(), eng.wide_slots,
                 eng.mtp_draft_count(), eng.mtp_is_adaptive() ? 1 : 0, tok ? 1 : 0, eng.spec_kind(), int(wide_mtp_session));
     if (wide_df2) std::printf(" wide_df2_prefill_window=%d", b70::qdf2::WIN);
@@ -571,8 +599,67 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     const int vocab_limit = eng.cfg.vocab_size > 0 ? eng.cfg.vocab_size : std::numeric_limits<int>::max();
     int32_t pending_tok = -1;
     bool needs_reset = false;
+    bool prompt_tap_ready = false;
     // Token ids behind KV rows [0, cur_pos); empty with cur_pos > 0 after a wide command, which KP answers with a reset.
     std::vector<int32_t> live_tokens;
+    // Wave-75M4B2, MiniCPM-o speech. The Talker reads every text token fed since R or REWIND with its Thinker hidden row,
+    // collected by F, KP and G while a Talker is loaded. TTS_UNIT does not consume them, and TTS_RESET keeps them.
+    // More rows than the Talker's own context can never be spoken: they are dropped, and TTS_UNIT then refuses.
+    constexpr size_t tts_max_rows = 4096;
+    constexpr int32_t tts_text_vocab = 248144;   // the Talker's text table: no picture or audio row ids, no padding ids
+    std::vector<int32_t> tts_turn_tokens;
+    std::vector<float> tts_turn_hidden;          // [tts_turn_tokens.size(), tap_hidden_size()]
+    bool tts_turn_overflow = false;
+    std::vector<float> tts_turn_pcm;             // 24 kHz samples of the current token2wav turn
+    bool tts_has_codes = false;
+    bool tts_wav_finalized = false;
+    bool tts_failed = false;                     // a speech command died half way: only TTS_RESET repairs that
+    std::array<std::vector<int32_t>, 4> snap_live_tokens;   // live_tokens at SNAP <slot>
+    auto clear_tts_turn = [&] {
+        tts_turn_tokens.clear();
+        tts_turn_hidden.clear();
+        tts_turn_overflow = false;
+    };
+    auto clear_snaps = [&] { for (auto& tokens : snap_live_tokens) std::vector<int32_t>().swap(tokens); };
+    auto tts_of = [&]() { return dynamic_cast<b70::Qwen35TtsInterface*>(eng.graph.get()); };
+    auto duplex_of = [&]() { return dynamic_cast<b70::Qwen35DuplexInterface*>(eng.graph.get()); };
+    // Attaches the hidden-state sink for one F, KP or G, and detaches it on every way out. Off without a Talker.
+    struct HiddenCapture {
+        b70::Qwen35TapInterface* tap = nullptr;
+        std::vector<float> chunk;       // the graph replaces it with the rows of each forward
+        std::vector<int32_t> tokens;    // collected, not yet committed
+        std::vector<float> hidden;
+        HiddenCapture(b70::Qwen35TtsInterface* tts, b70::Qwen35TapInterface* t) {
+            if (tts && tts->supports_tts() && t) (tap = t)->set_hidden_state_sink(&chunk);
+        }
+        ~HiddenCapture() { if (tap) tap->set_hidden_state_sink(nullptr); }
+        HiddenCapture(const HiddenCapture&) = delete;
+        HiddenCapture& operator=(const HiddenCapture&) = delete;
+        explicit operator bool() const noexcept { return tap != nullptr; }
+        void collect(const int32_t* fed, size_t n) {
+            const size_t width = tap->tap_hidden_size();
+            if (chunk.size() != n * width) throw std::runtime_error("TTS: the hidden rows do not match the tokens fed");
+            for (size_t i = 0; i < n && tokens.size() <= tts_max_rows; ++i) {
+                if (fed[i] < 0 || fed[i] >= tts_text_vocab) continue;
+                tokens.push_back(fed[i]);
+                hidden.insert(hidden.end(), chunk.begin() + static_cast<std::ptrdiff_t>(i * width),
+                              chunk.begin() + static_cast<std::ptrdiff_t>((i + 1) * width));
+            }
+        }
+    };
+    auto commit_capture = [&](HiddenCapture& capture) {
+        if (tts_turn_overflow || tts_turn_tokens.size() + capture.tokens.size() > tts_max_rows) {
+            clear_tts_turn();
+            tts_turn_overflow = true;
+        } else {
+            tts_turn_tokens.reserve(tts_turn_tokens.size() + capture.tokens.size());
+            tts_turn_hidden.reserve(tts_turn_hidden.size() + capture.hidden.size());
+            tts_turn_tokens.insert(tts_turn_tokens.end(), capture.tokens.begin(), capture.tokens.end());
+            tts_turn_hidden.insert(tts_turn_hidden.end(), capture.hidden.begin(), capture.hidden.end());
+        }
+        capture.tokens.clear();
+        capture.hidden.clear();
+    };
     std::atomic<bool> active_cancel{false};
     struct CancelFlagGuard {
         Engine& eng;
@@ -597,6 +684,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         auto fields = b70::cli::split_fields(line);
         if (fields.empty()) continue;
         const std::string cmd(fields[0]);
+        if (cmd != "DUMP" && cmd != "I" && cmd != "A" && cmd != "D" && cmd != "E")
+            prompt_tap_ready = false;
         auto reply = [](const std::string& text) {
             std::printf("%s\n", text.c_str());
             std::fflush(stdout);
@@ -799,6 +888,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
         } else if (cmd == "R") {
             pending_tok = -1;
             live_tokens.clear();
+            clear_tts_turn();
+            clear_snaps();
             try {
                 eng.reset();
                 eng.graph->json_reset();  // retain the schema and stop overlay until J reset
@@ -845,6 +936,266 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             } catch (const std::exception& e) {
                 reply("@@ERR failed I: " + one_line(e.what()));
             }
+        } else if (cmd == "A") {
+            // A <key> <wav file>: encode a 16 kHz WAV with the --audio encoder and register its rows, as I does for a
+            // picture; F prompts take the ids first .. first + rows - 1. Audio keys are separate from picture keys.
+            // "@@AUD <key> <rows> <first id> <seconds>[ cached]"; nothing in the sequence changes.
+            auto* audio_if = dynamic_cast<b70::Qwen35AudioInterface*>(eng.graph.get());
+            if (!audio_if || !audio_if->supports_audio()) {
+                reply("@@ERR no_audio");
+                continue;
+            }
+            int key = 0;
+            if (fields.size() != 3 || !b70::cli::parse_int(fields[1], key) || key < 0) {
+                reply("@@ERR bad_request A: A <key> <wav file>");
+                continue;
+            }
+            if (is_cancelled()) {
+                reply("@@ERR cancelled");
+                continue;
+            }
+            try {
+                std::string out;
+                audio_if->add_audio(key, std::string(fields[2]), out);
+                reply(is_cancelled() ? "@@ERR cancelled" : out);   // as for I: the rows stay registered
+            } catch (const b70::NoAudioError&) {
+                reply("@@ERR no_audio");
+            } catch (const std::invalid_argument& e) {
+                reply("@@ERR bad_request A: " + one_line(e.what()));
+            } catch (const std::exception& e) {
+                reply("@@ERR failed A: " + one_line(e.what()));
+            }
+        } else if (cmd == "DUMP") {
+            // DUMP <logits file> <hidden file>: --dump-logits / --dump-hidden for the last row of the previous F.
+            if (fields.size() != 3) {
+                reply("@@ERR bad_request DUMP: DUMP <logits file> <hidden file>");
+                continue;
+            }
+            if (is_cancelled()) {
+                reply("@@ERR cancelled");
+                continue;
+            }
+            if (needs_reset) {
+                reply("@@ERR needs_reset");
+                continue;
+            }
+            if (!prompt_tap_ready) {
+                reply("@@ERR bad_request DUMP: no fresh prompt tap (run F first)");
+                continue;
+            }
+            const std::string lp(fields[1]), hp(fields[2]);
+            if (paths_refer_to_same_target(lp, hp)) {
+                reply("@@ERR bad_request DUMP: logits and hidden paths must differ");
+                continue;
+            }
+            bool hits_loaded = false;
+            for (const auto& pp : protected_paths) {
+                if (!pp.empty() && (paths_refer_to_same_target(lp, pp) || paths_refer_to_same_target(hp, pp))) {
+                    hits_loaded = true;
+                    break;
+                }
+            }
+            if (hits_loaded) {
+                reply("@@ERR bad_request DUMP: output path must not overwrite loaded model/encoder");
+                continue;
+            }
+            try {
+                reply(dump_prompt_tap(eng, lp, hp)
+                          ? "@@DUMP ok" : "@@ERR failed DUMP: nothing to write or a file error (see stderr)");
+            } catch (const std::exception& e) {
+                prompt_tap_ready = false;
+                failed(e);
+            }
+        } else if (cmd == "SNAP" || cmd == "REWIND" || cmd == "CANVAS") {
+            // SNAP <slot> -> "@@SNAP <slot> <pos> <bytes>": keep the recurrent state at this position (4 slots, host RAM).
+            // REWIND <slot> -> "@@REWIND <slot> <pos>": go back to it. F goes on from there; snapshots of later positions
+            // are dropped. R drops them all. CANVAS <0|1> -> "@@CANVAS <0|1> <stream_pos>": 2D rope positions for the
+            // MiniCPM-o pictures fed from here on (default 0; R keeps the setting).
+            auto* duplex = duplex_of();
+            if (!duplex || !duplex->supports_duplex()) {
+                reply("@@ERR no_duplex");
+                continue;
+            }
+            const bool canvas = cmd == "CANVAS";
+            int arg = -1;
+            if (fields.size() != 2 || !b70::cli::parse_int(fields[1], arg) || arg < 0 ||
+                arg >= (canvas ? 2 : static_cast<int>(snap_live_tokens.size()))) {
+                reply("@@ERR bad_request " + cmd + ": " + cmd + (canvas ? " <0|1>" : " <slot 0..3>"));
+                continue;
+            }
+            if (is_cancelled()) {
+                reply("@@ERR cancelled");
+                continue;
+            }
+            if (needs_reset && cmd != "REWIND") {   // a rewind replaces whatever a failed forward left behind
+                reply("@@ERR needs_reset");
+                continue;
+            }
+            if (!canvas && json_state->active()) {
+                reply("@@ERR bad_request " + cmd + ": structured output has no snapshots (J reset first)");
+                continue;
+            }
+            try {
+                if (canvas) {
+                    duplex->set_canvas_mrope(arg == 1);
+                    reply("@@CANVAS " + std::to_string(arg) + " " + std::to_string(duplex->canvas_stream_pos()));
+                } else if (cmd == "SNAP") {
+                    std::vector<int32_t> kept = live_tokens;
+                    const int pos = duplex->snapshot_recurrent(arg);
+                    snap_live_tokens[static_cast<size_t>(arg)] = std::move(kept);   // a refused SNAP keeps the slot
+                    reply("@@SNAP " + std::to_string(arg) + " " + std::to_string(pos) + " " +
+                          std::to_string(duplex->recurrent_snapshot_bytes()));
+                } else {
+                    const int pos = duplex->restore_recurrent_and_rewind(arg);
+                    eng.cur_pos = pos;
+                    live_tokens = snap_live_tokens[static_cast<size_t>(arg)];
+                    for (auto& snap : snap_live_tokens)
+                        if (snap.size() > static_cast<size_t>(pos)) snap.clear();
+                    pending_tok = -1;
+                    prompt_tap_ready = false;
+                    needs_reset = false;
+                    clear_tts_turn();
+                    reply("@@REWIND " + std::to_string(arg) + " " + std::to_string(pos));
+                }
+            } catch (const b70::NoDuplexError&) {
+                reply("@@ERR no_duplex");
+            } catch (const std::invalid_argument& e) {   // refused before anything changed
+                reply("@@ERR bad_request " + cmd + ": " + one_line(e.what()));
+            } catch (const std::exception& e) {
+                failed(e);
+            }
+        } else if (cmd == "TTS_RESET" || cmd == "TTS_UNIT" || cmd == "TTS_CODES" || cmd == "TTS_WAV") {
+            // MiniCPM-o 5.5 speech (--tts, --token2wav). None of these touches the text sequence.
+            //   TTS_RESET [seed] -> "@@TTS_RESET <seed>": a new voice turn. The captured text stays.
+            //   TTS_UNIT <end_of_turn 0|1> <min_new> <max_new> <temp> <rep_pen> <seed> -> "@@TTS_UNIT <n_codes> <pcm samples>
+            //     <codes|->": speech codes for the captured text. With token2wav they are turned into audio as well.
+            //   TTS_CODES <is_final 0|1> <code,code,...|-> -> "@@TTS_CODES <n_codes> <pcm samples> <pcm samples of the turn>".
+            //   TTS_WAV <file> -> "@@TTS_WAV <samples> <seconds> <rms> <peak> <file>": closes the turn and writes it.
+            auto* tts = tts_of();
+            const bool talker = tts && tts->supports_tts(), voice = tts && tts->supports_token2wav();
+            if (cmd == "TTS_UNIT" ? !talker : cmd == "TTS_RESET" && !talker && !voice) {
+                reply("@@ERR no_tts");
+                continue;
+            }
+            if ((cmd == "TTS_CODES" || cmd == "TTS_WAV") && !voice) {
+                reply("@@ERR no_token2wav");
+                continue;
+            }
+            auto parse_flag = [](std::string_view s, bool& out) {
+                out = s == "1";
+                return out || s == "0";
+            };
+            auto parse_seed = [](std::string_view s, uint32_t& out) {
+                uint64_t v = 0;
+                if (!parse_sampling_u64(s, v) || v > std::numeric_limits<uint32_t>::max()) return false;
+                out = static_cast<uint32_t>(v);
+                return true;
+            };
+            uint32_t seed = 42;
+            bool end_of_turn = false, is_final = false;
+            int min_new = 0, max_new = 0;
+            float temp = 0.0f, rep_pen = 1.0f;
+            std::vector<int32_t> codes;
+            std::string wav_path, err;
+            if (cmd == "TTS_RESET") {
+                if (fields.size() > 2 || (fields.size() == 2 && !parse_seed(fields[1], seed))) err = "TTS_RESET [seed]";
+            } else if (cmd == "TTS_UNIT") {
+                if (fields.size() != 7 || !parse_flag(fields[1], end_of_turn) || !b70::cli::parse_int(fields[2], min_new) ||
+                    !b70::cli::parse_int(fields[3], max_new) || !parse_sampling_float(fields[4], temp) ||
+                    !parse_sampling_float(fields[5], rep_pen) || !parse_seed(fields[6], seed))
+                    err = "TTS_UNIT <end_of_turn 0|1> <min_new> <max_new> <temp> <rep_pen> <seed>";
+                else if (max_new < 1 || min_new < 0 || min_new > max_new || temp < 0.0f || rep_pen <= 0.0f)
+                    err = "need 0 <= min_new <= max_new, max_new >= 1, temp >= 0 and rep_pen > 0";
+                else if (tts_turn_overflow)
+                    err = "the captured text is longer than the talker's context of " + std::to_string(tts_max_rows) + " rows";
+                else if (tts_turn_tokens.empty())
+                    err = "no text since the last R or REWIND (run F first)";
+                else if (voice && tts_wav_finalized)
+                    err = "the voice turn is final (TTS_RESET first)";
+            } else if (cmd == "TTS_CODES") {
+                if (fields.size() != 3 || !parse_flag(fields[1], is_final)) err = "TTS_CODES <is_final 0|1> <code,code,...|->";
+                else if (fields[2] != "-") err = parse_wide_tokens(fields[2], 6561, codes);
+                if (err.empty() && tts_wav_finalized) err = "the voice turn is final (TTS_RESET first)";
+            } else {
+                if (fields.size() != 2) err = "TTS_WAV <wav file>";
+                else wav_path = std::string(fields[1]);
+                for (const auto& pp : protected_paths)
+                    if (err.empty() && paths_refer_to_same_target(wav_path, pp))
+                        err = "output path must not overwrite loaded model/encoder";
+            }
+            if (!err.empty()) {
+                reply("@@ERR bad_request " + cmd + ": " + err);
+                continue;
+            }
+            if (is_cancelled()) {   // checked once: afterwards the reply always tells what the turn now holds
+                reply("@@ERR cancelled");
+                continue;
+            }
+            if (tts_failed && cmd != "TTS_RESET") {
+                reply("@@ERR needs_tts_reset");
+                continue;
+            }
+            try {
+                std::vector<float> pcm;
+                auto feed = [&](const std::vector<int32_t>& c, bool last) {
+                    tts->token2wav_feed_codes(c.empty() ? nullptr : c.data(), static_cast<int>(c.size()), last, pcm);
+                    if (!c.empty()) tts_has_codes = true;
+                    tts_turn_pcm.insert(tts_turn_pcm.end(), pcm.begin(), pcm.end());
+                    if (last) tts_wav_finalized = true;
+                };
+                if (cmd == "TTS_RESET") {
+                    tts_failed = true;   // until the reset has succeeded
+                    tts->tts_reset(seed);
+                    std::vector<float>().swap(tts_turn_pcm);
+                    tts_has_codes = tts_wav_finalized = tts_failed = false;
+                    reply("@@TTS_RESET " + std::to_string(seed));
+                } else if (cmd == "TTS_UNIT") {
+                    tts->tts_synthesize_unit(tts_turn_tokens.data(), tts_turn_hidden.data(),
+                                             static_cast<int>(tts_turn_tokens.size()), end_of_turn, min_new, max_new, temp,
+                                             rep_pen, seed, codes);
+                    if (voice) feed(codes, false);
+                    std::string csv;
+                    for (const int32_t code : codes) csv += (csv.empty() ? "" : ",") + std::to_string(code);
+                    reply("@@TTS_UNIT " + std::to_string(codes.size()) + " " + std::to_string(pcm.size()) + " " +
+                          (csv.empty() ? "-" : csv));
+                } else if (cmd == "TTS_CODES") {
+                    feed(codes, is_final);
+                    reply("@@TTS_CODES " + std::to_string(codes.size()) + " " + std::to_string(pcm.size()) + " " +
+                          std::to_string(tts_turn_pcm.size()));
+                } else {
+                    if (tts_turn_pcm.empty() && !tts_has_codes) {
+                        reply("@@ERR bad_request TTS_WAV: the voice turn has no audio");
+                        continue;
+                    }
+                    if (!tts_wav_finalized) feed({}, true);
+                    if (tts_turn_pcm.empty()) {
+                        reply("@@ERR bad_request TTS_WAV: the voice turn has no audio");
+                        continue;
+                    }
+                    double sum = 0.0, peak = 0.0;
+                    for (const float v : tts_turn_pcm) {
+                        const double d = std::isfinite(v) ? static_cast<double>(v) : 0.0;
+                        sum += d * d;
+                        peak = std::max(peak, std::fabs(d));
+                    }
+                    const size_t n = tts_turn_pcm.size();
+                    if (!tts->tts_write_wav_24k(wav_path, tts_turn_pcm.data(), n)) {   // the turn is intact: another path may do
+                        reply("@@ERR failed TTS_WAV: cannot write " + one_line(wav_path));
+                        continue;
+                    }
+                    char stats[128];
+                    std::snprintf(stats, sizeof(stats), "@@TTS_WAV %zu %.6f %.9f %.9f ", n, static_cast<double>(n) / 24000.0,
+                                  std::sqrt(sum / static_cast<double>(n)), peak);
+                    reply(stats + wav_path);
+                }
+            } catch (const b70::NoTtsError&) {
+                reply("@@ERR no_tts");
+            } catch (const b70::NoToken2WavError&) {
+                reply("@@ERR no_token2wav");
+            } catch (const std::exception& e) {
+                tts_failed = true;
+                reply("@@ERR failed " + cmd + ": " + one_line(e.what()));
+            }
         } else if (cmd == "F" || cmd == "KP") {
             // KP <whole prompt>: like R + F, but rows already live stay in place when they are a prefix of the prompt.
             const bool keep_prefix = cmd == "KP";
@@ -886,6 +1237,53 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 size_t restored = 0, evaluated = 0;
                 double restore_ms = 0.0;
                 bool reused = false;
+                HiddenCapture capture(tts_of(), dynamic_cast<b70::Qwen35TapInterface*>(eng.graph.get()));
+                // With a Talker loaded: the graph's own chunks, one forward_chunk call each, because the sink holds one
+                // chunk; compute logits only on the final chunk (matching engine.hpp::prefill_append) so intermediate
+                // chunks neither waste lm_head nor advance sampling RNG. Skips the host prefix cache.
+                auto feed_captured = [&](const int32_t* ids, size_t n) -> int32_t {
+                    int32_t next = -1;
+                    if constexpr (requires { eng.prefill_append(ids, n); eng.last_prefill; }) {
+                        eng.last_prefill = {};
+                        eng.graph->set_last_prefill_cancelled(false);
+                        if (!ids || n == 0) return -1;
+                        const int orig_pos = eng.graph->current_pos();
+                        if (n > static_cast<size_t>(std::max(0, eng.max_ctx - orig_pos)))
+                            throw std::runtime_error("Context limit exceeded (" + std::to_string(eng.max_ctx) + ")");
+                        const int graph_rows = eng.graph->max_prefill_chunk();
+                        const size_t rows = static_cast<size_t>(
+                            std::max(1, std::min(graph_rows, b70::env_int("B70_PREFILL_CHUNK", graph_rows))));
+                        eng.graph->prepare_kv_append(n);   // refuse the whole prompt before its first chunk
+                        std::vector<int32_t> prior_history;
+                        if (eng.graph->sampling_active()) {
+                            prior_history = eng.graph->sampling_history;
+                            eng.graph->sampling_history_append(ids, n);
+                        }
+                        struct ProfPrefillGuard {
+                            b70::ModelGraphBase* g;
+                            ~ProfPrefillGuard() { if (g) g->set_prof_prefill(false); }
+                        } prof_guard{eng.graph.get()};
+                        eng.graph->set_prof_prefill(true);
+                        size_t fed = 0;
+                        bool aborted = false;
+                        while (fed < n && !(aborted = eng.graph->cancel_requested())) {
+                            const size_t m = std::min(rows, n - fed);
+                            next = eng.forward_chunk(ids + fed, static_cast<int>(m), fed + m == n);
+                            fed += m;
+                            if (m > 0) capture.collect(ids + (fed - m), m);
+                        }
+                        if (aborted || eng.graph->cancel_requested()) {
+                            eng.graph->set_last_prefill_cancelled(true);
+                            next = -1;
+                            if (!prior_history.empty() || eng.graph->sampling_active()) {
+                                eng.graph->sampling_history = std::move(prior_history);
+                                eng.graph->sampling_history_append(ids, fed);
+                            }
+                        }
+                        eng.last_prefill = {.restored = static_cast<size_t>(orig_pos), .evaluated = fed, .restore_ms = 0.0, .keep_ms = 0.0};
+                    }
+                    return next;
+                };
                 if (keep_prefix) {
                     // Reuse the live rows only when they are a whole prefix of the prompt: recurrent state cannot rewind.
                     const size_t lcp = !needs_reset && b70::serve::live_tracked(live_tokens, eng.cur_pos)
@@ -903,11 +1301,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                             if (eng.graph->sampling_active()) eng.graph->sampling_history = live_tokens;
                             eng.graph->set_last_prefill_cancelled(false);
                             pending_tok = -1;
-                            pending_tok = eng.prefill_append(toks.data() + lcp, toks.size() - lcp);
+                            pending_tok = capture ? feed_captured(toks.data() + lcp, toks.size() - lcp)
+                                                  : eng.prefill_append(toks.data() + lcp, toks.size() - lcp);
                             if (!b70::serve::sync_after_prefill(live_tokens, {toks.begin() + static_cast<std::ptrdiff_t>(lcp),
                                                                               toks.end()}, static_cast<int>(lcp), eng.cur_pos))
                                 throw std::runtime_error("KP: the sequence position does not match the prompt");
-                            restored = eng.last_prefill.restored;
+                            restored = capture ? lcp : eng.last_prefill.restored;
                             evaluated = eng.last_prefill.evaluated;
                             reused = true;
                         }
@@ -922,6 +1321,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                                             eng.graph->current_pos() == 0;
                         if (!staged) {
                             needs_reset = true;   // until the reset has succeeded
+                            clear_tts_turn();
+                            clear_snaps();
                             eng.reset();
                         }
                         eng.graph->json_reset();
@@ -929,7 +1330,12 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     }
                     const int prev_pos = eng.cur_pos;
                     eng.graph->set_last_prefill_cancelled(false);   // for engines whose prefill never polls the flag
-                    pending_tok = eng.prefill(toks);
+                    if (capture && !toks.empty()) {
+                        if (prev_pos == 0) eng.graph->sampling_history.clear();   // as eng.prefill() does
+                        pending_tok = feed_captured(toks.data(), toks.size());
+                    } else {
+                        pending_tok = eng.prefill(toks);
+                    }
                     (void)b70::serve::sync_after_prefill(live_tokens, toks, prev_pos, eng.cur_pos);
                     restored = eng.last_prefill.restored;
                     evaluated = eng.last_prefill.evaluated;
@@ -941,6 +1347,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 if (cancelled) pending_tok = -1;
                 else if (json_state->active() && (pending_tok < 0 || pending_tok >= vocab_limit))
                     throw b70::sampler::JsonDeadEnd();
+                if (capture) commit_capture(capture);   // keep rows of chunks already committed in live_tokens
+                prompt_tap_ready = !cancelled && pending_tok >= 0;
                 auto t1 = std::chrono::steady_clock::now();
                 double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 // The elapsed time covers the whole command, including any reset or prefix restore.
@@ -1339,6 +1747,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             };
             char out_buf[256];
             try {
+                HiddenCapture capture(tts_of(), dynamic_cast<b70::Qwen35TapInterface*>(eng.graph.get()));
                 if (eng.mtp_draft_count() > 0) step_toks.reserve(size_t(eng.mtp_draft_count()) + 1);
                 if (!cancelled && gen_n < max_gen && cur >= 0) {
                     if (constrained) eng.graph->json_commit(cur);
@@ -1388,6 +1797,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                         const int32_t fed = cur;
                         cur = eng.decode_step(fed);
                         track_step(fed, &cur, 1, prev_pos);
+                        if (capture && eng.cur_pos == prev_pos + 1) {
+                            capture.collect(&fed, 1);
+                            commit_capture(capture);
+                        }
                         if ((cancelled = is_cancelled())) break;
                         if (constrained) eng.graph->json_commit(cur);
                         if (cur < 0) break;
@@ -1754,6 +2167,9 @@ int main(int argc, char** argv) {
     }
     // These are private CLI-to-factory handoffs. An inherited path must never attach an encoder (any platform).
     unset_env_var("B70_QWEN35_VISION_PATH");
+    unset_env_var("B70_QWEN35_AUDIO_PATH");
+    unset_env_var("B70_QWEN35_TTS_PATH");
+    unset_env_var("B70_QWEN35_TOKEN2WAV_DIR");
     unset_env_var("B70_GEMMA4_VISION_PATH");
     unset_env_var("B70_QWEN4_VISION_PATH");
     unset_env_var("B70_LFM_VISION_PATH");
@@ -1780,6 +2196,8 @@ int main(int argc, char** argv) {
     std::string ple_vram_mode;   // R3: --ple-vram[=full|partial] -> B70_PLE_VRAM (default off)
     std::string draft_path;
     std::string vision_path;
+    std::string audio_path;   // Wave-75M4A2: MiniCPM-o 5.5 audio encoder GGUF
+    std::string tts_path, token2wav_dir;   // Wave-75M4B2: MiniCPM-o 5.5 Talker GGUF and token2wav directory
     std::string cache_load, cache_save;   // M7: Inkling-2 prefix state files (--cache-load / --cache-save)
     // Wave-18N (#416): Dense --serve exact-prefix checkpoint directory and byte budget (PC save|load).
     std::string prefix_cache_dir;
@@ -1790,8 +2208,12 @@ int main(int argc, char** argv) {
     bool force_wide = false;
     bool print_dispatch = false;
     int card = b70::env_int("B70_CARD", b70::env_int("INK_CARD", 0));
+    bool card_given = false;
     bool cards_given = false;
+    bool replica_cards_given = false;
+    bool pci_cards_given = false;
     std::string cards_csv;
+    std::string pci_cards_csv;
     int max_ctx = 8192;
     int slots = 1;
     int mtp_draft = -1;
@@ -1925,11 +2347,14 @@ int main(int argc, char** argv) {
             }
             draft_path = argv[++i];
         }
-        else if (a == "--vision" || a == "--cache-load" || a == "--cache-save") {
-            // A file path must follow (not missing, empty, or another option): exit 2 before anything else.
-            std::string& out = a == "--vision" ? vision_path : a == "--cache-load" ? cache_load : cache_save;
+        else if (a == "--vision" || a == "--audio" || a == "--tts" || a == "--token2wav" || a == "--cache-load" ||
+                 a == "--cache-save") {
+            // A path must follow (not missing, empty, or another option): exit 2 before anything else.
+            std::string& out = a == "--vision" ? vision_path : a == "--audio" ? audio_path
+                             : a == "--tts" ? tts_path : a == "--token2wav" ? token2wav_dir
+                             : a == "--cache-load" ? cache_load : cache_save;
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
-                std::fprintf(stderr, "ERROR: %s needs a file path\n", a.c_str());
+                std::fprintf(stderr, "ERROR: %s needs a %s path\n", a.c_str(), a == "--token2wav" ? "directory" : "file");
                 return 2;
             }
             out = argv[++i];
@@ -1995,13 +2420,30 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-drop-tail") { mtp_adaptive.drop_tail = true; mtp_drop_tail_explicit = true; }
         else if (a == "--no-mtp-drop-tail") { mtp_adaptive.drop_tail = false; mtp_drop_tail_explicit = true; }
         else if (a == "--mtp-min-nd" && i + 1 < argc) int_arg(a, argv[++i], mtp_min_nd_cli);
-        else if (a == "--card" && i + 1 < argc) int_arg(a, argv[++i], card);
-        else if (a == "--cards" && i + 1 < argc) { cards_csv = argv[++i]; cards_given = true; }
+        else if (a == "--card") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --card needs a card number\n"); return 2; }
+            int_arg(a, argv[++i], card);
+            card_given = true;
+        }
+        else if (a == "--cards") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --cards needs a card list\n"); return 2; }
+            cards_csv = argv[++i];
+            cards_given = true;
+        }
+        else if (a == "--pci-cards") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "ERROR: --pci-cards needs a comma-separated list of full PCI BDFs (DDDD:BB:DD.F)\n");
+                return 2;
+            }
+            pci_cards_csv = argv[++i];
+            pci_cards_given = true;
+        }
         else if (a == "--replica-cards") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "ERROR: --replica-cards needs a card list\n");
                 return 2;
             }
+            replica_cards_given = true;
             // Check all groups together so parse_cards compares decimal IDs (1 == 01) across
             // group boundaries. Only the server starts replicas. Never turn their union into TP.
             std::string groups = argv[++i];
@@ -2192,6 +2634,8 @@ int main(int argc, char** argv) {
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
                 "Usage: %s --model <file.gguf> [--ple <shard2.gguf>] [--draft <dflash2.gguf>] [--spec 1..7] [--vision <mmproj.gguf>]\n"
+                "                  [--audio <audio.gguf>]   (qwen35: MiniCPM-o 5.5; one sequence, no --draft, --spec, --mtp or --lookup)\n"
+                "                  [--tts <tts.gguf>] [--token2wav <directory>]   (MiniCPM-o 5.5 speech output; one card, limits as --audio)\n"
                 "                  [--draft <dflash-Muse-Glimmer-1.5-*.gguf> [--spec 1..15]]   (muse-glimmer-dflash2, default k=3)\n"
                 "                  [--draft <mtp-Qwen3.8-*.gguf> [--spec 1..4]]   (qwen35 nextn MTP; --slots 1; default k=3)\n"
                 "                  [--draft <mtp-NemoChonk-*.gguf> [--spec 1..3]]   (nemochonk blk.40 MTP; default k=3; B70_NEMOCHONK_MTP=0 turns it off)\n"
@@ -2214,7 +2658,7 @@ int main(int argc, char** argv) {
                 "                    Qwen4 --slots 2..8: --mtp 1..3 enables batched MTP (default off).\n"
                 "                    With --serve: WM B slot:pos:tok:max_new ... returns @@WMTOK <csv per slot> <ms>.\n"
                 "                  [--mtp-weights <file|directory>] (qwen4exp blk.40 override, or B70_MTP_WEIGHTS)\n"
-                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3] [--ctx 8192] [--slots 1..64 (deepseek41: 1..128)] [--wide] [--kv f16|q8_0|fp4]\n"
+                "                  [--card 0 | --cards 0,1 | --cards 0,1,2,3 | --pci-cards DDDD:BB:DD.F,...] [--ctx 8192] [--slots 1..64 (deepseek41: 1..128)] [--wide] [--kv f16|q8_0|fp4]\n"
                 "                  [--replica-cards '0,1;2,3'] validates disjoint groups only. --card/--cards selects this worker.\n"
                 "                  [--ple-vram[=full|partial]] (qwen4exp, B70_PLE_VRAM; default off) keep the PLE n-gram\n"
                 "                    table in VRAM, sharded by head over the --cards ranks: rows are gathered on their card\n"
@@ -2264,6 +2708,15 @@ int main(int argc, char** argv) {
                 "                    LFM2-VL (lfm2 / lfm2moe / lfm3, clip.projector_type lfm2), one sequence.\n"
                 "                    The image encoder runs on the first card. In serve mode,\n"
                 "                    I <key> <w> <h> <rgb file> registers a picture and F prompts take its ids.\n"
+                "                  --audio <audio.gguf>: the MiniCPM-o 5.5 audio encoder, on the first card. In serve mode,\n"
+                "                    A <key> <wav file> registers a 16 kHz WAV of up to 30 s and F prompts take its ids.\n"
+                "                  --tts <tts.gguf>: the MiniCPM-o 5.5 speech talker. --token2wav <directory>: encoder.gguf,\n"
+                "                    flow_extra.gguf, flow_matching.gguf, prompt_cache.gguf and causal_hift.gguf. In serve mode,\n"
+                "                    TTS_RESET [seed], TTS_UNIT <end_of_turn> <min_new> <max_new> <temp> <rep_pen> <seed>,\n"
+                "                    TTS_CODES <is_final> <codes|-> and TTS_WAV <file> speak the text of F and G (24 kHz mono).\n"
+                "                    With --tts, F prompts skip the host prefix cache.\n"
+                "                  qwen35 / qwen35moe on one card without a drafter, in serve mode: SNAP <slot 0..3> and\n"
+                "                    REWIND <slot> go back to an earlier position; CANVAS <0|1> switches 2D picture positions.\n"
                 "                  Inkling-2 only: INK_IMAGE_TEST=<rgb>:<w>:<h>:<out> encodes one and stops.\n"
                 "                    --cache-save / --cache-load <file> (INK_CACHE_SAVE /\n"
                 "                    INK_CACHE_LOAD: the state after the prompt; a prompt that starts with it reads only the rest;\n"
@@ -2297,6 +2750,37 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: --model <path.gguf> is required\n");
         return 2;
     }
+    auto collect_protected_paths = [&]() {
+        std::vector<std::string> out = {model_path};
+        // Include sibling split GGUF shards matching "*-NNNNN-of-MMMMM.gguf".
+        const std::string suffix = ".gguf";
+        if (model_path.size() > 20 &&
+            model_path.compare(model_path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            const size_t pat_pos = model_path.size() - 20;
+            if (model_path[pat_pos] == '-' && model_path.compare(pat_pos + 6, 4, "-of-") == 0) {
+                const std::string base = model_path.substr(0, pat_pos);
+                const std::string total_str = model_path.substr(pat_pos + 10, 5);
+                int total_shards = 0;
+                if (b70::cli::parse_int(total_str, total_shards) && total_shards >= 1 && total_shards <= 99999) {
+                    for (int s = 1; s <= total_shards; ++s) {
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "-%05d-of-%05d.gguf", s, total_shards);
+                        const std::string cand = base + buf;
+                        std::error_code ec;
+                        if (std::filesystem::exists(cand, ec)) out.push_back(cand);
+                    }
+                }
+            }
+        }
+        if (!ple_path.empty()) out.push_back(ple_path);
+        if (!draft_path.empty()) out.push_back(draft_path);
+        if (!vision_path.empty()) out.push_back(vision_path);
+        if (!audio_path.empty()) out.push_back(audio_path);
+        if (!tts_path.empty()) out.push_back(tts_path);
+        if (!token2wav_dir.empty())
+            for (auto& file : token2wav_files(token2wav_dir)) out.push_back(std::move(file));
+        return out;
+    };
     if (!dump_logits_path.empty() || !dump_hidden_path.empty()) {
         if (serve || wide_bench > 0 || tokenize_only) {
             std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden need a single prompt run "
@@ -2307,10 +2791,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: --dump-logits and --dump-hidden need different files\n");
             return 2;
         }
-        if (paths_refer_to_same_target(dump_logits_path, model_path) ||
-            paths_refer_to_same_target(dump_hidden_path, model_path)) {
-            std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden must not overwrite --model\n");
-            return 2;
+        for (const auto& pp : collect_protected_paths()) {
+            if (!pp.empty() && (paths_refer_to_same_target(dump_logits_path, pp) ||
+                                paths_refer_to_same_target(dump_hidden_path, pp))) {
+                std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden must not overwrite --model or loaded encoder/speech file\n");
+                return 2;
+            }
         }
     }
     if (prefix_cache_max_given && prefix_cache_dir.empty()) {
@@ -2327,8 +2813,22 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[b70_engine] WARN: --prefix-cache-dir is used by --serve workers only; ignored\n");
     }
     // Cards, slots and sizes are checked before anything is printed or loaded (--print-dispatch included).
+    if (const std::string err = b70::check_pci_ordinal_exclusivity(pci_cards_given, card_given, cards_given, replica_cards_given);
+        !err.empty()) {
+        std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+        return 2;
+    }
     std::vector<int> cards;
-    if (cards_given) {
+    std::vector<std::string> requested_pci_bdfs;
+    std::vector<std::string> resolved_pci_bdfs;
+    if (pci_cards_given) {
+        if (const std::string err = b70::parse_pci_cards(pci_cards_csv, requested_pci_bdfs); !err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }
+        // Placeholders for pre-resolution count checks; replaced with exact runtime ordinals before dispatch/load.
+        cards.assign(requested_pci_bdfs.size(), 0);
+    } else if (cards_given) {
         if (const std::string err = b70::cli::parse_cards(cards_csv, cards); !err.empty()) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 2;
@@ -2441,7 +2941,8 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument(has_pfx ? e.what() : ("--mtp-weights " + std::string(e.what())));
             }
         } else if (!tokenize_only && b70::is_safetensors_dir(model_path)) {
-            if (!mtp_weights.empty() || !vision_path.empty() || print_dispatch || lookup_explicit)
+            if (!mtp_weights.empty() || !vision_path.empty() || !audio_path.empty() || !tts_path.empty() ||
+                !token2wav_dir.empty() || print_dispatch || lookup_explicit)
                 detected_arch = b70::safetensors_target_arch(model_path);
         } else if (!tokenize_only) {
             detected_arch = peek_gguf_architecture(model_path);
@@ -2535,10 +3036,43 @@ int main(int argc, char** argv) {
         if (mtp_draft < 0) mtp_draft = 0;
     }
 
+    // #680: resolve ordered full PCI BDFs from the exact runtime-visible device enumeration used to create queues.
+    if (pci_cards_given) {
+        std::vector<std::string> visible_bdfs;
+#ifdef ARCANE_DYNAMIC_PACKS
+        try {
+            const auto family = arcane::family_for_arch(detected_arch);
+            const auto* pack = arcane::load_pack(family);
+            visible_bdfs = pack->engine_card_bdfs({});
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "ERROR: --pci-cards: failed to enumerate runtime devices (%s)\n", e.what());
+            return 2;
+        }
+#else
+        visible_bdfs = b70::engine_card_bdfs({});
+#endif
+        b70::ResolvedPciCards resolved;
+        if (const std::string err = b70::resolve_pci_cards(requested_pci_bdfs, visible_bdfs, resolved); !err.empty()) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 2;
+        }
+        cards = std::move(resolved.ordinals);
+        resolved_pci_bdfs = std::move(resolved.bdfs);
+        if (!print_dispatch) {
+            std::fprintf(stderr, "[b70_engine] Selected PCI cards in rank order: %s\n",
+                         b70::format_pci_rank_map(cards, resolved_pci_bdfs).c_str());
+        }
+    }
+
     std::string cards_joined;
     for (size_t i = 0; i < cards.size(); ++i) {
         if (i) cards_joined += ",";
         cards_joined += std::to_string(cards[i]);
+    }
+    std::string pci_cards_joined;
+    for (size_t i = 0; i < resolved_pci_bdfs.size(); ++i) {
+        if (i) pci_cards_joined += ",";
+        pci_cards_joined += resolved_pci_bdfs[i];
     }
 
     // The native tokenizer for --serve / --prompt / --chat (required for the latter two).
@@ -2586,7 +3120,8 @@ int main(int argc, char** argv) {
                 }
             }
             run_serve_loop(eng, tok, prefix_ckpt.get(),
-                           eng.cfg.arch == "deepseek41" ? b70::dsv41_ep::ep_p2p_mode_name(dsv41_ep_mode) : nullptr);
+                           eng.cfg.arch == "deepseek41" ? b70::dsv41_ep::ep_p2p_mode_name(dsv41_ep_mode) : nullptr,
+                           collect_protected_paths());
             return 0;
         }
 
@@ -2759,6 +3294,63 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // Wave-75M4A2: checked before any architecture branch, so no model silently ignores --audio.
+    if (!audio_path.empty()) {
+        if (detected_arch != "qwen35" && detected_arch != "qwen35moe") {
+            std::fprintf(stderr, "ERROR: --audio requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got %s)\n",
+                         detected_arch.empty() ? "unknown" : detected_arch.c_str());
+            return 2;
+        }
+        if (!readable_nonempty_file(audio_path)) {
+            std::fprintf(stderr, "ERROR: --audio %s must be a readable, non-empty regular file\n", audio_path.c_str());
+            return 2;
+        }
+        if (slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: qwen35 --audio runs one sequence (--slots 1, no --wide-bench)\n");
+            return 2;
+        }
+        if (!draft_path.empty() || !dflash_dir.empty() || spec_explicit || mtp_draft > 0 ||
+            (lookup_explicit && lookup_k > 0)) {
+            std::fprintf(stderr, "ERROR: --audio cannot be combined with --draft, --dflash, --spec, --mtp > 0 or --lookup > 0\n");
+            return 2;
+        }
+    }
+
+    // Wave-75M4B2: the same for --tts and --token2wav.
+    if (!tts_path.empty() || !token2wav_dir.empty()) {
+        const char* flag = tts_path.empty() ? "--token2wav" : "--tts";
+        if (detected_arch != "qwen35" && detected_arch != "qwen35moe") {
+            std::fprintf(stderr, "ERROR: %s requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got %s)\n", flag,
+                         detected_arch.empty() ? "unknown" : detected_arch.c_str());
+            return 2;
+        }
+        if (!tts_path.empty() && !readable_nonempty_file(tts_path)) {
+            std::fprintf(stderr, "ERROR: --tts %s must be a readable, non-empty regular file\n", tts_path.c_str());
+            return 2;
+        }
+        if (!token2wav_dir.empty()) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(token2wav_dir, ec) || ec) {
+                std::fprintf(stderr, "ERROR: --token2wav %s must be a directory\n", token2wav_dir.c_str());
+                return 2;
+            }
+            for (const auto& file : token2wav_files(token2wav_dir))
+                if (!readable_nonempty_file(file)) {
+                    std::fprintf(stderr, "ERROR: --token2wav: %s must be a readable, non-empty regular file\n", file.c_str());
+                    return 2;
+                }
+        }
+        if (cards.size() > 1 || slots != 1 || wide_bench > 0) {
+            std::fprintf(stderr, "ERROR: qwen35 %s runs one sequence on one card (--card N, --slots 1, no --wide-bench)\n", flag);
+            return 2;
+        }
+        if (!draft_path.empty() || !dflash_dir.empty() || spec_explicit || mtp_draft > 0 ||
+            (lookup_explicit && lookup_k > 0)) {
+            std::fprintf(stderr, "ERROR: %s cannot be combined with --draft, --dflash, --spec, --mtp > 0 or --lookup > 0\n", flag);
+            return 2;
+        }
+    }
+
     // 3) Inkling-2-Mini GGUFs: the native graphs (Wave-8V; --vision and prefix caches since M7). M9 retired the
     //    Mega-Win #62 backend, so INK_SPLIT_PIPE (its 2-card Split+Pipe) exits 2 instead of switching backends.
 #ifndef B70_XE_LPG
@@ -2853,13 +3445,18 @@ int main(int argc, char** argv) {
         if (print_dispatch) {
             std::printf("DISPATCH backend=%s arch=%s model=%s cards=%s ctx=%d slots=%d draft=%s serve=%d spec=%d "
                         "mode=%s tp_sums=%s nvfp4_dpas=%s "
-                        "p2p=%s kv=%s vision=%s cache_load=%s cache_save=%s\n",
+                        "p2p=%s kv=%s vision=%s cache_load=%s cache_save=%s",
                         b70::cli::backend_name(backend), detected_arch.c_str(), model_path.c_str(), cards_joined.c_str(),
                         max_ctx, eff_seqs, draft_path.empty() ? "none" : draft_path.c_str(), serve ? 1 : 0, ink_spec,
                         b70::quality_mode_name(ink_mode), ink_partial ? "partial" : "exact", ink_dpas ? "on" : "off", p2p_str,
                         ink_kv_fmt, vision_path.empty() ? "none" : vision_path.c_str(),
                         cache_load.empty() ? "none" : cache_load.c_str(),
                         cache_save.empty() ? "none" : cache_save.c_str());
+            if (pci_cards_given) {
+                std::printf(" pci_cards=%s pci_ranks=%s", pci_cards_joined.c_str(),
+                            b70::format_pci_rank_map(cards, resolved_pci_bdfs).c_str());
+            }
+            std::putchar('\n');
             return 0;
         }
 #if defined(__linux__)
@@ -2912,6 +3509,9 @@ int main(int argc, char** argv) {
             auto tok = load_tokenizer();
             CliInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
                                  ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
+            if (pci_cards_given && !eng.pci_bdfs.empty() && eng.pci_bdfs != resolved_pci_bdfs) {
+                throw std::runtime_error("runtime PCI card order changed during load (expected " + pci_cards_joined + ")");
+            }
             if (use_wide && eng.q8_kv) {
                 if (std::string_view(engine_kv_name(eng)) == "q4")
                     std::fprintf(stderr, "[b70_engine] mode=%s kv=q4; asymmetric Q4 KV overrides q8_0 for wide Inkling-2 (B70_INK_WIDE_KV_Q4=1, can change tokens)\n",
@@ -3043,6 +3643,21 @@ int main(int argc, char** argv) {
         q8_kv = kv_explicit && q8_kv;
         if (q8_kv && mode_explicit && mode_requested == b70::QualityMode::Lossless) {
             std::fprintf(stderr, "ERROR: muse-glimmer --mode lossless requires --kv f16\n");
+            return 2;
+        }
+        // Wave-2AO (#714): preserve fail-closed FP4 KV guards before --print-dispatch and before weights load.
+        try {
+            const auto muse_fp4 = b70::muse::fp4kv::env_global_fp4();
+            const bool muse_lossless = (quality == b70::QualityMode::Lossless) ||
+                                       (mode_explicit && mode_requested == b70::QualityMode::Lossless);
+            b70::muse::fp4kv::check_global_fp4(muse_lossless, q8_kv, muse_fp4.has_value(), int(cards.size()));
+#ifdef B70_XE_LPG
+            if (muse_fp4) {
+                throw std::invalid_argument("Muse: B70_MUSE_GLOBAL_KV_FP4=1 is not available on Xe-LPG");
+            }
+#endif
+        } catch (const std::invalid_argument& e) {
+            std::fprintf(stderr, "ERROR: %s\n", e.what());
             return 2;
         }
         if (!dflash_dir.empty() || mtp_draft < -1 || mtp_draft > 0 ||
@@ -3301,7 +3916,7 @@ int main(int argc, char** argv) {
                             : (!draft_path.empty() ? gemma_mtp_k : 0));
         const std::string prefix_disp = prefix_cache_dir.empty() ? std::string()
             : " prefix_cache_dir=" + prefix_cache_dir + " prefix_cache_max_bytes=" + std::to_string(prefix_cache_max_bytes);
-        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s lookup=%d%s",
+        std::printf("DISPATCH backend=b70-universal arch=%s model=%s cards=%s ctx=%d slots=%d kv=%s serve=%d dflash=%s spec=%d mode=%s decode_wire=%s p2p=%s mtp_weights=%s vision=%s audio=%s tts=%d token2wav=%d lookup=%d%s",
                     detected_arch.empty() ? "unknown" : detected_arch.c_str(),
                     model_path.c_str(), cards_joined.c_str(),
                     max_ctx, slots, fp4_kv ? "fp4" : (q8_kv ? "q8_0" : "f16"), serve ? 1 : 0,
@@ -3309,6 +3924,7 @@ int main(int argc, char** argv) {
                     b70::quality_mode_name(quality), b70::decode_wire_name(decode_wire), p2p_str,
                     mtp_weights.empty() ? "none" : mtp_weights.c_str(),
                     vision_path.empty() ? "none" : vision_path.c_str(),
+                    audio_path.empty() ? "none" : audio_path.c_str(), tts_path.empty() ? 0 : 1, token2wav_dir.empty() ? 0 : 1,
                     effective_lookup_k, prefix_disp.c_str());
         if (lfm_dspark_k > 0) std::printf(" draft=%s", draft_path.c_str());
         if (detected_arch == "deepseek41") {
@@ -3324,6 +3940,10 @@ int main(int argc, char** argv) {
             std::printf(" topk=%d delta=%g", speed_topk_cfg, double(speed_delta_cfg));
             if (dsv41_spec_k > 0)
                 std::printf(" dspark_p_min_default=%.2f", double(b70::dsv41_speed_cone::kDsparkPMinSpeed));
+        }
+        if (pci_cards_given) {
+            std::printf(" pci_cards=%s pci_ranks=%s", pci_cards_joined.c_str(),
+                        b70::format_pci_rank_map(cards, resolved_pci_bdfs).c_str());
         }
         std::putchar('\n');
         return 0;
@@ -3465,7 +4085,17 @@ int main(int argc, char** argv) {
         struct EnvClearGuard {
             const char* key;
             ~EnvClearGuard() { if (key) unset_env_var(key); }
-        } dsv41_mode_guard{"B70_DSV41_INITIAL_MODE"};
+        } dsv41_mode_guard{"B70_DSV41_INITIAL_MODE"}, audio_path_guard{"B70_QWEN35_AUDIO_PATH"},
+          tts_path_guard{"B70_QWEN35_TTS_PATH"}, token2wav_dir_guard{"B70_QWEN35_TOKEN2WAV_DIR"};
+        unset_env_var("B70_QWEN35_AUDIO_PATH");
+        if (!audio_path.empty() && !set_env_var("B70_QWEN35_AUDIO_PATH", audio_path.c_str()))
+            throw std::runtime_error("failed to pass --audio path to model factory");
+        unset_env_var("B70_QWEN35_TTS_PATH");
+        if (!tts_path.empty() && !set_env_var("B70_QWEN35_TTS_PATH", tts_path.c_str()))
+            throw std::runtime_error("failed to pass --tts path to model factory");
+        unset_env_var("B70_QWEN35_TOKEN2WAV_DIR");
+        if (!token2wav_dir.empty() && !set_env_var("B70_QWEN35_TOKEN2WAV_DIR", token2wav_dir.c_str()))
+            throw std::runtime_error("failed to pass --token2wav path to model factory");
         unset_env_var("B70_DSV41_INITIAL_MODE");
         if (detected_arch == "deepseek41" && !set_env_var("B70_DSV41_INITIAL_MODE", b70::quality_mode_name(quality)))
             throw std::runtime_error("failed to pass --mode to DeepSeek41Graph factory");
@@ -3475,6 +4105,9 @@ int main(int argc, char** argv) {
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
                                  serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
+        if (pci_cards_given && !eng.pci_bdfs.empty() && eng.pci_bdfs != resolved_pci_bdfs) {
+            throw std::runtime_error("runtime PCI card order changed during load (expected " + pci_cards_joined + ")");
+        }
         if (eng.cfg.arch == "deepseek41" && eng.mode != quality)
             throw std::runtime_error("deepseek41 graph did not activate the requested quality mode");
         if (lookup_explicit && !eng.set_runtime_option("prompt_lookup", lookup_k) && lookup_k > 0) {

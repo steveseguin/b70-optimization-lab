@@ -25,10 +25,21 @@ std::unique_ptr<ModelGraphBase> make_qwen35_graph(const GGUFFile& gguf, const st
     const std::string ks = (k_env && *k_env) ? std::string(k_env) : std::string();
     clear_env_var("B70_QWEN35_MTP_DRAFT");
     clear_env_var("B70_QWEN35_MTP_K");
-    // Wave-14B: b70_engine sets this from --vision <mmproj.gguf> (Qwen3-VL image encoder, qwen3vl_merger).
+    // Wave-14B: b70_engine sets this from --vision <mmproj.gguf> (Qwen3-VL qwen3vl_merger, or MiniCPM-o 5.5 minicpmo5).
     const char* vis_env = std::getenv("B70_QWEN35_VISION_PATH");
     const std::string vis_path = (vis_env && *vis_env) ? std::string(vis_env) : std::string();
     clear_env_var("B70_QWEN35_VISION_PATH");
+    // Wave-75M4A2: b70_engine sets this from --audio <audio.gguf> (MiniCPM-o 5.5 audio encoder).
+    const char* aud_env = std::getenv("B70_QWEN35_AUDIO_PATH");
+    const std::string audio_path = (aud_env && *aud_env) ? std::string(aud_env) : std::string();
+    clear_env_var("B70_QWEN35_AUDIO_PATH");
+    // Wave-75M4B2: b70_engine sets these from --tts <tts.gguf> and --token2wav <directory> (MiniCPM-o 5.5 speech output).
+    const char* tts_env = std::getenv("B70_QWEN35_TTS_PATH");
+    const std::string tts_path = (tts_env && *tts_env) ? std::string(tts_env) : std::string();
+    clear_env_var("B70_QWEN35_TTS_PATH");
+    const char* t2w_env = std::getenv("B70_QWEN35_TOKEN2WAV_DIR");
+    const std::string token2wav_dir = (t2w_env && *t2w_env) ? std::string(t2w_env) : std::string();
+    clear_env_var("B70_QWEN35_TOKEN2WAV_DIR");
     int k = 3;
     if (!ks.empty()) {
         char* end = nullptr;
@@ -47,9 +58,25 @@ std::unique_ptr<ModelGraphBase> make_qwen35_graph(const GGUFFile& gguf, const st
     }
     if (!vis_path.empty()) {
         g->attach_vision(vis_path);
-        std::fprintf(stderr, "[b70_engine] Qwen3-VL image encoder %s on card %d (%.0f MiB, up to %d rows per picture)\n",
-                     vis_path.c_str(), cards.empty() ? -1 : cards[0], double(g->vision_vram_bytes()) / double(1u << 20),
+        std::fprintf(stderr, "[b70_engine] %s image encoder %s on card %d (%.0f MiB, up to %d rows per picture)\n",
+                     g->is_minicpmo_vision() ? "MiniCPM-o 5.5" : "Qwen3-VL", vis_path.c_str(),
+                     cards.empty() ? -1 : cards[0], double(g->vision_vram_bytes()) / double(1u << 20),
                      g->max_picture_rows());
+    }
+    if (!audio_path.empty()) {
+        g->attach_audio(audio_path);
+        std::fprintf(stderr, "[b70_engine] MiniCPM-o audio encoder %s on card %d (%.0f MiB)\n", audio_path.c_str(),
+                     cards.empty() ? -1 : cards[0], double(g->audio_vram_bytes()) / double(1u << 20));
+    }
+    if (!tts_path.empty()) {
+        g->attach_tts(tts_path);
+        std::fprintf(stderr, "[b70_engine] MiniCPM-o TTS talker %s on card %d (%.0f MiB)\n", tts_path.c_str(),
+                     cards.empty() ? -1 : cards[0], double(g->tts_vram_bytes()) / double(1u << 20));
+    }
+    if (!token2wav_dir.empty()) {
+        g->attach_token2wav(token2wav_dir);
+        std::fprintf(stderr, "[b70_engine] MiniCPM-o token2wav %s on card %d (%.0f MiB)\n", token2wav_dir.c_str(),
+                     cards.empty() ? -1 : cards[0], double(g->token2wav_vram_bytes()) / double(1u << 20));
     }
     return g;
 }

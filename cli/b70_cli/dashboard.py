@@ -166,14 +166,14 @@ DASHBOARD_HTML = r"""<!doctype html>
             <select id="f-kv"><option value="">Quality preset</option><option>f16</option><option>q8_0</option></select>
           </label>
           <label>Context (tokens)<input id="f-ctx" type="number" min="1" placeholder="Profile default"></label>
-          <label>Batch slots<input id="f-slots" type="number" min="1" max="32" placeholder="Profile default"></label>
+          <label>Batch slots<input id="f-slots" type="number" min="1" max="64" placeholder="Profile default"></label>
           <label>GPU P2P
             <select id="f-p2p"><option value="">Engine default</option><option>auto</option><option>off</option></select>
           </label>
           <label>Tool dialect
             <select id="f-tool_dialect">
               <option>auto</option><option>chatml_qwen</option><option>gemma4</option><option>inkling2</option>
-              <option>lfm3</option><option>mistral_deepseek</option><option>generic_json</option><option>off</option>
+              <option>lfm3</option><option>muse_atem</option><option>mistral_deepseek</option><option>deepseek_dsml</option><option>generic_json</option><option>off</option>
             </select>
           </label>
           <label>Host cache (MB)<input id="f-host_cache_mb" type="number" min="0" placeholder="Engine default"></label>

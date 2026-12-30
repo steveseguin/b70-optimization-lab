@@ -194,6 +194,34 @@ class VulkanProbeUnitTests(unittest.TestCase):
         self.assertEqual(row["spill_bytes"], {"value": 128, "status": "fail"})
         self.assertEqual(row["spill_count"], {"value": 5, "status": "fail"})
 
+    def test_windows_icd_stats_fail_closed_and_llpc_scratch_key(self):
+        # Real Windows Vulkan ICD receipts (Intel 1.4.364, AMD LLPC 1.4.329, NVIDIA 1.4.341)
+        # omit Spill Count / Spill Bytes and must fail closed with an explicit reason.
+        for doc in (
+            {"executables": [{"name": "compute", "stats": [
+                {"name": "Instruction Count", "format": 2, "value": 20},
+                {"name": "Scratch Memory Size", "format": 2, "value": 0},
+            ]}]},
+            {"executables": [{"name": "ShaderProperties.cs", "stats": [
+                {"name": "numUsedVgprs", "format": 2, "value": 44},
+                {"name": "scratchMemUsageInBytes", "format": 2, "value": 272},
+            ]}]},
+            {"executables": [{"name": "CS", "stats": [
+                {"name": "Register Count", "format": 2, "value": 16},
+                {"name": "Local Memory Size", "format": 2, "value": 68719476736},
+            ]}]},
+        ):
+            code, row = self.mod.probe(as_bytes(doc))
+            self.assert_unsupported(code, row)
+            self.assertEqual(row["error"], "driver Vulkan statistics lack spill telemetry")
+
+        # When paired with explicit spill telemetry, AMD LLPC scratchMemUsageInBytes warns cleanly.
+        llpc_warn = {"stats": {"Spill Count": 0, "scratchMemUsageInBytes": 272}}
+        code, row = self.mod.probe(as_bytes(llpc_warn))
+        self.assertEqual((code, row["status"]), (0, "warn"))
+        self.assertEqual(row["scratch_bytes"], {"value": 272, "status": "warn"})
+        self.assertEqual(row["spill_bytes"], UNSUPPORTED_SPILL)
+
     def test_nonzero_exit_and_bad_exit_type(self):
         for exit_code in (1, 2, 42):
             code, row = self.mod.probe(as_bytes(anv_receipt(0)), exit_code)

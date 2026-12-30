@@ -815,5 +815,18 @@
         "optin": null
       }
     }
-  ]
+  ],
+  "matched_comparison_provenance": {
+    "issue": 741,
+    "matched_comparison_status": "unqualified_for_matched_comparison",
+    "reason": "unqualified for matched comparison: historical W71 pinned local paths, prompt text, seed and limits, but lacks checkpoint/shard/draft/PLE/video content SHA-256 & revision manifests, serialized LLM/video input token-vector fingerprints, and a tracked runner copy.",
+    "checkpoint_manifest_status": "unavailable_local_weights_not_hashed_at_w71",
+    "input_token_fingerprint_status": "unavailable_prompt_text_and_placeholder_only",
+    "runner_identity": {
+      "recorded_path": "/tmp/ikc0c/bench_phase0c_baselines.py",
+      "tracked_in_repo": false,
+      "status": "unavailable_untracked_tmp_runner"
+    },
+    "nemochonk_distinction": "Retains separate pinned host/binary/receipt distinction on steve-b70s NC7 (host_ram_unavailable_on_6card_lab); not merged into local 6-card B70 comparisons."
+  }
 }

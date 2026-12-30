@@ -222,6 +222,22 @@
       "wave2af_regression": "2AF regression suites passed (1486/0 pre-audit-fix run; additional 2AF guard checks 32/32, 534/534, 84/84, 804/804 in env.log)"
     },
     "live_card0_abba": {
+      "sequence_design": "ordered_paired_pilot",
+      "is_repeated_abba": false,
+      "arm_order": ["def_ref", "sh0", "sh2"],
+      "prof_arm_order": ["sh0_prof", "sh2_prof"],
+      "gen_cap": 64,
+      "prompt_min_tokens": 256,
+      "allow_early_eos": true,
+      "generated_lengths_and_finish_recorded": false,
+      "prompts_by_pair": {
+        "gsq_balanced": ["code", "math"],
+        "gsq_lossless": ["code"],
+        "q4_balanced": ["code"],
+        "gsq_sampled": ["code"],
+        "q5_sampled": ["code"]
+      },
+      "gate_scope_note": "Historical key name retained for schema compatibility; section ran ordered single-pass def_ref -> sh0 -> sh2 arms (not repeated ABBA) with early EOS permitted and gates runtime correctness/dispatch/VRAM/faults/Lossless SHA parity rather than repeated speed qualification (#739).",
       "pass": true,
       "all_pairs_ok": true,
       "total_new_gpu_faults": 0,

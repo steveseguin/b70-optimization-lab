@@ -2732,8 +2732,13 @@ class ResidencyVramProbeRound2Tests(unittest.TestCase):
                 mock.patch.object(server, "os", SimpleNamespace(name="posix")):
             mem_kwargs = server._studio_registry_memory_kwargs()
         self.assertEqual(mem_kwargs["vram_free_mib_fn"], wired_probe)
-        # Fixed host RAM, as in make_registry: this test is about VRAM, and a small runner would fail the RAM check first.
-        reg = res.ModelRegistry(make_config(specs, budget=budget), spawn, mem_available_mib_fn=lambda: 200_000, **mem_kwargs)
+        reg = res.ModelRegistry(
+            make_config(specs, budget=budget),
+            spawn,
+            mem_available_mib_fn=lambda: 200_000,
+            swap_used_mib_fn=lambda: 0,
+            **mem_kwargs,
+        )
         self.addCleanup(reg.close)
 
         ep = reg.ensure_loaded(reg.resolve("p"))
@@ -2749,6 +2754,74 @@ class ResidencyVramProbeRound2Tests(unittest.TestCase):
         self.assertEqual(reg.resolve("q").state, "ready")
         self.assertFalse(pools["q"][0].closed)
         self.assertGreater(len(probe_calls), 0)
+
+    def test_acquire_abandons_cancelled_caller_after_cold_load_and_ready_admission(self):
+        # #748: A caller cancelled during cold spawn or right after ready-model lane admission
+        # must raise RequestCancelledError without acquiring a replica or leaking in_flight/lanes,
+        # while leaving the newly loaded model ready for subsequent callers.
+        spec = make_spec("m", card="0", vram_est_mib=4096, host_ram_est_mib=512, slots=1)
+        spawn_calls = 0
+        acquire_calls = 0
+
+        class _CountingPool(FakePool):
+            def acquire(self):
+                nonlocal acquire_calls
+                acquire_calls += 1
+                return super().acquire()
+
+        cancel_cold = threading.Event()
+
+        def spawn(s):
+            nonlocal spawn_calls
+            spawn_calls += 1
+            cancel_cold.set()  # Caller disconnects while cold spawn is underway.
+            return {"pool": _CountingPool(s), "measured_vram_mib": s.vram_est_mib}
+
+        reg = make_registry([spec], spawn)
+        self.addCleanup(reg.close)
+        entry = reg.resolve("m")
+
+        with self.assertRaises(res.RequestCancelledError):
+            reg.acquire("m", cancel_event=cancel_cold)
+
+        self.assertEqual(spawn_calls, 1)
+        self.assertEqual(entry.state, "ready")
+        self.assertEqual(entry.in_flight, 0)
+        self.assertEqual(acquire_calls, 0)
+        self.assertEqual(reg._gates["m"].in_flight, 0)
+        self.assertEqual(reg._gates["m"].waiting, 0)
+
+        # Ready-model admission boundary: cancel becomes set right after lane admission, before reservation.
+        class _TriggerAfterFirstCheck:
+            def __init__(self):
+                self.calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                return self.calls >= 2
+
+        cancel_ready = _TriggerAfterFirstCheck()
+        with self.assertRaises(res.RequestCancelledError):
+            reg.acquire("m", cancel_event=cancel_ready)
+
+        self.assertEqual(spawn_calls, 1)
+        self.assertEqual(entry.state, "ready")
+        self.assertEqual(entry.in_flight, 0)
+        self.assertEqual(acquire_calls, 0)
+        self.assertEqual(reg._gates["m"].in_flight, 0)
+        self.assertEqual(reg._gates["m"].waiting, 0)
+
+        # Subsequent healthy caller reuses the ready pool without spawning again.
+        lease = reg.acquire("m")
+        try:
+            self.assertEqual(spawn_calls, 1)
+            self.assertEqual(acquire_calls, 1)
+            self.assertEqual(entry.in_flight, 1)
+            self.assertEqual(reg._gates["m"].in_flight, 1)
+        finally:
+            reg.release(*lease, handle=lease.handle)
+        self.assertEqual(entry.in_flight, 0)
+        self.assertEqual(reg._gates["m"].in_flight, 0)
 
     def test_post_ready_park_probe_goes_dark_fails_closed(self):
         # Astra R2 P1: parking a ready victim that keeps 24000 MiB residual VRAM on a 32768 MiB card
@@ -2808,6 +2881,102 @@ class ResidencyVramProbeRound2Tests(unittest.TestCase):
                 side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"),
             ):
                 self.assertIsNone(res.read_xpu_smi_vram_free_mib("0"))
+
+    def test_studio_vision_path_config_listings_health_and_spawn_forwarding(self):
+        import universal_server as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model_file = root / "vl.gguf"
+            mmproj_file = root / "mmproj.gguf"
+            model_file.write_bytes(b"GGUF")
+            mmproj_file.write_bytes(b"GGUF")
+            cfg_path = root / "studio.json"
+            cfg_path.write_text(json.dumps({
+                "version": 1,
+                "host": "127.0.0.1",
+                "port": 18099,
+                "auth": {"token_env": "ARCANE_TEST_UNUSED_ENV"},
+                "cors": {"origins": ["https://socialstream.ninja"], "allow_private_network": True},
+                "models": [
+                    {
+                        "id": "vl-local",
+                        "roles": ["vision"],
+                        "kind": "llm",
+                        "model_path": str(model_file),
+                        "vision_path": str(mmproj_file),
+                        "card": "0",
+                        "ctx": 4096,
+                        "kv": "f16",
+                        "mode": "lossless",
+                        "slots": 1,
+                        "vram_est_mib": 2048,
+                        "host_ram_est_mib": 512,
+                    },
+                    {
+                        "id": "text-only",
+                        "kind": "llm",
+                        "model_path": str(model_file),
+                        "card": "0",
+                        "ctx": 4096,
+                        "kv": "f16",
+                        "mode": "lossless",
+                        "slots": 1,
+                        "vram_est_mib": 1024,
+                        "host_ram_est_mib": 512,
+                    },
+                ],
+            }), encoding="utf-8")
+
+            cfg = res.load_studio_config(cfg_path)
+            self.assertEqual(cfg.models[0].vision_path, str(mmproj_file))
+            self.assertEqual(cfg.models[1].vision_path, "")
+
+            reg = res.ModelRegistry(cfg, SpawnRecorder(), mem_available_mib_fn=lambda: 200_000)
+            self.addCleanup(reg.close)
+            by_id = {m["id"]: m for m in reg.models_list()}
+            self.assertIs(by_id["vl-local"]["vision"], True)
+            self.assertEqual(by_id["vl-local"]["input_modalities"], ["text", "image"])
+            self.assertIs(by_id["vision"]["vision"], True)
+            self.assertIs(by_id["text-only"]["vision"], False)
+            self.assertEqual(by_id["text-only"]["input_modalities"], ["text"])
+
+            health = reg.health_summary()
+            self.assertIs(health["capabilities"]["vision"], True)
+            self.assertIs(health["models"]["vl-local"]["vision"], True)
+            self.assertIs(health["models"]["text-only"]["vision"], False)
+
+            # Missing vision_path fails fast in _studio_engine_options.
+            bad_spec = make_spec("bad-vl", model_path=str(model_file), vision_path=str(root / "missing.gguf"))
+            with self.assertRaisesRegex(ValueError, "vision_path does not exist"):
+                srv._studio_engine_options(bad_spec)
+
+            # _studio_spawn_fn forwards vision=spec.vision_path into _spawn_replicas.
+            captured: dict[str, object] = {}
+
+            def fake_spawn_replicas(**kwargs):
+                captured.update(kwargs)
+                pool = FakePool("vl-local", ctx=4096)
+                pool.primary.engine.proc = SimpleNamespace(pid=12345)
+                return pool
+
+            args = SimpleNamespace(
+                engine_bin="fake-engine", on_card="", drain_timeout=5.0, stall_timeout=None,
+                tool_dialect="auto", qwen35_chat_framing="auto", tokenizer_mode="native",
+                native_tokenizer_bin="",
+            )
+            spawn_fn = srv._studio_spawn_fn(args, threading.Event())
+            with mock.patch.object(srv, "_studio_engine_options", return_value=("lfm2", "lossless", "f16")), \
+                 mock.patch.object(srv, "_spawn_replicas", side_effect=fake_spawn_replicas), \
+                 mock.patch.object(srv, "_make_tokenizer", return_value=(SimpleNamespace(close=lambda: None), "native")), \
+                 mock.patch.object(srv, "_attach_cpu_tokenizer", return_value=None), \
+                 mock.patch.object(srv, "_load_chat_template", return_value=""), \
+                 mock.patch.object(srv, "ollama_model_details", return_value=({}, 0, "")), \
+                 mock.patch.object(srv, "_model_native_context_length", return_value=4096), \
+                 mock.patch.object(srv, "_process_vram_mib", return_value=2048):
+                loaded = spawn_fn(cfg.models[0])
+                loaded["pool"].close()
+            self.assertEqual(captured["vision"], str(mmproj_file))
 
 
 if __name__ == "__main__":

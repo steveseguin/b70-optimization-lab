@@ -31,12 +31,12 @@ static_assert(((ARCANE_TB_KERNEL_Q8_PLANAR_GEMM | ARCANE_TB_KERNEL_RMS_NORM_Q8_P
 // The handle types already keep v0 objects out at compile time. The tag, which comes first, still refuses one that got
 // here through a cast or an untyped binding: a v0 module starts with a small size and a v0 plan with a pointer.
 
-struct __attribute__((visibility("hidden"))) arcane_tb_q8p_module {
+struct ARCANE_TB_HIDDEN arcane_tb_q8p_module {
     static constexpr uint64_t kTag = 0xa7cab8f3514d4f44u;
     const uint64_t tag = kTag;
     abi::ModuleCore core;
 };
-struct __attribute__((visibility("hidden"))) arcane_tb_q8p_plan {
+struct ARCANE_TB_HIDDEN arcane_tb_q8p_plan {
     static constexpr uint64_t kTag = 0xa7cab8f351504c4eu;
     const uint64_t tag = kTag;
     abi::PlanCore core;

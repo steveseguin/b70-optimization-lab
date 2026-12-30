@@ -88,7 +88,16 @@ from .hardware import (
 VALID_QUALITIES = ("lossless", "balanced", "speed")
 VALID_PROFILES = ("single", "concurrent", "long-ctx")
 TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
-                 "mistral_deepseek", "generic_json", "off")
+                 "muse_atem", "mistral_deepseek", "deepseek_dsml", "generic_json", "off")
+DEEPSEEK41_CLI_MAX_SLOTS = 64
+_DSV41_SWA_WINDOW = 128
+_DSV41_HEAD_DIM = 512
+_DSV41_COMP_ROW_HALFS = 640
+_DSV41_KV_SOURCE_RATIOS = (1, 2, 2, 2)  # layers (2, 8, 14, 20); conservative ratio=1 on layer 2
+_DSV41_MIRROR_RANKS = (4, 5)
+_LEGACY_FLAG_ONLY_TOOL_DIALECTS = frozenset({
+    "auto", "chatml_qwen", "gemma4", "inkling2", "lfm3", "mistral_deepseek", "generic_json", "off",
+})
 VISION_HELPER_MODES = ("auto", "ocr", "ui", "describe")
 # Wave-16P: LFM2-VL (lfm2 text + clip.projector_type lfm2) attaches its mmproj to the native Lfm3Graph.
 NATIVE_VISION_UNIVERSAL_ARCHS = frozenset({
@@ -554,8 +563,49 @@ def _engine_supports_lookup(engine_bin: Path) -> bool:
         return False
 
 
-# The slot range in the usage/error string of b70_engine, and the most slots that worker takes: 16 since Wave-P1A.
+# Hard planner policy caps for Muse Glimmer multi-slot on one Xe2 card.
+# These are policy ceilings, distinct from observed worker binary / server script capabilities below.
+_MUSE_MULTISLOT_MIN_SLOTS = 2
+_MUSE_MULTISLOT_UNVERIFIED_SERVER_CAP = 8  # Fail closed above 8 unless the selected server confirms 9..16.
+_MUSE_MULTISLOT_POLICY_CAP = 16            # Hard policy ceiling for Muse Glimmer multi-slot (Wave-P1A).
+
+# Observed worker capability markers embedded in b70_engine usage/error strings:
+# Wave-2AN embeds "2..8"; Wave-P1A embeds "2..16".
 _MUSE_MULTISLOT_MARKERS = {b"--slots 2..8 and no --draft": 8, b"--slots 2..16 and no --draft": 16}
+_MUSE_SERVER_SLOTS_MSG_RE = re.compile(r"--slots\s+2\.\.(\d+)")
+
+
+@dataclass(frozen=True)
+class _MuseManifestCapability:
+    """Manifest-declared Muse multi-slot capabilities read from manifest.json / runtime-manifest.json."""
+    xe_lpg: bool = False
+    worker_bool: bool | None = None
+    worker_declared_cap: int | None = None   # Declared worker cap (not yet clamped to hard policy cap)
+    server_bool: bool | None = None
+    server_declared_cap: int | None = None   # Declared server cap (not yet clamped to hard policy cap)
+    conflict: str | None = None
+
+
+@dataclass(frozen=True)
+class _MuseWorkerCapability:
+    """Observed binary + manifest Muse multi-slot capability for the selected worker."""
+    effective_cap: int                       # Confirmed ceiling after applying hard policy cap (0 = no multi-slot)
+    observed_binary_cap: int | None = None   # Observed b70_engine binary marker (8 or 16)
+    manifest_declared_cap: int | None = None # Manifest-declared worker cap (if any)
+    xe_lpg: bool = False
+    conflict: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class _MuseServerCapability:
+    """Observed script + manifest Muse multi-slot capability for the selected universal_server.py."""
+    effective_cap: int                       # Effective ceiling after hard policy cap & unverified-above-8 fail-closed cap
+    observed_script_cap: int | None = None   # Observed validate_muse_args() AST contract ceiling (1, 2..N, or None)
+    manifest_declared_cap: int | None = None # Manifest-declared server cap (if any)
+    unverified_above_8: bool = False         # True when server accepts --slots but has no verified Muse >8 contract
+    conflict: str | None = None
+    error: str | None = None
 
 
 def _muse_manifest_is_xe_lpg(manifest: dict[str, Any]) -> bool:
@@ -571,21 +621,19 @@ def _muse_manifest_is_xe_lpg(manifest: dict[str, Any]) -> bool:
     return False
 
 
-def _muse_multislot_limit(engine_root: Path | None) -> int:
-    """The most Muse --slots the actual selected worker supports on one Xe2 card: 8 or 16, or 0 without multi-slot.
+def _read_muse_manifest_capability(root: Path | None) -> _MuseManifestCapability:
+    """Read Muse multi-slot declarations from manifest.json / runtime-manifest.json and detect contradictions."""
+    if root is None:
+        return _MuseManifestCapability()
+    root = Path(root)
+    worker_bools: set[bool] = set()
+    worker_ints: set[int] = set()
+    server_bools: set[bool] = set()
+    server_ints: set[int] = set()
+    conflicts: list[str] = []
 
-    b70_engine embeds "--slots 2..8 and no --draft" (Wave-2AN) or "2..16" (Wave-P1A) in its usage/error strings. Xe-LPG
-    builds compile that same error string while capping Muse at --slots 1, so an Xe-LPG binary
-    or manifest is always refused. A manifest capability entry also counts for non-LPG workers, as 8 slots
-    unless it names a number.
-    """
-    if engine_root is None:
-        return 0
-    engine_root = Path(engine_root)
-    explicit_limit = 0
-    bool_multislot = False
     for name in ("manifest.json", "runtime-manifest.json"):
-        mpath = engine_root / name
+        mpath = root / name
         if not mpath.is_file():
             continue
         try:
@@ -595,46 +643,174 @@ def _muse_multislot_limit(engine_root: Path | None) -> int:
         if not isinstance(manifest, dict):
             continue
         if _muse_manifest_is_xe_lpg(manifest):
-            return 0
+            return _MuseManifestCapability(xe_lpg=True)
         caps = manifest.get("capabilities")
         caps = caps if isinstance(caps, dict) else {}
-        if manifest.get("muse_multislot") is True or caps.get("muse_multislot") is True:
-            bool_multislot = True
-        for key in ("muse_max_slots", "muse_glimmer_max_slots"):
-            for src in (manifest, caps):
-                val = src.get(key)
-                if type(val) is int and 2 <= val <= 16:
-                    explicit_limit = max(explicit_limit, val)
-    manifest_limit = explicit_limit if explicit_limit else (8 if bool_multislot else 0)
+        server_obj = manifest.get("server")
+        server_obj = server_obj if isinstance(server_obj, dict) else {}
+        caps_server = caps.get("server")
+        caps_server = caps_server if isinstance(caps_server, dict) else {}
 
-    binary = universal_engine_binary(engine_root)
-    binary_limit = 0
+        for src in (manifest, caps):
+            if "muse_multislot" in src and src["muse_multislot"] is not None:
+                val = src["muse_multislot"]
+                if type(val) is bool:
+                    worker_bools.add(val)
+                else:
+                    conflicts.append(f"{name}: invalid muse_multislot value {val!r}")
+            for key in ("muse_max_slots", "muse_glimmer_max_slots"):
+                if key in src and src[key] is not None:
+                    val = src[key]
+                    if type(val) is int and val >= 0:
+                        worker_ints.add(val)
+                    else:
+                        conflicts.append(f"{name}: invalid {key} value {val!r}")
+            if "muse_server_multislot" in src and src["muse_server_multislot"] is not None:
+                val = src["muse_server_multislot"]
+                if type(val) is bool:
+                    server_bools.add(val)
+                else:
+                    conflicts.append(f"{name}: invalid muse_server_multislot value {val!r}")
+            for key in ("muse_server_max_slots", "muse_glimmer_server_max_slots", "server_muse_max_slots"):
+                if key in src and src[key] is not None:
+                    val = src[key]
+                    if type(val) is int and val >= 0:
+                        server_ints.add(val)
+                    else:
+                        conflicts.append(f"{name}: invalid {key} value {val!r}")
+
+        for src in (server_obj, caps_server):
+            if "muse_multislot" in src and src["muse_multislot"] is not None:
+                val = src["muse_multislot"]
+                if type(val) is bool:
+                    server_bools.add(val)
+                else:
+                    conflicts.append(f"{name}: invalid server.muse_multislot value {val!r}")
+            for key in ("muse_max_slots", "muse_glimmer_max_slots"):
+                if key in src and src[key] is not None:
+                    val = src[key]
+                    if type(val) is int and val >= 0:
+                        server_ints.add(val)
+                    else:
+                        conflicts.append(f"{name}: invalid server.{key} value {val!r}")
+
+    if len(worker_bools) > 1:
+        conflicts.append("conflicting muse_multislot true/false declarations")
+    if len(worker_ints) > 1:
+        conflicts.append(f"conflicting worker Muse slot declarations {sorted(worker_ints)}")
+    if len(server_bools) > 1:
+        conflicts.append("conflicting server muse_multislot true/false declarations")
+    if len(server_ints) > 1:
+        conflicts.append(f"conflicting server Muse slot declarations {sorted(server_ints)}")
+
+    worker_bool = next(iter(worker_bools)) if len(worker_bools) == 1 else None
+    worker_int = next(iter(worker_ints)) if len(worker_ints) == 1 else None
+    server_bool = next(iter(server_bools)) if len(server_bools) == 1 else None
+    server_int = next(iter(server_ints)) if len(server_ints) == 1 else None
+
+    if worker_bool is False and worker_int is not None and worker_int >= _MUSE_MULTISLOT_MIN_SLOTS:
+        conflicts.append(f"muse_multislot=false conflicts with declared max slots {worker_int}")
+    if worker_bool is True and worker_int is not None and worker_int < _MUSE_MULTISLOT_MIN_SLOTS:
+        conflicts.append(f"muse_multislot=true conflicts with declared max slots {worker_int}")
+    if server_bool is False and server_int is not None and server_int >= _MUSE_MULTISLOT_MIN_SLOTS:
+        conflicts.append(f"server muse_multislot=false conflicts with declared server max slots {server_int}")
+    if server_bool is True and server_int is not None and server_int < _MUSE_MULTISLOT_MIN_SLOTS:
+        conflicts.append(f"server muse_multislot=true conflicts with declared server max slots {server_int}")
+
+    return _MuseManifestCapability(
+        xe_lpg=False,
+        worker_bool=worker_bool,
+        worker_declared_cap=worker_int,
+        server_bool=server_bool,
+        server_declared_cap=server_int,
+        conflict="; ".join(conflicts) if conflicts else None,
+    )
+
+
+def _muse_worker_root(engine_root: Path, engine_bin: Path) -> Path:
+    """Manifest directory corresponding to the selected worker binary (distinct on B70_UNIVERSAL_ENGINE_BIN fallback)."""
+    if os.environ.get("B70_UNIVERSAL_ENGINE_BIN"):
+        if engine_bin.parent.parent == engine_root or engine_bin.parent.name in ("bin", "build"):
+            return engine_bin.parent.parent
+        return engine_bin.parent
+    return engine_root
+
+
+def _muse_worker_capability(engine_bin: Path, worker_root: Path | None) -> _MuseWorkerCapability:
+    """Inspect the selected b70_engine binary and its manifest for Muse multi-slot support."""
+    manifest = _read_muse_manifest_capability(worker_root)
+    if manifest.xe_lpg:
+        return _MuseWorkerCapability(effective_cap=0, xe_lpg=True)
+
+    observed_markers: set[int] = set()
     try:
-        if not binary.is_file() or binary.stat().st_size == 0:
-            return manifest_limit
-        with binary.open("rb") as fh:
-            tail = b""
-            while chunk := fh.read(1024 * 1024):
-                data = tail + chunk
-                low = data.lower()
-                if b"xe-lpg" in low or b"xe_lpg" in low:
-                    return 0
-                for marker, slots in _MUSE_MULTISLOT_MARKERS.items():
-                    if marker in data:
-                        binary_limit = max(binary_limit, slots)
-                tail = data[-64:]
-    except OSError:
-        return 0
-    return binary_limit if binary_limit else manifest_limit
+        if engine_bin.is_file() and engine_bin.stat().st_size > 0:
+            with engine_bin.open("rb") as fh:
+                tail = b""
+                while chunk := fh.read(1024 * 1024):
+                    data = tail + chunk
+                    low = data.lower()
+                    if b"xe-lpg" in low or b"xe_lpg" in low:
+                        return _MuseWorkerCapability(effective_cap=0, xe_lpg=True)
+                    for marker, slots in _MUSE_MULTISLOT_MARKERS.items():
+                        if marker in data:
+                            observed_markers.add(slots)
+                    tail = data[-64:]
+    except OSError as exc:
+        return _MuseWorkerCapability(effective_cap=0, error=f"cannot inspect worker binary {engine_bin}: {exc}")
+
+    if len(observed_markers) > 1:
+        return _MuseWorkerCapability(
+            effective_cap=0,
+            conflict=f"worker binary {engine_bin} contains conflicting Muse slot markers {sorted(observed_markers)}",
+        )
+    if manifest.conflict:
+        return _MuseWorkerCapability(effective_cap=0, conflict=manifest.conflict)
+
+    observed_binary = next(iter(observed_markers), None)
+    if observed_binary is not None:
+        if manifest.worker_bool is False:
+            return _MuseWorkerCapability(
+                effective_cap=0,
+                observed_binary_cap=observed_binary,
+                conflict=f"manifest disables muse_multislot while worker binary advertises --slots 2..{observed_binary}",
+            )
+        if manifest.worker_declared_cap is not None and manifest.worker_declared_cap != observed_binary:
+            return _MuseWorkerCapability(
+                effective_cap=0,
+                observed_binary_cap=observed_binary,
+                manifest_declared_cap=manifest.worker_declared_cap,
+                conflict=(
+                    f"worker binary advertises --slots 2..{observed_binary} "
+                    f"but manifest declares {manifest.worker_declared_cap}"
+                ),
+            )
+        return _MuseWorkerCapability(
+            effective_cap=min(observed_binary, _MUSE_MULTISLOT_POLICY_CAP),
+            observed_binary_cap=observed_binary,
+            manifest_declared_cap=manifest.worker_declared_cap,
+        )
+
+    # No binary marker observed (e.g. legacy or test stub binary): rely on manifest if declared.
+    if manifest.worker_bool is False:
+        return _MuseWorkerCapability(effective_cap=0)
+    if manifest.worker_declared_cap is not None:
+        if manifest.worker_declared_cap < _MUSE_MULTISLOT_MIN_SLOTS:
+            return _MuseWorkerCapability(effective_cap=0, manifest_declared_cap=manifest.worker_declared_cap)
+        return _MuseWorkerCapability(
+            effective_cap=min(manifest.worker_declared_cap, _MUSE_MULTISLOT_POLICY_CAP),
+            manifest_declared_cap=manifest.worker_declared_cap,
+        )
+    if manifest.worker_bool is True:
+        # Boolean muse_multislot=true without an explicit integer only proves baseline Phase A (8 slots).
+        return _MuseWorkerCapability(
+            effective_cap=_MUSE_MULTISLOT_UNVERIFIED_SERVER_CAP,
+            manifest_declared_cap=_MUSE_MULTISLOT_UNVERIFIED_SERVER_CAP,
+        )
+    return _MuseWorkerCapability(effective_cap=0)
 
 
-def _server_supports_flag(server_py: Path, flag: str) -> bool:
-    if not server_py.is_file():
-        return False
-    try:
-        tree = ast.parse(server_py.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, UnicodeError):
-        return False
+def _server_supports_flag_ast(tree: ast.AST, flag: str) -> bool:
     # A worker command can mention the flag even when the server parser rejects it.
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
@@ -651,6 +827,316 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
             ):
                 return True
     return False
+
+
+def _muse_server_capability(server_py: Path, server_root: Path | None) -> _MuseServerCapability:
+    """Inspect the selected universal_server.py contract (validate_muse_args) and server manifest declarations.
+
+    Generic ``--slots`` help/argument text is NOT sufficient to verify Muse >8 slots: only the known
+    ``validate_muse_args`` slot-range contract or an explicit server manifest capability can confirm 9..16.
+    """
+    if not server_py.is_file():
+        return _MuseServerCapability(effective_cap=0, error=f"missing server script {server_py}")
+    try:
+        tree = ast.parse(server_py.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError) as exc:
+        return _MuseServerCapability(effective_cap=0, error=f"cannot inspect server script {server_py}: {exc}")
+
+    if not _server_supports_flag_ast(tree, "--slots"):
+        return _MuseServerCapability(effective_cap=1, observed_script_cap=1)
+
+    top_ints: dict[str, int] = {}
+    for stmt in tree.body:
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and isinstance(stmt.value, ast.Constant) and type(stmt.value.value) is int):
+            top_ints[stmt.targets[0].id] = stmt.value.value
+
+    def const_int(node: ast.AST) -> int | None:
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.Name):
+            return top_ints.get(node.id)
+        return None
+
+    observed_script: int | None = None
+    script_conflict: str | None = None
+    validate_fn = next(
+        (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "validate_muse_args"),
+        None,
+    )
+    if validate_fn is not None:
+        ast_bounds: set[int] = set()
+        msg_bounds: set[int] = set()
+        has_single_slot_guard = False
+        for node in ast.walk(validate_fn):
+            if isinstance(node, ast.Compare):
+                if (len(node.ops) == 2 and len(node.comparators) == 2
+                        and isinstance(node.comparators[0], ast.Name)
+                        and node.comparators[0].id == "slots"):
+                    lo = const_int(node.left)
+                    hi = const_int(node.comparators[1])
+                    if (isinstance(node.ops[0], ast.LtE) and isinstance(node.ops[1], ast.LtE)
+                            and lo == _MUSE_MULTISLOT_MIN_SLOTS and hi is not None):
+                        ast_bounds.add(hi)
+                    elif (isinstance(node.ops[0], ast.GtE) and isinstance(node.ops[1], ast.GtE)
+                            and hi == _MUSE_MULTISLOT_MIN_SLOTS and lo is not None):
+                        ast_bounds.add(lo)
+                elif (len(node.ops) == 1 and len(node.comparators) == 1
+                        and isinstance(node.left, ast.Name) and node.left.id == "slots"
+                        and isinstance(node.ops[0], (ast.NotEq, ast.Gt))
+                        and const_int(node.comparators[0]) == 1):
+                    has_single_slot_guard = True
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for m in _MUSE_SERVER_SLOTS_MSG_RE.finditer(node.value):
+                    msg_bounds.add(int(m.group(1)))
+                if "--slots 1" in node.value and not msg_bounds:
+                    has_single_slot_guard = True
+
+        if len(ast_bounds) > 1:
+            script_conflict = f"validate_muse_args declares conflicting slot upper bounds {sorted(ast_bounds)}"
+        elif ast_bounds:
+            bound = next(iter(ast_bounds))
+            if msg_bounds and msg_bounds != {bound}:
+                script_conflict = (
+                    f"validate_muse_args enforces 2..{bound} but error message advertises 2..{sorted(msg_bounds)}"
+                )
+            else:
+                observed_script = 1 if bound < _MUSE_MULTISLOT_MIN_SLOTS else bound
+        elif not msg_bounds and has_single_slot_guard:
+            observed_script = 1
+
+    if script_conflict:
+        return _MuseServerCapability(effective_cap=0, conflict=script_conflict)
+
+    manifest = _read_muse_manifest_capability(server_root)
+    if manifest.conflict:
+        return _MuseServerCapability(effective_cap=0, conflict=manifest.conflict)
+
+    if observed_script is not None:
+        if manifest.server_bool is False and observed_script >= _MUSE_MULTISLOT_MIN_SLOTS:
+            return _MuseServerCapability(
+                effective_cap=0,
+                observed_script_cap=observed_script,
+                conflict=(
+                    f"manifest disables server muse_multislot while {server_py} "
+                    f"validate_muse_args supports 1..{observed_script}"
+                ),
+            )
+        if manifest.server_declared_cap is not None and manifest.server_declared_cap != observed_script:
+            return _MuseServerCapability(
+                effective_cap=0,
+                observed_script_cap=observed_script,
+                manifest_declared_cap=manifest.server_declared_cap,
+                conflict=(
+                    f"server script {server_py} validate_muse_args supports 1..{observed_script} "
+                    f"but manifest declares {manifest.server_declared_cap}"
+                ),
+            )
+        return _MuseServerCapability(
+            effective_cap=min(observed_script, _MUSE_MULTISLOT_POLICY_CAP),
+            observed_script_cap=observed_script,
+            manifest_declared_cap=manifest.server_declared_cap,
+        )
+
+    # Server script accepts --slots but has no recognized validate_muse_args contract.
+    if manifest.server_bool is False:
+        return _MuseServerCapability(effective_cap=1)
+    if manifest.server_declared_cap is not None:
+        if manifest.server_declared_cap < _MUSE_MULTISLOT_MIN_SLOTS:
+            return _MuseServerCapability(effective_cap=1, manifest_declared_cap=manifest.server_declared_cap)
+        return _MuseServerCapability(
+            effective_cap=min(manifest.server_declared_cap, _MUSE_MULTISLOT_POLICY_CAP),
+            manifest_declared_cap=manifest.server_declared_cap,
+        )
+    # Fail closed above 8 on unverified/unknown server scripts: generic --slots alone never proves 9..16.
+    return _MuseServerCapability(
+        effective_cap=_MUSE_MULTISLOT_UNVERIFIED_SERVER_CAP,
+        unverified_above_8=True,
+    )
+
+
+def _muse_multislot_pair_capabilities(
+    engine_root: Path | None,
+) -> tuple[_MuseWorkerCapability, _MuseServerCapability, Path | None, Path | None]:
+    """Establish Muse multi-slot capabilities on the actual selected worker + server pair without downloading."""
+    if engine_root is None:
+        return _MuseWorkerCapability(effective_cap=0), _MuseServerCapability(effective_cap=0), None, None
+    engine_root = Path(engine_root)
+    engine_bin = universal_engine_binary(engine_root)
+    worker_root = _muse_worker_root(engine_root, engine_bin)
+    server_py = engine_root / "serve" / "universal_server.py"
+    return (
+        _muse_worker_capability(engine_bin, worker_root),
+        _muse_server_capability(server_py, engine_root),
+        engine_bin,
+        server_py,
+    )
+
+
+def _muse_multislot_limit(engine_root: Path | None) -> int:
+    """Confirmed Muse --slots ceiling for the selected worker + server pair (0 when unsupported or contradictory)."""
+    worker, server, _, _ = _muse_multislot_pair_capabilities(engine_root)
+    if worker.xe_lpg or worker.conflict or worker.error or server.conflict or server.error:
+        return 0
+    if worker.effective_cap < _MUSE_MULTISLOT_MIN_SLOTS or server.effective_cap < _MUSE_MULTISLOT_MIN_SLOTS:
+        return 0
+    return min(worker.effective_cap, server.effective_cap, _MUSE_MULTISLOT_POLICY_CAP)
+
+
+def _validate_muse_multislot_pair(engine_root: Path | None, requested_slots: int) -> None:
+    """Fail before startup if the selected Muse worker or server cannot confirm requested_slots (>1)."""
+    legacy_err = "Architecture 'muse-glimmer' requires --slots 1; use --replicas for concurrent requests."
+    worker, server, engine_bin, server_py = _muse_multislot_pair_capabilities(engine_root)
+    if engine_root is None or worker.xe_lpg:
+        raise ValueError(legacy_err)
+    if worker.conflict:
+        raise ValueError(
+            f"Contradictory Muse Glimmer worker/manifest multi-slot declarations ({worker.conflict}). "
+            f"Select a matching Arcane bundle with consistent worker binary and manifest. {BUNDLE_UPGRADE}"
+        )
+    if worker.error:
+        raise ValueError(
+            f"Cannot verify Muse Glimmer worker multi-slot support ({worker.error}). "
+            f"Select a matching Arcane bundle. {BUNDLE_UPGRADE}"
+        )
+    if worker.effective_cap < _MUSE_MULTISLOT_MIN_SLOTS:
+        raise ValueError(legacy_err)
+    if server.conflict:
+        raise ValueError(
+            f"Contradictory Muse Glimmer server/manifest multi-slot declarations ({server.conflict}). "
+            f"Select a matching Arcane bundle with consistent universal_server.py and manifest. {BUNDLE_UPGRADE}"
+        )
+    if server.error:
+        raise ValueError(
+            f"Cannot verify Muse Glimmer server multi-slot support ({server.error}). "
+            f"Select a matching Arcane bundle. {BUNDLE_UPGRADE}"
+        )
+    if server.effective_cap < _MUSE_MULTISLOT_MIN_SLOTS:
+        raise ValueError(
+            f"Selected Arcane server ({server_py}) only supports Muse Glimmer --slots 1 "
+            f"(got {requested_slots}; worker supports 1..{worker.effective_cap}). "
+            f"Select a matching Arcane bundle with both worker and universal_server.py supporting "
+            f"--slots {requested_slots}, or use --replicas for concurrent requests. {BUNDLE_UPGRADE}"
+        )
+    # Check the tighter ceiling first so errors never overstate what the selected pair can actually run.
+    if server.effective_cap < worker.effective_cap and requested_slots > server.effective_cap:
+        if server.unverified_above_8:
+            raise ValueError(
+                f"Selected Arcane server ({server_py}) has unverified Muse Glimmer support above "
+                f"--slots {server.effective_cap} (got {requested_slots}; worker supports 1..{worker.effective_cap}). "
+                f"Select a matching Arcane bundle where universal_server.py confirms --slots 2..16, "
+                f"or use --slots <= {server.effective_cap} / --replicas. {BUNDLE_UPGRADE}"
+            )
+        raise ValueError(
+            f"Selected Arcane server ({server_py}) supports Muse Glimmer --slots 1..{server.effective_cap} "
+            f"(got {requested_slots}; worker supports 1..{worker.effective_cap}). "
+            f"Select a matching Arcane bundle with both worker and universal_server.py supporting "
+            f"--slots {requested_slots}, or use --replicas for concurrent requests. {BUNDLE_UPGRADE}"
+        )
+    if requested_slots > worker.effective_cap:
+        raise ValueError(
+            f"This Muse Glimmer worker ({engine_bin}) supports --slots 1..{worker.effective_cap} "
+            f"(got {requested_slots}); select a matching Arcane bundle (both worker and universal_server.py) "
+            f"or use --replicas for concurrent requests. {BUNDLE_UPGRADE}"
+        )
+    if requested_slots > server.effective_cap:
+        if server.unverified_above_8:
+            raise ValueError(
+                f"Selected Arcane server ({server_py}) has unverified Muse Glimmer support above "
+                f"--slots {server.effective_cap} (got {requested_slots}; worker supports 1..{worker.effective_cap}). "
+                f"Select a matching Arcane bundle where universal_server.py confirms --slots 2..16, "
+                f"or use --slots <= {server.effective_cap} / --replicas. {BUNDLE_UPGRADE}"
+            )
+        raise ValueError(
+            f"Selected Arcane server ({server_py}) supports Muse Glimmer --slots 1..{server.effective_cap} "
+            f"(got {requested_slots}; worker supports 1..{worker.effective_cap}). "
+            f"Select a matching Arcane bundle with both worker and universal_server.py supporting "
+            f"--slots {requested_slots}, or use --replicas for concurrent requests. {BUNDLE_UPGRADE}"
+        )
+
+
+def _extract_str_choices(node: ast.AST, top_assigns: dict[str, ast.AST]) -> frozenset[str] | None:
+    if isinstance(node, ast.Name) and node.id in top_assigns:
+        node = top_assigns[node.id]
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        vals = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        if len(vals) == len(node.elts):
+            return frozenset(vals)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _extract_str_choices(node.left, top_assigns)
+        right = _extract_str_choices(node.right, top_assigns)
+        if left is not None and right is not None:
+            return left | right
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("tuple", "list", "set", "frozenset") and len(node.args) == 1:
+        return _extract_str_choices(node.args[0], top_assigns)
+    return None
+
+
+def _server_supported_tool_dialects_ast(tree: ast.AST) -> tuple[bool, frozenset[str] | None]:
+    """Inspect universal_server.py AST for --tool-dialect flag presence and its declared choices (#684).
+
+    Returns (flag_present, declared_choices). declared_choices is a frozenset of exact strings when
+    choices= is statically resolvable on add_argument('--tool-dialect', ...), or None for a legacy
+    flag-only wrapper without explicit choices.
+    """
+    top_assigns: dict[str, ast.AST] = {}
+    if isinstance(tree, ast.Module):
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        top_assigns[tgt.id] = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                top_assigns[stmt.target.id] = stmt.value
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            options = {arg.value for arg in node.args
+                       if isinstance(arg, ast.Constant) and isinstance(arg.value, str)}
+            if "--tool-dialect" in options:
+                for kw in node.keywords:
+                    if kw.arg == "choices":
+                        return True, _extract_str_choices(kw.value, top_assigns)
+                return True, None
+    return False, None
+
+
+def _server_supports_tool_dialect(server_py: Path, dialect: str) -> tuple[bool, str | None]:
+    """Verify the selected universal_server.py actually supports the requested --tool-dialect value (#684)."""
+    if not server_py.is_file():
+        return False, f"Installed Arcane bundle does not support --tool-dialect. {BUNDLE_UPGRADE}"
+    try:
+        tree = ast.parse(server_py.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError):
+        return False, f"Installed Arcane bundle does not support --tool-dialect. {BUNDLE_UPGRADE}"
+    flag_present, choices = _server_supported_tool_dialects_ast(tree)
+    if not flag_present:
+        return False, f"Installed Arcane bundle does not support --tool-dialect. {BUNDLE_UPGRADE}"
+    if choices is not None:
+        if dialect in choices:
+            return True, None
+        supported = ", ".join(sorted(choices))
+        return False, (
+            f"Installed Arcane bundle supports --tool-dialect but does not support {dialect!r} "
+            f"(supported: {supported}). {BUNDLE_UPGRADE}"
+        )
+    # Legacy flag-only wrapper (no explicit choices=): never claim support for newer native dialects.
+    if dialect in _LEGACY_FLAG_ONLY_TOOL_DIALECTS:
+        return True, None
+    return False, (
+        f"Installed Arcane bundle declares --tool-dialect without explicit choices and cannot be verified "
+        f"for native dialect {dialect!r}. {BUNDLE_UPGRADE}"
+    )
+
+
+def _server_supports_flag(server_py: Path, flag: str) -> bool:
+    if not server_py.is_file():
+        return False
+    try:
+        tree = ast.parse(server_py.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError):
+        return False
+    return _server_supports_flag_ast(tree, flag)
 
 
 def _preflight_universal_bundle(
@@ -822,6 +1308,224 @@ def _deepseek41_server_supports_fp4(server_py: Path) -> bool:
         return "deepseek41 --kv fp4" in server_py.read_text(encoding="utf-8")
     except OSError:
         return False
+
+
+def _read_deepseek41_manifest_max_slots(engine_dir: Path | None) -> tuple[int | None, int | None]:
+    """Optional explicit DeepSeek-V4.1 multi-slot caps from manifest.json (can only tighten, never inflate)."""
+    if engine_dir is None:
+        return None, None
+    manifest_path = Path(engine_dir) / "manifest.json"
+    if not manifest_path.is_file():
+        return None, None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    backends = data.get("backends")
+    uni = backends.get("arcane-universal") if isinstance(backends, dict) else None
+    sources = [s for s in (uni, data) if isinstance(s, dict)]
+
+    def pick_int(*keys: str) -> int | None:
+        for src in sources:
+            for key in keys:
+                if key in src:
+                    val = src[key]
+                    if type(val) is int and val >= 1:
+                        return val
+                    return 1  # invalid/false declaration fails closed
+        return None
+
+    shared = pick_int("deepseek41_max_slots")
+    worker_cap = pick_int("worker_deepseek41_max_slots", "engine_deepseek41_max_slots")
+    server_cap = pick_int("server_deepseek41_max_slots")
+    if shared is not None:
+        worker_cap = shared if worker_cap is None else min(worker_cap, shared)
+        server_cap = shared if server_cap is None else min(server_cap, shared)
+    return worker_cap, server_cap
+
+
+def _deepseek41_engine_max_slots(engine_bin: Path, engine_dir: Path | None = None) -> int:
+    """Probe the selected engine binary for native DeepSeek-V4.1 multi-slot support (fail closed to 1).
+
+    Never infers native support from manifest.json or universal_server.py alone: binary markers are required,
+    while manifest.json can only tighten the cap.
+    """
+    try:
+        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
+            return 1
+        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            has_w64 = image.find(b"B70_DSV41_WIDE64") >= 0
+            has_w32 = (
+                has_w64
+                or image.find(b"DeepSeek41: --slots must be in") >= 0
+                or image.find(b"deepseek41 supports --slots") >= 0
+            )
+    except (OSError, ValueError):
+        return 1
+    bin_cap = DEEPSEEK41_CLI_MAX_SLOTS if has_w64 else (32 if has_w32 else 1)
+    manifest_worker, _ = _read_deepseek41_manifest_max_slots(engine_dir)
+    if manifest_worker is not None:
+        return min(bin_cap, manifest_worker)
+    return bin_cap
+
+
+def _deepseek41_server_max_slots(server_py: Path, engine_dir: Path | None = None) -> int:
+    """Inspect the selected universal_server.py AST for DeepSeek-V4.1 multi-slot support (fail closed to 1)."""
+    if not server_py.is_file():
+        return 1
+    try:
+        source = server_py.read_text(encoding="utf-8")
+        if not source.strip():
+            return 1
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, UnicodeError):
+        return 1
+    if not _server_supports_flag_ast(tree, "--slots"):
+        return 1
+    has_validator = any(
+        isinstance(n, ast.FunctionDef) and n.name == "validate_deepseek41_args" for n in ast.walk(tree)
+    )
+    if not has_validator:
+        return 1
+    declared: int | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            targets = stmt.targets
+            val_node = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets = [stmt.target]
+            val_node = stmt.value
+        else:
+            continue
+        for tgt in targets:
+            if isinstance(tgt, ast.Name) and tgt.id == "DEEPSEEK41_MAX_SLOTS":
+                if isinstance(val_node, ast.Constant) and type(val_node.value) is int:
+                    declared = val_node.value
+    if declared is None or declared < 2:
+        return 1
+    srv_cap = declared
+    if srv_cap > 32 and "B70_DSV41_WIDE64" not in source:
+        srv_cap = 32
+    _, manifest_server = _read_deepseek41_manifest_max_slots(engine_dir)
+    if manifest_server is not None:
+        srv_cap = min(srv_cap, manifest_server)
+    return max(1, srv_cap)
+
+
+def _dsv41_fp4_slab_bytes(rows: int) -> int:
+    """Exact Fp4SlabLayout(rows).total_bytes from xe2_dsv41_kv_fp4.hpp."""
+    def align64(x: int) -> int:
+        return (x + 63) & ~63
+    comp_scale_off = align64(rows * 256)
+    idx_data_off = align64(comp_scale_off + rows * 32)
+    idx_scale_off = align64(idx_data_off + rows * 64)
+    return idx_scale_off + rows * 4
+
+
+def _dsv41_source_cache_bytes(ctx: int, ratio: int, kv: str) -> int:
+    rows = (ctx + ratio - 1) // ratio
+    row_bytes = _dsv41_fp4_slab_bytes(rows) if kv == "fp4" else rows * _DSV41_COMP_ROW_HALFS * 2
+    pending = 2 * _DSV41_HEAD_DIM * 4 if ratio == 2 else 0
+    return row_bytes + pending
+
+
+def _dsv41_wide_kv_rank_bytes(ctx: int, slots: int, kv: str, n_ranks: int) -> list[int]:
+    """Per-rank DeepSeek-V4.1 KV cache bytes (SWA rings + compressed KV sources + source-20 mirror) for `slots`."""
+    ring_bytes = _DSV41_SWA_WINDOW * _DSV41_HEAD_DIM * 2
+    if n_ranks == DEEPSEEK41_EP_CARDS:
+        per_slot = [0] * DEEPSEEK41_EP_CARDS
+        source_ratio = dict(zip(_DSV41_KV_SOURCES, _DSV41_KV_SOURCE_RATIOS))
+        for il, owner in enumerate(_DSV41_BLOCK_OWNER):
+            per_slot[owner] += ring_bytes
+            if il in source_ratio:
+                per_slot[owner] += _dsv41_source_cache_bytes(ctx, source_ratio[il], kv)
+        mirror_bytes = _dsv41_source_cache_bytes(ctx, source_ratio[20], kv)
+        for r in _DSV41_MIRROR_RANKS:
+            per_slot[r] += mirror_bytes
+        return [b * slots for b in per_slot]
+    # Non-EP6 topologies: conservative per-rank lower bound covering owned rings + at least one KV source.
+    blocks_per_rank = (40 + max(1, n_ranks) - 1) // max(1, n_ranks)
+    src_bytes = _dsv41_source_cache_bytes(ctx, 1, kv)
+    per_slot_worst = blocks_per_rank * ring_bytes + src_bytes
+    return [per_slot_worst * slots for _ in range(max(1, n_ranks))]
+
+
+def _selected_rank_hard_budgets_gib(ranks: int, cards: Sequence[int] | None = None) -> list[float]:
+    """Per-rank hard VRAM budgets (GiB) honoring B70_DSV41_VRAM_CAP_MIB / B70_VRAM_CAP_MIB."""
+    by_index: dict[int, Any] = {}
+    try:
+        by_index = {g.index: g for g in detect_intel_gpus()}
+    except Exception:
+        by_index = {}
+    fallback = GPU_PROFILES["b70"].hard_vram_gib()
+    budgets: list[float] = []
+    ram_avail: float | None = None
+    for r in range(max(0, ranks)):
+        idx = cards[r] if cards is not None and r < len(cards) else r
+        gpu = by_index.get(idx)
+        if gpu is None:
+            budgets.append(fallback)
+            continue
+        try:
+            if gpu.profile.shared_memory:
+                if ram_avail is None:
+                    ram_avail = read_mem_gib()[1]
+                budgets.append(float(gpu.hard_vram_gib(ram_avail)))
+            else:
+                budgets.append(float(gpu.hard_vram_gib(0.0)))
+        except Exception:
+            budgets.append(fallback)
+    caps_mib = _resolve_vram_caps_mib(ranks, deepseek=True)["caps"]
+    if caps_mib is not None:
+        budgets = [
+            min(b, max(0.0, m / 1024.0 - HARD_VRAM_RESERVE_GIB))
+            for b, m in zip(budgets, caps_mib)
+        ]
+    return budgets
+
+
+def _check_dsv41_multislot_vram_budget(
+    entry: ModelEntry, opts: LaunchOptions, cards: list[int], eff_ctx: int, eff_slots: int, kv_value: str,
+    weights: int | None, weight_shards: list[Path],
+) -> None:
+    """Fail cleanly before model load when requested multi-slot DeepSeek KV (+ resident weights) exceeds per-rank VRAM."""
+    n = len(cards)
+    hard_gib = _selected_rank_hard_budgets_gib(n, cards)
+    kv_ranks = _dsv41_wide_kv_rank_bytes(eff_ctx, eff_slots, kv_value, n)
+    offload_active = (
+        n < DEEPSEEK41_EP_CARDS or opts.embed_host or opts.moe_host_gb is not None
+        or os.environ.get("B70_DSV41_TIER0_MAX_MIB", "").strip() not in ("", "0")
+    )
+    weight_ranks = [0] * n
+    if n == DEEPSEEK41_EP_CARDS and not offload_active:
+        parsed_ranks: list[int] | None = None
+        if weight_shards:
+            try:
+                parsed_ranks = _dsv41_target_rank_bytes(weight_shards)
+            except (OSError, ValueError, KeyError, struct.error):
+                parsed_ranks = None
+        if parsed_ranks is not None:
+            weight_ranks = parsed_ranks
+        elif weights:
+            per_rank_w = (weights + n - 1) // n
+            weight_ranks = [per_rank_w] * n
+    needed = [w + k for w, k in zip(weight_ranks, kv_ranks)]
+    hard_bytes = [int(b * _GIB) for b in hard_gib]
+    worst = max(range(n), key=lambda r: (needed[r] - hard_bytes[r], needed[r], r))
+    if needed[worst] > hard_bytes[worst]:
+        kv_hint = (
+            " or pass --kv fp4 with --quality balanced|speed"
+            if kv_value != "fp4" else ""
+        )
+        raise ValueError(
+            f"DeepSeek-V4.1-Flash (deepseek41) --slots {eff_slots} at --ctx {eff_ctx} (--kv {kv_value}) exceeds "
+            f"per-rank VRAM budget on rank {worst} (card {cards[worst]}): estimated "
+            f"{needed[worst] / _GIB:.2f} GiB (weights {weight_ranks[worst] / _GIB:.2f} GiB + "
+            f"KV {kv_ranks[worst] / _GIB:.2f} GiB) > {hard_gib[worst]:.2f} GiB hard per-rank budget. "
+            f"Reduce --slots or --ctx{kv_hint}."
+        )
 
 
 def _deepseek41_server_supports_ep(server_py: Path, ep_cards: int) -> bool:
@@ -1152,8 +1856,14 @@ def serving_flags(entry: ModelEntry, opts: LaunchOptions) -> list[str]:
     if vhelper and opts.use_vision is not True and urlsplit(vhelper).scheme not in ("http", "https"):
         if "--vision-helper-card" not in check_flags:
             check_flags.append("--vision-helper-card")
+    server_py = bundle / "serve" / "universal_server.py"
     for flag in check_flags:
-        if not _server_supports_flag(bundle / "serve" / "universal_server.py", flag):
+        if flag == "--tool-dialect":
+            ok, err = _server_supports_tool_dialect(server_py, opts.tool_dialect)
+            if not ok:
+                raise ValueError(err)
+            continue
+        if not _server_supports_flag(server_py, flag):
             raise ValueError(f"Installed Arcane bundle does not support {flag}. {BUNDLE_UPGRADE}")
     for name, option in check_files.items():
         if not (bundle / "serve" / name).is_file():
@@ -1863,14 +2573,7 @@ class B70UniversalAdapter:
             raise ValueError(f"Invalid --slots {opts.slots}; expected 1..32")
         single_slot = arch_low in B70_UNIVERSAL_LFM_ARCHS or arch_low == "muse-glimmer"
         if arch_low == "muse-glimmer" and opts.slots not in (None, 1):
-            legacy_err = f"Architecture '{arch_low}' requires --slots 1; use --replicas for concurrent requests."
-            most_slots = _muse_multislot_limit(find_installed_universal_engine())
-            if not most_slots:
-                raise ValueError(legacy_err)
-            if not 2 <= opts.slots <= most_slots:
-                raise ValueError(
-                    f"This Muse Glimmer worker supports --slots 1..{most_slots} (got {opts.slots}); use --replicas for concurrent requests."
-                )
+            _validate_muse_multislot_pair(find_installed_universal_engine(), opts.slots)
             if opts.gpus is not None and opts.gpus != 1:
                 raise ValueError("Muse Glimmer --slots > 1 requires 1 card per replica")
             if draft_path is not None:
@@ -2367,9 +3070,47 @@ class B70UniversalAdapter:
                                  "omit --spec or pass --spec 0 / --no-drafter")
         if spec == 0 and draft_override is not None:
             raise ValueError("--spec 0 runs the plain target but --draft names a DSpark drafter; pass only one")
-        if opts.profile == "concurrent" or opts.slots not in (None, 1) or opts.replicas != 1 or opts.replica_cards:
-            raise ValueError(f"{name} runs one sequence on one expert-parallel engine: use --profile single "
-                             "or long-ctx with --slots 1 and no --replicas/--replica-cards")
+        if opts.replicas != 1 or opts.replica_cards:
+            raise ValueError(
+                f"{name} runs on one expert-parallel engine (no --replicas/--replica-cards; "
+                "one sequence per extra replica is not supported via replicas — use --slots 2..64 on a Wave-32+ bundle)."
+            )
+        if opts.slots is not None and (type(opts.slots) is not int or opts.slots < 1):
+            raise ValueError(f"Invalid --slots {opts.slots!r}; expected 1..{DEEPSEEK41_CLI_MAX_SLOTS}")
+        if opts.slots is not None:
+            eff_slots = opts.slots
+        elif opts.profile == "concurrent":
+            if type(opts.concurrency) is not int or opts.concurrency < 1:
+                raise ValueError(f"Invalid --concurrency {opts.concurrency!r}; expected 1..{DEEPSEEK41_CLI_MAX_SLOTS}")
+            eff_slots = opts.concurrency
+        else:
+            eff_slots = 1
+        if eff_slots > DEEPSEEK41_CLI_MAX_SLOTS:
+            raise ValueError(
+                f"{name} managed CLI supports --slots 1..{DEEPSEEK41_CLI_MAX_SLOTS} (got {eff_slots}); "
+                f">{DEEPSEEK41_CLI_MAX_SLOTS} is not supported."
+            )
+        if eff_slots > 32 and os.environ.get("B70_DSV41_WIDE64") == "0":
+            raise ValueError(
+                f"{name} supports --slots 1..32 when B70_DSV41_WIDE64=0 (got {eff_slots}); "
+                "unset B70_DSV41_WIDE64 or use --slots <= 32."
+            )
+        if eff_slots > 1:
+            if use_lookup:
+                raise ValueError(
+                    f"{name} --lookup requires --slots 1 (got --slots {eff_slots}, --lookup {opts.lookup}); "
+                    "omit --lookup or pass --lookup 0 for multi-slot serving."
+                )
+            if draft_override is not None:
+                raise ValueError(
+                    f"{name} --draft (DSpark) requires --slots 1 (got --slots {eff_slots}); "
+                    "omit --draft for multi-slot plain-target serving."
+                )
+            if spec is not None and spec > 0:
+                raise ValueError(
+                    f"{name} --spec {spec} (DSpark) requires --slots 1 (got --slots {eff_slots}); "
+                    "omit --spec or pass --spec 0 / --no-drafter for multi-slot serving."
+                )
         if opts.use_vision is True:
             raise ValueError(f"--vision is not supported for {name} on b70_engine (text-only); use --vision-helper")
         cards = self._deepseek41_cards(opts, free_cards)
@@ -2388,12 +3129,40 @@ class B70UniversalAdapter:
                 ple_path = str(cand_ple.parent.resolve() / cand_ple.name)
             else:
                 ple_path = find_dsv41_engram_ple(model_path)
-        weights = _weight_bytes(entry, [], ple_path=ple_path)
+        weight_shards: list[Path] = []
+        weights = _weight_bytes(entry, [], shards_out=weight_shards, ple_path=ple_path)
 
         engine_dir = _universal_bundle(entry, opts)
         server_py = engine_dir / "serve" / "universal_server.py"
         engine_bin = universal_engine_binary(engine_dir)
         on_card = engine_dir / "scripts" / "on-card.sh"
+
+        if eff_slots > 1:
+            eng_slots = _deepseek41_engine_max_slots(engine_bin, engine_dir)
+            srv_slots = _deepseek41_server_max_slots(server_py, engine_dir)
+            if eff_slots > eng_slots or eff_slots > srv_slots:
+                if eng_slots == 1 and srv_slots == 1:
+                    raise ValueError(
+                        f"Selected Arcane bundle (engine {engine_bin} and server {server_py}) supports only "
+                        f"one sequence (--slots 1) for {name} (got {eff_slots}; the DeepSeek-V4.1 family supports "
+                        f"up to {DEEPSEEK41_CLI_MAX_SLOTS} slots on a Wave-32+ bundle). {BUNDLE_UPGRADE}"
+                    )
+                if eff_slots > eng_slots and eff_slots > srv_slots:
+                    raise ValueError(
+                        f"Selected Arcane bundle (engine {engine_bin}: max {eng_slots} slots; server {server_py}: "
+                        f"max {srv_slots} slots) cannot run {name} with --slots {eff_slots} (family supports up to "
+                        f"{DEEPSEEK41_CLI_MAX_SLOTS} slots on a Wave-32+ bundle). {BUNDLE_UPGRADE}"
+                    )
+                if eff_slots > eng_slots:
+                    raise ValueError(
+                        f"Selected Arcane engine ({engine_bin}) supports at most {eng_slots} slot(s) for {name} "
+                        f"(got {eff_slots}; server {server_py} advertises up to {srv_slots}, never inferring native "
+                        f"support from wrapper alone). {BUNDLE_UPGRADE}"
+                    )
+                raise ValueError(
+                    f"Selected Arcane server ({server_py}) supports at most {srv_slots} slot(s) for {name} "
+                    f"(got {eff_slots}; engine {engine_bin} supports up to {eng_slots}). {BUNDLE_UPGRADE}"
+                )
 
         if len(cards) != DEEPSEEK41_EP_CARDS and not _deepseek41_engine_supports_multi_ep(engine_bin):
             raise ValueError("The bundled engine predates deepseek41 multi-card (EP != 6) support. "
@@ -2488,12 +3257,33 @@ class B70UniversalAdapter:
             if not _deepseek41_server_supports_fp4(server_py):
                 raise ValueError("the installed universal_server.py predates deepseek41 --kv fp4 (Wave-31)")
 
-        default_ctx = {"single": 8192, "long-ctx": 32768}[opts.profile]
-        eff_ctx = opts.ctx or default_ctx
+        if opts.profile == "concurrent":
+            eff_ctx = opts.ctx if opts.ctx is not None else opts.ctx_per_session
+        else:
+            default_ctx = {"single": 8192, "long-ctx": 32768}[opts.profile]
+            eff_ctx = opts.ctx or default_ctx
+        if eff_slots > 1:
+            _check_dsv41_multislot_vram_budget(
+                entry, opts, cards, eff_ctx, eff_slots, kv_value, weights, weight_shards
+            )
 
         # DSpark: an explicit --draft wins; otherwise the dspark-*.gguf beside the model or one folder up.
+        # Multi-slot DeepSeek-V4.1 runs the plain target (explicit --draft/--spec > 0 already rejected above).
         draft_path: str | None = None
-        if draft_override is not None:
+        if eff_slots > 1:
+            if opts.use_drafter and spec != 0:
+                auto_dspark = (
+                    entry.drafter_path
+                    if (entry.drafter_path and "dspark" in Path(entry.drafter_path).name.lower()
+                        and Path(entry.drafter_path).is_file())
+                    else find_dspark_drafter(model_path)
+                )
+                if auto_dspark:
+                    warnings.append(
+                        f"Multi-slot DeepSeek-V4.1 (--slots {eff_slots}) runs the plain target "
+                        "(auto-DSpark disabled; DSpark requires --slots 1)."
+                    )
+        elif draft_override is not None:
             draft_path = draft_override
         elif not use_lookup and opts.use_drafter and spec != 0:
             if entry.drafter_path and "dspark" in Path(entry.drafter_path).name.lower() \
@@ -2548,6 +3338,8 @@ class B70UniversalAdapter:
         ]
         if has_mode:
             cmd.extend(["--mode", effective_quality])
+        if eff_slots > 1:
+            cmd.extend(["--slots", str(eff_slots)])
         cmd.extend(offload_flags)
         if ple_path is not None:
             if not _server_supports_flag(server_py, "--ple"):
@@ -2591,6 +3383,8 @@ class B70UniversalAdapter:
                               f"{n}xB70 EP={n}")
         extra = (f", lookup={opts.lookup}" if use_lookup
                  else (f", draft={Path(draft_path).name}, spec={eff_spec}" if draft_path else ""))
+        if eff_slots > 1:
+            extra = f", slots={eff_slots}" + extra
         if ple_path is not None:
             extra += f", ple={Path(ple_path).name}"
         topology = (f"{n}xB70 Xe2 native (cards {','.join(map(str, cards))}, EP={n}, {entry.architecture}, kv={kv_value}"
@@ -2611,7 +3405,7 @@ class B70UniversalAdapter:
             cards=cards,
             topology_label=topology,
             ctx=eff_ctx,
-            concurrency=1,
+            concurrency=eff_slots,
             host=opts.host,
             port=opts.port,
             command=cmd,
@@ -3819,6 +4613,17 @@ def _confirm_worker_health(handle: WorkerHandle, data: dict[str, Any]) -> None:
             f"Worker on {handle.base_url()} activated prompt lookup (depth={obs_depth!r}) "
             "despite explicit --lookup 0."
         )
+    if "--slots" in cmd and "deepseek41" in handle.plan.topology_label.lower():
+        idx = cmd.index("--slots")
+        if idx + 1 < len(cmd):
+            req_slots = int(cmd[idx + 1])
+            obs_slots = data.get("slots") if type(data.get("slots")) is int else None
+            if req_slots > 1 and obs_slots != req_slots:
+                raise RuntimeError(
+                    f"Worker on {handle.base_url()} did not confirm --slots {req_slots} (/health reported "
+                    f"slots={obs_slots!r}); use a matching Wave-32+ b70_engine and universal_server.py pair "
+                    "or run with --slots 1."
+                )
     if obs_kind is not None:
         confirmed_lbl: str | None = None
         if obs_kind == "lookup" and obs_depth:

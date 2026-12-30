@@ -25,6 +25,7 @@
 #include <string>
 #include <system_error>
 #include <vector>
+#include "prof_timeline.hpp"
 
 namespace b70 {
 
@@ -158,6 +159,7 @@ uint32_t apply_vram_cap_from_env(Device& d, size_t rank, size_t n_ranks, const c
 #include <thread>
 #include <utility>
 #include <vector>
+#include "prof_timeline.hpp"
 
 namespace b70 {
 
@@ -179,23 +181,13 @@ struct ProfAccum {
         bool detail_only = false; // own row only: not in busy / tp_sync / span / gaps (a span row already covers it)
         bool is_span = false;     // elapsed barrier interval: tracked separately from kernel events / launch counts
     };
-    struct Row {
-        double ms = 0.0;
-        double bytes = 0.0;
-        long launches = 0;
-    };
+    using Row = prof::Row;
     struct HostRow {
         double ms = 0.0;
         long calls = 0;
     };
-    struct SpanRow {
-        double ms = 0.0;
-        long count = 0;
-    };
-    struct GapRow {
-        double ms = 0.0;
-        long count = 0;
-    };
+    using SpanRow = prof::SpanRow;
+    using GapRow = prof::GapRow;
 
     bool on = false;
     std::string tag;
@@ -207,6 +199,8 @@ struct ProfAccum {
     double busy_ms = 0.0;
     double sync_ms = 0.0;
     double span_ms = 0.0;
+    double unclassified_span_ms = 0.0;
+    double uncovered_gap_ms = 0.0;
     double wall_ms = 0.0;
     long steps = 0;
     long total_tokens = 0;
@@ -226,6 +220,8 @@ struct ProfAccum {
         busy_ms = 0.0;
         sync_ms = 0.0;
         span_ms = 0.0;
+        unclassified_span_ms = 0.0;
+        uncovered_gap_ms = 0.0;
         wall_ms = 0.0;
         steps = 0;
         total_tokens = 0;
@@ -271,11 +267,8 @@ struct ProfAccum {
         total_tokens += step_tokens;
         if (pending.empty()) return;
 
-        uint64_t first = UINT64_MAX;
-        uint64_t last = 0;
-        uint64_t prev_end = 0;
-        const char* prev_lbl = nullptr;
-
+        std::vector<prof::TimelineSample> samples;
+        samples.reserve(pending.size());
         for (auto& rec : pending) {
             uint64_t a = 0, b = 0;
             try {
@@ -288,46 +281,17 @@ struct ProfAccum {
             } catch (...) {
                 continue;
             }
-            if (b < a) b = a;
-            double dms = static_cast<double>(b - a) * 1e-6;
-            if (rec.is_span) {
-                auto& sr = span_rows[rec.label];
-                sr.ms += dms;
-                sr.count++;
-                continue;
-            }
-            auto& r = rows[rec.label];
-            r.ms += dms;
-            r.bytes += rec.bytes;
-            r.launches++;
-            if (rec.detail_only) continue;
-            if (rec.count_in_busy) {
-                busy_ms += dms;
-            } else {
-                sync_ms += dms;
-            }
-
-            if (b > a) {
-                if (a < first) first = a;
-                if (b > last) last = b;
-                if (prev_lbl && a > prev_end) {
-                    double gap_ms = static_cast<double>(a - prev_end) * 1e-6;
-                    if (gap_ms > 0.0005) {
-                        std::string k = std::string(prev_lbl) + " -> " + rec.label;
-                        auto& g = gap_rows[k];
-                        g.ms += gap_ms;
-                        g.count++;
-                    }
-                }
-                if (b > prev_end) {
-                    prev_end = b;
-                    prev_lbl = rec.label;
-                }
-            }
+            if (b < a) continue;
+            samples.push_back(prof::TimelineSample{
+                rec.label, a, b, rec.bytes, rec.count_in_busy, rec.detail_only, rec.is_span, true
+            });
         }
-        if (last > first && first != UINT64_MAX) {
-            span_ms += static_cast<double>(last - first) * 1e-6;
-        }
+        const prof::StepFoldResult folded = prof::fold_step_timeline(samples, rows, span_rows, gap_rows);
+        busy_ms += folded.busy_ms;
+        sync_ms += folded.sync_ms;
+        span_ms += folded.span_ms;
+        unclassified_span_ms += folded.unclassified_span_ms;
+        uncovered_gap_ms += folded.uncovered_gap_ms;
         pending.clear();
     }
 
@@ -345,22 +309,38 @@ struct ProfAccum {
         });
 
         const double span_minus_busy = std::max(0.0, span_ms - busy_ms);
-        const double idle_non_sync = std::max(0.0, span_ms - busy_ms - sync_ms);
+        const double idle_non_sync = uncovered_gap_ms;
         const double host_out_ms = std::max(0.0, wall_ms - span_ms);
 
-        std::fprintf(
-            f,
-            "\n[B70_PROF:%s] steps=%ld tokens=%ld (%.2f tok/step) | "
-            "wall=%.3f ms/step (%.3f ms/tok) | gpu_span=%.3f ms/step | gpu_busy=%.3f ms/step (%.1f%% of span) | "
-            "span-busy=%.3f ms/step (tp_sync=%.3f + idle_gaps=%.3f) | host_outside_gpu=%.3f ms/step | launches=%.1f/step\n",
-            tag.c_str(), steps, total_tokens, toks_per_step,
-            wall_ms * inv_s, wall_ms * inv_t,
-            span_ms * inv_s, busy_ms * inv_s,
-            span_ms > 0.0 ? (100.0 * busy_ms / span_ms) : 0.0,
-            span_minus_busy * inv_s, sync_ms * inv_s, idle_non_sync * inv_s,
-            host_out_ms * inv_s,
-            static_cast<double>(total_launches) * inv_s
-        );
+        if (!span_rows.empty() || unclassified_span_ms > 0.0) {
+            std::fprintf(
+                f,
+                "\n[B70_PROF:%s] steps=%ld tokens=%ld (%.2f tok/step) | "
+                "wall=%.3f ms/step (%.3f ms/tok) | gpu_span=%.3f ms/step | gpu_busy=%.3f ms/step (%.1f%% of span) | "
+                "span-busy=%.3f ms/step (tp_sync=%.3f + unclassified_span=%.3f + idle_gaps=%.3f) | host_outside_gpu=%.3f ms/step | launches=%.1f/step\n",
+                tag.c_str(), steps, total_tokens, toks_per_step,
+                wall_ms * inv_s, wall_ms * inv_t,
+                span_ms * inv_s, busy_ms * inv_s,
+                span_ms > 0.0 ? (100.0 * busy_ms / span_ms) : 0.0,
+                span_minus_busy * inv_s, sync_ms * inv_s, unclassified_span_ms * inv_s, idle_non_sync * inv_s,
+                host_out_ms * inv_s,
+                static_cast<double>(total_launches) * inv_s
+            );
+        } else {
+            std::fprintf(
+                f,
+                "\n[B70_PROF:%s] steps=%ld tokens=%ld (%.2f tok/step) | "
+                "wall=%.3f ms/step (%.3f ms/tok) | gpu_span=%.3f ms/step | gpu_busy=%.3f ms/step (%.1f%% of span) | "
+                "span-busy=%.3f ms/step (tp_sync=%.3f + idle_gaps=%.3f) | host_outside_gpu=%.3f ms/step | launches=%.1f/step\n",
+                tag.c_str(), steps, total_tokens, toks_per_step,
+                wall_ms * inv_s, wall_ms * inv_t,
+                span_ms * inv_s, busy_ms * inv_s,
+                span_ms > 0.0 ? (100.0 * busy_ms / span_ms) : 0.0,
+                span_minus_busy * inv_s, sync_ms * inv_s, idle_non_sync * inv_s,
+                host_out_ms * inv_s,
+                static_cast<double>(total_launches) * inv_s
+            );
+        }
         std::fprintf(
             f,
             "[B70_PROF:%s] %-24s %9s %9s %7s %8s %9s %9s\n",
@@ -518,7 +498,62 @@ struct DeviceContext {
     sycl::queue q;
     size_t total_vram_bytes = 0;
     size_t vram_cap_bytes = 0;   // B70_VRAM_CAP_MIB for this rank, 0 = none (set_vram_cap_mib)
+    bool dma_completion_unknown = false; // Set if async DMA sync failed; teardown quarantines allocs instead of freeing.
     std::vector<void*> allocs;
+
+    static std::vector<void*>& quarantined_device_allocs() {
+        static std::vector<void*> leaked;
+        return leaked;
+    }
+    static std::mutex& quarantine_mutex() {
+        static std::mutex mu;
+        return mu;
+    }
+    static void quarantine_allocs(const std::vector<void*>& ptrs) noexcept {
+        if (ptrs.empty()) return;
+        try {
+            std::lock_guard<std::mutex> lk(quarantine_mutex());
+            auto& qv = quarantined_device_allocs();
+            qv.insert(qv.end(), ptrs.begin(), ptrs.end());
+        } catch (...) {}
+    }
+    void release_allocs_safe(bool sleep_drain) noexcept {
+        if (allocs.empty()) return;
+        bool synced = false;
+        try {
+            q.wait();
+            synced = true;
+        } catch (...) {
+            synced = false;
+        }
+        if (!synced) {
+            dma_completion_unknown = true;
+            quarantine_allocs(allocs);
+            std::fprintf(stderr,
+                         "[arcane] card=%d WARN: queue wait failed during teardown; quarantining %zu device allocation(s) to prevent DMA UAF\n",
+                         card_idx, allocs.size());
+            allocs.clear();
+            return;
+        }
+        dma_completion_unknown = false;
+        std::vector<void*> failed;
+        for (void* p : allocs) {
+            try {
+                sycl::free(p, ctx);
+                XeBit4MetaRegistry::instance().erase(p);
+            } catch (...) {
+                failed.push_back(p);
+            }
+        }
+        allocs.clear();
+        if (!failed.empty()) {
+            quarantine_allocs(failed);
+            std::fprintf(stderr,
+                         "[arcane] card=%d WARN: sycl::free failed for %zu device allocation(s); retaining pointers in quarantine\n",
+                         card_idx, failed.size());
+        }
+        if (sleep_drain) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 
     static sycl::property_list make_queue_props(bool prof, bool discard_ev = false) {
         if (prof) {
@@ -559,17 +594,16 @@ struct DeviceContext {
     DeviceContext(DeviceContext&& o) noexcept
         : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
           dev(std::move(o.dev)), pci_bdf(std::move(o.pci_bdf)), ctx(std::move(o.ctx)), q(std::move(o.q)),
-          total_vram_bytes(o.total_vram_bytes), vram_cap_bytes(o.vram_cap_bytes), allocs(std::move(o.allocs)) {
+          total_vram_bytes(o.total_vram_bytes), vram_cap_bytes(o.vram_cap_bytes),
+          dma_completion_unknown(o.dma_completion_unknown), allocs(std::move(o.allocs)) {
         o.allocs.clear();
         o.total_vram_bytes = 0;
         o.vram_cap_bytes = 0;
+        o.dma_completion_unknown = false;
     }
     DeviceContext& operator=(DeviceContext&& o) noexcept {
         if (this != &o) {
-            if (!allocs.empty()) {
-                try { q.wait(); } catch (...) {}
-                for (void* p : allocs) { XeBit4MetaRegistry::instance().erase(p); sycl::free(p, ctx); }
-            }
+            release_allocs_safe(/*sleep_drain=*/false);
             card_idx = o.card_idx;
             prof_enabled = o.prof_enabled;
             discard_events = o.discard_events;
@@ -579,20 +613,18 @@ struct DeviceContext {
             q = std::move(o.q);
             total_vram_bytes = o.total_vram_bytes;
             vram_cap_bytes = o.vram_cap_bytes;
+            dma_completion_unknown = o.dma_completion_unknown;
             allocs = std::move(o.allocs);
             o.allocs.clear();
             o.total_vram_bytes = 0;
             o.vram_cap_bytes = 0;
+            o.dma_completion_unknown = false;
         }
         return *this;
     }
 
     ~DeviceContext() {
-        if (!allocs.empty()) {
-            try { q.wait(); } catch (...) {}
-            for (void* p : allocs) { XeBit4MetaRegistry::instance().erase(p); sycl::free(p, ctx); }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        release_allocs_safe(/*sleep_drain=*/true);
     }
 
     size_t hw_total_mem() const { return dev.get_info<sycl::info::device::global_mem_size>(); }
@@ -1895,6 +1927,16 @@ inline std::vector<sycl::device> enumerate_intel_gpus() {
     }
     if (gpus.empty()) gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
     return gpus;
+}
+
+// #680: enumerate PCI BDF addresses in the exact runtime-visible ordinal order of enumerate_intel_gpus()
+// used to open queues. Empty string marks a visible device whose backend/driver did not expose a PCI BDF.
+inline std::vector<std::string> enumerate_intel_gpu_pci_bdfs() {
+    const auto gpus = enumerate_intel_gpus();
+    std::vector<std::string> bdfs;
+    bdfs.reserve(gpus.size());
+    for (const auto& d : gpus) bdfs.push_back(l0_device_pci_bdf(d));
+    return bdfs;
 }
 
 // Construct an in-order SYCL queue bound directly to the device's dedicated hardware Blitter Copy

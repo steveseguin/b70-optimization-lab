@@ -45,7 +45,8 @@ def scan(args):
             message=dict(text=row.get("error") or str(status or "finding")),
             locations=[dict(physicalLocation=dict(artifactLocation=dict(uri=args.artifact.resolve().as_uri())))])]
         sarif = dict(version="2.1.0", runs=[dict(tool=dict(driver=dict(name="IKC")), results=findings)])
-        sarif_path.write_text(json.dumps(sarif, ensure_ascii=False, indent=2) + "\n")
+        sarif_path.write_text(json.dumps(sarif, ensure_ascii=False, indent=2) + "\n",
+                              encoding="utf-8", newline="\n")
     return code, row
 
 
@@ -428,7 +429,7 @@ def cmd_plan(args):
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-                            encoding="utf-8")
+                            encoding="utf-8", newline="\n")
     return 0, doc
 
 
@@ -475,6 +476,32 @@ def _diagnostic_spills(doc):
 
 def _fmt_val(v):
     return "—" if v is None else (f"{v:.6g}" if isinstance(v, float) else str(v))
+
+
+def _has_alt_spill_metric(obj):
+    for field in ("spill_fill_bytes", "spill_registers", "spill_count"):
+        val = obj.get(field)
+        if isinstance(val, dict):
+            val = val.get("value")
+        if type(val) in (int, float):
+            return True
+    return False
+
+
+def _spill_coverage_unknown(doc):
+    """True when a scan report explicitly marks spill_bytes unsupported with no alternate spill counter."""
+    sb = doc.get("spill_bytes")
+    if isinstance(sb, dict):
+        if (sb.get("status") == "unsupported" or (sb.get("value") is None and sb.get("status") != "fail")):
+            if not _has_alt_spill_metric(doc):
+                return True
+    elif "spill_bytes" in doc and sb is None and not _has_alt_spill_metric(doc):
+        return True
+    for _, _, item in _scan_items(doc):
+        if "spill_bytes" in item and item.get("spill_bytes") is None and not _has_alt_spill_metric(item):
+            if not _has_alt_spill_metric(doc):
+                return True
+    return False
 
 
 @gate
@@ -569,13 +596,20 @@ def cmd_compare(args):
             and c_doc["scratch_warnings"] > b_doc["scratch_warnings"]):
         warn_changes.append(dict(kernel="artifact", metrics={"scratch_warnings": c_doc["scratch_warnings"]}))
 
-    code = 1 if spill_changes else 0
-    status = "fail" if code else ("warn" if warn_changes else "pass")
+    unknown_coverage = (not spill_changes) and (_spill_coverage_unknown(b_doc) or _spill_coverage_unknown(c_doc))
+    if unknown_coverage:
+        code = 5
+        status = "unsupported"
+    else:
+        code = 1 if spill_changes else 0
+        status = "fail" if code else ("warn" if warn_changes else "pass")
     result = dict(kind="scan", ok=code == 0, status=status,
                   profile_id=c_doc.get("profile_id"),
                   baseline_status=b_doc.get("status"), candidate_status=c_doc.get("status"),
                   baseline_spills=b_doc.get("spills"), candidate_spills=c_doc.get("spills"),
                   new_spills=spill_changes, new_scratch_warnings=warn_changes)
+    if unknown_coverage:
+        result["error"] = "spill coverage is unsupported on baseline or candidate; unknown cannot pass against known zero"
     if args.json:
         return code, result
     if args.md:
@@ -584,10 +618,14 @@ def cmd_compare(args):
                  f"| Spills | {_fmt_val(result['baseline_spills'])} | {_fmt_val(result['candidate_spills'])} |",
                  f"| New spill offenders | 0 | {len(spill_changes)} |",
                  f"| New scratch-only warnings | 0 | {len(warn_changes)} |"]
+        if unknown_coverage:
+            lines.append("| Spill coverage | unsupported | unsupported |")
         return code, "\n".join(lines)
     text = (f"COMPARE {status.upper()} kind=scan baseline={result['baseline_status']} "
             f"candidate={result['candidate_status']} new_spills={len(spill_changes)} "
             f"new_scratch_warnings={len(warn_changes)}")
+    if unknown_coverage:
+        text += f" error={result['error']}"
     extra = [f"  spill {w['kernel']}" for w in spill_changes] + [
         f"  scratch {w['kernel']}" for w in warn_changes]
     return code, "\n".join([text] + extra)

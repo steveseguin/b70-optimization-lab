@@ -498,17 +498,17 @@ std::vector<float> fuse_rows(const std::vector<float>& g, const std::vector<floa
 
 TEST_CASE(weight_norm_extreme_rows_stay_finite) {
     constexpr float kMax = std::numeric_limits<float>::max();
-    const auto near = [](float got, double want) { return std::fabs(static_cast<double>(got) / want - 1.0) < 1e-6; };
+    const auto is_near = [](float got, double want) { return std::fabs(static_cast<double>(got) / want - 1.0) < 1e-6; };
 
     // The scale of these rows overflows float although the fused weights do not.
     auto w = fuse_rows({3e38f}, {1e-20f});
-    CHECK_MSG(near(w[0], 3e30), "clamped norm, got " << w[0]); // 1e-20 * 3e38 / 1e-12
+    CHECK_MSG(is_near(w[0], 3e30), "clamped norm, got " << w[0]); // 1e-20 * 3e38 / 1e-12
     w = fuse_rows({-3e38f}, {1e-20f});
-    CHECK_MSG(near(w[0], -3e30), "negative g, got " << w[0]);
+    CHECK_MSG(is_near(w[0], -3e30), "negative g, got " << w[0]);
     w = fuse_rows({3e38f}, {0.0f, 0.0f, 0.0f});
     for (float x : w) CHECK_MSG(x == 0.0f, "zero row, got " << x);
     w = fuse_rows({-3e38f}, {3e-5f, -4e-5f}); // norm 5e-5, above the clamp
-    CHECK_MSG(near(w[0], -1.8e38) && near(w[1], 2.4e38), "got " << w[0] << " " << w[1]);
+    CHECK_MSG(is_near(w[0], -1.8e38) && is_near(w[1], 2.4e38), "got " << w[0] << " " << w[1]);
 
     // An extreme row does not disturb its ordinary neighbours, which keep the plain float path.
     const std::vector<float> g = {3.5f, 3e38f, -0.75f, 0.0f, 4.0f};
@@ -521,7 +521,7 @@ TEST_CASE(weight_norm_extreme_rows_stay_finite) {
         for (size_t i = 0; i < 3; ++i) {
             const float got = w[r * 3 + i];
             if (r == 1) {
-                CHECK(std::isfinite(got) && (i == 1 ? got == 0.0f : near(got, i == 0 ? 3e30 : -3e30)));
+                CHECK(std::isfinite(got) && (i == 1 ? got == 0.0f : is_near(got, i == 0 ? 3e30 : -3e30)));
                 continue;
             }
             const float want = v[r * 3 + i] * static_cast<float>(scale_d);
@@ -1119,6 +1119,44 @@ TEST_CASE(kokoro_sentence_is_speech_according_to_silero) {
     std::cout << "  " << r.seconds() << " s, RTF " << r.timings.total_ms / 1000.0 / r.seconds() << ", " << speech << "/"
               << total << " windows scored as speech\n";
     CHECK(2 * speech > total);
+}
+
+TEST_CASE(mat_cache_recycling_and_core_count) {
+    CHECK(detail::physical_core_count() >= 1);
+    CHECK(detail::default_threads() >= 1 && detail::default_threads() <= 16);
+
+    detail::MatCache cache;
+    const float* p1 = nullptr;
+    {
+        detail::ScopedMatCache guard(cache);
+        {
+            Mat a(16, 256);
+            p1 = a.data();
+            for (size_t c = 0; c < 16; ++c) {
+                for (size_t t = 0; t < 256; ++t) a.row(c)[t] = 42.0f;
+            }
+        }
+        // Recycled buffer must be reused and have zeroed margins.
+        Mat b(16, 256);
+        CHECK(b.data() == p1);
+        for (size_t c = 0; c < 16; ++c) {
+            const float* base = b.data() + c * b.stride();
+            for (size_t i = 0; i < detail::kLeft; ++i) CHECK(base[i] == 0.0f);
+            for (size_t i = detail::kLeft + 256; i < b.stride(); ++i) CHECK(base[i] == 0.0f);
+        }
+        // Move assignment must not leak or corrupt the recycled buffer.
+        Mat c(16, 256);
+        const float* p2 = c.data();
+        CHECK(p2 != p1);
+        b = std::move(c);
+        CHECK(b.data() == p2 && c.data() == nullptr);
+        Mat d(16, 256);
+        CHECK(d.data() == p1);
+    }
+    // Outside ScopedMatCache, Mat allocates and frees directly without touching cache.
+    Mat outside(16, 256);
+    CHECK(outside.data() != nullptr);
+    cache.clear();
 }
 
 } // namespace

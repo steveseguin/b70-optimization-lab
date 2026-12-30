@@ -53,8 +53,8 @@ namespace k8 = b70::dsv41_q6k5k_int8;
 using hf = sycl::half;
 
 namespace {
-constexpr int S = at::kMaxWideSlots, NC = 1088, L = 4;   // L: weight copies, so that the abba reads each one cold
-static_assert(S == 64 && mf::kWideKernelSlots == 32);
+constexpr int S = 64, NC = 1088, L = 4;   // L: weight copies, so that the abba reads each one cold
+static_assert(S == 64 && at::kMaxWideSlots == 128 && at::kMaxWideSlots >= S && mf::kWideKernelSlots == 32);
 constexpr int kWidths[] = {32, 34, 48, 63, 64};
 constexpr size_t Rw = size_t(at::kHeads) * at::kHeadDim, RING = size_t(at::kSwa) * at::kHeadDim;
 constexpr size_t GUARD = 4096;                           // bytes behind every output buffer
@@ -515,7 +515,7 @@ void gate(sycl::queue& q, Proj& proj) {
         const auto call = [&](sycl::queue& to, int M) {
             return f == Q6K ? k8::try_wo_a_prequant(to, proj.wa[f][0], y, proj.q5k, M) : i8::try_wo_a_prequant(to, proj.wa[f][0], y, proj.q5k, M);
         };
-        check(!call(q, 16) && !call(q, 65), std::string(kFmt[f]) + " wo_a declines 16 and 65 rows");
+        check(!call(q, 16) && !call(q, at::kMaxWideSlots + 1), std::string(kFmt[f]) + " wo_a declines 16 and >kMaxWideSlots rows");
         sycl::queue any(q.get_context(), q.get_device());
         check(!any.is_in_order() && !call(any, 64), std::string(kFmt[f]) + " wo_a declines an out-of-order queue");
     }

@@ -717,6 +717,59 @@ void test_band_argmax(sycl::queue& q) {
         std::fill(l.begin(), l.end(), -std::numeric_limits<float>::infinity());
         run(l, "all -Inf");
     }
+    // BandArgmaxKernel<true> (out_margin): verify v1 - v2, ties, sentinels, NaNs, signed zeros, and guard words.
+    float* m_out = c.room<float>(3);
+    for (const int keep : {48, 64}) {
+        std::vector<uint32_t> kept(static_cast<size_t>(keep));
+        for (int i = 0; i < keep; ++i) kept[size_t(i)] = uint32_t(16383 - i * 7);
+        std::shuffle(kept.begin() + 1, kept.end(), rng);
+        const auto run_m = [&](const std::vector<float>& logits, const std::string& what) {
+            float v1 = -1e38f, v2 = -1e38f;
+            int64_t want = 0;
+            for (size_t i = 0; i < logits.size(); ++i) {
+                const float x = logits[i];
+                const int64_t token = int64_t(kept[i / 16]) * 16 + int64_t(i % 16);
+                if (x > v1 || (x == v1 && token < want)) {
+                    v2 = v1;
+                    v1 = x;
+                    want = token;
+                } else if (x > v2) {
+                    v2 = x;
+                }
+            }
+            const float want_m = (v2 <= -1e38f || v1 <= -1e38f || v1 == v2) ? 0.0f : v1 - v2;
+            const int32_t guard = -77;
+            const float m_guard = -1234.5f;
+            q.fill(out, guard, 3).wait_and_throw();
+            q.fill(m_out, m_guard, 3).wait_and_throw();
+            qf::launch_band_argmax(q, c.put(kept), c.put(logits), keep, out + 1, m_out + 1);
+            const auto got = c.get(out, 3);
+            const auto got_m = c.get(m_out, 3);
+            require(got[1] == want && got[0] == guard && got[2] == guard,
+                    "band argmax(margin) tok " + what + " keep=" + std::to_string(keep));
+            require(std::memcmp(&got_m[1], &want_m, sizeof(float)) == 0 && got_m[0] == m_guard && got_m[2] == m_guard,
+                    "band argmax(margin) val " + what + " keep=" + std::to_string(keep) + ": got " + std::to_string(got_m[1]) +
+                        ", want " + std::to_string(want_m));
+        };
+        std::vector<float> l(size_t(keep) * 16, -5.0f);
+        l[17] = 3.25f;
+        l[40] = 1.50f;
+        run_m(l, "distinct top2");
+        l[99] = 3.25f;
+        run_m(l, "tied top2");
+        std::fill(l.begin(), l.end(), -2e38f);
+        l[10] = 2.0f;
+        run_m(l, "single above border");
+        std::fill(l.begin(), l.end(), -1e38f);
+        run_m(l, "all on -1e38 border");
+        std::fill(l.begin(), l.end(), nan);
+        run_m(l, "all NaN");
+        std::fill(l.begin(), l.end(), -std::numeric_limits<float>::infinity());
+        run_m(l, "all -Inf");
+        std::fill(l.begin(), l.end(), 0.0f);
+        for (size_t i = 0; i < l.size(); i += 2) l[i] = -0.0f;
+        run_m(l, "signed zeros");
+    }
 }
 
 // ---- (b) Speed from DRAM -----------------------------------------------------------------------------------------------

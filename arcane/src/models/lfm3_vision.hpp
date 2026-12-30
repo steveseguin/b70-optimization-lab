@@ -532,6 +532,312 @@ struct Attention : Props {
     }
 };
 
+#ifdef B70_XE_LPG
+// 256 GRF (Xe-LPG Large GRF mode: 256 x 32B = 8 KiB/thread) keeps tiled register blocks spill-free (spillMemSize=0).
+struct Props256 {
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG>};
+    }
+};
+
+// Pure-SIMT SLM-tiled GEMM for Xe-LPG (zero DPAS / ESIMD, 256 GRF, sub-group 16, spillMemSize=0).
+// Computes y[m][r] (+)= act(sum_{k=0}^{cols-1} W[r][k] * x[m][k] + bias[r]) in exact sequential K-order
+// (bit-identical to scalar Gemm under -ffp-contract=off).
+// Design:
+//   - BM=64 x BN=64 x BK=16, WG = 8 x 16 (128 items = 8 sub-groups), 8x4 FP32 register tile per item.
+//   - X is loaded directly into registers (100% coalesced 16-float loads) and broadcast via 1-cycle
+//     sub-group shuffle (select_from_group) -> zero SLM traffic for X.
+//   - W is loaded coalesced along K (16 contiguous elements per sub-group) and stored transposed in
+//     bank-conflict-free SLM smW[BK][BN+1] (4.16 KiB/WG) so inner-loop reads smW[kk*65 + j*16 + lx]
+//     are 100% unit-stride contiguous 64-byte SLM block loads.
+template<class WT>
+struct TiledGemm : Props256 {
+    static constexpr int BM = 64;
+    static constexpr int BN = 64;
+    static constexpr int BK = 16;
+    static constexpr int WG_M = 8;
+    static constexpr int WG_N = 16;
+    static constexpr int TM = BM / WG_M; // 8
+    static constexpr int TN = BN / WG_N; // 4
+    static constexpr int SMW_STRIDE = BN + 1; // 65: odd stride eliminates SLM bank conflicts on transpose store & load
+
+    const WT* w;
+    const float* x;
+    float* y;
+    const float* bias;
+    int rows, cols, n;
+    bool add_to_y;
+    int act; // 0 none, 1 gelu_tanh
+    sycl::local_accessor<float, 1> smW;
+
+    void operator()(sycl::nd_item<2> it) const {
+        const auto sg = it.get_sub_group();
+        const int m0 = int(it.get_group(0)) * BM;
+        const int n0 = int(it.get_group(1)) * BN;
+        const int ly = int(it.get_local_id(0)); // 0..7 (sub-group index)
+        const int lx = int(it.get_local_id(1)); // 0..15 (sub-group lane)
+
+        float acc[TM][TN];
+#pragma unroll
+        for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j) acc[i][j] = 0.f;
+
+        const size_t cols_sz = size_t(cols);
+        const int m_base = m0 + ly * TM;
+
+        for (int k0 = 0; k0 < cols; k0 += BK) {
+            const int gk = k0 + lx;
+            const bool k_ok = gk < cols;
+
+            // Coalesced register load of X[m_base..m_base+3][k0..k0+15] (4 contiguous 64B cache lines).
+            float xreg[TM];
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const int gm = m_base + i;
+                xreg[i] = (gm < n && k_ok) ? x[size_t(gm) * cols_sz + size_t(gk)] : 0.f;
+            }
+
+            // Coalesced global load of W[n0..n0+63][k0..k0+15] -> transposed bank-conflict-free smW[lx][rn].
+#pragma unroll
+            for (int step = 0; step < 8; ++step) {
+                const int rn = step * WG_M + ly;
+                const int gn = n0 + rn;
+                smW[lx * SMW_STRIDE + rn] = (gn < rows && k_ok) ? load_w(w, size_t(gn) * cols_sz + size_t(gk)) : 0.f;
+            }
+            sycl::group_barrier(it.get_group());
+
+            if (k0 + BK <= cols) {
+#pragma unroll
+                for (int kk = 0; kk < BK; ++kk) {
+                    const int wbase = kk * SMW_STRIDE + lx;
+                    float bw[TN];
+#pragma unroll
+                    for (int j = 0; j < TN; ++j) bw[j] = smW[wbase + j * WG_N];
+#pragma unroll
+                    for (int i = 0; i < TM; ++i) {
+                        const float ax = sycl::select_from_group(sg, xreg[i], uint32_t(kk));
+#pragma unroll
+                        for (int j = 0; j < TN; ++j) acc[i][j] += ax * bw[j];
+                    }
+                }
+            } else {
+                const int kend = cols - k0;
+                for (int kk = 0; kk < kend; ++kk) {
+                    const int wbase = kk * SMW_STRIDE + lx;
+                    float bw[TN];
+#pragma unroll
+                    for (int j = 0; j < TN; ++j) bw[j] = smW[wbase + j * WG_N];
+#pragma unroll
+                    for (int i = 0; i < TM; ++i) {
+                        const float ax = sycl::select_from_group(sg, xreg[i], uint32_t(kk));
+#pragma unroll
+                        for (int j = 0; j < TN; ++j) acc[i][j] += ax * bw[j];
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group());
+        }
+
+        // Coalesced epilogue write: adjacent lx lanes write contiguous output columns.
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int r = n0 + j * WG_N + lx;
+            if (r >= rows) continue;
+            const float bval = bias ? bias[r] : 0.f;
+#pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                const int m = m_base + i;
+                if (m >= n) continue;
+                float val = acc[i][j];
+                if (bias) val += bval;
+                if (act == 1)
+                    val = 0.5f * val * (1.f + sycl::tanh(0.7978845608028654f * (val + 0.044715f * val * val * val)));
+                float* dst = y + size_t(m) * size_t(rows) + size_t(r);
+                *dst = add_to_y ? *dst + val : val;
+            }
+        }
+    }
+};
+
+// Pure-SIMT Flash-style SLM-tiled sub-group attention for Xe-LPG (zero DPAS / ESIMD, 256 GRF, sub-group 16, spillMemSize=0).
+// WG = 8 sub-groups (128 items), 2 queries per sub-group (16 queries/WG sharing one head), streaming BKV=16 K/V rows:
+//   - Q stays in CHUNKS<=8 registers (zero smQ SLM) and broadcasts via 1-cycle select_from_group.
+//   - Q·K^T reuses each smKt load across both queries (2x FMA/SLM ratio, 16-wide across keys, zero per-key reduces).
+//   - P·V reuses each smV load across both queries (2x FMA/SLM ratio, zero acc[128] GRF spill).
+template<int CHUNKS>
+struct TiledAttention : Props256 {
+    static constexpr int WG_SG = 8;
+    static constexpr int Q_PER_SG = 2;
+    static constexpr int WG_Q = WG_SG * Q_PER_SG; // 16 queries per WG
+    static constexpr int BKV = 16;
+    static constexpr int SMK_STRIDE = BKV + 1; // 17: odd stride avoids SLM bank conflicts
+
+    const float *q, *k, *v;
+    float* out;
+    int n, heads, hd, stride, sm_hd;
+    float scale;
+    sycl::local_accessor<float, 1> smKt;
+    sycl::local_accessor<float, 1> smV;
+
+    void operator()(sycl::nd_item<2> it) const {
+        const auto sg = it.get_sub_group();
+        const int head = int(it.get_group(0));
+        const int q0 = int(it.get_group(1)) * WG_Q;
+        const int sg_id = int(it.get_local_id(0)); // 0..7
+        const int lane = int(it.get_local_id(1));  // 0..15
+
+        const int qi0 = q0 + sg_id * Q_PER_SG;
+        const int qi1 = qi0 + 1;
+        const bool ok0 = qi0 < n;
+        const bool ok1 = qi1 < n;
+
+        float qr0[CHUNKS], qr1[CHUNKS];
+        float acc0[CHUNKS], acc1[CHUNKS];
+        const float* qrow0 = ok0 ? (q + size_t(qi0) * stride + size_t(head) * hd) : nullptr;
+        const float* qrow1 = ok1 ? (q + size_t(qi1) * stride + size_t(head) * hd) : nullptr;
+#pragma unroll
+        for (int c = 0; c < CHUNKS; ++c) {
+            const int d = c * SG + lane;
+            qr0[c] = (ok0 && d < hd) ? qrow0[d] : 0.f;
+            qr1[c] = (ok1 && d < hd) ? qrow1[d] : 0.f;
+            acc0[c] = 0.f;
+            acc1[c] = 0.f;
+        }
+        float mx0 = -std::numeric_limits<float>::infinity(), sum0 = 0.f;
+        float mx1 = -std::numeric_limits<float>::infinity(), sum1 = 0.f;
+        constexpr float kLog2E = 1.4426950408889634f;
+        const float scale_log2 = scale * kLog2E;
+
+        for (int j0 = 0; j0 < n; j0 += BKV) {
+            // 8 sub-groups cooperatively load 16 K rows (transposed into smKt) and 16 V rows (into smV).
+#pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                const int jj = step * WG_SG + sg_id;
+                const int gj = j0 + jj;
+                const bool j_ok = gj < n;
+                const float* krow = j_ok ? (k + size_t(gj) * stride + size_t(head) * hd) : nullptr;
+                const float* vrow = j_ok ? (v + size_t(gj) * stride + size_t(head) * hd) : nullptr;
+                const int v_base = jj * sm_hd;
+#pragma unroll
+                for (int c = 0; c < CHUNKS; ++c) {
+                    const int d = c * SG + lane;
+                    if (d < hd) {
+                        smKt[d * SMK_STRIDE + jj] = j_ok ? krow[d] : 0.f;
+                        smV[v_base + d] = j_ok ? vrow[d] : 0.f;
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group());
+
+            if (ok0) {
+                const int gj_lane = j0 + lane;
+                float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+                for (int c = 0; c < CHUNKS; ++c) {
+                    const int d0 = c * SG;
+                    if (d0 + SG <= hd) {
+#pragma unroll
+                        for (int kk = 0; kk < SG; ++kk) {
+                            const float kv = smKt[(d0 + kk) * SMK_STRIDE + lane];
+                            s0 += sycl::select_from_group(sg, qr0[c], uint32_t(kk)) * kv;
+                            if (ok1) s1 += sycl::select_from_group(sg, qr1[c], uint32_t(kk)) * kv;
+                        }
+                    } else {
+                        const int dend = hd - d0;
+                        for (int kk = 0; kk < dend; ++kk) {
+                            const float kv = smKt[(d0 + kk) * SMK_STRIDE + lane];
+                            s0 += sycl::select_from_group(sg, qr0[c], uint32_t(kk)) * kv;
+                            if (ok1) s1 += sycl::select_from_group(sg, qr1[c], uint32_t(kk)) * kv;
+                        }
+                    }
+                }
+                s0 = (gj_lane < n) ? (s0 * scale_log2) : -std::numeric_limits<float>::infinity();
+                const float tmx0 = sycl::reduce_over_group(sg, s0, sycl::maximum<float>());
+                const float nm0 = sycl::fmax(mx0, tmx0);
+                const float a0 = sycl::native::exp2(mx0 - nm0);
+                const float p0 = (gj_lane < n) ? sycl::native::exp2(s0 - nm0) : 0.f;
+                const float tsum0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>());
+#pragma unroll
+                for (int c = 0; c < CHUNKS; ++c) acc0[c] *= a0;
+                sum0 = sum0 * a0 + tsum0;
+                mx0 = nm0;
+
+                float p1 = 0.f;
+                if (ok1) {
+                    s1 = (gj_lane < n) ? (s1 * scale_log2) : -std::numeric_limits<float>::infinity();
+                    const float tmx1 = sycl::reduce_over_group(sg, s1, sycl::maximum<float>());
+                    const float nm1 = sycl::fmax(mx1, tmx1);
+                    const float a1 = sycl::native::exp2(mx1 - nm1);
+                    p1 = (gj_lane < n) ? sycl::native::exp2(s1 - nm1) : 0.f;
+                    const float tsum1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>());
+#pragma unroll
+                    for (int c = 0; c < CHUNKS; ++c) acc1[c] *= a1;
+                    sum1 = sum1 * a1 + tsum1;
+                    mx1 = nm1;
+                }
+
+                const int jend = (j0 + BKV <= n) ? BKV : (n - j0);
+                if (jend == BKV) {
+#pragma unroll
+                    for (int jj = 0; jj < BKV; ++jj) {
+                        const float pj0 = sycl::select_from_group(sg, p0, uint32_t(jj));
+                        const float pj1 = ok1 ? sycl::select_from_group(sg, p1, uint32_t(jj)) : 0.f;
+                        const int v_base = jj * sm_hd;
+#pragma unroll
+                        for (int c = 0; c < CHUNKS; ++c) {
+                            const int d = c * SG + lane;
+                            if (d < hd) {
+                                const float vv = smV[v_base + d];
+                                acc0[c] += pj0 * vv;
+                                if (ok1) acc1[c] += pj1 * vv;
+                            }
+                        }
+                    }
+                } else {
+                    for (int jj = 0; jj < jend; ++jj) {
+                        const float pj0 = sycl::select_from_group(sg, p0, uint32_t(jj));
+                        const float pj1 = ok1 ? sycl::select_from_group(sg, p1, uint32_t(jj)) : 0.f;
+                        const int v_base = jj * sm_hd;
+#pragma unroll
+                        for (int c = 0; c < CHUNKS; ++c) {
+                            const int d = c * SG + lane;
+                            if (d < hd) {
+                                const float vv = smV[v_base + d];
+                                acc0[c] += pj0 * vv;
+                                if (ok1) acc1[c] += pj1 * vv;
+                            }
+                        }
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group());
+        }
+
+        if (ok0) {
+            float* orow0 = out + (size_t(qi0) * heads + head) * hd;
+            const float inv0 = 1.f / sum0;
+#pragma unroll
+            for (int c = 0; c < CHUNKS; ++c) {
+                const int d = c * SG + lane;
+                if (d < hd) orow0[d] = acc0[c] * inv0;
+            }
+        }
+        if (ok1) {
+            float* orow1 = out + (size_t(qi1) * heads + head) * hd;
+            const float inv1 = 1.f / sum1;
+#pragma unroll
+            for (int c = 0; c < CHUNKS; ++c) {
+                const int d = c * SG + lane;
+                if (d < hd) orow1[d] = acc1[c] * inv1;
+            }
+        }
+    }
+};
+#endif
+
 // build_patch_merge_permute(scale_factor = s): token t = (y / s) * (gw / s) + x / s, feature (y % s) * s * C +
 // (x % s) * C + c, where patch (x, y) is row y * gw + x of the ViT output.
 struct Unshuffle : Props {
@@ -747,7 +1053,12 @@ public:
         sh.update(pos_host.data(), std::min<size_t>(pos_host.size() * sizeof(float), 1u << 16));
         identity = sh.digest();
 #ifdef B70_XE_LPG
-        identity_fast = identity;   // SIMT FP32 GEMMs only: there is no 1-pass precision to keep apart
+        identity_fast = ::b70::vit_fast_fp16_identity(identity);
+        if (use_tiled_gemm && (tiled_attn_override == 1 || ::b70::vit_fast_fp16_env_override() == 1)) {
+            std::fprintf(stderr,
+                         "[lfm2_vision] WARN: Xe-LPG TiledAttention (bounded-approx) forced via env override; "
+                         "picture rows are not bit-exact\n");
+        }
 #else
         identity_fast = ::b70::vit_fast_fp16_identity(identity);
 #endif
@@ -757,10 +1068,11 @@ public:
     int projection_dim() const { return proj; }
     size_t device_bytes() const { return dev_bytes + d_rgb_extra.capacity_bytes() + taps.capacity_bytes(); }
     double last_seconds() const { return last_s; }
-    // Wave-16U: tagged while the XMX GEMMs run 1-pass (balanced / speed), so a mode switch never reuses rows.
+    // Wave-16U / #783: tagged while bounded-approx ViT kernels run (Xe2 1-pass XMX or Xe-LPG TiledAttention),
+    // so a mode switch between lossless and balanced/speed never reuses approximate picture rows.
     const std::array<uint8_t, 32>& projector_identity() const {
 #ifdef B70_XE_LPG
-        return identity;
+        return use_tiled_attn() ? identity_fast : identity;
 #else
         return (use_xmx && ::b70::vit_fast_fp16_enabled()) ? identity_fast : identity;
 #endif
@@ -775,6 +1087,17 @@ public:
         if (!rgb || rgb_len != geo.rgb_bytes) throw std::invalid_argument("lfm2 vision: RGB data of the wrong size");
         if (!device_out) throw std::invalid_argument("lfm2 vision: no output rows");
         const int n = geo.patches;
+        const bool prof = env_flag("B70_LFM2_VIT_PROF", false);
+        double t_preproc_ms = 0.0, t_patch_ms = 0.0, t_ln_ms = 0.0, t_qkv_ms = 0.0, t_attn_ms = 0.0,
+               t_wo_ms = 0.0, t_ffn_ms = 0.0, t_mm_ms = 0.0;
+        auto mark = [&](double& acc, std::chrono::steady_clock::time_point& prev) {
+            if (!prof) return;
+            q.wait_and_throw();
+            const auto now = std::chrono::steady_clock::now();
+            acc += std::chrono::duration<double, std::milli>(now - prev).count();
+            prev = now;
+        };
+        auto tp = t0;
         if (gpu_preproc) {
             const bool cold = geo.gh != cached_gh_ || geo.gw != cached_gw_;
             if (cold) cached_gw_ = cached_gh_ = 0;
@@ -819,27 +1142,51 @@ public:
             q.memcpy(d_pix, pix.data(), pix.size() * sizeof(float)).wait_and_throw();
         }
         q.memcpy(d_x, d_pos, size_t(n) * C * sizeof(float));
+        mark(t_preproc_ms, tp);
         // x = pos + patch conv + bias.
         matmul(patch_w, d_pix, d_x, patch_b, C, KP, n, true, false);
+        mark(t_patch_ms, tp);
         const float scale = 1.0f / std::sqrt(float(HD));
         for (const Blk& b : blocks) {
             layer_norm(d_x, b.ln1w, b.ln1b, d_xn, n, C, eps);
+            mark(t_ln_ms, tp);
             matmul(b.wq, d_xn, d_q, b.qb, C, C, n, false, false);
             matmul(b.wk, d_xn, d_k, b.kb, C, C, n, false, false);
             matmul(b.wv, d_xn, d_v, b.vb, C, C, n, false, false);
+            mark(t_qkv_ms, tp);
 #ifndef B70_XE_LPG
             if (use_xmx && (HD == 64 || HD == 72)) {
                 vit_xe2::attention(q, d_q, d_k, d_v, d_att, n, NH, HD, C, scale, d_ff, ff_bytes);
+            } else
+#else
+            if (use_tiled_attn()) {
+                const int sm_hd = ((HD + 1) | 1); // odd stride avoids SLM bank conflicts
+                auto launch_attn = [&]<int CHUNKS>() {
+                    using TA = detail::TiledAttention<CHUNKS>;
+                    const size_t q_groups = (size_t(n) + TA::WG_Q - 1) / TA::WG_Q;
+                    const sycl::nd_range<2> range({size_t(NH) * TA::WG_SG, q_groups * SG}, {TA::WG_SG, SG});
+                    q.submit([&](sycl::handler& cgh) {
+                        sycl::local_accessor<float, 1> smKt(size_t(HD) * TA::SMK_STRIDE, cgh);
+                        sycl::local_accessor<float, 1> smV(size_t(TA::BKV) * sm_hd, cgh);
+                        cgh.parallel_for(range, TA{{}, d_q, d_k, d_v, d_att, n, NH, HD, C, sm_hd, scale, smKt, smV});
+                    });
+                };
+                if (HD <= 80) launch_attn.template operator()<5>();
+                else launch_attn.template operator()<8>();
             } else
 #endif
             {
                 q.parallel_for(detail::flat(size_t(n) * NH, 64),
                                detail::Attention{{}, d_q, d_k, d_v, d_att, n, NH, HD, C, scale});
             }
+            mark(t_attn_ms, tp);
             matmul(b.wo, d_att, d_x, b.ob, C, C, n, true, false);
+            mark(t_wo_ms, tp);
             layer_norm(d_x, b.ln2w, b.ln2b, d_xn, n, C, eps);
+            mark(t_ln_ms, tp);
             matmul(b.up, d_xn, d_ff, b.upb, FF, C, n, false, true);
             matmul(b.down, d_ff, d_x, b.downb, C, FF, n, true, false);
+            mark(t_ffn_ms, tp);
         }
         const float* vit = d_x;
         if (post_w) {
@@ -856,9 +1203,25 @@ public:
         matmul(mm1, merged, d_ff, mm1b, PH, MC, geo.rows, false, true);
         matmul(mm2, d_ff, device_out, mm2b, proj, PH, geo.rows, false, false);
         q.wait_and_throw();
+        mark(t_mm_ms, tp);
         cached_gw_ = geo.gw;
         cached_gh_ = geo.gh;
         last_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (prof) {
+#ifdef B70_XE_LPG
+            std::fprintf(stderr,
+                         "[lfm2_vit_prof] %dx%d patches=%d rows=%d path=%s total=%.2f ms | preproc=%.2f patch=%.2f "
+                         "ln=%.2f qkv=%.2f attn=%.2f wo=%.2f ffn=%.2f mm=%.2f\n",
+                         w, h, n, geo.rows, xe_lpg_vision_path(), last_s * 1000.0, t_preproc_ms, t_patch_ms, t_ln_ms,
+                         t_qkv_ms, t_attn_ms, t_wo_ms, t_ffn_ms, t_mm_ms);
+#else
+            std::fprintf(stderr,
+                         "[lfm2_vit_prof] %dx%d patches=%d rows=%d total=%.2f ms | preproc=%.2f patch=%.2f "
+                         "ln=%.2f qkv=%.2f attn=%.2f wo=%.2f ffn=%.2f mm=%.2f\n",
+                         w, h, n, geo.rows, last_s * 1000.0, t_preproc_ms, t_patch_ms, t_ln_ms, t_qkv_ms,
+                         t_attn_ms, t_wo_ms, t_ffn_ms, t_mm_ms);
+#endif
+        }
         return geo.rows;
     }
 
@@ -877,6 +1240,29 @@ private:
     float eps = 1e-6f, mean[3] = {}, stdv[3] = {};
 #ifdef B70_XE_LPG
     [[maybe_unused]] const bool use_xmx = false;   // Issue #417: no XMX on Xe-LPG; SIMT Gemm / Attention run
+    // Issue #783: separate exact 0-ULP TiledGemm (default ON in lossless) from bounded-approx TiledAttention
+    // (default OFF in --mode lossless; enabled in --mode balanced/speed via vit_fast_fp16_enabled() or explicit
+    // B70_LFM2_VIT_TILED_ATTN=1). B70_LFM2_VIT_TILED=0 disables both tiled SIMT paths (pure scalar reference).
+    const bool use_tiled_gemm = env_flag("B70_LFM2_VIT_TILED", true);
+    const int tiled_attn_override = env_tri("B70_LFM2_VIT_TILED_ATTN");
+    bool use_tiled_attn() const noexcept {
+        if (!use_tiled_gemm) return false;
+        if (tiled_attn_override >= 0) return tiled_attn_override != 0;
+        return ::b70::vit_fast_fp16_enabled();
+    }
+    const char* xe_lpg_vision_path() const noexcept {
+        if (!use_tiled_gemm) return "scalar";
+        return use_tiled_attn() ? "tiled_approx" : "tiled_gemm_exact";
+    }
+    static int env_tri(const char* name) noexcept {
+        const char* s = std::getenv(name);
+        if (!s || !*s) return -1;
+        if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0 ||
+            std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0 || std::strcmp(s, "no") == 0 ||
+            std::strcmp(s, "NO") == 0)
+            return 0;
+        return 1;
+    }
 #else
     const bool use_xmx = kernel_plan::vit_xmx_enabled();
 #endif
@@ -906,6 +1292,18 @@ private:
             vit_xe2::matmul<WT>(q, w, x, y, bias, nullptr, rows, cols, n, add,
                                 gelu ? vit_xe2::Activation::gelu_tanh : vit_xe2::Activation::none,
                                 ::b70::vit_fast_fp16_enabled());
+            return;
+        }
+#else
+        if (use_tiled_gemm) {
+            using TG = detail::TiledGemm<WT>;
+            const size_t gm = (size_t(n) + TG::BM - 1) / TG::BM;
+            const size_t gn = (size_t(rows) + TG::BN - 1) / TG::BN;
+            const sycl::nd_range<2> range({gm * TG::WG_M, gn * TG::WG_N}, {TG::WG_M, TG::WG_N});
+            q.submit([&](sycl::handler& cgh) {
+                sycl::local_accessor<float, 1> smW(size_t(TG::BK) * TG::SMW_STRIDE, cgh);
+                cgh.parallel_for(range, TG{{}, w, x, y, bias, rows, cols, n, add, gelu ? 1 : 0, smW});
+            });
             return;
         }
 #endif

@@ -26,7 +26,7 @@ MAIN = "tools/b70_engine.cpp"
 OWNERS = {
     "inkling2": ("inkling2",),
     "qwen4": ("qwen4",),
-    "qwen35": ("qwen35", "ptq10"),
+    "qwen35": ("qwen35", "ptq10", "minicpmo"),
     "other_models": ("dense", "gemma4", "other_models"),
     "mla_moe": ("mla_moe", "deepseek41", "dsv41"),
     "lfm3": ("lfm3",),
@@ -94,6 +94,8 @@ KNOWN = {
         "Keep the Muse wide prefix-cache bridge header host-only (<cstdint> only).",
     (MAIN, MAIN, MODELS + "other_models_wide_cache_api.hpp"):
         "Keep the other-models wide prefix-cache bridge header host-only (<cstdint> only).",
+    (MAIN, MAIN, MODELS + "qwen35_tap.hpp"):
+        "Keep the Qwen3.5 tap readout interface host-only (<cstddef>/<vector> only, no graph/SYCL headers).",
 }
 
 # Preserve quoted include operands and protect comment markers in literals.

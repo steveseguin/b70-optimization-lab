@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IKC — Inference Kernel Contract | neural.download</title>
+<meta name="description" content="Open, hardware-agnostic building blocks for custom GPU inference kernels across Intel, AMD, NVIDIA, and Vulkan. Take one piece. Keep your engine.">
+<link rel="canonical" href="https://neural.download/ikc/">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:url" content="https://neural.download/ikc/">
+<meta property="og:title" content="IKC — Inference Kernel Contract">
+<meta property="og:description" content="Open, hardware-agnostic building blocks for custom GPU inference kernels across Intel, AMD, NVIDIA, and Vulkan. Zero SYCL requirement.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Inference Kernel Contract — open GPU kernel building blocks on neural.download">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="IKC — Inference Kernel Contract">
+<meta name="twitter:description" content="Open, hardware-agnostic building blocks for custom GPU inference kernels across Intel, AMD, NVIDIA, and Vulkan. Zero SYCL requirement.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<link rel="stylesheet" href="../site.css">
+<style>
+  .ikc-hero { padding: clamp(36px, 6vw, 72px) 0 36px; border-bottom: 1px solid var(--line); }
+  .ikc-hero h1 { margin: 8px 0 12px; font: 900 clamp(32px, 4.5vw, 52px)/1.05 var(--display); letter-spacing: -.03em; }
+  .ikc-hero .pitch { font-size: clamp(18px, 2vw, 22px); font-weight: 700; margin: 0 0 12px; color: var(--ink); }
+  .ikc-hero p { max-width: 70ch; color: var(--muted); }
+  .ikc-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+  .ikc-btn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 10px 18px; border: 2px solid var(--btn-border); background: var(--btn-bg); color: var(--btn-ink); font: 700 12px/1.3 var(--mono); text-transform: uppercase; letter-spacing: .05em; text-decoration: none; }
+  .ikc-btn:hover { background: var(--spot); border-color: var(--spot); color: var(--spot-ink); text-decoration: none; }
+  .ikc-btn.primary { background: var(--spot); border-color: var(--spot); color: var(--spot-ink); }
+  .ikc-btn.primary:hover { background: var(--btn-bg); border-color: var(--btn-border); color: var(--btn-ink); }
+  .ikc-btn.ghost { background: transparent; color: var(--ink); border-color: var(--border-strong); }
+  .ikc-btn.ghost:hover { background: var(--btn-bg); color: var(--btn-ink); border-color: var(--btn-border); }
+
+  .ikc-section { padding: 36px 0; border-bottom: 1px solid var(--line); }
+  .ikc-section h2 { margin: 6px 0 12px; font: 900 clamp(24px, 3vw, 32px)/1.12 var(--display); letter-spacing: -.025em; }
+  .ikc-section > p { max-width: 74ch; color: var(--muted); }
+
+  .ikc-dl { border: 3px solid var(--spot); background: var(--card); padding: 22px 24px; margin: 18px 0 0; }
+  .ikc-dl-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px; }
+  .ikc-dl strong { font-size: 18px; color: var(--ink); }
+  .ikc-sha { font: 500 12px/1.5 var(--mono); color: var(--muted); word-break: break-all; margin: 8px 0 0; }
+  .ikc-pre { margin: 16px 0 0; padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); overflow-x: auto; font: 500 12.5px/1.55 var(--mono); color: var(--ink); }
+
+  .ikc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin-top: 20px; }
+  .ikc-card { border: 1px solid var(--line); border-top: 3px solid var(--spot); background: var(--card); padding: 18px 20px; }
+  .ikc-card h3 { margin: 0 0 8px; font: 900 17px/1.2 var(--display); text-transform: uppercase; }
+  .ikc-card p { margin: 0 0 10px; font-size: 14.5px; color: var(--muted); line-height: 1.55; }
+  .ikc-card ul { margin: 8px 0 0; padding-left: 18px; font-size: 14px; line-height: 1.6; }
+  .ikc-tag { display: inline-block; margin-bottom: 8px; padding: 3px 8px; border: 1px solid var(--line); background: var(--surface); font: 700 10.5px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--spot-dark); }
+
+  .ikc-table-wrap { overflow-x: auto; margin-top: 18px; border: 1px solid var(--line); background: var(--card); }
+  table.ikc-table { width: 100%; min-width: 600px; border-collapse: collapse; font-size: 14px; }
+  table.ikc-table th, table.ikc-table td { border-bottom: 1px solid var(--line); padding: 12px 14px; text-align: left; vertical-align: top; }
+  table.ikc-table thead th { background: var(--thead-bg); color: var(--thead-ink); font: 700 11.5px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .05em; }
+  table.ikc-table tbody tr:nth-child(even) { background: var(--row-alt); }
+  .ikc-note { margin-top: 16px; padding: 14px 18px; border-left: 3px solid var(--spot); background: var(--accent-tint); font-size: 14.5px; color: var(--ink); max-width: 78ch; }
+  .ikc-footer { padding: 28px 0 40px; font-size: 14px; color: var(--muted); }
+  .ikc-footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
+</style>
+</head>
+<body class="ikc-page">
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="../models/">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../learn.html">Learn</a>
+    <a href="./" aria-current="page">IKC</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="ikc-hero">
+  <div class="wrap">
+    <p class="eyebrow">Open specification · Vendor-neutral · Zero SYCL requirement</p>
+    <h1>Inference Kernel Contract (IKC)</h1>
+    <p class="pitch">Open, hardware-agnostic building blocks for custom GPU inference kernels. Take one piece. Keep your engine.</p>
+    <p>Custom GPU inference engines keep reinventing incompatible weight layouts, unverified kernels, and broken benchmarks. IKC gives Intel, AMD, NVIDIA, and Vulkan engines a shared way to describe memory layouts, declare measured numerical accuracy contracts, inspect compiled kernels for spills, and measure speed honestly. IKC lets every backend keep its own native bare-metal kernels — targeting measured hardware ceilings with no forced runtime or framework — as building blocks toward multi-vendor model splits.</p>
+    <div class="ikc-actions">
+      <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz (108 KiB) ↓</a>
+      <a class="ikc-btn ghost" href="#layers">4-layer schematic ↓</a>
+      <a class="ikc-btn ghost" href="#peers">For engine authors ↓</a>
+    </div>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <section id="quickstart" class="ikc-section" aria-labelledby="qs-title">
+    <p class="eyebrow">5-minute quickstart</p>
+    <h2 id="qs-title">Standalone conformance tool (<code>ikc.pyz</code>)</h2>
+    <p>Pure Python standard library. No GPU, no SDK, and no Arcane checkout required. Licensed under <strong>Apache-2.0</strong>.</p>
+    <div class="ikc-dl">
+      <div class="ikc-dl-head">
+        <div>
+          <strong>ikc.pyz · 110,481 bytes (107.9 KiB)</strong>
+          <p class="ikc-sha">SHA-256: <code>8042b705556f1807bfe83daf322894b6ba29c7a6619caa1d152251136d154612</code></p>
+        </div>
+        <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz ↓</a>
+      </div>
+      <pre class="ikc-pre"><code># 1. Verify the self-test catches corrupted packing, FMA drift, spills, and invalid timing
+python3 ikc.pyz check --demo
+
+# 2. Scan a compiled kernel binary or compiler log (offline, zero GPU required)
+python3 ikc.pyz scan my_kernels.bin  --profile intel-xe     # Level Zero / ocloc .zebin or AOT image
+python3 ikc.pyz scan kernel.hsaco    --profile amd-rocm     # AMDGPU HSACO/ELF metadata
+python3 ikc.pyz scan ptxas_build.log --profile nvidia-cuda  # ptxas -v / cuobjdump resource log
+python3 ikc.pyz scan vk_stats.json   --profile vulkan       # VK_KHR_pipeline_executable_properties JSON
+
+# 3. Verify built-in layout vectors (or test your own C/Rust/Python packer via --cmd)
+python3 ikc.pyz check-layout --list
+python3 ikc.pyz check-layout q8_0-planar
+
+# 4. Generate a preregistered A/B timing plan and compare two scan/timing reports
+python3 ikc.pyz plan --help
+python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
+    </div>
+    <p class="ikc-note"><code>scan</code> prints a concise one-line summary plus offenders by default (add <code>--json</code> for full structured output). Register spills fail closed; private/scratch usage reports as an explicit warning without false-failing zero-spill kernels.</p>
+  </section>
+
+  <section id="layers" class="ikc-section" aria-labelledby="layers-title">
+    <p class="eyebrow">Architecture</p>
+    <h2 id="layers-title">The 4-layer schematic</h2>
+    <p>Each layer is usable on its own. Adopt a single layout header, run the spill scanner in CI, or link a prebuilt zero-SYCL C kernel module — without changing your engine architecture.</p>
+    <div class="ikc-grid">
+      <article class="ikc-card">
+        <span class="ikc-tag">Layer 1 · MIT-0</span>
+        <h3>Data Layouts</h3>
+        <p>Byte-exact coordinate formulas, alignment and tail rules, pure C99 reference packers, and 32 real binary test vectors so different GPUs and engines exchange weights and buffers without mismatch.</p>
+        <ul>
+          <li><a href="../spec/ikc/layouts/q8_0_planar_v1.md">q8_0-planar@1 spec</a> · <a href="../spec/ikc/reference/ikc_q8_0_planar.h">C99 header</a></li>
+          <li><a href="../spec/ikc/layouts/xetile16_v0.md">xetile16_v0 spec</a> · <a href="../spec/ikc/reference/ikc_xetile16.h">C99 header</a></li>
+          <li><a href="../tools/ikc/vectors/manifest.json">32 binary test vectors (manifest.json)</a></li>
+        </ul>
+      </article>
+      <article class="ikc-card">
+        <span class="ikc-tag">Layer 2 · MIT-0</span>
+        <h3>Numerics Contracts</h3>
+        <p>Every kernel declares <code>EXACT</code>, <code>BOUNDED</code> (with measured error limits and domain), or <code>LOSSY</code>. Share declared error bounds across Intel, AMD, and NVIDIA kernels as building blocks toward multi-vendor deployments (full heterogeneous model scheduling and token parity still require per-model qualification).</p>
+        <ul>
+          <li><a href="../arcane/include/kernels/registry/oracles_v0.json">Oracle registry (oracles_v0.json)</a></li>
+          <li><a href="../arcane/include/kernels/registry/layouts_v0.json">Layout registry (layouts_v0.json)</a></li>
+          <li>Bounded real-weight checks vs FP64 reference</li>
+        </ul>
+      </article>
+      <article class="ikc-card">
+        <span class="ikc-tag">Layer 3 · MIT-0 OR Apache-2.0</span>
+        <h3>Zero-SYCL Kernel ABI</h3>
+        <p>Three separate contracts — host C ABI, logical kernel arguments, and compiler binary fingerprint — so OpenCL, plain Level Zero, C, C++, or Rust engines can run verified modules with zero SYCL runtime.</p>
+        <ul>
+          <li><a href="../arcane/include/tier_b/arcane_tier_b_v0.h">arcane_tier_b_v0.h</a> (core C ABI)</li>
+          <li><a href="../arcane/include/tier_b/arcane_tier_b_q8p.h">arcane_tier_b_q8p.h</a> (distinct handles)</li>
+          <li>Caller-owned buffers, lists, and events</li>
+        </ul>
+      </article>
+      <article class="ikc-card">
+        <span class="ikc-tag">Layer 4 · Apache-2.0 / MIT-0</span>
+        <h3>Hardware &amp; Checks</h3>
+        <p>Swappable per-GPU calibration sheets (bandwidth, caches, launch cost, toolchain ceilings) paired with offline spill scanning and honest A/B timing plans.</p>
+        <ul>
+          <li><a href="../playbook/hardware/intel-bmg-g31.md">Intel Arc Pro B70</a> &amp; <a href="../playbook/hardware/intel-xe-lpg-265k.md">Core Ultra 7 265K Xe-LPG</a> sheets (live)</li>
+          <li><a href="../playbook/hardware/nvidia-titan-rtx.md">NVIDIA TITAN RTX</a> &amp; <a href="../playbook/hardware/amd-rx-9060-xt.md">AMD RX 9060 XT</a> sheets (live)</li>
+          <li><a href="../results/ikc-windows-3vendor-vulkan.md">3-vendor Intel/NVIDIA/AMD &amp; Windows Vulkan proof</a></li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <section id="backends" class="ikc-section" aria-labelledby="backends-title">
+    <p class="eyebrow">Multi-vendor matrix</p>
+    <h2 id="backends-title">Backend profile status</h2>
+    <p>One tool across vendors. Every profile keeps the backend honest about what its driver exposes — missing stats report <code>null / unsupported</code>, never fake zeros.</p>
+    <div class="ikc-table-wrap">
+      <table class="ikc-table">
+        <thead>
+          <tr>
+            <th>Profile</th>
+            <th>Status</th>
+            <th>What works today</th>
+            <th>Next step</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>intel-xe</code></td>
+            <td><strong>Live verified</strong></td>
+            <td>Offline <code>ocloc</code> / OpenCL C 3.0 <code>.zebin</code> &amp; JIT dump scan, spill/scratch gates, zero-SYCL Level Zero C ABI (Linux <code>dlopen</code> + Windows <code>LoadLibraryExA("ze_loader.dll")</code> verified), calibrated <a href="../playbook/hardware/intel-bmg-g31.md">B70</a> &amp; <a href="../playbook/hardware/intel-xe-lpg-265k.md">Core Ultra 7 265K Xe-LPG</a> sheets.</td>
+            <td>B50/B60 live calibrated sheets.</td>
+          </tr>
+          <tr>
+            <td><code>vulkan</code></td>
+            <td><strong>Live verified</strong></td>
+            <td><code>L</code> bijection, <code>N</code> FP64 bounds, <code>P-method</code> ABBA timing, and <code>VK_KHR_pipeline_executable_properties</code> stats on Mesa ANV (<code>spill_count=0</code>; <code>spill_bytes=null/unsupported</code>). Live Windows probe across Intel 1.4.364, AMD 1.4.329 LLPC, and NVIDIA 1.4.341 confirmed all three omit spill stats and fail closed (<code>UNSUPPORTED</code>) — see <a href="../results/ikc-windows-3vendor-vulkan.md">3-vendor Vulkan receipt</a>.</td>
+            <td>Track future driver additions of Vulkan spill-count / spill-byte statistics on Windows ICDs.</td>
+          </tr>
+          <tr>
+            <td><code>amd-rocm</code></td>
+            <td><strong>Live verified</strong></td>
+            <td>Pure-stdlib HSACO/ELF AMDGPU metadata scanner verified live on Windows AMD Radeon RX 9060 XT (<code>gfx1200</code>, <code>amdhsa v1.2</code>: clean=PASS, 205-VGPR spill=FAIL with honest <code>spill_bytes=null</code>, scratch=WARN), calibrated <a href="../playbook/hardware/amd-rx-9060-xt.md">RX 9060 XT sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Linux ROCm / <code>hipcc</code> CDNA &amp; RDNA 3 live sheets.</td>
+          </tr>
+          <tr>
+            <td><code>nvidia-cuda</code></td>
+            <td><strong>Live verified</strong></td>
+            <td>Pure-stdlib <code>ptxas -v</code> / <code>cuobjdump</code> scanner verified live on Windows NVIDIA TITAN RTX (<code>sm_75</code>, CUDA 12.9: clean=PASS, 2,088 B spill=FAIL, stack=WARN; honest <code>spill_bytes=null/unsupported</code> on all <code>cuobjdump</code> resource-only logs), calibrated <a href="../playbook/hardware/nvidia-titan-rtx.md">TITAN RTX sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Ada / Blackwell live calibrated sheets.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="peers" class="ikc-section" aria-labelledby="peers-title">
+    <p class="eyebrow">Community adoption</p>
+    <h2 id="peers-title">Built for peer engines and solo kernel authors</h2>
+    <p>IKC is not an Arcane-only wrapper. Projects like <strong>xe-serve</strong>, <strong>b-line</strong>, and independent GPU inference developers on GitHub can adopt a single piece immediately — and register their own layouts, kernel cards, or hardware sheets as equal peers while keeping kernel source in their own repos under their own licenses.</p>
+    <div class="ikc-grid">
+      <div class="ikc-card">
+        <h3>OpenCL C / Level Zero</h3>
+        <p>Run <code>ikc.pyz scan</code> straight on existing <code>ocloc</code> outputs or driver JIT dumps. Optionally load zero-SYCL <code>.zebin</code> modules directly on your active Level Zero command list without touching your scheduler.</p>
+      </div>
+      <div class="ikc-card">
+        <h3>CUDA / ROCm / HIP</h3>
+        <p>Use the pure C99 layout packers and numerical contracts so AMD, NVIDIA, and Intel cards share identical byte layouts and error bounds when collaborating on a single model.</p>
+      </div>
+      <div class="ikc-card">
+        <h3>SYCL / Vulkan / Rust</h3>
+        <p>Consume layouts, binary vectors, and honest timing plans in any language. Bind the plain C ABI from Rust, C, or C++ — zero runtime lock-in.</p>
+      </div>
+    </div>
+    <p class="ikc-note"><strong>Split licensing:</strong> specs, schemas, and golden vectors are <strong>MIT-0</strong>; standalone <code>ikc.pyz</code> tooling is <strong>Apache-2.0</strong>; reference C99 layout headers and Tier B C ABI headers are <strong>MIT-0 OR Apache-2.0</strong>.</p>
+  </section>
+</main>
+
+<footer class="ikc-footer">
+  <div class="wrap">
+    <strong>neural.download</strong>
+    <a href="../">Home</a>
+    <a href="../downloads.html">Downloads</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../windows/">Windows preview</a>
+    <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub ↗</a>
+    <span>Independent community lab. All trademarks belong to their respective owners.</span>
+  </div>
+</footer>
+</body>
+</html>

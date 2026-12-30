@@ -271,8 +271,13 @@ void plan_checks() {
 
 // format_pass_enabled() decides per block without a ModeScope; Mode::on takes every supported pair.
 void pair_checks() {
-    const uint32_t formats[] = {GGML_IQ2_XXS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ1_S};
-    for (const uint32_t g : formats)
+    const uint32_t formats[] = {GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ1_S};
+    for (const uint32_t g : formats) {
+        check(llm::supported_format(g), "supported_format " + std::string(ggml_type_name(g)));
+        check(llm::gate_up_pass_enabled(g, g) == llm::format_pass_enabled(g, true),
+              "gate_up_pass_enabled " + std::string(ggml_type_name(g)));
+        check(llm::down_pass_enabled(g) == llm::format_pass_enabled(g, false),
+              "down_pass_enabled " + std::string(ggml_type_name(g)));
         for (const uint32_t d : formats) {
             const std::string what = std::string(ggml_type_name(g)) + " + " + ggml_type_name(d);
             const bool want = llm::format_pass_enabled(g, true) && llm::format_pass_enabled(d, false);
@@ -281,9 +286,15 @@ void pair_checks() {
             const uint32_t other = g == formats[0] ? formats[1] : formats[0];
             check(llm::supported_block(g, g, d) && !llm::supported_block(g, other, d), "pair Mode::on " + what);
         }
+    }
     llm::ModeScope on(llm::Mode::on);
-    check(!llm::supported_block(GGML_IQ2_XS, GGML_IQ2_XS, GGML_IQ2_S), "pair of an unsupported gate format");
-    check(!llm::supported_block(GGML_IQ2_S, GGML_IQ2_S, GGML_Q2_K), "pair of an unsupported down format");
+    check(llm::supported_block(GGML_IQ2_XS, GGML_IQ2_XS, GGML_IQ2_S), "pair of supported IQ2_XS gate + IQ2_S down");
+    check(!llm::supported_format(GGML_IQ1_M) && !llm::supported_format(GGML_Q2_K),
+          "unsupported formats rejected by supported_format");
+    check(!llm::gate_up_pass_enabled(GGML_IQ1_M, GGML_IQ1_M) && !llm::down_pass_enabled(GGML_Q2_K),
+          "unsupported formats rejected by pass_enabled helpers");
+    check(!llm::supported_block(GGML_IQ1_M, GGML_IQ1_M, GGML_IQ2_S), "pair of an unsupported gate format (IQ1_M)");
+    check(!llm::supported_block(GGML_IQ2_S, GGML_IQ2_S, GGML_Q2_K), "pair of an unsupported down format (Q2_K)");
 }
 
 template <uint32_t T, bool GATE>
@@ -404,6 +415,12 @@ void guards(sycl::queue& q) {
     llm::ModeScope on(llm::Mode::on);
     check(llm::gate_up_ok(true, T, w, sg, u, sg, x, y, good.data(), 8, 64, 64, FF, E, LIMIT), "guard control gate_up");
     check(llm::down_ok(true, T, w, sd, x, y, good.data(), 8, 64, E, FF), "guard control down");
+    const size_t sg_xs = size_t(FF) * llm::row_bytes(GGML_IQ2_XS, E);
+    const size_t sd_xs = size_t(E) * llm::row_bytes(GGML_IQ2_XS, FF);
+    check(llm::gate_up_ok(true, GGML_IQ2_XS, w, sg_xs, u, sg_xs, x, y, good.data(), 8, 64, 64, FF, E, LIMIT),
+          "guard positive policy IQ2_XS gate_up (host-only, no submission)");
+    check(llm::down_ok(true, GGML_IQ2_XS, w, sd_xs, x, y, good.data(), 8, 64, E, FF),
+          "guard positive policy IQ2_XS down (host-only, no submission)");
     const auto gate = [&](const char* what, sycl::queue& qq, uint32_t t, const uint8_t* g, size_t gs, const uint8_t* up,
                           size_t us, const float* in, float* out, const Hit* h, int n, int M, int nl, int ff, int k, float lim) {
         check(!llm::try_launch_gate_up(qq, t, g, gs, up, us, in, out, h, n, M, nl, ff, k, lim),
@@ -415,7 +432,13 @@ void guards(sycl::queue& q) {
     };
     const Hit* h = good.data();
     gate("out of order", ooo, T, w, sg, u, sg, x, y, h, 8, 64, 64, FF, E, LIMIT);
-    for (uint32_t t : {uint32_t(GGML_IQ1_M), uint32_t(GGML_IQ2_XS), uint32_t(GGML_Q2_K)}) {
+    // Only genuinely unsupported formats may enter this dummy-address refusal loop (IQ2_XS is supported since W34B1
+    // and would pass format checks and submit dummy pointers to the GPU). Verify IQ2_XS policy purely on host instead.
+    check(llm::supported_format(GGML_IQ2_XS) && llm::format_pass_enabled(GGML_IQ2_XS, true) &&
+              llm::format_pass_enabled(GGML_IQ2_XS, false) && llm::gate_up_pass_enabled(GGML_IQ2_XS, GGML_IQ2_XS) &&
+              llm::down_pass_enabled(GGML_IQ2_XS),
+          "guard policy: IQ2_XS is supported and must never use dummy-address refusal");
+    for (uint32_t t : {uint32_t(GGML_IQ1_M), uint32_t(GGML_Q2_K)}) {
         gate("format", q, t, w, sg * 4, u, sg * 4, x, y, h, 8, 64, 64, FF, E, LIMIT);
         down("format", q, t, w, sd * 4, x, y, h, 8, 64, E, FF);
     }

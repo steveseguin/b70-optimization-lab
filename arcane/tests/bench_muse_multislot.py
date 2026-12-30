@@ -308,6 +308,11 @@ def parse_wide_stdout(lines: list[str]) -> dict[str, Any]:
         "decode_slots": None,
         "decode_ctx": None,
         "decode_mtp": None,
+        "wide_decode_count": 0,
+        "wide_decode_malformed": 0,
+        "wide_parity_count": 0,
+        "wide_parity_malformed": 0,
+        "wide_parity_records": [],
         "parity": None,
         "parity_exact_pass": None,
         "parity_first_diff": None,
@@ -339,6 +344,7 @@ def parse_wide_stdout(lines: list[str]) -> dict[str, Any]:
         elif s.startswith("WIDE_DECODE"):
             m = RE_WIDE_DECODE.search(s)
             if m:
+                res["wide_decode_count"] += 1
                 res["batch_size"] = int(m.group(1))
                 res["gen_tokens_reported"] = int(m.group(2))
                 res["decode_tokens"] = int(m.group(3))
@@ -352,30 +358,49 @@ def parse_wide_stdout(lines: list[str]) -> dict[str, Any]:
                 res["decode_slots"] = _to_int(br.get("slots"))
                 res["decode_ctx"] = _to_int(br.get("ctx"))
                 res["decode_mtp"] = _to_int(br.get("mtp"))
+            else:
+                res["wide_decode_malformed"] += 1
         elif s.startswith("WIDE_PARITY ") or s.startswith("WIDE_PARITY  "):
             m = RE_WIDE_PARITY.search(s)
             if m:
-                exact_slots, expected_slots = int(m.group(7)), int(m.group(8))
-                status = m.group(9).strip()
-                total_toks = int(m.group(5))
+                res["wide_parity_count"] += 1
+                slots_end = int(m.group(1))
                 psteps = int(m.group(2))
                 gsteps = int(m.group(3))
-                res["parity"] = {
-                    "slots_end": int(m.group(1)),
+                matched_toks = int(m.group(4))
+                total_toks = int(m.group(5))
+                exact_slots, expected_slots = int(m.group(7)), int(m.group(8))
+                status = m.group(9).strip()
+                expected_total = expected_slots * (psteps + 1) if expected_slots > 0 else -1
+                rec = {
+                    "slots_end": slots_end,
                     "parity_steps": psteps,
                     "gen_steps": gsteps,
-                    "matched_tokens": int(m.group(4)),
+                    "matched_tokens": matched_toks,
                     "total_tokens": total_toks,
                     "match_pct": float(m.group(6)),
                     "exact_slots": exact_slots,
                     "expected_slots": expected_slots,
                     "status": status,
                     "full_coverage": (psteps == gsteps and gsteps > 0),
-                    "exact_pass": (status == "EXACT PASS" and exact_slots == expected_slots and total_toks > 0 and psteps == gsteps and gsteps > 0),
+                    "exact_pass": (
+                        status == "EXACT PASS"
+                        and expected_slots > 0
+                        and slots_end == expected_slots - 1
+                        and exact_slots == expected_slots
+                        and psteps == gsteps
+                        and gsteps > 0
+                        and total_toks == expected_total
+                        and matched_toks == total_toks
+                    ),
                     # +1 accounts for the prefill next-token compared before the forward_chunk loop.
                     "tokens_per_slot": (psteps + 1) if expected_slots > 0 else None,
                 }
-                res["parity_exact_pass"] = res["parity"]["exact_pass"]
+                res["wide_parity_records"].append(rec)
+                res["parity"] = rec
+                res["parity_exact_pass"] = rec["exact_pass"] if res["wide_parity_count"] == 1 else False
+            else:
+                res["wide_parity_malformed"] += 1
         elif s.startswith("WIDE_PARITY_FIRST_DIFF"):
             m = RE_PARITY_FIRST_DIFF.search(s)
             if m:
@@ -615,10 +640,74 @@ def run_wide_arm(
             journal_checked = False
             journal_error = str(exc)
 
+    return evaluate_wide_arm(
+        stdout_lines=stdout_lines,
+        stderr_text=stderr_text,
+        label=label,
+        mode=mode,
+        kv_requested=kv_norm,
+        kv_effective=kv_effective,
+        kv_override_note=kv_override_note,
+        slots=slots,
+        wide_bench=wide_bench,
+        ctx=ctx,
+        gen_tokens=gen_tokens,
+        rc=rc,
+        timed_out=timed_out,
+        run_error=run_error,
+        gpu_fault_abort=gpu_fault_abort,
+        wall_s=wall_s,
+        journal_checked=(journal_checked and cursor is not None),
+        journal_error=journal_error,
+        new_faults=new_faults,
+        fault_lines=fault_lines,
+        timeout_s=float(args.timeout_s),
+        cmd=cmd,
+        engine_cmd=engine_cmd,
+        stdout_path=str(stdout_path),
+        stderr_path=str(stderr_path),
+        extra_fail_rules=extra_fail_rules,
+    )
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def evaluate_wide_arm(
+    *,
+    stdout_lines: list[str],
+    stderr_text: str,
+    label: str,
+    mode: str,
+    kv_requested: str,
+    kv_effective: str,
+    kv_override_note: str | None,
+    slots: int,
+    wide_bench: int,
+    ctx: int,
+    gen_tokens: int,
+    rc: int | None,
+    timed_out: bool,
+    run_error: str | None,
+    gpu_fault_abort: bool,
+    wall_s: float,
+    journal_checked: bool,
+    journal_error: str | None,
+    new_faults: int,
+    fault_lines: list[str],
+    timeout_s: float,
+    cmd: list[str],
+    engine_cmd: list[str],
+    stdout_path: str,
+    stderr_path: str,
+    extra_fail_rules: str | None = None,
+) -> dict[str, Any]:
+    """Pure collector gate for a --wide-bench arm (#711): binds parity, identity, and faults to observed outputs."""
     parsed = parse_wide_stdout(stdout_lines)
     meta = parse_stderr_meta(stderr_text)
     ready = parsed["ready"] or {}
-    cap = parsed["cap"] or {}
 
     observed_slots = _to_int(ready.get("slots"))
     if observed_slots is None:
@@ -632,7 +721,7 @@ def run_wide_arm(
     require_exact = (mode == "lossless" and wide_bench in EXACT_PARITY_SLOTS)
     failures: list[str] = []
     if timed_out:
-        failures.append(f"timed out after {args.timeout_s}s")
+        failures.append(f"timed out after {timeout_s}s")
     if run_error and run_error not in failures:
         failures.append(run_error)
     if rc != 0:
@@ -641,40 +730,110 @@ def run_wide_arm(
         failures.append(f"engine @@ERR lines: {parsed['engine_errors'][:3]}")
     if meta["oom_detected"]:
         failures.append(f"OOM / VRAM-budget lines: {meta['oom_lines'][:2]}")
-    if parsed["agg_tok_s"] is None or parsed["ms_per_step"] is None:
+    if parsed["wide_decode_malformed"] > 0:
+        failures.append(f"malformed WIDE_DECODE lines={parsed['wide_decode_malformed']}")
+    if parsed["wide_decode_count"] == 0 or parsed["agg_tok_s"] is None or parsed["ms_per_step"] is None:
         failures.append("missing WIDE_DECODE throughput line")
-    if observed_slots is not None and observed_slots != slots:
+    elif parsed["wide_decode_count"] > 1:
+        failures.append(f"duplicate WIDE_DECODE summary lines={parsed['wide_decode_count']}")
+    if parsed["wide_parity_malformed"] > 0:
+        failures.append(f"malformed WIDE_PARITY lines={parsed['wide_parity_malformed']}")
+    if parsed["wide_parity_count"] > 1:
+        failures.append(f"duplicate/contradictory WIDE_PARITY summary lines={parsed['wide_parity_count']}")
+    if observed_slots is None:
+        failures.append(f"missing observed slots (requested {slots})")
+    elif observed_slots != slots:
         failures.append(f"observed slots={observed_slots} != requested {slots}")
-    if parsed["batch_size"] is not None and parsed["batch_size"] != wide_bench:
+    if observed_ctx is None:
+        failures.append(f"missing observed ctx (requested {ctx})")
+    elif observed_ctx != ctx:
+        failures.append(f"observed ctx={observed_ctx} != requested {ctx}")
+    if observed_kv is None:
+        failures.append(f"missing observed kv (requested {kv_effective})")
+    elif normalize_kv(observed_kv) != kv_effective:
+        failures.append(f"observed kv={observed_kv} != requested {kv_effective}")
+    if parsed["batch_size"] is None:
+        failures.append(f"missing WIDE_DECODE B (requested {wide_bench})")
+    elif parsed["batch_size"] != wide_bench:
         failures.append(f"WIDE_DECODE B={parsed['batch_size']} != {wide_bench}")
+    if parsed["gen_tokens_reported"] is None:
+        failures.append(f"missing WIDE_DECODE gen (requested {gen_tokens})")
+    elif parsed["gen_tokens_reported"] != gen_tokens:
+        failures.append(f"WIDE_DECODE gen={parsed['gen_tokens_reported']} != requested {gen_tokens}")
+    expected_decode_toks = wide_bench * gen_tokens
+    if parsed["decode_tokens"] is None:
+        failures.append(f"missing WIDE_DECODE token count (expected {expected_decode_toks})")
+    elif parsed["decode_tokens"] != expected_decode_toks:
+        failures.append(f"WIDE_DECODE tokens={parsed['decode_tokens']} != B*gen={expected_decode_toks}")
     if parsed["cap"] is not None and slots > 1:
         if parsed["wide_mask"] != 1:
             failures.append(f"@@CAP wide_mask={parsed['wide_mask']} != 1")
         if parsed["slot_chunk"] != 1:
             failures.append(f"@@CAP slot_chunk={parsed['slot_chunk']} != 1")
+
+    parity_bound_ok = False
     if require_exact:
         p = parsed["parity"]
-        if not p or not p["exact_pass"]:
-            failures.append(
-                f"lossless exact parity required for S={wide_bench}: "
-                + (f"{p['exact_slots']}/{p['expected_slots']} exact, {p['match_pct']:.2f}% tokens ({p['status']})" if p else "no WIDE_PARITY line")
-            )
+        expected_total_ids = wide_bench * (gen_tokens + 1)
+        p_errs: list[str] = []
+        if parsed["wide_parity_count"] != 1 or not p:
+            p_errs.append(f"expected exactly 1 WIDE_PARITY line, got {parsed['wide_parity_count']}")
+        else:
+            if p["status"] != "EXACT PASS":
+                p_errs.append(f"status={p['status']!r} != 'EXACT PASS'")
+            if p["expected_slots"] != wide_bench:
+                p_errs.append(f"expected_slots={p['expected_slots']} != B={wide_bench}")
+            if p["exact_slots"] != wide_bench:
+                p_errs.append(f"exact_slots={p['exact_slots']} != B={wide_bench}")
+            if p["slots_end"] != wide_bench - 1:
+                p_errs.append(f"slots_end={p['slots_end']} != B-1={wide_bench - 1}")
+            if p["parity_steps"] != gen_tokens or p["gen_steps"] != gen_tokens:
+                p_errs.append(f"steps={p['parity_steps']}/{p['gen_steps']} != requested gen={gen_tokens}")
+            if p["total_tokens"] != expected_total_ids:
+                p_errs.append(f"total_tokens={p['total_tokens']} != B*(gen+1)={expected_total_ids}")
+            if p["matched_tokens"] != expected_total_ids:
+                p_errs.append(f"matched_tokens={p['matched_tokens']} != B*(gen+1)={expected_total_ids}")
+            if not p["exact_pass"]:
+                p_errs.append("parsed exact_pass=False")
+        parity_bound_ok = not p_errs
+        if p_errs:
+            failures.append(f"lossless exact parity failed for S={wide_bench}: " + "; ".join(p_errs))
             if parsed["parity_first_diff"]:
                 failures.append(f"first_diff={parsed['parity_first_diff']}")
-    if extra_fail_rules:
-        if observed_ctx is not None and ctx and observed_ctx != ctx and "ctx=" in extra_fail_rules:
-            failures.append(f"observed ctx={observed_ctx} != {ctx}")
-        if observed_kv is not None and kv_effective and observed_kv != kv_effective and "kv=" in extra_fail_rules:
-            failures.append(f"observed kv={observed_kv} != {kv_effective}")
-    if not journal_checked or cursor is None:
-        failures.append(f"kernel journal fault delta not verified ({journal_error})")
-    if new_faults > 0:
-        failures.append(f"{new_faults} new kernel GPU fault lines")
 
-    result: dict[str, Any] = {
+    if extra_fail_rules:
+        if "ctx=" in extra_fail_rules and (observed_ctx is None or observed_ctx != ctx):
+            msg = f"observed ctx={observed_ctx} != {ctx}"
+            if msg not in failures:
+                failures.append(msg)
+        if "kv=" in extra_fail_rules and (observed_kv is None or normalize_kv(observed_kv) != kv_effective):
+            msg = f"observed kv={observed_kv} != {kv_effective}"
+            if msg not in failures:
+                failures.append(msg)
+
+    if not journal_checked:
+        fault_status = "unverified"
+        reported_faults: int | None = None
+        failures.append(f"kernel journal fault delta not verified ({journal_error})")
+    elif new_faults > 0:
+        fault_status = "faults_detected"
+        reported_faults = int(new_faults)
+        failures.append(f"{new_faults} new kernel GPU fault lines")
+    else:
+        fault_status = "verified_zero"
+        reported_faults = 0
+
+    exactness_qualification = (
+        ("lossless_exact_verified" if (parity_bound_ok and not failures) else "lossless_exact_failed")
+        if require_exact
+        else "unqualified_throughput_only"
+    )
+    prompt_len = parsed["prefill_prompt_len"]
+    occupied_pos = (prompt_len + gen_tokens) if prompt_len is not None else None
+    return {
         "label": label,
         "mode": mode,
-        "kv_requested": kv_norm,
+        "kv_requested": kv_requested,
         "kv": kv_effective,
         "kv_override_note": kv_override_note,
         "slots": slots,
@@ -702,47 +861,172 @@ def run_wide_arm(
         "load_phases": meta["load_phases"],
         "load_total_s": meta["load_total_s"],
         "vram_gib": meta["vram_gib"],
-        "prefill_prompt_len": parsed["prefill_prompt_len"],
+        "prefill_prompt_len": prompt_len,
+        "prompt_len_per_slot": prompt_len,
+        "occupied_positions_per_slot": occupied_pos,
         "prefill_tokens": parsed["prefill_tokens"],
         "prefill_ms": parsed["prefill_ms"],
         "prefill_agg_tok_s": parsed["prefill_agg_tok_s"],
         "batch_size": parsed["batch_size"],
+        "gen_tokens_reported": parsed["gen_tokens_reported"],
         "decode_tokens": parsed["decode_tokens"],
         "decode_ms": parsed["decode_ms"],
         "agg_tok_s": parsed["agg_tok_s"],
         "slot_tok_s": parsed["slot_tok_s"],
         "ms_per_step": parsed["ms_per_step"],
+        "wide_decode_count": parsed["wide_decode_count"],
+        "wide_parity_count": parsed["wide_parity_count"],
         "parity": parsed["parity"],
-        "parity_exact_pass": parsed["parity_exact_pass"],
+        "parity_exact_pass": (parity_bound_ok if require_exact else parsed["parity_exact_pass"]),
         "parity_match_pct": parsed["parity"]["match_pct"] if parsed["parity"] else None,
         "parity_first_diff": parsed["parity_first_diff"],
+        "exactness_qualification": exactness_qualification,
         "slot0_tokens_count": len(parsed["slot0_tokens"]) if parsed["slot0_tokens"] is not None else None,
         "engine_errors": parsed["engine_errors"],
         "oom_detected": meta["oom_detected"],
         "stderr_tail": meta["stderr_tail"],
-        "stdout_log": str(stdout_path),
-        "stderr_log": str(stderr_path),
-        "new_gpu_faults": new_faults,
+        "stdout_log": stdout_path,
+        "stderr_log": stderr_path,
+        "fault_status": fault_status,
+        "new_gpu_faults": reported_faults,
         "gpu_fault_lines": fault_lines[:10],
-        "journal_checked": journal_checked and cursor is not None,
+        "journal_checked": bool(journal_checked),
         "journal_error": journal_error,
         "exact_parity_required": require_exact,
         "pass": not failures,
         "failures": failures,
     }
-    return result
 
 
-def _write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+def evaluate_s1_arm(
+    *,
+    stdout_lines: list[str],
+    stderr_text: str,
+    label: str,
+    mode: str,
+    kv_requested: str,
+    kv_effective: str,
+    ctx: int,
+    gen_tokens: int,
+    rc: int | None,
+    timed_out: bool,
+    run_error: str | None,
+    gpu_fault_abort: bool,
+    wall_s: float,
+    prefill_ms: float | None,
+    decode_ms: float | None,
+    dec_toks: int,
+    journal_checked: bool,
+    journal_error: str | None,
+    new_faults: int,
+    fault_lines: list[str],
+    timeout_s: float,
+    stdout_path: str,
+    stderr_path: str,
+) -> dict[str, Any]:
+    """Pure collector gate for the S=1 --serve baseline arm (#711)."""
+    parsed = parse_wide_stdout(stdout_lines)
+    meta = parse_stderr_meta(stderr_text)
+    ready = parsed["ready"] or {}
+
+    observed_slots = _to_int(ready.get("slots"))
+    if observed_slots is None:
+        observed_slots = meta["loaded_slots"]
+    observed_ctx = _to_int(ready.get("ctx"))
+    if observed_ctx is None:
+        observed_ctx = meta["loaded_ctx"]
+    observed_kv = ready.get("kv") or meta["loaded_kv"]
+
+    decode_steps = dec_toks - 1 if dec_toks > 0 else 0
+    agg_tps = (decode_steps * 1000.0 / decode_ms) if (decode_ms and decode_ms > 0 and decode_steps > 0) else None
+    ms_per_step = (decode_ms / decode_steps) if (decode_ms and decode_steps > 0) else None
+
+    failures: list[str] = []
+    if timed_out:
+        failures.append(f"timed out after {timeout_s}s")
+    if run_error:
+        failures.append(run_error)
+    if rc != 0:
+        failures.append(f"nonzero returncode {rc}")
+    if parsed["engine_errors"]:
+        failures.append(f"engine @@ERR lines: {parsed['engine_errors'][:3]}")
+    if meta["oom_detected"]:
+        failures.append(f"OOM / VRAM-budget lines: {meta['oom_lines'][:2]}")
+    if observed_slots is None:
+        failures.append("missing observed slots (expected 1)")
+    elif observed_slots != 1:
+        failures.append(f"observed slots={observed_slots} != 1")
+    if observed_ctx is None:
+        failures.append(f"missing observed ctx (requested {ctx})")
+    elif observed_ctx != ctx:
+        failures.append(f"observed ctx={observed_ctx} != requested {ctx}")
+    if observed_kv is None:
+        failures.append(f"missing observed kv (requested {kv_effective})")
+    elif normalize_kv(observed_kv) != kv_effective:
+        failures.append(f"observed kv={observed_kv} != requested {kv_effective}")
+    if dec_toks != gen_tokens + 1:
+        failures.append(f"expected G emitted tokens={gen_tokens + 1}, got {dec_toks}")
+    if agg_tps is None:
+        failures.append("missing @@DONE decode timing")
+
+    if not journal_checked:
+        fault_status = "unverified"
+        reported_faults: int | None = None
+        failures.append(f"kernel journal fault delta not verified ({journal_error})")
+    elif new_faults > 0:
+        fault_status = "faults_detected"
+        reported_faults = int(new_faults)
+        failures.append(f"new GPU faults={new_faults}")
+    else:
+        fault_status = "verified_zero"
+        reported_faults = 0
+
+    return {
+        "label": label, "mode": mode, "slots": 1, "wide_bench": 0,
+        "kv": kv_effective, "kv_requested": kv_requested, "ctx": ctx, "gen_tokens": gen_tokens,
+        "returncode": rc,
+        "timed_out": timed_out, "gpu_fault_abort": gpu_fault_abort, "wall_s": round(wall_s, 3),
+        "ready": ready, "ready_line": parsed["ready_line"],
+        "cap": parsed["cap"], "cap_line": parsed["cap_line"],
+        "wide_mask": None, "slot_chunk": None,
+        "load_s": meta["load_s"], "load_phases": meta["load_phases"], "load_total_s": meta["load_total_s"],
+        "vram_gib": meta["vram_gib"],
+        "prefill_ms": prefill_ms, "prefill_agg_tok_s": (4 * 1000.0 / prefill_ms) if (prefill_ms and prefill_ms > 0) else None,
+        "s1_prompt_ids": [1, 12, 38, 74],
+        "prompt_len_per_slot": 4,
+        "occupied_positions_per_slot": 4 + gen_tokens,
+        "timing_boundary": "serve_G_minus_prefill_token",
+        "decode_ms": decode_ms, "agg_tok_s": round(agg_tps, 3) if agg_tps is not None else None,
+        "slot_tok_s": round(agg_tps, 3) if agg_tps is not None else None,
+        "ms_per_step": round(ms_per_step, 3) if ms_per_step is not None else None,
+        "parity": None, "parity_match_pct": None, "parity_exact_pass": None, "parity_first_diff": None,
+        "exactness_qualification": "single_slot_baseline",
+        "observed_slots": observed_slots, "observed_ctx": observed_ctx, "observed_kv": observed_kv,
+        "oom_detected": meta["oom_detected"], "engine_errors": parsed["engine_errors"],
+        "journal_checked": bool(journal_checked), "journal_error": journal_error,
+        "fault_status": fault_status,
+        "new_gpu_faults": reported_faults, "fault_lines": fault_lines[:10],
+        "stdout_log": stdout_path, "stderr_log": stderr_path,
+        "failures": failures, "pass": not failures,
+    }
 
 
 def summarize_wide(runs: list[dict[str, Any]], s1_baseline_flag: bool) -> dict[str, Any]:
     by_mode: dict[str, dict[int, float]] = {}
+    excluded_s1_modes: list[str] = []
     for r in runs:
-        if r.get("agg_tok_s") is not None and not r.get("timed_out") and r.get("returncode") == 0:
+        qualified = (
+            r.get("pass") is True
+            and r.get("journal_checked") is True
+            and r.get("new_gpu_faults") == 0
+            and r.get("agg_tok_s") is not None
+            and not r.get("timed_out")
+            and r.get("returncode") == 0
+        )
+        if qualified:
             by_mode.setdefault(r["mode"], {})[int(r["slots"])] = float(r["agg_tok_s"])
+        elif int(r.get("slots") or 0) == 1 and r["mode"] not in excluded_s1_modes:
+            excluded_s1_modes.append(r["mode"])
 
     s1_baselines: dict[str, float] = {}
     speedups_vs_s1: dict[str, dict[str, float | None]] = {}
@@ -773,13 +1057,14 @@ def summarize_wide(runs: list[dict[str, Any]], s1_baseline_flag: bool) -> dict[s
                     "s1_agg_tok_s": s1_tps,
                     "agg_tok_s": agg,
                     "speedup_vs_s1": round(agg / s1_tps, 4) if agg is not None and s1_tps > 0 else None,
+                    "metric_scope": "aggregate_throughput_ratio_not_per_user",
                     "is_focus_slot": s in S1_COMPARE_SLOTS,
                 })
 
-    # Also compute aggregate ratios across modes (geomean speedup for S=4,5,8 when all present).
     summary: dict[str, Any] = {
         "runs": runs,
         "s1_baselines": s1_baselines,
+        "excluded_unqualified_s1_modes": excluded_s1_modes,
         "speedups_vs_s1": speedups_vs_s1,
         "s1_baseline_comparison": s1_comparison,
         "s1_baseline_flag": s1_baseline_flag,
@@ -937,45 +1222,31 @@ def run_s1_serve_arm(
         except Exception as exc:  # noqa: BLE001
             journal_checked = False
             journal_error = str(exc)
-    parsed = parse_wide_stdout(stdout_lines)
-    meta = parse_stderr_meta(stderr_text)
-    ready = parsed["ready"] or {}
-    decode_steps = dec_toks - 1 if dec_toks > 0 else 0
-    agg_tps = (decode_steps * 1000.0 / decode_ms) if (decode_ms and decode_ms > 0 and decode_steps > 0) else None
-    ms_per_step = (decode_ms / decode_steps) if (decode_ms and decode_steps > 0) else None
-    failures: list[str] = []
-    if timed_out:
-        failures.append(f"timed out after {args.timeout_s}s")
-    if run_error:
-        failures.append(run_error)
-    if new_faults > 0:
-        failures.append(f"new GPU faults={new_faults}")
-    if dec_toks != gen_tokens + 1:
-        failures.append(f"expected G emitted tokens={gen_tokens + 1}, got {dec_toks}")
-    if agg_tps is None:
-        failures.append("missing @@DONE decode timing")
-    return {
-        "label": label, "mode": mode, "slots": 1, "wide_bench": 0,
-        "kv": kv_effective, "kv_requested": kv_norm, "ctx": ctx, "gen_tokens": gen_tokens,
-        "returncode": proc.returncode if proc is not None else None,
-        "timed_out": timed_out, "gpu_fault_abort": gpu_fault_abort, "wall_s": round(wall_s, 3),
-        "ready": ready, "ready_line": parsed["ready_line"],
-        "cap": parsed["cap"], "cap_line": parsed["cap_line"],
-        "wide_mask": None, "slot_chunk": None,
-        "load_s": meta["load_total_s"], "load_phases": meta["load_phases"], "load_total_s": meta["load_total_s"],
-        "vram_gib": meta["vram_gib"],
-        "prefill_ms": prefill_ms, "prefill_agg_tok_s": (4 * 1000.0 / prefill_ms) if (prefill_ms and prefill_ms > 0) else None,
-        "decode_ms": decode_ms, "agg_tok_s": round(agg_tps, 3) if agg_tps is not None else None,
-        "slot_tok_s": round(agg_tps, 3) if agg_tps is not None else None,
-        "ms_per_step": round(ms_per_step, 3) if ms_per_step is not None else None,
-        "parity": None, "parity_match_pct": None, "parity_exact_pass": None, "parity_first_diff": None,
-        "observed_slots": 1, "observed_ctx": ctx, "observed_kv": kv_effective,
-        "oom_detected": False, "engine_errors": parsed["engine_errors"],
-        "journal_checked": journal_checked, "journal_error": journal_error,
-        "new_gpu_faults": new_faults, "fault_lines": fault_lines,
-        "stdout_log": str(stdout_path), "stderr_log": str(stderr_path),
-        "failures": failures, "pass": not failures,
-    }
+    return evaluate_s1_arm(
+        stdout_lines=stdout_lines,
+        stderr_text=stderr_text,
+        label=label,
+        mode=mode,
+        kv_requested=kv_norm,
+        kv_effective=kv_effective,
+        ctx=ctx,
+        gen_tokens=gen_tokens,
+        rc=(proc.returncode if proc is not None else None),
+        timed_out=timed_out,
+        run_error=run_error,
+        gpu_fault_abort=gpu_fault_abort,
+        wall_s=wall_s,
+        prefill_ms=prefill_ms,
+        decode_ms=decode_ms,
+        dec_toks=dec_toks,
+        journal_checked=(journal_checked and cursor is not None),
+        journal_error=journal_error,
+        new_faults=new_faults,
+        fault_lines=fault_lines,
+        timeout_s=float(args.timeout_s),
+        stdout_path=str(stdout_path),
+        stderr_path=str(stderr_path),
+    )
 
 
 def run_wide_section(args: argparse.Namespace, slots: list[int], log_root: Path) -> dict[str, Any]:
@@ -1006,7 +1277,7 @@ def run_wide_section(args: argparse.Namespace, slots: list[int], log_root: Path)
                 f"vram={arm['vram_gib']} GiB, faults={arm['new_gpu_faults']}, pass={arm['pass']}",
                 flush=True,
             )
-            if arm["new_gpu_faults"] > 0 or arm.get("gpu_fault_abort"):
+            if (arm["new_gpu_faults"] or 0) > 0 or arm.get("gpu_fault_abort"):
                 fault_aborted = True
                 break
         if fault_aborted:
@@ -1461,33 +1732,85 @@ def run_server_section(args: argparse.Namespace, log_root: Path) -> dict[str, An
 # --------------------------- 128K hybrid KV smoke ---------------------------
 
 
+def evaluate_hybrid128k_arm(
+    arm: dict[str, Any],
+    *,
+    expected_ctx: int = 131072,
+    expected_kv: str = "q8_0",
+    expected_slots: int = 8,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Qualify 128K hybrid KV arm on observed ctx/kv/slots/VRAM and separate allocated capacity from full history (#711)."""
+    out = dict(arm)
+    failures = list(out.get("failures") or [])
+    obs_ctx = out.get("observed_ctx")
+    obs_kv = out.get("observed_kv")
+    obs_slots = out.get("observed_slots")
+    if obs_ctx is None:
+        msg = f"hybrid smoke missing observed ctx (expected {expected_ctx})"
+        if msg not in failures:
+            failures.append(msg)
+    elif obs_ctx != expected_ctx:
+        msg = f"hybrid smoke observed ctx={obs_ctx} != {expected_ctx}"
+        if msg not in failures:
+            failures.append(msg)
+    if obs_kv is None:
+        msg = f"hybrid smoke missing observed kv (expected {expected_kv})"
+        if msg not in failures:
+            failures.append(msg)
+    elif normalize_kv(obs_kv) != expected_kv:
+        msg = f"hybrid smoke observed kv={obs_kv} != {expected_kv}"
+        if msg not in failures:
+            failures.append(msg)
+    if obs_slots is None:
+        msg = f"hybrid smoke missing observed slots (expected {expected_slots})"
+        if msg not in failures:
+            failures.append(msg)
+    elif obs_slots != expected_slots:
+        msg = f"hybrid smoke observed slots={obs_slots} != {expected_slots}"
+        if msg not in failures:
+            failures.append(msg)
+    if out.get("vram_gib") is None:
+        failures.append("hybrid smoke missing VRAM GiB measurement")
+
+    prompt_len = out.get("prefill_prompt_len")
+    gen_tok = out.get("gen_tokens")
+    occupied_pos = (prompt_len + gen_tok) if (prompt_len is not None and gen_tok is not None) else None
+    is_full_history = bool(occupied_pos is not None and occupied_pos >= expected_ctx)
+    out["allocated_ctx"] = obs_ctx
+    out["prompt_len_per_slot"] = prompt_len
+    out["occupied_positions_per_slot"] = occupied_pos
+    out["is_full_history_128k"] = is_full_history
+    out["capacity_scope"] = "full_history_128k" if is_full_history else "allocated_capacity_short_decode"
+    if extra_env is not None:
+        out["env_overrides"] = dict(extra_env)
+    out["failures"] = failures
+    out["pass"] = not failures
+    return out
+
+
 def run_hybrid128k_section(args: argparse.Namespace, log_root: Path) -> dict[str, Any]:
     gen_smoke = min(args.gen_tokens, args.hybrid_gen_tokens)
     extra_env = {"B70_MUSE_HYBRID_KV": "1", "B70_MUSE_HOST_EMBED": "1"}
     label = f"hybrid128k_{args.hybrid_mode}_s8_kvq8_0_ctx131072"
     print(f"[hybrid128k] running S=8 ctx=131072 kv=q8_0 mode={args.hybrid_mode} gen={gen_smoke} ...", flush=True)
-    arm = run_wide_arm(
+    raw_arm = run_wide_arm(
         args, label=label, mode=args.hybrid_mode, kv="q8_0", slots=8, wide_bench=8,
         ctx=131072, gen_tokens=gen_smoke, log_dir=log_dir_for(args, log_root, "hybrid128k"),
         extra_env=extra_env,
     )
-    failures = list(arm["failures"])
-    if arm.get("observed_ctx") is not None and arm["observed_ctx"] != 131072:
-        failures.append(f"hybrid smoke observed ctx={arm['observed_ctx']} != 131072")
-    if arm.get("observed_kv") is not None and normalize_kv(arm["observed_kv"]) != "q8_0":
-        failures.append(f"hybrid smoke observed kv={arm['observed_kv']} != q8_0")
-    if arm.get("vram_gib") is None:
-        failures.append("hybrid smoke missing VRAM GiB measurement")
-    arm["env_overrides"] = extra_env
-    arm["pass"] = not failures
-    arm["failures"] = failures
+    arm = evaluate_hybrid128k_arm(
+        raw_arm, expected_ctx=131072, expected_kv="q8_0", expected_slots=8, extra_env=extra_env,
+    )
     print(
         f"[hybrid128k] agg={arm['agg_tok_s']} tok/s, vram={arm['vram_gib']} GiB, oom={arm['oom_detected']}, "
-        f"faults={arm['new_gpu_faults']}, pass={arm['pass']}",
+        f"scope={arm['capacity_scope']}, faults={arm['new_gpu_faults']}, pass={arm['pass']}",
         flush=True,
     )
     return {
         "env_overrides": extra_env,
+        "capacity_scope": arm["capacity_scope"],
+        "is_full_history_128k": arm["is_full_history_128k"],
         "runs": [arm],
         "pass": arm["pass"],
     }
@@ -1536,10 +1859,11 @@ def render_md(receipt: dict[str, Any]) -> str:
             p = r.get("parity") or {}
             exact = f"{p.get('exact_slots', '-')}/{p.get('expected_slots', '-')}" if p else "-"
             cap_pair = f"{r['wide_mask'] if r['wide_mask'] is not None else '-'}/{r['slot_chunk'] if r['slot_chunk'] is not None else '-'}"
+            fault_str = "unverified" if r.get("new_gpu_faults") is None else str(r["new_gpu_faults"])
             lines.append(
                 f"| {r['mode']} | {r['slots']} | {r['kv']} | {_fmt(r['load_s'])} | {_fmt(r['vram_gib'])} | "
                 f"{_fmt(r['prefill_ms'])} | {_fmt(r['agg_tok_s'])} | {_fmt(r['slot_tok_s'])} | {_fmt(r['ms_per_step'])} | "
-                f"{_fmt(r['parity_match_pct'])}% | {exact} | {cap_pair} | {r['new_gpu_faults']} | `{r['pass']}` |"
+                f"{_fmt(r['parity_match_pct'])}% | {exact} | {cap_pair} | {fault_str} | `{r['pass']}` |"
             )
             if r.get("failures"):
                 lines.append(f"  - FAIL `{r['label']}`: " + "; ".join(r["failures"]))
@@ -1598,16 +1922,19 @@ def render_md(receipt: dict[str, Any]) -> str:
         h = sec["hybrid128k"]
         lines += [
             "",
-            "## 3. 128K Hybrid KV Smoke (`S=8, ctx=131072, kv=q8_0, B70_MUSE_HYBRID_KV=1, B70_MUSE_HOST_EMBED=1`)",
+            "## 3. 128K Hybrid KV Allocated-Capacity + Short-Decode Smoke (`S=8, ctx=131072, kv=q8_0, B70_MUSE_HYBRID_KV=1, B70_MUSE_HOST_EMBED=1`; NOT full 128K occupied history unless `capacity_scope=full_history_128k`)",
             "",
-            "| Mode | S | ctx | KV | Load (s) | VRAM (GiB) | Agg tok/s | ms/step | OOM | Faults | Pass |",
-            "|---|---:|---:|---|---:|---:|---:|---:|---|---:|---|",
+            "| Mode | S | Allocated ctx | Prompt len | Occupied pos | Capacity scope | KV | Load (s) | VRAM (GiB) | Agg tok/s | ms/step | OOM | Faults | Pass |",
+            "|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---|---:|---|",
         ]
         for r in h["runs"]:
+            fault_str = "unverified" if r.get("new_gpu_faults") is None else str(r["new_gpu_faults"])
             lines.append(
-                f"| {r['mode']} | {r['slots']} | {r['observed_ctx']} | {r['observed_kv']} | {_fmt(r['load_s'])} | "
+                f"| {r['mode']} | {r['slots']} | {r.get('allocated_ctx', r.get('observed_ctx'))} | "
+                f"{_fmt(r.get('prompt_len_per_slot'), 0)} | {_fmt(r.get('occupied_positions_per_slot'), 0)} | "
+                f"`{r.get('capacity_scope', 'allocated_capacity_short_decode')}` | {r['observed_kv']} | {_fmt(r['load_s'])} | "
                 f"{_fmt(r['vram_gib'])} | {_fmt(r['agg_tok_s'])} | {_fmt(r['ms_per_step'])} | {r['oom_detected']} | "
-                f"{r['new_gpu_faults']} | `{r['pass']}` |"
+                f"{fault_str} | `{r['pass']}` |"
             )
             for f in r.get("failures", []):
                 lines.append(f"  - FAIL: {f}")
@@ -1653,12 +1980,250 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hybrid-gen-tokens", type=int, default=16,
                     help="Short smoke decode token count for hybrid128k section")
     ap.add_argument("--hybrid-mode", default="balanced", help="Quality mode for hybrid128k section")
+    ap.add_argument("--self-test", action="store_true",
+                    help="Run pure-CPU synthetic collector self-tests (no GPU, journal, or live server)")
     return ap
+
+
+def run_self_test() -> int:
+    """Pure synthetic collector fixtures covering #711 (no GPU, journal, or live server access)."""
+    checks = 0
+    failures = 0
+
+    def ck(ok: bool, msg: str) -> None:
+        nonlocal checks, failures
+        checks += 1
+        if not ok:
+            failures += 1
+            print(f"SELF_TEST_FAIL: {msg}", flush=True)
+
+    def _wide_stdout(
+        *, b: int, slots: int, gen: int, ctx: int = 8192, kv: str = "f16", prompt_len: int = 4,
+        parity_slots_end: int | None = None, parity_steps: int | None = None, parity_gen_steps: int | None = None,
+        matched: int | None = None, total: int | None = None, exact_slots: int | None = None,
+        expected_slots: int | None = None, parity_status: str = "EXACT PASS",
+        include_parity: bool = True, extra_lines: list[str] | None = None,
+        omit_ready_ctx: bool = False, omit_ready_kv: bool = False, omit_decode_ctx_kv: bool = False,
+        decode_tokens_override: int | None = None, gen_reported_override: int | None = None,
+    ) -> list[str]:
+        ready_parts = ["@@READY arch=muse-glimmer"]
+        if not omit_ready_ctx:
+            ready_parts.append(f"ctx={ctx}")
+        if not omit_ready_kv:
+            ready_parts.append(f"kv={kv}")
+        ready_parts.append(f"slots={slots} tp=1")
+        br_parts = [f"tp=1 slots={slots} mtp=0"]
+        if not omit_decode_ctx_kv:
+            br_parts.insert(0, f"kv={kv}")
+            br_parts.append(f"ctx={ctx}")
+        dec_gen = gen if gen_reported_override is None else gen_reported_override
+        dec_toks = (b * gen) if decode_tokens_override is None else decode_tokens_override
+        lines = [
+            " ".join(ready_parts),
+            "@@CAP wide_mask=1 slot_chunk=1",
+            f"WIDE_PREFILL B={b} P={prompt_len} ({b * prompt_len} tok) in 12.5 ms ({b * prompt_len * 1000.0 / 12.5:.2f} agg tok/s)",
+            f"WIDE_DECODE B={b} gen={dec_gen} ({dec_toks} tok) in 1000.0 ms | {float(dec_toks):.2f} agg tok/s | {float(dec_gen):.2f} tok/s/slot | {1000.0 / max(dec_gen, 1):.2f} ms/step [{' '.join(br_parts)}]",
+        ]
+        if include_parity:
+            pe = (b - 1) if parity_slots_end is None else parity_slots_end
+            ps = gen if parity_steps is None else parity_steps
+            gs = gen if parity_gen_steps is None else parity_gen_steps
+            es = b if expected_slots is None else expected_slots
+            xs = b if exact_slots is None else exact_slots
+            tot = es * (ps + 1) if total is None else total
+            mat = tot if matched is None else matched
+            pct = (100.0 * mat / tot) if tot > 0 else 0.0
+            lines.append(
+                f"WIDE_PARITY slots=0..{pe} steps={ps}/{gs} | tokens={mat}/{tot} ({pct:.2f}%) | exact_slots={xs}/{es} [{parity_status}]"
+            )
+        if extra_lines:
+            lines.extend(extra_lines)
+        return lines
+
+    def _stderr(ctx: int = 8192, slots: int = 8, kv: str = "f16", vram: float = 20.5, *, omit_loaded: bool = False, oom: bool = False) -> str:
+        lines: list[str] = []
+        if not omit_loaded:
+            lines.append(f"[b70_engine] Loaded Muse (arch=muse-glimmer, TP=1) | ctx={ctx} slots={slots} kv={kv} | VRAM={vram:.2f} GiB | 4.20s")
+            lines.append("load phases: mmap=0.10s upload=4.10s total=4.20s")
+        else:
+            lines.append(f"VRAM={vram:.2f} GiB")
+        if oom:
+            lines.append("ERROR: out of memory allocating KV cache")
+        return "\n".join(lines) + "\n"
+
+    def _eval_w(stdout_lines: list[str], stderr_text: str, *, mode: str = "lossless", kv: str = "f16",
+                slots: int = 8, b: int = 8, ctx: int = 8192, gen: int = 64, rc: int = 0,
+                journal_checked: bool = True, new_faults: int = 0, label: str = "syn") -> dict[str, Any]:
+        return evaluate_wide_arm(
+            stdout_lines=stdout_lines, stderr_text=stderr_text, label=label, mode=mode,
+            kv_requested=kv, kv_effective=("f16" if mode == "lossless" else kv), kv_override_note=None,
+            slots=slots, wide_bench=b, ctx=ctx, gen_tokens=gen, rc=rc, timed_out=False,
+            run_error=None, gpu_fault_abort=False, wall_s=5.0,
+            journal_checked=journal_checked, journal_error=(None if journal_checked else "journalctl denied"),
+            new_faults=new_faults, fault_lines=(["xe Fault response"] if new_faults else []),
+            timeout_s=300.0, cmd=["b70_engine"], engine_cmd=["b70_engine"],
+            stdout_path="/tmp/syn.out", stderr_path="/tmp/syn.err",
+        )
+
+    # 1. Valid full 9-arm Lossless matrix (3 quants x S=2,4,8, gen=64 -> aggregate 2,730/2,730 matched IDs).
+    nine_arms: list[dict[str, Any]] = []
+    for quant in ("q5", "q4", "gsq"):
+        for s in (2, 4, 8):
+            arm = _eval_w(_wide_stdout(b=s, slots=s, gen=64), _stderr(slots=s), slots=s, b=s, gen=64, label=f"{quant}_s{s}")
+            nine_arms.append(arm)
+    agg_matched = sum(a["parity"]["matched_tokens"] for a in nine_arms)
+    agg_total = sum(a["parity"]["total_tokens"] for a in nine_arms)
+    ck(len(nine_arms) == 9 and all(a["pass"] and a["exactness_qualification"] == "lossless_exact_verified" for a in nine_arms)
+       and agg_matched == 2730 and agg_total == 2730,
+       "valid 9-arm Lossless matrix passes with exact 2,730/2,730 bound IDs")
+
+    # 2. Truncated parity summary (8/8 reported steps when requested gen=64) MUST FAIL.
+    trunc = _eval_w(_wide_stdout(b=8, slots=8, gen=64, parity_steps=8, parity_gen_steps=8, matched=72, total=72), _stderr(slots=8))
+    ck(not trunc["pass"] and trunc["parity_exact_pass"] is False and trunc["exactness_qualification"] == "lossless_exact_failed",
+       "truncated parity summary (8/8 steps for requested gen=64) rejected")
+
+    # 3. Wrong-slot parity summary (4/4 slots when requested B=8) MUST FAIL.
+    wrong_slots = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, parity_slots_end=3, exact_slots=4, expected_slots=4, matched=260, total=260),
+        _stderr(slots=8),
+    )
+    ck(not wrong_slots["pass"] and wrong_slots["parity_exact_pass"] is False,
+       "wrong-slot parity summary (4/4 slots for requested B=8) rejected")
+
+    # 4. Inconsistent parity summary (519/520 matched tokens despite EXACT PASS) MUST FAIL.
+    inconsistent = _eval_w(_wide_stdout(b=8, slots=8, gen=64, matched=519, total=520, parity_status="EXACT PASS"), _stderr(slots=8))
+    ck(not inconsistent["pass"] and inconsistent["parity"]["exact_pass"] is False and inconsistent["parity_exact_pass"] is False,
+       "inconsistent 519/520 parity summary claiming EXACT PASS rejected")
+
+    # 5. Duplicate/contradictory WIDE_PARITY and WIDE_DECODE summaries MUST FAIL.
+    dup_parity = _eval_w(
+        _wide_stdout(
+            b=8, slots=8, gen=64,
+            extra_lines=["WIDE_PARITY slots=0..7 steps=64/64 | tokens=519/520 (99.81%) | exact_slots=7/8 [DIFF]"],
+        ),
+        _stderr(slots=8),
+    )
+    ck(not dup_parity["pass"] and dup_parity["wide_parity_count"] == 2 and dup_parity["parity_exact_pass"] is False,
+       "duplicate/contradictory WIDE_PARITY summaries rejected")
+    dup_decode = _eval_w(
+        _wide_stdout(
+            b=8, slots=8, gen=64,
+            extra_lines=["WIDE_DECODE B=8 gen=64 (512 tok) in 900.0 ms | 568.89 agg tok/s | 71.11 tok/s/slot | 14.06 ms/step [kv=f16 tp=1 slots=8 ctx=8192 mtp=0]"],
+        ),
+        _stderr(slots=8),
+    )
+    ck(not dup_decode["pass"] and dup_decode["wide_decode_count"] == 2,
+       "duplicate WIDE_DECODE summaries rejected")
+
+    # 6. Missing WIDE_PARITY on Lossless MUST FAIL; Balanced throughput-only arm explicitly unqualified for exactness.
+    miss_parity = _eval_w(_wide_stdout(b=8, slots=8, gen=64, include_parity=False), _stderr(slots=8))
+    ck(not miss_parity["pass"] and miss_parity["exactness_qualification"] == "lossless_exact_failed",
+       "missing WIDE_PARITY on Lossless arm rejected")
+    bal_arm = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, include_parity=False),
+        _stderr(slots=8), mode="balanced", kv="f16",
+    )
+    ck(bal_arm["pass"] and bal_arm["exactness_qualification"] == "unqualified_throughput_only",
+       "non-Lossless throughput-only arm passes while marked unqualified_throughput_only")
+
+    # 7. WIDE_DECODE gen/token-count binding + missing/mismatched ctx/kv MUST FAIL.
+    bad_dec_toks = _eval_w(_wide_stdout(b=8, slots=8, gen=64, decode_tokens_override=256), _stderr(slots=8))
+    ck(not bad_dec_toks["pass"], "WIDE_DECODE decode_tokens != B*gen rejected")
+    bad_dec_gen = _eval_w(_wide_stdout(b=8, slots=8, gen=64, gen_reported_override=32), _stderr(slots=8))
+    ck(not bad_dec_gen["pass"], "WIDE_DECODE gen_reported != requested gen rejected")
+    miss_ctx_kv = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, omit_ready_ctx=True, omit_ready_kv=True, omit_decode_ctx_kv=True),
+        _stderr(slots=8, omit_loaded=True),
+    )
+    ck(not miss_ctx_kv["pass"] and miss_ctx_kv["observed_ctx"] is None and miss_ctx_kv["observed_kv"] is None,
+       "missing observed ctx/kv on wide arm rejected")
+    mismatch_ctx_kv = _eval_w(_wide_stdout(b=8, slots=8, gen=64, ctx=4096, kv="q8_0"), _stderr(ctx=4096, slots=8, kv="q8_0"))
+    ck(not mismatch_ctx_kv["pass"], "mismatched observed ctx/kv on wide arm rejected")
+
+    # 8. Hybrid 128K allocated-capacity vs full-history labeling + missing/mismatched ctx/kv.
+    hyb_raw = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=16, ctx=131072, kv="q8_0", prompt_len=4, include_parity=False),
+        _stderr(ctx=131072, slots=8, kv="q8_0", vram=29.2),
+        mode="balanced", kv="q8_0", slots=8, b=8, ctx=131072, gen=16, label="hyb_ok",
+    )
+    hyb_ok = evaluate_hybrid128k_arm(hyb_raw, expected_ctx=131072, expected_kv="q8_0", expected_slots=8)
+    ck(hyb_ok["pass"] and hyb_ok["capacity_scope"] == "allocated_capacity_short_decode"
+       and hyb_ok["is_full_history_128k"] is False
+       and hyb_ok["prompt_len_per_slot"] == 4 and hyb_ok["occupied_positions_per_slot"] == 20
+       and hyb_ok["allocated_ctx"] == 131072,
+       "hybrid128k short-decode arm passes and labels allocated_capacity_short_decode (not full 128K history)")
+    hyb_miss_ctx = evaluate_hybrid128k_arm({**hyb_raw, "observed_ctx": None, "observed_kv": None}, expected_ctx=131072, expected_kv="q8_0", expected_slots=8)
+    ck(not hyb_miss_ctx["pass"] and any("missing observed ctx" in f for f in hyb_miss_ctx["failures"])
+       and any("missing observed kv" in f for f in hyb_miss_ctx["failures"]),
+       "hybrid128k rejects missing observed ctx/kv")
+
+    # 9. S=1 baseline: clean case, unreadable journal (unverified, not 0 faults, excluded from ratios), nonzero exit, OOM, missing ctx/kv.
+    def _eval_s1(*, ctx: int = 8192, kv: str = "f16", gen: int = 64, rc: int = 0, journal_checked: bool = True,
+                 new_faults: int = 0, omit_ready: bool = False, oom: bool = False, err_line: str | None = None) -> dict[str, Any]:
+        so = [] if omit_ready else [f"@@READY arch=muse-glimmer ctx={ctx} kv={kv} slots=1 tp=1"]
+        if err_line:
+            so.append(err_line)
+        so.extend(["@@FED 4 4 10.0", f"@@DONE {gen + 1} 2000.0"])
+        se = _stderr(ctx=ctx, slots=1, kv=kv, vram=18.0, omit_loaded=omit_ready, oom=oom)
+        return evaluate_s1_arm(
+            stdout_lines=so, stderr_text=se, label="s1_syn", mode="balanced",
+            kv_requested=kv, kv_effective=kv, ctx=ctx, gen_tokens=gen, rc=rc, timed_out=False,
+            run_error=None, gpu_fault_abort=False, wall_s=3.0, prefill_ms=10.0, decode_ms=2000.0,
+            dec_toks=(gen + 1), journal_checked=journal_checked,
+            journal_error=(None if journal_checked else "journal unavailable"),
+            new_faults=new_faults, fault_lines=(["xe Fault response"] if new_faults else []),
+            timeout_s=300.0, stdout_path="/tmp/s1.out", stderr_path="/tmp/s1.err",
+        )
+
+    s1_clean = _eval_s1()
+    ck(s1_clean["pass"] and s1_clean["fault_status"] == "verified_zero" and s1_clean["new_gpu_faults"] == 0
+       and s1_clean["observed_ctx"] == 8192 and s1_clean["observed_kv"] == "f16" and s1_clean["observed_slots"] == 1,
+       "clean S=1 baseline passes with verified observed identity and zero faults")
+    s1_unver = _eval_s1(journal_checked=False)
+    ck(not s1_unver["pass"] and s1_unver["fault_status"] == "unverified" and s1_unver["new_gpu_faults"] is None,
+       "S=1 with unreadable journal is marked unverified (not 0 faults) and fails")
+    s1_rc1 = _eval_s1(rc=1)
+    ck(not s1_rc1["pass"] and any("nonzero returncode 1" in f for f in s1_rc1["failures"]),
+       "S=1 with nonzero exit code fails")
+    s1_oom = _eval_s1(oom=True)
+    ck(not s1_oom["pass"] and s1_oom["oom_detected"] is True,
+       "S=1 detects and fails on OOM stderr")
+    s1_miss_id = _eval_s1(omit_ready=True)
+    ck(not s1_miss_id["pass"] and s1_miss_id["observed_ctx"] is None and s1_miss_id["observed_kv"] is None,
+       "S=1 rejects missing observed ctx/kv/slots instead of copying requested values")
+    s1_err = _eval_s1(err_line="@@ERR bad token")
+    ck(not s1_err["pass"] and bool(s1_err["engine_errors"]),
+       "S=1 fails on parsed @@ERR engine error")
+
+    # summarize_wide excludes unqualified S=1 from speedup ratios, includes clean S=1.
+    sw_bad = summarize_wide([s1_unver, bal_arm], s1_baseline_flag=True)
+    ck("balanced" not in sw_bad["s1_baselines"] and "balanced" not in sw_bad["speedups_vs_s1"]
+       and "balanced" in sw_bad["excluded_unqualified_s1_modes"] and not sw_bad["pass"],
+       "summarize_wide excludes unqualified S=1 baseline from speedup ratios")
+    sw_ok = summarize_wide([s1_clean, bal_arm], s1_baseline_flag=True)
+    ck("balanced" in sw_ok["s1_baselines"] and "8" in sw_ok["speedups_vs_s1"]["balanced"]
+       and sw_ok["pass"] and sw_ok["s1_baseline_comparison"][0]["metric_scope"] == "aggregate_throughput_ratio_not_per_user",
+       "summarize_wide includes clean S=1 baseline and labels aggregate throughput ratio")
+
+    # render_md clearly labels allocated capacity vs full history.
+    md = render_md({
+        "pass": True, "timestamp_utc": "2026-12-30T00:00:00Z", "host": "selftest", "elapsed_s": 1.0,
+        "config": {"cards": "0", "ctx": 8192, "kv": "f16", "modes": "balanced", "slots_list": [1, 8]},
+        "total_new_gpu_faults": 0, "journal_checked": True, "ld_library_path_present": True,
+        "sections": {"wide": sw_ok, "hybrid128k": {"runs": [hyb_ok], "pass": True}},
+    })
+    ck("Allocated-Capacity + Short-Decode Smoke" in md and "`allocated_capacity_short_decode`" in md,
+       "render_md labels 128K hybrid smoke as allocated capacity + short decode (not full history)")
+
+    print(f"MULTISLOT_SELF_TEST checks={checks} failures={failures}", flush=True)
+    return 0 if (failures == 0 and checks > 0) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
 
     try:
         slots_list = parse_csv_ints(args.slots_list, "--slots-list", min_val=1)

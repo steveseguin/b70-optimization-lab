@@ -192,6 +192,7 @@ public:
     std::unordered_map<std::string, std::vector<std::string>> meta_sa;
     uint64_t data_offset = 0;
     uint64_t alignment = 32;
+    std::vector<std::string> split_alignment_warnings;
     Qwen4MtpWeights mtp_override;
 
     // The cross-format implementation lives with the safetensors header parser.
@@ -205,8 +206,9 @@ public:
 
     explicit GGUFFile(const std::string& path, const std::string& extra_ple_path = "")
         : file(path) {
-        parse_file(file, true);
-        discover_and_load_splits(path, extra_ple_path);
+        ShardAlignmentInfo primary_align = parse_file(file, true);
+        primary_align.path = path;
+        discover_and_load_splits(path, extra_ple_path, primary_align);
         check_prism_version_present();
         finalize_config();
     }
@@ -223,6 +225,12 @@ public:
     }
 
 private:
+    struct ShardAlignmentInfo {
+        std::string path;
+        bool has_explicit = false;
+        uint64_t alignment = 32;
+    };
+
     const MappedFile* cur_file_ = nullptr;
     size_t pos_ = 0;
     std::vector<int32_t> control_token_ids_;
@@ -333,7 +341,7 @@ private:
         }
     }
 
-    void parse_file(const MappedFile& mf, bool is_primary, bool is_ple_sidecar = false) {
+    ShardAlignmentInfo parse_file(const MappedFile& mf, bool is_primary, bool is_ple_sidecar = false) {
         cur_file_ = &mf;
         if (mf.size < 24 || std::memcmp(mf.data, "GGUF", 4) != 0)
             throw std::runtime_error("Not a valid GGUF file");
@@ -344,6 +352,7 @@ private:
         uint64_t n_kv = read_pod<uint64_t>();
 
         uint64_t file_align = 32;
+        bool has_explicit_align = false;
         std::unordered_set<std::string> prism_keys;
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string k = read_str();
@@ -358,7 +367,10 @@ private:
                     int64_t v = read_int_scalar(t);
                     if (k == "prism.hadamard.gdn_v_grouped" && v > 1)
                         throw std::runtime_error("invalid boolean for " + k);
-                    if (k == "general.alignment") file_align = static_cast<uint64_t>(v);
+                    if (k == "general.alignment") {
+                        file_align = static_cast<uint64_t>(v);
+                        has_explicit_align = true;
+                    }
                     if (is_primary || !meta_i.count(k)) meta_i[k] = v;
                     break;
                 }
@@ -449,11 +461,54 @@ private:
             }
             tensors[ti.name] = std::move(ti);
         }
+        return ShardAlignmentInfo{"", has_explicit_align, file_align};
     }
 
-    void discover_and_load_splits(const std::string& primary_path, const std::string& extra_ple_path) {
+    void check_split_alignment_consistency(std::vector<ShardAlignmentInfo>& split_shards) {
+        if (split_shards.size() < 2) return;
+        std::sort(split_shards.begin(), split_shards.end(),
+                  [](const ShardAlignmentInfo& a, const ShardAlignmentInfo& b) { return a.path < b.path; });
+
+        std::vector<std::string> custom_desc;
+        std::vector<std::string> undeclared_names;
+        for (const auto& s : split_shards) {
+            std::string base = std::filesystem::path(s.path).filename().string();
+            if (base.empty()) base = s.path;
+            if (s.has_explicit && s.alignment != 32) {
+                custom_desc.push_back(base + " (general.alignment=" + std::to_string(s.alignment) + ")");
+            } else if (!s.has_explicit) {
+                undeclared_names.push_back(base);
+            }
+        }
+        if (custom_desc.empty() || undeclared_names.empty()) return;
+
+        auto join_list = [](const std::vector<std::string>& items) {
+            std::string out;
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (i) out += ", ";
+                out += items[i];
+            }
+            return out;
+        };
+        std::string msg =
+            "GGUF split alignment mismatch: sibling shard(s) [" + join_list(undeclared_names) +
+            "] omit general.alignment (using per-file default 32) while sibling shard(s) [" +
+            join_list(custom_desc) +
+            "] declare non-default general.alignment. Per-file alignment is preserved without guessing; "
+            "if tensor data is corrupted or shifted (upstream llama.cpp #36147 / ce546230), "
+            "re-export the split GGUF so every shard explicitly writes general.alignment.";
+        split_alignment_warnings.push_back(msg);
+        std::fprintf(stderr, "WARNING: %s\n", msg.c_str());
+    }
+
+    void discover_and_load_splits(
+        const std::string& primary_path,
+        const std::string& extra_ple_path,
+        const ShardAlignmentInfo& primary_align
+    ) {
         std::vector<std::string> loaded_paths;
         loaded_paths.push_back(primary_path);
+        std::vector<ShardAlignmentInfo> split_shards;
 
         // Auto-discover sibling GGUF shards matching "*-NNNNN-of-MMMMM.gguf"
         // (e.g. Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -> -00002-of-00002.gguf)
@@ -476,6 +531,7 @@ private:
                 int cur_idx = parse5(pat_pos + 1);
                 int total_n = parse5(pat_pos + 10);
                 if (cur_idx >= 1 && total_n >= 2 && total_n <= 99999) {
+                    split_shards.push_back(primary_align);
                     std::string prefix = primary_path.substr(0, pat_pos);
                     for (int s = 1; s <= total_n; ++s) {
                         if (s == cur_idx) continue;
@@ -485,7 +541,9 @@ private:
                         if (std::filesystem::exists(sib)) {
                             // Shard 2+ may hold lazy mmap PLE table; use random access advice on extra shards
                             auto mf = std::make_unique<MappedFile>(sib, true);
-                            parse_file(*mf, false);
+                            ShardAlignmentInfo sib_align = parse_file(*mf, false);
+                            sib_align.path = sib;
+                            split_shards.push_back(std::move(sib_align));
                             extra_files.push_back(std::move(mf));
                             loaded_paths.push_back(sib);
                         }
@@ -493,6 +551,7 @@ private:
                 }
             }
         }
+        check_split_alignment_consistency(split_shards);
 
         if (!extra_ple_path.empty()) {
             bool already = false;

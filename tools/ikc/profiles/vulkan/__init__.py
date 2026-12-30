@@ -18,7 +18,7 @@ SPIRV_BE = b"\x07\x23\x02\x03"
 
 _BYTE_KEYS = frozenset({"spillbytes"})
 _COUNT_KEYS = frozenset({"spillcount"})
-_SCRATCH_KEYS = frozenset({"scratchmemorysize"})
+_SCRATCH_KEYS = frozenset({"scratchmemorysize", "scratchmemusageinbytes"})
 _TELEMETRY_KEYS = _BYTE_KEYS | _COUNT_KEYS | _SCRATCH_KEYS
 
 
@@ -205,6 +205,10 @@ def probe(blob, exit_code=None):
         groups = _extract_groups(doc)
         if groups is None:
             return _unsupported("no Vulkan pipeline statistics in JSON receipt")
+    except ValueError as exc:
+        if "lacks spill telemetry" in str(exc):
+            return _unsupported("driver Vulkan statistics lack spill telemetry")
+        return _unsupported("malformed Vulkan statistics receipt")
     except Exception:
         return _unsupported("malformed Vulkan statistics receipt")
 

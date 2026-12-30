@@ -58,6 +58,204 @@ _RECEIPT_EVIDENCE_KEYS = frozenset({
 
 _NON_RECEIPT_KEYS = frozenset({"manifest_version", "workload_buckets", "oracles", "layouts"})
 _PASS_STATUS_RE = re.compile(r"^(?:pass\d*|passed|ok|verified)$", re.IGNORECASE)
+_COVERAGE_ROUNDING_TOL = 1e-6
+_BUCKET_IDENTITY_KEYS = ("stage", "run_id", "launch_id", "span_id", "kernel", "kernel_name", "op_id", "layer", "receipt")
+
+FALLBACK_STATUSES = frozenset({
+    "measured",
+    "not_applicable_pre_migration",
+    "unavailable_uninstrumented",
+    "unavailable_missing_device_denominator",
+    "unavailable_host_ram_waived",
+})
+
+
+def resolve_native_fallback(row: dict, t_total_dev_ms_step) -> dict:
+    """Resolve explicit #741 fallback accounting status, ms_step, and share.
+
+    Returns null share whenever the device denominator is missing/non-positive or
+    fallback accounting is unavailable; preserves 0.0 for actually counted zero
+    when a finite positive denominator exists.
+    """
+    status = row.get("native_fallback_status")
+    ms_step = row.get("native_fallback_ms_step")
+    share = row.get("native_fallback_share")
+    has_pos_denom = _finite_pos(t_total_dev_ms_step)
+
+    if status is not None:
+        if not isinstance(status, str) or status not in FALLBACK_STATUSES:
+            raise ValueError(f"invalid native_fallback_status {status!r}")
+    else:
+        if not has_pos_denom:
+            status = (
+                "unavailable_uninstrumented"
+                if row.get("prof_instrumented") is False or row.get("t_total_dev_status") == "unavailable_uninstrumented"
+                else "unavailable_missing_device_denominator"
+            )
+        elif _num(ms_step):
+            status = "measured"
+        else:
+            status = "not_applicable_pre_migration"
+
+    if status.startswith("unavailable_") or not has_pos_denom:
+        return {"native_fallback_status": status, "native_fallback_ms_step": None, "native_fallback_share": None}
+
+    if ms_step is None:
+        if status == "not_applicable_pre_migration":
+            return {"native_fallback_status": status, "native_fallback_ms_step": 0.0, "native_fallback_share": 0.0}
+        return {"native_fallback_status": "unavailable_uninstrumented", "native_fallback_ms_step": None, "native_fallback_share": None}
+
+    if not _num(ms_step) or ms_step < 0.0:
+        raise ValueError(f"invalid native_fallback_ms_step {ms_step!r}")
+    computed_share = float(ms_step) / float(t_total_dev_ms_step)
+    if share is not None and (not _num(share) or share < 0.0):
+        raise ValueError(f"invalid native_fallback_share {share!r}")
+    return {
+        "native_fallback_status": status,
+        "native_fallback_ms_step": float(ms_step),
+        "native_fallback_share": computed_share,
+    }
+
+
+def _manifest_ready(doc: dict) -> tuple[bool, list[str]]:
+    """Check whether a baseline/candidate doc carries #741 matched-comparison identity."""
+    if not isinstance(doc, dict):
+        return False, ["document_not_dict"]
+    prov = doc.get("matched_comparison_provenance")
+    if not isinstance(prov, dict):
+        return False, ["missing_matched_comparison_provenance"]
+    missing = []
+    if prov.get("matched_comparison_status") == "unqualified_for_matched_comparison":
+        missing.append("matched_comparison_status=unqualified_for_matched_comparison")
+    ckpt = prov.get("checkpoint_manifest")
+    ckpt_status = prov.get("checkpoint_manifest_status")
+    if not isinstance(ckpt, dict) or not ckpt or (isinstance(ckpt_status, str) and ckpt_status.startswith("unavailable")):
+        missing.append("checkpoint_manifest")
+    toks = prov.get("input_token_fingerprints")
+    tok_status = prov.get("input_token_fingerprint_status")
+    if not isinstance(toks, dict) or not toks or (isinstance(tok_status, str) and tok_status.startswith("unavailable")):
+        missing.append("input_token_fingerprints")
+    runner = prov.get("runner_identity")
+    if (
+        not isinstance(runner, dict)
+        or runner.get("tracked_in_repo") is not True
+        or not isinstance(runner.get("sha256"), str)
+        or not runner["sha256"].strip()
+        or (isinstance(runner.get("status"), str) and runner["status"].startswith("unavailable"))
+    ):
+        missing.append("runner_identity")
+    return len(missing) == 0, missing
+
+
+def check_matched_comparison_manifest(baseline_doc: dict, candidate_doc: dict) -> dict:
+    """Issue #741 gate: verify checkpoint, input-token, and runner manifests match before stage comparison."""
+    b_ok, b_missing = _manifest_ready(baseline_doc)
+    c_ok, c_missing = _manifest_ready(candidate_doc)
+    if not b_ok or not c_ok:
+        return {
+            "qualified": False,
+            "status": "unqualified_for_matched_comparison",
+            "baseline_missing": b_missing,
+            "candidate_missing": c_missing,
+            "mismatches": [],
+        }
+    b_prov = baseline_doc["matched_comparison_provenance"]
+    c_prov = candidate_doc["matched_comparison_provenance"]
+    mismatches = []
+    for key in ("checkpoint_manifest", "input_token_fingerprints"):
+        if b_prov.get(key) != c_prov.get(key):
+            mismatches.append(key)
+    if mismatches:
+        return {
+            "qualified": False,
+            "status": "unqualified_for_matched_comparison",
+            "baseline_missing": [],
+            "candidate_missing": [],
+            "mismatches": mismatches,
+        }
+    return {
+        "qualified": True,
+        "status": "qualified_for_matched_comparison",
+        "baseline_missing": [],
+        "candidate_missing": [],
+        "mismatches": [],
+    }
+
+
+def check_w71_copies_agree(root: Path | None = None) -> bool:
+    """Issue #741 check: spec/ikc/baselines_phase0c_v0.json and results/ikc-phase0c-wave71.json must be byte-identical."""
+    base = Path(root) if root is not None else _DEFAULT_ROOT
+    p_spec = base / DEFAULT_BASELINES
+    p_res = base / "results/ikc-phase0c-wave71.json"
+    return p_spec.is_file() and p_res.is_file() and p_spec.read_bytes() == p_res.read_bytes()
+
+
+def validate_strict_p_qualification(receipt: dict) -> dict:
+    """Issue #746 gate: distinguish E2E non-regression from strict per-bucket P/G2 qualification.
+
+    - Preserves experimental and native_fallback labels separately (never promoted to pass).
+    - Host-wall E2E PASS alone cannot satisfy device-timestamp P.
+    - Two repeats alone (even with byte-identical binary) cannot satisfy P without full
+      bound zero-diff prerequisites (ISA, launch geometry, resources, events, calibrated A/A smoke).
+    - Accepts a fully bound device-timestamp preregistered ABBA/BAAB receipt or a fully bound
+      zero-diff ISA receipt with matched checkpoint/workload identity (#741).
+    """
+    if not isinstance(receipt, dict):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "receipt_not_dict"}
+    if receipt.get("experimental") is True or receipt.get("status") == "experimental":
+        return {"qualified": False, "strict_p_status": "experimental", "reason": "experimental_kept_separate"}
+    if receipt.get("native_fallback") is True or receipt.get("status") == "native_fallback":
+        return {"qualified": False, "strict_p_status": "native_fallback", "reason": "native_fallback_kept_separate"}
+
+    # Check matched manifest provenance (#741) when present or required.
+    manifest_ok, manifest_missing = _manifest_ready(receipt)
+    if not manifest_ok:
+        return {
+            "qualified": False,
+            "strict_p_status": "unqualified",
+            "reason": "missing_matched_manifest_identity: " + ", ".join(manifest_missing),
+        }
+
+    # Path A: Fully bound zero-diff ISA shortcut (§2.1)
+    zd = receipt.get("zero_diff_isa")
+    if isinstance(zd, dict):
+        req_zd = ("isa_exact", "launch_geometry_exact", "resources_exact", "events_exact", "calibrated_aa_e2e_smoke")
+        missing_zd = [k for k in req_zd if zd.get(k) is not True]
+        if not missing_zd:
+            return {"qualified": True, "strict_p_status": "pass", "basis": "bound_zero_diff_isa"}
+        return {
+            "qualified": False,
+            "strict_p_status": "unqualified",
+            "reason": "incomplete_zero_diff_prerequisites: " + ", ".join(missing_zd),
+        }
+
+    # Path B: Preregistered calibrated device-timestamp ABBA/BAAB (§2.1)
+    domain = receipt.get("timing_domain")
+    if domain != "device_timestamp":
+        return {
+            "qualified": False,
+            "strict_p_status": "unqualified",
+            "reason": f"timing_domain={domain!r}_is_not_device_timestamp",
+        }
+    abba = receipt.get("abba")
+    if not isinstance(abba, dict):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_abba_evidence"}
+    n_blocks = abba.get("n_blocks")
+    aa = abba.get("aa_samples")
+    t_lcb = abba.get("student_t_lcb")
+    b_lcb = abba.get("bootstrap_lcb")
+    if type(n_blocks) is not int or n_blocks < 3:
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": f"insufficient_abba_blocks:{n_blocks!r}"}
+    if not isinstance(aa, list) or len(aa) < 3 or not all(_finite_pos(x) for x in aa):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_aa_calibration"}
+    if not (_finite_pos(t_lcb) and _finite_pos(b_lcb)):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_confidence_bounds"}
+    threshold = abba.get("threshold", 0.99)
+    if not _finite_pos(threshold) or float(threshold) < 0.99:
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": f"invalid_threshold:{threshold!r}"}
+    if float(t_lcb) < float(threshold) or float(b_lcb) < float(threshold):
+        return {"qualified": False, "strict_p_status": "inconclusive", "reason": "lcb_below_threshold"}
+    return {"qualified": True, "strict_p_status": "pass", "basis": "device_timestamp_abba"}
 
 
 def _value_has_failure(obj) -> bool:
@@ -177,7 +375,12 @@ def _resolve_registered_oracle(bucket: dict, manifest: dict, oracles_map: dict):
 
 
 def _num(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not (isinstance(value, (int, float)) and not isinstance(value, bool)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError, TypeError):
+        return False
 
 
 def _lossless_run_ok(run) -> bool:
@@ -427,12 +630,64 @@ def _receipt_exists_on_disk(bucket: dict, root: Path) -> bool:
     return False
 
 
+def _bucket_interval(bucket: dict) -> tuple[bool, tuple[float, float] | None]:
+    """Return (valid, (start_ms, end_ms) | None) for optional measured device intervals."""
+    pairs = (("start_ms", "end_ms"), ("t0_ms", "t1_ms"))
+    for sk, ek in pairs:
+        has_s = sk in bucket and bucket[sk] is not None
+        has_e = ek in bucket and bucket[ek] is not None
+        if not has_s and not has_e:
+            continue
+        if not (has_s and has_e):
+            return False, None
+        s, e = bucket[sk], bucket[ek]
+        if not (_finite_num(s) and _finite_num(e)):
+            return False, None
+        sf, ef = float(s), float(e)
+        if sf < 0.0 or ef < sf:
+            return False, None
+        return True, (sf, ef)
+    return True, None
+
+
+def _union_interval_ms(intervals: list[tuple[float, float]]) -> float:
+    """Measure overlapping device intervals once via exact interval union."""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    total = 0.0
+    cur_s, cur_e = ordered[0]
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
+def _bucket_attribution_key(bucket: dict, mname: str, bname: str, interval: tuple[float, float] | None) -> tuple:
+    """Attribution identity at stage/run/launch/bucket/receipt grain."""
+    extras = tuple(bucket.get(k) for k in _BUCKET_IDENTITY_KEYS)
+    return (mname, bname, interval, extras)
+
+
 def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path | None = None) -> tuple:
     """Return (S_contracted, S_g2_passed) using exact consensus-plan formulas.
 
     S_contracted = T_G1 / T_total_dev (full T_total_dev denominator).
     S_g2_passed  = T_G2_nonfallback / T_G1, or None when T_G1 == 0 or no verified
     G2-passed evidence exists (never 0.0 when there is no G2 evidence).
+
+    Fail-closed numeric/coverage invariants (#762):
+    - Non-finite or invalid denominator or bucket ms_step rejects shares (None, None).
+    - Demonstrably repeated attribution identities cannot be counted twice -> (None, None).
+    - Overlapping device intervals with explicit [start_ms, end_ms] / [t0_ms, t1_ms] are
+      unioned so overlap is attributed once.
+    - Coverage exceeding T_total_dev beyond _COVERAGE_ROUNDING_TOL (e.g. 120% without
+      interval union) is never clamped to 1.0 -> returns (None, None) as unavailable.
     """
     if root is None:
         root = _DEFAULT_ROOT
@@ -442,13 +697,29 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
     t_total = row.get("t_total_dev_ms_step")
     if not _finite_pos(t_total):
         return None, None
+    t_total_f = float(t_total)
 
     raw_buckets = row.get("g2_buckets")
+    if raw_buckets is not None and not isinstance(raw_buckets, list):
+        return None, None
     buckets = raw_buckets if isinstance(raw_buckets, list) else []
     oracles_map = _load_oracle_map(root)
+
+    # Reject any poisoned (non-finite / negative / bool) bucket ms_step before accumulating.
+    for b in buckets:
+        if isinstance(b, dict) and "ms_step" in b and b["ms_step"] is not None:
+            if not _finite_num(b["ms_step"]) or float(b["ms_step"]) < 0.0:
+                return None, None
+
     contracted_sum = 0.0
     g2_sum = 0.0
     g2_evidence = False
+    seen_keys: set[tuple] = set()
+    contracted_intervals: list[tuple[float, float]] = []
+    g2_intervals: list[tuple[float, float]] = []
+    saw_with_interval = False
+    saw_without_interval = False
+
     for b in buckets:
         ok, manifest = _contracted_bucket_ok(b, manifest_map, ledger_kind, root=root, oracles_map=oracles_map)
         if not ok:
@@ -456,18 +727,75 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
         # Missing contracted defaults to False (never counted in numerator or denominator).
         if b.get("contracted") is not True:
             continue
+        iv_ok, iv = _bucket_interval(b)
+        if not iv_ok:
+            return None, None
+        mname = _bucket_manifest_name(b) or ""
+        bname = str(
+            b.get("workload_bucket") or b.get("bucket_name") or b.get("bucket_id")
+            or b.get("bucket") or b.get("name") or ""
+        )
+        attr_key = _bucket_attribution_key(b, mname, bname, iv)
+        if attr_key in seen_keys:
+            return None, None
+        seen_keys.add(attr_key)
+
         ms = float(b["ms_step"])
+        if iv is not None:
+            iv_dur = iv[1] - iv[0]
+            if abs(iv_dur - ms) > max(1e-3, _COVERAGE_ROUNDING_TOL * max(1.0, iv_dur, ms)):
+                return None, None
+            saw_with_interval = True
+            contracted_intervals.append(iv)
+        else:
+            saw_without_interval = True
         contracted_sum += ms
+        if not math.isfinite(contracted_sum):
+            return None, None
         if (
             b.get("g2_passed") is True
             and manifest.get("status") == "stable"
             and _receipt_exists_on_disk(b, root)
         ):
             g2_sum += ms
+            if not math.isfinite(g2_sum):
+                return None, None
+            if iv is not None:
+                g2_intervals.append(iv)
             g2_evidence = True
 
-    s_contracted = round(contracted_sum / float(t_total), 6)
-    s_g2 = round(g2_sum / contracted_sum, 6) if (g2_evidence and contracted_sum > 0) else None
+    if saw_with_interval and saw_without_interval:
+        # Mixed interval-attributed and unattributed buckets cannot safely compute overlap union.
+        if contracted_sum > t_total_f * (1.0 + _COVERAGE_ROUNDING_TOL):
+            return None, None
+        contracted_cov = contracted_sum
+        g2_cov = g2_sum
+    elif saw_with_interval:
+        contracted_cov = _union_interval_ms(contracted_intervals)
+        g2_cov = _union_interval_ms(g2_intervals) if g2_evidence else 0.0
+    else:
+        contracted_cov = contracted_sum
+        g2_cov = g2_sum
+
+    if not (math.isfinite(contracted_cov) and math.isfinite(g2_cov)):
+        return None, None
+    if contracted_cov > t_total_f * (1.0 + _COVERAGE_ROUNDING_TOL):
+        # Impossible (>100%) device-time coverage: never clamp 120% -> 100%; report unavailable.
+        return None, None
+    if g2_evidence and g2_cov > contracted_cov * (1.0 + _COVERAGE_ROUNDING_TOL):
+        return None, None
+
+    raw_sc = contracted_cov / t_total_f
+    if not math.isfinite(raw_sc):
+        return None, None
+    s_contracted = round(1.0 if raw_sc > 1.0 else raw_sc, 6)
+    if g2_evidence and contracted_cov > 0.0:
+        raw_sg2 = g2_cov / contracted_cov
+        if not math.isfinite(raw_sg2):
+            return None, None
+        s_g2 = round(1.0 if raw_sg2 > 1.0 else raw_sg2, 6)
+    else:
+        s_g2 = None
     return s_contracted, s_g2
 
 
@@ -499,6 +827,8 @@ def _phase2_gap_reason(row: dict, ledger_kind: str, s_g2, v2: bool = False) -> s
         reasons.append(fam + " Opt-In arm GraphProf device spans unmeasured (Wave-73A GraphProf covered Lossless arm only; Wave-73D2 Opt-In GraphProf)")
     if ledger_kind == "optin" and fam in ("ltx25", "minimax_h3") and not (v2 and not t_missing):
         reasons.append(fam + " Opt-In VAE/DiT device spans also missing (Wave-73D2)")
+    if not t_missing and row.get("S_contracted") is None and row.get("g2_buckets"):
+        reasons.append("S_contracted unavailable: bucket attribution failed finite/deduplication/coverage checks (#762)")
     if s_g2 is None:
         if fam in ("dense", "mla_moe") and ledger_kind == "lossless" and not t_missing:
             reasons.append("GraphProf decode spans lack measured G2-passed header buckets and op-level G2 attribution (experimental G0 manifests excluded; Wave-73D2 op-level buckets)")
@@ -529,6 +859,7 @@ def _build_row(base_row: dict, ledger_kind: str, phase2a: dict, manifest_map: di
             source_receipt = _PHASE2A_SOURCE
 
     s_contracted, s_g2 = compute_shares(row, ledger_kind, manifest_map, root=root)
+    row["S_contracted"] = s_contracted
     gap_reason = _phase2_gap_reason(row, ledger_kind, s_g2)
     raw_q = str(row.get("quality_class") or "")
     quality_label = raw_q.split(" (")[0].strip() or ("EXACT" if ledger_kind == "lossless" else "BOUNDED/LOSSY")
@@ -561,6 +892,7 @@ def _build_row(base_row: dict, ledger_kind: str, phase2a: dict, manifest_map: di
         "unattributed_gap_ms_step": row.get("unattributed_gap_ms_step"),
         "collective_waits_ms_step": row.get("collective_waits_ms_step"),
         "h2d_staging_ms_step": row.get("h2d_staging_ms_step"),
+        "native_fallback_status": row.get("native_fallback_status"),
         "native_fallback_share": row.get("native_fallback_share"),
         "native_fallback_ms_step": row.get("native_fallback_ms_step"),
         "phase2_gap_reason": gap_reason,
@@ -1264,6 +1596,36 @@ def _validate_row_for_ledger(row: dict, ledger_kind: str) -> None:
         raise ValueError(f"row family {row.get('family')!r} has mode {row['mode']!r} in {ledger_kind}_ledger")
     if "quality_class" in row and (not isinstance(row.get("quality_class"), str) or not row["quality_class"].split()):
         raise ValueError(f"blank/invalid quality_class {row.get('quality_class')!r} on family {row.get('family')!r}")
+    if "t_total_dev_ms_step" in row and row["t_total_dev_ms_step"] is not None:
+        if not _finite_pos(row["t_total_dev_ms_step"]):
+            raise ValueError(
+                f"row family {row.get('family')!r} has non-finite or invalid "
+                f"t_total_dev_ms_step {row['t_total_dev_ms_step']!r} (use null for unmeasured)"
+            )
+    for num_key in (
+        "gpu_busy_ms_step", "unattributed_gap_ms_step", "collective_waits_ms_step",
+        "h2d_staging_ms_step", "native_fallback_ms_step", "native_fallback_share",
+    ):
+        if num_key in row and row[num_key] is not None and not _finite_num(row[num_key]):
+            raise ValueError(
+                f"row family {row.get('family')!r} has non-finite {num_key}={row[num_key]!r}"
+            )
+    if "native_fallback_status" in row and row["native_fallback_status"] is not None:
+        nf_stat = row["native_fallback_status"]
+        if not isinstance(nf_stat, str) or nf_stat not in FALLBACK_STATUSES:
+            raise ValueError(
+                f"row family {row.get('family')!r} has invalid native_fallback_status {nf_stat!r}"
+            )
+        if nf_stat.startswith("unavailable_") and (
+            row.get("native_fallback_share") is not None or row.get("native_fallback_ms_step") is not None
+        ):
+            raise ValueError(
+                f"row family {row.get('family')!r} has non-null fallback metric under {nf_stat!r}"
+            )
+        if nf_stat == "measured" and row.get("native_fallback_share") is not None and not _finite_pos(row.get("t_total_dev_ms_step")):
+            raise ValueError(
+                f"row family {row.get('family')!r} cannot report measured native_fallback_share without finite positive t_total_dev_ms_step"
+            )
     flags = str(row.get("flags") or "") + " " + str(row.get("raw_decode_tail") or "")
     if ledger_kind == "lossless":
         mode_vals = _token_values(flags, "mode")
@@ -1429,8 +1791,8 @@ def main(argv=None) -> int:
         print(json.dumps({"ok": False, "error": doc.get("phase2d2_status"), "out": None}, indent=2))
         return 2
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(json.dumps({"ok": True, "out": str(out), "summary": doc["summary"]}, indent=2))
+    out.write_text(json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
+    print(json.dumps({"ok": True, "out": str(out), "summary": doc["summary"]}, indent=2, allow_nan=False))
     return 0
 
 

@@ -682,6 +682,20 @@ def _chatml_calls(body: str, schemas: dict | None = None, closed: bool = True) -
 
 _DSML_INVOKE_HEAD = re.compile(re.escape(_DSML_INVOKE[0]) + r'([^"<>\s]+)">')
 _DSML_PARAMETER_HEAD = re.compile(re.escape(_DSML_PARAMETER[0]) + r'([^"]+)"(?: string="(true|false)")?>')
+_DSML_STRUCT_TAG = re.compile(
+    r"(?P<inv_open>" + re.escape(_DSML_INVOKE[0]) + r'([^"<>\s]+)">)'
+    r"|(?P<inv_close>" + re.escape(_DSML_INVOKE[1]) + r")"
+    r"|(?P<param_open>" + re.escape(_DSML_PARAMETER[0]) + r'([^"]+)"(?: string="(true|false)")?>)'
+    r"|(?P<param_close>" + re.escape(_DSML_PARAMETER[1]) + r")"
+)
+_DSML_DEFER_BOUNDARIES = (_DSML_PARAMETER[1], _DSML_INVOKE[1], _DSML_CALLS[0])
+_DSML_DEFER_BOUNDARY = re.compile("|".join(map(re.escape, _DSML_DEFER_BOUNDARIES)))
+_DSML_MAX_TAGS = 4096
+_DSML_MAX_DEFERRED_CHARS = 262144
+
+
+class _DsmlDuplicateParameterError(ValueError):
+    """Raised when a DSML invoke repeats a parameter name (never recovered as literal text)."""
 
 
 def _dsml_parameter_value(raw: str, string: str | None, schema: Any = None) -> Any:
@@ -703,14 +717,8 @@ def _dsml_parameter_value(raw: str, string: str | None, schema: Any = None) -> A
     return value
 
 
-def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
-    """Decode the inside of one <｜DSML｜ calls> frame.
-
-    The frame holds whitespace-separated <｜DSML｜ invoke name="..."> blocks, each holding whitespace-separated
-    <｜DSML｜ parameter name="..." string="true|false">value</｜DSML｜ parameter> blocks. Every invoke and parameter
-    must be closed, a parameter name may appear once per call, and nothing but whitespace may sit between blocks;
-    anything else rejects the whole frame (it is then returned as text).
-    """
+def _dsml_calls_strict(body: str, schemas: dict | None = None) -> list[dict]:
+    """Fast linear pass for ordinary DSML frames with no literal closing tags inside parameter values."""
     calls: list[dict] = []
     pos = 0
     while True:
@@ -735,7 +743,7 @@ def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
                 raise ValueError("invalid or unterminated DSML invoke block")
             key = param[1]
             if key in args:
-                raise ValueError("duplicate parameter " + key)
+                raise _DsmlDuplicateParameterError("duplicate parameter " + key)
             close = body.find(_DSML_PARAMETER[1], param.end())
             if close < 0:
                 raise ValueError("unterminated DSML parameter")
@@ -743,6 +751,131 @@ def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
                                               params.get(key) if isinstance(params, dict) else None)
             pos = close + len(_DSML_PARAMETER[1])
         calls.append({"name": name, "arguments": args})
+
+
+def _dsml_calls_literal_safe(body: str, schemas: dict | None = None) -> list[dict]:
+    """O(n) non-backtracking DP parser preserving literal DSML delimiter/closing tags inside parameter values (#679).
+
+    Every invoke and parameter must still be explicitly closed, parameter names are unique per invoke, and
+    only whitespace may appear between structural tags. A literal </｜DSML｜ parameter> inside a parameter body
+    is skipped when it cannot lead to a valid complete frame to len(body).
+    """
+    events: list[tuple[int, int, str, re.Match[str]]] = []
+    for m in _DSML_STRUCT_TAG.finditer(body):
+        kind = m.lastgroup
+        if kind is not None:
+            events.append((m.start(), m.end(), kind, m))
+            if len(events) > _DSML_MAX_TAGS:
+                raise ValueError("DSML structural tag limit exceeded")
+    if not events:
+        raise ValueError("empty or invalid DSML calls block")
+
+    n_body = len(body)
+    can_inv: dict[int, bool] = {}
+    can_param: dict[int, bool] = {}
+    chosen_close: dict[int, int] = {}
+    nearest_valid_pclose = -1
+
+    # Single right-to-left sweep: O(K) with zero recursion or exponential backtracking.
+    for i in range(len(events) - 1, -1, -1):
+        start, end, kind, _ = events[i]
+        if kind == "inv_close":
+            nxt = _skip_space(body, end)
+            can_param[start] = (nxt == n_body) or can_inv.get(nxt, False)
+        elif kind == "param_close":
+            nxt = _skip_space(body, end)
+            if can_param.get(nxt, False):
+                nearest_valid_pclose = i
+        elif kind == "param_open":
+            if nearest_valid_pclose >= 0:
+                can_param[start] = True
+                chosen_close[start] = nearest_valid_pclose
+        elif kind == "inv_open":
+            nxt = _skip_space(body, end)
+            can_inv[start] = can_param.get(nxt, False)
+
+    pos = _skip_space(body, 0)
+    if pos == n_body or not can_inv.get(pos, False):
+        raise ValueError("invalid or unterminated DSML calls block")
+
+    event_idx_at = {ev[0]: idx for idx, ev in enumerate(events)}
+    calls: list[dict] = []
+    while pos < n_body:
+        inv_idx = event_idx_at.get(pos)
+        if inv_idx is None or events[inv_idx][2] != "inv_open":
+            raise ValueError("invalid DSML invoke tag")
+        _, pos, _, head = events[inv_idx]
+        name = head.group(2)
+        params = (schemas or {}).get(name) or {}
+        args: dict[str, Any] = {}
+        while True:
+            pos = _skip_space(body, pos)
+            p_idx = event_idx_at.get(pos)
+            if p_idx is None:
+                raise ValueError("invalid or unterminated DSML invoke block")
+            ev = events[p_idx]
+            if ev[2] == "inv_close":
+                pos = _skip_space(body, ev[1])
+                break
+            if ev[2] != "param_open":
+                raise ValueError("invalid or unterminated DSML invoke block")
+            p_start, p_end, _, param = ev
+            key = param.group(5)
+            if key in args:
+                raise _DsmlDuplicateParameterError("duplicate parameter " + key)
+            c_idx = chosen_close.get(p_start)
+            if c_idx is None:
+                raise ValueError("unterminated DSML parameter")
+            inner_depth = 0
+            saw_unmatched_close = False
+            for inner_ev in events[p_idx + 1:c_idx]:
+                if inner_ev[2] == "param_open":
+                    inner_depth += 1
+                elif inner_ev[2] == "param_close":
+                    if inner_depth > 0:
+                        inner_depth -= 1
+                    else:
+                        saw_unmatched_close = True
+            if saw_unmatched_close and inner_depth > 0:
+                raise ValueError("ambiguous or malformed text between DSML parameters")
+            c_start, c_end, _, _ = events[c_idx]
+            args[key] = _dsml_parameter_value(body[p_end:c_start], param.group(6),
+                                              params.get(key) if isinstance(params, dict) else None)
+            pos = c_end
+        calls.append({"name": name, "arguments": args})
+    if not calls:
+        raise ValueError("empty DSML calls block")
+    return calls
+
+
+def _dsml_calls(body: str, schemas: dict | None = None) -> list[dict]:
+    """Decode the inside of one <｜DSML｜ calls> frame.
+
+    The frame holds whitespace-separated <｜DSML｜ invoke name="..."> blocks, each holding whitespace-separated
+    <｜DSML｜ parameter name="..." string="true|false">value</｜DSML｜ parameter> blocks. Every invoke and parameter
+    must be closed, a parameter name may appear once per call, and nothing but whitespace may sit between blocks;
+    literal DSML closing tags inside parameter values are preserved via bounded O(n) boundary matching.
+    """
+    try:
+        return _dsml_calls_strict(body, schemas)
+    except _DsmlDuplicateParameterError:
+        raise
+    except ValueError:
+        if _DSML_PARAMETER[1] not in body:
+            raise
+        return _dsml_calls_literal_safe(body, schemas)
+
+
+def _dsml_body_valid(body: str, schemas: dict | None = None) -> bool:
+    """True when a candidate DSML frame body is already complete and decodable."""
+    stripped = body.strip()
+    if not stripped or not stripped.endswith(_DSML_INVOKE[1]):
+        return False
+    try:
+        _dsml_calls(stripped, schemas)
+        return True
+    except ValueError:
+        return False
 
 
 def _schema_json_types(schema: Any) -> set[str]:
@@ -1066,6 +1199,9 @@ class ToolCallParser:
         self.start = ""
         self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
         self.deferred = None   # index in parts of an ambiguous </tool_call>
+        self.dsml_deferred: int | None = None  # earliest deferred </｜DSML｜ calls> index in parts
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         self.parameter_scan = 0  # skip text through the last resolved parameter boundary
         self.parts = []
         self.depth = 0
@@ -1178,6 +1314,31 @@ class ToolCallParser:
             return False
         return max(body.rfind("</parameter>"), body.rfind("</function>")) < last.start()
 
+    @staticmethod
+    def _parts_end_with_stripped(parts: list[str], extra: str, suffix: str) -> bool:
+        """O(len(suffix)) check for whether (''.join(parts) + extra).rstrip().endswith(suffix)."""
+        need = len(suffix)
+        tail_chunks: list[str] = []
+        collected = 0
+        skipping_ws = True
+        for chunk in [extra, *reversed(parts)]:
+            if not chunk:
+                continue
+            if skipping_ws:
+                stripped = chunk.rstrip()
+                if not stripped:
+                    continue
+                skipping_ws = False
+                chunk = stripped
+            take = min(len(chunk), need - collected)
+            tail_chunks.append(chunk[len(chunk) - take:])
+            collected += take
+            if collected >= need:
+                break
+        if collected < need:
+            return False
+        return "".join(reversed(tail_chunks)) == suffix
+
     def _decode(self, prefix: str, body: str, end: str, closed: bool) -> list[dict]:
         if self.dialect == "muse_atem" and prefix == _ATEM_INVOKE[0]:
             body = prefix + body + end
@@ -1194,6 +1355,9 @@ class ToolCallParser:
         body = "".join(self.parts)
         self.start = self.bare = ""
         self.deferred = None
+        self.dsml_deferred = None
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         self.parts.clear()
         if (self.dialect == "chatml_qwen" and prefix == "<tool_call>" and closed
                 and len(body) <= _BARE_ARGS_SPACE_LIMIT and not body.strip()):
@@ -1276,6 +1440,9 @@ class ToolCallParser:
                 self.json_frame = None
                 self.qwen_tag = ""
                 self.deferred = None
+                self.dsml_deferred = None
+                self.dsml_await_boundary = False
+                self.dsml_deferred_chars = 0
                 self.parameter_scan = 0
                 continue
             if self.bare == "name":
@@ -1343,6 +1510,36 @@ class ToolCallParser:
                 self.deferred = None
                 text = text[boundary.end():]
                 continue
+            if self.dsml_await_boundary and self.dsml_deferred is not None:
+                # A preceding </｜DSML｜ calls> may be literal text inside a parameter or the end of a
+                # malformed/nested frame. Inspect only new text until an inner closer or a new calls opener decides.
+                boundary = _DSML_DEFER_BOUNDARY.search(text)
+                if boundary is None:
+                    keep = self._suffix(text, _DSML_DEFER_BOUNDARIES)
+                    frag = text[:len(text) - keep]
+                    self.parts.append(frag)
+                    self.dsml_deferred_chars += len(frag)
+                    self.pending = text[len(text) - keep:]
+                    if self.dsml_deferred_chars > _DSML_MAX_DEFERRED_CHARS:
+                        tail = "".join(self.parts[self.dsml_deferred + 1:]) + self.pending
+                        del self.parts[self.dsml_deferred:]
+                        self.pending = ""
+                        events.extend(self._complete(end))
+                        text = tail
+                        continue
+                    break
+                if boundary[0] == _DSML_CALLS[0]:
+                    tail = "".join(self.parts[self.dsml_deferred + 1:])
+                    del self.parts[self.dsml_deferred:]
+                    events.extend(self._complete(end))
+                    text = tail + text
+                    continue
+                frag = text[:boundary.end()]
+                self.parts.append(frag)
+                self.dsml_deferred_chars += len(frag)
+                self.dsml_await_boundary = False
+                text = text[boundary.end():]
+                continue
             if end:
                 pos = text.find(end)
                 if pos < 0:
@@ -1350,12 +1547,45 @@ class ToolCallParser:
                     fragment = text[:len(text) - keep]
                     self._inside_string(fragment)
                     self.parts.append(fragment)
+                    if self.dsml_deferred is not None:
+                        self.dsml_deferred_chars += len(fragment)
+                        if self.dsml_deferred_chars > _DSML_MAX_DEFERRED_CHARS:
+                            tail = "".join(self.parts[self.dsml_deferred + 1:]) + text[len(text) - keep:]
+                            del self.parts[self.dsml_deferred:]
+                            events.extend(self._complete(end))
+                            text = tail
+                            continue
                     self.pending = text[len(text) - keep:]
                     break
                 if self._inside_string(text[:pos]):
                     self.parts.append(text[:pos + len(end)])
                     text = text[pos + len(end):]
                     continue
+                if self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0]:
+                    duplicate_err = False
+                    valid_now = False
+                    body_len = sum(map(len, self.parts)) + pos
+                    if self._parts_end_with_stripped(self.parts, text[:pos], _DSML_INVOKE[1]):
+                        candidate = "".join(self.parts) + text[:pos]
+                        nested_open = candidate.count(_DSML_CALLS[0]) > candidate.count(_DSML_CALLS[1])
+                        if not nested_open:
+                            stripped = candidate.strip()
+                            try:
+                                _dsml_calls(stripped, self.schemas)
+                                valid_now = True
+                            except _DsmlDuplicateParameterError:
+                                duplicate_err = True
+                            except ValueError:
+                                pass
+                    if not valid_now and not duplicate_err and body_len <= _DSML_MAX_DEFERRED_CHARS:
+                        self.parts.append(text[:pos])
+                        if self.dsml_deferred is None:
+                            self.dsml_deferred = len(self.parts)
+                        self.parts.append(end)
+                        self.dsml_await_boundary = True
+                        self.dsml_deferred_chars = 0
+                        text = text[pos + len(end):]
+                        continue
                 if self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0] \
                         and not self.json_frame:
                     body = "".join(self.parts[self.parameter_scan:]) + text[:pos]
@@ -1386,12 +1616,28 @@ class ToolCallParser:
         parsed again. Anything else is returned as text.
         """
         events = []
-        if self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0] and finish_reason != "length":
-            # A natural stop right after the last </｜DSML｜ invoke>: decode only when every block closed.
-            self.parts.append(self.pending)
+        while self.dialect == "deepseek_dsml" and self.start == _DSML_CALLS[0]:
+            if self.dsml_deferred is None:
+                if finish_reason != "length":
+                    # A natural stop right after the last </｜DSML｜ invoke>: decode only when every block closed.
+                    self.parts.append(self.pending)
+                    self.pending = ""
+                    events.extend(self._complete("", closed=False))
+                    return events
+                break
+            if finish_reason != "length":
+                full_body = "".join(self.parts) + self.pending
+                if _dsml_body_valid(full_body, self.schemas):
+                    self.parts.append(self.pending)
+                    self.pending = ""
+                    events.extend(self._complete("", closed=False))
+                    return events
+            dsml_close = _DSML_CALLS[1]
+            tail = "".join(self.parts[self.dsml_deferred + 1:]) + self.pending
+            del self.parts[self.dsml_deferred:]
             self.pending = ""
-            events.extend(self._complete("", closed=False))
-            return events
+            events.extend(self._complete(dsml_close))
+            events.extend(self.feed(tail))
         close = _TOOL_FRAMES["chatml_qwen"][1]
         while (self.dialect == "chatml_qwen" and self.start == _TOOL_FRAMES["chatml_qwen"][0]
                and finish_reason != "length"):
@@ -1409,6 +1655,9 @@ class ToolCallParser:
         self.parts.clear()
         self.pending = self.start = self.bare = ""
         self.deferred = None
+        self.dsml_deferred = None
+        self.dsml_await_boundary = False
+        self.dsml_deferred_chars = 0
         if tail or self.empty_marker:
             events.append(self._content(tail))
         return events
@@ -4228,6 +4477,7 @@ class _PipeWriter:
         self._fd = os.dup(fd)
         self._requests = queue.Queue(maxsize=1)
         self._stopping = threading.Event()
+        self._poisoned = False
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="arcane-engine-stdin")
         try:
@@ -4241,14 +4491,22 @@ class _PipeWriter:
             while not self._stopping.is_set():
                 item = self._requests.get()
                 if item is None or self._stopping.is_set():
+                    if item is not None:
+                        _, reply, _ = item
+                        with suppress(concurrent.futures.InvalidStateError):
+                            reply.set_exception(BrokenPipeError("engine writer stopped"))
                     break
                 data, reply, deadline = item
                 remaining = None
                 try:
+                    if self._poisoned:
+                        raise BrokenPipeError("engine stdin pipe corrupted after failed write")
                     remaining = memoryview(data)
                     while remaining:
                         if self._stopping.is_set():
                             raise BrokenPipeError("engine writer stopped")
+                        if self._poisoned:
+                            raise BrokenPipeError("engine stdin pipe corrupted after failed write")
                         if deadline is not None and time.monotonic() >= deadline:
                             raise TimeoutError("engine stdin write timed out")
                         written = os.write(self._fd, remaining)
@@ -4256,9 +4514,12 @@ class _PipeWriter:
                             raise BrokenPipeError("engine stdin closed")
                         remaining = remaining[written:]
                 except Exception as exc:
-                    reply.set_exception(exc)
+                    self._poisoned = True
+                    with suppress(concurrent.futures.InvalidStateError):
+                        reply.set_exception(exc)
                 else:
-                    reply.set_result(None)
+                    with suppress(concurrent.futures.InvalidStateError):
+                        reply.set_result(None)
                 finally:
                     # Do not retain a cold long-context command while idle.
                     del item, data, reply, remaining
@@ -4268,6 +4529,8 @@ class _PipeWriter:
     def write(self, data: bytes, deadline: float | None) -> None:
         if self._stopping.is_set():
             raise BrokenPipeError("engine writer stopped")
+        if self._poisoned:
+            raise BrokenPipeError("engine stdin pipe corrupted after failed write")
         if deadline is not None and deadline <= time.monotonic():
             raise TimeoutError("engine stdin write timed out")
         reply = concurrent.futures.Future()
@@ -4286,6 +4549,7 @@ class _PipeWriter:
                 if self._stopping.is_set():
                     raise BrokenPipeError("engine writer stopped") from None
                 if deadline is not None and time.monotonic() >= deadline:
+                    self._poisoned = True
                     raise TimeoutError("engine stdin write timed out") from None
 
     def close(self) -> None:
@@ -4293,7 +4557,11 @@ class _PipeWriter:
         # Drop an abandoned command if its caller timed out before the
         # writer ever took it. No further submit can occur under the lock.
         with suppress(queue.Empty):
-            self._requests.get_nowait()
+            abandoned = self._requests.get_nowait()
+            if abandoned is not None:
+                _, reply, _ = abandoned
+                with suppress(concurrent.futures.InvalidStateError):
+                    reply.set_exception(BrokenPipeError("engine writer stopped"))
         with suppress(queue.Full):
             self._requests.put_nowait(None)
         # The owner reaps the direct child first. Never let an inherited
@@ -5412,7 +5680,39 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv")
+_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv", "kv_layout")
+
+
+def _parse_muse_global_fp4_env(env: dict[str, str] | None) -> tuple[bool, str | None]:
+    """Mirror b70::muse::fp4kv::env_global_fp4() for fail-closed Muse Wave-2AO checks (#714)."""
+    if not env:
+        return False, None
+    raw_switch = (env.get("B70_MUSE_GLOBAL_KV_FP4") or "").strip().lower()
+    if raw_switch in ("", "0", "off", "false"):
+        return False, None
+    if raw_switch not in ("1", "on", "true"):
+        raise ValueError(f"Muse: B70_MUSE_GLOBAL_KV_FP4={raw_switch}; 0 or 1 expected")
+    raw_fmt = (env.get("B70_MUSE_GLOBAL_KV_FP4_FMT") or "").strip().lower()
+    if raw_fmt in ("", "f16"):
+        return True, "f16"
+    if raw_fmt == "e8m0":
+        return True, "e8m0"
+    raise ValueError(f"Muse: B70_MUSE_GLOBAL_KV_FP4_FMT={raw_fmt}; f16 or e8m0 expected")
+
+
+def _worker_kv_layout(worker: Any) -> str:
+    """Actual KV layout confirmed by @@READY kv_layout=, or 'unknown' on older binaries (#714)."""
+    layout = getattr(worker, "observed_kv_layout", None)
+    return layout if isinstance(layout, str) and layout else "unknown"
+
+
+def _worker_effective_kv(worker: Any) -> str:
+    """Effective KV summary for /health: actual layout[:scale] when reported, else legacy kv (#612/#714)."""
+    layout = getattr(worker, "observed_kv_layout", None)
+    if isinstance(layout, str) and layout:
+        scale = getattr(worker, "observed_kv_scale", None)
+        return f"{layout}:{scale}" if isinstance(scale, str) and scale else layout
+    return getattr(worker, "kv", "unknown")
 
 _PREFIX_CACHE_DEFAULT_BYTES = 536870912
 
@@ -5537,6 +5837,10 @@ class EngineWorker:
     _drain_deadline: float | None = None
     _drain_timeout = _DEFAULT_DRAIN_TIMEOUT
     _stall_timeout: float | None = None
+    _prefill_stall_timeout: float | None = None
+    _reply_timeout_override: float | None = None
+    _reply_phase: str = ""
+    _reply_command: str = ""
     _reply_deadline: float | None = None
     _startup_cancel: threading.Event | None = None
     _pipe_readers: _PipeReaders | None = None
@@ -5592,10 +5896,13 @@ class EngineWorker:
         prefill_borrow: bool | None = None,
         extra_env: Mapping[str, str] | None = None,
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+        prefill_stall_timeout: float | None = None,
         env_override: Mapping[str, str] | None = None,
     ):
         if not math.isfinite(stall_timeout) or stall_timeout <= 0:
             raise ValueError("--stall-timeout must be finite and greater than zero")
+        if prefill_stall_timeout is not None and (not math.isfinite(prefill_stall_timeout) or prefill_stall_timeout <= 0):
+            raise ValueError("--prefill-stall-timeout must be finite and greater than zero")
         if not math.isfinite(drain_timeout) or drain_timeout <= 0:
             raise ValueError("--drain-timeout must be finite and greater than zero")
         self._drain_timeout = drain_timeout
@@ -5710,7 +6017,12 @@ class EngineWorker:
         self.kv = kv
         self.requested_kv = kv
         self.observed_kv: str | None = None
+        self.supports_kv_layout = False
+        self.observed_kv_layout: str | None = None
+        self.observed_kv_scale: str | None = None
+        self._requested_muse_global_fp4, self._requested_muse_global_fp4_fmt = _parse_muse_global_fp4_env(proc_env)
         self.mode = mode
+        self.requested_mode = mode
         self.wire = "f32"
         self.p2p = p2p
         self.eos_id = -1
@@ -5768,6 +6080,7 @@ class EngineWorker:
                 os.set_blocking(self._in_fd, False)
             if self.slots == 1:
                 self._stall_timeout = stall_timeout
+                self._prefill_stall_timeout = prefill_stall_timeout
         except BaseException:
             # The replica pool cannot close a worker whose constructor failed.
             try:
@@ -5800,6 +6113,7 @@ class EngineWorker:
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
+                self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 reported_wide_mtp = None
@@ -5814,6 +6128,10 @@ class EngineWorker:
                         elif k == "kv":
                             self.kv = v
                             self.observed_kv = v
+                        elif k == "kv_layout":
+                            self.observed_kv_layout = v or None
+                        elif k == "kv_scale":
+                            self.observed_kv_scale = v or None
                         elif k == "mode":
                             self.mode = v
                         elif k == "wire":
@@ -5867,12 +6185,48 @@ class EngineWorker:
                 break
 
     def _require_kv_support(self) -> None:
-        """Fail closed when --kv fp4 was requested but @@READY did not confirm kv=fp4."""
+        """Fail closed when requested FP4 KV is unsupported or unconfirmed by @@READY."""
         if getattr(self, "requested_kv", None) == "fp4" and getattr(self, "observed_kv", None) != "fp4":
             raise RuntimeError(
                 f"b70_engine did not confirm --kv fp4 (@@READY reported kv={getattr(self, 'observed_kv', None)!r}). "
                 "Rebuild or update the worker."
             )
+        # Wave-2AO (#714): Muse global FP4 KV opt-in (B70_MUSE_GLOBAL_KV_FP4=1) must fail closed on
+        # unsupported modes/topologies and on older binaries that omit kv_layout/kv_scale (missing = unknown).
+        if getattr(self, "arch", "") == "muse-glimmer" and getattr(self, "_requested_muse_global_fp4", False):
+            req_kv = getattr(self, "requested_kv", None)
+            req_mode = getattr(self, "requested_mode", getattr(self, "mode", None))
+            obs_mode = getattr(self, "mode", None)
+            tp = getattr(self, "observed_tp", None) or getattr(self, "tp", 1)
+            if req_kv not in ("q8", "q8_0"):
+                raise RuntimeError(
+                    f"Muse B70_MUSE_GLOBAL_KV_FP4=1 requires --kv q8_0 (requested kv={req_kv!r})."
+                )
+            if req_mode == "lossless" or obs_mode == "lossless":
+                raise RuntimeError(
+                    "Muse B70_MUSE_GLOBAL_KV_FP4=1 is lossy and cannot run with --mode lossless."
+                )
+            if tp != 1:
+                raise RuntimeError(
+                    f"Muse B70_MUSE_GLOBAL_KV_FP4=1 requires one card (tp={tp!r})."
+                )
+            obs_layout = getattr(self, "observed_kv_layout", None)
+            obs_scale = getattr(self, "observed_kv_scale", None)
+            want_scale = getattr(self, "_requested_muse_global_fp4_fmt", None) or "f16"
+            if not obs_layout:
+                raise RuntimeError(
+                    "b70_engine did not report kv_layout in @@READY (actual layout is unknown; "
+                    "older binary does not confirm Muse B70_MUSE_GLOBAL_KV_FP4=1). Rebuild or update the worker."
+                )
+            if "fp4" not in obs_layout:
+                raise RuntimeError(
+                    f"b70_engine did not confirm Muse global FP4 KV (@@READY reported kv_layout={obs_layout!r})."
+                )
+            if obs_scale != want_scale:
+                raise RuntimeError(
+                    f"b70_engine did not confirm Muse FP4 KV scale {want_scale!r} "
+                    f"(@@READY reported kv_scale={obs_scale!r})."
+                )
 
     def _require_muse_support(self) -> None:
         """Confirm the requested Muse topology and companions before serving."""
@@ -5929,11 +6283,33 @@ class EngineWorker:
         elif self._close_stdin_deferred or self._close_stdout_deferred:
             self._close_pipes(reaped=self.proc.poll() is not None, tx_timeout=self._tx_close_wait)
 
-    def _stalled(self, operation: str) -> WorkerPipeError:
-        print(f"[universal_server] ERROR engine {operation} stalled for {self._stall_timeout}s "
+    def _effective_prefill_stall_timeout(self) -> float | None:
+        """Separate single-slot prefill stall budget (#568); inherits _stall_timeout when unset."""
+        if self._stall_timeout is None:
+            return None
+        return self._stall_timeout if self._prefill_stall_timeout is None else self._prefill_stall_timeout
+
+    @staticmethod
+    def _wire_command_label(data: bytes) -> str:
+        """Extract only the wire command opcode (never prompt or user text) for stall logs."""
+        first_line = data.split(b"\n", 1)[0]
+        opcode = first_line.split(b" ", 1)[0]
+        if opcode and opcode.isascii() and len(opcode) <= 16:
+            return opcode.decode("ascii", errors="replace")
+        return ""
+
+    def _stalled(self, operation: str, *, phase: str = "", command: str = "",
+                 timeout: float | None = None) -> WorkerPipeError:
+        effective = self._stall_timeout if timeout is None else timeout
+        extra = ""
+        if phase:
+            extra += f" phase={phase}"
+        if command:
+            extra += f" cmd={command}"
+        print(f"[universal_server] ERROR engine {operation} stalled for {effective}s{extra} "
               f"cards={self.card_spec} pid={self.proc.pid}, retiring worker", file=sys.stderr, flush=True)
         self._retire_locked()
-        return WorkerPipeError(f"b70_engine {operation} timed out")
+        return WorkerPipeError(f"b70_engine {operation} timed out" + (f" ({phase})" if phase else ""))
 
     def _open_abort_pipe(self) -> None:
         self._abort_r, self._abort_w = os.pipe()
@@ -5997,11 +6373,12 @@ class EngineWorker:
         """The absolute limit for writing `data`, and what makes the error to raise once it has passed."""
         quit_deadline = getattr(self, "_quit_write_deadline", None) if data == b"Q\n" else None
         if quit_deadline is not None:
-            return quit_deadline, lambda: TimeoutError("b70_engine quit write timed out")
+            return quit_deadline, lambda: TimeoutError("b70_engine quit write timed out (phase=quit cmd=Q)")
         if self._drain_deadline is not None:
             return self._drain_deadline, lambda: TimeoutError("Engine drain timed out")
+        cmd_label = self._wire_command_label(data)
         return (None if self._stall_timeout is None else time.monotonic() + self._stall_timeout,
-                lambda: self._stalled("stdin write"))
+                lambda: self._stalled("stdin write", phase="write", command=cmd_label, timeout=self._stall_timeout))
 
     def _close_stdin(self) -> None:
         """Under _tx_lock."""
@@ -6245,10 +6622,12 @@ class EngineWorker:
     def _read_pipe(self, size: int) -> bytes:
         # A process-free caller can supply synchronous reads until it needs a timed wait.
         timed = self._startup_cancel is not None or self._drain_deadline is not None
-        # #565: the HTTP thread holds the only transaction lock even before
+        # #565 / #568: the HTTP thread holds the only transaction lock even before
         # recovery. Time one complete reply, never the queue or the whole G.
-        if self._stall_timeout is not None and not timed and self._reply_deadline is None:
-            self._reply_deadline = time.monotonic() + self._stall_timeout
+        reply_budget = (self._reply_timeout_override
+                        if self._reply_timeout_override is not None else self._stall_timeout)
+        if reply_budget is not None and not timed and self._reply_deadline is None:
+            self._reply_deadline = time.monotonic() + reply_budget
         try:
             if self._pipe_readers is not None or (_use_non_select_pipes() and (hasattr(self, "proc") or timed)):
                 chunk = self._read_threaded_pipe(size)
@@ -6257,7 +6636,8 @@ class EngineWorker:
         except TimeoutError as exc:
             if self._drain_deadline is not None or self._reply_deadline is None:
                 raise
-            raise self._stalled("stdout reply") from exc
+            raise self._stalled("stdout reply", phase=self._reply_phase, command=self._reply_command,
+                                timeout=reply_budget) from exc
         if b"\n" in chunk:
             self._reply_deadline = None
             if self._stall_timeout is None:  # else it has one slot and no scheduler, whose _wait_drained() reads this
@@ -6937,7 +7317,15 @@ class EngineWorker:
                         self._recover_request()
                     raise
                 self._write_all(req_wire[2:])
-            fed = self._readline_bytes().strip()
+            self._reply_timeout_override = self._effective_prefill_stall_timeout()
+            self._reply_phase = "prefill"
+            self._reply_command = "F"
+            try:
+                fed = self._readline_bytes().strip()
+            finally:
+                self._reply_timeout_override = None
+                self._reply_phase = ""
+                self._reply_command = ""
             if not fed.startswith(b"@@FED"):
                 self._recover_request(g_pending=True)
                 _check_request_error(fed)
@@ -6953,6 +7341,8 @@ class EngineWorker:
             try:
                 if on_prefill is not None:
                     on_prefill(fed_cached_tokens(fed.decode("ascii", errors="replace"), len(prompt_ids)))
+                self._reply_phase = "decode"
+                self._reply_command = "G2" if self.has_g2 else "G"
                 while not done:
                     if cancel_event is not None and cancel_event.is_set():
                         raise concurrent.futures.CancelledError()
@@ -6999,6 +7389,9 @@ class EngineWorker:
                 if not self.broken:
                     self._recover_request(g_pending=True, batch=lines, remaining_tokens=max_tokens - gen_n)
                 raise
+            finally:
+                self._reply_phase = ""
+                self._reply_command = ""
             if session_id and cancel_event is not None and cancel_event.is_set():
                 raise concurrent.futures.CancelledError()
             truncated = json_incomplete or (not saw_eos and (context_limit or gen_n >= max_tokens))
@@ -7155,8 +7548,9 @@ class EngineWorker:
                     except TimeoutError:
                         if x_sent:
                             continue
-                        if self._stall_timeout is not None and time.monotonic() - last_progress >= self._stall_timeout:
-                            raise self._stalled("stdout reply")
+                        prefill_budget = self._effective_prefill_stall_timeout()
+                        if prefill_budget is not None and time.monotonic() - last_progress >= prefill_budget:
+                            raise self._stalled("stdout reply", phase="prefill", command="KP", timeout=prefill_budget)
                         continue
                     except EOFError:
                         self._retire_locked()
@@ -7258,7 +7652,8 @@ class EngineWorker:
                         if x_sent:
                             continue
                         if self._stall_timeout is not None and time.monotonic() - last_progress >= self._stall_timeout:
-                            raise self._stalled("stdout reply")
+                            raise self._stalled("stdout reply", phase="decode",
+                                                command="G2" if self.has_g2 else "G", timeout=self._stall_timeout)
                         continue
                     except EOFError:
                         self._retire_locked()
@@ -7700,6 +8095,8 @@ class ContinuousBatchScheduler:
         # only while multi-token prompts stay on WC, and only with chunks that refresh a whole 127-row window ring.
         self._wide_cone = (caps.get("wide_cone") == "1" and self._prefill_chunk >= self._CONE_MIN_CHUNK
                            and (self._chunk_only_prefill or self._wide_cache))
+        # #677: track slots whose most recent WC used future_tokens > 0 (incomplete upper rings).
+        self._cone_dirty_slots: set[int] = set()
         self._chunk_cursor = -1
         self._leader_streak = 0
 
@@ -7772,7 +8169,7 @@ class ContinuousBatchScheduler:
                 req.out_queue.put(("err", WorkerUnavailable("Continuous batch scheduler is stopped")))
                 return req
             self._waiting.append(req)
-            self.waiting_count = len(self._waiting)
+            self.waiting_count = len(self._waiting) + len(self._fork_jobs)
             self._cond.notify_all()
         return req
 
@@ -7790,6 +8187,7 @@ class ContinuousBatchScheduler:
                 self._fail_fork_job_locked(job, WorkerUnavailable("Continuous batch scheduler is stopped"))
                 return job
             self._fork_jobs.append(job)
+            self.waiting_count = len(self._waiting) + len(self._fork_jobs)
             self._cond.notify_all()
         return job
 
@@ -7861,7 +8259,7 @@ class ContinuousBatchScheduler:
             with self._cond:
                 if req in self._waiting:  # not started: do not wait for the requests before it
                     self._waiting.remove(req)
-                    self.waiting_count = len(self._waiting)
+                    self.waiting_count = len(self._waiting) + len(self._fork_jobs)
                 self._cond.notify_all()
             raise
         finally:
@@ -7967,6 +8365,26 @@ class ContinuousBatchScheduler:
                     self.waiting_count = 0
                     return
 
+                # Reap any queued fork jobs cancelled while waiting behind active work.
+                if self._fork_jobs:
+                    kept_forks: collections.deque[_ForkFanoutJob] = collections.deque()
+                    while self._fork_jobs:
+                        fj = self._fork_jobs.popleft()
+                        fj_cancel = getattr(fj, "cancel_event", None)
+                        fj_stop = getattr(fj, "stop_check", None)
+                        if ((fj_cancel is not None and fj_cancel.is_set())
+                                or (fj_stop is not None and fj_stop())):
+                            fj.cancelled = True
+                            try:
+                                fj.out_queue.put(None)
+                            except Exception:
+                                pass
+                            finally:
+                                fj.done.set()
+                        else:
+                            kept_forks.append(fj)
+                    self._fork_jobs = kept_forks
+
                 # Exclusive barrier with a bounded turn for queued normal requests: one fork
                 # fan-out is never allowed to starve _waiting under a continuous fork stream.
                 serve_normal = (bool(self._waiting) and bool(self._free_slots)
@@ -8008,7 +8426,7 @@ class ContinuousBatchScheduler:
 
                 self._cond.notify_all()
                 self.active_count = len(self._active) + int(single is not None) + int(fork_job is not None)
-                self.waiting_count = len(self._waiting)
+                self.waiting_count = len(self._waiting) + len(self._fork_jobs)
 
             if single is not None:
                 try:
@@ -8079,6 +8497,7 @@ class ContinuousBatchScheduler:
     def _reset_worker(self) -> None:
         # R also makes every slot greedy. If it fails, the worker is retired or reset again.
         self.slot_last_ws.clear()
+        self._cone_dirty_slots.clear()
         self.worker.reset()
 
     def _sync_slot_sampling(self) -> bool:
@@ -8238,11 +8657,11 @@ class ContinuousBatchScheduler:
                 m.pending = b""
                 return pending
 
-            def consume_generated(i: int, next_tok: int) -> None:
+            def consume_generated(i: int, next_tok: int) -> bool:
                 pending_tok[i] = next_tok
                 if next_tok in stop_ids:
                     finish(i, "stop", matcher_pending(i))
-                    return
+                    return False
                 gen_count[i] += 1
                 raw = piece_bytes(next_tok)
                 matcher = matchers[i]
@@ -8252,6 +8671,7 @@ class ContinuousBatchScheduler:
                     finish(i, "stop")
                 elif gen_count[i] >= gen_budget[i] or (max_ctx and kv_pos[i] >= max_ctx):
                     finish(i, "length", matcher_pending(i))
+                return True
 
             if cancelled():
                 stop_cancelled()
@@ -8291,7 +8711,16 @@ class ContinuousBatchScheduler:
                 chunk = prefix_ids[pos0:pos0 + self._FORK_PREFILL_CHUNK]
                 worker_touched = True
                 self.worker.wide_chunk_step(0, pos0, chunk, False)
-                pos0 += len(chunk)
+                n_chunk = len(chunk)
+                with self._cond:
+                    self.total_wide_steps += 1
+                    self.total_wide_tokens += n_chunk
+                    self.total_wide_prefill_positions += n_chunk
+                    self.total_wide_chunk_steps += 1
+                    self.total_wide_chunk_tokens += n_chunk
+                    self.max_batch_seen = max(self.max_batch_seen, 1)
+                    self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, 0)
+                pos0 += n_chunk
                 if max_ctx and pos0 >= max_ctx and pos0 < plen:
                     raise ContextLengthExceeded("Shared prefix exceeds worker context")
 
@@ -8330,25 +8759,39 @@ class ContinuousBatchScheduler:
                     break
                 worker_touched = True
                 toks = self.worker.wide_step_masked(entries)
-                if cancelled():
-                    stop_cancelled()
-                    break
                 if len(toks) != len(live):
                     raise WorkerError(f"Wide fan-out reply length {len(toks)} != live slots {len(live)}")
-                for s, next_tok in zip(live, toks):
-                    if done[s]:
-                        continue
-                    if in_suffix[s]:
-                        suf_pos[s] += 1
-                        kv_pos[s] += 1
-                        if suf_pos[s] < len(suf_ids[s]):
-                            if max_ctx and kv_pos[s] >= max_ctx:
-                                finish(s, "length", matcher_pending(s))
+                prefill_positions = sum(in_suffix[s] for s in live)
+                positions = len(live)
+                max_slot_id = max(live)
+                output_tokens = 0
+                step_cancelled = cancelled()
+                if not step_cancelled:
+                    for s, next_tok in zip(live, toks):
+                        if done[s]:
                             continue
-                        in_suffix[s] = False
-                    else:
-                        kv_pos[s] += 1
-                    consume_generated(s, next_tok)
+                        if in_suffix[s]:
+                            suf_pos[s] += 1
+                            kv_pos[s] += 1
+                            if suf_pos[s] < len(suf_ids[s]):
+                                if max_ctx and kv_pos[s] >= max_ctx:
+                                    finish(s, "length", matcher_pending(s))
+                                continue
+                            in_suffix[s] = False
+                        else:
+                            kv_pos[s] += 1
+                        if consume_generated(s, next_tok):
+                            output_tokens += 1
+                with self._cond:
+                    self.total_wide_steps += 1
+                    self.total_wide_tokens += positions
+                    self.total_wide_prefill_positions += prefill_positions
+                    self.total_wide_output_tokens += output_tokens
+                    self.max_batch_seen = max(self.max_batch_seen, len(live))
+                    self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot_id)
+                if step_cancelled:
+                    stop_cancelled()
+                    break
         except concurrent.futures.CancelledError:
             stop_cancelled()
         except Exception as exc:
@@ -8393,6 +8836,9 @@ class ContinuousBatchScheduler:
                 rows = [[token] for token in self.worker.wide_step_masked(entries)]
             else:
                 rows = [[token] for token in self.worker.wide_step(args)]
+            for req in batch:
+                if req.pos == 0:
+                    self._cone_dirty_slots.discard(req.slot)
 
         prefill_positions = sum(req.phase == "prefill" for req in batch)
         positions = sum(len(row) for row in rows)
@@ -8578,7 +9024,18 @@ class ContinuousBatchScheduler:
                     self._cancel_active(req.slot)
                     return
                 lcp_hint = self._compute_burst_lcp_hint(req)
-                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                try:
+                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                except RuntimeError:
+                    # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
+                    # when a recycled slot still has incomplete causal-cone rings: isolate and clear
+                    # only this slot at pos 0, then retry WR once without resetting healthy siblings.
+                    if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
+                        raise
+                    self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
+                    self._cone_dirty_slots.discard(req.slot)
+                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                self._cone_dirty_slots.discard(req.slot)
             else:
                 restored, lcp_target = 0, 0
             req.wr_checked = True
@@ -8590,6 +9047,9 @@ class ContinuousBatchScheduler:
             if restored > 0:
                 with self._cond:
                     self.total_wide_cache_restored_tokens += restored
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+                return
         remaining = len(req.prompt_ids) - req.prompt_idx
         with self._cond:
             has_active_decoder = any(
@@ -8612,6 +9072,10 @@ class ContinuousBatchScheduler:
         future = self._cone_future_tokens(req, n)
         next_tok = self.worker.wide_chunk_step(req.slot, req.pos, tokens, final,
                                                **({"future_tokens": future} if future > 0 else {}))
+        if future > 0:
+            self._cone_dirty_slots.add(req.slot)
+        else:
+            self._cone_dirty_slots.discard(req.slot)
         req.pos += n
         req.prompt_idx += n
         output_tokens = 0
@@ -8878,6 +9342,8 @@ class ReplicaPool:
                     "cards": r.card_spec,
                     "ready": ready,
                     "capabilities": _health_capabilities(caps),
+                    "kv_layout": _worker_kv_layout(r.engine),
+                    "kv_scale": getattr(r.engine, "observed_kv_scale", None),
                     "slots": r.engine.slots,
                     "in_flight": r.in_flight,
                     "requests_total": r.requests_total,
@@ -9150,6 +9616,7 @@ def _spawn_replicas(
     prefix_cache_max_bytes: int | None = None,
     drain_timeout: float = _DEFAULT_DRAIN_TIMEOUT,
     stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
+    prefill_stall_timeout: float | None = None,
     embed_host: bool | None = None,
     moe_host_gb: str | None = None,
     xeh: str | None = None,
@@ -9206,6 +9673,7 @@ def _spawn_replicas(
             prefix_cache_max_bytes=prefix_cache_max_bytes,
             drain_timeout=drain_timeout,
             stall_timeout=stall_timeout,
+            prefill_stall_timeout=prefill_stall_timeout,
             **({"extra_env": default_env} if default_env else {}),
             **({"env_override": env_override} if env_override else {}),
         )
@@ -10347,9 +10815,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                          "(B70_SERVER_DRAIN_TIMEOUT, default %(default)s seconds)")
     ap.add_argument("--stall-timeout", type=_drain_seconds, metavar="SECONDS",
                     default=os.environ.get("B70_SERVER_STALL_TIMEOUT", _DEFAULT_STALL_TIMEOUT),
-                    help="Single-slot worker timeout per reply (including prefill) or POSIX pipe write. "
-                         "Increase for slow long-context prefills "
+                    help="Single-slot worker timeout per reply or pipe write; decode/write/quit always use this "
                          "(B70_SERVER_STALL_TIMEOUT, default %(default)s seconds)")
+    _prefill_stall_env = os.environ.get("B70_PREFILL_STALL_TIMEOUT") or os.environ.get("B70_SERVER_PREFILL_STALL_TIMEOUT")
+    ap.add_argument("--prefill-stall-timeout", type=_drain_seconds, metavar="SECONDS",
+                    default=_prefill_stall_env if _prefill_stall_env else None,
+                    help="Optional separate single-slot prefill (F/KP -> @@FED) stall budget without relaxing "
+                         "decode, write or quit stall protection "
+                         "(B70_PREFILL_STALL_TIMEOUT, default: inherit --stall-timeout)")
     ap.add_argument(
         "--replica-cards",
         default="",
@@ -12081,12 +12554,16 @@ def make_http_handler(
                 self._json(200, {"models": registry.tags_list()})
                 return
             health = registry.health_summary()
+            caps = {**health["capabilities"], **voice_capabilities}
+            if vision_helper is not None:
+                caps["vision"] = True
             self._json(503 if health["status"] == "error" else 200, {
                 **health,
-                "capabilities": {**health["capabilities"], **voice_capabilities},
+                "capabilities": caps,
                 "error_counts": error_counts(),
                 "version": ARCANE_API_VERSION,
                 "studio": True,
+                "vision_helper": vision_helper is not None,
                 "audio_helper": bool(audio_helper),
                 "audio_live_input": live_manager is not None,
                 "tts_helper": bool(tts_helper),
@@ -12179,7 +12656,7 @@ def make_http_handler(
             capabilities = ["completion"]
             if dialect not in (None, "none", "off"):
                 capabilities.append("tools")
-            if (eng is not None and _vision_enabled(eng)) or vision_helper is not None:
+            if (eng is not None and _vision_enabled(eng)) or bool(spec.vision_path) or vision_helper is not None:
                 capabilities.append("vision")
             try:
                 modified = datetime.fromtimestamp(os.path.getmtime(spec.model_path), timezone.utc)
@@ -12427,7 +12904,10 @@ def make_http_handler(
                     "arch": primary_eng.arch,
                     "mode": primary_eng.mode,
                     "kv": primary_eng.kv,
-                    "effective_kv": primary_eng.kv,
+                    "requested_kv": getattr(primary_eng, "requested_kv", primary_eng.kv),
+                    "kv_layout": _worker_kv_layout(primary_eng),
+                    "kv_scale": getattr(primary_eng, "observed_kv_scale", None),
+                    "effective_kv": _worker_effective_kv(primary_eng),
                     "max_context": primary_eng.ctx,
                     "card": default_card,
                     "cards": cards_display,
@@ -13773,6 +14253,7 @@ def make_http_handler(
                 observer = _PrefillObserver(note_prefill)
                 client = getattr(self, "connection", None)
                 single_slot = replica.scheduler is None and isinstance(eng, EngineWorker)
+                native_cancel = single_slot and bool(getattr(eng, "supports_cancel", False))
                 check_client = stream if replica.scheduler is not None else single_slot
                 cancel_ev = (_StreamCancel(client, getattr(self, "server", None), allow_half_close=single_slot)
                              if check_client and isinstance(client, socket.socket) else threading.Event())
@@ -13796,7 +14277,7 @@ def make_http_handler(
                         visible = matcher.push(token_piece(tid))
                         if visible:
                             emit_bytes(visible)
-                        if matcher.matched and (replica.scheduler is not None or checkpoint_session):
+                        if matcher.matched and (replica.scheduler is not None or checkpoint_session or native_cancel):
                             cancel_ev.set()
 
                     deliver = filter_token if matcher.stops else on_token
@@ -13812,6 +14293,7 @@ def make_http_handler(
                         count, reason = replica.generate_with_reason(
                             prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
                             cancel_event=cancel_ev if (replica.scheduler is not None or checkpoint_session
+                                                       or native_cancel
                                                        or isinstance(cancel_ev, _StreamCancel)) else None,
                             **({"session_id": checkpoint_key(session_id)} if checkpoint_session else {}),
                             on_flush=on_flush, on_prefill=observer if ollama else note_prefill,
@@ -14274,6 +14756,8 @@ def _studio_engine_options(spec: Any) -> tuple[str, str, str]:
     """Validate one configured model against its checkpoint: (arch, mode, kv)."""
     if not spec.model_path or not Path(spec.model_path).exists():
         raise ValueError(f"model {spec.id!r}: model_path does not exist: {spec.model_path or '(unset)'}")
+    if getattr(spec, "vision_path", "") and not Path(spec.vision_path).is_file():
+        raise ValueError(f"model {spec.id!r}: vision_path does not exist: {spec.vision_path}")
     if spec.mode not in ("lossless", "balanced", "speed") or spec.kv not in ("f16", "q8", "q8_0", "fp4"):
         raise ValueError(f"model {spec.id!r}: unsupported mode {spec.mode!r} or kv {spec.kv!r}")
     arch = gguf_architecture(spec.model_path)
@@ -14303,7 +14787,9 @@ def _studio_spawn_fn(args: argparse.Namespace, stop: threading.Event) -> Callabl
                     engine_bin=args.engine_bin, on_card=args.on_card or None, card_groups=[spec.card],
                     gguf=spec.model_path, expected_arch=arch, ctx=spec.ctx, kv=kv, mtp=-1, slots=spec.slots, ple="",
                     mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None, dflash_spec=None, mode=mode,
+                    vision=getattr(spec, "vision_path", "") or "",
                     startup_cancel=stop, drain_timeout=args.drain_timeout, stall_timeout=args.stall_timeout,
+                    prefill_stall_timeout=getattr(args, "prefill_stall_timeout", None),
                     env_override=spec.env)
             except _StartupCancelled as exc:
                 # A request thread, unlike main(), does not handle this BaseException.
@@ -14709,6 +15195,7 @@ def main(argv: list[str] | None = None) -> int:
             prefix_cache_max_bytes=args.prefix_cache_max_bytes,
             drain_timeout=args.drain_timeout,
             stall_timeout=args.stall_timeout,
+            prefill_stall_timeout=getattr(args, "prefill_stall_timeout", None),
         )
         _register_close(resources, "replica pool", pool.close)
         _check_startup(stop)

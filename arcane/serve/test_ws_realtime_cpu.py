@@ -10,7 +10,9 @@ import base64
 import concurrent.futures
 import contextlib
 import http.server
+import io
 import json
+import os
 import socket
 import struct
 import sys
@@ -19,6 +21,7 @@ import time
 import types
 import unittest
 import unittest.mock
+import wave
 from pathlib import Path
 
 if __package__:
@@ -642,7 +645,7 @@ class TextTests(unittest.TestCase):
                 "longer! Was it worth it? " + "word " * 60 + "The end.")
         clauses = self.split(text, 1)
         self.assertEqual("".join(clauses), text)
-        self.assertTrue(20 <= len(clauses[0]) <= 60, clauses[0])
+        self.assertTrue(16 <= len(clauses[0]) <= 60, clauses[0])
         for clause in clauses[1:-1]:
             self.assertTrue(80 <= len(clause) <= 200, clause)
         for size in (2, 3, 7, 50, len(text)):
@@ -664,7 +667,9 @@ class TextTests(unittest.TestCase):
             ("Yes, certainly, ", "we can try that now."),
             ("In short: ", "it depends on the input."),
             ("The pedals turn the wheels ", "and the bike moves forward."),
-            ("Change the active project ", "and show me progress."),
+            ("Change the active ", "project and show me progress."),
+            ("A bicycle works ", "by converting energy."),
+            ("It needs breaks ", "to prevent accidents."),
             ("Your result is 3.14 ", "units.")]:
             text = opening + rest
             for size in range(1, len(text) + 1):
@@ -680,6 +685,29 @@ class TextTests(unittest.TestCase):
         self.assertEqual(stream.push("Yes. "), ["Yes. "])
         self.assertEqual(stream.push("This is the longer follow up, and here is more. "), [])
         self.assertEqual(stream.flush(), ["This is the longer follow up, and here is more. "])
+
+    def test_cjk_opening_punctuation_and_unpunctuated(self):
+        for mark in "。！？；，、":
+            text = f"你好世界{mark}后面继续。"
+            for size in range(1, len(text) + 1):
+                parts = self.split(text, size)
+                self.assertEqual(parts[0], f"你好世界{mark}", (mark, size, parts))
+                self.assertEqual("".join(parts), text, (mark, size))
+
+        text = "第一句短一些，第二句跟着来。真的吗？当然！好；那就这么办、我们出发吧。最后一句收尾。"
+        baseline = self.split(text, 1)
+        self.assertEqual(baseline[0], "第一句短一些，")
+        self.assertEqual("".join(baseline), text)
+        for size in (2, 3, 5, 17, len(text)):
+            self.assertEqual(self.split(text, size), baseline)
+
+        unpunctuated = "今" * 140
+        for size in (1, 7, 140):
+            parts = self.split(unpunctuated, size)
+            self.assertEqual(parts[0], "今" * 60)
+            self.assertTrue(all(p for p in parts))
+            self.assertEqual("".join(parts), unpunctuated)
+        self.assertEqual(self.split("今日は良い天気ですね", 3), ["今日は良い天気ですね"])
 
     def test_truncate_clauses(self):
         clauses = [rt.Clause("Hello there. ", 0, 1000, 24000), rt.Clause("How are you today? ", 1000, 3000, 48000)]
@@ -783,15 +811,16 @@ class FakeTts:
     """10 ms of audio per character. Holds in read() for a text that contains `hold`, until aborted."""
 
     def __init__(self, hold=None):
-        self.hold, self.texts, self.voices = hold, [], []
+        self.hold, self.texts, self.voices, self.speeds = hold, [], [], []
         self.reading, self.aborted = threading.Event(), threading.Event()
         self.fail = self.on_open = None
 
-    def open(self, text, voice):
+    def open(self, text, voice, speed=None):
         if self.on_open is not None:
             self.on_open()
         self.texts.append(text)
         self.voices.append(voice)
+        self.speeds.append(speed)
         return self.Call(self, text)
 
     class Call:
@@ -1010,7 +1039,7 @@ class SessionTests(SessionCase):
         self.assertAlmostEqual(stt.pop("offset_prob"), 0.45)
         self.assertEqual(stt, {"vad": "silero", "encoding": "pcm_s16le", "sample_rate": 16000, "onset_prob": 0.6,
                                "pre_roll_ms": 200, "overhang_ms": 500,
-                               "partial_interval_ms": 0, "emit_empty_final": True})
+                               "partial_interval_ms": 0, "emit_empty_final": True, "speculative_silence_ms": 128})
         for bad in ({"temperature": float("nan")}, {"temperature": True}, {"voice": ""}, {"turn_detection": "off"},
                     {"voice": "ok", "max_response_output_tokens": 0}, {"output_audio_format": "g711_ulaw"},
                     {"turn_detection": {"interrupt_response": 1}}, None,
@@ -1411,8 +1440,8 @@ class SessionTests(SessionCase):
         self.session()
         defaults = self.created["session"]["turn_detection"]
         self.assertEqual(self.stt.calls, [("config", {
-            "vad": "silero", "encoding": "pcm_s16le", "sample_rate": 24000, "pre_roll_ms": 224, "overhang_ms": 384,
-            "partial_interval_ms": 0, "emit_empty_final": True,
+            "vad": "silero", "encoding": "pcm_s16le", "sample_rate": 24000, "pre_roll_ms": 224, "overhang_ms": 352,
+            "partial_interval_ms": 0, "emit_empty_final": True, "speculative_silence_ms": 96,
             "onset_prob": 0.5, "offset_prob": 0.35})])
         for vad in ({"threshold": 0.8, "silence_duration_ms": 900}, None, {"type": "server_vad"}):
             self.send("session.update", session={"turn_detection": vad})
@@ -1855,6 +1884,759 @@ class BargeInTests(SessionCase):
             {"role": "user", "content": "Two"}])
 
 
+class GaWireContractTests(SessionCase):
+    """OpenAI GA Realtime wire contract while preserving default P3A behavior."""
+
+    @staticmethod
+    def pcm16_to_wav(pcm: bytes) -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rt.TTS_RATE)
+            wf.writeframes(pcm)
+        return buf.getvalue()
+
+    def test_ga_session_nested_audio_inline_input_and_wav_output(self):
+        self.session(FakeLlm([FIRST + SECOND], ["Follow up."]))
+        # Default session starts in P3A until GA is explicitly negotiated.
+        self.assertNotIn("type", self.created["session"])
+        self.send("session.update", session={
+            "type": "realtime",
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {"format": {"type": "audio/pcm", "rate": 16000}, "turn_detection": None},
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "af_sky", "speed": 1.25},
+            },
+        })
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated["type"], "realtime")
+        self.assertEqual(updated["output_modalities"], ["audio"])
+        self.assertEqual(updated["audio"]["input"], {"format": {"type": "audio/pcm", "rate": 16000},
+                                                     "turn_detection": None})
+        self.assertEqual(updated["audio"]["output"], {"format": {"type": "audio/pcm", "rate": 24000},
+                                                      "voice": "af_sky", "speed": 1.25})
+        self.assertEqual(self.stt.calls[-2], ("config", {"vad": "off", "encoding": "pcm_s16le", "sample_rate": 16000}))
+
+        # Inline GA response.input with per-response audio.output.{voice,speed} override and conversation="none".
+        self.send("response.create", response={
+            "conversation": "none",
+            "output_modalities": ["audio"],
+            "instructions": "Speak clearly.",
+            "audio": {"output": {"voice": "bf_emma", "speed": 1.5}},
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Hello from TTS.Rocks GA client."}],
+            }],
+        })
+        done = self.until("response.done")
+        turn_events = self.log[2:]
+        kinds = [e["type"] for e in turn_events]
+        collapsed = [k for i, k in enumerate(kinds) if i == 0 or kinds[i - 1] != k]
+        self.assertEqual(collapsed, [
+            "response.created", "response.output_audio_transcript.delta", "response.output_audio.delta",
+            "response.output_audio_transcript.delta", "response.output_audio.delta",
+            "response.output_audio_transcript.done", "response.output_audio.done", "response.done"])
+        # Zero beta/P3A audio event names emitted in GA mode.
+        self.assertFalse(any(k.startswith(("response.audio.", "response.audio_transcript.")) for k in kinds))
+
+        resp_id = turn_events[0]["response"]["id"]
+        item_id = done["response"]["output"][0]["id"]
+        self.assertEqual(done["response"]["id"], resp_id)
+        self.assertEqual(done["response"]["status"], "completed")
+        self.assertEqual(done["response"]["output"][0]["content"],
+                         [{"type": "output_audio", "transcript": FIRST + SECOND}])
+        for ev in turn_events[1:-1]:
+            self.assertEqual((ev["response_id"], ev["item_id"], ev["output_index"], ev["content_index"]),
+                             (resp_id, item_id, 0, 0))
+
+        # Verify exact inline text reached LLM, voice/speed overrides reached TTS, and conversation="none" kept history empty.
+        self.assertEqual(self.llm.calls[0]["messages"], [
+            {"role": "system", "content": "Speak clearly."},
+            {"role": "user", "content": "Hello from TTS.Rocks GA client."},
+        ])
+        self.assertEqual(self.tts.voices, ["bf_emma", "bf_emma"])
+        self.assertEqual(self.tts.speeds, [1.5, 1.5])
+        self.assertEqual(self.history(), [])
+
+        # Collect GA PCM16 deltas into a real WAV and validate headers and byte count.
+        pcm = b"".join(base64.b64decode(e["delta"]) for e in turn_events if e["type"] == "response.output_audio.delta")
+        expected_pcm = b"\x01\x02" * 240 * (len(FIRST.strip()) + len(SECOND.strip()))
+        self.assertEqual(pcm, expected_pcm)
+        wav_bytes = self.pcm16_to_wav(pcm)
+        self.assertTrue(wav_bytes.startswith(b"RIFF"))
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate()), (1, 2, rt.TTS_RATE))
+            self.assertGreater(wf.getnframes(), 0)
+            self.assertEqual(wf.readframes(wf.getnframes()), expected_pcm)
+
+        # Next GA turn without per-response override inherits session voice/speed ("af_sky", 1.25).
+        self.send("response.create", response={
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Second."}]}],
+        })
+        self.until("response.done")
+        self.assertEqual(self.tts.voices[-1], "af_sky")
+        self.assertEqual(self.tts.speeds[-1], 1.25)
+
+    def test_ga_rejects_unsupported_session_and_response_options_explicitly(self):
+        self.session(FakeLlm(["Healthy."]))
+        before_config, before_ga = dict(self.s.config), self.s._ga
+
+        bad_sessions = [
+            ({"type": "transcription"}, "session.type"),
+            ({"tools": [{"type": "function", "name": "f"}]}, "session.tools"),
+            ({"tool_choice": "auto"}, "session.tool_choice"),
+            ({"model": "other-model"}, "session.model"),
+            ({"output_modalities": ["text"]}, "session.output_modalities"),
+            ({"output_modalities": ["audio", "video"]}, "session.output_modalities"),
+            ({"audio": {"unknown": {}}}, "session.audio.unknown"),
+            ({"audio": {"output": {"speed": 0}}}, "session.audio.output.speed"),
+            ({"audio": {"output": {"speed": 4.5}}}, "session.audio.output.speed"),
+            ({"audio": {"output": {"speed": True}}}, "session.audio.output.speed"),
+            ({"audio": {"output": {"speed": "fast"}}}, "session.audio.output.speed"),
+            ({"audio": {"output": {"voice": ""}}}, "session.audio.output.voice"),
+            ({"audio": {"output": {"format": {"type": "audio/pcmu"}}}}, "session.audio.output.format.type"),
+            ({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16000}}}},
+             "session.audio.output.format.rate"),
+            ({"audio": {"input": {"noise_reduction": {"type": "near_field"}}}},
+             "session.audio.input.noise_reduction"),
+            ({"audio": {"input": {"turn_detection": {"type": "semantic_vad"}}}},
+             "session.audio.input.turn_detection"),
+            ({"audio": {"input": {"format": {"type": "audio/pcm", "rate": 8000}}}},
+             "session.audio.input.format.rate"),
+            ({"voice": "a", "audio": {"output": {"voice": "b"}}}, "session.audio.output.voice"),
+        ]
+        for idx, (payload, expected_param) in enumerate(bad_sessions):
+            eid = f"bad_sess_{idx}"
+            self.send("session.update", session=payload, event_id=eid)
+            err = self.until("error")["error"]
+            self.assertEqual(err["event_id"], eid, payload)
+            self.assertEqual(err["param"], expected_param, payload)
+        # None of the rejected updates mutated session config or flipped wire protocol.
+        self.assertEqual(self.s.config, before_config)
+        self.assertEqual(self.s._ga, before_ga)
+
+        bad_responses = [
+            ({"tools": []}, "response.tools"),
+            ({"conversation": "bogus"}, "response.conversation"),
+            ({"output_modalities": ["text"]}, "response.output_modalities"),
+            ({"audio": {"input": {}}}, "response.audio.input"),
+            ({"audio": {"output": {"speed": -0.5}}}, "response.audio.output.speed"),
+            ({"audio": {"output": {"format": {"type": "audio/pcma"}}}}, "response.audio.output.format.type"),
+            ({"input": "not-a-list"}, "response.input"),
+            ({"input": [{"type": "item_reference", "id": "item_1"}]}, "response.input[0].type"),
+            ({"input": [{"type": "message", "role": "user",
+                         "content": [{"type": "input_audio", "audio": "AA=="}]}]},
+             "response.input[0].content[0].type"),
+            ({"input": []}, None),  # conversation_empty
+        ]
+        for idx, (payload, expected_param) in enumerate(bad_responses):
+            eid = f"bad_resp_{idx}"
+            self.send("response.create", response=payload, event_id=eid)
+            err = self.until("error")["error"]
+            self.assertEqual(err["event_id"], eid, payload)
+            if expected_param is not None:
+                self.assertEqual(err["param"], expected_param, payload)
+            else:
+                self.assertEqual(err["code"], "conversation_empty", payload)
+        self.assertEqual(self.s._ga, before_ga)
+
+        # Session stays healthy and default P3A voice-to-voice turn still emits P3A event names.
+        self.stt.say("Still works")
+        done = self.until("response.done")
+        self.assertEqual(done["response"]["status"], "completed")
+        self.assertEqual(done["response"]["output"][0]["content"][0]["type"], "audio")
+        self.assertIn("response.audio.delta", [e["type"] for e in self.log])
+        self.assertNotIn("response.output_audio.delta", [e["type"] for e in self.log])
+        self.assertEqual(self.tts.speeds, [None])
+
+    def test_ga_complete_cancel_and_barge_in_ordering(self):
+        self.session(FakeLlm([FIRST + SECOND, HOLD], ["Recovered."]), FakeTts(hold="second"), wire_protocol="ga")
+        self.assertEqual(self.created["session"]["type"], "realtime")
+
+        # 1. Explicit client response.cancel mid-TTS under GA event names.
+        self.send("response.create", response={
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Go."}]}],
+        })
+        delta = self.until("response.output_audio.delta")
+        self.assertTrue(self.tts.reading.wait(WAIT))
+        self.send("response.cancel", response_id=delta["response_id"])
+        done = self.until("response.done")
+        self.assertEqual(done["response"]["status"], "cancelled")
+        self.assertEqual(done["response"]["status_details"]["reason"], "client_cancelled")
+        self.assertEqual(done["response"]["output"][0]["content"],
+                         [{"type": "output_audio", "transcript": FIRST}])
+        self.assertEqual(self.types()[-3:], [
+            "response.output_audio_transcript.done", "response.output_audio.done", "response.done"])
+        # Matching IDs across done events and no stale deltas after output_audio.done.
+        done_idx = next(i for i, e in enumerate(self.log) if e["type"] == "response.output_audio.done")
+        self.assertEqual(self.log[done_idx]["response_id"], delta["response_id"])
+        self.assertEqual(self.log[done_idx]["item_id"], delta["item_id"])
+        self.assertFalse(any(e["type"] == "response.output_audio.delta" for e in self.log[done_idx + 1:]))
+
+        # 2. Complete turn via conversation.item.create in GA mode emits conversation.item.added + GA audio events.
+        self.tts.hold = None
+        mark = len(self.log)
+        self.send("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Next."}],
+        })
+        added = self.until("conversation.item.added")
+        self.assertEqual(added["item"]["role"], "user")
+        self.send("response.create")
+        done2 = self.until("response.done")
+        self.assertEqual(done2["response"]["status"], "completed")
+        turn2_types = [e["type"] for e in self.log[mark:]]
+        self.assertIn("response.output_audio.delta", turn2_types)
+        self.assertIn("response.output_audio.done", turn2_types)
+        self.assertNotIn("response.audio.delta", turn2_types)
+
+
+class RealtimeLanguageLatencyTests(SessionCase):
+    STAGE_KEYS = ("commit_to_stt_ms", "stt_to_llm_first_tok_ms", "llm_first_tok_to_clause_ms",
+                  "clause_to_tts_ms", "tts_to_wire_ms", "total_first_audio_ms")
+
+    def assert_latency(self, lat, *, vad=False, status="completed"):
+        self.assertIsInstance(lat, dict)
+        for key in self.STAGE_KEYS:
+            self.assertIn(key, lat)
+            self.assertIsInstance(lat[key], (int, float), (key, lat))
+            self.assertGreaterEqual(lat[key], 0.0, key)
+        self.assertAlmostEqual(sum(lat[k] for k in self.STAGE_KEYS[:-1]), lat["total_first_audio_ms"], delta=0.05)
+        self.assertEqual(lat["status"], status)
+        self.assertIsInstance(lat["language"], str)
+        if vad:
+            self.assertIn("vad_hold_ms", lat)
+            self.assertGreaterEqual(lat["vad_hold_ms"], 0.0)
+        else:
+            self.assertNotIn("vad_hold_ms", lat)
+
+    def test_language_p3a_forwarding_and_omission(self):
+        self.session(FakeLlm([FIRST]))
+        self.assertNotIn("language", self.stt.calls[0][1])
+
+        self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated.get("input_audio_transcription"), {"language": "fr"})
+        self.assertEqual(self.stt.calls[-2], ("config", {**self.s._stt_config(self.s.config)}))
+        self.assertEqual(self.stt.calls[-2][1]["language"], "fr")
+        self.assertEqual(self.stt.calls[-1], ("reset", 1))
+
+        self.send("session.update", session={"input_audio_transcription": {"language": "auto"}})
+        self.until("session.updated")
+        self.assertEqual(self.stt.calls[-2][1]["language"], "auto")
+
+        expected_cleared_cfg = {
+            "vad": "silero", "encoding": "pcm_s16le", "sample_rate": 24000,
+            "partial_interval_ms": 0, "emit_empty_final": True, "speculative_silence_ms": 96,
+            "pre_roll_ms": 224, "overhang_ms": 352, "onset_prob": 0.5, "offset_prob": 0.35,
+            "language": "",
+        }
+        # A session that once named a language explicitly resets STT to default with "language": "".
+        for clear in ("", None):
+            if clear is None:
+                self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+                self.until("session.updated")
+            before_configs = sum(1 for c in self.stt.calls if isinstance(c, tuple) and c[0] == "config")
+            self.send("session.update", session={"input_audio_transcription": {"language": clear}})
+            updated = self.until("session.updated")["session"]
+            after_configs = sum(1 for c in self.stt.calls if isinstance(c, tuple) and c[0] == "config")
+            self.assertEqual(after_configs, before_configs + 1)
+            self.assertEqual(self.stt.calls[-2], ("config", expected_cleared_cfg))
+            self.assertEqual(self.stt.calls[-2][1]["language"], "")
+            self.assertNotIn("input_audio_transcription", updated)
+        # Subsequent non-language STT reconfigurations still send the explicit reset (no stale retention).
+        self.send("session.update", session={"input_audio_sample_rate": 16000})
+        self.until("session.updated")
+        self.assertEqual(self.stt.calls[-2][1]["language"], "")
+
+    def test_language_ga_nested_forwarding_and_conflict(self):
+        self.session(FakeLlm([FIRST]), wire_protocol="ga")
+        self.assertNotIn("transcription", self.s._session_payload()["audio"]["input"])
+        self.assertNotIn("language", self.s._stt_config(self.s.config))
+
+        self.send("session.update", session={
+            "audio": {"input": {"transcription": {"language": "de"}}},
+        })
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated["audio"]["input"]["transcription"], {"language": "de"})
+        self.assertEqual(self.stt.calls[-2][1]["language"], "de")
+
+        before = dict(self.s.config)
+        self.send("session.update", session={
+            "input_audio_transcription": {"language": "fr"},
+            "audio": {"input": {"transcription": {"language": "es"}}},
+        }, event_id="conflict")
+        err = self.until("error")["error"]
+        self.assertEqual(err["type"], "invalid_request_error")
+        self.assertEqual(err["param"], "session.audio.input.transcription")
+        self.assertEqual(err["event_id"], "conflict")
+        self.assertEqual(self.s.config, before)
+
+    def test_language_invalid_rejected_cleanly(self):
+        self.session(FakeLlm([FIRST]))
+        before_config, before_calls = dict(self.s.config), list(self.stt.calls)
+        bad_values = [123, True, ["fr"], {"code": "fr"}, "fr\x00", "en\n", " fr", "french", "x" * 64, "auto1"]
+        idx = 0
+        for value in bad_values:
+            shapes = [
+                ({"input_audio_transcription": {"language": value}}, "session.input_audio_transcription.language"),
+                ({"audio": {"input": {"transcription": {"language": value}}}},
+                 "session.audio.input.transcription.language"),
+            ]
+            for payload, param in shapes:
+                eid = f"bad_lang_{idx}"
+                idx += 1
+                self.send("session.update", session=payload, event_id=eid)
+                err = self.until("error")["error"]
+                self.assertEqual(err["type"], "invalid_request_error", value)
+                self.assertEqual(err["code"], "invalid_value", value)
+                self.assertEqual(err["param"], param)
+                self.assertEqual(err["event_id"], eid)
+
+        for payload in ({"input_audio_transcription": "fr"},
+                        {"audio": {"input": {"transcription": ["fr"]}}}):
+            self.send("session.update", session=payload, event_id=f"bad_shape_{idx}")
+            err = self.until("error")["error"]
+            self.assertEqual(err["type"], "invalid_request_error")
+            self.assertEqual(err["event_id"], f"bad_shape_{idx}")
+            idx += 1
+        self.assertEqual(self.s.config, before_config)
+        self.assertEqual(self.stt.calls, before_calls)
+
+    def test_turn_latency_default_off_and_opt_in(self):
+        self.session(FakeLlm([FIRST], [FIRST]))
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("B70_REALTIME_LATENCY_EVENTS", None)
+            self.manual()
+            self.stt.on_commit = "What is up?"
+            self.commit()
+            self.send("response.create")
+            self.until("response.done")
+        self.assertNotIn("arcane.latency", [e["type"] for e in self.log])
+        self.assert_latency(self.s.last_turn_latency, vad=False)
+        self.assertEqual(self.s.stats()["last_turn_latency"], self.s.last_turn_latency)
+
+        with unittest.mock.patch.dict(os.environ, {"B70_REALTIME_LATENCY_EVENTS": "1"}):
+            self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+            self.until("session.updated")
+            self.stt.on_commit = "Bonjour le monde"
+            self.commit()
+            self.send("response.create")
+            self.until("response.done")
+
+        lat_events = [i for i, e in enumerate(self.log) if e["type"] == "arcane.latency"]
+        self.assertEqual(len(lat_events), 1)
+        done_indices = [i for i, e in enumerate(self.log) if e["type"] == "response.done"]
+        self.assertEqual(len(done_indices), 2)
+        self.assertGreater(lat_events[0], done_indices[0])
+        self.assertLess(lat_events[0], done_indices[1])
+        self.assertEqual(self.log[lat_events[0]]["latency"], self.s.last_turn_latency)
+        self.assert_latency(self.s.last_turn_latency, vad=False)
+        self.assertEqual(self.s.last_turn_latency["language"], "fr")
+
+    def test_turn_latency_vad_includes_vad_hold_ms(self):
+        self.session(FakeLlm(["こんにちは、元気です。"]))
+        self.send("session.update", session={"input_audio_transcription": {"language": "ja"}})
+        self.until("session.updated")
+        with unittest.mock.patch.dict(os.environ, {"B70_REALTIME_LATENCY_EVENTS": "1"}):
+            self.stt.say("こんにちは", 320, 1280)
+            self.until("response.done")
+        self.assert_latency(self.s.last_turn_latency, vad=True)
+        self.assertEqual(self.s.last_turn_latency["language"], "ja")
+        self.assertIn("arcane.latency", [e["type"] for e in self.log])
+
+    def test_language_haw_and_yue_accepted(self):
+        for value, expected in (("haw", "haw"), ("yue", "yue"), ("HAW", "haw"), ("YUE", "yue"), ("", ""), (None, "")):
+            self.assertEqual(rt.RealtimeSession._validate_language(value, "p"), expected)
+        self.session(FakeLlm([FIRST]))
+        self.assertNotIn("language", self.s._stt_config(self.s.config))  # untouched session omits it
+        self.send("session.update", session={"input_audio_transcription": {"language": "haw"}})
+        self.until("session.updated")
+        self.assertEqual(self.stt.calls[-2][1]["language"], "haw")
+        self.send("session.update", session={"audio": {"input": {"transcription": {"language": "yue"}}}})
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated["audio"]["input"]["transcription"], {"language": "yue"})
+        self.assertEqual(self.stt.calls[-2][1]["language"], "yue")
+
+    def test_monolingual_ready_rejects_non_english_synchronously(self):
+        self.session(FakeLlm([FIRST]))
+        self.stt.on_event({"type": "ready", "multilingual": False})
+        self.assertIs(self.s._stt_multilingual, False)
+        cases = [
+            ({"input_audio_transcription": {"language": "fr"}}, "session.input_audio_transcription.language"),
+            ({"audio": {"input": {"transcription": {"language": "yue"}}}},
+             "session.audio.input.transcription.language"),
+            ({"input_audio_transcription": {"language": "auto"}}, "session.input_audio_transcription.language"),
+        ]
+        for i, (payload, param) in enumerate(cases):
+            before_config = dict(self.s.config)
+            before_calls = list(self.stt.calls)
+            mark = len(self.log)
+            self.send("session.update", session=payload, event_id=f"mono_{i}")
+            err = self.until("error")["error"]
+            self.assertEqual((err["type"], err["code"], err["param"], err["event_id"]),
+                             ("invalid_request_error", "invalid_value", param, f"mono_{i}"))
+            self.assertEqual(self.s.config, before_config)
+            self.assertEqual(self.stt.calls, before_calls)
+            self.assertNotIn("session.updated", [e["type"] for e in self.log[mark:]])
+
+        for ok_lang in ("en", "english"):
+            self.send("session.update", session={"input_audio_transcription": {"language": ok_lang}})
+            self.until("session.updated")
+            self.assertEqual(self.stt.calls[-2][1]["language"], ok_lang)
+
+        # Unknown multilingual capability (ready without the field) keeps the permissive path.
+        self.stt.on_event({"type": "ready", "sample_rate": 16000})
+        self.assertIsNone(self.s._stt_multilingual)
+        self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+        self.until("session.updated")
+
+    def test_async_stt_config_error_rolls_back_config(self):
+        self.session(FakeLlm([FIRST]))
+        before = dict(self.s.config)
+        self.stt.auto_ack = False
+        self.send("session.update", session={"input_audio_transcription": {"language": "haw"}})
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated.get("input_audio_transcription"), {"language": "haw"})
+        self.assertTrue(self.s._stt_language_sent)
+
+        self.stt.on_event({"type": "error",
+                           "message": "unknown language: use 'auto', a supported ISO 639 code or an English language name"})
+        err = self.until("error")["error"]
+        self.assertIn("unknown language", err["message"])
+        self.assertEqual(self.s.config, before)
+        self.assertFalse(self.s._stt_language_sent)
+        with self.s._lock:
+            seq = self.s._reset_pending
+        self.assertIsNotNone(seq)
+        self.stt.ack(seq)
+        self.sync()
+        self.assertIsNone(self.s._reset_pending)
+
+        # A transcribe error is not a config error and leaves config alone.
+        self.stt.on_event({"type": "error", "message": "transcribe failed: unrelated"})
+        self.until("error")
+        self.assertEqual(self.s.config, before)
+
+    def test_overlapping_stt_config_reject_first_keeps_fr(self):
+        self.session(FakeLlm([FIRST]))
+        self.stt.auto_ack = False
+        self.send("session.update", session={"input_audio_transcription": {"language": "yue"}})
+        self.until("session.updated")
+        self.send("session.update", session={"input_audio_transcription": {"language": "fr"}})
+        self.until("session.updated")
+        resets = [c[1] for c in self.stt.calls if isinstance(c, tuple) and c[0] == "reset"]
+        self.assertEqual(len(resets), 2)
+        seq1, seq2 = resets
+        with self.s._lock:
+            self.assertEqual(len(self.s._pending_stt_configs), 2)
+
+        self.stt.on_event({"type": "error", "code": "invalid_language", "message": "unknown language: yue"})
+        self.until("error")
+        self.assertEqual(self.s.config.get("input_audio_transcription"), {"language": "fr"})
+        self.assertTrue(self.s._stt_language_sent)
+
+        self.stt.ack(seq1)
+        self.sync()
+        self.stt.ack(seq2)
+        self.sync()
+        with self.s._lock:
+            self.assertEqual(self.s.config.get("input_audio_transcription"), {"language": "fr"})
+            self.assertTrue(self.s._stt_language_sent)
+            self.assertEqual(len(self.s._pending_stt_configs), 0)
+            self.assertIsNone(self.s._reset_pending)
+
+    def test_stt_configure_sync_raise_rolls_back_stt_keys_only(self):
+        self.session(FakeLlm([FIRST]), instructions="orig")
+        self.send("session.update", session={"input_audio_transcription": {"language": "en"}})
+        self.until("session.updated")
+        self.assertTrue(self.s._stt_language_sent)
+        before = dict(self.s.config)
+        self.stt.auto_ack = False
+
+        def fail_configure(**config):
+            raise RuntimeError("sync config reject")
+
+        self.stt.configure = fail_configure
+        mark = len(self.log)
+        self.send("session.update", session={
+            "instructions": "new instructions",
+            "input_audio_transcription": {"language": "yue"},
+        })
+        err = self.until("error")["error"]
+        self.assertEqual(err["code"], "stt_unavailable")
+        with self.assertRaises(ws.WsClosed):
+            self.until("never")
+
+        self.assertEqual(self.s.config.get("input_audio_transcription"), {"language": "en"})
+        self.assertEqual(self.s.config["turn_detection"], before["turn_detection"])
+        self.assertTrue(self.s._stt_language_sent)
+        self.assertEqual(self.s.config["instructions"], "new instructions")  # only STT keys revert
+        self.assertEqual(len(self.s._pending_stt_configs), 0)
+        self.assertNotIn("session.updated", [e["type"] for e in self.log[mark:]])
+
+    def test_stt_configure_inline_reject_no_session_updated(self):
+        self.session(FakeLlm([FIRST]))
+        before = dict(self.s.config)
+        self.assertFalse(self.s._stt_language_sent)
+        orig_configure = self.stt.configure
+
+        def reject_inline(**config):
+            orig_configure(**config)
+            self.stt.on_event({"type": "error", "code": "invalid_language",
+                               "message": "unknown language: yue"})
+
+        self.stt.configure = reject_inline
+        mark = len(self.log)
+        self.send("session.update", session={"input_audio_transcription": {"language": "yue"}})
+        err = self.until("error")["error"]
+        self.assertIn("unknown language", err["message"])
+        self.sync()
+
+        new_types = [e["type"] for e in self.log[mark:]]
+        self.assertIn("error", new_types)
+        self.assertNotIn("session.updated", new_types)
+        self.assertEqual(self.s.config, before)
+        self.assertFalse(self.s._stt_language_sent)
+        self.assertEqual(len(self.s._pending_stt_configs), 0)
+        self.assertIsNone(self.s._reset_pending)  # reset still ran and was auto-acked
+        self.assertNotEqual(self.s.state, "CLOSED")
+
+    def test_stt_config_reject_preserves_newer_instructions(self):
+        self.session(FakeLlm([FIRST]), instructions="orig")
+        self.stt.auto_ack = False
+        self.send("session.update", session={"input_audio_transcription": {"language": "yue"}})
+        self.until("session.updated")
+        resets = [c[1] for c in self.stt.calls if isinstance(c, tuple) and c[0] == "reset"]
+        self.assertEqual(len(resets), 1)
+        seq = resets[0]
+
+        self.send("session.update", session={"instructions": "keep me", "voice": "af_bella"})
+        updated = self.until("session.updated")["session"]
+        self.assertEqual(updated["instructions"], "keep me")
+
+        self.stt.on_event({"type": "error", "code": "config_rejected", "message": "config rejected: language"})
+        self.until("error")
+        with self.s._lock:
+            self.assertEqual(self.s.config["instructions"], "keep me")
+            self.assertEqual(self.s.config["voice"], "af_bella")
+            self.assertNotIn("input_audio_transcription", self.s.config)
+            self.assertFalse(self.s._stt_language_sent)
+            self.assertEqual(len(self.s._pending_stt_configs), 0)
+
+        self.stt.ack(seq)
+        self.sync()
+        self.assertIsNone(self.s._reset_pending)
+        self.assertEqual(self.s.config["instructions"], "keep me")
+
+    def test_cancelled_queued_audio_never_sets_first_audio_latency(self):
+        self.session(FakeLlm(["word " * 40]), client=False)
+        parser = server_parser()
+        while json.loads(self.read_exactly(parser)[1])["type"] != "session.created":
+            pass
+        blocker_taken = threading.Event()
+        release_writer = threading.Event()
+        orig_sock = self.s.ws._sock
+
+        class _HoldSendSock:
+            # Block the writer thread inside socket.send() OUTSIDE ws._cond (never inside
+            # on_dequeue, which runs under ws._cond and must not block) so audio deltas can
+            # be queued and cancelled without deadlocking on _cond.
+            def send(self, data):
+                if not blocker_taken.is_set():
+                    blocker_taken.set()
+                    release_writer.wait(WAIT)
+                return orig_sock.send(data)
+
+            def __getattr__(self, name):
+                return getattr(orig_sock, name)
+
+        self.s.ws._sock = _HoldSendSock()
+        try:
+            self.s.ws.send("hold")
+            wait_for(blocker_taken)
+
+            self.stt.say("Go")
+            with self.s.ws._cond:
+                ready = self.s.ws._cond.wait_for(
+                    lambda: sum(1 for item in self.s.ws._out if item.tag and item.tag.startswith("audio:")) >= 1,
+                    timeout=WAIT)
+                self.assertTrue(ready, "audio deltas never reached the socket queue")
+
+            with self.s._section():
+                turn = self.s._turn
+                self.assertIsNotNone(turn)
+                self.assertIsNone(turn.t_first_audio_delta)
+                self.s._end_turn(turn, "cancelled")
+
+            self.assertIsNone(turn.t_first_audio_delta)
+            self.assertEqual(turn.delivered, 0)
+            self.assertEqual(self.s.last_turn_latency["status"], "cancelled")
+            self.assertIsNone(self.s.last_turn_latency["total_first_audio_ms"])
+            self.assertIsNone(self.s.last_turn_latency["tts_to_wire_ms"])
+            self.assertFalse([i for i in self.s.ws._out if i.tag == turn.tag])
+        finally:
+            release_writer.set()
+            self.s.ws._sock = orig_sock
+
+        self.raw.close()
+        self.s.close()
+        self.runner.join(WAIT)
+        self.s.ws._writer.join(WAIT)
+        self.assertIsNone(turn.t_first_audio_delta)
+        self.assertEqual(turn.delivered, 0)
+
+    def test_pending_audio_metadata_bounded_over_600_manual_transcripts(self):
+        self.session(FakeLlm([FIRST]))
+        self.manual()
+        for i in range(600):
+            self.commit()
+            self.stt.on_event({"type": "final", "text": f"utterance {i}", "t1_ms": i * 1000})
+            self.until("conversation.item.input_audio_transcription.completed")
+
+        with self.s._lock:
+            self.assertLessEqual(len(self.s.items), rt._MAX_ITEMS)
+            self.assertLessEqual(len(self.s._pending_audio_items), rt._MAX_ITEMS)
+            live_ids = {item.id for item in self.s.items}
+            self.assertTrue(all(item.id in live_ids for item in self.s._pending_audio_items))
+            self.assertEqual(self.s._pending_audio_items[-1].text, "utterance 599")
+            self.assertIsNone(self.s._reset_pending)
+
+    def test_timing_invalidated_by_discard_empty_change_and_text_only(self):
+        self.session(FakeLlm([FIRST], [FIRST], [FIRST], [FIRST], [FIRST]))
+        self.manual()
+        self.commit()
+        self.send("response.create")
+        self.sync()
+        self.stt.on_event({"type": "final", "text": "Bonjour", "t1_ms": 200, "language": "fr"})
+        self.until("response.done")
+        self.assert_latency(self.s.last_turn_latency)
+        self.assertEqual(self.s.last_turn_latency["language"], "fr")
+
+        # 1. Text-only turn never inherits audio timing or the sticky "fr".
+        self.send("conversation.item.create", item={
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Text only"}]})
+        self.send("response.create")
+        self.until("response.done")
+        self.assertEqual(self.s.last_turn_latency["language"], "")
+        self.assertIsNone(self.s.last_turn_latency["commit_to_stt_ms"])
+        self.assertNotIn("vad_hold_ms", self.s.last_turn_latency)
+
+        # 2. Discarded audio invalidates pending timing.
+        self.commit()
+        self.send("input_audio_buffer.clear")
+        self.until("input_audio_buffer.cleared")
+        self.send("response.create")
+        self.until("response.done")
+        self.assertEqual(self.s.last_turn_latency["language"], "")
+        self.assertIsNone(self.s.last_turn_latency["commit_to_stt_ms"])
+
+        # 3. Empty/suppressed transcript invalidates pending timing.
+        self.commit()
+        self.sync()
+        self.stt.on_event({"type": "final", "text": "", "t1_ms": 400, "language": "fr"})
+        self.until("conversation.item.input_audio_transcription.completed")
+        self.send("response.create")
+        self.until("response.done")
+        self.assertEqual(self.s.last_turn_latency["language"], "")
+        self.assertIsNone(self.s.last_turn_latency["commit_to_stt_ms"])
+
+        # 4. Language change clears an already-transcribed but not-yet-answered audio item's timing/language.
+        self.commit()
+        self.sync()
+        self.stt.on_event({"type": "final", "text": "Salut", "t1_ms": 500, "language": "fr"})
+        self.until("conversation.item.input_audio_transcription.completed")
+        self.sync()
+        with self.s._lock:
+            self.assertEqual(len(self.s._pending_audio_items), 1)
+        self.send("session.update", session={"input_audio_transcription": {"language": "de"}})
+        self.until("session.updated")
+        with self.s._lock:
+            self.assertEqual(self.s._pending_audio_items, [])
+        self.send("response.create")
+        self.until("response.done")
+        self.assertEqual(self.s.last_turn_latency["language"], "")
+        self.assertIsNone(self.s.last_turn_latency["commit_to_stt_ms"])
+        self.assertEqual(len(self.llm.calls), 5)
+
+    def test_back_to_back_utterances_interrupt_false_keep_independent_timing(self):
+        self.session(FakeLlm(["First reply here. "], ["Second reply here. "]))
+        self.send("session.update", session={"turn_detection": {"interrupt_response": False}})
+        self.until("session.updated")
+        entered, gate = threading.Event(), threading.Event()
+
+        def before_tx(_cancel):
+            before_tx.count += 1
+            if before_tx.count == 1:
+                entered.set()
+                gate.wait(WAIT)
+        before_tx.count = 0
+        self.llm.before_tx = before_tx
+
+        turns = []
+        orig_start = self.s._start_turn
+
+        def record_start(spec=None):
+            orig_start(spec)
+            if self.s._turn is not None:
+                turns.append(self.s._turn)
+
+        try:
+            with unittest.mock.patch.dict(os.environ, {"B70_REALTIME_LATENCY_EVENTS": "1"}), \
+                    unittest.mock.patch.object(self.s, "_start_turn", side_effect=record_start):
+                self.stt.vad("speech_start", 0)
+                self.stt.vad("speech_end", 500)
+                self.stt.on_event({"type": "final", "text": "Un", "t1_ms": 500, "language": "fr"})
+                self.assertTrue(entered.wait(WAIT))
+                self.until("response.created")
+                self.stt.vad("speech_start", 900)
+                self.stt.vad("speech_end", 1500)
+                self.stt.on_event({"type": "final", "text": "Zwei", "t1_ms": 1500, "language": "de"})
+                self.sync()
+                self.assertEqual(len(turns), 1)  # turn 2 waits for turn 1
+                gate.set()
+                self.assertEqual(self.until("response.done")["response"]["status"], "completed")
+                self.assertEqual(self.until("response.done")["response"]["status"], "completed")
+        finally:
+            gate.set()
+
+        self.assertEqual(len(turns), 2)
+        self.assertLess(turns[0].t_commit, turns[1].t_commit)
+        self.assertLessEqual(turns[0].t_stt_done, turns[1].t_stt_done)
+        self.assertEqual((turns[0].language, turns[1].language), ("fr", "de"))
+        self.assertEqual(turns[0].vad_hold_ms, 352.0)
+        self.assertEqual(turns[1].vad_hold_ms, 352.0)
+        lats = [e["latency"] for e in self.log if e["type"] == "arcane.latency"]
+        self.assertEqual([l["language"] for l in lats], ["fr", "de"])
+        for lat in lats:
+            self.assert_latency(lat, vad=True)
+
+    def test_cancelled_or_failed_turn_without_audio_reports_none_and_status(self):
+        with unittest.mock.patch.dict(os.environ, {"B70_REALTIME_LATENCY_EVENTS": "1"}):
+            self.session(FakeLlm([HOLD], [RuntimeError("tts llm boom")]))
+            self.stt.say("Go")
+            self.assertTrue(self.llm.holding.wait(WAIT))
+            self.send("response.cancel")
+            self.assertEqual(self.until("response.done")["response"]["status"], "cancelled")
+            lat = self.s.last_turn_latency
+            self.assertEqual(lat["status"], "cancelled")
+            self.assertIsNone(lat["total_first_audio_ms"])
+            self.assertIsNone(lat["tts_to_wire_ms"])
+            self.assertIsNone(lat["clause_to_tts_ms"])
+            lat_events = [e["latency"] for e in self.log if e["type"] == "arcane.latency"]
+            self.assertEqual(lat_events[-1], lat)
+
+            self.stt.say("Again", 2000, 3000)
+            self.assertEqual(self.until("response.done")["response"]["status"], "failed")
+            lat2 = self.s.last_turn_latency
+            self.assertEqual(lat2["status"], "failed")
+            self.assertIsNone(lat2["total_first_audio_ms"])
+            lat_events = [e["latency"] for e in self.log if e["type"] == "arcane.latency"]
+            self.assertEqual(len(lat_events), 2)
+            self.assertEqual(lat_events[-1], lat2)
+
+
 class ShutdownTests(SessionCase):
     def test_stop_event_in_mid_response(self):
         stop = ws.StopEvent()
@@ -1991,10 +2773,10 @@ class AdapterTests(ThreadCheckedCase):
             handler.wfile.write(pcm)
         return self.http_server(stream, speak)
 
-    def realtime_client(self, llm, voice, **options):
+    def realtime_client(self, llm, voice, query="", **options):
         host = self.http_server(
             lambda handler: rt.serve_realtime(handler, llm=llm, voice_url=f"http://{voice}", **options))
-        client = ws.ws_connect(f"ws://{host}/v1/realtime", protocols=("realtime", "openai-insecure-api-key.k"))
+        client = ws.ws_connect(f"ws://{host}/v1/realtime{query}", protocols=("realtime", "openai-insecure-api-key.k"))
         self.addCleanup(client.close)
         self.assertEqual(client.protocol, "realtime")
         return client
@@ -2046,6 +2828,130 @@ class AdapterTests(ThreadCheckedCase):
         request = self.requests[0]
         self.assertEqual((request["temperature"], request["model"], request["stream"]), (0, "main", True))
         self.assertEqual(request["messages"], [{"role": "user", "content": "Tell me"}])
+
+    def test_ga_query_param_full_stack_turn_and_bad_protocol_rejected(self):
+        voice, llm = self.voice_server(token="v0ice"), self.llm_server()
+        for q in ("?protocol=ga", "?wire=ga"):
+            with self.subTest(query=q):
+                self.speech.clear()
+                self.requests.clear()
+                client = self.realtime_client(rt.HttpLlm(f"http://{llm}", "main"), voice, query=q,
+                                              voice_token="v0ice", authorize=lambda token: token == "k")
+                created = self.until(client, "session.created")
+                self.assertEqual(created["session"]["type"], "realtime")
+                client.send(json.dumps({
+                    "type": "response.create",
+                    "response": {
+                        "conversation": "none",
+                        "audio": {"output": {"voice": "bf_emma", "speed": 1.2}},
+                        "input": [{"type": "message", "role": "user",
+                                   "content": [{"type": "input_text", "text": "Say hello"}]}],
+                    },
+                }))
+                events = []
+                while True:
+                    ev = json.loads(client.recv(WAIT))
+                    self.assertNotEqual(ev["type"], "error", ev)
+                    events.append(ev)
+                    if ev["type"] == "response.done":
+                        break
+                kinds = [e["type"] for e in events]
+                self.assertIn("response.output_audio.delta", kinds)
+                self.assertIn("response.output_audio.done", kinds)
+                self.assertNotIn("response.audio.delta", kinds)
+                pcm = b"".join(base64.b64decode(e["delta"]) for e in events
+                               if e["type"] == "response.output_audio.delta")
+                self.assertEqual(pcm, b"\x01\x00" * 2400)
+                self.assertEqual(self.speech, [{"input": FIRST.strip(), "voice": "bf_emma", "response_format": "pcm",
+                                                "stream": False, "speed": 1.2}])
+                self.assertEqual(self.requests[0]["messages"], [{"role": "user", "content": "Say hello"}])
+                client.close()
+
+        host = self.http_server(lambda handler: rt.serve_realtime(handler, llm=rt.HttpLlm(f"http://{llm}", "main"),
+                                                                  voice_url=f"http://{voice}", voice_token="v0ice"))
+        with self.assertRaises(ws.HandshakeError) as caught:
+            ws.ws_connect(f"ws://{host}/v1/realtime?protocol=bogus", protocols=("realtime",))
+        self.assertEqual(caught.exception.status, 400)
+
+    def test_streaming_tts_delivers_first_chunk_before_rest_and_cancels_cleanly(self):
+        first_chunk, second_chunk = b"\x01\x00" * 1200, b"\x02\x00" * 1200
+        two_sentences = "First.Second."
+        release_second, aborted, calls = threading.Event(), threading.Event(), []
+
+        def stream(handler):
+            conn = ws.ws_upgrade(handler)
+            if conn is None:
+                return
+            with contextlib.suppress(ws.WsClosed), conn:
+                conn.send(json.dumps({"type": "ready", "sample_rate": 16000, "encoding": "pcm_s16le", "vad": "silero"}))
+                while True:
+                    msg = conn.recv(WAIT)
+                    if isinstance(msg, str):
+                        ev = json.loads(msg)
+                        if ev["type"] == "reset":
+                            conn.send(json.dumps({"type": "reset_ack", "seq": ev["seq"]}))
+                        elif ev["type"] == "commit":
+                            conn.send(json.dumps({"type": "final", "text": "Tell me", "rev": 1,
+                                                  "t0_ms": 0, "t1_ms": 100, "reason": "commit"}))
+
+        def speak(handler):
+            body = json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+            self.assertTrue(body["stream"])
+            calls.append(1)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/octet-stream")
+            handler.send_header("X-Arcane-Audio-Sample-Rate", "24000")
+            handler.send_header("X-Arcane-Audio-Channels", "1")
+            handler.send_header("X-Arcane-Audio-Sample-Format", "s16le")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(f"{len(first_chunk):x}\r\n".encode() + first_chunk + b"\r\n")
+            handler.wfile.flush()
+            if len(calls) >= 2:
+                handler.connection.settimeout(WAIT)
+                if handler.connection.recv(1) == b"":
+                    aborted.set()
+                handler.close_connection = True
+                return
+            if not release_second.wait(WAIT):
+                handler.close_connection = True
+                return
+            handler.wfile.write(f"{len(second_chunk):x}\r\n".encode() + second_chunk + b"\r\n0\r\n\r\n")
+            handler.wfile.flush()
+
+        def generate(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": two_sentences}}]}).encode()
+                                + b"\n\n")
+            handler.wfile.write(b'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}\n\ndata: [DONE]\n\n')
+
+        voice, llm = self.http_server(stream, speak), self.http_server(on_post=generate)
+        client = self.realtime_client(rt.HttpLlm(f"http://{llm}", "main"), voice)
+        delta = self.drive(client, "response.audio.delta")
+        self.assertEqual(base64.b64decode(delta["delta"]), first_chunk)
+        release_second.set()
+        done = self.until(client, "response.done")
+        self.assertEqual(done["response"]["status"], "completed")
+        self.assertEqual(done["response"]["output"][0]["content"][0]["transcript"], two_sentences)
+
+        # Mid-stream cancel aborts the chunked HTTP response and emits zero stale deltas.
+        client.send(json.dumps({"type": "input_audio_buffer.append",
+                                "audio": base64.b64encode(b"\x07\x00" * 1000).decode()}))
+        client.send(json.dumps({"type": "input_audio_buffer.commit"}))
+        client.send(json.dumps({"type": "response.create"}))
+        d2 = self.until(client, "response.audio.delta")
+        rid = d2["response_id"]
+        client.send(json.dumps({"type": "response.cancel", "response_id": rid}))
+        done2 = self.until(client, "response.done")
+        self.assertEqual(done2["response"]["status"], "cancelled")
+        self.assertTrue(aborted.wait(WAIT))
+        client.send(json.dumps({"type": "input_audio_buffer.clear"}))
+        cleared = self.until(client, "input_audio_buffer.cleared")
+        self.assertEqual(cleared["type"], "input_audio_buffer.cleared")
 
     def test_cancel_shuts_the_llm_socket(self):
         voice, llm = self.voice_server(), self.llm_server(hold=True)

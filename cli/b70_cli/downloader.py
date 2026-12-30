@@ -552,8 +552,16 @@ def selected_model_files(
     key = _selected_dflash(entry, include_drafter, dflash)
     if key:
         draft = QWEN4_DFLASH2_DRAFTERS[key]
+        digests = draft.get("sha256s") or {}
         for filename, size in draft["files"]:
-            yield ModelFileSpec(filename, draft["hf_repo"], draft["revision"], size, role="dflash")
+            yield ModelFileSpec(
+                filename,
+                draft["hf_repo"],
+                draft["revision"],
+                size,
+                sha256=digests.get(filename, ""),
+                role="dflash",
+            )
 
 
 def pull_model(

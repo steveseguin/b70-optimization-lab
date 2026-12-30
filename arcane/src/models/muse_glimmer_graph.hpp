@@ -125,6 +125,18 @@ inline int bypass_proposal_cap(int cap, bool ddtree_active, bool ddtree_nodes_ex
     return (ddtree_active && ddtree_nodes_explicit && ddtree_nodes_cfg >= 1) ? std::min(cap, ddtree_nodes_cfg) : cap;
 }
 
+// Single graph-side WindowBypass proposal bound helper (#695): combines B70_MUSE_PL_BYPASS rollback,
+// assistant presence, depth / remaining output / remaining context capacities, explicit DDTree node ceiling,
+// and df2::proposals upper bound so CPU tests and decode_step_mtp() share the exact same bound calculation.
+inline int bypass_proposal_bound(bool pl_bypass_env, bool has_assistant, int depth, int max_new, int ctx, int pos,
+                                 bool ddtree_active, bool ddtree_nodes_explicit, int ddtree_nodes_cfg) noexcept {
+    if (!pl_bypass_env || !has_assistant) return 0;
+    const int cap = std::min({depth, max_new - 1, ctx - pos - 1});
+    if (cap <= 0) return 0;
+    return std::min(bypass_proposal_cap(cap, ddtree_active, ddtree_nodes_explicit, ddtree_nodes_cfg),
+                    df2::proposals);
+}
+
 // Wave-2AJ Track A: Q8 K/V s8 DPAS eligibility. A Q4_K target opts in via B70_MUSE_Q8_KV_S8_Q4K;
 // B70_MUSE_Q8_KV_S8_DPAS=0 still disables it everywhere. Callers only invoke this on Q8_0 K/V paths.
 inline bool q8_kv_s8_eligible(bool dpas_env, bool target_all_q4k, bool allow_q4k) noexcept {
@@ -137,8 +149,11 @@ inline bool iq_permute_eligible(bool allow_vnni, bool iq_fast_on, bool vnni_pack
                                 bool valid_shape, bool head_split_ok, bool loader_active) noexcept {
     return allow_vnni && iq_fast_on && !vnni_packed && !kq_xmx && valid_shape && head_split_ok && loader_active;
 }
-// Lossless never rounds activations to FP16: DPAS is Balanced/Speed only.
-inline bool iq_use_dpas(bool is_lossless, bool iq_dpas_on) noexcept { return !is_lossless && iq_dpas_on; }
+// Lossless never rounds activations to FP16, and B70_MUSE_XMX=0 acts as a global projection DPAS rollback (#706):
+// DPAS is Balanced/Speed + XMX only; exact permuted FP32 fallback remains usable without reading permuted weights as raw.
+inline bool iq_use_dpas(bool is_lossless, bool iq_dpas_on, bool quality_xmx = true) noexcept {
+    return !is_lossless && iq_dpas_on && quality_xmx;
+}
 // launch_gemm cannot read permuted tiles: hook the DFlash-2 head projection whenever the head is not split.
 inline bool assistant_head_hook_needed(bool kq_xmx, bool iq_permuted, bool split,
                                        bool k23_permuted = false, bool q4k_raw_permuted = false) noexcept {
@@ -151,9 +166,9 @@ inline bool q4k_raw_permute_eligible(bool q4k_raw_fast_on, bool is_xe_lpg, bool 
                                      bool already_packed, bool has_row_alias_or_embed_skip) noexcept {
     return q4k_raw_fast_on && !is_xe_lpg && supported_shape && !already_packed && !has_row_alias_or_embed_skip;
 }
-// Lossless never uses activation-rounding DPAS on permuted q4k_raw tiles: DPAS is Balanced/Speed only.
-inline bool q4k_raw_use_dpas(bool q4k_raw_dpas_on, bool is_lossless) noexcept {
-    return q4k_raw_dpas_on && !is_lossless;
+// Lossless never uses activation-rounding DPAS on permuted q4k_raw tiles, and B70_MUSE_XMX=0 disables DPAS (#706).
+inline bool q4k_raw_use_dpas(bool q4k_raw_dpas_on, bool is_lossless, bool quality_xmx = true) noexcept {
+    return q4k_raw_dpas_on && !is_lossless && quality_xmx;
 }
 // Wave-2AL: Q3_K / Q2_K band-permuted weights (muse_glimmer_k23_fast.hpp, 0 B LUT VRAM). Pure host predicates.
 // already_packed covers vnni_packed || kq_xmx || iq_permuted; has_row_alias_or_embed_skip covers token_embd
@@ -162,9 +177,26 @@ inline bool k23_permute_eligible(bool k23_fast_on, bool is_xe_lpg, bool supporte
                                  bool already_packed, bool has_row_alias_or_embed_skip) noexcept {
     return k23_fast_on && !is_xe_lpg && supported_shape && !already_packed && !has_row_alias_or_embed_skip;
 }
-// Lossless never uses int8/FP16 activation-rounding DPAS on permuted K23 tiles: DPAS is Balanced/Speed only.
-inline bool k23_use_dpas(bool k23_dpas_on, bool is_lossless) noexcept {
-    return k23_dpas_on && !is_lossless;
+// Lossless never uses activation-rounding DPAS on permuted K23 tiles, and B70_MUSE_XMX=0 disables DPAS (#706).
+inline bool k23_use_dpas(bool k23_dpas_on, bool is_lossless, bool quality_xmx = true) noexcept {
+    return k23_dpas_on && !is_lossless && quality_xmx;
+}
+
+// Effective permuted projection dispatch path across M (#706): M==1 always runs exact FP32, and M>=2 uses
+// fast DPAS only in Balanced/Speed with both quality_.xmx and the per-format DPAS flag enabled.
+enum class PermutedProjPath : uint8_t { ExactFp32 = 0, FastDpas = 1 };
+
+inline constexpr PermutedProjPath select_iq_proj_path(QualityMode mode, bool quality_xmx, bool iq_dpas_on, int M) noexcept {
+    return (M >= 2 && mode != QualityMode::Lossless && iq_dpas_on && quality_xmx)
+        ? PermutedProjPath::FastDpas : PermutedProjPath::ExactFp32;
+}
+inline constexpr PermutedProjPath select_k23_proj_path(QualityMode mode, bool quality_xmx, bool k23_dpas_on, int M) noexcept {
+    return (M >= 2 && mode != QualityMode::Lossless && k23_dpas_on && quality_xmx)
+        ? PermutedProjPath::FastDpas : PermutedProjPath::ExactFp32;
+}
+inline constexpr PermutedProjPath select_q4k_raw_proj_path(QualityMode mode, bool quality_xmx, bool q4k_raw_dpas_on, int M) noexcept {
+    return (M >= 2 && mode != QualityMode::Lossless && q4k_raw_dpas_on && quality_xmx)
+        ? PermutedProjPath::FastDpas : PermutedProjPath::ExactFp32;
 }
 
 inline bool bal_m16_reapply_needed(bool packed_m16, bool old_packed_m16,
@@ -180,6 +212,74 @@ inline bool bal_m16_override_eligible(bool bal_m16_env, bool has_kq_or_q8p_targe
     return bal_m16_env && (has_kq_or_q8p_target || bal_m16_q4k) &&
            mode == QualityMode::Balanced && quality_xmx && int8_path_on &&
            spec_k != 0 && !spec_explicit && !custom_env;
+}
+
+// Pure host helper for Wave-2AE StepKCalib initial gear selection (#694): choose the greatest allowed
+// discrete gear in {15, 7, 3} within [lo, hi] that does not exceed desired_start (fallback: lo).
+inline constexpr int stepk_initial_gear(int lo, int hi, int desired_start) noexcept {
+    for (int g : {15, 7, 3})
+        if (g >= lo && g <= hi && g <= desired_start) return g;
+    return lo;
+}
+
+struct GraphSpecPolicyResult {
+    df2::SpecPolicy policy{};
+    bool stepk_policy = false;
+    bool bal_m16 = false;
+};
+
+// Pure host shared graph-side spec policy resolver (#694): mirrors apply_spec_policy() end-to-end so
+// production and CPU tests exercise identical Bal-M16, StepKCalib initial-gear, and LL-adapt selection.
+inline GraphSpecPolicyResult resolve_graph_spec_policy(
+    QualityMode mode, int spec_k, bool spec_explicit,
+    const char* adapt_env, const char* bal_spec_env, const char* speed_spec_env, const char* ddtree_env,
+    bool bf16x2_dpas, bool xmx,
+    bool bal_m16_env, bool has_kq_or_q8p_target, bool bal_m16_q4k, bool int8_path_on,
+    bool stepk_calib_env, bool ll_adapt_env,
+    bool ddtree_nodes_explicit, int ddtree_nodes_override,
+    bool is_xe_lpg = false) {
+    const char* adapt = adapt_env ? adapt_env : "";
+    const char* bal_spec = bal_spec_env ? bal_spec_env : "";
+    const char* speed_spec = speed_spec_env ? speed_spec_env : "";
+    const char* ddtree = ddtree_env ? ddtree_env : "";
+    GraphSpecPolicyResult res{};
+    res.policy = df2::resolve_spec_policy(
+        int(mode), spec_k != 0, spec_explicit, spec_k, adapt, bal_spec, bf16x2_dpas, xmx, speed_spec);
+    if (is_xe_lpg) return res;
+
+    res.bal_m16 = bal_m16_override_eligible(
+        bal_m16_env, has_kq_or_q8p_target, bal_m16_q4k, mode, xmx, int8_path_on,
+        spec_k, spec_explicit, adapt, bal_spec);
+    if (res.bal_m16) res.policy = {15, 15, 15, false};
+
+    const bool lossless = mode == QualityMode::Lossless;
+    const bool stepk_mode_ok = lossless ? (ll_adapt_env && has_kq_or_q8p_target)
+                                        : (bf16x2_dpas && xmx);
+    const bool ddtree_auto = (!*ddtree || std::strcmp(ddtree, "auto") == 0);
+    const bool ddtree_on = df2::ddtree_enabled(int(mode), ddtree) ||
+                           (ll_adapt_env && has_kq_or_q8p_target && lossless && spec_k != 0 &&
+                            !spec_explicit && !*adapt && ddtree_auto);
+    res.stepk_policy = stepk_calib_env && spec_k != 0 && !spec_explicit && !*adapt && !*bal_spec &&
+                       !*speed_spec && stepk_mode_ok;
+    if (res.stepk_policy) {
+        // A depth beyond B70_MUSE_DDTREE_NODES would never be drafted in full, and so never be measured.
+        int hi = lossless ? 7 : df2::proposals;
+        if (ddtree_nodes_explicit && ddtree_on)
+            hi = std::min(hi, ddtree_nodes_override);
+        if (hi < 3) {
+            res.stepk_policy = false;
+        } else {
+            const int lo = 3;
+            const int desired_start = lossless ? lo : hi;
+            const int start = stepk_initial_gear(lo, hi, desired_start);
+            res.policy = {start, lo, hi, lo < hi};   // Lossless starts where B70_MUSE_LL_ADAPT does
+        }
+    }
+    if (ll_adapt_env && has_kq_or_q8p_target && lossless && spec_k != 0 &&
+        !spec_explicit && !*adapt && !res.stepk_policy) {
+        res.policy = {3, 3, 7, true};
+    }
+    return res;
 }
 
 struct Quality {
@@ -788,6 +888,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     }
     bool layer_q8_kv(const muse::LayerPlan& plan) const noexcept { return layer_kv_fmt(plan) == muse::fp4kv::KvFmt::Q8; }
     bool layer_fp4_kv(const muse::LayerPlan& plan) const noexcept { return layer_kv_fmt(plan) == muse::fp4kv::KvFmt::Fp4; }
+    muse::fp4kv::ActualKvLayout muse_actual_kv_info() const {
+        const int swa = int(std::count(cfg_.layer_is_swa.begin(), cfg_.layer_is_swa.end(), true));
+        return muse::fp4kv::describe_actual_kv_layout(quality_.q8_kv, hybrid_kv_, global_fp4_, cfg_.n_layers, swa);
+    }
+    std::string actual_kv_layout() const override { return muse_actual_kv_info().layout; }
+    std::string actual_kv_scale() const override { return muse_actual_kv_info().scale; }
     muse::df2::PrefillWindow prefill_;
     gemma4_ring::Config ring_;
     std::vector<int> slot_pos_;                      // tokens in the K/V of each slot
@@ -969,6 +1075,10 @@ class MuseGlimmerGraph final : public ModelGraph {
         std::fprintf(stderr, "[Muse] WARN: B70_MUSE_Q8P_NARROW_WK=%s is invalid (want 0, 13 or 26); using 13\n", s);
         return 13;
     }();
+    // Issue #733: gate narrow Q8 WK13/26 to single-rank (tp_ == 1) until TP safety is qualified.
+    int effective_q8p_narrow_wk() const noexcept {
+        return muse::q8p::effective_narrow_wk(tp_, q8p_narrow_wk_);
+    }
     // Wave-2L, auto | 1 | 0, for the exact kernels on prompt chunks of 8 rows and more, that is for Lossless. The bits stay the same.
     // EXACT_TEAM_PREFILL: Q5_K / Q6_K tiles and Q8_0_P in work-groups that share the weights through SLM. EXACT_REUSE_P: Q, K, V and
     // the attention gate read one BF16 split of their x, raw Q5_K among them.
@@ -1061,7 +1171,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool iq_strip_logged_active_ = false;  // what the last banner said
     // Whether prompt chunks of min_m rows can take it in the mode of now.
     bool iq_strip_active() const noexcept {
-        return iq_strip_q8p_ && slots_fast_paths() && tp_ == 1 && quality_.mode != QualityMode::Lossless &&
+        return iq_strip_q8p_ && slots_fast_paths() && tp_ == 1 && quality_.mode != QualityMode::Lossless && quality_.xmx &&
                ((iq_permuted_matrices_ > 0 && iq_dpas_on_) ||
                 (k23_permuted_matrices_ > (iq_strip_p32_ ? q2k_permuted_matrices_ : 0) && k23_dpas_on_));
     }
@@ -1379,7 +1489,11 @@ class MuseGlimmerGraph final : public ModelGraph {
         }
         ~DevRollback() {
             if (committed || dev.allocs.size() == mark) return;
-            try { release(); } catch (...) {}
+            try {
+                release();
+            } catch (...) {
+                dev.dma_completion_unknown = true;
+            }
         }
     };
     // The shadow of head_ for df2_shadow_mode_, in at most `budget` bytes with 64 MiB to spare. False: nothing is left allocated, and `why`.
@@ -1506,9 +1620,13 @@ class MuseGlimmerGraph final : public ModelGraph {
                 rollback.release();
                 return why = "host out of memory reserving device tracking", false;
             }
-            d.q.memcpy(ids, base.ids.data(), id_bytes);
+            auto ids_src = std::make_shared<std::vector<uint32_t>>(std::move(base.ids));
+            muse::HostSourceCopyGuard ids_guard(ids_src, [&d] { d.q.wait(); }, &d.dma_completion_unknown);
+            d.q.memcpy(ids, ids_src->data(), id_bytes);
+            ids_guard.mark_submitted();
             const bool ok = muse::kq::gather_rows(d.q, head_.type, head_.ptr, head_.N, head_.K, ids, rows, w);
-            d.q.wait_and_throw();   // before base.ids goes
+            d.q.wait_and_throw();   // before ids_src goes
+            ids_guard.mark_completed();
             if (!ok) {
                 rollback.release();
                 return why = "rows refused", false;
@@ -2185,56 +2303,34 @@ class MuseGlimmerGraph final : public ModelGraph {
     void apply_spec_policy() {
         // Constructor validation reserves zero for target-only graphs. In
         // auto mode the resolver ignores the previous mode's start depth.
-        auto policy = muse::df2::resolve_spec_policy(
-            int(quality_.mode), spec_k_ != 0, spec_explicit_, spec_k_, adapt_env_.c_str(), bal_spec_env_.c_str(),
-            quality_.bf16x2_dpas, quality_.xmx, speed_spec_env_.c_str());
         const char* stepk_log = "";
 #ifndef B70_XE_LPG
         // Without the int8 kernels (kq_int8_on() / Q4_K int8) 16 rows are not that cheap, and the resolver's choice stands.
         const bool q4k_int8_path = bal_m16_q4k_ && quality_.bf16x2_dpas;
-        const bool bal_m16 = muse::bal_m16_override_eligible(
-            bal_m16_env_, has_kq_or_q8p_target_, bal_m16_q4k_, quality_.mode, quality_.xmx,
-            kq_int8_on() || q4k_int8_path, spec_k_, spec_explicit_, adapt_env_.c_str(), bal_spec_env_.c_str());
-        if (bal_m16) {
-            policy = {15, 15, 15, false};
-            if (!bal_m16_logged_) {
-                if (has_kq_or_q8p_target_)
-                    std::fprintf(stderr, "[Muse] draft depth 15 (kq/q8p M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
-                else
-                    std::fprintf(stderr, "[Muse] draft depth 15 (bal_m16_q4k uniform Q4_K int8 M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
-                bal_m16_logged_ = true;
-            }
+        const auto resolved = muse::resolve_graph_spec_policy(
+            quality_.mode, spec_k_, spec_explicit_,
+            adapt_env_.c_str(), bal_spec_env_.c_str(), speed_spec_env_.c_str(), ddtree_env_.c_str(),
+            quality_.bf16x2_dpas, quality_.xmx,
+            bal_m16_env_, has_kq_or_q8p_target_, bal_m16_q4k_, kq_int8_on() || q4k_int8_path,
+            stepk_calib_env_, ll_adapt_env_,
+            ddtree_nodes_explicit_, ddtree_nodes_override_, /*is_xe_lpg=*/false);
+        auto policy = resolved.policy;
+        stepk_policy_ = resolved.stepk_policy;
+        if (resolved.bal_m16 && !bal_m16_logged_) {
+            if (has_kq_or_q8p_target_)
+                std::fprintf(stderr, "[Muse] draft depth 15 (kq/q8p M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
+            else
+                std::fprintf(stderr, "[Muse] draft depth 15 (bal_m16_q4k uniform Q4_K int8 M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
+            bal_m16_logged_ = true;
         }
-        const bool lossless = quality_.mode == QualityMode::Lossless;
-        const bool stepk_mode_ok = lossless ? (ll_adapt_env_ && has_kq_or_q8p_target_)
-                                            : (quality_.bf16x2_dpas && quality_.xmx);
-        const bool ddtree_on = muse::df2::ddtree_enabled(int(quality_.mode), ddtree_env_.c_str()) ||
-                               (ll_adapt_env_ && has_kq_or_q8p_target_ && lossless && spec_k_ != 0 &&
-                                !spec_explicit_ && adapt_env_.empty() && (ddtree_env_.empty() || ddtree_env_ == "auto"));
-        stepk_policy_ = stepk_calib_env_ && spec_k_ != 0 && !spec_explicit_ && adapt_env_.empty() && bal_spec_env_.empty() &&
-                        speed_spec_env_.empty() && stepk_mode_ok;
-        if (stepk_policy_) {
-            // A depth beyond B70_MUSE_DDTREE_NODES would never be drafted in full, and so never be measured.
-            int hi = lossless ? 7 : muse::df2::proposals;
-            if (ddtree_nodes_explicit_ && ddtree_on)
-                hi = std::min(hi, ddtree_nodes_override_);
-            if (hi < 3) {
-                stepk_policy_ = false;
-            } else {
-                const int lo = 3;
-                int start = lossless ? lo : hi;
-                // Snap start to an allowed gear {3, 7, 15} inside [lo, hi].
-                for (int g : {3, 7, 15})
-                    if (g >= lo && g <= hi && g <= start) start = g;
-                if (start != 3 && start != 7 && start != 15) start = lo;
-                stepk_log = " by measured cost (B70_MUSE_STEPK_CALIB)";
-                policy = {start, lo, hi, lo < hi};   // Lossless starts where B70_MUSE_LL_ADAPT does
-            }
-        }
-        if (ll_adapt_env_ && has_kq_or_q8p_target_ && quality_.mode == QualityMode::Lossless && spec_k_ != 0 &&
-            !spec_explicit_ && adapt_env_.empty() && !stepk_policy_) {
-            policy = {3, 3, 7, true};
-        }
+        if (stepk_policy_)
+            stepk_log = " by measured cost (B70_MUSE_STEPK_CALIB)";
+#else
+        auto policy = muse::resolve_graph_spec_policy(
+            quality_.mode, spec_k_, spec_explicit_,
+            adapt_env_.c_str(), bal_spec_env_.c_str(), speed_spec_env_.c_str(), ddtree_env_.c_str(),
+            quality_.bf16x2_dpas, quality_.xmx,
+            false, false, false, false, false, false, false, 0, /*is_xe_lpg=*/true).policy;
 #endif
         if (policy.adaptive && (!adaptive_draft_ || spec_k_ != policy.start ||
                                 depth_lo_ != policy.lo || depth_hi_ != policy.hi))
@@ -2952,7 +3048,8 @@ public:
 #ifndef B70_XE_LPG
             std::array<std::unique_ptr<muse::FastLoader>, 4> fast_loaders;
             for (int r = 0; r < tp_; ++r) {
-                auto fl = std::make_unique<muse::FastLoader>(devs_[r].q);
+                auto fl = std::make_unique<muse::FastLoader>(devs_[r].q, muse::parse_fast_load_env(true),
+                                                             &devs_[r].dma_completion_unknown);
                 if (fl->active()) {
                     fast_arr[size_t(r)] = fl.get();
                     fast_load_active = true;
@@ -3059,34 +3156,38 @@ public:
         for (size_t r = 0; r < ranks_.size(); ++r)
             if (ranks_[r].iq_luts.base) iq_lut_bytes += muse::iqfast::MuseIquantLuts::kBytes;
 #endif
+        const char* iq_xmx_note = (!quality_.xmx && iq_dpas_on_) ? " [effective=off: B70_MUSE_XMX=0]" : "";
         if (iq_permuted_matrices_)
-            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=%zu, luts_bytes=%zu%s, dpas_cfg=%s (lossless exact)\n",
+            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=%zu, luts_bytes=%zu%s, dpas_cfg=%s%s (lossless exact)\n",
                          iq_permuted_matrices_, iq_lut_bytes, tp_ > 1 ? " (total across ranks)" : "",
-                         iq_dpas_on_ ? "on" : "off");
+                         iq_dpas_on_ ? "on" : "off", iq_xmx_note);
         else
-            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=%s\n",
-                         iq_dpas_on_ ? "on" : "off");
-        std::fprintf(stderr, "[Muse] K23 permuted: k23_permuted=%zu, dpas_cfg=%s%s\n",
-                     k23_permuted_matrices_, k23_dpas_on_ ? "on" : "off",
+            std::fprintf(stderr, "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=%s%s\n",
+                         iq_dpas_on_ ? "on" : "off", iq_xmx_note);
+        const char* k23_xmx_note = (!quality_.xmx && k23_dpas_on_) ? " [effective=off: B70_MUSE_XMX=0]" : "";
+        std::fprintf(stderr, "[Muse] K23 permuted: k23_permuted=%zu, dpas_cfg=%s%s%s\n",
+                     k23_permuted_matrices_, k23_dpas_on_ ? "on" : "off", k23_xmx_note,
                      k23_permuted_matrices_ ? " (lossless exact)" : "");
         log_iq_strip();   // the engine sets the mode after this: set_quality_mode() logs it again if `active` changes
         std::fprintf(stderr, "[Muse] IQ strip gemm: gemm_v2=%d\n", int(iq_strip_gemm_v2_));
-        std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s\n",
-                     q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off",
+        const char* q4k_raw_xmx_note = (!quality_.xmx && q4k_raw_dpas_on_) ? " [effective=off: B70_MUSE_XMX=0]" : "";
+        std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s%s\n",
+                     q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off", q4k_raw_xmx_note,
                      q4k_raw_permuted_matrices_ ? " (exact FP32 vs GemvMRKernel/B70_XMX_PREFILL=0)" : "");
-        std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d, q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
-                     q8p_narrow_wk_, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
+        const int eff_narrow_wk = effective_q8p_narrow_wk();
+        if (eff_narrow_wk != q8p_narrow_wk_)
+            std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d (configured=%d, gated to 0 on tp=%d), q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
+                         eff_narrow_wk, q8p_narrow_wk_, tp_, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
+        else
+            std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d, q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
+                         eff_narrow_wk, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
         std::fprintf(stderr, "[Muse] IQ m16: iq_m16_fast=%d (M=2..%d, Balanced/Speed only, Lossless excluded)\n", int(iq_m16_fast_), muse::iqm16::kMaxRows);
         std::fprintf(stderr, "[Muse] IQ m16 v2: iq_m16_v2=%d\n", int(iq_m16_v2_));
         if (kq_q5k_ + kq_q6k_ + q8p_matrices_)
             std::fprintf(stderr, "[Muse] exact prefill (0-ULP): SLM team %s (M>=32, 65 wide), qkv/gate BF16 split reuse %s (M>=8)%s\n",
                          exact_team_prefill_ ? "on" : "off", exact_reuse_p_ ? "on" : "off",
                          xmx_prefill_ ? "" : " (both unused: B70_XMX_PREFILL=0)");
-        std::string kv = quality_.q8_kv ? "q8_0" : "f16";
-        if (hybrid_kv_) {
-            const auto swa = std::count(cfg_.layer_is_swa.begin(), cfg_.layer_is_swa.end(), true);
-            kv = "hybrid(" + std::to_string(swa) + "f16+" + std::to_string(cfg_.n_layers - swa) + (global_fp4_ ? "fp4)" : "q8)");
-        }
+        const std::string kv = actual_kv_layout();
         // Which layers run a kernel: those with FP16 K/V, those with Q8_0, or both.
         const bool has_f16 = hybrid_kv_ || !quality_.q8_kv, has_q8 = quality_.q8_kv && !global_fp4_;
         const auto on_kv = [&](bool f16, bool q8) {
@@ -3901,11 +4002,12 @@ public:
         bool used_tree = false;
         const bool timed = stepk_calib_active();   // propose() and forward() end in a wait for their results: the clock needs no other
         double t_draft = 0.0, t_verify = 0.0, t_end = 0.0;
-        if (pl_bypass_env_ && assistant_ && cap > 0) {
+        const int byp_max = muse::bypass_proposal_bound(
+            pl_bypass_env_, assistant_ != nullptr, depth_, max_new, ctx_, pos_,
+            ddtree_active_, ddtree_nodes_explicit_, ddtree_nodes_cfg_);
+        if (byp_max > 0) {
             static_assert(1 + muse::df2::proposals <= muse::df2::max_rows);   // inputs, and predictions is longer
             // Respect explicit BAL_SPEC / SPEED_SPEC / adaptive / --spec depth and DDTree node ceilings.
-            const int byp_cap = muse::bypass_proposal_cap(cap, ddtree_active_, ddtree_nodes_explicit_, ddtree_nodes_cfg_);
-            const int byp_max = std::min(byp_cap, muse::df2::proposals);
             n = find_bypass(cur, byp_max, inputs + 1);
         }
         const bool used_bypass = n > 0;
@@ -4420,10 +4522,11 @@ private:
             need_records(records, same);
             a.kq_tag.x = nullptr;   // after a refusal nothing may be reused
             const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
-            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same, 0, p32, q8p_narrow_wk_)
+            const int eff_narrow_wk = effective_q8p_narrow_wk();
+            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same, 0, p32, eff_narrow_wk)
                                       : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same, p32_room, p32))
                 return false;
-            if (m.type == GGML_Q8_0_P && !gate_up && !p32 && muse::q8p::narrow_wk_shape(m.width(), K, M, q8p_narrow_wk_))
+            if (m.type == GGML_Q8_0_P && !gate_up && !p32 && muse::q8p::narrow_wk_shape(m.width(), K, M, eff_narrow_wk))
                 q8p_narrow_dispatches_.fetch_add(1, std::memory_order_relaxed);
             a.kq_tag.set(s.use, x, M, K, p32);
             return true;
@@ -4862,7 +4965,7 @@ private:
             if (iq_rank >= ranks_.size())
                 throw std::logic_error("Muse: iq_permuted project on an unknown queue");
             bool ok = false;
-            if (muse::iq_use_dpas(quality_.mode == QualityMode::Lossless, iq_dpas_on_)) {
+            if (muse::iq_use_dpas(quality_.mode == QualityMode::Lossless, iq_dpas_on_, quality_.xmx)) {
                 ok = iq_strip_project(queue, w, src, dst, M) || iq_m16_project(queue, w, src, dst, M) ||
                      muse::iqfast::launch_fast_dpas(queue, ranks_[iq_rank].iq_luts, w.type, w.ptr, src, dst, M, w.N, w.K);
             } else if (w.type == GGML_IQ4_XS && !::b70::verify_mode_on() && M > 1 && (M % 8) == 1) {
@@ -4886,7 +4989,7 @@ private:
                 if (&devs_[r].q == &queue) { known_queue = true; break; }
             if (!known_queue)
                 throw std::logic_error("Muse: k23_permuted project on an unknown queue");
-            const bool ok = muse::k23_use_dpas(k23_dpas_on_, quality_.mode == QualityMode::Lossless)
+            const bool ok = muse::k23_use_dpas(k23_dpas_on_, quality_.mode == QualityMode::Lossless, quality_.xmx)
                 ? iq_strip_project(queue, w, src, dst, M) || iq_m16_project(queue, w, src, dst, M) || muse::k23fast::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K)
                 : muse::k23fast::launch_exact_fp32(queue, w.type, w.ptr, src, dst, M, w.N, w.K);
             if (!ok)
@@ -4899,7 +5002,7 @@ private:
                 if (&devs_[r].q == &queue) { known_queue = true; break; }
             if (!known_queue)
                 throw std::logic_error("Muse: q4k_raw_permuted project on an unknown queue");
-            const bool ok = muse::q4k_raw_use_dpas(q4k_raw_dpas_on_, quality_.mode == QualityMode::Lossless)
+            const bool ok = muse::q4k_raw_use_dpas(q4k_raw_dpas_on_, quality_.mode == QualityMode::Lossless, quality_.xmx)
                 ? muse::q4kraw::launch_fast_dpas(queue, w.type, w.ptr, src, dst, M, w.N, w.K, false, q4k_dpas_mt16_)
                 : muse::q4kraw::launch_exact_fp32(queue, w.type, w.ptr, src, dst, M, w.N, w.K);
             if (!ok)

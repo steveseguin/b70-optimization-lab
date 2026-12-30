@@ -426,6 +426,7 @@ class _MockVoiceOwner:
         self.tts_max_active = 0
         self.barge_in_event = threading.Event()
         self.stt_configs: list[dict[str, Any]] = []
+        self.speech_requests: list[dict[str, Any]] = []
         self.max_binary_frame_seen = 0
 
     def wait_tts_idle(self, timeout: float = 5.0) -> bool:
@@ -486,6 +487,7 @@ class _MockVoiceHandler(_BaseHandler):
         if fmt not in ("wav", "pcm"):
             self._send_json(400, {"error": {"message": "response_format must be wav or pcm"}})
             return
+        owner.speech_requests.append(dict(req))
         audio_hdrs = {
             "X-Arcane-Audio-Sample-Rate": "24000",
             "X-Arcane-Audio-Channels": "1",
@@ -686,6 +688,10 @@ class _MockLlmForRealtime:
         with self.lock:
             idx = len(self.turns)
             self.turns.append([dict(m) for m in messages])
+        last_user = next((str(m.get("content", "")) for m in reversed(messages) if m.get("role") == "user"), "")
+        if "tts.rocks" in last_user.lower() or "tts rocks" in last_user.lower():
+            on_text("Hello from Arcane Realtime WAV collector for tts rocks. ")
+            return
         if idx == 0:
             on_text("First clause spoken aloud to the listener. ")
             on_text("Second clause that should never be fully spoken. ")
@@ -1683,6 +1689,73 @@ class RealtimeBridgeTests(EcosystemMockCase):
         self.assertIn("realtime_ws", summary["failed_checks"])
         self.assertIn("soak", summary["failed_checks"])
 
+    def test_ga_realtime_tts_rocks_wav_collector(self) -> None:
+        client = self.track_ws(ws.ws_connect(
+            ws_base(self.gw_base_url) + "/v1/realtime",
+            protocols=("realtime", f"arcane-token.{TOKEN}"),
+            headers={"Origin": TTS_ORIGIN}, timeout=5.0))
+        try:
+            recv_json_until(client, "session.created", timeout=WS_WAIT_S)
+            client.send(json.dumps({
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "output_modalities": ["audio"],
+                    "audio": {
+                        "input": {"turn_detection": None},
+                        "output": {
+                            "voice": "af_bella",
+                            "speed": 1.15,
+                            "format": {"type": "audio/pcm", "rate": 24000},
+                        },
+                    },
+                },
+            }))
+            updated, _ = recv_json_until(client, "session.updated", timeout=WS_WAIT_S)
+            out_cfg = (updated["session"].get("audio") or {}).get("output") or {}
+            self.assertEqual(out_cfg.get("voice"), "af_bella")
+            self.assertAlmostEqual(float(out_cfg.get("speed", 0.0)), 1.15, places=2)
+
+            client.send(json.dumps({
+                "type": "response.create",
+                "response": {
+                    "conversation": "none",
+                    "output_modalities": ["audio"],
+                    "audio": {"output": {"voice": "af_bella", "speed": 1.15}},
+                    "input": [{
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Read a greeting for tts rocks."}],
+                    }],
+                },
+            }))
+            done_ev, events = recv_json_until(client, "response.done", timeout=WS_WAIT_S)
+        finally:
+            client.close()
+
+        types = [e.get("type") for e in events]
+        self.assertIn("response.output_audio.delta", types)
+        self.assertIn("response.output_audio.done", types)
+        self.assertIn("response.output_audio_transcript.delta", types)
+        self.assertIn("response.output_audio_transcript.done", types)
+        self.assertEqual(done_ev["response"]["status"], "completed")
+        output_items = done_ev["response"].get("output") or []
+        self.assertTrue(output_items)
+        self.assertEqual(output_items[0]["content"][0]["type"], "output_audio")
+
+        pcm_chunks = [base64.b64decode(e["delta"]) for e in events if e.get("type") == "response.output_audio.delta"]
+        pcm = b"".join(pcm_chunks)
+        self.assertGreater(len(pcm), 100)
+        self.assertEqual(len(pcm) % 2, 0)
+        wav_bytes = make_wav(pcm, sample_rate=24000, channels=1)
+        decoded_pcm, rate, channels = read_wav(wav_bytes)
+        self.assertEqual((rate, channels, len(decoded_pcm)), (24000, 1, len(pcm)))
+        self.assertTrue(any(decoded_pcm))
+        self.assertTrue(any(
+            r.get("voice") == "af_bella" and abs(float(r.get("speed", 0.0)) - 1.15) < 1e-6
+            for r in self.voice_owner.speech_requests
+        ), self.voice_owner.speech_requests)
+
 
 # Static hygiene ----------------------------------------------------------------------------------------------
 
@@ -2474,6 +2547,106 @@ def run_live(base_url: str, token: str = "", soak_s: float = 0.0,
         finally:
             c.close(timeout=1.0)
 
+    # 7b) GA /v1/realtime WAV collector (tts.rocks contract, #759) ---------------------------------------------
+    def check_ga_realtime_wav_collector() -> dict[str, Any]:
+        wsb = ws_base(base_url)
+        protos = ("realtime", f"arcane-token.{token}") if token else ("realtime",)
+        c = ws.ws_connect(wsb + "/v1/realtime", protocols=protos,
+                          headers=_live_auth_headers(token, TTS_ORIGIN), timeout=10.0)
+        try:
+            recv_json_until(c, "session.created", timeout=15.0, reject_error=False)
+            c.send(json.dumps({
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "output_modalities": ["audio"],
+                    "audio": {
+                        "input": {"turn_detection": None},
+                        "output": {
+                            "voice": "af_bella",
+                            "speed": 1.15,
+                            "format": {"type": "audio/pcm", "rate": 24000},
+                        },
+                    },
+                },
+            }))
+            updated, _ = recv_json_until(c, "session.updated", timeout=10.0, reject_error=False)
+            out_cfg = ((updated.get("session") or {}).get("audio") or {}).get("output") or {}
+            if out_cfg.get("voice") != "af_bella" or abs(float(out_cfg.get("speed", 0.0)) - 1.15) > 1e-3:
+                return {"ok": False, "stage": "session.update", "output_cfg": out_cfg}
+
+            t_req = time.perf_counter()
+            c.send(json.dumps({
+                "type": "response.create",
+                "response": {
+                    "conversation": "none",
+                    "output_modalities": ["audio"],
+                    "audio": {"output": {"voice": "af_bella", "speed": 1.15}},
+                    "max_output_tokens": 64,
+                    "input": [{
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Say a short greeting for tts rocks."}],
+                    }],
+                },
+            }))
+            pcm_parts: list[bytes] = []
+            transcript_parts: list[str] = []
+            first_audio_ms = None
+            saw_audio_done = False
+            saw_transcript_done = False
+            done_resp: dict[str, Any] | None = None
+            deadline = time.monotonic() + 60.0
+            while time.monotonic() < deadline and done_resp is None:
+                ev = json.loads(c.recv(max(0.1, deadline - time.monotonic())))
+                kind = ev.get("type")
+                if kind == "response.output_audio.delta":
+                    if first_audio_ms is None:
+                        first_audio_ms = (time.perf_counter() - t_req) * 1000.0
+                    pcm_parts.append(base64.b64decode(ev["delta"]))
+                elif kind == "response.output_audio_transcript.delta":
+                    transcript_parts.append(str(ev.get("delta") or ""))
+                elif kind == "response.output_audio.done":
+                    saw_audio_done = True
+                elif kind == "response.output_audio_transcript.done":
+                    saw_transcript_done = True
+                elif kind == "response.done":
+                    done_resp = ev.get("response") or {}
+                elif kind == "error":
+                    return {"ok": False, "stage": "response.create", "error": ev}
+            total_ms = (time.perf_counter() - t_req) * 1000.0
+            pcm = b"".join(pcm_parts)
+            wav_ok = False
+            wav_bytes = b""
+            if len(pcm) > 100 and len(pcm) % 2 == 0 and any(pcm):
+                wav_bytes = make_wav(pcm, sample_rate=24000, channels=1)
+                dec_pcm, rate, ch = read_wav(wav_bytes)
+                wav_ok = (rate == 24000 and ch == 1 and len(dec_pcm) == len(pcm))
+            output_items = (done_resp or {}).get("output") or []
+            content_type = (output_items[0].get("content") or [{}])[0].get("type") if output_items else None
+            ok = bool(
+                done_resp is not None
+                and done_resp.get("status") == "completed"
+                and content_type == "output_audio"
+                and saw_audio_done
+                and saw_transcript_done
+                and wav_ok
+            )
+            return {
+                "ok": ok,
+                "first_output_audio_ms": round(first_audio_ms, 2) if first_audio_ms is not None else None,
+                "total_ms": round(total_ms, 2),
+                "pcm_bytes": len(pcm),
+                "wav_bytes": len(wav_bytes),
+                "audio_duration_ms": round(len(pcm) / 48.0, 2),
+                "saw_output_audio_done": saw_audio_done,
+                "saw_output_audio_transcript_done": saw_transcript_done,
+                "content_type": content_type,
+                "transcript": "".join(transcript_parts),
+            }
+        finally:
+            c.close(timeout=1.0)
+
     # 8) Optional soak -----------------------------------------------------------------------------------------
     def check_soak() -> dict[str, Any]:
         if soak_s <= 0:
@@ -2611,6 +2784,7 @@ def run_live(base_url: str, token: str = "", soak_s: float = 0.0,
     record("translate_live_8lang", check_translate_live)
     record("stt_stream_ws", check_stt_stream_ws)
     record("realtime_ws", check_realtime_ws)
+    record("ga_realtime_wav_collector", check_ga_realtime_wav_collector)
     record("soak", check_soak)
 
     failed = [name for name, c in checks.items() if not c.get("pass")]

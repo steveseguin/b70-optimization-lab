@@ -274,7 +274,11 @@ def copy_plan(planner, destination):
         safe, reason = planner.safe_regular(rel)
         if not safe:
             raise ValueError(f"source changed during copying: {rel}: {reason}")
-        descriptor = os.open(planner.root / rel, os.O_RDONLY | os.O_NOFOLLOW)
+        src_path = planner.root / rel
+        if src_path.is_symlink():
+            raise ValueError(f"source changed during copying: {rel}: symlink refused")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        descriptor = os.open(src_path, flags)
         with os.fdopen(descriptor, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise ValueError(f"source is no longer a regular file: {rel}")
@@ -353,7 +357,8 @@ def main():
             if report_path == source or source in report_path.parents:
                 raise ValueError("report must be outside the source repository")
             report_path.parent.mkdir(parents=True, exist_ok=True)
-            report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+            report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                                   encoding="utf-8", newline="\n")
         print(f"Pages plan: {report['file_count']} files, {report['bytes']} bytes; "
               f"{len(report['errors'])} errors, {len(report['warnings'])} historical/directory-link warnings")
         for issue in report["errors"]:
@@ -373,14 +378,14 @@ def main():
                 ["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
             copy_plan(planner, args.output)
             receipt = build_receipt(args.output, source_sha)
-            with (args.output / RECEIPT).open("x", encoding="utf-8") as stream:
+            with (args.output / RECEIPT).open("x", encoding="utf-8", newline="\n") as stream:
                 json.dump(receipt, stream, ensure_ascii=False, separators=(",", ":"))
                 stream.write("\n")
             comparison = compare_last_successful_deploy(receipt, args.last_successful_receipt)
             result = json.dumps({**receipt, "vs_last_successful_deploy": comparison}, ensure_ascii=False)
             if args.summary_out:
                 summary.parent.mkdir(parents=True, exist_ok=True)
-                summary.write_text(result + "\n", encoding="utf-8")
+                summary.write_text(result + "\n", encoding="utf-8", newline="\n")
             print(result)
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:

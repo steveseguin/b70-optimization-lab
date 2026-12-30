@@ -6,21 +6,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BRAND="arcane"
-VERSION="v2.9-universal"
+VERSION="v2.10-universal"
 TAG=""
 GPU_TARGET="bmg_g31"
 OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 ENGINE_BIN="/tmp/b70-engine-build/b70_engine"
+VOICE_BIN=""
+VOICE_BIN_EXPLICIT=0
 TOKHELPER=""
 OUT_DIR=""
 
 usage() {
   cat >&2 <<EOF
-Usage: $(basename "$0") [--gpu-target <bmg_g31|bmg_g21|xe2_fat|spir64>] [--version <ver>] [--tag <tag>] [--engine-bin <path>] [--out-dir <dir>] [--brand <brand>] [--tokhelper <path>]
+Usage: $(basename "$0") [--gpu-target <bmg_g31|bmg_g21|xe2_fat|spir64>] [--version <ver>] [--tag <tag>] [--engine-bin <path>] [--voice-bin <path>] [--out-dir <dir>] [--brand <brand>] [--tokhelper <path>]
   --gpu-target  AOT GPU target embedded in the release label and tarball name (default: bmg_g31).
                 bmg_g31 = Arc Pro B70 (BMG-G31); bmg_g21 = B60/B50/B580/B570 (BMG-G21);
                 xe2_fat = both BMG-G31 and BMG-G21 AOT images; spir64 = portable SPIR64.
+  --voice-bin   Optional path to native arcane-voice binary (auto-discovered beside --engine-bin
+                or under arcane/build/voice/arcane-voice when omitted).
 EOF
 }
 
@@ -30,6 +34,13 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
     --engine-bin|--univ-bin) ENGINE_BIN="$2"; shift 2 ;;
+    --voice-bin)
+      if [[ $# -lt 2 || -z "$2" ]]; then echo "ERROR: --voice-bin requires a value" >&2; usage; exit 2; fi
+      VOICE_BIN="$2"; VOICE_BIN_EXPLICIT=1; shift 2 ;;
+    --voice-bin=*)
+      VOICE_BIN="${1#*=}"; VOICE_BIN_EXPLICIT=1
+      if [[ -z "$VOICE_BIN" ]]; then echo "ERROR: --voice-bin requires a value" >&2; usage; exit 2; fi
+      shift 1 ;;
     --tokhelper) TOKHELPER="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --gpu-target)
@@ -99,6 +110,10 @@ fi
 for f in "$ENGINE_BIN" "$ENG_ROOT/serve/universal_server.py"; do
   [[ -f "$f" ]] || { echo "ERROR: missing $f" >&2; exit 1; }
 done
+if [[ "$VOICE_BIN_EXPLICIT" -eq 1 && ! -f "$VOICE_BIN" ]]; then
+  echo "ERROR: missing --voice-bin $VOICE_BIN" >&2
+  exit 1
+fi
 # Verify real SYCL offload ELF target matches --gpu-target (skip non-offload test stubs).
 check_gpu_offload_target() {
   local bin="$1"
@@ -275,6 +290,28 @@ if [[ -f "$UNIV_MINIMAX_H3" ]]; then
 else
   echo "==> SKIPPED bin/arcane_minimax_h3 ($UNIV_MINIMAX_H3 missing)"
 fi
+UNIV_VOICE="$VOICE_BIN"
+if [[ -z "$UNIV_VOICE" ]]; then
+  for cand in \
+    "$(dirname "$(readlink -f "$ENGINE_BIN")")/arcane-voice" \
+    "$ENG_ROOT/build/voice/arcane-voice" \
+    "$ENG_ROOT/voice/build/arcane-voice"; do
+    if [[ -f "$cand" ]]; then
+      UNIV_VOICE="$cand"
+      break
+    fi
+  done
+fi
+if [[ -n "$UNIV_VOICE" && -f "$UNIV_VOICE" ]]; then
+  cp -p "$UNIV_VOICE" "$STAGE/bin/arcane-voice"
+  chmod 0755 "$STAGE/bin/arcane-voice"
+  if [[ -f "$ENG_ROOT/voice/LICENSES.md" ]]; then
+    cp -p "$ENG_ROOT/voice/LICENSES.md" "$STAGE/share/ARCANE-VOICE-LICENSES.md"
+    chmod 0644 "$STAGE/share/ARCANE-VOICE-LICENSES.md"
+  fi
+else
+  echo "==> SKIPPED bin/arcane-voice (not present; pass --voice-bin <path> to bundle)"
+fi
 if [[ -f "$ENG_ROOT/share/dsp-vocab-freq.txt" ]]; then
   cp -p "$ENG_ROOT/share/dsp-vocab-freq.txt" "$STAGE/share/dsp-vocab-freq.txt"
   chmod 0644 "$STAGE/share/dsp-vocab-freq.txt"
@@ -301,11 +338,13 @@ fi
 if [[ -f "$STAGE/serve/realtime_bridge.py" && ! -f "$STAGE/serve/ws_stdlib.py" ]]; then
   echo "ERROR: serve/realtime_bridge.py requires serve/ws_stdlib.py" >&2; exit 1
 fi
-if [[ -f "$ENG_ROOT/serve/examples/tts_browser_demo.html" ]]; then
-  mkdir -p "$STAGE/serve/examples"
-  cp -p "$ENG_ROOT/serve/examples/tts_browser_demo.html" "$STAGE/serve/examples/tts_browser_demo.html"
-  chmod 0644 "$STAGE/serve/examples/tts_browser_demo.html"
-fi
+for ex in tts_browser_demo.html arcane-studio.example.json arcane-studio.phase3.example.json; do
+  if [[ -f "$ENG_ROOT/serve/examples/$ex" ]]; then
+    mkdir -p "$STAGE/serve/examples"
+    cp -p "$ENG_ROOT/serve/examples/$ex" "$STAGE/serve/examples/$ex"
+    chmod 0644 "$STAGE/serve/examples/$ex"
+  fi
+done
 if [[ -f "$TOKHELPER" ]]; then
   cp -p "$TOKHELPER" "$STAGE/bin/tokhelper"
   chmod 0755 "$STAGE/bin/tokhelper"
@@ -389,6 +428,15 @@ bash -n "$PKG_ROOT/scripts/on-card.sh"
 for py in "$PKG_ROOT"/serve/*.py; do
   [[ -f "$py" ]] && python3 -c 'import ast,sys; ast.parse(open(sys.argv[1],"rb").read())' "$py"
 done
+python3 -I - "$PKG_ROOT/serve" <<'PY'
+import importlib, sys
+from pathlib import Path
+serve_dir = Path(sys.argv[1])
+sys.path.insert(0, str(serve_dir))
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge"):
+    if (serve_dir / f"{mod_name}.py").is_file():
+        importlib.import_module(mod_name)
+PY
 check_bins=("$PKG_ROOT/bin/arcane" "$PKG_ROOT/lib/libur_loader.so.0")
 for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
   [[ -f "$PKG_ROOT/lib/$opt_lib" ]] && check_bins+=("$PKG_ROOT/lib/$opt_lib")
@@ -396,6 +444,7 @@ done
 [[ -f "$PKG_ROOT/bin/arcane_tokenizer" ]] && check_bins+=("$PKG_ROOT/bin/arcane_tokenizer")
 [[ -f "$PKG_ROOT/bin/arcane_ltx25" ]] && check_bins+=("$PKG_ROOT/bin/arcane_ltx25")
 [[ -f "$PKG_ROOT/bin/arcane_minimax_h3" ]] && check_bins+=("$PKG_ROOT/bin/arcane_minimax_h3")
+[[ -f "$PKG_ROOT/bin/arcane-voice" ]] && check_bins+=("$PKG_ROOT/bin/arcane-voice")
 [[ -f "$PKG_ROOT/bin/tokhelper" ]] && check_bins+=("$PKG_ROOT/bin/tokhelper")
 if [[ -d "$PKG_ROOT/bin/packs" ]]; then
   for so in "$PKG_ROOT"/bin/packs/*.so; do
@@ -421,6 +470,9 @@ fi
 if [[ -f "$PKG_ROOT/bin/arcane_minimax_h3" ]]; then
   env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PKG_ROOT/lib" "$PKG_ROOT/bin/arcane_minimax_h3" --help >/dev/null
 fi
+if [[ -f "$PKG_ROOT/bin/arcane-voice" ]]; then
+  env -i PATH=/usr/bin:/bin "$PKG_ROOT/bin/arcane-voice" --help >/dev/null
+fi
 python3 "$PKG_ROOT/serve/universal_server.py" --help >/dev/null
 if [[ $# -eq 0 ]]; then
   echo "==> Arcane smoke-test PASSED cleanly!"
@@ -443,7 +495,8 @@ Zero-oneAPI Linux x86_64 release bundle for ${GPU_LABEL} (\`${SYCL_TARGET}\`, \`
 - **Compatibility symlinks:** \`bin/b70_engine\`, \`bin/ink_run\`, \`bin/ink_run_multi\`, \`bin/inkling2\` -> \`arcane\`
 - **Quick check:** \`sha256sum -c SHA256SUMS.txt && bash scripts/smoke-test.sh\`
 - **CLI example:** \`./scripts/on-card.sh 0 ./bin/arcane --model /path/to/model.gguf --card 0 --ctx 8192 --gen 64 --prompt "Hello"\`
-- **Server:** \`python3 serve/universal_server.py --help\` (Python 3 stdlib only)
+- **Server:** \`python3 serve/universal_server.py --help\` (Python 3 stdlib only; Studio residency via \`--studio-config serve/examples/arcane-studio.phase3.example.json\`)
+- **Native Voice (when bundled):** \`bin/arcane-voice --help\` (zero-dependency STT/TTS/VAD server; pair with \`universal_server.py --voice-server http://127.0.0.1:8002\`)
 - **Precision contract:** \`--kv f16 --mode lossless\` is the default. \`--mode balanced\` and \`--mode speed\` are opt-in non-lossless modes.
 EOF
 
@@ -481,6 +534,9 @@ manifest = {
     "sycl_bundled": True,
     "inkling_native_serve": True,
     "native_tokenizer": (stage / "bin" / "arcane_tokenizer").is_file(),
+    "arcane_voice": (stage / "bin" / "arcane-voice").is_file(),
+    "studio_residency": (stage / "serve" / "residency.py").is_file(),
+    "realtime_bridge": (stage / "serve" / "realtime_bridge.py").is_file(),
     "ltx25": (stage / "bin" / "arcane_ltx25").is_file(),
     "minimax_h3": (stage / "bin" / "arcane_minimax_h3").is_file(),
     "tensor_parallel": [1, 2, 4, 6],
@@ -510,6 +566,7 @@ manifest = {
         "engine": finfo("bin/arcane"),
         "arcane": finfo("bin/arcane"),
         **({"native_tokenizer": finfo("bin/arcane_tokenizer")} if (stage / "bin" / "arcane_tokenizer").is_file() else {}),
+        **({"voice": finfo("bin/arcane-voice")} if (stage / "bin" / "arcane-voice").is_file() else {}),
         **({"ltx25": finfo("bin/arcane_ltx25")} if (stage / "bin" / "arcane_ltx25").is_file() else {}),
         **({"minimax_h3": finfo("bin/arcane_minimax_h3")} if (stage / "bin" / "arcane_minimax_h3").is_file() else {}),
         **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
@@ -522,6 +579,10 @@ manifest = {
         **({"residency": finfo("serve/residency.py")} if (stage / "serve/residency.py").is_file() else {}),
         **({"ws_stdlib": finfo("serve/ws_stdlib.py")} if (stage / "serve/ws_stdlib.py").is_file() else {}),
         **({"realtime_bridge": finfo("serve/realtime_bridge.py")} if (stage / "serve/realtime_bridge.py").is_file() else {}),
+        **({"tts_browser_demo": finfo("serve/examples/tts_browser_demo.html")} if (stage / "serve/examples/tts_browser_demo.html").is_file() else {}),
+        **({"studio_config_example": finfo("serve/examples/arcane-studio.example.json")} if (stage / "serve/examples/arcane-studio.example.json").is_file() else {}),
+        **({"studio_phase3_example": finfo("serve/examples/arcane-studio.phase3.example.json")} if (stage / "serve/examples/arcane-studio.phase3.example.json").is_file() else {}),
+        **({"voice_licenses": finfo("share/ARCANE-VOICE-LICENSES.md")} if (stage / "share/ARCANE-VOICE-LICENSES.md").is_file() else {}),
         "on_card": finfo("scripts/on-card.sh"),
         "smoke_test": finfo("scripts/smoke-test.sh"),
     },
@@ -567,6 +628,22 @@ for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py; do
     python3 -m py_compile "$UNP/serve/$helper_mod"
   fi
 done
+python3 -I - "$UNP/serve" <<'PY'
+import importlib, json, sys
+from pathlib import Path
+serve_dir = Path(sys.argv[1])
+sys.path.insert(0, str(serve_dir))
+loaded = {}
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge"):
+    if (serve_dir / f"{mod_name}.py").is_file():
+        loaded[mod_name] = importlib.import_module(mod_name)
+ex_dir = serve_dir / "examples"
+if ex_dir.is_dir():
+    for ex_json in sorted(ex_dir.glob("*.json")):
+        json.loads(ex_json.read_text(encoding="utf-8"))
+        if "residency" in loaded and ex_json.name.startswith("arcane-studio"):
+            loaded["residency"].load_studio_config(ex_json)
+PY
 check_verify=("$UNP/bin/arcane" "$UNP/lib/libur_loader.so.0")
 for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; do
   [[ -f "$UNP/lib/$opt_lib" ]] && check_verify+=("$UNP/lib/$opt_lib")
@@ -574,6 +651,7 @@ done
 [[ -f "$UNP/bin/arcane_tokenizer" ]] && check_verify+=("$UNP/bin/arcane_tokenizer")
 [[ -f "$UNP/bin/arcane_ltx25" ]] && check_verify+=("$UNP/bin/arcane_ltx25")
 [[ -f "$UNP/bin/arcane_minimax_h3" ]] && check_verify+=("$UNP/bin/arcane_minimax_h3")
+[[ -f "$UNP/bin/arcane-voice" ]] && check_verify+=("$UNP/bin/arcane-voice")
 [[ -f "$UNP/bin/tokhelper" ]] && check_verify+=("$UNP/bin/tokhelper")
 if [[ -d "$UNP/bin/packs" ]]; then
   for so in "$UNP"/bin/packs/*.so; do

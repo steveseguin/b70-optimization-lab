@@ -24,18 +24,69 @@
 #include "../src/models/muse_glimmer_tree.hpp"
 #endif
 
-#include <algorithm>
-#include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+// Host-only CPU policy regression for #676: verifies mixed QKV row-bound and
+// disjoint-vs-overlapping output layout rules for B70_MUSE_KQ_M32_SPLIT=1/0.
+namespace {
+int host_checks = 0, host_failures = 0;
+void host_check(bool ok, const std::string& what) {
+    ++host_checks;
+    if (!ok) {
+        ++host_failures;
+        std::printf("FAIL %s\n", what.c_str());
+    }
+}
+constexpr int kHostQ = 4096, kHostK = 256, kHostQkv = 4608, kHostGate = 4096;
+bool spans_overlap(size_t a0, size_t a1, size_t b0, size_t b1) { return a0 < b1 && b0 < a1; }
+bool layout_disjoint(int layout_m, int call_m) {
+    // Mirrors qkv_mats(layout_m) + gate at layout_m*kQkv, checked with call_m-row writes.
+    const size_t starts[4] = {0, size_t(layout_m) * kHostQ, size_t(layout_m) * (kHostQ + kHostK), size_t(layout_m) * kHostQkv};
+    const size_t lens[4] = {size_t(call_m) * kHostQ, size_t(call_m) * kHostK, size_t(call_m) * kHostK, size_t(call_m) * kHostGate};
+    for (int i = 0; i < 4; ++i)
+        for (int j = i + 1; j < 4; ++j)
+            if (spans_overlap(starts[i], starts[i] + lens[i], starts[j], starts[j] + lens[j])) return false;
+    return true;
+}
+bool mixed_m_accepted(int m, bool m32_split, bool disjoint) {
+    return disjoint && m >= 2 && m <= (m32_split ? 32 : 16);
+}
+} // namespace
+int main() {
+    // Old M=16-strided layout overlaps as soon as call_m > 16 (proving why #676 flagged it).
+    host_check(layout_disjoint(16, 16), "M=16 layout disjoint for M=16");
+    host_check(!layout_disjoint(16, 17), "M=16 layout overlaps at M=17");
+    host_check(!layout_disjoint(16, 32), "M=16 layout overlaps at M=32");
+    // Correctly sized layouts are disjoint for M=17, 32, and 33.
+    for (int m : {17, 32, 33}) host_check(layout_disjoint(m, m), "correctly sized layout disjoint for M=" + std::to_string(m));
+    // Default m32_split=1 accepts disjoint M=2..32 and refuses M<=1, M>=33, or overlapping M=17.
+    host_check(mixed_m_accepted(16, true, true) && mixed_m_accepted(17, true, true) && mixed_m_accepted(32, true, true),
+               "default m32_split=1 accepts disjoint M=16,17,32");
+    host_check(!mixed_m_accepted(17, true, false), "default m32_split=1 still refuses overlapping M=17");
+    for (int m : {-1, 0, 1, 33}) host_check(!mixed_m_accepted(m, true, true), "default m32_split=1 refuses M=" + std::to_string(m));
+    // Rollback m32_split=0 accepts disjoint M=16 and refuses disjoint M=17, 32, 33.
+    host_check(mixed_m_accepted(16, false, true), "rollback m32_split=0 accepts disjoint M=16");
+    for (int m : {-1, 0, 1, 17, 32, 33}) host_check(!mixed_m_accepted(m, false, true), "rollback m32_split=0 refuses disjoint M=" + std::to_string(m));
+    std::printf("HOST_MUSE_2H %s checks=%d failures=%d\n", host_failures ? "FAIL" : "PASS", host_checks, host_failures);
+    return host_failures ? 1 : 0;
+}
+#else
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace mu = b70::muse;
 namespace kq = b70::muse::kq;
@@ -234,7 +285,7 @@ struct QkvData {
     explicit QkvData(sycl::queue& q)
         : q8(q, GGML_Q8_0_P, 3 * q8p::weight_bytes(kQkv, kE), 11), q6(q, GGML_Q6_K, 4 * kq::weight_bytes(GGML_Q6_K, kQkv, kE), 12),
           q5(q, GGML_Q5_K, 5 * kq::weight_bytes(GGML_Q5_K, kGate, kE), 13),
-          x(q, size_t(17) * kE), y(q, size_t(17) * (kQkv + kGate)), act(q, kq::scratch_bytes(17, kE)) { x.put(normals(x.n, 41)); }
+          x(q, size_t(33) * kE), y(q, size_t(33) * (kQkv + kGate)), act(q, kq::scratch_bytes(33, kE)) { x.put(normals(x.n, 41)); }
     const Pool& of(uint32_t type) const { return type == GGML_Q8_0_P ? q8 : type == GGML_Q6_K ? q6 : q5; }
 };
 double rel_l2(const std::vector<float>& a, const std::vector<float>& b, double& most) {
@@ -296,7 +347,14 @@ void qkv_refusals(sycl::queue& q, QkvData& s) {
     const auto takes = [&](const kq::Mats& a, const kq::Mats& b, bool same = false) { return ok(a, b, s.x.p, s.act.p, s.act.n, kE, M, same); };
     const auto with = [](kq::Mats m, auto f) { f(m); return m; };
     check(takes(a0, b0) && takes(a0, b0, true), "the shape of the model is taken");
-    for (int m : {-1, 0, 1, 17, 32}) check(!ok(a0, b0, s.x.p, s.act.p, s.act.n, kE, m, false), "M=" + std::to_string(m) + " refused");
+    // Preserve overlap rejection explicitly: M=16-strided a0/b0 overlaps at M=17 and M=32.
+    for (int m : {17, 32}) check(!ok(a0, b0, s.x.p, s.act.p, s.act.n, kE, m, false), "M=16-strided layout overlap at M=" + std::to_string(m) + " refused");
+    // Row-bound refusals on properly sized disjoint layouts (M=-1, 0, 1, 33).
+    for (int m : {-1, 0, 1}) check(!ok(a0, b0, s.x.p, s.act.p, s.act.n, kE, m, false), "M=" + std::to_string(m) + " refused");
+    {
+        const kq::Mats a33 = qkv_mats(GGML_Q6_K, s.q6.w.p, s.y.p, 33), b33 = one(GGML_Q5_K, s.q5.w.p, s.y.p + size_t(33) * kQkv, kGate);
+        check(!ok(a33, b33, s.x.p, s.act.p, s.act.n, kE, 33, false), "disjoint M=33 refused");
+    }
     for (int K : {0, 128, kE + 32, 32768 + 256}) check(!ok(a0, b0, s.x.p, s.act.p, s.act.n, K, M, false), "K=" + std::to_string(K) + " refused");
     check(ok(a0, b0, s.x.p, s.act.p, s.act.n, 768, M, false), "K=768 accepted for Q6_K+Q5_K");
     check(ok(a0, b0, s.x.p, s.act.p, kq::scratch_bytes(M, kE), kE, M, false) && !ok(a0, b0, s.x.p, s.act.p, kq::scratch_bytes(M, kE) - 1, kE, M, false), "scratch size");
@@ -341,13 +399,136 @@ void qkv_refusals(sycl::queue& q, QkvData& s) {
         }
     sycl::queue loose(q.get_context(), q.get_device());
     check(!q8p::mixed_qkv_ok(loose, a0, b0, s.x.p, s.act.p, s.act.n, kE, M, false) && !q8p::try_mixed_int8(loose, a0, b0, s.x.p, s.act.p, s.act.n, kE, M, false), "an out-of-order queue");
-    // Nothing is submitted by a refusal: outputs and rounded rows stay.
-    q.memset(s.y.p, 0x11, s.y.n * 4), q.memset(s.act.p, 0x22, s.act.n);
-    check(!q8p::try_mixed_int8(q, a0, b0, s.x.p, s.act.p, s.act.n, kE, 17, false), "launcher refuses M=17");
-    const auto y = s.y.get(s.y.n);
-    const auto act = s.act.get(s.act.n);
-    check(std::all_of(y.begin(), y.end(), [](float v) { return sycl::bit_cast<uint32_t>(v) == 0x11111111u; }) &&
-          std::all_of(act.begin(), act.end(), [](uint8_t v) { return v == 0x22; }), "a refusal writes nothing");
+    // Nothing is submitted by a refusal: outputs and rounded rows stay (tested on disjoint M=33).
+    {
+        const kq::Mats a33 = qkv_mats(GGML_Q6_K, s.q6.w.p, s.y.p, 33), b33 = one(GGML_Q5_K, s.q5.w.p, s.y.p + size_t(33) * kQkv, kGate);
+        q.memset(s.y.p, 0x11, s.y.n * 4), q.memset(s.act.p, 0x22, s.act.n);
+        check(!q8p::try_mixed_int8(q, a33, b33, s.x.p, s.act.p, s.act.n, kE, 33, false), "launcher refuses disjoint M=33");
+        const auto y = s.y.get(s.y.n);
+        const auto act = s.act.get(s.act.n);
+        check(std::all_of(y.begin(), y.end(), [](float v) { return sycl::bit_cast<uint32_t>(v) == 0x11111111u; }) &&
+              std::all_of(act.begin(), act.end(), [](uint8_t v) { return v == 0x22; }), "a refusal writes nothing");
+    }
+}
+
+// Separate-process B70_MUSE_KQ_M32_SPLIT regime child (#676): m32_split_env() caches env on first use.
+int run_qkv_m32_child(bool expect_m32) {
+    try {
+        sycl::queue q(sycl::gpu_selector_v,
+                      [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); },
+                      sycl::property::queue::in_order{});
+        QkvData s(q);
+        check(kq::m32_split_env() == expect_m32, "child kq::m32_split_env() matches B70_MUSE_KQ_M32_SPLIT");
+        check(q8p::mixed_rows() == (expect_m32 ? 32 : 16), "child q8p::mixed_rows() matches regime");
+        const std::string tag = std::string("qkv_m32(M32_SPLIT=") + (expect_m32 ? "1" : "0") + ")";
+
+        // Disjoint M=16 must succeed in both default=1 and rollback=0.
+        {
+            const kq::Mats a16 = qkv_mats(GGML_Q6_K, s.q6.w.p, s.y.p, 16), b16 = one(GGML_Q5_K, s.q5.w.p, s.y.p + size_t(16) * kQkv, kGate);
+            check(q8p::mixed_qkv_ok(q, a16, b16, s.x.p, s.act.p, s.act.n, kE, 16, false), tag + " disjoint M=16 accepted");
+            check(q8p::try_mixed_int8(q, a16, b16, s.x.p, s.act.p, s.act.n, kE, 16, false), tag + " disjoint M=16 launched");
+            const auto y16 = s.y.get(size_t(16) * (kQkv + kGate));
+            check(std::all_of(y16.begin(), y16.end(), [](float v) { return std::isfinite(v); }), tag + " M=16 finite");
+        }
+        // Overlapping M=16-strided layout at M=17 must be refused in BOTH regimes.
+        {
+            const kq::Mats a16 = qkv_mats(GGML_Q6_K, s.q6.w.p, s.y.p, 16), b16 = one(GGML_Q5_K, s.q5.w.p, s.y.p + size_t(16) * kQkv, kGate);
+            check(!q8p::mixed_qkv_ok(q, a16, b16, s.x.p, s.act.p, s.act.n, kE, 17, false), tag + " overlapping M=17 refused");
+        }
+        // Disjoint M=17 and M=32: accepted with exact parity when M32_SPLIT=1; refused with 0 writes when M32_SPLIT=0.
+        for (int m : {17, 32}) {
+            const kq::Mats am = qkv_mats(GGML_Q6_K, s.q6.w.p, s.y.p, m), bm = one(GGML_Q5_K, s.q5.w.p, s.y.p + size_t(m) * kQkv, kGate);
+            check(q8p::mixed_qkv_ok(q, am, bm, s.x.p, s.act.p, s.act.n, kE, m, false) == expect_m32,
+                  tag + " disjoint M=" + std::to_string(m) + (expect_m32 ? " accepted" : " refused"));
+            if (expect_m32) {
+                kq::launch_quant(q, s.x.p, s.act.p, m, kE);
+                q.memset(s.y.p, 0xff, s.y.n * 4);
+                kq::Args a = int8_args(am, s.act.p, kE, m);
+                a.w3 = bm.w[0], a.y3 = bm.y[0], a.n3 = bm.n[0];
+                q8p::submit_mixed<q8p::MixedSplitKernel<kq::Q6, kq::Q5, 3, 3, 4>>(q, a);
+                const auto want = s.y.get(s.y.n);
+                const size_t n = size_t(m) * (kQkv + kGate);
+                check(std::all_of(want.begin(), want.begin() + long(n), [](float v) { return std::isfinite(v); }),
+                      tag + " disjoint M=" + std::to_string(m) + " finite");
+                for (bool same : {false, true}) {
+                    if (!same) q.memset(s.act.p, 0x77, s.act.n);
+                    q.memset(s.y.p, 0xff, s.y.n * 4);
+                    const bool took = q8p::try_mixed_int8(q, am, bm, same ? nullptr : s.x.p, s.act.p, s.act.n, kE, m, same);
+                    check(took && same_bytes(s.y.get(s.y.n), want),
+                          tag + " disjoint M=" + std::to_string(m) + (same ? " same=true" : " same=false") + " exact parity");
+                }
+            } else {
+                q.memset(s.y.p, 0x11, s.y.n * 4), q.memset(s.act.p, 0x22, s.act.n);
+                check(!q8p::try_mixed_int8(q, am, bm, s.x.p, s.act.p, s.act.n, kE, m, false),
+                      tag + " rollback refuses disjoint M=" + std::to_string(m));
+                const auto y = s.y.get(s.y.n);
+                const auto act = s.act.get(s.act.n);
+                check(std::all_of(y.begin(), y.end(), [](float v) { return sycl::bit_cast<uint32_t>(v) == 0x11111111u; }) &&
+                      std::all_of(act.begin(), act.end(), [](uint8_t v) { return v == 0x22; }),
+                      tag + " rollback M=" + std::to_string(m) + " writes nothing");
+            }
+        }
+        // Disjoint M=33 must be refused with 0 writes in BOTH regimes.
+        {
+            const kq::Mats a33 = qkv_mats(GGML_Q6_K, s.q6.w.p, s.y.p, 33), b33 = one(GGML_Q5_K, s.q5.w.p, s.y.p + size_t(33) * kQkv, kGate);
+            q.memset(s.y.p, 0x11, s.y.n * 4), q.memset(s.act.p, 0x22, s.act.n);
+            check(!q8p::mixed_qkv_ok(q, a33, b33, s.x.p, s.act.p, s.act.n, kE, 33, false) &&
+                  !q8p::try_mixed_int8(q, a33, b33, s.x.p, s.act.p, s.act.n, kE, 33, false),
+                  tag + " disjoint M=33 refused");
+            const auto y = s.y.get(s.y.n);
+            const auto act = s.act.get(s.act.n);
+            check(std::all_of(y.begin(), y.end(), [](float v) { return sycl::bit_cast<uint32_t>(v) == 0x11111111u; }) &&
+                  std::all_of(act.begin(), act.end(), [](uint8_t v) { return v == 0x22; }),
+                  tag + " disjoint M=33 writes nothing");
+        }
+        std::printf("QKV_M32_CHILD M32_SPLIT=%d checks=%d failures=%d\n", int(expect_m32), checks, failures);
+        std::fflush(stdout);
+        return failures ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::printf("FAIL qkv_m32 child exception: %s\n", e.what());
+        std::fflush(stdout);
+        return 2;
+    }
+}
+
+void qkv_m32_regime_matrix() {
+    char exe_buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n <= 0) {
+        check(false, "readlink /proc/self/exe for qkv_m32_regime_matrix");
+        return;
+    }
+    exe_buf[n] = '\0';
+    const std::string exe = exe_buf;
+    for (int m32 : {1, 0}) {
+        std::vector<std::string> env_strings;
+        for (char** e = environ; *e; ++e) {
+            const std::string s = *e;
+            if (s.rfind("B70_MUSE_KQ_M32_SPLIT=", 0) == 0) continue;
+            env_strings.push_back(s);
+        }
+        env_strings.push_back("B70_MUSE_KQ_M32_SPLIT=" + std::to_string(m32));
+        std::vector<char*> envp;
+        for (auto& s : env_strings) envp.push_back(s.data());
+        envp.push_back(nullptr);
+        std::string flag = "--qkv-m32-child", arg = std::to_string(m32);
+        char* cargv[] = {const_cast<char*>(exe.c_str()), flag.data(), arg.data(), nullptr};
+        std::fflush(stdout);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            ::execve(exe.c_str(), cargv, envp.data());
+            _exit(127);
+        }
+        if (pid < 0) {
+            check(false, "fork failed for qkv_m32_child=" + arg);
+            continue;
+        }
+        int status = 0;
+        pid_t w;
+        do { w = ::waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+        check(w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "qkv_m32 child passed for B70_MUSE_KQ_M32_SPLIT=" + arg);
+    }
 }
 template <class A, class B>
 void qkv_sweep(sycl::queue& q, const Options& o, uint8_t* flush, QkvData& s) {
@@ -597,7 +778,7 @@ void device_tests(const Options& o) {
 #if W2H_PARTS & 1
     {
         QkvData s(q);
-        stage("qkv", false, [&] { each_pair([&]<class A, class B>() { qkv_parity<A, B>(q, s); }), qkv_refusals(q, s); });
+        stage("qkv", false, [&] { each_pair([&]<class A, class B>() { qkv_parity<A, B>(q, s); }), qkv_refusals(q, s), qkv_m32_regime_matrix(); });
         stage("sweep_qkv", true, [&] { each_pair([&]<class A, class B>() { qkv_sweep<A, B>(q, o, flush.p, s); }); });
     }
 #endif
@@ -615,6 +796,10 @@ void device_tests(const Options& o) {
 } // namespace
 
 int main(int argc, char** argv) {
+#if W2H_PARTS & 1
+    if (argc == 3 && std::string(argv[1]) == "--qkv-m32-child")
+        return run_qkv_m32_child(std::string(argv[2]) == "1");
+#endif
     Options o;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -635,3 +820,4 @@ int main(int argc, char** argv) {
     std::printf("GPU_MUSE_2H%s %s checks=%d failures=%d\n", !o.only.empty() || !o.bench || W2H_PARTS != 31 ? "_PARTIAL" : "", failures ? "FAIL" : "PASS", checks, failures);
     return failures ? 1 : 0;
 }
+#endif

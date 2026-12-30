@@ -1,7 +1,11 @@
-// Wave-29K (Card 4): the token rows of B70_DSV41_TOK_ROWS_512 (301 .. 512 rows and every plan with tiles of 16 rows, IQ1_S / IQ2_S
-// gate / up; IQ2_XXS must stay as it was) against the FP16 rows + QuantKernel, through dsv41_moe_int8::try_launch.
-// Modes: gate (whole output and guard bit for bit, relL2, gating rules, IQ2_XS never on tiles of 16 rows) | abba (cold DRAM, one
-// rank, without the peer copy; also with the whole owner export charged to this one rank).
+// Wave-29K + Wave-43B + Wave-47B (Card 4): token-row gating and parity through dsv41_moe_int8::try_launch.
+//   - Historical W29K baseline lane explicitly pins iq2xs_m512=false and iq2xxs_tok512=false so default-on W43B/W47B
+//     flags never silently leak into W29K assertions.
+//   - Current-default lane exercises iq2xs_m512=true (W43B tall IQ2_XS down M=301..512 via DownWideKernel) and
+//     iq2xxs_tok512=true (W47B IQ2_XXS M=301..512 & tall), plus individual rollbacks and mixed IQ2_XXS/IQ2_XS
+//     (short eligible under iq2xs_m512+iq2xxs_tok512; tall intentionally excluded; static banner iq2xxs_tok512_effective
+//     excludes all IQ2_XS down and is tracked separately from short-plan launch counts).
+// Modes: gate | abba
 //   ONEAPI_DEVICE_SELECTOR=level_zero:4 ./a.out gate
 #if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
 #include <cstdio>
@@ -91,9 +95,13 @@ struct Rig {
         std::shuffle(hits.begin(), hits.end(), g);
         plan = dp::prepare_dsv41_routed_moe_dpas_meta(q, hits.data(), int(hits.size()), M, X, ws, stage, false, dp::supports_m16(gt, dt, true, true));
     }
-    bool run(uint32_t gt, uint32_t dt, int l, bool t, bool on = true) {
+    bool run_opt(uint32_t gt, uint32_t dt, int l, bool use_tok, i8::Options opt) {
+        opt.tok_rows = use_tok ? tok : nullptr;
         return i8::try_launch(q, gt, bank(gt, FF, E, l, 0), bank(gt, FF, E, l, 1), dt, bank(dt, E, FF, l, 2), nullptr, x, nullptr, y,
-                              plan, X, FF, E, 10.0f, ws, true, true, scratch, cap, true, i8::Options{.tok512 = on, .tok_rows = t ? tok : nullptr});
+                              plan, X, FF, E, 10.0f, ws, true, true, scratch, cap, true, opt);
+    }
+    bool run(uint32_t gt, uint32_t dt, int l, bool t, bool on = true) {
+        return run_opt(gt, dt, l, t, i8::Options{.tok512 = on});
     }
     std::vector<uint32_t> read() {   // twice: a copy-out right after a kernel was once stale
         q.wait();
@@ -117,10 +125,52 @@ int main(int argc, char** argv) try {
                                                   {GGML_IQ2_S, GGML_IQ2_S}, {GGML_IQ2_S, GGML_IQ3_XXS},
                                                   {GGML_IQ1_S, GGML_IQ2_XS}, {GGML_IQ2_XXS, GGML_IQ2_XS}};
     if (mode == "gate") {
-        int cases = 0, fails = 0, tall_runs = 0, xs_tall = 0;
+        int cases = 0, fails = 0, tall_runs = 0;
+        int xs_tall_w29k_declined = 0, xs_tall_w43_accepted = 0;
+        int xxs_static_eligible_new = 0, xxs_xs_short_accepted = 0, xxs_xs_tall_declined = 0;
         const auto expect = [&](bool ok, const char* what, uint32_t gt, uint32_t dt, int M) {
             ++cases;
             if (!ok) { ++fails; printf("FAIL %s %s/%s M=%d tall=%d\n", what, nm(gt), nm(dt), M, r.plan.n_tiles_9to16); }
+        };
+        const auto verify_parity = [&](uint32_t gt, uint32_t dt, int M, int special, const i8::Options& opt,
+                                       const char* tag, double& worst, double& worst_abs, int& runs, int& exact) {
+            const size_t bytes = (size_t(r.plan.n_hits) + 8) * E * 2;
+            q.memset(r.y, 0x55, bytes);
+            q.memset(r.y, 0x11, bytes - size_t(8) * E * 2);
+            const bool ref = r.run_opt(gt, dt, 0, false, opt);
+            expect(ref, tag, gt, dt, M);
+            const auto b = r.read();
+            q.memset(r.y, 0x55, bytes);
+            q.memset(r.y, 0x22, bytes - size_t(8) * E * 2);
+            expect(r.run_opt(gt, dt, 0, true, opt), tag, gt, dt, M);
+            const auto a = r.read();
+            expect(std::all_of(a.end() - 4 * E, a.end(), [](uint32_t v) { return v == 0x55555555u; }), "guard", gt, dt, M);
+            expect(a == b, special ? "bits, special rows" : "bits", gt, dt, M);
+            std::vector<hf> u(a.size() * 2), v(b.size() * 2);
+            std::memcpy(u.data(), a.data(), a.size() * 4);
+            std::memcpy(v.data(), b.data(), b.size() * 4);
+            double e = 0, n = 0;
+            size_t finite = 0;
+            for (size_t i = 0; i < u.size() - size_t(8) * E; ++i) {
+                const double xv = double(float(u[i])), yv = double(float(v[i]));
+                if (!std::isfinite(xv) || !std::isfinite(yv)) continue;
+                ++finite;
+                e += (xv - yv) * (xv - yv);
+                n += yv * yv;
+                worst_abs = std::max(worst_abs, std::abs(xv - yv));
+            }
+            expect(n > 0 && finite > (u.size() - size_t(8) * E) / 2, "vacuous reference", gt, dt, M);
+            worst = std::max(worst, std::sqrt(e / n));
+            ++runs;
+            exact += a == b;
+            tall_runs += r.plan.n_tiles_9to16 > 0;
+        };
+        const auto check_declined = [&](uint32_t gt, uint32_t dt, int M, const i8::Options& opt, const char* what) {
+            const size_t bytes = (size_t(r.plan.n_hits) + 8) * E * 2;
+            q.memset(r.y, 0x55, bytes);
+            const bool ran = r.run_opt(gt, dt, 0, true, opt);
+            const auto a = r.read();
+            expect(!ran && std::all_of(a.begin(), a.end(), [](uint32_t v) { return v == 0x55555555u; }), what, gt, dt, M);
         };
         for (int special = 0; special < 2; ++special) {
             r.input(special != 0);
@@ -132,52 +182,64 @@ int main(int argc, char** argv) try {
                         experts = seed == 4 ? 43 : X;   // 64: fewer tiles of 16 rows
                         r.route(gt, dt, M, seed);
                         must(!r.plan.use_inline, "inline plan");
-                        const bool xs = dt == GGML_IQ2_XS, tall = r.plan.n_tiles_9to16 > 0;
-                        const i8::Options on{}, off{.tok512 = false}, off300{.tok300 = false};
-                        const bool before = M <= 300 && !tall, want = xs || gt == GGML_IQ2_XXS ? before : true;
-                        expect(i8::tok_formats(gt, dt, M, true, on) == (M <= (xs || gt == GGML_IQ2_XXS ? 300 : 512)) &&
-                               i8::tok_formats(gt, dt, M, true, off) == (M <= 300), "formats", gt, dt, M);
-                        expect(i8::tok_wins(gt, dt, r.plan, true, on) == want && i8::tok_wins(gt, dt, r.plan, true, off) == before, "wins", gt, dt, M);
-                        expect(i8::tok_wins(gt, dt, r.plan, true, off300) == (before && (M <= 128 || gt == GGML_IQ2_XXS)), "wins without tok300", gt, dt, M);
-                        const size_t bytes = (size_t(r.plan.n_hits) + 8) * E * 2;
-                        for (bool opt : {true, false}) {   // declined: nothing queued
-                            if (i8::tok_wins(gt, dt, r.plan, true, opt ? on : off)) continue;
+                        const bool xs = dt == GGML_IQ2_XS, xxs_gu = gt == GGML_IQ2_XXS, tall = r.plan.n_tiles_9to16 > 0;
+                        // 1. Historical W29K baseline: explicitly pin W43B/W47B off so runtime defaults cannot leak.
+                        const i8::Options w29k_on{.iq2xs_m512 = false, .iq2xxs_tok512 = false};
+                        const i8::Options w29k_off{.tok512 = false, .iq2xs_m512 = false, .iq2xxs_tok512 = false};
+                        const i8::Options w29k_off300{.tok300 = false, .iq2xs_m512 = false, .iq2xxs_tok512 = false};
+                        const bool before = M <= 300 && !tall;
+                        const bool w29k_want = (xs || xxs_gu) ? before : true;
+                        expect(i8::tok_formats(gt, dt, M, true, w29k_on) == (M <= (xs || xxs_gu ? 300 : 512)) &&
+                               i8::tok_formats(gt, dt, M, true, w29k_off) == (M <= 300), "w29k formats", gt, dt, M);
+                        expect(i8::tok_wins(gt, dt, r.plan, true, w29k_on) == w29k_want &&
+                               i8::tok_wins(gt, dt, r.plan, true, w29k_off) == before, "w29k wins", gt, dt, M);
+                        expect(i8::tok_wins(gt, dt, r.plan, true, w29k_off300) == (before && (M <= 128 || xxs_gu)),
+                               "w29k wins without tok300", gt, dt, M);
+
+                        // 2. Current W43B + W47B policy & individual rollbacks.
+                        const i8::Options cur_on{.iq2xs_m512 = true, .iq2xxs_tok512 = true};
+                        const i8::Options w43_only{.iq2xs_m512 = true, .iq2xxs_tok512 = false};
+                        const i8::Options w47_only{.iq2xs_m512 = false, .iq2xxs_tok512 = true};
+                        const i8::Options cur_off512{.tok512 = false, .iq2xs_m512 = true, .iq2xxs_tok512 = true};
+                        const i8::Options cur_off300{.tok300 = false, .iq2xs_m512 = true, .iq2xxs_tok512 = true};
+                        const bool cur_want = !tall ? true : (!xs || (!xxs_gu && M > 300));
+                        const bool w43_want = xxs_gu ? before : (!tall ? true : (!xs || M > 300));
+                        const bool w47_want = xs ? before : true;
+                        expect(i8::tok_formats(gt, dt, M, true, cur_on) == (M <= 512) &&
+                               i8::tok_formats(gt, dt, M, true, w43_only) == (M <= (xxs_gu ? 300 : 512)) &&
+                               i8::tok_formats(gt, dt, M, true, w47_only) == (M <= (xs ? 300 : 512)) &&
+                               i8::tok_formats(gt, dt, M, true, cur_off512) == (M <= 300), "w43/w47 formats", gt, dt, M);
+                        expect(i8::tok_wins(gt, dt, r.plan, true, cur_on) == cur_want &&
+                               i8::tok_wins(gt, dt, r.plan, true, w43_only) == w43_want &&
+                               i8::tok_wins(gt, dt, r.plan, true, w47_only) == w47_want &&
+                               i8::tok_wins(gt, dt, r.plan, true, cur_off512) == before &&
+                               i8::tok_wins(gt, dt, r.plan, true, cur_off300) == (before && (M <= 128 || xxs_gu)),
+                               "w43/w47 wins", gt, dt, M);
+
+                        // Declined cases must enqueue nothing.
+                        if (!w29k_want) check_declined(gt, dt, M, w29k_on, "w29k declined but ran");
+                        if (!before) check_declined(gt, dt, M, w29k_off, "w29k off declined but ran");
+                        if (!cur_want) check_declined(gt, dt, M, cur_on, "w43/w47 declined but ran");
+                        if (xs && tall) ++xs_tall_w29k_declined;
+                        if (xs && tall && !xxs_gu && M > 300 && cur_want) ++xs_tall_w43_accepted;
+                        if (xxs_gu && xs && !tall && M > 300 && cur_want) ++xxs_xs_short_accepted;
+                        if (xxs_gu && xs && tall && !cur_want) ++xxs_xs_tall_declined;
+                        if (xxs_gu && !xs && (M > 300 || tall) && cur_want) ++xxs_static_eligible_new;
+
+                        // Historical W29K parity (or reference smoke when W29K declines).
+                        if (w29k_want) {
+                            verify_parity(gt, dt, M, special, w29k_on, "w29k launch/ref", worst, worst_abs, runs, exact);
+                        } else {
+                            const size_t bytes = (size_t(r.plan.n_hits) + 8) * E * 2;
                             q.memset(r.y, 0x55, bytes);
-                            const bool ran = r.run(gt, dt, 0, true, opt);
-                            const auto a = r.read();
-                            expect(!ran && std::all_of(a.begin(), a.end(), [](uint32_t v) { return v == 0x55555555u; }), "declined but ran", gt, dt, M);
+                            q.memset(r.y, 0x11, bytes - size_t(8) * E * 2);
+                            expect(r.run_opt(gt, dt, 0, false, w29k_on), "w29k reference", gt, dt, M);
+                            (void)r.read();
                         }
-                        q.memset(r.y, 0x55, bytes);
-                        q.memset(r.y, 0x11, bytes - size_t(8) * E * 2);
-                        const bool ref = r.run(gt, dt, 0, false);   // an IQ2_XS down is FP16 above
-                        expect(ref, "reference", gt, dt, M);
-                        const auto b = r.read();
-                        if (xs && tall) ++xs_tall;
-                        if (!want) continue;
-                        q.memset(r.y, 0x55, bytes);
-                        q.memset(r.y, 0x22, bytes - size_t(8) * E * 2);
-                        expect(r.run(gt, dt, 0, true), "launch", gt, dt, M);
-                        const auto a = r.read();
-                        expect(std::all_of(a.end() - 4 * E, a.end(), [](uint32_t v) { return v == 0x55555555u; }), "guard", gt, dt, M);
-                        expect(a == b, special ? "bits, special rows" : "bits", gt, dt, M);
-                        std::vector<hf> u(a.size() * 2), v(b.size() * 2);
-                        std::memcpy(u.data(), a.data(), a.size() * 4);
-                        std::memcpy(v.data(), b.data(), b.size() * 4);
-                        double e = 0, n = 0;
-                        size_t finite = 0;
-                        for (size_t i = 0; i < u.size() - size_t(8) * E; ++i) {
-                            const double x = double(float(u[i])), y = double(float(v[i]));
-                            if (!std::isfinite(x) || !std::isfinite(y)) continue;
-                            ++finite;
-                            e += (x - y) * (x - y);
-                            n += y * y;
-                            worst_abs = std::max(worst_abs, std::abs(x - y));
+                        // Positive parity for arms newly admitted by W43B / W47B (iq2xs_m512 / iq2xxs_tok512).
+                        if (cur_want && !w29k_want) {
+                            verify_parity(gt, dt, M, special, cur_on, "w43/w47 launch/ref", worst, worst_abs, runs, exact);
                         }
-                        expect(n > 0 && finite > (u.size() - size_t(8) * E) / 2, "vacuous reference", gt, dt, M);
-                        worst = std::max(worst, std::sqrt(e / n));
-                        ++runs;
-                        exact += a == b;
-                        tall_runs += tall;
                     }
                 printf("%-7s/%-7s %s: %d of %d runs with equal bits, relL2 %.2e, max_abs %.2e\n", nm(gt), nm(dt), special ? "special rows" : "normal rows ",
                        exact, runs, worst, worst_abs);
@@ -185,8 +247,16 @@ int main(int argc, char** argv) try {
             }
         }
         expect(tall_runs > 0, "no plan with tiles of 16 rows", 0, 0, 0);
-        expect(xs_tall > 0, "no IQ2_XS plan with tiles of 16 rows", 0, 0, 0);
-        printf("%s token rows 512: %d checks, %d failed, %d runs with tiles of 16 rows, %d IQ2_XS plans declined\n", fails ? "FAILED" : "OK", cases, fails, tall_runs, xs_tall);
+        expect(xs_tall_w29k_declined > 0, "no historical W29K IQ2_XS tall plan declined", 0, 0, 0);
+        expect(xs_tall_w43_accepted > 0, "no W43B IQ1_S/IQ2_XS tall M>300 plan accepted", 0, 0, 0);
+        expect(xxs_xs_tall_declined > 0, "no W47B IQ2_XXS/IQ2_XS tall plan excluded", 0, 0, 0);
+        expect(xxs_static_eligible_new > 0, "no W47B static-eligible IQ2_XXS plan accepted", 0, 0, 0);
+        printf("%s token rows 512: %d checks, %d failed, %d tall runs, "
+               "w29k_xs_tall_declined=%d, w43_xs_tall_accepted=%d, "
+               "w47_static_eligible_new=%d, w47_xxs_xs_short_accepted=%d, w47_xxs_xs_tall_declined=%d\n",
+               fails ? "FAILED" : "OK", cases, fails, tall_runs,
+               xs_tall_w29k_declined, xs_tall_w43_accepted,
+               xxs_static_eligible_new, xxs_xs_short_accepted, xxs_xs_tall_declined);
         return fails != 0;
     }
     {

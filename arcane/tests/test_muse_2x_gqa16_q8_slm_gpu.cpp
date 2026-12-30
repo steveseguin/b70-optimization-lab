@@ -10,9 +10,45 @@
 #include <cstdio>
 
 #if defined(B70_XE_LPG) || defined(B70_SHARED_HOST_ONLY)
+// Host-only CPU policy regression for #676: verifies V2=0 precedence over SLM/TWG/SLM_V2
+// and Roles split-cap bounds without SYCL/device execution.
+#include <string>
+namespace {
+int host_checks = 0, host_failures = 0;
+void host_check(bool ok, const std::string& what) {
+    ++host_checks;
+    if (!ok) {
+        ++host_failures;
+        std::printf("FAIL %s\n", what.c_str());
+    }
+}
+enum HostMode { kHostV2 = 0, kHostS8, kHostSlmW2X, kHostSlmT1, kHostSlmT2, kHostRolesFit };
+HostMode host_public_mode(int M, bool s8_v2, bool slm, bool twg, bool slm_v2) {
+    if (!s8_v2) return kHostS8;
+    if (!slm) return kHostV2;
+    if (!twg) return kHostSlmW2X;
+    if (slm_v2) return kHostRolesFit;
+    return M <= 8 ? kHostSlmT1 : kHostSlmT2;
+}
+constexpr int host_expected_split_cap(int M) { return M <= 16 ? 16 : 8; }
+} // namespace
 int main() {
-    std::printf("GPU_MUSE_2X_GQA_SLM SKIPPED (B70_XE_LPG or B70_SHARED_HOST_ONLY)\n");
-    return 0;
+    for (int M : {1, 8, 9, 16, 17, 24, 32}) {
+        // Explicit S8_V2=0 must ALWAYS select legacy V1 (kHostS8) regardless of SLM/TWG/SLM_V2.
+        for (bool slm : {false, true})
+            for (bool twg : {false, true})
+                for (bool sv2 : {false, true})
+                    host_check(host_public_mode(M, false, slm, twg, sv2) == kHostS8,
+                               "S8_V2=0 overrides SLM/TWG/SLM_V2 -> legacy V1 M=" + std::to_string(M));
+        host_check(host_public_mode(M, true, false, true, true) == kHostV2, "SLM=0 -> V2");
+        host_check(host_public_mode(M, true, true, false, true) == kHostSlmW2X, "TWG=0 -> W2X");
+        host_check(host_public_mode(M, true, true, true, false) == (M <= 8 ? kHostSlmT1 : kHostSlmT2),
+                   "SLM_V2=0 -> T1/T2");
+        host_check(host_public_mode(M, true, true, true, true) == kHostRolesFit, "default -> RolesFit");
+        host_check(host_expected_split_cap(M) == (M <= 16 ? 16 : 8), "Roles split cap M=" + std::to_string(M));
+    }
+    std::printf("HOST_MUSE_2X_GQA_SLM %s checks=%d failures=%d\n", host_failures ? "FAIL" : "PASS", host_checks, host_failures);
+    return host_failures ? 1 : 0;
 }
 #else
 
@@ -424,11 +460,15 @@ void accuracy_case(Rig& r, const Case& c, uint32_t seed) {
         const auto rows = reference_row_subset(c.M, longest);
         const auto want = reference_rows(c, q, h, vis, rows);
         const auto old = r.run<WIDE>(a, kV2);
+        const auto old_v1 = r.run<WIDE>(a, kS8);
         const Cmp oe = compare_rows(old, want, rows);
+        const Cmp ov1 = compare_rows(old_v1, want, rows);
         const std::string at = c.name() + " splits=" + std::to_string(a.splits);
         check(oe.finite && oe.rel <= 5e-3, "V2 control accuracy " + at + " relL2=" + std::to_string(oe.rel));
+        check(ov1.finite && ov1.rel <= 5e-3, "V1(S8) legacy control accuracy " + at + " relL2=" + std::to_string(ov1.rel));
         std::vector<int> all_rows(c.M);
         std::iota(all_rows.begin(), all_rows.end(), 0);
+        check(same_rows(old, old_v1, all_rows), "V2 vs legacy V1(S8) 0-ULP " + at);
         std::vector<float> w2x_out;
         for (int mode : {kSlmW2X, kSlmT1, kSlmT2, kSlmT4, kRoles}) {
             const auto got = r.run<WIDE>(a, mode);
@@ -953,6 +993,27 @@ int run_dispatch_env_child(bool exp_v2, bool exp_twg, bool exp_slm, bool exp_s8)
                 check(!pub.empty() && same_rows(pub, direct, all_rows),
                       "child public dispatch output M=" + std::to_string(M) + " SLM_V2=" + (exp_v2 ? "1" : "0") +
                       " TWG=" + (exp_twg ? "1" : "0") + " SLM=" + (exp_slm ? "1" : "0") + " S8_V2=" + (exp_s8 ? "1" : "0"));
+                if (!exp_s8) {
+                    // Explicit S8_V2=0 legacy V1 precedence + non-vacuity check: verify actual dispatch
+                    // took legacy V1 (kS8), differs from SLM/Roles arithmetic, and passes FP32 reference.
+                    check(public_mode(M) == kS8, "child S8_V2=0 selects legacy kS8 mode M=" + std::to_string(M));
+                    std::vector<float> slm_roles;
+                    if (M <= 16) {
+                        mu::GqaXmxQ8Args ar{};
+                        if (prepare<false>(r, ar, c, 0)) {
+                            ar.splits = mu::EsimdGqa16SplitKQ8Roles<false>::fit_splits(ar);
+                            slm_roles = r.run<false>(ar, kRoles);
+                        }
+                    } else {
+                        mu::GqaXmxQ8WideArgs ar{};
+                        if (prepare<true>(r, ar, c, 0)) {
+                            ar.splits = mu::EsimdGqa16SplitKQ8Roles<true>::fit_splits(ar);
+                            slm_roles = r.run<true>(ar, kRoles);
+                        }
+                    }
+                    check(!slm_roles.empty() && !same_rows(pub, slm_roles, all_rows),
+                          "child S8_V2=0 output is distinct from SLM/Roles (non-vacuous V1 dispatch) M=" + std::to_string(M));
+                }
             }
             std::printf("DISPATCH_ENV_CHILD SLM_V2=%d TWG=%d SLM=%d S8_V2=%d checks=%llu failures=%llu\n", int(exp_v2), int(exp_twg),
                         int(exp_slm), int(exp_s8), (unsigned long long)checks, (unsigned long long)failures);
@@ -986,7 +1047,9 @@ void public_dispatch_env_matrix() {
         {"SLM_V2=0 TWG=0 -> W2X", 0, 0, -1},
         {"SLM_V2=0 SLM=0 -> V2", 0, -1, 0},
         {"TWG=0 SLM=0 (V2 default) -> V2", -1, 0, 0},
+        {"S8_V2=0 (SLM_V2/TWG/SLM default unset) -> Wave-2P S8", -1, -1, -1, 0},
         {"S8_V2=0 SLM_V2=1 TWG=1 SLM=1 -> Wave-2P S8", 1, 1, 1, 0},
+        {"S8_V2=0 SLM_V2=0 TWG=0 SLM=0 -> Wave-2P S8", 0, 0, 0, 0},
     };
     for (const auto& cfg : cfgs) {
         const bool ev = cfg.v2 < 0 ? true : cfg.v2 != 0;

@@ -301,6 +301,10 @@ public:
     virtual float active_speed_delta() const { return 0.0f; } // 0 = exact greedy acceptance
     // Wave-8G: TP decode allreduce wire currently in force ("f32" everywhere except Qwen4's BF16 wire).
     virtual const char* decode_wire_active() const { return "f32"; }
+    // Wave-2AO (#714): actual allocated K/V layout and optional scale format emitted from the loaded
+    // graph (e.g. "hybrid(39f16+13fp4)" + "f16" or "e8m0" for Muse). Empty means uniform engine KV.
+    virtual std::string actual_kv_layout() const { return {}; }
+    virtual std::string actual_kv_scale() const { return {}; }
     virtual void decode_step_mtp(
         int32_t cur_tok, int max_new, std::vector<int32_t>& out_tokens,
         int* out_drafted = nullptr, int* out_accepted = nullptr,

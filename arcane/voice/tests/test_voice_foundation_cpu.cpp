@@ -1961,6 +1961,72 @@ TEST_CASE(g2p_cmudict_bad_phones_lts_cv_tsv_overrides) {
     CHECK(ipa.find("comment") == std::string::npos && ipa.find('#') == std::string::npos);
 }
 
+TEST_CASE(safetensors_zero_element_any_axis_and_validation) {
+    // #750: Valid zero-element tensor metadata must be accepted regardless of where the 0 axis sits,
+    // while still validating every dimension (even after a 0 axis) and rejecting undersized/overflow shapes.
+    auto make_st = [&](const std::string& name, const std::string& header_json, size_t payload_bytes) {
+        const std::string p = temp_dir() + "/" + name;
+        std::vector<uint8_t> bytes(8 + header_json.size() + payload_bytes, 0);
+        const uint64_t hlen = header_json.size();
+        for (int i = 0; i < 8; ++i) bytes[static_cast<size_t>(i)] = static_cast<uint8_t>((hlen >> (8 * i)) & 0xFFu);
+        std::memcpy(bytes.data() + 8, header_json.data(), header_json.size());
+        write_u32_le_file(p, bytes);
+        return p;
+    };
+
+    // 1. [0,2,3], [2,0,3], [2,3,0] with 0-byte data section and empty [0,0] interval
+    for (const auto& entry : std::vector<std::pair<std::string, std::vector<int64_t>>>{
+             {"[0,2,3]", {0, 2, 3}}, {"[2,0,3]", {2, 0, 3}}, {"[2,3,0]", {2, 3, 0}}, {"[2,3,4,0]", {2, 3, 4, 0}}}) {
+        const std::string p = make_st("z_empty.safetensors",
+            "{\"z\":{\"dtype\":\"F32\",\"shape\":" + entry.first + ",\"data_offsets\":[0,0]}}", 0);
+        weights::SafeTensorsFile sf(p);
+        const auto tv = sf.tensor("z", entry.second);
+        CHECK(tv.numel() == 0 && tv.byte_size() == 0 && tv.read_f32().empty());
+    }
+
+    // 2. [2,3,0] F32 with 1-byte payload elsewhere (e.g. U8 scalar) and empty [0,0] interval
+    {
+        const std::string p = make_st("z_mixed_1b.safetensors",
+            "{\"z\":{\"dtype\":\"F32\",\"shape\":[2,3,0],\"data_offsets\":[0,0]},"
+            "\"u\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", 1);
+        weights::SafeTensorsFile sf(p);
+        CHECK(sf.tensor("z", {2, 3, 0}).numel() == 0);
+        CHECK(sf.tensor("u", {1}).numel() == 1);
+    }
+
+    // 3. Mixed empty + nonempty [2,3] F32 + [] scalar F32
+    {
+        const std::string p = make_st("z_mixed_full.safetensors",
+            "{\"z\":{\"dtype\":\"F32\",\"shape\":[2,3,0],\"data_offsets\":[0,0]},"
+            "\"m\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]},"
+            "\"s\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[24,28]}}", 28);
+        weights::SafeTensorsFile sf(p);
+        CHECK(sf.tensor("z", {2, 3, 0}).numel() == 0);
+        CHECK(sf.tensor("m", {2, 3}).numel() == 6);
+        CHECK(sf.tensor("s", {}).numel() == 1);
+    }
+
+    // 4. Reject invalid dimensions AFTER a zero axis (negative, float, > INT64_MAX)
+    for (const char* bad_shape : {"[0,-1]", "[0,2,-3]", "[0,1.5]", "[0,9223372036854775808]"}) {
+        const std::string p = make_st("z_bad_after.safetensors",
+            std::string("{\"z\":{\"dtype\":\"F32\",\"shape\":") + bad_shape + ",\"data_offsets\":[0,0]}}", 0);
+        CHECK_THROWS(weights::SafeTensorsFile(p));
+    }
+
+    // 5. Reject nonzero byte interval for zero-element tensor, and undersized normal tensor
+    {
+        const std::string p1 = make_st("z_bad_off.safetensors",
+            "{\"z\":{\"dtype\":\"F32\",\"shape\":[2,3,0],\"data_offsets\":[0,4]}}", 4);
+        CHECK_THROWS(weights::SafeTensorsFile(p1));
+        const std::string p2 = make_st("z_undersize.safetensors",
+            "{\"m\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,4]}}", 4);
+        CHECK_THROWS(weights::SafeTensorsFile(p2));
+        const std::string p3 = make_st("z_scalar_empty.safetensors",
+            "{\"s\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,0]}}", 0);
+        CHECK_THROWS(weights::SafeTensorsFile(p3));
+    }
+}
+
 } // namespace
 
 int main() {

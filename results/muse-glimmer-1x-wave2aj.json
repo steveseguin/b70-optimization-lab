@@ -11,7 +11,7 @@
   ],
   "quality_and_scope_labels": {
     "track_a_kv_precision": "q8_0 KV is a compressed-KV path scoped strictly to Balanced/Speed (--kv q8_0); --kv f16 and --mode lossless are untouched and never use this path. Never presented as full-16-bit KV or 0-ULP vs FP16 KV.",
-    "track_b_dpas_vs_exact": "Track B ExactKernel is bit-exact 0-ULP against its FP32 scalar reference (0 diffs); DpasKernel uses INT8 DPAS with reduced per-group scale order (relL2 <= 0.000345 vs FP64) and is not claimed 0-ULP.",
+    "track_b_dpas_vs_exact": "Track B ExactKernel is exact against its canonicalized signed-zero FP32 oracle (ref + 0.0f in test_muse_2aj_iquant_gpu.cpp, 61 -0.0f values normalized on non-IQ4_XS types; 0 diffs, not universal raw bitwise -0.0f/NaN payload equality). DpasKernel uses FP16 operands (sycl::half) with FP32 accumulation (xmx::dpas<8,8,float>; M=1 exact FP32, M>=2 rounded FP16 path, relL2 <= 0.000345 vs FP64) — NOT INT8 DPAS and not claimed 0-ULP (#704).",
     "track_b_live_status": "Standalone verified microbenchmarks only: muse_glimmer_iquant_fast.hpp is NOT yet #included or wired into muse_glimmer_graph.hpp. Live E2E I-quant tok/s gains are Wave-2AK projections, not Wave-2AJ measurements."
   },
   "scope": {
@@ -780,7 +780,7 @@
       },
       "unknown_only_flag": "BOGUS_ONLY_REJECTED_OK (unknown --only argument fails closed with non-zero exit)"
     },
-    "bench_methodology": "GB/s of weights, each counted once per launch; launch gaps included. Median of ABBA x3. Gemm = legacy baseline kernel; exact = ExactKernel (FP32 SIMT); dpas = DpasKernel (INT8 DPAS).",
+    "bench_methodology": "GB/s of weights, each counted once per launch; launch gaps included. Median of ABBA x3. Gemm = legacy baseline kernel; exact = ExactKernel (FP32 SIMT, canonicalized signed-zero oracle); dpas = DpasKernel (FP16 operands sycl::half + xmx::dpas<8,8,float> FP32 accumulation; M=1 exact FP32, M>=2 rounded FP16 path; not INT8 DPAS).",
     "cold_dram_abba_19968x6656": {
       "IQ3_S": [
         {

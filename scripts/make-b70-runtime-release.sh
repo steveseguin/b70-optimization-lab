@@ -23,6 +23,8 @@ OS_LABEL="ubuntu2404"
 ARCH="x86_64"
 INK_SRC_DIR=""
 UNIV_BIN="$REPO_ROOT/arcane/build/b70_engine"
+VOICE_BIN=""
+VOICE_BIN_EXPLICIT=0
 OUT_DIR="/tmp/arcane-v2.7-dist"
 
 while [[ $# -gt 0 ]]; do
@@ -35,12 +37,23 @@ while [[ $# -gt 0 ]]; do
     --univ-ver) UNIV_VER="$2"; shift 2 ;;
     --ink-dir) INK_SRC_DIR="$2"; shift 2 ;;
     --univ-bin) UNIV_BIN="$2"; shift 2 ;;
+    --voice-bin)
+      if [[ $# -lt 2 || -z "$2" ]]; then echo "ERROR: --voice-bin requires a value" >&2; exit 2; fi
+      VOICE_BIN="$2"; VOICE_BIN_EXPLICIT=1; shift 2 ;;
+    --voice-bin=*)
+      VOICE_BIN="${1#*=}"; VOICE_BIN_EXPLICIT=1
+      if [[ -z "$VOICE_BIN" ]]; then echo "ERROR: --voice-bin requires a value" >&2; exit 2; fi
+      shift 1 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 [[ -n "$UNIV_BIN" && -f "$UNIV_BIN" ]] || { echo "ERROR: --univ-bin <path/to/arcane-or-b70_engine> required" >&2; exit 1; }
+if [[ "$VOICE_BIN_EXPLICIT" -eq 1 && ! -f "$VOICE_BIN" ]]; then
+  echo "ERROR: missing --voice-bin $VOICE_BIN" >&2
+  exit 1
+fi
 for pair in "brand:$BRAND" "version:$VERSION" "tag:$TAG" "gpu_target:$GPU_TARGET" "os_label:$OS_LABEL" "arch:$ARCH"; do
   k="${pair%%:*}"; v="${pair#*:}"
   if [[ -z "$v" || "$v" == -* || ! "$v" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -178,6 +191,28 @@ if [[ -f "$UNIV_TOK" ]]; then
 else
   echo "==> SKIPPED bin/arcane_tokenizer ($UNIV_TOK not present)"
 fi
+UNIV_VOICE="$VOICE_BIN"
+if [[ -z "$UNIV_VOICE" ]]; then
+  for cand in \
+    "$(dirname "$(readlink -f "$UNIV_BIN")")/arcane-voice" \
+    "$REPO_ROOT/arcane/build/voice/arcane-voice" \
+    "$REPO_ROOT/arcane/voice/build/arcane-voice"; do
+    if [[ -f "$cand" ]]; then
+      UNIV_VOICE="$cand"
+      break
+    fi
+  done
+fi
+if [[ -n "$UNIV_VOICE" && -f "$UNIV_VOICE" ]]; then
+  cp -p "$UNIV_VOICE" "$STAGE/bin/arcane-voice"
+  chmod 0755 "$STAGE/bin/arcane-voice"
+  if [[ -f "$REPO_ROOT/arcane/voice/LICENSES.md" ]]; then
+    cp -p "$REPO_ROOT/arcane/voice/LICENSES.md" "$STAGE/share/ARCANE-VOICE-LICENSES.md"
+    chmod 0644 "$STAGE/share/ARCANE-VOICE-LICENSES.md"
+  fi
+else
+  echo "==> SKIPPED bin/arcane-voice (not present; pass --voice-bin <path> to bundle)"
+fi
 if [[ -n "$INK_SRC_DIR" && -f "$INK_SRC_DIR/bin/tokhelper" ]]; then
   cp -p "$INK_SRC_DIR/bin/tokhelper" "$STAGE/bin/tokhelper"
   chmod 0755 "$STAGE/bin/tokhelper"
@@ -240,11 +275,25 @@ for helper in audio_helper_server.py tts_helper_server.py; do
     chmod 0755 "$STAGE/serve/$helper"
   fi
 done
-if [[ -f "$REPO_ROOT/arcane/serve/examples/tts_browser_demo.html" ]]; then
-  mkdir -p "$STAGE/serve/examples"
-  cp -p "$REPO_ROOT/arcane/serve/examples/tts_browser_demo.html" "$STAGE/serve/examples/tts_browser_demo.html"
-  chmod 0644 "$STAGE/serve/examples/tts_browser_demo.html"
+for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py; do
+  if [[ -f "$REPO_ROOT/arcane/serve/$helper_mod" ]]; then
+    cp -p "$REPO_ROOT/arcane/serve/$helper_mod" "$STAGE/serve/$helper_mod"
+    chmod 0644 "$STAGE/serve/$helper_mod"
+  fi
+done
+if [[ -f "$STAGE/serve/residency.py" && ! -f "$STAGE/serve/host_ram.py" ]]; then
+  echo "ERROR: serve/residency.py requires serve/host_ram.py" >&2; exit 1
 fi
+if [[ -f "$STAGE/serve/realtime_bridge.py" && ! -f "$STAGE/serve/ws_stdlib.py" ]]; then
+  echo "ERROR: serve/realtime_bridge.py requires serve/ws_stdlib.py" >&2; exit 1
+fi
+for ex in tts_browser_demo.html arcane-studio.example.json arcane-studio.phase3.example.json; do
+  if [[ -f "$REPO_ROOT/arcane/serve/examples/$ex" ]]; then
+    mkdir -p "$STAGE/serve/examples"
+    cp -p "$REPO_ROOT/arcane/serve/examples/$ex" "$STAGE/serve/examples/$ex"
+    chmod 0644 "$STAGE/serve/examples/$ex"
+  fi
+done
 cp -p "$INK_DRAFT_VOCAB" "$STAGE/share/dsp-vocab-freq.txt"
 chmod 0644 "$STAGE/share/dsp-vocab-freq.txt"
 
@@ -409,6 +458,31 @@ ink_qualities = {
     ),
 }
 
+def probe_tool_dialects(server_py):
+    import ast as _ast
+    if not server_py.is_file():
+        return []
+    tree = _ast.parse(server_py.read_text(encoding="utf-8"))
+    assigns = {}
+    for stmt in tree.body:
+        if isinstance(stmt, _ast.Assign):
+            for t in stmt.targets:
+                if isinstance(t, _ast.Name):
+                    assigns[t.id] = stmt.value
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Attribute) and node.func.attr == "add_argument":
+            opts = {a.value for a in node.args if isinstance(a, _ast.Constant) and isinstance(a.value, str)}
+            if "--tool-dialect" in opts:
+                for kw in node.keywords:
+                    if kw.arg == "choices":
+                        v = assigns.get(kw.value.id, kw.value) if isinstance(kw.value, _ast.Name) else kw.value
+                        if isinstance(v, (_ast.Tuple, _ast.List)):
+                            vals = [e.value for e in v.elts if isinstance(e, _ast.Constant) and isinstance(e.value, str)]
+                            return [d for d in vals if d not in ("auto", "off")]
+    return []
+
+probed_tool_dialects = probe_tool_dialects(stage / "serve" / "universal_server.py")
+
 manifest = {
     "format": "b70-runtime-release-v1",
     "engine": "arcane",
@@ -447,7 +521,7 @@ manifest = {
             "version": univ_ver,
             "architectures": ["qwen4exp", "inkling2", "inkling2_loop", "muse-glimmer", "qwen35", "qwen35moe", "gemma4", "glm4moelite", "deepseek2", "deepseek41", "lfm3", "lfm2", "lfm2moe", "llama", "qwen2", "qwen3", "qwen3moe", "phi3", "minicpm5", "nemochonk"],
             "vision_architectures": ["muse-glimmer", "qwen4exp", "qwen35", "qwen35moe", "gemma4", "inkling2", "lfm2"],
-            "tool_dialects": ["chatml_qwen", "gemma4", "inkling2", "muse_atem"],
+            "tool_dialects": probed_tool_dialects,
             "tensor_parallel": [1, 2, 4, 6],
             "expert_parallel": [1, 2, 3, 4, 5, 6, 7, 8],
             "wide_batch_max_slots": 64,
@@ -461,6 +535,9 @@ manifest = {
             "batched_wide_dflash2": True,
             "priority_prefill_preemption": True,
             "native_tokenizer": (stage / "bin" / "arcane_tokenizer").is_file(),
+            "arcane_voice": (stage / "bin" / "arcane-voice").is_file(),
+            "studio_residency": (stage / "serve" / "residency.py").is_file(),
+            "realtime_bridge": (stage / "serve" / "realtime_bridge.py").is_file(),
             "xmx_dpas_prefill": True,
             "local_tts_audio": (stage / "serve" / "tts_helper_server.py").is_file(),
             "local_asr_audio": (stage / "serve" / "audio_helper_server.py").is_file(),
@@ -490,13 +567,21 @@ manifest = {
         "wide": engine_info,
         **({"tokenizer": finfo("bin/tokhelper")} if (stage / "bin" / "tokhelper").is_file() else {}),
         **({"native_tokenizer": finfo("bin/arcane_tokenizer")} if (stage / "bin" / "arcane_tokenizer").is_file() else {}),
+        **({"voice": finfo("bin/arcane-voice")} if (stage / "bin" / "arcane-voice").is_file() else {}),
     },
     "server": {
         "inkling_entrypoint": finfo("server.py"),
         "universal_entrypoint": finfo("serve/universal_server.py"),
         **({"tts_helper": finfo("serve/tts_helper_server.py")} if (stage / "serve" / "tts_helper_server.py").is_file() else {}),
         **({"audio_helper": finfo("serve/audio_helper_server.py")} if (stage / "serve" / "audio_helper_server.py").is_file() else {}),
+        **({"host_ram": finfo("serve/host_ram.py")} if (stage / "serve" / "host_ram.py").is_file() else {}),
+        **({"residency": finfo("serve/residency.py")} if (stage / "serve" / "residency.py").is_file() else {}),
+        **({"ws_stdlib": finfo("serve/ws_stdlib.py")} if (stage / "serve" / "ws_stdlib.py").is_file() else {}),
+        **({"realtime_bridge": finfo("serve/realtime_bridge.py")} if (stage / "serve" / "realtime_bridge.py").is_file() else {}),
         **({"tts_browser_demo": finfo("serve/examples/tts_browser_demo.html")} if (stage / "serve" / "examples" / "tts_browser_demo.html").is_file() else {}),
+        **({"studio_config_example": finfo("serve/examples/arcane-studio.example.json")} if (stage / "serve" / "examples" / "arcane-studio.example.json").is_file() else {}),
+        **({"studio_phase3_example": finfo("serve/examples/arcane-studio.phase3.example.json")} if (stage / "serve" / "examples" / "arcane-studio.phase3.example.json").is_file() else {}),
+        **({"voice_licenses": finfo("share/ARCANE-VOICE-LICENSES.md")} if (stage / "share" / "ARCANE-VOICE-LICENSES.md").is_file() else {}),
         "on_card": finfo("scripts/on-card.sh"),
     },
 }
@@ -519,6 +604,27 @@ arcane_packs verify "$UNP/bin/arcane" "$UNP/bin/packs"
 bash -n "$UNP/scripts/on-card.sh"
 python3 -m py_compile "$UNP/server.py" "$UNP/serve/universal_server.py" \
   "$UNP/serve/audio_helper_server.py" "$UNP/serve/tts_helper_server.py"
+for helper_mod in host_ram.py residency.py ws_stdlib.py realtime_bridge.py; do
+  if [[ -f "$UNP/serve/$helper_mod" ]]; then
+    python3 -m py_compile "$UNP/serve/$helper_mod"
+  fi
+done
+python3 -I - "$UNP/serve" <<'PY'
+import importlib, json, sys
+from pathlib import Path
+serve_dir = Path(sys.argv[1])
+sys.path.insert(0, str(serve_dir))
+loaded = {}
+for mod_name in ("host_ram", "residency", "ws_stdlib", "realtime_bridge"):
+    if (serve_dir / f"{mod_name}.py").is_file():
+        loaded[mod_name] = importlib.import_module(mod_name)
+ex_dir = serve_dir / "examples"
+if ex_dir.is_dir():
+    for ex_json in sorted(ex_dir.glob("*.json")):
+        json.loads(ex_json.read_text(encoding="utf-8"))
+        if "residency" in loaded and ex_json.name.startswith("arcane-studio"):
+            loaded["residency"].load_studio_config(ex_json)
+PY
 [[ -s "$UNP/serve/examples/tts_browser_demo.html" ]] || { echo "ERROR: missing serve/examples/tts_browser_demo.html" >&2; exit 1; }
 cmp -s "$INK_DRAFT_VOCAB" "$UNP/share/dsp-vocab-freq.txt" || { echo "ERROR: share/dsp-vocab-freq.txt missing or differs" >&2; exit 1; }
 python3 "$UNP/serve/universal_server.py" --help >/dev/null
@@ -531,6 +637,7 @@ for opt_lib in libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0; d
 done
 [[ -f "$UNP/bin/tokhelper" ]] && check_bins+=("$UNP/bin/tokhelper")
 [[ -f "$UNP/bin/arcane_tokenizer" ]] && check_bins+=("$UNP/bin/arcane_tokenizer")
+[[ -f "$UNP/bin/arcane-voice" ]] && check_bins+=("$UNP/bin/arcane-voice")
 if [[ -d "$UNP/bin/packs" ]]; then
   for so in "$UNP"/bin/packs/*.so; do
     [[ -f "$so" ]] && check_bins+=("$so")
@@ -552,6 +659,9 @@ for b in "${check_bins[@]}"; do
 done
 env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$UNP/lib" "$UNP/bin/arcane" --help >/dev/null
 env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$UNP/lib" "$UNP/bin/b70_engine" --help >/dev/null
+if [[ -f "$UNP/bin/arcane-voice" ]]; then
+  env -i PATH=/usr/bin:/bin "$UNP/bin/arcane-voice" --help >/dev/null
+fi
 ls -lh "$TARBALL" "$OUT_DIR/manifest.json" "$OUT_DIR/SHA256SUMS.txt"
 cat "$OUT_DIR/SHA256SUMS.txt"
 echo "==> Unified single-binary zero-oneAPI Arcane verification PASSED cleanly!"

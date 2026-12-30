@@ -1,0 +1,896 @@
+{
+  "issue": 649,
+  "verdict": "HOLD",
+  "zero_download": true,
+  "host": "steve-TURIND8-2L2T",
+  "repo_head": "75128f509e",
+  "timestamp_utc": "2026-12-30T05:56:00Z",
+  "provenance": {
+    "tencent_repo": "tencent/Hy4.1-flash",
+    "tencent_revision": "e08355106a4203e212bc512c809912a28d2509ff",
+    "config_json_bytes": 11257,
+    "config_json_sha256": "ea28c5a4cd67012f4d5ba4a23f0fe6f7b7032eed2cc5c7cc700bbe721a3abb6f",
+    "license_bytes": 13942,
+    "license_sha256": "52755a6786f2f4b83b48cd7246aa9e34f7aac98563e4e60808ab02390799fdbd",
+    "tencent_safetensors_total_bytes": 440543537698,
+    "bline_hub_repo": "nxtlvltech/Tencent-Hy4.1-Flash-B-Line",
+    "bline_hub_revision": "3f1bd9388010dec898bc439dddc404e0a8368233",
+    "bline_hub_gated": false,
+    "bline_config_json_bytes": 16438,
+    "bline_config_delta_note": "B-Line config.json is 16,438 B vs Tencent 11,257 B; uninspected delta to verify before any download."
+  },
+  "host_measurements": {
+    "ram_total_bytes": 16303828992,
+    "ram_total_gib": 15.184,
+    "ram_available_bytes": 3721957376,
+    "ram_available_gib": 3.466,
+    "swap_total_gib": 36.0,
+    "swap_used_gib": 13.443,
+    "disks": {
+      "/mnt/fast-ai": {
+        "device": "nvme0n1p1",
+        "model": "Samsung SSD 9100 PRO 1TB",
+        "rota": 0,
+        "avail_gib": 109.0
+      },
+      "/": {
+        "device": "nvme1n1p2",
+        "model": "Samsung SSD 960 EVO 500GB",
+        "rota": 0,
+        "avail_gib": 101.0
+      },
+      "/media/steve/3TB GREEN HDD": {
+        "device": "sda1",
+        "model": "WDC WD30EFRX-68EUZN0",
+        "rota": 1,
+        "avail_gib": 118.0
+      },
+      "/media/steve/extended-ssd": {
+        "device": "sdc1",
+        "model": "KINGSTON SKC6002048G",
+        "rota": 0,
+        "avail_gib": 27.0
+      }
+    },
+    "unmounted_devices": [
+      "sdb (EX400U 3.6T USB SSD)"
+    ]
+  },
+  "geometry": {
+    "architectures": [
+      "HYV4FlashForConditionalGeneration"
+    ],
+    "model_type": "hy_v4_flash",
+    "hidden_size": 3072,
+    "num_hidden_layers": 42,
+    "vocab_size": 120832,
+    "max_position_embeddings": 1048576,
+    "dsa_mla_layers": [
+      0,
+      1,
+      5,
+      9,
+      13,
+      17,
+      21,
+      25,
+      29,
+      33,
+      37,
+      41
+    ],
+    "swa_512_layers": [
+      2,
+      3,
+      4,
+      6,
+      7,
+      8,
+      10,
+      11,
+      12,
+      14,
+      15,
+      16,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      26,
+      27,
+      28,
+      30,
+      31,
+      32,
+      34,
+      35,
+      36,
+      38,
+      39,
+      40
+    ],
+    "sliding_window": 512,
+    "q_lora_rank": 1024,
+    "kv_lora_rank": 512,
+    "qk_nope_head_dim": 192,
+    "qk_rope_head_dim": 64,
+    "v_head_dim": 256,
+    "num_attention_heads": 32,
+    "swa_num_attention_heads": 64,
+    "mrope_section": [
+      12,
+      10,
+      10
+    ],
+    "n_routed_experts": 512,
+    "num_experts_per_tok": 16,
+    "n_shared_experts": 1,
+    "moe_intermediate_size": 1536,
+    "dense_layer_0_intermediate_size": 13824,
+    "hc_mult": 4,
+    "enable_ihc": true,
+    "compressed_indexer_compress_ratio": 4,
+    "compressed_indexer_group_topk": 512,
+    "compressed_indexer_candidate_topk": 2048,
+    "compressed_indexer_head_dim": 128,
+    "engram_layer_ids_1based_config": [
+      2,
+      12,
+      22,
+      32
+    ],
+    "engram_layer_ids_note": "config.json uses 1-based [2,12,22,32]; README/B-Line label 0-based [1,11,21,31]",
+    "engram_rows_per_layer": {
+      "2": 164994380,
+      "12": 164999008,
+      "22": 165004086,
+      "32": 165008942
+    },
+    "engram_total_rows": 660006416,
+    "engram_total_params": 63360615936,
+    "engram_raw_bf16_gib": 118.018,
+    "engram_raw_fp8_gib": 59.009,
+    "vision_layers": 27,
+    "vision_hidden_size": 1152,
+    "dfly_num_hidden_layers": 5,
+    "dfly_target_kv_layers": [
+      25,
+      29,
+      33,
+      37,
+      41
+    ],
+    "dfly_target_index_layer": [
+      25,
+      29,
+      33,
+      37,
+      41
+    ],
+    "dfly_block_size": 8,
+    "dfly_logit_correction_rank": 128,
+    "dfly_logit_correction_num_slots": 7
+  },
+  "license": {
+    "name": "Tencent Hy License 1.0",
+    "is_apache_2_0": false,
+    "arcane_classification": "non-OSS / commercial-restricted",
+    "maas_revenue_threshold_usd_12m": 50000000,
+    "maas_mau_threshold_monthly": 100000000,
+    "viral_section_10_passthrough": true,
+    "engine_separability_clause": "Section 1 excludes separable engines that merely link/bind by name; quantized/pruned/modified weights are Derivative Works."
+  },
+  "kv_cache_fp16_per_rank": {
+    "dsa_mla_bytes_per_token": 13824,
+    "compressed_indexer_fp16_bytes_per_token": 768,
+    "compressed_indexer_tail_bytes": 49152,
+    "swa_512_mla_ring_bytes": 17694720,
+    "swa_512_32h_unabsorbed_bytes": 503316480,
+    "swa_512_64h_unabsorbed_bytes": 1006632960,
+    "contexts": {
+      "4096": {
+        "primary_mla_idxf16_swamla_gib": 0.0722,
+        "swa_32h_unabsorbed_gib": 0.5245,
+        "swa_64h_unabsorbed_gib": 0.9932
+      },
+      "65536": {
+        "primary_mla_idxf16_swamla_gib": 0.9072,
+        "swa_32h_unabsorbed_gib": 1.3594,
+        "swa_64h_unabsorbed_gib": 1.8282
+      },
+      "131072": {
+        "primary_mla_idxf16_swamla_gib": 1.7978,
+        "swa_32h_unabsorbed_gib": 2.25,
+        "swa_64h_unabsorbed_gib": 2.7188
+      },
+      "1048576": {
+        "primary_mla_idxf16_swamla_gib": 14.2665,
+        "swa_32h_unabsorbed_gib": 14.7188,
+        "swa_64h_unabsorbed_gib": 15.1875
+      }
+    }
+  },
+  "per_rank_headroom_32gib_card": [
+    {
+      "pack": "bline_2xB60_IQ2XXS_Mix",
+      "weights_excl_engram_gib": 45.981,
+      "tp": 2,
+      "weights_per_rank_gib": 22.991,
+      "headroom_nodfly_4096_gib": 8.937,
+      "headroom_dfly_4096_gib": 7.747,
+      "headroom_nodfly_65536_gib": 8.102,
+      "headroom_dfly_65536_gib": 6.912,
+      "headroom_nodfly_131072_gib": 7.212,
+      "headroom_dfly_131072_gib": 6.022,
+      "headroom_dfly_swa64_131072_gib": 5.101,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_2xB60_IQ2XXS_Mix",
+      "weights_excl_engram_gib": 45.981,
+      "tp": 3,
+      "weights_per_rank_gib": 15.327,
+      "headroom_nodfly_4096_gib": 16.601,
+      "headroom_dfly_4096_gib": 15.411,
+      "headroom_nodfly_65536_gib": 15.766,
+      "headroom_dfly_65536_gib": 14.576,
+      "headroom_nodfly_131072_gib": 14.875,
+      "headroom_dfly_131072_gib": 13.685,
+      "headroom_dfly_swa64_131072_gib": 12.764,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_2xB60_IQ2XXS_Mix",
+      "weights_excl_engram_gib": 45.981,
+      "tp": 4,
+      "weights_per_rank_gib": 11.495,
+      "headroom_nodfly_4096_gib": 20.433,
+      "headroom_dfly_4096_gib": 19.243,
+      "headroom_nodfly_65536_gib": 19.598,
+      "headroom_dfly_65536_gib": 18.408,
+      "headroom_nodfly_131072_gib": 18.707,
+      "headroom_dfly_131072_gib": 17.517,
+      "headroom_dfly_swa64_131072_gib": 16.596,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_2xB60_IQ2XXS_Mix",
+      "weights_excl_engram_gib": 45.981,
+      "tp": 6,
+      "weights_per_rank_gib": 7.663,
+      "headroom_nodfly_4096_gib": 24.264,
+      "headroom_dfly_4096_gib": 23.074,
+      "headroom_nodfly_65536_gib": 23.429,
+      "headroom_dfly_65536_gib": 22.239,
+      "headroom_nodfly_131072_gib": 22.539,
+      "headroom_dfly_131072_gib": 21.349,
+      "headroom_dfly_swa64_131072_gib": 20.428,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_2xB70_IQ2S_Mix",
+      "weights_excl_engram_gib": 57.565,
+      "tp": 2,
+      "weights_per_rank_gib": 28.782,
+      "headroom_nodfly_4096_gib": 3.145,
+      "headroom_dfly_4096_gib": 1.955,
+      "headroom_nodfly_65536_gib": 2.31,
+      "headroom_dfly_65536_gib": 1.12,
+      "headroom_nodfly_131072_gib": 1.42,
+      "headroom_dfly_131072_gib": 0.23,
+      "headroom_dfly_swa64_131072_gib": -0.691,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "bline_2xB70_IQ2S_Mix",
+      "weights_excl_engram_gib": 57.565,
+      "tp": 3,
+      "weights_per_rank_gib": 19.188,
+      "headroom_nodfly_4096_gib": 12.739,
+      "headroom_dfly_4096_gib": 11.549,
+      "headroom_nodfly_65536_gib": 11.905,
+      "headroom_dfly_65536_gib": 10.715,
+      "headroom_nodfly_131072_gib": 11.014,
+      "headroom_dfly_131072_gib": 9.824,
+      "headroom_dfly_swa64_131072_gib": 8.903,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_2xB70_IQ2S_Mix",
+      "weights_excl_engram_gib": 57.565,
+      "tp": 4,
+      "weights_per_rank_gib": 14.391,
+      "headroom_nodfly_4096_gib": 17.537,
+      "headroom_dfly_4096_gib": 16.347,
+      "headroom_nodfly_65536_gib": 16.702,
+      "headroom_dfly_65536_gib": 15.512,
+      "headroom_nodfly_131072_gib": 15.811,
+      "headroom_dfly_131072_gib": 14.621,
+      "headroom_dfly_swa64_131072_gib": 13.7,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_2xB70_IQ2S_Mix",
+      "weights_excl_engram_gib": 57.565,
+      "tp": 6,
+      "weights_per_rank_gib": 9.594,
+      "headroom_nodfly_4096_gib": 22.334,
+      "headroom_dfly_4096_gib": 21.144,
+      "headroom_nodfly_65536_gib": 21.499,
+      "headroom_dfly_65536_gib": 20.309,
+      "headroom_nodfly_131072_gib": 20.608,
+      "headroom_dfly_131072_gib": 19.418,
+      "headroom_dfly_swa64_131072_gib": 18.497,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_3xB70_IQ3S_Flagship",
+      "weights_excl_engram_gib": 71.153,
+      "tp": 2,
+      "weights_per_rank_gib": 35.577,
+      "headroom_nodfly_4096_gib": -3.649,
+      "headroom_dfly_4096_gib": -4.839,
+      "headroom_nodfly_65536_gib": -4.484,
+      "headroom_dfly_65536_gib": -5.674,
+      "headroom_nodfly_131072_gib": -5.374,
+      "headroom_dfly_131072_gib": -6.564,
+      "headroom_dfly_swa64_131072_gib": -7.485,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "bline_3xB70_IQ3S_Flagship",
+      "weights_excl_engram_gib": 71.153,
+      "tp": 3,
+      "weights_per_rank_gib": 23.718,
+      "headroom_nodfly_4096_gib": 8.21,
+      "headroom_dfly_4096_gib": 7.02,
+      "headroom_nodfly_65536_gib": 7.375,
+      "headroom_dfly_65536_gib": 6.185,
+      "headroom_nodfly_131072_gib": 6.485,
+      "headroom_dfly_131072_gib": 5.295,
+      "headroom_dfly_swa64_131072_gib": 4.374,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_3xB70_IQ3S_Flagship",
+      "weights_excl_engram_gib": 71.153,
+      "tp": 4,
+      "weights_per_rank_gib": 17.788,
+      "headroom_nodfly_4096_gib": 14.14,
+      "headroom_dfly_4096_gib": 12.95,
+      "headroom_nodfly_65536_gib": 13.305,
+      "headroom_dfly_65536_gib": 12.115,
+      "headroom_nodfly_131072_gib": 12.414,
+      "headroom_dfly_131072_gib": 11.224,
+      "headroom_dfly_swa64_131072_gib": 10.303,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_3xB70_IQ3S_Flagship",
+      "weights_excl_engram_gib": 71.153,
+      "tp": 6,
+      "weights_per_rank_gib": 11.859,
+      "headroom_nodfly_4096_gib": 20.069,
+      "headroom_dfly_4096_gib": 18.879,
+      "headroom_nodfly_65536_gib": 19.234,
+      "headroom_dfly_65536_gib": 18.044,
+      "headroom_nodfly_131072_gib": 18.343,
+      "headroom_dfly_131072_gib": 17.153,
+      "headroom_dfly_swa64_131072_gib": 16.232,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_INT4_Main",
+      "weights_excl_engram_gib": 80.531,
+      "tp": 2,
+      "weights_per_rank_gib": 40.266,
+      "headroom_nodfly_4096_gib": -8.338,
+      "headroom_dfly_4096_gib": -9.528,
+      "headroom_nodfly_65536_gib": -9.173,
+      "headroom_dfly_65536_gib": -10.363,
+      "headroom_nodfly_131072_gib": -10.063,
+      "headroom_dfly_131072_gib": -11.253,
+      "headroom_dfly_swa64_131072_gib": -12.174,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "bline_INT4_Main",
+      "weights_excl_engram_gib": 80.531,
+      "tp": 3,
+      "weights_per_rank_gib": 26.844,
+      "headroom_nodfly_4096_gib": 5.084,
+      "headroom_dfly_4096_gib": 3.894,
+      "headroom_nodfly_65536_gib": 4.249,
+      "headroom_dfly_65536_gib": 3.059,
+      "headroom_nodfly_131072_gib": 3.359,
+      "headroom_dfly_131072_gib": 2.169,
+      "headroom_dfly_swa64_131072_gib": 1.248,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_INT4_Main",
+      "weights_excl_engram_gib": 80.531,
+      "tp": 4,
+      "weights_per_rank_gib": 20.133,
+      "headroom_nodfly_4096_gib": 11.795,
+      "headroom_dfly_4096_gib": 10.605,
+      "headroom_nodfly_65536_gib": 10.96,
+      "headroom_dfly_65536_gib": 9.77,
+      "headroom_nodfly_131072_gib": 10.069,
+      "headroom_dfly_131072_gib": 8.879,
+      "headroom_dfly_swa64_131072_gib": 7.958,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "bline_INT4_Main",
+      "weights_excl_engram_gib": 80.531,
+      "tp": 6,
+      "weights_per_rank_gib": 13.422,
+      "headroom_nodfly_4096_gib": 18.506,
+      "headroom_dfly_4096_gib": 17.316,
+      "headroom_nodfly_65536_gib": 17.671,
+      "headroom_dfly_65536_gib": 16.481,
+      "headroom_nodfly_131072_gib": 16.78,
+      "headroom_dfly_131072_gib": 15.59,
+      "headroom_dfly_swa64_131072_gib": 14.669,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_IQ2_CH_shard1",
+      "weights_excl_engram_gib": 58.428,
+      "tp": 2,
+      "weights_per_rank_gib": 29.214,
+      "headroom_nodfly_4096_gib": 2.714,
+      "headroom_dfly_4096_gib": 1.524,
+      "headroom_nodfly_65536_gib": 1.879,
+      "headroom_dfly_65536_gib": 0.689,
+      "headroom_nodfly_131072_gib": 0.988,
+      "headroom_dfly_131072_gib": -0.202,
+      "headroom_dfly_swa64_131072_gib": -1.123,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "angelslim_IQ2_CH_shard1",
+      "weights_excl_engram_gib": 58.428,
+      "tp": 3,
+      "weights_per_rank_gib": 19.476,
+      "headroom_nodfly_4096_gib": 12.452,
+      "headroom_dfly_4096_gib": 11.262,
+      "headroom_nodfly_65536_gib": 11.617,
+      "headroom_dfly_65536_gib": 10.427,
+      "headroom_nodfly_131072_gib": 10.726,
+      "headroom_dfly_131072_gib": 9.536,
+      "headroom_dfly_swa64_131072_gib": 8.615,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_IQ2_CH_shard1",
+      "weights_excl_engram_gib": 58.428,
+      "tp": 4,
+      "weights_per_rank_gib": 14.607,
+      "headroom_nodfly_4096_gib": 17.321,
+      "headroom_dfly_4096_gib": 16.131,
+      "headroom_nodfly_65536_gib": 16.486,
+      "headroom_dfly_65536_gib": 15.296,
+      "headroom_nodfly_131072_gib": 15.595,
+      "headroom_dfly_131072_gib": 14.405,
+      "headroom_dfly_swa64_131072_gib": 13.484,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_IQ2_CH_shard1",
+      "weights_excl_engram_gib": 58.428,
+      "tp": 6,
+      "weights_per_rank_gib": 9.738,
+      "headroom_nodfly_4096_gib": 22.19,
+      "headroom_dfly_4096_gib": 21.0,
+      "headroom_nodfly_65536_gib": 21.355,
+      "headroom_dfly_65536_gib": 20.165,
+      "headroom_nodfly_131072_gib": 20.464,
+      "headroom_dfly_131072_gib": 19.274,
+      "headroom_dfly_swa64_131072_gib": 18.353,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_IQ2_AH_shard1",
+      "weights_excl_engram_gib": 66.716,
+      "tp": 2,
+      "weights_per_rank_gib": 33.358,
+      "headroom_nodfly_4096_gib": -1.43,
+      "headroom_dfly_4096_gib": -2.62,
+      "headroom_nodfly_65536_gib": -2.265,
+      "headroom_dfly_65536_gib": -3.455,
+      "headroom_nodfly_131072_gib": -3.156,
+      "headroom_dfly_131072_gib": -4.346,
+      "headroom_dfly_swa64_131072_gib": -5.267,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "angelslim_IQ2_AH_shard1",
+      "weights_excl_engram_gib": 66.716,
+      "tp": 3,
+      "weights_per_rank_gib": 22.239,
+      "headroom_nodfly_4096_gib": 9.689,
+      "headroom_dfly_4096_gib": 8.499,
+      "headroom_nodfly_65536_gib": 8.854,
+      "headroom_dfly_65536_gib": 7.664,
+      "headroom_nodfly_131072_gib": 7.964,
+      "headroom_dfly_131072_gib": 6.774,
+      "headroom_dfly_swa64_131072_gib": 5.853,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_IQ2_AH_shard1",
+      "weights_excl_engram_gib": 66.716,
+      "tp": 4,
+      "weights_per_rank_gib": 16.679,
+      "headroom_nodfly_4096_gib": 15.249,
+      "headroom_dfly_4096_gib": 14.059,
+      "headroom_nodfly_65536_gib": 14.414,
+      "headroom_dfly_65536_gib": 13.224,
+      "headroom_nodfly_131072_gib": 13.523,
+      "headroom_dfly_131072_gib": 12.333,
+      "headroom_dfly_swa64_131072_gib": 11.412,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_IQ2_AH_shard1",
+      "weights_excl_engram_gib": 66.716,
+      "tp": 6,
+      "weights_per_rank_gib": 11.119,
+      "headroom_nodfly_4096_gib": 20.808,
+      "headroom_dfly_4096_gib": 19.618,
+      "headroom_nodfly_65536_gib": 19.974,
+      "headroom_dfly_65536_gib": 18.784,
+      "headroom_nodfly_131072_gib": 19.083,
+      "headroom_dfly_131072_gib": 17.893,
+      "headroom_dfly_swa64_131072_gib": 16.972,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_Q3_K_shard1",
+      "weights_excl_engram_gib": 85.691,
+      "tp": 2,
+      "weights_per_rank_gib": 42.846,
+      "headroom_nodfly_4096_gib": -10.918,
+      "headroom_dfly_4096_gib": -12.108,
+      "headroom_nodfly_65536_gib": -11.753,
+      "headroom_dfly_65536_gib": -12.943,
+      "headroom_nodfly_131072_gib": -12.643,
+      "headroom_dfly_131072_gib": -13.833,
+      "headroom_dfly_swa64_131072_gib": -14.754,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "angelslim_Q3_K_shard1",
+      "weights_excl_engram_gib": 85.691,
+      "tp": 3,
+      "weights_per_rank_gib": 28.564,
+      "headroom_nodfly_4096_gib": 3.364,
+      "headroom_dfly_4096_gib": 2.174,
+      "headroom_nodfly_65536_gib": 2.529,
+      "headroom_dfly_65536_gib": 1.339,
+      "headroom_nodfly_131072_gib": 1.639,
+      "headroom_dfly_131072_gib": 0.449,
+      "headroom_dfly_swa64_131072_gib": -0.472,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "angelslim_Q3_K_shard1",
+      "weights_excl_engram_gib": 85.691,
+      "tp": 4,
+      "weights_per_rank_gib": 21.423,
+      "headroom_nodfly_4096_gib": 10.505,
+      "headroom_dfly_4096_gib": 9.315,
+      "headroom_nodfly_65536_gib": 9.67,
+      "headroom_dfly_65536_gib": 8.48,
+      "headroom_nodfly_131072_gib": 8.779,
+      "headroom_dfly_131072_gib": 7.589,
+      "headroom_dfly_swa64_131072_gib": 6.668,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_Q3_K_shard1",
+      "weights_excl_engram_gib": 85.691,
+      "tp": 6,
+      "weights_per_rank_gib": 14.282,
+      "headroom_nodfly_4096_gib": 17.646,
+      "headroom_dfly_4096_gib": 16.456,
+      "headroom_nodfly_65536_gib": 16.811,
+      "headroom_dfly_65536_gib": 15.621,
+      "headroom_nodfly_131072_gib": 15.92,
+      "headroom_dfly_131072_gib": 14.73,
+      "headroom_dfly_swa64_131072_gib": 13.809,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_Q4_K_M_shard1",
+      "weights_excl_engram_gib": 97.776,
+      "tp": 2,
+      "weights_per_rank_gib": 48.888,
+      "headroom_nodfly_4096_gib": -16.96,
+      "headroom_dfly_4096_gib": -18.15,
+      "headroom_nodfly_65536_gib": -17.795,
+      "headroom_dfly_65536_gib": -18.985,
+      "headroom_nodfly_131072_gib": -18.686,
+      "headroom_dfly_131072_gib": -19.876,
+      "headroom_dfly_swa64_131072_gib": -20.797,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "angelslim_Q4_K_M_shard1",
+      "weights_excl_engram_gib": 97.776,
+      "tp": 3,
+      "weights_per_rank_gib": 32.592,
+      "headroom_nodfly_4096_gib": -0.664,
+      "headroom_dfly_4096_gib": -1.854,
+      "headroom_nodfly_65536_gib": -1.499,
+      "headroom_dfly_65536_gib": -2.689,
+      "headroom_nodfly_131072_gib": -2.39,
+      "headroom_dfly_131072_gib": -3.58,
+      "headroom_dfly_swa64_131072_gib": -4.501,
+      "passes_2gib_reserve_128k_dfly": false
+    },
+    {
+      "pack": "angelslim_Q4_K_M_shard1",
+      "weights_excl_engram_gib": 97.776,
+      "tp": 4,
+      "weights_per_rank_gib": 24.444,
+      "headroom_nodfly_4096_gib": 7.484,
+      "headroom_dfly_4096_gib": 6.294,
+      "headroom_nodfly_65536_gib": 6.649,
+      "headroom_dfly_65536_gib": 5.459,
+      "headroom_nodfly_131072_gib": 5.758,
+      "headroom_dfly_131072_gib": 4.568,
+      "headroom_dfly_swa64_131072_gib": 3.647,
+      "passes_2gib_reserve_128k_dfly": true
+    },
+    {
+      "pack": "angelslim_Q4_K_M_shard1",
+      "weights_excl_engram_gib": 97.776,
+      "tp": 6,
+      "weights_per_rank_gib": 16.296,
+      "headroom_nodfly_4096_gib": 15.632,
+      "headroom_dfly_4096_gib": 14.442,
+      "headroom_nodfly_65536_gib": 14.797,
+      "headroom_dfly_65536_gib": 13.607,
+      "headroom_nodfly_131072_gib": 13.906,
+      "headroom_dfly_131072_gib": 12.716,
+      "headroom_dfly_swa64_131072_gib": 11.795,
+      "passes_2gib_reserve_128k_dfly": true
+    }
+  ],
+  "engram_io_and_ram": {
+    "bline_pread_min_ram_gib": 16,
+    "bline_mmap_min_ram_gib": 80,
+    "bline_1xb70_hybrid_min_ram_gib": 64,
+    "turind8_ram_total_gib": 15.184,
+    "turind8_passes_bline_pread_ram_floor": false,
+    "lookups_per_token": 64,
+    "buffered_4k_amp_kib_per_token": 256,
+    "decode_iops_at_20_40_50_75_tps": [
+      1280,
+      2560,
+      3200,
+      4800
+    ],
+    "usb_hdd_max_decode_tps_est": 1.56,
+    "nvme_iops_sufficient": true,
+    "engram_fp8_dir": {
+      "files": 10,
+      "bytes": 66002580391,
+      "gib": 61.47
+    },
+    "engram_nf4_dir": {
+      "files": 10,
+      "bytes": 35642285249,
+      "gib": 33.194
+    }
+  },
+  "disk_fit": [
+    {
+      "pack": "2xB60-IQ2XXS-Mix + Engram-FP8 + DFly2.1",
+      "total_gib": 108.641,
+      "engram_type": "Engram-FP8",
+      "margin_fast_ai_109gib": 0.359,
+      "margin_root_101gib": -7.641,
+      "split_fast_ai_engram_left_gib": 47.53,
+      "split_root_main_left_gib": 53.829
+    },
+    {
+      "pack": "2xB70-IQ2S-Mix + Engram-FP8 + DFly2.1",
+      "total_gib": 120.225,
+      "engram_type": "Engram-FP8",
+      "margin_fast_ai_109gib": -11.225,
+      "margin_root_101gib": -19.225,
+      "split_fast_ai_engram_left_gib": 47.53,
+      "split_root_main_left_gib": 42.245
+    },
+    {
+      "pack": "3xB70-IQ3S-Flagship + Engram-FP8 + DFly2.1",
+      "total_gib": 133.813,
+      "engram_type": "Engram-FP8",
+      "margin_fast_ai_109gib": -24.813,
+      "margin_root_101gib": -32.813,
+      "split_fast_ai_engram_left_gib": 47.53,
+      "split_root_main_left_gib": 28.657
+    },
+    {
+      "pack": "INT4-Main + Engram-FP8 + DFly2.1",
+      "total_gib": 143.191,
+      "engram_type": "Engram-FP8",
+      "margin_fast_ai_109gib": -34.191,
+      "margin_root_101gib": -42.191,
+      "split_fast_ai_engram_left_gib": 47.53,
+      "split_root_main_left_gib": 19.279
+    },
+    {
+      "pack": "2xB70-IQ2S-Mix + Engram-NF4-G32 + DFly2.1",
+      "total_gib": 91.949,
+      "engram_type": "Engram-NF4-G32",
+      "margin_fast_ai_109gib": 17.051,
+      "margin_root_101gib": 9.051,
+      "split_fast_ai_engram_left_gib": 75.806,
+      "split_root_main_left_gib": 42.245
+    },
+    {
+      "pack": "3xB70-IQ3S-Flagship + Engram-NF4-G32 + DFly2.1",
+      "total_gib": 105.537,
+      "engram_type": "Engram-NF4-G32",
+      "margin_fast_ai_109gib": 3.463,
+      "margin_root_101gib": -4.537,
+      "split_fast_ai_engram_left_gib": 75.806,
+      "split_root_main_left_gib": 28.657
+    },
+    {
+      "pack": "INT4-Main + Engram-NF4-G32 + DFly2.1",
+      "total_gib": 114.915,
+      "engram_type": "Engram-NF4-G32",
+      "margin_fast_ai_109gib": -5.915,
+      "margin_root_101gib": -13.915,
+      "split_fast_ai_engram_left_gib": 75.806,
+      "split_root_main_left_gib": 19.279
+    },
+    {
+      "pack": "AngelSlim IQ2_CH (2 shards)",
+      "total_gib": 117.437,
+      "engram_type": "shard2",
+      "margin_fast_ai_109gib": -8.437,
+      "margin_root_101gib": -16.437,
+      "split_fast_ai_engram_left_gib": 49.991,
+      "split_root_main_left_gib": 42.572
+    },
+    {
+      "pack": "AngelSlim IQ2_AH (2 shards)",
+      "total_gib": 125.725,
+      "engram_type": "shard2",
+      "margin_fast_ai_109gib": -16.725,
+      "margin_root_101gib": -24.725,
+      "split_fast_ai_engram_left_gib": 49.991,
+      "split_root_main_left_gib": 34.284
+    },
+    {
+      "pack": "AngelSlim Q3_K (2 shards)",
+      "total_gib": 144.7,
+      "engram_type": "shard2",
+      "margin_fast_ai_109gib": -35.7,
+      "margin_root_101gib": -43.7,
+      "split_fast_ai_engram_left_gib": 49.991,
+      "split_root_main_left_gib": 15.309
+    },
+    {
+      "pack": "AngelSlim Q4_K_M (2 shards)",
+      "total_gib": 156.785,
+      "engram_type": "shard2",
+      "margin_fast_ai_109gib": -47.785,
+      "margin_root_101gib": -55.785,
+      "split_fast_ai_engram_left_gib": 49.991,
+      "split_root_main_left_gib": 3.224
+    }
+  ],
+  "bline_pack_sizes": {
+    "2xB60-48GB-IQ2XXS-Mix": {
+      "files": 54,
+      "bytes": 49371698191,
+      "gib": 45.981
+    },
+    "2xB70-64GB-IQ2S-Mix": {
+      "files": 54,
+      "bytes": 61809906496,
+      "gib": 57.565
+    },
+    "3xB70-96GB-IQ3S-Flagship": {
+      "files": 54,
+      "bytes": 76399799692,
+      "gib": 71.153
+    },
+    "INT4-Main": {
+      "files": 53,
+      "bytes": 86469288485,
+      "gib": 80.531
+    },
+    "Engram-FP8": {
+      "files": 10,
+      "bytes": 66002580391,
+      "gib": 61.47
+    },
+    "Engram-NF4-G32": {
+      "files": 10,
+      "bytes": 35642285249,
+      "gib": 33.194
+    },
+    "DFly2.1": {
+      "files": 3,
+      "bytes": 1277729477,
+      "gib": 1.19
+    },
+    "DBlaze-V3": {
+      "files": 5,
+      "bytes": 1277744771,
+      "gib": 1.19
+    },
+    "Vision-Hy41": {
+      "files": 5,
+      "bytes": 933323725,
+      "gib": 0.869
+    },
+    "Vision-SigLIP2-Q8": {
+      "files": 3,
+      "bytes": 664785178,
+      "gib": 0.619
+    }
+  },
+  "upstream_llamacpp_verified_via_gh": [
+    {
+      "number": 32517,
+      "type": "pr",
+      "state": "closed",
+      "merged": false,
+      "title": "Model : add hy_v4_flash support"
+    },
+    {
+      "number": 33194,
+      "type": "pr",
+      "state": "closed",
+      "merged": false,
+      "title": "mtmd : vision support for hy_v4_flash (mmproj)"
+    },
+    {
+      "number": 35929,
+      "type": "pr",
+      "state": "open",
+      "merged": false,
+      "title": "speculative : add native DFly2 drafting for HY4 Flash"
+    },
+    {
+      "number": 35059,
+      "type": "issue",
+      "state": "open",
+      "title": "hy_v4_flash model load fails: per_layer_token_embd.weight (f8_e4m3) has no scale"
+    },
+    {
+      "number": 33876,
+      "type": "issue",
+      "state": "open",
+      "title": "Misc. bug: graph never reused with a unified KV cache and flash attention for K-only, DSA and MSA attention inputs"
+    }
+  ],
+  "stop_gates": {
+    "host_ram_io": "FAIL (15.18 GiB total / 3.47 GiB avail vs B-Line 16 GiB pread floor; 13.44 GiB swap in use; NVMe IOPS OK, USB HDD fails)",
+    "disk_fit_single_nvme": "FAIL (/mnt/fast-ai 109 GiB free overflows all full Engram-FP8 packs except IQ2XXS +0.36 GiB and all AngelSlim 2-shard sets)",
+    "disk_fit_split_nvme": "CONDITIONAL (fits on /mnt/fast-ai + / except AngelSlim Q4_K_M leaving 3.22 GiB on 101 GiB OS root)",
+    "fp16_kv_reserve_128k": "PASS on 3x/4x/6x B70 (except AngelSlim Q3_K/Q4_K_M on 3x); FAIL on 2x B70 IQ2S-Mix/IQ2_CH",
+    "license": "CONDITIONAL (Tencent Hy License 1.0, non-OSS commercial/MaaS gate)",
+    "runtime_reuse": "LOW (3 heavy net-new subsystems; zero drop-in deepseek41_graph.hpp reuse; missing F8_E4M3/INT4-g128 loaders)",
+    "llamacpp_route": "CONDITIONAL (#32517/#33194 closed unmerged, #35929 open, #35059/#33876 open \u2014 verify exact commit before relying on it)",
+    "dfly21_reuse": "NON_REUSABLE (target-specific to Hy4.1 layers [25,29,33,37,41]; does not replace DeepSeek DFly2/DSpark)"
+  },
+  "next_steps_if_revisited": [
+    "Re-evaluate only after DeepSeek-V4.1-Flash (#705 / Wave-75) and MiniCPM-o 5.5 Stage 4 priorities clear.",
+    "Free host RAM/swap and NVMe space (or validate O_DIRECT pread streaming under 15 GiB RAM ceiling without page-cache thrashing).",
+    "Diff B-Line config.json (16,438 B) vs Tencent config.json (11,257 B) and verify SHA256SUMS before any download.",
+    "Evaluate pinned llama.cpp SYCL route before investing in 3 net-new native Arcane subsystems."
+  ]
+}

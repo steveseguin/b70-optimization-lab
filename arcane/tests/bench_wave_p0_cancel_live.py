@@ -1187,9 +1187,9 @@ def _worker_pipe_spy(worker: server.EngineWorker):
             captured.append((ln, now_ns))
         return lines
 
-    def spy_guarded(data: bytes):
+    def spy_guarded(data: bytes, *args: Any, **kwargs: Any):
         wires.append(bytes(data))
-        return orig_guarded_write(data)
+        return orig_guarded_write(data, *args, **kwargs)
 
     def spy_write_cancel(data: bytes, timeout: float = 1.0):
         wires.append(bytes(data))

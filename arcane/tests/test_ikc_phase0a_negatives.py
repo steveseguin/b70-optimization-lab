@@ -26,7 +26,7 @@ class Fixtures(unittest.TestCase):
         if isinstance(data, bytes):
             path.write_bytes(data)
         else:
-            path.write_text(data if isinstance(data, str) else json.dumps(data))
+            path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8", newline="")
         return path
 
     def gate(self, *argv, **extra):

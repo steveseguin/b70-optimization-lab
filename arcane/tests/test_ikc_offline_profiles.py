@@ -502,15 +502,103 @@ class NvidiaOfflineProfileTests(unittest.TestCase):
         clean = b"Function k_gemm:\n  REG:32 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:364\n"
         dirty = b"Function k_gemm:\n  REG:64 STACK:16 SHARED:1024 LOCAL:0 CONSTANT[0]:364\n"
         local = b"Function k_gemm:\n  REG:64 STACK:0 SHARED:1024 LOCAL:32 CONSTANT[0]:364\n"
+        local16 = b"Function k_gemm:\n  REG:24 STACK:0 SHARED:0 LOCAL:16\n"
         incomplete = b"Function k_gemm:\n  REG:64\n"
-        self.assertEqual(self.mod.probe(clean)[0], 0)
-        self.assertEqual(self.mod.probe(dirty)[0], 0)
-        self.assertEqual(self.mod.probe(dirty)[1]["status"], "warn")
-        self.assertEqual(self.mod.probe(local)[0], 0)
-        self.assertEqual(self.mod.probe(local)[1]["status"], "warn")
+        # #775: cuobjdump resource-only logs have no spill-load/store counters; even STACK:0/LOCAL:0
+        # must leave per-kernel and aggregate spill_bytes null/unsupported rather than certifying 0.
+        code_c, row_c = self.mod.probe(clean)
+        self.assertEqual((code_c, row_c["status"]), (0, "pass"))
+        self.assertEqual(row_c["spill_bytes"], UNSUPPORTED_SPILL)
+        k_c = row_c["kernels"][0]
+        self.assertEqual((k_c["format"], k_c["registers"], k_c["stack_frame_bytes"]), ("cuobjdump", 32, 0))
+        self.assertEqual((k_c["cuobj_stack_bytes"], k_c["cuobj_local_bytes"]), (0, 0))
+        self.assertIsNone(k_c["spill_stores_bytes"])
+        self.assertIsNone(k_c["spill_loads_bytes"])
+        self.assertIsNone(k_c["spill_bytes"])
+
+        for blob, want_stack, want_cu_stack, want_cu_local in (
+            (dirty, 16, 16, 0),
+            (local, 32, 0, 32),
+            (local16, 16, 0, 16),
+        ):
+            code_w, row_w = self.mod.probe(blob)
+            self.assertEqual((code_w, row_w["status"]), (0, "warn"))
+            self.assertEqual(row_w["spill_bytes"], UNSUPPORTED_SPILL)
+            self.assertEqual(row_w["stack_frame_bytes"], want_stack)
+            k_w = row_w["kernels"][0]
+            self.assertEqual((k_w["cuobj_stack_bytes"], k_w["cuobj_local_bytes"]), (want_cu_stack, want_cu_local))
+            self.assertIsNone(k_w["spill_stores_bytes"])
+            self.assertIsNone(k_w["spill_loads_bytes"])
+            self.assertIsNone(k_w["spill_bytes"])
+
+        # Mixed ptxas clean (0 spill) + cuobjdump resource-only kernel must NOT certify aggregate 0.
+        mixed_clean = (FIXTURES / "ptxas_clean.log").read_bytes() + b"\n" + clean
+        code_mc, row_mc = self.mod.probe(mixed_clean)
+        self.assertEqual((code_mc, row_mc["status"]), (0, "pass"))
+        self.assertEqual(row_mc["kernel_count"], 2)
+        self.assertEqual(row_mc["spill_bytes"], UNSUPPORTED_SPILL)
+        self.assertEqual(row_mc["kernels"][0]["spill_bytes"], 0)
+        self.assertIsNone(row_mc["kernels"][1]["spill_bytes"])
+
+        # Mixed ptxas spilling + cuobjdump resource-only kernel still fails on observed spill.
+        mixed_spill = (FIXTURES / "ptxas_spill.log").read_bytes() + b"\n" + clean
+        code_ms, row_ms = self.mod.probe(mixed_spill)
+        self.assertEqual((code_ms, row_ms["status"]), (1, "fail"))
+        self.assertEqual(row_ms["spill_bytes"], {"value": None, "status": "fail"})
+
         self.assert_unsupported(*self.mod.probe(incomplete))
         err_log = (FIXTURES / "ptxas_clean.log").read_bytes() + b"ptxas error    : Out of memory\n"
         self.assertEqual(self.mod.probe(err_log)[0], 1)
+
+    def test_cuobjdump_compare_unknown_vs_known_zero_and_pyz_parity(self):
+        cuobj_zero = b"Function k_gemm:\n  REG:32 STACK:0 SHARED:0 LOCAL:0\n"
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            cu_log = work / "cuobj_zero.log"
+            cu_log.write_bytes(cuobj_zero)
+            p_ptx_clean = work / "ptx_clean.json"
+            p_ptx_spill = work / "ptx_spill.json"
+            p_cu_zero = work / "cu_zero.json"
+
+            for art, out_p, want in (
+                (FIXTURES / "ptxas_clean.log", p_ptx_clean, 0),
+                (FIXTURES / "ptxas_spill.log", p_ptx_spill, 1),
+                (cu_log, p_cu_zero, 0),
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = cli.main(["scan", str(art), "--profile", "nvidia-cuda", "--json"], root=ROOT)
+                self.assertEqual(code, want)
+                out_p.write_text(buf.getvalue(), encoding="utf-8")
+
+            self.assertEqual(json.loads(p_cu_zero.read_text())["spill_bytes"], UNSUPPORTED_SPILL)
+            self.assertEqual(json.loads(p_ptx_clean.read_text())["spill_bytes"], {"value": 0, "status": "pass"})
+
+            # Unknown vs known zero (both directions) and unknown vs unknown stay unsupported (exit 5).
+            for base_p, cand_p in ((p_ptx_clean, p_cu_zero), (p_cu_zero, p_ptx_clean), (p_cu_zero, p_cu_zero)):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = cli.main(["compare", str(base_p), str(cand_p), "--json"], root=ROOT)
+                self.assertEqual(code, 5, (base_p.name, cand_p.name, buf.getvalue()))
+                parsed = json.loads(buf.getvalue())
+                self.assertEqual((parsed["ok"], parsed["status"]), (False, "unsupported"))
+
+            # Unknown baseline vs actual ptxas spill still fails (exit 1).
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cli.main(["compare", str(p_cu_zero), str(p_ptx_spill), "--json"], root=ROOT)
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(buf.getvalue())["status"], "fail")
+
+            # Committed ikc/ikc.pyz parity check for #775 (must match rebuilt archive).
+            pyz = ROOT / "ikc/ikc.pyz"
+            self.assertTrue(pyz.is_file())
+            proc = run_py([sys.executable, "-I", "-S", str(pyz), "scan", str(cu_log),
+                           "--profile", "nvidia-cuda", "--json"], cwd=work)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pyz_out = json.loads(proc.stdout)
+            self.assertEqual(pyz_out["spill_bytes"], UNSUPPORTED_SPILL)
+            self.assertIsNone(pyz_out["kernels"][0]["spill_bytes"])
 
 
 class CliOfflineScanIntegrationTests(unittest.TestCase):
