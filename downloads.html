@@ -314,15 +314,14 @@
         </div>
       </div>
       <details class="cfg-info">
-        <summary>Server features &amp; memory estimates</summary>
-        <p>Use the <a href="#multimodal">current CLI and matching Arcane build</a> for media. Check the loaded worker at <code>GET /health</code>.</p>
+        <summary>What the server can do, and how we estimate memory</summary>
         <ul>
-          <li><strong>Vision.</strong> <span id="cfg-vision"></span></li>
-          <li><strong>Audio.</strong> Add <code>--audio-helper asr</code> to <code>b70 serve</code> for <code>POST /v1/audio/transcriptions</code>. The separate speech model needs its own memory.</li>
-          <li><strong>HostPrefixCache.</strong> <span id="cfg-cache"></span></li>
-          <li><strong>Structured Outputs.</strong> Omit <code>response_format</code> for regular chat. Constrained JSON requires a compatible worker. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/universal_server.py">Server checks</a></li>
+          <li><strong>Pictures and video.</strong> <span id="cfg-vision"></span></li>
+          <li><strong>Speech to text.</strong> Add <code>--audio-helper asr</code> to <code>b70 serve</code>, then send audio to <code>POST /v1/audio/transcriptions</code>. The speech model needs memory of its own.</li>
+          <li><strong>Repeated prompts.</strong> <span id="cfg-cache"></span></li>
+          <li><strong>JSON replies.</strong> Send <code>response_format</code> to get JSON. Not every model supports it, and <code>GET /health</code> shows what the one you loaded can do. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/universal_server.py">Server checks</a></li>
         </ul>
-        <p><strong>Estimated fit.</strong> <span id="cfg-basis"></span> We divide the model budget evenly across the cards in one copy. Each rank gets one 32 GiB card. The remainder is an upper estimate for KV before scratch space, uneven splits, replicated tensors, drafters and media. Actual free memory varies. <a href="#context">Context checks</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/cli/b70_cli/catalog.py">Model files</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">Supported layouts</a></p>
+        <p><strong>Memory estimate.</strong> <span id="cfg-basis"></span> We split the model evenly over your 32 GiB cards and count what is left as room for the chat. You will have a bit less, because drafts, pictures and working space also need memory. <a href="#context">Context checks</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/cli/b70_cli/catalog.py">Model files</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#supported-models">Supported layouts</a></p>
       </details>
     </div>
   </section>
@@ -408,7 +407,6 @@ b70 ps</pre>
           <h3 style="margin:10px 0 4px;">Chat, image, speech and video models for Intel Arc Pro B70</h3>
           <p style="margin:0;color:var(--muted);">For Ubuntu 24.04 or newer. Holds the chat and image engine, both video programs, the API server and the Intel libraries.</p>
           <p style="margin:10px 0 0;color:var(--muted);"><strong>New in v2.10:</strong> all of <a href="minicpm-o.html">MiniCPM-o 5.5</a> runs on one card. It chats, looks at pictures, listens and speaks. NemoChonk’s writing was <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave10.md">14% faster</a> on a long prompt, with the same words. The API server also stops replies more reliably.</p>
-          <p style="margin:10px 0 0;color:var(--muted);">To share cards, run <code>serve/universal_server.py --studio-config</code> with a settings file (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/examples/arcane-studio.example.json">example, JSON</a>). <code>b70</code> can’t do this yet. Idle models now <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/host-ram-voice-triage-wave-b1.md">give back leftover card memory</a> when another one needs it. Live voice chat through this API server needs a separate voice server that is not in this download.</p>
         </div>
       </div>
 
@@ -428,6 +426,10 @@ sha=d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8
 printf '%s  %s\n' "$sha" "$file" | sha256sum -c - &amp;&amp; tar -xzf "$file"</pre>
       </div>
       <p>Already have <code>b70</code>? Run the install command again, then <code>b70 pull --engine-only</code>, to move to v2.10.</p>
+      <details id="several-models">
+        <summary>Run several models on the same cards</summary>
+        <p>From the unpacked folder, run <code>serve/universal_server.py --studio-config</code> with a settings file (<a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/serve/examples/arcane-studio.example.json">example, JSON</a>). The server loads each model when it is needed, and idle ones <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/host-ram-voice-triage-wave-b1.md">give back card memory</a> when another needs it. <code>b70</code> can’t do this yet. Live voice chat also needs a separate voice server that is not in this download.</p>
+      </details>
     </div>
 
     <h3 id="native-video">Make a video</h3>
@@ -613,6 +615,24 @@ b70 ui</pre>
             <td><strong>129.3</strong></td><td>200.0</td><td>254.5</td>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">Four prompts, Dec 21</a></td>
           </tr>
+          <tr>
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K, no draft</small></th>
+            <td>1×</td><td>754 / 1,828<br><small>8K prompt</small></td>
+            <td><strong>34.0</strong></td><td>36.5</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-593-realtask-tp1-tp2-tp4-turind8.md">One 8K prompt, Dec 30</a></td>
+          </tr>
+          <tr>
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K, no draft</small></th>
+            <td>2×</td><td>1,147 / 2,629<br><small>8K prompt</small></td>
+            <td><strong>55.4</strong></td><td>57.7</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-593-realtask-tp1-tp2-tp4-turind8.md">One 8K prompt, Dec 30</a></td>
+          </tr>
+          <tr>
+            <th scope="row">Muse Glimmer 1.5 30B<br><small>INT4 Q4_K, no draft</small></th>
+            <td>4×</td><td>1,145 / 1,956<br><small>8K prompt</small></td>
+            <td><strong>74.7</strong></td><td>81.8</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-593-realtask-tp1-tp2-tp4-turind8.md">One 8K prompt, Dec 30</a></td>
+          </tr>
           <tr data-speed="deepseek-6">
             <th scope="row">DeepSeek V4.1 Flash 1214<br><small>UD-IQ2_XXS + DSpark</small></th>
             <td>6×</td><td>645.8 / 3,485.0<br><small>8K prompt</small></td>
@@ -624,6 +644,12 @@ b70 ui</pre>
             <td>1×</td><td>22 to 31<br><small>short prompt</small></td>
             <td><strong>56.0</strong></td><td>—</td><td>—</td>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">Three short prompts, Dec 28</a></td>
+          </tr>
+          <tr>
+            <th scope="row">NemoChonk Nano 95B<br><small>UD-Q4_K_XL + MTP</small></th>
+            <td>1×</td><td>217.9<br><small>1.1K prompt</small></td>
+            <td><strong>55.2</strong></td><td>—</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave10.md">One 1.1K prompt, Dec 30</a></td>
           </tr>
           <tr data-speed="inkling-1">
             <th scope="row">Inkling-2-Mini<br><small>UD-IQ4_XS + DFlash-2</small></th>
@@ -642,6 +668,12 @@ b70 ui</pre>
             <td>1×</td><td>706.7 / 706.6<br><small>2K prompt</small></td>
             <td><strong>165.5</strong></td><td>152.3</td><td>—</td>
             <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Five prompts, Dec 29</a></td>
+          </tr>
+          <tr>
+            <th scope="row">LFM2.5 24B-A2B<br><small>Q8_0, no draft</small></th>
+            <td>1×</td><td>3,108.9 Balanced<br><small>2K prompt</small></td>
+            <td>—</td><td>131.8</td><td>—</td>
+            <td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-715-prefill-dpas-fix-steve-b70s.md">One prompt, Dec 30</a></td>
           </tr>
           <tr data-speed="minicpmo-1">
             <th scope="row"><a href="minicpm-o.html#speed">MiniCPM-o 5.5</a><br><small>Q4_K_M, text only, no draft</small></th>
@@ -712,7 +744,7 @@ b70 ui</pre>
         </tbody>
       </table>
     </div>
-    <p>A dash means not measured. * uses 8-bit KV with extra engine settings, listed in the test. Lossless always uses full 16-bit KV. Tests from before December 29 used source builds, and so did the MiniCPM-o 5.5 test. Ornith 1.5, Ternary-Bonsai 2.5 and the Qwen3.5 models have no speed test from a recent build.</p>
+    <p>A dash means not measured. * uses 8-bit KV with extra engine settings, listed in the test. Lossless always uses full 16-bit KV. Tests from before December 29 used source builds, and so did those from December 30. The LFM2.5 24B and Muse rows without a draft are newer than v2.10. Ornith 1.5, Ternary-Bonsai 2.5 and the Qwen3.5 models have no speed test from a recent build.</p>
     </details>
     <details class="result-drawer" id="lab-results">
       <summary>Many chats at once</summary>
@@ -815,8 +847,8 @@ b70 ui</pre>
         <p><a href="windows/">Windows Desktop · 0.13.0 preview →</a></p>
       </div>
       <div class="axis-card">
-        <h3>IKC — Inference Kernel Contract</h3>
-        <p>Vendor-neutral specs, C99 layout packers, binary test vectors, zero-SYCL Level Zero C ABI, and the standalone <code>ikc.pyz</code> spill/timing tool for Intel, AMD, NVIDIA, and Vulkan.</p>
+        <h3>IKC, for GPU kernel developers</h3>
+        <p>Open specs for weight layouts, C headers, test data, and <code>ikc.pyz</code>, a tool that checks kernels for memory spills and timing on Intel, AMD, NVIDIA and Vulkan.</p>
         <p><a href="ikc/">Open blueprint →</a> · <a href="ikc/ikc.pyz" download>ikc.pyz (107 KiB)</a></p>
       </div>
       <div class="axis-card">
@@ -1100,11 +1132,11 @@ claude --model ${id}`);
     } else if (!weight.file.endsWith('.gguf')) {
       set('vision', 'For Qwen4 safetensors, supply the matching projector to the direct engine with --vision /path/to/mmproj.gguf.');
     } else {
-      set('vision', `${family.media}. ${projector} Compatible single-slot b70 launches auto-attach a local mmproj. The direct CLI needs --vision with a projector path.`);
+      set('vision', `${family.media}. ${projector} When b70 serves one chat at a time, it finds the picture file (mmproj) by itself. With bin/arcane, add --vision and its path.`);
     }
     set('cache', model === 'inkling'
       ? 'Inkling uses its own snapshots instead.'
-      : 'Single-slot text servers can reuse prefixes in host RAM. Each replica keeps a separate cache.');
+      : 'A server set to one chat at a time can remember the start of a prompt in system RAM, so it doesn’t read it again. Each copy of the model has its own memory.');
     showBenchmark(quant, cards, quality, copies, override);
 
     // Never emit a launch that silently drops cards or substitutes a different mode.

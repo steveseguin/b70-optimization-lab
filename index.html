@@ -848,6 +848,7 @@ b70 run lfm3-1.7b</pre></div>
           </div>
         </div>
         <p class="bench-note">Decode speed with full 16-bit KV, averaged over a code, a math, a prose and a tool prompt. These are the weights that <code>b70 pull muse-glimmer-1.5-30b</code> gets. Speed mode needs the engine itself (<code>bin/arcane</code>), because <code>b70</code> uses Balanced instead. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291">Test details</a></p>
+        <p class="bench-note"><strong>For long prompts, two cards can be enough.</strong> In Balanced mode two cards read an 8K prompt faster than four: 2,629 against 1,956 tok/s, and 1,828 on one card. In Lossless two and four are level, at 1,147 and 1,145, against 754 on one. Tested without a draft on a source build newer than v2.10. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/muse-593-realtask-tp1-tp2-tp4-turind8.md">Prefill test</a></p>
       </article>
       <article class="speed-card" id="speed-gemma">
         <header><h3>Gemma 4 26B-A4B</h3><span>1 or 2 B70s</span></header>
@@ -989,12 +990,13 @@ b70 run lfm3-1.7b</pre></div>
             <h4>Prefill <small>tok/s</small></h4>
             <h5>2K prompt</h5>
             <ul class="bars">
-              <li class="ll"><span>With draft</span><b>707</b><i style="--v:96.4%"></i></li>
-              <li class="plain"><span>No draft</span><b>733</b><i style="--v:100.0%"></i></li>
+              <li class="ll"><span>With draft</span><b>707</b><i style="--v:22.7%"></i></li>
+              <li class="plain"><span>No draft</span><b>733</b><i style="--v:23.6%"></i></li>
+              <li class="bal"><span>Balanced, no draft*</span><b>3,109</b><i style="--v:100.0%"></i></li>
             </ul>
           </div>
         </div>
-        <p class="bench-note">Lossless, one chat, full 16-bit KV, average of five prompts. The draft works in the engine itself (<code>bin/arcane</code>), not in <code>b70</code> yet. This speed needs <code>B70_LFM3_DSPARK_PMIN=0.35</code>, and without it the draft reached 156. At 16K, no draft is faster. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Test details</a></p>
+        <p class="bench-note">One chat with full 16-bit KV. Lossless, average of five prompts, except where marked. * One prompt on a source build newer than v2.10, writing at 132 tok/s. Before that speedup it read at 727. The draft works in the engine itself (<code>bin/arcane</code>), not in <code>b70</code> yet. This speed needs <code>B70_LFM3_DSPARK_PMIN=0.35</code>, and without it the draft reached 156. At 16K, no draft is faster. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">Lossless</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-715-prefill-dpas-fix-steve-b70s.md">Balanced</a></p>
       </article>
       <article class="speed-card" id="speed-nemochonk">
         <header><h3>NemoChonk Nano 95B-A7B Preview</h3><span>1 B70</span></header>
@@ -1002,14 +1004,20 @@ b70 run lfm3-1.7b</pre></div>
         <div class="speed-panels one">
           <div>
             <h4>Decode <small>tok/s</small></h4>
+            <h5>Short prompts</h5>
             <ul class="bars">
               <li class="ll"><span>Code</span><b>48.7</b><i style="--v:73.1%"></i></li>
               <li class="ll"><span>Math</span><b>66.6</b><i style="--v:100.0%"></i></li>
               <li class="ll"><span>Prose</span><b>52.8</b><i style="--v:79.3%"></i></li>
             </ul>
+            <h5>1.1K prompt</h5>
+            <ul class="bars">
+              <li class="ll"><span>Default</span><b>55.2</b><i style="--v:82.9%"></i></li>
+              <li class="ll"><span>Fewer drafts*</span><b>64.0</b><i style="--v:96.1%"></i></li>
+            </ul>
           </div>
         </div>
-        <p class="bench-note">Lossless, one chat, full 16-bit KV. Prefill on these short prompts was 22 to 31 tok/s. Run it with the engine itself (<code>bin/arcane</code>), because <code>b70</code> can’t start it on Arcane yet. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">Test details</a></p>
+        <p class="bench-note">Lossless, one chat, full 16-bit KV. Prefill was 22 to 31 tok/s on the short prompts and 218 on the 1.1K one, which was tested with speedups that are new in v2.10. * Drops weak guesses, and is off by default: <code>B70_NEMOCHONK_MTP_TAU_CONT=1.8,1.8,0</code> with <code>B70_NEMOCHONK_MTP_TAU_VERIFY=0,0,2.5</code>. Run it with the engine itself (<code>bin/arcane</code>), because <code>b70</code> can’t start it on Arcane yet. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave7.md">short prompts</a>, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/nemochonk-1x-wave10.md">1.1K prompt</a></p>
       </article>
       <article class="speed-card" id="speed-video">
         <header><h3>Video with sound</h3><span>4 or 6 B70s</span></header>
@@ -1156,7 +1164,8 @@ b70 run lfm3-1.7b</pre></div>
   <div class="wrap">
     <p class="source-tag">Source build · <!-- ARCANE_LIVE_DATA:START /native/date_utc -->2026-12-20<!-- ARCANE_LIVE_DATA:END --> UTC</p>
     <h2 id="source-title">Glimmer 1.5 and DeepSeek Flash 1214</h2>
-    <p>One chat at a time on 12 writing, coding and analysis tasks. Lossless, with 16-bit KV. Speeds are in tokens per second.</p>
+    <p>One chat at a time on 12 writing, coding and analysis tasks. Lossless, with 16-bit KV. Speeds are in tokens per second. The <a href="#recent-benchmarks">charts above</a> are newer.</p>
+    <p class="source-method"><strong>Target only</strong> is the writing speed without a draft, and <strong>Full reply</strong> is the speed with one. <strong>1st 100</strong> covers just the first 100 tokens of a reply. <strong>Read 512</strong> and <strong>First token</strong> use a 512-token prompt. Glimmer drafts with DFlash-2, up to three tokens at a time, and DeepSeek with DSpark, up to five.</p>
     <!-- ARCANE_LIVE_DATA:START native -->
     <table class="source-table">
       <caption class="visually-hidden">Native Lossless results. Reading and generation in tokens per second. First token in milliseconds. 1st 100 uses the first 99 intervals; Full reply pools every generated token. Each model links to the 12 prompt results.</caption>
@@ -1205,7 +1214,6 @@ b70 run lfm3-1.7b</pre></div>
       </tbody>
     </table>
     <!-- ARCANE_LIVE_DATA:END -->
-    <p class="source-method"><strong>Target only</strong> is the speed without a draft. <strong>Read 512</strong> and <strong>First token</strong> use a 512-token prompt. <strong>1st 100</strong> covers the first 100 tokens of a reply. Glimmer drafts up to three tokens at a time with DFlash-2, and DeepSeek up to five with DSpark.</p>
     <p class="source-links">
       <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md">Lab replay and checks →</a>
       <a href="data/arcane-live-benchmarks.json">Raw data (JSON)</a>

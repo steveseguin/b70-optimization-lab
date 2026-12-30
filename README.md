@@ -341,6 +341,9 @@ code each time. **The window was set to the size shown, but the prompts were sho
 | 512K | 32,816 tokens | 2,958.6 | 25.98 | 4.89 GiB |
 | 1M | 16,432 tokens | 2,765.6 | 30.02 | 4.71 GiB |
 
+A newer test on December 30 filled a 256K window with a real 252,000-token prompt on six cards. The model found all three hidden
+codes, with 16-bit and with 4-bit KV, and read at about 3,505 and 3,380 tokens/s in Balanced mode. [Full-window test](results/deepseek41-wave31-fp4-668-turind8.md)
+
 [v2.6 release notes](docs/release-notes/arcane-v2.6-universal.md) · [Six-card report](results/deepseek41-wave38.md)
 
 </details>
@@ -362,7 +365,7 @@ tokens. It found the answer, but one of 29 CPU checks differed. The
 <summary>Show the table: one chat, tokens per second</summary>
 
 Where prefill has two numbers, they are Lossless / Balanced. Every row has its own prompts, so the rows do not rank the models.
-Tests from before December 29 used source builds, and so did the MiniCPM-o 5.5 test. A dash means not measured.
+Tests from before December 29 used source builds, and so did those from December 30. The LFM2.5 24B and Muse rows without a draft are newer than v2.10. A dash means not measured.
 
 | Model | Weights and draft | B70 cards | Prefill | Lossless decode | Balanced decode (lossy) | Test |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -378,11 +381,16 @@ Tests from before December 29 used source builds, and so did the MiniCPM-o 5.5 t
 | Muse Glimmer 1.5 30B | INT4 Q4_K + DFlash-2 | 1 | — | 64.0 | 96.6 (137.3 Speed) | [Four prompts, Dec 21](https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291) |
 | Muse Glimmer 1.5 30B | INT4 Q4_K + DFlash-2 | 2 | — | 100.3 | 156.4 (212.5 Speed) | [Four prompts, Dec 21](https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291) |
 | Muse Glimmer 1.5 30B | INT4 Q4_K + DFlash-2 | 4 | — | 129.3 | 200.0 (254.5 Speed) | [Four prompts, Dec 21](https://github.com/steveseguin/b70-optimization-lab/blob/4eb4c04265868897001059550d55691e0272e7ad/CURRENT.md#L1273-L1291) |
+| Muse Glimmer 1.5 30B | INT4 Q4_K, no draft | 1 | 754 / 1,828 (8K) | 34.0 | 36.5 | [One 8K prompt, Dec 30](results/muse-593-realtask-tp1-tp2-tp4-turind8.md) |
+| Muse Glimmer 1.5 30B | INT4 Q4_K, no draft | 2 | 1,147 / 2,629 (8K) | 55.4 | 57.7 | [One 8K prompt, Dec 30](results/muse-593-realtask-tp1-tp2-tp4-turind8.md) |
+| Muse Glimmer 1.5 30B | INT4 Q4_K, no draft | 4 | 1,145 / 1,956 (8K) | 74.7 | 81.8 | [One 8K prompt, Dec 30](results/muse-593-realtask-tp1-tp2-tp4-turind8.md) |
 | DeepSeek V4.1 Flash 1214 | UD-IQ2_XXS + DSpark | 6 | 645.8 / 3,485.0 (8K) | 69.0 | 103.4 | [Four prompts, Dec 26](results/deepseek41-wave33.md) |
 | NemoChonk Nano 95B | UD-Q4_K_XL + MTP | 1 | 22 to 31 (short) | 56.0 | — | [Three short prompts, Dec 28](results/nemochonk-1x-wave7.md) |
+| NemoChonk Nano 95B | UD-Q4_K_XL + MTP | 1 | 217.9 (1.1K) | 55.2 | — | [One 1.1K prompt, Dec 30](results/nemochonk-1x-wave10.md) |
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 1 | — | 157.3 | 171.9 | [One prompt, Dec 22](results/code-swarm-wave26b.md) |
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 4 | — | 249.6 | — | [One prompt, Dec 22](results/code-swarm-wave26b.md) |
 | LFM2.5 24B-A2B | Q8_0 + DSpark | 1 | 706.7 / 706.6 (2K) | 165.5 | 152.3 | [Five prompts, Dec 29](results/lfm25-dspark-wave67.md) |
+| LFM2.5 24B-A2B | Q8_0, no draft | 1 | 3,108.9 Balanced (2K) | — | 131.8 | [One prompt, Dec 30](results/lfm25-715-prefill-dpas-fix-steve-b70s.md) |
 | MiniCPM-o 5.5 | Q4_K_M, text only, no draft | 1 | 2,893.7 / 3,815.9 (8K) | 135.2 | 137.6 | [Three short prompts, Dec 30](results/minicpmo55-stage3c-abba.md) |
 | LFM2.5 2.6B | Q8_0, no draft | 1 | 3,413.2 / 3,864.7 (2K) | 128.7 | 131.9 | [One prompt, Dec 28](results/lfm25-1x-wave2.md) |
 | LFM3 1.7B | NVFP4, no draft | 1 | 6,911.5 / 6,929.0 (1K) | 112.4 | 110.5 | One prompt, Dec 17 · [data (JSON)](docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json) |

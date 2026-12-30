@@ -64,7 +64,9 @@
   .key { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 12px; font-size: 14px; color: var(--ink); }
   .key span { display: inline-flex; align-items: center; gap: 7px; }
   .sw { display: inline-block; flex: none; width: 13px; height: 13px; }
+  .sw-ref { background: var(--muted); }
   .sw-a { background: var(--spot); }
+  #checks .data th[scope="row"] { min-width: 112px; }
   .sw-b { background: var(--warn); }
   .sw-gold { background: var(--s5); }
   .sw-plum { background: var(--s4); }
@@ -206,7 +208,8 @@
 
     <div class="callout warn">
       <span class="tag">Audio and speech need the engine for now</span>
-      <p>The <code>b70</code> server is for chat. It can’t use this model’s own listening, speaking or interruption yet. Those work in the Arcane engine with the command below. We tested pictures there too, but not through the server.</p>
+      <p>The <code>b70</code> server is for chat. It can’t use this model’s own listening, speaking or interruption yet. Those work in the Arcane engine with the command below. We tested v2.10 with pictures there, but not through the server.</p>
+      <p>A server newer than v2.10 <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5g-baseline-turind8.md">has now passed a picture test</a>: on two pictures it gave the same replies as the engine, word for word. Small text in pictures is still hit and miss. It read a third of the words we checked in a 1080p picture.</p>
     </div>
 
     <h3>Use every part with the engine</h3>
@@ -292,27 +295,26 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
 
     <h3 id="modal-speed">Pictures, audio and speech</h3>
     <figure class="omni-figure">
-      <h3>The speech talker takes most of the time</h3>
-      <p class="unit">Seconds of work for each second of sound, lower is better</p>
-      <div class="plot" tabindex="0" role="region" aria-label="Chart of work per second of sound">
-        <svg viewBox="0 0 720 236" role="img" aria-labelledby="rtf-title rtf-desc">
-          <title id="rtf-title">Real-time factor for each audio and speech step</title>
-          <desc id="rtf-desc">TTS talker 0.676, vocoder 0.0411, Token2Mel 0.0321 and audio input 0.002. A dashed line at 1.0 marks real time.</desc>
-          <text x="172" y="51" text-anchor="end" class="t-lbl">TTS talker</text>
-          <g><title>TTS talker: 0.676 seconds per second of speech</title><rect x="184" y="32" width="297.4" height="28" class="f-b"/><text x="490" y="51" class="t-val">0.676</text></g>
-          <text x="172" y="97" text-anchor="end" class="t-lbl">Vocoder</text>
-          <g><title>Vocoder: 0.0411 seconds per second of speech</title><rect x="184" y="78" width="18.1" height="28" class="f-a"/><text x="211" y="97" class="t-val">0.041</text></g>
-          <text x="172" y="143" text-anchor="end" class="t-lbl">Token2Mel</text>
-          <g><title>Token2Mel: 0.0321 seconds per second of speech</title><rect x="184" y="124" width="14.1" height="28" class="f-a"/><text x="207" y="143" class="t-val">0.032</text></g>
-          <text x="172" y="189" text-anchor="end" class="t-lbl">Audio input</text>
-          <g><title>Audio input, Balanced: 0.002 seconds per second of sound</title><rect x="184" y="170" width="2" height="28" class="f-a"/><text x="195" y="189" class="t-val">0.002</text></g>
-          <line x1="184" y1="24" x2="184" y2="206" class="ax"/>
-          <line x1="624" y1="24" x2="624" y2="206" class="rt"/>
-          <text x="624" y="16" text-anchor="middle" class="t-val">Real time</text>
-          <text x="184" y="226" text-anchor="middle" class="t-sub">0</text><text x="404" y="226" text-anchor="middle" class="t-sub">0.5</text><text x="624" y="226" text-anchor="middle" class="t-sub">1.0</text>
+      <h3>Making speech is much faster since v2.10</h3>
+      <p class="unit">Seconds of work for each second of speech, lower is better. At 1.0 it would only just keep up</p>
+      <div class="key"><span><i class="sw sw-ref"></i>v2.10</span><span><i class="sw sw-a"></i>Newer source build</span></div>
+      <div class="plot" tabindex="0" role="region" aria-label="Chart of work per second of speech">
+        <svg viewBox="0 0 720 196" role="img" aria-labelledby="rtf-title rtf-desc">
+          <title id="rtf-title">Work per second of speech, v2.10 and a newer build</title>
+          <desc id="rtf-desc">TTS talker went from 0.534 to 0.028, vocoder from 0.0386 to 0.0047 and Token2Mel from 0.0321 to 0.0108.</desc>
+          <text x="172" y="36" text-anchor="end" class="t-lbl">TTS talker</text>
+          <g><title>TTS talker, v2.10: 0.534</title><rect x="184" y="14" width="375.9" height="18" class="f-ref"/><text x="568" y="28" class="t-val">0.534</text></g>
+          <g><title>TTS talker, newer build: 0.028</title><rect x="184" y="34" width="19.7" height="18" class="f-a"/><text x="212" y="48" class="t-val">0.028</text></g>
+          <text x="172" y="94" text-anchor="end" class="t-lbl">Vocoder</text>
+          <g><title>Vocoder, v2.10: 0.0386</title><rect x="184" y="72" width="27.2" height="18" class="f-ref"/><text x="219" y="86" class="t-val">0.0386</text></g>
+          <g><title>Vocoder, newer build: 0.0047</title><rect x="184" y="92" width="3.3" height="18" class="f-a"/><text x="195" y="106" class="t-val">0.0047</text></g>
+          <text x="172" y="152" text-anchor="end" class="t-lbl">Token2Mel</text>
+          <g><title>Token2Mel, v2.10: 0.0321</title><rect x="184" y="130" width="22.6" height="18" class="f-ref"/><text x="215" y="144" class="t-val">0.0321</text></g>
+          <g><title>Token2Mel, newer build: 0.0108</title><rect x="184" y="150" width="7.6" height="18" class="f-a"/><text x="200" y="164" class="t-val">0.0108</text></g>
+          <line x1="184" y1="6" x2="184" y2="176" class="ax"/>
         </svg>
       </div>
-      <figcaption>Each step was timed by itself, so this is not the delay you would hear in a live chat. We worked out the talker figure: 675.8 ms makes 25 codes, and 25 codes make one second of speech.</figcaption>
+      <figcaption>Each step was timed by itself, so this is not the delay you would hear in a live chat. The newer builds are from December 30 and are not in a download yet. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5a-tts-talker.md">talker, before</a> and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5d-tts-talker.md">after</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">vocoder</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5e-token2mel.md">Token2Mel</a></figcaption>
     </figure>
 
     <div class="scroller wide" tabindex="0" role="region" aria-label="Time for each picture, audio and speech step"><table class="data">
@@ -321,12 +323,12 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
         <tr><th scope="row">Vision<br><small>448 px picture</small></th><td>64 rows for the Thinker</td><td><strong>23.60 ms</strong> Lossless<br>19.87 ms Balanced</td><td>—</td></tr>
         <tr><th scope="row">Vision<br><small>896 px picture</small></th><td>5 chunks</td><td>about 113 ms Lossless<br>113.11 ms Balanced</td><td>—</td></tr>
         <tr><th scope="row">Audio input</th><td>4 seconds of sound</td><td><strong>15.55 ms</strong> Lossless<br>7.98 ms Balanced<br><small><code>encode_mel</code> (full WAV: 15.59 / 12.69 ms)</small></td><td>over 250× faster in Lossless<br>over 500× faster in Balanced</td></tr>
-        <tr><th scope="row">TTS talker</th><td>25 speech codes, about 1 second</td><td><strong>675.8 ms</strong><br><small>27.03 ms per code</small></td><td>0.676, from our sum above</td></tr>
-        <tr><th scope="row">Token2Mel</th><td>3.16 seconds of speech</td><td><strong>101.5 ms</strong></td><td>0.0321</td></tr>
-        <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>129.8 ms</strong></td><td>0.0411</td></tr>
+        <tr><th scope="row">TTS talker</th><td>25 speech codes, about 1 second</td><td><strong>27.6 ms</strong> on a newer build<br>534.0 ms in v2.10</td><td>about 36× faster<br>1.9× faster</td></tr>
+        <tr><th scope="row">Token2Mel</th><td>3.16 seconds of speech</td><td><strong>34.0 ms</strong> on a newer build<br>about 101.4 ms in v2.10</td><td>about 93× faster<br>31× faster</td></tr>
+        <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>15.0 ms</strong> on a newer build<br>122.1 ms in v2.10</td><td>about 211× faster<br>26× faster</td></tr>
       </tbody>
     </table></div>
-    <p>The talker is next on our list. It uses only about 3% of the card’s memory speed, and we are aiming for about 1.1 to 2.0 ms per code. That is a goal, not a result. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Vision and audio test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Speech test</a></p>
+    <p><strong>With the whole model loaded</strong>, the newest build made the codes for about one second of speech in 34.6 ms. Turning 3.16 seconds of codes into a saved WAV took 62.8 ms. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Vision and audio test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">Newest speech test</a></p>
   </section>
 
   <section id="memory">
@@ -379,10 +381,10 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
     <div class="scroller wide" tabindex="0" role="region" aria-label="Accuracy checks against llama.cpp-omni"><table class="data">
       <thead><tr><th scope="col">Part</th><th scope="col">Result</th><th scope="col">Proof</th></tr></thead>
       <tbody>
-        <tr><th scope="row">Thinker</th><td><strong>14 of 14</strong> checks pass, seven in each mode. In Lossless, the full 64-token reply matched on 4 of 6 single prompts. One more matched all 56 tokens it wrote, and one drifted after 23.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">Stage 3C</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md">2</a></td></tr>
+        <tr><th scope="row">Thinker</th><td><strong>13 of 14</strong> checks pass at the limit we first set. One Lossless chat over several turns scored 0.99895 where we wanted 0.999. We later lowered that limit to 0.998, and then all 14 pass. In Lossless, the full 64-token reply matched on 4 of 6 single prompts. One more matched all 56 tokens it wrote, and one drifted after 23.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">Stage 3C</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md">2</a></td></tr>
         <tr><th scope="row">Vision</th><td>cos at least <strong>0.9999926</strong> in Lossless</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
         <tr><th scope="row">Audio input</th><td>cos <strong>0.99999997</strong> in Lossless</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
-        <tr><th scope="row">Pictures and audio to text</th><td><strong>224 of 224</strong> tokens the same in Lossless, over four tests. Balanced matched 202.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
+        <tr><th scope="row">Pictures and audio to text</th><td><strong>224 of 224</strong> tokens the same in Lossless, over four tests. Balanced matched 202.<br>A stricter check of the numbers behind the words <strong>still fails</strong> with audio: cos 0.9985 for sound, and 0.9858 for a picture with sound, where we wanted 0.999. Balanced missed its limit for a picture with sound too. The original differs from itself by about as much when its prompt is split up differently, so we <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-785-cosine-isolation-turind8.md">don’t think our picture or audio code is wrong</a>.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
         <tr><th scope="row">TTS talker</th><td><strong>25 of 25</strong> codes the same with the original’s inputs. With our own Thinker feeding it, the first 24 of 25.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
         <tr><th scope="row">Token2Mel</th><td>cos <strong>1.00000000</strong>, error (rmse) at most 1.18e-6</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
         <tr><th scope="row">Vocoder</th><td>cos <strong>1.00000000</strong>, error (rmse) at most 3.33e-6</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
