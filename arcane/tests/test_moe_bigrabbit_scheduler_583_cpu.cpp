@@ -758,6 +758,216 @@ void test_multithread_tsan_concurrency() {
     CHECK(final_st.invalid_input_rejections == 0);
 }
 
+// 8. Wave AZ post-audit regressions:
+//   (a) Individually blocked aged request (both input orders, recovery when feasible, collective cap packing, all-blocked no-go)
+//   (b) Mixed known-bitmap + unknown-estimate coverage (selected & unselected bitmaps + all-empty fallback)
+//   (c) Non-power-of-two min_fair_width (e.g. width=3 with candidates={1,2,4}, batch cap=3) & fairness-before-hysteresis mid-dwell!
+void test_wave_az_blocked_aged_mixed_bitmap_and_fairness_edges() {
+    // ---- (a) Individually blocked aged request + collective cap packing + all-blocked no-go ----
+    {
+        BigRabbitConfig cfg = make_dsv41_offload_config();
+        cfg.max_active_kv_tokens = 100;
+        cfg.age_starvation_threshold = 5;
+        cfg.min_fair_width = 1;
+        cfg.stability_confirm_steps = 1;
+        cfg.min_dwell_steps = 0;
+
+        BigRabbitRequest A{};
+        A.request_id = 101;
+        A.context_tokens = 101; // Individually blocked (> max_active_kv_tokens=100)!
+        A.wait_steps = 9;       // Starving!
+        A.arrival_step = 0;
+        A.expert_bitmap = make_expert_bitmap(0, 8, 8, 0, 1);
+
+        BigRabbitRequest B{};
+        B.request_id = 102;
+        B.context_tokens = 10; // Individually feasible!
+        B.wait_steps = 0;
+        B.arrival_step = 1;
+        B.expert_bitmap = make_expert_bitmap(0, 8, 8, 0, 2);
+
+        // Both input orders {A, B} and {B, A} MUST schedule feasible B instead of refusing all widths!
+        for (int ord = 0; ord < 2; ++ord) {
+            MoeBigRabbitScheduler sched(cfg);
+            std::vector<BigRabbitRequest> reqs = (ord == 0) ? std::vector<BigRabbitRequest>{A, B}
+                                                            : std::vector<BigRabbitRequest>{B, A};
+            const auto dec = sched.decide(reqs);
+            CHECK(dec.status == BigRabbitStatus::Ok);
+            CHECK(dec.chosen_width == 1 && dec.selected_count == 1);
+            CHECK(dec.selected_ids[0] == 102u);
+            CHECK(dec.individually_blocked_count == 1u);
+            CHECK(dec.starving_total == 1u && dec.eligible_starving_total == 0u);
+
+            // Once A becomes individually feasible (ctx=80 <= 100), aged A MUST be prioritized first!
+            reqs[ord == 0 ? 0 : 1].context_tokens = 80;
+            const auto dec2 = sched.decide(reqs);
+            CHECK(dec2.status == BigRabbitStatus::Ok);
+            CHECK(dec2.individually_blocked_count == 0u);
+            CHECK(dec2.eligible_starving_total == 1u);
+            CHECK(dec2.starving_admitted == 1u);
+            CHECK(dec2.selected_ids[0] == 101u); // A prioritized immediately!
+        }
+
+        // Collective cap packing: A(60, age=9) + B(60, age=8) + C(30, age=0) under cap_kv=100!
+        // A+B=120 > 100, yet A+C=90 <= 100 -> w=2 MUST succeed packing {A, C}!
+        {
+            MoeBigRabbitScheduler sched(cfg);
+            BigRabbitRequest rA = A; rA.context_tokens = 60; rA.wait_steps = 9; rA.request_id = 201;
+            BigRabbitRequest rB = A; rB.context_tokens = 60; rB.wait_steps = 8; rB.request_id = 202;
+            BigRabbitRequest rC = B; rC.context_tokens = 30; rC.wait_steps = 0; rC.request_id = 203;
+            const std::vector<BigRabbitRequest> reqs = {rA, rB, rC};
+            const auto dec = sched.decide(reqs);
+            CHECK(dec.status == BigRabbitStatus::Ok);
+            bool saw_w2_feasible = false;
+            for (size_t ci = 0; ci < dec.candidate_eval_count; ++ci) {
+                if (dec.candidate_evals[ci].width == 2 && dec.candidate_evals[ci].feasible) {
+                    saw_w2_feasible = true;
+                    CHECK(dec.candidate_evals[ci].active_kv_tokens == 90u);
+                }
+            }
+            CHECK(saw_w2_feasible);
+            CHECK(dec.chosen_width == 2);
+            CHECK(dec.selected_ids[0] == 201u && dec.selected_ids[1] == 203u);
+        }
+
+        // All-blocked no-go -> NoFeasibleCandidate!
+        {
+            MoeBigRabbitScheduler sched(cfg);
+            BigRabbitRequest rD = A; rD.request_id = 103; rD.context_tokens = 150;
+            const std::vector<BigRabbitRequest> all_bad = {A, rD};
+            const auto dec = sched.decide(all_bad);
+            CHECK(dec.status == BigRabbitStatus::NoFeasibleCandidate);
+            CHECK(dec.individually_blocked_count == 2u);
+        }
+    }
+
+    // ---- (b) Mixed known-bitmap + unknown-estimate coverage ----
+    {
+        BigRabbitConfig cfg = make_dsv41_offload_config();
+        cfg.hard_max_width = 2;
+        cfg.candidate_widths = {1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        cfg.candidate_count = 2;
+        cfg.model.fallback_pairwise_overlap = 0.25;
+        cfg.affinity_pack_non_starving = true;
+
+        // R0: 40-bit bitmap [0..39]
+        BigRabbitRequest r0{};
+        r0.request_id = 301;
+        r0.context_tokens = 4096;
+        r0.arrival_step = 0;
+        for (uint32_t e = 0; e < 40; ++e) r0.expert_bitmap.set(e);
+
+        // R1: EMPTY bitmap, estimated_unique_experts=100 (conservative marginal = 75, NEVER 0!)
+        BigRabbitRequest r1{};
+        r1.request_id = 302;
+        r1.context_tokens = 4096;
+        r1.arrival_step = 1;
+        r1.estimated_unique_experts = 100;
+
+        // R2: 40-bit bitmap [0..29] U [40..49] -> shares 30 bits with R0, only 10 marginal experts!
+        BigRabbitRequest r2{};
+        r2.request_id = 303;
+        r2.context_tokens = 4096;
+        r2.arrival_step = 2;
+        for (uint32_t e = 0; e < 30; ++e) r2.expert_bitmap.set(e);
+        for (uint32_t e = 40; e < 50; ++e) r2.expert_bitmap.set(e);
+
+        // Affinity packing at w=2 MUST prefer R2 (10 marginal) over R1 (75 conservative marginal)!
+        {
+            MoeBigRabbitScheduler sched(cfg);
+            const std::vector<BigRabbitRequest> reqs = {r0, r1, r2};
+            const auto dec = sched.decide(reqs);
+            CHECK(dec.status == BigRabbitStatus::Ok && dec.chosen_width == 2);
+            CHECK(dec.selected_ids[0] == 301u && dec.selected_ids[1] == 303u);
+            CHECK(dec.union_experts == 50u);
+            CHECK(!dec.mixed_expert_coverage);
+        }
+
+        // Mixed selected {R0 (40 bits), R1 (empty bitmap, est=100)} -> union = 40 + 75 = 115, mixed=true!
+        {
+            MoeBigRabbitScheduler sched(cfg);
+            const std::vector<BigRabbitRequest> mixed = {r0, r1};
+            const auto dec = sched.decide(mixed);
+            CHECK(dec.status == BigRabbitStatus::Ok);
+            bool checked_w2 = false;
+            for (size_t ci = 0; ci < dec.candidate_eval_count; ++ci) {
+                if (dec.candidate_evals[ci].width == 2) {
+                    checked_w2 = true;
+                    CHECK(dec.candidate_evals[ci].union_experts == 115u);
+                    CHECK(dec.candidate_evals[ci].mixed_expert_coverage);
+                }
+            }
+            CHECK(checked_w2);
+        }
+
+        // Unselected bitmap request alongside 2 selected empty-bitmap starving requests -> pure fallback!
+        {
+            MoeBigRabbitScheduler sched(cfg);
+            BigRabbitRequest e1 = r1; e1.request_id = 311; e1.wait_steps = 10; e1.estimated_unique_experts = 60;
+            BigRabbitRequest e2 = r1; e2.request_id = 312; e2.wait_steps = 9;  e2.estimated_unique_experts = 40;
+            const std::vector<BigRabbitRequest> reqs = {r0, e1, e2};
+            const auto dec = sched.decide(reqs);
+            CHECK(dec.status == BigRabbitStatus::Ok);
+            bool checked_w2 = false;
+            for (size_t ci = 0; ci < dec.candidate_eval_count; ++ci) {
+                if (dec.candidate_evals[ci].width == 2) {
+                    checked_w2 = true;
+                    // 60 + 40*(1 - 0.25) = 90 experts!
+                    CHECK(dec.candidate_evals[ci].union_experts == 90u);
+                    CHECK(!dec.candidate_evals[ci].mixed_expert_coverage);
+                }
+            }
+            CHECK(checked_w2);
+        }
+    }
+
+    // ---- (c) Non-power-of-two min_fair_width=3 & fairness-before-hysteresis mid-dwell ----
+    {
+        BigRabbitConfig cfg = make_dsv41_offload_config();
+        cfg.candidate_widths = {1, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        cfg.candidate_count = 3;
+        cfg.hard_max_width = 4;
+        cfg.max_batch_tokens = 3; // Clamps width=4 infeasible, making non-power-of-two width=3 max feasible!
+        cfg.min_fair_width = 4;   // Fairness floor clamps to largest feasible width=3!
+        cfg.age_starvation_threshold = 5;
+        cfg.min_dwell_steps = 10;         // Huge dwell window!
+        cfg.grow_hysteresis_rel = 0.90;   // Huge hysteresis!
+        cfg.stability_confirm_steps = 5;
+        // Make width=1 win throughput initially (heavy miss penalty at wider widths with disjoint experts).
+        cfg.model.vram_pool_bytes = 900ull * 1024ull * 1024ull;
+        cfg.model.reserved_overhead_bytes = 100ull * 1024ull * 1024ull;
+        cfg.model.bytes_per_expert_slot = 10ull * 1024ull * 1024ull; // ~75 resident experts
+        cfg.model.expert_miss_transfer_ms = 2.0;
+
+        MoeBigRabbitScheduler sched(cfg);
+
+        // 4 disjoint requests, initially NOT starving -> throughput picks width=1!
+        std::vector<BigRabbitRequest> reqs(4);
+        for (uint32_t i = 0; i < 4; ++i) {
+            reqs[i].request_id = 400 + i;
+            reqs[i].context_tokens = 2048;
+            reqs[i].arrival_step = i;
+            reqs[i].wait_steps = 0;
+            reqs[i].expert_bitmap = make_expert_bitmap(i, 8, 32, 32, 4000 + i);
+        }
+        const auto init = sched.decide(reqs);
+        CHECK(init.status == BigRabbitStatus::Ok);
+        CHECK(init.chosen_width == 1);
+        CHECK(init.action == BigRabbitResizeAction::InitialSelect);
+
+        // On the VERY NEXT STEP (mid-dwell: steps_since_last_resize=0 < min_dwell_steps=10!),
+        // all 4 requests become aged/starving -> fairness floor MUST override dwell & hysteresis
+        // AND synthesize non-power-of-two width=3 (clamped by max_batch_tokens=3)!
+        for (auto& r : reqs) r.wait_steps = 8;
+        const auto fair = sched.decide(reqs);
+        CHECK(fair.status == BigRabbitStatus::Ok);
+        CHECK(fair.chosen_width == 3);
+        CHECK(fair.selected_count == 3);
+        CHECK(fair.starving_admitted == 3);
+        CHECK(fair.action == BigRabbitResizeAction::FairnessFloorOverride);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -768,6 +978,7 @@ int main() {
     test_hysteresis_anti_thrash_and_deterministic_tiebreak();
     test_malformed_inputs_config_rollback_and_fallback_overlap();
     test_multithread_tsan_concurrency();
+    test_wave_az_blocked_aged_mixed_bitmap_and_fairness_edges();
 
     const int checks = g_checks.load(std::memory_order_relaxed);
     const int failures = g_failures.load(std::memory_order_relaxed);

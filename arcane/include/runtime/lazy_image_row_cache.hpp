@@ -388,6 +388,7 @@ struct SourceRefLease {
 };
 
 struct CacheCore {
+    mutable std::mutex lifecycle_mu; // Serializes configure() & shutdown() cleanly outside mu!
     mutable std::mutex mu;
     std::condition_variable drain_cv;
 
@@ -405,6 +406,7 @@ struct CacheCore {
     size_t active_encodes = 0;
     size_t active_slice_leases = 0;
     size_t active_source_leases = 0;
+    size_t pending_free_source_bytes = 0; // Bytes detached to `to_free` but not yet physically freed!
 
     struct PromptSpan {
         LazyImageIdentity identity{};
@@ -443,22 +445,57 @@ struct CacheCore {
     LazyImageCacheStats stats{};
     LazyImageAllocFaultFn alloc_fault_fn;
 
-    // Must be called WITH mu held! Moves any zero-refcount node into `to_free` so memory frees outside mu.
-    void release_source_lease_locked(SourceRefLease& lease,
-                                     std::list<AccountedSource>& to_free) noexcept {
+    // Phase A (WITH mu held): detaches lease and moves zero-refcount nodes into `to_free`.
+    // CRITICAL: Keeps physical bytes CHARGED in active_request_source_bytes & req.source_bytes
+    // until AFTER `to_free` buffers are physically freed outside mu!
+    void detach_source_lease_locked(SourceRefLease& lease,
+                                    std::list<AccountedSource>& to_free) noexcept {
         if (!lease.active) return;
         auto node = lease.it;
         lease.detach_locked();
         if (active_source_leases > 0) --active_source_leases;
         if (node->lease_count > 0) --node->lease_count;
         if (node->lease_count == 0) {
-            stats.active_request_source_bytes -= node->size;
-            auto rit = requests.find(node->owner_req_id);
-            if (rit != requests.end()) {
-                rit->second->source_bytes -= node->size;
-            }
+            pending_free_source_bytes += node->size;
             to_free.splice(to_free.end(), live_sources, node);
         }
+    }
+
+    // Phase B+C (OUTSIDE mu): physically frees every buffer in `to_free` FIRST, then locks mu
+    // and releases the exact pending-free byte accounting so physical memory NEVER overshoots cap!
+    void finish_freed_sources(std::list<AccountedSource>& to_free) noexcept {
+        if (to_free.empty()) return;
+        LazyImageAllocFaultFn hook;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            hook = alloc_fault_fn;
+        }
+        if (hook) {
+            try { hook("source_free_before_reclaim"); } catch (...) {}
+        }
+        // Physically free container buffers OUTSIDE mu BEFORE releasing byte accounting!
+        for (auto& node : to_free) {
+            std::vector<uint8_t>().swap(node.bytes); // noexcept physical buffer deallocation!
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto& node : to_free) {
+                if (pending_free_source_bytes >= node.size) pending_free_source_bytes -= node.size;
+                else pending_free_source_bytes = 0;
+                if (stats.active_request_source_bytes >= node.size) {
+                    stats.active_request_source_bytes -= node.size;
+                } else {
+                    stats.active_request_source_bytes = 0;
+                }
+                auto rit = requests.find(node.owner_req_id);
+                if (rit != requests.end()) {
+                    if (rit->second->source_bytes >= node.size) rit->second->source_bytes -= node.size;
+                    else rit->second->source_bytes = 0;
+                }
+            }
+        }
+        to_free.clear();
+        drain_cv.notify_all();
     }
 
     void release_slice_lease(std::list<ResidentRowEntry>::iterator entry_it) noexcept {
@@ -485,10 +522,9 @@ inline void SourceRefLease::reset() noexcept {
     std::list<AccountedSource> to_free;
     {
         std::lock_guard<std::mutex> lk(c->mu);
-        c->release_source_lease_locked(*this, to_free);
+        c->detach_source_lease_locked(*this, to_free);
     }
-    to_free.clear();
-    c->drain_cv.notify_all();
+    c->finish_freed_sources(to_free);
 }
 
 // RAII lease owned by LazyImageRowSlice: pins the entry's resident bytes until the last consumer
@@ -615,6 +651,7 @@ public:
     uint64_t instance_id() const noexcept { return core_->instance_id; }
 
     bool configure(const LazyImageRowCacheConfig& cfg) {
+        std::lock_guard<std::mutex> life_lk(core_->lifecycle_mu);
         std::unique_lock<std::mutex> lk(core_->mu);
         shutdown_locked(lk);
         // Preserve detached resident bytes if any consumer still holds an outstanding RowSlice lease!
@@ -645,12 +682,14 @@ public:
         return core_->enabled;
     }
 
-    // Disables new ops first, permits active old-generation RequestSessions and in-flight encoders to
-    // close and drain cleanly until active_encodes == 0 && active_requests == 0, THEN advances
+    // Serialized via lifecycle_mu: disables new ops first, permits active old-generation
+    // RequestSessions, in-flight encoders, and pending-free source drops to drain cleanly until
+    // active_encodes == 0 && active_requests == 0 && pending_free_source_bytes == 0, THEN advances
     // generation_ and clears unleased resident rows. Any entry still held by an outstanding
     // LazyImageRowSlice is detached (never freed prematurely and NEVER subtracted from
     // resident_row_bytes until the consumer drops its slice!).
     void shutdown() noexcept {
+        std::lock_guard<std::mutex> life_lk(core_->lifecycle_mu);
         std::unique_lock<std::mutex> lk(core_->mu);
         shutdown_locked(lk);
     }
@@ -910,10 +949,10 @@ public:
             core_->stats.peak_request_source_bytes =
                 std::max(core_->stats.peak_request_source_bytes, core_->stats.active_request_source_bytes);
 
-            core_->release_source_lease_locked(req.spans[span_index].source_lease, to_free);
+            core_->detach_source_lease_locked(req.spans[span_index].source_lease, to_free);
             req.spans[span_index].source_lease = lazy_image_detail::SourceRefLease(core_, new_it);
         }
-        to_free.clear();
+        core_->finish_freed_sources(to_free);
         return LazyImageStatus::Ok;
     }
 
@@ -1115,11 +1154,11 @@ public:
                     sp.pinned = false;
                 }
                 if (drop_sources && sp.source_lease) {
-                    core_->release_source_lease_locked(sp.source_lease, to_free);
+                    core_->detach_source_lease_locked(sp.source_lease, to_free);
                 }
             }
         }
-        to_free.clear();
+        core_->finish_freed_sources(to_free);
         return LazyImageStatus::Ok;
     }
 
@@ -1162,10 +1201,12 @@ private:
         core_->stop = true;
         core_->enabled = false;
         core_->cancel_all.store(true, std::memory_order_release);
-        // Drain active encodes & active old-generation RequestSessions BEFORE advancing generation_,
-        // so RequestSession::end_request() matches generation_ and decrements/notifies cleanly!
+        // Drain active encodes, active old-generation RequestSessions, AND pending-free source buffers
+        // BEFORE advancing generation_, so RequestSession::end_request() matches generation_ cleanly!
         core_->drain_cv.wait(lk, [&] {
-            return core_->active_encodes == 0 && core_->active_requests == 0;
+            return core_->active_encodes == 0 &&
+                   core_->active_requests == 0 &&
+                   core_->pending_free_source_bytes == 0;
         });
         ++core_->generation;
 
@@ -1212,7 +1253,7 @@ private:
     }
 
     size_t compute_live_source_bytes_locked() const noexcept {
-        size_t bytes = 0;
+        size_t bytes = core_->pending_free_source_bytes;
         for (const auto& s : core_->live_sources) bytes += s.size;
         return bytes;
     }
@@ -1237,16 +1278,14 @@ private:
                     unpin_row_locked(lazy_image_detail::RowKey{req.conv_id, sp.identity});
                     sp.pinned = false;
                 }
-                // Release span's SourceRefLease; if any in-flight encoder still holds a lease on the
-                // same AccountedSource, its bytes stay accounted in active_request_source_bytes until
-                // the last encoder finishes!
-                core_->release_source_lease_locked(sp.source_lease, to_free);
+                // Detach span's SourceRefLease; keep bytes charged until physical buffer frees outside mu!
+                core_->detach_source_lease_locked(sp.source_lease, to_free);
             }
             core_->requests.erase(it);
             if (core_->active_requests > 0) --core_->active_requests;
             core_->stats.active_requests = core_->active_requests;
         }
-        to_free.clear();
+        core_->finish_freed_sources(to_free);
         core_->drain_cv.notify_all();
     }
 

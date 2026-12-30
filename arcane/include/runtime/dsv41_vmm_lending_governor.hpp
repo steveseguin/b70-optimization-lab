@@ -152,6 +152,7 @@ struct FakeVmmOps {
     std::function<bool(uint32_t page_id)> zero_page;
     std::function<bool(uint32_t expert_id, uint32_t slot_id, uint32_t page_id)> load_expert_page;
     std::function<bool(uint32_t slot_id, uint64_t va_epoch)> import_handle;
+    std::function<void(const char* site)> alloc_fault; // Optional deterministic allocation-fault hook
 };
 
 struct VmmPageToken {
@@ -250,9 +251,29 @@ struct GovernorCore {
 
     std::vector<PageRecord> pages;
     std::unordered_map<uint32_t, LentSlotRecord> slots; // slot_id -> record
-    std::unordered_map<uint32_t, uint64_t> active_map_ledger; // page_id -> exact mapped va_epoch
+    // Fixed zero-alloc per-page map ledger sized at configure(): 0 == unmapped, >0 == exact mapped va_epoch!
+    std::vector<uint64_t> mapped_va_by_page;
+    size_t mapped_page_count = 0;
     uint32_t next_lent_slot_id = 0;
     VmmGovernorStats stats{};
+
+    void record_mapped_locked(uint32_t pid, uint64_t va_ep) noexcept {
+        if (pid < mapped_va_by_page.size()) {
+            if (mapped_va_by_page[pid] == 0 && va_ep != 0) ++mapped_page_count;
+            mapped_va_by_page[pid] = va_ep;
+        }
+    }
+
+    void clear_mapped_locked(uint32_t pid) noexcept {
+        if (pid < mapped_va_by_page.size() && mapped_va_by_page[pid] != 0) {
+            mapped_va_by_page[pid] = 0;
+            if (mapped_page_count > 0) --mapped_page_count;
+        }
+    }
+
+    bool is_page_mapped_locked(uint32_t pid) const noexcept {
+        return pid < mapped_va_by_page.size() && mapped_va_by_page[pid] != 0;
+    }
 
     void release_batch_pin(uint64_t gen,
                            const std::vector<uint32_t>& slot_ids,
@@ -385,8 +406,10 @@ public:
             return VmmLendStatus::NoHeadroom;
         }
 
-        // Preconstruct physical 2 MiB KV page table & permanent hot-expert floor!
+        // Preconstruct physical 2 MiB KV page table, fixed zero-alloc map ledger, & permanent hot-expert floor!
         core_->pages.resize(cfg.total_kv_vmm_pages);
+        core_->mapped_va_by_page.assign(cfg.total_kv_vmm_pages, 0);
+        core_->mapped_page_count = 0;
         for (uint32_t i = 0; i < cfg.total_kv_vmm_pages; ++i) {
             auto& p = core_->pages[i];
             p.page_id = i;
@@ -452,14 +475,15 @@ public:
     // Read-only active map ledger queries for ownership verification.
     size_t mapped_page_count() const noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
-        return core_->active_map_ledger.size();
+        return core_->mapped_page_count;
     }
 
     std::optional<uint64_t> mapped_va_epoch(uint32_t page_id) const noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
-        auto it = core_->active_map_ledger.find(page_id);
-        if (it == core_->active_map_ledger.end()) return std::nullopt;
-        return it->second;
+        if (page_id >= core_->mapped_va_by_page.size() || core_->mapped_va_by_page[page_id] == 0) {
+            return std::nullopt;
+        }
+        return core_->mapped_va_by_page[page_id];
     }
 
     bool enabled() const noexcept {
@@ -533,8 +557,7 @@ public:
         std::vector<uint32_t> free_ids;
         free_ids.reserve(core_->pages.size());
         for (const auto& p : core_->pages) {
-            if (p.state == VmmPageState::Free &&
-                core_->active_map_ledger.find(p.page_id) == core_->active_map_ledger.end()) {
+            if (p.state == VmmPageState::Free && !core_->is_page_mapped_locked(p.page_id)) {
                 free_ids.push_back(p.page_id);
             }
         }
@@ -544,25 +567,46 @@ public:
             return res;
         }
 
-        // Consume a UNIQUE monotonic va_epoch immediately at lend attempt (never reused on retry!).
+        // Preconstruct ALL potentially allocating objects (chosen, fixed mapped buffer, output tokens,
+        // and unpublished LentSlotRecord inside core_->slots) BEFORE calling map_page() or import_handle()!
+        // Thus:
+        //   - ZERO allocations can occur between map_page() success and ledger/rollback recording!
+        //   - ZERO allocations can occur AFTER import_handle() succeeds (strictly noexcept publication)!
+        if (core_->ops.alloc_fault) core_->ops.alloc_fault("lend_prealloc");
         const uint32_t cand_slot = core_->next_lent_slot_id;
         const uint64_t va_ep = ++core_->next_va_epoch;
         std::vector<uint32_t> chosen(free_ids.begin(), free_ids.begin() + need);
-        std::vector<uint32_t> mapped;
-        mapped.reserve(need);
-        std::vector<VmmPageToken> tokens;
-        tokens.reserve(need);
-        core_->active_map_ledger.reserve(core_->active_map_ledger.size() + need);
+        std::vector<uint32_t> mapped(need, kInvalidPage);
+        size_t mapped_count = 0;
+        std::vector<VmmPageToken> tokens(need);
+
+        detail::LentSlotRecord rec{};
+        rec.slot_id = cand_slot;
+        rec.expert_id = expert_id;
+        rec.va_epoch = va_ep;
+        rec.permanent_hot = false;
+        rec.published = false; // stays unpublished until noexcept commit after import_handle()!
+        rec.pages = chosen;
+        if (core_->ops.alloc_fault) core_->ops.alloc_fault("lend_slot_prealloc");
+        auto [slot_it, slot_inserted] = core_->slots.emplace(cand_slot, std::move(rec));
+        if (!slot_inserted) {
+            res.status = VmmLendStatus::InvalidInput;
+            return res;
+        }
 
         bool committed = false;
         struct LendRollbackGuard {
             Dsv41VmmLendingGovernor* self;
             std::vector<uint32_t>* mapped;
+            size_t* mapped_count;
             uint64_t va_ep;
+            std::unordered_map<uint32_t, detail::LentSlotRecord>::iterator slot_it;
             bool* committed;
-            ~LendRollbackGuard() {
+            ~LendRollbackGuard() noexcept {
                 if (*committed) return;
-                for (uint32_t pid : *mapped) {
+                self->core_->slots.erase(slot_it); // noexcept!
+                for (size_t i = 0; i < *mapped_count; ++i) {
+                    const uint32_t pid = (*mapped)[i];
                     auto& p = self->core_->pages[pid];
                     bool unmapped_ok = true;
                     if (self->core_->ops.unmap_page) {
@@ -577,12 +621,12 @@ public:
                     p.content_tag = kPoisonTag;
                     p.zeroed_for_kv = false;
                     if (unmapped_ok) {
-                        self->core_->active_map_ledger.erase(pid);
+                        self->core_->clear_mapped_locked(pid); // zero-alloc noexcept!
                         p.va_epoch = 0;
                         p.state = VmmPageState::Free;
                     } else {
                         // Fail-closed: NEVER return an un-unmapped page to Free and NEVER zero va_epoch
-                        // while still mapped! Retain exact (pid, va_ep) identity in Removing + ledger!
+                        // while still mapped! Retain exact (pid, va_ep) identity in Removing + fixed ledger!
                         p.va_epoch = va_ep;
                         p.state = VmmPageState::Removing;
                         ++self->core_->stats.unmap_failure_retentions;
@@ -591,9 +635,9 @@ public:
                 ++self->core_->stats.partial_failure_rollbacks;
                 self->refresh_counts_locked();
             }
-        } guard{this, &mapped, va_ep, &committed};
+        } guard{this, &mapped, &mapped_count, va_ep, slot_it, &committed};
 
-        // Step 1: Free -> Lent (map_page)
+        // Step 1: Free -> Lent (map_page). Immediately record in preallocated rollback array + fixed ledger!
         for (uint32_t pid : chosen) {
             if (core_->cancel_all.load(std::memory_order_acquire) ||
                 (cancel_flag && cancel_flag->load(std::memory_order_acquire))) {
@@ -604,18 +648,20 @@ public:
                 res.status = VmmLendStatus::MapFailed;
                 return res;
             }
+            // Purely noexcept, zero-allocation recording immediately upon map_page() success!
+            mapped[mapped_count++] = pid;
+            core_->record_mapped_locked(pid, va_ep);
             auto& p = core_->pages[pid];
             p.state = VmmPageState::Lent;
             ++p.page_epoch;
             p.va_epoch = va_ep;
             p.slot_id = cand_slot;
             p.zeroed_for_kv = false;
-            core_->active_map_ledger[pid] = va_ep;
-            mapped.push_back(pid);
         }
 
         // Step 2: Lent -> Loaded (load_expert_page)
-        for (uint32_t pid : mapped) {
+        for (size_t i = 0; i < mapped_count; ++i) {
+            const uint32_t pid = mapped[i];
             if (core_->cancel_all.load(std::memory_order_acquire) ||
                 (cancel_flag && cancel_flag->load(std::memory_order_acquire))) {
                 res.status = VmmLendStatus::Cancelled;
@@ -631,28 +677,23 @@ public:
             p.content_tag = (uint64_t(expert_id) << 32) | uint64_t(pid);
         }
 
-        // Step 3: Loaded -> Published (import_handle)
+        // Step 3: Loaded -> Published (import_handle). Everything AFTER import_handle() is strictly noexcept!
+        if (core_->ops.alloc_fault) core_->ops.alloc_fault("lend_pre_import");
         if (core_->ops.import_handle && !core_->ops.import_handle(cand_slot, va_ep)) {
             res.status = VmmLendStatus::ImportFailed;
             return res;
         }
-        for (uint32_t pid : mapped) {
+
+        // ---- Strictly noexcept, zero-allocation publication boundary ----
+        for (size_t i = 0; i < mapped_count; ++i) {
+            const uint32_t pid = mapped[i];
             auto& p = core_->pages[pid];
             p.state = VmmPageState::Published;
             ++p.page_epoch;
-            tokens.push_back(VmmPageToken{pid, p.page_epoch, p.va_epoch});
+            tokens[i] = VmmPageToken{pid, p.page_epoch, p.va_epoch};
         }
-
-        detail::LentSlotRecord rec{};
-        rec.slot_id = cand_slot;
-        rec.expert_id = expert_id;
-        rec.va_epoch = va_ep;
-        rec.permanent_hot = false;
-        rec.published = true;
-        rec.last_used_seq = ++core_->use_clock;
-        rec.pages = mapped;
-
-        core_->slots.emplace(cand_slot, std::move(rec));
+        slot_it->second.published = true;
+        slot_it->second.last_used_seq = ++core_->use_clock;
         core_->next_lent_slot_id = cand_slot + 1;
         ++core_->stats.total_slots_lent;
         committed = true;
@@ -797,7 +838,7 @@ public:
     // passing the exact retained `(page_id, va_epoch)` identity from the map ledger!
     VmmLendStatus retry_removing_pages() {
         std::lock_guard<std::mutex> lk(core_->mu);
-        if (!core_->enabled && core_->active_map_ledger.empty()) return VmmLendStatus::Disabled;
+        if (!core_->enabled && core_->mapped_page_count == 0) return VmmLendStatus::Disabled;
         return retry_removing_pages_locked();
     }
 
@@ -851,8 +892,7 @@ public:
         auto count_free = [&]() -> uint64_t {
             uint64_t f = 0;
             for (const auto& p : core_->pages) {
-                if (p.state == VmmPageState::Free &&
-                    core_->active_map_ledger.find(p.page_id) == core_->active_map_ledger.end()) {
+                if (p.state == VmmPageState::Free && !core_->is_page_mapped_locked(p.page_id)) {
                     ++f;
                 }
             }
@@ -903,7 +943,7 @@ public:
         for (auto& p : core_->pages) {
             if (newly_zeroed.size() == need_more_kv) break;
             if (p.state != VmmPageState::Free) continue;
-            if (core_->active_map_ledger.find(p.page_id) != core_->active_map_ledger.end()) continue;
+            if (core_->is_page_mapped_locked(p.page_id)) continue;
             if (core_->ops.zero_page && !core_->ops.zero_page(p.page_id)) {
                 return VmmLendStatus::ZeroFailed;
             }
@@ -972,7 +1012,7 @@ private:
                 any_failed = true;
                 continue;
             }
-            core_->active_map_ledger.erase(p.page_id);
+            core_->clear_mapped_locked(p.page_id);
             p.state = VmmPageState::Free;
             ++p.page_epoch;
             p.va_epoch = 0;
@@ -991,7 +1031,7 @@ private:
     //      and fail closed with UnmapFailed (NEVER drop/orphan live VMM mappings)!
     //   4. Once active_map_ledger is empty, advance generation & clear state cleanly!
     VmmLendStatus quiescent_teardown_locked(bool cancel_flag_on_done) noexcept {
-        if (!core_->enabled && core_->active_map_ledger.empty() &&
+        if (!core_->enabled && core_->mapped_page_count == 0 &&
             core_->slots.empty() && core_->pages.empty()) {
             core_->cancel_all.store(cancel_flag_on_done, std::memory_order_release);
             return VmmLendStatus::Ok;
@@ -1048,8 +1088,8 @@ private:
             }
         }
 
-        if (any_unmap_failed || !core_->active_map_ledger.empty()) {
-            // Fail-closed: retain Removing pages & active_map_ledger until retry unmap succeeds!
+        if (any_unmap_failed || core_->mapped_page_count != 0) {
+            // Fail-closed: retain Removing pages & fixed map ledger until retry unmap succeeds!
             refresh_counts_locked();
             return VmmLendStatus::UnmapFailed;
         }
@@ -1060,7 +1100,8 @@ private:
         core_->cancel_all.store(cancel_flag_on_done, std::memory_order_release);
         core_->slots.clear();
         core_->pages.clear();
-        core_->active_map_ledger.clear();
+        core_->mapped_va_by_page.clear();
+        core_->mapped_page_count = 0;
         core_->active_batch_leases = 0;
         refresh_counts_locked();
         return VmmLendStatus::Ok;
@@ -1119,7 +1160,7 @@ private:
                 }
             }
             if (ok) {
-                core_->active_map_ledger.erase(pid);
+                core_->clear_mapped_locked(pid);
                 p.state = VmmPageState::Free;
                 ++p.page_epoch;
                 p.va_epoch = 0;
@@ -1156,7 +1197,7 @@ private:
                 case VmmPageState::KvCommitted: ++st.kv_committed_pages; break;
             }
         }
-        st.mapped_pages = static_cast<uint32_t>(core_->active_map_ledger.size());
+        st.mapped_pages = static_cast<uint32_t>(core_->mapped_page_count);
         st.permanent_hot_slots = st.lent_published_slots = 0;
         for (const auto& kv : core_->slots) {
             if (kv.second.permanent_hot) ++st.permanent_hot_slots;

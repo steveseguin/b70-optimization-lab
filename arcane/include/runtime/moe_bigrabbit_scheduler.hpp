@@ -234,6 +234,7 @@ enum class BigRabbitResizeAction {
     GrowCommitted,
     ShrinkCommitted,
     HardCapacityClamp,
+    FairnessFloorOverride,
     ResidentPassThrough,
     DisabledPassThrough,
 };
@@ -247,6 +248,7 @@ struct BigRabbitCandidateEval {
     uint32_t missed_experts = 0;
     uint64_t active_kv_tokens = 0;
     uint64_t active_kv_bytes = 0;
+    bool mixed_expert_coverage = false;
     double predicted_compute_ms = 0.0;
     double predicted_transfer_ms = 0.0;
     double predicted_step_ms = 0.0;
@@ -260,11 +262,14 @@ struct BigRabbitDecision {
     uint32_t chosen_width = 0;
     uint32_t best_unconstrained_width = 0;
     uint32_t starving_total = 0;
+    uint32_t eligible_starving_total = 0;
+    uint32_t individually_blocked_count = 0;
     uint32_t starving_admitted = 0;
     uint32_t union_experts = 0;
     uint32_t resident_expert_budget = 0;
     uint32_t missed_experts = 0;
     uint64_t active_kv_tokens = 0;
+    bool mixed_expert_coverage = false;
     double predicted_step_ms = 0.0;
     double predicted_tokens_per_sec = 0.0;
 
@@ -409,20 +414,51 @@ public:
         }
 
         const size_t n = active_requests.size();
-        const uint32_t max_possible_w = static_cast<uint32_t>(
-            std::min<size_t>(n, static_cast<size_t>(cfg_.hard_max_width)));
 
+        // Classify individually feasible requests BEFORE packing so a single individually-blocked
+        // aged request (e.g. context > max_active_kv_tokens) cannot starve feasible work indefinitely!
+        std::array<bool, bigrabbit_detail::kMaxTrackedRequests> eligible{};
+        size_t eligible_count = 0;
         uint32_t starving_total = 0;
+        uint32_t eligible_starving_total = 0;
+        uint32_t blocked_count = 0;
         for (size_t i = 0; i < n; ++i) {
-            if (active_requests[i].wait_steps >= cfg_.age_starvation_threshold) {
-                ++starving_total;
+            const bool is_starving = active_requests[i].wait_steps >= cfg_.age_starvation_threshold;
+            if (is_starving) ++starving_total;
+            const bool ok = is_request_individually_feasible_locked(active_requests[i], external_pinned_kv_bytes);
+            eligible[i] = ok;
+            if (ok) {
+                ++eligible_count;
+                if (is_starving) ++eligible_starving_total;
+            } else {
+                ++blocked_count;
             }
         }
         out.starving_total = starving_total;
+        out.eligible_starving_total = eligible_starving_total;
+        out.individually_blocked_count = blocked_count;
+
+        if (eligible_count == 0) {
+            ++stats_.no_feasible_rejections;
+            out.status = BigRabbitStatus::NoFeasibleCandidate;
+            out.action = BigRabbitResizeAction::None;
+            return out;
+        }
+
+        const uint32_t max_possible_w = static_cast<uint32_t>(std::min<size_t>(
+            eligible_count,
+            std::min<size_t>(static_cast<size_t>(cfg_.hard_max_width),
+                             static_cast<size_t>(cfg_.max_batch_tokens))));
+
+        // Desired fairness floor (clamped to feasible request/batch limits; supports non-power-of-two widths!).
+        const uint32_t raw_fair_floor =
+            (eligible_starving_total > 0)
+                ? std::min<uint32_t>(max_possible_w, std::max<uint32_t>(1u, cfg_.min_fair_width))
+                : 1u;
 
         // Build deduplicated sorted candidate width list bounded by max_possible_w.
-        // Always include min(max_possible_w, cfg_.min_fair_width) if not already present,
-        // and include current_width_ (when feasible) so hysteresis can compare against current width!
+        // Always include non-power-of-two fairness widths (raw_fair_floor, eligible_starving_total clamped,
+        // max_possible_w) AND current_width_ so fairness and hysteresis evaluate exact feasible widths!
         std::array<uint32_t, bigrabbit_detail::kMaxCandidates> widths{};
         size_t width_count = 0;
         auto push_width = [&](uint32_t w) noexcept {
@@ -433,49 +469,97 @@ public:
             widths[width_count++] = w;
         };
 
+        // Insert critical non-power-of-two / fairness / current widths FIRST so they are never crowded out!
+        push_width(1u);
+        push_width(max_possible_w);
+        if (eligible_starving_total > 0) {
+            push_width(raw_fair_floor);
+            push_width(std::min<uint32_t>(max_possible_w, eligible_starving_total));
+        }
+        if (current_width_ > 0 && current_width_ <= max_possible_w) {
+            push_width(current_width_);
+        }
         for (size_t i = 0; i < cfg_.candidate_count; ++i) {
             if (cfg_.candidate_widths[i] <= max_possible_w) {
                 push_width(cfg_.candidate_widths[i]);
             }
-        }
-        // Always ensure width 1 and max_possible_w are evaluable if space remains.
-        push_width(1u);
-        push_width(max_possible_w);
-        if (current_width_ > 0 && current_width_ <= max_possible_w) {
-            push_width(current_width_);
         }
         std::sort(widths.begin(), widths.begin() + static_cast<std::ptrdiff_t>(width_count));
 
         // Evaluate every candidate width using fixed stack scratch (ZERO heap allocations!).
         std::array<std::array<size_t, bigrabbit_detail::kMaxTrackedRequests>, bigrabbit_detail::kMaxCandidates>
             cand_indices{};
-        out.candidate_eval_count = width_count;
-
-        const uint32_t eff_fair_floor = std::min<uint32_t>(
-            max_possible_w, std::max<uint32_t>(1u, cfg_.min_fair_width));
 
         bool any_feasible = false;
-        size_t best_idx = 0;
-        bool best_meets_fair_floor = false;
-
+        uint32_t max_feasible_width = 0;
         for (size_t ci = 0; ci < width_count; ++ci) {
             const uint32_t w = widths[ci];
             BigRabbitCandidateEval ev{};
             select_and_evaluate_candidate_locked(
-                active_requests, w, external_pinned_kv_bytes, cand_indices[ci], ev);
+                active_requests, eligible, w, external_pinned_kv_bytes, cand_indices[ci], ev);
             out.candidate_evals[ci] = ev;
+            if (ev.feasible) {
+                any_feasible = true;
+                if (w > max_feasible_width) max_feasible_width = w;
+            }
+        }
 
+        // If raw_fair_floor > max_feasible_width (e.g., collective VRAM/KV cap blocked width=4 while
+        // non-power-of-two width=3 fits!), probe downward from raw_fair_floor - 1 to find the exact
+        // largest feasible fairness width and include it in candidate evaluation!
+        if (eligible_starving_total > 0 && max_feasible_width < raw_fair_floor &&
+            width_count < bigrabbit_detail::kMaxCandidates) {
+            for (uint32_t probe_w = raw_fair_floor - 1u; probe_w > max_feasible_width; --probe_w) {
+                bool already = false;
+                for (size_t ci = 0; ci < width_count; ++ci) {
+                    if (widths[ci] == probe_w) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) continue;
+                BigRabbitCandidateEval ev{};
+                std::array<size_t, bigrabbit_detail::kMaxTrackedRequests> tmp_idx{};
+                select_and_evaluate_candidate_locked(
+                    active_requests, eligible, probe_w, external_pinned_kv_bytes, tmp_idx, ev);
+                if (ev.feasible) {
+                    const size_t pos = width_count++;
+                    widths[pos] = probe_w;
+                    cand_indices[pos] = tmp_idx;
+                    out.candidate_evals[pos] = ev;
+                    any_feasible = true;
+                    max_feasible_width = probe_w;
+                    break;
+                }
+            }
+        }
+        out.candidate_eval_count = width_count;
+
+        if (!any_feasible) {
+            ++stats_.no_feasible_rejections;
+            out.status = BigRabbitStatus::NoFeasibleCandidate;
+            out.action = BigRabbitResizeAction::None;
+            return out;
+        }
+
+        // Effective feasible fairness width floor: largest feasible width up to raw_fair_floor!
+        const uint32_t eff_fair_floor =
+            (eligible_starving_total > 0) ? std::min<uint32_t>(raw_fair_floor, max_feasible_width) : 1u;
+
+        size_t best_idx = 0;
+        bool best_set = false;
+        bool best_meets_fair_floor = false;
+        for (size_t ci = 0; ci < width_count; ++ci) {
+            const auto& ev = out.candidate_evals[ci];
             if (!ev.feasible) continue;
 
-            const bool meets_floor = (w >= eff_fair_floor) || (starving_total == 0);
-            if (!any_feasible) {
-                any_feasible = true;
+            const bool meets_floor = (ev.width >= eff_fair_floor) || (eligible_starving_total == 0);
+            if (!best_set) {
+                best_set = true;
                 best_idx = ci;
                 best_meets_fair_floor = meets_floor;
                 continue;
             }
-
-            // Prefer feasible candidates satisfying the fairness floor when any exist.
             if (meets_floor && !best_meets_fair_floor) {
                 best_idx = ci;
                 best_meets_fair_floor = true;
@@ -490,20 +574,16 @@ public:
             const double margin = best_tps * cfg_.tie_epsilon_rel;
             if (ev.predicted_tokens_per_sec > best_tps + margin) {
                 best_idx = ci;
+            } else if (ev.predicted_tokens_per_sec >= best_tps - margin &&
+                       ev.width < out.candidate_evals[best_idx].width) {
+                best_idx = ci;
             }
-        }
-
-        if (!any_feasible) {
-            ++stats_.no_feasible_rejections;
-            out.status = BigRabbitStatus::NoFeasibleCandidate;
-            out.action = BigRabbitResizeAction::None;
-            return out;
         }
 
         const uint32_t best_w = out.candidate_evals[best_idx].width;
         out.best_unconstrained_width = best_w;
 
-        // Apply hysteresis, stability window, and hard-capacity clamp!
+        // Apply hard-capacity clamp, fairness-before-hysteresis override, then throughput hysteresis & dwell!
         size_t chosen_idx = best_idx;
         BigRabbitResizeAction action = BigRabbitResizeAction::None;
 
@@ -529,7 +609,7 @@ public:
             chosen_idx = best_idx;
             action = BigRabbitResizeAction::InitialSelect;
         } else if (current_width_ > max_possible_w) {
-            // Fewer active requests than current_width_ — shrink cleanly to best feasible without thrash penalty.
+            // Fewer eligible requests/tokens than current_width_ — shrink cleanly to best feasible.
             current_width_ = best_w;
             pending_target_width_ = 0;
             pending_confirm_steps_ = 0;
@@ -546,6 +626,15 @@ public:
             chosen_idx = best_idx;
             action = BigRabbitResizeAction::HardCapacityClamp;
             ++stats_.resizes_hard_clamp;
+        } else if (eligible_starving_total > 0 && current_width_ < eff_fair_floor && best_w >= eff_fair_floor) {
+            // Fairness-before-hysteresis: eligible aged demand MUST override throughput dwell & hysteresis!
+            current_width_ = best_w;
+            pending_target_width_ = 0;
+            pending_confirm_steps_ = 0;
+            steps_since_last_resize_ = 0;
+            chosen_idx = best_idx;
+            action = BigRabbitResizeAction::FairnessFloorOverride;
+            ++stats_.resizes_grow;
         } else if (best_w == current_width_) {
             // Best width equals current width -> steady state!
             pending_target_width_ = 0;
@@ -616,6 +705,7 @@ public:
         out.resident_expert_budget = chosen_ev.resident_expert_budget;
         out.missed_experts = chosen_ev.missed_experts;
         out.active_kv_tokens = chosen_ev.active_kv_tokens;
+        out.mixed_expert_coverage = chosen_ev.mixed_expert_coverage;
         out.predicted_step_ms = chosen_ev.predicted_step_ms;
         out.predicted_tokens_per_sec = chosen_ev.predicted_tokens_per_sec;
         out.selected_count = chosen_ev.width;
@@ -739,8 +829,36 @@ private:
         return a.request_id < b.request_id;
     }
 
+    bool fits_collective_caps_locked(uint64_t kv_tokens,
+                                     uint64_t batch_tokens,
+                                     uint64_t external_pinned_kv_bytes) const noexcept {
+        if (batch_tokens == 0 || batch_tokens > cfg_.max_batch_tokens) return false;
+        if (kv_tokens > cfg_.max_active_kv_tokens) return false;
+        const auto& m = cfg_.model;
+        uint64_t subset_kv_bytes = 0;
+        uint64_t total_kv_bytes = 0;
+        uint64_t hot_floor_bytes = 0;
+        uint64_t mandatory_bytes = 0;
+        uint64_t min_vram_required = 0;
+        if (!bigrabbit_detail::checked_mul_u64(kv_tokens, m.kv_bytes_per_token, subset_kv_bytes)) return false;
+        if (!bigrabbit_detail::checked_add_u64(subset_kv_bytes, external_pinned_kv_bytes, total_kv_bytes)) return false;
+        if (!bigrabbit_detail::checked_mul_u64(
+                static_cast<uint64_t>(m.pinned_hot_experts), m.bytes_per_expert_slot, hot_floor_bytes)) {
+            return false;
+        }
+        if (!bigrabbit_detail::checked_add_u64(m.reserved_overhead_bytes, total_kv_bytes, mandatory_bytes)) return false;
+        if (!bigrabbit_detail::checked_add_u64(mandatory_bytes, hot_floor_bytes, min_vram_required)) return false;
+        return min_vram_required <= m.vram_pool_bytes;
+    }
+
+    bool is_request_individually_feasible_locked(const BigRabbitRequest& r,
+                                                 uint64_t external_pinned_kv_bytes) const noexcept {
+        return fits_collective_caps_locked(r.context_tokens, r.decode_tokens_this_step, external_pinned_kv_bytes);
+    }
+
     void select_and_evaluate_candidate_locked(
         std::span<const BigRabbitRequest> active_requests,
+        const std::array<bool, bigrabbit_detail::kMaxTrackedRequests>& eligible,
         uint32_t width,
         uint64_t external_pinned_kv_bytes,
         std::array<size_t, bigrabbit_detail::kMaxTrackedRequests>& out_indices,
@@ -750,11 +868,16 @@ private:
         const size_t n = active_requests.size();
         if (width == 0 || width > n) return;
 
-        // Step A: Build deterministic priority order on stack (0 allocations!).
+        // Step A: Build deterministic priority order ONLY over individually-feasible requests (0 allocations!).
         std::array<size_t, bigrabbit_detail::kMaxTrackedRequests> order{};
         std::array<bool, bigrabbit_detail::kMaxTrackedRequests> picked{};
-        for (size_t i = 0; i < n; ++i) order[i] = i;
-        std::sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(n),
+        size_t elig_n = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (eligible[i]) order[elig_n++] = i;
+        }
+        if (width > elig_n) return;
+
+        std::sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(elig_n),
                   [&](size_t ia, size_t ib) noexcept {
                       return higher_priority_locked(active_requests[ia], active_requests[ib]);
                   });
@@ -762,104 +885,105 @@ private:
         std::array<uint64_t, bigrabbit_detail::kExpertBitmapWords> union_bm{};
         size_t sel_cnt = 0;
         uint32_t starving_admitted = 0;
+        uint64_t cur_kv = 0;
+        uint64_t cur_batch = 0;
 
-        // Step B: Admit starving requests FIRST (fairness/age floor!).
-        for (size_t oi = 0; oi < n && sel_cnt < width; ++oi) {
+        auto can_add_request = [&](const BigRabbitRequest& r) noexcept -> bool {
+            uint64_t next_kv = 0, next_batch = 0;
+            if (!bigrabbit_detail::checked_add_u64(cur_kv, r.context_tokens, next_kv)) return false;
+            if (!bigrabbit_detail::checked_add_u64(cur_batch, r.decode_tokens_this_step, next_batch)) return false;
+            return fits_collective_caps_locked(next_kv, next_batch, external_pinned_kv_bytes);
+        };
+
+        // Step B: Admit collectively-fitting starving requests FIRST (fairness/age floor!).
+        for (size_t oi = 0; oi < elig_n && sel_cnt < width; ++oi) {
             const size_t idx = order[oi];
-            if (active_requests[idx].wait_steps < cfg_.age_starvation_threshold) break;
+            const auto& r = active_requests[idx];
+            if (r.wait_steps < cfg_.age_starvation_threshold) break;
+            if (!can_add_request(r)) continue; // Collective cap skip: try next fitting aged/feasible request!
             picked[idx] = true;
             out_indices[sel_cnt++] = idx;
             ++starving_admitted;
-            bigrabbit_detail::or_bitmap(union_bm, active_requests[idx].expert_bitmap.words);
+            cur_kv += r.context_tokens;
+            cur_batch += r.decode_tokens_this_step;
+            bigrabbit_detail::or_bitmap(union_bm, r.expert_bitmap.words);
         }
 
-        // Step C: Fill remaining slots up to `width`:
-        //   - If affinity_pack_non_starving && bitmaps present: greedily choose the remaining request
-        //     adding the FEWEST new routed experts to union_bm (breaking ties by priority order!).
-        //   - Otherwise: fill in pure deterministic priority order.
-        bool any_bitmap = false;
-        for (size_t i = 0; i < n; ++i) {
-            if (!active_requests[i].expert_bitmap.empty()) {
-                any_bitmap = true;
-                break;
-            }
-        }
-
+        // Step C: Fill remaining slots up to `width` from collectively-fitting eligible requests:
+        //   - When affinity_pack_non_starving is enabled and at least one request is already selected,
+        //     evaluate marginal added experts CONSERVATIVELY for BOTH bitmap and empty-bitmap requests
+        //     (NEVER treat an empty-bitmap request with estimated_unique_experts > 0 as 0 marginal!).
+        const double keep_new = 1.0 - cfg_.model.fallback_pairwise_overlap;
         while (sel_cnt < width) {
-            size_t best_oi = n;
+            size_t best_oi = elig_n;
             uint32_t best_added = std::numeric_limits<uint32_t>::max();
-            for (size_t oi = 0; oi < n; ++oi) {
+            for (size_t oi = 0; oi < elig_n; ++oi) {
                 const size_t idx = order[oi];
                 if (picked[idx]) continue;
-                if (!cfg_.affinity_pack_non_starving || !any_bitmap || sel_cnt == 0) {
+                const auto& r = active_requests[idx];
+                if (!can_add_request(r)) continue;
+                if (!cfg_.affinity_pack_non_starving || sel_cnt == 0) {
                     best_oi = oi;
                     break;
                 }
-                const uint32_t added = bigrabbit_detail::popcount_added(
-                    union_bm, active_requests[idx].expert_bitmap.words);
+                uint32_t added = 0;
+                if (!r.expert_bitmap.empty()) {
+                    added = bigrabbit_detail::popcount_added(union_bm, r.expert_bitmap.words);
+                } else {
+                    const double est_add = static_cast<double>(r.estimated_unique_experts) * keep_new;
+                    added = static_cast<uint32_t>(std::ceil(std::max(0.0, est_add)));
+                }
                 if (added < best_added) {
                     best_added = added;
                     best_oi = oi;
                     if (added == 0) break; // Optimal zero-marginal-expert match!
                 }
             }
-            if (best_oi >= n) break;
+            if (best_oi >= elig_n) break;
             const size_t idx = order[best_oi];
+            const auto& r = active_requests[idx];
             picked[idx] = true;
             out_indices[sel_cnt++] = idx;
-            bigrabbit_detail::or_bitmap(union_bm, active_requests[idx].expert_bitmap.words);
+            cur_kv += r.context_tokens;
+            cur_batch += r.decode_tokens_this_step;
+            bigrabbit_detail::or_bitmap(union_bm, r.expert_bitmap.words);
         }
 
-        // Step D: Check hard capacity limits (batch tokens, active KV tokens, VRAM pool).
-        uint64_t active_kv_tokens = 0;
-        uint64_t batch_tokens = 0;
-        for (size_t i = 0; i < sel_cnt; ++i) {
-            const auto& r = active_requests[out_indices[i]];
-            if (!bigrabbit_detail::checked_add_u64(active_kv_tokens, r.context_tokens, active_kv_tokens)) return;
-            if (!bigrabbit_detail::checked_add_u64(batch_tokens, r.decode_tokens_this_step, batch_tokens)) return;
-        }
-        if (batch_tokens == 0 || batch_tokens > cfg_.max_batch_tokens) return;
-        if (active_kv_tokens > cfg_.max_active_kv_tokens) return;
+        if (sel_cnt != width) return; // Could not assemble `width` collectively-feasible requests!
 
+        // Step D: Compute exact VRAM & resident expert budget for the verified feasible subset.
+        const uint64_t active_kv_tokens = cur_kv;
+        const uint64_t batch_tokens = cur_batch;
         const auto& m = cfg_.model;
-        uint64_t subset_kv_bytes = 0;
-        uint64_t total_kv_bytes = 0;
-        uint64_t hot_floor_bytes = 0;
-        uint64_t mandatory_bytes = 0;
-        if (!bigrabbit_detail::checked_mul_u64(active_kv_tokens, m.kv_bytes_per_token, subset_kv_bytes)) return;
-        if (!bigrabbit_detail::checked_add_u64(subset_kv_bytes, external_pinned_kv_bytes, total_kv_bytes)) return;
-        if (!bigrabbit_detail::checked_mul_u64(
-                static_cast<uint64_t>(m.pinned_hot_experts), m.bytes_per_expert_slot, hot_floor_bytes)) {
-            return;
-        }
-        if (!bigrabbit_detail::checked_add_u64(m.reserved_overhead_bytes, total_kv_bytes, mandatory_bytes)) return;
-        uint64_t min_vram_required = 0;
-        if (!bigrabbit_detail::checked_add_u64(mandatory_bytes, hot_floor_bytes, min_vram_required)) return;
-        if (min_vram_required > m.vram_pool_bytes) {
-            // Hard VRAM capacity violated: KV + reserved + permanent hot-expert floor exceeds VRAM!
-            return;
-        }
-
+        const uint64_t subset_kv_bytes = active_kv_tokens * m.kv_bytes_per_token;
+        const uint64_t total_kv_bytes = subset_kv_bytes + external_pinned_kv_bytes;
+        const uint64_t mandatory_bytes = m.reserved_overhead_bytes + total_kv_bytes;
         const uint64_t avail_expert_bytes = m.vram_pool_bytes - mandatory_bytes;
         const uint64_t raw_slots = avail_expert_bytes / m.bytes_per_expert_slot;
         const uint32_t resident_budget = static_cast<uint32_t>(std::min<uint64_t>(
             static_cast<uint64_t>(m.total_experts),
             std::max<uint64_t>(static_cast<uint64_t>(m.pinned_hot_experts), raw_slots)));
 
-        // Step E: Compute routed expert working-set union size.
-        uint32_t union_experts = 0;
-        if (any_bitmap) {
-            union_experts = std::min<uint32_t>(m.total_experts, bigrabbit_detail::popcount_bitmap(union_bm));
-        } else {
-            double est = 0.0;
-            const double keep_new = 1.0 - m.fallback_pairwise_overlap;
-            for (size_t i = 0; i < sel_cnt; ++i) {
-                const double u = static_cast<double>(active_requests[out_indices[i]].estimated_unique_experts);
-                est = (i == 0) ? u : (est + u * keep_new);
+        // Step E: Compute routed expert working-set union distinguishing exact vs mixed vs fallback coverage!
+        //   - Start with exact union of all selected requests that provide non-empty bitmaps.
+        //   - Add conservative overlap-adjusted estimates for EVERY selected request with an empty bitmap
+        //     (never zeroing out unknown-bitmap estimates just because another request had a bitmap!).
+        size_t sel_with_bm = 0;
+        size_t sel_without_bm = 0;
+        double est_union = static_cast<double>(bigrabbit_detail::popcount_bitmap(union_bm));
+        for (size_t i = 0; i < sel_cnt; ++i) {
+            const auto& r = active_requests[out_indices[i]];
+            if (!r.expert_bitmap.empty()) {
+                ++sel_with_bm;
+            } else {
+                ++sel_without_bm;
+                const double u = static_cast<double>(r.estimated_unique_experts);
+                est_union = (est_union == 0.0) ? u : (est_union + u * keep_new);
             }
-            const double clamped = std::min<double>(static_cast<double>(m.total_experts), std::max(0.0, est));
-            union_experts = static_cast<uint32_t>(std::llround(clamped));
         }
+        const double clamped_union = std::min<double>(
+            static_cast<double>(m.total_experts), std::max(0.0, est_union));
+        const uint32_t union_experts = static_cast<uint32_t>(std::llround(clamped_union));
 
         const uint32_t missed_experts =
             (union_experts > resident_budget) ? (union_experts - resident_budget) : 0u;
@@ -884,6 +1008,7 @@ private:
         ev.missed_experts = missed_experts;
         ev.active_kv_tokens = active_kv_tokens;
         ev.active_kv_bytes = total_kv_bytes;
+        ev.mixed_expert_coverage = (sel_with_bm > 0 && sel_without_bm > 0);
         ev.predicted_compute_ms = compute_ms;
         ev.predicted_transfer_ms = transfer_ms;
         ev.predicted_step_ms = step_ms;

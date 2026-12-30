@@ -1295,6 +1295,123 @@ void test_wave_aw_shutdown_configure_drain_and_inflight_source_leases() {
 
         cache.shutdown();
     }
+
+    // ---- (c) Wave AZ: concurrent configure() + shutdown() barrier serialization while old request closes ----
+    for (int iter = 0; iter < 4; ++iter) {
+        LazyImageRowCache cache(make_cfg(2048u));
+        Gate req_opened;
+        Gate allow_req_close;
+        Gate life_go;
+        std::atomic<int> life_ready{0};
+
+        const auto id0 = make_identity(9601 + iter, 1, 1280, 720, kRows, kDim);
+        const auto src0 = make_source_bytes(71 + iter, 512);
+
+        std::thread req_thr([&]() {
+            auto s = cache.begin_request(500 + static_cast<uint64_t>(iter));
+            CHECK(s.valid());
+            CHECK(cache.register_span(s, id0, 0, src0).status == LazyImageStatus::Ok);
+            req_opened.signal();
+            CHECK(allow_req_close.wait_for(kJoinTimeout));
+            s.close();
+        });
+        CHECK(req_opened.wait_for(kJoinTimeout));
+
+        std::promise<void> cfg_done, shut_done;
+        auto cfg_fut = cfg_done.get_future();
+        auto shut_fut = shut_done.get_future();
+
+        std::thread cfg_thr([&]() {
+            life_ready.fetch_add(1, std::memory_order_release);
+            CHECK(life_go.wait_for(kJoinTimeout));
+            CHECK(cache.configure(make_cfg(4096u)));
+            cfg_done.set_value();
+        });
+        std::thread shut_thr([&]() {
+            life_ready.fetch_add(1, std::memory_order_release);
+            CHECK(life_go.wait_for(kJoinTimeout));
+            cache.shutdown();
+            shut_done.set_value();
+        });
+
+        while (life_ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+        life_go.signal();
+
+        // Wait until first lifecycle op enters drain (disables cache), then close old request!
+        const auto dl = std::chrono::steady_clock::now() + kJoinTimeout;
+        while (cache.enabled() && std::chrono::steady_clock::now() < dl) std::this_thread::yield();
+        allow_req_close.signal();
+
+        // Both concurrent configure() and shutdown() MUST serialize cleanly and finish promptly!
+        CHECK(cfg_fut.wait_for(kJoinTimeout) == std::future_status::ready);
+        CHECK(shut_fut.wait_for(kJoinTimeout) == std::future_status::ready);
+        req_thr.join();
+        cfg_thr.join();
+        shut_thr.join();
+
+        const auto st = cache.stats();
+        CHECK(st.active_requests == 0);
+        CHECK(st.active_encodes == 0);
+        CHECK(st.active_source_leases == 0);
+        CHECK(st.active_request_source_bytes == 0);
+        cache.shutdown();
+    }
+
+    // ---- (d) Wave AZ: strict physical source cap during drop (charged until AFTER buffer frees outside mu!) ----
+    {
+        constexpr size_t kCap = 1000u;
+        LazyImageRowCache cache(make_cfg(kCap));
+        const auto id0 = make_identity(9701, 1, 1280, 720, kRows, kDim);
+        const auto id1 = make_identity(9702, 1, 1280, 720, kRows, kDim);
+        const auto id2 = make_identity(9703, 1, 1280, 720, kRows, kDim);
+        const auto src600 = make_source_bytes(81, 600);
+        const auto src500 = make_source_bytes(82, 500);
+        const auto src400 = make_source_bytes(83, 400);
+
+        Gate in_free_window;
+        Gate allow_free;
+        std::atomic<bool> arm_pause{false};
+        cache.set_allocation_fault_injector([&](const char* site) {
+            if (arm_pause.load(std::memory_order_acquire) &&
+                std::strcmp(site, "source_free_before_reclaim") == 0) {
+                arm_pause.store(false, std::memory_order_release);
+                in_free_window.signal();
+                CHECK(allow_free.wait_for(kJoinTimeout));
+            }
+        });
+
+        auto s1 = cache.begin_request(601);
+        auto s2 = cache.begin_request(602);
+        CHECK(cache.register_span(s1, id0, 0, src600).status == LazyImageStatus::Ok);
+        CHECK(cache.stats().active_request_source_bytes == 600u);
+
+        // Thread A drops s1's 600 B source and pauses BEFORE the physical vector is freed outside mu!
+        arm_pause.store(true, std::memory_order_release);
+        std::thread dropper([&]() {
+            CHECK(cache.release_consumed_before(s1, 16, /*drop_sources=*/true) == LazyImageStatus::Ok);
+        });
+
+        CHECK(in_free_window.wait_for(kJoinTimeout));
+        // Physical 600 B buffer is STILL alive in `to_free` -> MUST still be charged against cap!
+        CHECK(cache.stats().active_request_source_bytes == 600u);
+        CHECK(cache.register_span(s2, id1, 0, src500).status == LazyImageStatus::SourceBudgetExceeded);
+        CHECK(cache.register_span(s2, id1, 0, src400).status == LazyImageStatus::Ok);
+        CHECK(cache.stats().active_request_source_bytes == 1000u);
+        CHECK(cache.stats().peak_request_source_bytes <= kCap);
+
+        // Unpause dropper -> physical buffer frees FIRST, then pending-free bytes release (1000 -> 400)!
+        allow_free.signal();
+        dropper.join();
+        CHECK(cache.stats().active_request_source_bytes == 400u);
+        CHECK(cache.register_span(s2, id2, 32, src600).status == LazyImageStatus::Ok);
+        CHECK(cache.stats().active_request_source_bytes == 1000u);
+        CHECK(cache.stats().peak_request_source_bytes <= kCap);
+
+        s1.close();
+        s2.close();
+        CHECK(cache.stats().active_request_source_bytes == 0u);
+        cache.shutdown();
+    }
 }
 
 } // namespace

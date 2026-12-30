@@ -572,6 +572,75 @@ void test_wave_ax_map_ledger_quiescent_teardown_and_throwing_zero() {
         CHECK(gov.all_kv_committed_pages_zeroed());
         CHECK(gov.shutdown() == VmmLendStatus::Ok);
     }
+
+    // ---- (d) Wave AZ: zero-alloc fixed per-page ledger & noexcept post-import publication fault tests ----
+    {
+        FakeVmmLedger ledger;
+        std::string fault_site;
+        int import_calls = 0;
+        auto ops = ledger.ops();
+        auto orig_import = ops.import_handle;
+        ops.import_handle = [&](uint32_t sid, uint64_t va_ep) -> bool {
+            ++import_calls;
+            return orig_import(sid, va_ep);
+        };
+        ops.alloc_fault = [&](const char* site) {
+            if (!fault_site.empty() && fault_site == site) {
+                throw std::bad_alloc();
+            }
+        };
+
+        Dsv41VmmLendingGovernor gov(make_4card_128k_cfg(30, 2), ops);
+        const uint32_t free0 = gov.stats().free_pages;
+
+        // 1. Pre-map allocation faults ("lend_prealloc", "lend_slot_prealloc") -> 0 maps, 0 imports, 0 slot leaks!
+        for (const char* site : {"lend_prealloc", "lend_slot_prealloc"}) {
+            fault_site = site;
+            ledger.map_calls = 0;
+            import_calls = 0;
+            bool caught = false;
+            try { (void)gov.lend_expert_slot(50); } catch (const std::bad_alloc&) { caught = true; }
+            CHECK(caught);
+            CHECK(ledger.map_calls == 0);
+            CHECK(import_calls == 0);
+            CHECK(ledger.mapped.empty() && gov.mapped_page_count() == 0u);
+            CHECK(gov.stats().free_pages == free0 && gov.stats().lent_published_slots == 0u);
+        }
+
+        // 2. Post-map / pre-import allocation fault ("lend_pre_import") -> rolls back all 5 mapped pages
+        //    AND pre-inserted unpublished slot cleanly via zero-alloc fixed ledger (0 imports called)!
+        fault_site = "lend_pre_import";
+        import_calls = 0;
+        bool caught = false;
+        try { (void)gov.lend_expert_slot(51); } catch (const std::bad_alloc&) { caught = true; }
+        CHECK(caught);
+        CHECK(import_calls == 0);
+        ledger.verify_matches(gov);
+        CHECK(ledger.mapped.empty() && gov.stats().free_pages == free0);
+        CHECK(gov.stats().lent_published_slots == 0u);
+
+        // 3. Post-map / pre-import fault + unmap failure on 1 rollback page -> exact (pid, va_epoch)
+        //    retained in Removing + fixed ledger until retry_removing_pages() succeeds!
+        ledger.unmap_calls = 0; ledger.unmap_false_at = 3;
+        caught = false;
+        try { (void)gov.lend_expert_slot(52); } catch (const std::bad_alloc&) { caught = true; }
+        CHECK(caught);
+        fault_site.clear();
+        ledger.unmap_false_at = -1;
+        CHECK(ledger.mapped.size() == 1u && gov.stats().removing_pages == 1u);
+        ledger.verify_matches(gov);
+        CHECK(gov.retry_removing_pages() == VmmLendStatus::Ok);
+        ledger.verify_matches(gov);
+        CHECK(ledger.mapped.empty() && gov.stats().free_pages == free0);
+
+        // 4. Clean lend succeeds with noexcept publication after import_handle()!
+        auto ok = gov.lend_expert_slot(53);
+        CHECK(ok.status == VmmLendStatus::Ok && ok.page_tokens.size() == 5u);
+        CHECK(import_calls == 1);
+        ledger.verify_matches(gov);
+        CHECK(gov.shutdown() == VmmLendStatus::Ok);
+        ledger.verify_matches(gov);
+    }
 }
 
 } // namespace
