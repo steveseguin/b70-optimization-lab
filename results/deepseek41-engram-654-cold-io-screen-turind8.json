@@ -1,0 +1,282 @@
+{
+  "binary_sha256_full": "d73b71dcce9e7def30531cb0d2a6556a92f4f1cf31f915826d0082772f445145",
+  "build_64_worker_pool": false,
+  "digests": {
+    "binary_sha256_full": "d73b71dcce9e7def30531cb0d2a6556a92f4f1cf31f915826d0082772f445145",
+    "draft_sha256_full": "adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887",
+    "engram_sha256_prefix_1mib": "f6f573a53d29344808e226f89ed14dcca3fc1f7bd34f3b74fe4255ab63c0fd9b",
+    "engram_size_bytes": 202758032592,
+    "model_shard1_sha256_prefix_1mib": "9200f0abe68dcf16222842c00d8a2b663f523801eb27f3abf2a2cb051212788d",
+    "model_shard1_size_bytes": 5782365
+  },
+  "dmesg_fault_delta": null,
+  "dmesg_note": "dmesg: read kernel buffer failed: Operation not permitted",
+  "engram_defaults": "fast=1 workers=32 threads=32 lookahead=1 engram_raw_mxfp8=1 uring_direct=1 qd=8 cache_mb=64 staging_mib=2",
+  "fault_gate": {
+    "clean": true,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "dmesg: read kernel buffer failed: Operation not permitted",
+    "journal_error": null,
+    "journal_fault_count": 0,
+    "journal_ok": true,
+    "stderr_fault_count": 0,
+    "total_new_gpu_faults": 0
+  },
+  "host": "turind8 (6x Intel Arc Pro B70 32 GiB BMG-G31, EP6, AMD EPYC 9015 8-core, 15 GiB RAM)",
+  "host_cache_mb": 0,
+  "issue": 654,
+  "max_cold_exposed_engram_wait_pct": 0.0021,
+  "notes": [
+    "No system-wide OS page cache drop was performed; O_DIRECT io_uring bypasses OS page cache directly.",
+    "Unseen prose generator produced moderate n-gram diversity (uniq_bi=0.2911/0.1659, uniq_tri=0.5358/0.3875) while still driving ~76% RowCache miss rates and 4.61/17.60 GiB of real O_DIRECT NVMe reads per pass.",
+    "Cold-minus-warm wall delta is dominated by first-chunk (pos=0 M=512) GPU/module initialization (885.7 ms at 32K, 608.0 ms at 126K), while pos=0 Engram wait was 0.011 ms / 0.005 ms."
+  ],
+  "nvme_device": "Samsung SSD 9100 PRO 1TB (nvme0n1)",
+  "run_stage2_cpu_microbench": false,
+  "runs": [
+    {
+      "cold_minus_warm_feed_ms": 964.88,
+      "configured_ctx": 65536,
+      "diversity": {
+        "total_tokens": 32768,
+        "unique_bigram_ratio": 0.2911,
+        "unique_bigrams": 9539,
+        "unique_token_ratio": 0.0515,
+        "unique_tokens": 1687,
+        "unique_trigram_ratio": 0.5358,
+        "unique_trigrams": 17556
+      },
+      "label": "run_32k",
+      "load_s": 366.25,
+      "passes": [
+        {
+          "actual_prompt_tokens": 32768,
+          "configured_ctx": 65536,
+          "eval_tokens": 32768,
+          "exposed_engram_wait_e0_ms": 0.086,
+          "exposed_engram_wait_e1_ms": 0.098,
+          "exposed_engram_wait_pct_of_prefill": 0.0,
+          "exposed_engram_wait_total_ms": 0.184,
+          "feed_ms": 9872.74,
+          "first_tok_ms": 0.0,
+          "nvme": {
+            "avg_read_latency_ms": 0.208,
+            "io_ms": 1865,
+            "nvme_avg_qd": 219.18,
+            "nvme_util_pct": 18.88,
+            "read_iops": 112388.5,
+            "read_mib": 4609.54,
+            "read_mib_s": 466.68,
+            "read_wait_ms_sum": 231357,
+            "reads_completed": 1110100
+          },
+          "pass": "cold_unseen",
+          "prefill_tok_s": 3319.04,
+          "proc": {
+            "cpu_cores_avg": 2.74,
+            "cpu_total_s": 27.1,
+            "proc_rchar_mib": 0.15,
+            "proc_read_bytes": 4940165120,
+            "proc_read_mib": 4711.31,
+            "stime_s": 4.39,
+            "threads_after": 40,
+            "utime_s": 22.71,
+            "vmhwm_mib_after": 2523.21,
+            "vmrss_mib_after": 2523.21
+          },
+          "restored": 0,
+          "ttft_ms": 9872.74,
+          "wall_s": 9.877
+        },
+        {
+          "actual_prompt_tokens": 32768,
+          "configured_ctx": 65536,
+          "eval_tokens": 32768,
+          "exposed_engram_wait_e0_ms": 0.08,
+          "exposed_engram_wait_e1_ms": 0.089,
+          "exposed_engram_wait_pct_of_prefill": 0.0,
+          "exposed_engram_wait_total_ms": 0.169,
+          "feed_ms": 8907.86,
+          "first_tok_ms": 0.0,
+          "nvme": {
+            "avg_read_latency_ms": 0.197,
+            "io_ms": 1541,
+            "nvme_avg_qd": 24.15,
+            "nvme_util_pct": 17.29,
+            "read_iops": 122620.8,
+            "read_mib": 4537.27,
+            "read_mib_s": 509.16,
+            "read_wait_ms_sum": 215174,
+            "reads_completed": 1092714
+          },
+          "pass": "warm_repeat",
+          "prefill_tok_s": 3678.55,
+          "proc": {
+            "cpu_cores_avg": 2.76,
+            "cpu_total_s": 24.58,
+            "proc_rchar_mib": 0.15,
+            "proc_read_bytes": 4757590016,
+            "proc_read_mib": 4537.19,
+            "stime_s": 2.64,
+            "threads_after": 40,
+            "utime_s": 21.94,
+            "vmhwm_mib_after": 2523.27,
+            "vmrss_mib_after": 2523.27
+          },
+          "restored": 0,
+          "ttft_ms": 8907.86,
+          "wall_s": 8.911
+        }
+      ],
+      "pos0_cold_engram_wait_total_ms": 0.011,
+      "pos0_cold_minus_warm_ms": 885.7,
+      "pos0_cold_ms": 1012.4,
+      "pos0_warm_ms": 126.7,
+      "seed": 65401,
+      "target_prompt_tokens": 32768,
+      "telemetry": {
+        "engram_cache_stats": {
+          "bytes": 35921984,
+          "evictions": 2072096,
+          "hits": 694638,
+          "misses": 2203168
+        },
+        "engram_reader_banner": "fast=1 workers=32 threads=32 lookahead=1 engram_raw_mxfp8=1 (B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD / _RAW_MXFP8)",
+        "forward_summary": {
+          "chunks": 128,
+          "engram_wait_e0_ms": 0.166,
+          "engram_wait_e1_ms": 0.187,
+          "forward_s": 18.779,
+          "tokens": 65536
+        },
+        "ready_min_free_gib": 3.134,
+        "vram_total_gib": 166.95
+      }
+    },
+    {
+      "cold_minus_warm_feed_ms": 620.42,
+      "configured_ctx": 131072,
+      "diversity": {
+        "total_tokens": 126000,
+        "unique_bigram_ratio": 0.1659,
+        "unique_bigrams": 20898,
+        "unique_token_ratio": 0.018,
+        "unique_tokens": 2271,
+        "unique_trigram_ratio": 0.3875,
+        "unique_trigrams": 48830
+      },
+      "label": "run_128k",
+      "load_s": 366.15,
+      "passes": [
+        {
+          "actual_prompt_tokens": 126000,
+          "configured_ctx": 131072,
+          "eval_tokens": 126000,
+          "exposed_engram_wait_e0_ms": 0.354,
+          "exposed_engram_wait_e1_ms": 0.413,
+          "exposed_engram_wait_pct_of_prefill": 0.0,
+          "exposed_engram_wait_total_ms": 0.767,
+          "feed_ms": 36424.97,
+          "first_tok_ms": 0.17,
+          "nvme": {
+            "avg_read_latency_ms": 0.196,
+            "io_ms": 6472,
+            "nvme_avg_qd": 42.33,
+            "nvme_util_pct": 17.76,
+            "read_iops": 116183.0,
+            "read_mib": 17603.74,
+            "read_mib_s": 483.07,
+            "read_wait_ms_sum": 828523,
+            "reads_completed": 4233903
+          },
+          "pass": "cold_unseen",
+          "prefill_tok_s": 3459.17,
+          "proc": {
+            "cpu_cores_avg": 2.66,
+            "cpu_total_s": 96.81,
+            "proc_rchar_mib": 0.58,
+            "proc_read_bytes": 18385268736,
+            "proc_read_mib": 17533.56,
+            "stime_s": 11.76,
+            "threads_after": 40,
+            "utime_s": 85.05,
+            "vmhwm_mib_after": 2691.09,
+            "vmrss_mib_after": 2506.3
+          },
+          "restored": 0,
+          "ttft_ms": 36425.14,
+          "wall_s": 36.442
+        },
+        {
+          "actual_prompt_tokens": 126000,
+          "configured_ctx": 131072,
+          "eval_tokens": 126000,
+          "exposed_engram_wait_e0_ms": 0.31,
+          "exposed_engram_wait_e1_ms": 0.373,
+          "exposed_engram_wait_pct_of_prefill": 0.0,
+          "exposed_engram_wait_total_ms": 0.683,
+          "feed_ms": 35804.55,
+          "first_tok_ms": 0.0,
+          "nvme": {
+            "avg_read_latency_ms": 0.2,
+            "io_ms": 6071,
+            "nvme_avg_qd": 23.53,
+            "nvme_util_pct": 16.95,
+            "read_iops": 117340.0,
+            "read_mib": 17454.43,
+            "read_mib_s": 487.25,
+            "read_wait_ms_sum": 841935,
+            "reads_completed": 4203420
+          },
+          "pass": "warm_repeat",
+          "prefill_tok_s": 3519.11,
+          "proc": {
+            "cpu_cores_avg": 2.66,
+            "cpu_total_s": 95.21,
+            "proc_rchar_mib": 0.58,
+            "proc_read_bytes": 18298871808,
+            "proc_read_mib": 17451.16,
+            "stime_s": 13.06,
+            "threads_after": 40,
+            "utime_s": 82.15,
+            "vmhwm_mib_after": 2691.09,
+            "vmrss_mib_after": 2417.39
+          },
+          "restored": 0,
+          "ttft_ms": 35804.55,
+          "wall_s": 35.823
+        }
+      ],
+      "pos0_cold_engram_wait_total_ms": 0.005,
+      "pos0_cold_minus_warm_ms": 608.0,
+      "pos0_cold_ms": 737.1,
+      "pos0_warm_ms": 129.1,
+      "seed": 65402,
+      "target_prompt_tokens": 126000,
+      "telemetry": {
+        "engram_cache_stats": {
+          "bytes": 35921984,
+          "evictions": 8293329,
+          "hits": 2710129,
+          "misses": 8424401
+        },
+        "engram_reader_banner": "fast=1 workers=32 threads=32 lookahead=1 engram_raw_mxfp8=1 (B70_DSV41_ENGRAM_FAST / _WORKERS / _LOOKAHEAD / _RAW_MXFP8)",
+        "forward_summary": {
+          "chunks": 494,
+          "engram_wait_e0_ms": 0.664,
+          "engram_wait_e1_ms": 0.786,
+          "forward_s": 72.224,
+          "tokens": 252000
+        },
+        "ready_min_free_gib": 3.055,
+        "vram_total_gib": 167.3
+      }
+    }
+  ],
+  "schema": "arcane-qualification-receipt-v1",
+  "stopping_criterion_pct": 5.0,
+  "timestamp_utc": "2026-12-30T10:30:11Z",
+  "title": "DeepSeek-V4.1-Flash MXFP8 Engram cold small-row I/O Stage 1 admission screen",
+  "total_new_gpu_faults": 0,
+  "verdict": "DECISIVE_STOP_NO_64_WORKER_POOL"
+}
