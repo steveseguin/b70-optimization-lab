@@ -1457,6 +1457,9 @@ jobs:
             arcane/tests/test_muse_kv_layout_714_cpu.cpp -o "$RUNNER_TEMP/test_muse_kv_layout_714_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_kv_layout_714_cpu"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_muse_sample_win_math_385_cpu.cpp -o "$RUNNER_TEMP/test_muse_sample_win_math_385_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_sample_win_math_385_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             -DB70_SHARED_HOST_ONLY -DB70_MUSE_DDTREE_STANDALONE \
             -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/src/models \
             arcane/tests/test_muse_dflash_full_fwd_590_cpu.cpp -o "$RUNNER_TEMP/test_muse_dflash_full_fwd_590_cpu"
