@@ -534,6 +534,7 @@ class TestWaveDLFailClosedSeals(unittest.TestCase):
             res = harness.run_suite_d_796_realtime_ws(
                 server_url=f"http://{addr}",
                 allow_offline_stub=False,
+                engine_inspector=eng,
             )
         finally:
             httpd.shutdown()
@@ -543,7 +544,16 @@ class TestWaveDLFailClosedSeals(unittest.TestCase):
 
         self.assertEqual(res["mode"], "live_remote")
         self.assertFalse(res["uses_synthetic_mock"])
+        self.assertTrue(res["cancel_verified"], res)
+        self.assertTrue(res["reset_isolation_verified"], res)
         self.assertTrue(res["ok"], res)
+        self.assertEqual(
+            res["checks"]["response_cancellation_and_recovery"]["cancel_turn_status"],
+            "cancelled",
+        )
+        self.assertTrue(res["checks"]["ordered_frames_and_real_adapter_prefill"]["consumed_registered_ids_ok"])
+        self.assertTrue(res["checks"]["session_reset_epoch_isolation"]["reset_event_received"])
+        self.assertTrue(res["checks"]["session_reset_epoch_isolation"]["negative_leakage_ok"])
         self.assertEqual(
             set(res["checks"].keys()),
             {
@@ -700,6 +710,133 @@ class TestWaveDLFailClosedSeals(unittest.TestCase):
             th.join(timeout=3.0)
             httpd.server_close()
             voice.close()
+
+    def test_wave_dq_797_default_require_shm_pipe_only_labeling_and_per_cap_continuation(self) -> None:
+        """#797 residual: default require_shm=True fails closed without SHM; pipe-only labels IS/SR unqualified."""
+        class _NoShmTransport(harness._OfflineMiniCpmOPipeTransport):
+            def __init__(self) -> None:
+                super().__init__(token_hint_by_cap={1: "cap1_body", 4: "cap4_body", 9: "cap9_body"})
+                self._out_q[0] = (
+                    b"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 shm_ring=0 g2=1\n"
+                )
+
+        for mode, kwargs, expect_ok in (
+            ("default", {}, False),
+            ("pipe_only", {"require_shm": False, "expected_continuation_by_cap": {1: "cap1_body", 4: "cap4_body", 9: "cap9_body"}}, True),
+            ("wrong_cont", {"require_shm": False, "expected_continuation_by_cap": {1: "MISSING_EXPECTED_TOKEN"}}, False),
+        ):
+            cli = bv.EnginePipeClient(["stub"], transport=_NoShmTransport(), vision_framing="minicpmo5")
+            try:
+                res = harness.run_suite_a_797_protocol(cli, **kwargs)
+            finally:
+                cli.close()
+            if mode == "default":
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["shm_qualified"])
+                self.assertEqual(res["qualification_level"], "pipe_only")
+                self.assertEqual(res["shm_is_sr_status"], "unqualified_missing_shm")
+            elif mode == "pipe_only":
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["qualification_level"], "pipe_only")
+                self.assertEqual(res["shm_is_sr_status"], "unqualified_missing_shm")
+            else:
+                self.assertFalse(res["ok"])
+
+    def test_wave_dq_795_isolated_nonempty_good_content_with_partial_telemetry_fails_closed(self) -> None:
+        """#795 residual: nonempty valid-OCR response with partial timings (only prompt_ms) MUST fail closed."""
+        ocr_fx = vf.generate_ocr_ui_frame(1920, 1080, seed=7951)
+        photo_fx = vf.generate_photo_synthetic_frame(1920, 1080, seed=7952)
+        good_text = " ".join(ocr_fx.expected_tokens + photo_fx.expected_tokens)
+        hints = {9: good_text, 4: good_text, 1: good_text}
+
+        # Valid nonempty OCR text + wall_ms + partial timings (`prompt_ms` ONLY — no arrival_to_fed_ms,
+        # no vision_encode_ms, no cap/chunks/rows/cached, no usage.prompt_tokens!)
+        def _partial_telemetry_good_text(_req):
+            return 200, {
+                "choices": [{"message": {"content": good_text}}],
+                "timings": {"prompt_ms": 12.5},
+            }, {}
+
+        httpd, th, url = _start_minimal_http_json_server(_partial_telemetry_good_text)
+        cli = bv.EnginePipeClient(
+            ["stub"],
+            transport=harness._OfflineMiniCpmOPipeTransport(token_hint_by_cap=hints),
+            vision_framing="minicpmo5",
+        )
+        try:
+            sb = harness.run_suite_b_795_per_cap(cli, server_url=url, caps=(1, 9), stream_http=False)
+        finally:
+            cli.close()
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+
+        self.assertFalse(sb["ok"])
+        self.assertFalse(sb["http_stage_telemetry_qualified"])
+        self.assertFalse(sb["http_cap_scaling_ok"])
+        http_recs = [c["records"][0] for c in sb["cohorts"] if c["transport"] == "http"]
+        self.assertEqual(len(http_recs), 4)
+        for r in http_recs:
+            self.assertTrue(r["gates"]["quality_ok"])  # Isolated: content quality PASSED!
+            self.assertIsNone(r["arrival_to_fed_ms"])  # prompt_ms MUST NOT substitute for arrival_to_fed_ms!
+            self.assertIsNone(r["cached"])
+            self.assertFalse(r["gates"]["cache_match_ok"])  # Unknown cached=None MUST FAIL!
+            self.assertFalse(r["gates"]["cap_match_ok"])
+            self.assertFalse(r["gates"]["telemetry_ok"])
+            self.assertFalse(r["gates"]["record_ok"])
+
+    def test_wave_dq_796_suite_c_marker_present_with_zero_cache_ops_fails_closed(self) -> None:
+        """#796 residual: engine advertising exact_slice_cache=1 without real cache hits MUST fail closed."""
+        class _FakeMarkerNoCacheTransport(harness._OfflineMiniCpmOPipeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._out_q[0] = (
+                    b"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 "
+                    b"shm_ring=1 exact_slice_cache=1 g2=1\n"
+                )
+
+            def _register_pic(self, key: int, width: int, height: int, cap: int, transport_tag: str) -> bytes:
+                # Never cache: always drop existing entry so cached flag is never emitted!
+                self._cache.pop(key, None)
+                return super()._register_pic(key, width, height, cap, transport_tag)
+
+        class _RealMarkerAndCacheTransport(harness._OfflineMiniCpmOPipeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._out_q[0] = (
+                    b"@@CAP vision=1 vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1 "
+                    b"shm_ring=1 exact_slice_cache=1 g2=1\n"
+                )
+
+        cli_fake = bv.EnginePipeClient(["stub"], transport=_FakeMarkerNoCacheTransport(), vision_framing="minicpmo5")
+        try:
+            res_fake = harness.run_suite_c_w75m5m_video_matrix(
+                n_frames=2, width=448, height=448, client=cli_fake, allow_synthetic_mock=False
+            )
+        finally:
+            cli_fake.close()
+
+        self.assertTrue(res_fake["native_slice_cache_supported"])
+        self.assertFalse(res_fake["native_slice_cache_verified"])
+        self.assertEqual(res_fake["exact_cache_measured_hits"], 0)
+        self.assertEqual(len(res_fake["cohorts"]), 3)
+        self.assertFalse(res_fake["ok"])
+        self.assertIn("0 measured cache hits", res_fake["unsupported_reason"])
+
+        cli_real = bv.EnginePipeClient(["stub"], transport=_RealMarkerAndCacheTransport(), vision_framing="minicpmo5")
+        try:
+            res_real = harness.run_suite_c_w75m5m_video_matrix(
+                n_frames=2, width=448, height=448, client=cli_real, allow_synthetic_mock=False
+            )
+        finally:
+            cli_real.close()
+
+        self.assertTrue(res_real["native_slice_cache_supported"])
+        self.assertTrue(res_real["native_slice_cache_verified"])
+        self.assertEqual(res_real["exact_cache_measured_hits"], 2)
+        self.assertTrue(res_real["exact_cache_parity_ok"])
+        self.assertEqual(len(res_real["cohorts"]), 3)
+        self.assertTrue(res_real["ok"])
 
 
 if __name__ == "__main__":

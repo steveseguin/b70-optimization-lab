@@ -1638,6 +1638,7 @@ jobs:
           python3 -B -m unittest -v arcane/tests/test_realtime_playout_cutoff_784.py
           python3 -B -m unittest -v arcane/tests/test_vision_shm_ring_crosslang.py
           python3 -B -m unittest -v arcane/tests/test_lfm3_nonmoe_xmx_dispatch_794_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_d1_2b_calibration_791_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_xe_lpg_muse_709_cpu.py
           python3 -B -m unittest -v arcane/tests/test_v26_release_docs_consistency.py

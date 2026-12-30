@@ -293,16 +293,29 @@ void dpas_hd128_splitk_oracle(
                         continue;
                     }
 
-                    // Load & convert Q tile [BQ, HD] to FP16
+                    // Load & convert Q tile [BQ, HD] to FP16 with blueprint P2 finite |Q| > 65504 fallback guard
+                    constexpr float kFp16Max = 65504.0f;
                     float q_h[BQ][HD];
                     for (int r = 0; r < BQ; ++r) {
                         const int hg = qt * BQ + r;
                         if (hg < gqa) {
                             const int h = kvh * gqa + hg;
                             const float* qp = Q + (static_cast<size_t>(m) * n_heads + h) * HD;
-                            for (int d = 0; d < HD; ++d) q_h[r][d] = f16_to_f32(f32_to_f16(qp[d]));
+                            bool finite_overflow = false;
+                            for (int d = 0; d < HD; ++d) {
+                                const float qv = qp[d];
+                                if (std::isfinite(qv) && std::fabs(qv) > kFp16Max) {
+                                    finite_overflow = true;
+                                    break;
+                                }
+                            }
+                            for (int d = 0; d < HD; ++d) {
+                                q_h[r][d] = finite_overflow ? qp[d] : f16_to_f32(f32_to_f16(qp[d]));
+                            }
                         } else {
-                            for (int d = 0; d < HD; ++d) q_h[r][d] = 0.0f;
+                            for (int d = 0; d < HD; ++d) {
+                                q_h[r][d] = 0.0f;
+                            }
                         }
                     }
 
@@ -398,9 +411,13 @@ void dpas_hd128_splitk_oracle(
                             top[r] = new_top[r];
                         }
 
-                        // Rescale prior acc
+                        // Rescale prior acc (explicitly clear on alpha==0 so prior nonfinite V lanes
+                        // superseded by a later +Inf score do not turn into Inf*0 / NaN*0 = NaN;
+                        // true NaN Q/K rows remain latched in poison_mask).
                         for (int r = 0; r < BQ; ++r) {
-                            if (alpha[r] != 1.0f) {
+                            if (alpha[r] == 0.0f) {
+                                for (int d = 0; d < HD; ++d) acc[r][d] = 0.0f;
+                            } else if (alpha[r] != 1.0f) {
                                 for (int d = 0; d < HD; ++d) acc[r][d] *= alpha[r];
                             }
                         }
@@ -903,6 +920,103 @@ void test_792_inf_nan_and_p1_01_bad_v_guards() {
                 if (d == 3 || d == 64 || d == 127) continue;
                 CHECK(std::isfinite(op[d]) && std::fabs(op[d] - 0.25f) < 1e-4f);
             }
+        }
+    }
+
+    // (f) Same-split (#580 auditor corner): earlier tile has finite-score key whose V has +Inf/NaN,
+    //     later tile in the SAME split (forced_splits=1) has +Inf score with finite V = 0.75.
+    //     Reference assigns earlier finite key exact weight 0 globally -> output MUST equal 0.75
+    //     (never NaN from alpha=0 * Inf / 0 * NaN).
+    {
+        auto [Q, K, V] = make_base(0.25f);
+        // Tile 0 (t=2): finite score, V has +Inf at d=5 and NaN at d=99
+        V[static_cast<size_t>(2) * KVH * HD + 5] = f32_to_f16(pinf);
+        V[static_cast<size_t>(2) * KVH * HD + 99] = f32_to_f16(qnan);
+        // Tile 1 (t=20): +Inf score, finite V = 0.75 across all lanes
+        K[static_cast<size_t>(20) * KVH * HD] = f32_to_f16(pinf);
+        for (int d = 0; d < HD; ++d) V[static_cast<size_t>(20) * KVH * HD + d] = f32_to_f16(0.75f);
+
+        std::vector<float> ref(Q.size(), 0.0f);
+        std::vector<float> out(Q.size(), 0.0f);
+        ref_attn_fp64(Q.data(), K.data(), V.data(), ref.data(), 1, pos0, H, KVH, HD, scale, 0);
+        dpas_hd128_splitk_oracle(Q.data(), K.data(), V.data(), out.data(), 1, pos0, H, KVH, scale, 1);
+        for (int h = 0; h < 16; ++h) {
+            for (int d = 0; d < HD; ++d) {
+                const size_t idx = static_cast<size_t>(h) * HD + d;
+                CHECK(std::isfinite(ref[idx]) && std::fabs(ref[idx] - 0.75f) < 1e-6f);
+                CHECK(std::isfinite(out[idx]) && std::fabs(out[idx] - ref[idx]) < 1e-5f);
+            }
+        }
+    }
+
+    // (g) Reverse tile order control (same-split forced_splits=1): earlier tile has +Inf score with
+    //     finite V = 0.75, later tile has finite score with +Inf/NaN V -> output MUST equal 0.75.
+    {
+        auto [Q, K, V] = make_base(0.25f);
+        K[static_cast<size_t>(2) * KVH * HD] = f32_to_f16(pinf);
+        for (int d = 0; d < HD; ++d) V[static_cast<size_t>(2) * KVH * HD + d] = f32_to_f16(0.75f);
+        V[static_cast<size_t>(20) * KVH * HD + 5] = f32_to_f16(pinf);
+        V[static_cast<size_t>(20) * KVH * HD + 99] = f32_to_f16(qnan);
+
+        std::vector<float> ref(Q.size(), 0.0f);
+        std::vector<float> out(Q.size(), 0.0f);
+        ref_attn_fp64(Q.data(), K.data(), V.data(), ref.data(), 1, pos0, H, KVH, HD, scale, 0);
+        dpas_hd128_splitk_oracle(Q.data(), K.data(), V.data(), out.data(), 1, pos0, H, KVH, scale, 1);
+        for (int h = 0; h < 16; ++h) {
+            for (int d = 0; d < HD; ++d) {
+                const size_t idx = static_cast<size_t>(h) * HD + d;
+                CHECK(std::isfinite(ref[idx]) && std::fabs(ref[idx] - 0.75f) < 1e-6f);
+                CHECK(std::isfinite(out[idx]) && std::fabs(out[idx] - ref[idx]) < 1e-5f);
+            }
+        }
+    }
+
+    // (h) Positive-weight nonfinite V control: when the winning +Inf key itself carries +Inf/NaN V
+    //     (or all keys are finite so the nonfinite-V key retains positive weight), nonfinite V MUST propagate!
+    {
+        auto [Q, K, V] = make_base(0.25f);
+        K[static_cast<size_t>(20) * KVH * HD] = f32_to_f16(pinf);
+        V[static_cast<size_t>(20) * KVH * HD + 5] = f32_to_f16(pinf);
+        V[static_cast<size_t>(20) * KVH * HD + 99] = f32_to_f16(qnan);
+
+        std::vector<float> out(Q.size(), 0.0f);
+        dpas_hd128_splitk_oracle(Q.data(), K.data(), V.data(), out.data(), 1, pos0, H, KVH, scale, 1);
+        for (int h = 0; h < 16; ++h) {
+            const float* op = out.data() + static_cast<size_t>(h) * HD;
+            CHECK(op[5] == pinf);
+            CHECK(std::isnan(op[99]));
+            CHECK(std::isfinite(op[0]) && std::fabs(op[0] - 0.25f) < 1e-5f);
+        }
+    }
+
+    // (i) Blueprint P2 finite |Q| > 65504 overflow fallback guard: finite Q=70000.0f with small
+    //     finite K produces finite scores in FP64/FP32; mirror MUST fall back to FP32 Q instead
+    //     of saturating Q to binary16 +Inf and corrupting softmax weights!
+    {
+        auto [Q, K, V] = make_base(0.25f);
+        for (int d = 0; d < HD; ++d) Q[static_cast<size_t>(2) * HD + d] = 0.0f;
+        Q[static_cast<size_t>(2) * HD + 0] = 70000.0f; // finite > 65504 (binary16 max)
+        for (int t = 0; t <= pos0; ++t) {
+            for (int d = 0; d < HD; ++d) {
+                K[static_cast<size_t>(t) * KVH * HD + d] = f32_to_f16(0.0f);
+                V[static_cast<size_t>(t) * KVH * HD + d] = f32_to_f16(0.25f);
+            }
+            // Small finite K[0]: 70000 * 0.0001220703125 * (1/sqrt(128)) ~ 0.755 (completely finite!)
+            K[static_cast<size_t>(t) * KVH * HD + 0] = f32_to_f16((t == 12) ? 0.00048828125f : 0.0001220703125f);
+            if (t == 12) {
+                for (int d = 0; d < HD; ++d) V[static_cast<size_t>(t) * KVH * HD + d] = f32_to_f16(0.875f);
+            }
+        }
+        std::vector<float> ref(Q.size(), 0.0f);
+        std::vector<float> out(Q.size(), 0.0f);
+        ref_attn_fp64(Q.data(), K.data(), V.data(), ref.data(), 1, pos0, H, KVH, HD, scale, 0);
+        dpas_hd128_splitk_oracle(Q.data(), K.data(), V.data(), out.data(), 1, pos0, H, KVH, scale, 2);
+        for (int d = 0; d < HD; ++d) {
+            const size_t idx = static_cast<size_t>(2) * HD + d;
+            CHECK(std::isfinite(ref[idx]));
+            CHECK(std::isfinite(out[idx]));
+            // Without P2 fallback, binary16(+Inf) * K would collapse output to 1.0*V(all) = wrong weight!
+            CHECK(std::fabs(out[idx] - ref[idx]) < 5e-3f);
         }
     }
 }
