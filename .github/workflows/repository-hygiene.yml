@@ -1394,6 +1394,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2ak_iq_wiring_cpu"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
+          python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
 
   windows-engine-pipe:

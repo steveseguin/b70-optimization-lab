@@ -2437,14 +2437,26 @@ class RealtimeLanguageLatencyTests(SessionCase):
             pass
         blocker_taken = threading.Event()
         release_writer = threading.Event()
-        def hold_writer():
-            blocker_taken.set()
-            release_writer.wait(WAIT)
-        # Hold the writer thread deterministically so audio deltas stay queued on _out.
-        self.s.ws.send("hold", on_dequeue=hold_writer)
-        wait_for(blocker_taken)
+        orig_sock = self.s.ws._sock
 
+        class _HoldSendSock:
+            # Block the writer thread inside socket.send() OUTSIDE ws._cond (never inside
+            # on_dequeue, which runs under ws._cond and must not block) so audio deltas can
+            # be queued and cancelled without deadlocking on _cond.
+            def send(self, data):
+                if not blocker_taken.is_set():
+                    blocker_taken.set()
+                    release_writer.wait(WAIT)
+                return orig_sock.send(data)
+
+            def __getattr__(self, name):
+                return getattr(orig_sock, name)
+
+        self.s.ws._sock = _HoldSendSock()
         try:
+            self.s.ws.send("hold")
+            wait_for(blocker_taken)
+
             self.stt.say("Go")
             with self.s.ws._cond:
                 ready = self.s.ws._cond.wait_for(
@@ -2466,11 +2478,14 @@ class RealtimeLanguageLatencyTests(SessionCase):
             self.assertFalse([i for i in self.s.ws._out if i.tag == turn.tag])
         finally:
             release_writer.set()
+            self.s.ws._sock = orig_sock
 
         self.raw.close()
         self.s.close()
         self.runner.join(WAIT)
         self.s.ws._writer.join(WAIT)
+        self.assertIsNone(turn.t_first_audio_delta)
+        self.assertEqual(turn.delivered, 0)
 
     def test_pending_audio_metadata_bounded_over_600_manual_transcripts(self):
         self.session(FakeLlm([FIRST]))
