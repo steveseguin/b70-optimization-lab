@@ -47,6 +47,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import selectors
 import shutil
@@ -1952,6 +1953,7 @@ class EnginePipeClient:
         *,
         vision_framing: str = "",
         transport: Any = None,
+        _force_threaded_stdout: bool = False,
     ) -> None:
         self.cmd = cmd
         self.timeout_s = timeout_s
@@ -1985,6 +1987,10 @@ class EnginePipeClient:
         self._shm_vshm: Any = None
         self.proc: Any = None
         self._stderr_thread: threading.Thread | None = None
+        self._stdout_queue: queue.Queue[bytes | BaseException | None] | None = None
+        self._stdout_thread: threading.Thread | None = None
+        self._stdout_eof: bool = False
+        self._use_threaded_stdout: bool = bool(_force_threaded_stdout or sys.platform == "win32")
 
         if self._transport is not None:
             try:
@@ -2011,12 +2017,35 @@ class EnginePipeClient:
             assert self.proc.stdin is not None and self.proc.stdout is not None and self.proc.stderr is not None
             self._in_fd = self.proc.stdin.fileno()
             self._out_fd = self.proc.stdout.fileno()
+            if self._use_threaded_stdout:
+                self._stdout_queue = queue.Queue()
+                self._stdout_thread = threading.Thread(target=self._drain_stdout_chunks, daemon=True)
+                self._stdout_thread.start()
             self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
             self._stderr_thread.start()
             self._wait_ready()
         except BaseException:
             self.close()
             raise
+
+    def _drain_stdout_chunks(self) -> None:
+        """Windows-safe blocking pipe reader (avoids WinError 10038 from select() on pipes)."""
+        q = self._stdout_queue
+        assert q is not None
+        try:
+            while True:
+                chunk = os.read(self._out_fd, 65536)
+                if not chunk:
+                    q.put(None)
+                    return
+                q.put(chunk)
+        except OSError as exc:
+            if not self._closed:
+                q.put(exc)
+            q.put(None)
+        except BaseException as exc:
+            q.put(exc)
+            q.put(None)
 
     def _drain_stderr(self) -> None:
         assert self.proc.stderr is not None
@@ -2067,19 +2096,35 @@ class EnginePipeClient:
                 line = bytes(buf[:nl + 1])
                 del buf[:nl + 1]
                 return line
+            if self._stdout_eof:
+                if buf:
+                    rem_bytes = bytes(buf)
+                    buf.clear()
+                    return rem_bytes
+                return b""
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine reply")
-            sel = selectors.DefaultSelector()
-            try:
-                sel.register(self._out_fd, selectors.EVENT_READ)
-                events = sel.select(timeout=rem)
-            finally:
-                sel.close()
-            if not events:
-                raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine stdout")
-            chunk = os.read(self._out_fd, 65536)
+            if self._stdout_queue is not None:
+                try:
+                    item = self._stdout_queue.get(timeout=rem)
+                except queue.Empty as exc:
+                    raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine stdout") from exc
+                if isinstance(item, BaseException):
+                    raise item
+                chunk = b"" if item is None else item
+            else:
+                sel = selectors.DefaultSelector()
+                try:
+                    sel.register(self._out_fd, selectors.EVENT_READ)
+                    events = sel.select(timeout=rem)
+                finally:
+                    sel.close()
+                if not events:
+                    raise TimeoutError(f"Timed out after {wait_s:.1f}s waiting for b70_engine stdout")
+                chunk = os.read(self._out_fd, 65536)
             if not chunk:
+                self._stdout_eof = True
                 if buf:
                     rem_bytes = bytes(buf)
                     buf.clear()
@@ -2630,8 +2675,6 @@ class EnginePipeClient:
                             self.proc.kill()
                             self.proc.wait(timeout=5.0)
         finally:
-            if self._stderr_thread is not None and self._stderr_thread.is_alive():
-                self._stderr_thread.join(timeout=2.0)
             if self.proc is not None:
                 for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
                     if stream is not None:
@@ -2639,6 +2682,9 @@ class EnginePipeClient:
                             stream.close()
                         except Exception:
                             pass
+            for th in (self._stdout_thread, self._stderr_thread):
+                if th is not None and th.is_alive():
+                    th.join(timeout=2.0)
 
 
 def build_engine_serve_cmd(

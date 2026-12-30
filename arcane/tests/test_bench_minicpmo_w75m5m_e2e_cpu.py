@@ -196,5 +196,96 @@ class TestBenchMiniCpmOW75M5ME2E(unittest.TestCase):
                     self.fail(f"{path.name}: forbidden .sleep() call at line {node.lineno}")
 
 
+class TestEnginePipeClientCrossPlatform(unittest.TestCase):
+    """Cross-platform subprocess pipe framing, timeout, EOF, and close hygiene (Win32 & POSIX)."""
+
+    _STUB_SCRIPT = (
+        "import sys\n"
+        "out = sys.stdout.buffer\n"
+        "inp = sys.stdin.buffer\n"
+        "out.write(b'@@CAP vision=1 shm_ring=0 g2=1\\n@@READY arch=lfm2 ctx=4096 eos=7 tok=1\\n')\n"
+        "out.flush()\n"
+        "for raw in inp:\n"
+        "    ln = raw.decode('utf-8', 'replace').strip()\n"
+        "    if ln == 'BURST':\n"
+        "        out.write(b'@@TOK 11\\r\\n@@TOK 22\\n@@DONE 2 0.001\\n')\n"
+        "        out.flush()\n"
+        "    elif ln == 'SPLIT':\n"
+        "        out.write(b'@@PART1_')\n"
+        "        out.flush()\n"
+        "        out.write(b'PART2\\n')\n"
+        "        out.flush()\n"
+        "    elif ln == 'HANG':\n"
+        "        pass\n"
+        "    elif ln == 'TRAIL_EOF':\n"
+        "        out.write(b'@@TRAILING_NO_NL')\n"
+        "        out.flush()\n"
+        "        break\n"
+        "    elif ln == 'Q':\n"
+        "        out.write(b'@@BYE\\n')\n"
+        "        out.flush()\n"
+        "        break\n"
+    )
+
+    def _modes(self) -> tuple[bool, ...]:
+        # On Win32, default is already threaded; on POSIX, test BOTH selectors (False) AND threaded (True).
+        return (False,) if sys.platform == "win32" else (False, True)
+
+    def test_multiline_burst_split_framing_and_clean_close(self) -> None:
+        cmd = [sys.executable, "-u", "-c", self._STUB_SCRIPT]
+        for force_threaded in self._modes():
+            with self.subTest(force_threaded=force_threaded):
+                cli = bv.EnginePipeClient(cmd, timeout_s=10.0, _force_threaded_stdout=force_threaded)
+                try:
+                    self.assertEqual(cli.arch, "lfm2")
+                    self.assertEqual(cli.capabilities.get("vision"), "1")
+                    if sys.platform == "win32" or force_threaded:
+                        self.assertIsNotNone(cli._stdout_queue)
+                        self.assertIsNotNone(cli._stdout_thread)
+                    cli._write_all(b"BURST\n")
+                    self.assertEqual(cli._readline_str(timeout_s=5.0), "@@TOK 11")
+                    self.assertEqual(cli._readline_str(timeout_s=5.0), "@@TOK 22")
+                    self.assertEqual(cli._readline_str(timeout_s=5.0), "@@DONE 2 0.001")
+                    cli._write_all(b"SPLIT\n")
+                    self.assertEqual(cli._readline_str(timeout_s=5.0), "@@PART1_PART2")
+                finally:
+                    cli.close()
+                if cli._stdout_thread is not None:
+                    self.assertFalse(cli._stdout_thread.is_alive())
+                if cli._stderr_thread is not None:
+                    self.assertFalse(cli._stderr_thread.is_alive())
+
+    def test_timeout_expiration_raises_timeout_error_cleanly(self) -> None:
+        cmd = [sys.executable, "-u", "-c", self._STUB_SCRIPT]
+        for force_threaded in self._modes():
+            with self.subTest(force_threaded=force_threaded):
+                cli = bv.EnginePipeClient(cmd, timeout_s=5.0, _force_threaded_stdout=force_threaded)
+                try:
+                    cli._write_all(b"HANG\n")
+                    with self.assertRaises(TimeoutError):
+                        cli._readline_bytes(timeout_s=0.12)
+                    # Client remains usable after timeout for clean Q -> @@BYE shutdown
+                finally:
+                    cli.close()
+                if cli._stdout_thread is not None:
+                    self.assertFalse(cli._stdout_thread.is_alive())
+
+    def test_unterminated_trailing_bytes_and_eof_error(self) -> None:
+        cmd = [sys.executable, "-u", "-c", self._STUB_SCRIPT]
+        for force_threaded in self._modes():
+            with self.subTest(force_threaded=force_threaded):
+                cli = bv.EnginePipeClient(cmd, timeout_s=5.0, _force_threaded_stdout=force_threaded)
+                try:
+                    cli._write_all(b"TRAIL_EOF\n")
+                    self.assertEqual(cli._readline_bytes(timeout_s=5.0), b"@@TRAILING_NO_NL")
+                    self.assertEqual(cli._readline_bytes(timeout_s=5.0), b"")
+                    with self.assertRaises(EOFError):
+                        cli._readline_str(timeout_s=5.0)
+                finally:
+                    cli.close()
+                if cli._stdout_thread is not None:
+                    self.assertFalse(cli._stdout_thread.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
