@@ -1464,6 +1464,10 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/src/models \
             arcane/tests/test_muse_dflash_full_fwd_590_cpu.cpp -o "$RUNNER_TEMP/test_muse_dflash_full_fwd_590_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_dflash_full_fwd_590_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_lazy_image_row_cache_702_cpu.cpp -o "$RUNNER_TEMP/test_lazy_image_row_cache_702_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_lazy_image_row_cache_702_cpu"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test

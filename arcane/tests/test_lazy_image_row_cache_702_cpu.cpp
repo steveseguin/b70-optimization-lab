@@ -1,0 +1,713 @@
+// Issue #702: CPU-only opt-in lazy image-row materialization state machine & adversarial stress gate
+// (arcane/include/runtime/lazy_image_row_cache.hpp).
+// Pure C++20 host test — zero SYCL, zero GPU, zero model file, zero disk I/O required.
+//
+//   g++ -std=c++20 -O2 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined
+//       -fno-sanitize-recover=all -Iarcane/include -Iarcane/include/runtime
+//       arcane/tests/test_lazy_image_row_cache_702_cpu.cpp -o /tmp/test_lazy_image_row_cache_702_cpu
+//   /tmp/test_lazy_image_row_cache_702_cpu
+
+#include "runtime/lazy_image_row_cache.hpp"
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace b70;
+
+std::atomic<int> g_checks{0};
+std::atomic<int> g_failures{0};
+
+#define CHECK(expr)                                                           \
+    do {                                                                      \
+        g_checks.fetch_add(1, std::memory_order_relaxed);                     \
+        if (!(expr)) {                                                        \
+            g_failures.fetch_add(1, std::memory_order_relaxed);               \
+            std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr);      \
+        }                                                                     \
+    } while (0)
+
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value && *value) ::setenv(name, value, 1);
+    else ::unsetenv(name);
+#endif
+}
+
+std::array<uint8_t, 32> make_digest(uint64_t seed) {
+    std::array<uint8_t, 32> d{};
+    uint64_t x = seed * 0x9E3779B97F4A7C15ull + 0xBF58476D1CE4E5B9ull;
+    for (size_t i = 0; i < 32; ++i) {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        d[i] = static_cast<uint8_t>((x * 0x2545F4914F6CDD1Dull) >> 56);
+    }
+    return d;
+}
+
+LazyImageIdentity make_identity(uint64_t content_seed,
+                                uint64_t projector_seed = 1,
+                                int32_t w = 1280,
+                                int32_t h = 720,
+                                int32_t rows = 16,
+                                int32_t embed_dim = 64,
+                                uint32_t precision_tag = 0,
+                                uint32_t vision_epoch = 1) {
+    LazyImageIdentity id{};
+    id.content_sha256 = make_digest(content_seed);
+    id.projector_sha256 = make_digest(0x77000000ull + projector_seed);
+    id.width = w;
+    id.height = h;
+    id.grid_w = std::max<int32_t>(1, w / 28);
+    id.grid_h = std::max<int32_t>(1, h / 28);
+    id.row_count = rows;
+    id.embed_dim = embed_dim;
+    id.precision_tag = precision_tag;
+    id.vision_epoch = vision_epoch;
+    return id;
+}
+
+std::vector<uint8_t> make_source_bytes(uint64_t tag, size_t nbytes = 1024) {
+    std::vector<uint8_t> v(nbytes);
+    for (size_t i = 0; i < nbytes; ++i) {
+        v[i] = static_cast<uint8_t>((tag * 31u + i * 17u + 7u) & 0xFFu);
+    }
+    return v;
+}
+
+float expected_row_value(const LazyImageIdentity& id,
+                         std::span<const uint8_t> src,
+                         int32_t row,
+                         int32_t col,
+                         uint64_t encoder_tag = 0) {
+    const uint32_t c0 = id.content_sha256[0];
+    const uint32_t p0 = id.projector_sha256[0];
+    const uint32_t s0 = src.empty() ? 0u : src[0];
+    return static_cast<float>(c0 * 0.01 + p0 * 0.001 + s0 * 0.0001 +
+                              static_cast<double>(id.width) * 1e-4 +
+                              static_cast<double>(id.precision_tag) * 10.0 +
+                              static_cast<double>(id.vision_epoch) * 100.0 +
+                              static_cast<double>(encoder_tag) * 1000.0 +
+                              static_cast<double>(row) + static_cast<double>(col) * 0.0005);
+}
+
+LazyImageEncoderFn make_deterministic_encoder(std::atomic<uint64_t>* encode_counter, uint64_t encoder_tag = 0) {
+    return [encode_counter, encoder_tag](const LazyImageIdentity& id,
+                                         std::span<const uint8_t> src,
+                                         std::vector<float>& out_rows) -> bool {
+        if (encode_counter) encode_counter->fetch_add(1, std::memory_order_relaxed);
+        out_rows.resize(static_cast<size_t>(id.row_count) * static_cast<size_t>(id.embed_dim));
+        for (int32_t r = 0; r < id.row_count; ++r) {
+            for (int32_t c = 0; c < id.embed_dim; ++c) {
+                out_rows[static_cast<size_t>(r) * static_cast<size_t>(id.embed_dim) + static_cast<size_t>(c)] =
+                    expected_row_value(id, src, r, c, encoder_tag);
+            }
+        }
+        return true;
+    };
+}
+
+void test_default_off_opt_in_and_env_contract() {
+    LazyImageRowCache cache;
+    CHECK(!cache.enabled());
+    auto s = cache.begin_request(1);
+    CHECK(!s.valid());
+
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROWS", nullptr);
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROW_MB", nullptr);
+    set_env_var("B70_MUSE_LAZY_IMAGE_SOURCE_MB", nullptr);
+    CHECK(!parse_lazy_image_row_cache_env().config.enabled);
+
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROWS", "0");
+    CHECK(!parse_lazy_image_row_cache_env().config.enabled);
+
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROWS", "maybe");
+    const auto bad_flag = parse_lazy_image_row_cache_env();
+    CHECK(!bad_flag.config.enabled && bad_flag.invalid_flag);
+
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROWS", "1");
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROW_MB", "0");
+    const auto bad_row = parse_lazy_image_row_cache_env();
+    CHECK(!bad_row.config.enabled && bad_row.invalid_row_mb);
+
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROW_MB", "128");
+    set_env_var("B70_MUSE_LAZY_IMAGE_SOURCE_MB", "32");
+    const auto ok_env = parse_lazy_image_row_cache_env();
+    CHECK(ok_env.config.enabled);
+    CHECK(ok_env.config.max_resident_row_bytes == size_t(128) * 1024u * 1024u);
+    CHECK(ok_env.config.max_request_source_bytes == size_t(32) * 1024u * 1024u);
+
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROWS", nullptr);
+    set_env_var("B70_MUSE_LAZY_IMAGE_ROW_MB", nullptr);
+    set_env_var("B70_MUSE_LAZY_IMAGE_SOURCE_MB", nullptr);
+}
+
+// Simulates a screenshot-agent resending growing histories of 4, 16, 40, and 100 distinct screenshots
+// + 1 new screenshot per turn under a tight O(1) resident row budget (holds only 3 screenshots!).
+void test_screenshot_agent_4_16_40_100_turns_bounded_rss() {
+    constexpr int32_t kRows = 16;
+    constexpr int32_t kDim = 64;
+    constexpr size_t kImgRowBytes = size_t(kRows) * size_t(kDim) * sizeof(float); // 4096 B
+    constexpr size_t kSrcBytes = 2048;
+
+    LazyImageRowCacheConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_resident_row_bytes = kImgRowBytes * 3u; // tight cap: only 3 resident images at any time!
+    cfg.max_request_source_bytes = kSrcBytes * 4u;  // bounded request-local source retention!
+    cfg.max_identities_per_conversation = 512;
+    cfg.max_spans_per_request = 256;
+
+    LazyImageRowCache cache(cfg);
+    CHECK(cache.enabled());
+
+    std::atomic<uint64_t> encode_calls{0};
+    auto enc = make_deterministic_encoder(&encode_calls, 1);
+
+    std::vector<LazyImageIdentity> history_ids;
+    std::vector<std::vector<uint8_t>> history_src;
+    std::vector<int32_t> expected_first_ids;
+
+    constexpr size_t kMaxTurns = 101; // Turn 0..100 -> covers histories of 4, 16, 40, and 100 + 1 new!
+    constexpr size_t kStride = 32;    // 16 image rows + 16 text tokens per turn
+
+    for (size_t turn = 0; turn < kMaxTurns; ++turn) {
+        history_ids.push_back(make_identity(1000 + turn, 1, 1920, 1080, kRows, kDim));
+        history_src.push_back(make_source_bytes(1000 + turn, kSrcBytes));
+
+        const uint64_t encodes_before = encode_calls.load(std::memory_order_relaxed);
+        {
+            auto sess = cache.begin_request(42);
+            CHECK(sess.valid());
+
+            // Register all `turn` historical screenshots WITHOUT retaining raw source bytes (0 source RAM!),
+            // plus the 1 new screenshot WITH request-local source bytes.
+            for (size_t i = 0; i <= turn; ++i) {
+                const size_t pos = i * kStride + 4;
+                const std::span<const uint8_t> src_span =
+                    (i == turn) ? std::span<const uint8_t>(history_src[i]) : std::span<const uint8_t>{};
+                const auto reg = cache.register_span(sess, history_ids[i], pos, src_span);
+                CHECK(reg.status == LazyImageStatus::Ok);
+                if (i == turn) {
+                    CHECK(!reg.reused_identity);
+                    expected_first_ids.push_back(reg.first_token_id);
+                } else {
+                    // Stable token ID survives row eviction -> HostPrefixCache NEVER invalidates!
+                    CHECK(reg.reused_identity);
+                    CHECK(reg.first_token_id == expected_first_ids[i]);
+                }
+            }
+
+            // HostPrefixCache covers all previous `turn` screenshots: replay_boundary = turn * kStride.
+            const size_t replay_boundary = turn * kStride;
+            const auto plan = cache.plan_replay(sess, replay_boundary);
+            CHECK(plan.status == LazyImageStatus::Ok);
+            CHECK(plan.spans_total == turn + 1);
+            CHECK(plan.spans_covered_by_prefix == turn);
+            CHECK(plan.spans_straddling_boundary == 0);
+            CHECK(plan.spans_after_boundary == 1);
+            CHECK(plan.spans_requiring_rows == 1);
+
+            // Prefill chunk covering the new turn only (and also verify requesting chunk [0, replay_boundary)
+            // does ZERO encodes and returns ZERO slices!).
+            if (replay_boundary > 0) {
+                const auto covered = cache.acquire_rows_for_chunk(sess, 0, replay_boundary, enc);
+                CHECK(covered.status == LazyImageStatus::Ok);
+                CHECK(covered.slices.empty());
+            }
+
+            const size_t new_start = turn * kStride;
+            const size_t new_end = (turn + 1) * kStride;
+            const auto acq = cache.acquire_rows_for_chunk(sess, new_start, new_end, enc);
+            CHECK(acq.status == LazyImageStatus::Ok);
+            CHECK(acq.slices.size() == 1);
+            if (acq.slices.size() == 1) {
+                CHECK(acq.slices[0].span_index == turn);
+                CHECK(acq.slices[0].row_offset == 0);
+                CHECK(acq.slices[0].row_count == kRows);
+                CHECK(acq.slices[0].materialized_lazily);
+                const float* p = acq.slices[0].data();
+                CHECK(p != nullptr);
+                CHECK(p[0] == expected_row_value(history_ids[turn], history_src[turn], 0, 0, 1));
+                CHECK(p[size_t(kRows - 1) * kDim + (kDim - 1)] ==
+                      expected_row_value(history_ids[turn], history_src[turn], kRows - 1, kDim - 1, 1));
+            }
+
+            cache.release_consumed_before(sess, new_end, /*drop_sources=*/true);
+            CHECK(cache.stats().active_request_source_bytes == 0);
+        }
+
+        // Exact 1 lazy encode per turn (0 redundant encodes for 4, 16, 40, and 100 historical screenshots!).
+        CHECK(encode_calls.load(std::memory_order_relaxed) - encodes_before == 1);
+
+        if (turn == 4 || turn == 16 || turn == 40 || turn == 100) {
+            const auto st = cache.stats();
+            CHECK(st.resident_row_bytes <= cfg.max_resident_row_bytes);
+            CHECK(st.peak_resident_row_bytes <= cfg.max_resident_row_bytes);
+            CHECK(st.pinned_entry_count == 0);
+            CHECK(st.active_requests == 0);
+            CHECK(st.active_request_source_bytes == 0);
+            CHECK(st.peak_request_source_bytes == kSrcBytes); // strictly 1 screenshot source at peak!
+            if (turn >= 4) {
+                // Early historical screenshot's FP32 rows were evicted, yet its identity token ID persists!
+                CHECK(!cache.has_resident_rows(42, history_ids[0]));
+                CHECK(cache.lookup_identity_token_id(42, history_ids[0]) == expected_first_ids[0]);
+            }
+        }
+    }
+
+    const auto final_st = cache.stats();
+    CHECK(final_st.lazy_encodes_succeeded == kMaxTurns);
+    CHECK(final_st.evictions == kMaxTurns - 3u);
+    CHECK(final_st.peak_resident_row_bytes == cfg.max_resident_row_bytes);
+    CHECK(final_st.reserved_row_bytes == 0);
+    cache.shutdown();
+}
+
+// 6 concurrent growing conversations sharing one global resident-row budget:
+// proves ZERO cross-conversation leakage (even on identical screenshots!) and TSan cleanliness.
+void test_six_concurrent_growing_conversations_zero_leakage() {
+    constexpr int32_t kRows = 8;
+    constexpr int32_t kDim = 32;
+    constexpr size_t kImgRowBytes = size_t(kRows) * size_t(kDim) * sizeof(float); // 1024 B
+    constexpr size_t kNumConvs = 6;
+    constexpr size_t kTurnsPerConv = 24;
+
+    LazyImageRowCacheConfig cfg{};
+    cfg.enabled = true;
+    // Enough for all 6 concurrent pinned in-flight images + 6 cached slots = 12 images total.
+    cfg.max_resident_row_bytes = kImgRowBytes * 12u;
+    cfg.max_request_source_bytes = 16u * 1024u;
+
+    LazyImageRowCache cache(cfg);
+    std::atomic<uint64_t> total_encodes{0};
+
+    // Shared identical image identities across all 6 conversations to stress cross-conversation isolation!
+    std::vector<LazyImageIdentity> shared_ids;
+    std::vector<std::vector<uint8_t>> shared_srcs;
+    for (size_t t = 0; t < kTurnsPerConv; ++t) {
+        shared_ids.push_back(make_identity(5000 + t, 2, 1280, 720, kRows, kDim));
+        shared_srcs.push_back(make_source_bytes(5000 + t, 512));
+    }
+
+    std::vector<std::thread> threads;
+    threads.reserve(kNumConvs);
+    for (size_t c = 0; c < kNumConvs; ++c) {
+        threads.emplace_back([&, c] {
+            const LazyImageRowCache::ConversationId conv_id = 100u + c;
+            // Each conversation tags its encoder outputs with its own conv_id:
+            // if cross-conversation leakage EVER happened, another conv's tag would appear and FAIL!
+            auto conv_encoder = make_deterministic_encoder(&total_encodes, conv_id);
+            std::vector<int32_t> first_ids;
+            first_ids.reserve(kTurnsPerConv);
+
+            for (size_t t = 0; t < kTurnsPerConv; ++t) {
+                auto sess = cache.begin_request(conv_id);
+                CHECK(sess.valid());
+
+                for (size_t i = 0; i <= t; ++i) {
+                    const size_t pos = i * 16u + 2u;
+                    const auto src = (i == t) ? std::span<const uint8_t>(shared_srcs[i]) : std::span<const uint8_t>{};
+                    const auto reg = cache.register_span(sess, shared_ids[i], pos, src);
+                    CHECK(reg.status == LazyImageStatus::Ok);
+                    if (i == t) {
+                        CHECK(!reg.reused_identity);
+                        first_ids.push_back(reg.first_token_id);
+                    } else {
+                        CHECK(reg.reused_identity);
+                        CHECK(reg.first_token_id == first_ids[i]);
+                    }
+                }
+
+                const size_t boundary = t * 16u;
+                const auto plan = cache.plan_replay(sess, boundary);
+                CHECK(plan.status == LazyImageStatus::Ok);
+                CHECK(plan.spans_covered_by_prefix == t);
+                CHECK(plan.spans_requiring_rows == 1);
+
+                const auto acq = cache.acquire_rows_for_chunk(sess, boundary, (t + 1) * 16u, conv_encoder);
+                CHECK(acq.status == LazyImageStatus::Ok);
+                CHECK(acq.slices.size() == 1);
+                if (acq.slices.size() == 1) {
+                    const float* p = acq.slices[0].data();
+                    CHECK(p != nullptr);
+                    // MUST carry THIS conversation's encoder tag — NEVER another conversation's!
+                    CHECK(p[0] == expected_row_value(shared_ids[t], shared_srcs[t], 0, 0, conv_id));
+                    CHECK(acq.slices[0].materialized_lazily);
+                }
+
+                // Request closes cleanly at end of scope, wiping request-local source & pins.
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    // Every conversation MUST have encoded its own kTurnsPerConv images (zero cross-conversation hits!).
+    CHECK(total_encodes.load(std::memory_order_relaxed) == kNumConvs * kTurnsPerConv);
+    const auto st = cache.stats();
+    CHECK(st.peak_resident_row_bytes <= cfg.max_resident_row_bytes);
+    CHECK(st.resident_row_bytes <= cfg.max_resident_row_bytes);
+    CHECK(st.reserved_row_bytes == 0);
+    CHECK(st.pinned_entry_count == 0);
+    CHECK(st.active_requests == 0);
+    CHECK(st.active_encodes == 0);
+    CHECK(st.active_request_source_bytes == 0);
+    cache.shutdown();
+}
+
+// Verifies repeated image at different prompt positions AND strict identity isolation across
+// geometry, projector, precision, and vision_epoch changes.
+void test_identity_distinction_position_geometry_projector_precision_epoch() {
+    LazyImageRowCacheConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_resident_row_bytes = 256u * 1024u;
+    cfg.max_request_source_bytes = 64u * 1024u;
+
+    LazyImageRowCache cache(cfg);
+    std::atomic<uint64_t> encodes{0};
+    auto enc = make_deterministic_encoder(&encodes, 7);
+
+    const auto src = make_source_bytes(99, 512);
+    const auto id_base = make_identity(99, 1, 1280, 720, 12, 32, /*prec=*/0, /*epoch=*/1);
+    const auto id_geo = make_identity(99, 1, 1920, 1080, 16, 32, /*prec=*/0, /*epoch=*/1);
+    const auto id_proj = make_identity(99, 2, 1280, 720, 12, 32, /*prec=*/0, /*epoch=*/1);
+    const auto id_prec = make_identity(99, 1, 1280, 720, 12, 32, /*prec=*/1, /*epoch=*/1);
+    const auto id_epoch = make_identity(99, 1, 1280, 720, 12, 32, /*prec=*/0, /*epoch=*/2);
+
+    {
+        auto sess = cache.begin_request(1);
+        // 1. Same exact identity repeated at TWO different prompt positions [10, 22) and [60, 72).
+        const auto r0 = cache.register_span(sess, id_base, 10, src);
+        const auto r1 = cache.register_span(sess, id_base, 60, src);
+        CHECK(r0.status == LazyImageStatus::Ok && !r0.reused_identity);
+        CHECK(r1.status == LazyImageStatus::Ok && r1.reused_identity);
+        CHECK(r0.first_token_id == r1.first_token_id);
+
+        // 2. Same pixel digest with different geometry / projector / precision / vision_epoch -> all DISTINCT!
+        const auto rg = cache.register_span(sess, id_geo, 100, src);
+        const auto rp = cache.register_span(sess, id_proj, 140, src);
+        const auto rpr = cache.register_span(sess, id_prec, 180, src);
+        const auto re = cache.register_span(sess, id_epoch, 220, src);
+        CHECK(rg.status == LazyImageStatus::Ok && !rg.reused_identity && rg.first_token_id != r0.first_token_id);
+        CHECK(rp.status == LazyImageStatus::Ok && !rp.reused_identity && rp.first_token_id != rg.first_token_id);
+        CHECK(rpr.status == LazyImageStatus::Ok && !rpr.reused_identity && rpr.first_token_id != rp.first_token_id);
+        CHECK(re.status == LazyImageStatus::Ok && !re.reused_identity && re.first_token_id != rpr.first_token_id);
+
+        CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+        const auto acq = cache.acquire_rows_for_chunk(sess, 0, 260, enc);
+        CHECK(acq.status == LazyImageStatus::Ok);
+        CHECK(acq.slices.size() == 6);
+        // 5 distinct identities -> exactly 5 encodes (repeated id_base at pos 60 was a cache hit!).
+        CHECK(encodes.load(std::memory_order_relaxed) == 5);
+        CHECK(cache.stats().row_cache_hits == 1);
+
+        // Verify each slice carries its exact distinct identity output!
+        CHECK(acq.slices[0].data()[0] == expected_row_value(id_base, src, 0, 0, 7));
+        CHECK(acq.slices[1].data()[0] == expected_row_value(id_base, src, 0, 0, 7));
+        CHECK(acq.slices[2].data()[0] == expected_row_value(id_geo, src, 0, 0, 7));
+        CHECK(acq.slices[3].data()[0] == expected_row_value(id_proj, src, 0, 0, 7));
+        CHECK(acq.slices[4].data()[0] == expected_row_value(id_prec, src, 0, 0, 7));
+        CHECK(acq.slices[5].data()[0] == expected_row_value(id_epoch, src, 0, 0, 7));
+
+        // Overlapping span within the same request must be rejected cleanly.
+        const auto overlap = cache.register_span(sess, id_base, 15, src);
+        CHECK(overlap.status == LazyImageStatus::InvalidInput);
+    }
+
+    CHECK(cache.stats().pinned_entry_count == 0);
+    CHECK(cache.stats().active_request_source_bytes == 0);
+    cache.shutdown();
+}
+
+// Verifies partial-image replay-boundary straddle, multi-chunk pinning through last consumer,
+// forced prefix-miss lazy re-encode, and mid-request rollback replay!
+void test_partial_image_straddle_forced_prefix_miss_and_rollback_replay() {
+    constexpr int32_t kRows = 16;
+    constexpr int32_t kDim = 32;
+    constexpr size_t kImgRowBytes = size_t(kRows) * size_t(kDim) * sizeof(float); // 2048 B
+
+    LazyImageRowCacheConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_resident_row_bytes = kImgRowBytes * 2u; // holds 2 images max
+    cfg.max_request_source_bytes = 32u * 1024u;
+
+    LazyImageRowCache cache(cfg);
+    std::atomic<uint64_t> encodes{0};
+    auto enc = make_deterministic_encoder(&encodes, 9);
+
+    const auto id0 = make_identity(300, 1, 1280, 720, kRows, kDim);
+    const auto id1 = make_identity(301, 1, 1280, 720, kRows, kDim);
+    const auto id2 = make_identity(302, 1, 1280, 720, kRows, kDim);
+    const auto src0 = make_source_bytes(300, 512);
+    const auto src1 = make_source_bytes(301, 512);
+    const auto src2 = make_source_bytes(302, 512);
+
+    // 1. Partial-image boundary straddle + multi-chunk pinning through last consumer!
+    {
+        auto sess = cache.begin_request(10);
+        CHECK(cache.register_span(sess, id0, 100, src0).status == LazyImageStatus::Ok); // [100, 116)
+        // Replay boundary 106 cuts right through id0!
+        const auto plan = cache.plan_replay(sess, 106);
+        CHECK(plan.status == LazyImageStatus::Ok);
+        CHECK(plan.spans_covered_by_prefix == 0);
+        CHECK(plan.spans_straddling_boundary == 1);
+        CHECK(plan.spans_requiring_rows == 1);
+
+        // Chunk 1: [106, 110) -> must materialize id0 lazily and return rows [6..10), PINNING id0!
+        const auto c1 = cache.acquire_rows_for_chunk(sess, 106, 110, enc);
+        CHECK(c1.status == LazyImageStatus::Ok && c1.slices.size() == 1);
+        CHECK(c1.slices[0].row_offset == 6 && c1.slices[0].row_count == 4);
+        CHECK(c1.slices[0].data()[0] == expected_row_value(id0, src0, 6, 0, 9));
+        CHECK(cache.stats().pinned_entry_count == 1);
+
+        // Releasing consumed before 110 MUST keep id0 pinned because prompt_end == 116 > 110!
+        cache.release_consumed_before(sess, 110);
+        CHECK(cache.stats().pinned_entry_count == 1);
+
+        // Concurrent pressure from another conversation trying to fill the 2-slot cache MUST NOT evict pinned id0!
+        {
+            auto other = cache.begin_request(11);
+            CHECK(cache.register_span(other, id1, 0, src1).status == LazyImageStatus::Ok);
+            CHECK(cache.register_span(other, id2, 32, src2).status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(other, 0).status == LazyImageStatus::Ok);
+            // id1 fits in slot 2; id2 cannot evict pinned id0 or pinned id1 -> RowBudgetExceeded!
+            const auto o1 = cache.acquire_rows_for_chunk(other, 0, 16, enc);
+            CHECK(o1.status == LazyImageStatus::Ok);
+            const auto o2 = cache.acquire_rows_for_chunk(other, 32, 48, enc);
+            CHECK(o2.status == LazyImageStatus::RowBudgetExceeded);
+            CHECK(cache.has_resident_rows(10, id0));
+            CHECK(cache.stats().pinned_eviction_skips >= 1);
+        }
+
+        // Chunk 2: [110, 116) -> hits STILL-RESIDENT pinned id0 (0 extra encodes!) for rows [10..16).
+        const uint64_t enc_before_c2 = encodes.load(std::memory_order_relaxed);
+        const auto c2 = cache.acquire_rows_for_chunk(sess, 110, 116, enc);
+        CHECK(c2.status == LazyImageStatus::Ok && c2.slices.size() == 1);
+        CHECK(encodes.load(std::memory_order_relaxed) == enc_before_c2);
+        CHECK(c2.slices[0].row_offset == 10 && c2.slices[0].row_count == 6);
+        CHECK(c2.slices[0].data()[0] == expected_row_value(id0, src0, 10, 0, 9));
+
+        // Now release after last consumer 116 -> id0 unpins!
+        cache.release_consumed_before(sess, 116);
+        CHECK(cache.stats().pinned_entry_count == 0);
+    }
+
+    // 2. Evict id0 by filling cache with id1 & id2, then test FORCED PREFIX-MISS lazy re-encode!
+    {
+        auto fill = cache.begin_request(10);
+        CHECK(cache.register_span(fill, id1, 0, src1).status == LazyImageStatus::Ok);
+        CHECK(cache.register_span(fill, id2, 32, src2).status == LazyImageStatus::Ok);
+        CHECK(cache.plan_replay(fill, 0).status == LazyImageStatus::Ok);
+        CHECK(cache.acquire_rows_for_chunk(fill, 0, 48, enc).status == LazyImageStatus::Ok);
+    }
+    CHECK(!cache.has_resident_rows(10, id0)); // id0 rows evicted!
+
+    // 3. Mid-request ROLLBACK REPLAY: start with replay_boundary=100 (skipping id0 at [10, 26) with no source),
+    //    then roll back to replay_boundary=0 -> fail-closed MissingSource until attach_span_source supplies src0,
+    //    then deterministic lazy re-encode succeeds!
+    {
+        auto rb = cache.begin_request(10);
+        const auto r0 = cache.register_span(rb, id0, 10); // initially no source attached!
+        CHECK(r0.status == LazyImageStatus::Ok && r0.reused_identity);
+        const auto p_init = cache.plan_replay(rb, 100);
+        CHECK(p_init.status == LazyImageStatus::Ok && p_init.spans_covered_by_prefix == 1);
+
+        // Rollback replay boundary from 100 -> 0!
+        const auto p_back = cache.plan_replay(rb, 0);
+        CHECK(p_back.status == LazyImageStatus::Ok);
+        CHECK(p_back.spans_covered_by_prefix == 0 && p_back.spans_requiring_rows == 1);
+        CHECK(cache.stats().rollback_replans == 1);
+
+        // Missing source fails closed (never fabricates rows!).
+        const auto miss = cache.acquire_rows_for_chunk(rb, 0, 32, enc);
+        CHECK(miss.status == LazyImageStatus::MissingSource);
+        CHECK(cache.stats().missing_source_rejections == 1);
+
+        // Attach request-local source on rollback -> lazy re-encode succeeds with exact parity!
+        CHECK(cache.attach_span_source(rb, r0.span_index, src0) == LazyImageStatus::Ok);
+        const auto ok = cache.acquire_rows_for_chunk(rb, 0, 32, enc);
+        CHECK(ok.status == LazyImageStatus::Ok && ok.slices.size() == 1);
+        CHECK(ok.slices[0].materialized_lazily);
+        CHECK(ok.slices[0].data()[0] == expected_row_value(id0, src0, 0, 0, 9));
+    }
+
+    CHECK(cache.stats().active_request_source_bytes == 0);
+    CHECK(cache.stats().pinned_entry_count == 0);
+    cache.shutdown();
+}
+
+// Adversarial fault injection: oversize image, source cap, failed encode, wrong output size,
+// cancellation, and deterministic throwing callbacks & allocation faults -> 0 stranded counters!
+void test_fault_injection_oversize_failed_encode_cancel_and_exceptions() {
+    constexpr int32_t kRows = 16;
+    constexpr int32_t kDim = 32;
+    constexpr size_t kImgRowBytes = size_t(kRows) * size_t(kDim) * sizeof(float); // 2048 B
+
+    LazyImageRowCacheConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_resident_row_bytes = kImgRowBytes * 2u; // 4096 B
+    cfg.max_request_source_bytes = 2048u;           // tight source cap
+
+    LazyImageRowCache cache(cfg);
+    std::atomic<uint64_t> encodes{0};
+    auto ok_enc = make_deterministic_encoder(&encodes, 3);
+
+    const auto id_ok = make_identity(800, 1, 1280, 720, kRows, kDim);
+    const auto id_huge = make_identity(801, 1, 1920, 1080, kRows * 4, kDim); // 8192 B > 4096 B cap!
+    const auto src_small = make_source_bytes(800, 1024);
+    const auto src_big = make_source_bytes(801, 3072); // > 2048 B source cap!
+
+    // 1. Source budget exceeded (on register_span and attach_span_source)
+    {
+        auto sess = cache.begin_request(50);
+        CHECK(cache.register_span(sess, id_ok, 0, src_big).status == LazyImageStatus::SourceBudgetExceeded);
+        CHECK(cache.stats().active_request_source_bytes == 0);
+
+        const auto reg = cache.register_span(sess, id_ok, 0, src_small);
+        CHECK(reg.status == LazyImageStatus::Ok);
+        CHECK(cache.attach_span_source(sess, reg.span_index, src_big) == LazyImageStatus::SourceBudgetExceeded);
+        CHECK(cache.stats().active_request_source_bytes == src_small.size());
+
+        // 2. Oversize image rejected BEFORE calling encoder!
+        const auto reg_huge = cache.register_span(sess, id_huge, 100, src_small);
+        CHECK(reg_huge.status == LazyImageStatus::Ok);
+        CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+        const uint64_t before_huge = encodes.load(std::memory_order_relaxed);
+        const auto huge_res = cache.acquire_rows_for_chunk(sess, 100, 200, ok_enc);
+        CHECK(huge_res.status == LazyImageStatus::OversizeImage);
+        CHECK(encodes.load(std::memory_order_relaxed) == before_huge);
+        CHECK(cache.stats().oversize_rejections == 1);
+        CHECK(cache.stats().reserved_row_bytes == 0);
+    }
+    CHECK(cache.stats().active_request_source_bytes == 0);
+
+    // 3. Failed encode (returns false) and wrong output size (InvalidEncodeOutput)
+    {
+        auto sess = cache.begin_request(50);
+        CHECK(cache.register_span(sess, id_ok, 0, src_small).status == LazyImageStatus::Ok);
+        CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+
+        auto fail_enc = [](const LazyImageIdentity&, std::span<const uint8_t>, std::vector<float>&) { return false; };
+        CHECK(cache.acquire_rows_for_chunk(sess, 0, 32, fail_enc).status == LazyImageStatus::EncodeFailed);
+        CHECK(cache.stats().reserved_row_bytes == 0);
+        CHECK(cache.stats().active_encodes == 0);
+        CHECK(!cache.has_resident_rows(50, id_ok));
+
+        auto bad_size_enc = [](const LazyImageIdentity&, std::span<const uint8_t>, std::vector<float>& out) {
+            out.assign(7, 1.0f); // wrong float count!
+            return true;
+        };
+        CHECK(cache.acquire_rows_for_chunk(sess, 0, 32, bad_size_enc).status == LazyImageStatus::InvalidEncodeOutput);
+        CHECK(cache.stats().reserved_row_bytes == 0);
+        CHECK(cache.stats().active_encodes == 0);
+        CHECK(!cache.has_resident_rows(50, id_ok));
+
+        // 4. Mid-encode cancellation
+        auto cancel_enc = [&](const LazyImageIdentity& id, std::span<const uint8_t> s, std::vector<float>& out) {
+            cache.request_cancel();
+            return ok_enc(id, s, out);
+        };
+        CHECK(cache.acquire_rows_for_chunk(sess, 0, 32, cancel_enc).status == LazyImageStatus::Cancelled);
+        CHECK(cache.stats().reserved_row_bytes == 0);
+        CHECK(cache.stats().active_encodes == 0);
+        CHECK(!cache.has_resident_rows(50, id_ok));
+        cache.clear_cancel();
+    }
+
+    // 5. Deterministic throwing allocation faults & throwing encoder callback!
+    for (const char* site : {"begin_request_prealloc", "register_span_prealloc",
+                             "encode_prealloc", "encode_buffer_alloc"}) {
+        cache.set_allocation_fault_injector([site](const char* s) {
+            if (std::strcmp(s, site) == 0) throw std::bad_alloc();
+        });
+        bool caught = false;
+        try {
+            auto sess = cache.begin_request(51);
+            CHECK(sess.valid());
+            const auto reg = cache.register_span(sess, id_ok, 0, src_small);
+            CHECK(reg.status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+            (void)cache.acquire_rows_for_chunk(sess, 0, 32, ok_enc);
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+        CHECK(caught);
+        const auto st = cache.stats();
+        CHECK(st.reserved_row_bytes == 0);
+        CHECK(st.active_encodes == 0);
+        CHECK(st.active_requests == 0);
+        CHECK(st.pinned_entry_count == 0);
+        CHECK(st.active_request_source_bytes == 0);
+    }
+    cache.set_allocation_fault_injector({});
+
+    // Throwing encoder callback -> RAII rolls back reservation, active_encodes, and request session!
+    {
+        bool caught = false;
+        try {
+            auto sess = cache.begin_request(51);
+            CHECK(cache.register_span(sess, id_ok, 0, src_small).status == LazyImageStatus::Ok);
+            CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+            auto throw_enc = [](const LazyImageIdentity&, std::span<const uint8_t>, std::vector<float>&) -> bool {
+                throw std::runtime_error("vision encoder exploded");
+            };
+            (void)cache.acquire_rows_for_chunk(sess, 0, 32, throw_enc);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught);
+        const auto st = cache.stats();
+        CHECK(st.lazy_encodes_exceptions >= 1);
+        CHECK(st.reserved_row_bytes == 0);
+        CHECK(st.active_encodes == 0);
+        CHECK(st.active_requests == 0);
+        CHECK(st.pinned_entry_count == 0);
+        CHECK(st.active_request_source_bytes == 0);
+    }
+
+    // After all faults & exceptions, a clean request still succeeds and shutdown() drains cleanly!
+    {
+        auto sess = cache.begin_request(51);
+        CHECK(cache.register_span(sess, id_ok, 0, src_small).status == LazyImageStatus::Ok);
+        CHECK(cache.plan_replay(sess, 0).status == LazyImageStatus::Ok);
+        const auto ok = cache.acquire_rows_for_chunk(sess, 0, 32, ok_enc);
+        CHECK(ok.status == LazyImageStatus::Ok && ok.slices.size() == 1);
+        CHECK(ok.slices[0].data()[0] == expected_row_value(id_ok, src_small, 0, 0, 3));
+    }
+
+    cache.shutdown();
+    CHECK(!cache.enabled());
+    CHECK(cache.stats().resident_row_bytes == 0);
+    CHECK(cache.stats().reserved_row_bytes == 0);
+    CHECK(cache.stats().active_requests == 0);
+    CHECK(cache.stats().active_encodes == 0);
+}
+
+} // namespace
+
+int main() {
+    test_default_off_opt_in_and_env_contract();
+    test_screenshot_agent_4_16_40_100_turns_bounded_rss();
+    test_six_concurrent_growing_conversations_zero_leakage();
+    test_identity_distinction_position_geometry_projector_precision_epoch();
+    test_partial_image_straddle_forced_prefix_miss_and_rollback_replay();
+    test_fault_injection_oversize_failed_encode_cancel_and_exceptions();
+
+    const int checks = g_checks.load(std::memory_order_relaxed);
+    const int failures = g_failures.load(std::memory_order_relaxed);
+    std::printf("LAZY_IMAGE_ROW_CACHE_702_CPU %s checks=%d failures=%d\n",
+                failures == 0 ? "PASS" : "FAIL", checks, failures);
+    return failures == 0 ? 0 : 1;
+}
