@@ -53,6 +53,7 @@
       "unattributed_gap_ms_step": 0.302,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -82,6 +83,7 @@
       "unattributed_gap_ms_step": 0.441,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -111,8 +113,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_uninstrumented",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "deepseek41 RAM-safe device span missing (baseline status unavailable_uninstrumented); Wave-73D2 RAM-safe device span needed; S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -140,8 +143,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_missing_device_denominator",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "inkling2 speculative decode/prefill/draft spans are mixed; split decode, prefill and draft t_total_dev_ms_step unmeasured (Wave-73D2; baseline status unavailable_mixed_spec_prefill_profile); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -169,6 +173,7 @@
       "unattributed_gap_ms_step": 0.606,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -198,6 +203,7 @@
       "unattributed_gap_ms_step": 0.457,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -227,6 +233,7 @@
       "unattributed_gap_ms_step": 0.68,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -256,8 +263,9 @@
       "unattributed_gap_ms_step": 0.077,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_uninstrumented",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "GraphProf decode spans lack measured G2-passed header buckets and op-level G2 attribution (experimental G0 manifests excluded; Wave-73D2 op-level buckets)",
       "graphprof_lossless": {
         "lossless_verified": true,
@@ -303,8 +311,9 @@
       "unattributed_gap_ms_step": 4.749,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_uninstrumented",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "GraphProf decode spans lack measured G2-passed header buckets and op-level G2 attribution (experimental G0 manifests excluded; Wave-73D2 op-level buckets)",
       "graphprof_lossless": {
         "lossless_verified": true,
@@ -362,8 +371,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_missing_device_denominator",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "ltx25 DiT denoiser and VAE decode device spans not separated from host stage timers; t_total_dev_ms_step missing (Wave-73D2 DiT+VAE device spans); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -391,8 +401,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_missing_device_denominator",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "minimax_h3 DiT denoiser and VAE decode device spans not separated from host stage timers; t_total_dev_ms_step missing (Wave-73D2 DiT+VAE device spans); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -420,8 +431,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "unavailable_host_ram_waived",
       "native_fallback_share": null,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "nemochonk requires host-RAM expert offload or host-RAM waiver (unavailable on 15 GiB host RAM; not run here); Wave-73D2 host-RAM waiver required; S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     }
   ],
@@ -451,6 +463,7 @@
       "unattributed_gap_ms_step": 0.342,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -480,6 +493,7 @@
       "unattributed_gap_ms_step": 0.543,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -509,8 +523,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_uninstrumented",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "deepseek41 RAM-safe device span missing (baseline status unavailable_uninstrumented); Wave-73D2 RAM-safe device span needed; deepseek41 Opt-In device span also unmeasured (Wave-73D2); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -538,8 +553,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_missing_device_denominator",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "inkling2 speculative decode/prefill/draft spans are mixed; split decode, prefill and draft t_total_dev_ms_step unmeasured (Wave-73D2; baseline status unavailable_mixed_spec_prefill_profile); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -567,6 +583,7 @@
       "unattributed_gap_ms_step": 0.606,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -596,6 +613,7 @@
       "unattributed_gap_ms_step": 0.419,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -625,6 +643,7 @@
       "unattributed_gap_ms_step": 0.664,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "not_applicable_pre_migration",
       "native_fallback_share": 0.0,
       "native_fallback_ms_step": 0.0,
       "phase2_gap_reason": "S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
@@ -654,8 +673,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_uninstrumented",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "t_total_dev_ms_step missing (baseline status unavailable_uninstrumented); dense Opt-In arm GraphProf device spans unmeasured (Wave-73A GraphProf covered Lossless arm only; Wave-73D2 Opt-In GraphProf); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -683,8 +703,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": 0.0,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_uninstrumented",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "t_total_dev_ms_step missing (baseline status unavailable_uninstrumented); mla_moe Opt-In arm GraphProf device spans unmeasured (Wave-73A GraphProf covered Lossless arm only; Wave-73D2 Opt-In GraphProf); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -712,8 +733,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_missing_device_denominator",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "ltx25 DiT denoiser and VAE decode device spans not separated from host stage timers; t_total_dev_ms_step missing (Wave-73D2 DiT+VAE device spans); ltx25 Opt-In VAE/DiT device spans also missing (Wave-73D2); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -741,8 +763,9 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
-      "native_fallback_share": 0.0,
-      "native_fallback_ms_step": 0.0,
+      "native_fallback_status": "unavailable_missing_device_denominator",
+      "native_fallback_share": null,
+      "native_fallback_ms_step": null,
       "phase2_gap_reason": "minimax_h3 DiT denoiser and VAE decode device spans not separated from host stage timers; t_total_dev_ms_step missing (Wave-73D2 DiT+VAE device spans); minimax_h3 Opt-In VAE/DiT device spans also missing (Wave-73D2); S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"
     },
     {
@@ -770,6 +793,7 @@
       "unattributed_gap_ms_step": null,
       "collective_waits_ms_step": null,
       "h2d_staging_ms_step": null,
+      "native_fallback_status": "unavailable_host_ram_waived",
       "native_fallback_share": null,
       "native_fallback_ms_step": null,
       "phase2_gap_reason": "nemochonk requires host-RAM expert offload or host-RAM waiver (unavailable on 15 GiB host RAM; not run here); Wave-73D2 host-RAM waiver required; S_g2_passed is null: contracted buckets lack measured G2 receipts from stable manifests (unverified/experimental manifests never counted)"

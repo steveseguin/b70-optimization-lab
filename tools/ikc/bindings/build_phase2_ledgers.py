@@ -61,6 +61,202 @@ _PASS_STATUS_RE = re.compile(r"^(?:pass\d*|passed|ok|verified)$", re.IGNORECASE)
 _COVERAGE_ROUNDING_TOL = 1e-6
 _BUCKET_IDENTITY_KEYS = ("stage", "run_id", "launch_id", "span_id", "kernel", "kernel_name", "op_id", "layer", "receipt")
 
+FALLBACK_STATUSES = frozenset({
+    "measured",
+    "not_applicable_pre_migration",
+    "unavailable_uninstrumented",
+    "unavailable_missing_device_denominator",
+    "unavailable_host_ram_waived",
+})
+
+
+def resolve_native_fallback(row: dict, t_total_dev_ms_step) -> dict:
+    """Resolve explicit #741 fallback accounting status, ms_step, and share.
+
+    Returns null share whenever the device denominator is missing/non-positive or
+    fallback accounting is unavailable; preserves 0.0 for actually counted zero
+    when a finite positive denominator exists.
+    """
+    status = row.get("native_fallback_status")
+    ms_step = row.get("native_fallback_ms_step")
+    share = row.get("native_fallback_share")
+    has_pos_denom = _finite_pos(t_total_dev_ms_step)
+
+    if status is not None:
+        if not isinstance(status, str) or status not in FALLBACK_STATUSES:
+            raise ValueError(f"invalid native_fallback_status {status!r}")
+    else:
+        if not has_pos_denom:
+            status = (
+                "unavailable_uninstrumented"
+                if row.get("prof_instrumented") is False or row.get("t_total_dev_status") == "unavailable_uninstrumented"
+                else "unavailable_missing_device_denominator"
+            )
+        elif _num(ms_step):
+            status = "measured"
+        else:
+            status = "not_applicable_pre_migration"
+
+    if status.startswith("unavailable_") or not has_pos_denom:
+        return {"native_fallback_status": status, "native_fallback_ms_step": None, "native_fallback_share": None}
+
+    if ms_step is None:
+        if status == "not_applicable_pre_migration":
+            return {"native_fallback_status": status, "native_fallback_ms_step": 0.0, "native_fallback_share": 0.0}
+        return {"native_fallback_status": "unavailable_uninstrumented", "native_fallback_ms_step": None, "native_fallback_share": None}
+
+    if not _num(ms_step) or ms_step < 0.0:
+        raise ValueError(f"invalid native_fallback_ms_step {ms_step!r}")
+    computed_share = float(ms_step) / float(t_total_dev_ms_step)
+    if share is not None and (not _num(share) or share < 0.0):
+        raise ValueError(f"invalid native_fallback_share {share!r}")
+    return {
+        "native_fallback_status": status,
+        "native_fallback_ms_step": float(ms_step),
+        "native_fallback_share": computed_share,
+    }
+
+
+def _manifest_ready(doc: dict) -> tuple[bool, list[str]]:
+    """Check whether a baseline/candidate doc carries #741 matched-comparison identity."""
+    if not isinstance(doc, dict):
+        return False, ["document_not_dict"]
+    prov = doc.get("matched_comparison_provenance")
+    if not isinstance(prov, dict):
+        return False, ["missing_matched_comparison_provenance"]
+    missing = []
+    if prov.get("matched_comparison_status") == "unqualified_for_matched_comparison":
+        missing.append("matched_comparison_status=unqualified_for_matched_comparison")
+    ckpt = prov.get("checkpoint_manifest")
+    ckpt_status = prov.get("checkpoint_manifest_status")
+    if not isinstance(ckpt, dict) or not ckpt or (isinstance(ckpt_status, str) and ckpt_status.startswith("unavailable")):
+        missing.append("checkpoint_manifest")
+    toks = prov.get("input_token_fingerprints")
+    tok_status = prov.get("input_token_fingerprint_status")
+    if not isinstance(toks, dict) or not toks or (isinstance(tok_status, str) and tok_status.startswith("unavailable")):
+        missing.append("input_token_fingerprints")
+    runner = prov.get("runner_identity")
+    if (
+        not isinstance(runner, dict)
+        or runner.get("tracked_in_repo") is not True
+        or not isinstance(runner.get("sha256"), str)
+        or not runner["sha256"].strip()
+        or (isinstance(runner.get("status"), str) and runner["status"].startswith("unavailable"))
+    ):
+        missing.append("runner_identity")
+    return len(missing) == 0, missing
+
+
+def check_matched_comparison_manifest(baseline_doc: dict, candidate_doc: dict) -> dict:
+    """Issue #741 gate: verify checkpoint, input-token, and runner manifests match before stage comparison."""
+    b_ok, b_missing = _manifest_ready(baseline_doc)
+    c_ok, c_missing = _manifest_ready(candidate_doc)
+    if not b_ok or not c_ok:
+        return {
+            "qualified": False,
+            "status": "unqualified_for_matched_comparison",
+            "baseline_missing": b_missing,
+            "candidate_missing": c_missing,
+            "mismatches": [],
+        }
+    b_prov = baseline_doc["matched_comparison_provenance"]
+    c_prov = candidate_doc["matched_comparison_provenance"]
+    mismatches = []
+    for key in ("checkpoint_manifest", "input_token_fingerprints"):
+        if b_prov.get(key) != c_prov.get(key):
+            mismatches.append(key)
+    if mismatches:
+        return {
+            "qualified": False,
+            "status": "unqualified_for_matched_comparison",
+            "baseline_missing": [],
+            "candidate_missing": [],
+            "mismatches": mismatches,
+        }
+    return {
+        "qualified": True,
+        "status": "qualified_for_matched_comparison",
+        "baseline_missing": [],
+        "candidate_missing": [],
+        "mismatches": [],
+    }
+
+
+def check_w71_copies_agree(root: Path | None = None) -> bool:
+    """Issue #741 check: spec/ikc/baselines_phase0c_v0.json and results/ikc-phase0c-wave71.json must be byte-identical."""
+    base = Path(root) if root is not None else _DEFAULT_ROOT
+    p_spec = base / DEFAULT_BASELINES
+    p_res = base / "results/ikc-phase0c-wave71.json"
+    return p_spec.is_file() and p_res.is_file() and p_spec.read_bytes() == p_res.read_bytes()
+
+
+def validate_strict_p_qualification(receipt: dict) -> dict:
+    """Issue #746 gate: distinguish E2E non-regression from strict per-bucket P/G2 qualification.
+
+    - Preserves experimental and native_fallback labels separately (never promoted to pass).
+    - Host-wall E2E PASS alone cannot satisfy device-timestamp P.
+    - Two repeats alone (even with byte-identical binary) cannot satisfy P without full
+      bound zero-diff prerequisites (ISA, launch geometry, resources, events, calibrated A/A smoke).
+    - Accepts a fully bound device-timestamp preregistered ABBA/BAAB receipt or a fully bound
+      zero-diff ISA receipt with matched checkpoint/workload identity (#741).
+    """
+    if not isinstance(receipt, dict):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "receipt_not_dict"}
+    if receipt.get("experimental") is True or receipt.get("status") == "experimental":
+        return {"qualified": False, "strict_p_status": "experimental", "reason": "experimental_kept_separate"}
+    if receipt.get("native_fallback") is True or receipt.get("status") == "native_fallback":
+        return {"qualified": False, "strict_p_status": "native_fallback", "reason": "native_fallback_kept_separate"}
+
+    # Check matched manifest provenance (#741) when present or required.
+    manifest_ok, manifest_missing = _manifest_ready(receipt)
+    if not manifest_ok:
+        return {
+            "qualified": False,
+            "strict_p_status": "unqualified",
+            "reason": "missing_matched_manifest_identity: " + ", ".join(manifest_missing),
+        }
+
+    # Path A: Fully bound zero-diff ISA shortcut (§2.1)
+    zd = receipt.get("zero_diff_isa")
+    if isinstance(zd, dict):
+        req_zd = ("isa_exact", "launch_geometry_exact", "resources_exact", "events_exact", "calibrated_aa_e2e_smoke")
+        missing_zd = [k for k in req_zd if zd.get(k) is not True]
+        if not missing_zd:
+            return {"qualified": True, "strict_p_status": "pass", "basis": "bound_zero_diff_isa"}
+        return {
+            "qualified": False,
+            "strict_p_status": "unqualified",
+            "reason": "incomplete_zero_diff_prerequisites: " + ", ".join(missing_zd),
+        }
+
+    # Path B: Preregistered calibrated device-timestamp ABBA/BAAB (§2.1)
+    domain = receipt.get("timing_domain")
+    if domain != "device_timestamp":
+        return {
+            "qualified": False,
+            "strict_p_status": "unqualified",
+            "reason": f"timing_domain={domain!r}_is_not_device_timestamp",
+        }
+    abba = receipt.get("abba")
+    if not isinstance(abba, dict):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_abba_evidence"}
+    n_blocks = abba.get("n_blocks")
+    aa = abba.get("aa_samples")
+    t_lcb = abba.get("student_t_lcb")
+    b_lcb = abba.get("bootstrap_lcb")
+    if type(n_blocks) is not int or n_blocks < 3:
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": f"insufficient_abba_blocks:{n_blocks!r}"}
+    if not isinstance(aa, list) or len(aa) < 3 or not all(_finite_pos(x) for x in aa):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_aa_calibration"}
+    if not (_finite_pos(t_lcb) and _finite_pos(b_lcb)):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_confidence_bounds"}
+    threshold = abba.get("threshold", 0.99)
+    if not _finite_pos(threshold) or float(threshold) < 0.99:
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": f"invalid_threshold:{threshold!r}"}
+    if float(t_lcb) < float(threshold) or float(b_lcb) < float(threshold):
+        return {"qualified": False, "strict_p_status": "inconclusive", "reason": "lcb_below_threshold"}
+    return {"qualified": True, "strict_p_status": "pass", "basis": "device_timestamp_abba"}
+
 
 def _value_has_failure(obj) -> bool:
     """Recursively reject manifest documents and failing/non-pass statuses, flags, or evidence."""
@@ -696,6 +892,7 @@ def _build_row(base_row: dict, ledger_kind: str, phase2a: dict, manifest_map: di
         "unattributed_gap_ms_step": row.get("unattributed_gap_ms_step"),
         "collective_waits_ms_step": row.get("collective_waits_ms_step"),
         "h2d_staging_ms_step": row.get("h2d_staging_ms_step"),
+        "native_fallback_status": row.get("native_fallback_status"),
         "native_fallback_share": row.get("native_fallback_share"),
         "native_fallback_ms_step": row.get("native_fallback_ms_step"),
         "phase2_gap_reason": gap_reason,
@@ -1412,6 +1609,22 @@ def _validate_row_for_ledger(row: dict, ledger_kind: str) -> None:
         if num_key in row and row[num_key] is not None and not _finite_num(row[num_key]):
             raise ValueError(
                 f"row family {row.get('family')!r} has non-finite {num_key}={row[num_key]!r}"
+            )
+    if "native_fallback_status" in row and row["native_fallback_status"] is not None:
+        nf_stat = row["native_fallback_status"]
+        if not isinstance(nf_stat, str) or nf_stat not in FALLBACK_STATUSES:
+            raise ValueError(
+                f"row family {row.get('family')!r} has invalid native_fallback_status {nf_stat!r}"
+            )
+        if nf_stat.startswith("unavailable_") and (
+            row.get("native_fallback_share") is not None or row.get("native_fallback_ms_step") is not None
+        ):
+            raise ValueError(
+                f"row family {row.get('family')!r} has non-null fallback metric under {nf_stat!r}"
+            )
+        if nf_stat == "measured" and row.get("native_fallback_share") is not None and not _finite_pos(row.get("t_total_dev_ms_step")):
+            raise ValueError(
+                f"row family {row.get('family')!r} cannot report measured native_fallback_share without finite positive t_total_dev_ms_step"
             )
     flags = str(row.get("flags") or "") + " " + str(row.get("raw_decode_tail") or "")
     if ledger_kind == "lossless":

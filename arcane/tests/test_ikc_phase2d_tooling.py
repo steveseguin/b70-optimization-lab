@@ -2294,5 +2294,130 @@ class Phase2D2LedgerMergeTests(unittest.TestCase):
         # JSON dump/load roundtrip is not needed: merger rejects nonfinite inside breakdown or incomplete_steps directly.
         self.assertIsNone(self._row(self._build({"families": {"deepseek41": {"lossless": e}}}), "deepseek41", "lossless")["t_total_dev_ms_step"])
 
+
+class Issue741And746ProvenanceAndStrictPTests(unittest.TestCase):
+    """Offline regression tests for #741 (Phase 0c provenance & fallback status)
+    and #746 (Wave-72 host-wall non-regression vs strict device-timestamp P/G2)."""
+
+    def _qualified_prov(self):
+        return {
+            "matched_comparison_status": "qualified_for_matched_comparison",
+            "checkpoint_manifest_status": "pinned",
+            "checkpoint_manifest": {"model.gguf": "a" * 64},
+            "input_token_fingerprint_status": "pinned",
+            "input_token_fingerprints": {"prompt_ids_sha256": "b" * 64},
+            "runner_identity": {"recorded_path": "tools/bench.py", "tracked_in_repo": True, "sha256": "c" * 64, "status": "pinned"},
+        }
+
+    def test_741_w71_copies_agree_and_mark_unqualified_and_fallback_status(self):
+        self.assertTrue(ledgers_mod.check_w71_copies_agree(ROOT))
+        w71 = json.loads((ROOT / "spec/ikc/baselines_phase0c_v0.json").read_text(encoding="utf-8"))
+        cmp_res = ledgers_mod.check_matched_comparison_manifest(w71, w71)
+        self.assertFalse(cmp_res["qualified"])
+        self.assertEqual(cmp_res["status"], "unqualified_for_matched_comparison")
+        self.assertIn("checkpoint_manifest", cmp_res["baseline_missing"])
+        self.assertIn("input_token_fingerprints", cmp_res["baseline_missing"])
+        self.assertIn("runner_identity", cmp_res["baseline_missing"])
+
+        for lname in ("lossless_ledger", "optin_ledger"):
+            for row in w71[lname]:
+                stat = row.get("native_fallback_status")
+                self.assertIn(stat, ledgers_mod.FALLBACK_STATUSES, (lname, row["family"]))
+                if row.get("t_total_dev_ms_step") is None:
+                    self.assertTrue(stat.startswith("unavailable_"), (lname, row["family"], stat))
+                    self.assertIsNone(row.get("native_fallback_ms_step"), (lname, row["family"]))
+                    self.assertIsNone(row.get("native_fallback_share"), (lname, row["family"]))
+                else:
+                    self.assertEqual(stat, "not_applicable_pre_migration")
+                    self.assertEqual(row.get("native_fallback_ms_step"), 0.0)
+                    self.assertEqual(row.get("native_fallback_share"), 0.0)
+
+    def test_741_matched_manifest_positive_mismatch_and_fallback_denominator_fixtures(self):
+        base = {"matched_comparison_provenance": self._qualified_prov()}
+        cand = {"matched_comparison_provenance": self._qualified_prov()}
+        self.assertTrue(ledgers_mod.check_matched_comparison_manifest(base, cand)["qualified"])
+
+        cand_diff = copy.deepcopy(cand)
+        cand_diff["matched_comparison_provenance"]["input_token_fingerprints"]["prompt_ids_sha256"] = "d" * 64
+        res_diff = ledgers_mod.check_matched_comparison_manifest(base, cand_diff)
+        self.assertFalse(res_diff["qualified"])
+        self.assertEqual(res_diff["status"], "unqualified_for_matched_comparison")
+        self.assertIn("input_token_fingerprints", res_diff["mismatches"])
+
+        # Missing denominator yields null fallback share; measured zero with finite positive denominator preserves 0.0.
+        uninst = ledgers_mod.resolve_native_fallback(
+            {"prof_instrumented": False, "native_fallback_ms_step": 0.0, "native_fallback_share": 0.0},
+            t_total_dev_ms_step=None,
+        )
+        self.assertEqual(uninst["native_fallback_status"], "unavailable_uninstrumented")
+        self.assertIsNone(uninst["native_fallback_share"])
+        self.assertIsNone(uninst["native_fallback_ms_step"])
+
+        zero_measured = ledgers_mod.resolve_native_fallback(
+            {"native_fallback_status": "measured", "native_fallback_ms_step": 0.0, "native_fallback_share": 0.0},
+            t_total_dev_ms_step=12.5,
+        )
+        self.assertEqual(zero_measured, {"native_fallback_status": "measured", "native_fallback_ms_step": 0.0, "native_fallback_share": 0.0})
+
+        nonzero_measured = ledgers_mod.resolve_native_fallback(
+            {"native_fallback_status": "measured", "native_fallback_ms_step": 2.5},
+            t_total_dev_ms_step=10.0,
+        )
+        self.assertAlmostEqual(nonzero_measured["native_fallback_share"], 0.25)
+
+    def test_746_w72_receipt_splits_e2e_from_strict_g2_and_strict_p_fixtures(self):
+        w72 = json.loads((ROOT / "results/ikc-phase1-wave72.json").read_text(encoding="utf-8"))
+        fams = w72["direct_families_g0_g2"]
+        for fam in ("qwen4", "muse_glimmer", "ltx25", "minimax_h3"):
+            self.assertEqual(fams[fam]["e2e_non_regression_status"], "PASS")
+            self.assertTrue(fams[fam]["strict_l_n_x_p"]["P"].startswith("unqualified_"), fam)
+            self.assertTrue(fams[fam]["strict_l_n_x_p"]["G2"].startswith("unqualified_"), fam)
+        self.assertEqual(fams["nemochonk"]["strict_l_n_x_p"]["G2"], "experimental")
+
+        # 1. Host-wall E2E PASS cannot satisfy device-timestamp P.
+        host_wall = {
+            "matched_comparison_provenance": self._qualified_prov(),
+            "timing_domain": "host_wall_decode_ms",
+            "abba": {"n_blocks": 8, "aa_samples": [0.999, 1.0, 1.001], "student_t_lcb": 0.9989, "bootstrap_lcb": 0.9995, "threshold": 0.99},
+        }
+        r_hw = ledgers_mod.validate_strict_p_qualification(host_wall)
+        self.assertFalse(r_hw["qualified"])
+        self.assertEqual(r_hw["strict_p_status"], "unqualified")
+
+        # 2. Two repeats alone (even with byte-identical binary) cannot satisfy P.
+        two_reps = {
+            "matched_comparison_provenance": self._qualified_prov(),
+            "timing_domain": "device_timestamp",
+            "abba": {"n_blocks": 2, "aa_samples": [0.999, 1.0, 1.001], "student_t_lcb": 0.999, "bootstrap_lcb": 0.999, "threshold": 0.99},
+        }
+        self.assertEqual(ledgers_mod.validate_strict_p_qualification(two_reps)["strict_p_status"], "unqualified")
+        partial_zd = {
+            "matched_comparison_provenance": self._qualified_prov(),
+            "zero_diff_isa": {"isa_exact": True, "launch_geometry_exact": False, "resources_exact": True, "events_exact": True, "calibrated_aa_e2e_smoke": False},
+        }
+        self.assertEqual(ledgers_mod.validate_strict_p_qualification(partial_zd)["strict_p_status"], "unqualified")
+
+        # 3. Experimental and native_fallback remain separately labeled.
+        self.assertEqual(ledgers_mod.validate_strict_p_qualification({"experimental": True})["strict_p_status"], "experimental")
+        self.assertEqual(ledgers_mod.validate_strict_p_qualification({"native_fallback": True})["strict_p_status"], "native_fallback")
+
+        # 4. Fully bound device-timestamp ABBA receipt and fully bound zero-diff ISA receipt both qualify.
+        bound_dev = {
+            "matched_comparison_provenance": self._qualified_prov(),
+            "timing_domain": "device_timestamp",
+            "abba": {"n_blocks": 4, "aa_samples": [0.999, 1.0, 1.001], "student_t_lcb": 0.995, "bootstrap_lcb": 0.996, "threshold": 0.99},
+        }
+        r_dev = ledgers_mod.validate_strict_p_qualification(bound_dev)
+        self.assertTrue(r_dev["qualified"])
+        self.assertEqual((r_dev["strict_p_status"], r_dev["basis"]), ("pass", "device_timestamp_abba"))
+
+        bound_zd = {
+            "matched_comparison_provenance": self._qualified_prov(),
+            "zero_diff_isa": {"isa_exact": True, "launch_geometry_exact": True, "resources_exact": True, "events_exact": True, "calibrated_aa_e2e_smoke": True},
+        }
+        r_zd = ledgers_mod.validate_strict_p_qualification(bound_zd)
+        self.assertTrue(r_zd["qualified"])
+        self.assertEqual((r_zd["strict_p_status"], r_zd["basis"]), ("pass", "bound_zero_diff_isa"))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
