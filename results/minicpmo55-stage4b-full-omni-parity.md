@@ -30,8 +30,8 @@ Combined standalone Stage 4B VRAM: **2,059.76 MiB (2.01 GiB)**.
 1. **Check 1 — All 10 GGUFs Loaded (`--ctx 8192 --mode lossless --kv f16`, `11.96 s`):** `PASS` — `@@CAP` `vision=1 audio=1 tts=1 token2wav=1 duplex=1`, total **`23.86 GiB`** (`vision=1160, audio=687, tts=991, token2wav=1069, thinker+kv=20525.6 MiB`).
 2. **Check 2 — Thinker → TTS → `token2wav` → 24 kHz WAV:** `PASS`
    - Live Thinker 11-token oracle hidden states → `TTS_UNIT`: **`24/25` exact prefix codes** vs `tts_codes.i32[0..25]`.
-   - 3-chunk `TTS_CODES` (`25/25/25`) → `TTS_WAV`: `75,840` samples, `3,840` leading zeros, `rms=0.074983614` (`oracle 0.074995796`), `peak=0.384094238` (`oracle 0.384117395`), **`cos=0.99999990`** vs `t2w_out_24k.wav`.
-   - End-to-end `F → G 24 → TTS_UNIT → TTS_WAV`: `24,000` samples, `rms=0.091955`, non-silent finite WAV.
+   - 3-chunk `TTS_CODES` (`25/25/25`) → `TTS_WAV`: `75,840` samples, `3,840` leading zeros, `rms=0.074983614` (`oracle 0.074995796`), `peak=0.384094238` (`oracle 0.384117395`), **`cos=0.99999990`** vs `t2w_out_24k.wav` (replaying reference speech codes through `token2wav`).
+   - End-to-end `F → G 24 → TTS_UNIT → TTS_WAV`: `24,000` samples, `rms=0.091955`, non-silent finite WAV (waveform cosine not separately measured).
 3. **Check 3 — Full-Duplex Barge-In Rollback (`SNAP 0` / `REWIND 0`):** `PASS` — exact **`65,863,680 B` (62.8125 MiB)** 30-layer GDN snapshot at `pos=53`, barge-in `F`, `REWIND 0` → `32/32` tokens equal, **`logits_0ulp=True`, `hidden_0ulp=True`** (`0-ULP` bit-exact SHA-256 across all 30 GDN + 10 Full-Attn layers).
 4. **Check 4 — Stage 4A Simplex Non-Regression (`CANVAS 0`) + Opt-In Canvas M-RoPE (`CANVAS 1`):** `PASS`
    - `CANVAS 0`: **`224/224` (100%) bit-exact tokens** (`vis_448 64/64`, `vis_896 64/64`, `aud 36/36`, `omni 60/60`).
@@ -43,4 +43,4 @@ Combined standalone Stage 4B VRAM: **2,059.76 MiB (2.01 GiB)**.
 - **Wave-75M4B2:** Codex Astra 6.3 `xhigh` (`0/4/7`) + Gemini 4 Carbon Pro (`0/2/4`) — all P1s & surgical P2s folded (atomic capture reserve, `feed_captured` `compute_logits=(fed+m==n)` via `eng.forward_chunk`, unconditional capture commit on cancel, `REWIND` stale `snap_live_tokens` clear, `TTS_WAV` empty-turn pre-flush rejection & `isfinite` RMS/peak, `collect_protected_paths` with sibling split shards across both one-shot dumps and serve mode, `&& !tts_` graph-level host-cache disable, atomic `snapshot_recurrent`).
 
 ## Stage 5 Top Bottleneck (Next After `arcane-v2.10-universal` Release)
-- **`TTS Talker` (`minicpmo_tts.hpp` `GemmF16Kernel`)**: `27.03 ms/code` (`387.6 MB/code` = **`14.3 GB/s`**, ~3% of B70 peak) because decode uses scalar uncoalesced 1-thread-per-output loads. Vectorized Xe2 subgroup `half8` GEMV + fused QKV/SwiGLU targets **`~1.1–2.0 ms/code` (13–24× faster, RTF `1.35× → ~0.06–0.10×`)**, unlocking real-time full-duplex speech.
+- **`TTS Talker` (`minicpmo_tts.hpp` `GemmF16Kernel`)**: `27.03 ms/code` (`387.6 MB/code` = **`14.3 GB/s`**, ~3% of B70 peak) because decode uses scalar uncoalesced 1-thread-per-output loads. Vectorized Xe2 subgroup `half8` GEMV + fused QKV/SwiGLU targets **`~1.1–2.0 ms/code` (13–24× faster, RTF `0.676 → ~0.03–0.05`)**, unlocking real-time full-duplex speech.
