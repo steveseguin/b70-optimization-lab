@@ -20,6 +20,9 @@
 // Kernels request 128 GRFs. Scalar kernels use SIMD16 subgroups. Host staging uses ordinary pageable vectors.
 // Attention and projection scratch are sized for one spatial grid, including during video encoding.
 
+#include "dense_prefix_ckpt.hpp"
+
+#ifndef B70_QWEN35_VISION_CPU_ONLY
 #include "device.hpp"
 #include "gguf.hpp"
 #include "kernel_plan_config.hpp"
@@ -28,10 +31,17 @@
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
+#endif
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -106,15 +116,36 @@ inline Geometry plan_geometry(int64_t w, int64_t h, int min_tokens, int max_toke
     return g;
 }
 
+// Runtime CPUID-dispatched SHA-NI SHA-256 (with portable FIPS 180-4 fallback on non-SHA-NI / MSVC hosts).
+inline bool sha256_uses_sha_ni() noexcept {
+    return ::b70::pckpt::sha_ni_supported();
+}
+
+inline std::string sha256_rgb_hex(const void* data, size_t n, bool force_scalar = false) {
+    ::b70::pckpt::Sha256 hasher(force_scalar);
+    hasher.update(data, n);
+    const ::b70::pckpt::Digest d = hasher.finish();
+    return ::b70::pckpt::hex(d.data(), d.size());
+}
+
 // Exactly `bytes` bytes of an RGB file (regular, opened without blocking). std::invalid_argument otherwise.
 inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes, uint64_t projector, int n_frames,
-                                     int w, int h, std::string& digest) {
+                                     int w, int h, std::string& digest, double* sha256_ms_out = nullptr) {
+#ifdef _WIN32
+    const int fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY);
+    if (fd < 0) throw std::invalid_argument("cannot open " + path + ": " + std::strerror(errno));
+    struct Closer { int fd; ~Closer() { ::_close(fd); } } closer{fd};
+    struct __stat64 st {};
+    if (::_fstat64(fd, &st) != 0) throw std::invalid_argument("cannot stat " + path + ": " + std::strerror(errno));
+    if ((st.st_mode & _S_IFMT) != _S_IFREG) throw std::invalid_argument(path + " is not a regular file");
+#else
     const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) throw std::invalid_argument("cannot open " + path + ": " + std::strerror(errno));
     struct Closer { int fd; ~Closer() { ::close(fd); } } closer{fd};
     struct stat st {};
     if (::fstat(fd, &st) != 0) throw std::invalid_argument("cannot stat " + path + ": " + std::strerror(errno));
     if (!S_ISREG(st.st_mode)) throw std::invalid_argument(path + " is not a regular file");
+#endif
     if (st.st_size < 0 || uint64_t(st.st_size) != uint64_t(bytes))
         throw std::invalid_argument(path + " holds " + std::to_string(int64_t(st.st_size)) + " bytes, not the " +
                                     std::to_string(bytes) + " RGB bytes of the picture");
@@ -124,17 +155,30 @@ inline std::vector<uint8_t> read_rgb(const std::string& path, size_t bytes, uint
         throw std::invalid_argument("qwen35 vision: RGB file too large");
     std::vector<uint8_t> out(bytes + sizeof(metadata));
     for (size_t off = 0; off < bytes;) {
+#ifdef _WIN32
+        const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(bytes - off, size_t(64) << 20));
+        const int r = ::_read(fd, out.data() + off, chunk);
+#else
         const ssize_t r = ::pread(fd, out.data() + off, std::min<size_t>(bytes - off, size_t(64) << 20), off_t(off));
+#endif
         if (r < 0 && errno == EINTR) continue;
         if (r < 0) throw std::invalid_argument("cannot read " + path + ": " + std::strerror(errno));
         if (r == 0) throw std::invalid_argument(path + " became shorter while being read");
         off += size_t(r);
     }
     std::memcpy(out.data() + bytes, metadata.data(), sizeof(metadata));
-    digest = sha256_hex(out.data(), out.size());
+    if (sha256_ms_out) {
+        const auto t0 = std::chrono::steady_clock::now();
+        digest = sha256_rgb_hex(out.data(), out.size());
+        *sha256_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    } else {
+        digest = sha256_rgb_hex(out.data(), out.size());
+    }
     out.resize(bytes);
     return out;
 }
+
+#ifndef B70_QWEN35_VISION_CPU_ONLY
 
 namespace detail {
 
@@ -1195,5 +1239,7 @@ inline void launch_mrope(sycl::queue& q, float* buf, const int32_t* d_pos, int M
         q.parallel_for(detail::flat_range(items), detail::MRope<false>{{}, buf, d_pos, M, n_heads, head_dim, rope_dim,
                                                                         lay.s[0], lay.s[1], lay.s[2], lay.s[3], theta});
 }
+
+#endif  // B70_QWEN35_VISION_CPU_ONLY
 
 }  // namespace b70::q35_vision

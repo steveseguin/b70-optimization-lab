@@ -23,13 +23,16 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -40,6 +43,7 @@ inline constexpr int MERGE = 4;                // patches per output token side 
 inline constexpr int ALIGN = PATCH * MERGE;    // 56 pixels per output token side
 inline constexpr int POS_GRID = 70;            // the learned position table is 70 x 70
 inline constexpr int IMAGE_SIZE = 448;
+inline constexpr int MIN_SLICES = 1;
 inline constexpr int MAX_SLICES = 9;
 inline constexpr int KP = 3 * PATCH * PATCH;   // 588 values per patch
 inline constexpr int KP_PAD = 592;             // the same, rounded up to the GEMM's 16-column tiles
@@ -386,12 +390,273 @@ inline MergerIndices build_window_and_ds_indices(int pos_w, int pos_h) {
     return out;
 }
 
+// Strict validator for opt-in max_slice_nums (1..9, default 9 full-detail lossless).
+inline int validate_max_slice_nums(int max_slice_nums) {
+    if (max_slice_nums < MIN_SLICES || max_slice_nums > MAX_SLICES)
+        throw std::invalid_argument("minicpmo vision: max_slice_nums must be in 1..9 (got " +
+                                    std::to_string(max_slice_nums) + ")");
+    return max_slice_nums;
+}
+
+// Parsed serve `I <key> <w> <h> <rgb_file>[ max_slices=<1..9>]` command.
+struct ParsedICommand {
+    int key = 0;
+    int w = 0;
+    int h = 0;
+    std::string path;
+    int max_slice_nums = MAX_SLICES;
+    bool has_explicit_max_slices = false;
+};
+
+inline bool parse_strict_nonneg_int(std::string_view sv, int& out) noexcept {
+    if (sv.empty() || sv.size() > 10) return false;
+    int64_t v = 0;
+    for (char c : sv) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+        if (v > std::numeric_limits<int>::max()) return false;
+    }
+    out = int(v);
+    return true;
+}
+
+inline bool parse_i_command_fields(const std::vector<std::string_view>& fields, ParsedICommand& out,
+                                   std::string& err) {
+    out = ParsedICommand{};
+    err.clear();
+    if (fields.size() != 5 && fields.size() != 6) {
+        err = "I <key> <width> <height> <rgb file>[ max_slices=1..9]";
+        return false;
+    }
+    if (fields[0] != "I") {
+        err = "expected I command";
+        return false;
+    }
+    int key = 0, w = 0, h = 0;
+    if (!parse_strict_nonneg_int(fields[1], key) || !parse_strict_nonneg_int(fields[2], w) ||
+        !parse_strict_nonneg_int(fields[3], h) || w < 1 || h < 1 || fields[4].empty()) {
+        err = "I <key> <width> <height> <rgb file>[ max_slices=1..9]";
+        return false;
+    }
+    int max_slices = MAX_SLICES;
+    bool has_ms = false;
+    if (fields.size() == 6) {
+        constexpr std::string_view kPrefix = "max_slices=";
+        const std::string_view tok = fields[5];
+        if (tok.size() <= kPrefix.size() || tok.substr(0, kPrefix.size()) != kPrefix) {
+            err = "invalid 6th field in I command; expected max_slices=1..9";
+            return false;
+        }
+        int parsed = 0;
+        if (!parse_strict_nonneg_int(tok.substr(kPrefix.size()), parsed) ||
+            parsed < MIN_SLICES || parsed > MAX_SLICES) {
+            err = "max_slices must be an integer in 1..9";
+            return false;
+        }
+        max_slices = parsed;
+        has_ms = true;
+    }
+    out.key = key;
+    out.w = w;
+    out.h = h;
+    out.path = std::string(fields[4]);
+    out.max_slice_nums = max_slices;
+    out.has_explicit_max_slices = has_ms;
+    return true;
+}
+
+// Zero-getenv() stage-timer bundle matching bench_vision.py 12-stage parser keys.
+struct StageTimers {
+    double sha256_rgb_ms = 0.0;
+    double pil_bicubic_resize_slice_norm_ms = 0.0;
+    double patchify_hwc_ms = 0.0;
+    double index_upload_ms = 0.0;
+    double vit_gpu_ms = 0.0;
+    double d2h_h2d_handoff_ms = 0.0;
+    int chunks = 0;
+    int max_slice_nums = MAX_SLICES;
+};
+
+inline std::string format_b70_prof_line(const StageTimers& t) {
+    char buf[384];
+    std::snprintf(
+        buf, sizeof(buf),
+        "[B70_PROF:minicpmo_vision] sha256_rgb_ms=%.3f pil_bicubic_resize_slice_norm_ms=%.3f "
+        "patchify_hwc_ms=%.3f index_upload_ms=%.3f vit_gpu_ms=%.3f d2h_h2d_handoff_ms=%.3f "
+        "chunks=%d max_slice_nums=%d",
+        t.sha256_rgb_ms, t.pil_bicubic_resize_slice_norm_ms,
+        t.patchify_hwc_ms, t.index_upload_ms, t.vit_gpu_ms, t.d2h_h2d_handoff_ms,
+        t.chunks, t.max_slice_nums);
+    return std::string(buf);
+}
+
+// Exact 22-bit fixed-point ResizeAxis table export for Wave 3 (W75M5I) GPU preprocessing memcmp parity.
+struct ResizeAxisTable {
+    int input = 0;
+    int output = 0;
+    int stride = 0;
+    bool identity = false;
+    std::vector<detail::ResizeAxis::Span> spans;
+    std::vector<int32_t> weights;
+};
+
+inline ResizeAxisTable extract_resize_axis_table(int input, int output) {
+    if (input < 1 || output < 1 || input > MAX_IMAGE_SIDE || output > MAX_IMAGE_SIDE)
+        throw std::invalid_argument("minicpmo vision: invalid ResizeAxisTable dimensions");
+    ResizeAxisTable tab;
+    tab.input = input;
+    tab.output = output;
+    if (input == output) {
+        tab.identity = true;
+        tab.stride = 1;
+        tab.spans.resize(size_t(output));
+        tab.weights.assign(size_t(output), 1 << detail::ResizeAxis::BITS);
+        for (int i = 0; i < output; ++i) tab.spans[size_t(i)] = {i, 1};
+        return tab;
+    }
+    const detail::ResizeAxis axis(input, output);
+    tab.identity = false;
+    tab.stride = axis.stride;
+    tab.spans = axis.spans;
+    tab.weights = axis.weights;
+    return tab;
+}
+
+inline std::array<std::array<float, 256>, 3> build_norm_lut(const float mean[3], const float std_v[3]) {
+    if (!mean || !std_v) throw std::invalid_argument("minicpmo vision: bad normalization");
+    for (int c = 0; c < 3; ++c)
+        if (!std::isfinite(mean[c]) || !std::isfinite(std_v[c]) || std_v[c] <= 0.0f)
+            throw std::invalid_argument("minicpmo vision: bad normalization");
+    std::array<std::array<float, 256>, 3> table{};
+    for (int c = 0; c < 3; ++c)
+        for (int v = 0; v < 256; ++v) {
+            const float val = (float(v) / 255.0f - mean[c]) / std_v[c];
+            if (!std::isfinite(val)) throw std::invalid_argument("minicpmo vision: non-finite normalized value");
+            table[size_t(c)][size_t(v)] = val;
+        }
+    return table;
+}
+
+// Reference 22-bit fixed-point separable bicubic resize driven explicitly from extracted ResizeAxisTables
+// (with exact 1<<21 rounding, uint8 intermediate clamp between H & V passes, and identity-axis bypass).
+inline std::vector<uint8_t> resize_rgb_from_tables(const uint8_t* rgb, int w, int h,
+                                                   const ResizeAxisTable& x_tab,
+                                                   const ResizeAxisTable& y_tab) {
+    if (!rgb || w < 1 || h < 1 || x_tab.input != w || y_tab.input != h)
+        throw std::invalid_argument("minicpmo vision: resize_rgb_from_tables argument mismatch");
+    const int out_w = x_tab.output, out_h = y_tab.output;
+    if (x_tab.identity && y_tab.identity)
+        return std::vector<uint8_t>(rgb, rgb + size_t(w) * size_t(h) * 3);
+    constexpr int kBits = detail::ResizeAxis::BITS;
+    constexpr int32_t kRound = 1 << (kBits - 1);
+    auto apply_tab = [](const ResizeAxisTable& tab, const uint8_t* line, size_t step,
+                        int pos, int origin, uint8_t* out) {
+        const auto sp = tab.spans[size_t(pos)];
+        const int32_t* wt = tab.weights.data() + size_t(pos) * size_t(tab.stride);
+        const uint8_t* p = line + size_t(sp.first - origin) * step;
+        int32_t sum[3] = {kRound, kRound, kRound};
+        for (int k = 0; k < sp.count; ++k) {
+            const uint8_t* pk = p + size_t(k) * step;
+            for (int c = 0; c < 3; ++c) sum[c] += pk[c] * wt[k];
+        }
+        for (int c = 0; c < 3; ++c) out[c] = uint8_t(std::clamp(sum[c] >> kBits, 0, 255));
+    };
+    const size_t out_stride = size_t(out_w) * 3;
+    const uint8_t* rows = rgb;
+    int first_row = 0;
+    std::vector<uint8_t> horiz;
+    if (y_tab.identity) {
+        horiz.resize(size_t(h) * out_stride);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < out_w; ++x)
+                apply_tab(x_tab, rgb + size_t(y) * size_t(w) * 3, 3, x, 0,
+                          horiz.data() + size_t(y) * out_stride + size_t(x) * 3);
+        return horiz;
+    }
+    if (!x_tab.identity) {
+        first_row = y_tab.spans.front().first;
+        const int last_row = y_tab.spans.back().first + y_tab.spans.back().count;
+        horiz.resize(size_t(last_row - first_row) * out_stride);
+        for (int y = first_row; y < last_row; ++y)
+            for (int x = 0; x < out_w; ++x)
+                apply_tab(x_tab, rgb + size_t(y) * size_t(w) * 3, 3, x, 0,
+                          horiz.data() + size_t(y - first_row) * out_stride + size_t(x) * 3);
+        rows = horiz.data();
+    }
+    std::vector<uint8_t> out(size_t(out_h) * out_stride);
+    for (int y = 0; y < out_h; ++y)
+        for (int x = 0; x < out_w; ++x)
+            apply_tab(y_tab, rows + size_t(x) * 3, out_stride, y, first_row,
+                      out.data() + size_t(y) * out_stride + size_t(x) * 3);
+    return out;
+}
+
+struct PreprocOracleChunk {
+    int nx = 0, ny = 0, gw = 0, gh = 0, patches = 0;
+    bool is_slice = false;
+    std::vector<float> rgb_hwc;         // [ny][nx][3]
+    std::vector<float> patches_padded;  // [patches][KP_PAD] (588->592 +0.0f pad, channel-major 14x14)
+};
+
+struct PreprocOracleResult {
+    SlicePlan plan;
+    ResizeAxisTable overview_x, overview_y;
+    ResizeAxisTable refined_x, refined_y;
+    std::vector<PreprocOracleChunk> chunks;
+};
+
+// Complete deterministic host memcmp golden oracle for Wave 3 (W75M5I) GPU preprocessing.
+inline PreprocOracleResult run_preproc_patchify_oracle(const uint8_t* rgb, int w, int h,
+                                                       const float mean[3], const float std_v[3],
+                                                       int max_slice_nums = MAX_SLICES) {
+    if (!rgb) throw std::invalid_argument("minicpmo vision: null rgb pointer");
+    validate_max_slice_nums(max_slice_nums);
+    PreprocOracleResult res;
+    res.plan = plan_slices(w, h, IMAGE_SIZE, PATCH, max_slice_nums);
+    detail::checked_patches(res.plan.overview_w, res.plan.overview_h);
+    for (const SliceBox& s : res.plan.slices) detail::checked_patches(s.w, s.h);
+    res.overview_x = extract_resize_axis_table(w, res.plan.overview_w);
+    res.overview_y = extract_resize_axis_table(h, res.plan.overview_h);
+    const auto lut = build_norm_lut(mean, std_v);
+    auto make_chunk = [&](const std::vector<uint8_t>& img, int img_w, const SliceBox& box, bool is_slice) {
+        PreprocOracleChunk c;
+        c.nx = box.w;
+        c.ny = box.h;
+        c.gw = box.w / PATCH;
+        c.gh = box.h / PATCH;
+        c.patches = detail::checked_patches(box.w, box.h);
+        c.is_slice = is_slice;
+        c.rgb_hwc.resize(size_t(box.w) * size_t(box.h) * 3);
+        float* dst = c.rgb_hwc.data();
+        for (int y = 0; y < box.h; ++y) {
+            const uint8_t* src = img.data() + (size_t(box.y + y) * size_t(img_w) + size_t(box.x)) * 3;
+            for (int x = 0; x < box.w; ++x)
+                for (int ch = 0; ch < 3; ++ch) *dst++ = lut[size_t(ch)][*src++];
+        }
+        c.patches_padded = detail::patchify_hwc(c.rgb_hwc.data(), c.nx, c.ny, KP_PAD);
+        return c;
+    };
+    res.chunks.reserve(1 + res.plan.slices.size());
+    {
+        const auto ov = resize_rgb_from_tables(rgb, w, h, res.overview_x, res.overview_y);
+        res.chunks.push_back(make_chunk(ov, res.plan.overview_w, {0, 0, res.plan.overview_w, res.plan.overview_h}, false));
+    }
+    if (!res.plan.slices.empty()) {
+        res.refined_x = extract_resize_axis_table(w, res.plan.refined_w);
+        res.refined_y = extract_resize_axis_table(h, res.plan.refined_h);
+        const auto ref = resize_rgb_from_tables(rgb, w, h, res.refined_x, res.refined_y);
+        for (const SliceBox& s : res.plan.slices) res.chunks.push_back(make_chunk(ref, res.plan.refined_w, s, true));
+    }
+    return res;
+}
+
 }  // namespace b70::minicpmo_vision
 
 #ifndef B70_MINICPMO_CPU_ONLY
 
 #include "device.hpp"
 #include "gguf.hpp"
+#include "qwen35_tap.hpp"
 #include "kernels/dpas/xe2_vit_ops.hpp"
 #include "kernels/dpas/xe2_vit_preproc.hpp"
 
@@ -625,13 +890,33 @@ public:
     int image_size() const { return IMAGE_SIZE; }
 
     // rgb is [h][w][3]. fast_fp16: single-pass GEMMs with activations rounded to FP16; otherwise the exact two-pass ones.
-    EncodedImage encode_rgb(const uint8_t* rgb, int w, int h, bool fast_fp16 = false, bool keep_preproc = false) {
+    // max_slice_nums: 0 uses scoped host request setting (default 9 full-detail lossless); explicit 1..9 overrides.
+    // timers: optional zero-getenv() stage-timer sink (falls back to scoped host request sink when null; 0 overhead if both null).
+    EncodedImage encode_rgb(const uint8_t* rgb, int w, int h, bool fast_fp16 = false, bool keep_preproc = false,
+                            int max_slice_nums = 0, StageTimers* timers = nullptr) {
         if (!rgb) throw std::invalid_argument("minicpmo vision: no picture");
-        const SlicePlan plan = plan_slices(w, h, IMAGE_SIZE, PATCH, MAX_SLICES);
+        const int eff_max_slices = (max_slice_nums == 0)
+                                       ? validate_max_slice_nums(::b70::minicpmo_vision_active_max_slices())
+                                       : validate_max_slice_nums(max_slice_nums);
+        ::b70::MiniCpmOVisionStageTimers* host_timers =
+            timers ? nullptr : ::b70::minicpmo_vision_active_stage_timers();
+        const bool timing = (timers != nullptr) || (host_timers != nullptr);
+        StageTimers local_t{};
+        local_t.max_slice_nums = eff_max_slices;
+
+        const SlicePlan plan = plan_slices(w, h, IMAGE_SIZE, PATCH, eff_max_slices);
         // Refuse a chunk the encoder cannot take before resizing anything.
         detail::checked_patches(plan.overview_w, plan.overview_h);
         for (const SliceBox& s : plan.slices) detail::checked_patches(s.w, s.h);
-        std::vector<PreprocChunk> chunks = slice_and_preprocess_rgb(rgb, w, h, plan, mean, stdv);
+        std::vector<PreprocChunk> chunks;
+        if (timing) {
+            const auto t0 = std::chrono::steady_clock::now();
+            chunks = slice_and_preprocess_rgb(rgb, w, h, plan, mean, stdv);
+            local_t.pil_bicubic_resize_slice_norm_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        } else {
+            chunks = slice_and_preprocess_rgb(rgb, w, h, plan, mean, stdv);
+        }
         EncodedImage image;
         image.grid_x = plan.grid_x;
         image.grid_y = plan.grid_y;
@@ -644,28 +929,78 @@ public:
             out.grid_y = chunk.ny / ALIGN;
             out.n_tokens = out.grid_x * out.grid_y;
             out.is_slice = chunk.is_slice;
-            out.embd = encode_preproc_chunk(chunk.rgb_hwc.data(), chunk.nx, chunk.ny, fast_fp16);
+            out.embd = encode_preproc_chunk(chunk.rgb_hwc.data(), chunk.nx, chunk.ny, fast_fp16,
+                                            timing ? &local_t : nullptr);
             if (keep_preproc) out.preproc_rgb = std::move(chunk.rgb_hwc);
             else std::vector<float>().swap(chunk.rgb_hwc);
             image.chunks.push_back(std::move(out));
+        }
+        local_t.chunks = int(image.chunks.size());
+        if (timers) {
+            timers->pil_bicubic_resize_slice_norm_ms += local_t.pil_bicubic_resize_slice_norm_ms;
+            timers->patchify_hwc_ms += local_t.patchify_hwc_ms;
+            timers->index_upload_ms += local_t.index_upload_ms;
+            timers->vit_gpu_ms += local_t.vit_gpu_ms;
+            timers->d2h_h2d_handoff_ms += local_t.d2h_h2d_handoff_ms;
+            timers->chunks = local_t.chunks;
+            timers->max_slice_nums = eff_max_slices;
+        } else if (host_timers) {
+            host_timers->pil_bicubic_resize_slice_norm_ms += local_t.pil_bicubic_resize_slice_norm_ms;
+            host_timers->patchify_hwc_ms += local_t.patchify_hwc_ms;
+            host_timers->index_upload_ms += local_t.index_upload_ms;
+            host_timers->vit_gpu_ms += local_t.vit_gpu_ms;
+            host_timers->d2h_h2d_handoff_ms += local_t.d2h_h2d_handoff_ms;
+            host_timers->chunks = local_t.chunks;
+            host_timers->max_slice_nums = eff_max_slices;
         }
         return image;
     }
 
     // One normalized chunk [ny][nx][3] -> [(nx / 56) * (ny / 56)][proj_dim].
-    std::vector<float> encode_preproc_chunk(const float* preproc_hwc, int nx, int ny, bool fast_fp16 = false) {
+    std::vector<float> encode_preproc_chunk(const float* preproc_hwc, int nx, int ny, bool fast_fp16 = false,
+                                            StageTimers* timers = nullptr) {
         if (!preproc_hwc) throw std::invalid_argument("minicpmo vision: no chunk");
         const int patches = detail::checked_patches(nx, ny);
-        const std::vector<float> pixels = detail::patchify_hwc(preproc_hwc, nx, ny, KP_PAD);
+        std::vector<float> pixels;
+        if (timers) {
+            const auto t0 = std::chrono::steady_clock::now();
+            pixels = detail::patchify_hwc(preproc_hwc, nx, ny, KP_PAD);
+            timers->patchify_hwc_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        } else {
+            pixels = detail::patchify_hwc(preproc_hwc, nx, ny, KP_PAD);
+        }
         std::vector<float> out(size_t(patches / (MERGE * MERGE)) * size_t(proj));
         const detail::DrainOnThrow drain(q);   // declared after the host buffers: drains before they are freed
         reserve_scratch(patches);
-        prepare_indices(nx / PATCH, ny / PATCH);
-        q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
-        q.wait_and_throw();
-        forward(patches, fast_fp16);
-        q.memcpy(out.data(), d_out, out.size() * sizeof(float));
-        q.wait_and_throw();
+        if (timers) {
+            const auto t_idx = std::chrono::steady_clock::now();
+            prepare_indices(nx / PATCH, ny / PATCH);
+            timers->index_upload_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_idx).count();
+            const auto t_h2d = std::chrono::steady_clock::now();
+            q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
+            q.wait_and_throw();
+            timers->d2h_h2d_handoff_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_h2d).count();
+            const auto t_vit = std::chrono::steady_clock::now();
+            forward(patches, fast_fp16);
+            q.wait_and_throw();
+            timers->vit_gpu_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vit).count();
+            const auto t_d2h = std::chrono::steady_clock::now();
+            q.memcpy(out.data(), d_out, out.size() * sizeof(float));
+            q.wait_and_throw();
+            timers->d2h_h2d_handoff_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d2h).count();
+        } else {
+            prepare_indices(nx / PATCH, ny / PATCH);
+            q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
+            q.wait_and_throw();
+            forward(patches, fast_fp16);
+            q.memcpy(out.data(), d_out, out.size() * sizeof(float));
+            q.wait_and_throw();
+        }
         return out;
     }
 

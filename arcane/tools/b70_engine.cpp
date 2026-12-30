@@ -480,7 +480,8 @@ static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                            b70::pckpt::Session* prefix_ckpt = nullptr, const char* ep_p2p = nullptr,
-                           const std::vector<std::string>& protected_paths = {}) {
+                           const std::vector<std::string>& protected_paths = {},
+                           bool minicpmo_vision_ok = false) {
     // One worker per loaded model. Finish tokenizer validation before @@CAP,
     // outside any TP work, even when the graph supports constrained heads.
     // Built again for the new graph after UNPARK, and never used while the model is parked.
@@ -561,9 +562,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     b70::pckpt::Session* ckpt = nullptr;
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
+    const bool minicpmo_max_slices_cap = minicpmo_vision_ok && eng.graph->supports_vision();
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
                 " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d"
-                " tts=%d token2wav=%d duplex=%d kv_layout=1%s\n",
+                " tts=%d token2wav=%d duplex=%d kv_layout=1%s%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) && !(tts_cap && tts_cap->supports_tts()) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
@@ -573,6 +575,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 audio_cap && audio_cap->supports_audio() ? 1 : 0,
                 tts_cap && tts_cap->supports_tts() ? 1 : 0, tts_cap && tts_cap->supports_token2wav() ? 1 : 0,
                 duplex_cap && duplex_cap->supports_duplex() ? 1 : 0,
+                minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1" : "",
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -914,10 +917,19 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     continue;
                 }
             }
-            int key = 0, w = 0, h = 0;
-            if (fields.size() != 5 || !b70::cli::parse_int(fields[1], key) || key < 0 ||
+            int key = 0, w = 0, h = 0, max_slices = 9;
+            const bool has_max_slices_field = (fields.size() == 6);
+            if ((fields.size() != 5 && !has_max_slices_field) || !b70::cli::parse_int(fields[1], key) || key < 0 ||
                 !b70::cli::parse_int(fields[2], w) || !b70::cli::parse_int(fields[3], h) || w < 1 || h < 1) {
-                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>");
+                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>[ max_slices=1..9]");
+                continue;
+            }
+            if (has_max_slices_field && !b70::parse_vision_i_command_max_slices(fields[5], max_slices)) {
+                reply("@@ERR bad_request I: max_slices must be an integer in 1..9 (max_slices=N)");
+                continue;
+            }
+            if (max_slices != 9 && !minicpmo_max_slices_cap) {
+                reply("@@ERR bad_request I: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)");
                 continue;
             }
             if (is_cancelled()) {
@@ -926,7 +938,17 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             }
             try {
                 std::string out;
-                eng.add_picture(key, w, h, std::string(fields[4]), out);
+                const bool vision_prof = b70::env_flag("B70_PROF", false);
+                b70::MiniCpmOVisionStageTimers vision_timers{};
+                {
+                    b70::ScopedMiniCpmOVisionRequest req_scope(max_slices, vision_prof ? &vision_timers : nullptr);
+                    eng.add_picture(key, w, h, std::string(fields[4]), out);
+                }
+                if (vision_prof && vision_timers.chunks > 0) {
+                    const std::string prof_line = b70::format_minicpmo_vision_prof_line(vision_timers);
+                    std::fprintf(stderr, "%s\n", prof_line.c_str());
+                    std::fflush(stderr);
+                }
                 // An X during the encode: the picture stays registered under its key; cur_pos and live_tokens did not move.
                 reply(is_cancelled() ? "@@ERR cancelled" : out);
             } catch (const b70::NoVisionError&) {
@@ -2083,9 +2105,9 @@ static bool env_flag_on(const char* name) {
     return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
-// Fast, zero-GPU GGUF header metadata peeker for `general.architecture`.
+// Fast, zero-GPU GGUF header metadata peeker for a string KV key (e.g. `general.architecture` or `clip.projector_type`).
 // Only reads the leading KV table (never maps tensors or touches any GPU).
-static std::string peek_gguf_architecture(const std::string& path) {
+static std::string peek_gguf_string_key(const std::string& path, std::string_view want_key) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return "";
     auto rd_u32 = [&](uint32_t& v) -> bool {
@@ -2148,13 +2170,17 @@ static std::string peek_gguf_architecture(const std::string& path) {
         std::string key;
         uint32_t vtype = 0;
         if (!rd_str(key) || !rd_u32(vtype)) return "";
-        if (key == "general.architecture" && vtype == 8) {
-            std::string arch;
-            return rd_str(arch) ? arch : "";
+        if (key == want_key && vtype == 8) {
+            std::string val;
+            return rd_str(val) ? val : "";
         }
         if (!skip_val(vtype)) return "";
     }
     return "";
+}
+
+static std::string peek_gguf_architecture(const std::string& path) {
+    return peek_gguf_string_key(path, "general.architecture");
 }
 
 // Native Inkling-2-Mini (Wave-8V): b70::NativeInklingEngine (src/models/model_factories.hpp), implemented in
@@ -3119,9 +3145,11 @@ int main(int argc, char** argv) {
                                          "--cache-save / --cache-load files\n", eng.cfg.arch.c_str());
                 }
             }
+            const bool minicpmo_vision_ok =
+                !vision_path.empty() && peek_gguf_string_key(vision_path, "clip.projector_type") == "minicpmo5";
             run_serve_loop(eng, tok, prefix_ckpt.get(),
                            eng.cfg.arch == "deepseek41" ? b70::dsv41_ep::ep_p2p_mode_name(dsv41_ep_mode) : nullptr,
-                           collect_protected_paths());
+                           collect_protected_paths(), minicpmo_vision_ok);
             return 0;
         }
 
