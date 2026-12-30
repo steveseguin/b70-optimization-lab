@@ -46,7 +46,7 @@ void contracts() {
     require(engine, "qwen4_wide_cache_api.hpp");
     require(engine, "wide_cache=%d");
     require(engine, R"(cmd == "WR")");
-    require(engine, R"(cmd == "WR" || cmd == "FK" || cmd == "WS") && json.active())");
+    require(engine, R"(cmd == "WR" || cmd == "FK" || cmd == "WS") && json_state->active())");
     require(engine, "@@WROK %d %d %.2f");
     require(engine, "@@ERR no_wide_cache");
 

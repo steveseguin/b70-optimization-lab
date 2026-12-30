@@ -29,6 +29,8 @@ DRIVER = r"""
 #include <cassert>
 #include <source_location>
 
+// The serve loop can free a parked dense model, which this host-only worker never has.
+namespace b70 { void other_park_destroy(ParkedDenseHandle* handle) noexcept { assert(handle == nullptr); } }
 using namespace b70;
 namespace s = b70::sampler;
 namespace js = b70::json_schema;
