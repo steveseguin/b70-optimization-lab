@@ -476,6 +476,163 @@ class TestDaemonProxyHeadersAndOmniAudio(unittest.TestCase):
         self.assertEqual(seen_mp["body"], mp_body)
         self.assertEqual(asr_slot.in_flight, 0)
 
+    def test_all_four_session_headers_unified_across_slots1_prefix_cache_and_b70d(self) -> None:
+        """All 4 session headers work identically on --slots 1 prefix-cache, ReplicaPool sticky DP, and b70d."""
+        seen_ckpt_sessions: list[str | None] = []
+
+        class _PrefixCkptEngine(_FakeEngine):
+            def __init__(self) -> None:
+                super().__init__(slots=1)
+                self.supports_prefix_ckpt = True
+
+            def generate_with_reason(self, prompt_ids, max_tokens=16, stop_ids=None, on_token=None, **kwargs):
+                sid = kwargs.get("session_id")
+                seen_ckpt_sessions.append(sid)
+                on_prefill = kwargs.get("on_prefill")
+                if callable(on_prefill) and sid:
+                    on_prefill(12)
+                if callable(on_token):
+                    on_token(7)
+                return (1, "stop")
+
+        ckpt_eng = _PrefixCkptEngine()
+        pool = us.ReplicaPool([us.ReplicaWorker(0, "0", ckpt_eng, None)])
+        handler_cls = us.make_http_handler(
+            pool,
+            _TinyTokenizer(),
+            "test",
+            "muse-slots1",
+            ["0"],
+            0,
+            prefix_cache_dir="cache",
+            cors_origins="http://localhost:3000",
+            tool_dialect="off",
+            chat_template="",
+        )
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 3.0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(pool.close)
+        up_port = srv.server_address[1]
+        _ctrl, slot, d_port = _start_daemon_for_upstream(self, up_port, model_id="muse-slots1")
+
+        # 1. Every single one of the 4 session headers activates --slots 1 prefix checkpoint through b70d!
+        for idx, hdr_name in enumerate(
+            ("X-Arcane-Session", "X-Arcane-Session-Id", "X-Session-Id", "X-OpenAI-Session-Id")
+        ):
+            sid = f"unified-sess-{idx}"
+            payload = json.dumps(
+                {
+                    "model": "muse-slots1",
+                    "messages": [{"role": "user", "content": f"hello {idx}"}],
+                    "max_tokens": 1,
+                    "stream": False,
+                }
+            ).encode("utf-8")
+            st, hdrs, raw = _http_req(
+                d_port,
+                "POST",
+                "/v1/chat/completions",
+                body=payload,
+                headers={"Content-Type": "application/json", hdr_name: sid},
+            )
+            self.assertEqual(st, 200, (hdr_name, raw))
+            self.assertEqual(hdrs.get("x-arcane-session"), sid, hdr_name)
+            self.assertEqual(hdrs.get("x-arcane-prefix-restored"), "12", hdr_name)
+            self.assertEqual(seen_ckpt_sessions[-1], sid, hdr_name)
+
+        # 2. Agreeing headers + body field succeed; disagreeing headers or invalid ID reject 400 before worker.
+        before_calls = len(seen_ckpt_sessions)
+        agree_payload = json.dumps(
+            {
+                "model": "muse-slots1",
+                "arcane_session": "shared.1",
+                "messages": [{"role": "user", "content": "agree"}],
+                "max_tokens": 1,
+            }
+        ).encode("utf-8")
+        st_a, hdrs_a, raw_a = _http_req(
+            d_port,
+            "POST",
+            "/v1/chat/completions",
+            body=agree_payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Arcane-Session": "shared.1",
+                "X-Arcane-Session-Id": "shared.1",
+                "X-OpenAI-Session-Id": "shared.1",
+            },
+        )
+        self.assertEqual(st_a, 200, raw_a)
+        self.assertEqual(hdrs_a.get("x-arcane-session"), "shared.1")
+        self.assertEqual(len(seen_ckpt_sessions), before_calls + 1)
+
+        bad_before = len(seen_ckpt_sessions)
+        for bad_hdrs in (
+            {"X-Arcane-Session": "sess-a", "X-Session-Id": "sess-b"},
+            {"X-Session-Id": "../escape"},
+            {"X-OpenAI-Session-Id": "bad.lock"},
+        ):
+            st_b, _hb, raw_b = _http_req(
+                d_port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"model": "muse-slots1", "messages": [{"role": "user", "content": "x"}], "max_tokens": 1}).encode(),
+                headers={"Content-Type": "application/json", **bad_hdrs},
+            )
+            self.assertEqual(st_b, 400, (bad_hdrs, raw_b))
+        self.assertEqual(len(seen_ckpt_sessions), bad_before)
+        self.assertEqual(slot.in_flight, 0)
+
+        # 3. All 4 headers are allowed in CORS preflight on both b70d and direct universal_server.py.
+        st_u, hdrs_u, _ = _http_req(
+            up_port,
+            "OPTIONS",
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Headers": (
+                    "content-type, x-arcane-session, x-arcane-session-id, x-session-id, x-openai-session-id"
+                ),
+            },
+        )
+        self.assertEqual(st_u, 204)
+        for h in ("X-Arcane-Session", "X-Arcane-Session-Id", "X-Session-Id", "X-OpenAI-Session-Id"):
+            self.assertIn(h, hdrs_u["access-control-allow-headers"])
+
+        # 4. Multi-replica sticky DP routing accepts cross-header switching (Turn 1 X-Arcane-Session -> Turn 2 X-OpenAI-Session-Id).
+        _dp_pool, dp_up = _start_universal_server(
+            self,
+            [_FakeEngine(slots=4), _FakeEngine(slots=4)],
+            model_name="muse-dp4",
+        )
+        _dp_ctrl, dp_slot, dp_port = _start_daemon_for_upstream(self, dp_up, model_id="muse-dp4")
+        reps: list[str] = []
+        for idx, hdr_name in enumerate(
+            ("X-Arcane-Session", "X-Arcane-Session-Id", "X-Session-Id", "X-OpenAI-Session-Id")
+        ):
+            st_r, hdrs_r, raw_r = _http_req(
+                dp_port,
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({
+                    "model": "muse-dp4",
+                    "messages": [{"role": "user", "content": f"distinct-turn-{idx}"}],
+                    "max_tokens": 1,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", hdr_name: "cross-hdr-sess"},
+            )
+            self.assertEqual(st_r, 200, (hdr_name, raw_r))
+            reps.append(hdrs_r["x-arcane-replica"])
+        self.assertEqual(len(set(reps)), 1, reps)
+        st_h, _hh, raw_h = _http_req(dp_port, "GET", "/health")
+        self.assertEqual(st_h, 200)
+        self.assertEqual(json.loads(raw_h)["sticky_hits"], 3)
+        self.assertEqual(dp_slot.in_flight, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

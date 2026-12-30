@@ -7352,12 +7352,60 @@ def _validate_prefix_cache(directory: str | None, budget: int | None) -> None:
             raise ValueError("--prefix-cache-max-bytes must be a positive unsigned 64-bit integer")
 
 
+_SESSION_HEADERS: tuple[str, ...] = (
+    "X-Arcane-Session",
+    "X-Arcane-Session-Id",
+    "X-Session-Id",
+    "X-OpenAI-Session-Id",
+)
+
+
 def _session_id(value: Any) -> str:
     if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
             or value.endswith(".lock")):
         raise ChatRequestError("Invalid session id. Use 1–64 ASCII letters, digits, dots, underscores or "
                                "hyphens, starting with a letter or digit and without a .lock suffix.")
     return value
+
+
+def _extract_request_session_id(headers: Any, req: Mapping[str, Any] | None = None) -> str:
+    """Resolve and validate one canonical session id across the unified session header family + arcane_session.
+
+    Accepts X-Arcane-Session, X-Arcane-Session-Id, X-Session-Id, X-OpenAI-Session-Id (deterministic
+    precedence matching _SESSION_HEADERS) and body field `arcane_session`. Rejects duplicate copies of
+    any single header, invalid session IDs, or conflicting values across headers/body.
+    """
+    session_id = ""
+    src_name = ""
+    if headers is not None:
+        has_get_all = hasattr(headers, "get_all")
+        lower_map = (
+            {str(k).lower(): v for k, v in headers.items()}
+            if (not has_get_all and hasattr(headers, "items"))
+            else None
+        )
+        for hdr in _SESSION_HEADERS:
+            if has_get_all:
+                if hdr not in headers:
+                    continue
+                vals = headers.get_all(hdr)
+            else:
+                if lower_map is None or hdr.lower() not in lower_map:
+                    continue
+                vals = [lower_map[hdr.lower()]]
+            if len(vals) != 1:
+                raise ChatRequestError(f"Expected one {hdr} header")
+            key = _session_id(vals[0])
+            if session_id and session_id != key:
+                raise ChatRequestError(f"{src_name} and {hdr} disagree")
+            if not session_id:
+                session_id, src_name = key, hdr
+    if isinstance(req, Mapping) and "arcane_session" in req:
+        key = _session_id(req["arcane_session"])
+        if session_id and session_id != key:
+            raise ChatRequestError(f"{src_name} and arcane_session disagree")
+        session_id = key
+    return session_id
 
 
 def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
@@ -10984,21 +11032,33 @@ def _extract_dp_affinity_key(
     """Compute a deterministic session/prefix affinity key for multi-replica DP routing.
 
     Priority:
-      1. Explicit session header (X-Arcane-Session-Id / X-Arcane-Session / X-Session-Id / X-OpenAI-Session-Id).
+      1. Explicit session header (_SESSION_HEADERS: X-Arcane-Session / X-Arcane-Session-Id /
+         X-Session-Id / X-OpenAI-Session-Id) or body field `arcane_session`.
       2. Leading conversation prefix (system/developer prompt + first user message) so multi-turn
          Turn 1 -> Turn 2 -> Turn 3 requests of the same conversation share one affinity key while
          concurrent users with distinct Turn-1 prompts spread evenly across replicas.
       3. Leading prompt prefix for raw /v1/completions requests.
     """
     if headers is not None:
-        for hdr in ("X-Arcane-Session-Id", "X-Arcane-Session", "X-Session-Id", "X-OpenAI-Session-Id"):
-            raw = headers.get(hdr)
+        has_get_all = hasattr(headers, "get_all")
+        lower_map = (
+            {str(k).lower(): v for k, v in headers.items()}
+            if (not has_get_all and hasattr(headers, "items"))
+            else None
+        )
+        for hdr in _SESSION_HEADERS:
+            raw = headers.get(hdr) if has_get_all else (lower_map.get(hdr.lower()) if lower_map is not None else None)
             if isinstance(raw, str):
                 val = raw.strip()
                 if val:
                     return f"hdr:{val[:256]}"
     if not isinstance(req, Mapping):
         return None
+    raw_body_sess = req.get("arcane_session")
+    if isinstance(raw_body_sess, str):
+        val = raw_body_sess.strip()
+        if val:
+            return f"hdr:{val[:256]}"
 
     def _norm_content(content: Any) -> str:
         if isinstance(content, str):
@@ -16197,16 +16257,7 @@ def make_http_handler(
                         return
                     entry, lane = routed
                     model_name = entry.spec.id
-                session_id = ""
-                if "X-Arcane-Session" in self.headers:
-                    if len(self.headers.get_all("X-Arcane-Session")) != 1:
-                        raise ChatRequestError("Expected one X-Arcane-Session header")
-                    session_id = _session_id(self.headers["X-Arcane-Session"])
-                if "arcane_session" in req:
-                    key = _session_id(req["arcane_session"])
-                    if session_id and session_id != key:
-                        raise ChatRequestError("X-Arcane-Session and arcane_session disagree")
-                    session_id = key
+                session_id = _extract_request_session_id(self.headers, req)
                 if registry is None and ollama:
                     requested = req.get("model", req.get("name", model_name))
                     if not isinstance(requested, str) or requested.removesuffix(":latest") != model_name.removesuffix(":latest"):

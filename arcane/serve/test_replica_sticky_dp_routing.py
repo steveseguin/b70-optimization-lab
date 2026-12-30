@@ -63,13 +63,46 @@ class TestReplicaStickyDpRouting(unittest.TestCase):
     """Verify prefix/session-sticky DP routing and clean saturation fallback."""
 
     def test_extract_dp_affinity_key_headers_chat_and_completions(self):
-        # 1. Explicit header takes precedence over messages.
-        k_hdr = us._extract_dp_affinity_key(
-            {"X-Arcane-Session-Id": "sess-alpha-42"},
+        # 1. All 4 unified session headers + arcane_session body field produce identical deterministic keys.
+        for hdr in ("X-Arcane-Session", "X-Arcane-Session-Id", "X-Session-Id", "X-OpenAI-Session-Id"):
+            k_hdr = us._extract_dp_affinity_key(
+                {hdr: "sess-alpha-42"},
+                {"messages": [{"role": "user", "content": "hi"}]},
+                is_chat=True,
+            )
+            self.assertEqual(k_hdr, "hdr:sess-alpha-42", hdr)
+        k_body = us._extract_dp_affinity_key(
+            {},
+            {"arcane_session": "sess-alpha-42", "messages": [{"role": "user", "content": "hi"}]},
+            is_chat=True,
+        )
+        self.assertEqual(k_body, "hdr:sess-alpha-42")
+        # Precedence matches _SESSION_HEADERS (X-Arcane-Session first).
+        k_prec = us._extract_dp_affinity_key(
+            {"X-Arcane-Session": "primary-id", "X-OpenAI-Session-Id": "secondary-id"},
             {"messages": [{"role": "user", "content": "hi"}]},
             is_chat=True,
         )
-        self.assertEqual(k_hdr, "hdr:sess-alpha-42")
+        self.assertEqual(k_prec, "hdr:primary-id")
+
+        # _extract_request_session_id validates all 4 headers, accepts agreement, rejects disagreement & bad IDs.
+        for hdr in us._SESSION_HEADERS:
+            self.assertEqual(us._extract_request_session_id({hdr: "thread.1"}, {}), "thread.1")
+            with self.assertRaises(us.ChatRequestError):
+                us._extract_request_session_id({hdr: "../escape"}, {})
+            with self.assertRaises(us.ChatRequestError):
+                us._extract_request_session_id({hdr: "bad.lock"}, {})
+        self.assertEqual(
+            us._extract_request_session_id(
+                {"X-Arcane-Session": "thread.1", "X-Arcane-Session-Id": "thread.1"},
+                {"arcane_session": "thread.1"},
+            ),
+            "thread.1",
+        )
+        with self.assertRaises(us.ChatRequestError):
+            us._extract_request_session_id({"X-Arcane-Session": "a", "X-Session-Id": "b"}, {})
+        with self.assertRaises(us.ChatRequestError):
+            us._extract_request_session_id({"X-Session-Id": "a"}, {"arcane_session": "b"})
 
         # 2. Multi-turn chat without headers hashes [system, first_user] identically across T1/T2/T3.
         sys_msg = {"role": "system", "content": "You are a helpful coding assistant with 10 tools."}
