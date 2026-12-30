@@ -6741,6 +6741,8 @@ class TestMiniCpmO55LaunchFidelity(unittest.TestCase):
         self.audio_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
         self.tts_gguf = self.model_dir / "tts" / "MiniCPM-o-5_5-tts-F16.gguf"
         self.tts_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
+        self.tts_projector_gguf = self.model_dir / "tts" / "MiniCPM-o-5_5-projector-F16.gguf"
+        self.tts_projector_gguf.write_bytes(b"GGUF" + b"\x00" * 64)
         for fname in ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf"):
             (self.model_dir / "token2wav-gguf" / fname).write_bytes(b"GGUF" + b"\x00" * 32)
 
@@ -6866,6 +6868,119 @@ class TestMiniCpmO55LaunchFidelity(unittest.TestCase):
         self.assertTrue(captured[0].use_omni)
         self.assertEqual(captured[0].max_slice_nums, 9)
         self.assertEqual(captured[0].quality, "balanced")
+
+    def test_issue800_omni_preflight_exact_sidecars_and_implicit_pull(self):
+        # 1. Server flag matrix: omitting ANY of --audio, --tts, --token2wav fails closed (never silently drops).
+        full_flags = ["--mode", "--kv", "--vision", "--max-slice-nums", "--audio", "--tts", "--token2wav"]
+        orig_srv = self.server_py.read_text(encoding="utf-8")
+        try:
+            for omit in ("--audio", "--tts", "--token2wav"):
+                self.server_py.write_text(
+                    "".join(f'ap.add_argument("{f}")\n' for f in full_flags if f != omit),
+                    encoding="utf-8",
+                )
+                with self.subTest(omit_server_flag=omit), self.assertRaisesRegex(ValueError, f"does not support {omit} for --omni"):
+                    self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        finally:
+            self.server_py.write_text(orig_srv, encoding="utf-8")
+
+        # 2. Engine binary capability matrix (ELF/PE): missing any omni engine marker fails closed before launch.
+        orig_bin = self.engine_bin.read_bytes()
+        try:
+            hdr = b"MZ\x00\x00" if planner.WINDOWS else b"\x7fELF\x02\x01\x01\x00"
+            for omit_name, keep_blob in (
+                ("MiniCPM-o audio", b"B70_QWEN35_TTS_PATH B70_QWEN35_TOKEN2WAV_DIR"),
+                ("MiniCPM-o TTS", b"B70_QWEN35_AUDIO_PATH B70_QWEN35_TOKEN2WAV_DIR"),
+                ("MiniCPM-o token2wav", b"B70_QWEN35_AUDIO_PATH B70_QWEN35_TTS_PATH"),
+            ):
+                self.engine_bin.write_bytes(hdr + keep_blob)
+                with self.subTest(omit_engine=omit_name), self.assertRaisesRegex(ValueError, f"lacks {omit_name}"):
+                    self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        finally:
+            self.engine_bin.write_bytes(orig_bin)
+
+        # 3. Exact canonical TTS + companion projector: projector-only MUST fail closed (never passed as --tts!).
+        tts_bytes = self.tts_gguf.read_bytes()
+        proj_bytes = self.tts_projector_gguf.read_bytes()
+        try:
+            self.tts_gguf.unlink()
+            with self.assertRaisesRegex(ValueError, r"requires local tts sidecars.*b70 pull minicpm-o-5\.5 --omni"):
+                self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+            self.tts_gguf.write_bytes(tts_bytes)
+            self.tts_projector_gguf.unlink()
+            with self.assertRaisesRegex(ValueError, r"requires local tts_projector sidecars.*b70 pull minicpm-o-5\.5 --omni"):
+                self._plan(planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]))
+        finally:
+            if not self.tts_gguf.is_file():
+                self.tts_gguf.write_bytes(tts_bytes)
+            if not self.tts_projector_gguf.is_file():
+                self.tts_projector_gguf.write_bytes(proj_bytes)
+
+        # 4. Complete flat layout (all sidecars directly beside main GGUF) succeeds identically to subdir layout.
+        flat_dir = self.root / "minicpm-o-5.5-flat"
+        flat_dir.mkdir()
+        flat_main = _make_synthetic_gguf(flat_dir / "MiniCPM-o-5_5-Q4_K_M.gguf", "qwen35moe", "MiniCPM-o 5.5", ctx_len=131072)
+        flat_vis = flat_dir / "MiniCPM-o-5_5-vision-F16.gguf"
+        flat_vis.write_bytes(b"GGUF" + b"\x00" * 64)
+        flat_aud = flat_dir / "MiniCPM-o-5_5-audio-F16.gguf"
+        flat_aud.write_bytes(b"GGUF" + b"\x00" * 64)
+        flat_tts = flat_dir / "MiniCPM-o-5_5-tts-F16.gguf"
+        flat_tts.write_bytes(b"GGUF" + b"\x00" * 64)
+        (flat_dir / "MiniCPM-o-5_5-projector-F16.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+        for fname in ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf"):
+            (flat_dir / fname).write_bytes(b"GGUF" + b"\x00" * 32)
+        flat_entry = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        flat_entry.local_path = str(flat_main)
+        flat_entry.vision_path = str(flat_vis)
+        with mock.patch.dict(os.environ, {"B70_HOME": str(self.b70_home), "B70_ENGINE_DIR": str(self.engine_dir)}):
+            p_flat = planner.build_launch_plan(
+                flat_entry, planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0]), self.report
+            )
+        self.assertEqual(self._flag_val(p_flat.command, "--audio"), str(flat_aud.resolve()))
+        self.assertEqual(self._flag_val(p_flat.command, "--tts"), str(flat_tts.resolve()))
+        self.assertEqual(self._flag_val(p_flat.command, "--token2wav"), str(flat_dir.resolve()))
+
+        # 5. Text-only (--no-vision) and vision-only controls succeed without omni towers.
+        p_txt = self._plan(planner.LaunchOptions(quality="balanced", use_vision=False, cards=[0]))
+        self.assertNotIn("--vision", p_txt.command)
+        self.assertNotIn("--audio", p_txt.command)
+        self.assertEqual(self._flag_val(p_txt.command, "--kv"), "f16")
+
+        # 6. Implicit pull (_ensure_model_present): fresh non-TTY shows full omni size & --omni hint; --yes pulls all towers;
+        #    local partial stays offline (zero network download).
+        fresh = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        fresh.local_path = None
+        omni_opts = planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, cards=[0])
+        with (
+            mock.patch.object(main, "resolve_model", return_value=fresh),
+            mock.patch.object(sys.stdin, "isatty", return_value=False),
+            self.assertRaises(FileNotFoundError) as ntty_ctx,
+        ):
+            main._ensure_model_present("minicpm-o-5.5", yes=False, opts=omni_opts)
+        self.assertIn("23.0 GiB", str(ntty_ctx.exception))
+        self.assertIn("b70 pull minicpm-o-5.5 --omni", str(ntty_ctx.exception))
+
+        with (
+            mock.patch.object(main, "resolve_model", return_value=fresh),
+            mock.patch.object(main, "pull_model", return_value=fresh) as mock_pull,
+        ):
+            main._ensure_model_present("minicpm-o-5.5", yes=True, opts=omni_opts)
+        mock_pull.assert_called_once()
+        _, pull_kw = mock_pull.call_args
+        self.assertTrue(pull_kw.get("include_vision"))
+        self.assertTrue(pull_kw.get("include_audio"))
+        self.assertTrue(pull_kw.get("include_tts"))
+
+        partial = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        partial.local_path = str(self.main_gguf)
+        with (
+            mock.patch.object(main, "resolve_model", return_value=partial),
+            mock.patch.object(main, "require_runtime"),
+            mock.patch.object(main, "pull_model") as mock_pull_partial,
+        ):
+            res_partial = main._ensure_model_present("minicpm-o-5.5", yes=True, opts=omni_opts)
+        self.assertIs(res_partial, partial)
+        mock_pull_partial.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -152,7 +152,23 @@ inline void split_2p_bf16(float x, float& b0, float& b1) noexcept {
     b1 = bf16_to_f32(f32_to_bf16(x - b0));
 }
 
+inline constexpr float kBf16SafeMax = 3.38953139e38f;   // 0x7F7F0000: max finite BF16 (above 0x7F7F8000 RNE -> +Inf)
+inline constexpr float kBf16SafeMinNormal = 7.70371978e-34f;  // 2^-110: safe normal floor for 3P BF16 exact split
+
+inline bool is_3p_bf16_safe(float x) noexcept {
+    if (!std::isfinite(x)) return false;
+    const float ax = std::fabs(x);
+    return ax == 0.0f || (ax >= kBf16SafeMinNormal && ax <= kBf16SafeMax);
+}
+
 inline void split_3p_bf16(float x, float& b0, float& b1, float& b2) noexcept {
+    if (!is_3p_bf16_safe(x)) {
+        // Explicit finite-extreme / subnormal / non-finite fallback: avoid Inf - Inf = NaN!
+        b0 = x;
+        b1 = 0.0f;
+        b2 = 0.0f;
+        return;
+    }
     b0 = bf16_to_f32(f32_to_bf16(x));
     const float r1 = x - b0;
     b1 = bf16_to_f32(f32_to_bf16(r1));
@@ -498,11 +514,32 @@ void test_scaled_residual_ftz_safety() {
         CHECK(f32_to_bits(recon_f32) == f32_to_bits(x));
     }
     {
+        // #794 near-min-normal FTZ boundary: x = 2^-14 + 3*2^-27 -> h0 = 2^-14, r*2048 = 3*2^-16 (subnormal, FTZ->0)
+        // rel = 3/8195 ~= 3.66077e-4 (> 2^-12, bounded by ~2^-11).
+        const float x_edge = std::ldexp(1.0f, -14) + std::ldexp(3.0f, -27);
+        float p0 = 0.0f, p1s = 0.0f;
+        split_2p_fp16_ftz_safe(x_edge, p0, p1s, /*ftz=*/true);
+        const double recon = static_cast<double>(p0) + static_cast<double>(p1s) * static_cast<double>(kFp16ResidInvScale);
+        const double rel = std::fabs(recon - static_cast<double>(x_edge)) / static_cast<double>(x_edge);
+        CHECK(p1s == 0.0f);
+        CHECK(rel > std::ldexp(1.0, -12) && rel < std::ldexp(1.0, -11));
+    }
+    {
         float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
         split_3p_bf16(0.0f, b0, b1, b2);
         CHECK(b0 == 0.0f && b1 == 0.0f && b2 == 0.0f);
+        // Upper finite extreme: FLT_MAX rounds to +Inf in BF16 RNE, so safe guard routes cleanly without NaN!
+        const float fmax = std::numeric_limits<float>::max();
+        CHECK(!is_3p_bf16_safe(fmax));
+        CHECK(std::isinf(bf16_to_f32(f32_to_bf16(fmax))));
+        split_3p_bf16(fmax, b0, b1, b2);
+        CHECK(b0 == fmax && b1 == 0.0f && b2 == 0.0f && !std::isnan(b1) && !std::isnan(b2));
+        // Just inside upper-safe range reconstructs bit-exact 0-ULP!
+        CHECK(is_3p_bf16_safe(kBf16SafeMax));
+        split_3p_bf16(kBf16SafeMax, b0, b1, b2);
+        CHECK(f32_to_bits(static_cast<float>(static_cast<double>(b0) + static_cast<double>(b1) + static_cast<double>(b2))) == f32_to_bits(kBf16SafeMax));
         split_3p_bf16(std::numeric_limits<float>::infinity(), b0, b1, b2);
-        CHECK(std::isinf(b0));
+        CHECK(std::isinf(b0) && b1 == 0.0f && b2 == 0.0f);
     }
 }
 

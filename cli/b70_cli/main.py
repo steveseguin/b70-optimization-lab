@@ -46,6 +46,8 @@ from .planner import (
     VALID_PROFILES,
     VALID_QUALITIES,
     LaunchOptions,
+    _is_minicpmo55_entry,
+    _minicpmo55_omni_sidecars,
     build_launch_plan,
     deepseek41_flags,
     estimate_model_info,
@@ -370,11 +372,13 @@ def _is_local_model_path(query: str) -> bool:
 
 
 def _model_download_size(entry: ModelEntry, *, include_drafter: bool = True,
-                         include_vision: bool = False, ple_override: str | None = None,
+                         include_vision: bool = False, include_audio: bool = False,
+                         include_tts: bool = False, ple_override: str | None = None,
                          dflash: str | None = None) -> str:
     # Cold selection only, not remaining bytes: engine archives, cache reuse and staging are separate.
     files = list(selected_model_files(entry, include_drafter=include_drafter,
-                                      include_vision=include_vision, ple_override=ple_override, dflash=dflash))
+                                      include_vision=include_vision, include_audio=include_audio,
+                                      include_tts=include_tts, ple_override=ple_override, dflash=dflash))
     if not files or any(spec.bytes_size <= 0 for spec in files):
         return "unknown size"
     return f"{sum(spec.bytes_size for spec in files) / 1024**3:.1f} GiB"
@@ -396,7 +400,10 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         return entry
     dflash = opts.dflash if opts is not None else None
     include_drafter = opts.use_drafter if opts is not None else True
-    include_vision = opts is not None and opts.use_vision is True
+    include_omni = bool(opts is not None and opts.use_omni)
+    include_vision = bool(opts is not None and (opts.use_vision is True or include_omni))
+    include_audio = include_omni
+    include_tts = include_omni
     if (opts is not None and entry.engine == "b70-universal"
             and (entry.architecture.lower() == "muse-glimmer"
                  or (entry.architecture.lower() == DEEPSEEK41_ARCH and opts.spec == 0))):
@@ -406,7 +413,8 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
     if not yes:
         size_str = _model_download_size(
             entry, include_drafter=include_drafter,
-            include_vision=include_vision, ple_override=ple, dflash=dflash,
+            include_vision=include_vision, include_audio=include_audio,
+            include_tts=include_tts, ple_override=ple, dflash=dflash,
         ) + " selected model files before cache reuse"
         if not sys.stdin.isatty():
             message = f"Model '{entry.id}' is not installed locally ({size_str}). "
@@ -418,7 +426,9 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
                 cmd_parts.append("--no-drafter")
             if dflash:
                 cmd_parts.extend(["--dflash", dflash])
-            if include_vision:
+            if include_omni:
+                cmd_parts.append("--omni")
+            elif include_vision:
                 cmd_parts.append("--vision")
             if ple is not None:
                 cmd_parts.extend(["--ple", ple])
@@ -436,6 +446,10 @@ def _ensure_model_present(model_query: str, yes: bool = False, *, opts: LaunchOp
         extra["dflash"] = dflash
     if embedded_mtp:
         extra["embedded_mtp"] = True
+    if include_audio:
+        extra["include_audio"] = True
+    if include_tts:
+        extra["include_tts"] = True
     return pull_model(
         entry,
         include_drafter=include_drafter,
@@ -612,6 +626,10 @@ def cmd_list(args: argparse.Namespace) -> int:
             extras.append("drafter:" + Path(e.drafter_path).name.split("-")[0])
         if e.vision_path:
             extras.append("vision")
+        if e.local_path and _is_minicpmo55_entry(e):
+            sidecars = _minicpmo55_omni_sidecars(e)
+            if e.vision_path and all(sidecars.get(k) is not None for k in ("audio", "tts", "tts_projector", "token2wav")):
+                extras.append("omni")
         extra_s = f" ({', '.join(extras)})" if extras else ""
         print(f"  {e.id:<26} {status:<20} engine={e.engine}{extra_s}")
         if e.verified_tps:
@@ -1119,6 +1137,19 @@ def cmd_ps(args: argparse.Namespace) -> int:
             print(f"  Slot [{slot_lbl}] -> {a['model']}  (backend={a['backend']}, tier={a['tier']}, pid={a['pid']}, in_flight={a.get('in_flight', 0)})")
             print(f"    Topology : {a['topology']}  ctx={a['ctx']}  concurrency={a['concurrency']}")
             print(f"    Fidelity : [{a['fidelity_badge']}]")
+            omni_parts = [
+                f"{lbl}={a[k]}"
+                for k, lbl in (("vision", "vision"), ("native_audio", "audio"), ("native_tts", "tts"), ("native_token2wav", "token2wav"))
+                if a.get(k)
+            ]
+            if omni_parts:
+                ms = a.get("vision_max_slice_nums_default")
+                if type(ms) is int:
+                    omni_parts.append(f"max_slice_nums={ms}")
+                if a.get("omni_video_streaming"):
+                    omni_parts.append("realtime_video=on")
+                label = "Omni    " if (a.get("native_omni") or (a.get("native_audio") and a.get("native_tts") and a.get("native_token2wav"))) else "Vision  "
+                print(f"    {label} : {', '.join(omni_parts)}")
             if a.get("ctxkeeper_url"):
                 print(f"    ctxkeeper: {a['ctxkeeper_url']}/v1  (inline: {slot_lbl}+ctx)")
     else:

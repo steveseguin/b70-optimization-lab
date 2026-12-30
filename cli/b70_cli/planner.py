@@ -1215,7 +1215,7 @@ def _server_supports_flag(server_py: Path, flag: str) -> bool:
 
 def _preflight_universal_bundle(
     entry: ModelEntry, engine_bin: Path, server_py: Path, *, vision: bool, video_audio: bool, draft: bool = False,
-    muse_tp: bool = False,
+    muse_tp: bool = False, omni: bool = False,
 ) -> None:
     """Probe the selected bundle, which can be older than the catalog or a local build."""
     arch = entry.architecture.lower()
@@ -1249,6 +1249,10 @@ def _preflight_universal_bundle(
     if muse_tp and arch == "muse-glimmer":
         engine["Muse tensor parallel"] = (b"muse-glimmer-tp",)
         server["Muse tensor parallel"] = "Muse Glimmer needs 1, 2 or 4 cards per replica"
+    if omni:
+        engine["MiniCPM-o audio (--audio)"] = (b"B70_QWEN35_AUDIO_PATH", b"--audio")
+        engine["MiniCPM-o TTS (--tts)"] = (b"B70_QWEN35_TTS_PATH", b"--tts")
+        engine["MiniCPM-o token2wav (--token2wav)"] = (b"B70_QWEN35_TOKEN2WAV_DIR", b"--token2wav")
     if not engine and not server:
         return
 
@@ -1258,7 +1262,7 @@ def _preflight_universal_bundle(
         check_server = arch == "muse-glimmer" and (draft or muse_tp)
         if engine_bin.is_file() and engine_bin.stat().st_size:
             with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
-                if image[:4] == b"\x7fELF":
+                if image[:4] == b"\x7fELF" or image[:2] == b"MZ":
                     check_server = True
                     for name, markers in engine.items():
                         if not any(image.find(marker) >= 0 for marker in markers):
@@ -1824,30 +1828,53 @@ def _is_minicpmo55_entry(entry: ModelEntry) -> bool:
 
 
 def _minicpmo55_omni_sidecars(entry: ModelEntry) -> dict[str, Path | None]:
-    """Locate colocated MiniCPM-o 5.5 omni tower files (audio, tts, token2wav dir) on Linux & Windows."""
-    out: dict[str, Path | None] = {"audio": None, "tts": None, "token2wav": None}
+    """Locate canonical MiniCPM-o 5.5 omni tower files (audio, tts, tts_projector, token2wav dir) on Linux & Windows."""
+    out: dict[str, Path | None] = {"audio": None, "tts": None, "tts_projector": None, "token2wav": None}
     if not entry.local_path:
         return out
     model_dir = Path(entry.local_path).expanduser().resolve().parent
     files = list(getattr(entry, "files", None) or ())
 
-    def _find_role_file(role: str, fallback_names: tuple[str, ...], fallback_subdir: str) -> Path | None:
+    def _find_exact_role_file(
+        role: str,
+        canonical_names: tuple[str, ...],
+        fallback_subdir: str,
+        *,
+        exclude_substrings: tuple[str, ...] = (),
+        require_substrings: tuple[str, ...] = (),
+    ) -> Path | None:
+        matched_specs = []
         for spec in files:
-            if spec.role == role:
-                for cand in (
-                    (model_dir / spec.hf_subdir / spec.filename) if spec.hf_subdir else None,
-                    model_dir / spec.filename,
-                ):
-                    if cand is not None and cand.is_file():
-                        return cand.resolve()
-        for name in fallback_names:
+            if spec.role != role:
+                continue
+            low = spec.filename.lower()
+            if exclude_substrings and any(sub in low for sub in exclude_substrings):
+                continue
+            if require_substrings and not all(sub in low for sub in require_substrings):
+                continue
+            matched_specs.append(spec)
+        for spec in matched_specs:
+            for cand in (
+                (model_dir / spec.hf_subdir / spec.filename) if spec.hf_subdir else None,
+                model_dir / spec.filename,
+            ):
+                if cand is not None and cand.is_file():
+                    return cand.resolve()
+        for name in canonical_names:
             for cand in (model_dir / fallback_subdir / name, model_dir / name):
                 if cand.is_file():
                     return cand.resolve()
         return None
 
-    out["audio"] = _find_role_file("audio", ("MiniCPM-o-5_5-audio-F16.gguf",), "audio")
-    out["tts"] = _find_role_file("tts", ("MiniCPM-o-5_5-tts-F16.gguf",), "tts")
+    out["audio"] = _find_exact_role_file(
+        "audio", ("MiniCPM-o-5_5-audio-F16.gguf",), "audio", exclude_substrings=("projector",),
+    )
+    out["tts"] = _find_exact_role_file(
+        "tts", ("MiniCPM-o-5_5-tts-F16.gguf",), "tts", exclude_substrings=("projector",),
+    )
+    out["tts_projector"] = _find_exact_role_file(
+        "tts", ("MiniCPM-o-5_5-projector-F16.gguf",), "tts", require_substrings=("projector",),
+    )
 
     t2w_required = ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf")
     for cand_dir in (model_dir / "token2wav-gguf", model_dir):
@@ -2059,6 +2086,13 @@ class WorkerHandle:
     observed_spec_kind: str | None = None
     observed_spec_depth: int | None = None
     confirmed_fidelity_badge: str | None = None
+    observed_vision: str | None = None
+    observed_audio: str | None = None
+    observed_tts: str | None = None
+    observed_token2wav: str | None = None
+    observed_max_slice_nums: int | None = None
+    observed_omni_video_streaming: bool | None = None
+    observed_native_omni: bool | None = None
 
     @property
     def alive(self) -> bool:
@@ -3112,7 +3146,7 @@ class B70UniversalAdapter:
         omni_attached = False
         if opts.use_omni:
             sidecars = _minicpmo55_omni_sidecars(entry)
-            missing_towers = [k for k in ("audio", "tts", "token2wav") if sidecars[k] is None]
+            missing_towers = [k for k in ("audio", "tts", "tts_projector", "token2wav") if sidecars[k] is None]
             if missing_towers:
                 raise ValueError(
                     f"--omni for '{entry.id}' requires local {', '.join(missing_towers)} sidecars; "
@@ -3129,7 +3163,7 @@ class B70UniversalAdapter:
             omni_attached = True
         _preflight_universal_bundle(
             entry, engine_bin, server_py, vision="--vision" in cmd, video_audio=opts.video_audio,
-            draft=draft_path is not None, muse_tp=muse_tp,
+            draft=draft_path is not None, muse_tp=muse_tp, omni=omni_attached,
         )
         p2p_opt = _validate_p2p_opt(opts.p2p)
         if p2p_opt is not None and _server_supports_flag(server_py, "--p2p"):
@@ -4800,6 +4834,19 @@ def _confirm_worker_health(handle: WorkerHandle, data: dict[str, Any]) -> None:
     obs_depth = data.get("observed_spec_depth") if type(data.get("observed_spec_depth")) is int else None
     handle.observed_spec_kind = obs_kind
     handle.observed_spec_depth = obs_depth
+    handle.observed_vision = data.get("vision") if isinstance(data.get("vision"), str) and data.get("vision") else None
+    audio_val = data.get("native_audio") if isinstance(data.get("native_audio"), str) else data.get("audio")
+    handle.observed_audio = audio_val if isinstance(audio_val, str) and audio_val else None
+    tts_val = data.get("native_tts") if isinstance(data.get("native_tts"), str) else None
+    handle.observed_tts = tts_val if isinstance(tts_val, str) and tts_val else None
+    t2w_val = data.get("native_token2wav") if isinstance(data.get("native_token2wav"), str) else data.get("token2wav")
+    handle.observed_token2wav = t2w_val if isinstance(t2w_val, str) and t2w_val else None
+    ms_default = data.get("vision_max_slice_nums_default")
+    handle.observed_max_slice_nums = ms_default if type(ms_default) is int else None
+    ovs = data.get("omni_video_streaming")
+    handle.observed_omni_video_streaming = ovs if type(ovs) is bool else None
+    nomni = data.get("native_omni")
+    handle.observed_native_omni = nomni if type(nomni) is bool else None
     cmd = handle.plan.command
     req_lookup = None
     if "--lookup" in cmd:

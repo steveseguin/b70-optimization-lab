@@ -15041,9 +15041,13 @@ def make_http_handler(
                     "dflash_spec": primary_eng.dflash_spec,
                     "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
                     "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
-                    **({"audio": Path(primary_eng.audio).name} if getattr(primary_eng, "audio", "") else {}),
-                    **({"tts": Path(primary_eng.tts).name} if getattr(primary_eng, "tts", "") else {}),
-                    **({"token2wav": Path(primary_eng.token2wav).name} if getattr(primary_eng, "token2wav", "") else {}),
+                    **({"native_audio": Path(primary_eng.audio).name} if getattr(primary_eng, "audio", "") else {}),
+                    **({"native_tts": Path(primary_eng.tts).name} if getattr(primary_eng, "tts", "") else {}),
+                    **({"native_token2wav": Path(primary_eng.token2wav).name} if getattr(primary_eng, "token2wav", "") else {}),
+                    **({"native_omni": True}
+                       if (getattr(primary_eng, "vision", "") and getattr(primary_eng, "audio", "")
+                           and getattr(primary_eng, "tts", "") and getattr(primary_eng, "token2wav", ""))
+                       else {}),
                     "vision_framing": (
                         "minicpmo5" if is_minicpmo55_vision_worker(primary_eng)
                         else (getattr(primary_eng, "vision_framing", "") or None)

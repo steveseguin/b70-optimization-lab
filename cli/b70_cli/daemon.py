@@ -311,6 +311,24 @@ class DaemonController:
             d["observed_spec_kind"] = obs_kind
         if type(obs_depth) is int:
             d["observed_spec_depth"] = obs_depth
+        for attr, key in (
+            ("observed_vision", "vision"),
+            ("observed_audio", "native_audio"),
+            ("observed_tts", "native_tts"),
+            ("observed_token2wav", "native_token2wav"),
+        ):
+            val = getattr(w, attr, None)
+            if isinstance(val, str) and val:
+                d[key] = val
+        obs_ms = getattr(w, "observed_max_slice_nums", None)
+        if type(obs_ms) is int:
+            d["vision_max_slice_nums_default"] = obs_ms
+        obs_ovs = getattr(w, "observed_omni_video_streaming", None)
+        if type(obs_ovs) is bool:
+            d["omni_video_streaming"] = obs_ovs
+        obs_nomni = getattr(w, "observed_native_omni", None)
+        if type(obs_nomni) is bool:
+            d["native_omni"] = obs_nomni
         return d
 
     def begin_request(self, slot: ManagedSlot) -> bool:

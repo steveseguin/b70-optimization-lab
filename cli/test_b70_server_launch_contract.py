@@ -225,6 +225,7 @@ class TestCliServerLaunchContract(unittest.TestCase):
                 vision_path = str(vp)
                 cls.minicpmo_audio = _write_gguf(mdir / "audio" / "MiniCPM-o-5_5-audio-F16.gguf", "clip")
                 cls.minicpmo_tts = _write_gguf(mdir / "tts" / "MiniCPM-o-5_5-tts-F16.gguf", "tts")
+                cls.minicpmo_tts_projector = _write_gguf(mdir / "tts" / "MiniCPM-o-5_5-projector-F16.gguf", "tts")
                 cls.minicpmo_t2w_dir = mdir / "token2wav-gguf"
                 for fname in ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf"):
                     _write_gguf(cls.minicpmo_t2w_dir / fname, "t2w")
@@ -580,6 +581,184 @@ class TestCliServerLaunchContract(unittest.TestCase):
         self.assertEqual((parsed_ds.kv, parsed_ds.dflash_spec), ("f16", 4))
         self.assertEqual((_flag_value(eng_ds, "--draft"), _flag_value(eng_ds, "--spec")),
                          (str(self.dspark_draft.resolve()), "4"))
+
+    def test_omni_pull_discover_plan_health_status_and_realtime_capabilities(self):
+        """Full chain: b70 pull --omni -> discover_models -> cmd_list -> planner -> /health -> cmd_ps & /v1/realtime."""
+        import io
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        pull_home = self.root / "pull_omni_home"
+        pull_home.mkdir()
+
+        def _fake_download(_url, dest: Path, **_kw):
+            arch = "qwen35moe" if "Q4_K_M" in dest.name else "clip"
+            name = "MiniCPM-o 5.5" if "Q4_K_M" in dest.name else None
+            _write_gguf(dest, arch, name=name)
+
+        base_entry = next(e for e in catalog.built_in_catalog() if e.id == "minicpm-o-5.5")
+        with (
+            mock.patch.dict(os.environ, {"B70_HOME": str(pull_home), "B70_ENGINE_DIR": str(self.eng_dir)}),
+            mock.patch.object(downloader, "download_file", side_effect=_fake_download),
+        ):
+            pulled = downloader.pull_model(
+                base_entry, include_vision=True, include_audio=True, include_tts=True,
+            )
+            self.assertTrue(pulled.local_path and Path(pulled.local_path).is_file())
+            self.assertTrue(pulled.vision_path and Path(pulled.vision_path).is_file())
+
+            # Discover from disk via real catalog.discover_models() and render b70 list.
+            discovered = catalog.discover_models()
+            mc = next(e for e in discovered if e.id == "minicpm-o-5.5")
+            self.assertTrue(mc.local_path and Path(mc.local_path).is_file())
+            self.assertTrue(mc.vision_path and Path(mc.vision_path).is_file())
+
+            buf_list = io.StringIO()
+            with contextlib.redirect_stdout(buf_list):
+                rc = main.cmd_list(main.build_parser().parse_args(["list"]))
+            self.assertEqual(rc, 0)
+            list_out = buf_list.getvalue()
+            self.assertIn("minicpm-o-5.5", list_out)
+            self.assertIn("(vision, omni)", list_out)
+
+            # Plan --omni --max-slice-nums 7 -> parse via real universal_server parser -> build EngineWorker argv.
+            plan = planner.build_launch_plan(
+                mc,
+                planner.LaunchOptions(quality="balanced", use_vision="auto", use_omni=True, max_slice_nums=7, cards=[0]),
+                list(range(8)),
+            )
+            us_argv = _extract_us_argv(plan.command)
+            parsed = self.ap.parse_args(us_argv)
+            eng_cmd = _build_engine_cmd_from_us_args(parsed, "qwen35moe")
+            self.assertEqual(parsed.max_slice_nums, 7)
+            self.assertEqual(Path(parsed.audio).name, "MiniCPM-o-5_5-audio-F16.gguf")
+            self.assertEqual(Path(parsed.tts).name, "MiniCPM-o-5_5-tts-F16.gguf")
+            self.assertEqual(Path(parsed.token2wav).name, "token2wav-gguf")
+            self.assertEqual(_flag_value(eng_cmd, "--audio"), parsed.audio)
+            self.assertEqual(_flag_value(eng_cmd, "--tts"), parsed.tts)
+            self.assertEqual(_flag_value(eng_cmd, "--token2wav"), parsed.token2wav)
+
+        # Spin up universal_server's real HTTP /health handler on ephemeral loopback port and verify omni fields.
+        import types
+        caps_dict = {"vision": "1", "vision_framing": "minicpmo5", "max_slice_nums": "1"}
+        fake_eng = types.SimpleNamespace(
+            arch="qwen35moe",
+            mode=parsed.mode,
+            kv="f16",
+            requested_kv="f16",
+            observed_kv="f16",
+            observed_kv_layout="f16",
+            observed_kv_scale=None,
+            ctx=parsed.ctx,
+            tp=1,
+            p2p="auto",
+            mtp=0,
+            mtp_adaptive=False,
+            mtp_tau=None,
+            mtp_tau_cum=None,
+            spec_kind="none",
+            dflash_spec=None,
+            draft="",
+            model_path=parsed.model,
+            vision=parsed.vision,
+            audio=parsed.audio,
+            tts=parsed.tts,
+            token2wav=parsed.token2wav,
+            vision_framing="minicpmo5",
+            observed_spec_kind="none",
+            observed_spec_depth=0,
+            slots=1,
+            eos_id=151645,
+            eot_id=151645,
+            supports_vision=True,
+            supports_json_schema=False,
+            supports_prefix_ckpt=False,
+            supports_shm_ring=True,
+            supports_max_slice_nums=True,
+            capabilities=caps_dict,
+            caps=caps_dict,
+            omni_video_pipeline_factory=lambda sid: {
+                "session_id": sid,
+                "encode_frame": lambda *a, **k: None,
+                "prefill_frame": lambda *a, **k: None,
+            },
+        )
+
+        fake_replica = types.SimpleNamespace(engine=fake_eng, retired=False, scheduler=None)
+        fake_pool = mock.Mock()
+        fake_pool.primary = fake_replica
+        fake_pool.replicas = [fake_replica]
+        fake_pool.health_summary.return_value = {"replicas": 1, "ready_replicas": 1, "capabilities": {}}
+
+        self.assertTrue(us.supports_omni_video(fake_eng))
+        non_omni_eng = types.SimpleNamespace(arch="gemma4", vision="", model_path="gemma.gguf", capabilities={}, caps={})
+        self.assertFalse(us.supports_omni_video(non_omni_eng))
+
+        handler_cls = us.make_http_handler(
+            pool=fake_pool,
+            tok=mock.Mock(on_cpu_helper=False),
+            tok_mode="native",
+            model_name="minicpm-o-5.5",
+            card_groups=["0"],
+            default_card=0,
+            max_slice_nums=parsed.max_slice_nums,
+        )
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                health = json.loads(resp.read().decode("utf-8"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+        self.assertEqual(health["vision"], "MiniCPM-o-5_5-vision-F16.gguf")
+        self.assertEqual(health["native_audio"], "MiniCPM-o-5_5-audio-F16.gguf")
+        self.assertEqual(health["native_tts"], "MiniCPM-o-5_5-tts-F16.gguf")
+        self.assertEqual(health["native_token2wav"], "token2wav-gguf")
+        self.assertEqual(health["tts"], {"enabled": False})
+        self.assertTrue(health["native_omni"])
+        self.assertEqual(health["vision_max_slice_nums_default"], 7)
+        self.assertEqual(health["vision_framing"], "minicpmo5")
+        self.assertTrue(health["omni_video_streaming"])
+
+        # Feed real /health JSON into planner._confirm_worker_health -> daemon._slot_dict -> main.cmd_ps!
+        handle = planner.WorkerHandle(plan=plan, process=mock.Mock(pid=4242), log_path=self.root / "w.log", started_at=0.0)
+        planner._confirm_worker_health(handle, health)
+        ctrl = daemon.DaemonController("127.0.0.1", 8001)
+        slot_omni = ctrl._slot_dict(daemon.ManagedSlot(name="minicpm-o-5.5", handle=handle))
+        self.assertEqual(slot_omni["native_audio"], "MiniCPM-o-5_5-audio-F16.gguf")
+        self.assertEqual(slot_omni["native_tts"], "MiniCPM-o-5_5-tts-F16.gguf")
+        self.assertEqual(slot_omni["native_token2wav"], "token2wav-gguf")
+        self.assertEqual(slot_omni["vision_max_slice_nums_default"], 7)
+        self.assertTrue(slot_omni["native_omni"])
+        self.assertTrue(slot_omni["omni_video_streaming"])
+
+        # Also check vision-only and text-only slots render cleanly in cmd_ps with zero KeyError!
+        handle_txt = planner.WorkerHandle(plan=plan, process=mock.Mock(pid=4243), log_path=self.root / "w2.log", started_at=0.0)
+        planner._confirm_worker_health(handle_txt, {"status": "ready"})
+        slot_txt = ctrl._slot_dict(daemon.ManagedSlot(name="qwen3.5-9b", handle=handle_txt))
+        self.assertNotIn("native_audio", slot_txt)
+        self.assertNotIn("native_omni", slot_txt)
+
+        status_payload = {
+            "daemon": {"pid": 100, "host": "127.0.0.1", "port": 8001, "uptime_s": 5.0, "auto_switch": False},
+            "slots": [slot_omni, slot_txt],
+        }
+        buf_ps = io.StringIO()
+        with mock.patch.object(main, "_http_json", return_value=status_payload), contextlib.redirect_stdout(buf_ps):
+            rc_ps = main.cmd_ps(main.build_parser().parse_args(["ps"]))
+        self.assertEqual(rc_ps, 0)
+        ps_out = buf_ps.getvalue()
+        self.assertIn("Omni     :", ps_out)
+        self.assertIn("audio=MiniCPM-o-5_5-audio-F16.gguf", ps_out)
+        self.assertIn("max_slice_nums=7", ps_out)
+        self.assertIn("realtime_video=on", ps_out)
 
 
 if __name__ == "__main__":
