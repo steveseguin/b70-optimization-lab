@@ -8493,7 +8493,7 @@ private:
                 a.scale = attn_scale;
                 a.out = rk.d_attn;
                 return qwen4_wide::fast::try_launch_verify<Q8>(q, M, h_loc, a, h_slot_stage[r].data(), positions,
-                                                              rk.d_qfull, rk.qfull_scratch_floats);
+                                                              rk.d_qfull, rk.qfull_scratch_floats, wide_slots);
             };
             if (!(q8_kv ? attend_all.template operator()<true>() : attend_all.template operator()<false>()))
                 for_slot_spans([&](int first, int rows, int pos, size_t base) {
