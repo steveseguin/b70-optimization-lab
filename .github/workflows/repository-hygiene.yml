@@ -1492,6 +1492,10 @@ jobs:
             -DB70_SHARED_HOST_ONLY -Iarcane/include \
             arcane/tests/test_gqa_splitk_shared_kv_652_cpu.cpp -o "$RUNNER_TEMP/test_gqa_splitk_shared_kv_652_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_gqa_splitk_shared_kv_652_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_muse_step_graph_cache_659_cpu.cpp -o "$RUNNER_TEMP/test_muse_step_graph_cache_659_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_step_graph_cache_659_cpu"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test
