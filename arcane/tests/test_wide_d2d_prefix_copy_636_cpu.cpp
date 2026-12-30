@@ -158,6 +158,17 @@ void test_default_off_and_env_parser() {
     CHECK(!b2.enabled && b2.invalid_env);
     auto b3 = b70::parse_wide_d2d_prefix_copy_env("1", "16", "9999");
     CHECK(!b3.enabled && b3.invalid_env);
+
+    // Pre-shift overflow check: (1ULL << 44) + 1 would naively wrap to 1 MiB after `<< 20`!
+    const std::string wrap_1mib = std::to_string((uint64_t{1} << 44) + 1u);
+    auto b_wrap1 = b70::parse_wide_d2d_prefix_copy_env("1", "16", wrap_1mib.c_str());
+    CHECK(!b_wrap1.enabled && b_wrap1.invalid_env);
+    const std::string wrap_0mib = std::to_string(uint64_t{1} << 44);
+    auto b_wrap0 = b70::parse_wide_d2d_prefix_copy_env("1", "16", wrap_0mib.c_str());
+    CHECK(!b_wrap0.enabled && b_wrap0.invalid_env);
+    const std::string exact_max_mib = std::to_string(b70::kWideD2DHardMaxCopyBytes >> 20);
+    auto c_max = b70::parse_wide_d2d_prefix_copy_env("1", "16", exact_max_mib.c_str());
+    CHECK(c_max.enabled && !c_max.invalid_env && c_max.max_copy_bytes == b70::kWideD2DHardMaxCopyBytes);
 }
 
 void test_pin_protection_recurrent_alignment_and_provenance() {
@@ -584,6 +595,258 @@ void test_partial_bcs_fence_throwing_copy_and_aba_incarnation() {
     }
 }
 
+void test_mid_drain_visibility_and_lifecycle_serialization() {
+    FakeD2DDriver drv;
+    b70::WideD2DPrefixCopier copier;
+    b70::WideD2DPrefixCopyConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_slots = 6;
+    cfg.max_copy_bytes = 512ull << 20;
+    CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+    CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+    CHECK(copier.publish_donor_slot(make_donor_8k(2)) == b70::WideD2DStatus::Ok);
+
+    // Trigger quarantine on 0 -> 1 via failed wait_bcs_copy_done.
+    b70::WideD2DCloneReceipt rcpt{};
+    drv.fail_bcs = true;
+    CHECK(copier.clone_prefix_d2d(make_req_8k(0, 1), rcpt) == b70::WideD2DStatus::BcsCopyFenceFailed);
+    drv.fail_bcs = false;
+
+    CHECK(copier.metrics().quarantined_dmas == 1u);
+    CHECK(copier.is_slot_quarantined(0) && copier.is_slot_quarantined(1));
+    CHECK(!copier.is_target_safe_for_host_fallback(1));
+
+    // Pause mid-drain inside blocking wait_fence_fn, then fail the fence!
+    std::promise<void> entered_drain;
+    std::promise<void> release_drain;
+    auto release_fut = release_drain.get_future().share();
+    std::atomic<uint64_t> observed_fence{0u};
+    std::atomic<size_t> failed_drain_count{99u};
+
+    std::thread drain_thr([&]() {
+        const size_t n = copier.drain_quarantine(
+            [&](uint64_t fence_id) -> bool {
+                observed_fence.store(fence_id, std::memory_order_relaxed);
+                entered_drain.set_value();
+                release_fut.wait();
+                return false; // Fail the fence!
+            },
+            nullptr);
+        failed_drain_count.store(n, std::memory_order_release);
+    });
+
+    entered_drain.get_future().wait();
+
+    // WHILE DRAINING IS IN PROGRESS:
+    //   1. Accounting/stats still show the draining record as quarantined & pinned!
+    CHECK(copier.metrics().quarantined_dmas == 1u);
+    CHECK(copier.is_slot_quarantined(0) && copier.is_slot_quarantined(1));
+    CHECK(!copier.is_target_safe_for_host_fallback(1));
+
+    //   2. shutdown() and configure() MUST be rejected with SlotQuarantined!
+    CHECK(copier.shutdown(b70::WideD2DDrainMode::FailIfPinned) == b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.shutdown(b70::WideD2DDrainMode::WaitForPinned) == b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.configure(cfg, drv.make_backend(), b70::WideD2DDrainMode::FailIfPinned) ==
+          b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.configure(cfg, drv.make_backend(), b70::WideD2DDrainMode::WaitForPinned) ==
+          b70::WideD2DStatus::SlotQuarantined);
+
+    //   3. Alternate-slot same-handle reuse MUST be rejected (for both donor & target handles)!
+    auto alt_pub_tgt_kv = make_donor_8k(4);
+    alt_pub_tgt_kv.kv_gpu_handle = target_kv_addr(1); // same handle as quarantined target 1!
+    CHECK(copier.publish_donor_slot(alt_pub_tgt_kv) == b70::WideD2DStatus::SlotQuarantined);
+
+    auto alt_pub_donor_kv = make_donor_8k(4);
+    alt_pub_donor_kv.kv_gpu_handle = donor_kv_addr(0); // same handle as quarantined donor 0!
+    CHECK(copier.publish_donor_slot(alt_pub_donor_kv) == b70::WideD2DStatus::SlotQuarantined);
+
+    auto alt_clone_tgt_kv = make_req_8k(2, 5);
+    alt_clone_tgt_kv.target_kv_gpu_handle = target_kv_addr(1); // alternate slot 5, quarantined handle!
+    CHECK(copier.clone_prefix_d2d(alt_clone_tgt_kv, rcpt) == b70::WideD2DStatus::SlotQuarantined);
+
+    auto alt_clone_donor_rec = make_req_8k(2, 5);
+    alt_clone_donor_rec.target_rec_gpu_handle = donor_rec_addr(0); // alternate slot 5, quarantined donor rec handle!
+    CHECK(copier.clone_prefix_d2d(alt_clone_donor_rec, rcpt) == b70::WideD2DStatus::SlotQuarantined);
+
+    //   4. Donor slot mutation/eviction & concurrent second drain stay fail-closed!
+    CHECK(copier.begin_slot_mutation(0) == b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.evict_or_cancel_slot(0) == b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.drain_quarantine([](uint64_t) { return true; }, nullptr) == 0u);
+
+    // Unblock the paused callback so it returns false (failed fence).
+    release_drain.set_value();
+    drain_thr.join();
+    CHECK(observed_fence.load(std::memory_order_relaxed) != 0u);
+    CHECK(failed_drain_count.load(std::memory_order_acquire) == 0u);
+
+    // AFTER THE FAILED DRAIN: ALL THREE (shutdown, configure, alternate-slot same-handle reuse)
+    // plus stats/pins MUST stay rejected with zero loss!
+    CHECK(copier.metrics().quarantined_dmas == 1u);
+    CHECK(copier.is_slot_quarantined(0) && copier.is_slot_quarantined(1));
+    CHECK(!copier.is_target_safe_for_host_fallback(1));
+    CHECK(copier.shutdown(b70::WideD2DDrainMode::FailIfPinned) == b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.configure(cfg, drv.make_backend(), b70::WideD2DDrainMode::FailIfPinned) ==
+          b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.publish_donor_slot(alt_pub_tgt_kv) == b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.clone_prefix_d2d(alt_clone_tgt_kv, rcpt) == b70::WideD2DStatus::SlotQuarantined);
+
+    // Throwing wait_fence_fn also preserves the quarantined record with zero loss!
+    CHECK(copier.drain_quarantine([](uint64_t) -> bool {
+        throw std::runtime_error("injected drain callback throw");
+    }, nullptr) == 0u);
+    CHECK(copier.metrics().quarantined_dmas == 1u);
+    CHECK(copier.shutdown(b70::WideD2DDrainMode::FailIfPinned) == b70::WideD2DStatus::SlotQuarantined);
+
+    // Real successful drain completes -> releases quarantine, allows handle reuse, configure, shutdown!
+    CHECK(copier.drain_quarantine([&](uint64_t f) {
+        return f == observed_fence.load(std::memory_order_relaxed);
+    }, nullptr) == 1u);
+    CHECK(copier.metrics().quarantined_dmas == 0u);
+    CHECK(!copier.is_slot_quarantined(0) && !copier.is_slot_quarantined(1));
+    CHECK(copier.is_target_safe_for_host_fallback(1));
+    CHECK(copier.publish_donor_slot(alt_pub_tgt_kv) == b70::WideD2DStatus::Ok);
+    CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+    CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+}
+
+void test_target_as_donor_invalidation_and_restore() {
+    FakeD2DDriver drv;
+    b70::WideD2DPrefixCopier copier;
+    b70::WideD2DPrefixCopyConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_slots = 6;
+    cfg.max_copy_bytes = 512ull << 20;
+    CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+
+    // Donor A (slot 0) advertises prefix A (8192 tokens, hash 0xaaaa...).
+    auto donor_a = make_donor_8k(0);
+    donor_a.prefix_hash = 0xaaaa111122223333ull;
+    CHECK(copier.publish_donor_slot(donor_a) == b70::WideD2DStatus::Ok);
+
+    // Helper to build Donor B (slot 1) advertising an INCOMPATIBLE prefix B (4096 tokens, hash 0xbbbb...).
+    auto make_donor_b_old = []() {
+        b70::DonorSlotDescriptor b{};
+        b.slot_id = 1;
+        b.mode_epoch = 1;
+        b.kv_epoch = 1;
+        b.kv_gpu_handle = target_kv_addr(1);
+        b.kv_tokens = 4096;
+        b.prefix_len = 4096;
+        b.prefix_hash = 0xbbbb999988887777ull;
+        b.kv_prefix_bytes = 80ull << 20;
+        b.has_recurrent_ckpt_at_prefix = true;
+        b.recurrent_ckpt_len = 4096;
+        b.recurrent_ckpt_gpu_handle = target_rec_addr(1);
+        b.recurrent_ckpt_bytes = 65863680ull;
+        b.donor_compute_fence_id = 701u;
+        return b;
+    };
+
+    auto req_a_to_b = make_req_8k(0, 1);
+    req_a_to_b.prefix_hash = donor_a.prefix_hash;
+
+    b70::WideD2DCloneRequest req_b_old_to_c{};
+    req_b_old_to_c.donor_slot_id = 1;
+    req_b_old_to_c.target_slot_id = 2;
+    req_b_old_to_c.expected_mode_epoch = 1;
+    req_b_old_to_c.expected_kv_epoch = 1;
+    req_b_old_to_c.prefix_len = 4096;
+    req_b_old_to_c.prefix_hash = 0xbbbb999988887777ull;
+    req_b_old_to_c.target_kv_gpu_handle = target_kv_addr(2);
+    req_b_old_to_c.target_rec_gpu_handle = target_rec_addr(2);
+
+    auto req_b_new_to_c = make_req_8k(1, 2);
+    req_b_new_to_c.prefix_hash = donor_a.prefix_hash;
+
+    CHECK(copier.publish_donor_slot(make_donor_b_old()) == b70::WideD2DStatus::Ok);
+    b70::WideD2DCloneReceipt rcpt{};
+
+    // 1. Active pin on B blocks A -> B with TargetBusy!
+    {
+        b70::DonorPinLease pin_b;
+        CHECK(copier.pin_donor_prefix(req_b_old_to_c, pin_b) == b70::WideD2DStatus::Ok);
+        CHECK(copier.clone_prefix_d2d(req_a_to_b, rcpt) == b70::WideD2DStatus::TargetBusy);
+        pin_b.release();
+    }
+
+    // 2. Proven guaranteed no-submit (return false, fence==0, !threw) RESTORES B's old donor descriptor!
+    drv.fail_d2d = true;
+    drv.write_partial_bcs_fence_on_d2d_fail = false;
+    CHECK(copier.clone_prefix_d2d(req_a_to_b, rcpt) == b70::WideD2DStatus::D2DCopyFailed);
+    drv.fail_d2d = false;
+    CHECK(!copier.is_slot_quarantined(1));
+    CHECK(copier.clone_prefix_d2d(req_b_old_to_c, rcpt) == b70::WideD2DStatus::Ok);
+    CHECK(rcpt.prefix_hash == 0xbbbb999988887777ull && rcpt.prefix_len == 4096u);
+
+    // 2b. Donor compute fence failure (before submit) ALSO restores B's old donor descriptor!
+    drv.fail_donor_compute = true;
+    CHECK(copier.clone_prefix_d2d(req_a_to_b, rcpt) == b70::WideD2DStatus::DonorComputeFenceFailed);
+    drv.fail_donor_compute = false;
+    {
+        b70::DonorPinLease pin_b;
+        CHECK(copier.pin_donor_prefix(req_b_old_to_c, pin_b) == b70::WideD2DStatus::Ok);
+        pin_b.release();
+    }
+
+    // 3. Successful A -> B write (GpuD2DRecurrentCopy):
+    //    - B's old incompatible donor descriptor is ALREADY detached mid-write!
+    //    - After BCS fence + GPU recurrent copy complete, B atomically advertises prefix A,
+    //      and reuse of B under its old incompatible identity P_B is REJECTED!
+    uint64_t registered_mid_write = 99u;
+    b70::WideD2DStatus pin_b_mid_write = b70::WideD2DStatus::Ok;
+    drv.on_wait_bcs_hook = [&]() {
+        // Slot 2 was published by subcase 2 (old B -> C); slots 0 & 2 are registered, slot 1 is detached!
+        registered_mid_write = copier.metrics().registered_donors;
+        b70::DonorPinLease tmp_pin;
+        pin_b_mid_write = copier.pin_donor_prefix(req_b_old_to_c, tmp_pin);
+    };
+    CHECK(copier.clone_prefix_d2d(req_a_to_b, rcpt) == b70::WideD2DStatus::Ok);
+    drv.on_wait_bcs_hook = nullptr;
+    CHECK(registered_mid_write == 2u); // only slot 0 and slot 2 (slot 1 detached before write!)
+    CHECK(pin_b_mid_write == b70::WideD2DStatus::DonorPinnedBusy);
+
+    // Reuse of B under its old incompatible identity MUST be rejected!
+    CHECK(copier.clone_prefix_d2d(req_b_old_to_c, rcpt) == b70::WideD2DStatus::FallbackToHostCache);
+    // Reuse of B under its fresh atomically published identity P_A MUST succeed!
+    CHECK(copier.clone_prefix_d2d(req_b_new_to_c, rcpt) == b70::WideD2DStatus::Ok);
+    CHECK(rcpt.prefix_hash == donor_a.prefix_hash && rcpt.prefix_len == 8192u);
+
+    // 4. Successful A -> B write in HostRecurrentRestore mode:
+    //    old incompatible identity P_B is invalidated, AND B stays unpublished until host
+    //    recurrent restore completes!
+    CHECK(copier.publish_donor_slot(make_donor_b_old()) == b70::WideD2DStatus::Ok);
+    auto req_a_to_b_host_rec = req_a_to_b;
+    req_a_to_b_host_rec.recurrent_mode = b70::RecurrentRestoreMode::HostRecurrentRestore;
+    req_a_to_b_host_rec.target_rec_gpu_handle = 0u;
+    CHECK(copier.clone_prefix_d2d(req_a_to_b_host_rec, rcpt) == b70::WideD2DStatus::Ok);
+    CHECK(copier.clone_prefix_d2d(req_b_old_to_c, rcpt) == b70::WideD2DStatus::FallbackToHostCache);
+    CHECK(copier.clone_prefix_d2d(req_b_new_to_c, rcpt) == b70::WideD2DStatus::FallbackToHostCache);
+
+    // 5. Unknown-completion throw (fence==0) INVALIDATES B's old donor descriptor permanently
+    //    and quarantines until full context drain; reuse under old identity remains rejected!
+    CHECK(copier.publish_donor_slot(make_donor_b_old()) == b70::WideD2DStatus::Ok);
+    drv.throw_d2d = true;
+    drv.write_partial_bcs_fence_on_d2d_fail = false;
+    CHECK(copier.clone_prefix_d2d(req_a_to_b, rcpt) == b70::WideD2DStatus::D2DCopyFailed);
+    drv.throw_d2d = false;
+    CHECK(copier.is_slot_quarantined(0) && copier.is_slot_quarantined(1));
+    CHECK(copier.clone_prefix_d2d(req_b_old_to_c, rcpt) == b70::WideD2DStatus::SlotQuarantined);
+    CHECK(copier.drain_quarantine(nullptr, []() { return true; }) == 1u);
+    CHECK(!copier.is_slot_quarantined(0) && !copier.is_slot_quarantined(1));
+    // Old incompatible identity was NOT restored after unknown-completion drain!
+    CHECK(copier.clone_prefix_d2d(req_b_old_to_c, rcpt) == b70::WideD2DStatus::FallbackToHostCache);
+
+    // 6. Failed wait_bcs_copy_done ALSO invalidates B's old donor descriptor permanently!
+    CHECK(copier.publish_donor_slot(make_donor_b_old()) == b70::WideD2DStatus::Ok);
+    drv.fail_bcs = true;
+    CHECK(copier.clone_prefix_d2d(req_a_to_b, rcpt) == b70::WideD2DStatus::BcsCopyFenceFailed);
+    drv.fail_bcs = false;
+    CHECK(copier.drain_quarantine([](uint64_t f) { return f != 0u; }, nullptr) == 1u);
+    CHECK(copier.clone_prefix_d2d(req_b_old_to_c, rcpt) == b70::WideD2DStatus::FallbackToHostCache);
+
+    CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+}
+
 } // namespace
 
 int main() {
@@ -593,6 +856,8 @@ int main() {
     test_rollbacks_and_foreign_handle_rejection();
     test_concurrent_tsan_stress();
     test_partial_bcs_fence_throwing_copy_and_aba_incarnation();
+    test_mid_drain_visibility_and_lifecycle_serialization();
+    test_target_as_donor_invalidation_and_restore();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();
