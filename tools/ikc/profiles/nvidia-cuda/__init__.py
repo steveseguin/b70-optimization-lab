@@ -134,14 +134,11 @@ def _parse_log(text):
                 return None
             stack_bytes = k["cuobj_stack"] + k["cuobj_local"]
             fmt = "cuobjdump"
-            # cuobjdump -res-usage reports REG/STACK/LOCAL without separating
-            # register spills from explicit stack/local frames. Only STACK=0
-            # and LOCAL=0 proves 0 spill bytes; nonzero STACK/LOCAL keeps
-            # spill_bytes=None/unsupported rather than fabricating 0.
-            if stack_bytes == 0:
-                stores, loads, spill_sum = 0, 0, 0
-            else:
-                stores, loads, spill_sum = None, None, None
+            # cuobjdump -res-usage reports REG/STACK/LOCAL without separate
+            # spill-load/store counters (unlike ptxas -v). Even STACK=0/LOCAL=0
+            # is resource evidence, not an observed spill-byte counter; keep
+            # spill metrics null/unsupported rather than fabricating 0.
+            stores, loads, spill_sum = None, None, None
         else:
             if (not k["header"] and not k["ptxas_info"]) or any(k[f] is None for f in _PTXAS_FIELDS):
                 return None
@@ -149,10 +146,14 @@ def _parse_log(text):
             spill_sum = stores + loads
             fmt = "ptxas"
         status = "fail" if (spill_sum or 0) else ("warn" if stack_bytes else "pass")
-        rows.append(dict(name=k["name"], format=fmt, registers=k["registers"],
-                         spill_stores_bytes=stores, spill_loads_bytes=loads,
-                         stack_frame_bytes=stack_bytes, spill_bytes=spill_sum,
-                         status=status))
+        row = dict(name=k["name"], format=fmt, registers=k["registers"],
+                   spill_stores_bytes=stores, spill_loads_bytes=loads,
+                   stack_frame_bytes=stack_bytes, spill_bytes=spill_sum,
+                   status=status)
+        if fmt == "cuobjdump":
+            row["cuobj_stack_bytes"] = k["cuobj_stack"]
+            row["cuobj_local_bytes"] = k["cuobj_local"]
+        rows.append(row)
     return rows
 
 

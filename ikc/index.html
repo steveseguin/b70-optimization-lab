@@ -88,7 +88,7 @@
     <p class="pitch">Open, hardware-agnostic building blocks for custom GPU inference kernels. Take one piece. Keep your engine.</p>
     <p>Custom GPU inference engines keep reinventing incompatible weight layouts, unverified kernels, and broken benchmarks. IKC gives Intel, AMD, NVIDIA, and Vulkan engines a shared way to describe memory layouts, declare measured numerical accuracy contracts, inspect compiled kernels for spills, and measure speed honestly. IKC lets every backend keep its own native bare-metal kernels — targeting measured hardware ceilings with no forced runtime or framework — as building blocks toward multi-vendor model splits.</p>
     <div class="ikc-actions">
-      <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz (107 KiB) ↓</a>
+      <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz (108 KiB) ↓</a>
       <a class="ikc-btn ghost" href="#layers">4-layer schematic ↓</a>
       <a class="ikc-btn ghost" href="#peers">For engine authors ↓</a>
     </div>
@@ -103,8 +103,8 @@
     <div class="ikc-dl">
       <div class="ikc-dl-head">
         <div>
-          <strong>ikc.pyz · 110,097 bytes (107.5 KiB)</strong>
-          <p class="ikc-sha">SHA-256: <code>394e676aa8181b44c9c69a7702f25fc0a79c75136eb3e8dae107627445743c82</code></p>
+          <strong>ikc.pyz · 110,481 bytes (107.9 KiB)</strong>
+          <p class="ikc-sha">SHA-256: <code>8042b705556f1807bfe83daf322894b6ba29c7a6619caa1d152251136d154612</code></p>
         </div>
         <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz ↓</a>
       </div>
@@ -212,7 +212,7 @@ python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
           <tr>
             <td><code>nvidia-cuda</code></td>
             <td><strong>Live verified</strong></td>
-            <td>Pure-stdlib <code>ptxas -v</code> / <code>cuobjdump</code> scanner verified live on Windows NVIDIA TITAN RTX (<code>sm_75</code>, CUDA 12.9: clean=PASS, 2,088 B spill=FAIL, stack=WARN; honest <code>spill_bytes=null/unsupported</code> on nonzero <code>cuobjdump</code> STACK/LOCAL), calibrated <a href="../playbook/hardware/nvidia-titan-rtx.md">TITAN RTX sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
+            <td>Pure-stdlib <code>ptxas -v</code> / <code>cuobjdump</code> scanner verified live on Windows NVIDIA TITAN RTX (<code>sm_75</code>, CUDA 12.9: clean=PASS, 2,088 B spill=FAIL, stack=WARN; honest <code>spill_bytes=null/unsupported</code> on all <code>cuobjdump</code> resource-only logs), calibrated <a href="../playbook/hardware/nvidia-titan-rtx.md">TITAN RTX sheet</a>, and bit-exact cross-vendor <a href="../results/ikc-windows-nvidia-amd.md">q8_0-planar proof</a>.</td>
             <td>Ada / Blackwell live calibrated sheets.</td>
           </tr>
         </tbody>
