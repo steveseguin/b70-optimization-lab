@@ -160,6 +160,9 @@ inline bool write_wav_24k_pcm16(const std::string& path, const float* pcm, size_
 #include <type_traits>
 #include <utility>
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 
@@ -183,10 +186,18 @@ constexpr int kBlockPcm = kBlockFrames + kDelay;
 constexpr int kMelCapacity = kDecoderHistory + kBlockPcm;
 constexpr int kSourceCapacity = kDecoderHistory + kDecoderRight + kBlockSource;
 constexpr int kMaxSteps = kSourceCapacity * kPerMel + 1;
-constexpr int kMaxFeatures = kMaxSteps * 64;
+// Rows that a 2D block message touches. BMG-G31 needs a 64-byte aligned base and
+// a pitch in whole 16-byte units; with any other pitch it silently returns wrong
+// rows. A surface is also never narrower than 64 bytes, so short windows get 16
+// columns. Columns from n up to the pitch are padding that no result depends on.
+constexpr int aligned_pitch(int n) { return n < 16 ? 16 : (n + 3) & ~3; }
+constexpr size_t cache_line(size_t floats) { return (floats + 15) & ~size_t(15); }
+constexpr int kMaxPitch = aligned_pitch(kMaxSteps);
+constexpr int kMaxFeatures = kMaxPitch * 64;
+constexpr int kMaxActivation = kMaxPitch * 128;
 constexpr int kInputSize = kBlockFrames * kMelChannels + kBlockSource * kHop * kHarmonics;
 static_assert(kPerMel == 8 * 5 * 3 && kMelCapacity == 89 && kSourceCapacity == 89 &&
-              kBlockSource == 53 && kBlockPcm == 58 && kMaxSteps == 10681);
+              kBlockSource == 53 && kBlockPcm == 58 && kMaxSteps == 10681 && kMaxPitch == 10684);
 // The NSF phase sum restarts every 16 mel frames, as in the qualified 16-frame
 // schedule. A window longer than one block is cut on this cadence as well.
 constexpr int kPhaseFrames = 16;
@@ -203,19 +214,29 @@ inline auto simd16_grf128() {
         sycl::ext::oneapi::experimental::sub_group_size<16>};
 }
 
-// Output channels per sub-group. A BMG-G31 runs 2048 sub-groups at once. The
-// 256-channel first stage has at most 712 steps, so eight channels would fill
-// at most 0.7 of the card and it uses four. The later stages have 5 to 15 times
-// as many steps, and eight channels halve their loads per multiply-add.
+// Output channels per sub-group of an FP32 convolution. A BMG-G31 runs 2048
+// sub-groups at once, and the 256-channel first stage has at most 712 steps, so
+// it uses four. The later stages have 5 to 15 times as many steps, and eight
+// channels halve their loads per multiply-add.
 constexpr int kSmallTile = 4, kLargeTile = 8;
 constexpr int kStageTile[] = {kSmallTile, kLargeTile, kLargeTile};
 
-// All weight offsets are in floats. Weights are stored as
+// XMX convolutions: a thread owns 16 output channels by 16 times.
+constexpr int kXmxOutputs = 16;
+constexpr int kXmxStep = 256;            // halfs per 8 outputs, 16 inputs, one tap
+constexpr float kXmxLoScale = 2048.0f;   // FP16 has 11 significant bits
+static_assert(sizeof(sycl::half) == 2 && sizeof(float) == 4);
+
+// All weight offsets are in floats. FP32 weights are stored as
 // [output / tile][input][tap][output % tile] with zero rows up to a whole tile,
-// so the weights of one tap for a whole sub-group are contiguous.
+// so the weights of one tap for a whole sub-group are contiguous. XMX weights
+// are two halfs per parameter, in the space of the one float they replace:
+// [output / 16][input / 16][tap][output / 8 % 2][hi, lo][output % 8][input % 16].
 struct Conv {
     size_t weight = 0, bias = 0;
     int taps = 0, inputs = 0, outputs = 0, tile = 0;
+    bool xmx = false;
+    bool padded = false;  // the result has aligned_pitch rows, for a later 2D block load
 };
 struct Residual {
     std::array<Conv, 6> conv{};
@@ -299,11 +320,45 @@ struct Weights {
             std::memcpy(data.data() + bias, bias_src, size_t(out) * sizeof(float));
             return Conv{weight, bias, taps, in, out, tile};
         };
-        auto residual = [&](const std::string& name, int taps, int channels, int tile) {
+        // w = hi + lo / 2048 with both parts in FP16. The halfs are copied as bytes;
+        // nothing ever reads these slots as floats.
+        auto conv_xmx = [&](const std::string& name, int taps, int in, int out) {
+            if (in % 16 || out % kXmxOutputs)
+                throw std::runtime_error("MiniCPM-o vocoder: channels do not fit the XMX tiles for " + name);
+            const uint8_t* src = locate(name + ".weight", {taps, in, out}).first;
+            const size_t weight = reserve(size_t(out) * in * taps);
+            float* const packed = data.data() + weight;
+            for (int oc = 0; oc < out; ++oc) {
+                for (int ic = 0; ic < in; ++ic) {
+                    for (int tap = 0; tap < taps; ++tap) {
+                        float value;
+                        std::memcpy(&value, src + ((size_t(oc) * in + ic) * taps + tap) * sizeof(float), sizeof(float));
+                        if (!(std::fabs(value) <= 65504.0f))
+                            throw std::runtime_error("MiniCPM-o vocoder: weight outside the FP16 range in " + name);
+                        const sycl::half hi(value);
+                        const sycl::half lo((value - static_cast<float>(hi)) * kXmxLoScale);
+                        const size_t step = (size_t(oc / 16) * (in / 16) + ic / 16) * taps + tap;
+                        const size_t at = (step * 2 + oc / 8 % 2) * kXmxStep + size_t(oc % 8) * 16 + ic % 16;
+                        // Two halfs per float slot; hi and lo are 128 halfs apart.
+                        const auto put = [&](size_t index, sycl::half h) {
+                            uint8_t pair[sizeof(float)];
+                            std::memcpy(pair, packed + index / 2, sizeof(pair));
+                            std::memcpy(pair + index % 2 * sizeof(h), &h, sizeof(h));
+                            std::memcpy(packed + index / 2, pair, sizeof(pair));
+                        };
+                        put(at, hi);
+                        put(at + 128, lo);
+                    }
+                }
+            }
+            const size_t bias = tensor(name + ".bias", {out});
+            return Conv{weight, bias, taps, in, out, kXmxOutputs, true, true};
+        };
+        auto residual = [&](const std::string& name, int taps, int channels) {
             Residual r;
             for (int j = 0; j < 6; ++j) {
                 const std::string suffix = std::to_string(j % 2 + 1) + "." + std::to_string(j / 2);
-                r.conv[j] = conv(name + ".convs" + suffix, taps, channels, channels, tile);
+                r.conv[j] = conv_xmx(name + ".convs" + suffix, taps, channels, channels);
                 r.alpha[j] = tensor(name + ".activations" + suffix + ".alpha", {channels});
                 r.history += (taps - 1) * (j % 2 ? 1 : j + 1);
             }
@@ -323,15 +378,16 @@ struct Weights {
         constexpr int source_taps[] = {7, 7, 11}, branch_taps[] = {3, 7, 11};
         for (int i = 0; i < 3; ++i) {
             Stage& s = stages[i];
-            const int channels = 256 >> i, tile = kStageTile[i];
+            const int channels = 256 >> i;
             const auto index = std::to_string(i);
             s.rate = rates[i];
             s.stride = strides[i];
-            s.up = conv("ups." + index, up_taps[i], 2 * channels, channels, tile);
-            s.down = conv("source_downs." + index, down_taps[i], 2 * kBins, channels, tile);
-            s.source = residual("source_resblocks." + index, source_taps[i], channels, tile);
+            s.up = conv_xmx("ups." + index, up_taps[i], 2 * channels, channels);
+            s.down = conv("source_downs." + index, down_taps[i], 2 * kBins, channels, kStageTile[i]);
+            s.down.padded = true;  // the residual skip of the first source pair
+            s.source = residual("source_resblocks." + index, source_taps[i], channels);
             for (int j = 0; j < 3; ++j)
-                s.branches[j] = residual("resblocks." + std::to_string(3 * i + j), branch_taps[j], channels, tile);
+                s.branches[j] = residual("resblocks." + std::to_string(3 * i + j), branch_taps[j], channels);
         }
         if (spans.size() != file.tensors.size())
             throw std::runtime_error("MiniCPM-o vocoder: incomplete tensor directory");
@@ -359,16 +415,18 @@ struct Weights {
     }
 };
 
-// A time suffix keeps the parent's channel pitch. All kernel operands are
-// device pointers, integer geometry and scalars.
+// A time suffix keeps the parent's channel pitch and remembers how many columns
+// it dropped: a 2D block load needs the aligned start of the parent, not data.
+// All kernel operands are device pointers, integer geometry and scalars.
 struct View {
     const float* data = nullptr;
-    int frames = 0, pitch = 0;
+    int frames = 0, pitch = 0, column = 0;
 
+    const float* base() const { return data - column; }
     View suffix(int skip) const {
         if (skip < 0 || skip >= frames)
             throw std::logic_error("MiniCPM-o vocoder: invalid time slice");
-        return {data + skip, frames - skip, pitch};
+        return {data + skip, frames - skip, pitch, column + skip};
     }
 };
 
@@ -435,22 +493,18 @@ inline float snake_value(float v, float a) {
     return v + (s * s) / (a + 1.0e-9f);
 }
 
-// Direct Conv1d. A sub-group owns Tile output channels by 16 consecutive
-// times: x is read per lane, the weights are uniform loads shared by all
-// lanes. BranchMode: 0 store, 2 add to the branch sum, 3 add and average.
-// Pitch keeps the compensated sum and ELU of the F0 condnet. Snake applies the
-// activation that follows the first convolution of a residual pair.
+// Direct FP32 Conv1d for the pitch predictor, conv_pre, source_downs and
+// conv_post. A sub-group owns Tile output channels by 16 consecutive times: x is
+// read per lane, the weights are uniform loads shared by all lanes. Pitch keeps
+// the compensated sum and ELU of the F0 condnet.
 //
 // Both input paths add the products in the same order, so they give the same
 // bits. The interior path has no bounds test: every tap of all 16 lanes is
 // inside x. The last tile starts at n - 16 instead of running past the end;
 // the lanes it shares with its neighbour compute but do not store.
-template<bool Pitch, int BranchMode, int Taps, int Tile, int Stride = 1, bool Snake = false>
+template<bool Pitch, int Taps, int Tile, int Stride = 1>
 struct ConvKernel {
-    static_assert(BranchMode == 0 || BranchMode == 2 || BranchMode == 3);
-    static_assert(!Pitch || (BranchMode == 0 && Stride == 1 && !Snake));
-    static_assert(!Snake || BranchMode == 0);
-    static constexpr int kTile = Tile;
+    static_assert(!Pitch || Stride == 1);
     // The interior path reads two taps of weights at once. With an odd tap count
     // it takes input channels in pairs, which keeps those loads aligned to their size.
     static constexpr int kInputs = Taps % 2 ? 2 : 1;
@@ -458,10 +512,8 @@ struct ConvKernel {
     const float* x;
     const float* weight;
     const float* bias;
-    const float* skip;   // optional
-    const float* alpha;  // Snake only
     float* dst;
-    int x_frames, x_pitch, skip_pitch, n;
+    int x_frames, x_pitch, dst_pitch, n;
     int inputs, outputs, dilation, left;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simd16_grf128(); }
 
@@ -528,21 +580,152 @@ struct ConvKernel {
         }
         if (t < owned || t >= n) return;
         const auto offset = load_uniform<Tile>(bias + oc0);
-        sycl::vec<float, Tile> frequency;
-        if constexpr (Snake) frequency = load_uniform<Tile>(alpha + oc0);  // channels fill every tile
         unroll<Tile>([&](auto m) {
             const int oc = oc0 + int(m);
             if (oc < outputs) {
-                float* out = dst + static_cast<size_t>(oc) * n + t;
-                float v = total(acc[m]) + offset[int(m)];
-                if (skip) v += skip[static_cast<size_t>(oc) * skip_pitch + t];
+                float* out = dst + static_cast<size_t>(oc) * dst_pitch + t;
+                const float v = total(acc[m]) + offset[int(m)];
                 if constexpr (Pitch) *out = v > 0.0f ? v : sycl::expm1(v);
-                else if constexpr (Snake) *out = snake_value(v, frequency[int(m)]);
-                else if constexpr (BranchMode == 2) *out += v;
-                else if constexpr (BranchMode == 3) *out = (*out + v) * (1.0f / 3.0f);
                 else *out = v;
             }
         });
+    }
+};
+
+namespace es = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
+
+// What an XMX convolution does with sum + bias + skip. Add and Average collect
+// the three residual branches in dst.
+enum Epilogue : int { Store = 0, Snake = 1, Add = 2, Average = 3 };
+
+// sin(z)^2 with FP32 quality. The hardware sine only promises 8e-4 absolute. The
+// square has period pi, so the reduction to [-pi/2, pi/2] needs no quadrants.
+ESIMD_INLINE es::simd<float, 16> sin_squared(es::simd<float, 16> z) SYCL_ESIMD_FUNCTION {
+    const es::simd<float, 16> k = es::rnde<float>(es::simd<float, 16>(z * 0.318309886183790672f));
+    es::simd<float, 16> r = z - k * 3.140625f;
+    r = r - k * 9.67502593994140625e-4f;
+    r = r - k * 1.509957990978376432e-7f;
+    const es::simd<float, 16> q = r * r;
+    es::simd<float, 16> p = q * -2.50521083854417188e-8f + 2.75573192239858907e-6f;
+    p = p * q - 1.98412698412698413e-4f;
+    p = p * q + 8.33333333333333333e-3f;
+    p = p * q - 1.66666666666666667e-1f;
+    const es::simd<float, 16> s = r + r * q * p;
+    return s * s;
+}
+
+// Conv1d on XMX, 16 output channels by 16 times per thread. Weights and
+// activations are split into v = hi + lo / 2048 with FP16 parts, and three DPAS
+// passes accumulate in FP32:
+//   acc_hi += w_hi x_hi;  acc_lo += w_lo x_hi + w_hi x_lo;  v = acc_hi + acc_lo / 2048
+// This is closer to the FP64 result than the FP32 kernel (Wave-75M5F probe) and
+// holds for |x|, |w| <= 65504. The split needs -fp-model=precise.
+//
+// 2D block loads return zero left of column 0, which is the causal padding. The
+// epilogue and the tap count are runtime values, so one kernel serves every layer.
+struct XmxConv2x1Dual {
+    using Tile = es::simd<float, 128>;  // [8 outputs][16 times]
+    using Half = sycl::half;
+    // One 2D block surface. Extents are encoded as the message wants them, minus one.
+    struct Surface {
+        unsigned width, height, pitch;
+        static Surface of(int columns, int rows, int row_pitch) {
+            return {unsigned(std::max(columns, 16)) * 4u - 1u, unsigned(rows) - 1u, unsigned(row_pitch) * 4u - 1u};
+        }
+    };
+    const float* x;
+    const Half* weight;
+    const float *bias, *skip, *alpha;  // skip is optional, alpha is for Snake only
+    float* dst;
+    Surface x_surface, skip_surface, dst_surface;
+    int skip_column, inputs, taps, dilation, left, epilogue;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<1>};
+    }
+
+    template<int Rows>
+    static ESIMD_INLINE es::simd<float, Rows * 16> load(const float* p, Surface s, int column,
+                                                        int row) SYCL_ESIMD_FUNCTION {
+        return esx::lsc_load_2d<float, 16, Rows>(p, s.width, s.height, s.pitch, column, row);
+    }
+
+    // [16 inputs][16 times] to the VNNI order of DPAS, in two halfs.
+    static ESIMD_INLINE void split(es::simd<float, 256> f, es::simd<Half, 256>& hi,
+                                   es::simd<Half, 256>& lo) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            const int at = (r / 2) * 32 + r % 2;
+            const es::simd<float, 16> v = f.template select<16, 1>(r * 16).read();
+            const es::simd<Half, 16> h = es::convert<Half>(v);
+            es::simd<float, 16> rest = v - es::convert<float>(h);
+            rest *= kXmxLoScale;
+            const es::simd<Half, 16> l = es::convert<Half>(rest);
+            hi.template select<16, 2>(at) = h;
+            lo.template select<16, 2>(at) = l;
+        }
+    }
+
+    ESIMD_INLINE void finish(Tile v, int oc, int t) const SYCL_ESIMD_FUNCTION {
+        constexpr es::properties align4{es::alignment<4>};
+        const es::simd<float, 8> b = es::block_load<float, 8>(bias + oc, align4);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) v.template select<16, 1>(r * 16) += float(b[r]);
+        if (skip) v += load<8>(skip, skip_surface, skip_column + t, oc);
+        if (epilogue == Snake) {
+            const es::simd<float, 8> a = es::block_load<float, 8>(alpha + oc, align4);
+            const es::simd<float, 8> inverse = 1.0f / es::simd<float, 8>(a + 1.0e-9f);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const es::simd<float, 16> u = v.template select<16, 1>(r * 16).read();
+                v.template select<16, 1>(r * 16) = u + sin_squared(u * float(a[r])) * float(inverse[r]);
+            }
+        } else if (epilogue >= Add) {
+            v += load<8>(dst, dst_surface, t, oc);
+            if (epilogue == Average) v *= 1.0f / 3.0f;
+        }
+        // The message drops columns past the surface, so the last tile needs no special
+        // case. With n < 16 the surface is 16 wide and the extra lanes land in row padding.
+        esx::lsc_store_2d<float, 16, 8>(dst, dst_surface.width, dst_surface.height, dst_surface.pitch, t, oc, v);
+    }
+
+    void operator()(sycl::nd_item<2> item) const SYCL_ESIMD_KERNEL {
+        constexpr es::properties align64{es::alignment<64>};
+        const int block = static_cast<int>(item.get_group(0));
+        const int oc0 = block * kXmxOutputs, t0 = static_cast<int>(item.get_group(1)) * 16;
+        const Half* w = weight + size_t(block) * size_t(inputs / 16) * size_t(taps) * size_t(2 * kXmxStep);
+
+        Tile hi_sum[2], lo_sum[2];
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            hi_sum[m] = 0.0f;
+            lo_sum[m] = 0.0f;
+        }
+        // Taps are innermost: all taps of 16 input channels read the same few lines of x.
+        for (int ic = 0; ic < inputs; ic += 16) {
+            for (int tap = 0; tap < taps; ++tap, w += 2 * kXmxStep) {
+                es::simd<Half, 256> x_hi, x_lo;
+                split(load<16>(x, x_surface, t0 - left + tap * dilation, ic), x_hi, x_lo);
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    es::simd<Half, 256> both = es::block_load<Half, 256>(w + m * kXmxStep, align64);
+                    const es::simd<Half, 128> w_hi = both.template select<128, 1>(0).read();
+                    const es::simd<Half, 128> w_lo = both.template select<128, 1>(128).read();
+                    hi_sum[m] = xmx::dpas<8, 8, float>(hi_sum[m], x_hi, w_hi);
+                    lo_sum[m] = xmx::dpas<8, 8, float>(lo_sum[m], x_hi, w_lo);
+                    lo_sum[m] = xmx::dpas<8, 8, float>(lo_sum[m], x_lo, w_hi);
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            const Tile v = hi_sum[m] + lo_sum[m] * (1.0f / kXmxLoScale);
+            finish(v, oc0 + m * 8, t0);
+        }
     }
 };
 
@@ -567,12 +750,14 @@ public:
             // block workspaces have fixed maxima independent of turn length.
             constexpr size_t state_count = 2 * (kMelCapacity * kMelChannels + kSourceCapacity * kHop)
                                          + kHarmonics;
-            constexpr size_t workspace = state_count + kInputSize + kBlockSource * (1 + kHarmonics)
-                                       + 2 * kBins * kMaxSteps + 5 * kMaxFeatures
-                                       + 128 * kMaxSteps + kBlockPcm * kHop;
-            if (packed.size() > std::numeric_limits<size_t>::max() / sizeof(float) - workspace)
+            // Each one starts on a 64-byte line, as the 2D block messages need.
+            constexpr size_t workspace = cache_line(state_count) + cache_line(kInputSize)
+                                       + cache_line(kBlockSource) + cache_line(kBlockSource * kHarmonics)
+                                       + cache_line(2 * kBins * kMaxSteps) + 5 * cache_line(kMaxFeatures)
+                                       + cache_line(kMaxActivation) + cache_line(kBlockPcm * kHop);
+            if (packed.size() > std::numeric_limits<size_t>::max() / sizeof(float) - workspace - 16)
                 throw std::overflow_error("MiniCPM-o vocoder: arena size overflow");
-            const size_t count = packed.size() + workspace;
+            const size_t count = cache_line(packed.size()) + workspace;
             const size_t need_bytes = count * sizeof(float);
             const sycl::device dev = q.get_device();
             if (need_bytes > dev.get_info<sycl::info::device::global_mem_size>())
@@ -586,8 +771,9 @@ public:
             arena_ = sycl::aligned_alloc_device<float>(64, count, q);
             if (!arena_) throw std::runtime_error("MiniCPM-o vocoder: device allocation failed");
             bytes_ = need_bytes;
-            size_t cursor = packed.size();
+            size_t cursor = cache_line(packed.size());
             auto take = [&](size_t n) {
+                n = cache_line(n);
                 if (n > count - cursor) throw std::logic_error("MiniCPM-o vocoder: scratch overflow");
                 cursor += n;
                 return arena_ + (cursor - n);
@@ -607,9 +793,10 @@ public:
             a_ = take(kMaxFeatures);
             b_ = take(kMaxFeatures);
             conv_scratch_ = take(kMaxFeatures);
-            activation_ = take(128 * kMaxSteps);
+            activation_ = take(kMaxActivation);
             pcm_ = take(kBlockPcm * kHop);
             if (cursor != count) throw std::logic_error("MiniCPM-o vocoder: scratch size mismatch");
+            q_->memset(stream_, 0, size_t(pcm_ - stream_) * sizeof(float));
             copy(arena_, packed.data(), packed.size());
             begin_turn(cfg.default_seed);
         } catch (...) {
@@ -770,15 +957,14 @@ private:
         const Conv& layer;
         float* dst;
         const float* alpha;
-        int n, stride, dilation, left;
+        int n, dst_pitch, stride, dilation, left, epilogue;
     };
 
-    template<bool Pitch, int BranchMode, int Taps, int Tile, int Stride = 1, bool Snake = false>
+    template<bool Pitch, int Taps, int Tile, int Stride = 1>
     void launch_conv(const ConvCall& c) {
         using namespace detail;
-        using Kernel = ConvKernel<Pitch, BranchMode, Taps, Tile, Stride, Snake>;
-        if (c.layer.taps != Taps || c.layer.tile != Tile || c.stride != Stride ||
-            c.layer.inputs % Kernel::kInputs || (c.alpha != nullptr) != Snake)
+        using Kernel = ConvKernel<Pitch, Taps, Tile, Stride>;
+        if (c.layer.taps != Taps || c.layer.tile != Tile || c.stride != Stride || c.layer.inputs % Kernel::kInputs)
             throw std::logic_error("MiniCPM-o vocoder: convolution specialization mismatch");
         constexpr int group_outputs = Tile * kConvGroups;
         // Local (1, 64) keeps each sub-group on 16 consecutive work-items.
@@ -786,54 +972,59 @@ private:
             sycl::range<2>(size_t((c.layer.outputs + group_outputs - 1) / group_outputs),
                            size_t((c.n + kSimd - 1) / kSimd) * kGroup),
             sycl::range<2>(1, size_t(kGroup)));
-        q_->parallel_for(range, Kernel{c.x.data, arena_ + c.layer.weight, arena_ + c.layer.bias, c.skip.data,
-                                       c.alpha, c.dst, c.x.frames, c.x.pitch, c.skip.pitch, c.n,
+        q_->parallel_for(range, Kernel{c.x.data, arena_ + c.layer.weight, arena_ + c.layer.bias, c.dst,
+                                       c.x.frames, c.x.pitch, c.dst_pitch, c.n,
                                        c.layer.inputs, c.layer.outputs, c.dilation, c.left});
         if (!in_order_) q_->wait_and_throw();
     }
 
-    [[noreturn]] static void no_kernel() {
-        throw std::logic_error("MiniCPM-o vocoder: no kernel for this convolution");
-    }
-
-    // The residual pairs of every stage: 3, 7 and 11 taps in either tile.
-    template<int Tile>
-    void launch_snake(const ConvCall& c) {
-        switch (c.layer.taps) {
-            case 3: return launch_conv<false, 0, 3, Tile, 1, true>(c);
-            case 7: return launch_conv<false, 0, 7, Tile, 1, true>(c);
-            case 11: return launch_conv<false, 0, 11, Tile, 1, true>(c);
-            default: no_kernel();
-        }
-    }
-
-    // One kernel per layer shape the checkpoint has.
+    // One kernel per FP32 layer shape the checkpoint has outside the pitch predictor.
     void launch_plain(const ConvCall& c) {
         using namespace detail;
-        if (c.layer.tile == kSmallTile) {
-            switch (c.layer.taps) {
-                case 3: return launch_conv<false, 0, 3, kSmallTile>(c);
-                case 5: return launch_conv<false, 0, 5, kSmallTile>(c);        // conv_pre
-                case 7: return launch_conv<false, 0, 7, kSmallTile>(c);
-                case 11: return launch_conv<false, 0, 11, kSmallTile>(c);
-                case 16: return launch_conv<false, 0, 16, kSmallTile>(c);      // ups.0
-                case 30: return launch_conv<false, 0, 30, kSmallTile, 15>(c);  // source_downs.0
-                default: no_kernel();
-            }
-        }
         switch (c.layer.taps) {
-            case 1: return launch_conv<false, 0, 1, kLargeTile>(c);            // source_downs.2
-            case 3: return launch_conv<false, 0, 3, kLargeTile>(c);
-            case 6: return launch_conv<false, 0, 6, kLargeTile, 3>(c);         // source_downs.1
-            case 7: return launch_conv<false, 0, 7, kLargeTile>(c);            // also ups.2, conv_post
-            case 11: return launch_conv<false, 0, 11, kLargeTile>(c);          // also ups.1
-            default: no_kernel();
+            case 1: return launch_conv<false, 1, kLargeTile>(c);       // source_downs.2
+            case 5: return launch_conv<false, 5, kSmallTile>(c);       // conv_pre
+            case 6: return launch_conv<false, 6, kLargeTile, 3>(c);    // source_downs.1
+            case 7: return launch_conv<false, 7, kLargeTile>(c);       // conv_post
+            case 30: return launch_conv<false, 30, kSmallTile, 15>(c); // source_downs.0
+            default: throw std::logic_error("MiniCPM-o vocoder: no kernel for this convolution");
         }
+    }
+
+    // A view that 2D block messages can read. arena_ itself is 64-byte aligned.
+    bool block_readable(const View& v) const {
+        return v.data && v.base() >= arena_ && v.column >= 0 && v.frames > 0 &&
+               (v.base() - arena_) % 16 == 0 && v.pitch % 4 == 0 && v.pitch >= 16 && v.column + v.frames <= v.pitch;
+    }
+
+    void launch_xmx(const ConvCall& c) {
+        using namespace detail;
+        using Surface = XmxConv2x1Dual::Surface;
+        const Conv& layer = c.layer;
+        // Columns left of the surface read as zero, so x must start at column 0. A bad
+        // base or pitch gives wrong samples without any fault, hence a hard error.
+        if (c.stride != 1 || c.x.column != 0 || layer.inputs % 16 || layer.outputs % kXmxOutputs ||
+            !block_readable(c.x) || !block_readable({c.dst, c.n, c.dst_pitch}) ||
+            (c.skip.data && !block_readable(c.skip)))
+            throw std::logic_error("MiniCPM-o vocoder: operands do not fit 2D block messages");
+        const Surface none{0, 0, 0};
+        const sycl::nd_range<2> range(sycl::range<2>(size_t(layer.outputs / kXmxOutputs), size_t((c.n + 15) / 16)),
+                                      sycl::range<2>(1, 1));
+        const void* weight = arena_ + layer.weight;
+        q_->parallel_for(range, XmxConv2x1Dual{
+            c.x.data, static_cast<const sycl::half*>(weight), arena_ + layer.bias,
+            c.skip.data ? c.skip.base() : nullptr, c.alpha, c.dst,
+            Surface::of(c.x.frames, layer.inputs, c.x.pitch),
+            c.skip.data ? Surface::of(c.skip.column + c.skip.frames, layer.outputs, c.skip.pitch) : none,
+            Surface::of(c.n, layer.outputs, c.dst_pitch),
+            c.skip.column, layer.inputs, layer.taps, c.dilation, c.left, c.epilogue});
+        if (!in_order_) q_->wait_and_throw();
     }
 
     // dst must not overlap x or skip. With branch_mode 1..3 dst is the running
     // sum of the three residual branches (start, add, add and average). alpha is
     // the weight offset of a Snake to apply to the result before it is stored.
+    // Only XMX layers take a skip, a branch_mode or an alpha.
     template<bool Pitch = false>
     View convolution(View x, const Conv& layer, float* dst, int stride = 1, int dilation = 1,
                      int left = -1, int right = 0, View skip = {}, int branch_mode = 0,
@@ -845,37 +1036,31 @@ private:
         if (span < 0 || left < 0 || stride < 1)
             throw std::logic_error("MiniCPM-o vocoder: invalid convolution span");
         const int n = span / stride + 1;
-        if (n > kMaxFeatures / layer.outputs || (skip.data && skip.frames != n))
+        const int dst_pitch = layer.padded ? aligned_pitch(n) : n;
+        if (dst_pitch > kMaxFeatures / layer.outputs || (skip.data && skip.frames != n))
             throw std::logic_error("MiniCPM-o vocoder: invalid convolution shape");
-        require_disjoint(x, layer.inputs, dst, n * layer.outputs);
-        require_disjoint(skip, layer.outputs, dst, n * layer.outputs);
-        const ConvCall call{x, skip, layer, dst, alpha ? arena_ + *alpha : nullptr, n, stride, dilation, left};
-        if constexpr (Pitch) {
-            if (branch_mode) throw std::logic_error("MiniCPM-o vocoder: invalid branch mode");
-            if (layer.taps == 4) launch_conv<true, 0, 4, kSmallTile>(call);
-            else launch_conv<true, 0, 3, kSmallTile>(call);
-        } else if (alpha) {
-            if (branch_mode) throw std::logic_error("MiniCPM-o vocoder: invalid branch mode");
-            if (layer.tile == kSmallTile) launch_snake<kSmallTile>(call);
-            else launch_snake<kLargeTile>(call);
+        require_disjoint(x, layer.inputs, dst, dst_pitch * layer.outputs);
+        require_disjoint(skip, layer.outputs, dst, dst_pitch * layer.outputs);
+        if (branch_mode < 0 || branch_mode > 3 || (alpha && branch_mode))
+            throw std::logic_error("MiniCPM-o vocoder: invalid branch mode");
+        const int epilogue = alpha ? Snake : branch_mode == 2 ? Add : branch_mode == 3 ? Average : Store;
+        const ConvCall call{x, skip, layer, dst, alpha ? arena_ + *alpha : nullptr,
+                            n, dst_pitch, stride, dilation, left, epilogue};
+        if (layer.xmx) {
+            // Right padding would read past a surface that is widened to 16 columns.
+            if (Pitch || right) throw std::logic_error("MiniCPM-o vocoder: invalid XMX convolution");
+            launch_xmx(call);
         } else {
-            // The branches have 3, 7 and 11 taps in this order.
-            const bool small = layer.tile == kSmallTile;
-            switch (branch_mode) {
-                case 0:
-                case 1: launch_plain(call); break;
-                case 2:
-                    if (small) launch_conv<false, 2, 7, kSmallTile>(call);
-                    else launch_conv<false, 2, 7, kLargeTile>(call);
-                    break;
-                case 3:
-                    if (small) launch_conv<false, 3, 11, kSmallTile>(call);
-                    else launch_conv<false, 3, 11, kLargeTile>(call);
-                    break;
-                default: throw std::logic_error("MiniCPM-o vocoder: invalid branch mode");
+            if (skip.data || epilogue != Store)
+                throw std::logic_error("MiniCPM-o vocoder: FP32 convolutions only store");
+            if constexpr (Pitch) {
+                if (layer.taps == 4) launch_conv<true, 4, kSmallTile>(call);
+                else launch_conv<true, 3, kSmallTile>(call);
+            } else {
+                launch_plain(call);
             }
         }
-        return {dst, n, n};
+        return {dst, n, dst_pitch};
     }
 
     void predict_f0(int mel_frames, int fresh, bool final) {
@@ -985,6 +1170,7 @@ private:
         if (skip < 0 || count <= 0 || count > kBlockPcm * kHop ||
             count + skip != (steps - 1) * kStride - (final ? 0 : kHop))
             throw std::logic_error("MiniCPM-o vocoder: invalid ISTFT extent");
+        if (x.pitch != steps) throw std::logic_error("MiniCPM-o vocoder: ISTFT input is not dense");
         const float* window = arena_ + weights_.window;
         const float* nyquist = arena_ + weights_.nyquist;
         const float* cosine = arena_ + weights_.cosine;
@@ -1029,27 +1215,31 @@ private:
 
     View leaky_repeat(View x, int channels, int rate, float slope) {
         const int n = x.frames * rate;
-        if (n > 128 * detail::kMaxSteps / channels)
+        const int pitch = detail::aligned_pitch(n);
+        if (pitch > detail::kMaxActivation / channels)
             throw std::logic_error("MiniCPM-o vocoder: upsample overflow");
         float* dst = activation_;
-        require_disjoint(x, channels, dst, channels * n);
+        require_disjoint(x, channels, dst, channels * pitch);
         launch_nd(channels * n, [=](int i) {
-            const float v = x.data[(i / n) * x.pitch + (i % n) / rate];
-            dst[i] = (v > 0.0f ? v : 0.0f) + slope * (v < 0.0f ? v : 0.0f);
+            const int c = i / n, t = i % n;
+            const float v = x.data[c * x.pitch + t / rate];
+            dst[c * pitch + t] = (v > 0.0f ? v : 0.0f) + slope * (v < 0.0f ? v : 0.0f);
         });
-        return {dst, n, n};
+        return {dst, n, pitch};
     }
 
     View snake(View x, int channels, size_t alpha_offset) {
         const float* alpha = arena_ + alpha_offset;
         float* dst = activation_;
-        const int n = x.frames;
-        require_disjoint(x, channels, dst, channels * n);
+        const int n = x.frames, pitch = detail::aligned_pitch(n);
+        if (pitch > detail::kMaxActivation / channels)
+            throw std::logic_error("MiniCPM-o vocoder: activation overflow");
+        require_disjoint(x, channels, dst, channels * pitch);
         launch_nd(channels * n, [=](int i) {
-            const int c = i / n;
-            dst[i] = detail::snake_value(x.data[c * x.pitch + i % n], alpha[c]);
+            const int c = i / n, t = i % n;
+            dst[c * pitch + t] = detail::snake_value(x.data[c * x.pitch + t], alpha[c]);
         });
-        return {dst, n, n};
+        return {dst, n, pitch};
     }
 
     // Work backward to retain exactly the input suffix each convolution
@@ -1118,17 +1308,18 @@ private:
             src = residual(src, s.source, start.input - start.source);
             const int offset = start.input - previous * s.rate;
             const bool reflect = i == 2;
-            const int n = src.frames;
-            if (offset < 0 || up.frames + int(reflect) - offset != n || (reflect && up.frames < 2))
+            const int n = src.frames, pitch = aligned_pitch(n);
+            if (offset < 0 || up.frames + int(reflect) - offset != n || (reflect && up.frames < 2) ||
+                pitch > kMaxFeatures / channels)
                 throw std::logic_error("MiniCPM-o vocoder: source alignment mismatch");
             float* combined = combined_;
             launch_nd(channels * n, [=](int j) {
                 const int c = j / n, t = j % n;
                 const int at = t + offset - int(reflect);
                 // One left reflection at the last scale, before the suffix.
-                combined[j] = up.data[c * up.pitch + (at < 0 ? 1 : at)] + src.data[j];
+                combined[c * pitch + t] = up.data[c * up.pitch + (at < 0 ? 1 : at)] + src.data[c * src.pitch + t];
             });
-            const View input{combined, n, n};
+            const View input{combined, n, pitch};
             // up is consumed, so stream_ is free to collect the branch average.
             for (int j = 0; j < 3; ++j)
                 x = residual(input, s.branches[j], start.output - start.input, j + 1);
