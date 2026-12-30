@@ -20,11 +20,14 @@
 #include "dense_prefix_ckpt.hpp"
 #include "prof_step.hpp"
 #include "other_models_wide_cache_api.hpp"
+#include "prefix_lcp_tracker.hpp"
+#include "ram_integrity.hpp"
 #endif
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -38,6 +41,169 @@
 
 #ifndef B70_SHARED_HOST_ONLY
 namespace b70 {
+
+// ---- Wave-H1B: checksums of the saved K/V, also for Gemma4Graph.
+// hc_glue.hpp saves and restores without them. A graph that has the two hooks below gets the drivers here instead, by overload
+// resolution (they are the more constrained ones), wherever hc_glue::prefill() or hc_glue::save_snapshot() is called with it. The
+// static_asserts after each graph make sure that it cannot lose them unnoticed.
+namespace hc_glue {
+
+template <class G>
+concept ChecksSnapshots = requires(G& g, const HostCacheEntry* hit, HostCacheEntry entry) {
+    { g.checked_hc_hit(hit) } -> std::same_as<const HostCacheEntry*>;
+    { g.insert_hc_snapshot(std::move(entry), size_t{}) } -> std::same_as<bool>;
+};
+
+// Rows [0, ids.size()) of the slot that `view` shows, into the cache. False: not saved, and nothing lost.
+template <ChecksSnapshots G, class View>
+bool save_rows(G& g, const std::vector<int32_t>& ids, int32_t next_tok, size_t protect, View&& view) {
+    GraphHostCache& hc = g.hc;
+    const int pos = static_cast<int>(ids.size());
+    if (!hc.active(g.hc_wide_slots()) || pos <= 0 || pos > g.hc_max_ctx() || ids.size() < hc.cache.min_tokens()) return false;
+    const HostCacheKey key = g.hc_key();
+    const int nr = g.hc_ranks();
+    std::vector<size_t> rank_bytes(static_cast<size_t>(nr), 0);
+    size_t total = 0;
+    HostCacheEntry entry;
+    try {
+        for (int r = 0; r < nr; ++r) {
+            const size_t rb = g.hc_visit(r, pos, [](void*, size_t, size_t, bool) noexcept {});
+            if (rb > std::numeric_limits<size_t>::max() - total) return false;
+            rank_bytes[static_cast<size_t>(r)] = rb;
+            total += rb;
+        }
+        if (!hc.cache.prepare_slot(key, ids.data(), ids.size(), total, next_tok, protect)) return false;
+        entry.key = key;
+        entry.tokens = ids;
+        entry.next_tok = next_tok;
+        entry.rank_blobs.resize(static_cast<size_t>(nr));
+        for (int r = 0; r < nr; ++r) entry.rank_blobs[static_cast<size_t>(r)].resize(rank_bytes[static_cast<size_t>(r)]);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    view([&] {
+        for (int r = 0; r < nr; ++r) {
+            with_host_cache_copy_batch(g.hc_queue(r), [&] {
+                uint8_t* base = entry.rank_blobs[static_cast<size_t>(r)].data();
+                const size_t got = g.hc_visit(r, pos, [&](void* dev_ptr, size_t off, size_t bytes, bool vmm) {
+                    g.hc_copy(r, /*to_dev=*/false, dev_ptr, base + off, bytes, vmm);
+                });
+                if (got != rank_bytes[static_cast<size_t>(r)]) throw std::logic_error("host cache: snapshot size drift");
+            });
+        }
+    });
+    try {
+        return g.insert_hc_snapshot(std::move(entry), protect);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+// The rules of the unchecked save_snapshot().
+template <ChecksSnapshots G>
+bool save_snapshot(G& g, int32_t next_tok) {
+    const GraphHostCache& hc = g.hc;
+    if (g.last_req_cancelled() || !hc.hist_ok || hc.hist.size() != static_cast<size_t>(std::max(0, g.current_pos()))) return false;
+    return save_rows(g, hc.hist, next_tok, 0, [](auto&& copy) { copy(); });
+}
+
+// The rules of the unchecked prefill(). A snapshot that changed in memory is a miss (with B70_RAM_INTEGRITY_STRICT=1 an error).
+template <ChecksSnapshots G>
+int32_t prefill(G& g, const int32_t* tokens, size_t n, int max_chunk, int chunk_cap) {
+    GraphHostCache& hc = g.hc;
+    hc.last = {};
+    mark_prefill_cancelled(g, false);
+    if (!tokens || n == 0) return -1;
+    const int cur = g.current_pos();
+    if (n > static_cast<size_t>(std::max(0, g.hc_max_ctx() - cur)))
+        throw std::runtime_error("Context limit exceeded (" + std::to_string(g.hc_max_ctx()) + ")");
+    const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
+    size_t restored = 0;
+    int32_t next_tok = -1;
+    // Neither a sampled nor a constrained pick can come from the cache: evaluate the last row again.
+    const bool sampling = g.sampling_active() || g.json_active();
+    const size_t lookup_n = sampling ? n - 1 : n;
+    if (hc.active(g.hc_wide_slots()) && cur == 0 && lookup_n > 0) {
+        const HostCacheEntry* hit = g.checked_hc_hit(hc.cache.find_longest_prefix(g.hc_key(), tokens, lookup_n, /*touch=*/true,
+                                                                                  /*allow_exact_without_next=*/sampling));
+        if (hit) {
+            const double t0 = now_s();
+            try {
+                restore_snapshot(g, *hit);
+            } catch (...) {
+                try { g.reset(); } catch (...) {}
+                throw;
+            }
+            g.on_serial_restore(*hit);
+            hc.last.restore_ms = (now_s() - t0) * 1e3;
+            restored = hit->tokens.size();
+            if (restored == n) next_tok = hit->next_tok;
+        }
+    }
+    if (restored < n) {
+        struct FutureGuard {
+            G& g;
+            ~FutureGuard() { g.set_prefill_future_tokens(0); }
+        } guard{g};
+        size_t off = restored;
+        bool cancelled = false;
+        while (off < n && !(cancelled = cancel_polled(g))) {
+            const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(eff_chunk), n - off));
+            const size_t rem = n - (off + static_cast<size_t>(chunk));
+            g.set_prefill_future_tokens(rem > static_cast<size_t>(std::numeric_limits<int>::max())
+                                            ? std::numeric_limits<int>::max() : static_cast<int>(rem));
+            next_tok = g.forward_chunk(tokens + off, chunk, /*compute_logits=*/rem == 0);
+            off += static_cast<size_t>(chunk);
+        }
+        if (cancelled || cancel_polled(g)) {   // the second poll: an X during the last chunk
+            mark_prefill_cancelled(g, true);
+            hc.last.restored = restored;
+            hc.last.evaluated = off - restored;
+            return -1;
+        }
+        // Gemma4 saves a sampled prompt itself, right after this call and with its last hidden row.
+        const bool graph_saves = sampling && [&] {
+            if constexpr (requires { g.exact_prefix_h_enabled_; })
+                return g.exact_prefix_h_enabled_ && static_cast<size_t>(g.current_pos()) == n;
+            else
+                return false;
+        }();
+        if (hc.active(g.hc_wide_slots()) && !graph_saves) {
+            const double t0 = now_s();
+            if (save_snapshot(g, sampling ? -1 : next_tok)) hc.last.keep_ms = (now_s() - t0) * 1e3;
+        }
+    }
+    hc.last.restored = restored;
+    hc.last.evaluated = n - restored;
+    return next_tok;
+}
+
+} // namespace hc_glue
+
+// ---- Wave-H1B (serve `WR`), also for Gemma4Graph: the device half of a slot restore. The rest is in other_models_wide_cache_api.hpp.
+namespace wide_prefix {
+static_assert(kMinGainTokens == PrefixLcpTracker::kMinGainTokens);
+
+// The rows of a checked snapshot to the K/V that the pointers of the graph show now.
+template <class G>
+void copy_to_device(G& g, const HostCacheEntry& entry) {
+    const int pos = static_cast<int>(entry.tokens.size());
+    if (entry.rank_blobs.size() != 1 || g.hc_ranks() != 1) throw std::runtime_error("host cache: rank count drift");
+    uint8_t* base = const_cast<uint8_t*>(entry.rank_blobs[0].data());
+    with_host_cache_copy_batch(g.hc_queue(0), [&] {
+        g.hc_visit(0, pos, [&](void* dev_ptr, size_t off, size_t bytes, bool vmm) { g.hc_copy(0, /*to_dev=*/true, dev_ptr, base + off, bytes, vmm); });
+    });
+}
+
+template <class G>
+void check_layout(G& g, const HostCacheEntry& entry) {
+    const int pos = static_cast<int>(entry.tokens.size());
+    if (pos <= 0 || pos > g.hc_max_ctx() || entry.rank_blobs.size() != 1 ||
+        g.hc_visit(0, pos, [](void*, size_t, size_t, bool) noexcept {}) != entry.rank_blobs[0].count)
+        throw std::runtime_error("host cache: slot snapshot layout mismatch");
+}
+
+} // namespace wide_prefix
 
 #if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
 // Wave-P2A (serve `FK`), also for Gemma4Graph: rows of one slot, read once into registers and stored to every destination slot, all
@@ -290,11 +456,10 @@ public:
             ? gguf.find("rope_factors_long.weight")
             : gguf.find("rope_factors_short.weight");
         rope_factor_kind_ = rope_ti ? (slot_ctx > cfg.orig_ctx_len ? 2 : 1) : 0;
+        rope_factor_count_ = rope_ti ? rope_ti->ne[0] * rope_ti->ne[1] * rope_ti->ne[2] * rope_ti->ne[3] : 0;
 
         const int q_dim_loc = layout->q_dim_loc;
         const int kv_dim_loc = layout->kv_dim_loc;
-        const int kv_blks_loc = kv_dim_loc / 32;
-        const size_t total_kv_pos = static_cast<size_t>(wide_slots) * slot_ctx;
         bool any_fused_qkv = false;
 
         // Every tensor a layer reads, resolved once (the upload below and the digest registration share it).
@@ -522,17 +687,7 @@ public:
                     uploaded(r, t.wd);
                 }
 
-                size_t kv_elems = total_kv_pos * kv_dim_loc;
-                if (!q8_kv) {
-                    lw.k_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
-                    lw.v_f16 = devs[r].alloc_dev<sycl::half>(kv_elems);
-                } else {
-                    size_t sc_elems = total_kv_pos * kv_blks_loc;
-                    lw.k_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                    lw.k_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                    lw.v_q8 = devs[r].alloc_dev<int8_t>(kv_elems);
-                    lw.v_sc = devs[r].alloc_dev<sycl::half>(sc_elems);
-                }
+                alloc_layer_kv(r, lw);
                 devs[r].q.wait();
             }
         };
@@ -559,41 +714,7 @@ public:
         if (!out_w_ti) ranks[0].lm_head = ranks[0].tok_embd;
 
         for (int r = 0; r < tp; ++r) {
-            auto& rk = ranks[r];
-            rk.d_tokens = devs[r].alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
-            rk.d_slots  = devs[r].alloc_dev<int32_t>(MAX_WIDE_BATCH);
-            rk.d_pos    = devs[r].alloc_dev<int32_t>(MAX_WIDE_BATCH);
-            rk.d_x      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-            rk.d_norm   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
-            if (tp > 1) {
-                const size_t alloc_elems = request_p2p ? 2u * partial_elems : partial_elems;
-                auto* buf = devs[r].alloc_dev<float>(alloc_elems);
-                if (request_p2p) rk.p2p_partial.bind(buf, partial_elems);
-                rk.d_partial = request_p2p ? rk.p2p_partial.cur() : buf;
-            }
-            if (any_fused_qkv) rk.d_qkv = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * (q_dim_loc + 2 * kv_dim_loc));
-            rk.d_q      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
-            rk.d_k      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
-            rk.d_v      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
-            rk.d_attn   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
-#ifndef B70_XE_LPG
-            if (detail::gqa_splitk_supported_hd(cfg.head_dim))
-                rk.gqa_splitk_ws.reserve(devs[r].q, gqa_splitk_workspace_floats(8, max_ctx, h_local, cfg.head_dim));
-#endif
-            if (has_moe) {
-                rk.d_router_logits = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_count);
-                rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
-                rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
-                rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count * cfg.expert_ff_len);
-            } else {
-                rk.d_gate = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * (2 * ff_local));
-                rk.d_up   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ff_local);
-                rk.d_act  = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ff_local);
-            }
-            if (r == 0) {
-                rk.d_argmax = devs[0].alloc_dev<int32_t>(MAX_WIDE_BATCH);
-                rk.d_logits = devs[0].alloc_dev<float>(std::max<size_t>(kVerifyChunkMax, wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
-            }
+            alloc_rank_scratch(r, any_fused_qkv, partial_elems, request_p2p);
             devs[r].q.wait_and_throw();
         }
         if (tp > 1) {
@@ -616,12 +737,92 @@ public:
                              raw_l0 ? "raw Level Zero" : "SYCL");
             }
         }
-        for (const auto& d : devs) {
-            if (d.dev.has(sycl::aspect::ext_intel_free_memory) &&
-                d.effective_free_mem() < (size_t{512} << 20))
-                throw std::runtime_error("Dense: less than 512 MiB free on card " + std::to_string(d.card_idx));
-        }
+        check_free_mem();
         if (q8_kv) quality_mode_ = QualityMode::Balanced;
+    }
+
+    // Wave-H1B: everything a graph on one card needs to come back without its GGUF (serve `PARK`). The weights are visited in one fixed
+    // order (visit_weights), and blob_of says which slab each of them came from. Descriptors and flags stay in `weights`, whose pointers
+    // are null.
+    struct ParkedImage {
+        ModelConfig cfg;
+        struct Weights {
+            DevWeight tok_embd, lm_head;
+            float* output_norm = nullptr;
+            float* rope_factors = nullptr;
+            std::vector<LayerShard> layers;
+        } weights;
+        std::vector<uint32_t> blob_of;
+        std::vector<park::Slab> slabs;
+        size_t anonymous_bytes = 0;
+        size_t rope_factor_count = 0;
+        int rope_factor_kind = 0;
+        DecodeWire decode_wire = DecodeWire::Auto;
+        int lookup_draft_k = 0;
+        sampler::SamplingParams sampling;
+    };
+
+    // Wave-H1B (serve `UNPARK`): the same graph from RAM. Nothing here opens a file. The image is only read: whatever fails, it is as
+    // before and can be used again, and what this constructor put on the card is freed.
+    DenseGraph(const ParkedImage& image, const std::vector<int>& cards, int ctx_limit, bool use_q8_kv, int num_slots, QualityMode mode)
+        : cfg(image.cfg), wide_slots(std::max(1, std::min(num_slots, MAX_BATCH))), q8_kv(use_q8_kv) {
+        if (cards.size() != 1) throw std::invalid_argument("Dense: a parked model comes back on one card");
+        if (mode != QualityMode::Balanced && (mode != QualityMode::Lossless || q8_kv))
+            throw std::invalid_argument("Dense: a parked model comes back lossless (FP16 KV) or balanced");
+        if (q8_kv && cfg.head_dim % 32 != 0) throw std::invalid_argument("Q8 KV cache requires head_dim divisible by 32");
+        lookup_draft_k_ = wide_slots == 1 ? image.lookup_draft_k : 0;
+        lookup_.configure(lookup_draft_k_);
+        has_moe = cfg.expert_count > 0;
+        slot_ctx = max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        // The GGUF has one table of rope factors per context class, and only the one in use was parked.
+        rope_factor_kind_ = image.rope_factor_kind;
+        rope_factor_count_ = image.rope_factor_count;
+        if (rope_factor_kind_ != 0 && (rope_factor_kind_ == 2) != (slot_ctx > cfg.orig_ctx_len))
+            throw std::invalid_argument("Dense: this context size needs other rope factors than the parked ones");
+        const auto layout = compute_tp_layout(cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 1);
+        if (!layout) throw std::invalid_argument("Dense: invalid GQA geometry");
+        h_local = layout->h_local;
+        kv_local = layout->kv_local;
+        ff_local = has_moe ? cfg.expert_ff_len : cfg.n_ff;
+        exp_local = cfg.expert_count;
+        park::verify_slabs(image.slabs);   // all of it, before the card is touched
+
+        const auto gpus = enumerate_intel_gpus();
+        if (cards[0] < 0 || cards[0] >= static_cast<int>(gpus.size()))
+            throw std::runtime_error("Invalid GPU card index " + std::to_string(cards[0]) + " (found " + std::to_string(gpus.size()) + " GPUs)");
+        devs.emplace_back(gpus[static_cast<size_t>(cards[0])], cards[0]);
+        apply_vram_caps_from_env(devs);
+        ranks.resize(1);
+        auto& rk = ranks[0];
+        rk.tok_embd = image.weights.tok_embd;
+        rk.lm_head = image.weights.lm_head;
+        rk.layers = image.weights.layers;
+
+        std::vector<uint8_t> stage(16u * 1024u * 1024u);
+        std::vector<uint8_t*> on_card;
+        on_card.reserve(image.slabs.size());
+        for (const park::Slab& slab : image.slabs) {
+            on_card.push_back(devs[0].alloc_dev<uint8_t>(slab.data.count));
+            devs[0].upload_bytes_staged(on_card.back(), slab.data.data(), slab.data.count, stage);
+        }
+        size_t at = 0;
+        visit_weights(rk, cfg, rope_factor_count_, [&](auto*& ptr, size_t) {
+            const uint32_t blob = image.blob_of.at(at++);
+            ptr = blob == park::kNoBlob ? nullptr : reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(on_card.at(blob));
+        });
+        if (at != image.blob_of.size()) throw std::logic_error("Dense: parked weights do not match the model");
+
+        bool any_fused_qkv = false;
+        for (auto& lw : rk.layers) {
+            any_fused_qkv |= lw.fused_qkv;
+            alloc_layer_kv(0, lw);
+        }
+        alloc_rank_scratch(0, any_fused_qkv, 0, false);
+        devs[0].q.wait_and_throw();
+        check_free_mem();
+        quality_mode_ = mode;
+        decode_wire_ = image.decode_wire;
+        set_sampling(image.sampling);
     }
 
     ~DenseGraph() override {
@@ -629,6 +830,58 @@ public:
             try { d.q.wait(); } catch (...) {}
         }
         try { prof_.report(); } catch (...) {}
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+        if (parked_)
+            for (auto& d : devs) release_kernel_scratch(d.q);
+#endif
+    }
+
+    // ---- Wave-H1B: PARK. See other_park_dense_weights().
+    bool supports_park() const {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+        return tp == 1 && park_on_ && !ckpt_enabled_ && !supports_vision();
+#else
+        return false;
+#endif
+    }
+    // The weights to anonymous memory, bit for bit, with their checksums. Only the destructor behaves differently afterwards: it also
+    // frees the scratch that the kernels keep for this queue. Not parked: sequences, K/V, the host prefix cache with its checksums and
+    // the prompts seen by WR. They go with the graph.
+    void park_weights(ParkedImage& image) {
+        if (!supports_park()) throw std::logic_error("Dense: this graph cannot be parked");
+        auto& rk = ranks[0];
+        std::vector<park::BufferRef> refs;
+        visit_weights(rk, cfg, rope_factor_count_, [&](auto*& ptr, size_t bytes) { refs.push_back({ptr, bytes}); });
+        auto plan = park::plan_blobs(refs);
+        const size_t need = park::anonymous_bytes(plan.blobs);
+        if (const size_t free = park::mem_available_bytes(); !park::ram_fits(need, free))
+            throw std::runtime_error("not enough RAM to park: " + std::to_string(need >> 20) + " MiB of weights, " +
+                                     std::to_string(free >> 20) + " MiB available, 2 GiB have to stay free");
+        ParkedImage out;
+        out.cfg = cfg;
+        out.slabs.reserve(plan.blobs.size());
+        auto& q = devs[0].q;
+        for (const park::BufferRef& b : plan.blobs) {
+            park::Slab& slab = out.slabs.emplace_back();
+            slab.data.resize(b.bytes);
+            with_host_cache_copy_batch(q, [&] { q.memcpy(slab.data.data(), b.ptr, b.bytes); });
+            slab.seal();
+        }
+        out.weights = {rk.tok_embd, rk.lm_head, rk.output_norm, rk.rope_factors, rk.layers};
+        for (auto& lw : out.weights.layers) {
+            lw.k_f16 = lw.v_f16 = lw.k_sc = lw.v_sc = nullptr;
+            lw.k_q8 = lw.v_q8 = nullptr;
+        }
+        visit_weights(out.weights, cfg, rope_factor_count_, [](auto*& ptr, size_t) { ptr = nullptr; });
+        out.blob_of = std::move(plan.blob_of);
+        out.anonymous_bytes = need;
+        out.rope_factor_count = rope_factor_count_;
+        out.rope_factor_kind = rope_factor_kind_;
+        out.decode_wire = decode_wire_;
+        out.lookup_draft_k = lookup_draft_k_;
+        out.sampling = get_sampling();
+        image = std::move(out);
+        parked_ = true;
     }
 
     void reset() override {
@@ -641,6 +894,7 @@ public:
         }
         wide_slot_len.fill(0);
         clear_serial_state();
+        reset_slot_prefixes(*this);
     }
     bool set_runtime_option(const std::string& key, int val) override {
         if (key == "decode_wire") {
@@ -674,7 +928,11 @@ public:
 
     // ---- Wave-10A host prefix cache: every layer's K/V rows [0..pos) on every TP rank (FP16 or Q8_0).
     hc_glue::GraphHostCache hc;
-    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Dense", wide_slots); }
+    void set_serve_mode(bool serve) override {
+        hc.serve_mode = serve;
+        hc.init("Dense", hc_wide_slots());
+        sync_hc_checks(*this);
+    }
     // Validate the whole prompt before splitting it, even with the host cache disabled.
     bool supports_host_prefill() const override { return true; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
@@ -732,9 +990,9 @@ public:
     std::optional<PrefixCkptArmed> armed_ckpt_;  // staged by PC load; the next prefill consumes or drops it
     void finish_request() override {
         prof_.report();
-        if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (hc.active(hc_wide_slots())) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
     }
-    int hc_wide_slots() const noexcept { return wide_slots; }
+    int hc_wide_slots() const noexcept { return hc_env_slots(); }
     int hc_max_ctx() const noexcept { return slot_ctx; }
     HostCacheKey hc_key() const {
         auto key = hc_glue::make_key(q8_kv);
@@ -795,6 +1053,7 @@ public:
             throw std::out_of_range("Dense slot prefill: position outside the slot or the context");
         validate_input_tokens(tokens, M);
         // Only slot zero shares KV with serial decode. If the pass fails, the slot still holds the rows before pos0.
+        wide_prefix::begin_chunk(*this, slot, pos0);
         if (slot == 0) clear_serial_state();
         wide_slot_len[slot] = pos0;
         int32_t next = -1;
@@ -808,7 +1067,60 @@ public:
             }
         }
         wide_slot_len[slot] = pos0 + M;
+        // The snapshots take a SlotView of their own, and two of them would shift the pointers twice: only from here on.
+        wide_prefix::end_chunk(*this, slot, pos0, tokens, M, compute_logits, next);
         return next;
+    }
+
+    // ---- Wave-H1B: serve `WR`, and the checksums of every saved prefix (single sequence and slots).
+    bool supports_wide_prefix_cache() const noexcept { return supports_slot_prefill() && hc_env_slots() == 1 && hc.active(1); }
+    bool restore_wide_slot_prefix(int slot, const int32_t* tokens, int n, int lcp_hint, int& out_restored, int& out_lcp_target) {
+        if (!supports_wide_prefix_cache()) return false;
+        if (json_active()) throw std::invalid_argument("Dense JSON output requires a single sequence");
+        if (slot < 0 || slot >= wide_slots) throw std::out_of_range("Dense wide prefix: slot out of range");
+        if (!tokens || n < 2 || n > slot_ctx || lcp_hint < 0)
+            throw std::invalid_argument("Dense wide prefix: 2..ctx tokens and a hint >= 0 required");
+        validate_input_tokens(tokens, static_cast<size_t>(n));
+        wide_prefix::restore(*this, slot, tokens, n, lcp_hint, host_cache_lcp_enabled(), out_restored, out_lcp_target);
+        return true;
+    }
+    // B70_OTHER_RAM_INTEGRITY=0: snapshots are restored unchecked. B70_RAM_INTEGRITY_STRICT=1: a damaged one is an error, not a miss.
+    const bool hc_ram_integrity_ = env_flag("B70_OTHER_RAM_INTEGRITY", true);
+    const bool hc_ram_strict_ = env_flag("B70_RAM_INTEGRITY_STRICT", false);
+    ram_integrity::HostKvChecksumSidecar hc_sidecar_;   // digests of the snapshots in hc.cache
+    PrefixLcpTracker prefix_lcp_;                       // prompts seen by WR. Survives reset(), as hc.cache does
+    std::array<wide_prefix::SlotState, MAX_WIDE_BATCH> slot_prefix_;   // several slots only
+
+    bool insert_hc_snapshot(HostCacheEntry&& entry, size_t protect = 0) {
+        return hc_ram_integrity_ ? ram_integrity::insert_with_digests(hc_sidecar_, hc.cache, std::move(entry), protect)
+                                 : hc.cache.insert(std::move(entry), protect);
+    }
+    // Every hit passes here before its first byte goes to a card. Null: a miss, or a snapshot that changed in memory and is now gone.
+    const HostCacheEntry* checked_hc_hit(const HostCacheEntry* hit) {
+        if (!hit || !hc_ram_integrity_) return hit;
+        return ram_integrity::hit_is_intact(hc_sidecar_, hc.cache, *hit, "dense", hc_ram_strict_) ? hit : nullptr;
+    }
+    // The hooks of namespace wide_prefix.
+    void on_serial_restore(const HostCacheEntry& entry) noexcept {
+        if (wide_slots > 1) slot_prefix_[0].write(0, entry.tokens.data(), static_cast<int>(entry.tokens.size()));
+    }
+    int slot_rows(int slot) const noexcept { return wide_slot_len[static_cast<size_t>(slot)]; }
+    bool save_slot_rows(int slot, const std::vector<int32_t>& ids, int32_t next_tok, size_t protect) {
+        return hc_glue::save_rows(*this, ids, next_tok, protect, [&](auto&& copy) { with_slot(slot, copy); });
+    }
+    template <class Fn>
+    void with_slot(int slot, Fn&& fn) {
+        const SlotView view(*this, slot, cur_pos);
+        fn();
+    }
+    // Whatever the slot held. If the copy fails, the slot is empty.
+    void load_slot_snapshot(int slot, const HostCacheEntry& entry) {
+        wide_prefix::check_layout(*this, entry);
+        if (slot == 0) clear_serial_state();
+        wide_slot_len[static_cast<size_t>(slot)] = 0;
+        slot_prefix_[static_cast<size_t>(slot)].reset();
+        with_slot(slot, [&] { wide_prefix::copy_to_device(*this, entry); });
+        wide_slot_len[static_cast<size_t>(slot)] = static_cast<int>(entry.tokens.size());
     }
 
     // See other_fork_slot_kv(). There is no sliding window here, so every layer copies all n_pos rows.
@@ -850,11 +1162,15 @@ public:
         // Nothing has changed up to here. A copy that fails leaves the destinations empty.
         for (int i = 0; i < n_dst; ++i) {
             wide_slot_len[dst_slots[i]] = 0;
+            slot_prefix_[static_cast<size_t>(dst_slots[i])].reset();
             if (dst_slots[i] == 0) clear_serial_state();
         }
         hc.invalidate();
         fork_kv::launch(devs[0].q, plan, src_slot, dst_slots, n_dst, ranks[0].d_x);
-        for (int i = 0; i < n_dst; ++i) wide_slot_len[dst_slots[i]] = n_pos;
+        for (int i = 0; i < n_dst; ++i) {
+            wide_slot_len[dst_slots[i]] = n_pos;
+            slot_prefix_[static_cast<size_t>(dst_slots[i])].copy_from(slot_prefix_[static_cast<size_t>(src_slot)], n_pos);
+        }
         return true;
 #else
         (void)src_slot; (void)n_pos; (void)dst_slots; (void)n_dst;
@@ -928,7 +1244,122 @@ public:
 private:
 #if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
     const bool fork_kv_on_ = env_flag("B70_OTHER_FORK_KV", true);   // 0: no fork_kv=1 in @@CAP, and FK is refused
+    const bool park_on_ = env_flag("B70_OTHER_PARK", true);         // 0: park=0 in @@CAP, and PARK is refused
+
+    // The kernels keep growing scratch buffers per queue for the life of the process. A new graph has a new queue, so without this every
+    // PARK would leave some on the card. The queue is drained first; if that fails, kernels may still use them and they stay.
+    static void release_kernel_scratch(sycl::queue& q) noexcept {
+        auto drop = [&](auto& pool, auto free_buffers) {
+            try {
+                const std::lock_guard lock(pool.mu);
+                std::erase_if(pool.entries, [&](const auto& e) {
+                    if (e->q != q) return false;
+                    e->q.wait();
+                    free_buffers(*e);
+                    return true;
+                });
+            } catch (...) {}
+        };
+        drop(xmx_scratch_pool(), [](auto& e) {
+            if (e.p_buf) { auto* p = e.p_buf; e.p_buf = nullptr; sycl::free(p, e.ctx); }
+            if (e.sx_buf) { auto* p = e.sx_buf; e.sx_buf = nullptr; sycl::free(p, e.ctx); }
+            if (e.ks_buf) { auto* p = e.ks_buf; e.ks_buf = nullptr; sycl::free(p, e.ctx); }
+        });
+        drop(moe_scratch_pool(), [](auto& e) {
+            if (e.d_meta) { auto* p = e.d_meta; e.d_meta = nullptr; sycl::free(p, e.ctx); }
+            if (e.d_work) { auto* p = e.d_work; e.d_work = nullptr; sycl::free(p, e.ctx); }
+        });
+    }
 #endif
+    bool parked_ = false;            // park_weights() has run
+    size_t rope_factor_count_ = 0;   // values behind RankState::rope_factors
+
+    // Every weight pointer of one card with its size in bytes, in an order that never changes. A weight that the model does not have is a
+    // null pointer; it is visited as well. W: RankState or ParkedImage::Weights.
+    template <class W, class Fn>
+    static void visit_weights(W& w, const ModelConfig& c, size_t rope_factor_count, Fn&& fn) {
+        const size_t E = static_cast<size_t>(c.n_embd), hd = static_cast<size_t>(c.head_dim);
+        auto matrix = [&](DevWeight& m) { fn(m.ptr, m.nbytes); };
+        auto vec = [&](float*& p, size_t n) { fn(p, n * sizeof(float)); };
+        matrix(w.tok_embd);
+        matrix(w.lm_head);   // tied: the pointer of tok_embd
+        vec(w.output_norm, E);
+        vec(w.rope_factors, rope_factor_count);
+        for (LayerShard& lw : w.layers) {
+            vec(lw.attn_norm, E);
+            vec(lw.ffn_norm, E);
+            for (DevWeight* m : {&lw.wqkv, &lw.wq, &lw.wk, &lw.wv, &lw.wo}) matrix(*m);
+            vec(lw.bq, static_cast<size_t>(c.n_heads) * hd);
+            vec(lw.bk, static_cast<size_t>(c.n_kv_heads) * hd);
+            vec(lw.bv, static_cast<size_t>(c.n_kv_heads) * hd);
+            vec(lw.q_norm, hd);
+            vec(lw.k_norm, hd);
+            for (DevWeight* m : {&lw.wgate, &lw.wup, &lw.wdown, &lw.w_router, &lw.w_gate_exps, &lw.w_up_exps, &lw.w_down_exps}) matrix(*m);
+        }
+    }
+
+    // The K/V of one layer on one card, for every slot.
+    void alloc_layer_kv(int r, LayerShard& lw) {
+        const size_t kv_elems = static_cast<size_t>(wide_slots) * slot_ctx * (static_cast<size_t>(kv_local) * cfg.head_dim);
+        auto& d = devs[static_cast<size_t>(r)];
+        if (!q8_kv) {
+            lw.k_f16 = d.alloc_dev<sycl::half>(kv_elems);
+            lw.v_f16 = d.alloc_dev<sycl::half>(kv_elems);
+        } else {
+            lw.k_q8 = d.alloc_dev<int8_t>(kv_elems);
+            lw.k_sc = d.alloc_dev<sycl::half>(kv_elems / 32);
+            lw.v_q8 = d.alloc_dev<int8_t>(kv_elems);
+            lw.v_sc = d.alloc_dev<sycl::half>(kv_elems / 32);
+        }
+    }
+
+    void alloc_rank_scratch(int r, bool any_fused_qkv, size_t partial_elems, bool request_p2p) {
+        const int q_dim_loc = h_local * cfg.head_dim, kv_dim_loc = kv_local * cfg.head_dim;
+        auto& rk = ranks[r];
+        rk.d_tokens = devs[r].alloc_dev<int32_t>(MAX_PREFILL_CHUNK);
+        rk.d_slots  = devs[r].alloc_dev<int32_t>(MAX_WIDE_BATCH);
+        rk.d_pos    = devs[r].alloc_dev<int32_t>(MAX_WIDE_BATCH);
+        rk.d_x      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+        rk.d_norm   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.n_embd);
+        if (tp > 1) {
+            const size_t alloc_elems = request_p2p ? 2u * partial_elems : partial_elems;
+            auto* buf = devs[r].alloc_dev<float>(alloc_elems);
+            if (request_p2p) rk.p2p_partial.bind(buf, partial_elems);
+            rk.d_partial = request_p2p ? rk.p2p_partial.cur() : buf;
+        }
+        if (any_fused_qkv) rk.d_qkv = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * (q_dim_loc + 2 * kv_dim_loc));
+        rk.d_q      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
+        rk.d_k      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
+        rk.d_v      = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * kv_dim_loc);
+        rk.d_attn   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * q_dim_loc);
+#ifndef B70_XE_LPG
+        if (detail::gqa_splitk_supported_hd(cfg.head_dim))
+            rk.gqa_splitk_ws.reserve(devs[r].q, gqa_splitk_workspace_floats(8, max_ctx, h_local, cfg.head_dim));
+#endif
+        if (has_moe) {
+            rk.d_router_logits = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_count);
+            rk.d_exp_ids       = devs[r].alloc_dev<int32_t>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
+            rk.d_exp_wts       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count);
+            rk.d_moe_act       = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * cfg.expert_used_count * cfg.expert_ff_len);
+        } else {
+            rk.d_gate = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * (2 * ff_local));
+            rk.d_up   = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ff_local);
+            rk.d_act  = devs[r].alloc_dev<float>(static_cast<size_t>(MAX_PREFILL_CHUNK) * ff_local);
+        }
+        if (r == 0) {
+            rk.d_argmax = devs[0].alloc_dev<int32_t>(MAX_WIDE_BATCH);
+            rk.d_logits = devs[0].alloc_dev<float>(std::max<size_t>(kVerifyChunkMax, wide_slots > 1 ? MAX_WIDE_BATCH : 1) * cfg.vocab_size);
+        }
+    }
+
+    void check_free_mem() const {
+        for (const auto& d : devs) {
+            if (d.dev.has(sycl::aspect::ext_intel_free_memory) &&
+                d.effective_free_mem() < (size_t{512} << 20))
+                throw std::runtime_error("Dense: less than 512 MiB free on card " + std::to_string(d.card_idx));
+        }
+    }
+
     // While it lives, the serial path works on one slot at pos: K/V pointers at that slot's rows (kernels capture them at launch).
     // Afterwards the serial sequence is as before, unless it was in slot 0: then prefill_slot_chunk() has dropped it, as W does.
     struct SlotView {
@@ -992,7 +1423,7 @@ private:
         g.hc_after_restore(pos);
         const double h2d_ms = (now_s() - t0) * 1e3;
         a.payload.reset();
-        if (g.hc.active(g.wide_slots)) {
+        if (g.hc.active(g.hc_wide_slots())) {
             try {
                 g.hc.hist.assign(a.tokens.begin(), a.tokens.end());
                 g.hc.hist_ok = true;
@@ -1107,6 +1538,41 @@ private:
                 throw std::invalid_argument("Dense: invalid token ID " + std::to_string(tokens[i]));
     }
 
+    // Whether the CLI can reach WR (other_models_wide_cache_api.hpp). The pack ABI has no hook for it.
+#if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
+    static constexpr bool kWideSlotApi = true;
+#else
+    static constexpr bool kWideSlotApi = false;
+#endif
+    // parse_host_cache_env() turns the cache off for several slots, which most graphs cannot restore. This one can, on one card.
+    int hc_env_slots() const noexcept { return kWideSlotApi && tp == 1 && wide_slots > 1 ? 1 : wide_slots; }
+
+    // The serial path reports to the slot histories and the checksums through these. The CPU tests compile the code around them with a
+    // graph that has neither.
+    template <class G>
+    static void note_slot_rows(G& g, int slot, int pos, const int32_t* tokens, int n) noexcept {
+        if constexpr (requires { g.slot_prefix_; })
+            if (g.wide_slots > 1) g.slot_prefix_[static_cast<size_t>(slot)].write(pos, tokens, n);
+    }
+    template <class G>
+    static void reset_slot_prefix(G& g, int slot) noexcept {
+        if constexpr (requires { g.slot_prefix_; })
+            g.slot_prefix_[static_cast<size_t>(slot)].reset();
+    }
+    template <class G>
+    static void reset_slot_prefixes(G& g) noexcept {
+        if constexpr (requires { g.slot_prefix_; })
+            for (auto& st : g.slot_prefix_) st.reset();
+    }
+    template <class G>
+    static void sync_hc_checks(G& g) {
+        if constexpr (requires { g.hc_sidecar_; }) {
+            if (!g.hc.cache.enabled()) g.hc_sidecar_.clear();
+            else std::fprintf(stderr, "[Dense] ram_integrity=%d strict=%d (checksums of the saved K/V)\n", int(g.hc_ram_integrity_),
+                              int(g.hc_ram_integrity_ && g.hc_ram_strict_));
+        }
+    }
+
     bool has_live_slots() const {
         return std::any_of(wide_slot_len.begin(), wide_slot_len.end(), [](int len) { return len != 0; });
     }
@@ -1190,9 +1656,10 @@ private:
     void commit_tokens(const int32_t* tokens, int n) {
         if (lookup_draft_k_ > 0 && !in_prefill_) lookup_hist_.insert(lookup_hist_.end(), tokens, tokens + n);
         if (ckpt_enabled_ && !in_prefill_) ckpt_hist_.insert(ckpt_hist_.end(), tokens, tokens + n);
+        note_slot_rows(*this, 0, cur_pos, tokens, n);
         cur_pos += n;
         wide_slot_len[0] = cur_pos;
-        hc.on_tokens(wide_slots, tokens, n);
+        hc.on_tokens(hc_env_slots(), tokens, n);
     }
 
 public:
@@ -1271,6 +1738,7 @@ public:
         if (!slots || !pos_arr || !out_next_tokens) throw std::invalid_argument("Dense: null wide batch buffer");
         validate_input_tokens(tokens, B);
         std::array<int, MAX_WIDE_BATCH> next_len{};
+        std::array<int32_t, MAX_WIDE_BATCH> saved_tok{}, saved_slots{}, saved_pos{};
         for (int b = 0; b < B; ++b) {
             const int s = slots[b], pos = pos_arr[b];
             if (s < 0 || s >= wide_slots || pos < 0 || pos >= slot_ctx)
@@ -1279,14 +1747,21 @@ public:
             if (pos != 0 && pos != wide_slot_len[s])
                 throw std::invalid_argument("Dense: noncontiguous wide position");
             next_len[s] = pos + 1;
+            saved_tok[b] = tokens[b];
+            saved_slots[b] = s;
+            saved_pos[b] = pos;
         }
         // Only slot zero shares KV with serial decode. A reset can destroy an old
         // prefix even on dispatch failure, so invalidate it before the first write.
         if (next_len[0]) clear_serial_state();
-        for (int s = 0; s < wide_slots; ++s)
-            if (next_len[s] == 1) wide_slot_len[s] = 0;
+        for (int s = 0; s < wide_slots; ++s) {
+            if (next_len[s] == 1) {
+                wide_slot_len[s] = 0;
+                reset_slot_prefix(*this, s);
+            }
+        }
         const ProfStep step(prof_, devs[0].q, /*is_prefill=*/false, B);
-        run_layers(tokens, slots, pos_arr, B, /*decode=*/true);
+        run_layers(saved_tok.data(), saved_slots.data(), saved_pos.data(), B, /*decode=*/true);
 
         auto& q0 = devs[0].q;
         auto& r0 = ranks[0];
@@ -1309,6 +1784,7 @@ public:
             if (!needs_logits[b]) out_next_tokens[b] = -1;
         for (int s = 0; s < wide_slots; ++s)
             if (next_len[s]) wide_slot_len[s] = next_len[s];
+        for (int b = 0; b < B; ++b) note_slot_rows(*this, saved_slots[b], saved_pos[b], &saved_tok[b], 1);
     }
 
 private:

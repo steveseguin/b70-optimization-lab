@@ -164,6 +164,59 @@ bool other_fork_slot_kv(ModelGraphBase* g, int src_slot, int n_pos, const int* d
     return false;
 }
 
+// ---- Wave-H1B: saved prefixes of single slots behind WR. Not on Xe-LPG, and the pack ABI has no hook for it.
+static_assert(hc_glue::ChecksSnapshots<DenseGraph>, "DenseGraph would restore saved K/V without checking it");
+static_assert(hc_glue::ChecksSnapshots<Gemma4Graph>, "Gemma4Graph would restore saved K/V without checking it");
+bool other_supports_wide_prefix_cache(const ModelGraphBase* g) noexcept {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    if (const auto* dense = dynamic_cast<const DenseGraph*>(g)) return dense->supports_wide_prefix_cache();
+    if (const auto* gemma = dynamic_cast<const Gemma4Graph*>(g)) return gemma->supports_wide_prefix_cache();
+#endif
+    (void)g;
+    return false;
+}
+
+bool other_restore_wide_slot_prefix(ModelGraphBase* g, int slot, const int32_t* tokens, int n, int lcp_hint, int& out_restored,
+                                    int& out_lcp_target) {
+#if !defined(B70_XE_LPG) && !defined(ARCANE_DYNAMIC_PACKS)
+    if (auto* dense = dynamic_cast<DenseGraph*>(g))
+        return dense->restore_wide_slot_prefix(slot, tokens, n, lcp_hint, out_restored, out_lcp_target);
+    if (auto* gemma = dynamic_cast<Gemma4Graph*>(g))
+        return gemma->restore_wide_slot_prefix(slot, tokens, n, lcp_hint, out_restored, out_lcp_target);
+#endif
+    (void)g; (void)slot; (void)tokens; (void)n; (void)lcp_hint; (void)out_restored; (void)out_lcp_target;
+    return false;
+}
+
+// ---- Wave-H1B: PARK and UNPARK of a DenseGraph.
+struct ParkedDenseHandle {
+    DenseGraph::ParkedImage image;
+};
+
+bool other_supports_park(const ModelGraphBase* g) {
+    const auto* dense = dynamic_cast<const DenseGraph*>(g);
+    return dense && dense->supports_park();
+}
+
+bool other_park_dense_weights(ModelGraphBase* g, ParkedDenseHandle** out_handle, size_t* out_bytes) {
+    if (!out_handle || !out_bytes) throw std::invalid_argument("park: null result");
+    auto* dense = dynamic_cast<DenseGraph*>(g);
+    if (!dense || !dense->supports_park()) return false;
+    auto handle = std::make_unique<ParkedDenseHandle>();
+    dense->park_weights(handle->image);
+    *out_bytes = handle->image.anonymous_bytes;
+    *out_handle = handle.release();
+    return true;
+}
+
+std::unique_ptr<ModelGraphBase> other_unpark_dense_graph(ParkedDenseHandle* h, const std::vector<int>& cards, int max_ctx, bool q8_kv,
+                                                         int slots, QualityMode mode) {
+    if (!h) throw std::invalid_argument("unpark: null handle");
+    return std::make_unique<DenseGraph>(h->image, cards, max_ctx, q8_kv, slots, mode);
+}
+
+void other_park_destroy(ParkedDenseHandle* h) noexcept { delete h; }
+
 // ---- Wave-18N (Issue #416): the DenseGraph behind b70_engine's PC save|load (runtime/dense_prefix_ckpt.hpp).
 static_assert(DenseGraph::kCkptFlagEsimdHcUp == pckpt::kFlagEsimdHcUp &&
               DenseGraph::kCkptFlagXebit4Int8 == pckpt::kFlagXebit4Int8 &&

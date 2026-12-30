@@ -60,6 +60,9 @@ from typing import Any, Callable, Mapping
 
 
 _FORCE_NON_SELECT_PIPES = False
+# A Windows supervisor can target a CREATE_NEW_PROCESS_GROUP server with
+# CTRL_BREAK_EVENT. Popen.terminate() skips Python cleanup on that platform.
+_SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT) + ((signal.SIGBREAK,) if os.name == "nt" else ())
 
 
 def _residency() -> Any:
@@ -5490,6 +5493,22 @@ _DONE_FRAME = re.compile(rb"@@DONE(?: [0-9]{1,10} [0-9]+(?:\.[0-9]+)?)?(?: [^\s=
 _MAX_TOKEN_ID = 0x7FFFFFFF
 
 
+_PARK_MS_RE = re.compile(rb"[0-9]+(?:\.[0-9]+)?")
+
+
+def _validated_park_timeout(timeout_s: float) -> float:
+    max_timeout = min(86400.0, threading.TIMEOUT_MAX)
+    if isinstance(timeout_s, bool):
+        raise ValueError(f"PARK/UNPARK timeout_s must be a number, not bool: {timeout_s!r}")
+    try:
+        ok = math.isfinite(timeout_s) and 0 <= timeout_s <= max_timeout
+    except (TypeError, OverflowError):
+        ok = False
+    if not ok:
+        raise ValueError(f"PARK/UNPARK timeout_s must be finite, >= 0 and <= {max_timeout}, got {timeout_s!r}")
+    return float(timeout_s)
+
+
 class EngineWorker:
     recovery_resets = 0
     has_g2 = False
@@ -5499,6 +5518,8 @@ class EngineWorker:
     _sampling_active = False
     supports_json_schema = False
     supports_prefix_ckpt = False
+    _supports_park: bool = False
+    _parked: bool = False
     _json_active = False
     _json_command: bytes | None = None
     broken = False
@@ -5680,6 +5701,8 @@ class EngineWorker:
         self._last_rx_line_at = time.monotonic()
         self.supports_cancel = False
         self.supports_fork_kv = False
+        self._supports_park = False
+        self._parked = False
         self.arch = "llama"
         self.ctx = ctx
         self.has_native_ctx = False
@@ -5725,6 +5748,9 @@ class EngineWorker:
             env=proc_env,
             text=False,
             bufsize=0,
+            # Only the gateway should receive console interrupts. The child
+            # must stay alive to finish queued work and accept its Q command.
+            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
         )
         try:
             assert self.proc.stdin and self.proc.stdout
@@ -5752,6 +5778,7 @@ class EngineWorker:
 
     def _wait_until_ready(self) -> None:
         self.capabilities: dict[str, str] = {}
+        self._supports_park = False
         while True:
             raw_line = self._readline_bytes()
             if not raw_line:
@@ -5765,6 +5792,7 @@ class EngineWorker:
                         self.capabilities[key] = value
                 continue
             if line.startswith("@@READY"):
+                self._supports_park = self.capabilities.get("park") == "1"
                 self.supports_g2 = self.has_g2 = self.capabilities.get("g2") == "1"
                 self.supports_sampling = self.capabilities.get("sampling") == "1"
                 self.supports_wide_sampling = self.capabilities.get("wide_sampling") == "1"
@@ -5819,6 +5847,8 @@ class EngineWorker:
                             self.observed_spec_kind = v or None
                         elif k == "ep_p2p" and v in ("auto", "1", "0", "require"):
                             self.ep_p2p = v
+                        elif k == "park":
+                            self._supports_park = v == "1"
                 # Wave-9D advertised the effective Qwen4 MTP depth before it had a
                 # separate WM capability field. An explicit capability takes precedence.
                 if reported_wide_mtp is None:
@@ -6423,6 +6453,95 @@ class EngineWorker:
         except ValueError as exc:
             raise WorkerError("Malformed checkpoint reply") from exc
         raise WorkerError(f"Checkpoint command failed: {reply.decode('utf-8', errors='replace')}")
+
+    def supports_park(self) -> bool:
+        proc = getattr(self, "proc", None)
+        return bool(
+            getattr(self, "_supports_park", False)
+            and getattr(self, "ready", False)
+            and not getattr(self, "broken", False)
+            and not getattr(self, "_retired", False)
+            and not getattr(self, "_parked", False)
+            and proc is not None
+            and proc.poll() is None
+        )
+
+    def _park_rpc(self, command: bytes, tag: bytes, nfields: int, timeout_s: float) -> tuple[int, float]:
+        """One bounded PARK/UNPARK transaction under self.lock. All pipe I/O shares one deadline."""
+        budget = _validated_park_timeout(timeout_s)
+        deadline = time.monotonic() + budget
+        label = command.strip().decode("ascii", errors="replace")
+        if not self.lock.acquire(timeout=budget):
+            raise TimeoutError(f"b70_engine {label} timed out waiting for worker lock")
+        prev_drain = self._drain_deadline
+        prev_reply = self._reply_deadline
+        self._drain_deadline = deadline
+        self._reply_deadline = None
+        try:
+            if tag == b"@@PARKOK":
+                if self._parked:
+                    raise RuntimeError("b70_engine PARK rejected: worker is already parked")
+                if not self.ready or self.broken or self._retired:
+                    raise RuntimeError("b70_engine PARK rejected: worker is not ready")
+            elif not self._parked:
+                raise RuntimeError("b70_engine UNPARK rejected: worker is not parked")
+            elif self.broken or self._retired:
+                raise RuntimeError("b70_engine UNPARK rejected: worker is not ready")
+            if time.monotonic() >= deadline:
+                # Nothing was written yet: the worker's pipe is still clean and in sync.
+                raise TimeoutError(f"b70_engine {label} timed out before writing command")
+            try:
+                self._write_all(command)
+                raw = self._readline_bytes()
+                if not isinstance(raw, bytes) or not raw:
+                    raise self._pipe_error(f"b70_engine {label} stdout closed")
+                if not raw.endswith(b"\n"):
+                    raise self._pipe_error(f"Unterminated {label} reply: {raw!r}")
+                reply = raw[:-1]
+                if reply.startswith(b"@@ERR"):
+                    raise RuntimeError(f"b70_engine {label} failed: {reply.decode('utf-8', errors='replace')}")
+                fields = reply.split(b" ")
+                if any(not f for f in fields) or fields[0] != tag or len(fields) != nfields:
+                    raise self._pipe_error(f"Malformed {label} reply: {reply!r}")
+                try:
+                    if tag == b"@@PARKOK":
+                        if not fields[1].isdigit() or int(fields[1]) <= 0 or not _PARK_MS_RE.fullmatch(fields[2]):
+                            raise ValueError("bad park numbers")
+                        nbytes, ms = int(fields[1]), float(fields[2])
+                    else:
+                        if not _PARK_MS_RE.fullmatch(fields[1]):
+                            raise ValueError("bad unpark ms")
+                        nbytes, ms = 0, float(fields[1])
+                    ok = math.isfinite(ms) and ms >= 0.0
+                except (ValueError, OverflowError):
+                    raise self._pipe_error(f"Malformed {label} numbers: {reply!r}") from None
+                if not ok:
+                    raise self._pipe_error(f"Malformed {label} values: {reply!r}")
+                if not self.broken and not self._retired:
+                    if tag == b"@@PARKOK":
+                        self._parked = True
+                        self.ready = False
+                    else:
+                        self._parked = False
+                        self.ready = True
+                return nbytes, ms
+            except TimeoutError as exc:
+                raise self._pipe_error(f"b70_engine {label} timed out: {exc}") from exc
+            except EOFError as exc:
+                raise self._pipe_error(f"b70_engine {label} closed stdout: {exc}") from exc
+        finally:
+            self._drain_deadline = prev_drain
+            self._reply_deadline = prev_reply
+            self.lock.release()
+
+    def park(self, timeout_s: float = 30.0) -> tuple[int, float]:
+        """Copy GPU weights into anonymous host RAM and release VRAM. Returns (bytes, ms)."""
+        return self._park_rpc(b"PARK\n", b"@@PARKOK", 3, _validated_park_timeout(timeout_s))
+
+    def unpark(self, timeout_s: float = 30.0) -> float:
+        """Restore weights from anonymous host RAM without disk I/O. Returns elapsed ms."""
+        _, ms = self._park_rpc(b"UNPARK\n", b"@@UNPARKOK", 2, _validated_park_timeout(timeout_s))
+        return ms
 
     def reset(self) -> None:
         """Clear all sequences and restore unconstrained greedy decoding for wide slots.
@@ -8638,6 +8757,8 @@ class ReplicaPool:
             raise ValueError("ReplicaPool requires at least one replica")
         self.replicas = replicas
         self.lock = threading.Lock()
+        self._parking = False
+        self.last_unpark_was_retired: bool | None = None
 
     @property
     def primary(self) -> ReplicaWorker:
@@ -8712,6 +8833,8 @@ class ReplicaPool:
             return load, -match, r.requests_total - int(r is current), r.index
 
         with self.lock:
+            if getattr(self, "_parking", False):
+                raise WorkerUnavailable("ReplicaPool is parking or unparking")
             chosen = min(
                 (r for r in self.replicas if self._usable(r)),
                 key=rank,
@@ -8779,6 +8902,100 @@ class ReplicaPool:
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
         }
+
+    def _replica_supports_park(self, replica: ReplicaWorker) -> bool:
+        engine = replica.engine
+        if self._retired(replica) or getattr(engine, "broken", False):
+            return False
+        attr = getattr(engine, "supports_park", None)
+        try:
+            return bool(attr() if callable(attr) else attr)
+        except Exception:
+            return False
+
+    def supports_park(self) -> bool:
+        with self.lock:
+            if not self.replicas or getattr(self, "_parking", False):
+                return False
+            return all(self._replica_supports_park(r) for r in self.replicas)
+
+    def park(self, timeout_s: float = 30.0) -> tuple[int, float]:
+        """Park every idle live worker into warm RAM. Rejects a pool with in-flight work."""
+        budget = _validated_park_timeout(timeout_s)
+        deadline = time.monotonic() + budget
+        with self.lock:
+            if getattr(self, "_parking", False):
+                raise RuntimeError("ReplicaPool park/unpark already in progress")
+            if any(r.in_flight > 0 for r in self.replicas):
+                raise RuntimeError("cannot park a busy ReplicaPool with in-flight work")
+            if not self.replicas or not all(self._replica_supports_park(r) for r in self.replicas):
+                raise RuntimeError("ReplicaPool workers do not support PARK")
+            self._parking = True
+        total_bytes, total_ms = 0, 0.0
+        try:
+            for r in self.replicas:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise RuntimeError("ReplicaPool PARK timed out")
+                nbytes, ms = r.engine.park(timeout_s=remaining)
+                total_bytes += int(nbytes)
+                total_ms += float(ms)
+            return total_bytes, total_ms
+        except BaseException as exc:
+            # A half-parked pool splits state between VRAM and host RAM: close it best-effort.
+            try:
+                self.close()
+            except BaseException as close_exc:
+                print(f"[universal_server] ERROR closing ReplicaPool after PARK failure: {close_exc}",
+                      file=sys.stderr, flush=True)
+            if isinstance(exc, Exception):
+                raise RuntimeError(f"ReplicaPool PARK failed: {exc}") from exc
+            raise
+        finally:
+            with self.lock:
+                self._parking = False
+
+    def unpark(self, timeout_s: float = 30.0) -> float:
+        """Unpark every non-retired worker back to VRAM. Returns total elapsed ms."""
+        budget = _validated_park_timeout(timeout_s)
+        deadline = time.monotonic() + budget
+        with self.lock:
+            if getattr(self, "_parking", False):
+                raise RuntimeError("ReplicaPool park/unpark already in progress")
+            if any(r.in_flight > 0 for r in self.replicas):
+                raise RuntimeError("cannot unpark a busy ReplicaPool with in-flight work")
+            live = [r for r in self.replicas if not self._retired(r)]
+            if not live:
+                raise RuntimeError("ReplicaPool has no live workers to unpark")
+            if len(live) != len(self.replicas):
+                retired_count = len(self.replicas) - len(live)
+                raise RuntimeError(
+                    f"ReplicaPool cannot unpark: {retired_count} of {len(self.replicas)} replicas are retired")
+            self.last_unpark_was_retired = None
+            self._parking = True
+        total_ms = 0.0
+        try:
+            for r in live:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise RuntimeError("ReplicaPool UNPARK timed out")
+                total_ms += float(r.engine.unpark(timeout_s=remaining))
+            self.last_unpark_was_retired = None
+            return total_ms
+        except BaseException as exc:
+            was_retired = self.all_retired()
+            self.last_unpark_was_retired = was_retired
+            try:
+                self.close()
+            except BaseException as close_exc:
+                print(f"[universal_server] ERROR closing ReplicaPool after UNPARK failure: {close_exc}",
+                      file=sys.stderr, flush=True)
+            if isinstance(exc, Exception):
+                raise RuntimeError(f"ReplicaPool UNPARK failed: {exc}") from exc
+            raise
+        finally:
+            with self.lock:
+                self._parking = False
 
     def close(self) -> None:
         for r in self.replicas:
@@ -10969,7 +11186,7 @@ class _RealtimeTurn:
         return self.replica.engine.send_cancel(timeout=min(timeout, 0.05), tx_id=tx_id)
 
     def prompt(self, messages: list[dict]) -> tuple[list[int], list[int], list[str], dict[int, str], Any]:
-        """(prompt IDs, stop IDs, stop strings, marker IDs, output splitter), formatted as _post does it.
+        """(prompt IDs, stop IDs, stop strings, marker IDs, output splitter) for a voice turn.
 
         Thinking is off, or at its minimum where the model always thinks: nobody hears it, it only delays the answer.
         """
@@ -10991,6 +11208,26 @@ class _RealtimeTurn:
             else:
                 segs, stop_strs, in_think = format_chat_segments(arch, messages, self.model_name,
                                                                  qwen35_chat_framing=framing or "preserve")
+                # Only hybrid Qwen3 checkpoints declare this switch. Match the actual generation
+                # branch, not a model name or a mention of <think> in the history renderer.
+                if (arch == "qwen3" and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
+                        and (self.chat_template or "").replace("\r\n", "\n").rstrip().endswith(
+                            "{%- if add_generation_prompt %}\n"
+                            "    {{- '<|im_start|>assistant\\n' }}\n"
+                            "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+                            "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+                            "    {%- endif %}\n"
+                            "{%- endif %}")):
+                    # Replay the same empty marker after prior role headers. Otherwise the next
+                    # KP misses even the system prefix. Never splice markup into user content.
+                    header = [("<|im_start|>", True), ("assistant\n", False)]
+                    empty = [("<think>", True), ("\n\n", False), ("</think>", True), ("\n\n", False)]
+                    replay = []
+                    for i, seg in enumerate(segs):
+                        replay.append(seg)
+                        if i and segs[i-1:i+1] == header:
+                            replay.extend(empty)
+                    segs = replay
             prompt_ids, stop_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing), []
         if eng.eos_id >= 0:
             stop_ids = [*stop_ids, eng.eos_id]
@@ -14104,6 +14341,35 @@ def _studio_spawn_fn(args: argparse.Namespace, stop: threading.Event) -> Callabl
     return spawn
 
 
+def _windows_mem_available_mib() -> int:
+    """Available physical memory for Studio admission, excluding the page file."""
+    import ctypes
+
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total_phys", ctypes.c_uint64), ("avail_phys", ctypes.c_uint64),
+                    ("other", ctypes.c_uint64 * 5)]
+
+    status = MemoryStatusEx()
+    status.length = ctypes.sizeof(status)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not kernel.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return status.avail_phys // (1024 * 1024)
+
+
+def _studio_registry_memory_kwargs() -> dict[str, Any]:
+    """Memory probe kwargs for a Studio ModelRegistry (host RAM on Windows, xpu-smi VRAM where present)."""
+    memory: dict[str, Any] = (
+        {"mem_available_mib_fn": _windows_mem_available_mib} if os.name == "nt" else {}
+    )
+    if os.name != "nt":
+        vram_probe = _residency().default_vram_free_mib_fn()
+        if vram_probe is not None:
+            memory["vram_free_mib_fn"] = vram_probe
+    return memory
+
+
 def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio: Any,
                   access: dict[str, Any]) -> int:
     """main() for --studio-config: a ModelRegistry instead of one ReplicaPool."""
@@ -14140,7 +14406,7 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
             if srv is not None:
                 threading.Thread(target=srv.shutdown, daemon=True).start()
 
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig in _SHUTDOWN_SIGNALS:
             try:
                 previous = signal.signal(sig, _sig)
             except ValueError as exc:  # An embedded caller outside the main thread.
@@ -14148,7 +14414,8 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
                 break
             resources.callback(signal.signal, sig, previous)
 
-        registry = residency.ModelRegistry(studio, _studio_spawn_fn(args, stop))
+        registry = residency.ModelRegistry(studio, _studio_spawn_fn(args, stop),
+                                           **_studio_registry_memory_kwargs())
         _register_close(resources, "model registry", registry.close)
         audio_helper = tts_helper = None
         if args.audio_helper:
@@ -14394,7 +14661,7 @@ def main(argv: list[str] | None = None) -> int:
                 threading.Thread(target=srv.shutdown, daemon=True).start()
 
         def install_signals():
-            for sig in (signal.SIGTERM, signal.SIGINT):
+            for sig in _SHUTDOWN_SIGNALS:
                 previous = signal.signal(sig, _sig)
                 resources.callback(signal.signal, sig, previous)
 

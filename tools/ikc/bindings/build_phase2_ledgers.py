@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 
@@ -33,6 +34,8 @@ DEFAULT_CONSUMERS = "results/ikc-direct-consumers-phase2-v0.json"
 DEFAULT_ROSTER = "spec/ikc/roster_12_families_v0.json"
 DEFAULT_KERNEL_DIR = "arcane/include/kernels"
 DEFAULT_OUTPUT = "results/ikc-ledgers-phase2-v1.json"
+DEFAULT_OUTPUT_V2 = "results/ikc-ledgers-phase2-v2.json"
+LEDGER_V2_SCHEMA = "ikc-ledgers-phase2-v2"
 
 _RE_NUM = r"([0-9]+(?:\.[0-9]+)?)"
 _BASELINE_SOURCE = "spec/ikc/baselines_phase0c_v0.json"
@@ -318,7 +321,7 @@ def _contracted_bucket_ok(
     """Return (ok, manifest) for G1 contracted credit (fail closed on every field)."""
     if not isinstance(bucket, dict):
         return False, {}
-    if not _num(bucket.get("ms_step")) or bucket["ms_step"] < 0:
+    if not _finite_num(bucket.get("ms_step")) or bucket["ms_step"] < 0:
         return False, {}
     # Missing measured defaults to False (fail closed).
     if bucket.get("measured") is not True:
@@ -437,7 +440,7 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
     if isinstance(manifest_map, list):
         manifest_map = {m["name"]: m for m in manifest_map if isinstance(m, dict) and isinstance(m.get("name"), str)}
     t_total = row.get("t_total_dev_ms_step")
-    if not _num(t_total) or t_total <= 0:
+    if not _finite_pos(t_total):
         return None, None
 
     raw_buckets = row.get("g2_buckets")
@@ -468,12 +471,17 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
     return s_contracted, s_g2
 
 
-def _phase2_gap_reason(row: dict, ledger_kind: str, s_g2) -> str | None:
+def _phase2_gap_reason(row: dict, ledger_kind: str, s_g2, v2: bool = False) -> str | None:
     reasons = []
     fam = row.get("family")
     t_total = row.get("t_total_dev_ms_step")
-    t_missing = not _num(t_total) or t_total <= 0
-    if t_missing:
+    t_missing = not _num(t_total) or not math.isfinite(t_total) or t_total <= 0
+    if fam == "nemochonk" and v2:
+        reasons.append(
+            "nemochonk waiver host_ram_unavailable_on_6card_lab preserved (15 GiB host RAM cannot hold host-RAM expert offload; "
+            "pinned Wave-NC7 receipt results/nemochonk-1x-wave7.md on steve-b70s)"
+        )
+    elif t_missing:
         t_status = row.get("t_total_dev_status") or "unmeasured"
         if fam == "inkling2":
             reasons.append("inkling2 speculative decode/prefill/draft spans are mixed; split decode, prefill and draft t_total_dev_ms_step unmeasured (Wave-73D2; baseline status " + t_status + ")")
@@ -487,9 +495,9 @@ def _phase2_gap_reason(row: dict, ledger_kind: str, s_g2) -> str | None:
             reasons.append("t_total_dev_ms_step missing (baseline status " + t_status + ")")
         if ledger_kind == "optin" and fam == "deepseek41":
             reasons.append("deepseek41 Opt-In device span also unmeasured (Wave-73D2)")
-    if ledger_kind == "optin" and fam in ("dense", "mla_moe"):
+    if ledger_kind == "optin" and fam in ("dense", "mla_moe") and not (v2 and not t_missing):
         reasons.append(fam + " Opt-In arm GraphProf device spans unmeasured (Wave-73A GraphProf covered Lossless arm only; Wave-73D2 Opt-In GraphProf)")
-    if ledger_kind == "optin" and fam in ("ltx25", "minimax_h3"):
+    if ledger_kind == "optin" and fam in ("ltx25", "minimax_h3") and not (v2 and not t_missing):
         reasons.append(fam + " Opt-In VAE/DiT device spans also missing (Wave-73D2)")
     if s_g2 is None:
         if fam in ("dense", "mla_moe") and ledger_kind == "lossless" and not t_missing:
@@ -598,6 +606,654 @@ def build_phase2_gaps() -> list[dict]:
     ]
 
 
+def _is_rc0(v) -> bool:
+    return type(v) is int and v == 0
+
+
+def _finite_pos(v) -> bool:
+    if not _num(v):
+        return False
+    try:
+        return math.isfinite(v) and v > 0
+    except (OverflowError, ValueError, TypeError):
+        return False
+
+
+def _finite_num(v) -> bool:
+    if not _num(v):
+        return False
+    try:
+        return math.isfinite(v)
+    except (OverflowError, ValueError, TypeError):
+        return False
+
+
+def _norm_ledger_kind(val) -> str | None:
+    if val in ("lossless", "lossless_ledger"):
+        return "lossless"
+    if val in ("optin", "optin_ledger"):
+        return "optin"
+    return None
+
+
+def _quality_token(q) -> str | None:
+    if not isinstance(q, str):
+        return None
+    parts = q.split()
+    return parts[0] if parts else None
+
+
+def _base_mode_tokens(base_row: dict) -> set[str]:
+    return {m.strip().lower() for m in _token_values(str(base_row.get("flags") or ""), "mode") if m.strip()}
+
+
+def _phase2d2_incomplete_bad(obj: dict) -> bool:
+    if not isinstance(obj, dict) or "incomplete_steps" not in obj:
+        return False
+    v = obj["incomplete_steps"]
+    return not (type(v) is int and v == 0)
+
+
+def _has_bad_incomplete_steps(x) -> bool:
+    """Iteratively find nonzero or non-int/bool/None incomplete_steps anywhere in nested dicts/lists."""
+    stack = [x]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if _phase2d2_incomplete_bad(cur):
+                return True
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return False
+
+
+def _breakdown_ok(b) -> bool:
+    if b is None:
+        return True
+    if not isinstance(b, dict):
+        return False
+    stack = [b]
+    while stack:
+        x = stack.pop()
+        if x is None or isinstance(x, (bool, str)):
+            continue
+        if isinstance(x, (int, float)):
+            if not _finite_num(x):
+                return False
+        elif isinstance(x, dict):
+            if "g2_buckets" in x or _phase2d2_incomplete_bad(x):
+                return False
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x)
+        else:
+            return False
+    return True
+
+
+def _video_switches_ok(entry: dict, runs: tuple, ledger_kind: str, base_row: dict) -> bool:
+    """Per-run observed switches on BOTH prof0 and prof1 must match pinned arm (no top-level/flag fallback)."""
+    fam = str(base_row.get("family") or "")
+    flags_tokens = set(str(base_row.get("flags") or "").split())
+    switches = entry.get("switches") if isinstance(entry.get("switches"), dict) else {}
+    run_list = [r for r in runs if isinstance(r, dict)]
+    if len(run_list) != 2:
+        return False
+
+    if fam == "ltx25":
+        expected = False if ledger_kind == "lossless" else True
+        base_flag = "--no-256grf" if expected is False else "--256grf"
+        other_flag = "--256grf" if expected is False else "--no-256grf"
+        if base_flag not in flags_tokens or other_flag in flags_tokens:
+            return False
+        # Top-level / switches fields are checked for contradiction only, never as a substitute.
+        for src in (entry, switches):
+            for key in ("use_l0_256grf_gemm", "use_256grf"):
+                if key in src and (type(src[key]) is not bool or src[key] is not expected):
+                    return False
+        for run in run_list:
+            found = False
+            for key in ("use_l0_256grf_gemm", "use_256grf"):
+                if key in run:
+                    if type(run[key]) is not bool or run[key] is not expected:
+                        return False
+                    found = True
+            if not found:
+                return False
+        return True
+
+    if fam == "minimax_h3":
+        has_bf16 = "--vae-bf16" in flags_tokens
+        if ledger_kind == "lossless" and has_bf16:
+            return False
+        if ledger_kind == "optin" and not has_bf16:
+            return False
+        expected = has_bf16
+        for src in (entry, switches):
+            if "vae_bf16" in src and (type(src["vae_bf16"]) is not bool or src["vae_bf16"] is not expected):
+                return False
+        for run in run_list:
+            if "vae_bf16" not in run or type(run["vae_bf16"]) is not bool or run["vae_bf16"] is not expected:
+                return False
+        return True
+
+    return True
+
+
+def _phase2d2_pick(entry: dict, runs: tuple, key: str):
+    if key in entry:
+        return entry[key]
+    for run in runs:
+        if isinstance(run, dict) and key in run:
+            return run[key]
+    return None
+
+
+def _phase2d2_kv_ok(kv, ledger_kind: str, base_row: dict) -> bool:
+    modality = base_row.get("modality", "llm")
+    if modality == "video":
+        return kv is None
+    base_kv = base_row.get("kv")
+    return isinstance(kv, str) and bool(kv.strip()) and isinstance(base_kv, str) and kv == base_kv
+
+
+def _phase2d2_mode_ok(mode, ledger_kind: str, base_row: dict) -> bool:
+    if not isinstance(mode, str) or not mode.strip():
+        return False
+    m = mode.strip().lower()
+    if base_row.get("modality", "llm") == "video":
+        fam = str(base_row.get("family") or "")
+        if fam == "ltx25":
+            return m in (("exact", "lossless") if ledger_kind == "lossless" else ("exact", "optin"))
+        if fam == "minimax_h3":
+            return m in (("exact", "lossless") if ledger_kind == "lossless" else ("lossy", "optin"))
+    base_modes = _base_mode_tokens(base_row)
+    if not base_modes:
+        return False
+    if ledger_kind == "lossless":
+        return m == "lossless" and m in base_modes
+    return m in base_modes
+
+
+def validate_phase2d2_record(entry: dict, ledger_kind: str, base_row: dict) -> tuple[bool, str | None]:
+    """Fail-closed validation of one Phase 2D2 measurement record for `ledger_kind` against its baseline row.
+
+    Returns (True, None) only when every check passes; otherwise (False, reason). Never raises on bad field types.
+    """
+    try:
+        if not isinstance(entry, dict):
+            return False, "measurement entry is not a JSON object"
+        if ledger_kind not in ("lossless", "optin"):
+            return False, f"invalid ledger kind {ledger_kind!r}"
+        if not isinstance(base_row, dict):
+            return False, "missing target baseline row"
+        if ledger_kind == "lossless" and _quality_token(base_row.get("quality_class")) != "EXACT":
+            return False, "target lossless baseline row is not EXACT"
+
+        modality = base_row.get("modality", "llm")
+        fam = str(base_row.get("family") or "")
+        if "family" in entry and entry["family"] != base_row.get("family"):
+            return False, f"entry family {entry.get('family')!r} disagrees with target {base_row.get('family')!r}"
+        if "ledger" in entry and _norm_ledger_kind(entry["ledger"]) != ledger_kind:
+            return False, f"entry ledger {entry.get('ledger')!r} does not match {ledger_kind}"
+
+        prof0 = entry.get("prof0")
+        prof1 = entry.get("prof1")
+        if not isinstance(prof0, dict) or not isinstance(prof1, dict):
+            return False, "both prof0 and prof1 run objects are required"
+        runs = (prof1, prof0)
+        for name, run in (("prof0", prof0), ("prof1", prof1)):
+            if not _is_rc0(run.get("rc")):
+                return False, f"{name} rc={run.get('rc')!r} != 0"
+            for fk in ("journal_new_faults", "new_gpu_faults", "journal_new_errors"):
+                if not _is_rc0(run.get(fk)):
+                    return False, f"{name} {fk}={run.get(fk)!r} missing/non-int/bool/nonzero"
+            if run.get("journal_available") is not True:
+                return False, f"{name} journal_available is not True"
+            if run.get("aborted_fast_fail"):
+                return False, f"{name} aborted_fast_fail is set"
+            if _phase2d2_incomplete_bad(run):
+                return False, f"{name} has nonzero/invalid incomplete_steps"
+        if not _is_rc0(prof0.get("prof_lines")) and ("prof_lines" in prof0):
+            return False, f"prof0 prof_lines={prof0.get('prof_lines')!r} != 0"
+        if isinstance(prof0.get("prof_parsed"), dict) and prof0["prof_parsed"]:
+            return False, "prof0 contains B70_PROF profiler lines (B70_PROF=0 contamination)"
+        if "rc" in entry and not _is_rc0(entry["rc"]):
+            return False, f"record rc={entry.get('rc')!r} != 0"
+        if _phase2d2_incomplete_bad(entry) or _has_bad_incomplete_steps(entry):
+            return False, "record has nonzero/invalid incomplete_steps (nested checked)"
+
+        # Per-run observed mode required on BOTH prof0 and prof1 (never top-level/expected fallback).
+        for name, run in (("prof1", prof1), ("prof0", prof0)):
+            if "mode" not in run or not _phase2d2_mode_ok(run.get("mode"), ledger_kind, base_row):
+                return False, f"{name} observed mode {run.get('mode')!r} missing or does not match target {ledger_kind} ledger"
+        mode = prof1.get("mode")
+        if prof0["mode"].strip().lower() != str(mode).strip().lower():
+            return False, f"prof0 mode {prof0['mode']!r} disagrees with prof1 mode {prof1.get('mode')!r}"
+        for name, run in (("entry", entry), ("prof1", prof1), ("prof0", prof0)):
+            if name == "entry" and "mode" not in run:
+                continue
+            if "mode" in run and not _phase2d2_mode_ok(run["mode"], ledger_kind, base_row):
+                return False, f"{name} mode={run['mode']!r} does not match target {ledger_kind} ledger"
+            if isinstance(run.get("mode"), str) and run["mode"].strip().lower() != str(mode).strip().lower():
+                return False, f"{name} mode={run['mode']!r} disagrees with observed run mode {mode!r}"
+            for nkey in ("numerics_mode",):
+                if nkey in run and run[nkey] is not None:
+                    nm = run[nkey]
+                    if not isinstance(nm, str) or not nm.strip():
+                        return False, f"{name} {nkey}={nm!r} invalid"
+                    ml = nm.strip().lower()
+                    ok_nm = (ml in ("lossless", "exact")) if ledger_kind == "lossless" else (ml == str(mode).strip().lower() or ml in _base_mode_tokens(base_row))
+                    if not ok_nm:
+                        return False, f"{name} {nkey}={nm!r} does not match {ledger_kind} mode {mode!r}"
+
+        pinned_qtok = _quality_token(base_row.get("quality_class")) or ("EXACT" if ledger_kind == "lossless" else None)
+        for name, obj in (("entry", entry), ("prof1", prof1), ("prof0", prof0)):
+            if "quality_class" in obj:
+                qt = _quality_token(obj["quality_class"])
+                if qt is None or (pinned_qtok is not None and qt != pinned_qtok):
+                    return False, f"{name} quality_class {obj['quality_class']!r} does not match pinned {pinned_qtok!r}"
+
+        # Per-run observed kv required on BOTH prof0 and prof1 for LLMs (never top-level fallback).
+        kv = prof1.get("kv")
+        for name, run in (("prof1", prof1), ("prof0", prof0)):
+            if modality == "video":
+                if "kv" in run and run["kv"] is not None:
+                    return False, f"{name} video kv must be None, got {run['kv']!r}"
+            elif not _phase2d2_kv_ok(run.get("kv"), ledger_kind, base_row):
+                return False, f"{name} kv {run.get('kv')!r} does not match pinned LLM kv {base_row.get('kv')!r}"
+        if "kv" in entry:
+            if modality == "video":
+                if entry["kv"] is not None:
+                    return False, f"entry video kv must be None, got {entry['kv']!r}"
+            elif not _phase2d2_kv_ok(entry["kv"], ledger_kind, base_row):
+                return False, f"entry kv {entry['kv']!r} does not match pinned LLM kv {base_row.get('kv')!r}"
+
+        if ledger_kind == "lossless" and modality != "video":
+            exp_sha = base_row.get("tokens_sha256")
+            if not isinstance(exp_sha, str) or not exp_sha.strip():
+                return False, "lossless LLM baseline tokens_sha256 missing"
+            top_sha = entry.get("tokens_sha256")
+            if not isinstance(top_sha, str) or not top_sha or top_sha != exp_sha:
+                return False, "top-level tokens_sha256 missing or does not match Phase 0c baseline"
+            for name, run in (("prof0", prof0), ("prof1", prof1)):
+                sha = run.get("tokens_sha256")
+                if not isinstance(sha, str) or not sha or sha != exp_sha:
+                    return False, f"{name} tokens_sha256 does not match Phase 0c baseline"
+
+        # Every supplied t_total_dev_ms_step is validated; denominator NEVER falls back to prof0.
+        for name, obj in (("entry", entry), ("prof1", prof1), ("prof0", prof0)):
+            if "t_total_dev_ms_step" in obj and not _finite_pos(obj["t_total_dev_ms_step"]):
+                return False, f"{name} t_total_dev_ms_step {obj['t_total_dev_ms_step']!r} is not finite positive"
+        t_total = entry["t_total_dev_ms_step"] if "t_total_dev_ms_step" in entry else prof1.get("t_total_dev_ms_step")
+        if not _finite_pos(t_total):
+            return False, f"t_total_dev_ms_step {t_total!r} missing/invalid on entry and prof1 (prof0 never used)"
+
+        b = entry.get("dev_prof_breakdown")
+        if not _breakdown_ok(b):
+            return False, "dev_prof_breakdown contains invalid/nonfinite numbers or g2_buckets"
+        if _phase2d2_incomplete_bad(b or {}):
+            return False, "dev_prof_breakdown has nonzero/invalid incomplete_steps"
+
+        if modality == "video":
+            if not _video_switches_ok(entry, runs, ledger_kind, base_row):
+                return False, f"video switches do not match pinned {fam} {ledger_kind} arm"
+            if not isinstance(b, dict) or not _finite_pos(b.get("video_vae_ms")) or not _finite_pos(b.get("dit_dev_ms_step")):
+                return False, "video measurement requires finite positive DiT and Video VAE device spans"
+            for dk in ("dit_dev_ms_total", "audio_vae_ms"):
+                if dk in b and b[dk] is not None and not _finite_pos(b[dk]):
+                    return False, f"video breakdown {dk}={b[dk]!r} invalid/nonpositive"
+            for subkey in ("video_vae_stages_ms", "op_buckets_ms_step"):
+                sub = b.get(subkey)
+                if sub is not None:
+                    if not isinstance(sub, dict):
+                        return False, f"video breakdown {subkey} is not a dict"
+                    for sk, sv in sub.items():
+                        if sv is not None and not _finite_pos(sv):
+                            return False, f"video breakdown {subkey}.{sk}={sv!r} not finite positive"
+            oh0 = prof0.get("output_hashes")
+            oh1 = prof1.get("output_hashes")
+            for name, run in (("prof1", prof1), ("prof0", prof0)):
+                if run.get("receipt_ok") is not True:
+                    return False, f"{name} receipt ok is not True"
+                oh = run.get("output_hashes")
+                if not isinstance(oh, dict) or not oh or not all(isinstance(v, str) and bool(v.strip()) for v in oh.values()):
+                    return False, f"{name} output_hashes missing/empty/invalid"
+            if oh0 != oh1:
+                return False, "prof0 and prof1 output_hashes do not match"
+        return True, None
+    except (TypeError, ValueError, KeyError, IndexError, OverflowError) as exc:
+        return False, f"validation exception {type(exc).__name__}: {exc}"
+
+
+def _iter_phase2d2_records(data: dict) -> list[tuple[str, str | None, dict]]:
+    """Normalize supported Phase 2D2 JSON layouts into (family, ledger_kind_or_None, entry) tuples.
+
+    `ledger_kind` is None when no valid exact ledger identity exists (never guessed by trying both ledgers).
+    """
+    out: list[tuple[str, str | None, dict]] = []
+    if not isinstance(data, dict):
+        return out
+
+    def resolve_lkind(slot_lkind: str | None, entry: dict) -> str | None:
+        lk = slot_lkind if slot_lkind in ("lossless", "optin") else None
+        if "ledger" in entry:
+            norm = _norm_ledger_kind(entry["ledger"])
+            if norm is None or (lk is not None and norm != lk):
+                return None
+            lk = norm
+        if "family" in entry and not isinstance(entry["family"], str):
+            return None
+        return lk
+
+    def collect_fam_map(fmap: dict) -> None:
+        for fam, fval in fmap.items():
+            if not isinstance(fam, str) or not isinstance(fval, dict):
+                continue
+            matched_arm = False
+            for akey, lkind in (("lossless", "lossless"), ("lossless_ledger", "lossless"), ("optin", "optin"), ("optin_ledger", "optin")):
+                if isinstance(fval.get(akey), dict):
+                    entry = fval[akey]
+                    out.append((fam, resolve_lkind(lkind, entry), entry))
+                    matched_arm = True
+            if not matched_arm and any(k in fval for k in ("t_total_dev_ms_step", "prof1", "prof0", "ledger")):
+                out.append((fam, resolve_lkind(None, fval), fval))
+
+    fams = data.get("families")
+    if isinstance(fams, dict):
+        collect_fam_map(fams)
+    reserved = {
+        "schema", "wave", "part", "started_at", "finished_at", "updated_at", "config", "summary",
+        "family_preflights", "preflight", "families", "measurements", "skipped", "failures",
+    }
+    for fam, fval in data.items():
+        if isinstance(fam, str) and fam not in reserved and isinstance(fval, dict):
+            if any(isinstance(fval.get(k), dict) for k in ("lossless", "lossless_ledger", "optin", "optin_ledger")):
+                collect_fam_map({fam: fval})
+    meas = data.get("measurements")
+    if isinstance(meas, list):
+        for rec in meas:
+            if isinstance(rec, dict) and isinstance(rec.get("family"), str):
+                out.append((rec["family"], resolve_lkind(None, rec), rec))
+    for key, lkind in (("lossless", "lossless"), ("lossless_ledger", "lossless"), ("optin", "optin"), ("optin_ledger", "optin")):
+        section = data.get(key)
+        if isinstance(section, dict):
+            for fam, entry in section.items():
+                if isinstance(fam, str) and isinstance(entry, dict):
+                    out.append((fam, resolve_lkind(lkind, entry), entry))
+        elif isinstance(section, list):
+            for entry in section:
+                if isinstance(entry, dict) and isinstance(entry.get("family"), str):
+                    out.append((entry["family"], resolve_lkind(lkind, entry), entry))
+    return out
+
+
+def _load_phase2d2(phase2d2, default_source: str | None = None) -> tuple[dict, str]:
+    """Return (data, source_label). Missing/unreadable/unparseable explicit path fails closed with ValueError."""
+    if isinstance(phase2d2, (str, Path)):
+        p = Path(phase2d2)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot read --phase2d2 JSON {p}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"--phase2d2 JSON {p} is not a JSON object")
+        return data, (default_source or str(p))
+    if not isinstance(phase2d2, dict):
+        raise ValueError("--phase2d2 must be a JSON object or path to one")
+    src = phase2d2.get("source_receipt") if isinstance(phase2d2.get("source_receipt"), str) else None
+    return phase2d2, (default_source or src or "phase2d2-inline")
+
+
+def _apply_phase2d2_to_row(row: dict, ledger_kind: str, entry: dict, source_label: str, manifest_map: dict, root: Path | None,
+                           base_row: dict | None = None) -> None:
+    prof1 = entry.get("prof1") if isinstance(entry.get("prof1"), dict) else {}
+    t_val = entry["t_total_dev_ms_step"] if "t_total_dev_ms_step" in entry else prof1.get("t_total_dev_ms_step")
+    row["t_total_dev_ms_step"] = float(t_val)
+    status = entry.get("t_total_dev_status")
+    row["t_total_dev_status"] = status if isinstance(status, str) and status.strip() else "measured_phase2d2_device_timestamps"
+    row["source_receipt"] = entry.get("source_receipt") if isinstance(entry.get("source_receipt"), str) and entry["source_receipt"] else source_label
+
+    # Clear stale Wave-73A accounting before applying only fresh values from THIS phase2d2 record.
+    row.pop("graphprof_lossless", None)
+    for k in ("gpu_busy_ms_step", "unattributed_gap_ms_step", "collective_waits_ms_step", "h2d_staging_ms_step"):
+        row[k] = None
+
+    is_deepseek = row.get("family") == "deepseek41"
+    breakdown = entry.get("dev_prof_breakdown")
+    if isinstance(breakdown, dict):
+        clean_bd = {k: v for k, v in breakdown.items() if k != "g2_buckets"}
+        row["dev_prof_breakdown"] = clean_bd
+        if not is_deepseek:
+            for sk in ("collective_waits_ms_step", "h2d_staging_ms_step"):
+                v = clean_bd.get(sk)
+                if _finite_num(v):
+                    row[sk] = v
+    for k in ("collective_waits_ms_step", "h2d_staging_ms_step", "gpu_busy_ms_step", "unattributed_gap_ms_step"):
+        if is_deepseek and k in ("collective_waits_ms_step", "h2d_staging_ms_step"):
+            continue
+        v = entry.get(k)
+        if _finite_num(v):
+            row[k] = v
+    if is_deepseek:
+        # DeepSeek host H2D staging / collective waits stay ONLY in dev_prof_breakdown diagnostics;
+        # the ledger columns must never receive supplied or misattributed host values.
+        row["collective_waits_ms_step"] = None
+        row["h2d_staging_ms_step"] = None
+    shares_input = dict(row)
+    if isinstance(base_row, dict) and "g2_buckets" in base_row:
+        shares_input["g2_buckets"] = base_row["g2_buckets"]
+    s_c, s_g2 = compute_shares(shares_input, ledger_kind, manifest_map, root=root)
+    row["S_contracted"] = s_c
+    row["S_g2_passed"] = s_g2 if s_g2 is not None else None
+    row["S_g2_passed_note"] = (
+        "Null: no verified G2-passed evidence for this ledger (requires contracted EXACT/ledger-matched measured buckets from stable manifests with valid JSON verification/evidence receipts on disk). Experimental G0 manifests and unverified buckets excluded."
+        if row["S_g2_passed"] is None else
+        "T(G2-passing non-fallback contracted kernels) / T(G1-passing contracted kernels); only measured stable-manifest buckets with on-disk receipts count."
+    )
+    row["phase2_gap_reason"] = _phase2_gap_reason(row, ledger_kind, row["S_g2_passed"], v2=True)
+    row["phase2d2_status"] = "merged"
+
+
+def _run_safety_error(label: str, run) -> str | None:
+    if not isinstance(run, dict):
+        return f"{label} run record missing/not a JSON object"
+    for fk in ("new_gpu_faults", "journal_new_faults", "journal_new_errors"):
+        v = run.get(fk)
+        if type(v) is not int or v != 0:
+            return f"{label} {fk}={v!r} missing/non-int/bool/nonzero (strict integer 0 required)"
+    if run.get("journal_available") is not True:
+        return f"{label} journal_available={run.get('journal_available')!r} is not True"
+    return None
+
+
+def _iter_all_campaign_run_records(data: dict):
+    """Yield (label, run_record) for every prof0/prof1/runs/flat-run record across ALL campaign records."""
+    for fam, lkind, entry in _iter_phase2d2_records(data):
+        label = f"record[{fam!r},{lkind!r}]"
+        for rk in ("prof0", "prof1"):
+            if rk in entry:
+                yield f"{label}.{rk}", entry[rk]
+        runs = entry.get("runs")
+        if isinstance(runs, list):
+            for i, r in enumerate(runs):
+                yield f"{label}.runs[{i}]", r
+        elif isinstance(runs, dict):
+            for k, r in runs.items():
+                yield f"{label}.runs[{k!r}]", r
+        if "prof0" not in entry and "prof1" not in entry and ("rc" in entry or "new_gpu_faults" in entry):
+            yield label, entry
+        elif any(k in entry for k in ("new_gpu_faults", "journal_new_faults", "journal_new_errors")):
+            yield label + ".self", entry
+    cruns = data.get("runs")
+    if isinstance(cruns, list):
+        for i, r in enumerate(cruns):
+            yield f"campaign.runs[{i}]", r
+    elif isinstance(cruns, dict):
+        for k, r in cruns.items():
+            yield f"campaign.runs[{k!r}]", r
+
+
+def _phase2d2_campaign_error(data: dict) -> str | None:
+    """Whole-campaign fail-closed safety gate checked BEFORE any record merge is attempted."""
+    if data.get("aborted") is not False:
+        return f"campaign aborted={data.get('aborted')!r} (must be explicitly false)"
+    if data.get("ok") is not True:
+        return f"campaign ok={data.get('ok')!r} (must be True)"
+    if data.get("journal_available") is not True:
+        return f"campaign journal_available={data.get('journal_available')!r} is not True"
+    for key in ("TOTAL_NEW_GPU_FAULTS", "TOTAL_NEW_JOURNAL_ERRORS"):
+        v = data.get(key)
+        if type(v) is not int or v != 0:
+            return f"campaign {key}={v!r} missing/unknown/nonzero (strict integer 0 required)"
+    for lk, uk in (("total_new_gpu_faults", "TOTAL_NEW_GPU_FAULTS"), ("total_new_journal_errors", "TOTAL_NEW_JOURNAL_ERRORS")):
+        if lk in data and (type(data[lk]) is not int or data[lk] != data[uk]):
+            return f"campaign {lk}={data.get(lk)!r} disagrees with {uk}"
+    for label, run in _iter_all_campaign_run_records(data):
+        rerr = _run_safety_error(label, run)
+        if rerr is not None:
+            return rerr
+    return None
+
+
+def _preserve_nemochonk_waiver(row_maps: dict) -> None:
+    for kind, rows in row_maps.items():
+        r = rows.get("nemochonk")
+        if r is not None:
+            r["status"] = "host_ram_unavailable_on_6card_lab"
+            r["waiver"] = "host_ram_unavailable_on_6card_lab"
+            r["pinned_receipt"] = "results/nemochonk-1x-wave7.md"
+            r["source_receipt"] = "results/nemochonk-1x-wave7.md"
+            r["t_total_dev_ms_step"] = None
+            r["S_contracted"] = None
+            r["S_g2_passed"] = None
+            r["phase2_gap_reason"] = _phase2_gap_reason(r, kind, None, v2=True)
+
+
+def _apply_phase2d2(doc: dict, phase2d2, manifest_map: dict, root: Path | None, source_label: str | None = None,
+                    base_maps: dict | None = None) -> dict:
+    data, src = _load_phase2d2(phase2d2, source_label)
+    l_rows = {r["family"]: r for r in doc["lossless_ledger"]}
+    o_rows = {r["family"]: r for r in doc["optin_ledger"]}
+    row_maps = {"lossless": l_rows, "optin": o_rows}
+
+    doc["schema"] = LEDGER_V2_SCHEMA
+    doc["wave"] = "Wave-73D2"
+    doc["part"] = "73D2"
+    doc["inputs"]["phase2d2"] = src
+    doc["phase2d2_campaign_rejected"] = False
+    doc["phase2d2_merged_records"] = 0
+
+    camp_err = _phase2d2_campaign_error(data)
+    if camp_err is not None:
+        reason = "rejected: campaign " + camp_err
+        for rows in row_maps.values():
+            for r in rows.values():
+                if r["family"] != "nemochonk":
+                    r["phase2d2_status"] = reason
+                    r["phase2_gap_reason"] = _phase2_gap_reason(r, r["ledger"], r.get("S_g2_passed"), v2=True)
+        _preserve_nemochonk_waiver(row_maps)
+        doc["phase2d2_campaign_rejected"] = True
+        doc["phase2d2_status"] = reason
+        doc["phase2_gaps"] = build_phase2_gaps()
+        return doc
+
+    groups: dict[tuple[str, str], list[tuple[str | None, dict]]] = {}
+    for fam, lkind, entry in _iter_phase2d2_records(data):
+        if fam == "nemochonk":
+            continue
+        if lkind in ("lossless", "optin"):
+            groups.setdefault((fam, lkind), []).append((lkind, entry))
+        else:
+            for kind in ("lossless", "optin"):
+                groups.setdefault((fam, kind), []).append((None, entry))
+
+    merged_count = 0
+    unknown_families: set[str] = set()
+    for (fam, kind), items in sorted(groups.items()):
+        row = row_maps[kind].get(fam)
+        if row is None:
+            unknown_families.add(fam)
+            continue
+        if len(items) > 1:
+            ok, reason = False, f"duplicate (family={fam!r}, ledger={kind!r}) records ({len(items)})"
+        elif any(il is None for il, _ in items):
+            ok, reason = False, "missing, unknown or contradictory ledger identification"
+        else:
+            brow = base_maps[kind].get(fam) if isinstance(base_maps, dict) and isinstance(base_maps.get(kind), dict) else None
+            ok, reason = validate_phase2d2_record(items[0][1], kind, brow or row)
+        if ok:
+            brow = base_maps[kind].get(fam) if isinstance(base_maps, dict) and isinstance(base_maps.get(kind), dict) else None
+            _apply_phase2d2_to_row(row, kind, items[0][1], src, manifest_map, root, base_row=brow)
+            merged_count += 1
+        else:
+            row["phase2d2_status"] = "rejected: " + str(reason)
+            row["phase2_gap_reason"] = _phase2_gap_reason(row, kind, row.get("S_g2_passed"), v2=True)
+
+    _preserve_nemochonk_waiver(row_maps)
+    doc["phase2d2_merged_records"] = merged_count
+    doc["phase2d2_status"] = "merged" if merged_count else "no_records_merged"
+    if unknown_families:
+        doc["phase2d2_unknown_families"] = sorted(unknown_families)
+    doc["summary"]["lossless_measured_t_total"] = sum(1 for r in doc["lossless_ledger"] if r["t_total_dev_ms_step"] is not None)
+    doc["summary"]["optin_measured_t_total"] = sum(1 for r in doc["optin_ledger"] if r["t_total_dev_ms_step"] is not None)
+    all_rows = doc["lossless_ledger"] + doc["optin_ledger"]
+    doc["summary"]["s_contracted_non_null_rows"] = sum(1 for r in all_rows if r["S_contracted"] is not None)
+    doc["summary"]["s_g2_passed_non_null_rows"] = sum(1 for r in all_rows if r["S_g2_passed"] is not None)
+
+    # Dynamic phase2_gaps: clear resolved t_total_dev span items, keep remaining spans, S_g2_passed and nemochonk explicit.
+    dyn_gaps: list[dict] = []
+    for item in build_phase2_gaps():
+        gid = item["id"]
+        if gid == "nemochonk_host_ram_waiver":
+            dyn_gaps.append(item)
+        elif gid in ("inkling2_split_decode_prefill_draft", "deepseek41_ram_safe_device_span_and_optin", "ltx25_minimax_h3_dit_vae_spans"):
+            rem_ledgers = []
+            for led in item["ledgers"]:
+                lkind = _norm_ledger_kind(led)
+                rows = row_maps[lkind]
+                def span_open(fam: str, r: dict) -> bool:
+                    if not _finite_pos(r.get("t_total_dev_ms_step")) or r.get("phase2d2_status") != "merged":
+                        return True
+                    if fam in ("ltx25", "minimax_h3"):
+                        b = r.get("dev_prof_breakdown")
+                        if not isinstance(b, dict) or not _finite_pos(b.get("video_vae_ms")):
+                            return True
+                    return False
+                if any(span_open(f, rows[f]) for f in item["families"] if f in rows):
+                    rem_ledgers.append(led)
+            if rem_ledgers:
+                item["ledgers"] = rem_ledgers
+                dyn_gaps.append(item)
+        elif gid == "dense_mla_moe_optin_and_op_level_buckets":
+            rem_t_ledgers = []
+            for led in item["ledgers"]:
+                lkind = _norm_ledger_kind(led)
+                rows = row_maps[lkind]
+                if any(not _finite_pos(rows[f].get("t_total_dev_ms_step")) for f in ("dense", "mla_moe") if f in rows):
+                    rem_t_ledgers.append(led)
+            item["t_total_dev_remaining_ledgers"] = rem_t_ledgers
+            item["remaining_wave_73d2_item"] = (
+                "Op-level G2 attribution to measured G2-passed stable-manifest header buckets remains for S_g2_passed; "
+                + (("t_total_dev spans still missing on " + ", ".join(rem_t_ledgers) + ".") if rem_t_ledgers else "t_total_dev spans are now measured on both ledgers.")
+            )
+            dyn_gaps.append(item)
+    s_g2_missing = [
+        f"{r['family']}:{r['ledger']}" for r in all_rows
+        if r["family"] != "nemochonk" and r.get("S_g2_passed") is None
+    ]
+    if s_g2_missing:
+        dyn_gaps.append({
+            "id": "s_g2_passed_verified_g2_receipts",
+            "families": sorted({s.split(":", 1)[0] for s in s_g2_missing}),
+            "rows": s_g2_missing,
+            "remaining_wave_73d2_item": "S_g2_passed remains null until contracted buckets have verified G2 receipts from stable manifests on disk.",
+        })
+    doc["phase2_gaps"] = dyn_gaps
+    return doc
+
+
 def _validate_row_for_ledger(row: dict, ledger_kind: str) -> None:
     """Fail closed if a baseline row belongs to the other ledger/mode."""
     expected_tag = "lossless" if ledger_kind == "lossless" else "optin"
@@ -606,6 +1262,8 @@ def _validate_row_for_ledger(row: dict, ledger_kind: str) -> None:
         raise ValueError(f"row family {row.get('family')!r} has missing/invalid explicit ledger tag {row_ledger!r} for {ledger_kind}_ledger")
     if "mode" in row and row["mode"] != ledger_kind:
         raise ValueError(f"row family {row.get('family')!r} has mode {row['mode']!r} in {ledger_kind}_ledger")
+    if "quality_class" in row and (not isinstance(row.get("quality_class"), str) or not row["quality_class"].split()):
+        raise ValueError(f"blank/invalid quality_class {row.get('quality_class')!r} on family {row.get('family')!r}")
     flags = str(row.get("flags") or "") + " " + str(row.get("raw_decode_tail") or "")
     if ledger_kind == "lossless":
         mode_vals = _token_values(flags, "mode")
@@ -614,7 +1272,8 @@ def _validate_row_for_ledger(row: dict, ledger_kind: str) -> None:
         kv_vals = _token_values(flags, "kv")
         if kv_vals and not kv_vals.issubset({"f16", "fp16", "bf16"}):
             raise ValueError(f"Opt-In KV tokens {sorted(kv_vals)!r} on row family {row.get('family')!r} cannot enter lossless_ledger")
-        q = str(row.get("quality_class", "EXACT")).split()[0] if row.get("quality_class") is not None else "EXACT"
+        q_parts = str(row.get("quality_class", "EXACT")).split() if row.get("quality_class") is not None else ["EXACT"]
+        q = q_parts[0] if q_parts else ""
         if q != "EXACT":
             raise ValueError(f"non-EXACT quality_class {q!r} cannot enter lossless_ledger")
         kv = row.get("kv")
@@ -630,6 +1289,9 @@ def build_ledgers(
     manifests: list[dict] | dict,
     roster_ids: list[str] | None = None,
     root: Path | None = None,
+    phase2d2: dict | str | Path | None = None,
+    schema: str | None = None,
+    phase2d2_source: str | None = None,
 ) -> dict:
     """Merge Phase 0C baselines, Wave-73A GraphProf spans, consumer scan and G0 manifests."""
     if isinstance(manifests, dict):
@@ -670,7 +1332,7 @@ def build_ledgers(
 
     summary = direct_consumers.get("summary") or {}
     stable_manifests = sum(1 for m in manifest_list if m.get("status") == "stable")
-    return {
+    doc = {
         "schema": "ikc-ledgers-phase2-v1",
         "wave": "Wave-73D1",
         "part": "73D1-B",
@@ -703,6 +1365,17 @@ def build_ledgers(
         "optin_ledger": optin_rows,
         "phase2_gaps": build_phase2_gaps(),
     }
+    if phase2d2 is not None:
+        if schema is not None and schema != LEDGER_V2_SCHEMA:
+            raise ValueError(f"--phase2d2 requires schema {LEDGER_V2_SCHEMA!r}, got {schema!r}")
+        doc = _apply_phase2d2(doc, phase2d2, manifest_map, root, source_label=phase2d2_source,
+                              base_maps={"lossless": l_by_fam, "optin": o_by_fam})
+        doc["schema"] = LEDGER_V2_SCHEMA
+    elif schema is not None:
+        if schema != "ikc-ledgers-phase2-v1":
+            raise ValueError(f"--schema {schema!r} requires --phase2d2; refusing to mislabel v1 output")
+        doc["schema"] = "ikc-ledgers-phase2-v1"
+    return doc
 
 
 def discover_manifest_files(root: Path, kernel_dir: str = DEFAULT_KERNEL_DIR) -> list[dict]:
@@ -718,16 +1391,43 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[3])
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--phase2d2", type=Path, default=None,
+                        help="Wave-73D2 live capture JSON to merge (fail-closed) into phase2 ledgers")
+    parser.add_argument("--schema", default=None,
+                        help="output schema id (default: ikc-ledgers-phase2-v1, or ikc-ledgers-phase2-v2 with --phase2d2)")
     args = parser.parse_args(argv)
     root = args.root.resolve()
+    if args.phase2d2 is not None and args.schema is not None and args.schema != LEDGER_V2_SCHEMA:
+        print(json.dumps({"ok": False, "error": f"--phase2d2 requires --schema {LEDGER_V2_SCHEMA}"}))
+        return 2
+    if args.phase2d2 is None and args.schema is not None and args.schema != "ikc-ledgers-phase2-v1":
+        print(json.dumps({"ok": False, "error": f"--schema {args.schema} without --phase2d2 is forbidden (v1 ledger cannot be labeled {args.schema})"}))
+        return 2
+    out = args.out or (root / (DEFAULT_OUTPUT_V2 if args.phase2d2 is not None else DEFAULT_OUTPUT))
+    if args.phase2d2 is not None and out.resolve() == (root / DEFAULT_OUTPUT).resolve():
+        print(json.dumps({"ok": False, "error": f"refusing to overwrite frozen v1 ledger {out}"}))
+        return 2
+
     baselines = json.loads((root / DEFAULT_BASELINES).read_text(encoding="utf-8"))
     phase2a = json.loads((root / DEFAULT_PHASE2A).read_text(encoding="utf-8"))
     consumers = json.loads((root / DEFAULT_CONSUMERS).read_text(encoding="utf-8"))
     roster = json.loads((root / DEFAULT_ROSTER).read_text(encoding="utf-8"))
     roster_ids = [f["id"] for f in roster["families"]]
     manifests = discover_manifest_files(root)
-    doc = build_ledgers(baselines, phase2a, consumers, manifests, roster_ids=roster_ids, root=root)
-    out = args.out or (root / DEFAULT_OUTPUT)
+    p2d2_source = None
+    if args.phase2d2 is not None:
+        try:
+            p2d2_source = str(args.phase2d2.resolve().relative_to(root))
+        except (OSError, ValueError):
+            p2d2_source = str(args.phase2d2)
+    schema_arg = LEDGER_V2_SCHEMA if args.phase2d2 is not None and args.schema is None else args.schema
+    doc = build_ledgers(
+        baselines, phase2a, consumers, manifests, roster_ids=roster_ids, root=root,
+        phase2d2=args.phase2d2, schema=schema_arg, phase2d2_source=p2d2_source,
+    )
+    if doc.get("phase2d2_campaign_rejected"):
+        print(json.dumps({"ok": False, "error": doc.get("phase2d2_status"), "out": None}, indent=2))
+        return 2
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps({"ok": True, "out": str(out), "summary": doc["summary"]}, indent=2))

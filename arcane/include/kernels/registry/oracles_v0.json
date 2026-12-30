@@ -1130,14 +1130,35 @@
     {
       "oracle_id": "q8_planar_gemm_fp16_dpas_v0",
       "status": "experimental",
-      "status_note": "Unmeasured experimental G0 oracle aligned with the Phase 3 Q8 planar spec (xe2_q8p_dpas_m8). Error bounds have not been measured on GPU (error_bound_status=declared_limit_unmeasured); numeric bound keys are omitted rather than set to null because contracts.py number() rejects null BOUNDS values and placeholder bounds would imply measurement. Never lossless; conformance validation fails closed.",
+      "status_note": "Experimental G0 oracle aligned with the Phase 3 Q8 planar spec (xe2_q8p_dpas_m8). Numeric bounds measured live on steve-b70s Card 0 (Qwen3.5-9B-Q8_0 blk.3.{q,k,v}, prng_std1 + prng_outlier_pm16, FP64 reference, 4-process Tier A/B/B/A campaign with 12/12 exact output_fnv1a64). Status stays experimental pending model task gate q8_planar_gemm_real_weight_tasks_v0; never lossless.",
       "mode": "BOUNDED",
       "oracle_kind": "arithmetic",
       "reference_arithmetic_bound": false,
       "lossless": false,
       "called_lossless": false,
-      "error_bound_status": "declared_limit_unmeasured",
-      "bounds_note": "Unmeasured: rel_l2 and max_abs numeric bounds are intentionally omitted (not null and not placeholder numbers); conformance=True rejects this oracle via unmeasured registered oracle.",
+      "error_bound_status": "measured_on_qwen35_9b_q8_0_blk3",
+      "rel_l2": 0.0005,
+      "rel_l2_bound": 0.0005,
+      "max_abs": 0.003,
+      "max_abs_bound": 0.003,
+      "measured_max_over_domains": {
+        "Q": {
+          "max_abs": 0.001800439,
+          "rel_l2": 0.000207842,
+          "max_rel_err_floor": 0.071418
+        },
+        "K": {
+          "max_abs": 0.001068368,
+          "rel_l2": 0.000215365,
+          "max_rel_err_floor": 0.058404
+        },
+        "V": {
+          "max_abs": 0.001301323,
+          "rel_l2": 0.000207087,
+          "max_rel_err_floor": 0.047942
+        }
+      },
+      "measurement_receipt": "results/ikc-phase3-qual-steve-b70s.json",
       "type_keys": [
         "Q8_0",
         "FP16"
@@ -1146,9 +1167,11 @@
       "reference_spec": "Reference arithmetic is FP64 dot products of exactly dequantized planar Q8_0 weights against FP32 activations that are clamped to [-65504, +65504] and rounded to FP16 (matching load_x_tile_hf at arcane/include/kernels/dpas/xe2_q8p_dpas_m8.hpp:69-74). After the dot product over K, optional FP32 bias[N] (when bias is non-null) is added, and when add_to_y is true the pre-existing FP32 Y[m][n] element is accumulated (epilogue bias/add_to_y behavior in xe2_q8p_dpas_m8.hpp:118-125). Reference arithmetic computes the FP64 dot, optional bias[N] add and optional add_to_y accumulation in FP64 on the clamped-then-FP16 activation model; candidate launch_q8p_dpas_m8 executes FP16 DPAS with FP32 accumulation and FP32 epilogue adds.",
       "input_domain": "Two separate contract domains. Shortlist domain (weight_rows overload, can_launch_q8p_dpas_m8): K % 256 == 0 (and 256 <= K <= 4194304 (2^22)), N <= weight_rows (weight_rows == 0 defaults to N), 16 <= N <= 16777216 (2^24), N % 4 == 0 when M > 1, 1 <= M <= 8. Generalized domain (geometry_rows overload, is_q8p_dpas_eligible + generalized launch_q8p_dpas_m8): K % 64 == 0 (and 64 <= K <= 4194304 (2^22)), 16 <= N <= 16777216 (2^24), any N tail (explicitly admitting M=2, N=17, K=64; N % 4 need not be 0), 1 <= M <= 8, with geometry_rows >= N. Both domains: planar Q8_0 weights (int8 code plane plus FP16 scale plane at weight_rows*K), finite FP32 activations X (values beyond +/-65504 saturate in FP16 conversion), optional finite FP32 bias[N] (nullable; added per column when non-null), optional add_to_y accumulation with pre-existing finite FP32 Y [M][N] (when true, output is dot + optional bias + Y; when false, prior Y is not read), in-order queue, W and X 64-byte aligned, Y and bias 16-byte aligned.",
       "fma_policy": "unspecified",
-      "nan_policy": "finite_domain_only_no_nan_inf_promised_unmeasured",
+      "nan_policy": "finite_domain_only_zero_nonfinite_observed",
+      "task_gate_id": "q8_planar_gemm_real_weight_tasks_v0",
+      "task_gate_status": "proposed_unpassed",
       "task_gate_policy": "waived_with_rationale",
-      "task_gate_rationale": "Wave-73D1 is a zero-GPU static/tooling wave; numeric bounds and model task gate are unmeasured and conformance validation fails closed.",
+      "task_gate_rationale": "Wave-IKC2A measured numeric bounds on Qwen3.5-9B-Q8_0 blk.3.{q,k,v} across prng_std1 and prng_outlier_pm16; model-level task gate q8_planar_gemm_real_weight_tasks_v0 remains proposed/unpassed so oracle stays experimental.",
       "reference_impl_bindings": [
         {
           "engine": "arcane",
@@ -1646,6 +1669,61 @@
           "engine": "arcane",
           "symbol": "launch_qkv_bf16_esimd",
           "file": "arcane/include/kernels/dpas/xe2_gemv.hpp"
+        }
+      ]
+    },
+    {
+      "oracle_id": "rms_norm_q8_planar_qkv_fp16_dpas_v0",
+      "status": "experimental",
+      "status_note": "Experimental G0 oracle for fused RMSNorm + Q/K/V planar Q8_0 FP16 DPAS projection (Phase 3 Op 1b, tier_b_q8p_kernels.hpp). Numeric bounds measured live on steve-b70s Card 0 (Qwen3.5-9B-Q8_0 blk.3.{q,k,v,attn_norm}, prng_std1 + prng_outlier_pm16, FP64 reference, 4-process Tier A/B/B/A campaign with 12/12 exact output_fnv1a64). Status stays experimental pending model task gate rms_norm_q8_planar_qkv_real_weight_tasks_v0; never lossless. Fused kernel beats unfused 4-launch norm256+3_gemm at M=4 (1.017-1.018x burst_kernel_sum) but loses to 2-launch norm256+grouped_qkv at M=5..8 (0.890-0.933x, closed for M=5..8) and slightly trails M=1 burst_kernel_sum (0.978x).",
+      "mode": "BOUNDED",
+      "oracle_kind": "arithmetic",
+      "reference_arithmetic_bound": false,
+      "lossless": false,
+      "called_lossless": false,
+      "error_bound_status": "measured_on_qwen35_9b_q8_0_blk3",
+      "rel_l2": 0.0005,
+      "rel_l2_bound": 0.0005,
+      "max_abs": 0.003,
+      "max_abs_bound": 0.003,
+      "measured_max_over_domains": {
+        "Q": {
+          "max_abs": 0.001774166,
+          "rel_l2": 0.000206496,
+          "max_rel_err_floor": 0.095841
+        },
+        "K": {
+          "max_abs": 0.001347619,
+          "rel_l2": 0.000215406,
+          "max_rel_err_floor": 0.092335
+        },
+        "V": {
+          "max_abs": 0.001216983,
+          "rel_l2": 0.000214372,
+          "max_rel_err_floor": 0.070935
+        }
+      },
+      "measurement_receipt": "results/ikc-phase3-qual-steve-b70s.json",
+      "type_keys": [
+        "Q8_0",
+        "F32",
+        "FP16"
+      ],
+      "act_dtype": "fp32_x_and_gamma_to_fp16_clamped_pm65504_normalized_dpas",
+      "intermediate_rounding": "fp16",
+      "reference_spec": "Reference arithmetic computes exact FP64 RMSNorm (inv[m] = 1 / sqrt(mean(X[m]^2) + eps), normalized[m][k] = X[m][k] * inv[m] * gamma[k]) followed by exact FP64 dot products against dequantized planar Q8_0 Q, K, and V weights with no intermediate rounding. Candidate RmsNormQ8PlanarQkv accumulates sums of squares and computes inv and X * inv * gamma in FP32, clamps normalized activations to [-65504, +65504], rounds once to FP16 in registers without storing an intermediate buffer, and executes FP16 DPAS with FP32 accumulation. Not expected to be bit-equal to unfused norm+projection due to different reduction tree order; within the operation, rows are bit-invariant across M=1..8.",
+      "input_domain": "Planar Q8_0 Q, K, V matrices sharing K (K % 256 == 0, 256 <= K <= 4194304, N_q/N_k/N_v >= 16 and divisible by 16, all three selecting identical WG_K), finite F32 gamma[K], finite positive eps, finite F32 X[M][K] with 1 <= M <= 8, non-overlapping outputs Y_q, Y_k, Y_v, in-order queue, 64-byte aligned inputs and weights, 16-byte aligned outputs.",
+      "fma_policy": "unspecified",
+      "nan_policy": "finite_domain_only_zero_nonfinite_observed",
+      "task_gate_id": "rms_norm_q8_planar_qkv_real_weight_tasks_v0",
+      "task_gate_status": "proposed_unpassed",
+      "task_gate_policy": "waived_with_rationale",
+      "task_gate_rationale": "Wave-IKC2A measured numeric bounds on Qwen3.5-9B-Q8_0 blk.3.{q,k,v,attn_norm} across prng_std1 and prng_outlier_pm16; model-level task gate rms_norm_q8_planar_qkv_real_weight_tasks_v0 remains proposed/unpassed so oracle stays experimental.",
+      "reference_impl_bindings": [
+        {
+          "engine": "arcane",
+          "symbol": "RmsNormQ8PlanarQkv",
+          "file": "arcane/include/tier_b/tier_b_q8p_kernels.hpp"
         }
       ]
     }

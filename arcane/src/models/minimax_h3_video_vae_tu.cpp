@@ -4,7 +4,7 @@
 // models/minimax_h3_video_vae_tu.cpp — compiles the MiniMax-H3 video VAE decoder (kernels and runner).
 // Independent of every other model TU.
 //
-// Kernels: 17 (limit: fewer than 20). Zero environment reads. 1 to 9 are strict FP32 and the only ones the default submits.
+// Kernels: 17 (limit: fewer than 20). Environment read: cached B70_PROF profiling gate only. 1 to 9 are strict FP32 and the only ones the default submits.
 //   1. SgemmKernel               SLM register-tiled FP32 SGEMM BM=64 BN=64 BK=16, bounds-checked tails, bias, optional SiLU
 //   2. FlashAttnHd64Kernel       tiled FP32 FlashAttention for head_dim=64, online softmax, explicit j==0 init (no -inf)
 //   3. NormKernel                RMSNorm (with or without weight) and LayerNorm (weight + bias)
@@ -21,9 +21,12 @@
 // rounding), and 9 uses hardware exp2 (native_exp2, ~4 ULP) on scaled deltas, so results can differ from 1 and 2 in the last bits.
 
 #include "minimax_h3_video_vae.hpp"
+#include "minimax_h3_types.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
 
+#include <atomic>
+#include <cstdlib>
 #include <optional>
 #include <span>
 
@@ -34,6 +37,72 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 namespace b70::minimax_h3 {
+
+namespace {
+
+bool h3_vvae_prof_on() noexcept {
+    static const bool on = []() {
+        const char* v = std::getenv("B70_PROF");
+        if (!v || !*v) return false;
+        std::string s(v);
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s == "1" || s == "true" || s == "yes" || s == "on";
+    }();
+    return on;
+}
+
+double h3_vvae_span_ms(const std::optional<sycl::event>& a, const std::optional<sycl::event>& b) noexcept {
+    if (!a || !b) return 0.0;
+    uint64_t ta = 0, tb = 0;
+    try {
+        ta = a->get_profiling_info<sycl::info::event_profiling::command_start>();
+        tb = b->get_profiling_info<sycl::info::event_profiling::command_end>();
+    } catch (...) {
+        return 0.0;         // timestamp query failure only; queue waits below propagate sync errors
+    }
+    return tb >= ta ? static_cast<double>(tb - ta) * 1e-6 : 0.0;
+}
+
+struct H3VvaeAccum {
+    std::atomic<uint64_t> decodes{0}, tile_calls{0};
+    std::atomic<double> dev_total{0.0}, upload_pack{0.0}, blocks{0.0}, norm_out{0.0};
+};
+
+H3VvaeAccum& h3_vvae_accum() {
+    static H3VvaeAccum a;
+    return a;
+}
+
+} // namespace
+
+void minimax_h3_video_vae_dev_prof_add_tile_stage(int kind, double ms) {
+    if (!h3_vvae_prof_on() || ms <= 0.0) return;
+    H3VvaeAccum& a = h3_vvae_accum();
+    if (kind == 0) a.upload_pack.fetch_add(ms, std::memory_order_relaxed);
+    else if (kind == 1) a.blocks.fetch_add(ms, std::memory_order_relaxed);
+    else if (kind == 2) {
+        a.norm_out.fetch_add(ms, std::memory_order_relaxed);
+        a.tile_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void minimax_h3_video_vae_dev_prof_add_total(double ms) {
+    if (!h3_vvae_prof_on() || ms <= 0.0) return;
+    h3_vvae_accum().dev_total.fetch_add(ms, std::memory_order_relaxed);
+    h3_vvae_accum().decodes.fetch_add(1, std::memory_order_relaxed);
+}
+
+MinimaxH3VideoVaeDevProf minimax_h3_video_vae_dev_prof_snapshot() {
+    H3VvaeAccum& a = h3_vvae_accum();
+    MinimaxH3VideoVaeDevProf out;
+    out.decodes = a.decodes.load(std::memory_order_relaxed);
+    out.tile_calls = a.tile_calls.load(std::memory_order_relaxed);
+    out.dev_ms_total = a.dev_total.load(std::memory_order_relaxed);
+    out.upload_pack_ms = a.upload_pack.load(std::memory_order_relaxed);
+    out.blocks_ms = a.blocks.load(std::memory_order_relaxed);
+    out.norm_out_proj_download_ms = a.norm_out.load(std::memory_order_relaxed);
+    return out;
+}
 
 namespace {
 
@@ -853,9 +922,12 @@ void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h
     ltx25::ScopedHostStage<float> z_stage(z_elems, {&q_});
     std::copy_n(z_item, z_elems, z_stage.data());
 
+    const bool prof_on = h3_vvae_prof_on() && q_.has_property<sycl::property::queue::enable_profiling>();
+    std::optional<sycl::event> up0, up1, bl0, bl1, no0, no1;
     try {
         // Stage 1: upload host latent tile into z_dev, pack to channel-last, post_quant_conv (C->C), proj_in (C->D),
         // append registers + zero cls token.
+        if (prof_on) up0 = q_.ext_oneapi_submit_barrier();
         q_.memcpy(impl_->z_dev.get(), z_stage.data(), z_elems * sizeof(float));
         run_pack_latent(q_, impl_->z_dev.get(), impl_->mean_dev.get(), impl_->std_dev.get(), impl_->attn.get(), t_lat, h_lat, w_lat, C,
                         !input_denormalized);
@@ -881,6 +953,13 @@ void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h
             impl_->rope_w = w_lat;
         }
 
+        if (prof_on) {
+            up1 = q_.ext_oneapi_submit_barrier();
+            up1->wait_and_throw();
+            minimax_h3_video_vae_dev_prof_add_tile_stage(0, h3_vvae_span_ms(up0, up1));
+            up0.reset(); up1.reset();               // read & release stage-1 pair immediately, never retained across tile stages
+            bl0 = q_.ext_oneapi_submit_barrier();
+        }
         // The input of the next block linears. Under bf16_gemm it is rounded once, however many linears read it.
         const float* in = nullptr;
         const auto set_input = [&](const float* a, int k) {
@@ -916,12 +995,24 @@ void MiniMaxH3VideoVaeRunner::run_one_item(const float* z_item, int t_lat, int h
             run_layerscale_residual(q_, impl_->x.get(), impl_->proj.get(), bw.scale2, S, D);
         }
 
+        if (prof_on) {
+            bl1 = q_.ext_oneapi_submit_barrier();
+            bl1->wait_and_throw();
+            minimax_h3_video_vae_dev_prof_add_tile_stage(1, h3_vvae_span_ms(bl0, bl1));
+            bl0.reset(); bl1.reset();               // read & release blocks pair immediately
+            no0 = q_.ext_oneapi_submit_barrier();
+        }
         run_norm(q_, impl_->x.get(), impl_->norm_out_w, impl_->norm_out_b, impl_->norm.get(), patches, D, eps, 2);
         run_sgemm(q_, impl_->norm.get(), impl_->pout_w, impl_->pout_b, impl_->tokens_out.get(), patches, POD, D, 0);
         q_.memcpy(impl_->host_tokens->data(), impl_->tokens_out.get(),
                   static_cast<size_t>(patches) * static_cast<size_t>(POD) * sizeof(float));
+        if (prof_on) no1 = q_.ext_oneapi_submit_barrier();
         q_.wait_and_throw();
         check_async("video VAE tile decode");
+        if (prof_on) {
+            minimax_h3_video_vae_dev_prof_add_tile_stage(2, h3_vvae_span_ms(no0, no1));
+            no0.reset(); no1.reset();               // read & release tail pair immediately (nothing kept across tile loop)
+        }
     } catch (...) {
         quarantined_ = true;
         throw;
@@ -1054,7 +1145,10 @@ sycl::queue make_minimax_h3_video_vae_queue(const sycl::device& device, const st
     video_vae_detail::check(latch != nullptr, "queue needs a non-null AsyncErrorLatch");
     const sycl::async_handler handler = ltx25::make_ltx25_async_handler(latch);
     const sycl::context context(device, handler);
-    return sycl::queue(context, device, handler, sycl::property::queue::in_order{});
+    const sycl::property_list props = h3_vvae_prof_on()
+        ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+        : sycl::property_list{sycl::property::queue::in_order{}};
+    return sycl::queue(context, device, handler, props);
 }
 
 std::unique_ptr<MiniMaxH3VideoVaeRunner> make_minimax_h3_video_vae_runner(const sycl::queue& queue,

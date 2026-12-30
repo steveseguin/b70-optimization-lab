@@ -1,0 +1,62 @@
+{
+  "schema": "ikc-v0.9-internal-receipt-v1",
+  "tag": "ikc-v0.9-internal",
+  "wave": "Wave-73E",
+  "date_utc": "2026-12-29",
+  "base_commit": "6f505a6a54",
+  "internal_only": true,
+  "external_publication": false,
+  "models": {
+    "opus": "W73D2",
+    "kimi": "W73E",
+    "astra": "W73E",
+    "carbon": "W73D2"
+  },
+  "playbook": "no-change(IKC v0.9 internal freeze, SPDX alignment, direct-consumer inventory refresh, and Phase 3/4 handoff docs; zero GPU runs or kernel edits)",
+  "ikc_pyz_smoke": {
+    "path_ephemeral": "/tmp/ikc.pyz (deleted after smoke; not committed)",
+    "bytes": 36184,
+    "sha256": "abb175f694a353dca128213e9513fc67fea11f49dca3214d596ed1f7849baac5",
+    "command": "python3 -I -S /tmp/ikc.pyz check --demo",
+    "result": "pass",
+    "caught": ["corrupted_packing", "fma_drift", "spill", "invalid_timing"]
+  },
+  "pinned_artifacts_sha256": {
+    "arcane/include/kernels/registry/nemochonk_mxfp4_g0_manifest.json": "bd9a3e8946ae7c4eb0078486e605cfb7adb67e5bd9949b776396d6c778004e63",
+    "arcane/include/kernels/registry/pilot1_g0_manifest.json": "d89feaa9f2e82ad6066eb2b90844cb37f03413118c17e86285019c888464e8aa",
+    "arcane/include/kernels/registry/pilot2_g0_manifest.json": "d37f7ed1049af10aa83ce53951b4836a46df683cc6048c2677f782c26757f2aa",
+    "arcane/include/kernels/registry/q8_0_planar_g0_manifest.json": "dc1f98219302b1a1124c98d1e6b946530d96307937dcb235186c4e9e9012923b",
+    "arcane/include/kernels/registry/shared_attn_ssm_g0_manifest.json": "f56ec46eb6f7faa153e9ce56af127dc713f185ae727769df9f2f706e5b3e5f12",
+    "arcane/include/kernels/registry/shared_dpas_moe_g0_manifest.json": "d44376dffbde7aed3ab81b7a86916944b4d534de2227a111e891dece725ae073",
+    "arcane/include/kernels/video/video_ops_v0_g0_manifest.json": "0707e178a90f821806eee796a26c9bb09e82d4883ba8ae7d14190a76a9240872",
+    "results/ikc-direct-consumers-phase2-v0.json": "d6ddafe0bc1ed5712f60e1c0f7d2334632d9af86309f4105e5faaee20dfacb52",
+    "results/ikc-ledgers-phase2-v1.json": "432a9667ba31ec204e2c3581ab7d0bfff1ca7ee0665ae9a0e0835def0b5f3d9a",
+    "results/ikc-ledgers-phase2-v2.json": "3a21306788d566b7621114e12e9cdb5e4d1e5ee390586e977032c4cc64b89034",
+    "results/ikc-phase2d2-wave73d2-live.json": "dee376f849da93c81baf0bff424e28230c3e18e72cf36aca2d665a183d1df473",
+    "spec/ikc/baselines_phase0c_v0.json": "326c325fac0bce446af69a71934ca5a0d22ff07ca186fd45a20121e86f865218",
+    "spec/ikc/header_triage_phase0a.json": "7c38e7ad5a0c9524d2ba872309f76da7f00e7c0c914c5930ad8823e3250543d0",
+    "spec/ikc/header_triage_phase0a.md": "1b96d791674065a48b0ba7a80739d642f542e5e5d53c0b8c65463b0b2902a606",
+    "spec/ikc/roster_12_families_v0.json": "fc7d1f375bd0c0aabcd859f85706fc17ae98de526a9d3c6c153bca88420020a0",
+    "spec/ikc/roster_12_families_v0.md": "c6f4a514727773a47915004542bba32f74cb4b0696e247c870617cba77356625"
+  },
+  "fleet_handoff": {
+    "status": "handed_off_not_abandoned",
+    "owner": "steve-b70s (1x B70 / 117.65 GiB RAM)",
+    "tracks": [
+      "Phase 3: Tier B q8_planar_gemm + rms_norm_q8_planar_qkv, profiles/vulkan/ on B70, offline amd-rocm/nvidia-cuda scanners (started in Wave-IKC1B)",
+      "Phase 4: local pinned llama.cpp SYCL Tier A adapter -> IKC v1.0 freeze"
+    ],
+    "this_host_next": "arcane-v2.9-universal -> Hy4.1-flash (#649) -> 6x DeepSeek-V4.1-Flash"
+  },
+  "spdx_alignment": {
+    "file": "arcane/include/kernels/registry/q8_0_planar_v0.hpp",
+    "license": "MIT-0 OR Apache-2.0",
+    "registered_in": "tools/ikc/bindings/lint_policy.json",
+    "cpu_test": "q8_0_planar_v0_cpu: checks=402 fails=0 (ASan+UBSan+LSan)"
+  },
+  "consumer_inventory_refresh": {
+    "file": "results/ikc-direct-consumers-phase2-v0.json",
+    "bytes": 56589,
+    "change": "sole upstream Wave-H1B delta dense: 1 -> 2 (dense_graph.hpp release_kernel_scratch())"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "schema": "ikc.profile.v1",
+  "profile_id": "nvidia-cuda",
+  "status": "offline-static-only",
+  "register_gates": false,
+  "description": "Offline ptxas -v and cuobjdump log spill and stack scanner (no hardware required)",
+  "backend_caps": {"spill_bytes": true}
+}

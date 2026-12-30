@@ -17,12 +17,13 @@ _UINT_RE = re.compile(r"[0-9]+")
 _BLOCK_SIZE_HEX_RE = re.compile(r"(?:0[xX])?[0-9a-fA-F]+")
 _MEMMAP_PAIR = r"(?:0[xX][0-9a-fA-F]+|[0-9]+[KMGkmg]?)\\?\$(?:0[xX])?[0-9a-fA-F]+"
 _MEMMAP_FENCE_RE = re.compile(rf"memmap={_MEMMAP_PAIR}(?:,{_MEMMAP_PAIR})*")
-_BADRAM_FENCE_RE = re.compile(r"badram=0[xX][0-9a-fA-F]+(?:,0[xX][0-9a-fA-F]+)*")
+_BADRAM_PAIR = r"0[xX][0-9a-fA-F]+,0[xX][0-9a-fA-F]+"
+_BADRAM_FENCE_RE = re.compile(rf"badram={_BADRAM_PAIR}(?:,{_BADRAM_PAIR})*")
 _READ_TEXT_LIMIT = 65536
 
 
 def _has_cmdline_persistence(tokens: list[str]) -> bool:
-    """True only for non-empty badram=0x... lists or memmap=<size>$<start> reserved-region tokens."""
+    """True only for paired badram=0xaddr,0xmask[,...] or memmap=<size>$<start> reserved-region tokens."""
     for tok in tokens:
         if _BADRAM_FENCE_RE.fullmatch(tok) or _MEMMAP_FENCE_RE.fullmatch(tok):
             return True

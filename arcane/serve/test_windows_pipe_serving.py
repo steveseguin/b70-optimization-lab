@@ -1,4 +1,5 @@
 """Exercise the native Windows pipe path with real Python children on any host."""
+import concurrent.futures
 import contextlib
 import io
 import os
@@ -116,6 +117,44 @@ class WindowsPipeServingTest(unittest.TestCase):
         self.assert_generation(worker)
         worker.close()
         self.assert_reaped(1)
+        self.assertEqual(worker.proc.returncode, 0)
+
+    def test_cancel_generation_then_generate_again_on_same_child(self):
+        worker = self.worker(r"""
+            import sys
+            print("@@CAP g2=1 cancel=1\n@@READY ctx=128 slots=1", flush=True)
+            def expect(line):
+                if sys.stdin.readline().strip() != line:
+                    sys.exit(3)
+            expect("KP 7")
+            print("@@FED 1 10 0.1", flush=True)
+            expect("G2 8")
+            print("@@TOK 10", flush=True)
+            expect("X")
+            # A late token already in flight must not reach the next request.
+            print("@@TOK 13\n@@DONE 2 1 reason=cancelled", flush=True)
+            expect("KP 7")
+            print("@@FED 1 11 0.1", flush=True)
+            expect("G2 2")
+            print("@@TOK 11\n@@TOK 12\n@@DONE 2 1", flush=True)
+            expect("Q")
+        """)
+        if os.name != "nt":  # force the Windows writer as well as the reader
+            worker._pipe_writer = server._PipeWriter(worker._in_fd)
+        worker._stall_timeout = worker._drain_timeout = 2
+        cancel, seen = threading.Event(), []
+
+        def interrupt(tid):
+            seen.append(tid)
+            cancel.set()
+
+        with self.assertRaises(concurrent.futures.CancelledError):
+            worker.generate_with_reason([7], 8, [], interrupt, cancel_event=cancel)
+        self.assertEqual(seen, [10])
+        self.assert_generation(worker)
+        worker.close()
+        self.assert_reaped(1)
+        self.assertFalse(worker._pipe_writer._thread.is_alive())
         self.assertEqual(worker.proc.returncode, 0)
 
     def test_cancel_silent_startup(self):

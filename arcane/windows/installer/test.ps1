@@ -4,16 +4,17 @@ param(
     [Parameter(Mandatory)][ValidateSet('b70','xe-lpg')][string]$Target,
     [Parameter(Mandatory)][string]$Bin,
     [Parameter(Mandatory)][string]$IntelLicense,
-    [Parameter(Mandatory)][string]$Model
+    [Parameter(Mandatory)][string]$Model,
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.0'
 )
 $ErrorActionPreference = 'Stop'
 $base = 'HKCU:\Software\ArcaneSetupSmoke'
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot\..\..").Path
 $out = Join-Path $root 'build\installer-smoke'
 $dest = Join-Path $out 'Arcane'
-$setup = Join-Path $out "Arcane-Setup-x64-$Target-0.1.0.exe"
+$setup = Join-Path $out "Arcane-Setup-x64-$Target-$Version.exe"
 if ((Test-Path $base) -or (Test-Path -LiteralPath $dest)) { throw 'Check previous smoke test state first.' }
-& "$PSScriptRoot\build.ps1" -Smoke -Version 0.1.0 -Target $Target -Bin $Bin -IntelLicense $IntelLicense
+& "$PSScriptRoot\build.ps1" -Smoke -Version $Version -Target $Target -Bin $Bin -IntelLicense $IntelLicense
 
 function Invoke-SetupTest([string]$File) {
     $p = Start-Process -FilePath $File -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
@@ -65,7 +66,7 @@ foreach ($action in 'preferences-off','uninstall') {
             throw "Missing PATH ownership for $step"
         }
         if ($action -eq 'preferences-off' -and $case.Name -eq 'normal') {
-            if ((Get-TestUpdateCommand) -notlike "* check $Target 0.1.0") { throw 'Missing default update check' }
+            if ((Get-TestUpdateCommand) -notlike "* check $Target $Version") { throw 'Missing default update check' }
             $metadata = 'arcane-build-provenance.json'
             if ((Test-Path -LiteralPath "$Bin\$metadata") -and
                 (Get-FileHash -LiteralPath "$Bin\$metadata").Hash -ne (Get-FileHash -LiteralPath "$dest\$metadata").Hash) {

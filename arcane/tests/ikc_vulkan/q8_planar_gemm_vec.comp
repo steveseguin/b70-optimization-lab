@@ -1,0 +1,84 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Vectorized/tiled candidate for P-method on ikc:layout/q8_0-planar@1 (K % 64 == 0).
+// Workgroup: 32 x 4 threads -> tile of 4 M rows x 32 N columns, shared-memory X tile,
+// 128-bit (uvec4) weight block loads and unpackHalf2x16 scale conversion.
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float x[]; } xb;
+layout(set = 0, binding = 1) readonly buffer WBuf { uint w[]; } wb;
+layout(set = 0, binding = 2) writeonly buffer YBuf { float y[]; } yb;
+// Same underlying planar weight VkBuffer bound as uvec4 for 16-byte vector loads of the qs plane.
+layout(set = 0, binding = 3) readonly buffer WVBuf { uvec4 v[]; } wbv;
+
+layout(push_constant) uniform Push { uint m; uint n; uint k; uint aux; } pc;
+
+shared float sh_x[4][32];
+shared float sh_scale[32];
+
+float code_from_u32(uint word, uint byte_idx) {
+    uint byte_val = (word >> (byte_idx * 8u)) & 0xFFu;
+    int q = int(byte_val) - (byte_val >= 128u ? 256 : 0);
+    return float(q);
+}
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;  // 0..31 -> N column within tile
+    const uint ty = gl_LocalInvocationID.y;  // 0..3  -> M row within tile
+    const uint m = gl_WorkGroupID.y * 4u + ty;
+    const uint n = gl_WorkGroupID.x * 32u + tx;
+    const uint K = pc.k;
+    const uint nblocks = K / 32u;
+    const bool valid = (m < pc.m) && (n < pc.n);
+
+    float acc = 0.0;
+    for (uint b = 0u; b < nblocks; ++b) {
+        // Cooperative load of the 4 x 32 X tile: 128 threads load 128 floats.
+        const uint lin = ty * 32u + tx;
+        if (lin < 128u) {
+            uint xr = lin >> 5u;
+            uint xk = lin & 31u;
+            uint gm = gl_WorkGroupID.y * 4u + xr;
+            sh_x[xr][xk] = (gm < pc.m) ? xb.x[gm * K + b * 32u + xk] : 0.0;
+        }
+        if (ty == 0u) {
+            if (n < pc.n) {
+                uint sidx = n * nblocks + b;
+                uint s_word = (pc.n * K) / 4u + (sidx >> 1u);
+                uint packed_sc = wb.w[s_word];
+                uint half_bits = (packed_sc >> ((sidx & 1u) * 16u)) & 0xFFFFu;
+                sh_scale[tx] = unpackHalf2x16(half_bits).x;
+            } else {
+                sh_scale[tx] = 0.0;
+            }
+        }
+        barrier();
+
+        if (valid) {
+            const float scale = sh_scale[tx];
+            // 32 qs bytes per (row n, block b) are two consecutive 16-byte uvec4 vectors because K % 64 == 0.
+            uint v_base = (n * K) / 16u + b * 2u;
+            uvec4 v0 = wbv.v[v_base];
+            uvec4 v1 = wbv.v[v_base + 1u];
+            uint words[8] = uint[8](v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w);
+            float xs[32];
+            for (uint j = 0u; j < 32u; ++j) {
+                xs[j] = sh_x[ty][j];
+            }
+            for (uint wi = 0u; wi < 8u; ++wi) {
+                uint word = words[wi];
+                uint j0 = wi * 4u;
+                acc += xs[j0 + 0u] * (code_from_u32(word, 0u) * scale);
+                acc += xs[j0 + 1u] * (code_from_u32(word, 1u) * scale);
+                acc += xs[j0 + 2u] * (code_from_u32(word, 2u) * scale);
+                acc += xs[j0 + 3u] * (code_from_u32(word, 3u) * scale);
+            }
+        }
+        barrier();
+    }
+
+    if (valid) {
+        yb.y[m * pc.n + n] = acc;
+    }
+}

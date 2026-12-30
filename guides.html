@@ -34,7 +34,7 @@
 <meta name="twitter:description" content="Find an older Intel Arc Pro B70 recipe by model, card count and runtime. For new setups, use the Arcane download page. Check the exact settings and validation limits for each result.">
 <meta name="twitter:image" content="https://neural.download/og-image.png">
 <meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
-<script type="application/ld+json">{"@context": "https://schema.org", "@type": "CollectionPage", "name": "Recipes for Intel Arc Pro B70 — neural.download", "headline": "Recipes for Intel Arc Pro B70 — neural.download", "description": "Find an older Intel Arc Pro B70 recipe by model, card count and runtime. For new setups, use the Arcane download page. Check the exact settings and validation limits for each result.", "url": "https://neural.download/guides.html", "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download lab", "url": "https://neural.download/"}, "isAccessibleForFree": true, "dateModified": "2026-12-11"}</script>
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "CollectionPage", "name": "Recipes for Intel Arc Pro B70 — neural.download", "headline": "Recipes for Intel Arc Pro B70 — neural.download", "description": "Find an older Intel Arc Pro B70 recipe by model, card count and runtime. For new setups, use the Arcane download page. Check the exact settings and validation limits for each result.", "url": "https://neural.download/guides.html", "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download lab", "url": "https://neural.download/"}, "isAccessibleForFree": true, "dateModified": "2026-12-29"}</script>
 <link rel="stylesheet" href="site.css">
 <style>
   main { padding: 30px 0 20px; }
@@ -196,7 +196,7 @@
 
         <h3>1. Attach the projector once</h3>
         <p>On one B70, fetch the Qwen3.5-4B Q4_K_M weights and matching image projector. Put <code>start.png</code> and <code>clip.mp4</code> in a <code>media</code> directory under your current directory. Install Pillow for PNG and FFmpeg with ffprobe for video.</p>
-        <pre><code>b70 pull qwen3.5-4b --vision --no-engine
+        <pre><code>b70 pull qwen3.5-4b --vision
 ARCANE_IMAGE_ROOT="$PWD/media" ARCANE_AUDIO_HELPER_CARD=0 \
   b70 serve qwen3.5-4b --slots 1 --quality lossless --port 8001</code></pre>
         <p><strong>Zero-flag vision.</strong> On compatible single-slot launches, <code>b70 run</code>, <code>b70 serve</code> and <code>b70d</code> auto-attach an on-disk <code>mmproj-*.gguf</code> beside the model. Keep just the matching file there. Auto-attach never downloads it. Use <code>--no-vision</code> to opt out. The direct Python server takes an explicit path such as <code>--vision /models/mmproj-BF16.gguf</code>.</p>
@@ -228,7 +228,7 @@ curl -fsS http://127.0.0.1:8001/v1/chat/completions \
 
         <h3 id="vision-helper">Give a text model OCR on a second card</h3>
         <p>Stop the previous server first. Keep the Qwen weights and projector from step 1. This runs GLM on card 0 and a vision helper on card 1. The helper starts with the model and passes extracted text to GLM. Selecting a helper suppresses native auto-attach. The audio idle timer only controls speech.</p>
-        <pre><code>b70 pull glm-4.7-flash-ud-q4-k-xl --no-engine
+        <pre><code>b70 pull glm-4.7-flash-ud-q4-k-xl
 b70 serve glm-4.7-flash-ud-q4-k-xl --cards 0 --slots 1 --port 8001 \
   --vision-helper qwen3.5-4b --vision-helper-card 1 --vision-helper-mode ocr</code></pre>
         <p>Check <code>vision_helper</code> in <code>/health</code>. For scene descriptions use <code>--vision-helper-mode describe</code>. An existing helper can also be reached with <code>--vision-helper http://127.0.0.1:8002/v1</code> in place of the model and card flags.</p>
@@ -245,7 +245,7 @@ b70 serve glm-4.7-flash-ud-q4-k-xl --cards 0 --slots 1 --port 8001 \
       <summary>OpenAI, Ollama, Anthropic &amp; Claude Code</summary>
       <div class="recipe">
         <p>Use the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md">current Arcane server</a> on loopback. If Qwen3.5-4B is already serving on port 8001, keep it running. Otherwise, start this text-only server with the current bundle selected in <code>B70_ENGINE_DIR</code>.</p>
-        <pre><code>b70 pull qwen3.5-4b --no-engine
+        <pre><code>b70 pull qwen3.5-4b
 b70 serve qwen3.5-4b --quality lossless --slots 1 --no-vision --port 8001</code></pre>
         <p>Use another terminal for requests. Confirm <code>status</code> is <code>ready</code> and use the loaded ID in every request. These examples assume default local access. If you enabled <code>B70_API_KEY</code>, add <code>-H "Authorization: Bearer $B70_API_KEY"</code> to curl.</p>
         <pre><code>curl -fsS http://127.0.0.1:8001/health

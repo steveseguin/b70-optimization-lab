@@ -1,7 +1,8 @@
 # Inference Kernel Contract (IKC) — Vendor-Neutral Consensus Plan, Spec Outline, DoD & GTM Strategy
 
-**Status:** Draft v0.3 — 4-Model Full-Tree Audited Consensus (pre-publication; external publishing requires explicit owner approval per `AGENTS.md` Authorization Boundary #4)  
-**Date:** 2026-12-28 (verified against repository commit `112315301ea3`)  
+**Status:** Internal Freeze v0.9 (`ikc-v0.9-internal`, Wave-73E — pre-publication; external publishing requires explicit owner approval per `AGENTS.md` Authorization Boundary #4)
+**Date:** 2026-12-29 (Phase 0a–2D2 verified through commit `6f505a6a54`; original draft audited against `112315301ea3`)
+**Fleet Ownership Note:** Per the 2026-12-29 3-machine fleet split, **Phase 3 & Phase 4 are handed off to `steve-b70s` (`1× B70 / 117.65 GiB RAM`)** (not abandoned); `ikc-v0.9-internal` unlocks `steve-b70s`'s Track 2 while the 6-card lab proceeds to `arcane-v2.9-universal` → `Hy4.1-flash` (`#649`) → `6×` DeepSeek-V4.1-Flash.
 **Consensus Panel:** Codex Astra 6.3 (`xhigh`) · Claude Opus 5.6 (`high`) · Gemini 4 Carbon Pro · Kimi K3.2 Flash (`high`)  
 **Lineage:** Evolves [Intel Xe Kernel Blueprint](intel-xe-kernel-blueprint.md) (Draft v0.1, 2026-12-27) into a **vendor-neutral open inference kernel contract & conformance kit**, with Arcane as the first `intel-xe` reference implementation.
 
@@ -68,14 +69,23 @@
 Pure Python 3 stdlib single-file zipapp (bundled profile discovery via `importlib.resources` / `zipfile`). Subprocess JSON/raw-buffer adapter protocol so external engines never link `IKC` code.
 
 - **Exit codes & terminal states:** `0=pass`, `1=fail`, `2=usage/schema_error`, `3=safety/env_refusal`, `4=inconclusive`, `5=unsupported`. `native_fallback` and `skipped` are **per-bucket receipt states** (a run containing `pass` plus preregistered `native_fallback`/`skipped` exits `0` only when coverage/non-empty-migration gates are met, otherwise `1`; at engine runtime, `inconclusive` triggers `native_fallback`).
-- `ikc scan <binary|code-object|log> [--profile <id>] [--sarif out.sarif]` — **zero GPU, zero manifest, zero code change** spill/private-mem/ABI scanner. (`--profile` choices discovered dynamically from `profiles/<id>/profile.json`; raw SPIR-V or missing probe binaries emit `unsupported` rather than false `pass`; a binary scan alone cannot prove numerical parity.)
+The commands implemented in `ikc.pyz` are exactly:
+- `ikc scan <binary|code-object|log> [--profile <id>] [--sarif out.sarif] [--json]` — **zero GPU, zero manifest, zero code change** offline spill/scratch scanner. Default stdout is a one-line human summary plus indented per-offender lines; `--json` emits the full report. Spills fail (`exit 1`), while scratch/private/stack/thread-buffer-only usage without spills warns (`exit 0`, `status="warn"`). For `vulkan`, a nonzero `Scratch Memory Size` statistic likewise warns with `exit 0` when all spills are `0`. (`--profile` choices are discovered dynamically from `profiles/<id>/profile.json`; unsupported inputs emit `unsupported` / `exit 5` rather than a false `pass`; a binary scan alone cannot prove numerical parity.)
 - `ikc check --demo` — offline `< 5 MB` synthetic PRNG self-test demonstrating real catches (corrupted packing, FMA drift, spill, invalid timing).
-- `ikc check --static <manifest-or-dir>` / `ikc check --level L,N,X <contract.json>` — schema + cross-ref validator, layout bijection vectors, env-check (`getenv`/`secure_getenv`/`environ`/`env_*`, `#include <...>` local hops, nonexistent-file fail, separate shrink-only mutable-state allowlist), oracle check.
-- `ikc bench --plan <plan.json> --adapter <cmd>` — preregistered A/A + independent randomized `ABBA`/`BAAB` device-time runner with paired log-ratio Student-$t$ + block-mean bootstrap LCB (adapter-dependent; outside the zero-code hook).
-- `ikc verify <receipt.json>` — recomputes all ratios, LCBs, bucket completeness, host/driver/compiler tags, and hashes from raw evidence (**never trusts producer `ok: true`**).
-- `ikc calib --profile <id>` — generalized calibration tool emitting `ikc.hw-profile.v1` (preserving `xe-calib.v1` compatibility) with read-only cold-DRAM flush, high-entropy PRNG inputs, `compiler_version`/`ocloc_version`, and strict device-timestamp separation.
-- `ikc report <receipt.json> --md` — generates paste-ready Markdown PR receipt tables showing `pass`, `native_fallback`, `inconclusive`, `unsupported`, `skipped`, and `fail` rows honestly.
-- **Backward-compat shim:** `arcane/tests/arcane_kernel_gate.py` remains a thin shim re-exporting `build_parser` and `cmd_*` so existing CI workflows and tests stay green.
+- `ikc check --static <manifest-or-dir> [--profile <id>] [--layouts PATH] [--oracles PATH]` — G0 contract schema + cross-reference validator (`conformance=True`, layout/oracle resolution, numeric bounds and status checks).
+- `ikc check-layout [layout_id] [--list] [--type T] [--raw F --packed F --rows N --cols K] [--cmd CMD]` — verifies built-in or supplied layout pack/unpack bijection vectors against reference layouts. `--cmd CMD` tests an external packer on the built-in vectors, run as `CMD pack|unpack TYPE N K IN OUT`; it cannot be combined with `--raw`/`--packed`.
+- `ikc plan` (`--host-id`, `--driver-version`, `--compiler-version`, `--oracle-id`, `--profile-id`, `--buckets`, `--aa-samples`, `--baseline-artifact|--baseline-sha256`, `--max-n-pairs`, `--order-seed`, `--out`) / `ikc plan --validate <plan.json>` — generates or validates a preregistered `ikc.plan.v1` JSON document with a mandatory `plan_sha256` and seed-deterministic `ABBA`/`BAAB` `block_order`.
+- `ikc verify <receipt.json> [--plan-sha256 <sha256>]` — recomputes all ratios, LCBs, bucket completeness, host/driver/compiler tags, and hashes from inline raw evidence against the pinned plan, including its `block_order` and `buckets` when preregistered (**never trusts producer `ok: true`**).
+- `ikc compare <baseline.json> <candidate.json> [--json] [--md]` — compares two `scan --json` reports (new spills vs. new scratch warnings) or two timing receipts / verification outputs (per-bucket status and LCB changes). A bucket that leaves `pass` for any other state, a scan that goes from `pass`/`warn` to `fail`/`unsupported`, and more or larger log spills are regressions (`exit 1`). Unrecognized inputs and mismatched profiles are errors.
+- `ikc report <receipt.json> [--plan-sha256 <sha256>] [--md]` — renders verified per-bucket results as JSON or a paste-ready Markdown table showing `pass`, `native_fallback`, `inconclusive`, `unsupported`, `skipped`, and `fail` rows honestly.
+- `ikc abba-ci --native <csv|json> --candidate <csv|json> --aa-samples <spec> --order-seed N --block-order <list> --buckets <list> --expected-buckets <list> [--threshold 0.99]` — paired one-sided Student-$t$ and independent block-mean bootstrap interval check on A/A-calibrated `ABBA`/`BAAB` device-time observations.
+- Profile-gated commands, registered only by the `intel-xe` profile (`register_gates: true`):
+  - `ikc env-check [paths...] --root DIR|--include-root DIR` — audits header dependencies, environment reads and mutable state.
+  - `ikc spill-check [image] [--baseline IMAGE] [--ocloc-log LOG] [--ocloc-exit N] [--require-zero-all]` — audits AOT images and compiler logs against a baseline or zero.
+  - `ikc isa-diff <baseline> <candidate>` — compares normalized disassembly and, when supplied, execution metadata.
+  - `ikc g0-validate [manifest-or-dir] [--all] [--layouts PATH] [--oracles PATH]` — validates G0 manifests without the stricter conformance rules of `ikc check --static`.
+
+`ikc bench` and `ikc calib` are **not implemented** and are no longer claimed here. **`llama.cpp` adapter and upstream PR work is permanently retired** (external engine integrations are out of scope for `ikc.pyz`, which remains a vendor-neutral offline toolkit). Repository-specific header/allowlist defaults live in `tools/ikc/bindings/arcane_gate.py` (excluded from `ikc.pyz`) and are wired by the thin compatibility shim at `arcane/tests/arcane_kernel_gate.py`.
 
 ---
 
@@ -160,7 +170,9 @@ Every gate bug fix requires **1 negative regression test that fails on today's c
 2. **Retire both allowlists cleanly:** Apply all three §3.2 mechanisms so `arcane/include/kernels/` reaches **`0` allowlisted env-reading headers** AND **`0` entries in the shrink-only mutable-state allowlist**, while meeting both Lossless (`EXACT`) and Opt-In (`BOUNDED`/`LOSSY`) `S_contracted` / `S_g2_passed` targets.
 3. **Whole-binary vs contracted spill accounting:** Every graduated/contracted IKC kernel must be **`0/0/0`** (`spills=0, priv=0, ptmb=False`); whole-binary inventory runs with **`allow_unlisted: false`** (including driver-compiled/embedded SPIR-V video modules `xe2_video_l0_{gemm,fa2}.hpp`) allowing **zero new regressions** while remaining legacy debt (`6/19/31` in Wave-66) is budgeted and eliminated separately.
 
-### Phase 3 — Real Tier B Op, In-House 2nd Backend Profile (`vulkan` on B70) & Offline ROCm/CUDA Scanners
+### Phase 3 — Real Tier B Op, In-House 2nd Backend Profile (`vulkan` on B70) & Offline ROCm/CUDA Scanners *(Handed off to `steve-b70s`)*
+
+> **Fleet ownership (2026-12-29):** Actively owned by **`steve-b70s` (`1× B70 / 117.65 GiB RAM`)** — not abandoned. Wave-IKC1B already landed typed Level Zero handles in `arcane_tier_b_v0.h` and offline `amd-rocm` / `nvidia-cuda` static parsers (`34/34` fixture tests).
 
 1. **Tier B's First Real Graduating Ops (Arcane hot path stays 100% Tier A):**
    - **Op 1 — `q8_planar_gemm` + newly built fused `rms_norm_q8_planar_qkv`:**
@@ -173,16 +185,17 @@ Every gate bug fix requires **1 negative regression test that fails on today's c
    - **Named minimum `v1.0` op set & baselines:**
      - `L`: `ikc:layout/q8_0-planar@1` bijection.
      - `N` + `X`: `rms_norm_row` + `q8_planar_gemm` Vulkan compute shaders (unavailable spill counters emit `null` + `unsupported` per `backend_caps`).
-     - **`P-method` (methodology validation):** `ikc bench` ABBA using Vulkan timestamp queries against a naive Vulkan compute baseline is explicitly labeled **methodology validation** (`P-method`). True **`P` qualification** is reserved for the fastest frozen matched Vulkan implementation on a named real-shape E2E micro-workload (no paper baselines).
+     - **`P-method` (methodology validation):** an external runner's ABBA run (Vulkan timestamp queries against a naive Vulkan compute baseline, receipts checked with `ikc verify`) is explicitly labeled **methodology validation** (`P-method`). True **`P` qualification** is reserved for the fastest frozen matched Vulkan implementation on a named real-shape E2E micro-workload (no paper baselines).
 3. **Offline Static Scanners (`offline-static-only`):**
    - Ship `profiles/amd-rocm/` (HSACO/ELF metadata) and `profiles/nvidia-cuda/` (`ptxas -v` log) with checked-in fixture tests. Clearly marked `offline-static-only` until hardware owners run live profiles.
 
-### Phase 4 — External Adapter #1 (`llama.cpp` SYCL) & `IKC v1.0` Freeze
+### Phase 4 — External Adapter Retirement & `IKC v1.0` Freeze
 
-- Build local pinned `llama.cpp` SYCL Tier A adapter (`xetile16_v0` / `q8_0-planar` `pack_on_upload` from read-only `mmap`, plugging into `test-backend-ops`, one-flag rollback, permanent `native_fallback` per bucket on `fail` **or `inconclusive`**, full FP16 KV on lossless runs).
-- **Anti-gaming requirement:** Adoption qualification requires **demonstrated migrated dispatch and verified tokens in eligible buckets** — an adapter that falls back everywhere fails qualification.
-- **Intentional Tier B Status at `v1.0`:** Because Phase 4's `llama.cpp` SYCL adapter is Tier A, **Tier B intentionally remains `@status: experimental` at `IKC v1.0`** until an external design partner generates real tokens through it.
-- Freeze **`IKC v1.0`** once `intel-xe` + `vulkan` (B70) + `llama.cpp` SYCL all pass with zero Core patches. External publication and upstream PRs remain owner-gated (`AGENTS.md`).
+> **Permanently retired (2026-12-29):** All `llama.cpp` adapter and upstream PR work is **permanently retired**. No local `llama.cpp` adapter or PR will be built or submitted. Future non-Arcane engine adoption, if any, must come from an external engine via the external adapter protocol above.
+
+- GPU benchmark runners and hardware calibration tools run externally and produce `ikc` receipts for `ikc verify` / `ikc compare`.
+- **Intentional Tier B Status at `v1.0`:** **Tier B intentionally remains `@status: experimental` at `IKC v1.0`** until an external design partner generates real tokens through it.
+- Freeze **`IKC v1.0`** on the vendor-neutral Core and backend profiles passing with zero Core patches. External publication remains owner-gated (`AGENTS.md`).
 
 ---
 
@@ -194,9 +207,9 @@ Every gate bug fix requires **1 negative regression test that fails on today's c
 - [x] **Phase 0b:** `xe2_gqa_splitk.hpp:362` process-wide global scratch pool removed across all 13 direct acquisitions in 5 headers; per-queue caller-owned workspace tested with overlapping queues. — Receipt: [`results/ikc-phase0b-wave69.md`](../results/ikc-phase0b-wave69.md) (`13 → 12` mutable-state sites, `5,174/0` 0-ULP 2-queue async overlap GPU, `105/105` M-invariance, `41,275/0` CPU ASan+UBSan+LSan, `.ze_info` `+0/+0/+0`, `new_or_changed=[]`, `TOTAL_NEW_GPU_FAULTS=0`).
 - [x] **Phase 0c:** Canonical 12-family roster frozen; driver/compiler/host-pinned baselines recorded under `systemd-run --user` (separate Lossless `EXACT` vs Opt-In ledgers); NEO `40734` ~10× burst-launch gap re-measured on one host (profiling ON vs OFF). — Receipt: [`results/ikc-phase0c-wave71.md`](../results/ikc-phase0c-wave71.md) (`12/12` roster frozen, `11/12` live + pinned `nemochonk`, `TOTAL_NEW_GPU_FAULTS=0`, `probe_neo40734_launch` `empty_kernel N=500` `0.328–1.961 µs/k` submit across both `26.22` and `26.44.40734.8` on `steve-TURIND8-2L2T`; `19.751 µs/k` originated in `steve-b70s` / `icpx 2026.3.0` / `26.44.40734.11` and was not reproduced here).
 - [x] **Phase 1:** Every header in the exact Phase-0a-triaged chokepoint list is removed from `kernel_gate_env_allowlist.json` (`env-check` non-allowlisted count) with zero-diff ISA + host dispatch/token-hash verification; all `5/12` direct families have complete `G0–G2` receipts (`MXFP4` explicitly `experimental`, `qwen4_iq3_iq12_moe_dpas` measured); `0` new allowlist entries. — Receipt: [`results/ikc-phase1-wave72.md`](../results/ikc-phase1-wave72.md) (`65 → 56` env allowlist, `0` added, `9/9` freed headers `0` `.text.*` diffs & `6,421/6,421` `.ze_info` variants exact, `6/19/31` `+0/+0/+0`, `qwen4` `n=8` `PASS` / `muse_glimmer` `PASS` [`host_wall_decode_ms`], `ltx25` `PASS` / `minimax_h3` `PASS` [2-rep repeat hash, byte-identical `v2.8`], `nemochonk` Card-4 standalone `311/311` `0-ULP` `experimental` [E2E pinned Phase 0c, `host_ram_unavailable_on_6card_lab`], `qwen4_iq3_iq12_moe_dpas` 7/7 `<=0.0004394` on `normal_bounded` with `stress_fp16_max` saturation recorded, `TOTAL_NEW_GPU_FAULTS=0`; note `22` unrelated IGC rebuild `.text.*` diffs verified via live ABBA CI with no `zero_diff_isa` shortcut).
-- [ ] **Phase 2:** Every shared kernel at `>= 5%` step time & `>= 2` consumers passes `G0–G3`; all `12/12` families meet GPU step-time ledgers (`S_contracted >= 90%` decode/DiT, `>= 85%` prefill/VAE; `S_g2_passed >= 85%` of contracted time excluding `native_fallback`, with Lossless `EXACT` and Opt-In ledgers reported separately); Lossless token-hash + full 16-bit KV gates pass; `arcane/include/kernels/` has **`0` allowlisted env-reading headers** AND **`0` entries in the mutable-state allowlist**; contracted/graduated kernels pass **`0/0/0`**, whole-binary inventory passes with `allow_unlisted: false` & zero new regressions (including embedded SPIR-V video modules; legacy `6/19/31` debt tracked separately).
+- [ ] **Phase 2:** Every shared kernel at `>= 5%` step time & `>= 2` consumers passes `G0–G3`; all `12/12` families meet GPU step-time ledgers (`S_contracted >= 90%` decode/DiT, `>= 85%` prefill/VAE; `S_g2_passed >= 85%` of contracted time excluding `native_fallback`, with Lossless `EXACT` and Opt-In ledgers reported separately); Lossless token-hash + full 16-bit KV gates pass; `arcane/include/kernels/` has **`0` allowlisted env-reading headers** AND **`0` entries in the mutable-state allowlist**; contracted/graduated kernels pass **`0/0/0`**, whole-binary inventory passes with `allow_unlisted: false` & zero new regressions (including embedded SPIR-V video modules; legacy `6/19/31` debt tracked separately). — *Wave-73C/73D1/73D2/73E status (`ikc-v0.9-internal`):* env/mutable allowlists retired **`0/0`** (`66/0/0/0/0`, Wave-73C), `7/7` G0 manifests (`1` stable / `6` experimental, Wave-73D1), `24/24` live isolated device-timestamp capture (`TOTAL_NEW_GPU_FAULTS=0`, Wave-73D2) → [`results/ikc-ledgers-phase2-v2.json`](../results/ikc-ledgers-phase2-v2.json) (`11/12` Lossless + `11/12` Opt-In `T_total_dev`, `22/24` non-null `S_contracted`, `0/24` non-null `S_g2_passed`; `nemochonk` waived on 6-card lab and qualified live at `68.94 tok/s` on `steve-b70s` in Wave-IKC1B). Kept unchecked until `S_contracted`/`S_g2_passed` numeric target closure binds G2 receipts.
 - [ ] **Phase 3:** Tier B real-weight replay (`q8_planar_gemm` + newly built `rms_norm_q8_planar_qkv`) passes its separately qualified `BOUNDED` oracle (explicit intermediate rounding + passing `task_gate_id`) with published single+burst Tier B vs Tier A tables (both `imm` and `reg`), `ocloc` N/N+1 ABI check, and fault-injection tests; `vulkan` on B70 passes Core `L`, `N`, `X` (honest `null`/`unsupported` for driver-unexposed spill fields), `P-method` (naive baseline methodology validation), and `P` (fastest frozen matched Vulkan implementation) with zero Core hacks; `amd-rocm` and `nvidia-cuda` offline scanner fixtures pass.
-- [ ] **Phase 4:** Local pinned `llama.cpp` SYCL adapter demonstrates migrated dispatch and verified tokens in eligible buckets (not all-fallback!) with intact read-only `mmap` SHA-256, `exp(log_LCB95) >= 0.99` or `native_fallback` (on `fail` or `inconclusive`) per bucket, full 16-bit KV on lossless presets, and one-flag rollback.
+- [ ] **Phase 4:** External engine conformance via external runners feeding verified receipts into `ikc verify`/`ikc compare` (`llama.cpp` adapter/PR work permanently retired).
 
 ### Milestone Checklists
 
@@ -205,15 +218,15 @@ Every gate bug fix requires **1 negative regression test that fails on today's c
   - [ ] Every shared kernel at `>= 5%` step time & `>= 2` consumers passes `G0–G3`; `0` allowlisted env-reading headers and `0` mutable static/global state entries in `arcane/include/kernels/`.
   - [ ] Every migrated bucket passes `zero_diff_isa` (incl. geometry/GRF/SLM/barriers + matched E2E A/A smoke) or `exp(log_LCB95) >= 0.99` against a **frozen best baseline** (paired log-ratios, Student-$t$ + block-mean bootstrap agree), or uses tested `native_fallback` (reported separately, never counted as `pass`).
   - [ ] `0` unmeasured entries marked `stable`; Lossless lanes preserve exact token hashes (`>= 2` fresh processes/arm smoke gate) and full 16-bit KV; graduated/contracted kernels `0/0/0`, whole-binary `allow_unlisted: false` with zero regressions, `TOTAL_NEW_GPU_FAULTS=0`.
-- **Conformance Kit v1.0 Ready (requires Phase 4 external adapter for `IKC v1.0` freeze):**
+- **Conformance Kit v1.0 Ready:**
   - [ ] Single-file `ikc.pyz` (Python 3 stdlib only; `importlib.resources`/`zipfile` discovery; profile-specific minimal YAML subset parser inside `profiles/intel-xe/`) passes all Core tests on a clean host with **no GPU, no oneAPI, and no Arcane checkout**.
   - [ ] All `ikc.*.v1` schemas frozen with written SemVer compatibility policy; independent implementer reproduces a layout's golden bytes from `ikc.layout.v1` JSON alone.
   - [ ] Mutation/negative test suite catches `100%` of seeded faults: wrong byte, FMA drift, `lossless: true` AND `called_lossless: true` on non-`EXACT`/unbound op, unmeasured bound, `NaN`/`Inf` bound, unresolved nested `downstream_compute_oracle_bindings` oracle, `secure_getenv`/`environ`, `#include <...>` env bypass, nonexistent header to `env-check`, hidden mutable static/global pool, `xetile16_v0` caller-scratch heap alloc / overlap, `4 B` spill, `spill_fill_space`, `spilled around N`, missing-key/v2 JSON (`layouts_v0.json` fed to `spill-check`), unparseable spill log, benign `"0 spills"` log (must NOT false-fail!), empty `isa-diff` files, dropped preregistered bucket, chained baseline, missing A/A or `n=2`/undersized `n_pairs`, `NaN`/`Inf` ABBA timing, `sigma_aa == 0`, Student-$t$ vs. block-mean bootstrap disagreement, `LCB=0.9899`, mixed host+device `xe_calib` samples, `bool` in int field, `unsupported` disguised as `pass`, and detectable wrong-context/overlapping Tier B args (raw L0 limitations disclosed as `unverifiable_by_host_api`).
   - [ ] `>= 2` real backend profiles (`intel-xe` + `vulkan` on B70) pass Core conformance end-to-end with zero Core modifications.
-  - [ ] `IKC v1.0` freeze gate: Phase 4's `>= 1` non-Arcane engine (`llama.cpp` SYCL adapter, see `External Adoption Ready` below) demonstrates migrated dispatch and passes with zero Core patches.
+  - [ ] `IKC v1.0` freeze gate: vendor-neutral Core and `ikc.pyz` pass offline conformance suites on clean hosts with zero vendor-specific Core patches.
 - **External Adoption Ready:**
   - [ ] Clean-host timed quickstart reaches a useful report in **`<= 5 minutes`** with zero model downloads.
-  - [ ] `>= 1` non-Arcane engine (`llama.cpp` SYCL) passes conformance in reproducible CI/local run with zero Arcane internal dependencies and verified non-trivial migrated dispatch.
+  - [ ] Any external engine claiming adoption passes conformance in reproducible CI/local run via external runners and `ikc verify` with zero internal dependencies (`llama.cpp` adapter/PR work permanently retired).
   - [ ] Split licenses + SPDX CI check, GGML quant-table MIT attribution audit, name/trademark collision check, `CONTRIBUTING.md`, and "IKC Conformant" mark policy (must link passing `ikc.receipt.v1` hash) complete.
   - [ ] Explicit owner sign-off recorded (`AGENTS.md` Authorization Boundary #4).
 
@@ -228,26 +241,31 @@ Every gate bug fix requires **1 negative regression test that fails on today's c
 python3 ikc.pyz scan ./build/my_engine --sarif out.sarif
 python3 ikc.pyz check --demo
 
-# Step 2 (Optional engine adapter): preregistered A/A + ABBA bench & PR table
-python3 ikc.pyz bench --plan 3bucket.json --adapter ./my_adapter --out receipt.json
+# Step 2 (External GPU runner): generate plan, run external bench runner, verify & compare receipts
+python3 ikc.pyz plan --host-id H --driver-version D --compiler-version C \
+  --oracle-id O --profile-id intel-xe --baseline-artifact ./baseline.bin \
+  --buckets b0,b1 --aa-samples aa.json --out 2bucket.plan.json
+# External GPU benchmark runner consumes 2bucket.plan.json and emits receipt.json (not an ikc.pyz subcommand).
+python3 ikc.pyz verify receipt.json --plan-sha256 <plan_sha256>
+python3 ikc.pyz compare baseline.receipt.json receipt.json --md
 python3 ikc.pyz report receipt.json --md
 ```
 
-- `scan` inspects supported compiled code objects / compiler logs (Intel AOT/JIT SPIR-V binary cache, AMD HSACO/ELF, NVIDIA `ptxas -v` logs) in `< 10s` offline and emits **SARIF** for GitHub Code Scanning. Raw SPIR-V alone returns `unsupported` for final driver-JIT spills, and a binary scan alone cannot establish numerical parity.
+- `scan` inspects supported compiled code objects / compiler logs in `< 10s` offline and emits **SARIF** for GitHub Code Scanning. Raw SPIR-V alone returns `unsupported` for final driver-JIT spills, and a binary scan alone cannot establish numerical parity.
 - `check --demo` runs `< 5 MB` synthetic PRNG fixtures showing real catches (corrupted packing, FMA drift, spill, invalid timing).
-- `bench` + `report --md` (adapter-dependent, outside the zero-code hook) produces a paste-ready PR table showing per-bucket `EXACT`/`BOUNDED`/`LOSSY`, spill count (or `unsupported`), `LCB95`, host/driver/compiler tags, and honest `native_fallback` rows.
+- `plan` + external GPU benchmark runner + `verify`/`compare`/`report --md` produces a paste-ready PR table with preregistered A/A-calibrated `ABBA`/`BAAB` receipts. Hardware calibration likewise runs externally and feeds A/A samples into `ikc plan`.
 
 ### 5.2 Adoption Sequence
 
-1. **`llama.cpp` SYCL (Anchor):** Lead with a real bug/spill finding + `test-backend-ops` integration + optional Tier A `xetile16_v0`/`q8_0-planar` read-only `mmap` `pack_on_upload` with one-flag rollback (local pinned patch first; upstream PR owner-gated).
-2. **`b-line` & `xe-serve` (Design Partners):** Offer free `ikc scan` spill/ABI reports + `ikc calib` B50/B70 hardware profiles + optional zero-`libsycl` Tier B `.zebin` modules (`q8_planar_gemm` / `rms_norm_q8_planar_qkv`), inviting *their* layouts as peer `ikc.layout.v1` entries.
-3. **`vLLM-XPU`:** After `llama.cpp` proves Core survives foreign runtimes — enter via conformance CI + advisory `HostPolicy` + PyTorch custom-op shim (never impose Arcane's host-RAM/single-context guardrails).
-4. **Non-Intel Engines (`llama.cpp` Vulkan/ROCm/CUDA, `vLLM`, `SGLang`, `MLX`):** Lead with `vulkan` on B70 + offline ROCm/CUDA scanners; pitch **BYO-kernel conformance** (honest `EXACT`/`BOUNDED`/`LOSSY` labels, spill CI, A/A-calibrated ABBA) — never try to force Intel tiles onto CUDA/ROCm maintainers.
+1. **`llama.cpp` adapter and PR work:** **Permanently retired** — do not propose, build, or revive a `llama.cpp` adapter or upstream PR.
+2. **`b-line` & `xe-serve` (Design Partners):** Offer free `ikc scan` spill reports + external calibration profiles + optional Tier B modules (`q8_planar_gemm` / `rms_norm_q8_planar_qkv`), inviting *their* layouts as peer `ikc.layout.v1` entries.
+3. **`vLLM-XPU`:** Enter via conformance CI + advisory `HostPolicy` + PyTorch custom-op shim (never impose host-RAM/single-context guardrails).
+4. **Non-Intel Engines (`vLLM`, `SGLang`, `MLX`):** Lead with `vulkan` + offline ROCm/CUDA scanners; pitch **BYO-kernel conformance** (honest `EXACT`/`BOUNDED`/`LOSSY` labels, spill CI, A/A-calibrated ABBA via external runners) — never try to force vendor-specific tiles onto foreign runtimes.
 
 ### 5.3 `neural.download/ikc` & Repo Spin-Out
 
-- **Now (Phase 0–2):** Develop inside `b70-optimization-lab` under `spec/ikc/` + `tools/ikc/` (CI-enforced zero Arcane imports).
-- **Proposed Alpha (`v0.3`, pending explicit owner sign-off under `AGENTS.md` Boundary #4):** Publish `https://neural.download/ikc` with the 5-minute quickstart, single-file `ikc.pyz` download, versioned JSON schemas & registry explorer, `ikc calib` hardware profiles (`bmg_g31` live calibrated; `bmg_g21` clearly labeled AOT-build evidence until live hardware calibration runs), and an **honest per-bucket qualification matrix** explicitly displaying `pass`, `native_fallback`, `inconclusive`, `unsupported`, `skipped`, and `fail` rows (**no composite leaderboard!**).
+- **Now (Phase 0–2, frozen internally at `ikc-v0.9-internal` / Wave-73E):** Developed inside `b70-optimization-lab` under `spec/ikc/` + `tools/ikc/` (CI-enforced zero Arcane imports). Internal tag `ikc-v0.9-internal` unlocks `steve-b70s`'s Track 2 (Phase 3/4) with zero external publication.
+- **Proposed Alpha (`v0.3`, pending explicit owner sign-off under `AGENTS.md` Boundary #4):** Publish `https://neural.download/ikc` with the 5-minute quickstart, single-file `ikc.pyz` download, versioned JSON schemas & registry explorer, externally calibrated hardware profiles (`bmg_g31` live calibrated; `bmg_g21` clearly labeled AOT-build evidence until live hardware calibration runs), and an **honest per-bucket qualification matrix** explicitly displaying `pass`, `native_fallback`, `inconclusive`, `unsupported`, `skipped`, and `fail` rows (**no composite leaderboard!**).
 - **Standalone Repo / Domain:** Spin out a dedicated repo ONLY when a non-Arcane engine runs `ikc` in CI and an external co-maintainer steps up; neutral domain only upon multi-vendor co-governance.
 
 ### 5.4 Split Licensing (Zero Ambiguity, SPDX-Enforced)

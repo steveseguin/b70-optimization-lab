@@ -1,0 +1,4312 @@
+{
+  "wave": "Wave-75M2",
+  "title": "MiniCPM-o 5.5 Stage 2 Thinker Bring-Up on 1x Intel Arc Pro B70",
+  "models": "opus=W75M2 kimi=W75M2 astra=W75M2 carbon=W75M2",
+  "playbook": "no-change(MiniCPM-o 5.5 Stage 2 Thinker tap, output.weight validation, fine-grained B70_PROF GDN/MoE spans, and Card-4 baseline gate)",
+  "binary_sha256": "ac371d196f76bab003fe5294b7aa8fcbdea11bb411ed0ccf0cfa885d269adf46",
+  "baseline_binary_sha256": "524c2e499798b5373b1a20f8983e587e287488e3303fe409f3e81ebda423676c",
+  "ze_info": {
+    "images": 71,
+    "kernels": 6423,
+    "spills": 6,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 31,
+    "new_or_changed": []
+  },
+  "host_tests": {
+    "env_check_no_allowlist": "66/0/0/0/0",
+    "unit_tests": "24/24 OK",
+    "gate_self_test": "PASS"
+  },
+  "audits": {
+    "astra_xhigh": "FAIL(0/2/4) -> fixed",
+    "carbon_pro": "PASS(0/0/9) -> P2s folded"
+  },
+  "results": {
+    "meta": {
+      "engine": "/home/steve/b70-optimization-lab/arcane/build/b70_engine",
+      "gguf": "/mnt/fast-ai/llm-models/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q4_K_M.gguf",
+      "oracle_dir": "/mnt/fast-ai/ext/mco55-oracle-0f7114f0/fixtures",
+      "arcane_tokenizer": "/home/steve/b70-optimization-lab/arcane/build/arcane_tokenizer",
+      "card_env": {
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:4",
+        "ZE_ENABLE_PCI_ID_DEVICE_ORDER": "1",
+        "ZES_ENABLE_SYSMAN": "1"
+      },
+      "card_arg": "0",
+      "expected_bdf": "0000:a3:00.0",
+      "started_unix": 1798590623.5354044,
+      "finished_unix": 1798590990.6691494
+    },
+    "aborted": false,
+    "abort_reason": null,
+    "section1_oracle_parity": {
+      "cases": {
+        "code_nothink": {
+          "name": "code_nothink",
+          "pass": true,
+          "top1_match": true,
+          "parity_ok": true,
+          "dump_errors": [],
+          "run_pass": true,
+          "fail_reasons": [],
+          "prompt_len": 31,
+          "gen_requested": 64,
+          "logits": {
+            "n_vocab_compared": 248168,
+            "top1_match": true,
+            "dumped_top1_id": 71093,
+            "oracle_top1_id": 71093,
+            "top5_overlap": 5,
+            "top5_overlap_frac": 1.0,
+            "max_abs": 0.12948298454284668,
+            "rel_l2": 0.014224069790798852,
+            "cosine": 0.9998996313478188
+          },
+          "hidden": {
+            "max_abs": 0.14848655462265015,
+            "rel_l2": 0.015097789789770036,
+            "cosine": 0.9998860255043495
+          },
+          "tokens_vs_oracle": {
+            "exact_prefix_len": 64,
+            "exact_match_count": 64,
+            "exact_match_total": 64,
+            "exact_match_count_str": "64/64",
+            "exact_match_frac": 1.0,
+            "all_tokens_exact": true
+          },
+          "prefill": {
+            "tokens": 31,
+            "ms": 120.43,
+            "tok_s": 257.4,
+            "raw": "PREFILL 31 tok in 120.43 ms (257.4 tok/s)"
+          },
+          "decode": {
+            "tokens": 64,
+            "ms": 473.72,
+            "tok_s": 132.99,
+            "kv": "f16",
+            "raw": "DECODE  64 tok in 473.72 ms (132.99 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "vram_gib": 19.98,
+          "max_rss_kb": 446316,
+          "dumped_logits_sha256": "b5903086775b119016ef213c5192a7d917ce185989d7c3c4d8b8cbb22bfa127e",
+          "dumped_hidden_sha256": "c0cb9fc5cb793705b561a01a0e2ed4a9c633c1806936ca053dbfaa7e9e94b0d8",
+          "oracle_logits_fnv64": "3a53e2518b0015e4",
+          "oracle_emb_fnv64": "5a9dbe7b0b6e21a3",
+          "journal_fault_diff_clean": true
+        },
+        "math_nothink": {
+          "name": "math_nothink",
+          "pass": true,
+          "top1_match": true,
+          "parity_ok": true,
+          "dump_errors": [],
+          "run_pass": true,
+          "fail_reasons": [],
+          "prompt_len": 35,
+          "gen_requested": 64,
+          "logits": {
+            "n_vocab_compared": 248168,
+            "top1_match": true,
+            "dumped_top1_id": 1206,
+            "oracle_top1_id": 1206,
+            "top5_overlap": 5,
+            "top5_overlap_frac": 1.0,
+            "max_abs": 0.0751485824584961,
+            "rel_l2": 0.005426185799707835,
+            "cosine": 0.999985569329764
+          },
+          "hidden": {
+            "max_abs": 0.06633341312408447,
+            "rel_l2": 0.007111393910633962,
+            "cosine": 0.9999747177994354
+          },
+          "tokens_vs_oracle": {
+            "exact_prefix_len": 23,
+            "exact_match_count": 24,
+            "exact_match_total": 64,
+            "exact_match_count_str": "24/64",
+            "exact_match_frac": 0.375,
+            "all_tokens_exact": false
+          },
+          "prefill": {
+            "tokens": 35,
+            "ms": 113.77,
+            "tok_s": 307.6,
+            "raw": "PREFILL 35 tok in 113.77 ms (307.6 tok/s)"
+          },
+          "decode": {
+            "tokens": 64,
+            "ms": 526.28,
+            "tok_s": 119.71,
+            "kv": "f16",
+            "raw": "DECODE  64 tok in 526.28 ms (119.71 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "vram_gib": 19.98,
+          "max_rss_kb": 493648,
+          "dumped_logits_sha256": "2a3257379c2dfb5301f184c003d171ab9616cf323886fc12047cacf6f4c4f9e7",
+          "dumped_hidden_sha256": "0d72c7e2ee6785ab79865d10393d70cafe76344d07341f0c0ee9148c7c461669",
+          "oracle_logits_fnv64": "27cbe7a86046b2cd",
+          "oracle_emb_fnv64": "10a7c7e7356ebffc",
+          "journal_fault_diff_clean": true
+        },
+        "prose_nothink": {
+          "name": "prose_nothink",
+          "pass": true,
+          "top1_match": true,
+          "parity_ok": true,
+          "dump_errors": [],
+          "run_pass": true,
+          "fail_reasons": [],
+          "prompt_len": 24,
+          "gen_requested": 64,
+          "logits": {
+            "n_vocab_compared": 248168,
+            "top1_match": true,
+            "dumped_top1_id": 32,
+            "oracle_top1_id": 32,
+            "top5_overlap": 5,
+            "top5_overlap_frac": 1.0,
+            "max_abs": 0.08748626708984375,
+            "rel_l2": 0.007814897403355375,
+            "cosine": 0.9999697681413406
+          },
+          "hidden": {
+            "max_abs": 0.08877372741699219,
+            "rel_l2": 0.007497608892382741,
+            "cosine": 0.9999718925506915
+          },
+          "tokens_vs_oracle": {
+            "exact_prefix_len": 56,
+            "exact_match_count": 56,
+            "exact_match_total": 64,
+            "exact_match_count_str": "56/64",
+            "exact_match_frac": 0.875,
+            "all_tokens_exact": false
+          },
+          "prefill": {
+            "tokens": 24,
+            "ms": 113.06,
+            "tok_s": 212.3,
+            "raw": "PREFILL 24 tok in 113.06 ms (212.3 tok/s)"
+          },
+          "decode": {
+            "tokens": 56,
+            "ms": 416.03,
+            "tok_s": 132.2,
+            "kv": "f16",
+            "raw": "DECODE  56 tok in 416.03 ms (132.20 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "vram_gib": 19.98,
+          "max_rss_kb": 447444,
+          "dumped_logits_sha256": "50f6d8fdf6ec0a3b16aec22156afab4302bda0a90e4ec738be8ac898632d9db2",
+          "dumped_hidden_sha256": "69f863c5bbd497e5778387bb8a2dcde53aced7f86186b56a6422d8a8bdf2a3a3",
+          "oracle_logits_fnv64": "db5062b49f35534f",
+          "oracle_emb_fnv64": "251fa4ac914baa8c",
+          "journal_fault_diff_clean": true
+        },
+        "code_think": {
+          "name": "code_think",
+          "pass": true,
+          "top1_match": true,
+          "parity_ok": true,
+          "dump_errors": [],
+          "run_pass": true,
+          "fail_reasons": [],
+          "prompt_len": 23,
+          "gen_requested": 64,
+          "logits": {
+            "n_vocab_compared": 248168,
+            "top1_match": true,
+            "dumped_top1_id": 1596,
+            "oracle_top1_id": 1596,
+            "top5_overlap": 5,
+            "top5_overlap_frac": 1.0,
+            "max_abs": 0.09442472457885742,
+            "rel_l2": 0.0096374488539316,
+            "cosine": 0.9999540944864652
+          },
+          "hidden": {
+            "max_abs": 0.09772491455078125,
+            "rel_l2": 0.009494006166109386,
+            "cosine": 0.9999552226300573
+          },
+          "tokens_vs_oracle": {
+            "exact_prefix_len": 64,
+            "exact_match_count": 64,
+            "exact_match_total": 64,
+            "exact_match_count_str": "64/64",
+            "exact_match_frac": 1.0,
+            "all_tokens_exact": true
+          },
+          "prefill": {
+            "tokens": 23,
+            "ms": 115.49,
+            "tok_s": 199.1,
+            "raw": "PREFILL 23 tok in 115.49 ms (199.1 tok/s)"
+          },
+          "decode": {
+            "tokens": 64,
+            "ms": 470.74,
+            "tok_s": 133.83,
+            "kv": "f16",
+            "raw": "DECODE  64 tok in 470.74 ms (133.83 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "vram_gib": 19.98,
+          "max_rss_kb": 447464,
+          "dumped_logits_sha256": "25da7c0b0f551e566965ebafbb8334717fadfc5265468a143c843b92af89e4d0",
+          "dumped_hidden_sha256": "0f973f84a78f7fbb5cfe159f4db9a78dd78cacfe5bf7a99e601f58b360a323e4",
+          "oracle_logits_fnv64": "df068eea760a14ea",
+          "oracle_emb_fnv64": "0798f02fd982a6a2",
+          "journal_fault_diff_clean": true
+        },
+        "math_think": {
+          "name": "math_think",
+          "pass": true,
+          "top1_match": true,
+          "parity_ok": true,
+          "dump_errors": [],
+          "run_pass": true,
+          "fail_reasons": [],
+          "prompt_len": 28,
+          "gen_requested": 64,
+          "logits": {
+            "n_vocab_compared": 248168,
+            "top1_match": true,
+            "dumped_top1_id": 1596,
+            "oracle_top1_id": 1596,
+            "top5_overlap": 5,
+            "top5_overlap_frac": 1.0,
+            "max_abs": 0.16845464706420898,
+            "rel_l2": 0.019299586826165945,
+            "cosine": 0.9998151760750318
+          },
+          "hidden": {
+            "max_abs": 0.16601648926734924,
+            "rel_l2": 0.016382599575226146,
+            "cosine": 0.9998660088068474
+          },
+          "tokens_vs_oracle": {
+            "exact_prefix_len": 64,
+            "exact_match_count": 64,
+            "exact_match_total": 64,
+            "exact_match_count_str": "64/64",
+            "exact_match_frac": 1.0,
+            "all_tokens_exact": true
+          },
+          "prefill": {
+            "tokens": 28,
+            "ms": 150.45,
+            "tok_s": 186.1,
+            "raw": "PREFILL 28 tok in 150.45 ms (186.1 tok/s)"
+          },
+          "decode": {
+            "tokens": 64,
+            "ms": 438.03,
+            "tok_s": 143.83,
+            "kv": "f16",
+            "raw": "DECODE  64 tok in 438.03 ms (143.83 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "vram_gib": 19.98,
+          "max_rss_kb": 440684,
+          "dumped_logits_sha256": "09d8bc741acd32f9efbafc7c13e4fb281e685448134ea7eb12ab88e61b3e5ffe",
+          "dumped_hidden_sha256": "047167819ef9458d06bb6570f1d7b06d0bc7e752051efe743923f76c983a81c9",
+          "oracle_logits_fnv64": "66b4e919ad123197",
+          "oracle_emb_fnv64": "60254ce7f1ca6ee0",
+          "journal_fault_diff_clean": true
+        },
+        "prose_think": {
+          "name": "prose_think",
+          "pass": true,
+          "top1_match": true,
+          "parity_ok": true,
+          "dump_errors": [],
+          "run_pass": true,
+          "fail_reasons": [],
+          "prompt_len": 22,
+          "gen_requested": 64,
+          "logits": {
+            "n_vocab_compared": 248168,
+            "top1_match": true,
+            "dumped_top1_id": 5170,
+            "oracle_top1_id": 5170,
+            "top5_overlap": 5,
+            "top5_overlap_frac": 1.0,
+            "max_abs": 0.1483325958251953,
+            "rel_l2": 0.0184149781900152,
+            "cosine": 0.999830726416972
+          },
+          "hidden": {
+            "max_abs": 0.1492598056793213,
+            "rel_l2": 0.016693956689882293,
+            "cosine": 0.9998618558637218
+          },
+          "tokens_vs_oracle": {
+            "exact_prefix_len": 64,
+            "exact_match_count": 64,
+            "exact_match_total": 64,
+            "exact_match_count_str": "64/64",
+            "exact_match_frac": 1.0,
+            "all_tokens_exact": true
+          },
+          "prefill": {
+            "tokens": 22,
+            "ms": 111.02,
+            "tok_s": 198.2,
+            "raw": "PREFILL 22 tok in 111.02 ms (198.2 tok/s)"
+          },
+          "decode": {
+            "tokens": 64,
+            "ms": 473.29,
+            "tok_s": 133.11,
+            "kv": "f16",
+            "raw": "DECODE  64 tok in 473.29 ms (133.11 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "vram_gib": 19.98,
+          "max_rss_kb": 447328,
+          "dumped_logits_sha256": "df615c45a7a6c1db75c43ba7ddd38914312999a4d0d0c4a850848e4a02cb5d8a",
+          "dumped_hidden_sha256": "8be1c2b5a3cc3e4d3af9d075d6760829fa3181b525f58f19d9a9f44302e0e692",
+          "oracle_logits_fnv64": "27229fea5ff3798b",
+          "oracle_emb_fnv64": "2678585e3637d96c",
+          "journal_fault_diff_clean": true
+        }
+      },
+      "multi_turn": {
+        "name": "multiturn_t2",
+        "pass": true,
+        "top1_match": true,
+        "parity_ok": false,
+        "dump_errors": [],
+        "run_pass": true,
+        "fail_reasons": [],
+        "prompt_len": 94,
+        "gen_requested": 48,
+        "logits": {
+          "n_vocab_compared": 248168,
+          "top1_match": true,
+          "dumped_top1_id": 7525,
+          "oracle_top1_id": 7525,
+          "top5_overlap": 4,
+          "top5_overlap_frac": 0.8,
+          "max_abs": 0.9919381141662598,
+          "rel_l2": 0.04225835092751737,
+          "cosine": 0.9991697060403656
+        },
+        "hidden": {
+          "max_abs": 0.36442601680755615,
+          "rel_l2": 0.04592744898676531,
+          "cosine": 0.9989466670735291
+        },
+        "tokens_vs_oracle": {
+          "exact_prefix_len": 21,
+          "exact_match_count": 21,
+          "exact_match_total": 48,
+          "exact_match_count_str": "21/48",
+          "exact_match_frac": 0.4375,
+          "all_tokens_exact": false
+        },
+        "prefill": {
+          "tokens": 94,
+          "ms": 135.81,
+          "tok_s": 692.2,
+          "raw": "PREFILL 94 tok in 135.81 ms (692.2 tok/s)"
+        },
+        "decode": {
+          "tokens": 21,
+          "ms": 232.62,
+          "tok_s": 85.98,
+          "kv": "f16",
+          "raw": "DECODE  21 tok in 232.62 ms (85.98 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+        },
+        "vram_gib": 19.98,
+        "max_rss_kb": 493652,
+        "dumped_logits_sha256": "3c525c70ff6b97b5c0d39926aa4f504a1e856b9beda26314b42abf8525a65df8",
+        "dumped_hidden_sha256": "f3e461e762432e2dfbba5ed05981f5c17834f01486cef96cb430392c6a57ecb8",
+        "oracle_logits_fnv64": "7aa7d0301933c9ce",
+        "oracle_emb_fnv64": "ab774a18739fe136",
+        "journal_fault_diff_clean": true,
+        "gen_text_decoded": {
+          "supported": true,
+          "backend": "arcane_tokenizer:D",
+          "text": "Your favorite number multiplied by 2 is 84, and the city you mentioned is Ottawa.<|im_end|>",
+          "recalls_84": true,
+          "recalls_Ottawa": true
+        },
+        "text_recall_ok": true,
+        "combined_prompt_len": 94
+      },
+      "tokenizer_parity": {
+        "cases": {
+          "code_nothink": {
+            "raw_prompt_encode": {
+              "supported": true,
+              "ids": [
+                248045,
+                846,
+                198,
+                7734,
+                264,
+                12654,
+                709,
+                310,
+                1716,
+                3315,
+                264,
+                6572,
+                7308,
+                369,
+                9944,
+                11,
+                440,
+                264,
+                2716,
+                4479,
+                889,
+                13,
+                248046,
+                198,
+                248045,
+                74455,
+                198,
+                248068,
+                271,
+                248069,
+                271
+              ],
+              "exact_match": true,
+              "count": 31,
+              "expected_count": 31
+            },
+            "chat_template_tc": {
+              "supported": false,
+              "raw_reply": "@@ERR no_native_text_chat",
+              "note": "native chat template unsupported by arcane_tokenizer for this arch (skipped)"
+            }
+          },
+          "math_nothink": {
+            "raw_prompt_encode": {
+              "supported": true,
+              "ids": [
+                248045,
+                846,
+                198,
+                50,
+                3815,
+                364,
+                830,
+                25,
+                220,
+                18,
+                87,
+                478,
+                220,
+                22,
+                283,
+                220,
+                17,
+                17,
+                13,
+                6712,
+                1754,
+                2923,
+                3413,
+                284,
+                943,
+                13,
+                248046,
+                198,
+                248045,
+                74455,
+                198,
+                248068,
+                271,
+                248069,
+                271
+              ],
+              "exact_match": true,
+              "count": 35,
+              "expected_count": 35
+            },
+            "chat_template_tc": {
+              "supported": false,
+              "raw_reply": "@@ERR no_native_text_chat",
+              "note": "native chat template unsupported by arcane_tokenizer for this arch (skipped)"
+            }
+          },
+          "prose_nothink": {
+            "raw_prompt_encode": {
+              "supported": true,
+              "ids": [
+                248045,
+                846,
+                198,
+                814,
+                20139,
+                1092,
+                10814,
+                264,
+                12570,
+                53567,
+                303,
+                2250,
+                2708,
+                22157,
+                13,
+                248046,
+                198,
+                248045,
+                74455,
+                198,
+                248068,
+                271,
+                248069,
+                271
+              ],
+              "exact_match": true,
+              "count": 24,
+              "expected_count": 24
+            },
+            "chat_template_tc": {
+              "supported": false,
+              "raw_reply": "@@ERR no_native_text_chat",
+              "note": "native chat template unsupported by arcane_tokenizer for this arch (skipped)"
+            }
+          },
+          "code_think": {
+            "raw_prompt_encode": {
+              "supported": true,
+              "ids": [
+                248045,
+                846,
+                198,
+                7734,
+                264,
+                12654,
+                709,
+                310,
+                12204,
+                279,
+                53277,
+                76938,
+                1324,
+                5199,
+                7638,
+                13,
+                248046,
+                198,
+                248045,
+                74455,
+                198,
+                248068,
+                198
+              ],
+              "exact_match": true,
+              "count": 23,
+              "expected_count": 23
+            },
+            "chat_template_tc": {
+              "supported": false,
+              "raw_reply": "@@ERR no_native_text_chat",
+              "note": "native chat template unsupported by arcane_tokenizer for this arch (skipped)"
+            }
+          },
+          "math_think": {
+            "raw_prompt_encode": {
+              "supported": true,
+              "ids": [
+                248045,
+                846,
+                198,
+                3710,
+                369,
+                279,
+                25472,
+                948,
+                220,
+                22,
+                61,
+                16,
+                15,
+                15,
+                369,
+                17249,
+                539,
+                220,
+                16,
+                18,
+                30,
+                248046,
+                198,
+                248045,
+                74455,
+                198,
+                248068,
+                198
+              ],
+              "exact_match": true,
+              "count": 28,
+              "expected_count": 28
+            },
+            "chat_template_tc": {
+              "supported": false,
+              "raw_reply": "@@ERR no_native_text_chat",
+              "note": "native chat template unsupported by arcane_tokenizer for this arch (skipped)"
+            }
+          },
+          "prose_think": {
+            "raw_prompt_encode": {
+              "supported": true,
+              "ids": [
+                248045,
+                846,
+                198,
+                8917,
+                5437,
+                537,
+                3069,
+                17415,
+                259,
+                3232,
+                3420,
+                303,
+                1330,
+                22157,
+                13,
+                248046,
+                198,
+                248045,
+                74455,
+                198,
+                248068,
+                198
+              ],
+              "exact_match": true,
+              "count": 22,
+              "expected_count": 22
+            },
+            "chat_template_tc": {
+              "supported": false,
+              "raw_reply": "@@ERR no_native_text_chat",
+              "note": "native chat template unsupported by arcane_tokenizer for this arch (skipped)"
+            }
+          }
+        },
+        "supported": true,
+        "note": "arcane_tokenizer native TC chat template not supported for qwen35moe (returned @@ERR / non-@@CHAT); raw rendered-prompt E encoding parity recorded above.",
+        "raw_prompt_encode_exact_cases": "6/6",
+        "tc_chat_template_supported": false,
+        "tc_chat_template_exact_cases": null
+      },
+      "all_parity_pass": true
+    },
+    "section2_determinism": {
+      "cases": {
+        "code_nothink": {
+          "pass": true,
+          "run_a_pass": true,
+          "run_b_pass": true,
+          "tokens_100pct_identical": true,
+          "tokens_a": [
+            71093,
+            12305,
+            198,
+            727,
+            369,
+            36951,
+            1393,
+            25,
+            514,
+            8,
+            1411,
+            1744,
+            25,
+            198,
+            262,
+            4071,
+            3840,
+            413,
+            264,
+            6572,
+            7308,
+            369,
+            9944,
+            71483,
+            198,
+            262,
+            413,
+            307,
+            2564,
+            220,
+            16,
+            25,
+            198,
+            285,
+            460,
+            3439,
+            198,
+            262,
+            413,
+            307,
+            2564,
+            220,
+            18,
+            25,
+            198,
+            285,
+            460,
+            2912,
+            198,
+            262,
+            413,
+            307,
+            984,
+            220,
+            17,
+            606,
+            220,
+            15,
+            466,
+            307,
+            984,
+            220,
+            18,
+            606
+          ],
+          "tokens_b": [
+            71093,
+            12305,
+            198,
+            727,
+            369,
+            36951,
+            1393,
+            25,
+            514,
+            8,
+            1411,
+            1744,
+            25,
+            198,
+            262,
+            4071,
+            3840,
+            413,
+            264,
+            6572,
+            7308,
+            369,
+            9944,
+            71483,
+            198,
+            262,
+            413,
+            307,
+            2564,
+            220,
+            16,
+            25,
+            198,
+            285,
+            460,
+            3439,
+            198,
+            262,
+            413,
+            307,
+            2564,
+            220,
+            18,
+            25,
+            198,
+            285,
+            460,
+            2912,
+            198,
+            262,
+            413,
+            307,
+            984,
+            220,
+            17,
+            606,
+            220,
+            15,
+            466,
+            307,
+            984,
+            220,
+            18,
+            606
+          ],
+          "logits_sha256_a": "b5903086775b119016ef213c5192a7d917ce185989d7c3c4d8b8cbb22bfa127e",
+          "logits_sha256_b": "b5903086775b119016ef213c5192a7d917ce185989d7c3c4d8b8cbb22bfa127e",
+          "logits_0_ulp": true,
+          "logits_differing_bytes": 0,
+          "hidden_sha256_a": "c0cb9fc5cb793705b561a01a0e2ed4a9c633c1806936ca053dbfaa7e9e94b0d8",
+          "hidden_sha256_b": "c0cb9fc5cb793705b561a01a0e2ed4a9c633c1806936ca053dbfaa7e9e94b0d8",
+          "hidden_0_ulp": true,
+          "hidden_differing_bytes": 0
+        },
+        "math_think": {
+          "pass": true,
+          "run_a_pass": true,
+          "run_b_pass": true,
+          "tokens_100pct_identical": true,
+          "tokens_a": [
+            1596,
+            513,
+            4439,
+            25,
+            328,
+            3710,
+            369,
+            279,
+            25472,
+            948,
+            220,
+            22,
+            61,
+            16,
+            15,
+            15,
+            369,
+            17249,
+            539,
+            220,
+            16,
+            18,
+            7285,
+            1987,
+            567,
+            1144,
+            310,
+            12204,
+            220,
+            22,
+            61,
+            16,
+            15,
+            15,
+            1410,
+            220,
+            16,
+            18,
+            13,
+            271,
+            1596,
+            628,
+            958,
+            42441,
+            33633,
+            13,
+            8439,
+            220,
+            16,
+            18,
+            369,
+            9944,
+            11,
+            567,
+            628,
+            958,
+            94872,
+            266,
+            579,
+            14250,
+            561,
+            12791,
+            25,
+            1690
+          ],
+          "tokens_b": [
+            1596,
+            513,
+            4439,
+            25,
+            328,
+            3710,
+            369,
+            279,
+            25472,
+            948,
+            220,
+            22,
+            61,
+            16,
+            15,
+            15,
+            369,
+            17249,
+            539,
+            220,
+            16,
+            18,
+            7285,
+            1987,
+            567,
+            1144,
+            310,
+            12204,
+            220,
+            22,
+            61,
+            16,
+            15,
+            15,
+            1410,
+            220,
+            16,
+            18,
+            13,
+            271,
+            1596,
+            628,
+            958,
+            42441,
+            33633,
+            13,
+            8439,
+            220,
+            16,
+            18,
+            369,
+            9944,
+            11,
+            567,
+            628,
+            958,
+            94872,
+            266,
+            579,
+            14250,
+            561,
+            12791,
+            25,
+            1690
+          ],
+          "logits_sha256_a": "09d8bc741acd32f9efbafc7c13e4fb281e685448134ea7eb12ab88e61b3e5ffe",
+          "logits_sha256_b": "09d8bc741acd32f9efbafc7c13e4fb281e685448134ea7eb12ab88e61b3e5ffe",
+          "logits_0_ulp": true,
+          "logits_differing_bytes": 0,
+          "hidden_sha256_a": "047167819ef9458d06bb6570f1d7b06d0bc7e752051efe743923f76c983a81c9",
+          "hidden_sha256_b": "047167819ef9458d06bb6570f1d7b06d0bc7e752051efe743923f76c983a81c9",
+          "hidden_0_ulp": true,
+          "hidden_differing_bytes": 0
+        },
+        "prose_nothink": {
+          "pass": true,
+          "run_a_pass": true,
+          "run_b_pass": true,
+          "tokens_100pct_identical": true,
+          "tokens_a": [
+            32,
+            12570,
+            53567,
+            13273,
+            948,
+            279,
+            16820,
+            15734,
+            5774,
+            1881,
+            279,
+            8964,
+            321,
+            279,
+            7806,
+            13,
+            1061,
+            16682,
+            10814,
+            279,
+            16820,
+            579,
+            12098,
+            310,
+            4255,
+            383,
+            264,
+            3050,
+            12961,
+            314,
+            279,
+            8964,
+            579,
+            7099,
+            13,
+            1577,
+            264,
+            1067,
+            11,
+            35337,
+            303,
+            421,
+            12098,
+            290,
+            2982,
+            1436,
+            279,
+            7806,
+            24443,
+            466,
+            6379,
+            18716,
+            494,
+            1593,
+            13,
+            248046
+          ],
+          "tokens_b": [
+            32,
+            12570,
+            53567,
+            13273,
+            948,
+            279,
+            16820,
+            15734,
+            5774,
+            1881,
+            279,
+            8964,
+            321,
+            279,
+            7806,
+            13,
+            1061,
+            16682,
+            10814,
+            279,
+            16820,
+            579,
+            12098,
+            310,
+            4255,
+            383,
+            264,
+            3050,
+            12961,
+            314,
+            279,
+            8964,
+            579,
+            7099,
+            13,
+            1577,
+            264,
+            1067,
+            11,
+            35337,
+            303,
+            421,
+            12098,
+            290,
+            2982,
+            1436,
+            279,
+            7806,
+            24443,
+            466,
+            6379,
+            18716,
+            494,
+            1593,
+            13,
+            248046
+          ],
+          "logits_sha256_a": "50f6d8fdf6ec0a3b16aec22156afab4302bda0a90e4ec738be8ac898632d9db2",
+          "logits_sha256_b": "50f6d8fdf6ec0a3b16aec22156afab4302bda0a90e4ec738be8ac898632d9db2",
+          "logits_0_ulp": true,
+          "logits_differing_bytes": 0,
+          "hidden_sha256_a": "69f863c5bbd497e5778387bb8a2dcde53aced7f86186b56a6422d8a8bdf2a3a3",
+          "hidden_sha256_b": "69f863c5bbd497e5778387bb8a2dcde53aced7f86186b56a6422d8a8bdf2a3a3",
+          "hidden_0_ulp": true,
+          "hidden_differing_bytes": 0
+        }
+      },
+      "all_deterministic": true
+    },
+    "section3_vram_admission": {
+      "runs": {
+        "8192": {
+          "ctx": 8192,
+          "pass": true,
+          "oom": false,
+          "returncode": 0,
+          "timed_out": false,
+          "fail_reasons": [],
+          "vram_gib": 19.98,
+          "max_rss_kb": 495084,
+          "max_rss_gib": 0.472,
+          "proc_vmw_hwm_kb": 495404,
+          "swap_delta_kb": 0,
+          "decode": {
+            "tokens": 16,
+            "ms": 197.12,
+            "tok_s": 76.1,
+            "kv": "f16",
+            "raw": "DECODE  16 tok in 197.12 ms (76.10 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "prefill": {
+            "tokens": 35,
+            "ms": 117.4,
+            "tok_s": 298.1,
+            "raw": "PREFILL 35 tok in 117.40 ms (298.1 tok/s)"
+          },
+          "stderr_tail": "56 local_mem_size=131072 sub_group_sizes=[16,32] global_mem_size=34242297856 pci_bdf=0000:a3:00.0\n[Qwen35] Wave-13B trunk: planar=on (34 repacked, 0 kept raw) fuse_gu=off lm_head=rank 0\n[b70_engine] Loaded MiniCPM-o-5_5 (arch=qwen35moe MoE 256x8, L=40, E=2048, FF=512, H=16/2, HD=256, V=248168) on card(s) 0 [0000:a3:00.0] (TP=1) | ctx=8192 slots=1 kv=f16 mode=lossless mtp=0 | VRAM=19.98 GiB | 9.38s\n\n\tCommand being timed: \"/home/steve/b70-optimization-lab/arcane/build/b70_engine --model /mnt/fast-ai/llm-models/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q4_K_M.gguf --card 0 --ctx 8192 --kv f16 --mode lossless --temp 0 --gen 16 --prompt-ids 248045,846,198,50,3815,364,830,25,220,18,87,478,220,22,283,220,17,17,13,6712,1754,2923,3413,284,943,13,248046,198,248045,74455,198,248068,271,248069,271\"\n\tUser time (seconds): 2.87\n\tSystem time (seconds): 3.94\n\tPercent of CPU this job got: 68%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:09.99\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 495084\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 161402\n\tMinor (reclaiming a frame) page faults: 411022\n\tVoluntary context switches: 169540\n\tInvoluntary context switches: 30\n\tSwaps: 0\n\tFile system inputs: 41309264\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+        },
+        "32768": {
+          "ctx": 32768,
+          "pass": true,
+          "oom": false,
+          "returncode": 0,
+          "timed_out": false,
+          "fail_reasons": [],
+          "vram_gib": 20.45,
+          "max_rss_kb": 495052,
+          "max_rss_gib": 0.472,
+          "proc_vmw_hwm_kb": 495368,
+          "swap_delta_kb": 0,
+          "decode": {
+            "tokens": 16,
+            "ms": 197.13,
+            "tok_s": 76.09,
+            "kv": "f16",
+            "raw": "DECODE  16 tok in 197.13 ms (76.09 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "prefill": {
+            "tokens": 35,
+            "ms": 117.5,
+            "tok_s": 297.9,
+            "raw": "PREFILL 35 tok in 117.50 ms (297.9 tok/s)"
+          },
+          "stderr_tail": " local_mem_size=131072 sub_group_sizes=[16,32] global_mem_size=34242297856 pci_bdf=0000:a3:00.0\n[Qwen35] Wave-13B trunk: planar=on (34 repacked, 0 kept raw) fuse_gu=off lm_head=rank 0\n[b70_engine] Loaded MiniCPM-o-5_5 (arch=qwen35moe MoE 256x8, L=40, E=2048, FF=512, H=16/2, HD=256, V=248168) on card(s) 0 [0000:a3:00.0] (TP=1) | ctx=32768 slots=1 kv=f16 mode=lossless mtp=0 | VRAM=20.45 GiB | 9.38s\n\n\tCommand being timed: \"/home/steve/b70-optimization-lab/arcane/build/b70_engine --model /mnt/fast-ai/llm-models/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q4_K_M.gguf --card 0 --ctx 32768 --kv f16 --mode lossless --temp 0 --gen 16 --prompt-ids 248045,846,198,50,3815,364,830,25,220,18,87,478,220,22,283,220,17,17,13,6712,1754,2923,3413,284,943,13,248046,198,248045,74455,198,248068,271,248069,271\"\n\tUser time (seconds): 2.86\n\tSystem time (seconds): 3.96\n\tPercent of CPU this job got: 68%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:10.00\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 495052\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 161402\n\tMinor (reclaiming a frame) page faults: 411944\n\tVoluntary context switches: 169577\n\tInvoluntary context switches: 31\n\tSwaps: 0\n\tFile system inputs: 41309264\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+        },
+        "131072": {
+          "ctx": 131072,
+          "pass": true,
+          "oom": false,
+          "returncode": 0,
+          "timed_out": false,
+          "fail_reasons": [],
+          "vram_gib": 22.32,
+          "max_rss_kb": 494888,
+          "max_rss_gib": 0.472,
+          "proc_vmw_hwm_kb": 495428,
+          "swap_delta_kb": 0,
+          "decode": {
+            "tokens": 16,
+            "ms": 195.09,
+            "tok_s": 76.89,
+            "kv": "f16",
+            "raw": "DECODE  16 tok in 195.09 ms (76.89 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+          },
+          "prefill": {
+            "tokens": 35,
+            "ms": 115.59,
+            "tok_s": 302.8,
+            "raw": "PREFILL 35 tok in 115.59 ms (302.8 tok/s)"
+          },
+          "stderr_tail": "ocal_mem_size=131072 sub_group_sizes=[16,32] global_mem_size=34242297856 pci_bdf=0000:a3:00.0\n[Qwen35] Wave-13B trunk: planar=on (34 repacked, 0 kept raw) fuse_gu=off lm_head=rank 0\n[b70_engine] Loaded MiniCPM-o-5_5 (arch=qwen35moe MoE 256x8, L=40, E=2048, FF=512, H=16/2, HD=256, V=248168) on card(s) 0 [0000:a3:00.0] (TP=1) | ctx=131072 slots=1 kv=f16 mode=lossless mtp=0 | VRAM=22.32 GiB | 9.47s\n\n\tCommand being timed: \"/home/steve/b70-optimization-lab/arcane/build/b70_engine --model /mnt/fast-ai/llm-models/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-Q4_K_M.gguf --card 0 --ctx 131072 --kv f16 --mode lossless --temp 0 --gen 16 --prompt-ids 248045,846,198,50,3815,364,830,25,220,18,87,478,220,22,283,220,17,17,13,6712,1754,2923,3413,284,943,13,248046,198,248045,74455,198,248068,271,248069,271\"\n\tUser time (seconds): 2.87\n\tSystem time (seconds): 4.02\n\tPercent of CPU this job got: 68%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:10.08\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 494888\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 161402\n\tMinor (reclaiming a frame) page faults: 411208\n\tVoluntary context switches: 169859\n\tInvoluntary context switches: 38\n\tSwaps: 0\n\tFile system inputs: 41309264\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+        }
+      },
+      "skipped_128k": false
+    },
+    "section4_profiling": {
+      "modes": [
+        "lossless",
+        "balanced"
+      ],
+      "per_mode": {
+        "lossless": {
+          "decode_baseline": {
+            "code_nothink": {
+              "pass": true,
+              "tok_s": 137.6,
+              "ms": 901.16,
+              "tokens": 125,
+              "kv": "f16",
+              "vram_gib": 19.98,
+              "max_rss_kb": 447356
+            },
+            "math_nothink": {
+              "pass": true,
+              "tok_s": 125.49,
+              "ms": 757.02,
+              "tokens": 96,
+              "kv": "f16",
+              "vram_gib": 19.98,
+              "max_rss_kb": 495088
+            },
+            "prose_nothink": {
+              "pass": true,
+              "tok_s": 132.18,
+              "ms": 416.1,
+              "tokens": 56,
+              "kv": "f16",
+              "vram_gib": 19.98,
+              "max_rss_kb": 447408
+            },
+            "mean_tok_s": 131.75666666666666,
+            "all_pass": true
+          },
+          "prefill_baseline": {
+            "lengths": {
+              "512": {
+                "pass": true,
+                "prompt_tokens_reported": 512,
+                "prefill_ms": 346.47,
+                "prefill_tok_s": 1477.8,
+                "eval_tokens": null,
+                "restored_tokens": null,
+                "no_prefix_reuse": true,
+                "seed": 20261741
+              },
+              "2048": {
+                "pass": true,
+                "prompt_tokens_reported": 2048,
+                "prefill_ms": 1109.14,
+                "prefill_tok_s": 1846.5,
+                "eval_tokens": null,
+                "restored_tokens": null,
+                "no_prefix_reuse": true,
+                "seed": 20263277
+              },
+              "8192": {
+                "pass": true,
+                "prompt_tokens_reported": 8192,
+                "prefill_ms": 4376.27,
+                "prefill_tok_s": 1871.9,
+                "eval_tokens": null,
+                "restored_tokens": null,
+                "no_prefix_reuse": true,
+                "seed": 20269421
+              }
+            }
+          },
+          "prof_breakdown": {
+            "math_nothink_decode": {
+              "pass": true,
+              "decode_tok_s_from_b70prof0_disabled": null,
+              "decode_line": {
+                "tokens": 64,
+                "ms": 769.83,
+                "tok_s": 81.84,
+                "kv": "f16",
+                "raw": "DECODE  64 tok in 769.83 ms (81.84 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=lossless]"
+              },
+              "blocks": [
+                {
+                  "tag": "qwen35_decode",
+                  "summary": {
+                    "steps": 63,
+                    "tokens": 63,
+                    "tok_per_step": 1.0,
+                    "wall_ms_step": 10.549,
+                    "wall_ms_tok": 10.549,
+                    "gpu_span_ms_step": 10.542,
+                    "gpu_busy_ms_step": 9.484,
+                    "gpu_busy_pct_of_span": 90.0,
+                    "span_minus_busy_ms_step": 1.058,
+                    "host_outside_gpu_ms_step": 0.007,
+                    "launches_per_step": 372.0
+                  },
+                  "buckets": {
+                    "gdn_qkv_z": {
+                      "ms_per_step": 2.152,
+                      "ms_per_tok": 2.152,
+                      "pct_wall": 20.4,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 71.72,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 22.683672393802045,
+                      "share_pct": 20.4
+                    },
+                    "moe_gu_down": {
+                      "ms_per_step": 1.565,
+                      "ms_per_tok": 1.565,
+                      "pct_wall": 14.83,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 39.12,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 16.49625803731422,
+                      "share_pct": 14.83
+                    },
+                    "attn": {
+                      "ms_per_step": 1.217,
+                      "ms_per_tok": 1.217,
+                      "pct_wall": 11.53,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 121.66,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 12.828080531253294,
+                      "share_pct": 11.53
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.126,
+                      "ms_per_tok": 1.126,
+                      "pct_wall": 10.67,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1126.08,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 11.868873194898281,
+                      "share_pct": 10.67
+                    },
+                    "moe_router": {
+                      "ms_per_step": 1.035,
+                      "ms_per_tok": 1.035,
+                      "pct_wall": 9.81,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 25.88,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 10.909665858543269,
+                      "share_pct": 9.81
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 0.479,
+                      "ms_per_tok": 0.479,
+                      "pct_wall": 4.54,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 15.95,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 5.049014440813745,
+                      "share_pct": 4.54
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 0.435,
+                      "ms_per_tok": 0.435,
+                      "pct_wall": 4.12,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 14.49,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 4.585221882576157,
+                      "share_pct": 4.12
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 0.373,
+                      "ms_per_tok": 0.373,
+                      "pct_wall": 3.54,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 9.33,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.9316960050595546,
+                      "share_pct": 3.54
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 0.307,
+                      "ms_per_tok": 0.307,
+                      "pct_wall": 2.91,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 10.22,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.2360071677031725,
+                      "share_pct": 2.91
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 0.305,
+                      "ms_per_tok": 0.305,
+                      "pct_wall": 2.89,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.62,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.2149256877832824,
+                      "share_pct": 2.89
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.261,
+                      "ms_per_tok": 0.261,
+                      "pct_wall": 2.47,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 6.52,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.7511331295456944,
+                      "share_pct": 2.47
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.208,
+                      "ms_per_tok": 0.208,
+                      "pct_wall": 1.97,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 5.2,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.1924739116685994,
+                      "share_pct": 1.97
+                    },
+                    "embed": {
+                      "ms_per_step": 0.024,
+                      "ms_per_tok": 0.024,
+                      "pct_wall": 0.22,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 23.66,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.2529777590386845,
+                      "share_pct": 0.22
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.115,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.88
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.113,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "gdn_core -> gdn_out",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.082,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "moe_shexp_gate -> attn",
+                      "ms_per_step": 0.028,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.028,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.81
+                    }
+                  ],
+                  "category_summary": {
+                    "GDN": {
+                      "ms_per_step": 3.373,
+                      "pct_wall": 31.97,
+                      "calls_per_step": 120.0,
+                      "bucket_count": 4
+                    },
+                    "MoE/FFN": {
+                      "ms_per_step": 3.7470000000000003,
+                      "pct_wall": 35.51,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 1.217,
+                      "pct_wall": 11.53,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.126,
+                      "pct_wall": 10.67,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 0.024,
+                      "pct_wall": 0.22,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    }
+                  }
+                }
+              ],
+              "all_blocks": [
+                {
+                  "tag": "qwen35_prefill",
+                  "summary": {
+                    "steps": 1,
+                    "tokens": 35,
+                    "tok_per_step": 35.0,
+                    "wall_ms_step": 119.883,
+                    "wall_ms_tok": 3.425,
+                    "gpu_span_ms_step": 119.462,
+                    "gpu_busy_ms_step": 118.338,
+                    "gpu_busy_pct_of_span": 99.1,
+                    "span_minus_busy_ms_step": 1.124,
+                    "host_outside_gpu_ms_step": 0.421,
+                    "launches_per_step": 402.0
+                  },
+                  "buckets": {
+                    "moe_gu_down": {
+                      "ms_per_step": 37.235,
+                      "ms_per_tok": 1.064,
+                      "pct_wall": 31.06,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 930.89,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 31.4652222043824,
+                      "share_pct": 31.06
+                    },
+                    "attn": {
+                      "ms_per_step": 28.239,
+                      "ms_per_tok": 0.807,
+                      "pct_wall": 23.56,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 2823.89,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 23.863204238741897,
+                      "share_pct": 23.56
+                    },
+                    "gdn_qkv_z": {
+                      "ms_per_step": 24.574,
+                      "ms_per_tok": 0.702,
+                      "pct_wall": 20.5,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 819.12,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 20.76611710623051,
+                      "share_pct": 20.5
+                    },
+                    "moe_router": {
+                      "ms_per_step": 6.95,
+                      "ms_per_tok": 0.199,
+                      "pct_wall": 5.8,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 173.74,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 5.873057454557746,
+                      "share_pct": 5.8
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 5.41,
+                      "ms_per_tok": 0.155,
+                      "pct_wall": 4.51,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 180.32,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 4.571689327936317,
+                      "share_pct": 4.51
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 4.574,
+                      "ms_per_tok": 0.131,
+                      "pct_wall": 3.82,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 152.48,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.865232344913256,
+                      "share_pct": 3.82
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 4.315,
+                      "ms_per_tok": 0.123,
+                      "pct_wall": 3.6,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 143.84,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.646365887254198,
+                      "share_pct": 3.6
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 3.034,
+                      "ms_per_tok": 0.087,
+                      "pct_wall": 2.53,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 75.86,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.5638642182918274,
+                      "share_pct": 2.53
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.121,
+                      "ms_per_tok": 0.032,
+                      "pct_wall": 0.93,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1120.83,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 0.9472945908718321,
+                      "share_pct": 0.93
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 1.052,
+                      "ms_per_tok": 0.03,
+                      "pct_wall": 0.88,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 26.3,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.8889865384452876,
+                      "share_pct": 0.88
+                    },
+                    "embed": {
+                      "ms_per_step": 1.014,
+                      "ms_per_tok": 0.029,
+                      "pct_wall": 0.85,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1014.17,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.8568748573987849,
+                      "share_pct": 0.85
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.33,
+                      "ms_per_tok": 0.009,
+                      "pct_wall": 0.28,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 8.26,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.2788645985617347,
+                      "share_pct": 0.28
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.285,
+                      "ms_per_tok": 0.008,
+                      "pct_wall": 0.24,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.11,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.24083760784877084,
+                      "share_pct": 0.24
+                    },
+                    "gdn_norm": {
+                      "ms_per_step": 0.204,
+                      "ms_per_tok": 0.006,
+                      "pct_wall": 0.17,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 6.82,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 0.17238902456543598,
+                      "share_pct": 0.17
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.112,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.8
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.112,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.8
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.111,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.78
+                    },
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.11,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.76
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.11,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.76
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.085,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.83
+                    },
+                    {
+                      "label": "gdn_core -> gdn_norm",
+                      "ms_per_step": 0.084,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.82
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.084,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.8
+                    },
+                    {
+                      "label": "gdn_norm -> gdn_out",
+                      "ms_per_step": 0.084,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.8
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.083,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.76
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.08,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.76
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.029,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.87
+                    }
+                  ],
+                  "category_summary": {
+                    "MoE/FFN": {
+                      "ms_per_step": 48.885999999999996,
+                      "pct_wall": 40.790000000000006,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 28.239,
+                      "pct_wall": 23.56,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "GDN": {
+                      "ms_per_step": 39.077,
+                      "pct_wall": 32.6,
+                      "calls_per_step": 150.0,
+                      "bucket_count": 5
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.121,
+                      "pct_wall": 0.93,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 1.014,
+                      "pct_wall": 0.85,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    }
+                  }
+                },
+                {
+                  "tag": "qwen35_decode",
+                  "summary": {
+                    "steps": 63,
+                    "tokens": 63,
+                    "tok_per_step": 1.0,
+                    "wall_ms_step": 10.549,
+                    "wall_ms_tok": 10.549,
+                    "gpu_span_ms_step": 10.542,
+                    "gpu_busy_ms_step": 9.484,
+                    "gpu_busy_pct_of_span": 90.0,
+                    "span_minus_busy_ms_step": 1.058,
+                    "host_outside_gpu_ms_step": 0.007,
+                    "launches_per_step": 372.0
+                  },
+                  "buckets": {
+                    "gdn_qkv_z": {
+                      "ms_per_step": 2.152,
+                      "ms_per_tok": 2.152,
+                      "pct_wall": 20.4,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 71.72,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 22.683672393802045,
+                      "share_pct": 20.4
+                    },
+                    "moe_gu_down": {
+                      "ms_per_step": 1.565,
+                      "ms_per_tok": 1.565,
+                      "pct_wall": 14.83,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 39.12,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 16.49625803731422,
+                      "share_pct": 14.83
+                    },
+                    "attn": {
+                      "ms_per_step": 1.217,
+                      "ms_per_tok": 1.217,
+                      "pct_wall": 11.53,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 121.66,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 12.828080531253294,
+                      "share_pct": 11.53
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.126,
+                      "ms_per_tok": 1.126,
+                      "pct_wall": 10.67,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1126.08,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 11.868873194898281,
+                      "share_pct": 10.67
+                    },
+                    "moe_router": {
+                      "ms_per_step": 1.035,
+                      "ms_per_tok": 1.035,
+                      "pct_wall": 9.81,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 25.88,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 10.909665858543269,
+                      "share_pct": 9.81
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 0.479,
+                      "ms_per_tok": 0.479,
+                      "pct_wall": 4.54,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 15.95,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 5.049014440813745,
+                      "share_pct": 4.54
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 0.435,
+                      "ms_per_tok": 0.435,
+                      "pct_wall": 4.12,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 14.49,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 4.585221882576157,
+                      "share_pct": 4.12
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 0.373,
+                      "ms_per_tok": 0.373,
+                      "pct_wall": 3.54,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 9.33,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.9316960050595546,
+                      "share_pct": 3.54
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 0.307,
+                      "ms_per_tok": 0.307,
+                      "pct_wall": 2.91,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 10.22,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.2360071677031725,
+                      "share_pct": 2.91
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 0.305,
+                      "ms_per_tok": 0.305,
+                      "pct_wall": 2.89,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.62,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.2149256877832824,
+                      "share_pct": 2.89
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.261,
+                      "ms_per_tok": 0.261,
+                      "pct_wall": 2.47,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 6.52,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.7511331295456944,
+                      "share_pct": 2.47
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.208,
+                      "ms_per_tok": 0.208,
+                      "pct_wall": 1.97,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 5.2,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.1924739116685994,
+                      "share_pct": 1.97
+                    },
+                    "embed": {
+                      "ms_per_step": 0.024,
+                      "ms_per_tok": 0.024,
+                      "pct_wall": 0.22,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 23.66,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.2529777590386845,
+                      "share_pct": 0.22
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.115,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.88
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.113,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "gdn_core -> gdn_out",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.082,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "moe_shexp_gate -> attn",
+                      "ms_per_step": 0.028,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.028,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.81
+                    }
+                  ],
+                  "category_summary": {
+                    "GDN": {
+                      "ms_per_step": 3.373,
+                      "pct_wall": 31.97,
+                      "calls_per_step": 120.0,
+                      "bucket_count": 4
+                    },
+                    "MoE/FFN": {
+                      "ms_per_step": 3.7470000000000003,
+                      "pct_wall": 35.51,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 1.217,
+                      "pct_wall": 11.53,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.126,
+                      "pct_wall": 10.67,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 0.024,
+                      "pct_wall": 0.22,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    }
+                  }
+                }
+              ],
+              "prefill_blocks_observed": [
+                {
+                  "tag": "qwen35_prefill",
+                  "summary": {
+                    "steps": 1,
+                    "tokens": 35,
+                    "tok_per_step": 35.0,
+                    "wall_ms_step": 119.883,
+                    "wall_ms_tok": 3.425,
+                    "gpu_span_ms_step": 119.462,
+                    "gpu_busy_ms_step": 118.338,
+                    "gpu_busy_pct_of_span": 99.1,
+                    "span_minus_busy_ms_step": 1.124,
+                    "host_outside_gpu_ms_step": 0.421,
+                    "launches_per_step": 402.0
+                  },
+                  "buckets": {
+                    "moe_gu_down": {
+                      "ms_per_step": 37.235,
+                      "ms_per_tok": 1.064,
+                      "pct_wall": 31.06,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 930.89,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 31.4652222043824,
+                      "share_pct": 31.06
+                    },
+                    "attn": {
+                      "ms_per_step": 28.239,
+                      "ms_per_tok": 0.807,
+                      "pct_wall": 23.56,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 2823.89,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 23.863204238741897,
+                      "share_pct": 23.56
+                    },
+                    "gdn_qkv_z": {
+                      "ms_per_step": 24.574,
+                      "ms_per_tok": 0.702,
+                      "pct_wall": 20.5,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 819.12,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 20.76611710623051,
+                      "share_pct": 20.5
+                    },
+                    "moe_router": {
+                      "ms_per_step": 6.95,
+                      "ms_per_tok": 0.199,
+                      "pct_wall": 5.8,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 173.74,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 5.873057454557746,
+                      "share_pct": 5.8
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 5.41,
+                      "ms_per_tok": 0.155,
+                      "pct_wall": 4.51,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 180.32,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 4.571689327936317,
+                      "share_pct": 4.51
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 4.574,
+                      "ms_per_tok": 0.131,
+                      "pct_wall": 3.82,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 152.48,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.865232344913256,
+                      "share_pct": 3.82
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 4.315,
+                      "ms_per_tok": 0.123,
+                      "pct_wall": 3.6,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 143.84,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.646365887254198,
+                      "share_pct": 3.6
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 3.034,
+                      "ms_per_tok": 0.087,
+                      "pct_wall": 2.53,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 75.86,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.5638642182918274,
+                      "share_pct": 2.53
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.121,
+                      "ms_per_tok": 0.032,
+                      "pct_wall": 0.93,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1120.83,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 0.9472945908718321,
+                      "share_pct": 0.93
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 1.052,
+                      "ms_per_tok": 0.03,
+                      "pct_wall": 0.88,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 26.3,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.8889865384452876,
+                      "share_pct": 0.88
+                    },
+                    "embed": {
+                      "ms_per_step": 1.014,
+                      "ms_per_tok": 0.029,
+                      "pct_wall": 0.85,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1014.17,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.8568748573987849,
+                      "share_pct": 0.85
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.33,
+                      "ms_per_tok": 0.009,
+                      "pct_wall": 0.28,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 8.26,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.2788645985617347,
+                      "share_pct": 0.28
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.285,
+                      "ms_per_tok": 0.008,
+                      "pct_wall": 0.24,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.11,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.24083760784877084,
+                      "share_pct": 0.24
+                    },
+                    "gdn_norm": {
+                      "ms_per_step": 0.204,
+                      "ms_per_tok": 0.006,
+                      "pct_wall": 0.17,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 6.82,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 0.17238902456543598,
+                      "share_pct": 0.17
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.112,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.8
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.112,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.8
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.111,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.78
+                    },
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.11,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.76
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.11,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.76
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.085,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.83
+                    },
+                    {
+                      "label": "gdn_core -> gdn_norm",
+                      "ms_per_step": 0.084,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.82
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.084,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.8
+                    },
+                    {
+                      "label": "gdn_norm -> gdn_out",
+                      "ms_per_step": 0.084,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.8
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.083,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.76
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.08,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.76
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.029,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.87
+                    }
+                  ],
+                  "category_summary": {
+                    "MoE/FFN": {
+                      "ms_per_step": 48.885999999999996,
+                      "pct_wall": 40.790000000000006,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 28.239,
+                      "pct_wall": 23.56,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "GDN": {
+                      "ms_per_step": 39.077,
+                      "pct_wall": 32.6,
+                      "calls_per_step": 150.0,
+                      "bucket_count": 5
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.121,
+                      "pct_wall": 0.93,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 1.014,
+                      "pct_wall": 0.85,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    }
+                  }
+                }
+              ]
+            },
+            "P2048_prefill": {
+              "pass": true,
+              "prefill_line": {
+                "tokens": 2048,
+                "ms": 1139.45,
+                "tok_s": 1797.4,
+                "raw": "PREFILL 2048 tok in 1139.45 ms (1797.4 tok/s)"
+              },
+              "blocks": [
+                {
+                  "tag": "qwen35_prefill",
+                  "summary": {
+                    "steps": 8,
+                    "tokens": 2048,
+                    "tok_per_step": 256.0,
+                    "wall_ms_step": 140.603,
+                    "wall_ms_tok": 0.549,
+                    "gpu_span_ms_step": 140.5,
+                    "gpu_busy_ms_step": 139.342,
+                    "gpu_busy_pct_of_span": 99.2,
+                    "span_minus_busy_ms_step": 1.157,
+                    "host_outside_gpu_ms_step": 0.103,
+                    "launches_per_step": 401.1
+                  },
+                  "buckets": {
+                    "moe_gu_down": {
+                      "ms_per_step": 43.351,
+                      "ms_per_tok": 0.169,
+                      "pct_wall": 30.83,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 1083.78,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 31.111446020912727,
+                      "share_pct": 30.83
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 41.218,
+                      "ms_per_tok": 0.161,
+                      "pct_wall": 29.32,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 1373.94,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 29.58066900625085,
+                      "share_pct": 29.32
+                    },
+                    "gdn_qkv_z": {
+                      "ms_per_step": 18.325,
+                      "ms_per_tok": 0.072,
+                      "pct_wall": 13.03,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 610.85,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 13.151190245512806,
+                      "share_pct": 13.03
+                    },
+                    "attn": {
+                      "ms_per_step": 11.364,
+                      "ms_per_tok": 0.044,
+                      "pct_wall": 8.08,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 1136.41,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 8.155532111869443,
+                      "share_pct": 8.08
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 6.131,
+                      "ms_per_tok": 0.024,
+                      "pct_wall": 4.36,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 204.35,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 4.399997129344557,
+                      "share_pct": 4.36
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 4.775,
+                      "ms_per_tok": 0.019,
+                      "pct_wall": 3.4,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 159.16,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.4268449343696403,
+                      "share_pct": 3.4
+                    },
+                    "moe_route": {
+                      "ms_per_step": 4.449,
+                      "ms_per_tok": 0.017,
+                      "pct_wall": 3.16,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 111.24,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.192886515813723,
+                      "share_pct": 3.16
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 4.067,
+                      "ms_per_tok": 0.016,
+                      "pct_wall": 2.89,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 101.68,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.9187389210641523,
+                      "share_pct": 2.89
+                    },
+                    "moe_router": {
+                      "ms_per_step": 2.991,
+                      "ms_per_tok": 0.012,
+                      "pct_wall": 2.13,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 74.77,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.1465326070575066,
+                      "share_pct": 2.13
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 1.257,
+                      "ms_per_tok": 0.005,
+                      "pct_wall": 0.89,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 31.44,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.9021034727754214,
+                      "share_pct": 0.89
+                    },
+                    "gdn_norm": {
+                      "ms_per_step": 0.667,
+                      "ms_per_tok": 0.003,
+                      "pct_wall": 0.47,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 22.25,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 0.4786817950208481,
+                      "share_pct": 0.47
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.441,
+                      "ms_per_tok": 0.002,
+                      "pct_wall": 0.31,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 11.02,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.31648976252502853,
+                      "share_pct": 0.31
+                    },
+                    "embed": {
+                      "ms_per_step": 0.156,
+                      "ms_per_tok": 0.001,
+                      "pct_wall": 0.11,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 156.03,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.11195556225375158,
+                      "share_pct": 0.11
+                    },
+                    "lm_head": {
+                      "ms_per_step": 0.149,
+                      "ms_per_tok": 0.001,
+                      "pct_wall": 0.11,
+                      "calls_per_step": 0.1,
+                      "lnch_per_step": 0.1,
+                      "us_per_call": 1188.33,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 0.10693191522954477,
+                      "share_pct": 0.11
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.121,
+                      "count_per_step": 40.0,
+                      "us_avg": 3.04
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.115,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.87
+                    },
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.113,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.83
+                    },
+                    {
+                      "label": "gdn_norm -> gdn_out",
+                      "ms_per_step": 0.088,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.94
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.087,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.91
+                    },
+                    {
+                      "label": "gdn_core -> gdn_norm",
+                      "ms_per_step": 0.087,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.9
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.087,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.89
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.083,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.87
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.029,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.95
+                    }
+                  ],
+                  "category_summary": {
+                    "MoE/FFN": {
+                      "ms_per_step": 56.556,
+                      "pct_wall": 40.21,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "GDN": {
+                      "ms_per_step": 71.11600000000001,
+                      "pct_wall": 50.58,
+                      "calls_per_step": 150.0,
+                      "bucket_count": 5
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 11.364,
+                      "pct_wall": 8.08,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 0.156,
+                      "pct_wall": 0.11,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "lm_head": {
+                      "ms_per_step": 0.149,
+                      "pct_wall": 0.11,
+                      "calls_per_step": 0.1,
+                      "bucket_count": 1
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "balanced": {
+          "decode_baseline": {
+            "code_nothink": {
+              "pass": true,
+              "tok_s": 137.72,
+              "ms": 900.36,
+              "tokens": 125,
+              "kv": "f16",
+              "vram_gib": 19.98,
+              "max_rss_kb": 447232
+            },
+            "math_nothink": {
+              "pass": true,
+              "tok_s": 133.17,
+              "ms": 713.36,
+              "tokens": 96,
+              "kv": "f16",
+              "vram_gib": 19.98,
+              "max_rss_kb": 491112
+            },
+            "prose_nothink": {
+              "pass": true,
+              "tok_s": 132.55,
+              "ms": 414.93,
+              "tokens": 56,
+              "kv": "f16",
+              "vram_gib": 19.98,
+              "max_rss_kb": 447444
+            },
+            "mean_tok_s": 134.48,
+            "all_pass": true
+          },
+          "prefill_baseline": {
+            "lengths": {
+              "512": {
+                "pass": true,
+                "prompt_tokens_reported": 512,
+                "prefill_ms": 273.78,
+                "prefill_tok_s": 1870.1,
+                "eval_tokens": null,
+                "restored_tokens": null,
+                "no_prefix_reuse": true,
+                "seed": 20261741
+              },
+              "2048": {
+                "pass": true,
+                "prompt_tokens_reported": 2048,
+                "prefill_ms": 831.76,
+                "prefill_tok_s": 2462.3,
+                "eval_tokens": null,
+                "restored_tokens": null,
+                "no_prefix_reuse": true,
+                "seed": 20263277
+              },
+              "8192": {
+                "pass": true,
+                "prompt_tokens_reported": 8192,
+                "prefill_ms": 3256.14,
+                "prefill_tok_s": 2515.9,
+                "eval_tokens": null,
+                "restored_tokens": null,
+                "no_prefix_reuse": true,
+                "seed": 20269421
+              }
+            }
+          },
+          "prof_breakdown": {
+            "math_nothink_decode": {
+              "pass": true,
+              "decode_tok_s_from_b70prof0_disabled": null,
+              "decode_line": {
+                "tokens": 64,
+                "ms": 738.05,
+                "tok_s": 85.36,
+                "kv": "f16",
+                "raw": "DECODE  64 tok in 738.05 ms (85.36 tok/s) [kv=f16, tp=1, slots=1, mtp=0, mode=balanced]"
+              },
+              "blocks": [
+                {
+                  "tag": "qwen35_decode",
+                  "summary": {
+                    "steps": 63,
+                    "tokens": 63,
+                    "tok_per_step": 1.0,
+                    "wall_ms_step": 10.049,
+                    "wall_ms_tok": 10.049,
+                    "gpu_span_ms_step": 10.042,
+                    "gpu_busy_ms_step": 8.983,
+                    "gpu_busy_pct_of_span": 89.5,
+                    "span_minus_busy_ms_step": 1.059,
+                    "host_outside_gpu_ms_step": 0.007,
+                    "launches_per_step": 372.0
+                  },
+                  "buckets": {
+                    "gdn_qkv_z": {
+                      "ms_per_step": 2.154,
+                      "ms_per_tok": 2.154,
+                      "pct_wall": 21.44,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 71.8,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 23.98396615076272,
+                      "share_pct": 21.44
+                    },
+                    "moe_gu_down": {
+                      "ms_per_step": 1.557,
+                      "ms_per_tok": 1.557,
+                      "pct_wall": 15.49,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 38.92,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 17.336599487807593,
+                      "share_pct": 15.49
+                    },
+                    "attn": {
+                      "ms_per_step": 1.213,
+                      "ms_per_tok": 1.213,
+                      "pct_wall": 12.07,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 121.26,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 13.506291058902129,
+                      "share_pct": 12.07
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.126,
+                      "ms_per_tok": 1.126,
+                      "pct_wall": 11.21,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1126.23,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 12.537579334149871,
+                      "share_pct": 11.21
+                    },
+                    "moe_router": {
+                      "ms_per_step": 0.538,
+                      "ms_per_tok": 0.538,
+                      "pct_wall": 5.36,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 13.46,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 5.990424228927737,
+                      "share_pct": 5.36
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 0.483,
+                      "ms_per_tok": 0.483,
+                      "pct_wall": 4.81,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 16.11,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 5.378020265003897,
+                      "share_pct": 4.81
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 0.439,
+                      "ms_per_tok": 0.439,
+                      "pct_wall": 4.37,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 14.65,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 4.888097093864825,
+                      "share_pct": 4.37
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 0.37,
+                      "ms_per_tok": 0.37,
+                      "pct_wall": 3.69,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 9.26,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 4.119808484578555,
+                      "share_pct": 3.69
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 0.306,
+                      "ms_per_tok": 0.306,
+                      "pct_wall": 3.05,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 10.21,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.4071929629217235,
+                      "share_pct": 3.05
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 0.302,
+                      "ms_per_tok": 0.302,
+                      "pct_wall": 3.01,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.55,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.3626544928181716,
+                      "share_pct": 3.01
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.262,
+                      "ms_per_tok": 0.262,
+                      "pct_wall": 2.61,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 6.55,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.9172697917826524,
+                      "share_pct": 2.61
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.207,
+                      "ms_per_tok": 0.207,
+                      "pct_wall": 2.06,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 5.19,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.304865827858813,
+                      "share_pct": 2.06
+                    },
+                    "embed": {
+                      "ms_per_step": 0.024,
+                      "ms_per_tok": 0.024,
+                      "pct_wall": 0.24,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 24.13,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.26723082062131165,
+                      "share_pct": 0.24
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.87
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.87
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "gdn_core -> gdn_out",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.082,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "moe_shexp_gate -> attn",
+                      "ms_per_step": 0.029,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.87
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.028,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.85
+                    }
+                  ],
+                  "category_summary": {
+                    "GDN": {
+                      "ms_per_step": 3.382,
+                      "pct_wall": 33.67,
+                      "calls_per_step": 120.0,
+                      "bucket_count": 4
+                    },
+                    "MoE/FFN": {
+                      "ms_per_step": 3.2359999999999998,
+                      "pct_wall": 32.220000000000006,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 1.213,
+                      "pct_wall": 12.07,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.126,
+                      "pct_wall": 11.21,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 0.024,
+                      "pct_wall": 0.24,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    }
+                  }
+                }
+              ],
+              "all_blocks": [
+                {
+                  "tag": "qwen35_prefill",
+                  "summary": {
+                    "steps": 1,
+                    "tokens": 35,
+                    "tok_per_step": 35.0,
+                    "wall_ms_step": 145.874,
+                    "wall_ms_tok": 4.168,
+                    "gpu_span_ms_step": 145.84,
+                    "gpu_busy_ms_step": 144.71,
+                    "gpu_busy_pct_of_span": 99.2,
+                    "span_minus_busy_ms_step": 1.131,
+                    "host_outside_gpu_ms_step": 0.034,
+                    "launches_per_step": 402.0
+                  },
+                  "buckets": {
+                    "moe_gu_down": {
+                      "ms_per_step": 36.981,
+                      "ms_per_tok": 1.057,
+                      "pct_wall": 25.35,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 924.53,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 25.555248427890266,
+                      "share_pct": 25.35
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 33.997,
+                      "ms_per_tok": 0.971,
+                      "pct_wall": 23.31,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 1133.22,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 23.493193283117957,
+                      "share_pct": 23.31
+                    },
+                    "gdn_qkv_z": {
+                      "ms_per_step": 25.057,
+                      "ms_per_tok": 0.716,
+                      "pct_wall": 17.18,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 835.24,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 17.31532029576394,
+                      "share_pct": 17.18
+                    },
+                    "attn": {
+                      "ms_per_step": 24.986,
+                      "ms_per_tok": 0.714,
+                      "pct_wall": 17.13,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 2498.61,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 17.2662566512335,
+                      "share_pct": 17.13
+                    },
+                    "moe_router": {
+                      "ms_per_step": 7.574,
+                      "ms_per_tok": 0.216,
+                      "pct_wall": 5.19,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 189.34,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 5.233916108078225,
+                      "share_pct": 5.19
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 4.694,
+                      "ms_per_tok": 0.134,
+                      "pct_wall": 3.22,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 156.48,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.243728836984313,
+                      "share_pct": 3.22
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 4.303,
+                      "ms_per_tok": 0.123,
+                      "pct_wall": 2.95,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 143.42,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 2.9735332734434383,
+                      "share_pct": 2.95
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 3.051,
+                      "ms_per_tok": 0.087,
+                      "pct_wall": 2.09,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 76.27,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.108354640315113,
+                      "share_pct": 2.09
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.134,
+                      "ms_per_tok": 0.032,
+                      "pct_wall": 0.78,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1134.17,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 0.7836362379932277,
+                      "share_pct": 0.78
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 1.048,
+                      "ms_per_tok": 0.03,
+                      "pct_wall": 0.72,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 26.2,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.7242070347591736,
+                      "share_pct": 0.72
+                    },
+                    "embed": {
+                      "ms_per_step": 1.042,
+                      "ms_per_tok": 0.03,
+                      "pct_wall": 0.71,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1041.56,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.7200608112777278,
+                      "share_pct": 0.71
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.347,
+                      "ms_per_tok": 0.01,
+                      "pct_wall": 0.24,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 8.67,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.23978992467694005,
+                      "share_pct": 0.24
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.282,
+                      "ms_per_tok": 0.008,
+                      "pct_wall": 0.19,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.06,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.1948725036279455,
+                      "share_pct": 0.19
+                    },
+                    "gdn_norm": {
+                      "ms_per_step": 0.214,
+                      "ms_per_tok": 0.006,
+                      "pct_wall": 0.15,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 7.14,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 0.14788197083822816,
+                      "share_pct": 0.15
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.113,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.82
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.112,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.81
+                    },
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.112,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.79
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.111,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.78
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.111,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.78
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.085,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.83
+                    },
+                    {
+                      "label": "gdn_core -> gdn_norm",
+                      "ms_per_step": 0.085,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.83
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.085,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.82
+                    },
+                    {
+                      "label": "gdn_norm -> gdn_out",
+                      "ms_per_step": 0.084,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.79
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.083,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.77
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.081,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.79
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.028,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.84
+                    }
+                  ],
+                  "category_summary": {
+                    "MoE/FFN": {
+                      "ms_per_step": 49.283,
+                      "pct_wall": 33.78,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "GDN": {
+                      "ms_per_step": 68.265,
+                      "pct_wall": 46.809999999999995,
+                      "calls_per_step": 150.0,
+                      "bucket_count": 5
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 24.986,
+                      "pct_wall": 17.13,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.134,
+                      "pct_wall": 0.78,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 1.042,
+                      "pct_wall": 0.71,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    }
+                  }
+                },
+                {
+                  "tag": "qwen35_decode",
+                  "summary": {
+                    "steps": 63,
+                    "tokens": 63,
+                    "tok_per_step": 1.0,
+                    "wall_ms_step": 10.049,
+                    "wall_ms_tok": 10.049,
+                    "gpu_span_ms_step": 10.042,
+                    "gpu_busy_ms_step": 8.983,
+                    "gpu_busy_pct_of_span": 89.5,
+                    "span_minus_busy_ms_step": 1.059,
+                    "host_outside_gpu_ms_step": 0.007,
+                    "launches_per_step": 372.0
+                  },
+                  "buckets": {
+                    "gdn_qkv_z": {
+                      "ms_per_step": 2.154,
+                      "ms_per_tok": 2.154,
+                      "pct_wall": 21.44,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 71.8,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 23.98396615076272,
+                      "share_pct": 21.44
+                    },
+                    "moe_gu_down": {
+                      "ms_per_step": 1.557,
+                      "ms_per_tok": 1.557,
+                      "pct_wall": 15.49,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 38.92,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 17.336599487807593,
+                      "share_pct": 15.49
+                    },
+                    "attn": {
+                      "ms_per_step": 1.213,
+                      "ms_per_tok": 1.213,
+                      "pct_wall": 12.07,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 121.26,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 13.506291058902129,
+                      "share_pct": 12.07
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.126,
+                      "ms_per_tok": 1.126,
+                      "pct_wall": 11.21,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1126.23,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 12.537579334149871,
+                      "share_pct": 11.21
+                    },
+                    "moe_router": {
+                      "ms_per_step": 0.538,
+                      "ms_per_tok": 0.538,
+                      "pct_wall": 5.36,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 13.46,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 5.990424228927737,
+                      "share_pct": 5.36
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 0.483,
+                      "ms_per_tok": 0.483,
+                      "pct_wall": 4.81,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 16.11,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 5.378020265003897,
+                      "share_pct": 4.81
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 0.439,
+                      "ms_per_tok": 0.439,
+                      "pct_wall": 4.37,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 14.65,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 4.888097093864825,
+                      "share_pct": 4.37
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 0.37,
+                      "ms_per_tok": 0.37,
+                      "pct_wall": 3.69,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 9.26,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 4.119808484578555,
+                      "share_pct": 3.69
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 0.306,
+                      "ms_per_tok": 0.306,
+                      "pct_wall": 3.05,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 10.21,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.4071929629217235,
+                      "share_pct": 3.05
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 0.302,
+                      "ms_per_tok": 0.302,
+                      "pct_wall": 3.01,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.55,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.3626544928181716,
+                      "share_pct": 3.01
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.262,
+                      "ms_per_tok": 0.262,
+                      "pct_wall": 2.61,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 6.55,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.9172697917826524,
+                      "share_pct": 2.61
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.207,
+                      "ms_per_tok": 0.207,
+                      "pct_wall": 2.06,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 5.19,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.304865827858813,
+                      "share_pct": 2.06
+                    },
+                    "embed": {
+                      "ms_per_step": 0.024,
+                      "ms_per_tok": 0.024,
+                      "pct_wall": 0.24,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 24.13,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.26723082062131165,
+                      "share_pct": 0.24
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.87
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.87
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "gdn_core -> gdn_out",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.082,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.84
+                    },
+                    {
+                      "label": "moe_shexp_gate -> attn",
+                      "ms_per_step": 0.029,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.87
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.028,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.85
+                    }
+                  ],
+                  "category_summary": {
+                    "GDN": {
+                      "ms_per_step": 3.382,
+                      "pct_wall": 33.67,
+                      "calls_per_step": 120.0,
+                      "bucket_count": 4
+                    },
+                    "MoE/FFN": {
+                      "ms_per_step": 3.2359999999999998,
+                      "pct_wall": 32.220000000000006,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 1.213,
+                      "pct_wall": 12.07,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.126,
+                      "pct_wall": 11.21,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 0.024,
+                      "pct_wall": 0.24,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    }
+                  }
+                }
+              ],
+              "prefill_blocks_observed": [
+                {
+                  "tag": "qwen35_prefill",
+                  "summary": {
+                    "steps": 1,
+                    "tokens": 35,
+                    "tok_per_step": 35.0,
+                    "wall_ms_step": 145.874,
+                    "wall_ms_tok": 4.168,
+                    "gpu_span_ms_step": 145.84,
+                    "gpu_busy_ms_step": 144.71,
+                    "gpu_busy_pct_of_span": 99.2,
+                    "span_minus_busy_ms_step": 1.131,
+                    "host_outside_gpu_ms_step": 0.034,
+                    "launches_per_step": 402.0
+                  },
+                  "buckets": {
+                    "moe_gu_down": {
+                      "ms_per_step": 36.981,
+                      "ms_per_tok": 1.057,
+                      "pct_wall": 25.35,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 924.53,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 25.555248427890266,
+                      "share_pct": 25.35
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 33.997,
+                      "ms_per_tok": 0.971,
+                      "pct_wall": 23.31,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 1133.22,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 23.493193283117957,
+                      "share_pct": 23.31
+                    },
+                    "gdn_qkv_z": {
+                      "ms_per_step": 25.057,
+                      "ms_per_tok": 0.716,
+                      "pct_wall": 17.18,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 835.24,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 17.31532029576394,
+                      "share_pct": 17.18
+                    },
+                    "attn": {
+                      "ms_per_step": 24.986,
+                      "ms_per_tok": 0.714,
+                      "pct_wall": 17.13,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 2498.61,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 17.2662566512335,
+                      "share_pct": 17.13
+                    },
+                    "moe_router": {
+                      "ms_per_step": 7.574,
+                      "ms_per_tok": 0.216,
+                      "pct_wall": 5.19,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 189.34,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 5.233916108078225,
+                      "share_pct": 5.19
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 4.694,
+                      "ms_per_tok": 0.134,
+                      "pct_wall": 3.22,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 156.48,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 3.243728836984313,
+                      "share_pct": 3.22
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 4.303,
+                      "ms_per_tok": 0.123,
+                      "pct_wall": 2.95,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 143.42,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 2.9735332734434383,
+                      "share_pct": 2.95
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 3.051,
+                      "ms_per_tok": 0.087,
+                      "pct_wall": 2.09,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 76.27,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 2.108354640315113,
+                      "share_pct": 2.09
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.134,
+                      "ms_per_tok": 0.032,
+                      "pct_wall": 0.78,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1134.17,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 0.7836362379932277,
+                      "share_pct": 0.78
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 1.048,
+                      "ms_per_tok": 0.03,
+                      "pct_wall": 0.72,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 26.2,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.7242070347591736,
+                      "share_pct": 0.72
+                    },
+                    "embed": {
+                      "ms_per_step": 1.042,
+                      "ms_per_tok": 0.03,
+                      "pct_wall": 0.71,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 1041.56,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.7200608112777278,
+                      "share_pct": 0.71
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.347,
+                      "ms_per_tok": 0.01,
+                      "pct_wall": 0.24,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 8.67,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.23978992467694005,
+                      "share_pct": 0.24
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.282,
+                      "ms_per_tok": 0.008,
+                      "pct_wall": 0.19,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.06,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.1948725036279455,
+                      "share_pct": 0.19
+                    },
+                    "gdn_norm": {
+                      "ms_per_step": 0.214,
+                      "ms_per_tok": 0.006,
+                      "pct_wall": 0.15,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 7.14,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 0.14788197083822816,
+                      "share_pct": 0.15
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.113,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.82
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.112,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.81
+                    },
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.112,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.79
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.111,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.78
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.111,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.78
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.085,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.83
+                    },
+                    {
+                      "label": "gdn_core -> gdn_norm",
+                      "ms_per_step": 0.085,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.83
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.085,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.82
+                    },
+                    {
+                      "label": "gdn_norm -> gdn_out",
+                      "ms_per_step": 0.084,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.79
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.083,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.77
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.081,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.79
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.028,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.84
+                    }
+                  ],
+                  "category_summary": {
+                    "MoE/FFN": {
+                      "ms_per_step": 49.283,
+                      "pct_wall": 33.78,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "GDN": {
+                      "ms_per_step": 68.265,
+                      "pct_wall": 46.809999999999995,
+                      "calls_per_step": 150.0,
+                      "bucket_count": 5
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 24.986,
+                      "pct_wall": 17.13,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "lm_head": {
+                      "ms_per_step": 1.134,
+                      "pct_wall": 0.78,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 1.042,
+                      "pct_wall": 0.71,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    }
+                  }
+                }
+              ]
+            },
+            "P2048_prefill": {
+              "pass": true,
+              "prefill_line": {
+                "tokens": 2048,
+                "ms": 864.01,
+                "tok_s": 2370.4,
+                "raw": "PREFILL 2048 tok in 864.01 ms (2370.4 tok/s)"
+              },
+              "blocks": [
+                {
+                  "tag": "qwen35_prefill",
+                  "summary": {
+                    "steps": 8,
+                    "tokens": 2048,
+                    "tok_per_step": 256.0,
+                    "wall_ms_step": 106.189,
+                    "wall_ms_tok": 0.415,
+                    "gpu_span_ms_step": 106.095,
+                    "gpu_busy_ms_step": 104.933,
+                    "gpu_busy_pct_of_span": 98.9,
+                    "span_minus_busy_ms_step": 1.162,
+                    "host_outside_gpu_ms_step": 0.093,
+                    "launches_per_step": 401.1
+                  },
+                  "buckets": {
+                    "moe_gu_down": {
+                      "ms_per_step": 43.366,
+                      "ms_per_tok": 0.169,
+                      "pct_wall": 40.84,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 1084.16,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 41.32692930794595,
+                      "share_pct": 40.84
+                    },
+                    "gdn_qkv_z": {
+                      "ms_per_step": 18.399,
+                      "ms_per_tok": 0.072,
+                      "pct_wall": 17.33,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 613.3,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 17.533878437875238,
+                      "share_pct": 17.33
+                    },
+                    "attn": {
+                      "ms_per_step": 11.651,
+                      "ms_per_tok": 0.046,
+                      "pct_wall": 10.97,
+                      "calls_per_step": 10.0,
+                      "lnch_per_step": 10.0,
+                      "us_per_call": 1165.06,
+                      "gb_s": 0.0,
+                      "category": "FullAttn",
+                      "pct_of_bucket_sum": 11.103169611374769,
+                      "share_pct": 10.97
+                    },
+                    "gdn_core": {
+                      "ms_per_step": 10.319,
+                      "ms_per_tok": 0.04,
+                      "pct_wall": 9.72,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 343.98,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 9.83380029351783,
+                      "share_pct": 9.72
+                    },
+                    "gdn_out": {
+                      "ms_per_step": 6.114,
+                      "ms_per_tok": 0.024,
+                      "pct_wall": 5.76,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 203.78,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 5.826519526559552,
+                      "share_pct": 5.76
+                    },
+                    "gdn_alpha_beta": {
+                      "ms_per_step": 4.793,
+                      "ms_per_tok": 0.019,
+                      "pct_wall": 4.51,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 159.77,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 4.567632988354585,
+                      "share_pct": 4.51
+                    },
+                    "moe_shexp_gu": {
+                      "ms_per_step": 4.038,
+                      "ms_per_tok": 0.016,
+                      "pct_wall": 3.8,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 100.94,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.848133112241981,
+                      "share_pct": 3.8
+                    },
+                    "moe_router": {
+                      "ms_per_step": 3.236,
+                      "ms_per_tok": 0.013,
+                      "pct_wall": 3.05,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 80.89,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 3.083843177616407,
+                      "share_pct": 3.05
+                    },
+                    "moe_shexp_down": {
+                      "ms_per_step": 1.258,
+                      "ms_per_tok": 0.005,
+                      "pct_wall": 1.18,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 31.45,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 1.1988488001982198,
+                      "share_pct": 1.18
+                    },
+                    "gdn_norm": {
+                      "ms_per_step": 0.647,
+                      "ms_per_tok": 0.003,
+                      "pct_wall": 0.61,
+                      "calls_per_step": 30.0,
+                      "lnch_per_step": 30.0,
+                      "us_per_call": 21.56,
+                      "gb_s": 0.0,
+                      "category": "GDN",
+                      "pct_of_bucket_sum": 0.6165780395296091,
+                      "share_pct": 0.61
+                    },
+                    "moe_shexp_gate": {
+                      "ms_per_step": 0.439,
+                      "ms_per_tok": 0.002,
+                      "pct_wall": 0.41,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 10.97,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.41835820611050756,
+                      "share_pct": 0.41
+                    },
+                    "moe_route": {
+                      "ms_per_step": 0.315,
+                      "ms_per_tok": 0.001,
+                      "pct_wall": 0.3,
+                      "calls_per_step": 40.0,
+                      "lnch_per_step": 40.0,
+                      "us_per_call": 7.87,
+                      "gb_s": 0.0,
+                      "category": "MoE/FFN",
+                      "pct_of_bucket_sum": 0.3001886900337355,
+                      "share_pct": 0.3
+                    },
+                    "embed": {
+                      "ms_per_step": 0.211,
+                      "ms_per_tok": 0.001,
+                      "pct_wall": 0.2,
+                      "calls_per_step": 1.0,
+                      "lnch_per_step": 1.0,
+                      "us_per_call": 211.42,
+                      "gb_s": 0.0,
+                      "category": "embed",
+                      "pct_of_bucket_sum": 0.20107877332418472,
+                      "share_pct": 0.2
+                    },
+                    "lm_head": {
+                      "ms_per_step": 0.148,
+                      "ms_per_tok": 0.001,
+                      "pct_wall": 0.14,
+                      "calls_per_step": 0.1,
+                      "lnch_per_step": 0.1,
+                      "us_per_call": 1187.19,
+                      "gb_s": 0.0,
+                      "category": "lm_head",
+                      "pct_of_bucket_sum": 0.1410410353174376,
+                      "share_pct": 0.14
+                    }
+                  },
+                  "spans": {},
+                  "host": {},
+                  "gaps": [
+                    {
+                      "label": "moe_gu_down -> moe_shexp_gu",
+                      "ms_per_step": 0.12,
+                      "count_per_step": 40.0,
+                      "us_avg": 3.01
+                    },
+                    {
+                      "label": "moe_router -> moe_route",
+                      "ms_per_step": 0.117,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.93
+                    },
+                    {
+                      "label": "moe_shexp_down -> moe_shexp_gate",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_shexp_gu -> moe_shexp_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_route -> moe_gu_down",
+                      "ms_per_step": 0.114,
+                      "count_per_step": 40.0,
+                      "us_avg": 2.85
+                    },
+                    {
+                      "label": "gdn_qkv_z -> gdn_alpha_beta",
+                      "ms_per_step": 0.088,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.93
+                    },
+                    {
+                      "label": "gdn_norm -> gdn_out",
+                      "ms_per_step": 0.088,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.93
+                    },
+                    {
+                      "label": "gdn_out -> moe_router",
+                      "ms_per_step": 0.087,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.91
+                    },
+                    {
+                      "label": "gdn_core -> gdn_norm",
+                      "ms_per_step": 0.087,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.9
+                    },
+                    {
+                      "label": "gdn_alpha_beta -> gdn_core",
+                      "ms_per_step": 0.086,
+                      "count_per_step": 30.0,
+                      "us_avg": 2.86
+                    },
+                    {
+                      "label": "moe_shexp_gate -> gdn_qkv_z",
+                      "ms_per_step": 0.083,
+                      "count_per_step": 29.0,
+                      "us_avg": 2.88
+                    },
+                    {
+                      "label": "attn -> moe_router",
+                      "ms_per_step": 0.029,
+                      "count_per_step": 10.0,
+                      "us_avg": 2.9
+                    }
+                  ],
+                  "category_summary": {
+                    "MoE/FFN": {
+                      "ms_per_step": 52.651999999999994,
+                      "pct_wall": 49.57999999999999,
+                      "calls_per_step": 240.0,
+                      "bucket_count": 6
+                    },
+                    "GDN": {
+                      "ms_per_step": 40.272,
+                      "pct_wall": 37.92999999999999,
+                      "calls_per_step": 150.0,
+                      "bucket_count": 5
+                    },
+                    "FullAttn": {
+                      "ms_per_step": 11.651,
+                      "pct_wall": 10.97,
+                      "calls_per_step": 10.0,
+                      "bucket_count": 1
+                    },
+                    "embed": {
+                      "ms_per_step": 0.211,
+                      "pct_wall": 0.2,
+                      "calls_per_step": 1.0,
+                      "bucket_count": 1
+                    },
+                    "lm_head": {
+                      "ms_per_step": 0.148,
+                      "pct_wall": 0.14,
+                      "calls_per_step": 0.1,
+                      "bucket_count": 1
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

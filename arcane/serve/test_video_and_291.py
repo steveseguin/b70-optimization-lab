@@ -118,7 +118,7 @@ class SingleDecode(unittest.TestCase):
             with patch.object(base64, "b64encode", side_effect=AssertionError("internal base64")) if fast else patch.dict(os.environ, {}):
                 got = server._extract_video_frames("", limit, (path.read_bytes(), path.suffix))
         if fast:
-            self.assertEqual([Path(cmd[0]).name for cmd in starts], ["ffprobe", "ffmpeg"])
+            self.assertEqual([Path(cmd[0]).stem for cmd in starts], ["ffprobe", "ffmpeg"])
             for cmd in starts:
                 self.assertIn("-format_whitelist", cmd)
                 self.assertEqual(cmd[cmd.index("-protocol_whitelist") + 1], "file,pipe")

@@ -1,6 +1,6 @@
 #pragma once
 // arcane/voice/weights.hpp
-// Self-contained zero-mmap safetensors reader (POSIX pread + minimal JSON parser).
+// Self-contained zero-mmap safetensors reader (positional reads + minimal JSON parser).
 // Returns typed views (F32, F16, BF16, I8, U8) with strict shape and file-bounds
 // validation against truncated/corrupt files. Zero third-party dependencies.
 
@@ -9,14 +9,18 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#ifdef _WIN32
+#include "win_file.hpp"
+#else
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -299,6 +303,10 @@ struct TensorMeta {
 
 namespace detail {
 
+#ifdef _WIN32
+using win::pread_exact;
+using FdHolder = win::Handle;
+#else
 inline void pread_exact(int fd, void* dst, size_t n, uint64_t offset) {
     uint8_t* p = static_cast<uint8_t*>(dst);
     size_t done = 0;
@@ -318,6 +326,7 @@ struct FdHolder {
     int fd = -1;
     ~FdHolder() { if (fd >= 0) ::close(fd); }
 };
+#endif
 
 } // namespace detail
 
@@ -428,6 +437,9 @@ class SafeTensorsFile {
 public:
     explicit SafeTensorsFile(const std::string& path) {
         fd_holder_ = std::make_shared<detail::FdHolder>();
+#ifdef _WIN32
+        const uint64_t file_size = win::open_regular(*fd_holder_, path);
+#else
         fd_holder_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_holder_->fd < 0) {
             throw std::runtime_error("safetensors: cannot open file: " + path);
@@ -437,6 +449,7 @@ public:
             throw std::runtime_error("safetensors: fstat failed or not a regular file: " + path);
         }
         const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+#endif
         if (file_size < 8) throw std::runtime_error("safetensors: file smaller than 8-byte header length");
         uint8_t len_buf[8];
         detail::pread_exact(fd_holder_->fd, len_buf, 8, 0);

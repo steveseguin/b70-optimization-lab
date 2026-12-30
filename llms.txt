@@ -11,7 +11,8 @@
 - [Download the current Arcane universal bundle](https://neural.download/downloads.html#universal-release) — the prebuilt bundle for Ubuntu 24.04 x86-64 includes SYCL, Level Zero, and UMF. It requires a GPU driver and separately supplied model weights.
 - [Release notes and checksums](https://neural.download/downloads.html#universal-release) — the download page links to the release notes and lists the archive size, source commit, and SHA-256 checksum.
 - [Live benchmark JSON](https://neural.download/data/arcane-live-benchmarks.json) — read `release.profiles` for the binary, `lab` for individual development tests, `multimodal` for media and `sources` for receipt paths and SHA-256 hashes.
-- [Arcane v2.8-universal release notes](https://neural.download/docs/release-notes/arcane-v2.8-universal.md) — tarball SHA-256 `fd3a4b03725afc93faa82e54b19001721b07e77a2837d71ac174d6601c01b244`, freshly rebuilt unified engine (`58e767c2cc`), Muse Waves 2AT–2AV (`+35.14%` `P262K` FP4 slab prefill, `0-ULP`), LFM2.5 DSpark (`165.51 tok/s` `P2048` Lossless, `lfm1.0` non-OSS), IKC Phase 0a/0b (`xe2_gqa_splitk` pool removal), and `#737`/`#735`/`#732`/`#717`/`#712`/`#713` fixes.
+- [Arcane v2.9-universal release notes](https://neural.download/docs/release-notes/arcane-v2.9-universal.md) — tarball SHA-256 `f35dd83ce9a90460a37bf7cb74609cf2d85235ebe665b84887813f8e5e37bf8c`, freshly rebuilt unified engine (`422d300be9`), bundled stdlib server modules (`residency.py`/`host_ram.py`/`ws_stdlib.py`/`realtime_bridge.py`), Studio `Wave-P0`..`P3B` & `Wave-H1A`/`H1B` (`64.9 GB/s` XXH64 RAM integrity, generalized `WR`/`PARK`), NemoChonk `Wave-NC8`/`IKC1B` (`68.94 tok/s`), internal `ikc-v0.9-internal` hardening, and `#761`/`#753`/`#768` fixes.
+- [Previous Arcane v2.8-universal release notes](https://neural.download/docs/release-notes/arcane-v2.8-universal.md) — tarball SHA-256 `fd3a4b03725afc93faa82e54b19001721b07e77a2837d71ac174d6601c01b244`, freshly rebuilt unified engine (`58e767c2cc`), Muse Waves 2AT–2AV (`+35.14%` `P262K` FP4 slab prefill, `0-ULP`), LFM2.5 DSpark (`165.51 tok/s` `P2048` Lossless, `lfm1.0` non-OSS), IKC Phase 0a/0b (`xe2_gqa_splitk` pool removal), and `#737`/`#735`/`#732`/`#717`/`#712`/`#713` fixes.
 - [Previous Arcane v2.7.1-universal release notes](https://neural.download/docs/release-notes/arcane-v2.7.1-universal.md) — tarball SHA-256 `ceeb821949b75300dcfeba565f060bf3a6ff2848965b6907bde7592c37c567bd`, fixes `#731` tag provenance, zero-oneAPI verification, Wave-62 MiniMax-H3 ping-pong duet (`170.87 s/clip` `6×`), Wave-63 opt-in `--vae-bf16` (`2.55×` `2×` / `2.15×` `6×`, `66.14 dB` PSNR), LTX 2.5 (`4.95 s` `4×`), and opt-in `dblaze-v4` (`#700`).
 - [Previous Arcane v2.6-universal release notes](https://neural.download/docs/release-notes/arcane-v2.6-universal.md) — tarball SHA-256 `832bcbda7534aeea77d2e48688bd3759a70ae9b2e4a0a63792da591b5a972723`, zero-oneAPI verification, DeepSeek Waves 28A–38 and Muse Waves 2B–2Z results.
 - [Engine overview](https://neural.download/own-runtime.html#b70-universal) · [Build from source](https://neural.download/learn/runtimes.html#current-build) · [Model library](https://neural.download/models/)
@@ -22,6 +23,7 @@ Newest first, on real B70 cards. Card counts are the setups that were run, not l
 
 - MiniMax-H3 (video with sound) — pruned BF16 with an INT8 text encoder, 2 or 6 cards
 - LTX 2.5 22B (video with sound) — BF16 distilled, 4 or 6 cards
+- MiniCPM-o 5.5 — Q4_K_M on 1 card. Text chat only so far. Tested on a build newer than v2.9
 - NemoChonk Nano 95B-A7B Preview — UD-Q4_K_XL, 1 card with about 45 GiB of system RAM. Needs v2.8 or newer and the bin/arcane engine, not b70
 - Muse Glimmer 1.5 30B (images) — INT4 Q4_K on 1, 2 or 4 cards. UD-Q4_K_XL, UD-Q5_K_XL and GSQ-RCO-IQ3_XXS on 1 card
 - DeepSeek V4.1 Flash 1214 748B — UD-IQ2_XXS on 1 to 6 cards, UD-Q3_K_XL on 4 or 6, GSQ-RCO-IQ2_XXS on 6. When experts stream from system RAM or NVMe, Lossless DSpark is experimental and [on hold](https://neural.download/results/2026-12-19-glimmer-deepseek.md#checks). Use `--no-drafter` there
@@ -52,6 +54,7 @@ One chat, tokens per second. Where prefill has two numbers, they are Lossless / 
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 1 | — | 157.3 | 171.9 | [One prompt, Dec 22](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md) |
 | Inkling-2-Mini | UD-IQ4_XS + DFlash-2 | 4 | — | 249.6 | — | [One prompt, Dec 22](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/code-swarm-wave26b.md) |
 | LFM2.5 24B-A2B | Q8_0 + DSpark | 1 | 706.7 / 706.6 (2K) | 165.5 | 152.3 | [Five prompts, Dec 29](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md) |
+| MiniCPM-o 5.5 | Q4_K_M, no draft | 1 | 1,871.9 / 2,515.9 (8K) | 131.8 | 134.5 | [Three short prompts, Dec 30](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md) |
 | LFM2.5 2.6B | Q8_0, no draft | 1 | 3,413.2 / 3,864.7 (2K) | 128.7 | 131.9 | [One prompt, Dec 28](https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-1x-wave2.md) |
 | LFM3 1.7B | NVFP4, no draft | 1 | 6,911.5 / 6,929.0 (1K) | 112.4 | 110.5 | [One prompt, Dec 17](https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.2p-lfm3-rope-reuse-214-qwen4-mtp-preflight-209-iq3-nogo-373-receipts.json) |
 | LFM2-VL 1.6B | Q8_0, table picture | 1 | — | 218.5 | — | [One picture, Dec 20](https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-12-20-multi-model-vision-benchmark.md) |
@@ -106,7 +109,7 @@ Arcane v2.0 · Intel Arc Pro B70 · Lossless · mean prompt rates in tok/s
 ### Versioned lab results
 
 <!-- ARCANE_LIVE_DATA:START -->
-Arcane v2.8 · Wave-70B · 2026-12-29 UTC
+Arcane v2.9 · Wave-74 · 2026-12-29 UTC
 <!-- ARCANE_LIVE_DATA:END -->
 
 The source build links eight model translation units and one host entry point. These checks cover individual changes. Keep them separate from the single-user sweep, and exclude prompt reuse and wide batches from cold single-user rates.

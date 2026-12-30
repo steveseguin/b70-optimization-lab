@@ -14,12 +14,17 @@ import tempfile
 import unittest
 from unittest import mock
 
+# Ensure sibling imports work whether invoked as a script, by file path or as a package module.
+_SERVE_DIR = str(Path(__file__).resolve().parent)
+if _SERVE_DIR not in sys.path:
+    sys.path.insert(0, _SERVE_DIR)
+
 if __package__:
     from . import host_ram as hr
     from . import residency as res
 else:
-    import host_ram as hr
     import residency as res
+    hr = res.host_ram  # use the same sibling module as standalone residency
 
 
 BLOCK_SIZE_HEX = "80000000"  # 2 GiB per memory block
@@ -210,6 +215,8 @@ class HostRamIntegrityTests(unittest.TestCase):
             "memmap=", "memmap=exactmap", "memmap=exactmap$0x1000", "memmap=4G@0x1000",
             "memmap=4G$", "memmap=$0x1000", "nomemmap=4G$0x1000", "memmap=4G@0x1000,bad",
             "badram=", "nobadram=0x1000", "badram=nothex", "badram=0x", "badram=1234",
+            "badram=0x1000", "badram=0x1000,0x2000,0x3000", "badram=0x1000,0x2000,",
+            "badram=,0x1000,0x2000", "badram=0x1000,,0x2000",
         )
         for token in bad_tokens:
             with self.subTest(token=token), tempfile.TemporaryDirectory() as td:
@@ -219,6 +226,18 @@ class HostRamIntegrityTests(unittest.TestCase):
                 report = hr.probe_host_ram_integrity(str(mem_root), str(cmdline), str(root / "no_edac"))
                 self.assertTrue(report.available, report.error)
                 self.assertFalse(report.cmdline_has_badram_persistence, token)
+
+    def test_cmdline_persistence_accepts_even_hex_pairs_only(self):
+        for token in ("badram=0x1000,0x2000", "badram=0x1000,0x2000,0x3000,0x4000",
+                      "badram=0X1A,0x2b,0x3C,0X4d"):
+            with self.subTest(token=token), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                mem_root = write_b70s_sysfs(root)
+                cmdline = write_cmdline(root, f"quiet {token} splash")
+                report = hr.probe_host_ram_integrity(str(mem_root), str(cmdline), str(root / "no_edac"))
+                self.assertTrue(report.available, report.error)
+                self.assertTrue(report.cmdline_has_badram_persistence, token)
+                self.assertFalse(any("memmap=" in w for w in report.warnings), report.warnings)
 
 
 class SwapUsageTests(unittest.TestCase):
@@ -655,6 +674,51 @@ class ResidencyHostRamWiringTests(unittest.TestCase):
             reg_lax = self._registry(lax_cfg, mem_available=200_000, integrity_report=unpersisted)
             self.addCleanup(reg_lax.close)
             self.assertEqual(reg_lax.ensure_loaded(reg_lax.resolve("m1")).state, "ready")
+
+    def test_malformed_badram_only_with_offline_blocks_strict_refuses_non_strict_warns(self):
+        malformed = (
+            "badram=0x1000",
+            "badram=0x1000,0x2000,0x3000",
+            "badram=0x1000,0x2000,",
+            "badram=nothex",
+        )
+        for token in malformed:
+            for strict in (True, False):
+                with self.subTest(token=token, strict=strict), tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    mem_root = write_b70s_sysfs(root)
+                    cmdline = write_cmdline(root, f"BOOT_IMAGE=/boot/vmlinuz quiet {token}")
+                    report = hr.probe_host_ram_integrity(str(mem_root), str(cmdline), str(root / "no_edac"))
+                    self.assertTrue(report.available, report.error)
+                    self.assertEqual(report.offline_blocks, OFFLINE_INDICES)
+                    self.assertFalse(report.cmdline_has_badram_persistence)
+                    self.assertTrue(report.warnings)
+                    self.assertTrue(any("memmap=" in w and "badram=" in w for w in report.warnings),
+                                    report.warnings)
+
+                    payload = self._payload()
+                    payload["budget"]["ram_integrity_strict"] = strict
+                    payload["budget"]["max_swap_growth_mib"] = 0
+                    cfg = res.load_studio_config(self._write_config(root, payload))
+                    spawned: list[str] = []
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf):
+                        reg = self._registry(cfg, mem_available=200_000, swap_box=[100],
+                                             spawn_log=spawned, integrity_report=report)
+                        self.addCleanup(reg.close)
+                        if strict:
+                            with self.assertRaises(res.BudgetExceededError) as ctx:
+                                reg.ensure_loaded(reg.resolve("m1"))
+                            self.assertEqual(ctx.exception.reason, "host_ram_integrity")
+                            self.assertEqual(spawned, [])
+                            self.assertEqual(reg.resolve("m1").state, "cold")
+                        else:
+                            # Non-strict keeps existing warning-only admission: load proceeds, warnings surfaced.
+                            entry = reg.ensure_loaded(reg.resolve("m1"))
+                            self.assertEqual(entry.state, "ready")
+                            self.assertEqual(spawned, ["m1"])
+                            surfaced = reg.health_summary()["host_ram_integrity"]["warnings"]
+                            self.assertTrue(any("memmap=" in w and "badram=" in w for w in surfaced), surfaced)
 
     def test_health_single_swap_read_integrity_cache_ttl_and_probe_exception(self):
         with tempfile.TemporaryDirectory() as td:

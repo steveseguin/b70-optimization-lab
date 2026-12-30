@@ -75,6 +75,7 @@
   <p>Suppose the draft says <em>the red door</em> and the target chooses <em>the red car</em>. In Lossless mode Arcane keeps the matching tokens through <em>red</em>, writes <em>car</em> and drops the rest of that draft. The target still decides every token.</p>
   <ul>
     <li>Have a matching drafter? Try <a href="#dflash">DFlash-2 with DDTree</a> on Qwen4.</li>
+    <li>Running DeepSeek V4.1 Flash 1214? Its <strong>DSpark</strong> draft starts by itself when you use <code>b70</code>. Muse Glimmer 1.5 has a DFlash-2 draft of its own.</li>
     <li>Have a prediction head? Compare built-in MTP and the <a href="#mtp-1207">1207 override</a>.</li>
     <li>Editing code with repeated phrases? Try <a href="#promptlookup">PromptLookup</a> on a supported model.</li>
   </ul>
@@ -94,7 +95,7 @@ qwen=("$B70_ENGINE_DIR/bin/b70_engine" --model "$target"
 "${qwen[@]}" --mtp 0</code></pre>
 
   <h3 id="dflash">DFlash-2 + DDTree</h3>
-  <p>Point <code>--dflash</code> at the matching Qwen4 drafter directory containing <code>config.json</code> and <code>model.safetensors</code>. The engine and direct Python server accept this flag. <code>--spec 7</code> sets the maximum number of proposals per step, from one to seven.</p>
+  <p>Point <code>--dflash</code> at the matching Qwen4 drafter directory containing <code>config.json</code> and <code>model.safetensors</code>. <code>b70 pull</code> already gets a DFlash-2 drafter for Qwen4, and <code>b70 serve</code> uses it by itself. <code>--spec 7</code> sets the maximum number of proposals per step, from one to seven.</p>
   <pre class="command"><code>draft="$models/Qwen4-35B-A3B-Dflash2"
 B70_DDTREE=1 "${qwen[@]}" --dflash "$draft" --spec 7</code></pre>
   <p>On eligible single-slot text requests, <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#drafting">DDTree</a> is on by default. It checks branches together and commits only the path the target chose. Look for <code>ddtree=on</code> in the startup log. Use <code>B70_DDTREE=0</code> for a single chain. Picture prompts use the chain.</p>
@@ -108,7 +109,7 @@ B70_DDTREE=1 "${qwen[@]}" --dflash "$draft" --spec 7</code></pre>
   <p>One slot supports <code>--mtp 1</code> through <code>--mtp 7</code> with optional <code>--mtp-adaptive</code>. For 2–8 slots use depth 1–3. The <a href="mtp-ladder.html">depth guide</a> explains when longer drafts cost more than they save. Other families have <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#drafting">different heads and limits</a>.</p>
 
   <h3 id="promptlookup">PromptLookup for code edits</h3>
-  <p>When a phrase repeats, PromptLookup proposes the tokens that followed it earlier in the same request. The target verifies them. Use one slot on a supported MLA, LFM or DenseGraph model. Leave out <code>--draft</code>, <code>--dflash</code>, <code>--mtp-weights</code> and positive <code>--mtp</code>. Depth 0 disables lookup and 1–7 enables it.</p>
+  <p>When a phrase repeats, PromptLookup proposes the tokens that followed it earlier in the same request. The target verifies them. Use one slot on GLM-4.7-Flash, DeepSeek-Coder-V2-Lite, LFM, Muse Glimmer, DeepSeek V4.1 or a small dense model like MiniCPM5. Leave out <code>--draft</code>, <code>--dflash</code>, <code>--mtp-weights</code> and positive <code>--mtp</code>. Depth 0 disables lookup and 1–7 enables it (1–5 on DeepSeek V4.1).</p>
   <pre class="command"><code>glm="$HOME/models/GLM-4.7-Flash-UD-Q4_K_XL.gguf"
 for depth in 0 5; do
   "$B70_ENGINE_DIR/bin/b70_engine" --model "$glm" --card 0 --slots 1 \
@@ -116,7 +117,7 @@ for depth in 0 5; do
     --chat "Rename price to cost in: def total(price, qty): return price * qty"
 done</code></pre>
   <p>For HTTP, start a current server with the catalog weights and check <code>/health</code> for <code>capabilities.lookup</code>, <code>observed_spec_kind</code> set to <code>lookup</code> and <code>observed_spec_depth</code> equal to 5. Use the <a href="../guides.html#openai">chat recipe</a> with the model ID below. Stop with Ctrl+C.</p>
-  <pre class="command"><code>b70 pull glm-4.7-flash-ud-q4-k-xl --no-engine
+  <pre class="command"><code>b70 pull glm-4.7-flash-ud-q4-k-xl
 b70 serve glm-4.7-flash-ud-q4-k-xl --cards 0 --slots 1 \
   --quality lossless --lookup 5 --port 8001</code></pre>
   <h2 id="sampling">How seeded sampling survives a wrong guess</h2>
@@ -132,23 +133,21 @@ b70 serve glm-4.7-flash-ud-q4-k-xl --cards 0 --slots 1 \
     <li><strong>Speed:</strong> the least exact. Qwen4 can accept looser guesses or skip some experts.</li>
   </ul>
   <p>Set it with <code>--quality</code> in <code>b70</code>, or <code>--mode</code> on the engine. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#quality-modes">All settings</a></p>
-  <h2 id="release">How fast is each one?</h2>
-  <p>One user, Lossless mode, averaged over a short code, math and prose prompt. These come from the <a href="../downloads.html#release-results">Arcane v2.0 release test</a>.</p>
-  <div class="scroller" role="region" aria-label="Selected v2.0 Lossless results with FP16 KV" tabindex="0"><table class="data">
-    <thead><tr><th scope="col">Model and weights</th><th scope="col">Cards · draft · depth</th><th scope="col">Decode (tok/s)</th></tr></thead>
+  <h2 id="release">How much does a draft help?</h2>
+  <p>One user, Lossless mode, 16-bit KV. Each row used the same prompts with and without the draft.</p>
+  <div class="scroller" role="region" aria-label="Lossless decode with and without a draft" tabindex="0"><table class="data">
+    <thead><tr><th scope="col">Model and weights</th><th scope="col">Cards · draft</th><th scope="col">No draft</th><th scope="col">With draft</th></tr></thead>
     <tbody>
-      <tr><td>Qwen4-35B-A3B XeBit4</td><td>1× B70 · DFlash-2 · 7</td><td>313.1</td></tr>
-      <tr><td>Qwen4-35B-A3B XeBit4</td><td>2× B70 · DFlash-2 · 7</td><td>414.0</td></tr>
-      <tr><td>Qwen4-35B-A3B XeBit4</td><td>4× B70 · DFlash-2 · 7</td><td>473.1</td></tr>
-      <tr><td>Inkling-2-Mini UD-IQ4_XS</td><td>1× B70 · DFlash-2</td><td>162.8</td></tr>
-      <tr><td>Inkling-2-Mini UD-IQ4_XS</td><td>4× B70 · DFlash-2</td><td>252.7</td></tr>
-      <tr><td>Qwen3.8-27B Q4_K_M</td><td>1× B70 · MTP · 3</td><td>53.9</td></tr>
-      <tr><td>Qwen3.8-27B Q4_K_M</td><td>2× B70 · MTP · 3</td><td>85.0</td></tr>
-      <tr><td>Gemma 4 26B-A4B UD-Q8_K_XL</td><td>1× B70 · MTP · 3</td><td>122.4</td></tr>
-      <tr><td>Gemma 4 26B-A4B UD-Q8_K_XL</td><td>2× B70 · MTP · 3</td><td>150.3</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Qwen4-35B-A3B XeBit4</a></td><td>1× B70 · DFlash-2</td><td>158.3</td><td>267.3</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Qwen4-35B-A3B XeBit4</a></td><td>4× B70 · DFlash-2</td><td>227.7</td><td>428.8</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Qwen4-35B-A3B UD-Q4_K_XL</a></td><td>1× B70 · DFlash-2</td><td>125.9</td><td>224.2</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md">Muse Glimmer 1.5 INT4 Q4_K</a></td><td>1× B70 · DFlash-2</td><td>31.5</td><td>63.2</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/2026-12-19-glimmer-deepseek.md">DeepSeek V4.1 Flash 1214 UD-IQ2_XXS</a></td><td>6× B70 · DSpark</td><td>32.3</td><td>48.6</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">LFM2.5 24B-A2B Q8_0</a>, 2K prompt</td><td>1× B70 · DSpark</td><td>143.9</td><td>165.5</td></tr>
+      <tr><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/lfm25-dspark-wave67.md">LFM2.5 24B-A2B Q8_0</a>, 16K prompt</td><td>1× B70 · DSpark</td><td>88.7</td><td>59.4</td></tr>
     </tbody>
   </table></div>
-  <p>The models differ, so this does not rank the drafters. <a href="../downloads.html#release-results">Full table</a></p>
+  <p>Speeds are in tok/s. The last row shows that a draft can also slow a model down. The models differ, so this does not rank the drafters. <a href="../downloads.html#release-results">More speeds</a></p>
   <details class="archive"><summary>How an older DeepSeek result was scored</summary>
     <p>The separate <a href="../models/deepseek-v4.html">DeepSeek V4 Flash K160 experiment</a> used DSpark7 and FP8 KV on four cards. Its best suite reached 80.8 tok/s. The 78.3 three-suite center was the median. This historical compressed-cache result sits outside the Arcane release comparison.</p>
   </details>

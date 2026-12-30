@@ -39,6 +39,7 @@
 #endif
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
+#include "qwen35_tap.hpp"    // host-only read-out of the last hidden state and logits
 
 #include <algorithm>
 #include <array>
@@ -191,7 +192,7 @@ inline bool ptq1_pair_fits(size_t ng, size_t nu, size_t rem) {
     return ng > 0 && nu > 0 && ng <= rem && nu <= rem - ng;
 }
 
-class Qwen35Graph final : public ModelGraph {
+class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     bool supports_json_schema() const override { return true; }
@@ -996,6 +997,15 @@ public:
         if (!ptq10::is_prism_quant(emb_ti.type)) require_embed_lookup_supported(emb_ti.name, emb_ti.type);
         const TensorInfo& out_norm_ti = gguf.require("output_norm.weight");
         const TensorInfo* out_w_ti = gguf.find("output.weight");
+        // The head kernels read vocab_size rows of n_embd columns and never look at the tensor's own shape.
+        if (out_w_ti != nullptr &&
+            !(out_w_ti->n_dims == 2 && cfg.n_embd > 0 && cfg.vocab_size > 0 &&
+              out_w_ti->ne[0] == static_cast<uint64_t>(cfg.n_embd) &&
+              out_w_ti->ne[1] == static_cast<uint64_t>(cfg.vocab_size)))
+            throw std::runtime_error("Qwen35: output.weight has n_dims=" + std::to_string(out_w_ti->n_dims) + " ne=[" +
+                                     std::to_string(out_w_ti->ne[0]) + ", " + std::to_string(out_w_ti->ne[1]) +
+                                     "], expected n_dims=2 ne=[n_embd=" + std::to_string(cfg.n_embd) +
+                                     ", vocab_size=" + std::to_string(cfg.vocab_size) + "]");
 
         for (int r = 0; r < tp; ++r) {
             const MappedFile* mf_r = (r == tp - 1) ? mf : nullptr;
@@ -1458,6 +1468,7 @@ public:
     }
 
     void reset() override {
+        last_hidden_valid_ = last_logits_valid_ = false;
         cur_pos = 0;
         last_prefill_had_picture_ = false;
         mrope_.reset();
@@ -1738,6 +1749,7 @@ public:
     bool supports_host_prefill() const override { return hc.active(1) || vision_; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
+        last_hidden_valid_ = last_logits_valid_ = false;   // a full host-cache hit evaluates no row
         require_valid_weight_layout();
         set_last_prefill_cancelled(false);
         if (!tokens || n == 0) { hc.last = {}; return -1; }
@@ -1866,10 +1878,67 @@ public:
         return s;
     }
 
+    // ---- Qwen35TapInterface (qwen35_tap.hpp). The last row's hidden state is d_norm[0] and its logits are d_logits: the
+    // buffers the head reads and writes anyway, valid until the next trunk run.
+    size_t tap_hidden_size() const override { return static_cast<size_t>(cfg.n_embd); }
+    size_t tap_vocab_size() const override { return static_cast<size_t>(cfg.vocab_size); }
+    void set_hidden_state_sink(std::vector<float>* sink) override { hidden_sink_ = sink; }
+    bool copy_last_hidden_state(float* out, size_t n) override {
+        if (!last_hidden_valid_ || !out || n != tap_hidden_size()) return false;
+        tap_read(devs[0].q, ranks[0].d_norm, out, n);
+        return true;
+    }
+    bool copy_last_logits(float* out, size_t n) override {
+        if (!last_logits_valid_ || !out || n != tap_vocab_size()) return false;
+        const int n_ranks = lm_shard ? tp : 1;
+        // Preflight every participating queue so a later rank error throws before earlier shards touch out.
+        for (int r = 0; r < n_ranks; ++r) devs[r].q.wait_and_throw();
+        const size_t rows = static_cast<size_t>(v_local);   // the whole vocabulary unless lm_shard
+        for (int r = 0; r < n_ranks; ++r)
+            tap_read(devs[r].q, ranks[r].d_logits, out + static_cast<size_t>(r) * rows, rows);
+        return true;
+    }
+    // Only after token selection returned: it also reports device errors and P2P timeouts, which leave a bad row.
+    void publish_tap() noexcept {
+        last_hidden_valid_ = true;
+        last_logits_valid_ = !logits_selection_active();   // the sampler edits d_logits in place
+    }
+    // Wait before the copy too: an earlier device error must throw before anything reaches the caller's buffer.
+    static void tap_read(sycl::queue& q, const float* src, float* dst, size_t n) {
+        q.wait_and_throw();
+        q.memcpy(dst, src, n * sizeof(float));
+        q.wait_and_throw();
+    }
+    // All M post-output_norm rows of this chunk. The drafter's resync already left them in d_vnorm. Without a drafter
+    // they borrow d_norm ([MAX_PREFILL_CHUNK, E]), which is idle between the trunk and the head.
+    void fill_hidden_sink(int M) {
+        auto& q0 = devs[0].q;
+        auto& r0 = ranks[0];
+        const float* rows = d_vnorm;
+        hidden_sink_->resize(static_cast<size_t>(M) * static_cast<size_t>(cfg.n_embd));
+        try {
+            if (!mtp_) {
+                launch_rmsnorm(q0, r0.d_x, r0.output_norm, r0.d_norm, M, cfg.n_embd, cfg.rms_eps);
+                invalidate_rotation(r0);
+                rows = r0.d_norm;
+            }
+            tap_read(q0, rows, hidden_sink_->data(), hidden_sink_->size());
+            // TP > 1: after a P2P mailbox timeout d_x is not the full sum, and a headless chunk checks it nowhere else.
+            if (tp > 1) wait_unsharded_argmax(q0);
+        } catch (...) {
+            try { q0.wait(); } catch (...) {}
+            hidden_sink_->clear();
+            throw;
+        }
+    }
+
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        last_hidden_valid_ = last_logits_valid_ = false;
+        if (hidden_sink_) hidden_sink_->clear();
         if (json_engine_ && json_engine_->stopped()) return -1;
         if (M <= 0 || M > MAX_PREFILL_CHUNK) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        if (hidden_sink_) hidden_sink_->reserve(static_cast<size_t>(M) * static_cast<size_t>(cfg.n_embd));
         prepare_kv_append(static_cast<size_t>(M));   // prefill_append (KP) may outgrow the pages the last F mapped
         ProfStep prof_step(this, M == 1 ? prof_decode_ : prof_prefill_, M);
         const auto pic_clean = run_trunk(tokens, M, false);
@@ -1894,6 +1963,7 @@ public:
             mtp_h_valid_ = true;
         }
         log_kv("append");
+        if (hidden_sink_) fill_hidden_sink(M);
         if (!compute_logits) {
             // One card without a drafter waits for nothing in a text chunk, so the host would queue the whole prompt
             // before a cancel arrives. Keep one chunk in flight while the serve loop can cancel.
@@ -1917,6 +1987,7 @@ public:
             int32_t next_tok = 0;
             if (logits_selection_active()) sample_logits(cur_pos - 1, 1, &next_tok);
             else sharded_argmax(false, 1, &next_tok);
+            publish_tap();
             return next_tok;
         }
         launch_rmsnorm(q0, last_x, r0.output_norm, r0.d_norm, 1, cfg.n_embd, cfg.rms_eps);
@@ -1925,11 +1996,13 @@ public:
         int32_t next_tok = 0;
         if (logits_selection_active()) {
             sample_logits(cur_pos - 1, 1, &next_tok);
+            publish_tap();
             return next_tok;
         }
         launch_argmax(q0, r0.d_logits, cfg.vocab_size, r0.d_argmax);
         q0.memcpy(&next_tok, r0.d_argmax, sizeof(int32_t));
         wait_unsharded_argmax(q0);
+        publish_tap();
         return next_tok;
     }
 
@@ -1943,7 +2016,10 @@ public:
         const int lo = r * exp_local, hi = lo + exp_local;
         const bool residual = tp == 1;
         const auto layout = lw.moe_layout;
+        ProfAccum* const prof = leaf_prof(r);
+        ProfLeaves leaf{q, prof, {}};
         if (layout.down == MoeReader::Raw) {
+            leaf.next("moe_gu_down");   // one launcher without events, and some formats run one fused kernel
             launch_moe_ffn(q, gu.type, dn.type, false, gu.ptr, up, dn.ptr,
                            rk.d_norm, rk.d_exp_ids, rk.d_exp_wts, rk.d_moe_act, dst,
                            M, top, ff, e, residual, lo, hi, 0, std::nullopt, false, kernel_plan::gemv_runtime_plan());
@@ -1961,6 +2037,13 @@ public:
         // The mixed IQ12 launcher overwrites its output. Preserve the one-card
         // residual in d_x until all routed rows are ready, before shared-expert work.
         float* output = iq12 && residual ? rk.d_shexp_out : dst;
+        // The packed launchers return their kernel events: dedup / input pack + gate-up, then down + slot reduce.
+        // After a raw gate-up (which has its own span) the dedup belongs to down.
+        auto record = [&](const auto& ev, bool with_gu) {
+            if (!prof) return;
+            if (with_gu) prof->add_sync_pair("moe_gu", ev.pack, ev.gate_up, 0.0, /*count_in_busy=*/true);
+            prof->add_sync_pair("moe_down", with_gu ? ev.down : ev.pack, ev.reduce, 0.0, /*count_in_busy=*/true);
+        };
         const int chunk = std::min(Storage::rows, dispatch_m(M));
         for (int m = 0; m < M; m += chunk) {
             const int rows = std::min(chunk, M - m);
@@ -1969,34 +2052,39 @@ public:
             const auto* ids = rk.d_exp_ids + pair;
             const auto* wts = rk.d_exp_wts + pair;
             if (layout.down == MoeReader::Kquant) {
-                kquant_moe_dpas::launch_kquant_moe_ffn_dpas_m8(
+                record(kquant_moe_dpas::launch_kquant_moe_ffn_dpas_m8(
                     q, gu.type, dn.type, gu.ptr, up, dn.ptr, x, ids, wts, output + row,
-                    ws, rows, top, e, ff, e, residual, lo, hi, kernel_plan::kquant_down_plan());
+                    ws, rows, top, e, ff, e, residual, lo, hi, kernel_plan::kquant_down_plan()), true);
                 continue;
             }
             const iq3_moe_dpas::MoeIq3ScratchM8 ws3{ws, grids->iq3s, grids->iq3xxs};
             float* raw_act = nullptr;
             if (layout.gu == MoeReader::Raw) {
                 raw_act = rk.d_moe_act;
+                leaf.next("moe_gu");
                 launch_moe_gate_up_act(q, gu.type, false, gu.ptr, up, x, ids, raw_act,
                                        rows, top, ff, e, lo, hi, false, kernel_plan::gemv_runtime_plan());
+                leaf.end();
             }
             if (iq12) {
                 const iq12_moe_dpas::MoeIq12ScratchM8 ws12{ws, grids->iq2s, grids->iq2xs, grids->iq2xxs, grids->iq1m};
-                iq12_moe_dpas::launch_iquant_moe_ffn_dpas_m8(
+                record(iq12_moe_dpas::launch_iquant_moe_ffn_dpas_m8(
                     q, gu.type, dn.type, gu.ptr, up, dn.ptr, x, raw_act, ids, wts,
-                    output + row, ws3, ws12, rows, top, e, ff, lo, hi);
+                    output + row, ws3, ws12, rows, top, e, ff, lo, hi), !raw_act);
             } else if (raw_act) {
-                iq3_moe_dpas::launch_iq3_moe_down_dpas_m8_f32(
+                record(iq3_moe_dpas::launch_iq3_moe_down_dpas_m8_f32(
                     q, dn.type, dn.ptr, raw_act, ids, wts, output + row,
-                    ws3, rows, top, e, ff, residual, lo, hi);
+                    ws3, rows, top, e, ff, residual, lo, hi), false);
             } else {
-                iq3_moe_dpas::launch_iq3_moe_ffn_dpas_m8(
+                record(iq3_moe_dpas::launch_iq3_moe_ffn_dpas_m8(
                     q, gu.type, dn.type, gu.ptr, up, dn.ptr, x, ids, wts, output + row,
-                    ws3, rows, top, e, ff, e, residual, lo, hi);
+                    ws3, rows, top, e, ff, e, residual, lo, hi), true);
             }
         }
-        if (output != dst) launch_add_inplace(q, dst, output, size_t(M) * e);
+        if (output != dst) {
+            leaf.next("moe_down");
+            launch_add_inplace(q, dst, output, size_t(M) * e);
+        }
     }
 
     // The 64-layer trunk on rows [cur_pos, cur_pos + M) (cur_pos is not advanced). dc_gdn (MTP verify only, Wave-13B
@@ -2004,6 +2092,7 @@ public:
     // g and beta in rp_*. Full acceptance swaps the state pointers. Partial acceptance replays the committed
     // rows on the pre-verify state.
     std::vector<int32_t> run_trunk(const int32_t* tokens, int M, bool dc_gdn) {
+        last_hidden_valid_ = last_logits_valid_ = false;   // d_norm is trunk scratch
         require_valid_weight_layout();
         if (dc_gdn && (!dc_ready_ || M > Qwen35Mtp::MAX_DRAFT + 1)) throw std::runtime_error("Qwen35: bad DC-GDN verify rows");
         const int q_dim_loc = h_local * cfg.head_dim;
@@ -2112,7 +2201,9 @@ public:
             auto& q = devs[r].q;
             auto& rk = ranks[r];
             const auto& lw = rk.layers[l];
+            ProfLeaves leaf{q, lw.is_recurrent ? leaf_prof(r) : nullptr, {}};   // full attention: the caller's "attn"
 
+            leaf.next("gdn_qkv_z");
             invalidate_rotation(rk);
             if (!norm_ready) launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
 
@@ -2159,7 +2250,9 @@ public:
                     launch_prism_gemm(q, rk, lw.wqkv,        rk.d_norm, qkv_rows,       conv_dim_loc, cfg.n_embd, M);
                     launch_prism_gemm(q, rk, lw.wgate_attn,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M);
                 }
+                leaf.end();
                 run_gdn(r, lw, qkv_rows, M, dc_gdn ? GdnPass::Verify : GdnPass::Forward);
+                leaf.next("gdn_out");
                 if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
                 else         launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
             }
@@ -2170,23 +2263,28 @@ public:
             auto& q = devs[r].q;
             auto& rk = ranks[r];
             const auto& lw = rk.layers[l];
+            ProfLeaves leaf{q, lw.is_moe ? leaf_prof(r) : nullptr, {}};   // dense: the caller's "ffn"
 
+            leaf.next("moe_router");
             invalidate_rotation(rk);
             if (!norm_ready) launch_rmsnorm(q, rk.d_x, lw.ffn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
             if (lw.is_moe) {
                 launch_prism_gemm(q, rk, lw.w_router, rk.d_norm, rk.d_router_logits, cfg.expert_count, cfg.n_embd, M);
+                leaf.next("moe_route");
                 launch_moe_route(q, rk.d_router_logits, M, cfg.expert_count, cfg.expert_used_count,
                                  false, true, nullptr, rk.d_exp_ids, rk.d_exp_wts, kernel_plan::ops_dispatch_plan());
                 const float scale = cfg.expert_weights_scale;
                 if (scale > 0.0f && scale != 1.0f)
                     launch_scale_inplace(q, rk.d_exp_wts, size_t(M) * cfg.expert_used_count, scale);
                 float* dst_moe = (tp == 1) ? rk.d_x : rk.d_partial;
+                leaf.end();
                 launch_routed_ffn(r, lw, dst_moe, M);
 
                 // The in-order rank queue has consumed any IQ12 residual temporary
                 // before shared down reuses d_shexp_out. TP sums the gated partials.
                 if (lw.has_shexp) {
                     const int sff = lw.shexp_ff_local;
+                    leaf.next("moe_shexp_gu");
                     if (lw.fused_shexp_gu) {
                         launch_dense_gemm(q, lw.w_gate_shexp, rk.d_norm, rk.d_gate, 2 * sff, cfg.n_embd, M);
                         launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, sff, /*fused_gate_up=*/true);
@@ -2195,7 +2293,9 @@ public:
                         launch_prism_gemm(q, rk, lw.w_up_shexp, rk.d_norm, rk.d_up, sff, cfg.n_embd, M);
                         launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, /*fused_gate_up=*/false);
                     }
+                    leaf.next("moe_shexp_down");
                     launch_prism_gemm(q, rk, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
+                    leaf.next("moe_shexp_gate");
                     if (lw.w_gate_inp_shexp)
                         launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
                     else
@@ -2254,15 +2354,17 @@ public:
         };
 
         ProfAccum* const pr = active_prof_;
-        auto layer_kind = [&](int l) { return ranks[0].layers[l].is_recurrent ? "gdn_step" : "attn"; };
+        // GDN and MoE halves record their own gdn_* / moe_* spans: an outer span would count the same time twice.
+        auto attn_prof = [&](ProfAccum* a, int l) { return ranks[0].layers[l].is_recurrent ? nullptr : a; };
+        auto ffn_prof  = [&](ProfAccum* a, int l) { return ranks[0].layers[l].is_moe ? nullptr : a; };
 
         if (tp == 1) {
             for (int l = 0; l < n_trunk; ++l) {
                 {
-                    Qwen35ProfSpan ps(devs[0].q, pr, layer_kind(l));
+                    Qwen35ProfSpan ps(devs[0].q, attn_prof(pr, l), "attn");
                     attn_half(0, l);
                 }
-                Qwen35ProfSpan ps(devs[0].q, pr, "ffn");
+                Qwen35ProfSpan ps(devs[0].q, ffn_prof(pr, l), "ffn");
                 ffn_half(0, l);
             }
             if (mrope_planned) mrope_ = mrope_next;
@@ -2278,7 +2380,7 @@ public:
             auto& q = devs[r].q;
             for (int l = 0; l < n_trunk; ++l) {
                 {
-                    Qwen35ProfSpan ps(q, rpr, layer_kind(l));
+                    Qwen35ProfSpan ps(q, attn_prof(rpr, l), "attn");
                     attn_half(r, l, use_fused_norm && l > 0);
                 }
                 {
@@ -2286,7 +2388,7 @@ public:
                     allreduce_rank(r, use_fused_norm ? ranks[r].layers[l].ffn_norm : nullptr);
                 }
                 {
-                    Qwen35ProfSpan ps(q, rpr, "ffn");
+                    Qwen35ProfSpan ps(q, ffn_prof(rpr, l), "ffn");
                     ffn_half(r, l, use_fused_norm);
                 }
                 Qwen35ProfSpan ps(q, rpr, "tp_allreduce");
@@ -3066,8 +3168,12 @@ private:
         }
     }
     // ---- Wave-13A B70_PROF=1 buckets (Gemma4Graph-style ProfAccum; nothing is recorded when B70_PROF is unset).
-    // Decode rows: embed, gdn_step, attn, ffn, tp_allreduce (rank 0's GPU span of each collective: producer skew +
+    // Decode rows: embed, attn, ffn (dense layers), tp_allreduce (rank 0's GPU span of each collective: producer skew +
     // barrier + reduce + residual add), lm_head, mtp_draft, mtp_verify, mtp_resync. M > 1 forwards go to prefill.
+    // GDN halves: gdn_qkv_z (input norm, QKV and Z), gdn_alpha_beta (unless the fused kernel projects them), gdn_core
+    // (fused kernel, or conv1d + L2 norm + gdn_step), gdn_norm (unfused), gdn_out. Together: the former gdn_step row.
+    // MoE FFN halves: moe_router (input norm + router), moe_route, moe_gu + moe_down (packed banks) or moe_gu_down (raw
+    // banks), moe_shexp_gu, moe_shexp_down, moe_shexp_gate. Together: the former ffn row of these layers.
     const bool prof_on_ = b70_prof_enabled();
     ProfAccum prof_prefill_{"qwen35_prefill", prof_on_};
     ProfAccum prof_decode_{"qwen35_decode", prof_on_};
@@ -3104,6 +3210,18 @@ private:
         ProfStep& operator=(const ProfStep&) = delete;
     };
 
+    // Consecutive spans that split one layer half: each ends where the next begins, so they never overlap.
+    // A null acc builds no span (and no sycl::event) at all.
+    struct ProfLeaves {
+        sycl::queue& q;
+        ProfAccum* const acc;
+        std::optional<Qwen35ProfSpan> span;
+        void next(const char* label) { if (acc) span.emplace(q, acc, label); }
+        void end() { span.reset(); }
+    };
+    // ProfAccum is single-threaded: only rank 0's worker records.
+    ProfAccum* leaf_prof(int r) const noexcept { return r == 0 ? active_prof_ : nullptr; }
+
     enum class GdnPass { Forward, Verify, Replay };
 
     void run_gdn(int r, const LayerShard& lw, const float* qkv_rows, int M, GdnPass pass) {
@@ -3118,7 +3236,9 @@ private:
             qwen35_gdn::can_project(lw.w_ssm_alpha.type, lw.w_ssm_beta.type, hv_local, cfg.n_embd);
         float* g_rows    = pass == GdnPass::Forward ? rk.d_g    : lw.rp_g;
         float* beta_rows = pass == GdnPass::Forward ? rk.d_beta : lw.rp_beta;
+        ProfLeaves leaf{q, replay ? nullptr : leaf_prof(r), {}};   // a replay runs inside the mtp_gdn_commit span
         if (!replay && !project) {
+            leaf.next("gdn_alpha_beta");
             launch_prism_gemm(q, rk, lw.w_ssm_alpha, rk.d_norm, rk.d_alpha_raw, hv_local, cfg.n_embd, M);
             launch_prism_gemm(q, rk, lw.w_ssm_beta, rk.d_norm, rk.d_beta_raw, hv_local, cfg.n_embd, M);
             if (!fused)
@@ -3127,6 +3247,7 @@ private:
         float* conv_st = verify ? lw.conv_alt : lw.conv_state;
         float* ssm_st = verify ? lw.ssm_alt : lw.ssm_state;
         const bool separate_input = verify && fused && gdn_zerocopy_verify;
+        leaf.next("gdn_core");
         if (verify && !separate_input) {
             q.memcpy(conv_st, lw.conv_state, gdn_conv_bytes());
             q.memcpy(ssm_st, lw.ssm_state, gdn_ssm_bytes());
@@ -3172,8 +3293,10 @@ private:
         launch_head_l2_norm(q, rk.d_gdn_k, M, H_k, S, cfg.rms_eps);
         if (pass != GdnPass::Forward || !launch_gdn_xmx_prefill(r, g_rows, beta_rows, ssm_st, M))
             launch_gdn_step(q, rk.d_gdn_q, rk.d_gdn_k, rk.d_gdn_v, g_rows, beta_rows, ssm_st, rk.d_gdn_out, M, H_k, hv_local, S, offset);
-        if (!replay)
+        if (!replay) {
+            leaf.next("gdn_norm");
             launch_gated_rmsnorm_silu(q, rk.d_gdn_out, rk.d_z, lw.ssm_norm, rk.d_gdn_norm, M, hv_local, S, cfg.rms_eps);
+        }
     }
 
     bool gdn_xmx_active() const noexcept {
@@ -3396,6 +3519,9 @@ private:
     int mtp_probe_cd_ = 0;
     bool mtp_h_valid_ = false;
     bool spec_stats_ = false;
+    std::vector<float>* hidden_sink_ = nullptr;   // caller-owned (set_hidden_state_sink)
+    bool last_hidden_valid_ = false;   // rank 0 d_norm[0] is the last forward_chunk's post-output_norm row
+    bool last_logits_valid_ = false;   // d_logits holds that row's unmodified logits
     float* d_vnorm = nullptr;          // rank 0 [MAX_PREFILL_CHUNK, E] post-output_norm rows
     float* d_vlogits = nullptr;        // rank 0 [MAX_DRAFT + 1, V]
     int32_t* d_vids = nullptr;         // rank 0 [anchor, drafts...], then reused for target picks

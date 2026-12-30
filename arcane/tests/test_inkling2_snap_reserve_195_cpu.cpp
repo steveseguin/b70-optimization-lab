@@ -96,6 +96,7 @@ struct Inkling2Rank {
     void copy_kv_rows(const uint16_t*, uint16_t*, size_t, size_t, size_t, size_t) { std::abort(); }
     void ensure_vmm_kv_rank(int) {}
     int mailbox_seq = 0, mailbox_timeout = 0;
+    struct Profile { std::vector<int> pending; } decode_prof, prefill_prof, verify_prof;
     void release_vmm_kv() {
         history[0].key[positions - 1] = 0;
         history[0].value[positions - 1] = 0;

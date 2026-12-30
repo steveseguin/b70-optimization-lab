@@ -1,0 +1,8 @@
+{
+  "schema": "ikc.profile.v1",
+  "profile_id": "amd-rocm",
+  "status": "offline-static-only",
+  "register_gates": false,
+  "description": "Offline HSACO/ELF AMDGPU metadata spill and scratch scanner (no hardware required)",
+  "backend_caps": {"spill_bytes": true}
+}

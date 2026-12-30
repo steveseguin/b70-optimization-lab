@@ -1,0 +1,133 @@
+{
+  "wave": "Wave-H1B",
+  "date_utc": "2026-12-29",
+  "host": "steve-b70s",
+  "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, BMG-G31, 32 GiB)",
+  "base_commit": "454b99cb6c",
+  "models": "opus=track-b-cpp kimi=track-a-py+h1b-cpu-test astra=track-b-r2-aliasing-catch(filter-hit) carbon=scout+track-a-r4-pass+track-b-r2-pass",
+  "playbook": "updated(playbook/PATTERNS.md,playbook/hardware/intel-bmg-g31.md)",
+  "binary": {
+    "sha256": "6719ccf7091cb09bee647c57fd73a1293859fad7dc5412d5c1e86709755161f2",
+    "baseline_sha256": "ca09ddbb8bdb9788ac44c897ad07c58bfe633e8da0dcc2a45024fa83b7cc9715",
+    "installed_paths": [
+      "arcane/build/b70_engine",
+      "/home/steve/.local/bin/b70_engine"
+    ],
+    "rebuilt_tus": [
+      "other_models_tu.o",
+      "b70_engine_main.o"
+    ],
+    "ze_info": {
+      "images": 71,
+      "kernels": 6423,
+      "spills": 19,
+      "private_kernels": 17,
+      "thread_buffer_kernels": 42,
+      "new_or_changed": []
+    }
+  },
+  "static_gates": {
+    "env_check_no_allowlist": {
+      "ok": true,
+      "scanned": 66,
+      "total_env_headers": 0,
+      "direct_getenv": 0,
+      "direct_any": 0,
+      "transitive_only": 0,
+      "mutable_sites": 0,
+      "violations": [],
+      "stale_allowlist": []
+    },
+    "tu_coupling_exit": 0,
+    "protected_files_untouched": [
+      "arcane/include/runtime/xe2_host_cache.hpp",
+      "arcane/include/runtime/hc_glue.hpp",
+      "arcane/include/runtime/device.hpp",
+      "arcane/src/models/deepseek41_*.hpp",
+      "mla_moe_tu.o",
+      "arcane/include/kernels/**"
+    ]
+  },
+  "tests": {
+    "track_a_python_suite": {
+      "tests_run": 191,
+      "ok": true,
+      "elapsed_s": 16.803,
+      "suites": [
+        "arcane/serve/test_park_residency_cpu.py (31/31)",
+        "arcane/serve/test_host_ram_cpu.py",
+        "arcane/serve/test_residency_cpu.py",
+        "arcane/serve/test_phase3b_wire_cpu.py",
+        "arcane/serve/test_ecosystem_bridges.py"
+      ]
+    },
+    "test_other_models_h1b_cpu_asan_ubsan": {
+      "pass": 229,
+      "failures": 0,
+      "host_only_no_sycl": true
+    },
+    "test_ram_integrity_cpu_asan_ubsan": {
+      "checks": 617,
+      "failures": 0
+    },
+    "test_dense_w22b_issue312_wide_tp_wire_cpu": "PASS (3504 wide steps, 1104 serial lookup steps, 29688 rank reductions)",
+    "test_gemma4_w24j_ring_wide_reject_cpu": "PASS",
+    "test_gemma4_w23c_exact_prefix_257": "PASS",
+    "test_lfm3_shortconv_and_dense_safety": "PASS"
+  },
+  "audits": {
+    "track_a_carbon_pro_r4": "PASS (P0=0, P1=0, P2=0)",
+    "track_b_carbon_pro_r1": "FAIL -> fixed (P0=0, P1=1 EngineJson reference UB, P2=7)",
+    "track_b_carbon_pro_r2": "PASS (P0=0, P1=0, P2=2; portable fopen null check applied)",
+    "track_b_codex_astra_xhigh": "R1-R3 hit server-side safety-filter false positive (exit 1); R2 caught forward_wide_batch_masked out_next_tokens aliasing in DenseGraph & Gemma4Graph before exiting (fixed & verified)"
+  },
+  "live_card0": {
+    "model": "/mnt/raid-models/models/unsloth--Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf",
+    "gemma4_note": "No local Gemma-4 GGUF on disk; Gemma4Graph WR/checksums verified via icpx compile + CPU unit suites",
+    "args": "--slots 4 --ctx 4096 --kv f16 --mode lossless --serve",
+    "env": "B70_HOST_CACHE=1 B70_HOST_CACHE_MB=2048",
+    "cap": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=1 slot_chunk=1 wide_cache=1 lookup=0 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=1 park=1 pci_bdfs=0000:43:00.0",
+    "rollback_park0": {
+      "cap_park": "0",
+      "park_reply": "@@ERR no_park"
+    },
+    "wr_warm_restore": {
+      "note": "Reported strictly as warm host-RAM restore, never prefill speed",
+      "prefix_tokens": 192,
+      "ri1_restore_ms": 5.8,
+      "ri0_restore_ms": 2.09,
+      "parity_12tok_0ulp": true,
+      "sha256_12tok": "2a345d88920b88277e4b1f033c6ec25903824e84b63774769c488244e523dc3d"
+    },
+    "park_unpark": {
+      "park_bytes": 2491768832,
+      "ri1_park_ms": 1443.43,
+      "ri1_unpark_ms": 757.15,
+      "ri0_park_ms": 1450.68,
+      "ri0_unpark_ms": 741.94,
+      "cold_load_s": 2.07,
+      "parity_16tok_0ulp": true,
+      "sha256_16tok": "eb01fb443f5a2fcb92640a5dabf57abe906ef08d3aa1a7105236aa524bf8a6df"
+    },
+    "swap_before_kib": 3124388,
+    "swap_after_kib": 3124388,
+    "swap_delta_kib": 0,
+    "faults_before": 3,
+    "faults_after": 3,
+    "total_new_gpu_faults": 0,
+    "neo_bo_cache_vram_diagnosis": {
+      "leak_present": false,
+      "ur_alloc_count": 485,
+      "ur_free_count": 485,
+      "ur_context_release_count": 1,
+      "idle_mib": 44.0,
+      "loaded_mib": 4869.0,
+      "parked_3cycle_mib": [2631.0, 2634.0, 2632.0],
+      "unparked_3cycle_mib": [4976.0, 4984.0, 4985.0],
+      "after_exit_mib": 44.0,
+      "coresidency_check": "A_loaded=4869.0 A_parked=2631.0 A_parked+B_loaded=7455.0 after_B_exit=2631.0 idle=44.0",
+      "driver_behavior": "Intel NEO libze_intel_gpu.so.1.18.40734 returns freed allocations >=32 MiB (KV cache, -2238 MiB) immediately to Xe KMD, while retaining freed <32 MiB weight BOs (~2.24 GiB drm-resident-vram0) in per-process reuse cache until process exit.",
+      "followup": "Pack DenseGraph weights into >=64 MiB contiguous slabs to bypass NEO's <32 MiB BO retention when parking is enabled"
+    }
+  }
+}

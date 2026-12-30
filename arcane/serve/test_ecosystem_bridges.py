@@ -23,7 +23,6 @@ import json
 import math
 import os
 from pathlib import Path
-import resource
 import select
 import socket
 import struct
@@ -517,7 +516,7 @@ class _MockVoiceHandler(_BaseHandler):
                         ready, _, _ = select.select([self.connection], [], [], 0.25 if long_text else 0.002)
                         if ready:
                             try:
-                                peeked = self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                                peeked = self.connection.recv(1, socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0))
                             except OSError:
                                 peeked = b""
                             if not peeked:
@@ -1761,6 +1760,9 @@ def _health_mem_metrics(h: dict[str, Any]) -> dict[str, Any]:
 
 
 class LiveHelperUnitTests(unittest.TestCase):
+    def test_live_client_can_measure_its_resident_memory(self) -> None:
+        self.assertGreater(_rss_kib(), 0)
+
     def test_sanitize_base_url_strips_userinfo_query_fragment(self) -> None:
         self.assertEqual(_sanitize_base_url("http://user:pw@127.0.0.1:8001/base/?token=secret#frag"),
                          "http://127.0.0.1:8001/base/")
@@ -2626,6 +2628,23 @@ def run_live(base_url: str, token: str = "", soak_s: float = 0.0,
 
 
 def _rss_kib() -> int:
+    if os.name == "nt":
+        # Get the current client working set, like /proc/self/status VmRSS.
+        import ctypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_uint32), ("page_faults", ctypes.c_uint32),
+                        ("peak", ctypes.c_size_t), ("working_set", ctypes.c_size_t),
+                        ("other", ctypes.c_size_t * 6)]
+
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel.K32GetProcessMemoryInfo(ctypes.c_void_p(-1), ctypes.byref(counters), counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return counters.working_set // 1024
+
+    import resource
     with contextlib.suppress(OSError):
         with open("/proc/self/status", "r", encoding="utf-8") as fh:
             for line in fh:

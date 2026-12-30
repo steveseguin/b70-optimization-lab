@@ -1,0 +1,40 @@
+{
+  "wave": "Wave-IKC3B",
+  "scope": "local_main_only_no_tags_no_publish",
+  "date_utc": "2026-12-30",
+  "host": "steve-b70s",
+  "models": {
+    "opus": "task-26786",
+    "kimi": "wave-ikc3a(task-26794)",
+    "astra": "task-26843",
+    "carbon": "58b8bd4d"
+  },
+  "playbook": "updated(playbook/hardware/intel-bmg-g31.md)",
+  "summary": [
+    "Extracted internal arcane/src/tier_b/tier_b_zebin_abi.hpp separating Host C ABI, LogicalKernelSpec, and CompilerZebinFingerprint (hidden visibility, eliminates duplicated .ze_info parser; provisional kOpenClC30 fingerprint kept out of contracts until finalized).",
+    "Gave arcane_tier_b_q8p.h distinct opaque handles (arcane_tb_q8p_module_t / arcane_tb_q8p_plan_t) and standalone arcane_tb_q8p_status_string (zero link dependency on libsycl, libze_loader, or libarcane_tier_b_v0.so).",
+    "Fixed Astra P1s + P2: arcane_tier_b_v0.cpp enforces driver localMemSize >= spec.min_slm_bytes on RMS/fused RMS; tier_b_zebin_abi.hpp normalizes m.l0.struct_size = sizeof m.l0 and wraps append() in try/catch(...) -> ARCANE_TB_ERR_L0_RUNTIME.",
+    "Updated playbook/hardware/intel-bmg-g31.md:104 to remove the stale ~1.9 ms launch-latency note and align with B70_PROF=0 vs B70_PROF=1 Section 5 data.",
+    "Captured real OpenCL C 3.0 ocloc 26.44.40734.11 .ze_info fixtures (clean, scratch, spill) plus a live Card-0 OpenCL driver JIT dump fixture (jit_dump.ze_info) and progbin scan (NEW_GPU_FAULTS=0); added arcane/tests/test_ikc_opencl_ocloc_scan.py.",
+    "Registered tier_b_zebin_abi.hpp and arcane_tier_b_v0.cpp in tools/ikc/bindings/lint_policy.json (MIT-0 OR Apache-2.0); left tier_b_v0_free_funcs.cpp untouched."
+  ],
+  "verification": {
+    "lint_core_errors": 0,
+    "tier_b_so_exports": { "libarcane_tier_b_v0.so": 13, "libarcane_tier_b_q8p.so": 11, "sycl_or_ze_loader_deps": 0 },
+    "test_tier_b_facade_cpu": "36435/36435 OK",
+    "test_tier_b_q8p_cpu": "33098/33098 OK",
+    "c99_dual_so_consumer": "v0=ok q8p=ok",
+    "test_ikc_opencl_ocloc_scan": { "ran": 5, "failed": 0, "includes_live_ocloc_pyz_and_jit_dump_fixture": true },
+    "card0_jit_dump_probe": {
+      "artifact": "OCL_asm5fad53be7a419346.progbin (5376 B, identical to clGetProgramInfo binary)",
+      "zeinfo": "arcane/tests/fixtures/opencl_ocloc_26_44/jit_dump.ze_info (version 1.74, simd=32, grf=128)",
+      "ikc_pyz_scan": "PASS [intel-xe] kernels=1 spills=0 scratch_warn=0",
+      "total_new_gpu_faults": 0
+    }
+  },
+  "audits": {
+    "carbon_pro": "58b8bd4d (PASS 0/0/4)",
+    "codex_astra_high": "task-26843 (FAIL 0/2/3 -> both P1s + struct_size P2 fixed & re-verified; playbook/hardware/intel-bmg-g31.md passed)"
+  },
+  "publication_boundary": "local main only — zero tags, zero neural.download/ikc deploy, zero public ikc.pyz, zero upstream PRs"
+}

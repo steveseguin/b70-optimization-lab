@@ -419,9 +419,13 @@ private:
     PageAlignedBuffer<int32_t> staged_ids, pick_host;
     std::vector<int> seq_position, seq_parity;
     int valid_rows = 0;
-    // Opt-in profiler (B70_PROF=1; diagnostics only, never a speed measurement): wide steps and prompt steps.
+    // Opt-in profiler (B70_PROF=1; diagnostics only, never a speed measurement): decode steps (wide, and one row of slot 0
+    // through forward_chunk) and prompt steps.
     ProfAccum wide_prof{"inkling-wide"}, prompt_prof{"inkling-wide-prompt"};
     ProfAccum* prof = nullptr;
+    bool serial_decode_ = false;   // of the running forward_chunk
+    // Last set_prefill_future_tokens: a chunk is announced, more follow it, the prompt loop's closing call is due.
+    bool prompt_hint_ = false, prompt_more_ = false, prompt_closing_ = false;
 
     // ---- allocation with the card reserve ----------------------------------------------------------------------
     template<class T> T* alloc(size_t count) {
@@ -977,7 +981,7 @@ private:
     // XL groups; one-pass scalar head variants were slower in the matched microbenchmark. All row arithmetic is unchanged.
 
     void dense(const std::string& key, const float* x, float* y, int m) {
-        ScopedProfSink sink(prof, key.ends_with("ffn_gate_inp.weight") ? "router projection" : "dense projection");
+        ScopedProfSink sink(prof, key.ends_with("ffn_gate_inp.weight") ? "router_proj" : "dense_proj");
         const auto& t = gg.require(key);
         const auto* addr = weights.at(key);
         if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
@@ -991,7 +995,7 @@ private:
         const auto prefix = "blk." + std::to_string(physical) + ".";
         const auto gu = prefix + "ffn_gate_up_exps", down = prefix + "ffn_down_exps";
         dense(prefix + "ffn_gate_inp.weight", x, router_logits, m);
-        ScopedProfSink sink(prof, physical < 20 ? "nvfp4 experts" : "tail experts");
+        ScopedProfSink sink(prof, physical < 20 ? "nvfp4_experts" : "tail_experts");
         inkling_ops::route(dc.q, router_logits, weight_f32(prefix + "exp_probs_b.bias"), 8.0f, route_ids, route_weights, m);
         const auto *g = weights.at(gu + ".weight"), *d = weights.at(down + ".weight");
         const auto *gs = weights.contains(gu + ".scale") ? weight_f32(gu + ".scale") : nullptr;
@@ -1076,7 +1080,7 @@ private:
     }
 
     void control(const depth_mix::CtlArgs &ctl) {
-        ScopedProfSink sink(prof, "feedback control");
+        ScopedProfSink sink(prof, "feedback_control");
         if (wide_fast_ctl_on && fast_rows && inkling_wide_fast::control_supported(ctl))
             inkling_wide_fast::launch_control(dc.q, ctl, prof_emit);
         else depth_mix::launch_control(dc.q, ctl, ::b70::prof_emit);
@@ -1158,7 +1162,7 @@ private:
         const int m = plan.m;
         auto &q = dc.q;
         {
-            ScopedProfSink projections(prof, "dense projection");
+            ScopedProfSink projections(prof, "qkv_proj");
             const size_t stride = m == 1 ? 3 * size_t(m) * block_width : inkling_ops::projection_part_cells(m, block_width);
             inkling_ops::ProjectionList jobs{};
             auto add = [&](const char* key, int j, float* dst) {
@@ -1167,7 +1171,7 @@ private:
                 const int plane = inputs[j] == inputs[0] ? 0 : j;
                 const auto addr = weights.at(name);
                 if (auto it = scalar_layout.find(addr); it != scalar_layout.end()) {
-                    ScopedProfSink scalar(prof, "scalar attention projection");
+                    ScopedProfSink scalar(prof, "scalar_attn_proj");
                     if (wide_fast_proj_on && fast_rows && !it->second &&
                         inkling_wide_fast::rows_supported(addr, int(t.ne[1]), block_width, inputs[j], m, dst))
                         inkling_wide_fast::launch_rows(q, addr, int(t.ne[1]), block_width, inputs[j], m, dst,
@@ -1325,7 +1329,7 @@ private:
             }
         }
         attention_sink.reset();
-        ScopedProfSink output(prof, "attention output projection");
+        ScopedProfSink output(prof, "wo_proj");
         const auto key = w.prefix + "attn_output.weight";
         const auto& t = gg.require(key);
         inkling_ops::ProjectionList jobs{};
@@ -1476,9 +1480,9 @@ private:
     void run_step(const int32_t* tokens, const Plan &plan, int32_t* ids_out) {
         auto &q = dc.q;
         const int m = plan.m;
-        prof = plan.wide ? &wide_prof : &prompt_prof;
+        prof = plan.wide || serial_decode_ ? &wide_prof : &prompt_prof;
         fast_rows = plan.table && inkling_wide_fast::rows_ok(m);
-        ScopedProfSink sink(prof, "depth mix and controls");
+        ScopedProfSink sink(prof, "depth_mix");
         const auto start = prof->on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (plan.table)
             q.memcpy(rows_dev, staged_rows.data(), size_t(m) * sizeof(swa_relpe::WideRow));
@@ -1491,7 +1495,7 @@ private:
         depth_mix::launch_rmsnorm(q, a, ::b70::prof_emit);
         float* final = forward_blocks(embedding, plan);
         if (plan.rows) {
-            ScopedProfSink head(prof, "output head");
+            ScopedProfSink head(prof, "output_head");
             const auto* head_w = reinterpret_cast<const uint32_t*>(weights.at("output.weight"));
             const float* head_x = final + size_t(m - plan.rows) * width;
             if (wide_fast_head_on && fast_rows &&
@@ -1768,6 +1772,8 @@ public:
     // Every sequence empty (also recovers from a failed step).
     void init() {
         drain();
+        wide_prof.pending.clear();   // events of a failed step
+        prompt_prof.pending.clear();
         usable = false;
         valid_rows = 0;
         try {
@@ -1867,7 +1873,26 @@ public:
 
     // ---- ModelGraph: slot 0 as the single sequence; wide batches over the slots -----------------------------------
     void reset() override { init(); }
+    // Profiler phase only. The prompt loop calls this before every chunk and once more when it ends: the last call feeds
+    // nothing, so the one-row step after it is decode.
+    void set_prefill_future_tokens(int n_future_tokens) override {
+        prompt_hint_ = !std::exchange(prompt_closing_, false);
+        prompt_more_ = n_future_tokens > 0;
+    }
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
+        const bool hinted = std::exchange(prompt_hint_, false);
+        prompt_closing_ = hinted;   // also when the step throws: the feed loop still makes its closing call
+        struct SerialScope {
+            bool& flag;
+            ~SerialScope() { flag = false; }
+        } serial_scope{serial_decode_};
+        serial_decode_ = M == 1 && !hinted && current_pos() > 0;
+        const int32_t next = forward_slot0(tokens, M, compute_logits);
+        prompt_closing_ = hinted && !prompt_more_;
+        return next;
+    }
+private:
+    int32_t forward_slot0(const int32_t* tokens, int M, bool compute_logits) {
         if (M < 1 || M > chunk) throw std::invalid_argument("Inkling prompt chunk");
         if (compute_logits) return prefill_seq(0, tokens, M);
         int &pos = seq_position[0];
@@ -1884,6 +1909,7 @@ public:
         seq_parity[0] ^= 1;
         return -1;
     }
+public:
     int current_pos() const override { return seq_position.empty() ? 0 : seq_position[0]; }
     size_t total_vram_bytes() const override { return dc.total_vram_bytes; }
     int max_prefill_chunk() const override { return chunk; }

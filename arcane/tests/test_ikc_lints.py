@@ -102,12 +102,16 @@ class Standalone(unittest.TestCase):
 
     def test_scan_log_and_unsupported(self):
         (self.root / "log").write_text("Build succeeded.\n")
-        self.cli("scan", "log", "--sarif", "scan.sarif")
+        summary = self.cli("scan", "log", "--sarif", "scan.sarif")
+        self.assertTrue(summary.startswith("PASS ["), summary)
         self.assertEqual(json.loads((self.root / "scan.sarif").read_text())["runs"][0]["results"], [])
         (self.root / "log").write_text("spilled around 4\nBuild succeeded.\n")
-        self.cli("scan", "log", code=1)
+        fail_summary = self.cli("scan", "log", code=1)
+        self.assertTrue(fail_summary.startswith("FAIL ["), fail_summary)
         (self.root / "log").write_bytes(b"\x03\x02\x23\x07")
-        self.assertIsNone(json.loads(self.cli("scan", "log", code=5))["spill_bytes"]["value"])
+        unsupported_human = self.cli("scan", "log", code=5)
+        self.assertTrue(unsupported_human.startswith("UNSUPPORTED ["), unsupported_human)
+        self.assertIsNone(json.loads(self.cli("scan", "log", "--json", code=5))["spill_bytes"]["value"])
 
     def test_matching_launch_and_log_evidence(self):
         (self.root / "code").write_text("add r0 r1")
@@ -145,10 +149,11 @@ class Standalone(unittest.TestCase):
     def test_verify_recomputes_and_report_renders(self):
         identity = dict(host_id="h", oracle_id="o", profile_id="p", compiler_version="c",
                         driver_version="d", timing_domain="device_timestamp", baseline_artifact_sha256="0"*64)
-        plan = dict(identity, expected_buckets=["a", "b"], order_seed=1,
+        order = "ABBA ABBA BAAB ABBA BAAB BAAB".split()
+        plan = dict(identity, expected_buckets=["a", "b"], order_seed=1, block_order=order,
                     aa_samples={"a": [.999, 1, 1.001], "b": [.998, 1, 1.002]})
         evidence = dict(identity, native=[1]*12, candidate=[1]*12, buckets=["a"]*3 + ["b"]*3,
-                        block_order="ABBA ABBA BAAB ABBA BAAB BAAB".split())
+                        block_order=order)
         doc = dict(ok=True, plan=plan, evidence=evidence, plan_sha256=_digest(plan),
                    evidence_sha256=_digest(evidence))
         path = self.root / "receipt.json"

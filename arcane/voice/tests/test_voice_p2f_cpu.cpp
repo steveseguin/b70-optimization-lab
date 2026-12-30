@@ -19,6 +19,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -32,6 +33,7 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
 #include <csignal>
 #include <errno.h>
 #include <fcntl.h>
@@ -43,7 +45,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#endif
+#include "test_temp.hpp"
 
 #include "../audio_io.hpp"
 #include "../g2p_en.hpp"
@@ -52,6 +55,9 @@
 #include "../vad_silero.hpp"
 #include "../voice_server.hpp"
 #include "../weights.hpp"
+#ifdef _WIN32
+#include "test_windows.hpp"
+#endif
 
 namespace {
 
@@ -105,9 +111,7 @@ std::string need_file(const std::string& rel) {
 struct TempDir {
     std::string path;
     TempDir() {
-        std::string t = (fs::temp_directory_path() / "arcane_p2f_XXXXXX").string();
-        if (!::mkdtemp(t.data())) throw std::runtime_error("mkdtemp failed");
-        path = t;
+        path = voice_test_temp("arcane_p2f_");
     }
     ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
 };
@@ -120,11 +124,16 @@ struct ScopedEnv {
         had_old = (v != nullptr);
         if (had_old) old_val = v;
     }
+#ifdef _WIN32
+    void unset() { ::_putenv_s(key.c_str(), ""); }
+    void set(const std::string& v) { ::_putenv_s(key.c_str(), v.c_str()); }
+#else
     void unset() { ::unsetenv(key.c_str()); }
     void set(const std::string& v) { ::setenv(key.c_str(), v.c_str(), 1); }
+#endif
     ~ScopedEnv() {
-        if (had_old) ::setenv(key.c_str(), old_val.c_str(), 1);
-        else ::unsetenv(key.c_str());
+        if (had_old) set(old_val);
+        else unset();
     }
 };
 
@@ -137,46 +146,50 @@ void write_bytes_file(const std::string& p, const void* data, size_t n) {
 void write_text_file(const std::string& p, const std::string& s) { write_bytes_file(p, s.data(), s.size()); }
 
 // ---------------------------------------------------------------------------
-// POSIX client helpers (raw HTTP + RFC 6455 masked WebSocket client)
+// Socket client helpers (raw HTTP + RFC 6455 masked WebSocket client)
 // ---------------------------------------------------------------------------
-int connect_loopback(uint16_t port) {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) throw std::runtime_error("socket failed");
+net::Socket connect_loopback(uint16_t port) {
+    const net::Socket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == net::invalid) throw std::runtime_error("socket failed");
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
+        net::close(fd);
         throw std::runtime_error("connect to loopback failed");
     }
+#ifdef _WIN32
+    net::option(fd, SOL_SOCKET, SO_RCVTIMEO, 30000);
+    net::option(fd, SOL_SOCKET, SO_SNDTIMEO, 30000);
+#else
     struct timeval tv{30, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    int one = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#endif
+    net::option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
     return fd;
 }
 
-bool wait_fd(int fd, short events, int timeout_ms) {
+bool wait_fd(net::Socket fd, short events, int timeout_ms) {
     pollfd pfd{fd, events, 0};
-    const int r = ::poll(&pfd, 1, timeout_ms);
+    const int r = net::poll(&pfd, 1, timeout_ms);
     return r > 0;
 }
 
 struct BufReader {
-    int fd;
+    net::Socket fd;
     std::string buf;
     size_t pos = 0;
     bool saw_eof = false;
 
-    explicit BufReader(int f) : fd(f) {}
+    explicit BufReader(net::Socket f) : fd(f) {}
 
     bool fill_more(int timeout_ms = 30000) {
         if (pos > 65536) { buf.erase(0, pos); pos = 0; }
         if (!wait_fd(fd, POLLIN, timeout_ms)) return false;
         char tmp[16384];
-        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        const auto n = net::recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) { if (n == 0) saw_eof = true; return false; }
         buf.append(tmp, static_cast<size_t>(n));
         return true;
@@ -306,11 +319,11 @@ bool read_http_response(BufReader& br, int& status, std::map<std::string, std::s
 }
 
 HttpResp http_raw(uint16_t port, const std::string& raw_bytes, bool is_head = false) {
-    const int fd = connect_loopback(port);
-    struct Guard { int fd; ~Guard() { ::close(fd); } } guard{fd};
+    const net::Socket fd = connect_loopback(port);
+    struct Guard { net::Socket fd; ~Guard() { net::close(fd); } } guard{fd};
     size_t off = 0;
     while (off < raw_bytes.size()) {
-        const ssize_t s = ::send(fd, raw_bytes.data() + off, raw_bytes.size() - off, MSG_NOSIGNAL);
+        const auto s = net::send(fd, raw_bytes.data() + off, raw_bytes.size() - off, net::send_flags);
         if (s <= 0) throw std::runtime_error("send raw HTTP failed");
         off += static_cast<size_t>(s);
     }
@@ -366,12 +379,12 @@ std::string ws_client_frame(uint8_t opcode, std::string_view payload, bool fin =
     return std::string(reinterpret_cast<const char*>(out.data()), out.size());
 }
 
-void fd_send_all(int fd, const void* p, size_t n) {
+void fd_send_all(net::Socket fd, const void* p, size_t n) {
     const char* c = static_cast<const char*>(p);
     size_t off = 0;
     while (off < n) {
-        const ssize_t s = ::send(fd, c + off, n - off, MSG_NOSIGNAL);
-        if (s < 0 && errno == EINTR) continue;
+        const auto s = net::send(fd, c + off, n - off, net::send_flags);
+        if (s < 0 && net::interrupted()) continue;
         if (s <= 0) throw std::runtime_error("socket send failed");
         off += static_cast<size_t>(s);
     }
@@ -385,7 +398,7 @@ struct WsFrame {
 };
 
 struct WsClient {
-    int fd = -1;
+    net::Socket fd = net::invalid;
     std::unique_ptr<BufReader> br;
     int status = 0;
     std::map<std::string, std::string> hs_headers;
@@ -419,11 +432,11 @@ struct WsClient {
 
     ~WsClient() { close(); }
     void close() {
-        if (fd >= 0) { ::close(fd); fd = -1; }
+        if (fd != net::invalid) { net::close(fd); fd = net::invalid; }
     }
 
     void send_raw(const std::string& bytes) {
-        if (fd < 0) throw std::runtime_error("WS socket closed");
+        if (fd == net::invalid) throw std::runtime_error("WS socket closed");
         fd_send_all(fd, bytes.data(), bytes.size());
     }
     void send_frame(uint8_t opcode, std::string_view payload, bool fin = true) {
@@ -434,7 +447,7 @@ struct WsClient {
 
     WsFrame recv_frame(int timeout_ms = 30000) {
         WsFrame f;
-        if (fd < 0) { f.eof = true; return f; }
+        if (fd == net::invalid) { f.eof = true; return f; }
         const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
         auto rem_ms = [&]() {
             return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(30000,
@@ -745,19 +758,27 @@ TEST_CASE(auth_token_file_modes_env_caching_and_non_echo) {
     const std::string token = "pair_secret_8f7e6d5c4b3a2019";
     const std::string tf = tmp.path + "/token";
     write_text_file(tf, token + "\n");
+#ifdef _WIN32
+    voice_test::protect_token(tf, false);
+#else
     ::chmod(tf.c_str(), 0600);
+#endif
 
     // Reject group/world readable token files (0644) and symlinks (O_NOFOLLOW).
     const std::string badf = tmp.path + "/bad_token";
     write_text_file(badf, token);
+#ifdef _WIN32
+    voice_test::protect_token(badf, true);
+#else
     ::chmod(badf.c_str(), 0644);
+#endif
     CHECK(throws_any([&] {
         srv_ns::ServerConfig c = base_cfg();
         c.auth_token_file = badf;
         RunningServer r(c, false);
     }));
     const std::string symf = tmp.path + "/sym_token";
-    CHECK(::symlink(tf.c_str(), symf.c_str()) == 0);
+    fs::create_symlink(tf, symf);
     CHECK(throws_any([&] {
         srv_ns::ServerConfig c = base_cfg();
         c.auth_token_file = symf;
@@ -798,7 +819,7 @@ TEST_CASE(auth_token_file_modes_env_caching_and_non_echo) {
     {
         srv_ns::ServerConfig c = base_cfg();
         RunningServer rs(c, false);
-        ::unsetenv("ARCANE_STUDIO_TOKEN");
+        env_guard.unset();
         CHECK(http_req(rs.port(), "GET", "/v1/audio/voices").status == 401);
         CHECK(http_req(rs.port(), "GET", "/v1/audio/voices", {{"Authorization", "Bearer env_only_token_776655"}}).status == 200);
         CHECK(http_req(rs.port(), "GET", "/health").status != 401); // still exempt
@@ -875,9 +896,9 @@ TEST_CASE(loopback_host_dns_rebinding_guard_and_dos_caps) {
         const uint16_t p2 = srv2.port();
         CHECK(p2 != 0);
         CHECK(srv2.url().find("127.0.0.2") != std::string::npos);
-        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        CHECK(fd >= 0);
-        struct G { int f; ~G() { ::close(f); } } g{fd};
+        const net::Socket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(fd != net::invalid);
+        struct G { net::Socket f; ~G() { net::close(f); } } g{fd};
         sockaddr_in sa{};
         sa.sin_family = AF_INET;
         sa.sin_port = htons(p2);
@@ -1174,7 +1195,7 @@ TEST_CASE(http_speech_chunked_stream_pcm_abort_and_queue_cap_503) {
         "Sentence number eleven approaches the end slowly. Sentence number twelve finishes it all.";
 
     // 1) Start streaming request A on raw socket and read headers + first 2 wire chunks incrementally.
-    int fdA = connect_loopback(p);
+    net::Socket fdA = connect_loopback(p);
     const std::string bodyA = "{\"input\":\"" + long_text + "\",\"response_format\":\"pcm\",\"stream\":true}";
     std::string reqA = "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
                        std::to_string(bodyA.size()) + "\r\n\r\n" + bodyA;
@@ -1204,8 +1225,8 @@ TEST_CASE(http_speech_chunked_stream_pcm_abort_and_queue_cap_503) {
     CHECK(qb2.status == 503 && qb2.get("retry-after") == "1");
 
     // 3) Barge-in abort via SHUT_RDWR: server checks POLLHUP/POLLERR before every synthesize_ids chunk.
-    ::shutdown(fdA, SHUT_RDWR);
-    ::close(fdA);
+    ::shutdown(fdA, net::both);
+    net::close(fdA);
     const auto t_abort = Clock::now();
     bool freed = false;
     for (int i = 0; i < 400 && !freed; ++i) {
@@ -1226,14 +1247,14 @@ TEST_CASE(http_speech_chunked_stream_pcm_abort_and_queue_cap_503) {
 
     // Half-close (shutdown(SHUT_WR)) after sending request must NOT abort streamed PCM response.
     {
-        const int fd = connect_loopback(p);
-        struct G { int f; ~G() { ::close(f); } } g{fd};
+        const net::Socket fd = connect_loopback(p);
+        struct G { net::Socket f; ~G() { net::close(f); } } g{fd};
         const std::string body_hc =
             "{\"input\":\"Half close one sentence. Half close second sentence.\",\"response_format\":\"pcm\",\"stream\":true}";
         std::string req_hc = "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
                              std::to_string(body_hc.size()) + "\r\n\r\n" + body_hc;
         fd_send_all(fd, req_hc.data(), req_hc.size());
-        CHECK(::shutdown(fd, SHUT_WR) == 0);
+        CHECK(::shutdown(fd, net::write_side) == 0);
         BufReader br_hc(fd);
         HttpResp r_hc;
         CHECK(read_http_response(br_hc, r_hc.status, r_hc.headers, r_hc.body, &r_hc.wire_chunk_sizes));
@@ -1354,8 +1375,8 @@ TEST_CASE(http_transcriptions_formats_multipart_and_expect_continue) {
     // 3) Expect: 100-continue -> server sends 100 Continue first, then accepts body and returns 200 JSON.
     {
         std::string mp_body = build_multipart(bnd, {{"file", "audio/wav", wav16}, {"response_format", "", "json"}});
-        const int fd = connect_loopback(p);
-        struct G { int f; ~G() { ::close(f); } } g{fd};
+        const net::Socket fd = connect_loopback(p);
+        struct G { net::Socket f; ~G() { net::close(f); } } g{fd};
         std::string hdr = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=" +
                           bnd + "\r\nContent-Length: " + std::to_string(mp_body.size()) + "\r\nExpect: 100-continue\r\n\r\n";
         fd_send_all(fd, hdr.data(), hdr.size());
@@ -1624,12 +1645,12 @@ TEST_CASE(server_nonblocking_accept_worker_reap_and_restart) {
         CHECK(r.status == 503);
     }
     // Lingering idle connections must not block stop() or restart().
-    std::vector<int> linger;
+    std::vector<net::Socket> linger;
     for (int i = 0; i < 4; ++i) linger.push_back(connect_loopback(p));
     const auto t0 = Clock::now();
     rs.srv->stop();
     const double stop_s = std::chrono::duration<double>(Clock::now() - t0).count();
-    for (int fd : linger) ::close(fd);
+    for (net::Socket fd : linger) net::close(fd);
     CHECK(stop_s < 5.0);
 
     rs.srv->start();
@@ -1643,7 +1664,11 @@ TEST_CASE(ws_token_auth_query_and_subprotocol_non_echo) {
     const std::string token = "ws_secret_token_112233445566";
     const std::string tf = tmp.path + "/tok";
     write_text_file(tf, token + "\n");
+#ifdef _WIN32
+    voice_test::protect_token(tf, false);
+#else
     ::chmod(tf.c_str(), 0600);
+#endif
     ScopedEnv env_guard("ARCANE_STUDIO_TOKEN");
     env_guard.unset();
 
@@ -1687,6 +1712,9 @@ std::string cli_binary_path() {
 }
 
 int run_cli_blocking(const std::vector<std::string>& args, int timeout_s = 20) {
+#ifdef _WIN32
+    return voice_test::Cli(cli_binary_path(), args).wait(timeout_s);
+#else
     std::string bin = cli_binary_path();
     std::vector<std::string> argv_str = {bin};
     for (const auto& a : args) argv_str.push_back(a);
@@ -1716,6 +1744,7 @@ int run_cli_blocking(const std::vector<std::string>& args, int timeout_s = 20) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
+#endif
 }
 
 TEST_CASE(cli_serve_port0_listening_output_sigterm_and_flag_validation) {
@@ -1733,6 +1762,11 @@ TEST_CASE(cli_serve_port0_listening_output_sigterm_and_flag_validation) {
     CHECK(run_cli_blocking({"--serve", "--auth-token-file", ""}, 15) == 2);
     CHECK(run_cli_blocking({"--serve", "--auth-token-file", tmp.path + "/nonexistent_token"}, 15) == 2);
     CHECK(run_cli_blocking({"--definitely-unknown-option"}, 15) == 2);
+#ifdef _WIN32
+    CHECK(run_cli_blocking({"--serve", "--auth-token-file", tmp.path}, 5) == 2); // non-regular file
+    voice_test::Cli child(bin, {"--serve", "--host", "127.0.0.1", "--port", "0", "--weights-dir", weights_dir(),
+                                "--stt-threads", "2", "--tts-threads", "2"});
+#else
     // FIFO token file must fail fast (O_NONBLOCK open + S_ISREG check) rather than hanging.
     const std::string fifo = tmp.path + "/tok.fifo";
     CHECK(::mkfifo(fifo.c_str(), 0600) == 0);
@@ -1790,15 +1824,22 @@ TEST_CASE(cli_serve_port0_listening_output_sigterm_and_flag_validation) {
             }
         }
     } child_guard{pid, pfd[0], false};
+#endif
 
     uint16_t bound_port = 0;
     std::string line_buf;
     const auto deadline = Clock::now() + std::chrono::seconds(90);
     while (bound_port == 0 && Clock::now() < deadline) {
+#ifdef _WIN32
+        char tmp[4096];
+        const auto n = child.read_some(tmp, sizeof(tmp));
+        if (n == 0) continue;
+#else
         if (!wait_fd(pfd[0], POLLIN, 1000)) continue;
         char tmp[4096];
-        const ssize_t n = ::read(pfd[0], tmp, sizeof(tmp));
+        const auto n = ::read(pfd[0], tmp, sizeof(tmp));
         if (n <= 0) break;
+#endif
         line_buf.append(tmp, static_cast<size_t>(n));
         for (;;) {
             const size_t eol = line_buf.find('\n');
@@ -1816,7 +1857,12 @@ TEST_CASE(cli_serve_port0_listening_output_sigterm_and_flag_validation) {
     CHECK(h.status == 200 && parse_json(h.body).at("status").text == "ready");
 
     // Open a lingering HTTP connection then send SIGTERM -> graceful shutdown exit 0.
-    const int linger_fd = connect_loopback(bound_port);
+    const net::Socket linger_fd = connect_loopback(bound_port);
+#ifdef _WIN32
+    struct Linger { net::Socket fd; ~Linger() { net::close(fd); } } guard{linger_fd};
+    CHECK(child.stop());
+    CHECK(child.wait(20) == 0);
+#else
     ::kill(pid, SIGTERM);
     int st = 0;
     bool exited = false;
@@ -1825,13 +1871,14 @@ TEST_CASE(cli_serve_port0_listening_output_sigterm_and_flag_validation) {
         if (::waitpid(pid, &st, WNOHANG) == pid) { exited = true; break; }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    ::close(linger_fd);
+    net::close(linger_fd);
     child_guard.reaped = exited;
     ::close(pfd[0]);
     child_guard.read_fd = -1;
     if (!exited) { ::kill(pid, SIGKILL); ::waitpid(pid, &st, 0); child_guard.reaped = true; }
     CHECK(exited);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -2012,8 +2059,8 @@ TEST_CASE(http_15k_header_body_split_and_host_and_framing) {
     CHECK(head.size() > 15000 && head.size() < srv_ns::kMaxHttpHeaderBytes);
 
     for (int mode = 0; mode < 2; ++mode) {
-        const int fd = connect_loopback(p);
-        struct G { int f; ~G() { ::close(f); } } g{fd};
+        const net::Socket fd = connect_loopback(p);
+        struct G { net::Socket f; ~G() { net::close(f); } } g{fd};
         std::string wire = head + body + "GET /v1/audio/voices HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         if (mode == 0) {
             fd_send_all(fd, wire.data(), wire.size()); // single >35 KiB burst
@@ -2044,12 +2091,12 @@ TEST_CASE(http_15k_header_body_split_and_host_and_framing) {
 
     // Clean EOF with zero bytes -> socket closed with NO unsolicited 403 response bytes.
     {
-        const int fd = connect_loopback(p);
-        ::shutdown(fd, SHUT_WR);
+        const net::Socket fd = connect_loopback(p);
+        ::shutdown(fd, net::write_side);
         char b = 0;
-        const ssize_t r = ::recv(fd, &b, 1, 0);
+        const auto r = net::recv(fd, &b, 1, 0);
         CHECK(r == 0);
-        ::close(fd);
+        net::close(fd);
     }
 
     // Host header 400 vs 403 rules + non-loopback binding Host validation.
@@ -2075,8 +2122,8 @@ TEST_CASE(http_15k_header_body_split_and_host_and_framing) {
 
     // Framing: GET with Content-Length consumes body and keeps pipelined next request in sync.
     {
-        const int fd = connect_loopback(p);
-        struct G { int f; ~G() { ::close(f); } } g{fd};
+        const net::Socket fd = connect_loopback(p);
+        struct G { net::Socket f; ~G() { net::close(f); } } g{fd};
         const std::string wire =
             "GET /v1/audio/voices HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 6\r\n\r\nabcdef"
             "GET /v1/audio/voices HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
@@ -2113,20 +2160,24 @@ TEST_CASE(http_max_http_conns_503) {
     RunningServer rs(c, false);
     const uint16_t p = rs.port();
 
-    const int fd1 = connect_loopback(p);
-    const int fd2 = connect_loopback(p);
-    struct TwoG { int a, b; ~TwoG() { ::close(a); ::close(b); } } tg{fd1, fd2};
+    const net::Socket fd1 = connect_loopback(p);
+    const net::Socket fd2 = connect_loopback(p);
+    struct TwoG { net::Socket a, b; ~TwoG() { net::close(a); net::close(b); } } tg{fd1, fd2};
     // Partial header byte keeps both server workers occupied inside read_http_headers.
     fd_send_all(fd1, "G", 1);
     fd_send_all(fd2, "G", 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
 
-    HttpResp third = http_req(p, "GET", "/v1/audio/voices");
-    CHECK(third.status == 503);
-    CHECK(third.get("retry-after") == "1");
+    // Alternate request and accept timing, including peers that have not
+    // submitted their full headers when the saturated listener replies.
+    for (int i = 0; i < 32; ++i) {
+        HttpResp third = http_req(p, "GET", "/v1/audio/voices");
+        CHECK(third.status == 503);
+        CHECK(third.get("retry-after") == "1");
+    }
 
-    tg.a = -1; ::close(fd1);
-    tg.b = -1; ::close(fd2);
+    tg.a = net::invalid; net::close(fd1);
+    tg.b = net::invalid; net::close(fd2);
     bool freed = false;
     for (int i = 0; i < 50 && !freed; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -2355,6 +2406,45 @@ TEST_CASE(ws_config_u32_atomic_manual_timestamps_and_24k_resampler) {
     }
 }
 
+TEST_CASE(ws_silero_empty_final_is_opt_in_and_config_is_atomic) {
+    RunningServer rs(base_cfg(), true);
+    auto w = WsClient::connect_to(rs.port());
+    (void)w->recv_next_json("ready");
+    // Force VAD onset on digital silence. Whisper deterministically returns no words.
+    w->send_text(R"({"type":"config","sample_rate":16000,"onset_prob":0,"offset_prob":0,"partial_interval_ms":0})");
+    auto start = [&] {
+        w->send_binary(std::string(2048, '\0'));
+        CHECK(w->recv_next_json("vad").at("state").text == "speech_start");
+    };
+    auto commit = [&] {
+        w->send_text(R"({"type":"commit"})");
+        CHECK(w->recv_next_json("vad").at("state").text == "speech_end");
+        w->send_text(R"({"type":"ping"})");
+    };
+    start();
+    commit();
+    (void)w->recv_next_json("pong"); // direct clients retain the old default
+
+    w->send_text(R"({"type":"config","emit_empty_final":true})");
+    w->send_text(R"({"type":"config","pre_roll_ms":0})");
+    start();
+    for (const char* value : {"null", "1", "\"true\""}) {
+        w->send_text(std::string("{\"type\":\"config\",\"emit_empty_final\":") + value + "}");
+        (void)w->recv_next_json("error");
+    }
+    // No rejected update can discard the open utterance or turn off its final.
+    commit();
+    auto final = w->recv_next_json("final");
+    CHECK(final.at("text").text.empty() && final.at("reason").text == "commit");
+    CHECK(final.at("t1_ms").as_u64() - final.at("t0_ms").as_u64() == 64);
+    (void)w->recv_next_json("pong");
+
+    w->send_text(R"({"type":"config","emit_empty_final":false})");
+    start();
+    commit();
+    (void)w->recv_next_json("pong");
+}
+
 TEST_CASE(ws_silero_24k_commit_flushes_and_resets_resampler) {
     RunningServer rs(base_cfg(), true);
     const uint16_t p = rs.port();
@@ -2410,6 +2500,67 @@ TEST_CASE(ws_silero_24k_commit_flushes_and_resets_resampler) {
     auto fin2 = commit_and_get_final(15000);
     CHECK_MSG(fin2.at("t1_ms").as_u64() == 1000, "second 24 kHz commit t1_ms=" << fin2.at("t1_ms").as_u64() << " expected 1000");
     w->close();
+}
+
+// The stream refuses input once 30 s are queued behind a failing VAD. The session must then end with
+// an explicit error and close code 1011 instead of going on with a gap in the audio.
+TEST_CASE(ws_stream_backpressure_ends_session_with_1011) {
+    SharedModels::instance().init();
+    auto& m = SharedModels::instance();
+    // Finite weights whose output logit overflows on every frame, so each score fails.
+    vad::SileroV5Runner failing;
+    for (const auto& spec : vad::SileroV5Runner::required_tensors()) {
+        size_t numel = 1;
+        for (int64_t d : spec.shape) numel *= static_cast<size_t>(d);
+        const std::string name = spec.name;
+        const float v = name.starts_with("final_conv.") ? std::numeric_limits<float>::max()
+                      : name.starts_with("lstm_cell.bias") ? 1.0f : 0.0f;
+        failing.set_weight(name, std::vector<float>(numel, v), spec.shape);
+    }
+    CHECK(failing.ready());
+    srv_ns::VoiceServer srv(base_cfg(), &m.g, m.tts.get(), m.whisper.get(), &failing);
+    srv.start();
+
+    // Each message is answered by exactly one error, so the exchange is in lockstep.
+    const auto send_audio = [](WsClient& w, size_t samples) {
+        w.send_binary(std::string(samples * 2, '\0'));
+        return w.recv_next_json("error");
+    };
+    const auto expect_backpressure = [](WsClient& w, const weights::json_detail::JsonValue& j, const std::string& op) {
+        CHECK(j.obj.count("code") && j.at("code").text == "stream_backpressure");
+        const std::string msg = j.at("message").text;
+        CHECK_MSG(msg.starts_with(op + ": ") && msg.find("backlog is full") != std::string::npos &&
+                      msg.find("; cause: ") != std::string::npos && msg.find("non-finite pre-sigmoid logit") != std::string::npos, msg);
+        CHECK(w.expect_close() == 1011);
+        const WsFrame end = w.recv_frame(10000);
+        CHECK(!end.got && end.eof);
+    };
+    constexpr size_t kMsg = 65536, kCap = stt::StreamingVadStt::kMaxBacklog, kFrame = stt::StreamingVadStt::kFrame;
+
+    // Binary message: one frame is held for retry and the rest is queued until it no longer fits.
+    auto w = WsClient::connect_to(srv.port());
+    (void)w->recv_json_type("ready");
+    size_t sent = 0;
+    for (; sent + kMsg <= kFrame + kCap; sent += kMsg) CHECK(!send_audio(*w, kMsg).obj.count("code"));
+    expect_backpressure(*w, send_audio(*w, kMsg), "streaming audio error");
+
+    // Commit: the 24 kHz audio fits, but the 21 samples still inside the resampler do not (room for 9).
+    auto c = WsClient::connect_to(srv.port());
+    (void)c->recv_json_type("ready");
+    c->send_text("{\"type\":\"config\",\"sample_rate\":24000}");
+    for (size_t left = (kFrame + kCap) * 3 / 2 + 18; left > 0;) {
+        const size_t n = std::min(left, kMsg);
+        CHECK(!send_audio(*c, n).obj.count("code"));
+        left -= n;
+    }
+    c->send_text("{\"type\":\"commit\"}");
+    expect_backpressure(*c, c->recv_next_json("error"), "commit failed");
+
+    // Only those sessions ended.
+    auto again = WsClient::connect_to(srv.port());
+    (void)again->recv_json_type("ready");
+    again->close();
+    srv.stop();
 }
 
 TEST_CASE(http_l16_big_endian_mime_rate_and_transcribe_dos_caps) {
@@ -2524,8 +2675,8 @@ TEST_CASE(http_head_streaming_http10_and_tts_metadata) {
 
     // True HEAD wire check: Content-Length header advertised, zero body bytes on wire before EOF.
     {
-        const int fd = connect_loopback(p);
-        struct G { int f; ~G() { ::close(f); } } g{fd};
+        const net::Socket fd = connect_loopback(p);
+        struct G { net::Socket f; ~G() { net::close(f); } } g{fd};
         const std::string req = "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
         fd_send_all(fd, req.data(), req.size());
         BufReader br(fd);
@@ -2536,7 +2687,7 @@ TEST_CASE(http_head_streaming_http10_and_tts_metadata) {
         CHECK(st == 200 && hh.count("content-length") && std::stoul(hh["content-length"]) > 0);
         CHECK(br.pos == br.buf.size()); // no body bytes buffered alongside headers
         char extra = 0;
-        const ssize_t r = ::recv(fd, &extra, 1, 0);
+        const auto r = net::recv(fd, &extra, 1, 0);
         CHECK(r == 0); // immediate EOF with no body bytes
     }
 
@@ -2546,8 +2697,8 @@ TEST_CASE(http_head_streaming_http10_and_tts_metadata) {
         const std::string body = "{\"input\":\"One short HTTP one point zero sentence.\",\"response_format\":\"pcm\",\"stream\":true}";
         std::string req = "POST /v1/audio/speech HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                           "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-        const int fd = connect_loopback(p);
-        struct G { int f; ~G() { ::close(f); } } g{fd};
+        const net::Socket fd = connect_loopback(p);
+        struct G { net::Socket f; ~G() { net::close(f); } } g{fd};
         fd_send_all(fd, req.data(), req.size());
         BufReader br(fd);
         HttpResp r;
@@ -2567,8 +2718,8 @@ TEST_CASE(http_head_streaming_http10_and_tts_metadata) {
         const std::string body = "{\"input\":\"Http ten continue.\",\"response_format\":\"pcm\"}";
         std::string req = "POST /v1/audio/speech HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                           "Expect: 100-continue\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-        const int fd = connect_loopback(p);
-        struct G { int f; ~G() { ::close(f); } } g{fd};
+        const net::Socket fd = connect_loopback(p);
+        struct G { net::Socket f; ~G() { net::close(f); } } g{fd};
         fd_send_all(fd, req.data(), req.size());
         BufReader br(fd);
         std::string head;
@@ -2591,7 +2742,11 @@ TEST_CASE(http_head_streaming_http10_and_tts_metadata) {
 int main() {
     ScopedEnv studio_token_env("ARCANE_STUDIO_TOKEN"); // suite-wide clean env; tests override locally
     studio_token_env.unset();
+#ifdef _WIN32
+    net::Runtime winsock;
+#else
     ::signal(SIGPIPE, SIG_IGN);
+#endif
     std::cout << "Running " << registry().size() << " Arcane Voice P2F tests (AVX2 runtime="
               << (simd::has_avx2_fma_f16c() ? "yes" : "no") << ")\n";
     size_t passed = 0, failed = 0, skipped = 0;

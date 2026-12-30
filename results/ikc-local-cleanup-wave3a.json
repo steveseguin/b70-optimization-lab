@@ -1,0 +1,58 @@
+{
+  "wave": "Wave-IKC3A",
+  "scope": "local_main_only_no_tags_no_publish",
+  "date_utc": "2026-12-30",
+  "host": "steve-b70s",
+  "models": {
+    "opus": "task-26766+task-26841",
+    "kimi": "task-26794",
+    "astra": "task-26831+task-26927",
+    "carbon": "a0a436ae+bfa15875"
+  },
+  "playbook": "no-change(vendor-neutral IKC Core CLI, contract validator, offline scanner hardening, and layout specs/reference vectors; zero GPU kernel changes)",
+  "deleted_external_worktree": {
+    "path": "/home/steve/src/llama.cpp-ikc-3e9bf4a132b4",
+    "reclaimed_approx": "1.1 GiB",
+    "reason": "llama.cpp adapter/PR work permanently dropped per owner direction"
+  },
+  "summary": [
+    "Kept IKC Core strictly vendor-neutral (zero Intel trademark/SYCL requirement, zero arcane/ paths outside bindings/, all 4 profiles intel-xe/amd-rocm/nvidia-cuda/vulkan intact).",
+    "Spec-complete layouts (spec/ikc/layouts/{q8_0_planar_v1,xetile16_v0}.md), standalone pure C99 headers (spec/ikc/reference/{ikc_q8_0_planar,ikc_xetile16}.h), Python packers (tools/ikc/layouts.py), 32 binary test vectors (tools/ikc/vectors/*.bin + manifest.json, 55,783 B total), and ikc check-layout.",
+    "Cleaned up ikc.pyz UX: scan 1-line summary + --json, spills=fail / scratch=warn, plan + compare subcommands, removed stale ikc bench/calib doc claims, extracted tools/ikc/bindings/arcane_gate.py.",
+    "Closed R1+R2 Carbon Pro and Codex Astra 6.3 high findings across contracts.py, offline.py, intel-xe, amd-rocm, nvidia-cuda, vulkan, and layouts.py (including mode-less stable oracle rejection, nested bound/waiver checks, verify() preregistration enforcement, compare duplicate-key collision & diagnostic max-spill regression, one-sided profile_id rejection, quoted AMD YAML keys, CUDA float/pre-header spill rejection, Intel simd_size & appended diagnostic checks, Vulkan nested executables & mixed-coverage scratch_bytes)."
+  ],
+  "verification": {
+    "lint_core_errors": 0,
+    "env_check_no_allowlist": { "ok": true, "scanned": 66, "violations": 0, "stale_allowlist": 0 },
+    "g0_validate_all": { "ok": true, "manifests_passed": 7, "manifests_total": 7 },
+    "test_ikc_wave3a_cleanup": { "ran": 26, "failed": 0 },
+    "test_ikc_phase0a_negatives": { "ran": 120, "failed": 0 },
+    "test_ikc_offline_profiles": { "ran": 33, "failed": 0 },
+    "test_ikc_vulkan_profile": { "ran": 16, "failed": 0, "skipped": 6 },
+    "test_ikc_lints": { "ran": 12, "failed": 0 },
+    "test_arcane_kernel_gate": { "ran": 10, "failed": 0 },
+    "test_ikc_multi_profile_default": { "ran": 6, "failed": 0 },
+    "test_ikc_layouts_c99": { "checks": "494/494 (gcc C99 -Werror -pedantic, ASan+UBSan, clang, g++ C++20; 1,498/1,498 cross-check)" },
+    "test_ikc_phase2d_tooling": {
+      "ran": 59,
+      "failed": 1,
+      "note": "Pre-existing upstream drift from commit 94b834c693: results/ikc-direct-consumers-phase2-v0.json is stale on xe_lpg_muse_tiles.hpp (left untouched)."
+    },
+    "ikc_pyz_smoke": {
+      "size": "107K",
+      "entries": 55,
+      "bad_names": [],
+      "check_demo": "pass",
+      "check_layout_xetile16": "14/14 pass",
+      "check_layout_q8_0_planar": "2/2 pass",
+      "artifact_deleted": true
+    }
+  },
+  "audits": {
+    "r1_carbon": "a0a436ae (FAIL 0/4/7 -> fixed)",
+    "r1_astra_high": "task-26831 (FAIL 0/7/6 -> fixed)",
+    "r2_carbon": "bfa15875 (FAIL 0/1/6 -> fixed)",
+    "r2_astra_high": "task-26927 (FAIL 0/11/6 -> fixed)"
+  },
+  "publication_boundary": "local main only — zero tags, zero neural.download/ikc deploy, zero public ikc.pyz, zero upstream PRs"
+}

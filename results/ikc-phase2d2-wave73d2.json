@@ -1,0 +1,142 @@
+{
+  "schema": "ikc-phase2d2-wave73d2-receipt-v1",
+  "wave": "Wave-73D2",
+  "phase": "IKC Phase 2D Part 2",
+  "date_utc": "2026-12-29",
+  "base_commit": "3554a360ffdd1ac90a1c2b3a35611a9f0a7aebe2",
+  "models": {
+    "opus": "W73D2",
+    "kimi": "W73D2",
+    "astra": "W73D2",
+    "carbon": "W73D2"
+  },
+  "playbook": "no-change(live device-timestamp instrumentation across inkling2/deepseek41/mla_moe/ltx25/minimax_h3 and Phase 2 Ledger v2 closure; no kernel arithmetic or tile changes)",
+  "binaries": {
+    "b70_engine": {
+      "sha256": "69fc0a8ec68ee67c2327e76d42578cbb397e0714097f9191d3438a3f11e15675",
+      "images": 71,
+      "kernels": 6423,
+      "spills": 6,
+      "private_kernels": 19,
+      "thread_buffer_kernels": 31,
+      "delta_vs_w73c": "+0/+0/+0",
+      "new_or_changed": []
+    },
+    "arcane_ltx25": {
+      "sha256": "377732db751e1ea1c8bbb8e7ea9972d7cc81c30cbb1949d7bf45ff40b6a917b5",
+      "images": 59,
+      "kernels": 59,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "arcane_minimax_h3": {
+      "sha256": "1e47deed8fed39b8e6605c68122f5b9dbadd2d00d6943a6de6b7652e1a8fb9a7",
+      "images": 56,
+      "kernels": 56,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "arcane_tokenizer": {
+      "sha256": "e3fac7e64aa716104879c24123fc1a67f76cfcfdbd95ee268163d0fffec3d99d",
+      "note": "byte-identical to Wave-73C"
+    }
+  },
+  "artifacts": {
+    "live_capture": {
+      "path": "results/ikc-phase2d2-wave73d2-live.json",
+      "bytes": 319984,
+      "sha256": "dee376f849da93c81baf0bff424e28230c3e18e72cf36aca2d665a183d1df473"
+    },
+    "ledger_v2": {
+      "path": "results/ikc-ledgers-phase2-v2.json",
+      "bytes": 62191,
+      "sha256": "3a21306788d566b7621114e12e9cdb5e4d1e5ee390586e977032c4cc64b89034"
+    },
+    "ledger_v1_frozen": {
+      "path": "results/ikc-ledgers-phase2-v1.json",
+      "bytes": 40765,
+      "sha256": "432a9667ba31ec204e2c3581ab7d0bfff1ca7ee0665ae9a0e0835def0b5f3d9a",
+      "byte_identical": true
+    }
+  },
+  "live_safety": {
+    "total_runs": 24,
+    "families": 6,
+    "ok": true,
+    "aborted": false,
+    "TOTAL_NEW_GPU_FAULTS": 0,
+    "TOTAL_NEW_JOURNAL_ERRORS": 0,
+    "journal_available": true,
+    "prof0_prof_lines_all_zero": true,
+    "incomplete_steps_all_zero": true,
+    "lossless_phase0c_token_sha_match": {
+      "dense": "75e33eabdad8",
+      "mla_moe": "0eae37e6d027",
+      "inkling2": "83cbd502fc31",
+      "deepseek41": "38602f854398"
+    }
+  },
+  "ledger_v2_summary": {
+    "schema": "ikc-ledgers-phase2-v2",
+    "phase2d2_campaign_rejected": false,
+    "phase2d2_merged_records": 12,
+    "lossless_measured_t_total": 11,
+    "optin_measured_t_total": 11,
+    "total_rows": 24,
+    "s_contracted_non_null_rows": 22,
+    "s_g2_passed_non_null_rows": 0,
+    "nemochonk_waiver_preserved": true
+  },
+  "measured_t_total_dev_ms_step": {
+    "lossless": {
+      "dense": 5.347,
+      "mla_moe": 9.663,
+      "inkling2": 18.23,
+      "deepseek41": 40.761,
+      "ltx25": 338.836582,
+      "minimax_h3": 20572.72375
+    },
+    "optin": {
+      "dense": 5.533,
+      "mla_moe": 9.647,
+      "inkling2": 16.187,
+      "deepseek41": 31.969,
+      "ltx25": 344.794404,
+      "minimax_h3": 20618.184167
+    }
+  },
+  "video_vae_device_ms": {
+    "ltx25": {
+      "lossless": { "video_vae_ms": 907.860937, "audio_vae_ms": 302.198438 },
+      "optin": { "video_vae_ms": 913.307395, "audio_vae_ms": 306.281458 }
+    },
+    "minimax_h3": {
+      "lossless": { "video_vae_ms": 38460.85125, "audio_vae_ms": 703.874375 },
+      "optin": { "video_vae_ms": 15118.900625, "audio_vae_ms": 704.534479 }
+    }
+  },
+  "astra_audit_progression": [
+    "R1: BLOCK 2/21/8",
+    "R2: BLOCK 2/10/5",
+    "R3: BLOCK 2/3/1",
+    "R4: BLOCK 1/1/0",
+    "R5: BLOCK 1/1/0",
+    "R6: BLOCK 1/1/0",
+    "R7: PASS 0/0/0"
+  ],
+  "gates": {
+    "env_check_strict_allowlist": "66/0/0/0/0",
+    "env_check_no_allowlist": "66/0/0/0/0",
+    "video_headers_env_check": "16/0/0/0/0",
+    "lint_core_errors": 0,
+    "test_ikc_phase2d_tooling": "59/59 OK",
+    "test_cli_http_and_mla_scope": "54/54 OK",
+    "check_doc_links": "506 docs, 0 new broken",
+    "edits_under_arcane_include_kernels": 0,
+    "edits_under_tools_ikc_outside_bindings": 0,
+    "off_limits_fleet_paths_touched": 0
+  },
+  "fleet_handoff_note": "Per 2026-12-29 3-machine fleet addendum, IKC Phase 3 (Tier B / Vulkan / ROCm-CUDA) and Phase 4 (llama.cpp SYCL) are handed off to steve-b70s; this host proceeds to Wave-73E (ikc-v0.9-internal) -> arcane-v2.9-universal -> Hy4.1-flash (#649) -> 6x DeepSeek-V4.1-Flash."
+}

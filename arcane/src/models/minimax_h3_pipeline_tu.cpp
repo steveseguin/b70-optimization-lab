@@ -8,18 +8,95 @@
 //   F32Proj x2 (FP32 -> BF16, BF16 -> FP32), ScatterRows
 #include "minimax_h3_pipeline.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <optional>
 
 namespace b70::minimax_h3 {
 
 #ifndef B70_SHARED_HOST_ONLY
 
+// Defined in minimax_h3_dit_tu.cpp (per-thread current-step + per-duet isolated incomplete-flag sink; no header change).
+void minimax_h3_dit_dev_prof_step_begin() noexcept;
+std::atomic<bool>* minimax_h3_dit_dev_prof_set_incomplete_sink(std::atomic<bool>* sink) noexcept;
+std::atomic<bool>* minimax_h3_dit_dev_prof_push_clear(bool* prev_step_inc) noexcept;
+void minimax_h3_dit_dev_prof_pop_clear(std::atomic<bool>* prev_sink, bool prev_step_inc) noexcept;
+void minimax_h3_dit_dev_prof_add_duet_step(double span_ms, uint64_t jobs, bool complete);
+
 using detail::require;
 using detail::sz;
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Launchers
-// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+bool h3_pipe_prof_on() noexcept {
+    return minimax_h3_dit_dev_prof_enabled();
+}
+
+struct H3ProfMark {
+    std::optional<sycl::event> b0;              // disengaged when B70_PROF=0: zero heap allocations
+    bool active = false;
+};
+
+H3ProfMark h3_prof_begin(sycl::queue& q) {
+    H3ProfMark m;
+    if (!h3_pipe_prof_on() || !q.has_property<sycl::property::queue::enable_profiling>()) return m;
+    m.b0 = q.ext_oneapi_submit_barrier();      // barrier submission failures propagate (never swallowed)
+    m.active = true;
+    return m;
+}
+
+double h3_prof_end_sync(sycl::queue& q, H3ProfMark& m, bool* ok_out = nullptr) {
+    if (ok_out) *ok_out = false;
+    if (!m.active) return 0.0;
+    m.active = false;
+    std::optional<sycl::event> b0 = std::move(m.b0);
+    sycl::event b1 = q.ext_oneapi_submit_barrier();
+    b1.wait_and_throw();                        // sync failures ALWAYS propagate to caller's error handling
+    if (!b0) return 0.0;
+    uint64_t ta = 0, tb = 0;
+    try {
+        ta = b0->get_profiling_info<sycl::info::event_profiling::command_start>();
+        tb = b1.get_profiling_info<sycl::info::event_profiling::command_end>();
+    } catch (...) {
+        return 0.0;                             // only unavailable timestamps count as missing measurements
+    }
+    if (tb < ta) return 0.0;
+    if (ok_out) *ok_out = true;
+    return static_cast<double>(tb - ta) * 1e-6;
+}
+
+// Per-duet stack-local incomplete flag RAII binders: zero shared cross-duet state, zero re-entrant serial cross-talk.
+struct H3IncSinkGuard {
+    std::atomic<bool>* prev = nullptr;
+    bool active = false;
+    explicit H3IncSinkGuard(std::atomic<bool>* sink) noexcept {
+        if (sink != nullptr) {
+            prev = minimax_h3_dit_dev_prof_set_incomplete_sink(sink);
+            active = true;
+        }
+    }
+    ~H3IncSinkGuard() noexcept {
+        if (active) (void)minimax_h3_dit_dev_prof_set_incomplete_sink(prev);
+    }
+};
+
+struct H3IncSinkClearGuard {
+    std::atomic<bool>* prev_sink = nullptr;
+    bool prev_step_inc = false;
+    bool active = false;
+    explicit H3IncSinkClearGuard(bool enable) noexcept {
+        if (enable) {
+            prev_sink = minimax_h3_dit_dev_prof_push_clear(&prev_step_inc);
+            active = true;
+        }
+    }
+    ~H3IncSinkClearGuard() noexcept {
+        if (active) minimax_h3_dit_dev_prof_pop_clear(prev_sink, prev_step_inc);
+    }
+};
+
+} // namespace
+
 namespace {
 
 template <class In, class Out>
@@ -210,7 +287,8 @@ struct MiniMaxH3DitPipeline::Impl {
         }
     }
     // Uses both cards: no other thread may.
-    static void hop(Card& from, Card& to, size_t bytes) {
+    static double hop(Card& from, Card& to, size_t bytes) {
+        H3ProfMark hm = h3_prof_begin(to.q);
         std::vector<std::byte>& host = *from.host;
         for (size_t at = 0; at < bytes; at += host.size()) {
             const size_t n = std::min(host.size(), bytes - at);
@@ -219,6 +297,13 @@ struct MiniMaxH3DitPipeline::Impl {
             to.q.memcpy(reinterpret_cast<std::byte*>(to.m.x) + at, host.data(), n);
             to.wait("MiniMax-H3 host-to-card copy");
         }
+        bool ok = false;
+        const double ms = h3_prof_end_sync(to.q, hm, &ok);
+        if (h3_pipe_prof_on()) {
+            if (ok) minimax_h3_dit_dev_prof_add_stage(1, ms);
+            else minimax_h3_dit_dev_prof_note_incomplete();
+        }
+        return ms;
     }
 
     // The pieces of a clip, the same for forward() and denoise_pair(). Each uses one card.
@@ -236,22 +321,38 @@ struct MiniMaxH3DitPipeline::Impl {
         run_minimax_h3_text(ops, cfg, c.m.head, c.m.text_states, c.m.text, texts, c.m.scratch);
         c.wait("MiniMax-H3 text refiner");
     }
-    void embed(const MiniMaxH3PackedLayout& l, std::span<const float> video, std::span<const float> audio) {
+    double embed(const MiniMaxH3PackedLayout& l, std::span<const float> video, std::span<const float> audio) {
         Card& c = head();
+        H3ProfMark em = h3_prof_begin(c.q);
         to_card(c, c.m.video, video.data(), video.size_bytes());
         to_card(c, c.m.audio, audio.data(), audio.size_bytes());
         PipelineGpuOps ops{{c.q}};
         run_minimax_h3_embed(ops, cfg, c.m.head, c.m.text, c.m.video, c.m.audio, c.m.rows(l), c.m.x);
         c.wait("MiniMax-H3 embedding");
+        bool ok = false;
+        const double ms = h3_prof_end_sync(c.q, em, &ok);
+        if (h3_pipe_prof_on()) {
+            if (ok) minimax_h3_dit_dev_prof_add_stage(0, ms);
+            else minimax_h3_dit_dev_prof_note_incomplete();
+        }
+        return ms;
     }
-    void final_layer(const MiniMaxH3PackedLayout& l, std::span<const float> timesteps, std::span<const MiniMaxH3Segment> segments,
-                     std::span<float> video_velocity, std::span<float> audio_velocity) {
+    double final_layer(const MiniMaxH3PackedLayout& l, std::span<const float> timesteps, std::span<const MiniMaxH3Segment> segments,
+                       std::span<float> video_velocity, std::span<float> audio_velocity) {
         Card& c = tail();
+        H3ProfMark fm = h3_prof_begin(c.q);
         PipelineGpuOps ops{{c.q}};
         run_minimax_h3_final(ops, cfg, c.m.tail, timesteps, segments, c.m.rows(l), c.m.x, c.m.modulation, c.m.video, c.m.audio);
         c.wait("MiniMax-H3 final layer");
         to_host(c, video_velocity.data(), c.m.video, video_velocity.size_bytes());
         to_host(c, audio_velocity.data(), c.m.audio, audio_velocity.size_bytes());
+        bool ok = false;
+        const double ms = h3_prof_end_sync(c.q, fm, &ok);
+        if (h3_pipe_prof_on()) {
+            if (ok) minimax_h3_dit_dev_prof_add_stage(3, ms);
+            else minimax_h3_dit_dev_prof_note_incomplete();
+        }
+        return ms;
     }
 
     // Lays out one card's memory. The first pass, without a base, only measures it.
@@ -395,19 +496,31 @@ MiniMaxH3ForwardTiming MiniMaxH3DitPipeline::forward(float t_video, float t_audi
     MiniMaxH3ForwardTiming timing;
     const Clock::time_point start = Clock::now();
     Clock::time_point at = start;
+    const bool prof_on = h3_pipe_prof_on() && p.head().q.has_property<sycl::property::queue::enable_profiling>();
     try {
-        p.embed(p.layout, video, audio);
+        // Isolate serial forward() from any inherited outer duet sink (e.g. re-entrant call from on_step).
+        H3IncSinkClearGuard isolate_serial(prof_on);
+        // Full step wall-aligned device span on the head queue timeline (never a sum of disconnected intervals).
+        if (prof_on) minimax_h3_dit_dev_prof_step_begin();
+        H3ProfMark step_m = h3_prof_begin(p.head().q);
+
+        (void)p.embed(p.layout, video, audio);
         timing.embed_ms = lap(at);
 
         for (size_t i = 0; i < p.cards.size(); ++i) {
-            if (i > 0) p.hop(*p.cards[i - 1], *p.cards[i], hidden_bytes);
+            if (i > 0) (void)p.hop(*p.cards[i - 1], *p.cards[i], hidden_bytes);
             timing.transfer_ms += lap(at);
-            p.cards[i]->runner->run({p.layout.tokens, p.cards[i]->m.x, rt.timesteps, segments});     // waits
+            p.cards[i]->runner->run({p.layout.tokens, p.cards[i]->m.x, rt.timesteps, segments});     // waits, drains L0, records block span
             timing.blocks_ms.push_back(lap(at));
         }
 
-        p.final_layer(p.layout, rt.timesteps, final_segments, video_velocity, audio_velocity);
+        (void)p.final_layer(p.layout, rt.timesteps, final_segments, video_velocity, audio_velocity);
         timing.final_ms = lap(at);
+        if (prof_on) {
+            bool step_span_ok = false;
+            const double step_span_ms = h3_prof_end_sync(p.head().q, step_m, &step_span_ok);
+            minimax_h3_dit_dev_prof_add_step(step_span_ms, 1, step_span_ok);
+        }
     } catch (...) {
         p.broken = true;
         throw;
@@ -473,8 +586,13 @@ void MiniMaxH3DitPipeline::denoise_pair(MiniMaxH3PairClip a, MiniMaxH3PairClip b
         c.runner->set_rope(ropes[sz(slot)]);
     };
 
+    const bool prof_on = h3_pipe_prof_on() && head.q.has_property<sycl::property::queue::enable_profiling>();
+    std::atomic<bool> pair_incomplete{false};
+    std::atomic<bool>* const duet_sink = prof_on ? &pair_incomplete : nullptr;
+
     int head_slot = 0, tail_slot = 0;                               // whose state each card holds; one thread each
     const auto stage0 = [&](int slot, int step) {
+        H3IncSinkGuard sink_guard(duet_sink);
         Slot& s = clips[sz(slot)];
         if (head_slot != slot) {
             Impl::to_card(head, head.m.text, s.text.data(), s.text.size() * 2);
@@ -488,6 +606,7 @@ void MiniMaxH3DitPipeline::denoise_pair(MiniMaxH3PairClip a, MiniMaxH3PairClip b
         head.runner->run({s.layout.tokens, head.m.x, s.rt.timesteps, s.segments});      // waits
     };
     const auto stage1 = [&](int slot, int) {
+        H3IncSinkGuard sink_guard(duet_sink);
         Slot& s = clips[sz(slot)];
         if (tail_slot != slot) {
             if (!same_layout) place(tail, slot);
@@ -496,7 +615,10 @@ void MiniMaxH3DitPipeline::denoise_pair(MiniMaxH3PairClip a, MiniMaxH3PairClip b
         tail.runner->run({s.layout.tokens, tail.m.x, s.rt.timesteps, s.segments});      // waits
         p.final_layer(s.layout, s.rt.timesteps, s.final_segments, s.video_velocity, s.audio_velocity);
     };
-    const auto hop = [&](int slot, int) { Impl::hop(head, tail, clips[sz(slot)].hidden_bytes); };
+    const auto hop = [&](int slot, int) {
+        H3IncSinkGuard sink_guard(duet_sink);
+        Impl::hop(head, tail, clips[sz(slot)].hidden_bytes);
+    };
     const auto finalize = [&](int slot, int step) {
         Slot& s = clips[sz(slot)];
         minimax_h3_apply_velocity(sz(step), sv, sa, s.latents.video, s.latents.audio, s.video_velocity, s.audio_velocity);
@@ -512,7 +634,40 @@ void MiniMaxH3DitPipeline::denoise_pair(MiniMaxH3PairClip a, MiniMaxH3PairClip b
         }
         place(head, 0);
         place(tail, 0);
-        minimax_h3_denoise_pair_schedule(scheduler, stage0, stage1, hop, finalize, on_step);
+        // Paired (duet) jobs count in total DiT steps and full-step device span. Bracket the whole denoise_pair loop
+        // ONCE with start/end barriers + wait_and_throw() on head.q (no cross-job callback interval double-charge):
+        // record the single paired elapsed duration once and steps += 2 * steps_executed, so per-job dev_ms_step is
+        // pair_ms / (2 * steps_executed) = 0.5 * pair_ms_per_iter.
+        if (prof_on) {
+            H3IncSinkGuard caller_guard(&pair_incomplete);
+            head.q.wait_and_throw();
+            H3ProfMark pair_m = h3_prof_begin(head.q);
+            uint64_t steps_executed = 0;
+            const auto prof_on_step = [&](int step, int steps_cb) {
+                if (on_step) {
+                    H3IncSinkClearGuard clear_cb(true);
+                    on_step(step, steps_cb);
+                }
+                steps_executed = static_cast<uint64_t>(step) + 1;
+            };
+            try {
+                minimax_h3_denoise_pair_schedule(scheduler, stage0, stage1, hop, finalize, prof_on_step);
+            } catch (...) {
+                pair_m.b0.reset();
+                pair_m.active = false;
+                throw;
+            }
+            bool pair_ok = false;
+            const double pair_ms = h3_prof_end_sync(head.q, pair_m, &pair_ok);   // end barrier + b1.wait_and_throw()
+            // All duet worker threads are joined before here; pair_incomplete reflects ONLY this duet's workers/caller.
+            const bool duet_inc = pair_incomplete.load(std::memory_order_acquire);
+            if (pair_ok && steps_executed > 0 && !duet_inc) minimax_h3_dit_dev_prof_add_duet_step(pair_ms, 2 * steps_executed, true);
+            else minimax_h3_dit_dev_prof_add_duet_step(0.0, 2, false);
+        } else {
+            // B70_PROF=0 (or non-profiling queue): pass on_step straight through — no barriers and NO temporary
+            // std::function closure construction/heap allocation; stage helpers early-out on B70_PROF=0 too.
+            minimax_h3_denoise_pair_schedule(scheduler, stage0, stage1, hop, finalize, on_step);
+        }
     } catch (...) {
         p.broken = true;            // no thread is left: every worker was joined
         throw;

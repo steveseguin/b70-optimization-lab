@@ -211,18 +211,19 @@ void dispatch_kernel(sycl::queue& q, const FamSpec& f, const uint8_t* w0, const 
 
 void dispatch_public(sycl::queue& q, const FamSpec& f, const uint8_t* w0, const uint8_t* w1,
                      const float* x, float* y0, float* y1, int M) {
+    const auto plan = b70::kernel_plan::dsv41_plan();
     if (f.is_q6) {
         if (f.fam == q6::pf::multi)
-            require(q6::try_launch_dsv41_lossless_prefill_multirow_q6k(q, w0, x, y0, M, f.N, f.K), "pub q6 multi");
+            require(q6::try_launch_dsv41_lossless_prefill_multirow_q6k(q, w0, x, y0, M, f.N, f.K, plan), "pub q6 multi");
         else if (f.fam == q6::pf::woa)
-            require(q6::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, w0, x, y0, M), "pub q6 woa");
+            require(q6::try_launch_dsv41_lossless_prefill_strided_woa_q6k(q, w0, x, y0, M, plan), "pub q6 woa");
         else
-            require(q6::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, w0, w1, x, y0, y1, M), "pub q6 qkv");
+            require(q6::try_launch_dsv41_lossless_prefill_dual_qkv_q6k(q, w0, w1, x, y0, y1, M, plan), "pub q6 qkv");
     } else {
         if (f.fam == q5::pf::multi)
-            require(q5::try_launch_dsv41_lossless_prefill_multirow_q5k(q, w0, x, y0, M, f.N, f.K), "pub q5 multi");
+            require(q5::try_launch_dsv41_lossless_prefill_multirow_q5k(q, w0, x, y0, M, f.N, f.K, plan), "pub q5 multi");
         else
-            require(shx::try_launch_dsv41_lossless_prefill_dual_shexp_q5k(q, w0, w1, x, y0, 10.0f, M, 2304, 5120),
+            require(shx::try_launch_dsv41_lossless_prefill_dual_shexp_q5k(q, w0, w1, x, y0, 10.0f, M, 2304, 5120, plan),
                     "pub q5 shexp");
     }
 }

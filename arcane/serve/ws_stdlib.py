@@ -220,6 +220,10 @@ class WebSocket:
         sock.setblocking(False)
         with suppress(OSError):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # WinSock shutdown() does not reliably wake another thread's select().
+        # Each end sees EOF when its peer shuts down writing. Wake the reader
+        # on stop(), both waiters on abort, and keep descriptors until joined.
+        self._wake = socket.socketpair() if os.name == "nt" else None
         self._writer = threading.Thread(target=self._write_loop, name="ws-writer", daemon=True)
         self._writer.start()
         self._stop_event = stop_event
@@ -301,6 +305,8 @@ class WebSocket:
     def _write_loop(self) -> None:
         with selectors.DefaultSelector() as sel:
             sel.register(self._sock, selectors.EVENT_WRITE)
+            if self._wake:
+                sel.register(self._wake[1], selectors.EVENT_READ)
             while True:
                 with self._cond:
                     if self._sending is not None:  # written; when the connection is lost instead, drain() sees that
@@ -327,6 +333,8 @@ class WebSocket:
                     except BlockingIOError:
                         if not sel.select(self.send_timeout):
                             return self._abort(1008, "slow reader")
+                        if self._wake and self._dead:
+                            return
                     except OSError:
                         return self._abort(1006, "connection lost")
                 if last:
@@ -347,6 +355,8 @@ class WebSocket:
             if self._sock.fileno() < 0:
                 raise self._closed()
             sel.register(self._sock, selectors.EVENT_READ)
+            if self._wake:
+                sel.register(self._wake[0], selectors.EVENT_READ)
             while True:
                 if self._stopped or self._peer_done.is_set():
                     raise self._closed()
@@ -373,6 +383,8 @@ class WebSocket:
     def _fill(self, sel: selectors.BaseSelector, deadline: float | None) -> None:
         if not sel.select(None if deadline is None else max(0.0, deadline - time.monotonic())):
             raise TimeoutError("no websocket message")
+        if self._wake and (self._stopped or self._dead):
+            raise self._closed()
         try:
             data = self._sock.recv(65536)
         except BlockingIOError:
@@ -418,6 +430,9 @@ class WebSocket:
         """start_close(), and also end a blocked recv() now instead of at the peer's Close. Does not block."""
         self.start_close(code, reason)
         self._stopped = True
+        if self._wake:
+            with suppress(OSError):
+                self._wake[1].shutdown(socket.SHUT_WR)
         with suppress(OSError):
             self._sock.shutdown(socket.SHUT_RD)
 
@@ -430,6 +445,10 @@ class WebSocket:
             self._dead = True
             self._out.clear()
             self._cond.notify_all()
+        if self._wake:
+            for wake in self._wake:
+                with suppress(OSError):
+                    wake.shutdown(socket.SHUT_WR)
         with suppress(OSError):
             self._sock.shutdown(socket.SHUT_RDWR)
 
@@ -456,6 +475,9 @@ class WebSocket:
             self._stop_event.remove_callback(self.stop)
         with self._read_lock:
             self._sock.close()
+            if self._wake:
+                for wake in self._wake:
+                    wake.close()
 
     def __enter__(self) -> WebSocket:
         return self

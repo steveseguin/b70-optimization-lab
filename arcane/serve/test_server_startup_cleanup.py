@@ -1,13 +1,17 @@
 """Exercise startup cleanup via the CLI with a fake replica and real bind."""
 import contextlib
 import errno
+import http.client
 import io
+import json
+import os
 import signal
 import socket
 import subprocess
 import sys
 import textwrap
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,7 +61,11 @@ class ServerStartupCleanupTests(unittest.TestCase):
             with patch.object(server, "TokHelper", return_value=self.tok):
                 with self.assertRaises(OSError) as failure:
                     self.run_main(listener.getsockname()[1], "--tokhelper", str(helper))
-            self.assertEqual(failure.exception.errno, errno.EADDRINUSE)
+            if os.name == "nt":
+                # WinSock may report WSAEACCES for an exclusively bound port.
+                self.assertIn(failure.exception.winerror, (10013, 10048))
+            else:
+                self.assertEqual(failure.exception.errno, errno.EADDRINUSE)
         self.pool.close.assert_called_once_with()
         self.tok.close.assert_called_once_with()
 
@@ -113,8 +121,9 @@ class ServerStartupCleanupTests(unittest.TestCase):
 
 
 class ServerStartupProcessTests(unittest.TestCase):
-    def test_cli_sends_shutdown_to_stdio_worker_when_port_is_occupied(self):
-        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+    @contextlib.contextmanager
+    def cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
             helper = Path(tmp) / "fake-engine"
             receipt = Path(tmp) / "shutdown"
             helper.write_text("#!"+sys.executable+"\n"+textwrap.dedent(f"""
@@ -131,17 +140,94 @@ class ServerStartupProcessTests(unittest.TestCase):
                         break
             """))
             helper.chmod(0o700)
+            if os.name == "nt":
+                # CreateProcess cannot execute a Python shebang directly.
+                helper = helper.with_suffix(".cmd")
+                helper.write_text(f'@"{sys.executable}" -u "%~dp0fake-engine"\n')
+            yield [sys.executable, str(Path(server.__file__).resolve()),
+                   "--engine-bin", str(helper), "--model", "fixture.gguf",
+                   "--host", "127.0.0.1"], receipt
+
+    def test_cli_sends_shutdown_to_stdio_worker_when_port_is_occupied(self):
+        with self.cli() as (cmd, receipt), socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
-            result = subprocess.run([
-                sys.executable, str(Path(server.__file__).resolve()),
-                "--engine-bin", str(helper), "--model", "fixture.gguf",
-                "--host", "127.0.0.1", "--port", str(listener.getsockname()[1]),
-            ], capture_output=True, text=True, timeout=10)
+            result = subprocess.run([*cmd, "--port", str(listener.getsockname()[1])],
+                                    capture_output=True, text=True, timeout=10)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn(f"[Errno {errno.EADDRINUSE}]", result.stderr)
+            if os.name == "nt":
+                self.assertRegex(result.stderr, r"\[WinError (?:10013|10048)\]")
+            else:
+                self.assertIn(f"[Errno {errno.EADDRINUSE}]", result.stderr)
             self.assertTrue(receipt.is_file(), "worker did not receive its normal Q shutdown")
             self.assertEqual(receipt.read_text(), "Q")
+
+    @unittest.skipUnless(os.name == "nt", "native Windows physical memory")
+    def test_windows_studio_admission_checks_physical_memory_before_spawn(self):
+        self.assertGreater(server._windows_mem_available_mib(), 0)
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "studio.json"
+            config.write_text(json.dumps({"version": 1, "models": [{
+                "id": "fixture", "model_path": "fixture.gguf", "pin": True,
+                "host_ram_est_mib": 64, "vram_est_mib": 64,
+            }]}))
+            err = io.StringIO()
+            with (patch.dict(os.environ, ARCANE_STUDIO_TOKEN="fixture-studio-token"),
+                  patch.object(server, "_windows_mem_available_mib", return_value=1) as available,
+                  patch.object(server, "_studio_engine_options"),
+                  patch.object(server, "_studio_spawn_fn") as make_spawn,
+                  contextlib.redirect_stderr(err)):
+                rc = server.main(["--engine-bin", "fixture", "--studio-config", str(config)])
+            self.assertEqual(rc, 1)
+            self.assertIn("host RAM", err.getvalue())
+            available.assert_called()
+            make_spawn.return_value.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows console process groups")
+    def test_windows_console_break_runs_normal_shutdown_after_browser_preflight(self):
+        import ctypes
+        if not ctypes.windll.kernel32.GetConsoleCP():
+            self.skipTest("CTRL_BREAK_EVENT requires a shared console")
+        origin = "https://socialstream.ninja"
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        with self.cli() as (cmd, receipt):
+            cmd += ["--port", str(port), "--cors-origins", origin, "--allow-private-network"]
+            with subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True,
+                                  creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as child:
+                try:
+                    deadline = time.monotonic() + 8
+                    while True:
+                        try:
+                            with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+                                break
+                        except OSError:
+                            if child.poll() is not None:
+                                self.fail(child.stderr.read())
+                            if time.monotonic() >= deadline:
+                                self.fail("listener startup timed out")
+                            time.sleep(0.03)
+                    for site in (origin, "https://example.org"):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                        with contextlib.closing(conn):
+                            conn.request("OPTIONS", "/v1/chat/completions", headers={
+                                "Origin": site, "Access-Control-Request-Method": "POST",
+                                "Access-Control-Request-Private-Network": "true",
+                            })
+                            response = conn.getresponse()
+                            self.assertEqual(response.status, 204)
+                            self.assertEqual(response.getheader("Access-Control-Allow-Origin"),
+                                             origin if site == origin else None)
+                            self.assertEqual(response.getheader("Access-Control-Allow-Private-Network"),
+                                             "true" if site == origin else None)
+                    child.send_signal(signal.CTRL_BREAK_EVENT)
+                    self.assertEqual(child.wait(timeout=5), 0, "gateway did not handle Ctrl+Break")
+                    self.assertEqual(receipt.read_text(), "Q")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=5)
 
 
 class EngineHandshakeProcessTests(unittest.TestCase):
@@ -161,8 +247,10 @@ class EngineHandshakeProcessTests(unittest.TestCase):
             )
             helper.chmod(0o700)
 
-            def launch(*args, **kwargs):
-                child = original_popen(*args, **kwargs)
+            def launch(command, **kwargs):
+                if os.name == "nt":
+                    command = [sys.executable, "-u", *command]
+                child = original_popen(command, **kwargs)
                 children.append(child)
                 if shorten_waits:
                     wait = child.wait
@@ -223,7 +311,8 @@ class EngineHandshakeProcessTests(unittest.TestCase):
         with self.launch_fixture(body, shorten_waits=True) as (helper, receipt, children):
             with self.assertRaisesRegex(ValueError, "bogus"):
                 self.worker(helper)
-            self.assert_closed_and_reaped(children[0], -signal.SIGKILL)
+            # Windows terminate() uses TerminateProcess(..., 1), not SIGTERM.
+            self.assert_closed_and_reaped(children[0], 1 if os.name == "nt" else -signal.SIGKILL)
             self.assertEqual(receipt.read_text(), "Q")
 
     def test_interrupted_read_closes_worker_and_preserves_exception(self):

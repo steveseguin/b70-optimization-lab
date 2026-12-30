@@ -2097,6 +2097,125 @@ class DeepSeek41Graph final : public ModelGraph {
         double shexp_s = 0, ep_moe_s = 0, head_s = 0;
     } bp_;
 
+    // B70_PROF=1: one line per phase at shutdown, from four sets of scalars. A ProfAccum per rank would keep thousands of
+    // live events on a 15 GiB host, so a step holds at most two barrier events per rank and drops them before it returns.
+    // wall / engram / ep: host time between a step's entry and its last queue drain (token readback, verify commit and
+    //   sampling are outside). ep_*: host time in the communicator's calls, which can overlap device work.
+    // dev: the longest [first barrier start, last barrier end] over the ranks, which run in parallel and whose clocks are
+    //   not comparable. It is elapsed time on that card's queue, idle gaps and waits for peers included, not busy time.
+    struct DevSpanStats {
+        uint64_t steps, incomplete_steps;    // incomplete: a rank without a valid span, so the step is not in dev_ms_sum
+        double wall_ms, dev_ms_sum, engram_ms;
+        double ep_ms[4];                     // embd_handoff, owner_state, mirror, exchange
+    };
+    const bool dev_prof_ = b70_prof_enabled();
+    DevSpanStats dev_prefill_{}, dev_decode_{}, dev_verify_{}, dev_draft_{};
+    bool prof_prefill_ = false;   // prompt rows are being fed: a one-row chunk is prefill too (profiler only)
+    struct ProfPrefillScope {
+        bool& flag;
+        const bool prev;
+        explicit ProfPrefillScope(bool& f) : flag(f), prev(std::exchange(f, true)) {}
+        ~ProfPrefillScope() { flag = prev; }
+        ProfPrefillScope(const ProfPrefillScope&) = delete;
+        ProfPrefillScope& operator=(const ProfPrefillScope&) = delete;
+    };
+
+    // One profiled step: submit_end(), then the caller drains every rank queue with wait_and_throw(), then stop(), then
+    // commit(). Constructed only when dev_prof_ is set; a step that throws before commit() is not counted.
+    struct DevSpanStep {
+        using RankEvents = std::array<std::optional<sycl::event>, dsv41_graph_detail::kMaxRanks>;
+        DeepSeek41Graph& g;
+        DevSpanStats& out;
+        RankEvents first, last;
+        std::array<double, 4> ep0;
+        uint64_t engram0;
+        double t0;
+        DevSpanStats step{};
+
+        DevSpanStep(DeepSeek41Graph& graph, DevSpanStats& stats)
+            : g(graph), out(stats), ep0(ep_seconds()), engram0(engram_ns()), t0(now_s()) { mark(first); }
+        DevSpanStep(const DevSpanStep&) = delete;
+        DevSpanStep& operator=(const DevSpanStep&) = delete;
+
+        uint64_t engram_ns() const noexcept { return g.engram_wait_ns[0] + g.engram_wait_ns[1]; }
+        std::array<double, 4> ep_seconds() const {
+            std::array<double, 4> v{};
+            for (int p = 0; p < 4; ++p) {
+                if (g.ep_comm) v[size_t(p)] = g.ep_comm->stats(p).seconds;
+                else if (g.epn_comm_) v[size_t(p)] = g.epn_comm_->stats(p).seconds;
+            }
+            return v;
+        }
+        // A barrier on every rank queue that can time one. A failed submission is a device error and propagates.
+        void mark(RankEvents& ev) {
+            for (size_t r = 0; r < g.devs.size(); ++r) {
+                auto& q = g.devs[r].q;
+                if (q.has_property<sycl::property::queue::enable_profiling>()) ev.at(r) = q.ext_oneapi_submit_barrier();
+            }
+        }
+        void submit_end() { mark(last); }
+        // Host readings, taken as soon as the queues are drained: the timestamp queries in commit() are not step time.
+        void stop() {
+            step.wall_ms = (now_s() - t0) * 1e3;
+            step.engram_ms = double(engram_ns() - engram0) * 1e-6;
+            const auto ep1 = ep_seconds();
+            for (size_t p = 0; p < 4; ++p) step.ep_ms[p] = (ep1[p] - ep0[p]) * 1e3;
+        }
+        // The span of rank r in ms, or -1 without valid timestamps. Its queue has completed: only the query may fail.
+        double rank_ms(size_t r) const noexcept {
+            if (!first[r] || !last[r]) return -1.0;
+            try {
+                namespace ep = sycl::info::event_profiling;
+                const uint64_t a = first[r]->get_profiling_info<ep::command_start>();
+                const uint64_t b = last[r]->get_profiling_info<ep::command_end>();
+                return b >= a ? double(b - a) * 1e-6 : -1.0;
+            } catch (...) { return -1.0; }
+        }
+        // The slowest rank counts only when every rank has a span: the missing one could be the slowest.
+        void commit() {
+            bool complete = !g.devs.empty();
+            for (size_t r = 0; r < g.devs.size(); ++r) {
+                const double ms = rank_ms(r);
+                complete = complete && ms >= 0.0;
+                step.dev_ms_sum = std::max(step.dev_ms_sum, ms);
+            }
+            ++out.steps;
+            if (complete) out.dev_ms_sum += step.dev_ms_sum;
+            else ++out.incomplete_steps;
+            out.wall_ms += step.wall_ms;
+            out.engram_ms += step.engram_ms;
+            for (size_t p = 0; p < 4; ++p) out.ep_ms[p] += step.ep_ms[p];
+        }
+    };
+
+    // Rows of a wide step belong to different sequences, one each: decode, whatever their number. Otherwise several rows
+    // are a prompt chunk, and one row is decode unless prof_prefill_ marks it as a prompt's.
+    DevSpanStats& dev_stats_for(int M, bool verify) noexcept {
+        if (verify) return dev_verify_;
+        return !wide_step_active_ && (M > 1 || prof_prefill_) ? dev_prefill_ : dev_decode_;
+    }
+
+    void print_dev_spans() const noexcept {
+        if (!dev_prof_) return;
+        const auto line = [](const char* phase, const DevSpanStats& s) {
+            if (!s.steps) return;
+            const double n = double(s.steps);
+            const double e0 = s.ep_ms[0] / n, e1 = s.ep_ms[1] / n, e2 = s.ep_ms[2] / n, e3 = s.ep_ms[3] / n;
+            const uint64_t timed = s.steps - s.incomplete_steps;
+            // dev_ms_step: slowest rank's elapsed queue span, mean over the complete steps ("nan" if none), not a sum.
+            std::fprintf(stderr, "[B70_PROF:dsv41_%s] steps=%llu incomplete_steps=%llu wall_ms_step=%.3f dev_ms_step=%.3f "
+                         "engram_ms_step=%.3f ep_collective_ms_step=%.3f embd_ms_step=%.3f owner_ms_step=%.3f "
+                         "mirror_ms_step=%.3f exchange_ms_step=%.3f\n", phase, (unsigned long long)s.steps,
+                         (unsigned long long)s.incomplete_steps, s.wall_ms / n,
+                         timed ? s.dev_ms_sum / double(timed) : std::numeric_limits<double>::quiet_NaN(),
+                         s.engram_ms / n, e0 + e1 + e2 + e3, e0, e1, e2, e3);
+        };
+        line("prefill", dev_prefill_);
+        line("decode", dev_decode_);
+        line("verify", dev_verify_);
+        line("draft", dev_draft_);
+    }
+
     void profile_end(sycl::queue& q, double& bucket) {
         if (!block_profile_) return;
         q.wait_and_throw();
@@ -4750,6 +4869,7 @@ public:
 
     ~DeepSeek41Graph() override {
         print_block_profile();
+        print_dev_spans();
         if (serial_trace_ && std::fclose(serial_trace_.release()) != 0)
             std::fprintf(stderr, "[DeepSeek41] ERROR: failed to flush serial trace\n");
         if (route_trace_ && std::fclose(route_trace_.release()) != 0)
@@ -9208,6 +9328,8 @@ private:
             last_k_blk = 0;
             last_commit20 = {};
             if (block_profile_) bp_.last = now_s();
+            std::optional<DevSpanStep> dev_step;
+            if (dev_prof_) [[unlikely]] dev_step.emplace(*this, dev_stats_for(M, verify));
             struct LookaheadScope {
                 bool& ready;
                 ~LookaheadScope() { ready = false; }
@@ -9255,8 +9377,11 @@ private:
             if (head_rows) head(M, head_rows);
             if (!verify && tap_rows_ > 0)
                 dspark->inject_taps(taps[0], taps[1], taps[2], pos0 + tap_first_, tap_rows_);
+            if (dev_step) dev_step->submit_end();
             for (auto& d : devs) d.q.wait_and_throw();
+            if (dev_step) dev_step->stop();
             if (ep_comm) ep_comm->on_all_queues_synced_check_health();
+            if (dev_step) dev_step->commit();
             if (serial_trace_) record_serial_rows(pos0, M, head_rows, verify);
             if (block_profile_) {
                 ++bp_.forward_calls;
@@ -9410,6 +9535,8 @@ public:
             dsv41_engram::DraftPrefetch prefetch;
             if (from_dspark && engram_reader && engram_hist)
                 overlap_row0 = prefetch.start(*engram_reader, *engram_hist, cur_tok, draft_overlap_engram_rows_);
+            std::optional<DevSpanStep> dev_step;
+            if (dev_prof_ && from_dspark) [[unlikely]] dev_step.emplace(*this, dev_draft_);
             if (from_dspark && ddtree_ && !json_active()) {
                 // Wave-22E: the spine keeps up to cap drafts; siblings fill the tree up to kVerifyMax nodes (an
                 // explicit B70_DSV41_DSPARK_VERIFY_CAP keeps Wave-22D's cap). Accepted tokens stay <= cap + 1.
@@ -9429,6 +9556,12 @@ public:
             } else if (from_dspark) {
                 nd = dspark->draft_block(cur_tok, cap, cur_pos, batch.data() + 1);
                 nd = dsv41_verify_width::limit_proposals(nd, dspark_verify_cap_);
+            }
+            if (dev_step) {
+                dev_step->submit_end();
+                for (auto& d : devs) d.q.wait_and_throw();   // the drafter drains only some of them
+                dev_step->stop();
+                dev_step->commit();
             }
         } catch (...) {
             // The drafter writes no ring and the target state is untouched: drain queues and clear any
@@ -9811,6 +9944,7 @@ public:
             row_cone, pos0 != 0 && slot_cone_dirty_[slot], slot_cone_end_[slot]);
 
         SlotGuard guard(*this, slot);
+        const ProfPrefillScope prof_scope(prof_prefill_);
         if (pos0 == 0) {
             if (dsv41_should_clear_slot_lcp_on_pos0(slot_lcp_armed_[slot], slot_lcp_saved_[slot]))
                 clear_slot_lcp(slot);
@@ -9959,6 +10093,7 @@ public:
     }
 
     void set_prefill_future_tokens(int n_future_tokens) override { prefill_future_tokens_ = std::max(0, n_future_tokens); }
+    void set_prof_prefill(bool on) noexcept override { prof_prefill_ = on; }
     int mtp_draft_count() const override { return dspark ? dspark_k_ : lookup_draft_k_; }
     const char* spec_kind() const override { return dspark ? "dspark" : (lookup_draft_k_ ? "lookup" : "none"); }
     bool supports_wide_batch() const override { return true; }
@@ -10122,6 +10257,7 @@ public:
                              bool compute_final_logits) {
         int32_t last_tok = -1;
         if (span_end <= span_begin) return last_tok;
+        const ProfPrefillScope prof_scope(prof_prefill_);
         const auto chunks = dsv41_speed_cone::build_causal_cone_chunks(
             int(span_end - span_begin), int(width), causal_cone_prefill_ && use_cone_ramp256());
         for (size_t idx = 0; idx < chunks.size(); ++idx) {

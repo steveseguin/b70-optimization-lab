@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -613,6 +614,282 @@ class ResidencyBudgetEvictionTests(unittest.TestCase):
         for other in ("m-pinned", "m-busy", "m-notimeout"):
             self.assertEqual(entries[other].state, "ready")
             self.assertFalse(spawn.pool_for(other).closed)
+
+
+class _ResidualVramPool(FakePool):
+    """Park-capable fake pool whose parked worker keeps residual VRAM until process exit."""
+
+    def __init__(self, spec: res.ModelSpec, vram_used: dict[str, int], residual_mib: int,
+                 *, close_error: Exception | None = None):
+        super().__init__(spec.id, ctx=spec.ctx)
+        self.spec = spec
+        self.vram_used = vram_used
+        self.residual_mib = residual_mib
+        self.close_error = close_error
+        self.held_vram = spec.vram_est_mib
+        self.parked = False
+        self.park_calls = 0
+        self.unpark_calls = 0
+        vram_used[spec.card] = vram_used.get(spec.card, 0) + self.held_vram
+
+    def supports_park(self) -> bool:
+        return True
+
+    def park(self, timeout_s: float = 30.0):
+        self.park_calls += 1
+        freed = self.held_vram - self.residual_mib
+        self.held_vram = self.residual_mib
+        self.vram_used[self.spec.card] -= freed
+        self.parked = True
+        return self.spec.effective_host_ram_mib() * 1024 * 1024, 1.0
+
+    def unpark(self, timeout_s: float = 30.0) -> float:
+        self.unpark_calls += 1
+        self.vram_used[self.spec.card] += self.spec.vram_est_mib - self.held_vram
+        self.held_vram = self.spec.vram_est_mib
+        self.parked = False
+        return 1.0
+
+    def close(self) -> None:
+        if self.close_error is not None and not self.closed:
+            self.close_calls += 1
+            raise self.close_error
+        if not self.closed:
+            self.vram_used[self.spec.card] -= self.held_vram
+            self.held_vram = 0
+        super().close()
+
+
+class ResidencyParkedVramReclaimTests(unittest.TestCase):
+    """Issue #770: reclaim idle parked processes holding residual VRAM on the constrained card."""
+
+    CARD_TOTAL = 32768
+
+    def _budget(self, **kw) -> res.BudgetConfig:
+        base = dict(
+            card_total_mib=self.CARD_TOTAL,
+            vram_reserve_mib=0,
+            second_process_margin_mib=0,
+            mem_available_floor_mib=1024,
+            warm_ram_budget_mib=16384,
+            max_concurrent_loads=1,
+        )
+        base.update(kw)
+        return res.BudgetConfig(**base)
+
+    def _harness(self, specs, budget=None, residuals=None, close_errors=None):
+        budget = budget or self._budget()
+        residuals = residuals or {}
+        close_errors = close_errors or {}
+        vram_used: dict[str, int] = {}
+        pools: dict[str, list[_ResidualVramPool]] = {s.id: [] for s in specs}
+        spawned: list[str] = []
+        free_at_spawn: dict[str, int] = {}
+
+        card_total = budget.card_total_mib
+
+        def spawn(spec):
+            spawned.append(spec.id)
+            free_at_spawn[spec.id] = card_total - vram_used.get(spec.card, 0)
+            pool = _ResidualVramPool(spec, vram_used, residuals.get(spec.id, 0),
+                                     close_error=close_errors.get(spec.id))
+            pools[spec.id].append(pool)
+            return {"pool": pool, "measured_vram_mib": spec.vram_est_mib}
+
+        reg = make_registry(
+            list(specs), spawn, budget=budget,
+            vram_free_mib_fn=lambda card: card_total - vram_used.get(card, 0),
+        )
+        self.addCleanup(reg.close)
+        return reg, vram_used, pools, spawned, free_at_spawn
+
+    def _park_without_unload(self, reg, entry) -> None:
+        with reg._lock:
+            entry.state = "draining"
+        reg._maybe_park(entry)
+        self.assertEqual(entry.state, "parked")
+
+    def test_h1b_ready_parked_exit_frees_residual_vram_for_incoming_model(self):
+        # P (16 GiB) parks when Q (20 GiB) arrives, but P's live worker keeps 12 GiB of BO-cache VRAM.
+        # Q (pinned) fills the rest. Loading R (12 GiB) only fits after P's parked process exits.
+        specs = [
+            make_spec("p", card="0", vram_est_mib=16000, host_ram_est_mib=2048),
+            make_spec("q", card="0", vram_est_mib=20000, host_ram_est_mib=2048, pin=True),
+            make_spec("r", card="0", vram_est_mib=12000, host_ram_est_mib=2048),
+        ]
+        reg, vram_used, pools, spawned, free_at_spawn = self._harness(specs, residuals={"p": 12000})
+
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        pool_p = pools["p"][0]
+        self.assertEqual(ep.state, "ready")
+
+        eq = reg.ensure_loaded(reg.resolve("q"))
+        pool_q = pools["q"][0]
+        self.assertEqual(eq.state, "ready")
+        self.assertEqual(ep.state, "parked")
+        self.assertEqual(pool_p.park_calls, 1)
+        self.assertFalse(pool_p.closed)
+
+        er = reg.ensure_loaded(reg.resolve("r"))
+        self.assertEqual(er.state, "ready")
+        self.assertEqual(ep.state, "cold")
+        self.assertIsNone(ep.pool)
+        self.assertTrue(pool_p.closed)
+        self.assertEqual(pool_p.close_calls, 1)
+        self.assertEqual(pool_p.park_calls, 1)  # Never re-parked after reclaiming it.
+        self.assertEqual(pool_p.unpark_calls, 0)
+        self.assertEqual(eq.state, "ready")
+        self.assertFalse(pool_q.closed)  # Healthy pinned ready model untouched.
+        self.assertEqual(spawned, ["p", "q", "r"])
+        self.assertGreaterEqual(free_at_spawn["r"], 12000)  # VRAM rechecked free before spawn.
+        self.assertEqual(vram_used["0"], 20000 + 12000)
+
+    def test_idle_parked_reclaimed_before_evicting_healthy_ready_model(self):
+        # P is already parked (holding 4 GiB residual). S is a healthy unpinned ready LRU/MRU candidate.
+        # R fits once P's 4 GiB residual is reclaimed, so S must not be evicted or parked.
+        budget = self._budget(card_total_mib=40000)
+        specs = [
+            make_spec("p", card="0", vram_est_mib=16000, host_ram_est_mib=2048),
+            make_spec("s", card="0", vram_est_mib=16000, host_ram_est_mib=2048),
+            make_spec("r", card="0", vram_est_mib=24000, host_ram_est_mib=2048),
+        ]
+        reg, vram_used, pools, spawned, _ = self._harness(specs, budget=budget, residuals={"p": 4000})
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        es = reg.ensure_loaded(reg.resolve("s"))
+        self.assertEqual((ep.state, es.state), ("ready", "ready"))
+        pool_p, pool_s = pools["p"][0], pools["s"][0]
+        self._park_without_unload(reg, ep)
+        self.assertEqual(pool_p.park_calls, 1)
+        # Sanity: _claim_victim alone would pick healthy ready S if P were not reclaimed first.
+        victim = reg._claim_victim(reg.resolve("r"), "0")
+        self.assertIs(victim, es)
+        with reg._lock:
+            es.state = "ready"
+
+        er = reg.ensure_loaded(reg.resolve("r"))
+        self.assertEqual(er.state, "ready")
+        self.assertEqual(ep.state, "cold")
+        self.assertTrue(pool_p.closed)
+        self.assertEqual(pool_p.park_calls, 1)
+        self.assertEqual(es.state, "ready")
+        self.assertFalse(pool_s.closed)
+        self.assertEqual(pool_s.park_calls, 0)
+        self.assertEqual(spawned, ["p", "s", "r"])
+
+    def test_parked_retained_when_vram_already_sufficient(self):
+        budget = self._budget(card_total_mib=40000)
+        specs = [
+            make_spec("p", card="0", vram_est_mib=16000, host_ram_est_mib=2048),
+            make_spec("m", card="0", vram_est_mib=8000, host_ram_est_mib=2048),
+        ]
+        reg, vram_used, pools, spawned, _ = self._harness(specs, budget=budget, residuals={"p": 4000})
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        pool_p = pools["p"][0]
+        self._park_without_unload(reg, ep)
+        self.assertIsNone(reg._shortfall(reg.resolve("m")))
+
+        em = reg.ensure_loaded(reg.resolve("m"))
+        self.assertEqual(em.state, "ready")
+        self.assertEqual(ep.state, "parked")
+        self.assertFalse(pool_p.closed)
+        self.assertEqual(pool_p.close_calls, 0)
+        self.assertEqual(spawned, ["p", "m"])
+
+    def test_parked_vram_reclaim_negative_guards(self):
+        def assert_refused(reg, spawned, target_id):
+            with self.assertRaises(res.BudgetExceededError) as ctx:
+                reg.ensure_loaded(reg.resolve(target_id))
+            self.assertEqual(ctx.exception.reason, "insufficient_vram")
+            self.assertNotIn(target_id, spawned)
+            self.assertEqual(reg.resolve(target_id).state, "cold")
+
+        # 1) Parked model is pinned -> never reclaimed.
+        specs = [
+            make_spec("p", card="0", vram_est_mib=24000, host_ram_est_mib=2048, pin=True),
+            make_spec("r", card="0", vram_est_mib=12000, host_ram_est_mib=2048),
+        ]
+        reg, vram_used, pools, spawned, _ = self._harness(specs, residuals={"p": 24000})
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        self._park_without_unload(reg, ep)
+        pool_p = pools["p"][0]
+        assert_refused(reg, spawned, "r")
+        self.assertFalse(pool_p.closed)
+        self.assertEqual(pool_p.close_calls, 0)
+        self.assertEqual(ep.state, "parked")
+        self.assertIs(ep.pool, pool_p)
+
+        # 2) Parked model is busy -> never reclaimed.
+        specs = [
+            make_spec("p", card="0", vram_est_mib=24000, host_ram_est_mib=2048),
+            make_spec("r", card="0", vram_est_mib=12000, host_ram_est_mib=2048),
+        ]
+        reg, vram_used, pools, spawned, _ = self._harness(specs, residuals={"p": 24000})
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        self._park_without_unload(reg, ep)
+        pool_p = pools["p"][0]
+        ep.in_flight = 1
+        try:
+            assert_refused(reg, spawned, "r")
+            self.assertFalse(pool_p.closed)
+            self.assertEqual(pool_p.close_calls, 0)
+            self.assertEqual(ep.state, "parked")
+            self.assertIs(ep.pool, pool_p)
+        finally:
+            ep.in_flight = 0
+
+        # 3) Requested entry itself is parked and still pins its VRAM -> never closes itself to make room.
+        specs = [make_spec("p", card="0", vram_est_mib=24000, host_ram_est_mib=2048)]
+        reg, vram_used, pools, spawned, _ = self._harness(specs, residuals={"p": 24000})
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        self._park_without_unload(reg, ep)
+        pool_p = pools["p"][0]
+        with self.assertRaises(res.BudgetExceededError) as ctx:
+            reg.ensure_loaded(ep)
+        self.assertEqual(ctx.exception.reason, "insufficient_vram")
+        self.assertEqual(pool_p.close_calls, 0)
+        self.assertEqual(pool_p.unpark_calls, 0)
+        self.assertFalse(pool_p.closed)
+        self.assertEqual(ep.state, "parked")
+        self.assertIs(ep.pool, pool_p)
+
+        # 4) Eligible parked model sits on a different card -> never reclaimed for card 0's shortfall.
+        specs = [
+            make_spec("q0", card="0", vram_est_mib=30000, host_ram_est_mib=2048, pin=True),
+            make_spec("p1", card="1", vram_est_mib=24000, host_ram_est_mib=2048),
+            make_spec("r", card="0", vram_est_mib=12000, host_ram_est_mib=2048),
+        ]
+        reg, vram_used, pools, spawned, _ = self._harness(specs, residuals={"p1": 24000})
+        reg.ensure_loaded(reg.resolve("q0"))
+        ep1 = reg.ensure_loaded(reg.resolve("p1"))
+        self._park_without_unload(reg, ep1)
+        pool_p1 = pools["p1"][0]
+        assert_refused(reg, spawned, "r")
+        self.assertFalse(pool_p1.closed)
+        self.assertEqual(ep1.state, "parked")
+        self.assertEqual(reg.resolve("q0").state, "ready")
+        self.assertFalse(pools["q0"][0].closed)
+
+        # 5) Graceful close fails -> refusal with ownership retained, no launch while over budget.
+        specs = [
+            make_spec("p", card="0", vram_est_mib=24000, host_ram_est_mib=2048),
+            make_spec("r", card="0", vram_est_mib=12000, host_ram_est_mib=2048),
+        ]
+        boom = RuntimeError("close boom")
+        reg, vram_used, pools, spawned, _ = self._harness(
+            specs, residuals={"p": 24000}, close_errors={"p": boom})
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        self._park_without_unload(reg, ep)
+        pool_p = pools["p"][0]
+        with self.assertRaises(res.BudgetExceededError) as ctx:
+            reg.ensure_loaded(reg.resolve("r"))
+        self.assertEqual(ctx.exception.reason, "insufficient_vram")
+        self.assertNotIn("r", spawned)
+        self.assertEqual(reg.resolve("r").state, "cold")
+        self.assertEqual(ep.state, "error")
+        self.assertIs(ep.pool, pool_p)
+        self.assertIn("close boom", ep.error)
+        self.assertEqual(vram_used["0"], 24000)  # VRAM still held by failed-close engine.
+        pool_p.close_error = None  # Let cleanup release it once.
 
 
 class ResidencyAuditP1Tests(unittest.TestCase):
@@ -2189,6 +2466,348 @@ class HttpAuditRegressionTests(unittest.TestCase):
         self.assertEqual(hdrs.get("x-arcane-lane"), "translation")
 
         self.assertEqual(srv.spawn.specs, [], "invalid session ID request loaded a model")
+
+
+class XpuSmiVramProbeTests(unittest.TestCase):
+    """read_xpu_smi_vram_free_mib and default_vram_free_mib_fn (#770 P1)."""
+
+    def _probe(self, card="0", *, exe="/usr/bin/xpu-smi", stdout='{"memory_free_size_byte": 0}',
+               returncode=0, side_effect=None):
+        with mock.patch.object(res.shutil, "which", return_value=exe) as which_mock, \
+                mock.patch.object(res.subprocess, "run") as run_mock:
+            if side_effect is not None:
+                run_mock.side_effect = side_effect
+            else:
+                run_mock.return_value = SimpleNamespace(returncode=returncode, stdout=stdout)
+            result = res.read_xpu_smi_vram_free_mib(card)
+        return result, which_mock, run_mock
+
+    def test_int_and_string_bytes_floor_to_mib(self):
+        mib = 1024 * 1024
+        for raw in (12500 * mib + mib - 1, str(12500 * mib + mib - 1), 0, "0"):
+            with self.subTest(raw=raw):
+                result, _, run_mock = self._probe(
+                    " 0000:43:00.0 ", stdout=json.dumps({"memory_free_size_byte": raw})
+                )
+                self.assertEqual(result, 12500 if raw != 0 and raw != "0" else 0)
+                run_mock.assert_called_once_with(
+                    ["/usr/bin/xpu-smi", "discovery", "-d", "0000:43:00.0", "-j"],
+                    stdin=subprocess.DEVNULL, capture_output=True,
+                    encoding="utf-8", errors="replace", timeout=3.0, check=False,
+                )
+        result, _, _ = self._probe("0", stdout=json.dumps({"memory_free_size_byte": str(8704 * mib)}))
+        self.assertEqual(result, 8704)
+
+    def test_card_regex_accepts_and_rejects(self):
+        for good in ("0", "0000:43:00.0"):
+            result, _, run_mock = self._probe(good)
+            self.assertIsNotNone(result)
+            self.assertTrue(run_mock.called)
+        for bad in ("-d", "0;id", "abc", "", "0000:43:00", "0.0", "0 0", "0:1"):
+            with self.subTest(bad=bad):
+                result, _, run_mock = self._probe(bad)
+                self.assertIsNone(result)
+                run_mock.assert_not_called()
+
+    def test_missing_binary_and_process_failures_return_none(self):
+        result, _, run_mock = self._probe("0", exe=None)
+        self.assertIsNone(result)
+        run_mock.assert_not_called()
+
+        self.assertIsNone(self._probe("0", returncode=1, stdout='{"memory_free_size_byte": 999}')[0])
+        timeout = subprocess.TimeoutExpired(cmd=["xpu-smi"], timeout=3.0)
+        self.assertIsNone(self._probe("0", side_effect=timeout)[0])
+        self.assertIsNone(self._probe("0", side_effect=OSError("xpu-smi vanished"))[0])
+
+    def test_malformed_payloads_return_none(self):
+        for payload in (
+            "not json", "[1, 2]", '"str"', "null", "{}",
+            '{"memory_free_size_byte": -1}',
+            '{"memory_free_size_byte": "-5"}',
+            '{"memory_free_size_byte": true}',
+            '{"memory_free_size_byte": false}',
+            '{"memory_free_size_byte": 123.45}',
+            '{"memory_free_size_byte": "123.45"}',
+            '{"memory_free_size_byte": "١٢٣"}',
+            '{"memory_free_size_byte": "１２３"}',
+            '{"memory_free_size_byte": null}',
+        ):
+            with self.subTest(payload=payload):
+                self.assertIsNone(self._probe("0", stdout=payload)[0])
+
+    def test_default_vram_free_mib_fn_selection(self):
+        with mock.patch.object(res, "os", SimpleNamespace(name="posix")), \
+                mock.patch.object(res.shutil, "which", return_value="/usr/bin/xpu-smi") as which_mock:
+            self.assertIs(res.default_vram_free_mib_fn(), res.read_xpu_smi_vram_free_mib)
+            which_mock.assert_called_once_with("xpu-smi")
+        with mock.patch.object(res, "os", SimpleNamespace(name="posix")), \
+                mock.patch.object(res.shutil, "which", return_value=None):
+            self.assertIsNone(res.default_vram_free_mib_fn())
+        with mock.patch.object(res, "os", SimpleNamespace(name="nt")), \
+                mock.patch.object(res.shutil, "which", return_value="C:/xpu-smi.exe") as which_mock:
+            self.assertIsNone(res.default_vram_free_mib_fn())
+            which_mock.assert_not_called()
+
+
+class ResidencyVramProbeRound2Tests(unittest.TestCase):
+    """#770 Round-2: fail-closed live probe semantics and studio wiring."""
+
+    def _budget(self, **kw) -> res.BudgetConfig:
+        base = dict(
+            card_total_mib=32768,
+            vram_reserve_mib=1024,
+            second_process_margin_mib=512,
+            mem_available_floor_mib=1024,
+            warm_ram_budget_mib=32768,
+            max_concurrent_loads=1,
+        )
+        base.update(kw)
+        return res.BudgetConfig(**base)
+
+    def _pool_harness(self, specs, budget, residuals, vram_free_mib_fn):
+        vram_used: dict[str, int] = {}
+        pools: dict[str, list[_ResidualVramPool]] = {s.id: [] for s in specs}
+        spawned: list[str] = []
+        card_total = budget.card_total_mib
+
+        def spawn(spec):
+            spawned.append(spec.id)
+            pool = _ResidualVramPool(spec, vram_used, residuals.get(spec.id, 0))
+            pools[spec.id].append(pool)
+            return {"pool": pool, "measured_vram_mib": spec.vram_est_mib}
+
+        reg = make_registry(list(specs), spawn, budget=budget, vram_free_mib_fn=vram_free_mib_fn)
+        self.addCleanup(reg.close)
+        return reg, vram_used, pools, spawned
+
+    @staticmethod
+    def _park(reg, entry) -> None:
+        with reg._lock:
+            entry.state = "draining"
+        reg._maybe_park(entry)
+        assert entry.state == "parked"
+
+    def test_invalid_or_none_probe_falls_back_without_touching_parked(self):
+        budget = self._budget()
+        specs = [
+            make_spec("p", card="0", vram_est_mib=26000, host_ram_est_mib=512),
+            make_spec("m", card="0", vram_est_mib=24000, host_ram_est_mib=512),
+        ]
+        for bad in (None, -1, True, False, 1.5, "12345"):
+            with self.subTest(bad=bad):
+                reg, vram_used, pools, _ = self._pool_harness(
+                    specs, budget, {"p": 24000}, lambda card, b=bad: b
+                )
+                ep = reg.ensure_loaded(reg.resolve("p"))
+                pool_p = pools["p"][0]
+                self._park(reg, ep)
+                self.assertIsNone(reg._read_vram_free("0"))
+
+                # Real free VRAM is only 8768 MiB (24000 residual pinned by parked P), but estimated
+                # arithmetic ignores parked VRAM and finds 31744 MiB free: load by estimate, keep P parked.
+                em = reg.ensure_loaded(reg.resolve("m"))
+                self.assertEqual(em.state, "ready")
+                self.assertEqual(ep.state, "parked")
+                self.assertFalse(pool_p.closed)
+                self.assertIsNone(reg._shortfall(reg.resolve("m")))
+
+    def test_unmeasured_shortfall_refuses_futile_ready_evictions(self):
+        budget = self._budget()
+        specs = [
+            make_spec("s", card="0", vram_est_mib=8000, host_ram_est_mib=512),
+            make_spec("h", card="0", vram_est_mib=40000, host_ram_est_mib=512),
+        ]
+        for bad in (None, -1, True):
+            with self.subTest(bad=bad):
+                reg, _, pools, spawned = self._pool_harness(
+                    specs, budget, {}, lambda card, b=bad: b
+                )
+                es = reg.ensure_loaded(reg.resolve("s"))
+                eh = reg.resolve("h")
+                detail = reg._shortfall_detail(eh)
+                self.assertIsNotNone(detail)
+                self.assertEqual(detail[0], "insufficient_vram")
+                self.assertFalse(detail[3])
+                self.assertEqual(len(reg._shortfall(eh)), 3)
+                self.assertIsNone(reg._claim_victim(eh, "0", measured=False))
+                self.assertEqual(es.state, "ready")
+
+                with self.assertRaises(res.BudgetExceededError) as ctx:
+                    reg.ensure_loaded(eh)
+                self.assertEqual(ctx.exception.reason, "insufficient_vram")
+                self.assertNotIn("h", spawned)
+                self.assertEqual(es.state, "ready")
+                self.assertFalse(pools["s"][0].closed)
+
+    def test_post_reclaim_probe_goes_dark_fails_closed_without_spin(self):
+        budget = self._budget(vram_reserve_mib=768, second_process_margin_mib=0)
+        specs = [
+            make_spec("p", card="0", vram_est_mib=16000, host_ram_est_mib=512),
+            make_spec("q", card="0", vram_est_mib=14000, host_ram_est_mib=512, pin=True),
+            make_spec("r", card="0", vram_est_mib=12500, host_ram_est_mib=512),
+        ]
+        vram_used: dict[str, int] = {}
+        pools: dict[str, list[_ResidualVramPool]] = {s.id: [] for s in specs}
+        spawned: list[str] = []
+        probe_calls_after_close = [0]
+
+        def probe(card):
+            pool_p = pools["p"][0] if pools["p"] else None
+            if pool_p is not None and pool_p.closed:
+                probe_calls_after_close[0] += 1
+                return None
+            return budget.card_total_mib - vram_used.get(card, 0)
+
+        def spawn(spec):
+            spawned.append(spec.id)
+            pool = _ResidualVramPool(spec, vram_used, 6000 if spec.id == "p" else 0)
+            pools[spec.id].append(pool)
+            return {"pool": pool, "measured_vram_mib": spec.vram_est_mib}
+
+        reg = make_registry(list(specs), spawn, budget=budget, vram_free_mib_fn=probe)
+        self.addCleanup(reg.close)
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        self._park(reg, ep)
+        reg.ensure_loaded(reg.resolve("q"))
+        # Live free is 32768 - 20000 = 12768, minus 768 reserve = 12000 MiB for a 12500 MiB model.
+        self.assertEqual(budget.card_total_mib - vram_used["0"], 12768)
+
+        with mock.patch.object(res.time, "sleep", return_value=None) as sleep_mock:
+            start = time.monotonic()
+            with self.assertRaises(res.BudgetExceededError) as ctx:
+                reg.ensure_loaded(reg.resolve("r"))
+            elapsed = time.monotonic() - start
+
+        self.assertEqual(ctx.exception.reason, "insufficient_vram")
+        self.assertIn("cannot verify free VRAM", str(ctx.exception))
+        self.assertNotIn("r", spawned)
+        self.assertEqual(reg.resolve("r").state, "cold")
+        self.assertTrue(pools["p"][0].closed)
+        self.assertLess(elapsed, 0.25)
+        self.assertEqual(sleep_mock.call_count, 0)
+        self.assertLessEqual(probe_calls_after_close[0], 4)
+
+    def test_studio_registry_memory_kwargs_wiring_and_parked_reclaim(self):
+        server = _server_module()
+        sentinel_probe = lambda card: 12345
+
+        with mock.patch.object(res, "default_vram_free_mib_fn", return_value=sentinel_probe), \
+                mock.patch.object(server, "os", SimpleNamespace(name="posix")):
+            kwargs = server._studio_registry_memory_kwargs()
+        self.assertEqual(kwargs, {"vram_free_mib_fn": sentinel_probe})
+
+        with mock.patch.object(res, "default_vram_free_mib_fn", return_value=None), \
+                mock.patch.object(server, "os", SimpleNamespace(name="posix")):
+            self.assertEqual(server._studio_registry_memory_kwargs(), {})
+
+        with mock.patch.object(res, "default_vram_free_mib_fn", return_value=sentinel_probe) as default_mock, \
+                mock.patch.object(server, "os", SimpleNamespace(name="nt")):
+            win_kwargs = server._studio_registry_memory_kwargs()
+        self.assertEqual(win_kwargs, {"mem_available_mib_fn": server._windows_mem_available_mib})
+        default_mock.assert_not_called()
+
+        # End-to-end: pass the helper's real kwargs into ModelRegistry and confirm a measured shortfall
+        # reclaims a parked model's residual VRAM through the wired xpu-smi probe.
+        budget = self._budget(vram_reserve_mib=0, second_process_margin_mib=0,
+                              card_total_mib=32768, warm_ram_budget_mib=16384)
+        specs = [
+            make_spec("p", card="0", vram_est_mib=16000, host_ram_est_mib=2048),
+            make_spec("q", card="0", vram_est_mib=20000, host_ram_est_mib=2048, pin=True),
+            make_spec("r", card="0", vram_est_mib=12000, host_ram_est_mib=2048),
+        ]
+        vram_used: dict[str, int] = {}
+        pools: dict[str, list[_ResidualVramPool]] = {s.id: [] for s in specs}
+        probe_calls: list[str] = []
+
+        def wired_probe(card):
+            probe_calls.append(card)
+            return 32768 - vram_used.get(card, 0)
+
+        def spawn(spec):
+            pool = _ResidualVramPool(spec, vram_used, 6000 if spec.id == "p" else 0)
+            pools[spec.id].append(pool)
+            return {"pool": pool, "measured_vram_mib": spec.vram_est_mib}
+
+        with mock.patch.object(res, "default_vram_free_mib_fn", return_value=wired_probe), \
+                mock.patch.object(server, "os", SimpleNamespace(name="posix")):
+            mem_kwargs = server._studio_registry_memory_kwargs()
+        self.assertEqual(mem_kwargs["vram_free_mib_fn"], wired_probe)
+        # Fixed host RAM, as in make_registry: this test is about VRAM, and a small runner would fail the RAM check first.
+        reg = res.ModelRegistry(make_config(specs, budget=budget), spawn, mem_available_mib_fn=lambda: 200_000, **mem_kwargs)
+        self.addCleanup(reg.close)
+
+        ep = reg.ensure_loaded(reg.resolve("p"))
+        reg.ensure_loaded(reg.resolve("q"))
+        pool_p = pools["p"][0]
+        self.assertEqual(ep.state, "parked")
+        self.assertEqual(vram_used["0"], 20000 + 6000)
+
+        er = reg.ensure_loaded(reg.resolve("r"))
+        self.assertEqual(er.state, "ready")
+        self.assertTrue(pool_p.closed)
+        self.assertEqual(ep.state, "cold")
+        self.assertEqual(reg.resolve("q").state, "ready")
+        self.assertFalse(pools["q"][0].closed)
+        self.assertGreater(len(probe_calls), 0)
+
+    def test_post_ready_park_probe_goes_dark_fails_closed(self):
+        # Astra R2 P1: parking a ready victim that keeps 24000 MiB residual VRAM on a 32768 MiB card
+        # must pin the card in measured_reclaimed_cards so a probe dropping to None never admits
+        # another 24000 MiB model by estimate (48000 MiB simulated occupancy).
+        budget = self._budget(vram_reserve_mib=0, second_process_margin_mib=0,
+                              card_total_mib=32768, warm_ram_budget_mib=32768)
+        specs = [
+            make_spec("a", card="0", vram_est_mib=24000, host_ram_est_mib=512),
+            make_spec("b", card="0", vram_est_mib=24000, host_ram_est_mib=512),
+        ]
+        vram_used: dict[str, int] = {}
+        pools: dict[str, list[_ResidualVramPool]] = {s.id: [] for s in specs}
+        spawned: list[str] = []
+        probe_after_park = [0]
+
+        def probe(card):
+            if pools["a"] and pools["a"][0].park_calls > 0:
+                probe_after_park[0] += 1
+                return None
+            return budget.card_total_mib - vram_used.get(card, 0)
+
+        def spawn(spec):
+            spawned.append(spec.id)
+            pool = _ResidualVramPool(spec, vram_used, 24000 if spec.id == "a" else 0)
+            pools[spec.id].append(pool)
+            return {"pool": pool, "measured_vram_mib": spec.vram_est_mib}
+
+        reg = make_registry(list(specs), spawn, budget=budget, vram_free_mib_fn=probe)
+        self.addCleanup(reg.close)
+        ea = reg.ensure_loaded(reg.resolve("a"))
+        self.assertEqual(ea.state, "ready")
+
+        with mock.patch.object(res.time, "sleep", return_value=None) as sleep_mock:
+            with self.assertRaises(res.BudgetExceededError) as ctx:
+                reg.ensure_loaded(reg.resolve("b"))
+
+        self.assertEqual(ctx.exception.reason, "insufficient_vram")
+        self.assertIn("cannot verify free VRAM", str(ctx.exception))
+        self.assertNotIn("b", spawned)
+        self.assertEqual(reg.resolve("b").state, "cold")
+        self.assertEqual(ea.state, "parked")
+        self.assertEqual(vram_used["0"], 24000)
+        self.assertEqual(sleep_mock.call_count, 0)
+        self.assertEqual(probe_after_park[0], 1)
+
+    def test_xpu_smi_probe_rejects_oversized_digits_and_unicode_error(self):
+        huge_digits = json.dumps({"memory_free_size_byte": "9" * 5000})
+        with mock.patch.object(res.shutil, "which", return_value="/usr/bin/xpu-smi"):
+            with mock.patch.object(
+                res.subprocess, "run",
+                return_value=subprocess.CompletedProcess(["xpu-smi"], 0, huge_digits, ""),
+            ):
+                self.assertIsNone(res.read_xpu_smi_vram_free_mib("0"))
+            with mock.patch.object(
+                res.subprocess, "run",
+                side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"),
+            ):
+                self.assertIsNone(res.read_xpu_smi_vram_free_mib("0"))
 
 
 if __name__ == "__main__":

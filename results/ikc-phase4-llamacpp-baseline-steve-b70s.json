@@ -1,0 +1,192 @@
+{
+  "schema": "ikc.phase4.llamacpp_baseline.v1",
+  "host": "steve-b70s",
+  "gpu": "Intel(R) Arc(TM) Pro B70 Graphics (BMG G31, 0000:43:00.0, 32656 MiB)",
+  "llamacpp": {
+    "path": "/home/steve/src/llama.cpp-ikc-3e9bf4a132b4",
+    "tag": "b13808",
+    "commit": "3e9bf4a132b462e7400ad94fc9e012d27633d1df",
+    "build_sycl_size": "412M",
+    "build_vulkan_size": "399M"
+  },
+  "toolchain": {
+    "compiler": "icpx 2026.3.0 (2026.3.0.20261206)",
+    "level_zero_driver": "1.18.40734+11",
+    "mesa_vulkan": "Mesa 25.2.8-0ubuntu0.24.04.5"
+  },
+  "models": "opus=none kimi=none astra=none carbon=none",
+  "playbook": "no-change(external pinned llama.cpp b13808 baseline capture for Phase 3 Vulkan rival P and Phase 4 SYCL adapter; zero Arcane kernel edits)",
+  "gguf_sha256_readonly": {
+    "Qwen3-4B-Q4_K_M.gguf": "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a",
+    "Qwen3.5-9B-Q8_0.gguf": "809626574d0cb43d4becfa56169980da2bb448f2299270f7be443cb89d0a6ae4"
+  },
+  "settings": {
+    "ngl": 99,
+    "fa": 0,
+    "ctk": "f16",
+    "ctv": "f16",
+    "reps": 3,
+    "profiling": 0
+  },
+  "llama_bench": {
+    "vulkan_qwen3_4b_q4km": [
+      {
+        "n_prompt": 512,
+        "n_gen": 0,
+        "avg_ts": 803.722011,
+        "stddev_ts": 0.321461,
+        "avg_ns": 637036248,
+        "stddev_ns": 256055,
+        "samples_ts": [
+          803.756,
+          804.025,
+          803.385
+        ],
+        "samples_ns": [
+          637009387,
+          636795935,
+          637303423
+        ]
+      },
+      {
+        "n_prompt": 0,
+        "n_gen": 128,
+        "avg_ts": 69.993005,
+        "stddev_ts": 0.113156,
+        "avg_ns": 1828757375,
+        "stddev_ns": 2959730,
+        "samples_ts": [
+          70.0708,
+          70.045,
+          69.8632
+        ],
+        "samples_ns": [
+          1826723115,
+          1827396968,
+          1832152044
+        ]
+      }
+    ],
+    "sycl_qwen3_4b_q4km": [
+      {
+        "n_prompt": 512,
+        "n_gen": 0,
+        "avg_ts": 5050.191319,
+        "stddev_ts": 119.072985,
+        "avg_ns": 101420391,
+        "stddev_ns": 2423459,
+        "samples_ts": [
+          4913.09,
+          5109.75,
+          5127.74
+        ],
+        "samples_ns": [
+          104211391,
+          100200661,
+          99849121
+        ]
+      },
+      {
+        "n_prompt": 0,
+        "n_gen": 128,
+        "avg_ts": 105.090838,
+        "stddev_ts": 77.615409,
+        "avg_ns": 3327579590,
+        "stddev_ns": 4284554095,
+        "samples_ts": [
+          15.4684,
+          150.003,
+          149.801
+        ],
+        "samples_ns": [
+          8274956466,
+          853316720,
+          854465586
+        ]
+      }
+    ],
+    "sycl_qwen35_9b_q8_0": [
+      {
+        "n_prompt": 512,
+        "n_gen": 0,
+        "avg_ts": 3419.278534,
+        "stddev_ts": 15.970863,
+        "avg_ns": 149741374,
+        "stddev_ns": 701411,
+        "samples_ts": [
+          3400.84,
+          3428.21,
+          3428.78
+        ],
+        "samples_ns": [
+          150551045,
+          149348927,
+          149324151
+        ]
+      },
+      {
+        "n_prompt": 0,
+        "n_gen": 128,
+        "avg_ts": 63.047862,
+        "stddev_ts": 0.039207,
+        "avg_ns": 2030204166,
+        "stddev_ns": 1263798,
+        "samples_ts": [
+          63.0914,
+          63.0368,
+          63.0154
+        ],
+        "samples_ns": [
+          2028802001,
+          2030560904,
+          2031249595
+        ]
+      }
+    ]
+  },
+  "test_backend_ops": {
+    "rms_norm": {
+      "vulkan_passed": "121/121",
+      "vulkan_f32_4096x1_us": 3.87,
+      "vulkan_f32_4096x512_us": 14.37,
+      "vulkan_f32_4096x512_gbs": 1087.78,
+      "sycl_passed": "61/61",
+      "sycl_f32_4096x1_us": 3.69,
+      "sycl_f32_4096x512_us": 15.47,
+      "sycl_f32_4096x512_gbs": 1010.51
+    },
+    "mul_mat_q8_0_m4096_k14336": {
+      "vulkan_us": {
+        "n1": 386.06,
+        "n2": 394.07,
+        "n3": 384.66,
+        "n4": 396.92,
+        "n5": 466.71,
+        "n8": 513.32,
+        "n512": 5363.73
+      },
+      "vulkan_tflops": {
+        "n1": 0.304,
+        "n4": 1.18,
+        "n8": 1.83,
+        "n512": 11.21
+      },
+      "sycl_us": {
+        "n1": 106.15,
+        "n2": 112.78,
+        "n3": 111.9,
+        "n4": 112.59,
+        "n5": 116.51,
+        "n8": 116.78,
+        "n512": 984.55
+      },
+      "sycl_tflops": {
+        "n1": 1.11,
+        "n4": 4.17,
+        "n8": 8.05,
+        "n512": 61.07
+      }
+    }
+  },
+  "total_new_gpu_faults": 0
+}

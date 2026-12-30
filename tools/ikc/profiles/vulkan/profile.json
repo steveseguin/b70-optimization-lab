@@ -1,0 +1,35 @@
+{
+  "schema": "ikc.profile.v1",
+  "profile_id": "vulkan",
+  "status": "real-backend-b70",
+  "register_gates": false,
+  "description": "Vulkan compute backend profile with VK_KHR_pipeline_executable_properties statistics probe",
+  "backend_caps": {
+    "spill_bytes": false,
+    "spill_count": true,
+    "scratch_bytes": false,
+    "private_bytes": false
+  },
+  "spill_bytes": {"value": null, "status": "unsupported"},
+  "scratch_bytes": {"value": null, "status": "unsupported"},
+  "private_bytes": {"value": null, "status": "unsupported"},
+  "driver_statistics_observed": {
+    "extension": "VK_KHR_pipeline_executable_properties",
+    "format": "VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR",
+    "stat_names": [
+      "Instruction Count",
+      "SEND Count",
+      "Loop Count",
+      "Cycle Count",
+      "Spill Count",
+      "Fill Count",
+      "Scratch Memory Size",
+      "Max dispatch width",
+      "Max live registers",
+      "Workgroup Memory Size",
+      "Source hash",
+      "Non SSA regs after NIR"
+    ],
+    "spill_note": "Mesa ANV on BMG G31 exposes 'Spill Count' and 'Fill Count' (instruction counts), NOT spill bytes. spill_bytes stays null/unsupported; counts are never reported as bytes. spirv-val checks SPIR-V legality only and is never a spill probe."
+  }
+}

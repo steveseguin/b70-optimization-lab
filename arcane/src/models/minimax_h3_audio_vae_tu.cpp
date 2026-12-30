@@ -4,7 +4,7 @@
 // models/minimax_h3_audio_vae_tu.cpp — compiles the MiniMax-H3 FP32 audio VAE decoder (kernels, runner and load).
 // Independent of every other model TU.
 //
-// Kernels: 8 (limit: fewer than 16). Strict FP32, zero environment reads, no per-thread arrays (zero priv/tb/spills).
+// Kernels: 8 (limit: fewer than 16). Strict FP32, environment read: cached B70_PROF gate only, no per-thread arrays (zero priv/tb/spills).
 //   1. Conv1dKernel           dilated, padded, strided Conv1d (weights [C_out, C_in, k], optional bias)
 //   2. ConvTranspose1dKernel  strided, padded, output_padding ConvTranspose1d (weights [C_in, C_out, k], optional bias)
 //   3. UpSample1dKernel       anti-aliased Kaiser-sinc transposed depthwise upsampler (replicate pad folded into index math)
@@ -15,15 +15,58 @@
 //   8. LatentDenormKernel     x * std[c] + mean[c] (in-place safe)
 
 #include "minimax_h3_audio_vae.hpp"
+#include "minimax_h3_types.hpp"
 
 #ifndef B70_SHARED_HOST_ONLY
 
+#include <atomic>
+#include <cstdlib>
+#include <optional>
 #include <cstring>
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 namespace b70::minimax_h3 {
+
+namespace {
+
+bool h3_avae_prof_on() noexcept {
+    static const bool on = []() {
+        const char* v = std::getenv("B70_PROF");
+        if (!v || !*v) return false;
+        std::string s(v);
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return s == "1" || s == "true" || s == "yes" || s == "on";
+    }();
+    return on;
+}
+
+struct H3AvaeAccum {
+    std::atomic<uint64_t> decodes{0};
+    std::atomic<double> dev_total{0.0};
+};
+
+H3AvaeAccum& h3_avae_accum() {
+    static H3AvaeAccum a;
+    return a;
+}
+
+} // namespace
+
+void minimax_h3_audio_vae_dev_prof_add(double ms) {
+    if (!h3_avae_prof_on() || ms <= 0.0) return;
+    h3_avae_accum().dev_total.fetch_add(ms, std::memory_order_relaxed);
+    h3_avae_accum().decodes.fetch_add(1, std::memory_order_relaxed);
+}
+
+MinimaxH3AudioVaeDevProf minimax_h3_audio_vae_dev_prof_snapshot() {
+    H3AvaeAccum& a = h3_avae_accum();
+    MinimaxH3AudioVaeDevProf out;
+    out.decodes = a.decodes.load(std::memory_order_relaxed);
+    out.dev_ms_total = a.dev_total.load(std::memory_order_relaxed);
+    return out;
+}
 
 namespace {
 
@@ -648,6 +691,8 @@ AudioTensor MiniMaxH3AudioVaeRunner::decode(const float* latents, int batch, int
     check_async("audio VAE decode entry");
 
     const ltx25::QueueDrain drain(q_);
+    const bool dev_prof_on = h3_avae_prof_on() && q_.has_property<sycl::property::queue::enable_profiling>();
+    std::optional<sycl::event> dev_b0, dev_b1;
     const int LC = cfg_.latent_channels, LD = cfg_.latent_dim, D0 = cfg_.decoder_dim, KA = cfg_.activation_kernel_size;
     const size_t lat_n = static_cast<size_t>(batch) * static_cast<size_t>(LC) * static_cast<size_t>(t_a);
     const int n_out = cfg_.total_output_length(t_a);
@@ -658,6 +703,7 @@ AudioTensor MiniMaxH3AudioVaeRunner::decode(const float* latents, int batch, int
 
     try {
         q_.memcpy(impl_->lat_dev.get(), lat_stage.data(), lat_n * sizeof(float));
+        if (dev_prof_on) dev_b0 = q_.ext_oneapi_submit_barrier();    // start after H2D and host staging copy
         if (!input_denormalized)
             run_latent_denorm(q_, impl_->lat_dev.get(), impl_->mean_dev.get(), impl_->std_dev.get(), impl_->lat_dev.get(), batch, LC, t_a);
 
@@ -722,8 +768,18 @@ AudioTensor MiniMaxH3AudioVaeRunner::decode(const float* latents, int batch, int
         run_clamp(q_, impl_->out_dev.get(), impl_->out_dev.get(), -1.0f, 1.0f, static_cast<size_t>(batch) * static_cast<size_t>(n_out));
 
         q_.memcpy(out_stage.data(), impl_->out_dev.get(), out.data.size() * sizeof(float));
+        if (dev_prof_on) dev_b1 = q_.ext_oneapi_submit_barrier();    // end after final D2H is queued on the queue
         q_.wait_and_throw();
         check_async("audio VAE decode");
+        if (dev_prof_on) {
+            double ms = 0.0;
+            try {
+                const uint64_t ta = dev_b0->get_profiling_info<sycl::info::event_profiling::command_start>();
+                const uint64_t tb = dev_b1->get_profiling_info<sycl::info::event_profiling::command_end>();
+                if (tb >= ta) ms = static_cast<double>(tb - ta) * 1e-6;
+            } catch (...) {}
+            minimax_h3_audio_vae_dev_prof_add(ms);
+        }
     } catch (...) {
         quarantined_ = true;
         throw;
@@ -736,7 +792,10 @@ sycl::queue make_minimax_h3_audio_vae_queue(const sycl::device& device, const st
     audio_vae_detail::check(latch != nullptr, "audio VAE queue needs a non-null AsyncErrorLatch");
     const sycl::async_handler handler = ltx25::make_ltx25_async_handler(latch);
     const sycl::context context(device, handler);
-    return sycl::queue(context, device, handler, sycl::property::queue::in_order{});
+    const sycl::property_list props = h3_avae_prof_on()
+        ? sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}}
+        : sycl::property_list{sycl::property::queue::in_order{}};
+    return sycl::queue(context, device, handler, props);
 }
 
 std::unique_ptr<MiniMaxH3AudioVaeRunner> make_minimax_h3_audio_vae_runner(const sycl::queue& queue,

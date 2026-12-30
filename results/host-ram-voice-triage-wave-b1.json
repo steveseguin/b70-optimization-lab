@@ -1,0 +1,68 @@
+{
+  "wave": "Wave-B1",
+  "title": "Host-RAM, Studio VRAM Reclaim, Kokoro weight_norm, and Whisper VAD Retry Triage",
+  "host": "steve-b70s",
+  "issues_fixed": [765, 766, 770, 756, 757],
+  "models": {
+    "opus": "task-26524+task-26626",
+    "kimi": "task-26523+task-26625",
+    "astra": "task-26574+task-26689",
+    "carbon": "cc2d08e1+ffa59a50+44b57e23+61e53ee6"
+  },
+  "playbook": "no-change(host-ram/studio/voice bugfix triage; no new GPU kernel pattern or anti-pattern)",
+  "ikc_core_diff_lines_vs_2afd494a60": 0,
+  "gpu_faults_new": 0,
+  "changes": [
+    {
+      "issue": 765,
+      "files": ["arcane/serve/host_ram.py", "arcane/serve/test_host_ram_cpu.py"],
+      "summary": "Sibling import fallback so test_host_ram_cpu.py discovers and runs identically under direct and package imports."
+    },
+    {
+      "issue": 766,
+      "files": ["arcane/serve/host_ram.py", "arcane/serve/test_host_ram_cpu.py"],
+      "summary": "Strict paired hex grammar in _BADRAM_FENCE_RE requiring at least one complete 0xaddr,0xmask pair."
+    },
+    {
+      "issue": 770,
+      "files": ["arcane/serve/residency.py", "arcane/serve/universal_server.py", "arcane/serve/test_residency_cpu.py"],
+      "summary": "Wired default Linux xpu-smi VRAM probe into Studio via _studio_registry_memory_kwargs(), added strict probe validation and UnicodeDecodeError/oversized-digit guards, carried measured provenance through _shortfall_detail()/_claim_victim(), reclaimed idle parked residual VRAM only on measured shortfalls, and pinned cards in measured_reclaimed_cards across every measured reclaim (parked or ready) so probe loss fails closed without over-admission."
+    },
+    {
+      "issue": 756,
+      "files": ["arcane/voice/tts_kokoro.hpp", "arcane/voice/tests/test_voice_p2d_cpu.cpp"],
+      "summary": "Double-guarded get_weight_norm keeping ordinary finite float path bit-identical, computing double product only when scale_d overflows float range, and rejecting non-finite or >FLT_MAX derived weights with tensor prefix and row index."
+    },
+    {
+      "issue": 757,
+      "files": ["arcane/voice/stt_whisper.hpp", "arcane/voice/voice_server.hpp", "arcane/voice/tests/test_voice_p2e_cpu.cpp", "arcane/voice/tests/test_voice_p2f_cpu.cpp"],
+      "summary": "Preserved failed frame, unread suffix backlog (30s cap), and undelivered events across recoverable VAD scorer errors; enforced kMaxReadyEvents unconditionally (StreamBackpressure(0) when input does not fit); guarded backlog insert OOM with rollback and nested cause preservation; handled StreamBackpressure explicitly in both WS commit and binary handlers with error code stream_backpressure, nested cause, and close 1011."
+    }
+  ],
+  "verification": {
+    "serve_discover_full_before_assertion_update": "1082 ran (1078 pass, 4 subprocess.run mock kwarg assertion updates, 9 skipped)",
+    "serve_residency_recheck": "62/62 OK (2.760s)",
+    "serve_host_ram_direct": "23/23 OK (0.847s)",
+    "serve_host_ram_package": "23/23 OK (0.865s)",
+    "voice_matrix_4_modes": {
+      "modes": ["portable (-O2)", "scalar (-O2 -DARCANE_VOICE_NO_AVX2=1)", "avx2 (-O2 -mavx2 -mfma -mf16c)", "asan+ubsan (-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -DARCANE_VOICE_POISON_BUFFERS=1)"],
+      "foundation": "42/42 passed (all 4 modes)",
+      "p2d": "28/28 passed, 0 skipped (all 4 modes)",
+      "p2e": "35/35 passed, 0 skipped (all 4 modes)",
+      "p2f": "29/29 passed, 0 skipped (all 4 modes)",
+      "kokoro_real_weights_unchanged": "89 weight-norm pairs (57,636,300 floats) hashed identically"
+    },
+    "audits": {
+      "round_1": {
+        "carbon_serve": "PASS (0/0/1)",
+        "carbon_voice": "PASS (0/0/4)",
+        "astra_combined": "FAIL (0/3/3)"
+      },
+      "round_2": {
+        "carbon_serve": "PASS (0/0/5)",
+        "carbon_voice": "PASS (0/0/3)",
+        "astra_combined": "FAIL (0/1/2) — sole P1 (measured_reclaimed_cards on ready park) + P2 (UnicodeDecodeError/oversized digits) fixed and regression-tested immediately after R2"
+      }
+    }
+  }
+}

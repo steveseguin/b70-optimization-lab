@@ -59,13 +59,13 @@
     <div class="actions"><a href="#setup">Explore 13 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
   </div>
   <figure class="sample">
-    <p class="eyebrow">Arcane v2.0 · Decode in tok/s</p>
+    <p class="eyebrow">Arcane · Decode in tok/s</p>
     <h2>Qwen4-35B-A3B</h2>
-    <p>XeBit4 · DFlash-2 · Lossless · FP16 KV</p>
-    <div class="reading-bar"><span>1× B70</span><meter min="0" max="500" value="313.1" aria-label="1 card decode, tokens per second"></meter><b>313.1</b></div>
-    <div class="reading-bar"><span>2× B70</span><meter min="0" max="500" value="414.0" aria-label="2 card decode, tokens per second"></meter><b>414.0</b></div>
-    <div class="reading-bar"><span>4× B70</span><meter min="0" max="500" value="473.1" aria-label="4 card decode, tokens per second"></meter><b>473.1</b></div>
-    <figcaption>Single-user Lossless mean (32 GiB VRAM/card). Three short prompts, one user. <a href="downloads.html#lab-results">View charts and evidence →</a></figcaption>
+    <p>XeBit4 weights · Lossless · 16-bit KV</p>
+    <div class="reading-bar"><span>1 card, no draft</span><meter min="0" max="450" value="158.3" aria-label="1 card decode without a draft, tokens per second"></meter><b>158.3</b></div>
+    <div class="reading-bar"><span>1 card, DFlash-2</span><meter min="0" max="450" value="267.3" aria-label="1 card decode with DFlash-2, tokens per second"></meter><b>267.3</b></div>
+    <div class="reading-bar"><span>4 cards, DFlash-2</span><meter min="0" max="450" value="428.8" aria-label="4 card decode with DFlash-2, tokens per second"></meter><b>428.8</b></div>
+    <figcaption>One user, average of six prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/wave63-minimax-vae-bf16-dblaze-v4.md">Test details</a> · <a href="index.html#recent-benchmarks">All charts →</a></figcaption>
   </figure>
 </div></header>
 
@@ -113,7 +113,7 @@
     <a class="guide-card" href="learn/context-length.html">
       <span class="gc-n">Guide 04</span>
       <h3>Context length</h3>
-      <span class="gc-body">Tell a configured window from a filled prompt and read the 128K chart.</span>
+      <span class="gc-body">Tell a configured window from a filled prompt and see speeds up to 262K tokens.</span>
     </a>
     <a class="guide-card" href="learn/kv-cache-precision.html">
       <span class="gc-n">Guide 03</span>
@@ -134,7 +134,7 @@
     <a class="guide-card" href="learn/speculative-methods.html">
       <span class="gc-n">Guide 06b</span>
       <h3>Speculative decoding</h3>
-      <span class="gc-body">Try DFlash-2 with DDTree, Qwen4’s 1207 MTP head or PromptLookup.</span>
+      <span class="gc-body">Try DFlash-2, DSpark, MTP or PromptLookup.</span>
     </a>
     <a class="guide-card" href="learn/mtp-ladder.html">
       <span class="gc-n">Guide 06</span>
@@ -177,7 +177,7 @@
 
 <div class="prose">
   <aside class="callout key"><strong class="tag">Reading the evidence</strong>
-    <p>Start with <a href="learn/speculative-methods.html#quality">Lossless</a> to check output against the same weights with full 16-bit KV. Balanced and Speed can change answers. Follow <a href="downloads.html#lab-results">Lab measurements</a> and the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.7.1-universal.md">v2.7.1 release notes</a> for the model, workload and result of each test.</p>
+    <p>Start with <a href="learn/speculative-methods.html#quality">Lossless</a> to check output against the same weights with full 16-bit KV. Balanced and Speed can change answers. The <a href="downloads.html#release-results">speed table</a> links each number to its test, and the <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.9-universal.md">v2.9 release notes</a> list what is new.</p>
   </aside>
 </div>
 </div></main>

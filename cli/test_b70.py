@@ -4600,12 +4600,17 @@ class TestArcaneV21Catalog(unittest.TestCase):
                              [ra, ft])
 
     def test_v21_release_and_dsv41_1214_entries(self):
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.8-universal")
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.9-universal")
         self.assertEqual(
             catalog.B70_RUNTIME_RELEASE["asset_sha256"],
-            "fd3a4b03725afc93faa82e54b19001721b07e77a2837d71ac174d6601c01b244",
+            "f35dd83ce9a90460a37bf7cb74609cf2d85235ebe665b84887813f8e5e37bf8c",
         )
-        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 95886755)
+        self.assertEqual(catalog.B70_RUNTIME_RELEASE["asset_bytes"], 96070232)
+        v29_caps = catalog.ARCANE_ARCHIVE_CAPS[
+            ("arcane-v2.9-universal", "f35dd83ce9a90460a37bf7cb74609cf2d85235ebe665b84887813f8e5e37bf8c")
+        ]
+        self.assertIn("muse-glimmer", v29_caps)
+        self.assertIn("deepseek41", v29_caps)
         v28_caps = catalog.ARCANE_ARCHIVE_CAPS[
             ("arcane-v2.8-universal", "fd3a4b03725afc93faa82e54b19001721b07e77a2837d71ac174d6601c01b244")
         ]

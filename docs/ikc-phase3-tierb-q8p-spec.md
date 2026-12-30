@@ -1,17 +1,17 @@
 <!-- SPDX-License-Identifier: MIT-0 -->
 # IKC Phase 3 — Tier B Q8 planar operations and the Vulkan backend profile
 
-**Status:** draft engineering spec, 2026-12-29, written against `6040586077`. Internal: no external IKC claim or
-publication follows from it (`AGENTS.md`, Authorization Boundary #4).
+**Status:** internal freeze anchor `ikc-v0.9-internal` (base `6f505a6a54`, originally drafted 2026-12-29 against `6040586077`). **Phase 3 execution is handed off to `steve-b70s` (`1× B70 / 117.65 GiB RAM`)** per the 2026-12-29 fleet split (not abandoned). Internal: no external IKC claim or publication follows from it (`AGENTS.md`, Authorization Boundary #4).
 **Parent:** [`ikc-consensus-plan.md`](ikc-consensus-plan.md), Phase 3.
 
-| Piece | State today |
+| Piece | State at `ikc-v0.9-internal` |
 | --- | --- |
-| `ikc:layout/q8_0-planar@1` host packer | Written in Wave-73D1 and registered as `q8_0_planar_v0`, `experimental`, in [`layouts_v0.json`](../arcane/include/kernels/registry/layouts_v0.json): [`q8_0_planar_v0.hpp`](../arcane/include/kernels/registry/q8_0_planar_v0.hpp), [hashes](../arcane/include/kernels/registry/q8_0_planar_v0_sha256.json), [CPU test](../arcane/tests/test_q8_0_planar_v0_cpu.cpp) |
+| `ikc:layout/q8_0-planar@1` host packer | Written in Wave-73D1, SPDX aligned to `MIT-0 OR Apache-2.0` in Wave-73E, and registered as `q8_0_planar_v0`, `experimental`, in [`layouts_v0.json`](../arcane/include/kernels/registry/layouts_v0.json): [`q8_0_planar_v0.hpp`](../arcane/include/kernels/registry/q8_0_planar_v0.hpp), [hashes](../arcane/include/kernels/registry/q8_0_planar_v0_sha256.json), [CPU test](../arcane/tests/test_q8_0_planar_v0_cpu.cpp) (`402/0` ASan+UBSan+LSan) |
 | Tier A Q8 planar GEMM | Exists and runs in four model families |
-| `q8_planar_gemm`, `rms_norm_q8_planar_qkv` in Tier B | Do not exist |
-| Typed Level Zero handles in `arcane_tb_module_create` | Do not exist |
-| `profiles/vulkan/` | Does not exist |
+| `q8_planar_gemm`, `rms_norm_q8_planar_qkv` in Tier B | Do not exist yet (owned by `steve-b70s`) |
+| Typed Level Zero handles in `arcane_tb_module_create` | Landed in Wave-IKC1B (`ze_context_handle_t`/`ze_device_handle_t` in [`arcane_tier_b_v0.h`](../arcane/include/tier_b/arcane_tier_b_v0.h)) |
+| Offline `amd-rocm` / `nvidia-cuda` profiles | Landed in Wave-IKC1B (`offline-static-only`, `34/34` fixture tests) |
+| `profiles/vulkan/` | Does not exist yet (owned by `steve-b70s`) |
 
 No number below is a measurement of new code. Anything still to be measured is written `null` or "to be measured".
 

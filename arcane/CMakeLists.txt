@@ -81,6 +81,12 @@ endif()
 add_executable(b70_engine ${engine_sources})
 if(B70_XE_LPG)
     target_compile_definitions(b70_engine PRIVATE B70_XE_LPG=1)
+    if(WIN32)
+        # Apply measured shape admission only to the model. Standalone probes
+        # still exercise the raw R2 path at every width, including rejected ones.
+        set_property(SOURCE src/models/muse_tu.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                     B70_XE_LPG_MUSE_SELECTIVE_R2=1)
+    endif()
 endif()
 target_include_directories(b70_engine PRIVATE ${common_includes})
 foreach(family IN ITEMS dpas moe attention ssm norm_hc quant sampling)

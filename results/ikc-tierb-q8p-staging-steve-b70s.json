@@ -1,0 +1,95 @@
+{
+  "schema": "ikc.tierb_q8p_staging.receipt.v1",
+  "wave": "Wave-IKC1C",
+  "host": "steve-b70s",
+  "gpu": "Intel(R) Arc(TM) Pro B70 Graphics (BMG G31, 0000:43:00.0, vendor=0x8086, device=0xe223)",
+  "toolchain": {
+    "compiler": "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0 (2026.3.0.20261206)",
+    "ocloc": "26.44.40734.11",
+    "note": "No ocloc 26.22 on steve-b70s; N/N+1 ABI diff remains pending a 26.22 host or staged binary."
+  },
+  "models": "opus=impl kimi=none astra=audit-xhigh(1/2/5-fixed) carbon=r1-pass(0/0/5)+r2-pass(0/0/2)",
+  "playbook": "updated(playbook/hardware/intel-bmg-g31.md)",
+  "isolation": {
+    "arcane_include_kernels_edits": 0,
+    "tools_ikc_core_edits": 0,
+    "arcane_tier_b_v0_edits": 0,
+    "new_files": [
+      "arcane/include/tier_b/arcane_tier_b_q8p.h",
+      "arcane/include/tier_b/tier_b_q8p_kernels.hpp",
+      "arcane/src/tier_b/tier_b_q8p_free_funcs.cpp",
+      "arcane/src/tier_b/arcane_tier_b_q8p.cpp",
+      "arcane/tests/tier_b/test_tier_b_q8p_cpu.cpp"
+    ]
+  },
+  "esimd_abi_observed": {
+    "device_code_split_flag": "-fsycl-device-code-split=off",
+    "without_split_off_images": 6,
+    "implicit_args": [{"arg_type": "private_base_stateless", "offset": 0, "size": 8}],
+    "explicit_args_offset": 8,
+    "required_work_group_size_in_ze_info": null,
+    "grf_count": 128,
+    "simd_size": 1,
+    "gemm_payload": "4x arg_bypointer (8B) + 5x arg_byvalue (4B)",
+    "qkv_payload": "8x arg_bypointer (8B) + 6x arg_byvalue (4B)",
+    "required_slm_formula": "GEMM (wg_k > 1): 64 * rc * n_tiles * wg_k; QKV: 68 * rc * wg_k"
+  },
+  "spill_audits": {
+    "default_20_variants": {
+      "zeinfo_sha256": "c6bfa5545490a4b7f603cc4d38fca39e34c7af872b9b29989438cd867e0fcdca",
+      "images": 1,
+      "kernels": 54,
+      "free_functions": 20,
+      "tier_a_functors": 34,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "ocloc_spill_matches": 0,
+      "ok": true
+    },
+    "all_48_variants": {
+      "zeinfo_sha256": "8781d488a0d5dce6597f2cda25465987e3e978cfefbf1f1f5e6200067dd46d83",
+      "images": 1,
+      "kernels": 82,
+      "free_functions": 48,
+      "tier_a_functors": 34,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0,
+      "ocloc_spill_matches": 0,
+      "ok": true
+    }
+  },
+  "static_and_cpu_gates": {
+    "c99_header": "pass",
+    "c11_short_enums_header": "pass",
+    "test_tier_b_q8p_cpu_asan_ubsan": {"checks": 32659, "failed": 0},
+    "test_tier_b_facade_cpu_linked_with_q8p_asan_ubsan": {"checks": 36384, "failed": 0},
+    "libarcane_tier_b_q8p_so_no_sycl_no_ze_loader": "pass",
+    "env_check_no_allowlist": {"scanned": 66, "violations": 0, "ok": true},
+    "zebin_check_all_q8p": {"rc": 0, "mask": "0x18"},
+    "zebin_check_tier_a_only": {"rc": 6, "mask": "0x0"}
+  },
+  "live_card0_l0_smoke": {
+    "binary": "all48.zebin (via libarcane_tier_b_q8p.so + libze_loader, zero libsycl)",
+    "gemm_cases": [
+      {"label": "shortlist_k2048_m4", "n": 64, "k": 2048, "m": 4, "max_abs": 0.0, "rel_l2": 0.0, "nonfin": 0},
+      {"label": "shortlist_k2048_m7_bias_add", "n": 64, "k": 2048, "m": 7, "max_abs": 0.0, "rel_l2": 0.0, "nonfin": 0},
+      {"label": "generalized_k2816_m3_nt2", "n": 2816, "k": 2816, "m": 3, "max_abs": 0.0, "rel_l2": 0.0, "nonfin": 0},
+      {"label": "generalized_k4096_m8", "n": 64, "k": 4096, "m": 8, "max_abs": 0.0, "rel_l2": 0.0, "nonfin": 0},
+      {"label": "generalized_smallk512_m4", "n": 64, "k": 512, "m": 4, "max_abs": 0.0, "rel_l2": 0.0, "nonfin": 0},
+      {"label": "generalized_smallk256_m2", "n": 64, "k": 256, "m": 2, "max_abs": 0.0, "rel_l2": 0.0, "nonfin": 0}
+    ],
+    "qkv_case": {
+      "k": 2048, "n_q": 64, "n_k": 32, "n_v": 32,
+      "max_abs": 3.815e-06, "rel_l2": 1.351e-08,
+      "row0_bit_diff_m1_vs_m4": 0, "row0_bit_diff_m1_vs_m8": 0
+    },
+    "total_new_gpu_faults": 0
+  },
+  "audits": {
+    "carbon_r1": "PASS (P0=0, P1=0, P2=5)",
+    "astra_xhigh_r1": "FAIL (P0=1, P1=2, P2=5) — all P0/P1 fixed",
+    "carbon_r2_delta": "PASS (P0=0, P1=0, P2=2)"
+  }
+}
