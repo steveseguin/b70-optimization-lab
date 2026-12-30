@@ -116,11 +116,92 @@ void test_overlapping_span_kernel_tp() {
     CHECK(approx(res.span_ms, 10.0));
     CHECK(approx(res.busy_ms, 3.0));
     CHECK(approx(res.sync_ms, 3.0));
-    // Event union is [2, 7] = 5ms; total union is [0, 10] = 10ms -> unclassified = 5ms, uncovered = 0ms.
+    // Exclusive partitions: busy_union=[2,5]=3ms, sync_excl=[5,7]=2ms (overlap [4,5]=1ms),
+    // unclassified=[0,2]U[7,10]=5ms, uncovered=0ms -> 3 + 2 + 5 + 0 = 10ms == span_ms.
+    CHECK(approx(res.busy_union_ms, 3.0));
+    CHECK(approx(res.sync_union_ms, 3.0));
+    CHECK(approx(res.sync_excl_ms, 2.0));
+    CHECK(approx(res.busy_sync_overlap_ms, 1.0));
+    CHECK(approx(res.busy_overlap_ms, 0.0));
     CHECK(approx(res.unclassified_span_ms, 5.0));
     CHECK(approx(res.uncovered_gap_ms, 0.0));
+    CHECK(approx(res.busy_union_ms + res.sync_excl_ms + res.unclassified_span_ms + res.uncovered_gap_ms, res.span_ms));
+    CHECK(approx(res.span_ms - res.busy_union_ms, res.sync_excl_ms + res.unclassified_span_ms + res.uncovered_gap_ms));
     CHECK(gaps.empty());
     CHECK(rows["detail_kern"].launches == 1);
+
+    const std::string line = b70::prof::format_summary_line(
+        "ov_bs", 1, 1, 10.0, res.span_ms,
+        res.busy_ms, res.sync_ms, res.busy_union_ms, res.sync_excl_ms,
+        res.busy_overlap_ms, res.busy_sync_overlap_ms,
+        res.unclassified_span_ms, res.uncovered_gap_ms, 3, !spans.empty()
+    );
+    CHECK(line.find("gpu_span=10.000 ms/step | gpu_busy=3.000 ms/step (30.0% of span) | span-busy=7.000 ms/step (tp_sync=2.000 + unclassified_span=5.000 + idle_gaps=0.000)") != std::string::npos);
+    CHECK(line.find("raw_sum=(busy=3.000, tp_sync=3.000, busy_overlap=0.000, busy_sync_overlap=1.000)") != std::string::npos);
+}
+
+// 4b. Overlapping busy+busy events preserve raw per-label sums while capping exclusive busy union to envelope.
+void test_overlapping_busy_busy_and_sync_partitions() {
+    std::map<std::string, b70::prof::Row> rows;
+    std::map<std::string, b70::prof::SpanRow> spans;
+    std::map<std::string, b70::prof::GapRow> gaps;
+    auto res = b70::prof::fold_step_timeline({
+        ev("k1", 0, 6, /*busy=*/true),
+        ev("k2", 2, 8, /*busy=*/true),
+        ev("sync1", 7, 10, /*busy=*/false),
+        ev("sync2", 9, 11, /*busy=*/false),
+        span("tail_span", 10, 14),
+    }, rows, spans, gaps);
+
+    // Raw per-label sums preserved: k1=6, k2=6 -> busy_ms=12; sync1=3, sync2=2 -> sync_ms=5.
+    CHECK(approx(rows["k1"].ms, 6.0) && approx(rows["k2"].ms, 6.0));
+    CHECK(approx(rows["sync1"].ms, 3.0) && approx(rows["sync2"].ms, 2.0));
+    CHECK(approx(res.busy_ms, 12.0));
+    CHECK(approx(res.sync_ms, 5.0));
+    // Exclusive union partition of [0, 14]:
+    // busy_union=[0,8]=8ms (busy_overlap=4ms), sync_union=[7,11]=4ms, sync_excl=[8,11]=3ms
+    // (busy_sync_overlap=[7,8]=1ms), unclassified=[11,14]=3ms, uncovered=0ms.
+    CHECK(approx(res.span_ms, 14.0));
+    CHECK(approx(res.busy_union_ms, 8.0));
+    CHECK(approx(res.busy_overlap_ms, 4.0));
+    CHECK(approx(res.sync_union_ms, 4.0));
+    CHECK(approx(res.sync_excl_ms, 3.0));
+    CHECK(approx(res.busy_sync_overlap_ms, 1.0));
+    CHECK(approx(res.unclassified_span_ms, 3.0));
+    CHECK(approx(res.uncovered_gap_ms, 0.0));
+    CHECK(approx(res.busy_union_ms + res.sync_excl_ms + res.unclassified_span_ms + res.uncovered_gap_ms, res.span_ms));
+    CHECK(res.busy_union_ms <= res.span_ms);
+
+    const std::string line = b70::prof::format_summary_line(
+        "ov_bb", 1, 1, 14.0, res.span_ms,
+        res.busy_ms, res.sync_ms, res.busy_union_ms, res.sync_excl_ms,
+        res.busy_overlap_ms, res.busy_sync_overlap_ms,
+        res.unclassified_span_ms, res.uncovered_gap_ms, 4, !spans.empty()
+    );
+    CHECK(line.find("gpu_span=14.000 ms/step | gpu_busy=8.000 ms/step (57.1% of span) | span-busy=6.000 ms/step (tp_sync=3.000 + unclassified_span=3.000 + idle_gaps=0.000)") != std::string::npos);
+    CHECK(line.find("raw_sum=(busy=12.000, tp_sync=5.000, busy_overlap=4.000, busy_sync_overlap=1.000)") != std::string::npos);
+
+    // Pure busy+busy with no spans: exclusive busy union caps at 100.0% of span, never 150%.
+    std::map<std::string, b70::prof::Row> r2;
+    std::map<std::string, b70::prof::SpanRow> s2;
+    std::map<std::string, b70::prof::GapRow> g2;
+    auto res2 = b70::prof::fold_step_timeline({ev("a", 0, 6), ev("b", 2, 8)}, r2, s2, g2);
+    CHECK(approx(res2.span_ms, 8.0));
+    CHECK(approx(res2.busy_ms, 12.0));
+    CHECK(approx(res2.busy_union_ms, 8.0));
+    CHECK(approx(res2.busy_overlap_ms, 4.0));
+    CHECK(approx(res2.sync_excl_ms, 0.0));
+    CHECK(approx(res2.unclassified_span_ms, 0.0));
+    CHECK(approx(res2.uncovered_gap_ms, 0.0));
+    CHECK(approx(res2.busy_union_ms + res2.sync_excl_ms + res2.unclassified_span_ms + res2.uncovered_gap_ms, res2.span_ms));
+    const std::string line2 = b70::prof::format_summary_line(
+        "ov_bb_nospan", 1, 1, 8.0, res2.span_ms,
+        res2.busy_ms, res2.sync_ms, res2.busy_union_ms, res2.sync_excl_ms,
+        res2.busy_overlap_ms, res2.busy_sync_overlap_ms,
+        res2.unclassified_span_ms, res2.uncovered_gap_ms, 2, false
+    );
+    CHECK(line2.find("gpu_busy=8.000 ms/step (100.0% of span) | span-busy=0.000 ms/step (tp_sync=0.000 + idle_gaps=0.000)") != std::string::npos);
+    CHECK(line2.find("raw_sum=(busy=12.000, tp_sync=0.000, busy_overlap=4.000, busy_sync_overlap=0.000)") != std::string::npos);
 }
 
 // 5. Out-of-order records produce identical envelope, unclassified span, and gaps.
@@ -178,6 +259,15 @@ void test_legacy_no_span_positive_control() {
     CHECK(spans.empty());
     CHECK(gaps.size() == 1 && approx(gaps["A -> B"].ms, 8.0) && gaps["A -> B"].count == 1);
     CHECK(rows["A"].launches == 1 && rows["B"].launches == 1);
+    // No-overlap summary preserves exact legacy format without raw_sum suffix.
+    const std::string line = b70::prof::format_summary_line(
+        "legacy", 1, 1, 10.0, res.span_ms,
+        res.busy_ms, res.sync_ms, res.busy_union_ms, res.sync_excl_ms,
+        res.busy_overlap_ms, res.busy_sync_overlap_ms,
+        res.unclassified_span_ms, res.uncovered_gap_ms, 2, false
+    );
+    CHECK(line.find("gpu_span=10.000 ms/step | gpu_busy=2.000 ms/step (20.0% of span) | span-busy=8.000 ms/step (tp_sync=0.000 + idle_gaps=8.000) | host_outside_gpu=") != std::string::npos);
+    CHECK(line.find("raw_sum=") == std::string::npos);
 }
 
 } // namespace
@@ -187,6 +277,7 @@ int main() {
     test_leading_and_trailing_spans();
     test_span_only_step();
     test_overlapping_span_kernel_tp();
+    test_overlapping_busy_busy_and_sync_partitions();
     test_order_invariance();
     test_invalid_timing_ignored();
     test_legacy_no_span_positive_control();

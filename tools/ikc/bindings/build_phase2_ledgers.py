@@ -586,8 +586,36 @@ def _contracted_bucket_ok(
     return True, manifest
 
 
+def _reject_nonfinite_constant(token: str):
+    raise ValueError(f"non-standard JSON constant not allowed: {token!r}")
+
+
+def _strict_json_loads(text: str):
+    """Parse strict RFC 8259 JSON (rejecting NaN, Infinity, -Infinity)."""
+    return json.loads(text, parse_constant=_reject_nonfinite_constant)
+
+
+def _all_numbers_finite(obj) -> bool:
+    """Iteratively reject NaN, +/-Infinity, and float-overflowing ints anywhere in parsed JSON."""
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, (bool, str)):
+            continue
+        if isinstance(cur, (int, float)):
+            if not _finite_num(cur):
+                return False
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        else:
+            return False
+    return True
+
+
 def _receipt_exists_on_disk(bucket: dict, root: Path) -> bool:
-    """True only for a readable JSON dict receipt with non-empty verification/evidence keys."""
+    """True only for a readable strict JSON dict receipt with finite numbers and non-empty passing evidence."""
     receipt = bucket.get("receipt")
     if not isinstance(receipt, str) or not receipt.strip():
         return False
@@ -597,10 +625,12 @@ def _receipt_exists_on_disk(bucket: dict, root: Path) -> bool:
     try:
         if not p.is_file():
             return False
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = _strict_json_loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return False
     if not isinstance(data, dict) or not data:
+        return False
+    if not _all_numbers_finite(data):
         return False
     if _value_has_failure(data):
         return False
@@ -612,7 +642,7 @@ def _receipt_exists_on_disk(bucket: dict, root: Path) -> bool:
             if val is True:
                 return True
         elif isinstance(val, (int, float)):
-            if val > 0:
+            if _finite_pos(val):
                 return True
         elif isinstance(val, str):
             if _PASS_STATUS_RE.match(val.strip()):
@@ -668,10 +698,33 @@ def _union_interval_ms(intervals: list[tuple[float, float]]) -> float:
     return total
 
 
-def _bucket_attribution_key(bucket: dict, mname: str, bname: str, interval: tuple[float, float] | None) -> tuple:
-    """Attribution identity at stage/run/launch/bucket/receipt grain."""
-    extras = tuple(bucket.get(k) for k in _BUCKET_IDENTITY_KEYS)
-    return (mname, bname, interval, extras)
+def _bucket_attribution_key(
+    bucket: dict, mname: str, bname: str, interval: tuple[float, float] | None
+) -> tuple[bool, tuple | None]:
+    """Attribution identity at stage/run/launch/bucket/receipt grain.
+
+    Restricts optional identity fields to supported scalar/finite types (None, str,
+    finite int/float excluding bool) so malformed JSON containers (e.g. run_id: [],
+    receipt: {}) fail validation explicitly instead of raising TypeError.
+    """
+    if not isinstance(mname, str) or not isinstance(bname, str):
+        return False, None
+    extras: list = []
+    for k in _BUCKET_IDENTITY_KEYS:
+        v = bucket.get(k)
+        if v is None:
+            extras.append(None)
+        elif isinstance(v, str):
+            extras.append(("str", v))
+        elif isinstance(v, bool):
+            return False, None
+        elif isinstance(v, (int, float)):
+            if not _finite_num(v):
+                return False, None
+            extras.append(("num", float(v)))
+        else:
+            return False, None
+    return True, (mname, bname, interval, tuple(extras))
 
 
 def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path | None = None) -> tuple:
@@ -735,8 +788,8 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
             b.get("workload_bucket") or b.get("bucket_name") or b.get("bucket_id")
             or b.get("bucket") or b.get("name") or ""
         )
-        attr_key = _bucket_attribution_key(b, mname, bname, iv)
-        if attr_key in seen_keys:
+        key_ok, attr_key = _bucket_attribution_key(b, mname, bname, iv)
+        if not key_ok or attr_key is None or attr_key in seen_keys:
             return None, None
         seen_keys.add(attr_key)
 
@@ -765,11 +818,10 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
             g2_evidence = True
 
     if saw_with_interval and saw_without_interval:
-        # Mixed interval-attributed and unattributed buckets cannot safely compute overlap union.
-        if contracted_sum > t_total_f * (1.0 + _COVERAGE_ROUNDING_TOL):
-            return None, None
-        contracted_cov = contracted_sum
-        g2_cov = g2_sum
+        # Mixed timed/untimed buckets cannot prove disjointness even when sum <= 100%
+        # (e.g. 40ms explicit interval + 40ms unattributed record can share the same 40ms).
+        # Fail closed as unavailable until all attributed buckets carry explicit intervals (#762).
+        return None, None
     elif saw_with_interval:
         contracted_cov = _union_interval_ms(contracted_intervals)
         g2_cov = _union_interval_ms(g2_intervals) if g2_evidence else 0.0

@@ -1359,6 +1359,7 @@ jobs:
             arcane/tests/test_nemochonk_nc9_cpu.cpp -o "$RUNNER_TEMP/test_nemochonk_nc9_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_nemochonk_nc9_cpu"
           python3 -B arcane/tests/bench_nemochonk_nc9_abba.py --self-test
+          python3 -B arcane/tests/bench_nemochonk_nc10_abba.py --self-test
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage2_cpu.py arcane/tests/test_minicpmo55_stage3a_cpu.py
       - name: Test Muse wide-cache API (#747) and GGUF split alignment diagnostic (#744) on CPU
         timeout-minutes: 3
@@ -1441,6 +1442,8 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_kv_layout_714_cpu"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
+          python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test
+          python3 -B arcane/tests/bench_nemochonk_723_gate1.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_xe_lpg_muse_709_cpu.py

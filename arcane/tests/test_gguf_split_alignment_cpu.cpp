@@ -83,9 +83,12 @@ void write_gguf_file(
     const std::filesystem::path& path,
     std::optional<uint32_t> explicit_alignment,
     const std::vector<TensorSpec>& tensors,
-    bool include_arch = true
+    bool include_arch = true,
+    std::optional<uint32_t> physical_alignment_override = std::nullopt
 ) {
-    const uint64_t actual_align = explicit_alignment.has_value() ? *explicit_alignment : 32u;
+    const uint64_t actual_align = physical_alignment_override.has_value()
+        ? *physical_alignment_override
+        : (explicit_alignment.has_value() ? *explicit_alignment : 32u);
 
     // Choose a short padding string KV if needed so header_end % 256 falls in (1, 16)
     // -> align_up(header_end, 16) != align_up(header_end, 32) != align_up(header_end, 256).
@@ -334,6 +337,66 @@ void test_malformed_split_diagnostic_both_open_orders(const std::filesystem::pat
     verify_f32_tensor(gm, "t.m3", s3_vals);
 }
 
+// Explicitly test the original upstream llama.cpp (< #36147 / ce546230) malformed export:
+// shard 1 declares general.alignment=256 (padded to 256), while shard 2 omits general.alignment
+// KV metadata yet is physically padded to 256 bytes. GGUFFile must emit the order-independent
+// ambiguity warning AND must NOT silently inherit or repair cross-shard alignment (shard 2 stays
+// at its own default alignment 32, reading sentinel padding bytes rather than silently shifting to 256).
+void test_old_malformed_physical256_no_kv_sibling(const std::filesystem::path& dir) {
+    const std::vector<float> s1_vals  = {1.25f, 2.5f, 3.75f, 5.0f};
+    const std::vector<float> s2_a     = {101.0f, 202.0f, 303.0f, 404.0f};
+    const std::vector<float> s2_b     = {-11.5f, -22.5f, -33.5f, -44.5f};
+
+    auto s1 = dir / "oldexport-00001-of-00002.gguf";
+    auto s2 = dir / "oldexport-00002-of-00002.gguf";
+    write_gguf_file(s1, 256u, {{"t.s1", s1_vals}});
+    write_gguf_file(
+        s2,
+        std::nullopt,
+        {{"t.s2_a", s2_a}, {"t.s2_b", s2_b}},
+        /*include_arch=*/true,
+        /*physical_alignment_override=*/256u
+    );
+
+    auto assert_no_silent_repair = [&](const b70::GGUFFile& g, const std::string& expected_warning) {
+        CHECK(g.split_alignment_warnings.size() == 1u);
+        const std::string& w = g.split_alignment_warnings[0];
+        if (!expected_warning.empty()) {
+            CHECK(w == expected_warning);
+        }
+        CHECK(w.find("oldexport-00002-of-00002.gguf") != std::string::npos);
+        CHECK(w.find("oldexport-00001-of-00002.gguf") != std::string::npos);
+        CHECK(w.find("256") != std::string::npos);
+        CHECK(w.find("re-export") != std::string::npos);
+        CHECK(w.find("36147") != std::string::npos);
+
+        // Shard 1 declared alignment=256 explicitly -> its payload reads cleanly.
+        verify_f32_tensor(g, "t.s1", s1_vals);
+
+        // Shard 2 omitted general.alignment -> GGUFFile applies default 32 (no silent cross-shard inheritance).
+        // Because the file was physically padded to 256 with 0xA5 sentinel bytes, the in-bounds read at offset 32
+        // observes sentinel padding bytes rather than silently repairing/reading s2_a.
+        const b70::TensorInfo* ti_a = g.find("t.s2_a");
+        const b70::TensorInfo* ti_b = g.find("t.s2_b");
+        CHECK(ti_a != nullptr && ti_b != nullptr);
+        CHECK(ti_a->nbytes == s2_a.size() * sizeof(float));
+        CHECK(ti_b->nbytes == s2_b.size() * sizeof(float));
+        CHECK(std::memcmp(ti_a->host_ptr, s2_a.data(), ti_a->nbytes) != 0);
+        const auto* raw_a = static_cast<const uint8_t*>(ti_a->host_ptr);
+        for (size_t i = 0; i < ti_a->nbytes; ++i) {
+            CHECK(raw_a[i] == 0xA5u);
+        }
+    };
+
+    // Open shard 1 first
+    b70::GGUFFile g1(s1.string());
+    assert_no_silent_repair(g1, "");
+
+    // Open shard 2 first -> identical order-independent diagnostic and no silent repair.
+    b70::GGUFFile g2(s2.string());
+    assert_no_silent_repair(g2, g1.split_alignment_warnings[0]);
+}
+
 void test_ple_sidecar_never_triggers_split_warning(const std::filesystem::path& dir) {
     const std::vector<float> base_vals = {3.25f, 6.5f, 9.75f, 13.0f};
     const std::vector<float> ple_vals  = {-0.5f, 0.25f, -0.125f, 0.0625f};
@@ -388,6 +451,7 @@ int main() {
     test_single_file_alignments(tmp.path);
     test_conforming_splits_no_warnings(tmp.path);
     test_malformed_split_diagnostic_both_open_orders(tmp.path);
+    test_old_malformed_physical256_no_kv_sibling(tmp.path);
     test_ple_sidecar_never_triggers_split_warning(tmp.path);
     std::printf("GGUF_SPLIT_ALIGNMENT_CPU_PASS checks=%d\n", g_checks);
     return 0;

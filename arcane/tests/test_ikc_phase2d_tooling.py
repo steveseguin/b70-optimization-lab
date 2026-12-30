@@ -926,6 +926,67 @@ class Phase2LedgerBuilderTests(unittest.TestCase):
         self.assertIsNone(doc["lossless_ledger"][0]["S_g2_passed"])
         self.assertIn("#762", doc["lossless_ledger"][0]["phase2_gap_reason"])
         json.dumps(doc, allow_nan=False)
+
+        # 8) Mixed timed/untimed buckets whose sum <= 100% cannot prove disjointness -> unavailable (None, None).
+        mixed_row = {
+            "family": "qwen4",
+            "t_total_dev_ms_step": 100.0,
+            "g2_buckets": [
+                self._bucket(40.0, workload_bucket="b_a", start_ms=0.0, end_ms=40.0, g2_passed=True),
+                self._bucket(40.0, workload_bucket="b_b", g2_passed=True),
+            ],
+        }
+        self.assertEqual(ledgers_mod.compute_shares(mixed_row, "lossless", mmap, root=self.root), (None, None))
+        # Explicit disjoint intervals with the same 40ms + 40ms still qualify cleanly as 0.8.
+        disjoint_row = {
+            "family": "qwen4",
+            "t_total_dev_ms_step": 100.0,
+            "g2_buckets": [
+                self._bucket(40.0, workload_bucket="b_a", start_ms=0.0, end_ms=40.0, g2_passed=True),
+                self._bucket(40.0, workload_bucket="b_b", start_ms=40.0, end_ms=80.0, g2_passed=True),
+            ],
+        }
+        self.assertEqual(ledgers_mod.compute_shares(disjoint_row, "lossless", mmap, root=self.root), (0.8, 1.0))
+
+        # 9) Non-scalar / non-finite attribution identity fields return explicit validation rejection (no TypeError).
+        for bad_ident in (
+            {"run_id": []},
+            {"receipt": {}, "g2_passed": False},
+            {"stage": {"nested": "bad"}},
+            {"layer": float("nan")},
+            {"layer": float("inf")},
+            {"launch_id": True},
+        ):
+            bad_id_row = {
+                "family": "qwen4",
+                "t_total_dev_ms_step": 100.0,
+                "g2_buckets": [self._bucket(30.0, workload_bucket="b_a", **bad_ident)],
+            }
+            self.assertEqual(
+                ledgers_mod.compute_shares(bad_id_row, "lossless", mmap, root=self.root),
+                (None, None),
+                bad_ident,
+            )
+
+        # 10) _receipt_exists_on_disk parses strictly and rejects non-standard / non-finite JSON constants.
+        for fname, payload in (
+            ("inf_lcb95.json", '{"lcb95": Infinity}'),
+            ("neg_inf_lcb95.json", '{"lcb95": -Infinity}'),
+            ("nan_lcb95.json", '{"lcb95": NaN}'),
+            ("nested_inf.json", '{"verdict": "PASS", "results": {"lcb95": Infinity}}'),
+            ("overflow_1e500.json", '{"lcb95": 1e500}'),
+        ):
+            bad_rcpt = self.root / "receipts" / fname
+            bad_rcpt.write_text(payload, encoding="utf-8")
+            self.assertFalse(ledgers_mod._receipt_exists_on_disk({"receipt": str(bad_rcpt)}, self.root), fname)
+            rcpt_row = {
+                "family": "qwen4",
+                "t_total_dev_ms_step": 100.0,
+                "g2_buckets": [self._bucket(50.0, workload_bucket="b_a", receipt=str(bad_rcpt), g2_passed=True)],
+            }
+            s_c, s_g = ledgers_mod.compute_shares(rcpt_row, "lossless", mmap, root=self.root)
+            self.assertEqual((s_c, s_g), (0.5, None), fname)
+
         self.baselines = _synthetic_baselines(self.fams)
 
     def test_p1_10_missing_phase0c_baseline_sha_never_disables_matching(self):

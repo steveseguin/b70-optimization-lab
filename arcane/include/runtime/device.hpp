@@ -198,6 +198,10 @@ struct ProfAccum {
     std::map<std::string, GapRow> gap_rows;
     double busy_ms = 0.0;
     double sync_ms = 0.0;
+    double busy_union_ms = 0.0;
+    double sync_excl_ms = 0.0;
+    double busy_overlap_ms = 0.0;
+    double busy_sync_overlap_ms = 0.0;
     double span_ms = 0.0;
     double unclassified_span_ms = 0.0;
     double uncovered_gap_ms = 0.0;
@@ -219,6 +223,10 @@ struct ProfAccum {
         gap_rows.clear();
         busy_ms = 0.0;
         sync_ms = 0.0;
+        busy_union_ms = 0.0;
+        sync_excl_ms = 0.0;
+        busy_overlap_ms = 0.0;
+        busy_sync_overlap_ms = 0.0;
         span_ms = 0.0;
         unclassified_span_ms = 0.0;
         uncovered_gap_ms = 0.0;
@@ -289,6 +297,10 @@ struct ProfAccum {
         const prof::StepFoldResult folded = prof::fold_step_timeline(samples, rows, span_rows, gap_rows);
         busy_ms += folded.busy_ms;
         sync_ms += folded.sync_ms;
+        busy_union_ms += folded.busy_union_ms;
+        sync_excl_ms += folded.sync_excl_ms;
+        busy_overlap_ms += folded.busy_overlap_ms;
+        busy_sync_overlap_ms += folded.busy_sync_overlap_ms;
         span_ms += folded.span_ms;
         unclassified_span_ms += folded.unclassified_span_ms;
         uncovered_gap_ms += folded.uncovered_gap_ms;
@@ -298,7 +310,6 @@ struct ProfAccum {
     void report(FILE* f) const {
         if (!on || steps <= 0) return;
         const double inv_s = 1.0 / static_cast<double>(steps);
-        const double toks_per_step = static_cast<double>(total_tokens) * inv_s;
         const double inv_t = total_tokens > 0 ? (1.0 / static_cast<double>(total_tokens)) : inv_s;
         long total_launches = 0;
         for (const auto& kv : rows) total_launches += kv.second.launches;
@@ -308,39 +319,14 @@ struct ProfAccum {
             return a.second.ms > b.second.ms;
         });
 
-        const double span_minus_busy = std::max(0.0, span_ms - busy_ms);
-        const double idle_non_sync = uncovered_gap_ms;
-        const double host_out_ms = std::max(0.0, wall_ms - span_ms);
-
-        if (!span_rows.empty() || unclassified_span_ms > 0.0) {
-            std::fprintf(
-                f,
-                "\n[B70_PROF:%s] steps=%ld tokens=%ld (%.2f tok/step) | "
-                "wall=%.3f ms/step (%.3f ms/tok) | gpu_span=%.3f ms/step | gpu_busy=%.3f ms/step (%.1f%% of span) | "
-                "span-busy=%.3f ms/step (tp_sync=%.3f + unclassified_span=%.3f + idle_gaps=%.3f) | host_outside_gpu=%.3f ms/step | launches=%.1f/step\n",
-                tag.c_str(), steps, total_tokens, toks_per_step,
-                wall_ms * inv_s, wall_ms * inv_t,
-                span_ms * inv_s, busy_ms * inv_s,
-                span_ms > 0.0 ? (100.0 * busy_ms / span_ms) : 0.0,
-                span_minus_busy * inv_s, sync_ms * inv_s, unclassified_span_ms * inv_s, idle_non_sync * inv_s,
-                host_out_ms * inv_s,
-                static_cast<double>(total_launches) * inv_s
-            );
-        } else {
-            std::fprintf(
-                f,
-                "\n[B70_PROF:%s] steps=%ld tokens=%ld (%.2f tok/step) | "
-                "wall=%.3f ms/step (%.3f ms/tok) | gpu_span=%.3f ms/step | gpu_busy=%.3f ms/step (%.1f%% of span) | "
-                "span-busy=%.3f ms/step (tp_sync=%.3f + idle_gaps=%.3f) | host_outside_gpu=%.3f ms/step | launches=%.1f/step\n",
-                tag.c_str(), steps, total_tokens, toks_per_step,
-                wall_ms * inv_s, wall_ms * inv_t,
-                span_ms * inv_s, busy_ms * inv_s,
-                span_ms > 0.0 ? (100.0 * busy_ms / span_ms) : 0.0,
-                span_minus_busy * inv_s, sync_ms * inv_s, idle_non_sync * inv_s,
-                host_out_ms * inv_s,
-                static_cast<double>(total_launches) * inv_s
-            );
-        }
+        const std::string hdr = prof::format_summary_line(
+            tag, steps, total_tokens, wall_ms, span_ms,
+            busy_ms, sync_ms, busy_union_ms, sync_excl_ms,
+            busy_overlap_ms, busy_sync_overlap_ms,
+            unclassified_span_ms, uncovered_gap_ms,
+            total_launches, !span_rows.empty()
+        );
+        std::fputs(hdr.c_str(), f);
         std::fprintf(
             f,
             "[B70_PROF:%s] %-24s %9s %9s %7s %8s %9s %9s\n",
