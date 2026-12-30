@@ -38,6 +38,7 @@
 #include "muse_glimmer_fa2_128.hpp"
 #include "muse_glimmer_fused.hpp"
 #include "muse_glimmer_gqa16_decode.hpp"
+#include "muse_glimmer_gqa16_policy.hpp"
 #include "muse_glimmer_kq_int8.hpp"
 #include "muse_glimmer_shadow_head.hpp"
 #include "muse_glimmer_norm_fast.hpp"
@@ -975,15 +976,14 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool q8_kv_s8_dpas_ = env_flag("B70_MUSE_Q8_KV_S8_DPAS", true);
     // Wave-2AJ: B70_MUSE_Q8_KV_S8_Q4K = 1 (default) | 0 keeps pure Q4_K targets on Wave-2K FP16 products.
     const bool q8_kv_s8_q4k_ = env_flag("B70_MUSE_Q8_KV_S8_Q4K", true);
-    // Wave-2AO, B70_MUSE_GQA16_M1_FAST = 1 (default) | 0: one-row steps on Q8_0 K/V run EsimdGqa16M1S8Kernel where they would run
-    // EsimdGqa16SplitKQ8Roles, and those on FP4 K/V their counterpart of it. 0: Roles, and the FP4 verification kernel.
+    // Wave-2AO, B70_MUSE_GQA16_M1_FAST = 1 (default) | 0: one-row steps on Q8_0 K/V run EsimdGqa16M1S8Kernel, and those on FP4
+    // K/V their counterpart of it. 0: the Q8_0 kernel for several rows (B70_MUSE_GQA16_Q8_SLM_V2 = 0, the default: Wave-2Y SLM; 1: Roles), and
+    // the FP4 verification kernel. SLM_V2 does not turn it off; the switches in Gqa16M1Switches do.
     const bool gqa16_m1_fast_ = muse::gqa16_m1_fast_enabled();
-    // Whether a step of this graph can reach either kernel. For the banner.
+    // Whether a step of this graph can reach either kernel. For the banner; the dispatch asks gqa16_m1_fast_takes_step().
     bool gqa16_m1_fast_active() const noexcept {
-        if (!gqa16_m1_fast_) return false;
-        if (global_fp4_) return true;   // no layer has Q8_0 then
-        return quality_.q8_kv && tp_ == 1 && quality_.xmx && gqa16_xmx_q8_ && q8_kv_s8_on() && detail::gqa_splitk_enabled() &&
-               muse::gqa16_q8_s8_v2_enabled() && muse::gqa16_q8_slm_enabled() && muse::gqa16_q8_slm_twg_enabled() && muse::gqa16_q8_slm_v2_enabled();
+        return muse::gqa16_m1_fast_reachable(muse::gqa16_m1_switches(gqa16_m1_fast_, detail::gqa_splitk_enabled()), global_fp4_.has_value(),
+                                             quality_.q8_kv, tp_, quality_.xmx, gqa16_xmx_q8_, q8_kv_s8_on());
     }
     bool q8_kv_s8_on() const noexcept { return muse::q8_kv_s8_eligible(q8_kv_s8_dpas_, target_all_q4k_, q8_kv_s8_q4k_); }
     // Wave-2M, auto | 1 | 0. FA2_128_EXACT: prompt attention with FP16 K/V in Lossless, with the bits of the kernel it replaces, which

@@ -8,6 +8,9 @@ process per arm-run (never an engine rebuild, never a shared cache across runs).
 Live example (GPU, Card 0):
   python3 -B arcane/tests/bench_muse_682_roles_slm.py
 
+Post-fix verification of a binary with SLM_V2 opt-in and M1_FAST independent of it (own receipt; the pre-fix one stays):
+  python3 -B arcane/tests/bench_muse_682_roles_slm.py --postfix
+
 CPU-only offline self-test (zero GPU, zero subprocess, zero journalctl, zero model files):
   python3 -B arcane/tests/bench_muse_682_roles_slm.py --self-test
 
@@ -26,8 +29,9 @@ Engine facts verified read-only against this repository's sources:
       - line 2558 `gqa16_m1_auto_splits(keys)` (with `q8s8::kKeys = 32`, `muse_glimmer_fa2_128.hpp:821`):
         `tiles = max(1, (keys + 31) // 32)`,
         `want = max(min(tiles // 4, 64), min(tiles // 32, 128))`, `return bit_floor(max(1, want))`;
-      - line 2724 (`try_launch_gqa16_xmx_q8_as`): `m1_fast` takes `EsimdGqa16M1S8Kernel` only when
-        `!WIDE && m1_fast && use_s8_dpas && M == 1 && !meta && n_kv_heads == 2` and all SLM/S8_V2 switches are on;
+      - `try_launch_gqa16_xmx_q8_as` (`gqa16_m1_fast_takes_step`, `muse_glimmer_gqa16_policy.hpp`): `m1_fast` takes
+        `EsimdGqa16M1S8Kernel` only when `!WIDE && m1_fast && use_s8_dpas && M == 1 && !meta && n_kv_heads == 2` and
+        SPLITK, S8_V2, SLM and SLM_TWG are on. SLM_V2 is NOT a condition since the #682 fix (it was before, and SLM_V2 was on by default);
         otherwise `submit_gqa16_xmx_q8_s8` runs Roles when `SLM_V2=1`, or Wave-2Y `EsimdGqa16SplitKQ8Slm`
         (`SLM_TWG=1`: T_WG=1 up to M=8, T_WG=2 above) when `SLM_V2=0`.
   * `arcane/tools/b70_engine.cpp` + `arcane/tests/bench_muse_695_bypass_live.py`:
@@ -51,6 +55,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -87,6 +92,10 @@ DEFAULT_DRAFT_REL = (
 DEFAULT_OUT_JSON = "results/muse-682-roles-slm-live-steve-b70s.json"
 DEFAULT_OUT_MD = "results/muse-682-roles-slm-live-steve-b70s.md"
 DEFAULT_LOG_DIR = "/tmp/w682_live"
+# The post-fix campaign runs another binary, so it has a receipt of its own.
+POSTFIX_OUT_JSON = "results/muse-682-roles-slm-postfix-steve-b70s.json"
+POSTFIX_OUT_MD = "results/muse-682-roles-slm-postfix-steve-b70s.md"
+POSTFIX_LOG_DIR = "/tmp/w682_postfix"
 
 GROUP_CHOICES = (
     "draft_q8_abba",
@@ -95,6 +104,9 @@ GROUP_CHOICES = (
     "lossless_fp16_sanity",
     "prof_attn",
 )
+POSTFIX_GROUP_CHOICES = ("postfix_m1", "postfix_drafted", "postfix_lossless")
+EXACT_PARITY_GROUPS = ("fp16_ref", "lossless_fp16_sanity", "postfix_lossless")   # token IDs must match across arms
+LOSSLESS_GROUPS = ("lossless_fp16_sanity", "postfix_lossless")                   # and vram_limited is no excuse
 P_LENGTHS = (16384, 32768, 65536, 131072)
 SPEC_DRAFT = 15
 N_HEADS = 32
@@ -128,6 +140,7 @@ MUSE_ENV_UNSET_BASE = (
 
 RE_DF2_LINE = b695.RE_DF2_LINE
 RE_MUSE_ATTN_KV = re.compile(r"\[Muse\]\s+attention:\s+K/V\s+([^,\s]+)")
+RE_M1_FAST_BANNER = re.compile(r"\[Muse\]\s+gqa16_m1_fast=(on|off)\b")
 RE_VRAM_LOADED = re.compile(r"\bVRAM=([0-9]+(?:\.[0-9]+)?)\s+GiB\b")
 RE_OOM_VRAM = re.compile(
     r"VRAM reserve limit exceeded|sycl::malloc_device OOM|aligned_alloc_device OOM|"
@@ -236,9 +249,10 @@ def compute_active_splits(
 
     xmx_auto = gqa16_xmx_splits(M, tiles)
     m1_auto = gqa16_m1_auto_splits(pos + 1)
-    roles_ok = bool(slm_enabled and slm_twg and s8_v2 and slm_v2 and N_KV_HEADS == 2)
+    slm_ok = bool(slm_enabled and slm_twg and s8_v2 and N_KV_HEADS == 2)
+    roles_ok = bool(slm_ok and slm_v2)
 
-    if roles_ok and (not wide) and M == 1 and m1_fast:
+    if slm_ok and (not wide) and M == 1 and m1_fast:   # whatever slm_v2 says, as gqa16_m1_fast_takes_step()
         m1_tiles = max(1, (pos + 1 + 31) // 32)
         return {
             "active_splits": m1_auto,
@@ -246,7 +260,7 @@ def compute_active_splits(
             "active_kernel": "EsimdGqa16M1S8Kernel",
             "tiles": m1_tiles,
             "split_schedule_note": (
-                f"M1_FAST path (SLM_V2=1, SLM=1, SLM_TWG=1, S8_V2=1): gqa16_m1_auto_splits(keys={pos + 1})"
+                f"M1_FAST path (SLM=1, SLM_TWG=1, S8_V2=1; independent of SLM_V2): gqa16_m1_auto_splits(keys={pos + 1})"
                 f"={m1_auto} (32-key tiles={m1_tiles}; xmx 16-key auto_splits would be {xmx_auto})."
             ),
         }
@@ -433,6 +447,20 @@ def verify_ready_fields(
     return fields, errors
 
 
+def parse_m1_fast_banner(stderr_text: str | None) -> str | None:
+    """`on` / `off` of the last `[Muse] gqa16_m1_fast=` startup line; None when there is none."""
+    matches = RE_M1_FAST_BANNER.findall(stderr_text or "")
+    return matches[-1] if matches else None
+
+
+def verify_m1_fast_banner(stderr_text: str | None, expected: str | None) -> tuple[str | None, list[str]]:
+    """Return `(banner, errors)`. `expected=None` records the banner without checking it."""
+    got = parse_m1_fast_banner(stderr_text)
+    if expected is None or got == expected:
+        return got, []
+    return got, [f"startup banner gqa16_m1_fast={got!r} != expected {expected!r}"]
+
+
 def parse_vram_gib(text: str) -> float | None:
     matches = RE_VRAM_LOADED.findall(text or "")
     return float(matches[-1]) if matches else None
@@ -461,7 +489,9 @@ def finish_reason_for(
     if not ok:
         return "error"
     reasons = set(done_reasons)
-    if "reason=cancelled" in reasons:
+    if reasons and "reason=cancelled" in reasons:
+        return "error"
+    if output_token_count <= 0 and eos_count <= 0:
         return "error"
     if eos_count > 0:
         return "eos"
@@ -705,11 +735,59 @@ def parse_groups(raw: str) -> list[str]:
     if not parts:
         raise ValueError("Empty --groups (expected 'all' or comma-separated group names)")
     if "all" in parts:
+        if any(p in POSTFIX_GROUP_CHOICES for p in parts):
+            raise ValueError("postfix_* groups have a receipt of their own; do not mix with 'all'")
+        if any(p not in (*GROUP_CHOICES, "all") for p in parts):
+            bad = [p for p in parts if p not in (*GROUP_CHOICES, "all")]
+            raise ValueError(f"Unknown --groups entries {bad}")
         return list(GROUP_CHOICES)
-    bad = [p for p in parts if p not in GROUP_CHOICES]
+    allowed = (*GROUP_CHOICES, *POSTFIX_GROUP_CHOICES)
+    bad = [p for p in parts if p not in allowed]
     if bad:
-        raise ValueError(f"Unknown --groups entries {bad}; allowed: {', '.join((*GROUP_CHOICES, 'all'))}")
-    return [g for g in GROUP_CHOICES if g in parts]
+        raise ValueError(f"Unknown --groups entries {bad}; allowed: {', '.join((*allowed, 'all'))}")
+    chosen = [g for g in allowed if g in parts]
+    if is_postfix(chosen) and any(g in GROUP_CHOICES for g in chosen):
+        raise ValueError("postfix_* groups have a receipt of their own; run them apart from the pre-fix groups")
+    return chosen
+
+
+def is_postfix(groups: Sequence[str]) -> bool:
+    return any(g in POSTFIX_GROUP_CHOICES for g in groups)
+
+
+def postfix_output_errors(out_json: Path, out_md: Path) -> list[str]:
+    """Why a post-fix campaign must not write there: the paths of the pre-fix receipt, or a JSON that is not a post-fix receipt."""
+    errors: list[str] = []
+    prefix_paths = {(REPO_ROOT / p).resolve() for p in (DEFAULT_OUT_JSON, DEFAULT_OUT_MD)}
+    for p in (Path(out_json), Path(out_md)):
+        if p.resolve() in prefix_paths:
+            errors.append(f"{p} is the pre-fix W2Z vs W2Y receipt")
+    if not errors and Path(out_json).exists():
+        try:
+            doc = json.loads(Path(out_json).read_text(encoding="utf-8"))
+            groups = doc.get("groups") if isinstance(doc, dict) else None
+            if not isinstance(groups, dict) or not groups:
+                errors.append(f"{out_json} exists and lacks a non-empty 'groups' dict")
+                foreign = []
+            else:
+                foreign = [g for g in groups if g not in POSTFIX_GROUP_CHOICES]
+        except (OSError, ValueError, AttributeError) as exc:
+            errors.append(f"{out_json} exists and is no receipt of this harness ({type(exc).__name__})")
+        else:
+            if foreign:
+                errors.append(f"{out_json} holds other groups: {foreign}")
+    return errors
+
+
+def prefix_receipt_reference(path: Path) -> dict[str, Any] | None:
+    """Identity of the pre-fix receipt, for the post-fix one. It is read only."""
+    try:
+        raw = Path(path).read_bytes()
+        doc = json.loads(raw)
+        return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "created_utc": doc.get("created_utc"),
+                "overall_ok": doc.get("overall_ok")}
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def ctx_for_prompt(p_len: int, ctx_131k: int) -> int:
@@ -756,6 +834,9 @@ class PlannedRun:
     sched_pos: int
     rep_idx: int
     gen: int = 64
+    # Switches left out of the environment, so that the defaults of the engine decide. slm_v2 and m1_fast above are then these defaults.
+    unset_env: tuple[str, ...] = ()
+    m1_banner_expected: str | None = None   # on | off: what [Muse] gqa16_m1_fast= must say at startup; None: not checked
 
     @property
     def expected_spec_kind(self) -> str:
@@ -785,7 +866,71 @@ class PlannedRun:
         env["B70_MUSE_WIDE_TREE"] = self.wide_tree_env
         if self.wide or self.wide_adapt_env != "":
             env["B70_MUSE_WIDE_ADAPT"] = self.wide_adapt_env or "0"
+        for name in self.unset_env:
+            env.pop(name, None)   # build_muse_env() drops the ambient value too
         return env
+
+
+# Every GQA16 Q8 switch. A post-fix arm sets at most the one it is about.
+POSTFIX_UNSET_ENV = (
+    "B70_MUSE_GQA16_Q8_SLM_V2", "B70_MUSE_GQA16_M1_FAST", "B70_MUSE_GQA16_Q8_SLM", "B70_MUSE_GQA16_Q8_SLM_TWG",
+    "B70_MUSE_GQA16_Q8_S8_V2", "B70_MUSE_Q8_KV_S8_DPAS",
+)
+POSTFIX_DRAFTS = (
+    ("narrow", 15, 16, False, "0"),
+    ("wide", 15, 32, True, "1"),
+)   # label, --spec, nominal rows, wide, B70_MUSE_WIDE_TREE
+
+
+def plan_postfix_runs(group: str, cfg: MatrixConfig, gen: int = 64) -> list[PlannedRun]:
+    """Arm A is the engine default (nothing set), arm B sets one switch. ABBA.
+
+    Matches the pre-fix #682 matrix apples-to-apples:
+    - postfix_m1: hybrid K/V (real shipped `--mode speed --kv q8_0` default, hybrid(39f16+13q8)).
+    - postfix_drafted: hybrid K/V at P={65536,131072}, narrow (--spec 15, M=16, WIDE_TREE=0) and
+      wide (--spec 15, M=32, WIDE_TREE=1, WIDE_ADAPT=0), exercising Wave-2Y T_WG=2 vs opt-in Roles.
+    """
+    def arm(opt_in: str | None) -> dict[str, Any]:
+        return {
+            "arm_label": {None: "default", "B70_MUSE_GQA16_M1_FAST": "m1_fast_0", "B70_MUSE_GQA16_Q8_SLM_V2": "slm_v2_1"}[opt_in],
+            "slm_v2": 1 if opt_in == "B70_MUSE_GQA16_Q8_SLM_V2" else 0,
+            "m1_fast": 0 if opt_in == "B70_MUSE_GQA16_M1_FAST" else 1,
+            "unset_env": tuple(k for k in POSTFIX_UNSET_ENV if k != opt_in),
+        }
+
+    shared = dict(group=group, wide_adapt_env="0", prof=False, gen=gen)
+    nodraft = dict(M=1, wide=False, wide_tree_env="0", drafted=False, spec=None, spec_env_label="none")
+    slm_v2_arms = (arm(None), arm("B70_MUSE_GQA16_Q8_SLM_V2"))
+    out: list[PlannedRun] = []
+    if group == "postfix_m1":
+        arms = (arm(None), arm("B70_MUSE_GQA16_M1_FAST"))
+        for pos, i in enumerate(abba_sequence(cfg.nodraft_repeats)):
+            out.append(PlannedRun(
+                **shared, **nodraft, **arms[i], cell_id="postfix_m1_P131072", P=131072, ctx=ctx_for_prompt(131072, cfg.ctx_131k),
+                kv="q8_0", mode="speed", kv_layout_expected=KV_LAYOUT_Q8_HYBRID, hybrid_kv=True,
+                m1_banner_expected=("on", "off")[i], sched_pos=pos, rep_idx=pos // 2,
+            ))
+    elif group == "postfix_drafted":
+        for p_len in (65536, 131072):
+            for label, spec, rows, is_wide, wt_env in POSTFIX_DRAFTS:
+                for pos, i in enumerate(abba_sequence(cfg.repeats)):
+                    out.append(PlannedRun(
+                        **shared, **slm_v2_arms[i], cell_id=f"postfix_drafted_P{p_len}_{label}_spec{spec}", P=p_len,
+                        ctx=ctx_for_prompt(p_len, cfg.ctx_131k), M=rows, wide=is_wide, wide_tree_env=wt_env,
+                        drafted=True, spec=spec, spec_env_label=str(spec),
+                        kv="q8_0", mode="speed", kv_layout_expected=KV_LAYOUT_Q8_HYBRID, hybrid_kv=True,
+                        m1_banner_expected="on", sched_pos=pos, rep_idx=pos // 2,
+                    ))
+    elif group == "postfix_lossless":
+        for pos in (0, 1):
+            out.append(PlannedRun(
+                **shared, **nodraft, **slm_v2_arms[pos], cell_id="postfix_lossless_P65536", P=65536,
+                ctx=ctx_for_prompt(65536, cfg.ctx_131k), kv="f16", mode="lossless", kv_layout_expected=KV_LAYOUT_F16, hybrid_kv=False,
+                m1_banner_expected="off", sched_pos=pos, rep_idx=0,   # no layer has Q8_0 K/V
+            ))
+    else:
+        raise ValueError(f"Unknown post-fix group {group!r}")
+    return out
 
 
 def _draft_q8_base(m1_fast: int = 1) -> dict[str, Any]:
@@ -794,6 +939,8 @@ def _draft_q8_base(m1_fast: int = 1) -> dict[str, Any]:
 
 
 def plan_group_runs(group: str, cfg: MatrixConfig, gen: int = 64) -> list[PlannedRun]:
+    if group in POSTFIX_GROUP_CHOICES:
+        return plan_postfix_runs(group, cfg, gen)
     out: list[PlannedRun] = []
     ctx_131k = int(cfg.ctx_131k)
 
@@ -927,7 +1074,7 @@ def _arm_summary(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
     ok_runs = [r for r in runs if r.get("status") == "ok"]
     vl_runs = [r for r in runs if r.get("status") == "vram_limited"]
     hashes = [r.get("tokens_sha256") for r in ok_runs]
-    within_repeatable = (len(set(hashes)) <= 1) if ok_runs else None
+    within_repeatable = (len(set(hashes)) <= 1) if len(ok_runs) >= 2 else None
     s0 = runs[0]
     split_info = compute_active_splits(
         s0["kv"], int(s0["M"]), int(s0["P"]), s0["slm_v2"], s0["m1_fast"], bool(s0["wide"])
@@ -975,7 +1122,7 @@ def aggregate_group(group: str, runs: Sequence[dict[str, Any]]) -> dict[str, Any
             arms_map.setdefault(str(r["arm_label"]), []).append(r)
         arm_order = sorted(arms_map.keys(), key=lambda k: min(int(x.get("sched_pos", 0)) for x in arms_map[k]))
         # Deterministic semantic order for known arms.
-        preferred = [k for k in ("slm_v2_0", "w2y_m1", "roles_m1_nom1fast", "roles_m1_fast", "slm_v2_1") if k in arms_map]
+        preferred = [k for k in ("slm_v2_0", "w2y_m1", "roles_m1_nom1fast", "roles_m1_fast", "m1_fast_0", "default", "slm_v2_1") if k in arms_map]
         arm_order = preferred + [k for k in arm_order if k not in preferred]
         arms = [_arm_summary(arms_map[k]) for k in arm_order]
         non_ok_non_vl = [
@@ -999,18 +1146,18 @@ def aggregate_group(group: str, runs: Sequence[dict[str, Any]]) -> dict[str, Any
             if a["within_arm_repeatable"] is False:
                 errors.append(f"{cell_id}/{a['arm_label']} repeats are not token-identical (within_arm_repeatable=False)")
 
-        if group in ("fp16_ref", "lossless_fp16_sanity"):
+        if group in EXACT_PARITY_GROUPS:
             # Exact token-ID match is a HARD quality gate for FP16 reference and lossless sanity.
             all_ok = [r for r in cruns if r.get("status") == "ok"]
             if len({r.get("tokens_sha256") for r in all_ok}) > 1 or len({len(r.get("token_ids", [])) for r in all_ok}) > 1:
                 if len(all_ok) >= 2:
                     cross_bit_identical = False
                     errors.append(f"{cell_id}: exact FP16/lossless token-ID parity violated across SLM_V2 arms")
-            elif len(all_ok) < 2 and (group == "lossless_fp16_sanity" or not vl_only_arms):
+            elif len(all_ok) < 2 and (group in LOSSLESS_GROUPS or not vl_only_arms):
                 cross_bit_identical = False
                 errors.append(f"{cell_id}: insufficient OK runs to verify exact FP16/lossless token-ID parity")
-            elif group == "lossless_fp16_sanity" and cross_bit_identical is not True:
-                errors.append(f"{cell_id}: lossless_fp16_sanity requires cross_arm_bit_identical=True")
+            elif group in LOSSLESS_GROUPS and cross_bit_identical is not True:
+                errors.append(f"{cell_id}: {group} requires cross_arm_bit_identical=True")
 
         base_arm = arms[0]
         deltas_vs_base: dict[str, dict[str, Any]] = {}
@@ -1169,6 +1316,26 @@ def build_decision_summary(receipt: dict[str, Any]) -> dict[str, Any]:
                     "prof_decode_wall_ms_per_step_instrumented": a.get("prof_wall_ms_per_step_mean"),
                 })
 
+    postfix = [(gname, c) for gname in POSTFIX_GROUP_CHOICES for c in (groups.get(gname) or {}).get("cells", [])]
+    if postfix:
+        summary["postfix_verification"] = [{
+            "group": gname,
+            "cell_id": c["cell_id"],
+            "P": c["P"],
+            "spec": c["spec"],
+            "M_nominal": c["M_nominal"],
+            "base_arm": c["arms"][0]["arm_label"],
+            "arms": {a["arm_label"]: {
+                "active_kernel": a["active_kernel"],
+                "wall_ms_per_step": a["wall_ms_per_step_mean"],
+                "decode_tok_s": a["decode_tok_s_mean"],
+                "wall_delta_pct_vs_base": a["wall_delta_pct_vs_base"],
+                "tok_s_delta_pct_vs_base": a["tok_s_delta_pct_vs_base"],
+            } for a in c["arms"]},
+            "cross_arm_bit_identical": c["cross_arm_bit_identical"],
+            "pass": c["pass"],
+        } for gname, c in postfix]
+
     vram_cells = sorted({
         f"{gname}:{c['cell_id']}:{','.join(c['vram_limited_arms'])}"
         for gname, gv in groups.items() for c in gv.get("cells", []) if c.get("vram_limited_arms")
@@ -1230,8 +1397,55 @@ def _pct(v: Any) -> str:
     return "NA" if v is None else f"{_f(v, 2)}%"
 
 
+def _render_postfix_sections(receipt: dict[str, Any]) -> list[str]:
+    groups = receipt.get("groups") or {}
+    pre = receipt.get("prefix_receipt")
+    pre_s = f"`{pre['path']}` (sha256 `{pre['sha256']}`, created `{pre['created_utc']}`)" if pre else "not found"
+    lines = [
+        f"- Pre-fix W2Z vs W2Y receipt, not changed by this run: {pre_s}",
+        "- Binary check: the tokenizer process ran with `SLM_V2=0` and `M1_FAST` unset, and its banner had to say `gqa16_m1_fast=on`. "
+        f"A binary from before the fix says `off` there. Banner: `{receipt.get('postfix_binary_banner')}`",
+    ]
+    notes = {
+        "postfix_m1": "No draft, one row, hybrid K/V (`hybrid(39f16+13q8)`, matching the shipped `--mode speed --kv q8_0` default and pre-fix "
+                      "`nodraft_q8`). `default` sets no switch, `m1_fast_0` is the rollback `B70_MUSE_GQA16_M1_FAST=0`.",
+        "postfix_drafted": "Hybrid K/V (`hybrid(39f16+13q8)`), matching the 4 regressed pre-fix cells. `default` sets no switch (Wave-2Y SLM), "
+                           "`slm_v2_1` opts in to Roles. Narrow uses `--spec 15`, nominal `M=16`, `WIDE_TREE=0`; wide uses `--spec 15`, "
+                           "nominal `M=32`, `WIDE_TREE=1`, `WIDE_ADAPT=0`.",
+        "postfix_lossless": "`--mode lossless --kv f16`, no draft. The token IDs of the two arms must be the same.",
+    }
+    for i, gname in enumerate(POSTFIX_GROUP_CHOICES, 1):
+        lines += [
+            "", f"## {i}. `{gname}`", "", notes[gname], "",
+            "| Cell | ctx | M | Arm | Kernel | Splits | Banner | wall ms/step | Δ wall | tok/s | Δ tok/s | Accept | Repeatable | Same tokens across arms | Status |",
+            "|---|---:|---:|---|---|---:|---|---:|---:|---:|---:|---:|---|---|---|",
+        ]
+        g = groups.get(gname)
+        if not g:
+            lines.append("| — | — | — | — | — | — | — | — | — | — | — | — | — | — | not run |")
+            continue
+        for c in g.get("cells", []):
+            for a in c["arms"]:
+                banners = sorted({str(r.get("m1_fast_banner")) for r in g.get("runs", [])
+                                  if r.get("cell_id") == c["cell_id"] and r.get("arm_label") == a["arm_label"]})
+                accept = "NA" if a["accept_rate_mean"] is None else f"{100.0 * a['accept_rate_mean']:.1f}%"
+                status = "vram_limited" if a["arm_label"] in c["vram_limited_arms"] else ("ok" if c["pass"] else "FAIL")
+                lines.append(
+                    f"| `{c['cell_id']}` | {c['ctx']} | {c['M_nominal']} | `{a['arm_label']}` | `{a['active_kernel']}` | {a['active_splits']} | "
+                    f"{'/'.join(banners)} | {_f(a['wall_ms_per_step_mean'])} | {_pct(a['wall_delta_pct_vs_base'])} | "
+                    f"{_f(a['decode_tok_s_mean'], 2)} | {_pct(a['tok_s_delta_pct_vs_base'])} | {accept} | {a['within_arm_repeatable']} | "
+                    f"{c['cross_arm_bit_identical']} | {status} |"
+                )
+        lines += ["", "Δ is against the first arm of the cell; a negative Δ wall is faster."]
+        lines += [f"- ERROR: {e}" for e in g.get("errors", [])]
+    return lines
+
+
 def render_md(receipt: dict[str, Any]) -> str:
+    postfix = is_postfix([*(receipt.get("groups_selected") or []), *(receipt.get("groups") or {})])
+    spec_s = ", ".join(str(d[1]) for d in POSTFIX_DRAFTS) if postfix else str(SPEC_DRAFT)
     lines: list[str] = [
+        "# Muse #682 — Post-fix Verification: M1_FAST without SLM_V2, Roles Opt-in (1x Arc Pro B70)" if postfix else
         "# Muse #682 — Roles SLM V2 vs Wave-2Y SLM Qualification (1x Arc Pro B70)",
         "",
         f"- Overall OK: **`{receipt.get('overall_ok')}`** · Status: **`{receipt.get('status', 'unknown')}`**",
@@ -1239,7 +1453,7 @@ def render_md(receipt: dict[str, Any]) -> str:
         f"- Card: `{receipt.get('card')}` · `TOTAL_NEW_GPU_FAULTS`: **`{receipt.get('TOTAL_NEW_GPU_FAULTS')}`** "
         f"(`faults_clean={receipt.get('faults_clean')}`, journal_ok=`{receipt.get('journal_ok')}`)",
         f"- Binary: `{receipt.get('binary')}` · Model: `{receipt.get('model')}`",
-        f"- Draft: `{receipt.get('draft')}` · Gen: `{receipt.get('gen')}` · Spec (drafted): `{SPEC_DRAFT}`",
+        f"- Draft: `{receipt.get('draft')}` · Gen: `{receipt.get('gen')}` · Spec (drafted): `{spec_s}`",
         f"- Groups completed: `{', '.join(receipt.get('groups_completed') or []) or 'none'}` · "
         f"Groups selected: `{', '.join(receipt.get('groups_selected') or []) or 'all'}`",
         "- Campaign policy: fresh `--serve` process per arm-run, never re-baselined journal cursor, synchronous `R` "
@@ -1247,6 +1461,8 @@ def render_md(receipt: dict[str, Any]) -> str:
     ]
     if receipt.get("fatal_error"):
         lines.append(f"- **FATAL / ABORT:** `{receipt['fatal_error']}`")
+    if postfix:
+        return "\n".join(lines + _render_postfix_sections(receipt)) + "\n"
     m2p = receipt.get("merged_from_two_parts")
     if isinstance(m2p, dict):
         lines.append(
@@ -1596,6 +1812,8 @@ def _base_run_record(pr: PlannedRun, tag: str, env_overrides: dict[str, str]) ->
         "rep_idx": pr.rep_idx,
         "gen": pr.gen,
         "env_overrides": dict(env_overrides),
+        "unset_env": list(pr.unset_env),
+        "m1_fast_banner": None,
         "status": "error",
         "error": "",
         "ready_line": "",
@@ -1712,6 +1930,8 @@ def execute_planned_run(
             expected_mode=pr.expected_mode,
             stderr_text=ready_stderr_text,
         )
+        rec["m1_fast_banner"], banner_errors = verify_m1_fast_banner(ready_stderr_text, pr.m1_banner_expected)
+        ready_errors += banner_errors
         rec["ready_fields"] = ready_fields
         rec["kv_layout"] = ready_fields.get("kv_layout")
         if expected_eos_ref[0] is None and "eos" in ready_fields:
@@ -1861,6 +2081,7 @@ def execute_planned_run(
 # --------------------------------------------------------------------------------------------------
 def run_campaign(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     groups_selected = parse_groups(args.groups)
+    postfix = is_postfix(groups_selected)
     cfg = MatrixConfig(
         repeats=max(1, int(args.repeats)),
         nodraft_repeats=max(1, int(args.nodraft_repeats)),
@@ -1880,7 +2101,8 @@ def run_campaign(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     receipt: dict[str, Any] = {
         "schema": SCHEMA,
         "issue": ISSUE_REF,
-        "title": "Muse Roles SLM V2 (B70_MUSE_GQA16_Q8_SLM_V2=1) vs W2Y SLM (=0) qualification",
+        "title": "Muse post-fix verification: M1_FAST without SLM_V2, Roles opt-in" if postfix else
+                 "Muse Roles SLM V2 (B70_MUSE_GQA16_Q8_SLM_V2=1) vs W2Y SLM (=0) qualification",
         "created_utc": utc_now(),
         "updated_utc": utc_now(),
         "status": "running",
@@ -1907,6 +2129,10 @@ def run_campaign(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "unreaped_or_aborted": False,
     }
 
+    if postfix:
+        receipt["prefix_receipt"] = prefix_receipt_reference(REPO_ROOT / DEFAULT_OUT_JSON)
+        receipt["postfix_binary_banner"] = None
+
     total_faults = 0
     seq = 0
     expected_eos_ref: list[int | None] = [None]
@@ -1931,7 +2157,7 @@ def run_campaign(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             binary, model, card=int(args.card), ctx=32768, kv="q8_0", mode="speed",
             draft=None, spec=None, out_dir=log_dir, tag=tok_tag,
             env=build_muse_env({
-                "B70_MUSE_HYBRID_KV": "1", "B70_MUSE_GQA16_Q8_SLM": "1", "B70_MUSE_GQA16_Q8_SLM_V2": "1",
+                "B70_MUSE_HYBRID_KV": "1", "B70_MUSE_GQA16_Q8_SLM": "1", "B70_MUSE_GQA16_Q8_SLM_V2": "0" if postfix else "1",
                 "B70_MUSE_GQA16_Q8_SLM_TWG": "1", "B70_MUSE_GQA16_Q8_S8_V2": "1", "B70_MUSE_Q8_KV_S8_DPAS": "1",
                 "B70_MUSE_HOST_EMBED": "1", "B70_MUSE_FAST_LOAD": "1", "B70_PROF": "0",
             }),
@@ -1947,6 +2173,11 @@ def run_campaign(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             expected_ctx=32768, expected_spec="none", expected_mode="speed",
             stderr_text=tok_stderr_text,
         )
+        if postfix:
+            # On a binary from before the fix the unset SLM_V2 means 1: both arms of postfix_drafted would run Roles and agree.
+            # SLM_V2=0 with M1_FAST unset tells the two apart: only the fixed one has M1_FAST on.
+            receipt["postfix_binary_banner"], banner_errors = verify_m1_fast_banner(tok_stderr_text, "on")
+            ready_errors += [f"{e} with SLM_V2=0: this binary does not have the #682 fix" for e in banner_errors]
         if ready_errors:
             raise RuntimeError("tokenizer bootstrap @@READY mismatch: " + "; ".join(ready_errors))
         expected_eos_ref[0] = int(ready_fields["eos"])
@@ -2089,9 +2320,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ctx-131k", type=int, default=147456,
                     help="Context size for P=131072 cells (default 147456; pass 262144 to probe 262144)")
     ap.add_argument("--groups", default="all",
-                    help="Comma-separated choices from draft_q8_abba,nodraft_q8,fp16_ref,lossless_fp16_sanity,prof_attn or all")
-    ap.add_argument("--out-json", default=DEFAULT_OUT_JSON)
-    ap.add_argument("--out-md", default=DEFAULT_OUT_MD)
+                    help="Comma-separated choices from draft_q8_abba,nodraft_q8,fp16_ref,lossless_fp16_sanity,prof_attn or all (these five); "
+                         "or from postfix_m1,postfix_drafted,postfix_lossless")
+    ap.add_argument("--postfix", action="store_true",
+                    help="Verify a binary with the #682 fix: all postfix_* groups, or those of --groups")
+    ap.add_argument("--out-json", default=None, help=f"Default {DEFAULT_OUT_JSON}, post-fix {POSTFIX_OUT_JSON}")
+    ap.add_argument("--out-md", default=None, help=f"Default {DEFAULT_OUT_MD}, post-fix {POSTFIX_OUT_MD}")
     ap.add_argument("--log-dir", default=DEFAULT_LOG_DIR)
     ap.add_argument("--timeout-s", type=float, default=900.0, help="Per-request wire timeout seconds (default 900)")
     ap.add_argument("--fault-poll-s", type=float, default=15.0, help="journalctl poll cadence seconds during runs (default 15)")
@@ -2100,12 +2334,29 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def resolve_campaign_args(args: argparse.Namespace) -> None:
+    """Settle --groups, the output paths and the log directory. ValueError on a contradiction or a receipt to protect."""
+    if args.postfix and args.groups == "all":
+        args.groups = ",".join(POSTFIX_GROUP_CHOICES)
+    postfix = is_postfix(parse_groups(args.groups))
+    if args.postfix and not postfix:
+        raise ValueError(f"--postfix takes only the groups {', '.join(POSTFIX_GROUP_CHOICES)}")
+    args.out_json = args.out_json or (POSTFIX_OUT_JSON if postfix else DEFAULT_OUT_JSON)
+    args.out_md = args.out_md or (POSTFIX_OUT_MD if postfix else DEFAULT_OUT_MD)
+    if postfix:
+        if args.log_dir == DEFAULT_LOG_DIR:
+            args.log_dir = POSTFIX_LOG_DIR
+        errors = postfix_output_errors(Path(args.out_json), Path(args.out_md))
+        if errors:
+            raise ValueError("post-fix output refused: " + "; ".join(errors))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.self_test:
         return self_test()
     try:
-        parse_groups(args.groups)
+        resolve_campaign_args(args)
     except ValueError as exc:
         raise SystemExit(f"ERROR: {exc}") from exc
     if int(args.card) < 0 or int(args.gen) < 1 or int(args.ctx_131k) <= 131072:
@@ -2588,6 +2839,137 @@ def self_test() -> int:
     ])
     check(not ll_vl["pass"] and ll_vl["cells"][0]["cross_arm_bit_identical"] is False,
           f"lossless_fp16_sanity fails closed on vram_limited: {ll_vl['errors']}")
+
+    # 13. M1_FAST without SLM_V2, as gqa16_m1_fast_takes_step().
+    for p_len, (_, r_s, f_s) in expected_m1.items():
+        d = compute_active_splits("q8_0", 1, p_len, False, True, False)
+        check(d["active_kernel"] == "EsimdGqa16M1S8Kernel" and d["active_splits"] == f_s
+              and d == compute_active_splits("q8_0", 1, p_len, True, True, False), f"M1_FAST the same with SLM_V2 off and on P={p_len}")
+    for off in ("slm_enabled", "slm_twg", "s8_v2"):
+        for sv in (False, True):
+            d = compute_active_splits("q8_0", 1, 131072, sv, True, False, **{off: False})
+            check("M1S8" not in d["active_kernel"] and "Roles" not in d["active_kernel"], f"{off}=0 turns M1_FAST and Roles off, SLM_V2={sv}")
+    for m_rows, wide in ((1, True), (4, False), (8, False), (16, False), (32, True)):
+        check(compute_active_splits("q8_0", m_rows, 65536, True, True, wide)["active_kernel"] == "EsimdGqa16SplitKQ8Roles"
+              and "Q8Slm<AHEAD=2" in compute_active_splits("q8_0", m_rows, 65536, False, True, wide)["active_kernel"],
+              f"Roles needs SLM_V2, M1_FAST does not reach M={m_rows} wide={wide}")
+
+    # 14. Post-fix groups: matrix, environment, banner, gates, outputs.
+    check(parse_groups("postfix_lossless,postfix_m1") == ["postfix_m1", "postfix_lossless"]
+          and not set(parse_groups("all")) & set(POSTFIX_GROUP_CHOICES), "postfix groups parse, and are not in 'all'")
+    try:
+        parse_groups("postfix_m1,nodraft_q8")
+        check(False, "postfix and pre-fix groups must not mix")
+    except ValueError:
+        check(True, "postfix and pre-fix groups do not mix")
+
+    pf = {g: plan_group_runs(g, mcfg) for g in POSTFIX_GROUP_CHOICES}
+    m1 = pf["postfix_m1"]
+    check([x.arm_label for x in m1] == ["default", "m1_fast_0", "m1_fast_0", "default"]
+          and all(x.P == 131072 and x.ctx == 147456 and x.M == 1 and not x.drafted and x.kv_layout_expected == KV_LAYOUT_Q8_HYBRID
+                  and x.env_overrides()["B70_MUSE_HYBRID_KV"] == "1" for x in m1),
+          "postfix_m1 ABBA at 131072, hybrid(39f16+13q8) matching shipped speed default")
+    check([x.m1_banner_expected for x in m1] == ["on", "off", "off", "on"], "postfix_m1 banner on by default, off after the rollback")
+    dr = pf["postfix_drafted"]
+    check(len(dr) == 16
+          and {(x.P, x.spec, x.M, x.wide, x.wide_tree_env) for x in dr}
+              == {(p, 15, m, w, wt) for p in (65536, 131072) for m, w, wt in ((16, False, "0"), (32, True, "1"))}
+          and all(x.drafted and x.wide_adapt_env == "0" and x.kv_layout_expected == KV_LAYOUT_Q8_HYBRID and x.m1_banner_expected == "on" for x in dr)
+          and [x.arm_label for x in dr[:4]] == ["default", "slm_v2_1", "slm_v2_1", "default"], "postfix_drafted 4 cells x ABBA")
+    ll = pf["postfix_lossless"]
+    check([x.arm_label for x in ll] == ["default", "slm_v2_1"]
+          and all(x.mode == "lossless" and x.kv == "f16" and x.P == 65536 and x.m1_banner_expected == "off" for x in ll),
+          "postfix_lossless FP16 pair at 65536")
+    one_switch = {"default": {}, "m1_fast_0": {"B70_MUSE_GQA16_M1_FAST": "0"}, "slm_v2_1": {"B70_MUSE_GQA16_Q8_SLM_V2": "1"}}
+    saved = {k: os.environ.get(k) for k in POSTFIX_UNSET_ENV}
+    try:
+        os.environ.update({k: "ambient" for k in POSTFIX_UNSET_ENV})
+        for x in (*m1, *dr, *ll):
+            env = build_muse_env(x.env_overrides())
+            check({k: env[k] for k in POSTFIX_UNSET_ENV if k in env} == one_switch[x.arm_label],
+                  f"{x.cell_id}/{x.arm_label} sets only its own switch, ambient values dropped")
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+    kernels = {(x.group, x.arm_label, x.M): _base_run_record(x, "t", {})["active_kernel"] for x in (*m1, *dr)}
+    check(kernels == {
+        ("postfix_m1", "default", 1): "EsimdGqa16M1S8Kernel",
+        ("postfix_m1", "m1_fast_0", 1): "EsimdGqa16SplitKQ8Slm<AHEAD=2,T_WG=1>",
+        ("postfix_drafted", "default", 16): "EsimdGqa16SplitKQ8Slm<AHEAD=2,T_WG=2>",
+        ("postfix_drafted", "default", 32): "EsimdGqa16SplitKQ8Slm<AHEAD=2,T_WG=2>",
+        ("postfix_drafted", "slm_v2_1", 16): "EsimdGqa16SplitKQ8Roles",
+        ("postfix_drafted", "slm_v2_1", 32): "EsimdGqa16SplitKQ8Roles",
+    }, f"postfix kernels per arm: {kernels}")
+
+    banner_on = "[Muse] gqa16_m1_fast=on (B70_MUSE_GQA16_M1_FAST=1; one-row steps on Q8_0 or FP4 K/V)\n"
+    check(verify_m1_fast_banner(banner_on, "on") == ("on", []) and verify_m1_fast_banner(banner_on, None) == ("on", [])
+          and bool(verify_m1_fast_banner(banner_on, "off")[1]) and bool(verify_m1_fast_banner("", "on")[1])
+          and verify_m1_fast_banner("", None) == (None, []), "gqa16_m1_fast banner match, mismatch and absence")
+
+    def pf_runs(group: str, tokens_b: Sequence[int]) -> list[dict[str, Any]]:
+        rows = []
+        for x in pf[group]:
+            a = x.arm_label == "default"
+            rows.append(_synthetic_ok_run(x, 43.0 if a else 46.0, t0 if a else tokens_b))
+            rows[-1]["m1_fast_banner"] = x.m1_banner_expected
+        return rows
+
+    check(not aggregate_group("postfix_lossless", pf_runs("postfix_lossless", t1))["pass"], "postfix_lossless token mismatch fails")
+    half_ll = pf_runs("postfix_lossless", t0)
+    half_ll[1]["status"] = "vram_limited"
+    check(not aggregate_group("postfix_lossless", half_ll)["pass"], "postfix_lossless with one arm vram_limited fails")
+    m1_diff = aggregate_group("postfix_m1", pf_runs("postfix_m1", t1))
+    check(m1_diff["pass"] and m1_diff["cells"][0]["cross_arm_bit_identical"] is False,
+          "postfix_m1 reports other tokens between two Speed kernels without failing")
+
+    pf_receipt = dict(receipt_mock, groups_selected=list(POSTFIX_GROUP_CHOICES), groups_completed=list(POSTFIX_GROUP_CHOICES),
+                      groups={g: aggregate_group(g, pf_runs(g, t0)) for g in POSTFIX_GROUP_CHOICES}, postfix_binary_banner="on")
+    pf_receipt["decision_summary"] = build_decision_summary(pf_receipt)
+    pv = pf_receipt["decision_summary"]["postfix_verification"]
+    check(len(pv) == 6 and all(c["base_arm"] == "default" for c in pv if c["group"] != "postfix_m1") and pv[0]["base_arm"] == "m1_fast_0"
+          and pv[0]["arms"]["default"]["wall_delta_pct_vs_base"] == round(-300.0 / 46.0, 4), f"postfix_verification summary: {pv[:1]}")
+    check("postfix_verification" not in receipt_mock["decision_summary"], "pre-fix summary has no post-fix section")
+    pf_md = render_md(pf_receipt)
+    check("Post-fix Verification" in pf_md and all(f"`{g}`" in pf_md for g in POSTFIX_GROUP_CHOICES) and "draft_q8_abba" not in pf_md
+          and "Post-fix Verification" not in md_raw, "post-fix and pre-fix reports are separate")
+
+    def resolved(*argv: str) -> argparse.Namespace:
+        a = build_parser().parse_args(argv)
+        resolve_campaign_args(a)
+        return a
+
+    def refused(*argv: str) -> bool:
+        try:
+            resolved(*argv)
+        except ValueError:
+            return True
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="muse682_postfix_") as td:
+        oj, om = Path(td) / "pf.json", Path(td) / "pf.md"
+        out_args = ("--out-json", str(oj), "--out-md", str(om))
+        a = resolved("--postfix", *out_args)
+        check(parse_groups(a.groups) == list(POSTFIX_GROUP_CHOICES) and a.log_dir == POSTFIX_LOG_DIR, "--postfix selects its three groups")
+        check(parse_groups(resolved("--postfix", "--groups", "postfix_m1", *out_args).groups) == ["postfix_m1"], "--postfix with a subset")
+        check(refused("--postfix", "--groups", "nodraft_q8"), "--postfix refuses pre-fix groups")
+        a = resolved()
+        check((a.out_json, a.out_md, a.log_dir) == (DEFAULT_OUT_JSON, DEFAULT_OUT_MD, DEFAULT_LOG_DIR), "pre-fix output defaults kept")
+        pre_json, pre_md = str(REPO_ROOT / DEFAULT_OUT_JSON), str(REPO_ROOT / DEFAULT_OUT_MD)
+        check(refused("--postfix", "--out-json", pre_json, "--out-md", str(om)) and refused("--postfix", "--out-json", str(oj), "--out-md", pre_md),
+              "--postfix refuses the paths of the pre-fix receipt")
+        write_outputs(pf_receipt, oj, om)
+        check(not refused("--postfix", *out_args) and json.loads(oj.read_text(encoding="utf-8"))["groups"].keys() == set(POSTFIX_GROUP_CHOICES),
+              "an earlier post-fix receipt may be replaced")
+        ref = prefix_receipt_reference(oj)
+        check(ref is not None and ref["sha256"] == hashlib.sha256(oj.read_bytes()).hexdigest()
+              and prefix_receipt_reference(Path(td) / "none.json") is None, "prefix_receipt_reference hashes, None when absent")
+        write_outputs(receipt_mock, oj, om)
+        kept = oj.read_bytes()
+        check(refused("--postfix", *out_args) and oj.read_bytes() == kept, "a copy of a pre-fix receipt is refused too")
+        oj.write_text("not json", encoding="utf-8")
+        check(refused("--postfix", *out_args), "an unreadable file is refused")
 
     if failures:
         for f in failures:

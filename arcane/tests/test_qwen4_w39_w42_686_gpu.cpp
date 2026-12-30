@@ -577,7 +577,11 @@ void run_host_w42_qsa_tests() {
 
     // 3a. Exhaustive validation against REAL production b70::qwen4_wide::fast::validate_verify_launch & fill_verify_row_table.
     alignas(64) uint8_t k_buf[256]{}, v_buf[256]{};
+#ifdef B70_SHARED_HOST_ONLY
     alignas(64) uint16_t k_sc_buf[64]{}, v_sc_buf[64]{};
+#else
+    alignas(64) sycl::half k_sc_buf[64]{}, v_sc_buf[64]{};
+#endif
     alignas(64) float q_buf[256]{}, o_buf[256]{};
 
     auto make_base_args = [&](int kv_heads, int splits, int slot_ctx, bool q8) {

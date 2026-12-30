@@ -8,6 +8,7 @@
 - Groups completed: `draft_q8_abba, nodraft_q8, fp16_ref, lossless_fp16_sanity, prof_attn` · Groups selected: `draft_q8_abba, nodraft_q8, fp16_ref, lossless_fp16_sanity, prof_attn`
 - Campaign policy: fresh `--serve` process per arm-run, never re-baselined journal cursor, synchronous `R` barrier after `@@DONE` before reading stderr slices, leader-only cleanup (no `killpg`).
 - **Merged provenance:** Part 1 (`draft_q8_abba, nodraft_q8`) + Part 2 (`fp16_ref, lossless_fp16_sanity, prof_attn`, stderr logs under `part2/`); `prompts_sha256_identical_across_parts=True`.
+- **Post-fix verification (`M1_FAST` decoupled, `SLM_V2` opt-in `default=0`):** see [muse-682-roles-slm-postfix-steve-b70s.md](muse-682-roles-slm-postfix-steve-b70s.md).
 
 ## 1. `draft_q8_abba` — equivalent-work wall ms/step vs tok/s (UNINSTRUMENTED ABBA `[0,1,1,0]`)
 
