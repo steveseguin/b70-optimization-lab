@@ -3202,6 +3202,65 @@ def _sampling_command(req: dict[str, Any]) -> bytes | None:
             f"rep={rep} rep_n={rep_n} seed={seed}\n").encode("ascii")
 
 
+def _worker_forbids_exclusive_f(engine: Any, scheduler: Any | None = None) -> bool:
+    """True when a multi-slot worker rejects single-sequence exclusive F/G commands (#793).
+
+    DeepSeek-V4.1's multi-slot graph (wide_slots_ > 1) enforces WC/W-only execution in
+    check_chunk() and rejects exclusive F/G with an error that triggers worker recovery.
+    Other wide graphs (Qwen4, Gemma4, Dense, Muse, Inkling2) support draining wide slots
+    for exclusive F/G unless their @@CAP explicitly advertises exclusive_f=0.
+    """
+    caps = getattr(engine, "capabilities", None) or {}
+    if caps.get("exclusive_f") == "0":
+        return True
+    slots = int(getattr(engine, "slots", 1) or 1)
+    return (slots > 1 or scheduler is not None) and getattr(engine, "arch", "") == "deepseek41"
+
+
+def _wide_sampling_available(engine: Any, scheduler: Any | None) -> bool:
+    """True when non-greedy sampling runs natively on wide slots (WS) without exclusive F/G."""
+    if scheduler is None:
+        return False
+    return bool(getattr(scheduler, "wide_sampling_enabled", False)
+                or getattr(engine, "supports_wide_sampling", False))
+
+
+def _worker_can_sample(engine: Any, scheduler: Any | None) -> bool:
+    """True when a replica can actually execute non-greedy sampling without hitting a forbidden route."""
+    if _worker_forbids_exclusive_f(engine, scheduler):
+        return _wide_sampling_available(engine, scheduler)
+    return bool(getattr(engine, "supports_sampling", False) or _wide_sampling_available(engine, scheduler))
+
+
+def _exclusive_f_rejection_reason(
+    engine: Any,
+    scheduler: Any | None,
+    *,
+    has_sampling: bool = False,
+    has_json: bool = False,
+    has_images: bool = False,
+) -> str | None:
+    """Return a client-facing error when a request requires exclusive F/G on a worker that forbids it."""
+    if not _worker_forbids_exclusive_f(engine, scheduler):
+        return None
+    reasons: list[str] = []
+    if has_sampling and not _wide_sampling_available(engine, scheduler):
+        reasons.append("non-greedy sampling (wide_sampling=0)")
+    if has_json:
+        reasons.append("constrained JSON/grammar output")
+    if has_images:
+        reasons.append("native image input")
+    if not reasons:
+        return None
+    arch = getattr(engine, "arch", "this") or "this"
+    slots = int(getattr(engine, "slots", 1) or 1)
+    joined = ", ".join(reasons)
+    return (
+        f"This multi-slot {arch} worker (slots={slots}) cannot run exclusive single-sequence F/G decoding "
+        f"required for {joined}; use greedy decoding on multi-slot workers or start the worker with --slots 1"
+    )
+
+
 # Qwen4 official reasoning efforts (chat_template.jinja: off | low | high | xhigh) and accepted aliases.
 QWEN4_EFFORTS = ("off", "low", "high", "xhigh")
 _QWEN4_EFFORT_ALIASES = {
@@ -8185,6 +8244,24 @@ class ContinuousBatchScheduler:
             req.out_queue.put(("done", ("length", 0)))
             return req
         with self._cond:
+            if req.requires_f:
+                excl_err = _exclusive_f_rejection_reason(
+                    self.worker,
+                    self,
+                    has_sampling=req.sampling is not None,
+                    has_json=req.json_cmd is not None,
+                    has_images=bool(requires_f and req.json_cmd is None and req.sampling is None),
+                )
+                if excl_err is None and _worker_forbids_exclusive_f(self.worker, self):
+                    arch = getattr(self.worker, "arch", "this") or "this"
+                    slots = int(getattr(self.worker, "slots", 1) or 1)
+                    excl_err = (
+                        f"This multi-slot {arch} worker (slots={slots}) cannot run exclusive single-sequence "
+                        "F/G decoding; use greedy wide-batch decoding or start the worker with --slots 1"
+                    )
+                if excl_err is not None:
+                    req.out_queue.put(("err", UnsupportedInput(excl_err)))
+                    return req
             if (req.sampling is not None and req.requires_f and self._wide_sampling
                     and not getattr(self.worker, "supports_sampling", False)):
                 # WS applies only to wide slots. An exclusive F/G transaction would skip S and run greedy.
@@ -11770,6 +11847,9 @@ class _RealtimeTurn:
         if sampling is not None and (getattr(eng, "supports_sampling", False) or (
                 scheduler is not None and getattr(eng, "supports_wide_sampling", False))):
             command = _sampling_command(sampling)
+            excl_err = _exclusive_f_rejection_reason(eng, scheduler, has_sampling=command is not None)
+            if excl_err is not None:
+                raise UnsupportedInput(excl_err)
         elif self.strict_params and sampling is not None and (names := _non_greedy_params(sampling)):
             raise UnsupportedInput("This engine build does not support non-greedy sampling (sampling=0): "
                                    + ", ".join(names))
@@ -12449,14 +12529,14 @@ def make_http_handler(
             "client_capabilities": {
                 "chat": chat,
                 "text_parts": chat,
-                "sampling": chat and all(getattr(r.engine, "supports_sampling", False)
-                                         or (getattr(r.engine, "supports_wide_sampling", False)
-                                             and getattr(r, "scheduler", None) is not None) for r in live),
+                "sampling": chat and all(_worker_can_sample(r.engine, getattr(r, "scheduler", None)) for r in live),
                 "thinking_control": chat and thinking,
                 "vision": chat and vision,
                 "audio_input": chat and bool(audio_helper),
                 "json_schema": chat and getattr(primary_eng, "supports_json_schema", False)
-                               and all(getattr(r.engine, "supports_json_schema", False) for r in live),
+                               and all(getattr(r.engine, "supports_json_schema", False)
+                                       and not _worker_forbids_exclusive_f(r.engine, getattr(r, "scheduler", None))
+                                       for r in live),
                 "tts": bool(tts_helper or voice_server),
                 "audio_transcriptions": bool(audio_helper or voice_server),
                 "audio_live_input": live_manager is not None,
@@ -14080,6 +14160,15 @@ def make_http_handler(
                             add_warning(
                                 f"non-greedy sampling parameters ignored (engine sampling=0): {names}"
                             )
+                    excl_err = _exclusive_f_rejection_reason(
+                        target_eng,
+                        target.scheduler,
+                        has_sampling=result is not None,
+                        has_json=json_cmd is not None,
+                        has_images=is_chat and bool(images),
+                    )
+                    if excl_err is not None:
+                        raise UnsupportedInput(excl_err)
                     if (result is not None and not getattr(target_eng, "supports_sampling", False)
                             and (json_cmd is not None or bool(images) or target.scheduler is None)):
                         # WS configures wide slots only; exclusive F/G (JSON/grammar, images, single-slot) skips S.

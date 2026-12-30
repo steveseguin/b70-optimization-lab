@@ -90,6 +90,8 @@ public:
         mask_ = nb - 1u;
         buckets_.assign(nb, Bucket{});
         indexed_ = 0;
+        epoch_ = 0u;
+        anchor_count_ = 0;
         generation_ = 1u;
     }
 
@@ -97,14 +99,31 @@ public:
     size_t bucket_count() const noexcept { return buckets_.size(); }
     size_t memory_bytes() const noexcept { return buckets_.capacity() * sizeof(Bucket); }
     int indexed_len() const noexcept { return indexed_; }
+    uint64_t epoch() const noexcept { return epoch_; }
+    uint64_t invalidation_count() const noexcept { return invalidations_; }
 
     // O(1) generation-stamped reset (zero heap allocations; sweeps only on uint32 wrap).
     void clear() noexcept {
         indexed_ = 0;
+        anchor_count_ = 0;
         ++generation_;
         if (generation_ == 0u) {
             for (auto& b : buckets_) b.gen = 0u;
             generation_ = 1u;
+        }
+    }
+
+    // Explicit slot/request recycle reset with optional monotonic epoch stamp.
+    void reset(uint64_t new_epoch = 0u) noexcept {
+        clear();
+        epoch_ = new_epoch;
+    }
+
+    // Advance/change slot or request epoch; triggers O(1) invalidation if epoch changed.
+    void set_epoch(uint64_t new_epoch) noexcept {
+        if (new_epoch != epoch_) {
+            ++invalidations_;
+            reset(new_epoch);
         }
     }
 
@@ -126,12 +145,28 @@ public:
     }
 
     // Incrementally index new followers in hist[0 .. len) with zero heap allocations.
+    // Detects truncation (len < indexed_), epoch changes, AND same-length/longer prefix rewrites
+    // via O(1) sampled content anchors (full exact coverage for len <= 32; head+tail+strided anchors
+    // for larger prefixes; callers recycling a slot with an isolated interior edit should also call
+    // reset() or bump epoch).
+    void sync(const int32_t* hist, int len, uint64_t req_epoch) noexcept {
+        if (req_epoch != epoch_) {
+            ++invalidations_;
+            reset(req_epoch);
+        }
+        sync(hist, len);
+    }
+
     void sync(const int32_t* hist, int len) noexcept {
         if (buckets_.empty() || !hist || len < 0) return;
-        if (len < indexed_) clear();
+        if (len < indexed_ || !anchors_match(hist, len)) {
+            if (indexed_ > 0) ++invalidations_;
+            clear();
+        }
         const int n = cfg_.ngram_n;
         if (len <= n) {
             indexed_ = len;
+            record_anchors(hist, len);
             return;
         }
         const int start_j = std::max(n, indexed_);
@@ -148,10 +183,25 @@ public:
             insert_key(hash_ngram(hist + (j - n), n), j);
         }
         indexed_ = len;
+        record_anchors(hist, len);
     }
 
     // Propose up to min(max_out, cfg_.max_draft) tokens following (hist[0..len-1], cur_tok).
     // Strictly O(K * max_left_context) work and ZERO heap allocations.
+    int propose(const int32_t* hist,
+                int len,
+                int32_t cur_tok,
+                int max_out,
+                int32_t* out,
+                ProposalDiag* out_diag,
+                uint64_t req_epoch) noexcept {
+        if (req_epoch != epoch_) {
+            ++invalidations_;
+            reset(req_epoch);
+        }
+        return propose(hist, len, cur_tok, max_out, out, out_diag);
+    }
+
     int propose(const int32_t* hist,
                 int len,
                 int32_t cur_tok,
@@ -312,11 +362,53 @@ private:
         return nullptr;
     }
 
+    static constexpr int kMaxAnchors = 32;
+    struct Anchor {
+        int32_t pos = 0;
+        int32_t tok = 0;
+    };
+
+    bool anchors_match(const int32_t* hist, int len) const noexcept {
+        for (int i = 0; i < anchor_count_; ++i) {
+            const Anchor& a = anchors_[static_cast<size_t>(i)];
+            if (a.pos < 0 || a.pos >= len || hist[a.pos] != a.tok) return false;
+        }
+        return true;
+    }
+
+    void record_anchors(const int32_t* hist, int len) noexcept {
+        anchor_count_ = 0;
+        if (!hist || len <= 0) return;
+        if (len <= kMaxAnchors) {
+            for (int p = 0; p < len; ++p) {
+                anchors_[static_cast<size_t>(anchor_count_++)] = Anchor{p, hist[p]};
+            }
+            return;
+        }
+        // First 8 tokens, last 8 tokens, and 16 evenly strided interior tokens (O(1) bounded).
+        for (int p = 0; p < 8; ++p) {
+            anchors_[static_cast<size_t>(anchor_count_++)] = Anchor{p, hist[p]};
+        }
+        const int inner_start = 8;
+        const int inner_span = len - 16;
+        for (int i = 0; i < 16; ++i) {
+            const int p = inner_start + static_cast<int>((static_cast<int64_t>(i) * inner_span) / 16);
+            anchors_[static_cast<size_t>(anchor_count_++)] = Anchor{p, hist[p]};
+        }
+        for (int p = len - 8; p < len; ++p) {
+            anchors_[static_cast<size_t>(anchor_count_++)] = Anchor{p, hist[p]};
+        }
+    }
+
     RankerConfig cfg_{};
     size_t mask_ = 0;
     std::vector<Bucket> buckets_;
     int indexed_ = 0;
     uint32_t generation_ = 1u;
+    uint64_t epoch_ = 0u;
+    uint64_t invalidations_ = 0u;
+    int anchor_count_ = 0;
+    std::array<Anchor, kMaxAnchors> anchors_{};
 };
 
 } // namespace b70::suffix_ranker

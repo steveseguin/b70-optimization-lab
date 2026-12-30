@@ -1,8 +1,10 @@
 // arcane/tests/test_suffix_match_ranker_132_cpu.cpp
-// Issue #132: Unit tests, zero-hot-alloc verification, TSan stress, and deterministic
-// CPU replay benchmark comparing LatestOnly (K=1) vs Bounded Multi-Match Left-Context
-// Ranking (K=4, K=8) across code-edit, JSON-tool, and long-context multi-turn fixtures.
+// Issue #132: Unit tests, zero-hot-alloc verification, same-length rewrite & epoch/slot-recycle
+// invalidation tests, TSan stress, and TRUE SEQUENTIAL speculative-verifier replay benchmark
+// (cursor advances by 1 + accepted per target verify step!) comparing exact b70::RuntimePromptLookup
+// against SuffixMatchRanker (K=1, K=4, K=8) across code-edit, JSON-tool, and 16K multi-turn fixtures.
 
+#include "runtime/prompt_lookup.hpp"
 #include "runtime/suffix_match_ranker.hpp"
 
 #include <atomic>
@@ -42,13 +44,13 @@ namespace {
 
 using namespace b70::suffix_ranker;
 
-int g_checks = 0;
-int g_failures = 0;
+std::atomic<int> g_checks{0};
+std::atomic<int> g_failures{0};
 
 void check(bool cond, const char* msg) {
-    ++g_checks;
+    g_checks.fetch_add(1, std::memory_order_relaxed);
     if (!cond) {
-        ++g_failures;
+        g_failures.fetch_add(1, std::memory_order_relaxed);
         std::fprintf(stderr, "[FAIL] %s\n", msg);
     }
 }
@@ -65,12 +67,6 @@ void test_default_off_and_safety_contracts() {
     check(parse_suffix_match_ranker_env("TRUE"), "#132: env TRUE -> ON");
 
     // Verify longest left-context agreement beats stale latest-only boilerplate!
-    // History:
-    //   [0..9]:   100 101 102 103 104 105 [10 11 12] -> 700 701 702 703 704 705
-    //   [16..24]: 200 201 202 [10 11 12] -> 800 801 802
-    // Query suffix: 100 101 102 103 104 105 10 11 + cur_tok=12
-    // Latest-only (K=1) picks [800 801 802] (only 3-tok match);
-    // Ranked (K=4) picks [700 701 702 703 704 705] (9-tok left-context match)!
     std::vector<int32_t> hist = {
         100, 101, 102, 103, 104, 105, 10, 11, 12, 700, 701, 702, 703, 704, 705,
         200, 201, 202, 10, 11, 12, 800, 801, 802,
@@ -127,7 +123,6 @@ void test_default_off_and_safety_contracts() {
     r4.clear();
     int32_t bad_out[4]{};
     const int nb = r4.propose(bad_hist.data(), static_cast<int>(bad_hist.size()), 52, 4, bad_out);
-    // Candidate at pos=3 has -1 immediately -> rejected; candidate at pos=9 has [60, 61] then 250000 (>= vocab_limit) -> truncated to 2!
     check(nb == 2 && bad_out[0] == 60 && bad_out[1] == 61,
           "#132: negative sentinel & out-of-vocab tokens safely rejected/truncated");
     check(r4.propose(bad_hist.data(), static_cast<int>(bad_hist.size()), -5, 4, bad_out) == 0,
@@ -149,76 +144,217 @@ void test_default_off_and_safety_contracts() {
           "#132: history rewind clears stale index safely");
 }
 
-struct ReplayMetrics {
-    int total_steps = 0;
-    int proposed_steps = 0;
-    int hit_ge1_steps = 0;
-    int hit_ge2_steps = 0;
-    int total_accepted_tokens = 0;
+void test_same_length_rewrite_and_epoch_recycle_invalidation() {
+    RankerConfig cfg{};
+    cfg.enabled = true;
+    cfg.ngram_n = 3;
+    cfg.max_candidates = 4;
+    cfg.max_left_context = 32;
+    cfg.max_draft = 4;
+    cfg.min_draft = 1;
+    cfg.vocab_limit = 200000;
+    cfg.table_buckets = 1024u;
+
+    SuffixMatchRanker r;
+    r.configure(cfg);
+
+    // 1) Same-length in-place rewrite WITHOUT caller calling reset():
+    //    Old request indexed trigram {10,11,12} -> {700,701,702} at pos 6;
+    //    New request of IDENTICAL length replaces buffer with {30,31,32} -> {888,889,890} at pos 6!
+    std::vector<int32_t> req_a = {
+        1, 2, 3, 10, 11, 12, 700, 701, 702, 4, 5, 10, 11
+    };
+    int32_t out[4]{};
+    const int na = r.propose(req_a.data(), static_cast<int>(req_a.size()), 12, 3, out);
+    check(na == 3 && out[0] == 700 && out[1] == 701 && out[2] == 702,
+          "#132 rewrite: initial request A matches {700,701,702}");
+
+    const uint64_t inv_before = r.invalidation_count();
+    std::vector<int32_t> req_b = {
+        9, 8, 7, 30, 31, 32, 888, 889, 890, 4, 5, 30, 31
+    };
+    check(req_b.size() == req_a.size(), "#132 rewrite: req_b has exact same length as req_a");
+    g_hot_allocs.store(0, std::memory_order_relaxed);
+    g_track_allocs.store(true, std::memory_order_relaxed);
+    const int nb = r.propose(req_b.data(), static_cast<int>(req_b.size()), 32, 3, out);
+    g_track_allocs.store(false, std::memory_order_relaxed);
+    check(g_hot_allocs.load(std::memory_order_relaxed) == 0u,
+          "#132 rewrite: same-length invalidation + rebuild performs 0 heap allocations");
+    check(r.invalidation_count() > inv_before && nb == 3 && out[0] == 888 && out[1] == 889 && out[2] == 890,
+          "#132 rewrite: same-length rewrite automatically invalidates stale index and finds new {888,889,890}");
+
+    // 2) Longer in-place rewrite WITHOUT caller calling reset():
+    const uint64_t inv_before2 = r.invalidation_count();
+    std::vector<int32_t> req_c = {
+        99, 98, 97, 40, 41, 42, 601, 602, 603, 50, 51, 52, 53, 40, 41
+    };
+    check(req_c.size() > req_b.size(), "#132 rewrite: req_c is strictly longer than req_b");
+    const int nc = r.propose(req_c.data(), static_cast<int>(req_c.size()), 42, 3, out);
+    check(r.invalidation_count() > inv_before2 && nc == 3 && out[0] == 601 && out[1] == 602 && out[2] == 603,
+          "#132 rewrite: longer rewrite automatically invalidates stale index and finds new {601,602,603}");
+
+    // 3) Large-prefix (>32 tokens) isolated interior mutation at an unsampled offset:
+    //    Negative test: without epoch bump/reset(), O(1) anchors only inspect 32 sampled positions,
+    //    so a caller that mutates an unsampled interior trigram in-place MUST bump epoch / call reset().
+    //    Positive test: bumping epoch via propose(..., epoch+1) or reset(epoch+1) immediately invalidates
+    //    and discovers the newly rewritten interior trigram with 0 heap allocations!
+    std::vector<int32_t> large(200, 1000);
+    for (int i = 0; i < 200; ++i) large[static_cast<size_t>(i)] = 10000 + i;
+    // Choose an unsampled interior position (stride for len=200 is floor(i*184/16)+8 -> 8,19,31,42,...; pos 12..15 is unsampled).
+    large[198] = 777;
+    large[199] = 778;
+    r.reset(10u);
+    check(r.propose(large.data(), static_cast<int>(large.size()), 779, 3, out, nullptr, 10u) == 0,
+          "#132 epoch: trigram {777,778,779} absent at epoch 10");
+
+    // Mutate unsampled interior positions [11..16] in place without changing length or anchors.
+    large[11] = 777;
+    large[12] = 778;
+    large[13] = 779;
+    large[14] = 9001;
+    large[15] = 9002;
+    large[16] = 9003;
+    // Negative contract check: same epoch=10 without reset does not rescan unsampled interior offset.
+    const int n_same_epoch = r.propose(large.data(), static_cast<int>(large.size()), 779, 3, out, nullptr, 10u);
+    check(n_same_epoch == 0,
+          "#132 epoch negative: unsampled interior mutation under unchanged epoch is not rescanned");
+
+    // Positive contract check: bumping epoch to 11 triggers O(1) invalidation + full re-index with 0 allocs!
+    g_hot_allocs.store(0, std::memory_order_relaxed);
+    g_track_allocs.store(true, std::memory_order_relaxed);
+    const int n_new_epoch = r.propose(large.data(), static_cast<int>(large.size()), 779, 3, out, nullptr, 11u);
+    g_track_allocs.store(false, std::memory_order_relaxed);
+    check(g_hot_allocs.load(std::memory_order_relaxed) == 0u,
+          "#132 epoch positive: epoch-driven invalidation + rebuild performs 0 heap allocations");
+    check(n_new_epoch == 3 && out[0] == 9001 && out[1] == 9002 && out[2] == 9003 && r.epoch() == 11u,
+          "#132 epoch positive: epoch bump invalidates and recovers interior rewrite {9001,9002,9003}");
+
+    // Explicit reset(12) clears indexed state cleanly and updates epoch.
+    r.reset(12u);
+    check(r.indexed_len() == 0 && r.epoch() == 12u, "#132 epoch: explicit reset() clears index and updates epoch");
+}
+
+struct SeqReplayMetrics {
+    int generated_tokens = 0;         // Exact count of target tokens produced after prompt_len
+    int verify_steps = 0;             // Actual target-model forward/verify iterations (fewer = faster!)
+    int proposed_steps = 0;           // Verify steps where drafter emitted >= 1 draft token
+    int total_proposed_tokens = 0;    // Total draft tokens proposed (proposal verification cost)
+    int committed_accepted_tokens = 0;// Non-overlapping sequential accepted draft tokens
+    int wasted_draft_tokens = 0;      // total_proposed_tokens - committed_accepted_tokens
+    double tokens_per_step = 1.0;     // generated_tokens / verify_steps
     double mean_ns = 0.0;
-    double worst_ns = 0.0;
     size_t mem_bytes = 0;
 };
 
-ReplayMetrics run_replay(const std::vector<int32_t>& prompt_and_gen,
-                         int prompt_len,
-                         int max_candidates,
-                         int ngram_n = 3,
-                         int max_draft = 8) {
+template <typename ProposeFn>
+SeqReplayMetrics run_sequential_verifier_loop(const std::vector<int32_t>& seq,
+                                              int prompt_len,
+                                              int max_draft,
+                                              size_t mem_bytes,
+                                              ProposeFn&& propose_fn) {
+    SeqReplayMetrics m{};
+    m.mem_bytes = mem_bytes;
+    const int total = static_cast<int>(seq.size());
+    // seq[prompt_len] is the first generated token (from prompt prefill);
+    // remaining tokens seq[prompt_len + 1 .. total - 1] are produced by sequential verify steps!
+    // Each verify step starts with committed prefix seq[0 .. pos] (cur_tok = seq[pos]),
+    // verifies nd draft tokens against seq[pos + 1 .. pos + nd], accepts `acc` tokens,
+    // emits 1 bonus target token at seq[pos + 1 + acc], and advances pos += 1 + acc!
+    int pos = prompt_len;
+    int32_t draft[kMaxDraftCap]{};
+    double sum_ns = 0.0;
+    int committed_generated = 0;
+
+    while (pos + 1 < total) {
+        const int32_t cur_tok = seq[static_cast<size_t>(pos)];
+        const int remaining = (total - 1) - pos;
+        const int step_cap = std::min(max_draft, remaining);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        const int nd = propose_fn(seq.data(), pos, cur_tok, step_cap, draft);
+        const auto t1 = std::chrono::steady_clock::now();
+        sum_ns += std::chrono::duration<double, std::nano>(t1 - t0).count();
+
+        ++m.verify_steps;
+        int acc = 0;
+        if (nd > 0) {
+            ++m.proposed_steps;
+            m.total_proposed_tokens += nd;
+            while (acc < nd && pos + 1 + acc < total &&
+                   draft[acc] == seq[static_cast<size_t>(pos + 1 + acc)]) {
+                ++acc;
+            }
+            m.committed_accepted_tokens += acc;
+            m.wasted_draft_tokens += (nd - acc);
+        }
+        // True sequential speculative step advance: `acc` accepted draft tokens + 1 target bonus token!
+        const int advance = std::min(1 + acc, remaining);
+        pos += advance;
+        committed_generated += advance;
+    }
+
+    m.generated_tokens = (total - 1) - prompt_len;
+    check(committed_generated == m.generated_tokens,
+          "#132 replay invariant: sum(1 + acc) equals exact generated token count");
+    check(m.committed_accepted_tokens <= m.generated_tokens,
+          "#132 replay invariant: committed accepted tokens never exceed generated tokens");
+    m.tokens_per_step = m.verify_steps > 0
+        ? static_cast<double>(m.generated_tokens) / static_cast<double>(m.verify_steps)
+        : 1.0;
+    m.mean_ns = m.verify_steps > 0 ? sum_ns / static_cast<double>(m.verify_steps) : 0.0;
+    return m;
+}
+
+SeqReplayMetrics run_runtime_prompt_lookup_replay(const std::vector<int32_t>& seq,
+                                                  int prompt_len,
+                                                  int ngram_n,
+                                                  int max_draft,
+                                                  bool allow_bigram_fallback) {
+    b70::RuntimePromptLookup base;
+    base.configure(max_draft, ngram_n, static_cast<int>(seq.size()) + 16, allow_bigram_fallback);
+    base.sync(seq.data(), prompt_len);
+    return run_sequential_verifier_loop(
+        seq, prompt_len, max_draft, base.followers_capacity_bytes(),
+        [&](const int32_t* h, int len, int32_t cur, int cap, int32_t* out) {
+            return base.propose(h, len, cur, cap, out);
+        });
+}
+
+SeqReplayMetrics run_ranker_replay(const std::vector<int32_t>& seq,
+                                   int prompt_len,
+                                   int max_candidates,
+                                   int ngram_n = 3,
+                                   int max_draft = 7,
+                                   size_t table_buckets = 16384u) {
     RankerConfig cfg{};
     cfg.enabled = true;
     cfg.ngram_n = ngram_n;
     cfg.max_candidates = max_candidates;
     cfg.max_left_context = 32;
     cfg.max_draft = max_draft;
-    cfg.min_draft = 2;
+    cfg.min_draft = 1;
     cfg.vocab_limit = 250000;
-    cfg.table_buckets = 16384u;
+    // Size buckets to keep <=50% load factor (matching RuntimePromptLookup's 2*max_ctx rule!).
+    size_t min_buckets = table_buckets;
+    while (min_buckets < seq.size() * 2u && min_buckets < (size_t{1} << 20)) min_buckets <<= 1u;
+    cfg.table_buckets = min_buckets;
 
     SuffixMatchRanker ranker;
     ranker.configure(cfg);
-
-    ReplayMetrics m{};
-    m.mem_bytes = ranker.memory_bytes();
-
-    // Index initial prompt prefix once.
-    ranker.sync(prompt_and_gen.data(), prompt_len);
-
-    int32_t draft[kMaxDraftCap]{};
-    double sum_ns = 0.0;
-    const int total = static_cast<int>(prompt_and_gen.size());
-    for (int pos = prompt_len; pos + 1 < total; ++pos) {
-        const int32_t cur_tok = prompt_and_gen[static_cast<size_t>(pos)];
-        const auto t0 = std::chrono::steady_clock::now();
-        const int nd = ranker.propose(prompt_and_gen.data(), pos, cur_tok, max_draft, draft);
-        const auto t1 = std::chrono::steady_clock::now();
-        const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
-        sum_ns += ns;
-        if (ns > m.worst_ns) m.worst_ns = ns;
-        ++m.total_steps;
-        if (nd > 0) {
-            ++m.proposed_steps;
-            int acc = 0;
-            while (acc < nd && pos + 1 + acc < total &&
-                   draft[acc] == prompt_and_gen[static_cast<size_t>(pos + 1 + acc)]) {
-                ++acc;
-            }
-            if (acc >= 1) ++m.hit_ge1_steps;
-            if (acc >= 2) ++m.hit_ge2_steps;
-            m.total_accepted_tokens += acc;
-        }
-    }
-    m.mean_ns = m.total_steps > 0 ? sum_ns / static_cast<double>(m.total_steps) : 0.0;
-    return m;
+    ranker.sync(seq.data(), prompt_len);
+    return run_sequential_verifier_loop(
+        seq, prompt_len, max_draft, ranker.memory_bytes(),
+        [&](const int32_t* h, int len, int32_t cur, int cap, int32_t* out) {
+            return ranker.propose(h, len, cur, cap, out);
+        });
 }
 
 // Deterministic realistic fixtures:
-// 1) Code-edit: 4 functions sharing common boilerplate n-grams ("if (", "return ", "const auto&"),
-//    then generation edits function #0 (earlier in file, overwritten in latest-only by functions #1..#3!).
+// 1) Code-edit: 6 functions sharing common boilerplate n-grams ("if (", "return ", "const auto&"),
+//    then generation edits functions #0..#2 (each shadowed by #3..#5 in latest-only lookup).
 std::pair<std::vector<int32_t>, int> build_code_edit_fixture() {
     std::vector<int32_t> seq;
     auto push_fn = [&](int fn_id, int body_base, bool modified_tail) {
-        // Signature + shared boilerplate n-grams (10,11,12 = "if (", 20,21,22 = "return ", 30,31,32 = "const auto&")
         for (int i = 0; i < 6; ++i) seq.push_back(1000 + fn_id * 100 + i);
         seq.insert(seq.end(), {10, 11, 12});
         for (int i = 0; i < 10; ++i) seq.push_back(body_base + i);
@@ -229,13 +365,11 @@ std::pair<std::vector<int32_t>, int> build_code_edit_fixture() {
     };
     for (int f = 0; f < 6; ++f) push_fn(f, 2000 + f * 200, false);
     const int prompt_len = static_cast<int>(seq.size());
-    // Assistant rewrites functions 0, 1, 2 (each shadowed by functions 3, 4, 5 in latest-only!).
     for (int f = 0; f < 3; ++f) push_fn(f, 2000 + f * 200, (f == 2));
     return {seq, prompt_len};
 }
 
-// 2) JSON-tool fixture: 5 tool calls sharing identical JSON envelope n-grams (40,41,42 = "{\"tool\":",
-//    50,51,52 = "\"args\":{", 60,61,62 = "\",\"path\":\""), then assistant repeats tool #0 & #1 schemas.
+// 2) JSON-tool fixture: 6 tool calls sharing identical JSON envelope n-grams, then repeating #0..#2.
 std::pair<std::vector<int32_t>, int> build_json_tool_fixture() {
     std::vector<int32_t> seq;
     auto push_call = [&](int tool_id, int payload_base) {
@@ -253,19 +387,18 @@ std::pair<std::vector<int32_t>, int> build_json_tool_fixture() {
     return {seq, prompt_len};
 }
 
-// 3) Long-context multi-turn (16K tokens): target paragraph appears early, followed by 15K tokens
-//    containing 6 later occurrences of the same common 3-gram intro with different continuations.
+// 3) Long-context multi-turn (16K tokens): target paragraphs appear early, followed by 15K tokens
+//    containing 5 decoy occurrences of the same common 3-gram intro with different continuations.
 std::pair<std::vector<int32_t>, int> build_long_multiturn_fixture() {
     std::vector<int32_t> seq;
     seq.reserve(16600u);
     auto push_para = [&](int tag, int body_base) {
         for (int i = 0; i < 8; ++i) seq.push_back(9000 + tag * 40 + i);
-        seq.insert(seq.end(), {70, 71, 72}); // common transition trigram
+        seq.insert(seq.end(), {70, 71, 72});
         for (int i = 0; i < 24; ++i) seq.push_back(body_base + i);
     };
     push_para(0, 20000);
     push_para(1, 21000);
-    // Intervening multi-turn noise (~15K tokens) with 5 decoy occurrences of {70, 71, 72}.
     uint64_t rng = 0x123456789ABCDEF0ull;
     for (int block = 0; block < 5; ++block) {
         for (int i = 0; i < 3000; ++i) {
@@ -291,34 +424,51 @@ void run_replay_benchmarks() {
         {"long_16k_multiturn", build_long_multiturn_fixture()},
     };
 
-    std::printf("=== #132 Suffix Match Ranking CPU Replay Benchmark (K=1 latest vs K=4 vs K=8) ===\n");
-    for (const auto& b : benches) {
-        const auto m1 = run_replay(b.data.first, b.data.second, 1);
-        const auto m4 = run_replay(b.data.first, b.data.second, 4);
-        const auto m8 = run_replay(b.data.first, b.data.second, 8);
-        const double lift4 = m1.total_accepted_tokens > 0
-            ? 100.0 * (static_cast<double>(m4.total_accepted_tokens - m1.total_accepted_tokens) /
-                       static_cast<double>(m1.total_accepted_tokens))
-            : 0.0;
-        const double lift8 = m1.total_accepted_tokens > 0
-            ? 100.0 * (static_cast<double>(m8.total_accepted_tokens - m1.total_accepted_tokens) /
-                       static_cast<double>(m1.total_accepted_tokens))
-            : 0.0;
-        std::printf("  %-18s | K=1: hit>=2=%3d/%3d acc=%4d (mean=%.0fns max=%.0fns) | "
-                    "K=4: hit>=2=%3d/%3d acc=%4d (%+5.1f%%, mean=%.0fns) | "
-                    "K=8: hit>=2=%3d/%3d acc=%4d (%+5.1f%%, mean=%.0fns, mem=%zu KiB)\n",
-                    b.name,
-                    m1.hit_ge2_steps, m1.total_steps, m1.total_accepted_tokens, m1.mean_ns, m1.worst_ns,
-                    m4.hit_ge2_steps, m4.total_steps, m4.total_accepted_tokens, lift4, m4.mean_ns,
-                    m8.hit_ge2_steps, m8.total_steps, m8.total_accepted_tokens, lift8, m8.mean_ns,
-                    m8.mem_bytes / 1024u);
+    // Use max_draft=7 so comparison vs b70::RuntimePromptLookup (capped at 7) is 100% apples-to-apples!
+    constexpr int kN = 3;
+    constexpr int kDraft = 7;
 
-        check(m8.total_accepted_tokens > m1.total_accepted_tokens,
-              "#132 replay: bounded K=8 left-context ranker strictly beats K=1 latest-only");
-        check(m4.total_accepted_tokens >= m1.total_accepted_tokens,
-              "#132 replay: bounded K=4 left-context ranker beats or matches K=1 latest-only");
-        check(m8.hit_ge2_steps >= m1.hit_ge2_steps,
-              "#132 replay: K=8 hit_ge2 >= K=1 hit_ge2");
+    std::printf("=== #132 Sequential Speculative Replay (advance=1+acc, n=%d, max_draft=%d) ===\n", kN, kDraft);
+    for (const auto& b : benches) {
+        const auto rpl_no2 = run_runtime_prompt_lookup_replay(b.data.first, b.data.second, kN, kDraft, false);
+        const auto rpl_bi  = run_runtime_prompt_lookup_replay(b.data.first, b.data.second, kN, kDraft, true);
+        const auto m1 = run_ranker_replay(b.data.first, b.data.second, 1, kN, kDraft);
+        const auto m4 = run_ranker_replay(b.data.first, b.data.second, 4, kN, kDraft);
+        const auto m8 = run_ranker_replay(b.data.first, b.data.second, 8, kN, kDraft);
+
+        const double step_save_vs_rpl = 100.0 *
+            (static_cast<double>(rpl_no2.verify_steps - m8.verify_steps) /
+             static_cast<double>(rpl_no2.verify_steps));
+        std::printf("  %-18s (gen=%d toks):\n", b.name, m8.generated_tokens);
+        std::printf("    RuntimePromptLookup(3g)   : steps=%2d  acc=%3d  prop=%3d  waste=%2d  tok/step=%.2f  mean=%.0fns  mem=%zuKiB\n",
+                    rpl_no2.verify_steps, rpl_no2.committed_accepted_tokens, rpl_no2.total_proposed_tokens,
+                    rpl_no2.wasted_draft_tokens, rpl_no2.tokens_per_step, rpl_no2.mean_ns, rpl_no2.mem_bytes / 1024u);
+        std::printf("    RuntimePromptLookup(3+2g) : steps=%2d  acc=%3d  prop=%3d  waste=%2d  tok/step=%.2f  mean=%.0fns  mem=%zuKiB\n",
+                    rpl_bi.verify_steps, rpl_bi.committed_accepted_tokens, rpl_bi.total_proposed_tokens,
+                    rpl_bi.wasted_draft_tokens, rpl_bi.tokens_per_step, rpl_bi.mean_ns, rpl_bi.mem_bytes / 1024u);
+        std::printf("    SuffixMatchRanker K=1     : steps=%2d  acc=%3d  prop=%3d  waste=%2d  tok/step=%.2f  mean=%.0fns\n",
+                    m1.verify_steps, m1.committed_accepted_tokens, m1.total_proposed_tokens,
+                    m1.wasted_draft_tokens, m1.tokens_per_step, m1.mean_ns);
+        std::printf("    SuffixMatchRanker K=4     : steps=%2d  acc=%3d  prop=%3d  waste=%2d  tok/step=%.2f  mean=%.0fns\n",
+                    m4.verify_steps, m4.committed_accepted_tokens, m4.total_proposed_tokens,
+                    m4.wasted_draft_tokens, m4.tokens_per_step, m4.mean_ns);
+        std::printf("    SuffixMatchRanker K=8     : steps=%2d  acc=%3d  prop=%3d  waste=%2d  tok/step=%.2f  mean=%.0fns  (steps %+.1f%% vs RPL-3g, mem=%zuKiB)\n",
+                    m8.verify_steps, m8.committed_accepted_tokens, m8.total_proposed_tokens,
+                    m8.wasted_draft_tokens, m8.tokens_per_step, m8.mean_ns, -step_save_vs_rpl, m8.mem_bytes / 1024u);
+
+        // Exact sequential invariants (apples-to-apples 3-gram vs 3-gram):
+        // K=1 reproduces RuntimePromptLookup(3g) identically when sized at <=50% load factor,
+        // and K=8 strictly reduces verify_steps AND wasted_draft_tokens while increasing committed accepted tokens!
+        // (RuntimePromptLookup(3+2g) is also printed honestly above to show the orthogonal 2-gram fallback effect.)
+        check(m1.verify_steps == rpl_no2.verify_steps &&
+                  m1.committed_accepted_tokens == rpl_no2.committed_accepted_tokens,
+              "#132 sequential: K=1 matches exact RuntimePromptLookup(3g) baseline");
+        check(m8.verify_steps < rpl_no2.verify_steps,
+              "#132 sequential: K=8 strictly reduces target verify steps vs RuntimePromptLookup(3g)");
+        check(m8.committed_accepted_tokens > rpl_no2.committed_accepted_tokens,
+              "#132 sequential: K=8 strictly increases sequential committed accepted tokens vs RuntimePromptLookup(3g)");
+        check(m8.wasted_draft_tokens < rpl_no2.wasted_draft_tokens,
+              "#132 sequential: K=8 strictly reduces wasted draft proposals vs RuntimePromptLookup(3g)");
     }
 }
 
@@ -328,8 +478,8 @@ void test_concurrent_tsan() {
     std::vector<std::thread> threads;
     for (int t = 0; t < 4; ++t) {
         threads.emplace_back([&, t]() {
-            const auto m = run_replay(seq, prompt_len, (t % 2 == 0) ? 4 : 8);
-            if (m.total_accepted_tokens <= 0 || m.hit_ge2_steps <= 0) {
+            const auto m = run_ranker_replay(seq, prompt_len, (t % 2 == 0) ? 4 : 8, 3, 7);
+            if (m.committed_accepted_tokens <= 0 || m.verify_steps <= 0) {
                 errors.fetch_add(1, std::memory_order_relaxed);
             }
         });
@@ -342,13 +492,16 @@ void test_concurrent_tsan() {
 
 int main() {
     test_default_off_and_safety_contracts();
+    test_same_length_rewrite_and_epoch_recycle_invalidation();
     run_replay_benchmarks();
     test_concurrent_tsan();
 
-    if (g_failures == 0) {
-        std::printf("SUFFIX_MATCH_RANKER_132 PASS checks=%d failures=0\n", g_checks);
+    const int checks = g_checks.load(std::memory_order_acquire);
+    const int failures = g_failures.load(std::memory_order_acquire);
+    if (failures == 0) {
+        std::printf("SUFFIX_MATCH_RANKER_132 PASS checks=%d failures=0\n", checks);
         return 0;
     }
-    std::fprintf(stderr, "SUFFIX_MATCH_RANKER_132 FAIL checks=%d failures=%d\n", g_checks, g_failures);
+    std::fprintf(stderr, "SUFFIX_MATCH_RANKER_132 FAIL checks=%d failures=%d\n", checks, failures);
     return 1;
 }
