@@ -1602,6 +1602,9 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             arcane/tests/test_minicpmo_w75m5k_moe_plan_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_w75m5k_moe_plan_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_w75m5k_moe_plan_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_minicpmo_w75m5l_slab_snap_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_w75m5l_slab_snap_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_w75m5l_slab_snap_cpu"
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b2_cpu.py
