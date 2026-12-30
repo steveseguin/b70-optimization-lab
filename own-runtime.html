@@ -275,6 +275,7 @@
       <li><strong>Memory that grows with the chat.</strong> Arcane adds 2 MiB at a time instead of reserving it all up front. <a href="downloads.html#context">Tested context sizes</a></li>
       <li><strong>Room for models bigger than your cards.</strong> DeepSeek V4.1 can spill into system RAM and an NVMe drive.</li>
       <li><strong>Pictures, speech and video.</strong> Chat models can read images, and MiniMax-H3 and LTX 2.5 make video with sound.</li>
+      <li><strong>Several models on one server.</strong> Since v2.9 the API server can load models when they are needed and put idle ones aside. <a href="downloads.html#universal-release">How to turn it on</a></li>
       <li><strong>Works with your apps.</strong> It speaks the OpenAI, Ollama and Anthropic APIs, and has its own dashboard.</li>
     </ul>
     <p><a href="index.html#supported-models">Models it runs</a> · <a href="index.html#recent-benchmarks">Speeds</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">Technical design</a></p>
@@ -287,44 +288,24 @@
         <span class="drawer-sub">October and November 2026, before Arcane v1.6</span>
       </summary>
       <div class="drawer-body">
-  <p>These tests used the engines that came before Arcane, each built for one model. Speeds are for one person, with the most likely word picked each time. Don't compare them with the current speeds, because the builds and tests differ.</p>
+  <p>These tests used the engines that came before Arcane, each built for one model. Don't compare them with the current speeds, because the builds and tests differ.</p>
 
-  <section id="deepseek-v41">
-    <h2>DeepSeek V4.1 Flash · six cards · November</h2>
-    <p>With UD-IQ2_XXS weights and a DSpark draft, it read a 194,000-token prompt in <strong>302 seconds</strong>, then wrote 1,024 tokens at <strong>130.3 tok/s</strong>. The text matched a run without the draft.</p>
-    <p><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Test details</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Setup</a></p>
-  </section>
-
-  <section id="current-sc117">
-    <h2>Qwen3.8 Flash-Next, SC117 weights · October</h2>
-    <p>IQ3_S weights with the official FP8 draft. The chat memory stayed at full 32-bit precision.</p>
-    <div class="scroller" tabindex="0" role="region" aria-label="SC117 Flash-Next results"><table class="data">
-      <thead><tr><th>Setup</th><th>Decode (tok/s)</th><th>Details</th></tr></thead>
-      <tbody>
-      <tr><td>4 cards, 64K context</td><td><strong>94.26</strong></td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">October 31 test</a></td></tr>
-      <tr><td>4 cards, 128K context</td><td><strong>78.2 to 78.5</strong></td><td>A 121,854-token prompt took 213 seconds to read, then it wrote at 84 tok/s. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Test</a></td></tr>
-      <tr><td>2 cards, 64K context</td><td><strong>66.21</strong></td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json">Raw data (JSON)</a></td></tr>
-      </tbody>
-    </table></div>
-    <p>Decode is for twelve short prompts, up to 512 tokens each. The rows use different builds, so they don't show what adding cards is worth.</p>
-    <p>All three gave the same words. Six of the 5,965 tokens differ from a reference run on the CPU, each where two words were almost equally likely. A separate October 28 build matched all of them.</p>
-    <p>Setup is for experts and was only proven on our own machine. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">Recipe</a> · <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">All results and limits</a></p>
-  </section>
-
-  <section id="flash-next-unsloth">
-    <h2>Qwen3.8 Flash-Next, Unsloth weights · October</h2>
-    <p>UD-IQ3_XXS weights and a 4,096-token context, writing up to 512 tokens.</p>
-    <div class="scroller" tabindex="0" role="region" aria-label="Unsloth Flash-Next results"><table class="data">
-      <thead><tr><th>Setup</th><th>Prefill (tok/s)</th><th>Decode (tok/s)</th></tr></thead>
-      <tbody>
-      <tr><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html">2 cards</a></td><td>75.9</td><td><strong>58.6</strong></td></tr>
-      <tr><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html">1 card</a></td><td>32.6 to 32.8</td><td><strong>31.5 to 31.8</strong></td></tr>
-      </tbody>
-    </table></div>
-    <p>A shorter test, capped at 128 tokens, reached 63.6 on two cards and 37.6 on one.</p>
-    <p><strong>What these don't prove:</strong> only the first 128 tokens were checked against a reference, and that reference used 16-bit internal state. So we can't say that the output is as good as full precision. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md">Why</a></p>
-    <p><strong>Saving a chat:</strong> on one card, a saved session came back in 0.46 seconds after a restart, instead of 36.75 seconds to read it again, and carried on with the same words. On two cards this stayed an experiment. <a href="archive/own-xpu-runtime-legacy/stage2/packet179-session-swap/one-card/evidence/device-p179-checkpoint-A-b/summary.json">Raw data (JSON)</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/SESSION-SWAP-DESIGN.md">Design</a></p>
-  </section>
+  <div class="scroller" tabindex="0" role="region" aria-label="Speeds before Arcane"><table class="data">
+    <thead><tr><th>Model and weights</th><th>B70s</th><th>Decode (tok/s)</th><th>Details</th></tr></thead>
+    <tbody>
+    <tr id="deepseek-v41"><td>DeepSeek V4.1 Flash<br><small>UD-IQ2_XXS, DSpark draft · November</small></td><td>6</td><td><strong>130.3</strong></td><td>After a 194,000-token prompt that took 302 seconds to read. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Test</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Setup</a></td></tr>
+    <tr id="current-sc117"><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 64K context · October</small></td><td>4</td><td><strong>94.26</strong></td><td>Twelve short prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">Test</a></td></tr>
+    <tr><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 128K context · October</small></td><td>4</td><td><strong>78.2 to 78.5</strong></td><td>Twelve short prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Test</a></td></tr>
+    <tr><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 64K context · October</small></td><td>2</td><td><strong>66.21</strong></td><td>Twelve short prompts, from another build. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json">Data (JSON)</a></td></tr>
+    <tr id="flash-next-unsloth"><td>Qwen3.8 Flash-Next<br><small>UD-IQ3_XXS, 4K context · October</small></td><td>2</td><td><strong>58.6</strong></td><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html">Recipe</a></td></tr>
+    <tr><td>Qwen3.8 Flash-Next<br><small>UD-IQ3_XXS, 4K context · October</small></td><td>1</td><td><strong>31.5 to 31.8</strong></td><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html">Recipe</a></td></tr>
+    </tbody>
+  </table></div>
+  <ul>
+    <li><strong>DeepSeek:</strong> the text matched a run without the draft.</li>
+    <li><strong>SC117:</strong> all three setups gave the same words, with full 32-bit chat memory. Six of 5,965 tokens differ from a CPU run, each where two words were almost equally likely. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">Results and limits</a> · <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">Recipe</a></li>
+    <li><strong>UD-IQ3_XXS:</strong> only the first 128 tokens were checked, against a run with 16-bit internal state, so we can't say that the output is as good as full precision. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md">Why</a></li>
+  </ul>
 
   <section id="old-engine-source">
     <h2>Source code</h2>
