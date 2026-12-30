@@ -453,6 +453,10 @@ struct Graph {
     size_t gdn_conv_bytes() const { return 4; }
     size_t gdn_ssm_bytes() const { return 4; }
     void invalidate_rotation(RankState&) const {}
+    struct DensePfSplit { void clear() noexcept {} };
+    struct DensePfOut { const DevWeight& w; float* y; int n; };
+    bool dense_pf_team_active(int) const noexcept { return false; }
+    bool launch_dense_pf_team(sycl::queue&, DensePfSplit&, std::initializer_list<DensePfOut>, const float*, int, int, bool = false, bool = false) const { return false; }
     template <class... A> bool launch_ptq1_attention_336(A&&...) { return false; }
     template <class... A> bool launch_ptq1_gate_up_swiglu(A&&...) { return false; }
     template <class... A> bool launch_gdn_xmx_prefill(A&&...) { return false; }

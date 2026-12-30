@@ -24,6 +24,9 @@
 //     B70_QWEN35_PLANAR_LM_HEAD (default 0, opt-in): Q6_K output.weight -> Q6_K_P (different FP32 sum order; not 0-ULP).
 //     B70_QWEN35_REUSE_XMX_SPLIT (default 1): projections of the same d_norm rows share one XMX activation split.
 //     B70_QWEN35_PREFILL_CHUNK (default 512, 256..512): prefill rows per chunk for Balanced/Speed MoE without a drafter (Lossless stays 256).
+//   - Wave-75M3B, one card, chunks of M >= 32 rows, raw Q4_K / Q6_K projections (qwen35_dense_prefill_fast.hpp):
+//     B70_QWEN35_DENSE_PF_TEAM (default 1): SLM-staged teams, up to four matrices per launch. Lossless keeps its bits.
+//     B70_QWEN35_DENSE_PF_1PLANE (default 1): Balanced/Speed teams read x as one BF16 plane (lossy; Lossless never does).
 
 #include "model_sampling.hpp"
 #include "device.hpp"
@@ -44,6 +47,7 @@
 #include "xe2_vmm_kv.hpp"
 #endif
 #include "qwen35_mtp.hpp"   // Wave-12C: official blk.N nextn MTP drafter
+#include "qwen35_dense_prefill_fast.hpp"   // Wave-75M3B: raw Q4_K / Q6_K prefill teams
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
 #include "qwen35_tap.hpp"    // host-only read-out of the last hidden state and logits
 
@@ -55,6 +59,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -409,6 +414,9 @@ public:
     const bool stack_gdn_proj_enabled = env_flag("B70_QWEN35_STACK_GDN_PROJ", true);
     const bool planar_lm_head_enabled = env_flag("B70_QWEN35_PLANAR_LM_HEAD", false);
     const bool reuse_xmx_split_enabled = env_flag("B70_QWEN35_REUSE_XMX_SPLIT", true);
+    // Wave-75M3B (see the file header).
+    const bool dense_pf_team_enabled = env_flag("B70_QWEN35_DENSE_PF_TEAM", true);
+    const bool dense_pf_1plane_enabled = env_flag("B70_QWEN35_DENSE_PF_1PLANE", true);
     int prefill_chunk_ = MAX_PREFILL_CHUNK;   // rows per forward_chunk; set once before the scratch, lowered by a drafter
     QualityMode quality_mode = QualityMode::Lossless;
     int gate_ff = 0;          // allocated width of d_gate (may hold stacked gate/up)
@@ -626,6 +634,92 @@ public:
         }
         else
             launch_dense_gemm(q, w, input, Y, N, K, M, bias, add_to_y, reuse_p);
+    }
+
+    // ---- Wave-75M3B: raw Q4_K / Q6_K prefill teams.
+    bool dense_pf_1plane_active() const noexcept {
+        return dense_pf_team_enabled && dense_pf_1plane_enabled && quality_mode != QualityMode::Lossless;
+    }
+    bool dense_pf_team_active(int M) const noexcept {
+        return dense_pf_team_enabled && tp == 1 && !prism_active && !verify_mode_on() && M >= 32;
+    }
+
+    // Whose split of x is in xmx_scratch_pool(). It knows only the address of x, so it lives in one layer half, where x is not
+    // rewritten, and any other user of the pool in between has to clear() it. Leaving the scope, also by a throw, drops it.
+    struct DensePfSplit {
+        const sycl::ext::oneapi::bfloat16* P = nullptr;
+        const float *sx = nullptr, *x = nullptr;
+        int M = 0, Mpad = 0, K = 0;
+        bool one_plane = false, has_sx = false;
+        DensePfSplit() = default;
+        ~DensePfSplit() { clear(); }
+        DensePfSplit(const DensePfSplit&) = delete;
+        DensePfSplit& operator=(const DensePfSplit&) = delete;
+        void clear() noexcept { P = nullptr, sx = nullptr, x = nullptr, M = Mpad = K = 0, one_plane = has_sx = false; }
+        bool holds(const sycl::ext::oneapi::bfloat16* p, const float* sums, const float* src, int rows, int pad, int k,
+                   bool one, bool need_sx) const noexcept {
+            return p && P == p && x == src && M == rows && Mpad == pad && K == k && one_plane == one &&
+                   (!need_sx || (has_sx && sx == sums));
+        }
+    };
+    struct DensePfOut {
+        const DenseWeight& w;
+        float* y;
+        int n;
+    };
+    // One team launch for these projections of x, all of one raw type. False: nothing was submitted, and the caller takes the
+    // launches it had before. need_sx: a later Q4_K launch under the same split follows a Q6_K one.
+    bool launch_dense_pf_team(sycl::queue& q, DensePfSplit& split, std::initializer_list<DensePfOut> outs, const float* x,
+                              int K, int M, bool add_to_y = false, bool need_sx = false) const {
+        namespace pf = qwen35::dense_pf;
+        if (!dense_pf_team_active(M) || !q.is_in_order() || outs.size() < 1 || outs.size() > 4) return false;
+        const GemvPlan gemv = kernel_plan::gemv_runtime_plan();
+        if (!gemv.xmx_prefill || gemv.verify) return false;
+        const int type = static_cast<int>(outs.begin()->w.type);
+        if (type != GGML_Q4_K && type != GGML_Q6_K) return false;
+        pf::RawTeamArgs a;
+        int i = 0;
+        for (const DensePfOut& o : outs) {
+            if (!o.w.ptr || static_cast<int>(o.w.type) != type || o.w.dense_dpas_repacked || o.w.K != K || o.w.N != o.n) return false;
+            // launch_gemm() gives these to the SIMT kernels, whose FP32 sums have another order (M = 32 only by default).
+            if (M <= gemv.simd_wide_max && ((o.n <= 256 && K <= 2048) || (K <= 512 && o.n <= 2048))) return false;
+            switch (i++) {
+                case 0: a.w0 = o.w.ptr, a.y0 = o.y, a.n0 = o.n; break;
+                case 1: a.w1 = o.w.ptr, a.y1 = o.y, a.n1 = o.n; break;
+                case 2: a.w2 = o.w.ptr, a.y2 = o.y, a.n2 = o.n; break;
+                default: a.w3 = o.w.ptr, a.y3 = o.y, a.n3 = o.n; break;
+            }
+        }
+        pf::DensePrefillTeamPlan plan;
+        plan.one_plane = dense_pf_1plane_active();
+        const bool sums = need_sx || type == GGML_Q4_K;
+        if (K < 256 || K % 256 != 0 || M < plan.min_m) return false;
+        a.K = K, a.M = M, a.Mpad = (M + 31) / 32 * 32, a.add_to_y = add_to_y;
+        // Validate non-scratch shape/alignment before growing xmx_scratch_pool().
+        {
+            alignas(64) static constexpr uint8_t kProbeP = 0;
+            alignas(16) static constexpr float kProbeSx = 0.0f;
+            pf::RawTeamArgs probe = a;
+            probe.P = reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(&kProbeP);
+            probe.sx = sums ? &kProbeSx : nullptr;
+            if (!pf::raw_team_ok(type, probe, plan)) return false;
+        }
+        sycl::ext::oneapi::bfloat16* P = nullptr;
+        float* sx = nullptr;
+        const size_t plane = static_cast<size_t>(a.Mpad) * static_cast<size_t>(K);
+        xmx_scratch_pool().acquire(q, (plan.one_plane ? 1 : 2) * plane, sums ? plane / 32 : 0, P, sx);
+        a.P = P;
+        a.sx = sums ? sx : nullptr;
+        if (!pf::raw_team_ok(type, a, plan)) return false;
+        if (!split.holds(P, sx, x, M, a.Mpad, K, plan.one_plane, sums)) {
+            split.clear();
+            // launch_xmx_split_x<1> writes FP16. The team needs plane 0 of the BF16 split.
+            if (plan.one_plane) pf::launch_hi_plane_split(q, x, P, sums ? sx : nullptr, M, a.Mpad, K, ::b70::prof_emit);
+            else                launch_xmx_split_x<2>(q, x, P, sums ? sx : nullptr, M, a.Mpad, K);
+            split.P = P, split.sx = sums ? sx : nullptr, split.x = x, split.M = M, split.Mpad = a.Mpad, split.K = K;
+            split.one_plane = plan.one_plane, split.has_sx = sums;
+        }
+        return pf::try_launch_raw_team(q, type, a, plan, ::b70::prof_emit);
     }
 
     // #336: rotate once for one contiguous group of readers. Never keep a packed
@@ -1933,7 +2027,7 @@ public:
         const bool uses_dpas = (prism_active && quality_mode != QualityMode::Lossless) ||
             std::any_of(ranks.begin(), ranks.end(), [](const RankState& rk) { return rk.uses_quality_dpas; });
         // Mode-specific projections affect full-attention K/V as well as recurrent state.
-        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() ? QualityMode::Balanced : QualityMode::Lossless);
+        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() || dense_pf_1plane_active() ? QualityMode::Balanced : QualityMode::Lossless);
         return key;
     }
     int hc_ranks() const noexcept { return tp; }
@@ -2328,18 +2422,28 @@ public:
             const auto& lw = rk.layers[l];
             ProfLeaves leaf{q, lw.is_recurrent ? leaf_prof(r) : nullptr, {}};   // full attention: the caller's "attn"
 
+            DensePfSplit split;   // of rk.d_norm, then of the output projection's input; gone before the FFN norm
+
             leaf.next("gdn_qkv_z");
             invalidate_rotation(rk);
             if (!norm_ready) launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
 
             if (!lw.is_recurrent) {
                 if (!launch_ptq1_attention_336(q, rk, lw, M, nullptr)) {
-                    launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
+                    const bool qk_team = launch_dense_pf_team(q, split, {{lw.wq, rk.d_qfull, 2 * q_dim_loc}, {lw.wk, rk.d_k, kv_dim_loc}},
+                                                              rk.d_norm, cfg.n_embd, M, false, /*need_sx=*/true);
+                    if (!qk_team) launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
                     launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
-                    launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M, nullptr, false, false,
-                                      can_reuse_xmx_split(lw.wq, 2 * q_dim_loc, lw.wk, kv_dim_loc, cfg.n_embd, M));
-                    launch_prism_gemm(q, rk, lw.wv, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M, nullptr, false, false,
-                                      can_reuse_xmx_split(lw.wk, kv_dim_loc, lw.wv, kv_dim_loc, cfg.n_embd, M));
+                    if (!qk_team) {
+                        launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M, nullptr, false, false,
+                                          can_reuse_xmx_split(lw.wq, 2 * q_dim_loc, lw.wk, kv_dim_loc, cfg.n_embd, M));
+                        split.clear();
+                    }
+                    // Only after a wk launch of launch_gemm() may launch_gemm() reuse the split.
+                    if (!launch_dense_pf_team(q, split, {{lw.wv, rk.d_v, kv_dim_loc}}, rk.d_norm, cfg.n_embd, M))
+                        launch_prism_gemm(q, rk, lw.wv, rk.d_norm, rk.d_v, kv_dim_loc, cfg.n_embd, M, nullptr, false, false,
+                                          !qk_team && can_reuse_xmx_split(lw.wk, kv_dim_loc, lw.wv, kv_dim_loc, cfg.n_embd, M));
+                    split.clear();
                 }
 
                 if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
@@ -2369,13 +2473,28 @@ public:
                 }
 
                 launch_mul_sigmoid_gate(q, rk.d_attn, rk.d_qgate, static_cast<size_t>(M) * q_dim_loc);
-                if (tp == 1) launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
-                else         launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
+                if (launch_dense_pf_team(q, split, {{lw.wo, rk.d_x, cfg.n_embd}}, rk.d_attn, q_dim_loc, M, /*add_to_y=*/true)) {}
+                else if (tp == 1) launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
+                else              launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
             } else {
                 float* qkv_rows  = dc_gdn ? lw.rp_qkv  : rk.d_qkv;
                 float* z_rows = rk.d_z;
                 const bool stacked = gdn_stack_ready(lw, M, dc_gdn);
-                if (stacked) {
+                // [qkv,] gate, alpha and beta in one team. alpha and beta then count as gdn_qkv_z in a profile.
+                bool team = false;
+                if (!dc_gdn && !stacked && dense_pf_team_active(M)) {
+                    const DensePfOut qkv{lw.wqkv, qkv_rows, conv_dim_loc}, z{lw.wgate_attn, rk.d_z, v_dim_loc};
+                    const DensePfOut alpha{lw.w_ssm_alpha, rk.d_alpha_raw, hv_local}, beta{lw.w_ssm_beta, rk.d_beta_raw, hv_local};
+                    team = launch_dense_pf_team(q, split, {qkv, z, alpha, beta}, rk.d_norm, cfg.n_embd, M);
+                    if (!team && launch_dense_pf_team(q, split, {z, alpha, beta}, rk.d_norm, cfg.n_embd, M)) {
+                        launch_prism_gemm(q, rk, lw.wqkv, rk.d_norm, qkv_rows, conv_dim_loc, cfg.n_embd, M);
+                        team = true;
+                    }
+                    split.clear();   // launch_gemm() may have used the scratch
+                }
+                if (team) {
+                    // projected above
+                } else if (stacked) {
                     // Row-local GEMV arithmetic: every row equals the one its individual weight produces.
                     float* rows = rk.d_qkv;
                     if (lw.gdn_stack_mode == GdnStackMode::QkvZAlphaBeta) {
@@ -2393,10 +2512,12 @@ public:
                 leaf.end();
                 if (stacked) run_gdn(r, lw, qkv_rows, M, GdnPass::Forward, true, z_rows, z_rows + v_dim_loc,
                                      z_rows + v_dim_loc + hv_local);
+                else if (team) run_gdn(r, lw, qkv_rows, M, GdnPass::Forward, true, rk.d_z, rk.d_alpha_raw, rk.d_beta_raw);
                 else         run_gdn(r, lw, qkv_rows, M, dc_gdn ? GdnPass::Verify : GdnPass::Forward);
                 leaf.next("gdn_out");
-                if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
-                else         launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
+                if (launch_dense_pf_team(q, split, {{lw.ssm_out, rk.d_x, cfg.n_embd}}, rk.d_gdn_norm, v_dim_loc, M, /*add_to_y=*/true)) {}
+                else if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
+                else              launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
             }
         };
 
@@ -2426,9 +2547,11 @@ public:
                 // before shared down reuses d_shexp_out. TP sums the gated partials.
                 if (lw.has_shexp) {
                     const int sff = lw.shexp_ff_local;
+                    DensePfSplit split;   // new here: the router and launch_routed_ffn() have used the scratch
                     leaf.next("moe_shexp_gu");
                     if (lw.fused_shexp_gu) {
-                        launch_dense_gemm(q, lw.w_gate_shexp, rk.d_norm, rk.d_gate, 2 * sff, cfg.n_embd, M);
+                        if (!launch_dense_pf_team(q, split, {{lw.w_gate_shexp, rk.d_gate, 2 * sff}}, rk.d_norm, cfg.n_embd, M))
+                            launch_dense_gemm(q, lw.w_gate_shexp, rk.d_norm, rk.d_gate, 2 * sff, cfg.n_embd, M);
                         launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, sff, /*fused_gate_up=*/true);
                     } else {
                         launch_prism_gemm(q, rk, lw.w_gate_shexp, rk.d_norm, rk.d_gate, sff, cfg.n_embd, M);
@@ -2437,7 +2560,8 @@ public:
                         launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, sff, /*fused_gate_up=*/false);
                     }
                     leaf.next("moe_shexp_down");
-                    launch_prism_gemm(q, rk, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
+                    if (!launch_dense_pf_team(q, split, {{lw.w_down_shexp, rk.d_shexp_out, cfg.n_embd}}, rk.d_act, sff, M))
+                        launch_prism_gemm(q, rk, lw.w_down_shexp, rk.d_act, rk.d_shexp_out, cfg.n_embd, sff, M);
                     leaf.next("moe_shexp_gate");
                     if (lw.w_gate_inp_shexp)
                         launch_add_sigmoid_gated_shexp(q, rk.d_norm, lw.w_gate_inp_shexp, rk.d_shexp_out, dst_moe, M, cfg.n_embd);
