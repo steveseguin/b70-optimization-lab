@@ -548,6 +548,8 @@ class _Turn:
     vad_hold_ms: float | None = None
     language: str = ""
     status: str = "in_progress"
+    spec: _ResponseSpec = field(default_factory=_ResponseSpec)
+    source_items: tuple[_Item, ...] = ()
 
     @property
     def clauses(self) -> list[Clause]:
@@ -1485,8 +1487,21 @@ class RealtimeSession:
             item = next((i for i in self.items if i.id == item_id and i.role == "assistant"), None)
             if item is None:
                 raise RealtimeError("No such assistant item", "item_not_found", "item_id")
+            old_text = item.text
             item.cut(end_ms)
             self._emit("conversation.item.truncated", item_id=item_id, content_index=0, audio_end_ms=end_ms)
+            # Issue #784: late truncate vs VAD auto-response race. If the next turn already snapshotted this
+            # assistant item before the client's receiver-playout cutoff arrived and has not spoken yet,
+            # refresh its queued prompt in-place (before LLM start) or supersede the silent pre-audio turn.
+            active = self._turn
+            if active is not None and item.text != old_text and item in active.source_items and not active.clauses:
+                if not active.llm_running:
+                    active.messages = self._messages(
+                        active.spec.instructions, active.spec.input_messages,
+                        active.spec.conversation, items=active.source_items)
+                else:
+                    self._respond, self._respond_spec = True, active.spec
+                    self._end_turn(active, "cancelled", reason="item_truncated")
 
     def _on_video_append(self, event: dict) -> None:
         if not self._supports_video or self._video_session is None:
@@ -1871,9 +1886,10 @@ class RealtimeSession:
         else:
             t_commit, t_stt_done = now, None
             vad_hold_ms, language = None, ""
+        source_items = () if (spec.input_messages is not None or not store) else tuple(self.items)
         turn = self._turn = _Turn(
             self.turn_epoch, _id("resp"), item,
-            self._messages(spec.instructions, spec.input_messages, spec.conversation),
+            self._messages(spec.instructions, spec.input_messages, spec.conversation, items=source_items),
             ga=self._ga,
             voice=spec.voice if spec.voice is not None else self.config["voice"],
             speed=spec.speed if spec.speed is not None else self._speed,
@@ -1881,6 +1897,7 @@ class RealtimeSession:
             max_tokens=spec.max_tokens if spec.max_tokens is not None else self.config["max_response_output_tokens"],
             store_in_conversation=store,
             t_commit=t_commit, t_stt_done=t_stt_done, vad_hold_ms=vad_hold_ms, language=language,
+            spec=spec, source_items=source_items,
         )
         if store:
             self._add_item(item)  # now, so that what the user says during the turn comes after it
@@ -1977,7 +1994,8 @@ class RealtimeSession:
 
     def _messages(self, instructions: str | None,
                   inline_messages: tuple[dict[str, str], ...] | None = None,
-                  conversation: str = "auto") -> list[dict]:
+                  conversation: str = "auto",
+                  items: tuple[_Item, ...] | None = None) -> list[dict]:
         instructions = self.config["instructions"] if instructions is None else instructions
         messages = [{"role": "system", "content": instructions}] if instructions else []
         if self._supports_video and self._video_session is not None and conversation != "none":
@@ -1994,7 +2012,8 @@ class RealtimeSession:
         elif conversation == "none":
             source = ()
         else:
-            source = ({"role": item.role, "content": item.text} for item in self.items if item.text)
+            pool = self.items if items is None else items
+            source = ({"role": item.role, "content": item.text} for item in pool if item.text)
         for msg in source:
             text = msg["content"]
             if not text:
@@ -2018,7 +2037,7 @@ class RealtimeSession:
                 if self._turn is not turn:
                     continue
                 turn.llm_running = True
-                temperature, limit = turn.temperature, turn.max_tokens
+                messages, temperature, limit = list(turn.messages), turn.temperature, turn.max_tokens
             think, split = ThinkStripper(self._starts_in_think), ClauseSplitter()
 
             def on_text(text: str, turn: _Turn = turn, think: ThinkStripper = think,
@@ -2039,7 +2058,7 @@ class RealtimeSession:
             error = None
             try:
                 # sampling=None is greedy, and the only mode in which KP keeps the live prefix (restore_ms=0.0).
-                self._llm.run_turn(turn.messages, on_text=on_text, cancel_event=turn.llm_cancel_ev,
+                self._llm.run_turn(messages, on_text=on_text, cancel_event=turn.llm_cancel_ev,
                                    on_tx_id=lambda tx_id, cancel, turn=turn: self._on_tx_id(turn, tx_id, cancel),
                                    sampling={"temperature": temperature} if temperature else None,
                                    max_tokens=_MAX_OUTPUT_TOKENS if limit == "inf" else limit)
