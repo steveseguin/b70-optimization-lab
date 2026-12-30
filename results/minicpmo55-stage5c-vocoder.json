@@ -1,0 +1,319 @@
+{
+  "wave": "Wave-75M5C",
+  "title": "MiniCPM-o 5.5 CausalVocoder Pass 2 \u2014 2.32x Speedup (Fused win2_final + Prepacked ConvKernel v2 + Fused Snake Epilogue)",
+  "date": "2026-12-30",
+  "host": "steve-TURIND8-2L2T",
+  "card": "Card 4 (0000:a3:00.0, Intel Arc Pro B70)",
+  "models": {
+    "opus": "W75M5C",
+    "kimi": "W75M5C",
+    "astra": "W75M5C",
+    "carbon": "W75M5C"
+  },
+  "playbook": [
+    "docs/intel-xe-kernel-blueprint.md",
+    "playbook/PATTERNS.md",
+    "playbook/hardware/intel-bmg-g31.md"
+  ],
+  "binary_sha256": "a873e429293b267217fe45afaef6fbb07f078380b1e15fd74a7e665f81674227",
+  "prev_binary_sha256": "b56a8655fb9af6987d6558134357b3aab396cba8ce6c895b2a5f72d5e5657143",
+  "win0_ms": 11.7128945,
+  "win1_ms": 8.216294,
+  "win2_ms": 8.8618125,
+  "median_turn_ms": 28.874857,
+  "mean_turn_ms": 28.791001,
+  "min_turn_ms": 28.490521,
+  "max_turn_ms": 28.900712,
+  "ms_per_unit": 9.597000333333334,
+  "rtf": 0.009111076265822785,
+  "vram_bytes": 104428084,
+  "turn_ms_samples": [
+    28.891072,
+    28.878682,
+    28.524191,
+    28.803323,
+    28.885852,
+    28.884323,
+    28.490521,
+    28.780302,
+    28.900712,
+    28.871032
+  ],
+  "zeinfo_standalone": {
+    "opt": {
+      "sha256": "b857d53d0384dbefd97a3bc2983a73f3f7b22760aff7cdc2cf6ff515c9d79849",
+      "images": 1,
+      "kernels": 36,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "base": {
+      "sha256": "58c3ac93610b1881d52df82aba39a1d5afe31f5e353a6bbcd0d3011fba2497e0",
+      "images": 1,
+      "kernels": 17,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    }
+  },
+  "zeinfo_full_binary": {
+    "images": 73,
+    "kernels": 6522,
+    "kernels_delta": 19,
+    "spills": 6,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 31,
+    "resource_set_equal": true,
+    "mco_resource_kernels": []
+  },
+  "env_check_no_allowlist": {
+    "ok": true,
+    "scanned": 67,
+    "total_env_headers": 0,
+    "direct_getenv": 0,
+    "direct_any": 0,
+    "transitive_only": 0,
+    "mutable_sites": 0
+  },
+  "standalone_card4_abba": {
+    "warmup": 2,
+    "iters": 5,
+    "audio_ms": 3160.0,
+    "samples_per_turn": 75840,
+    "vram_base_bytes": 103667452,
+    "vram_opt_bytes": 104428084,
+    "vram_base_mib": 98.86498641967773,
+    "vram_opt_mib": 99.59038162231445,
+    "vram_delta_mib": 0.7253952026367188,
+    "base_pooled": {
+      "median_turn_ms": 66.896155,
+      "mean_turn_ms": 66.8961321,
+      "win0_ms": 15.559673700000001,
+      "win1_ms": 19.319506099999998,
+      "win2_ms": 32.0169523,
+      "ms_per_unit": 22.2987107,
+      "rtf": 0.021169662056962028
+    },
+    "opt_pooled": {
+      "median_turn_ms": 28.874857,
+      "mean_turn_ms": 28.791001,
+      "win0_ms": 11.7128945,
+      "win1_ms": 8.216294,
+      "win2_ms": 8.8618125,
+      "ms_per_unit": 9.597000333333334,
+      "rtf": 0.009111076265822785
+    },
+    "arm_pair_median_avg": {
+      "base_ms": 66.896155,
+      "opt_ms": 28.874857,
+      "speedup": 2.3167614301951347
+    },
+    "speedup": {
+      "pooled_median": 2.3167614301951347,
+      "pooled_mean": 2.3235083802747947,
+      "win0": 1.3284225944321448,
+      "win1": 2.3513649949721858,
+      "win2": 3.612912403642032,
+      "cumulative_vs_stage4b_122_11ms": 4.241283587187538
+    },
+    "arms": {
+      "a1": {
+        "median_turn_ms": 66.89607,
+        "mean_turn_ms": 66.894018,
+        "min_turn_ms": 66.87821,
+        "max_turn_ms": 66.90494,
+        "win0_ms": 15.5546448,
+        "win1_ms": 19.320317,
+        "win2_ms": 32.0190562,
+        "turn_ms_samples": [
+          66.89607,
+          66.89639,
+          66.89448,
+          66.87821,
+          66.90494
+        ]
+      },
+      "b1": {
+        "median_turn_ms": 28.878682,
+        "mean_turn_ms": 28.796624,
+        "min_turn_ms": 28.524191,
+        "max_turn_ms": 28.891072,
+        "win0_ms": 11.7095756,
+        "win1_ms": 8.222608,
+        "win2_ms": 8.8644404,
+        "turn_ms_samples": [
+          28.891072,
+          28.878682,
+          28.524191,
+          28.803323,
+          28.885852
+        ]
+      },
+      "b2": {
+        "median_turn_ms": 28.871032,
+        "mean_turn_ms": 28.785378,
+        "min_turn_ms": 28.490521,
+        "max_turn_ms": 28.900712,
+        "win0_ms": 11.7162134,
+        "win1_ms": 8.20998,
+        "win2_ms": 8.8591846,
+        "turn_ms_samples": [
+          28.884323,
+          28.490521,
+          28.780302,
+          28.900712,
+          28.871032
+        ]
+      },
+      "a2": {
+        "median_turn_ms": 66.89624,
+        "mean_turn_ms": 66.8982462,
+        "min_turn_ms": 66.85782,
+        "max_turn_ms": 66.961591,
+        "win0_ms": 15.5647026,
+        "win1_ms": 19.3186952,
+        "win2_ms": 32.0148484,
+        "turn_ms_samples": [
+          66.89648,
+          66.85782,
+          66.8791,
+          66.89624,
+          66.961591
+        ]
+      }
+    }
+  },
+  "parity_card4": {
+    "note": "Close FP32 numerical agreement vs llama.cpp-omni oracle (digit-for-digit identical to Wave-75M5B1 baseline), NOT bit-exact vs oracle. Only begin_turn(42) reset repeatability and edge repeat_max_abs are bit-exact 0.0.",
+    "opt_vs_oracle": {
+      "samples": 75840,
+      "cos": 0.999999999079,
+      "rmse": 3.219769078e-06,
+      "max_abs": 4.302710295e-05,
+      "all_finite": true
+    },
+    "base_vs_oracle": {
+      "samples": 75840,
+      "cos": 0.999999999079,
+      "rmse": 3.219769078e-06,
+      "max_abs": 4.302710295e-05,
+      "all_finite": true
+    },
+    "begin_turn_42_determinism": {
+      "seed": 42,
+      "max_abs": 0,
+      "bit_exact": true
+    },
+    "edge_cases": [
+      {
+        "name": "final_only_1",
+        "passed": true,
+        "expected_counts": [
+          480
+        ],
+        "got_counts": [
+          480
+        ],
+        "all_finite": true,
+        "repeat_max_abs": 0
+      },
+      {
+        "name": "final_only_16",
+        "passed": true,
+        "expected_counts": [
+          7680
+        ],
+        "got_counts": [
+          7680
+        ],
+        "all_finite": true,
+        "repeat_max_abs": 0
+      },
+      {
+        "name": "final_only_50",
+        "passed": true,
+        "expected_counts": [
+          24000
+        ],
+        "got_counts": [
+          24000
+        ],
+        "all_finite": true,
+        "repeat_max_abs": 0
+      },
+      {
+        "name": "nonfinal_17_plus_final_3",
+        "passed": true,
+        "expected_counts": [
+          8160,
+          5280
+        ],
+        "got_counts": [
+          8160,
+          5280
+        ],
+        "all_finite": true,
+        "repeat_max_abs": 0
+      },
+      {
+        "name": "nonfinal_51_plus_final_1",
+        "passed": true,
+        "expected_counts": [
+          24480,
+          4320
+        ],
+        "got_counts": [
+          24480,
+          4320
+        ],
+        "all_finite": true,
+        "repeat_max_abs": 0
+      }
+    ],
+    "total_new_gpu_faults": 0
+  },
+  "live_card4_full_omni_e2e": {
+    "passed": true,
+    "startup_s": 10.674,
+    "total_vram_gib": 23.84,
+    "vram_breakdown_mib": {
+      "vision": 1160,
+      "audio": 687,
+      "tts": 987,
+      "token2wav": 1057
+    },
+    "token2wav_ref_call_ms": [
+      0.04,
+      32.38,
+      62.17
+    ],
+    "token2wav_ref_total_ms": 100.22,
+    "prev_w75m5b2_token2wav_ref_total_ms": 154.12,
+    "token2wav_ref_live_speedup_vs_5b2": 1.5378168030333268,
+    "token2wav_ref_wav_cos": 0.9999999313263658,
+    "samples": 75840,
+    "tts_unit_live_ms_runs": [
+      56.71,
+      51.82,
+      51.79,
+      51.77
+    ],
+    "tts_unit_live_even_n_median_ms": 51.805,
+    "tts_unit_live_matched_vs_ref25": 24,
+    "duplex_snap_rewind_top1_match": true,
+    "total_new_gpu_faults": 0
+  },
+  "audits": {
+    "carbon_pro": "PASS (0 P0 / 0 P1 / 2 non-blocking P2 watchpoints; confirmed 0/0/0 in .ze_info)",
+    "codex_astra_6_3": "PASS (0 P0 / 0 P1 / 0 P2; verified 24,080 schedule cases, 3,239 decoder geometries, 3,739 pitch geometries, all 85 conv layers, 10,150,720 exclusive-store positions)"
+  },
+  "cpu_tests": {
+    "test_minicpmo55_stage5c_cpu": "8/8 OK (0 skipped)",
+    "test_minicpmo55_stage5b2_cpu": "4/4 OK",
+    "test_minicpmo55_stage5b1_cpu": "6/6 OK",
+    "test_minicpmo55_stage5a_cpu": "6/6 OK",
+    "test_minicpmo55_stage4b_cpu": "13/13 OK",
+    "total": "37/37 OK"
+  }
+}

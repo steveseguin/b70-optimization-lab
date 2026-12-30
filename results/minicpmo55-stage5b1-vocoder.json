@@ -1,0 +1,122 @@
+{
+  "wave": "Wave-75M5B1",
+  "title": "MiniCPM-o 5.5 CausalVocoder 1.83x Speedup (Direct Tiled Conv1d + Fused Branch Accum + kBlockFrames 16->50)",
+  "date": "2026-12-30",
+  "host": "steve-TURIND8-2L2T",
+  "card": "Card 4 (0000:a3:00.0, Intel Arc Pro B70)",
+  "models": {
+    "opus": "W75M5B1",
+    "kimi": "W75M5B1",
+    "astra": "W75M5B1",
+    "carbon": "W75M5B1"
+  },
+  "playbook": [
+    "docs/intel-xe-kernel-blueprint.md",
+    "playbook/PATTERNS.md",
+    "playbook/hardware/intel-bmg-g31.md"
+  ],
+  "binary_sha256": "88936d0853142ebac007435aeb15087904f52f97d6393cd12c49df4bdbd2e983",
+  "prev_binary_sha256": "d73b71dcce9e7def30531cb0d2a6556a92f4f1cf31f915826d0082772f445145",
+  "zeinfo_standalone": {
+    "images": 1,
+    "kernels": 17,
+    "spills": 0,
+    "private_kernels": 0,
+    "thread_buffer_kernels": 0
+  },
+  "zeinfo_full_binary": {
+    "images": 73,
+    "kernels": 6500,
+    "kernels_delta": -24,
+    "spills": 6,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 31,
+    "resource_set_equal": true,
+    "mco_resource_kernels": []
+  },
+  "env_check_no_allowlist": {
+    "ok": true,
+    "scanned": 66,
+    "total_env_headers": 0,
+    "direct_getenv": 0,
+    "direct_any": 0,
+    "transitive_only": 0,
+    "mutable_sites": 0
+  },
+  "standalone_card4_abba": {
+    "warmup": 2,
+    "iters": 5,
+    "audio_ms": 3160.0,
+    "samples_per_turn": 75840,
+    "base_mean": {
+      "turn_ms": 122.1108,
+      "win0_ms": 33.5939,
+      "win1_ms": 40.6343,
+      "win2_ms": 47.8827,
+      "ms_per_unit": 40.6982,
+      "rtf": 0.0386,
+      "vram_mib": 111.653
+    },
+    "opt_mean": {
+      "turn_ms": 66.7603,
+      "win0_ms": 15.5167,
+      "win1_ms": 19.2747,
+      "win2_ms": 31.9689,
+      "ms_per_unit": 22.2531,
+      "rtf": 0.0211,
+      "vram_mib": 98.865
+    },
+    "speedup": {
+      "turn": 1.829,
+      "win0": 2.165,
+      "win1": 2.108,
+      "win2": 1.498
+    },
+    "vram_delta_mib": -12.788,
+    "estimator_notes": "base_mean and opt_mean report pooled iteration means across ABBA runs (122.1108 ms / 66.7603 ms); arm_pair_median_means reports the equal-weight average of per-arm median_turn_ms values (base1/base2 = 122.09445 ms, opt1/opt2 = 66.75945 ms).",
+    "arm_pair_median_means": {
+      "base_turn_ms": 122.09445,
+      "opt_turn_ms": 66.75945
+    },
+    "arms": {
+      "base1": {"median_turn_ms": 122.0697, "win0_mean_ms": 33.6104, "win1_mean_ms": 40.5942, "win2_mean_ms": 47.8813},
+      "opt1": {"median_turn_ms": 66.7660, "win0_mean_ms": 15.5169, "win1_mean_ms": 19.2713, "win2_mean_ms": 31.9739},
+      "opt2": {"median_turn_ms": 66.7529, "win0_mean_ms": 15.5165, "win1_mean_ms": 19.2781, "win2_mean_ms": 31.9638},
+      "base2": {"median_turn_ms": 122.1192, "win0_mean_ms": 33.5773, "win1_mean_ms": 40.6744, "win2_mean_ms": 47.8840}
+    }
+  },
+  "parity_card4": {
+    "parity_scope": "close_fp32_numerical_agreement_not_bit_exact",
+    "full_75840_cos": 0.999999999,
+    "full_75840_rmse": 3.236862e-6,
+    "full_75840_max_abs": 4.430860e-5,
+    "win0_cos": 1.0,
+    "win1_cos": 0.999999998,
+    "stream_48000_cos": 0.999999999,
+    "final_27840_cos": 0.999999998,
+    "begin_turn_42_bit_exact_max_abs": 0.0,
+    "edge_cases_passed": ["final_only_1", "final_only_16", "final_only_50", "nonfinal_17_plus_final_3"],
+    "total_new_gpu_faults": 0
+  },
+  "live_card4_full_omni_e2e": {
+    "passed": true,
+    "token2wav_vram_mib": 1056,
+    "total_vram_gib": 23.84,
+    "token2wav_ref_wav_cos": 0.9999999004525493,
+    "samples": 75840,
+    "total_new_gpu_faults": 0
+  },
+  "scope_distinctions": {
+    "parity": "75,840-sample Vocoder PCM achieves close FP32 numerical agreement (cos=0.999999999, rmse=3.236862e-6, max_abs=4.43086e-5), NOT bit-exact; only begin_turn(42) reset repeatability is bit-exact (0.0).",
+    "resources": "Standalone CausalVocoder .ze_info is 17 kernels with 0/0/0 spills/private/thread_buffer; combined full binary remains unchanged at 73 images / 6,500 kernels / 6/19/31 (+0/+0/+0) with mco_resource_kernels=[].",
+    "latency": "Standalone Vocoder 3.16 s turn latency (66.76 ms pooled, 1.83x vs 122.11 ms baseline) is distinct from integrated live unit latency and full end-to-end omni request latency. Do not multiply standalone component speedups (Talker 12.88x * Vocoder 1.83x is NOT an end-to-end speedup)."
+  },
+  "audits": {
+    "carbon_pro": "PASS (0 P0 / 0 P1 / 4 P2; 2 clean P2s fixed: staging_busy_=false inside try + alias case 1 to launch_conv<false,0>)",
+    "codex_astra_6_3": "0 P0 / 2 P1 / 1 P2 (phase cadence matched HEAD across 24,400 cases; P2 harness final-only T*kHop fixed; PCM oracle cos=0.999999999)"
+  },
+  "cpu_tests": {
+    "test_minicpmo55_stage5b1_cpu": "6/6 OK (5/5 offline + 1 fixture-gated; includes #790 receipt arithmetic check)",
+    "test_minicpmo55_stage4b_cpu": "13/13 OK"
+  }
+}

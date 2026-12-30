@@ -69,10 +69,10 @@ jobs:
           bash -n arcane/scripts/make-release.sh
           bash -n scripts/make-b70-runtime-release.sh
           python3 -B -m unittest -v arcane/tests/test_make_release_packs_613.py arcane/tests/test_make_release_voice_residency_cpu.py
-      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, and DeepSeek-V4.1
+      - name: Test b70 native lookup, topology planning, Muse multi-slot, DBlaze-V4 pull integrity, DeepSeek-V4.1, and CLI #684/#640
         working-directory: cli
         timeout-minutes: 2
-        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog
+        run: python3 -B -m unittest -v test_b70.TestPromptLookupRouting test_b70.TestDeepSeek41Wave18H test_b70.TestMuseMultislotPlannerWave70B test_b70.TestQwen4DFlashSelection test_b70.TestArcaneV21Catalog test_b70.TestServingFlags.test_native_muse_atem_and_deepseek_dsml_dialect_overrides_and_wrapper_capability_checks test_b70.TestSafetensorsDirInspectIssue640
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2
@@ -1101,6 +1101,13 @@ jobs:
       - name: Test Qwen4-35B-A3B Wave-42 slot QSA ESIMD, wide DFlash-2 LM head and PLE XMX contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_qwen4_w42_cpu.py --require-track-a
+      - name: Test Qwen4-35B-A3B Wave-39 + Wave-42 (#686) numerical & boundary reference gate on CPU (ASan+UBSan)
+        timeout-minutes: 2
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_qwen4_w39_w42_686_gpu.cpp -o /tmp/test_qwen4_w39_w42_686_cpu
+          /tmp/test_qwen4_w39_w42_686_cpu
       - name: Test DeepSeek-V4.1-Flash Wave-43 Lossless Q6_K ll_pf_fast and DSpark warmup contracts on CPU
         timeout-minutes: 2
         run: python3 -B arcane/tests/test_dsv41_w43_cpu.py --require-track-a
@@ -1318,6 +1325,9 @@ jobs:
         timeout-minutes: 2
         run: |
           python3 -B arcane/tests/test_ikc_phase2d_tooling.py
+      - name: Test IKC Issue #662 Stage 2A offline X-Forge bridge adapter on CPU
+        timeout-minutes: 2
+        run: python3 -B arcane/tests/test_ikc_xforge_bridge_662.py
       - name: Test IKC multi-profile default, offline profiles, Vulkan offline, C99 layouts, and OpenCL fixtures (#769)
         timeout-minutes: 5
         run: |
@@ -1346,6 +1356,10 @@ jobs:
             -Iarcane/include -pthread \
             arcane/tests/test_ram_integrity_cpu.cpp -o "$RUNNER_TEMP/test_ram_integrity_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_ram_integrity_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -pthread \
+            arcane/tests/test_host_prefix_disk_tier_660_cpu.cpp -o "$RUNNER_TEMP/test_host_prefix_disk_tier_660_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_host_prefix_disk_tier_660_cpu"
           g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
             -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
             arcane/tests/test_other_models_h1b_cpu.cpp -o "$RUNNER_TEMP/test_other_models_h1b_cpu"
@@ -1358,8 +1372,14 @@ jobs:
             -DB70_SHARED_HOST_ONLY -Iarcane/include -pthread \
             arcane/tests/test_nemochonk_nc9_cpu.cpp -o "$RUNNER_TEMP/test_nemochonk_nc9_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_nemochonk_nc9_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders \
+            arcane/tests/test_nemochonk_nc10_cpu.cpp -o "$RUNNER_TEMP/test_nemochonk_nc10_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_nemochonk_nc10_cpu"
           python3 -B arcane/tests/bench_nemochonk_nc9_abba.py --self-test
-          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage2_cpu.py arcane/tests/test_minicpmo55_stage3a_cpu.py
+          python3 -B arcane/tests/bench_nemochonk_nc10_abba.py --self-test
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_cli_catalog_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage2_cpu.py arcane/tests/test_minicpmo55_stage3a_cpu.py arcane/tests/test_minicpmo55_stage3b_cpu.py arcane/tests/test_minicpmo55_stage3c_cpu.py arcane/tests/test_minicpmo55_stage4a_cpu.py arcane/tests/test_minicpmo55_stage4b_cpu.py
       - name: Test Muse wide-cache API (#747) and GGUF split alignment diagnostic (#744) on CPU
         timeout-minutes: 3
         run: |
@@ -1439,9 +1459,165 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
             arcane/tests/test_muse_kv_layout_714_cpu.cpp -o "$RUNNER_TEMP/test_muse_kv_layout_714_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_kv_layout_714_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_muse_sample_win_math_385_cpu.cpp -o "$RUNNER_TEMP/test_muse_sample_win_math_385_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_sample_win_math_385_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY -DB70_MUSE_DDTREE_STANDALONE \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_muse_dflash_full_fwd_590_cpu.cpp -o "$RUNNER_TEMP/test_muse_dflash_full_fwd_590_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_dflash_full_fwd_590_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_lazy_image_row_cache_702_cpu.cpp -o "$RUNNER_TEMP/test_lazy_image_row_cache_702_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_lazy_image_row_cache_702_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_dsv41_shadow_eviction_643_cpu.cpp -o "$RUNNER_TEMP/test_dsv41_shadow_eviction_643_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_dsv41_shadow_eviction_643_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_muse_copy_spec_policy_650_cpu.cpp -o "$RUNNER_TEMP/test_muse_copy_spec_policy_650_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_copy_spec_policy_650_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_muse_shared_page_pool_664_cpu.cpp -o "$RUNNER_TEMP/test_muse_shared_page_pool_664_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_shared_page_pool_664_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_dsv41_vmm_lending_669_cpu.cpp -o "$RUNNER_TEMP/test_dsv41_vmm_lending_669_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_dsv41_vmm_lending_669_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_moe_bigrabbit_scheduler_583_cpu.cpp -o "$RUNNER_TEMP/test_moe_bigrabbit_scheduler_583_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_moe_bigrabbit_scheduler_583_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY -Iarcane/include \
+            arcane/tests/test_gqa_splitk_shared_kv_652_cpu.cpp -o "$RUNNER_TEMP/test_gqa_splitk_shared_kv_652_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_gqa_splitk_shared_kv_652_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_muse_step_graph_cache_659_cpu.cpp -o "$RUNNER_TEMP/test_muse_step_graph_cache_659_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_step_graph_cache_659_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/src/models \
+            arcane/tests/test_w28t_dsv41_ep_pipeline_cpu.cpp -o "$RUNNER_TEMP/test_w28t_dsv41_ep_pipeline_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_w28t_dsv41_ep_pipeline_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_vision_weight_stream_ring_671_cpu.cpp -o "$RUNNER_TEMP/test_vision_weight_stream_ring_671_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_vision_weight_stream_ring_671_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_host_kv_layer_stage_670_cpu.cpp -o "$RUNNER_TEMP/test_host_kv_layer_stage_670_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_host_kv_layer_stage_670_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_asym_tp2_partition_655_cpu.cpp -o "$RUNNER_TEMP/test_asym_tp2_partition_655_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_asym_tp2_partition_655_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_tp_exchange_prefetch_pacer_653_cpu.cpp -o "$RUNNER_TEMP/test_tp_exchange_prefetch_pacer_653_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_tp_exchange_prefetch_pacer_653_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/kernels/quant \
+            arcane/tests/test_iq4_xs_tablefree_693_gpu.cpp -o "$RUNNER_TEMP/test_iq4_xs_tablefree_693_host"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_iq4_xs_tablefree_693_host"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_wide_d2d_prefix_copy_636_cpu.cpp -o "$RUNNER_TEMP/test_wide_d2d_prefix_copy_636_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_wide_d2d_prefix_copy_636_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/kernels/quant \
+            arcane/tests/test_fitq2_conformance_687_cpu.cpp -o "$RUNNER_TEMP/test_fitq2_conformance_687_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_fitq2_conformance_687_cpu"
+          g++ -std=c++20 -O2 -ffp-contract=off -DB70_SHARED_HOST_ONLY -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/kernels/sampling \
+            arcane/tests/test_draw_informed_spec_ranker_586_cpu.cpp -o "$RUNNER_TEMP/test_draw_informed_spec_ranker_586_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_draw_informed_spec_ranker_586_cpu"
+          g++ -std=c++20 -O2 -fno-fast-math -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_q8p_unbias_618_cpu.cpp -o "$RUNNER_TEMP/test_q8p_unbias_618_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_q8p_unbias_618_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
+            arcane/tests/test_muse_682_m1_fast_decouple_cpu.cpp -o "$RUNNER_TEMP/test_muse_682_m1_fast_decouple_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_682_m1_fast_decouple_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_moe_exclusive_tier_cache_584_cpu.cpp -o "$RUNNER_TEMP/test_moe_exclusive_tier_cache_584_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_moe_exclusive_tier_cache_584_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_coalesced_snapshot_restore_588_cpu.cpp -o "$RUNNER_TEMP/test_coalesced_snapshot_restore_588_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_coalesced_snapshot_restore_588_cpu"
+          g++ -std=c++20 -O2 -fno-fast-math -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/kernels/quant \
+            arcane/tests/test_q4_f_conformance_592_cpu.cpp -o "$RUNNER_TEMP/test_q4_f_conformance_592_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_q4_f_conformance_592_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_lazy_session_parking_635_cpu.cpp -o "$RUNNER_TEMP/test_lazy_session_parking_635_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_lazy_session_parking_635_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -pthread -DB70_SHARED_HOST_ONLY -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_tp_small_exchange_589_gpu.cpp -o "$RUNNER_TEMP/test_tp_small_exchange_589_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_tp_small_exchange_589_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_suffix_match_ranker_132_cpu.cpp -o "$RUNNER_TEMP/test_suffix_match_ranker_132_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_suffix_match_ranker_132_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_f16_kv_dpas_decode_policy_580_cpu.cpp -o "$RUNNER_TEMP/test_f16_kv_dpas_decode_policy_580_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_f16_kv_dpas_decode_policy_580_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_vmm_deferred_scale_244_cpu.cpp -o "$RUNNER_TEMP/test_vmm_deferred_scale_244_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_vmm_deferred_scale_244_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_qwen4_paged_kv_slot_219_cpu.cpp -o "$RUNNER_TEMP/test_qwen4_paged_kv_slot_219_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_qwen4_paged_kv_slot_219_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
+            arcane/tests/test_other_fork_kv_cpu.cpp -o "$RUNNER_TEMP/test_other_fork_kv_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_other_fork_kv_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_MINICPMO_CPU_ONLY -DB70_QWEN35_VISION_CPU_ONLY \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
+            arcane/tests/test_minicpmo_vision_host_w75m5g_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_vision_host_w75m5g_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_vision_host_w75m5g_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_QWEN35_VISION_CPU_ONLY \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/src/models \
+            arcane/tests/test_vision_shm_ring_consumer_cpu.cpp -o "$RUNNER_TEMP/test_vision_shm_ring_consumer_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_vision_shm_ring_consumer_cpu" --unit
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_minicpmo_slice_cache_cpu.cpp -o "$RUNNER_TEMP/test_minicpmo_slice_cache_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_minicpmo_slice_cache_cpu"
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b2_cpu.py
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
+          python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test
+          python3 -B arcane/tests/bench_muse_682_roles_slm.py --self-test
+          python3 -B arcane/tests/bench_muse_590_dflash_full_fwd.py --self-test
+          python3 -B arcane/tests/bench_nemochonk_723_gate1.py --self-test
+          python3 -B arcane/tests/bench_nemochonk_nc8_abba.py --self-test
+          python3 -B arcane/tests/bench_wave_742_prefill_chunk.py --self-test
+          python3 -B arcane/tests/bench_studio_coresident_b70.py --self-test
+          python3 -B arcane/tests/bench_lfm3_wave1.py --self-test
+          python3 -B arcane/tests/bench_lfm25_715_prefill_fix.py --self-test
+          python3 -B arcane/benchmarks/bench_vision.py --self-test
+          python3 -B arcane/benchmarks/vision_fixtures.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
+          python3 -B -m unittest -v arcane/tests/test_deepseek_multislot_sampling_793.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_http_framing.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_stream_shm.py
+          python3 -B -m unittest -v arcane/tests/test_vision_shm_ring_crosslang.py
+          python3 -B -m unittest -v arcane/tests/test_lfm3_nonmoe_xmx_dispatch_794_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_xe_lpg_muse_709_cpu.py
           python3 -B -m unittest -v arcane/tests/test_v26_release_docs_consistency.py
@@ -1473,8 +1649,15 @@ jobs:
           import subprocess
 
           for name in ("universal_server.py", "test_windows_pipe_serving.py",
-                       "test_single_slot_stall_565.py", "test_universal_server.py", "audio_helper_server.py"):
+                       "test_single_slot_stall_565.py", "test_qwen4_tool_stream_541.py",
+                       "test_universal_server.py", "audio_helper_server.py"):
               path = Path("arcane/serve") / name
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(subprocess.check_output(
+                  ["git", "cat-file", "blob", os.environ["GITHUB_SHA"] + ":" + path.as_posix()]
+              ))
+          for rel in ("arcane/tests/test_deepseek_multislot_sampling_793.py",):
+              path = Path(rel)
               path.parent.mkdir(parents=True, exist_ok=True)
               path.write_bytes(subprocess.check_output(
                   ["git", "cat-file", "blob", os.environ["GITHUB_SHA"] + ":" + path.as_posix()]
@@ -1482,4 +1665,6 @@ jobs:
           '@ | python -
       - name: Test serving worker against real Windows subprocess pipes
         working-directory: arcane/serve
-        run: python -B -m unittest -v test_windows_pipe_serving test_single_slot_stall_565 test_universal_server.SingleSlotServerTest.test_half_close_single_slot_receives_same_http_200_as_open_client test_universal_server.SingleSlotServerTest.test_stream_cancel_half_close_vs_real_disconnect
+        run: |
+          python -B -m unittest -v test_windows_pipe_serving test_single_slot_stall_565 test_qwen4_tool_stream_541 test_universal_server.SingleSlotServerTest.test_half_close_single_slot_receives_same_http_200_as_open_client test_universal_server.SingleSlotServerTest.test_stream_cancel_half_close_vs_real_disconnect
+          python -B ../tests/test_deepseek_multislot_sampling_793.py -v

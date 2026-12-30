@@ -141,10 +141,17 @@ def format_scan(code, row, artifact):
     n_warns = _count(row.get("scratch_warnings"))
     if n_warns is None:
         n_warns = len(warners)
+    cov_suffix = ""
+    if isinstance(row.get("spill_bytes"), dict) and row["spill_bytes"].get("status") == "unsupported":
+        cov_suffix = " spill_coverage=unsupported"
     lines = [f"{label} [{profile_id}] kernels={n_kernels} spills={n_spills} "
-             f"scratch_warn={n_warns} {tail}"]
+             f"scratch_warn={n_warns}{cov_suffix} {tail}"]
     for name, item, spills in spillers + warners:
         parts = [f"{field}={value}" for field, value in spills.items() if value]
+        if not parts:
+            for key, val in item.items():
+                if key.endswith("_spill_count") and type(val) is int and val > 0:
+                    parts.append(f"{key}={val}")
         if "simd_size" in item and not item["simd_size"]:
             parts.append(f"simd_size={'missing' if item['simd_size'] is None else item['simd_size']}")
         for field in ("scratch_bytes", "private_bytes", "stack_frame_bytes"):
@@ -572,6 +579,10 @@ def cmd_compare(args):
         b_sp = {m: _metric_num(b_item.get(m)) for m in _SPILL_FIELDS}
         inc = {m: dict(baseline=b_sp[m], candidate=c_sp[m])
                for m in _SPILL_FIELDS if c_sp[m] > b_sp[m]}
+        for key in sorted({k for k in c_item if k.endswith("_spill_count")}):
+            cv, bv = _metric_num(c_item.get(key)), _metric_num(b_item.get(key))
+            if cv > bv:
+                inc[key] = dict(baseline=bv, candidate=cv)
         if inc:
             spill_changes.append(dict(kernel=label, changes=inc))
             continue

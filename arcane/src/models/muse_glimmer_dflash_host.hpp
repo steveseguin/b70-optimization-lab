@@ -529,6 +529,63 @@ inline bool parse_stepk_calib_env(const char* v) {
     return s == "1" || s == "true" || s == "on" || s == "yes";
 }
 
+// Wave-AK (#590): opt-in default-OFF full trained 16-row DFlash-2 forward geometry with shorter verify prefix.
+// Zero-allocation noexcept parser shared by both production MuseGlimmerGraph and host CPU tests.
+inline bool parse_df2_full_forward_env(const char* v) noexcept {
+    if (!v || !*v) return false;
+    auto ieq = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) != static_cast<unsigned char>(*b)) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return ieq(v, "1") || ieq(v, "true") || ieq(v, "on") || ieq(v, "yes");
+}
+
+struct DflashForwardGeometry {
+    int verify_cap = 0;                // returned proposal prefix passed to target verifier (0 .. proposals)
+    int forward_rows = 0;              // total rows [anchor + masks] run through DFlash-2 backbone (0 or verify_cap+1 .. max_rows)
+    int unused_tail = 0;               // forward_rows - (verify_cap + 1) >= 0 (never verified/committed)
+    bool full_forward_active = false;  // true iff forward_rows > verify_cap + 1
+};
+
+// Separate DFlash-2's forward block geometry (full trained 16 rows when full_forward=true, clamped safely by
+// context, output budget, and draft scratch row capacity) from verify_cap (shorter returned prefix 3/5/7).
+// When full_forward=false, forward_rows == verify_cap + 1 (100% identical to legacy behavior).
+inline DflashForwardGeometry plan_dflash_forward_geometry(
+    bool full_forward, int want_draft, int max_new, int remaining_ctx,
+    int buf_max_rows = max_rows) noexcept {
+    DflashForwardGeometry g{};
+    const int row_limit = std::min({max_rows, buf_max_rows, max_new, remaining_ctx});
+    if (want_draft <= 0 || row_limit < 2) return g;
+    g.verify_cap = std::min({want_draft, row_limit - 1, proposals});
+    g.forward_rows = full_forward ? row_limit : (g.verify_cap + 1);
+    g.unused_tail = g.forward_rows - (g.verify_cap + 1);
+    g.full_forward_active = g.unused_tail > 0;
+    return g;
+}
+
+// Validate and clamp a caller-supplied forward_rows request for Assistant::propose / propose_tree.
+// Returns 0 on invalid verify_cap/capacity; requested_forward_rows <= 0 defaults to verify_cap + 1.
+inline int resolve_dflash_forward_rows(int verify_cap, int requested_forward_rows,
+                                       int buf_max_rows = max_rows) noexcept {
+    const int cap_rows = std::min(max_rows, buf_max_rows);
+    if (verify_cap < 1 || verify_cap > proposals || cap_rows < verify_cap + 1) return 0;
+    if (requested_forward_rows <= 0) return verify_cap + 1;
+    return std::clamp(requested_forward_rows, verify_cap + 1, cap_rows);
+}
+
+// Truncate a full-block proposal array to strictly [0 .. verify_cap - 1]; tail rows >= verify_cap are never read or copied.
+inline int truncate_dflash_proposals(const int32_t* full_proposals, int full_count,
+                                     int verify_cap, int32_t* out_proposals) noexcept {
+    if (!full_proposals || !out_proposals || full_count <= 0 || verify_cap <= 0) return 0;
+    const int n = std::min({full_count, verify_cap, proposals});
+    for (int i = 0; i < n; ++i) out_proposals[i] = full_proposals[i];
+    return n;
+}
+
 // Unset or empty: on. Whatever is not one of the words below, "0", "off", "false" and "no" among them, is off.
 inline bool parse_pl_bypass_env(const char* v) {
     if (!v || !*v) return true;

@@ -38,6 +38,7 @@
 #include "muse_glimmer_fa2_128.hpp"
 #include "muse_glimmer_fused.hpp"
 #include "muse_glimmer_gqa16_decode.hpp"
+#include "muse_glimmer_gqa16_policy.hpp"
 #include "muse_glimmer_kq_int8.hpp"
 #include "muse_glimmer_shadow_head.hpp"
 #include "muse_glimmer_norm_fast.hpp"
@@ -975,15 +976,14 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool q8_kv_s8_dpas_ = env_flag("B70_MUSE_Q8_KV_S8_DPAS", true);
     // Wave-2AJ: B70_MUSE_Q8_KV_S8_Q4K = 1 (default) | 0 keeps pure Q4_K targets on Wave-2K FP16 products.
     const bool q8_kv_s8_q4k_ = env_flag("B70_MUSE_Q8_KV_S8_Q4K", true);
-    // Wave-2AO, B70_MUSE_GQA16_M1_FAST = 1 (default) | 0: one-row steps on Q8_0 K/V run EsimdGqa16M1S8Kernel where they would run
-    // EsimdGqa16SplitKQ8Roles, and those on FP4 K/V their counterpart of it. 0: Roles, and the FP4 verification kernel.
+    // Wave-2AO, B70_MUSE_GQA16_M1_FAST = 1 (default) | 0: one-row steps on Q8_0 K/V run EsimdGqa16M1S8Kernel, and those on FP4
+    // K/V their counterpart of it. 0: the Q8_0 kernel for several rows (B70_MUSE_GQA16_Q8_SLM_V2 = 0, the default: Wave-2Y SLM; 1: Roles), and
+    // the FP4 verification kernel. SLM_V2 does not turn it off; the switches in Gqa16M1Switches do.
     const bool gqa16_m1_fast_ = muse::gqa16_m1_fast_enabled();
-    // Whether a step of this graph can reach either kernel. For the banner.
+    // Whether a step of this graph can reach either kernel. For the banner; the dispatch asks gqa16_m1_fast_takes_step().
     bool gqa16_m1_fast_active() const noexcept {
-        if (!gqa16_m1_fast_) return false;
-        if (global_fp4_) return true;   // no layer has Q8_0 then
-        return quality_.q8_kv && tp_ == 1 && quality_.xmx && gqa16_xmx_q8_ && q8_kv_s8_on() && detail::gqa_splitk_enabled() &&
-               muse::gqa16_q8_s8_v2_enabled() && muse::gqa16_q8_slm_enabled() && muse::gqa16_q8_slm_twg_enabled() && muse::gqa16_q8_slm_v2_enabled();
+        return muse::gqa16_m1_fast_reachable(muse::gqa16_m1_switches(gqa16_m1_fast_, detail::gqa_splitk_enabled()), global_fp4_.has_value(),
+                                             quality_.q8_kv, tp_, quality_.xmx, gqa16_xmx_q8_, q8_kv_s8_on());
     }
     bool q8_kv_s8_on() const noexcept { return muse::q8_kv_s8_eligible(q8_kv_s8_dpas_, target_all_q4k_, q8_kv_s8_q4k_); }
     // Wave-2M, auto | 1 | 0. FA2_128_EXACT: prompt attention with FP16 K/V in Lossless, with the bits of the kernel it replaces, which
@@ -1275,6 +1275,12 @@ class MuseGlimmerGraph final : public ModelGraph {
     int depth_ = 0, depth_lo_ = 0, depth_hi_ = 0;
     int hot_streak_ = 0, cold_streak_ = 0;
     bool adaptive_draft_ = false;
+    // Wave-AK (#590): opt-in default-OFF full trained 16-row DFlash-2 forward geometry with shorter verify prefix.
+    static bool df2_full_forward_flag() noexcept {
+        static const bool on = muse::df2::parse_df2_full_forward_env(std::getenv("B70_MUSE_DFLASH_FULL_FORWARD"));
+        return on;
+    }
+    const bool df2_full_forward_ = df2_full_forward_flag();
     // Wave-2AP Track B: shared-seed Gumbel DFlash-2 proposal selector (B70_MUSE_DF2_GUMBEL=0 exact rollback).
     const bool df2_gumbel_enabled_ = muse::df2::parse_df2_gumbel_enabled(std::getenv("B70_MUSE_DF2_GUMBEL"));
     const int df2_gumbel_pool_ = muse::df2::parse_df2_gumbel_pool(std::getenv("B70_MUSE_DF2_GUMBEL_POOL"));
@@ -1507,14 +1513,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                          (host_embed_ ? "Reduce --ctx" : "B70_MUSE_HOST_EMBED=1 or a smaller --ctx makes room"), false;
         DevRollback rollback{d, d.allocs.size(), d.total_vram_bytes};
         try {
-            d.allocs.reserve(d.allocs.size() + 1);
-            const size_t lim = d.vram_limit();
-            if (!vram_alloc_fits(lim, d.total_vram_bytes, bytes))
-                throw std::runtime_error("VRAM reserve limit exceeded for DFlash-2 shadow head");
-            uint8_t* const buf = sycl::aligned_alloc_device<uint8_t>(256, bytes ? bytes : 256, d.dev, d.ctx);
-            if (!buf) throw std::runtime_error("sycl::aligned_alloc_device OOM for DFlash-2 shadow head");
-            d.allocs.push_back(buf);
-            d.total_vram_bytes += bytes;
+            uint8_t* const buf = d.alloc_dev_aligned<uint8_t>(256, bytes);
             const bool ok = muse::shadow::build_shadow(d.q, *src, df2_shadow_mode_, head_.ptr, head_.N, head_.K, buf);
             d.q.wait_and_throw();
             if (!ok) {
@@ -1621,7 +1620,8 @@ class MuseGlimmerGraph final : public ModelGraph {
                 return why = "host out of memory reserving device tracking", false;
             }
             auto ids_src = std::make_shared<std::vector<uint32_t>>(std::move(base.ids));
-            muse::HostSourceCopyGuard ids_guard(ids_src, [&d] { d.q.wait(); }, &d.dma_completion_unknown);
+            muse::HostSourceCopyGuard ids_guard(ids_src, [&d] { d.q.wait(); }, &d.dma_completion_unknown,
+                                                &muse::DmaQuarantine::global(), d.quarantine_ctx_id);
             d.q.memcpy(ids, ids_src->data(), id_bytes);
             ids_guard.mark_submitted();
             const bool ok = muse::kq::gather_rows(d.q, head_.type, head_.ptr, head_.N, head_.K, ids, rows, w);
@@ -2328,7 +2328,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #else
         auto policy = muse::resolve_graph_spec_policy(
             quality_.mode, spec_k_, spec_explicit_,
-            adapt_env_.c_str(), bal_spec_env_.c_str(), speed_spec_env_.c_str(), ddtree_env_.c_str(),
+            adapt_env_.c_str(), bal_spec_env_.c_str(), speed_spec_env_.c_str(), "",
             quality_.bf16x2_dpas, quality_.xmx,
             false, false, false, false, false, false, false, 0, /*is_xe_lpg=*/true).policy;
 #endif
@@ -3049,7 +3049,8 @@ public:
             std::array<std::unique_ptr<muse::FastLoader>, 4> fast_loaders;
             for (int r = 0; r < tp_; ++r) {
                 auto fl = std::make_unique<muse::FastLoader>(devs_[r].q, muse::parse_fast_load_env(true),
-                                                             &devs_[r].dma_completion_unknown);
+                                                             &devs_[r].dma_completion_unknown,
+                                                             devs_[r].quarantine_ctx_id);
                 if (fl->active()) {
                     fast_arr[size_t(r)] = fl.get();
                     fast_load_active = true;
@@ -3385,6 +3386,9 @@ public:
             std::fprintf(stderr, "[Muse] DFlash-2 fast draft in lossless: %s (kq_head=%s)\n",
                          !df2_fast_draft_ ? "off" : df2_fast_active ? "on (balanced drafter kernels, exact target)" : "on (limited by active drafter flags, exact target)",
                          df2_head_fast_ll_ ? "fast" : "exact");
+            if (df2_full_forward_)
+                std::fprintf(stderr, "[Muse] DFlash-2 full-forward geometry: on (B70_MUSE_DFLASH_FULL_FORWARD=1, block=%d rows)\n",
+                             muse::df2::max_rows);
 #endif
             for (auto& d : devs_) d.q.wait_and_throw();
         }
@@ -4044,10 +4048,12 @@ public:
                 prof.span("df2_draft");
                 assistant_->set_prof(prof_);
                 bool wide_clipped = false;
+                const auto tree_geom = muse::df2::plan_dflash_forward_geometry(
+                    df2_full_forward_, n_draft, max_new, ctx_ - pos_);
                 assistant_->propose_tree(pos_, cur, n_draft, tree_nodes, ddtree_temp_, ddtree_cut(), plan,
                                          graft_len ? graft : nullptr, graft_len,
                                          wide_adapt_active() ? wide_adapt_ratio_ : 0.f, &wide_clipped,
-                                         df2_gumbel_params());
+                                         df2_gumbel_params(), tree_geom.forward_rows);
                 if (spec_stats_) stats_.wide_clipped_steps += wide_clipped;
             }
             n = plan.n - 1;
@@ -4085,8 +4091,11 @@ public:
 #ifndef B70_XE_LPG
                 if (timed) t_draft = now_s();
 #endif
-                assistant_->propose(pos_, cur, cap, inputs + 1, df2_gumbel_params());
-                n = n_draft = max_possible = cap;
+                const auto chain_geom = muse::df2::plan_dflash_forward_geometry(
+                    df2_full_forward_, cap, max_new, ctx_ - pos_);
+                assistant_->propose(pos_, cur, chain_geom.verify_cap, inputs + 1, df2_gumbel_params(),
+                                    chain_geom.forward_rows);
+                n = n_draft = max_possible = chain_geom.verify_cap;
             } else if (cap > 0) {
                 n = lookup_.propose(history_.data(), pos_, cur, cap, inputs + 1);
                 if (!muse::vision::valid_lookup_proposal(inputs + 1, n, cfg_.vocab_size)) n = 0;

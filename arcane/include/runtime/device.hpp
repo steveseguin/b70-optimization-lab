@@ -26,6 +26,7 @@
 #include <system_error>
 #include <vector>
 #include "prof_timeline.hpp"
+#include "dma_quarantine.hpp"
 
 namespace b70 {
 
@@ -160,6 +161,7 @@ uint32_t apply_vram_cap_from_env(Device& d, size_t rank, size_t n_ranks, const c
 #include <utility>
 #include <vector>
 #include "prof_timeline.hpp"
+#include "dma_quarantine.hpp"
 
 namespace b70 {
 
@@ -198,6 +200,10 @@ struct ProfAccum {
     std::map<std::string, GapRow> gap_rows;
     double busy_ms = 0.0;
     double sync_ms = 0.0;
+    double busy_union_ms = 0.0;
+    double sync_excl_ms = 0.0;
+    double busy_overlap_ms = 0.0;
+    double busy_sync_overlap_ms = 0.0;
     double span_ms = 0.0;
     double unclassified_span_ms = 0.0;
     double uncovered_gap_ms = 0.0;
@@ -219,6 +225,10 @@ struct ProfAccum {
         gap_rows.clear();
         busy_ms = 0.0;
         sync_ms = 0.0;
+        busy_union_ms = 0.0;
+        sync_excl_ms = 0.0;
+        busy_overlap_ms = 0.0;
+        busy_sync_overlap_ms = 0.0;
         span_ms = 0.0;
         unclassified_span_ms = 0.0;
         uncovered_gap_ms = 0.0;
@@ -289,6 +299,10 @@ struct ProfAccum {
         const prof::StepFoldResult folded = prof::fold_step_timeline(samples, rows, span_rows, gap_rows);
         busy_ms += folded.busy_ms;
         sync_ms += folded.sync_ms;
+        busy_union_ms += folded.busy_union_ms;
+        sync_excl_ms += folded.sync_excl_ms;
+        busy_overlap_ms += folded.busy_overlap_ms;
+        busy_sync_overlap_ms += folded.busy_sync_overlap_ms;
         span_ms += folded.span_ms;
         unclassified_span_ms += folded.unclassified_span_ms;
         uncovered_gap_ms += folded.uncovered_gap_ms;
@@ -298,7 +312,6 @@ struct ProfAccum {
     void report(FILE* f) const {
         if (!on || steps <= 0) return;
         const double inv_s = 1.0 / static_cast<double>(steps);
-        const double toks_per_step = static_cast<double>(total_tokens) * inv_s;
         const double inv_t = total_tokens > 0 ? (1.0 / static_cast<double>(total_tokens)) : inv_s;
         long total_launches = 0;
         for (const auto& kv : rows) total_launches += kv.second.launches;
@@ -308,39 +321,14 @@ struct ProfAccum {
             return a.second.ms > b.second.ms;
         });
 
-        const double span_minus_busy = std::max(0.0, span_ms - busy_ms);
-        const double idle_non_sync = uncovered_gap_ms;
-        const double host_out_ms = std::max(0.0, wall_ms - span_ms);
-
-        if (!span_rows.empty() || unclassified_span_ms > 0.0) {
-            std::fprintf(
-                f,
-                "\n[B70_PROF:%s] steps=%ld tokens=%ld (%.2f tok/step) | "
-                "wall=%.3f ms/step (%.3f ms/tok) | gpu_span=%.3f ms/step | gpu_busy=%.3f ms/step (%.1f%% of span) | "
-                "span-busy=%.3f ms/step (tp_sync=%.3f + unclassified_span=%.3f + idle_gaps=%.3f) | host_outside_gpu=%.3f ms/step | launches=%.1f/step\n",
-                tag.c_str(), steps, total_tokens, toks_per_step,
-                wall_ms * inv_s, wall_ms * inv_t,
-                span_ms * inv_s, busy_ms * inv_s,
-                span_ms > 0.0 ? (100.0 * busy_ms / span_ms) : 0.0,
-                span_minus_busy * inv_s, sync_ms * inv_s, unclassified_span_ms * inv_s, idle_non_sync * inv_s,
-                host_out_ms * inv_s,
-                static_cast<double>(total_launches) * inv_s
-            );
-        } else {
-            std::fprintf(
-                f,
-                "\n[B70_PROF:%s] steps=%ld tokens=%ld (%.2f tok/step) | "
-                "wall=%.3f ms/step (%.3f ms/tok) | gpu_span=%.3f ms/step | gpu_busy=%.3f ms/step (%.1f%% of span) | "
-                "span-busy=%.3f ms/step (tp_sync=%.3f + idle_gaps=%.3f) | host_outside_gpu=%.3f ms/step | launches=%.1f/step\n",
-                tag.c_str(), steps, total_tokens, toks_per_step,
-                wall_ms * inv_s, wall_ms * inv_t,
-                span_ms * inv_s, busy_ms * inv_s,
-                span_ms > 0.0 ? (100.0 * busy_ms / span_ms) : 0.0,
-                span_minus_busy * inv_s, sync_ms * inv_s, idle_non_sync * inv_s,
-                host_out_ms * inv_s,
-                static_cast<double>(total_launches) * inv_s
-            );
-        }
+        const std::string hdr = prof::format_summary_line(
+            tag, steps, total_tokens, wall_ms, span_ms,
+            busy_ms, sync_ms, busy_union_ms, sync_excl_ms,
+            busy_overlap_ms, busy_sync_overlap_ms,
+            unclassified_span_ms, uncovered_gap_ms,
+            total_launches, !span_rows.empty()
+        );
+        std::fputs(hdr.c_str(), f);
         std::fprintf(
             f,
             "[B70_PROF:%s] %-24s %9s %9s %7s %8s %9s %9s\n",
@@ -499,60 +487,35 @@ struct DeviceContext {
     size_t total_vram_bytes = 0;
     size_t vram_cap_bytes = 0;   // B70_VRAM_CAP_MIB for this rank, 0 = none (set_vram_cap_mib)
     bool dma_completion_unknown = false; // Set if async DMA sync failed; teardown quarantines allocs instead of freeing.
+    uint64_t quarantine_ctx_id = b70::dma::kAnyHostContextId;
     std::vector<void*> allocs;
+    std::list<b70::dma::QuarantineEntry> quarantine_spare_nodes;
 
-    static std::vector<void*>& quarantined_device_allocs() {
-        static std::vector<void*> leaked;
-        return leaked;
-    }
-    static std::mutex& quarantine_mutex() {
-        static std::mutex mu;
-        return mu;
-    }
-    static void quarantine_allocs(const std::vector<void*>& ptrs) noexcept {
-        if (ptrs.empty()) return;
-        try {
-            std::lock_guard<std::mutex> lk(quarantine_mutex());
-            auto& qv = quarantined_device_allocs();
-            qv.insert(qv.end(), ptrs.begin(), ptrs.end());
-        } catch (...) {}
-    }
-    void release_allocs_safe(bool sleep_drain) noexcept {
-        if (allocs.empty()) return;
-        bool synced = false;
-        try {
-            q.wait();
-            synced = true;
-        } catch (...) {
-            synced = false;
-        }
-        if (!synced) {
-            dma_completion_unknown = true;
-            quarantine_allocs(allocs);
-            std::fprintf(stderr,
-                         "[arcane] card=%d WARN: queue wait failed during teardown; quarantining %zu device allocation(s) to prevent DMA UAF\n",
-                         card_idx, allocs.size());
-            allocs.clear();
-            return;
-        }
-        dma_completion_unknown = false;
-        std::vector<void*> failed;
-        for (void* p : allocs) {
-            try {
+    void release_allocs_safe(bool sleep_drain, bool retire_on_fail = false) noexcept {
+        if (allocs.empty() && quarantine_ctx_id == b70::dma::kAnyHostContextId) return;
+        const auto res = b70::dma::release_device_allocs_safe(
+            allocs, quarantine_spare_nodes, quarantine_ctx_id, dma_completion_unknown,
+            [&] { q.wait(); },
+            [&](void* p) {
                 sycl::free(p, ctx);
                 XeBit4MetaRegistry::instance().erase(p);
-            } catch (...) {
-                failed.push_back(p);
-            }
-        }
-        allocs.clear();
-        if (!failed.empty()) {
-            quarantine_allocs(failed);
+            },
+            b70::dma::DmaQuarantine::global(),
+            retire_on_fail);
+        if (!res.synced && (res.quarantined_now > 0 || res.retired_now > 0)) {
             std::fprintf(stderr,
-                         "[arcane] card=%d WARN: sycl::free failed for %zu device allocation(s); retaining pointers in quarantine\n",
-                         card_idx, failed.size());
+                         "[arcane] card=%d WARN: queue wait failed during teardown; quarantining %zu device allocation(s)%s to prevent DMA UAF\n",
+                         card_idx, res.quarantined_now, retire_on_fail ? " (process-retired)" : "");
+            return;
         }
-        if (sleep_drain) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (res.quarantined_now > 0) {
+            std::fprintf(stderr,
+                         "[arcane] card=%d WARN: sycl::free failed for %zu device allocation(s); retaining pointers in context-bound quarantine%s\n",
+                         card_idx, res.quarantined_now, retire_on_fail ? " (process-retired)" : "");
+        }
+        if (res.synced && sleep_drain && (res.freed_live > 0 || res.freed_quarantined_retry > 0)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
     }
 
     static sycl::property_list make_queue_props(bool prof, bool discard_ev = false) {
@@ -582,12 +545,20 @@ struct DeviceContext {
     explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), pci_bdf(l0_device_pci_bdf(d)), ctx(d),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) { log_geometry(); }
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)),
+          quarantine_ctx_id(b70::dma::next_context_id()) {
+        record_created_rank_pci_bdf(pci_bdf);
+        log_geometry();
+    }
     // The same in an existing context of d (e.g. a process-owned one shared with an exchange-buffer pool).
     DeviceContext(const sycl::device& d, const sycl::context& c, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), pci_bdf(l0_device_pci_bdf(d)), ctx(c),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) { log_geometry(); }
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)),
+          quarantine_ctx_id(b70::dma::next_context_id()) {
+        record_created_rank_pci_bdf(pci_bdf);
+        log_geometry();
+    }
 
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;
@@ -595,15 +566,20 @@ struct DeviceContext {
         : card_idx(o.card_idx), prof_enabled(o.prof_enabled), discard_events(o.discard_events),
           dev(std::move(o.dev)), pci_bdf(std::move(o.pci_bdf)), ctx(std::move(o.ctx)), q(std::move(o.q)),
           total_vram_bytes(o.total_vram_bytes), vram_cap_bytes(o.vram_cap_bytes),
-          dma_completion_unknown(o.dma_completion_unknown), allocs(std::move(o.allocs)) {
+          dma_completion_unknown(o.dma_completion_unknown),
+          quarantine_ctx_id(o.quarantine_ctx_id),
+          allocs(std::move(o.allocs)),
+          quarantine_spare_nodes(std::move(o.quarantine_spare_nodes)) {
         o.allocs.clear();
+        o.quarantine_spare_nodes.clear();
+        o.quarantine_ctx_id = b70::dma::kAnyHostContextId;
         o.total_vram_bytes = 0;
         o.vram_cap_bytes = 0;
         o.dma_completion_unknown = false;
     }
     DeviceContext& operator=(DeviceContext&& o) noexcept {
         if (this != &o) {
-            release_allocs_safe(/*sleep_drain=*/false);
+            release_allocs_safe(/*sleep_drain=*/false, /*retire_on_fail=*/true);
             card_idx = o.card_idx;
             prof_enabled = o.prof_enabled;
             discard_events = o.discard_events;
@@ -614,8 +590,12 @@ struct DeviceContext {
             total_vram_bytes = o.total_vram_bytes;
             vram_cap_bytes = o.vram_cap_bytes;
             dma_completion_unknown = o.dma_completion_unknown;
+            quarantine_ctx_id = o.quarantine_ctx_id;
             allocs = std::move(o.allocs);
+            quarantine_spare_nodes = std::move(o.quarantine_spare_nodes);
             o.allocs.clear();
+            o.quarantine_spare_nodes.clear();
+            o.quarantine_ctx_id = b70::dma::kAnyHostContextId;
             o.total_vram_bytes = 0;
             o.vram_cap_bytes = 0;
             o.dma_completion_unknown = false;
@@ -624,7 +604,7 @@ struct DeviceContext {
     }
 
     ~DeviceContext() {
-        release_allocs_safe(/*sleep_drain=*/true);
+        release_allocs_safe(/*sleep_drain=*/true, /*retire_on_fail=*/true);
     }
 
     size_t hw_total_mem() const { return dev.get_info<sycl::info::device::global_mem_size>(); }
@@ -692,6 +672,20 @@ struct DeviceContext {
         return compute_effective_free_mem(hw_free_mem(), vram_cap_bytes, total_vram_bytes, extra_tracked);
     }
 
+    // Pre-reserve BOTH `allocs` and `quarantine_spare_nodes` BEFORE any USM allocation so
+    // registering the pointer and emergency teardown quarantine splice are 0-alloc noexcept (#667).
+    void reserve_alloc_slots(size_t extra = 1) {
+        b70::dma::reserve_alloc_tracking_slots(allocs, quarantine_spare_nodes, extra);
+    }
+
+    // Transfer tracked USM allocations from another DeviceContext sharing the same sycl::context,
+    // preserving matching `quarantine_spare_nodes` capacity BEFORE mutating either vector (#667).
+    void adopt_allocs_from(DeviceContext& other) {
+        b70::dma::adopt_alloc_tracking_slots(
+            allocs, quarantine_spare_nodes, other.allocs, other.quarantine_spare_nodes);
+        other.total_vram_bytes = 0;
+    }
+
     template <typename T>
     T* alloc_dev(size_t count) {
         if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
@@ -706,6 +700,9 @@ struct DeviceContext {
                 std::to_string(total_vram_bytes >> 20) + " MiB, limit=" + std::to_string(lim >> 20) + " MiB)"
             );
         }
+        // Pre-reserve tracking vector & quarantine std::list node BEFORE device allocation so
+        // teardown/failure quarantine splice is strictly noexcept with 0 heap allocations.
+        reserve_alloc_slots(1);
         T* p = static_cast<T*>(sycl::malloc_device(bytes ? bytes : 1, dev, ctx));
         if (!p) {
             throw std::runtime_error(
@@ -716,6 +713,51 @@ struct DeviceContext {
         }
         allocs.push_back(p);
         total_vram_bytes += bytes;
+        return p;
+    }
+
+    template <typename T>
+    T* alloc_dev_aligned(size_t alignment, size_t count) {
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+            throw std::invalid_argument("VRAM aligned allocation requires power-of-two alignment");
+        }
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::runtime_error("VRAM aligned allocation size overflow on card " + std::to_string(card_idx));
+        }
+        const size_t bytes = count * sizeof(T);
+        const size_t lim = vram_limit();
+        if (!vram_alloc_fits(lim, total_vram_bytes, bytes) || (bytes == 0 && lim == 0)) {
+            throw std::runtime_error(
+                "VRAM reserve limit exceeded on card " + std::to_string(card_idx) +
+                " (requested +" + std::to_string(bytes >> 20) + " MiB; in_use=" +
+                std::to_string(total_vram_bytes >> 20) + " MiB, limit=" + std::to_string(lim >> 20) + " MiB)"
+            );
+        }
+        reserve_alloc_slots(1);
+        void* raw = sycl::aligned_alloc_device(alignment, bytes ? bytes : alignment, dev, ctx);
+        if (!raw) {
+            throw std::runtime_error(
+                "sycl::aligned_alloc_device OOM on card " + std::to_string(card_idx) +
+                " (" + std::to_string(bytes) + " bytes; in_use=" +
+                std::to_string(total_vram_bytes / (1024u * 1024u)) + " MiB)"
+            );
+        }
+        allocs.push_back(raw);
+        total_vram_bytes += bytes;
+        return static_cast<T*>(raw);
+    }
+
+    template <typename T>
+    T* alloc_host_pinned(size_t count) {
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::runtime_error("Pinned host allocation size overflow on card " + std::to_string(card_idx));
+        }
+        reserve_alloc_slots(1);
+        T* p = sycl::malloc_host<T>(count ? count : 1, q);
+        if (!p) {
+            throw std::runtime_error("sycl::malloc_host OOM on card " + std::to_string(card_idx));
+        }
+        allocs.push_back(p);
         return p;
     }
 

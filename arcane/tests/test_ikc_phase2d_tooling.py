@@ -448,6 +448,85 @@ inline float compute_after_hex_sep(float x) { return x + float(kHexA) + float(kH
                          ["arcane/include/kernels/attention/plain_g0_manifest.json"])
 
 
+def _valid_matched_provenance(**overrides):
+    prov = {
+        "matched_comparison_status": "qualified_for_matched_comparison",
+        "checkpoint_manifest_status": "pinned",
+        "checkpoint_manifest": {"model.gguf": "a" * 64},
+        "input_token_fingerprint_status": "pinned",
+        "input_token_fingerprints": {"prompt_ids_sha256": "b" * 64},
+        "runner_identity": {
+            "recorded_path": "tools/bench.py",
+            "tracked_in_repo": True,
+            "sha256": "c" * 64,
+            "git_commit": "0123456789abcdef",
+            "version": "1.0.0",
+            "status": "pinned",
+        },
+        "run_config": {
+            "args": ["--mode", "lossless", "--kv", "f16"],
+            "env": {"B70_PROF": "1"},
+        },
+    }
+    prov.update(overrides)
+    return prov
+
+
+def _valid_strict_p_abba_receipt(extra=None, provenance=None):
+    rec = {
+        "g2": "pass",
+        "preregistration": {"plan_id": "plan-746-v1", "plan_sha256": "1" * 64},
+        "matched_comparison_provenance": provenance if provenance is not None else _valid_matched_provenance(),
+        "timing_domain": "device_timestamp",
+        "abba": {
+            "n_blocks": 4,
+            "blocks": [
+                {"order": "ABBA", "a1_ms": 10.00, "b1_ms": 9.80, "b2_ms": 9.82, "a2_ms": 10.02},
+                {"order": "BAAB", "a1_ms": 10.05, "b1_ms": 9.81, "b2_ms": 9.79, "a2_ms": 10.01},
+                {"order": "ABBA", "a1_ms": 9.98, "b1_ms": 9.78, "b2_ms": 9.80, "a2_ms": 10.00},
+                {"order": "BAAB", "a1_ms": 10.02, "b1_ms": 9.83, "b2_ms": 9.81, "a2_ms": 10.04},
+            ],
+            "aa_pairs": [
+                {"a1_ms": 10.00, "a2_ms": 10.01},
+                {"a1_ms": 10.02, "a2_ms": 10.00},
+                {"a1_ms": 9.99, "a2_ms": 10.01},
+            ],
+            "threshold": 0.99,
+        },
+    }
+    if extra:
+        rec.update(extra)
+    return rec
+
+
+def _valid_strict_p_zd_receipt(extra=None, provenance=None):
+    rec = {
+        "g2": "pass",
+        "preregistration": {"plan_id": "plan-746-zd-v1", "plan_sha256": "2" * 64},
+        "matched_comparison_provenance": provenance if provenance is not None else _valid_matched_provenance(),
+        "zero_diff_isa": {
+            "baseline_isa_sha256": "e" * 64,
+            "candidate_isa_sha256": "e" * 64,
+            "baseline_launch_geometry": {"global_range": [4096], "local_range": [128], "sub_group_size": 16, "grf_mode": 128},
+            "candidate_launch_geometry": {"global_range": [4096], "local_range": [128], "sub_group_size": 16, "grf_mode": 128},
+            "baseline_launch_args_sha256": "f" * 64,
+            "candidate_launch_args_sha256": "f" * 64,
+            "baseline_resources": {"spill_bytes": 0, "private_bytes": 0, "thread_buffer_bytes": 0},
+            "candidate_resources": {"spill_bytes": 0, "private_bytes": 0, "thread_buffer_bytes": 0},
+            "baseline_events": [{"name": "kernel_a", "idx": 0}],
+            "candidate_events": [{"name": "kernel_a", "idx": 0}],
+            "aa_smoke_pairs": [
+                {"a1_ms": 10.00, "a2_ms": 10.02},
+                {"a1_ms": 10.01, "a2_ms": 9.99},
+                {"a1_ms": 10.00, "a2_ms": 10.00},
+            ],
+        },
+    }
+    if extra:
+        rec.update(extra)
+    return rec
+
+
 def _synthetic_baselines(fams):
     lossless = []
     optin = []
@@ -475,7 +554,11 @@ def _synthetic_baselines(fams):
             "tokens_sha256": f"optin_sha_{f}", "token_sha_match_across_fresh_runs": True,
             "gpu_busy_ms_step": (t - 1.5) if t is not None else None,
         })
-    return {"lossless_ledger": lossless, "optin_ledger": optin}
+    return {
+        "matched_comparison_provenance": _valid_matched_provenance(),
+        "lossless_ledger": lossless,
+        "optin_ledger": optin,
+    }
 
 
 class Phase2LedgerBuilderTests(unittest.TestCase):
@@ -486,9 +569,9 @@ class Phase2LedgerBuilderTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.receipt = self.root / "receipts" / "r1.json"
         self.receipt.parent.mkdir(parents=True)
-        self.receipt.write_text('{"g2": "pass"}', encoding="utf-8")
+        self.receipt.write_text(json.dumps(_valid_strict_p_abba_receipt()), encoding="utf-8")
         self.receipt2 = self.root / "receipts" / "r2.json"
-        self.receipt2.write_text('{"g2": "pass2"}', encoding="utf-8")
+        self.receipt2.write_text(json.dumps(_valid_strict_p_zd_receipt({"g2": "pass2"})), encoding="utf-8")
         self.manifests = [
             {
                 "name": "m_exp", "status": "experimental",
@@ -926,6 +1009,67 @@ class Phase2LedgerBuilderTests(unittest.TestCase):
         self.assertIsNone(doc["lossless_ledger"][0]["S_g2_passed"])
         self.assertIn("#762", doc["lossless_ledger"][0]["phase2_gap_reason"])
         json.dumps(doc, allow_nan=False)
+
+        # 8) Mixed timed/untimed buckets whose sum <= 100% cannot prove disjointness -> unavailable (None, None).
+        mixed_row = {
+            "family": "qwen4",
+            "t_total_dev_ms_step": 100.0,
+            "g2_buckets": [
+                self._bucket(40.0, workload_bucket="b_a", start_ms=0.0, end_ms=40.0, g2_passed=True),
+                self._bucket(40.0, workload_bucket="b_b", g2_passed=True),
+            ],
+        }
+        self.assertEqual(ledgers_mod.compute_shares(mixed_row, "lossless", mmap, root=self.root), (None, None))
+        # Explicit disjoint intervals with the same 40ms + 40ms still qualify cleanly as 0.8.
+        disjoint_row = {
+            "family": "qwen4",
+            "t_total_dev_ms_step": 100.0,
+            "g2_buckets": [
+                self._bucket(40.0, workload_bucket="b_a", start_ms=0.0, end_ms=40.0, g2_passed=True),
+                self._bucket(40.0, workload_bucket="b_b", start_ms=40.0, end_ms=80.0, g2_passed=True),
+            ],
+        }
+        self.assertEqual(ledgers_mod.compute_shares(disjoint_row, "lossless", mmap, root=self.root), (0.8, 1.0))
+
+        # 9) Non-scalar / non-finite attribution identity fields return explicit validation rejection (no TypeError).
+        for bad_ident in (
+            {"run_id": []},
+            {"receipt": {}, "g2_passed": False},
+            {"stage": {"nested": "bad"}},
+            {"layer": float("nan")},
+            {"layer": float("inf")},
+            {"launch_id": True},
+        ):
+            bad_id_row = {
+                "family": "qwen4",
+                "t_total_dev_ms_step": 100.0,
+                "g2_buckets": [self._bucket(30.0, workload_bucket="b_a", **bad_ident)],
+            }
+            self.assertEqual(
+                ledgers_mod.compute_shares(bad_id_row, "lossless", mmap, root=self.root),
+                (None, None),
+                bad_ident,
+            )
+
+        # 10) _receipt_exists_on_disk parses strictly and rejects non-standard / non-finite JSON constants.
+        for fname, payload in (
+            ("inf_lcb95.json", '{"lcb95": Infinity}'),
+            ("neg_inf_lcb95.json", '{"lcb95": -Infinity}'),
+            ("nan_lcb95.json", '{"lcb95": NaN}'),
+            ("nested_inf.json", '{"verdict": "PASS", "results": {"lcb95": Infinity}}'),
+            ("overflow_1e500.json", '{"lcb95": 1e500}'),
+        ):
+            bad_rcpt = self.root / "receipts" / fname
+            bad_rcpt.write_text(payload, encoding="utf-8")
+            self.assertFalse(ledgers_mod._receipt_exists_on_disk({"receipt": str(bad_rcpt)}, self.root), fname)
+            rcpt_row = {
+                "family": "qwen4",
+                "t_total_dev_ms_step": 100.0,
+                "g2_buckets": [self._bucket(50.0, workload_bucket="b_a", receipt=str(bad_rcpt), g2_passed=True)],
+            }
+            s_c, s_g = ledgers_mod.compute_shares(rcpt_row, "lossless", mmap, root=self.root)
+            self.assertEqual((s_c, s_g), (0.5, None), fname)
+
         self.baselines = _synthetic_baselines(self.fams)
 
     def test_p1_10_missing_phase0c_baseline_sha_never_disables_matching(self):
@@ -1528,14 +1672,15 @@ class R4RegressionTests(unittest.TestCase):
                     "optin", {pilot2["name"]: pilot2}, root=Path(td),
                 )
                 self.assertEqual((s_c, s_g), (0.5, None), payload)
-        for ok_payload in (
+        # Bare self-asserted receipts without #741/#746 provenance & raw pairs MUST be rejected!
+        for bare_payload in (
             '{"g2": "pass"}',
             '{"g2": "pass2"}',
             '{"g2": "pass", "checks": [{"name": "a", "passed": true}]}',
         ):
             with tempfile.TemporaryDirectory() as td:
-                p = Path(td) / "ok.json"
-                p.write_text(ok_payload, encoding="utf-8")
+                p = Path(td) / "bare.json"
+                p.write_text(bare_payload, encoding="utf-8")
                 bucket = {
                     "measured": True, "contracted": True, "g2_passed": True, "ms_step": 50.0,
                     "lossless": False, "numerics_mode": "BOUNDED",
@@ -1546,7 +1691,28 @@ class R4RegressionTests(unittest.TestCase):
                     {"t_total_dev_ms_step": 100.0, "g2_buckets": [bucket]},
                     "optin", {pilot2["name"]: pilot2}, root=Path(td),
                 )
-                self.assertEqual((s_c, s_g), (0.5, 1.0), ok_payload)
+                self.assertEqual((s_c, s_g), (0.5, None), bare_payload)
+
+        # Receipts carrying valid #741 provenance + #746 strict P evidence promote cleanly!
+        for ok_obj in (
+            _valid_strict_p_abba_receipt({"g2": "pass"}),
+            _valid_strict_p_zd_receipt({"g2": "pass2"}),
+            _valid_strict_p_abba_receipt({"g2": "pass", "checks": [{"name": "a", "passed": True}]}),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "ok.json"
+                p.write_text(json.dumps(ok_obj), encoding="utf-8")
+                bucket = {
+                    "measured": True, "contracted": True, "g2_passed": True, "ms_step": 50.0,
+                    "lossless": False, "numerics_mode": "BOUNDED",
+                    "manifest_name": pilot2["name"], "workload_bucket": bname,
+                    "receipt": str(p),
+                }
+                s_c, s_g = ledgers_mod.compute_shares(
+                    {"t_total_dev_ms_step": 100.0, "g2_buckets": [bucket]},
+                    "optin", {pilot2["name"]: pilot2}, root=Path(td),
+                )
+                self.assertEqual((s_c, s_g), (0.5, 1.0))
 
     def test_r5_p2_1_identifier_operator_and_leading_dot_float(self):
         for lit in (
@@ -2296,18 +2462,11 @@ class Phase2D2LedgerMergeTests(unittest.TestCase):
 
 
 class Issue741And746ProvenanceAndStrictPTests(unittest.TestCase):
-    """Offline regression tests for #741 (Phase 0c provenance & fallback status)
-    and #746 (Wave-72 host-wall non-regression vs strict device-timestamp P/G2)."""
+    """Offline regression tests for #741 (Phase 0c provenance, strict schema & fallback wiring)
+    and #746 (Wave-72 host-wall non-regression vs strict recomputed device-timestamp P/G2)."""
 
-    def _qualified_prov(self):
-        return {
-            "matched_comparison_status": "qualified_for_matched_comparison",
-            "checkpoint_manifest_status": "pinned",
-            "checkpoint_manifest": {"model.gguf": "a" * 64},
-            "input_token_fingerprint_status": "pinned",
-            "input_token_fingerprints": {"prompt_ids_sha256": "b" * 64},
-            "runner_identity": {"recorded_path": "tools/bench.py", "tracked_in_repo": True, "sha256": "c" * 64, "status": "pinned"},
-        }
+    def _qualified_prov(self, **overrides):
+        return _valid_matched_provenance(**overrides)
 
     def test_741_w71_copies_agree_and_mark_unqualified_and_fallback_status(self):
         self.assertTrue(ledgers_mod.check_w71_copies_agree(ROOT))
@@ -2318,6 +2477,7 @@ class Issue741And746ProvenanceAndStrictPTests(unittest.TestCase):
         self.assertIn("checkpoint_manifest", cmp_res["baseline_missing"])
         self.assertIn("input_token_fingerprints", cmp_res["baseline_missing"])
         self.assertIn("runner_identity", cmp_res["baseline_missing"])
+        self.assertIn("run_config", cmp_res["baseline_missing"])
 
         for lname in ("lossless_ledger", "optin_ledger"):
             for row in w71[lname]:
@@ -2332,19 +2492,58 @@ class Issue741And746ProvenanceAndStrictPTests(unittest.TestCase):
                     self.assertEqual(row.get("native_fallback_ms_step"), 0.0)
                     self.assertEqual(row.get("native_fallback_share"), 0.0)
 
-    def test_741_matched_manifest_positive_mismatch_and_fallback_denominator_fixtures(self):
+    def test_741_strict_manifest_schema_rejects_fabricated_null_and_config_mismatches(self):
+        # 1. Valid matched provenance qualifies.
         base = {"matched_comparison_provenance": self._qualified_prov()}
         cand = {"matched_comparison_provenance": self._qualified_prov()}
         self.assertTrue(ledgers_mod.check_matched_comparison_manifest(base, cand)["qualified"])
 
-        cand_diff = copy.deepcopy(cand)
-        cand_diff["matched_comparison_provenance"]["input_token_fingerprints"]["prompt_ids_sha256"] = "d" * 64
-        res_diff = ledgers_mod.check_matched_comparison_manifest(base, cand_diff)
-        self.assertFalse(res_diff["qualified"])
-        self.assertEqual(res_diff["status"], "unqualified_for_matched_comparison")
-        self.assertIn("input_token_fingerprints", res_diff["mismatches"])
+        # 2. Fabricated/null maps & non-SHA256 runner strings MUST be rejected by _manifest_ready!
+        bad_provs = [
+            ("fabricated_ckpt", self._qualified_prov(checkpoint_manifest={"model": "x"})),
+            ("null_ckpt", self._qualified_prov(checkpoint_manifest={"model.gguf": None})),
+            ("short_hex_ckpt", self._qualified_prov(checkpoint_manifest={"model.gguf": "a" * 63})),
+            ("non_hex_ckpt", self._qualified_prov(checkpoint_manifest={"model.gguf": "z" * 64})),
+            ("null_tokens", self._qualified_prov(input_token_fingerprints={"tokens": None})),
+            ("fabricated_tokens", self._qualified_prov(input_token_fingerprints={"tokens": "abc"})),
+            ("non_sha_runner", self._qualified_prov(runner_identity={
+                "recorded_path": "tools/bench.py", "tracked_in_repo": True, "sha256": "not-a-sha", "version": "1.0", "status": "pinned",
+            })),
+            ("no_version_or_commit_runner", self._qualified_prov(runner_identity={
+                "recorded_path": "tools/bench.py", "tracked_in_repo": True, "sha256": "c" * 64, "status": "pinned",
+            })),
+            ("untracked_runner", self._qualified_prov(runner_identity={
+                "recorded_path": "/tmp/bench.py", "tracked_in_repo": True, "sha256": "c" * 64, "version": "1.0", "status": "pinned",
+            })),
+            ("missing_run_config", {k: v for k, v in self._qualified_prov().items() if k != "run_config"}),
+            ("null_env_val", self._qualified_prov(run_config={"args": ["--mode", "lossless"], "env": {"B70_PROF": None}})),
+            ("null_arg", self._qualified_prov(run_config={"args": [None], "env": {}})),
+        ]
+        for label, bad_p in bad_provs:
+            with self.subTest(bad_manifest=label):
+                ok, missing = ledgers_mod._manifest_ready({"matched_comparison_provenance": bad_p})
+                self.assertFalse(ok, f"expected rejection for {label}")
+                self.assertTrue(len(missing) >= 1)
 
-        # Missing denominator yields null fallback share; measured zero with finite positive denominator preserves 0.0.
+        # 3. Mismatches in checkpoint, input tokens, runner_identity, or run_config (args/env) MUST fail!
+        mismatch_cases = [
+            ("input_token_fingerprints", lambda p: p["input_token_fingerprints"].update(prompt_ids_sha256="d" * 64)),
+            ("checkpoint_manifest", lambda p: p["checkpoint_manifest"].update({"model.gguf": "9" * 64})),
+            ("runner_identity", lambda p: p["runner_identity"].update(sha256="8" * 64)),
+            ("runner_identity", lambda p: p["runner_identity"].update(version="2.0.0")),
+            ("run_config", lambda p: p["run_config"].update(args=["--mode", "balanced", "--kv", "q8_0"])),
+            ("run_config", lambda p: p["run_config"]["env"].update(B70_PROF="0")),
+        ]
+        for expected_key, mutate in mismatch_cases:
+            with self.subTest(mismatch=expected_key):
+                cand_m = copy.deepcopy(cand)
+                mutate(cand_m["matched_comparison_provenance"])
+                res = ledgers_mod.check_matched_comparison_manifest(base, cand_m)
+                self.assertFalse(res["qualified"])
+                self.assertEqual(res["status"], "unqualified_for_matched_comparison")
+                self.assertIn(expected_key, res["mismatches"])
+
+        # 4. resolve_native_fallback direct + wired into _build_row!
         uninst = ledgers_mod.resolve_native_fallback(
             {"prof_instrumented": False, "native_fallback_ms_step": 0.0, "native_fallback_share": 0.0},
             t_total_dev_ms_step=None,
@@ -2353,19 +2552,23 @@ class Issue741And746ProvenanceAndStrictPTests(unittest.TestCase):
         self.assertIsNone(uninst["native_fallback_share"])
         self.assertIsNone(uninst["native_fallback_ms_step"])
 
-        zero_measured = ledgers_mod.resolve_native_fallback(
-            {"native_fallback_status": "measured", "native_fallback_ms_step": 0.0, "native_fallback_share": 0.0},
-            t_total_dev_ms_step=12.5,
+        # Wired in _build_row: measured fallback ms_step computes exact share when denom present, null when missing.
+        built_pos = ledgers_mod._build_row(
+            {"family": "dense", "t_total_dev_ms_step": 20.0, "native_fallback_status": "measured", "native_fallback_ms_step": 5.0},
+            "lossless", {}, {}, root=ROOT,
         )
-        self.assertEqual(zero_measured, {"native_fallback_status": "measured", "native_fallback_ms_step": 0.0, "native_fallback_share": 0.0})
+        self.assertEqual(built_pos["native_fallback_status"], "measured")
+        self.assertAlmostEqual(built_pos["native_fallback_share"], 0.25)
 
-        nonzero_measured = ledgers_mod.resolve_native_fallback(
-            {"native_fallback_status": "measured", "native_fallback_ms_step": 2.5},
-            t_total_dev_ms_step=10.0,
+        built_missing = ledgers_mod._build_row(
+            {"family": "dense", "t_total_dev_ms_step": None, "native_fallback_ms_step": 5.0, "native_fallback_share": 0.25},
+            "lossless", {}, {}, root=ROOT,
         )
-        self.assertAlmostEqual(nonzero_measured["native_fallback_share"], 0.25)
+        self.assertTrue(built_missing["native_fallback_status"].startswith("unavailable_"))
+        self.assertIsNone(built_missing["native_fallback_ms_step"])
+        self.assertIsNone(built_missing["native_fallback_share"])
 
-    def test_746_w72_receipt_splits_e2e_from_strict_g2_and_strict_p_fixtures(self):
+    def test_746_strict_p_rejects_self_asserted_booleans_and_lcbs_and_wires_promotion_boundary(self):
         w72 = json.loads((ROOT / "results/ikc-phase1-wave72.json").read_text(encoding="utf-8"))
         fams = w72["direct_families_g0_g2"]
         for fam in ("qwen4", "muse_glimmer", "ltx25", "minimax_h3"):
@@ -2374,50 +2577,125 @@ class Issue741And746ProvenanceAndStrictPTests(unittest.TestCase):
             self.assertTrue(fams[fam]["strict_l_n_x_p"]["G2"].startswith("unqualified_"), fam)
         self.assertEqual(fams["nemochonk"]["strict_l_n_x_p"]["G2"], "experimental")
 
-        # 1. Host-wall E2E PASS cannot satisfy device-timestamp P.
-        host_wall = {
+        # 1. Self-asserted 5 zero-diff booleans WITHOUT verified hashes/geometry/resources/events/raw A/A MUST FAIL!
+        self_asserted_zd = {
+            "preregistration": {"plan_id": "plan-1", "plan_sha256": "1" * 64},
             "matched_comparison_provenance": self._qualified_prov(),
-            "timing_domain": "host_wall_decode_ms",
-            "abba": {"n_blocks": 8, "aa_samples": [0.999, 1.0, 1.001], "student_t_lcb": 0.9989, "bootstrap_lcb": 0.9995, "threshold": 0.99},
+            "zero_diff_isa": {
+                "isa_exact": True, "launch_geometry_exact": True, "resources_exact": True,
+                "events_exact": True, "calibrated_aa_e2e_smoke": True,
+            },
         }
-        r_hw = ledgers_mod.validate_strict_p_qualification(host_wall)
-        self.assertFalse(r_hw["qualified"])
-        self.assertEqual(r_hw["strict_p_status"], "unqualified")
+        self.assertFalse(ledgers_mod.validate_strict_p_qualification(self_asserted_zd)["qualified"])
 
-        # 2. Two repeats alone (even with byte-identical binary) cannot satisfy P.
-        two_reps = {
+        # 2. Self-asserted n_blocks/aa_samples/LCBs WITHOUT raw paired blocks & aa_pairs MUST FAIL!
+        self_asserted_abba = {
+            "preregistration": {"plan_id": "plan-1", "plan_sha256": "1" * 64},
             "matched_comparison_provenance": self._qualified_prov(),
             "timing_domain": "device_timestamp",
-            "abba": {"n_blocks": 2, "aa_samples": [0.999, 1.0, 1.001], "student_t_lcb": 0.999, "bootstrap_lcb": 0.999, "threshold": 0.99},
+            "abba": {"n_blocks": 4, "aa_samples": [0.999, 1.0, 1.001], "student_t_lcb": 0.998, "bootstrap_lcb": 0.999, "threshold": 0.99},
         }
-        self.assertEqual(ledgers_mod.validate_strict_p_qualification(two_reps)["strict_p_status"], "unqualified")
-        partial_zd = {
-            "matched_comparison_provenance": self._qualified_prov(),
-            "zero_diff_isa": {"isa_exact": True, "launch_geometry_exact": False, "resources_exact": True, "events_exact": True, "calibrated_aa_e2e_smoke": False},
-        }
-        self.assertEqual(ledgers_mod.validate_strict_p_qualification(partial_zd)["strict_p_status"], "unqualified")
+        self.assertFalse(ledgers_mod.validate_strict_p_qualification(self_asserted_abba)["qualified"])
 
-        # 3. Experimental and native_fallback remain separately labeled.
+        # 3. Missing preregistration plan MUST FAIL even with valid raw ABBA blocks!
+        no_prereg = _valid_strict_p_abba_receipt()
+        del no_prereg["preregistration"]
+        self.assertFalse(ledgers_mod.validate_strict_p_qualification(no_prereg)["qualified"])
+
+        # 4. Host-wall timing_domain MUST FAIL even with raw pairs!
+        host_wall = _valid_strict_p_abba_receipt({"timing_domain": "host_wall_decode_ms"})
+        self.assertFalse(ledgers_mod.validate_strict_p_qualification(host_wall)["qualified"])
+
+        # 5. Contradictory raw pairs (regressing candidate) or inflated claimed LCB MUST FAIL!
+        regressing = _valid_strict_p_abba_receipt()
+        regressing["abba"]["blocks"] = [
+            {"order": "ABBA", "a1_ms": 10.0, "b1_ms": 10.8, "b2_ms": 10.9, "a2_ms": 10.0},
+            {"order": "BAAB", "a1_ms": 10.0, "b1_ms": 10.7, "b2_ms": 10.8, "a2_ms": 10.0},
+            {"order": "ABBA", "a1_ms": 10.0, "b1_ms": 10.9, "b2_ms": 10.7, "a2_ms": 10.0},
+            {"order": "BAAB", "a1_ms": 10.0, "b1_ms": 10.8, "b2_ms": 10.8, "a2_ms": 10.0},
+        ]
+        res_reg = ledgers_mod.validate_strict_p_qualification(regressing)
+        self.assertFalse(res_reg["qualified"])
+        self.assertEqual(res_reg["strict_p_status"], "inconclusive")
+
+        inflated = copy.deepcopy(regressing)
+        inflated["abba"]["student_t_lcb"] = 1.05  # fabricated LCB contradicting raw pairs!
+        res_inf = ledgers_mod.validate_strict_p_qualification(inflated)
+        self.assertFalse(res_inf["qualified"])
+        self.assertEqual(res_inf["reason"], "contradictory_claimed_student_t_lcb")
+
+        # 6. Zero-diff ISA hash/arg/resource/event mismatch MUST FAIL!
+        for mut_name, mut in (
+            ("isa_mismatch", lambda r: r["zero_diff_isa"].update(candidate_isa_sha256="0" * 64)),
+            ("args_mismatch", lambda r: r["zero_diff_isa"].update(candidate_launch_args_sha256="0" * 64)),
+            ("geom_mismatch", lambda r: r["zero_diff_isa"]["candidate_launch_geometry"].update(grf_mode=256)),
+            ("spill_nonzero", lambda r: r["zero_diff_isa"]["candidate_resources"].update(spill_bytes=32)),
+            ("bad_aa_smoke", lambda r: r["zero_diff_isa"].update(aa_smoke_pairs=[{"a1_ms": 10.0, "a2_ms": 10.0}])),
+        ):
+            with self.subTest(zd_fail=mut_name):
+                bad_zd = _valid_strict_p_zd_receipt()
+                mut(bad_zd)
+                self.assertFalse(ledgers_mod.validate_strict_p_qualification(bad_zd)["qualified"])
+
+        # 7. Experimental and native_fallback remain separately labeled.
         self.assertEqual(ledgers_mod.validate_strict_p_qualification({"experimental": True})["strict_p_status"], "experimental")
         self.assertEqual(ledgers_mod.validate_strict_p_qualification({"native_fallback": True})["strict_p_status"], "native_fallback")
 
-        # 4. Fully bound device-timestamp ABBA receipt and fully bound zero-diff ISA receipt both qualify.
-        bound_dev = {
-            "matched_comparison_provenance": self._qualified_prov(),
-            "timing_domain": "device_timestamp",
-            "abba": {"n_blocks": 4, "aa_samples": [0.999, 1.0, 1.001], "student_t_lcb": 0.995, "bootstrap_lcb": 0.996, "threshold": 0.99},
-        }
-        r_dev = ledgers_mod.validate_strict_p_qualification(bound_dev)
+        # 8. Valid paired device-event ABBA and verified zero-diff receipts BOTH qualify with recomputed bounds!
+        base_doc = {"matched_comparison_provenance": self._qualified_prov()}
+        r_dev = ledgers_mod.validate_strict_p_qualification(_valid_strict_p_abba_receipt(), baseline_doc=base_doc)
         self.assertTrue(r_dev["qualified"])
         self.assertEqual((r_dev["strict_p_status"], r_dev["basis"]), ("pass", "device_timestamp_abba"))
+        self.assertGreater(r_dev["recomputed_speedup"], 1.01)
+        self.assertGreater(r_dev["recomputed_t_lcb"], 0.99)
+        self.assertGreater(r_dev["recomputed_bootstrap_lcb"], 0.99)
 
-        bound_zd = {
-            "matched_comparison_provenance": self._qualified_prov(),
-            "zero_diff_isa": {"isa_exact": True, "launch_geometry_exact": True, "resources_exact": True, "events_exact": True, "calibrated_aa_e2e_smoke": True},
-        }
-        r_zd = ledgers_mod.validate_strict_p_qualification(bound_zd)
+        r_zd = ledgers_mod.validate_strict_p_qualification(_valid_strict_p_zd_receipt(), baseline_doc=base_doc)
         self.assertTrue(r_zd["qualified"])
         self.assertEqual((r_zd["strict_p_status"], r_zd["basis"]), ("pass", "bound_zero_diff_isa"))
+
+        # 9. End-to-end _build_row coverage promotion boundary:
+        #    mismatched baseline provenance or self-asserted receipt -> S_g2_passed=None;
+        #    matched baseline provenance + valid raw ABBA receipt -> S_g2_passed=1.0!
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            manifest = {
+                "name": "m_stab", "status": "stable", "workload_buckets": ["b_a"],
+                "oracle_kind": "arithmetic", "numerics_mode": "EXACT", "mode": "EXACT",
+                "oracle_id": "iqfast_exact_fp32", "reference_arithmetic_bound": True,
+                "lossless": True, "called_lossless": True,
+            }
+            p_good = tdp / "good.json"
+            p_good.write_text(json.dumps(_valid_strict_p_abba_receipt()), encoding="utf-8")
+            p_fake = tdp / "fake.json"
+            p_fake.write_text(json.dumps(self_asserted_zd), encoding="utf-8")
+
+            def _row_for(rpath):
+                return {
+                    "family": "dense", "t_total_dev_ms_step": 100.0,
+                    "g2_buckets": [{
+                        "ms_step": 40.0, "measured": True, "lossless": True, "g2_passed": True,
+                        "contracted": True, "manifest_name": "m_stab", "workload_bucket": "b_a",
+                        "receipt": str(rpath), "numerics_mode": "EXACT",
+                    }],
+                }
+
+            # Self-asserted receipt rejected at _build_row boundary.
+            out_fake = ledgers_mod._build_row(_row_for(p_fake), "lossless", {}, {"m_stab": manifest}, root=tdp, baseline_doc=base_doc)
+            self.assertAlmostEqual(out_fake["S_contracted"], 0.4)
+            self.assertIsNone(out_fake["S_g2_passed"])
+
+            # Valid receipt against mismatched baseline run_config rejected at _build_row boundary.
+            bad_base = copy.deepcopy(base_doc)
+            bad_base["matched_comparison_provenance"]["run_config"]["env"]["B70_PROF"] = "0"
+            out_mm = ledgers_mod._build_row(_row_for(p_good), "lossless", {}, {"m_stab": manifest}, root=tdp, baseline_doc=bad_base)
+            self.assertAlmostEqual(out_mm["S_contracted"], 0.4)
+            self.assertIsNone(out_mm["S_g2_passed"])
+
+            # Valid receipt against matched baseline promotes cleanly!
+            out_ok = ledgers_mod._build_row(_row_for(p_good), "lossless", {}, {"m_stab": manifest}, root=tdp, baseline_doc=base_doc)
+            self.assertAlmostEqual(out_ok["S_contracted"], 0.4)
+            self.assertAlmostEqual(out_ok["S_g2_passed"], 1.0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

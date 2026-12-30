@@ -1,0 +1,623 @@
+{
+  "binary": {
+    "name": "b70_engine",
+    "rebuilt": false,
+    "sha256": "b56a8655fb9af6987d6558134357b3aab396cba8ce6c895b2a5f72d5e5657143"
+  },
+  "card": 4,
+  "cells": {
+    "balanced_xmx0": {
+      "b70_muse_xmx": 0,
+      "banner_highlights": [
+        "[Muse] Q4_K decode: uniform (verified), VNNI packed matrices: 0, const s/m: 0",
+        "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=on [effective=off: B70_MUSE_XMX=0]",
+        "[Muse] K23 permuted: k23_permuted=0, dpas_cfg=on [effective=off: B70_MUSE_XMX=0]",
+        "[Muse] Q4K_raw permuted: q4k_raw_permuted=0, dpas_cfg=off",
+        "[Muse] attention: K/V f16, FA2-128 prompt on (f16) (lossless off), GQA16 decode on, XMX off (lossless off), Q8 K/V s8 DPAS off",
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 4 [0000:a3:00.0] (TP=1) | ctx=2048 slots=1 kv=f16 kv_layout=f16 mode=balanced mtp=0 | VRAM=15.06 GiB | 3.00s"
+      ],
+      "decode_tokens": 64,
+      "decode_tps": 32.12,
+      "decode_wall_s": 1.9924,
+      "gen_sha256": "fe7d3d1f880140b948adbfa9749adf97839bc5489cea3c3ee6bc39d8f85d1116",
+      "mode": "balanced",
+      "prefill_ms": 560.5,
+      "prefill_tps": 456.74,
+      "prof_decode_top6": [
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 580.3,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 13.399,
+          "name": "gate_up",
+          "pct": 46.59,
+          "total_ms": 13.399,
+          "us_per_call": 257.67
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 560.7,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 6.934,
+          "name": "down",
+          "pct": 24.11,
+          "total_ms": 6.934,
+          "us_per_call": 133.34
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 514.4,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 3.294,
+          "name": "qkv_gate",
+          "pct": 11.46,
+          "total_ms": 3.294,
+          "us_per_call": 63.35
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 533.7,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.494,
+          "name": "wo",
+          "pct": 5.2,
+          "total_ms": 1.494,
+          "us_per_call": 28.73
+        },
+        {
+          "calls_per_step": 1.0,
+          "gb_s": 591.6,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.279,
+          "name": "head",
+          "pct": 4.45,
+          "total_ms": 1.279,
+          "us_per_call": 1278.77
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.268,
+          "name": "attention",
+          "pct": 4.41,
+          "total_ms": 1.268,
+          "us_per_call": 24.39
+        }
+      ],
+      "prof_prefill_top6": [
+        {
+          "calls_per_step": 208.0,
+          "gb_s": 32.8,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 237.222,
+          "name": "gate_up",
+          "pct": 42.87,
+          "total_ms": 0.927,
+          "us_per_call": 1140.49
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 23.8,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 163.474,
+          "name": "down",
+          "pct": 29.54,
+          "total_ms": 0.639,
+          "us_per_call": 1571.86
+        },
+        {
+          "calls_per_step": 416.0,
+          "gb_s": 24.6,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 68.883,
+          "name": "qkv_gate",
+          "pct": 12.45,
+          "total_ms": 0.269,
+          "us_per_call": 165.58
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 29.3,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 27.24,
+          "name": "wo",
+          "pct": 4.92,
+          "total_ms": 0.106,
+          "us_per_call": 261.93
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 13.003,
+          "name": "attention",
+          "pct": 2.35,
+          "total_ms": 0.051,
+          "us_per_call": 250.06
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 3.017,
+          "name": "post_norm_add",
+          "pct": 0.55,
+          "total_ms": 0.012,
+          "us_per_call": 29.01
+        }
+      ],
+      "rc": 0,
+      "stderr_fault_count": 0
+    },
+    "balanced_xmx1": {
+      "b70_muse_xmx": 1,
+      "banner_highlights": [
+        "[Muse] Q4_K decode: uniform (verified), VNNI packed matrices: 417, const s/m: 0",
+        "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=on",
+        "[Muse] K23 permuted: k23_permuted=0, dpas_cfg=on",
+        "[Muse] Q4K_raw permuted: q4k_raw_permuted=0, dpas_cfg=off",
+        "[Muse] attention: K/V f16, FA2-128 prompt on (f16) (lossless off), GQA16 decode on, XMX on (f16) (lossless off), Q8 K/V s8 DPAS off",
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 4 [0000:a3:00.0] (TP=1) | ctx=2048 slots=1 kv=f16 kv_layout=f16 mode=balanced mtp=0 | VRAM=14.29 GiB | 5.74s"
+      ],
+      "decode_tokens": 64,
+      "decode_tps": 33.29,
+      "decode_wall_s": 1.9222,
+      "gen_sha256": "fe7d3d1f880140b948adbfa9749adf97839bc5489cea3c3ee6bc39d8f85d1116",
+      "mode": "balanced",
+      "prefill_ms": 208.02,
+      "prefill_tps": 1230.65,
+      "prof_decode_top6": [
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 584.8,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 12.556,
+          "name": "gate_up",
+          "pct": 45.77,
+          "total_ms": 12.556,
+          "us_per_call": 241.47
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 566.6,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 6.481,
+          "name": "down",
+          "pct": 23.62,
+          "total_ms": 6.481,
+          "us_per_call": 124.63
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 501.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 3.194,
+          "name": "qkv_gate",
+          "pct": 11.65,
+          "total_ms": 3.194,
+          "us_per_call": 61.43
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 532.1,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.415,
+          "name": "wo",
+          "pct": 5.16,
+          "total_ms": 1.415,
+          "us_per_call": 27.22
+        },
+        {
+          "calls_per_step": 1.0,
+          "gb_s": 591.8,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.207,
+          "name": "head",
+          "pct": 4.4,
+          "total_ms": 1.207,
+          "us_per_call": 1207.23
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 0.954,
+          "name": "attention",
+          "pct": 3.48,
+          "total_ms": 0.954,
+          "us_per_call": 18.35
+        }
+      ],
+      "prof_prefill_top6": [
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 132.9,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 55.268,
+          "name": "gate_up",
+          "pct": 27.13,
+          "total_ms": 0.216,
+          "us_per_call": 1062.84
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 94.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 39.076,
+          "name": "down",
+          "pct": 19.18,
+          "total_ms": 0.153,
+          "us_per_call": 375.73
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 20.008,
+          "name": "attention",
+          "pct": 9.82,
+          "total_ms": 0.078,
+          "us_per_call": 384.77
+        },
+        {
+          "calls_per_step": 53.0,
+          "gb_s": 107.7,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 14.861,
+          "name": "qkv_gate",
+          "pct": 7.3,
+          "total_ms": 0.058,
+          "us_per_call": 280.4
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 111.7,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 6.74,
+          "name": "wo",
+          "pct": 3.31,
+          "total_ms": 0.026,
+          "us_per_call": 129.62
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 3.334,
+          "name": "post_norm_add",
+          "pct": 1.64,
+          "total_ms": 0.013,
+          "us_per_call": 32.06
+        }
+      ],
+      "rc": 0,
+      "stderr_fault_count": 0
+    },
+    "lossless_xmx0": {
+      "b70_muse_xmx": 0,
+      "banner_highlights": [
+        "[Muse] Q4_K decode: uniform (verified), VNNI packed matrices: 0, const s/m: 0",
+        "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=on [effective=off: B70_MUSE_XMX=0]",
+        "[Muse] K23 permuted: k23_permuted=0, dpas_cfg=on [effective=off: B70_MUSE_XMX=0]",
+        "[Muse] Q4K_raw permuted: q4k_raw_permuted=0, dpas_cfg=off",
+        "[Muse] attention: K/V f16, FA2-128 prompt on (f16) (lossless off), GQA16 decode on, XMX off (lossless off), Q8 K/V s8 DPAS off",
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 4 [0000:a3:00.0] (TP=1) | ctx=2048 slots=1 kv=f16 kv_layout=f16 mode=lossless mtp=0 | VRAM=15.06 GiB | 2.89s"
+      ],
+      "decode_tokens": 64,
+      "decode_tps": 31.5,
+      "decode_wall_s": 2.0319,
+      "gen_sha256": "fe7d3d1f880140b948adbfa9749adf97839bc5489cea3c3ee6bc39d8f85d1116",
+      "mode": "lossless",
+      "prefill_ms": 558.83,
+      "prefill_tps": 458.1,
+      "prof_decode_top6": [
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 582.6,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 13.346,
+          "name": "gate_up",
+          "pct": 45.43,
+          "total_ms": 13.346,
+          "us_per_call": 256.65
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 560.9,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 6.931,
+          "name": "down",
+          "pct": 23.6,
+          "total_ms": 6.931,
+          "us_per_call": 133.3
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 514.5,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 3.293,
+          "name": "qkv_gate",
+          "pct": 11.21,
+          "total_ms": 3.293,
+          "us_per_call": 63.34
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.995,
+          "name": "attention",
+          "pct": 6.79,
+          "total_ms": 1.995,
+          "us_per_call": 38.37
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 535.6,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.489,
+          "name": "wo",
+          "pct": 5.07,
+          "total_ms": 1.489,
+          "us_per_call": 28.63
+        },
+        {
+          "calls_per_step": 1.0,
+          "gb_s": 592.2,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.277,
+          "name": "head",
+          "pct": 4.35,
+          "total_ms": 1.277,
+          "us_per_call": 1277.31
+        }
+      ],
+      "prof_prefill_top6": [
+        {
+          "calls_per_step": 208.0,
+          "gb_s": 32.7,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 237.628,
+          "name": "gate_up",
+          "pct": 43.08,
+          "total_ms": 0.928,
+          "us_per_call": 1142.44
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 23.8,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 163.634,
+          "name": "down",
+          "pct": 29.66,
+          "total_ms": 0.639,
+          "us_per_call": 1573.4
+        },
+        {
+          "calls_per_step": 416.0,
+          "gb_s": 24.6,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 68.937,
+          "name": "qkv_gate",
+          "pct": 12.5,
+          "total_ms": 0.269,
+          "us_per_call": 165.71
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 29.2,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 27.275,
+          "name": "wo",
+          "pct": 4.94,
+          "total_ms": 0.107,
+          "us_per_call": 262.26
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 13.138,
+          "name": "attention",
+          "pct": 2.38,
+          "total_ms": 0.051,
+          "us_per_call": 252.66
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 3.019,
+          "name": "post_norm_add",
+          "pct": 0.55,
+          "total_ms": 0.012,
+          "us_per_call": 29.02
+        }
+      ],
+      "rc": 0,
+      "stderr_fault_count": 0
+    },
+    "lossless_xmx1": {
+      "b70_muse_xmx": 1,
+      "banner_highlights": [
+        "[Muse] Q4_K decode: uniform (verified), VNNI packed matrices: 417, const s/m: 0",
+        "[Muse] IQ permuted: iq_permuted=0, luts_bytes=0, dpas_cfg=on",
+        "[Muse] K23 permuted: k23_permuted=0, dpas_cfg=on",
+        "[Muse] Q4K_raw permuted: q4k_raw_permuted=0, dpas_cfg=off",
+        "[Muse] attention: K/V f16, FA2-128 prompt on (f16) (lossless off), GQA16 decode on, XMX on (f16) (lossless off), Q8 K/V s8 DPAS off",
+        "[b70_engine] Loaded Muse Glimmer 1.5 30B INT4 (Q4_K) (arch=muse-glimmer, L=52, E=6656, FF=19968, H=32/2, HD=128, V=202048) on card(s) 4 [0000:a3:00.0] (TP=1) | ctx=2048 slots=1 kv=f16 kv_layout=f16 mode=lossless mtp=0 | VRAM=14.29 GiB | 5.61s"
+      ],
+      "decode_tokens": 64,
+      "decode_tps": 33.05,
+      "decode_wall_s": 1.9362,
+      "gen_sha256": "fe7d3d1f880140b948adbfa9749adf97839bc5489cea3c3ee6bc39d8f85d1116",
+      "mode": "lossless",
+      "prefill_ms": 346.85,
+      "prefill_tps": 738.07,
+      "prof_decode_top6": [
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 585.6,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 12.54,
+          "name": "gate_up",
+          "pct": 44.99,
+          "total_ms": 12.54,
+          "us_per_call": 241.15
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 566.7,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 6.479,
+          "name": "down",
+          "pct": 23.25,
+          "total_ms": 6.479,
+          "us_per_call": 124.6
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 500.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 3.201,
+          "name": "qkv_gate",
+          "pct": 11.49,
+          "total_ms": 3.201,
+          "us_per_call": 61.56
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 2.006,
+          "name": "attention",
+          "pct": 7.2,
+          "total_ms": 2.006,
+          "us_per_call": 38.57
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 531.1,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.418,
+          "name": "wo",
+          "pct": 5.09,
+          "total_ms": 1.418,
+          "us_per_call": 27.27
+        },
+        {
+          "calls_per_step": 1.0,
+          "gb_s": 592.6,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 1.206,
+          "name": "head",
+          "pct": 4.33,
+          "total_ms": 1.206,
+          "us_per_call": 1205.61
+        }
+      ],
+      "prof_prefill_top6": [
+        {
+          "calls_per_step": 208.0,
+          "gb_s": 52.8,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 139.204,
+          "name": "gate_up",
+          "pct": 40.72,
+          "total_ms": 0.544,
+          "us_per_call": 669.25
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 42.2,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 86.977,
+          "name": "down",
+          "pct": 25.44,
+          "total_ms": 0.34,
+          "us_per_call": 836.32
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 38.5,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 41.572,
+          "name": "qkv_gate",
+          "pct": 12.16,
+          "total_ms": 0.162,
+          "us_per_call": 399.73
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 43.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 17.502,
+          "name": "wo",
+          "pct": 5.12,
+          "total_ms": 0.068,
+          "us_per_call": 168.29
+        },
+        {
+          "calls_per_step": 52.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 12.058,
+          "name": "attention",
+          "pct": 3.53,
+          "total_ms": 0.047,
+          "us_per_call": 231.88
+        },
+        {
+          "calls_per_step": 104.0,
+          "gb_s": 0.0,
+          "is_xmx_or_dpas": false,
+          "ms_per_step": 3.12,
+          "name": "post_norm_add",
+          "pct": 0.91,
+          "total_ms": 0.012,
+          "us_per_call": 30.0
+        }
+      ],
+      "rc": 0,
+      "stderr_fault_count": 0
+    }
+  },
+  "checks": {
+    "balanced_dec_ratio_xmx0_over_xmx1": 0.9649,
+    "balanced_pf_ratio_xmx0_over_xmx1": 0.3711,
+    "balanced_sha_equal": true,
+    "lossless_dec_ratio_xmx0_over_xmx1": 0.9531,
+    "lossless_pf_ratio_xmx0_over_xmx1": 0.6207,
+    "lossless_sha_equal": true,
+    "stderr_fault_count": 0
+  },
+  "fault_gate": {
+    "clean": true,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "dmesg: read kernel buffer failed: Operation not permitted",
+    "journal_fault_count": 0,
+    "journal_window": "since 2026-12-30 07:40:00 local (clean)",
+    "stderr_fault_count": 0,
+    "total_new_gpu_faults": 0
+  },
+  "gen_token_limit": 64,
+  "host": "steve-TURIND8-2L2T",
+  "issue": 706,
+  "model": {
+    "filename": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "gguf_version": 3,
+    "iq_k23_q4k_raw_tensors_on_disk": 0,
+    "n_tensors": 731,
+    "tensor_type_counts": {
+      "F32": 313,
+      "Q4_K": 418
+    }
+  },
+  "pci_bdf": "0000:a3:00.0",
+  "prompt_tokens": 256,
+  "scope_qualification": "Only Q4_K Muse weights exist on this host (418 Q4_K, 313 F32, 0 IQ/K23/Q4K_raw tensors). Live Q4_K VNNI packing rollback (417 -> 0), attention XMX rollback (on -> off), IQ/K23 effective-off gating banners, kernel call-count shifts, and 4/4 greedy SHA-256 parity were verified live; live IQ/K23/Q4K_raw weight dispatch was not exercisable on disk.",
+  "timestamp_utc": "2026-12-30T12:42:15Z",
+  "verdict": "QUALIFIED_PASS",
+  "wave": "b70-672-706-turind8"
+}

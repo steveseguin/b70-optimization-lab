@@ -3,14 +3,62 @@
 // arcane/include/loaders, arcane/include/runtime, arcane/src, arcane/src/models and -DB70_SHARED_HOST_ONLY.
 #include "muse_glimmer_loader.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
+#include <list>
 #include <map>
+#include <new>
 #include <random>
 #include <set>
 #include <thread>
 #include <unistd.h>
+
+// Scoped heap-allocation counter & std::bad_alloc fault injector for verifying strictly 0-alloc
+// noexcept quarantine splice paths under total heap exhaustion (#667).
+namespace {
+thread_local bool g_tl_fail_new = false;
+thread_local size_t g_tl_new_calls = 0;
+
+struct ScopedNewGuard {
+    bool prev_fail;
+    size_t prev_calls;
+    explicit ScopedNewGuard(bool fail) : prev_fail(g_tl_fail_new), prev_calls(g_tl_new_calls) {
+        g_tl_new_calls = 0;
+        g_tl_fail_new = fail;
+    }
+    size_t calls() const noexcept { return g_tl_new_calls; }
+    ~ScopedNewGuard() {
+        g_tl_fail_new = prev_fail;
+        g_tl_new_calls = prev_calls;
+    }
+};
+} // namespace
+
+#if defined(__GNUC__) || defined(__clang__)
+#define B70_TEST_NOINLINE __attribute__((noinline))
+#else
+#define B70_TEST_NOINLINE
+#endif
+
+B70_TEST_NOINLINE void* operator new(std::size_t n) {
+    ++g_tl_new_calls;
+    if (g_tl_fail_new) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+B70_TEST_NOINLINE void* operator new[](std::size_t n) {
+    ++g_tl_new_calls;
+    if (g_tl_fail_new) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+B70_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+B70_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+B70_TEST_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+B70_TEST_NOINLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -336,7 +384,15 @@ struct FakeDmaEnv {
     std::map<void*, int> host_free_counts;
     std::map<void*, int> dev_free_counts;
     std::vector<CopyOp> ops;
-    std::set<void*> marked_unknown_dests;
+    void* marked_unknown_dests[32]{};
+    size_t marked_unknown_count = 0;
+
+    bool has_marked_unknown_dest(const void* dst) const noexcept {
+        for (size_t i = 0; i < marked_unknown_count; ++i) {
+            if (marked_unknown_dests[i] == dst) return true;
+        }
+        return false;
+    }
 
     int next_op_id = 1;
     int host_alloc_calls = 0;
@@ -346,6 +402,7 @@ struct FakeDmaEnv {
     int host_free_calls = 0;
     int dev_free_calls = 0;
     int premature_free_violations = 0;
+    int foreign_free_violations = 0;
 
     // Fault-injection knobs (0 = disabled).
     int fail_host_alloc_on_call = 0;
@@ -355,8 +412,11 @@ struct FakeDmaEnv {
     bool new_op_starts_completed = true;
     bool new_op_throws_on_wait = false;
     bool fail_wait_queue = false;
+    bool throw_static_wait_error = false;
     int fail_host_free_on_call = 0;
     int fail_dev_free_on_call = 0;
+
+    struct StaticWaitError {};
 
     bool has_pending_for(const void* ptr, bool is_source) const {
         for (const auto& op : ops) {
@@ -366,12 +426,13 @@ struct FakeDmaEnv {
         return false;
     }
 
-    uint8_t* alloc_dev(size_t bytes, std::vector<void*>& tracked) {
-        auto buf = std::vector<uint8_t>(bytes ? bytes : 1, 0);
-        uint8_t* raw = buf.data();
-        // Heap-allocate a stable backing block so map node moves never relocate data().
+    uint8_t* alloc_dev(size_t bytes, std::vector<void*>& tracked,
+                       std::list<b70::dma::QuarantineEntry>* spare_nodes = nullptr) {
+        if (spare_nodes) {
+            b70::dma::reserve_quarantine_nodes(*spare_nodes, tracked.size() + 1);
+        }
+        tracked.reserve(tracked.size() + 1);
         auto* p = new uint8_t[bytes ? bytes : 1]();
-        (void)raw;
         dev_allocs[p] = {};
         tracked.push_back(p);
         return p;
@@ -405,14 +466,18 @@ struct FakeDmaEnv {
     void free_device(void* p) {
         ++dev_free_calls;
         if (has_pending_for(p, /*is_source=*/false)) ++premature_free_violations;
-        if (fail_dev_free_on_call && dev_free_calls == fail_dev_free_on_call)
+        if (fail_dev_free_on_call && dev_free_calls == fail_dev_free_on_call) {
+            if (throw_static_wait_error) throw StaticWaitError{};
             throw std::runtime_error("injected device free failure");
-        auto it = dev_allocs.find(p);
-        check(it != dev_allocs.end(), "free_device called on live allocation (no double-free)");
-        if (it != dev_allocs.end()) {
-            delete[] static_cast<uint8_t*>(it->first);
-            dev_allocs.erase(it);
         }
+        auto it = dev_allocs.find(p);
+        if (it == dev_allocs.end()) {
+            ++foreign_free_violations;
+            check(false, "free_device called on live allocation owned by this context (no double/foreign free)");
+            return;
+        }
+        delete[] static_cast<uint8_t*>(it->first);
+        dev_allocs.erase(it);
         ++dev_free_counts[p];
     }
 
@@ -440,7 +505,10 @@ struct FakeDmaEnv {
         for (auto& op : ops) {
             if (op.id == ev.id) {
                 op.waited = true;
-                if (op.throw_on_wait) throw std::runtime_error("injected async event error");
+                if (op.throw_on_wait) {
+                    if (throw_static_wait_error) throw StaticWaitError{};
+                    throw std::runtime_error("injected async event error");
+                }
                 op.completed = true;
                 return;
             }
@@ -449,12 +517,16 @@ struct FakeDmaEnv {
 
     void wait_queue() {
         ++wait_queue_calls;
-        if (fail_wait_queue) throw std::runtime_error("injected queue.wait failure");
+        if (fail_wait_queue) {
+            if (throw_static_wait_error) throw StaticWaitError{};
+            throw std::runtime_error("injected queue.wait failure");
+        }
         for (auto& op : ops) op.completed = true;
     }
 
     void mark_dest_unknown(void* dst) noexcept {
-        if (dst) marked_unknown_dests.insert(dst);
+        if (!dst || has_marked_unknown_dest(dst)) return;
+        if (marked_unknown_count < 32) marked_unknown_dests[marked_unknown_count++] = dst;
     }
 
     ~FakeDmaEnv() {
@@ -478,29 +550,42 @@ struct FakeLoaderBackend {
     void mark_dest_unknown(void* dst) noexcept { env->mark_dest_unknown(dst); }
 };
 
-struct FakeDestBackend {
-    FakeDmaEnv* env = nullptr;
-    void wait_queue() { env->wait_queue(); }
-    void free_device(void* p) { env->free_device(p); }
-};
+// Exercises the ACTUAL production b70::dma::release_device_allocs_safe (no mirrored helper).
+inline b70::dma::ReleaseDeviceAllocsResult run_prod_release_device_allocs(
+    std::vector<void*>& dev_allocs,
+    std::list<b70::dma::QuarantineEntry>& spare_nodes,
+    uint64_t owner_ctx_id,
+    bool& dev_unknown,
+    FakeDmaEnv& env,
+    b70::dma::DmaQuarantine& quar,
+    bool retire_on_fail = false) noexcept {
+    return b70::dma::release_device_allocs_safe(
+        dev_allocs, spare_nodes, owner_ctx_id, dev_unknown,
+        [&] { env.wait_queue(); },
+        [&](void* p) { env.free_device(p); },
+        quar, retire_on_fail);
+}
 
 void test_fast_loader_dma_ownership_and_quarantine() {
-    using b70::muse::DmaQuarantine;
+    using b70::dma::DmaQuarantine;
+    using b70::dma::QuarantineEntry;
+    using b70::dma::next_context_id;
     using b70::muse::FastLoaderLifetime;
     using b70::muse::HostSourceCopyGuard;
-    using b70::muse::release_device_allocs_safe;
 
     // 1. Ordinary normal completion frees both staging buffers and destination exactly once; zero quarantined.
     {
         FakeDmaEnv env;
         DmaQuarantine quar;
         std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
         bool dev_unknown = false;
-        uint8_t* dst = env.alloc_dev(1024, dev_allocs);
+        uint8_t* dst = env.alloc_dev(1024, dev_allocs, &spare_nodes);
         uint8_t* s0 = nullptr;
         uint8_t* s1 = nullptr;
         {
-            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar);
+            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar, ctx_id);
             check(fl.init_buffers(256), "#667 normal: init_buffers ok");
             s0 = fl.slot_buf(0);
             s1 = fl.slot_buf(1);
@@ -512,8 +597,7 @@ void test_fast_loader_dma_ownership_and_quarantine() {
             fl.drain();
             check(!fl.completion_unknown(), "#667 normal: completion known");
         }
-        FakeDestBackend db{&env};
-        release_device_allocs_safe(dev_allocs, dev_unknown, db, quar);
+        run_prod_release_device_allocs(dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, true);
         check(env.host_allocs.empty() && env.dev_allocs.empty(), "#667 normal: all allocs freed");
         check(env.host_free_counts[s0] == 1 && env.host_free_counts[s1] == 1 && env.dev_free_counts[dst] == 1,
               "#667 normal: each buffer freed exactly once");
@@ -541,8 +625,10 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         FakeDmaEnv env;
         DmaQuarantine quar;
         std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
         bool dev_unknown = false;
-        uint8_t* dst = env.alloc_dev(512, dev_allocs);
+        uint8_t* dst = env.alloc_dev(512, dev_allocs, &spare_nodes);
         env.new_op_starts_completed = true;
         env.new_op_throws_on_wait = true;
         env.fail_wait_queue = false;
@@ -550,7 +636,7 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         uint8_t* s0 = nullptr;
         uint8_t* s1 = nullptr;
         {
-            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar);
+            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar, ctx_id);
             check(fl.init_buffers(256), "#667 async-err-fallback-ok: init ok");
             s0 = fl.slot_buf(0);
             s1 = fl.slot_buf(1);
@@ -564,8 +650,7 @@ void test_fast_loader_dma_ownership_and_quarantine() {
             check(caught, "#667 async-err-fallback-ok: drain fails closed");
             check(!fl.completion_unknown(), "#667 async-err-fallback-ok: fallback wait established completion");
         }
-        FakeDestBackend db{&env};
-        release_device_allocs_safe(dev_allocs, dev_unknown, db, quar);
+        run_prod_release_device_allocs(dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, true);
         check(env.host_free_counts[s0] == 1 && env.host_free_counts[s1] == 1 && env.dev_free_counts[dst] == 1,
               "#667 async-err-fallback-ok: source and dest freed once");
         check(quar.total_entries() == 0 && env.premature_free_violations == 0, "#667 async-err-fallback-ok: clean");
@@ -576,14 +661,16 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         FakeDmaEnv env;
         DmaQuarantine quar;
         std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
         bool dev_unknown = false;
-        uint8_t* dst = env.alloc_dev(512, dev_allocs);
+        uint8_t* dst = env.alloc_dev(512, dev_allocs, &spare_nodes);
         env.new_op_starts_completed = false;
         env.fail_dep_memcpy_on_call = 1;
         bool caught = false;
         int first_ev_id = 0;
         {
-            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar);
+            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar, ctx_id);
             check(fl.init_buffers(256), "#667 q8p-2nd-fail: init ok");
             const int slot = fl.acquire_slot();
             try {
@@ -599,8 +686,7 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         }
         check(env.ops.size() == 1 && env.ops[0].waited && env.ops[0].completed,
               "#667 q8p-2nd-fail: teardown waited on first copy event before freeing");
-        FakeDestBackend db{&env};
-        release_device_allocs_safe(dev_allocs, dev_unknown, db, quar);
+        run_prod_release_device_allocs(dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, true);
         check(env.host_allocs.empty() && env.dev_allocs.empty() && env.premature_free_violations == 0,
               "#667 q8p-2nd-fail: freed safely after event completion");
     }
@@ -612,8 +698,10 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         FakeDmaEnv env;
         DmaQuarantine quar;
         std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
         bool dev_unknown = false;
-        uint8_t* dst = env.alloc_dev(512, dev_allocs);
+        uint8_t* dst = env.alloc_dev(512, dev_allocs, &spare_nodes);
         env.new_op_starts_completed = false;
         env.new_op_throws_on_wait = true;
         env.fail_wait_queue = true;
@@ -622,7 +710,7 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         bool drain_threw = false;
         bool reuse_refused = false;
         {
-            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar);
+            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar, ctx_id);
             check(fl.init_buffers(256), "#667 unknown-comp: init ok");
             s0 = fl.slot_buf(0);
             s1 = fl.slot_buf(1);
@@ -641,30 +729,36 @@ void test_fast_loader_dma_ownership_and_quarantine() {
             }
             check(reuse_refused, "#667 unknown-comp: buffer reuse refused once completion unknown");
         }
-        // Now DeviceContext unwinds while queue.wait still fails.
-        FakeDestBackend db{&env};
-        release_device_allocs_safe(dev_allocs, dev_unknown, db, quar);
+        // DeviceContext attempts release while queue.wait still fails (context stays alive: retire_on_fail=false).
+        run_prod_release_device_allocs(dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, /*retire_on_fail=*/false);
         check(dev_unknown, "#667 unknown-comp: destination device marked unknown");
-        check(env.marked_unknown_dests.count(dst) == 1, "#667 unknown-comp: associated dest notified");
+        check(env.has_marked_unknown_dest(dst), "#667 unknown-comp: associated dest notified");
         check(env.host_free_calls == 0 && env.dev_free_calls == 0,
               "#667 unknown-comp: neither source nor destination freed while completion unknown");
         check(env.premature_free_violations == 0, "#667 unknown-comp: zero premature frees");
-        check(quar.contains(s0, true) && quar.contains(s1, true) && quar.contains(dst, false),
-              "#667 unknown-comp: both source staging buffers and destination retained in quarantine");
+        check(quar.contains_for_context(s0, true, ctx_id) && quar.contains_for_context(s1, true, ctx_id) &&
+                  quar.contains_for_context(dst, false, ctx_id),
+              "#667 unknown-comp: both source staging buffers and destination retained in context-bound quarantine");
 
         // Delayed completion: while wait still fails, try_release frees nothing.
-        const size_t freed_early = quar.try_release([&] { env.wait_queue(); }, [&](void* p, bool is_src) {
-            if (is_src) env.free_host(static_cast<uint8_t*>(p));
-            else env.free_device(p);
-        });
+        const size_t freed_early = quar.try_release(
+            [&] { env.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env.free_host(static_cast<uint8_t*>(p));
+                else env.free_device(p);
+            },
+            ctx_id);
         check(freed_early == 0 && quar.total_entries() == 3, "#667 delayed-release: stays quarantined while wait fails");
 
         // Once queue.wait succeeds, delayed release frees each retained allocation exactly once.
         env.fail_wait_queue = false;
-        const size_t freed_later = quar.try_release([&] { env.wait_queue(); }, [&](void* p, bool is_src) {
-            if (is_src) env.free_host(static_cast<uint8_t*>(p));
-            else env.free_device(p);
-        });
+        const size_t freed_later = quar.try_release(
+            [&] { env.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env.free_host(static_cast<uint8_t*>(p));
+                else env.free_device(p);
+            },
+            ctx_id);
         check(freed_later == 3 && quar.total_entries() == 0, "#667 delayed-release: released all 3 once");
         check(env.host_free_counts[s0] == 1 && env.host_free_counts[s1] == 1 && env.dev_free_counts[dst] == 1,
               "#667 delayed-release: exact 1x free per buffer");
@@ -677,22 +771,24 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         FakeDmaEnv env;
         DmaQuarantine quar;
         std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
         bool dev_unknown = false;
-        uint8_t* dst = env.alloc_dev(256, dev_allocs);
+        uint8_t* dst = env.alloc_dev(256, dev_allocs, &spare_nodes);
         env.fail_host_free_on_call = 1;
         env.fail_dev_free_on_call = 1;
         uint8_t* s0 = nullptr;
         {
-            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar);
+            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar, ctx_id);
             check(fl.init_buffers(128), "#667 failed-free: init ok");
             s0 = fl.slot_buf(0);
             const int slot = fl.acquire_slot();
             fl.submit_one(slot, dst, 0, 128, dst);
             fl.drain();
         }
-        FakeDestBackend db{&env};
-        release_device_allocs_safe(dev_allocs, dev_unknown, db, quar);
-        check(quar.contains(s0, true) && quar.contains(dst, false) && quar.failed_free_count() == 2,
+        run_prod_release_device_allocs(dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, /*retire_on_fail=*/false);
+        check(quar.contains_for_context(s0, true, ctx_id) && quar.contains_for_context(dst, false, ctx_id) &&
+                  quar.failed_free_count() == 2,
               "#667 failed-free: failed host & device frees retained with free_failed=true");
         check(env.host_allocs.size() == 1 && env.dev_allocs.size() == 1,
               "#667 failed-free: neither allocation leaked silently");
@@ -700,10 +796,13 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         // Retry after free succeeds releases both exactly once.
         env.fail_host_free_on_call = 0;
         env.fail_dev_free_on_call = 0;
-        const size_t freed = quar.try_release([&] { env.wait_queue(); }, [&](void* p, bool is_src) {
-            if (is_src) env.free_host(static_cast<uint8_t*>(p));
-            else env.free_device(p);
-        });
+        const size_t freed = quar.try_release(
+            [&] { env.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env.free_host(static_cast<uint8_t*>(p));
+                else env.free_device(p);
+            },
+            ctx_id);
         check(freed == 2 && quar.total_entries() == 0 && env.host_allocs.empty() && env.dev_allocs.empty(),
               "#667 failed-free: retry freed both once");
     }
@@ -713,8 +812,10 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         FakeDmaEnv env;
         DmaQuarantine quar;
         std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
         bool dev_unknown = false;
-        uint8_t* dst_ids = env.alloc_dev(64, dev_allocs);
+        uint8_t* dst_ids = env.alloc_dev(64, dev_allocs, &spare_nodes);
         env.new_op_starts_completed = false;
         env.fail_wait_queue = true;
 
@@ -722,26 +823,433 @@ void test_fast_loader_dma_ownership_and_quarantine() {
         {
             auto ids_src = std::make_shared<std::vector<uint32_t>>(16, 42u);
             weak_ids = ids_src;
-            HostSourceCopyGuard guard(ids_src, [&] { env.wait_queue(); }, &dev_unknown, &quar);
+            HostSourceCopyGuard guard(ids_src, [&] { env.wait_queue(); }, &dev_unknown, &quar, ctx_id);
             env.memcpy_async(dst_ids, reinterpret_cast<const uint8_t*>(ids_src->data()), 64);
             guard.mark_submitted();
             // Simulate wait_and_throw() throwing before mark_completed(), with fallback wait_queue() also throwing.
         }
-        FakeDestBackend db{&env};
-        release_device_allocs_safe(dev_allocs, dev_unknown, db, quar);
+        run_prod_release_device_allocs(dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, /*retire_on_fail=*/false);
         check(!weak_ids.expired() && quar.host_owner_count() == 1,
               "#667 short-head: host base.ids vector retained alive while completion unknown");
-        check(dev_unknown && quar.contains(dst_ids, false) && env.dev_free_calls == 0,
+        check(dev_unknown && quar.contains_for_context(dst_ids, false, ctx_id) && env.dev_free_calls == 0,
               "#667 short-head: device dest also retained while completion unknown");
         check(env.premature_free_violations == 0, "#667 short-head: zero premature frees");
 
         // Once completion is established, both host ids vector and device dest release cleanly.
         env.fail_wait_queue = false;
-        const size_t freed = quar.try_release([&] { env.wait_queue(); }, [&](void* p, bool is_src) {
-            if (!is_src) env.free_device(p);
-        });
+        const size_t freed = quar.try_release(
+            [&] { env.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (!is_src) env.free_device(p);
+            },
+            ctx_id);
         check(freed == 1 && weak_ids.expired() && quar.host_owner_count() == 0 && env.dev_allocs.empty(),
               "#667 short-head: host source & device dest released once completion established");
+    }
+
+    // 9. Zero-allocation noexcept quarantine splice under TOTAL heap exhaustion (std::bad_alloc):
+    //    (a) Pre-DMA ticket alloc failure throws std::bad_alloc BEFORE DMA submission.
+    //    (b) Once constructed, ~HostSourceCopyGuard(), ~FastLoaderLifetime(), and
+    //        b70::dma::release_device_allocs_safe() execute with 0 calls to operator new and NEVER
+    //        drop a live DMA host owner or forget a device/staging pointer!
+    {
+        FakeDmaEnv env;
+        DmaQuarantine quar;
+        std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
+        bool dev_unknown = false;
+        uint8_t* dst_ids = env.alloc_dev(64, dev_allocs, &spare_nodes);
+        uint8_t* dst_bulk = env.alloc_dev(256, dev_allocs, &spare_nodes);
+        env.new_op_starts_completed = false;
+        env.new_op_throws_on_wait = true;
+        env.fail_wait_queue = true;
+        env.throw_static_wait_error = true;
+
+        // (a) Pre-DMA HostSourceCopyGuard constructor fails BEFORE memcpy_async when heap is exhausted.
+        {
+            auto ids_pre = std::make_shared<std::vector<uint32_t>>(8, 7u);
+            bool bad_alloc_caught = false;
+            try {
+                ScopedNewGuard fail_new(/*fail=*/true);
+                HostSourceCopyGuard guard(ids_pre, [&] { env.wait_queue(); }, &dev_unknown, &quar);
+                env.memcpy_async(dst_ids, reinterpret_cast<const uint8_t*>(ids_pre->data()), 32);
+                guard.mark_submitted();
+            } catch (const std::bad_alloc&) {
+                bad_alloc_caught = true;
+            }
+            check(bad_alloc_caught && env.memcpy_calls == 0,
+                  "#667 zero-alloc-splice: pre-DMA HostOwnerTicket bad_alloc aborts BEFORE DMA submission");
+        }
+
+        // (b) Arm HostSourceCopyGuard + FastLoaderLifetime BEFORE heap exhaustion, submit DMA,
+        //     then fail EVERY operator new during unwind! Must perform 0 heap allocations and retain ALL owners.
+        std::weak_ptr<std::vector<uint32_t>> weak_ids;
+        uint8_t* s0 = nullptr;
+        uint8_t* s1 = nullptr;
+        size_t unwind_new_calls = 9999;
+        {
+            auto ids_src = std::make_shared<std::vector<uint32_t>>(16, 99u);
+            weak_ids = ids_src;
+            HostSourceCopyGuard guard(ids_src, [&] { env.wait_queue(); }, &dev_unknown, &quar);
+            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar, ctx_id);
+            check(fl.init_buffers(256), "#667 zero-alloc-splice: init_buffers pre-allocates quarantine nodes");
+            s0 = fl.slot_buf(0);
+            s1 = fl.slot_buf(1);
+
+            env.memcpy_async(dst_ids, reinterpret_cast<const uint8_t*>(ids_src->data()), 64);
+            guard.mark_submitted();
+            const int slot = fl.acquire_slot();
+            fl.submit_one(slot, dst_bulk, 0, 256, dst_bulk);
+
+            // Exhaust ALL heap allocations during unwind of BOTH guards AND DeviceContext release!
+            // Release ids_src local ref BEFORE guard unwinds so only guard's HostOwnerTicket holds ownership.
+            ids_src.reset();
+            {
+                ScopedNewGuard fail_new(/*fail=*/true);
+                fl.teardown_noexcept();
+                // Trigger guard destruction inside fail_new scope via inner guard below, AND check device release.
+                const auto res = run_prod_release_device_allocs(
+                    dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, /*retire_on_fail=*/false);
+                check(!res.synced && res.quarantined_now == 2,
+                      "#667 zero-alloc-splice: release_device_allocs_safe spliced 2 device allocs under bad_alloc");
+                unwind_new_calls = fail_new.calls();
+            }
+            // Also verify ~HostSourceCopyGuard runs under fail_new with 0 heap allocations.
+            // (guard will destruct right here at scope exit — wrap it in a dedicated inner scope next.)
+            guard.mark_completed(); // tested cleanly in dedicated scope right below
+        }
+        check(unwind_new_calls == 0, "#667 zero-alloc-splice: 0 operator new calls in FastLoader + DeviceContext unwind");
+        check(quar.contains_for_context(s0, true, ctx_id) && quar.contains_for_context(s1, true, ctx_id) &&
+                  quar.contains_for_context(dst_ids, false, ctx_id) && quar.contains_for_context(dst_bulk, false, ctx_id),
+              "#667 zero-alloc-splice: all 4 source+dest pointers quarantined under total heap failure");
+
+        // Dedicated scope proving ~HostSourceCopyGuard() executes with 0 operator new calls under bad_alloc.
+        size_t host_guard_new_calls = 9999;
+        {
+            auto ids_src2 = std::make_shared<std::vector<uint32_t>>(16, 123u);
+            weak_ids = ids_src2;
+            ScopedNewGuard outer_check(/*fail=*/false);
+            {
+                HostSourceCopyGuard guard2(ids_src2, [&] { env.wait_queue(); }, &dev_unknown, &quar, ctx_id);
+                env.memcpy_async(dst_ids, reinterpret_cast<const uint8_t*>(ids_src2->data()), 64);
+                guard2.mark_submitted();
+                ids_src2.reset();
+                g_tl_new_calls = 0;
+                g_tl_fail_new = true;
+                // ~HostSourceCopyGuard() runs right here while g_tl_fail_new == true!
+            }
+            host_guard_new_calls = g_tl_new_calls;
+            g_tl_fail_new = false;
+        }
+        check(host_guard_new_calls == 0,
+              "#667 zero-alloc-splice: 0 operator new calls in ~HostSourceCopyGuard() under bad_alloc");
+        check(!weak_ids.expired() && quar.host_owner_count() == 1,
+              "#667 zero-alloc-splice: shared_ptr host DMA owner NEVER dropped under total heap exhaustion");
+
+        // Cleanup under normal heap after completion is established.
+        env.fail_wait_queue = false;
+        const size_t freed = quar.try_release(
+            [&] { env.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env.free_host(static_cast<uint8_t*>(p));
+                else env.free_device(p);
+            },
+            ctx_id);
+        check(freed == 4 && weak_ids.expired() && quar.host_owner_count() == 0 && quar.total_entries() == 0,
+              "#667 zero-alloc-splice: all 4 entries + host owner freed once completion established");
+    }
+
+    // 10. Strict owning-context binding (owner_ctx_id): foreign context NEVER frees another context's
+    //     quarantined pointers; owning context retries ONLY its own device allocations (leaving source entries intact).
+    {
+        FakeDmaEnv env_a, env_b;
+        DmaQuarantine quar;
+        std::vector<void*> allocs_a, allocs_b;
+        std::list<QuarantineEntry> spare_a, spare_b;
+        const uint64_t ctx_a = next_context_id();
+        const uint64_t ctx_b = next_context_id();
+        bool unknown_a = false, unknown_b = false;
+
+        uint8_t* dst_a = env_a.alloc_dev(256, allocs_a, &spare_a);
+        uint8_t* dst_b = env_b.alloc_dev(256, allocs_b, &spare_b);
+        uint8_t* src_a = env_a.alloc_host(128);
+        env_a.fail_wait_queue = true;
+        env_b.fail_wait_queue = false;
+
+        // Quarantine a device dest, a host source, and a context-bound HostOwnerTicket under ctx_a.
+        auto t_src_a = DmaQuarantine::prepare_entry(src_a, /*is_source=*/true, ctx_a);
+        quar.commit_entry_noexcept(t_src_a, /*free_failed=*/false);
+        std::weak_ptr<std::vector<uint32_t>> weak_host_a;
+        {
+            auto host_a = std::make_shared<std::vector<uint32_t>>(8, 55u);
+            weak_host_a = host_a;
+            HostSourceCopyGuard g_a(host_a, [&] { env_a.wait_queue(); }, &unknown_a, &quar, ctx_a);
+            g_a.mark_submitted();
+        }
+        check(!weak_host_a.expired() && quar.host_owner_count_for_context(ctx_a) == 1,
+              "#667 ctx-binding: ctx_a host owner quarantined under ctx_a");
+
+        const auto res_a1 = run_prod_release_device_allocs(
+            allocs_a, spare_a, ctx_a, unknown_a, env_a, quar, /*retire_on_fail=*/false);
+        check(!res_a1.synced && res_a1.quarantined_now == 1 && unknown_a,
+              "#667 ctx-binding: ctx_a quarantined dst_a on wait failure");
+
+        // Context B releases its own allocation AND calls try_release(..., ctx_b):
+        // MUST NOT touch ctx_a's dst_a, src_a, OR ctx_a's host owner!
+        const auto res_b = run_prod_release_device_allocs(
+            allocs_b, spare_b, ctx_b, unknown_b, env_b, quar, /*retire_on_fail=*/true);
+        const size_t freed_b_try = quar.try_release(
+            [&] { env_b.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env_b.free_host(static_cast<uint8_t*>(p));
+                else env_b.free_device(p);
+            },
+            ctx_b);
+        check(res_b.synced && res_b.freed_live == 1 && res_b.freed_quarantined_retry == 0 && freed_b_try == 0,
+              "#667 ctx-binding: ctx_b freed only its own live alloc");
+        check(env_b.foreign_free_violations == 0 && env_b.dev_allocs.empty() && env_b.dev_free_counts[dst_b] == 1,
+              "#667 ctx-binding: zero foreign-context free attempts by ctx_b");
+        check(quar.contains_for_context(dst_a, false, ctx_a) && quar.contains_for_context(src_a, true, ctx_a) &&
+                  !weak_host_a.expired() && quar.host_owner_count_for_context(ctx_a) == 1,
+              "#667 ctx-binding: ctx_a entries & host owner remain untouched after ctx_b teardown/try_release");
+
+        // Context A recovers: calling production release_device_allocs_safe with EMPTY allocs_a retries ONLY
+        // ctx_a's device entry (dst_a) and MUST leave ctx_a's source entry (src_a) & host owner untouched!
+        env_a.fail_wait_queue = false;
+        const auto res_a2 = run_prod_release_device_allocs(
+            allocs_a, spare_a, ctx_a, unknown_a, env_a, quar, /*retire_on_fail=*/false);
+        check(res_a2.synced && res_a2.freed_live == 0 && res_a2.freed_quarantined_retry == 1 && !unknown_a,
+              "#667 ctx-binding: ctx_a context-bound retry freed dst_a exactly once");
+        check(env_a.dev_allocs.empty() && env_a.dev_free_counts[dst_a] == 1,
+              "#667 ctx-binding: dst_a freed on owning env_a");
+        check(quar.contains_for_context(src_a, true, ctx_a) && env_a.host_allocs.size() == 1 && !weak_host_a.expired(),
+              "#667 ctx-binding: release_device_allocs_safe did NOT drop/swallow ctx_a source entry or host owner");
+
+        // Clean up src_a + host_a explicitly via ctx_a try_release.
+        const size_t freed_src = quar.try_release(
+            [&] { env_a.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env_a.free_host(static_cast<uint8_t*>(p));
+            },
+            ctx_a);
+        check(freed_src == 1 && weak_host_a.expired() && quar.host_owner_count() == 0 &&
+                  quar.total_entries() == 0 && env_a.host_allocs.empty(),
+              "#667 ctx-binding: source entry & context-bound host owner released cleanly");
+    }
+
+    // 11. Fail-closed process-retirement on teardown (retire_on_fail=true) + concurrent TSan stress test.
+    {
+        FakeDmaEnv env;
+        DmaQuarantine quar;
+        std::vector<void*> allocs;
+        std::list<QuarantineEntry> spare;
+        const uint64_t ctx_r = next_context_id();
+        bool unknown = false;
+        uint8_t* dst_r = env.alloc_dev(128, allocs, &spare);
+        env.fail_wait_queue = true;
+
+        // Context destructor fails wait -> retires dst_r for process lifetime.
+        const auto res1 = run_prod_release_device_allocs(
+            allocs, spare, ctx_r, unknown, env, quar, /*retire_on_fail=*/true);
+        check(!res1.synced && res1.quarantined_now == 1 && res1.retired_now == 1,
+              "#667 process-retire: failed teardown marks entry process_retired=true");
+        check(quar.is_retired(dst_r, false, ctx_r) && quar.retired_count() == 1,
+              "#667 process-retire: retired flag persisted");
+
+        // Even if wait later succeeds, retired entries are NEVER freed by any retry path.
+        env.fail_wait_queue = false;
+        const auto res2 = run_prod_release_device_allocs(
+            allocs, spare, ctx_r, unknown, env, quar, /*retire_on_fail=*/false);
+        const size_t freed_try = quar.try_release(
+            [&] { env.wait_queue(); },
+            [&](void* p, bool) { env.free_device(p); },
+            ctx_r);
+        check(res2.freed_quarantined_retry == 0 && freed_try == 0 && env.dev_free_calls == 0 &&
+                  quar.is_retired(dst_r, false, ctx_r),
+              "#667 process-retire: retired pointer never freed across destroyed-context boundary");
+    }
+
+    // Concurrent multi-context stress (exercises mutex/splice lock discipline under TSan).
+    {
+        DmaQuarantine shared_quar;
+        std::atomic<int> total_freed{0};
+        std::atomic<int> total_violations{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t] {
+                FakeDmaEnv env;
+                std::vector<void*> allocs;
+                std::list<QuarantineEntry> spare;
+                const uint64_t cid = next_context_id();
+                bool unk = false;
+                for (int iter = 0; iter < 16; ++iter) {
+                    env.alloc_dev(64 + size_t(t), allocs, &spare);
+                    env.fail_wait_queue = true;
+                    run_prod_release_device_allocs(allocs, spare, cid, unk, env, shared_quar, false);
+                    env.fail_wait_queue = false;
+                    const auto res = run_prod_release_device_allocs(allocs, spare, cid, unk, env, shared_quar, false);
+                    total_freed.fetch_add(static_cast<int>(res.freed_quarantined_retry), std::memory_order_relaxed);
+                }
+                if (!env.dev_allocs.empty() || env.foreign_free_violations > 0 || env.premature_free_violations > 0) {
+                    total_violations.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        check(total_freed.load() == 64 && total_violations.load() == 0 && shared_quar.total_entries() == 0,
+              "#667 tsan-concurrent: 4 threads x 16 context-bound quarantine/retry cycles clean");
+    }
+
+    // 12. EXACT auditor negative test for double-free transition (#667):
+    //     Loader wait fails during ~FastLoaderLifetime() -> sets dest unknown and quarantines ONLY
+    //     loader-owned staging buffers (NOT duplicating DeviceContext-owned dst into DmaQuarantine).
+    //     Then env.fail_wait_queue transitions to FALSE BEFORE first DeviceContext cleanup!
+    //     DeviceContext cleanup must free dst EXACTLY ONCE (zero duplicate free attempts!).
+    {
+        FakeDmaEnv env;
+        DmaQuarantine quar;
+        std::vector<void*> dev_allocs;
+        std::list<QuarantineEntry> spare_nodes;
+        const uint64_t ctx_id = next_context_id();
+        bool dev_unknown = false;
+        uint8_t* dst = env.alloc_dev(512, dev_allocs, &spare_nodes);
+        env.new_op_starts_completed = false;
+        env.new_op_throws_on_wait = true;
+        env.fail_wait_queue = true;
+        uint8_t* s0 = nullptr;
+        uint8_t* s1 = nullptr;
+        {
+            FastLoaderLifetime<FakeLoaderBackend> fl(FakeLoaderBackend{&env}, &quar, ctx_id);
+            check(fl.init_buffers(256), "#667 no-double-free: init_buffers ok");
+            s0 = fl.slot_buf(0);
+            s1 = fl.slot_buf(1);
+            const int slot = fl.acquire_slot();
+            fl.submit_one(slot, dst, 0, 256, dst);
+            // Unwind ~FastLoaderLifetime() while wait_event AND wait_queue both fail!
+        }
+        // Loader quarantined ONLY its own source staging buffers (s0, s1) and notified dest unknown;
+        // dst remains owned exclusively by DeviceContext (NOT duplicated in DmaQuarantine!).
+        check(env.has_marked_unknown_dest(dst), "#667 no-double-free: loader notified dest unknown");
+        check(quar.contains_for_context(s0, true, ctx_id) && quar.contains_for_context(s1, true, ctx_id),
+              "#667 no-double-free: loader staging buffers quarantined");
+        check(!quar.contains_for_context(dst, false, ctx_id),
+              "#667 no-double-free: DeviceContext-owned dst NOT duplicated into DmaQuarantine by loader");
+
+        // Now queue wait RECOVERS (fail_wait_queue = false) AFTER loader scope and BEFORE DeviceContext cleanup!
+        env.fail_wait_queue = false;
+        const auto res = run_prod_release_device_allocs(
+            dev_allocs, spare_nodes, ctx_id, dev_unknown, env, quar, /*retire_on_fail=*/true);
+        check(res.synced && res.freed_live == 1 && res.freed_quarantined_retry == 0 && !dev_unknown,
+              "#667 no-double-free: DeviceContext freed live dst once with 0 duplicate retry frees");
+        check(env.dev_free_calls == 1 && env.dev_free_counts[dst] == 1 &&
+                  env.foreign_free_violations == 0 && env.premature_free_violations == 0 && env.dev_allocs.empty(),
+              "#667 no-double-free: ZERO duplicate free attempts on canonical GPU base dst");
+
+        // Remaining loader staging buffers release cleanly once via try_release.
+        const size_t freed_src = quar.try_release(
+            [&] { env.wait_queue(); },
+            [&](void* p, bool is_src) {
+                if (is_src) env.free_host(static_cast<uint8_t*>(p));
+                else env.free_device(p);
+            },
+            ctx_id);
+        check(freed_src == 2 && env.host_free_counts[s0] == 1 && env.host_free_counts[s1] == 1 &&
+                  env.dev_free_counts[dst] == 1 && env.host_allocs.empty() && quar.total_entries() == 0,
+              "#667 no-double-free: all staging and device pointers freed exactly 1x total");
+    }
+
+    // 13. EXACT auditor negative + positive test for manual-alloc bypass (#667 Wave BS):
+    //     (a) Negative control: a manual allocs.push_back() WITHOUT pre-reserving `spare_nodes`
+    //         under host allocation denial (ScopedNewGuard(true)) LOSES pointer tracking
+    //         (`res.lost_on_oom == 1`, `res.quarantined_now == 0`), proving why manual push_back
+    //         sites (init_df2_shadow / alloc_pinned_readback / picture_slab_ / adopt) were unsafe.
+    //     (b) Sealed path: pre-reserving via production `b70::dma::reserve_alloc_tracking_slots`
+    //         (used by alloc_dev, alloc_dev_aligned, alloc_host_pinned, reserve_alloc_slots) AND
+    //         `b70::dma::adopt_alloc_tracking_slots` (used by adopt_allocs_from) guarantees
+    //         `0` operator new calls, `res.lost_on_oom == 0`, and 100% pointer tracking under
+    //         total host allocation denial!
+    {
+        // (a) Negative control: NO spare nodes + host allocation denial loses pointer tracking.
+        FakeDmaEnv env_unsealed;
+        DmaQuarantine quar_unsealed;
+        std::vector<void*> unsealed_allocs;
+        std::list<QuarantineEntry> empty_spares;
+        const uint64_t ctx_unsealed = next_context_id();
+        bool unk_unsealed = false;
+        // Allocate device pointer and push into unsealed_allocs WITHOUT pre-reserving empty_spares!
+        uint8_t* raw_bypass = env_unsealed.alloc_dev(256, unsealed_allocs, /*spare_nodes=*/nullptr);
+        check(empty_spares.empty() && unsealed_allocs.size() == 1,
+              "#667 manual-alloc-neg: unsealed push leaves spare_nodes empty");
+        env_unsealed.fail_wait_queue = true;
+        env_unsealed.throw_static_wait_error = true;
+        b70::dma::ReleaseDeviceAllocsResult neg_res{};
+        {
+            ScopedNewGuard deny_host_alloc(/*fail=*/true);
+            neg_res = run_prod_release_device_allocs(
+                unsealed_allocs, empty_spares, ctx_unsealed, unk_unsealed,
+                env_unsealed, quar_unsealed, /*retire_on_fail=*/false);
+        }
+        check(!neg_res.synced && neg_res.lost_on_oom == 1 && neg_res.quarantined_now == 0 &&
+                  !quar_unsealed.contains_for_context(raw_bypass, false, ctx_unsealed),
+              "#667 manual-alloc-neg: without spare nodes, host bad_alloc loses pointer tracking");
+        // Clean up FakeDmaEnv's map cleanly (outside quarantine) so ASan leak checker is happy.
+        env_unsealed.free_device(raw_bypass);
+
+        // (b) Sealed path: production reserve_alloc_tracking_slots + adopt_alloc_tracking_slots
+        //     under total host allocation denial -> 0 operator new calls, 0 lost pointers!
+        FakeDmaEnv env_sealed;
+        DmaQuarantine quar_sealed;
+        std::vector<void*> main_allocs, helper_allocs;
+        std::list<QuarantineEntry> main_spares, helper_spares;
+        const uint64_t ctx_sealed = next_context_id();
+        bool unk_sealed = false;
+
+        // Simulate alloc_dev_aligned (init_df2_shadow) & alloc_host_pinned (alloc_pinned_readback)
+        // calling production reserve_alloc_tracking_slots BEFORE allocation.
+        b70::dma::reserve_alloc_tracking_slots(main_allocs, main_spares, 1);
+        uint8_t* aligned_shadow = env_sealed.alloc_dev(512, main_allocs, /*spare_nodes=*/nullptr);
+        b70::dma::reserve_alloc_tracking_slots(main_allocs, main_spares, 1);
+        uint8_t* pinned_rb = env_sealed.alloc_dev(128, main_allocs, /*spare_nodes=*/nullptr);
+
+        // Simulate helper encoder_dev allocating 2 buffers and transferring via adopt_alloc_tracking_slots
+        // (even if helper_spares had fewer spares than allocs, adopt tops up main_spares beforehand!).
+        b70::dma::reserve_alloc_tracking_slots(helper_allocs, helper_spares, 2);
+        uint8_t* enc_a = env_sealed.alloc_dev(256, helper_allocs, /*spare_nodes=*/nullptr);
+        uint8_t* enc_b = env_sealed.alloc_dev(256, helper_allocs, /*spare_nodes=*/nullptr);
+        helper_spares.pop_back(); // deliberately short by 1 spare to prove adopt tops up!
+        b70::dma::adopt_alloc_tracking_slots(main_allocs, main_spares, helper_allocs, helper_spares);
+        check(helper_allocs.empty() && main_allocs.size() == 4 && main_spares.size() >= 4,
+              "#667 manual-alloc-sealed: adopt_alloc_tracking_slots preserves >= allocs.size() spares");
+
+        env_sealed.fail_wait_queue = true;
+        env_sealed.throw_static_wait_error = true;
+        b70::dma::ReleaseDeviceAllocsResult sealed_res{};
+        size_t sealed_new_calls = 9999;
+        {
+            ScopedNewGuard deny_host_alloc(/*fail=*/true);
+            sealed_res = run_prod_release_device_allocs(
+                main_allocs, main_spares, ctx_sealed, unk_sealed,
+                env_sealed, quar_sealed, /*retire_on_fail=*/false);
+            sealed_new_calls = deny_host_alloc.calls();
+        }
+        check(sealed_new_calls == 0 && !sealed_res.synced && sealed_res.lost_on_oom == 0 &&
+                  sealed_res.quarantined_now == 4,
+              "#667 manual-alloc-sealed: 0 operator new calls and 0 lost pointers under host bad_alloc");
+        check(quar_sealed.contains_for_context(aligned_shadow, false, ctx_sealed) &&
+                  quar_sealed.contains_for_context(pinned_rb, false, ctx_sealed) &&
+                  quar_sealed.contains_for_context(enc_a, false, ctx_sealed) &&
+                  quar_sealed.contains_for_context(enc_b, false, ctx_sealed),
+              "#667 manual-alloc-sealed: all 4 aligned/pinned/adopted pointers retained in quarantine");
+
+        // Recover queue wait -> all 4 freed cleanly once.
+        env_sealed.fail_wait_queue = false;
+        const auto rec = run_prod_release_device_allocs(
+            main_allocs, main_spares, ctx_sealed, unk_sealed,
+            env_sealed, quar_sealed, /*retire_on_fail=*/true);
+        check(rec.synced && rec.freed_quarantined_retry == 4 && env_sealed.dev_allocs.empty() &&
+                  quar_sealed.total_entries() == 0,
+              "#667 manual-alloc-sealed: all 4 quarantined pointers cleanly freed on recovery");
     }
 }
 

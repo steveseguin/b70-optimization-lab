@@ -174,6 +174,77 @@ void test_unavailable_and_missing_address() {
     CHECK(unavail.find("2 visible device(s) reported no PCI address") != std::string::npos);
 }
 
+void test_post_load_confirmation_fail_closed() {
+    // Preflight succeeds with ordered 2-card selection.
+    const std::vector<std::string> visible = {"0000:81:00.0", "0000:03:00.0"};
+    b70::ResolvedPciCards res;
+    CHECK(b70::resolve_pci_cards({"0000:03:00.0", "0000:81:00.0"}, visible, res).empty());
+    CHECK((res.ordinals == std::vector<int>{1, 0}));
+
+    // 1. Exact nonempty cardinality & rank order -> passes (including uppercase normalization).
+    CHECK(b70::verify_loaded_pci_bdfs(true, res.bdfs, {"0000:03:00.0", "0000:81:00.0"}).empty());
+    CHECK(b70::verify_loaded_pci_bdfs(true, res.bdfs, {"0000:03:00.0", "0000:81:00.0"}).empty());
+    CHECK(b70::verify_loaded_pci_bdfs(true, {"0000:3a:00.0"}, {"0000:3A:00.0"}).empty());
+
+    // 2. Preflight success + post-load empty (e.g. skipped Xe-LPG or failed L0 query) -> MUST FAIL CLOSED.
+    const std::string empty_err = b70::verify_loaded_pci_bdfs(true, res.bdfs, {});
+    CHECK(!empty_err.empty());
+    CHECK(empty_err.find("unavailable") != std::string::npos);
+    CHECK(empty_err.find("refusing unconfirmed launch") != std::string::npos);
+
+    // 3. Preflight success + post-load different order -> MUST FAIL CLOSED.
+    const std::string order_err = b70::verify_loaded_pci_bdfs(true, res.bdfs, {"0000:81:00.0", "0000:03:00.0"});
+    CHECK(!order_err.empty());
+    CHECK(order_err.find("mismatch") != std::string::npos);
+    CHECK(order_err.find("rank 0") != std::string::npos);
+
+    // 4. Preflight success + post-load wrong cardinality (too few or too many) -> MUST FAIL CLOSED.
+    const std::string short_err = b70::verify_loaded_pci_bdfs(true, res.bdfs, {"0000:03:00.0"});
+    CHECK(!short_err.empty());
+    CHECK(short_err.find("count mismatch") != std::string::npos);
+    const std::string long_err = b70::verify_loaded_pci_bdfs(true, res.bdfs, {"0000:03:00.0", "0000:81:00.0", "0000:41:00.0"});
+    CHECK(!long_err.empty());
+    CHECK(long_err.find("count mismatch") != std::string::npos);
+
+    // 5. Preflight success + post-load partial missing/empty rank address -> MUST FAIL CLOSED.
+    const std::string missing_rank_err = b70::verify_loaded_pci_bdfs(true, res.bdfs, {"0000:03:00.0", ""});
+    CHECK(!missing_rank_err.empty());
+    CHECK(missing_rank_err.find("rank 1") != std::string::npos);
+
+    // 6. Legacy ordinal launch (pci_cards_given == false) stays unchanged even when loaded_bdfs is empty.
+    CHECK(b70::verify_loaded_pci_bdfs(false, {}, {}).empty());
+    CHECK(b70::verify_loaded_pci_bdfs(false, res.bdfs, {}).empty());
+    CHECK(b70::verify_loaded_pci_bdfs(false, res.bdfs, {"0000:81:00.0", "0000:03:00.0"}).empty());
+
+    // 7. Simulated rank-context recorder lifecycle (mirrors ModelGraphBase + DeviceContext).
+    struct FakeGraph {
+        std::vector<std::string> recorded;
+        std::vector<std::string>* prev = nullptr;
+        FakeGraph() {
+            prev = b70::active_graph_pci_bdfs_sink();
+            b70::active_graph_pci_bdfs_sink() = &recorded;
+        }
+        ~FakeGraph() { stop(); }
+        void stop() {
+            if (b70::active_graph_pci_bdfs_sink() == &recorded) {
+                b70::active_graph_pci_bdfs_sink() = prev;
+            }
+            prev = nullptr;
+        }
+    };
+    {
+        FakeGraph g;
+        b70::record_created_rank_pci_bdf("0000:03:00.0");
+        b70::record_created_rank_pci_bdf("0000:81:00.0");
+        g.stop();
+        // Stray DeviceContext creation after stop() must not pollute the loaded graph's rank list.
+        b70::record_created_rank_pci_bdf("0000:99:00.0");
+        CHECK((g.recorded == std::vector<std::string>{"0000:03:00.0", "0000:81:00.0"}));
+        CHECK(b70::verify_loaded_pci_bdfs(true, res.bdfs, g.recorded).empty());
+    }
+    CHECK(b70::active_graph_pci_bdfs_sink() == nullptr);
+}
+
 void test_old_ordinal_behavior_preserved() {
     std::vector<int> cards;
     CHECK(b70::cli::parse_cards("2,0,3,1", cards).empty());
@@ -192,6 +263,7 @@ int main() {
     test_affinity_masks();
     test_duplicate_domains_and_ambiguous_visible();
     test_unavailable_and_missing_address();
+    test_post_load_confirmation_fail_closed();
     test_old_ordinal_behavior_preserved();
     std::printf("PCI_BDF_SELECTOR_680 PASS (%d checks)\n", checks);
     return 0;

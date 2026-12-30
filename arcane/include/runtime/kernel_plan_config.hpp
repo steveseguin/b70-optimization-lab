@@ -206,6 +206,13 @@ inline const OpsDispatchPlan& ops_shared_switches() noexcept {
 
 } // namespace detail
 
+// Latched once per process; set B70_GQA_SPLITK_ESIMD before the first call (or restart process).
+// Only enabled explicitly by non-Lossless callers (e.g. qwen35_graph.hpp).
+inline bool gqa_splitk_esimd_enabled() noexcept {
+    static const bool v = env_flag("B70_GQA_SPLITK_ESIMD", true);
+    return v;
+}
+
 // B70_FA2_XMX, B70_FD_GQA8, B70_FLASH_DECODE, B70_FLASH_DECODE_WIDE, latched per Q8_KV specialization, plus the
 // readers above for the other fields. verify is read again on every call, so never keep the result across launches.
 template <bool Q8_KV = false>
@@ -216,6 +223,7 @@ inline OpsDispatchPlan ops_dispatch_plan() noexcept {
         r.fa2_esimd = fa2_esimd_enabled<Q8_KV>();
         r.fa_xmx = gqa_fa_xmx_plan<Q8_KV>();
         r.splitk = gqa_splitk_enabled();
+        r.splitk_esimd = false; // opt-in per non-Lossless caller via gqa_splitk_esimd_enabled()
         r.fd_gqa8 = env_flag("B70_FD_GQA8", true);
         r.flash_decode = env_flag("B70_FLASH_DECODE", true);
         r.flash_decode_wide = env_flag("B70_FLASH_DECODE_WIDE", true);

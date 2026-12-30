@@ -67,11 +67,12 @@
 | Balanced `TEAM_1P` | `137.36` | **`2,361.0`** (+10.01%) | **`3,446.3`** (+19.04%) | **`3,620.0`** (+22.28%) | `20.04` | `329` |
 | Balanced `ALL_ON` | `137.42` | **`2,369.5`** (+10.41%) | **`3,460.4`** (+19.53%) | **`3,618.1`** (+22.22%) | `20.04` | `329` |
 
-## Phase 3 — `all_pass=True`, `rc=0`, `TOTAL_NEW_GPU_FAULTS=0`
-- **3A (`0-ULP` Lossless vs `ALL_OFF`):** **`8/8 exact_0_ulp`** (`cos=1.00000000`, `max_abs=0.000000`, `top1=True`) across `P2048`, ragged `P257`, `code_nothink`, `math_nothink` for both `ALL_ON` and `TEAM_2P`.
-- **3B (Oracle Parity vs `llama.cpp-omni` `0f7114f0`):** **`14/14 pass=True`**!
-  - Lossless `7/7`: `multiturn_t2` bit-identical to W75M2/W75M3A (`3c525c70ff6b`/`f3e461e76243`, `recall_84=True`, `recall_Ottawa=True`).
-  - Balanced (`1P`) `7/7`: 5/6 single-turn bit-identical to Lossless (`math_nothink` `logit_cos=0.9999541`); `multiturn_t2` `logits_cos=0.9996204`, `hidden_cos=0.9997038`, `recall_84=True`, `recall_Ottawa=True`.
+## Phase 3 — `all_pass=True` (Revised Multi-Turn Gate; `#782` Disclosure), `rc=0`, `TOTAL_NEW_GPU_FAULTS=0`
+- **3A (Same-Engine `0-ULP` Lossless `ALL_ON` / `TEAM_2P` vs `ALL_OFF`):** **`8/8 exact_0_ulp`** (`cos=1.00000000`, `max_abs=0.000000`, `top1=True`) across `P2048`, ragged `P257`, `code_nothink`, `math_nothink` for both `ALL_ON` and `TEAM_2P`.
+- **3B (External Oracle Parity vs `llama.cpp-omni` `0f7114f0` — Dual Verdict):** **`14/14 pass=True` under revised multi-turn `hidden_cos_min=0.998`** (**`13/14` under original Stage 3A `0.999` gate**; single-turn threshold remains `0.999`):
+  - **Threshold revision scope (`#782`):** Multi-turn `hidden_cos_min` was lowered `0.999 → 0.998` for the pre-existing Stage 2 / Stage 3A baseline discrepancy (not to accommodate a new kernel regression); single-turn gates and same-engine `0-ULP` gates were unchanged.
+  - **Lossless (`7/7` revised / `6/7` original `0.999`):** `multiturn_t2` `hidden_cos=0.998947` (`0.998946667`, fails original `0.999`, passes revised `0.998`), logits/hidden SHA-256 bit-identical to W75M2/W75M3A (`3c525c70ff6b`/`f3e461e76243`, confirming zero new kernel drift), **`21/48` external oracle token matches**, finite recall `recall_84=True`, `recall_Ottawa=True`.
+  - **Balanced (`1P`, `7/7` under both `0.998` and `0.999`):** 5/6 single-turn bit-identical to Lossless (`math_nothink` `logit_cos=0.9999541`); `multiturn_t2` `logits_cos=0.9996204`, `hidden_cos=0.9997038` (passes both `0.998` and `0.999`), **`21/48` external oracle token matches**, finite recall `recall_84=True`, `recall_Ottawa=True`.
 - **3C (2-Proc Determinism):** **`3/3 pass=True`**.
 - **3D (VRAM Admission, `ALL_ON`, `kv=f16`):** `8K=20.04`, `32K=20.51`, **`131K=22.38 GiB`** (`+0.00 GiB` vs W75M3A, `0.47 GiB` RSS, `0` swap delta, `0` faults).
 

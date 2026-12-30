@@ -44,7 +44,7 @@ int main() {
         host_check(host_public_mode(M, true, true, false, true) == kHostSlmW2X, "TWG=0 -> W2X");
         host_check(host_public_mode(M, true, true, true, false) == (M <= 8 ? kHostSlmT1 : kHostSlmT2),
                    "SLM_V2=0 -> T1/T2");
-        host_check(host_public_mode(M, true, true, true, true) == kHostRolesFit, "default -> RolesFit");
+        host_check(host_public_mode(M, true, true, true, true) == kHostRolesFit, "SLM_V2=1 (opt-in) -> RolesFit");
         host_check(host_expected_split_cap(M) == (M <= 16 ? 16 : 8), "Roles split cap M=" + std::to_string(M));
     }
     std::printf("HOST_MUSE_2X_GQA_SLM %s checks=%d failures=%d\n", host_failures ? "FAIL" : "PASS", host_checks, host_failures);
@@ -1039,7 +1039,7 @@ void public_dispatch_env_matrix() {
     const std::string exe = exe_buf;
     struct EnvCfg { const char* label; int v2, twg, slm, s8 = -1; };
     const EnvCfg cfgs[] = {
-        {"default(unset) -> SLM_V2=1 Roles", -1, -1, -1},
+        {"default(unset) -> SLM_V2=0 Wave-2Y T_WG=1/2", -1, -1, -1},
         {"SLM_V2=1 -> Roles", 1, -1, -1},
         {"SLM_V2=0 -> Wave-2Y T_WG=1/2", 0, -1, -1},
         {"SLM_V2=1 TWG=0 -> W2X", 1, 0, -1},
@@ -1052,7 +1052,7 @@ void public_dispatch_env_matrix() {
         {"S8_V2=0 SLM_V2=0 TWG=0 SLM=0 -> Wave-2P S8", 0, 0, 0, 0},
     };
     for (const auto& cfg : cfgs) {
-        const bool ev = cfg.v2 < 0 ? true : cfg.v2 != 0;
+        const bool ev = cfg.v2 < 0 ? false : cfg.v2 != 0;   // opt-in since #682
         const bool etw = cfg.twg < 0 ? true : cfg.twg != 0;
         const bool esl = cfg.slm < 0 ? true : cfg.slm != 0;
         const bool es8 = cfg.s8 < 0 ? true : cfg.s8 != 0;

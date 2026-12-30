@@ -34,6 +34,7 @@
 #include "tokenizer_pipe.hpp"
 #include "platform.hpp"
 #include "dense_prefix_ckpt.hpp"
+#include "vision_shm_ring_consumer.hpp"
 #include "ple_compat_check.hpp"
 
 #include <algorithm>
@@ -480,7 +481,8 @@ static std::string parse_wide_tokens(std::string_view rest, int vocab_limit, std
 template <class Engine>
 static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                            b70::pckpt::Session* prefix_ckpt = nullptr, const char* ep_p2p = nullptr,
-                           const std::vector<std::string>& protected_paths = {}) {
+                           const std::vector<std::string>& protected_paths = {},
+                           bool minicpmo_vision_ok = false) {
     // One worker per loaded model. Finish tokenizer validation before @@CAP,
     // outside any TP work, even when the graph supports constrained heads.
     // Built again for the new graph after UNPARK, and never used while the model is parked.
@@ -561,9 +563,14 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     b70::pckpt::Session* ckpt = nullptr;
     if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) ckpt = prefix_ckpt;
     else (void)prefix_ckpt;
+    const bool minicpmo_max_slices_cap = minicpmo_vision_ok && eng.graph->supports_vision();
+    const bool shm_ring_cap =
+        eng.graph->supports_vision() &&
+        (eng.cfg.arch == "qwen35" || eng.cfg.arch == "qwen35moe" || eng.cfg.arch == "qwen4exp");
+    std::optional<b70::vision_shm::VisionShmRingConsumer> vision_shm_ring;
     std::printf("@@CAP g2=1 sampling=%d host_cache=%d vision=%d wide_mask=%d slot_chunk=%d wide_cache=%d lookup=%d video=%d json_schema=%d"
                 " prefix_ckpt=%d wide_cone=%d cancel=%d wide_sampling=%d fork_kv=%d park=%d audio=%d"
-                " tts=%d token2wav=%d duplex=%d kv_layout=1%s\n",
+                " tts=%d token2wav=%d duplex=%d kv_layout=1 shm_ring=%d%s%s\n",
                 eng.graph->supports_sampling() ? 1 : 0, serve_host_cache_active(eng) && !(tts_cap && tts_cap->supports_tts()) ? 1 : 0,
                 eng.graph->supports_vision() ? 1 : 0, wide_ok ? 1 : 0,
                 (wide_ok && eng.graph->supports_slot_prefill()) ? 1 : 0, wide_cache_ok() ? 1 : 0,
@@ -573,6 +580,8 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 audio_cap && audio_cap->supports_audio() ? 1 : 0,
                 tts_cap && tts_cap->supports_tts() ? 1 : 0, tts_cap && tts_cap->supports_token2wav() ? 1 : 0,
                 duplex_cap && duplex_cap->supports_duplex() ? 1 : 0,
+                shm_ring_cap ? 1 : 0,
+                minicpmo_max_slices_cap ? " vision_chunks=1 vision_framing=minicpmo5 max_slice_nums=1" : "",
                 b70::format_pci_bdfs_cap(eng.pci_bdfs).c_str());
     // mtp= stays the speculative draft depth (blk.40 MTP or DFlash-2 --spec); spec= names which one.
     // Wave-8E: kv=f16|q8_0|q4 plus mode=lossless|balanced|speed (speed adds topk=<k> delta=<d>).
@@ -914,10 +923,19 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                     continue;
                 }
             }
-            int key = 0, w = 0, h = 0;
-            if (fields.size() != 5 || !b70::cli::parse_int(fields[1], key) || key < 0 ||
+            int key = 0, w = 0, h = 0, max_slices = 9;
+            const bool has_max_slices_field = (fields.size() == 6);
+            if ((fields.size() != 5 && !has_max_slices_field) || !b70::cli::parse_int(fields[1], key) || key < 0 ||
                 !b70::cli::parse_int(fields[2], w) || !b70::cli::parse_int(fields[3], h) || w < 1 || h < 1) {
-                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>");
+                reply("@@ERR bad_request I: I <key> <width> <height> <rgb file>[ max_slices=1..9]");
+                continue;
+            }
+            if (has_max_slices_field && !b70::parse_vision_i_command_max_slices(fields[5], max_slices)) {
+                reply("@@ERR bad_request I: max_slices must be an integer in 1..9 (max_slices=N)");
+                continue;
+            }
+            if (max_slices != 9 && !minicpmo_max_slices_cap) {
+                reply("@@ERR bad_request I: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)");
                 continue;
             }
             if (is_cancelled()) {
@@ -926,7 +944,17 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             }
             try {
                 std::string out;
-                eng.add_picture(key, w, h, std::string(fields[4]), out);
+                const bool vision_prof = b70::env_flag("B70_PROF", false);
+                b70::MiniCpmOVisionStageTimers vision_timers{};
+                {
+                    b70::ScopedMiniCpmOVisionRequest req_scope(max_slices, vision_prof ? &vision_timers : nullptr);
+                    eng.add_picture(key, w, h, std::string(fields[4]), out);
+                }
+                if (vision_prof && vision_timers.chunks > 0) {
+                    const std::string prof_line = b70::format_minicpmo_vision_prof_line(vision_timers);
+                    std::fprintf(stderr, "%s\n", prof_line.c_str());
+                    std::fflush(stderr);
+                }
                 // An X during the encode: the picture stays registered under its key; cur_pos and live_tokens did not move.
                 reply(is_cancelled() ? "@@ERR cancelled" : out);
             } catch (const b70::NoVisionError&) {
@@ -935,6 +963,130 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 reply("@@ERR bad_request I: " + one_line(e.what()));
             } catch (const std::exception& e) {
                 reply("@@ERR failed I: " + one_line(e.what()));
+            }
+        } else if (cmd == "SR") {
+            // Wave CO (W75M5I-Host): SR <shm_name> <slot_count> <slot_payload_bytes> -> @@SHM_OK ...
+            if (!shm_ring_cap) {
+                reply("@@ERR no_vision");
+                continue;
+            }
+            auto parse_u64 = [](std::string_view sv, uint64_t& out_v) -> bool {
+                if (sv.empty() || sv.size() > 20) return false;
+                uint64_t v = 0;
+                for (char c : sv) {
+                    if (c < '0' || c > '9') return false;
+                    const uint64_t d = uint64_t(c - '0');
+                    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ull) return false;
+                    v = v * 10ull + d;
+                }
+                out_v = v;
+                return true;
+            };
+            uint64_t slots_u64 = 0, payload_u64 = 0;
+            if (fields.size() != 4 || !b70::vision_shm::validate_shm_name(fields[1]) ||
+                !parse_u64(fields[2], slots_u64) || !parse_u64(fields[3], payload_u64) ||
+                slots_u64 < b70::vision_shm::kMinSlotCount || slots_u64 > b70::vision_shm::kMaxSlotCount ||
+                payload_u64 < b70::vision_shm::kMinSlotPayloadBytes ||
+                payload_u64 > b70::vision_shm::kMaxSlotPayloadBytes) {
+                reply("@@ERR bad_request SR: SR <shm_name> <slot_count> <slot_payload_bytes>");
+                continue;
+            }
+            try {
+                vision_shm_ring.reset();
+                vision_shm_ring.emplace(b70::vision_shm::VisionShmRingConsumer::attach(
+                    std::string(fields[1]), static_cast<uint32_t>(slots_u64), payload_u64));
+                reply("@@SHM_OK " + vision_shm_ring->name() + " " +
+                      std::to_string(vision_shm_ring->slot_count()) + " " +
+                      std::to_string(vision_shm_ring->slot_payload_bytes()));
+            } catch (const std::invalid_argument& e) {
+                vision_shm_ring.reset();
+                reply("@@ERR bad_request SR: " + one_line(e.what()));
+            } catch (const std::exception& e) {
+                vision_shm_ring.reset();
+                reply("@@ERR failed SR: " + one_line(e.what()));
+            }
+        } else if (cmd == "SR_CLOSE") {
+            // Fire-and-forget detach/unmap matching universal_server._close_worker_shm_ring (no reply).
+            vision_shm_ring.reset();
+        } else if (cmd == "IS") {
+            // Wave CO (W75M5I-Host): IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9]
+            // Zero-tempfile raw-RGB24 ingest from attached shared-memory ring -> SHA-NI hash + vision encoder.
+            if (!shm_ring_cap) {
+                reply("@@ERR no_vision");
+                continue;
+            }
+            if (!vision_shm_ring || !vision_shm_ring->is_open()) {
+                reply("@@ERR bad_request IS: shm_ring not attached (send SR first)");
+                continue;
+            }
+            auto parse_u64 = [](std::string_view sv, uint64_t& out_v) -> bool {
+                if (sv.empty() || sv.size() > 20) return false;
+                uint64_t v = 0;
+                for (char c : sv) {
+                    if (c < '0' || c > '9') return false;
+                    const uint64_t d = uint64_t(c - '0');
+                    if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ull) return false;
+                    v = v * 10ull + d;
+                }
+                out_v = v;
+                return true;
+            };
+            int key = 0, slot_idx = 0, w = 0, h = 0, max_slices = 9;
+            uint64_t seq = 0, byte_len = 0;
+            const bool has_ms = (fields.size() == 8);
+            if ((fields.size() != 7 && !has_ms) ||
+                !b70::cli::parse_int(fields[1], key) || key < 0 ||
+                !b70::cli::parse_int(fields[2], slot_idx) || slot_idx < 0 ||
+                !parse_u64(fields[3], seq) || seq == 0 ||
+                !b70::cli::parse_int(fields[4], w) || w < 1 ||
+                !b70::cli::parse_int(fields[5], h) || h < 1 ||
+                !parse_u64(fields[6], byte_len) || byte_len == 0) {
+                reply("@@ERR bad_request IS: IS <key> <slot_idx> <seq> <width> <height> <byte_len>[ max_slices=1..9]");
+                continue;
+            }
+            if (has_ms && !b70::parse_vision_i_command_max_slices(fields[7], max_slices)) {
+                reply("@@ERR bad_request IS: max_slices must be an integer in 1..9 (max_slices=N)");
+                continue;
+            }
+            if (max_slices != 9 && !minicpmo_max_slices_cap) {
+                reply("@@ERR bad_request IS: max_slices < 9 requires minicpmo5 vision (max_slice_nums=1)");
+                continue;
+            }
+            if (is_cancelled()) {
+                reply("@@ERR cancelled");
+                continue;
+            }
+            try {
+                const auto slot = vision_shm_ring->acquire_next(
+                    seq, slot_idx, uint64_t(key), /*check_frame_key=*/true,
+                    uint32_t(w), uint32_t(h), byte_len);
+                if (slot.max_slice_nums != uint32_t(max_slices)) {
+                    throw std::invalid_argument("IS max_slices mismatch against SHM slot descriptor");
+                }
+                const std::string shm_token = "@shm:" + vision_shm_ring->name() + ":" +
+                                              std::to_string(slot.slot_index) + ":" + std::to_string(slot.seq);
+                std::string out;
+                const bool vision_prof = b70::env_flag("B70_PROF", false);
+                b70::MiniCpmOVisionStageTimers vision_timers{};
+                {
+                    b70::vision_shm::ScopedShmRgbSource shm_scope(
+                        slot.payload_ptr, static_cast<size_t>(slot.byte_len), shm_token);
+                    b70::ScopedMiniCpmOVisionRequest req_scope(max_slices, vision_prof ? &vision_timers : nullptr);
+                    eng.add_picture(key, w, h, shm_token, out);
+                }
+                vision_shm_ring->ack(slot.seq);
+                if (vision_prof && vision_timers.chunks > 0) {
+                    const std::string prof_line = b70::format_minicpmo_vision_prof_line(vision_timers);
+                    std::fprintf(stderr, "%s\n", prof_line.c_str());
+                    std::fflush(stderr);
+                }
+                reply(is_cancelled() ? "@@ERR cancelled" : out);
+            } catch (const b70::NoVisionError&) {
+                reply("@@ERR no_vision");
+            } catch (const std::invalid_argument& e) {
+                reply("@@ERR bad_request IS: " + one_line(e.what()));
+            } catch (const std::exception& e) {
+                reply("@@ERR failed IS: " + one_line(e.what()));
             }
         } else if (cmd == "A") {
             // A <key> <wav file>: encode a 16 kHz WAV with the --audio encoder and register its rows, as I does for a
@@ -2083,9 +2235,9 @@ static bool env_flag_on(const char* name) {
     return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
-// Fast, zero-GPU GGUF header metadata peeker for `general.architecture`.
+// Fast, zero-GPU GGUF header metadata peeker for a string KV key (e.g. `general.architecture` or `clip.projector_type`).
 // Only reads the leading KV table (never maps tensors or touches any GPU).
-static std::string peek_gguf_architecture(const std::string& path) {
+static std::string peek_gguf_string_key(const std::string& path, std::string_view want_key) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return "";
     auto rd_u32 = [&](uint32_t& v) -> bool {
@@ -2148,13 +2300,17 @@ static std::string peek_gguf_architecture(const std::string& path) {
         std::string key;
         uint32_t vtype = 0;
         if (!rd_str(key) || !rd_u32(vtype)) return "";
-        if (key == "general.architecture" && vtype == 8) {
-            std::string arch;
-            return rd_str(arch) ? arch : "";
+        if (key == want_key && vtype == 8) {
+            std::string val;
+            return rd_str(val) ? val : "";
         }
         if (!skip_val(vtype)) return "";
     }
     return "";
+}
+
+static std::string peek_gguf_architecture(const std::string& path) {
+    return peek_gguf_string_key(path, "general.architecture");
 }
 
 // Native Inkling-2-Mini (Wave-8V): b70::NativeInklingEngine (src/models/model_factories.hpp), implemented in
@@ -3119,9 +3275,11 @@ int main(int argc, char** argv) {
                                          "--cache-save / --cache-load files\n", eng.cfg.arch.c_str());
                 }
             }
+            const bool minicpmo_vision_ok =
+                !vision_path.empty() && peek_gguf_string_key(vision_path, "clip.projector_type") == "minicpmo5";
             run_serve_loop(eng, tok, prefix_ckpt.get(),
                            eng.cfg.arch == "deepseek41" ? b70::dsv41_ep::ep_p2p_mode_name(dsv41_ep_mode) : nullptr,
-                           collect_protected_paths());
+                           collect_protected_paths(), minicpmo_vision_ok);
             return 0;
         }
 
@@ -3509,8 +3667,9 @@ int main(int argc, char** argv) {
             auto tok = load_tokenizer();
             CliInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
                                  ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
-            if (pci_cards_given && !eng.pci_bdfs.empty() && eng.pci_bdfs != resolved_pci_bdfs) {
-                throw std::runtime_error("runtime PCI card order changed during load (expected " + pci_cards_joined + ")");
+            if (const std::string err = b70::verify_loaded_pci_bdfs(pci_cards_given, resolved_pci_bdfs, eng.pci_bdfs);
+                !err.empty()) {
+                throw std::runtime_error(err);
             }
             if (use_wide && eng.q8_kv) {
                 if (std::string_view(engine_kv_name(eng)) == "q4")
@@ -4105,8 +4264,9 @@ int main(int argc, char** argv) {
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
                                  serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
-        if (pci_cards_given && !eng.pci_bdfs.empty() && eng.pci_bdfs != resolved_pci_bdfs) {
-            throw std::runtime_error("runtime PCI card order changed during load (expected " + pci_cards_joined + ")");
+        if (const std::string err = b70::verify_loaded_pci_bdfs(pci_cards_given, resolved_pci_bdfs, eng.pci_bdfs);
+            !err.empty()) {
+            throw std::runtime_error(err);
         }
         if (eng.cfg.arch == "deepseek41" && eng.mode != quality)
             throw std::runtime_error("deepseek41 graph did not activate the requested quality mode");

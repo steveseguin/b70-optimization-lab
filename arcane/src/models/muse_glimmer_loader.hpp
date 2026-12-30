@@ -9,6 +9,7 @@
 // 0 B steady-state VRAM, 0 B steady-state pinned host RAM, 0 GPU kernels, byte-exact layout.
 
 #include "platform.hpp"
+#include "dma_quarantine.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -333,114 +334,11 @@ inline size_t q8p_rows_per_chunk(int K, size_t max_bytes = kFastLoadStageBytes) 
 }
 
 // ---- Exceptional DMA ownership & quarantine state machine (issue #667) ----
-// Compiled in BOTH host-only CPU builds and BMG SYCL builds so the CPU-only injected
-// queue/event/allocation fixture exercises the exact production cleanup & quarantine logic.
-struct DmaQuarantine {
-    struct Entry {
-        void* ptr = nullptr;
-        bool is_source = true;
-        bool free_failed = false;
-    };
-
-    void retain(void* ptr, bool is_source, bool free_failed) noexcept {
-        if (!ptr) return;
-        try {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (auto& e : entries_) {
-                if (e.ptr == ptr && e.is_source == is_source) {
-                    e.free_failed = e.free_failed || free_failed;
-                    return;
-                }
-            }
-            entries_.push_back(Entry{ptr, is_source, free_failed});
-        } catch (...) {}
-    }
-
-    template <class T>
-    void retain_host_owner(std::shared_ptr<T> owner) noexcept {
-        if (!owner) return;
-        try {
-            std::lock_guard<std::mutex> lk(mu_);
-            host_owners_.push_back(std::move(owner));
-        } catch (...) {}
-    }
-
-    // Attempt to release quarantined entries after completion is established via wait_fn().
-    // Removes an entry ONLY when free_fn(ptr, is_source) succeeds without throwing;
-    // failed frees remain retained with free_failed=true so ownership is never forgotten.
-    template <class WaitFn, class FreeFn>
-    size_t try_release(WaitFn&& wait_fn, FreeFn&& free_fn) noexcept {
-        try {
-            wait_fn();
-        } catch (...) {
-            return 0;
-        }
-        std::vector<Entry> pending;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            pending.swap(entries_);
-            host_owners_.clear();
-        }
-        size_t freed = 0;
-        std::vector<Entry> keep;
-        for (auto& e : pending) {
-            try {
-                free_fn(e.ptr, e.is_source);
-                ++freed;
-            } catch (...) {
-                e.free_failed = true;
-                keep.push_back(e);
-            }
-        }
-        if (!keep.empty()) {
-            std::lock_guard<std::mutex> lk(mu_);
-            entries_.insert(entries_.end(), keep.begin(), keep.end());
-        }
-        return freed;
-    }
-
-    size_t count(bool is_source) const noexcept {
-        std::lock_guard<std::mutex> lk(mu_);
-        size_t n = 0;
-        for (const auto& e : entries_) if (e.is_source == is_source) ++n;
-        return n;
-    }
-
-    size_t failed_free_count() const noexcept {
-        std::lock_guard<std::mutex> lk(mu_);
-        size_t n = 0;
-        for (const auto& e : entries_) if (e.free_failed) ++n;
-        return n;
-    }
-
-    size_t total_entries() const noexcept {
-        std::lock_guard<std::mutex> lk(mu_);
-        return entries_.size();
-    }
-
-    size_t host_owner_count() const noexcept {
-        std::lock_guard<std::mutex> lk(mu_);
-        return host_owners_.size();
-    }
-
-    bool contains(const void* ptr, bool is_source) const noexcept {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const auto& e : entries_) {
-            if (e.ptr == ptr && e.is_source == is_source) return true;
-        }
-        return false;
-    }
-
-    static DmaQuarantine& global() {
-        static DmaQuarantine q;
-        return q;
-    }
-
-private:
-    mutable std::mutex mu_;
-    std::vector<Entry> entries_;
-    std::vector<std::shared_ptr<void>> host_owners_;
-};
+// Uses the unified production b70::dma::DmaQuarantine + pre-allocated std::list node tickets
+// from runtime/dma_quarantine.hpp (zero heap allocations on unwind/failure paths).
+using DmaQuarantine = b70::dma::DmaQuarantine;
+using QuarantineEntry = b70::dma::QuarantineEntry;
+using HostOwnerTicket = b70::dma::HostOwnerTicket;
 
 // Shared 2-slot double-buffered DMA lifetime & cleanup state machine.
 // Backend provides:
@@ -457,8 +355,12 @@ class FastLoaderLifetime {
 public:
     using Event = typename Backend::Event;
 
-    explicit FastLoaderLifetime(Backend backend, DmaQuarantine* quarantine = &DmaQuarantine::global())
-        : backend_(std::move(backend)), quarantine_(quarantine ? quarantine : &DmaQuarantine::global()) {}
+    explicit FastLoaderLifetime(Backend backend,
+                                DmaQuarantine* quarantine = &DmaQuarantine::global(),
+                                uint64_t owner_ctx_id = b70::dma::kAnyHostContextId)
+        : backend_(std::move(backend)),
+          quarantine_(quarantine ? quarantine : &DmaQuarantine::global()),
+          owner_ctx_id_(owner_ctx_id) {}
 
     FastLoaderLifetime(const FastLoaderLifetime&) = delete;
     FastLoaderLifetime& operator=(const FastLoaderLifetime&) = delete;
@@ -467,6 +369,10 @@ public:
 
     bool init_buffers(size_t stage_bytes) noexcept {
         try {
+            // Pre-allocate 4 quarantine std::list nodes (2 source + 2 dest slots) BEFORE allocating
+            // staging buffers or issuing DMA so teardown_noexcept() / free_slot_safe() perform
+            // strictly 0 heap allocations (O(1) noexcept splice).
+            b70::dma::reserve_quarantine_nodes(spare_nodes_, 4);
             for (int i = 0; i < 2; ++i) {
                 buf_[i] = backend_.alloc_host(stage_bytes);
                 if (!buf_[i]) throw std::bad_alloc();
@@ -586,11 +492,15 @@ public:
         for (int i = 0; i < 2; ++i) {
             if (!buf_[i]) continue;
             if (busy_[i] || (completion_unknown_ && had_submission_)) {
-                // Completion not established: quarantine source AND associated destination without freeing.
-                quarantine_->retain(buf_[i], /*is_source=*/true, /*free_failed=*/false);
+                // Completion not established: quarantine ONLY FastLoader's own host staging source
+                // buffer (O(1) noexcept splice, 0 heap allocations) and mark the associated
+                // DeviceContext destination unknown. Never register DeviceContext-owned destination
+                // pointers here: DeviceContext is the single canonical owner of its device allocs,
+                // preventing double-free if DeviceContext's subsequent wait() succeeds (#667).
+                quarantine_->commit_from_pool_noexcept(
+                    spare_nodes_, buf_[i], /*is_source=*/true, owner_ctx_id_, /*free_failed=*/false);
                 if (dst_[i]) {
                     backend_.mark_dest_unknown(dst_[i]);
-                    quarantine_->retain(dst_[i], /*is_source=*/false, /*free_failed=*/false);
                 }
                 buf_[i] = nullptr;
                 dst_[i] = nullptr;
@@ -633,8 +543,9 @@ private:
             backend_.free_host(buf_[i]);
             buf_[i] = nullptr;
         } catch (...) {
-            // Never silently forget ownership on a failed free: move pointer into quarantine.
-            quarantine_->retain(buf_[i], /*is_source=*/true, /*free_failed=*/true);
+            // Never silently forget ownership on a failed free: splice into quarantine using pre-allocated node.
+            quarantine_->commit_from_pool_noexcept(
+                spare_nodes_, buf_[i], /*is_source=*/true, owner_ctx_id_, /*free_failed=*/true);
             buf_[i] = nullptr;
         }
         busy_[i] = false;
@@ -643,6 +554,8 @@ private:
 
     Backend backend_;
     DmaQuarantine* quarantine_;
+    uint64_t owner_ctx_id_ = b70::dma::kAnyHostContextId;
+    std::list<QuarantineEntry> spare_nodes_;
     uint8_t* buf_[2] = {nullptr, nullptr};
     Event ev_[2]{};
     void* dst_[2] = {nullptr, nullptr};
@@ -653,44 +566,21 @@ private:
     bool completion_unknown_ = false;
 };
 
-// Shared destination-allocation cleanup logic mirroring DeviceContext::release_allocs_safe().
-template <class DestBackend>
-inline void release_device_allocs_safe(std::vector<void*>& allocs, bool& completion_unknown,
-                                       DestBackend& backend, DmaQuarantine& quarantine) noexcept {
-    if (allocs.empty()) return;
-    bool synced = false;
-    try {
-        backend.wait_queue();
-        synced = true;
-    } catch (...) {
-        synced = false;
-    }
-    if (!synced) {
-        completion_unknown = true;
-        for (void* p : allocs) quarantine.retain(p, /*is_source=*/false, /*free_failed=*/false);
-        allocs.clear();
-        return;
-    }
-    completion_unknown = false;
-    for (void* p : allocs) {
-        try {
-            backend.free_device(p);
-        } catch (...) {
-            quarantine.retain(p, /*is_source=*/false, /*free_failed=*/true);
-        }
-    }
-    allocs.clear();
-}
-
 // Guards a heap-owned host source buffer (e.g. copy_df2_short_head base.ids) against premature
 // destruction during stack unwind if both primary wait_and_throw() and fallback queue.wait() fail.
+// Pre-allocates the quarantine std::list node (HostOwnerTicket) in the constructor BEFORE DMA is
+// submitted so the destructor commits strictly noexcept with 0 heap allocations (never dropping a
+// live DMA host owner on std::bad_alloc!).
 template <class WaitQueueFn, class T>
 class HostSourceCopyGuard {
 public:
     HostSourceCopyGuard(std::shared_ptr<T> src, WaitQueueFn wait_q,
                         bool* dest_unknown = nullptr,
-                        DmaQuarantine* quarantine = &DmaQuarantine::global())
-        : src_(std::move(src)), wait_q_(std::move(wait_q)), dest_unknown_(dest_unknown),
+                        DmaQuarantine* quarantine = &DmaQuarantine::global(),
+                        uint64_t owner_ctx_id = b70::dma::kAnyHostContextId)
+        : ticket_(DmaQuarantine::prepare_host_owner(std::move(src), owner_ctx_id)),
+          wait_q_(std::move(wait_q)),
+          dest_unknown_(dest_unknown),
           quarantine_(quarantine ? quarantine : &DmaQuarantine::global()) {}
 
     HostSourceCopyGuard(const HostSourceCopyGuard&) = delete;
@@ -700,7 +590,7 @@ public:
     void mark_completed() noexcept { completed_ = true; }
 
     ~HostSourceCopyGuard() {
-        if (!submitted_ || completed_ || !src_) return;
+        if (!submitted_ || completed_ || !ticket_.armed()) return;
         bool synced = false;
         try {
             wait_q_();
@@ -710,12 +600,12 @@ public:
         }
         if (!synced) {
             if (dest_unknown_) *dest_unknown_ = true;
-            quarantine_->retain_host_owner(std::move(src_));
+            quarantine_->commit_host_owner_noexcept(ticket_);
         }
     }
 
 private:
-    std::shared_ptr<T> src_;
+    HostOwnerTicket ticket_;
     WaitQueueFn wait_q_;
     bool* dest_unknown_ = nullptr;
     DmaQuarantine* quarantine_;
@@ -766,8 +656,9 @@ public:
     static constexpr size_t kStageBytes = kFastLoadStageBytes;
 
     explicit FastLoader(sycl::queue& q, bool enabled = parse_fast_load_env(true),
-                        bool* dest_completion_unknown = nullptr)
-        : life_(SyclBackend{q, dest_completion_unknown}), pool_() {
+                        bool* dest_completion_unknown = nullptr,
+                        uint64_t owner_ctx_id = b70::dma::kAnyHostContextId)
+        : life_(SyclBackend{q, dest_completion_unknown}, &DmaQuarantine::global(), owner_ctx_id), pool_() {
         if (!enabled) return;
         try {
             pool_ = std::make_unique<CpuWorkerPool>(default_load_workers());

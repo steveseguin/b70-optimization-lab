@@ -425,5 +425,107 @@ class PipeReaderOwnershipTest(unittest.TestCase):
             os.fstat(owned)
 
 
+class PipeWriterFinalDeadlineTest(unittest.TestCase):
+    """Deterministic synthetic-clock tests for #571 final-write deadline race."""
+
+    def test_blocked_final_write_past_deadline_poisons_and_times_out_even_when_caller_wakes_late(self):
+        rd, wr = os.pipe()
+        now = [0.05]
+        write_finished = threading.Event()
+        real_write = os.write
+
+        writer = server._PipeWriter(wr, clock=lambda: now[0])
+
+        def delayed_final_write(fd, buf):
+            if fd == writer._fd:
+                # Writer entered os.write before deadline (0.10 <= 0.15), then blocked until 0.16 > 0.15.
+                n = real_write(fd, buf)
+                now[0] = 0.16
+                return n
+            return real_write(fd, buf)
+
+        orig_future = server.concurrent.futures.Future
+
+        class LateWakeFuture(orig_future):
+            def set_exception(self, exception):
+                super().set_exception(exception)
+                write_finished.set()
+
+            def set_result(self, result):
+                super().set_result(result)
+                write_finished.set()
+
+            def result(self, timeout=None):
+                # Force caller to resume at t=0.17 AFTER writer already completed and resolved the future.
+                assert write_finished.wait(2.0), "writer did not finish"
+                now[0] = 0.17
+                return super().result(timeout=0.0)
+
+        try:
+            with patch.object(server.os, "write", side_effect=delayed_final_write), \
+                    patch.object(server.concurrent.futures, "Future", LateWakeFuture):
+                with self.assertRaisesRegex(TimeoutError, "stdin write timed out"):
+                    writer.write(b"R\n", deadline=0.15)
+            self.assertTrue(writer._poisoned)
+            self.assertEqual(writer._last_write_finish_ts, 0.16)
+            # Poisoned writer must reject any subsequent command.
+            with self.assertRaises(BrokenPipeError):
+                writer.write(b"R\n", deadline=1.0)
+        finally:
+            os.close(wr)
+            writer.close()
+            os.close(rd)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_on_time_final_write_succeeds_even_when_caller_wakes_after_deadline(self):
+        rd, wr = os.pipe()
+        now = [0.05]
+        write_finished = threading.Event()
+        real_write = os.write
+
+        writer = server._PipeWriter(wr, clock=lambda: now[0])
+
+        def on_time_final_write(fd, buf):
+            if fd == writer._fd:
+                # Final os.write completes at 0.14 <= deadline 0.15.
+                n = real_write(fd, buf)
+                now[0] = 0.14
+                return n
+            return real_write(fd, buf)
+
+        orig_future = server.concurrent.futures.Future
+
+        class LateWakeFuture(orig_future):
+            def set_result(self, result):
+                super().set_result(result)
+                write_finished.set()
+
+            def set_exception(self, exception):
+                super().set_exception(exception)
+                write_finished.set()
+
+            def result(self, timeout=None):
+                # Caller wakes late at 0.17 > 0.15 after writer already finished on time at 0.14.
+                assert write_finished.wait(2.0), "writer did not finish"
+                now[0] = 0.17
+                return super().result(timeout=0.0)
+
+        try:
+            with patch.object(server.os, "write", side_effect=on_time_final_write), \
+                    patch.object(server.concurrent.futures, "Future", LateWakeFuture):
+                writer.write(b"R\n", deadline=0.15)
+            self.assertFalse(writer._poisoned)
+            self.assertEqual(writer._last_write_finish_ts, 0.14)
+            # Healthy writer remains reusable for subsequent writes.
+            now[0] = 0.20
+            writer.write(b"Q\n", deadline=1.0)
+            self.assertEqual(os.read(rd, 16), b"R\nQ\n")
+        finally:
+            os.close(wr)
+            writer.close()
+            os.close(rd)
+        self.assertFalse(writer._thread.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()

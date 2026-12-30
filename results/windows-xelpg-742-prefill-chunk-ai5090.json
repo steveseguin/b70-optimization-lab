@@ -1,0 +1,694 @@
+{
+  "issue": "#742",
+  "date_utc": "2026-12-30T15:34:33Z",
+  "host": "AI-5090 (Windows 11 Pro 25H2 26200.7840, Intel Core Ultra 7 265K, Xe-LPG 8086:7D67, driver 32.0.101.9261)",
+  "oneapi_device_selector": "level_zero:0",
+  "engine_path": "arcane/build/windows-xe-lpg/arcane.exe",
+  "engine_bytes": 23316480,
+  "engine_sha256": "642e07c3621993a1112c4955d206eb39f555441988e9ad5e9c764eb00d0eb3be",
+  "model_name": "gemma-4-E4B-it-Q8_0.gguf",
+  "model_bytes": 8192951456,
+  "model_sha256": "a2232a649523c36bf530f1dc3614eb8c800645c4227390381c8b05d4d6eee05a",
+  "config": {
+    "kv": "f16",
+    "mode": "lossless",
+    "slots": 1,
+    "ctx": 4096,
+    "host_cache_env": {
+      "B70_HOST_CACHE": "0",
+      "B70_HOST_CACHE_MB": "0"
+    },
+    "chunk_control_mechanism": "B70_PREFILL_CHUNK env (universal_server.py has no --prefill-chunk CLI flag; gemma4_graph.hpp MAX_PREFILL_CHUNK=256 clamps >256 to 256)",
+    "p4096_note": "Omitted from 5-chunk sweep because P=2048 already takes ~39s (~52 tok/s) on 64-CU Xe-LPG iGPU; P=4096 is exercised in #568.",
+    "chunks_swept": [
+      256,
+      512,
+      128,
+      64,
+      32
+    ]
+  },
+  "prompts": {
+    "p2048_tokens": 2049,
+    "p2048_ids_sha256": "06875edc7202ee5c646e01ea687338086afd4275362bcf1f3bae8648792e809b",
+    "p2048_ids_first_16": [
+      2,
+      105,
+      2364,
+      107,
+      236840,
+      236771,
+      236771,
+      236771,
+      236771,
+      236842,
+      19558,
+      593,
+      236778,
+      236771,
+      236812,
+      236828
+    ]
+  },
+  "wire_p2048": [
+    {
+      "requested_chunk": 256,
+      "effective_chunk_gemma4": 256,
+      "prompt_tokens": 2049,
+      "prefill_ms": 38776.22,
+      "prefill_tok_s": 52.84,
+      "total_ms": 43791.25,
+      "est_t_chunk_ms": 4308.47,
+      "completion_token_ids": [
+        818,
+        1458,
+        563,
+        13761,
+        12567,
+        17934,
+        4981,
+        607,
+        20433,
+        11775,
+        193527,
+        3418,
+        16333,
+        25583,
+        236764,
+        64745,
+        99161,
+        24968,
+        236764,
+        532,
+        179555,
+        18224,
+        236772,
+        3947,
+        2307,
+        236772,
+        2394,
+        126209,
+        236761
+      ],
+      "completion_ids_sha256": "9670d7846dc4ab7dcce32fbbe27aec4d38e732c80aa17e554be81c08dcfa74b7",
+      "wire_cancel_trials": [
+        {
+          "trial": 0,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 2722.95,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 1,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 3445.93,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 2,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 2709.82,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        }
+      ],
+      "wire_cancel_p50_ms": 2722.95,
+      "wire_cancel_max_ms": 3445.93,
+      "wire_cancel_ok_count": 3,
+      "post_cancel_followup_ids": [
+        23370,
+        14434,
+        236772,
+        236832,
+        236812,
+        236778,
+        7248,
+        20433
+      ],
+      "post_cancel_followup_ok": true,
+      "exact_id_parity_vs_256": true,
+      "overhead_vs_256_pct": 0.0
+    },
+    {
+      "requested_chunk": 512,
+      "effective_chunk_gemma4": 256,
+      "prompt_tokens": 2049,
+      "prefill_ms": 38763.23,
+      "prefill_tok_s": 52.86,
+      "total_ms": 43783.44,
+      "est_t_chunk_ms": 4307.03,
+      "completion_token_ids": [
+        818,
+        1458,
+        563,
+        13761,
+        12567,
+        17934,
+        4981,
+        607,
+        20433,
+        11775,
+        193527,
+        3418,
+        16333,
+        25583,
+        236764,
+        64745,
+        99161,
+        24968,
+        236764,
+        532,
+        179555,
+        18224,
+        236772,
+        3947,
+        2307,
+        236772,
+        2394,
+        126209,
+        236761
+      ],
+      "completion_ids_sha256": "9670d7846dc4ab7dcce32fbbe27aec4d38e732c80aa17e554be81c08dcfa74b7",
+      "wire_cancel_trials": [
+        {
+          "trial": 0,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 2713.4,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 1,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 3443.3,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 2,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 2714.33,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        }
+      ],
+      "wire_cancel_p50_ms": 2714.33,
+      "wire_cancel_max_ms": 3443.3,
+      "wire_cancel_ok_count": 3,
+      "post_cancel_followup_ids": [
+        23370,
+        14434,
+        236772,
+        236832,
+        236812,
+        236778,
+        7248,
+        20433
+      ],
+      "post_cancel_followup_ok": true,
+      "exact_id_parity_vs_256": true,
+      "overhead_vs_256_pct": -0.03
+    },
+    {
+      "requested_chunk": 128,
+      "effective_chunk_gemma4": 128,
+      "prompt_tokens": 2049,
+      "prefill_ms": 38930.05,
+      "prefill_tok_s": 52.63,
+      "total_ms": 43932.93,
+      "est_t_chunk_ms": 2290.0,
+      "completion_token_ids": [
+        818,
+        1458,
+        563,
+        13761,
+        12567,
+        17934,
+        4981,
+        607,
+        20433,
+        11775,
+        193527,
+        3418,
+        16333,
+        25583,
+        236764,
+        64745,
+        99161,
+        24968,
+        236764,
+        532,
+        179555,
+        18224,
+        236772,
+        3947,
+        2307,
+        236772,
+        2394,
+        126209,
+        236761
+      ],
+      "completion_ids_sha256": "9670d7846dc4ab7dcce32fbbe27aec4d38e732c80aa17e554be81c08dcfa74b7",
+      "wire_cancel_trials": [
+        {
+          "trial": 0,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 1083.07,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 1,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 1258.59,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 2,
+          "delay_ms": 400.0,
+          "cancel_stop_ms": 1071.59,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        }
+      ],
+      "wire_cancel_p50_ms": 1083.07,
+      "wire_cancel_max_ms": 1258.59,
+      "wire_cancel_ok_count": 3,
+      "post_cancel_followup_ids": [
+        23370,
+        14434,
+        236772,
+        236832,
+        236812,
+        236778,
+        7248,
+        20433
+      ],
+      "post_cancel_followup_ok": true,
+      "exact_id_parity_vs_256": true,
+      "overhead_vs_256_pct": 0.4
+    },
+    {
+      "requested_chunk": 64,
+      "effective_chunk_gemma4": 64,
+      "prompt_tokens": 2049,
+      "prefill_ms": 39624.01,
+      "prefill_tok_s": 51.71,
+      "total_ms": 44628.55,
+      "est_t_chunk_ms": 1200.73,
+      "completion_token_ids": [
+        818,
+        1458,
+        563,
+        13761,
+        12567,
+        17934,
+        4981,
+        607,
+        20433,
+        11775,
+        193527,
+        3418,
+        16333,
+        25583,
+        236764,
+        64745,
+        99161,
+        24968,
+        236764,
+        532,
+        179555,
+        18224,
+        236772,
+        3947,
+        2307,
+        236772,
+        2394,
+        126209,
+        236761
+      ],
+      "completion_ids_sha256": "9670d7846dc4ab7dcce32fbbe27aec4d38e732c80aa17e554be81c08dcfa74b7",
+      "wire_cancel_trials": [
+        {
+          "trial": 0,
+          "delay_ms": 300.18,
+          "cancel_stop_ms": 436.94,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 1,
+          "delay_ms": 300.18,
+          "cancel_stop_ms": 477.71,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 2,
+          "delay_ms": 300.18,
+          "cancel_stop_ms": 415.27,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        }
+      ],
+      "wire_cancel_p50_ms": 436.94,
+      "wire_cancel_max_ms": 477.71,
+      "wire_cancel_ok_count": 3,
+      "post_cancel_followup_ids": [
+        23370,
+        14434,
+        236772,
+        236832,
+        236812,
+        236778,
+        7248,
+        20433
+      ],
+      "post_cancel_followup_ok": true,
+      "exact_id_parity_vs_256": true,
+      "overhead_vs_256_pct": 2.19
+    },
+    {
+      "requested_chunk": 32,
+      "effective_chunk_gemma4": 32,
+      "prompt_tokens": 2049,
+      "prefill_ms": 40501.66,
+      "prefill_tok_s": 50.59,
+      "total_ms": 45515.69,
+      "est_t_chunk_ms": 623.1,
+      "completion_token_ids": [
+        818,
+        1458,
+        563,
+        13761,
+        12567,
+        17934,
+        4981,
+        607,
+        20433,
+        11775,
+        193527,
+        3418,
+        16333,
+        25583,
+        236764,
+        64745,
+        99161,
+        24968,
+        236764,
+        532,
+        179555,
+        18224,
+        236772,
+        3947,
+        2307,
+        236772,
+        2394,
+        126209,
+        236761
+      ],
+      "completion_ids_sha256": "9670d7846dc4ab7dcce32fbbe27aec4d38e732c80aa17e554be81c08dcfa74b7",
+      "wire_cancel_trials": [
+        {
+          "trial": 0,
+          "delay_ms": 155.78,
+          "cancel_stop_ms": 216.78,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 1,
+          "delay_ms": 155.78,
+          "cancel_stop_ms": 220.02,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        },
+        {
+          "trial": 2,
+          "delay_ms": 155.78,
+          "cancel_stop_ms": 211.63,
+          "tokens_emitted": 0,
+          "cancelled_exc": true,
+          "cancelled_mid_prefill": true
+        }
+      ],
+      "wire_cancel_p50_ms": 216.78,
+      "wire_cancel_max_ms": 220.02,
+      "wire_cancel_ok_count": 3,
+      "post_cancel_followup_ids": [
+        23370,
+        14434,
+        236772,
+        236832,
+        236812,
+        236778,
+        7248,
+        20433
+      ],
+      "post_cancel_followup_ok": true,
+      "exact_id_parity_vs_256": true,
+      "overhead_vs_256_pct": 4.45
+    }
+  ],
+  "http_live": [
+    {
+      "requested_chunk": 256,
+      "effective_chunk_gemma4": 256,
+      "server_pid": 15808,
+      "worker_pid_before": 29928,
+      "worker_pid_after": 29928,
+      "same_worker_pid": true,
+      "worker_resets": 0,
+      "http_500": 0,
+      "http_502_503": 0,
+      "p2048_cold": {
+        "status": 200,
+        "ttft_ms": 38770.54,
+        "total_ms": 42755.95,
+        "done_seen": true,
+        "usage": {
+          "prompt_tokens": 2049,
+          "completion_tokens": 24,
+          "total_tokens": 2073,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "text": "The system is reporting optimal operational status with balanced thermal headroom across compute tiles, deterministic quantization scaling, and lossless floating-point",
+        "reasoning_content": "",
+        "text_sha256": "21eff1526d6067f57d728e255580bcaef05293c7f97b1b685ae98b8d39136006"
+      },
+      "http_mid_prefill_abort": {
+        "abort_delay_ms": 350.0,
+        "followup_http_status": 200,
+        "followup_elapsed_ms": 7407.94,
+        "abort_to_followup_complete_ms": 7408.15,
+        "followup_content": "Four.",
+        "same_worker_pid": true
+      },
+      "p2048_text_parity_vs_256": true,
+      "http_ttft_overhead_vs_256_pct": 0.0
+    },
+    {
+      "requested_chunk": 512,
+      "effective_chunk_gemma4": 256,
+      "server_pid": 22472,
+      "worker_pid_before": 32200,
+      "worker_pid_after": 32200,
+      "same_worker_pid": true,
+      "worker_resets": 0,
+      "http_500": 0,
+      "http_502_503": 0,
+      "p2048_cold": {
+        "status": 200,
+        "ttft_ms": 38797.6,
+        "total_ms": 42769.72,
+        "done_seen": true,
+        "usage": {
+          "prompt_tokens": 2049,
+          "completion_tokens": 24,
+          "total_tokens": 2073,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "text": "The system is reporting optimal operational status with balanced thermal headroom across compute tiles, deterministic quantization scaling, and lossless floating-point",
+        "reasoning_content": "",
+        "text_sha256": "21eff1526d6067f57d728e255580bcaef05293c7f97b1b685ae98b8d39136006"
+      },
+      "http_mid_prefill_abort": {
+        "abort_delay_ms": 350.0,
+        "followup_http_status": 200,
+        "followup_elapsed_ms": 7381.02,
+        "abort_to_followup_complete_ms": 7381.19,
+        "followup_content": "Four.",
+        "same_worker_pid": true
+      },
+      "p2048_text_parity_vs_256": true,
+      "http_ttft_overhead_vs_256_pct": 0.07
+    },
+    {
+      "requested_chunk": 128,
+      "effective_chunk_gemma4": 128,
+      "server_pid": 23980,
+      "worker_pid_before": 21936,
+      "worker_pid_after": 21936,
+      "same_worker_pid": true,
+      "worker_resets": 0,
+      "http_500": 0,
+      "http_502_503": 0,
+      "p2048_cold": {
+        "status": 200,
+        "ttft_ms": 38982.17,
+        "total_ms": 42962.05,
+        "done_seen": true,
+        "usage": {
+          "prompt_tokens": 2049,
+          "completion_tokens": 24,
+          "total_tokens": 2073,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "text": "The system is reporting optimal operational status with balanced thermal headroom across compute tiles, deterministic quantization scaling, and lossless floating-point",
+        "reasoning_content": "",
+        "text_sha256": "21eff1526d6067f57d728e255580bcaef05293c7f97b1b685ae98b8d39136006"
+      },
+      "http_mid_prefill_abort": {
+        "abort_delay_ms": 350.0,
+        "followup_http_status": 200,
+        "followup_elapsed_ms": 3563.67,
+        "abort_to_followup_complete_ms": 3563.93,
+        "followup_content": "Four.",
+        "same_worker_pid": true
+      },
+      "p2048_text_parity_vs_256": true,
+      "http_ttft_overhead_vs_256_pct": 0.55
+    },
+    {
+      "requested_chunk": 64,
+      "effective_chunk_gemma4": 64,
+      "server_pid": 23344,
+      "worker_pid_before": 25408,
+      "worker_pid_after": 25408,
+      "same_worker_pid": true,
+      "worker_resets": 0,
+      "http_500": 0,
+      "http_502_503": 0,
+      "p2048_cold": {
+        "status": 200,
+        "ttft_ms": 39321.96,
+        "total_ms": 43283.55,
+        "done_seen": true,
+        "usage": {
+          "prompt_tokens": 2049,
+          "completion_tokens": 24,
+          "total_tokens": 2073,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "text": "The system is reporting optimal operational status with balanced thermal headroom across compute tiles, deterministic quantization scaling, and lossless floating-point",
+        "reasoning_content": "",
+        "text_sha256": "21eff1526d6067f57d728e255580bcaef05293c7f97b1b685ae98b8d39136006"
+      },
+      "http_mid_prefill_abort": {
+        "abort_delay_ms": 350.0,
+        "followup_http_status": 200,
+        "followup_elapsed_ms": 1920.55,
+        "abort_to_followup_complete_ms": 1920.77,
+        "followup_content": "Four.",
+        "same_worker_pid": true
+      },
+      "p2048_text_parity_vs_256": true,
+      "http_ttft_overhead_vs_256_pct": 1.42
+    },
+    {
+      "requested_chunk": 32,
+      "effective_chunk_gemma4": 32,
+      "server_pid": 23960,
+      "worker_pid_before": 22196,
+      "worker_pid_after": 22196,
+      "same_worker_pid": true,
+      "worker_resets": 0,
+      "http_500": 0,
+      "http_502_503": 0,
+      "p2048_cold": {
+        "status": 200,
+        "ttft_ms": 40439.69,
+        "total_ms": 44421.86,
+        "done_seen": true,
+        "usage": {
+          "prompt_tokens": 2049,
+          "completion_tokens": 24,
+          "total_tokens": 2073,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "text": "The system is reporting optimal operational status with balanced thermal headroom across compute tiles, deterministic quantization scaling, and lossless floating-point",
+        "reasoning_content": "",
+        "text_sha256": "21eff1526d6067f57d728e255580bcaef05293c7f97b1b685ae98b8d39136006"
+      },
+      "http_mid_prefill_abort": {
+        "abort_delay_ms": 350.0,
+        "followup_http_status": 200,
+        "followup_elapsed_ms": 1166.59,
+        "abort_to_followup_complete_ms": 1166.77,
+        "followup_content": "Four.",
+        "same_worker_pid": true
+      },
+      "p2048_text_parity_vs_256": true,
+      "http_ttft_overhead_vs_256_pct": 4.31
+    }
+  ],
+  "hygiene": {
+    "faults_before": {
+      "app_arcane_crash": 0,
+      "whea": 2,
+      "display_warn_err": 0,
+      "tdr_4101": 0
+    },
+    "faults_after": {
+      "app_arcane_crash": 0,
+      "whea": 2,
+      "display_warn_err": 0,
+      "tdr_4101": 0
+    },
+    "new_gpu_faults": {
+      "app_arcane_crash": 0,
+      "whea": 0,
+      "display_warn_err": 0,
+      "tdr_4101": 0
+    },
+    "total_new_gpu_faults": 0,
+    "orphans_before": 0,
+    "orphans_after": 0
+  },
+  "summary_checks": {
+    "all_exact_token_id_parity_vs_256": true,
+    "all_http_greedy_text_parity_vs_256": true,
+    "all_http_abort_same_worker_pid_zero_resets": true,
+    "all_wire_cancel_3_of_3_mid_prefill": true,
+    "total_new_gpu_faults_zero": true,
+    "orphans_zero": true
+  },
+  "pass": true
+}

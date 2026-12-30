@@ -1,0 +1,185 @@
+{
+  "wave": "Wave-75M4R",
+  "version": "v2.10-universal",
+  "timestamp_utc": "2026-12-30T07:25:00Z",
+  "status": "passed",
+  "status_note": "All build, tag (#731), checksum, offline zero-oneAPI, live zero-oneAPI Card 4 smoke (MiniCPM-o 5.5 full omni + LFM2.5-24B-A2B), and Stage 4B Card 4 gate checks passed with TOTAL_NEW_GPU_FAULTS=0.",
+  "release_state": "published on GitHub Releases as arcane-v2.10-universal",
+  "model_stamp": "models: opus=W75M4R kimi=W75M4R astra=W75M4R carbon=W75M4R",
+  "total_new_gpu_faults": 0,
+  "tag": "arcane-v2.10-universal",
+  "commit": "31d3740fdd",
+  "commit_full": "31d3740fddb94b91952d2dfc42044cdec0ec36fc",
+  "provenance_note": "Annotated tag arcane-v2.10-universal dereferences directly to 31d3740fddb94b91952d2dfc42044cdec0ec36fc (#731, checked locally and through the GitHub API). bin/arcane is the same file as the Stage 4B Card 4 gate. No file under arcane/src, arcane/include or arcane/tools changed between 35e405b128 (Stage 4B) and the tag.",
+  "asset": {
+    "name": "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "bytes": 96690255,
+    "size_display": "92.2 MiB",
+    "sha256": "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8"
+  },
+  "manifest": {
+    "bytes": 5441,
+    "size_display": "5.4K",
+    "sha256": "342545a155a96f134979734bec44d799d1f2eafb9243458df7cd8a24b8fab6b7"
+  },
+  "sha256sums_txt": {
+    "bytes": 202,
+    "sha256": "fc00d862bce4d622839d97571c8846a95ae81af1fcadb60041a638cf41c62784",
+    "check_output": "sha256sum -c SHA256SUMS.txt: OK"
+  },
+  "binaries": {
+    "arcane": {
+      "path": "bin/arcane",
+      "bytes": 296509400,
+      "size_display": "283 MiB",
+      "sha256": "d73b71dcce9e7def30531cb0d2a6556a92f4f1cf31f915826d0082772f445145",
+      "zeinfo": {
+        "images": 73,
+        "kernels": 6524,
+        "spills": 6,
+        "private_kernels": 19,
+        "thread_buffer_kernels": 31,
+        "vs_v2_9": {
+          "images": 2,
+          "kernels": 101,
+          "spills": 0,
+          "private_kernels": 0,
+          "thread_buffer_kernels": 0
+        }
+      }
+    },
+    "arcane_tokenizer": {
+      "path": "bin/arcane_tokenizer",
+      "bytes": 375440,
+      "sha256": "bdd9653a6221ed9c8cf0d416dd0ac2935394241c0656a39e79b0056f480bed79"
+    },
+    "arcane_ltx25": {
+      "path": "bin/arcane_ltx25",
+      "bytes": 2841704,
+      "sha256": "377732db751e1ea1c8bbb8e7ea9972d7cc81c30cbb1949d7bf45ff40b6a917b5",
+      "zeinfo": {
+        "images": 59,
+        "kernels": 59,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "arcane_minimax_h3": {
+      "path": "bin/arcane_minimax_h3",
+      "bytes": 2961928,
+      "sha256": "1e47deed8fed39b8e6605c68122f5b9dbadd2d00d6943a6de6b7652e1a8fb9a7",
+      "zeinfo": {
+        "images": 56,
+        "kernels": 56,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "universal_server_py": {
+      "path": "serve/universal_server.py",
+      "bytes": 759193,
+      "sha256": "0ce98c34f94b6be7d59d17484bc8c0f51a4224aecbdea579f1c2fea97750c1f3"
+    },
+    "audio_helper_server_py": {
+      "path": "serve/audio_helper_server.py",
+      "bytes": 38569,
+      "sha256": "ba9ef038d0273c1a07f44c9e8c7d5cb704d19197c527831b47a0badfcb54f0cb"
+    },
+    "tts_helper_server_py": {
+      "path": "serve/tts_helper_server.py",
+      "bytes": 95558,
+      "sha256": "883cf12d02538a8355fe37cfb1cdb096458368324f8bb879aaf9c2b9ac34536e"
+    },
+    "host_ram_py": {
+      "path": "serve/host_ram.py",
+      "bytes": 13228,
+      "sha256": "c5fa58388a6c83168d28cb5abda81ea9ce7e438d7b33a3a19c8fd47bbbefc6ab"
+    },
+    "residency_py": {
+      "path": "serve/residency.py",
+      "bytes": 71938,
+      "sha256": "5dcfee4fa30dc85fc7ba541662a7cb56ce3bce4e5a2f810d75fbed620a746aaf"
+    },
+    "ws_stdlib_py": {
+      "path": "serve/ws_stdlib.py",
+      "bytes": 32051,
+      "sha256": "816b533305becd64bdcbffaee0c0a6a026aba43d2c77dfe266f1331dda30e598"
+    },
+    "realtime_bridge_py": {
+      "path": "serve/realtime_bridge.py",
+      "bytes": 103936,
+      "sha256": "35caf22a5b3236c400b2d570bf48bc3ba2ee810ab8d0668ec9aad7253de0580c"
+    }
+  },
+  "zero_oneapi_smoke": {
+    "smoke_test_sh": "passed",
+    "serve_imports": "SERVE_IMPORTS_OK",
+    "minicpmo55_card4_full_omni_gen16": {
+      "card_bdf": "0000:a3:00.0",
+      "rc": 0,
+      "load_s": 11.15,
+      "vram_gib": 23.86,
+      "caps": "vision=1 audio=1 tts=1 token2wav=1 duplex=1 cancel=1 json_schema=1 sampling=1",
+      "gen_tokens": 16,
+      "gen_ms": 98.27,
+      "decode_tok_s": 152.63,
+      "total_new_gpu_faults": 0
+    },
+    "lfm25_card4_lossless_gen16": {
+      "card_bdf": "0000:a3:00.0",
+      "rc": 0,
+      "load_s": 10.96,
+      "decode_tok_s": 157.51,
+      "vram_gib": 23.80,
+      "pre_faults": 1,
+      "post_faults": 1,
+      "total_new_gpu_faults": 0
+    }
+  },
+  "minicpmo55": {
+    "model": "openbmb/MiniCPM-o-5_5-gguf",
+    "license": "Apache-2.0",
+    "files": 10,
+    "bytes": 24663487616,
+    "size_display": "22.97 GiB",
+    "reference": "OpenBMB/llama.cpp-omni @ 0f7114f0",
+    "stage4b_gate": {
+      "source": "results/minicpmo55-stage4b-full-omni-parity.json",
+      "binary_sha256": "d73b71dcce9e7def30531cb0d2a6556a92f4f1cf31f915826d0082772f445145",
+      "card_bdf": "0000:a3:00.0",
+      "checks_passed": "5/5",
+      "vram_gib_ctx_8192": 23.86,
+      "vram_gib_ctx_131072": 26.20,
+      "simplex_tokens_exact_lossless": "224/224",
+      "tts_unit0_codes_exact_standalone": "25/25",
+      "tts_unit0_codes_exact_live": "24/25",
+      "wav_cos": 0.9999999,
+      "snapshot_bytes": 65863680,
+      "rewind_tokens_exact": "32/32",
+      "rewind_logits_0ulp": true,
+      "rewind_hidden_0ulp": true,
+      "new_gpu_faults": 0
+    },
+    "stage3c_thinker": {
+      "source": "results/minicpmo55-stage3c-abba.json",
+      "binary_sha256": "a073ef9e471bdc761ae6da569b0f6ebc453e2658c645252797d70468e64baec6",
+      "note": "Measured on the Stage 3C build, text only, no draft, 16-bit KV. Tokens per second, mean of two fresh processes.",
+      "lossless": {
+        "prefill_8192": 2893.70,
+        "decode_code": 141.22,
+        "decode_math": 129.34,
+        "decode_prose": 135.15
+      },
+      "balanced": {
+        "prefill_8192": 3815.90,
+        "decode_code": 141.38,
+        "decode_math": 135.70,
+        "decode_prose": 135.81
+      }
+    }
+  },
+  "fixes_included": [571, 672, 676, 677, 679, 684, 685, 695, 704, 706, 711, 733, 742, 743, 748, 766, 770],
+  "notes": "The bundled HTTP server does not offer MiniCPM-o 5.5's own audio input, speech output or SNAP/REWIND; those run through bin/arcane --serve. b70 command changes ship with the b70 installer, not in this tarball."
+}

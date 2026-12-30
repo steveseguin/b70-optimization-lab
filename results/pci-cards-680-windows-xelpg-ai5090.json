@@ -1,0 +1,460 @@
+{
+  "binary_note": "Incremental Windows B70_XE_LPG=1 rebuild (4 TUs + link) including Wave AH 36329421 (--pci-cards) and 1-line #ifdef B70_XE_LPG fix in muse_glimmer_graph.hpp:2337.",
+  "binary_rebuilt": true,
+  "binary_sha256": "642e07c3621993a1112c4955d206eb39f555441988e9ad5e9c764eb00d0eb3be",
+  "checks": {
+    "all_negatives_fail_closed": true,
+    "all_positive_orders_exact": true,
+    "gemma4_e4b_sha_equal": true,
+    "lfm2_vl_1p6b_sha_equal": true,
+    "negative_count": 9,
+    "positive_count": 4
+  },
+  "date_utc": "2026-12-30T12:53:03Z",
+  "driver_version": "32.0.101.9261",
+  "fault_gate": {
+    "clean": true,
+    "stderr_fault_count": 0,
+    "total_new_gpu_faults": 0,
+    "win_system_eventlog_error": null,
+    "win_system_eventlog_ok": true,
+    "win_whea_display_fault_delta": 0
+  },
+  "gen_token_limit": 32,
+  "gpu": "Intel(R) Graphics (Xe-LPG, PCI 8086:7D67, BDF 0000:00:02.0)",
+  "host": "ai5090-win11",
+  "issue": 680,
+  "negatives": [
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:ff:00.0"
+      ],
+      "elapsed_s": 0.204,
+      "first_error": "ERROR: --pci-cards: PCI address 0000:ff:00.0 is not among runtime-visible GPUs [0=0000:00:02.0]",
+      "name": "unknown_bdf",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:00:02.0,0000:00:02.0"
+      ],
+      "elapsed_s": 0.031,
+      "first_error": "ERROR: --pci-cards: PCI address 0000:00:02.0 is listed twice",
+      "name": "duplicate_bdf",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "00:02.0"
+      ],
+      "elapsed_s": 0.015,
+      "first_error": "ERROR: --pci-cards: '00:02.0' is not a full PCI domain:bus:device.function address (expected DDDD:BB:DD.F)",
+      "name": "malformed_short_bdf",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "not-a-bdf"
+      ],
+      "elapsed_s": 0.016,
+      "first_error": "ERROR: --pci-cards: 'not-a-bdf' is not a full PCI domain:bus:device.function address (expected DDDD:BB:DD.F)",
+      "name": "malformed_garbage_bdf",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        ""
+      ],
+      "elapsed_s": 0.031,
+      "first_error": "ERROR: --pci-cards: empty list",
+      "name": "empty_pci_cards",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:00:02.0",
+        "--card",
+        "0"
+      ],
+      "elapsed_s": 0.016,
+      "first_error": "ERROR: --pci-cards cannot be combined with --card",
+      "name": "conflict_with_card",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:00:02.0",
+        "--cards",
+        "0"
+      ],
+      "elapsed_s": 0.016,
+      "first_error": "ERROR: --pci-cards cannot be combined with --cards",
+      "name": "conflict_with_cards",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:00:02.0",
+        "--replica-cards",
+        "0"
+      ],
+      "elapsed_s": 0.031,
+      "first_error": "ERROR: --pci-cards cannot be combined with --replica-cards",
+      "name": "conflict_with_replica_cards",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:00:02.0,0000:01:00.0"
+      ],
+      "elapsed_s": 0.015,
+      "first_error": "ERROR: Xe-LPG requires one GPU and a dense Llama, Qwen2/3, Phi3, MiniCPM5, dense Gemma4, Muse Glimmer, or LFM2 GGUF (got lfm2 on 2 GPUs)",
+      "name": "wrong_card_count_2_on_1gpu",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    }
+  ],
+  "os": "Windows-11-10.0.26200-SP0",
+  "pnp_device_id": "PCI\\VEN_8086&DEV_7D67&SUBSYS_D0001458&REV_06\\3&11583659&0&10",
+  "positives": {
+    "gemma4_e4b_q8_card0": {
+      "arcane_bdfs_in_order": [
+        "0000:00:02.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=0 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:00:02.0",
+      "cap_pci_bdfs": [
+        "0000:00:02.0"
+      ],
+      "ctx": 2048,
+      "elapsed_s": 8.75,
+      "expected_bdfs": [
+        "0000:00:02.0"
+      ],
+      "fed_line": "@@FED 16 107 379.62 restored=0 eval=16 restore_ms=0.00",
+      "gen_ids": [
+        107,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018
+      ],
+      "gen_sha256": "665adf60319a1defc1cae0285ca14fc979215b9b1bfaf79340436ea92b32eb94",
+      "gen_token_count": 33,
+      "load_s": 2.85,
+      "loaded_bdfs": [
+        "0000:00:02.0"
+      ],
+      "loaded_vram_gib": 4.96,
+      "model": "gemma-4-E4B-it-Q8_0.gguf",
+      "name": "gemma4_e4b_q8_card0",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=gemma4 ctx=2048 kv=f16 kv_layout=f16 vocab=262144 eos=106 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=lossless",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": null,
+      "select_args": [
+        "--card",
+        "0"
+      ],
+      "stderr_fault_count": 0
+    },
+    "gemma4_e4b_q8_pci_explicit": {
+      "arcane_bdfs_in_order": [
+        "0000:00:02.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=0 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:00:02.0",
+      "cap_pci_bdfs": [
+        "0000:00:02.0"
+      ],
+      "ctx": 2048,
+      "elapsed_s": 8.781,
+      "expected_bdfs": [
+        "0000:00:02.0"
+      ],
+      "fed_line": "@@FED 16 107 738.39 restored=0 eval=16 restore_ms=0.00",
+      "gen_ids": [
+        107,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018,
+        107,
+        1018
+      ],
+      "gen_sha256": "665adf60319a1defc1cae0285ca14fc979215b9b1bfaf79340436ea92b32eb94",
+      "gen_token_count": 33,
+      "load_s": 2.46,
+      "loaded_bdfs": [
+        "0000:00:02.0"
+      ],
+      "loaded_vram_gib": 4.96,
+      "model": "gemma-4-E4B-it-Q8_0.gguf",
+      "name": "gemma4_e4b_q8_pci_explicit",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=gemma4 ctx=2048 kv=f16 kv_layout=f16 vocab=262144 eos=106 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=lossless",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": [
+        "0000:00:02.0"
+      ],
+      "select_args": [
+        "--pci-cards",
+        "0000:00:02.0"
+      ],
+      "stderr_fault_count": 0
+    },
+    "lfm2_vl_1p6b_q8_card0": {
+      "arcane_bdfs_in_order": [
+        "0000:00:02.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:00:02.0",
+      "cap_pci_bdfs": [
+        "0000:00:02.0"
+      ],
+      "ctx": 2048,
+      "elapsed_s": 2.156,
+      "expected_bdfs": [
+        "0000:00:02.0"
+      ],
+      "fed_line": "@@FED 16 533 127.71 restored=0 eval=16 restore_ms=0.00",
+      "gen_ids": [
+        533,
+        533,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730
+      ],
+      "gen_sha256": "3146c5a11b3cc503013626f0bd2c5879319f4582e9d84f7eef3344774cfa49a2",
+      "gen_token_count": 33,
+      "load_s": 0.73,
+      "loaded_bdfs": [
+        "0000:00:02.0"
+      ],
+      "loaded_vram_gib": 1.23,
+      "model": "LFM2-VL-1.6B-Q8_0.gguf",
+      "name": "lfm2_vl_1p6b_q8_card0",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=lfm2 ctx=2048 kv=f16 kv_layout=f16 vocab=65536 eos=7 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=lfm2 mode=lossless",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": null,
+      "select_args": [
+        "--card",
+        "0"
+      ],
+      "stderr_fault_count": 0
+    },
+    "lfm2_vl_1p6b_q8_pci_explicit": {
+      "arcane_bdfs_in_order": [
+        "0000:00:02.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:00:02.0",
+      "cap_pci_bdfs": [
+        "0000:00:02.0"
+      ],
+      "ctx": 2048,
+      "elapsed_s": 2.328,
+      "expected_bdfs": [
+        "0000:00:02.0"
+      ],
+      "fed_line": "@@FED 16 533 126.70 restored=0 eval=16 restore_ms=0.00",
+      "gen_ids": [
+        533,
+        533,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730,
+        730
+      ],
+      "gen_sha256": "3146c5a11b3cc503013626f0bd2c5879319f4582e9d84f7eef3344774cfa49a2",
+      "gen_token_count": 33,
+      "load_s": 0.59,
+      "loaded_bdfs": [
+        "0000:00:02.0"
+      ],
+      "loaded_vram_gib": 1.23,
+      "model": "LFM2-VL-1.6B-Q8_0.gguf",
+      "name": "lfm2_vl_1p6b_q8_pci_explicit",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=lfm2 ctx=2048 kv=f16 kv_layout=f16 vocab=65536 eos=7 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=lfm2 mode=lossless",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": [
+        "0000:00:02.0"
+      ],
+      "select_args": [
+        "--pci-cards",
+        "0000:00:02.0"
+      ],
+      "stderr_fault_count": 0
+    }
+  },
+  "prompt_ids": [
+    100,
+    200,
+    300,
+    400,
+    500,
+    600,
+    700,
+    800,
+    900,
+    1000,
+    1100,
+    1200,
+    1300,
+    1400,
+    1500,
+    1600
+  ],
+  "runtime_stack": "Windows 11 x64, Intel oneAPI icx (spir64), Level Zero v2, ZE_ENABLE_PCI_ID_DEVICE_ORDER=1, B70_HOST_CACHE=0, --kv f16 --mode lossless --slots 1",
+  "verdict": "QUALIFIED_PASS"
+}

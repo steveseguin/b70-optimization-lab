@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech — neural.download</title>
+<meta name="description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<link rel="icon" href="favicon.ico" sizes="32x32">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+<link rel="canonical" href="https://neural.download/minicpm-o.html">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/minicpm-o.html">
+<meta property="og:title" content="MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech">
+<meta property="og:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/minicpm-o.html">
+<meta name="twitter:title" content="MiniCPM-o 5.5 on One Intel Arc Pro B70 — Text, Images, Audio &amp; Speech">
+<meta name="twitter:description" content="Run all of MiniCPM-o 5.5 on one 32 GiB Intel Arc Pro B70 with Arcane v2.10: chat, pictures, audio in and speech out. See the speeds, memory use, accuracy checks and commands.">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="neural.download — Run AI at home. We make it faster. Tuned recipes and measured LLM speeds on Intel Arc Pro B70, every number linked to its proof.">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"TechArticle","headline":"MiniCPM-o 5.5 on One Intel Arc Pro B70","description":"Speeds, memory use, accuracy checks and commands for the full MiniCPM-o 5.5 model on one 32 GiB Intel Arc Pro B70 with Arcane v2.10.","url":"https://neural.download/minicpm-o.html","image":"https://neural.download/og-image.png","datePublished":"2026-12-30","dateModified":"2026-12-30","inLanguage":"en","isAccessibleForFree":true,"author":{"@type":"Organization","name":"Unofficial Intel XPU Optimization Lab","url":"https://neural.download/"},"publisher":{"@type":"Organization","name":"neural.download","url":"https://neural.download/"},"isPartOf":{"@type":"WebSite","name":"neural.download","url":"https://neural.download/"},"about":["MiniCPM-o 5.5","omni model","Intel Arc Pro B70","Arcane v2.10","speech synthesis","local LLM inference"]}
+</script>
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"neural.download","item":"https://neural.download/"},{"@type":"ListItem","position":2,"name":"MiniCPM-o 5.5","item":"https://neural.download/minicpm-o.html"}]}
+</script>
+<link rel="stylesheet" href="site.css">
+<style>
+  .prose.col { max-width: none; overflow-wrap: anywhere; }
+  .prose :is(p, ul, .callout) { max-width: 80ch; }
+  .prose section:first-child h2 { margin-top: 0; }
+  .prose h2 { line-height: 1.2; letter-spacing: -.025em; }
+  .prose li + li { margin-top: 10px; }
+  .prose section + section { margin-top: 40px; padding-top: 26px; border-top: 1px solid var(--line); }
+  .prose .callout { background: var(--card-soft); }
+  .prose .callout .tag { font-size: 12px; }
+
+  .fact-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 20px 0 24px; }
+  .fact { padding: 16px 18px; border: 1px solid var(--line); border-top: 3px solid var(--spot); background: var(--card); }
+  .fact b { display: block; font: 900 clamp(21px, 2.3vw, 27px)/1.1 var(--display); letter-spacing: -.03em; color: var(--ink); }
+  .fact span { display: block; margin-top: 7px; font-size: 14px; line-height: 1.5; color: var(--muted); }
+
+  .omni-figure { margin: 22px 0 18px; padding: 16px; border: 2px solid var(--border-strong); background: var(--card); }
+  .omni-figure h3 { margin: 0 0 4px; font: 900 17px/1.25 var(--display); }
+  .omni-figure .unit { margin: 0 0 10px; font-size: 14px; color: var(--muted); }
+  .omni-figure figcaption { margin-top: 12px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+  .plot { overflow-x: auto; }
+  .plot svg { display: block; width: 100%; min-width: 680px; height: auto; font-family: var(--body); }
+  .key { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 12px; font-size: 14px; color: var(--ink); }
+  .key span { display: inline-flex; align-items: center; gap: 7px; }
+  .sw { display: inline-block; flex: none; width: 13px; height: 13px; }
+  .sw-a { background: var(--spot); }
+  .sw-b { background: var(--warn); }
+  .sw-gold { background: var(--s5); }
+  .sw-plum { background: var(--s4); }
+  .sw-good { background: var(--good); }
+  .sw-free { background: var(--surface); border: 1px solid var(--border-strong); }
+
+  .f-a { fill: var(--spot); }
+  .f-b { fill: var(--warn); }
+  .f-gold { fill: var(--s5); }
+  .f-plum { fill: var(--s4); }
+  .f-good { fill: var(--good); }
+  .f-ref { fill: var(--muted); }
+  .f-free { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1; }
+  .ax { stroke: var(--border-strong); stroke-width: 1.5; }
+  .gr { stroke: var(--line); stroke-width: 1; }
+  .rt { stroke: var(--ink); stroke-width: 2; stroke-dasharray: 5 4; }
+  .t-val { fill: var(--ink); font-size: 13px; font-weight: 700; }
+  .t-lbl { fill: var(--ink); font-size: 14px; font-weight: 700; }
+  .t-sub { fill: var(--muted); font-size: 12.5px; }
+  .t-on { fill: var(--spot-ink); font-size: 13px; font-weight: 700; }
+  .plot g:hover > rect { stroke: var(--ink); stroke-width: 1.5; }
+
+  .scroller { border: 1px solid var(--line); }
+  table.data { min-width: 720px; font-size: 14.5px; }
+  table.data :is(th, td) { padding: 11px 14px; white-space: normal; vertical-align: top; text-align: left; }
+  table.data thead th { position: static; background: var(--thead-bg); color: var(--thead-ink); }
+  table.data tbody th { font-weight: 700; }
+  table.data small { color: var(--muted); font-size: 13px; font-weight: 400; }
+  table.data .sw { margin-right: 8px; vertical-align: -1px; }
+  table.data.slim { min-width: 0; }
+
+  .prose .related-grid a { color: var(--ink); border: 1px solid var(--line); background: var(--card); padding: 18px; }
+  .prose .related-grid a:hover { background: var(--spot); border-color: var(--spot); color: var(--spot-ink); }
+  .prose .related-grid a b { font-size: 16px; }
+  .prose .related-grid a span { color: var(--muted); font-size: 14px; }
+  .prose .related-grid a:hover span { color: var(--spot-ink-muted); }
+  .code-box .copy-btn { font-size: 11px; min-height: 34px; line-height: 1.4; }
+  .prose summary { padding-block: 10px; font-weight: 700; cursor: pointer; color: var(--spot-dark); }
+
+  @media (max-width: 860px) {
+    .fact-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 720px) {
+    .omni-figure { padding: 12px; }
+    .plot::before, .scroller.wide::before { content: "Scroll sideways to see it all →"; display: block; position: sticky; left: 0; padding: 0 0 8px; font: 700 12px var(--mono); color: var(--spot-dark); }
+    .scroller.wide::before { padding: 8px 12px; }
+    table.data :is(th, td) { padding: 10px; }
+    .code-box pre { padding: 54px 14px 16px; }
+    .code-box .copy-btn { top: 10px; right: 12px; }
+  }
+  @media (max-width: 420px) {
+    .fact { padding: 13px; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="downloads.html">Download</a>
+    <a href="models/">Models</a>
+    <a href="own-runtime.html">Arcane</a>
+    <a href="learn.html">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <svg class="hero-art" aria-hidden="true" viewBox="0 0 300 230" fill="none" stroke="#acdaff" stroke-width="1.8" stroke-linejoin="round">
+    <path d="M10 70h280M10 158h280M150 5v220M30 46v138M270 46v138" stroke-dasharray="3 6" opacity=".5"/>
+    <path d="M30 158l120 60 120-60-120-60z" fill="#073783"/>
+    <path d="M30 114l120 60 120-60-120-60z" fill="#0a48ae"/>
+    <path d="M30 70l120 60 120-60-120-60z" fill="#1665de" stroke="white"/>
+    <path d="M30 70v88m240-88v88m-120-28v88" stroke-dasharray="4 5"/>
+    <g stroke="white" stroke-linecap="round" stroke-width="5"><path d="M106 62v16M128 50v40M150 38v64M172 50v40M194 62v16"/></g>
+    <g fill="white" stroke="none"><circle cx="30" cy="70" r="4"/><circle cx="270" cy="70" r="4"/><circle cx="150" cy="130" r="4"/><circle cx="150" cy="174" r="4"/><circle cx="150" cy="218" r="4"/></g>
+  </svg>
+  <p class="eyebrow">One Intel Arc Pro B70 · Arcane v2.10</p>
+  <h1>MiniCPM-o 5.5</h1>
+  <p>One model that chats, looks at pictures, listens and talks back. All of it fits on a single 32 GiB card.</p>
+  <div class="run-links">
+    <a href="#run">Run it &rarr;</a>
+    <a href="#speed">Speed</a>
+    <a href="#memory">Memory</a>
+    <a href="#checks">Accuracy</a>
+    <a href="downloads.html#universal-release">Download Arcane</a>
+  </div>
+</div></header>
+
+<main id="main"><div class="wrap"><div class="col prose">
+
+  <section id="overview">
+    <h2>What you get</h2>
+    <p>MiniCPM-o is four models working together, plus a voice generator. The weights are free to use under Apache-2.0.</p>
+
+    <div class="fact-grid" role="group" aria-label="MiniCPM-o 5.5 on one B70 at a glance">
+      <div class="fact"><b>23.86 GiB</b><span>card memory with everything loaded, at 8K context</span></div>
+      <div class="fact"><b>135.2 tok/s</b><span>average Lossless writing speed on three short prompts</span></div>
+      <div class="fact"><b>2,893.7 tok/s</b><span>Lossless reading speed on an 8K prompt</span></div>
+      <div class="fact"><b>224 of 224</b><span>Lossless tokens match llama.cpp-omni on pictures and audio</span></div>
+    </div>
+
+    <div class="scroller wide" tabindex="0" role="region" aria-label="The parts of MiniCPM-o 5.5"><table class="data">
+      <thead><tr><th scope="col">Part</th><th scope="col">What it does</th><th scope="col">Files</th><th scope="col" class="num">Size on disk</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Thinker</th><td>Reads and writes the text</td><td><code>MiniCPM-o-5_5-Q4_K_M.gguf</code></td><td class="num">19.71 GiB</td></tr>
+        <tr><th scope="row">Vision</th><td>Looks at pictures (<code>minicpmo5</code>)</td><td>1 GGUF, F16</td><td class="num">1.03 GiB</td></tr>
+        <tr><th scope="row">Audio</th><td>Listens to sound (Whisper-medium)</td><td>1 GGUF, F16</td><td class="num">0.59 GiB</td></tr>
+        <tr><th scope="row">TTS talker</th><td>Turns the reply into speech codes (a small Llama)</td><td>2 GGUFs, F16, with the projector</td><td class="num">0.78 GiB</td></tr>
+        <tr><th scope="row">token2wav</th><td>Turns the codes into 24 kHz sound</td><td>5 GGUFs, F32</td><td class="num">0.85 GiB</td></tr>
+        <tr><th scope="row">Total</th><td></td><td>10 GGUFs</td><td class="num"><strong>22.97 GiB</strong></td></tr>
+      </tbody>
+    </table></div>
+    <p><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage1-census-oracle.md">File list and checksums</a> · <a href="https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf">Weights on Hugging Face</a></p>
+  </section>
+
+  <section id="run">
+    <h2>Run it</h2>
+    <p>You need Linux, one Arc Pro B70 and the <a href="downloads.html#cli-install"><code>b70</code> command</a>. If you already have <code>b70</code>, run its install command again first to get this model.</p>
+
+    <h3>Download everything</h3>
+    <div class="code-box">
+      <button class="copy-btn" type="button" data-copy-target="cmd-pull">Copy</button>
+      <pre id="cmd-pull">b70 pull minicpm-o-5.5 --omni</pre>
+    </div>
+
+    <h3>Chat in the terminal</h3>
+    <div class="code-box">
+      <button class="copy-btn" type="button" data-copy-target="cmd-run">Copy</button>
+      <pre id="cmd-run">b70 run minicpm-o-5.5</pre>
+    </div>
+
+    <h3>Start a server for your apps</h3>
+    <div class="code-box">
+      <button class="copy-btn" type="button" data-copy-target="cmd-serve">Copy</button>
+      <pre id="cmd-serve">b70 serve minicpm-o-5.5 --gpus 1</pre>
+    </div>
+
+    <div class="callout warn">
+      <span class="tag">Audio and speech need the engine for now</span>
+      <p>The <code>b70</code> server is for chat. It can’t use this model’s own listening, speaking or interruption yet. Those work in the Arcane engine with the command below. We tested pictures there too, but not through the server.</p>
+    </div>
+
+    <h3>Use every part with the engine</h3>
+    <p>This is for developers. Unpack the <a href="downloads.html#universal-release">v2.10 download</a> and run this from its folder. The paths are where <code>b70 pull</code> puts the files.</p>
+    <div class="code-box">
+      <button class="copy-btn" type="button" data-copy-target="cmd-engine">Copy</button>
+      <pre id="cmd-engine">M="${B70_HOME:-$HOME/.local/share/b70}/models/openbmb--MiniCPM-o-5_5-gguf"
+LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
+  --model "$M/MiniCPM-o-5_5-Q4_K_M.gguf" \
+  --vision "$M/MiniCPM-o-5_5-vision-F16.gguf" \
+  --audio "$M/audio/MiniCPM-o-5_5-audio-F16.gguf" \
+  --tts "$M/tts/MiniCPM-o-5_5-tts-F16.gguf" \
+  --token2wav "$M/token2wav-gguf" \
+  --card 0 --ctx 8192 --kv f16 --mode lossless --serve</pre>
+    </div>
+    <details>
+      <summary>Commands the engine takes</summary>
+      <p>Type one command per line. Prompts are token numbers, not words. The engine’s <code>--help</code> has the details.</p>
+      <div class="scroller"><table class="data slim">
+        <thead><tr><th scope="col">Command</th><th scope="col">What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>I</code>, <code>A</code></td><td>Add a picture, or a 16 kHz WAV of up to 30 seconds</td></tr>
+          <tr><td><code>F</code>, <code>G</code></td><td>Read a prompt, then write a reply</td></tr>
+          <tr><td><code>TTS_UNIT</code>, <code>TTS_WAV</code></td><td>Speak the reply and save it as a 24 kHz WAV</td></tr>
+          <tr><td><code>SNAP</code>, <code>REWIND</code></td><td>Save a point in the chat and go back to it, for interruptions</td></tr>
+          <tr><td><code>CANVAS 1</code></td><td>Give pictures 2D positions. Off by default</td></tr>
+        </tbody>
+      </table></div>
+      <p>This runs one chat on one card, without a draft model.</p>
+    </details>
+  </section>
+
+  <section id="speed">
+    <h2>Speed</h2>
+    <p><strong>Lossless</strong> gives the same words as these weights without our shortcuts. <strong>Balanced</strong> is faster, but answers can change. Both used 16-bit chat memory here.</p>
+
+    <figure class="omni-figure">
+      <h3>Reading an 8K prompt is about 1.5 times as fast as when we started</h3>
+      <p class="unit">Tokens per second, higher is better</p>
+      <div class="key"><span><i class="sw sw-a"></i>Lossless</span><span><i class="sw sw-b"></i>Balanced</span></div>
+      <div class="plot" tabindex="0" role="region" aria-label="Chart of 8K prompt reading speed">
+        <svg viewBox="0 0 720 300" role="img" aria-labelledby="pf-title pf-desc">
+          <title id="pf-title">8K prefill speed over four rounds of tuning</title>
+          <desc id="pf-desc">Lossless went from 1,871.9 to 2,447.7, 2,802.3 and 2,893.7 tokens per second. Balanced went from 2,515.9 to 2,949.5, 3,613.8 and 3,815.9.</desc>
+          <line x1="60" y1="195" x2="710" y2="195" class="gr"/><line x1="60" y1="140" x2="710" y2="140" class="gr"/><line x1="60" y1="85" x2="710" y2="85" class="gr"/><line x1="60" y1="30" x2="710" y2="30" class="gr"/>
+          <text x="52" y="254" text-anchor="end" class="t-sub">0</text><text x="52" y="199" text-anchor="end" class="t-sub">1,000</text><text x="52" y="144" text-anchor="end" class="t-sub">2,000</text><text x="52" y="89" text-anchor="end" class="t-sub">3,000</text><text x="52" y="34" text-anchor="end" class="t-sub">4,000</text>
+          <g><title>Stage 2, Lossless: 1,871.9 tok/s</title><rect x="95" y="147" width="44" height="103" class="f-a"/><text x="117" y="140" text-anchor="middle" class="t-val">1,871.9</text></g>
+          <g><title>Stage 2, Balanced: 2,515.9 tok/s</title><rect x="143" y="111.6" width="44" height="138.4" class="f-b"/><text x="165" y="105" text-anchor="middle" class="t-val">2,515.9</text></g>
+          <g><title>Stage 3A, Lossless: 2,447.7 tok/s</title><rect x="258" y="115.4" width="44" height="134.6" class="f-a"/><text x="280" y="109" text-anchor="middle" class="t-val">2,447.7</text></g>
+          <g><title>Stage 3A, Balanced: 2,949.5 tok/s</title><rect x="306" y="87.8" width="44" height="162.2" class="f-b"/><text x="328" y="81" text-anchor="middle" class="t-val">2,949.5</text></g>
+          <g><title>Stage 3B, Lossless: 2,802.3 tok/s</title><rect x="420" y="95.9" width="44" height="154.1" class="f-a"/><text x="442" y="89" text-anchor="middle" class="t-val">2,802.3</text></g>
+          <g><title>Stage 3B, Balanced: 3,613.8 tok/s</title><rect x="468" y="51.2" width="44" height="198.8" class="f-b"/><text x="490" y="45" text-anchor="middle" class="t-val">3,613.8</text></g>
+          <g><title>Stage 3C, Lossless: 2,893.7 tok/s</title><rect x="583" y="90.8" width="44" height="159.2" class="f-a"/><text x="605" y="84" text-anchor="middle" class="t-val">2,893.7</text></g>
+          <g><title>Stage 3C, Balanced: 3,815.9 tok/s</title><rect x="631" y="40.1" width="44" height="209.9" class="f-b"/><text x="653" y="34" text-anchor="middle" class="t-val">3,815.9</text></g>
+          <line x1="60" y1="250" x2="710" y2="250" class="ax"/>
+          <text x="141" y="271" text-anchor="middle" class="t-lbl">Stage 2</text><text x="141" y="289" text-anchor="middle" class="t-sub">Starting point</text>
+          <text x="304" y="271" text-anchor="middle" class="t-lbl">Stage 3A</text><text x="304" y="289" text-anchor="middle" class="t-sub">Better settings</text>
+          <text x="466" y="271" text-anchor="middle" class="t-lbl">Stage 3B</text><text x="466" y="289" text-anchor="middle" class="t-sub">New prefill code</text>
+          <text x="629" y="271" text-anchor="middle" class="t-lbl">Stage 3C</text><text x="629" y="289" text-anchor="middle" class="t-sub">Q6_K weights too</text>
+        </svg>
+      </div>
+      <figcaption>Text only, no draft. Stage 2 is one run. The others average two fresh runs. Lossless gained 54.6% and Balanced 51.7%. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md">2</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3a-abba.md">3A</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3b-abba.md">3B</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">3C</a></figcaption>
+    </figure>
+
+    <figure class="omni-figure">
+      <h3>Single-card writing speed (Arcane and llama.cpp-omni)</h3>
+      <p class="unit">Tokens per second on the same card, higher is better</p>
+      <div class="plot" tabindex="0" role="region" aria-label="Chart of writing speed">
+        <svg viewBox="0 0 720 150" role="img" aria-labelledby="dec-title dec-desc">
+          <title id="dec-title">Decode speed, Arcane and llama.cpp-omni</title>
+          <desc id="dec-desc">llama.cpp-omni 80.4, Arcane Lossless 135.2 and Arcane Balanced 137.6 tokens per second.</desc>
+          <text x="172" y="33" text-anchor="end" class="t-lbl">llama.cpp-omni</text>
+          <g><title>llama.cpp-omni: 80.4 tok/s</title><rect x="184" y="14" width="257.3" height="28" class="f-ref"/><text x="450" y="33" class="t-val">80.4</text></g>
+          <text x="172" y="79" text-anchor="end" class="t-lbl">Arcane Lossless</text>
+          <g><title>Arcane Lossless: 135.2 tok/s, average of three prompts</title><rect x="184" y="60" width="432.6" height="28" class="f-a"/><text x="625" y="79" class="t-val">135.2</text></g>
+          <text x="172" y="125" text-anchor="end" class="t-lbl">Arcane Balanced</text>
+          <g><title>Arcane Balanced: 137.6 tok/s, average of three prompts</title><rect x="184" y="106" width="440.3" height="28" class="f-b"/><text x="633" y="125" class="t-val">137.6</text></g>
+          <line x1="184" y1="6" x2="184" y2="142" class="ax"/>
+        </svg>
+      </div>
+      <figcaption>The Arcane bars average a code, a math and a prose prompt: 141.2, 129.3 and 135.2 in Lossless, and 141.4, 135.7 and 135.8 in Balanced. The llama.cpp-omni bar is the math prompt. Seven of its eight tests ran at 80.3 to 81.1, and the first, before warmup, at 54.6. It wrote up to 64 tokens per reply with flash attention off, and Arcane wrote 56 to 125. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">Arcane test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage1-census-oracle.md">llama.cpp-omni test</a></figcaption>
+    </figure>
+
+    <h3 id="modal-speed">Pictures, audio and speech</h3>
+    <figure class="omni-figure">
+      <h3>The speech talker takes most of the time</h3>
+      <p class="unit">Seconds of work for each second of sound, lower is better</p>
+      <div class="plot" tabindex="0" role="region" aria-label="Chart of work per second of sound">
+        <svg viewBox="0 0 720 236" role="img" aria-labelledby="rtf-title rtf-desc">
+          <title id="rtf-title">Real-time factor for each audio and speech step</title>
+          <desc id="rtf-desc">TTS talker 0.676, vocoder 0.0411, Token2Mel 0.0321 and audio input 0.002. A dashed line at 1.0 marks real time.</desc>
+          <text x="172" y="51" text-anchor="end" class="t-lbl">TTS talker</text>
+          <g><title>TTS talker: 0.676 seconds per second of speech</title><rect x="184" y="32" width="297.4" height="28" class="f-b"/><text x="490" y="51" class="t-val">0.676</text></g>
+          <text x="172" y="97" text-anchor="end" class="t-lbl">Vocoder</text>
+          <g><title>Vocoder: 0.0411 seconds per second of speech</title><rect x="184" y="78" width="18.1" height="28" class="f-a"/><text x="211" y="97" class="t-val">0.041</text></g>
+          <text x="172" y="143" text-anchor="end" class="t-lbl">Token2Mel</text>
+          <g><title>Token2Mel: 0.0321 seconds per second of speech</title><rect x="184" y="124" width="14.1" height="28" class="f-a"/><text x="207" y="143" class="t-val">0.032</text></g>
+          <text x="172" y="189" text-anchor="end" class="t-lbl">Audio input</text>
+          <g><title>Audio input, Balanced: 0.002 seconds per second of sound</title><rect x="184" y="170" width="2" height="28" class="f-a"/><text x="195" y="189" class="t-val">0.002</text></g>
+          <line x1="184" y1="24" x2="184" y2="206" class="ax"/>
+          <line x1="624" y1="24" x2="624" y2="206" class="rt"/>
+          <text x="624" y="16" text-anchor="middle" class="t-val">Real time</text>
+          <text x="184" y="226" text-anchor="middle" class="t-sub">0</text><text x="404" y="226" text-anchor="middle" class="t-sub">0.5</text><text x="624" y="226" text-anchor="middle" class="t-sub">1.0</text>
+        </svg>
+      </div>
+      <figcaption>Each step was timed by itself, so this is not the delay you would hear in a live chat. We worked out the talker figure: 675.8 ms makes 25 codes, and 25 codes make one second of speech.</figcaption>
+    </figure>
+
+    <div class="scroller wide" tabindex="0" role="region" aria-label="Time for each picture, audio and speech step"><table class="data">
+      <thead><tr><th scope="col">Step</th><th scope="col">Work done</th><th scope="col">Time</th><th scope="col">Compared with real time</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Vision<br><small>448 px picture</small></th><td>64 rows for the Thinker</td><td><strong>23.60 ms</strong> Lossless<br>19.87 ms Balanced</td><td>—</td></tr>
+        <tr><th scope="row">Vision<br><small>896 px picture</small></th><td>5 chunks</td><td>about 113 ms Lossless<br>113.11 ms Balanced</td><td>—</td></tr>
+        <tr><th scope="row">Audio input</th><td>4 seconds of sound</td><td><strong>15.55 ms</strong> Lossless<br>7.98 ms Balanced<br><small><code>encode_mel</code> (full WAV: 15.59 / 12.69 ms)</small></td><td>over 250× faster in Lossless<br>over 500× faster in Balanced</td></tr>
+        <tr><th scope="row">TTS talker</th><td>25 speech codes, about 1 second</td><td><strong>675.8 ms</strong><br><small>27.03 ms per code</small></td><td>0.676, from our sum above</td></tr>
+        <tr><th scope="row">Token2Mel</th><td>3.16 seconds of speech</td><td><strong>101.5 ms</strong></td><td>0.0321</td></tr>
+        <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>129.8 ms</strong></td><td>0.0411</td></tr>
+      </tbody>
+    </table></div>
+    <p>The talker is next on our list. It uses only about 3% of the card’s memory speed, and we are aiming for about 1.1 to 2.0 ms per code. That is a goal, not a result. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Vision and audio test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Speech test</a></p>
+  </section>
+
+  <section id="memory">
+    <h2>Memory</h2>
+    <figure class="omni-figure">
+      <h3>Everything fits, even with a 131K context</h3>
+      <p class="unit">Card memory in GiB, on a 32 GiB B70</p>
+      <div class="plot" tabindex="0" role="region" aria-label="Chart of card memory use">
+        <svg viewBox="0 0 720 206" role="img" aria-labelledby="mem-title mem-desc">
+          <title id="mem-title">Card memory with every part loaded</title>
+          <desc id="mem-desc">At 8K context the model uses 23.86 of 32 GiB and leaves 8.14 free. At 131K it uses 26.20 and leaves 5.80 free. The table below lists each part.</desc>
+          <text x="40" y="20" class="t-lbl">8K context: 23.86 GiB used</text>
+          <g><title>8K: Thinker and chat memory, 20.04 GiB</title><rect x="40" y="30" width="398.9" height="40" class="f-a"/><text x="52" y="55" class="t-on">Thinker + chat memory · 20.04</text></g>
+          <g><title>8K: Vision, 1.13 GiB</title><rect x="440.9" y="30" width="20.7" height="40" class="f-b"/></g>
+          <g><title>8K: Audio, 0.67 GiB</title><rect x="463.6" y="30" width="11.4" height="40" class="f-gold"/></g>
+          <g><title>8K: TTS talker, 0.97 GiB</title><rect x="477" y="30" width="17.3" height="40" class="f-plum"/></g>
+          <g><title>8K: token2wav, 1.04 GiB</title><rect x="496.3" y="30" width="18.9" height="40" class="f-good"/></g>
+          <g><title>8K: free, 8.14 GiB</title><rect x="517.2" y="30.5" width="162.3" height="39" class="f-free"/><text x="598" y="55" text-anchor="middle" class="t-val">8.14 free</text></g>
+          <text x="40" y="102" class="t-lbl">131K context: 26.20 GiB used</text>
+          <g><title>131K: Thinker and chat memory, 22.38 GiB</title><rect x="40" y="112" width="445.7" height="40" class="f-a"/><text x="52" y="137" class="t-on">Thinker + chat memory · 22.38</text></g>
+          <g><title>131K: Vision, 1.13 GiB</title><rect x="487.7" y="112" width="20.6" height="40" class="f-b"/></g>
+          <g><title>131K: Audio, 0.67 GiB</title><rect x="510.3" y="112" width="11.4" height="40" class="f-gold"/></g>
+          <g><title>131K: TTS talker, 0.97 GiB</title><rect x="523.7" y="112" width="17.4" height="40" class="f-plum"/></g>
+          <g><title>131K: token2wav, 1.04 GiB</title><rect x="543.1" y="112" width="18.9" height="40" class="f-good"/></g>
+          <g><title>131K: free, 5.80 GiB</title><rect x="564" y="112.5" width="115.5" height="39" class="f-free"/><text x="622" y="137" text-anchor="middle" class="t-val">5.80 free</text></g>
+          <line x1="40" y1="166" x2="680" y2="166" class="ax"/>
+          <path d="M40 166v6M200 166v6M360 166v6M520 166v6M680 166v6" class="ax" fill="none"/>
+          <text x="40" y="190" text-anchor="middle" class="t-sub">0</text><text x="200" y="190" text-anchor="middle" class="t-sub">8</text><text x="360" y="190" text-anchor="middle" class="t-sub">16</text><text x="520" y="190" text-anchor="middle" class="t-sub">24</text><text x="680" y="190" text-anchor="middle" class="t-sub">32 GiB</text>
+        </svg>
+      </div>
+      <figcaption>Lossless, with 16-bit chat memory. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Memory test</a></figcaption>
+    </figure>
+    <div class="scroller"><table class="data slim" aria-label="Card memory by part">
+      <thead><tr><th scope="col">Part</th><th scope="col" class="num">8K</th><th scope="col" class="num">131K</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><i class="sw sw-a"></i>Thinker + chat memory</th><td class="num">20.04 GiB</td><td class="num">22.38 GiB</td></tr>
+        <tr><th scope="row"><i class="sw sw-b"></i>Vision</th><td class="num">1.13 GiB</td><td class="num">1.13 GiB</td></tr>
+        <tr><th scope="row"><i class="sw sw-gold"></i>Audio</th><td class="num">0.67 GiB</td><td class="num">0.67 GiB</td></tr>
+        <tr><th scope="row"><i class="sw sw-plum"></i>TTS talker</th><td class="num">0.97 GiB</td><td class="num">0.97 GiB</td></tr>
+        <tr><th scope="row"><i class="sw sw-good"></i>token2wav</th><td class="num">1.04 GiB</td><td class="num">1.04 GiB</td></tr>
+        <tr><th scope="row"><i class="sw sw-free"></i>Free</th><td class="num">8.14 GiB</td><td class="num">5.80 GiB</td></tr>
+      </tbody>
+    </table></div>
+    <p><strong>Interruptions use system RAM, not card memory.</strong> Each saved point takes 62.8125 MiB (65,863,680 bytes), and you can keep up to four.</p>
+  </section>
+
+  <section id="checks">
+    <h2>Does it match the original?</h2>
+    <p>We compared every part with <a href="https://github.com/OpenBMB/llama.cpp-omni">OpenBMB’s llama.cpp-omni</a> (<code>0f7114f0</code>). Cosine similarity (cos) shows how close two sets of numbers are, and 1 means they point the same way. These runs added no GPU faults.</p>
+    <div class="scroller wide" tabindex="0" role="region" aria-label="Accuracy checks against llama.cpp-omni"><table class="data">
+      <thead><tr><th scope="col">Part</th><th scope="col">Result</th><th scope="col">Proof</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Thinker</th><td><strong>14 of 14</strong> checks pass, seven in each mode. In Lossless, the full 64-token reply matched on 4 of 6 single prompts. One more matched all 56 tokens it wrote, and one drifted after 23.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">Stage 3C</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md">2</a></td></tr>
+        <tr><th scope="row">Vision</th><td>cos at least <strong>0.9999926</strong> in Lossless</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
+        <tr><th scope="row">Audio input</th><td>cos <strong>0.99999997</strong> in Lossless</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
+        <tr><th scope="row">Pictures and audio to text</th><td><strong>224 of 224</strong> tokens the same in Lossless, over four tests. Balanced matched 202.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
+        <tr><th scope="row">TTS talker</th><td><strong>25 of 25</strong> codes the same with the original’s inputs. With our own Thinker feeding it, the first 24 of 25.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
+        <tr><th scope="row">Token2Mel</th><td>cos <strong>1.00000000</strong>, error (rmse) at most 1.18e-6</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
+        <tr><th scope="row">Vocoder</th><td>cos <strong>1.00000000</strong>, error (rmse) at most 3.33e-6</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
+        <tr><th scope="row">Finished sound file</th><td>cos <strong>0.99999990</strong> from the same speech codes, as a 16-bit WAV</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
+        <tr><th scope="row">Interrupt and go back<br><small>Checked against Arcane itself</small></th><td><strong>32 of 32</strong> tokens the same after a rewind, and the model’s internal numbers match bit for bit</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
+        <tr><th scope="row">2D picture positions<br><small><code>CANVAS</code></small></th><td>Position numbers match exactly. Off by default, which keeps the 224 of 224 result. Turned on, the picture descriptions still made sense.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
+        <tr><th scope="row">GPU code</th><td>The new MiniCPM-o kernels have <strong>no register spills</strong>, private memory or thread buffers (<code>0/0/0</code>)</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">4A</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">3C</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3b-abba.md">3B</a></td></tr>
+      </tbody>
+    </table></div>
+    <p>The picture, audio and speech tests used an 8K context. At 131K we checked that everything loads and makes a working sound file. The Thinker speeds come from the Stage 3C build, before we added the other parts.</p>
+  </section>
+
+  <div class="related">
+    <h2>Keep going</h2>
+    <div class="related-grid">
+      <a href="downloads.html#universal-release"><b>Download Arcane v2.10</b><span>The engine, server and Intel libraries</span></a>
+      <a href="own-runtime.html"><b>How Arcane works</b><span>Quality modes and features</span></a>
+      <a href="index.html#supported-models"><b>Other models</b><span>What else runs on a B70</span></a>
+      <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.10-universal.md"><b>v2.10 release notes</b><span>Everything that changed, on GitHub</span></a>
+    </div>
+  </div>
+
+</div></div></main>
+
+<footer><div class="wrap">
+  <span>Independent community lab. Intel and OpenBMB have no affiliation with this site.</span>
+  <span><a href="learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+  <span class="lab-stamp">Tested December 30, 2026 · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Full test</a></span>
+</div></footer>
+
+<script>
+document.querySelectorAll('.copy-btn').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    const el = document.getElementById(btn.dataset.copyTarget);
+    if (!el) return;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    try {
+      await navigator.clipboard.writeText(el.textContent.trim());
+      btn.textContent = 'Copied';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      btn.textContent = 'Selected';
+    } finally {
+      setTimeout(() => {
+        btn.textContent = orig;
+        btn.disabled = false;
+      }, 1600);
+    }
+  });
+});
+</script>
+</body>
+</html>

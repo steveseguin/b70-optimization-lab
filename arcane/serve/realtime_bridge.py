@@ -38,6 +38,7 @@ from __future__ import annotations
 import base64
 import binascii
 import http.client
+import importlib
 import json
 import math
 import os
@@ -47,7 +48,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator
 from urllib.parse import parse_qs, urlsplit
@@ -565,6 +566,13 @@ def _id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:20]}"
 
 
+def _omni_vision_module() -> Any:
+    """Lazy stdlib-only loader for omni_vision_policy (keeps AST imports strictly stdlib + ws_stdlib)."""
+    if __package__:
+        return importlib.import_module(".omni_vision_policy", __package__)
+    return importlib.import_module("omni_vision_policy")
+
+
 class RealtimeSession:
     """One voice conversation. run() blocks until the client leaves or the socket's stop event is set."""
 
@@ -572,7 +580,9 @@ class RealtimeSession:
                  model: str = "arcane", instructions: str = "", voice: str = "af_heart", max_tokens: int = 512,
                  starts_in_think: bool = False, final_timeout_s: float = 5.0, idle_s: float = 30.0,
                  join_timeout_s: float = 10.0, reset_timeout_s: float = 10.0,
-                 wire_protocol: str = "p3a") -> None:
+                 wire_protocol: str = "p3a", supports_video: bool = False, video_policy: str = "full",
+                 video_session_config: dict[str, Any] | None = None,
+                 video_frame_handler: Callable[[Any, Any], Any] | None = None) -> None:
         proto = wire_protocol.strip().lower() if isinstance(wire_protocol, str) else ""
         if proto not in ("p3a", "beta", "ga"):
             raise ValueError(f"wire_protocol must be 'p3a', 'beta', or 'ga', got {wire_protocol!r}")
@@ -587,6 +597,15 @@ class RealtimeSession:
             "output_audio_format": "pcm16", "input_audio_sample_rate": TTS_RATE, "temperature": None,
             "max_response_output_tokens": max_tokens,
             "turn_detection": dict(_VAD_DEFAULTS)}
+        self._supports_video = bool(supports_video)
+        self._video_session: Any = None
+        self._video_frame_handler = video_frame_handler
+        if self._supports_video:
+            ov = _omni_vision_module()
+            raw_video_cfg = dict(video_session_config) if video_session_config is not None else {}
+            raw_video_cfg.setdefault("policy", video_policy)
+            vcfg = ov.OmniVideoPolicyConfig.from_dict(raw_video_cfg, param_prefix="video_session_config")
+            self._video_session = ov.OmniVideoStreamSession(self.config["id"], vcfg)
         self._lock = threading.RLock()  # guards all state below; held only for non-blocking work
         self._depth, self._post = 0, []
         self.turn_epoch = 0
@@ -623,6 +642,15 @@ class RealtimeSession:
         self._tts_q: queue.SimpleQueue = queue.SimpleQueue()
         self._threads = [threading.Thread(target=loop, name=f"realtime-{name}", daemon=True)
                          for name, loop in (("llm", self._llm_loop), ("tts", self._tts_loop))]
+        if self._supports_video:
+            self._threads.append(threading.Thread(target=self._video_loop, name="realtime-video", daemon=True))
+
+    def supports_video(self) -> bool:
+        return bool(self._supports_video)
+
+    @property
+    def video_session(self) -> Any:
+        return self._video_session
 
     @property
     def state(self) -> str:
@@ -725,6 +753,11 @@ class RealtimeSession:
         self.ws.start_close(code, reason)
         self._llm_q.put(None)
         self._tts_q.put(None)
+        if self._video_session is not None:
+            with suppress(Exception):
+                self._video_session.audio_gate.set_audio_busy(False)
+            with suppress(Exception):
+                self._video_session.close()
         if self._stt is not None:
             with suppress(Exception):
                 self._stt.cancel()
@@ -775,6 +808,8 @@ class RealtimeSession:
             payload = dict(self.config)
             if not lang:
                 payload.pop("input_audio_transcription", None)
+            if self._supports_video and self._video_session is not None:
+                payload["video"] = self._video_session.public_config()
             return payload
         input_payload: dict[str, Any] = {
             "format": {"type": "audio/pcm", "rate": self.config["input_audio_sample_rate"]},
@@ -782,7 +817,7 @@ class RealtimeSession:
         }
         if lang:
             input_payload["transcription"] = {"language": lang}
-        return {
+        payload = {
             "id": self.config["id"],
             "object": "realtime.session",
             "type": "realtime",
@@ -800,11 +835,17 @@ class RealtimeSession:
                 },
             },
         }
+        if self._supports_video and self._video_session is not None:
+            payload["video"] = self._video_session.public_config()
+        return payload
 
     def stats(self) -> dict[str, Any]:
         with self._section():
-            return {"state": self.state, "turn_epoch": self.turn_epoch,
-                    "last_turn_latency": self.last_turn_latency}
+            out = {"state": self.state, "turn_epoch": self.turn_epoch,
+                   "last_turn_latency": self.last_turn_latency}
+            if self._supports_video and self._video_session is not None:
+                out["video"] = self._video_session.stats()
+            return out
 
     @staticmethod
     def _is_number(value: Any, low: float, high: float) -> bool:
@@ -977,10 +1018,19 @@ class RealtimeSession:
 
         if not isinstance(update, dict):
             raise RealtimeError("session must be an object", param="session")
-        extra = set(update) - _SESSION_KEYS
+        allowed_keys = _SESSION_KEYS | {"video"} if self._supports_video else _SESSION_KEYS
+        extra = set(update) - allowed_keys
         if extra:
             bad = sorted(extra)[0]
             raise RealtimeError(f"Unsupported session option {bad!r}", "unsupported_value", f"session.{bad}")
+        next_video_cfg: Any = None
+        if "video" in update:
+            ov = _omni_vision_module()
+            try:
+                next_video_cfg = ov.OmniVideoPolicyConfig.from_dict(
+                    update["video"], base=self._video_session.config, param_prefix="session.video")
+            except ov.OmniVideoError as exc:
+                raise RealtimeError(str(exc), exc.code, exc.param or "session.video") from None
         ga_hint = False
         if "type" in update:
             if update["type"] != "realtime":
@@ -1098,6 +1148,8 @@ class RealtimeSession:
             old_lang = (prev_config.get("input_audio_transcription") or {}).get("language") or ""
             new_lang = (next_config.get("input_audio_transcription") or {}).get("language") or ""
             self.config = next_config
+            if next_video_cfg is not None and self._video_session is not None:
+                self._video_session.update_config(next_video_cfg)
             if ga_hint:
                 self._ga = True
             if new_speed is not None:
@@ -1379,11 +1431,81 @@ class RealtimeSession:
             item.cut(end_ms)
             self._emit("conversation.item.truncated", item_id=item_id, content_index=0, audio_end_ms=end_ms)
 
+    def _on_video_append(self, event: dict) -> None:
+        if not self._supports_video or self._video_session is None:
+            raise RealtimeError("Video input is not enabled for this session", "unsupported_value", "type")
+        ov = _omni_vision_module()
+        raw_b64 = event.get("rgb_base64") if "rgb_base64" in event else event.get("frame")
+        if not isinstance(raw_b64, str):
+            raise RealtimeError("rgb_base64 must be a base64 string", "invalid_video_frame", "rgb_base64")
+        try:
+            rgb_bytes = base64.b64decode(raw_b64, validate=True)
+        except (TypeError, ValueError, binascii.Error):
+            raise RealtimeError("rgb_base64 must be valid base64", "invalid_video_frame", "rgb_base64") from None
+        width = event.get("width")
+        height = event.get("height")
+        timestamp_ms = event.get("timestamp_ms")
+        request_hd = event.get("request_hd", False)
+        if not isinstance(request_hd, bool):
+            raise RealtimeError("request_hd must be a boolean", "invalid_video_frame", "request_hd")
+        hd_reason = event.get("hd_reason", "")
+        if not isinstance(hd_reason, str):
+            raise RealtimeError("hd_reason must be a string", "invalid_video_frame", "hd_reason")
+        metadata = event.get("metadata")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise RealtimeError("metadata must be an object or null", "invalid_video_frame", "metadata")
+        with self._section():
+            try:
+                receipt = self._video_session.append_frame(
+                    width, height, rgb_bytes,
+                    timestamp_ms=timestamp_ms,
+                    force_hd=request_hd,
+                    hd_reason=hd_reason,
+                    metadata=metadata,
+                )
+            except ov.OmniVideoError as exc:
+                raise RealtimeError(str(exc), exc.code, exc.param) from None
+            self._emit(
+                "input_video_buffer.appended",
+                frame_seq=receipt.frame_seq,
+                timestamp_ms=receipt.timestamp_ms,
+                policy=receipt.decision.policy,
+                scope_label=receipt.decision.scope_label,
+                max_slice_nums=receipt.decision.max_slice_nums,
+                dropped_stale=receipt.dropped_stale,
+                pending_frames=receipt.pending_frames,
+                is_fresh_full_detail=receipt.decision.is_fresh_full_detail,
+                is_hd_frame=receipt.decision.is_hd_frame,
+                hd_reason=receipt.decision.hd_reason,
+            )
+
+    def _on_video_request_hd(self, event: dict) -> None:
+        if not self._supports_video or self._video_session is None:
+            raise RealtimeError("Video input is not enabled for this session", "unsupported_value", "type")
+        ov = _omni_vision_module()
+        reason = event.get("reason", "on_demand")
+        with self._section():
+            try:
+                info = self._video_session.request_hd(reason=reason)
+            except ov.OmniVideoError as exc:
+                raise RealtimeError(str(exc), exc.code, exc.param) from None
+            self._emit("input_video_buffer.hd_requested", **info)
+
+    def _on_video_clear(self, event: dict) -> None:
+        if not self._supports_video or self._video_session is None:
+            raise RealtimeError("Video input is not enabled for this session", "unsupported_value", "type")
+        with self._section():
+            epoch = self._video_session.cancel(reason="client_cleared")
+            self._emit("input_video_buffer.cleared", cancel_epoch=epoch)
+
     _HANDLERS: dict[str, Callable[[RealtimeSession, dict], None]] = {
         "session.update": _on_session_update,
         "input_audio_buffer.append": _on_append,
         "input_audio_buffer.commit": _on_commit,
         "input_audio_buffer.clear": _on_clear,
+        "input_video_buffer.append": _on_video_append,
+        "input_video_buffer.request_hd": _on_video_request_hd,
+        "input_video_buffer.clear": _on_video_clear,
         "response.create": _on_response_create,
         "response.cancel": _on_response_cancel,
         "conversation.item.create": _on_item_create,
@@ -1695,6 +1817,8 @@ class RealtimeSession:
         )
         if store:
             self._add_item(item)  # now, so that what the user says during the turn comes after it
+        if self._video_session is not None:
+            self._video_session.audio_gate.set_audio_busy(True)
         self._emit("response.created", response=self._response(turn, "in_progress", []))
         self._llm_q.put(turn)
 
@@ -1730,6 +1854,8 @@ class RealtimeSession:
         if status != "completed":
             self._halt(turn)
         self._turn = None
+        if self._video_session is not None:
+            self._video_session.audio_gate.set_audio_busy(False)
         turn.status = status
         heard_ms = float("inf") if status == "completed" else turn.delivered * 1000 // TTS_RATE
         turn.item.cut(heard_ms if truncate_ms is None else min(heard_ms, truncate_ms))
@@ -1885,21 +2011,24 @@ class RealtimeSession:
                         continue
                     turn.tts_call = call  # from here on a cancel aborts it, even before read() connects
                 try:
-                    chunks = call.iter_chunks() if hasattr(call, "iter_chunks") else (call.read(),)
-                    first = True
-                    for pcm in chunks:
-                        if not pcm:
-                            continue  # not spoken, so not part of the history either
-                        if len(pcm) % 2:
-                            raise RuntimeError("speech is not whole 16-bit samples")
-                        with self._section():
-                            if turn.halted or self._turn is not turn:
+                    audio_scope = (self._video_session.audio_gate.audio_priority_scope()
+                                   if self._video_session is not None else nullcontext())
+                    with audio_scope:
+                        chunks = call.iter_chunks() if hasattr(call, "iter_chunks") else (call.read(),)
+                        first = True
+                        for pcm in chunks:
+                            if not pcm:
+                                continue  # not spoken, so not part of the history either
+                            if len(pcm) % 2:
+                                raise RuntimeError("speech is not whole 16-bit samples")
+                            with self._section():
+                                if turn.halted or self._turn is not turn:
+                                    break
+                                if turn.t_tts_first_done is None:
+                                    turn.t_tts_first_done = time.monotonic()
+                            if not self._speak(turn, text, pcm, first=first):
                                 break
-                            if turn.t_tts_first_done is None:
-                                turn.t_tts_first_done = time.monotonic()
-                        if not self._speak(turn, text, pcm, first=first):
-                            break
-                        first = False
+                            first = False
                 finally:
                     with self._section():
                         turn.tts_call = None
@@ -1945,6 +2074,49 @@ class RealtimeSession:
             if halted:
                 return False
         return True
+
+    def _video_loop(self) -> None:
+        session = self._video_session
+        if session is None:
+            return
+        while True:
+            with self._lock:
+                if self._closed:
+                    return
+            frame = session.drain_next_frame(timeout_s=0.2)
+            if frame is None:
+                if session.closed:
+                    return
+                continue
+            try:
+                processed = session.process_frame(frame)
+                if self._video_frame_handler is not None and not processed.cancelled:
+                    override = self._video_frame_handler(frame, processed)
+                    if override is not None and hasattr(override, "decision") and hasattr(override, "cancelled"):
+                        processed = override
+                if not processed.cancelled:
+                    with self._section():
+                        if not self._closed:
+                            self._emit(
+                                "input_video_buffer.processed",
+                                frame_seq=processed.frame_seq,
+                                timestamp_ms=processed.timestamp_ms,
+                                policy=processed.decision.policy,
+                                scope_label=processed.decision.scope_label,
+                                max_slice_nums=processed.decision.max_slice_nums,
+                                is_fresh_full_detail=processed.decision.is_fresh_full_detail,
+                                is_hd_frame=processed.decision.is_hd_frame,
+                                hd_reason=processed.decision.hd_reason,
+                                cached_slices=processed.cached_slices,
+                                total_slices=processed.total_slices,
+                                vit_batch_yields=processed.vit_batch_yields,
+                                prefill_chunk_yields=processed.prefill_chunk_yields,
+                            )
+            except Exception as exc:
+                with self._section():
+                    if not self._closed:
+                        self._error(f"video frame processing failed: {exc}", "video_processing_failed",
+                                    kind="server_error")
 
 
 def serve_realtime(handler: Any, *, llm: Any, voice_url: str, voice_token: str | None = None,
