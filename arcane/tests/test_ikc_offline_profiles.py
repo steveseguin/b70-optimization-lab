@@ -372,6 +372,208 @@ class AmdOfflineProfileTests(unittest.TestCase):
             if row["status"] == "unsupported":
                 self.assertEqual(row["spill_bytes"], UNSUPPORTED_SPILL)
 
+    def test_789_partial_spill_coverage_truth_table_yaml_msgpack_and_compare(self):
+        def make_mp_elf(kernels):
+            return make_elf64([(".note", 7, elf_note(b"AMDGPU", 32, mp_pack({"amdhsa.kernels": kernels})))])
+
+        def make_yaml_elf(text, section=".note"):
+            raw = text.encode("utf-8")
+            if section == ".AMDGPU.config":
+                return make_elf64([(".AMDGPU.config", 1, raw)])
+            return make_elf64([(".note", 7, elf_note(b"AMDGPU", 32, raw))])
+
+        # 1. SGPR=0, VGPR=absent -> null/unsupported (BOTH MessagePack and YAML .note/.AMDGPU.config!)
+        sgpr0_mp = make_mp_elf([{".name": "k_sgpr0", ".sgpr_spill_count": 0}])
+        sgpr0_yaml = make_yaml_elf("amdhsa.kernels:\n  - .name: k_sgpr0\n    .sgpr_spill_count: 0\n")
+        sgpr0_cfg = make_yaml_elf("amdhsa.kernels:\n  - Name: k_sgpr0\n    SGPRSpillCount: 0\n", ".AMDGPU.config")
+        for blob in (sgpr0_mp, sgpr0_yaml, sgpr0_cfg):
+            code, row = self.mod.probe(blob)
+            self.assertEqual((code, row["status"]), (0, "pass"))
+            self.assertEqual(row["spill_bytes"], UNSUPPORTED_SPILL)
+            self.assertIsNone(row["spill_registers"])
+            self.assertEqual(row["sgpr_spill_count"], 0)
+            self.assertIsNone(row["vgpr_spill_count"])
+            k0 = row["kernels"][0]
+            self.assertIsNone(k0["spill_bytes"])
+            self.assertEqual(k0["spill_status"], "unsupported")
+            self.assertIsNone(k0["spill_registers"])
+            self.assertEqual(k0["sgpr_spill_count"], 0)
+            self.assertIsNone(k0["vgpr_spill_count"])
+            self.assertIn("spill_coverage=unsupported", offline.format_scan(code, row, Path("k.hsaco")))
+
+        # 2. SGPR=absent, VGPR=0 -> null/unsupported (BOTH MessagePack and YAML!)
+        vgpr0_mp = make_mp_elf([{".name": "k_vgpr0", ".vgpr_spill_count": 0}])
+        vgpr0_yaml = make_yaml_elf("amdhsa.kernels:\n  - .name: k_vgpr0\n    .vgpr_spill_count: 0\n")
+        for blob in (vgpr0_mp, vgpr0_yaml):
+            code, row = self.mod.probe(blob)
+            self.assertEqual((code, row["status"]), (0, "pass"))
+            self.assertEqual(row["spill_bytes"], UNSUPPORTED_SPILL)
+            self.assertIsNone(row["spill_registers"])
+            self.assertIsNone(row["sgpr_spill_count"])
+            self.assertEqual(row["vgpr_spill_count"], 0)
+            self.assertIsNone(row["kernels"][0]["spill_bytes"])
+
+        # 3. SGPR=0, VGPR=0 -> 0/pass
+        both0_mp = make_mp_elf([{".name": "k_both0", ".sgpr_spill_count": 0, ".vgpr_spill_count": 0}])
+        code, row = self.mod.probe(both0_mp)
+        self.assertEqual((code, row["status"]), (0, "pass"))
+        self.assertEqual(row["spill_bytes"], {"value": 0, "status": "pass"})
+        self.assertEqual((row["spill_registers"], row["sgpr_spill_count"], row["vgpr_spill_count"]), (0, 0, 0))
+        self.assertNotIn("spill_coverage=unsupported", offline.format_scan(code, row, Path("k.hsaco")))
+
+        # 4. Positive single counter, other absent -> null/fail, preserving observed positive counter!
+        sgpr_pos_mp = make_mp_elf([{".name": "k_s3", ".sgpr_spill_count": 3}])
+        vgpr_pos_mp = make_mp_elf([{".name": "k_v5", ".vgpr_spill_count": 5}])
+        vgpr_pos_yaml = make_yaml_elf("amdhsa.kernels:\n  - .name: k_v5\n    .vgpr_spill_count: 5\n")
+        code, row = self.mod.probe(sgpr_pos_mp)
+        self.assertEqual((code, row["status"]), (1, "fail"))
+        self.assertEqual(row["spill_bytes"], {"value": None, "status": "fail"})
+        self.assertIsNone(row["spill_registers"])
+        self.assertEqual(row["sgpr_spill_count"], 3)
+        self.assertIsNone(row["vgpr_spill_count"])
+        self.assertIn("sgpr_spill_count=3", offline.format_scan(code, row, Path("k.hsaco")))
+
+        for blob in (vgpr_pos_mp, vgpr_pos_yaml):
+            code, row = self.mod.probe(blob)
+            self.assertEqual((code, row["status"]), (1, "fail"))
+            self.assertEqual(row["spill_bytes"], {"value": None, "status": "fail"})
+            self.assertIsNone(row["spill_registers"])
+            self.assertIsNone(row["sgpr_spill_count"])
+            self.assertEqual(row["vgpr_spill_count"], 5)
+            self.assertIn("vgpr_spill_count=5", offline.format_scan(code, row, Path("k.hsaco")))
+
+        # 5. Explicit byte count 0, no register counters -> 0/pass for bytes, unknown register counts!
+        exp0_mp = make_mp_elf([{".name": "k_exp0", ".spill_bytes": 0}])
+        exp0_yaml = make_yaml_elf("amdhsa.kernels:\n  - Name: k_exp0\n    SpillBytes: 0\n")
+        for blob in (exp0_mp, exp0_yaml):
+            code, row = self.mod.probe(blob)
+            self.assertEqual((code, row["status"]), (0, "pass"))
+            self.assertEqual(row["spill_bytes"], {"value": 0, "status": "pass"})
+            self.assertIsNone(row["spill_registers"])
+            self.assertIsNone(row["sgpr_spill_count"])
+            self.assertIsNone(row["vgpr_spill_count"])
+
+        # Contradictory explicit spill_bytes=0 + positive vgpr_spill_count=2 MUST fail with spill_bytes=None/fail!
+        contra_mp = make_mp_elf([{".name": "k_bad", ".spill_bytes": 0, ".vgpr_spill_count": 2}])
+        code, row = self.mod.probe(contra_mp)
+        self.assertEqual((code, row["status"]), (1, "fail"))
+        self.assertEqual(row["spill_bytes"], {"value": None, "status": "fail"})
+        self.assertEqual(row["vgpr_spill_count"], 2)
+
+        # 6. Scratch only -> null/unsupported spill coverage, scratch reported independently!
+        scratch64_mp = make_mp_elf([{".name": "k_scr64", ".private_segment_fixed_size": 64}])
+        code, row = self.mod.probe(scratch64_mp)
+        self.assertEqual((code, row["status"]), (0, "warn"))
+        self.assertEqual(row["spill_bytes"], UNSUPPORTED_SPILL)
+        self.assertEqual((row["scratch_bytes"], row["scratch_warnings"]), (64, 1))
+        self.assertIsNone(row["spill_registers"])
+        self.assertIsNone(row["sgpr_spill_count"])
+        self.assertIsNone(row["vgpr_spill_count"])
+        human = offline.format_scan(code, row, Path("k.hsaco"))
+        self.assertIn("spill_coverage=unsupported", human)
+        self.assertIn("scratch_bytes=64", human)
+
+        scratch0_mp = make_mp_elf([{".name": "k_scr0", ".private_segment_fixed_size": 0}])
+        code, row = self.mod.probe(scratch0_mp)
+        self.assertEqual((code, row["status"]), (0, "pass"))
+        self.assertEqual(row["spill_bytes"], UNSUPPORTED_SPILL)
+        self.assertEqual(row["scratch_bytes"], 0)
+        self.assertIsNone(row["spill_registers"])
+
+        # 7. Mixed complete + partial kernels: aggregate unknown conservatively!
+        mixed_partial = make_mp_elf([
+            {".name": "k_ok", ".sgpr_spill_count": 0, ".vgpr_spill_count": 0},
+            {".name": "k_half", ".sgpr_spill_count": 0},
+        ])
+        code, row = self.mod.probe(mixed_partial)
+        self.assertEqual((code, row["status"], row["kernel_count"]), (0, "pass", 2))
+        self.assertEqual(row["spill_bytes"], UNSUPPORTED_SPILL)
+        self.assertIsNone(row["spill_registers"])
+        self.assertEqual(row["sgpr_spill_count"], 0)
+        self.assertIsNone(row["vgpr_spill_count"])
+
+        mixed_fail = make_mp_elf([
+            {".name": "k_ok", ".sgpr_spill_count": 0, ".vgpr_spill_count": 0},
+            {".name": "k_bad", ".vgpr_spill_count": 2},
+        ])
+        code, row = self.mod.probe(mixed_fail)
+        self.assertEqual((code, row["status"], row["spills"]), (1, "fail", 1))
+        self.assertEqual(row["spill_bytes"], {"value": None, "status": "fail"})
+        self.assertIsNone(row["spill_registers"])
+        self.assertIsNone(row["sgpr_spill_count"])
+        self.assertEqual(row["vgpr_spill_count"], 2)
+
+        # 8. Alias conflicts fail closed (rc=5), matching single-field aliases stay unsupported coverage!
+        for conflict in (
+            {".name": "k", ".sgpr_spill_count": 0, "SGPRSpillCount": 1},
+            {".name": "k", ".vgpr_spill_count": 0, "VGPRSpillCount": 2},
+            {".name": "k", ".spill_bytes": 0, "SpillBytes": 16},
+        ):
+            self.assert_unsupported(*self.mod.probe(make_mp_elf([conflict])))
+        code, row = self.mod.probe(make_mp_elf([{".name": "k", ".sgpr_spill_count": 0, "SGPRSpillCount": 0}]))
+        self.assertEqual((code, row["spill_bytes"]), (0, UNSUPPORTED_SPILL))
+
+        # 9. `ikc compare` known0 <-> unknown BOTH directions return rc=5 + committed ikc.pyz parity!
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            artifacts = {
+                "clean": both0_mp,
+                "sgpr0": sgpr0_mp,
+                "vgpr0": vgpr0_mp,
+                "scratch64": scratch64_mp,
+                "mixed_partial": mixed_partial,
+                "exp0": exp0_mp,
+                "vgpr2": make_mp_elf([{".name": "k_v", ".vgpr_spill_count": 2}]),
+                "vgpr5": make_mp_elf([{".name": "k_v", ".vgpr_spill_count": 5}]),
+            }
+            jsons = {}
+            for tag, blob in artifacts.items():
+                ep = work / f"{tag}.hsaco"
+                jp = work / f"{tag}.json"
+                ep.write_bytes(blob)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cli.main(["scan", str(ep), "--profile", "amd-rocm", "--json"], root=ROOT)
+                jp.write_text(buf.getvalue(), encoding="utf-8")
+                jsons[tag] = jp
+
+            # Known-0 vs any incomplete coverage -> rc=5 in BOTH directions!
+            for unk in ("sgpr0", "vgpr0", "scratch64", "mixed_partial"):
+                for base_t, cand_t in (("clean", unk), (unk, "clean"), (unk, unk)):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        code = cli.main(["compare", str(jsons[base_t]), str(jsons[cand_t]), "--json"], root=ROOT)
+                    self.assertEqual(code, 5, (base_t, cand_t, buf.getvalue()))
+                    parsed = json.loads(buf.getvalue())
+                    self.assertEqual((parsed["ok"], parsed["status"]), (False, "unsupported"))
+
+            # Known-0 vs explicit byte-0 passes (bytes certified 0!).
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cli.main(["compare", str(jsons["clean"]), str(jsons["exp0"]), "--json"], root=ROOT)
+            self.assertEqual(code, 0, buf.getvalue())
+
+            # Known-0 or unknown vs positive single counter fails (rc=1); vgpr 2 -> 5 also fails (rc=1)!
+            for base_t, cand_t in (("clean", "vgpr5"), ("sgpr0", "vgpr5"), ("vgpr2", "vgpr5")):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = cli.main(["compare", str(jsons[base_t]), str(jsons[cand_t]), "--json"], root=ROOT)
+                self.assertEqual(code, 1, (base_t, cand_t, buf.getvalue()))
+
+            # Committed ikc/ikc.pyz parity check for #789!
+            pyz = ROOT / "ikc/ikc.pyz"
+            self.assertTrue(pyz.is_file())
+            with zipfile.ZipFile(pyz) as zf:
+                self.assertIsNone(zf.testzip())
+            for tag in ("sgpr0", "vgpr0", "scratch64"):
+                proc = run_py([sys.executable, "-I", "-S", str(pyz), "scan",
+                               str(work / f"{tag}.hsaco"), "--profile", "amd-rocm", "--json"], cwd=work)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["spill_bytes"], UNSUPPORTED_SPILL)
+            cmp_proc = run_py([sys.executable, "-I", "-S", str(pyz), "compare",
+                               str(jsons["clean"]), str(jsons["sgpr0"]), "--json"], cwd=work)
+            self.assertEqual(cmp_proc.returncode, 5, cmp_proc.stdout + cmp_proc.stderr)
+
 
 class NvidiaOfflineProfileTests(unittest.TestCase):
     @classmethod

@@ -1,0 +1,94 @@
+{
+  "issue": "#585",
+  "title": "NVFP4 One-Shift Unpack — Standalone Card-0 B70 Microbenchmark & 0-ULP Qualification (L2-Warm & Cold-DRAM)",
+  "date": "2026-12-30",
+  "host": "steve-b70s",
+  "device": "Intel(R) Arc(TM) Pro B70 Graphics (BMG-G31, 0000:43:00.0, Card 0)",
+  "screen_doc": "results/fp4-585-one-shift-unpack-screen.md",
+  "target_a_source": "arcane/include/kernels/moe/xe2_nvfp4_moe_dpas_m8.hpp (lines 190-223)",
+  "target_b_source": "arcane/include/kernels/quant/xe2_nvfp4.hpp (lines 387-392)",
+  "standalone_harness": "/tmp/w693_w585/test_fp4_585_one_shift_gpu.cpp (not committed; zero production edits)",
+  "production_changed": false,
+  "toolchain": "icpx 2026.3.0 / ocloc 26.44.40734.11 (-fsycl -fsycl-targets=intel_gpu_bmg_g31 -std=c++20 -O2 -ffp-contract=off)",
+  "ze_info_cold_dram": {
+    "sha256": "e6420c9773db5d1ed039e3674b88953c3bc9a0dcb43d6a36f80f98c6d6a0f274",
+    "images": 3,
+    "kernels": 19,
+    "spills": 0,
+    "spill_kernels": [],
+    "resource_kernels": [],
+    "private_kernels": 0,
+    "thread_buffer_kernels": 0
+  },
+  "gpu_faults": {
+    "command": "journalctl -k -b --no-pager | grep -cE 'Engine reset|GPU HANG|Page fault|fault'",
+    "pre": 113,
+    "post": 113,
+    "diff": 0,
+    "total_new_gpu_faults": 0
+  },
+  "checks": {
+    "passed": 15,
+    "total": 15,
+    "esimd_all_65536_u16": {
+      "out_halfs": 262144,
+      "chained_mismatches": 0,
+      "indep_mismatches": 0,
+      "pos_sub_0x0200": true,
+      "neg_zero_0x8000": true,
+      "neg_sub_0x8200": true
+    },
+    "spmd_hpair_all_65536_u16_x4": {
+      "checks": 262144,
+      "mismatches": 0
+    },
+    "prototype_mismatch_note": "Initial indep prototype used inline signed (h0 << 4) >> 3 expressions and produced 98,304 mismatches under icpx 2026.3.0 / ocloc 26.44. Switching to unsigned uint16_t left-shift plus an explicit es::simd<int16_t, 32> variable before arithmetic >> 3 eliminated all mismatches (0/262,144). Exact root cause was not isolated between signed-left-shift UB vs IGC expression folding."
+  },
+  "target_a_esimd_unpack_only_cold_run": {
+    "old_ms": 0.2606,
+    "chained_ms": 0.2009,
+    "chained_speedup": 1.297,
+    "chained_delta_pct": -22.89,
+    "indep_ms": 0.2001,
+    "indep_speedup": 1.302,
+    "indep_delta_pct": -23.21,
+    "zero_ulp": "PASS"
+  },
+  "target_a_esimd_dpas_cold_dram_abba": {
+    "note": "48 MiB weight ring (262,144 x 192 B); base_off = (pass_off + t * k_steps) & cw_mask reads 27.0 MiB unique weights per pass into distinct per-pass output slices (fixes Astra P1 #5).",
+    "rows": [
+      {"M": 2, "RM": 2, "passes": 1, "old_ms": 0.0429, "chained_ms": 0.0414, "chained_speedup": 1.036, "chained_delta_pct": -3.51, "indep_ms": 0.0415, "indep_speedup": 1.035, "indep_delta_pct": -3.41, "zero_ulp": "PASS"},
+      {"M": 4, "RM": 4, "passes": 1, "old_ms": 0.0432, "chained_ms": 0.0416, "chained_speedup": 1.038, "chained_delta_pct": -3.66, "indep_ms": 0.0415, "indep_speedup": 1.040, "indep_delta_pct": -3.86, "zero_ulp": "PASS"},
+      {"M": 8, "RM": 8, "passes": 1, "old_ms": 0.0451, "chained_ms": 0.0432, "chained_speedup": 1.043, "chained_delta_pct": -4.08, "indep_ms": 0.0431, "indep_speedup": 1.046, "indep_delta_pct": -4.40, "zero_ulp": "PASS"},
+      {"M": 16, "RM": 8, "passes": 2, "old_ms": 0.0983, "chained_ms": 0.0983, "chained_speedup": 1.000, "chained_delta_pct": -0.03, "indep_ms": 0.0980, "indep_speedup": 1.003, "indep_delta_pct": -0.35, "zero_ulp": "PASS"},
+      {"M": 32, "RM": 8, "passes": 4, "old_ms": 0.1960, "chained_ms": 0.1955, "chained_speedup": 1.003, "chained_delta_pct": -0.27, "indep_ms": 0.1928, "indep_speedup": 1.017, "indep_delta_pct": -1.63, "zero_ulp": "PASS"},
+      {"M": 64, "RM": 8, "passes": 8, "old_ms": 0.3947, "chained_ms": 0.3896, "chained_speedup": 1.013, "chained_delta_pct": -1.31, "indep_ms": 0.3920, "indep_speedup": 1.007, "indep_delta_pct": -0.68, "zero_ulp": "PASS"},
+      {"M": 128, "RM": 8, "passes": 16, "old_ms": 0.7999, "chained_ms": 0.7925, "chained_speedup": 1.009, "chained_delta_pct": -0.92, "indep_ms": 0.7940, "indep_speedup": 1.007, "indep_delta_pct": -0.73, "zero_ulp": "PASS"},
+      {"M": 512, "RM": 8, "passes": 64, "old_ms": 3.2083, "chained_ms": 3.1963, "chained_speedup": 1.004, "chained_delta_pct": -0.37, "indep_ms": 3.2031, "indep_speedup": 1.002, "indep_delta_pct": -0.16, "zero_ulp": "PASS"}
+    ]
+  },
+  "target_a_esimd_dpas_l2_warm_ref": {
+    "note": "Initial run with base_off=(t*7)&cw_mask accessed ~1.34 MiB unique weights/scales (L2-resident) and reused identical output slices across passes; kept strictly as L2-warm reference only.",
+    "rows": [
+      {"M": 2, "old_ms": 0.0312, "chained_ms": 0.0284, "indep_ms": 0.0283, "chained_speedup": 1.098, "indep_speedup": 1.103},
+      {"M": 4, "old_ms": 0.0314, "chained_ms": 0.0284, "indep_ms": 0.0284, "chained_speedup": 1.105, "indep_speedup": 1.106},
+      {"M": 8, "old_ms": 0.0312, "chained_ms": 0.0287, "indep_ms": 0.0287, "chained_speedup": 1.089, "indep_speedup": 1.088},
+      {"M": 16, "old_ms": 0.0619, "chained_ms": 0.0568, "indep_ms": 0.0569, "chained_speedup": 1.090, "indep_speedup": 1.088},
+      {"M": 32, "old_ms": 0.1234, "chained_ms": 0.1131, "indep_ms": 0.1131, "chained_speedup": 1.091, "indep_speedup": 1.091},
+      {"M": 64, "old_ms": 0.2465, "chained_ms": 0.2264, "indep_ms": 0.2257, "chained_speedup": 1.088, "indep_speedup": 1.092},
+      {"M": 128, "old_ms": 0.4980, "chained_ms": 0.4522, "indep_ms": 0.4539, "chained_speedup": 1.101, "indep_speedup": 1.097},
+      {"M": 512, "old_ms": 1.9810, "chained_ms": 1.8148, "indep_ms": 1.8155, "chained_speedup": 1.092, "indep_speedup": 1.091}
+    ]
+  },
+  "target_b_spmd_hpair_abba": {
+    "old_ms": 0.0683,
+    "one_shift_ms": 0.1182,
+    "speedup": 0.578,
+    "delta_pct": 73.11,
+    "zero_ulp": "PASS"
+  },
+  "verdict": {
+    "target_a_esimd": "MODEST_GO_FOR_SMALL_M_OR_L2 (0-ULP, 0 spills, 1.297x-1.302x unpack-only, 1.088x-1.106x L2-warm, 1.035x-1.046x cold-DRAM at M=2..8, 1.000x-1.017x cold-DRAM at M=16..512 where GDDR6 bandwidth hides unpack ALU). Screen end-to-end on Inkling-2-Mini before claiming E2E gain.",
+    "target_b_spmd": "REJECT (0.578x / +73.11% slower due to uint32_t <-> int16_t[2] split/repack overhead)"
+  }
+}

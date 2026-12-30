@@ -248,6 +248,38 @@ class MuseKvLayout714ProtocolTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             server._parse_muse_global_fp4_env({"B70_MUSE_GLOBAL_KV_FP4": "1", "B70_MUSE_GLOBAL_KV_FP4_FMT": "fp8"})
 
+    def test_malformed_muse_env_ignored_for_non_muse_and_rejected_for_muse(self):
+        cap = "@@CAP g2=1 sampling=1 kv_layout=1"
+        bad_envs = [
+            {"B70_MUSE_GLOBAL_KV_FP4": "maybe"},
+            {"B70_MUSE_GLOBAL_KV_FP4": "1", "B70_MUSE_GLOBAL_KV_FP4_FMT": "fp8"},
+        ]
+        # Non-Muse workers (Qwen4, DeepSeek-V4.1) ignore inherited malformed Muse-only env vars.
+        for arch in ("qwen4exp", "deepseek41"):
+            ready = (
+                f"@@READY arch={arch} ctx=8192 kv=f16 kv_layout=f16 vocab=151936 eos=1 "
+                "tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=lossless"
+            )
+            for env_ov in bad_envs:
+                with self.subTest(arch=arch, env=env_ov):
+                    w = _spawn_mock_worker(cap, ready, kv="f16", mode="lossless", env_override=env_ov)
+                    try:
+                        self.assertTrue(w.ready)
+                        self.assertEqual(w.arch, arch)
+                        self.assertFalse(w._requested_muse_global_fp4)
+                    finally:
+                        _close_mock_worker(w)
+
+        # Confirmed Muse workers still fail closed on the exact same malformed env vars.
+        muse_ready = (
+            "@@READY arch=muse-glimmer ctx=8192 kv=q8_0 kv_layout=hybrid(39f16+13fp4) kv_scale=f16 "
+            "vocab=262144 eos=1 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=balanced"
+        )
+        for env_ov in bad_envs:
+            with self.subTest(arch="muse-glimmer", env=env_ov):
+                with self.assertRaises(ValueError):
+                    _spawn_mock_worker(cap, muse_ready, kv="q8_0", mode="balanced", env_override=env_ov)
+
 
 if __name__ == "__main__":
     unittest.main()

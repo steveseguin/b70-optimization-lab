@@ -35,6 +35,11 @@ def host_source():
     kv_start = src.index("static const char* engine_kv_name(const CliInklingEngine& eng)")
     kv_end = src.index("static bool serve_host_cache_active", kv_start)
     kv_probe = (
+        "#ifndef ARCANE_DYNAMIC_PACKS\n"
+        "namespace b70 {\n"
+        "std::vector<std::string> engine_card_bdfs(const std::vector<int>&) noexcept { return {}; }\n"
+        "}\n"
+        "#endif\n"
         "#ifdef ARCANE_DYNAMIC_PACKS\n"
         "struct TestInklingEngine {\n"
         "    bool q8_kv = false;\n"
@@ -75,6 +80,11 @@ def host_source():
     if (const char* ta = std::getenv("TEST_DETECTED_ARCH"); ta && *ta) {
         const std::string detected_arch(ta);
         """ + slot_setup + r"""const std::string cards_joined = "0";
+        std::string pci_cards_joined;
+        for (size_t i = 0; i < resolved_pci_bdfs.size(); ++i) {
+            if (i) pci_cards_joined += ",";
+            pci_cards_joined += resolved_pci_bdfs[i];
+        }
         """ + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + r"""    if (print_dispatch && is_inkling2_arch(detected_arch)) {
     """ + ink_dispatch + "}\n" + dispatch_check + r"""
     }

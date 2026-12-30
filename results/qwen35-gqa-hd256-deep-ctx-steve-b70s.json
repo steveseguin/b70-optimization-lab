@@ -1,0 +1,498 @@
+{
+  "wave": "b70-bugfix-qwen35-attn",
+  "track": "2",
+  "verdict": "PROMOTED_BALANCED_SPEED_ONLY_LOSSLESS_EXCLUDED",
+  "rollback_env": "B70_GQA_SPLITK_ESIMD=0 (latched once per process; set before first call or restart engine)",
+  "models": "opus=claude-opus-5-6(high,timeout-480s) kimi=k3.2-flash(high,track1-tests) astra=gpt-6.3-astra(high,ro-audit+reaudit+delta-check) carbon=gemini-4-pro(ro-audit+reaudit)",
+  "playbook": "updated(playbook/ANTI-PATTERNS.md:60 - GqaSplitKPartEsimd256SlmKernel small-SLM 4 KiB GQA-4 exception met with 0 spills/priv/tb)",
+  "host": "steve-b70s",
+  "device": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "pci_bdf": "0000:43:00.0",
+  "base_commit": "6e58d7a840",
+  "timestamp_utc": "2026-12-30T16:11:16Z",
+  "toolchain": {
+    "kernel": "7.0.0-56-generic",
+    "icpx": "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0 (2026.3.0.20261206)",
+    "ocloc": "26.44.40734.11"
+  },
+  "binary": {
+    "baseline_sha256": "8c617b8bf429471ab3836516c42ea202416563f0881a251dce929358b4104d80",
+    "kernel_bench_sha256": "2ef74d0fc7e9bed3714380e923b9a7e4423f2953c38e095cb4b90f7d919ede2e",
+    "new_sha256": "1ebecde662e70c16649cfdeece4c1413ac43689cbba1a002eda8db666359d5b1",
+    "rebuild_note": "Final 1-TU qwen35_tu.o rebuild (767s) added only hc_key() cross-mode prefix-cache isolation on top of 2ef74d0f... (1510s unified build); all kernel code and .ze_info sets identical.",
+    "zeinfo_baseline": {
+      "images": 73,
+      "kernels": 6523,
+      "spills": 19,
+      "private_kernels": 17,
+      "thread_buffer_kernels": 42
+    },
+    "zeinfo_new": {
+      "images": 73,
+      "kernels": 6527,
+      "spills": 19,
+      "private_kernels": 17,
+      "thread_buffer_kernels": 42
+    },
+    "spill_kernels_added": 0,
+    "spill_kernels_removed": 0,
+    "resource_kernels_added": 0,
+    "resource_kernels_removed": 0,
+    "build_seconds_unified": 1510,
+    "build_seconds_1tu_qwen35": 767
+  },
+  "fault_check": {
+    "command_pattern": "journalctl -k -b --no-pager | grep -cE 'Engine reset|GPU HANG|Page fault|fault'",
+    "case_sensitive": true,
+    "pre_faults": 113,
+    "post_faults": 113,
+    "diff": 0
+  },
+  "deferred_p2_notes": [
+    "arcane/include/kernels/attention/xe2_gqa_splitk.hpp:540-545 computes pointer arithmetic on k_f16/v_f16 before checking null inside detail::launch_gqa_splitk_hd (outer public wrapper launch_gqa_splitk_if_applicable already guards non-null + 16B alignment at line 634). Deferred to avoid triggering a full 8-TU rebuild."
+  ],
+  "kernel": {
+    "name": "GqaSplitKPartEsimd256SlmKernel",
+    "file": "arcane/include/kernels/attention/xe2_gqa_splitk.hpp",
+    "winner_sweep_tag": "E7_esimd_wg4_slm_sp32",
+    "slm_bytes": 4096,
+    "grf_size": 128,
+    "local_size": 4,
+    "n_splits": 32,
+    "extra_vram_bytes": 0,
+    "lossless_policy": "Strictly excluded (OpsDispatchPlan::splitk_esimd defaults false; esimd_hd256 defaults false; enabled only in qwen35_graph.hpp when quality_mode != QualityMode::Lossless && kernel_plan::gqa_splitk_esimd_enabled(); hc_key() includes uses_splitk_esimd so Balanced snapshots never restore into Lossless)",
+    "underflow_guard": "if (bt > 0.0f) around V accumulation (0-ULP match vs V0 on bt==0 with V=NaN/Inf)",
+    "eligibility": "!Q8_KV && HD==256 && esimd_hd256 && n_heads%4==0 && gqa_ratio%4==0 && 16B aligned (Q, part_o, k_f16, v_f16)",
+    "committed_gpu_test": {
+      "file": "arcane/tests/test_gqa_splitk_esimd256_gpu.cpp",
+      "result": "PASS",
+      "checks": 187,
+      "failures": 0,
+      "zeinfo": {
+        "sha256": "48b3107a2b569aa0e5efccf8772a3ccda82335d3694dd721d3f2e566c3c073d3",
+        "images": 3,
+        "kernels": 7,
+        "spills": 0,
+        "private_kernels": 0,
+        "thread_buffer_kernels": 0
+      }
+    },
+    "ci_mock_test": {
+      "file": "arcane/tests/test_minicpmo55_stage2_cpu.py",
+      "result": "OK",
+      "tests": 9
+    }
+  },
+  "live_qwen35_9b_cross_mode_cache_isolation_proof": {
+    "measured_on_sha256": "1ebecde662e70c16649cfdeece4c1413ac43689cbba1a002eda8db666359d5b1",
+    "prompt_tokens": 257,
+    "fed_bal": "@@FED 257 82 358.51 restored=0 eval=257 restore_ms=0.00",
+    "t_bal": [
+      82,
+      220,
+      197,
+      320
+    ],
+    "d_bal": "@@DONE 4 51.74",
+    "opt": "@@OK",
+    "fed_ll_after_bal": "@@FED 257 82 192.99 restored=0 eval=257 restore_ms=0.00",
+    "t_ll_after_bal": [
+      82,
+      220,
+      197,
+      320
+    ],
+    "d_ll_after_bal": "@@DONE 4 53.09",
+    "fed_ll_hit": "@@FED 257 82 4.26 restored=257 eval=0 restore_ms=4.25",
+    "t_ll_hit": [
+      82,
+      220,
+      197,
+      320
+    ],
+    "d_ll_hit": "@@DONE 4 52.48",
+    "fed_fresh": "@@FED 257 82 364.32 restored=0 eval=257 restore_ms=0.00",
+    "t_fresh": [
+      82,
+      220,
+      197,
+      320
+    ],
+    "d_fresh": "@@DONE 4 52.48",
+    "exact_vs_fresh": true,
+    "exact_hit_vs_fresh": true
+  },
+  "live_qwen35_9b_unprofiled_balanced_abba": {
+    "model_file": "Qwen3.5-9B-Q8_0.gguf",
+    "measured_on_sha256": "2ef74d0fc7e9bed3714380e923b9a7e4423f2953c38e095cb4b90f7d919ede2e",
+    "scope_note": "Unprofiled synthetic-context generation throughput (repeating token IDs 1000+(i%500); G2 48 emits 1 pending prefill token + 47 decode steps; timer excludes prefill).",
+    "flags": "--card 0 --kv f16 --mode balanced --slots 1 --serve",
+    "profiled": false,
+    "env_order": [
+      0,
+      1,
+      1,
+      0
+    ],
+    "gen_tokens": 48,
+    "decode_steps": 47,
+    "contexts": {
+      "4861": {
+        "ctx": 6912,
+        "ms_old": 17.475416666666668,
+        "ms_new": 16.960520833333334,
+        "speedup_ratio": 1.0303584918407331,
+        "ms_delta_pct": -2.9464008964974697,
+        "tok_s_old": 57.22324217352948,
+        "tok_s_new": 58.96045350415487,
+        "tok_s_gain_pct": 3.0358491840733137,
+        "decode_steps_per_s_old_47steps": 56.03109129491429,
+        "decode_steps_per_s_new_47steps": 57.73211072281831,
+        "exact_tok": true,
+        "sha16": "fbc1da63b81734df",
+        "arms": [
+          {
+            "esimd": 0,
+            "n_tok": 48,
+            "total_ms": 838.28,
+            "ms_per_tok": 17.464166666666667,
+            "tok_s": 57.260104022522306,
+            "done": "@@DONE 48 838.28",
+            "sha16": "fbc1da63b81734df"
+          },
+          {
+            "esimd": 1,
+            "n_tok": 48,
+            "total_ms": 813.92,
+            "ms_per_tok": 16.956666666666667,
+            "tok_s": 58.97385492431688,
+            "done": "@@DONE 48 813.92",
+            "sha16": "fbc1da63b81734df"
+          },
+          {
+            "esimd": 1,
+            "n_tok": 48,
+            "total_ms": 814.29,
+            "ms_per_tok": 16.964375,
+            "tok_s": 58.94705817337803,
+            "done": "@@DONE 48 814.29",
+            "sha16": "fbc1da63b81734df"
+          },
+          {
+            "esimd": 0,
+            "n_tok": 48,
+            "total_ms": 839.36,
+            "ms_per_tok": 17.486666666666668,
+            "tok_s": 57.186427754479595,
+            "done": "@@DONE 48 839.36",
+            "sha16": "fbc1da63b81734df"
+          }
+        ]
+      },
+      "16201": {
+        "ctx": 18432,
+        "ms_old": 19.727291666666666,
+        "ms_new": 17.934687500000003,
+        "speedup_ratio": 1.0999517926736477,
+        "ms_delta_pct": -9.086924839741883,
+        "tok_s_old": 50.69119557296892,
+        "tok_s_new": 55.75787144325765,
+        "tok_s_gain_pct": 9.995179267364795,
+        "decode_steps_per_s_old_47steps": 49.63512899853207,
+        "decode_steps_per_s_new_47steps": 54.59624912152312,
+        "exact_tok": true,
+        "sha16": "1599d212cdcd66c6",
+        "arms": [
+          {
+            "esimd": 0,
+            "n_tok": 48,
+            "total_ms": 946.59,
+            "ms_per_tok": 19.720625000000002,
+            "tok_s": 50.70833201280385,
+            "done": "@@DONE 48 946.59",
+            "sha16": "1599d212cdcd66c6"
+          },
+          {
+            "esimd": 1,
+            "n_tok": 48,
+            "total_ms": 861.51,
+            "ms_per_tok": 17.948125,
+            "tok_s": 55.716126336316464,
+            "done": "@@DONE 48 861.51",
+            "sha16": "1599d212cdcd66c6"
+          },
+          {
+            "esimd": 1,
+            "n_tok": 48,
+            "total_ms": 860.22,
+            "ms_per_tok": 17.92125,
+            "tok_s": 55.79967915184488,
+            "done": "@@DONE 48 860.22",
+            "sha16": "1599d212cdcd66c6"
+          },
+          {
+            "esimd": 0,
+            "n_tok": 48,
+            "total_ms": 947.23,
+            "ms_per_tok": 19.733958333333334,
+            "tok_s": 50.67407071144284,
+            "done": "@@DONE 48 947.23",
+            "sha16": "1599d212cdcd66c6"
+          }
+        ]
+      },
+      "32768": {
+        "ctx": 34816,
+        "ms_old": 23.126354166666665,
+        "ms_new": 19.465625,
+        "speedup_ratio": 1.1880612190292716,
+        "ms_delta_pct": -15.829253241927276,
+        "tok_s_old": 43.24071112952846,
+        "tok_s_new": 51.37261197624017,
+        "tok_s_gain_pct": 18.806121902927163,
+        "decode_steps_per_s_old_47steps": 42.33986298099661,
+        "decode_steps_per_s_new_47steps": 50.30234922673516,
+        "exact_tok": true,
+        "sha16": "20e6ef3756639d71",
+        "arms": [
+          {
+            "esimd": 0,
+            "n_tok": 48,
+            "total_ms": 1110.1,
+            "ms_per_tok": 23.12708333333333,
+            "tok_s": 43.23934780650392,
+            "done": "@@DONE 48 1110.10",
+            "sha16": "20e6ef3756639d71"
+          },
+          {
+            "esimd": 1,
+            "n_tok": 48,
+            "total_ms": 934.36,
+            "ms_per_tok": 19.465833333333332,
+            "tok_s": 51.37206216019521,
+            "done": "@@DONE 48 934.36",
+            "sha16": "20e6ef3756639d71"
+          },
+          {
+            "esimd": 1,
+            "n_tok": 48,
+            "total_ms": 934.34,
+            "ms_per_tok": 19.465416666666666,
+            "tok_s": 51.3731618040542,
+            "done": "@@DONE 48 934.34",
+            "sha16": "20e6ef3756639d71"
+          },
+          {
+            "esimd": 0,
+            "n_tok": 48,
+            "total_ms": 1110.03,
+            "ms_per_tok": 23.125625,
+            "tok_s": 43.24207453852598,
+            "done": "@@DONE 48 1110.03",
+            "sha16": "20e6ef3756639d71"
+          }
+        ]
+      },
+      "65536": {
+        "ctx": 67584,
+        "ms_old": 29.46635416666667,
+        "ms_new": 22.215208333333337,
+        "speedup_ratio": 1.3264045839468082,
+        "ms_delta_pct": -24.608221948055153,
+        "tok_s_old": 33.93701149262753,
+        "tok_s_new": 45.014207609276674,
+        "tok_s_gain_pct": 32.640458394680834,
+        "decode_steps_per_s_old_47steps": 33.229990419864464,
+        "decode_steps_per_s_new_47steps": 44.076411617416746,
+        "exact_tok": true,
+        "sha16": "2c80935e2ee152f4",
+        "arms": [
+          {
+            "esimd": 0,
+            "n_tok": 48,
+            "total_ms": 1414.34,
+            "ms_per_tok": 29.465416666666666,
+            "tok_s": 33.938091265183765,
+            "done": "@@DONE 48 1414.34",
+            "sha16": "2c80935e2ee152f4"
+          },
+          {
+            "esimd": 1,
+            "n_tok": 48,
+            "total_ms": 1066.25,
+            "ms_per_tok": 22.213541666666668,
+            "tok_s": 45.01758499413833,
+            "done": "@@DONE 48 1066.25",
+            "sha16": "2c80935e2ee152f4"
+          },
+          {
+            "esimd": 1,
+            "n_tok": 48,
+            "total_ms": 1066.41,
+            "ms_per_tok": 22.216875,
+            "tok_s": 45.01083073114468,
+            "done": "@@DONE 48 1066.41",
+            "sha16": "2c80935e2ee152f4"
+          },
+          {
+            "esimd": 0,
+            "n_tok": 48,
+            "total_ms": 1414.43,
+            "ms_per_tok": 29.467291666666668,
+            "tok_s": 33.935931788777104,
+            "done": "@@DONE 48 1414.43",
+            "sha16": "2c80935e2ee152f4"
+          }
+        ]
+      }
+    }
+  },
+  "live_qwen35_9b_lossless_inactive_check": {
+    "P": 4861,
+    "ctx": 6912,
+    "mode": "lossless",
+    "profiled": true,
+    "gen_tokens": 24,
+    "attn_e0_ms": 2.444,
+    "attn_e1_ms": 2.437,
+    "exact_tok": true,
+    "sha16": "afbd1f1f6c8dfd09"
+  },
+  "live_qwen35_9b_profiled_balanced_attribution": {
+    "mode": "balanced",
+    "profiled": true,
+    "gen_tokens": 24,
+    "contexts": {
+      "32768": {
+        "wall_old_ms": 24.562,
+        "wall_new_ms": 20.78,
+        "wall_ratio": 1.1820019249278153,
+        "attn_old_ms": 8.13,
+        "attn_new_ms": 4.286,
+        "attn_ratio": 1.8968735417638827,
+        "attn_delta_pct": -47.28167281672818,
+        "attn_pct_old": 33.1,
+        "attn_pct_new": 20.63,
+        "exact_tok": true,
+        "sha16": "e66243e0f6d6c258"
+      },
+      "65536": {
+        "wall_old_ms": 31.056,
+        "wall_new_ms": 23.606,
+        "wall_ratio": 1.3155977293908327,
+        "attn_old_ms": 14.701,
+        "attn_new_ms": 7.085,
+        "attn_ratio": 2.0749470712773466,
+        "attn_delta_pct": -51.80599959186449,
+        "attn_pct_old": 47.34,
+        "attn_pct_new": 30.01,
+        "exact_tok": true,
+        "sha16": "4128447afc6b5669"
+      }
+    }
+  },
+  "exact_v0_probe": {
+    "zeinfo": {
+      "sha256": "23fe2f7468b2d2e9085370cebd13e02ed89cea14871d71abd75fa92307730d47",
+      "images": 3,
+      "kernels": 6,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "finding": "ORDER0/1/2 still had diff_bits=615..1928 on random inputs and dropped 64K speed to 0.983x-1.012x (1.162-1.197 ms). E7_fast with if (bt > 0.0f) passed underflow bt==0 V=NaN/Inf 0-ULP (diff_bits=0) and showed max_abs=1.328e-02 on Astra adversarial finite cancellation, motivating Path B non-Lossless gating.",
+    "speed_64k_ms": {
+      "V0": 1.1764,
+      "ORDER0_1248": 1.1902,
+      "ORDER1_8421": 1.1622,
+      "ORDER2_seq": 1.1966,
+      "E7_fast_bt_guard": 0.6506
+    }
+  },
+  "standalone_sweeps": {
+    "sweep1_zeinfo": {
+      "sha256": "298b0183bdf561a0eccddbad643b0c60e9faf6e570ce6c0a4ef339bacc75590a",
+      "images": 3,
+      "kernels": 10,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "sweep1_parity": {
+      "result": "PASS",
+      "checks": 196,
+      "failures": 0
+    },
+    "sweep2_zeinfo": {
+      "sha256": "4922434468a133ebcaffda691f06577cd00c021ac02b9187226ed7d695570331",
+      "images": 3,
+      "kernels": 11,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "sweep2_parity": {
+      "result": "PASS",
+      "checks": 32,
+      "failures": 0,
+      "e7_fp64_rel_l2": 2.807e-07,
+      "e7_fp64_max_abs": 1.562e-08
+    },
+    "sweep2_means_ms": {
+      "V0_shipped_nsg8_sp32": {
+        "4861": 0.1408,
+        "16201": 0.3966,
+        "32768": 0.7616,
+        "65536": 1.3575
+      },
+      "V3a_esimd_wg1_sp32": {
+        "4861": 0.1104,
+        "16201": 0.276,
+        "32768": 0.5373,
+        "65536": 1.0585
+      },
+      "E1_esimd_wg4_sp32": {
+        "4861": 0.1089,
+        "16201": 0.2766,
+        "32768": 0.5395,
+        "65536": 1.0575
+      },
+      "E2_esimd_wg4_lsc_sp32": {
+        "4861": 0.0974,
+        "16201": 0.2578,
+        "32768": 0.5091,
+        "65536": 1.0062
+      },
+      "E3_esimd_wg4_u2_sp32": {
+        "4861": 0.0917,
+        "16201": 0.2703,
+        "32768": 0.5027,
+        "65536": 0.9875
+      },
+      "E4_esimd_wg4_sp64": {
+        "4861": 0.0819,
+        "16201": 0.1854,
+        "32768": 0.358,
+        "65536": 0.6816
+      },
+      "E5_esimd_wg4_lsc_sp64": {
+        "4861": 0.0824,
+        "16201": 0.1853,
+        "32768": 0.3657,
+        "65536": 0.7015
+      },
+      "E6_esimd_wg4_lsc_sp128": {
+        "4861": 0.0932,
+        "16201": 0.213,
+        "32768": 0.3645,
+        "65536": 0.6558
+      },
+      "E7_esimd_wg4_slm_sp32": {
+        "4861": 0.0701,
+        "16201": 0.1827,
+        "32768": 0.3394,
+        "65536": 0.6556
+      }
+    }
+  }
+}

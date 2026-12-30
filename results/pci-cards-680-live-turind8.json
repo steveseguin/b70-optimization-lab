@@ -1,0 +1,522 @@
+{
+  "binary_rebuilt": false,
+  "bonus_observations": {
+    "text_only_qwen35moe_tp2_accepted": {
+      "args": [
+        "--pci-cards",
+        "0000:03:00.0,0000:23:00.0"
+      ],
+      "elapsed_s": 10.777,
+      "note": "Initial negative probe assumed MiniCPM-o 5.5 was 1-card-only, but text-only qwen35moe genuinely supports TP=1/2/4 (only multimodal --vision/--audio/--tts is 1-card). Replaced with TP=3 on qwen35moe, which failed closed as expected.",
+      "rc": 0
+    }
+  },
+  "checks": {
+    "1x_sha_equal": true,
+    "all_negatives_fail_closed": true,
+    "all_positive_orders_exact": true,
+    "ep6_sha_equal": true,
+    "negative_count": 10,
+    "positive_count": 6,
+    "tp2_sha_equal": true
+  },
+  "date_utc": "2026-12-30T12:27:09Z",
+  "fault_gate": {
+    "clean": true,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "dmesg: read kernel buffer failed: Operation not permitted",
+    "journal_fault_count": 0,
+    "journal_ok": true,
+    "stderr_fault_count": 0,
+    "total_new_gpu_faults": 0
+  },
+  "gen_token_limit": 32,
+  "gpu": "6x Intel Arc Pro B70 32 GiB (cards 0..5, BMG-G31)",
+  "host": "turind8",
+  "issue": 680,
+  "negatives": [
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:ff:00.0"
+      ],
+      "elapsed_s": 0.276,
+      "first_error": "ERROR: --pci-cards: PCI address 0000:ff:00.0 is not among runtime-visible GPUs [0=0000:03:00.0, 1=0000:23:00.0, 2=0000:43:00.0, 3=0000:83:00.0, 4=0000:a3:00.0, 5=0000:e3:00.0]",
+      "name": "unknown_bdf",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:03:00.0,0000:03:00.0"
+      ],
+      "elapsed_s": 0.013,
+      "first_error": "ERROR: --pci-cards: PCI address 0000:03:00.0 is listed twice",
+      "name": "duplicate_bdf",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "03:00.0"
+      ],
+      "elapsed_s": 0.012,
+      "first_error": "ERROR: --pci-cards: '03:00.0' is not a full PCI domain:bus:device.function address (expected DDDD:BB:DD.F)",
+      "name": "malformed_short_bdf",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "not-a-bdf"
+      ],
+      "elapsed_s": 0.011,
+      "first_error": "ERROR: --pci-cards: 'not-a-bdf' is not a full PCI domain:bus:device.function address (expected DDDD:BB:DD.F)",
+      "name": "malformed_garbage_bdf",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        ""
+      ],
+      "elapsed_s": 0.013,
+      "first_error": "ERROR: --pci-cards: empty list",
+      "name": "empty_pci_cards",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:03:00.0",
+        "--card",
+        "0"
+      ],
+      "elapsed_s": 0.011,
+      "first_error": "ERROR: --pci-cards cannot be combined with --card",
+      "name": "conflict_with_card",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:03:00.0",
+        "--cards",
+        "0"
+      ],
+      "elapsed_s": 0.013,
+      "first_error": "ERROR: --pci-cards cannot be combined with --cards",
+      "name": "conflict_with_cards",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:03:00.0",
+        "--replica-cards",
+        "0"
+      ],
+      "elapsed_s": 0.01,
+      "first_error": "ERROR: --pci-cards cannot be combined with --replica-cards",
+      "name": "conflict_with_replica_cards",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:03:00.0,0000:23:00.0,0000:43:00.0"
+      ],
+      "elapsed_s": 0.306,
+      "first_error": "ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1, or one card with --slots 2..16 and no --draft",
+      "name": "wrong_card_count_tp3_muse",
+      "ok": true,
+      "rc": 2,
+      "stderr_fault_count": 0
+    },
+    {
+      "allocated_or_loaded": false,
+      "args": [
+        "--pci-cards",
+        "0000:03:00.0,0000:23:00.0,0000:43:00.0"
+      ],
+      "elapsed_s": null,
+      "first_error": "[b70_engine] FATAL: Qwen35Graph supports TP of 1, 2, or 4 (got 3)",
+      "name": "wrong_card_count_tp3_qwen35moe",
+      "ok": true,
+      "rc": 1,
+      "stderr_fault_count": 0
+    }
+  ],
+  "physical_bdfs": [
+    "0000:03:00.0",
+    "0000:23:00.0",
+    "0000:43:00.0",
+    "0000:83:00.0",
+    "0000:a3:00.0",
+    "0000:e3:00.0"
+  ],
+  "pinned_binary_sha256": "b56a8655fb9af6987d6558134357b3aab396cba8ce6c895b2a5f72d5e5657143",
+  "positives": {
+    "1x_card0": {
+      "arcane_bdfs_in_order": [
+        "0000:03:00.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=1 kv_layout=1 pci_bdfs=0000:03:00.0",
+      "fed_line": "@@FED 64 286 101.53 restored=0 eval=64 restore_ms=0.00",
+      "gen_ids": [
+        286,
+        7,
+        248046
+      ],
+      "gen_sha256": "58764c9738c62f541bcd42532e6ab52b112a2a7ab07bcf4ebab2f80a61891cad",
+      "load_s": 9.86,
+      "loaded_bdfs": [
+        "0000:03:00.0"
+      ],
+      "loaded_vram_gib": 19.92,
+      "mem_avail_before_mib": 3697.6,
+      "name": "1x_card0",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=qwen35moe ctx=2048 kv=f16 kv_layout=f16 vocab=248168 eos=248046 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=lossless",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": [
+        "0000:03:00.0"
+      ],
+      "stderr_fault_count": 0
+    },
+    "1x_card4": {
+      "arcane_bdfs_in_order": [
+        "0000:a3:00.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=1 kv_layout=1 pci_bdfs=0000:a3:00.0",
+      "fed_line": "@@FED 64 286 113.60 restored=0 eval=64 restore_ms=0.00",
+      "gen_ids": [
+        286,
+        7,
+        248046
+      ],
+      "gen_sha256": "58764c9738c62f541bcd42532e6ab52b112a2a7ab07bcf4ebab2f80a61891cad",
+      "load_s": 9.74,
+      "loaded_bdfs": [
+        "0000:a3:00.0"
+      ],
+      "loaded_vram_gib": 19.92,
+      "mem_avail_before_mib": 3578.9,
+      "name": "1x_card4",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=qwen35moe ctx=2048 kv=f16 kv_layout=f16 vocab=248168 eos=248046 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=lossless",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": [
+        "0000:a3:00.0"
+      ],
+      "stderr_fault_count": 0
+    },
+    "ep6_canonical": {
+      "arcane_bdfs_in_order": [
+        "0000:03:00.0",
+        "0000:23:00.0",
+        "0000:43:00.0",
+        "0000:83:00.0",
+        "0000:a3:00.0",
+        "0000:e3:00.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+      "fed_line": "@@FED 64 85 1361.00 restored=0 eval=64 restore_ms=0.00",
+      "gen_ids": [
+        85,
+        201,
+        1
+      ],
+      "gen_sha256": "195876427b93f809f1a41b61aa03a90d692d57817f8eac3a2cd5e93df857353a",
+      "load_s": 45.09,
+      "loaded_bdfs": [
+        "0000:03:00.0",
+        "0000:23:00.0",
+        "0000:43:00.0",
+        "0000:83:00.0",
+        "0000:a3:00.0",
+        "0000:e3:00.0"
+      ],
+      "loaded_vram_gib": 158.46,
+      "mem_avail_before_mib": 3542.4,
+      "name": "ep6_canonical",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=deepseek41 ctx=4096 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=lossless wire=f32",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": [
+        "0000:03:00.0",
+        "0000:23:00.0",
+        "0000:43:00.0",
+        "0000:83:00.0",
+        "0000:a3:00.0",
+        "0000:e3:00.0"
+      ],
+      "stderr_fault_count": 0
+    },
+    "ep6_rotated": {
+      "arcane_bdfs_in_order": [
+        "0000:23:00.0",
+        "0000:43:00.0",
+        "0000:83:00.0",
+        "0000:a3:00.0",
+        "0000:e3:00.0",
+        "0000:03:00.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=0 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0,0000:03:00.0",
+      "fed_line": "@@FED 64 85 2611.49 restored=0 eval=64 restore_ms=0.00",
+      "gen_ids": [
+        85,
+        201,
+        1
+      ],
+      "gen_sha256": "195876427b93f809f1a41b61aa03a90d692d57817f8eac3a2cd5e93df857353a",
+      "load_s": 43.74,
+      "loaded_bdfs": [
+        "0000:23:00.0",
+        "0000:43:00.0",
+        "0000:83:00.0",
+        "0000:a3:00.0",
+        "0000:e3:00.0",
+        "0000:03:00.0"
+      ],
+      "loaded_vram_gib": 158.46,
+      "mem_avail_before_mib": 5936.0,
+      "name": "ep6_rotated",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=deepseek41 ctx=4096 kv=f16 kv_layout=f16 vocab=129280 eos=1 tp=6 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 ep_p2p=auto mode=lossless wire=f32",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": [
+        "0000:23:00.0",
+        "0000:43:00.0",
+        "0000:83:00.0",
+        "0000:a3:00.0",
+        "0000:e3:00.0",
+        "0000:03:00.0"
+      ],
+      "stderr_fault_count": 0
+    },
+    "tp2_normal": {
+      "arcane_bdfs_in_order": [
+        "0000:23:00.0",
+        "0000:a3:00.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=0 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:23:00.0,0000:a3:00.0",
+      "fed_line": "@@FED 64 91 204.79 restored=0 eval=64 restore_ms=0.00",
+      "gen_ids": [
+        91,
+        220,
+        29,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26
+      ],
+      "gen_sha256": "f6cdde75f8a084fd6204e3ad079eec091c450427c17fe0a27a27203bcdf4e5a7",
+      "load_s": 8.61,
+      "loaded_bdfs": [
+        "0000:23:00.0",
+        "0000:a3:00.0"
+      ],
+      "loaded_vram_gib": 19.68,
+      "mem_avail_before_mib": 3732.7,
+      "name": "tp2_normal",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=muse-glimmer ctx=2048 kv=f16 kv_layout=f16 vocab=202048 eos=200001 tp=2 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=lossless wire=f32",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": [
+        "0000:23:00.0",
+        "0000:a3:00.0"
+      ],
+      "stderr_fault_count": 0
+    },
+    "tp2_reversed": {
+      "arcane_bdfs_in_order": [
+        "0000:a3:00.0",
+        "0000:23:00.0"
+      ],
+      "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=0 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=1 video=0 json_schema=0 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=0 tts=0 token2wav=0 duplex=0 kv_layout=1 pci_bdfs=0000:a3:00.0,0000:23:00.0",
+      "fed_line": "@@FED 64 91 134.46 restored=0 eval=64 restore_ms=0.00",
+      "gen_ids": [
+        91,
+        220,
+        29,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26,
+        28,
+        26
+      ],
+      "gen_sha256": "f6cdde75f8a084fd6204e3ad079eec091c450427c17fe0a27a27203bcdf4e5a7",
+      "load_s": 8.52,
+      "loaded_bdfs": [
+        "0000:a3:00.0",
+        "0000:23:00.0"
+      ],
+      "loaded_vram_gib": 19.68,
+      "mem_avail_before_mib": 3749.9,
+      "name": "tp2_reversed",
+      "order_exact_match": true,
+      "rc": 0,
+      "ready_line": "@@READY arch=muse-glimmer ctx=2048 kv=f16 kv_layout=f16 vocab=202048 eos=200001 tp=2 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 native_text_chat=muse-glimmer mode=lossless wire=f32",
+      "ready_pci_cards": null,
+      "ready_pci_ranks": null,
+      "requested_pci_cards": [
+        "0000:a3:00.0",
+        "0000:23:00.0"
+      ],
+      "stderr_fault_count": 0
+    }
+  },
+  "prompt_tokens": [
+    1017,
+    1396,
+    1775,
+    2154,
+    2533,
+    2912,
+    3291,
+    3670,
+    4049,
+    4428,
+    4807,
+    5186,
+    5565,
+    5944,
+    6323,
+    6702,
+    7081,
+    7460,
+    7839,
+    8218,
+    8597,
+    8976,
+    9355,
+    9734,
+    10113,
+    10492,
+    10871,
+    11250,
+    11629,
+    12008,
+    12387,
+    12766,
+    13145,
+    13524,
+    13903,
+    14282,
+    14661,
+    15040,
+    15419,
+    15798,
+    16177,
+    16556,
+    16935,
+    17314,
+    17693,
+    18072,
+    18451,
+    18830,
+    19209,
+    19588,
+    19967,
+    20346,
+    20725,
+    21104,
+    21483,
+    21862,
+    22241,
+    22620,
+    22999,
+    23378,
+    23757,
+    24136,
+    24515,
+    24894
+  ],
+  "verdict": "QUALIFIED_PASS",
+  "wave": "Wave-AH-live"
+}

@@ -1,0 +1,182 @@
+{
+  "issue": "#793",
+  "date_utc": "2026-12-30T15:05:52Z",
+  "host": "AI-5090 (Windows 11 Pro 25H2 26200.7840, Intel Core Ultra 7 265K, Xe-LPG 8086:7D67, driver 32.0.101.9261)",
+  "oneapi_device_selector": "level_zero:0",
+  "engine_path": "arcane/build/windows-xe-lpg/arcane.exe",
+  "engine_bytes": 23316480,
+  "engine_sha256": "642e07c3621993a1112c4955d206eb39f555441988e9ad5e9c764eb00d0eb3be",
+  "model_name": "gemma-4-E4B-it-Q8_0.gguf",
+  "model_bytes": 8192951456,
+  "model_sha256": "a2232a649523c36bf530f1dc3614eb8c800645c4227390381c8b05d4d6eee05a",
+  "slots": 1,
+  "ctx": 4096,
+  "faults_before": {
+    "app_arcane_crash": 0,
+    "whea": 2,
+    "display_warn_err": 0,
+    "tdr_4101": 0
+  },
+  "orphans_before": 0,
+  "startup_ready_ms": 4096.7,
+  "health_initial": {
+    "status": "ready",
+    "arch": "gemma4",
+    "total_slots": 1,
+    "capabilities": {
+      "g2": true,
+      "sampling": true,
+      "host_cache": true,
+      "vision": false,
+      "wide_mask": "0",
+      "slot_chunk": "0",
+      "wide_cache": "0",
+      "lookup": false,
+      "video": false,
+      "json_schema": false,
+      "prefix_ckpt": false,
+      "wide_cone": "0",
+      "cancel": true,
+      "wide_sampling": "0",
+      "fork_kv": false,
+      "park": "0",
+      "audio": "0",
+      "tts": "0",
+      "token2wav": "0",
+      "duplex": "0",
+      "kv_layout": true,
+      "pci_bdfs": "0000:00:02.0"
+    },
+    "client_capabilities": {
+      "chat": true,
+      "text_parts": true,
+      "sampling": true,
+      "thinking_control": false,
+      "vision": false,
+      "audio_input": false,
+      "json_schema": false,
+      "tts": false,
+      "audio_transcriptions": false,
+      "audio_live_input": false,
+      "realtime": false,
+      "stt_stream_ws": false
+    },
+    "error_counts": {
+      "http_400": 0,
+      "http_500": 0,
+      "http_502_503": 0,
+      "context_length_exceeded": 0,
+      "last_error": null,
+      "worker_resets": 0
+    }
+  },
+  "greedy": {
+    "http_status": 200,
+    "elapsed_ms": 1332.66,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 22,
+      "completion_tokens": 6,
+      "total_tokens": 28,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "content": "Two plus two equals four.",
+    "warning_header": null
+  },
+  "seeded_non_greedy": {
+    "params": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "seed": 42,
+      "max_tokens": 32
+    },
+    "repeat_1": {
+      "http_status": 200,
+      "elapsed_ms": 1919.87,
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 23,
+        "completion_tokens": 10,
+        "total_tokens": 33,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "content": "Crimson Beacon, Ares Spire, Dust Sentinel",
+      "warning_header": null
+    },
+    "repeat_2": {
+      "http_status": 200,
+      "elapsed_ms": 1398.52,
+      "finish_reason": "stop",
+      "usage": {
+        "prompt_tokens": 23,
+        "completion_tokens": 10,
+        "total_tokens": 33,
+        "prompt_tokens_details": {
+          "cached_tokens": 23
+        }
+      },
+      "content": "Crimson Beacon, Ares Spire, Dust Sentinel",
+      "warning_header": null
+    },
+    "exact_repeat_match": true,
+    "seed_99_control": {
+      "http_status": 200,
+      "elapsed_ms": 1548.06,
+      "content": "Crimson Beacon, Solitude Spire, Ares Lantern",
+      "differs_from_seed_42": true
+    }
+  },
+  "streaming_sse_seeded": {
+    "http_status": 200,
+    "content_type": "text/event-stream",
+    "chunk_count": 11,
+    "done_sentinel_seen": true,
+    "elapsed_ms": 1386.25,
+    "content": "Crimson Beacon, Ares Spire, Dust Sentinel",
+    "exact_match_with_nonstream_seeded": true,
+    "warning_header": null
+  },
+  "json_schema_unavailable_check": {
+    "http_status": 400,
+    "elapsed_ms": 14.32,
+    "body": {
+      "error": {
+        "message": "response_format is not supported by this model or engine (JSON constrained decoding requires json_schema=1)",
+        "type": "invalid_request_error",
+        "code": "unsupported_input"
+      }
+    }
+  },
+  "health_final": {
+    "status": "ready",
+    "worker_resets": 0,
+    "error_counts": {
+      "http_400": 1,
+      "http_500": 0,
+      "http_502_503": 0,
+      "context_length_exceeded": 0,
+      "last_error": "HTTP 400 request_error",
+      "worker_resets": 0
+    },
+    "worker_restarts": 0
+  },
+  "faults_after": {
+    "app_arcane_crash": 0,
+    "whea": 2,
+    "display_warn_err": 0,
+    "tdr_4101": 0
+  },
+  "new_gpu_faults": {
+    "app_arcane_crash": 0,
+    "whea": 0,
+    "display_warn_err": 0,
+    "tdr_4101": 0
+  },
+  "total_new_gpu_faults": 0,
+  "orphans_after": 0,
+  "pass": true
+}

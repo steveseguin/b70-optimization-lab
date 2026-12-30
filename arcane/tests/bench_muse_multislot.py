@@ -251,12 +251,25 @@ def journal_faults_since(cursor: str | None) -> tuple[int, list[str]]:
     return len(hits), hits
 
 
-def parse_kv_fields(text: str) -> dict[str, str]:
+def parse_kv_fields_strict(text: str) -> tuple[dict[str, str], list[str]]:
+    """Parse whitespace-delimited k=v tokens; record contradictory duplicate keys instead of last-wins."""
     out: dict[str, str] = {}
+    conflicts: list[str] = []
     for tok in text.split():
         if "=" in tok:
             k, v = tok.split("=", 1)
-            out[k] = v
+            if k in out:
+                if out[k] != v:
+                    conflicts.append(f"contradictory duplicate key {k!r}: {out[k]!r} vs {v!r}")
+            else:
+                out[k] = v
+    return out, conflicts
+
+
+def parse_kv_fields(text: str) -> dict[str, str]:
+    out, conflicts = parse_kv_fields_strict(text)
+    if conflicts:
+        raise ValueError("; ".join(conflicts))
     return out
 
 
@@ -280,6 +293,18 @@ def _to_int(val: Any) -> int | None:
         return None
 
 
+def _parse_strict_positive_int(val: str) -> int | None:
+    s = val.strip()
+    if not s or not s.isdigit():
+        return None
+    n = int(s)
+    return n if n > 0 else None
+
+
+def parse_bracket_fields_strict(raw: str) -> tuple[dict[str, str], list[str]]:
+    return parse_kv_fields_strict(raw.replace(",", " "))
+
+
 def parse_bracket_fields(raw: str) -> dict[str, str]:
     return parse_kv_fields(raw.replace(",", " "))
 
@@ -287,7 +312,11 @@ def parse_bracket_fields(raw: str) -> dict[str, str]:
 def parse_wide_stdout(lines: list[str]) -> dict[str, Any]:
     res: dict[str, Any] = {
         "ready_line": None,
+        "ready_count": 0,
+        "ready_conflicts": [],
         "cap_line": None,
+        "cap_count": 0,
+        "cap_conflicts": [],
         "ready": None,
         "cap": None,
         "wide_mask": None,
@@ -308,6 +337,8 @@ def parse_wide_stdout(lines: list[str]) -> dict[str, Any]:
         "decode_slots": None,
         "decode_ctx": None,
         "decode_mtp": None,
+        "decode_kv_conflicts": [],
+        "identity_malformed": [],
         "wide_decode_count": 0,
         "wide_decode_malformed": 0,
         "wide_parity_count": 0,
@@ -323,15 +354,37 @@ def parse_wide_stdout(lines: list[str]) -> dict[str, Any]:
         s = line.strip()
         if s.startswith("@@ERR"):
             res["engine_errors"].append(s)
-        elif s.startswith("@@READY") and res["ready_line"] is None:
-            res["ready_line"] = s
-            res["ready"] = parse_kv_fields(s[len("@@READY"):])
-        elif s.startswith("@@CAP") and res["cap_line"] is None:
-            res["cap_line"] = s
-            cap = parse_kv_fields(s[len("@@CAP"):])
-            res["cap"] = cap
-            res["wide_mask"] = _to_int(cap.get("wide_mask"))
-            res["slot_chunk"] = _to_int(cap.get("slot_chunk"))
+        elif s.startswith("@@READY"):
+            res["ready_count"] += 1
+            r_fields, r_conflicts = parse_kv_fields_strict(s[len("@@READY"):])
+            for c in r_conflicts:
+                res["ready_conflicts"].append(f"@@READY #{res['ready_count']}: {c}")
+            for int_field in ("slots", "ctx", "tp"):
+                if int_field in r_fields and _parse_strict_positive_int(r_fields[int_field]) is None:
+                    res["identity_malformed"].append(f"malformed READY {int_field}={r_fields[int_field]!r}")
+            if "kv" in r_fields and not normalize_kv(r_fields["kv"]):
+                res["identity_malformed"].append(f"malformed READY kv={r_fields['kv']!r}")
+            if res["ready_line"] is None:
+                res["ready_line"] = s
+                res["ready"] = r_fields
+            elif r_fields != res["ready"]:
+                res["ready_conflicts"].append(
+                    f"contradictory duplicate @@READY line #{res['ready_count']}: {s!r} != {res['ready_line']!r}"
+                )
+        elif s.startswith("@@CAP"):
+            res["cap_count"] += 1
+            cap, c_conflicts = parse_kv_fields_strict(s[len("@@CAP"):])
+            for c in c_conflicts:
+                res["cap_conflicts"].append(f"@@CAP #{res['cap_count']}: {c}")
+            if res["cap_line"] is None:
+                res["cap_line"] = s
+                res["cap"] = cap
+                res["wide_mask"] = _to_int(cap.get("wide_mask"))
+                res["slot_chunk"] = _to_int(cap.get("slot_chunk"))
+            elif cap != res["cap"]:
+                res["cap_conflicts"].append(
+                    f"contradictory duplicate @@CAP line #{res['cap_count']}: {s!r} != {res['cap_line']!r}"
+                )
         elif s.startswith("WIDE_PREFILL"):
             m = RE_WIDE_PREFILL.search(s)
             if m:
@@ -352,12 +405,23 @@ def parse_wide_stdout(lines: list[str]) -> dict[str, Any]:
                 res["agg_tok_s"] = float(m.group(5))
                 res["slot_tok_s"] = float(m.group(6))
                 res["ms_per_step"] = float(m.group(7))
-                br = parse_bracket_fields(m.group(8))
-                res["decode_kv"] = br.get("kv")
-                res["decode_tp"] = _to_int(br.get("tp"))
-                res["decode_slots"] = _to_int(br.get("slots"))
-                res["decode_ctx"] = _to_int(br.get("ctx"))
-                res["decode_mtp"] = _to_int(br.get("mtp"))
+                br, br_conflicts = parse_bracket_fields_strict(m.group(8))
+                for c in br_conflicts:
+                    res["decode_kv_conflicts"].append(f"WIDE_DECODE: {c}")
+                if "kv" in br:
+                    if not normalize_kv(br["kv"]):
+                        res["identity_malformed"].append(f"malformed WIDE_DECODE kv={br['kv']!r}")
+                    else:
+                        res["decode_kv"] = br["kv"]
+                for int_field, dest_key in (("tp", "decode_tp"), ("slots", "decode_slots"), ("ctx", "decode_ctx")):
+                    if int_field in br:
+                        parsed_int = _parse_strict_positive_int(br[int_field])
+                        if parsed_int is None:
+                            res["identity_malformed"].append(f"malformed WIDE_DECODE {int_field}={br[int_field]!r}")
+                        else:
+                            res[dest_key] = parsed_int
+                if "mtp" in br:
+                    res["decode_mtp"] = _to_int(br["mtp"])
             else:
                 res["wide_decode_malformed"] += 1
         elif s.startswith("WIDE_PARITY ") or s.startswith("WIDE_PARITY  "):
@@ -431,6 +495,14 @@ def parse_stderr_meta(text: str) -> dict[str, Any]:
     arch = loaded_ctx = loaded_slots = loaded_kv = None
     load_s = None
     loaded_tp = None
+    loaded_malformed: list[str] = []
+    loaded_lines = [ln for ln in text.splitlines() if "[b70_engine] Loaded " in ln]
+    if loaded_lines:
+        last_loaded_line = loaded_lines[-1]
+        for key, pat in (("ctx", r"\bctx=([^\s|)]+)"), ("slots", r"\bslots=([^\s|)]+)"), ("TP", r"[\(,\s]TP=([^\s|)]+)")):
+            mm = re.search(pat, last_loaded_line)
+            if mm and _parse_strict_positive_int(mm.group(1)) is None:
+                loaded_malformed.append(f"malformed Loaded {key}={mm.group(1)!r}")
     if loaded_m:
         last = loaded_m[-1]
         arch, loaded_ctx, loaded_slots, loaded_kv = last[0], int(last[1]), int(last[2]), last[3]
@@ -438,14 +510,14 @@ def parse_stderr_meta(text: str) -> dict[str, Any]:
             vram_vals.append(float(last[4]))
         load_s = float(last[5])
         loaded_region = text[text.rfind("Loaded "):]
-        m_tp = re.search(r"\(TP=(\d+)\)", loaded_region)
+        m_tp = re.search(r"[\(,\s]TP=(\d+)\b", loaded_region)
         loaded_tp = int(m_tp.group(1)) if m_tp else None
     elif "Loaded " in text:
         loaded_region = text[text.rfind("Loaded "):]
         m = re.search(r"\(arch=([^,\s)]+)", loaded_region)
         if m:
             arch = m.group(1)
-        m_tp = re.search(r"\(TP=(\d+)\)", loaded_region)
+        m_tp = re.search(r"[\(,\s]TP=(\d+)\b", loaded_region)
         loaded_tp = int(m_tp.group(1)) if m_tp else None
     oom_lines = [ln for ln in text.splitlines() if RE_OOM.search(ln)]
     return {
@@ -454,6 +526,7 @@ def parse_stderr_meta(text: str) -> dict[str, Any]:
         "loaded_slots": loaded_slots,
         "loaded_kv": loaded_kv,
         "loaded_tp": loaded_tp,
+        "loaded_malformed": loaded_malformed,
         "vram_gib": max(vram_vals) if vram_vals else None,
         "load_s": load_s if load_s is not None else load_total_s,
         "load_phases": load_phases,
@@ -640,6 +713,7 @@ def run_wide_arm(
             journal_checked = False
             journal_error = str(exc)
 
+    requested_tp = len([c for c in str(args.cards).split(",") if c.strip()]) or 1
     return evaluate_wide_arm(
         stdout_lines=stdout_lines,
         stderr_text=stderr_text,
@@ -652,6 +726,7 @@ def run_wide_arm(
         wide_bench=wide_bench,
         ctx=ctx,
         gen_tokens=gen_tokens,
+        expected_tp=requested_tp,
         rc=rc,
         timed_out=timed_out,
         run_error=run_error,
@@ -688,6 +763,7 @@ def evaluate_wide_arm(
     wide_bench: int,
     ctx: int,
     gen_tokens: int,
+    expected_tp: int = 1,
     rc: int | None,
     timed_out: bool,
     run_error: str | None,
@@ -709,17 +785,40 @@ def evaluate_wide_arm(
     meta = parse_stderr_meta(stderr_text)
     ready = parsed["ready"] or {}
 
-    observed_slots = _to_int(ready.get("slots"))
-    if observed_slots is None:
-        observed_slots = parsed["decode_slots"] if parsed["decode_slots"] is not None else meta["loaded_slots"]
-    observed_ctx = _to_int(ready.get("ctx"))
-    if observed_ctx is None:
-        observed_ctx = parsed["decode_ctx"] if parsed["decode_ctx"] is not None else meta["loaded_ctx"]
-    observed_kv = ready.get("kv") or parsed["decode_kv"] or meta["loaded_kv"]
-    observed_tp = _to_int(ready.get("tp")) if ready.get("tp") is not None else meta["loaded_tp"]
+    ready_slots = _parse_strict_positive_int(ready["slots"]) if "slots" in ready else None
+    ready_ctx = _parse_strict_positive_int(ready["ctx"]) if "ctx" in ready else None
+    ready_kv = normalize_kv(ready["kv"]) if ready.get("kv") else None
+    ready_tp = _parse_strict_positive_int(ready["tp"]) if "tp" in ready else None
+    decode_kv = normalize_kv(parsed["decode_kv"]) if parsed["decode_kv"] else None
+    loaded_kv = normalize_kv(meta["loaded_kv"]) if meta["loaded_kv"] else None
+
+    observed_slots = ready_slots if ready_slots is not None else (
+        parsed["decode_slots"] if parsed["decode_slots"] is not None else meta["loaded_slots"]
+    )
+    observed_ctx = ready_ctx if ready_ctx is not None else (
+        parsed["decode_ctx"] if parsed["decode_ctx"] is not None else meta["loaded_ctx"]
+    )
+    observed_kv = ready_kv or decode_kv or loaded_kv
+    observed_tp = ready_tp if ready_tp is not None else (
+        parsed["decode_tp"] if parsed["decode_tp"] is not None else meta["loaded_tp"]
+    )
 
     require_exact = (mode == "lossless" and wide_bench in EXACT_PARITY_SLOTS)
     failures: list[str] = []
+
+    def _check_identity_field(field: str, sources: list[tuple[str, Any]], expected: Any) -> None:
+        present = [(src, val) for src, val in sources if val is not None]
+        if not present:
+            failures.append(f"missing observed {field} (requested {expected})")
+            return
+        distinct = {val for _, val in present}
+        if len(distinct) > 1:
+            detail = ", ".join(f"{src}={val}" for src, val in present)
+            failures.append(f"conflicting observed {field} across sources: {detail} (requested {expected})")
+        for src, val in present:
+            if val != expected:
+                failures.append(f"observed {field} from {src}={val} != requested {expected}")
+
     if timed_out:
         failures.append(f"timed out after {timeout_s}s")
     if run_error and run_error not in failures:
@@ -728,6 +827,16 @@ def evaluate_wide_arm(
         failures.append(f"nonzero returncode {rc}" + (" (timeout wrapper)" if rc == 124 else ""))
     if parsed["engine_errors"]:
         failures.append(f"engine @@ERR lines: {parsed['engine_errors'][:3]}")
+    if parsed["ready_conflicts"]:
+        failures.extend(parsed["ready_conflicts"])
+    if parsed["cap_conflicts"]:
+        failures.extend(parsed["cap_conflicts"])
+    if parsed["decode_kv_conflicts"]:
+        failures.extend(parsed["decode_kv_conflicts"])
+    if parsed["identity_malformed"]:
+        failures.extend(parsed["identity_malformed"])
+    if meta["loaded_malformed"]:
+        failures.extend(meta["loaded_malformed"])
     if meta["oom_detected"]:
         failures.append(f"OOM / VRAM-budget lines: {meta['oom_lines'][:2]}")
     if parsed["wide_decode_malformed"] > 0:
@@ -740,18 +849,26 @@ def evaluate_wide_arm(
         failures.append(f"malformed WIDE_PARITY lines={parsed['wide_parity_malformed']}")
     if parsed["wide_parity_count"] > 1:
         failures.append(f"duplicate/contradictory WIDE_PARITY summary lines={parsed['wide_parity_count']}")
-    if observed_slots is None:
-        failures.append(f"missing observed slots (requested {slots})")
-    elif observed_slots != slots:
-        failures.append(f"observed slots={observed_slots} != requested {slots}")
-    if observed_ctx is None:
-        failures.append(f"missing observed ctx (requested {ctx})")
-    elif observed_ctx != ctx:
-        failures.append(f"observed ctx={observed_ctx} != requested {ctx}")
-    if observed_kv is None:
-        failures.append(f"missing observed kv (requested {kv_effective})")
-    elif normalize_kv(observed_kv) != kv_effective:
-        failures.append(f"observed kv={observed_kv} != requested {kv_effective}")
+    _check_identity_field(
+        "slots",
+        [("READY", ready_slots), ("WIDE_DECODE", parsed["decode_slots"]), ("Loaded", meta["loaded_slots"])],
+        slots,
+    )
+    _check_identity_field(
+        "ctx",
+        [("READY", ready_ctx), ("WIDE_DECODE", parsed["decode_ctx"]), ("Loaded", meta["loaded_ctx"])],
+        ctx,
+    )
+    _check_identity_field(
+        "kv",
+        [("READY", ready_kv), ("WIDE_DECODE", decode_kv), ("Loaded", loaded_kv)],
+        kv_effective,
+    )
+    _check_identity_field(
+        "tp",
+        [("READY", ready_tp), ("WIDE_DECODE", parsed["decode_tp"]), ("Loaded", meta["loaded_tp"])],
+        expected_tp,
+    )
     if parsed["batch_size"] is None:
         failures.append(f"missing WIDE_DECODE B (requested {wide_bench})")
     elif parsed["batch_size"] != wide_bench:
@@ -929,13 +1046,14 @@ def evaluate_s1_arm(
     meta = parse_stderr_meta(stderr_text)
     ready = parsed["ready"] or {}
 
-    observed_slots = _to_int(ready.get("slots"))
-    if observed_slots is None:
-        observed_slots = meta["loaded_slots"]
-    observed_ctx = _to_int(ready.get("ctx"))
-    if observed_ctx is None:
-        observed_ctx = meta["loaded_ctx"]
-    observed_kv = ready.get("kv") or meta["loaded_kv"]
+    ready_slots = _parse_strict_positive_int(ready["slots"]) if "slots" in ready else None
+    ready_ctx = _parse_strict_positive_int(ready["ctx"]) if "ctx" in ready else None
+    ready_kv = normalize_kv(ready["kv"]) if ready.get("kv") else None
+    loaded_kv = normalize_kv(meta["loaded_kv"]) if meta["loaded_kv"] else None
+
+    observed_slots = ready_slots if ready_slots is not None else meta["loaded_slots"]
+    observed_ctx = ready_ctx if ready_ctx is not None else meta["loaded_ctx"]
+    observed_kv = ready_kv or loaded_kv
 
     decode_steps = dec_toks - 1 if dec_toks > 0 else 0
     agg_tps = (decode_steps * 1000.0 / decode_ms) if (decode_ms and decode_ms > 0 and decode_steps > 0) else None
@@ -950,8 +1068,22 @@ def evaluate_s1_arm(
         failures.append(f"nonzero returncode {rc}")
     if parsed["engine_errors"]:
         failures.append(f"engine @@ERR lines: {parsed['engine_errors'][:3]}")
+    if parsed["ready_conflicts"]:
+        failures.extend(parsed["ready_conflicts"])
+    if parsed["cap_conflicts"]:
+        failures.extend(parsed["cap_conflicts"])
+    if parsed["identity_malformed"]:
+        failures.extend(parsed["identity_malformed"])
+    if meta["loaded_malformed"]:
+        failures.extend(meta["loaded_malformed"])
     if meta["oom_detected"]:
         failures.append(f"OOM / VRAM-budget lines: {meta['oom_lines'][:2]}")
+    if ready_slots is not None and meta["loaded_slots"] is not None and ready_slots != meta["loaded_slots"]:
+        failures.append(f"conflicting observed slots across READY={ready_slots} and Loaded={meta['loaded_slots']}")
+    if ready_ctx is not None and meta["loaded_ctx"] is not None and ready_ctx != meta["loaded_ctx"]:
+        failures.append(f"conflicting observed ctx across READY={ready_ctx} and Loaded={meta['loaded_ctx']}")
+    if ready_kv is not None and loaded_kv is not None and ready_kv != loaded_kv:
+        failures.append(f"conflicting observed kv across READY={ready_kv} and Loaded={loaded_kv}")
     if observed_slots is None:
         failures.append("missing observed slots (expected 1)")
     elif observed_slots != 1:
@@ -1998,7 +2130,8 @@ def run_self_test() -> int:
             print(f"SELF_TEST_FAIL: {msg}", flush=True)
 
     def _wide_stdout(
-        *, b: int, slots: int, gen: int, ctx: int = 8192, kv: str = "f16", prompt_len: int = 4,
+        *, b: int, slots: int, gen: int, ctx: int = 8192, kv: str = "f16", tp: int = 1, prompt_len: int = 4,
+        decode_slots: int | None = None, decode_ctx: int | None = None, decode_kv: str | None = None, decode_tp: int | None = None,
         parity_slots_end: int | None = None, parity_steps: int | None = None, parity_gen_steps: int | None = None,
         matched: int | None = None, total: int | None = None, exact_slots: int | None = None,
         expected_slots: int | None = None, parity_status: str = "EXACT PASS",
@@ -2011,11 +2144,15 @@ def run_self_test() -> int:
             ready_parts.append(f"ctx={ctx}")
         if not omit_ready_kv:
             ready_parts.append(f"kv={kv}")
-        ready_parts.append(f"slots={slots} tp=1")
-        br_parts = [f"tp=1 slots={slots} mtp=0"]
+        ready_parts.append(f"slots={slots} tp={tp}")
+        d_slots = slots if decode_slots is None else decode_slots
+        d_ctx = ctx if decode_ctx is None else decode_ctx
+        d_kv = kv if decode_kv is None else decode_kv
+        d_tp = tp if decode_tp is None else decode_tp
+        br_parts = [f"tp={d_tp} slots={d_slots} mtp=0"]
         if not omit_decode_ctx_kv:
-            br_parts.insert(0, f"kv={kv}")
-            br_parts.append(f"ctx={ctx}")
+            br_parts.insert(0, f"kv={d_kv}")
+            br_parts.append(f"ctx={d_ctx}")
         dec_gen = gen if gen_reported_override is None else gen_reported_override
         dec_toks = (b * gen) if decode_tokens_override is None else decode_tokens_override
         lines = [
@@ -2040,10 +2177,10 @@ def run_self_test() -> int:
             lines.extend(extra_lines)
         return lines
 
-    def _stderr(ctx: int = 8192, slots: int = 8, kv: str = "f16", vram: float = 20.5, *, omit_loaded: bool = False, oom: bool = False) -> str:
+    def _stderr(ctx: int = 8192, slots: int = 8, kv: str = "f16", vram: float = 20.5, *, tp: int = 1, omit_loaded: bool = False, oom: bool = False) -> str:
         lines: list[str] = []
         if not omit_loaded:
-            lines.append(f"[b70_engine] Loaded Muse (arch=muse-glimmer, TP=1) | ctx={ctx} slots={slots} kv={kv} | VRAM={vram:.2f} GiB | 4.20s")
+            lines.append(f"[b70_engine] Loaded Muse (arch=muse-glimmer, TP={tp}) | ctx={ctx} slots={slots} kv={kv} | VRAM={vram:.2f} GiB | 4.20s")
             lines.append("load phases: mmap=0.10s upload=4.10s total=4.20s")
         else:
             lines.append(f"VRAM={vram:.2f} GiB")
@@ -2052,12 +2189,12 @@ def run_self_test() -> int:
         return "\n".join(lines) + "\n"
 
     def _eval_w(stdout_lines: list[str], stderr_text: str, *, mode: str = "lossless", kv: str = "f16",
-                slots: int = 8, b: int = 8, ctx: int = 8192, gen: int = 64, rc: int = 0,
+                slots: int = 8, b: int = 8, ctx: int = 8192, gen: int = 64, expected_tp: int = 1, rc: int = 0,
                 journal_checked: bool = True, new_faults: int = 0, label: str = "syn") -> dict[str, Any]:
         return evaluate_wide_arm(
             stdout_lines=stdout_lines, stderr_text=stderr_text, label=label, mode=mode,
             kv_requested=kv, kv_effective=("f16" if mode == "lossless" else kv), kv_override_note=None,
-            slots=slots, wide_bench=b, ctx=ctx, gen_tokens=gen, rc=rc, timed_out=False,
+            slots=slots, wide_bench=b, ctx=ctx, gen_tokens=gen, expected_tp=expected_tp, rc=rc, timed_out=False,
             run_error=None, gpu_fault_abort=False, wall_s=5.0,
             journal_checked=journal_checked, journal_error=(None if journal_checked else "journalctl denied"),
             new_faults=new_faults, fault_lines=(["xe Fault response"] if new_faults else []),
@@ -2139,6 +2276,133 @@ def run_self_test() -> int:
        "missing observed ctx/kv on wide arm rejected")
     mismatch_ctx_kv = _eval_w(_wide_stdout(b=8, slots=8, gen=64, ctx=4096, kv="q8_0"), _stderr(ctx=4096, slots=8, kv="q8_0"))
     ck(not mismatch_ctx_kv["pass"], "mismatched observed ctx/kv on wide arm rejected")
+
+    # 7b. #711 conflicting-source identity checks: READY vs WIDE_DECODE vs Loaded MUST mutually agree and match requested tp!
+    conflict_slots = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, decode_slots=4),
+        _stderr(slots=8),
+    )
+    ck(not conflict_slots["pass"] and any("conflicting observed slots" in f for f in conflict_slots["failures"]),
+       "conflicting slots between READY (8) and WIDE_DECODE (4) rejected")
+    conflict_ctx = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, ctx=131072, kv="q8_0", decode_ctx=4096, include_parity=False),
+        _stderr(ctx=131072, slots=8, kv="q8_0"),
+        mode="balanced", kv="q8_0", ctx=131072,
+    )
+    ck(not conflict_ctx["pass"] and any("conflicting observed ctx" in f for f in conflict_ctx["failures"]),
+       "conflicting ctx between READY (131072) and WIDE_DECODE (4096) rejected")
+    conflict_kv = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, ctx=131072, kv="q8_0", decode_kv="f16", include_parity=False),
+        _stderr(ctx=131072, slots=8, kv="q8_0"),
+        mode="balanced", kv="q8_0", ctx=131072,
+    )
+    ck(not conflict_kv["pass"] and any("conflicting observed kv" in f for f in conflict_kv["failures"]),
+       "conflicting kv between READY (q8_0) and WIDE_DECODE (f16) rejected")
+    conflict_tp = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, tp=1, decode_tp=2),
+        _stderr(slots=8, tp=1),
+        expected_tp=1,
+    )
+    ck(not conflict_tp["pass"] and any("conflicting observed tp" in f for f in conflict_tp["failures"]),
+       "conflicting tp between READY (1) and WIDE_DECODE (2) rejected")
+    conflict_all3 = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, ctx=131072, kv="q8_0", decode_slots=4, decode_ctx=4096, decode_kv="f16", include_parity=False),
+        _stderr(ctx=131072, slots=8, kv="q8_0"),
+        mode="balanced", kv="q8_0", ctx=131072,
+    )
+    ck(not conflict_all3["pass"]
+       and any("conflicting observed slots" in f for f in conflict_all3["failures"])
+       and any("conflicting observed ctx" in f for f in conflict_all3["failures"])
+       and any("conflicting observed kv" in f for f in conflict_all3["failures"]),
+       "combined READY (slots=8 ctx=131072 kv=q8_0) vs WIDE_DECODE (slots=4 ctx=4096 kv=f16) conflict rejected")
+    wrong_tp = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, tp=2),
+        _stderr(slots=8, tp=2),
+        expected_tp=1,
+    )
+    ck(not wrong_tp["pass"] and any("observed tp" in f and "!= requested 1" in f for f in wrong_tp["failures"]),
+       "agreed observed tp=2 != requested tp=1 rejected")
+    ok_tp2 = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, tp=2),
+        _stderr(slots=8, tp=2),
+        expected_tp=2,
+    )
+    ck(ok_tp2["pass"] and ok_tp2["observed_tp"] == 2,
+       "agreed observed tp=2 == requested tp=2 passes")
+    conflict_loaded = _eval_w(
+        _wide_stdout(b=8, slots=8, gen=64, ctx=8192, kv="f16", tp=1),
+        _stderr(ctx=4096, slots=8, kv="f16", tp=1),
+        expected_tp=1,
+    )
+    ck(not conflict_loaded["pass"] and any("conflicting observed ctx" in f for f in conflict_loaded["failures"]),
+       "conflicting ctx between stderr Loaded (4096) and READY/WIDE_DECODE (8192) rejected")
+
+    # 7c. #711 strict parser hardening:
+    #     (a) multiple contradictory @@READY lines rejected (not first-wins);
+    #     (b) contradictory duplicate keys inside @@READY or WIDE_DECODE [...] rejected (not last-wins);
+    #     (c) present-but-malformed slots=bad, ctx=bad, tp=bad rejected even when READY/Loaded are valid;
+    #     (d) genuinely absent old-banner WIDE_DECODE fields still fall back cleanly to READY/Loaded.
+    dup_ready = _eval_w(
+        _wide_stdout(
+            b=8, slots=8, gen=64,
+            extra_lines=["@@READY arch=muse-glimmer ctx=4096 kv=q8_0 slots=4 tp=2"],
+        ),
+        _stderr(slots=8),
+    )
+    ck(not dup_ready["pass"] and any("contradictory duplicate @@READY" in f for f in dup_ready["failures"]),
+       "multiple contradictory @@READY lines rejected instead of first-wins")
+
+    dup_kv_ready_lines = _wide_stdout(b=8, slots=8, gen=64)
+    dup_kv_ready_lines[0] = "@@READY arch=muse-glimmer ctx=8192 kv=f16 slots=4 slots=8 tp=1"
+    dup_kv_ready = _eval_w(dup_kv_ready_lines, _stderr(slots=8))
+    ck(not dup_kv_ready["pass"] and any("contradictory duplicate key 'slots'" in f for f in dup_kv_ready["failures"]),
+       "contradictory duplicate key in @@READY rejected instead of last-wins")
+
+    dup_kv_dec_lines = _wide_stdout(b=8, slots=8, gen=64)
+    dup_kv_dec_lines[3] = dup_kv_dec_lines[3].replace("ctx=8192", "ctx=4096 ctx=8192")
+    dup_kv_dec = _eval_w(dup_kv_dec_lines, _stderr(slots=8))
+    ck(not dup_kv_dec["pass"] and any("contradictory duplicate key 'ctx'" in f for f in dup_kv_dec["failures"]),
+       "contradictory duplicate key in WIDE_DECODE bracket rejected instead of last-wins")
+
+    kv_direct_rejected = False
+    try:
+        parse_kv_fields("slots=4 slots=8")
+    except ValueError:
+        kv_direct_rejected = True
+    ck(kv_direct_rejected, "parse_kv_fields directly raises ValueError on contradictory duplicate keys")
+
+    malformed_dec_lines = _wide_stdout(b=8, slots=8, gen=64)
+    malformed_dec_lines[3] = (
+        "WIDE_DECODE B=8 gen=64 (512 tok) in 1000.0 ms | 512.00 agg tok/s | 64.00 tok/s/slot | "
+        "15.62 ms/step [kv=f16 tp=bad slots=bad ctx=bad mtp=0]"
+    )
+    malformed_dec = _eval_w(malformed_dec_lines, _stderr(slots=8))
+    ck(not malformed_dec["pass"]
+       and any("malformed WIDE_DECODE tp='bad'" in f for f in malformed_dec["failures"])
+       and any("malformed WIDE_DECODE slots='bad'" in f for f in malformed_dec["failures"])
+       and any("malformed WIDE_DECODE ctx='bad'" in f for f in malformed_dec["failures"]),
+       "present-but-malformed slots=bad, ctx=bad, tp=bad in WIDE_DECODE rejected even when READY/Loaded are valid")
+
+    malformed_ready_lines = _wide_stdout(b=8, slots=8, gen=64)
+    malformed_ready_lines[0] = "@@READY arch=muse-glimmer ctx=bad kv=f16 slots=bad tp=bad"
+    malformed_ready = _eval_w(malformed_ready_lines, _stderr(slots=8))
+    ck(not malformed_ready["pass"]
+       and any("malformed READY ctx='bad'" in f for f in malformed_ready["failures"])
+       and any("malformed READY slots='bad'" in f for f in malformed_ready["failures"])
+       and any("malformed READY tp='bad'" in f for f in malformed_ready["failures"]),
+       "present-but-malformed slots=bad, ctx=bad, tp=bad in @@READY rejected")
+
+    # Genuinely absent old-banner WIDE_DECODE fields (e.g. legacy [kv=f16 mtp=0] omitting slots/ctx/tp)
+    # MUST still fall back cleanly to valid READY and stderr Loaded!
+    old_banner_lines = _wide_stdout(b=8, slots=8, gen=64)
+    old_banner_lines[3] = (
+        "WIDE_DECODE B=8 gen=64 (512 tok) in 1000.0 ms | 512.00 agg tok/s | 64.00 tok/s/slot | "
+        "15.62 ms/step [kv=f16 mtp=0]"
+    )
+    old_banner_ok = _eval_w(old_banner_lines, _stderr(slots=8))
+    ck(old_banner_ok["pass"] and old_banner_ok["observed_slots"] == 8 and old_banner_ok["observed_ctx"] == 8192
+       and old_banner_ok["observed_tp"] == 1,
+       "genuinely absent old-banner WIDE_DECODE slots/ctx/tp still fall back cleanly to READY/Loaded")
 
     # 8. Hybrid 128K allocated-capacity vs full-history labeling + missing/mismatched ctx/kv.
     hyb_raw = _eval_w(

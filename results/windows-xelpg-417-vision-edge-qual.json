@@ -1,0 +1,615 @@
+{
+  "issue": 417,
+  "wave": "BA",
+  "start_utc": "2026-12-30T11:18:23.744699+00:00",
+  "end_utc": "2026-12-30T11:18:47.940736+00:00",
+  "host": {
+    "name": "AI-5090",
+    "cpu": "Intel Core Ultra 7 265K",
+    "os": "Windows 11 Pro 25H2 (10.0.26200)",
+    "gpu": "Intel(R) Graphics Xe-LPG (8086:7d67, 64 CUs, driver 32.0.101.9261)"
+  },
+  "artifacts": {
+    "worker": {
+      "path": "arcane/build/windows-xe-lpg/arcane.exe",
+      "bytes": 23171072,
+      "sha256": "ca59393fd850b8033c2329f5d319553a4554e49e2ba132014257026c18e6d3dc"
+    },
+    "model": {
+      "file": "LFM2-VL-1.6B-Q8_0.gguf",
+      "bytes": 1246252448,
+      "sha256": "4c3b66c0a6bf25d5ef876edf118a96deebc15de04d58f4e280cdcfda708b7932"
+    },
+    "mmproj_match": {
+      "file": "mmproj-LFM2-VL-1.6B-F16.gguf",
+      "bytes": 830339008,
+      "sha256": "b637bfa6060be2bc7503ec23ba48b407843d08c2ca83f52be206ea8563ccbae2"
+    },
+    "mmproj_mismatch": {
+      "file": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+      "bytes": 1664293760,
+      "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
+    }
+  },
+  "synthetic_fixtures": {
+    "red_256x192": {
+      "bytes": 592,
+      "sha256": "1871458a84f7f3db14cc891f40c045e67b181ce30dcb4f8abf95af66ee256d3e",
+      "rgb": [
+        220,
+        20,
+        20
+      ]
+    },
+    "blue_256x192": {
+      "bytes": 594,
+      "sha256": "17061bed56c0cc993bfd9f2ce59e783b377f7b6b5eca9b87c8b4762e0e926063",
+      "rgb": [
+        20,
+        64,
+        230
+      ]
+    },
+    "green_256x192": {
+      "bytes": 594,
+      "sha256": "533ec18e27887497264fe13ac18c02b1bd667ca1d222aa53131d91cc2a6554a1",
+      "rgb": [
+        20,
+        185,
+        40
+      ]
+    }
+  },
+  "projector_mismatch_refusals": {
+    "missing_projector_path": {
+      "projector_path": "does_not_exist_mmproj_417.gguf",
+      "exit_code": 2,
+      "crashed": false,
+      "elapsed_ms": 63.0,
+      "orphan_pids": [],
+      "output_excerpt": "ERROR: --vision <TEMP>\\arcane_417_qual_fxyzmvqj\\does_not_exist_mmproj_417.gguf must be a readable, non-empty regular file",
+      "passed": true
+    },
+    "corrupt_projector_gguf": {
+      "projector_path": "corrupt_mmproj_417.gguf",
+      "exit_code": 1,
+      "crashed": false,
+      "elapsed_ms": 1344.0,
+      "orphan_pids": [],
+      "output_excerpt": "[arcane] card=0 name=Intel(R) Graphics arch=Xe-LPG max_compute_units=64 local_mem_size=65536 sub_group_sizes=[8,16,32] global_mem_size=36039991296 pci_bdf=0000:00:02.0\n[b70_engine] FATAL: Not a valid GGUF file",
+      "passed": true
+    },
+    "wrong_model_muse_mmproj": {
+      "projector_path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+      "exit_code": 1,
+      "crashed": false,
+      "elapsed_ms": 1157.0,
+      "orphan_pids": [],
+      "output_excerpt": "[arcane] card=0 name=Intel(R) Graphics arch=Xe-LPG max_compute_units=64 local_mem_size=65536 sub_group_sizes=[8,16,32] global_mem_size=36039991296 pci_bdf=0000:00:02.0\n[b70_engine] FATAL: Unsupported GGML tensor type: 3",
+      "passed": true
+    },
+    "http_server_wrong_model_muse_mmproj": {
+      "projector_path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+      "exit_code": 1,
+      "elapsed_ms": 1375.0,
+      "orphan_pids": [],
+      "output_excerpt": "[arcane] card=0 name=Intel(R) Graphics arch=Xe-LPG max_compute_units=64 local_mem_size=65536 sub_group_sizes=[8,16,32] global_mem_size=36039991296 pci_bdf=0000:00:02.0\n[b70_engine] FATAL: Unsupported GGML tensor type: 3\nTraceback (most recent call last):\n  File \"<REPO>\\arcane\\serve\\universal_server.py\", line 15344, in <module>\n    raise SystemExit(main())\n                     ^^^^^^\n  File \"<REPO>\\arcane\\serve\\universal_server.py\", line 15192, in main\n    pool = _spawn_replicas(\n           ^^^^^^^^^^^^^^^^\n  File \"<REPO>\\arcane\\serve\\universal_server.py\", ...",
+      "passed": true
+    }
+  },
+  "http_arms": {
+    "lossless": {
+      "mode": "lossless",
+      "ready_ms": 2328.0,
+      "health": {
+        "status": "ready",
+        "error_counts": {
+          "http_400": 0,
+          "http_500": 0,
+          "http_502_503": 0,
+          "context_length_exceeded": 0,
+          "last_error": null,
+          "worker_resets": 0
+        },
+        "model": "b70-model",
+        "version": "0.5.0-arcane",
+        "arch": "lfm2",
+        "mode": "lossless",
+        "kv": "f16",
+        "requested_kv": "f16",
+        "kv_layout": "unknown",
+        "kv_scale": null,
+        "effective_kv": "f16",
+        "max_context": 4096,
+        "card": 0,
+        "cards": "0",
+        "tp": 1,
+        "p2p": "auto",
+        "mtp": 0,
+        "mtp_adaptive": false,
+        "mtp_tau": null,
+        "mtp_tau_cum": null,
+        "spec": "none",
+        "dflash_spec": 0,
+        "draft": null,
+        "vision": "mmproj-LFM2-VL-1.6B-F16.gguf",
+        "observed_spec_kind": "none",
+        "observed_spec_depth": 0,
+        "slots": 1,
+        "tokenizer": "native",
+        "tool_dialect": "none",
+        "qwen35_chat_framing": null,
+        "vision_helper": false,
+        "audio_helper": false,
+        "audio_transcription": false,
+        "audio_live_input": false,
+        "features": {
+          "audio_transcription": false,
+          "audio_live_input": false
+        },
+        "tts_helper": false,
+        "tts": {
+          "enabled": false
+        },
+        "prefix_checkpoint": {
+          "enabled": false,
+          "dir_configured": false,
+          "max_bytes": 536870912
+        },
+        "video_audio": false,
+        "native_video": false,
+        "multimodal_apis": [
+          "openai",
+          "anthropic",
+          "ollama"
+        ],
+        "capabilities": {
+          "g2": true,
+          "sampling": true,
+          "host_cache": true,
+          "vision": true,
+          "wide_mask": "0",
+          "slot_chunk": "0",
+          "wide_cache": "0",
+          "lookup": true,
+          "video": false,
+          "json_schema": true,
+          "prefix_ckpt": false,
+          "wide_cone": "0",
+          "cancel": false,
+          "wide_sampling": "0",
+          "fork_kv": false,
+          "park": "0"
+        },
+        "replicas": 1,
+        "ready_replicas": 1,
+        "total_slots": 1,
+        "in_flight": 0,
+        "continuous_batching": false,
+        "wide_mtp": false,
+        "wide_mtp_steps": 0,
+        "wide_mtp_rows": 0,
+        "wide_mtp_tokens": 0,
+        "replica_status": [
+          {
+            "index": 0,
+            "cards": "0",
+            "ready": true,
+            "capabilities": {
+              "g2": true,
+              "sampling": true,
+              "host_cache": true,
+              "vision": true,
+              "wide_mask": "0",
+              "slot_chunk": "0",
+              "wide_cache": "0",
+              "lookup": true,
+              "video": false,
+              "json_schema": true,
+              "prefix_ckpt": false,
+              "wide_cone": "0",
+              "cancel": false,
+              "wide_sampling": "0",
+              "fork_kv": false,
+              "park": "0"
+            },
+            "kv_layout": "unknown",
+            "kv_scale": null,
+            "slots": 1,
+            "in_flight": 0,
+            "requests_total": 0,
+            "tokens_generated": 0,
+            "continuous_batching": false
+          }
+        ],
+        "max_concurrent_generations": 1,
+        "client_capabilities": {
+          "chat": true,
+          "text_parts": true,
+          "sampling": true,
+          "thinking_control": true,
+          "vision": true,
+          "audio_input": false,
+          "json_schema": true,
+          "tts": false,
+          "audio_transcriptions": false,
+          "audio_live_input": false,
+          "realtime": false,
+          "stt_stream_ws": false
+        }
+      },
+      "worker_pid": 26504,
+      "worker_restarts": 0,
+      "turns": {
+        "text_only_math": {
+          "http_status": 200,
+          "elapsed_ms": 390.0,
+          "text": "42",
+          "text_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+          "usage": {
+            "prompt_tokens": 23,
+            "completion_tokens": 1,
+            "total_tokens": 24,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "text_only_capital": {
+          "http_status": 200,
+          "elapsed_ms": 266.0,
+          "text": "Paris.",
+          "text_sha256": "bdff8c417ab50e95e95cce16035a3799c7e00104de4a7b3453f06728c620faf7",
+          "usage": {
+            "prompt_tokens": 18,
+            "completion_tokens": 2,
+            "total_tokens": 20,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "vision_red_card": {
+          "http_status": 200,
+          "elapsed_ms": 1719.0,
+          "text": "Red",
+          "text_sha256": "ba19e9c3d5f49882ddaafed4f286a8a81491150426d321179270e27e74a89097",
+          "usage": {
+            "prompt_tokens": 94,
+            "completion_tokens": 1,
+            "total_tokens": 95,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "vision_blue_card_after_reset": {
+          "http_status": 200,
+          "elapsed_ms": 1687.0,
+          "text": "Blue",
+          "text_sha256": "ec7d56a01607001e6401366417c5e2eb00ffa0df17ca1a9a831e0b32c8f11bf7",
+          "usage": {
+            "prompt_tokens": 94,
+            "completion_tokens": 1,
+            "total_tokens": 95,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "text_only_after_vision_reset": {
+          "http_status": 200,
+          "elapsed_ms": 297.0,
+          "text": "42",
+          "text_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+          "usage": {
+            "prompt_tokens": 23,
+            "completion_tokens": 1,
+            "total_tokens": 24,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "vision_green_card_after_reset": {
+          "http_status": 200,
+          "elapsed_ms": 1672.0,
+          "text": "Green",
+          "text_sha256": "d486dfbd5fb578340bccbdd0a662527eab38550648d5f44517e5ac71b8824703",
+          "usage": {
+            "prompt_tokens": 94,
+            "completion_tokens": 1,
+            "total_tokens": 95,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        }
+      },
+      "passed": true
+    },
+    "balanced": {
+      "mode": "balanced",
+      "ready_ms": 2047.0,
+      "health": {
+        "status": "ready",
+        "error_counts": {
+          "http_400": 0,
+          "http_500": 0,
+          "http_502_503": 0,
+          "context_length_exceeded": 0,
+          "last_error": null,
+          "worker_resets": 0
+        },
+        "model": "b70-model",
+        "version": "0.5.0-arcane",
+        "arch": "lfm2",
+        "mode": "balanced",
+        "kv": "f16",
+        "requested_kv": "f16",
+        "kv_layout": "unknown",
+        "kv_scale": null,
+        "effective_kv": "f16",
+        "max_context": 4096,
+        "card": 0,
+        "cards": "0",
+        "tp": 1,
+        "p2p": "auto",
+        "mtp": 0,
+        "mtp_adaptive": false,
+        "mtp_tau": null,
+        "mtp_tau_cum": null,
+        "spec": "none",
+        "dflash_spec": 0,
+        "draft": null,
+        "vision": "mmproj-LFM2-VL-1.6B-F16.gguf",
+        "observed_spec_kind": "none",
+        "observed_spec_depth": 0,
+        "slots": 1,
+        "tokenizer": "native",
+        "tool_dialect": "none",
+        "qwen35_chat_framing": null,
+        "vision_helper": false,
+        "audio_helper": false,
+        "audio_transcription": false,
+        "audio_live_input": false,
+        "features": {
+          "audio_transcription": false,
+          "audio_live_input": false
+        },
+        "tts_helper": false,
+        "tts": {
+          "enabled": false
+        },
+        "prefix_checkpoint": {
+          "enabled": false,
+          "dir_configured": false,
+          "max_bytes": 536870912
+        },
+        "video_audio": false,
+        "native_video": false,
+        "multimodal_apis": [
+          "openai",
+          "anthropic",
+          "ollama"
+        ],
+        "capabilities": {
+          "g2": true,
+          "sampling": true,
+          "host_cache": true,
+          "vision": true,
+          "wide_mask": "0",
+          "slot_chunk": "0",
+          "wide_cache": "0",
+          "lookup": true,
+          "video": false,
+          "json_schema": true,
+          "prefix_ckpt": false,
+          "wide_cone": "0",
+          "cancel": false,
+          "wide_sampling": "0",
+          "fork_kv": false,
+          "park": "0"
+        },
+        "replicas": 1,
+        "ready_replicas": 1,
+        "total_slots": 1,
+        "in_flight": 0,
+        "continuous_batching": false,
+        "wide_mtp": false,
+        "wide_mtp_steps": 0,
+        "wide_mtp_rows": 0,
+        "wide_mtp_tokens": 0,
+        "replica_status": [
+          {
+            "index": 0,
+            "cards": "0",
+            "ready": true,
+            "capabilities": {
+              "g2": true,
+              "sampling": true,
+              "host_cache": true,
+              "vision": true,
+              "wide_mask": "0",
+              "slot_chunk": "0",
+              "wide_cache": "0",
+              "lookup": true,
+              "video": false,
+              "json_schema": true,
+              "prefix_ckpt": false,
+              "wide_cone": "0",
+              "cancel": false,
+              "wide_sampling": "0",
+              "fork_kv": false,
+              "park": "0"
+            },
+            "kv_layout": "unknown",
+            "kv_scale": null,
+            "slots": 1,
+            "in_flight": 0,
+            "requests_total": 0,
+            "tokens_generated": 0,
+            "continuous_batching": false
+          }
+        ],
+        "max_concurrent_generations": 1,
+        "client_capabilities": {
+          "chat": true,
+          "text_parts": true,
+          "sampling": true,
+          "thinking_control": true,
+          "vision": true,
+          "audio_input": false,
+          "json_schema": true,
+          "tts": false,
+          "audio_transcriptions": false,
+          "audio_live_input": false,
+          "realtime": false,
+          "stt_stream_ws": false
+        }
+      },
+      "worker_pid": 32880,
+      "worker_restarts": 0,
+      "turns": {
+        "text_only_math": {
+          "http_status": 200,
+          "elapsed_ms": 297.0,
+          "text": "42",
+          "text_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+          "usage": {
+            "prompt_tokens": 23,
+            "completion_tokens": 1,
+            "total_tokens": 24,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "text_only_capital": {
+          "http_status": 200,
+          "elapsed_ms": 266.0,
+          "text": "Paris.",
+          "text_sha256": "bdff8c417ab50e95e95cce16035a3799c7e00104de4a7b3453f06728c620faf7",
+          "usage": {
+            "prompt_tokens": 18,
+            "completion_tokens": 2,
+            "total_tokens": 20,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "vision_red_card": {
+          "http_status": 200,
+          "elapsed_ms": 1344.0,
+          "text": "Red",
+          "text_sha256": "ba19e9c3d5f49882ddaafed4f286a8a81491150426d321179270e27e74a89097",
+          "usage": {
+            "prompt_tokens": 94,
+            "completion_tokens": 1,
+            "total_tokens": 95,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "vision_blue_card_after_reset": {
+          "http_status": 200,
+          "elapsed_ms": 1343.0,
+          "text": "Blue",
+          "text_sha256": "ec7d56a01607001e6401366417c5e2eb00ffa0df17ca1a9a831e0b32c8f11bf7",
+          "usage": {
+            "prompt_tokens": 94,
+            "completion_tokens": 1,
+            "total_tokens": 95,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "text_only_after_vision_reset": {
+          "http_status": 200,
+          "elapsed_ms": 297.0,
+          "text": "42",
+          "text_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+          "usage": {
+            "prompt_tokens": 23,
+            "completion_tokens": 1,
+            "total_tokens": 24,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        },
+        "vision_green_card_after_reset": {
+          "http_status": 200,
+          "elapsed_ms": 1328.0,
+          "text": "Green",
+          "text_sha256": "d486dfbd5fb578340bccbdd0a662527eab38550648d5f44517e5ac71b8824703",
+          "usage": {
+            "prompt_tokens": 94,
+            "completion_tokens": 1,
+            "total_tokens": 95,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "finish_reason": "stop"
+        }
+      },
+      "passed": true
+    }
+  },
+  "lossless_vs_balanced_parity": {
+    "text_only_math": {
+      "lossless_text": "42",
+      "balanced_text": "42",
+      "exact_text_match": true
+    },
+    "text_only_capital": {
+      "lossless_text": "Paris.",
+      "balanced_text": "Paris.",
+      "exact_text_match": true
+    },
+    "vision_red_card": {
+      "lossless_text": "Red",
+      "balanced_text": "Red",
+      "exact_text_match": true
+    },
+    "vision_blue_card_after_reset": {
+      "lossless_text": "Blue",
+      "balanced_text": "Blue",
+      "exact_text_match": true
+    },
+    "text_only_after_vision_reset": {
+      "lossless_text": "42",
+      "balanced_text": "42",
+      "exact_text_match": true
+    },
+    "vision_green_card_after_reset": {
+      "lossless_text": "Green",
+      "balanced_text": "Green",
+      "exact_text_match": true
+    }
+  },
+  "hygiene": {
+    "temp_dir_cleaned": true,
+    "orphan_arcane_pids": [],
+    "windows_events": {
+      "system_gpu_whea_count": 0,
+      "app_arcane_crash_count": 0
+    }
+  },
+  "passed": true
+}

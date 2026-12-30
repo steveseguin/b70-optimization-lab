@@ -1,0 +1,1132 @@
+{
+  "schema": "arcane.qwen35_652_shared_kv_live.v1",
+  "issue": 652,
+  "host": "steve-b70s",
+  "gpu": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "pci_bdf": "0000:43:00.0",
+  "selector": "ONEAPI_DEVICE_SELECTOR=level_zero:0",
+  "kernel": "7.0.0-56-generic",
+  "compiler": "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0 (2026.3.0.20261206)",
+  "ocloc": "26.44.40734.11",
+  "git_head": "adb45443e8",
+  "timestamp_utc": "2026-12-30T13:55:56Z",
+  "verdict": "REJECT_PAIRED_SHARED_KV_KEEP_PROD_UNCHANGED",
+  "production_headers_modified": false,
+  "engine_rebuild_required": false,
+  "unavailable_models_note": [
+    "qwen35-4b-w4a16 is safetensors (not GGUF), so live B70_PROF=1 used Qwen3.5-9B-Q8_0.gguf (identical H=16/4, HD=256, 8 full-attn layers).",
+    "Qwen3.8-27B symlink points to unmounted /mnt/usb-models.",
+    "Qwen3.8-Flash-Next-FP8 is 173 GiB (exceeds 32 GiB single-B70 VRAM).",
+    "--lookup is unsupported for architecture 'qwen35' in b70_engine, and no standalone mtp-Qwen3.5-9B.gguf is on disk, so live B70_PROF=1 measured M=1 decode attn share."
+  ],
+  "live_b70_prof_qwen35_9b": {
+    "model": "Qwen3.5-9B-Q8_0.gguf",
+    "arch": "qwen35",
+    "layers": 32,
+    "full_attn_layers": 8,
+    "n_heads": 16,
+    "n_kv_heads": 4,
+    "head_dim": 256,
+    "kv": "f16",
+    "mode": "lossless",
+    "engine_sha256": "8c617b8bf429471ab3836516c42ea202416563f0881a251dce929358b4104d80",
+    "points": [
+      {
+        "P": 4861,
+        "ctx": 5120,
+        "vram_gib": 9.17,
+        "steps": 15,
+        "wall_ms_step": 23.058,
+        "attn_ms_step": 2.429,
+        "attn_pct_wall": 10.54,
+        "attn_us_per_layer": 303.66,
+        "prefill_tok_s": 1555.0,
+        "decode_tok_s": 42.24,
+        "note": "via --prompt"
+      },
+      {
+        "P": 16201,
+        "ctx": 18432,
+        "vram_gib": 9.58,
+        "steps": 15,
+        "wall_ms_step": 24.601,
+        "attn_ms_step": 4.709,
+        "attn_pct_wall": 19.14,
+        "attn_us_per_layer": 588.61,
+        "prefill_tok_s": 1486.2,
+        "decode_tok_s": 39.66,
+        "note": "via --prompt"
+      },
+      {
+        "P": 32768,
+        "ctx": 34816,
+        "vram_gib": 10.08,
+        "steps": 15,
+        "wall_ms_step": 27.842,
+        "attn_ms_step": 8.078,
+        "attn_pct_wall": 29.01,
+        "attn_us_per_layer": 1009.75,
+        "gen_16_ms": 426.94,
+        "note": "via --serve chunked F+G2"
+      },
+      {
+        "P": 65536,
+        "ctx": 67584,
+        "vram_gib": 11.08,
+        "steps": 15,
+        "wall_ms_step": 34.624,
+        "attn_ms_step": 14.685,
+        "attn_pct_wall": 42.41,
+        "attn_us_per_layer": 1835.64,
+        "gen_16_ms": 528.7,
+        "note": "via --serve chunked F+G2"
+      }
+    ]
+  },
+  "standalone_microbench": {
+    "binary_sha256": "86399a29909b46e09b306f8756db87a07c60d7c16b451170435f4e8a56cb4870",
+    "build_elapsed_s": 6,
+    "ze_info": {
+      "images": 2,
+      "kernels": 8,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "parity": {
+      "status": "PASS",
+      "checks": 207,
+      "failures": 0,
+      "positive_0ulp_checks": 204,
+      "negative_control_checks": 3,
+      "neg_ctrl_max_abs_diffs": {
+        "hd128_nh16": 99.552,
+        "hd256_nh16": 99.897,
+        "hd256_nh24": 99.897
+      }
+    },
+    "merge_nan_side_observation": "GqaSplitKMergeKernel (xe2_gqa_splitk.hpp:336-358) gates on `if (ms[s * 2 + 1] > 0.0f)`, which evaluates false for NaN and silently drops NaN-sum splits instead of propagating NaN to out. Negative control therefore uses large finite poison (K=+10.0, V=+100.0) and asserts memcmp!=0 and max_abs_diff>10.0.",
+    "cold_dram_abba": [
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 4096,
+        "M": 1,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.1023,
+        "part_merge_paired_ms": 0.2343,
+        "part_merge_speedup": 0.4364,
+        "part_merge_delta_pct": 129.16,
+        "arm_a": [
+          0.1022,
+          0.2344
+        ],
+        "arm_b": [
+          0.1023,
+          0.2343
+        ],
+        "paired_eff_1kv_gbs": 71.6,
+        "old_eff_1kv_gbs": 164.0,
+        "part_only": {
+          "old_ms": 0.0855,
+          "paired_ms": 0.2178,
+          "speedup": 0.3927,
+          "delta_pct": 154.63
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 4096,
+        "M": 2,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.1071,
+        "part_merge_paired_ms": 0.2776,
+        "part_merge_speedup": 0.386,
+        "part_merge_delta_pct": 159.1,
+        "arm_a": [
+          0.1072,
+          0.2778
+        ],
+        "arm_b": [
+          0.1071,
+          0.2774
+        ],
+        "paired_eff_1kv_gbs": 60.5,
+        "old_eff_1kv_gbs": 156.7,
+        "part_only": {
+          "old_ms": 0.0907,
+          "paired_ms": 0.2609,
+          "speedup": 0.3477,
+          "delta_pct": 187.63
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 4096,
+        "M": 3,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.1,
+        "splits": 32,
+        "part_merge_old_ms": 0.1113,
+        "part_merge_paired_ms": 0.239,
+        "part_merge_speedup": 0.4655,
+        "part_merge_delta_pct": 114.81,
+        "arm_a": [
+          0.1113,
+          0.239
+        ],
+        "arm_b": [
+          0.1112,
+          0.239
+        ],
+        "paired_eff_1kv_gbs": 70.3,
+        "old_eff_1kv_gbs": 150.7,
+        "part_only": {
+          "old_ms": 0.0945,
+          "paired_ms": 0.2223,
+          "speedup": 0.425,
+          "delta_pct": 135.32
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 4096,
+        "M": 4,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.1,
+        "splits": 32,
+        "part_merge_old_ms": 0.1181,
+        "part_merge_paired_ms": 0.2827,
+        "part_merge_speedup": 0.4179,
+        "part_merge_delta_pct": 139.32,
+        "arm_a": [
+          0.1182,
+          0.2827
+        ],
+        "arm_b": [
+          0.1181,
+          0.2827
+        ],
+        "paired_eff_1kv_gbs": 59.4,
+        "old_eff_1kv_gbs": 142.1,
+        "part_only": {
+          "old_ms": 0.1014,
+          "paired_ms": 0.266,
+          "speedup": 0.3813,
+          "delta_pct": 162.28
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 16384,
+        "M": 1,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.3931,
+        "part_merge_paired_ms": 0.8926,
+        "part_merge_speedup": 0.4404,
+        "part_merge_delta_pct": 127.08,
+        "arm_a": [
+          0.4361,
+          0.9122
+        ],
+        "arm_b": [
+          0.35,
+          0.8731
+        ],
+        "paired_eff_1kv_gbs": 75.2,
+        "old_eff_1kv_gbs": 170.7,
+        "part_only": {
+          "old_ms": 0.3337,
+          "paired_ms": 0.8561,
+          "speedup": 0.3897,
+          "delta_pct": 156.59
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 16384,
+        "M": 2,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.4158,
+        "part_merge_paired_ms": 1.067,
+        "part_merge_speedup": 0.3897,
+        "part_merge_delta_pct": 156.63,
+        "arm_a": [
+          0.4696,
+          1.0916
+        ],
+        "arm_b": [
+          0.3619,
+          1.0424
+        ],
+        "paired_eff_1kv_gbs": 62.9,
+        "old_eff_1kv_gbs": 161.4,
+        "part_only": {
+          "old_ms": 0.3453,
+          "paired_ms": 1.026,
+          "speedup": 0.3366,
+          "delta_pct": 197.1
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 16384,
+        "M": 3,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.4329,
+        "part_merge_paired_ms": 0.9187,
+        "part_merge_speedup": 0.4712,
+        "part_merge_delta_pct": 112.23,
+        "arm_a": [
+          0.4868,
+          0.9413
+        ],
+        "arm_b": [
+          0.3789,
+          0.8962
+        ],
+        "paired_eff_1kv_gbs": 73.1,
+        "old_eff_1kv_gbs": 155.0,
+        "part_only": {
+          "old_ms": 0.3635,
+          "paired_ms": 0.88,
+          "speedup": 0.413,
+          "delta_pct": 142.12
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 16384,
+        "M": 4,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.4684,
+        "part_merge_paired_ms": 1.0858,
+        "part_merge_speedup": 0.4313,
+        "part_merge_delta_pct": 131.84,
+        "arm_a": [
+          0.5225,
+          1.1037
+        ],
+        "arm_b": [
+          0.4143,
+          1.068
+        ],
+        "paired_eff_1kv_gbs": 61.8,
+        "old_eff_1kv_gbs": 143.3,
+        "part_only": {
+          "old_ms": 0.4002,
+          "paired_ms": 1.0543,
+          "speedup": 0.3796,
+          "delta_pct": 163.47
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 32768,
+        "M": 1,
+        "ring_slots": 1,
+        "kv_pair_mib": 128.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.7722,
+        "part_merge_paired_ms": 1.7346,
+        "part_merge_speedup": 0.4452,
+        "part_merge_delta_pct": 124.64,
+        "arm_a": [
+          0.8551,
+          1.7341
+        ],
+        "arm_b": [
+          0.6892,
+          1.735
+        ],
+        "paired_eff_1kv_gbs": 77.4,
+        "old_eff_1kv_gbs": 173.8,
+        "part_only": {
+          "old_ms": 0.6726,
+          "paired_ms": 1.7193,
+          "speedup": 0.3912,
+          "delta_pct": 155.61
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 32768,
+        "M": 2,
+        "ring_slots": 1,
+        "kv_pair_mib": 128.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.7793,
+        "part_merge_paired_ms": 2.0625,
+        "part_merge_speedup": 0.3778,
+        "part_merge_delta_pct": 164.66,
+        "arm_a": [
+          0.7838,
+          2.0629
+        ],
+        "arm_b": [
+          0.7748,
+          2.0622
+        ],
+        "paired_eff_1kv_gbs": 65.1,
+        "old_eff_1kv_gbs": 172.2,
+        "part_only": {
+          "old_ms": 0.76,
+          "paired_ms": 2.0459,
+          "speedup": 0.3715,
+          "delta_pct": 169.19
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 32768,
+        "M": 3,
+        "ring_slots": 1,
+        "kv_pair_mib": 128.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.9331,
+        "part_merge_paired_ms": 1.7571,
+        "part_merge_speedup": 0.531,
+        "part_merge_delta_pct": 88.31,
+        "arm_a": [
+          1.0228,
+          1.7573
+        ],
+        "arm_b": [
+          0.8434,
+          1.7569
+        ],
+        "paired_eff_1kv_gbs": 76.4,
+        "old_eff_1kv_gbs": 143.8,
+        "part_only": {
+          "old_ms": 0.8256,
+          "paired_ms": 1.739,
+          "speedup": 0.4748,
+          "delta_pct": 110.62
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 32768,
+        "M": 4,
+        "ring_slots": 1,
+        "kv_pair_mib": 128.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.9596,
+        "part_merge_paired_ms": 2.1082,
+        "part_merge_speedup": 0.4552,
+        "part_merge_delta_pct": 119.7,
+        "arm_a": [
+          1.0568,
+          2.1094
+        ],
+        "arm_b": [
+          0.8623,
+          2.1071
+        ],
+        "paired_eff_1kv_gbs": 63.7,
+        "old_eff_1kv_gbs": 139.9,
+        "part_only": {
+          "old_ms": 0.8488,
+          "paired_ms": 2.0954,
+          "speedup": 0.4051,
+          "delta_pct": 146.87
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 65536,
+        "M": 1,
+        "ring_slots": 1,
+        "kv_pair_mib": 256.0,
+        "ring_total_mib": 256.0,
+        "splits": 32,
+        "part_merge_old_ms": 1.4136,
+        "part_merge_paired_ms": 3.4277,
+        "part_merge_speedup": 0.4124,
+        "part_merge_delta_pct": 142.47,
+        "arm_a": [
+          1.4828,
+          3.4272
+        ],
+        "arm_b": [
+          1.3444,
+          3.4282
+        ],
+        "paired_eff_1kv_gbs": 78.3,
+        "old_eff_1kv_gbs": 189.9,
+        "part_only": {
+          "old_ms": 1.3277,
+          "paired_ms": 3.4094,
+          "speedup": 0.3894,
+          "delta_pct": 156.79
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 65536,
+        "M": 2,
+        "ring_slots": 1,
+        "kv_pair_mib": 256.0,
+        "ring_total_mib": 256.0,
+        "splits": 32,
+        "part_merge_old_ms": 1.4739,
+        "part_merge_paired_ms": 4.0762,
+        "part_merge_speedup": 0.3616,
+        "part_merge_delta_pct": 176.57,
+        "arm_a": [
+          1.5602,
+          4.0762
+        ],
+        "arm_b": [
+          1.3876,
+          4.0763
+        ],
+        "paired_eff_1kv_gbs": 65.9,
+        "old_eff_1kv_gbs": 182.1,
+        "part_only": {
+          "old_ms": 1.3748,
+          "paired_ms": 4.0599,
+          "speedup": 0.3386,
+          "delta_pct": 195.31
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 65536,
+        "M": 3,
+        "ring_slots": 1,
+        "kv_pair_mib": 256.0,
+        "ring_total_mib": 256.0,
+        "splits": 32,
+        "part_merge_old_ms": 1.532,
+        "part_merge_paired_ms": 3.4728,
+        "part_merge_speedup": 0.4411,
+        "part_merge_delta_pct": 126.69,
+        "arm_a": [
+          1.6103,
+          3.4738
+        ],
+        "arm_b": [
+          1.4537,
+          3.4717
+        ],
+        "paired_eff_1kv_gbs": 77.3,
+        "old_eff_1kv_gbs": 175.2,
+        "part_only": {
+          "old_ms": 1.4441,
+          "paired_ms": 3.4595,
+          "speedup": 0.4174,
+          "delta_pct": 139.56
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_steady",
+        "P": 65536,
+        "M": 4,
+        "ring_slots": 1,
+        "kv_pair_mib": 256.0,
+        "ring_total_mib": 256.0,
+        "splits": 32,
+        "part_merge_old_ms": 1.6593,
+        "part_merge_paired_ms": 4.1543,
+        "part_merge_speedup": 0.3994,
+        "part_merge_delta_pct": 150.37,
+        "arm_a": [
+          1.7487,
+          4.15
+        ],
+        "arm_b": [
+          1.5698,
+          4.1585
+        ],
+        "paired_eff_1kv_gbs": 64.6,
+        "old_eff_1kv_gbs": 161.8,
+        "part_only": {
+          "old_ms": 1.5608,
+          "paired_ms": 4.1401,
+          "speedup": 0.377,
+          "delta_pct": 165.26
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_ceil4096",
+        "P": 4096,
+        "M": 2,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.1045,
+        "part_merge_paired_ms": 0.2932,
+        "part_merge_speedup": 0.3564,
+        "part_merge_delta_pct": 180.56,
+        "arm_a": [
+          0.1044,
+          0.2933
+        ],
+        "arm_b": [
+          0.1046,
+          0.293
+        ],
+        "paired_eff_1kv_gbs": 57.2,
+        "old_eff_1kv_gbs": 160.5,
+        "part_only": {
+          "old_ms": 0.0878,
+          "paired_ms": 0.2766,
+          "speedup": 0.3174,
+          "delta_pct": 215.04
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_ceil4096",
+        "P": 4096,
+        "M": 3,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.1113,
+        "part_merge_paired_ms": 0.2363,
+        "part_merge_speedup": 0.4711,
+        "part_merge_delta_pct": 112.27,
+        "arm_a": [
+          0.111,
+          0.2364
+        ],
+        "arm_b": [
+          0.1117,
+          0.2362
+        ],
+        "paired_eff_1kv_gbs": 71.0,
+        "old_eff_1kv_gbs": 150.7,
+        "part_only": {
+          "old_ms": 0.0946,
+          "paired_ms": 0.2197,
+          "speedup": 0.4308,
+          "delta_pct": 132.1
+        }
+      },
+      {
+        "suite": "qwen35_4b_hd256_ceil4096",
+        "P": 4096,
+        "M": 4,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.1,
+        "splits": 32,
+        "part_merge_old_ms": 0.1158,
+        "part_merge_paired_ms": 0.2795,
+        "part_merge_speedup": 0.4143,
+        "part_merge_delta_pct": 141.35,
+        "arm_a": [
+          0.116,
+          0.2795
+        ],
+        "arm_b": [
+          0.1157,
+          0.2796
+        ],
+        "paired_eff_1kv_gbs": 60.1,
+        "old_eff_1kv_gbs": 144.9,
+        "part_only": {
+          "old_ms": 0.099,
+          "paired_ms": 0.2628,
+          "speedup": 0.3768,
+          "delta_pct": 165.41
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 4096,
+        "M": 2,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.1087,
+        "part_merge_paired_ms": 0.2771,
+        "part_merge_speedup": 0.3922,
+        "part_merge_delta_pct": 154.99,
+        "arm_a": [
+          0.1086,
+          0.2771
+        ],
+        "arm_b": [
+          0.1087,
+          0.2771
+        ],
+        "paired_eff_1kv_gbs": 60.6,
+        "old_eff_1kv_gbs": 154.3,
+        "part_only": {
+          "old_ms": 0.0919,
+          "paired_ms": 0.2604,
+          "speedup": 0.353,
+          "delta_pct": 183.28
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 4096,
+        "M": 3,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.1,
+        "splits": 32,
+        "part_merge_old_ms": 0.195,
+        "part_merge_paired_ms": 0.2448,
+        "part_merge_speedup": 0.7968,
+        "part_merge_delta_pct": 25.5,
+        "arm_a": [
+          0.1952,
+          0.245
+        ],
+        "arm_b": [
+          0.1948,
+          0.2445
+        ],
+        "paired_eff_1kv_gbs": 68.6,
+        "old_eff_1kv_gbs": 86.0,
+        "part_only": {
+          "old_ms": 0.1785,
+          "paired_ms": 0.2281,
+          "speedup": 0.7825,
+          "delta_pct": 27.8
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 4096,
+        "M": 4,
+        "ring_slots": 5,
+        "kv_pair_mib": 16.0,
+        "ring_total_mib": 80.1,
+        "splits": 32,
+        "part_merge_old_ms": 0.2063,
+        "part_merge_paired_ms": 0.2975,
+        "part_merge_speedup": 0.6932,
+        "part_merge_delta_pct": 44.26,
+        "arm_a": [
+          0.2062,
+          0.2975
+        ],
+        "arm_b": [
+          0.2063,
+          0.2976
+        ],
+        "paired_eff_1kv_gbs": 56.4,
+        "old_eff_1kv_gbs": 81.3,
+        "part_only": {
+          "old_ms": 0.1858,
+          "paired_ms": 0.2807,
+          "speedup": 0.6617,
+          "delta_pct": 51.12
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 16384,
+        "M": 2,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.4465,
+        "part_merge_paired_ms": 1.0542,
+        "part_merge_speedup": 0.4235,
+        "part_merge_delta_pct": 136.12,
+        "arm_a": [
+          0.4945,
+          1.0694
+        ],
+        "arm_b": [
+          0.3984,
+          1.039
+        ],
+        "paired_eff_1kv_gbs": 63.7,
+        "old_eff_1kv_gbs": 150.3,
+        "part_only": {
+          "old_ms": 0.382,
+          "paired_ms": 1.023,
+          "speedup": 0.3735,
+          "delta_pct": 167.77
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 16384,
+        "M": 3,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.9041,
+        "part_merge_paired_ms": 0.916,
+        "part_merge_speedup": 0.987,
+        "part_merge_delta_pct": 1.32,
+        "arm_a": [
+          0.9692,
+          0.916
+        ],
+        "arm_b": [
+          0.839,
+          0.9159
+        ],
+        "paired_eff_1kv_gbs": 73.3,
+        "old_eff_1kv_gbs": 74.2,
+        "part_only": {
+          "old_ms": 0.8155,
+          "paired_ms": 0.9036,
+          "speedup": 0.9025,
+          "delta_pct": 10.81
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 16384,
+        "M": 4,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.8768,
+        "part_merge_paired_ms": 1.1362,
+        "part_merge_speedup": 0.7717,
+        "part_merge_delta_pct": 29.58,
+        "arm_a": [
+          0.9402,
+          1.1362
+        ],
+        "arm_b": [
+          0.8134,
+          1.1361
+        ],
+        "paired_eff_1kv_gbs": 59.1,
+        "old_eff_1kv_gbs": 76.5,
+        "part_only": {
+          "old_ms": 0.7908,
+          "paired_ms": 1.1213,
+          "speedup": 0.7052,
+          "delta_pct": 41.8
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 32768,
+        "M": 2,
+        "ring_slots": 1,
+        "kv_pair_mib": 128.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.84,
+        "part_merge_paired_ms": 2.0651,
+        "part_merge_speedup": 0.4068,
+        "part_merge_delta_pct": 145.83,
+        "arm_a": [
+          0.8439,
+          2.0651
+        ],
+        "arm_b": [
+          0.8362,
+          2.0651
+        ],
+        "paired_eff_1kv_gbs": 65.0,
+        "old_eff_1kv_gbs": 159.8,
+        "part_only": {
+          "old_ms": 0.8199,
+          "paired_ms": 2.0491,
+          "speedup": 0.4001,
+          "delta_pct": 149.92
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 32768,
+        "M": 3,
+        "ring_slots": 1,
+        "kv_pair_mib": 128.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 1.7905,
+        "part_merge_paired_ms": 1.807,
+        "part_merge_speedup": 0.9909,
+        "part_merge_delta_pct": 0.92,
+        "arm_a": [
+          1.876,
+          1.8072
+        ],
+        "arm_b": [
+          1.705,
+          1.8067
+        ],
+        "paired_eff_1kv_gbs": 74.3,
+        "old_eff_1kv_gbs": 75.0,
+        "part_only": {
+          "old_ms": 1.7005,
+          "paired_ms": 1.7898,
+          "speedup": 0.9501,
+          "delta_pct": 5.25
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 32768,
+        "M": 4,
+        "ring_slots": 1,
+        "kv_pair_mib": 128.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 1.6402,
+        "part_merge_paired_ms": 2.229,
+        "part_merge_speedup": 0.7358,
+        "part_merge_delta_pct": 35.9,
+        "arm_a": [
+          1.6388,
+          2.2288
+        ],
+        "arm_b": [
+          1.6415,
+          2.2292
+        ],
+        "paired_eff_1kv_gbs": 60.2,
+        "old_eff_1kv_gbs": 81.8,
+        "part_only": {
+          "old_ms": 1.6188,
+          "paired_ms": 2.2137,
+          "speedup": 0.7313,
+          "delta_pct": 36.75
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 65536,
+        "M": 2,
+        "ring_slots": 1,
+        "kv_pair_mib": 256.0,
+        "ring_total_mib": 256.0,
+        "splits": 32,
+        "part_merge_old_ms": 1.5509,
+        "part_merge_paired_ms": 4.0858,
+        "part_merge_speedup": 0.3796,
+        "part_merge_delta_pct": 163.46,
+        "arm_a": [
+          1.6289,
+          4.086
+        ],
+        "arm_b": [
+          1.4728,
+          4.0857
+        ],
+        "paired_eff_1kv_gbs": 65.7,
+        "old_eff_1kv_gbs": 173.1,
+        "part_only": {
+          "old_ms": 1.4569,
+          "paired_ms": 4.07,
+          "speedup": 0.358,
+          "delta_pct": 179.36
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 65536,
+        "M": 3,
+        "ring_slots": 1,
+        "kv_pair_mib": 256.0,
+        "ring_total_mib": 256.0,
+        "splits": 32,
+        "part_merge_old_ms": 3.3761,
+        "part_merge_paired_ms": 3.4923,
+        "part_merge_speedup": 0.9667,
+        "part_merge_delta_pct": 3.44,
+        "arm_a": [
+          3.3964,
+          3.4935
+        ],
+        "arm_b": [
+          3.3558,
+          3.4911
+        ],
+        "paired_eff_1kv_gbs": 76.9,
+        "old_eff_1kv_gbs": 79.5,
+        "part_only": {
+          "old_ms": 3.3187,
+          "paired_ms": 3.4808,
+          "speedup": 0.9534,
+          "delta_pct": 4.88
+        }
+      },
+      {
+        "suite": "qwen38_27b_hd256_steady",
+        "P": 65536,
+        "M": 4,
+        "ring_slots": 1,
+        "kv_pair_mib": 256.0,
+        "ring_total_mib": 256.0,
+        "splits": 32,
+        "part_merge_old_ms": 3.1721,
+        "part_merge_paired_ms": 4.2753,
+        "part_merge_speedup": 0.742,
+        "part_merge_delta_pct": 34.78,
+        "arm_a": [
+          3.1748,
+          4.2901
+        ],
+        "arm_b": [
+          3.1694,
+          4.2606
+        ],
+        "paired_eff_1kv_gbs": 62.8,
+        "old_eff_1kv_gbs": 84.6,
+        "part_only": {
+          "old_ms": 3.1669,
+          "paired_ms": 4.2649,
+          "speedup": 0.7425,
+          "delta_pct": 34.67
+        }
+      },
+      {
+        "suite": "generic_hd128_steady",
+        "P": 4096,
+        "M": 2,
+        "ring_slots": 8,
+        "kv_pair_mib": 8.0,
+        "ring_total_mib": 64.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.093,
+        "part_merge_paired_ms": 0.143,
+        "part_merge_speedup": 0.6504,
+        "part_merge_delta_pct": 53.76,
+        "arm_a": [
+          0.093,
+          0.1428
+        ],
+        "arm_b": [
+          0.093,
+          0.1431
+        ],
+        "paired_eff_1kv_gbs": 58.7,
+        "old_eff_1kv_gbs": 90.2,
+        "part_only": {
+          "old_ms": 0.0769,
+          "paired_ms": 0.1267,
+          "speedup": 0.607,
+          "delta_pct": 64.76
+        }
+      },
+      {
+        "suite": "generic_hd128_steady",
+        "P": 4096,
+        "M": 4,
+        "ring_slots": 8,
+        "kv_pair_mib": 8.0,
+        "ring_total_mib": 64.1,
+        "splits": 32,
+        "part_merge_old_ms": 0.0988,
+        "part_merge_paired_ms": 0.1441,
+        "part_merge_speedup": 0.6859,
+        "part_merge_delta_pct": 45.79,
+        "arm_a": [
+          0.0988,
+          0.1444
+        ],
+        "arm_b": [
+          0.0989,
+          0.1438
+        ],
+        "paired_eff_1kv_gbs": 58.3,
+        "old_eff_1kv_gbs": 84.9,
+        "part_only": {
+          "old_ms": 0.0828,
+          "paired_ms": 0.1278,
+          "speedup": 0.6478,
+          "delta_pct": 54.37
+        }
+      },
+      {
+        "suite": "generic_hd128_steady",
+        "P": 32768,
+        "M": 2,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.6901,
+        "part_merge_paired_ms": 1.0386,
+        "part_merge_speedup": 0.6644,
+        "part_merge_delta_pct": 50.51,
+        "arm_a": [
+          0.7669,
+          1.0708
+        ],
+        "arm_b": [
+          0.6133,
+          1.0065
+        ],
+        "paired_eff_1kv_gbs": 64.6,
+        "old_eff_1kv_gbs": 97.2,
+        "part_only": {
+          "old_ms": 0.5971,
+          "paired_ms": 0.9906,
+          "speedup": 0.6028,
+          "delta_pct": 65.9
+        }
+      },
+      {
+        "suite": "generic_hd128_steady",
+        "P": 32768,
+        "M": 4,
+        "ring_slots": 2,
+        "kv_pair_mib": 64.0,
+        "ring_total_mib": 128.0,
+        "splits": 32,
+        "part_merge_old_ms": 0.6959,
+        "part_merge_paired_ms": 1.0251,
+        "part_merge_speedup": 0.6788,
+        "part_merge_delta_pct": 47.31,
+        "arm_a": [
+          0.7034,
+          1.0251
+        ],
+        "arm_b": [
+          0.6883,
+          1.025
+        ],
+        "paired_eff_1kv_gbs": 65.5,
+        "old_eff_1kv_gbs": 96.4,
+        "part_only": {
+          "old_ms": 0.6728,
+          "paired_ms": 1.0079,
+          "speedup": 0.6676,
+          "delta_pct": 49.8
+        }
+      }
+    ]
+  },
+  "gpu_fault_audit": {
+    "pre_faults": 113,
+    "post_faults": 113,
+    "total_new_gpu_faults": 0
+  }
+}

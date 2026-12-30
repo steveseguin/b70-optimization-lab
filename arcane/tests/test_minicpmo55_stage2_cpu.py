@@ -347,7 +347,8 @@ namespace q35_vision { K(launch_mrope) }
 namespace kernel_plan {
 inline int gemv_runtime_plan() { return 0; }
 inline int kquant_down_plan() { return 0; }
-struct Ops { bool esimd_gdn = true; };
+struct Ops { bool esimd_gdn = true; bool splitk_esimd = false; };
+inline bool gqa_splitk_esimd_enabled() { return true; }
 template <bool = false> Ops ops_dispatch_plan() { return {}; }
 }
 struct DpasEvents { sycl::event pack, gate_up, down, reduce; };

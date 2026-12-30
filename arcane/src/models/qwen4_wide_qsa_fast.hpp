@@ -35,7 +35,7 @@
 #include <limits>
 #include <type_traits>
 #include <utility>
-#ifndef B70_XE_LPG
+#if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -48,12 +48,18 @@ inline constexpr int kSplitLimit = 16;       // the merge handles its splits in 
 inline constexpr int kMaxTokens = 1 << 24;   // 2D block load surface height limit
 inline constexpr float kFloor = -1e38f;      // maximum of an empty split
 
+#ifdef B70_SHARED_HOST_ONLY
+using HalfPtr = const uint16_t*;
+#else
+using HalfPtr = const sycl::half*;
+#endif
+
 struct Args {
     const float* query;            // [rows][heads][256]
     const void* k;                 // int8 codes or FP16 values
-    const sycl::half* k_sc;        // null for the FP16 cache
+    HalfPtr k_sc;                  // null for the FP16 cache
     const void* v;
-    const sycl::half* v_sc;
+    HalfPtr v_sc;
     const int32_t *slots, *positions;
     int slot_ctx, kv_heads, splits;
     float scale;
@@ -96,7 +102,7 @@ inline bool applicable(const Args& a, int rows, int heads, bool row_table = fals
 #endif
 }
 
-#ifndef B70_XE_LPG
+#if !defined(B70_XE_LPG) && !defined(B70_SHARED_HOST_ONLY)
 namespace es = sycl::ext::intel::esimd;
 namespace esx = sycl::ext::intel::experimental::esimd;
 
@@ -434,6 +440,7 @@ inline void launch(sycl::queue& q, int rows, const Args& a, const std::condition
 }
 #endif
 
+#ifndef B70_SHARED_HOST_ONLY
 // Needs an in-order queue (split, merge and scratch reuse). Returns false when the launch does not qualify.
 template <bool Q8_KV>
 inline bool try_launch(sycl::queue& q, int rows, int heads, const Args& a) {
@@ -446,6 +453,7 @@ inline bool try_launch(sycl::queue& q, int rows, int heads, const Args& a) {
 #endif
     return true;
 }
+#endif
 
 inline bool verify_enabled() {
     static const bool on = enabled() && env_flag("B70_QWEN4_WIDE_QSA_SLOT_ESIMD", true);
@@ -462,29 +470,56 @@ constexpr size_t scratch_floats(int rows, int heads, int splits) {
     return size_t(rows) * size_t(heads) * size_t(splits) * (kHD + 2);
 }
 
+// Validate every row's slot [0, max_slots) and position [0, slot_ctx) before copying into the kernel argument table.
+inline bool fill_verify_row_table(int rows, int slot_ctx, int max_slots, const int32_t* slots,
+                                  const int32_t* positions, RowTable& table) noexcept {
+    if (rows < 1 || rows > RowTable::kMax || slot_ctx < 1 || slot_ctx > kMaxTokens || max_slots < 1 ||
+        !slots || !positions) return false;
+    for (int i = 0; i < rows; ++i) {
+        if (slots[i] < 0 || slots[i] >= max_slots || positions[i] < 0 || positions[i] >= slot_ctx) return false;
+        table.slot[i] = slots[i];
+        table.pos[i] = positions[i];
+    }
+    return true;
+}
+
+// Host-callable contract validator shared by try_launch_verify and -DB70_SHARED_HOST_ONLY tests.
+template <bool Q8_KV>
+inline bool validate_verify_launch(bool in_order, int rows, int heads, Args& a, const int32_t* slots,
+                                   const int32_t* positions, float* scratch, size_t scratch_cap,
+                                   int max_slots, RowTable& table) {
+    if (!verify_enabled() || !in_order || rows < 1 || rows > RowTable::kMax || heads < 1 || a.splits < 1 ||
+        a.splits > kSplitLimit || max_slots < 1 || !slots || !positions || !scratch ||
+        scratch_floats(rows, heads, a.splits) > scratch_cap) return false;
+    a.slots = a.positions = nullptr;
+    a.vectors = scratch;
+    a.stats = scratch + size_t(rows) * size_t(heads) * size_t(a.splits) * kHD;
+    if (!applicable<Q8_KV>(a, rows, heads, true)) return false;
+    return fill_verify_row_table(rows, a.slot_ctx, max_slots, slots, positions, table);
+}
+
+#ifndef B70_SHARED_HOST_ONLY
 // All rows of a verify step in one split and one merge launch. slots, positions: host arrays [rows]. a.slots, a.positions,
-// a.vectors and a.stats are ignored; scratch holds scratch_floats(rows, heads, a.splits). Not bit-identical to the per-slot
-// kernels, so never in Lossless. Returns false, with nothing launched, when the step does not qualify.
+// a.vectors and a.stats are ignored; scratch holds scratch_floats(rows, heads, a.splits); slots[i] must be in [0, max_slots).
+// Not bit-identical to the per-slot kernels, so never in Lossless. Returns false, with nothing launched, when the step does not qualify.
 template <bool Q8_KV>
 inline bool try_launch_verify(sycl::queue& q, int rows, int heads, Args a, const int32_t* slots, const int32_t* positions,
-                              float* scratch, size_t scratch_cap) {
+                              float* scratch, size_t scratch_cap, int max_slots) {
     if (!verify_enabled() || !q.is_in_order() || rows < 1 || rows > RowTable::kMax || heads < 1 || a.splits < 1 ||
-        a.splits > kSplitLimit || !slots || !positions || !scratch || scratch_floats(rows, heads, a.splits) > scratch_cap) return false;
+        a.splits > kSplitLimit || max_slots < 1 || !slots || !positions || !scratch ||
+        scratch_floats(rows, heads, a.splits) > scratch_cap) return false;
     a.slots = a.positions = nullptr;
     a.vectors = scratch;
     a.stats = scratch + size_t(rows) * size_t(heads) * size_t(a.splits) * kHD;
     if (!applicable<Q8_KV>(a, rows, heads, true)) return false;
     RowTable table;
-    for (int i = 0; i < rows; ++i) {
-        if (slots[i] < 0 || positions[i] < 0 || positions[i] >= a.slot_ctx) return false;
-        table.slot[i] = slots[i];
-        table.pos[i] = positions[i];
-    }
+    if (!fill_verify_row_table(rows, a.slot_ctx, max_slots, slots, positions, table)) return false;
 #ifndef B70_XE_LPG
     if (heads == 8 * a.kv_heads) launch<Q8_KV, 8, true>(q, rows, a, table);
     else                         launch<Q8_KV, 4, true>(q, rows, a, table);
 #endif
     return true;
 }
+#endif
 
 }  // namespace b70::qwen4_wide::fast

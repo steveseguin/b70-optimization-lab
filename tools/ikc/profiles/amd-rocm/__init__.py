@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline AMDGPU HSACO/ELF64 metadata spill and scratch scanner (pure stdlib).
 
-``spill_bytes`` is an exact byte count only when reported explicitly or when spill
-counts are zero; if non-zero SGPR/VGPR spill counts lack an explicit byte count,
-``spill_bytes.value`` is ``None`` and ``spill_registers`` carries the count. Metadata
-with no spill field at all reports ``spill_bytes`` as ``unsupported``, never as 0.
-Spill status is always exact; scratch-only usage warns without failing `scan`.
+``spill_bytes`` is an exact byte count only when reported explicitly (without a
+contradictory positive register spill count) or when BOTH SGPR and VGPR spill
+counts are present and zero. Partial register coverage (only one of SGPR/VGPR
+reported as 0) or scratch-only metadata keeps ``spill_bytes`` as
+``{"value": None, "status": "unsupported"}`` and ``spill_registers`` as ``None``
+so incomplete telemetry can never certify zero spills. Any positive spill count
+always fails ``scan`` while preserving individual observed/missing counts.
 """
 import re
 import struct
@@ -205,17 +207,27 @@ def _kernel_from_fields(d):
     scratch = _uint_field(d, _PRIVATE_KEYS)
     if sgpr is None and vgpr is None and spill_explicit is None and scratch is None:
         raise ValueError("kernel metadata entry lacks spill and scratch fields")
-    sgpr_v, vgpr_v, scratch_v = sgpr or 0, vgpr or 0, scratch or 0
-    reg_spills = sgpr_v + vgpr_v
-    # Never report register spill counts as byte counts: unknown bytes stay None.
-    counted = sgpr is not None or vgpr is not None
-    spill_val = spill_explicit if spill_explicit is not None else (0 if counted and reg_spills == 0 else None)
-    spill_bad = bool((spill_explicit or 0) or reg_spills)
+    scratch_v = scratch or 0
+    reg_complete = sgpr is not None and vgpr is not None
+    reg_spills = (sgpr + vgpr) if reg_complete else None
+    has_pos_reg_spill = bool((sgpr or 0) > 0 or (vgpr or 0) > 0)
+    spill_bad = bool((spill_explicit or 0) > 0 or has_pos_reg_spill)
+    # Never treat register counts as bytes, and never certify spill_bytes=0 unless
+    # EITHER explicit spill_bytes==0 (uncontradicted by positive register spills)
+    # OR BOTH sgpr_spill_count and vgpr_spill_count are observed and 0.
+    if spill_explicit is not None:
+        spill_val = None if (spill_explicit == 0 and has_pos_reg_spill) else spill_explicit
+    elif reg_complete and reg_spills == 0:
+        spill_val = 0
+    else:
+        spill_val = None
+    spill_status = "fail" if spill_bad else ("pass" if spill_val == 0 else "unsupported")
     status = "fail" if spill_bad else ("warn" if scratch_v else "pass")
     name = d.get(".name") or d.get("name") or d.get("Name") or d.get(".symbol") or "<kernel>"
-    return dict(name=str(name), spill_bytes=spill_val, scratch_bytes=scratch_v,
+    return dict(name=str(name), spill_bytes=spill_val, spill_status=spill_status,
+                scratch_bytes=scratch_v, scratch_reported=scratch is not None,
                 spill_registers=reg_spills,
-                sgpr_spill_count=sgpr_v, vgpr_spill_count=vgpr_v,
+                sgpr_spill_count=sgpr, vgpr_spill_count=vgpr,
                 status=status)
 
 
@@ -317,9 +329,17 @@ def probe(blob, exit_code=None):
     spill_total = (sum(r["spill_bytes"] for r in rows)
                    if all(r["spill_bytes"] is not None for r in rows) else None)
     spill_status = "fail" if bad else ("unsupported" if spill_total is None else "pass")
+    spill_regs = (sum(r["spill_registers"] for r in rows)
+                  if all(r["spill_registers"] is not None for r in rows) else None)
+    sgpr_total = (sum(r["sgpr_spill_count"] for r in rows)
+                  if all(r["sgpr_spill_count"] is not None for r in rows) else None)
+    vgpr_total = (sum(r["vgpr_spill_count"] for r in rows)
+                  if all(r["vgpr_spill_count"] is not None for r in rows) else None)
     result = dict(status=status,
                   spill_bytes=dict(value=spill_total, status=spill_status),
-                  spill_registers=sum(r["spill_registers"] for r in rows),
+                  spill_registers=spill_regs,
+                  sgpr_spill_count=sgpr_total,
+                  vgpr_spill_count=vgpr_total,
                   scratch_bytes=sum(r["scratch_bytes"] for r in rows),
                   spills=len(bad), scratch_warnings=len(warns),
                   spill_kernels=bad, scratch_warning_kernels=warns,

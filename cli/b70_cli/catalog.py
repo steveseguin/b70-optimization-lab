@@ -20,22 +20,22 @@ from .hardware import PATH_SEPARATOR, WINDOWS, get_b70_home
 GITHUB_REPO = "steveseguin/b70-optimization-lab"
 
 B70_RUNTIME_RELEASE = {
-    "tag": "arcane-v2.9-universal",
-    "version": "v2.9-universal",
-    "asset_name": "arcane-v2.9-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+    "tag": "arcane-v2.10-universal",
+    "version": "v2.10-universal",
+    "asset_name": "arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
     "asset_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.9-universal/arcane-v2.9-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+        "arcane-v2.10-universal/arcane-v2.10-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
     ),
-    "asset_sha256": "f35dd83ce9a90460a37bf7cb74609cf2d85235ebe665b84887813f8e5e37bf8c",
-    "asset_bytes": 96070232,
+    "asset_sha256": "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8",
+    "asset_bytes": 96690255,
     "manifest_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.9-universal/manifest.json"
+        "arcane-v2.10-universal/manifest.json"
     ),
     "checksums_url": (
         f"https://github.com/{GITHUB_REPO}/releases/download/"
-        "arcane-v2.9-universal/SHA256SUMS.txt"
+        "arcane-v2.10-universal/SHA256SUMS.txt"
     ),
 }
 
@@ -71,6 +71,9 @@ ARCANE_ARCHIVE_CAPS = {
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
     # Wave-74 (422d300be9), arcane-v2.9-universal (Studio P0-P3B, H1A/H1B, NC8/IKC1B, bundled serve modules, ikc-v0.9-internal, #761/#753/#768).
     ("arcane-v2.9-universal", "f35dd83ce9a90460a37bf7cb74609cf2d85235ebe665b84887813f8e5e37bf8c"):
+        {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
+    # Wave-75M4R (31d3740fdd), arcane-v2.10-universal (MiniCPM-o 5.5 full 4-tower omni + Canvas M-RoPE + 0-ULP duplex SNAP/REWIND, Wave-NC10, Muse O/X/AA).
+    ("arcane-v2.10-universal", "d1c71ad0a0db77ddd4aa9979aa44559125b522e95beafb6ef2eeef2ba42e87c8"):
         {"deepseek2", "glm4moelite", "lfm2", "lfm2moe", "minicpm5", "deepseek41", "muse-glimmer", "embedded-nextn"},
 }
 
@@ -208,7 +211,7 @@ class ModelFileSpec:
     revision: str = "main"
     bytes_size: int = 0
     sha256: str = ""
-    role: str = "main"  # main | metadata | dflash | drafter | drafter_alt | vision | shard | engram (an NVMe-resident shard, not VRAM)
+    role: str = "main"  # main | metadata | dflash | drafter | drafter_alt | vision | audio | tts | token2wav | shard | engram
     hf_subdir: str = ""
     local_filenames: tuple[str, ...] = ()
     supported: bool = True  # False lists a future companion without pulling it.
@@ -412,6 +415,61 @@ def _gemma_e4b_entry(quant: str, size: int, aliases: list[str]) -> ModelEntry:
         ],
         "Gemma 4 E4B with vision and audio support, optional BF16 projector and Q8_0 MTP drafter.",
     )
+
+
+def _minicpmo55_entry() -> ModelEntry:
+    repo = "openbmb/MiniCPM-o-5_5-gguf"
+    rev = "002d2dcc2976b2a8619b6ee9d8fd6e9898a9557b"
+    files = [
+        ModelFileSpec("MiniCPM-o-5_5-Q4_K_M.gguf", repo, rev, 21166323776,
+                      sha256="20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b", role="main"),
+        ModelFileSpec("MiniCPM-o-5_5-vision-F16.gguf", repo, rev, 1106898496,
+                      sha256="f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b",
+                      role="vision", hf_subdir="vision"),
+        ModelFileSpec("MiniCPM-o-5_5-audio-F16.gguf", repo, rev, 630791392,
+                      sha256="b7e0f0c105a0acfd4da33c858c50e69a2bb57f68f81d8fdf89f26cd386f45cef",
+                      role="audio", hf_subdir="audio"),
+        ModelFileSpec("MiniCPM-o-5_5-tts-F16.gguf", repo, rev, 837197888,
+                      sha256="124ecc2d496e5cd44a694bb47db9fbc2247d73be987e77ce979591f9be03f521",
+                      role="tts", hf_subdir="tts"),
+        ModelFileSpec("MiniCPM-o-5_5-projector-F16.gguf", repo, rev, 4331808,
+                      sha256="3e60e7ecb957016c24c502f23358af95127116e6010445439ef063176f7353fd",
+                      role="tts", hf_subdir="tts"),
+        ModelFileSpec("encoder.gguf", repo, rev, 151338848,
+                      sha256="b8184d7a78d5bc40ae88aee946fdec898f4dd07f10fc966258dc951dc5db93b8",
+                      role="token2wav", hf_subdir="token2wav-gguf"),
+        ModelFileSpec("flow_matching.gguf", repo, rev, 458250144,
+                      sha256="f8d710a1bd986f2a4e8e826df42580f10b7f700150a653c4f6534d0bb8b00ad7",
+                      role="token2wav", hf_subdir="token2wav-gguf"),
+        ModelFileSpec("flow_extra.gguf", repo, rev, 13663232,
+                      sha256="df73ff4e43f7b1f96b8ffcf546c5d0fc49fa177c3d9f6d5c4b9acfe9e61c4905",
+                      role="token2wav", hf_subdir="token2wav-gguf"),
+        ModelFileSpec("causal_hift.gguf", repo, rev, 83079104,
+                      sha256="9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73",
+                      role="token2wav", hf_subdir="token2wav-gguf"),
+        ModelFileSpec("prompt_cache.gguf", repo, rev, 211612928,
+                      sha256="419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486",
+                      role="token2wav", hf_subdir="token2wav-gguf"),
+    ]
+    entry = _native_entry(
+        "minicpm-o-5.5",
+        "MiniCPM-o 5.5 (Q4_K_M + Omni)",
+        "qwen35moe",
+        ["minicpm-o", "minicpmo", "minicpmo55", "minicpm-o-5.5-q4km"],
+        files,
+        summary=(
+            "Official Apache-2.0 4-tower omni stack on 1x Arc Pro B70: Qwen3.5-MoE Thinker + SigLIP/minicpmo5 Vision "
+            "+ Whisper-medium Audio + Llama-768 TTS + token2wav Conformer/DiT/HiFT vocoder + Canvas M-RoPE + 0-ULP "
+            "duplex SNAP/REWIND. All 10 GGUFs (22.97 GiB) fit simultaneously (23.86 GiB @ 8K, 26.20 GiB @ 131K)."
+        ),
+    )
+    entry.min_b70_cards = 1
+    entry.modality = "omni"
+    entry.verified_tps = (
+        "1x B70 (Stage 3C source build, Q4_K_M, no draft, 16-bit KV): 129.3-141.2 Lossless / 135.7-141.4 Balanced tok/s; "
+        "8K prefill 2,893.7 Lossless / 3,815.9 Balanced tok/s; all 10 omni GGUFs fit 23.86 GiB @ 8K / 26.20 GiB @ 131K"
+    )
+    return entry
 
 
 def built_in_catalog() -> list[ModelEntry]:
@@ -992,6 +1050,7 @@ def built_in_catalog() -> list[ModelEntry]:
             ],
             release=B70_RUNTIME_RELEASE,
         ),
+        _minicpmo55_entry(),
         ModelEntry(
             id="ltx-2.5",
             name="LTX-2.5 22B (BF16 distilled audio-video)",
@@ -1398,6 +1457,13 @@ def standalone_ple_bytes(primary: Path, ple_path: str | None) -> int:
 
 def _gguf_sidecars(p: Path, arch: str, files: list[ModelFileSpec] | None = None) -> tuple[str | None, str | None]:
     drafter, vision = _find_sidecars(p, files)
+    if vision is None and files:
+        for spec in files:
+            if spec.role == "vision" and spec.hf_subdir:
+                candidate = p.parent / spec.hf_subdir / spec.filename
+                if candidate.is_file():
+                    vision = str(candidate)
+                    break
     if arch == "muse-glimmer":
         # The local projector attaches automatically. DFlash-2 stays opt-in via --draft.
         return None, vision
@@ -1510,6 +1576,92 @@ def _local_gguf_name(path: Path, meta: dict[str, Any]) -> str:
     return name
 
 
+_COMPANION_ROLES = frozenset({
+    "vision", "audio", "tts", "token2wav", "drafter", "drafter_alt", "shard", "engram",
+})
+
+
+def _catalog_companion_paths(base_dir: Path, entry: ModelEntry, main_subdir: str = "") -> set[str]:
+    """Return resolved paths of existing catalog companion GGUFs at expected locations under base_dir."""
+    found: set[str] = set()
+    roots = [base_dir]
+    if main_subdir and base_dir.name.lower() == main_subdir.lower() and base_dir.parent != base_dir:
+        roots.append(base_dir.parent)
+    for spec in entry.files:
+        if spec.role not in _COMPANION_ROLES:
+            continue
+        names = [n for n in (*spec.local_filenames, spec.filename) if n.lower().endswith(".gguf")]
+        if not names:
+            continue
+        for root in roots:
+            folders = [root]
+            if spec.hf_subdir:
+                folders.append(root / spec.hf_subdir)
+            for folder in folders:
+                for fname in names:
+                    cand = folder / fname
+                    try:
+                        if cand.is_file():
+                            found.add(str(cand.resolve()))
+                    except OSError:
+                        continue
+    return found
+
+
+def _catalog_partial_companion_paths(entry: ModelEntry, by_name: dict[str, list[Path]]) -> set[str]:
+    """Exclude companions from recognizable catalog-owned partial downloads without hiding unrelated GGUFs."""
+    companions = [
+        f for f in entry.files
+        if f.role in _COMPANION_ROLES
+        and any(n.lower().endswith(".gguf") for n in (*f.local_filenames, f.filename))
+    ]
+    if not companions:
+        return set()
+    main_names = [
+        n for f in entry.files
+        if f.role == "main" and f.filename != "config.json" and f.filename.lower().endswith(".gguf")
+        for n in (*f.local_filenames, f.filename)
+    ]
+    main_tokens: set[str] = set()
+    for name in main_names:
+        main_tokens.update(_model_tokens(Path(name)))
+    repo_dir_names = (
+        {entry.hf_repo.split("/")[-1].lower(), entry.hf_repo.replace("/", "--").lower()}
+        if entry.hf_repo else set()
+    )
+
+    owned_roots: set[Path] = set()
+    for spec in companions:
+        names = [n for n in (*spec.local_filenames, spec.filename) if n.lower().endswith(".gguf")]
+        spec_tokens = _model_tokens(Path(spec.filename))
+        is_model_specific = bool(main_tokens) and main_tokens <= spec_tokens
+        for name in names:
+            for p in by_name.get(name.lower(), []):
+                if spec.hf_subdir and p.parent.name.lower() == spec.hf_subdir.lower() and p.parent.parent != p.parent:
+                    base = p.parent.parent
+                else:
+                    base = p.parent
+                if ((repo_dir_names and base.name.lower() in repo_dir_names)
+                        or is_model_specific
+                        or any((base / f"{mn}.part").is_file() for mn in main_names)):
+                    owned_roots.add(base)
+
+    found: set[str] = set()
+    for root in owned_roots:
+        found.update(_catalog_companion_paths(root, entry))
+    return found
+
+
+def _catalog_files_for_main(path: Path) -> list[ModelFileSpec] | None:
+    """Return the built-in catalog file list if path matches a catalog main GGUF filename."""
+    low = path.name.lower()
+    for entry in built_in_catalog():
+        for spec in entry.files:
+            if spec.role == "main" and low in {n.lower() for n in (*spec.local_filenames, spec.filename)}:
+                return entry.files
+    return None
+
+
 def discover_models(
     extra_dirs: list[str | Path] | None = None,
     *,
@@ -1542,10 +1694,12 @@ def discover_models(
                           for p in by_name.get(name.lower(), [])]
             if not candidates:
                 continue
+            # Exclude all matched copies of this main GGUF and their expected catalog companions across search roots.
+            matched_paths.update(str(p.resolve()) for p in candidates)
+            for cand in candidates:
+                matched_paths.update(_catalog_companion_paths(cand.parent, entry, fspec.hf_subdir))
             hit = candidates[-1]
             if shards or omit_engram:
-                # Incomplete copies should not appear as separate installed models.
-                matched_paths.update(str(p.resolve()) for p in candidates)
                 hit = next(
                     (p for p in reversed(candidates) if _complete_shard_set(p, [fspec, *shards])),
                     None,
@@ -1554,13 +1708,13 @@ def discover_models(
                     continue
             if not entry.local_path:
                 entry.local_path = str(hit)
-                matched_paths.add(str(hit.resolve()))
                 entry.drafter_path, entry.vision_path = _gguf_sidecars(hit, entry.architecture, entry.files)
                 entry.ple_path = (
                     str(Path(allow_standalone_ple).expanduser()) if omit_engram
                     else _gguf_ple(hit, entry.architecture)
                 )
                 entry.size_bytes = split_shard_total_bytes(hit) + standalone_ple_bytes(hit, entry.ple_path)
+        matched_paths.update(_catalog_partial_companion_paths(entry, by_name))
 
     # Add any other discovered local main GGUFs automatically as Tier 1 (if arch matches) or Tier 2
     for p in local_ggufs:
@@ -1582,7 +1736,7 @@ def discover_models(
         else:
             tier, engine, rel = 2, "llama-server", None
         slug = p.stem.lower().replace("_", "-")
-        drafter, vision = _gguf_sidecars(p, arch)
+        drafter, vision = _gguf_sidecars(p, arch, _catalog_files_for_main(p))
         ple = _gguf_ple(p, arch)
         entries.append(
             ModelEntry(
@@ -1702,7 +1856,7 @@ def resolve_model(
             tier, engine, rel = 1, "b70-universal", B70_UNIVERSAL_RELEASE
         else:
             tier, engine, rel = 2, "llama-server", None
-        drafter, vision = _gguf_sidecars(p, arch)
+        drafter, vision = _gguf_sidecars(p, arch, _catalog_files_for_main(p))
         standalone_ok = bool(
             allow_standalone_ple and isinstance(allow_standalone_ple, str)
             and arch in ("qwen4exp", DEEPSEEK41_ARCH)

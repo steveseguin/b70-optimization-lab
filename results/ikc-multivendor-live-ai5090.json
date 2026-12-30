@@ -1,0 +1,1639 @@
+{
+  "wave": "AY",
+  "track": "live-multivendor-ikc-ai5090-post-789",
+  "start_utc": "2026-12-30T11:06:48.321866+00:00",
+  "end_utc": "2026-12-30T11:06:55.520169+00:00",
+  "environment": {
+    "tools": {
+      "nvcc": {
+        "installed_on_path": true,
+        "path": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9\\bin\\nvcc.EXE"
+      },
+      "ptxas": {
+        "installed_on_path": true,
+        "path": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9\\bin\\ptxas.EXE"
+      },
+      "cuobjdump": {
+        "installed_on_path": true,
+        "path": "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9\\bin\\cuobjdump.EXE"
+      },
+      "nvidia-smi": {
+        "installed_on_path": true,
+        "path": "C:\\WINDOWS\\system32\\nvidia-smi.EXE"
+      },
+      "vulkaninfo": {
+        "installed_on_path": true,
+        "path": "C:\\WINDOWS\\system32\\vulkaninfo.EXE"
+      },
+      "glslc": {
+        "installed_on_path": false,
+        "path": null
+      },
+      "glslangValidator": {
+        "installed_on_path": false,
+        "path": null
+      },
+      "spirv-val": {
+        "installed_on_path": false,
+        "path": null
+      },
+      "spirv-as": {
+        "installed_on_path": false,
+        "path": null
+      },
+      "hipcc": {
+        "installed_on_path": false,
+        "path": null
+      },
+      "amdclang++": {
+        "installed_on_path": false,
+        "path": null
+      },
+      "llvm-objdump": {
+        "installed_on_path": false,
+        "path": null
+      },
+      "ocloc": {
+        "installed_on_path": false,
+        "path": null,
+        "staged_path": "C:\\Users\\Steve\\AppData\\Local\\Temp\\ArcaneXeCheck\\campaign\\igc9261\\ocloc.exe"
+      },
+      "icx": {
+        "installed_on_path": false,
+        "path": null,
+        "staged_path": "C:\\Users\\Steve\\AppData\\Local\\Temp\\ArcaneXeCheck\\oneapi\\Library\\bin\\icx.exe"
+      },
+      "cl": {
+        "installed_on_path": false,
+        "path": null,
+        "staged_path": "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat"
+      }
+    },
+    "versions": {
+      "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Apr__9_19:29:17_Pacific_Daylight_Time_2025\nCuda compilation tools, release 12.9, V12.9.41\nBuild cuda_12.9.r12.9/compiler.35813241_0",
+      "ptxas": "ptxas: NVIDIA (R) Ptx optimizing assembler\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Apr__9_19:27:47_Pacific_Daylight_Time_2025\nCuda compilation tools, release 12.9, V12.9.41\nBuild cuda_12.9.r12.9/compiler.35813241_0",
+      "cuobjdump": "cuobjdump: NVIDIA (R) fat binary listing tool\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Fri_Mar_14_01:10:19_Pacific_Daylight_Time_2025\nCuda compilation tools, release 12.9, V12.9.26\nBuild cuda_12.9.r12.9/compiler.35688046_0",
+      "nvidia-smi": "NVIDIA TITAN RTX, 00000000:02:00.0, 0x1E0210DE, 610.47, 24576 MiB",
+      "ocloc": "32.0.101.9176 (26.43)"
+    },
+    "gpus": [
+      {
+        "Name": "AMD Radeon RX 9060 XT",
+        "PNPDeviceID": "PCI\\VEN_1002&DEV_7590&SUBSYS_06391043&REV_C0\\6&231DE718&0&000000E8",
+        "DriverVersion": "32.0.22042.14002"
+      },
+      {
+        "Name": "Intel(R) Graphics",
+        "PNPDeviceID": "PCI\\VEN_8086&DEV_7D67&SUBSYS_D0001458&REV_06\\3&11583659&0&10",
+        "DriverVersion": "32.0.101.9261"
+      },
+      {
+        "Name": "NVIDIA TITAN RTX",
+        "PNPDeviceID": "PCI\\VEN_10DE&DEV_1E02&SUBSYS_12A310DE&REV_A1\\4&272C504F&0&0030",
+        "DriverVersion": "32.0.16.1047"
+      }
+    ],
+    "host": {
+      "os": "Windows 11 (10.0.26200)",
+      "machine": "AMD64",
+      "python": "3.12.10"
+    },
+    "ikc_pyz": {
+      "path": "ikc/ikc.pyz",
+      "bytes": 110875,
+      "sha256": "c6de5ebbd1032bc2555ecd86b685c8112e3bc8acadba94e90fed48a1eb9419e3"
+    }
+  },
+  "profiles": {
+    "nvidia-cuda": {
+      "status": "live_verified",
+      "arch": "sm_75",
+      "artifacts": {
+        "clean": {
+          "cu_sha256": "5484e0f8fa64c46cb7bb42cd1c0bdbba2965ab77f6c9d68434dc5f2751221102",
+          "cubin_bytes": 4008,
+          "cubin_sha256": "6eee16a40b2e1a25beb57d79de0f670fa1043695af0d01055de8863a6fb694b0",
+          "ptxas_log_sha256": "57a2f6ac8d3284af399dedb3c2585c84d4149e5a440c2c79b0b4b4575aa6a53b",
+          "ptxas_log_text": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'q8_0_planar_gemm_clean' for 'sm_75'\nptxas info    : Function properties for q8_0_planar_gemm_clean\n    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 38 registers, used 0 barriers, 396 bytes cmem[0]\nptxas info    : Compile time = 0.000 ms\nnv_clean.cu",
+          "ptxas_scan": {
+            "command": "python -I -S ikc/ikc.pyz scan nv_clean.ptxas.log --profile nvidia-cuda --json",
+            "exit_code": 0,
+            "report": {
+              "status": "pass",
+              "spill_bytes": {
+                "value": 0,
+                "status": "pass"
+              },
+              "stack_frame_bytes": 0,
+              "spills": 0,
+              "scratch_warnings": 0,
+              "spill_kernels": [],
+              "scratch_warning_kernels": [],
+              "kernels": [
+                {
+                  "name": "q8_0_planar_gemm_clean",
+                  "format": "ptxas",
+                  "registers": 38,
+                  "spill_stores_bytes": 0,
+                  "spill_loads_bytes": 0,
+                  "stack_frame_bytes": 0,
+                  "spill_bytes": 0,
+                  "status": "pass"
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 0,
+              "profile_id": "nvidia-cuda",
+              "sha256": "57a2f6ac8d3284af399dedb3c2585c84d4149e5a440c2c79b0b4b4575aa6a53b"
+            }
+          },
+          "cuobj_log_sha256": "7e220f346432bf7c768057d75ce7ddd215cb9864bf8f3e7f4f3bc6cc933f5f69",
+          "cuobj_log_text": "Resource usage:\n Common:\n  GLOBAL:0\n Function q8_0_planar_gemm_clean:\n  REG:38 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:396 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "cuobj_scan": {
+            "command": "python -I -S ikc/ikc.pyz scan nv_clean.cuobj.log --profile nvidia-cuda --json",
+            "exit_code": 0,
+            "report": {
+              "status": "pass",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "stack_frame_bytes": 0,
+              "spills": 0,
+              "scratch_warnings": 0,
+              "spill_kernels": [],
+              "scratch_warning_kernels": [],
+              "kernels": [
+                {
+                  "name": "q8_0_planar_gemm_clean",
+                  "format": "cuobjdump",
+                  "registers": 38,
+                  "spill_stores_bytes": null,
+                  "spill_loads_bytes": null,
+                  "stack_frame_bytes": 0,
+                  "spill_bytes": null,
+                  "status": "pass",
+                  "cuobj_stack_bytes": 0,
+                  "cuobj_local_bytes": 0
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 0,
+              "profile_id": "nvidia-cuda",
+              "sha256": "7e220f346432bf7c768057d75ce7ddd215cb9864bf8f3e7f4f3bc6cc933f5f69"
+            }
+          }
+        },
+        "spill": {
+          "cu_sha256": "ec4f8d9cabedcdc8f8c4cc50ee1f90bdb59e7995098ead243a771710a2209c55",
+          "cubin_bytes": 28072,
+          "cubin_sha256": "16ec8703d8ab780003739c580999ce9507fee43858a076e2ab85c0f4180cfd8c",
+          "ptxas_log_sha256": "d93eeb3be40e0b90e1147ddbed99ff85ff88febad3229b31fe6895f4dde16891",
+          "ptxas_log_text": "ptxas info    : Overriding maximum register limit 256 for 'q8_0_planar_spill' with  24 of maxrregcount option\nptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'q8_0_planar_spill' for 'sm_75'\nptxas info    : Function properties for q8_0_planar_spill\n    464 bytes stack frame, 960 bytes spill stores, 1128 bytes spill loads\nptxas info    : Used 24 registers, used 0 barriers, 464 bytes cumulative stack size, 372 bytes cmem[0]\nptxas info    : Compile time = 0.000 ms\nnv_spill.cu",
+          "ptxas_scan": {
+            "command": "python -I -S ikc/ikc.pyz scan nv_spill.ptxas.log --profile nvidia-cuda --json",
+            "exit_code": 1,
+            "report": {
+              "status": "fail",
+              "spill_bytes": {
+                "value": 2088,
+                "status": "fail"
+              },
+              "stack_frame_bytes": 464,
+              "spills": 1,
+              "scratch_warnings": 0,
+              "spill_kernels": [
+                {
+                  "name": "q8_0_planar_spill",
+                  "format": "ptxas",
+                  "registers": 24,
+                  "spill_stores_bytes": 960,
+                  "spill_loads_bytes": 1128,
+                  "stack_frame_bytes": 464,
+                  "spill_bytes": 2088,
+                  "status": "fail"
+                }
+              ],
+              "scratch_warning_kernels": [],
+              "kernels": [
+                {
+                  "name": "q8_0_planar_spill",
+                  "format": "ptxas",
+                  "registers": 24,
+                  "spill_stores_bytes": 960,
+                  "spill_loads_bytes": 1128,
+                  "stack_frame_bytes": 464,
+                  "spill_bytes": 2088,
+                  "status": "fail"
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 1,
+              "error": "register spill usage detected",
+              "profile_id": "nvidia-cuda",
+              "sha256": "d93eeb3be40e0b90e1147ddbed99ff85ff88febad3229b31fe6895f4dde16891"
+            }
+          },
+          "cuobj_log_sha256": "d3bd5433b7a20f34c2eb75ced315c52731c51d21ade2e287520ed75a5c7616e7",
+          "cuobj_log_text": "Resource usage:\n Common:\n  GLOBAL:0\n Function q8_0_planar_spill:\n  REG:24 STACK:464 SHARED:0 LOCAL:0 CONSTANT[0]:372 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "cuobj_scan": {
+            "command": "python -I -S ikc/ikc.pyz scan nv_spill.cuobj.log --profile nvidia-cuda --json",
+            "exit_code": 0,
+            "report": {
+              "status": "warn",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "stack_frame_bytes": 464,
+              "spills": 0,
+              "scratch_warnings": 1,
+              "spill_kernels": [],
+              "scratch_warning_kernels": [
+                {
+                  "name": "q8_0_planar_spill",
+                  "format": "cuobjdump",
+                  "registers": 24,
+                  "spill_stores_bytes": null,
+                  "spill_loads_bytes": null,
+                  "stack_frame_bytes": 464,
+                  "spill_bytes": null,
+                  "status": "warn",
+                  "cuobj_stack_bytes": 464,
+                  "cuobj_local_bytes": 0
+                }
+              ],
+              "kernels": [
+                {
+                  "name": "q8_0_planar_spill",
+                  "format": "cuobjdump",
+                  "registers": 24,
+                  "spill_stores_bytes": null,
+                  "spill_loads_bytes": null,
+                  "stack_frame_bytes": 464,
+                  "spill_bytes": null,
+                  "status": "warn",
+                  "cuobj_stack_bytes": 464,
+                  "cuobj_local_bytes": 0
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 0,
+              "profile_id": "nvidia-cuda",
+              "sha256": "d3bd5433b7a20f34c2eb75ced315c52731c51d21ade2e287520ed75a5c7616e7"
+            }
+          }
+        },
+        "stack": {
+          "cu_sha256": "953582a10924e20c34cfcb7a29e01672f26a31056235c58c97244dc130d7da45",
+          "cubin_bytes": 7976,
+          "cubin_sha256": "bc228e0a5e69ec5701df862bae4a1847bdce1b1aa109938ae7446d01b5e14a90",
+          "ptxas_log_sha256": "a9392f9652ab492a466de61c99f7b57028982aee74da5cd0d05c18561e516ee0",
+          "ptxas_log_text": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'q8_0_planar_stack' for 'sm_75'\nptxas info    : Function properties for q8_0_planar_stack\n    64 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\nptxas info    : Used 46 registers, used 0 barriers, 64 bytes cumulative stack size, 376 bytes cmem[0]\nptxas info    : Compile time = 0.000 ms\nnv_stack.cu",
+          "ptxas_scan": {
+            "command": "python -I -S ikc/ikc.pyz scan nv_stack.ptxas.log --profile nvidia-cuda --json",
+            "exit_code": 0,
+            "report": {
+              "status": "warn",
+              "spill_bytes": {
+                "value": 0,
+                "status": "pass"
+              },
+              "stack_frame_bytes": 64,
+              "spills": 0,
+              "scratch_warnings": 1,
+              "spill_kernels": [],
+              "scratch_warning_kernels": [
+                {
+                  "name": "q8_0_planar_stack",
+                  "format": "ptxas",
+                  "registers": 46,
+                  "spill_stores_bytes": 0,
+                  "spill_loads_bytes": 0,
+                  "stack_frame_bytes": 64,
+                  "spill_bytes": 0,
+                  "status": "warn"
+                }
+              ],
+              "kernels": [
+                {
+                  "name": "q8_0_planar_stack",
+                  "format": "ptxas",
+                  "registers": 46,
+                  "spill_stores_bytes": 0,
+                  "spill_loads_bytes": 0,
+                  "stack_frame_bytes": 64,
+                  "spill_bytes": 0,
+                  "status": "warn"
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 0,
+              "profile_id": "nvidia-cuda",
+              "sha256": "a9392f9652ab492a466de61c99f7b57028982aee74da5cd0d05c18561e516ee0"
+            }
+          },
+          "cuobj_log_sha256": "baa9371669a6f003e0f56370dcfc9d0a6320948d63fe466de3dd3127e512d6d3",
+          "cuobj_log_text": "Resource usage:\n Common:\n  GLOBAL:0\n Function q8_0_planar_stack:\n  REG:46 STACK:64 SHARED:0 LOCAL:0 CONSTANT[0]:376 TEXTURE:0 SURFACE:0 SAMPLER:0",
+          "cuobj_scan": {
+            "command": "python -I -S ikc/ikc.pyz scan nv_stack.cuobj.log --profile nvidia-cuda --json",
+            "exit_code": 0,
+            "report": {
+              "status": "warn",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "stack_frame_bytes": 64,
+              "spills": 0,
+              "scratch_warnings": 1,
+              "spill_kernels": [],
+              "scratch_warning_kernels": [
+                {
+                  "name": "q8_0_planar_stack",
+                  "format": "cuobjdump",
+                  "registers": 46,
+                  "spill_stores_bytes": null,
+                  "spill_loads_bytes": null,
+                  "stack_frame_bytes": 64,
+                  "spill_bytes": null,
+                  "status": "warn",
+                  "cuobj_stack_bytes": 64,
+                  "cuobj_local_bytes": 0
+                }
+              ],
+              "kernels": [
+                {
+                  "name": "q8_0_planar_stack",
+                  "format": "cuobjdump",
+                  "registers": 46,
+                  "spill_stores_bytes": null,
+                  "spill_loads_bytes": null,
+                  "stack_frame_bytes": 64,
+                  "spill_bytes": null,
+                  "status": "warn",
+                  "cuobj_stack_bytes": 64,
+                  "cuobj_local_bytes": 0
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 0,
+              "profile_id": "nvidia-cuda",
+              "sha256": "baa9371669a6f003e0f56370dcfc9d0a6320948d63fe466de3dd3127e512d6d3"
+            }
+          }
+        }
+      },
+      "compares": {
+        "ptxas_clean_vs_cuobj_clean_775": {
+          "command": "python -I -S ikc/ikc.pyz compare nv_clean.ptxas.scan.json nv_clean.cuobj.scan.json --json",
+          "exit_code": 5,
+          "report": {
+            "kind": "scan",
+            "ok": false,
+            "status": "unsupported",
+            "profile_id": "nvidia-cuda",
+            "baseline_status": "pass",
+            "candidate_status": "pass",
+            "baseline_spills": 0,
+            "candidate_spills": 0,
+            "new_spills": [],
+            "new_scratch_warnings": [],
+            "error": "spill coverage is unsupported on baseline or candidate; unknown cannot pass against known zero"
+          }
+        },
+        "cuobj_clean_vs_ptxas_clean_775": {
+          "command": "python -I -S ikc/ikc.pyz compare nv_clean.cuobj.scan.json nv_clean.ptxas.scan.json --json",
+          "exit_code": 5,
+          "report": {
+            "kind": "scan",
+            "ok": false,
+            "status": "unsupported",
+            "profile_id": "nvidia-cuda",
+            "baseline_status": "pass",
+            "candidate_status": "pass",
+            "baseline_spills": 0,
+            "candidate_spills": 0,
+            "new_spills": [],
+            "new_scratch_warnings": [],
+            "error": "spill coverage is unsupported on baseline or candidate; unknown cannot pass against known zero"
+          }
+        },
+        "ptxas_clean_vs_ptxas_spill": {
+          "command": "python -I -S ikc/ikc.pyz compare nv_clean.ptxas.scan.json nv_spill.ptxas.scan.json --json",
+          "exit_code": 1,
+          "report": {
+            "kind": "scan",
+            "ok": false,
+            "status": "fail",
+            "profile_id": "nvidia-cuda",
+            "baseline_status": "pass",
+            "candidate_status": "fail",
+            "baseline_spills": 0,
+            "candidate_spills": 1,
+            "new_spills": [
+              {
+                "kernel": "q8_0_planar_spill",
+                "changes": {
+                  "spill_bytes": {
+                    "baseline": 0,
+                    "candidate": 2088
+                  }
+                }
+              }
+            ],
+            "new_scratch_warnings": []
+          }
+        },
+        "ptxas_clean_vs_ptxas_clean": {
+          "command": "python -I -S ikc/ikc.pyz compare nv_clean.ptxas.scan.json nv_clean.ptxas.scan.json --json",
+          "exit_code": 0,
+          "report": {
+            "kind": "scan",
+            "ok": true,
+            "status": "pass",
+            "profile_id": "nvidia-cuda",
+            "baseline_status": "pass",
+            "candidate_status": "pass",
+            "baseline_spills": 0,
+            "candidate_spills": 0,
+            "new_spills": [],
+            "new_scratch_warnings": []
+          }
+        }
+      }
+    },
+    "amd-rocm": {
+      "status": "live_verified",
+      "compilation_route": "Windows OpenCL.dll -> amd_comgr_3.dll -> AMDGPU ELF64 HSACO (hipcc/amdclang++ not installed on Windows host)",
+      "device": {
+        "platform_name": "AMD Accelerated Parallel Processing",
+        "platform_version": "OpenCL 2.1 AMD-APP (3661.0)",
+        "platform_vendor": "Advanced Micro Devices, Inc.",
+        "device_name": "gfx1200",
+        "device_version": "OpenCL 2.0 AMD-APP (3661.0)",
+        "driver_version": "3661.0 (PAL,LC)"
+      },
+      "artifacts": {
+        "clean": {
+          "cl_sha256": "7e88049b8d771db90be8d74c1601559346e0894fbc3cbba65d8d16cc140e8929",
+          "hsaco_bytes": 4928,
+          "hsaco_sha256": "2187aec0b6f32cf2f552c42ec2a1b140d5e52f5f0d30058d7db06e77352351ee",
+          "elf_magic": "7f454c46",
+          "raw_metadata_fields": [
+            {
+              "section": ".note",
+              "note_owner": "AMDGPU",
+              "note_type": 32,
+              "encoding": "msgpack",
+              "kernel_name": "amd_q8p_clean",
+              "present_spill_scratch_keys": {
+                ".sgpr_spill_count": 0,
+                ".vgpr_spill_count": 0,
+                ".private_segment_fixed_size": 0
+              },
+              "has_sgpr_spill_count": true,
+              "has_vgpr_spill_count": true,
+              "has_explicit_spill_bytes": false,
+              "has_private_segment_fixed_size": true
+            }
+          ],
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan amd_clean.hsaco --profile amd-rocm --json",
+            "exit_code": 0,
+            "report": {
+              "status": "pass",
+              "spill_bytes": {
+                "value": 0,
+                "status": "pass"
+              },
+              "spill_registers": 0,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 0,
+              "scratch_bytes": 0,
+              "spills": 0,
+              "scratch_warnings": 0,
+              "spill_kernels": [],
+              "scratch_warning_kernels": [],
+              "kernels": [
+                {
+                  "name": "amd_q8p_clean",
+                  "spill_bytes": 0,
+                  "spill_status": "pass",
+                  "scratch_bytes": 0,
+                  "scratch_reported": true,
+                  "spill_registers": 0,
+                  "sgpr_spill_count": 0,
+                  "vgpr_spill_count": 0,
+                  "status": "pass"
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 0,
+              "profile_id": "amd-rocm",
+              "sha256": "2187aec0b6f32cf2f552c42ec2a1b140d5e52f5f0d30058d7db06e77352351ee"
+            }
+          }
+        },
+        "spill": {
+          "cl_sha256": "cc429b274b0c14d3f64f23528c812c156fb791bf920f376c6d0631ccb6f1e082",
+          "hsaco_bytes": 60864,
+          "hsaco_sha256": "005ac7bc3500b6dfa376e5a437292fffb06c6dd20c457a4a43afdd44fa63f672",
+          "elf_magic": "7f454c46",
+          "raw_metadata_fields": [
+            {
+              "section": ".note",
+              "note_owner": "AMDGPU",
+              "note_type": 32,
+              "encoding": "msgpack",
+              "kernel_name": "amd_q8p_spill",
+              "present_spill_scratch_keys": {
+                ".sgpr_spill_count": 0,
+                ".vgpr_spill_count": 133,
+                ".private_segment_fixed_size": 316
+              },
+              "has_sgpr_spill_count": true,
+              "has_vgpr_spill_count": true,
+              "has_explicit_spill_bytes": false,
+              "has_private_segment_fixed_size": true
+            }
+          ],
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan amd_spill.hsaco --profile amd-rocm --json",
+            "exit_code": 1,
+            "report": {
+              "status": "fail",
+              "spill_bytes": {
+                "value": null,
+                "status": "fail"
+              },
+              "spill_registers": 133,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 133,
+              "scratch_bytes": 316,
+              "spills": 1,
+              "scratch_warnings": 0,
+              "spill_kernels": [
+                {
+                  "name": "amd_q8p_spill",
+                  "spill_bytes": null,
+                  "spill_status": "fail",
+                  "scratch_bytes": 316,
+                  "scratch_reported": true,
+                  "spill_registers": 133,
+                  "sgpr_spill_count": 0,
+                  "vgpr_spill_count": 133,
+                  "status": "fail"
+                }
+              ],
+              "scratch_warning_kernels": [],
+              "kernels": [
+                {
+                  "name": "amd_q8p_spill",
+                  "spill_bytes": null,
+                  "spill_status": "fail",
+                  "scratch_bytes": 316,
+                  "scratch_reported": true,
+                  "spill_registers": 133,
+                  "sgpr_spill_count": 0,
+                  "vgpr_spill_count": 133,
+                  "status": "fail"
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 1,
+              "error": "register spill usage detected",
+              "profile_id": "amd-rocm",
+              "sha256": "005ac7bc3500b6dfa376e5a437292fffb06c6dd20c457a4a43afdd44fa63f672"
+            }
+          }
+        },
+        "scratch": {
+          "cl_sha256": "0f2aaa0107d37b787a330ab6c2f3f7b1162625b3191085f9ac1e973f67395334",
+          "hsaco_bytes": 15568,
+          "hsaco_sha256": "a0f3d068712c0348ed2ebe588eecba1e42353a09803db70ccd8d56bcc422fa9f",
+          "elf_magic": "7f454c46",
+          "raw_metadata_fields": [
+            {
+              "section": ".note",
+              "note_owner": "AMDGPU",
+              "note_type": 32,
+              "encoding": "msgpack",
+              "kernel_name": "amd_q8p_scratch",
+              "present_spill_scratch_keys": {
+                ".sgpr_spill_count": 0,
+                ".vgpr_spill_count": 0,
+                ".private_segment_fixed_size": 260
+              },
+              "has_sgpr_spill_count": true,
+              "has_vgpr_spill_count": true,
+              "has_explicit_spill_bytes": false,
+              "has_private_segment_fixed_size": true
+            }
+          ],
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan amd_scratch.hsaco --profile amd-rocm --json",
+            "exit_code": 0,
+            "report": {
+              "status": "warn",
+              "spill_bytes": {
+                "value": 0,
+                "status": "pass"
+              },
+              "spill_registers": 0,
+              "sgpr_spill_count": 0,
+              "vgpr_spill_count": 0,
+              "scratch_bytes": 260,
+              "spills": 0,
+              "scratch_warnings": 1,
+              "spill_kernels": [],
+              "scratch_warning_kernels": [
+                {
+                  "name": "amd_q8p_scratch",
+                  "spill_bytes": 0,
+                  "spill_status": "pass",
+                  "scratch_bytes": 260,
+                  "scratch_reported": true,
+                  "spill_registers": 0,
+                  "sgpr_spill_count": 0,
+                  "vgpr_spill_count": 0,
+                  "status": "warn"
+                }
+              ],
+              "kernels": [
+                {
+                  "name": "amd_q8p_scratch",
+                  "spill_bytes": 0,
+                  "spill_status": "pass",
+                  "scratch_bytes": 260,
+                  "scratch_reported": true,
+                  "spill_registers": 0,
+                  "sgpr_spill_count": 0,
+                  "vgpr_spill_count": 0,
+                  "status": "warn"
+                }
+              ],
+              "kernel_count": 1,
+              "violating_kernels": 0,
+              "profile_id": "amd-rocm",
+              "sha256": "a0f3d068712c0348ed2ebe588eecba1e42353a09803db70ccd8d56bcc422fa9f"
+            }
+          }
+        }
+      },
+      "compares": {
+        "amd_clean_vs_amd_clean": {
+          "command": "python -I -S ikc/ikc.pyz compare amd_clean.scan.json amd_clean.scan.json --json",
+          "exit_code": 0,
+          "report": {
+            "kind": "scan",
+            "ok": true,
+            "status": "pass",
+            "profile_id": "amd-rocm",
+            "baseline_status": "pass",
+            "candidate_status": "pass",
+            "baseline_spills": 0,
+            "candidate_spills": 0,
+            "new_spills": [],
+            "new_scratch_warnings": []
+          }
+        },
+        "amd_clean_vs_amd_spill": {
+          "command": "python -I -S ikc/ikc.pyz compare amd_clean.scan.json amd_spill.scan.json --json",
+          "exit_code": 1,
+          "report": {
+            "kind": "scan",
+            "ok": false,
+            "status": "fail",
+            "profile_id": "amd-rocm",
+            "baseline_status": "pass",
+            "candidate_status": "fail",
+            "baseline_spills": 0,
+            "candidate_spills": 1,
+            "new_spills": [
+              {
+                "kernel": "amd_q8p_spill",
+                "changes": {
+                  "spill_registers": {
+                    "baseline": 0,
+                    "candidate": 133
+                  },
+                  "vgpr_spill_count": {
+                    "baseline": 0,
+                    "candidate": 133
+                  }
+                }
+              }
+            ],
+            "new_scratch_warnings": []
+          }
+        },
+        "amd_clean_vs_amd_scratch": {
+          "command": "python -I -S ikc/ikc.pyz compare amd_clean.scan.json amd_scratch.scan.json --json",
+          "exit_code": 0,
+          "report": {
+            "kind": "scan",
+            "ok": true,
+            "status": "warn",
+            "profile_id": "amd-rocm",
+            "baseline_status": "pass",
+            "candidate_status": "warn",
+            "baseline_spills": 0,
+            "candidate_spills": 0,
+            "new_spills": [],
+            "new_scratch_warnings": [
+              {
+                "kernel": "amd_q8p_scratch",
+                "metrics": {
+                  "scratch_bytes": 260
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "vulkan": {
+      "status": "live_verified_fail_closed",
+      "note": "glslc/glslangValidator/spirv-val not installed; minimal valid SPIR-V 1.0 shaders compiled directly via vulkan-1.dll with VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR across all 3 Windows Vulkan ICDs. None of the 3 Windows ICDs expose Spill Count or Spill Bytes, so IKC fails closed (rc=5 / unsupported).",
+      "raw_spirv_fail_closed_scan": {
+        "file": "minimal_header.spv",
+        "sha256": "98065727a1ab8303a0aa274573c4eec46a0204fb1ba3f0193d549131308a340a",
+        "scan": {
+          "command": "python -I -S ikc/ikc.pyz scan minimal_header.spv --profile vulkan --json",
+          "exit_code": 5,
+          "report": {
+            "status": "unsupported",
+            "spill_bytes": {
+              "value": null,
+              "status": "unsupported"
+            },
+            "spill_count": {
+              "value": null,
+              "status": "unsupported"
+            },
+            "error": "raw SPIR-V has no driver-JIT statistics; spirv-val is not a spill probe",
+            "profile_id": "vulkan",
+            "sha256": "98065727a1ab8303a0aa274573c4eec46a0204fb1ba3f0193d549131308a340a"
+          }
+        }
+      },
+      "vk_all_stats": {
+        "devices": [
+          {
+            "index": 0,
+            "name": "Intel(R) Graphics",
+            "vendor_id": "0x8086",
+            "device_id": "0x7d67",
+            "api_version": "1.4.364",
+            "driver_version": 1664045,
+            "has_pipeline_executable_properties": true,
+            "clean": {
+              "executables": [
+                {
+                  "name": "compute",
+                  "subgroup_size": 32,
+                  "stats": [
+                    {
+                      "name": "Instruction Count",
+                      "format": 2,
+                      "value": 20
+                    },
+                    {
+                      "name": "Basic Block Count",
+                      "format": 2,
+                      "value": 2
+                    },
+                    {
+                      "name": "Scratch Memory Size",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "Loop Count",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "Workgroup Memory Size",
+                      "format": 2,
+                      "value": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            "scratch": {
+              "executables": [
+                {
+                  "name": "compute",
+                  "subgroup_size": 32,
+                  "stats": [
+                    {
+                      "name": "Instruction Count",
+                      "format": 2,
+                      "value": 701
+                    },
+                    {
+                      "name": "Basic Block Count",
+                      "format": 2,
+                      "value": 2
+                    },
+                    {
+                      "name": "Scratch Memory Size",
+                      "format": 2,
+                      "value": 8192
+                    },
+                    {
+                      "name": "Loop Count",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "Workgroup Memory Size",
+                      "format": 2,
+                      "value": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "index": 1,
+            "name": "AMD Radeon RX 9060 XT",
+            "vendor_id": "0x1002",
+            "device_id": "0x7590",
+            "api_version": "1.4.329",
+            "driver_version": 8388981,
+            "has_pipeline_executable_properties": true,
+            "clean": {
+              "executables": [
+                {
+                  "name": "ShaderProperties.cs",
+                  "subgroup_size": 64,
+                  "stats": [
+                    {
+                      "name": "numUsedVgprs",
+                      "format": 2,
+                      "value": 2
+                    },
+                    {
+                      "name": "numUsedSgprs",
+                      "format": 2,
+                      "value": 5
+                    },
+                    {
+                      "name": "ldsSizePerLocalWorkGroup",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "ldsUsageSizeInBytes",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "scratchMemUsageInBytes",
+                      "format": 2,
+                      "value": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            "scratch": {
+              "executables": [
+                {
+                  "name": "ShaderProperties.cs",
+                  "subgroup_size": 64,
+                  "stats": [
+                    {
+                      "name": "numUsedVgprs",
+                      "format": 2,
+                      "value": 44
+                    },
+                    {
+                      "name": "numUsedSgprs",
+                      "format": 2,
+                      "value": 5
+                    },
+                    {
+                      "name": "ldsSizePerLocalWorkGroup",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "ldsUsageSizeInBytes",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "scratchMemUsageInBytes",
+                      "format": 2,
+                      "value": 272
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "index": 2,
+            "name": "NVIDIA TITAN RTX",
+            "vendor_id": "0x10de",
+            "device_id": "0x1e02",
+            "api_version": "1.4.341",
+            "driver_version": 2559295488,
+            "has_pipeline_executable_properties": true,
+            "clean": {
+              "executables": [
+                {
+                  "name": "CS",
+                  "subgroup_size": 32,
+                  "stats": [
+                    {
+                      "name": "Register Count",
+                      "format": 2,
+                      "value": 16
+                    },
+                    {
+                      "name": "Binary Size",
+                      "format": 2,
+                      "value": 256
+                    },
+                    {
+                      "name": "Stack Size",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "Local Memory Size",
+                      "format": 2,
+                      "value": 68719476736
+                    },
+                    {
+                      "name": "Shared Memory Size",
+                      "format": 2,
+                      "value": 0
+                    }
+                  ]
+                }
+              ]
+            },
+            "scratch": {
+              "executables": [
+                {
+                  "name": "CS",
+                  "subgroup_size": 32,
+                  "stats": [
+                    {
+                      "name": "Register Count",
+                      "format": 2,
+                      "value": 22
+                    },
+                    {
+                      "name": "Binary Size",
+                      "format": 2,
+                      "value": 4352
+                    },
+                    {
+                      "name": "Stack Size",
+                      "format": 2,
+                      "value": 0
+                    },
+                    {
+                      "name": "Local Memory Size",
+                      "format": 2,
+                      "value": 68719476992
+                    },
+                    {
+                      "name": "Shared Memory Size",
+                      "format": 2,
+                      "value": 0
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "per_device_scans": [
+        {
+          "file": "vk_dev0_0x8086_clean.json",
+          "sha256": "404eae2f8baba35581433b172a0f491b772818a633bb369c4a3917fcae34bf04",
+          "receipt_json": {
+            "executables": [
+              {
+                "name": "compute",
+                "subgroup_size": 32,
+                "stats": [
+                  {
+                    "name": "Instruction Count",
+                    "format": 2,
+                    "value": 20
+                  },
+                  {
+                    "name": "Basic Block Count",
+                    "format": 2,
+                    "value": 2
+                  },
+                  {
+                    "name": "Scratch Memory Size",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "Loop Count",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "Workgroup Memory Size",
+                    "format": 2,
+                    "value": 0
+                  }
+                ]
+              }
+            ]
+          },
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan vk_dev0_0x8086_clean.json --profile vulkan --json",
+            "exit_code": 5,
+            "report": {
+              "status": "unsupported",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "spill_count": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "error": "driver Vulkan statistics lack spill telemetry",
+              "profile_id": "vulkan",
+              "sha256": "404eae2f8baba35581433b172a0f491b772818a633bb369c4a3917fcae34bf04"
+            }
+          }
+        },
+        {
+          "file": "vk_dev0_0x8086_scratch.json",
+          "sha256": "e6b05e57a160659c7ee1fc2bac9696c11f2c1199f560cac37db4c0e39c626da6",
+          "receipt_json": {
+            "executables": [
+              {
+                "name": "compute",
+                "subgroup_size": 32,
+                "stats": [
+                  {
+                    "name": "Instruction Count",
+                    "format": 2,
+                    "value": 701
+                  },
+                  {
+                    "name": "Basic Block Count",
+                    "format": 2,
+                    "value": 2
+                  },
+                  {
+                    "name": "Scratch Memory Size",
+                    "format": 2,
+                    "value": 8192
+                  },
+                  {
+                    "name": "Loop Count",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "Workgroup Memory Size",
+                    "format": 2,
+                    "value": 0
+                  }
+                ]
+              }
+            ]
+          },
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan vk_dev0_0x8086_scratch.json --profile vulkan --json",
+            "exit_code": 5,
+            "report": {
+              "status": "unsupported",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "spill_count": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "error": "driver Vulkan statistics lack spill telemetry",
+              "profile_id": "vulkan",
+              "sha256": "e6b05e57a160659c7ee1fc2bac9696c11f2c1199f560cac37db4c0e39c626da6"
+            }
+          }
+        },
+        {
+          "file": "vk_dev1_0x1002_clean.json",
+          "sha256": "923129984d3a1772561ad9dd329a4fa99725f825c6b6126a56f167559b4172b3",
+          "receipt_json": {
+            "executables": [
+              {
+                "name": "ShaderProperties.cs",
+                "subgroup_size": 64,
+                "stats": [
+                  {
+                    "name": "numUsedVgprs",
+                    "format": 2,
+                    "value": 2
+                  },
+                  {
+                    "name": "numUsedSgprs",
+                    "format": 2,
+                    "value": 5
+                  },
+                  {
+                    "name": "ldsSizePerLocalWorkGroup",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "ldsUsageSizeInBytes",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "scratchMemUsageInBytes",
+                    "format": 2,
+                    "value": 0
+                  }
+                ]
+              }
+            ]
+          },
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan vk_dev1_0x1002_clean.json --profile vulkan --json",
+            "exit_code": 5,
+            "report": {
+              "status": "unsupported",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "spill_count": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "error": "driver Vulkan statistics lack spill telemetry",
+              "profile_id": "vulkan",
+              "sha256": "923129984d3a1772561ad9dd329a4fa99725f825c6b6126a56f167559b4172b3"
+            }
+          }
+        },
+        {
+          "file": "vk_dev1_0x1002_scratch.json",
+          "sha256": "3cec84226cc24322892ded0b658137cd8621f35db5c3e396f3720abb78bc7a19",
+          "receipt_json": {
+            "executables": [
+              {
+                "name": "ShaderProperties.cs",
+                "subgroup_size": 64,
+                "stats": [
+                  {
+                    "name": "numUsedVgprs",
+                    "format": 2,
+                    "value": 44
+                  },
+                  {
+                    "name": "numUsedSgprs",
+                    "format": 2,
+                    "value": 5
+                  },
+                  {
+                    "name": "ldsSizePerLocalWorkGroup",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "ldsUsageSizeInBytes",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "scratchMemUsageInBytes",
+                    "format": 2,
+                    "value": 272
+                  }
+                ]
+              }
+            ]
+          },
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan vk_dev1_0x1002_scratch.json --profile vulkan --json",
+            "exit_code": 5,
+            "report": {
+              "status": "unsupported",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "spill_count": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "error": "driver Vulkan statistics lack spill telemetry",
+              "profile_id": "vulkan",
+              "sha256": "3cec84226cc24322892ded0b658137cd8621f35db5c3e396f3720abb78bc7a19"
+            }
+          }
+        },
+        {
+          "file": "vk_dev2_0x10de_clean.json",
+          "sha256": "7d713bfa516d7d1d34e9ae095502bbcd1e34a9e7b5cb2103d6bab285102272c8",
+          "receipt_json": {
+            "executables": [
+              {
+                "name": "CS",
+                "subgroup_size": 32,
+                "stats": [
+                  {
+                    "name": "Register Count",
+                    "format": 2,
+                    "value": 16
+                  },
+                  {
+                    "name": "Binary Size",
+                    "format": 2,
+                    "value": 256
+                  },
+                  {
+                    "name": "Stack Size",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "Local Memory Size",
+                    "format": 2,
+                    "value": 68719476736
+                  },
+                  {
+                    "name": "Shared Memory Size",
+                    "format": 2,
+                    "value": 0
+                  }
+                ]
+              }
+            ]
+          },
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan vk_dev2_0x10de_clean.json --profile vulkan --json",
+            "exit_code": 5,
+            "report": {
+              "status": "unsupported",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "spill_count": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "error": "driver Vulkan statistics lack spill telemetry",
+              "profile_id": "vulkan",
+              "sha256": "7d713bfa516d7d1d34e9ae095502bbcd1e34a9e7b5cb2103d6bab285102272c8"
+            }
+          }
+        },
+        {
+          "file": "vk_dev2_0x10de_scratch.json",
+          "sha256": "89519f4b53a14dae8129934129bd9d5192e3477c586318cee24e64b0cf811e14",
+          "receipt_json": {
+            "executables": [
+              {
+                "name": "CS",
+                "subgroup_size": 32,
+                "stats": [
+                  {
+                    "name": "Register Count",
+                    "format": 2,
+                    "value": 22
+                  },
+                  {
+                    "name": "Binary Size",
+                    "format": 2,
+                    "value": 4352
+                  },
+                  {
+                    "name": "Stack Size",
+                    "format": 2,
+                    "value": 0
+                  },
+                  {
+                    "name": "Local Memory Size",
+                    "format": 2,
+                    "value": 68719476992
+                  },
+                  {
+                    "name": "Shared Memory Size",
+                    "format": 2,
+                    "value": 0
+                  }
+                ]
+              }
+            ]
+          },
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan vk_dev2_0x10de_scratch.json --profile vulkan --json",
+            "exit_code": 5,
+            "report": {
+              "status": "unsupported",
+              "spill_bytes": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "spill_count": {
+                "value": null,
+                "status": "unsupported"
+              },
+              "error": "driver Vulkan statistics lack spill telemetry",
+              "profile_id": "vulkan",
+              "sha256": "89519f4b53a14dae8129934129bd9d5192e3477c586318cee24e64b0cf811e14"
+            }
+          }
+        }
+      ]
+    },
+    "intel-xe": {
+      "ocloc_path": "C:\\Users\\Steve\\AppData\\Local\\Temp\\ArcaneXeCheck\\campaign\\igc9261\\ocloc.exe",
+      "opencl_jit_probe": {
+        "device": {
+          "platform_name": "Intel(R) OpenCL Graphics (integrated)",
+          "platform_version": "OpenCL 3.0",
+          "platform_vendor": "Intel(R) Corporation",
+          "device_name": "Intel(R) Graphics",
+          "device_version": "OpenCL 3.0 NEO",
+          "driver_version": "32.0.101.9261"
+        },
+        "binary_bytes": 5952,
+        "binary_sha256": "352de2cac4966d6a9eae0a7a8b593438087cb8c2985400d7d84ad601098a8cc6",
+        "magic_hex": "7f454c4602010100",
+        "scan": {
+          "command": "python -I -S ikc/ikc.pyz scan xe_opencl_clean.bin --profile intel-xe --json",
+          "exit_code": 0,
+          "report": {
+            "status": "pass",
+            "variants": [
+              {
+                "image_index": 0,
+                "name": "xe_clean",
+                "metrics": {
+                  "simd_size": {
+                    "value": 32,
+                    "status": "pass",
+                    "source": "metadata"
+                  },
+                  "grf_count": {
+                    "value": 128,
+                    "status": "pass",
+                    "source": "metadata"
+                  },
+                  "slm_size": {
+                    "value": null,
+                    "status": "unsupported"
+                  },
+                  "barrier_count": {
+                    "value": null,
+                    "status": "unsupported"
+                  },
+                  "spill_bytes": {
+                    "value": 0,
+                    "status": "pass",
+                    "source": "omitted_zero_in_valid_metadata"
+                  },
+                  "private_bytes": {
+                    "value": 0,
+                    "status": "pass",
+                    "source": "omitted_zero_in_valid_metadata"
+                  },
+                  "scratch_bytes": {
+                    "value": 0,
+                    "status": "pass",
+                    "source": "omitted_zero_in_valid_metadata"
+                  },
+                  "spill_fill_bytes": {
+                    "value": 0,
+                    "status": "pass",
+                    "source": "omitted_zero_in_valid_metadata"
+                  },
+                  "ptmb": {
+                    "value": false,
+                    "status": "pass",
+                    "source": "metadata"
+                  }
+                },
+                "simd_size": 32,
+                "grf_count": 128,
+                "spill_bytes": null,
+                "private_bytes": null,
+                "scratch_bytes": null,
+                "thread_buffer": false,
+                "spill_fill_bytes": 0,
+                "status": "pass"
+              }
+            ],
+            "violations": 0,
+            "kernel_count": 1,
+            "spills": 0,
+            "scratch_warnings": 0,
+            "profile_id": "intel-xe",
+            "sha256": "352de2cac4966d6a9eae0a7a8b593438087cb8c2985400d7d84ad601098a8cc6"
+          }
+        }
+      },
+      "ocloc_aot_scans": {
+        "clean": {
+          "rc": 0,
+          "stdout": "Build succeeded.",
+          "stderr": "",
+          "bin_bytes": 7128,
+          "bin_sha256": "09a330f65437350c993d70a807a62050af72985fba2c42cbe249fd05f52ec70a",
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan xe_clean.bin --profile intel-xe --json",
+            "exit_code": 0,
+            "report": {
+              "status": "pass",
+              "variants": [
+                {
+                  "image_index": 0,
+                  "name": "xe_clean",
+                  "metrics": {
+                    "simd_size": {
+                      "value": 32,
+                      "status": "pass",
+                      "source": "metadata"
+                    },
+                    "grf_count": {
+                      "value": 128,
+                      "status": "pass",
+                      "source": "metadata"
+                    },
+                    "slm_size": {
+                      "value": null,
+                      "status": "unsupported"
+                    },
+                    "barrier_count": {
+                      "value": null,
+                      "status": "unsupported"
+                    },
+                    "spill_bytes": {
+                      "value": 0,
+                      "status": "pass",
+                      "source": "omitted_zero_in_valid_metadata"
+                    },
+                    "private_bytes": {
+                      "value": 0,
+                      "status": "pass",
+                      "source": "omitted_zero_in_valid_metadata"
+                    },
+                    "scratch_bytes": {
+                      "value": 0,
+                      "status": "pass",
+                      "source": "omitted_zero_in_valid_metadata"
+                    },
+                    "spill_fill_bytes": {
+                      "value": 0,
+                      "status": "pass",
+                      "source": "omitted_zero_in_valid_metadata"
+                    },
+                    "ptmb": {
+                      "value": false,
+                      "status": "pass",
+                      "source": "metadata"
+                    }
+                  },
+                  "simd_size": 32,
+                  "grf_count": 128,
+                  "spill_bytes": null,
+                  "private_bytes": null,
+                  "scratch_bytes": null,
+                  "thread_buffer": false,
+                  "spill_fill_bytes": 0,
+                  "status": "pass"
+                }
+              ],
+              "violations": 0,
+              "kernel_count": 1,
+              "spills": 0,
+              "scratch_warnings": 0,
+              "profile_id": "intel-xe",
+              "sha256": "09a330f65437350c993d70a807a62050af72985fba2c42cbe249fd05f52ec70a"
+            }
+          }
+        },
+        "spill": {
+          "rc": 0,
+          "stdout": "[mtl-h] warning: in kernel 'xe_spill': compiled SIMD8 allocated 128 regs and spilled around 76\n\nBuild succeeded.",
+          "stderr": "",
+          "bin_bytes": 148632,
+          "bin_sha256": "36488613756ab1e9d752fbc8fe14c7403ecb31659eefe67b8b149df9966226ca",
+          "scan": {
+            "command": "python -I -S ikc/ikc.pyz scan xe_spill.bin --profile intel-xe --json",
+            "exit_code": 1,
+            "report": {
+              "status": "fail",
+              "variants": [
+                {
+                  "image_index": 0,
+                  "name": "xe_spill",
+                  "metrics": {
+                    "simd_size": {
+                      "value": 8,
+                      "status": "pass",
+                      "source": "metadata"
+                    },
+                    "grf_count": {
+                      "value": 128,
+                      "status": "pass",
+                      "source": "metadata"
+                    },
+                    "slm_size": {
+                      "value": null,
+                      "status": "unsupported"
+                    },
+                    "barrier_count": {
+                      "value": null,
+                      "status": "unsupported"
+                    },
+                    "spill_bytes": {
+                      "value": 2432,
+                      "status": "pass",
+                      "source": "metadata"
+                    },
+                    "private_bytes": {
+                      "value": 0,
+                      "status": "pass",
+                      "source": "omitted_zero_in_valid_metadata"
+                    },
+                    "scratch_bytes": {
+                      "value": 0,
+                      "status": "pass",
+                      "source": "omitted_zero_in_valid_metadata"
+                    },
+                    "spill_fill_bytes": {
+                      "value": 0,
+                      "status": "pass",
+                      "source": "metadata"
+                    },
+                    "ptmb": {
+                      "value": true,
+                      "status": "pass",
+                      "source": "metadata"
+                    }
+                  },
+                  "simd_size": 8,
+                  "grf_count": 128,
+                  "spill_bytes": 2432,
+                  "private_bytes": null,
+                  "scratch_bytes": null,
+                  "thread_buffer": true,
+                  "spill_fill_bytes": 0,
+                  "status": "fail"
+                }
+              ],
+              "violations": 1,
+              "kernel_count": 1,
+              "spills": 1,
+              "scratch_warnings": 0,
+              "error": "register spill detected",
+              "profile_id": "intel-xe",
+              "sha256": "36488613756ab1e9d752fbc8fe14c7403ecb31659eefe67b8b149df9966226ca"
+            }
+          }
+        }
+      },
+      "status": "live_verified"
+    }
+  },
+  "profile_summary": {
+    "live_verified_authoritative": [
+      "nvidia-cuda (ptxas -v + cuobjdump #775)",
+      "amd-rocm (Windows OpenCL -> gfx1200 HSACO ELF64)",
+      "intel-xe (staged ocloc mtl-h .zebin + OpenCL binary)"
+    ],
+    "live_verified_fail_closed": [
+      "vulkan (3 live Windows ICDs via vulkan-1.dll; no Windows ICD exposes spill stats)"
+    ],
+    "intel_xe_status": "live_verified",
+    "absent_toolchains": [
+      "glslc",
+      "glslangValidator",
+      "spirv-val",
+      "spirv-as",
+      "hipcc",
+      "amdclang++",
+      "llvm-objdump"
+    ]
+  },
+  "passed": true
+}

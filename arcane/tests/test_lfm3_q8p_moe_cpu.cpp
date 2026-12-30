@@ -437,6 +437,58 @@ void test_geometry_and_scratch_helpers() {
         }
     }
 
+    // DPAS tiles hold 16 hits in 128-byte records: max_dpas_tiles(pairs, n_experts) = min(pairs, pairs / 16 + n_experts + 1).
+    check(m::kTileHits == 8 && m::kDpasTileHits == 16 && m::kTileDwords<m::kTileHits> == 16 &&
+              m::kTileDwords<m::kDpasTileHits> == 32 && m::kDpasTileHits + 2 <= m::kTileDwords<m::kDpasTileHits>,
+          "tile records: 8 hits in 64 bytes (exact), 16 hits in 128 bytes (DPAS)");
+    for (int pairs : {1, 2, 7, 8, 9, 15, 16, 17, 32, 64, 255, 256, 1024}) {
+        for (int ne : {1, 2, 4, 64, 256}) {
+            check(m::max_dpas_tiles(pairs, ne) == std::min(pairs, pairs / 16 + ne + 1) &&
+                      m::max_dpas_tiles(pairs, ne) == m::max_tiles_for<16>(pairs, ne) &&
+                      m::max_tiles(pairs, ne) == m::max_tiles_for<8>(pairs, ne) &&
+                      m::max_dpas_tiles(pairs, ne) <= m::max_tiles(pairs, ne),
+                  "max_dpas_tiles(pairs=" + std::to_string(pairs) + ", ne=" + std::to_string(ne) + ")");
+        }
+    }
+    // Edge row counts, LFM2.5 shape (top_k=4, 64 experts): pairs = 4 M.
+    struct DpasEdge { int M, exact_tiles, dpas_tiles; };
+    for (const DpasEdge& e : {DpasEdge{1, 4, 4}, DpasEdge{7, 28, 28}, DpasEdge{8, 32, 32}, DpasEdge{9, 36, 36},
+                              DpasEdge{16, 64, 64}, DpasEdge{17, 68, 68}, DpasEdge{256, 193, 129}}) {
+        const std::string tag = " M=" + std::to_string(e.M);
+        const int pairs = e.M * 4;
+        check(m::max_tiles(pairs, 64) == e.exact_tiles && m::max_dpas_tiles(pairs, 64) == e.dpas_tiles, "edge tile counts" + tag);
+        const size_t exact_sb = m::q8p_moe_scratch_bytes(e.M, 4, 64, 1536, 2048, true);
+        const size_t dpas_sb = m::q8p_moe_scratch_bytes(e.M, 4, 64, 1536, 2048, false);
+        check(exact_sb == 64u + size_t(e.exact_tiles) * 64u, "edge exact scratch: 64-byte records" + tag);
+        // Below kDpasMinRows there is no DPAS: the exact plan, byte for byte. From there on x records of 4352 bytes, 8192 per slot.
+        check(dpas_sb == (e.M < 8 ? exact_sb
+                                  : 64u + size_t(e.dpas_tiles) * 128u + size_t(e.M) * 4352u + size_t(pairs) * 8192u),
+              "edge DPAS scratch: 128-byte records" + tag);
+        // try_launch_moe_q8p carves the plan, x records and slots in this order, each on a cache line; verify rows take the exact plan
+        // from the same allocation.
+        const size_t x_at = m::plan_bytes<m::kDpasTileHits>(pairs, 64), slots_at = x_at + size_t(e.M) * m::record_bytes(2048);
+        check(x_at % 64u == 0 && slots_at % 64u == 0 && (e.M < 8 || slots_at + size_t(pairs) * 8192u == dpas_sb) && dpas_sb >= exact_sb,
+              "edge DPAS scratch layout" + tag);
+    }
+    // No routing needs more tiles than the plan has room for: sum over the experts and the invalid bucket of ceil(hits / TILE_HITS).
+    for (int M : {1, 7, 8, 9, 16, 17, 256}) {
+        for (int top_k : {1, 4, 16}) {
+            const int pairs = m::chunk_rows(M, top_k) * top_k;
+            for (int ne : {1, 8, 64, 256}) {
+                for (int hits : {1, 7, 8, 9, 15, 16, 17}) {   // `hits` pairs per bucket while they last, the rest in the last bucket
+                    int left = pairs, tiles8 = 0, tiles16 = 0;
+                    for (int b = 0; b <= ne; ++b) {
+                        const int n = b == ne ? left : std::min(left, hits);
+                        tiles8 += (n + 7) / 8, tiles16 += (n + 15) / 16, left -= n;
+                    }
+                    check(tiles8 <= m::max_tiles(pairs, ne) && tiles16 <= m::max_dpas_tiles(pairs, ne),
+                          "tiles fit the plan M=" + std::to_string(M) + " top_k=" + std::to_string(top_k) + " ne=" + std::to_string(ne) +
+                              " hits=" + std::to_string(hits));
+                }
+            }
+        }
+    }
+
     // record_bytes(K): rounded-x record (2B/elem hi+lo codes + 4B/block step), padded up to 64B.
     for (int K : {32, 64, 96, 128, 1024, 1536, 2048, 16384}) {
         const size_t expected_rec = (static_cast<size_t>(K) * 2u + static_cast<size_t>(K / 32) * 4u + 63u) & ~size_t(63);
@@ -482,9 +534,10 @@ void test_geometry_and_scratch_helpers() {
                     const size_t rows = static_cast<size_t>(m::chunk_rows(max_m, top_k));
                     const size_t pairs = rows * static_cast<size_t>(top_k);
                     const size_t plan = 64u + static_cast<size_t>(m::max_tiles(static_cast<int>(pairs), 64)) * 64u;
+                    const size_t dpas_plan = 64u + static_cast<size_t>(m::max_dpas_tiles(static_cast<int>(pairs), 64)) * 128u;
                     const bool use_dpas = !exact_only && max_m >= m::kDpasMinRows && m::q8p_moe_dpas_shape(ff, emb);
                     const size_t expected_sb = use_dpas
-                        ? plan + rows * m::record_bytes(emb) + pairs * static_cast<size_t>(emb) * 4u
+                        ? dpas_plan + rows * m::record_bytes(emb) + pairs * static_cast<size_t>(emb) * 4u
                         : plan;
                     check(m::q8p_moe_scratch_bytes(max_m, top_k, 64, ff, emb, exact_only) == expected_sb,
                           "q8p_moe_scratch_bytes exact formula max_m=" + std::to_string(max_m) +
@@ -495,7 +548,7 @@ void test_geometry_and_scratch_helpers() {
         }
     }
     check(m::q8p_moe_scratch_bytes(256, 4, 64, 1536, 2048, true) == 12416u &&
-              m::q8p_moe_scratch_bytes(256, 4, 64, 1536, 2048, false) == 9515136u,
+              m::q8p_moe_scratch_bytes(256, 4, 64, 1536, 2048, false) == 9519296u,
           "q8p_moe_scratch_bytes LFM reference values match static_asserts");
     check(m::q8p_moe_scratch_bytes(0, 4, 64, 1536, 2048, true) == 0u &&
               m::q8p_moe_scratch_bytes(-1, 4, 64, 1536, 2048, false) == 0u &&

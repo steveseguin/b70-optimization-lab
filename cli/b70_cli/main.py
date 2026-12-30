@@ -641,11 +641,16 @@ def cmd_pull(args: argparse.Namespace) -> int:
     extra = {"ple_override": ple} if ple is not None else {}
     if getattr(args, "dflash", None) is not None:
         extra["dflash"] = args.dflash
+    omni = getattr(args, "omni", False)
+    if getattr(args, "audio", False) or omni:
+        extra["include_audio"] = True
+    if getattr(args, "tts", False) or omni:
+        extra["include_tts"] = True
     pull_model(
         entry,
         models_dir=Path(args.models_dir) if args.models_dir else None,
         include_drafter=not args.no_drafter,
-        include_vision=args.vision,
+        include_vision=args.vision or omni,
         include_engine=not args.no_engine,
         **extra,
     )
@@ -1979,6 +1984,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                         help="Use a local Qwen4 drafter or download one by name (XeBit4 defaults to dblaze, GGUF to radixark).")
     p_pull.add_argument("--vision", action="store_true", help="Also download vision projector (mmproj).")
+    p_pull.add_argument("--audio", action="store_true", help="Also download audio encoder sidecars.")
+    p_pull.add_argument("--tts", action="store_true", help="Also download TTS and token2wav vocoder sidecars.")
+    p_pull.add_argument("--omni", action="store_true", help="Download vision, audio, and TTS sidecars (--vision --audio --tts).")
     p_pull.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (skips downloading default Engram shard).")
     p_pull.add_argument("--no-engine", action="store_true", help="Skip engine plugin release download.")
     p_pull.add_argument("--engine-only", action="store_true", help="Install/update the Arcane engine bundle without downloading models.")

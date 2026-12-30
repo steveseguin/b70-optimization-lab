@@ -4,7 +4,9 @@
   "gpu": "1x Intel Arc Pro B70 (0000:43:00.0, Card 0)",
   "driver": "1.18.40734+11",
   "git_commit_676": "fd610cefa8",
-  "git_commit_685": "a30a77a4b5",
+  "git_commit_685_pre_fix": "a30a77a4b5",
+  "git_commit_685_seal": "0abce0a672",
+  "git_head_685_seal": "ede9cfe6ed",
   "total_new_gpu_faults": 0,
   "TOTAL_NEW_GPU_FAULTS": 0,
   "issue_676": {
@@ -44,8 +46,39 @@
       }
     ]
   },
+  "issue_685_seal": {
+    "status": "PASS",
+    "fix_commit": "0abce0a672",
+    "head_tested": "ede9cfe6ed",
+    "journal_since_utc": "2026-12-30 07:55:27",
+    "journal_baseline_faults": 4543,
+    "journal_after_faults": 4543,
+    "total_new_gpu_faults": 0,
+    "source": "arcane/tests/test_muse_2d_q8p_int8_gpu.cpp",
+    "args": ["--no-bench"],
+    "verdict": "GPU_MUSE_2D_PARTIAL PASS",
+    "exit_code": 0,
+    "checks": 3187,
+    "failures": 0,
+    "stages": {
+      "repack": {"checks": 290, "failures": 0, "time_s": 0.8},
+      "exact": {"checks": 3004, "failures": 0, "time_s": 3.6, "neg_zero_inputs": 1077798, "zero_ulp": true},
+      "accuracy": {"checks_pre_final": 3186, "failures": 0, "time_s": 0.9}
+    },
+    "exact_env_children": [
+      {"config": "AHEAD=1 FAST=1 M8=1 (unset defaults)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=1 M8=1 (explicit)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=1 M8=0 (rollback)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=1 M8=1 (explicit M8=1, AHEAD/FAST unset)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=1 M8=0 (rollback M8=0, AHEAD/FAST unset)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=0 FAST=1 M8=1 (hierarchy AHEAD=0 overrides M8=1)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=1 FAST=0 M8=1 (hierarchy FAST=0 overrides AHEAD=1 M8=1)", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"},
+      {"config": "AHEAD=0 FAST=0 M8=0", "neg_zero_inputs": 960607, "checks": 624, "failures": 0, "status": "PASS"}
+    ]
+  },
   "issue_685": {
     "status": "FAIL",
+    "superseded_by": "issue_685_seal (PASS after 0abce0a672)",
     "journal_since_utc": "2026-12-30 07:24:04",
     "source": "arcane/tests/test_muse_2d_q8p_int8_gpu.cpp",
     "args": ["--no-bench"],

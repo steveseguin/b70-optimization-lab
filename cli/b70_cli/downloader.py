@@ -229,6 +229,16 @@ def explicit_inkling2_worker(arch: str | None = None) -> Path | None:
     return binary
 
 
+_ENGINE_VER_RE = re.compile(r"v(\d+)\.(\d+)(?:\.(\d+))?(?=[^0-9]|$)")
+
+
+def _engine_dir_sort_key(path: Path) -> tuple[tuple[int, int, int], str]:
+    """Sort engine directories numerically by vMAJOR.MINOR[.PATCH] so v2.10 beats v2.9."""
+    m = _ENGINE_VER_RE.search(path.name)
+    ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else (0, 0, 0)
+    return (ver, path.name)
+
+
 def find_installed_inkling2_engine() -> Path | None:
     """Return a directory with bin/b70_engine|arcane + serve/universal_server.py, or a pre-M9 bin/ink_run + server.py bundle (unified Arcane / b70-runtime first)."""
     cands: list[Path] = []
@@ -237,8 +247,8 @@ def find_installed_inkling2_engine() -> Path | None:
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
         for pattern in UNIFIED_ENGINE_DIR_PATTERNS:
-            cands.extend(sorted(engines_root.glob(pattern), reverse=True))
-        for d in sorted(engines_root.glob("inkling2-*"), reverse=True):
+            cands.extend(sorted(engines_root.glob(pattern), key=_engine_dir_sort_key, reverse=True))
+        for d in sorted(engines_root.glob("inkling2-*"), key=_engine_dir_sort_key, reverse=True):
             cands.append(d)
     lab_serve = Path("/home/steve/inkling-serve")
     if not WINDOWS and lab_serve.is_dir():
@@ -380,8 +390,8 @@ def find_installed_universal_engine() -> Path | None:
     engines_root = get_b70_home() / "engines"
     if engines_root.is_dir():
         for pattern in UNIFIED_ENGINE_DIR_PATTERNS:
-            cands.extend(sorted(engines_root.glob(pattern), reverse=True))
-        for d in sorted(engines_root.glob("b70-universal-*"), reverse=True):
+            cands.extend(sorted(engines_root.glob(pattern), key=_engine_dir_sort_key, reverse=True))
+        for d in sorted(engines_root.glob("b70-universal-*"), key=_engine_dir_sort_key, reverse=True):
             cands.append(d)
     for d in cands:
         if universal_engine_binary(d).is_file() and (d / "serve" / "universal_server.py").is_file():
@@ -536,6 +546,7 @@ def _selected_dflash(entry: ModelEntry, include_drafter: bool, dflash: str | Non
 
 def selected_model_files(
     entry: ModelEntry, *, include_drafter: bool = True, include_vision: bool = False,
+    include_audio: bool = False, include_tts: bool = False,
     ple_override: str | None = None, dflash: str | None = None,
 ) -> Iterator[ModelFileSpec]:
     """Select files for a normal pull; a fallback drafter is only tried after an HTTP error."""
@@ -543,6 +554,10 @@ def selected_model_files(
         if not spec.supported or not spec.hf_repo or spec.role == "drafter_alt":
             continue
         if spec.role == "vision" and not include_vision:
+            continue
+        if spec.role == "audio" and not include_audio:
+            continue
+        if spec.role in ("tts", "token2wav") and not include_tts:
             continue
         if spec.role == "drafter" and not include_drafter:
             continue
@@ -573,6 +588,8 @@ def pull_model(
     ple_override: str | None = None,
     embedded_mtp: bool = False,
     dflash: str | None = None,
+    include_audio: bool = False,
+    include_tts: bool = False,
 ) -> ModelEntry:
     """Download a GGUF or directory checkpoint and its selected companions."""
     # Older Python callers pull only the original two Qwen4 GGUFs when this option is
@@ -612,13 +629,17 @@ def pull_model(
         headers["Authorization"] = f"Bearer {hf_token}"
 
     for spec in selected_model_files(entry, include_drafter=include_drafter,
-                                     include_vision=include_vision, ple_override=ple_override, dflash=dflash):
+                                     include_vision=include_vision, include_audio=include_audio,
+                                     include_tts=include_tts, ple_override=ple_override, dflash=dflash):
         if entry.architecture == "qwen4exp" and spec.is_embedding and not directory:
             sibling = qwen4_implicit_embedding(Path(entry.local_path), spec)
             if sibling:
                 print(f"Using existing Qwen4 embedding shard {sibling}", file=sys.stderr)
                 continue
-        dest = (draft_dir if spec.role == "dflash" else dest_dir) / spec.filename
+        if spec.role in ("audio", "tts", "token2wav") and spec.hf_subdir:
+            dest = dest_dir / spec.hf_subdir / spec.filename
+        else:
+            dest = (draft_dir if spec.role == "dflash" else dest_dir) / spec.filename
         url = hf_download_url(spec)
         print(f"Pulling {spec.filename} ({spec.role}) from {spec.hf_repo}...", file=sys.stderr)
         try:

@@ -388,9 +388,10 @@ public:
         auto t1 = std::chrono::steady_clock::now();
         double load_s = std::chrono::duration<double>(t1 - t0).count();
 
-#ifndef B70_XE_LPG
-        pci_bdfs = ARCANE_ENGINE_OP(engine_card_bdfs)(cards);
-#endif
+        if (graph) {
+            graph->stop_pci_bdf_recording();
+            pci_bdfs = graph->loaded_pci_bdfs();
+        }
         std::string mtp_s = std::to_string(graph->mtp_draft_count());
         if (std::string(graph->spec_kind()) == "dflash2") {
             mtp_s = "0 spec=dflash2(k=" + std::to_string(graph->mtp_draft_count()) + ")";
