@@ -1702,6 +1702,9 @@ class _InMemoryPipeEngineWorker:
         reject_image: bool = False,
         shm_slots: int = 4,
         shm_max_bytes: int = 8192,
+        picture_host_cache_bytes: int | None = None,
+        picture_row_bytes: int = 1024,
+        fail_on_evicted_prompt_id: bool = False,
     ) -> None:
         self.lock = threading.Lock()
         self.arch = "qwen35moe"
@@ -1751,7 +1754,16 @@ class _InMemoryPipeEngineWorker:
 
         self._reply_buf: list[bytes] = []
         self._attached_ring: vshm.VisionShmRing | None = None
+        self._picture_id_base = 1073741824
         self._next_first_id = 1073741824
+        self.picture_host_cache_bytes = picture_host_cache_bytes
+        self.picture_row_bytes = picture_row_bytes
+        self.fail_on_evicted_prompt_id = fail_on_evicted_prompt_id
+        self._mock_host_cache: OrderedDict[int, tuple[int, int, int]] = OrderedDict()
+        self._mock_host_bytes: int = 0
+        self._mock_resident_ids: set[int] = set()
+        self._mock_evicted_ids: set[int] = set()
+        self.evicted_row_id_violations: list[int] = []
         self.commands: list[str] = []
         self.received_pixels: list[bytes] = []
         self.fed_prompts: list[list[int]] = []
@@ -1812,12 +1824,55 @@ class _InMemoryPipeEngineWorker:
         else:
             chunks = self.overview_chunks if req_ms == 1 else self.full_chunks
         rows = sum(chunks)
-        first = self._next_first_id
-        self._next_first_id += rows
+        cached = False
+        if self.picture_host_cache_bytes is not None:
+            existing = self._mock_host_cache.get(key)
+            if existing is not None and existing[1] == rows:
+                first = existing[0]
+                self._mock_host_cache.move_to_end(key)
+                cached = True
+            else:
+                if existing is not None:
+                    old_first, old_rows, old_bytes = self._mock_host_cache.pop(key)
+                    self._mock_host_bytes = max(0, self._mock_host_bytes - old_bytes)
+                    for rid in range(old_first, old_first + old_rows):
+                        self._mock_resident_ids.discard(rid)
+                        self._mock_evicted_ids.add(rid)
+                first = self._next_first_id
+                self._next_first_id += rows
+                entry_bytes = rows * self.picture_row_bytes
+                self._mock_host_cache[key] = (first, rows, entry_bytes)
+                self._mock_host_bytes += entry_bytes
+                for rid in range(first, first + rows):
+                    self._mock_resident_ids.add(rid)
+                    self._mock_evicted_ids.discard(rid)
+                while self._mock_host_bytes > self.picture_host_cache_bytes and len(self._mock_host_cache) > 1:
+                    _, (ev_first, ev_rows, ev_bytes) = self._mock_host_cache.popitem(last=False)
+                    self._mock_host_bytes = max(0, self._mock_host_bytes - ev_bytes)
+                    for rid in range(ev_first, ev_first + ev_rows):
+                        self._mock_resident_ids.discard(rid)
+                        self._mock_evicted_ids.add(rid)
+        else:
+            first = self._next_first_id
+            self._next_first_id += rows
         parts = [f"@@IMG {key} {rows} {first} 0.015"]
+        if cached:
+            parts.append("cached")
         if not self.omit_chunks_field and chunks:
             parts.append("chunks=" + ",".join(str(c) for c in chunks))
         self._reply_buf.append((" ".join(parts) + "\n").encode("ascii"))
+
+    def validate_prompt_ids(self, prompt_ids: list[int]) -> None:
+        if not self.fail_on_evicted_prompt_id:
+            return
+        for tid in prompt_ids:
+            if tid in self._mock_evicted_ids or (
+                tid >= self._picture_id_base and tid not in self._mock_resident_ids
+            ):
+                self.evicted_row_id_violations.append(tid)
+                raise AssertionError(
+                    f"Worker received evicted/non-resident picture row ID {tid} in prefill prompt!"
+                )
 
     def _readline_bytes(self) -> bytes:
         return self._reply_buf.pop(0)
@@ -2314,6 +2369,7 @@ class WaveCWMultiReplicaOwnershipAndRaceTests(unittest.TestCase):
         worker.worker_generation = 0
         worker.proc = types.SimpleNamespace(pid=pid, poll=lambda: None)
         worker.ready = True
+        worker._picture_id_base = first_id
         worker._next_first_id = first_id
 
         class _ReplicaStub:
@@ -2339,6 +2395,7 @@ class WaveCWMultiReplicaOwnershipAndRaceTests(unittest.TestCase):
                 on_tx_id=None,
             ):
                 _ = (max_tokens, stop_ids, cancel_event, sampling)
+                self.engine.validate_prompt_ids(prompt_ids)
                 self.engine.fed_prompts.append(list(prompt_ids))
                 if callable(on_tx_id):
                     on_tx_id(1)
@@ -2711,6 +2768,364 @@ class WaveCWMultiReplicaOwnershipAndRaceTests(unittest.TestCase):
         )
         self.assertFalse(us._pool_supports_pinned_video_ownership(unpinned_pool))
         self.assertTrue(us._pool_supports_pinned_video_ownership(us.ReplicaPool([rep_x, rep_y])))
+
+
+# ---------------------------------------------------------------------------
+# 3e. Wave CZ (#796): Same-Worker Picture-Row Eviction & Bridge Lock Race
+# ---------------------------------------------------------------------------
+
+class WaveCZEvictionLifetimeAndBridgeLockRaceTests(unittest.TestCase):
+    """Seals the 19:35Z #796 same-worker picture-row LRU eviction lifetime bug & after-process bridge lock race."""
+
+    def _make_tiny_cache_replica(
+        self,
+        *,
+        worker_id: str = "mco-evict",
+        pid: int = 7001,
+        first_id: int = 300000,
+        picture_host_cache_bytes: int = 200 * 1024,
+        picture_row_bytes: int = 1024,
+        max_owned_frame_bytes: int | None = None,
+        shm_ring: bool = True,
+    ) -> tuple[Any, _InMemoryPipeEngineWorker]:
+        tok = _MiniCpmO55MockTokenizer()
+        worker = _InMemoryPipeEngineWorker(
+            vision_framing="minicpmo5",
+            shm_ring=shm_ring,
+            vision_chunks=True,
+            max_slice_nums=True,
+            full_chunks=(66, 64),  # 130 rows * 1024 B = 130 KiB => fits 1 frame in 200 KiB cap, 2nd frame evicts 1st!
+            overview_chunks=(66,),
+            picture_host_cache_bytes=picture_host_cache_bytes,
+            picture_row_bytes=picture_row_bytes,
+            fail_on_evicted_prompt_id=True,
+        )
+        worker.worker_id = worker_id
+        worker.worker_generation = 0
+        worker.proc = types.SimpleNamespace(pid=pid, poll=lambda: None)
+        worker.ready = True
+        worker._picture_id_base = first_id
+        worker._next_first_id = first_id
+        if max_owned_frame_bytes is not None:
+            worker.omni_video_max_owned_frame_bytes = max_owned_frame_bytes
+
+        class _ReplicaStub:
+            def __init__(self, eng: _InMemoryPipeEngineWorker) -> None:
+                self.index = 0
+                self.engine = eng
+                self.scheduler = None
+                self.card = 0
+                self.in_flight = 0
+                self.requests_total = 0
+                self.tokens_generated = 0
+                self.prefixes: OrderedDict = OrderedDict()
+
+            def generate_with_reason(
+                self,
+                prompt_ids: list[int],
+                max_tokens: int,
+                stop_ids: list[int],
+                on_token,
+                *,
+                cancel_event: threading.Event,
+                sampling=None,
+                on_tx_id=None,
+            ):
+                _ = (max_tokens, stop_ids, cancel_event, sampling)
+                self.engine.validate_prompt_ids(prompt_ids)
+                self.engine.fed_prompts.append(list(prompt_ids))
+                if callable(on_tx_id):
+                    on_tx_id(1)
+                for tid in tok.encode("Ok.", parse_special=False):
+                    on_token(tid)
+                return 3, "stop"
+
+        return _ReplicaStub(worker), worker
+
+    def _start_pool_server(
+        self,
+        real_pool: Any,
+        *,
+        voice_url: str,
+        omni_video_pipeline_factory: Any = None,
+    ) -> tuple[Any, threading.Thread, str]:
+        tok = _MiniCpmO55MockTokenizer()
+        handler_cls = us.make_http_handler(
+            pool=real_pool,
+            tok=tok,
+            tok_mode="hf",
+            model_name="MiniCPM-o-5.5",
+            card_groups=["0"],
+            default_card=0,
+            voice_server=voice_url,
+            omni_video_pipeline_factory=omni_video_pipeline_factory,
+        )
+
+        class _Server(http.server.ThreadingHTTPServer):
+            daemon_threads = False
+
+        httpd = _Server(("127.0.0.1", 0), handler_cls)
+        th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th.start()
+        return httpd, th, f"127.0.0.1:{httpd.server_address[1]}"
+
+    @staticmethod
+    def _ws_recv_until(client: ws.WebSocket, stop_types: set[str], max_msgs: int = 40) -> tuple[dict, list[dict]]:
+        seen: list[dict] = []
+        for _ in range(max_msgs):
+            ev = json.loads(client.recv(5.0))
+            seen.append(ev)
+            if ev["type"] in stop_types:
+                return ev, seen
+        raise AssertionError(f"Did not receive {stop_types}; saw {[e['type'] for e in seen]}")
+
+    def test_1_same_worker_tiny_host_cache_eviction_reregisters_owned_pixels_and_never_injects_evicted_ids(self) -> None:
+        """Session B AND stateless HTTP requests LRU-evict Session A on the same worker -> clean re-registration!"""
+        voice = _MockVoiceMiniServer()
+        rep, eng = self._make_tiny_cache_replica(worker_id="mco-evict-ok", pid=7001, first_id=300000)
+        real_pool = us.ReplicaPool([rep])
+        httpd, th, addr = self._start_pool_server(real_pool, voice_url=voice.url)
+        try:
+            with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli_a, \
+                    ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli_b:
+                self._ws_recv_until(cli_a, {"session.created"})
+                self._ws_recv_until(cli_b, {"session.created"})
+
+                # 1. Session A commits Frame A -> resident at old_id=300000
+                cli_a.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 8, "height": 8, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(8, 8, 11)).decode("ascii"),
+                }))
+                proc_a, _ = self._ws_recv_until(cli_a, {"input_video_buffer.processed"})
+                meta_a = proc_a["commit_receipt"]["metadata"]
+                old_id = meta_a["first_id"]
+                key_a = meta_a["picture_key"]
+                rows_a = meta_a["total_rows"]
+                self.assertEqual(old_id, 300000)
+                self.assertIn(old_id, eng._mock_resident_ids)
+                self.assertTrue(us._is_worker_picture_resident(eng, picture_key=key_a, first_id=old_id, total_rows=rows_a))
+
+                # 2. Session B shares the EXACT same worker PID & generation and registers Frame B ->
+                #    tiny 200 KiB host cache LRU-evicts Session A's old_id=300000!
+                cli_b.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 8, "height": 8, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(8, 8, 22)).decode("ascii"),
+                }))
+                proc_b, _ = self._ws_recv_until(cli_b, {"input_video_buffer.processed"})
+                b_id = proc_b["commit_receipt"]["metadata"]["first_id"]
+                self.assertNotEqual(b_id, old_id)
+                self.assertIn(old_id, eng._mock_evicted_ids)
+                self.assertNotIn(old_id, eng._mock_resident_ids)
+                self.assertFalse(us._is_worker_picture_resident(eng, picture_key=key_a, first_id=old_id, total_rows=rows_a))
+
+                # 3. Session A Turn 1: detects eviction, re-registers Session A's owned pixels onto pinned worker,
+                #    receives fresh new_id != old_id, and injects ONLY new_id (mock worker asserts ZERO evicted IDs!).
+                cmds_before_turn1 = len(eng.commands)
+                cli_a.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn after Session B eviction"}]},
+                }))
+                self._ws_recv_until(cli_a, {"conversation.item.created", "conversation.item.added"})
+                cli_a.send(json.dumps({"type": "response.create"}))
+                done1, _ = self._ws_recv_until(cli_a, {"response.done"})
+                self.assertEqual(done1["response"]["status"], "completed")
+                self.assertEqual(eng.evicted_row_id_violations, [])
+                # Exactly one re-registration IS command ran for Turn 1!
+                rereg_cmds_1 = [c for c in eng.commands[cmds_before_turn1:] if c.startswith(("IS ", "I "))]
+                self.assertEqual(len(rereg_cmds_1), 1)
+                prompt1 = eng.fed_prompts[-1]
+                self.assertNotIn(old_id, prompt1)
+                self.assertNotIn(b_id, prompt1)
+                self.assertIn(_MCO_ID_IMAGE, prompt1)
+                self.assertIn(_MCO_ID_SLICE, prompt1)
+                new_id = next(tid for tid in prompt1 if tid >= 300000)
+                self.assertNotEqual(new_id, old_id)
+                self.assertIn(new_id, eng._mock_resident_ids)
+
+                # 4. Session A Turn 2 while new_id is STILL resident -> zero extra I/IS round-trip!
+                cmds_before_turn2 = len(eng.commands)
+                cli_a.send(json.dumps({"type": "response.create"}))
+                done2, _ = self._ws_recv_until(cli_a, {"response.done"})
+                self.assertEqual(done2["response"]["status"], "completed")
+                self.assertEqual([c for c in eng.commands[cmds_before_turn2:] if c.startswith(("IS ", "I "))], [])
+                prompt2 = eng.fed_prompts[-1]
+                self.assertIn(new_id, prompt2)
+                self.assertNotIn(old_id, prompt2)
+
+                # 5. Stateless HTTP single-image registration on the SAME worker evicts Session A's new_id!
+                http_pic = us._register_image(eng, (8, 8, _make_rgb(8, 8, 77)))
+                self.assertTrue(len(http_pic) > 0)
+                self.assertIn(new_id, eng._mock_evicted_ids)
+                self.assertNotIn(new_id, eng._mock_resident_ids)
+
+                # 6. Session A Turn 3 detects HTTP-caused eviction -> cleanly re-registers -> newest_id only!
+                cli_a.send(json.dumps({"type": "response.create"}))
+                done3, _ = self._ws_recv_until(cli_a, {"response.done"})
+                self.assertEqual(done3["response"]["status"], "completed")
+                self.assertEqual(eng.evicted_row_id_violations, [])
+                prompt3 = eng.fed_prompts[-1]
+                self.assertNotIn(old_id, prompt3)
+                self.assertNotIn(new_id, prompt3)
+                newest_id = next(tid for tid in prompt3 if tid >= 300000)
+                self.assertNotIn(newest_id, (old_id, new_id))
+                self.assertIn(newest_id, eng._mock_resident_ids)
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            eng.close_attached()
+            us._close_worker_shm_ring(eng, send_close=False)
+            voice.close()
+
+    def test_2_same_worker_eviction_fails_closed_when_owned_pixels_over_budget_or_dropped(self) -> None:
+        """When evicted frame's owned RGB pixels exceed budget or were dropped, turn fails closed with 0 evicted IDs."""
+        tok = _MiniCpmO55MockTokenizer()
+        for mode in ("over_budget", "dropped_pixels"):
+            with self.subTest(mode=mode):
+                voice = _MockVoiceMiniServer()
+                cap_owned = 64 if mode == "over_budget" else 1024 * 1024
+                rep, eng = self._make_tiny_cache_replica(
+                    worker_id=f"mco-evict-fail-{mode}",
+                    pid=7101,
+                    first_id=300000,
+                    max_owned_frame_bytes=cap_owned,
+                )
+                real_pool = us.ReplicaPool([rep])
+                created_adapters: list[Any] = []
+
+                def track_factory(sid: str):
+                    ad = us.MiniCpmOEngineVideoAdapter(session_id=sid, engine=eng, tok=tok)
+                    created_adapters.append(ad)
+                    return ad.as_callbacks()
+
+                httpd, th, addr = self._start_pool_server(
+                    real_pool, voice_url=voice.url, omni_video_pipeline_factory=track_factory
+                )
+                try:
+                    with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli_a, \
+                            ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli_b:
+                        self._ws_recv_until(cli_a, {"session.created"})
+                        self._ws_recv_until(cli_b, {"session.created"})
+
+                        # Session A commits 8x8 RGB frame (192 bytes > 64 bytes in over_budget mode)
+                        cli_a.send(json.dumps({
+                            "type": "input_video_buffer.append",
+                            "width": 8, "height": 8, "timestamp_ms": 100,
+                            "rgb_base64": base64.b64encode(_make_rgb(8, 8, 33)).decode("ascii"),
+                        }))
+                        proc_a, _ = self._ws_recv_until(cli_a, {"input_video_buffer.processed"})
+                        old_id = proc_a["commit_receipt"]["metadata"]["first_id"]
+                        if mode == "dropped_pixels":
+                            for ad in created_adapters:
+                                ad.drop_owned_pixels()
+
+                        # Session B evicts Session A's old_id from the shared worker's tiny host cache
+                        cli_b.send(json.dumps({
+                            "type": "input_video_buffer.append",
+                            "width": 8, "height": 8, "timestamp_ms": 100,
+                            "rgb_base64": base64.b64encode(_make_rgb(8, 8, 44)).decode("ascii"),
+                        }))
+                        self._ws_recv_until(cli_b, {"input_video_buffer.processed"})
+                        self.assertIn(old_id, eng._mock_evicted_ids)
+
+                        # Session A's turn MUST expire fail-closed and NEVER submit evicted old_id to prefill!
+                        cli_a.send(json.dumps({
+                            "type": "conversation.item.create",
+                            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Should fail closed"}]},
+                        }))
+                        self._ws_recv_until(cli_a, {"conversation.item.created", "conversation.item.added"})
+                        cli_a.send(json.dumps({"type": "response.create"}))
+                        done_fail, _ = self._ws_recv_until(cli_a, {"response.done"})
+                        self.assertEqual(done_fail["response"]["status"], "failed")
+                        self.assertEqual(eng.fed_prompts, [])
+                        self.assertEqual(eng.evicted_row_id_violations, [])
+                finally:
+                    httpd.shutdown()
+                    th.join(timeout=3.0)
+                    httpd.server_close()
+                    eng.close_attached()
+                    us._close_worker_shm_ring(eng, send_close=False)
+                    voice.close()
+
+    def test_3_after_process_frame_before_event_bridge_lock_race_zero_commit_and_tokens(self) -> None:
+        """Exact window AFTER process_frame() returns committed=True and BEFORE _video_loop() acquires _section()."""
+        for ws_cmd, ws_ack in (
+            ("input_video_buffer.clear", "input_video_buffer.cleared"),
+            ("input_video_buffer.reset", "input_video_buffer.reset"),
+        ):
+            with self.subTest(ws_cmd=ws_cmd):
+                voice = _MockVoiceMiniServer()
+                rep, eng = self._make_tiny_cache_replica(
+                    worker_id=f"mco-bridge-race-{ws_ack}",
+                    pid=7201,
+                    first_id=300000,
+                    picture_host_cache_bytes=16 * 1024 * 1024,
+                )
+                real_pool = us.ReplicaPool([rep])
+                after_process_reached = threading.Event()
+                release_before_section = threading.Event()
+                observed_committed_return: list[bool] = []
+                orig_process_frame = ovp.OmniVideoStreamSession.process_frame
+
+                def paused_after_process_frame(sess_self, frame, **kwargs):
+                    res = orig_process_frame(sess_self, frame, **kwargs)
+                    if res.committed and res.commit_receipt is not None and not after_process_reached.is_set():
+                        observed_committed_return.append(True)
+                        # Pause deterministically AFTER process_frame() committed & returned,
+                        # and STRICTLY BEFORE _video_loop() acquires self._section() to emit events!
+                        after_process_reached.set()
+                        release_before_section.wait(timeout=5.0)
+                    return res
+
+                httpd, th, addr = self._start_pool_server(real_pool, voice_url=voice.url)
+                try:
+                    with mock.patch.object(ovp.OmniVideoStreamSession, "process_frame", paused_after_process_frame):
+                        with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                            self._ws_recv_until(cli, {"session.created"})
+                            cli.send(json.dumps({
+                                "type": "input_video_buffer.append",
+                                "width": 6, "height": 6, "timestamp_ms": 100,
+                                "rgb_base64": base64.b64encode(_make_rgb(6, 6, 55)).decode("ascii"),
+                            }))
+                            self._ws_recv_until(cli, {"input_video_buffer.appended"})
+                            # Confirm process_frame() ALREADY committed and returned, and _video_loop() is paused before _section()!
+                            self.assertTrue(after_process_reached.wait(timeout=5.0))
+                            self.assertEqual(observed_committed_return, [True])
+
+                            # Fire clear/reset while _video_loop() is paused between process_frame() return and _section()!
+                            cli.send(json.dumps({"type": ws_cmd}))
+                            self._ws_recv_until(cli, {ws_ack})
+                            release_before_section.set()
+
+                            # Run next turn -> ZERO committed/processed events emitted and ZERO visual tokens leaked!
+                            cli.send(json.dumps({
+                                "type": "conversation.item.create",
+                                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Post-lock-race turn"}]},
+                            }))
+                            _, evs_item = self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                            cli.send(json.dumps({"type": "response.create"}))
+                            done, evs_turn = self._ws_recv_until(cli, {"response.done"})
+                            self.assertEqual(done["response"]["status"], "completed")
+
+                            all_after = evs_item + evs_turn
+                            self.assertFalse(
+                                any(e["type"] in ("input_video_buffer.committed", "input_video_buffer.processed")
+                                    for e in all_after),
+                                f"Stale committed/processed event leaked after {ws_cmd}: {[e['type'] for e in all_after]}",
+                            )
+                            self.assertEqual(len(eng.fed_prompts), 1)
+                            self.assertNotIn(_MCO_ID_IMAGE, eng.fed_prompts[0])
+                            self.assertNotIn(300000, eng.fed_prompts[0])
+                finally:
+                    release_before_section.set()
+                    httpd.shutdown()
+                    th.join(timeout=3.0)
+                    httpd.server_close()
+                    eng.close_attached()
+                    us._close_worker_shm_ring(eng, send_close=False)
+                    voice.close()
 
 
 # ---------------------------------------------------------------------------

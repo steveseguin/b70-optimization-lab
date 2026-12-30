@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Offline CPU-only tests for arcane-voice, residency.py, and Studio config bundling in release scripts."""
 
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -14,8 +16,103 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[2]
-SERVE_MODULES = ("host_ram.py", "residency.py", "ws_stdlib.py", "realtime_bridge.py")
+SERVE_MODULES = (
+    "host_ram.py",
+    "residency.py",
+    "ws_stdlib.py",
+    "realtime_bridge.py",
+    "vision_shm_ring.py",
+    "omni_vision_policy.py",
+)
 STUDIO_EXAMPLES = ("arcane-studio.example.json", "arcane-studio.phase3.example.json")
+
+
+def _extract_sibling_serve_imports(py_path: Path, sibling_stems: set[str]) -> set[str]:
+    """Parse a Python module's AST and return sibling arcane/serve module stems it imports."""
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] in sibling_stems:
+                    found.add(parts[0])
+                elif len(parts) >= 3 and parts[0] == "arcane" and parts[1] == "serve" and parts[2] in sibling_stems:
+                    found.add(parts[2])
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level > 0:
+                if mod:
+                    top = mod.split(".")[0]
+                    if top in sibling_stems:
+                        found.add(top)
+                for alias in node.names:
+                    if alias.name in sibling_stems:
+                        found.add(alias.name)
+            else:
+                parts = mod.split(".") if mod else []
+                if parts and parts[0] in sibling_stems:
+                    found.add(parts[0])
+                if len(parts) >= 2 and parts[0] == "arcane" and parts[1] == "serve":
+                    if len(parts) >= 3 and parts[2] in sibling_stems:
+                        found.add(parts[2])
+                    for alias in node.names:
+                        if alias.name in sibling_stems:
+                            found.add(alias.name)
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            is_imp = (
+                (isinstance(fn, ast.Attribute) and fn.attr == "import_module")
+                or (isinstance(fn, ast.Name) and fn.id == "import_module")
+            )
+            if is_imp and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                raw = node.args[0].value.lstrip(".")
+                parts = raw.split(".") if raw else []
+                if len(parts) == 1 and parts[0] in sibling_stems:
+                    found.add(parts[0])
+                elif len(parts) >= 3 and parts[0] == "arcane" and parts[1] == "serve" and parts[2] in sibling_stems:
+                    found.add(parts[2])
+    found.discard(py_path.stem)
+    return found
+
+
+def _discover_transitive_serve_modules(serve_dir: Path, roots: tuple[str, ...]) -> set[str]:
+    sibling_stems = {p.stem for p in serve_dir.glob("*.py") if not p.stem.startswith("test_")}
+    visited: set[str] = set()
+    queue = [Path(r).stem for r in roots]
+    discovered: set[str] = set()
+    while queue:
+        stem = queue.pop(0)
+        if stem in visited:
+            continue
+        visited.add(stem)
+        py_path = serve_dir / f"{stem}.py"
+        if not py_path.is_file():
+            continue
+        for dep in sorted(_extract_sibling_serve_imports(py_path, sibling_stems)):
+            discovered.add(dep)
+            if dep not in visited:
+                queue.append(dep)
+    return discovered
+
+
+def _parse_manifest_literal_lists(script_text: str) -> dict[str, list[str]]:
+    """Extract constant string lists assigned to manifest dict keys inside embedded Python."""
+    heredocs = re.findall(r"<<'PY'\n(.*?)\nPY", script_text, flags=re.S)
+    lists: dict[str, list[str]] = {}
+    for code in heredocs:
+        tree = ast.parse(code)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                for key_node, val_node in zip(node.keys, node.values):
+                    if (
+                        isinstance(key_node, ast.Constant)
+                        and isinstance(key_node.value, str)
+                        and isinstance(val_node, ast.List)
+                        and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in val_node.elts)
+                    ):
+                        lists[key_node.value] = [e.value for e in val_node.elts]
+    return lists
 
 
 def sha256(data: bytes) -> str:
@@ -154,17 +251,25 @@ cp() {
                     self.assertIs(manifest["arcane_voice"], True)
                     self.assertIs(manifest["studio_residency"], True)
                     self.assertIs(manifest["realtime_bridge"], True)
+                    self.assertIs(manifest["vision_shm_ring"], True)
+                    self.assertIs(manifest["omni_vision_policy"], True)
+                    self.assertIn("nemochonk", manifest["gguf_architectures"])
+                    self.assertIn("minicpm5", manifest["vision_architectures"])
                 else:
                     uni = manifest["backends"]["arcane-universal"]
                     self.assertIs(uni["arcane_voice"], True)
                     self.assertIs(uni["studio_residency"], True)
                     self.assertIs(uni["realtime_bridge"], True)
+                    self.assertIs(uni["vision_shm_ring"], True)
+                    self.assertIs(uni["omni_vision_policy"], True)
+                    self.assertIn("nemochonk", uni["architectures"])
+                    self.assertIn("minicpm5", uni["vision_architectures"])
                 self.assertEqual(manifest["binaries"]["voice"]["path"], "bin/arcane-voice")
                 self.assertEqual(manifest["binaries"]["voice"]["sha256"], sha256(files["bin/arcane-voice"]))
-                self.assertEqual(manifest["server"]["residency"]["path"], "serve/residency.py")
-                self.assertEqual(manifest["server"]["host_ram"]["path"], "serve/host_ram.py")
-                self.assertEqual(manifest["server"]["ws_stdlib"]["path"], "serve/ws_stdlib.py")
-                self.assertEqual(manifest["server"]["realtime_bridge"]["path"], "serve/realtime_bridge.py")
+                for mod in SERVE_MODULES:
+                    stem = Path(mod).stem
+                    self.assertEqual(manifest["server"][stem]["path"], f"serve/{mod}")
+                    self.assertEqual(manifest["server"][stem]["sha256"], sha256(files[f"serve/{mod}"]))
                 self.assertEqual(
                     manifest["server"]["studio_phase3_example"]["path"],
                     "serve/examples/arcane-studio.phase3.example.json",
@@ -244,6 +349,75 @@ cp() {
                     kind, script, engine, ink, tools, extra_args=("--voice-bin", str(broken))
                 )
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_ast_serve_imports_bundled_by_both_release_scripts(self):
+        """Every sibling arcane/serve/*.py imported by universal_server or realtime_bridge must be bundled."""
+        serve_dir = REPO / "arcane" / "serve"
+        discovered = _discover_transitive_serve_modules(
+            serve_dir, ("universal_server.py", "realtime_bridge.py")
+        )
+        self.assertTrue(discovered, "expected non-empty sibling serve import closure")
+        self.assertTrue(
+            {"host_ram", "residency", "ws_stdlib", "realtime_bridge", "vision_shm_ring", "omni_vision_policy"}
+            <= discovered,
+            f"unexpected discovered serve closure: {sorted(discovered)}",
+        )
+        self.assertEqual(
+            {Path(m).stem for m in SERVE_MODULES},
+            discovered,
+            "SERVE_MODULES in test_make_release_voice_residency_cpu.py drifted from AST closure",
+        )
+
+        for script_rel in ("arcane/scripts/make-release.sh", "scripts/make-b70-runtime-release.sh"):
+            with self.subTest(script=script_rel):
+                text = (REPO / script_rel).read_text(encoding="utf-8")
+                helper_loops = re.findall(r"for helper_mod in ([^;]+);", text)
+                self.assertGreaterEqual(
+                    len(helper_loops),
+                    2,
+                    f"{script_rel}: expected staging + post-extract helper_mod loops",
+                )
+                import_tuples = re.findall(r"for mod_name in \(([^)]+)\):", text)
+                expected_import_loops = 2 if script_rel.endswith("make-release.sh") else 1
+                self.assertGreaterEqual(
+                    len(import_tuples),
+                    expected_import_loops,
+                    f"{script_rel}: expected isolated import verification loop(s)",
+                )
+                for stem in sorted(discovered):
+                    mod_file = f"{stem}.py"
+                    for idx, loop_items in enumerate(helper_loops):
+                        self.assertIn(
+                            mod_file,
+                            loop_items.split(),
+                            f"{script_rel}: helper_mod loop #{idx} missing {mod_file}",
+                        )
+                    for idx, tup in enumerate(import_tuples):
+                        names = re.findall(r'"([^"]+)"', tup)
+                        self.assertIn(
+                            stem,
+                            names,
+                            f"{script_rel}: import verification tuple #{idx} missing {stem}",
+                        )
+                    self.assertIn(
+                        f'finfo("serve/{mod_file}")',
+                        text,
+                        f"{script_rel}: manifest.json server dict missing serve/{mod_file}",
+                    )
+
+    def test_manifest_architectures_complete_in_both_release_scripts(self):
+        """Manifest architecture lists include nemochonk and minicpm5 vision without version drift."""
+        univ_lists = _parse_manifest_literal_lists(
+            (REPO / "arcane/scripts/make-release.sh").read_text(encoding="utf-8")
+        )
+        self.assertIn("nemochonk", univ_lists.get("gguf_architectures", []))
+        self.assertIn("minicpm5", univ_lists.get("vision_architectures", []))
+
+        unified_lists = _parse_manifest_literal_lists(
+            (REPO / "scripts/make-b70-runtime-release.sh").read_text(encoding="utf-8")
+        )
+        self.assertIn("nemochonk", unified_lists.get("architectures", []))
+        self.assertIn("minicpm5", unified_lists.get("vision_architectures", []))
 
 
 if __name__ == "__main__":

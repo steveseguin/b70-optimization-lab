@@ -2223,13 +2223,18 @@ class RealtimeSession:
                         "prefill_chunk_yields": processed.prefill_chunk_yields,
                     }
                     with self._section():
-                        if not self._closed and session.is_receipt_current(processed.commit_receipt):
+                        if (
+                            not self._closed
+                            and session.cancel_epoch == processed.commit_receipt.cancel_epoch
+                            and session.session_reset_epoch == processed.commit_receipt.session_reset_epoch
+                            and session.is_receipt_current(processed.commit_receipt)
+                        ):
                             self._emit("input_video_buffer.committed", **payload)
                             self._emit("input_video_buffer.processed", **payload)
             except Exception as exc:
                 err_code = exc.code if isinstance(getattr(exc, "code", None), str) else "video_processing_failed"
                 with self._section():
-                    if not self._closed:
+                    if not self._closed and session.cancel_epoch == frame.cancel_epoch:
                         self._error(f"video frame processing failed: {exc}", err_code, kind="server_error")
 
 
