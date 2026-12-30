@@ -58,10 +58,27 @@ FITQ 2.0 stores weights in standard sharded Hugging Face `.safetensors` files wi
 ## 4. Stage 1 Normative Conformance Receipt & Honest Verdict
 
 Verified offline against pinned **`Morrowmake/fitq @ d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8`**:
-1. **Upstream independent reference & live C++ cross-check (`reader2/fitq_read.py` + `vectors_v2/e2e_256x512`):**
+1. **Upstream independent reference & reproducible C++ `--e2e-dir` cross-check (`reader2/fitq_read.py` + `vectors_v2/e2e_256x512`):**
    - `--vectors-v2 FORMAT.md`: `v2 weights_sha256` PASS (`a8b63ca070f293f2b25ca6b06b44407eb517d11efd519e218ae1449a9db55f57`), `vectors_v2/single` & `vectors_v2/sharded` `33/33` tensors PASS with identical `weights_sha256`, `vectors_v2/e2e_256x512` `15/15` codes PASS (`0` failures).
-   - Direct C++ cross-check of `arcane/include/kernels/quant/fitq2_conformance.hpp` against upstream `vectors_v2/e2e_256x512` binary shards: **`15/15` codes bit-exact (`0 ULP`) on both `dot_u8_sha256` and `y_a8_sha256`** (`256 × 512`, `rot_in = 128`, `rot_out = 128`, Block-128 `A8`, signed-`i8` factored-centre GEMV).
-2. **C++20 conformance suite (`arcane/tests/test_fitq2_conformance_687_cpu.cpp`, GCC & Clang ASan+UBSan `detect_leaks=1`, `-Wall -Wextra -Werror`, `env-check --strict-allowlist` `0` violations — `19,394/19,394` checks PASS):**
+   - Direct C++ `--e2e-dir` verification built into `arcane/tests/test_fitq2_conformance_687_cpu.cpp` (zero binary weights committed in git): verifies all 5 pinned input SHA-256 digests (`model.safetensors`, `fitq_manifest.json`, `e2e_expected.json`, `e2e_reference.npz`, and `X`) and checks **`15/15` codes bit-exact (`0 ULP`) on both `dot_u8_sha256` and `y_a8_sha256`** (`256 × 512`, `rot_in = 128`, `rot_out = 128`, Block-128 `A8`, signed-`i8` factored-centre GEMV).
+
+   **Pinned `Morrowmake/fitq @ d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8` `vectors_v2/e2e_256x512` Input & Expected Manifest:**
+   - `model.safetensors` (`737,280 B`): `d83c162b6b44f898850ec806dab3a68aa011bed8c05b77a38b4e37843db0bb4a`
+   - `fitq_manifest.json` (`9,606 B`): `c98be1eae91e28c2fc971c532db83a9fe1ab06939eab50a11ab5a7f92ebc7440`
+   - `e2e_expected.json` (`7,003 B`): `c2a3c4c670006881e761cfcb9f8e9485634fede25ec73423c5c84a63f48de072`
+   - `e2e_reference.npz` (`399,390 B`): `201878667f99cc86a1ceaabb86dafada717afbde06aabb3b1a29f4928ea5ee5a`
+   - `X` (`[4, 512]` `<f4`, `8,192 B` inside `e2e_reference.npz`): `b99c605592692a7cdc67fe4bc2eb84d231e8cdc36499ae99d1f532fb0a6055ff`
+   - `weights_sha256`: `997647b13ef4c523aea57bb3fb39a50448f9d41309655968feffe3ddeef5dbd6`
+
+   **Exact Reproducible Command (from a local checkout of `Morrowmake/fitq` at `d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8`):**
+   ```bash
+   g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+     -Iarcane/include arcane/tests/test_fitq2_conformance_687_cpu.cpp -o /tmp/test_fitq2_687
+   python3 -c "import numpy as np; np.load('/path/to/fitq/vectors_v2/e2e_256x512/e2e_reference.npz')['X'].astype('<f4').tofile('/tmp/e2e_X.bin')"
+   ASAN_OPTIONS=detect_leaks=1 /tmp/test_fitq2_687 --e2e-dir /path/to/fitq/vectors_v2/e2e_256x512 --e2e-x-bin /tmp/e2e_X.bin
+   ```
+
+2. **C++20 conformance suite (`arcane/tests/test_fitq2_conformance_687_cpu.cpp`, GCC & Clang ASan+UBSan `detect_leaks=1`, `-Wall -Wextra -Werror`, `env-check --strict-allowlist` `0` violations — `19,394/19,394` standalone checks PASS; `19,715/19,715` with `--e2e-dir`):**
    - All **15 unified `fq` codes (`fq0p5`..`fq6`)** + unconditional refusal of legacy `t2..t6` and unknown codes + all-zero ring invariant + coarse/fine pad-bit & `V=16` width & unused sign-bit refusals.
    - All **19 official deterministic golden vectors** (`15` full `256`-val tiles + `4` short rings `fq0p5/64`, `fq0p75/192`, `fq1/160`, `fq5p5/128`) verified bit-exact (`0 ULP` on `q` SHA-256 and `w[0..7]`) + planted 1-bit corruption control (`fq5p5` word 0 bit 0 flip diverges loudly).
    - Stored FP32 `unit` preservation, invalid `unit`/`s_row` refusal, exact signed-`i8` (`q ^ 0x80`) factored-centre equivalence + dropped-centre negative control across all 19 vectors, non-square input-major `[K/16, N/16, W]` tile decode, and `packedrow` tail decode.

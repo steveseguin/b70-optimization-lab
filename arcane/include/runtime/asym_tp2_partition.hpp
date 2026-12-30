@@ -14,12 +14,21 @@
 //   3. Hard FFN intermediate quant/DPAS block alignment:
 //      `ffn_cols_0` and `ffn_cols_1` are strict multiples of `lcm(quant_block_k, dpas_tile_n)`
 //      (e.g. 256 for Q4_K + DPAS16, 32 for Q8_0 + DPAS16), with both ranks >= 1 block.
-//   4. Exact VRAM feasibility check: computes per-rank weight + KV + replicated bytes
-//      with overflow-safe arithmetic; refuses infeasible GPU pairs fail-closed with
-//      AsymTp2Status::InfeasibleVram (never silently overflows a smaller card!).
-//   5. Bandwidth-weighted bottleneck optimization: minimizes
-//      max(rank0_step_bytes / bw0_gbps, rank1_step_bytes / bw1_gbps) over all feasible
-//      (kv_heads_0, ffn_cols_0) splits, breaking ties by lower imbalance and higher min headroom.
+//   4. Exact per-rank VRAM feasibility check grounded in muse_glimmer_graph.hpp:
+//      - Includes `attn_gate` (`has_attn_gate=true` on Muse: Q + attn_gate + O + K + V).
+//      - Exact mirrored SWA KV ring (`ring_rows = 2 * next_pow2(swa_window + 256)`, e.g. 8192
+//        rows for W=2048 -> 312 MiB aggregate / 156 MiB/rank TP2 FP16).
+//      - Exact asymmetric LM-head (full `output` on rank 0; half `output` on rank 1 when
+//        `head_split=true`, 0 otherwise), embeddings (`token_embd` unless `host_embed=true`),
+//        FP32 norms, packed-weight ratio, draft/vision allocations, and per-rank scratch.
+//      - Overflow-safe arithmetic; refuses infeasible GPU pairs fail-closed with InfeasibleVram.
+//   5. Bandwidth-weighted bottleneck optimization + honest single-card comparison:
+//      - Includes LM-head reads and calibrated TP2 AllReduce collective latency in step time.
+//      - Evaluates the faster single card alone (`faster_card_alone_fits`, `faster_card_alone_decode_ms`)
+//        and sets `recommend_asym_tp2 = true` ONLY if feasible AND either single-card does not fit
+//        OR asymmetric TP2 is strictly faster than running on the faster card alone.
+//   6. Symmetric / explicit ratio override (`override_rank0_pct` in [10, 90]) locks BOTH
+//      FFN columns AND KV head groups to the requested percentage.
 
 #include <algorithm>
 #include <array>
@@ -48,6 +57,19 @@ inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a != 0u && b > std::numeric_limits<uint64_t>::max() / a) return false;
     out = a * b;
     return true;
+}
+
+inline constexpr uint32_t next_pow2_u32(uint32_t v) noexcept {
+    uint32_t p = 1u;
+    while (p < v && p < (1u << 30)) p <<= 1u;
+    return p;
+}
+
+// Mirrors gemma4_swa_kv_ring.hpp:45-53 (`cap = next_pow2(W + 256)`, `ring_rows = 2 * cap`).
+inline constexpr uint64_t swa_mirrored_ring_rows(uint32_t swa_window) noexcept {
+    if (swa_window == 0u) return 0u;
+    const uint64_t cap = static_cast<uint64_t>(next_pow2_u32(swa_window + 256u));
+    return 2ull * cap;
 }
 
 inline std::string trim_ascii_lower(const char* raw) {
@@ -178,23 +200,39 @@ struct AsymTp2ModelSpec {
     uint32_t n_kv_heads = 0;
     uint32_t head_dim = 0;
     uint32_t n_ff = 0;
+    uint32_t vocab_size = 0;
     uint32_t quant_block_k = 256;       // e.g. 256 for Q4_K, 32 for Q8_0
     uint32_t dpas_tile_n = 16;          // Xe2 DPAS N tile = 16
     uint32_t ffn_matrices = 3;          // 3 = SwiGLU (gate+up+down), 2 = MLP (up+down)
-    // Weight storage represented as exact rational bytes_num / bytes_den per element:
+    bool has_attn_gate = false;         // Muse Glimmer has per-layer attn_gate [q_dim, n_embd]
+    bool host_embed = false;            // If true, token_embd stays on host (no GPU table copy)
+    bool head_split = false;            // muse_glimmer_graph.hpp L2768-2785: rank0 full head, rank1 half head
+    // Weight storage represented as exact rational block_bytes / block_elems per element:
     //   Q4_K: 144 B / 256 elems, Q8_0: 34 B / 32 elems, BF16: 2 B / 1 elem.
     uint32_t weight_block_bytes = 144;
     uint32_t weight_block_elems = 256;
+    // Optional packed-weight layout padding multiplier (num / den >= 1, e.g. VNNI packing).
+    uint32_t packed_weight_overhead_num = 1;
+    uint32_t packed_weight_overhead_den = 1;
     // Exact K+V bytes per single KV head per token:
     //   FP16 (head_dim=128): 2 * 128 * 2 = 512 B; Q8_0 (head_dim=128): 2 * (128 + 8) = 272 B.
     uint64_t kv_bytes_per_kv_head_tok = 512;
     uint32_t ctx_tokens = 32768;
-    uint64_t replicated_bytes_per_rank = 1024ull << 20; // embeddings/head/norms/activations per rank
+    // Exact per-rank scratch (activations, prefill, logits/argmax) + asymmetric draft/vision budgets.
+    uint64_t per_rank_scratch_bytes = 384ull << 20;
+    uint64_t draft_vision_bytes_rank0 = 0;
+    uint64_t draft_vision_bytes_rank1 = 0;
+    // Optional additional replicated overhead per rank (default 0; kept for custom synthetic profiles).
+    uint64_t replicated_bytes_per_rank = 0;
+    // Calibrated TP2 collective/AllReduce latency per transformer layer (ms; 2 AllReduces/layer).
+    double collective_latency_ms_per_layer = 0.04;
 };
 
 inline constexpr AsymTp2ModelSpec make_muse_glimmer_30b_spec(uint32_t ctx_tokens = 32768,
                                                              bool q8_kv = false,
-                                                             bool q8_weights = false) noexcept {
+                                                             bool q8_weights = false,
+                                                             bool head_split = true,
+                                                             bool host_embed = false) noexcept {
     AsymTp2ModelSpec m{};
     m.n_layers = 52;
     m.n_global_layers = 13;
@@ -204,20 +242,30 @@ inline constexpr AsymTp2ModelSpec make_muse_glimmer_30b_spec(uint32_t ctx_tokens
     m.n_kv_heads = 2;
     m.head_dim = 128;
     m.n_ff = 19968;
+    m.vocab_size = 202048;
     m.quant_block_k = q8_weights ? 32u : 256u;
     m.dpas_tile_n = 16u;
     m.ffn_matrices = 3u;
+    m.has_attn_gate = true;             // muse_glimmer_graph.hpp L2803-2807: attn_q + attn_gate + attn_output
+    m.host_embed = host_embed;
+    m.head_split = head_split;          // muse_glimmer_graph.hpp L2768-2785: rank0 full head, rank1 half head
     m.weight_block_bytes = q8_weights ? 34u : 144u;
     m.weight_block_elems = q8_weights ? 32u : 256u;
     m.kv_bytes_per_kv_head_tok = q8_kv ? 272u : 512u;
     m.ctx_tokens = ctx_tokens;
-    m.replicated_bytes_per_rank = 1536ull << 20; // ~1.5 GiB embd/head/norms/activations
+    m.per_rank_scratch_bytes = 384ull << 20; // activations + prefill chunk + argmax buffers
+    m.draft_vision_bytes_rank0 = 0;
+    m.draft_vision_bytes_rank1 = 0;
+    m.replicated_bytes_per_rank = 0;
+    m.collective_latency_ms_per_layer = 0.04;
     return m;
 }
 
 inline constexpr AsymTp2ModelSpec make_qwen_32b_spec(uint32_t ctx_tokens = 32768,
                                                      bool q8_kv = false,
-                                                     bool q8_weights = false) noexcept {
+                                                     bool q8_weights = false,
+                                                     bool head_split = false,
+                                                     bool host_embed = false) noexcept {
     AsymTp2ModelSpec m{};
     m.n_layers = 64;
     m.n_global_layers = 64;
@@ -227,14 +275,22 @@ inline constexpr AsymTp2ModelSpec make_qwen_32b_spec(uint32_t ctx_tokens = 32768
     m.n_kv_heads = 8;
     m.head_dim = 128;
     m.n_ff = 27648;
+    m.vocab_size = 152064;
     m.quant_block_k = q8_weights ? 32u : 256u;
     m.dpas_tile_n = 16u;
     m.ffn_matrices = 3u;
+    m.has_attn_gate = false;
+    m.host_embed = host_embed;
+    m.head_split = head_split;
     m.weight_block_bytes = q8_weights ? 34u : 144u;
     m.weight_block_elems = q8_weights ? 32u : 256u;
     m.kv_bytes_per_kv_head_tok = q8_kv ? 272u : 512u;
     m.ctx_tokens = ctx_tokens;
-    m.replicated_bytes_per_rank = 1280ull << 20;
+    m.per_rank_scratch_bytes = 384ull << 20;
+    m.draft_vision_bytes_rank0 = 0;
+    m.draft_vision_bytes_rank1 = 0;
+    m.replicated_bytes_per_rank = 0;
+    m.collective_latency_ms_per_layer = 0.04;
     return m;
 }
 
@@ -249,11 +305,18 @@ struct AsymTp2RankSlice {
     uint64_t attn_weight_bytes = 0;
     uint64_t ffn_weight_bytes = 0;
     uint64_t kv_cache_bytes = 0;
-    uint64_t replicated_bytes = 0;
+    uint64_t embed_weight_bytes = 0;
+    uint64_t lm_head_weight_bytes = 0;
+    uint64_t lm_head_read_bytes = 0;
+    uint64_t norm_bytes = 0;
+    uint64_t scratch_and_aux_bytes = 0;
+    uint64_t replicated_bytes = 0;      // embed + lm_head + norm + scratch_and_aux + extra replicated
     uint64_t total_vram_bytes = 0;
     uint64_t usable_vram_bytes = 0;
     uint64_t headroom_bytes = 0;
-    double est_decode_read_ms = 0.0;
+    double est_compute_read_ms = 0.0;
+    double est_comm_ms = 0.0;
+    double est_decode_read_ms = 0.0;    // est_compute_read_ms + est_comm_ms
 };
 
 struct AsymTp2Plan {
@@ -264,6 +327,12 @@ struct AsymTp2Plan {
     double bottleneck_decode_ms = 0.0;
     double imbalance_ratio = 0.0;       // max(t0, t1) / min(t0, t1) >= 1.0
     uint64_t min_shortfall_bytes = 0;   // > 0 when status == InfeasibleVram
+    // Faster single-card baseline comparison (no TP collectives, full weights + KV + full LM-head).
+    uint32_t faster_card_alone_rank = 0;
+    bool faster_card_alone_fits = false;
+    uint64_t faster_card_alone_vram_bytes = 0;
+    double faster_card_alone_decode_ms = 0.0;
+    bool recommend_asym_tp2 = false;    // true iff feasible AND (!faster_card_alone_fits || bottleneck < alone)
 };
 
 namespace asym_tp2_detail {
@@ -279,8 +348,22 @@ inline bool quant_matrix_bytes(uint64_t rows,
     return checked_mul_u64(blocks, static_cast<uint64_t>(block_bytes), out);
 }
 
+inline bool apply_packed_ratio(uint64_t raw_bytes, uint32_t num, uint32_t den, uint64_t& out) noexcept {
+    if (den == 0u || num < den) return false;
+    if (num == den) {
+        out = raw_bytes;
+        return true;
+    }
+    uint64_t scaled = 0;
+    if (!checked_mul_u64(raw_bytes, static_cast<uint64_t>(num), scaled)) return false;
+    out = (scaled + static_cast<uint64_t>(den) - 1u) / static_cast<uint64_t>(den);
+    return true;
+}
+
 inline bool compute_rank_slice(const AsymTp2ModelSpec& m,
                                const GpuRankProfile& gpu,
+                               uint32_t rank_idx,
+                               bool is_single_card,
                                uint32_t kv_off,
                                uint32_t kv_n,
                                uint32_t q_off,
@@ -295,39 +378,100 @@ inline bool compute_rank_slice(const AsymTp2ModelSpec& m,
     out.q_heads = q_n;
     out.ffn_col_offset = ffn_off;
     out.ffn_cols = ffn_n;
-    out.replicated_bytes = m.replicated_bytes_per_rank;
     out.usable_vram_bytes = gpu.usable_vram_bytes();
 
-    // Per-layer attention matrices: Q [q_n*hd, embd], O [embd, q_n*hd], K [kv_n*hd, embd], V [kv_n*hd, embd].
+    // Per-layer attention matrices:
+    //   Q [q_n*hd, embd], optional attn_gate [q_n*hd, embd], O [embd, q_n*hd],
+    //   K [kv_n*hd, embd], V [kv_n*hd, embd].
     uint64_t q_dim = 0, kv_dim = 0;
     if (!checked_mul_u64(q_n, m.head_dim, q_dim)) return false;
     if (!checked_mul_u64(kv_n, m.head_dim, kv_dim)) return false;
 
-    uint64_t b_q = 0, b_kv = 0, b_attn_layer = 0;
-    if (!quant_matrix_bytes(q_dim, m.n_embd, m.weight_block_bytes, m.weight_block_elems, b_q)) return false;
-    if (!quant_matrix_bytes(kv_dim, m.n_embd, m.weight_block_bytes, m.weight_block_elems, b_kv)) return false;
-    // Q + O = 2 * b_q; K + V = 2 * b_kv.
+    uint64_t b_q_raw = 0, b_kv_raw = 0, b_q = 0, b_kv = 0, b_attn_layer = 0;
+    if (!quant_matrix_bytes(q_dim, m.n_embd, m.weight_block_bytes, m.weight_block_elems, b_q_raw)) return false;
+    if (!quant_matrix_bytes(kv_dim, m.n_embd, m.weight_block_bytes, m.weight_block_elems, b_kv_raw)) return false;
+    if (!apply_packed_ratio(b_q_raw, m.packed_weight_overhead_num, m.packed_weight_overhead_den, b_q)) return false;
+    if (!apply_packed_ratio(b_kv_raw, m.packed_weight_overhead_num, m.packed_weight_overhead_den, b_kv)) return false;
+
+    const uint64_t q_proj_mult = m.has_attn_gate ? 3u : 2u; // Q + [attn_gate] + O
     uint64_t b_qo = 0, b_k_v = 0;
-    if (!checked_mul_u64(b_q, 2u, b_qo)) return false;
+    if (!checked_mul_u64(b_q, q_proj_mult, b_qo)) return false;
     if (!checked_mul_u64(b_kv, 2u, b_k_v)) return false;
     if (!checked_add_u64(b_qo, b_k_v, b_attn_layer)) return false;
     if (!checked_mul_u64(b_attn_layer, m.n_layers, out.attn_weight_bytes)) return false;
 
     // Per-layer FFN matrices: ffn_matrices * [ffn_n, embd].
-    uint64_t b_ffn_one = 0, b_ffn_layer = 0;
-    if (!quant_matrix_bytes(ffn_n, m.n_embd, m.weight_block_bytes, m.weight_block_elems, b_ffn_one)) return false;
+    uint64_t b_ffn_raw = 0, b_ffn_one = 0, b_ffn_layer = 0;
+    if (!quant_matrix_bytes(ffn_n, m.n_embd, m.weight_block_bytes, m.weight_block_elems, b_ffn_raw)) return false;
+    if (!apply_packed_ratio(b_ffn_raw, m.packed_weight_overhead_num, m.packed_weight_overhead_den, b_ffn_one)) return false;
     if (!checked_mul_u64(b_ffn_one, m.ffn_matrices, b_ffn_layer)) return false;
     if (!checked_mul_u64(b_ffn_layer, m.n_layers, out.ffn_weight_bytes)) return false;
 
-    // KV cache bytes across global layers (ctx_tokens) + SWA layers (min(ctx, swa_window)).
+    // Exact KV cache bytes:
+    //   Global layers: ctx_tokens rows.
+    //   SWA layers: mirrored ring rows = 2 * next_pow2(swa_window + 256) (gemma4_swa_kv_ring.hpp L45-53).
     const uint32_t n_swa = m.n_layers - m.n_global_layers;
-    const uint64_t swa_rows = (n_swa > 0u) ? std::min<uint64_t>(m.ctx_tokens, m.swa_window) : 0u;
+    const uint64_t swa_rows = (n_swa > 0u) ? swa_mirrored_ring_rows(m.swa_window) : 0u;
     uint64_t global_toks = 0, swa_toks = 0, total_layer_toks = 0, kv_per_head = 0;
     if (!checked_mul_u64(m.n_global_layers, m.ctx_tokens, global_toks)) return false;
     if (!checked_mul_u64(n_swa, swa_rows, swa_toks)) return false;
     if (!checked_add_u64(global_toks, swa_toks, total_layer_toks)) return false;
     if (!checked_mul_u64(total_layer_toks, m.kv_bytes_per_kv_head_tok, kv_per_head)) return false;
     if (!checked_mul_u64(kv_per_head, kv_n, out.kv_cache_bytes)) return false;
+
+    // Exact embeddings & asymmetric LM-head (muse_glimmer_graph.hpp L2768-2785):
+    //   token_embd stays raw (not packed) on GPU unless host_embed == true.
+    //   output LM-head: rank 0 (or single-card) owns full vocab_size; in TP2 with head_split=true,
+    //   rank 1 owns vocab_size/2 (and each rank reads vocab_size/2 per decode step); without head_split,
+    //   rank 0 owns & reads full vocab_size while rank 1 owns & reads 0.
+    if (m.vocab_size > 0u) {
+        if (!m.host_embed) {
+            if (!quant_matrix_bytes(m.vocab_size, m.n_embd, m.weight_block_bytes, m.weight_block_elems,
+                                    out.embed_weight_bytes)) {
+                return false;
+            }
+        }
+        uint64_t full_head_raw = 0, full_head = 0;
+        if (!quant_matrix_bytes(m.vocab_size, m.n_embd, m.weight_block_bytes, m.weight_block_elems, full_head_raw)) {
+            return false;
+        }
+        if (!apply_packed_ratio(full_head_raw, m.packed_weight_overhead_num, m.packed_weight_overhead_den, full_head)) {
+            return false;
+        }
+        if (is_single_card) {
+            out.lm_head_weight_bytes = full_head;
+            out.lm_head_read_bytes = full_head;
+        } else if (m.head_split) {
+            const uint64_t half_head = full_head / 2u;
+            out.lm_head_weight_bytes = (rank_idx == 0u) ? full_head : half_head;
+            out.lm_head_read_bytes = half_head;
+        } else {
+            out.lm_head_weight_bytes = (rank_idx == 0u) ? full_head : 0u;
+            out.lm_head_read_bytes = (rank_idx == 0u) ? full_head : 0u;
+        }
+    }
+
+    // Per-layer FP32 norms: (4 * n_embd + 2 * head_dim) * 4 B * n_layers + output_norm (n_embd * 4 B).
+    uint64_t layer_norm_elems = 0, total_norm_elems = 0;
+    if (!checked_mul_u64(4u, m.n_embd, layer_norm_elems)) return false;
+    uint64_t qk_norm_elems = 0;
+    if (!checked_mul_u64(2u, m.head_dim, qk_norm_elems)) return false;
+    if (!checked_add_u64(layer_norm_elems, qk_norm_elems, layer_norm_elems)) return false;
+    if (!checked_mul_u64(layer_norm_elems, m.n_layers, total_norm_elems)) return false;
+    if (rank_idx == 0u || is_single_card || m.head_split) {
+        if (!checked_add_u64(total_norm_elems, m.n_embd, total_norm_elems)) return false;
+    }
+    if (!checked_mul_u64(total_norm_elems, sizeof(float), out.norm_bytes)) return false;
+
+    const uint64_t dv_bytes = (rank_idx == 0u || is_single_card) ? m.draft_vision_bytes_rank0 : m.draft_vision_bytes_rank1;
+    if (!checked_add_u64(m.per_rank_scratch_bytes, dv_bytes, out.scratch_and_aux_bytes)) return false;
+
+    uint64_t rep = 0;
+    if (!checked_add_u64(out.embed_weight_bytes, out.lm_head_weight_bytes, rep)) return false;
+    if (!checked_add_u64(rep, out.norm_bytes, rep)) return false;
+    if (!checked_add_u64(rep, out.scratch_and_aux_bytes, rep)) return false;
+    if (!checked_add_u64(rep, m.replicated_bytes_per_rank, rep)) return false;
+    out.replicated_bytes = rep;
 
     uint64_t sum = 0;
     if (!checked_add_u64(out.attn_weight_bytes, out.ffn_weight_bytes, sum)) return false;
@@ -336,11 +480,16 @@ inline bool compute_rank_slice(const AsymTp2ModelSpec& m,
     out.total_vram_bytes = sum;
     out.headroom_bytes = (out.usable_vram_bytes >= sum) ? (out.usable_vram_bytes - sum) : 0u;
 
-    // Estimated decode memory-read step time (ms) = (sharded weights + KV read) / (BW_GBps * 1e6).
+    // Estimated decode step time (ms):
+    //   compute/memory read = (sharded attn + sharded FFN + KV cache + LM-head read) / (BW_GBps * 1e6)
+    //   collective latency  = n_layers * collective_latency_ms_per_layer (0 for single-card).
     const double step_read_bytes = static_cast<double>(out.attn_weight_bytes) +
                                    static_cast<double>(out.ffn_weight_bytes) +
-                                   static_cast<double>(out.kv_cache_bytes);
-    out.est_decode_read_ms = step_read_bytes / (gpu.vram_bandwidth_gbps * 1.0e6);
+                                   static_cast<double>(out.kv_cache_bytes) +
+                                   static_cast<double>(out.lm_head_read_bytes);
+    out.est_compute_read_ms = step_read_bytes / (gpu.vram_bandwidth_gbps * 1.0e6);
+    out.est_comm_ms = is_single_card ? 0.0 : (static_cast<double>(m.n_layers) * m.collective_latency_ms_per_layer);
+    out.est_decode_read_ms = out.est_compute_read_ms + out.est_comm_ms;
     return true;
 }
 
@@ -362,7 +511,11 @@ inline AsymTp2Plan plan_asym_tp2(const GpuRankProfile& rank0,
         model.n_embd == 0u || model.head_dim == 0u || model.n_ff == 0u ||
         model.quant_block_k == 0u || model.dpas_tile_n == 0u ||
         model.ffn_matrices == 0u || model.weight_block_bytes == 0u ||
-        model.weight_block_elems == 0u || model.ctx_tokens == 0u) {
+        model.weight_block_elems == 0u || model.ctx_tokens == 0u ||
+        model.packed_weight_overhead_den == 0u ||
+        model.packed_weight_overhead_num < model.packed_weight_overhead_den ||
+        !std::isfinite(model.collective_latency_ms_per_layer) ||
+        model.collective_latency_ms_per_layer < 0.0) {
         plan.status = AsymTp2Status::InvalidGeometry;
         return plan;
     }
@@ -392,15 +545,40 @@ inline AsymTp2Plan plan_asym_tp2(const GpuRankProfile& rank0,
     plan.ffn_alignment = ffn_align;
     plan.gqa_group_size = gqa_group;
 
-    // Optional manual ratio bounds (if override_rank0_pct in [10, 90], pick closest aligned FFN block).
+    // Evaluate running the full model on the faster single card alone (tie-break by higher usable VRAM).
+    const bool r1_faster = (rank1.vram_bandwidth_gbps > rank0.vram_bandwidth_gbps) ||
+                           (rank1.vram_bandwidth_gbps == rank0.vram_bandwidth_gbps &&
+                            rank1.usable_vram_bytes() > rank0.usable_vram_bytes());
+    plan.faster_card_alone_rank = r1_faster ? 1u : 0u;
+    const GpuRankProfile& fast_gpu = r1_faster ? rank1 : rank0;
+    AsymTp2RankSlice alone_slice{};
+    if (!asym_tp2_detail::compute_rank_slice(
+            model, fast_gpu, 0u, /*is_single_card=*/true,
+            0u, model.n_kv_heads, 0u, model.n_heads, 0u, model.n_ff, alone_slice)) {
+        plan.status = AsymTp2Status::Overflow;
+        return plan;
+    }
+    plan.faster_card_alone_vram_bytes = alone_slice.total_vram_bytes;
+    plan.faster_card_alone_fits = (alone_slice.total_vram_bytes <= fast_gpu.usable_vram_bytes());
+    plan.faster_card_alone_decode_ms = alone_slice.est_decode_read_ms;
+
+    // Explicit override_rank0_pct fixes BOTH FFN columns AND KV head groups (e.g., 50 -> symmetric 50/50!).
     uint32_t min_ff_blk = 1u;
     uint32_t max_ff_blk = n_ff_blocks - 1u;
+    uint32_t min_kv0 = 1u;
+    uint32_t max_kv0 = model.n_kv_heads - 1u;
     if (override_rank0_pct != 0u) {
-        uint32_t target = static_cast<uint32_t>(
+        uint32_t target_ff = static_cast<uint32_t>(
             std::llround(static_cast<double>(n_ff_blocks) * (static_cast<double>(override_rank0_pct) / 100.0)));
-        target = std::clamp(target, 1u, n_ff_blocks - 1u);
-        min_ff_blk = target;
-        max_ff_blk = target;
+        target_ff = std::clamp(target_ff, 1u, n_ff_blocks - 1u);
+        min_ff_blk = target_ff;
+        max_ff_blk = target_ff;
+
+        uint32_t target_kv = static_cast<uint32_t>(
+            std::llround(static_cast<double>(model.n_kv_heads) * (static_cast<double>(override_rank0_pct) / 100.0)));
+        target_kv = std::clamp(target_kv, 1u, model.n_kv_heads - 1u);
+        min_kv0 = target_kv;
+        max_kv0 = target_kv;
     }
 
     bool found_feasible = false;
@@ -409,7 +587,7 @@ inline AsymTp2Plan plan_asym_tp2(const GpuRankProfile& rank0,
     double best_imbalance = std::numeric_limits<double>::infinity();
     uint64_t best_min_headroom = 0;
 
-    for (uint32_t kv0 = 1u; kv0 < model.n_kv_heads; ++kv0) {
+    for (uint32_t kv0 = min_kv0; kv0 <= max_kv0; ++kv0) {
         const uint32_t kv1 = model.n_kv_heads - kv0;
         const uint32_t q0 = kv0 * gqa_group;
         const uint32_t q1 = kv1 * gqa_group;
@@ -419,8 +597,10 @@ inline AsymTp2Plan plan_asym_tp2(const GpuRankProfile& rank0,
             const uint32_t ffn1 = model.n_ff - ffn0;
 
             AsymTp2RankSlice s0{}, s1{};
-            if (!asym_tp2_detail::compute_rank_slice(model, rank0, 0u, kv0, 0u, q0, 0u, ffn0, s0) ||
-                !asym_tp2_detail::compute_rank_slice(model, rank1, kv0, kv1, q0, q1, ffn0, ffn1, s1)) {
+            if (!asym_tp2_detail::compute_rank_slice(
+                    model, rank0, 0u, /*is_single_card=*/false, 0u, kv0, 0u, q0, 0u, ffn0, s0) ||
+                !asym_tp2_detail::compute_rank_slice(
+                    model, rank1, 1u, /*is_single_card=*/false, kv0, kv1, q0, q1, ffn0, ffn1, s1)) {
                 plan.status = AsymTp2Status::Overflow;
                 return plan;
             }
@@ -462,11 +642,14 @@ inline AsymTp2Plan plan_asym_tp2(const GpuRankProfile& rank0,
     if (!found_feasible) {
         plan.status = AsymTp2Status::InfeasibleVram;
         plan.min_shortfall_bytes = (best_shortfall == std::numeric_limits<uint64_t>::max()) ? 0u : best_shortfall;
+        plan.recommend_asym_tp2 = false;
         return plan;
     }
 
     plan.status = AsymTp2Status::Ok;
     plan.min_shortfall_bytes = 0;
+    plan.recommend_asym_tp2 = (!plan.faster_card_alone_fits) ||
+                              (plan.bottleneck_decode_ms < plan.faster_card_alone_decode_ms);
     return plan;
 }
 

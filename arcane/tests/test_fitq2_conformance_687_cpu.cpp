@@ -28,8 +28,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -513,15 +517,204 @@ void test_v2_weights_sha256_and_effective_bpw() {
     CHECK(std::fabs(effective_bpw_linear(6.0, 6656u) - (6.0 + 32.0 / 6656.0)) < 1e-12);
 }
 
+// Optional --e2e-dir <path> [--e2e-x-bin <X.bin>] verifier against pinned upstream
+// Morrowmake/fitq @ d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8 vectors_v2/e2e_256x512/.
+// Zero external libraries required (pure C++ safetensors + JSON field extraction + SHA-256).
+bool read_entire_file(const std::string& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool find_safetensors_span(std::string_view hdr, std::string_view tensor_name, size_t& off0, size_t& off1) {
+    const std::string key = "\"" + std::string(tensor_name) + "\":";
+    const size_t kpos = hdr.find(key);
+    if (kpos == std::string_view::npos) return false;
+    const size_t opos = hdr.find("\"data_offsets\":[", kpos);
+    if (opos == std::string_view::npos) return false;
+    const char* p = hdr.data() + opos + std::strlen("\"data_offsets\":[");
+    char* end1 = nullptr;
+    const unsigned long long a = std::strtoull(p, &end1, 10);
+    if (!end1 || *end1 != ',') return false;
+    char* end2 = nullptr;
+    const unsigned long long b = std::strtoull(end1 + 1, &end2, 10);
+    if (!end2 || *end2 != ']') return false;
+    off0 = static_cast<size_t>(a);
+    off1 = static_cast<size_t>(b);
+    return off1 >= off0;
+}
+
+bool extract_json_string_after(std::string_view doc, size_t start_pos, std::string_view field, std::string& out) {
+    const std::string key = "\"" + std::string(field) + "\":";
+    size_t pos = doc.find(key, start_pos);
+    if (pos == std::string_view::npos) return false;
+    pos += key.size();
+    while (pos < doc.size() && (doc[pos] == ' ' || doc[pos] == '\t' || doc[pos] == '\n' || doc[pos] == '\r')) ++pos;
+    if (pos >= doc.size() || doc[pos] != '"') return false;
+    ++pos;
+    const size_t end = doc.find('"', pos);
+    if (end == std::string_view::npos) return false;
+    out.assign(doc.substr(pos, end - pos));
+    return true;
+}
+
+bool extract_json_float_after(std::string_view doc, size_t start_pos, std::string_view field, float& out) {
+    const std::string key = "\"" + std::string(field) + "\":";
+    size_t pos = doc.find(key, start_pos);
+    if (pos == std::string_view::npos) return false;
+    pos += key.size();
+    while (pos < doc.size() && (doc[pos] == ' ' || doc[pos] == '\t' || doc[pos] == '\n' || doc[pos] == '\r')) ++pos;
+    char* end = nullptr;
+    const double v = std::strtod(doc.data() + pos, &end);
+    if (!end || end == doc.data() + pos || !std::isfinite(v)) return false;
+    out = static_cast<float>(v);
+    return true;
+}
+
+void run_upstream_e2e_256x512_check(const std::string& e2e_dir, const std::string& x_bin_path) {
+    // Pinned upstream Morrowmake/fitq @ d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8 fixture SHA-256 digests.
+    constexpr std::string_view kPinSafetensorsSha = "d83c162b6b44f898850ec806dab3a68aa011bed8c05b77a38b4e37843db0bb4a";
+    constexpr std::string_view kPinManifestSha    = "c98be1eae91e28c2fc971c532db83a9fe1ab06939eab50a11ab5a7f92ebc7440";
+    constexpr std::string_view kPinExpectedSha    = "c2a3c4c670006881e761cfcb9f8e9485634fede25ec73423c5c84a63f48de072";
+    constexpr std::string_view kPinNpzSha         = "201878667f99cc86a1ceaabb86dafada717afbde06aabb3b1a29f4928ea5ee5a";
+    constexpr std::string_view kPinXSha           = "b99c605592692a7cdc67fe4bc2eb84d231e8cdc36499ae99d1f532fb0a6055ff";
+
+    std::vector<uint8_t> st_bytes, man_bytes, exp_bytes, npz_bytes, x_bytes;
+    CHECK(read_entire_file(e2e_dir + "/model.safetensors", st_bytes));
+    CHECK(read_entire_file(e2e_dir + "/fitq_manifest.json", man_bytes));
+    CHECK(read_entire_file(e2e_dir + "/e2e_expected.json", exp_bytes));
+    CHECK(read_entire_file(e2e_dir + "/e2e_reference.npz", npz_bytes));
+    CHECK(read_entire_file(x_bin_path, x_bytes));
+    if (st_bytes.size() < 16u || man_bytes.empty() || exp_bytes.empty() || npz_bytes.empty() || x_bytes.size() != 8192u) {
+        CHECK(false);
+        return;
+    }
+
+    CHECK(sha256_hex(st_bytes) == kPinSafetensorsSha);
+    CHECK(sha256_hex(man_bytes) == kPinManifestSha);
+    CHECK(sha256_hex(exp_bytes) == kPinExpectedSha);
+    CHECK(sha256_hex(npz_bytes) == kPinNpzSha);
+    CHECK(sha256_hex(x_bytes) == kPinXSha);
+
+    uint64_t hdr_len = 0;
+    std::memcpy(&hdr_len, st_bytes.data(), 8);
+    CHECK(hdr_len > 0u && 8u + hdr_len < st_bytes.size());
+    const size_t data_off = static_cast<size_t>(8u + hdr_len);
+    const std::string_view st_hdr(reinterpret_cast<const char*>(st_bytes.data() + 8), static_cast<size_t>(hdr_len));
+    const std::string_view man_sv(reinterpret_cast<const char*>(man_bytes.data()), man_bytes.size());
+    const std::string_view exp_sv(reinterpret_cast<const char*>(exp_bytes.data()), exp_bytes.size());
+
+    constexpr int M = 4, N = 256, K = 512;
+    std::vector<float> X(static_cast<size_t>(M * K));
+    std::memcpy(X.data(), x_bytes.data(), x_bytes.size());
+
+    size_t sin0 = 0, sin1 = 0;
+    CHECK(find_safetensors_span(st_hdr, "L0.in.x.signs", sin0, sin1) && (sin1 - sin0) == 64u);
+    std::array<uint32_t, 16> sin_words{};
+    std::memcpy(sin_words.data(), st_bytes.data() + data_off + sin0, 64u);
+    std::vector<double> s_in(static_cast<size_t>(K));
+    CHECK(unpack_sign_bits(sin_words, static_cast<uint32_t>(K), s_in) == Fitq2Status::Ok);
+
+    std::vector<A8QuantizedVector> xa8(static_cast<size_t>(M));
+    for (int m = 0; m < M; ++m) {
+        std::vector<float> xr(static_cast<size_t>(K));
+        CHECK(rotate_activation_in_f32(std::span<const float>(X.data() + m * K, K), 128u, s_in, xr) == Fitq2Status::Ok);
+        CHECK(quantize_a8_blocks(xr, 128u, xa8[static_cast<size_t>(m)]) == Fitq2Status::Ok);
+    }
+
+    int codes_verified = 0;
+    for (const auto& c : kFitq2Codes) {
+        const std::string tname = "model.language_model.layers.0.proj_" + std::string(c.name) + ".weight";
+        size_t s0 = 0, s1 = 0, r0 = 0, r1 = 0, o0 = 0, o1 = 0;
+        CHECK(find_safetensors_span(st_hdr, tname + ".streams", s0, s1));
+        CHECK(find_safetensors_span(st_hdr, tname + ".s_row", r0, r1) && (r1 - r0) == static_cast<size_t>(N) * 4u);
+        CHECK(find_safetensors_span(st_hdr, tname + ".out_signs", o0, o1) && (o1 - o0) == 32u);
+
+        const size_t man_pos = man_sv.find("\"" + tname + "\":{");
+        CHECK(man_pos != std::string_view::npos);
+        float stored_unit = 0.0f;
+        CHECK(extract_json_float_after(man_sv, man_pos, "unit", stored_unit));
+
+        const size_t exp_pos = exp_sv.find("\"" + std::string(c.name) + "\":");
+        CHECK(exp_pos != std::string_view::npos);
+        std::string exp_dot_sha, exp_ya8_sha;
+        CHECK(extract_json_string_after(exp_sv, exp_pos, "dot_u8_sha256", exp_dot_sha));
+        CHECK(extract_json_string_after(exp_sv, exp_pos, "y_a8_sha256", exp_ya8_sha));
+
+        std::vector<uint32_t> streams((s1 - s0) / 4u);
+        std::memcpy(streams.data(), st_bytes.data() + data_off + s0, s1 - s0);
+        std::vector<float> s_row(static_cast<size_t>(N));
+        std::memcpy(s_row.data(), st_bytes.data() + data_off + r0, static_cast<size_t>(N) * 4u);
+        std::array<uint32_t, 8> os_words{};
+        std::memcpy(os_words.data(), st_bytes.data() + data_off + o0, 32u);
+        std::vector<double> s_out(static_cast<size_t>(N));
+        CHECK(unpack_sign_bits(os_words, static_cast<uint32_t>(N), s_out) == Fitq2Status::Ok);
+
+        std::vector<uint8_t> q_mat(static_cast<size_t>(N * K));
+        CHECK(decode_input_major_packed(c, N, K, streams, q_mat) == Fitq2Status::Ok);
+
+        std::vector<int32_t> dot_u8(static_cast<size_t>(M * N * 4), 0);
+        for (int m = 0; m < M; ++m) {
+            for (int r = 0; r < N; ++r) {
+                for (int b = 0; b < 4; ++b) {
+                    int32_t acc = 0;
+                    for (int i = 0; i < 128; ++i) {
+                        acc += static_cast<int32_t>(q_mat[static_cast<size_t>(r * K + b * 128 + i)]) *
+                               static_cast<int32_t>(xa8[static_cast<size_t>(m)].q[static_cast<size_t>(b * 128 + i)]);
+                    }
+                    dot_u8[static_cast<size_t>((m * N + r) * 4 + b)] = acc;
+                }
+            }
+        }
+        const std::string got_dot_sha = sha256_hex(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(dot_u8.data()), dot_u8.size() * 4u));
+        CHECK(got_dot_sha == exp_dot_sha);
+
+        std::vector<float> y_a8(static_cast<size_t>(M * N));
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> y_rot(static_cast<size_t>(N));
+            CHECK(factored_centre_gemv_a8(c, N, K, q_mat, stored_unit, s_row, xa8[static_cast<size_t>(m)], y_rot) ==
+                  Fitq2Status::Ok);
+            CHECK(unrotate_output_out_f32(y_rot, 128u, s_out, std::span<float>(y_a8.data() + m * N, N)) ==
+                  Fitq2Status::Ok);
+        }
+        const std::string got_ya8_sha = sha256_hex(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(y_a8.data()), y_a8.size() * 4u));
+        CHECK(got_ya8_sha == exp_ya8_sha);
+        ++codes_verified;
+    }
+    std::printf("e2e_256x512 upstream fixture verified: %d/15 codes (dot_u8_sha256 + y_a8_sha256)\n", codes_verified);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string e2e_dir;
+    std::string e2e_x_bin;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--e2e-dir" && i + 1 < argc) {
+            e2e_dir = argv[++i];
+        } else if (arg == "--e2e-x-bin" && i + 1 < argc) {
+            e2e_x_bin = argv[++i];
+        } else {
+            std::fprintf(stderr, "Usage: %s [--e2e-dir <vectors_v2/e2e_256x512> [--e2e-x-bin <X.bin>]]\n", argv[0]);
+            return 2;
+        }
+    }
+
     test_code_table_and_legacy_refusal();
     test_pad_bit_and_width_refusals();
     test_all_19_official_golden_vectors_and_signed_i8();
     test_input_major_packed_and_packedrow();
     test_a8_normative_floor_ties_blocks_a16_rotation_and_tp();
     test_v2_weights_sha256_and_effective_bpw();
+
+    if (!e2e_dir.empty()) {
+        if (e2e_x_bin.empty()) e2e_x_bin = e2e_dir + "/X.bin";
+        run_upstream_e2e_256x512_check(e2e_dir, e2e_x_bin);
+    }
 
     std::printf("test_fitq2_conformance_687_cpu: %d checks, %d failures (pinned Morrowmake/fitq @ %.*s)\n",
                 g_checks, g_failures,

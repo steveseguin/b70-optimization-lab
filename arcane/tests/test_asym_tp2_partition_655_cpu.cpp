@@ -350,11 +350,15 @@ void test_uneven_xe2_tp2_planning_and_vram_infeasibility() {
         CHECK(plan.imbalance_ratio < 1.05); // Nearly perfect bandwidth balance (~1.00-1.03x)!
     }
 
-    // 3. Arc Pro B70 (32 GB, 456 GB/s) + Arc B580 (12 GB, 456 GB/s) on Qwen 32B Q8_0 (32K FP16 KV):
-    //    Equal bandwidth (456 == 456) -> symmetric 50/50 would overflow 12 GB B580 (~19 GiB/card!),
-    //    so VRAM-capped planner shifts weights & KV heads onto 32 GB B70 to fit B580 cleanly!
+    // 3. Arc Pro B70 (32 GB, 456 GB/s) + Arc B580 (12 GB, 456 GB/s) on Qwen 32B Q8_0:
+    //    - At 32K FP16 KV (~41.8 GiB total > 41.5 GiB combined usable), MUST fail closed (InfeasibleVram)!
+    //    - At 32K Q8_0 KV (~38.1 GiB total), symmetric 50/50 overflows 12 GB B580 (~19 GiB/card!),
+    //      single B70 alone cannot fit, and VRAM-capped asymmetric TP2 shifts weights & KV onto B70 cleanly!
     {
-        const auto qwen_q8 = b70::make_qwen_32b_spec(32768, /*q8_kv=*/false, /*q8_weights=*/true);
+        const auto qwen_q8_f16kv = b70::make_qwen_32b_spec(32768, /*q8_kv=*/false, /*q8_weights=*/true);
+        CHECK(b70::plan_asym_tp2(b70, b580, qwen_q8_f16kv).status == b70::AsymTp2Status::InfeasibleVram);
+
+        const auto qwen_q8 = b70::make_qwen_32b_spec(32768, /*q8_kv=*/true, /*q8_weights=*/true);
         const auto sym = b70::plan_asym_tp2(b70, b580, qwen_q8, /*override_rank0_pct=*/50);
         CHECK(sym.status == b70::AsymTp2Status::InfeasibleVram); // 50/50 overflows B580 12GB!
 
@@ -373,6 +377,97 @@ void test_uneven_xe2_tp2_planning_and_vram_infeasibility() {
         const auto plan = b70::plan_asym_tp2(b570, b570, qwen_q8);
         CHECK(plan.status == b70::AsymTp2Status::InfeasibleVram);
         CHECK(plan.min_shortfall_bytes > 0u);
+        CHECK(!plan.recommend_asym_tp2);
+    }
+
+    // 5. #655 Auditor exact geometry checks on Muse Q4_K (32K FP16):
+    //    (a) attn_gate included: 52 * 2048 * 6656 * 144 / 256 = 398,721,024 B (380.25 MiB) per equal-Q rank!
+    //    (b) Exact mirrored SWA ring: cap=next_pow2(2048+256)=4096 -> ring_rows=8192 ->
+    //        39 * 8192 * 512 B = 163,577,856 B (156 MiB/rank; 312 MiB aggregate FP16)!
+    //    (c) Exact asymmetric LM-head: rank0 owns full output (756,467,712 B), rank1 owns half (378,233,856 B)
+    //        when head_split=true (or 0 when head_split=false)!
+    //    (d) Synthetic 32K rank1 usable=3.0 GiB MUST reject fail-closed (InfeasibleVram, total >= 3.04089 GiB)!
+    {
+        const auto muse = b70::make_muse_glimmer_30b_spec(32768, /*q8_kv=*/false, /*q8_weights=*/false);
+        const auto plan = b70::plan_asym_tp2(b70, b50, muse);
+        CHECK(plan.status == b70::AsymTp2Status::Ok);
+        // Exact attn_weight_bytes for 16 Q heads + 1 KV head with attn_gate:
+        //   3 * (52 * 2048 * 6656 * 144/256) + 2 * (52 * 128 * 6656 * 144/256)
+        //   = 3 * 398,721,024 + 2 * 24,920,064 = 1,246,003,200 B!
+        CHECK(plan.ranks[0].attn_weight_bytes == 1246003200ull);
+        CHECK(plan.ranks[1].attn_weight_bytes == 1246003200ull);
+        // Exact KV cache bytes per rank (1 KV head): 13 * 32768 * 512 + 39 * 8192 * 512 = 381,681,664 B!
+        CHECK(plan.ranks[0].kv_cache_bytes == 381681664ull);
+        CHECK(plan.ranks[1].kv_cache_bytes == 381681664ull);
+        // Exact asymmetric LM-head (head_split=true): full on rank0, half on rank1.
+        CHECK(plan.ranks[0].lm_head_weight_bytes == 756467712ull);
+        CHECK(plan.ranks[1].lm_head_weight_bytes == 378233856ull);
+        CHECK(plan.ranks[0].lm_head_read_bytes == 378233856ull);
+        CHECK(plan.ranks[1].lm_head_read_bytes == 378233856ull);
+        CHECK(plan.ranks[0].est_comm_ms > 0.0 && plan.ranks[1].est_comm_ms > 0.0);
+
+        // Non-split head mode: rank0 full output, rank1 zero output.
+        const auto muse_nosplit = b70::make_muse_glimmer_30b_spec(32768, false, false, /*head_split=*/false);
+        const auto plan_ns = b70::plan_asym_tp2(b70, b50, muse_nosplit);
+        CHECK(plan_ns.status == b70::AsymTp2Status::Ok);
+        CHECK(plan_ns.ranks[0].lm_head_weight_bytes == 756467712ull);
+        CHECK(plan_ns.ranks[1].lm_head_weight_bytes == 0ull);
+        CHECK(plan_ns.ranks[0].lm_head_read_bytes == 756467712ull);
+        CHECK(plan_ns.ranks[1].lm_head_read_bytes == 0ull);
+
+        // 3.0 GiB boundary negative test (with 1.5 GiB replicated legacy budget OR exact Muse defaults):
+        b70::GpuRankProfile tiny_rank1{"Synthetic 3.0 GiB Usable", 224.0, (3ull << 30) + (1ull << 20), 1ull << 20};
+        CHECK(tiny_rank1.usable_vram_bytes() == (3ull << 30));
+        auto muse_3g_legacy = muse;
+        muse_3g_legacy.vocab_size = 0;
+        muse_3g_legacy.per_rank_scratch_bytes = 0;
+        muse_3g_legacy.replicated_bytes_per_rank = 1536ull << 20; // exact 1.5 GiB
+        const auto rej_legacy = b70::plan_asym_tp2(b70, tiny_rank1, muse_3g_legacy);
+        CHECK(rej_legacy.status == b70::AsymTp2Status::InfeasibleVram);
+        // Must exceed 3.0 GiB (even minimum 1 FFN block needs >= 3.04089 GiB with attn_gate + mirrored SWA!).
+        CHECK(rej_legacy.min_shortfall_bytes > 0u);
+
+        const auto rej_exact = b70::plan_asym_tp2(b70, tiny_rank1, muse);
+        CHECK(rej_exact.status == b70::AsymTp2Status::InfeasibleVram);
+        CHECK(rej_exact.min_shortfall_bytes > 0u);
+    }
+
+    // 6. #655 Symmetric override (override_rank0_pct=50) MUST lock BOTH FFN AND KV splits!
+    {
+        const auto qwen = b70::make_qwen_32b_spec(32768, /*q8_kv=*/false, /*q8_weights=*/false);
+        const auto auto_plan = b70::plan_asym_tp2(b70, b50, qwen);
+        const auto sym_plan = b70::plan_asym_tp2(b70, b50, qwen, /*override_rank0_pct=*/50);
+        CHECK(auto_plan.status == b70::AsymTp2Status::Ok);
+        CHECK(sym_plan.status == b70::AsymTp2Status::Ok);
+        CHECK(sym_plan.ranks[0].kv_heads == 4u && sym_plan.ranks[1].kv_heads == 4u);
+        CHECK(sym_plan.ranks[0].q_heads == 20u && sym_plan.ranks[1].q_heads == 20u);
+        CHECK(sym_plan.ranks[0].ffn_cols == qwen.n_ff / 2u && sym_plan.ranks[1].ffn_cols == qwen.n_ff / 2u);
+        // Auto bandwidth-weighted split shifts BOTH KV heads and FFN columns and strictly beats symmetric 50/50.
+        CHECK(auto_plan.ranks[0].kv_heads > sym_plan.ranks[0].kv_heads);
+        CHECK(auto_plan.ranks[0].ffn_cols > sym_plan.ranks[0].ffn_cols);
+        CHECK(auto_plan.bottleneck_decode_ms < sym_plan.bottleneck_decode_ms);
+    }
+
+    // 7. #655 Faster-card-alone comparison:
+    //    (a) When single B70 fits AND slow partner + collective overhead makes TP2 slower than B70 alone,
+    //        plan is feasible (Ok) yet recommend_asym_tp2 MUST be false!
+    //    (b) When single B70 does NOT fit (Qwen 32B Q8_0 on B70 + B580), recommend_asym_tp2 MUST be true!
+    {
+        auto muse_slow_comm = b70::make_muse_glimmer_30b_spec(32768, false, false);
+        muse_slow_comm.collective_latency_ms_per_layer = 0.25; // 13.0 ms host collective overhead
+        const b70::GpuRankProfile slow_partner{"Slow Partner 16GB", 100.0, 16ull << 30, 1024ull << 20};
+        const auto no_rec = b70::plan_asym_tp2(b70, slow_partner, muse_slow_comm);
+        CHECK(no_rec.status == b70::AsymTp2Status::Ok);
+        CHECK(no_rec.faster_card_alone_fits);
+        CHECK(no_rec.faster_card_alone_rank == 0u);
+        CHECK(no_rec.bottleneck_decode_ms >= no_rec.faster_card_alone_decode_ms);
+        CHECK(!no_rec.recommend_asym_tp2);
+
+        const auto qwen_q8 = b70::make_qwen_32b_spec(32768, /*q8_kv=*/true, /*q8_weights=*/true);
+        const auto yes_rec_cap = b70::plan_asym_tp2(b70, b580, qwen_q8);
+        CHECK(yes_rec_cap.status == b70::AsymTp2Status::Ok);
+        CHECK(!yes_rec_cap.faster_card_alone_fits);
+        CHECK(yes_rec_cap.recommend_asym_tp2);
     }
 }
 

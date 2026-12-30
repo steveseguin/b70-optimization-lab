@@ -56,6 +56,21 @@ void check(bool cond, const std::string& msg) {
     }
 }
 
+// Fail-closed float comparator: never ignores NaN/Inf (unlike std::max(err, NaN) == err!).
+inline bool update_max_abs_err_finite(double& max_err, double ref, double got) noexcept {
+    if (!std::isfinite(ref) || !std::isfinite(got)) {
+        max_err = std::numeric_limits<double>::infinity();
+        return false;
+    }
+    const double d = std::abs(ref - got);
+    if (!std::isfinite(d)) {
+        max_err = std::numeric_limits<double>::infinity();
+        return false;
+    }
+    if (d > max_err) max_err = d;
+    return true;
+}
+
 // ============================================================================
 // Exact IEEE-754 binary16 round-to-nearest-even codec + finite-only saturation
 // ============================================================================
@@ -438,6 +453,7 @@ void run_host_a2_tests() {
 
         // Direct FP64 ungrouped reference
         double max_err = 0.0;
+        bool all_finite = true;
         for (int m = 0; m < M; ++m) {
             for (int n = 0; n < E; ++n) {
                 double ref = 0.0;
@@ -450,10 +466,13 @@ void run_host_a2_tests() {
                     }
                     ref += dot * static_cast<double>(exp_wts[m * TOP_K + k]);
                 }
-                max_err = std::max(max_err, std::abs(ref - static_cast<double>(out_grp[static_cast<size_t>(m) * E + n])));
+                if (!update_max_abs_err_finite(max_err, ref, static_cast<double>(out_grp[static_cast<size_t>(m) * E + n]))) {
+                    all_finite = false;
+                }
             }
         }
-        check(max_err < 1e-5, "A2 grouped routing nonuniform weights + repeated experts max_err=" + std::to_string(max_err));
+        check(all_finite && std::isfinite(max_err) && max_err < 1e-5,
+              "A2 grouped routing nonuniform weights + repeated experts max_err=" + std::to_string(max_err));
     }
 }
 
@@ -541,6 +560,7 @@ void run_host_a3_tests() {
 
     // Row 0 matches FP64 reference tightly.
     double max_fin_err = 0.0;
+    bool fin_ok = true;
     for (int row = 0; row < N; ++row) {
         double ref = 0.0;
         for (int blk = 0; blk < K / 32; ++blk) {
@@ -552,9 +572,12 @@ void run_host_a3_tests() {
             }
             ref += partial * static_cast<double>(b70::f16_bits_to_f32(wd[static_cast<size_t>(row) * (K / 32) + blk]));
         }
-        max_fin_err = std::max(max_fin_err, std::abs(ref - static_cast<double>(eval_head_q8p(p_nf, 0, row))));
+        if (!update_max_abs_err_finite(max_fin_err, ref, static_cast<double>(eval_head_q8p(p_nf, 0, row)))) {
+            fin_ok = false;
+        }
     }
-    check(max_fin_err < 0.05, "A3 finite HeadQ8P matches FP64 ref max_err=" + std::to_string(max_fin_err));
+    check(fin_ok && std::isfinite(max_fin_err) && max_fin_err < 0.05,
+          "A3 finite HeadQ8P matches FP64 ref max_err=" + std::to_string(max_fin_err));
 
     // Row 1 (1e10 saturated to 65504) stays finite.
     check(std::isfinite(eval_head_q8p(p_nf, 1, 0)), "A3 HeadPackT<true> finite saturation stays finite");
@@ -902,13 +925,14 @@ void run_host_w42_qsa_tests() {
                         double ref = 0.0;
                         for (int t = 0; t < len; ++t) ref += (scores[t] / den) * static_cast<double>(load_kv(true, sl, t, kvh, d));
                         const float got = out[gh * HD + d];
-                        if (!std::isfinite(got)) all_finite = false;
-                        max_err = std::max(max_err, std::abs(ref - static_cast<double>(got)));
+                        if (!update_max_abs_err_finite(max_err, ref, static_cast<double>(got))) {
+                            all_finite = false;
+                        }
                     }
                 }
             }
         }
-        check(guards_ok && all_finite && max_err < 1e-4,
+        check(guards_ok && all_finite && std::isfinite(max_err) && max_err < 1e-4,
               "W42 host QSA split-K q8=" + std::to_string(q8_kv) + " gqa=" + std::to_string(gqa) +
               " M=" + std::to_string(rows) + " max_err=" + std::to_string(max_err));
     };
@@ -977,7 +1001,10 @@ void run_host_w42_ple_tests() {
                     ref += static_cast<double>(b70::bf16_bits_to_f32(W[static_cast<size_t>(n) * K + k])) *
                            static_cast<double>(X[static_cast<size_t>(m) * K + k]);
                 }
-                max_err = std::max(max_err, std::abs(ref - static_cast<double>(Y[static_cast<size_t>(m) * N + n])));
+                const double got = static_cast<double>(Y[static_cast<size_t>(m) * N + n]);
+                if (!update_max_abs_err_finite(max_err, ref, got)) {
+                    return std::numeric_limits<double>::infinity();
+                }
             }
         }
         return max_err;
@@ -1005,10 +1032,38 @@ void run_host_w42_ple_tests() {
         const double ev1 = max_diff_fp64(w_val, X1, yv1, N_VAL, M);
         const double ek2 = max_diff_fp64(w_key, X2, yk2, N_KEY, M);
         const double ev2 = max_diff_fp64(w_val, X2, yv2, N_VAL, M);
-        check(ek1 < 1e-3 && ev1 < 1e-3 && ek2 < 1e-3 && ev2 < 1e-3 && stale_err > 1.0,
+        check(std::isfinite(ek1) && std::isfinite(ev1) && std::isfinite(ek2) && std::isfinite(ev2) &&
+              ek1 < 1e-3 && ev1 < 1e-3 && ek2 < 1e-3 && ev2 < 1e-3 &&
+              std::isfinite(stale_err) && stale_err > 1.0,
               "W42 host PLE BF16x2 reuse M=" + std::to_string(M) +
               " ek2=" + std::to_string(ek2) + " ev2=" + std::to_string(ev2) +
               " stale_control=" + std::to_string(stale_err));
+
+        if (M == 16) {
+            // Explicit NaN / Inf negative controls proving the PLE comparator fails closed (never ignores NaN!).
+            auto yk_one_nan = yk1;
+            yk_one_nan[yk_one_nan.size() / 2] = std::numeric_limits<float>::quiet_NaN();
+            const double e_one_nan = max_diff_fp64(w_key, X1, yk_one_nan, N_KEY, M);
+            check(!std::isfinite(e_one_nan) && !(e_one_nan < 5e-3),
+                  "W42 PLE comparator fail-closed negative control: single NaN rejected");
+
+            std::vector<float> yk_all_nan(yk1.size(), std::numeric_limits<float>::quiet_NaN());
+            const double e_all_nan = max_diff_fp64(w_key, X1, yk_all_nan, N_KEY, M);
+            check(!std::isfinite(e_all_nan) && !(e_all_nan < 5e-3),
+                  "W42 PLE comparator fail-closed negative control: all-NaN rejected");
+
+            auto yk_inf = yk1;
+            yk_inf[0] = std::numeric_limits<float>::infinity();
+            const double e_inf = max_diff_fp64(w_key, X1, yk_inf, N_KEY, M);
+            check(!std::isfinite(e_inf) && !(e_inf < 5e-3),
+                  "W42 PLE comparator fail-closed negative control: +Inf rejected");
+
+            // Also verify update_max_abs_err_finite rejects non-finite reference values.
+            double ref_err = 0.0;
+            const bool ref_ok = update_max_abs_err_finite(ref_err, std::numeric_limits<double>::quiet_NaN(), 0.0);
+            check(!ref_ok && !std::isfinite(ref_err),
+                  "W42 PLE comparator fail-closed negative control: NaN reference rejected");
+        }
     }
 }
 
@@ -1430,13 +1485,14 @@ void run_gpu_w42_qsa_tests(sycl::queue& q, sycl::queue& q_oo) {
                         double ref = 0.0;
                         for (int t = 0; t < len; ++t) ref += (scores[t] / den) * load_kv(true, sl, t, kvh, d);
                         const float got = hOut[gh * HD + d];
-                        if (!std::isfinite(got)) all_finite = false;
-                        max_err = std::max(max_err, std::abs(ref - static_cast<double>(got)));
+                        if (!update_max_abs_err_finite(max_err, ref, static_cast<double>(got))) {
+                            all_finite = false;
+                        }
                     }
                 }
             }
         }
-        check(launched && dScr.guards_intact() && dOut.guards_intact() && all_finite && max_err < 5e-4,
+        check(launched && dScr.guards_intact() && dOut.guards_intact() && all_finite && std::isfinite(max_err) && max_err < 5e-4,
               "GPU W42 QSA q8=" + std::to_string(q8_kv) + " gqa=" + std::to_string(gqa) +
               " M=" + std::to_string(rows) + " max_err=" + std::to_string(max_err));
     };
@@ -1498,7 +1554,10 @@ void run_gpu_w42_ple_tests(sycl::queue& q) {
                     for (int k = 0; k < K; ++k)
                         ref += static_cast<double>(b70::bf16_bits_to_f32(W[static_cast<size_t>(n) * K + k])) *
                                static_cast<double>(X[static_cast<size_t>(m) * K + k]);
-                    e = std::max(e, std::abs(ref - static_cast<double>(Y[static_cast<size_t>(m) * N + n])));
+                    const double got = static_cast<double>(Y[static_cast<size_t>(m) * N + n]);
+                    if (!update_max_abs_err_finite(e, ref, got)) {
+                        return std::numeric_limits<double>::infinity();
+                    }
                 }
             }
             return e;
@@ -1509,6 +1568,7 @@ void run_gpu_w42_ple_tests(sycl::queue& q) {
         const double ek2 = max_err(hWk, hX2, dYk2.download_active(), N_KEY);
         const double ev2 = max_err(hWv, hX2, dYv2.download_active(), N_VAL);
         const bool ok = dYk1.guards_intact() && dYv1.guards_intact() && dYk2.guards_intact() && dYv2.guards_intact() &&
+                        std::isfinite(ek1) && std::isfinite(ev1) && std::isfinite(ek2) && std::isfinite(ev2) &&
                         ek1 < 5e-3 && ev1 < 5e-3 && ek2 < 5e-3 && ev2 < 5e-3;
         check(ok, "GPU W42 PLE BF16x2 reuse M=" + std::to_string(M) +
                       " ek2=" + std::to_string(ek2) + " ev2=" + std::to_string(ev2));
