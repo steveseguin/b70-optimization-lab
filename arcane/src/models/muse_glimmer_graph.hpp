@@ -2334,7 +2334,7 @@ class MuseGlimmerGraph final : public ModelGraph {
 #else
         auto policy = muse::resolve_graph_spec_policy(
             quality_.mode, spec_k_, spec_explicit_,
-            adapt_env_.c_str(), bal_spec_env_.c_str(), speed_spec_env_.c_str(), ddtree_env_.c_str(),
+            adapt_env_.c_str(), bal_spec_env_.c_str(), speed_spec_env_.c_str(), "",
             quality_.bf16x2_dpas, quality_.xmx,
             false, false, false, false, false, false, false, 0, /*is_xe_lpg=*/true).policy;
 #endif
