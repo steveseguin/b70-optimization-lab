@@ -88,6 +88,7 @@ STAGE_TIMER_KEYS: tuple[str, ...] = (
     "sha256_client_ms",
     "sha256_rgb_ms",
     "ipc_tempfile_ms",
+    "shm_publish_ms",
     "pil_bicubic_resize_slice_norm_ms",
     "patchify_hwc_ms",
     "index_upload_ms",
@@ -361,6 +362,7 @@ class StageTimerBreakdown:
     sha256_client_ms: float | None = None
     sha256_rgb_ms: float | None = None
     ipc_tempfile_ms: float | None = None
+    shm_publish_ms: float | None = None
     pil_bicubic_resize_slice_norm_ms: float | None = None
     patchify_hwc_ms: float | None = None
     index_upload_ms: float | None = None
@@ -1450,6 +1452,8 @@ _CANONICAL_STAGE_MAP: dict[str, str] = {
     "sha256_rgb_ms": "sha256_rgb_ms",
     "ipc_tempfile": "ipc_tempfile_ms",
     "ipc_tempfile_ms": "ipc_tempfile_ms",
+    "shm_publish": "shm_publish_ms",
+    "shm_publish_ms": "shm_publish_ms",
     "pil_bicubic_resize_slice_norm": "pil_bicubic_resize_slice_norm_ms",
     "pil_bicubic_resize_slice_norm_ms": "pil_bicubic_resize_slice_norm_ms",
     "slice_and_preprocess": "pil_bicubic_resize_slice_norm_ms",
@@ -1692,6 +1696,19 @@ def _extract_effective_slice_metadata(
     return eff_chunks, eff_slices
 
 
+def _max_chunks_for_cap(max_slice_nums: int) -> tuple[int, int]:
+    """Return `(max_chunks, max_refined_slices)` for MiniCPM-o `max_slice_nums` in 1..9.
+
+    Per `minicpmo_vision.hpp::best_grid`, `max_slice_nums == 1` yields `{0, 0}` ->
+    overview ONLY (`1` chunk total, `0` refined slices). Caps `2..9` allow `1` overview
+    plus up to `cap` refined slices (`<= cap + 1` chunks total).
+    """
+    ms = _validate_max_slice_nums(max_slice_nums)
+    if ms == 1:
+        return 1, 0
+    return ms + 1, ms
+
+
 def classify_frame_scope(
     *,
     cached: bool | None = None,
@@ -1712,7 +1729,8 @@ def classify_frame_scope(
     # Missing or contradictory effective slice evidence MUST unqualify (never 'reduced_slice' or 'fresh_full_detail').
     if eff_chunks is None or eff_slices is None:
         return "unqualified"
-    if eff_slices > ms or len(eff_chunks) > ms + 1:
+    max_chunks, max_refined = _max_chunks_for_cap(ms)
+    if eff_slices > max_refined or len(eff_chunks) > max_chunks:
         return "unqualified"
     if adaptive:
         return "adaptive"
@@ -1737,8 +1755,9 @@ def _scope_qualification_reason(
     eff_chunks, eff_slices = _extract_effective_slice_metadata(effective_chunks, effective_slice_count)
     if eff_chunks is None or eff_slices is None:
         return "missing_effective_slice_evidence"
-    if eff_slices > ms or len(eff_chunks) > ms + 1:
-        return f"contradictory_effective_slices_{eff_slices}_gt_cap_{ms}"
+    max_chunks, max_refined = _max_chunks_for_cap(ms)
+    if eff_slices > max_refined or len(eff_chunks) > max_chunks:
+        return f"contradictory_effective_slices_{eff_slices}_chunks_{len(eff_chunks)}_gt_max_{max_chunks}_cap_{ms}"
     if adaptive:
         return "adaptive_mode"
     if ms < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
@@ -2284,11 +2303,13 @@ class EnginePipeClient:
         effective_chunks: list[int] | None = list(chunk_counts) if has_chunks_field else None
         effective_slice_count: int | None = max(0, len(chunk_counts) - 1) if has_chunks_field else None
         # Fail closed on contradictory replies where observed chunks/slices exceed requested max_slice_nums!
+        # Note: max_slice_nums=1 means overview ONLY (max 1 chunk / 0 refined slices); 2..9 allow max cap+1 chunks.
         if effective_chunks is not None and effective_slice_count is not None:
-            if effective_slice_count > ms or len(effective_chunks) > ms + 1:
+            max_chunks, max_refined = _max_chunks_for_cap(ms)
+            if effective_slice_count > max_refined or len(effective_chunks) > max_chunks:
                 raise RuntimeError(
                     f"Contradictory @@IMG reply: requested max_slice_nums={ms} "
-                    f"(max {ms + 1} chunks / {ms} refined slices), got {len(effective_chunks)} chunks "
+                    f"(max {max_chunks} chunks / {max_refined} refined slices), got {len(effective_chunks)} chunks "
                     f"/ {effective_slice_count} refined slices ({line!r})"
                 )
         return {
@@ -2811,9 +2832,12 @@ def run_pipe_suite(
             sha256_rgb_ms = (time.perf_counter() - t_hr0) * 1000.0
 
             stderr_off = client.stderr_offset()
+            ipc_tempfile_ms: float | None = None
+            shm_publish_ms: float | None = None
             if use_shm:
                 cold = client.register_shm_rgb(key, case.width, case.height, rgb_bytes, max_slice_nums=ms)
-                ipc_tempfile_ms = cold["shm_publish_ms"]
+                shm_publish_ms = cold["shm_publish_ms"]
+                ipc_tempfile_ms = None
             else:
                 stage_dir = resolve_image_workdir(workdir) if workdir is not None else case.rgb_path.parent
                 t_ipc0 = time.perf_counter()
@@ -2907,6 +2931,7 @@ def run_pipe_suite(
                 sha256_client_ms=sha256_client_ms,
                 sha256_rgb_ms=sha256_rgb_ms,
                 ipc_tempfile_ms=ipc_tempfile_ms,
+                shm_publish_ms=shm_publish_ms,
                 pil_bicubic_resize_slice_norm_ms=prof_st["pil_bicubic_resize_slice_norm_ms"],
                 patchify_hwc_ms=prof_st["patchify_hwc_ms"],
                 index_upload_ms=prof_st["index_upload_ms"],
@@ -3204,6 +3229,7 @@ def run_http_suite(
             sha256_client_ms=sha256_client_ms,
             sha256_rgb_ms=srv_timers.get("sha256_rgb_ms"),
             ipc_tempfile_ms=srv_timers.get("ipc_tempfile_ms"),
+            shm_publish_ms=srv_timers.get("shm_publish_ms"),
             pil_bicubic_resize_slice_norm_ms=srv_timers.get("pil_bicubic_resize_slice_norm_ms"),
             patchify_hwc_ms=srv_timers.get("patchify_hwc_ms"),
             index_upload_ms=srv_timers.get("index_upload_ms"),
@@ -3416,8 +3442,8 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
             "",
             "### E2E Stage-Timer Breakdown (ms)",
             "",
-            "| Model | Res | decode | sha256_cli | sha256_rgb | ipc_tmp | resize_slice_norm | patchify_hwc | idx_up | vit_gpu | d2h_h2d | reg | prefill_chunks | arrival->FED | arrival->1st_tok | arrival->DONE |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Model | Res | decode | sha256_cli | sha256_rgb | ipc_tmp | shm_pub | resize_slice_norm | patchify_hwc | idx_up | vit_gpu | d2h_h2d | reg | prefill_chunks | arrival->FED | arrival->1st_tok | arrival->DONE |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for r in staged_runs:
             st = r["stage_timers"]
@@ -3425,6 +3451,7 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
                 f"| {r.get('model_label', '-')} | {r.get('resolution_id', '-')} | "
                 f"{_fmt_ms(st.get('decode_ms'))} | {_fmt_ms(st.get('sha256_client_ms'))} | "
                 f"{_fmt_ms(st.get('sha256_rgb_ms'))} | {_fmt_ms(st.get('ipc_tempfile_ms'))} | "
+                f"{_fmt_ms(st.get('shm_publish_ms'))} | "
                 f"{_fmt_ms(st.get('pil_bicubic_resize_slice_norm_ms'))} | {_fmt_ms(st.get('patchify_hwc_ms'))} | "
                 f"{_fmt_ms(st.get('index_upload_ms'))} | {_fmt_ms(st.get('vit_gpu_ms'))} | "
                 f"{_fmt_ms(st.get('d2h_h2d_handoff_ms'))} | {_fmt_ms(st.get('registration_ms'))} | "
@@ -3551,12 +3578,14 @@ class _InMemoryMiniCpmOPipeTransport:
         advertise_shm_ring: bool = False,
         emit_chunks: bool = True,
         ignore_wire_max_slices: bool = False,
+        override_chunks_for_test: list[int] | None = None,
     ) -> None:
         self.max_slice_nums = max_slice_nums
         self.advertise_max_slice_nums = advertise_max_slice_nums
         self.advertise_shm_ring = advertise_shm_ring
         self.emit_chunks = emit_chunks
         self.ignore_wire_max_slices = ignore_wire_max_slices
+        self.override_chunks_for_test = list(override_chunks_for_test) if override_chunks_for_test is not None else None
         cap_line = (
             "@@CAP g2=1 sampling=1 host_cache=0 vision=1 video=1 wide_mask=0 slot_chunk=0 lookup=0"
             + (" max_slice_nums=1" if advertise_max_slice_nums else "")
@@ -3582,6 +3611,11 @@ class _InMemoryMiniCpmOPipeTransport:
         self.closed = False
 
     def _chunk_counts_for(self, w: int, h: int, effective_max_slices: int) -> list[int]:
+        if self.override_chunks_for_test is not None:
+            return list(self.override_chunks_for_test)
+        if effective_max_slices <= 1:
+            # MiniCPM-o max_slice_nums=1: best_grid returns {0, 0} -> strictly 1 overview chunk, 0 refined slices!
+            return [64] if (w == h) else [63]
         if (w, h) == (448, 448):
             return [64]
         if (w, h) == (896, 672):
@@ -3594,7 +3628,7 @@ class _InMemoryMiniCpmOPipeTransport:
             n_slices = min(6, effective_max_slices)
             return [63] * (1 + n_slices)
         if (w, h) == (1920, 1080):
-            n_slices = min(9, effective_max_slices)
+            n_slices = min(8, effective_max_slices)
             return [63] * (1 + n_slices)
         n_slices = 0 if (w * h <= 512 * 512) else min(4, effective_max_slices)
         return [64] * (1 + n_slices)
@@ -3799,6 +3833,7 @@ def _make_in_memory_http_post(
     reject_http_400_on_lt_9: bool = False,
     expose_cache_and_slices: bool = False,
     expose_decode_ms: float | None = None,
+    override_effective_chunks: list[int] | None = None,
 ) -> Callable[[str, dict[str, Any], float], tuple[dict[str, Any], float]]:
     """Zero-socket in-memory HTTP `/v1/chat/completions` fake for `--self-test`."""
     seen_hashes: set[str] = set()
@@ -3831,7 +3866,12 @@ def _make_in_memory_http_post(
         }
         if expose_cache_and_slices:
             resp["cached"] = not is_cold
-            resp["effective_chunks"] = [63] * (1 + min(4, int(req_ms)))
+            if override_effective_chunks is not None:
+                resp["effective_chunks"] = list(override_effective_chunks)
+            elif int(req_ms) == 1:
+                resp["effective_chunks"] = [63]
+            else:
+                resp["effective_chunks"] = [63] * (1 + min(4, int(req_ms)))
         if expose_decode_ms is not None:
             resp["decode_ms"] = expose_decode_ms
         return resp, elapsed_ms
@@ -3968,12 +4008,17 @@ def run_self_test(workdir: Path | None = None) -> int:
                    and p_896.count(248003) == 4 and p_896.count(248004) == 4,
                    "vis_896 must have 1 <image>...</image> and 4 <slice>...</slice> blocks")
 
-            # Verify all 14 E2E stage timers populated and reconciled on every MiniCPM-o run
+            # Verify all E2E stage timers populated and reconciled on every MiniCPM-o legacy-file run
             for r in pipe_res["runs"]:
                 st = r["stage_timers"]
                 for k in STAGE_TIMER_KEYS:
-                    _check(isinstance(st[k], (int, float)) and st[k] >= 0.0,
-                           f"stage timer {k} missing/invalid on {r['resolution_id']}: {st[k]}")
+                    if k == "shm_publish_ms":
+                        _check(st[k] is None, f"legacy_file run must keep shm_publish_ms=None on {r['resolution_id']}: {st[k]}")
+                    else:
+                        _check(isinstance(st[k], (int, float)) and st[k] >= 0.0,
+                               f"stage timer {k} missing/invalid on {r['resolution_id']}: {st[k]}")
+                _check(st["ipc_tempfile_ms"] is not None and st["ipc_tempfile_ms"] >= 0.0 and st["shm_publish_ms"] is None,
+                       f"legacy_file must populate ipc_tempfile_ms and leave shm_publish_ms=None: {st}")
                 _check(isinstance(st["thinker_prefill_chunk_list_ms"], list)
                        and len(st["thinker_prefill_chunk_list_ms"]) == 2,
                        f"missing per-chunk prefill list on {r['resolution_id']}")
@@ -4028,8 +4073,10 @@ def run_self_test(workdir: Path | None = None) -> int:
                     _check(all(len(c) == 6 and c[5] == f"max_slices={ms_val}" for c in tr_ms.img_commands),
                            f"max_slice_nums={ms_val} must emit max_slices={ms_val} on cold/warm/burst: {tr_ms.img_commands}")
                 _check(run0["requested_max_slice_nums"] == ms_val, f"bad requested_max_slice_nums: {run0}")
-                _check(run0["effective_slice_count"] == min(4, ms_val),
-                       f"bad effective_slice_count for vis_896 ms={ms_val}: {run0['effective_slice_count']}")
+                expected_eff_slices = 0 if ms_val == 1 else min(4, ms_val)
+                _check(run0["effective_slice_count"] == expected_eff_slices
+                       and run0["effective_chunks"] == [63] * (1 + expected_eff_slices),
+                       f"bad effective slices/chunks for vis_896 ms={ms_val}: {run0['effective_slice_count']} / {run0['effective_chunks']}")
                 _check(run0["frame_scope"] == expected_scope, f"bad scope for ms={ms_val} adapt={is_adapt}: {run0['frame_scope']}")
                 if not is_adapt:
                     pipe_keys_by_ms[ms_val] = int(tr_ms.img_commands[0][1])
@@ -4103,6 +4150,14 @@ def run_self_test(workdir: Path | None = None) -> int:
                 rg_s = shm_rings[0]
                 _check(shm_res["transport"] == "shm" and shm_res["runs"][0]["transport"] == "shm",
                        f"--shm must record transport='shm' (ms={shm_ms})")
+                shm_st = shm_res["runs"][0]["stage_timers"]
+                _check(isinstance(shm_st["shm_publish_ms"], (int, float)) and shm_st["shm_publish_ms"] >= 0.0
+                       and shm_st["ipc_tempfile_ms"] is None,
+                       f"--shm run must populate shm_publish_ms and leave ipc_tempfile_ms=None (ms={shm_ms}): {shm_st}")
+                exp_shm_slices = 0 if shm_ms == 1 else min(4, shm_ms)
+                _check(shm_res["runs"][0]["effective_chunks"] == [63] * (1 + exp_shm_slices)
+                       and shm_res["runs"][0]["effective_slice_count"] == exp_shm_slices,
+                       f"--shm vis_896 cap={shm_ms} chunks mismatch: {shm_res['runs'][0]['effective_chunks']}")
                 _check(len(tr_s.sr_commands) == 1 and tr_s.sr_commands[0][0] == "SR" and tr_s.sr_commands[0][1] == rg_s.name,
                        f"expected 1 SR attach command: {tr_s.sr_commands}")
                 # 1 cold + 1 warm + 2 seq_burst = 4 IS commands (and ZERO I commands!)
@@ -4142,23 +4197,67 @@ def run_self_test(workdir: Path | None = None) -> int:
             finally:
                 cli_shm.close()
 
-            # 4b-ter. Wave CS: contradictory @@IMG reply (cap=1 returning 5 chunks / 4 refined slices > 1) MUST fail closed!
-            tr_contra = _InMemoryMiniCpmOPipeTransport(
-                max_slice_nums=9, advertise_max_slice_nums=True, ignore_wire_max_slices=True
-            )
-            cli_contra = EnginePipeClient(["in-memory-contra"], vision_framing="minicpmo5", transport=tr_contra)
-            try:
-                contra_failed = False
+            # 4b-ter. Wave CS/CX: contradictory @@IMG replies MUST fail closed across BOTH legacy I and SHM IS!
+            # Including cap=1 returning 2 chunks ([63, 63] -> 1 refined slice > 0 allowed for cap=1 overview-only)!
+            for bad_chunks_case, ignore_wire, label in (
+                (None, True, "cap=1 returning 5 chunks"),
+                ([63, 63], False, "cap=1 returning 2 chunks (must be overview-only 1 chunk)"),
+            ):
+                # Legacy I pipe rejection
+                tr_contra = _InMemoryMiniCpmOPipeTransport(
+                    max_slice_nums=9, advertise_max_slice_nums=True,
+                    ignore_wire_max_slices=ignore_wire, override_chunks_for_test=bad_chunks_case,
+                )
+                cli_contra = EnginePipeClient(["in-memory-contra"], vision_framing="minicpmo5", transport=tr_contra)
                 try:
-                    cli_contra.register_image(88, vis896_case[0].width, vis896_case[0].height, vis896_case[0].rgb_path,
-                                              max_slice_nums=1)
-                except RuntimeError as exc:
-                    contra_failed = "Contradictory @@IMG reply" in str(exc)
-                _check(contra_failed, "contradictory @@IMG reply (cap=1 returning 5 chunks) must fail closed")
-            finally:
-                cli_contra.close()
+                    contra_failed = False
+                    try:
+                        cli_contra.register_image(88, vis896_case[0].width, vis896_case[0].height, vis896_case[0].rgb_path,
+                                                  max_slice_nums=1)
+                    except RuntimeError as exc:
+                        contra_failed = "Contradictory @@IMG reply" in str(exc)
+                    _check(contra_failed, f"legacy I {label} must fail closed")
+                finally:
+                    cli_contra.close()
 
-            # 4b-quater. Wave CS: cap < 9 with contradictory or missing slice evidence MUST classify as 'unqualified' (NEVER 'reduced_slice' or 'fresh_full_detail')
+                # SHM IS pipe rejection (both register_shm_rgb and register_shm_image)
+                tr_shm_contra = _InMemoryMiniCpmOPipeTransport(
+                    max_slice_nums=9, advertise_max_slice_nums=True, advertise_shm_ring=True,
+                    ignore_wire_max_slices=ignore_wire, override_chunks_for_test=bad_chunks_case,
+                )
+                cli_shm_contra = EnginePipeClient(["in-memory-shm-contra"], vision_framing="minicpmo5", transport=tr_shm_contra)
+                ring_contra: list[_InMemoryShmRing] = []
+                try:
+                    def _mk_contra_ring(**kw: Any) -> _InMemoryShmRing:
+                        r = _InMemoryShmRing(**kw)
+                        ring_contra.append(r)
+                        return r
+                    cli_shm_contra.open_shm_ring(
+                        slot_payload_bytes=vis896_case[0].width * vis896_case[0].height * 3,
+                        slot_count=2, ring_factory=_mk_contra_ring,
+                    )
+                    shm_contra_failed = False
+                    try:
+                        cli_shm_contra.register_shm_rgb(
+                            89, vis896_case[0].width, vis896_case[0].height,
+                            vis896_case[0].rgb_path.read_bytes(), max_slice_nums=1,
+                        )
+                    except RuntimeError as exc:
+                        shm_contra_failed = "Contradictory @@IMG reply" in str(exc)
+                    _check(shm_contra_failed and ring_contra[0].aborted_seqs == [1],
+                           f"SHM IS register_shm_rgb {label} must fail closed and abort slot")
+                finally:
+                    cli_shm_contra.close()
+
+            # 4b-quater. Wave CS/CX: cap=1 returning 2 chunks ([64, 64]) or 5 chunks, or cap<9 missing slice evidence -> MUST classify as 'unqualified'
+            _check(
+                classify_frame_scope(cached=False, max_slice_nums=1, effective_chunks=[64], effective_slice_count=0) == "reduced_slice",
+                "cap=1 with strictly 1 overview chunk ([64]) must classify as reduced_slice",
+            )
+            _check(
+                classify_frame_scope(cached=False, max_slice_nums=1, effective_chunks=[64, 64], effective_slice_count=1) == "unqualified",
+                "cap=1 with 2 chunks ([64, 64]) must classify as unqualified, NEVER reduced_slice",
+            )
             _check(
                 classify_frame_scope(cached=False, max_slice_nums=1, effective_chunks=[63, 63, 63, 63, 63], effective_slice_count=4) == "unqualified",
                 "cap=1 with 5 chunks (4 refined slices) must classify as unqualified, never reduced_slice",
@@ -4167,7 +4266,18 @@ def run_self_test(workdir: Path | None = None) -> int:
                 classify_frame_scope(cached=False, max_slice_nums=4, effective_chunks=None, effective_slice_count=None) == "unqualified",
                 "cap=4 with missing effective slice evidence must classify as unqualified, never reduced_slice",
             )
+            # HTTP path with cap=1 returning 2 chunks [64, 64] -> unqualified + rejected by validate_no_scope_mixing
+            http_cap1_bad = run_http_suite(
+                "http://in-memory.invalid:8000", "Mock-HTTP-Cap1-2Chunks", legacy_cases[:1],
+                concurrency=1, helper_probe=False, workdir=tmp_dir, max_slice_nums=1,
+                http_post_fn=_make_in_memory_http_post(expose_cache_and_slices=True, override_effective_chunks=[64, 64]),
+            )
+            _check(http_cap1_bad["runs"][0]["frame_scope"] == "unqualified",
+                   f"HTTP cap=1 with [64, 64] must be unqualified: {http_cap1_bad['runs'][0]}")
             for bad_reduced in (
+                {"resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
+                 "adaptive": False, "effective_chunks": [64, 64], "effective_slice_count": 1, "frame_scope": "reduced_slice"},
+                http_cap1_bad["runs"][0],
                 {"resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
                  "adaptive": False, "effective_chunks": [63, 63, 63, 63, 63], "effective_slice_count": 4, "frame_scope": "reduced_slice"},
                 {"resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 4, "max_slice_nums": 4,
@@ -4234,7 +4344,7 @@ def run_self_test(workdir: Path | None = None) -> int:
             _check(pst["registration_ms"] == 0.5, f"registration mismatch: {pst}")
             _check(pst["thinker_prefill_chunks_ms"] == 24.7 and pst["thinker_prefill_chunk_list_ms"] == [18.5, 6.2],
                    f"thinker_prefill_chunks mismatch: {pst}")
-            _check(pst["decode_ms"] is None and pst["ipc_tempfile_ms"] is None,
+            _check(pst["decode_ms"] is None and pst["ipc_tempfile_ms"] is None and pst["shm_publish_ms"] is None,
                    "unobserved stages must stay None (never fabricated)")
 
             # 6. Issue #790/#795 scope contamination + tri-state cached + 4-way FPS separation checks

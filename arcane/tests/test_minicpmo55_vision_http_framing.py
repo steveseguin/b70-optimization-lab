@@ -984,12 +984,16 @@ class TestBenchVisionIssue795(unittest.TestCase):
                 # Warm probe reuses exact cold key & max_slice_nums
                 self.assertEqual(tr.img_commands[0][1], tr.img_commands[1][1])
                 r0 = res["runs"][0]
+                expected_eff_slices = 0 if ms_val == 1 else min(4, ms_val)
                 self.assertEqual(r0["requested_max_slice_nums"], ms_val)
-                self.assertEqual(r0["effective_chunks"], [63] * (1 + min(4, ms_val)))
-                self.assertEqual(r0["effective_slice_count"], min(4, ms_val))
-                self.assertEqual(r0["burst_effective_slice_counts"], [min(4, ms_val), min(4, ms_val)])
+                self.assertEqual(r0["effective_chunks"], [63] * (1 + expected_eff_slices))
+                self.assertEqual(r0["effective_slice_count"], expected_eff_slices)
+                self.assertEqual(r0["burst_effective_slice_counts"], [expected_eff_slices, expected_eff_slices])
                 self.assertEqual(r0["frame_scope"], expected_scope)
                 self.assertIs(r0["cached"], False)
+                self.assertIsNotNone(r0["stage_timers"]["ipc_tempfile_ms"])
+                self.assertGreaterEqual(r0["stage_timers"]["ipc_tempfile_ms"], 0.0)
+                self.assertIsNone(r0["stage_timers"]["shm_publish_ms"])
                 if not is_adapt:
                     keys_by_ms[ms_val] = int(tr.img_commands[0][1])
 
@@ -1073,18 +1077,69 @@ class TestBenchVisionIssue795(unittest.TestCase):
             tmp_dir = Path(tmp)
             cases = bench.generate_test_suite(workdir=tmp_dir, cases=("vis_896",))
 
-            # 1) Wire-level contradictory reply: cap=1 returning 5 chunks (4 refined slices > 1) MUST fail closed!
-            tr_contra = bench._InMemoryMiniCpmOPipeTransport(
-                max_slice_nums=9, advertise_max_slice_nums=True, emit_chunks=True, ignore_wire_max_slices=True
-            )
-            cli_contra = bench.EnginePipeClient(["in-memory-contra"], vision_framing="minicpmo5", transport=tr_contra)
-            try:
-                with self.assertRaisesRegex(RuntimeError, "Contradictory @@IMG reply"):
-                    cli_contra.register_image(55, cases[0].width, cases[0].height, cases[0].rgb_path, max_slice_nums=1)
-            finally:
-                cli_contra.close()
+            # 1) Wire-level contradictory replies: cap=1 returning 5 chunks OR 2 chunks ([63, 63]) MUST fail closed
+            # across BOTH legacy I pipe AND SHM IS pipe (cap=1 is strictly overview-only: 1 chunk / 0 refined slices)!
+            for override_chunks, ignore_wire in ((None, True), ([63, 63], False)):
+                tr_contra = bench._InMemoryMiniCpmOPipeTransport(
+                    max_slice_nums=9, advertise_max_slice_nums=True, emit_chunks=True,
+                    ignore_wire_max_slices=ignore_wire, override_chunks_for_test=override_chunks,
+                )
+                cli_contra = bench.EnginePipeClient(["in-memory-contra"], vision_framing="minicpmo5", transport=tr_contra)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "Contradictory @@IMG reply"):
+                        cli_contra.register_image(55, cases[0].width, cases[0].height, cases[0].rgb_path, max_slice_nums=1)
+                finally:
+                    cli_contra.close()
 
-            # 2) Scope classifier: contradictory reply (cap=1, 5 chunks) -> 'unqualified' (NEVER 'reduced_slice' or 'fresh_full_detail')
+                # SHM IS pipe (both register_shm_image and register_shm_rgb) MUST also fail closed on 2-chunk / 5-chunk cap=1!
+                byte_len = cases[0].width * cases[0].height * 3
+                tr_shm_c = bench._InMemoryMiniCpmOPipeTransport(
+                    max_slice_nums=9, advertise_max_slice_nums=True, advertise_shm_ring=True, emit_chunks=True,
+                    ignore_wire_max_slices=ignore_wire, override_chunks_for_test=override_chunks,
+                )
+                cli_shm_c = bench.EnginePipeClient(["in-memory-shm-contra"], vision_framing="minicpmo5", transport=tr_shm_c)
+                try:
+                    cli_shm_c.attach_shm_ring("arcane-ring-cap1-contra", 2, byte_len)
+                    with self.assertRaisesRegex(RuntimeError, "Contradictory @@IMG reply"):
+                        cli_shm_c.register_shm_image(56, 0, 1, cases[0].width, cases[0].height, byte_len, max_slice_nums=1)
+                finally:
+                    cli_shm_c.close()
+
+                tr_shm_rgb_c = bench._InMemoryMiniCpmOPipeTransport(
+                    max_slice_nums=9, advertise_max_slice_nums=True, advertise_shm_ring=True, emit_chunks=True,
+                    ignore_wire_max_slices=ignore_wire, override_chunks_for_test=override_chunks,
+                )
+                cli_shm_rgb_c = bench.EnginePipeClient(["in-memory-shm-rgb-contra"], vision_framing="minicpmo5", transport=tr_shm_rgb_c)
+                rings_c: list[Any] = []
+                try:
+                    def _mk_ring(**kw):
+                        r = bench._InMemoryShmRing(**kw)
+                        rings_c.append(r)
+                        return r
+                    cli_shm_rgb_c.open_shm_ring(slot_payload_bytes=byte_len, slot_count=2, ring_factory=_mk_ring)
+                    with self.assertRaisesRegex(RuntimeError, "Contradictory @@IMG reply"):
+                        cli_shm_rgb_c.register_shm_rgb(
+                            57, cases[0].width, cases[0].height, cases[0].rgb_path.read_bytes(), max_slice_nums=1
+                        )
+                    self.assertEqual(rings_c[0].aborted_seqs, [1])
+                finally:
+                    cli_shm_rgb_c.close()
+
+            # 2) Scope classifier: cap=1 with 1 chunk -> reduced_slice; cap=1 with 2 chunks ([64, 64]) or 5 chunks -> 'unqualified'
+            self.assertEqual(
+                bench.classify_frame_scope(
+                    cached=False, max_slice_nums=1, adaptive=False,
+                    effective_chunks=[64], effective_slice_count=0,
+                ),
+                "reduced_slice",
+            )
+            self.assertEqual(
+                bench.classify_frame_scope(
+                    cached=False, max_slice_nums=1, adaptive=False,
+                    effective_chunks=[64, 64], effective_slice_count=1,
+                ),
+                "unqualified",
+            )
             self.assertEqual(
                 bench.classify_frame_scope(
                     cached=False, max_slice_nums=1, adaptive=False,
@@ -1096,9 +1151,29 @@ class TestBenchVisionIssue795(unittest.TestCase):
                 "contradictory_effective_slices",
                 bench._scope_qualification_reason(
                     cached=False, max_slice_nums=1, adaptive=False,
+                    effective_chunks=[64, 64], effective_slice_count=1,
+                ),
+            )
+            self.assertIn(
+                "contradictory_effective_slices",
+                bench._scope_qualification_reason(
+                    cached=False, max_slice_nums=1, adaptive=False,
                     effective_chunks=[63, 63, 63, 63, 63], effective_slice_count=4,
                 ),
             )
+
+            # 2b) HTTP path: cap=1 returning 2 chunks [64, 64] -> unqualified (NEVER reduced_slice or fresh_full_detail)
+            http_cap1_2chunks = bench.run_http_suite(
+                "http://in-memory.invalid:8000", "HTTP-Cap1-2Chunks", cases,
+                concurrency=1, helper_probe=False, workdir=tmp_dir, max_slice_nums=1,
+                http_post_fn=bench._make_in_memory_http_post(
+                    expose_cache_and_slices=True, override_effective_chunks=[64, 64]
+                ),
+            )
+            r_http_bad = http_cap1_2chunks["runs"][0]
+            self.assertEqual(r_http_bad["effective_chunks"], [64, 64])
+            self.assertEqual(r_http_bad["effective_slice_count"], 1)
+            self.assertEqual(r_http_bad["frame_scope"], "unqualified")
 
             # 3) Missing/unknown effective chunks/slices when cap < 9 -> 'unqualified' (NEVER 'reduced_slice' or 'fresh_full_detail')
             self.assertEqual(
@@ -1125,8 +1200,19 @@ class TestBenchVisionIssue795(unittest.TestCase):
             self.assertIsNone(r_nc["effective_slice_count"])
             self.assertEqual(r_nc["frame_scope"], "unqualified")
 
-            # 4) validate_no_scope_mixing rejects both contradictory and missing-evidence cap<9 records for reduced_slice & fresh_full_detail
+            # 4) validate_no_scope_mixing rejects contradictory (incl. cap=1 2-chunk [64,64]) and missing-evidence cap<9 records
             for bad_rec in (
+                {
+                    "resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
+                    "adaptive": False, "effective_chunks": [64, 64], "effective_slice_count": 1,
+                    "frame_scope": "reduced_slice",
+                },
+                {
+                    "resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
+                    "adaptive": False, "effective_chunks": [64, 64], "effective_slice_count": 1,
+                    "frame_scope": "unqualified",
+                },
+                r_http_bad,
                 {
                     "resolution_id": "vis_896", "cached": False, "requested_max_slice_nums": 1, "max_slice_nums": 1,
                     "adaptive": False, "effective_chunks": [63, 63, 63, 63, 63], "effective_slice_count": 4,

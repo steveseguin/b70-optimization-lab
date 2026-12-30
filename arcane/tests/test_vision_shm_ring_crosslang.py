@@ -311,12 +311,15 @@ class VisionShmRingCrossLangTests(unittest.TestCase):
                 self._seen_keys: set[int] = set()
 
             def _chunks_for(self, w: int, h: int, ms: int) -> list[int]:
+                if ms <= 1:
+                    # MiniCPM-o max_slice_nums=1 -> overview ONLY (1 chunk, 0 refined slices)
+                    return [64] if (w == h) else [63]
                 if (w, h) == (448, 448):
                     return [64]
                 if (w, h) == (896, 672):
                     return [63] * (1 + min(4, ms))
                 if (w, h) == (1920, 1080):
-                    return [63] * (1 + min(9, ms))
+                    return [63] * (1 + min(8, ms))
                 return [64]
 
             def write(self, data: bytes) -> None:
@@ -431,6 +434,9 @@ class VisionShmRingCrossLangTests(unittest.TestCase):
                     reg = client.register_shm_rgb(key, w, h, rgb, max_slice_nums=ms)
                     self.assertEqual(reg["transport"], "shm")
                     self.assertEqual(reg["requested_max_slice_nums"], ms)
+                    if ms == 1:
+                        self.assertEqual(reg["effective_chunks"], [63])
+                        self.assertEqual(reg["effective_slice_count"], 0)
                     self.assertEqual(reg["shm_seq"], idx)
                     self.assertEqual(reg["shm_slot_index"], (idx - 1) % 3)
                     got = bridge_a.cpp_verified[-1]
@@ -473,6 +479,11 @@ class VisionShmRingCrossLangTests(unittest.TestCase):
             self.assertEqual(suite["transport"], "shm")
             self.assertEqual(len(suite["runs"]), 2)
             self.assertTrue(all(r["transport"] == "shm" for r in suite["runs"]))
+            for r in suite["runs"]:
+                st = r["stage_timers"]
+                self.assertIsNotNone(st["shm_publish_ms"])
+                self.assertGreaterEqual(st["shm_publish_ms"], 0.0)
+                self.assertIsNone(st["ipc_tempfile_ms"], "SHM run must keep ipc_tempfile_ms=None (never overload with shm_publish_ms)")
             self.assertEqual(len(br_b.sr_commands), 1)
             # 2 cases x (1 cold + 1 warm + 2 seq_burst) = 8 IS commands, 0 I commands, 0 tempfiles!
             self.assertEqual(len(br_b.is_commands), 8)

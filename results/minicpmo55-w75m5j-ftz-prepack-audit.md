@@ -1,10 +1,12 @@
 # Wave 4 (`W75M5J`) — Read-Only BMG-G31 FP16 FTZ, Load-Time VNNI Prepack & Fused GELU Audit
 
+> **Status / Scope Notice:** This document is a **read-only source / analytic + CPU-oracle analysis** — it is **not** a measured BMG-G31 GPU kernel improvement. All numerical ratios, launch counts, and VRAM deltas below come from source inspection, exact analytic derivations, and the standalone CPU golden oracle (`arcane/tests/test_minicpmo_vit_w75m5j_oracle_cpu.cpp`).
+
 - **Scope:** Read-only code audit of `arcane/include/kernels/dpas/xe2_vit_ops.hpp`, `arcane/src/models/minicpmo_vision.hpp`, `arcane/src/models/qwen35_vision.hpp`, and `W75M5E`/`W75M5F` scaled-FP16 XMX precedents (`arcane/src/models/minicpmo_token2mel.hpp`, `arcane/src/models/minicpmo_vocoder.hpp`), backed by a standalone pure C++20 CPU golden oracle (`arcane/tests/test_minicpmo_vit_w75m5j_oracle_cpu.cpp`).
-- **Audit Verdict:**
+- **Audit Verdict (read-only source / analytic + CPU-oracle findings; no GPU kernel modified or benchmarked):**
   1. **CONFIRMED FP16 FTZ BUG in `xe2_vit_ops.hpp:71–73, 103–105` (`Gemm<sycl::half, false>`):** The unscaled 2-pass lossless residual `al[m] = es::convert<hf>(a - es::convert<float>(ah[m]))` runs inside an ESIMD kernel without `denorm_allow` (default BMG-G31 ESIMD FTZ flushes FP16 subnormals `< 2^-14 = 6.1035e-5` to `±0.0f`). **100.0%** of non-zero residuals flush to zero for `|x| < 0.125` (collapsing Lossless 2P **bit-identically** to 1P FP16!), and **51.1%–51.6%** flush to zero on standard ViT activations (`N(0, 0.65)`). Scaling by the `W75M5E`/`W75M5F` constant **`LO_SCALE = 2048.0f` (`2^11`)** with separate `acc_h` + `acc_l * (1.0f / 2048.0f)` recovers **`313.5×–1,038.5×`** tighter `rel_l2` on small LayerNorm activations and **`56.8×–216.0×`** tighter `rel_l2` on standard ViT activations — with **0 overflows** across the entire finite FP16 domain `[-65504, +65504]`.
   2. **LOAD-TIME FP16 VNNI PREPACK (`+0 B` permanent VRAM):** Replacing runtime 2D transposed loads (`xe2_vit_ops.hpp:98`, which read 32 B/row = 50% of a 64 B cache line across 16 strided rows) with load-time tiled VNNI prepack `[N/16][K/16][8][16][2]` inside the existing `8 MiB` `Arena::stage` buffer (`minicpmo_vision.hpp:834`, peak strip `538.0 KiB`) achieves **0-diff** roundtrip across all `1,112,666,112 B` (`1,061.12 MiB`, `proj=4096`) of MiniCPM-o 5.5 linear FP16 weights with **`+0 B` permanent VRAM**, **`+0 B` peak VRAM**, and **`+0 B` extra host staging** (saving `~1.06 GiB` vs a naive duplicate buffer).
-  3. **FUSED GELU EPILOGUE:** `xe2_vit_ops.hpp:130–146, 169–172` launches GELU as a separate kernel after `Gemm`, causing **29 extra launches + DRAM R+W roundtrips per chunk** in MiniCPM-o 5.5 (`28` `gelu_tanh` + `1` `gelu_erf`, i.e., **290 extra launches per 10-chunk 1080p image**). Fusing `gelu_tanh` via the `W75M5E` ESIMD identity `u / (1 + exp(min(-2z, 80)))` eliminates **28/29 (96.6%)** GELU launches and **>99%** of GELU DRAM traffic while cutting negative-tail error from `621,780 ULP` (`1 + tanh(z)` cancellation) to **`29 ULP`** (`max_abs = 5.150e-7`).
+  3. **FUSED GELU EPILOGUE:** `xe2_vit_ops.hpp:130–146, 169–172` launches GELU as a separate kernel after `Gemm`, causing **29 extra launches + DRAM R+W roundtrips per chunk** in MiniCPM-o 5.5 (`28` `gelu_tanh` [`27` ViT `b.up` + `1` merger `ds_up`] + `1` `gelu_erf` [`mm_up`]). On the locked **1080p MiniCPM-o 5.5 baseline** (`1920x1080`, `1` overview + `4×2 = 8` slices = **9 total chunks**), that is **261 total standalone GELU launches** (`27 × 9 = 243` ViT `b.up` + `1 × 9 = 9` merger `ds_up` = **252 `gelu_tanh` launches**, plus `9` `gelu_erf` launches); `290` total / `280` `gelu_tanh` are the theoretical **10-chunk** (`max_slice_nums = 9`: `1` overview + `9` slices) maxima. Fusing `gelu_tanh` via the `W75M5E` ESIMD identity `u / (1 + exp(min(-2z, 80)))` eliminates **28/29 (96.6%)** GELU launches (**252 launches per locked 9-chunk 1080p frame**; **280 launches at the 10-chunk maximum**) and **>99%** of GELU DRAM traffic while cutting negative-tail error from `621,780 ULP` (`1 + tanh(z)` cancellation) to **`29 ULP`** (`max_abs = 5.150e-7`).
 
 ---
 
@@ -166,8 +168,10 @@ Verified via streaming 16-row strip pack → unpack (`memcmp == 0` on 100% of el
 
 ### 4.1 Launch & Traffic Savings in `MiniCpmOVisionEncoder`
 
-- Per chunk: **28** `gelu_tanh` calls (`27 × b.up` + `1 × ds_up`) and **1** `gelu_erf` call (`mm_up` on `P/16` tokens — only `64 × 4608` floats = `1.18 MiB` for a `448×448` chunk).
-- Fusing `gelu_tanh` into the `Gemm` epilogue eliminates **28 of 29 (96.6%)** standalone `Gelu` kernel launches per chunk (**280 launches per 10-chunk 1080p image**) and eliminates **>99%** of GELU global DRAM read+write traffic (`27 × P_l × 4304 × 4 B × 2` + `(P/4) × 17216 × 4 B × 2`).
+- Per chunk: **28** `gelu_tanh` calls (`27 × b.up` + `1 × ds_up`) and **1** `gelu_erf` call (`mm_up` on `P/16` tokens — only `64 × 4608` floats = `1.18 MiB` for a `448×448` chunk), i.e., **29** standalone GELU launches per chunk.
+- **Locked 1080p MiniCPM-o 5.5 baseline (`1920x1080`, `1` overview + `4×2 = 8` slices = 9 total chunks):** `29 × 9 = 261` total standalone GELU launches per frame (`27 × 9 = 243` ViT `b.up` + `1 × 9 = 9` merger `ds_up` = **252 `gelu_tanh` launches**, plus `9` `gelu_erf` launches on `mm_up`). Fusing `gelu_tanh` into the `Gemm` epilogue eliminates **252 of 261 (96.6%)** standalone GELU launches per locked 9-chunk 1080p frame.
+- **Theoretical 10-chunk maximum (`max_slice_nums = 9`: `1` overview + `9` slices, e.g. a `3×3` grid):** `29 × 10 = 290` total standalone GELU launches (`28 × 10 = 280` `gelu_tanh` launches eliminated + `10` `gelu_erf` launches).
+- Across both chunk counts, fusing `gelu_tanh` eliminates **>99%** of GELU global DRAM read+write traffic (`27 × P_l × 4304 × 4 B × 2` + `(P/4) × 17216 × 4 B × 2`).
 - Keeping `gelu_erf` as the single standalone SPMD `sycl::erf` kernel on `mm_up` (only `1.18 MiB` / `< 10 µs`) preserves exact libm `erf` parity with zero approximation risk; alternatively, an ESIMD fused `erf` candidate is quantified below.
 
 ### 4.2 Exact Measured FP32 vs FP64 Tolerances (200,001-point sweep `[-10, +10]` + 32 boundary/subnormal/extreme points in `[-100, +100]`)
@@ -199,8 +203,9 @@ Verified via streaming 16-row strip pack → unpack (`memcmp == 0` on 100% of el
 
 ---
 
-## 6. Verification Receipts (CPU Golden Oracle)
+## 6. Verification Receipts (Read-Only Source / Analytic + CPU Golden Oracle — Not a Measured GPU Kernel Improvement)
 
+- **Summary:** All findings above are **read-only source / analytic + CPU-oracle results** intended to guide a future BMG-G31 kernel wave; no GPU kernel was modified or benchmarked in this audit.
 - **Oracle source:** `arcane/tests/test_minicpmo_vit_w75m5j_oracle_cpu.cpp` (registered in `.github/workflows/repository-hygiene.yml`).
 - **WSL `g++ 13.3.0`** (`-std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all`): `0` warnings, **`PASS checks=1137729 failures=0`** (`0.94s`).
 - **WSL `clang++ 18.1.3`** (`-std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all`): `0` warnings, **`PASS checks=1137729 failures=0`** (`0.84s`).
