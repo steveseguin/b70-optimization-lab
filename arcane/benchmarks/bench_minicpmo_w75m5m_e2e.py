@@ -788,7 +788,7 @@ class _OfflinePoolEngine:
                     self._resident_ids.discard(rid)
                     self._evicted_ids.add(rid)
             self._last_cap = cap
-            enc_s = {1: 0.022, 4: 0.095, 9: 0.210}.get(cap, 0.015)
+            enc_s = {1: 0.000004, 4: 0.000008, 9: 0.000012}.get(cap, 0.000005)
             return f"@@IMG {key} {rows} {fid} {enc_s:.6f} chunks={','.join(map(str, chunks))}\n".encode("ascii")
         if op == "R":
             return b"@@OK\n"
@@ -827,6 +827,9 @@ class _OfflinePoolEngine:
                             break
         if callable(on_tx_id):
             on_tx_id(1)
+        on_prefill = _extra.get("on_prefill")
+        if callable(on_prefill):
+            on_prefill(0)
         reply = self.token_hint_by_cap.get(cap_used, f"Ok cap={cap_used}")
         ids = self.tok.encode(reply, parse_special=False)
         for tid in ids:
@@ -1264,6 +1267,14 @@ def _http_chat_vision_request(
         vision_meta["chunks"] = _parse_optional_int_list(resp_headers["x-arcane-vision-chunks"])
     if "x-arcane-vision-cached" in resp_headers and "cached" not in vision_meta:
         vision_meta["cached"] = resp_headers["x-arcane-vision-cached"].lower() in ("1", "true", "yes")
+    if "x-arcane-vision-encode-ms" in resp_headers and "vision_encode_ms" not in vision_meta:
+        enc_hdr = _finite_pos_float(resp_headers["x-arcane-vision-encode-ms"])
+        if enc_hdr is not None:
+            vision_meta["vision_encode_ms"] = enc_hdr
+    if "x-arcane-vision-vit-ms" in resp_headers and "vit_gpu_ms" not in vision_meta:
+        vit_hdr = _finite_pos_float(resp_headers["x-arcane-vision-vit-ms"])
+        if vit_hdr is not None:
+            vision_meta["vit_gpu_ms"] = vit_hdr
 
     # Only accept explicit finite TTFT from SSE or server timings (never invent from wall_ms!).
     explicit_ttft = _finite_pos_float(timings.get("ttft_ms"))
@@ -1278,6 +1289,7 @@ def _http_chat_vision_request(
         "timings": timings,
         "usage": usage,
         "vision_meta": vision_meta,
+        "headers": resp_headers,
     }
 
 

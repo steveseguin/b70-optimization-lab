@@ -6727,7 +6727,7 @@ def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[in
 
 
 class _RegisteredPicture(list):
-    """Registered vision token IDs carrying optional chunk metadata from ``@@IMG ... chunks=...``."""
+    """Registered vision token IDs carrying optional chunk/timing metadata from ``@@IMG ...``."""
 
     def __init__(
         self,
@@ -6736,6 +6736,7 @@ class _RegisteredPicture(list):
         chunks: tuple[int, ...] = (),
         cached: bool = False,
         encode_seconds: float | None = None,
+        vit_gpu_ms: float | None = None,
         key: int = 0,
         max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     ) -> None:
@@ -6743,6 +6744,7 @@ class _RegisteredPicture(list):
         self.chunks: tuple[int, ...] = tuple(chunks)
         self.cached: bool = bool(cached)
         self.encode_seconds: float | None = encode_seconds
+        self.vit_gpu_ms: float | None = vit_gpu_ms
         self.key: int = int(key)
         self.max_slice_nums: int = int(max_slice_nums)
 
@@ -6942,9 +6944,18 @@ def _picture_ids(
     cached = False
     chunks: tuple[int, ...] = ()
     seen_chunks = False
+    vit_gpu_ms: float | None = None
     for token in reply[4:]:
         if token == b"cached":
             cached = True
+        elif token.startswith(b"vit_ms=") or token.startswith(b"vit_gpu_ms="):
+            raw_vit = token.split(b"=", 1)[1]
+            try:
+                vms = float(raw_vit.decode("ascii"))
+                if math.isfinite(vms) and vms > 0.0:
+                    vit_gpu_ms = vms
+            except (ValueError, UnicodeDecodeError):
+                vit_gpu_ms = None
         elif token.startswith(b"chunks="):
             if seen_chunks:
                 raise RuntimeError(f"Duplicate chunks= field in {what} encoder reply")
@@ -6975,9 +6986,86 @@ def _picture_ids(
         chunks=chunks,
         cached=cached,
         encode_seconds=encode_seconds,
+        vit_gpu_ms=vit_gpu_ms,
         key=key,
         max_slice_nums=max_slice_nums,
     )
+
+
+def _build_http_vision_telemetry(
+    registered_pics: Sequence[Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build additive vision_meta and X-Arcane-Vision-* headers strictly from worker-observed pictures.
+
+    Never fabricates timings or counts: any stage not emitted by the worker is None/omitted.
+    """
+    pics = [p for p in registered_pics if isinstance(p, _RegisteredPicture)]
+    if not pics:
+        return {}, {}
+
+    per_image: list[dict[str, Any]] = []
+    enc_ms_vals: list[float] = []
+    vit_ms_vals: list[float] = []
+    for p in pics:
+        enc_ms = (
+            round(float(p.encode_seconds) * 1000.0, 4)
+            if isinstance(p.encode_seconds, (int, float))
+            and not isinstance(p.encode_seconds, bool)
+            and math.isfinite(float(p.encode_seconds))
+            and float(p.encode_seconds) > 0.0
+            else None
+        )
+        vit_ms = (
+            round(float(p.vit_gpu_ms), 4)
+            if isinstance(p.vit_gpu_ms, (int, float))
+            and not isinstance(p.vit_gpu_ms, bool)
+            and math.isfinite(float(p.vit_gpu_ms))
+            and float(p.vit_gpu_ms) > 0.0
+            else None
+        )
+        if enc_ms is not None:
+            enc_ms_vals.append(enc_ms)
+        if vit_ms is not None:
+            vit_ms_vals.append(vit_ms)
+        per_image.append({
+            "key": int(p.key),
+            "effective_max_slice_nums": int(p.max_slice_nums),
+            "rows": len(p),
+            "chunks": list(p.chunks) if p.chunks else None,
+            "cached": bool(p.cached),
+            "vision_encode_ms": enc_ms,
+            "vit_gpu_ms": vit_ms,
+        })
+
+    total_rows = sum(len(p) for p in pics)
+    all_cached = all(bool(p.cached) for p in pics)
+    total_enc_ms = round(sum(enc_ms_vals), 4) if len(enc_ms_vals) == len(pics) else None
+    total_vit_ms = round(sum(vit_ms_vals), 4) if len(vit_ms_vals) == len(pics) else None
+    single_chunks = list(pics[0].chunks) if len(pics) == 1 and pics[0].chunks else None
+    eff_cap = int(pics[0].max_slice_nums) if len(pics) == 1 else max(int(p.max_slice_nums) for p in pics)
+
+    vision_meta: dict[str, Any] = {
+        "image_count": len(pics),
+        "effective_max_slice_nums": eff_cap,
+        "rows": total_rows,
+        "chunks": single_chunks,
+        "cached": all_cached,
+        "vision_encode_ms": total_enc_ms,
+        "vit_gpu_ms": total_vit_ms,
+        "images": per_image,
+    }
+    headers: dict[str, str] = {
+        "X-Arcane-Max-Slice-Nums": str(eff_cap),
+        "X-Arcane-Vision-Rows": str(total_rows),
+        "X-Arcane-Vision-Cached": "1" if all_cached else "0",
+    }
+    if single_chunks is not None:
+        headers["X-Arcane-Vision-Chunks"] = ",".join(str(c) for c in single_chunks)
+    if total_enc_ms is not None:
+        headers["X-Arcane-Vision-Encode-Ms"] = f"{total_enc_ms:.4f}"
+    if total_vit_ms is not None:
+        headers["X-Arcane-Vision-Vit-Ms"] = f"{total_vit_ms:.4f}"
+    return vision_meta, headers
 
 
 def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str | None = None) -> list[int]:
@@ -7053,6 +7141,7 @@ def _encode_image_segments(
     framing: str | None = None,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     image_max_slices: Mapping[str, int] | None = None,
+    registered_out: list[Any] | None = None,
 ):
     marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
     ids = []
@@ -7062,6 +7151,8 @@ def _encode_image_segments(
             if fragment in images:
                 ms = image_max_slices.get(fragment, max_slice_nums) if image_max_slices else max_slice_nums
                 pic = _register_image_with_slices(engine, images[fragment], ms)
+                if registered_out is not None:
+                    registered_out.append(pic)
                 ids.extend(_wrap_vision_ids(tok, engine, pic, framing=framing))
                 seen.add(fragment)
             elif fragment:
@@ -16068,6 +16159,7 @@ def make_http_handler(
                 # to wait for the shared engine pipe.
                 text_stops, extra_ids = _parse_stops(req)
                 matcher = _StopStrings(text_stops)
+                registered_pics: list[Any] = []
                 if is_chat:
                     if tool_prompt.call_tools and json_cmd is None:
                         tool_parser = ToolCallParser(active_dialect, chat_template, tool_prompt.call_tools,
@@ -16103,16 +16195,17 @@ def make_http_handler(
                                 tok, prompt_ids, eng, tool_prompt.markers,
                                 lambda marker: encode_chat_segments(tok, [(marker, True)], worker=eng))
                         if images:
+                            def _resolve_native_img(pair: tuple[str, Any]) -> list[int]:
+                                pic = _register_image_with_slices(
+                                    eng, pair[1], image_max_slices.get(pair[0], req_max_slice_nums)
+                                )
+                                registered_pics.append(pic)
+                                return _wrap_vision_ids(tok, eng, pic, framing=framing)
+
                             prompt_ids = _splice_native_markers(
                                 tok, prompt_ids, eng,
                                 {marker: (marker, image) for marker, image in images.items()},
-                                lambda pair: _wrap_vision_ids(
-                                    tok, eng,
-                                    _register_image_with_slices(
-                                        eng, pair[1], image_max_slices.get(pair[0], req_max_slice_nums)
-                                    ),
-                                    framing=framing,
-                                ),
+                                _resolve_native_img,
                             )
                         stop_strs = []
                     elif eng.arch == "muse-glimmer":
@@ -16153,6 +16246,7 @@ def make_http_handler(
                             _encode_image_segments(
                                 tok, segs, eng, images, framing=framing,
                                 max_slice_nums=req_max_slice_nums, image_max_slices=image_max_slices,
+                                registered_out=registered_pics,
                             )
                             if images
                             else encode_chat_segments(tok, segs, worker=eng, framing=framing)
@@ -16185,6 +16279,9 @@ def make_http_handler(
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
                     raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
+                vision_meta_obj, vision_hdrs = _build_http_vision_telemetry(registered_pics)
+                if vision_hdrs:
+                    extra_hdrs.update(vision_hdrs)
                 checkpoint_session = (session_id and replica.scheduler is None and eng.slots == 1
                                       and getattr(eng, "supports_prefix_ckpt", False))
                 if session_id:
@@ -16296,9 +16393,9 @@ def make_http_handler(
 
                     clock.start()
                     try:
-                        # Only Ollama reports per-token timings; OpenAI routes keep the direct callback.
+                        # Record per-token clock for Ollama and vision requests (truthful arrival->first_token).
                         count, reason = replica.generate_with_reason(
-                            prompt_ids, max_tokens, stop_ids, timed_token if ollama else deliver,
+                            prompt_ids, max_tokens, stop_ids, timed_token if (ollama or registered_pics) else deliver,
                             cancel_event=cancel_ev if (replica.scheduler is not None or checkpoint_session
                                                        or native_cancel
                                                        or isinstance(cancel_ev, _StreamCancel)) else None,
@@ -16330,6 +16427,21 @@ def make_http_handler(
                                       or (sampling is not None
                                           and not getattr(replica.scheduler, "wide_sampling_enabled", False)))
                     return clock.fields(len(prompt_ids), completed, cached_tokens, native_prefill, observer)
+
+                def vision_timings_obj() -> dict[str, Any]:
+                    """Return strictly observed worker/clock timings for vision requests (zero guesses)."""
+                    if not vision_meta_obj:
+                        return {}
+                    t_out: dict[str, Any] = {}
+                    if vision_meta_obj.get("vision_encode_ms") is not None:
+                        t_out["vision_encode_ms"] = vision_meta_obj["vision_encode_ms"]
+                    if vision_meta_obj.get("vit_gpu_ms") is not None:
+                        t_out["vit_gpu_ms"] = vision_meta_obj["vit_gpu_ms"]
+                    if clock.prefill_end is not None and clock.prefill_end > clock.request_start:
+                        t_out["arrival_to_fed_ms"] = round((clock.prefill_end - clock.request_start) / 1_000_000.0, 4)
+                    if clock.first_token is not None and clock.first_token > clock.request_start:
+                        t_out["ttft_ms"] = round((clock.first_token - clock.request_start) / 1_000_000.0, 4)
+                    return t_out
 
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {
@@ -16516,6 +16628,11 @@ def make_http_handler(
                             }
                         if include_usage:
                             end_ev["usage"] = usage_obj
+                        if is_chat and vision_meta_obj:
+                            end_ev["vision_meta"] = vision_meta_obj
+                            vt = vision_timings_obj()
+                            if vt:
+                                end_ev["timings"] = vt
                         if stream_warning:
                             end_ev["x_arcane_warning"] = stream_warning
                         self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
@@ -16621,7 +16738,7 @@ def make_http_handler(
                                                                matcher.stop_sequence),
                                        extra_headers=extra_hdrs)
                             return
-                        self._json(200, {
+                        chat_resp: dict[str, Any] = {
                             "id": cid,
                             "object": "chat.completion",
                             "created": created,
@@ -16632,7 +16749,13 @@ def make_http_handler(
                                 "finish_reason": finish_reason,
                             }],
                             "usage": usage_obj,
-                        }, extra_headers=extra_hdrs)
+                        }
+                        if vision_meta_obj:
+                            chat_resp["vision_meta"] = vision_meta_obj
+                            vt = vision_timings_obj()
+                            if vt:
+                                chat_resp["timings"] = vt
+                        self._json(200, chat_resp, extra_headers=extra_hdrs)
                     else:
                         self._json(200, {
                             "id": cid,

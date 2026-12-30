@@ -558,6 +558,149 @@ class TestWaveDLFailClosedSeals(unittest.TestCase):
             with self.subTest(check=name):
                 self.assertTrue(row["ok"], row)
 
+    def test_795_wave_dm_real_universal_server_http_and_sse_vision_telemetry(self) -> None:
+        """End-to-end Suite B + headers/vision_meta/timings against real local universal_server.py."""
+        ocr_fx = vf.generate_ocr_ui_frame(1920, 1080, seed=7951)
+        photo_fx = vf.generate_photo_synthetic_frame(1920, 1080, seed=7952)
+        all_toks = ocr_fx.expected_tokens + photo_fx.expected_tokens
+        token_hints = {
+            9: " ".join(all_toks),
+            4: " ".join(all_toks).lower(),
+            1: " ".join(all_toks).lower(),
+        }
+        tok = harness._OfflineMiniCpmOTokenizer()
+        eng = harness._OfflinePoolEngine(
+            worker_id="mco-wave-dm-http-0",
+            pid=9401,
+            tok=tok,
+            token_hint_by_cap=token_hints,
+            max_cache_pictures=32,
+        )
+        httpd, th, addr, voice, _pool = harness._start_offline_universal_server(eng)
+        server_url = f"http://{addr}"
+
+        try:
+            # 1. Run Suite B with require_http_stage_telemetry=True in BOTH SSE and non-SSE modes!
+            for stream_http in (True, False):
+                with self.subTest(stream_http=stream_http):
+                    # Fresh worker cache per mode so fresh-probe cache check stays clean
+                    eng._host_cache.clear()
+                    eng._host_cache_bytes = 0
+                    cli = bv.EnginePipeClient(
+                        ["stub"],
+                        transport=harness._OfflineMiniCpmOPipeTransport(tok=tok, token_hint_by_cap=token_hints),
+                        vision_framing="minicpmo5",
+                    )
+                    try:
+                        sb = harness.run_suite_b_795_per_cap(
+                            cli,
+                            server_url=server_url,
+                            caps=(1, 4, 9),
+                            require_http_stage_telemetry=True,
+                            stream_http=stream_http,
+                        )
+                    finally:
+                        cli.close()
+
+                    self.assertTrue(sb["ok"], sb)
+                    self.assertTrue(sb["all_records_ok"])
+                    self.assertTrue(sb["http_cap_scaling_ok"])
+                    http_recs = [c["records"][0] for c in sb["cohorts"] if c["transport"] == "http"]
+                    self.assertEqual(len(http_recs), 6)  # 3 caps x 2 fixtures
+                    by_cap: dict[int, list[dict]] = {1: [], 4: [], 9: []}
+                    for r in http_recs:
+                        by_cap[r["cap"]].append(r)
+                        self.assertEqual(r["observed_effective_cap"], r["cap"])
+                        self.assertEqual(r["rows"], harness.EXPECTED_1080P_CAP_ROWS[r["cap"]])
+                        self.assertEqual(r["chunks"], harness.EXPECTED_1080P_CAP_CHUNKS[r["cap"]])
+                        self.assertIs(r["cached"], False)
+                        # Worker did not emit vit_ms= -> vit_only_fps MUST remain None (zero guessing!)
+                        self.assertIsNone(r["vit_gpu_ms"])
+                        self.assertIsNone(r["vit_only_fps"])
+                        # Real worker-measured encode, fed, ttft, and done timings MUST be populated!
+                        self.assertIsNotNone(r["engine_encode_ms"])
+                        self.assertIsNotNone(r["engine_encode_fps"])
+                        self.assertIsNotNone(r["arrival_to_fed_ms"])
+                        self.assertIsNotNone(r["raw_frame_e2e_fed_fps"])
+                        self.assertIsNotNone(r["ttft_ms"])
+                        self.assertIsNotNone(r["committed_turn_done_fps"])
+                        self.assertTrue(r["gates"]["record_ok"], r["gates"])
+                    # Verify prompt_tokens strictly grow with cap (66 < 246 < 578)
+                    self.assertLess(by_cap[1][0]["prompt_tokens"], by_cap[4][0]["prompt_tokens"])
+                    self.assertLess(by_cap[4][0]["prompt_tokens"], by_cap[9][0]["prompt_tokens"])
+
+            # 2. Verify X-Arcane-Vision-* headers & cached=True propagation on repeat request
+            data_url = harness._encode_minimal_ppm_data_url(ocr_fx.width, ocr_fx.height, ocr_fx.rgb_bytes)
+            r_warm = harness._http_chat_vision_request(
+                server_url,
+                image_data_url=data_url,
+                prompt="Repeat cached check",
+                max_slice_nums=4,
+                max_tokens=16,
+                stream=True,
+            )
+            self.assertEqual(r_warm["headers"].get("x-arcane-max-slice-nums"), "4")
+            self.assertEqual(r_warm["headers"].get("x-arcane-vision-rows"), "246")
+            self.assertEqual(r_warm["headers"].get("x-arcane-vision-chunks"), "66,60,60,60")
+            self.assertEqual(r_warm["headers"].get("x-arcane-vision-cached"), "1")
+            self.assertIn("x-arcane-vision-encode-ms", r_warm["headers"])
+            self.assertNotIn("x-arcane-vision-vit-ms", r_warm["headers"])
+            self.assertIs(r_warm["vision_meta"].get("cached"), True)
+            self.assertEqual(r_warm["vision_meta"].get("rows"), 246)
+            self.assertIsNone(r_warm["vision_meta"].get("vit_gpu_ms"))
+
+            # 3. Verify optional worker vit_ms= propagation when worker explicitly emits it
+            orig_exchange = eng.exchange
+
+            def _exchange_with_vit(cmd_bytes: bytes) -> bytes:
+                out = orig_exchange(cmd_bytes)
+                if out.startswith(b"@@IMG ") and b"vit_ms=" not in out:
+                    out = out.rstrip(b"\n") + b" vit_ms=0.002\n"
+                return out
+
+            eng._host_cache.clear()
+            eng._host_cache_bytes = 0
+            eng.exchange = _exchange_with_vit  # type: ignore[method-assign]
+            try:
+                r_vit = harness._http_chat_vision_request(
+                    server_url,
+                    image_data_url=data_url,
+                    prompt="Vit timer check",
+                    max_slice_nums=1,
+                    max_tokens=16,
+                    stream=False,
+                )
+            finally:
+                eng.exchange = orig_exchange  # type: ignore[method-assign]
+            self.assertEqual(r_vit["vision_meta"].get("vit_gpu_ms"), 0.002)
+            self.assertEqual(r_vit["timings"].get("vit_gpu_ms"), 0.002)
+            self.assertEqual(r_vit["headers"].get("x-arcane-vision-vit-ms"), "0.0020")
+
+            # 4. Text-only OpenAI /v1/chat/completions must NOT emit vision_meta or X-Arcane-Vision-*
+            import http.client as _hc
+            conn = _hc.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10.0)
+            try:
+                body = json.dumps({
+                    "model": "MiniCPM-o-5.5",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "Hello text only"}],
+                }).encode("utf-8")
+                conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                txt_doc = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertNotIn("vision_meta", txt_doc)
+            self.assertNotIn("timings", txt_doc)
+            self.assertFalse(any(k.startswith("x-arcane-vision-") for k in hdrs))
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            voice.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
