@@ -49,6 +49,8 @@ def host_source():
     # Muse validates the original slot request even when a wide benchmark expands it.
     slot_start = src.index("const int requested_slots = slots;")
     slot_setup = src[slot_start:src.index("std::string cards_joined;", slot_start)]
+    pci_start = src.index("std::string pci_cards_joined;", slot_start)
+    pci_setup = src[pci_start:src.index("    // The native tokenizer", pci_start)]
     # Keep the real Speed defaults that the dispatch report references, without loading a model.
     speed_start = src.index("int speed_topk_cfg =")
     speed_end = src.index(";", src.index("float speed_delta_cfg =", speed_start)) + 1
@@ -71,11 +73,14 @@ def host_source():
     start = src.index("auto t0 =", src.index("auto run_loaded ="))
     generation = src[start:src.index('std::printf("TOKENS ', start)]
     # Echo the prompt's first token so a prompt of 2 gives immediate EOS. Each timed interval is 10 ms.
-    return parser + "\n    " + ep_default + "\n    " + mode_default + r"""
+    # The real engine lists GPUs here (#680). This host has none.
+    no_cards = ("#include <string>\n#include <vector>\nnamespace b70 { std::vector<std::string> "
+                "engine_card_bdfs(const std::vector<int>&) noexcept { return {}; } }\n")
+    return no_cards + parser + "\n    " + ep_default + "\n    " + mode_default + r"""
     if (const char* ta = std::getenv("TEST_DETECTED_ARCH"); ta && *ta) {
         const std::string detected_arch(ta);
         """ + slot_setup + r"""const std::string cards_joined = "0";
-        """ + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + r"""    if (print_dispatch && is_inkling2_arch(detected_arch)) {
+        """ + pci_setup + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + r"""    if (print_dispatch && is_inkling2_arch(detected_arch)) {
     """ + ink_dispatch + "}\n" + dispatch_check + r"""
     }
     if (cli_tokens.empty()) return 0;

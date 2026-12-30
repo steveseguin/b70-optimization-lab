@@ -364,6 +364,8 @@ struct Worker {
 };
 bool serve_host_cache_active(const Worker&) { return false; }
 const char* engine_kv_name(const Worker& w) { return w.kv_name(); }
+std::string engine_actual_kv_layout(const Worker& w) { return w.kv_name(); }
+std::string engine_actual_kv_scale(const Worker&) { return {}; }
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
