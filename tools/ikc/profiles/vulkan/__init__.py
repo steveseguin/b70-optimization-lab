@@ -7,7 +7,8 @@ Therefore:
 - spill_bytes stays {value: null, status: unsupported} for count-only receipts;
 - a spill count never lands in spill_bytes (it lives in spill_count and fails when > 0);
 - raw SPIR-V or spirv-val output has no driver spill telemetry and returns 5/unsupported;
-- partial receipts missing spill telemetry on any pipeline never false-pass.
+- partial receipts missing spill telemetry on any pipeline never false-pass;
+- a nonzero 'Scratch Memory Size' without spills warns and exits 0.
 """
 import json
 import re
@@ -17,6 +18,8 @@ SPIRV_BE = b"\x07\x23\x02\x03"
 
 _BYTE_KEYS = frozenset({"spillbytes"})
 _COUNT_KEYS = frozenset({"spillcount"})
+_SCRATCH_KEYS = frozenset({"scratchmemorysize"})
+_TELEMETRY_KEYS = _BYTE_KEYS | _COUNT_KEYS | _SCRATCH_KEYS
 
 
 def _unsupported(reason=None):
@@ -64,7 +67,7 @@ def _metric_value(value, fmt=None):
 
 
 def _parse_stats(stats):
-    """Return (spill_bytes_or_None, spill_count_or_None, stat_count)."""
+    """Return (spill_bytes, spill_count, scratch_bytes, stat_count). Absent metrics are None."""
     if stats is None:
         raise ValueError("missing stats")
     entries = []
@@ -85,6 +88,7 @@ def _parse_stats(stats):
 
     sb = None
     sc = None
+    scratch = None
     for name, raw_val, fmt in entries:
         norm = _norm_name(name)
         if norm in _BYTE_KEYS:
@@ -95,12 +99,24 @@ def _parse_stats(stats):
             if sc is not None:
                 raise ValueError("duplicate spill count metric")
             sc = _metric_value(raw_val, fmt)
-    return sb, sc, len(entries)
+        elif norm in _SCRATCH_KEYS:
+            if scratch is not None:
+                raise ValueError("duplicate scratch memory metric")
+            scratch = _metric_value(raw_val, fmt)
+    return sb, sc, scratch, len(entries)
+
+
+def _has_flat_telemetry(obj):
+    return any(isinstance(k, str) and _norm_name(k) in _TELEMETRY_KEYS for k in obj)
 
 
 def _stats_of(obj):
     if not isinstance(obj, dict) or "stats" not in obj:
         raise ValueError("pipeline/executable entry missing stats")
+    if "executables" in obj or "pipelines" in obj:
+        raise ValueError("nested executables/pipelines next to stats")
+    if _has_flat_telemetry(obj):
+        raise ValueError("telemetry next to stats")
     return _parse_stats(obj["stats"])
 
 
@@ -111,7 +127,7 @@ def _extract_groups(doc):
     has_pipes = "pipelines" in doc
     has_exes = "executables" in doc
     has_stats = "stats" in doc
-    has_flat = any(isinstance(k, str) and _norm_name(k) in (_BYTE_KEYS | _COUNT_KEYS) for k in doc)
+    has_flat = _has_flat_telemetry(doc)
     if sum((has_pipes, has_exes, has_stats, has_flat)) > 1:
         raise ValueError("conflicting sibling telemetry sections")
 
@@ -124,9 +140,13 @@ def _extract_groups(doc):
         for p in pipes:
             if not isinstance(p, dict):
                 raise ValueError("pipeline entry is not an object")
+            if "pipelines" in p:
+                raise ValueError("nested pipelines inside pipeline entry")
             if "executables" in p and "stats" in p:
                 raise ValueError("pipeline has both executables and stats")
             if "executables" in p:
+                if _has_flat_telemetry(p):
+                    raise ValueError("telemetry next to executables")
                 exes = p["executables"]
                 if not isinstance(exes, list) or not exes:
                     raise ValueError("pipeline has no executables")
@@ -146,7 +166,7 @@ def _extract_groups(doc):
     else:
         return None
 
-    for sb, sc, nstats in raw_groups:
+    for sb, sc, _, nstats in raw_groups:
         # Never pass a pipeline whose spill telemetry is missing, even if other stats exist.
         if sb is None and sc is None:
             raise ValueError("pipeline/executable lacks spill telemetry")
@@ -164,6 +184,8 @@ def probe(blob, exit_code=None):
             "status": "fail",
             "spill_bytes": {"value": None, "status": "unsupported"},
             "spill_count": {"value": None, "status": "unsupported"},
+            "spills": 0,
+            "scratch_warnings": 0,
             "error": f"non-zero exit_code={exit_code}",
         }
     if not isinstance(blob, (bytes, bytearray, memoryview)):
@@ -186,46 +208,43 @@ def probe(blob, exit_code=None):
     except Exception:
         return _unsupported("malformed Vulkan statistics receipt")
 
-    any_bytes_all = all(sb is not None for sb, _, _ in groups)
-    any_count_all = all(sc is not None for _, sc, _ in groups)
-    sum_sb = sum(sb for sb, _, _ in groups) if any_bytes_all else None
-    sum_sc = sum(sc for _, sc, _ in groups) if any_count_all else None
+    def metric(values, positive_status):
+        if any(v is None for v in values):
+            return {"value": None, "status": "unsupported"}
+        total = sum(values)
+        return {"value": total, "status": positive_status if total else "pass"}
 
-    spilling = any((sb is not None and sb > 0) or (sc is not None and sc > 0) for sb, sc, _ in groups)
-    exit_bad = exit_code is not None and exit_code != 0
-    bad = spilling or exit_bad
-
-    spill_bytes_obj = (
-        {"value": sum_sb, "status": "fail" if sum_sb > 0 else "pass"}
-        if any_bytes_all else {"value": None, "status": "unsupported"}
-    )
-    spill_count_obj = (
-        {"value": sum_sc, "status": "fail" if sum_sc > 0 else "pass"}
-        if any_count_all else {"value": None, "status": "unsupported"}
-    )
     pipe_rows = []
-    for i, (sb, sc, _) in enumerate(groups):
+    violating = warnings = 0
+    for i, (sb, sc, scratch, _) in enumerate(groups):
+        spilling = bool(sb or sc)
+        violating += spilling
+        warnings += bool(scratch) and not spilling
         pipe_rows.append({
             "index": i,
-            "spill_bytes": ({"value": sb, "status": "fail" if sb > 0 else "pass"}
-                            if sb is not None else {"value": None, "status": "unsupported"}),
-            "spill_count": ({"value": sc, "status": "fail" if sc > 0 else "pass"}
-                            if sc is not None else {"value": None, "status": "unsupported"}),
+            "spill_bytes": metric([sb], "fail"),
+            "spill_count": metric([sc], "fail"),
+            "scratch_bytes": metric([scratch], "warn"),
         })
 
-    row = {
-        "status": "fail" if bad else "pass",
-        "spill_bytes": spill_bytes_obj,
-        "spill_count": spill_count_obj,
-        "scratch_bytes": {"value": None, "status": "unsupported"},
+    scratches = [g[2] for g in groups]
+    # Mixed coverage: warn when any pipeline reports nonzero scratch, but keep total null rather than fabricating 0.
+    if any(scratches):
+        scratch_metric = ({"value": sum(scratches), "status": "warn"}
+                          if all(s is not None for s in scratches)
+                          else {"value": None, "status": "warn"})
+    else:
+        scratch_metric = metric(scratches, "warn")
+    return int(violating > 0), {
+        "status": "fail" if violating else ("warn" if warnings else "pass"),
+        "spill_bytes": metric([g[0] for g in groups], "fail"),
+        "spill_count": metric([g[1] for g in groups], "fail"),
+        "scratch_bytes": scratch_metric,
         "private_bytes": {"value": None, "status": "unsupported"},
         "pipeline_count": len(groups),
-        "violating_pipelines": sum(
-            1 for sb, sc, _ in groups if (sb is not None and sb > 0) or (sc is not None and sc > 0)
-        ),
+        "spills": violating,
+        "scratch_warnings": warnings,
+        "violating_pipelines": violating,
         "pipelines": pipe_rows,
         "exit_code": exit_code,
     }
-    if exit_bad:
-        row["exit_error"] = f"compiler/runner exit_code={exit_code}"
-    return int(bad), row

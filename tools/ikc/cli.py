@@ -5,7 +5,7 @@ from importlib import import_module, resources
 import json
 from pathlib import Path
 
-from . import timing
+from . import layouts, timing
 
 
 def profiles():
@@ -34,7 +34,7 @@ def profile(name):
 
 
 def build_parser(root=None):
-    from .offline import check, report, scan, verify
+    from .offline import check, cmd_compare, cmd_plan, report, scan, verify
 
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -44,6 +44,7 @@ def build_parser(root=None):
         if data.get("register_gates"):
             profile(name).register(sub, root or Path.cwd())
     timing.register(sub)
+    layouts.register_check_layout(sub)
 
     def command(name, handler):
         p = sub.add_parser(name, help=handler.__doc__)
@@ -57,6 +58,7 @@ def build_parser(root=None):
     p.add_argument("artifact", type=Path)
     p.add_argument("--sarif", type=Path)
     p.add_argument("--exit-code", type=int)
+    p.add_argument("--json", action="store_true", help="Print full structured JSON report")
     p = command("check", check)
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--demo", action="store_true")
@@ -69,11 +71,43 @@ def build_parser(root=None):
         p.add_argument("--plan-sha256", help="Independently pinned digest of the preregistered plan")
         if name == "report":
             p.add_argument("--md", action="store_true")
+
+    p = sub.add_parser("plan", help=cmd_plan.__doc__)
+    p.set_defaults(func=cmd_plan)
+    p.add_argument("--host-id")
+    p.add_argument("--driver-version")
+    p.add_argument("--compiler-version")
+    p.add_argument("--oracle-id")
+    p.add_argument("--profile-id", "--profile", dest="profile_id")
+    baseline = p.add_mutually_exclusive_group()
+    baseline.add_argument("--baseline-artifact", type=Path, help="Baseline binary/log hashed into the plan")
+    baseline.add_argument("--baseline-sha256", help="Precomputed baseline artifact SHA-256")
+    p.add_argument("--buckets", help="Comma-separated bucket names (or JSON list)")
+    p.add_argument("--aa-samples", help="A/A ratio JSON (or CSV ratios), or path to a JSON file")
+    p.add_argument("--max-n-pairs", type=int)
+    p.add_argument("--order-seed", type=int)
+    p.add_argument("--out", type=Path, help="Write the preregistered plan JSON to this path")
+    p.add_argument("--validate", type=Path, metavar="PLAN_JSON", help="Validate an existing plan JSON")
+
+    p = sub.add_parser("compare", help=cmd_compare.__doc__)
+    p.set_defaults(func=cmd_compare)
+    p.add_argument("baseline", type=Path)
+    p.add_argument("candidate", type=Path)
+    p.add_argument("--json", action="store_true", help="Print full JSON comparison")
+    p.add_argument("--md", action="store_true", help="Print Markdown comparison table")
     return parser
+
+
+def emit_result(args, code, result):
+    if getattr(args, "cmd", None) == "scan" and not getattr(args, "json", False):
+        from .offline import format_scan
+        print(format_scan(code, result, args.artifact))
+    else:
+        print(result if isinstance(result, str) else json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 def main(argv=None, root=None):
     args = build_parser(root).parse_args(argv)
     code, result = args.func(args)
-    print(result if isinstance(result, str) else json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+    emit_result(args, code, result)
     return code

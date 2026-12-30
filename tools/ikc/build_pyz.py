@@ -13,7 +13,7 @@ def build(output):
         stream.write(b"#!/usr/bin/env python3\n")
         with zipfile.ZipFile(stream, "w") as bundle:
             for path in sorted(root.rglob("*")):
-                if path.suffix not in (".py", ".json") or path.name in ("lint_core.py", "build_pyz.py"):
+                if path.suffix not in (".py", ".json", ".bin") or path.name in ("lint_core.py", "build_pyz.py"):
                     continue
                 relative = path.relative_to(root)
                 if relative.parts[0] == "bindings":

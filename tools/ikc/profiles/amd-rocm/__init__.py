@@ -3,8 +3,9 @@
 
 ``spill_bytes`` is an exact byte count only when reported explicitly or when spill
 counts are zero; if non-zero SGPR/VGPR spill counts lack an explicit byte count,
-``spill_bytes.value`` is ``None`` and ``spill_registers`` carries the count.
-Pass/fail status is always exact.
+``spill_bytes.value`` is ``None`` and ``spill_registers`` carries the count. Metadata
+with no spill field at all reports ``spill_bytes`` as ``unsupported``, never as 0.
+Spill status is always exact; scratch-only usage warns without failing `scan`.
 """
 import re
 import struct
@@ -21,9 +22,9 @@ _VGPR_KEYS = (".vgpr_spill_count", "vgpr_spill_count", "VGPRSpillCount")
 _SPILL_BYTE_KEYS = (".spill_bytes", "spill_bytes", "SpillBytes")
 _PRIVATE_KEYS = (".private_segment_fixed_size", "private_segment_fixed_size", "PrivateSegmentFixedSize")
 _NUMERIC_KEYS = frozenset(_SGPR_KEYS + _VGPR_KEYS + _SPILL_BYTE_KEYS + _PRIVATE_KEYS)
-_NAME_RE = re.compile(r"^\s*(?:-\s*)?(?:\.name|\.symbol|Name|name)\s*:\s*(.+?)\s*$")
-_INT_RE = re.compile(r"^\s*(?:-\s*)?([.\w]+)\s*:\s*(-?[0-9]+)\s*(?:#.*)?$")
-_KV_RE = re.compile(r"^\s*(?:-\s*)?([.\w]+)\s*:\s*(\S.*?)\s*$")
+_NAME_RE = re.compile(r"""^\s*(?:-\s*)?(?:['"]?(?:\.name|\.symbol|Name|name)['"]?)\s*:\s*(.+?)\s*$""")
+_INT_RE = re.compile(r"""^\s*(?:-\s*)?['"]?([.\w]+)['"]?\s*:\s*(-?[0-9]+)\s*(?:#.*)?$""")
+_KV_RE = re.compile(r"""^\s*(?:-\s*)?['"]?([.\w]+)['"]?\s*:\s*(\S.*?)\s*$""")
 _DASH_RE = re.compile(r"^\s*-\s+")
 
 
@@ -183,13 +184,16 @@ def _elf_notes(data):
 
 
 def _uint_field(d, keys):
+    found = None
     for key in keys:
         if key in d:
             val = d[key]
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                 raise ValueError(f"invalid metadata field {key}")
-            return val
-    return None
+            if found is not None and val != found:
+                raise ValueError("conflicting alias metadata values")
+            found = val
+    return found
 
 
 def _kernel_from_fields(d):
@@ -204,21 +208,24 @@ def _kernel_from_fields(d):
     sgpr_v, vgpr_v, scratch_v = sgpr or 0, vgpr or 0, scratch or 0
     reg_spills = sgpr_v + vgpr_v
     # Never report register spill counts as byte counts: unknown bytes stay None.
-    spill_val = spill_explicit if spill_explicit is not None else (0 if reg_spills == 0 else None)
-    bad = bool((spill_explicit or 0) or reg_spills or scratch_v)
+    counted = sgpr is not None or vgpr is not None
+    spill_val = spill_explicit if spill_explicit is not None else (0 if counted and reg_spills == 0 else None)
+    spill_bad = bool((spill_explicit or 0) or reg_spills)
+    status = "fail" if spill_bad else ("warn" if scratch_v else "pass")
     name = d.get(".name") or d.get("name") or d.get("Name") or d.get(".symbol") or "<kernel>"
     return dict(name=str(name), spill_bytes=spill_val, scratch_bytes=scratch_v,
                 spill_registers=reg_spills,
                 sgpr_spill_count=sgpr_v, vgpr_spill_count=vgpr_v,
-                status="fail" if bad else "pass")
+                status=status)
 
 
 def _kernels_from_obj(obj):
     if isinstance(obj, dict):
-        for key in ("amdhsa.kernels", "kernels"):
-            if key in obj:
-                obj = obj[key]
-                break
+        present = [key for key in ("amdhsa.kernels", "kernels") if key in obj]
+        if len(present) > 1:
+            raise ValueError("conflicting kernel collections in metadata")
+        if present:
+            obj = obj[present[0]]
         else:
             obj = [obj]
     if not isinstance(obj, list) or not obj:
@@ -282,6 +289,7 @@ def probe(blob, exit_code=None):
         return _unsupported("exit_code must be an integer or None, not bool")
     if exit_code is not None and exit_code != 0:
         return 1, dict(status="fail", spill_bytes=dict(value=None, status="unsupported"),
+                       spills=0, scratch_warnings=0,
                        error=f"non-zero compiler exit code {exit_code}")
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         return _unsupported("artifact is not a byte buffer")
@@ -303,15 +311,19 @@ def probe(blob, exit_code=None):
     if not rows:
         return _unsupported("no AMDGPU spill or scratch metadata found")
     bad = [r for r in rows if r["status"] == "fail"]
+    warns = [r for r in rows if r["status"] == "warn"]
     code = 1 if bad else 0
-    status = "fail" if bad else "pass"
+    status = "fail" if bad else ("warn" if warns else "pass")
     spill_total = (sum(r["spill_bytes"] for r in rows)
                    if all(r["spill_bytes"] is not None for r in rows) else None)
+    spill_status = "fail" if bad else ("unsupported" if spill_total is None else "pass")
     result = dict(status=status,
-                  spill_bytes=dict(value=spill_total, status=status),
+                  spill_bytes=dict(value=spill_total, status=spill_status),
                   spill_registers=sum(r["spill_registers"] for r in rows),
                   scratch_bytes=sum(r["scratch_bytes"] for r in rows),
+                  spills=len(bad), scratch_warnings=len(warns),
+                  spill_kernels=bad, scratch_warning_kernels=warns,
                   kernels=rows, kernel_count=len(rows), violating_kernels=len(bad))
     if bad:
-        result["error"] = "register spill or private scratch usage detected"
+        result["error"] = "register spill usage detected"
     return code, result

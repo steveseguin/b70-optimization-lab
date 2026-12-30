@@ -225,7 +225,7 @@ cases(Timing, Timing.invalid, n2=dict(native="1,1", candidate="1,1", block_order
 
 class G0(Fixtures):
     def manifest(self, **change):
-        self.put("layouts_v0.json", {"layouts": [{"layout_id": "L"}]})
+        self.put("layouts_v0.json", {"layouts": [{"layout_id": "L", "status": "stable"}]})
         self.put("oracles_v0.json", {"oracles": [{"oracle_id": "O"}]})
         data = dict(name="test", numerics_mode="EXACT", oracle_id="O", layout_id="L",
                     oracle_kind="arithmetic", nan_policy="preserve", fma_policy="never",
@@ -279,7 +279,7 @@ class G0(Fixtures):
         else:
             path = self.manifest(numerics_mode="LOSSY", act_dtype="i8", error_bound=.1,
                                  lossless=False, oracle_id="bound", **declaration)
-        self.put("oracles_v0.json", {"oracles": {"O": {}, "bound": dict(mode="LOSSY", lossless=False, **oracle)}})
+        self.put("oracles_v0.json", {"oracles": {"O": {}, "bound": dict(mode="LOSSY", lossless=False, error_bound=.1, **oracle)}})
         for args in (("g0-validate", path), ("check", "--static", path)):
             with self.subTest(command=args[0], declaration=declaration, oracle=oracle):
                 code, result = self.gate(*args)
@@ -345,7 +345,8 @@ class G0(Fixtures):
 
     def test_unmeasured_registered_oracle(self):
         path = self.manifest()
-        entry = dict(evidence={"limits": [["declared_limit_unmeasured"]]})
+        entry = dict(mode="EXACT", oracle_kind="arithmetic", reference_arithmetic_bound=True,
+                     lossless=True, evidence={"limits": [["declared_limit_unmeasured"]]})
         for status, command, expected in (("experimental", "g0-validate", 0),
                                           ("experimental", "check", 1), ("stable", "g0-validate", 1)):
             with self.subTest(status=status, command=command):

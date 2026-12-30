@@ -5,14 +5,14 @@ import re
 _COMPILING_RE = re.compile(r"Compiling (?:entry )?function ['\"]([^'\"]+)['\"]")
 _PROPS_RE = re.compile(r"Function properties for\s+(.+?)\s*$")
 _CUOBJ_FUNC_RE = re.compile(r"(?:^|\s)Function\s+([^:\s]+):")
-_SPILL_STORES_RE = re.compile(r"\b(\d+)\s+bytes\s+spill\s+stores\b", re.I)
-_SPILL_LOADS_RE = re.compile(r"\b(\d+)\s+bytes\s+spill\s+loads\b", re.I)
-_STACK_FRAME_RE = re.compile(r"\b(\d+)\s+bytes\s+stack\s+frame\b", re.I)
-_LMEM_RE = re.compile(r"\b(\d+)\s+bytes\s+lmem\b", re.I)
-_REGISTERS_RE = re.compile(r"\bUsed\s+(\d+)\s+registers?\b", re.I)
-_CUOBJ_REG_RE = re.compile(r"\bREG:(\d+)\b")
-_CUOBJ_STACK_RE = re.compile(r"\bSTACK:(\d+)\b")
-_CUOBJ_LOCAL_RE = re.compile(r"\bLOCAL:(\d+)\b")
+_SPILL_STORES_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s+bytes\s+spill\s+stores\b", re.I)
+_SPILL_LOADS_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s+bytes\s+spill\s+loads\b", re.I)
+_STACK_FRAME_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s+bytes\s+stack\s+frame\b", re.I)
+_LMEM_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s+bytes\s+lmem\b", re.I)
+_REGISTERS_RE = re.compile(r"\bUsed\s+(\d+(?:\.\d+)?)\s+registers?\b", re.I)
+_CUOBJ_REG_RE = re.compile(r"\bREG:(\d+(?:\.\d+)?)\b")
+_CUOBJ_STACK_RE = re.compile(r"\bSTACK:(\d+(?:\.\d+)?)\b")
+_CUOBJ_LOCAL_RE = re.compile(r"\bLOCAL:(\d+(?:\.\d+)?)\b")
 _ERROR_RE = re.compile(r"\b(?:ptxas|nvcc)\s+(?:fatal\s*:|error\b)|\bfatal\s+error\s*:", re.I)
 _PTXAS_INFO_RE = re.compile(r"^\s*ptxas\s+info\s*:", re.I)
 
@@ -48,8 +48,10 @@ def _parse_log(text):
     for line in text.splitlines():
         if _ERROR_RE.search(line):
             saw_error = True
-        lmem = _LMEM_RE.search(line)
-        if lmem and int(lmem.group(1)) > 0:
+        lmem = list(_LMEM_RE.finditer(line))
+        if any("." in m.group(1) for m in lmem):
+            invalid = True
+        elif any(int(m.group(1)) > 0 for m in lmem):
             saw_lmem = True
         info_line = bool(_PTXAS_INFO_RE.match(line))
         m = _COMPILING_RE.search(line)
@@ -74,17 +76,23 @@ def _parse_log(text):
             kernels.append(current)
             continue
 
-        stores = _SPILL_STORES_RE.search(line)
-        loads = _SPILL_LOADS_RE.search(line)
-        stack = _STACK_FRAME_RE.search(line)
-        regs = _REGISTERS_RE.search(line)
-        cu_reg = _CUOBJ_REG_RE.search(line)
-        cu_stack = _CUOBJ_STACK_RE.search(line)
-        cu_local = _CUOBJ_LOCAL_RE.search(line)
-        if not any((stores, loads, stack, regs, lmem, cu_reg, cu_stack, cu_local)):
+        metrics = [list(regex.finditer(line)) for regex in (
+            _SPILL_STORES_RE, _SPILL_LOADS_RE, _STACK_FRAME_RE, _REGISTERS_RE,
+            _CUOBJ_REG_RE, _CUOBJ_STACK_RE, _CUOBJ_LOCAL_RE)]
+        if not lmem and not any(metrics):
             continue
+        # Reject non-integer metric values (e.g. "8.0 bytes spill stores") and same-line duplicates.
+        if any("." in hit.group(1) for found in metrics for hit in found):
+            invalid = True
+            continue
+        if any(len(found) > 1 for found in (lmem, *metrics)):
+            invalid = True
+        stores, loads, stack, regs, cu_reg, cu_stack, cu_local = (
+            found[0] if found else None for found in metrics)
         if current is None:
             if not info_line and not (cu_reg or cu_stack or cu_local):
+                if any(hit and int(hit.group(1)) > 0 for hit in (stores, loads)):
+                    invalid = True
                 continue
             current = _new_kernel("<unnamed>", header=False, ptxas_info=info_line)
             kernels.append(current)
@@ -133,11 +141,11 @@ def _parse_log(text):
             stores, loads, stack_bytes = k["spill_stores_bytes"], k["spill_loads_bytes"], k["stack_frame_bytes"]
             fmt = "ptxas"
         spill_sum = stores + loads
-        bad = bool(spill_sum or stack_bytes)
+        status = "fail" if spill_sum else ("warn" if stack_bytes else "pass")
         rows.append(dict(name=k["name"], format=fmt, registers=k["registers"],
                          spill_stores_bytes=stores, spill_loads_bytes=loads,
                          stack_frame_bytes=stack_bytes, spill_bytes=spill_sum,
-                         status="fail" if bad else "pass"))
+                         status=status))
     return rows
 
 
@@ -147,6 +155,7 @@ def probe(blob, exit_code=None):
         return _unsupported("exit_code must be an integer or None, not bool")
     if exit_code is not None and exit_code != 0:
         return 1, dict(status="fail", spill_bytes=dict(value=None, status="unsupported"),
+                       spills=0, scratch_warnings=0,
                        error=f"non-zero compiler exit code {exit_code}")
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         return _unsupported("log is not a byte buffer")
@@ -160,20 +169,26 @@ def probe(blob, exit_code=None):
     parsed = _parse_log(text)
     if parsed == "compiler_error":
         return 1, dict(status="fail", spill_bytes=dict(value=None, status="unsupported"),
+                       spills=0, scratch_warnings=0,
                        error="compiler error reported in build log")
     if parsed == "lmem":
         return 1, dict(status="fail", spill_bytes=dict(value=None, status="unsupported"),
+                       spills=0, scratch_warnings=0,
                        error="non-zero lmem local memory usage reported in build log")
     if parsed is None:
         return _unsupported("log lacks complete ptxas/cuobjdump kernel resource records")
     rows = parsed
     bad = [r for r in rows if r["status"] == "fail"]
+    warns = [r for r in rows if r["status"] == "warn"]
     code = 1 if bad else 0
-    status = "fail" if bad else "pass"
+    status = "fail" if bad else ("warn" if warns else "pass")
+    spill_status = "fail" if bad else "pass"
     result = dict(status=status,
-                  spill_bytes=dict(value=sum(r["spill_bytes"] for r in rows), status=status),
+                  spill_bytes=dict(value=sum(r["spill_bytes"] for r in rows), status=spill_status),
                   stack_frame_bytes=sum(r["stack_frame_bytes"] for r in rows),
+                  spills=len(bad), scratch_warnings=len(warns),
+                  spill_kernels=bad, scratch_warning_kernels=warns,
                   kernels=rows, kernel_count=len(rows), violating_kernels=len(bad))
     if bad:
-        result["error"] = "register spill or stack frame usage detected"
+        result["error"] = "register spill usage detected"
     return code, result
