@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -917,6 +918,322 @@ class TestHealthAnd793NonRegression(unittest.TestCase):
         finally:
             if sched is not None:
                 sched.close()
+
+
+def _load_bench_vision():
+    mod_name = "bench_vision_795_test"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    bench_path = Path(__file__).resolve().parents[1] / "benchmarks" / "bench_vision.py"
+    spec = importlib.util.spec_from_file_location(mod_name, bench_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestBenchVisionIssue795(unittest.TestCase):
+    """Issue #795: max_slice_nums pipe/HTTP wiring, tri-state cached, 4-way FPS & output tok/s separation."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bench = _load_bench_vision()
+
+    def test_pipe_max_slice_nums_1_4_9_cold_warm_burst_adaptive_and_distinct_keys(self):
+        bench = self.bench
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cases = bench.generate_test_suite(workdir=tmp_dir, cases=("vis_896",))
+            keys_by_ms: dict[int, int] = {}
+
+            for ms_val, is_adapt, expected_scope in (
+                (1, False, "reduced_slice"),
+                (4, False, "reduced_slice"),
+                (9, False, "fresh_full_detail"),
+                (4, True, "adaptive"),
+            ):
+                transports: list[Any] = []
+
+                def _factory(cmd, *, env=None, timeout_s=180.0, vision_framing=""):
+                    tr = bench._InMemoryMiniCpmOPipeTransport(
+                        max_slice_nums=9, advertise_max_slice_nums=True, emit_chunks=True
+                    )
+                    transports.append(tr)
+                    return bench.EnginePipeClient(
+                        cmd, env=env, timeout_s=timeout_s, vision_framing="minicpmo5", transport=tr
+                    )
+
+                res = bench.run_pipe_suite(
+                    ["in-memory-pipe"], f"MiniCPM-o ms={ms_val}", cases,
+                    workdir=tmp_dir, seq_burst=2, vision_framing="minicpmo5",
+                    max_slice_nums=ms_val, adaptive=is_adapt, client_factory=_factory,
+                )
+                tr = transports[0]
+                # 1 cold + 1 warm + 2 seq_burst = 4 I commands
+                self.assertEqual(len(tr.img_commands), 4)
+                if ms_val == 9:
+                    for cmd_parts in tr.img_commands:
+                        self.assertEqual(len(cmd_parts), 5)
+                        self.assertEqual(cmd_parts[0], "I")
+                else:
+                    for cmd_parts in tr.img_commands:
+                        self.assertEqual(len(cmd_parts), 6)
+                        self.assertEqual(cmd_parts[0], "I")
+                        self.assertEqual(cmd_parts[5], f"max_slices={ms_val}")
+                # Warm probe reuses exact cold key & max_slice_nums
+                self.assertEqual(tr.img_commands[0][1], tr.img_commands[1][1])
+                r0 = res["runs"][0]
+                self.assertEqual(r0["requested_max_slice_nums"], ms_val)
+                self.assertEqual(r0["effective_chunks"], [63] * (1 + min(4, ms_val)))
+                self.assertEqual(r0["effective_slice_count"], min(4, ms_val))
+                self.assertEqual(r0["burst_effective_slice_counts"], [min(4, ms_val), min(4, ms_val)])
+                self.assertEqual(r0["frame_scope"], expected_scope)
+                self.assertIs(r0["cached"], False)
+                if not is_adapt:
+                    keys_by_ms[ms_val] = int(tr.img_commands[0][1])
+
+            self.assertEqual(len(set(keys_by_ms.values())), 3, f"Distinct cache keys required: {keys_by_ms}")
+
+            # Verify IS command also wires max_slices= and records requested/effective metadata
+            tr_is = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=True, emit_chunks=True)
+            cli_is = bench.EnginePipeClient(["in-memory-is"], vision_framing="minicpmo5", transport=tr_is)
+            try:
+                reg = cli_is.register_image(12345, cases[0].width, cases[0].height, cases[0].rgb_path,
+                                            max_slice_nums=2, command="IS")
+                self.assertEqual(tr_is.img_commands[0][0], "IS")
+                self.assertEqual(tr_is.img_commands[0][5], "max_slices=2")
+                self.assertEqual(reg["requested_max_slice_nums"], 2)
+                self.assertEqual(reg["effective_chunks"], [63, 63, 63])
+                self.assertEqual(reg["effective_slice_count"], 2)
+            finally:
+                cli_is.close()
+
+    def test_pipe_incapable_worker_fails_closed_with_zero_I_or_IS_commands(self):
+        bench = self.bench
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cases = bench.generate_test_suite(workdir=tmp_dir, cases=("vis_896",))
+
+            # 1) Direct register_image(I and IS) fail-closed with 0 commands sent
+            for cmd_kind in ("I", "IS"):
+                tr = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=False)
+                cli = bench.EnginePipeClient(["in-memory-incap"], vision_framing="minicpmo5", transport=tr)
+                with self.assertRaisesRegex(RuntimeError, "max_slice_nums=1"):
+                    cli.register_image(99, cases[0].width, cases[0].height, cases[0].rgb_path,
+                                       max_slice_nums=4, command=cmd_kind)
+                self.assertEqual(tr.img_commands, [])
+                self.assertEqual(tr.all_commands, [])
+                cli.close()
+
+            # 2) run_pipe_suite fail-closed BEFORE staging or sending any I/IS commands
+            seen_tr: list[Any] = []
+
+            def _incap_factory(cmd, *, env=None, timeout_s=180.0, vision_framing=""):
+                tr = bench._InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=False)
+                seen_tr.append(tr)
+                return bench.EnginePipeClient(cmd, env=env, timeout_s=timeout_s, vision_framing="minicpmo5", transport=tr)
+
+            with self.assertRaisesRegex(RuntimeError, "max_slice_nums=1"):
+                bench.run_pipe_suite(
+                    ["in-memory-incap"], "Incapable", cases,
+                    workdir=tmp_dir, seq_burst=2, vision_framing="minicpmo5",
+                    max_slice_nums=4, client_factory=_incap_factory,
+                )
+            self.assertEqual(seen_tr[0].img_commands, [])
+            self.assertEqual([c for c in seen_tr[0].all_commands if c != "Q"], [])
+
+    def test_http_max_slice_nums_payload_capture_and_400_fail_closed(self):
+        bench = self.bench
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cases = bench.generate_test_suite(workdir=tmp_dir, cases=("minicpmo_448x448",))
+
+            for ms_val, explicit, is_adapt in ((1, False, False), (4, False, False), (9, True, False), (4, False, True)):
+                captured: list[dict] = []
+                res = bench.run_http_suite(
+                    "http://in-memory.invalid:8000", f"HTTP-ms{ms_val}", cases,
+                    concurrency=2, helper_probe=True, workdir=tmp_dir,
+                    max_slice_nums=ms_val, adaptive=is_adapt, explicit_max_slice_nums=explicit,
+                    http_post_fn=bench._make_in_memory_http_post(captured_payloads=captured),
+                )
+                # 1 cold + 4 concurrent burst + 2 helper cold/warm = 7 payloads
+                self.assertEqual(len(captured), 7)
+                for p in captured:
+                    self.assertEqual(p.get("max_slice_nums"), ms_val)
+                r0 = res["runs"][0]
+                self.assertEqual(r0["requested_max_slice_nums"], ms_val)
+                self.assertIsNone(r0["effective_chunks"])
+                self.assertIsNone(r0["effective_slice_count"])
+                # Unexposed cache state -> tri-state cached=None -> unqualified (NOT fresh_full_detail!)
+                self.assertIsNone(r0["cached"])
+                self.assertEqual(r0["frame_scope"], "unqualified")
+
+            # Default max_slice_nums=9 without explicit flag omits max_slice_nums cleanly
+            captured_def: list[dict] = []
+            bench.run_http_suite(
+                "http://in-memory.invalid:8000", "HTTP-default9", cases,
+                concurrency=1, helper_probe=False, workdir=tmp_dir,
+                max_slice_nums=9, explicit_max_slice_nums=False,
+                http_post_fn=bench._make_in_memory_http_post(captured_payloads=captured_def),
+            )
+            self.assertEqual(len(captured_def), 1)
+            self.assertNotIn("max_slice_nums", captured_def[0])
+
+            # HTTP 400 fails closed cleanly (never retries or falls back to 9!)
+            attempted: list[dict] = []
+            with self.assertRaisesRegex(RuntimeError, "HTTP 400"):
+                bench.run_http_suite(
+                    "http://in-memory.invalid:8000", "HTTP-400", cases,
+                    workdir=tmp_dir, max_slice_nums=4,
+                    http_post_fn=bench._make_in_memory_http_post(
+                        captured_payloads=attempted, reject_http_400_on_lt_9=True
+                    ),
+                )
+            self.assertEqual(len(attempted), 1)
+            self.assertEqual(attempted[0].get("max_slice_nums"), 4)
+
+    def test_four_way_fps_separation_and_null_timers(self):
+        bench = self.bench
+        # Deliberate 200 ms TTFT vs 1000 ms committed turn
+        fps = bench.compute_scope_fps(
+            {
+                "vit_gpu_ms": 20.0,
+                "arrival_to_fed_ms": 100.0,
+                "arrival_to_first_token_ms": 200.0,
+                "arrival_to_done_ms": 1000.0,
+            },
+            encode_cold_ms=25.0,
+        )
+        self.assertEqual(fps["vit_gpu_fps"], 50.0)
+        self.assertEqual(fps["vit_gpu_fps_denom"], "vit_gpu_ms")
+        self.assertEqual(fps["image_encode_fps"], 40.0)
+        self.assertEqual(fps["image_encode_fps_denom"], "encode_cold_ms")
+        self.assertEqual(fps["raw_frame_e2e_fps"], 10.0)
+        self.assertEqual(fps["ttft_fps"], 5.0)
+        self.assertEqual(fps["committed_turn_fps"], 1.0)
+        self.assertEqual(fps["committed_turn_fps_denom"], "arrival_to_done_ms")
+
+        # When ONLY TTFT is provided (no arrival_to_done_ms / turn_wall_ms), committed_turn_fps MUST be None!
+        ttft_only = bench.compute_scope_fps({"arrival_to_first_token_ms": 200.0}, encode_cold_ms=25.0)
+        self.assertEqual(ttft_only["ttft_fps"], 5.0)
+        self.assertIsNone(ttft_only["committed_turn_fps"])
+        self.assertIsNone(ttft_only["committed_turn_fps_denom"])
+        # And vit_gpu_fps MUST remain None when vit_gpu_ms is absent (never relabel image_encode_fps!)
+        self.assertIsNone(ttft_only["vit_gpu_fps"])
+        self.assertEqual(ttft_only["image_encode_fps"], 40.0)
+
+        # Null timers -> None across ALL 5 FPS fields (zero fabrication!)
+        all_null = bench.compute_scope_fps({})
+        for k in ("vit_gpu_fps", "image_encode_fps", "raw_frame_e2e_fps", "ttft_fps", "committed_turn_fps"):
+            self.assertIsNone(all_null[k], f"{k} must be None when timers are null")
+
+    def test_tristate_cached_and_missing_slice_evidence_fail_closed(self):
+        bench = self.bench
+        fresh_run = {
+            "resolution_id": "vis_896",
+            "cached": False,
+            "requested_max_slice_nums": 9,
+            "max_slice_nums": 9,
+            "adaptive": False,
+            "effective_chunks": [63, 63, 63, 63, 63],
+            "effective_slice_count": 4,
+            "frame_scope": "fresh_full_detail",
+        }
+        # Valid fresh_full_detail passes
+        bench.validate_no_scope_mixing([fresh_run], required_scope="fresh_full_detail")
+
+        # Tri-state cached=None -> classified unqualified, NEVER fresh_full_detail
+        self.assertEqual(
+            bench.classify_frame_scope(
+                cached=None, max_slice_nums=9, adaptive=False,
+                effective_chunks=[63, 63, 63, 63, 63], effective_slice_count=4,
+            ),
+            "unqualified",
+        )
+        # Missing effective_chunks/effective_slice_count -> classified unqualified, NEVER fresh_full_detail
+        self.assertEqual(
+            bench.classify_frame_scope(
+                cached=False, max_slice_nums=9, adaptive=False,
+                effective_chunks=None, effective_slice_count=None,
+            ),
+            "unqualified",
+        )
+
+        # Every contaminated or unqualified record MUST fail closed in validate_no_scope_mixing
+        bad_variants = [
+            {**fresh_run, "cached": None, "frame_scope": "unqualified"},
+            {**fresh_run, "cached": None, "frame_scope": "fresh_full_detail"},
+            {k: v for k, v in fresh_run.items() if k != "cached"},
+            {**fresh_run, "cached": True, "frame_scope": "cached"},
+            {**fresh_run, "effective_chunks": None, "effective_slice_count": None, "frame_scope": "unqualified"},
+            {**fresh_run, "effective_chunks": None, "effective_slice_count": None, "frame_scope": "fresh_full_detail"},
+            {**fresh_run, "requested_max_slice_nums": 4, "max_slice_nums": 4, "frame_scope": "reduced_slice"},
+            {**fresh_run, "adaptive": True, "frame_scope": "adaptive"},
+        ]
+        for bad in bad_variants:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.validate_no_scope_mixing([fresh_run, bad], required_scope="fresh_full_detail")
+            with self.subTest(strict_summary=bad), self.assertRaises(ValueError):
+                bench.summarize_scope_metrics([fresh_run, bad], require_fresh_full_detail=True)
+
+        # Non-strict summarize_scope_metrics partitions unqualified separately from fresh_full_detail
+        unqual = {**fresh_run, "cached": None, "frame_scope": "unqualified"}
+        summary = bench.summarize_scope_metrics([fresh_run, unqual], require_fresh_full_detail=False)
+        self.assertTrue(summary["contaminated"])
+        self.assertEqual(summary["fresh_full_detail_count"], 1)
+        self.assertEqual(summary["unqualified_count"], 1)
+        self.assertEqual(summary["buckets"]["fresh_full_detail"]["run_count"], 1)
+        self.assertEqual(summary["buckets"]["unqualified"]["run_count"], 1)
+
+    def test_pure_decode_vs_e2e_wall_output_tok_s_separation(self):
+        bench = self.bench
+        # Pipe prefill_and_generate with deliberate 200 ms TTFT and 1000 ms committed turn (4 tokens, 40 ms decode)
+        client = object.__new__(bench.EnginePipeClient)
+        client.has_g2 = True
+        replies = ["@@OK", "@@FED 64 100 180.0", "@@TOK 100", "@@TOK 101", "@@TOK 102", "@@TOK 103", "@@DONE 4 40.0"]
+        # image_start = 1.000; fed_at = 1.180; t_gen0 = 1.185; first_tok_at = 1.200 (200 ms); done_at = 2.000 (1000 ms)
+        clock = [1.050, 1.180, 1.185, 1.200, 2.000]
+        with patch.object(client, "_write_all"), patch.object(
+            client, "_readline_str", side_effect=replies
+        ), patch.object(bench.time, "perf_counter", side_effect=clock):
+            turn = client.prefill_and_generate([1, 2, 3], image_start=1.000)
+
+        self.assertEqual(turn["arrival_to_first_token_ms"], 200.0)
+        self.assertEqual(turn["arrival_to_done_ms"], 1000.0)
+        self.assertEqual(turn["turn_wall_ms"], 1000.0)
+        self.assertEqual(turn["pure_decode_tok_s"], 100.0)       # 4 tokens / 0.040 s
+        self.assertEqual(turn["e2e_wall_output_tok_s"], 4.0)     # 4 tokens / 1.000 s
+        fps = bench.compute_scope_fps(
+            {
+                "arrival_to_fed_ms": turn["arrival_to_fed_ms"],
+                "arrival_to_first_token_ms": turn["arrival_to_first_token_ms"],
+                "arrival_to_done_ms": turn["arrival_to_done_ms"],
+            }
+        )
+        self.assertEqual(fps["ttft_fps"], 5.0)
+        self.assertEqual(fps["committed_turn_fps"], 1.0)
+
+        # HTTP mode: without server decode_ms -> pure_decode_tok_s is None while e2e_wall_output_tok_s is exact;
+        # with server decode_ms=4.0 ms (24 tokens, 18.5 ms wall) -> pure=6000.0 vs e2e=1297.3!
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = bench.generate_test_suite(workdir=Path(tmp), cases=("minicpmo_448x448",))
+            res_no_dec = bench.run_http_suite(
+                "http://in-memory.invalid:8000", "HTTP-NoDec", cases,
+                workdir=Path(tmp), http_post_fn=bench._make_in_memory_http_post(),
+            )
+            r_no = res_no_dec["runs"][0]
+            self.assertIsNone(r_no["pure_decode_tok_s"])
+            self.assertAlmostEqual(r_no["e2e_wall_output_tok_s"], round(24 / 0.0185, 2))
+
+            res_with_dec = bench.run_http_suite(
+                "http://in-memory.invalid:8000", "HTTP-WithDec", cases,
+                workdir=Path(tmp), http_post_fn=bench._make_in_memory_http_post(expose_decode_ms=4.0),
+            )
+            r_yes = res_with_dec["runs"][0]
+            self.assertEqual(r_yes["pure_decode_tok_s"], 6000.0)
+            self.assertAlmostEqual(r_yes["e2e_wall_output_tok_s"], round(24 / 0.0185, 2))
+            self.assertGreater(r_yes["pure_decode_tok_s"], r_yes["e2e_wall_output_tok_s"])
 
 
 if __name__ == "__main__":

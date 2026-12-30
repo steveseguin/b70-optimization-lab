@@ -80,7 +80,7 @@ MINICPMO_RESOLUTION_CASES: tuple[str, ...] = (
 ALL_RESOLUTION_CASES: tuple[str, ...] = LEGACY_RESOLUTION_CASES + MINICPMO_RESOLUTION_CASES
 
 MINICPMO_DEFAULT_MAX_SLICE_NUMS = 9
-FRAME_SCOPES: tuple[str, ...] = ("fresh_full_detail", "cached", "reduced_slice", "adaptive")
+FRAME_SCOPES: tuple[str, ...] = ("fresh_full_detail", "cached", "reduced_slice", "adaptive", "unqualified")
 FIXTURE_PRESETS: tuple[str, ...] = ("ocr_ui", "photo_synthetic", "screen_share_video")
 
 STAGE_TIMER_KEYS: tuple[str, ...] = (
@@ -97,6 +97,7 @@ STAGE_TIMER_KEYS: tuple[str, ...] = (
     "thinker_prefill_chunks_ms",
     "arrival_to_fed_ms",
     "arrival_to_first_token_ms",
+    "arrival_to_done_ms",
 )
 
 FONT_MONO_CANDIDATES = (
@@ -369,6 +370,7 @@ class StageTimerBreakdown:
     thinker_prefill_chunks_ms: float | None = None
     arrival_to_fed_ms: float | None = None
     arrival_to_first_token_ms: float | None = None
+    arrival_to_done_ms: float | None = None
     thinker_prefill_chunk_list_ms: list[float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -1472,6 +1474,10 @@ _CANONICAL_STAGE_MAP: dict[str, str] = {
     "arrival_to_fed_ms": "arrival_to_fed_ms",
     "arrival_to_first_token": "arrival_to_first_token_ms",
     "arrival_to_first_token_ms": "arrival_to_first_token_ms",
+    "arrival_to_done": "arrival_to_done_ms",
+    "arrival_to_done_ms": "arrival_to_done_ms",
+    "turn_wall": "arrival_to_done_ms",
+    "turn_wall_ms": "arrival_to_done_ms",
 }
 
 
@@ -1638,38 +1644,118 @@ def parse_b70_prof(stderr_text: str) -> dict[str, Any]:
     }
 
 
-def classify_frame_scope(*, cached: bool = False, max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
-                         adaptive: bool = False) -> str:
-    """Classify a vision run into strict #790 scope buckets (never mixes cached/reduced/adaptive with fresh)."""
-    if cached:
+def _validate_max_slice_nums(value: Any) -> int:
+    """Strictly validate max_slice_nums in 1..9 (reject bools, floats, strings, out-of-range)."""
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 9):
+        raise ValueError(f"max_slice_nums must be an integer in 1..9, got {value!r}")
+    return value
+
+
+def _extract_effective_slice_metadata(
+    chunks: Any,
+    slice_count: Any = None,
+) -> tuple[list[int] | None, int | None]:
+    """Normalize effective_chunks and effective_slice_count; returns (None, None) when unexposed."""
+    eff_chunks: list[int] | None = None
+    if isinstance(chunks, (list, tuple)) and len(chunks) > 0:
+        if all(isinstance(c, int) and not isinstance(c, bool) and c > 0 for c in chunks):
+            eff_chunks = [int(c) for c in chunks]
+        else:
+            raise ValueError(f"Invalid effective_chunks: {chunks!r}")
+    eff_slices: int | None = None
+    if slice_count is not None:
+        if isinstance(slice_count, bool) or not isinstance(slice_count, int) or slice_count < 0:
+            raise ValueError(f"Invalid effective_slice_count: {slice_count!r}")
+        eff_slices = int(slice_count)
+    if eff_chunks is not None:
+        derived_slices = max(0, len(eff_chunks) - 1)
+        if eff_slices is not None and eff_slices != derived_slices:
+            raise ValueError(
+                f"Inconsistent effective_slice_count={eff_slices} vs effective_chunks={eff_chunks} (expected {derived_slices})"
+            )
+        eff_slices = derived_slices
+    return eff_chunks, eff_slices
+
+
+def classify_frame_scope(
+    *,
+    cached: bool | None = None,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    adaptive: bool = False,
+    effective_chunks: list[int] | tuple[int, ...] | None = None,
+    effective_slice_count: int | None = None,
+) -> str:
+    """Classify a vision run into strict #790/#795 scope buckets (tri-state cached; fail-closed on missing evidence)."""
+    if cached is True:
         return "cached"
+    if cached is None:
+        return "unqualified"
+    if not isinstance(cached, bool):
+        raise ValueError(f"cached must be bool or None, got {cached!r}")
     if adaptive:
         return "adaptive"
-    if int(max_slice_nums) < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+    ms = _validate_max_slice_nums(int(max_slice_nums))
+    if ms < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
         return "reduced_slice"
+    eff_chunks, eff_slices = _extract_effective_slice_metadata(effective_chunks, effective_slice_count)
+    if eff_chunks is None or eff_slices is None:
+        return "unqualified"
     return "fresh_full_detail"
+
+
+def _scope_qualification_reason(
+    *,
+    cached: bool | None,
+    max_slice_nums: int,
+    adaptive: bool,
+    effective_chunks: list[int] | tuple[int, ...] | None,
+    effective_slice_count: int | None,
+) -> str:
+    if cached is True:
+        return "cached_hit"
+    if cached is None:
+        return "unknown_cache_state"
+    if adaptive:
+        return "adaptive_mode"
+    if int(max_slice_nums) < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+        return f"reduced_slice_max_{int(max_slice_nums)}"
+    if effective_chunks is None or effective_slice_count is None:
+        return "missing_effective_slice_evidence"
+    return "verified_fresh_full_detail"
 
 
 def compute_scope_fps(
     stage_timers: dict[str, Any],
     *,
     encode_cold_ms: float | None = None,
+    turn_wall_ms: float | None = None,
     committed_turn_ms: float | None = None,
 ) -> dict[str, Any]:
-    """Compute the 3 distinct #790 FPS metrics separately with explicit denominator labels."""
+    """Compute all mutually distinct #790/#795 FPS metrics with zero fallback conflation.
+
+    - vit_gpu_fps:        1000 / vit_gpu_ms ONLY when measured vit_gpu_ms > 0 (never falls back to encode_cold_ms)
+    - image_encode_fps:   1000 / encode_cold_ms (total image encode latency)
+    - raw_frame_e2e_fps:  1000 / arrival_to_fed_ms (frame arrival -> @@FED)
+    - ttft_fps:           1000 / arrival_to_first_token_ms (frame arrival -> first token)
+    - committed_turn_fps: 1000 / arrival_to_done_ms or turn_wall_ms (arrival -> completed turn; NEVER falls back to TTFT!)
+    """
     vit_ms = stage_timers.get("vit_gpu_ms")
-    if isinstance(vit_ms, (int, float)) and vit_ms > 0.0:
-        vit_only_fps: float | None = round(1000.0 / float(vit_ms), 2)
-        vit_only_fps_denom: str | None = "vit_gpu_ms"
-    elif isinstance(encode_cold_ms, (int, float)) and encode_cold_ms > 0.0:
-        vit_only_fps = round(1000.0 / float(encode_cold_ms), 2)
-        vit_only_fps_denom = "encode_cold_ms"
+    if isinstance(vit_ms, (int, float)) and not isinstance(vit_ms, bool) and vit_ms > 0.0:
+        vit_gpu_fps: float | None = round(1000.0 / float(vit_ms), 2)
+        vit_gpu_fps_denom: str | None = "vit_gpu_ms"
     else:
-        vit_only_fps = None
-        vit_only_fps_denom = None
+        vit_gpu_fps = None
+        vit_gpu_fps_denom = None
+
+    if isinstance(encode_cold_ms, (int, float)) and not isinstance(encode_cold_ms, bool) and encode_cold_ms > 0.0:
+        image_encode_fps: float | None = round(1000.0 / float(encode_cold_ms), 2)
+        image_encode_fps_denom: str | None = "encode_cold_ms"
+    else:
+        image_encode_fps = None
+        image_encode_fps_denom = None
 
     fed_ms = stage_timers.get("arrival_to_fed_ms")
-    if isinstance(fed_ms, (int, float)) and fed_ms > 0.0:
+    if isinstance(fed_ms, (int, float)) and not isinstance(fed_ms, bool) and fed_ms > 0.0:
         raw_frame_e2e_fps: float | None = round(1000.0 / float(fed_ms), 2)
         raw_frame_e2e_fps_denom: str | None = "arrival_to_fed_ms"
     else:
@@ -1677,46 +1763,84 @@ def compute_scope_fps(
         raw_frame_e2e_fps_denom = None
 
     first_tok_ms = stage_timers.get("arrival_to_first_token_ms")
-    if isinstance(first_tok_ms, (int, float)) and first_tok_ms > 0.0:
-        committed_turn_fps: float | None = round(1000.0 / float(first_tok_ms), 2)
-        committed_turn_fps_denom: str | None = "arrival_to_first_token_ms"
-    elif isinstance(committed_turn_ms, (int, float)) and committed_turn_ms > 0.0:
+    if isinstance(first_tok_ms, (int, float)) and not isinstance(first_tok_ms, bool) and first_tok_ms > 0.0:
+        ttft_fps: float | None = round(1000.0 / float(first_tok_ms), 2)
+        ttft_fps_denom: str | None = "arrival_to_first_token_ms"
+    else:
+        ttft_fps = None
+        ttft_fps_denom = None
+
+    # Prefer measured arrival_to_done_ms / turn_wall_ms; NEVER fall back to arrival_to_first_token_ms!
+    done_ms = stage_timers.get("arrival_to_done_ms")
+    if isinstance(done_ms, (int, float)) and not isinstance(done_ms, bool) and done_ms > 0.0:
+        committed_turn_fps: float | None = round(1000.0 / float(done_ms), 2)
+        committed_turn_fps_denom: str | None = "arrival_to_done_ms"
+    elif isinstance(turn_wall_ms, (int, float)) and not isinstance(turn_wall_ms, bool) and turn_wall_ms > 0.0:
+        committed_turn_fps = round(1000.0 / float(turn_wall_ms), 2)
+        committed_turn_fps_denom = "turn_wall_ms"
+    elif isinstance(committed_turn_ms, (int, float)) and not isinstance(committed_turn_ms, bool) and committed_turn_ms > 0.0:
         committed_turn_fps = round(1000.0 / float(committed_turn_ms), 2)
-        committed_turn_fps_denom = "committed_turn_wall_ms"
+        committed_turn_fps_denom = "turn_wall_ms"
     else:
         committed_turn_fps = None
         committed_turn_fps_denom = None
 
     return {
-        "vit_only_fps": vit_only_fps,
-        "vit_only_fps_denom": vit_only_fps_denom,
+        "vit_gpu_fps": vit_gpu_fps,
+        "vit_gpu_fps_denom": vit_gpu_fps_denom,
+        "image_encode_fps": image_encode_fps,
+        "image_encode_fps_denom": image_encode_fps_denom,
         "raw_frame_e2e_fps": raw_frame_e2e_fps,
         "raw_frame_e2e_fps_denom": raw_frame_e2e_fps_denom,
+        "ttft_fps": ttft_fps,
+        "ttft_fps_denom": ttft_fps_denom,
         "committed_turn_fps": committed_turn_fps,
         "committed_turn_fps_denom": committed_turn_fps_denom,
     }
 
 
+def _derive_run_scope(r: dict[str, Any], idx: int) -> tuple[str, bool | None, int, bool, list[int] | None, int | None]:
+    res_id = r.get("resolution_id", f"run[{idx}]")
+    # Tri-state cached: missing key or None stays None (never coerced to False!)
+    raw_cached = r.get("cached", None)
+    if raw_cached is not None and not isinstance(raw_cached, bool):
+        raise ValueError(f"#790/#795 invalid cached value on {res_id}: {raw_cached!r}")
+    req_ms = r.get("requested_max_slice_nums", r.get("max_slice_nums", MINICPMO_DEFAULT_MAX_SLICE_NUMS))
+    ms = _validate_max_slice_nums(req_ms)
+    adaptive = bool(r.get("adaptive", False))
+    eff_chunks, eff_slices = _extract_effective_slice_metadata(
+        r.get("effective_chunks"),
+        r.get("effective_slice_count"),
+    )
+    derived = classify_frame_scope(
+        cached=raw_cached,
+        max_slice_nums=ms,
+        adaptive=adaptive,
+        effective_chunks=eff_chunks,
+        effective_slice_count=eff_slices,
+    )
+    declared = r.get("frame_scope")
+    if declared is not None and declared != derived:
+        raise ValueError(
+            f"#790/#795 scope tag mismatch on {res_id}: declared frame_scope={declared!r} "
+            f"contradicts metadata (cached={raw_cached!r}, max_slice_nums={ms}, adaptive={adaptive}, "
+            f"effective_chunks={eff_chunks!r}, effective_slice_count={eff_slices!r} -> {derived!r})"
+        )
+    return derived, raw_cached, ms, adaptive, eff_chunks, eff_slices
+
+
 def validate_no_scope_mixing(runs: list[dict[str, Any]], *, required_scope: str = "fresh_full_detail") -> None:
-    """Hard-fail (ValueError) if cached, reduced_slice (<9), or adaptive runs contaminate fresh_full_detail."""
+    """Hard-fail (ValueError) if cached, unknown-cache, missing-slice-evidence, reduced_slice, or adaptive runs contaminate fresh_full_detail."""
     if required_scope not in FRAME_SCOPES:
         raise ValueError(f"Unknown #790 frame_scope {required_scope!r}; expected one of {FRAME_SCOPES}")
     for idx, r in enumerate(runs):
-        cached = bool(r.get("cached", False))
-        max_slices = int(r.get("max_slice_nums", MINICPMO_DEFAULT_MAX_SLICE_NUMS))
-        adaptive = bool(r.get("adaptive", False))
-        derived = classify_frame_scope(cached=cached, max_slice_nums=max_slices, adaptive=adaptive)
-        declared = r.get("frame_scope")
         res_id = r.get("resolution_id", f"run[{idx}]")
-        if declared is not None and declared != derived:
-            raise ValueError(
-                f"#790 scope tag mismatch on {res_id}: declared frame_scope={declared!r} "
-                f"contradicts metadata (cached={cached}, max_slice_nums={max_slices}, adaptive={adaptive} -> {derived!r})"
-            )
+        derived, raw_cached, ms, adaptive, eff_chunks, eff_slices = _derive_run_scope(r, idx)
         if derived != required_scope:
             raise ValueError(
-                f"#790 scope contamination on {res_id}: cannot include {derived!r} run "
-                f"(cached={cached}, max_slice_nums={max_slices}, adaptive={adaptive}) "
+                f"#790/#795 scope contamination on {res_id}: cannot include {derived!r} run "
+                f"(cached={raw_cached!r}, max_slice_nums={ms}, adaptive={adaptive}, "
+                f"effective_chunks={eff_chunks!r}, effective_slice_count={eff_slices!r}) "
                 f"in {required_scope!r} summary"
             )
 
@@ -1726,26 +1850,18 @@ def summarize_scope_metrics(
     *,
     require_fresh_full_detail: bool = False,
 ) -> dict[str, Any]:
-    """Partition runs strictly by #790 frame_scope and aggregate unconflated FPS per bucket."""
+    """Partition runs strictly by #790/#795 frame_scope and aggregate unconflated FPS per bucket."""
     if require_fresh_full_detail:
         validate_no_scope_mixing(runs, required_scope="fresh_full_detail")
 
     buckets: dict[str, list[dict[str, Any]]] = {s: [] for s in FRAME_SCOPES}
     for idx, r in enumerate(runs):
-        cached = bool(r.get("cached", False))
-        max_slices = int(r.get("max_slice_nums", MINICPMO_DEFAULT_MAX_SLICE_NUMS))
-        adaptive = bool(r.get("adaptive", False))
-        derived = classify_frame_scope(cached=cached, max_slice_nums=max_slices, adaptive=adaptive)
-        declared = r.get("frame_scope")
-        if declared is not None and declared != derived:
-            res_id = r.get("resolution_id", f"run[{idx}]")
-            raise ValueError(
-                f"#790 scope tag mismatch on {res_id}: declared frame_scope={declared!r} != derived {derived!r}"
-            )
+        derived, _, _, _, _, _ = _derive_run_scope(r, idx)
         buckets[derived].append(r)
 
     def _agg(metric_key: str, group: list[dict[str, Any]]) -> dict[str, Any] | None:
-        vals = [float(r[metric_key]) for r in group if isinstance(r.get(metric_key), (int, float))]
+        vals = [float(r[metric_key]) for r in group
+                if isinstance(r.get(metric_key), (int, float)) and not isinstance(r.get(metric_key), bool)]
         if not vals:
             return None
         return {
@@ -1761,17 +1877,22 @@ def summarize_scope_metrics(
             validate_no_scope_mixing(group, required_scope=scope_name)
         summary_buckets[scope_name] = {
             "run_count": len(group),
-            "vit_only_fps": _agg("vit_only_fps", group),
+            "vit_gpu_fps": _agg("vit_gpu_fps", group),
+            "image_encode_fps": _agg("image_encode_fps", group),
             "raw_frame_e2e_fps": _agg("raw_frame_e2e_fps", group),
+            "ttft_fps": _agg("ttft_fps", group),
             "committed_turn_fps": _agg("committed_turn_fps", group),
+            "pure_decode_tok_s": _agg("pure_decode_tok_s", group),
+            "e2e_wall_output_tok_s": _agg("e2e_wall_output_tok_s", group),
             "resolutions": [r.get("resolution_id") for r in group],
         }
 
     non_fresh_count = sum(len(buckets[s]) for s in FRAME_SCOPES if s != "fresh_full_detail")
     return {
-        "policy": "#790_strict_no_scope_mixing",
+        "policy": "#790_#795_strict_no_scope_mixing",
         "fresh_full_detail_count": len(buckets["fresh_full_detail"]),
         "non_fresh_count": non_fresh_count,
+        "unqualified_count": len(buckets["unqualified"]),
         "contaminated": len(buckets["fresh_full_detail"]) > 0 and non_fresh_count > 0,
         "buckets": summary_buckets,
     }
@@ -1957,14 +2078,44 @@ class EnginePipeClient:
                 self.has_g2 = self.capabilities.get("g2") == "1"
                 return
 
-    def register_image(self, key: int, width: int, height: int, rgb_path: Path) -> dict[str, Any]:
+    @property
+    def supports_max_slice_nums(self) -> bool:
+        return self.capabilities.get("max_slice_nums") == "1"
+
+    def require_max_slice_nums_support(self, max_slice_nums: int) -> int:
+        ms = _validate_max_slice_nums(max_slice_nums)
+        if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS and not self.supports_max_slice_nums:
+            raise RuntimeError(
+                f"Requested max_slice_nums={ms} (< 9) requires worker @@CAP max_slice_nums=1 "
+                f"(fail-closed before sending any I/IS command)"
+            )
+        return ms
+
+    def register_image(
+        self,
+        key: int,
+        width: int,
+        height: int,
+        rgb_path: Path,
+        *,
+        max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+        command: str = "I",
+    ) -> dict[str, Any]:
+        if command not in ("I", "IS"):
+            raise ValueError(f"Unsupported image command {command!r}; expected 'I' or 'IS'")
+        ms = self.require_max_slice_nums_support(max_slice_nums)
+        wire = (
+            f"{command} {key} {width} {height} {rgb_path}\n"
+            if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
+            else f"{command} {key} {width} {height} {rgb_path} max_slices={ms}\n"
+        )
         t0 = time.perf_counter()
-        self._write_all(f"I {key} {width} {height} {rgb_path}\n".encode("utf-8"))
+        self._write_all(wire.encode("utf-8"))
         line = self._readline_str()
         wall_ms = (time.perf_counter() - t0) * 1000.0
         parts = line.split()
         if len(parts) < 5 or parts[0] != "@@IMG":
-            raise RuntimeError(f"Unexpected I reply: {line!r}")
+            raise RuntimeError(f"Unexpected {command} reply: {line!r}")
         rkey = int(parts[1])
         rows = int(parts[2])
         first_id = int(parts[3])
@@ -1972,8 +2123,12 @@ class EnginePipeClient:
         extra = parts[5:]
         cached = "cached" in extra
         chunk_counts: list[int] = []
+        has_chunks_field = False
         for tok in extra:
             if tok.startswith("chunks="):
+                if has_chunks_field:
+                    raise RuntimeError(f"Duplicate @@IMG chunks= specification: {line!r}")
+                has_chunks_field = True
                 raw_chunks = tok[len("chunks="):]
                 chunk_counts = [int(x) for x in raw_chunks.split(",") if x]
                 if not chunk_counts or any(c <= 0 for c in chunk_counts):
@@ -1984,12 +2139,17 @@ class EnginePipeClient:
                     )
         if rkey != key:
             raise RuntimeError(f"Mismatched @@IMG key {rkey} != {key}")
+        effective_chunks: list[int] | None = list(chunk_counts) if has_chunks_field else None
+        effective_slice_count: int | None = max(0, len(chunk_counts) - 1) if has_chunks_field else None
         return {
             "key": rkey,
             "rows": rows,
             "first_id": first_id,
             "ids": list(range(first_id, first_id + rows)),
             "chunk_counts": chunk_counts,
+            "requested_max_slice_nums": ms,
+            "effective_chunks": effective_chunks,
+            "effective_slice_count": effective_slice_count,
             "engine_encode_ms": round(engine_ms, 3),
             "wall_encode_ms": round(wall_ms, 3),
             "cached": cached,
@@ -2179,6 +2339,14 @@ class EnginePipeClient:
             round((first_tok_at - image_start) * 1000.0, 3)
             if first_tok_at is not None and image_start is not None else None
         )
+        arrival_to_done_ms = (
+            round((done_at - image_start) * 1000.0, 3) if image_start is not None else None
+        )
+        pure_decode_tok_s = round(decode_tok_s, 2) if (decode_ms > 0 and gen_ids) else None
+        e2e_wall_output_tok_s = (
+            round(len(gen_ids) / (arrival_to_done_ms / 1000.0), 2)
+            if arrival_to_done_ms is not None and arrival_to_done_ms > 0.0 and gen_ids else None
+        )
         return {
             "prompt_tokens": len(prompt_ids),
             "generated_ids": gen_ids,
@@ -2190,12 +2358,14 @@ class EnginePipeClient:
             "prefill_ttft_ms": round(engine_prefill_ms + first_tok_ms, 3) if first_tok_ms is not None else None,
             "arrival_to_fed_ms": arrival_to_fed_ms,
             "arrival_to_first_token_ms": arrival_to_first_token_ms,
+            "arrival_to_done_ms": arrival_to_done_ms,
+            "turn_wall_ms": arrival_to_done_ms,
             "cold_image_ttft_wall_ms": arrival_to_first_token_ms,
-            "cold_image_turn_wall_ms": (
-                round((done_at - image_start) * 1000.0, 3) if image_start is not None else None
-            ),
+            "cold_image_turn_wall_ms": arrival_to_done_ms,
             "decode_ms": round(decode_ms, 3),
             "decode_tok_s": round(decode_tok_s, 2),
+            "pure_decode_tok_s": pure_decode_tok_s,
+            "e2e_wall_output_tok_s": e2e_wall_output_tok_s,
         }
 
     def close(self) -> None:
@@ -2274,8 +2444,21 @@ def build_engine_serve_cmd(
     return cmd
 
 
-def _make_key(case_id: str, salt: int) -> int:
-    digest = hashlib.sha256(f"{case_id}:{salt}".encode("utf-8")).digest()
+def _make_key(
+    case_id: str,
+    salt: int,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+) -> int:
+    ms = _validate_max_slice_nums(max_slice_nums)
+    if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+        dim_prefix = f"{width}x{height}:" if (width is not None and height is not None) else ""
+        key_src = f"{dim_prefix}ms={ms}:{case_id}:{salt}"
+    else:
+        key_src = f"{case_id}:{salt}"
+    digest = hashlib.sha256(key_src.encode("utf-8")).digest()
     return int.from_bytes(digest[:4], "big") & ((1 << 29) - 1)
 
 
@@ -2295,13 +2478,18 @@ def _eval_case_quality(case: TestCaseImage, text: str) -> dict[str, Any]:
 
 
 def run_video_case(client: "EnginePipeClient", model_label: str, video: TestVideo,
-                   max_tokens: int = 128, variant: str = "xmx") -> dict[str, Any]:
+                   max_tokens: int = 128, variant: str = "xmx",
+                   max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> dict[str, Any]:
     """Frame-by-frame I burst vs one native V block: encode ms, frames/s, vision KV tokens, TTFT, decode, recall."""
+    ms = client.require_max_slice_nums_support(max_slice_nums)
     burst_rows = burst_tokens = 0
     burst_ms = 0.0
     for i, path in enumerate(video.frame_rgb_paths):
-        reg = client.register_image(_make_key(f"video-frame-{video.width}x{video.height}", 5000 + i),
-                                    video.width, video.height, path)
+        reg = client.register_image(
+            _make_key(f"video-frame-{video.width}x{video.height}", 5000 + i,
+                      width=video.width, height=video.height, max_slice_nums=ms),
+            video.width, video.height, path, max_slice_nums=ms,
+        )
         burst_rows += reg["rows"]
         burst_tokens += len(client.wrap_vision_ids(reg["ids"], chunk_counts=reg.get("chunk_counts")))
         burst_ms += reg["engine_encode_ms"]
@@ -2368,8 +2556,7 @@ def run_pipe_suite(
     client_factory: Callable[..., EnginePipeClient] | None = None,
 ) -> dict[str, Any]:
     """Run cold/warm encode, 12-stage E2E timing, prefill/decode, and seq4 burst via `b70_engine --serve`."""
-    if not (1 <= int(max_slice_nums) <= 9):
-        raise ValueError(f"max_slice_nums must be in 1..9, got {max_slice_nums}")
+    ms = _validate_max_slice_nums(max_slice_nums)
     results: list[dict[str, Any]] = []
     video_runs: list[dict[str, Any]] = []
     if client_factory is not None:
@@ -2377,8 +2564,11 @@ def run_pipe_suite(
     else:
         client = EnginePipeClient(cmd, env=env, timeout_s=timeout_s, vision_framing=vision_framing)
     try:
+        # Fail closed BEFORE sending ANY I/IS command if max_slice_nums < 9 is unsupported by worker @@CAP!
+        client.require_max_slice_nums_support(ms)
+
         for idx, case in enumerate(cases):
-            key = _make_key(case.case_id, 1000 + idx)
+            key = _make_key(case.case_id, 1000 + idx, width=case.width, height=case.height, max_slice_nums=ms)
             frame_arrival = time.perf_counter()
 
             # Real client-side prep timings (never fabricated)
@@ -2404,7 +2594,7 @@ def run_pipe_suite(
                 with os.fdopen(fd, "wb") as f_rgb:
                     f_rgb.write(rgb_bytes)
                 ipc_tempfile_ms = (time.perf_counter() - t_ipc0) * 1000.0
-                cold = client.register_image(key, case.width, case.height, tmp_rgb_path)
+                cold = client.register_image(key, case.width, case.height, tmp_rgb_path, max_slice_nums=ms)
             finally:
                 try:
                     tmp_rgb_path.unlink(missing_ok=True)
@@ -2418,14 +2608,15 @@ def run_pipe_suite(
             case_prof = parse_b70_prof(client.stderr_since(stderr_off))
             prof_st = case_prof["stage_timers"]
 
-            # Probe cache reuse separately so it cannot contaminate the cold timing.
-            warm = client.register_image(key, case.width, case.height, case.rgb_path)
+            # Probe cache reuse separately with the SAME key & max_slice_nums so it cannot contaminate cold timing.
+            warm = client.register_image(key, case.width, case.height, case.rgb_path, max_slice_nums=ms)
             text = client.decode_tokens(turn["generated_ids"])
             qual = _eval_case_quality(case, text)
 
-            # Sequential N-frame burst (distinct frames with same WxH -> tests #267 geometry reuse + #273 M-RoPE)
+            # Sequential N-frame burst (distinct frames with same WxH & max_slice_nums)
             burst_frames: list[TestCaseImage] = []
             burst_cold_ms: list[float] = []
+            burst_effective_slices: list[int | None] = []
             burst_ids: list[int] = []
             t_burst_enc0 = time.perf_counter()
             try:
@@ -2433,9 +2624,13 @@ def run_pipe_suite(
                     b_case = case if b_idx == 0 else generate_test_image(case.case_id, workdir=workdir, nonce=b_idx + 1, tag="burst")
                     if b_idx > 0:
                         burst_frames.append(b_case)
-                    b_key = _make_key(case.case_id, 2000 + idx * 32 + b_idx)
-                    b_reg = client.register_image(b_key, b_case.width, b_case.height, b_case.rgb_path)
+                    b_key = _make_key(
+                        case.case_id, 2000 + idx * 32 + b_idx,
+                        width=b_case.width, height=b_case.height, max_slice_nums=ms,
+                    )
+                    b_reg = client.register_image(b_key, b_case.width, b_case.height, b_case.rgb_path, max_slice_nums=ms)
                     burst_cold_ms.append(b_reg["engine_encode_ms"])
+                    burst_effective_slices.append(b_reg["effective_slice_count"])
                     burst_ids.extend(client.wrap_vision_ids(b_reg["ids"], chunk_counts=b_reg.get("chunk_counts") or None))
                 burst_enc_wall_ms = (time.perf_counter() - t_burst_enc0) * 1000.0
                 burst_prompt = burst_ids + client.encode_text("\nSummarize all frames.", parse_special=False)
@@ -2460,11 +2655,12 @@ def run_pipe_suite(
                 if post_image_ttft_ms is not None else None
             )
 
-            is_cached = bool(cold["cached"])
+            is_cached: bool = bool(cold["cached"])
             prefill_chunks_ms = prof_st["thinker_prefill_chunks_ms"]
             if prefill_chunks_ms is None and turn.get("prefill_ms") is not None:
                 prefill_chunks_ms = turn["prefill_ms"]
 
+            turn_wall_ms = turn["arrival_to_done_ms"] if not is_cached else None
             stage_timers = StageTimerBreakdown(
                 decode_ms=decode_ms,
                 sha256_client_ms=sha256_client_ms,
@@ -2479,18 +2675,30 @@ def run_pipe_suite(
                 thinker_prefill_chunks_ms=prefill_chunks_ms,
                 arrival_to_fed_ms=turn["arrival_to_fed_ms"] if not is_cached else None,
                 arrival_to_first_token_ms=turn["arrival_to_first_token_ms"] if not is_cached else None,
+                arrival_to_done_ms=turn_wall_ms,
                 thinker_prefill_chunk_list_ms=prof_st["thinker_prefill_chunk_list_ms"],
             ).to_dict()
 
+            eff_chunks = cold["effective_chunks"]
+            eff_slice_count = cold["effective_slice_count"]
             frame_scope = classify_frame_scope(
                 cached=is_cached,
-                max_slice_nums=max_slice_nums,
+                max_slice_nums=ms,
                 adaptive=adaptive,
+                effective_chunks=eff_chunks,
+                effective_slice_count=eff_slice_count,
+            )
+            scope_reason = _scope_qualification_reason(
+                cached=is_cached,
+                max_slice_nums=ms,
+                adaptive=adaptive,
+                effective_chunks=eff_chunks,
+                effective_slice_count=eff_slice_count,
             )
             scope_fps = compute_scope_fps(
                 stage_timers,
                 encode_cold_ms=encode_cold_ms if not is_cached else None,
-                committed_turn_ms=turn["cold_image_turn_wall_ms"] if not is_cached else None,
+                turn_wall_ms=turn_wall_ms,
             )
 
             results.append({
@@ -2503,9 +2711,15 @@ def run_pipe_suite(
                 "height": case.height,
                 "vision_rows": cold["rows"],
                 "chunk_counts": cold.get("chunk_counts", []),
+                "requested_max_slice_nums": ms,
+                "max_slice_nums": ms,
+                "effective_chunks": eff_chunks,
+                "effective_slice_count": eff_slice_count,
+                "warm_effective_chunks": warm["effective_chunks"],
+                "burst_effective_slice_counts": burst_effective_slices,
                 "frame_scope": frame_scope,
+                "scope_qualification_reason": scope_reason,
                 "cached": is_cached,
-                "max_slice_nums": int(max_slice_nums),
                 "adaptive": bool(adaptive),
                 "encode_cold_ms": encode_cold_ms,
                 "encode_warm_ms": warm["engine_encode_ms"],
@@ -2513,9 +2727,12 @@ def run_pipe_suite(
                 "encode_img_per_s": encode_img_per_s,
                 "prefill_ttft_ms": post_image_ttft_ms,
                 "cold_image_ttft_wall_ms": turn["cold_image_ttft_wall_ms"] if not is_cached else None,
-                "cold_image_turn_wall_ms": turn["cold_image_turn_wall_ms"] if not is_cached else None,
+                "cold_image_turn_wall_ms": turn_wall_ms,
+                "turn_wall_ms": turn_wall_ms,
                 "decode_ms": turn["decode_ms"],
                 "decode_tok_s": turn["decode_tok_s"],
+                "pure_decode_tok_s": turn["pure_decode_tok_s"],
+                "e2e_wall_output_tok_s": turn["e2e_wall_output_tok_s"] if not is_cached else None,
                 "total_turn_ms": total_turn_ms,
                 "seq_burst_frames": seq_burst,
                 "seq4_img_per_s": seq4_img_per_s,
@@ -2531,7 +2748,8 @@ def run_pipe_suite(
         if video_frames > 0:
             video = generate_test_video(video_frames, video_size, video_size, workdir=workdir)
             try:
-                video_runs.append(run_video_case(client, model_label, video, max_tokens=max_tokens, variant=variant))
+                video_runs.append(run_video_case(client, model_label, video, max_tokens=max_tokens, variant=variant,
+                                                 max_slice_nums=ms))
             finally:
                 for path in (*video.frame_rgb_paths, video.concat_rgb_path):
                     try:
@@ -2547,6 +2765,7 @@ def run_pipe_suite(
         "arch": client.arch,
         "vision_framing": client.vision_framing or None,
         "variant": variant,
+        "requested_max_slice_nums": ms,
         "capabilities": client.capabilities,
         "ready": client.ready_info,
         "prof_stages": prof,
@@ -2623,6 +2842,51 @@ def _image_to_data_url(case: TestCaseImage) -> str:
     return f"data:{case.mime_type};base64,{b64}"
 
 
+def _build_http_vision_payload(
+    *,
+    model_name: str,
+    data_url: str,
+    detail: str,
+    prompt: str,
+    max_tokens: int,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    explicit_max_slice_nums: bool = False,
+) -> dict[str, Any]:
+    ms = _validate_max_slice_nums(max_slice_nums)
+    payload: dict[str, Any] = {
+        "model": model_name,
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_url, "detail": detail}},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ],
+    }
+    if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS or explicit_max_slice_nums:
+        payload["max_slice_nums"] = ms
+    return payload
+
+
+def _extract_http_cached_tristate(resp: dict[str, Any]) -> bool | None:
+    """Return True/False only when server explicitly reports cache state; else None (unknown)."""
+    raw = resp.get("cached")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(resp.get("cache_status"), str):
+        cs = resp["cache_status"].strip().lower()
+        if cs in ("hit", "cached", "warm"):
+            return True
+        if cs in ("miss", "fresh", "cold"):
+            return False
+    return None
+
+
 def run_http_suite(
     server_url: str,
     model_label: str,
@@ -2636,11 +2900,11 @@ def run_http_suite(
     workdir: Path | None = None,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
     adaptive: bool = False,
+    explicit_max_slice_nums: bool = False,
     http_post_fn: Callable[[str, dict[str, Any], float], tuple[dict[str, Any], float]] | None = None,
 ) -> dict[str, Any]:
     """Benchmark OpenAI `/v1/chat/completions` (native vision, replicas parallel img/s, and helper cache)."""
-    if not (1 <= int(max_slice_nums) <= 9):
-        raise ValueError(f"max_slice_nums must be in 1..9, got {max_slice_nums}")
+    ms = _validate_max_slice_nums(max_slice_nums)
     post_fn = _http_post_json if http_post_fn is None else http_post_fn
     runs: list[dict[str, Any]] = []
     for case in cases:
@@ -2649,31 +2913,49 @@ def run_http_suite(
         _ = hashlib.sha256(data_url.encode("utf-8")).hexdigest()
         sha256_client_ms = (time.perf_counter() - t_hc0) * 1000.0
 
-        payload = {
-            "model": model_name,
-            "temperature": 0.0,
-            "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": data_url, "detail": detail}},
-                        {"type": "text", "text": case.prompt},
-                    ],
-                }
-            ],
-        }
+        payload = _build_http_vision_payload(
+            model_name=model_name,
+            data_url=data_url,
+            detail=detail,
+            prompt=case.prompt,
+            max_tokens=max_tokens,
+            max_slice_nums=ms,
+            explicit_max_slice_nums=explicit_max_slice_nums,
+        )
+        # Fail closed cleanly on HTTP 400+ (never silently swallow or retry with max_slice_nums=9).
         resp, turn_ms = post_fn(server_url, payload, timeout_s)
         msg = ((resp.get("choices") or [{}])[0].get("message") or {})
         text = msg.get("content") or ""
         usage = resp.get("usage") or {}
         comp_tokens = int(usage.get("completion_tokens") or 0)
-        decode_tok_s = round(comp_tokens / (turn_ms / 1000.0), 2) if turn_ms > 0 and comp_tokens > 0 else None
         qual = _eval_case_quality(case, text)
 
-        # Only extract server-reported stage timers if genuinely present; never fabricate unavailable stages.
+        # Separate honest output token throughput: E2E wall vs decode-only (never relabel wall as pure decode!).
+        turn_wall_ms = round(turn_ms, 3) if turn_ms > 0.0 else None
+        e2e_wall_output_tok_s = (
+            round(comp_tokens / (turn_wall_ms / 1000.0), 2)
+            if turn_wall_ms is not None and turn_wall_ms > 0.0 and comp_tokens > 0 else None
+        )
         srv_timers = resp.get("stage_timers") if isinstance(resp.get("stage_timers"), dict) else {}
+        timings = resp.get("timings") if isinstance(resp.get("timings"), dict) else {}
+        srv_decode_ms = (
+            resp.get("decode_ms")
+            if isinstance(resp.get("decode_ms"), (int, float))
+            else (timings.get("predicted_ms") if isinstance(timings.get("predicted_ms"), (int, float)) else None)
+        )
+        pure_decode_tok_s = (
+            round(comp_tokens / (float(srv_decode_ms) / 1000.0), 2)
+            if isinstance(srv_decode_ms, (int, float)) and float(srv_decode_ms) > 0.0 and comp_tokens > 0
+            else None
+        )
+
+        # Only extract server-reported stage timers & slice metadata if genuinely present; never fabricate.
+        eff_chunks, eff_slice_count = _extract_effective_slice_metadata(
+            resp.get("effective_chunks", resp.get("chunk_counts", resp.get("vision_chunks"))),
+            resp.get("effective_slice_count"),
+        )
+        srv_done_ms = srv_timers.get("arrival_to_done_ms")
+        eff_done_ms = srv_done_ms if isinstance(srv_done_ms, (int, float)) and srv_done_ms > 0.0 else turn_wall_ms
         stage_timers = StageTimerBreakdown(
             decode_ms=srv_timers.get("decode_ms"),
             sha256_client_ms=sha256_client_ms,
@@ -2688,11 +2970,32 @@ def run_http_suite(
             thinker_prefill_chunks_ms=srv_timers.get("thinker_prefill_chunks_ms"),
             arrival_to_fed_ms=srv_timers.get("arrival_to_fed_ms"),
             arrival_to_first_token_ms=srv_timers.get("arrival_to_first_token_ms"),
+            arrival_to_done_ms=eff_done_ms,
             thinker_prefill_chunk_list_ms=srv_timers.get("thinker_prefill_chunk_list_ms"),
         ).to_dict()
-        is_cached = bool(resp.get("cached", False))
-        frame_scope = classify_frame_scope(cached=is_cached, max_slice_nums=max_slice_nums, adaptive=adaptive)
-        scope_fps = compute_scope_fps(stage_timers, committed_turn_ms=turn_ms if not is_cached else None)
+
+        # Tri-state cached (True / False / None=unknown — NEVER coerce missing to False!)
+        is_cached: bool | None = _extract_http_cached_tristate(resp)
+        frame_scope = classify_frame_scope(
+            cached=is_cached,
+            max_slice_nums=ms,
+            adaptive=adaptive,
+            effective_chunks=eff_chunks,
+            effective_slice_count=eff_slice_count,
+        )
+        scope_reason = _scope_qualification_reason(
+            cached=is_cached,
+            max_slice_nums=ms,
+            adaptive=adaptive,
+            effective_chunks=eff_chunks,
+            effective_slice_count=eff_slice_count,
+        )
+        srv_encode_ms = resp.get("encode_cold_ms") if isinstance(resp.get("encode_cold_ms"), (int, float)) else None
+        scope_fps = compute_scope_fps(
+            stage_timers,
+            encode_cold_ms=float(srv_encode_ms) if srv_encode_ms is not None and is_cached is not True else None,
+            turn_wall_ms=turn_wall_ms if is_cached is not True else None,
+        )
 
         parallel_img_per_s = None
         if concurrency > 1:
@@ -2712,26 +3015,24 @@ def run_http_suite(
             cold_case = generate_test_image(case.case_id, workdir=workdir, nonce=7, tag="helper")
             try:
                 cold_url = _image_to_data_url(cold_case)
-                p1 = {
-                    "model": model_name,
-                    "temperature": 0.0,
-                    "max_tokens": min(64, max_tokens),
-                    "chat_template_kwargs": {"enable_thinking": False},
-                    "messages": [{"role": "user", "content": [
-                        {"type": "image_url", "image_url": {"url": cold_url, "detail": detail}},
-                        {"type": "text", "text": case.prompt},
-                    ]}],
-                }
-                p2 = {
-                    "model": model_name,
-                    "temperature": 0.0,
-                    "max_tokens": min(64, max_tokens),
-                    "chat_template_kwargs": {"enable_thinking": False},
-                    "messages": [{"role": "user", "content": [
-                        {"type": "image_url", "image_url": {"url": cold_url, "detail": detail}},
-                        {"type": "text", "text": "Confirm the main identifier or button shown in the image."},
-                    ]}],
-                }
+                p1 = _build_http_vision_payload(
+                    model_name=model_name,
+                    data_url=cold_url,
+                    detail=detail,
+                    prompt=case.prompt,
+                    max_tokens=min(64, max_tokens),
+                    max_slice_nums=ms,
+                    explicit_max_slice_nums=explicit_max_slice_nums,
+                )
+                p2 = _build_http_vision_payload(
+                    model_name=model_name,
+                    data_url=cold_url,
+                    detail=detail,
+                    prompt="Confirm the main identifier or button shown in the image.",
+                    max_tokens=min(64, max_tokens),
+                    max_slice_nums=ms,
+                    explicit_max_slice_nums=explicit_max_slice_nums,
+                )
                 _, helper_cold_ms = post_fn(server_url, p1, timeout_s)
                 _, helper_warm_ms = post_fn(server_url, p2, timeout_s)
                 helper_cold_ms = round(helper_cold_ms, 2)
@@ -2750,13 +3051,20 @@ def run_http_suite(
             "resolution_id": case.case_id,
             "width": case.width,
             "height": case.height,
+            "requested_max_slice_nums": ms,
+            "max_slice_nums": ms,
+            "effective_chunks": eff_chunks,
+            "effective_slice_count": eff_slice_count,
             "frame_scope": frame_scope,
+            "scope_qualification_reason": scope_reason,
             "cached": is_cached,
-            "max_slice_nums": int(max_slice_nums),
             "adaptive": bool(adaptive),
+            "turn_wall_ms": turn_wall_ms,
             "total_turn_ms": round(turn_ms, 2),
             "completion_tokens": comp_tokens,
-            "decode_tok_s": decode_tok_s,
+            "decode_tok_s": pure_decode_tok_s,
+            "pure_decode_tok_s": pure_decode_tok_s,
+            "e2e_wall_output_tok_s": e2e_wall_output_tok_s,
             "parallel_img_per_s": parallel_img_per_s,
             "helper_cold_ms": helper_cold_ms,
             "helper_warm_ms": helper_warm_ms,
@@ -2772,6 +3080,7 @@ def run_http_suite(
         "server_url": server_url,
         "concurrency": concurrency,
         "helper_probe": helper_probe,
+        "requested_max_slice_nums": ms,
         "scope_summary": summarize_scope_metrics(runs),
         "runs": runs,
     }
@@ -2780,12 +3089,12 @@ def run_http_suite(
 # --------------------------------------------------------------------------- reporting
 
 def format_markdown_summary(report: dict[str, Any]) -> str:
-    """Render a concise Markdown summary table from a benchmark report (incl. #790 FPS & 12-stage timers)."""
+    """Render a concise Markdown summary table from a benchmark report (incl. #790/#795 FPS & 12-stage timers)."""
     lines = [
         f"## Arcane Vision Benchmark Summary (`{report.get('mode', 'unknown')}`)",
         "",
-        "| Model | Variant | Res | Cold ViT (ms) | Warm ViT (ms) | img/s | Post-image pipe TTFT (ms) | Cold image → first token, wall (ms) | Decode tok/s | Seq4 img/s | Par img/s | OCR / QA | UI Hit |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Model | Variant | Res | Cold ViT (ms) | Warm ViT (ms) | img/s | Post-image pipe TTFT (ms) | Cold image → first token, wall (ms) | Pure Decode tok/s | E2E Wall Output tok/s | Seq4 img/s | Par img/s | OCR / QA | UI Hit |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     def _fmt(v: Any, suffix: str = "") -> str:
         if v is None:
@@ -2813,22 +3122,25 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         qa_str = f"{qa * 100:.0f}%" if isinstance(qa, (int, float)) else "-"
         ui = r.get("ui_hit_rate")
         ui_str = f"{ui * 100:.0f}%" if isinstance(ui, (int, float)) else "-"
+        pure_dec = r.get("pure_decode_tok_s", r.get("decode_tok_s"))
         lines.append(
             f"| {r.get('model_label', '-')} | {r.get('variant', '-')} | {r.get('resolution_id', '-')} | "
             f"{_fmt(r.get('encode_cold_ms'))} | {_fmt(r.get('encode_warm_ms'))} | {_fmt(r.get('encode_img_per_s'))} | "
             f"{_fmt(r.get('prefill_ttft_ms'))} | {_fmt(r.get('cold_image_ttft_wall_ms'))} | "
-            f"{_fmt(r.get('decode_tok_s'))} | {_fmt(r.get('seq4_img_per_s'))} | "
-            f"{_fmt(r.get('parallel_img_per_s'))} | {qa_str} | {ui_str} |"
+            f"{_fmt(pure_dec)} | {_fmt(r.get('e2e_wall_output_tok_s'))} | "
+            f"{_fmt(r.get('seq4_img_per_s'))} | {_fmt(r.get('parallel_img_per_s'))} | {qa_str} | {ui_str} |"
         )
 
-    # #790 Scope FPS Breakdown (strictly separated by frame_scope, never conflating the 3 FPS metrics)
+    # #790/#795 Scope FPS Breakdown (strictly separated by frame_scope, never conflating any of the FPS metrics)
     if runs:
         grouped: dict[str, list[dict[str, Any]]] = {s: [] for s in FRAME_SCOPES}
         for r in runs:
             scope = r.get("frame_scope") or classify_frame_scope(
-                cached=bool(r.get("cached", False)),
-                max_slice_nums=int(r.get("max_slice_nums", MINICPMO_DEFAULT_MAX_SLICE_NUMS)),
+                cached=r.get("cached", None),
+                max_slice_nums=int(r.get("requested_max_slice_nums", r.get("max_slice_nums", MINICPMO_DEFAULT_MAX_SLICE_NUMS))),
                 adaptive=bool(r.get("adaptive", False)),
+                effective_chunks=r.get("effective_chunks"),
+                effective_slice_count=r.get("effective_slice_count"),
             )
             grouped.setdefault(scope, []).append(r)
 
@@ -2836,16 +3148,21 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
             "",
             "### #790 Scope FPS Breakdown (Unconflated)",
             "",
-            "| Scope | Model | Res | Max Slices | ViT-only FPS | Raw-Frame E2E FPS (arrival->@@FED) | Committed Turn/Duplex FPS |",
-            "|---|---|---|---:|---:|---:|---:|",
+            "| Scope | Model | Res | Req / Eff Slices | ViT-GPU FPS | Image-Encode FPS | Raw-Frame E2E FPS (arrival->@@FED) | TTFT FPS (arrival->1st_tok) | Committed Turn FPS (arrival->DONE) |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|",
         ])
         for scope_name in FRAME_SCOPES:
             for r in grouped.get(scope_name, []):
+                req_ms = r.get("requested_max_slice_nums", r.get("max_slice_nums", MINICPMO_DEFAULT_MAX_SLICE_NUMS))
+                eff_sc = r.get("effective_slice_count")
+                slice_col = f"{req_ms} / {'-' if eff_sc is None else eff_sc}"
                 lines.append(
                     f"| `{scope_name}` | {r.get('model_label', '-')} | {r.get('resolution_id', '-')} | "
-                    f"{r.get('max_slice_nums', MINICPMO_DEFAULT_MAX_SLICE_NUMS)} | "
-                    f"{_fmt_fps_denom(r.get('vit_only_fps'), r.get('vit_only_fps_denom'))} | "
+                    f"{slice_col} | "
+                    f"{_fmt_fps_denom(r.get('vit_gpu_fps'), r.get('vit_gpu_fps_denom'))} | "
+                    f"{_fmt_fps_denom(r.get('image_encode_fps'), r.get('image_encode_fps_denom'))} | "
                     f"{_fmt_fps_denom(r.get('raw_frame_e2e_fps'), r.get('raw_frame_e2e_fps_denom'))} | "
+                    f"{_fmt_fps_denom(r.get('ttft_fps'), r.get('ttft_fps_denom'))} | "
                     f"{_fmt_fps_denom(r.get('committed_turn_fps'), r.get('committed_turn_fps_denom'))} |"
                 )
 
@@ -2856,8 +3173,8 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
             "",
             "### E2E Stage-Timer Breakdown (ms)",
             "",
-            "| Model | Res | decode | sha256_cli | sha256_rgb | ipc_tmp | resize_slice_norm | patchify_hwc | idx_up | vit_gpu | d2h_h2d | reg | prefill_chunks | arrival->FED | arrival->1st_tok |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Model | Res | decode | sha256_cli | sha256_rgb | ipc_tmp | resize_slice_norm | patchify_hwc | idx_up | vit_gpu | d2h_h2d | reg | prefill_chunks | arrival->FED | arrival->1st_tok | arrival->DONE |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for r in staged_runs:
             st = r["stage_timers"]
@@ -2869,7 +3186,7 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
                 f"{_fmt_ms(st.get('index_upload_ms'))} | {_fmt_ms(st.get('vit_gpu_ms'))} | "
                 f"{_fmt_ms(st.get('d2h_h2d_handoff_ms'))} | {_fmt_ms(st.get('registration_ms'))} | "
                 f"{_fmt_ms(st.get('thinker_prefill_chunks_ms'))} | {_fmt_ms(st.get('arrival_to_fed_ms'))} | "
-                f"{_fmt_ms(st.get('arrival_to_first_token_ms'))} |"
+                f"{_fmt_ms(st.get('arrival_to_first_token_ms'))} | {_fmt_ms(st.get('arrival_to_done_ms'))} |"
             )
 
     comps = report.get("comparisons") or []
@@ -2983,34 +3300,49 @@ class _InMemoryMiniCpmOPipeTransport:
         "<|vision_end|>": 151653,
     }
 
-    def __init__(self, *, max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> None:
+    def __init__(
+        self,
+        *,
+        max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+        advertise_max_slice_nums: bool = True,
+        emit_chunks: bool = True,
+    ) -> None:
         self.max_slice_nums = max_slice_nums
+        self.advertise_max_slice_nums = advertise_max_slice_nums
+        self.emit_chunks = emit_chunks
+        cap_line = (
+            "@@CAP g2=1 sampling=1 host_cache=0 vision=1 video=1 wide_mask=0 slot_chunk=0 lookup=0"
+            + (" max_slice_nums=1" if advertise_max_slice_nums else "")
+            + "\n"
+        )
         self._out: deque[bytes] = deque([
-            b"@@CAP g2=1 sampling=1 host_cache=0 vision=1 video=1 wide_mask=0 slot_chunk=0 lookup=0\n",
+            cap_line.encode("ascii"),
             b"@@READY arch=qwen35moe ctx=8192 kv=f16 vocab=248168 eos=151645 tp=1 slots=1 mtp=0 tok=1 vision_framing=minicpmo5\n",
         ])
         self.stderr_lines: list[str] = []
         self._seen: set[int] = set()
         self._last_visual = "I"
         self.fed_prompts: list[list[int]] = []
+        self.all_commands: list[str] = []
+        self.img_commands: list[list[str]] = []
         self.closed = False
 
-    def _chunk_counts_for(self, w: int, h: int) -> list[int]:
+    def _chunk_counts_for(self, w: int, h: int, effective_max_slices: int) -> list[int]:
         if (w, h) == (448, 448):
             return [64]
         if (w, h) == (896, 672):
-            n_slices = min(4, self.max_slice_nums)
+            n_slices = min(4, effective_max_slices)
             return [63] * (1 + n_slices)
         if (w, h) == (896, 896):
-            n_slices = min(4, self.max_slice_nums)
+            n_slices = min(4, effective_max_slices)
             return [64] * (1 + n_slices)
         if (w, h) == (1280, 720):
-            n_slices = min(6, self.max_slice_nums)
+            n_slices = min(6, effective_max_slices)
             return [63] * (1 + n_slices)
         if (w, h) == (1920, 1080):
-            n_slices = min(9, self.max_slice_nums)
+            n_slices = min(9, effective_max_slices)
             return [63] * (1 + n_slices)
-        n_slices = 0 if (w * h <= 512 * 512) else min(4, self.max_slice_nums)
+        n_slices = 0 if (w * h <= 512 * 512) else min(4, effective_max_slices)
         return [64] * (1 + n_slices)
 
     def write(self, data: bytes) -> None:
@@ -3018,18 +3350,24 @@ class _InMemoryMiniCpmOPipeTransport:
             line = raw_line.strip()
             if not line:
                 continue
+            self.all_commands.append(line)
             parts = line.split()
             cmd = parts[0]
             if cmd == "Q":
                 self._out.append(b"@@BYE\n")
-            elif cmd == "I":
+            elif cmd in ("I", "IS"):
+                self.img_commands.append(parts)
                 key, w, h, path = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
+                wire_ms = self.max_slice_nums
+                for tok in parts[5:]:
+                    if tok.startswith("max_slices="):
+                        wire_ms = int(tok[len("max_slices="):])
                 raw = Path(path).read_bytes()
                 if len(raw) != w * h * 3:
                     raise AssertionError(f"bad rgb size {len(raw)} != {w * h * 3}")
                 cached = key in self._seen
                 self._seen.add(key)
-                chunks = self._chunk_counts_for(w, h)
+                chunks = self._chunk_counts_for(w, h, wire_ms)
                 rows = sum(chunks)
                 n_chunks = len(chunks)
                 if not cached:
@@ -3048,10 +3386,10 @@ class _InMemoryMiniCpmOPipeTransport:
                         f"[B70_PROF:minicpmo_vision] registration bytes={rows * 2048 * 4} cpu_us={reg_us:.3f}",
                     ])
                 sec = 0.001 if cached else round(0.022 * n_chunks, 4)
-                chunks_s = ",".join(str(c) for c in chunks)
+                chunks_tail = (" chunks=" + ",".join(str(c) for c in chunks)) if self.emit_chunks else ""
                 self._last_visual = "I"
                 self._out.append(
-                    f"@@IMG {key} {rows} 160000 {sec:.4f}{' cached' if cached else ''} chunks={chunks_s}\n".encode("ascii")
+                    f"@@IMG {key} {rows} 160000 {sec:.4f}{' cached' if cached else ''}{chunks_tail}\n".encode("ascii")
                 )
             elif cmd == "V":
                 key, n, w, h, path = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]), parts[5]
@@ -3115,7 +3453,13 @@ class _InMemoryMiniCpmOPipeTransport:
         self.closed = True
 
 
-def _make_in_memory_http_post() -> Callable[[str, dict[str, Any], float], tuple[dict[str, Any], float]]:
+def _make_in_memory_http_post(
+    *,
+    captured_payloads: list[dict[str, Any]] | None = None,
+    reject_http_400_on_lt_9: bool = False,
+    expose_cache_and_slices: bool = False,
+    expose_decode_ms: float | None = None,
+) -> Callable[[str, dict[str, Any], float], tuple[dict[str, Any], float]]:
     """Zero-socket in-memory HTTP `/v1/chat/completions` fake for `--self-test`."""
     seen_hashes: set[str] = set()
     lock = threading.Lock()
@@ -3126,17 +3470,30 @@ def _make_in_memory_http_post() -> Callable[[str, dict[str, Any], float], tuple[
     )
 
     def _post(url: str, payload: dict[str, Any], timeout_s: float = 180.0) -> tuple[dict[str, Any], float]:
+        if captured_payloads is not None:
+            with lock:
+                captured_payloads.append(dict(payload))
+        req_ms = payload.get("max_slice_nums", MINICPMO_DEFAULT_MAX_SLICE_NUMS)
+        if reject_http_400_on_lt_9 and req_ms < MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+            raise RuntimeError(
+                'HTTP 400 from /v1/chat/completions: {"error":{"code":"unsupported_input","message":"max_slice_nums=1 required"}}'
+            )
         parts = payload["messages"][0]["content"]
         img_url = next(p["image_url"]["url"] for p in parts if p.get("type") == "image_url")
-        h = hashlib.sha256(img_url.encode("utf-8")).hexdigest()
+        h = hashlib.sha256(f"ms={req_ms}:{img_url}".encode("utf-8")).hexdigest()
         with lock:
             is_cold = h not in seen_hashes
             seen_hashes.add(h)
         elapsed_ms = 18.5 if is_cold else 2.2
-        resp = {
+        resp: dict[str, Any] = {
             "choices": [{"message": {"content": out_text}}],
             "usage": {"prompt_tokens": 128, "completion_tokens": 24, "total_tokens": 152},
         }
+        if expose_cache_and_slices:
+            resp["cached"] = not is_cold
+            resp["effective_chunks"] = [63] * (1 + min(4, int(req_ms)))
+        if expose_decode_ms is not None:
+            resp["decode_ms"] = expose_decode_ms
         return resp, elapsed_ms
 
     return _post
@@ -3271,7 +3628,7 @@ def run_self_test(workdir: Path | None = None) -> int:
                    and p_896.count(248003) == 4 and p_896.count(248004) == 4,
                    "vis_896 must have 1 <image>...</image> and 4 <slice>...</slice> blocks")
 
-            # Verify all 13 E2E stage timers populated and reconciled on every MiniCPM-o run
+            # Verify all 14 E2E stage timers populated and reconciled on every MiniCPM-o run
             for r in pipe_res["runs"]:
                 st = r["stage_timers"]
                 for k in STAGE_TIMER_KEYS:
@@ -3280,17 +3637,87 @@ def run_self_test(workdir: Path | None = None) -> int:
                 _check(isinstance(st["thinker_prefill_chunk_list_ms"], list)
                        and len(st["thinker_prefill_chunk_list_ms"]) == 2,
                        f"missing per-chunk prefill list on {r['resolution_id']}")
-                _check(st["arrival_to_first_token_ms"] >= st["arrival_to_fed_ms"] > 0.0,
-                       f"wall reconciliation failed on {r['resolution_id']}: {st['arrival_to_first_token_ms']} vs {st['arrival_to_fed_ms']}")
+                _check(st["arrival_to_done_ms"] >= st["arrival_to_first_token_ms"] >= st["arrival_to_fed_ms"] > 0.0,
+                       f"wall reconciliation failed on {r['resolution_id']}: {st}")
                 _check(r["encode_warm_cached"] is True, f"warm cache probe failed on {r['resolution_id']}")
                 _check(r["frame_scope"] == "fresh_full_detail" and r["cached"] is False,
                        f"unexpected scope on {r['resolution_id']}")
-                _check(r["vit_only_fps"] is not None and r["vit_only_fps_denom"] == "vit_gpu_ms",
-                       f"bad vit_only_fps on {r['resolution_id']}")
+                _check(r["requested_max_slice_nums"] == 9 and r["effective_chunks"] == r["chunk_counts"]
+                       and r["effective_slice_count"] == max(0, len(r["chunk_counts"]) - 1),
+                       f"effective slice metadata mismatch on {r['resolution_id']}")
+                _check(r["vit_gpu_fps"] is not None and r["vit_gpu_fps_denom"] == "vit_gpu_ms",
+                       f"bad vit_gpu_fps on {r['resolution_id']}")
+                _check(r["image_encode_fps"] is not None and r["image_encode_fps_denom"] == "encode_cold_ms",
+                       f"bad image_encode_fps on {r['resolution_id']}")
                 _check(r["raw_frame_e2e_fps"] is not None and r["raw_frame_e2e_fps_denom"] == "arrival_to_fed_ms",
                        f"bad raw_frame_e2e_fps on {r['resolution_id']}")
-                _check(r["committed_turn_fps"] is not None and r["committed_turn_fps_denom"] == "arrival_to_first_token_ms",
+                _check(r["ttft_fps"] is not None and r["ttft_fps_denom"] == "arrival_to_first_token_ms",
+                       f"bad ttft_fps on {r['resolution_id']}")
+                _check(r["committed_turn_fps"] is not None and r["committed_turn_fps_denom"] == "arrival_to_done_ms",
                        f"bad committed_turn_fps on {r['resolution_id']}")
+                _check(r["pure_decode_tok_s"] is not None and r["e2e_wall_output_tok_s"] is not None,
+                       f"missing output tok/s split on {r['resolution_id']}")
+
+            # 4b. Issue #795: exact pipe command capture for max_slice_nums in {1, 4, 9} across cold/warm/burst/adaptive
+            vis896_case = [c for c in mc_cases if c.case_id == "vis_896"]
+            pipe_keys_by_ms: dict[int, int] = {}
+            for ms_val, is_adapt, expected_scope in ((1, False, "reduced_slice"), (4, False, "reduced_slice"), (9, False, "fresh_full_detail"), (4, True, "adaptive")):
+                cap_tr: list[_InMemoryMiniCpmOPipeTransport] = []
+
+                def _ms_factory(cmd: list[str], *, env: Any = None, timeout_s: float = 180.0,
+                                vision_framing: str = "") -> EnginePipeClient:
+                    tr = _InMemoryMiniCpmOPipeTransport(max_slice_nums=9, advertise_max_slice_nums=True)
+                    cap_tr.append(tr)
+                    return EnginePipeClient(cmd, env=env, timeout_s=timeout_s,
+                                            vision_framing="minicpmo5", transport=tr)
+
+                ms_res = run_pipe_suite(
+                    ["in-memory-minicpmo5"], f"MiniCPM-o ms={ms_val}", vis896_case,
+                    workdir=tmp_dir, seq_burst=2, vision_framing="minicpmo5",
+                    max_slice_nums=ms_val, adaptive=is_adapt, client_factory=_ms_factory,
+                )
+                tr_ms = cap_tr[0]
+                run0 = ms_res["runs"][0]
+                _check(len(tr_ms.img_commands) == 4, f"expected 4 I cmds (cold+warm+2 burst), got {len(tr_ms.img_commands)}")
+                if ms_val == 9:
+                    _check(all(len(c) == 5 for c in tr_ms.img_commands),
+                           f"max_slice_nums=9 must emit legacy 5-field I cmds: {tr_ms.img_commands}")
+                else:
+                    _check(all(len(c) == 6 and c[5] == f"max_slices={ms_val}" for c in tr_ms.img_commands),
+                           f"max_slice_nums={ms_val} must emit max_slices={ms_val} on cold/warm/burst: {tr_ms.img_commands}")
+                _check(run0["requested_max_slice_nums"] == ms_val, f"bad requested_max_slice_nums: {run0}")
+                _check(run0["effective_slice_count"] == min(4, ms_val),
+                       f"bad effective_slice_count for vis_896 ms={ms_val}: {run0['effective_slice_count']}")
+                _check(run0["frame_scope"] == expected_scope, f"bad scope for ms={ms_val} adapt={is_adapt}: {run0['frame_scope']}")
+                if not is_adapt:
+                    pipe_keys_by_ms[ms_val] = int(tr_ms.img_commands[0][1])
+            _check(len(set(pipe_keys_by_ms.values())) == 3,
+                   f"cache keys for max_slice_nums in {{1,4,9}} must be distinct: {pipe_keys_by_ms}")
+
+            # 4c. Issue #795: unsupported @@CAP (no max_slice_nums=1) with max_slice_nums < 9 -> fail closed with 0 commands sent!
+            incap_tr: list[_InMemoryMiniCpmOPipeTransport] = []
+
+            def _incap_factory(cmd: list[str], *, env: Any = None, timeout_s: float = 180.0,
+                               vision_framing: str = "") -> EnginePipeClient:
+                tr = _InMemoryMiniCpmOPipeTransport(advertise_max_slice_nums=False)
+                incap_tr.append(tr)
+                return EnginePipeClient(cmd, env=env, timeout_s=timeout_s,
+                                        vision_framing="minicpmo5", transport=tr)
+
+            incap_failed = False
+            try:
+                run_pipe_suite(
+                    ["in-memory-incap"], "Incapable-Worker", vis896_case,
+                    workdir=tmp_dir, seq_burst=1, vision_framing="minicpmo5",
+                    max_slice_nums=4, client_factory=_incap_factory,
+                )
+            except RuntimeError:
+                incap_failed = True
+            _check(incap_failed, "incapable worker must fail closed when max_slice_nums < 9")
+            _check(len(incap_tr[0].img_commands) == 0,
+                   f"incapable worker must receive 0 I/IS commands, got {incap_tr[0].img_commands}")
+            _check(all(cmd == "Q" for cmd in incap_tr[0].all_commands),
+                   f"incapable worker must receive 0 non-Q commands, got {incap_tr[0].all_commands}")
 
             # Native V video check
             video_run = pipe_res["video_runs"][0]
@@ -3323,16 +3750,36 @@ def run_self_test(workdir: Path | None = None) -> int:
             _check(pst["decode_ms"] is None and pst["ipc_tempfile_ms"] is None,
                    "unobserved stages must stay None (never fabricated)")
 
-            # 6. #790 scope contamination rejection checks
+            # 6. Issue #790/#795 scope contamination + tri-state cached + 4-way FPS separation checks
+            fps_both = compute_scope_fps(
+                {"vit_gpu_ms": 20.0, "arrival_to_fed_ms": 100.0, "arrival_to_first_token_ms": 200.0, "arrival_to_done_ms": 1000.0},
+                encode_cold_ms=25.0,
+            )
+            _check(fps_both["vit_gpu_fps"] == 50.0 and fps_both["image_encode_fps"] == 40.0, f"bad vit/encode fps: {fps_both}")
+            _check(fps_both["raw_frame_e2e_fps"] == 10.0, f"bad raw_frame_e2e_fps: {fps_both}")
+            _check(fps_both["ttft_fps"] == 5.0 and fps_both["committed_turn_fps"] == 1.0,
+                   f"200ms TTFT vs 1000ms committed turn must yield ttft_fps=5.0, committed_turn_fps=1.0: {fps_both}")
+            fps_ttft_only = compute_scope_fps({"arrival_to_first_token_ms": 200.0}, encode_cold_ms=25.0)
+            _check(fps_ttft_only["ttft_fps"] == 5.0 and fps_ttft_only["committed_turn_fps"] is None,
+                   f"committed_turn_fps must be None when only TTFT exists: {fps_ttft_only}")
+            _check(fps_ttft_only["vit_gpu_fps"] is None and fps_ttft_only["image_encode_fps"] == 40.0,
+                   f"vit_gpu_fps must never relabel image_encode_fps: {fps_ttft_only}")
+            fps_null = compute_scope_fps({})
+            _check(all(fps_null[k] is None for k in ("vit_gpu_fps", "image_encode_fps", "raw_frame_e2e_fps", "ttft_fps", "committed_turn_fps")),
+                   f"null timers must produce None across all 5 FPS fields: {fps_null}")
+
             validate_no_scope_mixing(pipe_res["runs"], required_scope="fresh_full_detail")
             _check(True, "fresh_full_detail runs passed validate_no_scope_mixing")
             base_fresh = dict(pipe_res["runs"][0])
             for bad_label, overrides in (
                 ("cached", {"cached": True, "frame_scope": "cached"}),
-                ("reduced_slice", {"max_slice_nums": 4, "frame_scope": "reduced_slice"}),
+                ("unknown_cached_none", {"cached": None, "frame_scope": "unqualified"}),
+                ("unknown_cached_claiming_fresh", {"cached": None, "frame_scope": "fresh_full_detail"}),
+                ("missing_slice_evidence_claiming_fresh", {"effective_chunks": None, "effective_slice_count": None, "frame_scope": "fresh_full_detail"}),
+                ("reduced_slice", {"requested_max_slice_nums": 4, "max_slice_nums": 4, "frame_scope": "reduced_slice"}),
                 ("adaptive", {"adaptive": True, "frame_scope": "adaptive"}),
                 ("mislabeled_cached", {"cached": True, "frame_scope": "fresh_full_detail"}),
-                ("mislabeled_reduced", {"max_slice_nums": 4, "frame_scope": "fresh_full_detail"}),
+                ("mislabeled_reduced", {"requested_max_slice_nums": 4, "max_slice_nums": 4, "frame_scope": "fresh_full_detail"}),
             ):
                 bad_run = {**base_fresh, **overrides}
                 raised = False
@@ -3345,15 +3792,18 @@ def run_self_test(workdir: Path | None = None) -> int:
             mixed_runs = [
                 base_fresh,
                 {**base_fresh, "cached": True, "frame_scope": "cached"},
-                {**base_fresh, "max_slice_nums": 4, "frame_scope": "reduced_slice"},
+                {**base_fresh, "requested_max_slice_nums": 4, "max_slice_nums": 4, "frame_scope": "reduced_slice"},
                 {**base_fresh, "adaptive": True, "frame_scope": "adaptive"},
+                {**base_fresh, "cached": None, "frame_scope": "unqualified"},
             ]
             mixed_summary = summarize_scope_metrics(mixed_runs, require_fresh_full_detail=False)
-            _check(mixed_summary["contaminated"] is True, "mixed summary must flag contaminated=True")
+            _check(mixed_summary["contaminated"] is True and mixed_summary["unqualified_count"] == 1,
+                   f"mixed summary must flag contaminated=True and unqualified_count=1: {mixed_summary}")
             _check(mixed_summary["buckets"]["fresh_full_detail"]["run_count"] == 1
                    and mixed_summary["buckets"]["cached"]["run_count"] == 1
                    and mixed_summary["buckets"]["reduced_slice"]["run_count"] == 1
-                   and mixed_summary["buckets"]["adaptive"]["run_count"] == 1,
+                   and mixed_summary["buckets"]["adaptive"]["run_count"] == 1
+                   and mixed_summary["buckets"]["unqualified"]["run_count"] == 1,
                    f"buckets did not partition cleanly: {mixed_summary}")
             strict_raised = False
             try:
@@ -3362,7 +3812,7 @@ def run_self_test(workdir: Path | None = None) -> int:
                 strict_raised = True
             _check(strict_raised, "summarize_scope_metrics(require_fresh_full_detail=True) must raise ValueError on mixed runs")
 
-            # 7. In-memory fake HTTP transport (ZERO sockets!)
+            # 7. In-memory fake HTTP transport (ZERO sockets!) — tri-state cached, max_slice_nums payload capture, HTTP 400 fail-closed
             http_res = run_http_suite(
                 "http://in-memory.invalid:8000", "Mock-HTTP-Helper", legacy_cases,
                 concurrency=2, helper_probe=True, workdir=tmp_dir,
@@ -3371,8 +3821,41 @@ def run_self_test(workdir: Path | None = None) -> int:
             _check(len(http_res["runs"]) == 3, f"expected 3 HTTP runs, got {len(http_res['runs'])}")
             _check(all(r["helper_cache_speedup"] is not None and r["helper_cache_speedup"] > 2.0 for r in http_res["runs"]),
                    "HTTP helper cache speedup failed")
-            _check(all(r["stage_timers"]["vit_gpu_ms"] is None for r in http_res["runs"]),
-                   "HTTP mode must leave unexposed vit_gpu_ms as None")
+            _check(all(r["cached"] is None and r["frame_scope"] == "unqualified" for r in http_res["runs"]),
+                   "HTTP response lacking cache status MUST yield cached=None & frame_scope='unqualified'")
+            _check(all(r["stage_timers"]["vit_gpu_ms"] is None and r["vit_gpu_fps"] is None for r in http_res["runs"]),
+                   "HTTP mode must leave unexposed vit_gpu_ms/vit_gpu_fps as None")
+            _check(all(r["pure_decode_tok_s"] is None and r["e2e_wall_output_tok_s"] is not None for r in http_res["runs"]),
+                   "HTTP mode without decode_ms must leave pure_decode_tok_s=None while reporting e2e_wall_output_tok_s")
+
+            # HTTP payload capture for max_slice_nums in {1, 4, 9} + HTTP 400 fail-closed
+            for ms_val in (1, 4, 9):
+                seen_payloads: list[dict[str, Any]] = []
+                res_http_ms = run_http_suite(
+                    "http://in-memory.invalid:8000", f"Mock-HTTP-ms{ms_val}", legacy_cases[:1],
+                    concurrency=2, helper_probe=True, workdir=tmp_dir,
+                    max_slice_nums=ms_val, explicit_max_slice_nums=(ms_val == 9),
+                    http_post_fn=_make_in_memory_http_post(
+                        captured_payloads=seen_payloads, expose_cache_and_slices=True, expose_decode_ms=4.0,
+                    ),
+                )
+                _check(len(seen_payloads) == 7, f"expected 1+4+2=7 HTTP payloads, got {len(seen_payloads)}")
+                _check(all(p.get("max_slice_nums") == ms_val for p in seen_payloads),
+                       f"all HTTP payloads must carry max_slice_nums={ms_val}")
+                r0 = res_http_ms["runs"][0]
+                _check(r0["pure_decode_tok_s"] == 6000.0 and r0["e2e_wall_output_tok_s"] < r0["pure_decode_tok_s"],
+                       f"expected distinct pure_decode_tok_s vs e2e_wall_output_tok_s: {r0}")
+
+            http400_failed = False
+            try:
+                run_http_suite(
+                    "http://in-memory.invalid:8000", "Mock-HTTP-400", legacy_cases[:1],
+                    workdir=tmp_dir, max_slice_nums=4,
+                    http_post_fn=_make_in_memory_http_post(reject_http_400_on_lt_9=True),
+                )
+            except RuntimeError as exc:
+                http400_failed = "HTTP 400" in str(exc)
+            _check(http400_failed, "HTTP 400 on max_slice_nums < 9 must fail closed without fallback")
 
             # 8. Markdown summary rendering check
             report = {
@@ -3386,9 +3869,13 @@ def run_self_test(workdir: Path | None = None) -> int:
             }
             md = format_markdown_summary(report)
             _check("#790 Scope FPS Breakdown" in md, "Markdown missing #790 Scope FPS Breakdown")
-            _check("ViT-only FPS" in md and "Raw-Frame E2E FPS" in md and "Committed Turn/Duplex FPS" in md,
-                   "Markdown missing unconflated #790 FPS columns")
-            _check("E2E Stage-Timer Breakdown" in md and "resize_slice_norm" in md and "arrival->FED" in md,
+            _check("ViT-GPU FPS" in md and "Image-Encode FPS" in md and "Raw-Frame E2E FPS" in md
+                   and "TTFT FPS" in md and "Committed Turn FPS" in md,
+                   "Markdown missing unconflated #790/#795 FPS columns")
+            _check("Pure Decode tok/s" in md and "E2E Wall Output tok/s" in md,
+                   "Markdown missing separated output tok/s columns")
+            _check("E2E Stage-Timer Breakdown" in md and "resize_slice_norm" in md
+                   and "arrival->FED" in md and "arrival->DONE" in md,
                    "Markdown missing E2E Stage-Timer Breakdown table")
             _check("MiniCPM-o 5.5 (In-Memory)" in md and "Mock-HTTP-Helper" in md and "Native V Video" in md,
                    "Markdown missing suite labels")
@@ -3429,7 +3916,10 @@ def run_dry_run(
         cases = generate_fixture_test_suite(fixture_preset, cases=selected_cases, workdir=workdir)
     else:
         cases = generate_test_suite(workdir=workdir, cases=selected_cases)
-    frame_scope = classify_frame_scope(cached=False, max_slice_nums=max_slice_nums, adaptive=adaptive)
+    frame_scope = (
+        "adaptive" if adaptive
+        else ("reduced_slice" if int(max_slice_nums) < MINICPMO_DEFAULT_MAX_SLICE_NUMS else "fresh_full_detail")
+    )
     plan = []
     for name in presets:
         cfg = MODEL_PRESETS[name]
@@ -3491,6 +3981,12 @@ def _parse_max_slice_nums(raw: str) -> int:
     return val
 
 
+class _MaxSliceNumsAction(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any, option_string: str | None = None) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "max_slice_nums_explicit", True)
+
+
 def _resolve_selected_cases(args: argparse.Namespace, presets: list[str]) -> tuple[str, ...]:
     if args.suite == "minicpmo":
         return MINICPMO_RESOLUTION_CASES
@@ -3524,8 +4020,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--ctx", type=int, default=8192)
     ap.add_argument("--engine-mode", choices=("lossless", "balanced", "speed"), default=None,
                     help="override preset engine mode (defaults to preset mode or lossless)")
-    ap.add_argument("--max-slice-nums", type=_parse_max_slice_nums, default=MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    ap.add_argument("--max-slice-nums", type=_parse_max_slice_nums, action=_MaxSliceNumsAction,
+                    default=MINICPMO_DEFAULT_MAX_SLICE_NUMS,
                     help="MiniCPM-o 5.5 max slice count (1..9; strict default 9 full-detail)")
+    ap.set_defaults(max_slice_nums_explicit=False)
     ap.add_argument("--adaptive", action="store_true",
                     help="mark run as #790 adaptive scope (never mixed into fresh_full_detail summary)")
     ap.add_argument("--label", default="", help="display label for custom model")
@@ -3657,6 +4155,7 @@ def main(argv: list[str] | None = None) -> int:
             max_tokens=args.max_tokens, concurrency=args.concurrency,
             helper_probe=args.helper_probe, timeout_s=args.timeout, workdir=args.workdir,
             max_slice_nums=args.max_slice_nums, adaptive=args.adaptive,
+            explicit_max_slice_nums=bool(getattr(args, "max_slice_nums_explicit", False)),
         )
         suites.append(res)
         all_runs.extend(res["runs"])
