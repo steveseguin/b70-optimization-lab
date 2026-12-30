@@ -1619,6 +1619,223 @@ class WideMaskAndChunkTest(unittest.TestCase):
         self.assertEqual({p + n + f for p, n, f in rows[:-1]}, {4999})
         self.assertEqual(rows[-1][2], 0)
 
+    def test_wide_cone_cancel_slot_reuse_isolation(self):
+        """#677: canceled causal-cone prefill isolates recycled slot without resetting healthy sibling slots."""
+
+        class ConeNativeWorker:
+            """Deterministic fake worker mirroring DeepSeek41Graph per-slot cone_dirty/LCP/WR/WC/WN state."""
+
+            def __init__(self, *, slots=2, ctx=4096, wide_cache=True, legacy_throw_on_dirty_wr_miss=False,
+                         cached_prefixes=None, lcp_target=0):
+                self.slots = slots
+                self.ctx = ctx
+                self.arch = "deepseek41"
+                self.card_spec = "0"
+                self.mtp = 0
+                self.dflash = ""
+                self.dflash_spec = 0
+                self.wide_mtp = False
+                self.ready = True
+                self.broken = False
+                self._sampling_active = False
+                self._json_active = False
+                self.capabilities = {
+                    "wide_mask": "1",
+                    "slot_chunk": "1",
+                    "wide_cone": "1",
+                    "wide_cache": "1" if wide_cache else "0",
+                }
+                self.legacy_throw_on_dirty_wr_miss = legacy_throw_on_dirty_wr_miss
+                self.cached_prefixes = dict(cached_prefixes or {})
+                self.lcp_target = lcp_target
+                self.slot_pos = [0] * slots
+                self.slot_dirty = [False] * slots
+                self.slot_cone_end = [0] * slots
+                self.slot_hist = [[] for _ in range(slots)]
+                self.resets = 0
+                self.commands = []
+                self.on_wc = None
+
+            def reset(self):
+                self.resets += 1
+                self.commands.append(("R",))
+                for s in range(self.slots):
+                    self._reset_slot(s)
+
+            def _reset_slot(self, slot):
+                self.slot_pos[slot] = 0
+                self.slot_dirty[slot] = False
+                self.slot_cone_end[slot] = 0
+                self.slot_hist[slot] = []
+
+            def _next_token(self, slot):
+                # Deterministic function of the slot's full committed history (detects any stale leakage).
+                h = self.slot_hist[slot]
+                return (h[-1] + 1 + (len(h) * 3)) % 100000
+
+            def wide_restore_prefix(self, slot, tokens, lcp_hint=0):
+                self.commands.append(("WR", slot, len(tokens), lcp_hint))
+                best = None
+                for key in self.cached_prefixes:
+                    if len(key) < len(tokens) and tuple(tokens[:len(key)]) == key:
+                        if best is None or len(key) > len(best):
+                            best = key
+                if best is not None:
+                    self._reset_slot(slot)
+                    self.slot_hist[slot] = list(best)
+                    self.slot_pos[slot] = len(best)
+                    return len(best), 0
+                if self.slot_dirty[slot]:
+                    if self.legacy_throw_on_dirty_wr_miss:
+                        raise RuntimeError(f"DeepSeek41: slot {slot} has incomplete cone rings on WR miss")
+                    self._reset_slot(slot)
+                target = self.lcp_target if self.lcp_target < len(tokens) else 0
+                return 0, target
+
+            def wide_chunk_step(self, slot, pos0, tokens, need, future_tokens=0):
+                self.commands.append(("WC", slot, pos0, len(tokens), bool(need), future_tokens))
+                if pos0 != 0 and pos0 != self.slot_pos[slot]:
+                    raise RuntimeError(f"non-contiguous WC on slot {slot}: pos0={pos0} != {self.slot_pos[slot]}")
+                if pos0 != 0 and self.slot_dirty[slot] and future_tokens == 0 and pos0 + len(tokens) < self.slot_cone_end[slot]:
+                    raise RuntimeError(f"unsafe dirty cone continuation on slot {slot}")
+                if pos0 == 0:
+                    self._reset_slot(slot)
+                self.slot_hist[slot].extend(tokens)
+                self.slot_pos[slot] += len(tokens)
+                if future_tokens > 0:
+                    self.slot_dirty[slot] = True
+                    self.slot_cone_end[slot] = max(self.slot_cone_end[slot], pos0 + len(tokens) + future_tokens)
+                else:
+                    self.slot_dirty[slot] = False
+                    self.slot_cone_end[slot] = 0
+                if self.on_wc is not None:
+                    self.on_wc(slot, pos0, tokens, future_tokens)
+                return self._next_token(slot) if need else -1
+
+            def wide_step_masked(self, entries):
+                self.commands.append(("WN", list(entries)))
+                out = []
+                for slot, pos, tok, need in entries:
+                    if pos != 0 and self.slot_dirty[slot]:
+                        raise RuntimeError(f"DeepSeek41: slot {slot} needs its final WC (future_tokens 0) before a decode")
+                    if pos == 0:
+                        self._reset_slot(slot)
+                    elif pos != self.slot_pos[slot]:
+                        raise RuntimeError(f"non-contiguous WN on slot {slot}: {pos} != {self.slot_pos[slot]}")
+                    self.slot_hist[slot].append(tok)
+                    self.slot_pos[slot] += 1
+                    out.append(self._next_token(slot) if need else -1)
+                return out
+
+            def close(self):
+                pass
+
+        def drain_req(req):
+            toks, prefills = [], []
+            while True:
+                kind, payload = req.out_queue.get(timeout=5)
+                if kind == "prefill":
+                    prefills.append(payload)
+                elif kind == "tok":
+                    toks.append(payload)
+                elif kind == "done":
+                    return toks, payload[0], prefills
+                else:
+                    raise payload
+
+        def clean_expected(prompt, max_tokens=2, *, wide_cache=True, cached_prefixes=None):
+            w = ConeNativeWorker(slots=2, wide_cache=wide_cache, cached_prefixes=cached_prefixes)
+            s = self.scheduler(w, {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_BURST_COALESCE_MS": "0"})
+            toks, reason, _ = drain_req(s.submit(prompt, max_tokens, []))
+            return toks, reason
+
+        sibling_prompt = [50]
+        expected_sib_toks, expected_sib_reason = clean_expected(sibling_prompt, max_tokens=6)
+
+        cancel_prompt = list(range(1000, 1900))
+        fresh_cold = list(range(5000, 5600))
+        cached_pfx = tuple(range(7000, 7512))
+        fresh_hit = list(cached_pfx) + list(range(8000, 8150))
+        fresh_one_tok = [4242]
+        followup_prompt = list(range(9000, 9300))
+
+        scenarios = [
+            ("wr_miss_modern", True, False, None, fresh_cold, 0, 0),
+            ("wr_hit_modern", True, False, {cached_pfx: True}, fresh_hit, 512, 0),
+            ("one_token_fresh", True, False, None, fresh_one_tok, 0, 0),
+            ("cache_disabled", False, False, None, fresh_cold, 0, 0),
+            ("legacy_pre_b9cb55b_wr_miss", True, True, None, fresh_cold, 0, 512),
+        ]
+
+        for label, wide_cache, legacy_throw, cached, reuse_prompt, expected_restored, lcp_target in scenarios:
+            with self.subTest(scenario=label):
+                exp_reuse_toks, exp_reuse_reason = clean_expected(
+                    reuse_prompt, max_tokens=2, wide_cache=wide_cache, cached_prefixes=cached
+                )
+                exp_follow_toks, exp_follow_reason = clean_expected(
+                    followup_prompt, max_tokens=2, wide_cache=wide_cache, cached_prefixes=cached
+                )
+                worker = ConeNativeWorker(
+                    slots=2, wide_cache=wide_cache,
+                    legacy_throw_on_dirty_wr_miss=legacy_throw,
+                    cached_prefixes=cached, lcp_target=lcp_target,
+                )
+                sched = self.scheduler(
+                    worker,
+                    {"B70_WIDE_PREFILL_CHUNK": "256", "B70_WIDE_BURST_COALESCE_MS": "0",
+                     "B70_WIDE_SLOT_PACKING": "1"},
+                )
+                cancel_ev = threading.Event()
+                dirty_seen = threading.Event()
+                reuse_gate = threading.Event()
+
+                def on_wc(slot, pos0, _tokens, future_tokens):
+                    if slot == 0 and pos0 == 0 and future_tokens > 0 and not cancel_ev.is_set():
+                        # Cancel request A immediately after its first cone chunk marks slot 0 dirty.
+                        cancel_ev.set()
+                        dirty_seen.set()
+                        reuse_gate.wait(timeout=5)
+
+                worker.on_wc = on_wc
+                with sched._cond:
+                    req_a = sched.submit(cancel_prompt, 2, [], cancel_event=cancel_ev)
+                    req_sib = sched.submit(sibling_prompt, 6, [])
+                self.assertTrue(dirty_seen.wait(timeout=5), f"{label}: request A never reached dirty cone chunk")
+                self.assertTrue(worker.slot_dirty[0])
+                # Queue fresh replacement request into recycled slot 0 while healthy sibling decodes on slot 1.
+                req_c = sched.submit(reuse_prompt, 2, [])
+                reuse_gate.set()
+
+                with self.assertRaises(concurrent.futures.CancelledError):
+                    drain_req(req_a)
+                sib_toks, sib_reason, _ = drain_req(req_sib)
+                c_toks, c_reason, c_prefills = drain_req(req_c)
+
+                self.assertEqual((sib_toks, sib_reason), (expected_sib_toks, expected_sib_reason))
+                self.assertEqual((c_toks, c_reason), (exp_reuse_toks, exp_reuse_reason))
+                if wide_cache and len(reuse_prompt) >= 2:
+                    self.assertEqual(c_prefills, [expected_restored])
+                self.assertEqual(sched.recovery_resets, 0)
+                self.assertEqual(worker.resets, 0)
+                self.assertFalse(worker.slot_dirty[0])
+                self.assertFalse(worker.slot_dirty[1])
+
+                # Follow-up slot reuse on slot 0 remains completely clean.
+                req_follow = sched.submit(followup_prompt, 2, [])
+                f_toks, f_reason, _ = drain_req(req_follow)
+                self.assertEqual((f_toks, f_reason), (exp_follow_toks, exp_follow_reason))
+                self.assertEqual(sched.recovery_resets, 0)
+                self.assertEqual(worker.resets, 0)
+
+        # Fail-closed guard check: unsafe dirty continuation (decode at pos > 0) is still refused.
+        guard_worker = ConeNativeWorker(slots=2, wide_cache=True)
+        guard_worker.wide_chunk_step(0, 0, list(range(256)), False, future_tokens=600)
+        self.assertTrue(guard_worker.slot_dirty[0])
+        with self.assertRaisesRegex(RuntimeError, "final WC"):
+            guard_worker.wide_step_masked([(0, 256, 999, 1)])
+        with self.assertRaisesRegex(RuntimeError, "unsafe dirty cone continuation"):
+            guard_worker.wide_chunk_step(0, 256, list(range(256)), False, future_tokens=0)
+
     def test_failed_chunk_fails_all_active_slots_and_resets(self):
         worker = WidePipe(mtp=0, caps="wide_mask=1 slot_chunk=1")
         worker.on_wide = lambda cmd: b"@@ERR failed WC: synthetic\n" if cmd == "WC" else None

@@ -7949,6 +7949,8 @@ class ContinuousBatchScheduler:
         # only while multi-token prompts stay on WC, and only with chunks that refresh a whole 127-row window ring.
         self._wide_cone = (caps.get("wide_cone") == "1" and self._prefill_chunk >= self._CONE_MIN_CHUNK
                            and (self._chunk_only_prefill or self._wide_cache))
+        # #677: track slots whose most recent WC used future_tokens > 0 (incomplete upper rings).
+        self._cone_dirty_slots: set[int] = set()
         self._chunk_cursor = -1
         self._leader_streak = 0
 
@@ -8349,6 +8351,7 @@ class ContinuousBatchScheduler:
     def _reset_worker(self) -> None:
         # R also makes every slot greedy. If it fails, the worker is retired or reset again.
         self.slot_last_ws.clear()
+        self._cone_dirty_slots.clear()
         self.worker.reset()
 
     def _sync_slot_sampling(self) -> bool:
@@ -8687,6 +8690,9 @@ class ContinuousBatchScheduler:
                 rows = [[token] for token in self.worker.wide_step_masked(entries)]
             else:
                 rows = [[token] for token in self.worker.wide_step(args)]
+            for req in batch:
+                if req.pos == 0:
+                    self._cone_dirty_slots.discard(req.slot)
 
         prefill_positions = sum(req.phase == "prefill" for req in batch)
         positions = sum(len(row) for row in rows)
@@ -8872,7 +8878,18 @@ class ContinuousBatchScheduler:
                     self._cancel_active(req.slot)
                     return
                 lcp_hint = self._compute_burst_lcp_hint(req)
-                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                try:
+                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                except RuntimeError:
+                    # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
+                    # when a recycled slot still has incomplete causal-cone rings: isolate and clear
+                    # only this slot at pos 0, then retry WR once without resetting healthy siblings.
+                    if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
+                        raise
+                    self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
+                    self._cone_dirty_slots.discard(req.slot)
+                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+                self._cone_dirty_slots.discard(req.slot)
             else:
                 restored, lcp_target = 0, 0
             req.wr_checked = True
@@ -8884,6 +8901,9 @@ class ContinuousBatchScheduler:
             if restored > 0:
                 with self._cond:
                     self.total_wide_cache_restored_tokens += restored
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+                return
         remaining = len(req.prompt_ids) - req.prompt_idx
         with self._cond:
             has_active_decoder = any(
@@ -8906,6 +8926,10 @@ class ContinuousBatchScheduler:
         future = self._cone_future_tokens(req, n)
         next_tok = self.worker.wide_chunk_step(req.slot, req.pos, tokens, final,
                                                **({"future_tokens": future} if future > 0 else {}))
+        if future > 0:
+            self._cone_dirty_slots.add(req.slot)
+        else:
+            self._cone_dirty_slots.discard(req.slot)
         req.pos += n
         req.prompt_idx += n
         output_tokens = 0

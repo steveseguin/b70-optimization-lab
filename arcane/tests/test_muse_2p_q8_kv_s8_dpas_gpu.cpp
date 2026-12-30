@@ -35,6 +35,7 @@
 #include "../src/models/muse_glimmer_tree.hpp"
 #endif
 
+#include "muse_bench_summary.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1637,6 +1638,7 @@ struct Arm {
     std::string name;
     bool f16_bytes = false;
     std::function<void(int)> launch;
+    b70::muse_bench_summary::ArmRole role = b70::muse_bench_summary::ArmRole::Reference;
 };
 
 void bench_abba(sycl::queue& q, Buffer<uint8_t>& flush, const std::string& label, const std::vector<Arm>& arms,
@@ -1662,6 +1664,8 @@ void bench_abba(sycl::queue& q, Buffer<uint8_t>& flush, const std::string& label
         }
     }
     std::vector<double> med(n);
+    std::vector<b70::muse_bench_summary::ArmObservation> obs;
+    obs.reserve(size_t(n));
     for (int a = 0; a < n; ++a) {
         med[a] = median_of(t[a]);
         const auto mm = std::minmax_element(t[a].begin(), t[a].end());
@@ -1669,11 +1673,14 @@ void bench_abba(sycl::queue& q, Buffer<uint8_t>& flush, const std::string& label
         const double gbps = med[a] > 0 ? double(bytes) / (med[a] * 1.0e3) : 0.0;
         std::printf("BENCH %-24s %-10s median=%9.2f us min=%9.2f us  eff_GB/s=%7.1f\n", label.c_str(), arms[a].name.c_str(),
                     med[a], *mm.first, gbps);
+        obs.push_back({arms[a].name, arms[a].f16_bytes, arms[a].role, med[a]});
     }
-    if (n >= 3) {
-        // arms: 0 = the older Q8 kernel, 1 = the newer, 2 = FP16. Ratios > 1 mean that the newer one is faster.
-        std::printf("BENCH %-24s SUMMARY %s=%.2fus %s=%.2fus f16=%.2fus | speedup_vs_%s=%.3fx  s8_over_f16_time=%.3f  speedup_vs_f16=%.3fx\n",
-                    label.c_str(), arms[1].name.c_str(), med[1], arms[0].name.c_str(), med[0], med[2], arms[0].name.c_str(), med[0] / med[1], med[1] / med[2], med[2] / med[1]);
+    if (n >= 2) {
+        const auto summary = b70::muse_bench_summary::build_summary(label, obs);
+        if (!summary.ok) {
+            throw std::runtime_error("bench_abba summary error for " + label + ": " + summary.error);
+        }
+        std::printf("%s\n", summary.line.c_str());
     }
     std::fflush(stdout);
 }
@@ -1690,17 +1697,18 @@ void bench_muse_tests(sycl::queue& q, int rounds) {
         const auto args = [&](int l) {
             return mu::Fa2Q8Args{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, M, pos, s.H, s.KV, 0, kScale};
         };
+        using b70::muse_bench_summary::ArmRole;
         std::vector<Arm> arms{
-            {"V2=0", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, false, false)) throw std::runtime_error("bench V1 refused"); }},
-            {"V2=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, false)) throw std::runtime_error("bench V2 refused"); }},
-            {"V3=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, true, false)) throw std::runtime_error("bench V3 refused"); }},
+            {"V2=0", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, false, false)) throw std::runtime_error("bench V1 refused"); }, ArmRole::Reference},
+            {"V2=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, false)) throw std::runtime_error("bench V2 refused"); }, ArmRole::Baseline},
+            {"V3=1", false, [&](int l) { if (!mu::try_launch_fa2_128_q8_s8(q, args(l), kHd, true, true, false)) throw std::runtime_error("bench V3 refused"); }, ArmRole::Candidate},
             {"f16-fa2", true, [&](int l) {
                  const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, M, pos, s.H, s.KV, 0, kScale};
                  if (!mu::try_launch_fa2_128(q, a, kHd)) throw std::runtime_error("bench f16 fa2 refused");
-             }},
+             }, ArmRole::Fp16Ref},
 #ifdef B70_MUSE_2T_SWEEP
-            {"V2 wg16", false, [&](int l) { mu::submit_fa2_128_q8_s8_v2<16, 16>(q, args(l)); }},
-            {"V2 row-step", false, [&](int l) { mu::submit_fa2_128_q8_s8_v2<8, 16, mu::q8s8v2::kRowStep>(q, args(l)); }},
+            {"V2 wg16", false, [&](int l) { mu::submit_fa2_128_q8_s8_v2<16, 16>(q, args(l)); }, ArmRole::Reference},
+            {"V2 row-step", false, [&](int l) { mu::submit_fa2_128_q8_s8_v2<8, 16, mu::q8s8v2::kRowStep>(q, args(l)); }, ArmRole::Reference},
 #endif
         };
         bench_abba(q, flush, "muse M=512 pos=" + std::to_string(pos), arms, rounds, size_t(pos + M) * s.KV * (2 * kHd + 16),
@@ -1755,19 +1763,20 @@ void bench_gqa16_s8_tests(sycl::queue& q, int rounds) {
             }
             check(all_ok, "bench_gqa16_s8 V2=1 vs V2=0 0-ULP (all 13 layers)");
         }
+        using b70::muse_bench_summary::ArmRole;
         std::vector<Arm> arms{
             {"V2=0-w2p-s8", false, [&, aq](int l) mutable {
                  auto a = aq[l];
                  (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, splitk_ws, mu::GqaGateQuant{}, false);
-             }},
+             }, ArmRole::Baseline},
             {"V2=1-q8s8v2", false, [&, aq](int l) mutable {
                  auto a = aq[l];
                  (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, false>(q, a, out.p, splitk_ws, mu::GqaGateQuant{}, true);
-             }},
+             }, ArmRole::Candidate},
             {"f16-xmx", true, [&, af](int l) mutable {
                  auto a = af[l];
                  (void)mu::submit_gqa16_xmx<16, 1, 2, 1, false>(q, a, out.p, splitk_ws, mu::GqaGateQuant{});
-             }},
+             }, ArmRole::Fp16Ref},
         };
         bench_abba(q, flush, "gqa16-s8 M=16 pos=" + std::to_string(pos) + " s=" + std::to_string(splits),
                    arms, rounds, size_t(pos + M) * s.KV * (2 * kHd + 16), size_t(pos + M) * s.KV * (4 * kHd));
@@ -1788,13 +1797,14 @@ void bench_i8q_tests(sycl::queue& q, int rounds) {
             const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, M, pos, s.H, s.KV, 0, kScale};
             if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true, true, i8q)) throw std::runtime_error("bench i8q refused");
         };
+        using b70::muse_bench_summary::ArmRole;
         std::vector<Arm> arms{
-            {"V3", false, [&](int l) { launch(l, false); }},
-            {"I8Q", false, [&](int l) { launch(l, true); }},
+            {"V3", false, [&](int l) { launch(l, false); }, ArmRole::Baseline},
+            {"I8Q", false, [&](int l) { launch(l, true); }, ArmRole::Candidate},
             {"f16-fa2", true, [&](int l) {
                  const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, M, pos, s.H, s.KV, 0, kScale};
                  if (!mu::try_launch_fa2_128(q, a, kHd)) throw std::runtime_error("bench f16 fa2 refused");
-             }},
+             }, ArmRole::Fp16Ref},
         };
         bench_abba(q, flush, "i8q M=512 pos=" + std::to_string(pos), arms, rounds, size_t(pos + M) * s.KV * (2 * kHd + 16),
                    size_t(pos + M) * s.KV * (4 * kHd));
@@ -1812,23 +1822,24 @@ void bench_tests(sycl::queue& q, int rounds) {
         parallel(hx.size(), [&](size_t i) { hx[i] = normal(uint32_t(i)); });
         x.put(hx);
         for (int pos : {16384, 65536}) {
+            using b70::muse_bench_summary::ArmRole;
             std::vector<Arm> arms{
                 {"w2k-q8", false, [&](int l) {
                      const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
                      if (!mu::try_launch_fa2_128_q8(q, a, kHd)) throw std::runtime_error("bench w2k fa2 refused");
-                 }},
+                 }, ArmRole::Reference},
                 {"s8-v2", false, [&](int l) {
                      const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
                      if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true, false)) throw std::runtime_error("bench s8 v2 fa2 refused");
-                 }},
+                 }, ArmRole::Baseline},
                 {"s8-v3", false, [&](int l) {
                      const mu::Fa2Q8Args a{x.p, lv.l[l].k->p, lv.l[l].v->p, lv.l[l].ks->p, lv.l[l].vs->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
                      if (!mu::try_launch_fa2_128_q8_s8(q, a, kHd, true, true, false)) throw std::runtime_error("bench s8 v3 fa2 refused");
-                 }},
+                 }, ArmRole::Candidate},
                 {"f16-fa2", true, [&](int l) {
                      const mu::Fa2Args a{x.p, lv.l[l].k16->p, lv.l[l].v16->p, out.p, 512, pos, s.H, s.KV, 0, kScale};
                      if (!mu::try_launch_fa2_128(q, a, kHd)) throw std::runtime_error("bench f16 fa2 refused");
-                 }},
+                 }, ArmRole::Fp16Ref},
             };
             bench_abba(q, flush, "fa2 M=512 pos=" + std::to_string(pos), arms, rounds,
                        size_t(pos + 512) * s.KV * (2 * kHd + 16), size_t(pos + 512) * s.KV * (4 * kHd));
@@ -1869,19 +1880,20 @@ void bench_tests(sycl::queue& q, int rounds) {
                     throw std::runtime_error("bench gqa f16 prepare refused");
                 splits = aq[l].splits;
             }
+            using b70::muse_bench_summary::ArmRole;
             std::vector<Arm> arms{
                 {"w2k-q8", false, [&, aq](int l) mutable {
                      auto a = aq[l];
                      (void)mu::submit_gqa16_xmx_q8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, a, out.p, splitk_ws, mu::GqaGateQuant{});
-                 }},
+                 }, ArmRole::Baseline},
                 {"w2p-s8", false, [&, aq](int l) mutable {
                      auto a = aq[l];
                      (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, a, out.p, splitk_ws, mu::GqaGateQuant{});
-                 }},
+                 }, ArmRole::Candidate},
                 {"f16-xmx", true, [&, af](int l) mutable {
                      auto a = af[l];
                      (void)mu::submit_gqa16_xmx<16, 1, 2, 1, WIDE>(q, a, out.p, splitk_ws, mu::GqaGateQuant{});
-                 }},
+                 }, ArmRole::Fp16Ref},
             };
             bench_abba(q, flush, "gqa M=" + std::to_string(M) + " pos=" + std::to_string(pos) + " s=" + std::to_string(splits) +
                                   " KV=" + std::to_string(kv),

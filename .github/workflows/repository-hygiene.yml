@@ -1392,6 +1392,9 @@ jobs:
             -Iarcane/include/kernels/sampling \
             arcane/tests/test_muse_2ak_iq_wiring_cpu.cpp -o "$RUNNER_TEMP/test_muse_2ak_iq_wiring_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2ak_iq_wiring_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            arcane/tests/test_muse_2ab_summary_cpu.cpp -o "$RUNNER_TEMP/test_muse_2ab_summary_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2ab_summary_cpu"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
