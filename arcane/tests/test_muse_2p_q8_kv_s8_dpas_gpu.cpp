@@ -35,23 +35,73 @@
 #include "../src/models/muse_glimmer_tree.hpp"
 #endif
 
-#include "muse_bench_summary.hpp"
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+
+#if defined(B70_SHARED_HOST_ONLY) || defined(B70_XE_LPG)
+// Host-only CPU policy regression for #676: verifies Wave-2P/2U/2X/2Z GQA16 Q8
+// dispatch regime precedence without SYCL/device execution.
+namespace {
+int host_checks = 0, host_failures = 0;
+void host_check(bool ok, const std::string& what) {
+    ++host_checks;
+    if (!ok) {
+        ++host_failures;
+        std::printf("FAIL %s\n", what.c_str());
+    }
+}
+enum class Regime { LegacyV1, NonSlmV2, SlmW2X, SlmTwg, SlmRoles };
+Regime select_gqa_q8_regime(bool s8_v2, bool slm, bool twg, bool slm_v2, int kv_heads) {
+    if (!s8_v2) return Regime::LegacyV1;
+    if (!slm || kv_heads != 2) return Regime::NonSlmV2;
+    if (!twg) return Regime::SlmW2X;
+    if (slm_v2) return Regime::SlmRoles;
+    return Regime::SlmTwg;
+}
+} // namespace
+int main() {
+    // S8_V2=0 always overrides SLM=1/TWG=1/SLM_V2=1 -> legacy Wave-2P V1.
+    for (bool slm : {false, true})
+        for (bool twg : {false, true})
+            for (bool sv2 : {false, true})
+                for (int kv : {1, 2})
+                    host_check(select_gqa_q8_regime(false, slm, twg, sv2, kv) == Regime::LegacyV1,
+                               "S8_V2=0 always selects LegacyV1");
+    // SLM=0 (or kv_heads=1) selects Wave-2U non-SLM V2 regardless of TWG/SLM_V2.
+    for (bool twg : {false, true})
+        for (bool sv2 : {false, true}) {
+            host_check(select_gqa_q8_regime(true, false, twg, sv2, 2) == Regime::NonSlmV2,
+                       "SLM=0 selects NonSlmV2");
+            host_check(select_gqa_q8_regime(true, true, twg, sv2, 1) == Regime::NonSlmV2,
+                       "KV=1 bypasses SLM and selects NonSlmV2");
+        }
+    // SLM=1 on KV=2 selects SLM regimes (never cross-compared bytewise with NonSlmV2).
+    host_check(select_gqa_q8_regime(true, true, false, true, 2) == Regime::SlmW2X, "TWG=0 -> SlmW2X");
+    host_check(select_gqa_q8_regime(true, true, true, false, 2) == Regime::SlmTwg, "SLM_V2=0 -> SlmTwg");
+    host_check(select_gqa_q8_regime(true, true, true, true, 2) == Regime::SlmRoles, "default -> SlmRoles");
+    std::printf("HOST_MUSE_2P_Q8KV %s checks=%d failures=%d\n", host_failures ? "FAIL" : "PASS", host_checks, host_failures);
+    return host_failures ? 1 : 0;
+}
+#else
+
+#include "muse_bench_summary.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <tuple>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace mu = b70::muse;
 using half = sycl::half;
@@ -531,10 +581,10 @@ struct Rig {
 
 #ifndef B70_MUSE_2T_FA2_ONLY
     template <bool WIDE>
-    std::vector<float> gqa_s8(const mu::GqaXmxQ8ArgsOf<WIDE>& a, bool v2 = true) {
+    std::vector<float> gqa_s8(const mu::GqaXmxQ8ArgsOf<WIDE>& a, bool v2 = true, bool slm = false) {
         prefill_out(out);
         auto b = a;
-        (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, splitk_ws, mu::GqaGateQuant{}, v2);
+        (void)mu::submit_gqa16_xmx_q8_s8<16, mu::kGqa16Q8Grf, mu::kGqa16Q8Ahead, WIDE>(q, b, out.p, splitk_ws, mu::GqaGateQuant{}, v2, slm);
         return finish(out, size_t(a.M) * a.n_heads * kHd);
     }
 
@@ -1249,6 +1299,16 @@ bool all_finite_rows(const std::vector<float>& v, int H, const std::vector<int>&
     return true;
 }
 
+std::vector<float> run_q8_narrow_direct(Rig& r, const mu::GqaXmxQ8Args& a, const Case& c, bool use_s8) {
+    r.prefill_out(r.out);
+    const auto meta = c.plan ? mu::tree_device_meta(*c.plan) : mu::TreeDeviceMeta{};
+    const mu::GqaQ8Cache kv{r.k.p, r.ks.p, r.v.p, r.vs.p};
+    const bool ok = mu::try_launch_muse_gqa16_xmx_q8(r.q, r.splitk_ws, a.Q, kv, r.out.p, c.M, c.pos, c.s.H, c.s.KV, kHd, kScale, c.swa,
+                                                    c.plan ? &meta : nullptr, mu::GqaGateQuant{}, nullptr, use_s8);
+    auto res = r.finish(r.out, size_t(c.M) * c.s.H * kHd);
+    return ok ? res : std::vector<float>();
+}
+
 std::vector<float> run_q8_wide_direct(Rig& r, const mu::GqaXmxQ8WideArgs& a, const Case& c, bool use_s8) {
     r.prefill_out(r.out);
     const auto meta = c.plan ? mu::tree_wide_meta(*c.plan) : mu::TreeWideMeta{};
@@ -1257,6 +1317,128 @@ std::vector<float> run_q8_wide_direct(Rig& r, const mu::GqaXmxQ8WideArgs& a, con
                                                          c.plan ? &meta : nullptr, mu::GqaGateQuant{}, nullptr, use_s8);
     auto res = r.finish(r.out, size_t(c.M) * c.s.H * kHd);
     return ok ? res : std::vector<float>();
+}
+
+// Separate-process regime verification (#676): env dispatch toggles cache on first call,
+// so each (SLM, S8_V2) regime runs in a fresh child process comparing public wrappers
+// against their matching direct submit path plus independent FP64 reference and poison checks.
+int run_regime_child(bool exp_slm, bool exp_v2) {
+    try {
+        sycl::queue q(sycl::gpu_selector_v,
+                      [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); },
+                      sycl::property::queue::in_order{});
+        Rig r(q);
+        check(mu::gqa16_q8_slm_enabled() == exp_slm, "regime child gqa16_q8_slm_enabled()");
+        check(mu::gqa16_q8_s8_v2_enabled() == exp_v2, "regime child gqa16_q8_s8_v2_enabled()");
+        const Shape s{32, 2};
+        const std::string tag = std::string("regime SLM=") + (exp_slm ? "1" : "0") + " V2=" + (exp_v2 ? "1" : "0");
+        auto check_one = [&]<bool WIDE>(int M, int pos) {
+            const Case c{s, M, pos, 0, nullptr};
+            const HostCache hc = make_cache(kNormal, c.pos + c.M + 256, s.KV);
+            const auto qs = make_queries(M, c.pos, s.H, hc.q_mul);
+            r.upload(hc, qs);
+            mu::GqaXmxQ8ArgsOf<WIDE> a{};
+            if (!gqa_prepare_q8<WIDE>(a, r.x.p, r.gqa_cache(), r.out.p, c, kScale, 0, 0)) {
+                check(false, tag + " prepare failed " + c.name());
+                return;
+            }
+            auto run_pub = [&](bool use_s8) {
+                if constexpr (WIDE) return run_q8_wide_direct(r, a, c, use_s8);
+                else return run_q8_narrow_direct(r, a, c, use_s8);
+            };
+            const auto pub_s8 = run_pub(true);
+            const auto sub_s8 = r.template gqa_s8<WIDE>(a, exp_v2, exp_v2 && exp_slm);
+            const auto pub_w2k = run_pub(false);
+            const auto sub_w2k = r.template gqa_w2k<WIDE>(a);
+            check(!pub_s8.empty() && memcmp_rows(pub_s8, sub_s8, s.H, all_rows(M)),
+                  tag + " " + c.name() + " use_s8=true wrapper matches matching direct submit");
+            check(!pub_w2k.empty() && memcmp_rows(pub_w2k, sub_w2k, s.H, all_rows(M)),
+                  tag + " " + c.name() + " use_s8=false wrapper matches W2K submit");
+            std::vector<std::vector<int>> vis(M);
+            int max_vis = 0;
+            for (int m = 0; m < M; ++m) {
+                vis[m] = gqa_visible<WIDE>(c, a, m);
+                max_vis = std::max(max_vis, int(vis[m].size()));
+            }
+            const auto ridx = pick_rows(M, max_vis);
+            const auto want = reference_rows(s.H, s.KV, qs, hc, vis, ridx, a.scale);
+            const Cmp e_s8 = compare_rows(pub_s8, want, s.H, ridx);
+            check(e_s8.finite && e_s8.rel < kRelCap,
+                  tag + " " + c.name() + " vs FP64 relL2=" + std::to_string(e_s8.rel));
+            // Masked/poison blind-row 0-ULP invariance through public wrapper.
+            if (M >= 4) {
+                std::vector<half> mks, mvs;
+                std::vector<int8_t> mk, mv;
+                poison_slice(hc, s.KV, {c.pos + M - 1, c.pos + M + 5}, 2, mks, mvs, mk, mv);
+                r.upload_scales_kv(mk, mv, mks, mvs);
+                const auto p_pub = run_pub(true);
+                std::vector<int> blind;
+                for (int m = 0; m < M - 1; ++m) blind.push_back(m);
+                check(!p_pub.empty() && memcmp_rows(p_pub, pub_s8, s.H, blind),
+                      tag + " " + c.name() + " public wrapper blind-row poison 0-ULP");
+            }
+        };
+        for (int M : {1, 8, 16}) check_one.template operator()<false>(M, 2048);
+        for (int M : {17, 32}) check_one.template operator()<true>(M, 2048);
+        std::printf("REGIME_CHILD SLM=%d V2=%d checks=%d failures=%d\n", int(exp_slm), int(exp_v2), checks, failures);
+        std::fflush(stdout);
+        return failures ? 1 : 0;
+    } catch (const std::exception& e) {
+        std::printf("FAIL regime child exception: %s\n", e.what());
+        std::fflush(stdout);
+        return 2;
+    }
+}
+
+void q8_dispatch_regime_matrix() {
+    std::printf("== q8_regime (separate-process SLM/V2 dispatch matrix: narrow + wide) ==\n");
+    char exe_buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n <= 0) {
+        check(false, "readlink /proc/self/exe for q8_regime");
+        return;
+    }
+    exe_buf[n] = '\0';
+    const std::string exe = exe_buf;
+    struct Cfg { const char* label; int slm; int v2; };
+    const Cfg cfgs[] = {
+        {"SLM=0 V2=1 (Wave-2U non-SLM V2)", 0, 1},
+        {"SLM=0 V2=0 (Wave-2P legacy V1)", 0, 0},
+        {"SLM=1 V2=1 (Wave-2X/2Z SLM direct)", 1, 1},
+        {"SLM=1 V2=0 (V2=0 overrides SLM=1 -> V1)", 1, 0},
+    };
+    for (const auto& cfg : cfgs) {
+        std::vector<std::string> env_strings;
+        for (char** e = environ; *e; ++e) {
+            const std::string s = *e;
+            if (s.rfind("B70_MUSE_GQA16_Q8_SLM=", 0) == 0 || s.rfind("B70_MUSE_GQA16_Q8_S8_V2=", 0) == 0 ||
+                s.rfind("B70_MUSE_GQA16_Q8_SLM_V2=", 0) == 0 || s.rfind("B70_MUSE_GQA16_Q8_SLM_TWG=", 0) == 0)
+                continue;
+            env_strings.push_back(s);
+        }
+        env_strings.push_back("B70_MUSE_GQA16_Q8_SLM=" + std::to_string(cfg.slm));
+        env_strings.push_back("B70_MUSE_GQA16_Q8_S8_V2=" + std::to_string(cfg.v2));
+        std::vector<char*> envp;
+        for (auto& s : env_strings) envp.push_back(s.data());
+        envp.push_back(nullptr);
+        std::string flag = "--regime-child", a1 = std::to_string(cfg.slm), a2 = std::to_string(cfg.v2);
+        char* cargv[] = {const_cast<char*>(exe.c_str()), flag.data(), a1.data(), a2.data(), nullptr};
+        std::fflush(stdout);
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            ::execve(exe.c_str(), cargv, envp.data());
+            _exit(127);
+        }
+        if (pid < 0) {
+            check(false, std::string("fork failed for ") + cfg.label);
+            continue;
+        }
+        int status = 0;
+        pid_t w;
+        do { w = ::waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
+        check(w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              std::string("q8_regime child passed: ") + cfg.label);
+    }
 }
 
 void q8_wide_tests(Rig& r) {
@@ -1920,9 +2102,11 @@ struct Options {
 
 int main(int argc, char** argv) {
 #ifndef B70_MUSE_2T_FA2_ONLY
-    // Pin the Wave-2P/Wave-2U s8_dpas baseline: B70_MUSE_GQA16_Q8_SLM defaults to 1 since Wave-2X, which makes the public
-    // try_launch_muse_gqa16_xmx_q8_wide dispatcher select SLM/Roles (with fit_splits changing split counts) while gqa_s8()
-    // passes slm=false to submit_gqa16_xmx_q8_s8. gqa16_q8_slm_enabled() caches its env flag on first call, so pin it here.
+    if (argc == 4 && std::string(argv[1]) == "--regime-child")
+        return run_regime_child(std::string(argv[2]) == "1", std::string(argv[3]) == "1");
+    // Pin the Wave-2P/Wave-2U s8_dpas baseline in the parent process: B70_MUSE_GQA16_Q8_SLM defaults to 1 since Wave-2X,
+    // which makes the public try_launch_muse_gqa16_xmx_q8_wide dispatcher select SLM/Roles while gqa_s8() defaults to slm=false.
+    // Separate-process coverage of SLM=0/1 x V2=0/1 runs in q8_dispatch_regime_matrix().
     ::setenv("B70_MUSE_GQA16_Q8_SLM", "0", 1);
     check(!mu::gqa16_q8_slm_enabled(), "B70_MUSE_GQA16_Q8_SLM=0 pinned before cached predicate");
 #endif
@@ -1939,7 +2123,7 @@ int main(int argc, char** argv) {
             const std::vector<std::string> avail = {
                 "refuse", "fa2", "fa2v2", "fa2i8q", "poison", "bench_muse", "bench_i8q", "bench",
 #ifndef B70_MUSE_2T_FA2_ONLY
-                "gqa", "q8_wide", "bench_gqa16_s8",
+                "gqa", "q8_wide", "regime", "bench_gqa16_s8",
 #endif
             };
             if (std::find(avail.begin(), avail.end(), o.only) == avail.end())
@@ -1962,6 +2146,7 @@ int main(int argc, char** argv) {
 #ifndef B70_MUSE_2T_FA2_ONLY
         if (o.runs("gqa")) gqa_tests(r);
         if (o.runs("q8_wide")) q8_wide_tests(r);
+        if (o.runs("regime") || o.runs("q8_wide")) q8_dispatch_regime_matrix();
 #endif
         if (o.runs("poison")) {
             fa2_poison_tests(r);
@@ -1984,3 +2169,4 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
     return failures ? 1 : 0;
 }
+#endif

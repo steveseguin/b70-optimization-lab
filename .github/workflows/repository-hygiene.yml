@@ -1400,11 +1400,38 @@ jobs:
             -Iarcane/include/runtime -Iarcane/src -Iarcane/src/models \
             arcane/tests/test_muse_2r_loader_cpu.cpp -o "$RUNNER_TEMP/test_muse_2r_loader_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_2r_loader_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY=1 -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders \
+            -Iarcane/include/kernels/dpas -Iarcane/src/models \
+            arcane/tests/test_muse_1b_scratch_refusal_cpu.cpp -o "$RUNNER_TEMP/test_muse_1b_scratch_refusal_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_1b_scratch_refusal_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY=1 \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+            -Iarcane/include/kernels/attention -Iarcane/include/kernels/quant -Iarcane/include/kernels/norm_hc \
+            -Iarcane/include/kernels/sampling -Iarcane/include/kernels/moe -Iarcane/include/kernels/ssm \
+            -Iarcane/src/models \
+            arcane/tests/test_muse_2p_q8_kv_s8_dpas_gpu.cpp -o "$RUNNER_TEMP/test_muse_2p_host"
+          "$RUNNER_TEMP/test_muse_2p_host"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY=1 \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+            -Iarcane/include/kernels/attention -Iarcane/include/kernels/quant -Iarcane/include/kernels/norm_hc \
+            -Iarcane/include/kernels/sampling -Iarcane/include/kernels/moe -Iarcane/include/kernels/ssm \
+            -Iarcane/src/models \
+            arcane/tests/test_muse_2h_mixed_qkv_hybrid_kv_gpu.cpp -o "$RUNNER_TEMP/test_muse_2h_host"
+          "$RUNNER_TEMP/test_muse_2h_host"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -DB70_SHARED_HOST_ONLY=1 \
+            -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas \
+            -Iarcane/include/kernels/attention -Iarcane/include/kernels/quant -Iarcane/include/kernels/norm_hc \
+            -Iarcane/include/kernels/sampling -Iarcane/include/kernels/moe -Iarcane/include/kernels/ssm \
+            -Iarcane/src/models \
+            arcane/tests/test_muse_2x_gqa16_q8_slm_gpu.cpp -o "$RUNNER_TEMP/test_muse_2x_host"
+          "$RUNNER_TEMP/test_muse_2x_host"
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_v26_release_docs_consistency.py
+          python3 -B -m unittest -v arcane/tests/test_muse_wave1a_baseline_consistency.py
           python3 -B tools/check_site_theme.py
           python3 -B -m unittest -v tools/test_check_site_theme.py
 
