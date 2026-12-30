@@ -325,6 +325,8 @@ struct VisionStreamRingMetrics {
     uint64_t free_exceptions = 0;
     uint64_t pending_gpu_frees = 0;
     uint64_t pending_host_frees = 0;
+    uint64_t pending_host_free_bytes = 0;
+    uint64_t quarantined_slots = 0;
     uint64_t foreign_handle_rejections = 0;
     uint64_t stale_epoch_rejections = 0;
     uint64_t alloc_failures = 0;
@@ -358,7 +360,8 @@ enum class SlotState : uint8_t {
     Ready = 2,
     WaitingCopy = 3,
     InCompute = 4,
-    ComputePending = 5
+    ComputePending = 5,
+    PendingBcsDrain = 6 // quarantined: partial nonzero bcs_fence_id from failed/thrown submit_h2d_copy
 };
 
 struct ScratchSlot {
@@ -388,6 +391,7 @@ struct PendingGpuFree {
 struct PendingHostFree {
     uint64_t layer_id = 0;
     uint64_t host_handle = 0;
+    uint64_t bytes = 0;
     uint64_t failed_attempts = 0;
 };
 
@@ -405,6 +409,7 @@ struct RingCore {
     uint64_t max_scratch_bytes = 0;
     uint64_t max_pinned_host_bytes = 0;
     uint64_t pinned_host_bytes = 0;
+    uint64_t pending_host_free_bytes = 0;
     uint32_t next_slot_cursor = 0;
     uint64_t next_lease_seq = 0;
 
@@ -613,6 +618,12 @@ public:
         m.gpu_scratch_bytes = core_->slots.size() * core_->slot_bytes;
         m.pending_gpu_frees = core_->pending_gpu_frees.size();
         m.pending_host_frees = core_->pending_host_frees.size();
+        m.pending_host_free_bytes = core_->pending_host_free_bytes;
+        uint64_t q_slots = 0;
+        for (const auto& s : core_->slots) {
+            if (s.state == vision_stream_detail::SlotState::PendingBcsDrain) ++q_slots;
+        }
+        m.quarantined_slots = q_slots;
         m.active_leases = core_->active_leases_total;
         m.epoch = core_->epoch;
         m.enabled = core_->enabled && !core_->closing;
@@ -752,6 +763,7 @@ public:
             core_->max_scratch_bytes = cfg.enabled ? cfg.max_scratch_bytes : 0u;
             core_->max_pinned_host_bytes = cfg.enabled ? cfg.max_pinned_host_bytes : 0u;
             core_->pinned_host_bytes = 0;
+            core_->pending_host_free_bytes = 0;
             core_->next_slot_cursor = 0;
             core_->slots = std::move(new_slots);
             core_->backend = std::move(backend);
@@ -859,21 +871,26 @@ public:
                     partial_free_threw = true;
                 }
             }
-            // Zero-allocation noexcept rollback of placeholder and host byte budget
-            // (+ fail-closed retention of any unfreeable partial host handle!).
+            // Zero-allocation noexcept rollback of placeholder (+ fail-closed retention of
+            // any unfreeable partial host handle, keeping physical bytes charged in
+            // pinned_host_bytes until retry_pending_frees() actually frees it!).
             std::lock_guard<std::mutex> lk(core_->mu);
             auto it = core_->slabs.find(layer_id);
             if (it != core_->slabs.end() && it->second.host_handle == 0u) {
                 core_->slabs.erase(it);
             }
-            if (core_->pinned_host_bytes >= bytes) core_->pinned_host_bytes -= bytes;
             if (had_partial_handle && !partial_freed) {
                 ++core_->metrics.free_failures;
                 if (partial_free_threw) ++core_->metrics.free_exceptions;
                 rollback_free_node.front().layer_id = layer_id;
                 rollback_free_node.front().host_handle = host_handle;
+                rollback_free_node.front().bytes = bytes;
                 rollback_free_node.front().failed_attempts = 1;
                 core_->pending_host_frees.splice(core_->pending_host_frees.end(), rollback_free_node);
+                core_->pending_host_free_bytes += bytes;
+                // Keep `bytes` charged in core_->pinned_host_bytes until freed!
+            } else {
+                if (core_->pinned_host_bytes >= bytes) core_->pinned_host_bytes -= bytes;
             }
             if (core_->inflight_ops > 0) --core_->inflight_ops;
             ++core_->metrics.host_alloc_failures;
@@ -890,7 +907,7 @@ public:
                 if (it != core_->slabs.end() && it->second.host_handle == 0u) {
                     core_->slabs.erase(it);
                 }
-                if (core_->pinned_host_bytes >= bytes) core_->pinned_host_bytes -= bytes;
+                // Keep `bytes` charged in pinned_host_bytes until free_pinned_host succeeds below!
                 aborted_by_shutdown = true;
             } else {
                 auto it = core_->slabs.find(layer_id);
@@ -918,8 +935,12 @@ public:
                 if (threw) ++core_->metrics.free_exceptions;
                 rollback_free_node.front().layer_id = layer_id;
                 rollback_free_node.front().host_handle = host_handle;
+                rollback_free_node.front().bytes = bytes;
                 rollback_free_node.front().failed_attempts = 1;
                 core_->pending_host_frees.splice(core_->pending_host_frees.end(), rollback_free_node);
+                core_->pending_host_free_bytes += bytes;
+            } else {
+                if (core_->pinned_host_bytes >= bytes) core_->pinned_host_bytes -= bytes;
             }
             if (core_->inflight_ops > 0) --core_->inflight_ops;
             core_->state_cv.notify_all();
@@ -940,9 +961,11 @@ public:
         uint64_t host_handle = 0;
         uint64_t bytes = 0;
         uint64_t old_compute_fence = 0;
+        uint64_t old_bcs_drain_fence = 0;
         uint64_t old_layer_id = 0;
         uint64_t old_valid_bytes = 0;
         bool had_compute_fence = false;
+        bool had_pending_bcs_drain = false;
         uint64_t captured_epoch = 0;
         VisionStreamBackend backend_copy;
 
@@ -973,7 +996,9 @@ public:
                 }
             }
 
-            // Pick next available Free or ComputePending slot in round-robin order.
+            // Pick next available Free or ComputePending slot in round-robin order;
+            // if none, select a quarantined PendingBcsDrain slot so we drain its BCS fence
+            // strictly before reusing/overwriting it!
             bool found = false;
             const uint32_t n = static_cast<uint32_t>(core_->slots.size());
             for (uint32_t step = 0; step < n; ++step) {
@@ -984,6 +1009,17 @@ public:
                     chosen_slot = idx;
                     found = true;
                     break;
+                }
+            }
+            if (!found) {
+                for (uint32_t step = 0; step < n; ++step) {
+                    const uint32_t idx = (core_->next_slot_cursor + step) % n;
+                    const auto& s = core_->slots[idx];
+                    if (s.state == vision_stream_detail::SlotState::PendingBcsDrain) {
+                        chosen_slot = idx;
+                        found = true;
+                        break;
+                    }
                 }
             }
             if (!found) {
@@ -1000,7 +1036,9 @@ public:
             auto& s = core_->slots[chosen_slot];
             gpu_handle = s.gpu_handle;
             had_compute_fence = (s.state == vision_stream_detail::SlotState::ComputePending);
+            had_pending_bcs_drain = (s.state == vision_stream_detail::SlotState::PendingBcsDrain);
             old_compute_fence = s.compute_fence_id;
+            old_bcs_drain_fence = s.bcs_fence_id;
             old_layer_id = s.layer_id;
             old_valid_bytes = s.valid_bytes;
             s.state = vision_stream_detail::SlotState::Copying;
@@ -1011,7 +1049,39 @@ public:
             captured_epoch = core_->epoch;
         }
 
-        // Step 1: Wait for prior consumer compute kernel BEFORE overwriting the slot!
+        // Step 1a: If reclaiming a quarantined PendingBcsDrain slot, MUST drain its prior
+        // partial BCS DMA fence BEFORE overwriting GPU scratch!
+        if (had_pending_bcs_drain && old_bcs_drain_fence != 0u) {
+            bool drained = false;
+            bool drain_threw = false;
+            try {
+                drained = backend_copy.wait_bcs_copy_done(old_bcs_drain_fence);
+            } catch (...) {
+                drained = false;
+                drain_threw = true;
+            }
+            if (!drained) {
+                // Keep slot quarantined fail-closed with its pending BCS fence! Zero H2D submitted!
+                std::lock_guard<std::mutex> lk(core_->mu);
+                ++core_->metrics.bcs_fence_failures;
+                if (drain_threw) ++core_->metrics.bcs_fence_exceptions;
+                if (core_->epoch == captured_epoch && chosen_slot < core_->slots.size()) {
+                    auto& s = core_->slots[chosen_slot];
+                    s.state = vision_stream_detail::SlotState::PendingBcsDrain;
+                    s.bcs_fence_id = old_bcs_drain_fence;
+                    s.compute_fence_id = 0;
+                    s.layer_id = 0;
+                    s.valid_bytes = 0;
+                }
+                if (core_->inflight_ops > 0) --core_->inflight_ops;
+                core_->state_cv.notify_all();
+                return VisionStreamStatus::BcsCopyFenceFailed;
+            }
+            std::lock_guard<std::mutex> lk(core_->mu);
+            ++core_->metrics.bcs_fences_waited;
+        }
+
+        // Step 1b: Wait for prior consumer compute kernel BEFORE overwriting the slot!
         if (had_compute_fence) {
             bool compute_done = false;
             bool compute_threw = false;
@@ -1051,21 +1121,28 @@ public:
         } catch (...) {
             copy_ok = false;
             copy_threw = true;
-            bcs_fence_id = 0;
+            // Do NOT zero bcs_fence_id: if async BCS DMA was submitted before returning
+            // false or throwing, quarantine the slot in PendingBcsDrain until drained!
         }
 
         if (!copy_ok) {
-            // Prior compute already drained, H2D failed: roll back cleanly to Free.
             std::lock_guard<std::mutex> lk(core_->mu);
             ++core_->metrics.h2d_copy_failures;
             if (copy_threw) ++core_->metrics.h2d_copy_exceptions;
             if (core_->epoch == captured_epoch && chosen_slot < core_->slots.size()) {
                 auto& s = core_->slots[chosen_slot];
-                s.state = vision_stream_detail::SlotState::Free;
                 s.layer_id = 0;
                 s.valid_bytes = 0;
-                s.bcs_fence_id = 0;
                 s.compute_fence_id = 0;
+                if (bcs_fence_id != 0u) {
+                    // Fail-closed quarantine: non-consumable and non-overwritable until
+                    // wait_bcs_copy_done(bcs_fence_id) succeeds!
+                    s.state = vision_stream_detail::SlotState::PendingBcsDrain;
+                    s.bcs_fence_id = bcs_fence_id;
+                } else {
+                    s.state = vision_stream_detail::SlotState::Free;
+                    s.bcs_fence_id = 0;
+                }
             }
             if (core_->inflight_ops > 0) --core_->inflight_ops;
             core_->state_cv.notify_all();
@@ -1321,6 +1398,13 @@ private:
                                    [h](const auto& r) { return r.host_handle == h; });
             if (it != core_->pending_host_frees.end()) {
                 if (ok) {
+                    const uint64_t freed_bytes = it->bytes;
+                    if (core_->pending_host_free_bytes >= freed_bytes) {
+                        core_->pending_host_free_bytes -= freed_bytes;
+                    }
+                    if (core_->pinned_host_bytes >= freed_bytes) {
+                        core_->pinned_host_bytes -= freed_bytes;
+                    }
                     core_->pending_host_frees.erase(it);
                 } else {
                     any_failed = true;
@@ -1339,7 +1423,12 @@ private:
         std::vector<uint64_t> compute_fences;
         std::vector<uint64_t> bcs_fences;
         std::vector<std::pair<uint32_t, uint64_t>> gpu_slots_to_free;
-        std::vector<std::pair<uint64_t, uint64_t>> host_slabs_to_free;
+        struct HostSlabFreeItem {
+            uint64_t layer_id = 0;
+            uint64_t host_handle = 0;
+            uint64_t bytes = 0;
+        };
+        std::vector<HostSlabFreeItem> host_slabs_to_free;
         std::list<vision_stream_detail::PendingGpuFree> spare_gpu_nodes;
         std::list<vision_stream_detail::PendingHostFree> spare_host_nodes;
         VisionStreamBackend backend_copy;
@@ -1372,7 +1461,9 @@ private:
                     if (s.state == vision_stream_detail::SlotState::ComputePending && s.compute_fence_id != 0u) {
                         compute_fences.push_back(s.compute_fence_id);
                     }
-                    if (s.state == vision_stream_detail::SlotState::Ready && s.bcs_fence_id != 0u) {
+                    if ((s.state == vision_stream_detail::SlotState::Ready ||
+                         s.state == vision_stream_detail::SlotState::PendingBcsDrain) &&
+                        s.bcs_fence_id != 0u) {
                         bcs_fences.push_back(s.bcs_fence_id);
                     }
                     if (s.gpu_handle != 0u) {
@@ -1382,7 +1473,8 @@ private:
                 }
                 for (const auto& kv : core_->slabs) {
                     if (kv.second.host_handle != 0u) {
-                        host_slabs_to_free.emplace_back(kv.second.layer_id, kv.second.host_handle);
+                        host_slabs_to_free.push_back(HostSlabFreeItem{
+                            kv.second.layer_id, kv.second.host_handle, kv.second.bytes});
                         spare_host_nodes.emplace_back();
                     }
                 }
@@ -1394,7 +1486,8 @@ private:
             }
         }
 
-        // 1. Drain all outstanding compute and BCS fences BEFORE freeing any GPU/host memory!
+        // 1. Drain all outstanding compute and BCS fences (including quarantined PendingBcsDrain!)
+        //    BEFORE freeing ANY GPU slot or pinned host slab!
         for (uint64_t f : compute_fences) {
             bool ok = false;
             bool threw = false;
@@ -1436,11 +1529,12 @@ private:
         }
 
         // 2. Clear live tables under core_->mu (noexcept) BEFORE freeing handles outside core_->mu.
+        //    Preserve pending_host_free_bytes in pinned_host_bytes until those handles actually free!
         {
             std::lock_guard<std::mutex> lk(core_->mu);
             core_->slots.clear();
             core_->slabs.clear();
-            core_->pinned_host_bytes = 0;
+            core_->pinned_host_bytes = core_->pending_host_free_bytes;
             core_->slot_count = 0;
             core_->slot_bytes = 0;
             core_->next_slot_cursor = 0;
@@ -1470,11 +1564,12 @@ private:
             }
         }
 
-        for (const auto& [layer_id, h] : host_slabs_to_free) {
+        for (const auto& item : host_slabs_to_free) {
             bool freed = false;
             bool threw = false;
             try {
-                freed = backend_copy.free_pinned_host && backend_copy.free_pinned_host(layer_id, h);
+                freed = backend_copy.free_pinned_host &&
+                        backend_copy.free_pinned_host(item.layer_id, item.host_handle);
             } catch (...) {
                 freed = false;
                 threw = true;
@@ -1485,10 +1580,13 @@ private:
                 ++core_->metrics.free_failures;
                 if (threw) ++core_->metrics.free_exceptions;
                 auto node_it = spare_host_nodes.begin();
-                node_it->layer_id = layer_id;
-                node_it->host_handle = h;
+                node_it->layer_id = item.layer_id;
+                node_it->host_handle = item.host_handle;
+                node_it->bytes = item.bytes;
                 node_it->failed_attempts = 1;
                 core_->pending_host_frees.splice(core_->pending_host_frees.end(), spare_host_nodes, node_it);
+                core_->pending_host_free_bytes += item.bytes;
+                core_->pinned_host_bytes += item.bytes;
             }
         }
 

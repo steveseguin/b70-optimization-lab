@@ -197,18 +197,25 @@ void test_host_gemv_zero_ulp_parity() {
             }
         }
 
-        // Fused vs separate gate/up SwiGLU 0-ULP parity across all 3 variants!
+        // Host visit_iq4_xs_lane + SwiGLU 0-ULP parity (separate host gate/up projections;
+        // no fused GPU path is claimed here).
         std::vector<float> g_lut(static_cast<size_t>(M) * N), u_lut(static_cast<size_t>(M) * N);
+        std::vector<float> g_ink(static_cast<size_t>(M) * N), u_ink(static_cast<size_t>(M) * N);
         std::vector<float> g_swar(static_cast<size_t>(M) * N), u_swar(static_cast<size_t>(M) * N);
         gemm_iq4_xs_host<Iq4DecodeVariant::DeviceLut>(W_gate.data(), X.data(), g_lut.data(), N, K, M, nullptr, false, &lut);
         gemm_iq4_xs_host<Iq4DecodeVariant::DeviceLut>(W_up.data(), X.data(), u_lut.data(), N, K, M, nullptr, false, &lut);
+        gemm_iq4_xs_host<Iq4DecodeVariant::InklingConst>(W_gate.data(), X.data(), g_ink.data(), N, K, M, nullptr, false, &lut);
+        gemm_iq4_xs_host<Iq4DecodeVariant::InklingConst>(W_up.data(), X.data(), u_ink.data(), N, K, M, nullptr, false, &lut);
         gemm_iq4_xs_host<Iq4DecodeVariant::SwarTableFree>(W_gate.data(), X.data(), g_swar.data(), N, K, M, nullptr, false, &lut);
         gemm_iq4_xs_host<Iq4DecodeVariant::SwarTableFree>(W_up.data(), X.data(), u_swar.data(), N, K, M, nullptr, false, &lut);
-        std::vector<float> act_lut(static_cast<size_t>(M) * N), act_swar(static_cast<size_t>(M) * N);
+        std::vector<float> act_lut(static_cast<size_t>(M) * N), act_ink(static_cast<size_t>(M) * N),
+            act_swar(static_cast<size_t>(M) * N);
         for (size_t i = 0; i < act_lut.size(); ++i) {
             act_lut[i] = (g_lut[i] / (1.0f + std::exp(-g_lut[i]))) * u_lut[i];
+            act_ink[i] = (g_ink[i] / (1.0f + std::exp(-g_ink[i]))) * u_ink[i];
             act_swar[i] = (g_swar[i] / (1.0f + std::exp(-g_swar[i]))) * u_swar[i];
         }
+        CHECK(bit_exact_f32_vec(act_lut, act_ink));
         CHECK(bit_exact_f32_vec(act_lut, act_swar));
     }
 
@@ -306,7 +313,7 @@ void run_sycl_gpu_abba_and_parity() {
         q.memcpy(d_X, h_X.data(), h_X.size() * sizeof(float));
         q.wait_and_throw();
 
-        auto run_variant = [&](auto tag_variant, std::vector<float>& out, int iters) -> double {
+        auto run_variant = [&](auto tag_variant, std::vector<float>& out, bool& canary_ok, int iters) -> double {
             constexpr Iq4DecodeVariant V = decltype(tag_variant)::value;
             std::vector<float> init_buf(y_elems + 2 * guard_elems, kGuardCanary);
             q.memcpy(d_Y_buf, init_buf.data(), init_buf.size() * sizeof(float)).wait_and_throw();
@@ -331,27 +338,64 @@ void run_sycl_gpu_abba_and_parity() {
 
             std::vector<float> full(y_elems + 2 * guard_elems);
             q.memcpy(full.data(), d_Y_buf, full.size() * sizeof(float)).wait_and_throw();
+            canary_ok = true;
             for (size_t g = 0; g < guard_elems; ++g) {
-                CHECK(full[g] == kGuardCanary);
-                CHECK(full[guard_elems + y_elems + g] == kGuardCanary);
+                if (full[g] != kGuardCanary || full[guard_elems + y_elems + g] != kGuardCanary) {
+                    canary_ok = false;
+                }
             }
+            CHECK(canary_ok);
             out.assign(full.begin() + static_cast<std::ptrdiff_t>(guard_elems),
                        full.begin() + static_cast<std::ptrdiff_t>(guard_elems + y_elems));
             return ms;
         };
 
-        std::vector<float> y_lut, y_ink, y_swar;
-        const double t_lut1 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::DeviceLut>{}, y_lut, 20);
-        const double t_ink1 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::InklingConst>{}, y_ink, 20);
-        const double t_sw1 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::SwarTableFree>{}, y_swar, 20);
-        const double t_sw2 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::SwarTableFree>{}, y_swar, 20);
-        const double t_ink2 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::InklingConst>{}, y_ink, 20);
-        const double t_lut2 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::DeviceLut>{}, y_lut, 20);
+        // Retain BOTH arm-1 and arm-2 outputs & canary verdicts for all 3 variants (all 6 outputs)!
+        std::vector<float> y_lut1, y_ink1, y_swar1, y_swar2, y_ink2, y_lut2;
+        bool c_lut1 = false, c_ink1 = false, c_swar1 = false, c_swar2 = false, c_ink2 = false, c_lut2 = false;
+        const double t_lut1 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::DeviceLut>{}, y_lut1, c_lut1, 20);
+        const double t_ink1 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::InklingConst>{}, y_ink1, c_ink1, 20);
+        const double t_sw1 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::SwarTableFree>{}, y_swar1, c_swar1, 20);
+        const double t_sw2 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::SwarTableFree>{}, y_swar2, c_swar2, 20);
+        const double t_ink2 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::InklingConst>{}, y_ink2, c_ink2, 20);
+        const double t_lut2 = run_variant(std::integral_constant<Iq4DecodeVariant, Iq4DecodeVariant::DeviceLut>{}, y_lut2, c_lut2, 20);
 
-        CHECK(bit_exact_f32_vec(y_lut, y_ink));
-        CHECK(bit_exact_f32_vec(y_lut, y_swar));
-        std::printf("GPU_ABBA M=%d N=%d K=%d: DeviceLut=%.4f ms, InklingConst=%.4f ms, SwarTableFree=%.4f ms (0-ULP=PASS)\n",
-                    M, N, K, 0.5 * (t_lut1 + t_lut2), 0.5 * (t_ink1 + t_ink2), 0.5 * (t_sw1 + t_sw2));
+        // Sanity-check GPU reference y_lut1 against host DeviceLut reference on first 16 rows per batch
+        // (within FP32 reduction-order tolerance), then enforce strict 0-ULP bit-exact equality across
+        // ALL 6 ABBA outputs + ALL 6 guard-canary checks!
+        const int check_rows = std::min(N, 16);
+        std::vector<float> y_host_ref(static_cast<size_t>(M) * static_cast<size_t>(check_rows), 0.0f);
+        gemm_iq4_xs_host<Iq4DecodeVariant::DeviceLut>(
+            h_W.data(), h_X.data(), y_host_ref.data(), check_rows, K, M, nullptr, false, &h_lut);
+        bool ref_close_ok = true;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < check_rows; ++n) {
+                const float g_val = y_lut1[static_cast<size_t>(m) * N + n];
+                const float h_val = y_host_ref[static_cast<size_t>(m) * check_rows + n];
+                const float tol = 1e-3f * (1.0f + std::fabs(h_val));
+                if (!std::isfinite(g_val) || std::fabs(g_val - h_val) > tol) {
+                    ref_close_ok = false;
+                }
+            }
+        }
+        const bool eq_lut2 = bit_exact_f32_vec(y_lut1, y_lut2);
+        const bool eq_ink1 = bit_exact_f32_vec(y_lut1, y_ink1);
+        const bool eq_ink2 = bit_exact_f32_vec(y_lut1, y_ink2);
+        const bool eq_swar1 = bit_exact_f32_vec(y_lut1, y_swar1);
+        const bool eq_swar2 = bit_exact_f32_vec(y_lut1, y_swar2);
+        const bool all_canaries_ok = c_lut1 && c_ink1 && c_swar1 && c_swar2 && c_ink2 && c_lut2;
+        const bool all_ok = ref_close_ok && eq_lut2 && eq_ink1 && eq_ink2 && eq_swar1 && eq_swar2 && all_canaries_ok;
+
+        CHECK(ref_close_ok);
+        CHECK(eq_lut2);
+        CHECK(eq_ink1);
+        CHECK(eq_ink2);
+        CHECK(eq_swar1);
+        CHECK(eq_swar2);
+        CHECK(all_canaries_ok);
+        std::printf("GPU_ABBA M=%d N=%d K=%d: DeviceLut=%.4f ms, InklingConst=%.4f ms, SwarTableFree=%.4f ms (0-ULP=%s)\n",
+                    M, N, K, 0.5 * (t_lut1 + t_lut2), 0.5 * (t_ink1 + t_ink2), 0.5 * (t_sw1 + t_sw2),
+                    all_ok ? "PASS" : "FAIL");
 
         sycl::free(d_X, q);
         sycl::free(d_Y_buf, q);

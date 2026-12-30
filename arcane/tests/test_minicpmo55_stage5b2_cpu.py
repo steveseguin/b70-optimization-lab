@@ -20,9 +20,11 @@ Run non-static tests only (while Track A edits are still landing):
       Stage5B2CPUTests.test_oracle_token2mel_fixture_byte_sizes \
       Stage5B2CPUTests.test_repo_cleanliness_no_leftover_artifacts
 """
+import json
 import os
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import tempfile
 import unittest
@@ -361,6 +363,47 @@ class Stage5B2CPUTests(unittest.TestCase):
             p for p in proc.stdout.splitlines() if "stage5b2" in Path(p).name and p not in allowed
         )
         self.assertEqual(stage5b2_extra, [], f"unexpected stage5b2 untracked files: {stage5b2_extra}")
+
+    # ---- 4. Stage 5B2 receipt arithmetic & wording consistency (#790) ---------------
+    def test_stage5b2_receipt_arithmetic_and_wording(self):
+        receipt_json = REPO / "results/minicpmo55-stage5b2-token2mel.json"
+        receipt_md = REPO / "results/minicpmo55-stage5b2-token2mel.md"
+        self.assertTrue(receipt_json.is_file(), f"missing {receipt_json}")
+        self.assertTrue(receipt_md.is_file(), f"missing {receipt_md}")
+
+        data = json.loads(receipt_json.read_text(encoding="utf-8"))
+        e2e = data["live_card4_full_omni_e2e"]
+
+        # Exact 4-run live TTS_UNIT median computed dynamically from raw array.
+        runs = e2e["tts_unit_live_ms_runs"]
+        self.assertEqual(len(runs), 4)
+        expected_median = round(statistics.median(runs), 3)
+        self.assertAlmostEqual(expected_median, 51.915, places=6)
+        self.assertAlmostEqual(e2e["tts_unit_live_ms_median"], expected_median, places=6)
+
+        # token2wav 3-call sum vs total (unassigned overhead transparency).
+        call_sum = round(sum(e2e["token2wav_ref_call_ms"]), 2)
+        total_ms = e2e["token2wav_ref_total_ms"]
+        unassigned = round(total_ms - call_sum, 2)
+        self.assertAlmostEqual(call_sum, 143.33, places=2)
+        self.assertAlmostEqual(unassigned, 10.79, places=2)
+
+        # Standalone ABBA pooled mean/median cross-check from raw arm samples.
+        arms = data["standalone_card4_abba"]["arms"]
+        base_samples = arms["a1"]["samples_ms"] + arms["a2"]["samples_ms"]
+        opt_samples = arms["b1"]["samples_ms"] + arms["b2"]["samples_ms"]
+        self.assertAlmostEqual(statistics.mean(base_samples),
+                               data["standalone_card4_abba"]["base_combined"]["mean_turn_ms"], places=3)
+        self.assertAlmostEqual(statistics.mean(opt_samples),
+                               data["standalone_card4_abba"]["opt_combined"]["mean_turn_ms"], places=3)
+
+        # Markdown receipt wording guards (#790).
+        md = receipt_md.read_text(encoding="utf-8")
+        self.assertIn("estimated serial standalone sum", md.lower())
+        self.assertIn("51.915 ms", md)
+        self.assertIn("143.33 ms", md)
+        self.assertIn("10.79 ms", md)
+        self.assertIn("separate from live-generated", md.lower())
 
 
 if __name__ == "__main__":

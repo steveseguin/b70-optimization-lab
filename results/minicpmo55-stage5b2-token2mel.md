@@ -1,4 +1,4 @@
-# Wave-75M5B2 — MiniCPM-o 5.5 Token2Mel (`1.30×` Speedup, `7.14×` Combined Speech Stack)
+# Wave-75M5B2 — MiniCPM-o 5.5 Token2Mel (`1.30×` Standalone Speedup; Estimated Serial Standalone Sum `7.14×` / `RTF 0.080`)
 
 models: opus=W75M5B2 kimi=W75M5B2 astra=W75M5B2 carbon=W75M5B2
 playbook: docs/intel-xe-kernel-blueprint.md, playbook/PATTERNS.md, playbook/hardware/intel-bmg-g31.md
@@ -34,9 +34,12 @@ Promoted the winning **`3pass_8x4`** kernel design in `arcane/src/models/minicpm
 | `v2` `3pass_4x8` | `62.82` | `1.28×` | `30` | Strong register reuse with zero barriers |
 | **`v2` `3pass_8x4` (Winner)** | **`61.44`** | **`1.31×`** | **`30`** | Promoted (`61.74 ms` median in clean post-strip solo ABBA) |
 
-## Combined Stage 5 Speech Stack (`3.16 s` Turn = `3 × 25`-Code Units)
-- **`HEAD` baseline:** `3 × 534.03 + 122.11 + 80.51 = 1,804.71 ms` (`RTF 0.571`)
-- **After `5A + 5B1 + 5B2`:** `3 × 41.47 + 66.76 + 61.74 = 252.92 ms` (`RTF 0.080`, **`7.14×` faster**)
+## Estimated Serial Standalone Sum — Stage 5 Speech Stack (`3.16 s` Turn = `3 × 25`-Code Units)
+> [!NOTE]
+> The combined figures below (`7.14×` / `RTF 0.080`) are an **estimated serial standalone sum** of the three separately measured standalone component ABBA medians (`3 × Talker + Vocoder + Token2Mel`), **not** an observed integrated end-to-end speedup (integrated runtime includes orchestration, synchronization, and shared-card contention).
+
+- **`HEAD` baseline (estimated serial standalone sum):** `3 × 534.03 + 122.11 + 80.51 = 1,804.706 ms` (`RTF 0.571`)
+- **After `5A + 5B1 + 5B2` (estimated serial standalone sum):** `3 × 41.474 + 66.760 + 61.741 = 252.923 ms` (`RTF 0.080`, **`7.135×` / `~7.14×` estimated serial standalone sum**)
 
 ## Parity, Gates & Audits
 - **Oracle parity (Card 4 vs `llama.cpp-omni`):**
@@ -46,6 +49,9 @@ Promoted the winning **`3pass_8x4`** kernel design in `arcane/src/models/minicpm
   - `begin_turn(42)` bit-exact `0.0`; all 5 edge cases passed (`final_only_1_T2`, `nonfinal_5_T4`, `final_4_T8`, `nonfinal_28_T50`, `final_1_T2`).
 - **Whole-binary `.ze_info` (`b56a8655fb9a…`):** `73` images, `6,503` kernels (`+3` vs `6,500`), **`6/19/31 (+0/+0/+0)`**, `RESOURCE_SET_EQUAL=True`, `MCO_RESOURCE_KERNELS=[]`.
 - **`env-check --no-allowlist`:** `ok: true`, `66/0/0/0/0/0`.
-- **Live Card-4 full-omni E2E (`passed: true`, `DIFF=0` faults):** startup `11.84 s` (engine load `11.48 s`), VRAM `23.84 GiB` (`vision 1160 / audio 687 / tts 987 / token2wav 1056 MiB`), `@@CAP` 5/5 `=1`, `token2wav_ref` `75,840` samples / **`cos_vs_oracle_wav = 0.999999945`**, `tts_unit_live` **`51.90 ms` median** (`24/25` exact ref codes), `duplex_snap_rewind` exact top-1 match.
+- **Live Card-4 full-omni E2E (`passed: true`, `DIFF=0` faults):** startup `11.84 s` (engine load `11.48 s`), VRAM `23.84 GiB` (`vision 1160 / audio 687 / tts 987 / token2wav 1056 MiB`), `@@CAP` 5/5 `=1`:
+  - `token2wav_ref` (`75,840` samples): **`cos_vs_oracle_wav = 0.999999945`** — **numerical parity against fixed reference codes & oracle waveform** (separate from live-generated `tts_unit_live` codes). The 3 individual `token2wav_ref_call_ms` timings (`0.46 + 38.89 + 103.98`) sum to **`143.33 ms`** vs the reported `154.12 ms` `token2wav_ref_total_ms` (**`10.79 ms` unassigned overhead** outside the 3 timed calls; keep this integrated clock/scope distinct from standalone component ABBA sums).
+  - `tts_unit_live` (4 runs: `55.96 / 51.89 / 51.93 / 51.90 ms`): exact 4-run median **`51.915 ms` (`~51.92 ms`)**, with **`24/25` exact code match against reference output** (numerical parity against reference output, separate from live-generated code identity across prompts).
+  - `duplex_snap_rewind`: exact top-1 match.
 - **Audits:** Carbon Pro **`PASS`** (`0 P0 / 0 P1 / 3` non-blocking `P2`, line-22 truncated comment fixed); Codex Astra 6.3 **`PASS`** (`0 P0 / 0 P1 / 0 P2`, verified 486 GEMM, 140 conv, and 1,462,272 window/history configs).
 - **CPU tests:** `27/27 OK` (`stage5b2 4/4`, `stage5b1 5/5`, `stage5a 5/5`, `stage4b 13/13`).

@@ -56,6 +56,7 @@ struct FakeKvDriver {
     bool write_partial_scratch_handle_on_fail = false;
     bool fail_h2d = false;
     bool throw_h2d = false;
+    bool write_partial_bcs_fence_on_h2d_fail = false;
     bool fail_bcs = false;
     bool throw_bcs = false;
     bool fail_compute = false;
@@ -97,8 +98,14 @@ struct FakeKvDriver {
         b.submit_h2d_copy = [this](uint64_t host_h, uint64_t gpu_h, uint64_t bytes, uint64_t& out_fence) -> bool {
             std::lock_guard<std::mutex> lk(mu);
             event_log.push_back("h2d:" + std::to_string(host_h) + "->" + std::to_string(gpu_h) + ":" + std::to_string(bytes));
-            if (throw_h2d) throw std::runtime_error("injected h2d throw");
-            if (fail_h2d) return false;
+            if (throw_h2d || fail_h2d) {
+                if (write_partial_bcs_fence_on_h2d_fail) {
+                    out_fence = ++next_bcs_fence;
+                    event_log.push_back("partial_bcs_fence:" + std::to_string(out_fence));
+                }
+                if (throw_h2d) throw std::runtime_error("injected h2d throw");
+                return false;
+            }
             if (live_scratch_handles.count(gpu_h) == 0) return false;
             out_fence = ++next_bcs_fence;
             return true;
@@ -555,6 +562,65 @@ void test_partial_alloc_throwing_copy_and_aba_lease_seq() {
     }
 }
 
+void test_partial_bcs_fence_quarantine() {
+    FakeKvDriver drv;
+    b70::HostKvLayerStager stager;
+    b70::HostKvLayerStageConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_scratch_bytes = 64ull << 20;
+    CHECK(stager.configure(cfg, drv.make_backend()) == b70::HostKvStageStatus::Ok);
+    const uint64_t ep = stager.kv_epoch();
+
+    // (a) submit_h2d_copy writes nonzero bcs_fence_id then returns false -> scratch quarantined!
+    drv.write_partial_bcs_fence_on_h2d_fail = true;
+    drv.fail_h2d = true;
+    b70::LayerStageLease l;
+    CHECK(stager.stage_or_reuse_layer({0, 100, 4096, 16ull << 20, ep}, l) ==
+          b70::HostKvStageStatus::H2DCopyFailed);
+    CHECK(!l.valid() && !stager.metrics().staged_valid);
+
+    // Pause BCS completion: next stage MUST NOT overwrite scratch & shutdown MUST NOT free scratch!
+    drv.fail_h2d = false;
+    drv.write_partial_bcs_fence_on_h2d_fail = false;
+    drv.fail_bcs = true;
+    drv.event_log.clear();
+    CHECK(stager.stage_or_reuse_layer({1, 101, 4096, 16ull << 20, ep}, l) ==
+          b70::HostKvStageStatus::BcsCopyFenceFailed);
+    CHECK(drv.event_log.size() == 1u && drv.event_log[0].rfind("wait_bcs:", 0) == 0);
+    CHECK(stager.shutdown() == b70::HostKvStageStatus::BcsCopyFenceFailed);
+    CHECK(drv.live_scratch_count() == 1u);
+
+    // Unpause BCS completion: next stage drains prior partial fence strictly BEFORE fresh H2D!
+    drv.fail_bcs = false;
+    drv.event_log.clear();
+    CHECK(stager.stage_or_reuse_layer({1, 101, 4096, 16ull << 20, ep}, l) ==
+          b70::HostKvStageStatus::StagedFresh);
+    CHECK(drv.event_log.size() == 3u);
+    CHECK(drv.event_log[0].rfind("wait_bcs:", 0) == 0);
+    CHECK(drv.event_log[1].rfind("h2d:101->", 0) == 0);
+    CHECK(drv.event_log[2].rfind("wait_bcs:", 0) == 0);
+    l.release();
+
+    // (b) submit_h2d_copy writes nonzero bcs_fence_id then throws -> shutdown blocked until drained!
+    drv.write_partial_bcs_fence_on_h2d_fail = true;
+    drv.throw_h2d = true;
+    CHECK(stager.stage_or_reuse_layer({2, 102, 4096, 16ull << 20, ep}, l) ==
+          b70::HostKvStageStatus::H2DCopyFailed);
+    drv.throw_h2d = false;
+    drv.write_partial_bcs_fence_on_h2d_fail = false;
+    drv.fail_bcs = true;
+    CHECK(stager.shutdown() == b70::HostKvStageStatus::BcsCopyFenceFailed);
+    CHECK(drv.live_scratch_count() == 1u);
+
+    drv.fail_bcs = false;
+    drv.event_log.clear();
+    CHECK(stager.shutdown() == b70::HostKvStageStatus::Ok);
+    CHECK(drv.event_log.size() == 2u);
+    CHECK(drv.event_log[0].rfind("wait_bcs:", 0) == 0);
+    CHECK(drv.event_log[1].rfind("free_scratch_try:", 0) == 0);
+    CHECK(drv.live_scratch_count() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -563,6 +629,7 @@ int main() {
     test_rollbacks_free_retention_and_foreign_rejection();
     test_concurrent_tsan_stress();
     test_partial_alloc_throwing_copy_and_aba_lease_seq();
+    test_partial_bcs_fence_quarantine();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();

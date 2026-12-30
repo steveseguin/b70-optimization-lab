@@ -66,6 +66,7 @@ struct FakeStreamDriver {
     bool write_partial_host_handle_on_fail = false;
     bool fail_h2d = false;
     bool throw_h2d = false;
+    bool write_partial_bcs_fence_on_h2d_fail = false;
     bool fail_bcs_wait = false;
     bool throw_bcs_wait = false;
     bool fail_compute_wait = false;
@@ -137,8 +138,14 @@ struct FakeStreamDriver {
         b.submit_h2d_copy = [this](uint64_t host_h, uint64_t gpu_h, uint64_t bytes, uint64_t& out_fence) -> bool {
             std::lock_guard<std::mutex> lk(mu);
             event_log.push_back("h2d:" + std::to_string(host_h) + "->" + std::to_string(gpu_h) + ":" + std::to_string(bytes));
-            if (throw_h2d) throw std::runtime_error("injected h2d throw");
-            if (fail_h2d) return false;
+            if (throw_h2d || fail_h2d) {
+                if (write_partial_bcs_fence_on_h2d_fail) {
+                    out_fence = ++next_bcs_fence;
+                    event_log.push_back("partial_bcs_fence:" + std::to_string(out_fence));
+                }
+                if (throw_h2d) throw std::runtime_error("injected h2d throw");
+                return false;
+            }
             if (live_host_handles.count(host_h) == 0 || live_gpu_handles.count(gpu_h) == 0) return false;
             out_fence = ++next_bcs_fence;
             return true;
@@ -641,11 +648,12 @@ void test_partial_alloc_throwing_copy_and_aba_lease_seq() {
         CHECK(drv.live_host_count() == 0u);
         CHECK(ring.metrics().pinned_host_bytes == 0u);
 
-        // (c) Partial host handle + throw + free_pinned_host failure -> retained & reclaimed!
+        // (c) Partial host handle + throw + free_pinned_host failure -> retained & charged in budget until reclaimed!
         drv.fail_host_free = true;
         CHECK(ring.register_host_slab(1, 8ull << 20) == b70::VisionStreamStatus::HostAllocFailed);
         CHECK(drv.live_host_count() == 1u);
-        CHECK(ring.metrics().pinned_host_bytes == 0u);
+        CHECK(ring.metrics().pinned_host_bytes == (8ull << 20));
+        CHECK(ring.metrics().pending_host_free_bytes == (8ull << 20));
         CHECK(ring.pending_host_free_handles().size() == 1u);
 
         drv.fail_host_free = false;
@@ -653,6 +661,8 @@ void test_partial_alloc_throwing_copy_and_aba_lease_seq() {
         drv.write_partial_host_handle_on_fail = false;
         CHECK(ring.retry_pending_frees() == b70::VisionStreamStatus::Ok);
         CHECK(drv.live_host_count() == 0u);
+        CHECK(ring.metrics().pinned_host_bytes == 0u);
+        CHECK(ring.metrics().pending_host_free_bytes == 0u);
         CHECK(ring.shutdown() == b70::VisionStreamStatus::Ok);
         CHECK(drv.live_gpu_count() == 0u);
     }
@@ -766,6 +776,116 @@ void test_partial_alloc_throwing_copy_and_aba_lease_seq() {
     }
 }
 
+void test_pending_host_budget_cap_and_partial_bcs_quarantine() {
+    // 1. Cap=16 MiB failed-partial-free budget enforcement: pending physical host bytes
+    //    MUST stay charged in pinned_host_bytes until retry_pending_frees() succeeds!
+    {
+        FakeStreamDriver drv;
+        b70::VisionWeightStreamRing ring;
+        b70::VisionStreamRingConfig cfg{};
+        cfg.enabled = true;
+        cfg.slot_count = 2;
+        cfg.slot_bytes = 16ull << 20;
+        cfg.max_scratch_bytes = 32ull << 20;
+        cfg.max_pinned_host_bytes = 16ull << 20; // exact 16 MiB cap!
+        CHECK(ring.configure(cfg, drv.make_backend()) == b70::VisionStreamStatus::Ok);
+
+        drv.write_partial_host_handle_on_fail = true;
+        drv.fail_host_alloc = true;
+        drv.fail_host_free = true;
+        CHECK(ring.register_host_slab(1, 16ull << 20) == b70::VisionStreamStatus::HostAllocFailed);
+        CHECK(drv.live_host_count() == 1u);
+        CHECK(ring.metrics().pinned_host_bytes == (16ull << 20));
+        CHECK(ring.metrics().pending_host_free_bytes == (16ull << 20));
+
+        // Second 16 MiB registration MUST fail closed with HostBudgetExceeded (NO 32 MiB cap bypass!).
+        drv.fail_host_alloc = false;
+        CHECK(ring.register_host_slab(2, 16ull << 20) == b70::VisionStreamStatus::HostBudgetExceeded);
+        CHECK(drv.live_host_count() == 1u);
+        CHECK(ring.metrics().host_budget_rejections == 1u);
+
+        // Once retry_pending_frees() succeeds, budget drops to 0 and layer 2 registers cleanly!
+        drv.fail_host_free = false;
+        drv.write_partial_host_handle_on_fail = false;
+        CHECK(ring.retry_pending_frees() == b70::VisionStreamStatus::Ok);
+        CHECK(drv.live_host_count() == 0u);
+        CHECK(ring.metrics().pinned_host_bytes == 0u);
+        CHECK(ring.metrics().pending_host_free_bytes == 0u);
+        CHECK(ring.register_host_slab(2, 16ull << 20) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.metrics().pinned_host_bytes == (16ull << 20));
+        CHECK(ring.shutdown() == b70::VisionStreamStatus::Ok);
+        CHECK(drv.live_gpu_count() == 0u && drv.live_host_count() == 0u);
+    }
+
+    // 2. Partial nonzero bcs_fence_id quarantine on prefetch_layer return-false AND throw:
+    //    blocks consumption, blocks overwrite on next prefetch, AND blocks GPU/host free on shutdown
+    //    until wait_bcs_copy_done(partial_fence) succeeds!
+    {
+        FakeStreamDriver drv;
+        b70::VisionWeightStreamRing ring;
+        b70::VisionStreamRingConfig cfg{};
+        cfg.enabled = true;
+        cfg.slot_count = 2;
+        cfg.slot_bytes = 16ull << 20;
+        cfg.max_scratch_bytes = 32ull << 20;
+        cfg.max_pinned_host_bytes = 64ull << 20;
+        CHECK(ring.configure(cfg, drv.make_backend()) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.register_host_slab(1, 8ull << 20) == b70::VisionStreamStatus::Ok);
+        CHECK(ring.register_host_slab(2, 8ull << 20) == b70::VisionStreamStatus::Ok);
+
+        // Quarantine slot 0 via return-false with partial nonzero bcs_fence_id!
+        drv.write_partial_bcs_fence_on_h2d_fail = true;
+        drv.fail_h2d = true;
+        uint32_t s = 99;
+        CHECK(ring.prefetch_layer(1, s) == b70::VisionStreamStatus::H2DCopyFailed);
+        CHECK(ring.metrics().quarantined_slots == 1u);
+
+        // Quarantine slot 1 via throw with partial nonzero bcs_fence_id!
+        drv.fail_h2d = false;
+        drv.throw_h2d = true;
+        CHECK(ring.prefetch_layer(2, s) == b70::VisionStreamStatus::H2DCopyFailed);
+        CHECK(ring.metrics().quarantined_slots == 2u);
+
+        // Neither quarantined slot is consumable!
+        b70::ScratchSlotLease lease;
+        CHECK(ring.acquire_ready_slot(1, lease) == b70::VisionStreamStatus::SlotNotReady);
+        CHECK(ring.acquire_ready_slot(2, lease) == b70::VisionStreamStatus::SlotNotReady);
+
+        // Pause BCS completion: next prefetch MUST NOT overwrite, shutdown MUST NOT free GPU or host!
+        drv.throw_h2d = false;
+        drv.write_partial_bcs_fence_on_h2d_fail = false;
+        drv.fail_bcs_wait = true;
+        drv.event_log.clear();
+        CHECK(ring.prefetch_layer(1, s) == b70::VisionStreamStatus::BcsCopyFenceFailed);
+        CHECK(drv.event_log.size() == 1u);
+        CHECK(drv.event_log[0].rfind("wait_bcs:", 0) == 0); // ZERO h2d overwrite!
+        CHECK(ring.metrics().quarantined_slots == 2u);
+
+        drv.event_log.clear();
+        CHECK(ring.shutdown() == b70::VisionStreamStatus::BcsCopyFenceFailed);
+        CHECK(drv.live_gpu_count() == 2u);
+        CHECK(drv.live_host_count() == 2u);
+        CHECK(ring.metrics().quarantined_slots == 2u);
+
+        // Unpause BCS completion: prefetch drains quarantined slot 0 BEFORE submitting fresh H2D!
+        drv.fail_bcs_wait = false;
+        drv.event_log.clear();
+        CHECK(ring.prefetch_layer(1, s) == b70::VisionStreamStatus::Ok);
+        CHECK(drv.event_log.size() == 2u);
+        CHECK(drv.event_log[0].rfind("wait_bcs:", 0) == 0);
+        CHECK(drv.event_log[1].rfind("h2d:", 0) == 0);
+        CHECK(ring.metrics().quarantined_slots == 1u);
+
+        // Shutdown drains remaining quarantined slot 1 + ready slot 0 BEFORE freeing GPU & host!
+        drv.event_log.clear();
+        CHECK(ring.shutdown() == b70::VisionStreamStatus::Ok);
+        CHECK(drv.live_gpu_count() == 0u && drv.live_host_count() == 0u);
+        CHECK(drv.event_log.size() >= 6u);
+        CHECK(drv.event_log[0].rfind("wait_bcs:", 0) == 0);
+        CHECK(drv.event_log[1].rfind("wait_bcs:", 0) == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -776,6 +896,7 @@ int main() {
     test_foreign_ring_and_stale_epoch_rejection();
     test_concurrent_tsan_stress();
     test_partial_alloc_throwing_copy_and_aba_lease_seq();
+    test_pending_host_budget_cap_and_partial_bcs_quarantine();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();

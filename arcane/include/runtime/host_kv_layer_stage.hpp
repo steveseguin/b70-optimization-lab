@@ -706,6 +706,7 @@ public:
 
         uint64_t gpu_handle = 0;
         uint64_t wait_compute_fence = 0;
+        uint64_t wait_bcs_fence = 0;
         uint64_t captured_cfg_epoch = 0;
         uint64_t captured_kv_epoch = 0;
         uint64_t captured_layer_ver = 0;
@@ -768,12 +769,40 @@ public:
             core_->stage_op_in_flight = true;
             gpu_handle = core_->gpu_scratch_handle;
             wait_compute_fence = core_->pending_compute_fence_id;
+            wait_bcs_fence = core_->pending_bcs_fence_id;
             captured_cfg_epoch = core_->config_epoch;
             captured_kv_epoch = core_->kv_epoch;
             captured_layer_ver = cur_ver;
         }
 
-        // Step 1: Wait on prior consumer's compute-done fence BEFORE overwriting GPU scratch!
+        // Step 1a: If a prior failed/thrown submit_h2d_copy or wait_bcs left a quarantined
+        // pending_bcs_fence_id on the scratch buffer, drain it strictly BEFORE overwriting scratch!
+        if (wait_bcs_fence != 0u) {
+            bool prev_bcs_done = false;
+            bool prev_bcs_threw = false;
+            try {
+                prev_bcs_done = backend_copy.wait_bcs_copy_done(wait_bcs_fence);
+            } catch (...) {
+                prev_bcs_done = false;
+                prev_bcs_threw = true;
+            }
+            if (!prev_bcs_done) {
+                std::lock_guard<std::mutex> lk(core_->mu);
+                ++core_->metrics.bcs_fence_failures;
+                if (prev_bcs_threw) ++core_->metrics.bcs_fence_exceptions;
+                core_->staged_valid = false;
+                core_->stage_op_in_flight = false;
+                core_->state_cv.notify_all();
+                return HostKvStageStatus::BcsCopyFenceFailed;
+            }
+            std::lock_guard<std::mutex> lk(core_->mu);
+            ++core_->metrics.bcs_fences_waited;
+            if (core_->pending_bcs_fence_id == wait_bcs_fence) {
+                core_->pending_bcs_fence_id = 0;
+            }
+        }
+
+        // Step 1b: Wait on prior consumer's compute-done fence BEFORE overwriting GPU scratch!
         if (wait_compute_fence != 0u) {
             bool compute_done = false;
             bool compute_threw = false;
@@ -808,13 +837,18 @@ public:
         } catch (...) {
             copy_ok = false;
             copy_threw = true;
-            bcs_fence_id = 0;
+            // Do NOT zero bcs_fence_id: if async BCS DMA was submitted before returning
+            // false or throwing, quarantine pending_bcs_fence_id fail-closed until drained!
         }
 
         if (!copy_ok) {
-            // Scratch may have been partially touched -> mark staged_valid = false fail-closed!
+            // Scratch may have been partially touched -> mark staged_valid = false and
+            // preserve any nonzero partial bcs_fence_id fail-closed!
             std::lock_guard<std::mutex> lk(core_->mu);
             core_->staged_valid = false;
+            if (bcs_fence_id != 0u) {
+                core_->pending_bcs_fence_id = bcs_fence_id;
+            }
             core_->stage_op_in_flight = false;
             ++core_->metrics.h2d_copy_failures;
             if (copy_threw) ++core_->metrics.h2d_copy_exceptions;
