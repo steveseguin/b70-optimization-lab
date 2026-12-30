@@ -3509,8 +3509,9 @@ int main(int argc, char** argv) {
             auto tok = load_tokenizer();
             CliInklingEngine eng(model_path, cards, max_ctx, use_wide ? eff_seqs : 1, use_wide, draft_path,
                                  ink_spec, ink_mode, vision_path, cache_load, cache_save, serve);
-            if (pci_cards_given && !eng.pci_bdfs.empty() && eng.pci_bdfs != resolved_pci_bdfs) {
-                throw std::runtime_error("runtime PCI card order changed during load (expected " + pci_cards_joined + ")");
+            if (const std::string err = b70::verify_loaded_pci_bdfs(pci_cards_given, resolved_pci_bdfs, eng.pci_bdfs);
+                !err.empty()) {
+                throw std::runtime_error(err);
             }
             if (use_wide && eng.q8_kv) {
                 if (std::string_view(engine_kv_name(eng)) == "q4")
@@ -4105,8 +4106,9 @@ int main(int argc, char** argv) {
                                  dflash_dir, dflash_dir.empty() ? -1 : spec_k,
                                  quality, speed_topk_cfg, speed_delta_cfg, decode_wire, mtp_weights, serve,
                                  serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
-        if (pci_cards_given && !eng.pci_bdfs.empty() && eng.pci_bdfs != resolved_pci_bdfs) {
-            throw std::runtime_error("runtime PCI card order changed during load (expected " + pci_cards_joined + ")");
+        if (const std::string err = b70::verify_loaded_pci_bdfs(pci_cards_given, resolved_pci_bdfs, eng.pci_bdfs);
+            !err.empty()) {
+            throw std::runtime_error(err);
         }
         if (eng.cfg.arch == "deepseek41" && eng.mode != quality)
             throw std::runtime_error("deepseek41 graph did not activate the requested quality mode");

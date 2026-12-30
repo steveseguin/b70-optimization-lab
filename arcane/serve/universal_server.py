@@ -4473,8 +4473,10 @@ class _PipeWriter:
     cannot recycle the descriptor under a pending write.
     """
 
-    def __init__(self, fd: int):
+    def __init__(self, fd: int, *, clock=None):
         self._fd = os.dup(fd)
+        self._clock = clock
+        self._last_write_finish_ts: float | None = None
         self._requests = queue.Queue(maxsize=1)
         self._stopping = threading.Event()
         self._poisoned = False
@@ -4485,6 +4487,9 @@ class _PipeWriter:
         except BaseException:
             os.close(self._fd)
             raise
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
 
     def _run(self) -> None:
         try:
@@ -4507,12 +4512,21 @@ class _PipeWriter:
                             raise BrokenPipeError("engine writer stopped")
                         if self._poisoned:
                             raise BrokenPipeError("engine stdin pipe corrupted after failed write")
-                        if deadline is not None and time.monotonic() >= deadline:
+                        if deadline is not None and self._now() >= deadline:
                             raise TimeoutError("engine stdin write timed out")
                         written = os.write(self._fd, remaining)
                         if written <= 0:
                             raise BrokenPipeError("engine stdin closed")
                         remaining = remaining[written:]
+                    # Record actual writer completion timestamp immediately after final os.write (#571).
+                    finish_ts = self._now()
+                    self._last_write_finish_ts = finish_ts
+                    if self._stopping.is_set():
+                        raise BrokenPipeError("engine writer stopped")
+                    if self._poisoned:
+                        raise BrokenPipeError("engine stdin pipe corrupted after failed write")
+                    if deadline is not None and finish_ts > deadline:
+                        raise TimeoutError("engine stdin write timed out")
                 except Exception as exc:
                     self._poisoned = True
                     with suppress(concurrent.futures.InvalidStateError):
@@ -4531,7 +4545,7 @@ class _PipeWriter:
             raise BrokenPipeError("engine writer stopped")
         if self._poisoned:
             raise BrokenPipeError("engine stdin pipe corrupted after failed write")
-        if deadline is not None and deadline <= time.monotonic():
+        if deadline is not None and deadline <= self._now():
             raise TimeoutError("engine stdin write timed out")
         reply = concurrent.futures.Future()
         # EngineWorker's lock serializes every call. A full queue signals
@@ -4541,14 +4555,14 @@ class _PipeWriter:
         except queue.Full:
             raise BrokenPipeError("engine stdin writer already busy") from None
         while True:
-            timeout = 0.2 if deadline is None else max(0.0, min(0.2, deadline - time.monotonic()))
+            timeout = 0.2 if deadline is None else max(0.0, min(0.2, deadline - self._now()))
             try:
                 reply.result(timeout=timeout)
                 return
             except concurrent.futures.TimeoutError:
                 if self._stopping.is_set():
                     raise BrokenPipeError("engine writer stopped") from None
-                if deadline is not None and time.monotonic() >= deadline:
+                if deadline is not None and self._now() >= deadline:
                     self._poisoned = True
                     raise TimeoutError("engine stdin write timed out") from None
 
@@ -6020,7 +6034,14 @@ class EngineWorker:
         self.supports_kv_layout = False
         self.observed_kv_layout: str | None = None
         self.observed_kv_scale: str | None = None
-        self._requested_muse_global_fp4, self._requested_muse_global_fp4_fmt = _parse_muse_global_fp4_env(proc_env)
+        # Defer strict Muse FP4 env parsing until @@READY confirms arch == "muse-glimmer" (#714),
+        # so malformed inherited Muse-only env vars never reject unrelated Qwen/DeepSeek workers.
+        self._muse_fp4_env: dict[str, str] = {
+            k: proc_env[k] for k in ("B70_MUSE_GLOBAL_KV_FP4", "B70_MUSE_GLOBAL_KV_FP4_FMT")
+            if k in proc_env
+        }
+        self._requested_muse_global_fp4 = False
+        self._requested_muse_global_fp4_fmt: str | None = None
         self.mode = mode
         self.requested_mode = mode
         self.wire = "f32"
@@ -6192,7 +6213,14 @@ class EngineWorker:
                 "Rebuild or update the worker."
             )
         # Wave-2AO (#714): Muse global FP4 KV opt-in (B70_MUSE_GLOBAL_KV_FP4=1) must fail closed on
-        # unsupported modes/topologies and on older binaries that omit kv_layout/kv_scale (missing = unknown).
+        # malformed env values, unsupported modes/topologies, and older binaries omitting kv_layout/kv_scale,
+        # scoped strictly to confirmed Muse arch so unrelated Qwen/DeepSeek workers ignore Muse-only env vars.
+        if getattr(self, "arch", "") == "muse-glimmer":
+            muse_env = getattr(self, "_muse_fp4_env", None)
+            if muse_env is not None:
+                req_fp4, req_fmt = _parse_muse_global_fp4_env(muse_env)
+                self._requested_muse_global_fp4 = req_fp4
+                self._requested_muse_global_fp4_fmt = req_fmt
         if getattr(self, "arch", "") == "muse-glimmer" and getattr(self, "_requested_muse_global_fp4", False):
             req_kv = getattr(self, "requested_kv", None)
             req_mode = getattr(self, "requested_mode", getattr(self, "mode", None))

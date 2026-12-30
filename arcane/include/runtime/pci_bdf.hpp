@@ -225,4 +225,59 @@ inline std::string format_pci_bdfs_cap(const std::vector<std::string>& bdfs) {
     return any ? cap : std::string{};
 }
 
+// Per-TU / per-thread rank PCI BDF recorder (#680).
+// ModelGraphBase activates a sink during graph construction so DeviceContext constructors in
+// the same translation unit (including dynamically-loaded PackV1 packs) record the actual
+// PCI BDF of each created rank context in exact rank order without re-enumerating devices.
+inline std::vector<std::string>*& active_graph_pci_bdfs_sink() noexcept {
+    thread_local std::vector<std::string>* sink = nullptr;
+    return sink;
+}
+
+inline void record_created_rank_pci_bdf(const std::string& bdf) {
+    if (auto* sink = active_graph_pci_bdfs_sink()) {
+        sink->push_back(bdf);
+    }
+}
+
+// Post-load fail-closed PCI BDF confirmation (#680).
+// When pci_cards_given is true, loaded_bdfs MUST be non-empty, have exact cardinality matching
+// expected_bdfs, contain no empty/unparsable entries, and match exact rank order.
+// Legacy ordinal launches (pci_cards_given == false) are unchanged and return "".
+inline std::string verify_loaded_pci_bdfs(
+    bool pci_cards_given,
+    const std::vector<std::string>& expected_bdfs,
+    const std::vector<std::string>& loaded_bdfs
+) {
+    if (!pci_cards_given) return {};
+    if (expected_bdfs.empty()) {
+        return "--pci-cards: internal error (empty expected PCI BDF list)";
+    }
+    if (loaded_bdfs.empty()) {
+        return "--pci-cards: post-load PCI BDF confirmation unavailable "
+               "(loaded rank contexts reported no PCI addresses; refusing unconfirmed launch)";
+    }
+    if (loaded_bdfs.size() != expected_bdfs.size()) {
+        return "--pci-cards: post-load PCI card count mismatch (expected " +
+               std::to_string(expected_bdfs.size()) + ", loaded " +
+               std::to_string(loaded_bdfs.size()) + ")";
+    }
+    for (size_t i = 0; i < loaded_bdfs.size(); ++i) {
+        std::string expected_canon;
+        if (!parse_pci_bdf(expected_bdfs[i], expected_canon)) {
+            return "--pci-cards: internal error (invalid expected PCI BDF '" + expected_bdfs[i] + "')";
+        }
+        std::string loaded_canon;
+        if (loaded_bdfs[i].empty() || !parse_pci_bdf(loaded_bdfs[i], loaded_canon)) {
+            return "--pci-cards: post-load PCI BDF unavailable for rank " + std::to_string(i) +
+                   " (refusing unconfirmed launch)";
+        }
+        if (loaded_canon != expected_canon) {
+            return "--pci-cards: post-load PCI card order/identity mismatch at rank " + std::to_string(i) +
+                   " (expected " + expected_canon + ", loaded " + loaded_canon + ")";
+        }
+    }
+    return {};
+}
+
 } // namespace b70

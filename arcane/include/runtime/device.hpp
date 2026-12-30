@@ -568,12 +568,18 @@ struct DeviceContext {
     explicit DeviceContext(const sycl::device& d, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), pci_bdf(l0_device_pci_bdf(d)), ctx(d),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) { log_geometry(); }
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {
+        record_created_rank_pci_bdf(pci_bdf);
+        log_geometry();
+    }
     // The same in an existing context of d (e.g. a process-owned one shared with an exchange-buffer pool).
     DeviceContext(const sycl::device& d, const sycl::context& c, int idx, bool discard_ev = false)
         : card_idx(idx), prof_enabled(b70_prof_enabled()),
           discard_events(!prof_enabled && discard_ev), dev(d), pci_bdf(l0_device_pci_bdf(d)), ctx(c),
-          q(ctx, d, make_queue_props(prof_enabled, discard_events)) { log_geometry(); }
+          q(ctx, d, make_queue_props(prof_enabled, discard_events)) {
+        record_created_rank_pci_bdf(pci_bdf);
+        log_geometry();
+    }
 
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;
