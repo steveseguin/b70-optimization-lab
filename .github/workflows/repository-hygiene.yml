@@ -1516,6 +1516,14 @@ jobs:
             -Iarcane/include -Iarcane/include/runtime \
             arcane/tests/test_tp_exchange_prefetch_pacer_653_cpu.cpp -o "$RUNNER_TEMP/test_tp_exchange_prefetch_pacer_653_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_tp_exchange_prefetch_pacer_653_cpu"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -DB70_SHARED_HOST_ONLY -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/kernels/quant \
+            arcane/tests/test_iq4_xs_tablefree_693_gpu.cpp -o "$RUNNER_TEMP/test_iq4_xs_tablefree_693_host"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_iq4_xs_tablefree_693_host"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Iarcane/include -Iarcane/include/runtime \
+            arcane/tests/test_wide_d2d_prefix_copy_636_cpu.cpp -o "$RUNNER_TEMP/test_wide_d2d_prefix_copy_636_cpu"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_wide_d2d_prefix_copy_636_cpu"
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5a_cpu.py
           python3 -B -m unittest -v arcane/tests/test_minicpmo55_stage5b1_cpu.py
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
