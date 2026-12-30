@@ -18,6 +18,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -250,141 +251,335 @@ inline void build_condition_cpu_ref(
 #ifndef B70_MINICPMO_CPU_ONLY
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include "loaders/gguf.hpp"
 
 namespace b70::minicpmo_tts {
 namespace detail {
 
-struct GemmF16Kernel {
+// Every ND-range kernel below requires sub-group 16 and 128 GRF. icpx does not accept the
+// [[sycl::reqd_sub_group_size(16)]] attribute next to a properties list, so both are properties.
+inline auto simd16_grf128() {
+    return sycl::ext::oneapi::experimental::properties{
+        sycl::ext::intel::experimental::grf_size<128>,
+        sycl::ext::oneapi::experimental::sub_group_size<16>};
+}
+
+static constexpr int kSimd = 16;
+static constexpr int kGroupColumns = 8;                      // sub-groups (= output columns) per work-group
+static constexpr int kColumnGroup = kGroupColumns * kSimd;   // 128 work-items
+static constexpr int kLaneStride = kSimd * 8;                // inputs one sub-group reads per loop step
+static constexpr int kRowTile = 4;                           // prefill rows sharing one weight load
+static constexpr int kNormGroup = kHidden / 4;               // one float4 per work-item, 12 sub-groups
+
+static_assert(kHidden % kLaneStride == 0 && kLlmHidden % kLaneStride == 0 && kFFN % kLaneStride == 0);
+static_assert(kHidden % kGroupColumns == 0 && kFFN % kGroupColumns == 0 && kHeadDim % kGroupColumns == 0);
+static_assert(kNormGroup == kHeads * kSimd && kHeadDim == kSimd * 4);
+
+using Half8 = sycl::vec<sycl::half, 8>;
+using Half4 = sycl::vec<sycl::half, 4>;
+using Float4 = sycl::vec<float, 4>;
+
+// Arena offsets are 64-byte aligned and row strides are multiples of 8 elements,
+// so these addresses always satisfy the vector types' natural alignment.
+inline Half8 load_half8(const sycl::half* p) {
+    Half8 v;
+    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                       sycl::access::decorated::no>(p));
+    return v;
+}
+inline Half4 load_half4(const sycl::half* p) {
+    Half4 v;
+    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                       sycl::access::decorated::no>(p));
+    return v;
+}
+inline Float4 load_float4(const float* p) {
+    Float4 v;
+    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                       sycl::access::decorated::no>(p));
+    return v;
+}
+inline void store_float4(float* p, const Float4& v) {
+    v.store(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                        sycl::access::decorated::no>(p));
+}
+
+inline float dot_half8_float8(const Half8& w, const Float4& lo, const Float4& hi) {
+    float sum = lo[0] * static_cast<float>(w[0]);
+    sum += lo[1] * static_cast<float>(w[1]);
+    sum += lo[2] * static_cast<float>(w[2]);
+    sum += lo[3] * static_cast<float>(w[3]);
+    sum += hi[0] * static_cast<float>(w[4]);
+    sum += hi[1] * static_cast<float>(w[5]);
+    sum += hi[2] * static_cast<float>(w[6]);
+    sum += hi[3] * static_cast<float>(w[7]);
+    return sum;
+}
+
+// Calls f(integral_constant<int, 0..N-1>). Accumulator indices are compile-time
+// constants, so the small arrays stay in registers instead of private memory.
+template<int... I, class F>
+inline void unroll_sequence(std::integer_sequence<int, I...>, const F& f) {
+    (f(std::integral_constant<int, I>{}), ...);
+}
+template<int N, class F>
+inline void unroll(const F& f) { unroll_sequence(std::make_integer_sequence<int, N>{}, f); }
+
+// y = x * W^T + bias + residual. One output column per sub-group.
+template<bool SingleRow>
+struct GemvF16Kernel {
+    static constexpr int kRows = SingleRow ? 1 : kRowTile;
     const sycl::half* weight;
     const float* x;
     float* y;
     const float* bias;
     const float* residual;
-    int k, n;
-    void operator()(sycl::id<2> index) const {
-        const int row = static_cast<int>(index[0]);
-        const int column = static_cast<int>(index[1]);
+    int rows, k, n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simd16_grf128(); }
+    void operator()(sycl::nd_item<2> item) const {
+        const sycl::sub_group sg = item.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int column = static_cast<int>(item.get_group(1)) * kGroupColumns +
+                           static_cast<int>(sg.get_group_linear_id());
+        // Uniform across the sub-group and before any collective; there is no work-group barrier.
+        if (column >= n) return;
+        const int r0 = SingleRow ? 0 : static_cast<int>(item.get_group(0)) * kRowTile;
+        const int r_count = SingleRow ? 1 : sycl::min(kRowTile, rows - r0);
         const sycl::half* w = weight + static_cast<size_t>(column) * k;
-        const float* input = x + static_cast<size_t>(row) * k;
-        float sum = bias ? bias[column] : 0.0f;
-        for (int i = 0; i < k; ++i) sum += input[i] * static_cast<float>(w[i]);
-        if (residual) sum += residual[static_cast<size_t>(row) * n + column];
-        y[static_cast<size_t>(row) * n + column] = sum;
+        const float* input = x + static_cast<size_t>(r0) * k;
+
+        float acc[kRows] = {};
+        // A row length that is not a multiple of 8 would misalign Half8: use the scalar loop for all of it.
+        const int vector_end = (k & 7) == 0 ? (k & ~(kLaneStride - 1)) : 0;
+        for (int i = lane * 8; i < vector_end; i += kLaneStride) {
+            const Half8 wv = load_half8(w + i);
+            unroll<kRows>([&](auto t) {
+                if (t < r_count) {
+                    const float* row = input + static_cast<size_t>(t) * k + i;
+                    acc[t] += dot_half8_float8(wv, load_float4(row), load_float4(row + 4));
+                }
+            });
+        }
+        for (int i = vector_end + lane; i < k; i += kSimd) {
+            const float wv = static_cast<float>(w[i]);
+            unroll<kRows>([&](auto t) {
+                if (t < r_count) acc[t] += input[static_cast<size_t>(t) * k + i] * wv;
+            });
+        }
+        unroll<kRows>([&](auto t) {
+            if (t < r_count) {
+                float sum = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
+                if (lane == 0) {
+                    const size_t out = static_cast<size_t>(r0 + t) * n + column;
+                    if (bias) sum += bias[column];
+                    if (residual) sum += residual[out];
+                    y[out] = sum;
+                }
+            }
+        });
     }
 };
 
+// Q, K and V projections, adjacent-pair RoPE on Q/K, and the FP16 K/V store.
+// Group dimension 1 covers 3 * (kHidden / 8) column groups (Q, then K, then V);
+// a group holds four whole RoPE pairs of a single head.
+template<bool SingleRow>
+struct FusedQkvRopeStoreKvKernel {
+    static constexpr int kRows = SingleRow ? 1 : kRowTile;
+    static constexpr int kSlmFloats = kRows * kGroupColumns;
+    static constexpr int kColumnGroups = kHidden / kGroupColumns;
+    const sycl::half* q_weight;
+    const sycl::half* k_weight;
+    const sycl::half* v_weight;
+    const float* x;
+    float* q;
+    sycl::half* k_cache;
+    sycl::half* v_cache;
+    int tokens;
+    int base_position;
+    float theta_scale;
+    sycl::local_accessor<float, 1> smem;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simd16_grf128(); }
+    void operator()(sycl::nd_item<2> item) const {
+        const sycl::sub_group sg = item.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int group = static_cast<int>(item.get_group(1));
+        const int which = group / kColumnGroups;  // 0 = Q, 1 = K, 2 = V; uniform in the work-group
+        const int column = (group % kColumnGroups) * kGroupColumns + sg_id;
+        const int r0 = SingleRow ? 0 : static_cast<int>(item.get_group(0)) * kRowTile;
+        const int r_count = SingleRow ? 1 : sycl::min(kRowTile, tokens - r0);
+        const sycl::half* weight = which == 0 ? q_weight : (which == 1 ? k_weight : v_weight);
+        const sycl::half* w = weight + static_cast<size_t>(column) * kHidden;
+        const float* input = x + static_cast<size_t>(r0) * kHidden;
+
+        float acc[kRows] = {};
+        for (int i = lane * 8; i < kHidden; i += kLaneStride) {
+            const Half8 wv = load_half8(w + i);
+            unroll<kRows>([&](auto t) {
+                if (t < r_count) {
+                    const float* row = input + static_cast<size_t>(t) * kHidden + i;
+                    acc[t] += dot_half8_float8(wv, load_float4(row), load_float4(row + 4));
+                }
+            });
+        }
+        unroll<kRows>([&](auto t) {
+            if (t < r_count) acc[t] = sycl::reduce_over_group(sg, acc[t], sycl::plus<float>());
+        });
+
+        const size_t cache_row = static_cast<size_t>(base_position + r0);
+        if (which == 2) {
+            if (lane == 0) {
+                unroll<kRows>([&](auto t) {
+                    if (t < r_count)
+                        v_cache[(cache_row + t) * kHidden + column] = static_cast<sycl::half>(acc[t]);
+                });
+            }
+            return;
+        }
+
+        if (lane == 0) {
+            unroll<kRows>([&](auto t) {
+                if (t < r_count) smem[t * kGroupColumns + sg_id] = acc[t];
+            });
+        }
+        // Reached by all 128 work-items of every Q/K group. group_barrier fences local and global memory.
+        sycl::group_barrier(item.get_group());
+        if (lane != 0 || (sg_id & 1) != 0) return;
+
+        const int pair = (column % kHeadDim) / 2;
+        const float frequency = sycl::pow(theta_scale, static_cast<float>(pair));
+        for (int t = 0; t < r_count; ++t) {
+            const float v0 = smem[t * kGroupColumns + sg_id];
+            const float v1 = smem[t * kGroupColumns + sg_id + 1];
+            const float theta = static_cast<float>(base_position + r0 + t) * frequency;
+            const float cosine = sycl::cos(theta);
+            const float sine = sycl::sin(theta);
+            const float rotated0 = v0 * cosine - v1 * sine;
+            const float rotated1 = v0 * sine + v1 * cosine;
+            if (which == 0) {
+                float* out = q + static_cast<size_t>(r0 + t) * kHidden + column;
+                out[0] = rotated0;
+                out[1] = rotated1;
+            } else {
+                sycl::half* out = k_cache + (cache_row + t) * kHidden + column;
+                out[0] = static_cast<sycl::half>(rotated0);
+                out[1] = static_cast<sycl::half>(rotated1);
+            }
+        }
+    }
+};
+
+// silu(x * gate^T) * (x * up^T). Both weights of one column share each x load.
+template<bool SingleRow>
+struct FusedGateUpSwigluKernel {
+    static constexpr int kRows = SingleRow ? 1 : kRowTile;
+    const sycl::half* gate_weight;
+    const sycl::half* up_weight;
+    const float* x;
+    float* output;
+    int tokens;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simd16_grf128(); }
+    void operator()(sycl::nd_item<2> item) const {
+        const sycl::sub_group sg = item.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int column = static_cast<int>(item.get_group(1)) * kGroupColumns +
+                           static_cast<int>(sg.get_group_linear_id());
+        const int r0 = SingleRow ? 0 : static_cast<int>(item.get_group(0)) * kRowTile;
+        const int r_count = SingleRow ? 1 : sycl::min(kRowTile, tokens - r0);
+        const sycl::half* wg = gate_weight + static_cast<size_t>(column) * kHidden;
+        const sycl::half* wu = up_weight + static_cast<size_t>(column) * kHidden;
+        const float* input = x + static_cast<size_t>(r0) * kHidden;
+
+        float acc_g[kRows] = {};
+        float acc_u[kRows] = {};
+        for (int i = lane * 8; i < kHidden; i += kLaneStride) {
+            const Half8 gv = load_half8(wg + i);
+            const Half8 uv = load_half8(wu + i);
+            // x is loaded one row at a time: only eight x floats are live next to the weights.
+            unroll<kRows>([&](auto t) {
+                if (t < r_count) {
+                    const float* row = input + static_cast<size_t>(t) * kHidden + i;
+                    const Float4 lo = load_float4(row), hi = load_float4(row + 4);
+                    acc_g[t] += dot_half8_float8(gv, lo, hi);
+                    acc_u[t] += dot_half8_float8(uv, lo, hi);
+                }
+            });
+        }
+        unroll<kRows>([&](auto t) {
+            if (t < r_count) {
+                const float g = sycl::reduce_over_group(sg, acc_g[t], sycl::plus<float>());
+                const float u = sycl::reduce_over_group(sg, acc_u[t], sycl::plus<float>());
+                if (lane == 0)
+                    output[static_cast<size_t>(r0 + t) * kFFN + column] = g / (1.0f + sycl::exp(-g)) * u;
+            }
+        });
+    }
+};
+
+// One work-group per row, one float4 per work-item.
 struct RmsNormKernel {
     const float* x;
     const float* weight;
     float* y;
-    int columns;
     float epsilon;
-    void operator()(sycl::id<1> index) const {
-        const size_t row = index[0];
-        const float* input = x + row * columns;
-        float sum = 0.0f;
-        for (int i = 0; i < columns; ++i) sum += input[i] * input[i];
-        const float mean = sum / columns;
-        const float scale = 1.0f / sycl::sqrt(mean + epsilon);
-        float* output = y + row * columns;
-        for (int i = 0; i < columns; ++i) output[i] = input[i] * scale * weight[i];
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simd16_grf128(); }
+    void operator()(sycl::nd_item<1> item) const {
+        const size_t column = item.get_local_linear_id() * 4;
+        const size_t offset = item.get_group_linear_id() * kHidden + column;
+        const Float4 v = load_float4(x + offset);
+        const float square = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        const float sum = sycl::reduce_over_group(item.get_group(), square, sycl::plus<float>());
+        const float scale = 1.0f / sycl::sqrt(sum / static_cast<float>(kHidden) + epsilon);
+        store_float4(y + offset, v * scale * load_float4(weight + column));
     }
 };
 
-struct RopeNormKernel {
-    float* q;
-    float* k;
-    int base_position;
-    float theta_scale;
-    void operator()(sycl::id<1> index) const {
-        const int linear = static_cast<int>(index[0]);
-        const int pair = linear % (kHeadDim / 2);
-        const int token_head = linear / (kHeadDim / 2);
-        const int head = token_head % kHeads;
-        const int token = token_head / kHeads;
-        const int offset = token * kHidden + head * kHeadDim + 2 * pair;
-        const float theta = static_cast<float>(base_position + token) *
-                            sycl::pow(theta_scale, static_cast<float>(pair));
-        const float cosine = sycl::cos(theta);
-        const float sine = sycl::sin(theta);
-        const float q0 = q[offset], q1 = q[offset + 1];
-        const float k0 = k[offset], k1 = k[offset + 1];
-        q[offset] = q0 * cosine - q1 * sine;
-        q[offset + 1] = q0 * sine + q1 * cosine;
-        k[offset] = k0 * cosine - k1 * sine;
-        k[offset + 1] = k0 * sine + k1 * cosine;
-    }
-};
-
-struct StoreKvKernel {
-    const float* k;
-    const float* v;
-    sycl::half* k_cache;
-    sycl::half* v_cache;
-    int base_position;
-    void operator()(sycl::id<1> index) const {
-        const int linear = static_cast<int>(index[0]);
-        const int column = linear % kHidden;
-        const int token = linear / kHidden;
-        const size_t source = static_cast<size_t>(token) * kHidden + column;
-        const size_t destination = static_cast<size_t>(base_position + token) * kHidden + column;
-        k_cache[destination] = static_cast<sycl::half>(k[source]);
-        v_cache[destination] = static_cast<sycl::half>(v[source]);
-    }
-};
-
+// One sub-group per (token, head), all 12 heads of a token per work-group. The
+// online softmax keeps the running maximum m and rescales the partial sums when
+// it grows, so K and V are each read once and no score buffer is needed.
 struct CausalAttentionKernel {
     const float* q;
     const sycl::half* k_cache;
     const sycl::half* v_cache;
     float* output;
-    float* scores;
     int base_position;
-    int max_context;
-    void operator()(sycl::id<1> index) const {
-        const int token_head = static_cast<int>(index[0]);
-        const int head = token_head % kHeads;
-        const int token = token_head / kHeads;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simd16_grf128(); }
+    void operator()(sycl::nd_item<1> item) const {
+        const sycl::sub_group sg = item.get_sub_group();
+        const int token = static_cast<int>(item.get_group_linear_id());
+        const int head = static_cast<int>(sg.get_group_linear_id());
         const int position = base_position + token;
-        const int query_offset = token * kHidden + head * kHeadDim;
-        float* token_scores = scores + static_cast<size_t>(token_head) * max_context;
-        float maximum = -std::numeric_limits<float>::infinity();
-        for (int j = 0; j <= position; ++j) {
-            const size_t key_offset = static_cast<size_t>(j) * kHidden + head * kHeadDim;
-            float dot = 0.0f;
-            for (int d = 0; d < kHeadDim; ++d)
-                dot += q[query_offset + d] * static_cast<float>(k_cache[key_offset + d]);
-            const float score = dot * 0.125f;
-            token_scores[j] = score;
-            maximum = sycl::fmax(maximum, score);
-        }
-        float denominator = 0.0f;
-        for (int j = 0; j <= position; ++j) {
-            const float probability = sycl::exp(token_scores[j] - maximum);
-            token_scores[j] = probability;
-            denominator += probability;
-        }
-        for (int j = 0; j <= position; ++j) token_scores[j] /= denominator;
-        for (int d = 0; d < kHeadDim; ++d) {
-            float sum = 0.0f;
-            for (int j = 0; j <= position; ++j) {
-                const size_t value_offset = static_cast<size_t>(j) * kHidden + head * kHeadDim + d;
-                sum += token_scores[j] * static_cast<float>(v_cache[value_offset]);
-            }
-            output[query_offset + d] = sum;
-        }
-    }
-};
+        const size_t lane_offset = static_cast<size_t>(head) * kHeadDim + sg.get_local_linear_id() * 4;
+        const size_t query_offset = static_cast<size_t>(token) * kHidden + lane_offset;
+        const Float4 query = load_float4(q + query_offset) * 0.125f;  // 1 / sqrt(kHeadDim), exact
+        const float q0 = query[0], q1 = query[1], q2 = query[2], q3 = query[3];
 
-struct SwigluKernel {
-    float* gate;
-    const float* up;
-    void operator()(sycl::id<1> index) const {
-        const size_t i = index[0];
-        const float g = gate[i];
-        const float activated = g / (1.0f + sycl::exp(-g));
-        gate[i] = activated * up[i];
+        float m = -std::numeric_limits<float>::infinity();
+        float l_sum = 0.0f;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int j = 0; j <= position; ++j) {
+            const size_t kv_offset = static_cast<size_t>(j) * kHidden + lane_offset;
+            const Half4 key = load_half4(k_cache + kv_offset);
+            const float partial = q0 * static_cast<float>(key[0]) + q1 * static_cast<float>(key[1]) +
+                                  q2 * static_cast<float>(key[2]) + q3 * static_cast<float>(key[3]);
+            const float score = sycl::reduce_over_group(sg, partial, sycl::plus<float>());
+            const float m_new = sycl::fmax(m, score);
+            constexpr float neg_inf = -std::numeric_limits<float>::infinity();
+            const float alpha = m == neg_inf ? 0.0f : sycl::exp(m - m_new);
+            const float beta = score == neg_inf ? 0.0f : sycl::exp(score - m_new);
+            const Half4 value = load_half4(v_cache + kv_offset);
+            l_sum = l_sum * alpha + beta;
+            acc0 = acc0 * alpha + beta * static_cast<float>(value[0]);
+            acc1 = acc1 * alpha + beta * static_cast<float>(value[1]);
+            acc2 = acc2 * alpha + beta * static_cast<float>(value[2]);
+            acc3 = acc3 * alpha + beta * static_cast<float>(value[3]);
+            m = m_new;
+        }
+        const float inverse = 1.0f / l_sum;
+        store_float4(output + query_offset,
+                     Float4(acc0 * inverse, acc1 * inverse, acc2 * inverse, acc3 * inverse));
     }
 };
 
@@ -409,18 +604,15 @@ struct ReluKernel {
 
 struct L2NormKernel {
     float* values;
-    void operator()(sycl::id<1> index) const {
-        float* row = values + index[0] * kHidden;
-        float sum = 0.0f;
-        for (int i = 0; i < kHidden; ++i) sum += row[i] * row[i];
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const { return simd16_grf128(); }
+    void operator()(sycl::nd_item<1> item) const {
+        float* const cell = values + item.get_group_linear_id() * kHidden + item.get_local_linear_id() * 4;
+        const Float4 v = load_float4(cell);
+        const float square = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        const float sum = sycl::reduce_over_group(item.get_group(), square, sycl::plus<float>());
         const float norm = sycl::sqrt(sum + kProjL2Eps);
-        if (norm > 0.0f) {
-            const float inverse = 1.0f / norm;
-            for (int i = 0; i < kHidden; ++i) row[i] *= inverse;
-        } else {
-            const float uniform = 1.0f / sycl::sqrt(static_cast<float>(kHidden));
-            for (int i = 0; i < kHidden; ++i) row[i] = uniform;
-        }
+        if (norm > 0.0f) store_float4(cell, v * (1.0f / norm));
+        else store_float4(cell, Float4(1.0f / sycl::sqrt(static_cast<float>(kHidden))));
     }
 };
 
@@ -564,14 +756,10 @@ public:
             x_offset_ = floats(hidden);
             norm_offset_ = floats(hidden);
             q_offset_ = floats(hidden);
-            k_offset_ = floats(hidden);
-            v_offset_ = floats(hidden);
             attention_offset_ = floats(hidden);
             gate_offset_ = floats(ffn);
-            up_offset_ = floats(ffn);
             condition_hidden_offset_ = floats(static_cast<size_t>(kPrefillChunk) * kLlmHidden);
             condition_ids_offset_ = reserve(static_cast<size_t>(kPrefillChunk) * sizeof(int32_t));
-            scores_offset_ = floats(static_cast<size_t>(kPrefillChunk) * kHeads * max_ctx_);
             logits_offset_ = floats(kCodeVocab);
 
             std::sort(spans.begin(), spans.end());
@@ -627,43 +815,50 @@ public:
         }
         std::vector<float> result(static_cast<size_t>(elements));
 
-        for (int done = 0; done < n_text;) {
-            const int count = std::min(kPrefillChunk, n_text - done);
-            q_->memcpy(device<float>(condition_hidden_offset_),
-                       thinker_hidden_f32 + static_cast<size_t>(done) * kLlmHidden,
-                       static_cast<size_t>(count) * kLlmHidden * sizeof(float));
-            q_->wait_and_throw();
-            q_->memcpy(device<int32_t>(condition_ids_offset_), text_ids + done,
-                       static_cast<size_t>(count) * sizeof(int32_t));
-            q_->wait_and_throw();
-            gemm(semantic1_offset_, device<float>(condition_hidden_offset_), device<float>(norm_offset_),
-                 device<float>(semantic1_bias_offset_), nullptr, count, kLlmHidden, kHidden);
-            q_->parallel_for(sycl::range<1>(static_cast<size_t>(count) * kHidden),
-                             detail::ReluKernel{device<float>(norm_offset_)});
-            gemm(semantic2_offset_, device<float>(norm_offset_), device<float>(q_offset_),
-                 device<float>(semantic2_bias_offset_), nullptr, count, kHidden, kHidden);
-            q_->parallel_for(sycl::range<1>(count), detail::L2NormKernel{device<float>(q_offset_)});
-            q_->parallel_for(sycl::range<1>(static_cast<size_t>(count) * kHidden),
-                             detail::ConditionMergeKernel{device<int32_t>(condition_ids_offset_),
-                                                          halves(emb_text_offset_), device<float>(q_offset_),
-                                                          device<float>(x_offset_)});
-            q_->memcpy(result.data() + static_cast<size_t>(done) * kHidden,
-                       device<float>(x_offset_), static_cast<size_t>(count) * kHidden * sizeof(float));
-            q_->wait_and_throw();
-            done += count;
-        }
+        // The queue is in-order and the caller's inputs outlive the wait that ends every
+        // chunk, so uploads need no wait of their own. On an error, drain the queue before
+        // unwinding: queued copies still reference the caller's inputs and `result`.
+        try {
+            for (int done = 0; done < n_text;) {
+                const int count = std::min(kPrefillChunk, n_text - done);
+                q_->memcpy(device<float>(condition_hidden_offset_),
+                           thinker_hidden_f32 + static_cast<size_t>(done) * kLlmHidden,
+                           static_cast<size_t>(count) * kLlmHidden * sizeof(float));
+                q_->memcpy(device<int32_t>(condition_ids_offset_), text_ids + done,
+                           static_cast<size_t>(count) * sizeof(int32_t));
+                gemv(semantic1_offset_, device<float>(condition_hidden_offset_), device<float>(norm_offset_),
+                     device<float>(semantic1_bias_offset_), nullptr, count, kLlmHidden, kHidden);
+                q_->parallel_for(sycl::range<1>(static_cast<size_t>(count) * kHidden),
+                                 detail::ReluKernel{device<float>(norm_offset_)});
+                gemv(semantic2_offset_, device<float>(norm_offset_), device<float>(q_offset_),
+                     device<float>(semantic2_bias_offset_), nullptr, count, kHidden, kHidden);
+                q_->parallel_for(norm_range(count), detail::L2NormKernel{device<float>(q_offset_)});
+                q_->parallel_for(sycl::range<1>(static_cast<size_t>(count) * kHidden),
+                                 detail::ConditionMergeKernel{device<int32_t>(condition_ids_offset_),
+                                                              halves(emb_text_offset_), device<float>(q_offset_),
+                                                              device<float>(x_offset_)});
+                q_->memcpy(result.data() + static_cast<size_t>(done) * kHidden,
+                           device<float>(x_offset_), static_cast<size_t>(count) * kHidden * sizeof(float));
+                q_->wait_and_throw();
+                done += count;
+            }
 
-        size_t row = static_cast<size_t>(n_text);
-        auto append_special = [&](int32_t id) {
-            q_->parallel_for(sycl::range<1>(kHidden),
-                             detail::EmbeddingKernel{halves(emb_text_offset_), device<float>(x_offset_), id, kHidden});
-            q_->memcpy(result.data() + row * kHidden, device<float>(x_offset_),
-                       static_cast<size_t>(kHidden) * sizeof(float));
-            q_->wait_and_throw();
-            ++row;
-        };
-        if (end_of_turn) append_special(kTtsEosId);
-        append_special(kTtsBosId);
+            size_t row = static_cast<size_t>(n_text);
+            auto append_special = [&](int32_t id) {
+                q_->parallel_for(sycl::range<1>(kHidden),
+                                 detail::EmbeddingKernel{halves(emb_text_offset_), device<float>(x_offset_),
+                                                         id, kHidden});
+                q_->memcpy(result.data() + row * kHidden, device<float>(x_offset_),
+                           static_cast<size_t>(kHidden) * sizeof(float));
+                q_->wait_and_throw();
+                ++row;
+            };
+            if (end_of_turn) append_special(kTtsEosId);
+            append_special(kTtsBosId);
+        } catch (...) {
+            try { q_->wait(); } catch (...) {}
+            throw;
+        }
         out_cond_f32.swap(result);
     }
 
@@ -682,7 +877,7 @@ public:
                 const int count = std::min(kPrefillChunk, n_tokens - done);
                 q_->memcpy(device<float>(x_offset_), cond_f32 + static_cast<size_t>(done) * kHidden,
                            static_cast<size_t>(count) * kHidden * sizeof(float));
-                q_->wait_and_throw();
+                // In-order queue: cond_f32 stays valid until the wait that ends this chunk.
                 forward_chunk(count, n_past_);
                 const bool last = done + count == n_tokens;
                 if (last) {
@@ -802,10 +997,10 @@ private:
     size_t semantic1_offset_ = 0, semantic1_bias_offset_ = 0;
     size_t semantic2_offset_ = 0, semantic2_bias_offset_ = 0;
     size_t output_norm_offset_ = 0, kv_offset_ = 0;
-    size_t x_offset_ = 0, norm_offset_ = 0, q_offset_ = 0, k_offset_ = 0, v_offset_ = 0;
-    size_t attention_offset_ = 0, gate_offset_ = 0, up_offset_ = 0;
+    size_t x_offset_ = 0, norm_offset_ = 0, q_offset_ = 0;
+    size_t attention_offset_ = 0, gate_offset_ = 0;
     size_t condition_hidden_offset_ = 0, condition_ids_offset_ = 0;
-    size_t scores_offset_ = 0, logits_offset_ = 0;
+    size_t logits_offset_ = 0;
 
     template<class T>
     T* device(size_t offset) { return reinterpret_cast<T*>(arena_ + offset); }
@@ -817,57 +1012,76 @@ private:
         if (!loaded_ || !q_ || !arena_) throw std::logic_error("MiniCPM-o TTS: Talker is not loaded");
     }
 
-    void gemm(size_t weight_offset, const float* x, float* y, const float* bias,
+    // Work-groups of 8 sub-groups (one output column each) by tiles of 4 rows.
+    static sycl::nd_range<2> column_range(int rows, int columns) {
+        const size_t tiles = static_cast<size_t>((rows + detail::kRowTile - 1) / detail::kRowTile);
+        const size_t groups = static_cast<size_t>((columns + detail::kGroupColumns - 1) / detail::kGroupColumns);
+        return {sycl::range<2>(tiles, groups * detail::kColumnGroup), sycl::range<2>(1, detail::kColumnGroup)};
+    }
+
+    static sycl::nd_range<1> norm_range(int rows) {
+        return {sycl::range<1>(static_cast<size_t>(rows) * detail::kNormGroup),
+                sycl::range<1>(detail::kNormGroup)};
+    }
+
+    template<bool SingleRow>
+    void launch_gemv(size_t weight_offset, const float* x, float* y, const float* bias,
+                     const float* residual, int rows, int k, int n) {
+        q_->parallel_for(column_range(rows, n),
+                         detail::GemvF16Kernel<SingleRow>{halves(weight_offset), x, y, bias, residual, rows, k, n});
+    }
+
+    void gemv(size_t weight_offset, const float* x, float* y, const float* bias,
               const float* residual, int rows, int k, int n) {
-        q_->parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(n)),
-                         detail::GemmF16Kernel{halves(weight_offset), x, y, bias, residual, k, n});
+        if (rows == 1) launch_gemv<true>(weight_offset, x, y, bias, residual, rows, k, n);
+        else launch_gemv<false>(weight_offset, x, y, bias, residual, rows, k, n);
     }
 
-    void rms_norm(const float* x, size_t weight_offset, float* y, int rows, int columns) {
-        q_->parallel_for(sycl::range<1>(static_cast<size_t>(rows)),
-                         detail::RmsNormKernel{x, device<float>(weight_offset), y, columns, kRmsEps});
+    void rms_norm(const float* x, size_t weight_offset, float* y, int rows) {
+        q_->parallel_for(norm_range(rows), detail::RmsNormKernel{x, device<float>(weight_offset), y, kRmsEps});
     }
 
-    void forward_chunk(int tokens, int base_position) {
+    template<bool SingleRow>
+    void forward_layers(int tokens, int base_position) {
+        using QkvKernel = detail::FusedQkvRopeStoreKvKernel<SingleRow>;
+        using GateUpKernel = detail::FusedGateUpSwigluKernel<SingleRow>;
         float* x = device<float>(x_offset_);
         float* norm = device<float>(norm_offset_);
         float* q = device<float>(q_offset_);
-        float* k = device<float>(k_offset_);
-        float* v = device<float>(v_offset_);
         float* attention = device<float>(attention_offset_);
         float* gate = device<float>(gate_offset_);
-        float* up = device<float>(up_offset_);
         const float theta_scale = std::pow(kRopeTheta, -2.0f / static_cast<float>(kHeadDim));
         for (int layer = 0; layer < kLayers; ++layer) {
             const Block& block = blocks_[static_cast<size_t>(layer)];
-            rms_norm(x, block.attn_norm, norm, tokens, kHidden);
-            gemm(block.q, norm, q, nullptr, nullptr, tokens, kHidden, kHidden);
-            gemm(block.k, norm, k, nullptr, nullptr, tokens, kHidden, kHidden);
-            gemm(block.v, norm, v, nullptr, nullptr, tokens, kHidden, kHidden);
-            q_->parallel_for(sycl::range<1>(static_cast<size_t>(tokens) * kHeads * (kHeadDim / 2)),
-                             detail::RopeNormKernel{q, k, base_position, theta_scale});
             const size_t layer_cache = static_cast<size_t>(layer) * 2 * max_ctx_ * kHidden;
             sycl::half* k_cache = device<sycl::half>(kv_offset_) + layer_cache;
             sycl::half* v_cache = k_cache + static_cast<size_t>(max_ctx_) * kHidden;
-            q_->parallel_for(sycl::range<1>(static_cast<size_t>(tokens) * kHidden),
-                             detail::StoreKvKernel{k, v, k_cache, v_cache, base_position});
-            q_->parallel_for(sycl::range<1>(static_cast<size_t>(tokens) * kHeads),
-                             detail::CausalAttentionKernel{q, k_cache, v_cache, attention,
-                                                          device<float>(scores_offset_), base_position, max_ctx_});
-            gemm(block.o, attention, x, nullptr, x, tokens, kHidden, kHidden);
-            rms_norm(x, block.ffn_norm, norm, tokens, kHidden);
-            gemm(block.gate, norm, gate, nullptr, nullptr, tokens, kHidden, kFFN);
-            gemm(block.up, norm, up, nullptr, nullptr, tokens, kHidden, kFFN);
-            q_->parallel_for(sycl::range<1>(static_cast<size_t>(tokens) * kFFN),
-                             detail::SwigluKernel{gate, up});
-            gemm(block.down, gate, x, nullptr, x, tokens, kFFN, kHidden);
+            rms_norm(x, block.attn_norm, norm, tokens);
+            q_->submit([&](sycl::handler& handler) {
+                sycl::local_accessor<float, 1> smem(sycl::range<1>(QkvKernel::kSlmFloats), handler);
+                handler.parallel_for(column_range(tokens, 3 * kHidden),
+                                     QkvKernel{halves(block.q), halves(block.k), halves(block.v), norm, q,
+                                               k_cache, v_cache, tokens, base_position, theta_scale, smem});
+            });
+            q_->parallel_for(norm_range(tokens),
+                             detail::CausalAttentionKernel{q, k_cache, v_cache, attention, base_position});
+            launch_gemv<SingleRow>(block.o, attention, x, nullptr, x, tokens, kHidden, kHidden);
+            rms_norm(x, block.ffn_norm, norm, tokens);
+            q_->parallel_for(column_range(tokens, kFFN),
+                             GateUpKernel{halves(block.gate), halves(block.up), norm, gate, tokens});
+            launch_gemv<SingleRow>(block.down, gate, x, nullptr, x, tokens, kFFN, kHidden);
         }
+    }
+
+    void forward_chunk(int tokens, int base_position) {
+        if (tokens == 1) forward_layers<true>(tokens, base_position);
+        else forward_layers<false>(tokens, base_position);
     }
 
     void launch_head(int tokens) {
         const float* last = device<float>(x_offset_) + static_cast<size_t>(tokens - 1) * kHidden;
-        rms_norm(last, output_norm_offset_, device<float>(norm_offset_), 1, kHidden);
-        gemm(head_code_offset_, device<float>(norm_offset_), device<float>(logits_offset_),
+        rms_norm(last, output_norm_offset_, device<float>(norm_offset_), 1);
+        gemv(head_code_offset_, device<float>(norm_offset_), device<float>(logits_offset_),
              nullptr, nullptr, 1, kHidden, kCodeVocab);
     }
 };

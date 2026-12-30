@@ -1,0 +1,114 @@
+{
+  "wave": "Wave-75M5A",
+  "title": "MiniCPM-o 5.5 TTS Talker 12.88x Speedup (Coalesced SIMD16 GEMV + Fused QKV/RoPE/KV + GateUp/SwiGLU + Online-Softmax Attention)",
+  "date": "2026-12-30",
+  "host": "steve-TURIND8-2L2T",
+  "card": "Card 4 (0000:a3:00.0, Intel Arc Pro B70)",
+  "models": {
+    "opus": "W75M5A",
+    "kimi": "W75M5A",
+    "astra": "W75M5A",
+    "carbon": "W75M5A"
+  },
+  "playbook": [
+    "docs/intel-xe-kernel-blueprint.md",
+    "playbook/PATTERNS.md",
+    "playbook/hardware/intel-bmg-g31.md"
+  ],
+  "binary_sha256": "88936d0853142ebac007435aeb15087904f52f97d6393cd12c49df4bdbd2e983",
+  "prev_binary_sha256": "d73b71dcce9e7def30531cb0d2a6556a92f4f1cf31f915826d0082772f445145",
+  "zeinfo_standalone": {
+    "images": 4,
+    "kernels": 16,
+    "spills": 0,
+    "private_kernels": 0,
+    "thread_buffer_kernels": 0
+  },
+  "zeinfo_full_binary": {
+    "images": 73,
+    "kernels": 6500,
+    "kernels_delta": -24,
+    "spills": 6,
+    "private_kernels": 19,
+    "thread_buffer_kernels": 31,
+    "resource_set_equal": true,
+    "mco_resource_kernels": []
+  },
+  "env_check_no_allowlist": {
+    "ok": true,
+    "scanned": 66,
+    "total_env_headers": 0,
+    "direct_getenv": 0,
+    "direct_any": 0,
+    "transitive_only": 0,
+    "mutable_sites": 0
+  },
+  "standalone_card4_abba": {
+    "warmup": 2,
+    "iters": 5,
+    "n_cond": 13,
+    "codes_per_unit": 25,
+    "base_mean": {
+      "prefill_ms": 38.9292,
+      "step_code_ms": 19.8040,
+      "decode_only_ms": 495.0996,
+      "ms_per_unit": 534.0288,
+      "rtf": 0.5340,
+      "eff_gbps": 19.5766,
+      "vram_mib": 990.77
+    },
+    "opt_mean": {
+      "prefill_ms": 3.2145,
+      "step_code_ms": 1.5304,
+      "decode_only_ms": 38.2593,
+      "ms_per_unit": 41.4737,
+      "rtf": 0.0415,
+      "eff_gbps": 253.3339,
+      "vram_mib": 987.49
+    },
+    "speedup": {
+      "step_code": 12.940,
+      "prefill": 12.111,
+      "ms_per_unit": 12.876,
+      "eff_gbps_gain": 12.941
+    },
+    "vram_delta_mib": -3.28,
+    "arms": {
+      "base1": {"prefill_ms": 38.9273, "step_code_ms": 19.8059, "ms_per_unit": 534.0745, "eff_gbps": 19.575},
+      "opt1": {"prefill_ms": 3.2168, "step_code_ms": 1.5331, "ms_per_unit": 41.5445, "eff_gbps": 252.881},
+      "opt2": {"prefill_ms": 3.2172, "step_code_ms": 1.5274, "ms_per_unit": 41.4016, "eff_gbps": 253.830},
+      "base2": {"prefill_ms": 38.9317, "step_code_ms": 19.8246, "ms_per_unit": 534.5464, "eff_gbps": 19.556}
+    }
+  },
+  "parity_card4": {
+    "build_condition_cos": 1.0,
+    "build_condition_rmse": 1.700506e-8,
+    "build_condition_max_abs": 4.768372e-7,
+    "logits_step0_cos": 0.999999982,
+    "logits_step1_to_4_min_cos": 0.999999993,
+    "unit0_exact_codes": "25/25",
+    "reset_kv_bit_exact_max_abs": 0.0,
+    "prefill_lengths_1_to_33_max_abs": 0.0,
+    "long_kv_512_all_finite": true,
+    "total_new_gpu_faults": 0
+  },
+  "live_card4_full_omni_e2e": {
+    "passed": true,
+    "tts_vram_mib": 987,
+    "total_vram_gib": 23.84,
+    "tts_unit_live_matched_codes": "24/25",
+    "tts_unit_live_ms_median": 98.93,
+    "tts_unit_live_ms_runs": [138.34, 93.86, 98.93, 120.25],
+    "token2wav_ref_wav_cos": 0.9999999004525493,
+    "snap_rewind_top1_match": true,
+    "total_new_gpu_faults": 0
+  },
+  "audits": {
+    "carbon_pro": "PASS (0 P0 / 0 P1 / 2 P2; both P2s fixed: address_space_cast vec load/store + neg_inf softmax guards)",
+    "codex_astra_6_3": "0 P0 / 2 P1 / 1 P2 (expected FP32 reduction reassociation vs HEAD scalar loop; P2 leading-NaN score==neg_inf guard applied; live oracle 25/25 exact)"
+  },
+  "cpu_tests": {
+    "test_minicpmo55_stage5a_cpu": "5/5 OK",
+    "test_minicpmo55_stage4b_cpu": "13/13 OK"
+  }
+}
