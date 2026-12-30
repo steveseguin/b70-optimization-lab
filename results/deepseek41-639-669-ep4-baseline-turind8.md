@@ -3,7 +3,7 @@
 - **Wave:** `b70-639-669-ep4-baseline-turind8`
 - **Host:** `steve-TURIND8-2L2T` (`4× B70 EP4` via `--pci-cards 0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0`, paired against `6× B70 EP6`)
 - **Binary / Model:** `arcane/build/b70_engine` (`19b0c3d9031280b3f216110f92cd3acb1627f2f5bc2a5f3f386e09224f95344b`, source `dfe0b2a829`), `DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS` + `MXFP8` Engram (`B70_PROF=0`, `B70_HOST_CACHE=0`)
-- **Verdict:** **`PASS` — Live `4× B70 EP4` offloaded baseline hits `30.8–35.4 tok/s` decode / `728–1,569 tok/s` prefill (Balanced) and `22.0–25.3 tok/s` / `234–328 tok/s` (Lossless), `0` faults, `0` orphans; `DSpark --spec 5` admits cleanly (`0.715` resident share); `#669` unused FP16 KV reaches `236 MiB` (`24` experts) at `ctx=64K` and `4.25 GiB` (`445` experts) at `ctx=1M`!**
+- **Verdict:** **`PASS` — Live `4× B70 EP4` offloaded baseline hits `30.8–35.4 tok/s` decode / `728–1,569 tok/s` prefill (Balanced) and `22.0–25.3 tok/s` / `234–328 tok/s` (Lossless), `0` faults, `0` orphans; `DSpark --spec 5` admits cleanly (`0.715` resident share); `#669` unused FP16 KV reaches `246.1 MiB` (`24` experts) at `ctx=64K` and `4,446.1 MiB` (`455` experts) at `ctx=1M`!**
 
 ## 1. `4× B70 EP4` Matrix (`--spec 0`) & `--spec 5` Admission
 
