@@ -553,11 +553,13 @@ def _recompute_container_vs_records(
             [wall_matches[0], ("burst_wall_ms/1000", w_ms)], loc, "wall_s", stats, findings, is_float=True
         )
 
-    # 2. Completion token sum + ALL completion rate aliases
+    # 2. Completion token sum + ALL completion rate aliases (fail closed if numeric metrics asserted with incomplete raw counts!)
     cts = [_extract_req_completion_tokens(r) for r in records]
-    sum_ct: int | None = sum(int(v) for v in cts if v is not None) if all(v is not None for v in cts) else None
+    missing_ct_indices = [idx for idx, v in enumerate(cts) if v is None]
+    sum_ct: int | None = sum(int(v) for v in cts if v is not None) if not missing_ct_indices else None
+    ct_matches = _all_present_ints(container, _CT_SUM_KEYS)
+    ct_rate_matches = _all_present_nums(container, _COMPLETION_RATE_KEYS)
     if sum_ct is not None:
-        ct_matches = _all_present_ints(container, _CT_SUM_KEYS)
         _check_duplicate_aliases_consistent(ct_matches, loc, "total_completion_tokens", stats, findings)
         for k, reported_ct in ct_matches:
             stats["checks"] += 1
@@ -585,12 +587,29 @@ def _recompute_container_vs_records(
             findings,
             verified,
         )
+    else:
+        for k, rep_val in (*ct_matches, *ct_rate_matches):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k}",
+                    message=(
+                        f"Asserted numeric completion metric {k}={rep_val} cannot be verified: "
+                        f"{len(missing_ct_indices)}/{n} request record(s) have missing/null/malformed completion_tokens"
+                    ),
+                    details={"reported": rep_val, "missing_indices": missing_ct_indices[:8], "total_records": n},
+                )
+            )
 
     # 2b. Prompt token sum + ALL prompt end-to-end input goodput rate aliases (NOT isolated prefill!)
     pts = [_extract_req_prompt_tokens(r) for r in records]
-    sum_pt: int | None = sum(int(v) for v in pts if v is not None) if all(v is not None for v in pts) else None
+    missing_pt_indices = [idx for idx, v in enumerate(pts) if v is None]
+    sum_pt: int | None = sum(int(v) for v in pts if v is not None) if not missing_pt_indices else None
+    pt_matches = _all_present_ints(container, _PT_SUM_KEYS)
+    pt_rate_matches = _all_present_nums(container, _PROMPT_RATE_KEYS)
     if sum_pt is not None:
-        pt_matches = _all_present_ints(container, _PT_SUM_KEYS)
         _check_duplicate_aliases_consistent(pt_matches, loc, "total_prompt_tokens", stats, findings)
         for k, reported_pt in pt_matches:
             stats["checks"] += 1
@@ -618,6 +637,21 @@ def _recompute_container_vs_records(
             findings,
             verified,
         )
+    else:
+        for k, rep_val in (*pt_matches, *pt_rate_matches):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.{k}",
+                    message=(
+                        f"Asserted numeric prompt metric {k}={rep_val} cannot be verified: "
+                        f"{len(missing_pt_indices)}/{n} request record(s) have missing/null/malformed prompt_tokens"
+                    ),
+                    details={"reported": rep_val, "missing_indices": missing_pt_indices[:8], "total_records": n},
+                )
+            )
 
     # 3. Pass count checks (all present aliases)
     passes = [_extract_req_passed(r) for r in records]
@@ -714,8 +748,10 @@ def _recompute_container_vs_records(
 
         eff_walls = sum_wall_matches if sum_wall_matches else wall_matches
 
+        sum_ct_ints = _all_present_ints(extra_summary, _CT_SUM_KEYS)
+        sum_ct_rates = _all_present_nums(extra_summary, _COMPLETION_RATE_KEYS)
         if sum_ct is not None:
-            for k, rep_ct in _all_present_ints(extra_summary, _CT_SUM_KEYS):
+            for k, rep_ct in sum_ct_ints:
                 stats["checks"] += 1
                 if rep_ct == sum_ct:
                     stats["passed"] += 1
@@ -730,7 +766,6 @@ def _recompute_container_vs_records(
                             details={"reported": rep_ct, "recomputed": sum_ct},
                         )
                     )
-            sum_ct_rates = _all_present_nums(extra_summary, _COMPLETION_RATE_KEYS)
             if sum_ct_rates:
                 # Re-map keys so findings/verified cite exact summary field names!
                 remapped = {kmap.get(k, k): v for k, v in sum_ct_rates}
@@ -745,9 +780,26 @@ def _recompute_container_vs_records(
                     findings,
                     verified,
                 )
+        else:
+            for k, rep_val in (*sum_ct_ints, *sum_ct_rates):
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=_s_loc(k),
+                        message=(
+                            f"Asserted summary completion metric {_s_loc(k)}={rep_val} cannot be verified: "
+                            f"{len(missing_ct_indices)}/{n} request record(s) have missing/null/malformed completion_tokens"
+                        ),
+                        details={"reported": rep_val, "missing_indices": missing_ct_indices[:8], "total_records": n},
+                    )
+                )
 
+        sum_pt_ints = _all_present_ints(extra_summary, _PT_SUM_KEYS)
+        sum_pt_rates = _all_present_nums(extra_summary, _PROMPT_RATE_KEYS)
         if sum_pt is not None:
-            for k, rep_pt in _all_present_ints(extra_summary, _PT_SUM_KEYS):
+            for k, rep_pt in sum_pt_ints:
                 stats["checks"] += 1
                 if rep_pt == sum_pt:
                     stats["passed"] += 1
@@ -762,7 +814,6 @@ def _recompute_container_vs_records(
                             details={"reported": rep_pt, "recomputed": sum_pt},
                         )
                     )
-            sum_pt_rates = _all_present_nums(extra_summary, _PROMPT_RATE_KEYS)
             if sum_pt_rates:
                 remapped_p = {kmap.get(k, k): v for k, v in sum_pt_rates}
                 _check_rate_aliases(
@@ -775,6 +826,21 @@ def _recompute_container_vs_records(
                     stats,
                     findings,
                     verified,
+                )
+        else:
+            for k, rep_val in (*sum_pt_ints, *sum_pt_rates):
+                stats["checks"] += 1
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=_s_loc(k),
+                        message=(
+                            f"Asserted summary prompt metric {_s_loc(k)}={rep_val} cannot be verified: "
+                            f"{len(missing_pt_indices)}/{n} request record(s) have missing/null/malformed prompt_tokens"
+                        ),
+                        details={"reported": rep_val, "missing_indices": missing_pt_indices[:8], "total_records": n},
+                    )
                 )
 
         if recomputed_pass is not None:

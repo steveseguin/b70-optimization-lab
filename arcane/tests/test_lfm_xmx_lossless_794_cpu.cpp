@@ -433,13 +433,76 @@ void test_scaled_residual_ftz_safety() {
         CHECK(std::fabs(recon_b - static_cast<double>(x_big)) <= 1.0e-6 * static_cast<double>(x_big));
     }
 
-    // Also verify 3P BF16 exact normal FP32 reconstruction to <= 1 ULP
+    // #794 auditor boundary grid: verify exact residual FTZ floor (|r| < 2^-25 STILL FTZ-flushes!)
+    // Exact counterexample: x = 2^-14 + 2^-26 -> h0 = 2^-14, r = 2^-26, r*2048 = 2^-15 < 2^-14 -> FTZ flushed!
+    {
+        const float x_edge = std::ldexp(1.0f, -14) + std::ldexp(1.0f, -26);
+        float p0_e = 0.0f, p1_e = 0.0f;
+        split_2p_fp16_ftz_safe(x_edge, p0_e, p1_e, /*ftz=*/true);
+        CHECK(p0_e == std::ldexp(1.0f, -14));
+        CHECK(p1_e == 0.0f); // r * 2048 = 2^-15 is subnormal in FP16 and flushed under FTZ!
+        const double rel_edge = std::fabs(static_cast<double>(p0_e) - static_cast<double>(x_edge)) / static_cast<double>(x_edge);
+        CHECK(rel_edge > 2.4e-4 && rel_edge < 2.5e-4);
+    }
+
+    // Boundary grid spanning primary FTZ (<2^-14), transition [2^-14..2^-3], normal [2^-3..60000], and nonfinite
+    {
+        const std::array<float, 9> grid = {
+            std::ldexp(1.0f, -16),                          // primary FTZ subnormal (<2^-14)
+            std::ldexp(1.0f, -14) + std::ldexp(1.0f, -25),  // primary normal, r*2048 == 2^-14 (exact FTZ boundary!)
+            std::ldexp(1.0f, -12) * 1.123456f,
+            std::ldexp(1.0f, -9) * 1.345678f,
+            std::ldexp(1.0f, -6) * 1.654321f,
+            std::ldexp(1.0f, -3) * 1.789012f,
+            1.2345678f,
+            123.45678f,
+            60000.125f,
+        };
+        const double ftz_resid_floor = std::ldexp(1.0, -25);
+        for (float xg : grid) {
+            float p0_g = 0.0f, p1_g = 0.0f;
+            split_2p_fp16_ftz_safe(xg, p0_g, p1_g, /*ftz=*/true);
+            const double recon_g = static_cast<double>(p0_g) + static_cast<double>(p1_g) * static_cast<double>(kFp16ResidInvScale);
+            const double err_g = std::fabs(recon_g - static_cast<double>(xg));
+            if (xg < std::ldexp(1.0f, -14)) {
+                // Primary p0 itself flushes to 0 under FTZ; residual = xg is lifted by 2048 into normal FP16!
+                CHECK(p0_g == 0.0f);
+                CHECK(err_g <= 1.0e-3 * static_cast<double>(xg));
+            } else {
+                // Exact analytical bound: max(2^-25 FTZ residual floor, 2^-21 * |x| FP16-2P mantissa floor)
+                const double bound = std::max(ftz_resid_floor, std::ldexp(1.0, -21) * static_cast<double>(xg)) * 1.05;
+                CHECK(err_g <= bound);
+            }
+        }
+        // Nonfinite edge preservation
+        float pn0 = 0.0f, pn1 = 0.0f;
+        split_2p_fp16_ftz_safe(std::numeric_limits<float>::quiet_NaN(), pn0, pn1, /*ftz=*/true);
+        CHECK(std::isnan(pn0));
+    }
+
+    // Verify 3P BF16 BIT-EXACT (0-ULP) FP32 reconstruction on normal FP32 range (separate extreme/subnormal)
     for (int i = 0; i < 2048; ++i) {
         const float x = rng.uniform(-50.0f, 50.0f);
+        if (std::fabs(x) < std::ldexp(1.0f, -100)) continue;
         float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
         split_3p_bf16(x, b0, b1, b2);
-        const double recon = static_cast<double>(b0) + static_cast<double>(b1) + static_cast<double>(b2);
-        CHECK(std::fabs(recon - static_cast<double>(x)) <= 1.0e-6 * std::max(1.0, std::fabs(static_cast<double>(x))));
+        const float recon_f32 = static_cast<float>(static_cast<double>(b0) + static_cast<double>(b1) + static_cast<double>(b2));
+        CHECK(f32_to_bits(recon_f32) == f32_to_bits(x));
+    }
+    // Separate normal wide-exponent & extreme/subnormal checks for 3P BF16
+    for (int exp_i : {-100, -40, -14, -3, 0, 10, 40, 100}) {
+        const float x = std::ldexp(1.372941f, exp_i);
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+        split_3p_bf16(x, b0, b1, b2);
+        const float recon_f32 = static_cast<float>(static_cast<double>(b0) + static_cast<double>(b1) + static_cast<double>(b2));
+        CHECK(f32_to_bits(recon_f32) == f32_to_bits(x));
+    }
+    {
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+        split_3p_bf16(0.0f, b0, b1, b2);
+        CHECK(b0 == 0.0f && b1 == 0.0f && b2 == 0.0f);
+        split_3p_bf16(std::numeric_limits<float>::infinity(), b0, b1, b2);
+        CHECK(std::isinf(b0));
     }
 }
 

@@ -394,6 +394,83 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
         serialized = json.dumps(report, allow_nan=False)
         self.assertIn("arcane-v211-receipt-audit/v1", serialized)
 
+    def test_799_partial_evidence_bypass_null_or_malformed_raw_tokens_fails_closed(self) -> None:
+        """#799 residual: missing/null/malformed raw token count MUST NOT bypass asserted numeric rates."""
+        def _base_muse() -> dict:
+            return {
+                "summary": {
+                    "part2_dp6_wall_s": 10.0,
+                    "part2_dp6_total_completion_tokens": 600,
+                    "part2_dp6_agg_completion_tok_s": 60.0,
+                    "part2_dp6_total_prompt_tokens": 2000,
+                    "part2_dp6_agg_prompt_tok_s": 200.0,
+                    "part2_dp6_pass": "2/2",
+                },
+                "part2_dp6_raw": {
+                    "wall_s": 10.0,
+                    "total_reqs": 2,
+                    "pass_count": 2,
+                    "http_200_count": 2,
+                    "total_completion_tokens": 600,
+                    "agg_completion_tok_s": 60.0,
+                    "total_prompt_tokens": 2000,
+                    "agg_prompt_tok_s": 200.0,
+                    "requests": [
+                        {"completion_tokens": 300, "prompt_tokens": 1000, "passed": True, "http_status": 200},
+                        {"completion_tokens": 300, "prompt_tokens": 1000, "passed": True, "http_status": 200},
+                    ],
+                },
+            }
+
+        def _run_doc(payload: dict, fname: str) -> dict:
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / fname
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                return audit.run_audit([(p, f"results/{fname}")], "unit")
+
+        # 1. Exact auditor counterexample: request[0].completion_tokens=None + bogus agg_completion_tok_s=9999
+        for bad_ct in (None, "not-an-int"):
+            doc = _base_muse()
+            doc["part2_dp6_raw"]["requests"][0]["completion_tokens"] = bad_ct
+            doc["part2_dp6_raw"]["agg_completion_tok_s"] = 9999.0
+            doc["summary"]["part2_dp6_agg_completion_tok_s"] = 9999.0
+            rep = _run_doc(doc, "muse-partial-ct-bypass.json")
+            self.assertFalse(rep["summary"]["all_clean"])
+            self.assertEqual(rep["files"][0]["arithmetic_status"], "FAIL")
+            locs = {f["location"] for f in rep["files"][0]["findings"] if f["check"] == "arithmetic"}
+            self.assertIn("$.part2_dp6_raw.agg_completion_tok_s", locs)
+            self.assertIn("$.summary.part2_dp6_agg_completion_tok_s", locs)
+
+        # 2. Same partial-evidence bypass on prompt_tokens (null and malformed string)
+        for bad_pt in (None, "bad-pt"):
+            doc = _base_muse()
+            doc["part2_dp6_raw"]["requests"][0]["prompt_tokens"] = bad_pt
+            doc["part2_dp6_raw"]["agg_prompt_tok_s"] = 9999.0
+            doc["summary"]["part2_dp6_agg_prompt_tok_s"] = 9999.0
+            rep = _run_doc(doc, "muse-partial-pt-bypass.json")
+            self.assertFalse(rep["summary"]["all_clean"])
+            self.assertEqual(rep["files"][0]["arithmetic_status"], "FAIL")
+            locs = {f["location"] for f in rep["files"][0]["findings"] if f["check"] == "arithmetic"}
+            self.assertIn("$.part2_dp6_raw.agg_prompt_tok_s", locs)
+            self.assertIn("$.summary.part2_dp6_agg_prompt_tok_s", locs)
+
+        # 3. Honest historical null (unsupported metric = None) with missing raw prompt_tokens stays clean!
+        honest = {
+            "wall_s": 10.0,
+            "total_reqs": 2,
+            "pass_count": 2,
+            "total_completion_tokens": 600,
+            "agg_completion_tok_s": 60.0,
+            "agg_prompt_tok_s": None,
+            "requests": [
+                {"completion_tokens": 300, "passed": True, "http_status": 200},
+                {"completion_tokens": 300, "passed": True, "http_status": 200},
+            ],
+        }
+        rep_h = _run_doc(honest, "muse-honest-null-prompt.json")
+        self.assertTrue(rep_h["summary"]["all_clean"])
+        self.assertEqual(rep_h["files"][0]["arithmetic_status"], "PASS")
+
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (
             REPO_ROOT / "tools" / "v211_receipt_audit.py",
