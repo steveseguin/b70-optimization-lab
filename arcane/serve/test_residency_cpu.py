@@ -2882,6 +2882,102 @@ class ResidencyVramProbeRound2Tests(unittest.TestCase):
             ):
                 self.assertIsNone(res.read_xpu_smi_vram_free_mib("0"))
 
+    def test_studio_vision_path_config_listings_health_and_spawn_forwarding(self):
+        import universal_server as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model_file = root / "vl.gguf"
+            mmproj_file = root / "mmproj.gguf"
+            model_file.write_bytes(b"GGUF")
+            mmproj_file.write_bytes(b"GGUF")
+            cfg_path = root / "studio.json"
+            cfg_path.write_text(json.dumps({
+                "version": 1,
+                "host": "127.0.0.1",
+                "port": 18099,
+                "auth": {"token_env": "ARCANE_TEST_UNUSED_ENV"},
+                "cors": {"origins": ["https://socialstream.ninja"], "allow_private_network": True},
+                "models": [
+                    {
+                        "id": "vl-local",
+                        "roles": ["vision"],
+                        "kind": "llm",
+                        "model_path": str(model_file),
+                        "vision_path": str(mmproj_file),
+                        "card": "0",
+                        "ctx": 4096,
+                        "kv": "f16",
+                        "mode": "lossless",
+                        "slots": 1,
+                        "vram_est_mib": 2048,
+                        "host_ram_est_mib": 512,
+                    },
+                    {
+                        "id": "text-only",
+                        "kind": "llm",
+                        "model_path": str(model_file),
+                        "card": "0",
+                        "ctx": 4096,
+                        "kv": "f16",
+                        "mode": "lossless",
+                        "slots": 1,
+                        "vram_est_mib": 1024,
+                        "host_ram_est_mib": 512,
+                    },
+                ],
+            }), encoding="utf-8")
+
+            cfg = res.load_studio_config(cfg_path)
+            self.assertEqual(cfg.models[0].vision_path, str(mmproj_file))
+            self.assertEqual(cfg.models[1].vision_path, "")
+
+            reg = res.ModelRegistry(cfg, SpawnRecorder(), mem_available_mib_fn=lambda: 200_000)
+            self.addCleanup(reg.close)
+            by_id = {m["id"]: m for m in reg.models_list()}
+            self.assertIs(by_id["vl-local"]["vision"], True)
+            self.assertEqual(by_id["vl-local"]["input_modalities"], ["text", "image"])
+            self.assertIs(by_id["vision"]["vision"], True)
+            self.assertIs(by_id["text-only"]["vision"], False)
+            self.assertEqual(by_id["text-only"]["input_modalities"], ["text"])
+
+            health = reg.health_summary()
+            self.assertIs(health["capabilities"]["vision"], True)
+            self.assertIs(health["models"]["vl-local"]["vision"], True)
+            self.assertIs(health["models"]["text-only"]["vision"], False)
+
+            # Missing vision_path fails fast in _studio_engine_options.
+            bad_spec = make_spec("bad-vl", model_path=str(model_file), vision_path=str(root / "missing.gguf"))
+            with self.assertRaisesRegex(ValueError, "vision_path does not exist"):
+                srv._studio_engine_options(bad_spec)
+
+            # _studio_spawn_fn forwards vision=spec.vision_path into _spawn_replicas.
+            captured: dict[str, object] = {}
+
+            def fake_spawn_replicas(**kwargs):
+                captured.update(kwargs)
+                pool = FakePool("vl-local", ctx=4096)
+                pool.primary.engine.proc = SimpleNamespace(pid=12345)
+                return pool
+
+            args = SimpleNamespace(
+                engine_bin="fake-engine", on_card="", drain_timeout=5.0, stall_timeout=None,
+                tool_dialect="auto", qwen35_chat_framing="auto", tokenizer_mode="native",
+                native_tokenizer_bin="",
+            )
+            spawn_fn = srv._studio_spawn_fn(args, threading.Event())
+            with mock.patch.object(srv, "_studio_engine_options", return_value=("lfm2", "lossless", "f16")), \
+                 mock.patch.object(srv, "_spawn_replicas", side_effect=fake_spawn_replicas), \
+                 mock.patch.object(srv, "_make_tokenizer", return_value=(SimpleNamespace(close=lambda: None), "native")), \
+                 mock.patch.object(srv, "_attach_cpu_tokenizer", return_value=None), \
+                 mock.patch.object(srv, "_load_chat_template", return_value=""), \
+                 mock.patch.object(srv, "ollama_model_details", return_value=({}, 0, "")), \
+                 mock.patch.object(srv, "_model_native_context_length", return_value=4096), \
+                 mock.patch.object(srv, "_process_vram_mib", return_value=2048):
+                loaded = spawn_fn(cfg.models[0])
+                loaded["pool"].close()
+            self.assertEqual(captured["vision"], str(mmproj_file))
+
 
 if __name__ == "__main__":
     unittest.main()

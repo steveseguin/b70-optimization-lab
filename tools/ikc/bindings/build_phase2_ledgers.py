@@ -58,6 +58,8 @@ _RECEIPT_EVIDENCE_KEYS = frozenset({
 
 _NON_RECEIPT_KEYS = frozenset({"manifest_version", "workload_buckets", "oracles", "layouts"})
 _PASS_STATUS_RE = re.compile(r"^(?:pass\d*|passed|ok|verified)$", re.IGNORECASE)
+_COVERAGE_ROUNDING_TOL = 1e-6
+_BUCKET_IDENTITY_KEYS = ("stage", "run_id", "launch_id", "span_id", "kernel", "kernel_name", "op_id", "layer", "receipt")
 
 
 def _value_has_failure(obj) -> bool:
@@ -177,7 +179,12 @@ def _resolve_registered_oracle(bucket: dict, manifest: dict, oracles_map: dict):
 
 
 def _num(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not (isinstance(value, (int, float)) and not isinstance(value, bool)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError, TypeError):
+        return False
 
 
 def _lossless_run_ok(run) -> bool:
@@ -427,12 +434,64 @@ def _receipt_exists_on_disk(bucket: dict, root: Path) -> bool:
     return False
 
 
+def _bucket_interval(bucket: dict) -> tuple[bool, tuple[float, float] | None]:
+    """Return (valid, (start_ms, end_ms) | None) for optional measured device intervals."""
+    pairs = (("start_ms", "end_ms"), ("t0_ms", "t1_ms"))
+    for sk, ek in pairs:
+        has_s = sk in bucket and bucket[sk] is not None
+        has_e = ek in bucket and bucket[ek] is not None
+        if not has_s and not has_e:
+            continue
+        if not (has_s and has_e):
+            return False, None
+        s, e = bucket[sk], bucket[ek]
+        if not (_finite_num(s) and _finite_num(e)):
+            return False, None
+        sf, ef = float(s), float(e)
+        if sf < 0.0 or ef < sf:
+            return False, None
+        return True, (sf, ef)
+    return True, None
+
+
+def _union_interval_ms(intervals: list[tuple[float, float]]) -> float:
+    """Measure overlapping device intervals once via exact interval union."""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    total = 0.0
+    cur_s, cur_e = ordered[0]
+    for s, e in ordered[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            total += cur_e - cur_s
+            cur_s, cur_e = s, e
+    total += cur_e - cur_s
+    return total
+
+
+def _bucket_attribution_key(bucket: dict, mname: str, bname: str, interval: tuple[float, float] | None) -> tuple:
+    """Attribution identity at stage/run/launch/bucket/receipt grain."""
+    extras = tuple(bucket.get(k) for k in _BUCKET_IDENTITY_KEYS)
+    return (mname, bname, interval, extras)
+
+
 def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path | None = None) -> tuple:
     """Return (S_contracted, S_g2_passed) using exact consensus-plan formulas.
 
     S_contracted = T_G1 / T_total_dev (full T_total_dev denominator).
     S_g2_passed  = T_G2_nonfallback / T_G1, or None when T_G1 == 0 or no verified
     G2-passed evidence exists (never 0.0 when there is no G2 evidence).
+
+    Fail-closed numeric/coverage invariants (#762):
+    - Non-finite or invalid denominator or bucket ms_step rejects shares (None, None).
+    - Demonstrably repeated attribution identities cannot be counted twice -> (None, None).
+    - Overlapping device intervals with explicit [start_ms, end_ms] / [t0_ms, t1_ms] are
+      unioned so overlap is attributed once.
+    - Coverage exceeding T_total_dev beyond _COVERAGE_ROUNDING_TOL (e.g. 120% without
+      interval union) is never clamped to 1.0 -> returns (None, None) as unavailable.
     """
     if root is None:
         root = _DEFAULT_ROOT
@@ -442,13 +501,29 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
     t_total = row.get("t_total_dev_ms_step")
     if not _finite_pos(t_total):
         return None, None
+    t_total_f = float(t_total)
 
     raw_buckets = row.get("g2_buckets")
+    if raw_buckets is not None and not isinstance(raw_buckets, list):
+        return None, None
     buckets = raw_buckets if isinstance(raw_buckets, list) else []
     oracles_map = _load_oracle_map(root)
+
+    # Reject any poisoned (non-finite / negative / bool) bucket ms_step before accumulating.
+    for b in buckets:
+        if isinstance(b, dict) and "ms_step" in b and b["ms_step"] is not None:
+            if not _finite_num(b["ms_step"]) or float(b["ms_step"]) < 0.0:
+                return None, None
+
     contracted_sum = 0.0
     g2_sum = 0.0
     g2_evidence = False
+    seen_keys: set[tuple] = set()
+    contracted_intervals: list[tuple[float, float]] = []
+    g2_intervals: list[tuple[float, float]] = []
+    saw_with_interval = False
+    saw_without_interval = False
+
     for b in buckets:
         ok, manifest = _contracted_bucket_ok(b, manifest_map, ledger_kind, root=root, oracles_map=oracles_map)
         if not ok:
@@ -456,18 +531,75 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
         # Missing contracted defaults to False (never counted in numerator or denominator).
         if b.get("contracted") is not True:
             continue
+        iv_ok, iv = _bucket_interval(b)
+        if not iv_ok:
+            return None, None
+        mname = _bucket_manifest_name(b) or ""
+        bname = str(
+            b.get("workload_bucket") or b.get("bucket_name") or b.get("bucket_id")
+            or b.get("bucket") or b.get("name") or ""
+        )
+        attr_key = _bucket_attribution_key(b, mname, bname, iv)
+        if attr_key in seen_keys:
+            return None, None
+        seen_keys.add(attr_key)
+
         ms = float(b["ms_step"])
+        if iv is not None:
+            iv_dur = iv[1] - iv[0]
+            if abs(iv_dur - ms) > max(1e-3, _COVERAGE_ROUNDING_TOL * max(1.0, iv_dur, ms)):
+                return None, None
+            saw_with_interval = True
+            contracted_intervals.append(iv)
+        else:
+            saw_without_interval = True
         contracted_sum += ms
+        if not math.isfinite(contracted_sum):
+            return None, None
         if (
             b.get("g2_passed") is True
             and manifest.get("status") == "stable"
             and _receipt_exists_on_disk(b, root)
         ):
             g2_sum += ms
+            if not math.isfinite(g2_sum):
+                return None, None
+            if iv is not None:
+                g2_intervals.append(iv)
             g2_evidence = True
 
-    s_contracted = round(contracted_sum / float(t_total), 6)
-    s_g2 = round(g2_sum / contracted_sum, 6) if (g2_evidence and contracted_sum > 0) else None
+    if saw_with_interval and saw_without_interval:
+        # Mixed interval-attributed and unattributed buckets cannot safely compute overlap union.
+        if contracted_sum > t_total_f * (1.0 + _COVERAGE_ROUNDING_TOL):
+            return None, None
+        contracted_cov = contracted_sum
+        g2_cov = g2_sum
+    elif saw_with_interval:
+        contracted_cov = _union_interval_ms(contracted_intervals)
+        g2_cov = _union_interval_ms(g2_intervals) if g2_evidence else 0.0
+    else:
+        contracted_cov = contracted_sum
+        g2_cov = g2_sum
+
+    if not (math.isfinite(contracted_cov) and math.isfinite(g2_cov)):
+        return None, None
+    if contracted_cov > t_total_f * (1.0 + _COVERAGE_ROUNDING_TOL):
+        # Impossible (>100%) device-time coverage: never clamp 120% -> 100%; report unavailable.
+        return None, None
+    if g2_evidence and g2_cov > contracted_cov * (1.0 + _COVERAGE_ROUNDING_TOL):
+        return None, None
+
+    raw_sc = contracted_cov / t_total_f
+    if not math.isfinite(raw_sc):
+        return None, None
+    s_contracted = round(1.0 if raw_sc > 1.0 else raw_sc, 6)
+    if g2_evidence and contracted_cov > 0.0:
+        raw_sg2 = g2_cov / contracted_cov
+        if not math.isfinite(raw_sg2):
+            return None, None
+        s_g2 = round(1.0 if raw_sg2 > 1.0 else raw_sg2, 6)
+    else:
+        s_g2 = None
     return s_contracted, s_g2
 
 
@@ -499,6 +631,8 @@ def _phase2_gap_reason(row: dict, ledger_kind: str, s_g2, v2: bool = False) -> s
         reasons.append(fam + " Opt-In arm GraphProf device spans unmeasured (Wave-73A GraphProf covered Lossless arm only; Wave-73D2 Opt-In GraphProf)")
     if ledger_kind == "optin" and fam in ("ltx25", "minimax_h3") and not (v2 and not t_missing):
         reasons.append(fam + " Opt-In VAE/DiT device spans also missing (Wave-73D2)")
+    if not t_missing and row.get("S_contracted") is None and row.get("g2_buckets"):
+        reasons.append("S_contracted unavailable: bucket attribution failed finite/deduplication/coverage checks (#762)")
     if s_g2 is None:
         if fam in ("dense", "mla_moe") and ledger_kind == "lossless" and not t_missing:
             reasons.append("GraphProf decode spans lack measured G2-passed header buckets and op-level G2 attribution (experimental G0 manifests excluded; Wave-73D2 op-level buckets)")
@@ -529,6 +663,7 @@ def _build_row(base_row: dict, ledger_kind: str, phase2a: dict, manifest_map: di
             source_receipt = _PHASE2A_SOURCE
 
     s_contracted, s_g2 = compute_shares(row, ledger_kind, manifest_map, root=root)
+    row["S_contracted"] = s_contracted
     gap_reason = _phase2_gap_reason(row, ledger_kind, s_g2)
     raw_q = str(row.get("quality_class") or "")
     quality_label = raw_q.split(" (")[0].strip() or ("EXACT" if ledger_kind == "lossless" else "BOUNDED/LOSSY")
@@ -1264,6 +1399,20 @@ def _validate_row_for_ledger(row: dict, ledger_kind: str) -> None:
         raise ValueError(f"row family {row.get('family')!r} has mode {row['mode']!r} in {ledger_kind}_ledger")
     if "quality_class" in row and (not isinstance(row.get("quality_class"), str) or not row["quality_class"].split()):
         raise ValueError(f"blank/invalid quality_class {row.get('quality_class')!r} on family {row.get('family')!r}")
+    if "t_total_dev_ms_step" in row and row["t_total_dev_ms_step"] is not None:
+        if not _finite_pos(row["t_total_dev_ms_step"]):
+            raise ValueError(
+                f"row family {row.get('family')!r} has non-finite or invalid "
+                f"t_total_dev_ms_step {row['t_total_dev_ms_step']!r} (use null for unmeasured)"
+            )
+    for num_key in (
+        "gpu_busy_ms_step", "unattributed_gap_ms_step", "collective_waits_ms_step",
+        "h2d_staging_ms_step", "native_fallback_ms_step", "native_fallback_share",
+    ):
+        if num_key in row and row[num_key] is not None and not _finite_num(row[num_key]):
+            raise ValueError(
+                f"row family {row.get('family')!r} has non-finite {num_key}={row[num_key]!r}"
+            )
     flags = str(row.get("flags") or "") + " " + str(row.get("raw_decode_tail") or "")
     if ledger_kind == "lossless":
         mode_vals = _token_values(flags, "mode")
@@ -1429,8 +1578,8 @@ def main(argv=None) -> int:
         print(json.dumps({"ok": False, "error": doc.get("phase2d2_status"), "out": None}, indent=2))
         return 2
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-    print(json.dumps({"ok": True, "out": str(out), "summary": doc["summary"]}, indent=2))
+    out.write_text(json.dumps(doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
+    print(json.dumps({"ok": True, "out": str(out), "summary": doc["summary"]}, indent=2, allow_nan=False))
     return 0
 
 

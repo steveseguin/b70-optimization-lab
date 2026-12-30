@@ -259,6 +259,10 @@ QWEN4_DFLASH2_DRAFTERS = {
         "revision": "99772ed0c7b45cf7c1a4cced3c1a8891c884301b",
         "dir_name": "DBlaze-V4-Qwen4-35B-A3B",
         "files": [("config.json", 2098), ("model.safetensors", 790326352)],
+        "sha256s": {
+            "config.json": "732f6d6f74fe7f54111ba252cff614e247fb1ce1728944e28e5f0129578337ba",
+            "model.safetensors": "9cc406cf084482652d47f2f8a0792ca88e41f44a1c88fd7e1af98bbd2965240c",
+        },
     },
     "radixark": {
         "aliases": ("dflash2",),

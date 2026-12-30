@@ -12126,12 +12126,16 @@ def make_http_handler(
                 self._json(200, {"models": registry.tags_list()})
                 return
             health = registry.health_summary()
+            caps = {**health["capabilities"], **voice_capabilities}
+            if vision_helper is not None:
+                caps["vision"] = True
             self._json(503 if health["status"] == "error" else 200, {
                 **health,
-                "capabilities": {**health["capabilities"], **voice_capabilities},
+                "capabilities": caps,
                 "error_counts": error_counts(),
                 "version": ARCANE_API_VERSION,
                 "studio": True,
+                "vision_helper": vision_helper is not None,
                 "audio_helper": bool(audio_helper),
                 "audio_live_input": live_manager is not None,
                 "tts_helper": bool(tts_helper),
@@ -12224,7 +12228,7 @@ def make_http_handler(
             capabilities = ["completion"]
             if dialect not in (None, "none", "off"):
                 capabilities.append("tools")
-            if (eng is not None and _vision_enabled(eng)) or vision_helper is not None:
+            if (eng is not None and _vision_enabled(eng)) or bool(spec.vision_path) or vision_helper is not None:
                 capabilities.append("vision")
             try:
                 modified = datetime.fromtimestamp(os.path.getmtime(spec.model_path), timezone.utc)
@@ -14321,6 +14325,8 @@ def _studio_engine_options(spec: Any) -> tuple[str, str, str]:
     """Validate one configured model against its checkpoint: (arch, mode, kv)."""
     if not spec.model_path or not Path(spec.model_path).exists():
         raise ValueError(f"model {spec.id!r}: model_path does not exist: {spec.model_path or '(unset)'}")
+    if getattr(spec, "vision_path", "") and not Path(spec.vision_path).is_file():
+        raise ValueError(f"model {spec.id!r}: vision_path does not exist: {spec.vision_path}")
     if spec.mode not in ("lossless", "balanced", "speed") or spec.kv not in ("f16", "q8", "q8_0", "fp4"):
         raise ValueError(f"model {spec.id!r}: unsupported mode {spec.mode!r} or kv {spec.kv!r}")
     arch = gguf_architecture(spec.model_path)
@@ -14350,6 +14356,7 @@ def _studio_spawn_fn(args: argparse.Namespace, stop: threading.Event) -> Callabl
                     engine_bin=args.engine_bin, on_card=args.on_card or None, card_groups=[spec.card],
                     gguf=spec.model_path, expected_arch=arch, ctx=spec.ctx, kv=kv, mtp=-1, slots=spec.slots, ple="",
                     mtp_adaptive=False, mtp_tau=None, mtp_tau_cum=None, dflash_spec=None, mode=mode,
+                    vision=getattr(spec, "vision_path", "") or "",
                     startup_cancel=stop, drain_timeout=args.drain_timeout, stall_timeout=args.stall_timeout,
                     env_override=spec.env)
             except _StartupCancelled as exc:

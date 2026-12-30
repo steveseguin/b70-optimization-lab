@@ -848,6 +848,84 @@ class Phase2LedgerBuilderTests(unittest.TestCase):
             self.baselines["lossless_ledger"][0][field] = val
             with self.assertRaises(ValueError, msg=f"{field}={val}"):
                 ledgers_mod.build_ledgers(self.baselines, {}, {}, self.manifests, roster_ids=self.fams, root=self.root)
+
+    def test_issue762_nonfinite_duplicate_and_impossible_coverage_rejected(self):
+        mmap = {m["name"]: m for m in self.manifests}
+
+        # 1) Non-finite / invalid denominators and bucket ms_step fail closed (never NaN/Inf/0-on-Inf).
+        for bad_denom in (float("nan"), float("inf"), float("-inf"), 0.0, -10.0, True):
+            row = {"family": "qwen4", "t_total_dev_ms_step": bad_denom, "g2_buckets": [self._bucket(50.0)]}
+            self.assertEqual(ledgers_mod.compute_shares(row, "lossless", mmap, root=self.root), (None, None), bad_denom)
+        for bad_ms in (float("nan"), float("inf"), float("-inf"), -1.0, True):
+            row = {
+                "family": "qwen4",
+                "t_total_dev_ms_step": 100.0,
+                "g2_buckets": [self._bucket(30.0, workload_bucket="b_a"), self._bucket(bad_ms, workload_bucket="b_b")],
+            }
+            self.assertEqual(ledgers_mod.compute_shares(row, "lossless", mmap, root=self.root), (None, None), bad_ms)
+
+        # 2) Build distinguishes invalid non-null denominator from deliberately unmeasured None.
+        for bad_denom in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0):
+            bad_base = copy.deepcopy(self.baselines)
+            bad_base["lossless_ledger"][0]["t_total_dev_ms_step"] = bad_denom
+            with self.assertRaises(ValueError, msg=f"bad_denom={bad_denom}"):
+                ledgers_mod.build_ledgers(bad_base, {}, {}, self.manifests, roster_ids=self.fams, root=self.root)
+
+        # 3) Demonstrably repeated attribution identity (same manifest/bucket/stage/receipt) cannot double-count.
+        dup_bucket = self._bucket(60.0, workload_bucket="b_a")
+        dup_row = {"family": "qwen4", "t_total_dev_ms_step": 100.0, "g2_buckets": [dup_bucket, dict(dup_bucket)]}
+        self.assertEqual(ledgers_mod.compute_shares(dup_row, "lossless", mmap, root=self.root), (None, None))
+        # Even when 30 + 30 <= 100, literally repeating the same attribution identity is rejected.
+        dup_small = self._bucket(30.0, workload_bucket="b_a")
+        self.assertEqual(
+            ledgers_mod.compute_shares(
+                {"family": "qwen4", "t_total_dev_ms_step": 100.0, "g2_buckets": [dup_small, dict(dup_small)]},
+                "lossless", mmap, root=self.root,
+            ),
+            (None, None),
+        )
+
+        # 4) Legitimate separate buckets sharing a manifest (distinct workload_bucket or stage/launch) count normally.
+        sep_row = {
+            "family": "qwen4",
+            "t_total_dev_ms_step": 100.0,
+            "g2_buckets": [
+                self._bucket(30.0, workload_bucket="b_a", stage="decode", launch_id="l1"),
+                self._bucket(30.0, workload_bucket="b_a", stage="decode", launch_id="l2"),
+            ],
+        }
+        self.assertEqual(ledgers_mod.compute_shares(sep_row, "lossless", mmap, root=self.root), (0.6, 1.0))
+
+        # 5) Impossible >100% coverage without interval union is NEVER clamped to 1.0 -> returns (None, None).
+        over_row = {
+            "family": "qwen4",
+            "t_total_dev_ms_step": 100.0,
+            "g2_buckets": [
+                self._bucket(70.0, workload_bucket="b_a", receipt=str(self.receipt)),
+                self._bucket(50.0, workload_bucket="b_b", receipt=str(self.receipt2)),
+            ],
+        }
+        self.assertEqual(ledgers_mod.compute_shares(over_row, "lossless", mmap, root=self.root), (None, None))
+
+        # 6) Explicit overlapping device intervals are unioned once (0..60 U 30..80 = 80 ms / 100 ms = 0.8).
+        overlap_row = {
+            "family": "qwen4",
+            "t_total_dev_ms_step": 100.0,
+            "g2_buckets": [
+                self._bucket(60.0, workload_bucket="b_a", start_ms=0.0, end_ms=60.0, g2_passed=True),
+                self._bucket(50.0, workload_bucket="b_b", start_ms=30.0, end_ms=80.0, g2_passed=False),
+            ],
+        }
+        self.assertEqual(ledgers_mod.compute_shares(overlap_row, "lossless", mmap, root=self.root), (0.8, 0.75))
+
+        # 7) Strict JSON serialization (allow_nan=False) always succeeds on build_ledgers output.
+        bad_g2_base = copy.deepcopy(self.baselines)
+        bad_g2_base["lossless_ledger"][0]["g2_buckets"] = [dup_bucket, dict(dup_bucket)]
+        doc = ledgers_mod.build_ledgers(bad_g2_base, {}, {}, self.manifests, roster_ids=self.fams, root=self.root)
+        self.assertIsNone(doc["lossless_ledger"][0]["S_contracted"])
+        self.assertIsNone(doc["lossless_ledger"][0]["S_g2_passed"])
+        self.assertIn("#762", doc["lossless_ledger"][0]["phase2_gap_reason"])
+        json.dumps(doc, allow_nan=False)
         self.baselines = _synthetic_baselines(self.fams)
 
     def test_p1_10_missing_phase0c_baseline_sha_never_disables_matching(self):

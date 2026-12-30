@@ -4599,6 +4599,82 @@ class TestArcaneV21Catalog(unittest.TestCase):
             self.assertEqual(catalog.find_qwen4_dflash_dirs(target, prefer_dblaze=False, resolve_paths=False),
                              [ra, ft])
 
+    def test_dblaze_v4_managed_pull_pins_and_enforces_sha256_digests(self):
+        import hashlib
+        from b70_cli import downloader
+
+        expected_digests = {
+            "config.json": "732f6d6f74fe7f54111ba252cff614e247fb1ce1728944e28e5f0129578337ba",
+            "model.safetensors": "9cc406cf084482652d47f2f8a0792ca88e41f44a1c88fd7e1af98bbd2965240c",
+        }
+        entry = next(e for e in catalog.built_in_catalog() if e.id == "qwen4-35b-a3b")
+
+        v4_specs = {
+            s.filename: s
+            for s in downloader.selected_model_files(entry, include_drafter=True, dflash="dblaze-v4")
+            if s.role == "dflash"
+        }
+        self.assertEqual({k: v.sha256 for k, v in v4_specs.items()}, expected_digests)
+
+        # Legacy FT and RadixArk drafters keep empty digests (existing behavior preserved).
+        for legacy_key in ("dblaze", "radixark"):
+            legacy_specs = [
+                s for s in downloader.selected_model_files(entry, include_drafter=True, dflash=legacy_key)
+                if s.role == "dflash"
+            ]
+            self.assertTrue(legacy_specs)
+            self.assertTrue(all(s.sha256 == "" for s in legacy_specs), legacy_key)
+
+        # Mocked cache reuse, wrong/same-size/empty cache replacement, and final mismatch cleanup.
+        good_bytes = b'{"dblaze_v4":"qualified"}'
+        good_sha = hashlib.sha256(good_bytes).hexdigest()
+        bad_same_size = b'X' * len(good_bytes)
+        self.assertEqual(len(bad_same_size), len(good_bytes))
+
+        class _FakeResp:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+                self.status = 200
+                self.headers = {"Content-Length": str(len(payload))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "config.json"
+            part = dest.with_name(dest.name + ".part")
+
+            # 1) Correct cached file is reused without any HTTP request.
+            dest.write_bytes(good_bytes)
+            with mock.patch.object(downloader.urllib.request, "urlopen", side_effect=AssertionError("unexpected fetch")):
+                out = downloader.download_file("https://example.invalid/config.json", dest, expected_sha256=good_sha)
+            self.assertEqual(out, dest)
+            self.assertEqual(dest.read_bytes(), good_bytes)
+
+            # 2) Same-size wrong bytes and empty cached file are both replaced by verified download.
+            for label, corrupt in (("same_size", bad_same_size), ("empty", b"")):
+                with self.subTest(cache=label):
+                    dest.write_bytes(corrupt)
+                    with mock.patch.object(downloader.urllib.request, "urlopen", return_value=_FakeResp(good_bytes)) as uo:
+                        downloader.download_file("https://example.invalid/config.json", dest, expected_sha256=good_sha)
+                    self.assertEqual(uo.call_count, 1)
+                    self.assertEqual(dest.read_bytes(), good_bytes)
+                    self.assertFalse(part.exists())
+
+            # 3) Final download mismatch raises ValueError, cleans up .part, and does not overwrite/accept bad bytes.
+            dest.write_bytes(bad_same_size)
+            with mock.patch.object(downloader.urllib.request, "urlopen", return_value=_FakeResp(b"corrupt-remote")):
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    downloader.download_file("https://example.invalid/config.json", dest, expected_sha256=good_sha)
+            self.assertFalse(part.exists())
+            self.assertEqual(dest.read_bytes(), bad_same_size)
+
     def test_v21_release_and_dsv41_1214_entries(self):
         self.assertEqual(catalog.B70_RUNTIME_RELEASE["tag"], "arcane-v2.9-universal")
         self.assertEqual(
