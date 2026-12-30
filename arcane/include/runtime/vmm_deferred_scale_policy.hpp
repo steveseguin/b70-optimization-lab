@@ -6,19 +6,22 @@
 //   In current arcane/src/models/gemma4_graph.hpp (L912-918, L2800-2851), VMM paged KV
 //   defers physical backing ONLY for `k_q8` and `v_q8`, while `k_sc` and `v_sc` FP16 scale
 //   planes are still unconditionally eagerly allocated via `d.alloc_dev<sycl::half>(sc_elems)`
-//   across all `wide_slots * slot_ctx` rows (wasting 1.0-5.0 GiB on idle wide slots even
-//   with #242 SWA ring active, and up to 55 GiB without SWA ring on Gemma-4-31B!).
+//   across all `wide_slots * slot_ctx` rows (estimated 1.0-5.0 GiB idle-slot allocation even
+//   with #242 SWA ring active, and up to 55 GiB without SWA ring on Gemma-4-31B).
 //
 // Day-1 Memory-Safety & Concurrency Invariants:
 //   1. Strictly default-OFF (`B70_GEMMA4_VMM_DEFERRED_SCALES=0` default); zero hidden getenv().
 //   2. Page-aligned per-slot scale VA strides (2 MiB VMM page granularity) so slots commit and
 //      unmap independently with zero cross-slot aliasing.
-//   3. Monotonic `slot_incarnation` ABA tokens + RAII `SlotReadLease` blocking release while
-//      in-flight readers hold a slot.
-//   4. Pre-allocated `std::list` quarantine nodes (0-alloc noexcept splice) + strict
-//      partial-alloc rollback, failed-unmap / failed-free quarantine, and
-//      `pending_failed_free_vram_bytes` budget charging (zero silent leaks!).
-//   5. Callbacks copied under lock and invoked outside `mu_`; null callbacks fail closed.
+//   3. Strict VA `(slot, page_idx)` exclusivity: any page whose unmap fails during rollback or
+//      release is pinned in `page_quarantined[page_idx]`, blocking remapping, conflicting reads,
+//      and slot reuse on that `(slot, page_idx)` until `drain_quarantine()` succeeds.
+//   4. Private per-transaction quarantine nodes (`std::list<QuarantineEntry>`) and working vectors
+//      are pre-allocated OUTSIDE `mu_` BEFORE mutating any state or charging budget; all rollback
+//      and quarantine splices after mutation are strictly 0-alloc `noexcept` (zero shared spare
+//      pool races, zero silently swallowed OOM tracking losses!).
+//   5. Callbacks are immutable (`const ScaleVmmCallbacks cb_`) after construction and invoked
+//      strictly outside `mu_`; null callbacks fail closed.
 
 #include <algorithm>
 #include <cctype>
@@ -88,13 +91,23 @@ struct ScalePoolGeometry {
         return static_cast<uint32_t>(per_slot_va_stride_bytes() / vmm_page_bytes);
     }
 
-    // Total physical scale bytes committed for ONE active slot at `live_rows` across all layers K+V.
+    // Per-plane bundled physical bytes committed for ONE active slot at `live_rows`
+    // (each of the 2 * n_kv_owner_layers planes rounds up independently to vmm_page_bytes).
     uint64_t deferred_slot_physical_bytes(uint32_t live_rows) const noexcept {
         if (live_rows == 0u) return 0u;
         const uint32_t clamped = std::min(live_rows, slot_ctx);
         const uint64_t needed_per_plane = static_cast<uint64_t>(clamped) * scale_row_bytes_per_plane();
         const uint64_t pages = align_up_u64(needed_per_plane, vmm_page_bytes) / vmm_page_bytes;
         return uint64_t{2} * n_kv_owner_layers * pages * vmm_page_bytes;
+    }
+
+    // Packed per-slot scale extent physical bytes committed for ONE active slot at `live_rows`
+    // (all layers' K+V scales for a row block share one contiguous 2 MiB-aligned VMM extent).
+    uint64_t packed_slot_physical_bytes(uint32_t live_rows) const noexcept {
+        if (live_rows == 0u) return 0u;
+        const uint32_t clamped = std::min(live_rows, slot_ctx);
+        const uint64_t raw_bytes = static_cast<uint64_t>(clamped) * scale_row_bytes_all_planes();
+        return align_up_u64(raw_bytes, vmm_page_bytes);
     }
 };
 
@@ -106,7 +119,7 @@ struct SlotToken {
 struct ScaleVmmCallbacks {
     // Allocate + map one physical VMM scale page for `(slot, page_idx)`; return nonzero phys handle (0 or throw = fail).
     std::function<uint64_t(uint32_t slot, uint32_t page_idx, uint64_t bytes)> map_page;
-    // Unmap a previously mapped VMM scale page (false or throw = unmap failed -> quarantine!).
+    // Unmap a previously mapped VMM scale page (false or throw = unmap failed -> quarantine VA!).
     std::function<bool(uint32_t slot, uint32_t page_idx, uint64_t phys_handle, uint64_t bytes)> unmap_page;
     // Free physical VRAM handle after unmap (false or throw = failed free -> retain & charge budget!).
     std::function<bool(uint64_t phys_handle, uint64_t bytes)> free_phys;
@@ -125,7 +138,6 @@ struct PolicyOracleConfig {
     bool enabled = false;                   // Strictly default-OFF
     ScalePoolGeometry geom{};
     uint64_t vram_budget_bytes = uint64_t{1} << 30;
-    uint32_t prealloc_spare_nodes = 128u;
 };
 
 struct OracleStats {
@@ -135,6 +147,7 @@ struct OracleStats {
     uint64_t pending_failed_free_vram_bytes = 0;
     uint64_t quarantined_entries = 0;
     uint64_t stale_token_rejections = 0;
+    uint64_t quarantined_va_rejections = 0;
     uint64_t budget_rejections = 0;
     uint64_t partial_commit_rollbacks = 0;
 };
@@ -197,13 +210,25 @@ public:
             throw std::invalid_argument("DeferredScaleResidencyOracle: all ScaleVmmCallbacks must be non-null");
         }
         page_bundle_bytes_ = uint64_t{2} * cfg_.geom.n_kv_owner_layers * cfg_.geom.vmm_page_bytes;
+        const uint32_t max_pages = cfg_.geom.pages_per_slot_per_plane();
         slots_.resize(cfg_.geom.wide_slots);
-        ensure_spare_nodes_locked(cfg_.prealloc_spare_nodes);
+        for (auto& s : slots_) {
+            // Pre-reserve per-slot page vectors ONCE so hot commit/release never allocates under lock!
+            s.committed_pages.reserve(max_pages);
+            s.page_quarantined.assign(max_pages, 0u);
+        }
     }
 
     uint64_t page_bundle_bytes() const noexcept { return page_bundle_bytes_; }
 
+    bool is_va_quarantined(uint32_t slot, uint32_t page_idx) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot >= slots_.size() || page_idx >= slots_[slot].page_quarantined.size()) return false;
+        return slots_[slot].page_quarantined[page_idx] != 0u;
+    }
+
     // Acquire an idle wide slot with a fresh monotonic incarnation token (0 physical pages mapped!).
+    // Refuses while any VA page of the slot remains quarantined from a failed unmap.
     bool acquire_slot(uint32_t slot, SlotToken& out_token) {
         std::lock_guard<std::mutex> lk(mu_);
         if (slot >= slots_.size()) return false;
@@ -211,29 +236,34 @@ public:
         if (s.active || s.releasing || s.committing || s.quarantined_unmap_pins > 0u) return false;
         s.active = true;
         s.incarnation = ++next_incarnation_;
-        s.committed_pages.clear();
+        s.committed_pages.clear(); // keeps pre-reserved capacity
         s.committed_rows = 0u;
         out_token = SlotToken{slot, s.incarnation};
         return true;
     }
 
+    // Refuses conflicting reads if slot is invalid, releasing, or has quarantined VA unmap pins!
     SlotReadLease acquire_read_lease(const SlotToken& tok) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         auto* s = validate_token_locked(tok);
         if (!s || s->releasing) return SlotReadLease{};
+        if (s->quarantined_unmap_pins > 0u) {
+            ++stats_.quarantined_va_rejections;
+            return SlotReadLease{};
+        }
         ++s->active_read_leases;
         return SlotReadLease(this, tok.slot, tok.incarnation);
     }
 
     // Commit deferred scale pages up to `end_pos` for `tok` (0 physical bytes on untouched slots!).
-    // On partial failure mid-commit: rolls back all newly mapped pages outside lock and quarantines
-    // any page whose rollback unmap/free fails (charging `pending_failed_free_vram_bytes`!).
+    // Enforces VA `(slot, page_idx)` exclusivity (refuses if any target page is quarantined) and
+    // pre-allocates private per-transaction quarantine nodes + buffers BEFORE mutating any state!
     bool commit_rows(const SlotToken& tok, uint32_t end_pos) {
-        ScaleVmmCallbacks cb_copy;
         uint32_t start_page = 0;
         uint32_t target_pages = 0;
-        uint64_t need_bytes = 0;
+        uint32_t delta_pages = 0;
 
+        // Phase 1 (read-only under lock): inspect required delta pages without mutating state.
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto* s = validate_token_locked(tok);
@@ -250,32 +280,58 @@ public:
                 s->committed_rows = std::max(s->committed_rows, end_pos);
                 return true;
             }
-
-            const uint32_t delta_pages = target_pages - start_page;
-            need_bytes = static_cast<uint64_t>(delta_pages) * page_bundle_bytes_;
+            if (range_has_quarantined_va_locked(*s, start_page, target_pages)) {
+                ++stats_.quarantined_va_rejections;
+                return false;
+            }
+            delta_pages = target_pages - start_page;
+            const uint64_t need_bytes = static_cast<uint64_t>(delta_pages) * page_bundle_bytes_;
             if (total_charged_vram_bytes_locked() + need_bytes > cfg_.vram_budget_bytes) {
                 ++stats_.budget_rejections;
                 return false;
             }
-
-            ensure_spare_nodes_locked(delta_pages + 4u);
-            reserved_inflight_vram_bytes_ += need_bytes;
-            s->committing = true;
-            cb_copy = cb_;
         }
 
-        // Map new pages OUTSIDE `mu_`.
+        // Phase 2 (OUTSIDE lock, BEFORE mutating ANY state or charging budget):
+        // Pre-allocate private per-transaction working vector AND private quarantine list nodes!
         struct MappedPage {
             uint32_t page_idx = 0;
             uint64_t handle = 0;
         };
         std::vector<MappedPage> mapped;
-        mapped.reserve(target_pages - start_page);
+        mapped.reserve(delta_pages);
+        std::list<QuarantineEntry> tx_qnodes;
+        for (uint32_t i = 0; i < delta_pages; ++i) {
+            tx_qnodes.emplace_back();
+        }
+        std::list<QuarantineEntry> tx_failed;
+
+        // Phase 3 (re-validate under lock & atomically transition to committing — strictly noexcept!).
+        uint64_t need_bytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto* s = validate_token_locked(tok);
+            if (!s || s->releasing || s->committing) return false;
+            if (static_cast<uint32_t>(s->committed_pages.size()) != start_page) return false;
+            if (range_has_quarantined_va_locked(*s, start_page, target_pages)) {
+                ++stats_.quarantined_va_rejections;
+                return false;
+            }
+            need_bytes = static_cast<uint64_t>(delta_pages) * page_bundle_bytes_;
+            if (total_charged_vram_bytes_locked() + need_bytes > cfg_.vram_budget_bytes) {
+                ++stats_.budget_rejections;
+                return false;
+            }
+            reserved_inflight_vram_bytes_ += need_bytes;
+            s->committing = true;
+        }
+
+        // Phase 4 (outside lock, immutable `cb_`, ZERO allocations after mutation!):
         bool all_ok = true;
         for (uint32_t p = start_page; p < target_pages; ++p) {
             uint64_t h = 0;
             try {
-                h = cb_copy.map_page(tok.slot, p, page_bundle_bytes_);
+                h = cb_.map_page(tok.slot, p, page_bundle_bytes_);
             } catch (...) {
                 h = 0;
             }
@@ -283,49 +339,54 @@ public:
                 all_ok = false;
                 break;
             }
-            mapped.push_back(MappedPage{p, h});
+            mapped.push_back(MappedPage{p, h}); // pre-reserved -> 0 alloc
         }
 
         if (!all_ok) {
-            // Roll back all newly mapped pages OUTSIDE `mu_`; quarantine any failed rollback!
-            std::vector<QuarantineEntry> qlist;
+            // Roll back in reverse using private pre-allocated `tx_qnodes` (100% noexcept, 0 alloc!).
             for (auto it = mapped.rbegin(); it != mapped.rend(); ++it) {
                 bool unmapped = false;
                 try {
-                    unmapped = cb_copy.unmap_page(tok.slot, it->page_idx, it->handle, page_bundle_bytes_);
+                    unmapped = cb_.unmap_page(tok.slot, it->page_idx, it->handle, page_bundle_bytes_);
                 } catch (...) {
                     unmapped = false;
                 }
                 if (!unmapped) {
-                    qlist.push_back(QuarantineEntry{
-                        tok.slot, it->page_idx, it->handle, page_bundle_bytes_, true, false});
+                    append_quarantine_from_tx_noexcept(
+                        tx_qnodes, tx_failed,
+                        QuarantineEntry{tok.slot, it->page_idx, it->handle, page_bundle_bytes_, true, false});
                     continue;
                 }
                 bool freed = false;
                 try {
-                    freed = cb_copy.free_phys(it->handle, page_bundle_bytes_);
+                    freed = cb_.free_phys(it->handle, page_bundle_bytes_);
                 } catch (...) {
                     freed = false;
                 }
                 if (!freed) {
-                    qlist.push_back(QuarantineEntry{
-                        tok.slot, it->page_idx, it->handle, page_bundle_bytes_, false, true});
+                    append_quarantine_from_tx_noexcept(
+                        tx_qnodes, tx_failed,
+                        QuarantineEntry{tok.slot, it->page_idx, it->handle, page_bundle_bytes_, false, true});
                 }
             }
 
             std::lock_guard<std::mutex> lk(mu_);
             reserved_inflight_vram_bytes_ -= need_bytes;
-            slots_[tok.slot].committing = false;
+            auto& s = slots_[tok.slot];
+            s.committing = false;
             ++stats_.partial_commit_rollbacks;
-            for (const auto& qe : qlist) {
-                if (qe.unmap_failed) ++slots_[tok.slot].quarantined_unmap_pins;
-                splice_quarantine_noexcept_locked(qe);
+            for (const auto& qe : tx_failed) {
+                if (qe.unmap_failed) {
+                    s.page_quarantined[qe.page_idx] = 1u;
+                    ++s.quarantined_unmap_pins;
+                }
                 stats_.pending_failed_free_vram_bytes += qe.bytes;
             }
+            quarantine_.splice(quarantine_.end(), tx_failed); // 100% noexcept, 0 alloc, 0 lost tracking!
             return false;
         }
 
-        // Commit succeeded -> publish newly mapped pages under lock.
+        // Phase 5 (publish committed pages under lock — `committed_pages` pre-reserved -> 0 alloc!).
         std::lock_guard<std::mutex> lk(mu_);
         reserved_inflight_vram_bytes_ -= need_bytes;
         auto& s = slots_[tok.slot];
@@ -340,50 +401,65 @@ public:
     }
 
     // Release an active slot, unmapping & freeing all committed scale pages outside `mu_`.
-    // Refuses fail-closed while active read leases or in-flight commits exist.
+    // Pre-allocates private per-transaction buffers & quarantine nodes BEFORE mutating state.
     bool release_slot(const SlotToken& tok) {
-        ScaleVmmCallbacks cb_copy;
-        std::vector<uint64_t> pages_to_release;
-        uint64_t released_bytes = 0;
-
+        size_t n_pages = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto* s = validate_token_locked(tok);
             if (!s || s->releasing || s->committing || s->active_read_leases > 0u) return false;
-            ensure_spare_nodes_locked(s->committed_pages.size() + 4u);
+            n_pages = s->committed_pages.size();
+        }
+
+        // Pre-allocate private per-transaction working vector & quarantine nodes OUTSIDE lock!
+        std::vector<uint64_t> pages_to_release;
+        pages_to_release.reserve(n_pages);
+        std::list<QuarantineEntry> tx_qnodes;
+        for (size_t i = 0; i < n_pages; ++i) {
+            tx_qnodes.emplace_back();
+        }
+        std::list<QuarantineEntry> tx_failed;
+
+        uint64_t released_bytes = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto* s = validate_token_locked(tok);
+            if (!s || s->releasing || s->committing || s->active_read_leases > 0u) return false;
+            if (s->committed_pages.size() != n_pages) return false; // concurrent state change; caller may retry
             s->releasing = true;
-            pages_to_release = std::move(s->committed_pages);
-            s->committed_pages.clear();
+            for (uint64_t h : s->committed_pages) pages_to_release.push_back(h); // pre-reserved -> 0 alloc
+            s->committed_pages.clear(); // keeps pre-reserved capacity
             s->committed_rows = 0u;
             released_bytes = static_cast<uint64_t>(pages_to_release.size()) * page_bundle_bytes_;
             stats_.live_committed_vram_bytes -= released_bytes;
-            // Hold bytes in inflight reservation while unmapping/freeing outside `mu_` so concurrent
-            // commits cannot overshoot budget before physical memory is actually freed!
+            // Hold bytes in inflight reservation until physical memory is actually freed!
             reserved_inflight_vram_bytes_ += released_bytes;
-            cb_copy = cb_;
         }
 
-        std::vector<QuarantineEntry> qlist;
         for (uint32_t p = 0; p < static_cast<uint32_t>(pages_to_release.size()); ++p) {
             const uint64_t h = pages_to_release[p];
             bool unmapped = false;
             try {
-                unmapped = cb_copy.unmap_page(tok.slot, p, h, page_bundle_bytes_);
+                unmapped = cb_.unmap_page(tok.slot, p, h, page_bundle_bytes_);
             } catch (...) {
                 unmapped = false;
             }
             if (!unmapped) {
-                qlist.push_back(QuarantineEntry{tok.slot, p, h, page_bundle_bytes_, true, false});
+                append_quarantine_from_tx_noexcept(
+                    tx_qnodes, tx_failed,
+                    QuarantineEntry{tok.slot, p, h, page_bundle_bytes_, true, false});
                 continue;
             }
             bool freed = false;
             try {
-                freed = cb_copy.free_phys(h, page_bundle_bytes_);
+                freed = cb_.free_phys(h, page_bundle_bytes_);
             } catch (...) {
                 freed = false;
             }
             if (!freed) {
-                qlist.push_back(QuarantineEntry{tok.slot, p, h, page_bundle_bytes_, false, true});
+                append_quarantine_from_tx_noexcept(
+                    tx_qnodes, tx_failed,
+                    QuarantineEntry{tok.slot, p, h, page_bundle_bytes_, false, true});
             }
         }
 
@@ -393,36 +469,36 @@ public:
         s.active = false;
         s.releasing = false;
         s.incarnation = ++next_incarnation_; // invalidate old SlotToken permanently!
-        for (const auto& qe : qlist) {
-            if (qe.unmap_failed) ++s.quarantined_unmap_pins;
-            splice_quarantine_noexcept_locked(qe);
+        for (const auto& qe : tx_failed) {
+            if (qe.unmap_failed) {
+                s.page_quarantined[qe.page_idx] = 1u;
+                ++s.quarantined_unmap_pins;
+            }
             stats_.pending_failed_free_vram_bytes += qe.bytes;
         }
+        quarantine_.splice(quarantine_.end(), tx_failed); // 100% noexcept, 0 alloc, 0 lost tracking!
         return true;
     }
 
     // Drain quarantined failed unmaps & failed physical frees once `wait_fence_fn()` confirms
-    // GPU queue quiescence. Fails closed on null/empty wait callback!
+    // GPU queue quiescence. Checks `wait_fence_fn` BEFORE splicing `quarantine_`; fails closed on null!
     template <class WaitFenceFn>
     size_t drain_quarantine(WaitFenceFn&& wait_fence_fn) {
-        ScaleVmmCallbacks cb_copy;
+        if constexpr (std::is_convertible_v<WaitFenceFn, bool>) {
+            if (!static_cast<bool>(wait_fence_fn)) return 0u;
+        }
+
         std::list<QuarantineEntry> batch;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (quarantine_.empty()) return 0u;
-            batch.splice(batch.end(), quarantine_);
-            cb_copy = cb_;
+            batch.splice(batch.end(), quarantine_); // 100% noexcept; `cb_` is immutable so no copy needed!
         }
 
-        bool has_wait = true;
-        if constexpr (std::is_convertible_v<WaitFenceFn, bool>) {
-            has_wait = static_cast<bool>(wait_fence_fn);
-        }
         bool fence_ready = false;
-        if (has_wait) {
-            try { fence_ready = wait_fence_fn(); }
-            catch (...) { fence_ready = false; }
-        }
+        try { fence_ready = wait_fence_fn(); }
+        catch (...) { fence_ready = false; }
+
         if (!fence_ready) {
             std::lock_guard<std::mutex> lk(mu_);
             quarantine_.splice(quarantine_.end(), batch);
@@ -436,7 +512,7 @@ public:
             if (it->unmap_failed) {
                 bool unmapped = false;
                 try {
-                    unmapped = cb_copy.unmap_page(it->slot, it->page_idx, it->phys_handle, it->bytes);
+                    unmapped = cb_.unmap_page(it->slot, it->page_idx, it->phys_handle, it->bytes);
                 } catch (...) {
                     unmapped = false;
                 }
@@ -448,14 +524,18 @@ public:
                 it->unmap_failed = false;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    if (it->slot < slots_.size() && slots_[it->slot].quarantined_unmap_pins > 0u) {
-                        --slots_[it->slot].quarantined_unmap_pins;
+                    if (it->slot < slots_.size()) {
+                        auto& s = slots_[it->slot];
+                        if (it->page_idx < s.page_quarantined.size()) {
+                            s.page_quarantined[it->page_idx] = 0u;
+                        }
+                        if (s.quarantined_unmap_pins > 0u) --s.quarantined_unmap_pins;
                     }
                 }
             }
             bool freed = false;
             try {
-                freed = cb_copy.free_phys(it->phys_handle, it->bytes);
+                freed = cb_.free_phys(it->phys_handle, it->bytes);
             } catch (...) {
                 freed = false;
             }
@@ -494,11 +574,6 @@ public:
         return s;
     }
 
-    size_t spare_node_count() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return spare_nodes_.size();
-    }
-
 private:
     struct SlotState {
         bool active = false;
@@ -509,7 +584,26 @@ private:
         uint32_t quarantined_unmap_pins = 0;
         uint32_t committed_rows = 0;
         std::vector<uint64_t> committed_pages;
+        std::vector<uint8_t> page_quarantined; // per-(slot, page_idx) VA exclusivity pin
     };
+
+    static void append_quarantine_from_tx_noexcept(std::list<QuarantineEntry>& tx_pool,
+                                                   std::list<QuarantineEntry>& tx_failed,
+                                                   const QuarantineEntry& qe) noexcept {
+        auto it = tx_pool.begin();
+        *it = qe;
+        tx_failed.splice(tx_failed.end(), tx_pool, it);
+    }
+
+    static bool range_has_quarantined_va_locked(const SlotState& s,
+                                                uint32_t start_page,
+                                                uint32_t target_pages) noexcept {
+        const uint32_t lim = std::min<uint32_t>(target_pages, static_cast<uint32_t>(s.page_quarantined.size()));
+        for (uint32_t p = start_page; p < lim; ++p) {
+            if (s.page_quarantined[p] != 0u) return true;
+        }
+        return false;
+    }
 
     SlotState* validate_token_locked(const SlotToken& tok) noexcept {
         if (tok.slot >= slots_.size() || tok.incarnation == 0u ||
@@ -526,31 +620,16 @@ private:
         if (slots_[slot].active_read_leases > 0u) --slots_[slot].active_read_leases;
     }
 
-    void ensure_spare_nodes_locked(size_t needed) {
-        while (spare_nodes_.size() < needed) spare_nodes_.emplace_back();
-    }
-
-    void splice_quarantine_noexcept_locked(const QuarantineEntry& qe) noexcept {
-        if (!spare_nodes_.empty()) {
-            auto it = spare_nodes_.begin();
-            *it = qe;
-            quarantine_.splice(quarantine_.end(), spare_nodes_, it);
-            return;
-        }
-        try { quarantine_.push_back(qe); } catch (...) {}
-    }
-
     uint64_t total_charged_vram_bytes_locked() const noexcept {
         return stats_.live_committed_vram_bytes + stats_.pending_failed_free_vram_bytes +
                reserved_inflight_vram_bytes_;
     }
 
-    PolicyOracleConfig cfg_{};
-    ScaleVmmCallbacks cb_{};
+    const PolicyOracleConfig cfg_;
+    const ScaleVmmCallbacks cb_;
     uint64_t page_bundle_bytes_ = 0;
     mutable std::mutex mu_;
     std::vector<SlotState> slots_;
-    std::list<QuarantineEntry> spare_nodes_;
     std::list<QuarantineEntry> quarantine_;
     OracleStats stats_{};
     uint64_t reserved_inflight_vram_bytes_ = 0;

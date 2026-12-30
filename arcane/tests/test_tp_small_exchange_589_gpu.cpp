@@ -41,13 +41,13 @@ using namespace b70::tp_small_exchange;
 
 namespace {
 
-int g_checks = 0;
-int g_failures = 0;
+std::atomic<int> g_checks{0};
+std::atomic<int> g_failures{0};
 
 void check(bool cond, const char* msg) {
-    ++g_checks;
+    g_checks.fetch_add(1, std::memory_order_relaxed);
     if (!cond) {
-        ++g_failures;
+        g_failures.fetch_add(1, std::memory_order_relaxed);
         std::fprintf(stderr, "[FAIL] %s\n", msg);
     }
 }
@@ -148,7 +148,8 @@ void test_default_off_policy_and_env() {
 }
 
 void test_fence_accounting_matrix() {
-    // Verify exact work-group and system-release fence counts for Muse H=6656, Qwen3.8 H=5120, Qwen4 H=2048.
+    // Verify exact work-group and source-level system-release barrier/fence counts for
+    // Muse H=6656, Qwen3.8 H=5120, Qwen4 H=2048, enforcing multi_wg_max_elems=65536 and gather cap=32.
     struct Case {
         const char* name;
         size_t hidden;
@@ -156,20 +157,23 @@ void test_fence_accounting_matrix() {
         ExchangeKind kind;
         size_t expect_base_groups;
         size_t expect_base_sys_rel;
+        size_t expect_opt_groups;
         size_t expect_min_sys_rel;
+        bool expect_minfence_applied;
         bool expect_single_wg;
     };
     const Case cases[] = {
-        {"Qwen4 M=1",    2048u,  1u, ExchangeKind::P2pAllReduceSeparate,  2u,  4u, 1u, true},
-        {"Qwen4 M=4",    2048u,  4u, ExchangeKind::P2pAllReduceSeparate,  8u, 10u, 1u, true},
-        {"Qwen4 M=8",    2048u,  8u, ExchangeKind::P2pAllReduceSeparate, 16u, 18u, 1u, true},
-        {"Qwen4 M=16",   2048u, 16u, ExchangeKind::P2pAllReduceSeparate, 16u, 18u, 1u, false},
-        {"Qwen3.8 M=1",  5120u,  1u, ExchangeKind::P2pAllReduceSeparate,  5u,  7u, 1u, true},
-        {"Qwen3.8 M=4",  5120u,  4u, ExchangeKind::P2pAllReduceSeparate, 16u, 18u, 1u, false},
-        {"Muse M=1",     6656u,  1u, ExchangeKind::P2pRowGatherUncapped,  7u,  9u, 1u, true},
-        {"Muse M=4",     6656u,  4u, ExchangeKind::P2pRowGatherUncapped, 26u, 28u, 1u, false},
-        {"Muse M=8",     6656u,  8u, ExchangeKind::P2pRowGatherUncapped, 32u, 34u, 1u, false},
-        {"Muse M=16",    6656u, 16u, ExchangeKind::P2pRowGatherUncapped, 32u, 34u, 1u, false},
+        {"Qwen4 M=1",    2048u,  1u, ExchangeKind::P2pAllReduceSeparate,  2u,  4u,  1u,  1u, true,  true},
+        {"Qwen4 M=4",    2048u,  4u, ExchangeKind::P2pAllReduceSeparate,  8u, 10u,  1u,  1u, true,  true},
+        {"Qwen4 M=8",    2048u,  8u, ExchangeKind::P2pAllReduceSeparate, 16u, 18u,  1u,  1u, true,  true},
+        {"Qwen4 M=16",   2048u, 16u, ExchangeKind::P2pAllReduceSeparate, 16u, 18u, 16u,  1u, true,  false},
+        {"Qwen3.8 M=1",  5120u,  1u, ExchangeKind::P2pAllReduceSeparate,  5u,  7u,  1u,  1u, true,  true},
+        {"Qwen3.8 M=4",  5120u,  4u, ExchangeKind::P2pAllReduceSeparate, 16u, 18u, 16u,  1u, true,  false},
+        {"Muse M=1",     6656u,  1u, ExchangeKind::P2pRowGatherUncapped,  7u,  9u,  1u,  1u, true,  true},
+        {"Muse M=4",     6656u,  4u, ExchangeKind::P2pRowGatherUncapped, 26u, 28u, 26u,  1u, true,  false},
+        {"Muse M=8",     6656u,  8u, ExchangeKind::P2pRowGatherUncapped, 32u, 34u, 32u,  1u, true,  false},
+        // Muse M=16 (106,496 > default multi_wg_max_elems=65,536): strictly falls back to baseline (cap=32, 34 sites)!
+        {"Muse M=16",    6656u, 16u, ExchangeKind::P2pRowGatherUncapped, 32u, 34u, 32u, 34u, false, false},
     };
     for (const auto& tc : cases) {
         const size_t n = tc.hidden * tc.m;
@@ -177,19 +181,41 @@ void test_fence_accounting_matrix() {
             2, n, tc.kind, WireType::Bf16, PublisherGeom::Wg256x4, FenceMode::BaselinePerWgSystem);
         const auto opt = account_exchange(
             2, n, tc.kind, WireType::Bf16, PublisherGeom::Wg64x16, FenceMode::SinglePublisherSystem);
+        const auto plan = plan_chunk_publisher(
+            2, n, PublisherGeom::Wg64x16, FenceMode::SinglePublisherSystem, PolicyConfig{}, tc.kind);
         check(base.valid && !base.bulk_fallback, tc.name);
         check(base.work_groups == tc.expect_base_groups, "baseline work_groups matches tp_allreduce/tp_row_gather");
-        check(base.total_system_release_fences == tc.expect_base_sys_rel, "baseline system release fences exact");
-        check(opt.valid && opt.total_system_release_fences == tc.expect_min_sys_rel, "minfence emits 1 system release fence");
-        check(opt.single_wg_fast_path == tc.expect_single_wg, "single_wg_fast_path cutoff matches <= 16384");
-        check(opt.total_system_release_fences < base.total_system_release_fences, "strict reduction in system fences");
+        check(base.total_system_release_fences == tc.expect_base_sys_rel, "baseline system release sites exact");
+        check(opt.valid && opt.work_groups == tc.expect_opt_groups &&
+                  opt.total_system_release_fences == tc.expect_min_sys_rel &&
+                  opt.minfence_applied == tc.expect_minfence_applied &&
+                  opt.single_wg_fast_path == tc.expect_single_wg,
+              "minfence cutoff, gather cap=32, and system release sites exact");
+        check(plan.valid && plan.groups == opt.work_groups &&
+                  plan.minfence_applied == opt.minfence_applied &&
+                  plan.system_release_fences == opt.total_system_release_fences,
+              "plan_chunk_publisher matches account_exchange identically (incl. gather cap=32)");
+        if (tc.expect_minfence_applied) {
+            check(opt.total_system_release_fences < base.total_system_release_fences, "strict reduction when eligible");
+        }
     }
+
+    // Explicit multi_wg_max_elems=131072 enables minfence for Muse M=16 (106,496) with gather cap=32!
+    PolicyConfig extended{};
+    extended.enabled = true;
+    extended.multi_wg_max_elems = 131072u;
+    const auto muse16_ext = account_exchange(
+        2, 6656u * 16u, ExchangeKind::P2pRowGatherUncapped, WireType::Bf16,
+        PublisherGeom::Wg64x16, FenceMode::SinglePublisherSystem, extended);
+    check(muse16_ext.valid && muse16_ext.minfence_applied && muse16_ext.work_groups == 32u &&
+              muse16_ext.total_system_release_fences == 1u,
+          "explicit multi_wg_max_elems=131072 enables Muse M=16 minfence with cap=32");
 
     // Bulk prefill (Qwen3.8 H=5120 M=128 = 655,360 > 65,536) falls back cleanly on P2pAllReduceSeparate.
     const auto bulk = account_exchange(
         4, 5120u * 128u, ExchangeKind::P2pAllReduceSeparate, WireType::Bf16,
         PublisherGeom::Wg64x16, FenceMode::SinglePublisherSystem);
-    check(bulk.valid && bulk.bulk_fallback && bulk.total_system_release_fences == 0u,
+    check(bulk.valid && bulk.bulk_fallback && !bulk.minfence_applied && bulk.total_system_release_fences == 0u,
           "bulk prefill > 65536 falls back cleanly on P2pAllReduceSeparate");
 
     // Host-staged path reports 0 GPU system fences.
@@ -460,10 +486,17 @@ void test_concurrent_mailbox_tsan() {
 
 #ifdef B70_TP589_SYCL_GPU
 // Real SYCL GPU kernels for all 6 ABBA arms (compiles with icpx -fsycl for TurinD8 B70 ABBA).
+// Uses true multi-rank peer visibility when >= 2 physical GPUs exist:
+//   - Distinct queues on distinct physical GPUs sharing one sycl::context
+//   - Host-USM double-buffered shared mailbox + staging buffers (both BF16 & FP32)
+//   - Sequence-varying poisoned payload on EVERY iteration and BOTH buffer phases
+//   - Concurrent remote peer consumer doing system-scope acquire WITHOUT host-wide wait
+//     (bounded spin timeout) and verifying exact peer-read bytes on every iteration!
 template <size_t WG, size_t EPI, bool MinFence>
-struct Tp589PackPublishKernel {
+struct Tp589PeerPublishKernel {
     const float* src;
-    uint16_t* packed;
+    uint16_t* packed_bf16;
+    float* packed_f32;
     uint32_t* arrivals;
     uint32_t* flag;
     size_t count;
@@ -482,7 +515,9 @@ struct Tp589PackPublishKernel {
         for (size_t base = gid * EPI; base < count; base += stride * EPI) {
             const size_t end = base + EPI < count ? base + EPI : count;
             for (size_t idx = base; idx < end; ++idx) {
-                packed[idx] = f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(src[idx]));
+                const float v = src[idx];
+                packed_f32[idx] = v;
+                packed_bf16[idx] = f32_bits_to_bf16_rne(sycl::bit_cast<uint32_t>(v));
             }
         }
         const uint32_t groups = static_cast<uint32_t>(it.get_group_range(0));
@@ -502,7 +537,7 @@ struct Tp589PackPublishKernel {
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
         } else {
             // Minimized: single WG uses work_group barrier (0 device atomics); multi-WG uses device barrier +
-            // device arrival counter; ONLY the single publisher issues ONE system release fence.
+            // device arrival counter; ONLY the single publisher issues ONE system release fence + release store.
             if (groups == 1u) {
                 sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
                 if (it.get_local_linear_id() != 0u) return;
@@ -516,102 +551,214 @@ struct Tp589PackPublishKernel {
             }
             sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
             sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                             sycl::access::address_space::global_space>(*flag).store(seq, sycl::memory_order::relaxed);
+                             sycl::access::address_space::global_space>(*flag).store(seq, sycl::memory_order::release);
+        }
+    }
+};
+
+// Remote peer consumer kernel executed concurrently on a distinct physical GPU (no host-wide wait between
+// publisher and consumer!). Performs bounded-timeout system-scope acquire and copies peer-published FP32/BF16
+// bytes into consumer-owned verification buffers.
+struct Tp589PeerConsumeKernel {
+    const uint16_t* peer_bf16;
+    const float* peer_f32;
+    const uint32_t* peer_flag;
+    uint16_t* out_bf16;
+    float* out_f32;
+    uint32_t* timeout_out;
+    size_t count;
+    uint32_t expected_seq;
+    uint64_t max_spins;
+
+    void operator()(sycl::nd_item<1> it) const {
+        // Single WG peer consumer: lane 0 spins on system-scope acquire flag with bounded timeout,
+        // broadcasts ready/timeout via work_group barrier, then all lanes read peer payload.
+        uint32_t timed_out = 0u;
+        if (it.get_local_linear_id() == 0u) {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                             sycl::access::address_space::global_space>
+                fl(*const_cast<uint32_t*>(peer_flag));
+            uint64_t spins = 0u;
+            while (fl.load(sycl::memory_order::acquire) < expected_seq) {
+                if (++spins >= max_spins) {
+                    timed_out = 1u;
+                    break;
+                }
+            }
+            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+            *timeout_out = timed_out;
+        }
+        sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+        if (*timeout_out != 0u) return;
+        const size_t lid = it.get_local_linear_id();
+        const size_t lsz = it.get_local_range(0);
+        for (size_t i = lid; i < count; i += lsz) {
+            out_bf16[i] = peer_bf16[i];
+            out_f32[i] = peer_f32[i];
         }
     }
 };
 
 void run_sycl_gpu_abba() {
-    sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
-    std::printf("[GPU] device=%s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+    auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+    check(!gpus.empty(), "SYCL GPU mode requires at least 1 GPU device");
+    if (gpus.empty()) return;
+
+    const bool multi_gpu = (gpus.size() >= 2u);
+    std::vector<sycl::device> ctx_devs = multi_gpu ? std::vector<sycl::device>{gpus[0], gpus[1]}
+                                                   : std::vector<sycl::device>{gpus[0]};
+    sycl::context shared_ctx(ctx_devs);
+    sycl::queue q_pub(shared_ctx, ctx_devs[0], sycl::property::queue::in_order{});
+    sycl::queue q_con(shared_ctx, multi_gpu ? ctx_devs[1] : ctx_devs[0], sycl::property::queue::in_order{});
+
+    if (multi_gpu) {
+        std::printf("[GPU MULTI-RANK PEER VISIBILITY] pub=%s | con=%s\n",
+                    ctx_devs[0].get_info<sycl::info::device::name>().c_str(),
+                    ctx_devs[1].get_info<sycl::info::device::name>().c_str());
+    } else {
+        std::printf("[GPU SINGLE-DEVICE FALLBACK] only 1 GPU detected (%s) — publisher-only timing; "
+                    "DOES NOT verify cross-GPU PCIe peer visibility!\n",
+                    ctx_devs[0].get_info<sycl::info::device::name>().c_str());
+    }
 
     const std::vector<size_t> shapes = {2048u, 5120u, 6656u, 16384u, 26624u, 6659u};
     constexpr size_t kGuard = 16u;
-    constexpr int kWarm = 16;
-    constexpr int kReps = 64;
+    constexpr int kIters = 16; // Verified on EVERY iteration & BOTH phases (no identical-payload reuse!)
+    constexpr uint64_t kMaxSpins = 200000000ull;
 
     for (size_t count : shapes) {
-        std::vector<float> h_src(count);
-        std::vector<uint16_t> h_ref(count);
-        for (size_t i = 0; i < count; ++i) {
-            h_src[i] = deterministic_val(0, i);
-            h_ref[i] = f32_to_bf16_rne(h_src[i]);
-        }
+        // Double-buffered host-USM shared staging + mailbox so publisher & remote peer share real PCIe/host memory.
+        float* h_src_bufs[2] = {
+            sycl::malloc_host<float>(count, shared_ctx),
+            sycl::malloc_host<float>(count, shared_ctx),
+        };
+        uint16_t* h_bf16_raw[2] = {
+            sycl::malloc_host<uint16_t>(count + 2u * kGuard, shared_ctx),
+            sycl::malloc_host<uint16_t>(count + 2u * kGuard, shared_ctx),
+        };
+        float* h_f32_raw[2] = {
+            sycl::malloc_host<float>(count + 2u * kGuard, shared_ctx),
+            sycl::malloc_host<float>(count + 2u * kGuard, shared_ctx),
+        };
+        uint32_t* h_flags = sycl::malloc_host<uint32_t>(32u, shared_ctx); // cache-line-separated mailbox flags
+        uint32_t* d_arr = sycl::malloc_device<uint32_t>(1u, q_pub);
+        uint16_t* h_con_bf16 = sycl::malloc_host<uint16_t>(count, shared_ctx);
+        float* h_con_f32 = sycl::malloc_host<float>(count, shared_ctx);
+        uint32_t* h_timeout = sycl::malloc_host<uint32_t>(1u, shared_ctx);
 
-        float* d_src = sycl::malloc_device<float>(count, q);
-        uint32_t* d_arr = sycl::malloc_device<uint32_t>(1u, q);
-        uint32_t* d_flag = sycl::malloc_device<uint32_t>(1u, q);
-        uint16_t* d_packed_raw = sycl::malloc_device<uint16_t>(count + 2u * kGuard, q);
-        uint16_t* d_packed = d_packed_raw + kGuard;
-
-        std::vector<uint16_t> h_guard(count + 2u * kGuard, 0u);
-        for (size_t i = 0; i < kGuard; ++i) {
-            h_guard[i] = static_cast<uint16_t>(0xBEEFu ^ i);
-            h_guard[kGuard + count + i] = static_cast<uint16_t>(0xBABEu ^ i);
-        }
-        q.memcpy(d_src, h_src.data(), count * sizeof(float));
-        q.memset(d_arr, 0, sizeof(uint32_t));
-        q.memset(d_flag, 0, sizeof(uint32_t));
-        q.wait_and_throw();
+        q_pub.memset(d_arr, 0, sizeof(uint32_t)).wait_and_throw();
+        std::memset(h_flags, 0, 32u * sizeof(uint32_t));
 
         std::array<double, 6> us_sum{};
         uint32_t seq = 0u;
         for (int arm_id : kAbbaOrder) {
             const ArmSpec& arm = kArms[static_cast<size_t>(arm_id)];
             const auto plan = plan_chunk_publisher(2, count, arm.geom, arm.fence_mode);
-            q.memcpy(d_packed_raw, h_guard.data(), h_guard.size() * sizeof(uint16_t)).wait_and_throw();
+            double arm_us_accum = 0.0;
+            bool arm_ok = true;
 
-            auto launch_one = [&]() {
+            for (int iter = 0; iter < kIters; ++iter) {
                 ++seq;
-                const sycl::nd_range<1> nr(plan.global_items, plan.wg_size);
+                const uint32_t ph = static_cast<uint32_t>(iter & 1);
+                uint16_t* packed_bf16 = h_bf16_raw[ph] + kGuard;
+                float* packed_f32 = h_f32_raw[ph] + kGuard;
+                uint32_t* flag_ptr = h_flags + (ph * 16u);
+
+                // Populate sequence-varying source payload AND pre-poison shared staging & consumer buffers!
+                for (size_t i = 0; i < count; ++i) {
+                    const float v = deterministic_val(static_cast<int>(seq & 7u), i + static_cast<size_t>(seq) * 13u);
+                    h_src_bufs[ph][i] = v;
+                    packed_bf16[i] = static_cast<uint16_t>(0xA500u ^ ((seq + i) & 0xFFu));
+                    packed_f32[i] = -9999.25f - static_cast<float>(seq & 31u);
+                    h_con_bf16[i] = 0x5A5Au;
+                    h_con_f32[i] = -7777.5f;
+                }
+                for (size_t i = 0; i < kGuard; ++i) {
+                    const uint16_t gf = static_cast<uint16_t>(0xBEEFu ^ i);
+                    const uint16_t gb = static_cast<uint16_t>(0xBABEu ^ i);
+                    h_bf16_raw[ph][i] = gf;
+                    h_bf16_raw[ph][kGuard + count + i] = gb;
+                    h_f32_raw[ph][i] = static_cast<float>(0x1000u + i);
+                    h_f32_raw[ph][kGuard + count + i] = static_cast<float>(0x2000u + i);
+                }
+                *h_timeout = 0u;
+
+                const sycl::nd_range<1> pub_nr(plan.global_items, plan.wg_size);
+                const auto t0 = std::chrono::steady_clock::now();
+
+                // Launch publisher on GPU 0.
                 if (arm.geom == PublisherGeom::Wg256x4 && arm.fence_mode == FenceMode::BaselinePerWgSystem)
-                    q.parallel_for(nr, Tp589PackPublishKernel<256, 4, false>{d_src, d_packed, d_arr, d_flag, count, seq});
+                    q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<256, 4, false>{
+                        h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
                 else if (arm.geom == PublisherGeom::Wg128x8 && arm.fence_mode == FenceMode::BaselinePerWgSystem)
-                    q.parallel_for(nr, Tp589PackPublishKernel<128, 8, false>{d_src, d_packed, d_arr, d_flag, count, seq});
+                    q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<128, 8, false>{
+                        h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
                 else if (arm.geom == PublisherGeom::Wg64x16 && arm.fence_mode == FenceMode::BaselinePerWgSystem)
-                    q.parallel_for(nr, Tp589PackPublishKernel<64, 16, false>{d_src, d_packed, d_arr, d_flag, count, seq});
+                    q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<64, 16, false>{
+                        h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
                 else if (arm.geom == PublisherGeom::Wg256x4 && arm.fence_mode == FenceMode::SinglePublisherSystem)
-                    q.parallel_for(nr, Tp589PackPublishKernel<256, 4, true>{d_src, d_packed, d_arr, d_flag, count, seq});
+                    q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<256, 4, true>{
+                        h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
                 else if (arm.geom == PublisherGeom::Wg128x8 && arm.fence_mode == FenceMode::SinglePublisherSystem)
-                    q.parallel_for(nr, Tp589PackPublishKernel<128, 8, true>{d_src, d_packed, d_arr, d_flag, count, seq});
+                    q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<128, 8, true>{
+                        h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
                 else
-                    q.parallel_for(nr, Tp589PackPublishKernel<64, 16, true>{d_src, d_packed, d_arr, d_flag, count, seq});
-            };
+                    q_pub.parallel_for(pub_nr, Tp589PeerPublishKernel<64, 16, true>{
+                        h_src_bufs[ph], packed_bf16, packed_f32, d_arr, flag_ptr, count, seq});
 
-            for (int w = 0; w < kWarm; ++w) launch_one();
-            q.wait_and_throw();
+                // Launch remote peer consumer on GPU 1 WITHOUT host-wide wait between publisher and consumer!
+                q_con.parallel_for(
+                    sycl::nd_range<1>(256u, 256u),
+                    Tp589PeerConsumeKernel{
+                        packed_bf16, packed_f32, flag_ptr, h_con_bf16, h_con_f32,
+                        h_timeout, count, seq, kMaxSpins});
 
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < kReps; ++r) launch_one();
-            q.wait_and_throw();
-            const auto t1 = std::chrono::steady_clock::now();
-            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(kReps);
-            us_sum[static_cast<size_t>(arm_id)] += 0.5 * us;
+                q_con.wait_and_throw();
+                q_pub.wait_and_throw();
+                const auto t1 = std::chrono::steady_clock::now();
+                arm_us_accum += std::chrono::duration<double, std::micro>(t1 - t0).count();
 
-            std::vector<uint16_t> h_got(count + 2u * kGuard, 0u);
-            uint32_t got_flag = 0u;
-            q.memcpy(h_got.data(), d_packed_raw, h_got.size() * sizeof(uint16_t));
-            q.memcpy(&got_flag, d_flag, sizeof(uint32_t));
-            q.wait_and_throw();
-
-            bool ok_bits = (got_flag == seq);
-            for (size_t i = 0; i < count && ok_bits; ++i) {
-                if (h_got[kGuard + i] != h_ref[i]) ok_bits = false;
+                // Verify exact peer-read FP32 + BF16 bytes, zero timeout, and intact guard canaries on EVERY iteration!
+                if (*h_timeout != 0u || *flag_ptr != seq) arm_ok = false;
+                for (size_t i = 0; i < count && arm_ok; ++i) {
+                    const float ref_f = h_src_bufs[ph][i];
+                    const uint16_t ref_b = f32_to_bf16_rne(ref_f);
+                    if (h_con_bf16[i] != ref_b ||
+                        std::bit_cast<uint32_t>(h_con_f32[i]) != std::bit_cast<uint32_t>(ref_f)) {
+                        arm_ok = false;
+                    }
+                }
+                for (size_t i = 0; i < kGuard && arm_ok; ++i) {
+                    if (h_bf16_raw[ph][i] != static_cast<uint16_t>(0xBEEFu ^ i) ||
+                        h_bf16_raw[ph][kGuard + count + i] != static_cast<uint16_t>(0xBABEu ^ i) ||
+                        h_f32_raw[ph][i] != static_cast<float>(0x1000u + i) ||
+                        h_f32_raw[ph][kGuard + count + i] != static_cast<float>(0x2000u + i)) {
+                        arm_ok = false;
+                    }
+                }
             }
-            for (size_t i = 0; i < kGuard && ok_bits; ++i) {
-                if (h_got[i] != h_guard[i] || h_got[kGuard + count + i] != h_guard[kGuard + count + i]) ok_bits = false;
-            }
-            check(ok_bits, "GPU ABBA arm 0-ULP BF16 pack + flag + guard canaries");
+
+            us_sum[static_cast<size_t>(arm_id)] += 0.5 * (arm_us_accum / static_cast<double>(kIters));
+            check(arm_ok, multi_gpu
+                              ? "GPU multi-rank peer visibility 0-ULP FP32+BF16 across every seq & phase"
+                              : "GPU single-device fallback 0-ULP FP32+BF16 across every seq & phase");
         }
 
-        std::printf("[GPU ABBA count=%5zu] 256x4_base=%.2fus 128x8_base=%.2fus 64x16_base=%.2fus | "
+        std::printf("[GPU %s ABBA count=%5zu] 256x4_base=%.2fus 128x8_base=%.2fus 64x16_base=%.2fus | "
                     "256x4_min=%.2fus 128x8_min=%.2fus 64x16_min=%.2fus\n",
+                    multi_gpu ? "PEER" : "1GPU",
                     count, us_sum[0], us_sum[1], us_sum[2], us_sum[3], us_sum[4], us_sum[5]);
 
-        sycl::free(d_src, q);
-        sycl::free(d_arr, q);
-        sycl::free(d_flag, q);
-        sycl::free(d_packed_raw, q);
+        for (int ph = 0; ph < 2; ++ph) {
+            sycl::free(h_src_bufs[ph], shared_ctx);
+            sycl::free(h_bf16_raw[ph], shared_ctx);
+            sycl::free(h_f32_raw[ph], shared_ctx);
+        }
+        sycl::free(h_flags, shared_ctx);
+        sycl::free(d_arr, q_pub);
+        sycl::free(h_con_bf16, shared_ctx);
+        sycl::free(h_con_f32, shared_ctx);
+        sycl::free(h_timeout, shared_ctx);
     }
 }
 #endif
@@ -632,10 +779,12 @@ int main() {
     const char* mode = "CPU";
 #endif
 
-    if (g_failures == 0) {
-        std::printf("TP_SMALL_EXCHANGE_589 PASS mode=%s checks=%d failures=0\n", mode, g_checks);
+    const int checks = g_checks.load(std::memory_order_acquire);
+    const int failures = g_failures.load(std::memory_order_acquire);
+    if (failures == 0) {
+        std::printf("TP_SMALL_EXCHANGE_589 PASS mode=%s checks=%d failures=0\n", mode, checks);
         return 0;
     }
-    std::fprintf(stderr, "TP_SMALL_EXCHANGE_589 FAIL mode=%s checks=%d failures=%d\n", mode, g_checks, g_failures);
+    std::fprintf(stderr, "TP_SMALL_EXCHANGE_589 FAIL mode=%s checks=%d failures=%d\n", mode, checks, failures);
     return 1;
 }

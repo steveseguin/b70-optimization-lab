@@ -1,28 +1,32 @@
 // arcane/tests/test_vmm_deferred_scale_244_cpu.cpp
-// Issue #244: CPU oracle & sanitizer tests for Gemma-4 wide Q8_0 KV deferred scale-plane residency.
+// Issue #244: CPU oracle & sanitizer tests for Gemma-4 wide Q8_0 KV deferred scale-plane residency,
+// including strict VA (slot, page_idx) exclusivity, private per-transaction quarantine nodes,
+// packed vs per-plane bundled geometry checks, and 4-thread TSan stress.
 
 #include "runtime/vmm_deferred_scale_policy.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
 
 using namespace b70::vmm_deferred_scale;
 
-int g_checks = 0;
-int g_failures = 0;
+std::atomic<int> g_checks{0};
+std::atomic<int> g_failures{0};
 
 void check(bool cond, const char* msg) {
-    ++g_checks;
+    g_checks.fetch_add(1, std::memory_order_relaxed);
     if (!cond) {
-        ++g_failures;
+        g_failures.fetch_add(1, std::memory_order_relaxed);
         std::fprintf(stderr, "[FAIL] %s\n", msg);
     }
 }
@@ -30,10 +34,12 @@ void check(bool cond, const char* msg) {
 struct FakeVmmScaleBackend {
     mutable std::mutex mu;
     uint64_t next_handle = 100;
-    std::unordered_map<uint64_t, uint64_t> live_phys; // handle -> bytes
+    std::unordered_map<uint64_t, uint64_t> live_phys;               // phys_handle -> bytes
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> mapped_va;    // (slot, page_idx) -> phys_handle
     uint64_t map_calls = 0;
     uint64_t unmap_calls = 0;
     uint64_t free_calls = 0;
+    uint64_t va_exclusivity_violations = 0;
     uint64_t double_free_violations = 0;
     int fail_map_on_call = 0;   // 1-indexed call number to fail map_page
     bool fail_unmap = false;
@@ -41,20 +47,35 @@ struct FakeVmmScaleBackend {
 
     ScaleVmmCallbacks make_callbacks() {
         ScaleVmmCallbacks cb{};
-        cb.map_page = [this](uint32_t, uint32_t, uint64_t bytes) -> uint64_t {
+        cb.map_page = [this](uint32_t slot, uint32_t page_idx, uint64_t bytes) -> uint64_t {
             std::lock_guard<std::mutex> lk(mu);
             ++map_calls;
+            const auto key = std::make_pair(slot, page_idx);
+            // Enforce strict VA (slot, page_idx) exclusivity in backend as well as oracle!
+            if (mapped_va.count(key) != 0u) {
+                ++va_exclusivity_violations;
+                return 0u;
+            }
             if (fail_map_on_call > 0 && static_cast<int>(map_calls) == fail_map_on_call) {
                 return 0u;
             }
             const uint64_t h = next_handle++;
             live_phys[h] = bytes;
+            mapped_va[key] = h;
             return h;
         };
-        cb.unmap_page = [this](uint32_t, uint32_t, uint64_t, uint64_t) -> bool {
+        cb.unmap_page = [this](uint32_t slot, uint32_t page_idx, uint64_t h, uint64_t) -> bool {
             std::lock_guard<std::mutex> lk(mu);
             ++unmap_calls;
-            return !fail_unmap;
+            if (fail_unmap) return false;
+            const auto key = std::make_pair(slot, page_idx);
+            auto it = mapped_va.find(key);
+            if (it == mapped_va.end() || it->second != h) {
+                ++va_exclusivity_violations;
+                return false;
+            }
+            mapped_va.erase(it);
+            return true;
         };
         cb.free_phys = [this](uint64_t h, uint64_t bytes) -> bool {
             std::lock_guard<std::mutex> lk(mu);
@@ -82,9 +103,21 @@ void test_default_off_and_gemma4_geometry() {
     check(parse_vmm_deferred_scales_env("1"), "#244: env 1 -> ON");
     check(parse_vmm_deferred_scales_env("true"), "#244: env true -> ON");
 
-    // Verify exact Gemma-4-31B global layers (10 full layers, 4 KV heads x 512 HD = 2048 kv_dim):
-    // scale_row_bytes_per_plane = 2048/32 * 2 = 128 B; K+V across 10 layers = 2560 B/tok.
-    // At slots=16, ctx=128K (131072): eager static = 2560 * 131072 * 16 = 5.00 GiB!
+    // Gemma-4-E4B global (4 full layers, kv_dim=1024 -> 512 B/tok all-planes):
+    // 4K rows: packed = 2 MiB vs per-plane bundled = 16 MiB!
+    ScalePoolGeometry ge4b{};
+    ge4b.n_kv_owner_layers = 4;
+    ge4b.kv_dim = 1024;
+    ge4b.slot_ctx = 131072;
+    ge4b.wide_slots = 16;
+    check(ge4b.eager_static_bytes() == (uint64_t{1} << 30), "#244: E4B 16x128K eager global scales == 1.00 GiB");
+    check(ge4b.packed_slot_physical_bytes(4096u) == (uint64_t{2} << 20),
+          "#244: E4B 4K packed per-slot scale extent == 2 MiB");
+    check(ge4b.deferred_slot_physical_bytes(4096u) == (uint64_t{16} << 20),
+          "#244: E4B 4K per-plane bundled VMM == 16 MiB");
+
+    // Gemma-4-31B global (10 full layers, kv_dim=2048 -> 2560 B/tok all-planes):
+    // 4K rows: packed = 10 MiB vs per-plane bundled = 40 MiB!
     ScalePoolGeometry g31{};
     g31.n_kv_owner_layers = 10;
     g31.kv_dim = 2048;
@@ -93,10 +126,11 @@ void test_default_off_and_gemma4_geometry() {
     check(g31.scale_row_bytes_per_plane() == 128u && g31.scale_row_bytes_all_planes() == 2560u,
           "#244: Gemma-4-31B global Q8 scale row bytes exact");
     check(g31.eager_static_bytes() == (uint64_t{5} << 30),
-          "#244: Gemma-4-31B 16x128K eager global scale planes == 5.00 GiB!");
-    // 1 active slot at 4K rows needs only 1 VMM 2 MiB page per plane = 2 * 10 * 2 MiB = 40 MiB!
+          "#244: Gemma-4-31B 16x128K eager global scale planes == 5.00 GiB");
+    check(g31.packed_slot_physical_bytes(4096u) == (uint64_t{10} << 20),
+          "#244: Gemma-4-31B 4K packed per-slot scale extent == 10 MiB");
     check(g31.deferred_slot_physical_bytes(4096u) == (uint64_t{40} << 20),
-          "#244: deferred 1 active 4K slot commits only 40 MiB vs 5.00 GiB eager (99.2% saved)");
+          "#244: Gemma-4-31B 4K per-plane bundled VMM == 40 MiB");
 
     // Null callbacks rejected fail-closed.
     FakeVmmScaleBackend be;
@@ -106,6 +140,73 @@ void test_default_off_and_gemma4_geometry() {
     try { DeferredScaleResidencyOracle o(def, bad); }
     catch (const std::invalid_argument&) { threw = true; }
     check(threw, "#244: null unmap_page callback rejected fail-closed");
+}
+
+void test_va_exclusivity_on_partial_rollback_retry() {
+    // Exact auditor scenario:
+    //   map(slot=0, page=0) OK -> map(slot=0, page=1) FAIL -> rollback unmap(slot=0, page=0) FAIL ->
+    //   retry commit with SAME active token and plenty of spare budget MUST REFUSE until drain succeeds,
+    //   and conflicting read lease MUST ALSO REFUSE; once drain succeeds, retry commit SUCCEEDS with 0 VA violations!
+    FakeVmmScaleBackend be;
+    PolicyOracleConfig cfg{};
+    cfg.enabled = true;
+    cfg.geom.n_kv_owner_layers = 4; // 16 MiB per page bundle
+    cfg.geom.kv_dim = 1024;
+    cfg.geom.slot_ctx = 131072;     // 4 pages per slot (32768 rows per 2 MiB page)
+    cfg.geom.wide_slots = 4;
+    cfg.vram_budget_bytes = uint64_t{256} << 20; // Plenty of spare budget!
+
+    DeferredScaleResidencyOracle oracle(cfg, be.make_callbacks());
+    SlotToken tok0{};
+    check(oracle.acquire_slot(0, tok0), "#244 VA: acquire slot 0");
+
+    // Map page 0 OK (call 1), fail page 1 (call 2), fail rollback unmap of page 0!
+    be.fail_map_on_call = 2;
+    be.fail_unmap = true;
+    check(!oracle.commit_rows(tok0, 65536u), "#244 VA: 2-page commit fails on page 1 with failed rollback unmap0");
+    check(oracle.is_va_quarantined(0, 0) && !oracle.is_va_quarantined(0, 1),
+          "#244 VA: (slot=0, page=0) marked quarantined while (slot=0, page=1) is clean");
+    check(oracle.stats().quarantined_entries == 1u &&
+              oracle.stats().pending_failed_free_vram_bytes == (uint64_t{16} << 20) &&
+              be.mapped_va.count({0, 0}) == 1u,
+          "#244 VA: failed rollback unmap quarantined and still mapped in backend");
+
+    // Retry SAME token with plenty of spare budget: MUST REFUSE without calling map_page!
+    be.fail_map_on_call = 0;
+    const uint64_t map_calls_before = be.map_calls;
+    check(!oracle.commit_rows(tok0, 32768u),
+          "#244 VA: retry 1-page commit on quarantined (0,0) with spare budget REFUSED");
+    check(!oracle.commit_rows(tok0, 65536u),
+          "#244 VA: retry 2-page commit overlapping quarantined (0,0) with spare budget REFUSED");
+    check(be.map_calls == map_calls_before && be.va_exclusivity_violations == 0u,
+          "#244 VA: zero map_page calls attempted while (0,0) quarantined");
+    {
+        auto lease = oracle.acquire_read_lease(tok0);
+        check(!lease.valid(), "#244 VA: conflicting read lease refused while slot has quarantined unmap pin");
+    }
+    check(oracle.stats().quarantined_va_rejections >= 3u, "#244 VA: quarantined_va_rejections accounted");
+
+    // Drain fails while unmap still fails -> (0,0) stays quarantined and retry still refused!
+    check(oracle.drain_quarantine([] { return true; }) == 0u && oracle.is_va_quarantined(0, 0),
+          "#244 VA: failed drain keeps (0,0) quarantined");
+    check(!oracle.commit_rows(tok0, 32768u), "#244 VA: retry still refused after failed drain");
+
+    // Now allow unmap -> drain succeeds -> VA (0,0) exclusivity cleared -> retry with SAME token SUCCEEDS!
+    be.fail_unmap = false;
+    check(oracle.drain_quarantine([] { return true; }) == 1u &&
+              !oracle.is_va_quarantined(0, 0) &&
+              oracle.stats().pending_failed_free_vram_bytes == 0u &&
+              be.mapped_va.empty() && be.live_phys.empty(),
+          "#244 VA: drain unmaps & frees (0,0) cleanly");
+
+    check(oracle.commit_rows(tok0, 65536u) &&
+              oracle.stats().live_committed_vram_bytes == (uint64_t{32} << 20) &&
+              be.mapped_va.size() == 2u && be.va_exclusivity_violations == 0u,
+          "#244 VA: retry with SAME token succeeds cleanly after drain with 0 VA violations");
+
+    check(oracle.release_slot(tok0) && be.mapped_va.empty() && be.live_phys.empty() &&
+              be.va_exclusivity_violations == 0u && be.double_free_violations == 0u,
+          "#244 VA: clean release leaves 0 mapped VAs, 0 leaks, 0 violations");
 }
 
 void test_partial_alloc_rollback_quarantine_and_aba() {
@@ -126,17 +227,16 @@ void test_partial_alloc_rollback_quarantine_and_aba() {
     check(oracle.acquire_slot(0, tok0) && oracle.stats().live_committed_vram_bytes == 0u,
           "#244: acquire_slot commits 0 physical bytes until rows are written");
 
-    // Partial commit failure on 3rd page (want 3 pages = 98304 rows), with rollback free_phys failing on 1 page!
+    // Partial commit failure on 3rd page (want 3 pages = 98304 rows), with rollback free_phys failing!
     be.fail_map_on_call = 3;
     be.fail_free = true;
-    const size_t spares_before = oracle.spare_node_count();
     check(!oracle.commit_rows(tok0, 98304u), "#244: partial commit fails cleanly on 3rd page OOM");
     check(oracle.stats().partial_commit_rollbacks == 1u &&
               oracle.stats().live_committed_vram_bytes == 0u &&
               oracle.stats().quarantined_entries == 2u &&
               oracle.stats().pending_failed_free_vram_bytes == (uint64_t{32} << 20) &&
-              oracle.spare_node_count() + 2u == spares_before,
-          "#244: failed rollback frees quarantined via spare nodes & charged to pending_failed_free_vram_bytes");
+              be.mapped_va.empty(),
+          "#244: failed rollback frees quarantined via private tx nodes & charged to pending_failed_free_vram_bytes");
 
     // Budget is 64 MiB, 32 MiB is pending_failed_free -> 3-page commit (48 MiB) MUST be rejected by budget!
     be.fail_map_on_call = 0;
@@ -180,8 +280,9 @@ void test_partial_alloc_rollback_quarantine_and_aba() {
     be.fail_unmap = false;
     check(oracle.drain_quarantine([] { return true; }) == 2u &&
               oracle.stats().pending_failed_free_vram_bytes == 0u &&
-              be.live_phys.empty() && be.double_free_violations == 0u,
-          "#244: unmap retry + free drains cleanly with 0 leaks / 0 double frees");
+              be.mapped_va.empty() && be.live_phys.empty() &&
+              be.va_exclusivity_violations == 0u && be.double_free_violations == 0u,
+          "#244: unmap retry + free drains cleanly with 0 leaks / 0 double frees / 0 VA violations");
     check(oracle.acquire_slot(0, reused) && reused.incarnation > tok0.incarnation,
           "#244: slot reusable with strictly greater incarnation after unmap drain");
     check(oracle.release_slot(reused), "#244: clean final release");
@@ -218,22 +319,25 @@ void test_concurrent_tsan() {
 
     const auto st = oracle.stats();
     check(errors.load() == 0 && st.active_slots == 0u && st.live_committed_vram_bytes == 0u &&
-              st.pending_failed_free_vram_bytes == 0u && be.live_phys.empty() &&
-              be.double_free_violations == 0u,
-          "#244 tsan: 4 threads x 16 acquire/commit/lease/release cycles race- and leak-free");
+              st.pending_failed_free_vram_bytes == 0u && be.mapped_va.empty() && be.live_phys.empty() &&
+              be.va_exclusivity_violations == 0u && be.double_free_violations == 0u,
+          "#244 tsan: 4 threads x 16 acquire/commit/lease/release cycles race-, leak-, and VA-violation-free");
 }
 
 } // namespace
 
 int main() {
     test_default_off_and_gemma4_geometry();
+    test_va_exclusivity_on_partial_rollback_retry();
     test_partial_alloc_rollback_quarantine_and_aba();
     test_concurrent_tsan();
 
-    if (g_failures == 0) {
-        std::printf("VMM_DEFERRED_SCALE_244 PASS checks=%d failures=0\n", g_checks);
+    const int checks = g_checks.load(std::memory_order_acquire);
+    const int failures = g_failures.load(std::memory_order_acquire);
+    if (failures == 0) {
+        std::printf("VMM_DEFERRED_SCALE_244 PASS checks=%d failures=0\n", checks);
         return 0;
     }
-    std::fprintf(stderr, "VMM_DEFERRED_SCALE_244 FAIL checks=%d failures=%d\n", g_checks, g_failures);
+    std::fprintf(stderr, "VMM_DEFERRED_SCALE_244 FAIL checks=%d failures=%d\n", checks, failures);
     return 1;
 }

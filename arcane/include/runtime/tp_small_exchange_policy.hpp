@@ -139,11 +139,12 @@ struct FenceAccounting {
     size_t total_system_acquire_fences = 0; // atomic_fence(acquire, system) inside mailbox/rendezvous
     size_t device_arrival_atomics = 0;      // cross-WG device-scope fetch_add RMWs
     bool single_wg_fast_path = false;
+    bool minfence_applied = false;          // true iff SinglePublisherSystem actually applied (count <= multi_wg_max_elems)
     bool bulk_fallback = false;             // true if count > P2P GPU mailbox cap (falls back to host barrier)
 };
 
-// Exact accounting of work-items, work-groups, and system-scope release/acquire fences
-// emitted per rank per collective in Arcane's actual TP2/TP4 paths vs SinglePublisherSystem.
+// Exact accounting of work-items, work-groups, and source-level system-scope release/acquire
+// fence/barrier sites emitted per rank per collective in Arcane's TP2/TP4 paths vs SinglePublisherSystem.
 inline constexpr FenceAccounting account_exchange(int tp_world,
                                                   size_t count,
                                                   ExchangeKind kind,
@@ -187,7 +188,13 @@ inline constexpr FenceAccounting account_exchange(int tp_world,
     const size_t baseline_cap =
         (kind == ExchangeKind::P2pRowGatherUncapped) ? kRowGatherMaxGroupsCap : kDefaultMaxGroupsCap;
 
-    if (fence_mode == FenceMode::BaselinePerWgSystem) {
+    // Enforce cfg.multi_wg_max_elems strictly in SinglePublisherSystem: payloads above
+    // multi_wg_max_elems (e.g. Muse M=16 = 106,496 when multi_wg_max_elems=65,536) fall back
+    // to the baseline multi-WG path rather than silently bypassing the medium cutoff!
+    const bool use_minfence =
+        (fence_mode == FenceMode::SinglePublisherSystem) && (count <= cfg.multi_wg_max_elems);
+
+    if (!use_minfence) {
         if (wire == WireType::Fp32) {
             if (kind == ExchangeKind::P2pAllReduceInline) {
                 // TpP2pWithBarrier: every reduce WG executes arrive(), first WG releases once, all WGs acquire.
@@ -214,7 +221,7 @@ inline constexpr FenceAccounting account_exchange(int tp_world,
         } else {
             // BF16 pack+barrier (TpP2pPackBf16GpuBarrier or TpP2pPackBf16InlineBarrier):
             // Every WG executes group_barrier(group, memory_scope::system) at tp_allreduce.hpp:1386
-            // and tp_p2p_hc_fused.hpp:536, plus mailbox() emits 2 (or 1 inline) system release fences!
+            // and tp_p2p_hc_fused.hpp:536, plus mailbox() emits 2 (or 1 inline) system release fences.
             const size_t groups = std::clamp(raw_groups, size_t{1u}, baseline_cap);
             const size_t mb_rel = (kind == ExchangeKind::P2pAllReduceInline) ? 1u : 2u;
             a.work_groups = groups;
@@ -228,13 +235,14 @@ inline constexpr FenceAccounting account_exchange(int tp_world,
         return a;
     }
 
-    // FenceMode::SinglePublisherSystem:
+    // FenceMode::SinglePublisherSystem (strictly count <= cfg.multi_wg_max_elems):
     //   - Small payload (count <= single_wg_max_elems): 1 work-group grid-stride loop using the selected
-    //     geometry (256x4 / 128x8 / 64x16), 1 work_group barrier (shared L1), 0 device arrival atomics,
-    //     and EXACTLY 1 system-scope release fence + 1 system-scope acquire fence!
+    //     geometry (256x4 / 128x8 / 64x16), 1 work_group barrier, 0 device arrival atomics,
+    //     and 1 system-scope release fence + 1 system-scope acquire fence.
     //   - Medium payload (single_wg_max_elems < count <= multi_wg_max_elems): G work-groups using
     //     device-scope barriers + device arrival counter, with ONLY the final arriving group issuing
-    //     1 system-scope release fence + 1 system-scope acquire fence!
+    //     1 system-scope release fence + 1 system-scope acquire fence.
+    a.minfence_applied = true;
     if (count <= cfg.single_wg_max_elems) {
         a.single_wg_fast_path = true;
         a.work_groups = 1u;
@@ -245,12 +253,15 @@ inline constexpr FenceAccounting account_exchange(int tp_world,
         a.total_system_acquire_fences = 1u;
         a.device_arrival_atomics = 0u;
     } else {
-        const size_t cap = std::max<size_t>(1u, std::min(cfg.max_groups_cap, baseline_cap));
+        const size_t cap =
+            (kind == ExchangeKind::P2pRowGatherUncapped)
+                ? std::max<size_t>(1u, std::max(cfg.max_groups_cap, baseline_cap))
+                : std::max<size_t>(1u, std::min(cfg.max_groups_cap, baseline_cap));
         const size_t groups = std::clamp(raw_groups, size_t{1u}, cap);
         a.single_wg_fast_path = (groups == 1u);
         a.work_groups = groups;
         a.total_work_items = groups * gs.wg_size;
-        a.wg_system_barriers = 0u; // device-scope only; final leader flushes to system once
+        a.wg_system_barriers = 0u; // device-scope only; final leader publishes with 1 system release fence
         a.mailbox_release_fences = 1u;
         a.total_system_release_fences = 1u;
         a.total_system_acquire_fences = 1u;
@@ -263,12 +274,14 @@ struct ChunkPublisherPlan {
     bool valid = false;
     int tp_world = 0;
     size_t count = 0;
+    ExchangeKind kind = ExchangeKind::P2pAllReduceSeparate;
     PublisherGeom geom = PublisherGeom::Wg256x4;
     FenceMode fence_mode = FenceMode::BaselinePerWgSystem;
     size_t wg_size = 0;
     size_t elems_per_item = 0;
     size_t groups = 0;
     size_t global_items = 0;
+    bool minfence_applied = false;
     bool single_wg_barrier_only = false;
     bool uses_device_arrival_counter = false;
     size_t system_release_fences = 0;
@@ -278,34 +291,38 @@ inline constexpr ChunkPublisherPlan plan_chunk_publisher(int tp_world,
                                                          size_t count,
                                                          PublisherGeom geom,
                                                          FenceMode fence_mode,
-                                                         const PolicyConfig& cfg = PolicyConfig{}) noexcept {
+                                                         const PolicyConfig& cfg = PolicyConfig{},
+                                                         ExchangeKind kind = ExchangeKind::P2pAllReduceSeparate) noexcept {
     ChunkPublisherPlan p{};
     if (tp_world < kMinTpWorld || tp_world > kMaxTpWorld || count == 0u) return p;
-    const FenceAccounting a = account_exchange(
-        tp_world, count, ExchangeKind::P2pAllReduceSeparate, WireType::Bf16, geom, fence_mode, cfg);
+    const FenceAccounting a = account_exchange(tp_world, count, kind, WireType::Bf16, geom, fence_mode, cfg);
     if (!a.valid) return p;
-    // Allow planning even above 65536 for comparator unit tests by clamping groups explicitly.
     const GeometrySpec gs = geometry_spec(geom);
     p.valid = true;
     p.tp_world = tp_world;
     p.count = count;
+    p.kind = kind;
     p.geom = geom;
     p.fence_mode = fence_mode;
     p.wg_size = gs.wg_size;
     p.elems_per_item = gs.elems_per_item;
-    if (fence_mode == FenceMode::SinglePublisherSystem && count <= cfg.single_wg_max_elems) {
-        p.groups = 1u;
-        p.single_wg_barrier_only = true;
-        p.uses_device_arrival_counter = false;
-        p.system_release_fences = 1u;
-    } else {
+    if (a.bulk_fallback) {
+        // Above GPU mailbox cap on separate/inline paths: keep deterministic baseline WG plan for comparator tests.
         const size_t raw_groups = (count + gs.chunk_elems - 1u) / gs.chunk_elems;
-        const size_t cap = std::max<size_t>(1u, cfg.max_groups_cap);
+        const size_t cap = (kind == ExchangeKind::P2pRowGatherUncapped)
+                               ? kRowGatherMaxGroupsCap
+                               : std::max<size_t>(1u, cfg.max_groups_cap);
         p.groups = std::clamp(raw_groups, size_t{1u}, cap);
-        p.single_wg_barrier_only = (fence_mode == FenceMode::SinglePublisherSystem && p.groups == 1u);
+        p.minfence_applied = false;
+        p.single_wg_barrier_only = false;
         p.uses_device_arrival_counter = (p.groups > 1u);
-        p.system_release_fences =
-            (fence_mode == FenceMode::SinglePublisherSystem) ? 1u : (p.groups + 2u);
+        p.system_release_fences = p.groups + 2u;
+    } else {
+        p.groups = a.work_groups;
+        p.minfence_applied = a.minfence_applied;
+        p.single_wg_barrier_only = a.minfence_applied && a.single_wg_fast_path;
+        p.uses_device_arrival_counter = (a.device_arrival_atomics > 0u);
+        p.system_release_fences = a.total_system_release_fences;
     }
     p.global_items = p.groups * p.wg_size;
     return p;

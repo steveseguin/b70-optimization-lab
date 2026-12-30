@@ -19,11 +19,11 @@ Inspecting Arcane's three TP exchange headers directly reveals four distinct tra
 
 ---
 
-## 2. Exact Work-Item, Work-Group, and System-Release Fence Counts (`M = 1..16` vs Bulk Prefill)
+## 2. Exact Work-Item, Work-Group, and Source-Level System-Release Barrier/Fence Sites (`M = 1..16` vs Bulk Prefill)
 
-Baseline (`256×4`, `BaselinePerWgSystem`) vs proposed `SinglePublisherSystem` (`64×16` / `128×8` / `256×4`, `single_wg_max_elems = 16,384`):
+Baseline (`256×4`, `BaselinePerWgSystem`) vs proposed `SinglePublisherSystem` (`64×16` / `128×8` / `256×4`, default `single_wg_max_elems = 16,384`, `multi_wg_max_elems = 65,536`, gather cap=`32` matching `tp_row_gather.hpp`, all-reduce cap=`16` matching `tp_allreduce.hpp`). Counts below are **source-level** `group_barrier(..., system)` + `atomic_fence(release, system)` invocations per rank per collective (not assumed 1:1 hardware cache flushes):
 
-| Workload | Hidden `H` | Rows `M` | Elements `N = M·H` | Actual Arcane Path | Baseline WGs × WIs | Baseline System Release Fences | `SinglePublisherSystem` WGs × WIs (`64×16`) | `SinglePublisherSystem` Release Fences | Reduction |
+| Workload | Hidden `H` | Rows `M` | Elements `N = M·H` | Actual Arcane Path | Baseline WGs × WIs | Baseline Source Sys-Release Sites | `SinglePublisherSystem` WGs × WIs (`64×16`) | `SinglePublisherSystem` Source Sys-Release Sites | Reduction |
 | --- | ---: | ---: | ---: | --- | --- | ---: | --- | ---: | --- |
 | **Qwen4** | `2048` | `1` | `2,048` | `TpP2pPackBf16GpuBarrier` (`cap=16`) | `2 × 256` (`512` WIs) | **`4`** (`3` inline) | `1 × 64` (`64` WIs, single-WG) | **`1`** | **`4.0×` (`-75%`)** |
 | **Qwen4** | `2048` | `4` | `8,192` | `TpP2pPackBf16GpuBarrier` (`cap=16`) | `8 × 256` (`2,048` WIs) | **`10`** (`9` inline) | `1 × 64` (`64` WIs, single-WG) | **`1`** | **`10.0×` (`-90%`)** |
@@ -34,34 +34,36 @@ Baseline (`256×4`, `BaselinePerWgSystem`) vs proposed `SinglePublisherSystem` (
 | **Qwen3.8** | `5120` | `8` | `40,960` | `TpP2pPackBf16GpuBarrier` (`cap=16`) | `16 × 256` (`4,096` WIs) | **`18`** | `16 × 64` (`1,024` WIs, dev-staged) | **`1`** | **`18.0×` (`-94%`)** |
 | **Qwen3.8** | `5120` | `16` | `81,920` | `TPAllReduce` (`>65536` host fallback) | Host barrier (`0` GPU) | `0` (host sync) | Host fallback (`0` GPU) | `0` | N/A (host fallback) |
 | **Muse** | `6656` | `1` | `6,656` | `TpRowGather` uncapped (`cap=32`) | `7 × 256` (`1,792` WIs) | **`9`** | `1 × 64` (`64` WIs, single-WG) | **`1`** | **`9.0×` (`-89%`)** |
-| **Muse** | `6656` | `4` | `26,624` | `TpRowGather` uncapped (`cap=32`) | `26 × 256` (`6,656` WIs) | **`28`** | `16 × 64` (`1,024` WIs, dev-staged) | **`1`** | **`28.0×` (`-96%`)** |
-| **Muse** | `6656` | `8` | `53,248` | `TpRowGather` uncapped (`cap=32`) | `32 × 256` (`8,192` WIs) | **`34`** | `16 × 64` (`1,024` WIs, dev-staged) | **`1`** | **`34.0×` (`-97%`)** |
-| **Muse** | `6656` | `16` | `106,496` | `TpRowGather` uncapped (`cap=32`) | `32 × 256` (`8,192` WIs) | **`34`** | `16 × 64` (`1,024` WIs, dev-staged) | **`1`** | **`34.0×` (`-97%`)** |
+| **Muse** | `6656` | `4` | `26,624` | `TpRowGather` uncapped (`cap=32`) | `26 × 256` (`6,656` WIs) | **`28`** | `26 × 64` (`1,664` WIs, dev-staged, `cap=32`) | **`1`** | **`28.0×` (`-96%`)** |
+| **Muse** | `6656` | `8` | `53,248` | `TpRowGather` uncapped (`cap=32`) | `32 × 256` (`8,192` WIs) | **`34`** | `32 × 64` (`2,048` WIs, dev-staged, `cap=32`) | **`1`** | **`34.0×` (`-97%`)** |
+| **Muse** | `6656` | `16` | `106,496` | `TpRowGather` (`>65,536` default cutoff) | `32 × 256` (`8,192` WIs) | **`34`** | **Baseline fallback** (`32 × 64`, `minfence_applied=false` unless `multi_wg_max_elems ≥ 106,496`) | **`34`** (`1` if opt-in extended) | N/A at default `65,536` cutoff |
 | **Bulk Prefill** | `5120` | `128..2048` | `655K..10.5M` | `TPAllReduce` (`>65536` host/BCS) | Host / `TPBcsPipe` | `0` GPU (PCIe-bound) | Unchanged (bulk path) | `0` | Amortized over bulk DMA |
 
-Across a full 64-layer decode step (`128` collectives/token), baseline BF16 P2P exchanges emit **`896`–`4,352` system-scope cache-flush barriers per token**, whereas `SinglePublisherSystem` emits **`128`** (`1` per collective).
+Across a full 64-layer decode step (`128` collectives/token) within the `≤ 65,536` cutoff, baseline BF16 P2P exchanges contain **`512`–`4,352` source-level `memory_scope::system` release barrier/fence sites per token**, whereas `SinglePublisherSystem` reduces this to **`128`** (`1` per collective).
 
 ---
 
-## 3. Memory-Model Correctness Contract (Single-WG vs Multi-WG)
+## 3. Memory-Model Correctness Contract & Mandatory Live Multi-GPU Verification
+
+Neither the single-WG nor multi-WG minimized-fence path may be assumed sound or promoted to default-ON without live multi-rank cross-GPU peer visibility verification on physical `2×/4× B70` hardware:
 
 1. **Small Decode Cutoff (`count <= 16,384` elems = `<= 32 KiB` BF16 / `<= 64 KiB` FP32):**
-   - Runs as **exactly `1` work-group** looping with `256×4`, `128×8`, or `64×16`.
-   - All work-items share the same Xe-core L1 cache: `sycl::group_barrier(group, sycl::memory_scope::work_group)` orders every store inside the group, `0` device-scope arrival atomics are needed, and lane 0 emits **exactly `1` `sycl::atomic_fence(release, system)`** before publishing `seq` to peer mailboxes.
-   - Sound unconditionally on every SPIR-V / Level Zero / Xe2 memory model.
-2. **Medium Payloads (`16,384 < count <= 65,536` elems):**
-   - Runs `G` work-groups (`<= 16`), each finishing with `sycl::group_barrier(group, sycl::memory_scope::device)` + a `device`-scope `acq_rel` arrival RMW; **only the final arriving group** emits **`1` `sycl::atomic_fence(release, system)`** to publish device-coherent writes to PCIe peers.
-   - **Stage 2 Hardware Gate:** Must be verified on live `2×/4× B70` (TurinD8) with cross-card coherency tests (`test_p2p_gpu_barrier` + `test_tp_small_exchange_589_gpu.cpp`) to confirm Intel NEO L1→L2→PCIe visibility under `device` + final-leader `system` release before enabling default-ON.
+   - Runs as **exactly `1` work-group** looping with `256×4`, `128×8`, or `64×16`, using `sycl::group_barrier(group, sycl::memory_scope::work_group)`, `0` device-scope arrival atomics, and **`1` `sycl::atomic_fence(release, system)` + release store** by lane 0.
+   - **Hardware Gate:** Must still pass the live 2-GPU concurrent peer-consumer visibility test (`test_tp_small_exchange_589_gpu.cpp`, sequence-varying poisoned payloads across both double-buffer phases, NO host-wide wait between publisher and consumer) to confirm Intel NEO/Xe2 L1→PCIe peer visibility.
+2. **Medium Payloads (`16,384 < count <= 65,536` elems = `cfg.multi_wg_max_elems`):**
+   - Runs `G` work-groups (`cap=16` for `P2pAllReduce*`, `cap=32` for `P2pRowGatherUncapped`), each finishing with `sycl::group_barrier(group, sycl::memory_scope::device)` + `device`-scope `acq_rel` arrival RMW; **only the final arriving group** issues **`1` `sycl::atomic_fence(release, system)` + release store**.
+   - Payloads above `cfg.multi_wg_max_elems` (including Muse `M=16 = 106,496` under default `65,536`) strictly fall back to baseline (`minfence_applied = false`).
+   - **Hardware Gate:** Must pass live `2×/4× B70` cross-card peer visibility + `test_p2p_gpu_barrier` before enabling default-ON.
 
 ---
 
 ## 4. Deliverables & Verification
 
-- **Policy Header (default-OFF):** `../arcane/include/runtime/tp_small_exchange_policy.hpp` (`B70_TP_SMALL_EXCHANGE_MIN_FENCE` strictly default-OFF; pure `parse_*`, `account_exchange`, `plan_chunk_publisher`, 0-ULP FP32/BF16 pairwise & chunked helpers, non-finite fail-closed validator).
-- **Dual-Mode CPU/SYCL-GPU 6-Arm ABBA Comparator:** `../arcane/tests/test_tp_small_exchange_589_gpu.cpp` comparing all 6 arms (`256x4`, `128x8`, `64x16` × `baseline`, `minfence`) in mirrored ABBA order (`0..5, 5..0`) with ragged tails, NaN/±Inf/-0.0f/subnormal preservation + fail-closed checks, front/back guard canaries, and 4-rank concurrent TSan mailbox verification.
+- **Policy Header (default-OFF):** `../arcane/include/runtime/tp_small_exchange_policy.hpp` (`B70_TP_SMALL_EXCHANGE_MIN_FENCE` strictly default-OFF; enforces `multi_wg_max_elems` consistently across `account_exchange` and `plan_chunk_publisher`, matches `tp_row_gather.hpp` `cap=32` vs `tp_allreduce.hpp` `cap=16`, 0-ULP FP32/BF16 pairwise & chunked helpers, non-finite fail-closed validator).
+- **Dual-Mode CPU/SYCL-GPU 6-Arm ABBA Comparator:** `../arcane/tests/test_tp_small_exchange_589_gpu.cpp` comparing all 6 arms (`256x4`, `128x8`, `64x16` × `baseline`, `minfence`) in mirrored ABBA order (`0..5, 5..0`). When `≥ 2` GPUs exist, GPU mode runs distinct queues on distinct physical GPUs over shared host-USM double-buffered staging + mailbox with sequence-varying poisoned payloads on every iteration & both phases and a concurrent remote peer consumer doing system-scope acquire with bounded timeout (NO host-wide wait between publisher and consumer); `< 2` GPUs prints an explicit single-device fallback disclaimer.
 - **TurinD8 Live B70 ABBA Command:**
   ```bash
   icpx -fsycl -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off -fp-model=precise -pthread \
     -Iarcane/include/runtime arcane/tests/test_tp_small_exchange_589_gpu.cpp -o /tmp/test_tp_589_gpu && /tmp/test_tp_589_gpu
   ```
-- **Stage 1 Verdict:** **`STAGE 1 GO`** — Clear `4×`–`34×` reduction in per-collective `memory_scope::system` release barriers for decode-sized payloads (`M=1..16`), zero-ULP verified across all 6 ABBA arms, strictly default-OFF until TurinD8 live `2×/4× B70` ABBA confirms wall-clock gain and multi-card coherency.
+- **Stage 1 Verdict:** **`STAGE 1 GO (PENDING LIVE 2×/4× B70 PEER-VISIBILITY GATE)`** — `4×`–`34×` reduction in source-level per-collective `memory_scope::system` release barrier/fence sites for `≤ 65,536`-element decode payloads, zero-ULP verified across all 6 ABBA arms on CPU (ASan/UBSan/TSan), strictly default-OFF until TurinD8 live multi-GPU peer-visibility ABBA passes and confirms real wall-clock gain.
