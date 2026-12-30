@@ -1,0 +1,394 @@
+{
+  "all_ok": true,
+  "binary": {
+    "name": "b70_engine",
+    "rebuilt": false,
+    "sha256": "b56a8655fb9af6987d6558134357b3aab396cba8ce6c895b2a5f72d5e5657143"
+  },
+  "cli_capability_plans": {
+    "1": {
+      "banner": "BALANCED | FP16 KV | XMX dense prefill (can change tokens) | DSpark k=5 | 6xB70 EP=6",
+      "command": "/usr/bin/python3 <repo>/arcane/serve/universal_server.py --engine-bin <engine_b56a8655> --tokhelper native --on-card '' --model <models>/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf --model-name deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006 --card 0 --cards 0,1,2,3,4,5 --ctx 4096 --kv f16 --host 127.0.0.1 --port 8001 --mode balanced --ple <models>/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file --draft <models>/DeepSeek-V4.1-Flash-1214-DSpark.gguf --spec 5",
+      "summary": "6xB70 Xe2 native (cards 0,1,2,3,4,5, EP=6, deepseek41, kv=f16, draft=DeepSeek-V4.1-Flash-1214-DSpark.gguf, spec=5, ple=DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file)",
+      "warnings": []
+    },
+    "32": {
+      "banner": "BALANCED | FP16 KV | XMX dense prefill (can change tokens) | plain | 6xB70 EP=6",
+      "command": "/usr/bin/python3 <repo>/arcane/serve/universal_server.py --engine-bin <engine_b56a8655> --tokhelper native --on-card '' --model <models>/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf --model-name deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006 --card 0 --cards 0,1,2,3,4,5 --ctx 4096 --kv f16 --host 127.0.0.1 --port 8001 --mode balanced --slots 32 --ple <models>/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+      "summary": "6xB70 Xe2 native (cards 0,1,2,3,4,5, EP=6, deepseek41, kv=f16, slots=32, ple=DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file)",
+      "warnings": [
+        "WARNING: Multi-slot DeepSeek-V4.1 (--slots 32) runs the plain target (auto-DSpark disabled; DSpark requires --slots 1)."
+      ]
+    },
+    "64": {
+      "banner": "BALANCED | FP16 KV | XMX dense prefill (can change tokens) | plain | 6xB70 EP=6",
+      "command": "/usr/bin/python3 <repo>/arcane/serve/universal_server.py --engine-bin <engine_b56a8655> --tokhelper native --on-card '' --model <models>/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf --model-name deepseek-v4.1-flash-1214-ud-iq2-xxs-00001-of-00006 --card 0 --cards 0,1,2,3,4,5 --ctx 4096 --kv f16 --host 127.0.0.1 --port 8001 --mode balanced --slots 64 --ple <models>/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+      "summary": "6xB70 Xe2 native (cards 0,1,2,3,4,5, EP=6, deepseek41, kv=f16, slots=64, ple=DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file)",
+      "warnings": [
+        "WARNING: Multi-slot DeepSeek-V4.1 (--slots 64) runs the plain target (auto-DSpark disabled; DSpark requires --slots 1)."
+      ]
+    }
+  },
+  "config": {
+    "ctx": 4096,
+    "env": {
+      "B70_DSV41_VRAM_LOG": "1",
+      "B70_HOST_CACHE_MB": "0"
+    },
+    "ep": 6,
+    "kv": "f16",
+    "mode": "balanced",
+    "server": "universal_server.py"
+  },
+  "constraints": {
+    "orphan_processes": 0,
+    "repo_checkout_modified": false,
+    "total_new_gpu_faults": 0
+  },
+  "fault_gate": {
+    "clean": true,
+    "dmesg_fault_delta": null,
+    "dmesg_note": "dmesg: read kernel buffer failed: Operation not permitted",
+    "journal_fault_count": 0,
+    "journal_ok": true,
+    "stderr_fault_count": 0,
+    "total_new_gpu_faults": 0
+  },
+  "hardware": "6x Intel Arc Pro B70 32 GiB (BMG-G31), AMD EPYC 9015 8-core, 15 GiB RAM",
+  "host": "steve-TURIND8-2L2T",
+  "issue": 672,
+  "model": "DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS (6 shards) + engram MXFP8",
+  "pci_bdfs": [
+    "0000:03:00.0",
+    "0000:23:00.0",
+    "0000:43:00.0",
+    "0000:83:00.0",
+    "0000:a3:00.0",
+    "0000:e3:00.0"
+  ],
+  "server_abort_logs": {
+    "slots32": "ERROR request_failure id=chatcmpl-88eb9c133e83 api=openai stream=1 phase=generate-after-prefill-marker replica=0 prompt_tokens=43 max_tokens=256 ctx=4096 elapsed_ms=235 error=BrokenPipeError",
+    "slots64": "ERROR request_failure id=chatcmpl-b8a332bfedf7 api=openai stream=1 phase=generate-after-prefill-marker replica=0 prompt_tokens=43 max_tokens=256 ctx=4096 elapsed_ms=227 error=BrokenPipeError"
+  },
+  "tiers": {
+    "slots32": {
+      "burst": {
+        "aggregate_completion_tps": 152.59,
+        "content_non_empty": 0,
+        "finish_reasons": {
+          "length": 32
+        },
+        "http_200": 32,
+        "latency_max_s": 5.027,
+        "latency_p50_s": 4.508,
+        "latency_p95_s": 4.978,
+        "reasoning_non_empty": 32,
+        "requested": 32,
+        "total_completion_tokens": 768,
+        "wall_s": 5.033
+      },
+      "ctx": 4096,
+      "followup_after_abort": {
+        "completion_tokens": 29,
+        "content_preview": "OK.",
+        "elapsed_s": 0.787,
+        "finish_reason": "stop",
+        "non_empty_any": true,
+        "non_empty_content": true,
+        "non_empty_reasoning": true,
+        "prompt_tokens": 33,
+        "reasoning_preview": "The user says \"Say OK.\" This is a simple request. I should just respond with \"OK.\" No need for extra.",
+        "status": 200
+      },
+      "followup_nothink": {
+        "completion_tokens": 1,
+        "content_preview": "OK",
+        "elapsed_s": 0.064,
+        "finish_reason": "stop",
+        "non_empty_any": true,
+        "non_empty_content": true,
+        "non_empty_reasoning": false,
+        "prompt_tokens": 9,
+        "reasoning_preview": "",
+        "status": 200
+      },
+      "health_summary": {
+        "arch": "deepseek41",
+        "capabilities": {
+          "audio": "0",
+          "cancel": false,
+          "duplex": "0",
+          "fork_kv": false,
+          "g2": true,
+          "host_cache": false,
+          "json_schema": true,
+          "kv_layout": true,
+          "lookup": false,
+          "park": "0",
+          "pci_bdfs": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+          "prefix_ckpt": false,
+          "sampling": true,
+          "slot_chunk": "1",
+          "token2wav": "0",
+          "tts": "0",
+          "video": false,
+          "vision": false,
+          "wide_cache": "0",
+          "wide_cone": "1",
+          "wide_mask": "1",
+          "wide_sampling": "0"
+        },
+        "cards": "0,1,2,3,4,5",
+        "client_capabilities": {
+          "audio_input": false,
+          "audio_live_input": false,
+          "audio_transcriptions": false,
+          "chat": true,
+          "json_schema": true,
+          "realtime": false,
+          "sampling": true,
+          "stt_stream_ws": false,
+          "text_parts": true,
+          "thinking_control": true,
+          "tts": false,
+          "vision": false
+        },
+        "continuous_batching": true,
+        "draft": null,
+        "effective_kv": "f16",
+        "error_counts": {
+          "context_length_exceeded": 0,
+          "http_400": 0,
+          "http_500": 0,
+          "http_502_503": 0,
+          "last_error": null,
+          "worker_resets": 0
+        },
+        "kv": "f16",
+        "max_concurrent_generations": 32,
+        "max_context": 4096,
+        "mode": "balanced",
+        "mtp": 0,
+        "pci_bdfs": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "ready_replicas": 1
+      },
+      "mem_avail_before_mib": 5063.3,
+      "mem_avail_min_mib": 840.7,
+      "models_id": "b70-model",
+      "ok": true,
+      "orphan_count": 0,
+      "port": 18672,
+      "slots": 32,
+      "sse_abort": {
+        "aborted": true,
+        "data_events": 3,
+        "elapsed_s": 0.161,
+        "saw_done": false,
+        "status": 200
+      },
+      "sse_stream": {
+        "aborted": false,
+        "data_events": 20,
+        "elapsed_s": 0.529,
+        "saw_done": true,
+        "status": 200
+      },
+      "stderr_fault_count": 0,
+      "vram": {
+        "loaded_vram_gib": 159.55,
+        "min_rank_free_gib": 4.857,
+        "phases": {
+          "ready": {
+            "min_free_gib": 4.857,
+            "rank_free_gib": {
+              "r0": 4.9,
+              "r1": 5.493,
+              "r2": 5.312,
+              "r3": 5.086,
+              "r4": 5.303,
+              "r5": 4.857
+            },
+            "rank_usm_gib": {
+              "r0": 26.807,
+              "r1": 26.259,
+              "r2": 26.44,
+              "r3": 26.679,
+              "r4": 26.464,
+              "r5": 26.905
+            }
+          }
+        }
+      },
+      "warn_count": 0,
+      "worker_resets": 0
+    },
+    "slots64": {
+      "burst": {
+        "aggregate_completion_tps": 196.11,
+        "content_non_empty": 0,
+        "finish_reasons": {
+          "length": 64
+        },
+        "http_200": 64,
+        "latency_max_s": 7.82,
+        "latency_p50_s": 6.234,
+        "latency_p95_s": 7.741,
+        "reasoning_non_empty": 64,
+        "requested": 64,
+        "total_completion_tokens": 1536,
+        "wall_s": 7.833
+      },
+      "ctx": 4096,
+      "followup_after_abort": {
+        "completion_tokens": 29,
+        "content_preview": "OK.",
+        "elapsed_s": 0.791,
+        "finish_reason": "stop",
+        "non_empty_any": true,
+        "non_empty_content": true,
+        "non_empty_reasoning": true,
+        "prompt_tokens": 33,
+        "reasoning_preview": "The user says \"Say OK.\" This is a simple request. I should just respond with \"OK.\" No need for extra.",
+        "status": 200
+      },
+      "followup_nothink": {
+        "completion_tokens": 1,
+        "content_preview": "OK",
+        "elapsed_s": 0.064,
+        "finish_reason": "stop",
+        "non_empty_any": true,
+        "non_empty_content": true,
+        "non_empty_reasoning": false,
+        "prompt_tokens": 9,
+        "reasoning_preview": "",
+        "status": 200
+      },
+      "health_summary": {
+        "arch": "deepseek41",
+        "capabilities": {
+          "audio": "0",
+          "cancel": false,
+          "duplex": "0",
+          "fork_kv": false,
+          "g2": true,
+          "host_cache": false,
+          "json_schema": true,
+          "kv_layout": true,
+          "lookup": false,
+          "park": "0",
+          "pci_bdfs": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+          "prefix_ckpt": false,
+          "sampling": true,
+          "slot_chunk": "1",
+          "token2wav": "0",
+          "tts": "0",
+          "video": false,
+          "vision": false,
+          "wide_cache": "0",
+          "wide_cone": "1",
+          "wide_mask": "1",
+          "wide_sampling": "0"
+        },
+        "cards": "0,1,2,3,4,5",
+        "client_capabilities": {
+          "audio_input": false,
+          "audio_live_input": false,
+          "audio_transcriptions": false,
+          "chat": true,
+          "json_schema": true,
+          "realtime": false,
+          "sampling": true,
+          "stt_stream_ws": false,
+          "text_parts": true,
+          "thinking_control": true,
+          "tts": false,
+          "vision": false
+        },
+        "continuous_batching": true,
+        "draft": null,
+        "effective_kv": "f16",
+        "error_counts": {
+          "context_length_exceeded": 0,
+          "http_400": 0,
+          "http_500": 0,
+          "http_502_503": 0,
+          "last_error": null,
+          "worker_resets": 0
+        },
+        "kv": "f16",
+        "max_concurrent_generations": 64,
+        "max_context": 4096,
+        "mode": "balanced",
+        "mtp": 0,
+        "pci_bdfs": "0000:03:00.0,0000:23:00.0,0000:43:00.0,0000:83:00.0,0000:a3:00.0,0000:e3:00.0",
+        "ready_replicas": 1
+      },
+      "mem_avail_before_mib": 6022.7,
+      "mem_avail_min_mib": 1914.3,
+      "models_id": "b70-model",
+      "ok": true,
+      "orphan_count": 0,
+      "port": 18673,
+      "slots": 64,
+      "sse_abort": {
+        "aborted": true,
+        "data_events": 3,
+        "elapsed_s": 0.152,
+        "saw_done": false,
+        "status": 200
+      },
+      "sse_stream": {
+        "aborted": false,
+        "data_events": 20,
+        "elapsed_s": 0.546,
+        "saw_done": true,
+        "status": 200
+      },
+      "stderr_fault_count": 0,
+      "vram": {
+        "loaded_vram_gib": 160.45,
+        "min_rank_free_gib": 4.649,
+        "phases": {
+          "ready": {
+            "min_free_gib": 4.649,
+            "rank_free_gib": {
+              "r0": 4.77,
+              "r1": 5.372,
+              "r2": 5.191,
+              "r3": 4.895,
+              "r4": 5.127,
+              "r5": 4.649
+            },
+            "rank_usm_gib": {
+              "r0": 26.921,
+              "r1": 26.365,
+              "r2": 26.545,
+              "r3": 26.871,
+              "r4": 26.64,
+              "r5": 27.112
+            }
+          }
+        }
+      },
+      "warn_count": 0,
+      "worker_resets": 0
+    }
+  },
+  "timestamp_utc": "2026-12-30T12:48:09Z",
+  "v1_diagnostic_note": {
+    "cause": "v1 harness sent max_tokens=16 with default thinking enabled and checked only message.content; v2 raised followup max_tokens to 32, recorded content+reasoning_content+usage.completion_tokens, and added an explicit enable_thinking=false followup.",
+    "v1_all_ok": false,
+    "v1_slots32_followup": {
+      "elapsed_s": 0.439,
+      "non_empty": false,
+      "status": 200
+    },
+    "v1_slots64_followup": {
+      "elapsed_s": 0.438,
+      "non_empty": false,
+      "status": 200
+    }
+  },
+  "verdict": "PASS",
+  "wave": "b70-672-706-turind8"
+}
