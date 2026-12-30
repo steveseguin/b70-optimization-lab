@@ -892,7 +892,8 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     self.send_header("Access-Control-Allow-Origin", allowed)
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                      + (", DELETE" if live_audio else ""))
-                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Arcane-Session"
+                    self.send_header("Access-Control-Allow-Headers",
+                                     "Content-Type, Authorization, X-Arcane-Session, X-Arcane-Session-Id, X-Session-Id"
                                      + (", X-Turn-Id, X-Audio-Language" if live_audio else ""))
                     self.send_header("Access-Control-Expose-Headers",
                                      "X-B70-Slot, X-B70-Model, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
@@ -1241,7 +1242,172 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                         slot=slot,
                     )
 
+        def _proxy_websocket(self) -> None:
+            """Bidirectional TCP/WebSocket reverse proxy (RFC 6455 Upgrade: websocket -> 101 tunnel)."""
+            parsed = urlsplit(self.path)
+            qs = parse_qs(parsed.query)
+            req_model = (qs.get("model", [""])[0] or "").strip()
+            slot = (
+                ctrl.route_slot(req_model, allow_fallback=False)
+                if req_model
+                else ctrl.route_slot(None)
+            )
+            if slot is None:
+                with ctrl.lock:
+                    loaded = list(ctrl.slots)
+                self._send_json(
+                    503 if not loaded else 404,
+                    {
+                        "error": {
+                            "message": (
+                                "No model loaded. Run 'b70 switch <model>' or open /ui."
+                                if not loaded
+                                else f"Model '{req_model}' is not loaded. Loaded slots: {loaded}"
+                            ),
+                            "type": "service_unavailable" if not loaded else "model_not_found",
+                            "code": "model_not_found",
+                        }
+                    },
+                )
+                return
+
+            self.cors_slot = slot
+            if ctrl.begin_request(slot) is False:
+                self._send_json(409, {"error": "The requested slot changed during routing", "code": "slot_changed"})
+                return
+
+            upstream: socket.socket | None = None
+            try:
+                base = urlsplit(slot.handle.base_url())
+                upstream_host = base.hostname or "127.0.0.1"
+                upstream_port = base.port or slot.handle.plan.port
+                try:
+                    upstream = socket.create_connection((upstream_host, upstream_port), timeout=10.0)
+                except OSError as exc:
+                    self._send_json(502, {"error": {"message": f"WebSocket upstream unavailable: {exc}", "type": "bad_gateway"}})
+                    return
+
+                # Forward exact path + query string and WebSocket upgrade headers verbatim.
+                drop = {"host", "proxy-connection", "keep-alive"}
+                if expected_key is not None:
+                    drop.add("authorization")
+                req_lines = [
+                    f"GET {self.path} HTTP/1.1",
+                    f"Host: {upstream_host}:{upstream_port}",
+                ]
+                has_upgrade = False
+                has_connection = False
+                for k, v in self.headers.items():
+                    kl = k.lower()
+                    if kl in drop:
+                        continue
+                    if kl == "upgrade":
+                        has_upgrade = True
+                    elif kl == "connection":
+                        has_connection = True
+                    req_lines.append(f"{k}: {v}")
+                if not has_upgrade:
+                    req_lines.append("Upgrade: websocket")
+                if not has_connection:
+                    req_lines.append("Connection: Upgrade")
+                req_raw = ("\r\n".join(req_lines) + "\r\n\r\n").encode("latin-1", errors="ignore")
+                try:
+                    upstream.sendall(req_raw)
+                except OSError as exc:
+                    self._send_json(502, {"error": {"message": f"WebSocket upstream write failed: {exc}", "type": "bad_gateway"}})
+                    return
+
+                # Read upstream HTTP upgrade response headers (bounded at 64 KiB).
+                resp_buf = bytearray()
+                while b"\r\n\r\n" not in resp_buf:
+                    if len(resp_buf) >= 65536:
+                        self._send_json(502, {"error": {"message": "WebSocket upstream response header too large", "type": "bad_gateway"}})
+                        return
+                    try:
+                        chunk = upstream.recv(4096)
+                    except OSError as exc:
+                        self._send_json(502, {"error": {"message": f"WebSocket upstream handshake failed: {exc}", "type": "bad_gateway"}})
+                        return
+                    if not chunk:
+                        self._send_json(502, {"error": {"message": "WebSocket upstream closed before handshake", "type": "bad_gateway"}})
+                        return
+                    resp_buf.extend(chunk)
+
+                hdr_bytes, sep, leftover = bytes(resp_buf).partition(b"\r\n\r\n")
+                status_line = hdr_bytes.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+                parts = status_line.split(" ", 2)
+                status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 502
+
+                self.close_connection = True
+                client_sock = self.connection
+                try:
+                    client_sock.sendall(hdr_bytes + sep)
+                    if leftover:
+                        client_sock.sendall(leftover)
+                except OSError:
+                    return
+
+                if status_code != 101:
+                    # Non-101 response (e.g. 400/401/404/503): relay remaining body if any and close cleanly.
+                    upstream.settimeout(2.0)
+                    while True:
+                        try:
+                            chunk = upstream.recv(16384)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        try:
+                            client_sock.sendall(chunk)
+                        except OSError:
+                            break
+                    return
+
+                # 101 Switching Protocols: bidirectional raw TCP byte tunnel via select.select (zero .sleep()!).
+                upstream.settimeout(None)
+                client_sock.settimeout(None)
+                readers: list[socket.socket] = [client_sock, upstream]
+                while readers and not ctrl.closing.is_set():
+                    try:
+                        readable, _, errored = select.select(readers, [], readers, 1.0)
+                    except (OSError, ValueError):
+                        break
+                    if errored:
+                        break
+                    for src in readable:
+                        dst = upstream if src is client_sock else client_sock
+                        try:
+                            data = src.recv(65536)
+                        except OSError:
+                            data = b""
+                        if not data:
+                            if src in readers:
+                                readers.remove(src)
+                            try:
+                                dst.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                            continue
+                        try:
+                            dst.sendall(data)
+                        except OSError:
+                            readers.clear()
+                            break
+            finally:
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    except OSError:
+                        pass
+                with ctrl.lock:
+                    slot.in_flight = max(0, slot.in_flight - 1)
+                with ctrl.metrics_lock:
+                    ctrl.requests_active = max(0, ctrl.requests_active - 1)
+
         def do_GET(self) -> None:
+            if self.headers.get("Upgrade", "").strip().lower() == "websocket":
+                self._proxy_websocket()
+                return
             if self.path in ("/ui", "/ui/"):
                 self._send_html(200, DASHBOARD_HTML)
                 return

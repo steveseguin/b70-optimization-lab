@@ -10974,11 +10974,93 @@ class ReplicaWorker:
         self.engine.close()
 
 
+def _extract_dp_affinity_key(
+    headers: Any,
+    req: Mapping[str, Any] | None,
+    *,
+    is_chat: bool,
+    framing: str | None = None,
+) -> str | None:
+    """Compute a deterministic session/prefix affinity key for multi-replica DP routing.
+
+    Priority:
+      1. Explicit session header (X-Arcane-Session-Id / X-Arcane-Session / X-Session-Id / X-OpenAI-Session-Id).
+      2. Leading conversation prefix (system/developer prompt + first user message) so multi-turn
+         Turn 1 -> Turn 2 -> Turn 3 requests of the same conversation share one affinity key while
+         concurrent users with distinct Turn-1 prompts spread evenly across replicas.
+      3. Leading prompt prefix for raw /v1/completions requests.
+    """
+    if headers is not None:
+        for hdr in ("X-Arcane-Session-Id", "X-Arcane-Session", "X-Session-Id", "X-OpenAI-Session-Id"):
+            raw = headers.get(hdr)
+            if isinstance(raw, str):
+                val = raw.strip()
+                if val:
+                    return f"hdr:{val[:256]}"
+    if not isinstance(req, Mapping):
+        return None
+
+    def _norm_content(content: Any) -> str:
+        if isinstance(content, str):
+            return content[:8192]
+        if isinstance(content, list):
+            parts: list[str] = []
+            total = 0
+            for item in content:
+                if isinstance(item, str):
+                    txt = item
+                elif isinstance(item, Mapping):
+                    txt = str(item.get("text") or item.get("content") or "")
+                else:
+                    txt = ""
+                if txt:
+                    take = txt[: max(0, 8192 - total)]
+                    parts.append(take)
+                    total += len(take)
+                    if total >= 8192:
+                        break
+            return "\n".join(parts)
+        return ""
+
+    if is_chat:
+        h = hashlib.blake2b(digest_size=12, person=(framing or "dp")[:16].encode("ascii", errors="ignore"))
+        got_signal = False
+        sys_top = req.get("system")
+        if sys_top:
+            h.update(b"S:")
+            h.update(_norm_content(sys_top).encode("utf-8", errors="ignore"))
+            got_signal = True
+        msgs = req.get("messages")
+        if isinstance(msgs, list):
+            for msg in msgs:
+                if not isinstance(msg, Mapping):
+                    continue
+                role = str(msg.get("role") or "").strip().lower()
+                if role in ("system", "developer"):
+                    h.update(b"|S:")
+                    h.update(_norm_content(msg.get("content")).encode("utf-8", errors="ignore"))
+                    got_signal = True
+                elif role == "user":
+                    h.update(b"|U:")
+                    h.update(_norm_content(msg.get("content")).encode("utf-8", errors="ignore"))
+                    got_signal = True
+                    break
+        return f"chat:{h.hexdigest()}" if got_signal else None
+
+    prompt = req.get("prompt")
+    if isinstance(prompt, str) and prompt:
+        h = hashlib.blake2b(digest_size=12, person=(framing or "dp")[:16].encode("ascii", errors="ignore"))
+        h.update(prompt[:512].encode("utf-8", errors="ignore"))
+        return f"cmpl:{h.hexdigest()}"
+    return None
+
+
 class ReplicaPool:
-    """Prefer a warm idle worker. Never queue behind one for the sake of affinity."""
+    """Prefer a warm unsaturated worker for session/prefix affinity; fall back cleanly on saturation."""
 
     _PREFIX_LIMIT = 256
     _BLOCK_TOKENS = 32
+    _AFFINITY_LIMIT = 4096
 
     def __init__(self, replicas: list[ReplicaWorker]) -> None:
         if not replicas:
@@ -10987,6 +11069,9 @@ class ReplicaPool:
         self.lock = threading.Lock()
         self._parking = False
         self.last_unpark_was_retired: bool | None = None
+        self._affinity_map: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._sticky_hits: int = 0
+        self._sticky_fallbacks: int = 0
 
     @property
     def primary(self) -> ReplicaWorker:
@@ -11046,7 +11131,8 @@ class ReplicaPool:
                     replica.prefixes.popitem(last=False)
 
     def acquire(self, prompt_ids: list[int] | None = None, *,
-                current: ReplicaWorker | None = None, framing: str | None = None) -> ReplicaWorker:
+                current: ReplicaWorker | None = None, framing: str | None = None,
+                affinity_key: str | None = None) -> ReplicaWorker:
         """Acquire or atomically transfer the reservation used for native tokenization."""
         keys = []
         if prompt_ids and len(self.replicas) > 1:
@@ -11055,14 +11141,23 @@ class ReplicaPool:
                 ends = {n for r in self.replicas for n, _ in r.prefixes if n <= len(prompt_ids)}
             keys = self._prefix_keys(prompt_ids, ends, framing)
 
-        def rank(r: ReplicaWorker) -> tuple[int, int, int, int]:
-            load = r.in_flight - int(r is current)
-            match = next((k[0] for k in reversed(keys) if k in r.prefixes), 0)
-            return load, -match, r.requests_total - int(r is current), r.index
-
         with self.lock:
             if getattr(self, "_parking", False):
                 raise WorkerUnavailable("ReplicaPool is parking or unparking")
+            affinity_map = getattr(self, "_affinity_map", None)
+            preferred_idx: int | None = None
+            if affinity_key and affinity_map is not None and len(self.replicas) > 1:
+                preferred_idx = affinity_map.get(affinity_key)
+
+            def rank(r: ReplicaWorker) -> tuple[int, int, int, int, int, int, int]:
+                load = r.in_flight - int(r is current)
+                cap = max(1, int(getattr(r.engine, "slots", 1) or 1))
+                saturated = int(load >= cap)
+                is_sticky = -1 if (preferred_idx is not None and r.index == preferred_idx and not saturated) else 0
+                match = next((k[0] for k in reversed(keys) if k in r.prefixes), 0)
+                unsaturated_match = -match if not saturated else 0
+                return saturated, unsaturated_match, is_sticky, load, -match, r.requests_total - int(r is current), r.index
+
             chosen = min(
                 (r for r in self.replicas if self._usable(r)),
                 key=rank,
@@ -11077,6 +11172,30 @@ class ReplicaPool:
                 if key in chosen.prefixes:
                     chosen.prefixes.move_to_end(key)
                     break
+            if affinity_key and affinity_map is not None and len(self.replicas) > 1:
+                if preferred_idx is not None:
+                    if current is None:
+                        if chosen.index == preferred_idx:
+                            self._sticky_hits = int(getattr(self, "_sticky_hits", 0)) + 1
+                            affinity_map.move_to_end(affinity_key)
+                        else:
+                            self._sticky_fallbacks = int(getattr(self, "_sticky_fallbacks", 0)) + 1
+                            # If the preferred replica retired, rebind affinity to the healthy replacement;
+                            # if it was merely saturated, preserve its warm binding for the next turn.
+                            pref_rep = next((r for r in self.replicas if r.index == preferred_idx), None)
+                            if pref_rep is None or not self._usable(pref_rep):
+                                affinity_map[affinity_key] = chosen.index
+                                affinity_map.move_to_end(affinity_key)
+                    elif chosen.index != preferred_idx:
+                        # Post-tokenization prefix match moved this request to the actual warm replica:
+                        # align the session binding without counting a fallback.
+                        affinity_map[affinity_key] = chosen.index
+                        affinity_map.move_to_end(affinity_key)
+                else:
+                    affinity_map[affinity_key] = chosen.index
+                    affinity_map.move_to_end(affinity_key)
+                    if len(affinity_map) > self._AFFINITY_LIMIT:
+                        affinity_map.popitem(last=False)
             chosen.in_flight += 1
             chosen.requests_total += 1
             return chosen
@@ -11170,6 +11289,8 @@ class ReplicaPool:
             "ready_replicas": len(live_caps),
             "total_slots": total_slots,
             "in_flight": total_in_flight,
+            "sticky_hits": int(getattr(self, "_sticky_hits", 0)),
+            "sticky_fallbacks": int(getattr(self, "_sticky_fallbacks", 0)),
             "continuous_batching": any(st["ready"] and st["continuous_batching"] for st in rep_status),
             "wide_mtp": any(st["ready"] and st.get("wide_mtp", False) for st in rep_status),
             "wide_mtp_steps": sum(st.get("wide_mtp_steps", 0) for st in rep_status),
@@ -16219,8 +16340,13 @@ def make_http_handler(
                         result = None
                     return result
 
+                affinity_key = (
+                    _extract_dp_affinity_key(self.headers, req, is_chat=is_chat, framing=framing)
+                    if len(card_groups) > 1
+                    else None
+                )
                 if registry is None:
-                    replica = pool.acquire()
+                    replica = pool.acquire(affinity_key=affinity_key) if affinity_key is not None else pool.acquire()
                 eng = replica.engine
                 sampling = validate_sampling(replica)
                 tool_parser = None
@@ -16348,7 +16474,10 @@ def make_http_handler(
                 # text can move after encoding. Picture IDs belong to one worker.
                 affinity = len(card_groups) > 1 and not images
                 if affinity and prompt_ids:
-                    replica = pool.acquire(prompt_ids, current=replica, framing=framing)
+                    if affinity_key is not None:
+                        replica = pool.acquire(prompt_ids, current=replica, framing=framing, affinity_key=affinity_key)
+                    else:
+                        replica = pool.acquire(prompt_ids, current=replica, framing=framing)
                     eng = replica.engine
                     # Prefix affinity can move sampling onto a replica that cannot serve it.
                     sampling = validate_sampling(replica)
