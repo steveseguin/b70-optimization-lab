@@ -139,16 +139,22 @@ def _make_746_plan_and_receipt(
     compiler_version="icpx-2026.0",
     oracle_id="xe2_q8_planar_exact",
     profile_id="intel-xe",
-    buckets_spec="decode_m1",
+    buckets_spec=",".join(DEFAULT_SHAPES),
     shape_coverage=DEFAULT_SHAPES,
     include_shape_coverage=True,
+    plan_shape_buckets=None,
+    evidence_shape_buckets=None,
     aa_samples=None,
     native=None,
     candidate=None,
     order_seed=20261230,
 ):
+    bucket_names = [b.strip() for b in buckets_spec.split(",") if b.strip()]
     if aa_samples is None:
-        aa_samples = [0.999, 1.000, 1.001, 0.9995, 1.0005]
+        base_aa = [0.999, 1.000, 1.001, 0.9995, 1.0005]
+        aa_samples = {b: list(base_aa) for b in bucket_names} if len(bucket_names) > 1 else base_aa
+    elif isinstance(aa_samples, list) and len(bucket_names) > 1:
+        aa_samples = {b: list(aa_samples) for b in bucket_names}
     code, plan_doc = offline.cmd_plan(
         Namespace(
             validate=None,
@@ -168,7 +174,10 @@ def _make_746_plan_and_receipt(
     )
     assert code == 0, f"cmd_plan failed: {plan_doc}"
     plan_payload = {k: v for k, v in plan_doc.items() if k != "plan_sha256"}
-    plan_sha = plan_doc["plan_sha256"]
+    if plan_shape_buckets is not None:
+        plan_payload["shape_buckets"] = dict(plan_shape_buckets)
+    plan_sha = offline._digest(plan_payload)
+    plan_doc = dict(plan_payload, plan_sha256=plan_sha)
     n_pairs = 2 * len(plan_payload["block_order"])
     if native is None:
         native = [10.00 + (i % 3) * 0.01 for i in range(n_pairs)]
@@ -191,6 +200,8 @@ def _make_746_plan_and_receipt(
         evidence["candidate_sha256"] = candidate_sha
     if include_shape_coverage and shape_coverage is not None:
         evidence["shape_coverage"] = list(shape_coverage)
+    if evidence_shape_buckets is not None:
+        evidence["shape_buckets"] = dict(evidence_shape_buckets)
     receipt = dict(
         ok=True,
         plan=plan_payload,
@@ -773,10 +784,18 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
 
         trial = _eval(_make_stdout())
         self.assertEqual(trial["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
+        # 3 shapes x 4 blocks = 12 blocks (24 pairs): blocks cycle [s0, s1, s2] x 4.
+        # Make s0 noisy (geom_mean >= 0.99, student_t_lcb < 0.99) while s1/s2 are fast -> INCONCLUSIVE_NOISE.
+        noisy_cand = [
+            9.50, 9.50, 9.0, 9.0, 9.0, 9.0,
+            10.45, 10.45, 9.0, 9.0, 9.0, 9.0,
+            9.60, 9.60, 9.0, 9.0, 9.0, 9.0,
+            10.35, 10.35, 9.0, 9.0, 9.0, 9.0,
+        ]
         plan_doc, receipt = _make_746_plan_and_receipt(
             aa_samples=[0.999, 1.000, 1.001, 0.9995, 1.0005],
-            native=[10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
-            candidate=[9.50, 9.50, 10.45, 10.45, 9.60, 9.60, 10.35, 10.35],
+            native=[10.0] * 24,
+            candidate=noisy_cand,
         )
         promo = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_doc, receipt=receipt)
         self.assertFalse(promo["ok"])
@@ -787,8 +806,8 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         self.assertEqual(trial["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
         plan_doc, receipt = _make_746_plan_and_receipt(
             aa_samples=[0.95, 1.00, 1.05, 0.96, 1.04],
-            native=[10.0] * 8,
-            candidate=[9.0] * 8,
+            native=[10.0] * 24,
+            candidate=[9.0] * 24,
         )
         promo = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_doc, receipt=receipt)
         self.assertFalse(promo["ok"])
@@ -798,8 +817,8 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         trial = _eval(_make_stdout())
         plan_doc, receipt = _make_746_plan_and_receipt(
             aa_samples=[0.999, 1.000, 1.001, 0.9995, 1.0005],
-            native=[10.0] * 8,
-            candidate=[10.8] * 8,
+            native=[10.0] * 24,
+            candidate=[10.8] * 24,
         )
         promo = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_doc, receipt=receipt)
         self.assertFalse(promo["ok"])
@@ -860,23 +879,27 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         self.assertEqual(promo_no_c["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
 
     def test_promotion_gate_rejects_receipt_shape_mismatch(self):
-        # Finding 4: Receipt lacking shape binding or covering wrong shapes -> REJECT_PLAN_MISMATCH
+        # Finding 4 + Wave CM seal: Receipt lacking 1:1 timed ABBA bucket coverage for every
+        # covered trial shape MUST fail closed!
         trial = _eval(_make_stdout())
         self.assertEqual(trial["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
 
-        # 1. Receipt omits evidence.shape_coverage and plan expected_buckets ('decode_m1') != trial shapes
-        plan_no_s, rec_no_s = _make_746_plan_and_receipt(include_shape_coverage=False)
+        # 1. Plan only times 'decode_m1' while trial covers 3 shapes (without shape_coverage) -> REJECT
+        plan_no_s, rec_no_s = _make_746_plan_and_receipt(
+            buckets_spec="decode_m1",
+            include_shape_coverage=False,
+        )
         res_no_s = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_no_s, receipt=rec_no_s)
         self.assertFalse(res_no_s["ok"])
         self.assertEqual(res_no_s["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
 
-        # 2. Receipt evidence.shape_coverage missing one trial shape
+        # 2. Receipt evidence.shape_coverage missing one trial shape -> REJECT
         plan_sub, rec_sub = _make_746_plan_and_receipt(shape_coverage=DEFAULT_SHAPES[:2])
         res_sub = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_sub, receipt=rec_sub)
         self.assertFalse(res_sub["ok"])
         self.assertEqual(res_sub["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
 
-        # 3. Direct 1:1 shape-buckets in plan (without needing extra evidence.shape_coverage) PASSES!
+        # 3. Direct 1:1 shape-buckets in plan (all 3 shapes timed in ABBA) PASSES!
         aa_per_shape = {s: [0.999, 1.000, 1.001, 0.9995, 1.0005] for s in DEFAULT_SHAPES}
         plan_1to1, rec_1to1 = _make_746_plan_and_receipt(
             buckets_spec=",".join(DEFAULT_SHAPES),
@@ -888,6 +911,117 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         res_1to1 = adapter.evaluate_promotion_gate(trial_result=trial, plan_doc=plan_1to1, receipt=rec_1to1)
         self.assertTrue(res_1to1["ok"], res_1to1)
         self.assertEqual(res_1to1["verdict"], adapter.VERDICT_PROMOTE_ELIGIBLE)
+        self.assertEqual(res_1to1["shape_buckets"], {s: s for s in DEFAULT_SHAPES})
+
+    def test_shape_to_abba_bypass_blocked_and_1to1_timed_mapping_passes(self):
+        # Wave CM auditor residual fixture:
+        # Trial covers {'small', 'large'}, plan/ABBA ONLY times {'small'},
+        # and evidence.shape_coverage claims both {'small', 'large'} -> MUST FAIL CLOSED!
+        two_shapes = ["small", "large"]
+        two_shape_lines = [
+            'SHAPE_RESULT: {"shape":"small","baseline_ms":10.0,"candidate_ms":8.0,"speedup":1.25,"correctness":"pass"}',
+            'SHAPE_RESULT: {"shape":"large","baseline_ms":20.0,"candidate_ms":16.0,"speedup":1.25,"correctness":"pass"}',
+        ]
+        two_stdout = _make_stdout(
+            shape_coverage="small,large",
+            shape_lines=two_shape_lines,
+        )
+        trial_two = _eval(two_stdout, expected_shapes=two_shapes)
+        self.assertTrue(trial_two["ok"], trial_two)
+        self.assertEqual(trial_two["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
+
+        # 1. Auditor counterexample: plan/ABBA only times {'small'}, evidence.shape_coverage lists {'small', 'large'}
+        plan_only_small, rec_only_small = _make_746_plan_and_receipt(
+            buckets_spec="small",
+            shape_coverage=two_shapes,
+            include_shape_coverage=True,
+        )
+        promo_bypass = adapter.evaluate_promotion_gate(
+            trial_result=trial_two, plan_doc=plan_only_small, receipt=rec_only_small
+        )
+        self.assertFalse(promo_bypass["ok"])
+        self.assertEqual(promo_bypass["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+        self.assertIn("large", promo_bypass["reason"])
+        self.assertIn("timed abba", promo_bypass["reason"].lower())
+
+        # 2. Many-to-one collapse: plan.shape_buckets maps both {'small', 'large'} -> single timed bucket 'small'
+        plan_collapse, rec_collapse = _make_746_plan_and_receipt(
+            buckets_spec="small",
+            shape_coverage=two_shapes,
+            plan_shape_buckets={"small": "small", "large": "small"},
+        )
+        promo_collapse = adapter.evaluate_promotion_gate(
+            trial_result=trial_two, plan_doc=plan_collapse, receipt=rec_collapse
+        )
+        self.assertFalse(promo_collapse["ok"])
+        self.assertEqual(promo_collapse["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+        self.assertIn("1:1 bijection", promo_collapse["reason"])
+
+        # 3. Post-hoc un-preregistered evidence.shape_buckets (missing plan.shape_buckets) -> REJECT
+        plan_posthoc, rec_posthoc = _make_746_plan_and_receipt(
+            buckets_spec="b_small,b_large",
+            shape_coverage=two_shapes,
+            evidence_shape_buckets={"small": "b_small", "large": "b_large"},
+        )
+        promo_posthoc = adapter.evaluate_promotion_gate(
+            trial_result=trial_two, plan_doc=plan_posthoc, receipt=rec_posthoc
+        )
+        self.assertFalse(promo_posthoc["ok"])
+        self.assertEqual(promo_posthoc["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+        self.assertIn("preregistered", promo_posthoc["reason"].lower())
+
+        # 4. Preregistered plan.shape_buckets referencing an untimed bucket -> REJECT
+        plan_untimed, rec_untimed = _make_746_plan_and_receipt(
+            buckets_spec="b_small",
+            shape_coverage=two_shapes,
+            plan_shape_buckets={"small": "b_small", "large": "b_untimed"},
+        )
+        promo_untimed = adapter.evaluate_promotion_gate(
+            trial_result=trial_two, plan_doc=plan_untimed, receipt=rec_untimed
+        )
+        self.assertFalse(promo_untimed["ok"])
+        self.assertEqual(promo_untimed["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+        self.assertIn("b_untimed", promo_untimed["reason"])
+
+        # 5. Evidence.shape_buckets conflicting with preregistered plan.shape_buckets -> REJECT
+        plan_conf, rec_conf = _make_746_plan_and_receipt(
+            buckets_spec="b_small,b_large",
+            shape_coverage=two_shapes,
+            plan_shape_buckets={"small": "b_small", "large": "b_large"},
+            evidence_shape_buckets={"small": "b_large", "large": "b_small"},
+        )
+        promo_conf = adapter.evaluate_promotion_gate(
+            trial_result=trial_two, plan_doc=plan_conf, receipt=rec_conf
+        )
+        self.assertFalse(promo_conf["ok"])
+        self.assertEqual(promo_conf["verdict"], adapter.VERDICT_REJECT_PLAN_MISMATCH)
+
+        # 6. Valid direct 1:1 timed coverage ({small, large} both timed in ABBA) -> PROMOTE_ELIGIBLE
+        plan_direct, rec_direct = _make_746_plan_and_receipt(
+            buckets_spec="small,large",
+            shape_coverage=two_shapes,
+        )
+        promo_direct = adapter.evaluate_promotion_gate(
+            trial_result=trial_two, plan_doc=plan_direct, receipt=rec_direct
+        )
+        self.assertTrue(promo_direct["ok"], promo_direct)
+        self.assertEqual(promo_direct["verdict"], adapter.VERDICT_PROMOTE_ELIGIBLE)
+        self.assertEqual(promo_direct["shape_buckets"], {"small": "small", "large": "large"})
+
+        # 7. Valid explicit preregistered 1:1 plan.shape_buckets with complete timed observations -> PROMOTE_ELIGIBLE
+        mapping = {"small": "bucket_small", "large": "bucket_large"}
+        plan_mapped, rec_mapped = _make_746_plan_and_receipt(
+            buckets_spec="bucket_small,bucket_large",
+            shape_coverage=two_shapes,
+            plan_shape_buckets=mapping,
+            evidence_shape_buckets=mapping,
+        )
+        promo_mapped = adapter.evaluate_promotion_gate(
+            trial_result=trial_two, plan_doc=plan_mapped, receipt=rec_mapped
+        )
+        self.assertTrue(promo_mapped["ok"], promo_mapped)
+        self.assertEqual(promo_mapped["verdict"], adapter.VERDICT_PROMOTE_ELIGIBLE)
+        self.assertEqual(promo_mapped["shape_buckets"], mapping)
 
     def test_promotion_gate_rejects_746_plan_and_receipt_identity_mismatches(self):
         trial = _eval(_make_stdout())
@@ -952,15 +1086,10 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
         self.assertEqual(promo["verdict"], adapter.VERDICT_REJECT_ORACLE_FAIL)
 
         ok_trial = _eval(_make_stdout())
-        multi_aa = {
-            "decode_m1": [0.999, 1.000, 1.001, 0.9995, 1.0005],
-            "prefill_m32": [0.999, 1.000, 1.001, 0.9995, 1.0005],
-        }
+        # 3 shapes x 4 blocks = 12 blocks (24 pairs): first two shapes pass (9.0ms), 3rd shape is slower (10.8ms) -> REJECT_SLOWER
         plan_m, rec_m = _make_746_plan_and_receipt(
-            buckets_spec="decode_m1,prefill_m32",
-            aa_samples=multi_aa,
-            native=[10.0] * 16,
-            candidate=[9.0, 9.0, 10.8, 10.8] * 4,
+            native=[10.0] * 24,
+            candidate=[9.0, 9.0, 9.0, 9.0, 10.8, 10.8] * 4,
         )
         promo_m = adapter.evaluate_promotion_gate(trial_result=ok_trial, plan_doc=plan_m, receipt=rec_m)
         self.assertFalse(promo_m["ok"])
@@ -1035,11 +1164,13 @@ class PerformanceAndPromotionGateTests(unittest.TestCase):
             self.assertEqual(promo["candidate_sha256"], cand_sha)
             self.assertEqual(promo["trial"]["verdict"], adapter.VERDICT_ACCEPT_CANDIDATE)
             self.assertTrue(promo["abba_ci"]["ok"])
-            bucket = promo["abba_ci"]["buckets"]["decode_m1"]
-            self.assertEqual(bucket["verdict"], "PASS")
-            self.assertGreaterEqual(bucket["student_t_lcb"], bucket["threshold"])
-            self.assertGreaterEqual(bucket["bootstrap_lcb"], bucket["threshold"])
-            self.assertGreaterEqual(bucket["n"], bucket["aa_calibration"]["n_required_for_threshold_80pct_power"])
+            self.assertEqual(promo["shape_buckets"], {s: s for s in DEFAULT_SHAPES})
+            for shape_name in DEFAULT_SHAPES:
+                bucket = promo["abba_ci"]["buckets"][shape_name]
+                self.assertEqual(bucket["verdict"], "PASS")
+                self.assertGreaterEqual(bucket["student_t_lcb"], bucket["threshold"])
+                self.assertGreaterEqual(bucket["bootstrap_lcb"], bucket["threshold"])
+                self.assertGreaterEqual(bucket["n"], bucket["aa_calibration"]["n_required_for_threshold_80pct_power"])
 
     def test_core_boundary_adapter_in_bindings_and_lint_clean(self):
         self.assertEqual(lint_core.core_errors(ROOT), [])

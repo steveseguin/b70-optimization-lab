@@ -74,16 +74,6 @@ inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     return true;
 }
 
-inline bool ranges_overlap_or_overflow(uint64_t base_a, uint64_t len_a,
-                                       uint64_t base_b, uint64_t len_b) noexcept {
-    if (base_a == 0u || base_b == 0u) return false;
-    if (base_a == base_b) return true;
-    uint64_t end_a = 0u, end_b = 0u;
-    if (!checked_add_u64(base_a, std::max<uint64_t>(1u, len_a), end_a)) return true;
-    if (!checked_add_u64(base_b, std::max<uint64_t>(1u, len_b), end_b)) return true;
-    return base_a < end_b && base_b < end_a;
-}
-
 inline std::string trim_ascii_lower(const char* raw) {
     if (!raw) return {};
     std::string_view sv(raw);
@@ -275,12 +265,11 @@ struct WideD2DBufferRange {
 
     bool valid(uint64_t required_min_bytes = 1u) const noexcept {
         if (allocation_id == 0u || device_handle == 0u) return false;
-        const uint64_t eff_size = (size_bytes != 0u) ? size_bytes : required_min_bytes;
-        if (eff_size == 0u || eff_size < required_min_bytes) return false;
+        if (size_bytes == 0u || size_bytes < required_min_bytes) return false;
         uint64_t end_off = 0u, va_base = 0u, va_end = 0u;
-        if (!wide_d2d_detail::checked_add_u64(offset_bytes, eff_size, end_off)) return false;
+        if (!wide_d2d_detail::checked_add_u64(offset_bytes, size_bytes, end_off)) return false;
         if (!wide_d2d_detail::checked_add_u64(device_handle, offset_bytes, va_base)) return false;
-        if (!wide_d2d_detail::checked_add_u64(va_base, eff_size, va_end)) return false;
+        if (!wide_d2d_detail::checked_add_u64(va_base, size_bytes, va_end)) return false;
         return true;
     }
 };
@@ -295,19 +284,19 @@ namespace wide_d2d_detail {
 //      intervals overlap, OR
 //   3. Within the same `(rank_id, context_id)`, their virtual intervals
 //      `[device_handle + offset_bytes, device_handle + offset_bytes + size_bytes)` overlap, OR
-//   4. Either range is malformed (missing `allocation_id` or `device_handle`) or overflows uint64_t.
+//   4. Either range is malformed (missing `allocation_id`, `device_handle`, or zero `size_bytes`)
+//      or overflows uint64_t (strict fail-closed, no 1-byte fallback!).
 inline bool buffer_ranges_alias_or_overflow(const WideD2DBufferRange& a,
                                             const WideD2DBufferRange& b) noexcept {
     if (a.empty() || b.empty()) return false;
     if (a.allocation_id == 0u || b.allocation_id == 0u ||
-        a.device_handle == 0u || b.device_handle == 0u) {
+        a.device_handle == 0u || b.device_handle == 0u ||
+        a.size_bytes == 0u || b.size_bytes == 0u) {
         return true;
     }
-    const uint64_t len_a = std::max<uint64_t>(1u, a.size_bytes);
-    const uint64_t len_b = std::max<uint64_t>(1u, b.size_bytes);
     uint64_t end_off_a = 0u, end_off_b = 0u;
-    if (!checked_add_u64(a.offset_bytes, len_a, end_off_a) ||
-        !checked_add_u64(b.offset_bytes, len_b, end_off_b)) {
+    if (!checked_add_u64(a.offset_bytes, a.size_bytes, end_off_a) ||
+        !checked_add_u64(b.offset_bytes, b.size_bytes, end_off_b)) {
         return true;
     }
     const bool offsets_overlap = (a.offset_bytes < end_off_b) && (b.offset_bytes < end_off_a);
@@ -324,9 +313,9 @@ inline bool buffer_ranges_alias_or_overflow(const WideD2DBufferRange& a,
 
     uint64_t va_a = 0u, va_end_a = 0u, va_b = 0u, va_end_b = 0u;
     if (!checked_add_u64(a.device_handle, a.offset_bytes, va_a) ||
-        !checked_add_u64(va_a, len_a, va_end_a) ||
+        !checked_add_u64(va_a, a.size_bytes, va_end_a) ||
         !checked_add_u64(b.device_handle, b.offset_bytes, va_b) ||
-        !checked_add_u64(va_b, len_b, va_end_b)) {
+        !checked_add_u64(va_b, b.size_bytes, va_end_b)) {
         return true;
     }
     if (a.rank_id == b.rank_id && a.context_id == b.context_id) {
@@ -526,15 +515,6 @@ struct DonorRecord {
     uint64_t active_pins = 0;
 };
 
-struct ActiveWriteReservation {
-    uint64_t reservation_id = 0;
-    uint64_t copier_epoch = 0;
-    uint32_t target_slot_id = 0;
-    WideD2DBufferRange kv_range{};
-    WideD2DBufferRange rec_range{};
-    bool is_external_mutation = false; // true = TargetMutationLease, false = clone_prefix_d2d
-};
-
 struct QuarantineRecord {
     WideD2DQuarantineEntry entry{};
     WideD2DBufferRange donor_kv_range{};
@@ -546,6 +526,17 @@ struct QuarantineRecord {
     uint64_t donor_incarnation = 0;
     uint64_t claim_ticket = 0; // non-zero while an active drain_quarantine() call owns this record
     bool draining = false;
+    bool has_donor_slot = true; // false for quarantined external TargetMutationLease (target-only)
+};
+
+struct ActiveWriteReservation {
+    uint64_t reservation_id = 0;
+    uint64_t copier_epoch = 0;
+    uint32_t target_slot_id = 0;
+    WideD2DBufferRange kv_range{};
+    WideD2DBufferRange rec_range{};
+    bool is_external_mutation = false; // true = TargetMutationLease, false = clone_prefix_d2d
+    std::list<QuarantineRecord> prealloc_qnode; // pre-allocated 0-alloc noexcept quarantine node for uncertain failure
 };
 
 struct CopierCore {
@@ -602,15 +593,21 @@ struct CopierCore {
         return false;
     }
 
-    bool range_has_active_write_locked(const WideD2DBufferRange& r) const noexcept {
+    bool range_has_other_active_write_locked(uint64_t exempt_reservation_id,
+                                             const WideD2DBufferRange& r) const noexcept {
         if (r.empty()) return false;
         for (const auto& w : active_write_leases) {
+            if (w.reservation_id == exempt_reservation_id) continue;
             if (buffer_ranges_alias_or_overflow(r, w.kv_range) ||
                 buffer_ranges_alias_or_overflow(r, w.rec_range)) {
                 return true;
             }
         }
         return false;
+    }
+
+    bool range_has_active_write_locked(const WideD2DBufferRange& r) const noexcept {
+        return range_has_other_active_write_locked(0u, r);
     }
 
     bool range_aliases_other_donor_locked(uint32_t exempt_slot_id,
@@ -666,6 +663,58 @@ struct CopierCore {
             }
             state_cv.notify_all();
         }
+    }
+
+    // Atomically (0-alloc noexcept) transition an active external target mutation reservation
+    // into quarantine on uncertain/failed/uncompleted exit so the slot and its physical/logical
+    // intervals remain blocked until drain_quarantine() proves GPU quiescence!
+    bool quarantine_write_reservation_noexcept(uint64_t reservation_id,
+                                               uint32_t target_slot_id,
+                                               uint64_t fence_id,
+                                               bool completion_unknown) noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = active_write_leases.begin(); it != active_write_leases.end(); ++it) {
+            if (it->reservation_id == reservation_id && it->is_external_mutation) {
+                if (!it->prealloc_qnode.empty()) {
+                    auto qit = it->prealloc_qnode.begin();
+                    qit->entry = WideD2DQuarantineEntry{
+                        target_slot_id,
+                        target_slot_id,
+                        0u,
+                        0u,
+                        it->kv_range.device_handle,
+                        it->rec_range.empty() ? 0u : it->rec_range.device_handle,
+                        fence_id,
+                        completion_unknown || (fence_id == 0u),
+                    };
+                    qit->donor_kv_range = {};
+                    qit->donor_rec_range = {};
+                    qit->target_kv_range = it->kv_range;
+                    qit->target_rec_range = it->rec_range;
+                    qit->quarantine_id = ++next_quarantine_id;
+                    qit->copier_epoch = it->copier_epoch;
+                    qit->donor_incarnation = 0u;
+                    qit->claim_ticket = 0u;
+                    qit->draining = false;
+                    qit->has_donor_slot = false;
+                    quarantined_dmas.splice(quarantined_dmas.end(), it->prealloc_qnode, qit);
+                    if (target_slot_id < quarantined_pins_by_slot.size()) {
+                        ++quarantined_pins_by_slot[target_slot_id];
+                    }
+                }
+                active_write_leases.erase(it);
+                if (target_slot_id < active_target_writes_by_slot.size() &&
+                    active_target_writes_by_slot[target_slot_id] > 0u) {
+                    --active_target_writes_by_slot[target_slot_id];
+                }
+                if (active_mutation_leases_total > 0u) {
+                    --active_mutation_leases_total;
+                }
+                state_cv.notify_all();
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -791,6 +840,14 @@ private:
 // (whether currently published as a donor OR unpublished!). Shares the exact same unified
 // slot + interval write-ownership table as `clone_prefix_d2d`, so external target mutations,
 // `clone_prefix_d2d`, `publish_donor_slot`, and `pin_donor_prefix` mutually exclude cleanly.
+//
+// Fail-closed destruction invariant:
+//   If a TargetMutationLease is destroyed (e.g. exception unwind or uncompleted scope exit)
+//   without explicit completion via `complete_target_mutation_with_fence`,
+//   `publish_donor_slot_with_lease`, or `release_target_mutation_lease` (guaranteed no-submit),
+//   the destructor NEVER silently clears the reservation — it atomically quarantines the slot
+//   and its physical/logical intervals (`completion_unknown = true`, 0-alloc noexcept) until
+//   `drain_quarantine()` confirms full GPU quiescence!
 class TargetMutationLease {
 public:
     TargetMutationLease() noexcept = default;
@@ -810,7 +867,7 @@ public:
 
     TargetMutationLease& operator=(TargetMutationLease&& other) noexcept {
         if (this != &other) {
-            release();
+            quarantine_uncertain_noexcept(0u, /*completion_unknown=*/true);
             core_ = std::move(other.core_);
             copier_instance_id_ = other.copier_instance_id_;
             copier_epoch_ = other.copier_epoch_;
@@ -824,7 +881,7 @@ public:
     }
 
     ~TargetMutationLease() noexcept {
-        release();
+        quarantine_uncertain_noexcept(0u, /*completion_unknown=*/true);
     }
 
     bool valid() const noexcept {
@@ -840,15 +897,6 @@ public:
     uint32_t target_slot_id() const noexcept { return target_slot_id_; }
     const WideD2DBufferRange& kv_range() const noexcept { return kv_range_; }
     const WideD2DBufferRange& rec_range() const noexcept { return rec_range_; }
-
-    void release() noexcept {
-        if (core_ && reservation_id_ != 0u) {
-            core_->release_write_reservation_noexcept(
-                reservation_id_, target_slot_id_, /*is_external_mutation=*/true);
-        }
-        core_.reset();
-        clear_fields_noexcept();
-    }
 
 private:
     friend class WideD2DPrefixCopier;
@@ -867,6 +915,29 @@ private:
           target_slot_id_(target_slot_id),
           kv_range_(kv_range),
           rec_range_(rec_range) {}
+
+    void release_confirmed_noexcept() noexcept {
+        if (core_ && reservation_id_ != 0u) {
+            core_->release_write_reservation_noexcept(
+                reservation_id_, target_slot_id_, /*is_external_mutation=*/true);
+        }
+        core_.reset();
+        clear_fields_noexcept();
+    }
+
+    void quarantine_uncertain_noexcept(uint64_t fence_id, bool completion_unknown) noexcept {
+        if (core_ && reservation_id_ != 0u) {
+            (void)core_->quarantine_write_reservation_noexcept(
+                reservation_id_, target_slot_id_, fence_id, completion_unknown);
+        }
+        core_.reset();
+        clear_fields_noexcept();
+    }
+
+    void disarm_after_transfer_noexcept() noexcept {
+        core_.reset();
+        clear_fields_noexcept();
+    }
 
     void clear_fields_noexcept() noexcept {
         copier_instance_id_ = 0;
@@ -1012,7 +1083,7 @@ public:
         WideD2DBufferRange kv_range{};
         if (!wide_d2d_detail::resolve_buffer_range(
                 desc.kv_range, desc.kv_gpu_handle, desc.kv_capacity_bytes,
-                std::max<uint64_t>(1u, desc.kv_prefix_bytes), kv_range)) {
+                desc.kv_prefix_bytes, kv_range)) {
             return WideD2DStatus::InvalidRequest;
         }
         WideD2DBufferRange rec_range{};
@@ -1022,7 +1093,7 @@ public:
         if (has_rec) {
             if (!wide_d2d_detail::resolve_buffer_range(
                     desc.recurrent_range, desc.recurrent_ckpt_gpu_handle, desc.recurrent_capacity_bytes,
-                    std::max<uint64_t>(1u, desc.recurrent_ckpt_bytes), rec_range)) {
+                    desc.recurrent_ckpt_bytes, rec_range)) {
                 return WideD2DStatus::InvalidRequest;
             }
             if (wide_d2d_detail::buffer_ranges_alias_or_overflow(kv_range, rec_range)) {
@@ -1097,6 +1168,10 @@ public:
                 ++core_->metrics.donor_busy_rejections;
                 return WideD2DStatus::DonorPinnedBusy;
             }
+            if (slot_rec->mutating) {
+                ++core_->metrics.target_busy_rejections;
+                return WideD2DStatus::TargetBusy;
+            }
             slot_rec->desc = normalized_desc;
             slot_rec->kv_range = kv_range;
             slot_rec->rec_range = rec_range;
@@ -1115,11 +1190,13 @@ public:
     // Acquire an explicit RAII TargetMutationLease holding exclusive slot + interval write
     // ownership for ANY target slot (whether currently published as a donor OR unpublished!).
     // Shares the exact same write-ownership table as clone_prefix_d2d().
+    // Rejects zero/unknown size_bytes (kv_range.size_bytes == 0 or non-empty rec_range.size_bytes == 0)
+    // and pre-allocates a quarantine node so uncertain failures never drop write ownership.
     WideD2DStatus acquire_target_mutation_lease(uint32_t target_slot_id,
                                                 const WideD2DBufferRange& kv_range,
                                                 const WideD2DBufferRange& rec_range,
                                                 TargetMutationLease& out_lease) {
-        out_lease.release();
+        if (out_lease.valid()) return WideD2DStatus::InvalidRequest;
         if (!kv_range.valid(1u)) return WideD2DStatus::InvalidRequest;
         if (!rec_range.empty()) {
             if (!rec_range.valid(1u)) return WideD2DStatus::InvalidRequest;
@@ -1130,10 +1207,12 @@ public:
             }
         }
 
-        // Pre-allocate write reservation list node OUTSIDE lock (0-alloc noexcept commit).
+        // Pre-allocate write reservation list node AND its private quarantine node OUTSIDE lock
+        // so both normal commit AND uncertain-failure quarantine are 100% 0-alloc noexcept!
         std::list<wide_d2d_detail::ActiveWriteReservation> tx_wnode;
         try {
             tx_wnode.emplace_back();
+            tx_wnode.front().prealloc_qnode.emplace_back();
         } catch (...) {
             std::lock_guard<std::mutex> lk(core_->mu);
             ++core_->metrics.alloc_failures;
@@ -1183,14 +1262,12 @@ public:
 
         const uint64_t res_id = ++core_->next_write_reservation_id;
         auto it = tx_wnode.begin();
-        *it = wide_d2d_detail::ActiveWriteReservation{
-            res_id,
-            core_->epoch,
-            target_slot_id,
-            kv_range,
-            rec_range,
-            /*is_external_mutation=*/true,
-        };
+        it->reservation_id = res_id;
+        it->copier_epoch = core_->epoch;
+        it->target_slot_id = target_slot_id;
+        it->kv_range = kv_range;
+        it->rec_range = rec_range;
+        it->is_external_mutation = true;
         core_->active_write_leases.splice(core_->active_write_leases.end(), tx_wnode, it);
         ++core_->active_target_writes_by_slot[target_slot_id];
         ++core_->active_mutation_leases_total;
@@ -1221,30 +1298,234 @@ public:
         return WideD2DStatus::InvalidHandle;
     }
 
-    WideD2DStatus release_target_mutation_lease(TargetMutationLease& lease) noexcept {
-        if (!lease.valid()) return WideD2DStatus::InvalidHandle;
+    // Wait on the external mutation's completion fence while KEEPING the write reservation HELD!
+    // Releases the reservation ONLY when `wait_fence_fn(fence_id)` returns `true`.
+    // On zero fence, null callback, false return, or exception (uncertain failure!), atomically
+    // transitions the reservation into quarantine (0-alloc noexcept) pinning the slot and its
+    // physical/logical intervals until `drain_quarantine()` confirms quiescence!
+    WideD2DStatus complete_target_mutation_with_fence(
+        TargetMutationLease& lease,
+        uint64_t fence_id,
+        const std::function<bool(uint64_t)>& wait_fence_fn) {
+        const WideD2DStatus v_st = validate_target_mutation_lease(lease);
+        if (v_st != WideD2DStatus::Ok) return v_st;
+
+        if (fence_id == 0u || !wait_fence_fn) {
+            {
+                std::lock_guard<std::mutex> lk(core_->mu);
+                ++core_->metrics.bcs_fence_failures;
+            }
+            lease.quarantine_uncertain_noexcept(0u, /*completion_unknown=*/true);
+            return WideD2DStatus::BcsCopyFenceFailed;
+        }
+
+        bool ok = false;
+        bool threw = false;
+        try {
+            ok = wait_fence_fn(fence_id);
+        } catch (...) {
+            ok = false;
+            threw = true;
+        }
+
+        if (!ok) {
+            {
+                std::lock_guard<std::mutex> lk(core_->mu);
+                ++core_->metrics.bcs_fence_failures;
+                if (threw) ++core_->metrics.bcs_fence_exceptions;
+            }
+            lease.quarantine_uncertain_noexcept(fence_id, /*completion_unknown=*/false);
+            return WideD2DStatus::BcsCopyFenceFailed;
+        }
+
         {
             std::lock_guard<std::mutex> lk(core_->mu);
-            if (lease.copier_instance_id() != core_->instance_id) {
-                ++core_->metrics.foreign_handle_rejections;
-                return WideD2DStatus::ForeignCopierHandle;
-            }
-            if (lease.copier_epoch() != core_->epoch) {
-                ++core_->metrics.stale_epoch_rejections;
-                return WideD2DStatus::StaleEpoch;
-            }
+            ++core_->metrics.bcs_fences_waited;
         }
-        lease.release();
+        lease.release_confirmed_noexcept();
         return WideD2DStatus::Ok;
     }
 
-    // Mark a slot as mutating. Refuses fail-closed if pinned, quarantined, or active target!
+    // Explicitly transition an active external target mutation into quarantine on uncertain failure
+    // (e.g. post-submit throw or unknown status). 0-alloc noexcept; keeps slot & intervals blocked
+    // until `drain_quarantine()` confirms fence (if fence_id != 0) or full context drain (fence_id == 0).
+    WideD2DStatus quarantine_target_mutation(TargetMutationLease& lease,
+                                             uint64_t fence_id = 0u) noexcept {
+        const WideD2DStatus v_st = validate_target_mutation_lease(lease);
+        if (v_st != WideD2DStatus::Ok) return v_st;
+        lease.quarantine_uncertain_noexcept(fence_id, /*completion_unknown=*/(fence_id == 0u));
+        return WideD2DStatus::Ok;
+    }
+
+    // Atomically complete a fenced external target mutation AND publish its resulting donor
+    // descriptor under the writer's explicit completion authority (`lease` + `wait_fence_fn`).
+    // Never clears the reservation early on uncertain/failed wait (quarantines instead!).
+    WideD2DStatus publish_donor_slot_with_lease(
+        const DonorSlotDescriptor& desc,
+        TargetMutationLease& lease,
+        uint64_t fence_id,
+        const std::function<bool(uint64_t)>& wait_fence_fn) {
+        const WideD2DStatus v_st = validate_target_mutation_lease(lease);
+        if (v_st != WideD2DStatus::Ok) return v_st;
+        if (desc.slot_id != lease.target_slot_id() || desc.mode_epoch == 0u || desc.kv_epoch == 0u) {
+            return WideD2DStatus::InvalidRequest;
+        }
+
+        WideD2DBufferRange kv_range{};
+        if (!wide_d2d_detail::resolve_buffer_range(
+                desc.kv_range, desc.kv_gpu_handle, desc.kv_capacity_bytes,
+                desc.kv_prefix_bytes, kv_range)) {
+            return WideD2DStatus::InvalidRequest;
+        }
+        WideD2DBufferRange rec_range{};
+        const bool has_rec = desc.has_recurrent_ckpt_at_prefix ||
+                             desc.recurrent_ckpt_gpu_handle != 0u ||
+                             !desc.recurrent_range.empty();
+        if (has_rec) {
+            if (!wide_d2d_detail::resolve_buffer_range(
+                    desc.recurrent_range, desc.recurrent_ckpt_gpu_handle, desc.recurrent_capacity_bytes,
+                    desc.recurrent_ckpt_bytes, rec_range)) {
+                return WideD2DStatus::InvalidRequest;
+            }
+            if (wide_d2d_detail::buffer_ranges_alias_or_overflow(kv_range, rec_range)) {
+                std::lock_guard<std::mutex> lk(core_->mu);
+                ++core_->metrics.alias_rejections;
+                return WideD2DStatus::HandleAliased;
+            }
+        }
+
+        DonorSlotDescriptor normalized_desc = desc;
+        normalized_desc.kv_gpu_handle = kv_range.device_handle;
+        normalized_desc.kv_range = kv_range;
+        if (has_rec) {
+            normalized_desc.recurrent_ckpt_gpu_handle = rec_range.device_handle;
+            normalized_desc.recurrent_range = rec_range;
+        } else {
+            normalized_desc.recurrent_ckpt_gpu_handle = 0u;
+            normalized_desc.recurrent_range = {};
+        }
+
+        std::shared_ptr<wide_d2d_detail::DonorRecord> fresh_rec;
+        try {
+            fresh_rec = std::make_shared<wide_d2d_detail::DonorRecord>();
+            fresh_rec->desc = normalized_desc;
+            fresh_rec->kv_range = kv_range;
+            fresh_rec->rec_range = rec_range;
+            fresh_rec->alive = true;
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            ++core_->metrics.alloc_failures;
+            return WideD2DStatus::AllocFailed;
+        }
+
+        // Verify descriptor compatibility against other active writers/donors BEFORE waiting on fence.
+        {
+            std::lock_guard<std::mutex> lk(core_->mu);
+            if (!core_->enabled) return WideD2DStatus::Disabled;
+            if (core_->closing) return WideD2DStatus::ShuttingDown;
+            if (core_->slot_is_quarantined_locked(desc.slot_id) ||
+                core_->range_is_quarantined_locked(kv_range) ||
+                core_->range_is_quarantined_locked(rec_range)) {
+                ++core_->metrics.quarantined_rejections;
+                return WideD2DStatus::SlotQuarantined;
+            }
+            if (core_->range_has_other_active_write_locked(lease.reservation_id(), kv_range) ||
+                core_->range_has_other_active_write_locked(lease.reservation_id(), rec_range) ||
+                core_->range_aliases_other_donor_locked(desc.slot_id, kv_range, rec_range)) {
+                ++core_->metrics.alias_rejections;
+                return WideD2DStatus::HandleAliased;
+            }
+        }
+
+        // Wait on completion fence OUTSIDE core_->mu while lease reservation remains HELD!
+        if (fence_id == 0u || !wait_fence_fn) {
+            {
+                std::lock_guard<std::mutex> lk(core_->mu);
+                ++core_->metrics.bcs_fence_failures;
+            }
+            lease.quarantine_uncertain_noexcept(0u, /*completion_unknown=*/true);
+            return WideD2DStatus::BcsCopyFenceFailed;
+        }
+        bool ok = false;
+        bool threw = false;
+        try {
+            ok = wait_fence_fn(fence_id);
+        } catch (...) {
+            ok = false;
+            threw = true;
+        }
+        if (!ok) {
+            {
+                std::lock_guard<std::mutex> lk(core_->mu);
+                ++core_->metrics.bcs_fence_failures;
+                if (threw) ++core_->metrics.bcs_fence_exceptions;
+            }
+            lease.quarantine_uncertain_noexcept(fence_id, /*completion_unknown=*/false);
+            return WideD2DStatus::BcsCopyFenceFailed;
+        }
+
+        // Atomically release writer reservation AND install fresh donor record in ONE lock!
+        std::lock_guard<std::mutex> lk(core_->mu);
+        ++core_->metrics.bcs_fences_waited;
+        bool found_lease = false;
+        for (auto it = core_->active_write_leases.begin();
+             it != core_->active_write_leases.end(); ++it) {
+            if (it->reservation_id == lease.reservation_id() &&
+                it->target_slot_id == desc.slot_id &&
+                it->is_external_mutation) {
+                core_->active_write_leases.erase(it);
+                found_lease = true;
+                break;
+            }
+        }
+        if (!found_lease) return WideD2DStatus::InvalidHandle;
+
+        if (desc.slot_id < core_->active_target_writes_by_slot.size() &&
+            core_->active_target_writes_by_slot[desc.slot_id] > 0u) {
+            --core_->active_target_writes_by_slot[desc.slot_id];
+        }
+        if (core_->active_mutation_leases_total > 0u) {
+            --core_->active_mutation_leases_total;
+        }
+        lease.disarm_after_transfer_noexcept();
+
+        if (!core_->closing && core_->enabled && desc.slot_id < core_->donors.size() &&
+            !core_->slot_is_quarantined_locked(desc.slot_id) &&
+            !core_->range_is_quarantined_locked(kv_range) &&
+            !core_->range_is_quarantined_locked(rec_range) &&
+            !core_->range_has_active_write_locked(kv_range) &&
+            !core_->range_has_active_write_locked(rec_range) &&
+            !core_->range_aliases_other_donor_locked(desc.slot_id, kv_range, rec_range)) {
+            fresh_rec->donor_incarnation = ++core_->next_donor_incarnation;
+            core_->donors[desc.slot_id] = std::move(fresh_rec);
+            core_->state_cv.notify_all();
+            return WideD2DStatus::Ok;
+        }
+        core_->state_cv.notify_all();
+        return core_->closing ? WideD2DStatus::ShuttingDown : WideD2DStatus::HandleAliased;
+    }
+
+    // Explicit release ONLY for proven guaranteed no-submit external mutations.
+    // For submitted GPU mutations, callers MUST use `complete_target_mutation_with_fence`,
+    // `publish_donor_slot_with_lease`, or `quarantine_target_mutation`!
+    WideD2DStatus release_target_mutation_lease(TargetMutationLease& lease) noexcept {
+        const WideD2DStatus v_st = validate_target_mutation_lease(lease);
+        if (v_st != WideD2DStatus::Ok) return v_st;
+        lease.release_confirmed_noexcept();
+        return WideD2DStatus::Ok;
+    }
+
+    // Legacy unleased slot mutation API — RETIRED / FAIL-CLOSED!
+    // Unpublished, out-of-range, and unleased slots MUST NOT return Ok without acquiring an
+    // explicit common interval write lease via `acquire_target_mutation_lease(...)`!
     WideD2DStatus begin_slot_mutation(uint32_t slot_id) noexcept {
         std::lock_guard<std::mutex> lk(core_->mu);
+        if (!core_->enabled) return WideD2DStatus::Disabled;
+        if (core_->closing) return WideD2DStatus::ShuttingDown;
+        if (slot_id >= core_->max_slots || slot_id >= core_->donors.size()) {
+            return WideD2DStatus::InvalidRequest;
+        }
         if (core_->slot_is_quarantined_locked(slot_id)) {
-            if (slot_id < core_->donors.size() && core_->donors[slot_id]) {
-                core_->donors[slot_id]->mutating = true;
-            }
             ++core_->metrics.quarantined_rejections;
             return WideD2DStatus::SlotQuarantined;
         }
@@ -1252,14 +1533,11 @@ public:
             ++core_->metrics.target_busy_rejections;
             return WideD2DStatus::TargetBusy;
         }
-        if (slot_id >= core_->donors.size() || !core_->donors[slot_id]) return WideD2DStatus::Ok;
-        auto& rec = core_->donors[slot_id];
-        rec->mutating = true;
-        if (rec->active_pins > 0) {
+        if (core_->donors[slot_id] && core_->donors[slot_id]->active_pins > 0u) {
             ++core_->metrics.donor_busy_rejections;
             return WideD2DStatus::DonorPinnedBusy;
         }
-        return WideD2DStatus::Ok;
+        return WideD2DStatus::InvalidRequest;
     }
 
     WideD2DStatus evict_or_cancel_slot(uint32_t slot_id) noexcept {
@@ -1444,6 +1722,7 @@ public:
             it->donor_incarnation = donor_incarnation;
             it->claim_ticket = 0u;
             it->draining = false;
+            it->has_donor_slot = true;
             core_->quarantined_dmas.splice(core_->quarantined_dmas.end(), tx_qnode, it);
             if (req.donor_slot_id < core_->quarantined_pins_by_slot.size()) {
                 ++core_->quarantined_pins_by_slot[req.donor_slot_id];
@@ -1723,7 +2002,8 @@ public:
                     if (it->quarantine_id == qid &&
                         it->claim_ticket == drain_ticket &&
                         it->copier_epoch == rec_epoch) {
-                        if (it->entry.donor_slot_id < core_->quarantined_pins_by_slot.size() &&
+                        if (it->has_donor_slot &&
+                            it->entry.donor_slot_id < core_->quarantined_pins_by_slot.size() &&
                             core_->quarantined_pins_by_slot[it->entry.donor_slot_id] > 0u) {
                             --core_->quarantined_pins_by_slot[it->entry.donor_slot_id];
                         }
@@ -2011,14 +2291,12 @@ private:
             const uint64_t res_id = ++core_->next_write_reservation_id;
             if (tx_wnode && !tx_wnode->empty()) {
                 auto it = tx_wnode->begin();
-                *it = wide_d2d_detail::ActiveWriteReservation{
-                    res_id,
-                    core_->epoch,
-                    req.target_slot_id,
-                    t_kv_range,
-                    t_rec_range,
-                    /*is_external_mutation=*/false,
-                };
+                it->reservation_id = res_id;
+                it->copier_epoch = core_->epoch;
+                it->target_slot_id = req.target_slot_id;
+                it->kv_range = t_kv_range;
+                it->rec_range = t_rec_range;
+                it->is_external_mutation = false;
                 core_->active_write_leases.splice(core_->active_write_leases.end(), *tx_wnode, it);
             }
             if (out_write_reservation_id) *out_write_reservation_id = res_id;

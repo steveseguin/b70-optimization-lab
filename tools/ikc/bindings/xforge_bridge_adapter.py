@@ -1326,12 +1326,48 @@ def _extract_receipt_candidate_sha(receipt_obj: dict) -> str:
     return sealed_sha
 
 
-def _verify_receipt_shape_binding(plan_payload: dict, evidence: dict, trial_shapes: set[str]) -> None:
-    """Verify trial shape identities are bound inside the cryptographically sealed receipt/plan."""
+def _verify_receipt_shape_binding(
+    plan_payload: dict,
+    evidence: dict,
+    abba_summary: dict,
+    trial_shapes: set[str],
+) -> dict[str, str]:
+    """Enforce exact 1:1 timed ABBA bucket coverage for EVERY covered trial shape.
+
+    NEVER allows bare evidence.shape_coverage name lists or many-to-one bucket
+    collapses to satisfy timed ABBA coverage. Accepts ONLY:
+    1. Direct 1:1 timed identity (plan.expected_buckets == trial_shapes), OR
+    2. An explicit preregistered 1:1 bijection plan.shape_buckets mapping every
+       trial shape to a distinct timed ABBA bucket in plan.expected_buckets.
+
+    Cross-checks actual timed block/pair observations for every mapped bucket
+    in both evidence and abba_summary['buckets'].
+    """
     plan_buckets = set(plan_payload.get("expected_buckets") or [])
     if not plan_buckets:
         raise ValueError("plan missing expected_buckets")
 
+    abba_buckets = abba_summary.get("buckets")
+    if not isinstance(abba_buckets, dict) or set(abba_buckets.keys()) != plan_buckets:
+        raise ValueError(
+            f"abba_ci timed buckets mismatch plan expected_buckets "
+            f"(plan={sorted(plan_buckets)}, abba={sorted(abba_buckets.keys()) if isinstance(abba_buckets, dict) else None})"
+        )
+
+    ev_block_labels = evidence.get("buckets")
+    ev_native = evidence.get("native")
+    ev_cand = evidence.get("candidate")
+    if (
+        not isinstance(ev_block_labels, list)
+        or not isinstance(ev_native, list)
+        or not isinstance(ev_cand, list)
+        or len(ev_native) != 2 * len(ev_block_labels)
+        or len(ev_cand) != 2 * len(ev_block_labels)
+        or set(ev_block_labels) != plan_buckets
+    ):
+        raise ValueError("receipt evidence timed bucket observations do not match plan expected_buckets")
+
+    # Reject any contradictory shape_coverage lists in evidence or plan.
     if "shape_coverage" in evidence:
         ev_shapes = set(_parse_string_list(evidence["shape_coverage"], "evidence.shape_coverage"))
         if ev_shapes != trial_shapes:
@@ -1341,26 +1377,87 @@ def _verify_receipt_shape_binding(plan_payload: dict, evidence: dict, trial_shap
                 f"receipt evidence shape_coverage mismatch against trial shapes "
                 f"(missing={missing}, extra={extra})"
             )
-        if "shape_coverage" in plan_payload:
-            plan_shapes = set(_parse_string_list(plan_payload["shape_coverage"], "plan.shape_coverage"))
-            if plan_shapes != trial_shapes:
-                raise ValueError("plan shape_coverage mismatch against trial shapes")
+    if "shape_coverage" in plan_payload:
+        plan_shapes = set(_parse_string_list(plan_payload["shape_coverage"], "plan.shape_coverage"))
+        if plan_shapes != trial_shapes:
+            missing = sorted(trial_shapes - plan_shapes)
+            extra = sorted(plan_shapes - trial_shapes)
+            raise ValueError(
+                f"plan shape_coverage mismatch against trial shapes "
+                f"(missing={missing}, extra={extra})"
+            )
+
+    if "shape_buckets" in plan_payload:
+        plan_sb = plan_payload["shape_buckets"]
+        if not isinstance(plan_sb, dict) or not plan_sb:
+            raise ValueError("preregistered plan.shape_buckets must be a non-empty object")
+        cleaned_sb = {}
+        for k, v in plan_sb.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                raise ValueError(f"invalid entry in plan.shape_buckets: {k!r}: {v!r}")
+            ks, vs = k.strip(), v.strip()
+            if ks in cleaned_sb:
+                raise ValueError(f"duplicate shape key {ks!r} in plan.shape_buckets")
+            cleaned_sb[ks] = vs
+        if set(cleaned_sb.keys()) != trial_shapes:
+            missing = sorted(trial_shapes - set(cleaned_sb.keys()))
+            extra = sorted(set(cleaned_sb.keys()) - trial_shapes)
+            raise ValueError(
+                f"preregistered plan.shape_buckets keys mismatch trial shapes "
+                f"(missing={missing}, extra={extra})"
+            )
+        targets = list(cleaned_sb.values())
+        if len(set(targets)) != len(targets):
+            dups = sorted({t for t in targets if targets.count(t) > 1})
+            raise ValueError(
+                f"preregistered plan.shape_buckets must be a 1:1 bijection "
+                f"(duplicate bucket targets collapse multiple shapes onto one timed bucket: {dups})"
+            )
+        if set(targets) != plan_buckets:
+            missing_b = sorted(set(targets) - plan_buckets)
+            extra_b = sorted(plan_buckets - set(targets))
+            raise ValueError(
+                f"preregistered plan.shape_buckets targets do not match timed plan expected_buckets "
+                f"(untimed={missing_b}, unmapped={extra_b})"
+            )
         if "shape_buckets" in evidence:
-            sb = evidence["shape_buckets"]
-            if not isinstance(sb, dict) or set(sb.keys()) != trial_shapes:
-                raise ValueError("evidence.shape_buckets must map every covered trial shape to a plan bucket")
-            bad_targets = {s: b for s, b in sb.items() if b not in plan_buckets}
-            if bad_targets:
-                raise ValueError(f"evidence.shape_buckets references unknown plan buckets: {bad_targets}")
+            ev_sb = evidence["shape_buckets"]
+            if not isinstance(ev_sb, dict) or ev_sb != cleaned_sb:
+                raise ValueError("evidence.shape_buckets differs from preregistered plan.shape_buckets")
+        resolved_map = cleaned_sb
     else:
-        # Without explicit sealed evidence.shape_coverage, plan expected_buckets MUST match trial shapes 1:1.
+        if "shape_buckets" in evidence:
+            raise ValueError(
+                "evidence.shape_buckets must be preregistered in plan.shape_buckets "
+                "(post-hoc shape-to-bucket mapping is forbidden)"
+            )
         if plan_buckets != trial_shapes:
             missing = sorted(trial_shapes - plan_buckets)
             extra = sorted(plan_buckets - trial_shapes)
             raise ValueError(
-                f"receipt/plan lacks sealed evidence.shape_coverage and expected_buckets != trial shapes "
-                f"(missing={missing}, extra={extra})"
+                f"unmeasured trial shapes missing timed ABBA buckets: missing={missing}, extra={extra} "
+                f"(evidence.shape_coverage names alone cannot satisfy timed ABBA coverage without "
+                f"1:1 timed buckets or preregistered plan.shape_buckets)"
             )
+        resolved_map = {s: s for s in sorted(trial_shapes)}
+
+    # Verify every trial shape has actual timed ABBA/BAAB observations (>= 3 blocks, 2 pairs/block).
+    for shape_id, bucket_name in sorted(resolved_map.items()):
+        row = abba_buckets.get(bucket_name)
+        ev_count = ev_block_labels.count(bucket_name)
+        if (
+            not isinstance(row, dict)
+            or type(row.get("n")) is not int
+            or row["n"] < 3
+            or row.get("n_pairs") != 2 * row["n"]
+            or ev_count != row["n"]
+        ):
+            raise ValueError(
+                f"trial shape {shape_id!r} mapped to bucket {bucket_name!r} lacks complete timed ABBA observations "
+                f"(evidence_blocks={ev_count}, abba_n={row.get('n') if isinstance(row, dict) else None})"
+            )
+
+    return resolved_map
 
 
 def evaluate_promotion_gate(
@@ -1636,14 +1733,16 @@ def evaluate_promotion_gate(
             abba_ci=abba_summary,
         )
 
-    # 4. Verify sealed candidate_sha256 & covered trial shape identities inside the verified receipt.
+    # 4. Verify sealed candidate_sha256 & 1:1 timed trial shape coverage inside the verified receipt.
     try:
         receipt_cand_sha = _extract_receipt_candidate_sha(receipt_obj)
         if receipt_cand_sha != trial_cand_sha:
             raise ValueError(
                 f"receipt candidate_sha256 ({receipt_cand_sha}) != evaluated trial candidate_sha256 ({trial_cand_sha})"
             )
-        _verify_receipt_shape_binding(plan_payload, receipt_obj["evidence"], trial_shapes)
+        verified_shape_buckets = _verify_receipt_shape_binding(
+            plan_payload, receipt_obj["evidence"], abba_summary, trial_shapes
+        )
     except ValueError as exc:
         reason = f"promotion receipt candidate/shape identity mismatch: {exc}"
         return dict(
@@ -1777,6 +1876,7 @@ def evaluate_promotion_gate(
         abba_ci=abba_summary,
         plan_sha256=verified_plan_sha,
         candidate_sha256=trial_cand_sha,
+        shape_buckets=verified_shape_buckets,
     )
 
 

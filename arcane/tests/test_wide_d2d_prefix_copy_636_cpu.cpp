@@ -1146,11 +1146,187 @@ void test_unpublished_target_mutation_lease_mutual_exclusion() {
     CHECK(copier.clone_prefix_d2d(make_req_8k(0, 3), rcpt) == b70::WideD2DStatus::Ok);
     CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 1);
 
-    // Also verify published slot marked mutating=true via begin_slot_mutation() is refused as a clone target!
+    // Legacy unleased begin_slot_mutation() is retired / fail-closed (unpublished, out-of-range,
+    // and unpinned published slots MUST acquire TargetMutationLease instead!).
+    CHECK(copier.begin_slot_mutation(5) == b70::WideD2DStatus::InvalidRequest);
+    CHECK(copier.begin_slot_mutation(999) == b70::WideD2DStatus::InvalidRequest);
     CHECK(copier.publish_donor_slot(make_donor_8k(5)) == b70::WideD2DStatus::Ok);
-    CHECK(copier.begin_slot_mutation(5) == b70::WideD2DStatus::Ok);
-    CHECK(copier.clone_prefix_d2d(make_req_8k(0, 5), rcpt) == b70::WideD2DStatus::TargetBusy);
-    CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 1);
+    CHECK(copier.begin_slot_mutation(5) == b70::WideD2DStatus::InvalidRequest);
+
+    CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
+}
+
+void test_wave_cm_zero_size_uncertain_mutation_and_publish_authority() {
+    FakeD2DDriver drv;
+    b70::WideD2DPrefixCopier copier;
+    b70::WideD2DPrefixCopyConfig cfg{};
+    cfg.enabled = true;
+    cfg.max_slots = 8;
+    cfg.max_copy_bytes = 512ull << 20;
+    CHECK(copier.configure(cfg, drv.make_backend()) == b70::WideD2DStatus::Ok);
+    CHECK(copier.publish_donor_slot(make_donor_8k(0)) == b70::WideD2DStatus::Ok);
+
+    b70::WideD2DCloneReceipt rcpt{};
+
+    // 1. Zero/unknown size_bytes on external TargetMutationLease MUST be rejected fail-closed
+    //    (NO 1-byte fallback that would miss overlapping intervals like [4096, 160 MiB)!).
+    {
+        const auto zero_kv = make_range(target_kv_alloc_id(3), target_kv_addr(3), 0u, /*size=*/0u);
+        const auto valid_kv = make_range(target_kv_alloc_id(3), target_kv_addr(3), 0u, 160ull << 20);
+        const auto zero_rec = make_range(target_rec_alloc_id(3), target_rec_addr(3), 0u, /*size=*/0u);
+        const auto offset_overlap_kv = make_range(target_kv_alloc_id(3), 0x7100000000ull, 4096u, 160ull << 20);
+
+        CHECK(!zero_kv.valid(1u));
+        CHECK(b70::wide_d2d_detail::buffer_ranges_alias_or_overflow(zero_kv, offset_overlap_kv));
+        CHECK(!copier.is_target_safe_for_host_fallback(3, zero_kv));
+
+        b70::TargetMutationLease bad_lease;
+        CHECK(copier.acquire_target_mutation_lease(3, zero_kv, {}, bad_lease) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(!bad_lease.valid());
+        CHECK(copier.acquire_target_mutation_lease(3, valid_kv, zero_rec, bad_lease) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(!bad_lease.valid());
+        CHECK(copier.metrics().active_mutation_leases == 0u);
+
+        // Now acquire valid non-zero lease [0, 160 MiB) on unpublished slot 3 ->
+        // overlapping [4096, 4096 + 160 MiB) on slot 4 is REFUSED before dispatch!
+        b70::TargetMutationLease good_lease;
+        CHECK(copier.acquire_target_mutation_lease(3, valid_kv, {}, good_lease) ==
+              b70::WideD2DStatus::Ok);
+        auto overlap_clone = make_req_8k(0, 4);
+        overlap_clone.target_kv_gpu_handle = offset_overlap_kv.device_handle;
+        overlap_clone.target_kv_range = offset_overlap_kv;
+        CHECK(copier.clone_prefix_d2d(overlap_clone, rcpt) == b70::WideD2DStatus::HandleAliased);
+        CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 0);
+        CHECK(copier.release_target_mutation_lease(good_lease) == b70::WideD2DStatus::Ok);
+    }
+
+    // 2. Uncertain failure on external TargetMutationLease:
+    //    (a) Paused mid-fence wait, then fence fails -> reservation stays HELD during wait AND
+    //        quarantined after failed wait, blocking clones/publish/shutdown until fenced/drained!
+    {
+        const auto kv3 = make_range(target_kv_alloc_id(3), target_kv_addr(3), 0u, 160ull << 20);
+        const auto rec3 = make_range(target_rec_alloc_id(3), target_rec_addr(3), 0u, 65863680ull);
+        b70::TargetMutationLease lease;
+        CHECK(copier.acquire_target_mutation_lease(3, kv3, rec3, lease) == b70::WideD2DStatus::Ok);
+
+        std::promise<void> in_wait;
+        std::promise<void> release_wait;
+        auto rel_fut = release_wait.get_future().share();
+        std::atomic<b70::WideD2DStatus> wait_st{b70::WideD2DStatus::Ok};
+
+        std::thread waiter([&]() {
+            wait_st.store(
+                copier.complete_target_mutation_with_fence(
+                    lease, 9001u,
+                    [&](uint64_t f) -> bool {
+                        CHECK(f == 9001u);
+                        in_wait.set_value();
+                        rel_fut.wait();
+                        return false; // Uncertain / failed fence!
+                    }),
+                std::memory_order_release);
+        });
+
+        in_wait.get_future().wait();
+
+        // While fence wait is blocked: reservation MUST remain held!
+        CHECK(copier.metrics().active_mutation_leases == 1u);
+        CHECK(copier.clone_prefix_d2d(make_req_8k(0, 3), rcpt) == b70::WideD2DStatus::TargetBusy);
+        auto overlap_s4 = make_req_8k(0, 4);
+        overlap_s4.target_kv_gpu_handle = 0x7200000000ull;
+        overlap_s4.target_kv_range = make_range(target_kv_alloc_id(3), 0x7200000000ull, 8192u, 160ull << 20);
+        CHECK(copier.clone_prefix_d2d(overlap_s4, rcpt) == b70::WideD2DStatus::HandleAliased);
+        CHECK(copier.publish_donor_slot(make_donor_8k(3)) == b70::WideD2DStatus::TargetBusy);
+        CHECK(copier.shutdown(b70::WideD2DDrainMode::FailIfPinned) == b70::WideD2DStatus::BusyActivePins);
+
+        release_wait.set_value();
+        waiter.join();
+        CHECK(wait_st.load(std::memory_order_acquire) == b70::WideD2DStatus::BcsCopyFenceFailed);
+        CHECK(!lease.valid());
+
+        // After uncertain/failed fence: slot 3 & its physical interval MUST stay quarantined!
+        CHECK(copier.is_slot_quarantined(3));
+        CHECK(copier.metrics().quarantined_dmas == 1u);
+        CHECK(copier.clone_prefix_d2d(make_req_8k(0, 3), rcpt) == b70::WideD2DStatus::SlotQuarantined);
+        CHECK(copier.clone_prefix_d2d(overlap_s4, rcpt) == b70::WideD2DStatus::SlotQuarantined);
+        CHECK(copier.publish_donor_slot(make_donor_8k(3)) == b70::WideD2DStatus::SlotQuarantined);
+        CHECK(copier.shutdown(b70::WideD2DDrainMode::FailIfPinned) == b70::WideD2DStatus::SlotQuarantined);
+        CHECK(drv.submit_calls.load(std::memory_order_relaxed) == 0);
+
+        // Wrong fence refuses drain; exact fence 9001u clears quarantine!
+        CHECK(copier.drain_quarantine([](uint64_t f) { return f == 1234u; }, nullptr) == 0u);
+        CHECK(copier.drain_quarantine([](uint64_t f) { return f == 9001u; }, nullptr) == 1u);
+        CHECK(!copier.is_slot_quarantined(3) && copier.metrics().quarantined_dmas == 0u);
+        CHECK(copier.clone_prefix_d2d(make_req_8k(0, 3), rcpt) == b70::WideD2DStatus::Ok);
+        CHECK(copier.evict_or_cancel_slot(3) == b70::WideD2DStatus::Ok);
+    }
+
+    //    (b) Dropping/unwinding an uncompleted TargetMutationLease (e.g. exception mid-mutation)
+    //        automatically quarantines with completion_unknown=true until full context drain!
+    {
+        const auto kv4 = make_range(target_kv_alloc_id(4), target_kv_addr(4), 0u, 160ull << 20);
+        {
+            b70::TargetMutationLease unwound_lease;
+            CHECK(copier.acquire_target_mutation_lease(4, kv4, {}, unwound_lease) ==
+                  b70::WideD2DStatus::Ok);
+            // Scope exits WITHOUT explicit completion/release -> fail-closed quarantine!
+        }
+        CHECK(copier.is_slot_quarantined(4) && copier.metrics().quarantined_dmas == 1u);
+        CHECK(copier.clone_prefix_d2d(make_req_8k(0, 4), rcpt) == b70::WideD2DStatus::SlotQuarantined);
+        CHECK(copier.publish_donor_slot(make_donor_8k(4)) == b70::WideD2DStatus::SlotQuarantined);
+        CHECK(copier.shutdown() == b70::WideD2DStatus::SlotQuarantined);
+        // Fence-only drain CANNOT clear completion_unknown; full context drain clears it!
+        CHECK(copier.drain_quarantine([](uint64_t) { return true; }, nullptr) == 0u);
+        CHECK(copier.drain_quarantine(nullptr, []() { return true; }) == 1u);
+        CHECK(!copier.is_slot_quarantined(4) && copier.metrics().quarantined_dmas == 0u);
+    }
+
+    // 3. Unpublished legacy begin_slot_mutation refused fail-closed, AND publish without completion
+    //    authority NEVER clears an active writer reservation!
+    {
+        // Unpublished slot 5 and out-of-range slot 64 both fail closed!
+        CHECK(copier.begin_slot_mutation(5) == b70::WideD2DStatus::InvalidRequest);
+        CHECK(copier.begin_slot_mutation(64) == b70::WideD2DStatus::InvalidRequest);
+
+        // Acquire proper TargetMutationLease on unpublished slot 5.
+        const auto kv5 = make_range(donor_kv_alloc_id(5), donor_kv_addr(5), 0u, 160ull << 20);
+        const auto rec5 = make_range(donor_rec_alloc_id(5), donor_rec_addr(5), 0u, 65863680ull);
+        b70::TargetMutationLease lease5;
+        CHECK(copier.acquire_target_mutation_lease(5, kv5, rec5, lease5) == b70::WideD2DStatus::Ok);
+
+        // Unauthenticated publish_donor_slot(5) MUST NOT clear the active write reservation!
+        CHECK(copier.publish_donor_slot(make_donor_8k(5)) == b70::WideD2DStatus::TargetBusy);
+        CHECK(copier.validate_target_mutation_lease(lease5) == b70::WideD2DStatus::Ok);
+        CHECK(copier.metrics().active_mutation_leases == 1u);
+        CHECK(copier.clone_prefix_d2d(make_req_8k(0, 5), rcpt) == b70::WideD2DStatus::TargetBusy);
+
+        // Wrong-slot publish_donor_slot_with_lease (slot 6 using slot 5's lease) -> InvalidRequest!
+        CHECK(copier.publish_donor_slot_with_lease(
+                  make_donor_8k(6), lease5, 9002u, [](uint64_t) { return true; }) ==
+              b70::WideD2DStatus::InvalidRequest);
+        CHECK(copier.validate_target_mutation_lease(lease5) == b70::WideD2DStatus::Ok);
+
+        // publish_donor_slot_with_lease with failing fence -> quarantines, does NOT publish!
+        CHECK(copier.publish_donor_slot_with_lease(
+                  make_donor_8k(5), lease5, 9002u, [](uint64_t) { return false; }) ==
+              b70::WideD2DStatus::BcsCopyFenceFailed);
+        CHECK(!lease5.valid() && copier.is_slot_quarantined(5));
+        CHECK(copier.clone_prefix_d2d(make_req_8k(5, 2), rcpt) == b70::WideD2DStatus::SlotQuarantined);
+        CHECK(copier.drain_quarantine([](uint64_t f) { return f == 9002u; }, nullptr) == 1u);
+        // Verify slot 5 was NOT published on failed fence!
+        CHECK(copier.clone_prefix_d2d(make_req_8k(5, 2), rcpt) == b70::WideD2DStatus::FallbackToHostCache);
+
+        // Proper fenced publish_donor_slot_with_lease atomically completes & publishes slot 5!
+        b70::TargetMutationLease lease5_ok;
+        CHECK(copier.acquire_target_mutation_lease(5, kv5, rec5, lease5_ok) == b70::WideD2DStatus::Ok);
+        CHECK(copier.publish_donor_slot_with_lease(
+                  make_donor_8k(5), lease5_ok, 9003u, [](uint64_t f) { return f == 9003u; }) ==
+              b70::WideD2DStatus::Ok);
+        CHECK(!lease5_ok.valid() && copier.metrics().active_mutation_leases == 0u);
+        CHECK(copier.clone_prefix_d2d(make_req_8k(5, 2), rcpt) == b70::WideD2DStatus::Ok);
+    }
 
     CHECK(copier.shutdown() == b70::WideD2DStatus::Ok);
 }
@@ -1169,6 +1345,7 @@ int main() {
     test_allocator_identity_and_physical_alias_attacks();
     test_paused_submit_cross_slot_overlap_and_third_slot_refusal();
     test_unpublished_target_mutation_lease_mutual_exclusion();
+    test_wave_cm_zero_size_uncertain_mutation_and_publish_authority();
 
     const int checks = g_checks.load();
     const int fails = g_failures.load();

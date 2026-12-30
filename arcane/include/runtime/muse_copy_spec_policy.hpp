@@ -46,15 +46,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -140,11 +140,12 @@ inline MuseCopySpecEnvResult parse_muse_copy_spec_env(const MuseCopySpecEnvStrin
 
     auto parse_pos = [&](const char* env_name, const char* raw, size_t lo, size_t hi, size_t def_val) -> size_t {
         if (!raw || !*raw) return def_val;
-        errno = 0;
-        char* end = nullptr;
-        const long long v = std::strtoll(raw, &end, 10);
-        if (errno == 0 && end != raw && *end == '\0' && v >= static_cast<long long>(lo) &&
-            v <= static_cast<long long>(hi)) {
+        const std::string_view sv(raw);
+        uint64_t v = 0;
+        const char* first = sv.data();
+        const char* last = sv.data() + sv.size();
+        const auto [ptr, ec] = std::from_chars(first, last, v, 10);
+        if (ec == std::errc{} && ptr == last && v >= lo && v <= hi) {
             return static_cast<size_t>(v);
         }
         res.invalid_param = true;
@@ -928,9 +929,12 @@ public:
 
     // Records a NEURAL DFlash-2 verification round: updates adaptive depth & neural stats ONLY,
     // without touching copy stats, and keeps assistant_kv_pos synchronized with target_pos.
-    // Validates session_instance_id, ticket binding, exact bound candidate IDs/digest (if bound),
-    // accepted_count <= proposed.size() <= max_verified_rows (NO silent clamping!), reserved
-    // output/context budget, and stop/EOS bonus rules strictly BEFORE any state mutation.
+    // MANDATORY BINDING: caller MUST bind exact candidate tokens via bind_neural_proposal_candidate()
+    // before calling record_neural_verification(); unbound tickets (digest==0 or empty bound tokens)
+    // are rejected FAIL-CLOSED with zero state mutation.
+    // Validates session_instance_id, ticket binding, exact element-by-element bound token vector
+    // + digest, accepted_count <= proposed.size() <= max_verified_rows (NO silent clamping!),
+    // reserved output/context budget, and stop/EOS bonus rules strictly BEFORE any state mutation.
     bool record_neural_verification(const ProposalTicket& ticket,
                                     std::span<const int32_t> proposed,
                                     size_t accepted_count,
@@ -947,7 +951,11 @@ public:
         if (!validate_active_ticket(ticket, ProposalKind::Neural)) {
             return false;
         }
-        if (!validate_verification_payload(ticket, proposed, accepted_count, bonus_token)) {
+        if (ticket.candidate_digest == 0 ||
+            active_proposal_.candidate_digest == 0 ||
+            active_proposal_.expected_candidate_len == 0 ||
+            active_candidate_tokens_.empty() ||
+            !validate_verification_payload(ticket, proposed, accepted_count, bonus_token)) {
             ++copy_stats_.verification_payload_rejections;
             return false;
         }
@@ -1108,17 +1116,21 @@ private:
         if (proposed.empty() || proposed.size() > ticket.max_verified_rows) {
             return false;
         }
-        if (active_proposal_.candidate_digest != 0) {
-            if (proposed.size() != active_proposal_.expected_candidate_len ||
-                proposed.size() != active_candidate_tokens_.size() ||
-                compute_token_span_digest(proposed) != active_proposal_.candidate_digest ||
-                !std::equal(proposed.begin(), proposed.end(), active_candidate_tokens_.begin())) {
-                return false;
-            }
-        } else {
-            for (int32_t tok : proposed) {
-                if (!is_valid_text_token(tok, cfg_.vocab_size)) return false;
-            }
+        // Mandatory candidate binding for BOTH Copy and Neural verification:
+        // Never allow unbound (digest==0 / empty bound token vector) completions to pass,
+        // and always verify exact element-by-element token equality in addition to digest.
+        if (ticket.candidate_digest == 0 ||
+            active_proposal_.candidate_digest == 0 ||
+            active_proposal_.expected_candidate_len == 0 ||
+            active_candidate_tokens_.empty() ||
+            proposed.size() != active_proposal_.expected_candidate_len ||
+            proposed.size() != active_candidate_tokens_.size() ||
+            compute_token_span_digest(proposed) != active_proposal_.candidate_digest ||
+            !std::equal(proposed.begin(), proposed.end(), active_candidate_tokens_.begin())) {
+            return false;
+        }
+        for (int32_t tok : proposed) {
+            if (!is_valid_text_token(tok, cfg_.vocab_size)) return false;
         }
 
         if (accepted_count > proposed.size() || accepted_count > ticket.max_verified_rows) {

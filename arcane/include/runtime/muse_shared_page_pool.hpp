@@ -39,11 +39,9 @@
 #include <array>
 #include <atomic>
 #include <cctype>
-#include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -227,12 +225,22 @@ inline MuseSharedPagePoolEnvResult parse_muse_shared_page_pool_env(
 
     auto parse_pos = [&](const char* name, const char* raw, uint64_t lo, uint64_t hi, uint64_t def_val) -> uint64_t {
         if (!raw || !*raw) return def_val;
-        errno = 0;
-        char* end = nullptr;
-        const long long v = std::strtoll(raw, &end, 10);
-        if (errno == 0 && end != raw && *end == '\0' && v >= 0 &&
-            static_cast<uint64_t>(v) >= lo && static_cast<uint64_t>(v) <= hi) {
-            return static_cast<uint64_t>(v);
+        uint64_t v = 0;
+        bool ok = true;
+        for (const char* p = raw; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                ok = false;
+                break;
+            }
+            const uint64_t d = static_cast<uint64_t>(*p - '0');
+            if (v > (std::numeric_limits<uint64_t>::max() - d) / 10u) {
+                ok = false;
+                break;
+            }
+            v = v * 10u + d;
+        }
+        if (ok && v >= lo && v <= hi) {
+            return v;
         }
         res.invalid_param = true;
         res.raw_param = std::string(name) + "=" + raw;
@@ -1221,6 +1229,7 @@ public:
                 ++core_->stats.total_cow_splits;
             } else {
                 auto& tail_p = core_->pages[old_tail_addr.page_id];
+                const bool overwrote_prior_rows = (tail_rem < tail_p.committed_rows);
                 if (tail_in_place_leased) {
                     // Transition existing lease group to RetainedCow & charge physical COW/retained bytes!
                     retain_cow_pin_group_locked(tail_p, deferred_old_tail_group);
@@ -1228,6 +1237,12 @@ public:
                     tail_p.payload = std::move(deferred_staged_tail_payload);
                 } else {
                     tail_p.payload->row_tokens = staged_tail_tokens;
+                }
+                if (overwrote_prior_rows) {
+                    // Destructive overwrite of previously committed rows (e.g., child truncated while shared,
+                    // then sibling freed, then child appended different rows) MUST advance content version!
+                    tail_p.alloc_incarnation = ++core_->next_alloc_incarnation;
+                    st.page_table.back().alloc_incarnation = tail_p.alloc_incarnation;
                 }
                 tail_p.committed_rows = staged_tail_committed;
                 st.page_table.back().committed_rows = staged_tail_committed;
@@ -1317,7 +1332,11 @@ public:
                         tail_p.payload->row_tokens[r] = kPoisonMarker;
                     }
                 }
+                // Advance monotonic content/version identity on destructive rollback so ANY previously
+                // saved raw PageAddress fails closed even if subsequent appends reuse the same page_id!
+                tail_p.alloc_incarnation = ++core_->next_alloc_incarnation;
                 tail_p.committed_rows = new_tail_rows;
+                tail_addr.alloc_incarnation = tail_p.alloc_incarnation;
             }
         }
 

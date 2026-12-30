@@ -670,6 +670,180 @@ void test_failed_leased_tail_extension_and_cow_accounting() {
     }
 }
 
+// Wave CM: Rollback content-lineage ABA hardening!
+// - Scenario A (no-pin saved raw PageAddress): append [A, B] -> save raw PageAddress -> rollback to 1 ->
+//   append C != B -> stale saved raw PageAddress MUST be rejected fail-closed (NEVER silently return C for B!).
+// - Scenario B (leased rollback COW on same page_id): acquire read lease on [A, B] -> rollback to 1 ->
+//   append C != B -> existing read lease MUST remain immutable observing [A, B], new readers observe [A, C],
+//   and stale raw PageAddress from before rollback is rejected fail-closed!
+// - Scenario C (shared fork -> child rollback -> parent freed -> child appends C != B on same page_id):
+//   parent's previously saved raw PageAddress MUST be rejected fail-closed!
+void test_rollback_content_lineage_aba() {
+    constexpr uint64_t kTokA = 0xAAAA000000000001ull;
+    constexpr uint64_t kTokB = 0xBBBB000000000002ull;
+    constexpr uint64_t kTokC = 0xCCCC000000000003ull;
+    const uint64_t q8_page = global_page_bytes(GlobalKvPrecision::Q8_0);
+
+    // Scenario A: No-pin saved raw PageAddress across rollback + append C != B!
+    {
+        MuseSharedPagePoolConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_physical_pages = 2;
+        cfg.precision = GlobalKvPrecision::Q8_0;
+        cfg.shuffle_freelist = false;
+
+        MuseSharedPagePool pool(cfg);
+        auto s = pool.create_session().handle;
+        const std::array<uint64_t, 2> ab = {kTokA, kTokB};
+        CHECK(pool.append_rows(s, ab) == PagePoolStatus::Ok);
+
+        PageAddress stale_addr_ab{};
+        CHECK(pool.logical_page_address(s, 0, stale_addr_ab) == PagePoolStatus::Ok);
+        CHECK(stale_addr_ab.page_id == 0u && stale_addr_ab.committed_rows == 2u);
+
+        uint64_t tok = 0;
+        CHECK(pool.read_physical_row_token(stale_addr_ab, 0, tok) == PagePoolStatus::Ok && tok == kTokA);
+        CHECK(pool.read_physical_row_token(stale_addr_ab, 1, tok) == PagePoolStatus::Ok && tok == kTokB);
+
+        // Destructive rollback to 1 row, then append C != B onto the SAME physical page_id!
+        CHECK(pool.rollback_rows(s, 1) == PagePoolStatus::Ok);
+        const std::array<uint64_t, 1> c_only = {kTokC};
+        CHECK(pool.append_rows(s, c_only) == PagePoolStatus::Ok);
+
+        PageAddress fresh_addr_ac{};
+        CHECK(pool.logical_page_address(s, 0, fresh_addr_ac) == PagePoolStatus::Ok);
+        CHECK(fresh_addr_ac.page_id == stale_addr_ab.page_id);
+        CHECK(fresh_addr_ac.committed_rows == 2u);
+        CHECK(fresh_addr_ac.alloc_incarnation > stale_addr_ab.alloc_incarnation);
+
+        // Stale saved raw PageAddress MUST fail closed (NEVER return C for B)!
+        tok = 0;
+        CHECK(pool.validate_page_address(stale_addr_ab) == PagePoolStatus::StalePageEpoch);
+        CHECK(pool.pin_physical_page(stale_addr_ab).status == PagePoolStatus::StalePageEpoch);
+        CHECK(pool.read_physical_row_token(stale_addr_ab, 1, tok) == PagePoolStatus::StalePageEpoch);
+        CHECK(tok == 0u);
+        // Even with committed_rows clamped to 1, old incarnation is stale after destructive rollback!
+        PageAddress stale_addr_a = stale_addr_ab;
+        stale_addr_a.committed_rows = 1u;
+        CHECK(pool.validate_page_address(stale_addr_a) == PagePoolStatus::StalePageEpoch);
+        CHECK(pool.pin_physical_page(stale_addr_a).status == PagePoolStatus::StalePageEpoch);
+
+        // Fresh address & session reads observe [A, C] accurately!
+        CHECK(pool.read_physical_row_token(fresh_addr_ac, 0, tok) == PagePoolStatus::Ok && tok == kTokA);
+        CHECK(pool.read_physical_row_token(fresh_addr_ac, 1, tok) == PagePoolStatus::Ok && tok == kTokC);
+        CHECK(pool.read_row_token(s, 0, tok) == PagePoolStatus::Ok && tok == kTokA);
+        CHECK(pool.read_row_token(s, 1, tok) == PagePoolStatus::Ok && tok == kTokC);
+
+        CHECK(pool.free_session(s) == PagePoolStatus::Ok);
+        CHECK(pool.stats().live_global_kv_bytes == 0u);
+        pool.shutdown();
+    }
+
+    // Scenario B: Leased rollback COW on the SAME page_id!
+    {
+        MuseSharedPagePoolConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_physical_pages = 2;
+        cfg.precision = GlobalKvPrecision::Q8_0;
+        cfg.shuffle_freelist = false;
+
+        MuseSharedPagePool pool(cfg);
+        auto s = pool.create_session().handle;
+        const std::array<uint64_t, 2> ab = {kTokA, kTokB};
+        CHECK(pool.append_rows(s, ab) == PagePoolStatus::Ok);
+
+        PageAddress stale_addr_ab{};
+        CHECK(pool.logical_page_address(s, 0, stale_addr_ab) == PagePoolStatus::Ok);
+        auto lease_ab = pool.pin_logical_page(s, 0);
+        CHECK(lease_ab.status == PagePoolStatus::Ok && lease_ab.lease.valid());
+        CHECK(lease_ab.lease.committed_rows() == 2u);
+        CHECK(lease_ab.lease.row_token(0) == kTokA && lease_ab.lease.row_token(1) == kTokB);
+
+        // Destructive rollback to 1 row (triggers rollback COW + advances incarnation) then append C != B!
+        CHECK(pool.rollback_rows(s, 1) == PagePoolStatus::Ok);
+        const std::array<uint64_t, 1> c_only = {kTokC};
+        CHECK(pool.append_rows(s, c_only) == PagePoolStatus::Ok);
+
+        // Existing read lease MUST remain immutable and STILL observe [A, B] (NOT mutated to [A, C])!
+        CHECK(lease_ab.lease.committed_rows() == 2u);
+        CHECK(lease_ab.lease.row_token(0) == kTokA);
+        CHECK(lease_ab.lease.row_token(1) == kTokB);
+        CHECK(lease_ab.lease.raw_backing_rows()[1] == kTokB);
+        CHECK(lease_ab.lease.raw_backing_rows()[2] == kPoisonMarker);
+
+        // New readers observe [A, C] on the SAME page_id with strictly newer alloc_incarnation!
+        PageAddress fresh_addr_ac{};
+        CHECK(pool.logical_page_address(s, 0, fresh_addr_ac) == PagePoolStatus::Ok);
+        CHECK(fresh_addr_ac.page_id == stale_addr_ab.page_id);
+        CHECK(fresh_addr_ac.alloc_incarnation > stale_addr_ab.alloc_incarnation);
+        auto lease_ac = pool.pin_logical_page(s, 0);
+        CHECK(lease_ac.status == PagePoolStatus::Ok && lease_ac.lease.committed_rows() == 2u);
+        CHECK(lease_ac.lease.row_token(0) == kTokA && lease_ac.lease.row_token(1) == kTokC);
+        uint64_t tok = 0;
+        CHECK(pool.read_row_token(s, 0, tok) == PagePoolStatus::Ok && tok == kTokA);
+        CHECK(pool.read_row_token(s, 1, tok) == PagePoolStatus::Ok && tok == kTokC);
+
+        // Stale raw PageAddress from before rollback MUST fail closed!
+        tok = 0;
+        CHECK(pool.validate_page_address(stale_addr_ab) == PagePoolStatus::StalePageEpoch);
+        CHECK(pool.pin_physical_page(stale_addr_ab).status == PagePoolStatus::StalePageEpoch);
+        CHECK(pool.read_physical_row_token(stale_addr_ab, 1, tok) == PagePoolStatus::StalePageEpoch);
+
+        // Retained COW accounting accurate while lease_ab is held, and cleanly released on drop!
+        auto st = pool.stats();
+        CHECK(st.allocated_physical_pages == 1u);
+        CHECK(st.retained_cow_pages == 1u);
+        CHECK(st.free_physical_pages == 0u);
+        CHECK(st.live_global_kv_bytes == 2u * q8_page);
+
+        lease_ab.lease.reset();
+        st = pool.stats();
+        CHECK(st.retained_cow_pages == 0u);
+        CHECK(st.free_physical_pages == 1u);
+        CHECK(st.live_global_kv_bytes == q8_page);
+
+        lease_ac.lease.reset();
+        CHECK(pool.free_session(s) == PagePoolStatus::Ok);
+        CHECK(pool.stats().live_global_kv_bytes == 0u);
+        pool.shutdown();
+    }
+
+    // Scenario C: Shared fork -> child rolls back to 1 -> parent freed -> child appends C != B on same page_id!
+    {
+        MuseSharedPagePoolConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_physical_pages = 2;
+        cfg.precision = GlobalKvPrecision::Q8_0;
+        cfg.shuffle_freelist = false;
+
+        MuseSharedPagePool pool(cfg);
+        auto parent = pool.create_session().handle;
+        const std::array<uint64_t, 2> ab = {kTokA, kTokB};
+        CHECK(pool.append_rows(parent, ab) == PagePoolStatus::Ok);
+        PageAddress parent_addr_ab{};
+        CHECK(pool.logical_page_address(parent, 0, parent_addr_ab) == PagePoolStatus::Ok);
+
+        auto child = pool.fork_session(parent).handle;
+        CHECK(child.valid());
+        CHECK(pool.rollback_rows(child, 1) == PagePoolStatus::Ok);
+        CHECK(pool.free_session(parent) == PagePoolStatus::Ok); // refcount drops 2 -> 1 while p.committed_rows==2
+
+        const std::array<uint64_t, 1> c_only = {kTokC};
+        CHECK(pool.append_rows(child, c_only) == PagePoolStatus::Ok);
+
+        uint64_t tok = 0;
+        CHECK(pool.validate_page_address(parent_addr_ab) == PagePoolStatus::StalePageEpoch);
+        CHECK(pool.pin_physical_page(parent_addr_ab).status == PagePoolStatus::StalePageEpoch);
+        CHECK(pool.read_physical_row_token(parent_addr_ab, 1, tok) == PagePoolStatus::StalePageEpoch);
+        CHECK(pool.read_row_token(child, 0, tok) == PagePoolStatus::Ok && tok == kTokA);
+        CHECK(pool.read_row_token(child, 1, tok) == PagePoolStatus::Ok && tok == kTokC);
+
+        CHECK(pool.free_session(child) == PagePoolStatus::Ok);
+        CHECK(pool.stats().live_global_kv_bytes == 0u);
+        pool.shutdown();
+    }
+}
+
 // Wave CI Fixture 1 & 2:
 // (1) max_physical_pages == 1 repeated append + pin COW cap (leased-tail COW + rollback COW refuse cleanly
 //     with OutOfPages once physical budget is full, never spawning unbounded retained physical versions, and
@@ -1381,6 +1555,7 @@ int main() {
     test_uneven_1x962k_7x20k_and_8x125k_preemption_resume();
     test_boundaries_cow_fork_poison_and_stale_address_aba();
     test_failed_leased_tail_extension_and_cow_accounting();
+    test_rollback_content_lineage_aba();
     test_physical_budget_cow_cap_and_reconfigure_retained_leases();
     test_concurrent_configure_ab_barrier();
     test_foreign_handle_pin_leases_fault_rollback_and_tsan();

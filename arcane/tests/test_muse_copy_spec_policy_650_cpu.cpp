@@ -350,10 +350,14 @@ void test_rejected_suffix_neural_independence_sync_invariants_and_rewind() {
     const auto copy_stats_before_neural = sess.copy_stats();
     const std::vector<int32_t> nd1 = {501, 502, 503, 504, 505, 506};
     const std::vector<int32_t> nd2 = {601, 602, 603, 604, 605, 606};
-    CHECK(sess.record_neural_verification(ready_plan1.ticket, nd1, 6, 507));
+    ProposalTicket ready_t1 = ready_plan1.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(ready_t1, nd1));
+    CHECK(sess.record_neural_verification(ready_t1, nd1, 6, 507));
     const auto ready_plan2 = sess.prepare_neural_proposal({32, 512, 8});
     CHECK(ready_plan2.status == NeuralPrepareStatus::Ready && ready_plan2.ticket.valid());
-    CHECK(sess.record_neural_verification(ready_plan2.ticket, nd2, 6, 607));
+    ProposalTicket ready_t2 = ready_plan2.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(ready_t2, nd2));
+    CHECK(sess.record_neural_verification(ready_t2, nd2, 6, 607));
     CHECK(sess.neural_state().depth == 7);
     CHECK(sess.neural_state().neural_rounds == 2);
     CHECK(sess.neural_state().neural_accepted == 12);
@@ -681,11 +685,13 @@ void test_stateful_host_replay_poison_checkpoint_and_stale_tickets() {
     CHECK(neural_plan1.ticket.valid());
     const auto neural_draft1 = host.propose_neural_draft(neural_plan1.depth, full_seq);
     CHECK(neural_draft1.size() == 6);
+    ProposalTicket neural_t1 = neural_plan1.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(neural_t1, neural_draft1));
     const std::vector<int32_t> neural_commit1 = {
         neural_draft1[0], neural_draft1[1], neural_draft1[2], neural_draft1[3], 888
     };
     CHECK(host.commit_span(full_seq.size(), neural_commit1));
-    CHECK(sess.record_neural_verification(neural_plan1.ticket, neural_draft1, /*accepted=*/4, /*bonus=*/888));
+    CHECK(sess.record_neural_verification(neural_t1, neural_draft1, /*accepted=*/4, /*bonus=*/888));
     full_seq.insert(full_seq.end(), neural_commit1.begin(), neural_commit1.end());
     CHECK(sess.assistant_synced());
     CHECK(host.verify_arrays_match_history(full_seq));
@@ -756,9 +762,11 @@ void test_stateful_host_replay_poison_checkpoint_and_stale_tickets() {
     const auto neural_plan2 = sess.prepare_neural_proposal({32, 512, 8});
     CHECK(neural_plan2.status == NeuralPrepareStatus::Ready);
     const auto neural_draft2 = host.propose_neural_draft(neural_plan2.depth, full_seq);
+    ProposalTicket neural_t2 = neural_plan2.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(neural_t2, neural_draft2));
     const std::vector<int32_t> neural_commit2 = {neural_draft2[0], neural_draft2[1], 902};
     CHECK(host.commit_span(full_seq.size(), neural_commit2));
-    CHECK(sess.record_neural_verification(neural_plan2.ticket, neural_draft2, /*accepted=*/2, /*bonus=*/902));
+    CHECK(sess.record_neural_verification(neural_t2, neural_draft2, /*accepted=*/2, /*bonus=*/902));
     full_seq.insert(full_seq.end(), neural_commit2.begin(), neural_commit2.end());
     CHECK(host.verify_arrays_match_history(full_seq));
 
@@ -848,23 +856,28 @@ void test_stateful_host_replay_poison_checkpoint_and_stale_tickets() {
     CHECK(!sess.record_copy_verification(copy_before_rewind.ticket, copy_before_rewind.tokens, 2, 702));
     CHECK(sess.target_pos() == prompt.size() - 2);
 
-    // D4. Stale neural ticket rejected after reset:
+    // D4. Stale bound neural ticket rejected after reset:
     sess.reset_with_prefix(prompt, /*assistant_kv_restored=*/true);
     const auto neural_before_reset = sess.prepare_neural_proposal({32, 512, 8});
     CHECK(neural_before_reset.status == NeuralPrepareStatus::Ready);
+    const std::vector<int32_t> reset_draft = {1, 2, 3};
+    ProposalTicket bound_before_reset = neural_before_reset.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(bound_before_reset, reset_draft));
     const uint64_t gen_before_reset = sess.request_generation();
     sess.reset_with_prefix(prompt, /*assistant_kv_restored=*/true);
     CHECK(sess.request_generation() > gen_before_reset);
     const uint64_t neural_rounds_before = sess.neural_state().neural_rounds;
-    CHECK(!sess.record_neural_verification(neural_before_reset.ticket, std::vector<int32_t>{1, 2, 3}, 2, 703));
+    CHECK(!sess.record_neural_verification(bound_before_reset, reset_draft, 2, 703));
     CHECK(sess.neural_state().neural_rounds == neural_rounds_before);
     CHECK(sess.target_pos() == prompt.size());
 
-    // D5. Stale neural ticket rejected after append_tokens advances target_pos:
+    // D5. Stale bound neural ticket rejected after append_tokens advances target_pos:
     const auto neural_before_append = sess.prepare_neural_proposal({32, 512, 8});
     CHECK(neural_before_append.status == NeuralPrepareStatus::Ready);
+    ProposalTicket bound_before_append = neural_before_append.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(bound_before_append, reset_draft));
     CHECK(sess.append_tokens(std::vector<int32_t>{444}, /*assistant_also_synced=*/true));
-    CHECK(!sess.record_neural_verification(neural_before_append.ticket, std::vector<int32_t>{1, 2, 3}, 2, 704));
+    CHECK(!sess.record_neural_verification(bound_before_append, reset_draft, 2, 704));
     CHECK(sess.neural_state().neural_rounds == neural_rounds_before);
 }
 
@@ -977,7 +990,9 @@ void test_cross_session_ticket_and_checkpoint_isolation() {
     const std::vector<int32_t> draft = {501, 502, 503, 504, 505, 506};
     ProposalTicket na_copy = na.ticket;
     CHECK(!sess_b.bind_neural_proposal_candidate(na_copy, draft));
-    CHECK(!sess_b.record_neural_verification(na.ticket, draft, 4, 507));
+    ProposalTicket na_bound = na.ticket;
+    CHECK(sess_a.bind_neural_proposal_candidate(na_bound, draft));
+    CHECK(!sess_b.record_neural_verification(na_bound, draft, 4, 507));
     CHECK(sess_b.neural_state().neural_rounds == 0);
     CHECK(sess_b.copy_stats().foreign_session_rejections == 5);
     // Session B's own neural ticket still succeeds!
@@ -1227,6 +1242,64 @@ void test_reentrant_callback_immutable_snapshot_and_guard() {
     CHECK(host.verify_arrays_match_history(full_seq));
 }
 
+// Mandatory neural candidate binding negative fixture:
+// Verifies that an unbound valid-ID neural completion (valid ProposalTicket issued by
+// prepare_neural_proposal, record_neural_verification called WITHOUT prior bind_neural_proposal_candidate)
+// is REJECTED fail-closed with zero state mutation, and exact element-by-element token-vector
+// verification + valid bound completion succeed cleanly.
+void test_unbound_neural_ticket_rejected_fail_closed() {
+    MuseCopySpecSession sess(enabled_cfg(/*ngram=*/4, /*min_match=*/3, /*max_draft=*/8));
+    const std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60, 70, 80};
+    sess.reset_with_prefix(prompt, /*assistant_kv_restored=*/true);
+
+    const auto plan = sess.prepare_neural_proposal({/*remaining_output=*/16, /*remaining_context=*/512, /*verifier_budget=*/8});
+    CHECK(plan.status == NeuralPrepareStatus::Ready);
+    CHECK(plan.ticket.valid());
+    CHECK(plan.ticket.candidate_digest == 0);
+    CHECK(plan.ticket.expected_candidate_len == 0);
+
+    const std::vector<int32_t> valid_draft = {101, 102, 103, 104};
+    const uint64_t payload_rej_before = sess.copy_stats().verification_payload_rejections;
+
+    // 1. Unbound valid-ID completion MUST fail closed with ZERO state mutation!
+    CHECK(!sess.record_neural_verification(plan.ticket, valid_draft, /*accepted=*/3, /*bonus=*/105));
+    CHECK(sess.copy_stats().verification_payload_rejections == payload_rej_before + 1);
+    CHECK(sess.neural_state().neural_rounds == 0);
+    CHECK(sess.target_pos() == prompt.size());
+    CHECK(sess.assistant_kv_pos() == prompt.size());
+    CHECK(sess.active_proposal() == plan.ticket);
+
+    // 2. Forging a non-zero digest on an unbound ticket (while session has no bound token vector) MUST fail closed!
+    ProposalTicket forged_bound = plan.ticket;
+    forged_bound.expected_candidate_len = valid_draft.size();
+    forged_bound.candidate_digest = compute_token_span_digest(valid_draft);
+    CHECK(!sess.record_neural_verification(forged_bound, valid_draft, /*accepted=*/3, /*bonus=*/105));
+    CHECK(sess.neural_state().neural_rounds == 0);
+    CHECK(sess.target_pos() == prompt.size());
+    CHECK(sess.active_proposal() == plan.ticket);
+
+    // 3. Explicit binding succeeds; exact token-vector mismatch rejected; exact bound completion succeeds!
+    ProposalTicket bound_ticket = plan.ticket;
+    CHECK(sess.bind_neural_proposal_candidate(bound_ticket, valid_draft));
+    CHECK(bound_ticket.candidate_digest == compute_token_span_digest(valid_draft));
+    CHECK(bound_ticket.expected_candidate_len == valid_draft.size());
+
+    // Old unbound ticket still rejected after binding:
+    CHECK(!sess.record_neural_verification(plan.ticket, valid_draft, /*accepted=*/3, /*bonus=*/105));
+    // Mutated token vector (same length, valid IDs, single element changed) rejected:
+    const std::vector<int32_t> wrong_draft = {101, 102, 999, 104};
+    CHECK(!sess.record_neural_verification(bound_ticket, wrong_draft, /*accepted=*/3, /*bonus=*/105));
+    CHECK(sess.neural_state().neural_rounds == 0);
+    CHECK(sess.target_pos() == prompt.size());
+
+    // Exact bound ticket + exact token vector commits cleanly:
+    CHECK(sess.record_neural_verification(bound_ticket, valid_draft, /*accepted=*/3, /*bonus=*/105));
+    CHECK(sess.neural_state().neural_rounds == 1);
+    CHECK(sess.neural_state().neural_accepted == 3);
+    CHECK(sess.target_pos() == prompt.size() + 4);
+    CHECK(sess.assistant_synced());
+}
+
 // Multi-thread TSan isolation test: 6 concurrent independent request-local sessions prove ZERO
 // shared global state or cross-request corpus leakage, including concurrent poison/checkpoint restore!
 void test_request_local_multi_thread_isolation() {
@@ -1285,6 +1358,7 @@ int main() {
     test_stateful_host_replay_poison_checkpoint_and_stale_tickets();
     test_cross_session_ticket_and_checkpoint_isolation();
     test_payload_digest_budget_max_rows_and_eos_bonus_enforcement();
+    test_unbound_neural_ticket_rejected_fail_closed();
     test_reentrant_callback_immutable_snapshot_and_guard();
     test_request_local_multi_thread_isolation();
 
