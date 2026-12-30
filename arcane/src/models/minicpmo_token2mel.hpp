@@ -1,5 +1,5 @@
 #pragma once
-// models/minicpmo_token2mel.hpp — Wave-75M5B2: MiniCPM-o 5.5 speech tokens -> 80-bin mel (streaming, FP32).
+// models/minicpmo_token2mel.hpp — Wave-75M5E: MiniCPM-o 5.5 speech tokens -> 80-bin mel (streaming, FP32 state).
 //
 // Clean-room. The math follows the O5 path of llama.cpp-omni tools/omni/token2wav (commit 0f7114f0). One window:
 //   tokens -> input_embedding -> upsample Conformer (6 layers at token rate, 2x upsample, 4 layers at mel rate)
@@ -19,8 +19,9 @@
 //     history is full (r = P + 100) every window reads the same columns.
 //
 // The part before B70_MINICPMO_CPU_ONLY needs the C++ standard library only. This header reads no process environment.
-// Every kernel requests 128 GRFs and SIMD16. No kernel uses SLM or an explicit barrier; the 512-wide norms use work-group
-// reductions (sycl::reduce_over_group).
+// Every kernel requests 128 GRFs. Matrix products and the DiT attention are ESIMD kernels on XMX that carry FP32 values as
+// pairs of FP16 (three passes); those that split a sum over threads join it through SLM and one barrier. All others are
+// SIMD16, and the 512-wide norms use work-group reductions (sycl::reduce_over_group).
 
 #include <algorithm>
 #include <array>
@@ -163,6 +164,9 @@ inline std::vector<float> timestep_embedding(const std::vector<float>& t_span, i
 #ifndef B70_MINICPMO_CPU_ONLY
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 
@@ -172,6 +176,9 @@ namespace b70::minicpmo_token2mel {
 namespace detail {
 
 namespace sx = sycl::ext::oneapi::experimental;
+namespace es = sycl::ext::intel::esimd;
+namespace esx = sycl::ext::intel::experimental::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
 
 inline constexpr int DIM = 512;         // hidden width of the Conformer and the DiT
 inline constexpr int FF = 2048;
@@ -184,13 +191,17 @@ inline constexpr float ATTENTION_SCALE = 0.125f;  // 1 / sqrt(64)
     throw std::runtime_error("MiniCPM-o token2mel: " + message);
 }
 
+// On the bit pattern, because fp-model=fast lets the compiler fold std::isfinite to true.
+inline bool finite(float v) { return (sycl::bit_cast<uint32_t>(v) & 0x7F800000u) != 0x7F800000u; }
+
 inline size_t checked_mul(size_t a, size_t b) {
     if (b && a > std::numeric_limits<size_t>::max() / b) fail("extent overflow");
     return a * b;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Kernels. Array members of private memory are only indexed by compile-time constants, so they stay in registers.
+// Kernels. SPMD unless marked ESIMD. In the SPMD ones, array members of private memory are only
+// indexed by compile-time constants, so they stay in registers.
 // ---------------------------------------------------------------------------------------------------------------------
 
 struct KernelProps {
@@ -230,108 +241,233 @@ template <int N, class F>
 inline sycl::nd_range<1> flat_range(size_t count) { return sycl::nd_range<1>((count + 255) / 256 * 256, 256); }
 inline size_t tiles(int count, int tile) { return size_t((count + tile - 1) / tile); }
 
-// y[r][o] = dot(x[r], w[o]) + b[o]. A sub-group owns GEMM_RM rows x GEMM_RN outputs and keeps every sum in registers, so
-// the column loop needs neither SLM nor barriers. The GEMM_SGS sub-groups of a work-group share their rows and take
-// neighbouring outputs; they never synchronize. Every width in this model is a multiple of 64.
-inline constexpr int GEMM_RM = 8, GEMM_RN = 4, GEMM_SGS = 4;
-inline constexpr int GEMM_WG = GEMM_SGS * SG, GEMM_WG_OUTPUTS = GEMM_SGS * GEMM_RN;
-inline constexpr int GEMM_PER_LANE = GEMM_RM * GEMM_RN / SG;  // results that one lane finishes and stores
-static_assert(GEMM_RM > 0 && GEMM_RN > 0 && GEMM_RM * GEMM_RN % SG == 0);
+// ---- matrix products: ESIMD, three XMX passes per tile ----------------------------------------------------------------
+//
+//   x w^T = x_hi w_hi + (x_hi w_lo + x_lo w_hi) / 2048,  hi = half(f), lo = half((f - hi) * 2048)
+//
+// The scale keeps the residuals out of the FP16 subnormal range. The dropped x_lo w_lo term is about 2^-22 relative, so
+// the result has FP32 quality. An input beyond 65504 becomes inf and fails the finite check on the mel output; the
+// largest activation seen in the oracle turn is 43. BlockPlan packs the weights.
 
-inline sycl::nd_range<2> gemm_range(int rows, int outputs, int matrices = 1) {
-    return {{tiles(rows, GEMM_RM), size_t(matrices) * tiles(outputs, GEMM_WG_OUTPUTS) * GEMM_WG}, {1, size_t(GEMM_WG)}};
+using hf = sycl::half;
+
+inline constexpr float LO_SCALE = 2048.0f;
+inline constexpr int XMX_ROWS = 8, XMX_COLUMNS = 16;      // one DPAS tile: 8 rows x 16 outputs, 16 input columns deep
+inline constexpr int GEMM_MT = 2;                         // row tiles per thread; they share each weight load
+inline constexpr int GEMM_ROWS = GEMM_MT * XMX_ROWS;
+inline constexpr int WEIGHT_TILE = 2 * XMX_COLUMNS * XMX_COLUMNS;  // [256 hi | 256 lo] halfs, (k / 2) * 32 + n * 2 + k % 2
+inline constexpr int CONV_TAPS = 3, CONV_PAD = CONV_TAPS - 1;
+inline constexpr es::properties ALIGN64{es::alignment<64>};
+
+struct EsimdProps {
+    auto get(sx::properties_tag) const {
+        return sx::properties{sycl::ext::intel::experimental::grf_size<128>, sx::sub_group_size<1>};
+    }
+};
+
+using Tile = es::simd<float, XMX_ROWS * XMX_COLUMNS>;
+
+// The two rows in front of a causal convolution: row r of a batch is at rows + r * row_pitch.
+struct ConvTail {
+    const float* rows;
+    size_t batch, row_pitch;
+};
+
+// 16 columns of 8 input rows from row y. HEAD > 0: the first HEAD rows are the last HEAD tail rows, and the others start
+// at x row 0. Rows past the end of x read as zero.
+template <int HEAD>
+ESIMD_INLINE Tile load_rows(const float* x, const float* tail, size_t tail_pitch, int rows, int columns, int k,
+                            int y) SYCL_ESIMD_FUNCTION {
+    const unsigned pitch = unsigned(columns) * sizeof(float) - 1;
+    if constexpr (HEAD == 0) {
+        return esx::lsc_load_2d<float, 16, 8>(x, pitch, rows - 1, pitch, k, y);
+    } else {
+        Tile a;
+#pragma unroll
+        for (int r = 0; r < HEAD; ++r)
+            a.template select<16, 1>(r * 16) =
+                es::block_load<float, 16>(tail + size_t(CONV_PAD - HEAD + r) * tail_pitch + k, ALIGN64);
+        a.template select<(8 - HEAD) * 16, 1>(HEAD * 16) =
+            esx::lsc_load_2d<float, 16, 8 - HEAD>(x, pitch, rows - 1, pitch, k, 0);
+        return a;
+    }
 }
 
-// value[i] = dot(x[r0 + n / GEMM_RN], w[o0 + n % GEMM_RN]), n = i * SG + lane.
-[[clang::always_inline]] inline void gemm_tile(const sycl::sub_group& sg, int lane, const float* x, const float* w,
-                                               int rows, int columns, int outputs, int r0, int o0,
-                                               float (&value)[GEMM_PER_LANE]) {
-    // Rows and outputs past the end repeat the last one; the caller does not store their results.
-    const float *xr[GEMM_RM], *wr[GEMM_RN];
-    unroll<GEMM_RM>([&](auto i) { xr[i] = x + size_t(sycl::min(r0 + int(i), rows - 1)) * size_t(columns); });
-    unroll<GEMM_RN>([&](auto j) { wr[j] = w + size_t(sycl::min(o0 + int(j), outputs - 1)) * size_t(columns); });
-    float acc[GEMM_RM * GEMM_RN];
-    unroll<GEMM_RM * GEMM_RN>([&](auto n) { acc[n] = 0.0f; });
-    for (int k = 0; k < columns; k += 64) {
-        sycl::vec<float, 4> xv[GEMM_RM], wv[GEMM_RN];
-        unroll<GEMM_RM>([&](auto i) { xv[i] = load64(sg, xr[i] + k); });
-        unroll<GEMM_RN>([&](auto j) { wv[j] = load64(sg, wr[j] + k); });
-        unroll<GEMM_RM>([&](auto i) {
-            unroll<GEMM_RN>([&](auto j) {
-                unroll<4>([&](auto c) {
-                    acc[int(i) * GEMM_RN + int(j)] =
-                        sycl::fma(xv[i][int(c)], wv[j][int(c)], acc[int(i) * GEMM_RN + int(j)]);
-                });
-            });
-        });
+ESIMD_INLINE void split_tile(Tile f, es::simd<hf, 128>& hi, es::simd<hf, 128>& lo) SYCL_ESIMD_FUNCTION {
+    hi = es::convert<hf>(f);
+    const Tile rest = (f - es::convert<float>(hi)) * LO_SCALE;
+    lo = es::convert<hf>(rest);
+}
+
+// sum[i] = the product of input rows y + 8 i .. y + 8 i + 7 and `blocks` weight tiles from w, whose first input column is
+// k0. HEAD > 0 puts tail rows in front (y is then -HEAD); only row tile 0 can reach them.
+template <int HEAD>
+ESIMD_INLINE void accumulate(const hf* w, const float* x, const float* tail, size_t tail_pitch, int rows, int columns,
+                             int k0, int blocks, int y, Tile (&sum)[GEMM_MT]) SYCL_ESIMD_FUNCTION {
+    Tile acc_hi[GEMM_MT], acc_lo[GEMM_MT];
+#pragma unroll
+    for (int i = 0; i < GEMM_MT; ++i) {
+        acc_hi[i] = 0.0f;
+        acc_lo[i] = 0.0f;
     }
-    unroll<GEMM_PER_LANE>([&](auto i) {
-        value[i] = 0.0f;
-        unroll<SG>([&](auto l) {
-            const float total = sg_sum(sg, acc[int(i) * SG + int(l)]);
-            if (lane == int(l)) value[i] = total;
-        });
-    });
+    for (int block = 0; block < blocks; ++block) {
+        const int k = k0 + block * XMX_COLUMNS;
+        es::simd<hf, 128> x_hi[GEMM_MT], x_lo[GEMM_MT];
+        split_tile(load_rows<HEAD>(x, tail, tail_pitch, rows, columns, k, y), x_hi[0], x_lo[0]);
+#pragma unroll
+        for (int i = 1; i < GEMM_MT; ++i)
+            split_tile(load_rows<0>(x, nullptr, 0, rows, columns, k, y + i * XMX_ROWS), x_hi[i], x_lo[i]);
+        const es::simd<hf, 256> w_hi = es::block_load<hf, 256>(w + block * WEIGHT_TILE, ALIGN64);
+        const es::simd<hf, 256> w_lo = es::block_load<hf, 256>(w + block * WEIGHT_TILE + 256, ALIGN64);
+#pragma unroll
+        for (int i = 0; i < GEMM_MT; ++i) {
+            acc_hi[i] = xmx::dpas<8, 8, float>(acc_hi[i], w_hi, x_hi[i]);
+            acc_lo[i] = xmx::dpas<8, 8, float>(acc_lo[i], w_hi, x_lo[i]);
+            acc_lo[i] = xmx::dpas<8, 8, float>(acc_lo[i], w_lo, x_hi[i]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < GEMM_MT; ++i) sum[i] = acc_hi[i] + acc_lo[i] * (1.0f / LO_SCALE);
 }
 
 // What happens to v = x w^T + b: y = f(v), y += v, or y += v * gate with one gate per output. y never aliases x.
 enum class GemmEpi { None, Silu, GeluTanh, LeakyRelu, Add, AddGated };
 
-[[clang::always_inline]] inline float leaky_relu(float v) { return sycl::fmax(v, 0.0f) + 0.01f * sycl::fmin(v, 0.0f); }
+// 1 / (1 + exp(-v)). Below v = -80 the result is constant at about 1e-35 instead of running into inf.
+ESIMD_INLINE es::simd<float, 16> logistic(es::simd<float, 16> v) SYCL_ESIMD_FUNCTION {
+    const es::simd<float, 16> exponent = es::min<float>(-v, 80.0f);
+    const es::simd<float, 16> denominator = es::exp(exponent) + 1.0f;
+    return 1.0f / denominator;
+}
 
+// Applies the epilogue to the tile at (row, output) and writes it. The 2D messages read rows past the end as zero and drop
+// them on the write; every matrix has a multiple of 16 outputs, so no column is past the end.
 template <GemmEpi Epi>
-struct Gemm : KernelProps {
-    const float *x, *w, *b, *gate;
+ESIMD_INLINE void store_tile(Tile v, const float* b, const float* gate, float* y, int rows, int outputs, int output,
+                             int row) SYCL_ESIMD_FUNCTION {
+    const unsigned pitch = unsigned(outputs) * sizeof(float) - 1;
+    if (b) {
+        const es::simd<float, 16> bias = es::block_load<float, 16>(b + output, ALIGN64);
+#pragma unroll
+        for (int r = 0; r < XMX_ROWS; ++r) v.template select<16, 1>(r * 16) += bias;
+    }
+    if constexpr (Epi == GemmEpi::AddGated) {
+        const es::simd<float, 16> g = es::block_load<float, 16>(gate + output, ALIGN64);
+#pragma unroll
+        for (int r = 0; r < XMX_ROWS; ++r) v.template select<16, 1>(r * 16) *= g;
+    }
+    if constexpr (Epi == GemmEpi::Add || Epi == GemmEpi::AddGated) {
+        v += esx::lsc_load_2d<float, 16, 8>(y, pitch, rows - 1, pitch, output, row);
+    } else if constexpr (Epi == GemmEpi::LeakyRelu) {
+        const Tile negative = es::min<float>(v, 0.0f);
+        v = es::max<float>(v, 0.0f) + negative * 0.01f;
+    } else if constexpr (Epi == GemmEpi::Silu || Epi == GemmEpi::GeluTanh) {
+#pragma unroll
+        for (int r = 0; r < XMX_ROWS; ++r) {
+            const es::simd<float, 16> u = v.template select<16, 1>(r * 16).read();
+            es::simd<float, 16> s = u;
+            // 0.5 (1 + tanh z) = logistic(2 z), z = sqrt(2 / pi) (u + 0.044715 u^3)
+            if constexpr (Epi == GemmEpi::GeluTanh)
+                s = u * (u * u * 0.044715f + 1.0f) * (2.0f * 0.79788456080286535588f);
+            v.template select<16, 1>(r * 16) = u * logistic(s);
+        }
+    }
+    esx::lsc_store_2d<float, 16, 8>(y, pitch, rows - 1, pitch, output, row, v);
+}
+
+// Thread s of a work-group holds part s of a K split. Thread 0 adds the parts in ascending order and writes the tiles.
+template <int KS, GemmEpi Epi>
+ESIMD_INLINE void reduce_store(Tile (&sum)[GEMM_MT], int s, const float* b, const float* gate, float* y, int rows,
+                               int outputs, int output, int row) SYCL_ESIMD_FUNCTION {
+    constexpr uint32_t bytes = XMX_ROWS * XMX_COLUMNS * sizeof(float);
+    if constexpr (KS > 1) {
+#pragma unroll
+        for (int i = 0; i < GEMM_MT; ++i)
+            es::slm_block_store<float, 128>(uint32_t(s * GEMM_MT + i) * bytes, sum[i], ALIGN64);
+        es::barrier();
+        if (s != 0) return;
+#pragma unroll
+        for (int i = 0; i < GEMM_MT; ++i)
+#pragma unroll
+            for (int part = 1; part < KS; ++part)
+                sum[i] += es::slm_block_load<float, 128>(uint32_t(part * GEMM_MT + i) * bytes, ALIGN64);
+    }
+#pragma unroll
+    for (int i = 0; i < GEMM_MT; ++i)
+        store_tile<Epi>(sum[i], b, gate, y, rows, outputs, output, row + i * XMX_ROWS);
+}
+
+// y[r][o] = epilogue(dot(x[r], w[o]) + b[o]). One thread owns 16 rows x 16 outputs; KS threads split the columns.
+template <GemmEpi Epi, int KS>
+struct Gemm : EsimdProps {
+    const float* x;
+    const hf* w;
+    const float *b, *gate;
     float* y;
     int rows, columns, outputs;
-    void operator()(sycl::nd_item<2> it) const {
-        const auto sg = it.get_sub_group();
-        const int lane = int(sg.get_local_linear_id());
-        const int r0 = int(it.get_group(0)) * GEMM_RM;
-        const int o0 = int(it.get_group(1)) * GEMM_WG_OUTPUTS + int(sg.get_group_linear_id()) * GEMM_RN;
-        float value[GEMM_PER_LANE];
-        gemm_tile(sg, lane, x, w, rows, columns, outputs, r0, o0, value);
-        unroll<GEMM_PER_LANE>([&](auto i) {
-            const int n = int(i) * SG + lane;
-            store(r0 + n / GEMM_RN, o0 + n % GEMM_RN, value[i]);
-        });
+    static sycl::nd_range<2> range(int rows, int outputs) {
+        return {{size_t(outputs / XMX_COLUMNS), tiles(rows, GEMM_ROWS) * KS}, {1, size_t(KS)}};
     }
-    [[clang::always_inline]] void store(int row, int output, float v) const {
-        if (row >= rows || output >= outputs) return;
-        if (b) v += b[output];
-        float& out = y[size_t(row) * size_t(outputs) + size_t(output)];
-        if constexpr (Epi == GemmEpi::None) out = v;
-        else if constexpr (Epi == GemmEpi::Silu) out = v / (1.0f + sycl::exp(-v));
-        else if constexpr (Epi == GemmEpi::GeluTanh)
-            out = 0.5f * v * (1.0f + sycl::tanh(0.79788456080286535588f * v * (1.0f + 0.044715f * v * v)));
-        else if constexpr (Epi == GemmEpi::LeakyRelu) out = leaky_relu(v);
-        else if constexpr (Epi == GemmEpi::Add) out += v;
-        else out += v * gate[output];
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        if constexpr (KS > 1) es::slm_init<KS * GEMM_MT * XMX_ROWS * XMX_COLUMNS * sizeof(float)>();
+        const int o = int(it.get_global_id(0)), row = int(it.get_group(1)) * GEMM_ROWS, s = int(it.get_local_id(1));
+        const int blocks = columns / XMX_COLUMNS / KS, first = s * blocks;
+        const hf* part = w + (size_t(o) * size_t(columns / XMX_COLUMNS) + size_t(first)) * WEIGHT_TILE;
+        Tile sum[GEMM_MT];
+        accumulate<0>(part, x, nullptr, 0, rows, columns, first * XMX_COLUMNS, blocks, row, sum);
+        reduce_store<KS, Epi>(sum, s, b, gate, y, rows, outputs, o * XMX_COLUMNS, row);
     }
 };
 
 // The Q, K and V projections of one input, DIM x DIM each, in one launch. A work-group belongs to one of the three.
-struct FusedQkvGemm : KernelProps {
-    const float *x, *wq, *wk, *wv, *bq, *bk, *bv;
+struct FusedQkvGemm : EsimdProps {
+    const float* x;
+    const hf *wq, *wk, *wv;
+    const float *bq, *bk, *bv;
     float *yq, *yk, *yv;
     int rows;
-    void operator()(sycl::nd_item<2> it) const {
-        static_assert(DIM % GEMM_WG_OUTPUTS == 0);
-        constexpr int per_matrix = DIM / GEMM_WG_OUTPUTS;
-        const auto sg = it.get_sub_group();
-        const int lane = int(sg.get_local_linear_id());
-        const int group = int(it.get_group(1)), which = group / per_matrix;
-        const int r0 = int(it.get_group(0)) * GEMM_RM;
-        const int o0 = group % per_matrix * GEMM_WG_OUTPUTS + int(sg.get_group_linear_id()) * GEMM_RN;
-        const float* w = which == 0 ? wq : which == 1 ? wk : wv;
+    static constexpr int per_matrix = DIM / XMX_COLUMNS;
+    static sycl::nd_range<2> range(int rows) { return {{size_t(3 * per_matrix), tiles(rows, GEMM_ROWS)}, {1, 1}}; }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int group = int(it.get_group(0)), which = group / per_matrix, o = group % per_matrix;
+        const int row = int(it.get_group(1)) * GEMM_ROWS;
+        const hf* w = which == 0 ? wq : which == 1 ? wk : wv;
         const float* b = which == 0 ? bq : which == 1 ? bk : bv;
         float* y = which == 0 ? yq : which == 1 ? yk : yv;
-        float value[GEMM_PER_LANE];
-        gemm_tile(sg, lane, x, w, rows, DIM, DIM, r0, o0, value);
-        unroll<GEMM_PER_LANE>([&](auto i) {
-            const int n = int(i) * SG + lane, row = r0 + n / GEMM_RN, output = o0 + n % GEMM_RN;
-            if (row < rows) y[size_t(row) * DIM + size_t(output)] = b ? value[i] + b[output] : value[i];
-        });
+        Tile sum[GEMM_MT];
+        accumulate<0>(w + size_t(o) * per_matrix * WEIGHT_TILE, x, nullptr, 0, rows, DIM, 0, per_matrix, row, sum);
+        reduce_store<1, GemmEpi::None>(sum, 0, b, nullptr, y, rows, DIM, o * XMX_COLUMNS, row);
+    }
+};
+
+// Causal 3-tap convolution of x[2][T][DIM] with two tail rows in front of each batch, one tap per thread and no gathered
+// copy. The weights are packed tap-major: input column = tap * DIM + channel.
+template <GemmEpi Epi>
+struct Conv3Gemm : EsimdProps {
+    const float* x;
+    ConvTail tail;
+    const hf* w;
+    const float *b, *gate;
+    float* y;
+    int T;
+    static sycl::nd_range<2> range(int batches, int T) {
+        return {{size_t(DIM / XMX_COLUMNS), size_t(batches) * tiles(T, GEMM_ROWS) * CONV_TAPS}, {1, size_t(CONV_TAPS)}};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        es::slm_init<CONV_TAPS * GEMM_MT * XMX_ROWS * XMX_COLUMNS * sizeof(float)>();
+        constexpr int blocks = DIM / XMX_COLUMNS;
+        const int o = int(it.get_global_id(0)), group = int(it.get_group(1)), tap = int(it.get_local_id(1));
+        const int per_batch = (T + GEMM_ROWS - 1) / GEMM_ROWS, batch = group / per_batch;
+        const int row = group % per_batch * GEMM_ROWS;
+        const int source = row + tap - CONV_PAD;  // -2 or -1 for row 0 only; the second row tile starts at 6 or later
+        const hf* part = w + size_t(o * CONV_TAPS + tap) * blocks * WEIGHT_TILE;
+        const size_t offset = size_t(batch) * size_t(T) * DIM;
+        const float *xb = x + offset, *tb = tail.rows + size_t(batch) * tail.batch;
+        Tile sum[GEMM_MT];
+        if (source >= 0) accumulate<0>(part, xb, tb, tail.row_pitch, T, DIM, 0, blocks, source, sum);
+        else if (source == -1) accumulate<1>(part, xb, tb, tail.row_pitch, T, DIM, 0, blocks, source, sum);
+        else accumulate<2>(part, xb, tb, tail.row_pitch, T, DIM, 0, blocks, source, sum);
+        reduce_store<CONV_TAPS, Epi>(sum, tap, b, gate, y + offset, T, DIM, o * XMX_COLUMNS, row);
     }
 };
 
@@ -372,23 +508,58 @@ struct LayerNorm : KernelProps {
     }
 };
 
+// Where the last two rows of each batch also go, for the next window's convolution.
+struct TailSink {
+    float* rows;
+    size_t batch, row_pitch;
+    int T;
+    [[clang::always_inline]] void store(size_t row, size_t column, const sycl::vec<float, 4>& v) const {
+        const int b = int(row) / T, r = int(row) % T - (T - CONV_PAD);
+        if (r >= 0) store_float4(v, rows + size_t(b) * batch + size_t(r) * row_pitch + column);
+    }
+};
+
+// y = mish(norm(x) * weight + bias). SaveTail also stores the last two rows of each batch in tail.
+template <bool SaveTail>
+struct FusedLayerNormMish : KernelProps {
+    const float *x, *weight, *bias;
+    float* y;
+    float eps;
+    TailSink tail;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t row = it.get_group(0), c = it.get_local_id(0) * 4, i = row * size_t(DIM) + c;
+        const sycl::vec<float, 4> n = normalize_row(it, load_float4(x + i), eps);
+        sycl::vec<float, 4> v = n * load_float4(weight + c) + load_float4(bias + c);
+        unroll<4>([&](auto j) {
+            const float u = v[int(j)];
+            const float softplus = sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)));
+            v[int(j)] = u * sycl::tanh(softplus);
+        });
+        store_float4(v, y + i);
+        if constexpr (SaveTail) tail.store(row, c, v);
+    }
+};
+
 // y = n * (1 + scale) + shift, n = norm(x) without weights. All rows of a DiT step share one modulation vector.
+// SaveTail also stores the last two rows of each batch in tail.
+template <bool SaveTail>
 struct AdaNorm : KernelProps {
     const float *x, *shift, *scale;
     float* y;
     float eps;
+    TailSink tail;
     void operator()(sycl::nd_item<1> it) const {
-        const size_t c = it.get_local_id(0) * 4, i = it.get_group(0) * size_t(DIM) + c;
+        const size_t row = it.get_group(0), c = it.get_local_id(0) * 4, i = row * size_t(DIM) + c;
         const sycl::vec<float, 4> n = normalize_row(it, load_float4(x + i), eps);
-        store_float4(n + n * load_float4(scale + c) + load_float4(shift + c), y + i);
+        const sycl::vec<float, 4> v = n + n * load_float4(scale + c) + load_float4(shift + c);
+        store_float4(v, y + i);
+        if constexpr (SaveTail) tail.store(row, c, v);
     }
 };
 
-// Head h of row (b, t) goes to out + b * out_batch + h * out_head + t * out_row, with an optional 64-wide LayerNorm.
-// It may work in place: a sub-group reads its 64 values before it writes them.
-template <bool Norm>
+// Head h of row (b, t) goes to out + b * out_batch + h * out_head + t * out_row.
 struct SplitHeads : KernelProps {
-    const float *x, *weight, *bias;
+    const float* x;
     float* out;
     size_t out_batch, out_head, out_row;
     int T;
@@ -397,22 +568,8 @@ struct SplitHeads : KernelProps {
         const int lane = int(sg.get_local_linear_id());
         const size_t b = it.get_group(0), t = it.get_group(1), h = it.get_group(2);
         const sycl::vec<float, 4> v = load64(sg, x + (b * size_t(T) + t) * DIM + h * HEAD_DIM);
-        float mean = 0.0f, scale = 1.0f;
-        if constexpr (Norm) {
-            mean = sg_sum(sg, v[0] + v[1] + v[2] + v[3]) / float(HEAD_DIM);
-            float squares = 0.0f;
-            unroll<4>([&](auto j) {
-                const float centered = v[int(j)] - mean;
-                squares = sycl::fma(centered, centered, squares);
-            });
-            scale = 1.0f / sycl::sqrt(sg_sum(sg, squares) / float(HEAD_DIM) + 1.0e-5f);
-        }
         float* row = out + b * out_batch + h * out_head + t * out_row;
-        unroll<4>([&](auto j) {
-            const int c = int(j) * SG + lane;
-            if constexpr (Norm) row[c] = (v[int(j)] - mean) * scale * weight[c] + bias[c];
-            else row[c] = v[int(j)];
-        });
+        unroll<4>([&](auto j) { row[int(j) * SG + lane] = v[int(j)]; });
     }
 };
 
@@ -421,6 +578,40 @@ struct KvView {
     float* rows;
     size_t batch, head;
     int count;
+};
+
+// One launch per DiT block: q = norm(q) in place, K rows = norm(k), V rows = v. A sub-group owns one (batch, row, head);
+// it reads its 64 values of q before it writes them. The new rows are the first T of each kv plane.
+struct FusedSplitNormQkv : KernelProps {
+    float* q;
+    const float *k, *v, *q_weight, *q_bias, *k_weight, *k_bias;
+    KvView kv;
+    int T;
+    [[clang::always_inline]] static void normalize(const sycl::sub_group& sg, int lane, const float* x,
+                                                   const float* weight, const float* bias, float* out) {
+        const sycl::vec<float, 4> value = load64(sg, x), w = load64(sg, weight), b = load64(sg, bias);
+        const float mean = sg_sum(sg, value[0] + value[1] + value[2] + value[3]) / float(HEAD_DIM);
+        float squares = 0.0f;
+        unroll<4>([&](auto j) {
+            const float centered = value[int(j)] - mean;
+            squares = sycl::fma(centered, centered, squares);
+        });
+        const float scale = 1.0f / sycl::sqrt(sg_sum(sg, squares) / float(HEAD_DIM) + 1.0e-5f);
+        unroll<4>([&](auto j) {
+            out[int(j) * SG + lane] = (value[int(j)] - mean) * scale * w[int(j)] + b[int(j)];
+        });
+    }
+    void operator()(sycl::nd_item<3> it) const {
+        const auto sg = it.get_sub_group();
+        const int lane = int(sg.get_local_linear_id());
+        const size_t b = it.get_group(0), t = it.get_group(1), h = it.get_group(2);
+        const size_t offset = (b * size_t(T) + t) * DIM + h * HEAD_DIM;
+        float* row = kv.rows + b * kv.batch + h * kv.head + t * KV;
+        normalize(sg, lane, q + offset, q_weight, q_bias, q + offset);
+        normalize(sg, lane, k + offset, k_weight, k_bias, row);
+        const sycl::vec<float, 4> value = load64(sg, v + offset);
+        unroll<4>([&](auto j) { row[HEAD_DIM + int(j) * SG + lane] = value[int(j)]; });
+    }
 };
 
 // score[b, h][t][k] = (q K_k + ...) / 8. RelPos adds the Transformer-XL terms: ((q + u) K_k + (q + v) P_(qpos - k)) / 8,
@@ -520,18 +711,164 @@ struct Context : KernelProps {
     }
 };
 
-enum class Activation { mish };  // the others are GemmEpi; a norm sits between conv1 and this one
-template <Activation A>
-struct Activate : KernelProps {
-    float* x;
-    size_t count;
-    void operator()(sycl::nd_item<1> it) const {
-        static_assert(A == Activation::mish);
-        const size_t i = it.get_global_linear_id();
-        if (i >= count) return;
-        const float v = x[i];
-        const float softplus = sycl::fmax(v, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(v)));
-        x[i] = v * sycl::tanh(softplus);
+// ---- DiT attention: ESIMD, unmasked, no positions, split over the keys ------------------------------------------------
+//
+// FA_KS threads per 8-query tile each run an online softmax over their own key blocks and leave (sum p V, max, sum p);
+// SplitKReduce merges them in a fixed order. The products use the three passes of the matrix kernels.
+
+inline constexpr int FA_KS = 16, FA_BQ = XMX_ROWS, FA_BK = XMX_COLUMNS, FA_TILES = HEAD_DIM / 16;
+inline constexpr int FA_PART_O = FA_BQ * HEAD_DIM, FA_PART_MS = 2 * FA_BQ;  // floats per part: [channel / 16][row][16], [m | l]
+inline constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
+inline size_t fa_parts(int planes, int T) { return size_t(planes) * tiles(T, FA_BQ) * FA_KS; }
+
+// x == -inf on the bit pattern: icpx's default fp-model=fast may fold a float compare with infinity to false.
+template <int N>
+ESIMD_INLINE es::simd_mask<N> is_neg_inf(es::simd<float, N> x) SYCL_ESIMD_FUNCTION {
+    return es::simd<uint32_t, N>(x.template bit_cast_view<uint32_t>().read()) == 0xFF800000u;
+}
+
+template <int N>
+ESIMD_INLINE void split_fp16(es::simd<float, N> f, es::simd<hf, N>& hi, es::simd<hf, N>& lo) SYCL_ESIMD_FUNCTION {
+    f = es::min<float>(es::max<float>(f, -65504.0f), 65504.0f);
+    hi = es::convert<hf>(f);
+    lo = es::convert<hf>((f - es::convert<float>(hi)) * LO_SCALE);
+}
+
+// acc += A * B
+ESIMD_INLINE void mul_tile(Tile& acc, es::simd<hf, 256>& bh, es::simd<hf, 256>& bl, es::simd<hf, 128>& ah,
+                           es::simd<hf, 128>& al) SYCL_ESIMD_FUNCTION {
+    Tile cross = xmx::dpas<8, 8, float>(bl, ah);
+    cross = xmx::dpas<8, 8, float>(cross, bh, al);
+    acc += cross * (1.0f / LO_SCALE);
+    acc = xmx::dpas<8, 8, float>(acc, bh, ah);
+}
+
+// VNNI operand B of one 16-key x 16-channel tile, converted one register at a time to keep GRF pressure low.
+// Keys (KEY): [channel / 2][key][2]. Values: [key / 2][channel][2]. Rows past the last key read as zero.
+template <bool KEY>
+ESIMD_INLINE void load_kv_tile(const float* kv, int rows, int x, int y, es::simd<hf, 256>& hi,
+                               es::simd<hf, 256>& lo) SYCL_ESIMD_FUNCTION {
+    constexpr auto hint = es::cache_hint::cached;
+    constexpr unsigned pitch = KV * sizeof(float) - 1;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        Tile f = esx::lsc_load_2d<float, KEY ? 8 : 16, KEY ? 16 : 8, 1, KEY, false, hint, hint>(
+            kv, pitch, rows - 1, pitch, x + (KEY ? 8 * half : 0), y + (KEY ? 0 : 8 * half));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int offset = half * 128 + (j / 2) * 32 + j % 2;
+            es::simd<hf, 16> h, l;
+            split_fp16<16>(f.template select<16, 1>(j * 16).read(), h, l);
+            hi.template select<16, 2>(offset) = h;
+            lo.template select<16, 2>(offset) = l;
+        }
+    }
+}
+
+// One thread = one (batch, head) plane x 8 queries x one key split. The query tiles of a work-group share K/V in L1.
+// GRFs (64 B): Q 32 + O 32 live throughout, + scores or probabilities 8 + B tile 16 + raw 8 + cross 8 -> about 104.
+struct SplitKFA : EsimdProps {
+    const float* query;  // [batch][T][DIM]
+    KvView kv;
+    float *part_o, *part_ms;  // [plane][query tile][split]
+    int T;
+    static sycl::nd_range<2> range(int planes, int T) {
+        return {{size_t(planes) * FA_KS, tiles(T, FA_BQ)}, {1, tiles(T, FA_BQ)}};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int group = int(it.get_group(0)), qt = int(it.get_local_id(1)), query_tiles = (T + FA_BQ - 1) / FA_BQ;
+        const int plane = group / FA_KS, s = group % FA_KS, b = plane / kHeads, h = plane % kHeads;
+        const int keys = kv.count, blocks = (keys + FA_BK - 1) / FA_BK;
+        const int kb0 = s * blocks / FA_KS, kb1 = (s + 1) * blocks / FA_KS;
+        const float* qp = query + size_t(b) * size_t(T) * DIM;
+        const float* kvp = kv.rows + size_t(b) * kv.batch + size_t(h) * kv.head;
+        constexpr unsigned q_pitch = DIM * sizeof(float) - 1;
+        es::simd<hf, 128> qh[FA_TILES], ql[FA_TILES];
+        Tile acc[FA_TILES];
+#pragma unroll
+        for (int dt = 0; dt < FA_TILES; ++dt) {  // query rows past the end read as zero; SplitKReduce skips them
+            Tile f = esx::lsc_load_2d<float, 16, 8>(qp, q_pitch, T - 1, q_pitch, h * HEAD_DIM + 16 * dt, qt * FA_BQ);
+            split_fp16<128>(f, qh[dt], ql[dt]);
+            acc[dt] = 0.0f;
+        }
+        es::simd<float, 8> m = NEG_INF, l = 0.0f;
+        const es::simd<int, 16> column(0, 1);
+        for (int kb = kb0; kb < kb1; ++kb) {
+            const int k0 = kb * FA_BK;
+            Tile score = 0.0f;
+#pragma unroll
+            for (int dt = 0; dt < FA_TILES; ++dt) {
+                es::simd<hf, 256> bh, bl;
+                load_kv_tile<true>(kvp, keys, 16 * dt, k0, bh, bl);
+                mul_tile(score, bh, bl, qh[dt], ql[dt]);
+            }
+            const es::simd_mask<16> invalid = column >= keys - k0;  // only a partial last key block has any
+            es::simd<hf, 128> ph, pl;
+#pragma unroll
+            for (int r = 0; r < FA_BQ; ++r) {
+                es::simd<float, 16> v = score.template select<16, 1>(r * 16).read() * ATTENTION_SCALE;
+                v.merge(NEG_INF, invalid);
+                const float next = std::max<float>(m[r], es::hmax<float>(v));
+                es::simd<float, 1> old = m.template select<1, 1>(r).read(), alpha = es::exp(old - next);
+                alpha.merge(0.0f, is_neg_inf<1>(old));  // the first block has nothing to rescale
+                es::simd<float, 16> p = es::exp(v - next);
+                p.merge(0.0f, is_neg_inf<16>(v));
+                l[r] = l[r] * float(alpha[0]) + es::reduce<float>(p, std::plus<>{});
+                m[r] = next;
+#pragma unroll
+                for (int dt = 0; dt < FA_TILES; ++dt) acc[dt].template select<16, 1>(r * 16) *= float(alpha[0]);
+                es::simd<hf, 16> hi, lo;
+                split_fp16<16>(p, hi, lo);
+                ph.template select<16, 1>(r * 16) = hi;
+                pl.template select<16, 1>(r * 16) = lo;
+            }
+#pragma unroll
+            for (int dt = 0; dt < FA_TILES; ++dt) {
+                es::simd<hf, 256> bh, bl;
+                load_kv_tile<false>(kvp, keys, HEAD_DIM + 16 * dt, k0, bh, bl);
+                mul_tile(acc[dt], bh, bl, ph, pl);
+            }
+        }
+        const size_t part = (size_t(plane) * size_t(query_tiles) + size_t(qt)) * FA_KS + size_t(s);
+#pragma unroll
+        for (int i = 0; i < 2 * FA_TILES; ++i)  // a split without key blocks stores (0, -inf, 0)
+            es::block_store(part_o + part * FA_PART_O + i * 64, acc[i / 2].template select<64, 1>(i % 2 * 64).read());
+        es::block_store(part_ms + part * FA_PART_MS, m);
+        es::block_store(part_ms + part * FA_PART_MS + FA_BQ, l);
+    }
+};
+
+// One thread = one output row of one head: y[b][t][h * 64 ..]. The splits are always added in the order 0..FA_KS - 1.
+struct SplitKReduce : EsimdProps {
+    static_assert(FA_KS == 16);
+    const float *part_o, *part_ms;
+    float* y;
+    int T;
+    static sycl::nd_range<2> range(int planes, int T) {
+        return {{size_t(planes), tiles(T, FA_BQ) * FA_BQ}, {1, size_t(FA_BQ)}};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int plane = int(it.get_global_id(0)), t = int(it.get_global_id(1));
+        if (t >= T) return;
+        const int b = plane / kHeads, h = plane % kHeads, r = t % FA_BQ, query_tiles = (T + FA_BQ - 1) / FA_BQ;
+        const size_t part = (size_t(plane) * size_t(query_tiles) + size_t(t / FA_BQ)) * FA_KS;
+        const es::simd<uint32_t, 16> index(0, 1);
+        const es::simd<uint32_t, 16> offset = index * uint32_t(FA_PART_MS * sizeof(float));
+        const float* ms = part_ms + part * FA_PART_MS + r;
+        const es::simd<float, 16> m = es::gather<float, 16>(ms, offset);
+        es::simd<float, 16> l = es::gather<float, 16>(ms + FA_BQ, offset);
+        es::simd<float, 16> w = es::exp(m - es::hmax<float>(m));
+        w.merge(0.0f, is_neg_inf<16>(m));  // an empty split
+        l *= w;
+        const float total_l = es::reduce<float>(l, std::plus<>{});
+        w *= total_l > 0.0f ? (1.0f / total_l) : 0.0f;
+        es::simd<float, HEAD_DIM> sum = 0.0f;
+        const float* rows = part_o + part * FA_PART_O + r * 16;
+#pragma unroll
+        for (int i = 0; i < FA_KS * FA_TILES; ++i)
+            sum.template select<16, 1>(i % FA_TILES * 16) +=
+                es::block_load<float, 16>(rows + i * 128) * float(w[i / FA_TILES]);
+        es::block_store(y + (size_t(b) * size_t(T) + size_t(t)) * DIM + h * HEAD_DIM, sum);
     }
 };
 
@@ -691,7 +1028,8 @@ private:
 };
 
 struct Linear {
-    float *w = nullptr, *b = nullptr;
+    sycl::half* w = nullptr;  // packed, see BlockPlan::pack
+    float* b = nullptr;
     int columns = 0, outputs = 0;
 };
 struct Norm { float *w = nullptr, *b = nullptr; };
@@ -710,9 +1048,62 @@ struct DitBlock {
 // Collects tensors and scratch buffers, then places them in one allocation and uploads the tensors.
 class BlockPlan {
 public:
-    void scratch(float*& slot, size_t count) { reserve(slot, nullptr, count); }
+    void scratch(float*& slot, size_t count) { reserve(count).slot = &slot; }
 
     void tensor(const GGUFFile& file, const std::string& name, std::initializer_list<uint64_t> shape, float*& slot) {
+        find(file, name, shape).slot = &slot;
+    }
+    void linear(const GGUFFile& file, const std::string& name, int columns, int outputs, Linear& out, bool bias = true) {
+        packed(find(file, name + ".weight", {uint64_t(columns), uint64_t(outputs)}), columns, outputs, 1, out);
+        if (bias) tensor(file, name + ".bias", {uint64_t(outputs)}, out.b);
+    }
+    // The packed input column is channel * kernel + tap, the GGUF order that ConvGatherTail also writes, or with tap_major
+    // tap * DIM + channel, the order of Conv3Gemm.
+    void conv(const GGUFFile& file, const std::string& name, int kernel, Linear& out, bool tap_major = false) {
+        packed(find(file, name + ".weight", {uint64_t(kernel), uint64_t(DIM), uint64_t(DIM)}), kernel * DIM, DIM,
+               tap_major ? kernel : 1, out);
+        tensor(file, name + ".bias", {uint64_t(DIM)}, out.b);
+    }
+    void norm(const GGUFFile& file, const std::string& name, int width, Norm& out) {
+        tensor(file, name + ".weight", {uint64_t(width)}, out.w);
+        tensor(file, name + ".bias", {uint64_t(width)}, out.b);
+    }
+
+    void commit(sycl::queue& q, UsmBlock& block) {
+        block.allocate(q, cursor_);
+        std::vector<uint8_t> staging(size_t(8) << 20);
+        static_assert((size_t(8) << 20) % (WEIGHT_TILE * sizeof(hf)) == 0);
+        for (const Entry& e : entries_) {
+            uint8_t* target = block.data() + e.offset;
+            if (e.matrix) e.matrix->w = reinterpret_cast<hf*>(target);
+            else *e.slot = reinterpret_cast<float*>(target);
+            if (!e.source) continue;
+            for (size_t done = 0; done < e.bytes;) {
+                const size_t n = std::min(staging.size(), e.bytes - done);
+                if (e.matrix) pack(e, done, n, staging.data());
+                else std::memcpy(staging.data(), e.source + done, n);
+                q.memcpy(target + done, staging.data(), n);
+                q.wait_and_throw();
+                done += n;
+            }
+        }
+    }
+
+private:
+    // A plain tensor sets *slot. A weight matrix sets matrix->w and is packed on the way; its packed input column k is
+    // GGUF column k % (columns / groups) * groups + k / (columns / groups), so groups > 1 turns [channel][tap] around.
+    struct Entry {
+        float** slot = nullptr;
+        Linear* matrix = nullptr;
+        const uint8_t* source = nullptr;
+        size_t offset = 0, bytes = 0;
+        int groups = 1;
+    };
+    std::vector<Entry> entries_;
+    size_t cursor_ = 0;
+
+    // Checks a tensor and reserves its bytes. The caller sets the slot.
+    Entry& find(const GGUFFile& file, const std::string& name, std::initializer_list<uint64_t> shape) {
         const TensorInfo* t = file.find(name);
         if (!t) fail("missing tensor " + name);
         if (t->type != GGML_F32) fail("tensor is not F32: " + name);
@@ -725,54 +1116,55 @@ public:
         for (; d < 4; ++d)
             if (t->ne[d] != 1) fail("wrong shape for " + name);
         if (!t->host_ptr || t->nbytes != checked_mul(count, sizeof(float))) fail("wrong byte extent for " + name);
-        reserve(slot, t->host_ptr, count);
+        Entry& e = reserve(count);
+        e.source = t->host_ptr;
+        return e;
     }
-    void linear(const GGUFFile& file, const std::string& name, int columns, int outputs, Linear& out, bool bias = true) {
-        tensor(file, name + ".weight", {uint64_t(columns), uint64_t(outputs)}, out.w);
-        if (bias) tensor(file, name + ".bias", {uint64_t(outputs)}, out.b);
+
+    // The packed form has the size of the FP32 one.
+    static void packed(Entry& e, int columns, int outputs, int groups, Linear& out) {
+        if (columns % XMX_COLUMNS || outputs % XMX_COLUMNS) fail("matrix extents are not multiples of 16");
+        e.matrix = &out;
+        e.groups = groups;
         out.columns = columns;
         out.outputs = outputs;
     }
-    void conv(const GGUFFile& file, const std::string& name, int kernel, Linear& out) {
-        tensor(file, name + ".weight", {uint64_t(kernel), uint64_t(DIM), uint64_t(DIM)}, out.w);
-        tensor(file, name + ".bias", {uint64_t(DIM)}, out.b);
-        out.columns = kernel * DIM;
-        out.outputs = DIM;
-    }
-    void norm(const GGUFFile& file, const std::string& name, int width, Norm& out) {
-        tensor(file, name + ".weight", {uint64_t(width)}, out.w);
-        tensor(file, name + ".bias", {uint64_t(width)}, out.b);
-    }
 
-    void commit(sycl::queue& q, UsmBlock& block) {
-        block.allocate(q, cursor_);
-        std::vector<uint8_t> staging(size_t(8) << 20);
-        for (const Entry& e : entries_) {
-            uint8_t* target = block.data() + e.offset;
-            *e.slot = reinterpret_cast<float*>(target);
-            if (!e.source) continue;
-            for (size_t done = 0; done < e.bytes;) {
-                const size_t n = std::min(staging.size(), e.bytes - done);
-                std::memcpy(staging.data(), e.source + done, n);
-                q.memcpy(target + done, staging.data(), n);
-                q.wait_and_throw();
-                done += n;
-            }
+    // Packed bytes [first, first + count) of a GGUF [outputs][columns] matrix: [outputs / 16][columns / 16][WEIGHT_TILE].
+    static void pack(const Entry& e, size_t first, size_t count, uint8_t* out) {
+        constexpr size_t tile_bytes = WEIGHT_TILE * sizeof(hf);
+        const size_t columns = size_t(e.matrix->columns), deep = columns / XMX_COLUMNS;
+        const size_t groups = size_t(e.groups), width = columns / groups;
+        std::array<hf, WEIGHT_TILE> tile;
+        for (size_t done = 0; done < count; done += tile_bytes) {
+            const size_t index = (first + done) / tile_bytes, n0 = index / deep * XMX_COLUMNS;
+            const size_t k0 = index % deep * XMX_COLUMNS;
+            for (size_t n = 0; n < size_t(XMX_COLUMNS); ++n)
+                for (size_t k = 0; k < size_t(XMX_COLUMNS); ++k) {
+                    const size_t column = (k0 + k) % width * groups + (k0 + k) / width;
+                    float v;
+                    std::memcpy(&v, e.source + ((n0 + n) * columns + column) * sizeof(float), sizeof(float));
+                    if (!finite(v) || std::fabs(v) > 65504.0f) fail("weight outside the FP16 range");
+                    const hf hi(v);
+                    const size_t at = k / 2 * 32 + n * 2 + k % 2;
+                    tile[at] = hi;
+                    tile[at + WEIGHT_TILE / 2] = hf((v - float(hi)) * LO_SCALE);
+                }
+            std::memcpy(out + done, tile.data(), tile_bytes);
         }
     }
 
-private:
-    struct Entry { float** slot; const uint8_t* source; size_t offset, bytes; };
-    std::vector<Entry> entries_;
-    size_t cursor_ = 0;
-
-    void reserve(float*& slot, const uint8_t* source, size_t count) {
+    Entry& reserve(size_t count) {
         const size_t bytes = checked_mul(count, sizeof(float));
         if (!bytes || cursor_ > std::numeric_limits<size_t>::max() - 63) fail("extent overflow");
         const size_t offset = (cursor_ + 63) & ~size_t(63);
         if (bytes > std::numeric_limits<size_t>::max() - offset) fail("extent overflow");
-        entries_.push_back({&slot, source, offset, bytes});
+        Entry e;
+        e.offset = offset;
+        e.bytes = bytes;
+        entries_.push_back(e);
         cursor_ = offset + bytes;
+        return entries_.back();
     }
 };
 
@@ -789,7 +1181,7 @@ public:
     // Loads the four files and opens a turn with cfg.default_seed.
     void load(sycl::queue& q, const Token2MelPaths& paths, const Token2MelConfig& cfg = {}) {
         if (!q.is_in_order()) throw std::invalid_argument("MiniCPM-o token2mel: queue must be in-order");
-        if (!std::isfinite(cfg.cfg_rate)) throw std::invalid_argument("MiniCPM-o token2mel: cfg_rate is not finite");
+        if (!detail::finite(cfg.cfg_rate)) throw std::invalid_argument("MiniCPM-o token2mel: cfg_rate is not finite");
         if (cfg.n_timesteps_override < 0 || cfg.n_timesteps_override > kMaxSteps)
             throw std::invalid_argument("MiniCPM-o token2mel: n_timesteps_override out of range");
         free_all();
@@ -832,6 +1224,7 @@ public:
         }
         token_rows_ = prompt_ / 2;
         est_rows_ = prompt_;
+        est_cnn_parity_ = 0;
         finalized_ = false;
         conv_tail_ok_ = true;
         usable_ = true;
@@ -871,13 +1264,13 @@ public:
             q.memcpy(ids_, tokens, size_t(n_tokens) * sizeof(int32_t));
             q.memcpy(x_, noise.data(), noise.size() * sizeof(float));
             encode(n_tokens, is_final);
-            for (int step = 0; step < steps_; ++step) euler_step(step, T);
+            for (int step = 0; step < steps_; ++step) euler_step(step, T, is_final);
             q.memcpy(mel.data(), x_, mel.size() * sizeof(float));
             if (!is_final) crop_caches(T1);  // nothing reads the caches after the final window
             // The only wait: the queue is in-order, and tokens, noise and mel outlive it (and drain() below).
             q.wait_and_throw();
             for (float v : mel)
-                if (!std::isfinite(v)) throw std::runtime_error("MiniCPM-o token2mel: non-finite mel output");
+                if (!detail::finite(v)) throw std::runtime_error("MiniCPM-o token2mel: non-finite mel output");
             out_mel_bct.resize(mel.size());
         } catch (...) {
             drain();
@@ -888,6 +1281,7 @@ public:
                 out_mel_bct[size_t(c) * size_t(T) + size_t(t)] = mel[size_t(t) * kMelChannels + size_t(c)];
         out_T = T;
         conv_tail_ok_ = T1 >= 2;
+        if (!is_final && T >= detail::CONV_PAD) est_cnn_parity_ ^= 1;
         finalized_ = is_final;
         usable_ = true;
     }
@@ -900,7 +1294,7 @@ public:
         q_.reset();
         noise_.clear();
         steps_ = prompt_ = 0;
-        token_rows_ = est_rows_ = 0;
+        token_rows_ = est_rows_ = est_cnn_parity_ = 0;
         conv_tail_ok_ = true;
         loaded_ = usable_ = finalized_ = false;
     }
@@ -934,20 +1328,22 @@ private:
     float *conf_cnn_ = nullptr;  // [6][DIM]: 2 pre-lookahead rows, 4 upsample rows
     float *token_kv_ = nullptr;  // [6][8][token_capacity_][KV], left-aligned
     float *mel_kv_ = nullptr;    // [4][8][mel_capacity_][KV], left-aligned
-    float *est_cnn_ = nullptr;   // [2][steps * 16][2][2 * DIM]
+    float *est_cnn_ = nullptr;   // two copies of [2][steps * 16][2][2 * DIM]: a window reads one and writes the other
     float *est_kv_ = nullptr;    // [2][steps * 16][8][mel_capacity_][KV], right-aligned
     float *speaker_ = nullptr, *final_modulation_ = nullptr;
     // Scratch.
     float *ids_ = nullptr, *x_ = nullptr, *mu_ = nullptr, *dit_in_ = nullptr, *dphi_ = nullptr;
     float *h_ = nullptr, *n_ = nullptr, *a_ = nullptr, *qb_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *ff_ = nullptr, *columns_ = nullptr;
-    float* scores_ = nullptr;
+    float *scores_ = nullptr;    // Conformer scores, or the partial outputs of the DiT attention
+    float *part_ms_ = nullptr;   // the partial maxima and sums that go with the latter
 
     std::vector<float> t_span_, noise_;
     uint32_t noise_seed_ = 0;
     int steps_ = 0, prompt_ = 0, token_capacity_ = 0, mel_capacity_ = 0;
     int token_rows_ = 0;  // rows held per token-layer plane; mel layers hold twice as many
     int est_rows_ = 0;
+    int est_cnn_parity_ = 0;  // the copy of est_cnn_ that the next window reads
     bool loaded_ = false, usable_ = false, finalized_ = false, conv_tail_ok_ = true;
 
     size_t est_batch_planes() const { return size_t(steps_) * kDitDepth * kHeads; }
@@ -1047,9 +1443,9 @@ private:
             keep.linear(flow, p + "attn.proj", DIM, DIM, d.out);
             keep.linear(flow, p + "mlp.fc1", DIM, FF, d.up);
             keep.linear(flow, p + "mlp.fc2", FF, DIM, d.down);
-            keep.conv(flow, p + "conv.block.1", 3, d.conv1);
+            keep.conv(flow, p + "conv.block.1", detail::CONV_TAPS, d.conv1, true);
             keep.norm(flow, p + "conv.block.3", DIM, d.conv_norm);
-            keep.conv(flow, p + "conv.block.6", 3, d.conv2);
+            keep.conv(flow, p + "conv.block.6", detail::CONV_TAPS, d.conv2, true);
             once.linear(flow, p + "adaLN_modulation.1", DIM, MODULATION, modulation[size_t(i)]);
         }
         once.linear(flow, "estimator.final_layer.adaLN_modulation.1", DIM, 2 * DIM, final_modulation);
@@ -1074,7 +1470,7 @@ private:
         state.scratch(conf_cnn_, size_t(6) * DIM);
         state.scratch(token_kv_, size_t(TOKEN_LAYERS) * kHeads * token_plane);
         state.scratch(mel_kv_, size_t(MEL_LAYERS) * kHeads * mel_plane);
-        state.scratch(est_cnn_, est_cnn_floats());
+        state.scratch(est_cnn_, 2 * est_cnn_floats());
         state.scratch(est_kv_, detail::checked_mul(est_planes(), mel_plane));
         static_assert(sizeof(int32_t) == sizeof(float));
         state.scratch(ids_, kDt);
@@ -1084,8 +1480,11 @@ private:
         state.scratch(dphi_, size_t(MAX_ROWS) * kMelChannels);
         for (float** p : {&h_, &n_, &a_, &qb_, &kb_, &vb_}) state.scratch(*p, size_t(MAX_ROWS) * DIM);
         state.scratch(ff_, size_t(MAX_ROWS) * FF);
-        state.scratch(columns_, size_t(MAX_ROWS) * 5 * DIM);
-        state.scratch(scores_, size_t(2) * kHeads * size_t(kMaxWindowFrames) * score_pitch(mel_capacity_));
+        state.scratch(columns_, size_t(kMaxWindowFrames) * 5 * DIM);  // encoder convolutions only
+        const size_t parts = detail::fa_parts(2 * kHeads, kMaxWindowFrames);
+        state.scratch(scores_, std::max(size_t(kHeads) * kMaxWindowFrames * score_pitch(mel_capacity_),
+                                        parts * detail::FA_PART_O));
+        state.scratch(part_ms_, parts * detail::FA_PART_MS);
 
         float *positions = nullptr, *time_in = nullptr, *time_mid = nullptr, *time_out = nullptr, *speaker_in = nullptr;
         once.scratch(positions, (2 * size_t(mel_reach) - 1) * DIM);
@@ -1104,7 +1503,7 @@ private:
         std::memcpy(speaker.data(), speaker_tensor.host_ptr, speaker_tensor.nbytes);
         float squares = 0.0f;
         for (float v : speaker) squares += v * v;
-        if (!std::isfinite(squares)) detail::fail("non-finite speaker vector");
+        if (!detail::finite(squares)) detail::fail("non-finite speaker vector");
         const float norm = std::sqrt(squares + 1.0e-12f);
         for (float& v : speaker) v /= norm;
 
@@ -1149,56 +1548,77 @@ private:
 
     template <Epi E = Epi::None>
     void gemm(const detail::Linear& m, const float* x, float* y, int rows, const float* gate = nullptr) {
-        if (rows < 1 || m.columns < 64 || m.columns % 64 || (E == Epi::AddGated) != (gate != nullptr))
+        if (rows < 1 || m.columns < detail::XMX_COLUMNS || m.columns % detail::XMX_COLUMNS ||
+            m.outputs % detail::XMX_COLUMNS || (E == Epi::AddGated) != (gate != nullptr))
             detail::fail("invalid matrix launch");
-        q_->parallel_for(detail::gemm_range(rows, m.outputs),
-                         detail::Gemm<E>{{}, x, m.w, m.b, gate, y, rows, m.columns, m.outputs});
+        // 512 outputs alone give too few threads, so split the columns as well.
+        if (m.outputs == detail::DIM && m.columns / detail::XMX_COLUMNS % 4 == 0) gemm_split<E, 4>(m, x, y, rows, gate);
+        else gemm_split<E, 1>(m, x, y, rows, gate);
+    }
+    template <Epi E, int KS>
+    void gemm_split(const detail::Linear& m, const float* x, float* y, int rows, const float* gate) {
+        using Kernel = detail::Gemm<E, KS>;
+        q_->parallel_for(Kernel::range(rows, m.outputs), Kernel{{}, x, m.w, m.b, gate, y, rows, m.columns, m.outputs});
     }
     // x -> qb_, kb_, vb_.
     void gemm_qkv(const detail::Linear& q, const detail::Linear& k, const detail::Linear& v, const float* x, int rows) {
         if (rows < 1) detail::fail("invalid matrix launch");
         for (const detail::Linear* m : {&q, &k, &v})
             if (m->columns != detail::DIM || m->outputs != detail::DIM) detail::fail("invalid matrix launch");
-        q_->parallel_for(detail::gemm_range(rows, detail::DIM, 3),
+        q_->parallel_for(detail::FusedQkvGemm::range(rows),
                          detail::FusedQkvGemm{{}, x, q.w, k.w, v.w, q.b, k.b, v.b, qb_, kb_, vb_, rows});
+    }
+    // Both guidance batches of a DiT convolution. The weights are tap-major.
+    template <Epi E = Epi::None>
+    void gemm_conv3(const detail::Linear& m, const float* x, const detail::ConvTail& tail, float* y, int T,
+                    const float* gate = nullptr) {
+        if (T < 1 || m.columns != detail::CONV_TAPS * detail::DIM || m.outputs != detail::DIM ||
+            (E == Epi::AddGated) != (gate != nullptr))
+            detail::fail("invalid convolution launch");
+        using Kernel = detail::Conv3Gemm<E>;
+        q_->parallel_for(Kernel::range(2, T), Kernel{{}, x, tail, m.w, m.b, gate, y, T});
     }
     void layer_norm(const detail::Norm& m, const float* x, float* y, int rows, float eps, float scale = 1.0f) {
         q_->parallel_for(sycl::nd_range<1>(size_t(rows) * detail::NORM_WG, detail::NORM_WG),
                          detail::LayerNorm{{}, x, m.w, m.b, y, eps, scale});
     }
-    void ada_norm(const float* x, const float* shift, const float* scale, float* y, int rows) {
-        q_->parallel_for(sycl::nd_range<1>(size_t(rows) * detail::NORM_WG, detail::NORM_WG),
-                         detail::AdaNorm{{}, x, shift, scale, y, 1.0e-6f});
+    // tail != nullptr also stores the last two rows of each batch there.
+    void ada_norm(const float* x, const float* shift, const float* scale, float* y, int rows,
+                  const detail::TailSink* tail = nullptr) {
+        const sycl::nd_range<1> range(size_t(rows) * detail::NORM_WG, detail::NORM_WG);
+        if (tail) q_->parallel_for(range, detail::AdaNorm<true>{{}, x, shift, scale, y, 1.0e-6f, *tail});
+        else q_->parallel_for(range, detail::AdaNorm<false>{{}, x, shift, scale, y, 1.0e-6f, {}});
     }
-    template <detail::Activation A>
-    void activate(float* x, size_t count) {
-        q_->parallel_for(detail::flat_range(count), detail::Activate<A>{{}, x, count});
+    void layer_norm_mish(const detail::Norm& m, const float* x, float* y, int rows, const detail::TailSink* tail) {
+        const sycl::nd_range<1> range(size_t(rows) * detail::NORM_WG, detail::NORM_WG);
+        if (tail) q_->parallel_for(range, detail::FusedLayerNormMish<true>{{}, x, m.w, m.b, y, 1.0e-5f, *tail});
+        else q_->parallel_for(range, detail::FusedLayerNormMish<false>{{}, x, m.w, m.b, y, 1.0e-5f, {}});
     }
-    // norm == nullptr copies.
-    void split_heads(const float* x, const detail::Norm* norm, float* out, size_t batch, size_t head, size_t row,
-                     int batches, int T) {
-        const sycl::nd_range<3> range({size_t(batches), size_t(T), size_t(kHeads) * detail::SG},
-                                      {1, 1, size_t(detail::SG)});
-        if (norm) q_->parallel_for(range, detail::SplitHeads<true>{{}, x, norm->w, norm->b, out, batch, head, row, T});
-        else q_->parallel_for(range, detail::SplitHeads<false>{{}, x, nullptr, nullptr, out, batch, head, row, T});
+    static sycl::nd_range<3> head_range(int batches, int T) {
+        return {{size_t(batches), size_t(T), size_t(kHeads) * detail::SG}, {1, 1, size_t(detail::SG)}};
+    }
+    void split_heads(const float* x, float* out, size_t batch, size_t head, size_t row, int batches, int T) {
+        q_->parallel_for(head_range(batches, T), detail::SplitHeads{{}, x, out, batch, head, row, T});
     }
     static size_t score_pitch(int columns) { return detail::tiles(columns, detail::SG) * detail::SG; }
-    // scores_ holds the scores; the merged heads go to y. A layer pointer selects relative positions.
-    void attention(const float* query, const detail::KvView& kv, const ConformerLayer* relative, int reach,
-                   int first_query, float* y, int batches, int T) {
-        const size_t planes = size_t(batches) * kHeads, pitch = score_pitch(kv.count);
-        const sycl::nd_range<3> range({planes, size_t(T), pitch}, {1, 1, size_t(detail::SG)});
-        if (relative)
-            q_->parallel_for(range, detail::Scores<true>{{}, query, kv, relative->bias_u, relative->bias_v,
-                                                         relative->pos + size_t(reach - 1) * detail::DIM, scores_, pitch,
-                                                         T, first_query});
-        else
-            q_->parallel_for(range, detail::Scores<false>{{}, query, kv, nullptr, nullptr, nullptr, scores_, pitch, T, 0});
+    // Conformer attention with relative positions. scores_ holds the scores; the merged heads go to y.
+    void attention(const float* query, const detail::KvView& kv, const ConformerLayer& layer, int reach, int first_query,
+                   float* y, int T) {
+        const size_t planes = kHeads, pitch = score_pitch(kv.count);
+        q_->parallel_for(sycl::nd_range<3>({planes, size_t(T), pitch}, {1, 1, size_t(detail::SG)}),
+                         detail::Scores<true>{{}, query, kv, layer.bias_u, layer.bias_v,
+                                              layer.pos + size_t(reach - 1) * detail::DIM, scores_, pitch, T, first_query});
         q_->parallel_for(sycl::nd_range<1>(planes * size_t(T) * detail::SG, detail::SG),
                          detail::Softmax{{}, scores_, pitch, kv.count});
         q_->parallel_for(sycl::nd_range<3>({planes, detail::tiles(T, 4), size_t(detail::HEAD_DIM)},
                                            {1, 1, size_t(detail::SG)}),
                          detail::Context{{}, scores_, kv, y, pitch, T});
+    }
+    // DiT attention over both guidance batches.
+    void split_k_attention(const float* query, const detail::KvView& kv, float* y, int T) {
+        if (T < 1 || T > kMaxWindowFrames || kv.count < 1) detail::fail("invalid attention launch");
+        q_->parallel_for(detail::SplitKFA::range(2 * kHeads, T), detail::SplitKFA{{}, query, kv, scores_, part_ms_, T});
+        q_->parallel_for(detail::SplitKReduce::range(2 * kHeads, T), detail::SplitKReduce{{}, scores_, part_ms_, y, T});
     }
     // T output rows per batch from a signal with `pad` cached rows in front. save_tail moves the cache on by T rows.
     template <int K>
@@ -1276,10 +1696,10 @@ private:
         layer_norm(l.norm_mha, h_, n_, T, 1.0e-12f);
         gemm_qkv(l.q, l.k, l.v, n_, T);
         float* fresh = kv + size_t(held) * detail::KV;
-        split_heads(kb_, nullptr, fresh, 0, head, detail::KV, 1, T);
-        split_heads(vb_, nullptr, fresh + detail::HEAD_DIM, 0, head, detail::KV, 1, T);
+        split_heads(kb_, fresh, 0, head, detail::KV, 1, T);
+        split_heads(vb_, fresh + detail::HEAD_DIM, 0, head, detail::KV, 1, T);
         // The position table reaches capacity - 1 rows either way, as the K/V planes do.
-        attention(qb_, detail::KvView{kv, 0, head, held + T}, &l, capacity, held, a_, 1, T);
+        attention(qb_, detail::KvView{kv, 0, head, held + T}, l, capacity, held, a_, T);
         gemm<Epi::Add>(l.out, a_, h_, T);
         layer_norm(l.norm_ff, h_, n_, T, 1.0e-12f);
         gemm<Epi::Silu>(l.up, n_, ff_, T);
@@ -1288,13 +1708,13 @@ private:
 
     // ---- flow matching ----------------------------------------------------------------------------------------------
 
-    void euler_step(int step, int T) {
+    void euler_step(int step, int T, bool is_final) {
         using detail::DIM;
         const int rows = 2 * T;
         const size_t inputs = size_t(rows) * 4 * kMelChannels, outputs = size_t(T) * kMelChannels;
         q_->parallel_for(detail::flat_range(inputs), detail::DitInput{{}, x_, mu_, speaker_, dit_in_, T, inputs});
         gemm(in_proj_, dit_in_, h_, rows);
-        for (int layer = 0; layer < kDitDepth; ++layer) dit_block(step, layer, T);
+        for (int layer = 0; layer < kDitDepth; ++layer) dit_block(step, layer, T, is_final);
         const float* modulation = final_modulation_ + size_t(step) * 2 * DIM;
         ada_norm(h_, modulation, modulation + DIM, n_, rows);
         gemm(final_, n_, dphi_, rows);
@@ -1302,7 +1722,7 @@ private:
         q_->parallel_for(detail::flat_range(outputs), detail::EulerStep{{}, x_, dphi_, dt, cfg_.cfg_rate, outputs});
     }
 
-    void dit_block(int step, int layer, int T) {
+    void dit_block(int step, int layer, int T, bool is_final) {
         using detail::DIM;
         using detail::KV;
         const DitBlock& d = dit_[size_t(layer)];
@@ -1317,21 +1737,24 @@ private:
         const size_t head = size_t(mel_capacity_) * KV, batch = est_batch_planes() * head;
         const int total = est_rows_ + T;
         float* kv = est_kv_ + slot * kHeads * head + size_t(mel_capacity_ - total) * KV;  // the new rows come first
-        split_heads(qb_, &d.q_norm, qb_, size_t(T) * DIM, detail::HEAD_DIM, DIM, 2, T);
-        split_heads(kb_, &d.k_norm, kv, batch, head, KV, 2, T);
-        split_heads(vb_, nullptr, kv + detail::HEAD_DIM, batch, head, KV, 2, T);
-        attention(qb_, detail::KvView{kv, batch, head, total}, nullptr, 0, 0, a_, 2, T);
+        const detail::KvView view{kv, batch, head, total};
+        q_->parallel_for(head_range(2, T), detail::FusedSplitNormQkv{{}, qb_, kb_, vb_, d.q_norm.w, d.q_norm.b, d.k_norm.w,
+                                                                     d.k_norm.b, view, T});
+        split_k_attention(qb_, view, a_, T);
         gemm<Epi::AddGated>(d.out, a_, h_, rows, attn + 2 * DIM);
 
-        float* tail = est_cnn_ + slot * 4 * DIM;  // [2 rows][conv1 input | conv2 input]
-        const size_t tail_batch = size_t(steps_) * kDitDepth * 4 * DIM, x_batch = size_t(T) * DIM, tail_row = 2 * DIM;
-        ada_norm(h_, conv, conv + DIM, n_, rows);
-        conv_gather<3>(n_, x_batch, tail, tail_batch, tail_row, 2, T, 2, 1, true);
-        gemm(d.conv1, columns_, a_, rows);
-        layer_norm(d.conv_norm, a_, n_, rows, 1.0e-5f);
-        activate<detail::Activation::mish>(n_, size_t(rows) * DIM);
-        conv_gather<3>(n_, x_batch, tail + DIM, tail_batch, tail_row, 2, T, 2, 1, true);
-        gemm<Epi::AddGated>(d.conv2, columns_, h_, rows, conv + 2 * DIM);
+        // [2 rows][conv1 input | conv2 input] per plane. The next window's rows go to the other copy, so the kernels that
+        // produce them never write what this window reads. The final window has no successor and saves nothing.
+        const size_t tail = slot * 4 * DIM, tail_batch = est_cnn_floats() / 2, tail_row = 2 * DIM;
+        const float* tail_src = est_cnn_ + size_t(est_cnn_parity_) * est_cnn_floats() + tail;
+        float* tail_dst = est_cnn_ + size_t(est_cnn_parity_ ^ 1) * est_cnn_floats() + tail;
+        const bool save_tail = !is_final && T >= detail::CONV_PAD;
+        const detail::TailSink sink1{tail_dst, tail_batch, tail_row, T}, sink2{tail_dst + DIM, tail_batch, tail_row, T};
+        ada_norm(h_, conv, conv + DIM, n_, rows, save_tail ? &sink1 : nullptr);
+        gemm_conv3(d.conv1, n_, detail::ConvTail{tail_src, tail_batch, tail_row}, a_, T);
+        layer_norm_mish(d.conv_norm, a_, n_, rows, save_tail ? &sink2 : nullptr);
+        gemm_conv3<Epi::AddGated>(d.conv2, n_, detail::ConvTail{tail_src + DIM, tail_batch, tail_row}, h_, T,
+                                  conv + 2 * DIM);
 
         ada_norm(h_, mlp, mlp + DIM, n_, rows);
         gemm<Epi::GeluTanh>(d.up, n_, ff_, rows);

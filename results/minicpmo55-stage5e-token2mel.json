@@ -1,0 +1,1418 @@
+{
+  "wave": "Wave-75M5E",
+  "model": "MiniCPM-o 5.5 Token2Mel (token2wav-gguf)",
+  "models": "opus=W75M5E kimi=W75M5E astra=W75M5E carbon=W75M5E",
+  "playbook": "docs/intel-xe-kernel-blueprint.md, playbook/PATTERNS.md, playbook/hardware/intel-bmg-g31.md",
+  "hardware": {
+    "gpu": "Intel(R) Arc(TM) Pro B70 Graphics (bmg-g31)",
+    "standalone_abba_card": "5 (0000:e3:00.0; isolated while sibling Muse job ran on cards 0,1)",
+    "live_e2e_card": "0 (0000:03:00.0; all 6 cards idle)",
+    "audio_ms_per_turn": 3160.0,
+    "n_timesteps": 5,
+    "seed": 42,
+    "preserve_o5_prompt": true,
+    "driver_faults_abba": {
+      "before": 1,
+      "after": 1,
+      "diff": 0
+    },
+    "driver_faults_live_e2e": {
+      "before": 1,
+      "after": 1,
+      "diff": 0
+    }
+  },
+  "vram_bytes": 1006699584,
+  "vram_mib": 960.0635375976562,
+  "baseline_vram_bytes": 1003840576,
+  "baseline_vram_mib": 957.3369750976562,
+  "vram_delta_bytes": 2859008,
+  "vram_delta_mib": 2.7265625,
+  "turn_ms": {
+    "samples": [
+      33.948285999999996,
+      33.873736,
+      33.944496,
+      34.010166,
+      33.948186,
+      34.035047,
+      34.050547,
+      34.120717,
+      33.956776999999995,
+      33.923967,
+      33.944368,
+      34.000267,
+      34.066537,
+      34.089197,
+      34.155637999999996,
+      34.192848
+    ],
+    "median": 34.0052165,
+    "mean": 34.01629875,
+    "min": 33.873736,
+    "max": 34.192848
+  },
+  "win0_ms": {
+    "samples": [
+      11.222344999999999,
+      11.187325,
+      11.229955,
+      11.245764999999999,
+      11.210605,
+      11.258315,
+      11.257814999999999,
+      11.267954999999999,
+      11.216505999999999,
+      11.199745,
+      11.209546,
+      11.204486,
+      11.263365,
+      11.276964999999999,
+      11.293806,
+      11.292235999999999
+    ],
+    "median": 11.23786,
+    "mean": 11.239795937499999,
+    "min": 11.187325,
+    "max": 11.293806
+  },
+  "stream_ms": {
+    "samples": [
+      11.303536,
+      11.316685999999999,
+      11.311615999999999,
+      11.346525999999999,
+      11.336196,
+      11.373236,
+      11.395506,
+      11.405356,
+      11.319215999999999,
+      11.335965999999999,
+      11.332595999999999,
+      11.375415,
+      11.369486,
+      11.369416,
+      11.398276,
+      11.435736
+    ],
+    "median": 11.357971,
+    "mean": 11.3577978125,
+    "min": 11.303536,
+    "max": 11.435736
+  },
+  "final_ms": {
+    "samples": [
+      11.422405,
+      11.369724999999999,
+      11.402925,
+      11.417874999999999,
+      11.401385,
+      11.403495999999999,
+      11.397226,
+      11.447405999999999,
+      11.421054999999999,
+      11.388256,
+      11.402225999999999,
+      11.420366,
+      11.433686,
+      11.442815999999999,
+      11.463555999999999,
+      11.464876
+    ],
+    "median": 11.419120499999998,
+    "mean": 11.418705,
+    "min": 11.369724999999999,
+    "max": 11.464876
+  },
+  "rtf": 0.010761144462025318,
+  "rtf_mean": 0.010764651503164555,
+  "baseline_pooled": {
+    "turn_ms": {
+      "samples": [
+        61.791242999999994,
+        61.793972999999994,
+        61.795874,
+        61.789123999999994,
+        61.824512999999996,
+        61.819483,
+        61.866203,
+        61.850173999999996,
+        61.885355999999994,
+        61.829797,
+        61.863937,
+        61.811116999999996,
+        61.883077,
+        61.927288,
+        61.823966999999996,
+        61.862376999999995
+      ],
+      "median": 61.827155,
+      "mean": 61.838593937499994,
+      "min": 61.789123999999994,
+      "max": 61.927288
+    },
+    "win0_ms": {
+      "samples": [
+        19.560226,
+        19.621606,
+        19.565817,
+        19.562666999999998,
+        19.612946,
+        19.563516,
+        19.627295999999998,
+        19.589277,
+        19.599707,
+        19.612637,
+        19.637877,
+        19.580496999999998,
+        19.650797999999998,
+        19.619878,
+        19.625988,
+        19.624357
+      ],
+      "median": 19.6127915,
+      "mean": 19.603443125,
+      "min": 19.560226,
+      "max": 19.650797999999998
+    },
+    "stream_ms": {
+      "samples": [
+        20.713478,
+        20.685698,
+        20.718868,
+        20.712688,
+        20.705068,
+        20.751078,
+        20.725137999999998,
+        20.742297999999998,
+        20.766928999999998,
+        20.720558999999998,
+        20.71653,
+        20.72038,
+        20.726219,
+        20.802849,
+        20.709329,
+        20.747659
+      ],
+      "median": 20.7204695,
+      "mean": 20.729048,
+      "min": 20.685698,
+      "max": 20.802849
+    },
+    "final_ms": {
+      "samples": [
+        21.517539,
+        21.486669,
+        21.511188999999998,
+        21.513769,
+        21.506498999999998,
+        21.504889,
+        21.513769,
+        21.518599,
+        21.51872,
+        21.496601,
+        21.509529999999998,
+        21.51024,
+        21.506059999999998,
+        21.504561,
+        21.48865,
+        21.490361
+      ],
+      "median": 21.508014499999998,
+      "mean": 21.5061028125,
+      "min": 21.486669,
+      "max": 21.51872
+    },
+    "rtf": 0.019565555379746833,
+    "rtf_mean": 0.01956917529667721
+  },
+  "speedups": {
+    "turn_pooled_median": 1.8181667803820627,
+    "turn_pooled_mean": 1.8179107136839807,
+    "turn_arm_pair_median_avg": 1.818351078861414,
+    "win0_pooled_mean": 1.7441102342077108,
+    "stream_pooled_mean": 1.8250939435800069,
+    "final_pooled_mean": 1.883409967461284,
+    "live_token2wav_ref_vs_5d": 1.374227942680283,
+    "cumulative_vs_4b_stage_101ms": 2.981982276951869
+  },
+  "arm_pair_median_avg": {
+    "base_turn_ms": 61.83541775,
+    "opt_turn_ms": 34.006313999999996
+  },
+  "parity": {
+    "oracle_note": "Close FP32 numerical agreement vs llama.cpp-omni (NOT bit-exact vs oracle); begin_turn(42) reset repeatability and all 7 edge-case repeats ARE bit-exact (0.0).",
+    "passed": true,
+    "oracle_passed": true,
+    "gate": {
+      "min_cos": 0.999995,
+      "max_rmse": 1e-05
+    },
+    "win0": {
+      "n": 4000,
+      "out_T": 50,
+      "cos": 0.9999999999999835,
+      "rmse": 1.0962629153714932e-06,
+      "max_abs": 4.76837158203125e-06,
+      "all_finite": true,
+      "pass": true
+    },
+    "stream": {
+      "n": 4000,
+      "out_T": 50,
+      "cos": 0.9999999999999807,
+      "rmse": 1.1483505078822585e-06,
+      "max_abs": 4.76837158203125e-06,
+      "all_finite": true,
+      "pass": true
+    },
+    "final": {
+      "n": 4000,
+      "out_T": 50,
+      "cos": 0.9999999999999816,
+      "rmse": 1.6623619522543288e-06,
+      "max_abs": 6.198883056640625e-06,
+      "all_finite": true,
+      "pass": true
+    },
+    "stream_ref_win0_slice_max_abs": 0.0,
+    "begin_turn_42_bit_exact_max_abs": 0.0,
+    "begin_turn_42_bit_exact_passed": true,
+    "edge_cases_all_passed": true,
+    "edge_cases_passed": [
+      "final_only_1",
+      "final_only_25",
+      "short_4_plus_final",
+      "short_5_plus_final",
+      "win3_wrap",
+      "long_6_window_crop",
+      "nonfinal_28_final_1"
+    ],
+    "edge_cases_failed": []
+  },
+  "begin_turn_42_bit_exact_max_abs": 0.0,
+  "arms": {
+    "a1": {
+      "passed": true,
+      "pci_bdf": "0000:e3:00.0",
+      "warmup": 2,
+      "iters": 8,
+      "vram_bytes": 1003840576,
+      "vram_mib": 957.3369750976562,
+      "vram_bytes_after_free": 0,
+      "turn_ms": {
+        "samples": [
+          61.791242999999994,
+          61.793972999999994,
+          61.795874,
+          61.789123999999994,
+          61.824512999999996,
+          61.819483,
+          61.866203,
+          61.850173999999996
+        ],
+        "median": 61.807678499999994,
+        "mean": 61.816323374999996,
+        "min": 61.789123999999994,
+        "max": 61.866203
+      },
+      "win0_ms": {
+        "samples": [
+          19.560226,
+          19.621606,
+          19.565817,
+          19.562666999999998,
+          19.612946,
+          19.563516,
+          19.627295999999998,
+          19.589277
+        ],
+        "median": 19.577547,
+        "mean": 19.587918875,
+        "min": 19.560226,
+        "max": 19.627295999999998
+      },
+      "stream_ms": {
+        "samples": [
+          20.713478,
+          20.685698,
+          20.718868,
+          20.712688,
+          20.705068,
+          20.751078,
+          20.725137999999998,
+          20.742297999999998
+        ],
+        "median": 20.716172999999998,
+        "mean": 20.71928925,
+        "min": 20.685698,
+        "max": 20.751078
+      },
+      "final_ms": {
+        "samples": [
+          21.517539,
+          21.486669,
+          21.511188999999998,
+          21.513769,
+          21.506498999999998,
+          21.504889,
+          21.513769,
+          21.518599
+        ],
+        "median": 21.512479,
+        "mean": 21.509115249999997,
+        "min": 21.486669,
+        "max": 21.518599
+      },
+      "rtf": 0.019559391930379744,
+      "rtf_mean": 0.019562127650316456,
+      "parity": {
+        "passed": true,
+        "oracle_passed": true,
+        "gate": {
+          "min_cos": 0.999995,
+          "max_rmse": 1e-05
+        },
+        "win0": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999841,
+          "rmse": 1.0288587057041436e-06,
+          "max_abs": 4.76837158203125e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "stream": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999778,
+          "rmse": 1.0534545212250207e-06,
+          "max_abs": 6.556510925292969e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "final": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999845,
+          "rmse": 1.3365191288732761e-06,
+          "max_abs": 5.4836273193359375e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "stream_ref_win0_slice_max_abs": 0.0,
+        "begin_turn_42_bit_exact_max_abs": 0.0,
+        "reset_per_window_max_abs": {
+          "win0": 0.0,
+          "stream": 0.0,
+          "final": 0.0
+        },
+        "begin_turn_42_bit_exact_passed": true,
+        "edge_cases_all_passed": true,
+        "edge_cases_passed": [
+          "final_only_1",
+          "final_only_25",
+          "short_4_plus_final",
+          "short_5_plus_final",
+          "win3_wrap",
+          "long_6_window_crop",
+          "nonfinal_28_final_1"
+        ],
+        "edge_cases_failed": [],
+        "edge_cases": {
+          "final_only_1": {
+            "out_T": [
+              2
+            ],
+            "expected_T": [
+              2
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "1 code is_final=true -> T=2, bit-exact on reset repeat"
+          },
+          "final_only_25": {
+            "out_T": [
+              50
+            ],
+            "expected_T": [
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "25 codes is_final=true -> T=50"
+          },
+          "short_4_plus_final": {
+            "out_T": [
+              2,
+              0
+            ],
+            "expected_T": [
+              2,
+              0
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Min valid non-final n_tokens=4 (4..28 per header); T1=1 leaves conv_tail_ok_=false so non-zero windows cannot follow; turn closed via n_tokens=0,is_final=true (out_T=0) without invalid-window exception."
+          },
+          "short_5_plus_final": {
+            "out_T": [
+              4,
+              50
+            ],
+            "expected_T": [
+              4,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Shortest non-final window that allows a following non-zero window is 5 (T1=2, T=4), then 25 final (T=50)."
+          },
+          "win3_wrap": {
+            "out_T": [
+              50,
+              50,
+              44,
+              44,
+              50
+            ],
+            "expected_T": [
+              50,
+              50,
+              44,
+              44,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Non-final lengths 28,28,25,25 (all <= kDt=28 and >= 5, pointer stride 25) -> final 25; covers est_cnn_ window-parity wrap, crop_caches and is_final."
+          },
+          "long_6_window_crop": {
+            "out_T": [
+              50,
+              44,
+              50,
+              36,
+              50,
+              50
+            ],
+            "expected_T": [
+              50,
+              44,
+              50,
+              36,
+              50,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "6 sequential windows win0..win5 (5 non-final + final); cumulative history exceeds P+100 during the middle non-final windows so crop_caches runs repeatedly across est_cnn_ parities before is_final."
+          },
+          "nonfinal_28_final_1": {
+            "out_T": [
+              50,
+              2
+            ],
+            "expected_T": [
+              50,
+              2
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "28-token non-final followed by minimum 1-token final window."
+          }
+        }
+      },
+      "bench_repeat_max_abs": 0.0,
+      "bench_shapes_ok": true
+    },
+    "b1": {
+      "passed": true,
+      "pci_bdf": "0000:e3:00.0",
+      "warmup": 2,
+      "iters": 8,
+      "vram_bytes": 1006699584,
+      "vram_mib": 960.0635375976562,
+      "vram_bytes_after_free": 0,
+      "turn_ms": {
+        "samples": [
+          33.948285999999996,
+          33.873736,
+          33.944496,
+          34.010166,
+          33.948186,
+          34.035047,
+          34.050547,
+          34.120717
+        ],
+        "median": 33.979226,
+        "mean": 33.991397625000005,
+        "min": 33.873736,
+        "max": 34.120717
+      },
+      "win0_ms": {
+        "samples": [
+          11.222344999999999,
+          11.187325,
+          11.229955,
+          11.245764999999999,
+          11.210605,
+          11.258315,
+          11.257814999999999,
+          11.267954999999999
+        ],
+        "median": 11.23786,
+        "mean": 11.235009999999999,
+        "min": 11.187325,
+        "max": 11.267954999999999
+      },
+      "stream_ms": {
+        "samples": [
+          11.303536,
+          11.316685999999999,
+          11.311615999999999,
+          11.346525999999999,
+          11.336196,
+          11.373236,
+          11.395506,
+          11.405356
+        ],
+        "median": 11.341361,
+        "mean": 11.34858225,
+        "min": 11.303536,
+        "max": 11.405356
+      },
+      "final_ms": {
+        "samples": [
+          11.422405,
+          11.369724999999999,
+          11.402925,
+          11.417874999999999,
+          11.401385,
+          11.403495999999999,
+          11.397226,
+          11.447405999999999
+        ],
+        "median": 11.4032105,
+        "mean": 11.407805374999999,
+        "min": 11.369724999999999,
+        "max": 11.447405999999999
+      },
+      "rtf": 0.010752919620253164,
+      "rtf_mean": 0.010756771400316457,
+      "parity": {
+        "passed": true,
+        "oracle_passed": true,
+        "gate": {
+          "min_cos": 0.999995,
+          "max_rmse": 1e-05
+        },
+        "win0": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999835,
+          "rmse": 1.0962629153714932e-06,
+          "max_abs": 4.76837158203125e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "stream": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999807,
+          "rmse": 1.1483505078822585e-06,
+          "max_abs": 4.76837158203125e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "final": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999816,
+          "rmse": 1.6623619522543288e-06,
+          "max_abs": 6.198883056640625e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "stream_ref_win0_slice_max_abs": 0.0,
+        "begin_turn_42_bit_exact_max_abs": 0.0,
+        "reset_per_window_max_abs": {
+          "win0": 0.0,
+          "stream": 0.0,
+          "final": 0.0
+        },
+        "begin_turn_42_bit_exact_passed": true,
+        "edge_cases_all_passed": true,
+        "edge_cases_passed": [
+          "final_only_1",
+          "final_only_25",
+          "short_4_plus_final",
+          "short_5_plus_final",
+          "win3_wrap",
+          "long_6_window_crop",
+          "nonfinal_28_final_1"
+        ],
+        "edge_cases_failed": [],
+        "edge_cases": {
+          "final_only_1": {
+            "out_T": [
+              2
+            ],
+            "expected_T": [
+              2
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "1 code is_final=true -> T=2, bit-exact on reset repeat"
+          },
+          "final_only_25": {
+            "out_T": [
+              50
+            ],
+            "expected_T": [
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "25 codes is_final=true -> T=50"
+          },
+          "short_4_plus_final": {
+            "out_T": [
+              2,
+              0
+            ],
+            "expected_T": [
+              2,
+              0
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Min valid non-final n_tokens=4 (4..28 per header); T1=1 leaves conv_tail_ok_=false so non-zero windows cannot follow; turn closed via n_tokens=0,is_final=true (out_T=0) without invalid-window exception."
+          },
+          "short_5_plus_final": {
+            "out_T": [
+              4,
+              50
+            ],
+            "expected_T": [
+              4,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Shortest non-final window that allows a following non-zero window is 5 (T1=2, T=4), then 25 final (T=50)."
+          },
+          "win3_wrap": {
+            "out_T": [
+              50,
+              50,
+              44,
+              44,
+              50
+            ],
+            "expected_T": [
+              50,
+              50,
+              44,
+              44,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Non-final lengths 28,28,25,25 (all <= kDt=28 and >= 5, pointer stride 25) -> final 25; covers est_cnn_ window-parity wrap, crop_caches and is_final."
+          },
+          "long_6_window_crop": {
+            "out_T": [
+              50,
+              44,
+              50,
+              36,
+              50,
+              50
+            ],
+            "expected_T": [
+              50,
+              44,
+              50,
+              36,
+              50,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "6 sequential windows win0..win5 (5 non-final + final); cumulative history exceeds P+100 during the middle non-final windows so crop_caches runs repeatedly across est_cnn_ parities before is_final."
+          },
+          "nonfinal_28_final_1": {
+            "out_T": [
+              50,
+              2
+            ],
+            "expected_T": [
+              50,
+              2
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "28-token non-final followed by minimum 1-token final window."
+          }
+        }
+      },
+      "bench_repeat_max_abs": 0.0,
+      "bench_shapes_ok": true
+    },
+    "b2": {
+      "passed": true,
+      "pci_bdf": "0000:e3:00.0",
+      "warmup": 2,
+      "iters": 8,
+      "vram_bytes": 1006699584,
+      "vram_mib": 960.0635375976562,
+      "vram_bytes_after_free": 0,
+      "turn_ms": {
+        "samples": [
+          33.956776999999995,
+          33.923967,
+          33.944368,
+          34.000267,
+          34.066537,
+          34.089197,
+          34.155637999999996,
+          34.192848
+        ],
+        "median": 34.033401999999995,
+        "mean": 34.041199875,
+        "min": 33.923967,
+        "max": 34.192848
+      },
+      "win0_ms": {
+        "samples": [
+          11.216505999999999,
+          11.199745,
+          11.209546,
+          11.204486,
+          11.263365,
+          11.276964999999999,
+          11.293806,
+          11.292235999999999
+        ],
+        "median": 11.2399355,
+        "mean": 11.244581874999998,
+        "min": 11.199745,
+        "max": 11.293806
+      },
+      "stream_ms": {
+        "samples": [
+          11.319215999999999,
+          11.335965999999999,
+          11.332595999999999,
+          11.375415,
+          11.369486,
+          11.369416,
+          11.398276,
+          11.435736
+        ],
+        "median": 11.369451,
+        "mean": 11.367013374999999,
+        "min": 11.319215999999999,
+        "max": 11.435736
+      },
+      "final_ms": {
+        "samples": [
+          11.421054999999999,
+          11.388256,
+          11.402225999999999,
+          11.420366,
+          11.433686,
+          11.442815999999999,
+          11.463555999999999,
+          11.464876
+        ],
+        "median": 11.427370499999999,
+        "mean": 11.429604625,
+        "min": 11.388256,
+        "max": 11.464876
+      },
+      "rtf": 0.010770063924050631,
+      "rtf_mean": 0.010772531606012657,
+      "parity": {
+        "passed": true,
+        "oracle_passed": true,
+        "gate": {
+          "min_cos": 0.999995,
+          "max_rmse": 1e-05
+        },
+        "win0": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999835,
+          "rmse": 1.0962629153714932e-06,
+          "max_abs": 4.76837158203125e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "stream": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999807,
+          "rmse": 1.1483505078822585e-06,
+          "max_abs": 4.76837158203125e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "final": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999816,
+          "rmse": 1.6623619522543288e-06,
+          "max_abs": 6.198883056640625e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "stream_ref_win0_slice_max_abs": 0.0,
+        "begin_turn_42_bit_exact_max_abs": 0.0,
+        "reset_per_window_max_abs": {
+          "win0": 0.0,
+          "stream": 0.0,
+          "final": 0.0
+        },
+        "begin_turn_42_bit_exact_passed": true,
+        "edge_cases_all_passed": true,
+        "edge_cases_passed": [
+          "final_only_1",
+          "final_only_25",
+          "short_4_plus_final",
+          "short_5_plus_final",
+          "win3_wrap",
+          "long_6_window_crop",
+          "nonfinal_28_final_1"
+        ],
+        "edge_cases_failed": [],
+        "edge_cases": {
+          "final_only_1": {
+            "out_T": [
+              2
+            ],
+            "expected_T": [
+              2
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "1 code is_final=true -> T=2, bit-exact on reset repeat"
+          },
+          "final_only_25": {
+            "out_T": [
+              50
+            ],
+            "expected_T": [
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "25 codes is_final=true -> T=50"
+          },
+          "short_4_plus_final": {
+            "out_T": [
+              2,
+              0
+            ],
+            "expected_T": [
+              2,
+              0
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Min valid non-final n_tokens=4 (4..28 per header); T1=1 leaves conv_tail_ok_=false so non-zero windows cannot follow; turn closed via n_tokens=0,is_final=true (out_T=0) without invalid-window exception."
+          },
+          "short_5_plus_final": {
+            "out_T": [
+              4,
+              50
+            ],
+            "expected_T": [
+              4,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Shortest non-final window that allows a following non-zero window is 5 (T1=2, T=4), then 25 final (T=50)."
+          },
+          "win3_wrap": {
+            "out_T": [
+              50,
+              50,
+              44,
+              44,
+              50
+            ],
+            "expected_T": [
+              50,
+              50,
+              44,
+              44,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Non-final lengths 28,28,25,25 (all <= kDt=28 and >= 5, pointer stride 25) -> final 25; covers est_cnn_ window-parity wrap, crop_caches and is_final."
+          },
+          "long_6_window_crop": {
+            "out_T": [
+              50,
+              44,
+              50,
+              36,
+              50,
+              50
+            ],
+            "expected_T": [
+              50,
+              44,
+              50,
+              36,
+              50,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "6 sequential windows win0..win5 (5 non-final + final); cumulative history exceeds P+100 during the middle non-final windows so crop_caches runs repeatedly across est_cnn_ parities before is_final."
+          },
+          "nonfinal_28_final_1": {
+            "out_T": [
+              50,
+              2
+            ],
+            "expected_T": [
+              50,
+              2
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "28-token non-final followed by minimum 1-token final window."
+          }
+        }
+      },
+      "bench_repeat_max_abs": 0.0,
+      "bench_shapes_ok": true
+    },
+    "a2": {
+      "passed": true,
+      "pci_bdf": "0000:e3:00.0",
+      "warmup": 2,
+      "iters": 8,
+      "vram_bytes": 1003840576,
+      "vram_mib": 957.3369750976562,
+      "vram_bytes_after_free": 0,
+      "turn_ms": {
+        "samples": [
+          61.885355999999994,
+          61.829797,
+          61.863937,
+          61.811116999999996,
+          61.883077,
+          61.927288,
+          61.823966999999996,
+          61.862376999999995
+        ],
+        "median": 61.863157,
+        "mean": 61.86086449999999,
+        "min": 61.811116999999996,
+        "max": 61.927288
+      },
+      "win0_ms": {
+        "samples": [
+          19.599707,
+          19.612637,
+          19.637877,
+          19.580496999999998,
+          19.650797999999998,
+          19.619878,
+          19.625988,
+          19.624357
+        ],
+        "median": 19.6221175,
+        "mean": 19.618967374999997,
+        "min": 19.580496999999998,
+        "max": 19.650797999999998
+      },
+      "stream_ms": {
+        "samples": [
+          20.766928999999998,
+          20.720558999999998,
+          20.71653,
+          20.72038,
+          20.726219,
+          20.802849,
+          20.709329,
+          20.747659
+        ],
+        "median": 20.723388999999997,
+        "mean": 20.73880675,
+        "min": 20.709329,
+        "max": 20.802849
+      },
+      "final_ms": {
+        "samples": [
+          21.51872,
+          21.496601,
+          21.509529999999998,
+          21.51024,
+          21.506059999999998,
+          21.504561,
+          21.48865,
+          21.490361
+        ],
+        "median": 21.5053105,
+        "mean": 21.503090375,
+        "min": 21.48865,
+        "max": 21.51872
+      },
+      "rtf": 0.01957694841772152,
+      "rtf_mean": 0.01957622294303797,
+      "parity": {
+        "passed": true,
+        "oracle_passed": true,
+        "gate": {
+          "min_cos": 0.999995,
+          "max_rmse": 1e-05
+        },
+        "win0": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999841,
+          "rmse": 1.0288587057041436e-06,
+          "max_abs": 4.76837158203125e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "stream": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999778,
+          "rmse": 1.0534545212250207e-06,
+          "max_abs": 6.556510925292969e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "final": {
+          "n": 4000,
+          "out_T": 50,
+          "cos": 0.9999999999999845,
+          "rmse": 1.3365191288732761e-06,
+          "max_abs": 5.4836273193359375e-06,
+          "all_finite": true,
+          "pass": true
+        },
+        "stream_ref_win0_slice_max_abs": 0.0,
+        "begin_turn_42_bit_exact_max_abs": 0.0,
+        "reset_per_window_max_abs": {
+          "win0": 0.0,
+          "stream": 0.0,
+          "final": 0.0
+        },
+        "begin_turn_42_bit_exact_passed": true,
+        "edge_cases_all_passed": true,
+        "edge_cases_passed": [
+          "final_only_1",
+          "final_only_25",
+          "short_4_plus_final",
+          "short_5_plus_final",
+          "win3_wrap",
+          "long_6_window_crop",
+          "nonfinal_28_final_1"
+        ],
+        "edge_cases_failed": [],
+        "edge_cases": {
+          "final_only_1": {
+            "out_T": [
+              2
+            ],
+            "expected_T": [
+              2
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "1 code is_final=true -> T=2, bit-exact on reset repeat"
+          },
+          "final_only_25": {
+            "out_T": [
+              50
+            ],
+            "expected_T": [
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "25 codes is_final=true -> T=50"
+          },
+          "short_4_plus_final": {
+            "out_T": [
+              2,
+              0
+            ],
+            "expected_T": [
+              2,
+              0
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Min valid non-final n_tokens=4 (4..28 per header); T1=1 leaves conv_tail_ok_=false so non-zero windows cannot follow; turn closed via n_tokens=0,is_final=true (out_T=0) without invalid-window exception."
+          },
+          "short_5_plus_final": {
+            "out_T": [
+              4,
+              50
+            ],
+            "expected_T": [
+              4,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Shortest non-final window that allows a following non-zero window is 5 (T1=2, T=4), then 25 final (T=50)."
+          },
+          "win3_wrap": {
+            "out_T": [
+              50,
+              50,
+              44,
+              44,
+              50
+            ],
+            "expected_T": [
+              50,
+              50,
+              44,
+              44,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "Non-final lengths 28,28,25,25 (all <= kDt=28 and >= 5, pointer stride 25) -> final 25; covers est_cnn_ window-parity wrap, crop_caches and is_final."
+          },
+          "long_6_window_crop": {
+            "out_T": [
+              50,
+              44,
+              50,
+              36,
+              50,
+              50
+            ],
+            "expected_T": [
+              50,
+              44,
+              50,
+              36,
+              50,
+              50
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "6 sequential windows win0..win5 (5 non-final + final); cumulative history exceeds P+100 during the middle non-final windows so crop_caches runs repeatedly across est_cnn_ parities before is_final."
+          },
+          "nonfinal_28_final_1": {
+            "out_T": [
+              50,
+              2
+            ],
+            "expected_T": [
+              50,
+              2
+            ],
+            "shapes_ok": true,
+            "all_finite": true,
+            "repeat_max_abs": 0.0,
+            "repeat_bit_exact": true,
+            "pass": true,
+            "note": "28-token non-final followed by minimum 1-token final window."
+          }
+        }
+      },
+      "bench_repeat_max_abs": 0.0,
+      "bench_shapes_ok": true
+    }
+  },
+  "zeinfo": {
+    "standalone_base": {
+      "sha256": "c9908ae19eca70b6528941b503c21275b227c51c433b77ebd2538a761ba64780",
+      "images": 2,
+      "kernels": 30,
+      "spills": 0,
+      "spill_kernels": [],
+      "resource_kernels": [],
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "standalone_opt": {
+      "sha256": "15fe035d7f979939aacd4f073067d9b590ce62c8bb332e31de2916d58c48e9bd",
+      "images": 4,
+      "kernels": 41,
+      "spills": 0,
+      "spill_kernels": [],
+      "resource_kernels": [],
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "full_binary_base": {
+      "sha256": "52530021e31bffa8d5ed36b4693c02901dd7973d59718ee9c8d2b0e08b876ee8",
+      "images": 73,
+      "kernels": 6525,
+      "spills": 6,
+      "private_kernels": 19,
+      "thread_buffer_kernels": 31
+    },
+    "full_binary_opt": {
+      "sha256": "15ce1f491e80a330022f44fe4ab6da966b002202f7b0923ed1c59ea39c3341fd",
+      "images": 74,
+      "kernels": 6536,
+      "spills": 6,
+      "private_kernels": 19,
+      "thread_buffer_kernels": 31
+    },
+    "full_binary_delta": {
+      "images": 1,
+      "kernels": 11,
+      "spills": 0,
+      "private_kernels": 0,
+      "thread_buffer_kernels": 0
+    },
+    "resource_set_equal": true,
+    "new_resource_kernels": [],
+    "mco_resource_kernels": []
+  },
+  "env_check": {
+    "ok": true,
+    "scanned": 69,
+    "total_env_headers": 0,
+    "direct_getenv": 0,
+    "direct_any": 0,
+    "transitive_only": 0,
+    "mutable_sites": 0,
+    "violations": 0
+  },
+  "live_e2e": {
+    "passed": true,
+    "ze_card": 0,
+    "expected_pci": "0000:03:00.0",
+    "startup_s": 13.487,
+    "ready_line": "@@READY arch=qwen35moe ctx=4096 kv=f16 kv_layout=f16 vocab=248168 eos=248046 tp=1 slots=1 mtp=0 mtp_adaptive=0 tok=1 spec=none wide_mtp=0 mode=lossless",
+    "cap_line": "@@CAP g2=1 sampling=1 host_cache=0 vision=1 wide_mask=0 slot_chunk=0 wide_cache=0 lookup=0 video=0 json_schema=1 prefix_ckpt=0 wide_cone=0 cancel=1 wide_sampling=0 fork_kv=0 park=0 audio=1 tts=1 token2wav=1 duplex=1 kv_layout=1 pci_bdfs=0000:03:00.0",
+    "token2wav_ref": {
+      "samples": 75840,
+      "call_ms": [
+        0.03,
+        25.368,
+        41.05
+      ],
+      "wav_write_ms": 6.856,
+      "total_t2w_ms": 73.343,
+      "cos_vs_oracle_wav": 0.9999999495299441,
+      "wav_line": "@@TTS_WAV 75840 3.160000 0.074995155 0.384112835 <tmp>/w75m5e_t2w_ref.wav"
+    },
+    "tts_unit": {
+      "cmd": "TTS_UNIT 1 5 26 0.0 1.05 42",
+      "samples_ms": [
+        34.951,
+        34.587,
+        34.607,
+        34.571
+      ],
+      "median_ms": 34.597,
+      "mean_ms": 34.679,
+      "steady_median_ms": 34.587,
+      "n_codes": 25,
+      "matched_vs_ref25": 24,
+      "all_reps_identical": true
+    },
+    "snap_rewind_match": true,
+    "snap_toks": [
+      "1"
+    ]
+  },
+  "audits": {
+    "carbon_pro_scout": "c9a2589c (n_timesteps=5; FP16 hi+lo FTZ trap -> 3-pass scaled-FP16 x2048)",
+    "carbon_pro_audit": "fe7fb42a PASS_WITH_FIXES (P0=0, P1=0, P2=4; SplitKReduce total_l>0 guard and est_cnn_parity_ T>=CONV_PAD applied)",
+    "codex_astra_6_3_audit": "task-139638 PASS_WITH_FIXES (P0=0, P1=0, P2=7; 30,044 tiles, 6,144 conv rows, KV 1..2,204, 1,462,272 cache combos verified)"
+  }
+}

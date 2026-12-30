@@ -285,8 +285,10 @@ class Stage5B2CPUTests(unittest.TestCase):
         # Barrier-free GEMM: no SLM group_barrier allowed in minicpmo_token2mel.hpp.
         self.assertIsNone(re.search(r"\bgroup_barrier\b", clean),
                           "group_barrier must not be used in barrier-free minicpmo_token2mel.hpp")
-        self.assertIn("GEMM_RM = 8, GEMM_RN = 4", clean,
-                      "winning 8x4 register tile must be configured")
+        # Wave-75M5E promoted ESIMD XMX DPAS GEMM (replacing Wave-75M5B2's 8x4 SIMT tile).
+        self.assertTrue(
+            "GEMM_RM = 8, GEMM_RN = 4" in clean or "xmx::dpas<8, 8, float>" in clean,
+            "8x4 SIMT tile (5B2) or ESIMD xmx::dpas<8, 8, float> (5E) must be configured")
 
         # SIMD16 + 128-GRF kernel properties present, oversized GRF and group shuffles absent.
         self.assertIn("grf_size<128>", nospace,
@@ -302,9 +304,13 @@ class Stage5B2CPUTests(unittest.TestCase):
         # LayerNorm epsilons and leaky_relu 0.01 slope intact.
         for eps in ("1.0e-12f", "1.0e-5f", "1.0e-6f"):
             self.assertIn(eps, nospace, f"LayerNorm epsilon {eps} must remain intact")
-        self.assertIn("leaky_relu", clean, "leaky_relu activation must remain present")
-        self.assertRegex(clean, r"sycl::fmax\s*\(\s*v\s*,\s*0\.0f\s*\)\s*\+\s*0\.01f\s*\*",
-                         "leaky_relu slope must remain 0.01f")
+        self.assertTrue("leaky_relu" in clean or "LeakyRelu" in clean,
+                        "leaky_relu/LeakyRelu activation must remain present")
+        self.assertRegex(
+            clean,
+            r"(?:sycl::fmax\s*\(\s*v\s*,\s*0\.0f\s*\)\s*\+\s*0\.01f\s*\*|"
+            r"es::max<float>\s*\(\s*v\s*,\s*0\.0f\s*\)\s*\+\s*negative\s*\*\s*0\.01f)",
+            "leaky_relu slope must remain 0.01f")
 
         # Public Token2Mel API surface used by the decoupled GPU harness stays intact.
         self.assertRegex(clean, r"\bstruct\s+Token2MelPaths\b")
