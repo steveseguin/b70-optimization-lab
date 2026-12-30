@@ -61,8 +61,8 @@ struct ServerConfig {
     size_t max_ws_sessions = 4;
     size_t max_tts_queue = 8;
     size_t max_http_conns = 16;
-    size_t stt_threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 4, 12);
-    size_t tts_threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 4, 12);
+    size_t stt_threads = std::clamp<size_t>(tts::detail::physical_core_count(), 4, 16);
+    size_t tts_threads = std::clamp<size_t>(tts::detail::physical_core_count(), 4, 16);
 };
 
 inline constexpr size_t kMaxHttpHeaderBytes = 16 * 1024;

@@ -93,8 +93,8 @@ struct Args {
     std::string host = "127.0.0.1", cors_origins, auth_token_file;
     int port = 0;
     size_t max_ws_sessions = 4, max_tts_queue = 8;
-    size_t stt_threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 4, 12);
-    size_t tts_threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 4, 12);
+    size_t stt_threads = std::clamp<size_t>(tts::detail::physical_core_count(), 4, 16);
+    size_t tts_threads = std::clamp<size_t>(tts::detail::physical_core_count(), 4, 16);
     double speed = 1.0;
     uint64_t seed = 0;
     size_t threads = 0;
@@ -128,8 +128,8 @@ void print_usage(std::FILE* f) {
 #endif
         "  --max-ws-sessions N   max concurrent WebSocket sessions, default 4\n"
         "  --max-tts-queue N     max queued TTS requests, default 8\n"
-        "  --stt-threads N       Whisper worker threads in --serve, default 6\n"
-        "  --tts-threads N       Kokoro worker threads in --serve, default 6\n\n"
+        "  --stt-threads N       Whisper worker threads in --serve, default: physical cores (4..16)\n"
+        "  --tts-threads N       Kokoro worker threads in --serve, default: physical cores (4..16)\n\n"
         "Options:\n"
         "  --text STRING         input text\n"
         "  --in FILE.wav         input audio for --vad and --stt (any rate; resampled to 16 kHz)\n"

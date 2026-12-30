@@ -954,6 +954,7 @@ public:
         if (pcm.empty()) throw std::invalid_argument("whisper: empty audio input");
         for (float v : pcm) if (!std::isfinite(v)) throw std::invalid_argument("whisper: non-finite input sample");
         const std::lock_guard<std::mutex> lock(mu_);
+        tts::detail::ScopedMatCache mat_cache_guard(mat_cache_);
         const auto t0 = std::chrono::steady_clock::now();
         Transcript r;
         r.audio_s = seconds(pcm.size());
@@ -1071,6 +1072,7 @@ private:
     WhisperModel model_;
     WhisperTokenizer tokenizer_;
     LogMel mel_;
+    mutable tts::detail::MatCache mat_cache_;
     mutable std::mutex mu_;
 };
 
