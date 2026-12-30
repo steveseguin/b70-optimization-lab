@@ -22,6 +22,9 @@
 // gathers, merges) is launched once for all of them; full attention is launched per chunk, so no chunk ever attends to
 // another and every row keeps the bits of a chunk encoded alone.
 //
+// Wave-75M5I: encode_rgb uploads the 8-bit picture once and resizes, slices, normalizes and patchifies it on the card,
+// with the bits of the host code (slice_and_preprocess_rgb + patchify_hwc), which stays as the reference.
+//
 // The part before B70_MINICPMO_CPU_ONLY needs the C++ standard library only. This header reads no process environment:
 // the caller passes fast_fp16. Every kernel requests 128 GRFs. Host staging uses ordinary pageable vectors.
 
@@ -34,6 +37,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -497,7 +501,7 @@ inline bool parse_i_command_fields(const std::vector<std::string_view>& fields, 
     return true;
 }
 
-// Zero-getenv() stage-timer bundle matching bench_vision.py 12-stage parser keys.
+// Environment-free stage-timer bundle matching bench_vision.py 12-stage parser keys.
 struct StageTimers {
     double sha256_rgb_ms = 0.0;
     double pil_bicubic_resize_slice_norm_ms = 0.0;
@@ -925,14 +929,22 @@ public:
         try { q.wait(); } catch (...) {}   // the allocations are freed after this
     }
 
-    size_t vram_bytes() const { return weights.capacity_bytes() + scratch.capacity_bytes(); }
+    size_t vram_bytes() const {
+        return weights.capacity_bytes() + scratch.capacity_bytes() + raw_rgb_dev.capacity_bytes() +
+               horiz_tmp_dev.capacity_bytes() + taps_overview.capacity_bytes() + taps_refined.capacity_bytes();
+    }
     int proj_dim() const { return proj; }
     int patch_size() const { return PATCH; }
     int image_size() const { return IMAGE_SIZE; }
+    std::array<float, 3> image_mean() const { return {mean[0], mean[1], mean[2]}; }
+    std::array<float, 3> image_std() const { return {stdv[0], stdv[1], stdv[2]}; }
 
     // rgb is [h][w][3]. fast_fp16: single-pass GEMMs with activations rounded to FP16; otherwise the exact two-pass ones.
     // max_slice_nums: 0 uses scoped host request setting (default 9 full-detail lossless); explicit 1..9 overrides.
-    // timers: optional zero-getenv() stage-timer sink (falls back to scoped host request sink when null; 0 overhead if both null).
+    // timers: optional environment-free stage-timer sink (falls back to scoped host request sink when null; 0 overhead if both null).
+    //   d2h_h2d_handoff_ms: RGB8 upload and embedding download; pil_bicubic_resize_slice_norm_ms: filter tables and
+    //   horizontal passes; patchify_hwc_ms: vertical pass, crop, normalization and patches (one kernel).
+    // keep_preproc also fills preproc_rgb with the host code, untimed; embd still comes from the GPU path.
     EncodedImage encode_rgb(const uint8_t* rgb, int w, int h, bool fast_fp16 = false, bool keep_preproc = false,
                             int max_slice_nums = 0, StageTimers* timers = nullptr) {
         if (!rgb) throw std::invalid_argument("minicpmo vision: no picture");
@@ -949,48 +961,33 @@ public:
         // Refuse a chunk the encoder cannot take before resizing anything.
         detail::checked_patches(plan.overview_w, plan.overview_h);
         for (const SliceBox& s : plan.slices) detail::checked_patches(s.w, s.h);
-        std::vector<PreprocChunk> chunks;
-        if (timing) {
-            const auto t0 = std::chrono::steady_clock::now();
-            chunks = slice_and_preprocess_rgb(rgb, w, h, plan, mean, stdv);
-            local_t.pil_bicubic_resize_slice_norm_ms =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        } else {
-            chunks = slice_and_preprocess_rgb(rgb, w, h, plan, mean, stdv);
-        }
         EncodedImage image;
         image.grid_x = plan.grid_x;
         image.grid_y = plan.grid_y;
-        image.chunks.resize(chunks.size());
-        for (size_t i = 0; i < chunks.size(); ++i) {
+        image.chunks.resize(1 + plan.slices.size());
+        for (size_t i = 0; i < image.chunks.size(); ++i) {
+            const SliceBox box = chunk_box(plan, i);
             EncodedChunk& out = image.chunks[i];
-            out.nx = chunks[i].nx;
-            out.ny = chunks[i].ny;
+            out.nx = box.w;
+            out.ny = box.h;
             out.grid_x = out.nx / ALIGN;
             out.grid_y = out.ny / ALIGN;
             out.n_tokens = out.grid_x * out.grid_y;
-            out.is_slice = chunks[i].is_slice;
+            out.is_slice = i > 0;
         }
-        // Equally sized chunks share a pass; each result returns to its chunk's own place.
-        std::vector<bool> done(chunks.size(), false);
-        for (size_t first = 0; first < chunks.size(); ++first) {
-            if (done[first]) continue;
-            std::vector<size_t> members = detail::next_batch(chunks, done, first);
-            const int nx = chunks[first].nx, ny = chunks[first].ny;
-            members.resize(size_t(reserve_batch(detail::checked_patches(nx, ny), int(members.size()))));
-            std::vector<const float*> pixels;
+        if (keep_preproc) {
+            auto host = slice_and_preprocess_rgb(rgb, w, h, plan, mean, stdv);
+            for (size_t i = 0; i < host.size(); ++i) image.chunks[i].preproc_rgb = std::move(host[i].rgb_hwc);
+        }
+        StageTimers* stages = timing ? &local_t : nullptr;
+        // Declared after the host buffers: on an exception they drain the queue before rgb and embd can go away.
+        const ::b70::vit_preproc::DrainOnThrow drain_overview(q, taps_overview), drain_refined(q, taps_refined);
+        RgbPass pass = begin_rgb(rgb, w, h, plan, stages);
+        for_each_batch(image.chunks, [&](const std::vector<size_t>& members, int nx, int ny) {
             std::vector<std::vector<float>*> rows;
-            for (size_t i : members) {
-                pixels.push_back(chunks[i].rgb_hwc.data());
-                rows.push_back(&image.chunks[i].embd);
-            }
-            encode_batch(pixels, nx, ny, fast_fp16, rows, timing ? &local_t : nullptr);
-            for (size_t i : members) {
-                if (keep_preproc) image.chunks[i].preproc_rgb = std::move(chunks[i].rgb_hwc);
-                else std::vector<float>().swap(chunks[i].rgb_hwc);
-                done[i] = true;
-            }
-        }
+            for (size_t i : members) rows.push_back(&image.chunks[i].embd);
+            encode_pixels(nx, ny, fast_fp16, rows, stages, [&] { write_patches(pass, members, stages); });
+        });
         local_t.chunks = int(image.chunks.size());
         if (timers) {
             timers->pil_bicubic_resize_slice_norm_ms += local_t.pil_bicubic_resize_slice_norm_ms;
@@ -1010,6 +1007,46 @@ public:
             host_timers->max_slice_nums = eff_max_slices;
         }
         return image;
+    }
+
+    struct GpuPreprocChunk {
+        int nx = 0, ny = 0, gw = 0, gh = 0, patches = 0;
+        bool is_slice = false;
+        std::vector<float> patches_padded;  // [patches][KP_PAD] (+0.0f pad in cols 588..591)
+    };
+    struct GpuPreprocResult {
+        SlicePlan plan;
+        std::vector<GpuPreprocChunk> chunks;
+    };
+    // For tests: the patches encode_rgb feeds to the tower, in the same batches, read back instead of encoded.
+    GpuPreprocResult preproc_rgb_gpu(const uint8_t* rgb, int w, int h, int max_slice_nums = MAX_SLICES) {
+        if (!rgb) throw std::invalid_argument("minicpmo vision: no picture");
+        GpuPreprocResult result;
+        result.plan = plan_slices(w, h, IMAGE_SIZE, PATCH, validate_max_slice_nums(max_slice_nums));
+        result.chunks.resize(1 + result.plan.slices.size());
+        for (size_t i = 0; i < result.chunks.size(); ++i) {
+            const SliceBox box = chunk_box(result.plan, i);
+            GpuPreprocChunk& c = result.chunks[i];
+            c.patches = detail::checked_patches(box.w, box.h);
+            c.nx = box.w;
+            c.ny = box.h;
+            c.gw = box.w / PATCH;
+            c.gh = box.h / PATCH;
+            c.is_slice = i > 0;
+        }
+        const ::b70::vit_preproc::DrainOnThrow drain_overview(q, taps_overview), drain_refined(q, taps_refined);
+        RgbPass pass = begin_rgb(rgb, w, h, result.plan, nullptr);
+        for_each_batch(result.chunks, [&](const std::vector<size_t>& members, int nx, int ny) {
+            const size_t in_floats = size_t(detail::checked_patches(nx, ny)) * KP_PAD;
+            write_patches(pass, members, nullptr);
+            for (size_t b = 0; b < members.size(); ++b) {
+                std::vector<float>& out = result.chunks[members[b]].patches_padded;
+                out.resize(in_floats);
+                q.memcpy(out.data(), d_pix + b * in_floats, in_floats * sizeof(float));
+            }
+            q.wait_and_throw();
+        });
+        return result;
     }
 
     // One normalized chunk [ny][nx][3] -> [(nx / 56) * (ny / 56)][proj_dim].
@@ -1048,11 +1085,15 @@ private:
     DeviceContext& device;
     sycl::queue& q;
     ::b70::vit_preproc::DeviceBytes weights, scratch;
+    // The 8-bit picture and one horizontal pass over it. Both keep the size of the largest picture so far.
+    ::b70::vit_preproc::DeviceBytes raw_rgb_dev, horiz_tmp_dev;
+    ::b70::vit_preproc::TapCache taps_overview, taps_refined;
     float mean[3] = {}, stdv[3] = {};
     int proj = 0;
 
     Linear patch;
     const float* pos_table = nullptr;
+    const float* d_norm_lut = nullptr;   // [3][256], build_norm_lut
     std::array<Block, NL> blocks{};
     Norm merger_ln, ds_ln, post_ln, input_norm;
     Linear merger_qkv, merger_o, ds_up, ds_down, mm_up, mm_down;
@@ -1287,12 +1328,19 @@ private:
         input_norm = load_norm(g, a, "mm.input_norm", CAT);
         mm_up = load_linear(g, a, "mm.up", CAT, CAT);
         mm_down = load_linear(g, a, "mm.down", CAT, proj);
+        {
+            const auto lut = build_norm_lut(mean, stdv);
+            static_assert(sizeof(lut) == 3 * 256 * sizeof(float));
+            const size_t off = a.take(sizeof(lut));
+            a.upload(off, lut.data(), sizeof(lut), nullptr);
+            d_norm_lut = a.at<float>(off);
+        }
     }
 
     // ---- scratch ----
 
     // Scratch for a batch of `count` chunks of n_chunk patches. When the card cannot hold it, the batch is halved until
-    // it fits; only a single chunk that does not fit is an error. Returns the batch size. Queue idle.
+    // it fits; only a single chunk that does not fit is an error. Returns the batch size. No queued work uses the scratch.
     int reserve_batch(int n_chunk, int count) {
         for (;; count /= 2) {
             try {
@@ -1310,7 +1358,7 @@ private:
         }
     }
 
-    // Only called with the queue idle. After a failed growth the encoder has no scratch and the next call retries.
+    // Only called while no queued work uses the scratch. After a failed growth the encoder has no scratch and the next call retries.
     // `patches` counts all chunks of a batch. 6144 patches take 47232 + proj / 4 bytes each: ~280 MiB at proj = 2048.
     void reserve_scratch(int patches) {
         if (patches <= scratch_patches) return;
@@ -1377,35 +1425,134 @@ private:
         d_final_idx = d_ds_idx + n;
     }
 
+    // ---- picture to patches ----
+
+    // Runs work. With timers it ends with a wait, so the stage's time includes the device work.
+    template <class Work>
+    void stage(StageTimers* timers, double StageTimers::*ms, Work&& work) {
+        if (!timers) { work(); return; }
+        const auto t0 = std::chrono::steady_clock::now();
+        work();
+        q.wait_and_throw();
+        timers->*ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    // Chunk 0 is the overview, chunk i > 0 is slice i - 1.
+    static SliceBox chunk_box(const SlicePlan& plan, size_t i) {
+        return i == 0 ? SliceBox{0, 0, plan.overview_w, plan.overview_h} : plan.slices[i - 1];
+    }
+
+    // Equally sized chunks share a pass. run(members, nx, ny) gets their positions in `chunks`, with scratch reserved
+    // for all of them, and must leave no queued work on the scratch.
+    template <class Chunk, class Run>
+    void for_each_batch(const std::vector<Chunk>& chunks, Run&& run) {
+        std::vector<bool> done(chunks.size(), false);
+        for (size_t first = 0; first < chunks.size(); ++first) {
+            if (done[first]) continue;
+            std::vector<size_t> members = detail::next_batch(chunks, done, first);
+            const int nx = chunks[first].nx, ny = chunks[first].ny;
+            members.resize(size_t(reserve_batch(detail::checked_patches(nx, ny), int(members.size()))));
+            run(std::as_const(members), nx, ny);
+            for (size_t i : members) done[i] = true;
+        }
+    }
+
+    // One picture on the card. The overview's and the slices' horizontal passes take turns in horiz_tmp_dev.
+    struct RgbPass {
+        const SlicePlan& plan;
+        int w, h;
+        const uint8_t* raw;
+        uint8_t* horiz;
+        bool refined_h_ready = false;   // horiz holds the slices' pass
+    };
+
+    // Uploads the picture and prepares both filter tables. rgb must stay valid until the queue has been waited on.
+    RgbPass begin_rgb(const uint8_t* rgb, int w, int h, const SlicePlan& plan, StageTimers* timers) {
+        const size_t bytes = size_t(w) * size_t(h) * 3;   // at most 12 GiB: plan_slices bounds both sides
+        uint8_t* raw = raw_rgb_dev.reserve(device, bytes);
+        stage(timers, &StageTimers::d2h_h2d_handoff_ms, [&] { q.memcpy(raw, rgb, bytes); });
+        uint8_t* horiz = nullptr;
+        stage(timers, &StageTimers::pil_bicubic_resize_slice_norm_ms, [&] {
+            size_t horiz_bytes = 0;
+            auto prepare = [&](::b70::vit_preproc::TapCache& taps, int rw, int rh) {
+                taps.prepare(device, q, w, h, rw, rh, ::b70::vit_preproc::Filter::PilBicubic);
+                if (w != rw) horiz_bytes = std::max(horiz_bytes, size_t(rw) * size_t(taps.src_row_count()) * 3);
+            };
+            prepare(taps_overview, plan.overview_w, plan.overview_h);
+            if (!plan.slices.empty()) prepare(taps_refined, plan.refined_w, plan.refined_h);
+            // Sized for both passes now: growing between them would free rows that a queued kernel still reads.
+            if (horiz_bytes) horiz = horiz_tmp_dev.reserve(device, horiz_bytes);
+        });
+        return {plan, w, h, raw, horiz};
+    }
+
+    // Queues the patches of chunk members[b] into d_pix + b * [patches][KP_PAD]. The in-order queue lets a batch hold
+    // the overview and slices: the overview's patches are written before the slices' pass overwrites horiz.
+    void write_patches(RgbPass& pass, const std::vector<size_t>& members, StageTimers* timers) {
+        for (size_t b = 0; b < members.size(); ++b) {
+            const bool is_slice = members[b] > 0;
+            const SliceBox box = chunk_box(pass.plan, members[b]);
+            const ::b70::vit_preproc::TapCache& taps = is_slice ? taps_refined : taps_overview;
+            const int rw = is_slice ? pass.plan.refined_w : pass.plan.overview_w;
+            const int rh = is_slice ? pass.plan.refined_h : pass.plan.overview_h;
+            const bool horizontal = pass.w != rw, vertical = pass.h != rh;
+            if (horizontal && !(is_slice && pass.refined_h_ready)) {
+                stage(timers, &StageTimers::pil_bicubic_resize_slice_norm_ms, [&] {
+                    ::b70::vit_preproc::resize_h(q, pass.raw, pass.horiz, pass.w, pass.h, rw, taps.horizontal(),
+                                                 taps.first_src_row(), taps.src_row_count());
+                });
+                pass.refined_h_ready = is_slice;
+            }
+            ::b70::vit_preproc::PatchSpec spec{PATCH, 1, KP_PAD, 0};
+            spec.crop_x = box.x;
+            spec.crop_y = box.y;
+            spec.out_w = box.w;
+            spec.out_h = box.h;
+            spec.src_row_origin = horizontal ? taps.first_src_row() : 0;
+            spec.norm_lut = d_norm_lut;
+            spec.zero_pad_tail = true;
+            float* dst = d_pix + b * size_t(detail::checked_patches(box.w, box.h)) * KP_PAD;
+            stage(timers, &StageTimers::patchify_hwc_ms, [&] {
+                ::b70::vit_preproc::patchify_crop(q, horizontal ? pass.horiz : pass.raw, dst, rw,
+                                                  horizontal ? taps.src_row_count() : pass.h, spec, taps.vertical(),
+                                                  vertical);
+            });
+        }
+    }
+
+    // ---- patches to embeddings ----
+
     // Normalized chunks of one size, each [ny][nx][3] -> (*out[b]) [(nx / 56) * (ny / 56)][proj_dim].
     void encode_batch(const std::vector<const float*>& chunks, int nx, int ny, bool fast,
                       const std::vector<std::vector<float>*>& out, StageTimers* timers) {
-        // With timers every stage ends with a wait, so its time includes the device work.
-        auto stage = [&](double StageTimers::*ms, auto&& work) {
-            if (!timers) { work(); return; }
-            const auto t0 = std::chrono::steady_clock::now();
-            work();
-            q.wait_and_throw();
-            timers->*ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        };
-        const int n_chunk = detail::checked_patches(nx, ny), batch = int(chunks.size());
-        const size_t in_floats = size_t(n_chunk) * KP_PAD, out_floats = size_t(n_chunk / (MERGE * MERGE)) * size_t(proj);
+        const size_t in_floats = size_t(detail::checked_patches(nx, ny)) * KP_PAD;
         std::vector<float> pixels;
-        stage(&StageTimers::patchify_hwc_ms, [&] {
+        stage(timers, &StageTimers::patchify_hwc_ms, [&] {
             pixels.assign(chunks.size() * in_floats, 0.0f);
             for (size_t b = 0; b < chunks.size(); ++b)
                 detail::patchify_hwc_into(chunks[b], nx, ny, KP_PAD, pixels.data() + b * in_floats);
         });
-        for (std::vector<float>* rows : out) rows->resize(out_floats);
-        const detail::DrainOnThrow drain(q);   // declared after the host buffers: drains before they are freed
-        reserve_scratch(batch * n_chunk);
-        stage(&StageTimers::index_upload_ms, [&] { prepare_indices(nx / PATCH, ny / PATCH); });
-        stage(&StageTimers::d2h_h2d_handoff_ms, [&] {
-            q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
-            q.wait_and_throw();
+        encode_pixels(nx, ny, fast, out, timers, [&] {
+            stage(timers, &StageTimers::d2h_h2d_handoff_ms, [&] {
+                q.memcpy(d_pix, pixels.data(), pixels.size() * sizeof(float));
+                q.wait_and_throw();
+            });
         });
-        stage(&StageTimers::vit_gpu_ms, [&] { forward_batch(n_chunk, batch, fast); });
-        stage(&StageTimers::d2h_h2d_handoff_ms, [&] {
+    }
+
+    // fill() writes or queues the patches of out.size() chunks of nx x ny pixels into d_pix. Ends with the queue idle.
+    template <class Fill>
+    void encode_pixels(int nx, int ny, bool fast, const std::vector<std::vector<float>*>& out, StageTimers* timers,
+                       Fill&& fill) {
+        const int n_chunk = detail::checked_patches(nx, ny), batch = int(out.size());
+        const size_t out_floats = size_t(n_chunk / (MERGE * MERGE)) * size_t(proj);
+        for (std::vector<float>* rows : out) rows->resize(out_floats);
+        const detail::DrainOnThrow drain(q);   // the caller's host buffers outlive it
+        reserve_scratch(batch * n_chunk);
+        stage(timers, &StageTimers::index_upload_ms, [&] { prepare_indices(nx / PATCH, ny / PATCH); });
+        fill();
+        stage(timers, &StageTimers::vit_gpu_ms, [&] { forward_batch(n_chunk, batch, fast); });
+        stage(timers, &StageTimers::d2h_h2d_handoff_ms, [&] {
             for (size_t b = 0; b < out.size(); ++b)
                 q.memcpy(out[b]->data(), d_out + b * out_floats, out_floats * sizeof(float));
             q.wait_and_throw();

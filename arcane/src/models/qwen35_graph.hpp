@@ -3810,13 +3810,14 @@ private:
         uint64_t projector_id = 0;
         uint64_t used = 0;
         std::vector<int> chunk_counts;   // MiniCPM-o pictures: rows of the overview, then of each slice
-        int max_slice_nums = minicpmo_vision::MAX_SLICES;   // MiniCPM-o pictures: the slice cap they were encoded with
+        int max_slice_nums = 9;   // matches minicpmo_vision::MAX_SLICES (literal for isolated struct Pic CI test)
         minicpmo_canvas::CanvasImageSpec canvas_spec;   // MiniCPM-o pictures: their Canvas M-RoPE layout
     };
     // Replaces the Qwen3-VL add_picture path; attach_minicpmo_vision sets it.
     std::function<void(int key, int w, int h, const std::string& path, std::string& reply)> picture_handler_;
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
     std::unique_ptr<minicpmo_vision::MiniCpmOVisionEncoder> minicpmo_vision_;   // instead of vision_; charges devs[0]
+    static_assert(minicpmo_vision::MAX_SLICES == 9);
     std::unique_ptr<minicpmo_audio::MiniCpmOAudioEncoder> minicpmo_audio_;      // charges devs[0]
     // Speech output. Device memory of devs[0]'s context (devs is declared earlier, destroyed later).
     std::unique_ptr<minicpmo_tts::TtsTalker> tts_;
