@@ -1983,9 +1983,13 @@ class W75M5MServerEndToEndAdapterTests(unittest.TestCase):
                 cancel_event: threading.Event,
                 sampling=None,
                 on_tx_id=None,
+                prepare_prompt_locked=None,
             ):
                 _ = (max_tokens, stop_ids, cancel_event, sampling)
-                self.engine.fed_prompts.append(list(prompt_ids))
+                with self.engine.lock:
+                    if prepare_prompt_locked is not None:
+                        prompt_ids = prepare_prompt_locked(prompt_ids)
+                    self.engine.fed_prompts.append(list(prompt_ids))
                 if callable(on_tx_id):
                     on_tx_id(1)
                 for tid in tok.encode("Ok.", parse_special=False):
@@ -2393,10 +2397,14 @@ class WaveCWMultiReplicaOwnershipAndRaceTests(unittest.TestCase):
                 cancel_event: threading.Event,
                 sampling=None,
                 on_tx_id=None,
+                prepare_prompt_locked=None,
             ):
                 _ = (max_tokens, stop_ids, cancel_event, sampling)
-                self.engine.validate_prompt_ids(prompt_ids)
-                self.engine.fed_prompts.append(list(prompt_ids))
+                with self.engine.lock:
+                    if prepare_prompt_locked is not None:
+                        prompt_ids = prepare_prompt_locked(prompt_ids)
+                    self.engine.validate_prompt_ids(prompt_ids)
+                    self.engine.fed_prompts.append(list(prompt_ids))
                 if callable(on_tx_id):
                     on_tx_id(1)
                 for tid in tok.encode("Ok.", parse_special=False):
@@ -2830,10 +2838,14 @@ class WaveCZEvictionLifetimeAndBridgeLockRaceTests(unittest.TestCase):
                 cancel_event: threading.Event,
                 sampling=None,
                 on_tx_id=None,
+                prepare_prompt_locked=None,
             ):
                 _ = (max_tokens, stop_ids, cancel_event, sampling)
-                self.engine.validate_prompt_ids(prompt_ids)
-                self.engine.fed_prompts.append(list(prompt_ids))
+                with self.engine.lock:
+                    if prepare_prompt_locked is not None:
+                        prompt_ids = prepare_prompt_locked(prompt_ids)
+                    self.engine.validate_prompt_ids(prompt_ids)
+                    self.engine.fed_prompts.append(list(prompt_ids))
                 if callable(on_tx_id):
                     on_tx_id(1)
                 for tid in tok.encode("Ok.", parse_special=False):
@@ -3126,6 +3138,481 @@ class WaveCZEvictionLifetimeAndBridgeLockRaceTests(unittest.TestCase):
                     eng.close_attached()
                     us._close_worker_shm_ring(eng, send_close=False)
                     voice.close()
+
+
+# ---------------------------------------------------------------------------
+# 3f. Wave DB (#796): Atomic Wire+Shadow Registration & Locked Prefill Validation
+# ---------------------------------------------------------------------------
+
+class WaveDBShadowTrackerOrderingAndPrefillLockTests(unittest.TestCase):
+    """Seals the 19:50Z #796 shadow-tracker inversion race & prompt()-to-F TOCTOU window."""
+
+    def test_1_concurrent_ia_ib_interleaving_preserves_native_vs_shadow_lru_order(self) -> None:
+        """Concurrent I(A) & I(B) (and SHM IS(A) & HTTP I(B)) on a 1-picture cache cannot invert LRU order."""
+        tok = _MiniCpmO55MockTokenizer()
+        for scenario in ("http_i_vs_http_i", "realtime_shm_vs_http_i"):
+            with self.subTest(scenario=scenario):
+                use_shm = scenario == "realtime_shm_vs_http_i"
+                worker = _InMemoryPipeEngineWorker(
+                    vision_framing="minicpmo5",
+                    shm_ring=use_shm,
+                    vision_chunks=True,
+                    max_slice_nums=True,
+                    full_chunks=(66, 64),  # 130 rows * 1024 B = 130 KiB => 1-picture cache under 200 KiB cap!
+                    overview_chunks=(66,),
+                    picture_host_cache_bytes=200 * 1024,
+                    picture_row_bytes=1024,
+                    fail_on_evicted_prompt_id=True,
+                )
+                worker.worker_id = f"mco-order-{scenario}"
+                worker.worker_generation = 0
+                worker.proc = types.SimpleNamespace(pid=8001, poll=lambda: None)
+                worker.ready = True
+                worker._picture_id_base = 300000
+                worker._next_first_id = 300000
+
+                wire_order: list[int] = []
+                shadow_order: list[int] = []
+                a_at_shadow = threading.Event()
+                release_a_shadow = threading.Event()
+                b_started = threading.Event()
+                b_wire_entered = threading.Event()
+                orig_write_all = worker._write_all
+                orig_record = us._record_worker_picture_residency
+                a_key_holder: list[int] = []
+                errors: list[BaseException] = []
+                results: dict[str, Any] = {}
+
+                def tracked_write_all(data: bytes) -> None:
+                    line = data.decode("utf-8", errors="replace").strip()
+                    parts = line.split()
+                    if parts and parts[0] in ("I", "IS"):
+                        k = int(parts[1])
+                        wire_order.append(k)
+                        if a_key_holder and k != a_key_holder[0]:
+                            b_wire_entered.set()
+                    orig_write_all(data)
+
+                worker._write_all = tracked_write_all
+
+                def paused_record(eng, picture_key, first_id, total_rows, *, cached=False):
+                    if eng is worker and not a_key_holder:
+                        a_key_holder.append(picture_key)
+                        a_at_shadow.set()
+                        # Hold Thread A right before updating shadow state while Thread B tries to run I(B)!
+                        release_a_shadow.wait(timeout=5.0)
+                    shadow_order.append(picture_key)
+                    return orig_record(eng, picture_key, first_id, total_rows, cached=cached)
+
+                adapter = (
+                    us.MiniCpmOEngineVideoAdapter(session_id="sess_db_order", engine=worker, tok=tok)
+                    if use_shm
+                    else None
+                )
+                try:
+                    with mock.patch.object(us, "_record_worker_picture_residency", paused_record):
+                        def run_a() -> None:
+                            try:
+                                if use_shm:
+                                    frame = ovp.VideoFrame(
+                                        frame_seq=1, timestamp_ms=100, width=8, height=8,
+                                        rgb_bytes=_make_rgb(8, 8, 11),
+                                    )
+                                    dec = ovp.FrameScheduleDecision(
+                                        frame_seq=1, timestamp_ms=100, policy="full",
+                                        max_slice_nums=9, estimated_visual_tokens=578,
+                                        scope_label="fresh_full_detail", session_scope="full",
+                                        fidelity_class="lossless_full", is_fresh_full_detail=True,
+                                        is_hd_frame=True,
+                                    )
+                                    enc = adapter.encode_frame(frame, dec)
+                                    results["a"] = (enc["picture_key"], enc["first_id"], enc["total_rows"])
+                                else:
+                                    pic_a = us._register_image(worker, (8, 8, _make_rgb(8, 8, 11)))
+                                    results["a"] = (pic_a.key, int(pic_a[0]), len(pic_a))
+                            except BaseException as exc:
+                                errors.append(exc)
+
+                        def run_b() -> None:
+                            try:
+                                b_started.set()
+                                pic_b = us._register_image(worker, (8, 8, _make_rgb(8, 8, 22)))
+                                results["b"] = (pic_b.key, int(pic_b[0]), len(pic_b))
+                            except BaseException as exc:
+                                errors.append(exc)
+
+                        th_a = threading.Thread(target=run_a, daemon=True)
+                        th_a.start()
+                        # Wait deterministically until Thread A finished wire I(A)/IS(A) and entered shadow publish!
+                        self.assertTrue(a_at_shadow.wait(timeout=5.0))
+
+                        # Spawn Thread B trying to run I(B) while Thread A has not yet recorded A in shadow tracker!
+                        th_b = threading.Thread(target=run_b, daemon=True)
+                        th_b.start()
+                        self.assertTrue(b_started.wait(timeout=5.0))
+                        # Because worker.lock serializes wire+shadow atomically, Thread B MUST NOT enter wire I(B)!
+                        self.assertFalse(
+                            b_wire_entered.wait(timeout=0.05),
+                            "Thread B entered wire I(B) before Thread A published A to shadow tracker!",
+                        )
+
+                        # Release Thread A -> finishes shadow publish + releases worker.lock -> Thread B runs cleanly!
+                        release_a_shadow.set()
+                        th_a.join(timeout=5.0)
+                        th_b.join(timeout=5.0)
+                        self.assertFalse(th_a.is_alive())
+                        self.assertFalse(th_b.is_alive())
+                        self.assertEqual(errors, [])
+
+                    key_a, fid_a, rows_a = results["a"]
+                    key_b, fid_b, rows_b = results["b"]
+                    self.assertNotEqual(key_a, key_b)
+                    # Wire order == Shadow order (zero inversion!)
+                    self.assertEqual(wire_order, [key_a, key_b])
+                    self.assertEqual(shadow_order, [key_a, key_b])
+                    # Native cache residency == Shadow tracker residency (ONLY B resident, A evicted!)
+                    self.assertEqual(list(worker._mock_host_cache.keys()), [key_b])
+                    self.assertEqual(us._engine_picture_cache_tracker(worker).stats()["resident_keys"], [key_b])
+                    self.assertFalse(
+                        us._is_worker_picture_resident(worker, picture_key=key_a, first_id=fid_a, total_rows=rows_a)
+                    )
+                    self.assertTrue(
+                        us._is_worker_picture_resident(worker, picture_key=key_b, first_id=fid_b, total_rows=rows_b)
+                    )
+                    self.assertIn(fid_a, worker._mock_evicted_ids)
+                    self.assertIn(fid_b, worker._mock_resident_ids)
+                finally:
+                    release_a_shadow.set()
+                    if adapter is not None:
+                        adapter.on_close("sess_db_order")
+                    worker.close_attached()
+                    us._close_worker_shm_ring(worker, send_close=False)
+
+    def _make_real_engine_worker_for_locked_prefill(
+        self,
+        *,
+        supports_cancel: bool,
+        max_owned_frame_bytes: int | None = None,
+    ) -> tuple[us.EngineWorker, list[str], dict[str, Any]]:
+        """Construct a genuine universal_server.EngineWorker backed by an in-memory 1-picture mock pipe."""
+        ew = object.__new__(us.EngineWorker)
+        ew.lock = threading.Lock()
+        ew._tx_lock = threading.RLock()
+        ew._tx_seq = 0
+        ew._active_tx = 0
+        ew._cancel_sent = False
+        ew._cancel_write_failed = False
+        ew._drain_timeout = 5.0
+        ew._drain_deadline = None
+        ew._stall_timeout = 30.0
+        ew._prefill_stall_timeout = 30.0
+        ew._reply_timeout_override = None
+        ew._reply_phase = ""
+        ew._reply_command = ""
+        ew._json_active = False
+        ew._sampling_active = False
+        ew._rx_buf = bytearray()
+        ew.arch = "qwen35moe"
+        ew.mode = "balanced"
+        ew.kv = "f16"
+        ew.tp = 1
+        ew.mtp = 0
+        ew.has_g2 = True
+        ew.supports_cancel = supports_cancel
+        ew.supports_sampling = False
+        ew.supports_json_schema = False
+        ew.supports_prefix_ckpt = False
+        ew.supports_vision = True
+        ew.supports_max_slice_nums = True
+        ew.supports_shm_ring = False
+        ew._vision_shm_ring = None
+        ew._vision_shm_ring_failed = False
+        ew.native_text_chat = ""
+        ew.recovery_resets = 0
+        ew.slots = 1
+        ew.ctx = 8192
+        ew.eos_id = _MCO_ID_IM_END
+        ew.vision = "mmproj-minicpmo55.gguf"
+        ew.model_path = "MiniCPM-o-5_5-Q4_K_M.gguf"
+        ew.vision_framing = "minicpmo5"
+        ew.capabilities = {
+            "vision": "1",
+            "vision_chunks": "1",
+            "vision_framing": "minicpmo5",
+            "max_slice_nums": "1",
+            "shm_ring": "0",
+        }
+        ew.broken = False
+        ew.ready = True
+        ew.worker_id = f"real-ew-cancel={int(supports_cancel)}"
+        ew.worker_generation = 0
+        ew.proc = types.SimpleNamespace(pid=8200 + int(supports_cancel), poll=lambda: None)
+        ew.picture_host_cache_bytes = 200 * 1024
+        ew.picture_row_bytes = 1024
+        if max_owned_frame_bytes is not None:
+            ew.omni_video_max_owned_frame_bytes = max_owned_frame_bytes
+
+        wire_cmds: list[str] = []
+        state: dict[str, Any] = {
+            "replies": [],
+            "next_first_id": 300000,
+            "host_cache": OrderedDict(),
+            "host_bytes": 0,
+            "resident_ids": set(),
+            "evicted_ids": set(),
+            "fed_prompts": [],
+            "evicted_violations": [],
+        }
+
+        def handle_line(line: str) -> None:
+            wire_cmds.append(line)
+            parts = line.split()
+            op = parts[0]
+            if op == "R":
+                state["replies"].append(b"@@OK\n")
+            elif op == "I":
+                key = int(parts[1])
+                chunks = (66, 64)
+                rows = sum(chunks)
+                existing = state["host_cache"].get(key)
+                if existing is not None and existing[1] == rows:
+                    first = existing[0]
+                    state["host_cache"].move_to_end(key)
+                    cached_s = " cached"
+                else:
+                    first = state["next_first_id"]
+                    state["next_first_id"] += rows
+                    eb = rows * 1024
+                    state["host_cache"][key] = (first, rows, eb)
+                    state["host_bytes"] += eb
+                    for rid in range(first, first + rows):
+                        state["resident_ids"].add(rid)
+                        state["evicted_ids"].discard(rid)
+                    while state["host_bytes"] > 200 * 1024 and len(state["host_cache"]) > 1:
+                        _, (ef, er, eb2) = state["host_cache"].popitem(last=False)
+                        state["host_bytes"] = max(0, state["host_bytes"] - eb2)
+                        for rid in range(ef, ef + er):
+                            state["resident_ids"].discard(rid)
+                            state["evicted_ids"].add(rid)
+                    cached_s = ""
+                state["replies"].append(
+                    f"@@IMG {key} {rows} {first} 0.010{cached_s} chunks=66,64\n".encode("ascii")
+                )
+            elif op in ("F", "KP"):
+                pids = [int(t) for t in parts[1:]]
+                for tid in pids:
+                    if tid in state["evicted_ids"] or (tid >= 300000 and tid not in state["resident_ids"]):
+                        state["evicted_violations"].append(tid)
+                        raise AssertionError(f"Real EngineWorker received evicted row ID {tid} in {op}!")
+                state["fed_prompts"].append(pids)
+                state["replies"].append(f"@@FED {len(pids)} {_MCO_ID_IM_END} 1.0\n".encode("ascii"))
+            elif op in ("G", "G2"):
+                ok_tid = _MiniCpmO55MockTokenizer().encode("Ok", parse_special=False)[0]
+                state["replies"].append(f"@@TOK {ok_tid}\n".encode("ascii"))
+                state["replies"].append(b"@@DONE 1 1.0\n")
+            else:
+                raise AssertionError(f"Unexpected wire command on real EngineWorker mock pipe: {line!r}")
+
+        def write_all(data: bytes) -> None:
+            for raw_ln in data.decode("ascii").splitlines():
+                ln = raw_ln.strip()
+                if ln:
+                    handle_line(ln)
+
+        ew._write_all = write_all
+        ew._write_all_guarded = write_all
+        ew._readline_bytes = lambda: state["replies"].pop(0)
+        ew._read_lines_batch = lambda: [state["replies"].pop(0).strip()]
+        return ew, wire_cmds, state
+
+    def test_2_concurrent_ib_between_prompt_and_consuming_f_re_registers_or_fails_closed_under_worker_lock(self) -> None:
+        """I(B) evicting A AFTER prompt() returns and BEFORE consuming F/KP acquires worker.lock."""
+        tok = _MiniCpmO55MockTokenizer()
+
+        # Part A: Full E2E /v1/realtime server — pause right AFTER _RealtimeTurn.prompt() returns!
+        for mode in ("owned_retained", "owned_over_budget", "owned_dropped"):
+            with self.subTest(part="e2e_realtime", mode=mode):
+                voice = _MockVoiceMiniServer()
+                cap_owned = 64 if mode == "owned_over_budget" else 1024 * 1024
+                rep, eng = WaveCZEvictionLifetimeAndBridgeLockRaceTests()._make_tiny_cache_replica(
+                    worker_id=f"mco-toctou-{mode}",
+                    pid=8101,
+                    first_id=300000,
+                    max_owned_frame_bytes=cap_owned,
+                )
+                real_pool = us.ReplicaPool([rep])
+                created_adapters: list[Any] = []
+
+                def track_factory(sid: str):
+                    ad = us.MiniCpmOEngineVideoAdapter(session_id=sid, engine=eng, tok=tok)
+                    created_adapters.append(ad)
+                    return ad.as_callbacks()
+
+                after_prompt = threading.Event()
+                release_after_prompt = threading.Event()
+                orig_prompt = us._RealtimeTurn.prompt
+
+                def paused_prompt(turn_self, messages):
+                    res = orig_prompt(turn_self, messages)
+                    if not after_prompt.is_set():
+                        after_prompt.set()
+                        release_after_prompt.wait(timeout=5.0)
+                    return res
+
+                httpd, th, addr = WaveCZEvictionLifetimeAndBridgeLockRaceTests()._start_pool_server(
+                    real_pool, voice_url=voice.url, omni_video_pipeline_factory=track_factory
+                )
+                try:
+                    with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                        WaveCZEvictionLifetimeAndBridgeLockRaceTests._ws_recv_until(cli, {"session.created"})
+                        cli.send(json.dumps({
+                            "type": "input_video_buffer.append",
+                            "width": 8, "height": 8, "timestamp_ms": 100,
+                            "rgb_base64": base64.b64encode(_make_rgb(8, 8, 61)).decode("ascii"),
+                        }))
+                        proc, _ = WaveCZEvictionLifetimeAndBridgeLockRaceTests._ws_recv_until(
+                            cli, {"input_video_buffer.processed"}
+                        )
+                        old_id = proc["commit_receipt"]["metadata"]["first_id"]
+                        key_a = proc["commit_receipt"]["metadata"]["picture_key"]
+                        rows_a = proc["commit_receipt"]["metadata"]["total_rows"]
+                        self.assertEqual(old_id, 300000)
+                        if mode == "owned_dropped":
+                            for ad in created_adapters:
+                                ad.drop_owned_pixels()
+
+                        with mock.patch.object(us._RealtimeTurn, "prompt", paused_prompt):
+                            cli.send(json.dumps({
+                                "type": "conversation.item.create",
+                                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "TOCTOU turn"}]},
+                            }))
+                            WaveCZEvictionLifetimeAndBridgeLockRaceTests._ws_recv_until(
+                                cli, {"conversation.item.created", "conversation.item.added"}
+                            )
+                            cli.send(json.dumps({"type": "response.create"}))
+                            # Wait deterministically until prompt() ALREADY validated & returned, BEFORE worker.lock!
+                            self.assertTrue(after_prompt.wait(timeout=5.0))
+
+                            # Inject concurrent I(B) in the exact TOCTOU gap, evicting A's old_id=300000!
+                            pic_b = us._register_image(eng, (8, 8, _make_rgb(8, 8, 62)))
+                            self.assertGreater(len(pic_b), 0)
+                            self.assertIn(old_id, eng._mock_evicted_ids)
+                            self.assertFalse(
+                                us._is_worker_picture_resident(eng, picture_key=key_a, first_id=old_id, total_rows=rows_a)
+                            )
+
+                            # Resume turn into generate_with_reason() -> acquires worker.lock & runs prepare_prompt_locked!
+                            release_after_prompt.set()
+                            done, _ = WaveCZEvictionLifetimeAndBridgeLockRaceTests._ws_recv_until(
+                                cli, {"response.done"}
+                            )
+
+                        self.assertEqual(eng.evicted_row_id_violations, [])
+                        if mode == "owned_retained":
+                            self.assertEqual(done["response"]["status"], "completed")
+                            self.assertEqual(len(eng.fed_prompts), 1)
+                            prompt_ids = eng.fed_prompts[0]
+                            self.assertNotIn(old_id, prompt_ids)
+                            new_id = next(tid for tid in prompt_ids if tid >= 300000)
+                            self.assertNotEqual(new_id, old_id)
+                            self.assertIn(new_id, eng._mock_resident_ids)
+                        else:
+                            self.assertEqual(done["response"]["status"], "failed")
+                            self.assertEqual(eng.fed_prompts, [])
+                finally:
+                    release_after_prompt.set()
+                    httpd.shutdown()
+                    th.join(timeout=3.0)
+                    httpd.server_close()
+                    eng.close_attached()
+                    us._close_worker_shm_ring(eng, send_close=False)
+                    voice.close()
+
+        # Part B: REAL production EngineWorker.generate_with_reason (BOTH R/F/G and cancellable KP/G2 paths!)
+        for supports_cancel in (False, True):
+            for retained in (True, False):
+                with self.subTest(part="real_engine_worker", supports_cancel=supports_cancel, retained=retained):
+                    ew, wire_cmds, state = self._make_real_engine_worker_for_locked_prefill(
+                        supports_cancel=supports_cancel,
+                        max_owned_frame_bytes=(1024 * 1024 if retained else 64),
+                    )
+                    rep = us.ReplicaWorker(index=0, card_spec="0", engine=ew, scheduler=None)
+                    real_pool = us.ReplicaPool([rep])
+                    binding = (real_pool, 0, tok, "MiniCPM-o-5.5", None, "", "preserve", None, None)
+
+                    adapter = us.MiniCpmOEngineVideoAdapter(
+                        session_id=f"sess_real_ew_{int(supports_cancel)}_{int(retained)}",
+                        engine=ew,
+                        tok=tok,
+                    )
+                    sess = ovp.OmniVideoStreamSession(adapter.session_id, callbacks=adapter.as_callbacks())
+                    after_prompt = threading.Event()
+                    release_after_prompt = threading.Event()
+                    orig_prompt = us._RealtimeTurn.prompt
+
+                    def paused_real_prompt(turn_self, messages):
+                        res = orig_prompt(turn_self, messages)
+                        if not after_prompt.is_set():
+                            after_prompt.set()
+                            release_after_prompt.wait(timeout=5.0)
+                        return res
+
+                    try:
+                        sess.append_frame(8, 8, _make_rgb(8, 8, 71), timestamp_ms=100)
+                        proc = sess.process_frame(sess.drain_next_frame(timeout_s=0.1))
+                        old_id = proc.commit_receipt.metadata["first_id"]
+                        self.assertEqual(old_id, 300000)
+
+                        messages = [
+                            {"role": "system", "content": "[omni_video_context s]", "video_frames": [proc.commit_receipt.to_dict()]},
+                            {"role": "user", "content": "Real EngineWorker locked check"},
+                        ]
+                        turn = us._RealtimeTurn(rep, binding)
+                        gen_outcome: dict[str, Any] = {}
+
+                        def run_turn() -> None:
+                            try:
+                                with mock.patch.object(us._RealtimeTurn, "prompt", paused_real_prompt):
+                                    gen_outcome["reason"] = turn.generate(
+                                        messages,
+                                        on_text=lambda _t: None,
+                                        on_tx_id=lambda _id: None,
+                                        cancel_event=threading.Event(),
+                                        sampling=None,
+                                        max_tokens=16,
+                                    )
+                            except BaseException as exc:
+                                gen_outcome["exc"] = exc
+
+                        th = threading.Thread(target=run_turn, daemon=True)
+                        th.start()
+                        self.assertTrue(after_prompt.wait(timeout=5.0))
+
+                        # Evict A via concurrent I(B) right after prompt() and BEFORE EngineWorker acquires self.lock!
+                        us._register_image(ew, (8, 8, _make_rgb(8, 8, 72)))
+                        self.assertIn(old_id, state["evicted_ids"])
+                        release_after_prompt.set()
+                        th.join(timeout=5.0)
+                        self.assertFalse(th.is_alive())
+                        self.assertEqual(state["evicted_violations"], [])
+
+                        if retained:
+                            self.assertNotIn("exc", gen_outcome)
+                            self.assertEqual(len(state["fed_prompts"]), 1)
+                            fed = state["fed_prompts"][0]
+                            self.assertNotIn(old_id, fed)
+                            fresh_id = next(tid for tid in fed if tid >= 300000)
+                            self.assertNotEqual(fresh_id, old_id)
+                            self.assertIn(fresh_id, state["resident_ids"])
+                            expected_op = "KP " if supports_cancel else "F "
+                            self.assertTrue(any(c.startswith(expected_op) for c in wire_cmds))
+                        else:
+                            self.assertIsInstance(gen_outcome.get("exc"), us.WorkerUnavailable)
+                            self.assertEqual(state["fed_prompts"], [])
+                            self.assertFalse(any(c.startswith(("F ", "KP ", "R")) for c in wire_cmds))
+                    finally:
+                        release_after_prompt.set()
+                        sess.close()
 
 
 # ---------------------------------------------------------------------------

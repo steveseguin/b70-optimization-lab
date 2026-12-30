@@ -4533,7 +4533,7 @@ def _has_wired_omni_video_callbacks(engine: Any, *, video_pipeline_factory: Any 
 
 
 def _engine_video_wire_lock(engine: Any) -> threading.Lock:
-    """Return a per-engine lock serializing SR/IS/I vision wire exchanges across concurrent sessions."""
+    """Fallback per-engine lock only when a mock worker lacks ``engine.lock``."""
     with _ENGINE_VIDEO_WIRE_LOCKS_LOCK:
         lock = getattr(engine, "_omni_video_wire_lock", None)
         if lock is None:
@@ -4543,6 +4543,14 @@ def _engine_video_wire_lock(engine: Any) -> threading.Lock:
             except AttributeError:
                 pass
         return lock
+
+
+def _worker_wire_lock(engine: Any) -> Any:
+    """Single shared per-worker lock serializing I/IS/V wire registration, shadow residency, and F/KP prefill."""
+    lock = getattr(engine, "lock", None)
+    if lock is not None and callable(getattr(lock, "__enter__", None)) and callable(getattr(lock, "__exit__", None)):
+        return lock
+    return _engine_video_wire_lock(engine)
 
 
 class MiniCpmOEngineVideoAdapter:
@@ -4584,7 +4592,7 @@ class MiniCpmOEngineVideoAdapter:
         self.framing = framing
         self._ov = ov
         self._lock = threading.Lock()
-        self._wire_lock = _engine_video_wire_lock(engine)
+        self._wire_lock = _worker_wire_lock(engine)
         self._closed = False
         self._reset_epoch = 0
         self._committed: list[dict[str, Any]] = []
@@ -4597,7 +4605,50 @@ class MiniCpmOEngineVideoAdapter:
         self._owned_frames: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._owned_frame_bytes: int = 0
         self.reregistrations: int = 0
+        self._img_delims: tuple[int, int] | None = None
+        self._slice_delims: tuple[int, int] | None = None
+        try:
+            s_img = encode_chat_segments(tok, [("<image>", True)], worker=engine, framing=framing)
+            e_img = encode_chat_segments(tok, [("</image>", True)], worker=engine, framing=framing)
+            if len(s_img) == 1 and len(e_img) == 1:
+                self._img_delims = (int(s_img[0]), int(e_img[0]))
+            s_sl = encode_chat_segments(tok, [("<slice>", True)], worker=engine, framing=framing)
+            e_sl = encode_chat_segments(tok, [("</slice>", True)], worker=engine, framing=framing)
+            if len(s_sl) == 1 and len(e_sl) == 1:
+                self._slice_delims = (int(s_sl[0]), int(e_sl[0]))
+        except Exception:
+            pass
         _register_active_video_adapter(session_id, self)
+
+    def _wrap_minicpmo_ids_cached(self, pic: _RegisteredPicture, *, locked: bool = False) -> list[int]:
+        """Wrap MiniCPM-o 5.5 picture rows using pre-cached delimiter IDs (never re-acquires worker.lock)."""
+        raw_chunks = tuple(getattr(pic, "chunks", ()) or ())
+        chunks = raw_chunks if raw_chunks else (len(pic),)
+        if not pic or sum(chunks) != len(pic):
+            raise RuntimeError("Invalid MiniCPM-o picture chunk layout")
+        if self._img_delims is not None and (len(chunks) <= 1 or self._slice_delims is not None):
+            total_len = len(pic) + 2 * len(chunks)
+            if total_len > self.engine.ctx:
+                raise ContextLengthExceeded("Encoded picture with vision delimiters exceeds the worker context")
+            img_s, img_e = self._img_delims
+            out: list[int] = []
+            off = 0
+            for idx, count in enumerate(chunks):
+                span = list(pic[off:off + count])
+                off += count
+                if idx == 0:
+                    out.append(img_s)
+                    out.extend(span)
+                    out.append(img_e)
+                else:
+                    sl_s, sl_e = self._slice_delims  # type: ignore[misc]
+                    out.append(sl_s)
+                    out.extend(span)
+                    out.append(sl_e)
+            return out
+        if locked:
+            raise ChatRequestError("minicpmo5 vision delimiters unavailable under locked eviction recovery")
+        return _wrap_vision_ids(self.tok, self.engine, pic, framing=self.framing)
 
     def _validate_img_chunks(self, pic: _RegisteredPicture, *, max_slice_nums: int) -> tuple[int, ...]:
         chunks = tuple(getattr(pic, "chunks", ()) or ())
@@ -4630,11 +4681,13 @@ class MiniCpmOEngineVideoAdapter:
         max_slice_nums: int,
         expected_reset_epoch: int,
         expected_owner: Mapping[str, Any] | None = None,
+        locked: bool = False,
     ) -> tuple[_RegisteredPicture, str, dict[str, Any]]:
         transport = "legacy_i"
         pic: _RegisteredPicture | None = None
         worker_ident: dict[str, Any] = {}
-        with self._wire_lock:
+        lock_ctx = nullcontext() if locked else self._wire_lock
+        with lock_ctx:
             with self._lock:
                 if self._closed or self._reset_epoch != expected_reset_epoch:
                     raise WorkerUnavailable("MiniCPM-o video session adapter was reset or closed")
@@ -4647,7 +4700,7 @@ class MiniCpmOEngineVideoAdapter:
                 )
             if _worker_supports_shm_ring(self.engine):
                 shm_pic = _register_image_via_shm_ring(
-                    self.engine, key, width, height, pixels, max_slice_nums=max_slice_nums
+                    self.engine, key, width, height, pixels, max_slice_nums=max_slice_nums, locked=True
                 )
                 if shm_pic is not None:
                     pic = shm_pic
@@ -4658,12 +4711,16 @@ class MiniCpmOEngineVideoAdapter:
                     if max_slice_nums == MINICPMO_DEFAULT_MAX_SLICE_NUMS
                     else (lambda name: f"I {key} {width} {height} {name} max_slices={max_slice_nums}\n")
                 )
-                reply = _stage_rgb_command(self.engine, pixels, "arcane-omni-img-", wire)
-                if reply[:1] == [b"@@ERR"]:
-                    raise ChatRequestError(
-                        "Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace")
-                    )
-                pic = _picture_ids(self.engine, reply, key, "picture", max_slice_nums=max_slice_nums)
+                pic = _stage_rgb_picture(
+                    self.engine,
+                    pixels,
+                    "arcane-omni-img-",
+                    wire,
+                    key=key,
+                    what="picture",
+                    max_slice_nums=max_slice_nums,
+                    locked=True,
+                )
                 transport = "legacy_i"
             if not _worker_matches_identity(self.engine, worker_ident):
                 raise WorkerUnavailable("MiniCPM-o engine worker restarted during image registration")
@@ -4862,6 +4919,7 @@ class MiniCpmOEngineVideoAdapter:
         frame_id: str,
         expected_reset_epoch: int | None,
         expected_owner: Mapping[str, Any],
+        locked: bool = False,
     ) -> tuple[list[int], int, int, int]:
         """Ensure ``frame_id`` is resident on ``self.engine``; re-register owned pixels if LRU-evicted, else fail closed."""
         with self._lock:
@@ -4906,13 +4964,14 @@ class MiniCpmOEngineVideoAdapter:
             max_slice_nums=ms,
             expected_reset_epoch=cur_reset_epoch,
             expected_owner=expected_owner,
+            locked=locked,
         )
         chunks = self._validate_img_chunks(pic, max_slice_nums=ms)
         total_rows = len(pic)
         if total_rows <= 0:
             raise ChatRequestError("Image encoder returned empty visual token range during eviction recovery")
         first_id = int(pic[0])
-        wrapped_ids = _wrap_vision_ids(self.tok, self.engine, pic, framing=self.framing)
+        wrapped_ids = self._wrap_minicpmo_ids_cached(pic, locked=locked)
         if not wrapped_ids:
             raise ChatRequestError("_wrap_vision_ids returned empty visual token sequence during eviction recovery")
         if not _is_worker_picture_resident(
@@ -6555,6 +6614,45 @@ def _decode_images(images: dict[str, _ImageSource | _RGBFrame | _VideoSource]
     return dict(zip(keys, decoded))
 
 
+def _exchange_picture_registration(
+    engine: Any,
+    command: bytes,
+    *,
+    key: int,
+    what: str,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    error_prefix: str = "Image encoder rejected the picture: ",
+    locked: bool = False,
+    on_shm_ack: Callable[[], None] | None = None,
+    on_shm_abort: Callable[[], None] | None = None,
+) -> _RegisteredPicture:
+    """Run wire I/IS/V AND record shadow picture-cache residency atomically under the shared worker lock."""
+    lock_ctx = nullcontext() if locked else _worker_wire_lock(engine)
+    with lock_ctx:
+        try:
+            raw = _exchange_line_locked(engine, command)
+        except Exception:
+            if on_shm_abort is not None:
+                with suppress(Exception):
+                    on_shm_abort()
+            raise
+        reply = raw.split()
+        if reply[:1] == [b"@@ERR"]:
+            if on_shm_abort is not None:
+                with suppress(Exception):
+                    on_shm_abort()
+            raise ChatRequestError(error_prefix + b" ".join(reply[1:]).decode(errors="replace"))
+        if on_shm_ack is not None:
+            try:
+                on_shm_ack()
+            except Exception:
+                if on_shm_abort is not None:
+                    with suppress(Exception):
+                        on_shm_abort()
+                raise
+        return _picture_ids(engine, reply, key, what, max_slice_nums=max_slice_nums)
+
+
 def _stage_rgb_command(engine: Any, pixels: bytes | tuple[memoryview, ...], prefix: str,
                        wire: Callable[[str], str]) -> list[bytes]:
     # The engine opens this file itself. Keep its private pathname alive
@@ -6574,6 +6672,42 @@ def _stage_rgb_command(engine: Any, pixels: bytes | tuple[memoryview, ...], pref
             pass
 
 
+def _stage_rgb_picture(
+    engine: Any,
+    pixels: bytes | tuple[memoryview, ...],
+    prefix: str,
+    wire: Callable[[str], str],
+    *,
+    key: int,
+    what: str,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    error_prefix: str = "Image encoder rejected the picture: ",
+    locked: bool = False,
+) -> _RegisteredPicture:
+    """Stage RGB payload and atomically exchange I/V + record shadow picture-cache residency under worker.lock."""
+    fd, name = tempfile.mkstemp(suffix=".rgb", prefix=prefix, dir=_rgb_staging_dir())
+    try:
+        with os.fdopen(fd, "wb") as rgb:
+            if isinstance(pixels, tuple):
+                rgb.writelines(pixels)
+            else:
+                rgb.write(pixels)
+        return _exchange_picture_registration(
+            engine,
+            wire(name).encode(),
+            key=key,
+            what=what,
+            max_slice_nums=max_slice_nums,
+            error_prefix=error_prefix,
+            locked=locked,
+        )
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
 def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[int]:
     """One native V temporal block: ``V <key> <n_frames> <w> <h> <concat_rgb_path>`` -> @@IMG rows."""
     n_frames, width, height, pixels = video if isinstance(video, _DecodedVideo) else _decode_source(video)
@@ -6581,11 +6715,15 @@ def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[in
     for block in pixels if isinstance(pixels, tuple) else (pixels,):
         digest.update(block)
     key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
-    reply = _stage_rgb_command(engine, pixels, "arcane-vid-",
-                               lambda name: f"V {key} {n_frames} {width} {height} {name}\n")
-    if reply[:1] == [b"@@ERR"]:
-        raise ChatRequestError("Video encoder rejected the clip: " + b" ".join(reply[1:]).decode(errors="replace"))
-    return _picture_ids(engine, reply, key, "video")
+    return _stage_rgb_picture(
+        engine,
+        pixels,
+        "arcane-vid-",
+        lambda name: f"V {key} {n_frames} {width} {height} {name}\n",
+        key=key,
+        what="video",
+        error_prefix="Video encoder rejected the clip: ",
+    )
 
 
 class _RegisteredPicture(list):
@@ -6632,7 +6770,7 @@ def _close_worker_shm_ring(engine: Any, *, send_close: bool = True) -> None:
             ring.close()
 
 
-def _ensure_worker_shm_ring(engine: Any) -> Any | None:
+def _ensure_worker_shm_ring(engine: Any, *, locked: bool = False) -> Any | None:
     """Lazily negotiate a bounded SHM RGB ring when worker advertises ``shm_ring=1``.
 
     Returns the attached ``VisionShmRing`` on success, or ``None`` so the caller falls
@@ -6658,7 +6796,8 @@ def _ensure_worker_shm_ring(engine: Any) -> Any | None:
             slot_payload_bytes=neg.slot_payload_bytes,
         )
         attach_cmd = mod.format_shm_attach_command(ring).encode("ascii")
-        reply = _exchange_line(engine, attach_cmd).split()
+        raw = _exchange_line_locked(engine, attach_cmd) if locked else _exchange_line(engine, attach_cmd)
+        reply = raw.split()
         if not mod.parse_shm_attach_reply(reply, ring):
             ring.close()
             try:
@@ -6690,45 +6829,41 @@ def _register_image_via_shm_ring(
     pixels: bytes | bytearray | memoryview | tuple[memoryview, ...],
     *,
     max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    locked: bool = False,
 ) -> list[int] | None:
-    """Publish raw RGB24 through a negotiated SHM ring, or return None to fall back to ``I``."""
-    ring = _ensure_worker_shm_ring(engine)
-    if ring is None:
-        return None
+    """Publish raw RGB24 through a negotiated SHM ring atomically under worker.lock, or return None to fall back to ``I``."""
     mod = _vision_shm_ring_module()
     if mod is None:
         return None
-    expected_bytes = width * height * 3
-    if expected_bytes > ring.slot_payload_bytes:
-        return None
-    try:
-        lease = ring.publish(
-            pixels,
-            width,
-            height,
-            frame_key=key,
-            max_slice_nums=max_slice_nums,
-        )
-    except (mod.ShmRingFullError, mod.ShmRingClosedError):
-        return None
-    try:
+    lock_ctx = nullcontext() if locked else _worker_wire_lock(engine)
+    with lock_ctx:
+        ring = _ensure_worker_shm_ring(engine, locked=True)
+        if ring is None:
+            return None
+        expected_bytes = width * height * 3
+        if expected_bytes > ring.slot_payload_bytes:
+            return None
+        try:
+            lease = ring.publish(
+                pixels,
+                width,
+                height,
+                frame_key=key,
+                max_slice_nums=max_slice_nums,
+            )
+        except (mod.ShmRingFullError, mod.ShmRingClosedError):
+            return None
         wire_cmd = mod.format_shm_image_command(lease).encode("ascii")
-        reply = _exchange_line(engine, wire_cmd).split()
-    except Exception:
-        with suppress(Exception):
-            ring.abort_in_flight(lease.seq)
-        raise
-    if reply[:1] == [b"@@ERR"]:
-        with suppress(Exception):
-            ring.abort_in_flight(lease.seq)
-        raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
-    try:
-        ring.host_ack_after_wire_reply(lease.seq)
-    except Exception:
-        with suppress(Exception):
-            ring.abort_in_flight(lease.seq)
-        raise
-    return _picture_ids(engine, reply, key, "picture", max_slice_nums=max_slice_nums)
+        return _exchange_picture_registration(
+            engine,
+            wire_cmd,
+            key=key,
+            what="picture",
+            max_slice_nums=max_slice_nums,
+            locked=True,
+            on_shm_ack=lambda: ring.host_ack_after_wire_reply(lease.seq),
+            on_shm_abort=lambda: ring.abort_in_flight(lease.seq),
+        )
 
 
 def _register_image(
@@ -6764,10 +6899,15 @@ def _register_image(
         if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
         else (lambda name: f"I {key} {width} {height} {name} max_slices={ms}\n")
     )
-    reply = _stage_rgb_command(engine, pixels, "arcane-img-", wire)
-    if reply[:1] == [b"@@ERR"]:
-        raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
-    return _picture_ids(engine, reply, key, "picture", max_slice_nums=ms)
+    return _stage_rgb_picture(
+        engine,
+        pixels,
+        "arcane-img-",
+        wire,
+        key=key,
+        what="picture",
+        max_slice_nums=ms,
+    )
 
 
 def _register_image_with_slices(engine: Any, source: Any, max_slice_nums: int) -> list[int]:
@@ -7103,14 +7243,24 @@ def _health_capabilities(caps: dict[str, str]) -> dict[str, str | bool]:
     return out
 
 
+def _exchange_line_locked(worker: "EngineWorker", command: bytes) -> bytes:
+    """Exchange one command/reply on the shared engine pipe while caller already holds worker.lock."""
+    if _exchange_line is not _DEFAULT_EXCHANGE_LINE:
+        return _exchange_line(worker, command)
+    worker._write_all(command)
+    reply = worker._readline_bytes()
+    if reply.startswith(b"@@ERR"):
+        _check_request_error(reply)
+    return reply
+
+
 def _exchange_line(worker: "EngineWorker", command: bytes) -> bytes:
     """Own the shared engine pipes from the first command byte through its one-line reply."""
-    with worker.lock:
-        worker._write_all(command)
-        reply = worker._readline_bytes()
-        if reply.startswith(b"@@ERR"):
-            _check_request_error(reply)
-        return reply
+    with _worker_wire_lock(worker):
+        return _exchange_line_locked(worker, command)
+
+
+_DEFAULT_EXCHANGE_LINE = _exchange_line
 
 
 class WorkerError(RuntimeError):
@@ -8640,6 +8790,7 @@ class EngineWorker:
         session_id: str = "",
         *,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """on_tx_id gets the ID that send_cancel() takes. A worker without engine cancellation never calls it."""
         if not 0 <= max_tokens <= _MAX_GENERATION_TOKENS:
@@ -8664,8 +8815,11 @@ class EngineWorker:
                 prompt_ids, max_tokens, stop_s, on_token, on_flush, on_prefill,
                 sampling=sampling, json_cmd=json_cmd, cancel_event=cancel_event,
                 session_id=session_id, on_tx_id=on_tx_id,
+                prepare_prompt_locked=prepare_prompt_locked,
             )
         # Pipeline R + F + G in ONE single pipe write (zero intermediate IPC round-trips before TTFT!).
+        # Build req_wire before acquiring self.lock so prompt serialization never holds the engine lock
+        # unless prepare_prompt_locked re-registers an evicted video frame under self.lock.
         req_wire = (
             "R\nF "
             + " ".join(str(t) for t in prompt_ids)
@@ -8674,8 +8828,8 @@ class EngineWorker:
             + "\n"
         ).encode("ascii")
         # The engine has one untagged reply stream. Keep this entire R/F/G
-        # transaction together through DONE so another request's E or TC
-        # cannot consume its replies.
+        # transaction together through DONE so another request's E, TC, or I/IS
+        # cannot interleave before F consumes registered picture rows.
         with self.lock:
             # Native tokenization and earlier generations can outlive the
             # waiting client. Check once before committing any R/F/G bytes.
@@ -8685,6 +8839,24 @@ class EngineWorker:
                 raise concurrent.futures.CancelledError()
             if self.broken:
                 raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
+            if prepare_prompt_locked is not None:
+                new_prompt_ids = prepare_prompt_locked(prompt_ids)
+                if not new_prompt_ids:
+                    new_prompt_ids = [0]
+                if new_prompt_ids != prompt_ids:
+                    prompt_ids = new_prompt_ids
+                    room = _generation_room(self, len(prompt_ids))
+                    if room is not None:
+                        max_tokens = min(max_tokens, room)
+                    if max_tokens == 0 and json_cmd is None:
+                        return 0, "length"
+                    req_wire = (
+                        "R\nF "
+                        + " ".join(str(t) for t in prompt_ids)
+                        + f"\n{'G2' if self.has_g2 else 'G'} {max_tokens}"
+                        + (f" {stop_s}" if stop_s else "")
+                        + "\n"
+                    ).encode("ascii")
             # Acknowledge engine-wide changes after R and before submitting F/G.
             configure = (bool(session_id) or json_cmd is not None or self._json_active or
                          (self.supports_sampling and (sampling is not None or self._sampling_active)))
@@ -8809,6 +8981,7 @@ class EngineWorker:
         cancel_event: threading.Event | None,
         session_id: str,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """Unpipelined KP -> G2 transaction with engine X cancellation and live VRAM prefix retention."""
         cancel_drain_budget = min(self._drain_timeout, _CANCEL_DRAIN_CAP_S)
@@ -8817,12 +8990,32 @@ class EngineWorker:
             prev_deadline = self._drain_deadline
             with self._get_tx_lock():
                 idle_write_failed = self._cancel_write_failed
+            if idle_write_failed:
+                # An X sent between requests failed, so the state of the pipe is unknown.
+                self._retire_locked()
+                raise WorkerPipeError("prior idle cancel write failed; worker retired")
+            if self.broken:
+                raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
+            if self._cancel_requested(cancel_event):
+                raise concurrent.futures.CancelledError()
+            if prepare_prompt_locked is not None:
+                # Runs atomically under self.lock BEFORE arming active_tx or writing R/KP,
+                # so no concurrent I/IS can evict picture rows and no external X can collide with re-registration.
+                prompt_ids = prepare_prompt_locked(prompt_ids)
+                if not prompt_ids:
+                    prompt_ids = [0]
+                room = _generation_room(self, len(prompt_ids))
+                if room is not None:
+                    max_tokens = min(max_tokens, room)
+                if max_tokens == 0 and json_cmd is None:
+                    return 0, "length"
+            with self._get_tx_lock():
+                idle_write_failed = self._cancel_write_failed
                 if not idle_write_failed:
                     self._tx_seq += 1
                     tx_id = self._active_tx = self._tx_seq
                     self._cancel_sent = False
             if idle_write_failed:
-                # An X sent between requests failed, so the state of the pipe is unknown.
                 self._retire_locked()
                 raise WorkerPipeError("prior idle cancel write failed; worker retired")
             pc_staged = False
@@ -9396,6 +9589,7 @@ class _BatchRequest:
     # engine is done with it: its slot is free again, or its exclusive F/G has ended, and any reset after it as well.
     # on_tx_id gets the ID of the engine transaction, which only an exclusive request has.
     on_tx_id: Callable[[int], None] | None = None
+    prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None
     running: bool = False
     drained: threading.Event = field(default_factory=threading.Event)
 
@@ -9532,6 +9726,7 @@ class ContinuousBatchScheduler:
         requires_f: bool = False,
         json_cmd: bytes | None = None,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> _BatchRequest:
         req = _BatchRequest(
             prompt_ids=list(prompt_ids) if prompt_ids else [0],
@@ -9539,10 +9734,11 @@ class ContinuousBatchScheduler:
             stop_ids=set(stop_ids),
             sampling=sampling,
             json_cmd=json_cmd,
-            requires_f=(requires_f or json_cmd is not None
+            requires_f=(requires_f or json_cmd is not None or prepare_prompt_locked is not None
                         or (sampling is not None and not self._wide_sampling)),
             cancel_event=cancel_event if cancel_event is not None else threading.Event(),
             on_tx_id=on_tx_id,
+            prepare_prompt_locked=prepare_prompt_locked,
         )
         if req.max_tokens <= 0 and json_cmd is None:
             req.out_queue.put(("done", ("length", 0)))
@@ -9624,6 +9820,7 @@ class ContinuousBatchScheduler:
         json_cmd: bytes | None = None,
         *,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """Return, or raise, once the engine is done with the request, so that the caller's lease covers all of it.
 
@@ -9634,7 +9831,8 @@ class ContinuousBatchScheduler:
         """
         cancel = cancel_event if cancel_event is not None else threading.Event()
         req = self.submit(prompt_ids, max_tokens, stop_ids, cancel_event=cancel,
-                          sampling=sampling, requires_f=requires_f, json_cmd=json_cmd, on_tx_id=on_tx_id)
+                          sampling=sampling, requires_f=requires_f, json_cmd=json_cmd, on_tx_id=on_tx_id,
+                          prepare_prompt_locked=prepare_prompt_locked)
         gen_n = 0
         try:
             while True:
@@ -9963,6 +10161,8 @@ class ContinuousBatchScheduler:
                 **({"json_cmd": req.json_cmd} if req.json_cmd is not None else {}),
                 on_prefill=req.observer, cancel_event=req.cancel_event,
                 **({"on_tx_id": req.on_tx_id} if req.on_tx_id is not None else {}),
+                **({"prepare_prompt_locked": req.prepare_prompt_locked}
+                   if req.prepare_prompt_locked is not None else {}),
             )
             req.out_queue.put(("done", (reason, count)))
             if self._wide_cache or _vision_enabled(self.worker):
@@ -10581,6 +10781,7 @@ class ReplicaWorker:
         session_id: str = "",
         *,
         on_tx_id: Callable[[int], None] | None = None,
+        prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """on_tx_id: see EngineWorker. Wide slots have no transaction of their own; there cancel_event cancels.
 
@@ -10590,7 +10791,8 @@ class ReplicaWorker:
         if self.scheduler is not None:
             # When wide_cache is enabled, ContinuousBatchScheduler emits ("prefill", restored) once WR runs.
             if ((sampling is None or getattr(self.scheduler, "wide_sampling_enabled", False))
-                    and json_cmd is None and not requires_f and on_prefill is not None
+                    and json_cmd is None and not requires_f and prepare_prompt_locked is None
+                    and on_prefill is not None
                     and not getattr(self.scheduler, "wide_cache_enabled", False)):
                 on_prefill(0)
 
@@ -10600,8 +10802,11 @@ class ReplicaWorker:
                     on_flush()
             return self.scheduler.generate_with_reason(
                 prompt_ids, max_tokens, stop_ids, _tok_and_flush, cancel_event=cancel_event,
-                sampling=sampling, on_prefill=on_prefill, requires_f=requires_f, json_cmd=json_cmd,
+                sampling=sampling, on_prefill=on_prefill,
+                requires_f=(requires_f or prepare_prompt_locked is not None), json_cmd=json_cmd,
                 **({"on_tx_id": on_tx_id} if on_tx_id is not None else {}),
+                **({"prepare_prompt_locked": prepare_prompt_locked}
+                   if prepare_prompt_locked is not None else {}),
             )
         # Single-slot ultra-low-latency MTP fast path (batched pipe read + batched socket flush!)
         return self.engine.generate_with_reason(
@@ -10611,6 +10816,8 @@ class ReplicaWorker:
             **({"sampling": sampling} if sampling is not None else {}),
             **({"json_cmd": json_cmd} if json_cmd is not None else {}),
             **({"on_tx_id": on_tx_id} if on_tx_id is not None else {}),
+            **({"prepare_prompt_locked": prepare_prompt_locked}
+               if prepare_prompt_locked is not None else {}),
         )
 
     def close(self) -> None:
@@ -13133,6 +13340,7 @@ class _RealtimeTurn:
         (self.pool, _, self.tok, self.model_name, _, self.chat_template, self.framing, _, _) = binding
         self.tokens = 0
         self._resolved_video_pics: tuple[tuple[int, int, int], ...] = ()
+        self._video_prompt_splice: tuple[list[int], list[int]] | None = None
 
     def send_cancel(self, timeout: float, tx_id: int) -> bool:
         # Barge-in waits for this call. If X cannot be written at once, the turn's cancel event still gets it sent.
@@ -13241,6 +13449,8 @@ class _RealtimeTurn:
         self,
         eng: Any,
         messages: list[dict],
+        *,
+        locked: bool = False,
     ) -> tuple[list[dict], list[int], list[dict[str, Any]], list[tuple[int, int, int]]]:
         """Verify worker ownership & host picture-cache residency, re-registering evicted owned frames or failing closed."""
         cleaned, entries, owners = self._extract_committed_video_entries(messages)
@@ -13275,6 +13485,7 @@ class _RealtimeTurn:
                 frame_id=entry["frame_id"],
                 expected_reset_epoch=entry["adapter_reset_epoch"],
                 expected_owner=owner,
+                locked=locked,
             )
             wrapped_ids.extend(fresh_ids)
             resolved_pics.append((new_pk, new_fid, new_rows))
@@ -13290,6 +13501,7 @@ class _RealtimeTurn:
         eng, tok, framing = self.replica.engine, self.tok, self.framing
         messages, committed_video_ids, video_owners, resolved_pics = self._resolve_committed_video_tokens(eng, messages)
         self._resolved_video_pics = tuple(resolved_pics)
+        self._video_prompt_splice = None
         arch, native = eng.arch, getattr(eng, "native_text_chat", "")
         in_think, marker_ids, stop_strs = False, {}, []
         if arch in LFM_NATIVE_ARCHS and not native:
@@ -13301,6 +13513,7 @@ class _RealtimeTurn:
                 messages, in_think, **({"helper": helper} if helper is not None else {}),
                 **({"effort": "low"} if native == "muse-glimmer" else {}))
             if committed_video_ids:
+                self._video_prompt_splice = ([], list(prompt_ids))
                 prompt_ids = [*committed_video_ids, *prompt_ids]
         else:
             if arch == "muse-glimmer":
@@ -13338,9 +13551,12 @@ class _RealtimeTurn:
                 if insert_at is not None:
                     prefix_ids = encode_chat_segments(tok, segs[:insert_at], worker=eng, framing=framing)
                     suffix_ids = encode_chat_segments(tok, segs[insert_at:], worker=eng, framing=framing)
+                    self._video_prompt_splice = (list(prefix_ids), list(suffix_ids))
                     prompt_ids = [*prefix_ids, *committed_video_ids, *suffix_ids]
                 else:
-                    prompt_ids = [*committed_video_ids, *encode_chat_segments(tok, segs, worker=eng, framing=framing)]
+                    suffix_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing)
+                    self._video_prompt_splice = ([], list(suffix_ids))
+                    prompt_ids = [*committed_video_ids, *suffix_ids]
                 stop_ids = []
             else:
                 prompt_ids, stop_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing), []
@@ -13396,9 +13612,33 @@ class _RealtimeTurn:
         if affinity and not video_owners:  # Never migrate a video-pinned turn off its picture-owning replica!
             self.replica = self.pool.acquire(prompt_ids, current=self.replica, framing=self.framing)
         eng, scheduler = self.replica.engine, self.replica.scheduler
+        final_prompt_ids = [prompt_ids]
+        prepare_video_prompt_locked: Callable[[list[int]], list[int]] | None = None
         if video_owners:
             self._assert_worker_owns_video_receipts(eng, video_owners)
-            _assert_worker_pictures_resident(eng, self._resolved_video_pics)
+            splice = self._video_prompt_splice
+
+            def prepare_video_prompt_locked(cur_prompt_ids: list[int]) -> list[int]:
+                # Runs atomically while eng.lock is ALREADY HELD right before F/KP wire submission,
+                # eliminating any TOCTOU window where another thread's I/IS could evict our rows!
+                self._assert_worker_owns_video_receipts(eng, video_owners)
+                if all(
+                    _is_worker_picture_resident(eng, picture_key=pk, first_id=fid, total_rows=rows)
+                    for pk, fid, rows in self._resolved_video_pics
+                ):
+                    final_prompt_ids[0] = cur_prompt_ids
+                    return cur_prompt_ids
+                _, fresh_video_ids, _, fresh_pics = self._resolve_committed_video_tokens(eng, messages, locked=True)
+                if splice is None:
+                    raise WorkerUnavailable("Video prompt splice unavailable during locked eviction recovery")
+                prefix_ids, suffix_ids = splice
+                rebuilt = [*prefix_ids, *fresh_video_ids, *suffix_ids]
+                if len(rebuilt) > eng.ctx:
+                    raise ContextLengthExceeded("Realtime prompt with committed video frames exceeds the worker context")
+                self._resolved_video_pics = tuple(fresh_pics)
+                final_prompt_ids[0] = rebuilt
+                return rebuilt
+
         command = None
         if sampling is not None and (getattr(eng, "supports_sampling", False) or (
                 scheduler is not None and getattr(eng, "supports_wide_sampling", False))):
@@ -13428,16 +13668,25 @@ class _RealtimeTurn:
             if matcher.matched:
                 cancel_event.set()  # The answer is complete. End the generation, as a client's cancel would.
 
+        gen_kwargs: dict[str, Any] = {
+            "cancel_event": cancel_event,
+            "sampling": command,
+            "on_tx_id": on_tx_id,
+        }
+        if prepare_video_prompt_locked is not None:
+            gen_kwargs["prepare_prompt_locked"] = prepare_video_prompt_locked
+            if scheduler is not None:
+                gen_kwargs["requires_f"] = True
+
         try:
             _, reason = self.replica.generate_with_reason(
-                prompt_ids, max_tokens, stop_ids, on_token, cancel_event=cancel_event, sampling=command,
-                on_tx_id=on_tx_id)
+                prompt_ids, max_tokens, stop_ids, on_token, **gen_kwargs)
         except concurrent.futures.CancelledError:
             if not matcher.matched:
                 raise
             reason = "stop"
         if affinity and command is None:
-            self.pool.remember_prompt(self.replica, prompt_ids, framing=self.framing)
+            self.pool.remember_prompt(self.replica, final_prompt_ids[0], framing=self.framing)
         if not matcher.matched:
             emit(utf8.push(matcher.pending))
         emit(utf8.flush())
