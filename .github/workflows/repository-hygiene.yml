@@ -1596,8 +1596,10 @@ jobs:
           python3 -B arcane/tests/bench_studio_coresident_b70.py --self-test
           python3 -B arcane/tests/bench_lfm3_wave1.py --self-test
           python3 -B arcane/tests/bench_lfm25_715_prefill_fix.py --self-test
+          python3 -B arcane/benchmarks/bench_vision.py --self-test
           python3 -B -m unittest -v arcane/tests/test_ep6_physical_v1_cpu.py
           python3 -B -m unittest -v arcane/tests/test_deepseek_multislot_sampling_793.py
+          python3 -B -m unittest -v arcane/tests/test_minicpmo55_vision_http_framing.py
           python3 -B -m unittest -v arcane/tests/test_lfm2_vit_xelpg_cpu.py
           python3 -B -m unittest -v arcane/tests/test_xe_lpg_muse_709_cpu.py
           python3 -B -m unittest -v arcane/tests/test_v26_release_docs_consistency.py

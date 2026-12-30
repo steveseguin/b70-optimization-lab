@@ -4091,6 +4091,96 @@ def gguf_architecture(model_path: str | Path) -> str:
     return value.lower() if isinstance(value, str) else ""
 
 
+_MINICPMO55_NAME_RE = re.compile(r"minicpm[-_]?o[-_]?5|minicpmo55", re.IGNORECASE)
+MINICPMO_DEFAULT_MAX_SLICE_NUMS = 9
+MINICPMO_MIN_SLICE_NUMS = 1
+MINICPMO_MAX_SLICE_NUMS = 9
+
+
+def is_minicpmo55_model(
+    model_path: str | Path | None = None,
+    vision_path: str | Path | None = None,
+    model_name: str = "",
+) -> bool:
+    """Identify MiniCPM-o 5.5 from GGUF general.name, vision clip.projector_type, filename, or model_name."""
+    if isinstance(model_name, str) and model_name and _MINICPMO55_NAME_RE.search(model_name):
+        return True
+    for candidate in (model_path, vision_path):
+        if not candidate:
+            continue
+        try:
+            path = Path(candidate)
+        except TypeError:
+            continue
+        if _MINICPMO55_NAME_RE.search(path.name):
+            return True
+        try:
+            if not path.is_file():
+                continue
+            meta = _gguf_metadata(path, ("general.name", "clip.projector_type"))
+        except (OSError, ValueError, struct.error, UnicodeError):
+            continue
+        gname = meta.get("general.name", "")
+        if isinstance(gname, str) and _MINICPMO55_NAME_RE.search(gname):
+            return True
+        proj = meta.get("clip.projector_type", "")
+        if isinstance(proj, str) and proj.lower() == "minicpmo5":
+            return True
+    return False
+
+
+def is_minicpmo55_vision_worker(engine: Any) -> bool:
+    """True when an EngineWorker serves MiniCPM-o 5.5 vision (<image>/<slice> framing)."""
+    if getattr(engine, "vision_framing", "") == "minicpmo5":
+        return True
+    caps = getattr(engine, "capabilities", None) or {}
+    if caps.get("vision_chunks") == "1" or caps.get("vision_framing") == "minicpmo5":
+        return True
+    return is_minicpmo55_model(getattr(engine, "model_path", None), getattr(engine, "vision", None))
+
+
+def is_minicpmo55_vision(engine: Any, pic_ids: Any = None) -> bool:
+    """True when registered picture rows carry MiniCPM-o chunk metadata or belong to a MiniCPM-o 5.5 worker."""
+    return bool(getattr(pic_ids, "chunks", ())) or is_minicpmo55_vision_worker(engine)
+
+
+def parse_max_slice_nums(value: Any, *, default: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> int:
+    """Validate opt-in MiniCPM-o max_slice_nums (1..9, strict default 9 full-detail lossless)."""
+    if value is None:
+        if (isinstance(default, bool) or not isinstance(default, int)
+                or not MINICPMO_MIN_SLICE_NUMS <= default <= MINICPMO_MAX_SLICE_NUMS):
+            raise ChatRequestError("max_slice_nums must be an integer between 1 and 9")
+        return default
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not MINICPMO_MIN_SLICE_NUMS <= value <= MINICPMO_MAX_SLICE_NUMS):
+        raise ChatRequestError("max_slice_nums must be an integer between 1 and 9")
+    return value
+
+
+def _request_max_slice_nums(req: Mapping[str, Any], *, default: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> int:
+    """Resolve optional request-level max_slice_nums (top-level or nested extra_body)."""
+    raw = req.get("max_slice_nums")
+    extra = req.get("extra_body")
+    has_extra = isinstance(extra, Mapping) and "max_slice_nums" in extra
+    if raw is None:
+        if has_extra:
+            raw = extra.get("max_slice_nums")
+        return parse_max_slice_nums(raw, default=default)
+    top_val = parse_max_slice_nums(raw, default=default)
+    if has_extra and extra.get("max_slice_nums") is not None:
+        extra_val = parse_max_slice_nums(extra.get("max_slice_nums"), default=default)
+        if top_val != extra_val:
+            raise ChatRequestError("max_slice_nums and extra_body.max_slice_nums disagree")
+    return top_val
+
+
+def _worker_supports_max_slice_nums(engine: Any) -> bool:
+    caps = getattr(engine, "capabilities", None) or {}
+    if "max_slice_nums" in caps:
+        return caps.get("max_slice_nums") == "1"
+    return bool(getattr(engine, "supports_max_slice_nums", False))
+
+
 def _deepseek41_slot_cap() -> tuple[int, str]:
     """The slot limit under B70_DSV41_WIDE64=0 / B70_DSV41_WIDE128=0 (exact "0"), as in b70_engine."""
     if os.environ.get("B70_DSV41_WIDE64") == "0":
@@ -4104,10 +4194,17 @@ def max_slots_for(arch: str) -> int:
     return _deepseek41_slot_cap()[0] if arch == "deepseek41" else MAX_SLOTS
 
 
-def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[str, str]:
+def resolve_mode_kv(
+    mode: str | None,
+    kv: str | None,
+    arch: str = "",
+    *,
+    minicpmo55: bool = False,
+) -> tuple[str, str]:
     """Effective (--mode, --kv) for b70_engine: f16 for lossless, q8 for balanced/speed, and --kv q8 alone means
     balanced. An FP16-KV-only architecture keeps f16 by default and refuses an explicit Q8_0 KV; DeepSeek-V4.1
-    additionally accepts explicit --kv fp4 in balanced/speed (never lossless) and only on arch=deepseek41."""
+    additionally accepts explicit --kv fp4 in balanced/speed (never lossless) and only on arch=deepseek41.
+    Muse Glimmer and MiniCPM-o 5.5 default to f16 in balanced/speed and allow explicit --kv q8/q8_0 opt-in."""
     eff_kv = "q8" if kv == "q8_0" else kv
     if eff_kv == "fp4" and arch != "deepseek41":
         raise ValueError(f"--kv fp4 is supported only on arch=deepseek41 (got arch={arch or 'unknown'})")
@@ -4127,10 +4224,11 @@ def resolve_mode_kv(mode: str | None, kv: str | None, arch: str = "") -> tuple[s
                 raise ValueError(f"deepseek41 --kv fp4 supports --mode balanced or speed, got --mode {eff_mode}")
             return eff_mode, "fp4"
         return eff_mode, "f16"
-    if arch == "muse-glimmer":
+    if arch == "muse-glimmer" or minicpmo55 or arch == "minicpmo55":
         eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
         if eff_mode == "lossless" and eff_kv == "q8":
-            raise ValueError("arch=muse-glimmer --mode lossless requires --kv f16")
+            label = "minicpmo55" if (minicpmo55 or arch == "minicpmo55") else f"arch={arch}"
+            raise ValueError(f"{label} --mode lossless requires --kv f16")
         return eff_mode, ("f16" if eff_kv is None else eff_kv)
     eff_mode = mode if mode is not None else ("balanced" if eff_kv == "q8" else "lossless")
     if eff_kv is None:
@@ -4309,13 +4407,15 @@ class _PictureMarker(str):
 
 
 class _ImageSource(str):
-    """An image URL carrying its OpenAI ``detail`` level (low | high | auto)."""
+    """An image URL carrying its OpenAI ``detail`` level (low | high | auto) and optional ``max_slice_nums``."""
 
     detail: str = "auto"
+    max_slice_nums: int | None = None
 
-    def __new__(cls, url: str, detail: str = "auto") -> "_ImageSource":
+    def __new__(cls, url: str, detail: str = "auto", max_slice_nums: int | None = None) -> "_ImageSource":
         obj = super().__new__(cls, url)
         obj.detail = detail
+        obj.max_slice_nums = max_slice_nums
         return obj
 
 
@@ -4397,6 +4497,14 @@ def _image_detail(part: dict) -> str:
     if detail not in _DETAIL_MAX_SIDE:
         raise ChatRequestError("image_url.detail must be one of low, high or auto")
     return detail
+
+
+def _image_max_slice_nums(part: dict, *, default: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS) -> int:
+    image_url = part.get("image_url")
+    val = image_url.get("max_slice_nums") if isinstance(image_url, dict) else None
+    if val is None:
+        val = part.get("max_slice_nums")
+    return parse_max_slice_nums(val, default=default)
 
 
 def _video_max_frames() -> int:
@@ -4924,7 +5032,9 @@ def _video_frames(part: dict) -> list[tuple[str | _RGBFrame, float | None]]:
 
 
 def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = None,
-                      audio_helper: Any = None, video_audio: bool = False) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
+                      audio_helper: Any = None, video_audio: bool = False, *,
+                      default_max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS
+                      ) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
     images = {}
     marked = []
     # One native V block per video only when the worker encodes video itself; a --vision-helper or a
@@ -4975,7 +5085,8 @@ def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = No
                 if not isinstance(url, str) or not url:
                     raise ChatRequestError("image_url must contain an image URL or local path")
                 marker = _PictureMarker("\x00" + uuid.uuid4().hex + "\x00")
-                images[marker] = _ImageSource(url, _image_detail(part))
+                img_ms = _image_max_slice_nums(part, default=default_max_slice_nums)
+                images[marker] = _ImageSource(url, _image_detail(part), img_ms)
                 parts.append({"type": "text", "text": marker})
             marked.append({**message, "content": parts})
         return marked, images
@@ -5583,20 +5694,71 @@ def _register_video(engine: Any, video: _DecodedVideo | _VideoSource) -> list[in
     return _picture_ids(engine, reply, key, "video")
 
 
-def _register_image(engine: Any, source: str | tuple[int, int, bytes]) -> list[int]:
+class _RegisteredPicture(list):
+    """Registered vision token IDs carrying optional chunk metadata from ``@@IMG ... chunks=...``."""
+
+    def __init__(
+        self,
+        iterable=(),
+        *,
+        chunks: tuple[int, ...] = (),
+        cached: bool = False,
+        encode_seconds: float | None = None,
+        key: int = 0,
+        max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    ) -> None:
+        super().__init__(iterable)
+        self.chunks: tuple[int, ...] = tuple(chunks)
+        self.cached: bool = bool(cached)
+        self.encode_seconds: float | None = encode_seconds
+        self.key: int = int(key)
+        self.max_slice_nums: int = int(max_slice_nums)
+
+
+def _register_image(
+    engine: Any,
+    source: str | tuple[int, int, bytes],
+    *,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+) -> list[int]:
     if isinstance(source, (_DecodedVideo, _VideoSource)):
         return _register_video(engine, source)
+    ms = parse_max_slice_nums(max_slice_nums)
+    if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS and not _worker_supports_max_slice_nums(engine):
+        raise UnsupportedInput(
+            "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability "
+            "(never silently drop slices)"
+        )
     width, height, pixels = _read_image(source) if isinstance(source, str) else source
-    digest = hashlib.sha256(f"{width}x{height}:".encode())
+    key_prefix = f"{width}x{height}:" if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS else f"{width}x{height}:ms={ms}:"
+    digest = hashlib.sha256(key_prefix.encode())
     digest.update(pixels)
     key = int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)
-    reply = _stage_rgb_command(engine, pixels, "arcane-img-", lambda name: f"I {key} {width} {height} {name}\n")
+    wire = (
+        (lambda name: f"I {key} {width} {height} {name}\n")
+        if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
+        else (lambda name: f"I {key} {width} {height} {name} max_slices={ms}\n")
+    )
+    reply = _stage_rgb_command(engine, pixels, "arcane-img-", wire)
     if reply[:1] == [b"@@ERR"]:
         raise ChatRequestError("Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace"))
-    return _picture_ids(engine, reply, key, "picture")
+    return _picture_ids(engine, reply, key, "picture", max_slice_nums=ms)
 
 
-def _picture_ids(engine: Any, reply: list[bytes], key: int, what: str) -> list[int]:
+def _register_image_with_slices(engine: Any, source: Any, max_slice_nums: int) -> list[int]:
+    if max_slice_nums == MINICPMO_DEFAULT_MAX_SLICE_NUMS:
+        return _register_image(engine, source)
+    return _register_image(engine, source, max_slice_nums=max_slice_nums)
+
+
+def _picture_ids(
+    engine: Any,
+    reply: list[bytes],
+    key: int,
+    what: str,
+    *,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+) -> _RegisteredPicture:
     if len(reply) < 4 or reply[0] != b"@@IMG" or int(reply[1]) != key:
         raise RuntimeError(f"Unexpected {what} encoder reply")
     rows, first = map(int, reply[2:4])
@@ -5604,10 +5766,94 @@ def _picture_ids(engine: Any, reply: list[bytes], key: int, what: str) -> list[i
         raise RuntimeError(f"Invalid {what} token range")
     if rows > engine.ctx:
         raise ContextLengthExceeded(f"Encoded {what} exceeds the worker context")
-    return list(range(first, first + rows))
+    encode_seconds: float | None = None
+    if len(reply) >= 5 and reply[4] != b"cached" and b"=" not in reply[4]:
+        try:
+            sec = float(reply[4].decode("ascii"))
+            if math.isfinite(sec) and sec >= 0.0:
+                encode_seconds = sec
+        except (ValueError, UnicodeDecodeError):
+            encode_seconds = None
+    cached = False
+    chunks: tuple[int, ...] = ()
+    seen_chunks = False
+    for token in reply[4:]:
+        if token == b"cached":
+            cached = True
+        elif token.startswith(b"chunks="):
+            if seen_chunks:
+                raise RuntimeError(f"Duplicate chunks= field in {what} encoder reply")
+            seen_chunks = True
+            raw_chunks = token[len(b"chunks="):]
+            if not raw_chunks:
+                raise RuntimeError(f"Empty chunks= field in {what} encoder reply")
+            parsed: list[int] = []
+            for item in raw_chunks.split(b","):
+                if not item or not item.isascii() or not item.isdigit():
+                    raise RuntimeError(f"Invalid chunks= entry in {what} encoder reply")
+                count = int(item)
+                if count <= 0:
+                    raise RuntimeError(f"Non-positive chunks= entry in {what} encoder reply")
+                parsed.append(count)
+            if sum(parsed) != rows:
+                raise RuntimeError(
+                    f"chunks= sum ({sum(parsed)}) does not match {what} row count ({rows})"
+                )
+            chunks = tuple(parsed)
+    try:
+        engine.last_picture_chunks = chunks
+    except AttributeError:
+        pass
+    return _RegisteredPicture(
+        range(first, first + rows),
+        chunks=chunks,
+        cached=cached,
+        encode_seconds=encode_seconds,
+        key=key,
+        max_slice_nums=max_slice_nums,
+    )
 
 
 def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str | None = None) -> list[int]:
+    if is_minicpmo55_vision(engine, pic_ids):
+        raw_chunks = tuple(getattr(pic_ids, "chunks", ()) or ())
+        if raw_chunks:
+            if (any(isinstance(c, bool) or not isinstance(c, int) or c <= 0 for c in raw_chunks)
+                    or sum(raw_chunks) != len(pic_ids)):
+                raise RuntimeError("Invalid MiniCPM-o picture chunk layout")
+            chunks = raw_chunks
+        else:
+            if not pic_ids:
+                raise RuntimeError("Invalid empty picture token range")
+            chunks = (len(pic_ids),)
+        img_start = encode_chat_segments(tok, [("<image>", True)], worker=engine, framing=framing)
+        img_end = encode_chat_segments(tok, [("</image>", True)], worker=engine, framing=framing)
+        if len(img_start) != 1 or len(img_end) != 1:
+            raise ChatRequestError("minicpmo5 vision requires single-token <image> and </image> delimiters")
+        slice_start: list[int] = []
+        slice_end: list[int] = []
+        if len(chunks) > 1:
+            slice_start = encode_chat_segments(tok, [("<slice>", True)], worker=engine, framing=framing)
+            slice_end = encode_chat_segments(tok, [("</slice>", True)], worker=engine, framing=framing)
+            if len(slice_start) != 1 or len(slice_end) != 1:
+                raise ChatRequestError("minicpmo5 vision requires single-token <slice> and </slice> delimiters")
+        total_len = len(pic_ids) + 2 * len(chunks)
+        if total_len > engine.ctx:
+            raise ContextLengthExceeded("Encoded picture with vision delimiters exceeds the worker context")
+        out: list[int] = []
+        off = 0
+        for idx, count in enumerate(chunks):
+            span = list(pic_ids[off:off + count])
+            off += count
+            if idx == 0:
+                out.extend(img_start)
+                out.extend(span)
+                out.extend(img_end)
+            else:
+                out.extend(slice_start)
+                out.extend(span)
+                out.extend(slice_end)
+        return out
     arch = getattr(engine, "arch", "")
     if arch == "gemma4":
         begin, finish = "<|image>", "<image|>"
@@ -5632,14 +5878,25 @@ def _wrap_vision_ids(tok: Any, engine: Any, pic_ids: list[int], *, framing: str 
     return start + pic_ids + end
 
 
-def _encode_image_segments(tok, segs, engine, images, *, framing: str | None = None):
+def _encode_image_segments(
+    tok,
+    segs,
+    engine,
+    images,
+    *,
+    framing: str | None = None,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+    image_max_slices: Mapping[str, int] | None = None,
+):
     marker_pattern = re.compile("(" + "|".join(map(re.escape, images)) + ")")
     ids = []
     seen = set()
     for text, special in segs:
         for fragment in marker_pattern.split(text):
             if fragment in images:
-                ids.extend(_wrap_vision_ids(tok, engine, _register_image(engine, images[fragment]), framing=framing))
+                ms = image_max_slices.get(fragment, max_slice_nums) if image_max_slices else max_slice_nums
+                pic = _register_image_with_slices(engine, images[fragment], ms)
+                ids.extend(_wrap_vision_ids(tok, engine, pic, framing=framing))
                 seen.add(fragment)
             elif fragment:
                 ids.extend(encode_chat_segments(tok, [(fragment, special)], worker=engine, framing=framing))
@@ -5753,7 +6010,10 @@ _BOOLEAN_CAPABILITIES = ("g2", "sampling", "vision", "host_cache")
 
 
 # Reported as a boolean only when the engine advertises it, so older @@CAP lines keep their exact shape.
-_OPTIONAL_BOOLEAN_CAPABILITIES = ("lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv", "kv_layout")
+_OPTIONAL_BOOLEAN_CAPABILITIES = (
+    "lookup", "video", "json_schema", "prefix_ckpt", "cancel", "fork_kv", "kv_layout",
+    "vision_chunks", "max_slice_nums",
+)
 
 
 def _parse_muse_global_fp4_env(env: dict[str, str] | None) -> tuple[bool, str | None]:
@@ -5891,6 +6151,9 @@ class EngineWorker:
     _sampling_active = False
     supports_json_schema = False
     supports_prefix_ckpt = False
+    supports_max_slice_nums = False
+    vision_framing: str = ""
+    last_picture_chunks: tuple[int, ...] = ()
     _supports_park: bool = False
     _parked: bool = False
     _json_active = False
@@ -6196,6 +6459,16 @@ class EngineWorker:
                 self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
+                self.supports_max_slice_nums = self.capabilities.get("max_slice_nums") == "1"
+                self.vision_framing = (
+                    "minicpmo5"
+                    if (
+                        self.capabilities.get("vision_framing") == "minicpmo5"
+                        or self.capabilities.get("vision_chunks") == "1"
+                        or is_minicpmo55_model(getattr(self, "model_path", None), getattr(self, "vision", None))
+                    )
+                    else self.capabilities.get("vision_framing", "")
+                )
                 reported_wide_mtp = None
                 for tok in fields[1:]:
                     if "=" in tok:
@@ -10889,6 +11162,16 @@ def _drain_seconds(value: str) -> float:
     return seconds
 
 
+def _max_slice_nums_arg(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected an integer between 1 and 9") from exc
+    if not MINICPMO_MIN_SLICE_NUMS <= parsed <= MINICPMO_MAX_SLICE_NUMS:
+        raise argparse.ArgumentTypeError("expected an integer between 1 and 9")
+    return parsed
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Pure-stdlib OpenAI server for b70_engine (native GGUF tokenizer)")
     ap.add_argument("--engine-bin", required=True)
@@ -10979,6 +11262,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
                     "--draft). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
+    ap.add_argument("--max-slice-nums", type=_max_slice_nums_arg, default=MINICPMO_DEFAULT_MAX_SLICE_NUMS,
+                    metavar="1..9",
+                    help="Default MiniCPM-o vision max_slice_nums (1..9, default 9 full-detail lossless; "
+                         "values < 9 require worker max_slice_nums=1 capability)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--tool-dialect", choices=TOOL_DIALECT_CHOICES, default="auto",
                     help="Function call format (auto reads the model's tokenizer chat template)")
@@ -11051,6 +11338,10 @@ def _ollama_chat_request(body: dict) -> dict:
     req = {"stream": _parse_strict_bool(body.get("stream", True), "stream")}
     if "format" in body:
         req["format"] = body["format"]
+    if "max_slice_nums" in body:
+        req["max_slice_nums"] = body["max_slice_nums"]
+    elif "max_slice_nums" in options:
+        req["max_slice_nums"] = options["max_slice_nums"]
     # Ollama's boolean thinking switch (#290) maps onto the existing architecture-specific
     # enable_thinking flag. Omitted/null and named levels ("low"/"medium"/"high") keep the
     # model's default path; any other JSON type is a client error, not a silent drop.
@@ -11150,7 +11441,7 @@ def _ollama_generate_request(body: dict) -> dict:
     messages = ([{"role": "system", "content": system}] if system else []) + [user]
     if not prompt and not user.get("images"):
         messages = []  # Same lifecycle probe as /api/chat with no messages.
-    chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model", "format")}
+    chat = {k: v for k, v in body.items() if k in ("options", "stream", "think", "model", "format", "max_slice_nums")}
     return _ollama_chat_request({**chat, "messages": messages})
 
 
@@ -11188,7 +11479,12 @@ def _anthropic_image_part(block: dict) -> dict:
         url = source["url"]
     else:
         raise ChatRequestError("image source.type must be base64 or url")
-    return {"type": "image_url", "image_url": {"url": url}}
+    part: dict[str, Any] = {"type": "image_url", "image_url": {"url": url}}
+    if "max_slice_nums" in block:
+        part["max_slice_nums"] = block["max_slice_nums"]
+    elif "max_slice_nums" in source:
+        part["max_slice_nums"] = source["max_slice_nums"]
+    return part
 
 
 def _anthropic_tool_result(block: dict) -> dict:
@@ -11234,6 +11530,8 @@ def _anthropic_chat_request(body: dict) -> dict:
     req: dict[str, Any] = {"max_tokens": max_tokens, "stream": stream}
     if config is not None:
         req["output_config"] = config
+    if "max_slice_nums" in body:
+        req["max_slice_nums"] = body["max_slice_nums"]
     for name in ("temperature", "top_p", "top_k"):
         if body.get(name) is not None:
             req[name] = body[name]
@@ -12362,12 +12660,14 @@ def make_http_handler(
     auth_exempt_paths: tuple[str, ...] = ("/health", "/api/version"),
     voice_server: str = "",
     voice_token: str | None = None,
+    max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS,
 ) -> type[BaseHTTPRequestHandler]:
     """Serve one model from `pool`, or every model of `registry` (a residency.ModelRegistry).
 
     voice_server is the loopback URL of an `arcane-voice --serve`. It gets voice_token, by default auth_token.
     """
     ws = bridge = None
+    default_max_slice_nums = parse_max_slice_nums(max_slice_nums)
     if voice_server:
         voice_server = _voice_server_url(voice_server)
         ws, bridge = _voice_bridge()
@@ -13031,6 +13331,11 @@ def make_http_handler(
                     "dflash_spec": primary_eng.dflash_spec,
                     "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
                     "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
+                    "vision_framing": (
+                        "minicpmo5" if is_minicpmo55_vision_worker(primary_eng)
+                        else (getattr(primary_eng, "vision_framing", "") or None)
+                    ),
+                    "vision_max_slice_nums_default": default_max_slice_nums,
                     "observed_spec_kind": primary_eng.observed_spec_kind,
                     "observed_spec_depth": primary_eng.observed_spec_depth,
                     "slots": primary_eng.slots,
@@ -14032,6 +14337,7 @@ def make_http_handler(
                 max_tokens = _MAX_GENERATION_TOKENS if req.get(limit_field) is None else req[limit_field]
                 if not ollama and (type(max_tokens) is not int or not 0 <= max_tokens <= _MAX_GENERATION_TOKENS):
                     raise ChatRequestError(f"{limit_field} must be an integer between 0 and {_MAX_GENERATION_TOKENS}")
+                req_max_slice_nums = _request_max_slice_nums(req, default=default_max_slice_nums)
                 if registry is not None:
                     # Reject whatever does not depend on the model now. Loading it can evict a healthy one.
                     chat = req.get("messages", []) if path != "/v1/completions" else []
@@ -14110,6 +14416,7 @@ def make_http_handler(
                 is_chat = ollama or anthropic or path == "/v1/chat/completions"
                 framing = active_framing if is_chat else None
                 images: dict[str, Any] = {}
+                image_max_slices: dict[str, int] = {}
                 if is_chat:
                     messages = req.get("messages", [])
                     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
@@ -14123,12 +14430,21 @@ def make_http_handler(
                     # Audio transcription, image fetch/decode/resize and helper OCR all run here: before any GPU
                     # image lock is held and, except in a studio, before a replica is counted.
                     messages = _transcribe_chat_audio(messages, audio_helper)
-                    messages, image_urls = _mark_chat_images(messages, primary_eng, vision_helper,
-                                                             audio_helper=audio_helper, video_audio=video_audio)
+                    messages, image_urls = _mark_chat_images(
+                        messages, primary_eng, vision_helper,
+                        audio_helper=audio_helper, video_audio=video_audio,
+                        default_max_slice_nums=req_max_slice_nums,
+                    )
+                    image_max_slices = {
+                        marker: parse_max_slice_nums(getattr(src, "max_slice_nums", None), default=req_max_slice_nums)
+                        for marker, src in image_urls.items()
+                        if not isinstance(src, _VideoSource)
+                    }
                     images = _decode_images(image_urls)
                     if images and not _vision_enabled(primary_eng):
                         messages = vision_helper.splice(messages, image_urls, images)
                         images = {}
+                        image_max_slices = {}
 
                 def add_warning(issue: str) -> None:
                     prior = extra_hdrs.get("X-Arcane-Warning")
@@ -14205,6 +14521,12 @@ def make_http_handler(
                     if muse_segments:
                         native_chat = ""
                     if images:
+                        if (any(ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS for ms in image_max_slices.values())
+                                and not _worker_supports_max_slice_nums(eng)):
+                            raise UnsupportedInput(
+                                "Per-request max_slice_nums < 9 requires a worker with max_slice_nums=1 capability "
+                                "(never silently drop slices)"
+                            )
                         image_request.enter_context(replica.image_lock)
                     if eng.arch in LFM_NATIVE_ARCHS and not native_chat:
                         family = "LFM3" if eng.arch == "lfm3" else "LFM2"
@@ -14228,8 +14550,16 @@ def make_http_handler(
                                 lambda marker: encode_chat_segments(tok, [(marker, True)], worker=eng))
                         if images:
                             prompt_ids = _splice_native_markers(
-                                tok, prompt_ids, eng, images,
-                                lambda image: _wrap_vision_ids(tok, eng, _register_image(eng, image)))
+                                tok, prompt_ids, eng,
+                                {marker: (marker, image) for marker, image in images.items()},
+                                lambda pair: _wrap_vision_ids(
+                                    tok, eng,
+                                    _register_image_with_slices(
+                                        eng, pair[1], image_max_slices.get(pair[0], req_max_slice_nums)
+                                    ),
+                                    framing=framing,
+                                ),
+                            )
                         stop_strs = []
                     elif eng.arch == "muse-glimmer":
                         segs = _format_muse_segments(
@@ -14265,8 +14595,14 @@ def make_http_handler(
                         )
                     if not native_chat:
                         segs = tool_prompt.segments(segs)
-                        prompt_ids = (_encode_image_segments(tok, segs, eng, images, framing=framing) if images
-                                      else encode_chat_segments(tok, segs, worker=eng, framing=framing))
+                        prompt_ids = (
+                            _encode_image_segments(
+                                tok, segs, eng, images, framing=framing,
+                                max_slice_nums=req_max_slice_nums, image_max_slices=image_max_slices,
+                            )
+                            if images
+                            else encode_chat_segments(tok, segs, worker=eng, framing=framing)
+                        )
                 else:
                     prompt_str = str(req.get("prompt") or "")
                     if isinstance(tok, NativeEngineTokenizer):
@@ -14875,13 +15211,16 @@ def _studio_engine_options(spec: Any) -> tuple[str, str, str]:
         raise ValueError(f"model {spec.id!r}: model_path does not exist: {spec.model_path or '(unset)'}")
     if getattr(spec, "vision_path", "") and not Path(spec.vision_path).is_file():
         raise ValueError(f"model {spec.id!r}: vision_path does not exist: {spec.vision_path}")
-    if spec.mode not in ("lossless", "balanced", "speed") or spec.kv not in ("f16", "q8", "q8_0", "fp4"):
+    if spec.mode not in ("lossless", "balanced", "speed") or (
+        spec.kv is not None and spec.kv not in ("f16", "q8", "q8_0", "fp4")
+    ):
         raise ValueError(f"model {spec.id!r}: unsupported mode {spec.mode!r} or kv {spec.kv!r}")
     arch = gguf_architecture(spec.model_path)
+    minicpmo55 = is_minicpmo55_model(spec.model_path, getattr(spec, "vision_path", None), getattr(spec, "id", ""))
     try:
         if spec.slots > max_slots_for(arch):
             raise ValueError(f"slots must be 1..{max_slots_for(arch)} (got {spec.slots})")
-        mode, kv = resolve_mode_kv(spec.mode, spec.kv, arch)
+        mode, kv = resolve_mode_kv(spec.mode, spec.kv, arch, minicpmo55=minicpmo55)
         if arch == "muse-glimmer":
             validate_muse_args([spec.card], spec.slots, "", -1, False, "", None)
         elif arch == "deepseek41":
@@ -15046,7 +15385,7 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
             strict_params=args.strict_params, tool_dialect=args.tool_dialect,
             qwen35_chat_framing=args.qwen35_chat_framing, audio_helper=audio_helper, tts_helper=tts_helper,
             max_live_audio_sessions=args.max_live_audio_sessions, video_audio=args.video_audio,
-            max_in_flight=args.max_in_flight, registry=registry, **access)
+            max_in_flight=args.max_in_flight, registry=registry, max_slice_nums=args.max_slice_nums, **access)
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
         if args.exit_on_replica_exhaustion:
             listener.replica_exhausted = lambda: not stop.is_set() and bool(registry.all_retired())
@@ -15224,8 +15563,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.vision_helper_card is not None and args.vision_helper_card < 0:
         ap.error("--vision-helper-card must be a nonnegative card index")
 
+    model_is_minicpmo55 = is_minicpmo55_model(args.model, args.vision, args.model_name)
     try:
-        eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch)
+        eff_mode, eff_kv = resolve_mode_kv(args.mode, args.kv, model_arch, minicpmo55=model_is_minicpmo55)
         if model_arch == "muse-glimmer":
             validate_muse_args(card_groups, args.slots, args.dflash, args.mtp, args.mtp_adaptive,
                                args.draft, args.dflash_spec, mtp_tau=args.mtp_tau, mtp_tau_cum=args.mtp_tau_cum,
@@ -15246,6 +15586,9 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr, flush=True)
     elif model_arch == "muse-glimmer" and eff_mode != "lossless" and args.kv is None:
         print(f"[universal_server] {model_arch}: --mode {eff_mode} keeps FP16 KV by default (pass --kv q8_0 to opt in)",
+              file=sys.stderr, flush=True)
+    elif model_is_minicpmo55 and eff_mode != "lossless" and args.kv is None:
+        print(f"[universal_server] minicpmo55: --mode {eff_mode} keeps FP16 KV by default (pass --kv q8_0 to opt in)",
               file=sys.stderr, flush=True)
     if model_arch == "deepseek41" and eff_kv == "fp4":
         print(f"[universal_server] deepseek41: --kv fp4 enables lossy FP4 KV (opt-in, mode={eff_mode}, not lossless)",
@@ -15392,6 +15735,7 @@ def main(argv: list[str] | None = None) -> int:
             video_minimax_h3_binary=args.video_minimax_h3_binary or (str(sibling_h3_bin) if (sibling_h3_bin.is_file() and os.access(sibling_h3_bin, os.X_OK)) else None),
             video_minimax_h3_model_dir=args.video_minimax_h3_model_dir or None,
             video_vae_dir=args.video_vae_dir or None,
+            max_slice_nums=args.max_slice_nums,
             **access,
         )
         listener = ThreadingHTTPServer((args.host, args.port), handler_cls)
