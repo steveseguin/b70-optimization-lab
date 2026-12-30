@@ -125,6 +125,18 @@ inline int bypass_proposal_cap(int cap, bool ddtree_active, bool ddtree_nodes_ex
     return (ddtree_active && ddtree_nodes_explicit && ddtree_nodes_cfg >= 1) ? std::min(cap, ddtree_nodes_cfg) : cap;
 }
 
+// Single graph-side WindowBypass proposal bound helper (#695): combines B70_MUSE_PL_BYPASS rollback,
+// assistant presence, depth / remaining output / remaining context capacities, explicit DDTree node ceiling,
+// and df2::proposals upper bound so CPU tests and decode_step_mtp() share the exact same bound calculation.
+inline int bypass_proposal_bound(bool pl_bypass_env, bool has_assistant, int depth, int max_new, int ctx, int pos,
+                                 bool ddtree_active, bool ddtree_nodes_explicit, int ddtree_nodes_cfg) noexcept {
+    if (!pl_bypass_env || !has_assistant) return 0;
+    const int cap = std::min({depth, max_new - 1, ctx - pos - 1});
+    if (cap <= 0) return 0;
+    return std::min(bypass_proposal_cap(cap, ddtree_active, ddtree_nodes_explicit, ddtree_nodes_cfg),
+                    df2::proposals);
+}
+
 // Wave-2AJ Track A: Q8 K/V s8 DPAS eligibility. A Q4_K target opts in via B70_MUSE_Q8_KV_S8_Q4K;
 // B70_MUSE_Q8_KV_S8_DPAS=0 still disables it everywhere. Callers only invoke this on Q8_0 K/V paths.
 inline bool q8_kv_s8_eligible(bool dpas_env, bool target_all_q4k, bool allow_q4k) noexcept {
@@ -180,6 +192,74 @@ inline bool bal_m16_override_eligible(bool bal_m16_env, bool has_kq_or_q8p_targe
     return bal_m16_env && (has_kq_or_q8p_target || bal_m16_q4k) &&
            mode == QualityMode::Balanced && quality_xmx && int8_path_on &&
            spec_k != 0 && !spec_explicit && !custom_env;
+}
+
+// Pure host helper for Wave-2AE StepKCalib initial gear selection (#694): choose the greatest allowed
+// discrete gear in {15, 7, 3} within [lo, hi] that does not exceed desired_start (fallback: lo).
+inline constexpr int stepk_initial_gear(int lo, int hi, int desired_start) noexcept {
+    for (int g : {15, 7, 3})
+        if (g >= lo && g <= hi && g <= desired_start) return g;
+    return lo;
+}
+
+struct GraphSpecPolicyResult {
+    df2::SpecPolicy policy{};
+    bool stepk_policy = false;
+    bool bal_m16 = false;
+};
+
+// Pure host shared graph-side spec policy resolver (#694): mirrors apply_spec_policy() end-to-end so
+// production and CPU tests exercise identical Bal-M16, StepKCalib initial-gear, and LL-adapt selection.
+inline GraphSpecPolicyResult resolve_graph_spec_policy(
+    QualityMode mode, int spec_k, bool spec_explicit,
+    const char* adapt_env, const char* bal_spec_env, const char* speed_spec_env, const char* ddtree_env,
+    bool bf16x2_dpas, bool xmx,
+    bool bal_m16_env, bool has_kq_or_q8p_target, bool bal_m16_q4k, bool int8_path_on,
+    bool stepk_calib_env, bool ll_adapt_env,
+    bool ddtree_nodes_explicit, int ddtree_nodes_override,
+    bool is_xe_lpg = false) {
+    const char* adapt = adapt_env ? adapt_env : "";
+    const char* bal_spec = bal_spec_env ? bal_spec_env : "";
+    const char* speed_spec = speed_spec_env ? speed_spec_env : "";
+    const char* ddtree = ddtree_env ? ddtree_env : "";
+    GraphSpecPolicyResult res{};
+    res.policy = df2::resolve_spec_policy(
+        int(mode), spec_k != 0, spec_explicit, spec_k, adapt, bal_spec, bf16x2_dpas, xmx, speed_spec);
+    if (is_xe_lpg) return res;
+
+    res.bal_m16 = bal_m16_override_eligible(
+        bal_m16_env, has_kq_or_q8p_target, bal_m16_q4k, mode, xmx, int8_path_on,
+        spec_k, spec_explicit, adapt, bal_spec);
+    if (res.bal_m16) res.policy = {15, 15, 15, false};
+
+    const bool lossless = mode == QualityMode::Lossless;
+    const bool stepk_mode_ok = lossless ? (ll_adapt_env && has_kq_or_q8p_target)
+                                        : (bf16x2_dpas && xmx);
+    const bool ddtree_auto = (!*ddtree || std::strcmp(ddtree, "auto") == 0);
+    const bool ddtree_on = df2::ddtree_enabled(int(mode), ddtree) ||
+                           (ll_adapt_env && has_kq_or_q8p_target && lossless && spec_k != 0 &&
+                            !spec_explicit && !*adapt && ddtree_auto);
+    res.stepk_policy = stepk_calib_env && spec_k != 0 && !spec_explicit && !*adapt && !*bal_spec &&
+                       !*speed_spec && stepk_mode_ok;
+    if (res.stepk_policy) {
+        // A depth beyond B70_MUSE_DDTREE_NODES would never be drafted in full, and so never be measured.
+        int hi = lossless ? 7 : df2::proposals;
+        if (ddtree_nodes_explicit && ddtree_on)
+            hi = std::min(hi, ddtree_nodes_override);
+        if (hi < 3) {
+            res.stepk_policy = false;
+        } else {
+            const int lo = 3;
+            const int desired_start = lossless ? lo : hi;
+            const int start = stepk_initial_gear(lo, hi, desired_start);
+            res.policy = {start, lo, hi, lo < hi};   // Lossless starts where B70_MUSE_LL_ADAPT does
+        }
+    }
+    if (ll_adapt_env && has_kq_or_q8p_target && lossless && spec_k != 0 &&
+        !spec_explicit && !*adapt && !res.stepk_policy) {
+        res.policy = {3, 3, 7, true};
+    }
+    return res;
 }
 
 struct Quality {
@@ -2189,56 +2269,34 @@ class MuseGlimmerGraph final : public ModelGraph {
     void apply_spec_policy() {
         // Constructor validation reserves zero for target-only graphs. In
         // auto mode the resolver ignores the previous mode's start depth.
-        auto policy = muse::df2::resolve_spec_policy(
-            int(quality_.mode), spec_k_ != 0, spec_explicit_, spec_k_, adapt_env_.c_str(), bal_spec_env_.c_str(),
-            quality_.bf16x2_dpas, quality_.xmx, speed_spec_env_.c_str());
         const char* stepk_log = "";
 #ifndef B70_XE_LPG
         // Without the int8 kernels (kq_int8_on() / Q4_K int8) 16 rows are not that cheap, and the resolver's choice stands.
         const bool q4k_int8_path = bal_m16_q4k_ && quality_.bf16x2_dpas;
-        const bool bal_m16 = muse::bal_m16_override_eligible(
-            bal_m16_env_, has_kq_or_q8p_target_, bal_m16_q4k_, quality_.mode, quality_.xmx,
-            kq_int8_on() || q4k_int8_path, spec_k_, spec_explicit_, adapt_env_.c_str(), bal_spec_env_.c_str());
-        if (bal_m16) {
-            policy = {15, 15, 15, false};
-            if (!bal_m16_logged_) {
-                if (has_kq_or_q8p_target_)
-                    std::fprintf(stderr, "[Muse] draft depth 15 (kq/q8p M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
-                else
-                    std::fprintf(stderr, "[Muse] draft depth 15 (bal_m16_q4k uniform Q4_K int8 M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
-                bal_m16_logged_ = true;
-            }
+        const auto resolved = muse::resolve_graph_spec_policy(
+            quality_.mode, spec_k_, spec_explicit_,
+            adapt_env_.c_str(), bal_spec_env_.c_str(), speed_spec_env_.c_str(), ddtree_env_.c_str(),
+            quality_.bf16x2_dpas, quality_.xmx,
+            bal_m16_env_, has_kq_or_q8p_target_, bal_m16_q4k_, kq_int8_on() || q4k_int8_path,
+            stepk_calib_env_, ll_adapt_env_,
+            ddtree_nodes_explicit_, ddtree_nodes_override_, /*is_xe_lpg=*/false);
+        auto policy = resolved.policy;
+        stepk_policy_ = resolved.stepk_policy;
+        if (resolved.bal_m16 && !bal_m16_logged_) {
+            if (has_kq_or_q8p_target_)
+                std::fprintf(stderr, "[Muse] draft depth 15 (kq/q8p M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
+            else
+                std::fprintf(stderr, "[Muse] draft depth 15 (bal_m16_q4k uniform Q4_K int8 M=16 Balanced parity; B70_MUSE_BAL_M16=0 restores 6,3,15)\n");
+            bal_m16_logged_ = true;
         }
-        const bool lossless = quality_.mode == QualityMode::Lossless;
-        const bool stepk_mode_ok = lossless ? (ll_adapt_env_ && has_kq_or_q8p_target_)
-                                            : (quality_.bf16x2_dpas && quality_.xmx);
-        const bool ddtree_on = muse::df2::ddtree_enabled(int(quality_.mode), ddtree_env_.c_str()) ||
-                               (ll_adapt_env_ && has_kq_or_q8p_target_ && lossless && spec_k_ != 0 &&
-                                !spec_explicit_ && adapt_env_.empty() && (ddtree_env_.empty() || ddtree_env_ == "auto"));
-        stepk_policy_ = stepk_calib_env_ && spec_k_ != 0 && !spec_explicit_ && adapt_env_.empty() && bal_spec_env_.empty() &&
-                        speed_spec_env_.empty() && stepk_mode_ok;
-        if (stepk_policy_) {
-            // A depth beyond B70_MUSE_DDTREE_NODES would never be drafted in full, and so never be measured.
-            int hi = lossless ? 7 : muse::df2::proposals;
-            if (ddtree_nodes_explicit_ && ddtree_on)
-                hi = std::min(hi, ddtree_nodes_override_);
-            if (hi < 3) {
-                stepk_policy_ = false;
-            } else {
-                const int lo = 3;
-                int start = lossless ? lo : hi;
-                // Snap start to an allowed gear {3, 7, 15} inside [lo, hi].
-                for (int g : {3, 7, 15})
-                    if (g >= lo && g <= hi && g <= start) start = g;
-                if (start != 3 && start != 7 && start != 15) start = lo;
-                stepk_log = " by measured cost (B70_MUSE_STEPK_CALIB)";
-                policy = {start, lo, hi, lo < hi};   // Lossless starts where B70_MUSE_LL_ADAPT does
-            }
-        }
-        if (ll_adapt_env_ && has_kq_or_q8p_target_ && quality_.mode == QualityMode::Lossless && spec_k_ != 0 &&
-            !spec_explicit_ && adapt_env_.empty() && !stepk_policy_) {
-            policy = {3, 3, 7, true};
-        }
+        if (stepk_policy_)
+            stepk_log = " by measured cost (B70_MUSE_STEPK_CALIB)";
+#else
+        auto policy = muse::resolve_graph_spec_policy(
+            quality_.mode, spec_k_, spec_explicit_,
+            adapt_env_.c_str(), bal_spec_env_.c_str(), speed_spec_env_.c_str(), ddtree_env_.c_str(),
+            quality_.bf16x2_dpas, quality_.xmx,
+            false, false, false, false, false, false, false, 0, /*is_xe_lpg=*/true).policy;
 #endif
         if (policy.adaptive && (!adaptive_draft_ || spec_k_ != policy.start ||
                                 depth_lo_ != policy.lo || depth_hi_ != policy.hi))
@@ -3910,11 +3968,12 @@ public:
         bool used_tree = false;
         const bool timed = stepk_calib_active();   // propose() and forward() end in a wait for their results: the clock needs no other
         double t_draft = 0.0, t_verify = 0.0, t_end = 0.0;
-        if (pl_bypass_env_ && assistant_ && cap > 0) {
+        const int byp_max = muse::bypass_proposal_bound(
+            pl_bypass_env_, assistant_ != nullptr, depth_, max_new, ctx_, pos_,
+            ddtree_active_, ddtree_nodes_explicit_, ddtree_nodes_cfg_);
+        if (byp_max > 0) {
             static_assert(1 + muse::df2::proposals <= muse::df2::max_rows);   // inputs, and predictions is longer
             // Respect explicit BAL_SPEC / SPEED_SPEC / adaptive / --spec depth and DDTree node ceilings.
-            const int byp_cap = muse::bypass_proposal_cap(cap, ddtree_active_, ddtree_nodes_explicit_, ddtree_nodes_cfg_);
-            const int byp_max = std::min(byp_cap, muse::df2::proposals);
             n = find_bypass(cur, byp_max, inputs + 1);
         }
         const bool used_bypass = n > 0;
