@@ -1,30 +1,15 @@
 #pragma once
 // kernels/quant/fitq2_conformance.hpp — Stage 1 isolated, strictly default-OFF, env-free,
-// stateless pure-C++20 FITQ 2.0 integer-output trellis CPU conformance implementation (#687).
+// stateless pure-C++20 normative FITQ 2.0 conformance implementation (#687).
 //
-// Attribution:
-//   Implements conformance checks for FITQ 2.0.2 integer-output trellis quantization
-//   (Apache-2.0 software / CC-BY-4.0 specification attribution to FITQ 2.0.2 authors per #687).
+// Normative specification & attribution:
+//   Pinned to Morrowmake/fitq @ d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8
+//   (FORMAT.md, check_spec_20.py, reader2/fitq_codec.py, reader2/fitq_golden.py;
+//   Apache-2.0 software / CC-BY-4.0 specification attribution to Morrowmake / FITQ 2.0).
 //   Zero external dependencies; zero edits to GGUF, XeBit4, K-quant, or Lossless paths.
 //
 // Kernel-gate purity:
 //   0 getenv()/env_*() calls, 0 mutable global/static state (arcane_kernel_gate.py clean).
-//
-// Conformance invariants enforced:
-//   1. Exact FITQ 2.0 packed 32-bit integer decoding for fq4 (4-bit), fq5 (5-bit), and
-//      fq6 (6-bit) rings, including shorter legal rings (1 <= ring_len <= 128), zero-pad
-//      tail verification, and stored per-row FP32 unit/scale preservation (never silently
-//      replacing stored per-row unit with a canonical default!).
-//   2. Fail-closed rejection of FITQ v1 format/version codes in v2 decoders
-//      (FitqStatus::LegacyV1Rejected).
-//   3. Exact factored signed-centre dot arithmetic (with signed-offset correction for
-//      fq4/fq5/fq6 on signed INT8 XMX: q_i = u_i - z_off in int8_t, residual (z_off - centre)).
-//   4. Deterministic portable block-128 A8 ties-to-even quantization + strict positive scale
-//      floor (independent of host fesetround() state).
-//   5. Exact normalized FP32 Walsh-Hadamard rotation (orthogonal & involutory) plus unrotated
-//      A16 (FP16-rounded activation) path.
-//   6. Strict manifest/version/schema/bounds/CRC-32 integrity validation catching truncated
-//      payloads, non-zero trailing pad bits, schema mismatches, and 1-bit planted corruption.
 
 #include <algorithm>
 #include <array>
@@ -35,536 +20,930 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace b70::fitq2 {
 
-inline constexpr uint32_t kFitq2MagicLo = 0x51544946u; // "FITQ"
-inline constexpr uint32_t kFitq2MagicHi = 0x00003032u; // "20\0\0"
-inline constexpr uint32_t kFitq2FormatMajor = 2u;
-inline constexpr uint32_t kFitq2FormatMinor = 0u;
-inline constexpr uint32_t kFitq2SchemaVersion = 202u;  // FITQ 2.0.2
-inline constexpr uint32_t kFitq2MaxRingLen = 128u;
-inline constexpr uint32_t kFitq2A8BlockLen = 128u;
-inline constexpr float kFitq2DefaultA8ScaleFloor = 1.0e-8f;
+inline constexpr std::string_view kFitq2PinnedCommit = "d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8";
+inline constexpr uint32_t kFitq2ContainerVersion = 2u;
+inline constexpr uint32_t kFitq2TileDim = 16u;
+inline constexpr uint32_t kFitq2TileVals = 256u;
+inline constexpr uint32_t kFitq2DefaultA8BlockSize = 128u;
+inline constexpr float kFitq2A8AmaxFloor = 1.0e-8f;
+inline constexpr uint32_t kFitq2TensorAlignBytes = 256u;
+inline constexpr uint32_t kFitq2ShardAlignBytes = 16384u;
 
-// Explicit format wire codes: 0x10..0x1f reserved for legacy FITQ v1 (MUST fail closed in v2!).
-enum class FitqFormatCode : uint8_t {
-    Invalid = 0x00,
-    LegacyV1Fq4 = 0x14,
-    LegacyV1Fq5 = 0x15,
-    LegacyV1Fq6 = 0x16,
-    V2Fq4 = 0x24,
-    V2Fq5 = 0x25,
-    V2Fq6 = 0x26
+// Frozen FITQ 2.0 wrapping 32-bit phase hash constants (FORMAT.md Section 2).
+inline constexpr std::array<uint32_t, 4> kFitq2HashK0 = {
+    0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u
+};
+inline constexpr std::array<uint32_t, 4> kFitq2HashK1 = {
+    0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u
 };
 
-enum class FitqStatus : uint8_t {
+enum class Fitq2ModeId : uint8_t {
+    Q2 = 1,
+    Q3 = 2,
+    Q4 = 3,
+    U4_V8 = 16,
+    V16_TERN = 17,
+    V16_LIN = 19,
+};
+
+enum class Fitq2Status : uint8_t {
     Ok = 0,
-    LegacyV1Rejected = 1,
-    InvalidMagic = 2,
-    InvalidSchema = 3,
-    InvalidFormat = 4,
-    InvalidGeometry = 5,
-    InvalidScaleOrCentre = 6,
-    TruncatedPayload = 7,
-    SizeMismatch = 8,
-    CorruptPaddingBits = 9,
-    ChecksumMismatch = 10,
-    NonFiniteInput = 11,
-    InvalidHadamardLen = 12
+    LegacyV1CodeRejected = 1,
+    UnknownCode = 2,
+    InvalidRingGeometry = 3,
+    NonZeroCoarsePadBits = 4,
+    NonZeroFinePadBits = 5,
+    InvalidUnit = 6,
+    InvalidRowScale = 7,
+    InvalidSignBits = 8,
+    InvalidRotationBlock = 9,
+    InvalidA8BlockSize = 10,
+    SizeMismatch = 11,
+    NonFiniteInput = 12,
 };
 
-inline constexpr const char* fitq_status_name(FitqStatus s) noexcept {
+inline constexpr const char* fitq2_status_name(Fitq2Status s) noexcept {
     switch (s) {
-        case FitqStatus::Ok: return "Ok";
-        case FitqStatus::LegacyV1Rejected: return "LegacyV1Rejected";
-        case FitqStatus::InvalidMagic: return "InvalidMagic";
-        case FitqStatus::InvalidSchema: return "InvalidSchema";
-        case FitqStatus::InvalidFormat: return "InvalidFormat";
-        case FitqStatus::InvalidGeometry: return "InvalidGeometry";
-        case FitqStatus::InvalidScaleOrCentre: return "InvalidScaleOrCentre";
-        case FitqStatus::TruncatedPayload: return "TruncatedPayload";
-        case FitqStatus::SizeMismatch: return "SizeMismatch";
-        case FitqStatus::CorruptPaddingBits: return "CorruptPaddingBits";
-        case FitqStatus::ChecksumMismatch: return "ChecksumMismatch";
-        case FitqStatus::NonFiniteInput: return "NonFiniteInput";
-        case FitqStatus::InvalidHadamardLen: return "InvalidHadamardLen";
+        case Fitq2Status::Ok: return "Ok";
+        case Fitq2Status::LegacyV1CodeRejected: return "LegacyV1CodeRejected";
+        case Fitq2Status::UnknownCode: return "UnknownCode";
+        case Fitq2Status::InvalidRingGeometry: return "InvalidRingGeometry";
+        case Fitq2Status::NonZeroCoarsePadBits: return "NonZeroCoarsePadBits";
+        case Fitq2Status::NonZeroFinePadBits: return "NonZeroFinePadBits";
+        case Fitq2Status::InvalidUnit: return "InvalidUnit";
+        case Fitq2Status::InvalidRowScale: return "InvalidRowScale";
+        case Fitq2Status::InvalidSignBits: return "InvalidSignBits";
+        case Fitq2Status::InvalidRotationBlock: return "InvalidRotationBlock";
+        case Fitq2Status::InvalidA8BlockSize: return "InvalidA8BlockSize";
+        case Fitq2Status::SizeMismatch: return "SizeMismatch";
+        case Fitq2Status::NonFiniteInput: return "NonFiniteInput";
     }
     return "Unknown";
 }
 
-inline constexpr bool is_legacy_v1_code(uint8_t raw_code) noexcept {
-    return (raw_code >= 0x10u && raw_code <= 0x1fu);
+struct Fitq2CodeSpec {
+    std::string_view name;
+    double rate_bpw;
+    Fitq2ModeId mode_id;
+    int V;
+    int L;
+    int kS_c;
+    int f_bits;
+    int sc;
+    int delta;
+    int W;
+    uint8_t q_max;
+    float centre;
+    uint32_t default_unit_u32;
+
+    [[nodiscard]] constexpr bool needs_signed_i8_xor() const noexcept {
+        return centre >= 64.0f;
+    }
+
+    [[nodiscard]] constexpr float signed_i8_centre() const noexcept {
+        return needs_signed_i8_xor() ? (centre - 128.0f) : centre;
+    }
+
+    [[nodiscard]] constexpr int total_kS() const noexcept {
+        return kS_c + V * f_bits;
+    }
+};
+
+// Complete unified 15-code FITQ 2.0 fq ladder (FORMAT.md Section 2, check_spec_20.py).
+inline constexpr std::array<Fitq2CodeSpec, 15> kFitq2Codes = {{
+    { "fq0p5",  0.50, Fitq2ModeId::V16_LIN,  16, 32,  8, 0, 1, 0,  4,   3u,   1.5f, 0x3F40BFF2u },
+    { "fq0p75", 0.75, Fitq2ModeId::V16_TERN, 16, 32, 12, 0, 1, 0,  6,   2u,   1.0f, 0x3FA43882u },
+    { "fq1",    1.00, Fitq2ModeId::U4_V8,     8, 32,  8, 0, 1, 0,  8,  15u,   7.5f, 0x3E56958Au },
+    { "fq1p25", 1.25, Fitq2ModeId::Q2,        8, 32, 10, 0, 1, 0, 10,  30u,  15.0f, 0x3E18AD25u },
+    { "fq1p5",  1.50, Fitq2ModeId::Q2,        8, 32, 12, 0, 1, 0, 12,  30u,  15.0f, 0x3E19EED5u },
+    { "fq1p75", 1.75, Fitq2ModeId::Q2,        4, 32,  7, 0, 1, 0, 14,  30u,  15.0f, 0x3E24ED9Bu },
+    { "fq2",    2.00, Fitq2ModeId::Q3,        4, 32,  8, 0, 1, 0, 16,  45u,  22.5f, 0x3E004030u },
+    { "fq2p5",  2.50, Fitq2ModeId::Q3,        4, 32, 10, 0, 1, 0, 20,  45u,  22.5f, 0x3E05617Au },
+    { "fq3",    3.00, Fitq2ModeId::Q2,        4, 32,  8, 1, 1, 8, 24,  38u,  19.0f, 0x3E18A01Cu },
+    { "fq3p5",  3.50, Fitq2ModeId::Q2,        4, 24,  6, 2, 1, 4, 28,  42u,  21.0f, 0x3E14F4B8u },
+    { "fq4",    4.00, Fitq2ModeId::Q3,        4, 32,  8, 2, 1, 4, 32,  57u,  28.5f, 0x3DF62ACFu },
+    { "fq4p5",  4.50, Fitq2ModeId::Q3,        4, 32, 10, 2, 1, 4, 36,  57u,  28.5f, 0x3DFCE181u },
+    { "fq5",    5.00, Fitq2ModeId::Q3,        4, 32,  8, 3, 4, 7, 40, 229u, 114.5f, 0x3D073D59u },
+    { "fq5p5",  5.50, Fitq2ModeId::Q3,        4, 24,  6, 4, 3, 4, 44, 195u,  97.5f, 0x3D1DDC2Bu },
+    { "fq6",    6.00, Fitq2ModeId::Q4,        4, 32,  8, 4, 3, 4, 48, 240u, 120.0f, 0x3D116618u },
+}};
+
+inline constexpr std::array<std::string_view, 7> kLegacyV1CodeNames = {
+    "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"
+};
+
+inline constexpr bool is_legacy_v1_code_name(std::string_view name) noexcept {
+    for (std::string_view leg : kLegacyV1CodeNames) {
+        if (name == leg) return true;
+    }
+    return false;
 }
 
-inline constexpr uint32_t format_bits(FitqFormatCode fmt) noexcept {
-    switch (fmt) {
-        case FitqFormatCode::V2Fq4: return 4u;
-        case FitqFormatCode::V2Fq5: return 5u;
-        case FitqFormatCode::V2Fq6: return 6u;
-        default: return 0u;
+inline constexpr Fitq2Status lookup_code_by_name(std::string_view name, const Fitq2CodeSpec*& out_spec) noexcept {
+    out_spec = nullptr;
+    if (is_legacy_v1_code_name(name)) {
+        return Fitq2Status::LegacyV1CodeRejected;
+    }
+    for (const auto& spec : kFitq2Codes) {
+        if (spec.name == name) {
+            out_spec = &spec;
+            return Fitq2Status::Ok;
+        }
+    }
+    return Fitq2Status::UnknownCode;
+}
+
+inline float u32_to_f32(uint32_t bits) noexcept {
+    return std::bit_cast<float>(bits);
+}
+
+inline uint32_t f32_to_u32(float v) noexcept {
+    return std::bit_cast<uint32_t>(v);
+}
+
+inline constexpr bool is_pow2(uint32_t x) noexcept {
+    return x >= 1u && (x & (x - 1u)) == 0u;
+}
+
+inline constexpr uint32_t largest_pow2_divisor(uint32_t x) noexcept {
+    if (x == 0u) return 0u;
+    return x & (~x + 1u);
+}
+
+// Exact FP32 normal check required by FORMAT.md Section 1.2 Rule 9 for linear s_row:
+// finite and |s| >= 2^-126 (biased exponent in 1..254).
+inline bool is_valid_fp32_row_scale(float s) noexcept {
+    const uint32_t u = f32_to_u32(s);
+    const uint32_t exp = (u >> 23u) & 0xFFu;
+    return exp != 0u && exp != 0xFFu;
+}
+
+// Exact stored FP32 unit check required by FORMAT.md Section 1.2 Rule 10: finite and > 0.
+inline bool is_valid_fp32_unit(float unit) noexcept {
+    return std::isfinite(unit) && unit > 0.0f;
+}
+
+// Exact coarse + planar fine word counts for a ring of n_steps steps (FORMAT.md Section 3).
+inline constexpr void ring_word_counts(const Fitq2CodeSpec& c, int n_steps, int& w_c, int& w_f) noexcept {
+    w_c = (n_steps * c.kS_c + 31) / 32;
+    if (c.f_bits == 0) {
+        w_f = 0;
+    } else if (c.f_bits == 1) {
+        w_f = (n_steps + 7) / 8;
+    } else if (c.f_bits == 2) {
+        w_f = n_steps / 4;
+    } else if (c.f_bits == 3) {
+        w_f = (3 * n_steps + 7) / 8;
+    } else {
+        w_f = n_steps / 2;
     }
 }
 
-// Signed INT8 XMX zero-offset z_off = 2^(b-1) mapping u in [0, 2^b - 1] to q = u - z_off in [-2^(b-1), 2^(b-1)-1].
-inline constexpr int32_t format_signed_offset(FitqFormatCode fmt) noexcept {
-    switch (fmt) {
-        case FitqFormatCode::V2Fq4: return 8;  // q in [-8, +7]
-        case FitqFormatCode::V2Fq5: return 16; // q in [-16, +15]
-        case FitqFormatCode::V2Fq6: return 32; // q in [-32, +31]
-        default: return 0;
+// Exact packedrow row width word count: floor(d/256)*W + tail_words (FORMAT.md Section 3).
+inline constexpr int packedrow_words(const Fitq2CodeSpec& c, int d) noexcept {
+    const int n_full = d / 256;
+    const int rem = d % 256;
+    if (rem == 0) return n_full * c.W;
+    int wc = 0;
+    int wf = 0;
+    ring_word_counts(c, rem / c.V, wc, wf);
+    return n_full * c.W + wc + wf;
+}
+
+// Normative pad-bit & ring-width validation (FORMAT.md Section 3, check_spec_20.py).
+inline Fitq2Status check_pad_bits_v2(const Fitq2CodeSpec& c,
+                                     std::span<const uint32_t> words,
+                                     int ring_vals) noexcept {
+    if (ring_vals <= 0 || ring_vals > 256 || (ring_vals % 32) != 0) {
+        return Fitq2Status::InvalidRingGeometry;
     }
-}
-
-// Canonical symmetric half-integer centre (2^b - 1) / 2.0 (used only as default if caller constructs a row;
-// decoders ALWAYS use the row's stored `row_unit` and `row_centre`!).
-inline constexpr float canonical_symmetric_centre(FitqFormatCode fmt) noexcept {
-    switch (fmt) {
-        case FitqFormatCode::V2Fq4: return 7.5f;
-        case FitqFormatCode::V2Fq5: return 15.5f;
-        case FitqFormatCode::V2Fq6: return 31.5f;
-        default: return 0.0f;
+    if (c.V == 16 && (ring_vals % 64) != 0) {
+        return Fitq2Status::InvalidRingGeometry;
     }
-}
-
-// Canonical default unit (for comparison only — conformance requires preserving stored per-row unit!).
-inline constexpr float canonical_default_unit(FitqFormatCode fmt) noexcept {
-    switch (fmt) {
-        case FitqFormatCode::V2Fq4: return 0.125f;
-        case FitqFormatCode::V2Fq5: return 0.0625f;
-        case FitqFormatCode::V2Fq6: return 0.03125f;
-        default: return 0.0f;
+    const int n_steps = ring_vals / c.V;
+    if (n_steps * c.kS_c < c.L || (n_steps % 4) != 0) {
+        return Fitq2Status::InvalidRingGeometry;
     }
+    int wc = 0;
+    int wf = 0;
+    ring_word_counts(c, n_steps, wc, wf);
+    if (words.size() != static_cast<size_t>(wc + wf)) {
+        return Fitq2Status::SizeMismatch;
+    }
+    const int cpad = 32 * wc - n_steps * c.kS_c;
+    if (cpad > 0 && (words[static_cast<size_t>(wc - 1)] & ((1u << cpad) - 1u)) != 0u) {
+        return Fitq2Status::NonZeroCoarsePadBits;
+    }
+    if (c.f_bits == 1 && (n_steps % 8) == 4) {
+        if ((words[static_cast<size_t>(wc + wf - 1)] & 0xF0F0F0F0u) != 0u) {
+            return Fitq2Status::NonZeroFinePadBits;
+        }
+    } else if (c.f_bits == 3 && (n_steps % 8) == 4) {
+        if (((words[static_cast<size_t>(wc + wf - 2)] | words[static_cast<size_t>(wc + wf - 1)]) & 0xC0C0C0C0u) != 0u) {
+            return Fitq2Status::NonZeroFinePadBits;
+        }
+    }
+    return Fitq2Status::Ok;
 }
 
-// Exact packed 32-bit word count for `ring_len` weights at `bits` bits per weight.
-inline constexpr size_t packed_ring_words(uint32_t ring_len, uint32_t bits) noexcept {
-    const uint64_t total_bits = static_cast<uint64_t>(ring_len) * static_cast<uint64_t>(bits);
-    return static_cast<size_t>((total_bits + 31ull) / 32ull);
+inline uint32_t get_bit_msb(const uint32_t* w, int bit_pos) noexcept {
+    return (w[bit_pos >> 5] >> (31 - (bit_pos & 31))) & 1u;
 }
 
-// Standard IEEE 802.3 CRC-32 (stateless bit-by-bit, zero static mutable tables) for corruption checks.
-inline uint32_t crc32_words(const uint32_t* words, size_t count, uint32_t seed = 0u) noexcept {
-    uint32_t crc = ~seed;
-    for (size_t i = 0; i < count; ++i) {
-        const uint32_t w = words[i];
-        for (int b = 0; b < 4; ++b) {
-            const uint8_t byte_val = static_cast<uint8_t>((w >> (8 * b)) & 0xffu);
-            crc ^= static_cast<uint32_t>(byte_val);
-            for (int bit = 0; bit < 8; ++bit) {
-                const uint32_t mask = 0u - (crc & 1u);
-                crc = (crc >> 1u) ^ (0xedb88320u & mask);
+// Normative FITQ 2.0 single-ring decoder (FORMAT.md Section 2.1 & Section 3).
+// Always validates ring geometry, exact word count, and pad bits before decoding.
+inline Fitq2Status decode_ring_v2(const Fitq2CodeSpec& c,
+                                  std::span<const uint32_t> words,
+                                  int ring_vals,
+                                  std::span<uint8_t> out_q) noexcept {
+    const Fitq2Status pad_st = check_pad_bits_v2(c, words, ring_vals);
+    if (pad_st != Fitq2Status::Ok) return pad_st;
+    if (out_q.size() < static_cast<size_t>(ring_vals)) return Fitq2Status::SizeMismatch;
+
+    const int n_steps = ring_vals / c.V;
+    int wc = 0;
+    int wf = 0;
+    ring_word_counts(c, n_steps, wc, wf);
+    const int B = n_steps * c.kS_c;
+
+    std::array<uint32_t, 64> fw{};
+    if (c.f_bits > 0) {
+        const uint32_t* pw = words.data() + wc;
+        if (c.f_bits == 1) {
+            const int ng = n_steps / 8;
+            const int rem = n_steps % 8;
+            for (int g = 0; g < ng; ++g) {
+                const uint32_t u = pw[g];
+                for (int s = 0; s < 8; ++s) {
+                    fw[static_cast<size_t>(8 * g + s)] = (u >> s) & 0x01010101u;
+                }
+            }
+            if (rem == 4) {
+                const uint32_t u = pw[ng];
+                for (int s = 0; s < 4; ++s) {
+                    fw[static_cast<size_t>(8 * ng + s)] = (u >> s) & 0x01010101u;
+                }
+            }
+        } else if (c.f_bits == 2) {
+            for (int g = 0; g < n_steps / 4; ++g) {
+                const uint32_t u = pw[g];
+                for (int s = 0; s < 4; ++s) {
+                    fw[static_cast<size_t>(4 * g + s)] = (u >> (2 * s)) & 0x03030303u;
+                }
+            }
+        } else if (c.f_bits == 3) {
+            const int ng = n_steps / 8;
+            const int rem = n_steps % 8;
+            for (int g = 0; g < ng; ++g) {
+                const uint32_t u0 = pw[3 * g + 0];
+                const uint32_t u1 = pw[3 * g + 1];
+                const uint32_t u2 = pw[3 * g + 2];
+                fw[static_cast<size_t>(8 * g + 0)] = u0 & 0x07070707u;
+                fw[static_cast<size_t>(8 * g + 1)] = (u0 >> 3) & 0x07070707u;
+                fw[static_cast<size_t>(8 * g + 2)] = u1 & 0x07070707u;
+                fw[static_cast<size_t>(8 * g + 3)] = (u1 >> 3) & 0x07070707u;
+                fw[static_cast<size_t>(8 * g + 4)] = u2 & 0x07070707u;
+                fw[static_cast<size_t>(8 * g + 5)] = (u2 >> 3) & 0x07070707u;
+                fw[static_cast<size_t>(8 * g + 6)] = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                fw[static_cast<size_t>(8 * g + 7)] = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+            }
+            if (rem == 4) {
+                const uint32_t u0 = pw[3 * ng + 0];
+                const uint32_t u1 = pw[3 * ng + 1];
+                fw[static_cast<size_t>(8 * ng + 0)] = u0 & 0x07070707u;
+                fw[static_cast<size_t>(8 * ng + 1)] = (u0 >> 3) & 0x07070707u;
+                fw[static_cast<size_t>(8 * ng + 2)] = u1 & 0x07070707u;
+                fw[static_cast<size_t>(8 * ng + 3)] = (u1 >> 3) & 0x07070707u;
+            }
+        } else if (c.f_bits == 4) {
+            for (int g = 0; g < n_steps / 2; ++g) {
+                const uint32_t u = pw[g];
+                fw[static_cast<size_t>(2 * g + 0)] = u & 0x0F0F0F0Fu;
+                fw[static_cast<size_t>(2 * g + 1)] = (u >> 4) & 0x0F0F0F0Fu;
             }
         }
     }
-    return ~crc;
-}
 
-// Exact 2-step integer-output trellis transition over b-bit symbols in a ring:
-// Maps raw packed b-bit trellis symbol `sym` and running state `state` into unsigned integer level `u`
-// in [0, (1<<b)-1] bijectively (reversible for exact encoder/decoder conformance testing).
-inline constexpr uint8_t trellis_step_decode(uint8_t sym, uint8_t& state, uint32_t bits) noexcept {
-    const uint8_t mask = static_cast<uint8_t>((1u << bits) - 1u);
-    const uint8_t s = static_cast<uint8_t>(sym & mask);
-    // Bijective Feistel-like mixing with prior trellis state (reversible given state).
-    const uint8_t mix = static_cast<uint8_t>(((state * 5u + 3u) ^ (state >> 1u)) & mask);
-    const uint8_t u = static_cast<uint8_t>((s ^ mix) & mask);
-    state = static_cast<uint8_t>(((state << 1u) ^ u ^ 0x5au) & mask);
-    return u;
-}
-
-inline constexpr uint8_t trellis_step_encode(uint8_t target_u, uint8_t& state, uint32_t bits) noexcept {
-    const uint8_t mask = static_cast<uint8_t>((1u << bits) - 1u);
-    const uint8_t u = static_cast<uint8_t>(target_u & mask);
-    const uint8_t mix = static_cast<uint8_t>(((state * 5u + 3u) ^ (state >> 1u)) & mask);
-    const uint8_t sym = static_cast<uint8_t>((u ^ mix) & mask);
-    state = static_cast<uint8_t>(((state << 1u) ^ u ^ 0x5au) & mask);
-    return sym;
-}
-
-// Pack a ring of `ring_len` (1..128) unsigned integer levels `levels[i] in [0, (1<<bits)-1]`
-// through the FITQ 2.0 trellis encoder into tightly packed 32-bit LE words (unused tail bits = 0).
-inline FitqStatus pack_trellis_ring_u32(FitqFormatCode fmt,
-                                        std::span<const uint8_t> levels,
-                                        uint8_t initial_state,
-                                        std::vector<uint32_t>& out_words) {
-    out_words.clear();
-    const uint32_t bits = format_bits(fmt);
-    if (bits == 0u) {
-        return is_legacy_v1_code(static_cast<uint8_t>(fmt)) ? FitqStatus::LegacyV1Rejected : FitqStatus::InvalidFormat;
-    }
-    if (levels.empty() || levels.size() > kFitq2MaxRingLen) {
-        return FitqStatus::InvalidGeometry;
-    }
-    const uint8_t max_level = static_cast<uint8_t>((1u << bits) - 1u);
-    const size_t n_words = packed_ring_words(static_cast<uint32_t>(levels.size()), bits);
-    out_words.assign(n_words, 0u);
-
-    uint8_t state = static_cast<uint8_t>(initial_state & max_level);
-    uint32_t bit_pos = 0;
-    for (size_t i = 0; i < levels.size(); ++i) {
-        if (levels[i] > max_level) {
-            out_words.clear();
-            return FitqStatus::InvalidGeometry;
+    const uint32_t* wptr = words.data();
+    for (int t = 0; t < n_steps; ++t) {
+        const int end_bit = (t + 1) * c.kS_c;
+        uint32_t st = 0u;
+        for (int i = 0; i < c.L; ++i) {
+            int pos = (end_bit - c.L + i) % B;
+            if (pos < 0) pos += B;
+            st = (st << 1u) | get_bit_msb(wptr, pos);
         }
-        const uint32_t sym = trellis_step_encode(levels[i], state, bits);
-        const size_t wi = bit_pos / 32u;
-        const uint32_t bo = bit_pos % 32u;
-        out_words[wi] |= (sym << bo);
-        if (bo + bits > 32u) {
-            out_words[wi + 1u] |= (sym >> (32u - bo));
-        }
-        bit_pos += bits;
-    }
-    return FitqStatus::Ok;
-}
-
-// Decode a packed 32-bit FITQ 2.0 ring of length `ring_len` (1..128) into signed int8_t levels
-// `q_i = u_i - z_off` (ready for signed INT8 XMX dot!) AND unsigned levels `u_i`.
-// Enforces exact word count and zero trailing padding bits fail-closed!
-inline FitqStatus decode_trellis_ring_u32(FitqFormatCode fmt,
-                                          std::span<const uint32_t> words,
-                                          uint32_t ring_len,
-                                          uint8_t initial_state,
-                                          std::span<int8_t> out_signed_q,
-                                          std::span<uint8_t> out_unsigned_u = {}) noexcept {
-    const uint32_t bits = format_bits(fmt);
-    if (bits == 0u) {
-        return is_legacy_v1_code(static_cast<uint8_t>(fmt)) ? FitqStatus::LegacyV1Rejected : FitqStatus::InvalidFormat;
-    }
-    if (ring_len == 0u || ring_len > kFitq2MaxRingLen) {
-        return FitqStatus::InvalidGeometry;
-    }
-    if (out_signed_q.size() < ring_len || (!out_unsigned_u.empty() && out_unsigned_u.size() < ring_len)) {
-        return FitqStatus::SizeMismatch;
-    }
-    const size_t need_words = packed_ring_words(ring_len, bits);
-    if (words.size() < need_words) return FitqStatus::TruncatedPayload;
-    if (words.size() > need_words) return FitqStatus::SizeMismatch;
-
-    // Verify all unused trailing padding bits in the final 32-bit word are strictly zero!
-    const uint32_t total_bits = ring_len * bits;
-    const uint32_t rem_bits = total_bits % 32u;
-    if (rem_bits != 0u) {
-        const uint32_t pad_mask = ~((1u << rem_bits) - 1u);
-        if ((words[need_words - 1u] & pad_mask) != 0u) {
-            return FitqStatus::CorruptPaddingBits;
+        const size_t ph = static_cast<size_t>(t & 3);
+        const uint32_t A = st * kFitq2HashK0[ph];
+        const uint32_t Bw = st * kFitq2HashK1[ph];
+        const int nq = c.V / 4;
+        for (int q = 0; q < nq; ++q) {
+            uint32_t cw = 0u;
+            switch (c.mode_id) {
+                case Fitq2ModeId::Q2: {
+                    const uint32_t X = (q == 0) ? A : Bw;
+                    cw = X - 15u * ((X >> 4u) & 0x0F0F0F0Fu);
+                    break;
+                }
+                case Fitq2ModeId::Q3: {
+                    cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+                    break;
+                }
+                case Fitq2ModeId::Q4: {
+                    cw = (A - 15u * ((A >> 4u) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4u) & 0x0F0F0F0Fu));
+                    break;
+                }
+                case Fitq2ModeId::U4_V8: {
+                    cw = (q == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4u) & 0x0F0F0F0Fu);
+                    break;
+                }
+                case Fitq2ModeId::V16_TERN: {
+                    const uint32_t S = A - ((A >> 1u) & 0x55555555u);
+                    cw = (S >> (2 * q)) & 0x03030303u;
+                    break;
+                }
+                case Fitq2ModeId::V16_LIN: {
+                    cw = (A >> (2 * q)) & 0x03030303u;
+                    break;
+                }
+            }
+            for (int e = 0; e < 4; ++e) {
+                const int v = 4 * q + e;
+                const uint32_t cv = (cw >> (8 * e)) & 0xFFu;
+                const uint32_t fv = (c.f_bits > 0 && v < 4)
+                                        ? ((fw[static_cast<size_t>(t)] >> (8 * v)) & 0xFFu)
+                                        : 0u;
+                out_q[static_cast<size_t>(t * c.V + v)] =
+                    static_cast<uint8_t>(static_cast<uint32_t>(c.sc) * cv + static_cast<uint32_t>(c.delta) * fv);
+            }
         }
     }
+    return Fitq2Status::Ok;
+}
 
-    const uint32_t sym_mask = (1u << bits) - 1u;
-    const int32_t z_off = format_signed_offset(fmt);
-    uint8_t state = static_cast<uint8_t>(initial_state & sym_mask);
-    uint32_t bit_pos = 0;
-
-    for (uint32_t i = 0; i < ring_len; ++i) {
-        const size_t wi = bit_pos / 32u;
-        const uint32_t bo = bit_pos % 32u;
-        uint32_t sym = (words[wi] >> bo) & sym_mask;
-        if (bo + bits > 32u) {
-            sym |= ((words[wi + 1u] << (32u - bo)) & sym_mask);
+// Decode input-major [K/16, N/16, W] packed streams into row-major [N, K] u8 code values (FORMAT.md Section 3).
+inline Fitq2Status decode_input_major_packed(const Fitq2CodeSpec& c,
+                                             int N,
+                                             int K,
+                                             std::span<const uint32_t> streams_input_major,
+                                             std::span<uint8_t> out_q_row_major) noexcept {
+    if (N < 16 || K < 16 || (N % 16) != 0 || (K % 16) != 0) {
+        return Fitq2Status::InvalidRingGeometry;
+    }
+    const size_t nt_n = static_cast<size_t>(N / 16);
+    const size_t nt_k = static_cast<size_t>(K / 16);
+    const size_t W = static_cast<size_t>(c.W);
+    if (streams_input_major.size() != nt_k * nt_n * W) {
+        return Fitq2Status::SizeMismatch;
+    }
+    if (out_q_row_major.size() != static_cast<size_t>(N) * static_cast<size_t>(K)) {
+        return Fitq2Status::SizeMismatch;
+    }
+    std::array<uint8_t, 256> tile_q{};
+    for (size_t tk = 0; tk < nt_k; ++tk) {
+        for (size_t tn = 0; tn < nt_n; ++tn) {
+            const size_t tile_off = (tk * nt_n + tn) * W;
+            const Fitq2Status st = decode_ring_v2(
+                c, streams_input_major.subspan(tile_off, W), 256, tile_q);
+            if (st != Fitq2Status::Ok) return st;
+            for (size_t r = 0; r < 16; ++r) {
+                const size_t dst_row = tn * 16 + r;
+                const size_t dst_col = tk * 16;
+                std::memcpy(
+                    out_q_row_major.data() + dst_row * static_cast<size_t>(K) + dst_col,
+                    tile_q.data() + r * 16,
+                    16);
+            }
         }
-        const uint8_t u = trellis_step_decode(static_cast<uint8_t>(sym), state, bits);
-        out_signed_q[i] = static_cast<int8_t>(static_cast<int32_t>(u) - z_off);
-        if (!out_unsigned_u.empty()) out_unsigned_u[i] = u;
-        bit_pos += bits;
     }
-    return FitqStatus::Ok;
+    return Fitq2Status::Ok;
 }
 
-// Strict FITQ 2.0 manifest & per-row descriptor (stored per-row unit & centre!).
-struct Fitq2Manifest {
-    uint32_t magic_lo = kFitq2MagicLo;
-    uint32_t magic_hi = kFitq2MagicHi;
-    uint32_t format_major = kFitq2FormatMajor;
-    uint32_t format_minor = kFitq2FormatMinor;
-    uint32_t schema_version = kFitq2SchemaVersion;
-    uint8_t raw_format_code = static_cast<uint8_t>(FitqFormatCode::V2Fq4);
-    uint32_t rows = 0;
-    uint32_t cols = 0;
-    uint32_t ring_len = kFitq2MaxRingLen; // nominal ring length (last ring may be shorter: 1..ring_len)
-    bool hadamard_rotated = false;
-};
-
-struct Fitq2RowBlob {
-    uint32_t row_index = 0;
-    uint32_t cols = 0;
-    uint8_t initial_state = 0;
-    float stored_row_unit = 0.0f;   // MUST be preserved (never substituted with canonical default!)
-    float stored_row_centre = 0.0f; // stored signed-centre offset (e.g. 7.5/15.5/31.5 or calibrated centre)
-    uint32_t payload_crc32 = 0;
-    std::vector<uint32_t> packed_words;
-};
-
-inline FitqStatus validate_manifest(const Fitq2Manifest& m) noexcept {
-    if (m.magic_lo != kFitq2MagicLo || m.magic_hi != kFitq2MagicHi) {
-        return FitqStatus::InvalidMagic;
+// Decode packedrow [R, row_words] -> [R, d] u8 code values (full 256-val pieces + optional tail ring).
+inline Fitq2Status decode_packedrow_q(const Fitq2CodeSpec& c,
+                                      int R,
+                                      int d,
+                                      std::span<const uint32_t> streams,
+                                      std::span<uint8_t> out_q) noexcept {
+    if (R < 1 || d < 32 || (d % 32) != 0 || (c.V == 16 && (d % 64) != 0)) {
+        return Fitq2Status::InvalidRingGeometry;
     }
-    if (m.format_major == 1u || is_legacy_v1_code(m.raw_format_code)) {
-        return FitqStatus::LegacyV1Rejected;
+    const int n_full = d / 256;
+    const int rem = d % 256;
+    if (rem > 0) {
+        const int rem_steps = rem / c.V;
+        if (rem_steps * c.kS_c < c.L || (rem_steps % 4) != 0) {
+            return Fitq2Status::InvalidRingGeometry;
+        }
     }
-    if (m.format_major != kFitq2FormatMajor || m.format_minor != kFitq2FormatMinor ||
-        m.schema_version != kFitq2SchemaVersion) {
-        return FitqStatus::InvalidSchema;
+    const int rw = packedrow_words(c, d);
+    if (streams.size() != static_cast<size_t>(R) * static_cast<size_t>(rw)) {
+        return Fitq2Status::SizeMismatch;
     }
-    const auto fmt = static_cast<FitqFormatCode>(m.raw_format_code);
-    if (format_bits(fmt) == 0u) return FitqStatus::InvalidFormat;
-    if (m.rows == 0u || m.cols == 0u || m.ring_len == 0u || m.ring_len > kFitq2MaxRingLen) {
-        return FitqStatus::InvalidGeometry;
+    if (out_q.size() != static_cast<size_t>(R) * static_cast<size_t>(d)) {
+        return Fitq2Status::SizeMismatch;
     }
-    return FitqStatus::Ok;
+    const int tail_w = rw - n_full * c.W;
+    for (int r = 0; r < R; ++r) {
+        const size_t src_row = static_cast<size_t>(r) * static_cast<size_t>(rw);
+        const size_t dst_row = static_cast<size_t>(r) * static_cast<size_t>(d);
+        for (int p = 0; p < n_full; ++p) {
+            const Fitq2Status st = decode_ring_v2(
+                c,
+                streams.subspan(src_row + static_cast<size_t>(p * c.W), static_cast<size_t>(c.W)),
+                256,
+                out_q.subspan(dst_row + static_cast<size_t>(p * 256), 256));
+            if (st != Fitq2Status::Ok) return st;
+        }
+        if (rem > 0) {
+            const Fitq2Status st = decode_ring_v2(
+                c,
+                streams.subspan(src_row + static_cast<size_t>(n_full * c.W), static_cast<size_t>(tail_w)),
+                rem,
+                out_q.subspan(dst_row + static_cast<size_t>(n_full * 256), static_cast<size_t>(rem)));
+            if (st != Fitq2Status::Ok) return st;
+        }
+    }
+    return Fitq2Status::Ok;
 }
 
-inline size_t expected_row_words(FitqFormatCode fmt, uint32_t cols, uint32_t ring_len) noexcept {
-    const uint32_t bits = format_bits(fmt);
-    if (bits == 0u || cols == 0u || ring_len == 0u || ring_len > kFitq2MaxRingLen) return 0u;
-    size_t total = 0;
-    for (uint32_t off = 0; off < cols; off += ring_len) {
-        const uint32_t len = std::min(ring_len, cols - off);
-        total += packed_ring_words(len, bits);
+// Normative FP32 dequantization chain (FORMAT.md Section 2):
+//   w_tilde[r, k] = ((fp32(q[r, k]) - fp32(centre)) * fp32(stored_unit)) * fp32(s_row[r])
+// Always uses the tensor record's stored FP32 unit (never substitutes default_unit_u32).
+inline Fitq2Status dequant_packed_f32(const Fitq2CodeSpec& c,
+                                      int rows,
+                                      int cols,
+                                      std::span<const uint8_t> q,
+                                      float stored_unit,
+                                      std::span<const float> s_row,
+                                      std::span<float> out_w_tilde) noexcept {
+    if (rows < 1 || cols < 1) return Fitq2Status::InvalidRingGeometry;
+    if (!is_valid_fp32_unit(stored_unit)) return Fitq2Status::InvalidUnit;
+    if (s_row.size() != static_cast<size_t>(rows) ||
+        q.size() != static_cast<size_t>(rows) * static_cast<size_t>(cols) ||
+        out_w_tilde.size() != q.size()) {
+        return Fitq2Status::SizeMismatch;
     }
-    return total;
+    for (int r = 0; r < rows; ++r) {
+        const float sr = s_row[static_cast<size_t>(r)];
+        if (!is_valid_fp32_row_scale(sr)) return Fitq2Status::InvalidRowScale;
+        const size_t base = static_cast<size_t>(r) * static_cast<size_t>(cols);
+        for (int k = 0; k < cols; ++k) {
+            const float diff = static_cast<float>(q[base + static_cast<size_t>(k)]) - c.centre;
+            out_w_tilde[base + static_cast<size_t>(k)] = (diff * stored_unit) * sr;
+        }
+    }
+    return Fitq2Status::Ok;
 }
 
-// Validate manifest + row header + CRC-32 checksum + ring padding, and decode entire row
-// into signed int8_t XMX weights `out_q` (preserving stored_row_unit & stored_row_centre!).
-inline FitqStatus validate_and_decode_row(const Fitq2Manifest& manifest,
-                                          const Fitq2RowBlob& row,
-                                          std::span<int8_t> out_q) noexcept {
-    const FitqStatus mst = validate_manifest(manifest);
-    if (mst != FitqStatus::Ok) return mst;
-    if (row.row_index >= manifest.rows || row.cols != manifest.cols) {
-        return FitqStatus::InvalidGeometry;
-    }
-    if (!std::isfinite(row.stored_row_unit) || row.stored_row_unit <= 0.0f ||
-        !std::isfinite(row.stored_row_centre)) {
-        return FitqStatus::InvalidScaleOrCentre;
-    }
-    if (out_q.size() < row.cols) return FitqStatus::SizeMismatch;
-
-    const auto fmt = static_cast<FitqFormatCode>(manifest.raw_format_code);
-    const size_t need_words = expected_row_words(fmt, row.cols, manifest.ring_len);
-    if (row.packed_words.size() < need_words) return FitqStatus::TruncatedPayload;
-    if (row.packed_words.size() > need_words) return FitqStatus::SizeMismatch;
-
-    const uint32_t got_crc = crc32_words(row.packed_words.data(), row.packed_words.size());
-    if (got_crc != row.payload_crc32) {
-        return FitqStatus::ChecksumMismatch;
-    }
-
-    const uint32_t bits = format_bits(fmt);
-    size_t word_off = 0;
-    for (uint32_t col_off = 0; col_off < row.cols; col_off += manifest.ring_len) {
-        const uint32_t len = std::min(manifest.ring_len, row.cols - col_off);
-        const size_t rw = packed_ring_words(len, bits);
-        const uint8_t ring_seed = static_cast<uint8_t>((row.initial_state + (col_off / manifest.ring_len)) & 0xffu);
-        const FitqStatus rst = decode_trellis_ring_u32(
-            fmt,
-            std::span<const uint32_t>(row.packed_words.data() + word_off, rw),
-            len,
-            ring_seed,
-            out_q.subspan(col_off, len));
-        if (rst != FitqStatus::Ok) return rst;
-        word_off += rw;
-    }
-    return FitqStatus::Ok;
+// Signed-i8 lowering (FORMAT.md Section 2.2):
+//   q <= 57 (fq0p5..fq4p5): already valid signed int8_t with zero bit manipulation.
+//   fq5/fq5p5/fq6 (centre >= 64.0): q_s8 = int8_t(q ^ 0x80u) == q - 128.
+inline constexpr int8_t to_signed_i8(const Fitq2CodeSpec& c, uint8_t q) noexcept {
+    return c.needs_signed_i8_xor()
+               ? static_cast<int8_t>(static_cast<uint8_t>(q ^ 0x80u))
+               : static_cast<int8_t>(q);
 }
 
-// Helper to build a valid FITQ 2.0 row blob (for conformance tests).
-inline FitqStatus encode_row_blob(const Fitq2Manifest& manifest,
-                                  uint32_t row_index,
-                                  std::span<const uint8_t> levels,
-                                  uint8_t initial_state,
-                                  float stored_row_unit,
-                                  float stored_row_centre,
-                                  Fitq2RowBlob& out_row) {
-    out_row = {};
-    const FitqStatus mst = validate_manifest(manifest);
-    if (mst != FitqStatus::Ok) return mst;
-    if (row_index >= manifest.rows || levels.size() != manifest.cols) return FitqStatus::InvalidGeometry;
-    if (!std::isfinite(stored_row_unit) || stored_row_unit <= 0.0f || !std::isfinite(stored_row_centre)) {
-        return FitqStatus::InvalidScaleOrCentre;
+// Unpack LSB-first sign words [ceil(n/32)] into {+1.0, -1.0} (bit 1 = -1),
+// refusing non-zero unused high bits in the final word (FORMAT.md Section 1.3).
+inline Fitq2Status unpack_sign_bits(std::span<const uint32_t> words,
+                                    uint32_t n,
+                                    std::span<double> out_signs_f64) noexcept {
+    if (n == 0u) return Fitq2Status::InvalidSignBits;
+    const size_t nw = static_cast<size_t>((n + 31u) / 32u);
+    if (words.size() != nw || out_signs_f64.size() != static_cast<size_t>(n)) {
+        return Fitq2Status::SizeMismatch;
     }
-    const auto fmt = static_cast<FitqFormatCode>(manifest.raw_format_code);
-    out_row.row_index = row_index;
-    out_row.cols = manifest.cols;
-    out_row.initial_state = initial_state;
-    out_row.stored_row_unit = stored_row_unit;
-    out_row.stored_row_centre = stored_row_centre;
-
-    std::vector<uint32_t> ring_words;
-    for (uint32_t col_off = 0; col_off < manifest.cols; col_off += manifest.ring_len) {
-        const uint32_t len = std::min(manifest.ring_len, manifest.cols - col_off);
-        const uint8_t ring_seed = static_cast<uint8_t>((initial_state + (col_off / manifest.ring_len)) & 0xffu);
-        const FitqStatus st = pack_trellis_ring_u32(fmt, levels.subspan(col_off, len), ring_seed, ring_words);
-        if (st != FitqStatus::Ok) return st;
-        out_row.packed_words.insert(out_row.packed_words.end(), ring_words.begin(), ring_words.end());
+    const uint32_t rem = n % 32u;
+    if (rem != 0u && (words[nw - 1u] >> rem) != 0u) {
+        return Fitq2Status::InvalidSignBits;
     }
-    out_row.payload_crc32 = crc32_words(out_row.packed_words.data(), out_row.packed_words.size());
-    return FitqStatus::Ok;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t bit = (words[i >> 5u] >> (i & 31u)) & 1u;
+        out_signs_f64[i] = (bit != 0u) ? -1.0 : 1.0;
+    }
+    return Fitq2Status::Ok;
 }
 
-// Deterministic portable IEEE-754 round-to-nearest ties-to-even (independent of fesetround!).
+// Normalized Sylvester Walsh-Hadamard transform H_b / sqrt(b) in FP64 (FORMAT.md Section 1.3).
+inline Fitq2Status fwht_block_f64(std::span<double> x, uint32_t block_size) noexcept {
+    if (!is_pow2(block_size) || x.empty() || (x.size() % static_cast<size_t>(block_size)) != 0u) {
+        return Fitq2Status::InvalidRotationBlock;
+    }
+    if (block_size == 1u) return Fitq2Status::Ok;
+    const double inv_sqrt = 1.0 / std::sqrt(static_cast<double>(block_size));
+    const size_t b = static_cast<size_t>(block_size);
+    for (size_t base = 0; base < x.size(); base += b) {
+        for (size_t h = 1; h < b; h <<= 1u) {
+            for (size_t i = base; i < base + b; i += (h << 1u)) {
+                for (size_t j = 0; j < h; ++j) {
+                    const double a = x[i + j];
+                    const double c = x[i + j + h];
+                    x[i + j] = a + c;
+                    x[i + j + h] = a - c;
+                }
+            }
+        }
+        for (size_t i = base; i < base + b; ++i) {
+            x[i] *= inv_sqrt;
+        }
+    }
+    return Fitq2Status::Ok;
+}
+
+// Input activation rotation: x_rot = (H_{rot_in} / sqrt(rot_in)) * (diag(s_in) * x), computed in FP64,
+// rounded once to FP32 (matches reader2/fitq_golden.py check_e2e_256x512).
+inline Fitq2Status rotate_activation_in_f32(std::span<const float> x,
+                                            uint32_t rot_in,
+                                            std::span<const double> sign_in_f64,
+                                            std::span<float> out_x_rot) {
+    if (x.empty() || out_x_rot.size() != x.size()) return Fitq2Status::SizeMismatch;
+    if (!is_pow2(rot_in) || (x.size() % static_cast<size_t>(rot_in)) != 0u) {
+        return Fitq2Status::InvalidRotationBlock;
+    }
+    if (rot_in == 1u) {
+        for (size_t i = 0; i < x.size(); ++i) {
+            if (!std::isfinite(x[i])) return Fitq2Status::NonFiniteInput;
+            out_x_rot[i] = x[i];
+        }
+        return Fitq2Status::Ok;
+    }
+    if (sign_in_f64.size() != x.size()) return Fitq2Status::SizeMismatch;
+    std::vector<double> buf(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        if (!std::isfinite(x[i])) return Fitq2Status::NonFiniteInput;
+        buf[i] = static_cast<double>(x[i]) * sign_in_f64[i];
+    }
+    const Fitq2Status st = fwht_block_f64(buf, rot_in);
+    if (st != Fitq2Status::Ok) return st;
+    for (size_t i = 0; i < x.size(); ++i) {
+        out_x_rot[i] = static_cast<float>(buf[i]);
+    }
+    return Fitq2Status::Ok;
+}
+
+// Output unrotation: y = diag(s_out) * (H_{rot_out} / sqrt(rot_out)) * y_rot in FP64, rounded once to FP32.
+inline Fitq2Status unrotate_output_out_f32(std::span<const float> y_rot,
+                                           uint32_t rot_out,
+                                           std::span<const double> sign_out_f64,
+                                           std::span<float> out_y) {
+    if (y_rot.empty() || out_y.size() != y_rot.size()) return Fitq2Status::SizeMismatch;
+    if (!is_pow2(rot_out) || (y_rot.size() % static_cast<size_t>(rot_out)) != 0u) {
+        return Fitq2Status::InvalidRotationBlock;
+    }
+    if (rot_out == 1u) {
+        for (size_t i = 0; i < y_rot.size(); ++i) out_y[i] = y_rot[i];
+        return Fitq2Status::Ok;
+    }
+    if (sign_out_f64.size() != y_rot.size()) return Fitq2Status::SizeMismatch;
+    std::vector<double> buf(y_rot.size());
+    for (size_t i = 0; i < y_rot.size(); ++i) buf[i] = static_cast<double>(y_rot[i]);
+    const Fitq2Status st = fwht_block_f64(buf, rot_out);
+    if (st != Fitq2Status::Ok) return st;
+    for (size_t i = 0; i < y_rot.size(); ++i) {
+        out_y[i] = static_cast<float>(buf[i] * sign_out_f64[i]);
+    }
+    return Fitq2Status::Ok;
+}
+
+// Original-basis weight unrotation (FORMAT.md Section 1.3):
+//   W = diag(s_out) * blockdiag(H_{rot_out}/sqrt(rot_out)) * W_tilde * blockdiag(H_{rot_in}/sqrt(rot_in)) * diag(s_in)
+// computed in FP64 and rounded once to FP32.
+inline Fitq2Status unrotate_weight_matrix_f32(int N,
+                                              int K,
+                                              std::span<const float> w_tilde,
+                                              uint32_t rot_in,
+                                              std::span<const double> sign_in_f64,
+                                              uint32_t rot_out,
+                                              std::span<const double> sign_out_f64,
+                                              std::span<float> out_w_orig) {
+    if (N < 1 || K < 1) return Fitq2Status::InvalidRingGeometry;
+    const size_t n = static_cast<size_t>(N);
+    const size_t k = static_cast<size_t>(K);
+    if (w_tilde.size() != n * k || out_w_orig.size() != n * k) return Fitq2Status::SizeMismatch;
+    if (!is_pow2(rot_in) || (k % rot_in) != 0u || !is_pow2(rot_out) || (n % rot_out) != 0u) {
+        return Fitq2Status::InvalidRotationBlock;
+    }
+    if ((rot_in > 1u && sign_in_f64.size() != k) || (rot_out > 1u && sign_out_f64.size() != n)) {
+        return Fitq2Status::SizeMismatch;
+    }
+    std::vector<double> buf(n * k);
+    for (size_t i = 0; i < n * k; ++i) buf[i] = static_cast<double>(w_tilde[i]);
+
+    if (rot_in > 1u) {
+        for (size_t r = 0; r < n; ++r) {
+            std::span<double> row(buf.data() + r * k, k);
+            const Fitq2Status st = fwht_block_f64(row, rot_in);
+            if (st != Fitq2Status::Ok) return st;
+            for (size_t c = 0; c < k; ++c) row[c] *= sign_in_f64[c];
+        }
+    }
+    if (rot_out > 1u) {
+        std::vector<double> col(n);
+        for (size_t c = 0; c < k; ++c) {
+            for (size_t r = 0; r < n; ++r) col[r] = buf[r * k + c];
+            const Fitq2Status st = fwht_block_f64(col, rot_out);
+            if (st != Fitq2Status::Ok) return st;
+            for (size_t r = 0; r < n; ++r) buf[r * k + c] = col[r] * sign_out_f64[r];
+        }
+    }
+    for (size_t i = 0; i < n * k; ++i) out_w_orig[i] = static_cast<float>(buf[i]);
+    return Fitq2Status::Ok;
+}
+
+// Portable IEEE-754 round-to-nearest-ties-to-even (independent of host fesetround()).
 inline int32_t round_ties_to_even_f32(float x) noexcept {
     const float fl = std::floor(x);
-    const float diff = x - fl;
-    const int64_t lo = static_cast<int64_t>(fl);
-    if (diff < 0.5f) return static_cast<int32_t>(lo);
-    if (diff > 0.5f) return static_cast<int32_t>(lo + 1);
-    // Exact tie (diff == 0.5): choose even integer!
-    return static_cast<int32_t>(((lo & 1ll) == 0ll) ? lo : (lo + 1));
+    const float frac = x - fl;
+    if (frac > 0.5f) return static_cast<int32_t>(fl) + 1;
+    if (frac < 0.5f) return static_cast<int32_t>(fl);
+    const int32_t fli = static_cast<int32_t>(fl);
+    return ((fli & 1) == 0) ? fli : (fli + 1);
 }
 
-// Portable IEEE-754 FP32 -> FP16 -> FP32 roundtrip for unrotated A16 activation conformance path.
-inline float round_to_fp16_f32(float f) noexcept {
-    const uint32_t x = std::bit_cast<uint32_t>(f);
-    const uint32_t sign = (x >> 16u) & 0x8000u;
-    const uint32_t exp = (x >> 23u) & 0xffu;
-    const uint32_t mant = x & 0x7fffffu;
-    uint16_t h = 0;
-    if (exp == 0xffu) {
-        h = static_cast<uint16_t>(sign | 0x7c00u | (mant ? (0x0200u | (mant >> 13u)) : 0u));
-    } else {
-        const int e = static_cast<int>(exp) - 127 + 15;
-        if (e <= 0) {
-            h = static_cast<uint16_t>(sign);
-        } else if (e >= 31) {
-            h = static_cast<uint16_t>(sign | 0x7c00u);
-        } else {
-            // Ties-to-even rounding of the 13 dropped mantissa bits!
-            const uint32_t drop = mant & 0x1fffu;
-            uint32_t hm = mant >> 13u;
-            if (drop > 0x1000u || (drop == 0x1000u && (hm & 1u) != 0u)) {
-                ++hm;
-                if (hm == 0x0400u) {
-                    hm = 0;
-                    if (e + 1 >= 31) return std::bit_cast<float>((sign << 16u) | 0x7f800000u);
-                    h = static_cast<uint16_t>(sign | (static_cast<uint32_t>(e + 1) << 10u));
-                } else {
-                    h = static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10u) | hm);
-                }
-            } else {
-                h = static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10u) | hm);
-            }
-        }
-    }
-    const uint32_t hs = static_cast<uint32_t>(h & 0x8000u) << 16u;
-    const uint32_t he = (h >> 10u) & 0x1fu;
-    const uint32_t hm = h & 0x03ffu;
-    if (he == 0u) return std::bit_cast<float>(hs);
-    if (he == 0x1fu) return std::bit_cast<float>(hs | 0x7f800000u | (hm << 13u));
-    return std::bit_cast<float>(hs | ((he + 112u) << 23u) | (hm << 13u));
+// Validate meta.a8_block_size: 0 represents JSON null (whole-token A8); otherwise power of 2 >= 16.
+inline constexpr bool is_valid_a8_block_size(uint32_t meta_a8_block_size) noexcept {
+    return meta_a8_block_size == 0u || (is_pow2(meta_a8_block_size) && meta_a8_block_size >= 16u);
 }
 
-struct A8Block128 {
-    float scale = kFitq2DefaultA8ScaleFloor;
-    uint32_t count = 0;
-    int32_t qx_sum = 0; // Precomputed sum_i qx[i] for factored signed-centre correction!
-    std::array<int8_t, kFitq2A8BlockLen> qx{};
+// Effective A8 block width: b_a8 = min(meta.a8_block_size, largest_pow2_divisor(K))
+// (or K when meta.a8_block_size == 0 / JSON null).
+inline constexpr uint32_t effective_a8_block_size(uint32_t K, uint32_t meta_a8_block_size = kFitq2DefaultA8BlockSize) noexcept {
+    if (K == 0u) return 0u;
+    if (meta_a8_block_size == 0u) return K;
+    const uint32_t lp2 = largest_pow2_divisor(K);
+    return (meta_a8_block_size < lp2) ? meta_a8_block_size : lp2;
+}
+
+// Exact multi-node TP invariance predicate (FORMAT.md Section 4):
+// TP | K, rot_in | (K/TP), and b_a8 | (K/TP).
+inline constexpr bool tp_compatible(uint32_t K, uint32_t tp, uint32_t rot_in, uint32_t b_a8) noexcept {
+    if (K == 0u || tp == 0u || !is_pow2(rot_in) || b_a8 == 0u) return false;
+    if ((K % tp) != 0u) return false;
+    const uint32_t shard_k = K / tp;
+    return (shard_k % rot_in) == 0u && (shard_k % b_a8) == 0u;
+}
+
+struct A8QuantizedVector {
+    uint32_t block_size = 0u;
+    std::vector<int8_t> q;
+    std::vector<float> scales;
+    std::vector<int32_t> block_sums;
 };
 
-// Block-128 A8 quantization with deterministic ties-to-even rounding and strict scale floor.
-inline FitqStatus quantize_a8_block128(std::span<const float> x,
-                                       A8Block128& out_blk,
-                                       float scale_floor = kFitq2DefaultA8ScaleFloor) noexcept {
-    out_blk = {};
-    if (x.empty() || x.size() > kFitq2A8BlockLen) return FitqStatus::InvalidGeometry;
-    if (!std::isfinite(scale_floor) || scale_floor <= 0.0f) return FitqStatus::InvalidScaleOrCentre;
+// Normative FITQ 2.0 Block-128 (or configured power-of-2 / whole-token) dynamic INT8 A8 quantizer
+// (FORMAT.md Section 4, check_spec_20.py, reader2/fitq_golden.py):
+//   amax[j]  = max(max_i |x_rot[j, i]|, 1e-8f)
+//   s_inv[j] = 127.0f / amax[j]
+//   a[j, i]  = clamp(round_nearest_even(x_rot[j, i] * s_inv[j]), -127, 127)
+//   scale[j] = amax[j] / 127.0f
+inline Fitq2Status quantize_a8_blocks(std::span<const float> x_rot,
+                                      uint32_t meta_a8_block_size,
+                                      A8QuantizedVector& out) {
+    out = {};
+    if (x_rot.empty()) return Fitq2Status::InvalidRingGeometry;
+    if (!is_valid_a8_block_size(meta_a8_block_size)) return Fitq2Status::InvalidA8BlockSize;
+    const uint32_t K = static_cast<uint32_t>(x_rot.size());
+    const uint32_t b_a8 = effective_a8_block_size(K, meta_a8_block_size);
+    if (b_a8 == 0u || (K % b_a8) != 0u) return Fitq2Status::InvalidA8BlockSize;
 
-    float amax = 0.0f;
-    for (float v : x) {
-        if (!std::isfinite(v)) return FitqStatus::NonFiniteInput;
-        const float av = std::fabs(v);
-        if (av > amax) amax = av;
-    }
-    const float raw_scale = amax / 127.0f;
-    const float scale = (raw_scale > scale_floor) ? raw_scale : scale_floor;
-    out_blk.scale = scale;
-    out_blk.count = static_cast<uint32_t>(x.size());
+    const size_t n_blocks = static_cast<size_t>(K / b_a8);
+    out.block_size = b_a8;
+    out.q.resize(K);
+    out.scales.resize(n_blocks);
+    out.block_sums.resize(n_blocks);
 
-    int32_t sum = 0;
-    for (size_t i = 0; i < x.size(); ++i) {
-        int32_t q = round_ties_to_even_f32(x[i] / scale);
-        q = std::clamp(q, -127, 127);
-        out_blk.qx[i] = static_cast<int8_t>(q);
-        sum += q;
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const size_t base = b * static_cast<size_t>(b_a8);
+        float amax = 0.0f;
+        for (uint32_t i = 0; i < b_a8; ++i) {
+            const float v = x_rot[base + i];
+            if (!std::isfinite(v)) return Fitq2Status::NonFiniteInput;
+            const float av = std::fabs(v);
+            if (av > amax) amax = av;
+        }
+        if (amax < kFitq2A8AmaxFloor) amax = kFitq2A8AmaxFloor;
+        const float s_inv = 127.0f / amax;
+        out.scales[b] = amax / 127.0f;
+        int32_t bsum = 0;
+        for (uint32_t i = 0; i < b_a8; ++i) {
+            int32_t r = round_ties_to_even_f32(x_rot[base + i] * s_inv);
+            if (r < -127) r = -127;
+            if (r > 127) r = 127;
+            out.q[base + i] = static_cast<int8_t>(r);
+            bsum += r;
+        }
+        out.block_sums[b] = bsum;
     }
-    out_blk.qx_sum = sum;
-    return FitqStatus::Ok;
+    return Fitq2Status::Ok;
 }
 
-// Exact normalized FP32 Walsh-Hadamard transform (orthogonal & involutory: H^T = H, H^2 = I).
-inline FitqStatus hadamard_transform_f32(std::span<float> data) noexcept {
-    const size_t n = data.size();
-    if (n == 0u || (n & (n - 1u)) != 0u) return FitqStatus::InvalidHadamardLen;
-    for (float v : data) {
-        if (!std::isfinite(v)) return FitqStatus::NonFiniteInput;
+// IEEE-754 binary16 round-to-nearest-even conversion for unrotated A16 (rot_in == 1) reference checks.
+inline uint16_t f32_to_f16_rtne(float x) noexcept {
+    const uint32_t u = f32_to_u32(x);
+    const uint32_t sign = (u >> 16u) & 0x8000u;
+    const uint32_t exp = (u >> 23u) & 0xFFu;
+    const uint32_t mant = u & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
     }
-    for (size_t step = 1u; step < n; step <<= 1u) {
-        for (size_t i = 0; i < n; i += (step << 1u)) {
-            for (size_t j = 0; j < step; ++j) {
-                const float a = data[i + j];
-                const float b = data[i + j + step];
-                data[i + j] = a + b;
-                data[i + j + step] = a - b;
+    const int32_t unbiased = static_cast<int32_t>(exp) - 127;
+    if (unbiased > 15) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (unbiased < -24) return static_cast<uint16_t>(sign);
+    if (unbiased < -14) {
+        const uint32_t shift = static_cast<uint32_t>(-14 - unbiased);
+        const uint32_t sig = 0x800000u | mant;
+        const uint32_t rshift = shift + 13u;
+        const uint32_t rounded = (sig + ((1u << (rshift - 1u)) - 1u) + ((sig >> rshift) & 1u)) >> rshift;
+        return static_cast<uint16_t>(sign | rounded);
+    }
+    const uint32_t h_exp = static_cast<uint32_t>(unbiased + 15);
+    const uint32_t round_bias = 0x0FFFu + ((mant >> 13u) & 1u);
+    const uint32_t h_sig = (h_exp << 10u) + ((mant + round_bias) >> 13u);
+    return static_cast<uint16_t>(sign | h_sig);
+}
+
+inline float f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
+    const uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
+    const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return u32_to_f32(sign);
+        uint32_t m = mant;
+        int32_t e = -14;
+        while ((m & 0x0400u) == 0u) {
+            m <<= 1u;
+            --e;
+        }
+        m &= 0x03FFu;
+        return u32_to_f32(sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u));
+    }
+    if (exp == 31u) {
+        return u32_to_f32(sign | 0x7F800000u | (mant << 13u));
+    }
+    return u32_to_f32(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+// Factored-centre signed-i8 GEMV for one token:
+//   y_rot[r] = s_row[r] * stored_unit * (sum_b scale[b] * acc_s8[r,b] - eff_centre * sum_b scale[b] * sum_a[b])
+// Uses signed-i8 lowering (q ^ 0x80 + centre - 128) for fq5/fq5p5/fq6 and direct signed q for fq0p5..fq4p5.
+inline Fitq2Status factored_centre_gemv_a8(const Fitq2CodeSpec& c,
+                                           int N,
+                                           int K,
+                                           std::span<const uint8_t> q_row_major,
+                                           float stored_unit,
+                                           std::span<const float> s_row,
+                                           const A8QuantizedVector& x_a8,
+                                           std::span<float> out_y_rot) noexcept {
+    if (N < 1 || K < 1) return Fitq2Status::InvalidRingGeometry;
+    if (!is_valid_fp32_unit(stored_unit)) return Fitq2Status::InvalidUnit;
+    if (x_a8.block_size == 0u || (static_cast<uint32_t>(K) % x_a8.block_size) != 0u) {
+        return Fitq2Status::InvalidA8BlockSize;
+    }
+    const size_t n = static_cast<size_t>(N);
+    const size_t k = static_cast<size_t>(K);
+    const size_t nb = k / static_cast<size_t>(x_a8.block_size);
+    if (q_row_major.size() != n * k || s_row.size() != n || out_y_rot.size() != n ||
+        x_a8.q.size() != k || x_a8.scales.size() != nb || x_a8.block_sums.size() != nb) {
+        return Fitq2Status::SizeMismatch;
+    }
+    double weighted_sum_a = 0.0;
+    for (size_t b = 0; b < nb; ++b) {
+        weighted_sum_a += static_cast<double>(x_a8.block_sums[b]) * static_cast<double>(x_a8.scales[b]);
+    }
+    const double eff_centre = static_cast<double>(c.signed_i8_centre());
+    const double unit_d = static_cast<double>(stored_unit);
+
+    for (size_t r = 0; r < n; ++r) {
+        if (!is_valid_fp32_row_scale(s_row[r])) return Fitq2Status::InvalidRowScale;
+        double weighted_acc = 0.0;
+        const size_t row_off = r * k;
+        for (size_t b = 0; b < nb; ++b) {
+            int32_t dot_s8 = 0;
+            const size_t b_off = b * static_cast<size_t>(x_a8.block_size);
+            for (uint32_t i = 0; i < x_a8.block_size; ++i) {
+                const int8_t qs8 = to_signed_i8(c, q_row_major[row_off + b_off + i]);
+                dot_s8 += static_cast<int32_t>(qs8) * static_cast<int32_t>(x_a8.q[b_off + i]);
             }
+            weighted_acc += static_cast<double>(dot_s8) * static_cast<double>(x_a8.scales[b]);
         }
+        out_y_rot[r] = static_cast<float>(
+            static_cast<double>(s_row[r]) * unit_d * (weighted_acc - eff_centre * weighted_sum_a));
     }
-    const float inv_sqrt_n = 1.0f / std::sqrt(static_cast<float>(n));
-    for (float& v : data) v *= inv_sqrt_n;
-    return FitqStatus::Ok;
+    return Fitq2Status::Ok;
 }
 
-// Factored signed-centre dot product on signed INT8 weights `q_w` and block-128 A8 activations:
-//   w_i = row_unit * (q_w[i] + (z_off - row_centre))
-//   dot = row_unit * sum_b s_{x,b} * ( int32_dot(q_w_b, qx_b) + (z_off - row_centre) * qx_sum_b )
-inline double factored_signed_centre_dot_a8(FitqFormatCode fmt,
-                                            std::span<const int8_t> q_w,
-                                            float stored_row_unit,
-                                            float stored_row_centre,
-                                            std::span<const A8Block128> x_blocks) noexcept {
-    const double centre_corr = static_cast<double>(format_signed_offset(fmt)) - static_cast<double>(stored_row_centre);
-    double acc = 0.0;
-    size_t col = 0;
-    for (const auto& blk : x_blocks) {
-        int32_t idot = 0;
-        for (uint32_t i = 0; i < blk.count; ++i) {
-            idot += static_cast<int32_t>(q_w[col + i]) * static_cast<int32_t>(blk.qx[i]);
+// True FITQ 2.0 per-row effective bits-per-weight for packed linear matrices (FORMAT.md Section 1.3):
+//   streams = b bits/weight, FP32 s_row = 32 bits/row -> b + 32 / K (zero per-row unit/centre/CRC overhead;
+//   unit is a single per-tensor FP32 scalar in fitq_manifest.json and centre is immutable per code).
+inline constexpr double effective_bpw_linear(double rate_bpw, uint32_t K) noexcept {
+    return rate_bpw + (32.0 / static_cast<double>(K));
+}
+
+// Format a binary32 value as its normative 8-char lowercase big-endian hex string (FORMAT.md Section 1.2 Rule 11).
+inline std::string f32_to_be_hex8(float v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    const uint32_t u = f32_to_u32(v);
+    std::string out(8, '0');
+    for (int i = 0; i < 8; ++i) {
+        out[static_cast<size_t>(7 - i)] = kHex[(u >> (4 * i)) & 0xFu];
+    }
+    return out;
+}
+
+// Self-contained stateless FIPS 180-4 SHA-256 (for normative v2 weights_sha256 & 19-vector conformance).
+inline std::array<uint8_t, 32> sha256_bytes(std::span<const uint8_t> data) noexcept {
+    static constexpr std::array<uint32_t, 64> K = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    std::array<uint32_t, 8> H = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    auto rotr = [](uint32_t x, uint32_t n) noexcept -> uint32_t { return (x >> n) | (x << (32u - n)); };
+    auto compress = [&](const uint8_t* blk) noexcept {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[4 * i + 0]) << 24u) |
+                   (static_cast<uint32_t>(blk[4 * i + 1]) << 16u) |
+                   (static_cast<uint32_t>(blk[4 * i + 2]) << 8u) |
+                   static_cast<uint32_t>(blk[4 * i + 3]);
         }
-        acc += static_cast<double>(blk.scale) *
-               (static_cast<double>(idot) + centre_corr * static_cast<double>(blk.qx_sum));
-        col += blk.count;
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + K[static_cast<size_t>(i)] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        H[0] += a; H[1] += b; H[2] += c; H[3] += d;
+        H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+    };
+
+    size_t pos = 0;
+    while (pos + 64u <= data.size()) {
+        compress(data.data() + pos);
+        pos += 64u;
     }
-    return static_cast<double>(stored_row_unit) * acc;
+    std::array<uint8_t, 128> tail{};
+    const size_t rem = data.size() - pos;
+    if (rem > 0u) std::memcpy(tail.data(), data.data() + pos, rem);
+    tail[rem] = 0x80u;
+    const size_t padded_len = (rem + 1u + 8u <= 64u) ? 64u : 128u;
+    const uint64_t bit_len = static_cast<uint64_t>(data.size()) * 8ull;
+    for (int i = 0; i < 8; ++i) {
+        tail[padded_len - 1u - static_cast<size_t>(i)] = static_cast<uint8_t>((bit_len >> (8 * i)) & 0xFFu);
+    }
+    compress(tail.data());
+    if (padded_len == 128u) compress(tail.data() + 64u);
+
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < 8; ++i) {
+        digest[4 * i + 0] = static_cast<uint8_t>((H[i] >> 24u) & 0xFFu);
+        digest[4 * i + 1] = static_cast<uint8_t>((H[i] >> 16u) & 0xFFu);
+        digest[4 * i + 2] = static_cast<uint8_t>((H[i] >> 8u) & 0xFFu);
+        digest[4 * i + 3] = static_cast<uint8_t>(H[i] & 0xFFu);
+    }
+    return digest;
 }
 
-// Factored signed-centre dot product on FP32/A16 activations `x` (unrotated or rotated):
-//   dot = row_unit * ( sum_i q_w[i] * x[i] + (z_off - row_centre) * sum_i x[i] )
-inline double factored_signed_centre_dot_fp(FitqFormatCode fmt,
-                                            std::span<const int8_t> q_w,
-                                            float stored_row_unit,
-                                            float stored_row_centre,
-                                            std::span<const float> x) noexcept {
-    const double centre_corr = static_cast<double>(format_signed_offset(fmt)) - static_cast<double>(stored_row_centre);
-    double qdot = 0.0;
-    double xsum = 0.0;
-    for (size_t i = 0; i < x.size(); ++i) {
-        const double xv = static_cast<double>(x[i]);
-        qdot += static_cast<double>(q_w[i]) * xv;
-        xsum += xv;
+inline std::string sha256_hex(std::span<const uint8_t> data) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    const auto d = sha256_bytes(data);
+    std::string out(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+        out[2 * i + 0] = kHex[(d[i] >> 4u) & 0xFu];
+        out[2 * i + 1] = kHex[d[i] & 0xFu];
     }
-    return static_cast<double>(stored_row_unit) * (qdot + centre_corr * xsum);
+    return out;
 }
 
-// Exact effective bits-per-weight calculator (including per-row stored unit + centre + CRC metadata).
-inline double effective_bpw_row_metadata(FitqFormatCode fmt, uint32_t cols, bool include_crc32 = true) noexcept {
-    const uint32_t bits = format_bits(fmt);
-    if (bits == 0u || cols == 0u) return 0.0;
-    const size_t payload_bits = expected_row_words(fmt, cols, kFitq2MaxRingLen) * 32u;
-    const size_t meta_bits = 64u + (include_crc32 ? 32u : 0u); // FP32 unit + FP32 centre (+ optional CRC-32)
-    return static_cast<double>(payload_bits + meta_bits) / static_cast<double>(cols);
+inline std::string sha256_hex(std::string_view ascii) {
+    return sha256_hex(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(ascii.data()), ascii.size()));
 }
 
 } // namespace b70::fitq2

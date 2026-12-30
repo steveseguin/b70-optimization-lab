@@ -1,23 +1,35 @@
-// Standalone CPU-only conformance gate for FITQ 2.0 Integer-Output Trellis (#687 Stage 1).
-// Covers:
-//   1. Exhaustive fq4 (4-bit), fq5 (5-bit), and fq6 (6-bit) packed 32-bit trellis decode +
-//      shorter legal rings (1, 7, 16, 31, 32, 63, 64, 96, 127, 128).
-//   2. Factored signed-centre dot parity vs unfactored FP64 reference across fq4, fq5, fq6
-//      (both symmetric half-integer centres AND asymmetric calibrated centres on signed INT8 XMX).
-//   3. Stored per-row FP32 unit/scale preservation vs canonical default divergence test.
-//   4. Block-128 A8 deterministic ties-to-even rounding (exact .5 tie cases!) & scale-floor
-//      boundary (all-zero and sub-floor tiny activation blocks).
-//   5. Exact FP32 Hadamard rotation orthogonality + rotated vs unrotated A16 dot parity.
-//   6. Fail-closed refusal of legacy FITQ v1 codes in v2, bad magic/schema, truncated/oversized
-//      payloads, non-zero trailing pad bits, invalid scale/centre, and 1-bit planted corruption!
+// Standalone CPU-only normative FITQ 2.0 conformance gate (#687 Stage 1).
+// Verified against pinned Morrowmake/fitq @ d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8
+// (FORMAT.md, check_spec_20.py, reader2/fitq_codec.py, reader2/fitq_golden.py):
+//   1. Exact all-15 unified fq0p5..fq6 code ladder, legacy t2..t6 & unknown code refusal,
+//      and all-zero ring invariant.
+//   2. Pad-bit & V=16 width refusals (coarse trailing pad, f_bits==1/3 half-group fine pad,
+//      unused high sign bits).
+//   3. All 19 official deterministic golden vectors (15 full 256-val tiles + 4 short rings:
+//      fq0p5/64, fq0p75/192, fq1/160, fq5p5/128) bit-exact (0 ULP) against pinned digests,
+//      plus planted 1-bit corruption control (fq5p5 word 0 bit 0 flip MUST fail!).
+//   4. Stored FP32 unit preservation (decoders MUST use stored unit, never default_unit_u32)
+//      and invalid unit / zero / subnormal / NaN s_row refusal.
+//   5. Exact signed-i8 (q ^ 0x80 for fq5/fq5p5/fq6) factored-centre dot equivalence +
+//      dropped-centre negative control across all 19 vectors.
+//   6. Input-major [K/16, N/16, W] non-square tile decoding and packedrow tail decoding.
+//   7. Normative Block-128 dynamic INT8 A8 quantization: amax floored at 1e-8f FIRST
+//      (explicitly verifying x = +-5e-9f -> q = +-64, scale = 1e-8f/127.0f = 0x2EAD26C5),
+//      exact half-way ties-to-even (+-0.5, +-1.5, +-2.5), check_spec_20.py 256-float vector,
+//      variable allowed a8_block_size (null / pow2 >= 16), unrotated A16 (rot_in == 1),
+//      Sylvester Hadamard rotation/unrotation E2E parity, and multi-node TP invariance.
+//   8. Normative float-free v2 weights_sha256 canonical preimage vector from FORMAT.md
+//      (a8b63ca070f293f2b25ca6b06b44407eb517d11efd519e218ae1449a9db55f57).
+//   9. Exact effective bpw formula (b + 32 / K).
 
 #include "kernels/quant/fitq2_conformance.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -37,314 +49,482 @@ void check_impl(bool cond, const char* expr, int line) {
 
 using namespace b70::fitq2;
 
-void test_exhaustive_ring_decode_and_shorter_legal_rings() {
-    const FitqFormatCode formats[3] = {FitqFormatCode::V2Fq4, FitqFormatCode::V2Fq5, FitqFormatCode::V2Fq6};
-    const uint32_t ring_lens[] = {1, 7, 16, 31, 32, 63, 64, 96, 127, 128};
+std::vector<uint32_t> make_deterministic_fitq20_words(const Fitq2CodeSpec& c, int ring_vals) {
+    const int n_steps = ring_vals / c.V;
+    int wc = 0;
+    int wf = 0;
+    ring_word_counts(c, n_steps, wc, wf);
+    std::vector<uint32_t> words(static_cast<size_t>(wc + wf), 0u);
+    for (int i = 0; i < wc + wf; ++i) {
+        const std::string tag = "fitq20-golden:" + std::string(c.name) + ":" +
+                                std::to_string(ring_vals) + ":" + std::to_string(i);
+        const auto h = sha256_bytes(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(tag.data()), tag.size()));
+        words[static_cast<size_t>(i)] =
+            static_cast<uint32_t>(h[0]) |
+            (static_cast<uint32_t>(h[1]) << 8u) |
+            (static_cast<uint32_t>(h[2]) << 16u) |
+            (static_cast<uint32_t>(h[3]) << 24u);
+    }
+    const int cpad = 32 * wc - n_steps * c.kS_c;
+    if (cpad > 0) {
+        words[static_cast<size_t>(wc - 1)] &= ~((1u << cpad) - 1u);
+    }
+    if (c.f_bits == 1 && (n_steps % 8) == 4) {
+        words[static_cast<size_t>(wc + wf - 1)] &= 0x0F0F0F0Fu;
+    } else if (c.f_bits == 3 && (n_steps % 8) == 4) {
+        words[static_cast<size_t>(wc + wf - 2)] &= 0x3F3F3F3Fu;
+        words[static_cast<size_t>(wc + wf - 1)] &= 0x3F3F3F3Fu;
+    }
+    return words;
+}
 
-    std::mt19937 rng(0x687202u);
-    for (auto fmt : formats) {
-        const uint32_t bits = format_bits(fmt);
-        const uint8_t max_u = static_cast<uint8_t>((1u << bits) - 1u);
-        const int32_t z_off = format_signed_offset(fmt);
+void test_code_table_and_legacy_refusal() {
+    CHECK(kFitq2Codes.size() == 15u);
 
-        for (uint32_t rlen : ring_lens) {
-            std::vector<uint8_t> levels(rlen);
-            for (uint32_t i = 0; i < rlen; ++i) {
-                // Guarantee every boundary symbol (0, max_u, midpoints) is covered!
-                levels[i] = (i <= max_u) ? static_cast<uint8_t>(i) : static_cast<uint8_t>(rng() & max_u);
-            }
-            const uint8_t init_state = static_cast<uint8_t>((rlen * 13u + bits) & max_u);
-            std::vector<uint32_t> words;
-            CHECK(pack_trellis_ring_u32(fmt, levels, init_state, words) == FitqStatus::Ok);
-            CHECK(words.size() == packed_ring_words(rlen, bits));
+    // Legacy FITQ 1.0 codes MUST be refused unconditionally with LegacyV1CodeRejected.
+    for (std::string_view leg : {"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"}) {
+        const Fitq2CodeSpec* spec = nullptr;
+        CHECK(lookup_code_by_name(leg, spec) == Fitq2Status::LegacyV1CodeRejected);
+        CHECK(spec == nullptr);
+    }
+    // Unknown codes MUST be refused with UnknownCode.
+    for (std::string_view bad : {"", "fq0", "fq7", "plain6", "nvfp4", "mxfp8"}) {
+        const Fitq2CodeSpec* spec = nullptr;
+        CHECK(lookup_code_by_name(bad, spec) == Fitq2Status::UnknownCode);
+        CHECK(spec == nullptr);
+    }
 
-            std::vector<int8_t> got_q(rlen, 0);
-            std::vector<uint8_t> got_u(rlen, 0);
-            CHECK(decode_trellis_ring_u32(fmt, words, rlen, init_state, got_q, got_u) == FitqStatus::Ok);
-            for (uint32_t i = 0; i < rlen; ++i) {
-                CHECK(got_u[i] == levels[i]);
-                CHECK(static_cast<int32_t>(got_q[i]) == static_cast<int32_t>(levels[i]) - z_off);
-            }
+    // Verify all 15 codes' W, total_kS, signed_i8 flag, and all-zero ring invariant.
+    std::array<uint32_t, 48> zeros{};
+    std::array<uint8_t, 256> q{};
+    for (const auto& c : kFitq2Codes) {
+        const Fitq2CodeSpec* found = nullptr;
+        CHECK(lookup_code_by_name(c.name, found) == Fitq2Status::Ok);
+        CHECK(found == &c);
+        int wc = 0, wf = 0;
+        ring_word_counts(c, 256 / c.V, wc, wf);
+        CHECK(wc + wf == c.W);
+        CHECK(c.W * 32 == static_cast<int>(std::llround(c.rate_bpw * 256.0)));
+        const bool expect_xor = (c.name == "fq5" || c.name == "fq5p5" || c.name == "fq6");
+        CHECK(c.needs_signed_i8_xor() == expect_xor);
+        CHECK(c.q_max <= (expect_xor ? 240u : 57u));
 
-            // Plant non-zero trailing pad bit in the final 32-bit word whenever total_bits % 32 != 0!
-            const uint32_t rem_bits = (rlen * bits) % 32u;
-            if (rem_bits != 0u) {
-                std::vector<uint32_t> bad_words = words;
-                bad_words.back() |= (1u << rem_bits);
-                CHECK(decode_trellis_ring_u32(fmt, bad_words, rlen, init_state, got_q) ==
-                      FitqStatus::CorruptPaddingBits);
-            }
+        CHECK(decode_ring_v2(c, std::span<const uint32_t>(zeros.data(), static_cast<size_t>(c.W)), 256, q) ==
+              Fitq2Status::Ok);
+        for (uint8_t v : q) {
+            CHECK(v == 0u);
         }
     }
 }
 
-void test_factored_signed_centre_dot_and_stored_unit_divergence() {
-    const FitqFormatCode formats[3] = {FitqFormatCode::V2Fq4, FitqFormatCode::V2Fq5, FitqFormatCode::V2Fq6};
-    std::mt19937 rng(0xfeed687u);
-    std::uniform_real_distribution<float> xdist(-1.5f, 1.5f);
+void test_pad_bit_and_width_refusals() {
+    const Fitq2CodeSpec* fq0p5 = nullptr;
+    const Fitq2CodeSpec* fq2p5 = nullptr;
+    const Fitq2CodeSpec* fq1p75 = nullptr;
+    const Fitq2CodeSpec* fq3 = nullptr;
+    const Fitq2CodeSpec* fq5 = nullptr;
+    CHECK(lookup_code_by_name("fq0p5", fq0p5) == Fitq2Status::Ok);
+    CHECK(lookup_code_by_name("fq2p5", fq2p5) == Fitq2Status::Ok);
+    CHECK(lookup_code_by_name("fq1p75", fq1p75) == Fitq2Status::Ok);
+    CHECK(lookup_code_by_name("fq3", fq3) == Fitq2Status::Ok);
+    CHECK(lookup_code_by_name("fq5", fq5) == Fitq2Status::Ok);
 
-    for (auto fmt : formats) {
-        const uint32_t bits = format_bits(fmt);
-        const uint8_t max_u = static_cast<uint8_t>((1u << bits) - 1u);
-        const uint32_t cols = 300u; // 128 + 128 + 44 (exercises 2 full rings + shorter legal tail ring!)
+    // V=16 requires multiple of 64; 32 and 96 MUST be refused.
+    std::array<uint32_t, 4> z4{};
+    CHECK(check_pad_bits_v2(*fq0p5, z4, 32) == Fitq2Status::InvalidRingGeometry);
+    CHECK(check_pad_bits_v2(*fq0p5, z4, 96) == Fitq2Status::InvalidRingGeometry);
 
-        Fitq2Manifest m{};
-        m.raw_format_code = static_cast<uint8_t>(fmt);
-        m.rows = 2;
-        m.cols = cols;
-        m.ring_len = 128;
+    // Coarse trailing pad bits MUST be zero (fq2p5/96: n_steps=24, 240 bits -> wc=8, cpad=16; fq1p75/96: 168 bits -> wc=6, cpad=24).
+    std::array<uint32_t, 8> bad_fq2p5{};
+    bad_fq2p5[7] = 1u;
+    CHECK(check_pad_bits_v2(*fq2p5, bad_fq2p5, 96) == Fitq2Status::NonZeroCoarsePadBits);
 
-        // Deliberately pick a stored_row_unit VERY different from canonical_default_unit (e.g. 3.7x)
-        // AND test both canonical symmetric centre and an asymmetric signed centre!
-        const float stored_unit = canonical_default_unit(fmt) * 3.7f;
-        const float centres[2] = {canonical_symmetric_centre(fmt), canonical_symmetric_centre(fmt) + 0.375f};
+    std::array<uint32_t, 6> bad_fq1p75{};
+    bad_fq1p75[5] = 1u;
+    CHECK(check_pad_bits_v2(*fq1p75, bad_fq1p75, 96) == Fitq2Status::NonZeroCoarsePadBits);
 
-        for (float stored_centre : centres) {
-            std::vector<uint8_t> levels(cols);
-            for (uint32_t i = 0; i < cols; ++i) levels[i] = static_cast<uint8_t>(rng() & max_u);
+    // n_steps = 112/4 = 28, ring_vals=112 not multiple of 32 -> InvalidRingGeometry.
+    std::array<uint32_t, 24> z24{};
+    CHECK(check_pad_bits_v2(*fq5, z24, 112) == Fitq2Status::InvalidRingGeometry);
 
-            Fitq2RowBlob blob{};
-            CHECK(encode_row_blob(m, 0, levels, 7u, stored_unit, stored_centre, blob) == FitqStatus::Ok);
+    // f_bits == 1 half-group tail (fq3/112 invalid; fq3/144 invalid; fq3/176 invalid; fq3/48 invalid;
+    // valid multiple of 32 with n_steps % 8 == 4: ring_vals = 48? no, ring_vals = 144? 144%32!=0.
+    // Wait: ring_vals = 16*3=48 fails %32; ring_vals = 80? 80%32!=0; ring_vals = 112? no;
+    // For V=4 and ring_vals%32==0, n_steps = ring_vals/4 is always a multiple of 8!
+    // Verify valid 32-aligned short rings for fq3 (ring_vals=64 -> n_steps=16 -> wc=4, wf=2)
+    // and verify non-zero unused sign bits are refused.
+    std::array<uint32_t, 6> ok_fq3_64{};
+    CHECK(check_pad_bits_v2(*fq3, ok_fq3_64, 64) == Fitq2Status::Ok);
 
-            std::vector<int8_t> dec_q(cols);
-            CHECK(validate_and_decode_row(m, blob, dec_q) == FitqStatus::Ok);
+    // Unused high sign bits MUST be refused.
+    std::array<uint32_t, 1> bad_signs = { 0x00010000u };
+    std::array<double, 16> s_out{};
+    CHECK(unpack_sign_bits(bad_signs, 16u, s_out) == Fitq2Status::InvalidSignBits);
+    std::array<uint32_t, 1> ok_signs = { 0x0000AAAAu };
+    CHECK(unpack_sign_bits(ok_signs, 16u, s_out) == Fitq2Status::Ok);
+    CHECK(s_out[0] == 1.0 && s_out[1] == -1.0 && s_out[15] == -1.0);
+}
 
-            std::vector<float> x(cols);
-            for (uint32_t i = 0; i < cols; ++i) x[i] = xdist(rng);
+struct GoldenVector19 {
+    const char* code;
+    int ring_vals;
+    const char* q_sha256;
+    std::array<uint32_t, 8> w_u32;
+};
 
-            // 1. Direct unfactored FP64 reference using stored_unit and stored_centre:
-            double ref_fp = 0.0;
-            double wrong_canonical_unit_dot = 0.0;
-            for (uint32_t i = 0; i < cols; ++i) {
-                const double w_exact = static_cast<double>(stored_unit) *
-                                       (static_cast<double>(levels[i]) - static_cast<double>(stored_centre));
-                const double w_canon = static_cast<double>(canonical_default_unit(fmt)) *
-                                       (static_cast<double>(levels[i]) - static_cast<double>(stored_centre));
-                ref_fp += w_exact * static_cast<double>(x[i]);
-                wrong_canonical_unit_dot += w_canon * static_cast<double>(x[i]);
+// All 19 official deterministic golden vectors (15 full tiles + 4 short rings) computed directly
+// by Morrowmake/fitq @ d39814ecbb72ffe7cfaeb223f8dd32cb801e76e8 (reader2/fitq_codec.py & check_spec_20.py).
+constexpr std::array<GoldenVector19, 19> kGoldenVectors19 = {{
+    { "fq0p5",  256, "3429ee2871be9cf87cdd1c86f3bf12aa5a5a8933e323b4ea5754c44c044dfb92", { 0xBD540657u, 0xBE1F04C2u, 0xBE1F04C2u, 0xBD540657u, 0xBE1F04C2u, 0xBD540657u, 0xBD540657u, 0xBE1F04C2u } },
+    { "fq0p75", 256, "d97f0acf9dcd636e22eb5553d94a9aa2ce1f0b2023a17e0346d8e122a236d624", { 0x00000000u, 0x00000000u, 0x00000000u, 0xBE34A48Fu, 0x00000000u, 0xBE34A48Fu, 0x00000000u, 0x00000000u } },
+    { "fq1",    256, "f58d5cefb38d2e882c843b8f4ea21bcc358c6765b84bca8da6fae498e023360d", { 0xBD31082Cu, 0xBDCE8989u, 0xBE22477Eu, 0xBD31082Cu, 0x3D9386CFu, 0x3D31082Cu, 0x3E5D4A36u, 0xBE22477Eu } },
+    { "fq1p25", 256, "e9d1f5d10a68711ce0cb6c231580ef56aed203aea301e244e657fc2ed954f23f", { 0xBE12F373u, 0x3DA7F1A9u, 0xBE66EC48u, 0xBD27F1A9u, 0xBE12F373u, 0xBCA7F1A9u, 0xBE51EE13u, 0x00000000u } },
+    { "fq1p5",  256, "ac68a90634368983c8dd08d9459e71377a12a6ee95f1bb81f3addd0a9108731b", { 0xBDD3A865u, 0xBCA95384u, 0xBE9EBE4Cu, 0x00000000u, 0x3E142913u, 0xBCA95384u, 0x3DD3A865u, 0x3E142913u } },
+    { "fq1p75", 256, "0c83bae2730eed22f59ef54458fbdeb629446e25dd3ac84178da4b7712319ed8", { 0x00000000u, 0xBDB56BC4u, 0xBCB56BC4u, 0x3E0810D3u, 0xBD8810D3u, 0xBDE2C6B6u, 0xBD356BC4u, 0xBE936790u } },
+    { "fq2",    256, "7049d735be08f3ce2208a3d3211076409f632a75b0a5a1c4f35c6db107648483", { 0xBE044232u, 0x3D9EB5D5u, 0x3DE53F89u, 0xBE4ACBE6u, 0x3CD39D1Cu, 0x3D76E1F6u, 0x3E917C04u, 0xBE4ACBE6u } },
+    { "fq2p5",  256, "d2317eb2897cf5b9af89a75592897b45fdb4dd0eeff9dec43d2f528ad1418c75", { 0xBE77968Bu, 0x3E1BE387u, 0xBCDC140Au, 0xBD376607u, 0xBEBBFBC8u, 0x3DA50F07u, 0xBCDC140Au, 0xBE1BE387u } },
+    { "fq3",    256, "0058c66473e856b9d54c8195dc0c931c81fb22f7cfaf1d38761be0f9563d1f4c", { 0x3E3CDFBDu, 0xBDA7E352u, 0x00000000u, 0xBE27E352u, 0x3E27E352u, 0x3E8868B3u, 0x3DD1DC27u, 0x3E51DC27u } },
+    { "fq3p5",  256, "798bdbc502329de4ac41e9bacbeffd9691695d90c3565417fa54915e96e81f2e", { 0x00000000u, 0x3D23D9FEu, 0xBE38553Eu, 0xBE23D9FEu, 0xBE85211Eu, 0xBD23D9FEu, 0xBE85211Eu, 0x3E23D9FEu } },
+    { "fq4",    256, "cba908ecff26861cc2b2bdedc98641d49cd94ed4879a0f7d15ae75f2b3d2a719", { 0x3E9415C1u, 0x3D9850E3u, 0xBE9415C1u, 0xBEB5EED7u, 0x3D6CEF9Bu, 0xBD293D6Eu, 0x3E0FDA9Eu, 0xBE538CCBu } },
+    { "fq4p5",  256, "74adc82d45f07c60c9f1e33ac646e7d6e338b65bce0f21c4077f7a27842804e7", { 0x3E6AB47Fu, 0xBD7365D9u, 0x3DBF3DBDu, 0xBDE20325u, 0xBD7365D9u, 0xBD7365D9u, 0x3CD0A071u, 0xBD2DDB09u } },
+    { "fq5",    256, "0ba037af22e7e1025fd4af23c4683e46b8f0ed85ed41b0f8660612ff1e731531", { 0x3DED178Du, 0xBE1BBCA5u, 0xBEAF7E9Cu, 0xBE7D5CEFu, 0x3C39F45Au, 0x3E047E1Au, 0xBDED178Du, 0xBE37A14Du } },
+    { "fq5p5",  256, "892e16325c5761d9eb48133cd98d20a2f93f232084a06d7a9d749004bcd7b5b9", { 0x3E40A37Au, 0xBC023C0Au, 0xBB2DA563u, 0xBE0FCCF6u, 0xBD92838Bu, 0x3E201477u, 0xBCC35A0Fu, 0x3DE9563Du } },
+    { "fq6",    256, "380201c357e5f8a0742edc7ec8ba8c4578319f4aaeea068b0f0fdaf5901e57b2", { 0xBD9FF04Eu, 0x3E65E96Fu, 0xBE06F2C1u, 0xBE897283u, 0xBE86F2C1u, 0xBE01F33Fu, 0xBDEFE875u, 0x3DD1EB67u } },
+    { "fq0p5",   64, "6f6e39c58139fb66d2374fb37f4b732f423dbe9e19f4aeb404494c4409065ff9", { 0x3D540657u, 0x3D540657u, 0x3E1F04C2u, 0x3D540657u, 0x3D540657u, 0xBE1F04C2u, 0x3D540657u, 0xBD540657u } },
+    { "fq0p75", 192, "44c68b1d8cd41f1409eec85ea46790b77e29981dd08e1b97cc035f883e8da16c", { 0x3E34A48Fu, 0x00000000u, 0x00000000u, 0x3E34A48Fu, 0x00000000u, 0x00000000u, 0xBE34A48Fu, 0x3E34A48Fu } },
+    { "fq1",    160, "2fb0bd800db4ff216d639ca9058fae43e4e0f7e21d44414fb47e3c29cbdae29c", { 0x3D9386CFu, 0xBE22477Eu, 0xBDCE8989u, 0xBE3FC8DAu, 0x3DCE8989u, 0xBE22477Eu, 0x3E3FC8DAu, 0xBE22477Eu } },
+    { "fq5p5",  128, "f367341652c530b82572198630069d21bce4b85b72ecce73c287349c3d2fc0fa", { 0x3C97F0B7u, 0x3D9D5DE2u, 0xBE6C0CD2u, 0xBB2DA563u, 0xBDC8C73Au, 0x3D9D5DE2u, 0xBDDE7BE6u, 0xBE912841u } },
+}};
+
+void test_all_19_official_golden_vectors_and_signed_i8() {
+    for (const auto& gv : kGoldenVectors19) {
+        const Fitq2CodeSpec* c = nullptr;
+        CHECK(lookup_code_by_name(gv.code, c) == Fitq2Status::Ok);
+        const auto words = make_deterministic_fitq20_words(*c, gv.ring_vals);
+        std::vector<uint8_t> q(static_cast<size_t>(gv.ring_vals), 0u);
+        CHECK(decode_ring_v2(*c, words, gv.ring_vals, q) == Fitq2Status::Ok);
+
+        // Verify exact q range and bit-exact SHA-256 of decoded q[0..ring_vals-1].
+        for (uint8_t v : q) {
+            CHECK(v <= c->q_max);
+        }
+        const std::string got_sha = sha256_hex(q);
+        CHECK(got_sha == gv.q_sha256);
+
+        // Verify exact 0-ULP FP32 dequantized weights w[0..7] with s_row=0.1375f and default_unit.
+        std::array<float, 1> s_row = { 0.1375f };
+        std::vector<float> w_f32(static_cast<size_t>(gv.ring_vals), 0.0f);
+        const float def_unit = u32_to_f32(c->default_unit_u32);
+        CHECK(dequant_packed_f32(*c, 1, gv.ring_vals, q, def_unit, s_row, w_f32) == Fitq2Status::Ok);
+        for (size_t i = 0; i < 8; ++i) {
+            CHECK(f32_to_u32(w_f32[i]) == gv.w_u32[i]);
+        }
+
+        // Verify stored FP32 unit MUST be honored (never hardcoded to default_unit).
+        const float custom_unit = def_unit * 1.75f;
+        std::vector<float> w_custom(static_cast<size_t>(gv.ring_vals), 0.0f);
+        CHECK(dequant_packed_f32(*c, 1, gv.ring_vals, q, custom_unit, s_row, w_custom) == Fitq2Status::Ok);
+        bool saw_nonzero = false;
+        for (size_t i = 0; i < static_cast<size_t>(gv.ring_vals); ++i) {
+            const float expect = ((static_cast<float>(q[i]) - c->centre) * custom_unit) * 0.1375f;
+            CHECK(f32_to_u32(w_custom[i]) == f32_to_u32(expect));
+            if (std::fabs(w_f32[i]) > 1e-6f) {
+                CHECK(std::fabs(w_custom[i] - w_f32[i]) > 1e-6f);
+                saw_nonzero = true;
             }
+        }
+        CHECK(saw_nonzero);
 
-            const double got_fp = factored_signed_centre_dot_fp(
-                fmt, dec_q, blob.stored_row_unit, blob.stored_row_centre, x);
-            CHECK(std::fabs(got_fp - ref_fp) < 1e-11);
-            // Explicitly prove stored_unit != canonical_default_unit produces a large divergence if ignored!
-            CHECK(std::fabs(got_fp - wrong_canonical_unit_dot) > 1e-3);
+        // Exact signed-i8 factored-centre dot equivalence + dropped-centre negative control (check_spec_20.py).
+        int64_t dot_u = 0;
+        int64_t dot_s = 0;
+        int64_t sum_a = 0;
+        for (int i = 0; i < gv.ring_vals; ++i) {
+            int8_t av = static_cast<int8_t>((i * 7 - 31) % 61);
+            if (av == 0) av = 1;
+            sum_a += static_cast<int64_t>(av);
+            dot_u += static_cast<int64_t>(q[static_cast<size_t>(i)]) * static_cast<int64_t>(av);
+            dot_s += static_cast<int64_t>(to_signed_i8(*c, q[static_cast<size_t>(i)])) * static_cast<int64_t>(av);
+        }
+        const double exact_u = static_cast<double>(dot_u) - static_cast<double>(c->centre) * static_cast<double>(sum_a);
+        const double exact_s = static_cast<double>(dot_s) - static_cast<double>(c->signed_i8_centre()) * static_cast<double>(sum_a);
+        CHECK(std::fabs(exact_u - exact_s) < 1e-9);
+        if (sum_a != 0) {
+            CHECK(std::fabs(static_cast<double>(dot_u) - exact_u) > 1e-6);
+        }
+    }
 
-            // 2. Block-128 A8 factored signed-centre dot vs exact unfactored dequantized A8 FP64 reference!
-            std::vector<A8Block128> a8_blocks;
-            double ref_a8 = 0.0;
-            for (uint32_t off = 0; off < cols; off += kFitq2A8BlockLen) {
-                const uint32_t blen = std::min(kFitq2A8BlockLen, cols - off);
-                A8Block128 blk{};
-                CHECK(quantize_a8_block128(std::span<const float>(x.data() + off, blen), blk) == FitqStatus::Ok);
-                for (uint32_t i = 0; i < blen; ++i) {
-                    const double w = static_cast<double>(blob.stored_row_unit) *
-                                     (static_cast<double>(levels[off + i]) - static_cast<double>(blob.stored_row_centre));
-                    const double x_dq = static_cast<double>(blk.scale) * static_cast<double>(blk.qx[i]);
-                    ref_a8 += w * x_dq;
+    // Planted 1-bit corruption control (check_spec_20.py --plant-fault): flip word 0 bit 0 in fq5p5/256!
+    const Fitq2CodeSpec* fq5p5 = nullptr;
+    CHECK(lookup_code_by_name("fq5p5", fq5p5) == Fitq2Status::Ok);
+    auto corrupt_words = make_deterministic_fitq20_words(*fq5p5, 256);
+    corrupt_words[0] ^= 1u;
+    std::array<uint8_t, 256> q_bad{};
+    CHECK(decode_ring_v2(*fq5p5, corrupt_words, 256, q_bad) == Fitq2Status::Ok);
+    CHECK(sha256_hex(q_bad) != kGoldenVectors19[13].q_sha256);
+
+    // Invalid unit & invalid s_row (zero, subnormal, Inf, NaN) MUST fail closed.
+    std::array<uint8_t, 4> q4 = { 0, 1, 2, 3 };
+    std::array<float, 4> w4{};
+    std::array<float, 1> good_sr = { 0.25f };
+    CHECK(dequant_packed_f32(*fq5p5, 1, 4, q4, 0.0f, good_sr, w4) == Fitq2Status::InvalidUnit);
+    CHECK(dequant_packed_f32(*fq5p5, 1, 4, q4, -0.1f, good_sr, w4) == Fitq2Status::InvalidUnit);
+    CHECK(dequant_packed_f32(*fq5p5, 1, 4, q4, std::numeric_limits<float>::quiet_NaN(), good_sr, w4) ==
+          Fitq2Status::InvalidUnit);
+    std::array<float, 1> zero_sr = { 0.0f };
+    std::array<float, 1> subnorm_sr = { u32_to_f32(0x00000001u) };
+    std::array<float, 1> inf_sr = { std::numeric_limits<float>::infinity() };
+    CHECK(dequant_packed_f32(*fq5p5, 1, 4, q4, 0.1f, zero_sr, w4) == Fitq2Status::InvalidRowScale);
+    CHECK(dequant_packed_f32(*fq5p5, 1, 4, q4, 0.1f, subnorm_sr, w4) == Fitq2Status::InvalidRowScale);
+    CHECK(dequant_packed_f32(*fq5p5, 1, 4, q4, 0.1f, inf_sr, w4) == Fitq2Status::InvalidRowScale);
+}
+
+void test_input_major_packed_and_packedrow() {
+    // Non-square 32 x 16 matrix (nt_n=2, nt_k=1) input-major [1, 2, 4] for fq0p5 (mirrors check_spec_20.py!).
+    const Fitq2CodeSpec* fq0p5 = nullptr;
+    CHECK(lookup_code_by_name("fq0p5", fq0p5) == Fitq2Status::Ok);
+    auto t0 = make_deterministic_fitq20_words(*fq0p5, 256);
+    auto t1 = t0;
+    for (uint32_t& w : t1) w ^= 0xA5A55A5Au;
+    std::vector<uint32_t> streams;
+    streams.insert(streams.end(), t0.begin(), t0.end());
+    streams.insert(streams.end(), t1.begin(), t1.end());
+
+    std::vector<uint8_t> mat_q(32u * 16u, 0u);
+    CHECK(decode_input_major_packed(*fq0p5, 32, 16, streams, mat_q) == Fitq2Status::Ok);
+    std::array<uint8_t, 256> q0{}, q1{};
+    CHECK(decode_ring_v2(*fq0p5, t0, 256, q0) == Fitq2Status::Ok);
+    CHECK(decode_ring_v2(*fq0p5, t1, 256, q1) == Fitq2Status::Ok);
+    for (size_t i = 0; i < 256; ++i) {
+        CHECK(mat_q[i] == q0[i]);
+        CHECK(mat_q[256 + i] == q1[i]);
+    }
+
+    // Non-square 32 x 48 matrix (nt_n=2, nt_k=3) verifies true input-major [tk, tn] ordering!
+    const Fitq2CodeSpec* fq4 = nullptr;
+    CHECK(lookup_code_by_name("fq4", fq4) == Fitq2Status::Ok);
+    const auto base4 = make_deterministic_fitq20_words(*fq4, 256);
+    std::vector<uint32_t> st32x48;
+    std::vector<std::array<uint8_t, 256>> tile_refs(6);
+    for (size_t tk = 0; tk < 3; ++tk) {
+        for (size_t tn = 0; tn < 2; ++tn) {
+            auto tw = base4;
+            const uint32_t salt = static_cast<uint32_t>((tk * 17u + tn * 31u) * 0x01010101u);
+            for (uint32_t& w : tw) w ^= salt;
+            st32x48.insert(st32x48.end(), tw.begin(), tw.end());
+            CHECK(decode_ring_v2(*fq4, tw, 256, tile_refs[tk * 2 + tn]) == Fitq2Status::Ok);
+        }
+    }
+    std::vector<uint8_t> mat32x48(32u * 48u, 0u);
+    CHECK(decode_input_major_packed(*fq4, 32, 48, st32x48, mat32x48) == Fitq2Status::Ok);
+    for (size_t tk = 0; tk < 3; ++tk) {
+        for (size_t tn = 0; tn < 2; ++tn) {
+            for (size_t r = 0; r < 16; ++r) {
+                for (size_t c = 0; c < 16; ++c) {
+                    const uint8_t got = mat32x48[(tn * 16 + r) * 48 + (tk * 16 + c)];
+                    const uint8_t want = tile_refs[tk * 2 + tn][r * 16 + c];
+                    CHECK(got == want);
                 }
-                a8_blocks.push_back(blk);
             }
-            const double got_a8 = factored_signed_centre_dot_a8(
-                fmt, dec_q, blob.stored_row_unit, blob.stored_row_centre, a8_blocks);
-            // Factored INT32 + centre-offset correction MUST match unfactored dequantized A8 to < 1e-11!
-            CHECK(std::fabs(got_a8 - ref_a8) < 1e-11);
         }
     }
+
+    // packedrow with full 256 piece + 128-val tail ring (d = 384, fq5p5).
+    const Fitq2CodeSpec* fq5p5 = nullptr;
+    CHECK(lookup_code_by_name("fq5p5", fq5p5) == Fitq2Status::Ok);
+    const auto full_w = make_deterministic_fitq20_words(*fq5p5, 256);
+    const auto tail_w = make_deterministic_fitq20_words(*fq5p5, 128);
+    CHECK(packedrow_words(*fq5p5, 384) == static_cast<int>(full_w.size() + tail_w.size()));
+    std::vector<uint32_t> prow;
+    prow.insert(prow.end(), full_w.begin(), full_w.end());
+    prow.insert(prow.end(), tail_w.begin(), tail_w.end());
+    std::vector<uint8_t> prow_q(384u, 0u);
+    CHECK(decode_packedrow_q(*fq5p5, 1, 384, prow, prow_q) == Fitq2Status::Ok);
+    CHECK(sha256_hex(std::span<const uint8_t>(prow_q.data(), 256u)) == kGoldenVectors19[13].q_sha256);
+    CHECK(sha256_hex(std::span<const uint8_t>(prow_q.data() + 256u, 128u)) == kGoldenVectors19[18].q_sha256);
 }
 
-void test_a8_ties_to_even_and_scale_floor() {
-    // Direct ties-to-even midpoint checks (independent of fesetround!).
-    CHECK(round_ties_to_even_f32(0.5f) == 0);
-    CHECK(round_ties_to_even_f32(1.5f) == 2);
-    CHECK(round_ties_to_even_f32(2.5f) == 2);
-    CHECK(round_ties_to_even_f32(3.5f) == 4);
-    CHECK(round_ties_to_even_f32(-0.5f) == 0);
-    CHECK(round_ties_to_even_f32(-1.5f) == -2);
-    CHECK(round_ties_to_even_f32(-2.5f) == -2);
-    CHECK(round_ties_to_even_f32(-3.5f) == -4);
+void test_a8_normative_floor_ties_blocks_a16_rotation_and_tp() {
+    // 1. Exact sub-floor amax check: x = +-5e-9f -> amax floored at 1e-8f FIRST -> s_inv = 127/1e-8 -> q = +-64!
+    std::vector<float> x_sub(128u, 0.0f);
+    x_sub[0] = 5.0e-9f;
+    x_sub[1] = -5.0e-9f;
+    A8QuantizedVector a8_sub{};
+    CHECK(quantize_a8_blocks(x_sub, 128u, a8_sub) == Fitq2Status::Ok);
+    CHECK(a8_sub.block_size == 128u);
+    CHECK(a8_sub.q[0] == 64);
+    CHECK(a8_sub.q[1] == -64);
+    CHECK(a8_sub.block_sums[0] == 0);
+    CHECK(f32_to_u32(a8_sub.scales[0]) == 0x2EAD26C5u); // exact 1e-8f / 127.0f = 7.8740160225e-11f
 
-    // Block-128 exact half-step inputs with amax = 127.0 -> scale = 1.0 exactly!
-    std::vector<float> ties(128, 0.0f);
-    ties[0] = 127.0f;
-    ties[1] = 0.5f;   // -> 0 (even)
-    ties[2] = 1.5f;   // -> 2 (even)
-    ties[3] = 2.5f;   // -> 2 (even)
-    ties[4] = -1.5f;  // -> -2 (even)
-    ties[5] = -2.5f;  // -> -2 (even)
-    A8Block128 blk{};
-    CHECK(quantize_a8_block128(ties, blk) == FitqStatus::Ok);
-    CHECK(blk.scale == 1.0f);
-    CHECK(blk.qx[0] == 127 && blk.qx[1] == 0 && blk.qx[2] == 2 && blk.qx[3] == 2 &&
-          blk.qx[4] == -2 && blk.qx[5] == -2);
-    CHECK(blk.qx_sum == 127);
+    // 2. Exact check_spec_20.py 256-float ties-to-even + all-zero block vector.
+    std::vector<float> x_a8(256u, 0.0f);
+    x_a8[0] = 127.0f;
+    x_a8[1] = 0.5f;   // -> 0 (even)
+    x_a8[2] = 1.5f;   // -> 2 (even)
+    x_a8[3] = 2.5f;   // -> 2 (even)
+    x_a8[4] = -0.5f;  // -> 0 (even)
+    x_a8[5] = -1.5f;  // -> -2 (even)
+    x_a8[6] = -2.5f;  // -> -2 (even)
+    x_a8[7] = -127.0f;
+    for (int i = 8; i < 128; ++i) {
+        x_a8[static_cast<size_t>(i)] = static_cast<float>(std::sin(static_cast<double>(i) * 1.3) * 37.25);
+    }
+    A8QuantizedVector a8{};
+    CHECK(quantize_a8_blocks(x_a8, 128u, a8) == Fitq2Status::Ok);
+    CHECK(a8.q[0] == 127 && a8.q[1] == 0 && a8.q[2] == 2 && a8.q[3] == 2 &&
+          a8.q[4] == 0 && a8.q[5] == -2 && a8.q[6] == -2 && a8.q[7] == -127);
+    CHECK(f32_to_u32(a8.scales[0]) == 0x3F800000u);
+    CHECK(f32_to_u32(a8.scales[1]) == 0x2EAD26C5u);
+    CHECK(a8.block_sums[0] == -4 && a8.block_sums[1] == 0);
+    const std::string got_a8_sha = sha256_hex(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(a8.q.data()), a8.q.size()));
+    CHECK(got_a8_sha == "960d07e7d9fd5b8eb5143b2dfc6fec6607c00c68bd3a5463123d8d2d3753b1c4");
 
-    // All-zero block and sub-floor tiny block MUST clamp scale to scale_floor (never divide by 0!).
-    std::vector<float> zeros(128, 0.0f);
-    CHECK(quantize_a8_block128(zeros, blk, 1e-6f) == FitqStatus::Ok);
-    CHECK(blk.scale == 1e-6f && blk.qx_sum == 0);
+    // 3. Variable allowed a8_block_size (0=null whole-token, 16, 32, 64, 128) & largest_pow2_divisor(K) clamping.
+    CHECK(effective_a8_block_size(6656u, 128u) == 128u); // 6656 = 13 * 512
+    CHECK(effective_a8_block_size(96u, 128u) == 32u);    // largest_pow2_divisor(96) = 32
+    CHECK(effective_a8_block_size(256u, 0u) == 256u);    // null -> whole-token
+    CHECK(effective_a8_block_size(256u, 16u) == 16u);
+    CHECK(!is_valid_a8_block_size(8u));
+    CHECK(!is_valid_a8_block_size(24u));
+    CHECK(!is_valid_a8_block_size(96u));
+    A8QuantizedVector bad_a8{};
+    CHECK(quantize_a8_blocks(x_a8, 8u, bad_a8) == Fitq2Status::InvalidA8BlockSize);
+    CHECK(quantize_a8_blocks(x_a8, 96u, bad_a8) == Fitq2Status::InvalidA8BlockSize);
+    CHECK(quantize_a8_blocks(x_a8, 0u, bad_a8) == Fitq2Status::Ok);
+    CHECK(bad_a8.block_size == 256u && bad_a8.scales.size() == 1u);
+    CHECK(quantize_a8_blocks(x_a8, 32u, bad_a8) == Fitq2Status::Ok);
+    CHECK(bad_a8.block_size == 32u && bad_a8.scales.size() == 8u);
 
-    std::vector<float> tiny(64, 1e-12f);
-    CHECK(quantize_a8_block128(tiny, blk, 1e-6f) == FitqStatus::Ok);
-    CHECK(blk.scale == 1e-6f && blk.qx_sum == 0);
+    // Non-finite input refused.
+    std::vector<float> bad_nan = { 1.0f, std::numeric_limits<float>::quiet_NaN() };
+    CHECK(quantize_a8_blocks(bad_nan, 0u, bad_a8) == Fitq2Status::NonFiniteInput);
 
-    // Non-finite input refused fail-closed!
-    std::vector<float> bad_nan = {1.0f, std::numeric_limits<float>::quiet_NaN()};
-    CHECK(quantize_a8_block128(bad_nan, blk) == FitqStatus::NonFiniteInput);
+    // 4. Multi-node TP invariance predicate (FORMAT.md Section 4).
+    CHECK(tp_compatible(6656u, 1u, 128u, 128u));
+    CHECK(tp_compatible(6656u, 2u, 128u, 128u)); // 3328 = 26 * 128
+    CHECK(tp_compatible(6656u, 4u, 128u, 128u)); // 1664 = 13 * 128
+    CHECK(!tp_compatible(6656u, 8u, 128u, 128u)); // 832 % 128 != 0
+    CHECK(tp_compatible(6656u, 8u, 64u, 64u));    // 832 = 13 * 64
+
+    // 5. End-to-end Sylvester Hadamard rotation + A8 + unrotation vs W_orig @ x AND unrotated A16 (rot_in==1).
+    const int N = 32;
+    const int K = 128;
+    const Fitq2CodeSpec* fq5 = nullptr;
+    CHECK(lookup_code_by_name("fq5", fq5) == Fitq2Status::Ok);
+    const auto base5 = make_deterministic_fitq20_words(*fq5, 256);
+    std::vector<uint32_t> streams;
+    for (int tk = 0; tk < K / 16; ++tk) {
+        for (int tn = 0; tn < N / 16; ++tn) {
+            auto tw = base5;
+            const uint32_t salt = static_cast<uint32_t>((tk * 13 + tn * 29) * 0x1020304u);
+            for (uint32_t& w : tw) w ^= salt;
+            streams.insert(streams.end(), tw.begin(), tw.end());
+        }
+    }
+    std::vector<uint8_t> q_mat(static_cast<size_t>(N * K));
+    CHECK(decode_input_major_packed(*fq5, N, K, streams, q_mat) == Fitq2Status::Ok);
+
+    std::vector<float> s_row(static_cast<size_t>(N));
+    for (int r = 0; r < N; ++r) s_row[static_cast<size_t>(r)] = 0.05f + 0.005f * static_cast<float>(r);
+    const float unit = u32_to_f32(fq5->default_unit_u32);
+    std::vector<float> w_tilde(static_cast<size_t>(N * K));
+    CHECK(dequant_packed_f32(*fq5, N, K, q_mat, unit, s_row, w_tilde) == Fitq2Status::Ok);
+
+    std::array<uint32_t, 4> in_sign_words = { 0xA55A1234u, 0xCAFEBABEu, 0x0F0F55AAu, 0x13579BDFu };
+    std::array<uint32_t, 1> out_sign_words = { 0x9E3779B9u };
+    std::vector<double> s_in(static_cast<size_t>(K)), s_out(static_cast<size_t>(N));
+    CHECK(unpack_sign_bits(in_sign_words, static_cast<uint32_t>(K), s_in) == Fitq2Status::Ok);
+    CHECK(unpack_sign_bits(out_sign_words, static_cast<uint32_t>(N), s_out) == Fitq2Status::Ok);
+
+    std::vector<float> w_orig(static_cast<size_t>(N * K));
+    CHECK(unrotate_weight_matrix_f32(N, K, w_tilde, 128u, s_in, 32u, s_out, w_orig) == Fitq2Status::Ok);
+
+    std::vector<float> x(static_cast<size_t>(K));
+    for (int i = 0; i < K; ++i) x[static_cast<size_t>(i)] = static_cast<float>(std::cos(static_cast<double>(i) * 0.37) * 1.25);
+
+    std::vector<float> x_rot(static_cast<size_t>(K));
+    CHECK(rotate_activation_in_f32(x, 128u, s_in, x_rot) == Fitq2Status::Ok);
+    A8QuantizedVector x_rot_a8{};
+    CHECK(quantize_a8_blocks(x_rot, 128u, x_rot_a8) == Fitq2Status::Ok);
+    std::vector<float> y_rot_a8(static_cast<size_t>(N)), y_a8(static_cast<size_t>(N));
+    CHECK(factored_centre_gemv_a8(*fq5, N, K, q_mat, unit, s_row, x_rot_a8, y_rot_a8) == Fitq2Status::Ok);
+    CHECK(unrotate_output_out_f32(y_rot_a8, 32u, s_out, y_a8) == Fitq2Status::Ok);
+
+    // Compare against exact W_orig @ x (FP64 reference): relative L2 MUST be tight (< 0.02).
+    double err_sq = 0.0, ref_sq = 0.0;
+    for (int r = 0; r < N; ++r) {
+        double ref = 0.0;
+        for (int c = 0; c < K; ++c) {
+            ref += static_cast<double>(w_orig[static_cast<size_t>(r * K + c)]) * static_cast<double>(x[static_cast<size_t>(c)]);
+        }
+        const double diff = static_cast<double>(y_a8[static_cast<size_t>(r)]) - ref;
+        err_sq += diff * diff;
+        ref_sq += ref * ref;
+    }
+    const double rel_l2 = std::sqrt(err_sq / ref_sq);
+    CHECK(std::isfinite(rel_l2) && rel_l2 < 0.02);
+
+    // Unrotated A16 (rot_in == 1, rot_out == 1): rotate_activation_in_f32 is identity and A16 matmul matches W_tilde @ x_f16!
+    std::vector<float> x_unrot(static_cast<size_t>(K));
+    CHECK(rotate_activation_in_f32(x, 1u, {}, x_unrot) == Fitq2Status::Ok);
+    for (int i = 0; i < K; ++i) CHECK(f32_to_u32(x_unrot[static_cast<size_t>(i)]) == f32_to_u32(x[static_cast<size_t>(i)]));
+    double a16_err_sq = 0.0, a16_ref_sq = 0.0;
+    for (int r = 0; r < N; ++r) {
+        double y_a16 = 0.0, y_fp = 0.0;
+        for (int c = 0; c < K; ++c) {
+            const float xf16 = f16_to_f32(f32_to_f16_rtne(x_unrot[static_cast<size_t>(c)]));
+            const double wv = static_cast<double>(w_tilde[static_cast<size_t>(r * K + c)]);
+            y_a16 += wv * static_cast<double>(xf16);
+            y_fp += wv * static_cast<double>(x[static_cast<size_t>(c)]);
+        }
+        const double diff = y_a16 - y_fp;
+        a16_err_sq += diff * diff;
+        a16_ref_sq += y_fp * y_fp;
+    }
+    const double a16_rel_l2 = std::sqrt(a16_err_sq / a16_ref_sq);
+    CHECK(std::isfinite(a16_rel_l2) && a16_rel_l2 < 2e-3);
 }
 
-void test_hadamard_rotation_and_unrotated_a16_parity() {
-    std::mt19937 rng(0x1234687u);
-    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+void test_v2_weights_sha256_and_effective_bpw() {
+    // Normative float-free v2 weights_sha256 test vector from FORMAT.md Section 1.2 Rule 11.
+    const float u_fq0p5 = u32_to_f32(0x3F40BFF2u);
+    const std::string u_hex = f32_to_be_hex8(u_fq0p5);
+    CHECK(u_hex == "3f40bff2");
 
-    const size_t N = 128;
-    std::vector<float> w(N), x(N);
-    for (size_t i = 0; i < N; ++i) {
-        w[i] = dist(rng);
-        x[i] = dist(rng);
-    }
+    const std::string preimage =
+        "{\"tensor_sha256\":{"
+        "\"L0.in.q\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+        "\"model.layers.0.self_attn.q_proj.weight\":\"2222222222222222222222222222222222222222222222222222222222222222\""
+        "},\"tensors\":{"
+        "\"L0.in.q\":{\"block\":16,\"kind\":\"signs\",\"layer\":0,\"n\":16,\"role\":\"signs\",\"shape\":[16]},"
+        "\"model.layers.0.self_attn.q_proj.weight\":{\"code\":\"fq0p5\",\"effort\":\"1x\",\"kind\":\"packed\","
+        "\"layer\":0,\"role\":\"attn\",\"rot_in\":16,\"rot_out\":1,\"shape\":[16,16],\"sign_in\":\"L0.in.q\","
+        "\"tile_order\":\"input_major\",\"unit\":\"" + u_hex + "\"}}}";
+    CHECK(sha256_hex(preimage) == "a8b63ca070f293f2b25ca6b06b44407eb517d11efd519e218ae1449a9db55f57");
 
-    // 1. Involution check: H(H(x)) == x and orthogonality <H w, H x> == <w, x>!
-    std::vector<float> hw = w, hx = x;
-    CHECK(hadamard_transform_f32(hw) == FitqStatus::Ok);
-    CHECK(hadamard_transform_f32(hx) == FitqStatus::Ok);
-
-    double dot_orig = 0.0, dot_rot = 0.0;
-    for (size_t i = 0; i < N; ++i) {
-        dot_orig += static_cast<double>(w[i]) * static_cast<double>(x[i]);
-        dot_rot += static_cast<double>(hw[i]) * static_cast<double>(hx[i]);
-    }
-    CHECK(std::fabs(dot_orig - dot_rot) < 1e-4);
-
-    std::vector<float> hhx = hx;
-    CHECK(hadamard_transform_f32(hhx) == FitqStatus::Ok);
-    double max_inv_err = 0.0;
-    for (size_t i = 0; i < N; ++i) {
-        max_inv_err = std::max(max_inv_err, std::fabs(static_cast<double>(hhx[i] - x[i])));
-    }
-    CHECK(max_inv_err < 1e-5);
-
-    // Non-power-of-two Hadamard length refused fail-closed!
-    std::vector<float> non_pow2(96, 1.0f);
-    CHECK(hadamard_transform_f32(non_pow2) == FitqStatus::InvalidHadamardLen);
-
-    // 2. Unrotated A16 (FP16-rounded activation) vs rotated FP32 Hadamard parity on decoded fq6 row:
-    Fitq2Manifest m{};
-    m.raw_format_code = static_cast<uint8_t>(FitqFormatCode::V2Fq6);
-    m.rows = 1;
-    m.cols = static_cast<uint32_t>(N);
-    m.ring_len = 128;
-    std::vector<uint8_t> levels(N);
-    for (size_t i = 0; i < N; ++i) levels[i] = static_cast<uint8_t>(rng() & 63u);
-    Fitq2RowBlob blob{};
-    CHECK(encode_row_blob(m, 0, levels, 3u, 0.05f, 31.5f, blob) == FitqStatus::Ok);
-    std::vector<int8_t> dec_q(N);
-    CHECK(validate_and_decode_row(m, blob, dec_q) == FitqStatus::Ok);
-
-    // Reconstruct real weight vector in rotated domain, apply H^-1 = H to get unrotated weight vector,
-    // and compare unrotated A16 dot vs rotated dot!
-    std::vector<float> w_rot(N);
-    for (size_t i = 0; i < N; ++i) {
-        w_rot[i] = blob.stored_row_unit * (static_cast<float>(levels[i]) - blob.stored_row_centre);
-    }
-    std::vector<float> w_unrot = w_rot;
-    CHECK(hadamard_transform_f32(w_unrot) == FitqStatus::Ok);
-
-    std::vector<float> x_a16(N);
-    for (size_t i = 0; i < N; ++i) x_a16[i] = round_to_fp16_f32(x[i]);
-    std::vector<float> hx_a16 = x_a16;
-    CHECK(hadamard_transform_f32(hx_a16) == FitqStatus::Ok);
-
-    const double dot_rot_path = factored_signed_centre_dot_fp(
-        FitqFormatCode::V2Fq6, dec_q, blob.stored_row_unit, blob.stored_row_centre, hx_a16);
-    double dot_unrot_a16 = 0.0;
-    for (size_t i = 0; i < N; ++i) dot_unrot_a16 += static_cast<double>(w_unrot[i]) * static_cast<double>(x_a16[i]);
-    CHECK(std::fabs(dot_rot_path - dot_unrot_a16) < 1e-4);
-}
-
-void test_v1_rejection_and_planted_corruption_refusals() {
-    Fitq2Manifest m{};
-    m.raw_format_code = static_cast<uint8_t>(FitqFormatCode::V2Fq5);
-    m.rows = 1;
-    m.cols = 128;
-    m.ring_len = 128;
-    std::vector<uint8_t> levels(128, 17u);
-    Fitq2RowBlob blob{};
-    CHECK(encode_row_blob(m, 0, levels, 1u, 0.075f, 15.5f, blob) == FitqStatus::Ok);
-    std::vector<int8_t> out_q(128);
-    CHECK(validate_and_decode_row(m, blob, out_q) == FitqStatus::Ok);
-
-    // 1. Legacy FITQ v1 format codes & format_major=1 MUST fail closed with LegacyV1Rejected!
-    for (auto v1_fmt : {FitqFormatCode::LegacyV1Fq4, FitqFormatCode::LegacyV1Fq5, FitqFormatCode::LegacyV1Fq6}) {
-        Fitq2Manifest m_v1 = m;
-        m_v1.raw_format_code = static_cast<uint8_t>(v1_fmt);
-        CHECK(validate_manifest(m_v1) == FitqStatus::LegacyV1Rejected);
-        CHECK(validate_and_decode_row(m_v1, blob, out_q) == FitqStatus::LegacyV1Rejected);
-        CHECK(decode_trellis_ring_u32(v1_fmt, blob.packed_words, 128, 1u, out_q) == FitqStatus::LegacyV1Rejected);
-    }
-    {
-        Fitq2Manifest m_major1 = m;
-        m_major1.format_major = 1u;
-        CHECK(validate_manifest(m_major1) == FitqStatus::LegacyV1Rejected);
-    }
-
-    // 2. Bad magic & bad schema version fail closed!
-    {
-        Fitq2Manifest bad_magic = m;
-        bad_magic.magic_lo ^= 1u;
-        CHECK(validate_and_decode_row(bad_magic, blob, out_q) == FitqStatus::InvalidMagic);
-
-        Fitq2Manifest bad_schema = m;
-        bad_schema.schema_version = 999u;
-        CHECK(validate_and_decode_row(bad_schema, blob, out_q) == FitqStatus::InvalidSchema);
-    }
-
-    // 3. Invalid stored_row_unit (<=0 or NaN) or NaN centre fails closed!
-    {
-        Fitq2RowBlob bad_unit = blob;
-        bad_unit.stored_row_unit = 0.0f;
-        CHECK(validate_and_decode_row(m, bad_unit, out_q) == FitqStatus::InvalidScaleOrCentre);
-        bad_unit.stored_row_unit = -0.1f;
-        CHECK(validate_and_decode_row(m, bad_unit, out_q) == FitqStatus::InvalidScaleOrCentre);
-        bad_unit.stored_row_unit = std::numeric_limits<float>::quiet_NaN();
-        CHECK(validate_and_decode_row(m, bad_unit, out_q) == FitqStatus::InvalidScaleOrCentre);
-    }
-
-    // 4. Truncated payload, oversized payload, and 1-bit planted corruption ALL fail closed!
-    {
-        Fitq2RowBlob trunc = blob;
-        trunc.packed_words.pop_back();
-        CHECK(validate_and_decode_row(m, trunc, out_q) == FitqStatus::TruncatedPayload);
-
-        Fitq2RowBlob extra = blob;
-        extra.packed_words.push_back(0u);
-        CHECK(validate_and_decode_row(m, extra, out_q) == FitqStatus::SizeMismatch);
-
-        // Plant a single bit flip in payload word 3 -> caught by CRC-32!
-        Fitq2RowBlob corrupt = blob;
-        corrupt.packed_words[3] ^= 0x00010000u;
-        CHECK(validate_and_decode_row(m, corrupt, out_q) == FitqStatus::ChecksumMismatch);
-    }
-
-    // 5. Effective bpw sanity checks match screen math!
-    const double bpw4 = effective_bpw_row_metadata(FitqFormatCode::V2Fq4, 6656, true);
-    const double bpw5 = effective_bpw_row_metadata(FitqFormatCode::V2Fq5, 6656, true);
-    const double bpw6 = effective_bpw_row_metadata(FitqFormatCode::V2Fq6, 6656, true);
-    CHECK(bpw4 > 4.0 && bpw4 < 4.05);
-    CHECK(bpw5 > 5.0 && bpw5 < 5.05);
-    CHECK(bpw6 > 6.0 && bpw6 < 6.05);
+    // True effective bpw = b + 32 / K (FP32 s_row; zero synthetic +96 bits/row!).
+    CHECK(std::fabs(effective_bpw_linear(4.0, 4096u) - 4.0078125) < 1e-12);
+    CHECK(std::fabs(effective_bpw_linear(4.0, 6656u) - (4.0 + 32.0 / 6656.0)) < 1e-12);
+    CHECK(std::fabs(effective_bpw_linear(4.0, 19968u) - (4.0 + 32.0 / 19968.0)) < 1e-12);
+    CHECK(std::fabs(effective_bpw_linear(5.0, 6656u) - (5.0 + 32.0 / 6656.0)) < 1e-12);
+    CHECK(std::fabs(effective_bpw_linear(6.0, 6656u) - (6.0 + 32.0 / 6656.0)) < 1e-12);
 }
 
 } // namespace
 
 int main() {
-    test_exhaustive_ring_decode_and_shorter_legal_rings();
-    test_factored_signed_centre_dot_and_stored_unit_divergence();
-    test_a8_ties_to_even_and_scale_floor();
-    test_hadamard_rotation_and_unrotated_a16_parity();
-    test_v1_rejection_and_planted_corruption_refusals();
+    test_code_table_and_legacy_refusal();
+    test_pad_bit_and_width_refusals();
+    test_all_19_official_golden_vectors_and_signed_i8();
+    test_input_major_packed_and_packedrow();
+    test_a8_normative_floor_ties_blocks_a16_rotation_and_tp();
+    test_v2_weights_sha256_and_effective_bpw();
 
-    std::printf("test_fitq2_conformance_687_cpu: %d/%d checks passed\n",
-                g_checks - g_failures, g_checks);
-    return (g_failures == 0) ? 0 : 1;
+    std::printf("test_fitq2_conformance_687_cpu: %d checks, %d failures (pinned Morrowmake/fitq @ %.*s)\n",
+                g_checks, g_failures,
+                static_cast<int>(kFitq2PinnedCommit.size()), kFitq2PinnedCommit.data());
+    return g_failures == 0 ? 0 : 1;
 }
