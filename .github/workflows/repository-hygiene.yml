@@ -1467,6 +1467,7 @@ jobs:
           python3 -B arcane/tests/bench_muse_multislot.py --self-test
           python3 -B arcane/tests/bench_muse_2av_abba.py --self-test
           python3 -B arcane/tests/bench_muse_695_bypass_live.py --self-test
+          python3 -B arcane/tests/bench_muse_682_roles_slm.py --self-test
           python3 -B arcane/tests/bench_nemochonk_723_gate1.py --self-test
           python3 -B arcane/tests/bench_wave_742_prefill_chunk.py --self-test
           python3 -B arcane/tests/bench_studio_coresident_b70.py --self-test

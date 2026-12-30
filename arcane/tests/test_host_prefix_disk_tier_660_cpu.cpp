@@ -19,6 +19,8 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1126,6 +1128,327 @@ void test_adversarial_identity_validation_and_file_swap() {
     CHECK(count_all_entries_recursive(td.path) == 0);
 }
 
+// ---- Wave AQ Exception-Safety & Failed-Teardown Ownership Hardening Tests ----
+
+void test_adversarial_failed_teardown_ownership_retention_and_retry() {
+    TempDirGuard td_a("teardown_fail_a");
+    TempDirGuard td_b("teardown_fail_b");
+
+    HostPrefixDiskTierConfig cfg_a{};
+    cfg_a.enabled = true;
+    cfg_a.dir = td_a.path;
+    cfg_a.max_disk_bytes = 512u * 1024u;
+    cfg_a.max_staging_bytes = 32u * 1024u;
+    cfg_a.chunk_bytes = 8192u;
+    cfg_a.start_background_worker = true;
+
+    const auto key = sample_key();
+    const auto id = sample_identity("art-td", "mod-td", "sess-td", 1, 0x55AA);
+    const auto s1 = make_simple_snapshot(key, make_tokens(18, 100), 12u * 1024u, 0, 701, 11, false, id);
+    const auto s2 = make_simple_snapshot(key, make_tokens(18, 200), 12u * 1024u, 0, 702, 12, false, id);
+
+    HostPrefixDiskTier tier(cfg_a);
+    const fs::path inst_a = tier.instance_dir();
+    CHECK(tier.spill_sync(s1) == DiskTierSpillStatus::Committed);
+    CHECK(tier.spill_sync(s2) == DiskTierSpillStatus::Committed);
+    const uint64_t bytes_before = tier.stats().committed_disk_bytes;
+    CHECK(bytes_before > 24u * 1024u);
+
+    // 1. Failing unlink during shutdown() MUST retain failed records/accounting and instance_dir_ ownership!
+    tier.set_unlink_fault_injector([](const fs::path&) { return false; });
+    CHECK(!tier.shutdown());
+    CHECK(!tier.enabled());
+    CHECK(tier.has_pending_cleanup());
+    CHECK(tier.instance_dir() == inst_a);
+    CHECK(fs::is_directory(inst_a));
+    CHECK(tier.stats().committed_disk_bytes == bytes_before);
+    CHECK(tier.stats().unlink_failures >= 2);
+    CHECK(tier.stats().entry_count == 0); // unusable for restore while retained for fail-closed ownership
+
+    // 2. Refusing reuse/new configure() while unlink still fails!
+    HostPrefixDiskTierConfig cfg_b = cfg_a;
+    cfg_b.dir = td_b.path;
+    CHECK(!tier.configure(cfg_b));
+    CHECK(!tier.enabled());
+    CHECK(tier.has_pending_cleanup());
+    CHECK(tier.instance_dir() == inst_a);
+    CHECK(tier.stats().committed_disk_bytes == bytes_before);
+    CHECK(count_all_entries_recursive(td_b.path) == 0);
+
+    // 3. Throwing unlink fault injector MUST be caught safely inside noexcept shutdown() (no terminate).
+    tier.set_unlink_fault_injector([](const fs::path&) -> bool {
+        throw std::runtime_error("injected unlink exception");
+    });
+    CHECK(!tier.shutdown());
+    CHECK(tier.has_pending_cleanup());
+    CHECK(tier.instance_dir() == inst_a);
+    CHECK(tier.stats().committed_disk_bytes == bytes_before);
+
+    // 4. Clearing unlink fault allows configure(cfg_b) to retry cleanup, remove inst_a, and start fresh in td_b!
+    tier.set_unlink_fault_injector({});
+    CHECK(tier.configure(cfg_b));
+    CHECK(tier.enabled());
+    CHECK(!tier.has_pending_cleanup());
+    CHECK(!fs::exists(inst_a));
+    CHECK(count_all_entries_recursive(td_a.path) == 0);
+    CHECK(tier.stats().committed_disk_bytes == 0);
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+
+    CHECK(tier.spill_sync(s1) == DiskTierSpillStatus::Committed);
+    const auto restored = tier.restore_longest_prefix(key, s1.tokens.data(), s1.tokens.size(), true, false, id);
+    CHECK(restored.status == DiskTierRestoreStatus::Ok && restored.entry.has_value());
+    CHECK(entries_equal_byte_for_byte(*restored.entry, materialize_ram_entry(s1)));
+
+    CHECK(tier.shutdown());
+    CHECK(!tier.has_pending_cleanup());
+    CHECK(count_all_entries_recursive(td_b.path) == 0);
+}
+
+void test_adversarial_spillguard_unlink_failure_retains_reservation() {
+    TempDirGuard td("spillguard_retain");
+    HostPrefixDiskTierConfig cfg{};
+    cfg.enabled = true;
+    cfg.dir = td.path;
+    cfg.max_disk_bytes = 64u * 1024u;
+    cfg.max_staging_bytes = 16u * 1024u;
+    cfg.chunk_bytes = 4096u;
+    cfg.start_background_worker = false;
+
+    HostPrefixDiskTier tier(cfg);
+    const fs::path inst = tier.instance_dir();
+    const auto key = sample_key();
+    const auto s1 = make_simple_snapshot(key, make_tokens(16, 300), 40u * 1024u, 0, 801);
+    const auto s2 = make_simple_snapshot(key, make_tokens(16, 400), 40u * 1024u, 0, 802);
+    const auto layout1 = compute_exact_disk_layout(16, {40u * 1024u}, cfg.chunk_bytes, cfg.max_staging_bytes);
+    CHECK(layout1.has_value());
+
+    // Fail chunk 1 write AND fail temp-file unlink -> SpillGuard MUST retain reserved_disk_bytes!
+    tier.set_fault_injector([](size_t chunk_idx, const fs::path&) { return chunk_idx != 1; });
+    tier.set_unlink_fault_injector([](const fs::path&) { return false; });
+    CHECK(tier.spill_sync(s1) == DiskTierSpillStatus::IoError);
+    {
+        const auto st = tier.stats();
+        CHECK(st.reserved_disk_bytes == layout1->total_file_bytes);
+        CHECK(st.retained_temp_count == 1);
+        CHECK(tier.retained_temp_count() == 1);
+        CHECK(st.active_staging_leases == 0);
+        CHECK(st.current_staging_bytes == 0);
+        CHECK(st.rollbacks == 1);
+        CHECK(st.unlink_failures >= 1);
+        CHECK(tier.count_process_temp_files() == 1);
+    }
+
+    // Retained temp reservation MUST block quota overcommit while unlink still fails!
+    tier.set_fault_injector({});
+    CHECK(tier.spill_sync(s2) == DiskTierSpillStatus::QuotaFullSkipped);
+    CHECK(tier.stats().reserved_disk_bytes == layout1->total_file_bytes);
+
+    // Clear unlink fault -> next spill reaps retained temp in Pass 0a and commits s2!
+    tier.set_unlink_fault_injector({});
+    CHECK(tier.spill_sync(s2) == DiskTierSpillStatus::Committed);
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+    CHECK(tier.stats().retained_temp_count == 0);
+    CHECK(tier.count_process_temp_files() == 0);
+
+    // Now retain a failed temp across shutdown(): shutdown() MUST fail closed until unlink succeeds.
+    CHECK(tier.shutdown());
+    CHECK(tier.configure(cfg));
+    const fs::path inst2 = tier.instance_dir();
+    CHECK(inst2 != inst);
+    tier.set_fault_injector([](size_t chunk_idx, const fs::path&) { return chunk_idx != 1; });
+    tier.set_unlink_fault_injector([](const fs::path&) { return false; });
+    CHECK(tier.spill_sync(s1) == DiskTierSpillStatus::IoError);
+    CHECK(tier.stats().reserved_disk_bytes == layout1->total_file_bytes);
+    CHECK(!tier.shutdown());
+    CHECK(tier.has_pending_cleanup());
+    CHECK(tier.instance_dir() == inst2);
+    CHECK(tier.stats().reserved_disk_bytes == layout1->total_file_bytes);
+    CHECK(tier.retained_temp_count() == 1);
+
+    // Clear unlink fault and retry shutdown() -> full cleanup succeeds!
+    tier.set_unlink_fault_injector({});
+    CHECK(tier.shutdown());
+    CHECK(!tier.has_pending_cleanup());
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+    CHECK(tier.retained_temp_count() == 0);
+    CHECK(count_all_entries_recursive(td.path) == 0);
+}
+
+void test_adversarial_exception_safe_spill_restore_and_worker_drain() {
+    TempDirGuard td("exc_safe");
+    HostPrefixDiskTierConfig cfg{};
+    cfg.enabled = true;
+    cfg.dir = td.path;
+    cfg.max_disk_bytes = 512u * 1024u;
+    cfg.max_staging_bytes = 32u * 1024u;
+    cfg.max_restore_bytes = 128u * 1024u;
+    cfg.chunk_bytes = 4096u;
+    cfg.start_background_worker = true;
+
+    HostPrefixDiskTier tier(cfg);
+    const auto key = sample_key();
+    const auto id = sample_identity("art-exc", "mod-exc", "sess-exc", 1, 0x9988);
+    const auto s1 = make_simple_snapshot(key, make_tokens(20, 100), 16u * 1024u, 0, 901, 41, false, id);
+    const auto s2 = make_simple_snapshot(key, make_tokens(20, 200), 16u * 1024u, 0, 902, 42, false, id);
+    const auto s3 = make_simple_snapshot(key, make_tokens(20, 300), 16u * 1024u, 0, 903, 43, false, id);
+
+    // 1. Pre-reservation allocation throw ("spill_prealloc") -> 0 counters mutated, 0 leases, 0 rollbacks.
+    tier.set_allocation_fault_injector([](const char* site) {
+        if (std::strcmp(site, "spill_prealloc") == 0) throw std::bad_alloc();
+    });
+    bool caught = false;
+    try {
+        (void)tier.spill_sync(s1);
+    } catch (const std::bad_alloc&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+    CHECK(tier.stats().active_staging_leases == 0);
+    CHECK(tier.stats().rollbacks == 0);
+    CHECK(tier.count_process_temp_files() == 0);
+
+    // 2. Post-reservation pre-open allocation throw ("spill_phase2_buffers") -> SpillGuard rolls back cleanly.
+    tier.set_allocation_fault_injector([](const char* site) {
+        if (std::strcmp(site, "spill_phase2_buffers") == 0) throw std::bad_alloc();
+    });
+    caught = false;
+    try {
+        (void)tier.spill_sync(s1);
+    } catch (const std::bad_alloc&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+    CHECK(tier.stats().active_staging_leases == 0);
+    CHECK(tier.stats().current_staging_bytes == 0);
+    CHECK(tier.stats().rollbacks == 1);
+    CHECK(tier.count_process_temp_files() == 0);
+    tier.set_allocation_fault_injector({});
+
+    // 3. Mid-stream throwing fault_injector_ -> SpillGuard closes + unlinks partial .tmp & releases reservation.
+    tier.set_fault_injector([](size_t chunk_idx, const fs::path&) -> bool {
+        if (chunk_idx == 1) throw std::runtime_error("mid-stream spill boom");
+        return true;
+    });
+    caught = false;
+    try {
+        (void)tier.spill_sync(s1);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+    CHECK(tier.stats().active_staging_leases == 0);
+    CHECK(tier.stats().rollbacks == 2);
+    CHECK(tier.count_process_temp_files() == 0);
+
+    // 4. Mid-stream throwing fault_injector_ WITH unlink failure -> retains temp reservation fail-closed!
+    tier.set_unlink_fault_injector([](const fs::path&) { return false; });
+    caught = false;
+    try {
+        (void)tier.spill_sync(s1);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(tier.stats().reserved_disk_bytes > 0);
+    CHECK(tier.retained_temp_count() == 1);
+    CHECK(tier.stats().active_staging_leases == 0);
+    tier.set_unlink_fault_injector({});
+    tier.set_fault_injector({});
+    tier.clear_entries();
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+    CHECK(tier.retained_temp_count() == 0);
+
+    // 5. Background worker catches throwing alloc & throwing fault callbacks without stranding drain!
+    std::atomic<int> worker_throws{0};
+    tier.set_allocation_fault_injector([&](const char* site) {
+        if (std::strcmp(site, "spill_phase2_buffers") == 0 && worker_throws.fetch_add(1) == 0) {
+            throw std::bad_alloc();
+        }
+    });
+    CHECK(tier.enqueue_spill(s1) == DiskTierSpillStatus::Queued);
+    CHECK(tier.wait_until_idle(std::chrono::milliseconds(5000)));
+    CHECK(tier.stats().worker_exceptions == 1);
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+    CHECK(tier.stats().active_staging_leases == 0);
+    tier.set_allocation_fault_injector({});
+
+    std::atomic<int> fault_throws{0};
+    tier.set_fault_injector([&](size_t chunk_idx, const fs::path&) -> bool {
+        if (chunk_idx == 1 && fault_throws.fetch_add(1) == 0) {
+            throw std::runtime_error("worker callback boom");
+        }
+        return true;
+    });
+    CHECK(tier.enqueue_spill(s2) == DiskTierSpillStatus::Queued);
+    CHECK(tier.wait_until_idle(std::chrono::milliseconds(5000)));
+    CHECK(tier.stats().worker_exceptions == 2);
+    CHECK(tier.stats().reserved_disk_bytes == 0);
+    CHECK(tier.stats().active_staging_leases == 0);
+    CHECK(tier.count_process_temp_files() == 0);
+    tier.set_fault_injector({});
+
+    // Worker stays healthy after exceptions and commits s3 cleanly.
+    CHECK(tier.enqueue_spill(s3) == DiskTierSpillStatus::Queued);
+    CHECK(tier.wait_until_idle(std::chrono::milliseconds(5000)));
+    CHECK(tier.stats().spills_committed == 1);
+    CHECK(tier.contains_exact(key, s3.tokens, id));
+
+    // 6. Restore exception safety: "restore_precopy", "restore_read_buffers", and throwing restore_hook_.
+    tier.set_allocation_fault_injector([](const char* site) {
+        if (std::strcmp(site, "restore_precopy") == 0) throw std::bad_alloc();
+    });
+    caught = false;
+    try {
+        (void)tier.restore_longest_prefix(key, s3.tokens.data(), s3.tokens.size(), true, false, id);
+    } catch (const std::bad_alloc&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(tier.stats().active_restore_bytes == 0);
+    CHECK(tier.contains_exact(key, s3.tokens, id));
+
+    tier.set_allocation_fault_injector([](const char* site) {
+        if (std::strcmp(site, "restore_read_buffers") == 0) throw std::bad_alloc();
+    });
+    caught = false;
+    try {
+        (void)tier.restore_longest_prefix(key, s3.tokens.data(), s3.tokens.size(), true, false, id);
+    } catch (const std::bad_alloc&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(tier.stats().active_restore_bytes == 0);
+    CHECK(tier.contains_exact(key, s3.tokens, id));
+    tier.set_allocation_fault_injector({});
+
+    tier.set_restore_hook([](const fs::path&) {
+        throw std::runtime_error("restore hook boom");
+    });
+    caught = false;
+    try {
+        (void)tier.restore_longest_prefix(key, s3.tokens.data(), s3.tokens.size(), true, false, id);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    CHECK(caught);
+    CHECK(tier.stats().active_restore_bytes == 0);
+    CHECK(tier.contains_exact(key, s3.tokens, id)); // healthy entry MUST NOT be deleted on callback throw!
+    tier.set_restore_hook({});
+
+    // Healthy entry still restores byte-for-byte after all 3 exception paths, and shutdown() drains cleanly!
+    const auto ok = tier.restore_longest_prefix(key, s3.tokens.data(), s3.tokens.size(), true, false, id);
+    CHECK(ok.status == DiskTierRestoreStatus::Ok && ok.entry.has_value());
+    CHECK(entries_equal_byte_for_byte(*ok.entry, materialize_ram_entry(s3)));
+    CHECK(tier.stats().active_restore_bytes == 0);
+
+    CHECK(tier.shutdown());
+    CHECK(!tier.has_pending_cleanup());
+    CHECK(count_all_entries_recursive(td.path) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -1142,6 +1465,9 @@ int main() {
     test_adversarial_fail_closed_unlink_accounting();
     test_adversarial_bounded_restore_memory_cap();
     test_adversarial_identity_validation_and_file_swap();
+    test_adversarial_failed_teardown_ownership_retention_and_retry();
+    test_adversarial_spillguard_unlink_failure_retains_reservation();
+    test_adversarial_exception_safe_spill_restore_and_worker_drain();
 
     const int checks = g_checks.load(std::memory_order_relaxed);
     const int failures = g_failures.load(std::memory_order_relaxed);

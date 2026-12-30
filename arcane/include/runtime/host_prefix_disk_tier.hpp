@@ -516,6 +516,7 @@ struct DiskTierStats {
     uint64_t payload_bytes_read = 0;
     uint64_t worker_wakeups = 0;
     uint64_t worker_noop_wakes = 0;
+    uint64_t worker_exceptions = 0;
     uint64_t committed_disk_bytes = 0;
     uint64_t reserved_disk_bytes = 0;
     size_t current_staging_bytes = 0;
@@ -526,6 +527,7 @@ struct DiskTierStats {
     size_t peak_restore_bytes = 0;
     size_t entry_count = 0;
     size_t queued_count = 0;
+    size_t retained_temp_count = 0;
 };
 
 // Fault-injection callbacks for deterministic CPU stress testing.
@@ -535,6 +537,8 @@ using DiskTierFaultInjector = std::function<bool(size_t chunk_index, const std::
 using DiskTierUnlinkFaultInjector = std::function<bool(const std::filesystem::path& file_path)>;
 // Optional hook invoked during restore read (outside mu_) to synchronize teardown/concurrency stress tests.
 using DiskTierRestoreHook = std::function<void(const std::filesystem::path& file_path)>;
+// Optional hook invoked at deterministic allocation/boundary checkpoints (may throw e.g. std::bad_alloc).
+using DiskTierAllocFaultInjector = std::function<void(const char* site)>;
 
 class HostPrefixDiskTier {
 public:
@@ -575,18 +579,24 @@ public:
     HostPrefixDiskTier& operator=(const HostPrefixDiskTier&) = delete;
 
     // Configures or reconfigures this instance. Always drains active readers/writers and removes any
-    // previous owned instance directory first so restarts and reconfigures leave zero leftover files.
+    // previous owned instance directory first. If cleanup of any previously owned file fails, retains
+    // failed-file records/accounting and instance_dir_ ownership and refuses reuse/reconfiguration
+    // (returning false) until a subsequent shutdown() or configure() cleanup succeeds.
     bool configure(const HostPrefixDiskTierConfig& cfg) {
-        shutdown();
+        if (!shutdown()) return false;
         std::lock_guard<std::mutex> lk(mu_);
         stats_ = DiskTierStats{};
         records_.clear();
+        retained_temps_.clear();
         work_queue_.clear();
         fault_injector_ = {};
         unlink_fault_injector_ = {};
         restore_hook_ = {};
+        alloc_fault_injector_ = {};
         next_id_ = 0;
         tmp_seq_ = 0;
+        evict_epoch_counter_ = 0;
+        cleanup_pending_ = false;
 
         config_ = cfg;
         config_.min_tokens = std::max<size_t>(1, config_.min_tokens);
@@ -637,14 +647,32 @@ public:
         stop_ = false;
         cancel_all_.store(false, std::memory_order_release);
         if (config_.start_background_worker) {
-            worker_ = std::thread([this] { worker_loop(); });
+            try {
+                worker_ = std::thread([this] { worker_loop(); });
+            } catch (...) {
+                stop_ = true;
+                enabled_ = false;
+                std::error_code rm_ec;
+                std::filesystem::remove(instance_dir_, rm_ec);
+                std::error_code ex_ec;
+                if (rm_ec || std::filesystem::exists(instance_dir_, ex_ec) || ex_ec) {
+                    cleanup_pending_ = true;
+                } else {
+                    instance_dir_.clear();
+                    tmp_prefix_.clear();
+                }
+                throw;
+            }
         }
         return true;
     }
 
     // Explicit teardown: signals stop, joins background worker, drains ALL active readers & sync writers,
-    // unlinks all owned committed & temp files, removes the owned instance directory, and clears live state.
-    void shutdown() noexcept {
+    // and attempts to unlink all owned committed & temp files and remove the owned instance directory.
+    // Fail-closed ownership retention: if unlinking any owned file or removing instance_dir_ fails,
+    // keeps the failed-file records/accounting and instance_dir_ ownership intact and returns false
+    // (refusing new configure() until a subsequent cleanup attempt succeeds; dtor is best-effort).
+    bool shutdown() noexcept {
         std::thread to_join;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -668,35 +696,72 @@ public:
                    !worker_busy_;
         });
 
-        // Unlink every owned committed file and temp file, then remove our owned instance directory.
+        // Unlink every owned committed file; retain failed-file records and committed_disk_bytes fail-closed.
         for (auto it = records_.begin(); it != records_.end(); ) {
             if (unlink_file_locked(it->file_path)) {
                 stats_.committed_disk_bytes -= it->file_bytes;
                 it = records_.erase(it);
             } else {
+                it->unusable = true;
                 ++it;
             }
         }
-        cleanup_process_temps_locked();
-        if (!instance_dir_.empty()) {
-            std::error_code rm_ec;
-            std::filesystem::remove(instance_dir_, rm_ec);
-            if (records_.empty()) {
-                instance_dir_.clear();
+
+        // Retry unlinking every retained failed temp file; keep reserved_disk_bytes accounted on failure.
+        for (auto it = retained_temps_.begin(); it != retained_temps_.end(); ) {
+            if (unlink_file_locked(it->file_path)) {
+                stats_.reserved_disk_bytes -= it->reserved_bytes;
+                it = retained_temps_.erase(it);
+            } else {
+                ++it;
             }
         }
-        records_.clear();
-        stats_.committed_disk_bytes = 0;
-        stats_.reserved_disk_bytes = 0;
+
+        const bool extra_temps_clean = cleanup_process_temps_locked();
         stats_.current_staging_bytes = 0;
         stats_.active_staging_leases = 0;
         stats_.active_restore_bytes = 0;
-        instance_dir_.clear();
+
+        bool dir_clean = true;
+        if (!instance_dir_.empty()) {
+            if (records_.empty() && retained_temps_.empty() && extra_temps_clean) {
+                std::error_code rm_ec;
+                std::filesystem::remove(instance_dir_, rm_ec);
+                std::error_code ex_ec;
+                if (rm_ec || std::filesystem::exists(instance_dir_, ex_ec) || ex_ec) {
+                    dir_clean = false;
+                } else {
+                    instance_dir_.clear();
+                    tmp_prefix_.clear();
+                }
+            } else {
+                dir_clean = false;
+            }
+        }
+
+        const bool all_clean = records_.empty() && retained_temps_.empty() && extra_temps_clean && dir_clean;
+        cleanup_pending_ = !all_clean;
+        if (all_clean) {
+            stats_.committed_disk_bytes = 0;
+            stats_.reserved_disk_bytes = 0;
+        }
+        return all_clean;
     }
 
     bool enabled() const noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         return enabled_;
+    }
+
+    bool has_pending_cleanup() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return cleanup_pending_ || !records_.empty() || !retained_temps_.empty() ||
+               (!enabled_ && !instance_dir_.empty());
+    }
+
+    size_t retained_temp_count() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return retained_temps_.size();
     }
 
     const HostPrefixDiskTierConfig& config() const noexcept { return config_; }
@@ -719,6 +784,11 @@ public:
     void set_restore_hook(DiskTierRestoreHook fn) {
         std::lock_guard<std::mutex> lk(mu_);
         restore_hook_ = std::move(fn);
+    }
+
+    void set_allocation_fault_injector(DiskTierAllocFaultInjector fn) {
+        std::lock_guard<std::mutex> lk(mu_);
+        alloc_fault_injector_ = std::move(fn);
     }
 
     void request_cancel_pending() noexcept {
@@ -752,21 +822,25 @@ public:
 
     // Synchronous spill (respects exact same dedup/quota/reservation/single-lease/checksum/rollback contract).
     DiskTierSpillStatus spill_sync(const CowSnapshotRef& snap) {
+        struct SyncWriterGuard {
+            HostPrefixDiskTier* self = nullptr;
+            bool armed = false;
+            void arm() noexcept { armed = true; }
+            ~SyncWriterGuard() {
+                if (!armed) return;
+                {
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    if (self->active_sync_writers_ > 0) --self->active_sync_writers_;
+                }
+                self->drain_cv_.notify_all();
+            }
+        } sw_guard{this, false};
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!enabled_ || stop_) return DiskTierSpillStatus::Disabled;
             ++active_sync_writers_;
+            sw_guard.arm();
         }
-        struct SyncWriterGuard {
-            HostPrefixDiskTier* self;
-            ~SyncWriterGuard() {
-                {
-                    std::lock_guard<std::mutex> lk(self->mu_);
-                    --self->active_sync_writers_;
-                }
-                self->drain_cv_.notify_all();
-            }
-        } sw_guard{this};
         return spill_item_internal(snap, /*from_worker=*/false);
     }
 
@@ -844,8 +918,70 @@ public:
         uint64_t expected_chunk_size = 0;
         size_t restore_reservation = 0;
         std::vector<int32_t> expected_tokens;
-        DiskTierIdentity match_identity = expected_identity;
+        DiskTierIdentity match_identity;
         DiskTierRestoreHook hook_fn;
+        DiskTierAllocFaultInjector alloc_fn;
+
+        HostCacheEntry restored{};
+        DiskTierRestoreStatus read_st = DiskTierRestoreStatus::IoError;
+        bool read_completed = false;
+
+        // Armed IMMEDIATELY upon incrementing active_restore_bytes / active_readers (no throwing ops in between).
+        struct RestoreGuard {
+            HostPrefixDiskTier* self = nullptr;
+            uint64_t id = 0;
+            size_t reservation = 0;
+            bool touch_lru = false;
+            DiskTierRestoreStatus* status_ptr = nullptr;
+            bool* completed_ptr = nullptr;
+            bool armed = false;
+
+            void arm(uint64_t rec, size_t res_bytes) noexcept {
+                id = rec;
+                reservation = res_bytes;
+                armed = true;
+            }
+
+            ~RestoreGuard() {
+                if (!armed) return;
+                {
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    self->stats_.active_restore_bytes -= reservation;
+                    if (self->active_readers_total_ > 0) --self->active_readers_total_;
+                    auto it = std::find_if(self->records_.begin(), self->records_.end(),
+                                           [&](const DiskRecord& r) { return r.id == id; });
+                    if (it != self->records_.end()) {
+                        if (it->active_readers > 0) --it->active_readers;
+                        if (*completed_ptr) {
+                            const auto st = *status_ptr;
+                            if (st == DiskTierRestoreStatus::Ok) {
+                                it->hit_count += 1;
+                                if (touch_lru && it != self->records_.begin()) {
+                                    self->records_.splice(self->records_.begin(), self->records_, it);
+                                }
+                                ++self->stats_.restores_succeeded;
+                            } else if (st == DiskTierRestoreStatus::IdentityMismatch) {
+                                ++self->stats_.restores_identity_mismatch;
+                                it->unusable = true;
+                                if (it->active_readers == 0 && self->unlink_file_locked(it->file_path)) {
+                                    self->stats_.committed_disk_bytes -= it->file_bytes;
+                                    self->records_.erase(it);
+                                }
+                            } else {
+                                if (st == DiskTierRestoreStatus::Corrupt) ++self->stats_.restores_corrupt;
+                                else ++self->stats_.restores_missed;
+                                it->unusable = true;
+                                if (it->active_readers == 0 && self->unlink_file_locked(it->file_path)) {
+                                    self->stats_.committed_disk_bytes -= it->file_bytes;
+                                    self->records_.erase(it);
+                                }
+                            }
+                        }
+                    }
+                }
+                self->drain_cv_.notify_all();
+            }
+        } r_guard{this, 0, 0, touch, &read_st, &read_completed, false};
 
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -906,76 +1042,37 @@ public:
                 return res;
             }
 
+            // Preconstruct ALL potentially allocating/throwing copies BEFORE mutating ANY counter!
+            alloc_fn = alloc_fault_injector_;
+            if (alloc_fn) alloc_fn("restore_precopy");
+            fpath = best_it->file_path;
+            expected_tokens = best_it->tokens;
+            match_identity = expected_identity;
+            hook_fn = restore_hook_;
+            rec_id = best_it->id;
+            expected_file_bytes = best_it->file_bytes;
+            expected_payload_bytes = best_it->payload_bytes;
+            expected_chunk_size = best_it->chunk_size;
+            restore_reservation = needed;
+
+            // Purely noexcept state mutations + immediate RAII guard arming.
             stats_.active_restore_bytes += needed;
             stats_.peak_restore_bytes = std::max(stats_.peak_restore_bytes, stats_.active_restore_bytes);
-            restore_reservation = needed;
+            best_it->active_readers += 1;
+            active_readers_total_ += 1;
+            r_guard.arm(rec_id, restore_reservation);
 
             if (best_it->tokens.size() < n) {
                 observe_continuation_locked(*best_it, tokens[best_it->tokens.size()]);
             }
-            best_it->active_readers += 1;
-            active_readers_total_ += 1;
-            rec_id = best_it->id;
-            fpath = best_it->file_path;
-            expected_file_bytes = best_it->file_bytes;
-            expected_payload_bytes = best_it->payload_bytes;
-            expected_chunk_size = best_it->chunk_size;
-            expected_tokens = best_it->tokens;
-            match_identity = expected_identity;
-            hook_fn = restore_hook_;
         }
 
-        // RAII guard ensures active_restore_bytes and active_readers_total_ ALWAYS release cleanly.
-        HostCacheEntry restored{};
-        DiskTierRestoreStatus read_st = DiskTierRestoreStatus::IoError;
-        struct RestoreGuard {
-            HostPrefixDiskTier* self;
-            uint64_t id;
-            size_t reservation;
-            bool touch_lru;
-            DiskTierRestoreStatus* status_ptr;
-            ~RestoreGuard() {
-                {
-                    std::lock_guard<std::mutex> lk(self->mu_);
-                    self->stats_.active_restore_bytes -= reservation;
-                    if (self->active_readers_total_ > 0) --self->active_readers_total_;
-                    auto it = std::find_if(self->records_.begin(), self->records_.end(),
-                                           [&](const DiskRecord& r) { return r.id == id; });
-                    if (it != self->records_.end()) {
-                        if (it->active_readers > 0) --it->active_readers;
-                        const auto st = *status_ptr;
-                        if (st == DiskTierRestoreStatus::Ok) {
-                            it->hit_count += 1;
-                            if (touch_lru && it != self->records_.begin()) {
-                                self->records_.splice(self->records_.begin(), self->records_, it);
-                            }
-                            ++self->stats_.restores_succeeded;
-                        } else if (st == DiskTierRestoreStatus::IdentityMismatch) {
-                            ++self->stats_.restores_identity_mismatch;
-                            it->unusable = true;
-                            if (it->active_readers == 0 && self->unlink_file_locked(it->file_path)) {
-                                self->stats_.committed_disk_bytes -= it->file_bytes;
-                                self->records_.erase(it);
-                            }
-                        } else {
-                            if (st == DiskTierRestoreStatus::Corrupt) ++self->stats_.restores_corrupt;
-                            else ++self->stats_.restores_missed;
-                            it->unusable = true;
-                            if (it->active_readers == 0 && self->unlink_file_locked(it->file_path)) {
-                                self->stats_.committed_disk_bytes -= it->file_bytes;
-                                self->records_.erase(it);
-                            }
-                        }
-                    }
-                }
-                self->drain_cv_.notify_all();
-            }
-        } r_guard{this, rec_id, restore_reservation, touch, &read_st};
-
         if (hook_fn) hook_fn(fpath);
+        if (alloc_fn) alloc_fn("restore_read_buffers");
         read_st = read_and_verify_file(
             fpath, key, match_identity, expected_tokens, expected_file_bytes,
             expected_payload_bytes, expected_chunk_size, restored);
+        read_completed = true;
 
         res.status = read_st;
         if (read_st == DiskTierRestoreStatus::Ok) res.entry = std::move(restored);
@@ -1023,6 +1120,14 @@ public:
                 ++it;
             }
         }
+        for (auto it = retained_temps_.begin(); it != retained_temps_.end(); ) {
+            if (unlink_file_locked(it->file_path)) {
+                stats_.reserved_disk_bytes -= it->reserved_bytes;
+                it = retained_temps_.erase(it);
+            } else {
+                ++it;
+            }
+        }
         cleanup_process_temps_locked();
     }
 
@@ -1035,6 +1140,7 @@ public:
         }
         s.entry_count = live_entries;
         s.queued_count = work_queue_.size();
+        s.retained_temp_count = retained_temps_.size();
         return s;
     }
 
@@ -1065,11 +1171,18 @@ private:
         uint64_t chunk_size = 0;
         std::filesystem::path file_path;
         uint64_t hit_count = 0;
+        uint64_t last_unlink_attempt_epoch = 0;
         bool explicit_protected = false;
         bool divergent_branch = false;
-        bool unusable = false; // set if corrupt/replaced/mismatched but unlink failed (bytes stay accounted!)
+        bool unusable = false; // set if corrupt/replaced/mismatched/teardown-failed but unlink failed (bytes stay accounted!)
         std::optional<int32_t> first_child_token;
         size_t active_readers = 0;
+    };
+
+    struct RetainedTemp {
+        std::filesystem::path file_path;
+        uint64_t reserved_bytes = 0;
+        uint64_t last_unlink_attempt_epoch = 0;
     };
 
     static DiskTierIdentity normalize_identity(DiskTierIdentity id, size_t actual_ranks) noexcept {
@@ -1100,12 +1213,20 @@ private:
     }
 
     // Fail-closed file unlink: returns true ONLY when the file is confirmed removed (or already gone).
-    // Returns false and increments unlink_failures on any injected or OS unlink error.
+    // Returns false and increments unlink_failures on any injected, throwing, or OS unlink error.
     bool unlink_file_locked(const std::filesystem::path& p) noexcept {
         if (p.empty()) return true;
-        if (unlink_fault_injector_ && !unlink_fault_injector_(p)) {
-            ++stats_.unlink_failures;
-            return false;
+        if (unlink_fault_injector_) {
+            bool allow_unlink = false;
+            try {
+                allow_unlink = unlink_fault_injector_(p);
+            } catch (...) {
+                allow_unlink = false;
+            }
+            if (!allow_unlink) {
+                ++stats_.unlink_failures;
+                return false;
+            }
         }
         std::error_code ec;
         const bool removed = std::filesystem::remove(p, ec);
@@ -1150,23 +1271,43 @@ private:
         }
     }
 
-    void cleanup_process_temps_locked() noexcept {
-        if (instance_dir_.empty() || tmp_prefix_.empty()) return;
+    bool cleanup_process_temps_locked() noexcept {
+        if (instance_dir_.empty() || tmp_prefix_.empty()) return true;
         std::error_code ec;
-        if (!std::filesystem::is_directory(instance_dir_, ec)) return;
-        for (const auto& ent : std::filesystem::directory_iterator(instance_dir_, ec)) {
-            if (ec) break;
-            const std::string name = ent.path().filename().string();
-            if (name.rfind(tmp_prefix_, 0) == 0) {
-                std::error_code rm_ec;
-                std::filesystem::remove(ent.path(), rm_ec);
+        if (!std::filesystem::is_directory(instance_dir_, ec)) return !ec;
+        bool all_clean = true;
+        try {
+            for (const auto& ent : std::filesystem::directory_iterator(instance_dir_, ec)) {
+                if (ec) {
+                    all_clean = false;
+                    break;
+                }
+                const std::string name = ent.path().filename().string();
+                if (name.rfind(tmp_prefix_, 0) != 0) continue;
+                bool tracked = false;
+                for (const auto& rt : retained_temps_) {
+                    if (rt.file_path == ent.path()) {
+                        tracked = true;
+                        break;
+                    }
+                }
+                if (tracked) {
+                    all_clean = false;
+                    continue;
+                }
+                if (!unlink_file_locked(ent.path())) {
+                    all_clean = false;
+                }
             }
+        } catch (...) {
+            all_clean = false;
         }
+        return all_clean;
     }
 
     // Evict from LRU tail until `committed + reserved + needed <= max_disk_bytes` (and count < max_entries).
-    // Strictly fail-closed: if unlink fails for a candidate, its bytes STAY accounted and we skip it
-    // within this pass rather than undercounting disk usage.
+    // Strictly fail-closed AND zero-allocation noexcept: if unlink fails for a candidate, its bytes STAY
+    // accounted and we mark its last_unlink_attempt_epoch rather than allocating or undercounting.
     bool make_room_and_reserve_locked(uint64_t needed_bytes,
                                       const HostCacheKey& incoming_key,
                                       const DiskTierIdentity& incoming_identity,
@@ -1201,14 +1342,26 @@ private:
             return true;
         };
 
-        std::vector<uint64_t> failed_this_pass;
-        auto already_failed = [&](uint64_t id) noexcept {
-            return std::find(failed_this_pass.begin(), failed_this_pass.end(), id) != failed_this_pass.end();
-        };
+        const uint64_t pass_epoch = ++evict_epoch_counter_;
 
-        // Pass 0: retry reaping any previously-unusable entries whose unlink had failed earlier.
+        // Pass 0a: retry reaping any retained failed temp files whose unlink had failed earlier.
+        for (auto it = retained_temps_.begin(); it != retained_temps_.end() && !fits(); ) {
+            if (it->last_unlink_attempt_epoch == pass_epoch) {
+                ++it;
+                continue;
+            }
+            if (unlink_file_locked(it->file_path)) {
+                stats_.reserved_disk_bytes -= it->reserved_bytes;
+                it = retained_temps_.erase(it);
+            } else {
+                it->last_unlink_attempt_epoch = pass_epoch;
+                ++it;
+            }
+        }
+
+        // Pass 0b: retry reaping any previously-unusable entries whose unlink had failed earlier.
         for (auto it = records_.begin(); it != records_.end() && !fits(); ) {
-            if (!it->unusable || it->active_readers > 0 || already_failed(it->id)) {
+            if (!it->unusable || it->active_readers > 0 || it->last_unlink_attempt_epoch == pass_epoch) {
                 ++it;
                 continue;
             }
@@ -1216,7 +1369,7 @@ private:
                 stats_.committed_disk_bytes -= it->file_bytes;
                 it = records_.erase(it);
             } else {
-                failed_this_pass.push_back(it->id);
+                it->last_unlink_attempt_epoch = pass_epoch;
                 ++it;
             }
         }
@@ -1225,7 +1378,8 @@ private:
             while (!fits() && !records_.empty()) {
                 bool progressed = false;
                 for (auto rit = records_.rbegin(); rit != records_.rend(); ++rit) {
-                    if (rit->unusable || rit->active_readers > 0 || rit->explicit_protected || already_failed(rit->id)) {
+                    if (rit->unusable || rit->active_readers > 0 || rit->explicit_protected ||
+                        rit->last_unlink_attempt_epoch == pass_epoch) {
                         continue;
                     }
                     const bool hot_or_branch =
@@ -1240,7 +1394,7 @@ private:
                         break;
                     } else {
                         // Fail-closed: keep record & bytes accounted; skip it for the rest of this pass.
-                        failed_this_pass.push_back(fwd->id);
+                        fwd->last_unlink_attempt_epoch = pass_epoch;
                         progressed = true;
                         break;
                     }
@@ -1328,9 +1482,62 @@ private:
         std::filesystem::path tmp_path;
         std::filesystem::path final_path;
         DiskTierFaultInjector fault_fn;
+        DiskTierAllocFaultInjector alloc_fn;
 
-        // ---- Phase 1: Dedup, exact byte check, quota eviction, byte reservation & single staging lease ----
-        // ALL run BEFORE allocating any staging buffer or reading/flattening any COW payload bytes.
+        // Pre-allocate std::list nodes for BOTH atomic Phase-3 publication AND fail-closed temp retention
+        // BEFORE acquiring any disk reservation or staging lease (guarantees noexcept splice on both paths!).
+        std::list<DiskRecord> pending_rec_node;
+        std::list<RetainedTemp> pending_temp_node;
+
+        bool committed = false;
+        bool tmp_created = false;
+        std::ofstream out;
+
+        // Armed IMMEDIATELY upon disk reservation & staging lease acquisition (zero throwing ops in between).
+        // Fail-closed: if unlinking the partial temp file fails on rollback, retains reserved_disk_bytes and
+        // splices pending_temp_node into retained_temps_ (100% noexcept) so quota is never undercounted.
+        struct SpillGuard {
+            HostPrefixDiskTier* self = nullptr;
+            std::ofstream* out_ptr = nullptr;
+            const std::filesystem::path* tmp = nullptr;
+            uint64_t reserved = 0;
+            bool* committed_flag = nullptr;
+            bool* tmp_created_flag = nullptr;
+            std::list<RetainedTemp>* pending_temp = nullptr;
+            bool armed = false;
+
+            void arm(uint64_t res_bytes) noexcept {
+                reserved = res_bytes;
+                armed = true;
+            }
+
+            ~SpillGuard() {
+                if (!armed) return;
+                if (out_ptr && out_ptr->is_open()) out_ptr->close();
+                {
+                    std::lock_guard<std::mutex> lk(self->mu_);
+                    if (!(*committed_flag)) {
+                        bool released = true;
+                        if (*tmp_created_flag) {
+                            released = self->unlink_file_locked(*tmp);
+                        }
+                        if (released) {
+                            self->stats_.reserved_disk_bytes -= reserved;
+                        } else if (pending_temp && !pending_temp->empty()) {
+                            self->retained_temps_.splice(self->retained_temps_.end(), *pending_temp);
+                        }
+                        ++self->stats_.rollbacks;
+                    }
+                    self->stats_.active_staging_leases = 0;
+                    self->stats_.current_staging_bytes = 0;
+                }
+                self->lease_cv_.notify_one();
+                self->drain_cv_.notify_all();
+            }
+        } guard{this, &out, &tmp_path, 0, &committed, &tmp_created, &pending_temp_node, false};
+
+        // ---- Phase 1: Dedup, exact byte check, preconstruction, quota reservation & single staging lease ----
+        // ALL potentially allocating objects are constructed BEFORE mutating reservations or staging leases.
         {
             std::unique_lock<std::mutex> lk(mu_);
             if (!enabled_ || stop_) return DiskTierSpillStatus::Disabled;
@@ -1374,55 +1581,56 @@ private:
                 return DiskTierSpillStatus::DuplicateSkipped;
             }
 
+            // Preconstruct ALL potentially allocating objects (paths, DiskRecord + list node,
+            // RetainedTemp + list node, callback copies) BEFORE reserving bytes or incrementing leases!
+            alloc_fn = alloc_fault_injector_;
+            if (alloc_fn) alloc_fn("spill_prealloc");
+
+            const uint64_t cand_record_id = next_id_ + 1;
+            const uint64_t cand_tmp_seq = tmp_seq_ + 1;
+            tmp_path = instance_dir_ / (tmp_prefix_ + std::to_string(cand_tmp_seq) + ".b70c");
+            final_path = instance_dir_ / ("entry_" + std::to_string(cand_record_id) + ".b70c");
+            fault_fn = fault_injector_;
+
+            pending_rec_node.emplace_back();
+            DiskRecord& pre_rec = pending_rec_node.front();
+            pre_rec.id = cand_record_id;
+            pre_rec.key = snap.key;
+            pre_rec.identity = norm_id;
+            pre_rec.tokens = snap.tokens;
+            pre_rec.tokens_hash = tokens_hash;
+            pre_rec.next_tok = snap.next_tok;
+            pre_rec.file_bytes = layout.total_file_bytes;
+            pre_rec.payload_bytes = layout.payload_bytes;
+            pre_rec.chunk_size = layout.chunk_size;
+            pre_rec.file_path = final_path;
+            pre_rec.explicit_protected = snap.explicit_protected;
+
+            pending_temp_node.emplace_back();
+            RetainedTemp& pre_tmp = pending_temp_node.front();
+            pre_tmp.file_path = tmp_path;
+            pre_tmp.reserved_bytes = layout.total_file_bytes;
+
+            // Purely noexcept quota eviction, reservation, lease acquisition, and immediate guard arming!
             if (!make_room_and_reserve_locked(layout.total_file_bytes, snap.key, norm_id,
                                               snap.tokens, snap.protected_prefix_len)) {
                 ++stats_.spills_quota_skipped;
                 return DiskTierSpillStatus::QuotaFullSkipped;
             }
 
+            record_id = cand_record_id;
+            next_id_ = cand_record_id;
+            tmp_seq_ = cand_tmp_seq;
             stats_.active_staging_leases = 1;
             stats_.peak_staging_leases = std::max(stats_.peak_staging_leases, stats_.active_staging_leases);
             stats_.current_staging_bytes = static_cast<size_t>(layout.staging_budget_bytes);
             stats_.peak_staging_bytes = std::max(stats_.peak_staging_bytes, stats_.current_staging_bytes);
-
-            record_id = ++next_id_;
-            const uint64_t tmp_seq = ++tmp_seq_;
-            tmp_path = instance_dir_ / (tmp_prefix_ + std::to_string(tmp_seq) + ".b70c");
-            final_path = instance_dir_ / ("entry_" + std::to_string(record_id) + ".b70c");
-            fault_fn = fault_injector_;
+            guard.arm(layout.total_file_bytes);
         }
-
-        // RAII guard guarantees exact reservation rollback, staging lease release, and .tmp unlink on EVERY exit.
-        bool committed = false;
-        std::ofstream out;
-        struct SpillGuard {
-            HostPrefixDiskTier* self;
-            std::ofstream* out_ptr;
-            const std::filesystem::path* tmp;
-            uint64_t reserved;
-            bool* committed_flag;
-            ~SpillGuard() {
-                if (out_ptr && out_ptr->is_open()) out_ptr->close();
-                if (!(*committed_flag)) {
-                    std::error_code ec;
-                    std::filesystem::remove(*tmp, ec);
-                }
-                {
-                    std::lock_guard<std::mutex> lk(self->mu_);
-                    if (!(*committed_flag)) {
-                        self->stats_.reserved_disk_bytes -= reserved;
-                        ++self->stats_.rollbacks;
-                    }
-                    self->stats_.active_staging_leases = 0;
-                    self->stats_.current_staging_bytes = 0;
-                }
-                self->lease_cv_.notify_one();
-                self->drain_cv_.notify_all();
-            }
-        } guard{this, &out, &tmp_path, layout.total_file_bytes, &committed};
 
         // ---- Phase 2: Bounded chunked streaming serialization (NEVER flattens logical snapshot) ----
         using namespace disk_tier_detail;
+        if (alloc_fn) alloc_fn("spill_phase2_buffers");
 
         std::vector<uint8_t> meta_buf(kHeaderBytes +
                                       static_cast<size_t>(layout.identity_bytes) +
@@ -1475,6 +1683,7 @@ private:
         const uint64_t meta_hash = b70::ram_integrity::xxh64(meta_buf.data(), meta_buf.size(), kMetaSeed);
         put_u64_le(hdr + 120, meta_hash);
 
+        tmp_created = true;
         out.open(tmp_path, std::ios::binary | std::ios::trunc);
         if (!out || !write_all(out, meta_buf.data(), meta_buf.size())) {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1611,7 +1820,7 @@ private:
             return DiskTierSpillStatus::IoError;
         }
 
-        // ---- Phase 3: Atomic metadata commit + superseded-ancestor pruning ----
+        // ---- Phase 3: Purely noexcept atomic metadata publication (zero allocation after rename!) ----
         {
             std::lock_guard<std::mutex> lk(mu_);
             stats_.payload_bytes_read += bytes_read_this_spill;
@@ -1633,19 +1842,7 @@ private:
                 }
             }
 
-            DiskRecord rec{};
-            rec.id = record_id;
-            rec.key = snap.key;
-            rec.identity = norm_id;
-            rec.tokens = snap.tokens;
-            rec.tokens_hash = tokens_hash;
-            rec.next_tok = snap.next_tok;
-            rec.file_bytes = layout.total_file_bytes;
-            rec.payload_bytes = layout.payload_bytes;
-            rec.chunk_size = layout.chunk_size;
-            rec.file_path = final_path;
-            rec.explicit_protected = snap.explicit_protected;
-            records_.push_front(std::move(rec));
+            records_.splice(records_.begin(), pending_rec_node);
             ++stats_.spills_committed;
 
             prune_superseded_ancestors_locked(record_id);
@@ -1841,7 +2038,7 @@ private:
         return DiskTierRestoreStatus::Ok;
     }
 
-    void worker_loop() {
+    void worker_loop() noexcept {
         while (true) {
             CowSnapshotRef item{};
             {
@@ -1861,13 +2058,27 @@ private:
                 worker_busy_ = true;
             }
 
-            const DiskTierSpillStatus st = spill_item_internal(item, /*from_worker=*/true);
+            DiskTierSpillStatus st = DiskTierSpillStatus::IoError;
+            bool caught_exception = false;
+            try {
+                st = spill_item_internal(item, /*from_worker=*/true);
+            } catch (...) {
+                caught_exception = true;
+                st = DiskTierSpillStatus::IoError;
+            }
 
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 worker_busy_ = false;
-                if (st == DiskTierSpillStatus::PausedForLiveRequest && !stop_) {
-                    work_queue_.push_front(std::move(item));
+                if (caught_exception) {
+                    ++stats_.worker_exceptions;
+                    ++stats_.spills_io_error;
+                } else if (st == DiskTierSpillStatus::PausedForLiveRequest && !stop_) {
+                    try {
+                        work_queue_.push_front(std::move(item));
+                    } catch (...) {
+                        ++stats_.worker_exceptions;
+                    }
                 }
                 if (work_queue_.empty() || live_requests_.load(std::memory_order_acquire) > 0 || stop_) {
                     idle_cv_.notify_all();
@@ -1887,6 +2098,7 @@ private:
     bool enabled_ = false;
     bool stop_ = false;
     bool worker_busy_ = false;
+    bool cleanup_pending_ = false;
     size_t active_readers_total_ = 0;
     size_t active_sync_writers_ = 0;
     std::atomic<bool> cancel_all_{false};
@@ -1898,13 +2110,16 @@ private:
     std::string tmp_prefix_;
     uint64_t next_id_ = 0;
     uint64_t tmp_seq_ = 0;
+    uint64_t evict_epoch_counter_ = 0;
 
     std::list<DiskRecord> records_;
+    std::list<RetainedTemp> retained_temps_;
     std::deque<CowSnapshotRef> work_queue_;
     DiskTierStats stats_{};
     DiskTierFaultInjector fault_injector_;
     DiskTierUnlinkFaultInjector unlink_fault_injector_;
     DiskTierRestoreHook restore_hook_;
+    DiskTierAllocFaultInjector alloc_fault_injector_;
     std::thread worker_;
 };
 
