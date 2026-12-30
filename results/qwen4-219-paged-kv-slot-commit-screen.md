@@ -1,7 +1,7 @@
-# Stage 1 Audit: Qwen4 Paged KV Wide-Slot Over-Commitment (`#219`)
+# Stage 1 Audit & Oracle: Qwen4 Paged KV Wide-Slot Over-Commitment (`#219`)
 
 - **Date:** 2026-12-30
-- **Issue:** `#219` — Audit current `../arcane/src/models/qwen4_graph.hpp` VMM paged KV pool setup (`init_vmm_kv`, `ensure_vmm_kv_rank`, `release_slot`) to verify whether `(slot * slot_ctx + end_pos) * row_bytes` still over-commits idle slots when KV row widths disagree or slot stride is not 2 MiB page-aligned, quantify exact waste across `Qwen4-35B-A3B` wide `slots = 4 / 8 / 16 / 32` at `ctx = 32K / 64K / 128K`, and document the minimal fix.
+- **Issue:** `#219` — Audit current `../arcane/src/models/qwen4_graph.hpp` VMM paged KV pool setup (`init_vmm_kv`, `ensure_vmm_kv_rank`, `release_slot`), quantify exact page-rounded flat over-commit vs per-slot committed vs live useful bytes across `Qwen4-35B-A3B` wide `slots = 4 / 8 / 16 / 32`, and deliver a default-OFF per-width `VmmGroup` + page-aligned `slot_stride_rows` policy/oracle (`../arcane/include/runtime/qwen4_paged_kv_slot_policy.hpp`, `../arcane/tests/test_qwen4_paged_kv_slot_219_cpu.cpp`).
 - **Audit Finding:** **STILL PRESENT ON CURRENT `main` UNDER TWO CONCRETE CONDITIONS!**
 
 ---
@@ -37,36 +37,35 @@ Direct inspection of `../arcane/src/models/qwen4_graph.hpp` confirms:
    // A flat reservation spans all slots. Its pages stay mapped until whole-graph reset.
    if (!rk.vmm_kv || n == 1) continue;
    ```
-4. **Companion Eager Q8 Scales (`alloc_layer_kv`, `L2768–2773`):** Same as `#244`, `lw.k_sc` and `lw.v_sc` are also statically allocated for all `wide_slots × slot_ctx` rows under `--kv q8_0`!
+4. **Companion Eager Q8 Scales (`alloc_layer_kv`, `L2768–2773`):** Same as `#244`, `lw.k_sc` and `lw.v_sc` are also statically allocated across all `wide_slots × slot_ctx` rows under `--kv q8_0`.
 
 ### Exact Triggers That Drop Qwen4 Into `n == 1` Flat Over-Commit Today
 - **Trigger A (`!same_width`):** Whenever `tp > 1 && tp_local_mtp`, `layer_kv_heads(l)` (`L2635`) returns `cfg.n_kv_heads` (`2`) for the replicated MTP layer `blk.40` vs `kv_local` (`1` on TP2) for the `10` sharded trunk QSA layers — so **`same_width` is ALWAYS `false` on TP2 Qwen4 with MTP!**
-- **Trigger B (`stride % 2 MiB != 0`):** Any `slot_ctx` whose byte stride `slot_ctx * max_row` is not a multiple of `2 MiB` (e.g. non-power-of-two `B70_WIDE_SLOT_CTX`, or `Q8_0` with `row = 512 B` / `256 B` at small `slot_ctx`) drops immediately into `n == 1`!
+- **Trigger B (`stride % 2 MiB != 0`):** Note that `1× B70` at power-of-two `slot_ctx = 131,072` is **already `2 MiB`-aligned** (`1,024 B × 131,072 = 128 MiB` for FP16; `512 B × 131,072 = 64 MiB` for Q8) — and by default `qwen4_wide_ctx` uses `min(ctx, top_k=2048)` unless overridden via **`B70_WIDE_SLOT_CTX`**! Trigger B fires specifically when `B70_WIDE_SLOT_CTX` (or `ctx`) yields an unaligned `slot_ctx` such as **`slot_ctx = 131,071`** (`131,071 × 1,024 B = 134,216,704 B`, not a multiple of `2 MiB`)!
 
 ---
 
-## 2. Exact Over-Commit Waste on `Qwen4-35B-A3B` (`10` Trunk QSA + `1` MTP = `11` Attention Layers)
+## 2. Exact Page-Rounded Over-Commit Waste on `Qwen4-35B-A3B` (`10` Trunk QSA + `1` MTP = `11` Layers)
 
-- **Qwen4-35B-A3B attention KV geometry:** `n_kv_heads = 2`, `head_dim = 256` (`kv_dim = 512`):
-  - **FP16 KV (`1× B70`):** `row = 1,024 B/plane` → `2 × 11 × 1,024 = 22.0 KiB/tok` total (`1×` rank: `20.0 KiB/tok` trunk + `2.0 KiB/tok` MTP).
-  - **FP16 KV (`TP2` per rank with `tp_local_mtp`, Trigger A ALWAYS active!):** `10` trunk layers × `512 B/plane` + `1` MTP layer × `1,024 B/plane` → `2 × (5,120 + 1,024) = 12.0 KiB/tok/rank` (`24.0 KiB/tok` aggregate across 2 cards).
-- **Worst-case over-commit** when `1` short request (`1K` tokens) lands in the highest slot `slot = S - 1` under `n == 1` flat reservation (committing all `S - 1` preceding idle slots `0 .. S-2` permanently until whole-graph `reset()`!):
+- **Distinguishing the 3 memory quantities (all exact analytical allocation estimates at `2 MiB` VMM page granularity):**
+  1. **Live useful payload bytes** (`1K` active request): `12 MiB/rank` on TP2+MTP (`22 MiB` on `1× B70`) while active, **`0 MiB` after `release_slot()`**.
+  2. **Per-slot physically committed bytes** (`n == S` per-width VMM groups): `22` planes × `2 MiB` = **`44 MiB/rank`** mapped & physically committed while active, **`0 MiB` after `release_slot()`**.
+  3. **Legacy flat `n == 1` physically committed bytes** when `1` short `1K`-token request lands in the highest slot `slot = S - 1`: commits `align_up((slot * slot_ctx + 1024) * row, 2 MiB)` on all `22` planes and **stays mapped & physically committed even after the request finishes/trims until whole-graph `reset()`!**
 
-| `Qwen4-35B-A3B` Config (`1` active `1K`-tok request in slot `S - 1`) | Per-Slot Live Commit (`n == S`, Ideal) | Flat Over-Commit (`n == 1`, `slots = 4`) | Flat Over-Commit (`n == 1`, `slots = 8`) | Flat Over-Commit (`n == 1`, `slots = 16`) | Flat Over-Commit (`n == 1`, `slots = 32`) |
+| `Qwen4-35B-A3B` Config (`1` active `1K`-tok request in slot `S - 1`) | Live Useful / Per-Slot Commit (Active → Released) | Flat `n == 1` Commit (`slots = 4`) | Flat `n == 1` Commit (`slots = 8`) | Flat `n == 1` Commit (`slots = 16`) | Flat `n == 1` Commit (`slots = 32`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **TP2 + MTP (`12 KiB/tok/rank`, `ctx = 32K`)** | `44 MiB/rank` | **`1.13 GiB/rank`** (`26×`) | **`2.63 GiB/rank`** (`61×`) | **`5.63 GiB/rank`** (`131×`) | **`11.63 GiB/rank`** (`270×`!) |
-| **TP2 + MTP (`12 KiB/tok/rank`, `ctx = 64K`)** | `44 MiB/rank` | **`2.25 GiB/rank`** (`52×`) | **`5.25 GiB/rank`** (`122×`) | **`11.25 GiB/rank`** (`262×`) | **`23.25 GiB/rank`** (OOM!) |
-| **TP2 + MTP (`12 KiB/tok/rank`, `ctx = 128K`)** | `44 MiB/rank` | **`4.50 GiB/rank`** (`105×`) | **`10.50 GiB/rank`** (`244×`) | **`22.50 GiB/rank`** (OOM!) | **`46.50 GiB/rank`** (OOM!) |
-| **1× B70 Unaligned Stride (`22 KiB/tok`, `ctx = 128K`)** | `44 MiB` | **`8.25 GiB`** (`192×`) | **`19.25 GiB`** (OOM!) | **`41.25 GiB`** (OOM!) | **`85.25 GiB`** (OOM!) |
+| **TP2 + MTP (`512 B×10 + 1024 B×1`, `slot_ctx = 32,768` via `B70_WIDE_SLOT_CTX`)** | `12 MiB` / `44 MiB` → **`0 MiB`** | **`1,196 MiB`** (`1.16797 GiB`) | **`2,732 MiB`** (`2.66797 GiB`) | **`5,804 MiB`** (`5.66797 GiB`) | **`11,948 MiB`** (`11.66797 GiB`) |
+| **TP2 + MTP (`slot_ctx = 65,536` via `B70_WIDE_SLOT_CTX`)** | `12 MiB` / `44 MiB` → **`0 MiB`** | **`2,348 MiB`** (`2.29297 GiB`) | **`5,420 MiB`** (`5.29297 GiB`) | **`11,564 MiB`** (`11.29297 GiB`) | **`23,852 MiB`** (`23.29297 GiB`) |
+| **TP2 + MTP (`slot_ctx = 131,072` via `B70_WIDE_SLOT_CTX`)** | `12 MiB` / `44 MiB` → **`0 MiB`** | **`4,652 MiB`** (`4.54297 GiB`) | **`10,796 MiB`** (`10.54297 GiB`) | **`23,084 MiB`** (`22.54297 GiB`) | **`47,660 MiB`** (`46.54297 GiB`) |
+| **1× B70 Unaligned `slot_ctx = 131,071` (`1024 B×11`, Trigger B counterfactual)** | `22 MiB` / `44 MiB` → **`0 MiB`** | **`8,492 MiB`** (`8.29297 GiB`) | **`19,756 MiB`** (`19.29297 GiB`) | **`42,284 MiB`** (`41.29297 GiB`) | **`87,340 MiB`** (`85.29297 GiB`) |
 
 ---
 
-## 3. Exact Minimal Fix Plan (Stage 2)
+## 3. Deliverable & Stage 2 Integration Plan
 
-1. **Group VMM Pools by `row_bytes` (eliminates Trigger A `!same_width` completely):**
-   - Replace single `std::unique_ptr<VmmKvPool> vmm_kv` with `std::map<size_t, VmmGroup>` (identical to `../arcane/src/models/gemma4_graph.hpp` L2800!). On TP2 + MTP, the `10` trunk layers (`row = 512 B`) and `1` MTP layer (`row = 1024 B`) each form their own `same_width == true` per-slot VMM group — restoring independent per-slot `ensure_committed` and `release_slot` on every TP2+MTP run!
-2. **Page-Align Per-Slot Virtual Stride (`slot_stride_rows`, eliminates Trigger B completely):**
-   - Compute `slot_va_bytes = align_up(slot_ctx * row, page_size)` and expose `slot_stride_rows = slot_va_bytes / row` (exact integer since `page_size = 2 MiB` is divisible by every power-of-two `row ∈ {256, 512, 1024, 2048}`). Pass `slot_stride_rows` instead of `slot_ctx` to wide K/V slot indexing kernels so `vmm_slots_per_buffer == wide_slots` holds unconditionally for every `slot_ctx`!
-3. **Optional follow-up (`#244` pattern):** Move `k_sc`/`v_sc` Q8 scale planes into a companion `VmmGroup` for `--kv q8_0`.
-
-- **Stage 1 Verdict:** **`STAGE 1 GO`** — Real `1.13–46.5 GiB/rank` over-commit confirmed live on `main` for every `TP2 + MTP` wide Qwen4 run and any non-2MiB-aligned `slot_ctx`, with a clean ~40-LOC Stage 2 fix (`std::map<size_t, VmmGroup>` + `slot_stride_rows`).
+- **Policy & Oracle Header (default-OFF):** `../arcane/include/runtime/qwen4_paged_kv_slot_policy.hpp` (`B70_QWEN4_VMM_PER_WIDTH_GROUPS=0` default-OFF):
+  - Groups layers by exact `row_bytes` (`512 B × 10` trunk + `1024 B × 1` MTP on TP2+MTP) and computes page-aligned `slot_stride_rows = align_up(slot_ctx * row_bytes, 2 MiB) / row_bytes` (padding `slot_ctx = 131,071 → 131,072` rows = exact `128 MiB` VA stride).
+  - Enforces strict VA `(group_idx, slot, page_idx)` exclusivity, immutable callbacks, private per-transaction 0-alloc quarantine nodes, RAII `SlotReadLease`, monotonic ABA `SlotToken`, and strict `pending_failed_free_vram_bytes` budget charging.
+- **CPU Sanitizer Test:** `../arcane/tests/test_qwen4_paged_kv_slot_219_cpu.cpp` verifies exact `1,196 MiB` / `47,660 MiB` / `19,756 MiB` flat over-commit math vs `44 MiB` per-slot commit (`0 MiB` after release), cross-group partial-alloc rollback + VA exclusivity retry-refuse-then-drain-then-succeed, unaligned `slot_ctx = 131,071`, and 4-thread TSan stress; registered in `../.github/workflows/repository-hygiene.yml`.
+- **Stage 2 Wiring:** Replace single `vmm_kv` in `qwen4_graph.hpp` with `std::map<size_t, VmmGroup>` + `slot_stride_rows` behind `B70_QWEN4_VMM_PER_WIDTH_GROUPS=1`.
+- **Stage 1 Verdict:** **`STAGE 1 GO`**.
