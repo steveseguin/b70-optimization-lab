@@ -572,6 +572,19 @@ _MUSE_MULTISLOT_POLICY_CAP = 16            # Hard policy ceiling for Muse Glimme
 # Observed worker capability markers embedded in b70_engine usage/error strings:
 # Wave-2AN embeds "2..8"; Wave-P1A embeds "2..16".
 _MUSE_MULTISLOT_MARKERS = {b"--slots 2..8 and no --draft": 8, b"--slots 2..16 and no --draft": 16}
+# Exact strings compiled ONLY under #ifdef B70_XE_LPG in arcane/tools/b70_engine.cpp.
+# Universal Xe2 B70 binaries unconditionally contain unrelated env/device strings such as
+# "B70_XE_LPG_FULL_TILES", "B70_XE_LPG_Q8_R4", and "Xe-LPG" (#745), so never match bare xe-lpg/xe_lpg.
+_XE_LPG_WORKER_MARKERS = (
+    b"Arcane Xe-LPG SIMD worker",
+    b"muse-glimmer (text; --slots 1)",
+    b"Xe-LPG worker does not support",
+    b"Xe-LPG does not support --dflash or MTP",
+    b"Xe-LPG gemma4 runs one sequence",
+    b"B70_MUSE_GLOBAL_KV_FP4=1 is not available on Xe-LPG",
+    b"No MoE, MTP or --dflash directories on Xe-LPG.",
+    b"No MoE GGUFs and no speculative drafters (--draft, --dflash, --mtp, --spec) on Xe-LPG.",
+)
 _MUSE_SERVER_SLOTS_MSG_RE = re.compile(r"--slots\s+2\.\.(\d+)")
 
 
@@ -749,13 +762,12 @@ def _muse_worker_capability(engine_bin: Path, worker_root: Path | None) -> _Muse
                 tail = b""
                 while chunk := fh.read(1024 * 1024):
                     data = tail + chunk
-                    low = data.lower()
-                    if b"xe-lpg" in low or b"xe_lpg" in low:
+                    if any(marker in data for marker in _XE_LPG_WORKER_MARKERS):
                         return _MuseWorkerCapability(effective_cap=0, xe_lpg=True)
                     for marker, slots in _MUSE_MULTISLOT_MARKERS.items():
                         if marker in data:
                             observed_markers.add(slots)
-                    tail = data[-64:]
+                    tail = data[-128:]
     except OSError as exc:
         return _MuseWorkerCapability(effective_cap=0, error=f"cannot inspect worker binary {engine_bin}: {exc}")
 
@@ -956,6 +968,25 @@ def _muse_server_capability(server_py: Path, server_root: Path | None) -> _MuseS
     )
 
 
+def _resolve_server_root_for_binary(engine_bin: Path, fallback: Path) -> Path:
+    """Locate the matching Arcane bundle/checkout root containing serve/universal_server.py for a direct binary path."""
+    resolved = engine_bin.resolve()
+    candidates: list[Path] = []
+    for cand in (
+        engine_bin.parent.parent,
+        engine_bin.parent.parent.parent,
+        resolved.parent.parent,
+        resolved.parent.parent.parent,
+        Path(__file__).resolve().parents[2] / "arcane",
+    ):
+        if cand not in candidates:
+            candidates.append(cand)
+    for cand in candidates:
+        if (cand / "serve" / "universal_server.py").is_file():
+            return cand
+    return fallback
+
+
 def _muse_multislot_pair_capabilities(
     engine_root: Path | None,
 ) -> tuple[_MuseWorkerCapability, _MuseServerCapability, Path | None, Path | None]:
@@ -963,12 +994,19 @@ def _muse_multislot_pair_capabilities(
     if engine_root is None:
         return _MuseWorkerCapability(effective_cap=0), _MuseServerCapability(effective_cap=0), None, None
     engine_root = Path(engine_root)
-    engine_bin = universal_engine_binary(engine_root)
-    worker_root = _muse_worker_root(engine_root, engine_bin)
-    server_py = engine_root / "serve" / "universal_server.py"
+    if engine_root.is_file():
+        # Callers may pass an explicit worker binary path (e.g. arcane/build/b70_engine) directly.
+        engine_bin = engine_root.expanduser().absolute()
+        worker_root = engine_bin.parent.parent if engine_bin.parent.name in ("bin", "build") else engine_bin.parent
+        server_root = _resolve_server_root_for_binary(engine_bin, worker_root)
+    else:
+        engine_bin = universal_engine_binary(engine_root)
+        worker_root = _muse_worker_root(engine_root, engine_bin)
+        server_root = engine_root
+    server_py = server_root / "serve" / "universal_server.py"
     return (
         _muse_worker_capability(engine_bin, worker_root),
-        _muse_server_capability(server_py, engine_root),
+        _muse_server_capability(server_py, server_root),
         engine_bin,
         server_py,
     )

@@ -6319,6 +6319,139 @@ class TestMuseMultislotPlannerWave70B(unittest.TestCase):
                 self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
             dl_mock.assert_not_called()
 
+    def test_745_universal_binary_with_unrelated_xe_lpg_strings_and_explicit_engine_over_old_bundle(self):
+        """#745: unrelated Xe-LPG env/arch strings in a universal B70 binary must not trigger false Xe-LPG refusal."""
+        # Realistic universal B70 binary: includes unconditional kernel_plan_config.hpp / device.hpp /
+        # dsv41_ep.hpp strings alongside the real Wave-P1A Muse 2..16 marker.
+        realistic_universal_elf = (
+            b"\x7fELF Single-Binary Unified Xe2 SYCL/ESIMD GGUF Engine\n"
+            b"Architectures: muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..16 no --draft)\n"
+            b"B70_XE_LPG_FULL_TILES\x00B70_XE_LPG_Q8_R4\x00"
+            b"Xe-LPG\x00EP6 MXFP8 combine unavailable on Xe-LPG\x00"
+            b"ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1, or one card with --slots 2..16 and no --draft\n"
+            b"Usage: --lookup --prompt-lookup\x00"
+        )
+        # 1. Real source-checkout layout (checkout/arcane/build/b70_engine + checkout/arcane/serve/universal_server.py)
+        #    while an older pre-multislot bundle is present in BOTH B70_UNIVERSAL_ENGINE_DIR and B70_HOME/engines/.
+        old_bundle = self._bundle(
+            self.LEGACY_ELF, server_text=self.SERVER_STUB_1, bundle_dir=self.tmp / "engines" / "arcane-v2.9-universal"
+        )
+        checkout = self.tmp / "checkout" / "arcane"
+        (checkout / "build").mkdir(parents=True, exist_ok=True)
+        (checkout / "serve").mkdir(parents=True, exist_ok=True)
+        exe_name = "b70_engine.exe" if downloader.WINDOWS else "b70_engine"
+        src_bin = checkout / "build" / exe_name
+        src_bin.write_bytes(realistic_universal_elf)
+        src_bin.chmod(0o755)
+        checkout_server = (
+            self.SERVER_STUB_16
+            + 'ap.add_argument("--tool-dialect", choices=["auto", "generic_json", "muse_atem", "deepseek_dsml"])\n'
+        )
+        (checkout / "serve" / "universal_server.py").write_text(checkout_server, encoding="utf-8")
+
+        # Passing the direct binary path (arcane/build/b70_engine) to _muse_multislot_pair_capabilities also resolves
+        # the matching sibling serve/universal_server.py without requiring engine_root to be pre-stripped.
+        w_direct, s_direct, bin_direct, srv_direct = planner._muse_multislot_pair_capabilities(src_bin)
+        self.assertFalse(w_direct.xe_lpg)
+        self.assertEqual(w_direct.effective_cap, 16)
+        self.assertEqual(s_direct.effective_cap, 16)
+        self.assertEqual(bin_direct, src_bin.absolute())
+        self.assertEqual(srv_direct, checkout / "serve" / "universal_server.py")
+
+        env = {
+            "B70_HOME": str(self.tmp),
+            "B70_UNIVERSAL_ENGINE_DIR": str(old_bundle),
+            "B70_UNIVERSAL_ENGINE_BIN": str(src_bin),
+        }
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(downloader.find_installed_universal_engine(), checkout)
+            plan8 = planner.build_launch_plan(
+                self.entry,
+                planner.LaunchOptions(slots=8, use_vision=False, tool_dialect="muse_atem"),
+                free_cards=[4],
+            )
+            self.assertEqual(self._arg(plan8.command, "--slots"), "8")
+            self.assertEqual(self._arg(plan8.command, "--card"), "4")
+            self.assertEqual(self._arg(plan8.command, "--tool-dialect"), "muse_atem")
+            self.assertEqual(Path(plan8.command[1]), checkout / "serve" / "universal_server.py")
+            self.assertEqual(Path(self._arg(plan8.command, "--engine-bin")), src_bin)
+
+            plan16 = planner.build_launch_plan(
+                self.entry, planner.LaunchOptions(slots=16, use_vision=False), free_cards=[4]
+            )
+            self.assertEqual(self._arg(plan16.command, "--slots"), "16")
+
+            # Strict fail-closed exclusions stay enforced on the capable source worker.
+            with self.assertRaisesRegex(ValueError, "1\\.\\.16"):
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=17, use_vision=False), free_cards=[4])
+            with self.assertRaisesRegex(ValueError, "1 card per replica"):
+                planner.build_launch_plan(
+                    self.entry, planner.LaunchOptions(gpus=2, slots=8, use_vision=False), free_cards=[0, 1]
+                )
+            with self.assertRaisesRegex(ValueError, "does not support --vision"):
+                planner.build_launch_plan(
+                    self.entry, planner.LaunchOptions(slots=8, use_vision=True), free_cards=[4]
+                )
+
+        # 2. Genuine #ifdef B70_XE_LPG binaries (even when they also embed line-3795's 2..16 error text!)
+        #    MUST still classify as xe_lpg=True and fail closed on --slots > 1.
+        for marker in planner._XE_LPG_WORKER_MARKERS:
+            lpg_checkout = self.tmp / "lpg-sub" / "arcane"
+            lpg_dir = lpg_checkout / "build" / "windows-xe-lpg"
+            lpg_dir.mkdir(parents=True, exist_ok=True)
+            (lpg_checkout / "serve").mkdir(parents=True, exist_ok=True)
+            (lpg_checkout / "serve" / "universal_server.py").write_text(self.SERVER_STUB_16, encoding="utf-8")
+            lpg_bin = lpg_dir / exe_name
+            lpg_bin.write_bytes(
+                b"\x7fELF " + marker + b"\n"
+                b"ERROR: muse-glimmer needs 1, 2 or 4 cards with --slots 1, or one card with --slots 2..16 and no --draft\n"
+            )
+            lpg_bin.chmod(0o755)
+            with self.subTest(xe_lpg_marker=marker), mock.patch.dict(
+                os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(lpg_bin), "B70_UNIVERSAL_ENGINE_DIR": str(old_bundle)}
+            ):
+                self.assertEqual(downloader.find_installed_universal_engine(), lpg_checkout)
+                with self.assertRaises(ValueError) as ctx:
+                    planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=2, use_vision=False), free_cards=[0])
+                self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+        # 3. Inverse/mismatch checks:
+        #    (a) 16-slot source binary paired with an 8-slot server allows 8 and refuses 9..16.
+        mismatch_checkout = self.tmp / "mismatch" / "arcane"
+        (mismatch_checkout / "build").mkdir(parents=True, exist_ok=True)
+        (mismatch_checkout / "serve").mkdir(parents=True, exist_ok=True)
+        mismatch_bin = mismatch_checkout / "build" / exe_name
+        mismatch_bin.write_bytes(realistic_universal_elf)
+        mismatch_bin.chmod(0o755)
+        (mismatch_checkout / "serve" / "universal_server.py").write_text(self.SERVER_STUB_8, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(mismatch_bin)}):
+            self.assertEqual(
+                self._arg(planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=8), free_cards=[0]).command, "--slots"),
+                "8",
+            )
+            with self.assertRaisesRegex(ValueError, "server.*1\\.\\.8.*worker supports 1\\.\\.16"):
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=9), free_cards=[0])
+
+        #    (b) Legacy pre-multislot binary with unrelated B70_XE_LPG_FULL_TILES still fails closed cleanly.
+        legacy_bin = self.tmp / "legacy-only" / "build" / exe_name
+        legacy_bin.parent.mkdir(parents=True, exist_ok=True)
+        legacy_bin.write_bytes(self.LEGACY_ELF + b"\nB70_XE_LPG_FULL_TILES\x00")
+        legacy_bin.chmod(0o755)
+        with mock.patch.dict(os.environ, {"B70_UNIVERSAL_ENGINE_BIN": str(legacy_bin)}):
+            with self.assertRaises(ValueError) as ctx:
+                planner.build_launch_plan(self.entry, planner.LaunchOptions(slots=2), free_cards=[0])
+            self.assertEqual(str(ctx.exception), self.LEGACY_ERR)
+
+        # 4. Chunk-boundary split: Xe-LPG marker straddling the 1 MiB read boundary is still detected.
+        split_bin = self.tmp / "split-chunk" / "build" / exe_name
+        split_bin.parent.mkdir(parents=True, exist_ok=True)
+        long_marker = planner._XE_LPG_WORKER_MARKERS[-1]
+        pad = b"A" * (1024 * 1024 - 12)
+        split_bin.write_bytes(pad + long_marker + b"\n--slots 2..16 and no --draft\n")
+        cap_split = planner._muse_worker_capability(split_bin, split_bin.parent.parent)
+        self.assertTrue(cap_split.xe_lpg)
+        self.assertEqual(cap_split.effective_cap, 0)
+
         # Direct serve path (real repo universal_server.py): validate_muse_args and planner server probe agree on 16.
         repo_server = Path(__file__).resolve().parents[1] / "arcane" / "serve" / "universal_server.py"
         srv_cap = planner._muse_server_capability(repo_server, repo_server.parent.parent)
