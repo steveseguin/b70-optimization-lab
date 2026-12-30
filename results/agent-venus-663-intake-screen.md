@@ -26,7 +26,19 @@ Direct key-by-key GGUF header diff against verified `Qwen4-35B-A3B-UD-Q4_K_XL` (
 | **MTP Layer (`blk.40`)** | `1` hybrid `full_attention` MTP layer (`30` tensors, `0.453 GiB`, `Q4_0` weights + `BF16`/`F32` norms) | **0 diffs** in topology (`qwen4exp.block_count=41`, `nextn_predict_layers=1`) | **100% compatible** (`qwen4_graph.hpp` inline MTP + DFlash-2) |
 | **Vision (`mmproj`)** | `qwen4_moe_vision` / `qwen3vl_merger`, `depth=27`, `hidden=1152`, `heads=16`, `patch=16`, `spatial_merge=2`, `out=2048`, `deepstack=[]`, `image_token_id=248056` | **0 diffs** vs Qwen4 vision config | **100% compatible** with existing Qwen4/Qwen3-VL vision path (`+0.84 GiB` `f16`) |
 | **Quant Types** | **`Q4_K_M`:** `Q4_K` (`15.469 GiB`) + `Q5_K` (`1.719 GiB`) MoE, `Q5_0` PLE (`13.113 GiB`), `Q8_0` attn/GDN/embed/head (`2.752 GiB`), `Q4_0` MTP (`0.449 GiB`). **`IQ4_XS`:** `IQ4_XS` MoE (`15.938 GiB`), `Q4_0` PLE (`10.729 GiB`), `Q8_0` attn/GDN/embed/head (`2.752 GiB`), `Q4_0` MTP (`0.449 GiB`) | `Q4_K_M` matches verified B70 `Q4_K`/`Q5_K`/`Q8_0` DPAS fast paths; `IQ4_XS` routes MoE through `xe2_iquant_gguf.hpp` (`gate_typed<GGML_IQ4_XS>` / `down_typed<GGML_IQ4_XS>`) | **Both supported** in `qwen4_graph.hpp:5442` & `xe2_iquant_gguf.hpp`; **`Q4_K_M` preferred** for first B70 qualification (native K-quant XMX path) |
-| **Tokenizer & Tool Template** | `Qwen4Tokenizer` (`gpt2`/`qwen4` pre-tokenizer, `eos_token_id=248046` `<|im_end|>`, `<tool_call><function=...><parameter=...></function></tool_call>`) | **2 template diffs (`27` diff lines):** (1) default `reasoning_effort` raised `'high' -> 'xhigh'`; (2) `<|im_start|>assistant\n<think>` moved before `{%- generation -%}` (closing `</think>` when `effort == 'off'`). Tool tags identical | **Compatible** with `universal_server.py` `chatml_qwen` tool parser; **note:** GGUF embeds `tokenizer.chat_template` while HF repo ships `encoding_qwen4.py` (no `chat_template` in `tokenizer_config.json`) — verify `<think>` open-tag handling with `effort='xhigh'` during Stage 2 smoke! |
+| **Tokenizer & Tool Template** | `Qwen4Tokenizer` (`gpt2`/`qwen4` pre-tokenizer, `eos_token_id=248046` `<|im_end|>`, `<tool_call><function=...><parameter=...></function></tool_call>`) | **2 template diffs (`27` diff lines):** (1) publisher GGUF template raises default `reasoning_effort` `'high' -> 'xhigh'`; (2) `<|im_start|>assistant\n<think>` moved before `{%- generation -%}` (closing `</think>` when `effort == 'off'`). Tool tags identical | **Compatible** with `universal_server.py` `chatml_qwen` tool parser; **important chat-default mismatch (see §2.1 below):** `universal_server.py` formats `qwen4exp` via `_resolve_reasoning_effort` (`L3247-3283`) + `format_chat_segments` (`L14165-14171`), NOT the embedded GGUF template, so unset `reasoning_effort` resolves to `'off'` and `enable_thinking=true` resolves to `'high'` (not `'xhigh'`). |
+
+### 2.1 Concrete `universal_server.py` `qwen4exp` Chat-Default Mismatch (`L3247-3283` & `L14165-14171`)
+
+Audited directly against [`arcane/serve/universal_server.py`](../arcane/serve/universal_server.py):
+- In the chat formatter dispatch (`L14165-14171`), `eng.arch == "qwen4exp"` does **not** execute the embedded GGUF `tokenizer.chat_template`; it routes through `effort = "off" if json_cmd is not None else _resolve_reasoning_effort(req)` and `format_chat_segments(...)`.
+- In `_resolve_reasoning_effort(req)` (`L3247-3283`):
+  - **Unspecified `reasoning_effort` and `enable_thinking`:** resolves to **`"off"`** (never silently raised).
+  - **`enable_thinking=true` without an explicit `reasoning_effort`:** resolves to **`"high"`** (NOT Agent-Venus's publisher default **`"xhigh"`**).
+  - **Constrained / JSON grammar mode (`json_cmd is not None`):** forces **`"off"`** (`L14166`).
+- **Required operational rules for Stage 2 & future changes:**
+  1. Matched Stage 2 Agent-Venus benchmarks **must** pass explicit `reasoning_effort="xhigh"` (e.g., via `chat_template_kwargs` or `reasoning.effort`) when comparing against publisher defaults.
+  2. Any future per-model default override for Agent-Venus in `universal_server.py` **must** preserve base `Qwen4` (`"off"` default when unspecified) **and** preserve grammar-mode forced `"off"`.
 
 ## 3. Exact GGUF Tensor Breakdown (GPU-Resident vs External/Host PLE)
 
@@ -46,7 +58,10 @@ Parsed directly from the pinned `912`-tensor GGUF headers:
 | **GPU-Resident Weights (External/Host PLE)** | **20.525 GiB** | 61.02% | **19.275 GiB** | 64.24% | `1× B70` static weight footprint |
 | **GPU-Resident Weights / Card (`TP=2`)** | **10.664 GiB/card** | — | **10.039 GiB/card** | — | `0.803 GiB` replicated + half of sharded weights |
 
-## 4. Exact Runtime VRAM & `--ple-vram` Placement Math (`32K` & `128K` on `1× B70` vs `2× B70 TP=2`)
+## 4. Static Runtime VRAM & `--ple-vram` Placement Estimate (`32K` & `128K` on `1× B70` vs `2× B70 TP=2`)
+
+> [!IMPORTANT]
+> **Static planning estimate only.** At runtime on Linux B70, `ple_vram_init` in `arcane/src/models/qwen4_graph.hpp` (`L11397-11520`) does **not** use this static table — it queries live `free_vram` after model/KV/workspace allocation and subtracts `B70_MEM_RESERVE_MB` (`512 MiB`), `B70_PLE_VRAM_MARGIN_MB` (`512 MiB`), and live PLE gather scratch before selecting how many heads fit. Actual `partial` head counts on a live host will reflect real driver/allocator overhead and live free VRAM.
 
 Audited from `qwen4_graph.hpp` (`finish_init_runtime_buffers` `L4587-4780`, `ple_vram_init` `L11397-11520`):
 - **FP16 KV cache (`10` trunk QSA + `1` MTP = `11` full-attn layers, `n_kv_heads = 2`, `head_dim = 256` -> `2.0 KiB/tok/layer` = `22.0 KiB/tok`):**
@@ -56,10 +71,10 @@ Audited from `qwen4_graph.hpp` (`finish_init_runtime_buffers` `L4587-4780`, `ple
   - `32K`: **`0.021 GiB`** (`22.0 MiB`) · `128K`: **`0.086 GiB`** (`88.0 MiB`).
 - **GDN Recurrent State (`30` layers; `conv` `[8192×3]` FP32 = `2.81 MiB`/slab + `ssm` `[32×128×128]` = `30.0 MiB`/slab FP16 default / `60.0 MiB`/slab FP32):**
   - `2` slabs (MTP / DC-GDN): **`0.064 GiB`** (`65.6 MiB`) FP16 default (`0.123 GiB` FP32); halves per card on `TP=2`.
-- **Workspace + Driver/Allocator Overhead + Guardrails:**
-  - Activation/prefill/logits/MoE scratch (`~1.0–1.5 GiB` per card, budgeted conservatively as **`1.50 GiB`** below) plus `qwen4_graph.hpp:11417-11418` `--ple-vram` guardrails (`B70_MEM_RESERVE_MB = 512 MiB` + `B70_PLE_VRAM_MARGIN_MB = 512 MiB` = **`1.00 GiB`** kept free).
+- **Workspace + Driver/Allocator Overhead + Guardrails (static budget):**
+  - Activation/prefill/logits/MoE scratch (`~1.0–1.5 GiB` per card, budgeted conservatively as **`1.50 GiB`** below) plus `qwen4_graph.hpp:11417-11418` `--ple-vram` guardrails (`B70_MEM_RESERVE_MB = 512 MiB` + `B70_PLE_VRAM_MARGIN_MB = 512 MiB` = **`1.00 GiB`** kept free, plus live gather scratch).
 
-| Configuration (`32.00 GiB` B70/card) | GPU Weights / Card | FP16 KV + IdxK + GDN | Scratch Est. | Total VRAM (NVMe/Host PLE) | Free VRAM / Card | `--ple-vram` Planner Verdict (`L11442`) |
+| Configuration (`32.00 GiB` B70/card, Static Est.) | GPU Weights / Card | FP16 KV + IdxK + GDN | Scratch Est. | Static Total VRAM (NVMe/Host PLE) | Static Free VRAM / Card | Static `--ple-vram` Estimate (`L11442`, live uses `free_vram - reserve - margin - gather`) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | **`1× B70` · `Q4_K_M` · `32K`** | 20.53 GiB | 0.77 GiB | 1.50 GiB | **22.80 GiB** | **~9.20 GiB** | **FITS** with NVMe/host PLE; `--ple-vram=full` (`13.11 GiB`) **NO-GO**; `partial` fits `~10/16` heads (`~8.2 GiB` usable) |
 | **`1× B70` · `Q4_K_M` · `128K`** | 20.53 GiB | 2.90 GiB | 1.50 GiB | **24.93 GiB** | **~7.07 GiB** | **FITS** with NVMe/host PLE; `--ple-vram=full` **NO-GO**; `partial` fits `~7/16` heads (`~6.0 GiB` usable) |
@@ -79,5 +94,5 @@ Audited from `qwen4_graph.hpp` (`finish_init_runtime_buffers` `L4587-4780`, `ple
 - **Secondary candidate:** `bartowski/Agent-Venus-35BA3B-GGUF @ c851f850` **`Agent-Venus-35BA3B-IQ4_XS.gguf` (`32.23 GB`)** — `1.25 GiB` lighter in GPU weights and `2.38 GiB` lighter in PLE (`Q4_0`), allowing `~14/16` PLE heads via `B70_PLE_VRAM=partial` on `1× B70` at `32K`, at the trade-off of routing MoE through `xe2_iquant_gguf.hpp` instead of K-quant DPAS.
 - **Stage 2 verification checklist (once a B70 host pulls weights):**
   1. Confirm clean load, greedy coherence, MTP acceptance, and `0` GPU faults on `1× B70` (NVMe/host PLE + `partial` PLE) and `2× B70 TP=2` (`--ple-vram=full`).
-  2. Verify `universal_server.py` tool-call parsing and `<think>` open-tag handling under Agent-Venus's `reasoning_effort='xhigh'` GGUF chat template (both thinking-enabled and `effort='off'`).
+  2. Verify `universal_server.py` tool-call parsing and `<think>` open-tag handling under explicit `reasoning_effort="xhigh"` (required because `qwen4exp` defaults to `"off"` when unspecified and `"high"` for bare `enable_thinking=true`; see §2.1) as well as `effort="off"` and constrained grammar mode.
   3. Optionally verify `mmproj-Agent-Venus-35BA3B-f16.gguf` GUI/screenshot image input on `1× B70`.

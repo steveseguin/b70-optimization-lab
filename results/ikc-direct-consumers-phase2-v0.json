@@ -28,7 +28,7 @@
     "family_root_rule": "Own model files match '<family>_' or '<family>.' prefixes in the model source dir plus documented model-local extra prefixes, plus family-specific tool entry files (arcane_<family>.cpp or <family>_*.cpp). Shared multi-family engine drivers and shared model factory files are never attributed to all families, so shared-driver call sites do not inflate direct_symbol_families.",
     "family_root_file_counts": {
       "qwen4": 34,
-      "muse_glimmer": 26,
+      "muse_glimmer": 27,
       "deepseek41": 32,
       "inkling2": 11,
       "gemma4": 10,

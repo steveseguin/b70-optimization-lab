@@ -396,9 +396,25 @@ void test_uneven_xe2_tp2_planning_and_vram_infeasibility() {
         //   = 3 * 398,721,024 + 2 * 24,920,064 = 1,246,003,200 B!
         CHECK(plan.ranks[0].attn_weight_bytes == 1246003200ull);
         CHECK(plan.ranks[1].attn_weight_bytes == 1246003200ull);
-        // Exact KV cache bytes per rank (1 KV head): 13 * 32768 * 512 + 39 * 8192 * 512 = 381,681,664 B!
+        // Exact KV cache bytes per rank (1 KV head):
+        //   Physical VRAM allocation (mirrored SWA ring): 13 * 32768 * 512 + 39 * 8192 * 512 = 381,681,664 B!
+        //   Live scanned read horizon (logical SWA W=2048): 13 * 32768 * 512 + 39 * 2048 * 512 = 258,998,272 B!
+        //   Difference = 39 * (8192 - 2048) * 512 B = 122,683,392 B (117 MiB/rank unscanned mirror/padding).
         CHECK(plan.ranks[0].kv_cache_bytes == 381681664ull);
         CHECK(plan.ranks[1].kv_cache_bytes == 381681664ull);
+        CHECK(plan.ranks[0].kv_read_bytes == 258998272ull);
+        CHECK(plan.ranks[1].kv_read_bytes == 258998272ull);
+        CHECK(plan.ranks[0].kv_cache_bytes - plan.ranks[0].kv_read_bytes == 122683392ull);
+        // Verify est_compute_read_ms scans kv_read_bytes (NOT kv_cache_bytes)!
+        const double expected_r0_compute_ms =
+            static_cast<double>(plan.ranks[0].attn_weight_bytes + plan.ranks[0].ffn_weight_bytes +
+                                plan.ranks[0].kv_read_bytes + plan.ranks[0].lm_head_read_bytes) /
+            (b70.vram_bandwidth_gbps * 1.0e6);
+        CHECK(std::abs(plan.ranks[0].est_compute_read_ms - expected_r0_compute_ms) < 1e-12);
+        CHECK(plan.ranks[0].est_compute_read_ms <
+              static_cast<double>(plan.ranks[0].attn_weight_bytes + plan.ranks[0].ffn_weight_bytes +
+                                  plan.ranks[0].kv_cache_bytes + plan.ranks[0].lm_head_read_bytes) /
+                  (b70.vram_bandwidth_gbps * 1.0e6) - 0.20);
         // Exact asymmetric LM-head (head_split=true): full on rank0, half on rank1.
         CHECK(plan.ranks[0].lm_head_weight_bytes == 756467712ull);
         CHECK(plan.ranks[1].lm_head_weight_bytes == 378233856ull);
@@ -448,10 +464,13 @@ void test_uneven_xe2_tp2_planning_and_vram_infeasibility() {
         CHECK(auto_plan.bottleneck_decode_ms < sym_plan.bottleneck_decode_ms);
     }
 
-    // 7. #655 Faster-card-alone comparison:
+    // 7. #655 Faster-card-alone comparison & >10% credible speedup gate:
     //    (a) When single B70 fits AND slow partner + collective overhead makes TP2 slower than B70 alone,
     //        plan is feasible (Ok) yet recommend_asym_tp2 MUST be false!
-    //    (b) When single B70 does NOT fit (Qwen 32B Q8_0 on B70 + B580), recommend_asym_tp2 MUST be true!
+    //    (b) Marginal ~1.01x speedup (e.g. Muse 30B Q4_K on B70 + B50 with custom collective=0.2105 ms/layer)
+    //        when faster_card_alone_fits==true MUST set recommend_asym_tp2=false (<= 1.10x gate)!
+    //    (c) Default collective=0.04 ms/layer on B70 + B50 exceeds 1.10x -> recommend_asym_tp2=true!
+    //    (d) When single B70 does NOT fit (Qwen 32B Q8_0 on B70 + B580), recommend_asym_tp2 MUST be true!
     {
         auto muse_slow_comm = b70::make_muse_glimmer_30b_spec(32768, false, false);
         muse_slow_comm.collective_latency_ms_per_layer = 0.25; // 13.0 ms host collective overhead
@@ -461,7 +480,27 @@ void test_uneven_xe2_tp2_planning_and_vram_infeasibility() {
         CHECK(no_rec.faster_card_alone_fits);
         CHECK(no_rec.faster_card_alone_rank == 0u);
         CHECK(no_rec.bottleneck_decode_ms >= no_rec.faster_card_alone_decode_ms);
+        CHECK(no_rec.speedup_vs_faster_card_alone <= 1.0);
         CHECK(!no_rec.recommend_asym_tp2);
+
+        // Marginal 1.01x gain (strictly faster than alone, yet <= 1.10x credible threshold) -> MUST NOT recommend!
+        auto muse_marginal = b70::make_muse_glimmer_30b_spec(32768, false, false);
+        muse_marginal.collective_latency_ms_per_layer = 0.2105;
+        const auto marginal = b70::plan_asym_tp2(b70, b50, muse_marginal);
+        CHECK(marginal.status == b70::AsymTp2Status::Ok);
+        CHECK(marginal.faster_card_alone_fits);
+        CHECK(marginal.bottleneck_decode_ms < marginal.faster_card_alone_decode_ms);
+        CHECK(marginal.speedup_vs_faster_card_alone > 1.00 &&
+              marginal.speedup_vs_faster_card_alone <= b70::kAsymTp2MinCredibleSpeedup);
+        CHECK(!marginal.recommend_asym_tp2);
+
+        // Credible >1.10x gain (default 0.04 ms/layer on B70 + B50) -> MUST recommend!
+        const auto muse_default = b70::make_muse_glimmer_30b_spec(32768, false, false);
+        const auto cred = b70::plan_asym_tp2(b70, b50, muse_default);
+        CHECK(cred.status == b70::AsymTp2Status::Ok);
+        CHECK(cred.faster_card_alone_fits);
+        CHECK(cred.speedup_vs_faster_card_alone > b70::kAsymTp2MinCredibleSpeedup);
+        CHECK(cred.recommend_asym_tp2);
 
         const auto qwen_q8 = b70::make_qwen_32b_spec(32768, /*q8_kv=*/true, /*q8_weights=*/true);
         const auto yes_rec_cap = b70::plan_asym_tp2(b70, b580, qwen_q8);

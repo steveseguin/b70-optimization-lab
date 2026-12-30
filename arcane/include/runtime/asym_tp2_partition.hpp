@@ -17,7 +17,10 @@
 //   4. Exact per-rank VRAM feasibility check grounded in muse_glimmer_graph.hpp:
 //      - Includes `attn_gate` (`has_attn_gate=true` on Muse: Q + attn_gate + O + K + V).
 //      - Exact mirrored SWA KV ring (`ring_rows = 2 * next_pow2(swa_window + 256)`, e.g. 8192
-//        rows for W=2048 -> 312 MiB aggregate / 156 MiB/rank TP2 FP16).
+//        rows for W=2048 -> 312 MiB aggregate / 156 MiB/rank TP2 FP16) for physical VRAM
+//        capacity (`kv_cache_bytes`), while `est_decode_read_ms` scans only the live logical
+//        SWA window (`min(swa_window, ctx_tokens)` rows -> `kv_read_bytes`, excluding unscanned
+//        mirror/padding rows such as 39*(8192-2048)*512 B = 117 MiB/rank on Muse FP16).
 //      - Exact asymmetric LM-head (full `output` on rank 0; half `output` on rank 1 when
 //        `head_split=true`, 0 otherwise), embeddings (`token_embd` unless `host_embed=true`),
 //        FP32 norms, packed-weight ratio, draft/vision allocations, and per-rank scratch.
@@ -26,7 +29,8 @@
 //      - Includes LM-head reads and calibrated TP2 AllReduce collective latency in step time.
 //      - Evaluates the faster single card alone (`faster_card_alone_fits`, `faster_card_alone_decode_ms`)
 //        and sets `recommend_asym_tp2 = true` ONLY if feasible AND either single-card does not fit
-//        OR asymmetric TP2 is strictly faster than running on the faster card alone.
+//        OR predicted gain exceeds the >10% credible speedup threshold
+//        (`faster_card_alone_decode_ms / bottleneck_decode_ms > 1.10`).
 //   6. Symmetric / explicit ratio override (`override_rank0_pct` in [10, 90]) locks BOTH
 //      FFN columns AND KV head groups to the requested percentage.
 
@@ -304,7 +308,8 @@ struct AsymTp2RankSlice {
 
     uint64_t attn_weight_bytes = 0;
     uint64_t ffn_weight_bytes = 0;
-    uint64_t kv_cache_bytes = 0;
+    uint64_t kv_cache_bytes = 0;        // Physical VRAM capacity (includes mirrored SWA ring rows)
+    uint64_t kv_read_bytes = 0;         // Live decode scan horizon (global ctx + logical SWA window)
     uint64_t embed_weight_bytes = 0;
     uint64_t lm_head_weight_bytes = 0;
     uint64_t lm_head_read_bytes = 0;
@@ -319,6 +324,10 @@ struct AsymTp2RankSlice {
     double est_decode_read_ms = 0.0;    // est_compute_read_ms + est_comm_ms
 };
 
+// Minimum credible predicted speedup ratio required to recommend asymmetric TP2 for performance
+// when the faster single card already fits the full model on its own (#655).
+inline constexpr double kAsymTp2MinCredibleSpeedup = 1.10;
+
 struct AsymTp2Plan {
     AsymTp2Status status = AsymTp2Status::InvalidGeometry;
     uint32_t ffn_alignment = 0;
@@ -332,7 +341,8 @@ struct AsymTp2Plan {
     bool faster_card_alone_fits = false;
     uint64_t faster_card_alone_vram_bytes = 0;
     double faster_card_alone_decode_ms = 0.0;
-    bool recommend_asym_tp2 = false;    // true iff feasible AND (!faster_card_alone_fits || bottleneck < alone)
+    double speedup_vs_faster_card_alone = 0.0; // faster_card_alone_decode_ms / bottleneck_decode_ms
+    bool recommend_asym_tp2 = false;    // true iff feasible AND (!faster_card_alone_fits || speedup > 1.10)
 };
 
 namespace asym_tp2_detail {
@@ -408,16 +418,28 @@ inline bool compute_rank_slice(const AsymTp2ModelSpec& m,
     if (!checked_mul_u64(b_ffn_layer, m.n_layers, out.ffn_weight_bytes)) return false;
 
     // Exact KV cache bytes:
-    //   Global layers: ctx_tokens rows.
-    //   SWA layers: mirrored ring rows = 2 * next_pow2(swa_window + 256) (gemma4_swa_kv_ring.hpp L45-53).
+    //   Physical VRAM capacity (`kv_cache_bytes`):
+    //     Global layers: ctx_tokens rows.
+    //     SWA layers: mirrored ring rows = 2 * next_pow2(swa_window + 256) (gemma4_swa_kv_ring.hpp L45-53).
+    //   Live decode read horizon (`kv_read_bytes`):
+    //     Global layers: ctx_tokens rows.
+    //     SWA layers: min(swa_window, ctx_tokens) logical window rows (never scanning unscanned mirror/padding!).
     const uint32_t n_swa = m.n_layers - m.n_global_layers;
-    const uint64_t swa_rows = (n_swa > 0u) ? swa_mirrored_ring_rows(m.swa_window) : 0u;
-    uint64_t global_toks = 0, swa_toks = 0, total_layer_toks = 0, kv_per_head = 0;
+    const uint64_t swa_alloc_rows = (n_swa > 0u) ? swa_mirrored_ring_rows(m.swa_window) : 0u;
+    const uint64_t swa_read_rows =
+        (n_swa > 0u && m.swa_window > 0u) ? static_cast<uint64_t>(std::min(m.swa_window, m.ctx_tokens)) : 0u;
+    uint64_t global_toks = 0, swa_alloc_toks = 0, swa_read_toks = 0;
+    uint64_t total_alloc_toks = 0, total_read_toks = 0;
+    uint64_t kv_alloc_per_head = 0, kv_read_per_head = 0;
     if (!checked_mul_u64(m.n_global_layers, m.ctx_tokens, global_toks)) return false;
-    if (!checked_mul_u64(n_swa, swa_rows, swa_toks)) return false;
-    if (!checked_add_u64(global_toks, swa_toks, total_layer_toks)) return false;
-    if (!checked_mul_u64(total_layer_toks, m.kv_bytes_per_kv_head_tok, kv_per_head)) return false;
-    if (!checked_mul_u64(kv_per_head, kv_n, out.kv_cache_bytes)) return false;
+    if (!checked_mul_u64(n_swa, swa_alloc_rows, swa_alloc_toks)) return false;
+    if (!checked_mul_u64(n_swa, swa_read_rows, swa_read_toks)) return false;
+    if (!checked_add_u64(global_toks, swa_alloc_toks, total_alloc_toks)) return false;
+    if (!checked_add_u64(global_toks, swa_read_toks, total_read_toks)) return false;
+    if (!checked_mul_u64(total_alloc_toks, m.kv_bytes_per_kv_head_tok, kv_alloc_per_head)) return false;
+    if (!checked_mul_u64(total_read_toks, m.kv_bytes_per_kv_head_tok, kv_read_per_head)) return false;
+    if (!checked_mul_u64(kv_alloc_per_head, kv_n, out.kv_cache_bytes)) return false;
+    if (!checked_mul_u64(kv_read_per_head, kv_n, out.kv_read_bytes)) return false;
 
     // Exact embeddings & asymmetric LM-head (muse_glimmer_graph.hpp L2768-2785):
     //   token_embd stays raw (not packed) on GPU unless host_embed == true.
@@ -481,11 +503,11 @@ inline bool compute_rank_slice(const AsymTp2ModelSpec& m,
     out.headroom_bytes = (out.usable_vram_bytes >= sum) ? (out.usable_vram_bytes - sum) : 0u;
 
     // Estimated decode step time (ms):
-    //   compute/memory read = (sharded attn + sharded FFN + KV cache + LM-head read) / (BW_GBps * 1e6)
+    //   compute/memory read = (sharded attn + sharded FFN + live scanned KV horizon + LM-head read) / (BW_GBps * 1e6)
     //   collective latency  = n_layers * collective_latency_ms_per_layer (0 for single-card).
     const double step_read_bytes = static_cast<double>(out.attn_weight_bytes) +
                                    static_cast<double>(out.ffn_weight_bytes) +
-                                   static_cast<double>(out.kv_cache_bytes) +
+                                   static_cast<double>(out.kv_read_bytes) +
                                    static_cast<double>(out.lm_head_read_bytes);
     out.est_compute_read_ms = step_read_bytes / (gpu.vram_bandwidth_gbps * 1.0e6);
     out.est_comm_ms = is_single_card ? 0.0 : (static_cast<double>(m.n_layers) * m.collective_latency_ms_per_layer);
@@ -648,8 +670,12 @@ inline AsymTp2Plan plan_asym_tp2(const GpuRankProfile& rank0,
 
     plan.status = AsymTp2Status::Ok;
     plan.min_shortfall_bytes = 0;
+    plan.speedup_vs_faster_card_alone =
+        (plan.bottleneck_decode_ms > 0.0) ? (plan.faster_card_alone_decode_ms / plan.bottleneck_decode_ms) : 0.0;
+    // Separate capacity-only placement from performance recommendation: when the faster card alone
+    // fits the full model, require >10% credible predicted decode speedup over running on it alone!
     plan.recommend_asym_tp2 = (!plan.faster_card_alone_fits) ||
-                              (plan.bottleneck_decode_ms < plan.faster_card_alone_decode_ms);
+                              (plan.speedup_vs_faster_card_alone > kAsymTp2MinCredibleSpeedup);
     return plan;
 }
 
