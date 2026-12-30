@@ -8,6 +8,9 @@
 #ifndef B70_SHARED_HOST_ONLY
 #include "prof_hook.hpp"
 #include <sycl/sycl.hpp>
+#ifndef B70_XE_LPG
+#include <sycl/ext/intel/esimd.hpp>
+#endif
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <cmath>
 #include <optional>
@@ -332,9 +335,23 @@ struct GqaSplitKMergeKernel {
         const float* ms = part_ms + head_idx * n_splits * 2;
         const float* parts = part_o + head_idx * n_splits * HD;
 
+        bool has_nan = false;
         float g_max = -std::numeric_limits<float>::infinity();
         for (int s = 0; s < n_splits; ++s) {
-            if (ms[s * 2 + 1] > 0.0f) g_max = std::max(g_max, ms[s * 2]);
+            const float sm = ms[s * 2];
+            const float se = ms[s * 2 + 1];
+            if (std::isnan(sm) || std::isnan(se)) { has_nan = true; break; }
+            if (se > 0.0f) g_max = std::max(g_max, sm);
+        }
+        if (has_nan) {
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            float* op = out + head_idx * HD;
+            #pragma unroll
+            for (int c = 0; c < HD / 128; ++c) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) op[c * 128 + lane * 8 + e] = nan;
+            }
+            return;
         }
         float g_sum = 0.0f;
         for (int s = 0; s < n_splits; ++s) {
@@ -366,6 +383,123 @@ struct GqaSplitKMergeKernel {
     }
 };
 
+#ifndef B70_XE_LPG
+// Track 2: ESIMD cooperative 4-head SLM Split-K part kernel for FP16 KV, HD=256, GQA%4==0, n_heads%4==0.
+// 4 ESIMD threads share 1 KV head and cooperatively block-load 4 tokens into 4 KiB SLM per batch
+// (4x fewer global KV loads, 0 spills, 0-ULP M-invariant across M=1..8, fail-closed NaN propagation,
+// bt > 0 underflow guard matching V0). Uses tree reduction (non-Lossless only; rollback: B70_GQA_SPLITK_ESIMD=0).
+struct GqaSplitKPartEsimd256SlmKernel {
+    static constexpr int HD = 256;
+    static constexpr uint32_t kSlmBytes = 4u * 256u * 2u * 2u; // 4096 B
+    static constexpr uint32_t kVOff = 4u * 256u * 2u;          // 2048 B
+
+    const float* Q;
+    const sycl::half* k_f16;
+    const sycl::half* v_f16;
+    float* part_o;
+    float* part_ms;
+    int M, pos0, n_heads, n_kv_heads, gqa_ratio, n_splits, swa_window;
+    float scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        namespace es = sycl::ext::intel::esimd;
+        using hf = sycl::half;
+        es::slm_init<kSlmBytes>();
+        const int wg = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0)); // 0..3
+        const int sp = wg % n_splits;
+        const int tmp = wg / n_splits;
+        const int hg_cnt = n_heads / 4;
+        const int hg = tmp % hg_cnt;
+        const int m = tmp / hg_cnt;
+        const int h = hg * 4 + lid;
+        const int kvh = (hg * 4) / gqa_ratio; // uniform across all 4 threads (gqa_ratio % 4 == 0)
+
+        const int64_t end = static_cast<int64_t>(pos0) + m + 1;
+        const int64_t start = (swa_window > 0 && end > swa_window) ? end - swa_window : 0;
+        const int64_t row_len = end - start;
+        const int row_len_i = row_len > std::numeric_limits<int>::max()
+                            ? std::numeric_limits<int>::max()
+                            : static_cast<int>(row_len);
+        const int row_splits = gqa_splitk_row_splits(row_len_i, n_heads, HD);
+        const int64_t row_block = (row_splits > 0) ? ((row_len + row_splits - 1) / row_splits) : 0;
+        const int64_t k0 = start + static_cast<int64_t>(sp) * row_block;
+        const int64_t k1 = (sp < row_splits) ? std::min(end, k0 + row_block) : k0;
+        const size_t head_idx = static_cast<size_t>(m) * n_heads + h;
+        const size_t part_idx = head_idx * n_splits + sp;
+        float* po = part_o + part_idx * HD;
+
+        // Uniform across entire WG because all 4 threads share m and sp (no divergent barriers).
+        if (k0 >= k1) {
+            part_ms[part_idx * 2] = -1e38f;
+            part_ms[part_idx * 2 + 1] = 0.0f;
+            const es::simd<float, 128> z = 0.0f;
+            es::block_store<float, 128>(po, z);
+            es::block_store<float, 128>(po + 128, z);
+            return;
+        }
+        const float* qp = Q + head_idx * HD;
+        const es::simd<float, 128> q0 = es::block_load<float, 128>(qp);
+        const es::simd<float, 128> q1 = es::block_load<float, 128>(qp + 128);
+        es::simd<float, 128> a0 = 0.0f, a1 = 0.0f;
+        float max_s = -std::numeric_limits<float>::infinity();
+        float sum_e = 0.0f;
+        const size_t kv_dim = static_cast<size_t>(n_kv_heads) * HD;
+        const size_t kvh_off = static_cast<size_t>(kvh) * HD;
+
+        for (int64_t t = k0; t < k1; t += 4) {
+            const int64_t tl = t + lid;
+            if (tl < k1) {
+                const size_t o = static_cast<size_t>(tl) * kv_dim + kvh_off;
+                const uint32_t soff = static_cast<uint32_t>(lid) * 512u;
+                es::slm_block_store<hf, 128>(soff, es::block_load<hf, 128>(k_f16 + o));
+                es::slm_block_store<hf, 128>(soff + 256u, es::block_load<hf, 128>(k_f16 + o + 128));
+                es::slm_block_store<hf, 128>(kVOff + soff, es::block_load<hf, 128>(v_f16 + o));
+                es::slm_block_store<hf, 128>(kVOff + soff + 256u, es::block_load<hf, 128>(v_f16 + o + 128));
+            }
+            es::barrier();
+            const int cnt = static_cast<int>(std::min<int64_t>(4, k1 - t));
+            for (int j = 0; j < cnt; ++j) {
+                const uint32_t soff = static_cast<uint32_t>(j) * 512u;
+                const es::simd<hf, 128> kh0 = es::slm_block_load<hf, 128>(soff);
+                const es::simd<hf, 128> kh1 = es::slm_block_load<hf, 128>(soff + 256u);
+                const es::simd<hf, 128> vh0 = es::slm_block_load<hf, 128>(kVOff + soff);
+                const es::simd<hf, 128> vh1 = es::slm_block_load<hf, 128>(kVOff + soff + 256u);
+                const es::simd<float, 128> prod = q0 * es::simd<float, 128>(kh0) + q1 * es::simd<float, 128>(kh1);
+                const float score = es::reduce<float>(prod, std::plus<>{}) * scale;
+                if (score > max_s) {
+                    const float al = (sum_e > 0.0f) ? es::exp(max_s - score) : 0.0f;
+                    sum_e = sum_e * al + 1.0f;
+                    max_s = score;
+                    a0 = a0 * al + es::simd<float, 128>(vh0);
+                    a1 = a1 * al + es::simd<float, 128>(vh1);
+                } else if (std::isnan(score) || std::isnan(max_s)) {
+                    const float nan = std::numeric_limits<float>::quiet_NaN();
+                    max_s = nan; sum_e = nan; a0 = nan; a1 = nan;
+                } else if (score > -std::numeric_limits<float>::infinity()) {
+                    const float bt = (score == max_s) ? 1.0f : es::exp(score - max_s);
+                    sum_e += bt;
+                    if (bt > 0.0f) {
+                        a0 += es::simd<float, 128>(vh0) * bt;
+                        a1 += es::simd<float, 128>(vh1) * bt;
+                    }
+                }
+            }
+            if (t + 4 < k1) es::barrier();
+        }
+        es::block_store<float, 128>(po, a0);
+        es::block_store<float, 128>(po + 128, a1);
+        part_ms[part_idx * 2] = max_s;
+        part_ms[part_idx * 2 + 1] = sum_e;
+    }
+};
+#endif // B70_XE_LPG
+
 template <bool Q8_KV, int HD>
 inline bool launch_gqa_splitk_hd(
     sycl::queue& q, const float* Q,
@@ -374,7 +508,7 @@ inline bool launch_gqa_splitk_hd(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads,
     float scale, int swa_window, float* split_scratch, size_t split_scratch_floats,
-    ProfEmitFn emit = nullptr) {
+    ProfEmitFn emit = nullptr, bool esimd_hd256 = false) {
     if (!split_scratch || !Q || !out || M <= 0 || pos0 < 0 || pos0 > std::numeric_limits<int>::max() - M ||
         swa_window < 0 || n_heads <= 0 || n_kv_heads <= 0 || n_heads % n_kv_heads != 0 || !q.is_in_order())
         return false;
@@ -434,7 +568,7 @@ inline bool launch_gqa_splitk_hd(
             const size_t offset = size_t(off) * n_heads * HD;
             if (!launch_gqa_splitk_hd<Q8_KV, HD>(
                     q, Q + offset, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc, out + offset,
-                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window, split_scratch, cap, emit))
+                    sub_m, pos0 + off, n_heads, n_kv_heads, scale, swa_window, split_scratch, cap, emit, esimd_hd256))
                 return false;
             off += sub_m;
         }
@@ -447,6 +581,27 @@ inline bool launch_gqa_splitk_hd(
     float* part_ms = split_scratch + part_o_floats;
     const int gqa_ratio = n_heads / n_kv_heads;
 
+#ifndef B70_XE_LPG
+    if constexpr (!Q8_KV && HD == 256) {
+        if (esimd_hd256 && (n_heads % 4 == 0) && (gqa_ratio % 4 == 0) &&
+            k_f16 != nullptr && v_f16 != nullptr &&
+            ((reinterpret_cast<uintptr_t>(k_f16) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(v_f16) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(Q) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(part_o) & 15u) == 0u)) {
+            const sycl::event part_ev = q.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(M) * static_cast<size_t>(n_heads) * static_cast<size_t>(max_splits), 4),
+                GqaSplitKPartEsimd256SlmKernel{Q, k_f16, v_f16, part_o, part_ms,
+                    M, pos0, n_heads, n_kv_heads, gqa_ratio, max_splits, swa_window, scale});
+            if (emit) emit(part_ev);
+            const sycl::event merge_ev = q.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * kGqaSplitkNsg * 16, kGqaSplitkNsg * 16),
+                GqaSplitKMergeKernel<HD>{part_o, part_ms, out, n_heads, max_splits});
+            if (emit) emit(merge_ev);
+            return true;
+        }
+    }
+#endif
     const sycl::event part_ev = q.parallel_for(
         sycl::nd_range<1>(static_cast<size_t>(M) * head_groups * max_splits * kGqaSplitkNsg * 16, kGqaSplitkNsg * 16),
         GqaSplitKPartKernel<Q8_KV, HD>{Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
@@ -470,7 +625,7 @@ bool launch_gqa_splitk_if_applicable(
     const int8_t* v_q8, const sycl::half* v_sc,
     float* out, int M, int pos0, int n_heads, int n_kv_heads, int head_dim,
     float scale, int swa_window = 0, float* split_scratch = nullptr, size_t split_scratch_floats = 0,
-    bool enabled = true, ProfEmitFn emit = nullptr) {
+    bool enabled = true, ProfEmitFn emit = nullptr, bool esimd_hd256 = false) {
     if (!enabled || !q.is_in_order() || Q == nullptr || out == nullptr ||
         M < 1 || M > 8 || pos0 < 0 || pos0 > std::numeric_limits<int>::max() - M || pos0 + M < 128 ||
         n_heads < 1 || n_kv_heads < 1 || n_heads % n_kv_heads != 0 || swa_window < 0 ||
@@ -486,12 +641,12 @@ bool launch_gqa_splitk_if_applicable(
     }
     if (head_dim == 128)
         return detail::launch_gqa_splitk_hd<Q8_KV, 128>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit);
+            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256);
     if (head_dim == 256)
         return detail::launch_gqa_splitk_hd<Q8_KV, 256>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit);
+            out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256);
     return detail::launch_gqa_splitk_hd<Q8_KV, 512>(q, Q, k_f16, v_f16, k_q8, k_sc, v_q8, v_sc,
-        out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit);
+        out, M, pos0, n_heads, n_kv_heads, scale, swa_window, split_scratch, split_scratch_floats, emit, esimd_hd256);
 }
 
 #endif // B70_SHARED_HOST_ONLY

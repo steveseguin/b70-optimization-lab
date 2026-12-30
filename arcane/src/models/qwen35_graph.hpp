@@ -2155,8 +2155,12 @@ public:
         auto key = hc_glue::make_key(q8_kv);
         const bool uses_dpas = (prism_active && quality_mode != QualityMode::Lossless) ||
             std::any_of(ranks.begin(), ranks.end(), [](const RankState& rk) { return rk.uses_quality_dpas; });
-        // Mode-specific projections affect full-attention K/V as well as recurrent state.
-        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() || dense_pf_1plane_active() ? QualityMode::Balanced : QualityMode::Lossless);
+        // Mode-specific projections and non-Lossless ESIMD Split-K affect full-attention K/V as well as recurrent state.
+        const bool uses_splitk_esimd = !q8_kv && quality_mode != QualityMode::Lossless &&
+            cfg.head_dim == 256 && (h_local % 4 == 0) && kv_local > 0 &&
+            ((h_local / kv_local) % 4 == 0) && kernel_plan::gqa_splitk_esimd_enabled();
+        key.quality_mode = static_cast<int>(uses_dpas || gdn_xmx_active() || dense_pf_1plane_active() || uses_splitk_esimd
+            ? QualityMode::Balanced : QualityMode::Lossless);
         // One-plane teams change the bits of a Q6_K_P projection; two-plane teams do not. Bit 2 is above every QualityMode.
         if (dense_pf_1plane_active() && dense_pf_q6kp_active()) key.quality_mode |= 4;
         return key;
@@ -2609,9 +2613,13 @@ public:
 
                 if (!q8_kv) {
                     launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
+                    auto attn_plan = kernel_plan::ops_dispatch_plan<false>();
+                    // ESIMD tree reduction differs from V0 on adversarial cancellation: non-Lossless only.
+                    attn_plan.splitk_esimd = (quality_mode != QualityMode::Lossless) &&
+                                             kernel_plan::gqa_splitk_esimd_enabled();
                     launch_gqa_attn_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                 rk.d_attn, M, cur_pos, h_local, kv_local, cfg.head_dim, attn_scale, 0, nullptr, 0, &rk.gqa_splitk_ws,
-                                                kernel_plan::ops_dispatch_plan<false>());
+                                                attn_plan);
                 } else {
                     launch_kv_write_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, cur_pos, kv_local, cfg.head_dim);
                     launch_gqa_attn_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
