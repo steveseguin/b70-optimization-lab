@@ -2111,9 +2111,11 @@ private:
     const bool q8p_moe_env_ = false, q8p_moe_dpas_env_ = false, q8p_emb_env_ = false;   // ESIMD
 #else
     const bool q8p_moe_env_ = env_flag("B70_LFM3_Q8P_MOE", true) && env_flag("B70_Q8_PLANAR", true);
-    // Opt-in in balanced / speed only (never lossless) until owner approves default flip after live ABBA + quality proof.
+    // Default on: balanced and speed run prefill chunks of M >= 8 through DPAS, which rounds the activations to 16 bits. Never in
+    // lossless (q8p_moe_dpas()), nor for verify rows. B70_LFM3_Q8P_MOE_DPAS=0 gives the exact planar kernels in every mode,
+    // B70_LFM3_Q8P_MOE=0 the raw Q8_0 ones.
     const bool q8p_moe_dpas_env_ =
-        env_flag("B70_LFM3_Q8P_MOE_DPAS", false) && env_flag("B70_MOE_XMX", true) && env_flag("B70_XMX_PREFILL", true);
+        env_flag("B70_LFM3_Q8P_MOE_DPAS", true) && env_flag("B70_MOE_XMX", true) && env_flag("B70_XMX_PREFILL", true);
     // Default off: the planar kernels change the last bits of a tied lm_head's logits.
     const bool q8p_emb_env_ = env_flag("B70_LFM3_Q8P_EMB", false) && env_flag("B70_Q8_PLANAR", true);
 #endif

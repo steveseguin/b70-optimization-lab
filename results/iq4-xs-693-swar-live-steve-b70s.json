@@ -1,0 +1,102 @@
+{
+  "issue": "#693",
+  "title": "IQ4_XS 8-Nibble SWAR Table-Free Decode — Standalone Card-0 B70 Qualification",
+  "date": "2026-12-30",
+  "host": "steve-b70s",
+  "device": "Intel(R) Arc(TM) Pro B70 Graphics (BMG-G31, 0000:43:00.0, Card 0)",
+  "source": "arcane/tests/test_iq4_xs_tablefree_693_gpu.cpp",
+  "header": "arcane/include/kernels/quant/xe2_iq4_swar.hpp",
+  "production_changed": false,
+  "toolchain": "icpx 2026.3.0 / ocloc 26.44.40734.11 (-fsycl -fsycl-targets=intel_gpu_bmg_g31 -std=c++20 -O2 -fp-model=precise -ffp-contract=off)",
+  "ze_info": {
+    "sha256": "9f1e61b3bbe408daf441757a09ed372fba5156b32b4d1822feac26600a1400fa",
+    "images": 1,
+    "kernels": 3,
+    "spills": 0,
+    "spill_kernels": [],
+    "resource_kernels": [],
+    "private_kernels": 0,
+    "thread_buffer_kernels": 0
+  },
+  "gpu_faults": {
+    "pre": 113,
+    "post": 113,
+    "diff": 0,
+    "total_new_gpu_faults": 0
+  },
+  "checks": {
+    "host_gpp_asan_ubsan": {
+      "exhaustive_swar_lanes": 2897152,
+      "mismatches": 0,
+      "passed": 44,
+      "total": 44
+    },
+    "sycl_icpx_default_fp_model_note": {
+      "passed": 76,
+      "total": 96,
+      "detail": "Under icpx 2026.3.0 -O2 -ffp-contract=off without -fp-model=precise, host-side test_host_gemv_zero_ulp_parity() failed lines 196/219 due to default -fp-model=fast; all 4 GPU ABBA M values still passed 0-ULP=PASS."
+    },
+    "sycl_icpx_fp_model_precise": {
+      "exhaustive_swar_lanes": 2897152,
+      "mismatches": 0,
+      "passed": 96,
+      "total": 96,
+      "all_0_ulp_pass": true
+    }
+  },
+  "shape": {
+    "N": 4096,
+    "K": 6656,
+    "warmup_iters": 3,
+    "timed_iters_per_arm": 20,
+    "abba_arms": 6
+  },
+  "results_fp_model_precise": [
+    {
+      "M": 1,
+      "device_lut_ms": 0.0476,
+      "inkling_const_ms": 0.0812,
+      "swar_table_free_ms": 0.0484,
+      "swar_vs_inkling_const_speedup": 1.6777,
+      "swar_vs_device_lut_delta_pct": 1.68,
+      "zero_ulp": "PASS"
+    },
+    {
+      "M": 2,
+      "device_lut_ms": 0.0938,
+      "inkling_const_ms": 0.1613,
+      "swar_table_free_ms": 0.0948,
+      "swar_vs_inkling_const_speedup": 1.7015,
+      "swar_vs_device_lut_delta_pct": 1.07,
+      "zero_ulp": "PASS"
+    },
+    {
+      "M": 4,
+      "device_lut_ms": 0.1894,
+      "inkling_const_ms": 0.3298,
+      "swar_table_free_ms": 0.1925,
+      "swar_vs_inkling_const_speedup": 1.7132,
+      "swar_vs_device_lut_delta_pct": 1.64,
+      "zero_ulp": "PASS"
+    },
+    {
+      "M": 8,
+      "device_lut_ms": 0.3792,
+      "inkling_const_ms": 0.6678,
+      "swar_table_free_ms": 0.3914,
+      "swar_vs_inkling_const_speedup": 1.7062,
+      "swar_vs_device_lut_delta_pct": 3.22,
+      "zero_ulp": "PASS"
+    }
+  ],
+  "results_default_fp_model_gpu_only_ref": [
+    {"M": 1, "device_lut_ms": 0.0502, "inkling_const_ms": 0.0864, "swar_table_free_ms": 0.0509, "zero_ulp": "PASS"},
+    {"M": 2, "device_lut_ms": 0.0960, "inkling_const_ms": 0.1668, "swar_table_free_ms": 0.1002, "zero_ulp": "PASS"},
+    {"M": 4, "device_lut_ms": 0.1855, "inkling_const_ms": 0.3268, "swar_table_free_ms": 0.1936, "zero_ulp": "PASS"},
+    {"M": 8, "device_lut_ms": 0.3781, "inkling_const_ms": 0.6674, "swar_table_free_ms": 0.3906, "zero_ulp": "PASS"}
+  ],
+  "verdict": {
+    "keep_production_visitor_unchanged": true,
+    "summary": "SwarTableFree beats InklingConst by 1.68x-1.71x (0-ULP=PASS, 0 spills/priv/tb), while L1-cached DeviceLut remains 1.07%-3.22% faster than SwarTableFree across M={1,2,4,8} on Card 0. Do not replace DeviceLut; SwarTableFree (or DeviceLut) is a clear upgrade candidate over InklingConst."
+  }
+}
