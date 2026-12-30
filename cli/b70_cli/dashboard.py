@@ -166,7 +166,7 @@ DASHBOARD_HTML = r"""<!doctype html>
             <select id="f-kv"><option value="">Quality preset</option><option>f16</option><option>q8_0</option></select>
           </label>
           <label>Context (tokens)<input id="f-ctx" type="number" min="1" placeholder="Profile default"></label>
-          <label>Batch slots<input id="f-slots" type="number" min="1" max="32" placeholder="Profile default"></label>
+          <label>Batch slots<input id="f-slots" type="number" min="1" max="64" placeholder="Profile default"></label>
           <label>GPU P2P
             <select id="f-p2p"><option value="">Engine default</option><option>auto</option><option>off</option></select>
           </label>

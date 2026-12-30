@@ -4169,6 +4169,209 @@ class TestDeepSeek41Wave18H(unittest.TestCase):
         self.assertEqual(self.flag(plan.command, "--p2p"), "off")
         self.assertEqual(plan.env["B70_TP_P2P"], "0")
 
+    def test_deepseek41_wave32_multislot_planning_and_capabilities(self):
+        """#672: capability-aware DeepSeek-V4.1 multi-slot CLI planning, rollback, VRAM budget, and daemon switch."""
+        from b70_cli import daemon as b70_daemon
+
+        repo_root = Path(__file__).resolve().parent.parent
+        srv_dir = repo_root / "arcane" / "serve"
+        real_server_bytes = (srv_dir / "universal_server.py").read_bytes()
+        engine = self.engine
+        server = self.eng / "serve" / "universal_server.py"
+        manifest_path = self.eng / "manifest.json"
+        w32_engine = _DSV41_W22V_ENGINE + b"\0deepseek41 --kv fp4\0B70_DSV41_WIDE64\0DeepSeek41: --slots must be in 1..32 (B70_DSV41_WIDE64=0), 1..64\0"
+        w25h_engine = _DSV41_W22V_ENGINE + b"\0DeepSeek41: --slots must be in 1..32\0"
+
+        # 1. Default single-slot and old-bundle single-slot remain unchanged (auto-DSpark kept, --slots omitted).
+        p1_old = self.plan()
+        self.assertNotIn("--slots", p1_old.command)
+        self.assertEqual(p1_old.concurrency, 1)
+        self.assertEqual(self.flag(p1_old.command, "--kv"), "f16")
+        self.assertIn("--draft", p1_old.command)
+
+        # 2. Capability pair checks: older engine + new wrapper (+ lying manifest claiming 64) MUST still fail closed.
+        server.write_bytes(real_server_bytes)
+        manifest_path.write_text(json.dumps({"backends": {"arcane-universal": {"deepseek41_max_slots": 64}}}), encoding="utf-8")
+        for s in (2, 32, 64):
+            with self.subTest(case="old_engine_new_server", slots=s), \
+                 self.assertRaisesRegex(ValueError, "Selected Arcane engine.*supports at most 1 slot.*wrapper alone"):
+                self.plan(slots=s)
+        manifest_path.unlink()
+
+        # 3. Reverse mismatch: new Wave-32 engine + older wrapper (no DEEPSEEK41_MAX_SLOTS) MUST fail naming server.
+        engine.write_bytes(w32_engine)
+        server.write_text(_DSV41_STUB_SERVER, encoding="utf-8")
+        for s in (2, 32, 64):
+            with self.subTest(case="new_engine_old_server", slots=s), \
+                 self.assertRaisesRegex(ValueError, "Selected Arcane server.*supports at most 1 slot"):
+                self.plan(slots=s)
+
+        # 4. Wave-25H (32-slot) engine + real Wave-32/35 wrapper: 2/32 pass, 33/64 rejected naming engine.
+        engine.write_bytes(w25h_engine)
+        server.write_bytes(real_server_bytes)
+        self.assertEqual(self.flag(self.plan(slots=32).command, "--slots"), "32")
+        for s in (33, 64):
+            with self.subTest(case="w25h_engine", slots=s), \
+                 self.assertRaisesRegex(ValueError, "Selected Arcane engine.*supports at most 32 slot"):
+                self.plan(slots=s)
+
+        # 5. Matching Wave-32+ engine + real universal_server.py: 1, 2, 32, 33, 64 pass; 65 always rejected.
+        engine.write_bytes(w32_engine)
+        with mock.patch.object(sys, "path", [str(srv_dir), *sys.path]):
+            import universal_server as real_server
+        self.addCleanup(os.chdir, os.getcwd())
+        for s in (1, 2, 32, 33, 64):
+            with self.subTest(slots=s):
+                plan = self.plan(slots=s, ctx=4096)
+                self.assertEqual(plan.cards, self.SIX)
+                self.assertEqual(plan.concurrency, s)
+                self.assertEqual(plan.ctx, 4096)
+                self.assertEqual(self.flag(plan.command, "--kv"), "f16")
+                self.assertEqual(self.flag(plan.command, "--ctx"), "4096")
+                if s == 1:
+                    self.assertNotIn("--slots", plan.command)
+                    self.assertIn("--draft", plan.command)
+                else:
+                    self.assertEqual(self.flag(plan.command, "--slots"), str(s))
+                    self.assertNotIn("--draft", plan.command)
+                    self.assertNotIn("--spec", plan.command)
+                    self.assertIn(f"slots={s}", plan.topology_label)
+                    self.assertIn("plain", plan.fidelity_badge)
+                    self.assertIn("auto-DSpark disabled", plan.quality_warning or "")
+                    # Verify real universal_server.py forwards exact --slots/--ctx/--kv to one EP engine.
+                    os.chdir(plan.cwd)
+                    with mock.patch.object(real_server.subprocess, "Popen", side_effect=RuntimeError("captured")) as popen, \
+                         self.assertRaisesRegex(RuntimeError, "captured"):
+                        real_server.main(plan.command[2:])
+                    worker_argv = popen.call_args.args[0]
+                    self.assertEqual(self.flag(worker_argv, "--slots"), str(s))
+                    self.assertEqual(self.flag(worker_argv, "--ctx"), "4096")
+                    self.assertEqual(self.flag(worker_argv, "--kv"), "f16")
+        with self.assertRaisesRegex(ValueError, r"supports --slots 1\.\.64 \(got 65\)"):
+            self.plan(slots=65)
+
+        # 6. Manifest can tighten cap (e.g. manifest=32 on Wave-32 engine -> 32 passes, 33 rejected).
+        manifest_path.write_text(json.dumps({"backends": {"arcane-universal": {"deepseek41_max_slots": 32}}}), encoding="utf-8")
+        self.assertEqual(self.flag(self.plan(slots=32).command, "--slots"), "32")
+        with self.assertRaisesRegex(ValueError, "max 32 slots"):
+            self.plan(slots=33)
+        manifest_path.unlink()
+
+        # 7. B70_DSV41_WIDE64=0 rollback flag rejects 33..64 cleanly while keeping 1/2/32 working.
+        with mock.patch.dict(os.environ, {"B70_DSV41_WIDE64": "0"}):
+            for ok_s in (1, 2, 32):
+                self.assertEqual(self.plan(slots=ok_s).concurrency, ok_s)
+            for bad_s in (33, 64):
+                with self.subTest(rollback_slots=bad_s), \
+                     self.assertRaisesRegex(ValueError, r"1\.\.32 when B70_DSV41_WIDE64=0"):
+                    self.plan(slots=bad_s)
+        with mock.patch.dict(os.environ, {"B70_DSV41_WIDE64": "1"}):
+            self.assertEqual(self.flag(self.plan(slots=64).command, "--slots"), "64")
+
+        # 8. Profile concurrent + per-slot ctx_per_session + concurrency bounds.
+        pc = self.plan(profile="concurrent", concurrency=48, ctx_per_session=16384)
+        self.assertEqual((self.flag(pc.command, "--slots"), self.flag(pc.command, "--ctx"), pc.concurrency),
+                         ("48", "16384", 48))
+        with self.assertRaisesRegex(ValueError, r"1\.\.64 \(got 65\)"):
+            self.plan(profile="concurrent", concurrency=65)
+
+        # 9. Explicit incompatible DSpark/lookup/replicas rejected without silent feature loss.
+        for bad_kwargs, pattern in (
+            ({"slots": 2, "draft": str(self.tree["dspark"])}, "--draft.*requires --slots 1"),
+            ({"slots": 2, "spec": 3}, "--spec 3.*requires --slots 1"),
+            ({"slots": 2, "lookup": 5}, "--lookup requires --slots 1"),
+            ({"slots": 2, "replicas": 2}, "--replicas/--replica-cards"),
+            ({"slots": 2, "replica_cards": "0,1,2;3,4,5"}, "--replicas/--replica-cards"),
+        ):
+            with self.subTest(incompatible=bad_kwargs), self.assertRaisesRegex(ValueError, pattern):
+                self.plan(**bad_kwargs)
+
+        # 10. FP4 Lossless constraint preserved under multi-slot; FP4 + balanced passes.
+        with self.assertRaisesRegex(ValueError, "--kv fp4.*lossy.*balanced or speed"):
+            self.plan(slots=32, quality="lossless", kv="fp4")
+        p_fp4 = self.plan(slots=64, quality="balanced", kv="fp4", ctx=16384)
+        self.assertEqual((self.flag(p_fp4.command, "--slots"), self.flag(p_fp4.command, "--kv"),
+                          self.flag(p_fp4.command, "--mode")), ("64", "fp4", "balanced"))
+        self.assertTrue(p_fp4.fidelity_badge.startswith("BALANCED | FP4 KV"), p_fp4.fidelity_badge)
+
+        # 11. Insufficient per-rank VRAM budget rejected upfront; lowering KV precision or slots fits.
+        # At 64 slots x 16384 ctx, rank 0 FP16 KV is ~1.34 GiB (> 0.50 GiB hard budget under 1024 MiB cap),
+        # while FP4 KV is ~0.42 GiB (fits within 0.50 GiB hard budget).
+        with mock.patch.dict(os.environ, {"B70_DSV41_VRAM_CAP_MIB": "1024"}):
+            with self.assertRaisesRegex(ValueError, r"exceeds per-rank VRAM budget on rank 0 \(card 0\)"):
+                self.plan(slots=64, ctx=16384, kv="f16")
+            self.assertEqual(self.flag(self.plan(slots=64, ctx=16384, quality="balanced", kv="fp4").command, "--kv"), "fp4")
+            self.assertEqual(self.flag(self.plan(slots=16, ctx=16384, kv="f16").command, "--slots"), "16")
+
+        # 12. Mocked /health ready receipt confirmation fails closed on mismatched or missing slots.
+        plan64 = self.plan(slots=64, ctx=4096)
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        for bad_health in ({"status": "ready", "slots": 1}, {"status": "ready"}):
+            resp = mock.MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps(bad_health).encode("utf-8")
+            cm = mock.MagicMock()
+            cm.__enter__.return_value = resp
+            cm.__exit__.return_value = False
+            with mock.patch.object(planner.subprocess, "Popen", return_value=proc), \
+                 mock.patch.object(planner.urllib.request, "urlopen", return_value=cm), \
+                 mock.patch.object(planner, "_terminate_pg") as term:
+                with self.assertRaisesRegex(RuntimeError, "did not confirm --slots 64"):
+                    planner.start_worker(plan64, wait_ready_s=2.0)
+                term.assert_called_once()
+        resp_ok = mock.MagicMock()
+        resp_ok.status = 200
+        resp_ok.read.return_value = json.dumps({"status": "ready", "slots": 64, "observed_spec_kind": "none"}).encode("utf-8")
+        cm_ok = mock.MagicMock()
+        cm_ok.__enter__.return_value = resp_ok
+        cm_ok.__exit__.return_value = False
+        with mock.patch.object(planner.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(planner.urllib.request, "urlopen", return_value=cm_ok):
+            handle64 = planner.start_worker(plan64, wait_ready_s=2.0)
+        self.assertEqual(handle64.plan.concurrency, 64)
+
+        # 13. Daemon restart/switch capability changes: failing reload preserves existing active 64-slot worker.
+        fake_doc = _free_b70_report(self.SIX)
+        with mock.patch.object(catalog, "get_model_search_dirs", return_value=[self.tree["repo"]]), \
+             mock.patch.object(planner, "find_installed_universal_engine", return_value=self.eng), \
+             mock.patch.object(b70_daemon, "pick_free_port", return_value=18130), \
+             mock.patch.object(b70_daemon, "run_doctor", return_value=fake_doc), \
+             mock.patch.object(b70_daemon, "stop_worker") as mock_stop, \
+             mock.patch.object(b70_daemon, "start_worker") as mock_start:
+            def _fake_start(plan, **_kw):
+                h = mock.MagicMock()
+                h.plan = plan
+                h.base_url.return_value = "http://127.0.0.1:18130"
+                h.ctxkeeper_url.return_value = None
+                h.process.pid = 5150
+                h.log_path = self.root / "w64.log"
+                h.started_at = 0.0
+                h.observed_spec_kind = "none"
+                h.observed_spec_depth = 0
+                h.confirmed_fidelity_badge = plan.fidelity_badge
+                return h
+            mock_start.side_effect = _fake_start
+            ctrl = b70_daemon.DaemonController("127.0.0.1", 8080)
+            ctrl.load_model({"model": str(self.tree["main"]), "slots": 64, "ctx": 4096})
+            self.assertEqual(self.flag(mock_start.call_args.args[0].command, "--slots"), "64")
+            # Capability downgrade via rollback env -> rejected BEFORE stopping active slot.
+            with mock.patch.dict(os.environ, {"B70_DSV41_WIDE64": "0"}):
+                with self.assertRaisesRegex(ValueError, "B70_DSV41_WIDE64=0"):
+                    ctrl.load_model({"model": str(self.tree["main"]), "slots": 64, "ctx": 4096})
+                mock_stop.assert_not_called()
+                self.assertEqual(len(ctrl.slots), 1)
+                # Switching to 32 slots under rollback succeeds cleanly and stops the prior 64-slot worker.
+                ctrl.load_model({"model": str(self.tree["main"]), "slots": 32, "ctx": 4096})
+                mock_stop.assert_called_once()
+                self.assertEqual(self.flag(mock_start.call_args.args[0].command, "--slots"), "32")
+            # Bundle downgrade (older engine binary) -> rejected BEFORE stopping active 32-slot worker.
+            engine.write_bytes(_DSV41_ENGINE)
+            with self.assertRaisesRegex(ValueError, "Selected Arcane engine.*supports at most 1 slot"):
+                ctrl.load_model({"model": str(self.tree["main"]), "slots": 32, "ctx": 4096})
+            self.assertEqual(mock_stop.call_count, 1)
+            self.assertEqual(len(ctrl.slots), 1)
+
     def test_spec_is_refused_for_other_models(self):
         qwen = _make_synthetic_gguf(self.root / "Qwen3.8-27B-Q4_K_M.gguf", "qwen35", "Qwen3.8")
         with self.assertRaisesRegex(ValueError, "--spec sets the DeepSeek-V4.1 DSpark depth"):

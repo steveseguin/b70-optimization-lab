@@ -187,7 +187,13 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     p.add_argument("--mtp-adaptive", action="store_true", help="Enable adaptive MTP draft depth (Wave-4A).")
     p.add_argument("--mtp-tau", type=float, default=None, help="Adaptive MTP per-step confidence threshold tau.")
     p.add_argument("--mtp-tau-cum", type=float, default=None, help="Adaptive MTP cumulative confidence threshold tau_cum.")
-    p.add_argument("--slots", type=int, default=None, help="Wide-batch slot count 1..32 (native b70_engine; >1 enables continuous wide-batching).")
+    p.add_argument(
+        "--slots",
+        type=int,
+        default=None,
+        help="Wide-batch slot count (native b70_engine: 1..32 standard, 1..64 for DeepSeek-V4.1 on Wave-32+ "
+             "bundles subject to selected engine/server capabilities; >1 enables continuous wide-batching).",
+    )
     p.add_argument("--kv", choices=("f16", "q8_0", "fp4"),
                    help="KV precision override. Inkling-2 wide workers default to q8_0 for balanced/speed (use f16 to "
                         "keep 16-bit KV). DeepSeek-V4.1 accepts f16 or fp4 (fp4 is lossy and requires balanced/speed).")

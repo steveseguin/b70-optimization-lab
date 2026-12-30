@@ -89,6 +89,12 @@ VALID_QUALITIES = ("lossless", "balanced", "speed")
 VALID_PROFILES = ("single", "concurrent", "long-ctx")
 TOOL_DIALECTS = ("auto", "chatml_qwen", "gemma4", "inkling2", "lfm3",
                  "muse_atem", "mistral_deepseek", "deepseek_dsml", "generic_json", "off")
+DEEPSEEK41_CLI_MAX_SLOTS = 64
+_DSV41_SWA_WINDOW = 128
+_DSV41_HEAD_DIM = 512
+_DSV41_COMP_ROW_HALFS = 640
+_DSV41_KV_SOURCE_RATIOS = (1, 2, 2, 2)  # layers (2, 8, 14, 20); conservative ratio=1 on layer 2
+_DSV41_MIRROR_RANKS = (4, 5)
 _LEGACY_FLAG_ONLY_TOOL_DIALECTS = frozenset({
     "auto", "chatml_qwen", "gemma4", "inkling2", "lfm3", "mistral_deepseek", "generic_json", "off",
 })
@@ -1302,6 +1308,224 @@ def _deepseek41_server_supports_fp4(server_py: Path) -> bool:
         return "deepseek41 --kv fp4" in server_py.read_text(encoding="utf-8")
     except OSError:
         return False
+
+
+def _read_deepseek41_manifest_max_slots(engine_dir: Path | None) -> tuple[int | None, int | None]:
+    """Optional explicit DeepSeek-V4.1 multi-slot caps from manifest.json (can only tighten, never inflate)."""
+    if engine_dir is None:
+        return None, None
+    manifest_path = Path(engine_dir) / "manifest.json"
+    if not manifest_path.is_file():
+        return None, None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    backends = data.get("backends")
+    uni = backends.get("arcane-universal") if isinstance(backends, dict) else None
+    sources = [s for s in (uni, data) if isinstance(s, dict)]
+
+    def pick_int(*keys: str) -> int | None:
+        for src in sources:
+            for key in keys:
+                if key in src:
+                    val = src[key]
+                    if type(val) is int and val >= 1:
+                        return val
+                    return 1  # invalid/false declaration fails closed
+        return None
+
+    shared = pick_int("deepseek41_max_slots")
+    worker_cap = pick_int("worker_deepseek41_max_slots", "engine_deepseek41_max_slots")
+    server_cap = pick_int("server_deepseek41_max_slots")
+    if shared is not None:
+        worker_cap = shared if worker_cap is None else min(worker_cap, shared)
+        server_cap = shared if server_cap is None else min(server_cap, shared)
+    return worker_cap, server_cap
+
+
+def _deepseek41_engine_max_slots(engine_bin: Path, engine_dir: Path | None = None) -> int:
+    """Probe the selected engine binary for native DeepSeek-V4.1 multi-slot support (fail closed to 1).
+
+    Never infers native support from manifest.json or universal_server.py alone: binary markers are required,
+    while manifest.json can only tighten the cap.
+    """
+    try:
+        if not engine_bin.is_file() or engine_bin.stat().st_size == 0:
+            return 1
+        with open(engine_bin, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            has_w64 = image.find(b"B70_DSV41_WIDE64") >= 0
+            has_w32 = (
+                has_w64
+                or image.find(b"DeepSeek41: --slots must be in") >= 0
+                or image.find(b"deepseek41 supports --slots") >= 0
+            )
+    except (OSError, ValueError):
+        return 1
+    bin_cap = DEEPSEEK41_CLI_MAX_SLOTS if has_w64 else (32 if has_w32 else 1)
+    manifest_worker, _ = _read_deepseek41_manifest_max_slots(engine_dir)
+    if manifest_worker is not None:
+        return min(bin_cap, manifest_worker)
+    return bin_cap
+
+
+def _deepseek41_server_max_slots(server_py: Path, engine_dir: Path | None = None) -> int:
+    """Inspect the selected universal_server.py AST for DeepSeek-V4.1 multi-slot support (fail closed to 1)."""
+    if not server_py.is_file():
+        return 1
+    try:
+        source = server_py.read_text(encoding="utf-8")
+        if not source.strip():
+            return 1
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, UnicodeError):
+        return 1
+    if not _server_supports_flag_ast(tree, "--slots"):
+        return 1
+    has_validator = any(
+        isinstance(n, ast.FunctionDef) and n.name == "validate_deepseek41_args" for n in ast.walk(tree)
+    )
+    if not has_validator:
+        return 1
+    declared: int | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            targets = stmt.targets
+            val_node = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets = [stmt.target]
+            val_node = stmt.value
+        else:
+            continue
+        for tgt in targets:
+            if isinstance(tgt, ast.Name) and tgt.id == "DEEPSEEK41_MAX_SLOTS":
+                if isinstance(val_node, ast.Constant) and type(val_node.value) is int:
+                    declared = val_node.value
+    if declared is None or declared < 2:
+        return 1
+    srv_cap = declared
+    if srv_cap > 32 and "B70_DSV41_WIDE64" not in source:
+        srv_cap = 32
+    _, manifest_server = _read_deepseek41_manifest_max_slots(engine_dir)
+    if manifest_server is not None:
+        srv_cap = min(srv_cap, manifest_server)
+    return max(1, srv_cap)
+
+
+def _dsv41_fp4_slab_bytes(rows: int) -> int:
+    """Exact Fp4SlabLayout(rows).total_bytes from xe2_dsv41_kv_fp4.hpp."""
+    def align64(x: int) -> int:
+        return (x + 63) & ~63
+    comp_scale_off = align64(rows * 256)
+    idx_data_off = align64(comp_scale_off + rows * 32)
+    idx_scale_off = align64(idx_data_off + rows * 64)
+    return idx_scale_off + rows * 4
+
+
+def _dsv41_source_cache_bytes(ctx: int, ratio: int, kv: str) -> int:
+    rows = (ctx + ratio - 1) // ratio
+    row_bytes = _dsv41_fp4_slab_bytes(rows) if kv == "fp4" else rows * _DSV41_COMP_ROW_HALFS * 2
+    pending = 2 * _DSV41_HEAD_DIM * 4 if ratio == 2 else 0
+    return row_bytes + pending
+
+
+def _dsv41_wide_kv_rank_bytes(ctx: int, slots: int, kv: str, n_ranks: int) -> list[int]:
+    """Per-rank DeepSeek-V4.1 KV cache bytes (SWA rings + compressed KV sources + source-20 mirror) for `slots`."""
+    ring_bytes = _DSV41_SWA_WINDOW * _DSV41_HEAD_DIM * 2
+    if n_ranks == DEEPSEEK41_EP_CARDS:
+        per_slot = [0] * DEEPSEEK41_EP_CARDS
+        source_ratio = dict(zip(_DSV41_KV_SOURCES, _DSV41_KV_SOURCE_RATIOS))
+        for il, owner in enumerate(_DSV41_BLOCK_OWNER):
+            per_slot[owner] += ring_bytes
+            if il in source_ratio:
+                per_slot[owner] += _dsv41_source_cache_bytes(ctx, source_ratio[il], kv)
+        mirror_bytes = _dsv41_source_cache_bytes(ctx, source_ratio[20], kv)
+        for r in _DSV41_MIRROR_RANKS:
+            per_slot[r] += mirror_bytes
+        return [b * slots for b in per_slot]
+    # Non-EP6 topologies: conservative per-rank lower bound covering owned rings + at least one KV source.
+    blocks_per_rank = (40 + max(1, n_ranks) - 1) // max(1, n_ranks)
+    src_bytes = _dsv41_source_cache_bytes(ctx, 1, kv)
+    per_slot_worst = blocks_per_rank * ring_bytes + src_bytes
+    return [per_slot_worst * slots for _ in range(max(1, n_ranks))]
+
+
+def _selected_rank_hard_budgets_gib(ranks: int, cards: Sequence[int] | None = None) -> list[float]:
+    """Per-rank hard VRAM budgets (GiB) honoring B70_DSV41_VRAM_CAP_MIB / B70_VRAM_CAP_MIB."""
+    by_index: dict[int, Any] = {}
+    try:
+        by_index = {g.index: g for g in detect_intel_gpus()}
+    except Exception:
+        by_index = {}
+    fallback = GPU_PROFILES["b70"].hard_vram_gib()
+    budgets: list[float] = []
+    ram_avail: float | None = None
+    for r in range(max(0, ranks)):
+        idx = cards[r] if cards is not None and r < len(cards) else r
+        gpu = by_index.get(idx)
+        if gpu is None:
+            budgets.append(fallback)
+            continue
+        try:
+            if gpu.profile.shared_memory:
+                if ram_avail is None:
+                    ram_avail = read_mem_gib()[1]
+                budgets.append(float(gpu.hard_vram_gib(ram_avail)))
+            else:
+                budgets.append(float(gpu.hard_vram_gib(0.0)))
+        except Exception:
+            budgets.append(fallback)
+    caps_mib = _resolve_vram_caps_mib(ranks, deepseek=True)["caps"]
+    if caps_mib is not None:
+        budgets = [
+            min(b, max(0.0, m / 1024.0 - HARD_VRAM_RESERVE_GIB))
+            for b, m in zip(budgets, caps_mib)
+        ]
+    return budgets
+
+
+def _check_dsv41_multislot_vram_budget(
+    entry: ModelEntry, opts: LaunchOptions, cards: list[int], eff_ctx: int, eff_slots: int, kv_value: str,
+    weights: int | None, weight_shards: list[Path],
+) -> None:
+    """Fail cleanly before model load when requested multi-slot DeepSeek KV (+ resident weights) exceeds per-rank VRAM."""
+    n = len(cards)
+    hard_gib = _selected_rank_hard_budgets_gib(n, cards)
+    kv_ranks = _dsv41_wide_kv_rank_bytes(eff_ctx, eff_slots, kv_value, n)
+    offload_active = (
+        n < DEEPSEEK41_EP_CARDS or opts.embed_host or opts.moe_host_gb is not None
+        or os.environ.get("B70_DSV41_TIER0_MAX_MIB", "").strip() not in ("", "0")
+    )
+    weight_ranks = [0] * n
+    if n == DEEPSEEK41_EP_CARDS and not offload_active:
+        parsed_ranks: list[int] | None = None
+        if weight_shards:
+            try:
+                parsed_ranks = _dsv41_target_rank_bytes(weight_shards)
+            except (OSError, ValueError, KeyError, struct.error):
+                parsed_ranks = None
+        if parsed_ranks is not None:
+            weight_ranks = parsed_ranks
+        elif weights:
+            per_rank_w = (weights + n - 1) // n
+            weight_ranks = [per_rank_w] * n
+    needed = [w + k for w, k in zip(weight_ranks, kv_ranks)]
+    hard_bytes = [int(b * _GIB) for b in hard_gib]
+    worst = max(range(n), key=lambda r: (needed[r] - hard_bytes[r], needed[r], r))
+    if needed[worst] > hard_bytes[worst]:
+        kv_hint = (
+            " or pass --kv fp4 with --quality balanced|speed"
+            if kv_value != "fp4" else ""
+        )
+        raise ValueError(
+            f"DeepSeek-V4.1-Flash (deepseek41) --slots {eff_slots} at --ctx {eff_ctx} (--kv {kv_value}) exceeds "
+            f"per-rank VRAM budget on rank {worst} (card {cards[worst]}): estimated "
+            f"{needed[worst] / _GIB:.2f} GiB (weights {weight_ranks[worst] / _GIB:.2f} GiB + "
+            f"KV {kv_ranks[worst] / _GIB:.2f} GiB) > {hard_gib[worst]:.2f} GiB hard per-rank budget. "
+            f"Reduce --slots or --ctx{kv_hint}."
+        )
 
 
 def _deepseek41_server_supports_ep(server_py: Path, ep_cards: int) -> bool:
@@ -2846,9 +3070,47 @@ class B70UniversalAdapter:
                                  "omit --spec or pass --spec 0 / --no-drafter")
         if spec == 0 and draft_override is not None:
             raise ValueError("--spec 0 runs the plain target but --draft names a DSpark drafter; pass only one")
-        if opts.profile == "concurrent" or opts.slots not in (None, 1) or opts.replicas != 1 or opts.replica_cards:
-            raise ValueError(f"{name} runs one sequence on one expert-parallel engine: use --profile single "
-                             "or long-ctx with --slots 1 and no --replicas/--replica-cards")
+        if opts.replicas != 1 or opts.replica_cards:
+            raise ValueError(
+                f"{name} runs on one expert-parallel engine (no --replicas/--replica-cards; "
+                "one sequence per extra replica is not supported via replicas — use --slots 2..64 on a Wave-32+ bundle)."
+            )
+        if opts.slots is not None and (type(opts.slots) is not int or opts.slots < 1):
+            raise ValueError(f"Invalid --slots {opts.slots!r}; expected 1..{DEEPSEEK41_CLI_MAX_SLOTS}")
+        if opts.slots is not None:
+            eff_slots = opts.slots
+        elif opts.profile == "concurrent":
+            if type(opts.concurrency) is not int or opts.concurrency < 1:
+                raise ValueError(f"Invalid --concurrency {opts.concurrency!r}; expected 1..{DEEPSEEK41_CLI_MAX_SLOTS}")
+            eff_slots = opts.concurrency
+        else:
+            eff_slots = 1
+        if eff_slots > DEEPSEEK41_CLI_MAX_SLOTS:
+            raise ValueError(
+                f"{name} managed CLI supports --slots 1..{DEEPSEEK41_CLI_MAX_SLOTS} (got {eff_slots}); "
+                f">{DEEPSEEK41_CLI_MAX_SLOTS} is not supported."
+            )
+        if eff_slots > 32 and os.environ.get("B70_DSV41_WIDE64") == "0":
+            raise ValueError(
+                f"{name} supports --slots 1..32 when B70_DSV41_WIDE64=0 (got {eff_slots}); "
+                "unset B70_DSV41_WIDE64 or use --slots <= 32."
+            )
+        if eff_slots > 1:
+            if use_lookup:
+                raise ValueError(
+                    f"{name} --lookup requires --slots 1 (got --slots {eff_slots}, --lookup {opts.lookup}); "
+                    "omit --lookup or pass --lookup 0 for multi-slot serving."
+                )
+            if draft_override is not None:
+                raise ValueError(
+                    f"{name} --draft (DSpark) requires --slots 1 (got --slots {eff_slots}); "
+                    "omit --draft for multi-slot plain-target serving."
+                )
+            if spec is not None and spec > 0:
+                raise ValueError(
+                    f"{name} --spec {spec} (DSpark) requires --slots 1 (got --slots {eff_slots}); "
+                    "omit --spec or pass --spec 0 / --no-drafter for multi-slot serving."
+                )
         if opts.use_vision is True:
             raise ValueError(f"--vision is not supported for {name} on b70_engine (text-only); use --vision-helper")
         cards = self._deepseek41_cards(opts, free_cards)
@@ -2867,12 +3129,40 @@ class B70UniversalAdapter:
                 ple_path = str(cand_ple.parent.resolve() / cand_ple.name)
             else:
                 ple_path = find_dsv41_engram_ple(model_path)
-        weights = _weight_bytes(entry, [], ple_path=ple_path)
+        weight_shards: list[Path] = []
+        weights = _weight_bytes(entry, [], shards_out=weight_shards, ple_path=ple_path)
 
         engine_dir = _universal_bundle(entry, opts)
         server_py = engine_dir / "serve" / "universal_server.py"
         engine_bin = universal_engine_binary(engine_dir)
         on_card = engine_dir / "scripts" / "on-card.sh"
+
+        if eff_slots > 1:
+            eng_slots = _deepseek41_engine_max_slots(engine_bin, engine_dir)
+            srv_slots = _deepseek41_server_max_slots(server_py, engine_dir)
+            if eff_slots > eng_slots or eff_slots > srv_slots:
+                if eng_slots == 1 and srv_slots == 1:
+                    raise ValueError(
+                        f"Selected Arcane bundle (engine {engine_bin} and server {server_py}) supports only "
+                        f"one sequence (--slots 1) for {name} (got {eff_slots}; the DeepSeek-V4.1 family supports "
+                        f"up to {DEEPSEEK41_CLI_MAX_SLOTS} slots on a Wave-32+ bundle). {BUNDLE_UPGRADE}"
+                    )
+                if eff_slots > eng_slots and eff_slots > srv_slots:
+                    raise ValueError(
+                        f"Selected Arcane bundle (engine {engine_bin}: max {eng_slots} slots; server {server_py}: "
+                        f"max {srv_slots} slots) cannot run {name} with --slots {eff_slots} (family supports up to "
+                        f"{DEEPSEEK41_CLI_MAX_SLOTS} slots on a Wave-32+ bundle). {BUNDLE_UPGRADE}"
+                    )
+                if eff_slots > eng_slots:
+                    raise ValueError(
+                        f"Selected Arcane engine ({engine_bin}) supports at most {eng_slots} slot(s) for {name} "
+                        f"(got {eff_slots}; server {server_py} advertises up to {srv_slots}, never inferring native "
+                        f"support from wrapper alone). {BUNDLE_UPGRADE}"
+                    )
+                raise ValueError(
+                    f"Selected Arcane server ({server_py}) supports at most {srv_slots} slot(s) for {name} "
+                    f"(got {eff_slots}; engine {engine_bin} supports up to {eng_slots}). {BUNDLE_UPGRADE}"
+                )
 
         if len(cards) != DEEPSEEK41_EP_CARDS and not _deepseek41_engine_supports_multi_ep(engine_bin):
             raise ValueError("The bundled engine predates deepseek41 multi-card (EP != 6) support. "
@@ -2967,12 +3257,33 @@ class B70UniversalAdapter:
             if not _deepseek41_server_supports_fp4(server_py):
                 raise ValueError("the installed universal_server.py predates deepseek41 --kv fp4 (Wave-31)")
 
-        default_ctx = {"single": 8192, "long-ctx": 32768}[opts.profile]
-        eff_ctx = opts.ctx or default_ctx
+        if opts.profile == "concurrent":
+            eff_ctx = opts.ctx if opts.ctx is not None else opts.ctx_per_session
+        else:
+            default_ctx = {"single": 8192, "long-ctx": 32768}[opts.profile]
+            eff_ctx = opts.ctx or default_ctx
+        if eff_slots > 1:
+            _check_dsv41_multislot_vram_budget(
+                entry, opts, cards, eff_ctx, eff_slots, kv_value, weights, weight_shards
+            )
 
         # DSpark: an explicit --draft wins; otherwise the dspark-*.gguf beside the model or one folder up.
+        # Multi-slot DeepSeek-V4.1 runs the plain target (explicit --draft/--spec > 0 already rejected above).
         draft_path: str | None = None
-        if draft_override is not None:
+        if eff_slots > 1:
+            if opts.use_drafter and spec != 0:
+                auto_dspark = (
+                    entry.drafter_path
+                    if (entry.drafter_path and "dspark" in Path(entry.drafter_path).name.lower()
+                        and Path(entry.drafter_path).is_file())
+                    else find_dspark_drafter(model_path)
+                )
+                if auto_dspark:
+                    warnings.append(
+                        f"Multi-slot DeepSeek-V4.1 (--slots {eff_slots}) runs the plain target "
+                        "(auto-DSpark disabled; DSpark requires --slots 1)."
+                    )
+        elif draft_override is not None:
             draft_path = draft_override
         elif not use_lookup and opts.use_drafter and spec != 0:
             if entry.drafter_path and "dspark" in Path(entry.drafter_path).name.lower() \
@@ -3027,6 +3338,8 @@ class B70UniversalAdapter:
         ]
         if has_mode:
             cmd.extend(["--mode", effective_quality])
+        if eff_slots > 1:
+            cmd.extend(["--slots", str(eff_slots)])
         cmd.extend(offload_flags)
         if ple_path is not None:
             if not _server_supports_flag(server_py, "--ple"):
@@ -3070,6 +3383,8 @@ class B70UniversalAdapter:
                               f"{n}xB70 EP={n}")
         extra = (f", lookup={opts.lookup}" if use_lookup
                  else (f", draft={Path(draft_path).name}, spec={eff_spec}" if draft_path else ""))
+        if eff_slots > 1:
+            extra = f", slots={eff_slots}" + extra
         if ple_path is not None:
             extra += f", ple={Path(ple_path).name}"
         topology = (f"{n}xB70 Xe2 native (cards {','.join(map(str, cards))}, EP={n}, {entry.architecture}, kv={kv_value}"
@@ -3090,7 +3405,7 @@ class B70UniversalAdapter:
             cards=cards,
             topology_label=topology,
             ctx=eff_ctx,
-            concurrency=1,
+            concurrency=eff_slots,
             host=opts.host,
             port=opts.port,
             command=cmd,
@@ -4298,6 +4613,17 @@ def _confirm_worker_health(handle: WorkerHandle, data: dict[str, Any]) -> None:
             f"Worker on {handle.base_url()} activated prompt lookup (depth={obs_depth!r}) "
             "despite explicit --lookup 0."
         )
+    if "--slots" in cmd and "deepseek41" in handle.plan.topology_label.lower():
+        idx = cmd.index("--slots")
+        if idx + 1 < len(cmd):
+            req_slots = int(cmd[idx + 1])
+            obs_slots = data.get("slots") if type(data.get("slots")) is int else None
+            if req_slots > 1 and obs_slots != req_slots:
+                raise RuntimeError(
+                    f"Worker on {handle.base_url()} did not confirm --slots {req_slots} (/health reported "
+                    f"slots={obs_slots!r}); use a matching Wave-32+ b70_engine and universal_server.py pair "
+                    "or run with --slots 1."
+                )
     if obs_kind is not None:
         confirmed_lbl: str | None = None
         if obs_kind == "lookup" and obs_depth:

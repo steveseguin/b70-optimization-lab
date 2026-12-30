@@ -50,8 +50,9 @@ namespace mf = b70::dsv41_mla_fast;
 using hf = sycl::half;
 
 namespace {
-constexpr int S = at::kMaxWideSlots;
-static_assert(S == 64 && at::kWide32Slots == 32 && cf::kSlots == 64 && cf::kKernelSlots == 32 && mf::kWideKernelSlots == 32);
+constexpr int S = 64;
+static_assert(S == 64 && at::kMaxWideSlots == 128 && at::kMaxWideSlots >= S && at::kWide32Slots == 32 &&
+              cf::kSlots == at::kMaxWideSlots && cf::kKernelSlots == 32 && mf::kWideKernelSlots == 32);
 constexpr int kWidths[] = {33, 34, 48, 63, 64};
 constexpr size_t Rw = size_t(at::kHeads) * at::kHeadDim, RING = size_t(at::kSwa) * at::kHeadDim;
 
@@ -273,8 +274,8 @@ struct Commit {
     }
     // Rows [first, first + n); slot[m] is the cache of row m.
     bool run(int first, int n, const std::array<int32_t, S>& pos, const std::array<int, S>& slot, int arm, bool dpas) {
-        std::array<const at::CompressedSourceCache*, S> cc{};
-        std::array<int32_t, S> pp{};
+        std::array<const at::CompressedSourceCache*, cf::kSlots> cc{};
+        std::array<int32_t, cf::kSlots> pp{};
         for (int i = 0; i < n; ++i) {
             cc[size_t(i)] = &c[arm][size_t(slot[size_t(first + i)])];
             pp[size_t(i)] = pos[size_t(first + i)];
@@ -356,9 +357,9 @@ void mirror_gate(sycl::queue& q) {
 
     for (int M : kWidths)
         for (int pat = 0; pat < 3; ++pat) {   // every slot has a new row; two of three; only the last slot
-            std::array<hf*, S> b{}, d{};
-            std::array<uint8_t*, S> b4{}, d4{};
-            std::array<at::CommitRange, S> r{};
+            std::array<hf*, cf::kSlots> b{}, d{};
+            std::array<uint8_t*, cf::kSlots> b4{}, d4{};
+            std::array<at::CommitRange, cf::kSlots> r{};
             int n = 0;
             for (int m = 0; m < M; ++m) {
                 const size_t s = size_t((m * 13 + 5) % S);
@@ -627,9 +628,9 @@ struct Mla {
             if (qhf) check(!mf::q_hf_wide_ok(p.q, s, Qh, kv, S, 1, true, true, true, true, true), "q_hf_wide_ok sees the shared ring");
         }
         bool threw = false;
-        try { (void)mf::try_attend_wide_woa_int8(p.q, slots(0, S), Q, kv, sinks, top, S + 1, 1, win, attn, true, true, true, true, true); }
+        try { (void)mf::try_attend_wide_woa_int8(p.q, slots(0, S), Q, kv, sinks, top, at::kMaxWideSlots + 1, 1, win, attn, true, true, true, true, true); }
         catch (const std::exception&) { threw = true; }
-        check(threw, "mla refuses 65 slots");
+        check(threw, "mla refuses >kMaxWideSlots slots");
         // The comparison can fail: one query value of the last slot.
         run(woa, 0, S);
         const auto a = row_of(woa, read(), S - 1, S);
