@@ -1,4 +1,4 @@
-// Issue #660: CPU-first bounded opt-in disk tier architecture & COW/RSS ASan+UBSan stress gate
+// Issue #660: CPU-first bounded opt-in disk tier architecture & COW/RSS ASan+UBSan+TSan stress gate
 // for HostPrefixCache (arcane/include/runtime/host_prefix_disk_tier.hpp).
 // Pure C++20 host test — zero SYCL, zero GPU, zero model file required.
 //
@@ -28,14 +28,14 @@ namespace {
 namespace fs = std::filesystem;
 using namespace b70;
 
-int g_checks = 0;
-int g_failures = 0;
+std::atomic<int> g_checks{0};
+std::atomic<int> g_failures{0};
 
 #define CHECK(expr)                                                           \
     do {                                                                      \
-        ++g_checks;                                                           \
+        g_checks.fetch_add(1, std::memory_order_relaxed);                     \
         if (!(expr)) {                                                        \
-            ++g_failures;                                                     \
+            g_failures.fetch_add(1, std::memory_order_relaxed);               \
             std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr);      \
         }                                                                     \
     } while (0)
@@ -56,6 +56,16 @@ struct TempDirGuard {
         fs::remove_all(path, ec);
     }
 };
+
+size_t count_all_entries_recursive(const fs::path& root) {
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) return 0;
+    size_t n = 0;
+    for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator(); ++it) {
+        ++n;
+    }
+    return n;
+}
 
 void set_env_var(const char* name, const char* value) {
 #ifdef _WIN32
@@ -87,6 +97,20 @@ HostCacheKey sample_key(int quality = 0) {
     k.esimd_hc_up = true;
     k.decode_wire_req = 1;
     return k;
+}
+
+DiskTierIdentity sample_identity(const char* artifact = "sha256:model-a",
+                                 const char* model = "qwen4-35b-a3b-q4",
+                                 const char* session = "sess-001",
+                                 uint32_t rank_count = 0,
+                                 uint64_t layout_hash = 0x1122334455667788ull) {
+    DiskTierIdentity id{};
+    id.artifact_id = artifact;
+    id.model_id = model;
+    id.session_id = session;
+    id.rank_count = rank_count;
+    id.layout_hash = layout_hash;
+    return id;
 }
 
 std::vector<int32_t> make_tokens(size_t len, int32_t base = 100) {
@@ -147,9 +171,11 @@ CowSnapshotRef make_simple_snapshot(const HostCacheKey& key,
                                     size_t rank1_bytes,
                                     uint64_t seed,
                                     int32_t next_tok = 999,
-                                    bool explicit_protected = false) {
+                                    bool explicit_protected = false,
+                                    DiskTierIdentity identity = {}) {
     CowSnapshotRef snap{};
     snap.key = key;
+    snap.identity = std::move(identity);
     snap.tokens = std::move(tokens);
     snap.next_tok = next_tok;
     snap.df2_valid_from = 7;
@@ -168,12 +194,10 @@ CowSnapshotRef make_simple_snapshot(const HostCacheKey& key,
 }
 
 void test_default_off_opt_in_and_env_contract() {
-    // Existing HostPrefixCache default remains completely disabled/untouched.
     HostPrefixCache ram_cache;
     CHECK(!ram_cache.enabled());
     CHECK(ram_cache.max_bytes() == 0);
 
-    // Default HostPrefixDiskTier is strictly OFF: zero threads, zero files.
     HostPrefixDiskTier tier;
     CHECK(!tier.enabled());
     const auto snap = make_simple_snapshot(sample_key(), make_tokens(16), 8192, 0, 1);
@@ -183,15 +207,15 @@ void test_default_off_opt_in_and_env_contract() {
     CHECK(r.status == DiskTierRestoreStatus::Disabled);
     CHECK(!r.entry.has_value());
 
-    // Env parser is default-OFF and only enables on explicit opt-in with valid dir + MB.
     set_env_var("B70_HOST_CACHE_DISK", nullptr);
     set_env_var("B70_HOST_CACHE_DISK_DIR", nullptr);
     set_env_var("B70_HOST_CACHE_DISK_MB", nullptr);
     set_env_var("B70_HOST_CACHE_DISK_STAGING_MB", nullptr);
+    set_env_var("B70_HOST_CACHE_DISK_RESTORE_MB", nullptr);
     CHECK(!parse_host_prefix_disk_tier_env().config.enabled);
 
     set_env_var("B70_HOST_CACHE_DISK", "1");
-    CHECK(!parse_host_prefix_disk_tier_env().config.enabled); // missing dir & MB
+    CHECK(!parse_host_prefix_disk_tier_env().config.enabled);
 
     TempDirGuard td("env");
     const std::string dir_str = td.path.string();
@@ -203,10 +227,12 @@ void test_default_off_opt_in_and_env_contract() {
 
     set_env_var("B70_HOST_CACHE_DISK_MB", "16");
     set_env_var("B70_HOST_CACHE_DISK_STAGING_MB", "2");
+    set_env_var("B70_HOST_CACHE_DISK_RESTORE_MB", "8");
     const auto ok_env = parse_host_prefix_disk_tier_env();
     CHECK(ok_env.config.enabled);
     CHECK(ok_env.config.max_disk_bytes == uint64_t(16) * 1024 * 1024);
     CHECK(ok_env.config.max_staging_bytes == size_t(2) * 1024 * 1024);
+    CHECK(ok_env.config.max_restore_bytes == size_t(8) * 1024 * 1024);
 
     set_env_var("B70_HOST_CACHE_DISK", "0");
     CHECK(!parse_host_prefix_disk_tier_env().config.enabled);
@@ -215,16 +241,15 @@ void test_default_off_opt_in_and_env_contract() {
     set_env_var("B70_HOST_CACHE_DISK_DIR", nullptr);
     set_env_var("B70_HOST_CACHE_DISK_MB", nullptr);
     set_env_var("B70_HOST_CACHE_DISK_STAGING_MB", nullptr);
+    set_env_var("B70_HOST_CACHE_DISK_RESTORE_MB", nullptr);
 }
 
 void test_exact_byte_arithmetic_and_overflow_rejection() {
-    // Overflow checks reject cleanly before any allocation.
     CHECK(!compute_exact_disk_layout(0, {4096}, 4096, 65536).has_value());
     CHECK(!compute_exact_disk_layout(16, {0}, 4096, 65536).has_value());
     CHECK(!compute_exact_disk_layout(16, {std::numeric_limits<uint64_t>::max(), 1}, 4096, 65536).has_value());
-    CHECK(!compute_exact_disk_layout(16, {4096}, 4096, 64).has_value()); // staging smaller than header
+    CHECK(!compute_exact_disk_layout(16, {4096}, 4096, 64).has_value());
 
-    // Exact on-disk byte size matches actual persisted file size byte-for-byte.
     TempDirGuard td("exact");
     HostPrefixDiskTierConfig cfg{};
     cfg.enabled = true;
@@ -234,14 +259,16 @@ void test_exact_byte_arithmetic_and_overflow_rejection() {
     cfg.chunk_bytes = 8192u;
     cfg.start_background_worker = false;
 
+    const auto id = sample_identity();
     HostPrefixDiskTier tier(cfg);
     CHECK(tier.enabled());
-    const auto snap = make_simple_snapshot(sample_key(), make_tokens(21), 11111, 7777, 42);
-    const auto layout = compute_exact_disk_layout(21, {11111, 7777}, cfg.chunk_bytes, cfg.max_staging_bytes);
+    const auto snap = make_simple_snapshot(sample_key(), make_tokens(21), 11111, 7777, 42, 999, false, id);
+    const auto layout = compute_exact_disk_layout(
+        21, {11111, 7777}, cfg.chunk_bytes, cfg.max_staging_bytes, id.serialized_bytes());
     CHECK(layout.has_value());
     CHECK(tier.spill_sync(snap) == DiskTierSpillStatus::Committed);
 
-    const auto fpath = tier.file_path_for(snap.key, snap.tokens);
+    const auto fpath = tier.file_path_for(snap.key, snap.tokens, id);
     CHECK(fpath.has_value());
     CHECK(fs::file_size(*fpath) == layout->total_file_bytes);
     const auto st = tier.stats();
@@ -249,6 +276,9 @@ void test_exact_byte_arithmetic_and_overflow_rejection() {
     CHECK(st.reserved_disk_bytes == 0);
     CHECK(st.peak_staging_bytes <= cfg.max_staging_bytes);
     CHECK(st.peak_staging_leases == 1);
+
+    tier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
 }
 
 void test_dedup_quota_reservation_before_flattening() {
@@ -263,7 +293,6 @@ void test_dedup_quota_reservation_before_flattening() {
 
     HostPrefixDiskTier tier(cfg);
 
-    // 1. Oversize snapshot rejected BEFORE any staging or payload reads.
     const auto huge = make_simple_snapshot(sample_key(), make_tokens(16), 80u * 1024u, 0, 10);
     CHECK(tier.spill_sync(huge) == DiskTierSpillStatus::OversizeSkipped);
     {
@@ -275,32 +304,32 @@ void test_dedup_quota_reservation_before_flattening() {
         CHECK(s.reserved_disk_bytes == 0);
     }
 
-    // 2. Commit a protected snapshot occupying >50% of disk quota.
     const auto prot = make_simple_snapshot(sample_key(), make_tokens(16, 100), 40u * 1024u, 0, 11, 555, true);
     CHECK(tier.spill_sync(prot) == DiskTierSpillStatus::Committed);
     const uint64_t read_after_prot = tier.stats().payload_bytes_read;
     CHECK(read_after_prot == 40u * 1024u);
 
-    // 3. Duplicate snapshot skipped BEFORE reading/flattening any payload bytes.
     CHECK(tier.spill_sync(prot) == DiskTierSpillStatus::DuplicateSkipped);
     {
         const auto s = tier.stats();
         CHECK(s.spills_dedup_skipped == 1);
-        CHECK(s.payload_bytes_read == read_after_prot); // ZERO new bytes read
+        CHECK(s.payload_bytes_read == read_after_prot);
         CHECK(s.reserved_disk_bytes == 0);
     }
 
-    // 4. Quota-full against explicit_protected entry rejected BEFORE reading/flattening any payload bytes.
     const auto cant_fit = make_simple_snapshot(sample_key(), make_tokens(16, 500), 40u * 1024u, 0, 12);
     CHECK(tier.spill_sync(cant_fit) == DiskTierSpillStatus::QuotaFullSkipped);
     {
         const auto s = tier.stats();
         CHECK(s.spills_quota_skipped == 1);
-        CHECK(s.payload_bytes_read == read_after_prot); // ZERO new bytes read
+        CHECK(s.payload_bytes_read == read_after_prot);
         CHECK(s.reserved_disk_bytes == 0);
         CHECK(s.active_staging_leases == 0);
         CHECK(tier.count_process_temp_files() == 0);
     }
+
+    tier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
 }
 
 void test_fault_injection_and_cancellation_rollback() {
@@ -316,7 +345,6 @@ void test_fault_injection_and_cancellation_rollback() {
     HostPrefixDiskTier tier(cfg);
     const auto snap = make_simple_snapshot(sample_key(), make_tokens(20), 24u * 1024u, 8u * 1024u, 77);
 
-    // 1. Mid-stream chunk write failure on chunk index 2.
     tier.set_fault_injector([](size_t chunk_idx, const fs::path&) { return chunk_idx != 2; });
     CHECK(tier.spill_sync(snap) == DiskTierSpillStatus::IoError);
     {
@@ -330,7 +358,6 @@ void test_fault_injection_and_cancellation_rollback() {
         CHECK(tier.count_process_temp_files() == 0);
     }
 
-    // 2. Finalize / pre-rename failure.
     tier.set_fault_injector([](size_t chunk_idx, const fs::path&) {
         return chunk_idx != std::numeric_limits<size_t>::max();
     });
@@ -344,7 +371,6 @@ void test_fault_injection_and_cancellation_rollback() {
         CHECK(tier.count_process_temp_files() == 0);
     }
 
-    // 3. Cancellation checkpoint mid-stream.
     tier.set_fault_injector([&](size_t chunk_idx, const fs::path&) {
         if (chunk_idx == 1) tier.request_cancel_pending();
         return true;
@@ -359,13 +385,15 @@ void test_fault_injection_and_cancellation_rollback() {
         CHECK(tier.count_process_temp_files() == 0);
     }
 
-    // 4. Clear fault & cancel -> succeeds cleanly.
     tier.clear_cancel();
     tier.set_fault_injector({});
     CHECK(tier.spill_sync(snap) == DiskTierSpillStatus::Committed);
     CHECK(tier.stats().committed_disk_bytes > 0);
     CHECK(tier.stats().reserved_disk_bytes == 0);
     CHECK(tier.count_process_temp_files() == 0);
+
+    tier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
 }
 
 void test_live_request_pause_resume_and_zero_idle_churn() {
@@ -397,7 +425,6 @@ void test_live_request_pause_resume_and_zero_idle_churn() {
     const auto snap = make_simple_snapshot(sample_key(), make_tokens(24), 24u * 1024u, 8u * 1024u, 91);
     CHECK(tier.enqueue_spill(snap) == DiskTierSpillStatus::Queued);
 
-    // Wait for worker to reach chunk 1, then trigger a live request.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!entered_chunk1.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -413,16 +440,14 @@ void test_live_request_pause_resume_and_zero_idle_churn() {
         CHECK(paused_s.spills_committed == 0);
         CHECK(paused_s.reserved_disk_bytes == 0);
         CHECK(paused_s.active_staging_leases == 0);
-        CHECK(paused_s.queued_count == 1); // re-queued for resume after live request
+        CHECK(paused_s.queued_count == 1);
         CHECK(tier.count_process_temp_files() == 0);
 
-        // Zero wakeups while parked during live request.
         const uint64_t wakes_before = paused_s.worker_wakeups;
         std::this_thread::sleep_for(std::chrono::milliseconds(120));
         CHECK(tier.stats().worker_wakeups == wakes_before);
     }
 
-    // Live request ended -> worker automatically wakes and finishes spilling.
     CHECK(tier.wait_until_idle(std::chrono::milliseconds(5000)));
     const auto done_s = tier.stats();
     CHECK(done_s.spills_committed == 1);
@@ -430,13 +455,11 @@ void test_live_request_pause_resume_and_zero_idle_churn() {
     CHECK(done_s.reserved_disk_bytes == 0);
     CHECK(tier.count_process_temp_files() == 0);
 
-    // Verify exact restore parity after resume.
     const auto restored = tier.restore_longest_prefix(snap.key, snap.tokens.data(), snap.tokens.size());
     CHECK(restored.status == DiskTierRestoreStatus::Ok);
     CHECK(restored.entry.has_value());
     CHECK(entries_equal_byte_for_byte(*restored.entry, materialize_ram_entry(snap)));
 
-    // Zero idle CPU churn when queue is empty.
     const uint64_t wakes_idle_start = tier.stats().worker_wakeups;
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     const auto after_idle = tier.stats();
@@ -459,7 +482,6 @@ void test_live_request_pause_resume_and_zero_idle_churn() {
     CHECK(full_tier.wait_until_idle(std::chrono::milliseconds(5000)));
     CHECK(full_tier.stats().spills_committed == 1);
 
-    // Enqueue an item that fits max_disk_bytes individually, but cannot fit because prot is explicit_protected.
     const auto blocked = make_simple_snapshot(sample_key(), make_tokens(16, 200), 40u * 1024u, 0, 93);
     CHECK(full_tier.enqueue_spill(blocked) == DiskTierSpillStatus::Queued);
     CHECK(full_tier.wait_until_idle(std::chrono::milliseconds(5000)));
@@ -468,11 +490,15 @@ void test_live_request_pause_resume_and_zero_idle_churn() {
     CHECK(full_s1.queued_count == 0);
     CHECK(full_s1.reserved_disk_bytes == 0);
 
-    // Worker must sleep with ZERO spin wakes while tier stays full and unchanged.
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     const auto full_s2 = full_tier.stats();
     CHECK(full_s2.worker_wakeups == full_s1.worker_wakeups);
     CHECK(full_s2.worker_noop_wakes == 0);
+
+    tier.shutdown();
+    full_tier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
+    CHECK(count_all_entries_recursive(td_full.path) == 0);
 }
 
 void test_divergent_branch_and_hot_shared_prefix_protection() {
@@ -489,8 +515,6 @@ void test_divergent_branch_and_hot_shared_prefix_protection() {
     HostPrefixDiskTier tier(cfg);
     const HostCacheKey k = sample_key();
 
-    // Part A: Linear chain P0 (hot: 3 hits) -> P1 (cold: 0 hits) -> P2.
-    // P1 must be pruned as a superseded linear ancestor; hot P0 must survive.
     const auto t0 = make_tokens(16, 1000);
     auto t1 = t0;
     for (int i = 0; i < 16; ++i) t1.push_back(2000 + i);
@@ -503,22 +527,19 @@ void test_divergent_branch_and_hot_shared_prefix_protection() {
 
     CHECK(tier.spill_sync(p0) == DiskTierSpillStatus::Committed);
     for (int h = 0; h < 3; ++h) {
-        const auto rr = tier.restore_longest_prefix(k, t0.data(), t0.size());
-        CHECK(rr.status == DiskTierRestoreStatus::Ok);
+        CHECK(tier.restore_longest_prefix(k, t0.data(), t0.size()).status == DiskTierRestoreStatus::Ok);
     }
     CHECK(tier.spill_sync(p1) == DiskTierSpillStatus::Committed);
-    CHECK(tier.contains_exact(k, t0)); // hot P0 survived P1 commit
+    CHECK(tier.contains_exact(k, t0));
     CHECK(tier.contains_exact(k, t1));
 
     CHECK(tier.spill_sync(p2) == DiskTierSpillStatus::Committed);
-    CHECK(tier.contains_exact(k, t0));  // hot shared prefix protected!
-    CHECK(!tier.contains_exact(k, t1)); // cold linear ancestor P1 pruned!
+    CHECK(tier.contains_exact(k, t0));
+    CHECK(!tier.contains_exact(k, t1));
     CHECK(tier.contains_exact(k, t2));
     CHECK(tier.stats().ancestors_pruned == 1);
     CHECK(tier.stats().protected_skips >= 2);
 
-    // Part B: Divergent branch point B1 (cold: hit_count=2 < min_hits=3, observed two distinct
-    // continuation tokens 7001 vs 7002) must survive when B2_left and B2_right commit!
     const auto b1_toks = make_tokens(20, 5000);
     auto b2_left_toks = b1_toks;
     b2_left_toks.push_back(7001);
@@ -532,16 +553,18 @@ void test_divergent_branch_and_hot_shared_prefix_protection() {
     const auto b2_right = make_simple_snapshot(k, b2_right_toks, 8192, 0, 303);
 
     CHECK(tier.spill_sync(b1) == DiskTierSpillStatus::Committed);
-    // Two divergent prefix queries against B1 (hit_count becomes 2, still < min_hits=3!).
     CHECK(tier.restore_longest_prefix(k, b2_left_toks.data(), b2_left_toks.size()).status == DiskTierRestoreStatus::Ok);
     CHECK(tier.restore_longest_prefix(k, b2_right_toks.data(), b2_right_toks.size()).status == DiskTierRestoreStatus::Ok);
 
     CHECK(tier.spill_sync(b2_left) == DiskTierSpillStatus::Committed);
-    CHECK(tier.contains_exact(k, b1_toks)); // protected as divergent branch despite hit_count < min_hits!
+    CHECK(tier.contains_exact(k, b1_toks));
     CHECK(tier.spill_sync(b2_right) == DiskTierSpillStatus::Committed);
     CHECK(tier.contains_exact(k, b1_toks));
     CHECK(tier.contains_exact(k, b2_left_toks));
     CHECK(tier.contains_exact(k, b2_right_toks));
+
+    tier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
 }
 
 void test_checksum_tamper_detection_and_ram_parity() {
@@ -557,7 +580,6 @@ void test_checksum_tamper_detection_and_ram_parity() {
     HostPrefixDiskTier tier(cfg);
     HostPrefixCache ram_cache(true, 4u * 1024u * 1024u, 16);
 
-    // Non-power-of-2 multi-rank snapshot saved to both RAM HostPrefixCache and DiskTier.
     const auto snap = make_simple_snapshot(sample_key(1), make_tokens(33, 900), 13579, 9871, 505, 1234);
     HostCacheEntry ram_entry = materialize_ram_entry(snap);
     CHECK(ram_cache.insert(std::move(ram_entry)));
@@ -569,7 +591,7 @@ void test_checksum_tamper_detection_and_ram_parity() {
     CHECK(disk_hit.status == DiskTierRestoreStatus::Ok && disk_hit.entry.has_value());
     CHECK(entries_equal_byte_for_byte(*ram_hit, *disk_hit.entry));
 
-    // Tamper 1: flip 1 byte in the middle of the payload -> caught by per-chunk XXH64.
+    // Tamper 1: flip 1 byte in middle of payload -> caught by per-chunk XXH64.
     {
         const auto fp = tier.file_path_for(snap.key, snap.tokens);
         CHECK(fp.has_value());
@@ -587,10 +609,10 @@ void test_checksum_tamper_detection_and_ram_parity() {
         const auto bad = tier.restore_longest_prefix(snap.key, snap.tokens.data(), snap.tokens.size());
         CHECK(bad.status == DiskTierRestoreStatus::Corrupt);
         CHECK(!bad.entry.has_value());
-        CHECK(!fs::exists(*fp)); // corrupt file evicted and unlinked
+        CHECK(!fs::exists(*fp));
     }
 
-    // Tamper 2: flip 1 byte in the header -> caught by metadata XXH64 / magic.
+    // Tamper 2: flip 1 byte in header -> caught by metadata XXH64 / key.
     CHECK(tier.spill_sync(snap) == DiskTierSpillStatus::Committed);
     {
         const auto fp = tier.file_path_for(snap.key, snap.tokens);
@@ -622,12 +644,14 @@ void test_checksum_tamper_detection_and_ram_parity() {
         CHECK(bad.status == DiskTierRestoreStatus::Corrupt);
         CHECK(tier.stats().restores_corrupt == 3);
     }
+
+    tier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
 }
 
 void test_many_turn_cow_stress_bounded_peak_and_parity() {
     TempDirGuard td("cow_stress");
 
-    // Tiny shared COW base: 16 x 4 KiB blocks = 64 KiB physical RAM shared across 64 long logical turns!
     constexpr size_t kBlockBytes = 4096u;
     constexpr size_t kBaseBlocks = 16u;
     constexpr size_t kNumTurns = 64u;
@@ -637,16 +661,12 @@ void test_many_turn_cow_stress_bounded_peak_and_parity() {
         shared_base.push_back(make_block(kBlockBytes, 10000 + i));
     }
 
-    // Each logical snapshot has 2 ranks:
-    //   rank 0: 32 references to shared_base blocks (128 KiB) + 1 unique 4 KiB turn delta = 132 KiB
-    //   rank 1: 32 references to shared_base blocks (128 KiB) + 1 unique 4 KiB turn delta = 132 KiB
-    //   Total logical size per snapshot = 264 KiB; 64 turns = 16.896 MiB logical volume!
-    // Meanwhile max_staging_bytes = 32 KiB and max_disk_bytes = 1.5 MiB!
     HostPrefixDiskTierConfig cfg{};
     cfg.enabled = true;
     cfg.dir = td.path;
-    cfg.max_disk_bytes = 1536u * 1024u; // 1.5 MiB hard ceiling
-    cfg.max_staging_bytes = 32u * 1024u; // 32 KiB hard transient staging ceiling (< 1/8th of one snapshot!)
+    cfg.max_disk_bytes = 1536u * 1024u;
+    cfg.max_staging_bytes = 32u * 1024u;
+    cfg.max_restore_bytes = 512u * 1024u;
     cfg.chunk_bytes = 16u * 1024u;
     cfg.max_queue_depth = 128u;
     cfg.ancestor_prune_min_hits = 2u;
@@ -656,10 +676,10 @@ void test_many_turn_cow_stress_bounded_peak_and_parity() {
     CHECK(tier.enabled());
 
     const HostCacheKey k = sample_key(0);
+    const DiskTierIdentity id = sample_identity("sha256:cow-stress", "muse-1.5", "sess-cow", 2, 0xABCD);
     std::vector<CowSnapshotRef> snapshots;
     snapshots.reserve(kNumTurns);
 
-    // Build 4 independent 16-turn conversations (to exercise both ancestor pruning and LRU eviction).
     for (size_t turn = 0; turn < kNumTurns; ++turn) {
         const size_t conv = turn / 16u;
         const size_t step = turn % 16u;
@@ -672,6 +692,7 @@ void test_many_turn_cow_stress_bounded_peak_and_parity() {
 
         CowSnapshotRef snap{};
         snap.key = k;
+        snap.identity = id;
         snap.tokens = std::move(toks);
         snap.next_tok = static_cast<int32_t>(50000 + turn);
         snap.df2_valid_from = static_cast<int>(step);
@@ -703,25 +724,23 @@ void test_many_turn_cow_stress_bounded_peak_and_parity() {
     CHECK(s.rollbacks == 0);
     CHECK(tier.count_process_temp_files() == 0);
 
-    // Zero idle spin wakes after queue drain.
     const uint64_t wakes_before = s.worker_wakeups;
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     const auto s_idle = tier.stats();
     CHECK(s_idle.worker_wakeups == wakes_before);
     CHECK(s_idle.worker_noop_wakes == 0);
 
-    // Exact byte-for-byte restore parity vs RAM HostPrefixCache on the terminal turns of each conversation.
     HostPrefixCache ram_ref(true, 4u * 1024u * 1024u, 16);
     size_t verified_terminals = 0;
     for (size_t conv = 0; conv < 4; ++conv) {
         const size_t idx = conv * 16u + 15u;
-        if (!tier.contains_exact(k, snapshots[idx].tokens)) continue;
+        if (!tier.contains_exact(k, snapshots[idx].tokens, id)) continue;
         HostCacheEntry expected = materialize_ram_entry(snapshots[idx]);
         CHECK(ram_ref.insert(std::move(expected)));
         const HostCacheEntry* ram_hit = ram_ref.find_longest_prefix(
             k, snapshots[idx].tokens.data(), snapshots[idx].tokens.size());
         const auto disk_hit = tier.restore_longest_prefix(
-            k, snapshots[idx].tokens.data(), snapshots[idx].tokens.size());
+            k, snapshots[idx].tokens.data(), snapshots[idx].tokens.size(), true, false, id);
         CHECK(ram_hit != nullptr);
         CHECK(disk_hit.status == DiskTierRestoreStatus::Ok && disk_hit.entry.has_value());
         if (ram_hit && disk_hit.entry.has_value()) {
@@ -730,11 +749,381 @@ void test_many_turn_cow_stress_bounded_peak_and_parity() {
         }
     }
     CHECK(verified_terminals == 4);
+    CHECK(tier.stats().peak_restore_bytes <= cfg.max_restore_bytes);
+    CHECK(tier.stats().active_restore_bytes == 0);
 
-    // Verify process-local temp cleanup on shutdown.
+    const fs::path owned_dir = tier.instance_dir();
+    CHECK(fs::is_directory(owned_dir));
     tier.shutdown();
     CHECK(!tier.enabled());
-    CHECK(tier.count_process_temp_files() == 0);
+    CHECK(!fs::exists(owned_dir));
+    CHECK(count_all_entries_recursive(td.path) == 0);
+}
+
+// ---- Wave AO Adversarial Tests (explicitly verifying disk state WITHOUT relying on TempDirGuard) ----
+
+void test_adversarial_concurrent_instances_and_unrelated_root_files() {
+    TempDirGuard td("concurrent_root");
+    const fs::path sentinel = td.path / "unrelated_user_file.txt";
+    {
+        std::ofstream f(sentinel, std::ios::binary);
+        f << "DO_NOT_TOUCH_12345";
+    }
+
+    HostPrefixDiskTierConfig cfg{};
+    cfg.enabled = true;
+    cfg.dir = td.path;
+    cfg.max_disk_bytes = 512u * 1024u;
+    cfg.max_staging_bytes = 32u * 1024u;
+    cfg.chunk_bytes = 8192u;
+    cfg.start_background_worker = true;
+
+    HostPrefixDiskTier tier1(cfg);
+    HostPrefixDiskTier tier2(cfg);
+    CHECK(tier1.enabled() && tier2.enabled());
+    const fs::path dir1 = tier1.instance_dir();
+    const fs::path dir2 = tier2.instance_dir();
+    CHECK(!dir1.empty() && !dir2.empty() && dir1 != dir2);
+    CHECK(fs::is_directory(dir1) && fs::is_directory(dir2));
+
+    const auto key = sample_key();
+    const auto toks = make_tokens(20, 420);
+    const auto id1 = sample_identity("art1", "mod1", "sess1", 1, 1);
+    const auto id2 = sample_identity("art2", "mod2", "sess2", 1, 2);
+    const auto snap1 = make_simple_snapshot(key, toks, 12u * 1024u, 0, 1001, 111, false, id1);
+    const auto snap2 = make_simple_snapshot(key, toks, 12u * 1024u, 0, 2002, 222, false, id2);
+
+    // Concurrent enqueue & drain on both instances sharing the exact same root directory.
+    std::thread th1([&] {
+        CHECK(tier1.enqueue_spill(snap1) == DiskTierSpillStatus::Queued);
+        CHECK(tier1.wait_until_idle(std::chrono::milliseconds(5000)));
+    });
+    std::thread th2([&] {
+        CHECK(tier2.enqueue_spill(snap2) == DiskTierSpillStatus::Queued);
+        CHECK(tier2.wait_until_idle(std::chrono::milliseconds(5000)));
+    });
+    th1.join();
+    th2.join();
+
+    // Verify zero cross-contamination between the two instances.
+    const auto r1 = tier1.restore_longest_prefix(key, toks.data(), toks.size(), true, false, id1);
+    const auto r2 = tier2.restore_longest_prefix(key, toks.data(), toks.size(), true, false, id2);
+    CHECK(r1.status == DiskTierRestoreStatus::Ok && r1.entry.has_value());
+    CHECK(r2.status == DiskTierRestoreStatus::Ok && r2.entry.has_value());
+    CHECK(entries_equal_byte_for_byte(*r1.entry, materialize_ram_entry(snap1)));
+    CHECK(entries_equal_byte_for_byte(*r2.entry, materialize_ram_entry(snap2)));
+
+    // Shutting down tier1 removes ONLY dir1, leaving tier2 and sentinel completely intact!
+    tier1.shutdown();
+    CHECK(!fs::exists(dir1));
+    CHECK(fs::is_directory(dir2));
+    const auto r2_after = tier2.restore_longest_prefix(key, toks.data(), toks.size(), true, false, id2);
+    CHECK(r2_after.status == DiskTierRestoreStatus::Ok && r2_after.entry.has_value());
+    CHECK(entries_equal_byte_for_byte(*r2_after.entry, materialize_ram_entry(snap2)));
+
+    // Shutting down tier2 removes dir2, leaving ONLY the unrelated sentinel file in root!
+    tier2.shutdown();
+    CHECK(!fs::exists(dir2));
+    CHECK(fs::is_regular_file(sentinel));
+    CHECK(count_all_entries_recursive(td.path) == 1);
+    {
+        std::ifstream f(sentinel, std::ios::binary);
+        std::string content;
+        f >> content;
+        CHECK(content == "DO_NOT_TOUCH_12345");
+    }
+}
+
+void test_adversarial_reconfigure_restart_and_reader_drain() {
+    TempDirGuard td_a("reconf_a");
+    TempDirGuard td_b("reconf_b");
+
+    HostPrefixDiskTierConfig cfg_a{};
+    cfg_a.enabled = true;
+    cfg_a.dir = td_a.path;
+    cfg_a.max_disk_bytes = 512u * 1024u;
+    cfg_a.max_staging_bytes = 32u * 1024u;
+    cfg_a.chunk_bytes = 8192u;
+    cfg_a.start_background_worker = true;
+
+    const auto key = sample_key();
+    const auto id = sample_identity("art-r", "mod-r", "sess-r", 1, 77);
+    const auto snap_a1 = make_simple_snapshot(key, make_tokens(18, 10), 16u * 1024u, 0, 31, 101, false, id);
+    const auto snap_a2 = make_simple_snapshot(key, make_tokens(18, 50), 16u * 1024u, 0, 32, 102, false, id);
+
+    HostPrefixDiskTier tier(cfg_a);
+    const fs::path inst_a = tier.instance_dir();
+    CHECK(tier.spill_sync(snap_a1) == DiskTierSpillStatus::Committed);
+    CHECK(tier.spill_sync(snap_a2) == DiskTierSpillStatus::Committed);
+    CHECK(fs::is_directory(inst_a));
+
+    // Reconfigure across directories (dirA -> dirB): MUST drain, unlink all owned files, and remove inst_a!
+    HostPrefixDiskTierConfig cfg_b = cfg_a;
+    cfg_b.dir = td_b.path;
+    CHECK(tier.configure(cfg_b));
+    const fs::path inst_b = tier.instance_dir();
+    CHECK(!fs::exists(inst_a));
+    CHECK(count_all_entries_recursive(td_a.path) == 0); // explicitly 0 leftover committed/temp files!
+    CHECK(tier.stats().entry_count == 0);
+    CHECK(tier.stats().committed_disk_bytes == 0);
+    CHECK(fs::is_directory(inst_b));
+
+    // Commit in dirB, then test teardown draining an ACTIVE concurrent reader!
+    CHECK(tier.spill_sync(snap_a1) == DiskTierSpillStatus::Committed);
+    std::atomic<bool> reader_entered{false};
+    std::atomic<bool> allow_reader_finish{false};
+    tier.set_restore_hook([&](const fs::path&) {
+        reader_entered.store(true, std::memory_order_release);
+        while (!allow_reader_finish.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    DiskTierRestoreResult reader_res{};
+    std::thread reader_th([&] {
+        reader_res = tier.restore_longest_prefix(key, snap_a1.tokens.data(), snap_a1.tokens.size(), true, false, id);
+    });
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!reader_entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(reader_entered.load(std::memory_order_acquire));
+
+    std::atomic<bool> shutdown_done{false};
+    std::thread shut_th([&] {
+        tier.shutdown();
+        shutdown_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    // shutdown() MUST still be waiting for the active reader before unlinking files!
+    CHECK(!shutdown_done.load(std::memory_order_acquire));
+    CHECK(fs::is_directory(inst_b));
+
+    allow_reader_finish.store(true, std::memory_order_release);
+    reader_th.join();
+    shut_th.join();
+
+    CHECK(shutdown_done.load(std::memory_order_acquire));
+    CHECK(reader_res.status == DiskTierRestoreStatus::Ok && reader_res.entry.has_value());
+    CHECK(entries_equal_byte_for_byte(*reader_res.entry, materialize_ram_entry(snap_a1)));
+    CHECK(!fs::exists(inst_b));
+    CHECK(count_all_entries_recursive(td_b.path) == 0); // 0 leftover files after drained teardown!
+
+    // Restart in same root (td_b): starts clean with 0 recovered entries and cleans up on destructor.
+    {
+        HostPrefixDiskTier restarted(cfg_b);
+        CHECK(restarted.enabled());
+        CHECK(restarted.stats().entry_count == 0);
+        const auto miss = restarted.restore_longest_prefix(
+            key, snap_a1.tokens.data(), snap_a1.tokens.size(), true, false, id);
+        CHECK(miss.status == DiskTierRestoreStatus::Miss);
+        CHECK(restarted.spill_sync(snap_a2) == DiskTierSpillStatus::Committed);
+    }
+    CHECK(count_all_entries_recursive(td_b.path) == 0); // destructor removed everything cleanly!
+}
+
+void test_adversarial_fail_closed_unlink_accounting() {
+    TempDirGuard td("unlink_fail");
+    HostPrefixDiskTierConfig cfg{};
+    cfg.enabled = true;
+    cfg.dir = td.path;
+    cfg.max_disk_bytes = 96u * 1024u;
+    cfg.max_staging_bytes = 32u * 1024u;
+    cfg.chunk_bytes = 8192u;
+    cfg.start_background_worker = false;
+
+    HostPrefixDiskTier tier(cfg);
+    const auto key = sample_key();
+    const auto s1 = make_simple_snapshot(key, make_tokens(16, 100), 40u * 1024u, 0, 41);
+    const auto s2 = make_simple_snapshot(key, make_tokens(16, 200), 40u * 1024u, 0, 42);
+    const auto s3 = make_simple_snapshot(key, make_tokens(16, 300), 40u * 1024u, 0, 43);
+
+    CHECK(tier.spill_sync(s1) == DiskTierSpillStatus::Committed);
+    CHECK(tier.spill_sync(s2) == DiskTierSpillStatus::Committed);
+    const uint64_t bytes_before = tier.stats().committed_disk_bytes;
+    CHECK(bytes_before > 80u * 1024u && bytes_before <= cfg.max_disk_bytes);
+
+    // Simulate OS unlink failure: eviction MUST NOT subtract bytes (fail-closed quota!).
+    tier.set_unlink_fault_injector([](const fs::path&) { return false; });
+    CHECK(tier.spill_sync(s3) == DiskTierSpillStatus::QuotaFullSkipped);
+    {
+        const auto st = tier.stats();
+        CHECK(st.unlink_failures >= 2);
+        CHECK(st.evictions == 0);
+        CHECK(st.committed_disk_bytes == bytes_before); // fail-closed: NEVER undercounted!
+        CHECK(st.reserved_disk_bytes == 0);
+        CHECK(st.entry_count == 2);
+    }
+
+    // Also test fail-closed unlink during superseded-ancestor pruning!
+    TempDirGuard td_p("unlink_prune");
+    HostPrefixDiskTierConfig pcfg = cfg;
+    pcfg.dir = td_p.path;
+    pcfg.max_disk_bytes = 256u * 1024u;
+    HostPrefixDiskTier ptier(pcfg);
+    const auto pt0 = make_tokens(16, 900);
+    auto pt1 = pt0;
+    for (int i = 0; i < 16; ++i) pt1.push_back(950 + i);
+    const auto ps0 = make_simple_snapshot(key, pt0, 16u * 1024u, 0, 51);
+    const auto ps1 = make_simple_snapshot(key, pt1, 16u * 1024u, 0, 52);
+    CHECK(ptier.spill_sync(ps0) == DiskTierSpillStatus::Committed);
+    const uint64_t b0 = ptier.stats().committed_disk_bytes;
+    ptier.set_unlink_fault_injector([](const fs::path&) { return false; });
+    CHECK(ptier.spill_sync(ps1) == DiskTierSpillStatus::Committed);
+    {
+        const auto st = ptier.stats();
+        CHECK(st.unlink_failures >= 1);
+        CHECK(st.ancestors_pruned == 0);
+        CHECK(st.committed_disk_bytes > b0 * 2u - 1024u); // BOTH ps0 and ps1 stay accounted!
+        CHECK(ptier.contains_exact(key, pt0));
+    }
+
+    // Clear unlink fault -> eviction & teardown now reclaim cleanly!
+    tier.set_unlink_fault_injector({});
+    CHECK(tier.spill_sync(s3) == DiskTierSpillStatus::Committed);
+    CHECK(tier.stats().evictions >= 1);
+    CHECK(tier.stats().committed_disk_bytes <= cfg.max_disk_bytes);
+
+    ptier.set_unlink_fault_injector({});
+    tier.shutdown();
+    ptier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
+    CHECK(count_all_entries_recursive(td_p.path) == 0);
+}
+
+void test_adversarial_bounded_restore_memory_cap() {
+    TempDirGuard td("restore_cap");
+    HostPrefixDiskTierConfig cfg{};
+    cfg.enabled = true;
+    cfg.dir = td.path;
+    cfg.max_disk_bytes = 256u * 1024u;
+    cfg.max_staging_bytes = 16u * 1024u;
+    cfg.max_restore_bytes = 24u * 1024u; // tight cap: admits one 12 KiB (+4 KiB read buf = 16 KiB), rejects 32 KiB or 2x16 KiB!
+    cfg.chunk_bytes = 4096u;
+    cfg.start_background_worker = false;
+
+    HostPrefixDiskTier tier(cfg);
+    const auto key = sample_key();
+    const auto small = make_simple_snapshot(key, make_tokens(16, 10), 12u * 1024u, 0, 61);
+    const auto big = make_simple_snapshot(key, make_tokens(16, 80), 32u * 1024u, 0, 62);
+    CHECK(tier.spill_sync(small) == DiskTierSpillStatus::Committed);
+    CHECK(tier.spill_sync(big) == DiskTierSpillStatus::Committed);
+
+    // 1. Single restore exceeding max_restore_bytes rejected BEFORE allocating rank blobs!
+    const auto rej1 = tier.restore_longest_prefix(key, big.tokens.data(), big.tokens.size());
+    CHECK(rej1.status == DiskTierRestoreStatus::RestoreBudgetExceeded);
+    CHECK(!rej1.entry.has_value());
+    CHECK(tier.stats().restores_budget_rejected == 1);
+    CHECK(tier.stats().peak_restore_bytes == 0);
+
+    // 2. Concurrent restore admission: 1st small restore holds 16 KiB; 2nd simultaneous restore needs 32 KiB > 24 KiB!
+    std::atomic<bool> in_hook{false};
+    std::atomic<bool> release{false};
+    tier.set_restore_hook([&](const fs::path&) {
+        in_hook.store(true, std::memory_order_release);
+        while (!release.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    DiskTierRestoreResult r_ok{};
+    std::thread t1([&] {
+        r_ok = tier.restore_longest_prefix(key, small.tokens.data(), small.tokens.size());
+    });
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!in_hook.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(in_hook.load(std::memory_order_acquire));
+
+    const auto rej2 = tier.restore_longest_prefix(key, small.tokens.data(), small.tokens.size());
+    CHECK(rej2.status == DiskTierRestoreStatus::RestoreBudgetExceeded);
+    CHECK(!rej2.entry.has_value());
+    CHECK(tier.stats().restores_budget_rejected == 2);
+    CHECK(tier.stats().peak_restore_bytes <= cfg.max_restore_bytes);
+
+    release.store(true, std::memory_order_release);
+    t1.join();
+    CHECK(r_ok.status == DiskTierRestoreStatus::Ok && r_ok.entry.has_value());
+    CHECK(tier.stats().active_restore_bytes == 0);
+    CHECK(tier.stats().peak_restore_bytes == 16u * 1024u);
+
+    tier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
+}
+
+void test_adversarial_identity_validation_and_file_swap() {
+    TempDirGuard td("identity");
+    HostPrefixDiskTierConfig cfg{};
+    cfg.enabled = true;
+    cfg.dir = td.path;
+    cfg.max_disk_bytes = 512u * 1024u;
+    cfg.max_staging_bytes = 32u * 1024u;
+    cfg.chunk_bytes = 4096u;
+    cfg.start_background_worker = false;
+
+    HostPrefixDiskTier tier(cfg);
+    const auto key = sample_key();
+    const auto toks = make_tokens(20, 700);
+    const auto id_good = sample_identity("sha256:art-A", "qwen4-35b", "sess-A", 2, 0xCAFEBABEull);
+    const auto snap_good = make_simple_snapshot(key, toks, 8192, 4096, 81, 333, false, id_good);
+
+    // Invalid rank_count mismatch on spill rejected cleanly.
+    auto bad_spill = snap_good;
+    bad_spill.identity.rank_count = 1; // ranks.size() == 2
+    CHECK(tier.spill_sync(bad_spill) == DiskTierSpillStatus::InvalidInput);
+
+    CHECK(tier.spill_sync(snap_good) == DiskTierSpillStatus::Committed);
+
+    // 1. Index-level identity checks: wrong artifact, model, session, rank_count, or layout_hash all reject!
+    auto wrong_art = id_good; wrong_art.artifact_id = "sha256:art-B";
+    auto wrong_mod = id_good; wrong_mod.model_id = "muse-1.5";
+    auto wrong_ses = id_good; wrong_ses.session_id = "sess-B";
+    auto wrong_rnk = id_good; wrong_rnk.rank_count = 1;
+    auto wrong_lay = id_good; wrong_lay.layout_hash = 0xDEADBEEFull;
+
+    for (const auto& bad_id : {wrong_art, wrong_mod, wrong_ses, wrong_rnk, wrong_lay}) {
+        const auto rr = tier.restore_longest_prefix(key, toks.data(), toks.size(), true, false, bad_id);
+        CHECK(rr.status == DiskTierRestoreStatus::IdentityMismatch);
+        CHECK(!rr.entry.has_value());
+    }
+    CHECK(tier.stats().restores_identity_mismatch == 5);
+
+    // Exact identity succeeds with byte-for-byte parity.
+    const auto ok = tier.restore_longest_prefix(key, toks.data(), toks.size(), true, false, id_good);
+    CHECK(ok.status == DiskTierRestoreStatus::Ok && ok.entry.has_value());
+    CHECK(entries_equal_byte_for_byte(*ok.entry, materialize_ram_entry(snap_good)));
+
+    // 2. On-disk file-swap attack: overwrite snap_good's .b70c file with a CHECKSUM-VALID .b70c file
+    //    belonging to a different session_id (and a different rank_count in a second swap)!
+    //    Must be rejected as IdentityMismatch BEFORE routing any bytes!
+    {
+        TempDirGuard td_evil("identity_evil");
+        HostPrefixDiskTierConfig evil_cfg = cfg;
+        evil_cfg.dir = td_evil.path;
+        HostPrefixDiskTier evil_tier(evil_cfg);
+
+        const auto id_evil = sample_identity("sha256:art-A", "qwen4-35b", "sess-EVIL", 2, 0xCAFEBABEull);
+        const auto snap_evil = make_simple_snapshot(key, toks, 8192, 4096, 999, 333, false, id_evil);
+        CHECK(evil_tier.spill_sync(snap_evil) == DiskTierSpillStatus::Committed);
+
+        const auto good_fp = tier.file_path_for(key, toks, id_good);
+        const auto evil_fp = evil_tier.file_path_for(key, toks, id_evil);
+        CHECK(good_fp.has_value() && evil_fp.has_value());
+
+        fs::copy_file(*evil_fp, *good_fp, fs::copy_options::overwrite_existing);
+        const auto swapped = tier.restore_longest_prefix(key, toks.data(), toks.size(), true, false, id_good);
+        CHECK(swapped.status == DiskTierRestoreStatus::IdentityMismatch);
+        CHECK(!swapped.entry.has_value());
+        CHECK(!fs::exists(*good_fp)); // tainted file unlinked & removed
+        CHECK(tier.stats().restores_identity_mismatch == 6);
+
+        evil_tier.shutdown();
+        CHECK(count_all_entries_recursive(td_evil.path) == 0);
+    }
+
+    tier.shutdown();
+    CHECK(count_all_entries_recursive(td.path) == 0);
 }
 
 } // namespace
@@ -748,8 +1137,15 @@ int main() {
     test_divergent_branch_and_hot_shared_prefix_protection();
     test_checksum_tamper_detection_and_ram_parity();
     test_many_turn_cow_stress_bounded_peak_and_parity();
+    test_adversarial_concurrent_instances_and_unrelated_root_files();
+    test_adversarial_reconfigure_restart_and_reader_drain();
+    test_adversarial_fail_closed_unlink_accounting();
+    test_adversarial_bounded_restore_memory_cap();
+    test_adversarial_identity_validation_and_file_swap();
 
+    const int checks = g_checks.load(std::memory_order_relaxed);
+    const int failures = g_failures.load(std::memory_order_relaxed);
     std::printf("HOST_PREFIX_DISK_TIER_660_CPU %s checks=%d failures=%d\n",
-                g_failures == 0 ? "PASS" : "FAIL", g_checks, g_failures);
-    return g_failures == 0 ? 0 : 1;
+                failures == 0 ? "PASS" : "FAIL", checks, failures);
+    return failures == 0 ? 0 : 1;
 }
