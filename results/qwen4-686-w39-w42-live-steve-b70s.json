@@ -1,7 +1,7 @@
 {
-  "schema": "arcane.qwen4_686_w39_w42_live.v1",
+  "schema": "arcane.qwen4_686_w39_w42_live.v2",
   "issue": 686,
-  "waves": ["W39", "W42"],
+  "waves": ["W39", "W42", "BN"],
   "host": "steve-b70s",
   "gpu": "Intel(R) Arc(TM) Pro B70 Graphics",
   "pci_bdf": "0000:43:00.0",
@@ -9,41 +9,62 @@
   "kernel": "7.0.0-56-generic",
   "compiler": "Intel(R) oneAPI DPC++/C++ Compiler 2026.3.0 (2026.3.0.20261206)",
   "ocloc": "26.44.40734.11",
-  "git_head": "b3814b4c87005385d6d092303caf03e901c7e166",
-  "timestamp_utc": "2026-12-30T09:50:55Z",
+  "git_head": "adb45443e8",
+  "wave_bn_commit": "6cefde2775",
+  "timestamp_utc": "2026-12-30T13:47:38Z",
   "source_test": "arcane/tests/test_qwen4_w39_w42_686_gpu.cpp",
-  "test_fix_applied": {
-    "file": "arcane/tests/test_qwen4_w39_w42_686_gpu.cpp",
-    "lines": "580-584",
-    "reason": "k_sc_buf/v_sc_buf were declared uint16_t[64] unconditionally; in SYCL GPU mode qwen4_wide_qsa_fast.hpp defines HalfPtr as const sycl::half*, causing 2 compile errors. Guarded declaration with #ifdef B70_SHARED_HOST_ONLY (uint16_t) / #else (sycl::half)."
-  },
+  "engine_rebuild_required": false,
   "host_asan_ubsan": {
     "status": "PASS",
-    "checks": 156,
+    "checks": 160,
     "failures": 0,
-    "output": "QWEN4_W39_W42_686_CPU PASS checks=156 failures=0",
-    "command": "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/src/models arcane/tests/test_qwen4_w39_w42_686_gpu.cpp -o /tmp/w686_gpu/test_qwen4_w39_w42_686_cpu && timeout 120 /tmp/w686_gpu/test_qwen4_w39_w42_686_cpu"
+    "output": "QWEN4_W39_W42_686_CPU PASS checks=160 failures=0",
+    "command": "g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DB70_SHARED_HOST_ONLY -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/src/models arcane/tests/test_qwen4_w39_w42_686_gpu.cpp -o /tmp/w686_bn/test_qwen4_w39_w42_686_cpu && timeout 60 /tmp/w686_bn/test_qwen4_w39_w42_686_cpu"
   },
   "live_gpu": {
     "status": "PASS",
-    "checks": 216,
+    "checks": 220,
     "failures": 0,
-    "output": "QWEN4_W39_W42_686_GPU PASS checks=216 failures=0",
+    "output": "QWEN4_W39_W42_686_GPU PASS checks=220 failures=0",
     "device_line": "GPU device: Intel(R) Arc(TM) Pro B70 Graphics",
-    "build_elapsed_s": 201,
-    "run_elapsed_s": 1,
-    "command": "icpx -fsycl -std=c++20 -O2 -Wall -Wextra -Wno-deprecated-declarations -fsycl-targets=intel_gpu_bmg_g31 -fsycl-device-code-split=per_kernel -fsycl-max-parallel-link-jobs=4 -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas -Iarcane/include/kernels/quant -Iarcane/include/kernels/moe -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm -Iarcane/include/kernels/sampling -Iarcane/src -Iarcane/src/models arcane/tests/test_qwen4_w39_w42_686_gpu.cpp -o /tmp/w686_gpu/test_qwen4_w39_w42_686_gpu",
+    "build_elapsed_s": 244,
+    "command": "icpx -fsycl -fsycl-targets=intel_gpu_bmg_g31 -std=c++20 -O2 -Wall -Wextra -Iarcane/include -Iarcane/include/runtime -Iarcane/include/loaders -Iarcane/include/kernels/dpas -Iarcane/include/kernels/quant -Iarcane/include/kernels/moe -Iarcane/include/kernels/norm_hc -Iarcane/include/kernels/attention -Iarcane/include/kernels/ssm -Iarcane/include/kernels/sampling -Iarcane/src/models arcane/tests/test_qwen4_w39_w42_686_gpu.cpp -o /tmp/w686_bn/test_qwen4_w39_w42_686_gpu",
     "suites": [
       "Host + GPU W39 A2: GatherF16NfKernel bit-exact + padded zero + guard across active={16,17,31,32,33,48,64}",
       "Host + GPU W39 A2: MoeSwigluFwhtF16NfKernel<64,128> finite-only saturation, padded zero, guard sentinels",
       "Host + GPU W39 A3: HeadPackT<true> vs HeadPackT<false> and launch_head_q8p live dispatch + nonfinite propagation across M={16,17,31,32,33,48,64}",
       "Host + GPU W42 B1: row-table QSA (GQA4/8, Q8/FP16) ragged slots/positions, max_slots bounds, causal poison, scratch guard",
-      "Host + GPU W42 B3: PLE BF16x2 packed input reuse (reuse_p=false then reuse_p=true) across M={16,17,31,32,33,48,64}"
+      "Host + GPU W42 B3: PLE BF16x2 packed input reuse (reuse_p=false then reuse_p=true) across M={16,17,31,32,33,48,64}",
+      "Wave BN (6cefde2775): fail-closed NaN/Inf comparators + 4 negative controls (+4 CPU / +4 GPU checks)"
+    ]
+  },
+  "ze_info": {
+    "binary_sha256": "e01391758b1b5a0f71d982b1fe68ce59881fca535d11dcc97ebba470c9b68cbc",
+    "images": 15,
+    "kernels": 1640,
+    "spills": 3,
+    "private_kernels": 0,
+    "thread_buffer_kernels": 9,
+    "qwen4_w39_w42_spills": 0,
+    "qwen4_w39_w42_private": 0,
+    "qwen4_w39_w42_thread_buffer": 0,
+    "preexisting_umbrella_spills": [
+      {"name": "_ZTSN3b7029MoeGroupedIQuantXmxFastKernelILj22ELi6ELi8ELb1EEE", "spill_bytes": 320, "thread_buffer": true},
+      {"name": "_ZTSN3b7012GemvMRKernelILj1014ELi8ELi2EEE", "spill_bytes": 2880, "thread_buffer": true},
+      {"name": "_ZTSN3b7012GemvMRKernelILj1014ELi7ELi2EEE", "spill_bytes": 896, "thread_buffer": true}
     ]
   },
   "gpu_fault_audit": {
-    "since_utc": "2026-12-30 09:50:55",
-    "journalctl_pattern": "xe.*fault|pagefault|GPU HANG|engine reset|catastrophic|ban|reset failed",
+    "pre_faults": 113,
+    "post_faults": 113,
+    "total_new_gpu_faults": 0,
+    "journalctl_pattern": "Engine reset|GPU HANG|Page fault|fault"
+  },
+  "prior_pre_bn_run": {
+    "git_head": "b3814b4c87005385d6d092303caf03e901c7e166",
+    "timestamp_utc": "2026-12-30T09:50:55Z",
+    "host_asan_ubsan": {"status": "PASS", "checks": 156, "failures": 0},
+    "live_gpu": {"status": "PASS", "checks": 216, "failures": 0, "build_elapsed_s": 201, "run_elapsed_s": 1},
     "total_new_gpu_faults": 0
   }
 }
