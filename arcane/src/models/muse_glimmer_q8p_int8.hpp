@@ -1108,13 +1108,10 @@ inline const FewRows& few_rows_env() {
     return on;
 }
 
-// Narrow Q8_0_P matrices (wk / wk+wv, width <= 512) with K > 4096: 26 superblocks split exactly over 13 (2 per thread, SLM 13 KiB) or
-// 26 (1 per thread, SLM 26 KiB) threads per 16-column tile with AHEAD=true prefetch. Row reduction order is fixed for a given WK
-// (not the bits of WK=1: FP32 partial sums add in another order; Balanced / Speed only).
-inline constexpr bool narrow_wk_shape(int width, int K, int M, int narrow_wk) noexcept {
-    return (narrow_wk == 13 || narrow_wk == 26) && M >= 1 && M <= 16 && width > 0 && width <= 512 && (width % 16) == 0 &&
-           K > 4096 && (K % 256) == 0 && ((K / 256) % narrow_wk) == 0;
-}
+#include "muse_narrow_wk_policy.hpp"
+
+// Narrow Q8_0_P matrices (wk / wk+wv, width <= 512) with K > 4096: narrow_wk_shape() is defined in
+// muse_narrow_wk_policy.hpp (host-only, shared with MuseGlimmerGraph and CPU regression tests).
 
 inline void int8_rows(sycl::queue& q, const Args& a, int width, int force_ks = 0, int narrow_wk = 0) {
     if (!force_ks && narrow_wk_shape(width, a.K, a.M, narrow_wk)) {

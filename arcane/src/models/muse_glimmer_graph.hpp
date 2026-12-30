@@ -969,6 +969,10 @@ class MuseGlimmerGraph final : public ModelGraph {
         std::fprintf(stderr, "[Muse] WARN: B70_MUSE_Q8P_NARROW_WK=%s is invalid (want 0, 13 or 26); using 13\n", s);
         return 13;
     }();
+    // Issue #733: gate narrow Q8 WK13/26 to single-rank (tp_ == 1) until TP safety is qualified.
+    int effective_q8p_narrow_wk() const noexcept {
+        return muse::q8p::effective_narrow_wk(tp_, q8p_narrow_wk_);
+    }
     // Wave-2L, auto | 1 | 0, for the exact kernels on prompt chunks of 8 rows and more, that is for Lossless. The bits stay the same.
     // EXACT_TEAM_PREFILL: Q5_K / Q6_K tiles and Q8_0_P in work-groups that share the weights through SLM. EXACT_REUSE_P: Q, K, V and
     // the attention gate read one BF16 split of their x, raw Q5_K among them.
@@ -3074,8 +3078,13 @@ public:
         std::fprintf(stderr, "[Muse] Q4K_raw permuted: q4k_raw_permuted=%zu, dpas_cfg=%s%s\n",
                      q4k_raw_permuted_matrices_, q4k_raw_dpas_on_ ? "on" : "off",
                      q4k_raw_permuted_matrices_ ? " (exact FP32 vs GemvMRKernel/B70_XMX_PREFILL=0)" : "");
-        std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d, q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
-                     q8p_narrow_wk_, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
+        const int eff_narrow_wk = effective_q8p_narrow_wk();
+        if (eff_narrow_wk != q8p_narrow_wk_)
+            std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d (configured=%d, gated to 0 on tp=%d), q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
+                         eff_narrow_wk, q8p_narrow_wk_, tp_, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
+        else
+            std::fprintf(stderr, "[Muse] Q8P narrow: narrow_wk=%d, q4k_raw_fast=%d, q4k_raw_dpas=%d\n",
+                         eff_narrow_wk, int(q4k_raw_fast_on_), int(q4k_raw_dpas_on_));
         std::fprintf(stderr, "[Muse] IQ m16: iq_m16_fast=%d (M=2..%d, Balanced/Speed only, Lossless excluded)\n", int(iq_m16_fast_), muse::iqm16::kMaxRows);
         std::fprintf(stderr, "[Muse] IQ m16 v2: iq_m16_v2=%d\n", int(iq_m16_v2_));
         if (kq_q5k_ + kq_q6k_ + q8p_matrices_)
@@ -4420,10 +4429,11 @@ private:
             need_records(records, same);
             a.kq_tag.x = nullptr;   // after a refusal nothing may be reused
             const size_t cap = muse::i8fast::prefill_packed_bytes(bf16x2_max_k_);
-            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same, 0, p32, q8p_narrow_wk_)
+            const int eff_narrow_wk = effective_q8p_narrow_wk();
+            if (m.type == GGML_Q8_0_P ? gate_up || !muse::q8p::try_int8(queue, m, x, s.prefill_packed, cap, K, M, same, 0, p32, eff_narrow_wk)
                                       : !muse::kq::try_int8(queue, m, x, s.prefill_packed, cap, K, M, gate_up, same, p32_room, p32))
                 return false;
-            if (m.type == GGML_Q8_0_P && !gate_up && !p32 && muse::q8p::narrow_wk_shape(m.width(), K, M, q8p_narrow_wk_))
+            if (m.type == GGML_Q8_0_P && !gate_up && !p32 && muse::q8p::narrow_wk_shape(m.width(), K, M, eff_narrow_wk))
                 q8p_narrow_dispatches_.fetch_add(1, std::memory_order_relaxed);
             a.kq_tag.set(s.use, x, M, K, p32);
             return true;
