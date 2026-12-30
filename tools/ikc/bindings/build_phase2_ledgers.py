@@ -26,6 +26,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import random
 import re
 
 DEFAULT_BASELINES = "spec/ikc/baselines_phase0c_v0.json"
@@ -57,9 +58,144 @@ _RECEIPT_EVIDENCE_KEYS = frozenset({
 })
 
 _NON_RECEIPT_KEYS = frozenset({"manifest_version", "workload_buckets", "oracles", "layouts"})
+_PROVENANCE_AND_P_SUBTREES = frozenset({
+    "matched_comparison_provenance",
+    "baseline_provenance",
+    "preregistration",
+    "zero_diff_isa",
+    "abba",
+})
 _PASS_STATUS_RE = re.compile(r"^(?:pass\d*|passed|ok|verified)$", re.IGNORECASE)
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _COVERAGE_ROUNDING_TOL = 1e-6
 _BUCKET_IDENTITY_KEYS = ("stage", "run_id", "launch_id", "span_id", "kernel", "kernel_name", "op_id", "layer", "receipt")
+
+# One-sided 95% Student-t critical values t_{0.95, df} for df = 1..30 (exact 4-dp NIST table).
+_STUDENT_T_95_ONE_SIDED = {
+    1: 6.3138, 2: 2.9200, 3: 2.3534, 4: 2.1318, 5: 2.0150,
+    6: 1.9432, 7: 1.8946, 8: 1.8595, 9: 1.8331, 10: 1.8125,
+    11: 1.7959, 12: 1.7823, 13: 1.7709, 14: 1.7613, 15: 1.7531,
+    16: 1.7459, 17: 1.7396, 18: 1.7341, 19: 1.7291, 20: 1.7247,
+    21: 1.7207, 22: 1.7171, 23: 1.7139, 24: 1.7109, 25: 1.7081,
+    26: 1.7056, 27: 1.7033, 28: 1.7011, 29: 1.6991, 30: 1.6973,
+}
+
+
+def _student_t_95(df: int) -> float:
+    if df in _STUDENT_T_95_ONE_SIDED:
+        return _STUDENT_T_95_ONE_SIDED[df]
+    # Cornish-Fisher expansion for one-sided 95% Student-t (z = 1.6448536269514722) for df > 30.
+    z = 1.6448536269514722
+    return z + (z ** 3 + z) / (4.0 * df) + (5.0 * z ** 5 + 16.0 * z ** 3 + 3.0 * z) / (96.0 * df * df)
+
+
+def _is_sha256(val) -> bool:
+    return isinstance(val, str) and bool(_SHA256_RE.match(val))
+
+
+def _valid_checkpoint_manifest(ckpt) -> bool:
+    if not isinstance(ckpt, dict) or not ckpt:
+        return False
+    for name, entry in ckpt.items():
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if _is_sha256(entry):
+            continue
+        if isinstance(entry, dict) and _is_sha256(entry.get("sha256")):
+            if any(v is None for v in entry.values()):
+                return False
+            for bk in ("bytes", "size_bytes"):
+                if bk in entry and (type(entry[bk]) is not int or entry[bk] <= 0):
+                    return False
+            continue
+        return False
+    return True
+
+
+def _valid_input_fingerprints(toks) -> bool:
+    if not isinstance(toks, dict) or not toks:
+        return False
+    for key, val in toks.items():
+        if not isinstance(key, str) or not key.strip():
+            return False
+        if _is_sha256(val):
+            continue
+        if isinstance(val, dict) and _is_sha256(val.get("sha256")):
+            if any(v is None for v in val.values()):
+                return False
+            if "token_count" in val and (type(val["token_count"]) is not int or val["token_count"] <= 0):
+                return False
+            continue
+        return False
+    return True
+
+
+def _valid_runner_identity(runner) -> bool:
+    if not isinstance(runner, dict):
+        return False
+    if runner.get("tracked_in_repo") is not True:
+        return False
+    status = runner.get("status")
+    if status is not None and (not isinstance(status, str) or status.startswith(("unavailable", "unqualified")) or status.strip().lower() in ("fail", "failed", "invalid")):
+        return False
+    path = runner.get("recorded_path") if "recorded_path" in runner else runner.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return False
+    norm_p = path.strip().replace("\\", "/")
+    if norm_p.startswith("/") or ".." in norm_p.split("/"):
+        return False
+    if not _is_sha256(runner.get("sha256")):
+        return False
+    ver = runner.get("version")
+    gcommit = runner.get("git_commit")
+    has_ver = isinstance(ver, str) and bool(ver.strip())
+    has_commit = isinstance(gcommit, str) and bool(_GIT_SHA_RE.match(gcommit.strip()))
+    if not (has_ver or has_commit):
+        return False
+    if gcommit is not None and not has_commit:
+        return False
+    if ver is not None and not has_ver:
+        return False
+    return True
+
+
+def _valid_run_config(rc) -> bool:
+    if not isinstance(rc, dict):
+        return False
+    args = rc.get("args")
+    env = rc.get("env")
+    if not isinstance(args, list) or not all(isinstance(a, str) and bool(a) for a in args):
+        return False
+    if not isinstance(env, dict) or not all(
+        isinstance(k, str) and bool(k.strip()) and isinstance(v, str)
+        for k, v in env.items()
+    ):
+        return False
+    return True
+
+
+def _normalized_runner_cmp(runner: dict) -> dict:
+    path = (runner.get("recorded_path") if "recorded_path" in runner else runner.get("path") or "").strip().replace("\\", "/")
+    return {
+        "tracked_in_repo": runner.get("tracked_in_repo"),
+        "path": path,
+        "sha256": str(runner.get("sha256") or "").lower(),
+        "version": runner.get("version").strip() if isinstance(runner.get("version"), str) else None,
+        "git_commit": runner.get("git_commit").strip().lower() if isinstance(runner.get("git_commit"), str) else None,
+    }
+
+
+def _normalized_digest_map(d: dict) -> dict:
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, str):
+            out[k] = v.lower()
+        elif isinstance(v, dict):
+            norm_v = dict(v)
+            norm_v["sha256"] = str(norm_v["sha256"]).lower()
+            out[k] = norm_v
+    return out
 
 FALLBACK_STATUSES = frozenset({
     "measured",
@@ -118,37 +254,47 @@ def resolve_native_fallback(row: dict, t_total_dev_ms_step) -> dict:
 
 
 def _manifest_ready(doc: dict) -> tuple[bool, list[str]]:
-    """Check whether a baseline/candidate doc carries #741 matched-comparison identity."""
+    """Check whether a baseline/candidate doc carries strict #741 matched-comparison identity.
+
+    Rejects fabricated/non-SHA256 dicts (e.g. {"model": "x"}, {"tokens": None}),
+    untracked or non-SHA256 runner strings, and missing/invalid run_config (args/env).
+    """
     if not isinstance(doc, dict):
         return False, ["document_not_dict"]
     prov = doc.get("matched_comparison_provenance")
     if not isinstance(prov, dict):
         return False, ["missing_matched_comparison_provenance"]
     missing = []
-    if prov.get("matched_comparison_status") == "unqualified_for_matched_comparison":
-        missing.append("matched_comparison_status=unqualified_for_matched_comparison")
+    mc_status = prov.get("matched_comparison_status")
+    if mc_status == "unqualified_for_matched_comparison" or (
+        mc_status is not None and mc_status not in ("qualified_for_matched_comparison", "pinned")
+    ):
+        missing.append(f"matched_comparison_status={mc_status!r}")
     ckpt = prov.get("checkpoint_manifest")
     ckpt_status = prov.get("checkpoint_manifest_status")
-    if not isinstance(ckpt, dict) or not ckpt or (isinstance(ckpt_status, str) and ckpt_status.startswith("unavailable")):
+    if (
+        (isinstance(ckpt_status, str) and ckpt_status.startswith(("unavailable", "unqualified")))
+        or not _valid_checkpoint_manifest(ckpt)
+    ):
         missing.append("checkpoint_manifest")
     toks = prov.get("input_token_fingerprints")
     tok_status = prov.get("input_token_fingerprint_status")
-    if not isinstance(toks, dict) or not toks or (isinstance(tok_status, str) and tok_status.startswith("unavailable")):
+    if (
+        (isinstance(tok_status, str) and tok_status.startswith(("unavailable", "unqualified")))
+        or not _valid_input_fingerprints(toks)
+    ):
         missing.append("input_token_fingerprints")
     runner = prov.get("runner_identity")
-    if (
-        not isinstance(runner, dict)
-        or runner.get("tracked_in_repo") is not True
-        or not isinstance(runner.get("sha256"), str)
-        or not runner["sha256"].strip()
-        or (isinstance(runner.get("status"), str) and runner["status"].startswith("unavailable"))
-    ):
+    if not _valid_runner_identity(runner):
         missing.append("runner_identity")
+    run_cfg = prov.get("run_config")
+    if not _valid_run_config(run_cfg):
+        missing.append("run_config")
     return len(missing) == 0, missing
 
 
 def check_matched_comparison_manifest(baseline_doc: dict, candidate_doc: dict) -> dict:
-    """Issue #741 gate: verify checkpoint, input-token, and runner manifests match before stage comparison."""
+    """Issue #741 gate: verify checkpoint, input-token, runner identity, and run_config match."""
     b_ok, b_missing = _manifest_ready(baseline_doc)
     c_ok, c_missing = _manifest_ready(candidate_doc)
     if not b_ok or not c_ok:
@@ -162,9 +308,14 @@ def check_matched_comparison_manifest(baseline_doc: dict, candidate_doc: dict) -
     b_prov = baseline_doc["matched_comparison_provenance"]
     c_prov = candidate_doc["matched_comparison_provenance"]
     mismatches = []
-    for key in ("checkpoint_manifest", "input_token_fingerprints"):
-        if b_prov.get(key) != c_prov.get(key):
-            mismatches.append(key)
+    if _normalized_digest_map(b_prov["checkpoint_manifest"]) != _normalized_digest_map(c_prov["checkpoint_manifest"]):
+        mismatches.append("checkpoint_manifest")
+    if _normalized_digest_map(b_prov["input_token_fingerprints"]) != _normalized_digest_map(c_prov["input_token_fingerprints"]):
+        mismatches.append("input_token_fingerprints")
+    if _normalized_runner_cmp(b_prov["runner_identity"]) != _normalized_runner_cmp(c_prov["runner_identity"]):
+        mismatches.append("runner_identity")
+    if b_prov["run_config"] != c_prov["run_config"]:
+        mismatches.append("run_config")
     if mismatches:
         return {
             "qualified": False,
@@ -190,15 +341,98 @@ def check_w71_copies_agree(root: Path | None = None) -> bool:
     return p_spec.is_file() and p_res.is_file() and p_spec.read_bytes() == p_res.read_bytes()
 
 
-def validate_strict_p_qualification(receipt: dict) -> dict:
+def _valid_aa_pairs(aa_pairs) -> tuple[bool, list[float]]:
+    """Validate >= 3 raw paired A/A device-event durations and check calibration sanity."""
+    if not isinstance(aa_pairs, list) or len(aa_pairs) < 3:
+        return False, []
+    ratios: list[float] = []
+    for pair in aa_pairs:
+        if isinstance(pair, dict):
+            a1, a2 = pair.get("a1_ms"), pair.get("a2_ms")
+        elif isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a1, a2 = pair[0], pair[1]
+        else:
+            return False, []
+        if not (_finite_pos(a1) and _finite_pos(a2)):
+            return False, []
+        ratios.append(float(a1) / float(a2))
+    gmean = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
+    if not (0.95 <= gmean <= 1.05):
+        return False, ratios
+    return True, ratios
+
+
+def _recompute_abba_bounds(block_ratios: list[float], seed: int) -> tuple[float, float, float]:
+    """Independently compute geometric-mean speedup, one-sided 95% Student-t LCB, and bootstrap LCB."""
+    n = len(block_ratios)
+    logs = [math.log(r) for r in block_ratios]
+    mean_log = sum(logs) / n
+    var_log = sum((x - mean_log) ** 2 for x in logs) / (n - 1)
+    sd_log = math.sqrt(var_log)
+    t_crit = _student_t_95(n - 1)
+    t_lcb = math.exp(mean_log - t_crit * sd_log / math.sqrt(n))
+
+    rng = random.Random(seed)
+    n_boot = 2000
+    boot_means = []
+    for _ in range(n_boot):
+        s = 0.0
+        for _ in range(n):
+            s += logs[rng.randrange(n)]
+        boot_means.append(s / n)
+    boot_means.sort()
+    idx = max(0, int(0.05 * n_boot) - 1)
+    b_lcb = math.exp(boot_means[idx])
+    return math.exp(mean_log), t_lcb, b_lcb
+
+
+def _valid_launch_geometry(geom) -> bool:
+    if not isinstance(geom, dict) or not geom:
+        return False
+    for req in ("global_range", "local_range", "sub_group_size", "grf_mode"):
+        if req not in geom:
+            return False
+    for rk in ("global_range", "local_range"):
+        v = geom[rk]
+        if isinstance(v, list):
+            if not v or not all(type(x) is int and x > 0 for x in v):
+                return False
+        elif type(v) is not int or v <= 0:
+            return False
+    if type(geom["sub_group_size"]) is not int or geom["sub_group_size"] <= 0:
+        return False
+    if not (isinstance(geom["grf_mode"], (str, int)) and not isinstance(geom["grf_mode"], bool)):
+        return False
+    if isinstance(geom["grf_mode"], str) and not geom["grf_mode"].strip():
+        return False
+    return True
+
+
+def _valid_resource_record(res) -> bool:
+    if not isinstance(res, dict):
+        return False
+    for req in ("spill_bytes", "private_bytes", "thread_buffer_bytes"):
+        if req not in res or type(res[req]) is not int or res[req] < 0:
+            return False
+    return res["spill_bytes"] == 0
+
+
+def validate_strict_p_qualification(receipt: dict, baseline_doc: dict | None = None) -> dict:
     """Issue #746 gate: distinguish E2E non-regression from strict per-bucket P/G2 qualification.
 
     - Preserves experimental and native_fallback labels separately (never promoted to pass).
-    - Host-wall E2E PASS alone cannot satisfy device-timestamp P.
-    - Two repeats alone (even with byte-identical binary) cannot satisfy P without full
-      bound zero-diff prerequisites (ISA, launch geometry, resources, events, calibrated A/A smoke).
-    - Accepts a fully bound device-timestamp preregistered ABBA/BAAB receipt or a fully bound
-      zero-diff ISA receipt with matched checkpoint/workload identity (#741).
+    - Requires preregistration/pinned plan identity (plan_id + 64-hex plan_sha256) and strict
+      #741 matched provenance (checkpoint/input/runner/run_config), cross-checked against
+      baseline_doc or embedded baseline_provenance whenever present.
+    - Rejects self-asserted zero-diff booleans and self-asserted block/LCB claims without
+      tied raw measurements.
+    - Path A (zero-diff ISA): requires verifiable baseline & candidate ISA SHA-256, launch
+      geometry, launch args SHA-256, resource records (0 spill), event lists, recomputed
+      equality on all five, PLUS >= 3 raw paired device-event A/A smoke measurements.
+    - Path B (device-timestamp ABBA/BAAB): requires timing_domain == 'device_timestamp',
+      >= 3 raw paired ABBA/BAAB device-event blocks, >= 3 raw paired A/A calibration pairs,
+      and independently recomputes speedup + one-sided 95% Student-t & bootstrap LCBs,
+      rejecting missing or contradictory claimed bounds.
     """
     if not isinstance(receipt, dict):
         return {"qualified": False, "strict_p_status": "unqualified", "reason": "receipt_not_dict"}
@@ -207,7 +441,21 @@ def validate_strict_p_qualification(receipt: dict) -> dict:
     if receipt.get("native_fallback") is True or receipt.get("status") == "native_fallback":
         return {"qualified": False, "strict_p_status": "native_fallback", "reason": "native_fallback_kept_separate"}
 
-    # Check matched manifest provenance (#741) when present or required.
+    # 1. Preregistration / pinned plan identity required for strict P/G2 promotion.
+    prereg = receipt.get("preregistration")
+    if (
+        not isinstance(prereg, dict)
+        or not isinstance(prereg.get("plan_id"), str)
+        or not prereg["plan_id"].strip()
+        or not _is_sha256(prereg.get("plan_sha256"))
+    ):
+        return {
+            "qualified": False,
+            "strict_p_status": "unqualified",
+            "reason": "missing_or_invalid_preregistration_plan",
+        }
+
+    # 2. Strict #741 matched provenance check (and baseline comparison whenever baseline supplied).
     manifest_ok, manifest_missing = _manifest_ready(receipt)
     if not manifest_ok:
         return {
@@ -215,21 +463,57 @@ def validate_strict_p_qualification(receipt: dict) -> dict:
             "strict_p_status": "unqualified",
             "reason": "missing_matched_manifest_identity: " + ", ".join(manifest_missing),
         }
+    compare_base = baseline_doc
+    if compare_base is None and "baseline_provenance" in receipt:
+        compare_base = {"matched_comparison_provenance": receipt.get("baseline_provenance")}
+    if compare_base is not None:
+        cmp_res = check_matched_comparison_manifest(compare_base, receipt)
+        if not cmp_res["qualified"]:
+            detail = cmp_res["mismatches"] or cmp_res["baseline_missing"] or cmp_res["candidate_missing"]
+            return {
+                "qualified": False,
+                "strict_p_status": "unqualified",
+                "reason": "baseline_provenance_mismatch: " + ", ".join(detail),
+            }
 
-    # Path A: Fully bound zero-diff ISA shortcut (§2.1)
+    # 3. Path A: Verified zero-diff ISA / launch / argument / resource / event evidence (§2.1).
+    #    Self-asserted boolean flags alone are NEVER accepted!
     zd = receipt.get("zero_diff_isa")
     if isinstance(zd, dict):
-        req_zd = ("isa_exact", "launch_geometry_exact", "resources_exact", "events_exact", "calibrated_aa_e2e_smoke")
-        missing_zd = [k for k in req_zd if zd.get(k) is not True]
-        if not missing_zd:
-            return {"qualified": True, "strict_p_status": "pass", "basis": "bound_zero_diff_isa"}
-        return {
-            "qualified": False,
-            "strict_p_status": "unqualified",
-            "reason": "incomplete_zero_diff_prerequisites: " + ", ".join(missing_zd),
-        }
+        if not (_is_sha256(zd.get("baseline_isa_sha256")) and _is_sha256(zd.get("candidate_isa_sha256"))):
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_isa_sha256"}
+        if zd["baseline_isa_sha256"].lower() != zd["candidate_isa_sha256"].lower():
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "isa_sha256_mismatch"}
 
-    # Path B: Preregistered calibrated device-timestamp ABBA/BAAB (§2.1)
+        if not (_valid_launch_geometry(zd.get("baseline_launch_geometry")) and _valid_launch_geometry(zd.get("candidate_launch_geometry"))):
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_launch_geometry"}
+        if zd["baseline_launch_geometry"] != zd["candidate_launch_geometry"]:
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "launch_geometry_mismatch"}
+
+        if not (_is_sha256(zd.get("baseline_launch_args_sha256")) and _is_sha256(zd.get("candidate_launch_args_sha256"))):
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_launch_args_sha256"}
+        if zd["baseline_launch_args_sha256"].lower() != zd["candidate_launch_args_sha256"].lower():
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "launch_args_sha256_mismatch"}
+
+        if not (_valid_resource_record(zd.get("baseline_resources")) and _valid_resource_record(zd.get("candidate_resources"))):
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_resource_records"}
+        if zd["baseline_resources"] != zd["candidate_resources"]:
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "resource_records_mismatch"}
+
+        b_ev = zd.get("baseline_events")
+        c_ev = zd.get("candidate_events")
+        if not (isinstance(b_ev, list) and b_ev and isinstance(c_ev, list) and c_ev):
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_event_evidence"}
+        if b_ev != c_ev:
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "events_mismatch"}
+
+        aa_ok, _ = _valid_aa_pairs(zd.get("aa_smoke_pairs"))
+        if not aa_ok:
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_aa_smoke_pairs"}
+
+        return {"qualified": True, "strict_p_status": "pass", "basis": "bound_zero_diff_isa"}
+
+    # 4. Path B: Preregistered calibrated device-timestamp ABBA/BAAB with raw paired timings (§2.1).
     domain = receipt.get("timing_domain")
     if domain != "device_timestamp":
         return {
@@ -240,22 +524,63 @@ def validate_strict_p_qualification(receipt: dict) -> dict:
     abba = receipt.get("abba")
     if not isinstance(abba, dict):
         return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_abba_evidence"}
-    n_blocks = abba.get("n_blocks")
-    aa = abba.get("aa_samples")
-    t_lcb = abba.get("student_t_lcb")
-    b_lcb = abba.get("bootstrap_lcb")
-    if type(n_blocks) is not int or n_blocks < 3:
-        return {"qualified": False, "strict_p_status": "unqualified", "reason": f"insufficient_abba_blocks:{n_blocks!r}"}
-    if not isinstance(aa, list) or len(aa) < 3 or not all(_finite_pos(x) for x in aa):
-        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_aa_calibration"}
-    if not (_finite_pos(t_lcb) and _finite_pos(b_lcb)):
-        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_confidence_bounds"}
+
+    blocks = abba.get("blocks")
+    if not isinstance(blocks, list) or len(blocks) < 3:
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": f"insufficient_raw_abba_blocks:{len(blocks) if isinstance(blocks, list) else None!r}"}
+    if "n_blocks" in abba and (type(abba["n_blocks"]) is not int or abba["n_blocks"] != len(blocks)):
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "contradictory_n_blocks"}
+
+    block_ratios: list[float] = []
+    for idx, blk in enumerate(blocks):
+        if not isinstance(blk, dict):
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": f"invalid_block_{idx}"}
+        order = blk.get("order")
+        if order not in ("ABBA", "BAAB"):
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": f"invalid_block_order_{idx}:{order!r}"}
+        a1, b1, b2, a2 = blk.get("a1_ms"), blk.get("b1_ms"), blk.get("b2_ms"), blk.get("a2_ms")
+        if not (_finite_pos(a1) and _finite_pos(b1) and _finite_pos(b2) and _finite_pos(a2)):
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": f"non_positive_or_missing_device_timestamps_block_{idx}"}
+        base_mean = 0.5 * (float(a1) + float(a2))
+        cand_mean = 0.5 * (float(b1) + float(b2))
+        block_ratios.append(base_mean / cand_mean)
+
+    aa_ok, _ = _valid_aa_pairs(abba.get("aa_pairs"))
+    if not aa_ok:
+        return {"qualified": False, "strict_p_status": "unqualified", "reason": "missing_or_invalid_raw_aa_pairs"}
+
     threshold = abba.get("threshold", 0.99)
     if not _finite_pos(threshold) or float(threshold) < 0.99:
         return {"qualified": False, "strict_p_status": "unqualified", "reason": f"invalid_threshold:{threshold!r}"}
-    if float(t_lcb) < float(threshold) or float(b_lcb) < float(threshold):
-        return {"qualified": False, "strict_p_status": "inconclusive", "reason": "lcb_below_threshold"}
-    return {"qualified": True, "strict_p_status": "pass", "basis": "device_timestamp_abba"}
+
+    seed = int(prereg["plan_sha256"][:8], 16)
+    recomputed_speedup, recomputed_t_lcb, recomputed_b_lcb = _recompute_abba_bounds(block_ratios, seed=seed)
+
+    # Reject claimed LCBs that contradict (inflate beyond tolerance) the independently recomputed bounds.
+    if "student_t_lcb" in abba:
+        if not _finite_pos(abba["student_t_lcb"]) or float(abba["student_t_lcb"]) > recomputed_t_lcb + 1e-3:
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "contradictory_claimed_student_t_lcb"}
+    if "bootstrap_lcb" in abba:
+        if not _finite_pos(abba["bootstrap_lcb"]) or float(abba["bootstrap_lcb"]) > recomputed_b_lcb + 1e-3:
+            return {"qualified": False, "strict_p_status": "unqualified", "reason": "contradictory_claimed_bootstrap_lcb"}
+
+    if recomputed_t_lcb < float(threshold) or recomputed_b_lcb < float(threshold):
+        return {
+            "qualified": False,
+            "strict_p_status": "inconclusive",
+            "reason": "recomputed_lcb_below_threshold",
+            "recomputed_speedup": round(recomputed_speedup, 6),
+            "recomputed_t_lcb": round(recomputed_t_lcb, 6),
+            "recomputed_bootstrap_lcb": round(recomputed_b_lcb, 6),
+        }
+    return {
+        "qualified": True,
+        "strict_p_status": "pass",
+        "basis": "device_timestamp_abba",
+        "recomputed_speedup": round(recomputed_speedup, 6),
+        "recomputed_t_lcb": round(recomputed_t_lcb, 6),
+        "recomputed_bootstrap_lcb": round(recomputed_b_lcb, 6),
+    }
 
 
 def _value_has_failure(obj) -> bool:
@@ -282,6 +607,9 @@ def _value_has_failure(obj) -> bool:
             else:
                 return True
         for k, v in obj.items():
+            if k in _PROVENANCE_AND_P_SUBTREES:
+                # Validated by strict typed #741 / #746 schemas in validate_strict_p_qualification().
+                continue
             if k in _RECEIPT_EVIDENCE_KEYS:
                 if v is False or v is None or v == 0:
                     return True
@@ -614,8 +942,9 @@ def _all_numbers_finite(obj) -> bool:
     return True
 
 
-def _receipt_exists_on_disk(bucket: dict, root: Path) -> bool:
-    """True only for a readable strict JSON dict receipt with finite numbers and non-empty passing evidence."""
+def _receipt_exists_on_disk(bucket: dict, root: Path, baseline_doc: dict | None = None) -> bool:
+    """True only for a readable strict JSON dict receipt that passes both structural checks
+    AND strict #741/#746 provenance + device-timestamp/zero-diff P qualification."""
     receipt = bucket.get("receipt")
     if not isinstance(receipt, str) or not receipt.strip():
         return False
@@ -634,30 +963,40 @@ def _receipt_exists_on_disk(bucket: dict, root: Path) -> bool:
         return False
     if _value_has_failure(data):
         return False
+    has_evidence = False
     for key in _RECEIPT_EVIDENCE_KEYS:
         if key not in data:
             continue
         val = data[key]
         if isinstance(val, bool):
             if val is True:
-                return True
+                has_evidence = True
+                break
         elif isinstance(val, (int, float)):
             if _finite_pos(val):
-                return True
+                has_evidence = True
+                break
         elif isinstance(val, str):
             if _PASS_STATUS_RE.match(val.strip()):
-                return True
+                has_evidence = True
+                break
         elif isinstance(val, dict):
             if val:
-                return True
+                has_evidence = True
+                break
         elif isinstance(val, list):
             if (
                 val
                 and all(item is not None and item is not False for item in val)
                 and all(_PASS_STATUS_RE.match(item.strip()) for item in val if isinstance(item, str))
             ):
-                return True
-    return False
+                has_evidence = True
+                break
+    if not has_evidence:
+        return False
+    # Enforce #741 matched provenance + #746 strict P/G2 qualification at the promotion boundary.
+    p_res = validate_strict_p_qualification(data, baseline_doc=baseline_doc)
+    return p_res.get("qualified") is True
 
 
 def _bucket_interval(bucket: dict) -> tuple[bool, tuple[float, float] | None]:
@@ -727,7 +1066,13 @@ def _bucket_attribution_key(
     return True, (mname, bname, interval, tuple(extras))
 
 
-def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path | None = None) -> tuple:
+def compute_shares(
+    row: dict,
+    ledger_kind: str,
+    manifest_map: dict,
+    root: Path | None = None,
+    baseline_doc: dict | None = None,
+) -> tuple:
     """Return (S_contracted, S_g2_passed) using exact consensus-plan formulas.
 
     S_contracted = T_G1 / T_total_dev (full T_total_dev denominator).
@@ -808,7 +1153,7 @@ def compute_shares(row: dict, ledger_kind: str, manifest_map: dict, root: Path |
         if (
             b.get("g2_passed") is True
             and manifest.get("status") == "stable"
-            and _receipt_exists_on_disk(b, root)
+            and _receipt_exists_on_disk(b, root, baseline_doc=baseline_doc)
         ):
             g2_sum += ms
             if not math.isfinite(g2_sum):
@@ -889,7 +1234,14 @@ def _phase2_gap_reason(row: dict, ledger_kind: str, s_g2, v2: bool = False) -> s
     return "; ".join(reasons) if reasons else None
 
 
-def _build_row(base_row: dict, ledger_kind: str, phase2a: dict, manifest_map: dict, root: Path | None = None) -> dict:
+def _build_row(
+    base_row: dict,
+    ledger_kind: str,
+    phase2a: dict,
+    manifest_map: dict,
+    root: Path | None = None,
+    baseline_doc: dict | None = None,
+) -> dict:
     row = dict(base_row)
     fam = row["family"]
     row["ledger"] = ledger_kind
@@ -910,7 +1262,16 @@ def _build_row(base_row: dict, ledger_kind: str, phase2a: dict, manifest_map: di
                 row["unattributed_gap_ms_step"] = round(dec["gpu_span_ms_step"] - dec["gpu_busy_ms_step"], 6)
             source_receipt = _PHASE2A_SOURCE
 
-    s_contracted, s_g2 = compute_shares(row, ledger_kind, manifest_map, root=root)
+    # Wire #741 fallback accounting resolution directly at row build time.
+    # Preserves historical rows verbatim when explicit status/metrics are already consistent,
+    # and enforces null share whenever the device denominator is absent.
+    fallback_resolved = resolve_native_fallback(row, row.get("t_total_dev_ms_step"))
+    row["native_fallback_status"] = fallback_resolved["native_fallback_status"]
+    row["native_fallback_ms_step"] = fallback_resolved["native_fallback_ms_step"]
+    row["native_fallback_share"] = fallback_resolved["native_fallback_share"]
+
+    # Wire #741 provenance + #746 strict P/G2 qualification directly at coverage promotion boundary.
+    s_contracted, s_g2 = compute_shares(row, ledger_kind, manifest_map, root=root, baseline_doc=baseline_doc)
     row["S_contracted"] = s_contracted
     gap_reason = _phase2_gap_reason(row, ledger_kind, s_g2)
     raw_q = str(row.get("quality_class") or "")
@@ -1391,7 +1752,7 @@ def _load_phase2d2(phase2d2, default_source: str | None = None) -> tuple[dict, s
 
 
 def _apply_phase2d2_to_row(row: dict, ledger_kind: str, entry: dict, source_label: str, manifest_map: dict, root: Path | None,
-                           base_row: dict | None = None) -> None:
+                           base_row: dict | None = None, baseline_doc: dict | None = None) -> None:
     prof1 = entry.get("prof1") if isinstance(entry.get("prof1"), dict) else {}
     t_val = entry["t_total_dev_ms_step"] if "t_total_dev_ms_step" in entry else prof1.get("t_total_dev_ms_step")
     row["t_total_dev_ms_step"] = float(t_val)
@@ -1428,7 +1789,7 @@ def _apply_phase2d2_to_row(row: dict, ledger_kind: str, entry: dict, source_labe
     shares_input = dict(row)
     if isinstance(base_row, dict) and "g2_buckets" in base_row:
         shares_input["g2_buckets"] = base_row["g2_buckets"]
-    s_c, s_g2 = compute_shares(shares_input, ledger_kind, manifest_map, root=root)
+    s_c, s_g2 = compute_shares(shares_input, ledger_kind, manifest_map, root=root, baseline_doc=baseline_doc)
     row["S_contracted"] = s_c
     row["S_g2_passed"] = s_g2 if s_g2 is not None else None
     row["S_g2_passed_note"] = (
@@ -1516,7 +1877,7 @@ def _preserve_nemochonk_waiver(row_maps: dict) -> None:
 
 
 def _apply_phase2d2(doc: dict, phase2d2, manifest_map: dict, root: Path | None, source_label: str | None = None,
-                    base_maps: dict | None = None) -> dict:
+                    base_maps: dict | None = None, baseline_doc: dict | None = None) -> dict:
     data, src = _load_phase2d2(phase2d2, source_label)
     l_rows = {r["family"]: r for r in doc["lossless_ledger"]}
     o_rows = {r["family"]: r for r in doc["optin_ledger"]}
@@ -1569,7 +1930,7 @@ def _apply_phase2d2(doc: dict, phase2d2, manifest_map: dict, root: Path | None, 
             ok, reason = validate_phase2d2_record(items[0][1], kind, brow or row)
         if ok:
             brow = base_maps[kind].get(fam) if isinstance(base_maps, dict) and isinstance(base_maps.get(kind), dict) else None
-            _apply_phase2d2_to_row(row, kind, items[0][1], src, manifest_map, root, base_row=brow)
+            _apply_phase2d2_to_row(row, kind, items[0][1], src, manifest_map, root, base_row=brow, baseline_doc=baseline_doc)
             merged_count += 1
         else:
             row["phase2d2_status"] = "rejected: " + str(reason)
@@ -1736,11 +2097,12 @@ def build_ledgers(
 
     lossless_rows = []
     optin_rows = []
+    baseline_prov_doc = baselines if isinstance(baselines, dict) and "matched_comparison_provenance" in baselines else None
     for fid in roster_ids:
         if fid not in l_by_fam or fid not in o_by_fam:
             raise ValueError(f"missing baseline row for family {fid}")
-        l_row = _build_row(l_by_fam[fid], "lossless", phase2a, manifest_map, root=root)
-        o_row = _build_row(o_by_fam[fid], "optin", phase2a, manifest_map, root=root)
+        l_row = _build_row(l_by_fam[fid], "lossless", phase2a, manifest_map, root=root, baseline_doc=baseline_prov_doc)
+        o_row = _build_row(o_by_fam[fid], "optin", phase2a, manifest_map, root=root, baseline_doc=baseline_prov_doc)
         lossless_rows.append(l_row)
         optin_rows.append(o_row)
 
@@ -1783,7 +2145,8 @@ def build_ledgers(
         if schema is not None and schema != LEDGER_V2_SCHEMA:
             raise ValueError(f"--phase2d2 requires schema {LEDGER_V2_SCHEMA!r}, got {schema!r}")
         doc = _apply_phase2d2(doc, phase2d2, manifest_map, root, source_label=phase2d2_source,
-                              base_maps={"lossless": l_by_fam, "optin": o_by_fam})
+                              base_maps={"lossless": l_by_fam, "optin": o_by_fam},
+                              baseline_doc=baseline_prov_doc)
         doc["schema"] = LEDGER_V2_SCHEMA
     elif schema is not None:
         if schema != "ikc-ledgers-phase2-v1":

@@ -20,7 +20,7 @@
       "nemochonk"
     ],
     "kernel_header_root": "arcane/include/kernels",
-    "kernel_headers_scanned": 66,
+    "kernel_headers_scanned": 68,
     "registry_headers_included": true,
     "registry_header_count": 2,
     "registry_note": "All .hpp files under the kernel include root are scanned, including registry/ layout headers. Per-row is_registry_layout_header flags and summary.non_registry_* fields separate them.",
@@ -46,8 +46,8 @@
     "has_g0_manifest_rule": "True when any discovered *_g0_manifest.json names this header in header/headers or references a layout_id whose registry header equals this header; g0_manifests lists their repository-relative paths."
   },
   "summary": {
-    "total_headers": 66,
-    "non_registry_headers": 64,
+    "total_headers": 68,
+    "non_registry_headers": 66,
     "g3_eligible_headers": 19,
     "non_registry_g3_eligible_headers": 18,
     "headers_with_g0_manifest": 17,
@@ -1309,6 +1309,22 @@
       ]
     },
     {
+      "header_id": "f69f42817f1c10e5",
+      "header": "arcane/include/kernels/quant/fitq2_conformance.hpp",
+      "header_path_sha256": "f69f42817f1c10e50524d0a8dc476ec28b4a77167b8fdb8aa1f7627ca3d7b8a0",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [],
+      "transitive_count": 0,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
       "header_id": "9cc46977e4573250",
       "header": "arcane/include/kernels/quant/xe2_dsv41_kv_fp4.hpp",
       "header_path_sha256": "9cc46977e4573250100ca442e658670cd0e1b8ada057d44e14cb902bdbcd4b72",
@@ -1379,6 +1395,22 @@
       "matched_symbol_count_by_family": {
         "deepseek41": 1
       },
+      "g3_eligible": false,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
+      "header_id": "63b94a1ea190b5e9",
+      "header": "arcane/include/kernels/quant/xe2_iq4_swar.hpp",
+      "header_path_sha256": "63b94a1ea190b5e97169af50b95666a278c1c0f263483ace57935960636c837a",
+      "is_registry_layout_header": false,
+      "direct_include_families": [],
+      "direct_include_count": 0,
+      "transitive_include_families": [],
+      "transitive_count": 0,
+      "direct_symbol_families": [],
+      "direct_symbol_count": 0,
+      "matched_symbol_count_by_family": {},
       "g3_eligible": false,
       "has_g0_manifest": false,
       "g0_manifests": []
