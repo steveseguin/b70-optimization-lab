@@ -116,6 +116,21 @@ See [Windows install and voice results](../../results/windows-xelpg-voice-and-in
 and [Xe-LPG model measurements](../../results/windows-xelpg-muse-and-models.md)
 for the tested configurations, limits and repeatable Muse probe commands.
 
+For voice latency, use the [paced realtime test](voice/README.md) and
+[stage timings](../../results/windows-xelpg-realtime.md). For Muse Glimmer
+1.5 on the 265K, choose uniform INT4 for speed. The mixed Unsloth
+UD-IQ3_XXS checkpoint uses less memory. See the [32K comparisons and
+Qwen4 limitations](../../results/windows-xelpg-muse-iq-and-installer.md).
+
+To check the mixed projection kernels against CPU results with the same
+checkpoint, run this after a default `-XeLpg` build from an x64 oneAPI
+PowerShell session.
+
+```powershell
+.\arcane\windows\build_muse_probe.ps1 -IQuant
+.\arcane\build\windows-xe-lpg\muse_iq_probe.exe 'C:\Models\Arcane\Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf'
+```
+
 ### Historical archive paths
 
 For Windows development, use a short local checkout root. All tracked build
