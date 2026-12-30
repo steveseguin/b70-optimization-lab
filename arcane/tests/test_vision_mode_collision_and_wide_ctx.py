@@ -38,7 +38,7 @@ def harness():
         "wide": method(q4, "void configure_slot_context(") + method(q4, "void validate_wide_rows(")
                 + method(q4, "int32_t prefill_slot_chunk("),
         "budget": budget,
-        "qwen_io": section(qv, "inline constexpr int C =", "namespace detail {")
+        "qwen_io": section(qv, "inline constexpr int C =", "#ifndef B70_QWEN35_VISION_CPU_ONLY\n\nnamespace detail {")
                    + section(qv, "struct MropePicture {", "// Rope positions"),
         "lfm_io": section(lv, "class Sha256 {", "// Pillow ImagingResample"),
         "qwen_id": method(qv, "uint64_t projector_identity()"),
@@ -91,10 +91,12 @@ struct @name@ {
 """
 
 CPP = r"""
+#include "dense_prefix_ckpt.hpp"
 #include "dispatch_m.hpp"
 #include "inkling2_vision.hpp"
 #include "minicpmo_canvas.hpp"
 #include "safetensors.hpp"
+#include "vision_shm_ring_consumer.hpp"
 #include <cassert>
 #include <optional>
 
