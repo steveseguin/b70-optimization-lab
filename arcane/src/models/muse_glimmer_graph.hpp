@@ -1277,7 +1277,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     bool adaptive_draft_ = false;
     // Wave-AK (#590): opt-in default-OFF full trained 16-row DFlash-2 forward geometry with shorter verify prefix.
     static bool df2_full_forward_flag() noexcept {
-        static const bool on = env_flag("B70_MUSE_DFLASH_FULL_FORWARD", false);
+        static const bool on = muse::df2::parse_df2_full_forward_env(std::getenv("B70_MUSE_DFLASH_FULL_FORWARD"));
         return on;
     }
     const bool df2_full_forward_ = df2_full_forward_flag();

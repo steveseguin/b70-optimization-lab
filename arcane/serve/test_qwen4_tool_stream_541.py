@@ -61,6 +61,8 @@ class _Qwen4FakeTokenizer:
             17: b"<|endoftext|>",
             18: b"SHORT_OK",
             19: b"FINAL_ANSWER",
+            20: b"SHORT_",
+            21: b"OK",
         }
         self._rev: dict[str, int] = {v.decode("utf-8"): k for k, v in self._pieces.items()}
         self.eos_id = 16
@@ -233,7 +235,12 @@ class _ScriptedWideEngine:
         self.slot_kind: dict[int, str] = {}
         self.slot_decode_idx: dict[int, int] = {}
         self.abort_stream_gate = threading.Event()
+        self.short_admitted = threading.Event()
+        self.allow_short_finish = threading.Event()
+        self.allow_short_finish.set()
         self.wide_step_calls = 0
+        self.max_concurrent_slots = 0
+        self.short_decode_transitions: list[tuple[int, int]] = []
 
     def reset(self) -> None:
         self.slot_steps.clear()
@@ -247,6 +254,8 @@ class _ScriptedWideEngine:
     def wide_step(self, slot_pos_toks: list[tuple[int, int, int]]) -> list[int]:
         self._last_rx_line_at = time.monotonic()
         self.wide_step_calls += 1
+        if len(slot_pos_toks) > self.max_concurrent_slots:
+            self.max_concurrent_slots = len(slot_pos_toks)
         out: list[int] = []
         for slot, pos, tok in slot_pos_toks:
             if pos == 0:
@@ -259,8 +268,20 @@ class _ScriptedWideEngine:
             step = self.slot_steps.get(slot, 0)
             self.slot_steps[slot] = step + 1
             if kind == "short":
-                # Prompt never contains token 18 (SHORT_OK): final prompt step emits 18, next decode step emits EOS (16).
-                out.append(16 if tok == 18 else 18)
+                # Emit 2-token sequence 20 ("SHORT_") -> 21 ("OK") -> 16 (EOS).
+                # Signal short_admitted once slot is actively mid-decode (tok==20) so the concurrent
+                # abort RST fires right across the survivor's active decode step!
+                if tok == 20:
+                    self.short_admitted.set()
+                    self.allow_short_finish.wait(timeout=5.0)
+                    nxt = 21
+                    self.short_decode_transitions.append((20, 21))
+                elif tok == 21:
+                    nxt = 16
+                    self.short_decode_transitions.append((21, 16))
+                else:
+                    nxt = 20
+                out.append(nxt)
             else:
                 if step >= 8:
                     self.abort_stream_gate.wait(timeout=0.01)
@@ -269,6 +290,7 @@ class _ScriptedWideEngine:
 
     def close(self) -> None:
         self.abort_stream_gate.set()
+        self.allow_short_finish.set()
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -290,12 +312,14 @@ def _start_loopback_server(replica: server.ReplicaWorker, tok: _Qwen4FakeTokeniz
 
 
 def _read_sse_redacted_timeline(host: str, port: int, payload: dict[str, Any], *,
-                                on_first_reasoning=None) -> dict[str, Any]:
+                                on_first_reasoning=None,
+                                decoded_out: dict[str, Any] | None = None) -> dict[str, Any]:
     """Send raw HTTP POST /v1/chat/completions and parse unbuffered SSE into a redacted timeline.
 
-    Stores ZERO prompt text, ZERO HTTP headers, and ZERO reasoning text — strictly frame types,
-    byte counts, relative timestamps (ms), first nonempty delta timings, final tool call summary,
-    finish reason, and completion count.
+    Stores ZERO prompt text, ZERO HTTP headers, and ZERO reasoning text in the returned timeline —
+    strictly frame types, byte counts, relative timestamps (ms), first nonempty delta timings,
+    final tool call summary, finish reason, and completion count. Optional `decoded_out` collects
+    in-memory decoded synthetic payloads for unit assertions without ever leaking into receipts.
     """
     body = json.dumps(payload).encode("utf-8")
     t0 = time.monotonic()
@@ -317,6 +341,8 @@ def _read_sse_redacted_timeline(host: str, port: int, payload: dict[str, Any], *
         frame_bytes_total = 0
         reasoning_chars_total = 0
         content_chars_total = 0
+        content_chunks: list[str] = []
+        decoded_tool_calls: list[dict[str, Any]] = []
         final_tool_calls: list[dict[str, Any]] = []
         finish_reason: str | None = None
         completion_tokens: int | None = None
@@ -363,6 +389,13 @@ def _read_sse_redacted_timeline(host: str, port: int, payload: dict[str, Any], *
                     first_tool_idx = frame_idx
                 for tc in delta["tool_calls"]:
                     fn = tc.get("function") or {}
+                    decoded_tool_calls.append({
+                        "index": tc.get("index"),
+                        "id": tc.get("id"),
+                        "type": tc.get("type"),
+                        "name": fn.get("name"),
+                        "arguments": fn.get("arguments"),
+                    })
                     final_tool_calls.append({
                         "index": tc.get("index"),
                         "has_id": bool(tc.get("id")) and str(tc.get("id")).startswith("call_"),
@@ -375,6 +408,7 @@ def _read_sse_redacted_timeline(host: str, port: int, payload: dict[str, Any], *
                 ftype = "content_delta"
                 frame_counts[ftype] += 1
                 content_chars_total += len(delta["content"])
+                content_chunks.append(delta["content"])
                 if first_content_ms is None:
                     first_content_ms = rel_ms
                     first_content_idx = frame_idx
@@ -386,6 +420,10 @@ def _read_sse_redacted_timeline(host: str, port: int, payload: dict[str, Any], *
             if frame_idx < 4 or ftype in ("content_delta", "tool_calls_delta", "finish"):
                 timeline_sample.append({"idx": frame_idx, "type": ftype, "bytes": len(raw_line), "t_ms": rel_ms})
             frame_idx += 1
+
+        if decoded_out is not None:
+            decoded_out["content"] = "".join(content_chunks)
+            decoded_out["tool_calls"] = decoded_tool_calls
 
         return {
             "status": status,
@@ -420,7 +458,9 @@ def _is_valid_json(text: Any) -> bool:
         return False
 
 
-def _abort_stream_client(host: str, port: int, payload: dict[str, Any], min_data_frames: int = 2) -> dict[str, Any]:
+def _abort_stream_client(host: str, port: int, payload: dict[str, Any], min_data_frames: int = 2, *,
+                         on_frames_seen: threading.Event | None = None,
+                         release_rst: threading.Event | None = None) -> dict[str, Any]:
     """Open a raw TCP HTTP SSE stream, read `min_data_frames` SSE frames, then send TCP RST."""
     body = json.dumps(payload).encode("utf-8")
     req_bytes = (
@@ -459,6 +499,10 @@ def _abort_stream_client(host: str, port: int, payload: dict[str, Any], min_data
                         frames_seen += 1
                         if frames_seen >= min_data_frames:
                             break
+        if on_frames_seen is not None:
+            on_frames_seen.set()
+        if release_rst is not None:
+            release_rst.wait(timeout=5.0)
         # Deliberate abortive TCP close (RST) on both Windows and Linux/WSL.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                         struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
@@ -482,7 +526,8 @@ TOOLS_SPEC = [{
 
 
 class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
-    def _run_long_reasoning_case(self, mode: str, reasoning_tokens: int) -> dict[str, Any]:
+    def _run_long_reasoning_case(self, mode: str, reasoning_tokens: int, *,
+                                 decoded_out: dict[str, Any] | None = None) -> dict[str, Any]:
         """Run one direct loopback SSE case and verify live incremental reasoning delivery."""
         client_saw_reasoning = threading.Event()
         tail_released_after_client_saw = {"ok": False}
@@ -536,7 +581,11 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
             if is_tools:
                 req["tools"] = TOOLS_SPEC
                 req["tool_choice"] = mode
-            tl = _read_sse_redacted_timeline(host, port, req, on_first_reasoning=client_saw_reasoning.set)
+            tl = _read_sse_redacted_timeline(
+                host, port, req,
+                on_first_reasoning=client_saw_reasoning.set,
+                decoded_out=decoded_out,
+            )
             tl["mode"] = mode
             tl["reasoning_tokens_requested"] = reasoning_tokens
             tl["streamed_before_think_close"] = tail_released_after_client_saw["ok"]
@@ -551,7 +600,8 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
         for r_toks in (2048, 4096):
             for mode in ("no_tools", "auto", "required"):
                 with self.subTest(mode=mode, reasoning_tokens=r_toks):
-                    tl = self._run_long_reasoning_case(mode, r_toks)
+                    decoded: dict[str, Any] = {}
+                    tl = self._run_long_reasoning_case(mode, r_toks, decoded_out=decoded)
                     self.assertEqual(tl["status"], 200)
                     # Live incremental delivery BEFORE </think> or @@DONE (no silent buffering!).
                     self.assertTrue(tl["streamed_before_think_close"], f"silent buffering detected in {mode}/{r_toks}")
@@ -563,18 +613,28 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
                         self.assertEqual(tl["finish_reason"], "stop")
                         self.assertEqual(tl["frame_counts"]["tool_calls_delta"], 0)
                         self.assertGreater(tl["frame_counts"]["content_delta"], 0)
+                        self.assertEqual(decoded["content"].strip(), "FINAL_ANSWER")
                         self.assertEqual(tl["completion_tokens"], r_toks + 3)
                     else:
                         self.assertEqual(tl["finish_reason"], "tool_calls")
                         self.assertEqual(tl["frame_counts"]["tool_calls_delta"], 1)
                         self.assertEqual(len(tl["final_tool_calls"]), 1)
                         tc = tl["final_tool_calls"][0]
+                        self.assertEqual(tc["index"], 0)
+                        self.assertEqual(tc["type"], "function")
                         self.assertTrue(tc["has_id"])
                         self.assertEqual(tc["name"], "get_weather")
                         self.assertTrue(tc["arguments_valid_json"])
+                        self.assertEqual(len(decoded["tool_calls"]), 1)
+                        dtc = decoded["tool_calls"][0]
+                        self.assertEqual(dtc["index"], 0)
+                        self.assertEqual(dtc["type"], "function")
+                        self.assertEqual(dtc["name"], "get_weather")
+                        self.assertEqual(json.loads(dtc["arguments"]), {"city": "Toronto"})
                         self.assertEqual(tl["completion_tokens"], r_toks + 5)
 
-    def _run_single_slot_abort_scenario(self, *, supports_cancel: bool, with_queued_followup: bool) -> dict[str, Any]:
+    def _run_single_slot_abort_scenario(self, *, supports_cancel: bool, with_queued_followup: bool,
+                                        followup_decoded: dict[str, Any] | None = None) -> dict[str, Any]:
         abort_started = threading.Event()
 
         def script(prompt_ids, max_toks, out_q, x_ev, terminals):
@@ -631,7 +691,9 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
             followup_thread: threading.Thread | None = None
 
             def _run_followup() -> None:
-                followup_holder["tl"] = _read_sse_redacted_timeline(host, port, short_payload)
+                followup_holder["tl"] = _read_sse_redacted_timeline(
+                    host, port, short_payload, decoded_out=followup_decoded,
+                )
 
             if with_queued_followup:
                 def _abort_and_wait() -> dict[str, Any]:
@@ -653,7 +715,9 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and not eng.terminal_replies:
                     time.sleep(0.01)
-                followup_tl = _read_sse_redacted_timeline(host, port, short_payload)
+                followup_tl = _read_sse_redacted_timeline(
+                    host, port, short_payload, decoded_out=followup_decoded,
+                )
 
             return {
                 "lane": "single_slot_cancel_x" if supports_cancel else "single_slot_recover_drain",
@@ -680,8 +744,11 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
         for supports_cancel in (True, False):
             for queued in (False, True):
                 with self.subTest(supports_cancel=supports_cancel, queued=queued):
+                    decoded: dict[str, Any] = {}
                     res = self._run_single_slot_abort_scenario(
-                        supports_cancel=supports_cancel, with_queued_followup=queued,
+                        supports_cancel=supports_cancel,
+                        with_queued_followup=queued,
+                        followup_decoded=decoded,
                     )
                     self.assertGreaterEqual(res["abort_info"]["frames_before_abort"], 2)
                     self.assertTrue(res["worker_ready"])
@@ -695,9 +762,11 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
                     self.assertEqual(res["followup_status"], 200)
                     self.assertEqual(res["followup_finish_reason"], "stop")
                     self.assertEqual(res["followup_content_chars"], len("SHORT_OK"))
+                    self.assertEqual(decoded["content"], "SHORT_OK")
                     self.assertEqual(res["followup_done"], 1)
 
-    def _run_wide_abort_scenario(self, *, with_queued_followup: bool) -> dict[str, Any]:
+    def _run_wide_abort_scenario(self, *, with_queued_followup: bool,
+                                 followup_decoded: dict[str, Any] | None = None) -> dict[str, Any]:
         tok = _Qwen4FakeTokenizer()
         eng = _ScriptedWideEngine(slots=2)
         sched = server.ContinuousBatchScheduler(eng)
@@ -723,21 +792,46 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
                 "max_tokens": 16,
             }
             if with_queued_followup:
+                # Gate: (1) abort stream actively generating >=2 SSE frames, AND (2) short survivor
+                # admitted onto slot 2 concurrently BEFORE issuing TCP RST on slot 1!
+                abort_frames_seen = threading.Event()
+                release_rst = threading.Event()
+                eng.allow_short_finish.clear()
+                abort_box: dict[str, Any] = {}
                 followup_box: dict[str, Any] = {}
-                t_short = threading.Thread(
-                    target=lambda: followup_box.update(_read_sse_redacted_timeline(host, port, short_payload)),
+
+                t_ab = threading.Thread(
+                    target=lambda: abort_box.update(_abort_stream_client(
+                        host, port, abort_payload, min_data_frames=2,
+                        on_frames_seen=abort_frames_seen, release_rst=release_rst,
+                    )),
                     daemon=True,
                 )
-                abort_info = _abort_stream_client(host, port, abort_payload, min_data_frames=2)
+                t_short = threading.Thread(
+                    target=lambda: followup_box.update(_read_sse_redacted_timeline(
+                        host, port, short_payload, decoded_out=followup_decoded,
+                    )),
+                    daemon=True,
+                )
+                t_ab.start()
+                self.assertTrue(abort_frames_seen.wait(timeout=5.0), "first wide stream never produced frames")
                 t_short.start()
+                self.assertTrue(eng.short_admitted.wait(timeout=5.0), "second wide slot never admitted concurrently")
+                # Now fire TCP RST on slot 1 while slot 2 is concurrently admitted and mid-flight!
+                release_rst.set()
+                t_ab.join(timeout=5.0)
+                eng.allow_short_finish.set()
                 t_short.join(timeout=10.0)
+                abort_info = abort_box
                 followup_tl = followup_box
             else:
                 abort_info = _abort_stream_client(host, port, abort_payload, min_data_frames=2)
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline and sched.active_count > 0:
                     time.sleep(0.01)
-                followup_tl = _read_sse_redacted_timeline(host, port, short_payload)
+                followup_tl = _read_sse_redacted_timeline(
+                    host, port, short_payload, decoded_out=followup_decoded,
+                )
 
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline and sched.active_count > 0:
@@ -752,10 +846,14 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
                 "pool_retired": pool.all_retired(),
                 "scheduler_recovery_resets": sched.recovery_resets,
                 "active_slots_after": sched.active_count,
+                "max_concurrent_slots": eng.max_concurrent_slots,
+                "short_decode_transitions": [list(pair) for pair in eng.short_decode_transitions],
                 "wide_step_calls": eng.wide_step_calls,
                 "followup_status": followup_tl["status"],
                 "followup_finish_reason": followup_tl["finish_reason"],
                 "followup_content_chars": followup_tl["content_chars_total"],
+                "followup_completion_tokens": followup_tl["completion_tokens"],
+                "followup_frame_sequence": [item["type"] for item in followup_tl["timeline_sample"]],
                 "followup_done": followup_tl["frame_counts"]["done"],
             }
         finally:
@@ -768,16 +866,23 @@ class Qwen4ToolStreamAndAbort541Tests(unittest.TestCase):
     def test_wide_abort_drain_solo_and_queued_followup(self):
         for queued in (False, True):
             with self.subTest(queued=queued):
-                res = self._run_wide_abort_scenario(with_queued_followup=queued)
+                decoded: dict[str, Any] = {}
+                res = self._run_wide_abort_scenario(with_queued_followup=queued, followup_decoded=decoded)
                 self.assertGreaterEqual(res["abort_info"]["frames_before_abort"], 2)
                 self.assertTrue(res["worker_ready"])
                 self.assertFalse(res["worker_broken"])
                 self.assertFalse(res["pool_retired"])
                 self.assertEqual(res["scheduler_recovery_resets"], 0)
                 self.assertEqual(res["active_slots_after"], 0)
+                if queued:
+                    self.assertEqual(res["max_concurrent_slots"], 2)
+                self.assertEqual(res["short_decode_transitions"], [[20, 21], [21, 16]])
+                self.assertEqual(res["followup_frame_sequence"], ["content_delta", "content_delta", "finish", "done"])
+                self.assertEqual(res["followup_completion_tokens"], 2)
                 self.assertEqual(res["followup_status"], 200)
                 self.assertEqual(res["followup_finish_reason"], "stop")
                 self.assertEqual(res["followup_content_chars"], len("SHORT_OK"))
+                self.assertEqual(decoded["content"], "SHORT_OK")
                 self.assertEqual(res["followup_done"], 1)
 
 

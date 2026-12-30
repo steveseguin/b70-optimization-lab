@@ -55,14 +55,38 @@ void test_env_and_wiring() {
     check(df2::parse_df2_full_forward_env("ON"), "env 'ON' -> true");
     check(df2::parse_df2_full_forward_env("Yes"), "env 'Yes' -> true");
 
-    // Verify muse_glimmer_graph.hpp reads B70_MUSE_DFLASH_FULL_FORWARD once via static env_flag(..., false).
+    // Exercise the exact production expression `parse_df2_full_forward_env(std::getenv("B70_MUSE_DFLASH_FULL_FORWARD"))`.
+    auto set_flag = [](const char* val) {
+#ifdef _WIN32
+        _putenv_s("B70_MUSE_DFLASH_FULL_FORWARD", val ? val : "");
+#else
+        if (val) ::setenv("B70_MUSE_DFLASH_FULL_FORWARD", val, 1);
+        else ::unsetenv("B70_MUSE_DFLASH_FULL_FORWARD");
+#endif
+    };
+    const std::string saved = std::getenv("B70_MUSE_DFLASH_FULL_FORWARD")
+        ? std::string(std::getenv("B70_MUSE_DFLASH_FULL_FORWARD")) : std::string();
+    const bool had_saved = std::getenv("B70_MUSE_DFLASH_FULL_FORWARD") != nullptr;
+    for (const auto& [val, want] : std::vector<std::pair<const char*, bool>>{
+             {nullptr, false}, {"", false}, {"0", false}, {"false", false}, {"OFF", false},
+             {"no", false}, {"2", false}, {"1", true}, {"true", true}, {"ON", true}, {"Yes", true}}) {
+        set_flag(val);
+        check(df2::parse_df2_full_forward_env(std::getenv("B70_MUSE_DFLASH_FULL_FORWARD")) == want,
+              std::string("live env B70_MUSE_DFLASH_FULL_FORWARD=") + (val ? val : "<unset>"));
+    }
+    set_flag(had_saved ? saved.c_str() : nullptr);
+
+    // Verify muse_glimmer_graph.hpp reads B70_MUSE_DFLASH_FULL_FORWARD once through the unified parser.
     std::ifstream f("arcane/src/models/muse_glimmer_graph.hpp");
+    check(f.good(), "opened arcane/src/models/muse_glimmer_graph.hpp for wiring verification");
     if (f.good()) {
         std::ostringstream ss;
         ss << f.rdbuf();
         const std::string src = ss.str();
-        check(src.find("static const bool on = env_flag(\"B70_MUSE_DFLASH_FULL_FORWARD\", false);") != std::string::npos,
-              "graph reads B70_MUSE_DFLASH_FULL_FORWARD once via static env_flag default-false");
+        check(src.find("static const bool on = muse::df2::parse_df2_full_forward_env(std::getenv(\"B70_MUSE_DFLASH_FULL_FORWARD\"));") != std::string::npos,
+              "graph reads B70_MUSE_DFLASH_FULL_FORWARD once via unified parse_df2_full_forward_env");
+        check(src.find("env_flag(\"B70_MUSE_DFLASH_FULL_FORWARD\"") == std::string::npos,
+              "graph does not bypass unified parser with legacy env_flag");
         check(src.find("plan_dflash_forward_geometry") != std::string::npos,
               "graph routes DFlash-2 through plan_dflash_forward_geometry");
     }

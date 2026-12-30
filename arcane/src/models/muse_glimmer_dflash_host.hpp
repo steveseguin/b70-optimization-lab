@@ -530,8 +530,18 @@ inline bool parse_stepk_calib_env(const char* v) {
 }
 
 // Wave-AK (#590): opt-in default-OFF full trained 16-row DFlash-2 forward geometry with shorter verify prefix.
-inline bool parse_df2_full_forward_env(const char* v) {
-    return parse_stepk_calib_env(v);
+// Zero-allocation noexcept parser shared by both production MuseGlimmerGraph and host CPU tests.
+inline bool parse_df2_full_forward_env(const char* v) noexcept {
+    if (!v || !*v) return false;
+    auto ieq = [](const char* a, const char* b) noexcept {
+        while (*a && *b) {
+            if (std::tolower(static_cast<unsigned char>(*a)) != static_cast<unsigned char>(*b)) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    return ieq(v, "1") || ieq(v, "true") || ieq(v, "on") || ieq(v, "yes");
 }
 
 struct DflashForwardGeometry {
