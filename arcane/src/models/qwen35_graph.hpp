@@ -52,7 +52,11 @@
 #include "qwen35_vision.hpp" // Wave-14B: Qwen3-VL image encoder (--vision <mmproj.gguf>)
 #include "minicpmo_vision.hpp" // Wave-75M4A: MiniCPM-o 5.5 image encoder (--vision, clip.projector_type minicpmo5)
 #include "minicpmo_audio.hpp"  // Wave-75M4A: MiniCPM-o 5.5 audio encoder (--audio <audio.gguf>)
-#include "qwen35_tap.hpp"    // host-only read-out of the last hidden state and logits, and the audio interface
+#include "minicpmo_tts.hpp"       // Wave-75M4B: MiniCPM-o 5.5 Talker (--tts <tts.gguf>)
+#include "minicpmo_token2mel.hpp" // Wave-75M4B: speech codes -> mel (--token2wav <directory>)
+#include "minicpmo_vocoder.hpp"   // Wave-75M4B: mel -> 24 kHz PCM (--token2wav <directory>)
+#include "minicpmo_canvas.hpp"    // Wave-75M4B: Canvas M-RoPE positions of a picture group (serve `CANVAS 1`)
+#include "qwen35_tap.hpp"    // host-only interfaces: hidden state and logits read-out, audio, speech, duplex
 
 #include <algorithm>
 #include <array>
@@ -62,6 +66,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <initializer_list>
@@ -70,6 +75,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -208,7 +214,115 @@ inline bool ptq1_pair_fits(size_t ng, size_t nu, size_t rem) {
     return ng > 0 && nu > 0 && ng <= rem && nu <= rem - ng;
 }
 
-class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface, public Qwen35AudioInterface {
+// Wave-75M4B2: Canvas M-RoPE positions of a MiniCPM-o prompt, one forward chunk at a time (plain host code, no SYCL).
+// A prompt holds a picture as ordinary marker tokens around the registered rows:
+//   <image> [overview rows] </image>  then per slice  <slice> [slice rows] </slice>, and "\n" between two slice rows.
+// CanvasMropePlanner::emit_image() lays that whole group out at once, markers included. Each row here takes its place in
+// that layout, so a group may span forward chunks. The "\n" between slice rows may be missing (simplex framing has none):
+// its place stays empty. A picture without markers gets the same row positions. Text and audio rows count up by one.
+class MiniCpmOCanvasRows {
+public:
+    static constexpr int32_t IMAGE = 248078, IMAGE_END = 248079, SLICE = 248088, SLICE_END = 248089, NEWLINE = 198;
+    struct Row {
+        const minicpmo_canvas::CanvasImageSpec* spec = nullptr;   // null: a text or audio row
+        int32_t first_id = 0;                                     // of the picture
+    };
+
+    void reset(int stream_pos = 0) {
+        *this = MiniCpmOCanvasRows{};
+        pos_ = stream_pos;
+    }
+    // Where the next text row goes. Once a picture group has begun, that is behind the whole group.
+    int stream_pos() const noexcept { return pos_; }
+
+    // out: [4][M] positions, section-major (t, h, w, 0). row_at(m) is called in row order. markers: the model has the
+    // MiniCPM-o marker tokens. True when every row m sits at first_pos + m on all three axes, as in 1D RoPE.
+    template <class RowAt>
+    bool plan(int M, const int32_t* tokens, bool markers, RowAt&& row_at, std::vector<int32_t>& out, int& first_pos) {
+        const size_t rows = static_cast<size_t>(M);
+        out.assign(4 * rows, 0);
+        bool linear = true;
+        for (size_t m = 0; m < rows; ++m) {
+            const Row row = row_at(static_cast<int>(m));
+            const std::array<int32_t, 3> p = row.spec ? picture_row(row, tokens[m] - row.first_id)
+                                                      : text_row(tokens[m], markers);
+            for (size_t a = 0; a < 3; ++a) out[a * rows + m] = p[a];
+            if (m == 0) first_pos = p[0];
+            linear = linear && p[0] == first_pos + static_cast<int>(m) && p[1] == p[0] && p[2] == p[0];
+        }
+        return linear;
+    }
+
+private:
+    int pos_ = 0;
+    bool open_ = false;                 // the last row was <image>; it moves pos_ only if no picture follows
+    std::vector<int32_t> group_;        // emit_image() of the latest picture
+    int32_t group_id_ = 0;              // its first row id
+    int next_ = 0;                      // expected index in group_; 0: the group is over
+    int thumb_ = 0, slice_ = 0, cols_ = 0;
+
+    int group_rows() const noexcept { return static_cast<int>(group_.size() / 4); }
+    std::array<int32_t, 3> at(int i) const {
+        const size_t n = group_.size() / 4, k = static_cast<size_t>(i);
+        return {group_[k], group_[n + k], group_[2 * n + k]};
+    }
+    // The marker at index i of the group, or -1 for a picture row.
+    int32_t marker(int i) const noexcept {
+        if (i == 0) return IMAGE;
+        if (i <= thumb_) return -1;
+        if (i == thumb_ + 1) return IMAGE_END;
+        const int per_slice = slice_ + 2, j = (i - thumb_ - 2) % (cols_ * per_slice + 1);
+        if (j == cols_ * per_slice) return NEWLINE;
+        const int k = j % per_slice;
+        return k == 0 ? SLICE : k == slice_ + 1 ? SLICE_END : -1;
+    }
+    std::array<int32_t, 3> picture_row(const Row& row, int r) {
+        if (r == 0 || group_.empty() || group_id_ != row.first_id) {
+            minicpmo_canvas::CanvasMropePlanner planner(pos_);
+            group_ = planner.emit_image(*row.spec);
+            pos_ = planner.stream_pos();
+            group_id_ = row.first_id;
+            thumb_ = row.spec->thumb_tokens;
+            slice_ = row.spec->slice_tokens;
+            cols_ = row.spec->cols;
+        }
+        open_ = false;
+        int i = 1 + r;
+        if (r >= thumb_) {
+            if (slice_ <= 0 || cols_ <= 0) throw std::out_of_range("MiniCPM-o Canvas: picture row outside its layout");
+            const int s = (r - thumb_) / slice_;
+            i = thumb_ + 2 + s * (slice_ + 2) + s / cols_ + 1 + (r - thumb_) % slice_;
+        }
+        if (r < 0 || i >= group_rows()) throw std::out_of_range("MiniCPM-o Canvas: picture row outside its layout");
+        next_ = i + 1;
+        return at(i);
+    }
+    std::array<int32_t, 3> text_row(int32_t token, bool markers) {
+        if (open_) {   // an <image> without a picture was a plain text row
+            open_ = false;
+            ++pos_;
+        }
+        if (next_ > 0 && next_ < group_rows()) {
+            int i = next_;
+            if (token == SLICE && marker(i) == NEWLINE) ++i;
+            if (token == marker(i)) {
+                next_ = i + 1;
+                return at(i);
+            }
+        }
+        next_ = 0;
+        if (markers && token == IMAGE) {
+            open_ = true;
+            const int32_t halo = std::max(pos_ - 1, 0);
+            return {pos_, halo, halo};
+        }
+        const int32_t p = pos_++;
+        return {p, p, p};
+    }
+};
+
+class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface, public Qwen35AudioInterface,
+                          public Qwen35TtsInterface, public Qwen35DuplexInterface {
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     bool supports_json_schema() const override { return true; }
@@ -1669,6 +1783,7 @@ public:
             try { d.q.wait(); } catch (...) {}
         }
         allreduce.release_p2p();   // every queue is drained: no reduce still reads a peer mapping
+        release_speech();
         if (prof_on_) {
             prof_prefill_.report(stderr);
             prof_decode_.report(stderr);
@@ -1680,6 +1795,8 @@ public:
         cur_pos = 0;
         last_prefill_had_picture_ = false;
         mrope_.reset();
+        canvas_planner_.reset(0);
+        for (auto& snapshot : recurrent_snapshots_) snapshot = {};   // the K/V rows below their positions are gone
         mtp_h_valid_ = false;
         reset_mtp_adaptation();
         // Wave-13A: every rank back to P2P phase 0 (identical phases on all ranks, also after a peer abort left them
@@ -1999,7 +2116,9 @@ public:
         hc.last = {};
         last_prefill_had_picture_ = has_picture;
         const int chunk_cap = max_prefill_chunk();
-        if (!has_picture) return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_cap);
+        // Host-cache prefixes hold K/V of 1D positions only: Canvas M-RoPE neither restores nor saves one.
+        // With a Talker loaded, restored rows would carry no hidden states either.
+        if (!has_picture && !canvas_mrope_on_ && !tts_) return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_cap);
 
         hc.invalidate();
         const size_t chunk_size = std::clamp(max_chunk, 1, chunk_cap);
@@ -2019,7 +2138,8 @@ public:
         return next_tok;
     }
     void finish_request() override {
-        if (!last_prefill_had_picture_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        // With a Talker the serve loop never restores a prefix (its rows would have no hidden states): save none either.
+        if (!last_prefill_had_picture_ && !canvas_mrope_on_ && !tts_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
             std::fprintf(stderr, "[Qwen35 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
                          mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
@@ -2341,6 +2461,7 @@ public:
         bool rope3d = false;
         bool mrope_planned = false;
         q35_vision::MropePlanner mrope_next;
+        CanvasCommit canvas_commit;   // publishes the Canvas positions when this function returns normally
         {
             std::vector<PictureSpan> spans;
             const int32_t* lookup = tokens;
@@ -2386,6 +2507,19 @@ public:
             Qwen35ProfSpan emb_span(devs[0].q, active_prof_, "embed");
             // Direct forward_chunk callers can bypass prefill_tokens.
             for (const auto& span : spans) require_row_mode(span.key, span.is_audio);
+            if (canvas_mrope_on_) {
+                hc.invalidate();
+                canvas_commit.next = canvas_planner_;
+                size_t next_span = 0;
+                auto row_at = [&](int m) -> MiniCpmOCanvasRows::Row {
+                    while (next_span < spans.size() && m >= spans[next_span].row + spans[next_span].count) ++next_span;
+                    if (next_span == spans.size() || m < spans[next_span].row || spans[next_span].is_audio) return {};
+                    const Pic& pic = pics_.at(spans[next_span].key);
+                    return {&pic.canvas_spec, pic.first_id};
+                };
+                rope3d = !canvas_commit.next.plan(M, tokens, is_minicpmo_vision(), row_at, mrope_host_, rope_pos0);
+                canvas_commit.live = &canvas_planner_;
+            }
             prepare_kv_append(size_t(M)); // direct forward_chunk and verifier, before any layer writes
             try {
                 for (int r = 0; r < tp; ++r) {
@@ -2412,14 +2546,14 @@ public:
                 if (rope3d) {
                     if (M > prefill_chunk_ || mrope_host_.size() > size_t(q35_vision::MROPE_AXES) * prefill_chunk_)
                         throw std::invalid_argument("Qwen35: M-RoPE chunk exceeds the prefill chunk");
-                    // Ordinary pageable source (a member vector); the wait below runs because spans is not empty.
+                    // Ordinary pageable source (a member vector): the wait below runs for every rope3d chunk.
                     for (int r = 0; r < tp; ++r) {
                         if (!ranks[r].d_mrope_pos) throw std::logic_error("Qwen35: M-RoPE position buffer missing");
                         devs[r].q.memcpy(ranks[r].d_mrope_pos, mrope_host_.data(), mrope_host_.size() * sizeof(int32_t));
                         if (ranks[r].d_mrope_cs_sn) build_mrope_trig_table(r, M);
                     }
                 }
-                if (tp > 1 || !spans.empty()) {
+                if (tp > 1 || !spans.empty() || rope3d) {
                     for (int r = 0; r < tp; ++r) devs[r].q.wait_and_throw();
                 }
             } catch (...) {
@@ -3067,7 +3201,8 @@ public:
     // finish_request(). B70_VISION_DEV_MB bounds the device slab. B70_QWEN35_VISION_HOST_MB bounds pageable
     // fallback and peer shadows. Both default to 256 MiB. Reusing a key for different content is refused.
     // Wave-75M4A2: MiniCPM-o 5.5 pictures (a "minicpmo5" projector) and audio (attach_audio, serve `A`) take ids from the
-    // same range. Their rows stay in pageable host memory (no slab) and rotate at the 1D sequential positions. Audio keys
+    // same range. Their rows stay in pageable host memory (no slab) and rotate at the 1D sequential positions unless
+    // set_canvas_mrope(true) turned Canvas M-RoPE on. Audio keys
     // are separate from picture keys, and B70_QWEN35_VISION_HOST_MB bounds the audio rows on their own.
     static constexpr int32_t picture_id0 = int32_t(1) << 30;
     static constexpr uint32_t picture_span = (uint32_t(1) << 30) - 1;
@@ -3354,7 +3489,309 @@ public:
         reply = std::move(result);
     }
 
+    // ---- Wave-75M4B2: MiniCPM-o 5.5 speech output (Qwen35TtsInterface). The Talker and token2wav run on rank 0's queue
+    // between forwards and keep their own caches, so the text sequence never depends on them. Their device memory is
+    // charged to devs[0].total_vram_bytes, as every other allocation on the card.
+    void attach_tts(const std::string& path) {
+        require_speech_target("--tts");
+        if (tts_) throw std::logic_error("Qwen35Graph: a TTS talker is attached already");
+        if (cfg.n_embd != minicpmo_tts::kLlmHidden)
+            throw std::runtime_error("Qwen35Graph: the MiniCPM-o talker reads hidden rows of " +
+                                     std::to_string(minicpmo_tts::kLlmHidden) + " values, the model has n_embd=" +
+                                     std::to_string(cfg.n_embd));
+        require_speech_vram("--tts", speech_file_bytes(path));
+        auto talker = std::make_unique<minicpmo_tts::TtsTalker>();   // frees its memory if anything below throws
+        talker->load(devs[0].q, path);
+        require_speech_vram("--tts", talker->vram_bytes(), /*allocated=*/true);
+        tts_vram_charged_ = talker->vram_bytes();
+        devs[0].total_vram_bytes += tts_vram_charged_;
+        tts_ = std::move(talker);
+    }
+    void attach_token2wav(const std::string& dir) {
+        require_speech_target("--token2wav");
+        if (token2mel_ || vocoder_) throw std::logic_error("Qwen35Graph: token2wav is attached already");
+        std::error_code ec;
+        const std::filesystem::path root(dir);
+        if (!std::filesystem::is_directory(root, ec) || ec) throw std::invalid_argument(dir + " is not a directory");
+        size_t file_bytes = 0;
+        auto file = [&](const char* name) {
+            const std::string path = (root / name).string();
+            file_bytes += speech_file_bytes(path);
+            return path;
+        };
+        minicpmo_token2mel::Token2MelPaths paths;
+        paths.encoder_gguf = file("encoder.gguf");
+        paths.flow_extra_gguf = file("flow_extra.gguf");
+        paths.flow_matching_gguf = file("flow_matching.gguf");
+        paths.prompt_cache_gguf = file("prompt_cache.gguf");
+        const std::string hift = file("causal_hift.gguf");
+        require_speech_vram("--token2wav", file_bytes);
+        auto mel = std::make_unique<minicpmo_token2mel::Token2Mel>();
+        auto vocoder = std::make_unique<minicpmo_vocoder::CausalVocoder>();
+        mel->load(devs[0].q, paths);
+        vocoder->load(devs[0].q, hift);
+        const size_t bytes = mel->vram_bytes() + vocoder->vram_bytes();
+        require_speech_vram("--token2wav", bytes, /*allocated=*/true);
+        t2w_vram_charged_ = bytes;
+        devs[0].total_vram_bytes += bytes;
+        token2mel_ = std::move(mel);
+        vocoder_ = std::move(vocoder);
+        pending_t2w_codes_.clear();
+        t2w_final_ = false;
+    }
+    bool supports_tts() const override { return bool(tts_); }
+    bool supports_token2wav() const override { return token2mel_ && vocoder_; }
+    size_t tts_vram_bytes() const override { return tts_ ? tts_->vram_bytes() : 0; }
+    size_t token2wav_vram_bytes() const override {
+        return supports_token2wav() ? token2mel_->vram_bytes() + vocoder_->vram_bytes() : 0;
+    }
+    void tts_reset(uint32_t seed = 42) override {
+        if (tts_) tts_->reset_kv();
+        if (supports_token2wav()) token2wav_begin_turn(seed);
+    }
+    void tts_synthesize_unit(const int32_t* text_ids, const float* thinker_hidden_f32, int n_text, bool end_of_turn,
+                             int min_new, int max_new, float temp, float rep_pen, uint32_t seed,
+                             std::vector<int32_t>& out_codes) override {
+        if (!tts_) throw NoTtsError();
+        out_codes.clear();
+        if (n_text < 0 || (n_text > 0 && (!text_ids || !thinker_hidden_f32)))
+            throw std::invalid_argument("TTS unit: missing text ids or hidden rows");
+        for (int i = 0; i < n_text; ++i)
+            if (text_ids[i] < 0 || text_ids[i] >= minicpmo_tts::kTextVocab)
+                throw std::invalid_argument("TTS unit: text id " + std::to_string(text_ids[i]) + " is outside the talker's table");
+        if (max_new < 1 || min_new < 0 || min_new > max_new)
+            throw std::invalid_argument("TTS unit: need 0 <= min_new <= max_new and max_new >= 1");
+        if (!std::isfinite(temp) || temp < 0.0f) throw std::invalid_argument("TTS unit: temperature must be finite and >= 0");
+        if (!std::isfinite(rep_pen) || rep_pen <= 0.0f)
+            throw std::invalid_argument("TTS unit: repetition penalty must be finite and > 0");
+        std::vector<float> cond;
+        tts_->build_condition(text_ids, thinker_hidden_f32, n_text, end_of_turn, cond);
+        minicpmo_tts::TtsGenParams params;
+        params.max_new = max_new;
+        params.min_new = min_new;
+        params.temperature = temp;
+        params.repetition_penalty = rep_pen;
+        params.repetition_window = 16;
+        params.seed = seed;
+        tts_->generate_unit(cond.data(), static_cast<int>(cond.size() / minicpmo_tts::kHidden), params, out_codes);
+    }
+    void token2wav_begin_turn(uint32_t seed = 42) override {
+        if (!supports_token2wav()) throw NoToken2WavError();
+        pending_t2w_codes_.clear();
+        t2w_final_ = false;
+        token2mel_->begin_turn(seed);
+        vocoder_->begin_turn(seed);
+    }
+    // Upstream's streaming schedule: a window of 28 codes (25 + 3 of lookahead) as soon as it is there, advance by 25,
+    // and the final flush takes the rest (at most 27).
+    void token2wav_feed_codes(const int32_t* codes, int n_codes, bool is_final, std::vector<float>& out_pcm_24k) override {
+        namespace t2m = minicpmo_token2mel;
+        if (!supports_token2wav()) throw NoToken2WavError();
+        out_pcm_24k.clear();
+        if (n_codes < 0 || (n_codes > 0 && !codes)) throw std::invalid_argument("token2wav: missing codes");
+        for (int i = 0; i < n_codes; ++i)
+            if (codes[i] < 0 || codes[i] >= t2m::kMaxCodeVocab)
+                throw std::invalid_argument("token2wav: speech code " + std::to_string(codes[i]) + " is outside [0, " +
+                                            std::to_string(t2m::kMaxCodeVocab) + ")");
+        if (t2w_final_) {
+            if (n_codes == 0) return;
+            throw std::invalid_argument("token2wav: the turn is final, begin a new one first");
+        }
+        if (n_codes > 0) pending_t2w_codes_.insert(pending_t2w_codes_.end(), codes, codes + n_codes);
+        std::vector<float> pcm_all, mel, pcm;
+        auto window = [&](const int32_t* first, int n, bool last) {
+            int frames = 0;
+            token2mel_->process_window(first, n, last, mel, frames);
+            vocoder_->process_mel(frames > 0 ? mel.data() : nullptr, frames, last, pcm);
+            pcm_all.insert(pcm_all.end(), pcm.begin(), pcm.end());
+        };
+        while (pending_t2w_codes_.size() >= static_cast<size_t>(t2m::kDt)) {
+            window(pending_t2w_codes_.data(), t2m::kDt, false);
+            pending_t2w_codes_.erase(pending_t2w_codes_.begin(), pending_t2w_codes_.begin() + t2m::kChunkMain);
+        }
+        if (is_final) {
+            const int rest = static_cast<int>(pending_t2w_codes_.size());
+            window(rest > 0 ? pending_t2w_codes_.data() : nullptr, rest, true);
+            pending_t2w_codes_.clear();
+            t2w_final_ = true;
+        }
+        out_pcm_24k.swap(pcm_all);
+    }
+    bool tts_write_wav_24k(const std::string& path, const float* pcm, size_t n_samples) const override {
+        return minicpmo_vocoder::write_wav_24k_pcm16(path, pcm, n_samples);
+    }
+
+    // ---- Wave-75M4B2: duplex rewind (Qwen35DuplexInterface). The GDN layers' conv window and SSM state cannot be cut back
+    // to an earlier position, so a snapshot copies both to pageable host memory. Full-attention K/V rows need no copy: the
+    // rows below the position stay as they are until reset(), and later rows are overwritten.
+    bool supports_duplex() const override { return tp == 1 && !mtp_ && recurrent_layer_count() > 0; }
+    size_t recurrent_snapshot_bytes() const override {
+        return recurrent_layer_count() * (gdn_conv_bytes() + gdn_ssm_bytes());
+    }
+    int snapshot_recurrent(int slot_id) override {
+        auto& snapshot = checked_snapshot(slot_id);
+        RecurrentSnapshot next;
+        next.state.resize(recurrent_snapshot_bytes());
+        copy_recurrent_state(next.state, /*to_device=*/false);
+        next.pos = cur_pos;
+        next.mrope = mrope_;
+        next.canvas_on = canvas_mrope_on_;
+        next.canvas = canvas_planner_;
+        next.had_picture = last_prefill_had_picture_;
+        next.sampling_history = sampling_history;
+        next.valid = true;
+        snapshot = std::move(next);
+        return cur_pos;
+    }
+    int restore_recurrent_and_rewind(int slot_id) override {
+        auto& snapshot = checked_snapshot(slot_id);
+        if (!snapshot.valid) throw std::invalid_argument("recurrent snapshot " + std::to_string(slot_id) + " is empty");
+        if (snapshot.state.size() != recurrent_snapshot_bytes()) throw std::logic_error("Qwen35: recurrent snapshot size changed");
+        last_hidden_valid_ = last_logits_valid_ = mtp_h_valid_ = false;
+        hc.invalidate();   // its token history no longer matches the sequence
+        copy_recurrent_state(snapshot.state, /*to_device=*/true);
+        auto& q = devs[0].q;
+        auto& rk = ranks[0];
+        if (rk.qk_arrive) {
+            q.memset(rk.qk_arrive, 0, static_cast<size_t>(H_k) * sizeof(uint32_t));
+            q.wait_and_throw();
+        }
+        invalidate_rotation(rk);
+        mrope_ = snapshot.mrope;
+        canvas_mrope_on_ = snapshot.canvas_on;
+        canvas_planner_ = snapshot.canvas;
+        last_prefill_had_picture_ = snapshot.had_picture;
+        sampling_history = snapshot.sampling_history;
+        cur_pos = snapshot.pos;
+        // The next rows overwrite the K/V that a snapshot of a later position relies on.
+        for (auto& other : recurrent_snapshots_)
+            if (other.pos > cur_pos) other = {};
+        log_kv("rewind");
+        return cur_pos;
+    }
+    void drop_recurrent_snapshot(int slot_id) override { checked_snapshot(slot_id) = {}; }
+
+    // ---- Wave-75M4B2: Canvas M-RoPE (MiniCpmOCanvasRows above). Off by default: MiniCPM-o's simplex prompts use 1D
+    // positions. A switch applies to the rows fed after it.
+    void set_canvas_mrope(bool enable) override {
+        if (enable == canvas_mrope_on_) return;
+        if (enable) {
+            if (!supports_duplex()) throw NoDuplexError();
+            if (vision_) throw std::invalid_argument("Canvas M-RoPE is for MiniCPM-o pictures, not for a Qwen3-VL encoder");
+            q35_vision::MropeLayout lay;
+            lay.interleaved = true;
+            for (size_t a = 0; a < cfg.rope_sections.size(); ++a) {
+                if (a < size_t(q35_vision::MROPE_AXES)) lay.s[a] = cfg.rope_sections[a];
+                else if (cfg.rope_sections[a] != 0) throw std::invalid_argument("Canvas M-RoPE: more than 4 rope sections");
+            }
+            const std::string why = cfg.rope_sections.empty() ? std::string("no rope.dimension_sections") : lay.check(cfg.rope_dim);
+            if (!why.empty()) throw std::invalid_argument("Canvas M-RoPE: " + why);
+            auto& rk = ranks[0];
+            if (!rk.d_mrope_pos)
+                rk.d_mrope_pos = devs[0].alloc_dev<int32_t>(size_t(q35_vision::MROPE_AXES) * prefill_chunk_);
+            if (!rk.d_mrope_cs_sn)
+                rk.d_mrope_cs_sn = devs[0].alloc_dev<sycl::float2>(size_t(prefill_chunk_) * (cfg.rope_dim / 2));
+            mrope_layout_ = lay;
+            canvas_planner_.reset(cur_pos);
+        }
+        hc.invalidate();   // rows of both position schemes must never share one cached prefix
+        canvas_mrope_on_ = enable;
+    }
+    bool canvas_mrope_enabled() const override { return canvas_mrope_on_; }
+    int canvas_stream_pos() const override { return canvas_mrope_on_ ? canvas_planner_.stream_pos() : cur_pos; }
+
 private:
+    void require_speech_target(const char* flag) const {
+        if (tp != 1 || mtp_ || (cfg.arch != "qwen35" && cfg.arch != "qwen35moe"))
+            throw std::invalid_argument(std::string("Qwen35Graph: ") + flag +
+                                        " needs a qwen35 / qwen35moe model on one card without a drafter");
+        if (!devs[0].q.is_in_order())
+            throw std::invalid_argument(std::string("Qwen35Graph: ") + flag + " requires an in-order queue");
+    }
+    static size_t speech_file_bytes(const std::string& path) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec) || ec) throw std::invalid_argument(path + " is not a regular file");
+        const uintmax_t bytes = std::filesystem::file_size(path, ec);
+        if (ec || bytes == 0) throw std::invalid_argument(path + " is empty or unreadable");
+        return static_cast<size_t>(bytes);
+    }
+    // Before a load, bytes is the size of its files, which the device copy never undercuts. Afterwards (allocated) it is
+    // the exact size, no longer part of the free memory.
+    void require_speech_vram(const char* flag, size_t bytes, bool allocated = false) const {
+        const auto& d = devs[0];
+        const size_t paged = kv_physical_bytes(0), limit = d.vram_limit(), used = d.total_vram_bytes + paged;
+        bool fits = used <= limit && bytes <= limit - used;
+        if (fits && !allocated && d.dev.has(sycl::aspect::ext_intel_free_memory)) {
+            const size_t free = d.effective_free_mem(paged), reserve = size_t(512) << 20;
+            fits = free >= reserve && bytes <= free - reserve;
+        }
+        if (!fits)
+            throw std::runtime_error(std::string("Qwen35Graph: ") + flag + " needs " + std::to_string(bytes >> 20) +
+                                     " MiB on card " + std::to_string(d.card_idx) + " (in use " + std::to_string(used >> 20) +
+                                     " MiB, limit " + std::to_string(limit >> 20) + " MiB)");
+    }
+    void release_speech() noexcept {
+        vocoder_.reset();
+        token2mel_.reset();
+        tts_.reset();
+        if (devs.empty()) return;
+        auto& used = devs[0].total_vram_bytes;
+        used -= std::min(used, tts_vram_charged_ + t2w_vram_charged_);
+        tts_vram_charged_ = t2w_vram_charged_ = 0;
+    }
+
+    struct RecurrentSnapshot {
+        bool valid = false;
+        int pos = 0;
+        std::vector<uint8_t> state;   // per GDN layer: conv_state, then ssm_state
+        q35_vision::MropePlanner mrope;
+        MiniCpmOCanvasRows canvas;
+        bool canvas_on = false;
+        bool had_picture = false;
+        std::vector<int32_t> sampling_history;
+    };
+    size_t recurrent_layer_count() const {
+        const auto& layers = ranks[0].layers;
+        return static_cast<size_t>(std::count_if(layers.begin(), layers.end(),
+                                                 [](const LayerShard& lw) { return lw.is_recurrent; }));
+    }
+    RecurrentSnapshot& checked_snapshot(int slot_id) {
+        if (!supports_duplex()) throw NoDuplexError();
+        if (slot_id < 0 || slot_id >= static_cast<int>(recurrent_snapshots_.size()))
+            throw std::invalid_argument("recurrent snapshot slot must be 0.." + std::to_string(recurrent_snapshots_.size() - 1));
+        return recurrent_snapshots_[static_cast<size_t>(slot_id)];
+    }
+    // One copy at a time, each with its own wait: the queue may discard events.
+    void copy_recurrent_state(std::vector<uint8_t>& host, bool to_device) {
+        auto& q = devs[0].q;
+        q.wait_and_throw();
+        uint8_t* at = host.data();
+        auto copy = [&](float* state, size_t bytes) {
+            if (to_device) q.memcpy(state, at, bytes);
+            else           q.memcpy(at, state, bytes);
+            q.wait_and_throw();
+            at += bytes;
+        };
+        try {
+            for (auto& lw : ranks[0].layers) {
+                if (!lw.is_recurrent) continue;
+                copy(lw.conv_state, gdn_conv_bytes());
+                copy(lw.ssm_state, gdn_ssm_bytes());
+            }
+        } catch (...) {
+            try { q.wait(); } catch (...) {}   // host must outlive every copy
+            throw;
+        }
+    }
+    struct CanvasCommit {
+        MiniCpmOCanvasRows next;
+        MiniCpmOCanvasRows* live = nullptr;
+        const int exceptions = std::uncaught_exceptions();
+        ~CanvasCommit() {
+            if (live && std::uncaught_exceptions() == exceptions) *live = std::move(next);
+        }
+    };
+
     // Row addresses track rank zero's source, either a slab slice or a pageable allocation.
     struct Pic {
         std::vector<float> rows;   // pageable fallback or lazy TP shadow
@@ -3366,12 +3803,23 @@ private:
         uint64_t projector_id = 0;
         uint64_t used = 0;
         std::vector<int> chunk_counts;   // MiniCPM-o pictures: rows of the overview, then of each slice
+        minicpmo_canvas::CanvasImageSpec canvas_spec;   // MiniCPM-o pictures: their Canvas M-RoPE layout
     };
     // Replaces the Qwen3-VL add_picture path; attach_minicpmo_vision sets it.
     std::function<void(int key, int w, int h, const std::string& path, std::string& reply)> picture_handler_;
     std::unique_ptr<q35_vision::Encoder> vision_;   // device buffers belong to devs[0]
     std::unique_ptr<minicpmo_vision::MiniCpmOVisionEncoder> minicpmo_vision_;   // instead of vision_; charges devs[0]
     std::unique_ptr<minicpmo_audio::MiniCpmOAudioEncoder> minicpmo_audio_;      // charges devs[0]
+    // Speech output. Device memory of devs[0]'s context (devs is declared earlier, destroyed later).
+    std::unique_ptr<minicpmo_tts::TtsTalker> tts_;
+    std::unique_ptr<minicpmo_token2mel::Token2Mel> token2mel_;
+    std::unique_ptr<minicpmo_vocoder::CausalVocoder> vocoder_;
+    size_t tts_vram_charged_ = 0, t2w_vram_charged_ = 0;   // their share of devs[0].total_vram_bytes
+    std::vector<int32_t> pending_t2w_codes_;               // fed, not yet behind a window's advance
+    bool t2w_final_ = false;
+    std::array<RecurrentSnapshot, 4> recurrent_snapshots_;
+    bool canvas_mrope_on_ = false;        // set_canvas_mrope; never together with mrope_on_
+    MiniCpmOCanvasRows canvas_planner_;   // committed positions of this sequence
     std::string vision_path_;
     std::unordered_map<uint32_t, Pic> pics_;
     std::unordered_map<uint32_t, Pic> auds_;   // audio rows by audio key (d_rows stays null)
@@ -3430,6 +3878,34 @@ private:
         mrope_.reset();
         std::fprintf(stderr, "[Qwen35] picture rows: MiniCPM-o 1D sequential positions\n");
     }
+    // The encoder's chunk grids are in merged tokens already, so omni_llm_grid() returns them unchanged. Slices of one
+    // picture share a size. A layout this cannot describe stays invalid and is refused in Canvas mode only.
+    static minicpmo_canvas::CanvasImageSpec canvas_spec_of(const minicpmo_vision::EncodedImage& image) {
+        minicpmo_canvas::CanvasImageSpec spec;
+        if (image.chunks.empty()) return spec;
+        const auto grid = [](const minicpmo_vision::EncodedChunk& c) {
+            return minicpmo_canvas::omni_llm_grid(c.n_tokens, c.grid_y, c.grid_x);   // (rows, columns)
+        };
+        const auto& overview = image.chunks[0];
+        std::tie(spec.thumb_h, spec.thumb_w) = grid(overview);
+        spec.thumb_tokens = overview.n_tokens;
+        bool ok = spec.thumb_h > 0;
+        if (image.chunks.size() > 1) {
+            const auto& slice = image.chunks[1];
+            spec.rows = image.grid_y;
+            spec.cols = image.grid_x;
+            spec.num_slices = static_cast<int>(image.chunks.size()) - 1;
+            spec.slice_tokens = slice.n_tokens;
+            std::tie(spec.slice_h, spec.slice_w) = grid(slice);
+            ok = ok && spec.slice_h > 0 && spec.num_slices == spec.calculated_num_slices() &&
+                 std::all_of(image.chunks.begin() + 1, image.chunks.end(), [&](const auto& c) {
+                     return c.grid_x == slice.grid_x && c.grid_y == slice.grid_y && c.n_tokens == slice.n_tokens;
+                 });
+        }
+        spec.num_tokens_rows = spec.calculated_num_tokens_rows();
+        spec.valid = ok && spec.num_tokens_rows > 0;
+        return spec;
+    }
     void add_minicpmo_picture(int key, int w, int h, const std::string& path, std::string& reply) {
         constexpr int max_side = minicpmo_vision::MAX_IMAGE_SIDE;
         if (key < 0 || uint64_t(key) >= picture_span)
@@ -3460,6 +3936,7 @@ private:
                 pic.chunk_counts.push_back(chunk.n_tokens);
                 pic.count += chunk.n_tokens;
             }
+            pic.canvas_spec = canvas_spec_of(enc);
             held = &store_host_rows(ukey, std::move(pic), /*is_audio=*/false);
         }
         char b[160];
