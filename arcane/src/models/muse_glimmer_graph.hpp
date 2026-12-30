@@ -1513,14 +1513,7 @@ class MuseGlimmerGraph final : public ModelGraph {
                          (host_embed_ ? "Reduce --ctx" : "B70_MUSE_HOST_EMBED=1 or a smaller --ctx makes room"), false;
         DevRollback rollback{d, d.allocs.size(), d.total_vram_bytes};
         try {
-            d.allocs.reserve(d.allocs.size() + 1);
-            const size_t lim = d.vram_limit();
-            if (!vram_alloc_fits(lim, d.total_vram_bytes, bytes))
-                throw std::runtime_error("VRAM reserve limit exceeded for DFlash-2 shadow head");
-            uint8_t* const buf = sycl::aligned_alloc_device<uint8_t>(256, bytes ? bytes : 256, d.dev, d.ctx);
-            if (!buf) throw std::runtime_error("sycl::aligned_alloc_device OOM for DFlash-2 shadow head");
-            d.allocs.push_back(buf);
-            d.total_vram_bytes += bytes;
+            uint8_t* const buf = d.alloc_dev_aligned<uint8_t>(256, bytes);
             const bool ok = muse::shadow::build_shadow(d.q, *src, df2_shadow_mode_, head_.ptr, head_.N, head_.K, buf);
             d.q.wait_and_throw();
             if (!ok) {

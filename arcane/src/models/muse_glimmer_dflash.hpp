@@ -735,10 +735,7 @@ void bf16_prefill_pieces(int rows, bool same_input, Launch launch) {
 template<class T>
 T* alloc_pinned_readback(DeviceContext& d, size_t count) {
     if (!env_flag("B70_MUSE_PINNED_READBACK", true)) return nullptr;
-    T* p = sycl::malloc_host<T>(count, d.q);
-    if (!p) throw std::runtime_error("Muse: pinned readback allocation failed");
-    d.allocs.push_back(p);
-    return p;
+    return d.alloc_host_pinned<T>(count);
 }
 
 namespace df2 {

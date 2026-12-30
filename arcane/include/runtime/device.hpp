@@ -672,6 +672,20 @@ struct DeviceContext {
         return compute_effective_free_mem(hw_free_mem(), vram_cap_bytes, total_vram_bytes, extra_tracked);
     }
 
+    // Pre-reserve BOTH `allocs` and `quarantine_spare_nodes` BEFORE any USM allocation so
+    // registering the pointer and emergency teardown quarantine splice are 0-alloc noexcept (#667).
+    void reserve_alloc_slots(size_t extra = 1) {
+        b70::dma::reserve_alloc_tracking_slots(allocs, quarantine_spare_nodes, extra);
+    }
+
+    // Transfer tracked USM allocations from another DeviceContext sharing the same sycl::context,
+    // preserving matching `quarantine_spare_nodes` capacity BEFORE mutating either vector (#667).
+    void adopt_allocs_from(DeviceContext& other) {
+        b70::dma::adopt_alloc_tracking_slots(
+            allocs, quarantine_spare_nodes, other.allocs, other.quarantine_spare_nodes);
+        other.total_vram_bytes = 0;
+    }
+
     template <typename T>
     T* alloc_dev(size_t count) {
         if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
@@ -688,8 +702,7 @@ struct DeviceContext {
         }
         // Pre-reserve tracking vector & quarantine std::list node BEFORE device allocation so
         // teardown/failure quarantine splice is strictly noexcept with 0 heap allocations.
-        b70::dma::reserve_quarantine_nodes(quarantine_spare_nodes, allocs.size() + 1);
-        allocs.reserve(allocs.size() + 1);
+        reserve_alloc_slots(1);
         T* p = static_cast<T*>(sycl::malloc_device(bytes ? bytes : 1, dev, ctx));
         if (!p) {
             throw std::runtime_error(
@@ -700,6 +713,51 @@ struct DeviceContext {
         }
         allocs.push_back(p);
         total_vram_bytes += bytes;
+        return p;
+    }
+
+    template <typename T>
+    T* alloc_dev_aligned(size_t alignment, size_t count) {
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+            throw std::invalid_argument("VRAM aligned allocation requires power-of-two alignment");
+        }
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::runtime_error("VRAM aligned allocation size overflow on card " + std::to_string(card_idx));
+        }
+        const size_t bytes = count * sizeof(T);
+        const size_t lim = vram_limit();
+        if (!vram_alloc_fits(lim, total_vram_bytes, bytes) || (bytes == 0 && lim == 0)) {
+            throw std::runtime_error(
+                "VRAM reserve limit exceeded on card " + std::to_string(card_idx) +
+                " (requested +" + std::to_string(bytes >> 20) + " MiB; in_use=" +
+                std::to_string(total_vram_bytes >> 20) + " MiB, limit=" + std::to_string(lim >> 20) + " MiB)"
+            );
+        }
+        reserve_alloc_slots(1);
+        void* raw = sycl::aligned_alloc_device(alignment, bytes ? bytes : alignment, dev, ctx);
+        if (!raw) {
+            throw std::runtime_error(
+                "sycl::aligned_alloc_device OOM on card " + std::to_string(card_idx) +
+                " (" + std::to_string(bytes) + " bytes; in_use=" +
+                std::to_string(total_vram_bytes / (1024u * 1024u)) + " MiB)"
+            );
+        }
+        allocs.push_back(raw);
+        total_vram_bytes += bytes;
+        return static_cast<T*>(raw);
+    }
+
+    template <typename T>
+    T* alloc_host_pinned(size_t count) {
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::runtime_error("Pinned host allocation size overflow on card " + std::to_string(card_idx));
+        }
+        reserve_alloc_slots(1);
+        T* p = sycl::malloc_host<T>(count ? count : 1, q);
+        if (!p) {
+            throw std::runtime_error("sycl::malloc_host OOM on card " + std::to_string(card_idx));
+        }
+        allocs.push_back(p);
         return p;
     }
 

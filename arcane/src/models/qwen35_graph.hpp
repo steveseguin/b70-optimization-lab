@@ -3264,14 +3264,14 @@ public:
                                                 limit - std::min(limit, d.total_vram_bytes)}) / sizeof(float);
                 if (picture_slab_count_) {
                     // This allocation is optional. Fragmentation can leave less contiguous space than the free total.
+                    d.reserve_alloc_slots(1);
                     try {
                         picture_slab_ = sycl::malloc_device<float>(picture_slab_count_, d.q);
                     } catch (const sycl::exception& ex) {
                         if (ex.code() != sycl::errc::memory_allocation) throw;
                     }
                     if (picture_slab_) {
-                        try { d.allocs.push_back(picture_slab_); }
-                        catch (...) { sycl::free(picture_slab_, d.ctx); throw; }
+                        d.allocs.push_back(picture_slab_);
                         d.total_vram_bytes += picture_slab_count_ * sizeof(float);
                     } else picture_slab_count_ = 0;
                 }

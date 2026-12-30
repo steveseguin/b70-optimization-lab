@@ -5064,21 +5064,19 @@ public:
             encoder_dev.total_vram_bytes = d0.vram_limit() - available(d0);
             vision_ = std::make_unique<q35_vision::Encoder>(mmproj, encoder_dev, cfg.n_embd, &d0);
             if (vision_device_) {
-                d0.allocs.insert(d0.allocs.end(), encoder_dev.allocs.begin(), encoder_dev.allocs.end());
-                encoder_dev.allocs.clear();
-                encoder_dev.total_vram_bytes = 0;
+                d0.adopt_allocs_from(encoder_dev);
             }
             d0.total_vram_bytes = original + vision_->device_bytes();
             const size_t slab_count = std::min(size_t(device_mb) << 20, available(d0)) / sizeof(float);
             if (slab_count) {
+                d0.reserve_alloc_slots(1);
                 try {
                     picture_slab_ = sycl::malloc_device<float>(slab_count, d0.q);
                 } catch (const sycl::exception& e) {
                     if (e.code() != sycl::errc::memory_allocation) throw;
                 }
                 if (picture_slab_) {
-                    try { d0.allocs.push_back(picture_slab_); }
-                    catch (...) { sycl::free(picture_slab_, d0.ctx); throw; }
+                    d0.allocs.push_back(picture_slab_);
                     picture_slab_count_ = slab_count;
                     d0.total_vram_bytes += slab_count * sizeof(float);
                 }

@@ -27,9 +27,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -77,6 +79,42 @@ inline void reserve_quarantine_nodes(std::list<QuarantineEntry>& spare_nodes, si
     while (spare_nodes.size() < needed) {
         spare_nodes.emplace_back();
     }
+}
+
+// Unified pre-reservation helper for ANY tracked USM allocation (alloc_dev, alloc_dev_aligned,
+// alloc_host_pinned, or optional picture_slab): reserves BOTH `allocs` vector capacity AND matching
+// `spare_nodes` quarantine std::list nodes BEFORE allocation so registration and emergency teardown
+// quarantine splice are strictly 0-alloc noexcept under std::bad_alloc (#667).
+inline void reserve_alloc_tracking_slots(std::vector<void*>& allocs,
+                                         std::list<QuarantineEntry>& spare_nodes,
+                                         size_t extra = 1) {
+    if (extra > std::numeric_limits<size_t>::max() - allocs.size()) {
+        throw std::length_error("b70::dma::reserve_alloc_tracking_slots: size overflow");
+    }
+    const size_t target = allocs.size() + extra;
+    reserve_quarantine_nodes(spare_nodes, target);
+    allocs.reserve(target);
+}
+
+// Transfer tracked USM allocations from `src` to `dst` (same owning context) while preserving
+// matching `spare_nodes` capacity BEFORE mutating either vector (#667).
+inline void adopt_alloc_tracking_slots(std::vector<void*>& dst_allocs,
+                                       std::list<QuarantineEntry>& dst_spare_nodes,
+                                       std::vector<void*>& src_allocs,
+                                       std::list<QuarantineEntry>& src_spare_nodes) {
+    if (src_allocs.empty()) return;
+    if (src_allocs.size() > std::numeric_limits<size_t>::max() - dst_allocs.size()) {
+        throw std::length_error("b70::dma::adopt_alloc_tracking_slots: size overflow");
+    }
+    const size_t target = dst_allocs.size() + src_allocs.size();
+    const size_t src_spares = src_spare_nodes.size();
+    if (dst_spare_nodes.size() + src_spares < target) {
+        reserve_quarantine_nodes(dst_spare_nodes, target - src_spares);
+    }
+    dst_allocs.reserve(target);
+    dst_spare_nodes.splice(dst_spare_nodes.end(), src_spare_nodes);
+    dst_allocs.insert(dst_allocs.end(), src_allocs.begin(), src_allocs.end());
+    src_allocs.clear();
 }
 
 class DmaQuarantine {
@@ -365,6 +403,7 @@ struct ReleaseDeviceAllocsResult {
     size_t freed_quarantined_retry = 0;
     size_t quarantined_now = 0;
     size_t retired_now = 0;
+    size_t lost_on_oom = 0;
 };
 
 // Unified production context-bound device-allocation teardown & quarantine retry helper.
@@ -404,11 +443,14 @@ inline ReleaseDeviceAllocsResult release_device_allocs_safe(
         completion_unknown = true;
         for (void* p : allocs) {
             if (!p) continue;
-            quarantine.commit_from_pool_noexcept(
-                spare_nodes, p, /*is_source=*/false, owner_ctx_id,
-                /*free_failed=*/false, /*process_retired=*/retire_on_fail);
-            ++res.quarantined_now;
-            if (retire_on_fail) ++res.retired_now;
+            if (quarantine.commit_from_pool_noexcept(
+                    spare_nodes, p, /*is_source=*/false, owner_ctx_id,
+                    /*free_failed=*/false, /*process_retired=*/retire_on_fail)) {
+                ++res.quarantined_now;
+                if (retire_on_fail) ++res.retired_now;
+            } else {
+                ++res.lost_on_oom;
+            }
         }
         allocs.clear();
         if (retire_on_fail) {
@@ -437,11 +479,14 @@ inline ReleaseDeviceAllocsResult release_device_allocs_safe(
             free_fn(p);
             ++res.freed_live;
         } catch (...) {
-            quarantine.commit_from_pool_noexcept(
-                spare_nodes, p, /*is_source=*/false, owner_ctx_id,
-                /*free_failed=*/true, /*process_retired=*/retire_on_fail);
-            ++res.quarantined_now;
-            if (retire_on_fail) ++res.retired_now;
+            if (quarantine.commit_from_pool_noexcept(
+                    spare_nodes, p, /*is_source=*/false, owner_ctx_id,
+                    /*free_failed=*/true, /*process_retired=*/retire_on_fail)) {
+                ++res.quarantined_now;
+                if (retire_on_fail) ++res.retired_now;
+            } else {
+                ++res.lost_on_oom;
+            }
         }
     }
     allocs.clear();

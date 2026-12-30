@@ -1158,6 +1158,99 @@ void test_fast_loader_dma_ownership_and_quarantine() {
                   env.dev_free_counts[dst] == 1 && env.host_allocs.empty() && quar.total_entries() == 0,
               "#667 no-double-free: all staging and device pointers freed exactly 1x total");
     }
+
+    // 13. EXACT auditor negative + positive test for manual-alloc bypass (#667 Wave BS):
+    //     (a) Negative control: a manual allocs.push_back() WITHOUT pre-reserving `spare_nodes`
+    //         under host allocation denial (ScopedNewGuard(true)) LOSES pointer tracking
+    //         (`res.lost_on_oom == 1`, `res.quarantined_now == 0`), proving why manual push_back
+    //         sites (init_df2_shadow / alloc_pinned_readback / picture_slab_ / adopt) were unsafe.
+    //     (b) Sealed path: pre-reserving via production `b70::dma::reserve_alloc_tracking_slots`
+    //         (used by alloc_dev, alloc_dev_aligned, alloc_host_pinned, reserve_alloc_slots) AND
+    //         `b70::dma::adopt_alloc_tracking_slots` (used by adopt_allocs_from) guarantees
+    //         `0` operator new calls, `res.lost_on_oom == 0`, and 100% pointer tracking under
+    //         total host allocation denial!
+    {
+        // (a) Negative control: NO spare nodes + host allocation denial loses pointer tracking.
+        FakeDmaEnv env_unsealed;
+        DmaQuarantine quar_unsealed;
+        std::vector<void*> unsealed_allocs;
+        std::list<QuarantineEntry> empty_spares;
+        const uint64_t ctx_unsealed = next_context_id();
+        bool unk_unsealed = false;
+        // Allocate device pointer and push into unsealed_allocs WITHOUT pre-reserving empty_spares!
+        uint8_t* raw_bypass = env_unsealed.alloc_dev(256, unsealed_allocs, /*spare_nodes=*/nullptr);
+        check(empty_spares.empty() && unsealed_allocs.size() == 1,
+              "#667 manual-alloc-neg: unsealed push leaves spare_nodes empty");
+        env_unsealed.fail_wait_queue = true;
+        env_unsealed.throw_static_wait_error = true;
+        b70::dma::ReleaseDeviceAllocsResult neg_res{};
+        {
+            ScopedNewGuard deny_host_alloc(/*fail=*/true);
+            neg_res = run_prod_release_device_allocs(
+                unsealed_allocs, empty_spares, ctx_unsealed, unk_unsealed,
+                env_unsealed, quar_unsealed, /*retire_on_fail=*/false);
+        }
+        check(!neg_res.synced && neg_res.lost_on_oom == 1 && neg_res.quarantined_now == 0 &&
+                  !quar_unsealed.contains_for_context(raw_bypass, false, ctx_unsealed),
+              "#667 manual-alloc-neg: without spare nodes, host bad_alloc loses pointer tracking");
+        // Clean up FakeDmaEnv's map cleanly (outside quarantine) so ASan leak checker is happy.
+        env_unsealed.free_device(raw_bypass);
+
+        // (b) Sealed path: production reserve_alloc_tracking_slots + adopt_alloc_tracking_slots
+        //     under total host allocation denial -> 0 operator new calls, 0 lost pointers!
+        FakeDmaEnv env_sealed;
+        DmaQuarantine quar_sealed;
+        std::vector<void*> main_allocs, helper_allocs;
+        std::list<QuarantineEntry> main_spares, helper_spares;
+        const uint64_t ctx_sealed = next_context_id();
+        bool unk_sealed = false;
+
+        // Simulate alloc_dev_aligned (init_df2_shadow) & alloc_host_pinned (alloc_pinned_readback)
+        // calling production reserve_alloc_tracking_slots BEFORE allocation.
+        b70::dma::reserve_alloc_tracking_slots(main_allocs, main_spares, 1);
+        uint8_t* aligned_shadow = env_sealed.alloc_dev(512, main_allocs, /*spare_nodes=*/nullptr);
+        b70::dma::reserve_alloc_tracking_slots(main_allocs, main_spares, 1);
+        uint8_t* pinned_rb = env_sealed.alloc_dev(128, main_allocs, /*spare_nodes=*/nullptr);
+
+        // Simulate helper encoder_dev allocating 2 buffers and transferring via adopt_alloc_tracking_slots
+        // (even if helper_spares had fewer spares than allocs, adopt tops up main_spares beforehand!).
+        b70::dma::reserve_alloc_tracking_slots(helper_allocs, helper_spares, 2);
+        uint8_t* enc_a = env_sealed.alloc_dev(256, helper_allocs, /*spare_nodes=*/nullptr);
+        uint8_t* enc_b = env_sealed.alloc_dev(256, helper_allocs, /*spare_nodes=*/nullptr);
+        helper_spares.pop_back(); // deliberately short by 1 spare to prove adopt tops up!
+        b70::dma::adopt_alloc_tracking_slots(main_allocs, main_spares, helper_allocs, helper_spares);
+        check(helper_allocs.empty() && main_allocs.size() == 4 && main_spares.size() >= 4,
+              "#667 manual-alloc-sealed: adopt_alloc_tracking_slots preserves >= allocs.size() spares");
+
+        env_sealed.fail_wait_queue = true;
+        env_sealed.throw_static_wait_error = true;
+        b70::dma::ReleaseDeviceAllocsResult sealed_res{};
+        size_t sealed_new_calls = 9999;
+        {
+            ScopedNewGuard deny_host_alloc(/*fail=*/true);
+            sealed_res = run_prod_release_device_allocs(
+                main_allocs, main_spares, ctx_sealed, unk_sealed,
+                env_sealed, quar_sealed, /*retire_on_fail=*/false);
+            sealed_new_calls = deny_host_alloc.calls();
+        }
+        check(sealed_new_calls == 0 && !sealed_res.synced && sealed_res.lost_on_oom == 0 &&
+                  sealed_res.quarantined_now == 4,
+              "#667 manual-alloc-sealed: 0 operator new calls and 0 lost pointers under host bad_alloc");
+        check(quar_sealed.contains_for_context(aligned_shadow, false, ctx_sealed) &&
+                  quar_sealed.contains_for_context(pinned_rb, false, ctx_sealed) &&
+                  quar_sealed.contains_for_context(enc_a, false, ctx_sealed) &&
+                  quar_sealed.contains_for_context(enc_b, false, ctx_sealed),
+              "#667 manual-alloc-sealed: all 4 aligned/pinned/adopted pointers retained in quarantine");
+
+        // Recover queue wait -> all 4 freed cleanly once.
+        env_sealed.fail_wait_queue = false;
+        const auto rec = run_prod_release_device_allocs(
+            main_allocs, main_spares, ctx_sealed, unk_sealed,
+            env_sealed, quar_sealed, /*retire_on_fail=*/true);
+        check(rec.synced && rec.freed_quarantined_retry == 4 && env_sealed.dev_allocs.empty() &&
+                  quar_sealed.total_entries() == 0,
+              "#667 manual-alloc-sealed: all 4 quarantined pointers cleanly freed on recovery");
+    }
 }
 
 } // namespace

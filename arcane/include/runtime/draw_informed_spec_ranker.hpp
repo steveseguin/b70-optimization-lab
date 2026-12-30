@@ -1,6 +1,6 @@
 #pragma once
 // runtime/draw_informed_spec_ranker.hpp — Draw-Informed Speculative Candidate Ranking
-// (Stage 1 CPU Oracle & Screen, issue #586; Zero Entropy Speculation / DICE style).
+// (Stage 1 CPU Oracle & Autoregressive Fixed-Budget Tree Screen, issue #586).
 //
 // Directly reuses Arcane's EXACT production sampler law from
 // `arcane/include/kernels/sampling/xe2_sampler.hpp` (Philox4x32-10 keyed strictly on
@@ -14,15 +14,22 @@
 //   2. Bit-exact parity with `xe2_sampler.hpp` (`L67-101`, `L181-183`, `L518-554`):
 //      - Canonical key is strictly `(seed, uint64_t abs_pos, uint32_t vocab_id)`.
 //      - Never depends on slot ID, tree traversal order, or branch recycling, so seeded
-//        speculative output is 100% bit-for-bit identical to `spec=0` target-only decoding!
+//        multi-step speculative output (including EOS stopping and draft rollback) is
+//        100% bit-for-bit identical to serial `spec=0` target-only decoding!
 //      - 23-bit open uniform `uniform_from_bits(r)` is strictly in `[2^-24, 1 - 2^-24]`
 //        for every uint32_t `r` (including `0xFFFFFFFFu` and `0u`), guaranteeing finite
 //        Gumbel variates (0 +Inf/NaN).
 //   3. Zero extra VRAM: Gumbel draws are regenerated statelessly on demand from
 //      `(seed, abs_pos, vocab_id)`.
-//   4. Fixed real verifier node budget (`B = 16, 32, 64` total nodes, where node 0 is root
-//      and nodes `1..B-1` are allocated draft tokens with explicit `parent[i] < i`, `token[i]`,
-//      and `depth[i]`): every tree is verified by `b70::sampler::spec_accept_gumbel_tree`.
+//   4. Full per-node prefix-dependent autoregressive tree construction & verification:
+//      - Every tree node `i` represents its own concrete token prefix
+//        `root_prefix + path_tokens(root -> i)`.
+//      - Both draft and target logits are queried STRICTLY per node prefix (NEVER shared
+//        by depth across distinct prefixes!).
+//      - `verify_fixed_budget_tree` requires complete per-node target logits for EVERY
+//        node `i in [0, n_nodes)` (including every terminal/leaf/ragged node) and fails
+//        closed (`std::invalid_argument`) if any node's logits are missing or malformed —
+//        NEVER substituting token `0`!
 
 #include "kernels/sampling/xe2_sampler.hpp"
 
@@ -32,6 +39,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <string_view>
@@ -199,18 +207,59 @@ inline std::vector<double> exact_sampler_probs(const float* logits, uint32_t V, 
 // ---- Fixed Real Verifier Node Budget Tree (node 0 = root; total nodes <= node_budget) ----
 // Matches `b70::sampler::spec_accept_gumbel_tree(parent, token, n_nodes, winners)` directly!
 // Every verify call evaluates strictly `n_nodes <= node_budget` verifier rows (e.g. 16, 32, 64),
-// NEVER an unbudgeted K^gamma exponential tree!
+// NEVER an unbudgeted K^gamma exponential tree.
 struct FixedBudgetSpecTree {
     std::vector<int32_t> parent;   // parent[0] = -1; parent[i] < i for i > 0
     std::vector<uint32_t> token;   // token[0] = root sentinel; token[i] = draft candidate for node i
     std::vector<uint32_t> depth;   // depth[0] = 0; depth[i] = depth[parent[i]] + 1
     uint32_t max_depth = 0;
+
     uint32_t n_nodes() const noexcept { return static_cast<uint32_t>(parent.size()); }
+
+    // Reconstruct the exact autoregressive prefix for node `node_idx`:
+    //   root_prefix + [token on root -> node_idx path].
+    std::vector<uint32_t> prefix_for_node(const std::vector<uint32_t>& root_prefix, uint32_t node_idx) const {
+        const uint32_t n = n_nodes();
+        if (node_idx >= n) {
+            throw std::out_of_range("FixedBudgetSpecTree::prefix_for_node: node_idx out of range");
+        }
+        std::vector<uint32_t> path;
+        int32_t cur = static_cast<int32_t>(node_idx);
+        while (cur > 0) {
+            path.push_back(token[static_cast<size_t>(cur)]);
+            cur = parent[static_cast<size_t>(cur)];
+        }
+        std::vector<uint32_t> out;
+        out.reserve(root_prefix.size() + path.size());
+        out.insert(out.end(), root_prefix.begin(), root_prefix.end());
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            out.push_back(*it);
+        }
+        return out;
+    }
 };
+
+inline void validate_spec_tree_structure(const FixedBudgetSpecTree& tree) {
+    const uint32_t n = tree.n_nodes();
+    if (n == 0u || tree.token.size() != n || tree.depth.size() != n) {
+        throw std::invalid_argument("validate_spec_tree_structure: empty or mismatched tree arrays");
+    }
+    if (tree.parent[0] != -1 || tree.depth[0] != 0u) {
+        throw std::invalid_argument("validate_spec_tree_structure: invalid root node");
+    }
+    for (uint32_t i = 1u; i < n; ++i) {
+        const int32_t p = tree.parent[i];
+        if (p < 0 || static_cast<uint32_t>(p) >= i) {
+            throw std::invalid_argument("validate_spec_tree_structure: non-topological parent index");
+        }
+        if (tree.depth[i] != tree.depth[static_cast<size_t>(p)] + 1u) {
+            throw std::invalid_argument("validate_spec_tree_structure: inconsistent node depth");
+        }
+    }
+}
 
 namespace detail {
 
-// Compute normalized log-probabilities of draft logits under temperature (full draft support, no clipping).
 inline std::vector<float> draft_log_probs(const float* logits, uint32_t V, float temp) {
     float mx = -std::numeric_limits<float>::infinity();
     for (uint32_t id = 0; id < V; ++id) {
@@ -235,59 +284,35 @@ inline std::vector<float> draft_log_probs(const float* logits, uint32_t V, float
 
 } // namespace detail
 
-// Build a fixed-node-budget (n_nodes <= node_budget) speculative tree via best-first expansion:
-//   - If `draw_informed == false` (Raw-Prob Fixed-Budget Tree):
-//       Node priority = cumulative draft log-probability along the path from root (`sum log q(v)`).
-//   - If `draw_informed == true` (Draw-Informed Gumbel-Advantage Fixed-Budget Tree):
-//       At each node depth d (canonical `abs_pos = base_pos + d`), ranks children by EXACT
-//       `xe2_sampler.hpp` `gumbel_score(draft_logits, v, gmax, inv_temp, seed, base_pos + d)`.
-//       Child margin penalty is `s_cand - s_best <= 0` (0 for the Gumbel top-1 winner at that depth,
-//       small negative for close runner-ups, large negative when top-1 won decisively!).
-//       Node priority = cumulative Gumbel-margin score along the path (ties -> shallower, then lower id).
-//       Result: spends the fixed B-node verifier budget deep along high-confidence Gumbel winners
-//       and branches ONLY where the shared Gumbel draw has a close runner-up!
-inline FixedBudgetSpecTree build_fixed_budget_tree(
-    const std::vector<std::vector<float>>& draft_logits_by_depth,
+// Build a fixed-node-budget (n_nodes <= node_budget) autoregressive speculative tree via best-first
+// expansion where EVERY expanded node queries `draft_logits_fn(node_prefix)` on its OWN exact
+// prefix (NEVER sharing logits across distinct prefixes at the same depth!).
+//   - `draw_informed == false` (Raw-Prob Fixed-Budget Tree):
+//       Priority = cumulative draft log-probability along the path from root (`sum log q(v | prefix)`).
+//   - `draw_informed == true` (Draw-Informed Gumbel-Advantage Fixed-Budget Tree):
+//       At each node `idx` (canonical `abs_pos = base_abs_pos + depth[idx]`), ranks children by EXACT
+//       `xe2_sampler.hpp` `gumbel_score(draft_logits, v, gmax, inv_temp, seed, base_abs_pos + depth[idx])`.
+//       Child margin penalty is `(s_cand - s_best) - 0.05f <= 0`.
+template <class DraftLogitsFn>
+inline FixedBudgetSpecTree build_fixed_budget_tree_autoregressive(
+    const std::vector<uint32_t>& root_prefix,
+    DraftLogitsFn&& draft_logits_fn,
+    uint32_t V,
     const SamplingParams& draft_params,
     uint64_t base_abs_pos,
     uint32_t node_budget,
+    uint32_t max_depth,
     uint32_t max_branch_per_node,
     bool draw_informed) {
-    if (node_budget < 2u || draft_logits_by_depth.empty() || max_branch_per_node == 0u) {
-        throw std::invalid_argument("build_fixed_budget_tree: invalid budget/depth/branching");
+    if (node_budget < 2u || max_depth == 0u || max_branch_per_node == 0u || V == 0u) {
+        throw std::invalid_argument("build_fixed_budget_tree_autoregressive: invalid budget/depth/branching/V");
     }
-    const uint32_t max_d = static_cast<uint32_t>(draft_logits_by_depth.size());
-    const uint32_t V = static_cast<uint32_t>(draft_logits_by_depth[0].size());
-    const float inv_temp = 1.0f / draft_params.temperature;
-
-    // Precompute per-depth top-`max_branch_per_node` step options (with exact canonical abs_pos = base_abs_pos + d).
-    struct StepOpt {
-        uint32_t token_id;
-        float step_priority; // <= 0; 0 for Gumbel top-1, log q(v) for raw-prob
-    };
-    std::vector<std::vector<StepOpt>> step_opts(max_d);
-    for (uint32_t d = 0; d < max_d; ++d) {
-        const auto& logits = draft_logits_by_depth[d];
-        if (draw_informed) {
-            const auto cands = rank_draw_informed_topk(
-                logits.data(), V, draft_params, base_abs_pos + d, max_branch_per_node);
-            const float best_sc = cands.empty() ? 0.0f : cands[0].score;
-            step_opts[d].reserve(cands.size());
-            for (const auto& c : cands) {
-                // Margin below Gumbel top-1 (<= 0). Slight depth discount (-0.05f) prefers earlier
-                // close runner-ups over very deep speculative branches at identical margin.
-                step_opts[d].push_back(StepOpt{c.token_id, (c.score - best_sc) - 0.05f});
-            }
-        } else {
-            const auto lp = detail::draft_log_probs(logits.data(), V, draft_params.temperature);
-            const auto cands = rank_raw_topk_logits(logits.data(), V, draft_params, max_branch_per_node);
-            step_opts[d].reserve(cands.size());
-            for (const auto& c : cands) {
-                step_opts[d].push_back(StepOpt{c.token_id, lp[c.token_id]});
-            }
-        }
+    if (const auto reason = b70::sampler::validate_sampling_params(draft_params); !reason.empty()) {
+        throw std::invalid_argument(reason);
     }
-    (void)inv_temp;
+    if (draft_params.is_greedy()) {
+        throw std::invalid_argument("build_fixed_budget_tree_autoregressive: requires draft temperature > 0");
+    }
 
     FixedBudgetSpecTree tree;
     tree.parent.reserve(node_budget);
@@ -305,14 +330,39 @@ inline FixedBudgetSpecTree build_fixed_budget_tree(
         bool operator<(const FrontierItem& o) const noexcept {
             if (priority != o.priority) return priority < o.priority; // max-heap
             if (depth != o.depth) return depth > o.depth;             // prefer shallower on tie
+            if (parent_idx != o.parent_idx) return parent_idx > o.parent_idx;
             return token_id > o.token_id;
         }
     };
 
     std::priority_queue<FrontierItem> pq;
-    for (const auto& opt : step_opts[0]) {
-        pq.push(FrontierItem{opt.step_priority, 0, 1u, opt.token_id});
-    }
+
+    auto expand_node = [&](int32_t node_idx, float parent_priority) {
+        const uint32_t d = tree.depth[static_cast<size_t>(node_idx)];
+        if (d >= max_depth) return;
+        const std::vector<uint32_t> prefix = tree.prefix_for_node(root_prefix, static_cast<uint32_t>(node_idx));
+        const std::vector<float> logits = draft_logits_fn(prefix);
+        if (logits.size() != V) {
+            throw std::invalid_argument("build_fixed_budget_tree_autoregressive: draft logits vocab mismatch");
+        }
+        if (draw_informed) {
+            const auto cands = rank_draw_informed_topk(
+                logits.data(), V, draft_params, base_abs_pos + d, max_branch_per_node);
+            const float best_sc = cands.empty() ? 0.0f : cands[0].score;
+            for (const auto& c : cands) {
+                const float step_prio = (c.score - best_sc) - 0.05f;
+                pq.push(FrontierItem{parent_priority + step_prio, node_idx, d + 1u, c.token_id});
+            }
+        } else {
+            const auto lp = detail::draft_log_probs(logits.data(), V, draft_params.temperature);
+            const auto cands = rank_raw_topk_logits(logits.data(), V, draft_params, max_branch_per_node);
+            for (const auto& c : cands) {
+                pq.push(FrontierItem{parent_priority + lp[c.token_id], node_idx, d + 1u, c.token_id});
+            }
+        }
+    };
+
+    expand_node(0, 0.0f);
 
     while (tree.n_nodes() < node_budget && !pq.empty()) {
         const FrontierItem cur = pq.top();
@@ -323,51 +373,193 @@ inline FixedBudgetSpecTree build_fixed_budget_tree(
         tree.depth.push_back(cur.depth);
         if (cur.depth > tree.max_depth) tree.max_depth = cur.depth;
 
-        if (cur.depth < max_d) {
-            for (const auto& opt : step_opts[cur.depth]) {
-                pq.push(FrontierItem{cur.priority + opt.step_priority, idx, cur.depth + 1u, opt.token_id});
-            }
+        if (tree.n_nodes() < node_budget && cur.depth < max_depth) {
+            expand_node(idx, cur.priority);
         }
     }
     return tree;
 }
 
-// Build a fixed-budget K=1 linear chain (depth = min(max_depth, node_budget - 1)) for baseline comparison.
-inline FixedBudgetSpecTree build_fixed_budget_chain(
-    const std::vector<std::vector<float>>& draft_logits_by_depth,
+template <class DraftLogitsFn>
+inline FixedBudgetSpecTree build_fixed_budget_chain_autoregressive(
+    const std::vector<uint32_t>& root_prefix,
+    DraftLogitsFn&& draft_logits_fn,
+    uint32_t V,
     const SamplingParams& draft_params,
     uint64_t base_abs_pos,
     uint32_t node_budget,
+    uint32_t max_depth,
     bool draw_informed) {
-    return build_fixed_budget_tree(
-        draft_logits_by_depth, draft_params, base_abs_pos,
-        std::min<uint32_t>(node_budget, static_cast<uint32_t>(draft_logits_by_depth.size()) + 1u),
+    return build_fixed_budget_tree_autoregressive(
+        root_prefix, std::forward<DraftLogitsFn>(draft_logits_fn), V, draft_params, base_abs_pos,
+        std::min<uint32_t>(node_budget, max_depth + 1u), max_depth,
         /*max_branch_per_node=*/1u, draw_informed);
 }
 
-// Verify ANY FixedBudgetSpecTree against target logits at each depth using the EXACT production
-// `b70::sampler::sample_cpu_reference` + `b70::sampler::spec_accept_gumbel_tree`!
-// Every verify row `i` sits at canonical `abs_pos = base_abs_pos + tree.depth[i]`.
-// Guaranteed bit-exact identical emitted tokens to `spec=0` target-only decoding!
+// Strict fail-closed per-node verification of ANY FixedBudgetSpecTree against concrete per-node
+// target logits using EXACT production `sample_cpu_reference` + `spec_accept_gumbel_tree`!
+//
+// Invariants:
+//   - `target_logits_per_node.size()` MUST equal `tree.n_nodes()` (every node including every
+//     terminal/leaf/ragged node MUST have a full V-element target logit row!).
+//   - Fails closed (`std::invalid_argument`) if ANY node's target logits are missing, empty, or
+//     mismatched in vocab size — NEVER substitutes token `0`!
+//   - Node `i` is sampled strictly from `target_logits_per_node[i]` at canonical
+//     `abs_pos = base_abs_pos + tree.depth[i]`.
 inline SpecTreeResult verify_fixed_budget_tree(
     const FixedBudgetSpecTree& tree,
-    const std::vector<std::vector<float>>& target_logits_by_depth,
+    const std::vector<std::vector<float>>& target_logits_per_node,
+    uint32_t V,
     const SamplingParams& target_params,
     uint64_t base_abs_pos) {
+    validate_spec_tree_structure(tree);
+    if (V == 0u) {
+        throw std::invalid_argument("verify_fixed_budget_tree: vocab size V must be >= 1");
+    }
+    if (const auto reason = b70::sampler::validate_sampling_params(target_params); !reason.empty()) {
+        throw std::invalid_argument(reason);
+    }
     const uint32_t n = tree.n_nodes();
-    const uint32_t V = static_cast<uint32_t>(target_logits_by_depth[0].size());
-    // Target winner at depth d depends ONLY on (target_logits[d], target_params, canonical abs_pos = base + d).
-    std::vector<uint32_t> winner_by_depth(target_logits_by_depth.size(), 0u);
-    for (size_t d = 0; d < target_logits_by_depth.size(); ++d) {
-        winner_by_depth[d] = sample_cpu_reference(
-            target_logits_by_depth[d].data(), V, target_params, base_abs_pos + d);
+    if (target_logits_per_node.size() != n) {
+        throw std::invalid_argument(
+            "verify_fixed_budget_tree: missing per-node target logits (fail-closed; no token-0 fallback)");
     }
     std::vector<uint32_t> winners(n, 0u);
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t d = tree.depth[i];
-        winners[i] = (d < winner_by_depth.size()) ? winner_by_depth[d] : 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const auto& row = target_logits_per_node[i];
+        if (row.size() != V) {
+            throw std::invalid_argument(
+                "verify_fixed_budget_tree: per-node target logit row missing or wrong vocab size (fail-closed)");
+        }
+        winners[i] = sample_cpu_reference(row.data(), V, target_params, base_abs_pos + tree.depth[i]);
     }
     return spec_accept_gumbel_tree(tree.parent.data(), tree.token.data(), n, winners.data());
+}
+
+// Convenience wrapper: materialize exact per-node target logits via `target_logits_fn(prefix_of_node_i)`
+// for EVERY node `i in [0, tree.n_nodes())` (including all terminal/leaf/ragged nodes) and run strict
+// fail-closed `verify_fixed_budget_tree`.
+template <class TargetLogitsFn>
+inline SpecTreeResult verify_fixed_budget_tree_autoregressive(
+    const FixedBudgetSpecTree& tree,
+    const std::vector<uint32_t>& root_prefix,
+    TargetLogitsFn&& target_logits_fn,
+    uint32_t V,
+    const SamplingParams& target_params,
+    uint64_t base_abs_pos) {
+    validate_spec_tree_structure(tree);
+    const uint32_t n = tree.n_nodes();
+    std::vector<std::vector<float>> per_node_logits(n);
+    for (uint32_t i = 0u; i < n; ++i) {
+        const std::vector<uint32_t> prefix = tree.prefix_for_node(root_prefix, i);
+        per_node_logits[i] = target_logits_fn(prefix);
+    }
+    return verify_fixed_budget_tree(tree, per_node_logits, V, target_params, base_abs_pos);
+}
+
+// ---- Full Multi-Step Autoregressive Sequence Decoding (Serial Target-Only vs Speculative Tree) ----
+struct AutoregressiveDecodeResult {
+    std::vector<uint32_t> generated_tokens; // strictly emitted tokens after prompt (inclusive of EOS if hit)
+    bool hit_eos = false;
+    uint64_t verify_calls = 0;
+    uint64_t total_verify_rows = 0;
+    uint64_t total_draft_accepted = 0;
+    uint64_t step0_hits = 0;
+    uint64_t draft_rejections_or_rollbacks = 0; // rejected draft branches or post-EOS/budget rollbacks
+};
+
+template <class TargetLogitsFn>
+inline AutoregressiveDecodeResult decode_serial_target_only(
+    const std::vector<uint32_t>& prompt,
+    uint32_t max_new_tokens,
+    std::optional<uint32_t> eos_token,
+    TargetLogitsFn&& target_logits_fn,
+    uint32_t V,
+    const SamplingParams& target_params,
+    uint64_t start_abs_pos) {
+    AutoregressiveDecodeResult out{};
+    std::vector<uint32_t> seq = prompt;
+    seq.reserve(prompt.size() + max_new_tokens);
+    out.generated_tokens.reserve(max_new_tokens);
+
+    for (uint32_t step = 0u; step < max_new_tokens; ++step) {
+        const std::vector<float> logits = target_logits_fn(seq);
+        if (logits.size() != V) {
+            throw std::invalid_argument("decode_serial_target_only: target logits vocab mismatch");
+        }
+        const uint32_t tok = sample_cpu_reference(logits.data(), V, target_params, start_abs_pos + step);
+        ++out.verify_calls;
+        ++out.total_verify_rows;
+        seq.push_back(tok);
+        out.generated_tokens.push_back(tok);
+        if (eos_token.has_value() && tok == *eos_token) {
+            out.hit_eos = true;
+            break;
+        }
+    }
+    return out;
+}
+
+template <class TargetLogitsFn, class DraftLogitsFn>
+inline AutoregressiveDecodeResult decode_speculative_fixed_budget(
+    const std::vector<uint32_t>& prompt,
+    uint32_t max_new_tokens,
+    std::optional<uint32_t> eos_token,
+    TargetLogitsFn&& target_logits_fn,
+    DraftLogitsFn&& draft_logits_fn,
+    uint32_t V,
+    const SamplingParams& target_params,
+    const SamplingParams& draft_params,
+    uint64_t start_abs_pos,
+    uint32_t node_budget,
+    uint32_t max_depth,
+    uint32_t max_branch_per_node,
+    bool draw_informed) {
+    AutoregressiveDecodeResult out{};
+    std::vector<uint32_t> seq = prompt;
+    seq.reserve(prompt.size() + max_new_tokens);
+    out.generated_tokens.reserve(max_new_tokens);
+
+    while (out.generated_tokens.size() < max_new_tokens) {
+        const uint64_t cur_pos = start_abs_pos + out.generated_tokens.size();
+        const FixedBudgetSpecTree tree = build_fixed_budget_tree_autoregressive(
+            seq, draft_logits_fn, V, draft_params, cur_pos, node_budget, max_depth, max_branch_per_node,
+            draw_informed);
+        const SpecTreeResult ver = verify_fixed_budget_tree_autoregressive(
+            tree, seq, target_logits_fn, V, target_params, cur_pos);
+
+        ++out.verify_calls;
+        out.total_verify_rows += tree.n_nodes();
+        if (!ver.nodes.empty()) ++out.step0_hits;
+        out.total_draft_accepted += ver.nodes.size();
+
+        // Count draft rollback when we did not accept all the way to tree.max_depth,
+        // or when EOS / max_new_tokens truncates trailing emitted tokens.
+        bool truncated_tail = false;
+        if (ver.nodes.size() < tree.max_depth) {
+            ++out.draft_rejections_or_rollbacks;
+        }
+
+        for (size_t k = 0; k < ver.emitted.size(); ++k) {
+            const uint32_t tok = ver.emitted[k];
+            seq.push_back(tok);
+            out.generated_tokens.push_back(tok);
+            if (eos_token.has_value() && tok == *eos_token) {
+                out.hit_eos = true;
+                if (k + 1 < ver.emitted.size()) truncated_tail = true;
+                break;
+            }
+            if (out.generated_tokens.size() >= max_new_tokens) {
+                if (k + 1 < ver.emitted.size()) truncated_tail = true;
+                break;
+            }
+        }
+        if (truncated_tail) {
+            ++out.draft_rejections_or_rollbacks;
+        }
+        if (out.hit_eos) break;
+    }
+    return out;
 }
 
 struct FixedBudgetSimStats {
@@ -375,91 +567,108 @@ struct FixedBudgetSimStats {
     double mean_nodes_used = 0.0;
     double hit_rate_step0 = 0.0;
     double mean_accepted_draft_toks = 0.0;
-    double mean_total_emitted_toks = 0.0; // accepted + 1 bonus token
+    double mean_total_emitted_toks = 0.0; // accepted + 1 bonus token per verify call (synthetic tokens/call, NOT GPU latency)
     double emitted_per_verify_row = 0.0;  // mean_total_emitted_toks / mean_nodes_used
 };
 
 struct FixedBudgetSimComparison {
     uint32_t node_budget = 0;
-    FixedBudgetSimStats chain_gumbel;     // K=1 Gumbel chain (up to depth+1 rows)
-    FixedBudgetSimStats raw_tree;         // Fixed-B raw-probability tree
+    FixedBudgetSimStats chain_gumbel;       // K=1 Gumbel chain (up to depth+1 rows)
+    FixedBudgetSimStats raw_tree;           // Fixed-B raw-probability tree
     FixedBudgetSimStats draw_informed_tree; // Fixed-B draw-informed Gumbel-advantage tree
-    double lift_vs_raw_tree = 1.0;        // draw_informed.mean_total / raw_tree.mean_total
-    double lift_vs_chain = 1.0;           // draw_informed.mean_total / chain_gumbel.mean_total
+    double lift_vs_raw_tree = 1.0;          // draw_informed.mean_total / raw_tree.mean_total (tokens/call)
+    double lift_vs_chain = 1.0;             // draw_informed.mean_total / chain_gumbel.mean_total (tokens/call)
+    uint64_t exact_sequence_matches_vs_serial = 0;
+    uint64_t total_sequences = 0;
 };
 
-inline FixedBudgetSimComparison simulate_fixed_budget_trees(
-    const std::vector<std::vector<float>>& target_logits_by_depth,
-    const std::vector<std::vector<float>>& draft_logits_by_depth,
+// Full prefix-dependent autoregressive fixed-budget screen: runs `n_sequences` complete multi-step
+// sequences of `steps_per_sequence` tokens across serial target-only, K=1 Gumbel chain, fixed-B
+// raw-probability tree, and fixed-B draw-informed tree, asserting 100% bit-for-bit full-sequence
+// equality on every single sequence!
+template <class TargetLogitsFn, class DraftLogitsFn>
+inline FixedBudgetSimComparison simulate_fixed_budget_autoregressive(
+    TargetLogitsFn&& target_logits_fn,
+    DraftLogitsFn&& draft_logits_fn,
+    uint32_t V,
     const SamplingParams& target_params,
     const SamplingParams& draft_params,
     uint32_t node_budget,
+    uint32_t max_depth,
     uint32_t max_branch_per_node,
-    size_t n_trials,
+    size_t n_sequences,
+    uint32_t steps_per_sequence,
     uint64_t base_abs_pos) {
-    if (target_logits_by_depth.size() != draft_logits_by_depth.size() || target_logits_by_depth.empty()) {
-        throw std::invalid_argument("simulate_fixed_budget_trees: mismatched depth vectors");
+    if (n_sequences == 0u || steps_per_sequence == 0u) {
+        throw std::invalid_argument("simulate_fixed_budget_autoregressive: empty trial count");
     }
-    const uint32_t gamma = static_cast<uint32_t>(target_logits_by_depth.size());
-    const uint32_t V = static_cast<uint32_t>(target_logits_by_depth[0].size());
 
-    // Pre-build raw tree once (raw draft logits do not depend on the Gumbel draw).
-    const auto raw_tree_proto = build_fixed_budget_tree(
-        draft_logits_by_depth, draft_params, base_abs_pos, node_budget, max_branch_per_node, /*draw_informed=*/false);
+    auto accumulate = [](uint64_t& calls, uint64_t& rows, uint64_t& hit0, uint64_t& acc, uint64_t& emitted,
+                         const AutoregressiveDecodeResult& r) {
+        calls += r.verify_calls;
+        rows += r.total_verify_rows;
+        hit0 += r.step0_hits;
+        acc += r.total_draft_accepted;
+        emitted += r.generated_tokens.size();
+    };
 
-    uint64_t chain_hit0 = 0, raw_hit0 = 0, di_hit0 = 0;
-    uint64_t chain_acc = 0, raw_acc = 0, di_acc = 0;
-    uint64_t chain_nodes = 0, raw_nodes = 0, di_nodes = 0;
+    uint64_t ch_calls = 0, ch_rows = 0, ch_hit0 = 0, ch_acc = 0, ch_emit = 0;
+    uint64_t rw_calls = 0, rw_rows = 0, rw_hit0 = 0, rw_acc = 0, rw_emit = 0;
+    uint64_t di_calls = 0, di_rows = 0, di_hit0 = 0, di_acc = 0, di_emit = 0;
+    uint64_t exact_matches = 0;
 
-    for (size_t t = 0; t < n_trials; ++t) {
-        const uint64_t pos0 = base_abs_pos + static_cast<uint64_t>(t) * static_cast<uint64_t>(gamma + 2u);
-
-        // Compute exact target winners ONCE for this trial (shared across all 3 methods).
-        std::vector<uint32_t> target_winners(gamma + 1u, 0u);
-        for (uint32_t d = 0; d < gamma; ++d) {
-            target_winners[d] = sample_cpu_reference(target_logits_by_depth[d].data(), V, target_params, pos0 + d);
-        }
-        // Bonus token at depth gamma (if all gamma draft steps are accepted).
-        target_winners[gamma] = sample_cpu_reference(target_logits_by_depth[0].data(), V, target_params, pos0 + gamma);
-
-        auto eval_tree = [&](const FixedBudgetSpecTree& tr, uint64_t& hit0, uint64_t& acc_sum, uint64_t& node_sum) {
-            const uint32_t n = tr.n_nodes();
-            std::vector<uint32_t> w(n, 0u);
-            for (uint32_t i = 0; i < n; ++i) w[i] = target_winners[tr.depth[i]];
-            const auto res = spec_accept_gumbel_tree(tr.parent.data(), tr.token.data(), n, w.data());
-            const uint32_t accepted = static_cast<uint32_t>(res.nodes.size());
-            if (accepted >= 1u) ++hit0;
-            acc_sum += accepted;
-            node_sum += n;
+    for (size_t s = 0; s < n_sequences; ++s) {
+        const std::vector<uint32_t> prompt = {
+            static_cast<uint32_t>((s * 7u + 1u) % V),
+            static_cast<uint32_t>((s * 13u + 3u) % V),
+            static_cast<uint32_t>((s * 19u + 5u) % V),
         };
+        const uint64_t pos0 = base_abs_pos + static_cast<uint64_t>(s) * static_cast<uint64_t>(steps_per_sequence + 8u);
 
-        const auto ch = build_fixed_budget_chain(draft_logits_by_depth, draft_params, pos0, node_budget, true);
-        const auto di = build_fixed_budget_tree(
-            draft_logits_by_depth, draft_params, pos0, node_budget, max_branch_per_node, /*draw_informed=*/true);
+        const auto serial = decode_serial_target_only(
+            prompt, steps_per_sequence, std::nullopt, target_logits_fn, V, target_params, pos0);
+        const auto ch = decode_speculative_fixed_budget(
+            prompt, steps_per_sequence, std::nullopt, target_logits_fn, draft_logits_fn, V,
+            target_params, draft_params, pos0, std::min<uint32_t>(node_budget, max_depth + 1u),
+            max_depth, /*max_branch_per_node=*/1u, /*draw_informed=*/true);
+        const auto rw = decode_speculative_fixed_budget(
+            prompt, steps_per_sequence, std::nullopt, target_logits_fn, draft_logits_fn, V,
+            target_params, draft_params, pos0, node_budget, max_depth, max_branch_per_node, /*draw_informed=*/false);
+        const auto di = decode_speculative_fixed_budget(
+            prompt, steps_per_sequence, std::nullopt, target_logits_fn, draft_logits_fn, V,
+            target_params, draft_params, pos0, node_budget, max_depth, max_branch_per_node, /*draw_informed=*/true);
 
-        eval_tree(ch, chain_hit0, chain_acc, chain_nodes);
-        eval_tree(raw_tree_proto, raw_hit0, raw_acc, raw_nodes);
-        eval_tree(di, di_hit0, di_acc, di_nodes);
+        if (ch.generated_tokens == serial.generated_tokens &&
+            rw.generated_tokens == serial.generated_tokens &&
+            di.generated_tokens == serial.generated_tokens) {
+            ++exact_matches;
+        }
+        accumulate(ch_calls, ch_rows, ch_hit0, ch_acc, ch_emit, ch);
+        accumulate(rw_calls, rw_rows, rw_hit0, rw_acc, rw_emit, rw);
+        accumulate(di_calls, di_rows, di_hit0, di_acc, di_emit, di);
     }
 
-    auto finish = [&](uint64_t hit0, uint64_t acc_sum, uint64_t node_sum) {
+    auto finish = [&](uint64_t calls, uint64_t rows, uint64_t hit0, uint64_t acc, uint64_t emitted) {
         FixedBudgetSimStats st{};
         st.node_budget = node_budget;
-        st.mean_nodes_used = static_cast<double>(node_sum) / static_cast<double>(n_trials);
-        st.hit_rate_step0 = static_cast<double>(hit0) / static_cast<double>(n_trials);
-        st.mean_accepted_draft_toks = static_cast<double>(acc_sum) / static_cast<double>(n_trials);
-        st.mean_total_emitted_toks = 1.0 + st.mean_accepted_draft_toks;
+        const double inv = 1.0 / static_cast<double>(std::max<uint64_t>(calls, 1u));
+        st.mean_nodes_used = static_cast<double>(rows) * inv;
+        st.hit_rate_step0 = static_cast<double>(hit0) * inv;
+        st.mean_accepted_draft_toks = static_cast<double>(acc) * inv;
+        st.mean_total_emitted_toks = static_cast<double>(emitted) * inv;
         st.emitted_per_verify_row = st.mean_total_emitted_toks / std::max(st.mean_nodes_used, 1.0);
         return st;
     };
 
     FixedBudgetSimComparison out{};
     out.node_budget = node_budget;
-    out.chain_gumbel = finish(chain_hit0, chain_acc, chain_nodes);
-    out.raw_tree = finish(raw_hit0, raw_acc, raw_nodes);
-    out.draw_informed_tree = finish(di_hit0, di_acc, di_nodes);
+    out.chain_gumbel = finish(ch_calls, ch_rows, ch_hit0, ch_acc, ch_emit);
+    out.raw_tree = finish(rw_calls, rw_rows, rw_hit0, rw_acc, rw_emit);
+    out.draw_informed_tree = finish(di_calls, di_rows, di_hit0, di_acc, di_emit);
     out.lift_vs_raw_tree = out.draw_informed_tree.mean_total_emitted_toks / out.raw_tree.mean_total_emitted_toks;
     out.lift_vs_chain = out.draw_informed_tree.mean_total_emitted_toks / out.chain_gumbel.mean_total_emitted_toks;
+    out.exact_sequence_matches_vs_serial = exact_matches;
+    out.total_sequences = n_sequences;
     return out;
 }
 
