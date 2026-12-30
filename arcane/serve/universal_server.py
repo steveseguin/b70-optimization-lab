@@ -4213,6 +4213,18 @@ def _worker_supports_shm_ring(engine: Any) -> bool:
     return bool(getattr(engine, "supports_shm_ring", False))
 
 
+_ENGINE_VIDEO_WIRE_LOCKS_LOCK = threading.Lock()
+
+
+def _is_strict_minicpmo55_omni_video_worker(engine: Any) -> bool:
+    """True strictly when engine has vision=1 AND explicit vision_framing=='minicpmo5' (W75M5M-Server)."""
+    if engine is None or not _vision_enabled(engine):
+        return False
+    caps = getattr(engine, "capabilities", None) or {}
+    framing = caps.get("vision_framing") or getattr(engine, "vision_framing", "")
+    return framing == "minicpmo5"
+
+
 def _has_wired_omni_video_callbacks(engine: Any, *, video_pipeline_factory: Any = None) -> bool:
     """True only when real session-bound native encoder + prefill callbacks are explicitly wired (#796)."""
     if callable(video_pipeline_factory):
@@ -4221,14 +4233,305 @@ def _has_wired_omni_video_callbacks(engine: Any, *, video_pipeline_factory: Any 
         return False
     if callable(getattr(engine, "omni_video_pipeline_factory", None)):
         return True
+    if (
+        callable(getattr(engine, "omni_video_encode_frame", None))
+        and callable(getattr(engine, "omni_video_prefill_frame", None))
+    ):
+        return True
     return (
         callable(getattr(engine, "omni_video_encode_slices", None))
         and callable(getattr(engine, "omni_video_prefill_chunk", None))
     )
 
 
-def _resolve_omni_video_pipeline_factory(engine: Any, *, video_pipeline_factory: Any = None) -> Any:
+def _engine_video_wire_lock(engine: Any) -> threading.Lock:
+    """Return a per-engine lock serializing SR/IS/I vision wire exchanges across concurrent sessions."""
+    with _ENGINE_VIDEO_WIRE_LOCKS_LOCK:
+        lock = getattr(engine, "_omni_video_wire_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            try:
+                engine._omni_video_wire_lock = lock
+            except AttributeError:
+                pass
+        return lock
+
+
+class MiniCpmOEngineVideoAdapter:
+    """Session-bound EngineWorker-backed OmniVideoCallbacks for MiniCPM-o 5.5 realtime video (W75M5M-Server).
+
+    Dispatches raw RGB24 frames over the worker's SHM ring (``SR``/``IS``) when ``shm_ring=1``,
+    falling back seamlessly to legacy ``I`` when ``shm_ring=0``; validates ``@@IMG ... chunks=...``
+    against ``max_slice_nums`` (#795 fail-closed); and wraps the real registered picture IDs via
+    ``_wrap_vision_ids()`` for injection into THAT session's subsequent LLM turn prompt.
+    """
+
+    _MAX_COMMITTED = 64
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        engine: Any,
+        tok: Any,
+        framing: str | None = None,
+    ) -> None:
+        ov = _omni_vision_policy_module()
+        if ov is None:
+            raise RuntimeError("omni_vision_policy module is unavailable")
+        if not isinstance(session_id, str) or not session_id.strip() or session_id.strip().lower().startswith(
+            ov.STATELESS_HTTP_SESSION_PREFIX
+        ):
+            raise ov.StatelessHttpCacheIsolationError(
+                f"MiniCpmOEngineVideoAdapter requires a valid non-HTTP session_id, got {session_id!r}"
+            )
+        if not _is_strict_minicpmo55_omni_video_worker(engine):
+            raise UnsupportedInput("MiniCpmOEngineVideoAdapter requires a MiniCPM-o 5.5 vision worker")
+        if tok is None:
+            raise UnsupportedInput("MiniCpmOEngineVideoAdapter requires a tokenizer")
+        self.session_id = session_id
+        self.engine = engine
+        self.tok = tok
+        self.framing = framing
+        self._ov = ov
+        self._lock = threading.Lock()
+        self._wire_lock = _engine_video_wire_lock(engine)
+        self._closed = False
+        self._committed: list[dict[str, Any]] = []
+
+    def _validate_img_chunks(self, pic: _RegisteredPicture, *, max_slice_nums: int) -> tuple[int, ...]:
+        chunks = tuple(getattr(pic, "chunks", ()) or ())
+        caps = getattr(self.engine, "capabilities", None) or {}
+        if max_slice_nums < MINICPMO_DEFAULT_MAX_SLICE_NUMS and not chunks:
+            raise ChatRequestError(
+                "Worker omitted chunks= in @@IMG reply under max_slice_nums < 9 (#795 fail-closed)"
+            )
+        if caps.get("vision_chunks") == "1" and not chunks:
+            raise ChatRequestError(
+                "Worker with vision_chunks=1 omitted chunks= in @@IMG reply (#795 fail-closed)"
+            )
+        if chunks:
+            # MiniCPM-o 5.5: max_slice_nums=1 => overview-only (1 chunk); max_slice_nums=N => 1 overview + <=N slices.
+            max_allowed_chunks = 1 if max_slice_nums == 1 else (max_slice_nums + 1)
+            if len(chunks) > max_allowed_chunks:
+                raise ChatRequestError(
+                    f"Contradictory @@IMG reply: observed {len(chunks)} chunks "
+                    f"(slices={len(chunks) - 1}) exceeds requested max_slice_nums={max_slice_nums}"
+                )
+        return chunks
+
+    def encode_frame(self, frame: Any, decision: Any) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
+        if getattr(self.engine, "broken", False):
+            raise WorkerUnavailable("MiniCPM-o engine worker is broken or restarting")
+
+        ms = parse_max_slice_nums(decision.max_slice_nums)
+        if ms != MINICPMO_DEFAULT_MAX_SLICE_NUMS and not _worker_supports_max_slice_nums(self.engine):
+            raise UnsupportedInput(
+                "Per-frame max_slice_nums < 9 requires a worker with max_slice_nums=1 capability "
+                "(never silently drop slices)"
+            )
+
+        width, height, pixels = int(frame.width), int(frame.height), bytes(frame.rgb_bytes)
+        # Distinct session + frame + slice-cap key: reduced-slice frames never collide with full-detail
+        # frames, another session's frames, or stateless single-image HTTP keys (#795/#796/#797).
+        key_prefix = f"omni:{self.session_id}:seq={frame.frame_seq}:{width}x{height}:ms={ms}:"
+        digest = hashlib.sha256(key_prefix.encode("utf-8"))
+        digest.update(pixels)
+        key = (int.from_bytes(digest.digest()[:4], "big") & ((1 << 29) - 1)) or 1
+
+        transport = "legacy_i"
+        pic: _RegisteredPicture | None = None
+        with self._wire_lock:
+            with self._lock:
+                if self._closed:
+                    raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
+            if getattr(self.engine, "broken", False):
+                raise WorkerUnavailable("MiniCPM-o engine worker is broken or restarting")
+            if _worker_supports_shm_ring(self.engine):
+                shm_pic = _register_image_via_shm_ring(
+                    self.engine, key, width, height, pixels, max_slice_nums=ms
+                )
+                if shm_pic is not None:
+                    pic = shm_pic
+                    transport = "shm"
+            if pic is None:
+                wire = (
+                    (lambda name: f"I {key} {width} {height} {name}\n")
+                    if ms == MINICPMO_DEFAULT_MAX_SLICE_NUMS
+                    else (lambda name: f"I {key} {width} {height} {name} max_slices={ms}\n")
+                )
+                reply = _stage_rgb_command(self.engine, pixels, "arcane-omni-img-", wire)
+                if reply[:1] == [b"@@ERR"]:
+                    raise ChatRequestError(
+                        "Image encoder rejected the picture: " + b" ".join(reply[1:]).decode(errors="replace")
+                    )
+                pic = _picture_ids(self.engine, reply, key, "picture", max_slice_nums=ms)
+                transport = "legacy_i"
+
+        chunks = self._validate_img_chunks(pic, max_slice_nums=ms)
+        total_rows = len(pic)
+        if total_rows <= 0:
+            raise ChatRequestError("Image encoder returned empty visual token range")
+        first_id = int(pic[0])
+        return {
+            "session_id": self.session_id,
+            "picture_key": key,
+            "first_id": first_id,
+            "total_rows": total_rows,
+            "chunks": chunks,
+            "cached": bool(getattr(pic, "cached", False)),
+            "encode_seconds": getattr(pic, "encode_seconds", None),
+            "transport": transport,
+            "max_slice_nums": ms,
+            "pic": pic,
+        }
+
+    def prefill_frame(self, encoded_pic: dict[str, Any], frame: Any, decision: Any) -> Any:
+        with self._lock:
+            if self._closed:
+                raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
+        if getattr(self.engine, "broken", False):
+            raise WorkerUnavailable("MiniCPM-o engine worker is broken or restarting")
+        if not isinstance(encoded_pic, dict) or encoded_pic.get("session_id") != self.session_id:
+            raise self._ov.StatelessHttpCacheIsolationError(
+                f"Cross-session encoded picture rejected for session {self.session_id!r}"
+            )
+        pic = encoded_pic.get("pic")
+        if pic is None or len(pic) <= 0:
+            raise ChatRequestError("Missing registered picture rows for MiniCPM-o video framing")
+
+        wrapped_ids = _wrap_vision_ids(self.tok, self.engine, pic, framing=self.framing)
+        if not wrapped_ids:
+            raise ChatRequestError("_wrap_vision_ids returned empty visual token sequence")
+
+        picture_key = int(encoded_pic["picture_key"])
+        first_id = int(encoded_pic["first_id"])
+        total_rows = int(encoded_pic["total_rows"])
+        chunks = tuple(encoded_pic.get("chunks") or ())
+        transport = str(encoded_pic.get("transport") or "legacy_i")
+        cached = bool(encoded_pic.get("cached", False))
+        ms = int(encoded_pic.get("max_slice_nums", decision.max_slice_nums))
+
+        slice_ids_list: list[str] = []
+        off = first_id
+        for idx, count in enumerate(chunks or (total_rows,)):
+            slice_ids_list.append(f"{self.session_id}:p{picture_key}:c{idx}:{off}+{count}")
+            off += count
+
+        frame_id = f"mco:{self.session_id}:f{frame.frame_seq}:k{picture_key}"
+        image_id = f"img:{picture_key}:{first_id}:{total_rows}"
+        meta = {
+            "picture_key": picture_key,
+            "first_id": first_id,
+            "total_rows": total_rows,
+            "chunks": list(chunks),
+            "effective_slice_count": max(0, len(chunks) - 1) if chunks else 0,
+            "cached": cached,
+            "transport": transport,
+            "max_slice_nums": ms,
+            "wrapped_token_ids": list(wrapped_ids),
+        }
+
+        with self._lock:
+            if self._closed:
+                raise WorkerUnavailable("MiniCPM-o video session adapter is closed")
+            self._committed.append({
+                "frame_seq": frame.frame_seq,
+                "frame_id": frame_id,
+                "image_id": image_id,
+                **meta,
+            })
+            if len(self._committed) > self._MAX_COMMITTED:
+                del self._committed[:len(self._committed) - self._MAX_COMMITTED]
+
+        return self._ov.VideoCommitReceipt(
+            session_id=self.session_id,
+            frame_seq=frame.frame_seq,
+            frame_id=frame_id,
+            image_id=image_id,
+            timestamp_ms=frame.timestamp_ms,
+            committed_tokens=len(wrapped_ids),
+            slice_ids=tuple(slice_ids_list),
+            scope_label=decision.scope_label,
+            policy=decision.policy,
+            max_slice_nums=decision.max_slice_nums,
+            cached_slices=decision.cached_slices,
+            total_slices=len(chunks) if chunks else 1,
+            cancel_epoch=frame.cancel_epoch,
+            metadata=meta,
+        )
+
+    def on_reset(self, session_id: str) -> None:
+        _ = session_id
+        with self._lock:
+            self._committed.clear()
+
+    def on_close(self, session_id: str) -> None:
+        _ = session_id
+        with self._lock:
+            self._closed = True
+            self._committed.clear()
+
+    def as_callbacks(self) -> Any:
+        return self._ov.OmniVideoCallbacks(
+            encode_frame=self.encode_frame,
+            prefill_frame=self.prefill_frame,
+            session_id=self.session_id,
+            on_reset=self.on_reset,
+            on_close=self.on_close,
+        )
+
+
+def make_minicpmo_video_pipeline_factory(
+    engine: Any,
+    tok: Any,
+    *,
+    framing: str | None = None,
+) -> Callable[[str], Any] | None:
+    """Build a session-bound EngineWorker-backed OmniVideoCallbacks factory for MiniCPM-o 5.5, or None."""
+    if not _is_strict_minicpmo55_omni_video_worker(engine):
+        return None
+    if tok is None or _omni_vision_policy_module() is None:
+        return None
+    if not (
+        callable(getattr(engine, "_write_all", None))
+        and callable(getattr(engine, "_readline_bytes", None))
+        and hasattr(engine, "lock")
+    ):
+        return None
+    # Verify tokenizer can encode MiniCPM-o 5.5 <image>/</image> single-token delimiters before advertising.
+    try:
+        img_s = encode_chat_segments(tok, [("<image>", True)], worker=engine, framing=framing)
+        img_e = encode_chat_segments(tok, [("</image>", True)], worker=engine, framing=framing)
+        if len(img_s) != 1 or len(img_e) != 1:
+            return None
+    except Exception:
+        return None
+
+    def _factory(session_id: str) -> Any:
+        return MiniCpmOEngineVideoAdapter(
+            session_id=session_id,
+            engine=engine,
+            tok=tok,
+            framing=framing,
+        ).as_callbacks()
+
+    return _factory
+
+
+def _resolve_omni_video_pipeline_factory(
+    engine: Any,
+    *,
+    video_pipeline_factory: Any = None,
+    tok: Any = None,
+    framing: str | None = None,
+) -> Any:
     """Return a session-bound ``(session_id) -> OmniVideoCallbacks`` factory if wired, else ``None``."""
+    if video_pipeline_factory is False:
+        return None
     if callable(video_pipeline_factory):
         import inspect
 
@@ -4253,6 +4556,18 @@ def _resolve_omni_video_pipeline_factory(engine: Any, *, video_pipeline_factory:
     eng_factory = getattr(engine, "omni_video_pipeline_factory", None)
     if callable(eng_factory):
         return eng_factory
+    enc_f = getattr(engine, "omni_video_encode_frame", None)
+    pre_f = getattr(engine, "omni_video_prefill_frame", None)
+    if callable(enc_f) and callable(pre_f):
+        on_reset = getattr(engine, "omni_video_reset_session", None)
+        on_close = getattr(engine, "omni_video_close_session", None)
+        return lambda session_id, _ef=enc_f, _pf=pre_f, _rst=on_reset, _cls=on_close: {
+            "session_id": session_id,
+            "encode_frame": _ef,
+            "prefill_frame": _pf,
+            "on_reset": _rst if callable(_rst) else None,
+            "on_close": _cls if callable(_cls) else None,
+        }
     enc = getattr(engine, "omni_video_encode_slices", None)
     pre = getattr(engine, "omni_video_prefill_chunk", None)
     if callable(enc) and callable(pre):
@@ -4265,24 +4580,17 @@ def _resolve_omni_video_pipeline_factory(engine: Any, *, video_pipeline_factory:
             "on_reset": _rst if callable(_rst) else None,
             "on_close": _cls if callable(_cls) else None,
         }
-    return None
+    return make_minicpmo_video_pipeline_factory(engine, tok, framing=framing)
 
 
 def supports_omni_video(engine: Any, *, video_pipeline_factory: Any = None) -> bool:
-    """True only when a vision worker has omni video support AND real native encoder+prefill callbacks wired (#796).
+    """True strictly when engine is a MiniCPM-o 5.5 vision worker (vision=1 & vision_framing=minicpmo5)
+    AND real session-bound native encoder + prefill callbacks are wired (#796 / W75M5M-Server).
 
-    Fails closed (returns ``False``) until real session-bound encoder and prefill callbacks are
-    explicitly wired, while leaving HTTP single-image ``client_capabilities.vision`` untouched.
+    Fails closed (returns ``False``) for non-MiniCPM-o workers and unwired engines, while preserving
+    HTTP single-image ``client_capabilities.vision`` and ``#793`` contracts intact.
     """
-    if not _vision_enabled(engine):
-        return False
-    caps = getattr(engine, "capabilities", None) or {}
-    worker_capable = (
-        caps.get("omni_video") == "1"
-        or is_minicpmo55_vision_worker(engine)
-        or _native_video_enabled(engine)
-    )
-    if not worker_capable:
+    if not _is_strict_minicpmo55_omni_video_worker(engine):
         return False
     return _has_wired_omni_video_callbacks(engine, video_pipeline_factory=video_pipeline_factory)
 
@@ -12303,12 +12611,51 @@ class _RealtimeTurn:
         # Barge-in waits for this call. If X cannot be written at once, the turn's cancel event still gets it sent.
         return self.replica.engine.send_cancel(timeout=min(timeout, 0.05), tx_id=tx_id)
 
+    @staticmethod
+    def _extract_committed_video_tokens(messages: list[dict]) -> tuple[list[dict], list[int]]:
+        """Extract session-scoped framed visual token IDs from committed Realtime video receipts.
+
+        Strips the synthetic ``[omni_video_context ...]`` text banner when real framed visual token IDs
+        are present so the native MiniCPM-o 5.5 prompt carries genuine ``<image>``/``<slice>`` tokens.
+        """
+        wrapped_ids: list[int] = []
+        for msg in messages:
+            vframes = msg.get("video_frames")
+            if not isinstance(vframes, list):
+                continue
+            for rec in vframes:
+                if not isinstance(rec, dict):
+                    continue
+                meta = rec.get("metadata")
+                if not isinstance(meta, dict):
+                    continue
+                tids = meta.get("wrapped_token_ids")
+                if isinstance(tids, list) and tids and all(type(t) is int for t in tids):
+                    wrapped_ids.extend(tids)
+        if not wrapped_ids:
+            return messages, []
+        cleaned: list[dict] = []
+        for msg in messages:
+            if msg.get("role") == "system" and isinstance(msg.get("video_frames"), list):
+                raw_content = str(msg.get("content") or "")
+                kept_lines = [
+                    ln for ln in raw_content.splitlines()
+                    if not ln.strip().startswith("[omni_video_context ")
+                ]
+                trimmed = "\n".join(kept_lines).strip()
+                if trimmed:
+                    cleaned.append({"role": "system", "content": trimmed})
+            else:
+                cleaned.append({"role": msg["role"], "content": msg["content"]})
+        return cleaned, wrapped_ids
+
     def prompt(self, messages: list[dict]) -> tuple[list[int], list[int], list[str], dict[int, str], Any]:
         """(prompt IDs, stop IDs, stop strings, marker IDs, output splitter) for a voice turn.
 
         Thinking is off, or at its minimum where the model always thinks: nobody hears it, it only delays the answer.
         """
         eng, tok, framing = self.replica.engine, self.tok, self.framing
+        messages, committed_video_ids = self._extract_committed_video_tokens(messages)
         arch, native = eng.arch, getattr(eng, "native_text_chat", "")
         in_think, marker_ids, stop_strs = False, {}, []
         if arch in LFM_NATIVE_ARCHS and not native:
@@ -12319,6 +12666,8 @@ class _RealtimeTurn:
             prompt_ids, stop_ids = eng.encode_native_text_chat(
                 messages, in_think, **({"helper": helper} if helper is not None else {}),
                 **({"effort": "low"} if native == "muse-glimmer" else {}))
+            if committed_video_ids:
+                prompt_ids = [*committed_video_ids, *prompt_ids]
         else:
             if arch == "muse-glimmer":
                 segs = _format_muse_segments(messages, effort="low")
@@ -12346,7 +12695,23 @@ class _RealtimeTurn:
                         if i and segs[i-1:i+1] == header:
                             replay.extend(empty)
                     segs = replay
-            prompt_ids, stop_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing), []
+            if committed_video_ids:
+                # Inject framed <image>/<slice> visual token IDs right after the latest user header.
+                insert_at = None
+                for idx in range(len(segs) - 1):
+                    if segs[idx] == ("<|im_start|>", True) and segs[idx + 1] == ("user\n", False):
+                        insert_at = idx + 2
+                if insert_at is not None:
+                    prefix_ids = encode_chat_segments(tok, segs[:insert_at], worker=eng, framing=framing)
+                    suffix_ids = encode_chat_segments(tok, segs[insert_at:], worker=eng, framing=framing)
+                    prompt_ids = [*prefix_ids, *committed_video_ids, *suffix_ids]
+                else:
+                    prompt_ids = [*committed_video_ids, *encode_chat_segments(tok, segs, worker=eng, framing=framing)]
+                stop_ids = []
+            else:
+                prompt_ids, stop_ids = encode_chat_segments(tok, segs, worker=eng, framing=framing), []
+        if committed_video_ids and len(prompt_ids) > eng.ctx:
+            raise ContextLengthExceeded("Realtime prompt with committed video frames exceeds the worker context")
         if eng.eos_id >= 0:
             stop_ids = [*stop_ids, eng.eos_id]
         long_stops = []
@@ -12930,6 +13295,16 @@ def make_http_handler(
     # A studio may have no model loaded yet. Its requests bind their own model in _post.
     primary_eng = pool.primary.engine if registry is None else SimpleNamespace(arch="")
     active_framing = _active_qwen35_framing(primary_eng, model_name, qwen35_chat_framing)
+    primary_video_factory = (
+        _resolve_omni_video_pipeline_factory(
+            primary_eng,
+            video_pipeline_factory=omni_video_pipeline_factory,
+            tok=tok,
+            framing=active_framing,
+        )
+        if registry is None
+        else None
+    )
 
     def checkpoint_key(session_id: str) -> str:
         # Keep existing filenames for preserve. The opt-in namespace must fit even a 64-byte session ID.
@@ -13403,11 +13778,22 @@ def make_http_handler(
             if entry is not None:
                 entry_pool = getattr(entry, "pool", None)
                 target_eng = getattr(getattr(entry_pool, "primary", None), "engine", None)
+                target_tok = getattr(entry, "tok", None)
+                target_framing = (
+                    _active_qwen35_framing(target_eng, entry.spec.id, qwen35_chat_framing)
+                    if target_eng is not None
+                    else None
+                )
             else:
                 target_eng = pool.primary.engine
+                target_tok = tok
+                target_framing = active_framing
             target_video_factory = (
                 _resolve_omni_video_pipeline_factory(
-                    target_eng, video_pipeline_factory=omni_video_pipeline_factory
+                    target_eng,
+                    video_pipeline_factory=omni_video_pipeline_factory,
+                    tok=target_tok,
+                    framing=target_framing,
                 )
                 if target_eng is not None
                 else None
@@ -13620,7 +14006,7 @@ def make_http_handler(
                     "video_audio": bool(video_audio and audio_helper),
                     "native_video": vision_helper is None and _native_video_enabled(primary_eng),
                     "omni_video_streaming": supports_omni_video(
-                        primary_eng, video_pipeline_factory=omni_video_pipeline_factory
+                        primary_eng, video_pipeline_factory=primary_video_factory
                     ),
                     "vision_shm_ring": bool(getattr(primary_eng, "supports_shm_ring", False)),
                     "multimodal_apis": ["openai", "anthropic", "ollama"],

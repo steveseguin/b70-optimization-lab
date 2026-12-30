@@ -1648,6 +1648,642 @@ class Issue796HonestRealtimeVideoContractTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# 3c. Wave CU (W75M5M-Server): Real EngineWorker-Backed Adapter E2E Tests
+# ---------------------------------------------------------------------------
+
+_MCO_ID_IM_START = 248045
+_MCO_ID_IM_END = 248046
+_MCO_ID_IMAGE = 248078
+_MCO_ID_IMAGE_END = 248079
+_MCO_ID_SLICE = 248088
+_MCO_ID_SLICE_END = 248089
+
+
+class _MiniCpmO55MockTokenizer:
+    """Inert MiniCPM-o 5.5 tokenizer supporting exact <image>/<slice> single-token delimiters."""
+
+    SPECIALS = {
+        "<|im_start|>": _MCO_ID_IM_START,
+        "<|im_end|>": _MCO_ID_IM_END,
+        "<image>": _MCO_ID_IMAGE,
+        "</image>": _MCO_ID_IMAGE_END,
+        "<slice>": _MCO_ID_SLICE,
+        "</slice>": _MCO_ID_SLICE_END,
+        "<think>": 248068,
+        "</think>": 248069,
+    }
+
+    def encode(self, text: str, parse_special: bool = True) -> list[int]:
+        if parse_special and text in self.SPECIALS:
+            return [self.SPECIALS[text]]
+        return [b + 10 for b in text.encode("utf-8")]
+
+    def piece_bytes(self, tid: int) -> bytes:
+        if 10 <= tid < 266:
+            return bytes([tid - 10])
+        return b""
+
+
+class _InMemoryPipeEngineWorker:
+    """Inert mock-pipe EngineWorker implementing real lock/_write_all/_readline_bytes & generate_with_reason."""
+
+    def __init__(
+        self,
+        *,
+        vision_framing: str = "minicpmo5",
+        shm_ring: bool = True,
+        vision_chunks: bool = True,
+        max_slice_nums: bool = True,
+        full_chunks: tuple[int, ...] = (66, 64, 64),
+        overview_chunks: tuple[int, ...] = (66,),
+        contradictory_chunks: tuple[int, ...] | None = None,
+        omit_chunks_field: bool = False,
+        reject_image: bool = False,
+        shm_slots: int = 4,
+        shm_max_bytes: int = 8192,
+    ) -> None:
+        self.lock = threading.Lock()
+        self.arch = "qwen35moe"
+        self.mode = "balanced"
+        self.kv = "f16"
+        self.tp = 1
+        self.mtp = 0
+        self.mtp_adaptive = False
+        self.mtp_tau = 0.0
+        self.mtp_tau_cum = 0.0
+        self.spec_kind = None
+        self.dflash_spec = False
+        self.draft = ""
+        self.observed_spec_kind = None
+        self.observed_spec_depth = 0
+        self.native_text_chat = ""
+        self.supports_json_schema = False
+        self.supports_prefix_ckpt = False
+        self.recovery_resets = 0
+        self.slots = 1
+        self.ctx = 8192
+        self.eos_id = _MCO_ID_IM_END
+        self.vision = "mmproj-minicpmo55.gguf"
+        self.model_path = "MiniCPM-o-5_5-Q4_K_M.gguf" if vision_framing == "minicpmo5" else "Qwen35-VL.gguf"
+        self.vision_framing = vision_framing
+        self.capabilities: dict[str, str] = {
+            "vision": "1",
+            "vision_chunks": "1" if vision_chunks else "0",
+            "vision_framing": vision_framing,
+            "max_slice_nums": "1" if max_slice_nums else "0",
+            "shm_ring": "1" if shm_ring else "0",
+            "shm_ring_slots": str(shm_slots),
+            "shm_ring_max_bytes": str(shm_max_bytes),
+        }
+        self.supports_vision = True
+        self.supports_max_slice_nums = max_slice_nums
+        self.supports_shm_ring = shm_ring
+        self._vision_shm_ring = None
+        self._vision_shm_ring_failed = False
+        self.broken = False
+
+        self.full_chunks = full_chunks
+        self.overview_chunks = overview_chunks
+        self.contradictory_chunks = contradictory_chunks
+        self.omit_chunks_field = omit_chunks_field
+        self.reject_image = reject_image
+
+        self._reply_buf: list[bytes] = []
+        self._attached_ring: vshm.VisionShmRing | None = None
+        self._next_first_id = 1073741824
+        self.commands: list[str] = []
+        self.received_pixels: list[bytes] = []
+        self.fed_prompts: list[list[int]] = []
+
+    def _write_all(self, data: bytes) -> None:
+        line = data.decode("utf-8", errors="replace").strip()
+        self.commands.append(line)
+        parts = line.split()
+        op = parts[0]
+        if op == "SR":
+            ring_name, slots_s, payload_s = parts[1], int(parts[2]), int(parts[3])
+            self._attached_ring = vshm.VisionShmRing.attach(
+                ring_name,
+                expected_slot_count=slots_s,
+                expected_slot_payload_bytes=payload_s,
+            )
+            self._reply_buf.append(f"@@SHM_OK {ring_name} {slots_s} {payload_s}\n".encode("ascii"))
+            return
+        if op == "SR_CLOSE":
+            if self._attached_ring is not None:
+                self._attached_ring.close()
+                self._attached_ring = None
+            return
+        if op == "IS":
+            key, slot_idx, seq, w, h, blen = map(int, parts[1:7])
+            assert self._attached_ring is not None
+            lease = self._attached_ring.acquire_next(expected_seq=seq, copy=True)
+            assert lease.slot_index == slot_idx
+            assert lease.width == w and lease.height == h and lease.byte_len == blen
+            self.received_pixels.append(lease.to_bytes())
+            if not self.reject_image:
+                self._attached_ring.ack(seq)
+            req_ms = 9
+            for tok in parts[7:]:
+                if tok.startswith("max_slices="):
+                    req_ms = int(tok.split("=", 1)[1])
+            self._enqueue_img_reply(key, req_ms)
+            return
+        if op == "I":
+            key, w, h, path = int(parts[1]), int(parts[2]), int(parts[3]), parts[4]
+            raw = Path(path).read_bytes()
+            assert len(raw) == w * h * 3
+            self.received_pixels.append(raw)
+            req_ms = 9
+            for tok in parts[5:]:
+                if tok.startswith("max_slices="):
+                    req_ms = int(tok.split("=", 1)[1])
+            self._enqueue_img_reply(key, req_ms)
+            return
+        raise AssertionError(f"Unexpected wire command: {line}")
+
+    def _enqueue_img_reply(self, key: int, req_ms: int) -> None:
+        if self.reject_image:
+            self._reply_buf.append(b"@@ERR simulated worker vision error\n")
+            return
+        if self.contradictory_chunks is not None:
+            chunks = self.contradictory_chunks
+        else:
+            chunks = self.overview_chunks if req_ms == 1 else self.full_chunks
+        rows = sum(chunks)
+        first = self._next_first_id
+        self._next_first_id += rows
+        parts = [f"@@IMG {key} {rows} {first} 0.015"]
+        if not self.omit_chunks_field and chunks:
+            parts.append("chunks=" + ",".join(str(c) for c in chunks))
+        self._reply_buf.append((" ".join(parts) + "\n").encode("ascii"))
+
+    def _readline_bytes(self) -> bytes:
+        return self._reply_buf.pop(0)
+
+    def send_cancel(self, timeout: float = 0.05, tx_id: int = 0) -> bool:
+        _ = (timeout, tx_id)
+        return True
+
+    def close_attached(self) -> None:
+        if self._attached_ring is not None:
+            self._attached_ring.close()
+            self._attached_ring = None
+
+
+class _MockVoiceMiniServer:
+    """Minimal pure-stdlib loopback voice server (STT WS + PCM TTS HTTP) for real /v1/realtime E2E."""
+
+    def __init__(self) -> None:
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path.split("?", 1)[0] == "/v1/audio/transcriptions/stream":
+                    conn = ws.ws_upgrade(self, protocols=())
+                    if conn is None:
+                        return
+                    try:
+                        with conn:
+                            conn.send(json.dumps({"type": "ready", "sample_rate": 24000, "encoding": "pcm_s16le", "vad": "silero"}))
+                            while not conn.closing:
+                                try:
+                                    msg = conn.recv(5.0)
+                                except TimeoutError:
+                                    continue
+                                except ws.WsClosed:
+                                    break
+                                if isinstance(msg, str):
+                                    ctl = json.loads(msg)
+                                    if ctl.get("type") == "reset":
+                                        conn.send(json.dumps({"type": "reset_ack", "seq": ctl.get("seq", 0)}))
+                    finally:
+                        conn.close(timeout=0.5)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 0:
+                    self.rfile.read(n)
+                pcm = b"\x02\x00" * 240
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/pcm; rate=24000")
+                self.send_header("X-Arcane-Audio-Sample-Rate", "24000")
+                self.send_header("X-Arcane-Audio-Channels", "1")
+                self.send_header("X-Arcane-Audio-Sample-Format", "s16le")
+                self.send_header("Content-Length", str(len(pcm)))
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                self.wfile.write(pcm)
+                self.wfile.flush()
+
+        class _Server(http.server.ThreadingHTTPServer):
+            daemon_threads = False
+
+        self._httpd = _Server(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self._thread.start()
+        self.url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._thread.join(timeout=3.0)
+        self._httpd.server_close()
+
+
+class W75M5MServerEndToEndAdapterTests(unittest.TestCase):
+    """End-to-end tests wiring real MiniCpmOEngineVideoAdapter through universal_server /health & /v1/realtime."""
+
+    def _start_universal_server(
+        self,
+        worker: _InMemoryPipeEngineWorker,
+        *,
+        voice_url: str,
+        model_name: str = "MiniCPM-o-5.5",
+        omni_video_pipeline_factory: Any = None,
+    ) -> tuple[Any, threading.Thread, str]:
+        tok = _MiniCpmO55MockTokenizer()
+
+        class _Replica:
+            def __init__(self, eng: _InMemoryPipeEngineWorker) -> None:
+                self.engine = eng
+                self.scheduler = None
+                self.card = 0
+
+            def generate_with_reason(
+                self,
+                prompt_ids: list[int],
+                max_tokens: int,
+                stop_ids: list[int],
+                on_token,
+                *,
+                cancel_event: threading.Event,
+                sampling=None,
+                on_tx_id=None,
+            ):
+                _ = (max_tokens, stop_ids, cancel_event, sampling)
+                self.engine.fed_prompts.append(list(prompt_ids))
+                if callable(on_tx_id):
+                    on_tx_id(1)
+                for tid in tok.encode("Ok.", parse_special=False):
+                    on_token(tid)
+                return 3, "stop"
+
+        replica = _Replica(worker)
+
+        class _Pool:
+            def __init__(self) -> None:
+                self.primary = replica
+                self.replicas = (replica,)
+
+            def acquire(self, *_a, **_kw):
+                return replica
+
+            def release(self, *_a, **_kw) -> None:
+                pass
+
+            def health_summary(self) -> dict:
+                return {
+                    "ready_replicas": 1,
+                    "replicas": 1,
+                    "capabilities": dict(worker.capabilities),
+                    "replica_status": [{"ready": True}],
+                }
+
+        handler_cls = us.make_http_handler(
+            pool=_Pool(),
+            tok=tok,
+            tok_mode="hf",
+            model_name=model_name,
+            card_groups=["0"],
+            default_card=0,
+            voice_server=voice_url,
+            omni_video_pipeline_factory=omni_video_pipeline_factory,
+        )
+
+        class _Server(http.server.ThreadingHTTPServer):
+            daemon_threads = False
+
+        httpd = _Server(("127.0.0.1", 0), handler_cls)
+        th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th.start()
+        return httpd, th, f"127.0.0.1:{httpd.server_address[1]}"
+
+    @staticmethod
+    def _http_get_json(hostport: str, path: str) -> tuple[int, dict]:
+        host, port_s = hostport.split(":")
+        conn = http.client.HTTPConnection(host, int(port_s), timeout=5.0)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _ws_recv_until(client: ws.WebSocket, stop_types: set[str], max_msgs: int = 40) -> tuple[dict, list[dict]]:
+        seen: list[dict] = []
+        for _ in range(max_msgs):
+            ev = json.loads(client.recv(5.0))
+            seen.append(ev)
+            if ev["type"] in stop_types:
+                return ev, seen
+        raise AssertionError(f"Did not receive {stop_types}; saw {[e['type'] for e in seen]}")
+
+    def test_e2e_shm_path_wire_commands_wrap_vision_ids_and_turn_prompt_injection(self) -> None:
+        voice = _MockVoiceMiniServer()
+        worker = _InMemoryPipeEngineWorker(
+            vision_framing="minicpmo5", shm_ring=True, vision_chunks=True, max_slice_nums=True,
+            full_chunks=(66, 64, 64), overview_chunks=(66,),
+        )
+        httpd, th, addr = self._start_universal_server(worker, voice_url=voice.url)
+        try:
+            st, health = self._http_get_json(addr, "/health")
+            self.assertEqual(st, 200)
+            self.assertTrue(health["omni_video_streaming"])
+            self.assertTrue(health["vision_shm_ring"])
+            self.assertTrue(health["client_capabilities"]["vision"])
+
+            with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                created, _ = self._ws_recv_until(cli, {"session.created"})
+                self.assertEqual(created["session"]["video"]["policy"], "full")
+                self.assertTrue(created["session"]["video"]["native_callbacks_wired"])
+
+                # Frame 1 (full, ms=9) -> SR + IS (zero legacy I!) -> @@IMG chunks=66,64,64
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 8, "height": 8, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(8, 8, 11)).decode("ascii"),
+                }))
+                proc1, evs1 = self._ws_recv_until(cli, {"input_video_buffer.processed"})
+                self.assertTrue(any(e["type"] == "input_video_buffer.appended" and e["status"] == ovp.STAGE_QUEUED for e in evs1))
+                self.assertTrue(any(e["type"] == "input_video_buffer.committed" and e["status"] == ovp.STAGE_COMMITTED for e in evs1))
+                meta1 = proc1["commit_receipt"]["metadata"]
+                self.assertEqual(meta1["transport"], "shm")
+                self.assertEqual(meta1["chunks"], [66, 64, 64])
+                self.assertEqual(proc1["committed_tokens"], 66 + 64 + 64 + 2 * 3)  # 3 chunks * 2 delimiters
+                self.assertTrue(worker.commands[0].startswith("SR "))
+                self.assertTrue(worker.commands[1].startswith("IS "))
+                self.assertFalse(any(c.startswith("I ") for c in worker.commands))
+
+                # Subsequent turn prompt fed to EngineWorker MUST contain exact _wrap_vision_ids() tokens!
+                cli.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Describe frame 1."}]},
+                }))
+                self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                cli.send(json.dumps({"type": "response.create"}))
+                done1, _ = self._ws_recv_until(cli, {"response.done"})
+                self.assertEqual(done1["response"]["status"], "completed")
+
+                self.assertEqual(len(worker.fed_prompts), 1)
+                prompt1 = worker.fed_prompts[0]
+                expected_wrapped_1 = meta1["wrapped_token_ids"]
+                self.assertEqual(expected_wrapped_1[0], _MCO_ID_IMAGE)
+                self.assertEqual(expected_wrapped_1[1 + 66], _MCO_ID_IMAGE_END)
+                self.assertEqual(expected_wrapped_1[1 + 66 + 1], _MCO_ID_SLICE)
+                self.assertEqual(expected_wrapped_1[-1], _MCO_ID_SLICE_END)
+                # Exact contiguous subsequence inside prompt_ids sent to EngineWorker!
+                n = len(expected_wrapped_1)
+                self.assertTrue(
+                    any(prompt1[i:i + n] == expected_wrapped_1 for i in range(len(prompt1) - n + 1)),
+                    "EngineWorker prompt_ids must contain exact _wrap_vision_ids() sequence",
+                )
+
+                # Reset + switch to overview (ms=1) -> IS ... max_slices=1 -> chunks=66 -> <image> only, zero <slice>!
+                cli.send(json.dumps({"type": "input_video_buffer.reset"}))
+                self._ws_recv_until(cli, {"input_video_buffer.reset"})
+                cli.send(json.dumps({"type": "session.update", "session": {"video": {"policy": "overview"}}}))
+                self._ws_recv_until(cli, {"session.updated"})
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 8, "height": 8, "timestamp_ms": 200,
+                    "rgb_base64": base64.b64encode(_make_rgb(8, 8, 22)).decode("ascii"),
+                }))
+                proc2, _ = self._ws_recv_until(cli, {"input_video_buffer.processed"})
+                meta2 = proc2["commit_receipt"]["metadata"]
+                self.assertEqual(meta2["chunks"], [66])
+                self.assertIn("max_slices=1", worker.commands[-1])
+                self.assertNotIn(_MCO_ID_SLICE, meta2["wrapped_token_ids"])
+
+                cli.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Describe frame 2."}]},
+                }))
+                self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                cli.send(json.dumps({"type": "response.create"}))
+                self._ws_recv_until(cli, {"response.done"})
+                prompt2 = worker.fed_prompts[1]
+                self.assertIn(_MCO_ID_IMAGE, prompt2)
+                self.assertNotIn(_MCO_ID_SLICE, prompt2)
+                self.assertNotIn(meta1["first_id"], prompt2)  # Frame 1 cleared on reset!
+                self.assertIn(meta2["first_id"], prompt2)
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            worker.close_attached()
+            us._close_worker_shm_ring(worker, send_close=False)
+            voice.close()
+
+    def test_e2e_legacy_i_fallback_path_and_framed_prompt_tokens(self) -> None:
+        voice = _MockVoiceMiniServer()
+        worker = _InMemoryPipeEngineWorker(
+            vision_framing="minicpmo5", shm_ring=False, vision_chunks=True, max_slice_nums=True,
+            full_chunks=(64, 64), overview_chunks=(64,),
+        )
+        httpd, th, addr = self._start_universal_server(worker, voice_url=voice.url)
+        try:
+            st, health = self._http_get_json(addr, "/health")
+            self.assertEqual(st, 200)
+            self.assertTrue(health["omni_video_streaming"])
+            self.assertFalse(health["vision_shm_ring"])
+
+            with mock.patch.object(vshm.VisionShmRing, "create", side_effect=AssertionError("SHM must not be used")):
+                with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                    self._ws_recv_until(cli, {"session.created"})
+                    cli.send(json.dumps({
+                        "type": "input_video_buffer.append",
+                        "width": 6, "height": 6, "timestamp_ms": 100,
+                        "rgb_base64": base64.b64encode(_make_rgb(6, 6, 3)).decode("ascii"),
+                    }))
+                    proc, _ = self._ws_recv_until(cli, {"input_video_buffer.processed"})
+                    meta = proc["commit_receipt"]["metadata"]
+                    self.assertEqual(meta["transport"], "legacy_i")
+                    self.assertEqual(meta["chunks"], [64, 64])
+                    self.assertTrue(any(c.startswith("I ") for c in worker.commands))
+                    self.assertFalse(any(c.startswith(("SR ", "IS ")) for c in worker.commands))
+
+                    cli.send(json.dumps({
+                        "type": "conversation.item.create",
+                        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Legacy check."}]},
+                    }))
+                    self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                    cli.send(json.dumps({"type": "response.create"}))
+                    self._ws_recv_until(cli, {"response.done"})
+                    prompt = worker.fed_prompts[0]
+                    self.assertIn(_MCO_ID_IMAGE, prompt)
+                    self.assertIn(_MCO_ID_SLICE, prompt)
+                    self.assertIn(meta["first_id"], prompt)
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            worker.close_attached()
+            voice.close()
+
+    def test_e2e_non_minicpmo_vision_worker_fails_closed(self) -> None:
+        voice = _MockVoiceMiniServer()
+        # Vision worker WITHOUT vision_framing="minicpmo5" (e.g. Qwen3.5-VL / Gemma-4 / LFM2-VL)
+        worker = _InMemoryPipeEngineWorker(vision_framing="qwen35", shm_ring=False)
+        httpd, th, addr = self._start_universal_server(worker, voice_url=voice.url, model_name="Qwen3.5-VL")
+        try:
+            st, health = self._http_get_json(addr, "/health")
+            self.assertEqual(st, 200)
+            self.assertFalse(health["omni_video_streaming"])
+            self.assertTrue(health["client_capabilities"]["vision"])
+
+            with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                created, _ = self._ws_recv_until(cli, {"session.created"})
+                self.assertNotIn("video", created["session"])
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 6, "height": 6, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(6, 6, 4)).decode("ascii"),
+                }))
+                err, seen = self._ws_recv_until(cli, {"error"})
+                self.assertEqual(err["error"]["code"], "unsupported_value")
+                self.assertFalse(any(e["type"] in ("input_video_buffer.committed", "input_video_buffer.processed") for e in seen))
+                self.assertEqual(worker.commands, [])
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            voice.close()
+
+    def test_e2e_contradictory_chunks_and_worker_error_emit_zero_commit_and_no_stale_tokens(self) -> None:
+        voice = _MockVoiceMiniServer()
+        # Contradictory @@IMG: cap=1 requested (overview) but worker returns 5 chunks!
+        worker = _InMemoryPipeEngineWorker(
+            vision_framing="minicpmo5", shm_ring=True, vision_chunks=True, max_slice_nums=True,
+            contradictory_chunks=(63, 63, 63, 63, 63),
+        )
+        httpd, th, addr = self._start_universal_server(worker, voice_url=voice.url)
+        try:
+            with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli:
+                self._ws_recv_until(cli, {"session.created"})
+                cli.send(json.dumps({"type": "session.update", "session": {"video": {"policy": "overview"}}}))
+                self._ws_recv_until(cli, {"session.updated"})
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 6, "height": 6, "timestamp_ms": 100,
+                    "rgb_base64": base64.b64encode(_make_rgb(6, 6, 5)).decode("ascii"),
+                }))
+                err1, seen1 = self._ws_recv_until(cli, {"error"})
+                self.assertIn("Contradictory @@IMG", err1["error"]["message"])
+                self.assertFalse(any(e["type"] in ("input_video_buffer.committed", "input_video_buffer.processed") for e in seen1))
+
+                # Also test worker @@ERR rejection -> zero commit!
+                worker.contradictory_chunks = None
+                worker.reject_image = True
+                cli.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 6, "height": 6, "timestamp_ms": 200,
+                    "rgb_base64": base64.b64encode(_make_rgb(6, 6, 6)).decode("ascii"),
+                }))
+                err2, seen2 = self._ws_recv_until(cli, {"error"})
+                self.assertFalse(any(e["type"] in ("input_video_buffer.committed", "input_video_buffer.processed") for e in seen2))
+
+                # Next LLM turn MUST contain ZERO visual tokens!
+                cli.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "No vision here."}]},
+                }))
+                self._ws_recv_until(cli, {"conversation.item.created", "conversation.item.added"})
+                cli.send(json.dumps({"type": "response.create"}))
+                self._ws_recv_until(cli, {"response.done"})
+                prompt = worker.fed_prompts[0]
+                self.assertNotIn(_MCO_ID_IMAGE, prompt)
+                self.assertNotIn(_MCO_ID_SLICE, prompt)
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            worker.close_attached()
+            us._close_worker_shm_ring(worker, send_close=False)
+            voice.close()
+
+    def test_e2e_two_concurrent_sessions_strict_visual_token_isolation(self) -> None:
+        voice = _MockVoiceMiniServer()
+        worker = _InMemoryPipeEngineWorker(
+            vision_framing="minicpmo5", shm_ring=True, vision_chunks=True, max_slice_nums=True,
+            full_chunks=(66, 64), overview_chunks=(66,),
+        )
+        httpd, th, addr = self._start_universal_server(worker, voice_url=voice.url)
+        try:
+            with ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli_a, \
+                    ws.ws_connect(f"ws://{addr}/v1/realtime", protocols=("realtime",), timeout=5.0) as cli_b:
+                self._ws_recv_until(cli_a, {"session.created"})
+                self._ws_recv_until(cli_b, {"session.created"})
+
+                # Send identical RGB24 pixels to Session A and Session B -> distinct keys & distinct first_ids!
+                same_rgb = base64.b64encode(_make_rgb(8, 8, 99)).decode("ascii")
+                cli_a.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 8, "height": 8, "timestamp_ms": 100, "rgb_base64": same_rgb,
+                }))
+                proc_a, _ = self._ws_recv_until(cli_a, {"input_video_buffer.processed"})
+                cli_b.send(json.dumps({
+                    "type": "input_video_buffer.append",
+                    "width": 8, "height": 8, "timestamp_ms": 100, "rgb_base64": same_rgb,
+                }))
+                proc_b, _ = self._ws_recv_until(cli_b, {"input_video_buffer.processed"})
+
+                meta_a = proc_a["commit_receipt"]["metadata"]
+                meta_b = proc_b["commit_receipt"]["metadata"]
+                self.assertNotEqual(meta_a["picture_key"], meta_b["picture_key"])
+                self.assertNotEqual(meta_a["first_id"], meta_b["first_id"])
+
+                # Run Turn on Session A -> prompt_ids contain ONLY Session A's visual tokens!
+                cli_a.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn A"}]},
+                }))
+                self._ws_recv_until(cli_a, {"conversation.item.created", "conversation.item.added"})
+                cli_a.send(json.dumps({"type": "response.create"}))
+                self._ws_recv_until(cli_a, {"response.done"})
+                prompt_a = worker.fed_prompts[-1]
+                self.assertIn(meta_a["first_id"], prompt_a)
+                self.assertNotIn(meta_b["first_id"], prompt_a)
+
+                # Run Turn on Session B -> prompt_ids contain ONLY Session B's visual tokens!
+                cli_b.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn B"}]},
+                }))
+                self._ws_recv_until(cli_b, {"conversation.item.created", "conversation.item.added"})
+                cli_b.send(json.dumps({"type": "response.create"}))
+                self._ws_recv_until(cli_b, {"response.done"})
+                prompt_b = worker.fed_prompts[-1]
+                self.assertIn(meta_b["first_id"], prompt_b)
+                self.assertNotIn(meta_a["first_id"], prompt_b)
+        finally:
+            httpd.shutdown()
+            th.join(timeout=3.0)
+            httpd.server_close()
+            worker.close_attached()
+            us._close_worker_shm_ring(worker, send_close=False)
+            voice.close()
+
+
+# ---------------------------------------------------------------------------
 # 4. Static Stdlib-Only & Zero-Sleep Hygiene
 # ---------------------------------------------------------------------------
 

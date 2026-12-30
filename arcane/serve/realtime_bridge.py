@@ -597,11 +597,17 @@ def _resolve_video_callbacks(
         if isinstance(bound, dict):
             enc = bound.get("encode_slices") or bound.get("encoder_fn")
             pre = bound.get("prefill_chunk") or bound.get("prefill_fn")
+            enc_f = bound.get("encode_frame")
+            pre_f = bound.get("prefill_frame")
             sid = bound.get("session_id", session_id)
-            if callable(enc) and callable(pre) and (not sid or sid == session_id):
+            has_slice_pair = callable(enc) and callable(pre)
+            has_frame_pair = callable(enc_f) and callable(pre_f)
+            if (has_slice_pair or has_frame_pair) and (not sid or sid == session_id):
                 return ov.OmniVideoCallbacks(
-                    encode_slices=enc,
-                    prefill_chunk=pre,
+                    encode_slices=enc if has_slice_pair else None,
+                    prefill_chunk=pre if has_slice_pair else None,
+                    encode_frame=enc_f if has_frame_pair else None,
+                    prefill_frame=pre_f if has_frame_pair else None,
                     session_id=session_id,
                     on_reset=bound.get("on_reset") if callable(bound.get("on_reset")) else None,
                     on_close=bound.get("on_close") if callable(bound.get("on_close")) else None,
