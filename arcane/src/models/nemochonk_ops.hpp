@@ -18,7 +18,8 @@
 //
 // Translation-unit kernel-count split (neither macro defined == full unmodified header):
 //   - B70_NEMOCHONK_CORE_ONLY: non-MoE core + raw MoE kernels/launchers only (no xetile16 kernels/launchers).
-//   - B70_NEMOCHONK_XETILE16_ONLY: constants, ExpertJob/ExpertGroup/ExpertSlru, scalar mxfp4/clamped_relu2, raw
+//   - B70_NEMOCHONK_XETILE16_ONLY: constants, ExpertJob/ExpertGroup/ExpertSlru, the host side of the expert copies
+//     (OneJobThread, lookahead), scalar mxfp4/clamped_relu2, raw
 //     ExpertUp/ExpertDown + launch_experts, and the xetile16 kernels/launchers only (no non-MoE core kernels).
 
 #if defined(B70_NEMOCHONK_CORE_ONLY) && defined(B70_NEMOCHONK_XETILE16_ONLY)
@@ -28,15 +29,23 @@
 #include "kernels/registry/xetile16_v0.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cfloat>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <exception>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -551,6 +560,12 @@ public:
         for (Node& x : node_) x.pin = 0;
         epoch_ = 1;
     }
+    // The slot of a resident expert, or -1, and nothing else: no hit or miss is counted, no slot is pinned or moved.
+    int peek(int layer, int expert) const noexcept {
+        if (layer < 0 || layer >= kMoeLayers || expert < 0 || expert >= kExperts) return -1;
+        const uint16_t s = slot_of_[key(layer, expert)];
+        return s == kNone ? -1 : int(s);
+    }
     // The slot of a resident expert, or -1.
     int find(int layer, int expert) {
         const uint16_t s = slot_of_[key(layer, expert)];
@@ -604,7 +619,7 @@ private:
     struct Node { uint32_t pin = 0; uint16_t prev = kNone, next = kNone, key = 0, seg = 0; };
     struct List { uint16_t head = kNone, tail = kNone; int size = 0; };
 
-    static size_t key(int layer, int expert) { return size_t(layer) * kExperts + size_t(expert); }
+    static size_t key(int layer, int expert) noexcept { return size_t(layer) * kExperts + size_t(expert); }
     void unlink(uint16_t s) {
         const Node& x = node_[s];
         List& l = list_[x.seg];
@@ -630,6 +645,223 @@ private:
     List list_[2];   // probation, protected
     Stats stats_;
 };
+
+// ---- Expert copies, host side --------------------------------------------------------------------------------------
+
+// One thread that runs jobs in the order they were posted, at most kCapacity of them waiting or running. A job may announce that its first
+// part is done; the poster can wait for that or for the end. One thread posts and waits. It owns nothing a job touches until it has waited.
+// A job that throws takes the jobs behind it along: they are dropped, and the next wait throws the error.
+class OneJobThread {
+public:
+    static constexpr uint64_t kCapacity = 4;
+
+    OneJobThread() : thread_([this] { work(); }) {}
+    ~OneJobThread() {   // runs the posted jobs to their end first
+        {
+            const std::lock_guard lock(mu_);
+            stop_ = true;
+        }
+        wake_.notify_one();
+        thread_.join();
+    }
+    OneJobThread(const OneJobThread&) = delete;
+    OneJobThread& operator=(const OneJobThread&) = delete;
+
+    // The number of the job, counted from 1. Never blocks: a full queue is an error of the caller.
+    uint64_t post(std::function<void()> job) {
+        {
+            const std::lock_guard lock(mu_);
+            if (posted_ - ended_.load() >= kCapacity) throw std::logic_error("NemoChonk: the copy thread has too many jobs");
+            jobs_.push_back(std::move(job));
+            ++posted_;
+        }
+        wake_.notify_one();
+        return posted_;
+    }
+    void announce() {   // from inside a job, for that job alone
+        {
+            const std::lock_guard lock(mu_);
+            announced_.store(running_, std::memory_order_release);
+        }
+        done_.notify_one();
+    }
+    // For the job posted last: an announcement of a job before it does not count. Also returns when that job has ended; throws what it, or
+    // one before it, threw.
+    void wait_announced() {
+        wait(/*announced=*/true);
+        if (ended_.load(std::memory_order_acquire) >= posted_) raise();
+    }
+    void finish() {   // every job posted
+        wait(/*announced=*/false);
+        raise();
+    }
+    std::exception_ptr settle() noexcept {   // after an error, or when nothing may be running: takes the jobs' own error
+        wait(/*announced=*/false);
+        return std::exchange(error_, nullptr);
+    }
+
+private:
+    bool reached(bool announced) const noexcept {
+        return ended_.load(std::memory_order_acquire) >= posted_ || (announced && announced_.load(std::memory_order_acquire) >= posted_);
+    }
+    void wait(bool announced) noexcept {
+        for (int i = 0; i < 2000; ++i) {   // some tens of microseconds: shorter than a wake-up
+            if (reached(announced)) return;
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+        std::unique_lock lock(mu_);
+        done_.wait(lock, [&] { return reached(announced); });
+    }
+    void raise() {   // every job has ended, so error_ is the poster's
+        if (const std::exception_ptr e = std::exchange(error_, nullptr)) std::rethrow_exception(e);
+    }
+    void work() {
+        std::unique_lock lock(mu_);
+        for (;;) {
+            wake_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
+            if (jobs_.empty()) return;
+            std::function<void()> job = std::move(jobs_.front());
+            jobs_.pop_front();
+            running_ = ended_.load() + 1;
+            const bool dropped = error_ != nullptr;
+            lock.unlock();
+            std::exception_ptr failed;
+            try {
+                if (!dropped) job();
+            } catch (...) {
+                failed = std::current_exception();
+            }
+            job = nullptr;   // what it holds goes before anyone hears of its end
+            lock.lock();
+            if (failed) error_ = failed;
+            ended_.store(running_, std::memory_order_release);
+            done_.notify_one();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable wake_, done_;
+    std::deque<std::function<void()>> jobs_;
+    std::exception_ptr error_;   // the poster reads it only once every job has ended
+    uint64_t posted_ = 0;        // written by the poster alone
+    uint64_t running_ = 0;       // the worker's
+    std::atomic<uint64_t> announced_{0}, ended_{0};   // number of the last job that did
+    bool stop_ = false;
+    std::thread thread_;   // last: it uses everything above
+};
+
+// Waits for the jobs of the thread, if there is one, when a scope is left. Only an error leaves any, and that error is the one that counts.
+// disarm() before a job that is meant to outlive the scope.
+struct SettleOnUnwind {
+    OneJobThread* thread;
+    explicit SettleOnUnwind(OneJobThread* t) : thread(t) {}
+    ~SettleOnUnwind() { if (thread) (void)thread->settle(); }
+    void disarm() noexcept { thread = nullptr; }
+    SettleOnUnwind(const SettleOnUnwind&) = delete;
+    SettleOnUnwind& operator=(const SettleOnUnwind&) = delete;
+};
+
+// B70_NEMOCHONK_LOOKAHEAD. The router of the next MoE block, run on the streams as they are before this block's feed-forward part has
+// written them, guesses the experts that block will miss. The guess only decides what is copied early: ids, weights, cache slots and their
+// order all come from the real router. For steps of up to kLaRows rows.
+inline constexpr int kLaRows = 4, kLaMax = 16;
+
+// What the host reads of a guess, and all the card keeps for one. Rows [M] of each.
+struct LaRead {
+    float logits[size_t(kLaRows) * kExperts];
+    int32_t ids[size_t(kLaRows) * kExpertsUsed];   // -1 for a row without a ranking
+};
+struct LaScratch {
+    alignas(64) float shortcut[size_t(kLaRows) * kEmbd];
+    alignas(64) LaRead read;
+    alignas(64) float wts[size_t(kLaRows) * kExpertsUsed];
+};
+static_assert(sizeof(LaRead) == 8352 && std::is_trivially_copyable_v<LaRead>);
+static_assert(offsetof(LaScratch, read) % 64 == 0 && offsetof(LaRead, ids) % 64 == 0 && offsetof(LaScratch, wts) % 64 == 0 &&
+              sizeof(LaScratch) % 64 == 0);
+// It lies in the conv input of the GDP mixer, [64][kGdpChannels] floats, behind the rows a step of kLaRows can touch. Two of them take
+// turns: the next guess may be computed before the h2d thread has read the last one.
+inline constexpr size_t kLaBase = size_t(kLaRows) * kGdpChannels;   // floats
+inline constexpr size_t kLaEnd = kLaBase + 2 * sizeof(LaScratch) / sizeof(float);
+static_assert(kLaBase * sizeof(float) % 64 == 0);
+
+// Up to `cap` guessed experts that are not in the cache, by their best logit in any row that routes to them, the smaller id first among
+// equals. Rows without a ranking and logits that are not finite do not count: a guess is never an error. Returns how many `out` got.
+inline int rank_lookahead(const LaRead& r, int M, int cap, const ExpertSlru& cache, int layer, std::array<int, kLaMax>& out) {
+    std::array<float, kExperts> best;
+    std::array<bool, kExperts> seen{};
+    std::array<int, size_t(kLaRows) * kExpertsUsed> cold;
+    int n = 0;
+    for (int m = 0; m < std::min(M, kLaRows); ++m)
+        for (int i = 0; i < kExpertsUsed; ++i) {
+            const int e = r.ids[m * kExpertsUsed + i];
+            if (e < 0 || e >= kExperts || cache.peek(layer, e) >= 0) continue;
+            const float v = r.logits[m * kExperts + e];
+            if (!nc_finite(v)) continue;
+            if (!std::exchange(seen[size_t(e)], true)) cold[size_t(n++)] = e, best[size_t(e)] = v;
+            else best[size_t(e)] = std::max(best[size_t(e)], v);
+        }
+    std::sort(cold.begin(), cold.begin() + n, [&](int a, int b) { return routes_before(best[size_t(a)], a, best[size_t(b)], b); });
+    const int take = std::clamp(std::min(cap, n), 0, kLaMax);
+    std::copy_n(cold.begin(), take, out.begin());
+    return take;
+}
+
+// The experts a guess has copied: experts[i] is the i-th of staging half `half`. Belongs to the h2d thread while it has a job.
+struct LookaheadState {
+    bool valid = false;
+    int moe_index = -1;
+    size_t half = 0;
+    int n_la = 0;
+    std::array<int, kLaMax> experts{};
+    bool covers(int layer) const noexcept { return valid && moe_index == layer; }
+    int find(int expert) const noexcept {   // its place in the half, or -1
+        for (int i = 0; i < n_la; ++i)
+            if (experts[size_t(i)] == expert) return i;
+        return -1;
+    }
+    void clear() noexcept { *this = LookaheadState{}; }
+};
+
+// One expert of a MoE step, its slot, and where its jobs and groups start.
+struct ExpertUse { int expert = 0, slot = 0, job0 = 0, group0 = 0; };
+
+// The missing experts of a step in the order they are run: la_hits that a guess has copied, then the others with a slot (`cached` in all),
+// then `overflow` without one, which run from staging in rounds of half_slots.
+struct MissPlan {
+    int la_hits = 0, cached = 0, overflow = 0;
+    std::array<int, kLaMax> la_src{};   // [la_hits] ascending: the place of each in the half of the guess
+};
+// The slots are assigned in the order of `missing`, whatever the guess was, so the cache goes through the same states with and without one.
+// A guessed expert that gets no slot is copied again like any other.
+inline MissPlan place_missing(ExpertSlru& cache, int layer, const int* missing, int n, int half_slots, const LookaheadState& la,
+                              ExpertUse* out) {
+    MissPlan p;
+    std::array<int, kExperts> slot;
+    std::array<int, kLaMax> guessed;   // by place in the half: index into missing
+    guessed.fill(-1);
+    for (int i = 0; i < n; ++i) {   // once insert() fails it fails for the rest of the step
+        slot[size_t(i)] = cache.insert(layer, missing[i]);
+        if (slot[size_t(i)] < 0) continue;
+        ++p.cached;
+        if (!la.covers(layer)) continue;
+        if (const int src = la.find(missing[i]); src >= 0) guessed[size_t(src)] = i;
+    }
+    for (int src = 0; src < kLaMax; ++src) {
+        const int i = guessed[size_t(src)];
+        if (i < 0) continue;
+        out[p.la_hits] = {missing[i], slot[size_t(i)], 0, 0};
+        p.la_src[size_t(p.la_hits++)] = src;
+        slot[size_t(i)] = -2;   // placed
+    }
+    int at = p.la_hits;
+    for (int i = 0; i < n; ++i) {
+        if (slot[size_t(i)] >= 0) out[at++] = {missing[i], slot[size_t(i)], 0, 0};
+        else if (slot[size_t(i)] == -1) out[p.cached + p.overflow] = {missing[i], p.overflow % half_slots, 0, 0}, ++p.overflow;
+    }
+    return p;
+}
 
 // Pure host validation helpers (also compiled under -DB70_SHARED_HOST_ONLY for standalone CPU tests).
 inline bool hc_ranges_overlap(const void* a, size_t asz, const void* b, size_t bsz) {

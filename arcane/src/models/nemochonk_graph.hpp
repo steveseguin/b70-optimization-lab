@@ -1,5 +1,5 @@
 #pragma once
-// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, NC2, NC4, NC5, NC6, NC7).
+// nemochonk_graph.hpp — NemoChonk-Nano-95B-A7B-Preview on one card (Wave-NC1, NC2, NC4 .. NC9).
 //
 // 40 blocks on three hyper-connection streams. The mixer is a GDP layer (r = 3, 24 heads of 128 x 64 recurrent state) or,
 // every 4th-5th block, NoPE multi-query attention whose keys DSA narrows to the best 2048 once the sequence is longer. The
@@ -50,6 +50,11 @@
 //                                                    memory against them; a difference is an error. Needs PREWARM=ram
 //   B70_NEMOCHONK_RAM_VERIFY_H2D    0 | 1            1: also checks every missing expert right before its copy. Slows decode. Needs
 //                                                    RAM_INTEGRITY
+//   B70_NEMOCHONK_LOOKAHEAD         1 | 0            a guess of the experts the next MoE block will miss is copied while this block still
+//                                                    computes. Steps of up to 4 rows. Needs ASYNC_H2D and an expert cache
+//   B70_NEMOCHONK_LOOKAHEAD_K       4 (0..16)        most experts a guess may copy; 0 turns LOOKAHEAD off
+//   B70_NEMOCHONK_MTP_CONF_TAU      0 (>= 0)         a step stops drafting after a draft whose best logit leads the second by less than this.
+//                                                    0 never stops and reads nothing back. Needs MTP_SHADOW_HEAD
 // The banner prints what is in effect: a lever whose precondition is missing shows 0.
 //
 // Drafter (block 40 of the MTP file, one stream). Its slot i holds the pair (token i + 1, hidden state of token i), so with
@@ -160,94 +165,6 @@ private:
 #endif
 };
 
-// One thread that runs one job at a time. The job may announce that its first part is done; the poster can wait for that or for the end.
-// Every job posted must be waited for with finish() or settle() before the next one. The poster owns nothing the job touches meanwhile.
-class OneJobThread {
-public:
-    OneJobThread() : thread_([this] { work(); }) {}
-    ~OneJobThread() {   // runs a posted job to its end first
-        {
-            const std::lock_guard lock(mu_);
-            stop_ = true;
-        }
-        wake_.notify_one();
-        thread_.join();
-    }
-    OneJobThread(const OneJobThread&) = delete;
-    OneJobThread& operator=(const OneJobThread&) = delete;
-
-    void post(std::function<void()> job) {
-        {
-            const std::lock_guard lock(mu_);
-            if (state_.load() != kIdle) throw std::logic_error("NemoChonk: the copy thread still has a job");
-            job_ = std::move(job);
-            state_.store(kPosted);
-        }
-        wake_.notify_one();
-    }
-    void announce() { set(kAnnounced); }                       // from inside the job
-    void wait_announced() { if (wait(kAnnounced) == kDone) raise(false); }   // also returns when the job has ended; throws what it threw
-    void finish() { wait(kDone); raise(true); }
-    std::exception_ptr settle() noexcept {   // after an error, or when nothing may be running: takes the job's own error
-        if (state_.load() == kIdle) return nullptr;
-        wait(kDone);
-        state_.store(kIdle);
-        return std::exchange(error_, nullptr);
-    }
-
-private:
-    enum State { kIdle, kPosted, kAnnounced, kDone };
-    void set(State s) {
-        {
-            const std::lock_guard lock(mu_);
-            state_.store(s);
-        }
-        done_.notify_one();
-    }
-    State wait(State least) noexcept {
-        for (int i = 0; i < 2000; ++i) {   // some tens of microseconds: shorter than a wake-up
-            if (const State s = state_.load(std::memory_order_acquire); s >= least || s == kIdle) return s;
-#if defined(__x86_64__)
-            __builtin_ia32_pause();
-#endif
-        }
-        std::unique_lock lock(mu_);
-        done_.wait(lock, [&] { return state_.load() >= least || state_.load() == kIdle; });
-        return state_.load();
-    }
-    void raise(bool always_idle) {   // the job has ended
-        const std::exception_ptr e = std::exchange(error_, nullptr);
-        if (e || always_idle) state_.store(kIdle);
-        if (e) std::rethrow_exception(e);
-    }
-    void work() {
-        std::unique_lock lock(mu_);
-        for (;;) {
-            wake_.wait(lock, [&] { return stop_ || state_.load() == kPosted; });
-            if (state_.load() != kPosted) return;
-            std::function<void()> job = std::exchange(job_, nullptr);
-            lock.unlock();
-            std::exception_ptr failed;
-            try {
-                job();
-            } catch (...) {
-                failed = std::current_exception();
-            }
-            job = nullptr;
-            error_ = failed;   // read by the poster only after kDone
-            set(kDone);
-            lock.lock();
-        }
-    }
-    std::mutex mu_;
-    std::condition_variable wake_, done_;
-    std::function<void()> job_;
-    std::exception_ptr error_;
-    std::atomic<State> state_{kIdle};
-    bool stop_ = false;
-    std::thread thread_;   // last: it uses everything above
-};
-
 }  // namespace nemochonk
 
 class NemoChonkGraph final : public ModelGraph {
@@ -294,7 +211,8 @@ public:
                      "experts (%.0f MiB), kv=f16 xetile16=%d prefetch=%d direct_dma=%d cache_slots=%d mtp=%d "
                      "hnorm_post=%d q8_fast=%d shadow=%d gdp_fuse=%d "
                      "ram_interleave=%d async_h2d=%d l0_h2d=%d q8_fuse=%d batched_argmax=%d down_retile=%d hc_fuse=%d "
-                     "fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d h2d_pipelined=%d ram_integrity=%d ram_verify_h2d=%d\n",
+                     "fast_route=%d q8_v2=%d gdp_v2=%d hc_v2=%d h2d_pipelined=%d ram_integrity=%d ram_verify_h2d=%d "
+                     "lookahead=%d lookahead_k=%d mtp_conf_tau=%.4g\n",
                      card, double(dev->total_vram_bytes) / double(1u << 30), double(host_expert_bytes) / double(1u << 30),
                      half_slots, 2.0 * half_slots * double(nemochonk::kExpertBytes) / double(1u << 20), int(opt.xetile16),
                      int(opt.prefetch), int(opt.direct_dma), cache.slots(), mtp_draft_count(),
@@ -302,7 +220,8 @@ public:
                      int(opt.gdp_fuse), int(ram_interleaved), int(h2d != nullptr), int(l0_copy.ready()),
                      int(q8_fused()), int(opt.batched_argmax), int(opt.down_retile), int(opt.hc_fuse),
                      int(opt.fast_route), int(q8_v2_active()), int(gdp_v2_active()), int(hc_v2_active()),
-                     int(h2d_pipe_active()), int(!ram_digests.empty()), int(ram_verify_h2d_active()));
+                     int(h2d_pipe_active()), int(!ram_digests.empty()), int(ram_verify_h2d_active()), int(lookahead_active()),
+                     lookahead_cap(), double(conf_tau()));
         std::fprintf(stderr,
                      "[nemochonk] expert cache: %.0f MiB, %.1f%% of the experts, advise=%d prewarm=%s\n",
                      double(cache.slots()) * double(nemochonk::kExpertBytes) / double(1u << 20),
@@ -326,13 +245,17 @@ public:
         } catch (...) {}
         const auto& st = cache.stats();
         const uint64_t lookups = st.hits + st.misses;
+        char ahead[96] = "";   // misses counts la_hits too: the cache does not know of a guess
+        if (lookahead_active() || la_prefetched > 0)
+            std::snprintf(ahead, sizeof ahead, " la_prefetched=%llu la_hits=%llu la_wasted=%llu", (unsigned long long)la_prefetched,
+                          (unsigned long long)la_hits, (unsigned long long)la_wasted);
         if (lookups > 0 && (cache.slots() > 0 || prof_dec.on))
             std::fprintf(stderr,
                          "[nemochonk] expert cache: slots=%d resident=%d hits=%llu misses=%llu evictions=%llu overflow=%llu "
-                         "hit_rate=%.2f%% pcie_h2d_MiB=%.1f\n",
+                         "hit_rate=%.2f%% pcie_h2d_MiB=%.1f%s\n",
                          cache.slots(), cache.resident(), (unsigned long long)st.hits, (unsigned long long)st.misses,
                          (unsigned long long)st.evictions, (unsigned long long)st.overflow,
-                         100.0 * double(st.hits) / double(lookups), double(h2d_bytes) / double(1u << 20));
+                         100.0 * double(st.hits) / double(lookups), double(h2d_bytes) / double(1u << 20), ahead);
     }
 
     bool supports_sampling() const override { return true; }
@@ -371,6 +294,7 @@ public:
         half_read = {};
         ids_ready = sycl::event{};
         next_half = 0;
+        next_la = 0;
         if (cache_unsure) {   // slots assigned by a failed step were perhaps never filled. Otherwise the weights stay
             cache.clear();
             cache_unsure = false;
@@ -446,6 +370,9 @@ public:
         if (broken) throw std::runtime_error("NemoChonk: the last step failed; reset the sequence first");
         broken = true;
         std::array<int32_t, kMaxSpec + 1> toks{}, pred{};   // these outlive the guard, like `next` in forward_chunk
+        float margin = 0.0f;                                // and so does this
+        const float tau = conf_tau();
+        int drafts = k;   // fewer when the drafter is not sure
         toks[0] = cur_tok;
         DrainOnError guard(*this);
         VerifyScope scope(true);   // every row must take the arithmetic of a one-token step
@@ -455,8 +382,17 @@ public:
         q.memcpy(d_tokens, toks.data(), sizeof(int32_t)).wait_and_throw();
         {
             Phase phase(*this, "mtp_draft");
-            for (int i = 0; i < k; ++i) mtp_draft(i, i + 1 == k);
-            q.memcpy(toks.data() + 1, d_tokens + 1, sizeof(int32_t) * size_t(k)).wait_and_throw();
+            for (int i = 0; i < k; ++i) {
+                const bool ask = tau > 0.0f && i + 1 < k;   // nothing left to save after the last one
+                mtp_draft(i, i + 1 == k, ask ? mtp->margin : nullptr);
+                if (!ask) continue;
+                q.memcpy(&margin, mtp->margin, sizeof margin).wait_and_throw();
+                if (margin < tau) {   // this draft is still verified
+                    drafts = i + 1;
+                    break;
+                }
+            }
+            q.memcpy(toks.data() + 1, d_tokens + 1, sizeof(int32_t) * size_t(drafts)).wait_and_throw();
         }
         // A drafted stop token is never fed: the row before it already tells whether the target stops there.
         const auto is_stop = [&](int32_t id) {
@@ -464,7 +400,7 @@ public:
             return std::find(stop_ids->begin(), stop_ids->end(), id) != stop_ids->end();
         };
         int M = 1;
-        while (M <= k && !is_stop(toks[size_t(M)])) ++M;
+        while (M <= drafts && !is_stop(toks[size_t(M)])) ++M;
         {
             HostTimer t(prof, "verify_target");
             run_trunk(M, /*snap=*/M > 1);   // d_tokens already holds [cur_tok | drafts]
@@ -502,11 +438,11 @@ public:
         broken = false;
         step.tokens = a + 1;
         ++mtp->steps;
-        mtp->drafted += k;
+        mtp->drafted += drafts;
         mtp->accepted += a;
         mtp->emitted += a + 1;
         out_tokens.assign(pred.begin(), pred.begin() + a + 1);
-        if (out_drafted) *out_drafted = k;
+        if (out_drafted) *out_drafted = drafts;
         if (out_accepted) *out_accepted = a;
     }
 
@@ -530,6 +466,7 @@ private:
         ram_experts.count = 0;
         (void)h_stage.release();
         (void)h_ids.release();
+        (void)h_la.release();
         for (auto& t : h_tables) (void)t.release();
         if (copy_q) (void)new (std::nothrow) sycl::queue(*copy_q);   // one more reference, never dropped
         (void)dev.release();   // its queue, its context and every allocation on the card
@@ -570,6 +507,9 @@ private:
         bool h2d_pipelined = true;                        // in effect: h2d_pipe_active()
         bool ram_integrity = false, ram_verify_h2d = false;   // the first follows prewarm=ram when unset
         nemochonk::q8fast::Shadow shadow_head = nemochonk::q8fast::Shadow::q1;
+        bool lookahead = false;      // in effect: lookahead_active() (opt-in: K=4 regressed -0.49%, K=1 +1.21% w/ +3.9% PCIe)
+        int lookahead_k = 1;         // in effect: lookahead_cap() (best measured opt-in K)
+        float mtp_conf_tau = 0.0f;   // in effect: conf_tau()
 
         static Options from_env() {
             Options o;
@@ -623,6 +563,15 @@ private:
                 o.shadow_head = static_cast<nemochonk::q8fast::Shadow>(number("B70_NEMOCHONK_MTP_SHADOW_HEAD", v, 0, 2, "0, 1 or 2"));
             if (const std::string v = text("B70_NEMOCHONK_STAGE_MB"); !v.empty())
                 o.stage_mb = number("B70_NEMOCHONK_STAGE_MB", v, 8, 4096, "8 to 4096");
+            o.lookahead = flag("B70_NEMOCHONK_LOOKAHEAD", o.lookahead);
+            if (const std::string v = text("B70_NEMOCHONK_LOOKAHEAD_K"); !v.empty())
+                o.lookahead_k = static_cast<int>(number("B70_NEMOCHONK_LOOKAHEAD_K", v, 0, nemochonk::kLaMax, "0 to 16"));
+            if (const std::string v = text("B70_NEMOCHONK_MTP_CONF_TAU"); !v.empty()) {
+                const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), o.mtp_conf_tau);
+                if (ec != std::errc{} || end != v.data() + v.size() || !std::isfinite(o.mtp_conf_tau) || o.mtp_conf_tau < 0.0f)
+                    throw bad("B70_NEMOCHONK_MTP_CONF_TAU", v, "a finite number, 0 or more");
+                if (o.mtp_conf_tau == 0.0f) o.mtp_conf_tau = 0.0f;   // normalize -0.0
+            }
             if (o.direct_dma && o.prewarm != Prewarm::Ram)
                 throw std::invalid_argument(
                     "B70_NEMOCHONK_DIRECT_DMA=1 requires B70_NEMOCHONK_PREWARM=ram (file-backed mmap triggers Xe BCS CAT errors)");
@@ -750,6 +699,7 @@ private:
         nemochonk::q8fast::Shadow shadow_mode = nemochonk::q8fast::Shadow::off;   // off: drafts use the whole head
         uint8_t* shadow = nullptr;
         uint32_t* shadow_kept = nullptr;   // [q8fast::kMaxKeep] the bands a draft computes exactly
+        float* margin = nullptr;           // [1] with MTP_CONF_TAU and a shadow head only
         long long steps = 0, drafted = 0, accepted = 0, emitted = 0;   // of this request
     };
     std::unique_ptr<MtpState> mtp;
@@ -771,6 +721,7 @@ private:
     std::array<HostPages<uint8_t>, 2> h_tables;
     size_t next_tables = 0;
     HostPages<int32_t> h_ids;
+    HostPages<nemochonk::LaRead> h_la;   // [1] the h2d thread's copy of a guess; only with B70_NEMOCHONK_LOOKAHEAD
     static constexpr size_t kMaxJobs = size_t(kMaxChunk) * nemochonk::kExpertsUsed;
     static constexpr size_t kTableBytes = kMaxJobs * (sizeof(nemochonk::ExpertJob) + sizeof(nemochonk::ExpertGroup)) +
                                           nemochonk::kExperts * sizeof(int32_t);
@@ -785,8 +736,22 @@ private:
     size_t next_half = 0;
     std::array<sycl::event, 2> half_copied, half_read;
     sycl::event ids_ready;   // the routing of the current block
+    // B70_NEMOCHONK_LOOKAHEAD. The guess belongs to the h2d thread while it has a job, like the counters.
+    // Where the guesses are on the card: d_raw, behind the rows of a step that may have one. While such a step runs, d_raw is written by
+    // gdp() and attention(), M rows of at most kGdpChannels, all before kLaBase; mtp_input() uses it between trunk passes, and for the
+    // drafts of a step stays before kLaBase as well. Longer steps write all of it, but have no guess, and none outlives its step.
+    static_assert(nemochonk::kLaEnd <= size_t(kMaxChunk) * nemochonk::kGdpChannels);
+    static_assert(size_t(kMaxSpec) * 2 * nemochonk::kEmbd <= nemochonk::kLaBase && nemochonk::kHeads * nemochonk::kHeadDim <= nemochonk::kGdpChannels);
+    nemochonk::LaScratch* la_scratch(size_t which) const {
+        if ((reinterpret_cast<uintptr_t>(d_raw) & 63u) != 0)
+            throw std::logic_error("NemoChonk: d_raw must be 64-byte aligned for lookahead scratch aliasing");
+        return reinterpret_cast<nemochonk::LaScratch*>(d_raw + nemochonk::kLaBase) + which;
+    }
+    size_t next_la = 0;   // which of the two
+    nemochonk::LookaheadState la_state;
+    uint64_t la_prefetched = 0, la_hits = 0, la_wasted = 0;   // the first is the sum of the others once nothing is under way
     // One MoE step: the experts in use, those in the cache first, and where each one's jobs and groups start.
-    struct Use { int expert, slot, job0, group0; };
+    using Use = nemochonk::ExpertUse;
     std::array<Use, nemochonk::kExperts + 1> uses;
     std::array<int, nemochonk::kExperts> first_job;
     std::array<int, kMaxJobs> next_job;
@@ -1193,8 +1158,9 @@ private:
         if (opt.shadow_head != q8fast::Shadow::off) {   // only an optimization: without it drafts use the whole head
             const bool usable = output.ptr && output.type == GGML_Q8_0 && q8fast::shadow_shape_ok(opt.shadow_head, output.N, output.K) &&
                                 output.nbytes == q8fast::q8_bytes(output.N, output.K);
+            const size_t margin_extra = conf_tau() > 0.0f ? sizeof(float) : 0;
             if (usable && vram_alloc_fits(limit, used, need + q8fast::shadow_bytes(opt.shadow_head, output.N, output.K) +
-                                                           q8fast::kMaxKeep * sizeof(uint32_t)))
+                                                           q8fast::kMaxKeep * sizeof(uint32_t) + margin_extra))
                 t.shadow_mode = opt.shadow_head;
             else
                 std::fprintf(stderr, "[nemochonk] shadow head off: %s\n",
@@ -1225,6 +1191,7 @@ private:
             q8fast::launch_shadow_build(dev->q, t.shadow_mode, output.ptr, t.shadow, output.N, output.K);
         dev->q.wait_and_throw();
         guard.armed = false;
+        if (t.shadow_mode != q8fast::Shadow::off && conf_tau() > 0.0f) t.margin = dev->alloc_dev<float>(1);
         const std::string path = t.file->file.path;
         t.file.reset();
         std::fprintf(stderr,
@@ -1435,6 +1402,7 @@ private:
         d_stage = dev->alloc_dev<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
         if (!opt.direct_dma) h_stage = alloc_host<uint8_t>(2 * size_t(half_slots) * kExpertBytes);
         h_ids = alloc_host<int32_t>(M * kExpertsUsed);
+        if (opt.prefetch && opt.async_h2d && opt.lookahead && opt.lookahead_k > 0) h_la = alloc_host<LaRead>(1);
         for (auto& t : h_tables) t = alloc_host<uint8_t>(kTableBytes);
     }
 
@@ -1666,6 +1634,7 @@ private:
         };
         if (copy_q) wait(*copy_q);
         wait(dev->q);
+        drop_lookahead();   // of a step that failed: a finished one has used its guesses
         return first;
     }
     void drain() {
@@ -1697,6 +1666,11 @@ private:
     bool hc_v2_active() const { return opt.hc_fuse && opt.hc_v2; }
     // B70_NEMOCHONK_H2D_PIPELINED as it is in effect. It needs the thread of B70_NEMOCHONK_ASYNC_H2D.
     bool h2d_pipe_active() const { return h2d != nullptr && opt.h2d_pipelined; }
+    // B70_NEMOCHONK_LOOKAHEAD as it is in effect. Without a cache every guess would be copied twice.
+    bool lookahead_active() const { return h2d != nullptr && opt.prefetch && opt.lookahead && opt.lookahead_k > 0 && cache.slots() > 0; }
+    int lookahead_cap() const { return lookahead_active() ? std::min(opt.lookahead_k, half_slots) : 0; }
+    // B70_NEMOCHONK_MTP_CONF_TAU as it is in effect: only the exact rows behind a shadow head give the margin.
+    float conf_tau() const { return mtp && mtp->shadow_mode != nemochonk::q8fast::Shadow::off ? opt.mtp_conf_tau : 0.0f; }
     // The bits of launch_gemm() in VerifyScope, whatever the mode. Row m of y starts at m * pitch.
     void gemm_planar(const DevWeight& w, const float* x, float* y, int M, int pitch) {
         nemochonk::q8fast::launch_planar_gemm(dev->q, w.ptr, x, y, w.N, w.K, M, pitch, verify_chunk_cap(8, 8), kEmit,
@@ -1725,11 +1699,17 @@ private:
             prof_emit(nemochonk::launch_hc_init(dev->q, d_cur, d_streams, M, nemochonk::kEmbd));
         }
         const HyperConn* pending_write = nullptr;
-        for (const Layer& L : layers) pending_write = run_block(L, pending_write, M, snap);
+        const bool ahead = lookahead_active() && M <= nemochonk::kLaRows;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            const Layer* next = ahead && i + 1 < layers.size() && layers[i + 1].moe ? &layers[i + 1] : nullptr;
+            pending_write = run_block(layers[i], pending_write, M, snap, next);
+        }
         if (pending_write) write(*pending_write, d_out, M);
     }
 
-    const HyperConn* run_block(const Layer& L, const HyperConn* pending_write, int M, bool snap) {
+    // next: the MoE block behind this one when its experts are to be guessed, else null. A block without a feed-forward part gives no
+    // guess: the router of the next block follows its mixer at once.
+    const HyperConn* run_block(const Layer& L, const HyperConn* pending_write, int M, bool snap, const Layer* next) {
         const bool hv2 = hc_v2_active();
         if (pending_write) {
             ScopedProfSink sink(prof, "hc");
@@ -1769,9 +1749,12 @@ private:
             write(L.attn, d_out, M);
             read(L.ffn.read, L.ffn_norm, d_cur, M);
         }
+        std::optional<Guess> guess;
+        if (next) guess = launch_lookahead(*next, M);
         if (L.moe) {
-            latent_moe(L, M);
+            latent_moe(L, M, guess);
         } else {
+            if (guess) post_lookahead(*guess, M);   // the h2d thread has nothing else to do in this block
             ScopedProfSink sink(prof, "dense_q8_gemm");
             dense_ffn(L, d_cur, d_out, M);
         }
@@ -1928,11 +1911,62 @@ private:
         ids_ready = q.memcpy(h_ids.get(), d_ids, sizeof(int32_t) * size_t(M) * nemochonk::kExpertsUsed, ids_ready);
     }
 
-    void latent_moe(const Layer& L, int M) {
+    // A guess at the experts of the block `next`: its router on the streams as this block's mixer has left them, into a scratch that no
+    // step of this length touches. d_shortcut, d_router, d_ids and d_wts stay what they are.
+    struct Guess {
+        const Layer* next;
+        size_t scratch;   // la_scratch() of it
+        sycl::event ready;
+    };
+    Guess launch_lookahead(const Layer& next, int M) {
+        using namespace nemochonk;
+        // The h2d thread may not have read the last guess yet, but it has read the one before: the block that one was for has waited for
+        // its plan, which is behind the reading in the queue of the thread.
+        const size_t which = next_la;
+        next_la ^= 1;
+        LaScratch* const s = la_scratch(which);
+        ScopedProfSink sink(prof, "lookahead");
+        prof_emit(launch_hc_read_norm(dev->q, d_streams, next.moe_read, next.pre_exp_norm, s->shortcut, M, kEmbd, kRmsEps, hc_v2_active()));
+        gemm(next.router, s->shortcut, s->read.logits, M);
+        return {&next, which, prof_emit(launch_route(dev->q, s->read.logits, next.exp_bias, s->read.ids, s->wts, M, nullptr, opt.fast_route))};
+    }
+    // The job that copies the guessed experts into the staging half whose turn it is. Once this block has no batch left to post: the job
+    // reads the cache as the plan of the next block, posted behind it, will find it. It gives no slot and evicts nothing.
+    void post_lookahead(const Guess& g, int M) {
+        const size_t half = next_half;
+        next_half ^= 1;   // so the next block copies its own misses into the other one first
+        h2d->post([this, &N = *g.next, M, from = la_scratch(g.scratch), ready = g.ready, half, free = half_read[half]]() mutable {
+            const auto t0 = Clock::now();
+            if (l0_copy.ready()) {
+                ready.wait_and_throw();
+                l0_copy.copy(h_la.get(), &from->read, sizeof(nemochonk::LaRead));
+                l0_copy.sync();
+            } else {
+                copy_q->memcpy(h_la.get(), &from->read, sizeof(nemochonk::LaRead), ready).wait_and_throw();
+            }
+            handoff.la_ids_ms = ms_since(t0);
+            std::array<int, nemochonk::kLaMax> experts{};
+            const int n = nemochonk::rank_lookahead(h_la[0], M, lookahead_cap(), cache, N.moe_index, experts);
+            if (n == 0) return;
+            copy_experts(N, size_t(n), [&](size_t i) { return experts[i]; }, half, free, handoff.copy[half]);
+            la_state = {true, N.moe_index, half, n, experts};
+            la_prefetched += uint64_t(n);
+        });
+    }
+    // On the h2d thread, or while it has no job.
+    void drop_lookahead() noexcept {
+        if (la_state.valid) {
+            la_wasted += uint64_t(la_state.n_la);
+            h2d_bytes += uint64_t(la_state.n_la) * nemochonk::kExpertBytes;
+        }
+        la_state.clear();
+    }
+
+    void latent_moe(const Layer& L, int M, const std::optional<Guess>& guess) {
         using namespace nemochonk;
         sycl::queue& q = dev->q;
         const bool pipelined = h2d_pipe_active();
-        const SettleOnUnwind settle{pipelined ? h2d.get() : nullptr};   // an error here leaves no job of this block behind
+        SettleOnUnwind settle(pipelined ? h2d.get() : nullptr);   // an error here leaves no job of this block behind
         if (!opt.prefetch) route(L, M);
         {
             ScopedProfSink sink(prof, "shexp");
@@ -1956,16 +1990,27 @@ private:
             ScopedProfSink sink(prof, "moe_tables", double(p.table_bytes));
             prof_emit(q.memcpy(d_tables, h_tables[p.tables].get(), p.table_bytes));
         }
-        // Resident experts first: they need no copy, and the first batch of the others may still be on its way.
-        run_cached(p, 0, p.hits, M);
-        for (int at = p.hits, end; at < p.experts; at = end) {
+        // The copy of the guess ended before this block was planned. Its half is not written again before half_read says so: the next batch
+        // for it is posted below, after install().
+        if (p.la_copied > 0) {
+            take_copy(p.la_half, size_t(p.la_copied));
+            if (prof) prof->add_host("la_ids", handoff.la_ids_ms);
+        }
+        for (int a = 0, b; a < p.la_hits; a = b) {   // one launch for neighbours
+            for (b = a + 1; b < p.la_hits && p.la_src[size_t(b)] == p.la_src[size_t(b) - 1] + 1;) ++b;
+            install(p, p.la_half, p.hits + a, p.hits + b, p.la_src[size_t(a)]);
+        }
+        // Resident experts and guessed ones first: they need no copy, and the first batch of the others may still be on its way.
+        const int first = p.hits + p.la_hits;
+        run_cached(p, 0, first, M);
+        for (int at = first, end; at < p.experts; at = end) {
             end = batch_end(p, at);
             const size_t half = next_half;
             next_half ^= 1;
             if (!h2d) {
-                copy_experts(L, at, end, half, half_read[half], handoff.copy[half]);
+                copy_uses(L, at, end, half, half_read[half], handoff.copy[half]);
             } else {
-                if (at != p.hits && !pipelined) post_batch(L, at, end, half);   // the first batch is part of the job route() posted
+                if (at != first && !pipelined) post_batch(L, at, end, half);   // the first batch is part of the job route() posted
                 {
                     HostTimer t(prof, "h2d_wait");
                     h2d->finish();
@@ -1982,10 +2027,14 @@ private:
                 half_read[half] = run_raw(p, stage_half(half), at, end);
             }
         }
-        if (h2d && p.hits == p.experts) h2d->finish();
+        if (h2d && first == p.experts) h2d->finish();
         if (h2d && prof) {
             prof->add_host("h2d_ids", handoff.ids_ms);
             prof->add_host("cache_lookup", handoff.plan_ms);
+        }
+        if (guess) {
+            settle.disarm();   // the job runs on into the next block. From here an error is left to the DrainOnError of the step
+            post_lookahead(*guess, M);
         }
         finish_moe(L, M);
     }
@@ -2063,7 +2112,8 @@ private:
     }
 
     // Draft i of this step: d_tokens[i] -> d_tokens[i + 1], all on the card.
-    void mtp_draft(int i, bool last) {
+    // margin: on the card, gets the lead of the draft's logit over the second one. Null, or with a shadow head only.
+    void mtp_draft(int i, bool last, float* margin = nullptr) {
         using namespace nemochonk;
         sycl::queue& q = dev->q;
         const MtpState& t = *mtp;
@@ -2083,7 +2133,8 @@ private:
         norm(t.x, t.head_norm, d_cur, 1);
         if (t.shadow_mode != q8fast::Shadow::off) {   // d_logits is only its scratch
             const q8fast::ShadowHead head{t.shadow_mode, t.shadow, output.ptr, is_planar(output), output.N, output.K};
-            q8fast::launch_shadow_argmax(q, head, d_cur, d_logits, t.shadow_kept, d_tokens + i + 1, [](const sycl::event& e) { prof_emit(e); });
+            q8fast::launch_shadow_argmax(q, head, d_cur, d_logits, t.shadow_kept, d_tokens + i + 1, [](const sycl::event& e) { prof_emit(e); },
+                                         margin);
         } else {
             gemm(output, d_cur, d_logits, 1);
             launch_argmax(q, d_logits, cfg.vocab_size, d_tokens + i + 1);
@@ -2104,7 +2155,8 @@ private:
 
     // ---- Experts of the target -------------------------------------------------------------------------------------
 
-    // uses[0, hits) are resident, uses[hits, cached) get a slot now, uses[cached, experts) found every slot pinned.
+    // uses[0, hits) are resident, uses[hits, cached) get a slot now, uses[cached, experts) found every slot pinned. The first la_hits of
+    // those with a new slot are on the card already, in the staging half la_half.
     // The device tables: jobs in that order, their groups, then the slot of every cached expert.
     struct Plan {
         int hits = 0, cached = 0, experts = 0;
@@ -2112,6 +2164,9 @@ private:
         const nemochonk::ExpertJob* jobs = nullptr;
         const nemochonk::ExpertGroup* groups = nullptr;
         const int32_t* slots = nullptr;
+        int la_copied = 0, la_hits = 0;   // experts the guess for this block copied, and those of them it needs
+        size_t la_half = 0;
+        std::array<int, nemochonk::kLaMax> la_src{};   // [la_hits] ascending: where each is in that half
     };
 
     // Missing experts travel in batches of up to a staging half, those with a slot before those without.
@@ -2121,13 +2176,6 @@ private:
         next_tables ^= 1;
         return t;
     }
-
-    // Waits for the job of the h2d thread, if there is one, when latent_moe() is left. Only an error leaves one, and that error is the
-    // one that counts. drain_both() then waits for the copies themselves.
-    struct SettleOnUnwind {
-        nemochonk::OneJobThread* thread;
-        ~SettleOnUnwind() { if (thread) (void)thread->settle(); }
-    };
 
     // Copy timings and events for the main thread, which alone keeps the profile.
     struct CopyLog {
@@ -2140,6 +2188,7 @@ private:
     struct Handoff {
         Plan plan;
         double ids_ms = 0.0, plan_ms = 0.0;
+        double la_ids_ms = 0.0;   // of the guess for the block that is planned
         std::array<CopyLog, 2> copy;   // per staging half
     } handoff;
 
@@ -2166,13 +2215,14 @@ private:
             handoff.plan_ms = ms_since(t0);
             const Plan p = handoff.plan;
             h2d->announce();   // from here on `uses` is only read, by both threads
-            if (p.hits < p.experts) copy_experts(L, p.hits, batch_end(p, p.hits), half, free, handoff.copy[half]);
+            const int first = p.hits + p.la_hits;
+            if (first < p.experts) copy_uses(L, first, batch_end(p, first), half, free, handoff.copy[half]);
         });
     }
 
     // The job of a later batch: uses[at, end) into `half`.
     void post_batch(const Layer& L, int at, int end, size_t half) {
-        h2d->post([this, &L, at, end, half, free = half_read[half]] { copy_experts(L, at, end, half, free, handoff.copy[half]); });
+        h2d->post([this, &L, at, end, half, free = half_read[half]] { copy_uses(L, at, end, half, free, handoff.copy[half]); });
     }
 
     // Reads h_ids; writes cache, uses and h_tables[tables].
@@ -2204,13 +2254,18 @@ private:
             if (slot >= 0) uses[size_t(p.hits++)] = {e, slot, 0, 0};
             else           missing[size_t(n_missing++)] = e;
         }
-        p.cached = p.hits;
         if (n_missing > 0) cache_unsure = true;
-        int overflow = 0;
-        for (int i = 0; i < n_missing; ++i) {   // once insert() fails it fails for the rest of the step
-            const int e = missing[size_t(i)], slot = cache.insert(L.moe_index, e);
-            if (slot >= 0) uses[size_t(p.cached++)] = {e, slot, 0, 0};
-            else           uses[size_t(p.cached + overflow)] = {e, overflow % half_slots, 0, 0}, ++overflow;
+        if (!la_state.covers(L.moe_index)) drop_lookahead();
+        const MissPlan miss = place_missing(cache, L.moe_index, missing.data(), n_missing, half_slots, la_state, uses.data() + p.hits);
+        p.cached = p.hits + miss.cached;
+        if (la_state.valid) {   // used up, whatever this block needs of it
+            p.la_copied = la_state.n_la;
+            p.la_hits = miss.la_hits;
+            p.la_half = la_state.half;
+            p.la_src = miss.la_src;
+            la_hits += uint64_t(miss.la_hits);
+            la_wasted += uint64_t(la_state.n_la - miss.la_hits);
+            la_state.clear();
         }
 
         static_assert(sizeof(ExpertJob) == 12 && sizeof(ExpertGroup) == 12);
@@ -2244,20 +2299,23 @@ private:
 
     uint8_t* stage_half(size_t half) const { return d_stage + half * size_t(half_slots) * nemochonk::kExpertBytes; }
 
-    // Copies uses[at, end) into a staging half as [up | down] each, once `free`, the last reader of that half, is done. Runs on the thread
-    // that owns the copy queue. Afterwards take_copy() makes dev->q wait for it.
-    void copy_experts(const Layer& L, int at, int end, size_t half, const sycl::event& free, CopyLog& log) {
+    void copy_uses(const Layer& L, int at, int end, size_t half, const sycl::event& free, CopyLog& log) {
+        copy_experts(L, size_t(end - at), [&](size_t i) { return uses[size_t(at) + i].expert; }, half, free, log);
+    }
+    // Copies the experts expert_at(0) .. expert_at(n - 1) of L into a staging half as [up | down] each, once `free`, the last reader of that
+    // half, is done. Runs on the thread that owns the copy queue. Afterwards take_copy() makes dev->q wait for it.
+    template <class ExpertAt>
+    void copy_experts(const Layer& L, size_t n, const ExpertAt& expert_at, size_t half, const sycl::event& free, CopyLog& log) {
         using namespace nemochonk;
         log = {};
-        const size_t n = size_t(end - at);
         uint8_t* const card = stage_half(half);
         const size_t up_stride = L.interleaved_exps ? kExpertBytes : kUpBytes, down_stride = L.interleaved_exps ? kExpertBytes : kDownBytes;
-        auto up = [&](size_t i) { return L.up_exps + size_t(uses[size_t(at) + i].expert) * up_stride; };
-        auto down = [&](size_t i) { return L.down_exps + size_t(uses[size_t(at) + i].expert) * down_stride; };
+        auto up = [&](size_t i) { return L.up_exps + size_t(expert_at(i)) * up_stride; };
+        auto down = [&](size_t i) { return L.down_exps + size_t(expert_at(i)) * down_stride; };
         if (opt.advise && L.up_file && L.down_file) {   // start the disk reads of cold pages together
             const auto t0 = Clock::now();
             for (size_t i = 0; i < n; ++i) {
-                bool& seen = advised[size_t(L.moe_index)][size_t(uses[size_t(at) + i].expert)];
+                bool& seen = advised[size_t(L.moe_index)][size_t(expert_at(i))];
                 if (std::exchange(seen, true)) continue;
                 L.up_file->advise_willneed(up(i), kUpBytes);
                 L.down_file->advise_willneed(down(i), kDownBytes);
@@ -2267,7 +2325,7 @@ private:
         }
         if (ram_verify_h2d_active()) {   // the whole batch before its first copy
             for (size_t i = 0; i < n; ++i) {
-                const int expert = uses[size_t(at) + i].expert;
+                const int expert = expert_at(i);
                 verify_ram_half(L, expert, up(i), "up");
                 verify_ram_half(L, expert, down(i), "down");
             }
@@ -2343,10 +2401,11 @@ private:
         }
     }
 
-    // Staged experts uses[at, end) into their cache slots. In-order queue: earlier readers of an evicted slot are done.
-    void install(const Plan& p, size_t half, int at, int end) {
+    // Staged experts uses[at, end) into their cache slots. They are neighbours in the half, from place `src` on. In-order queue: earlier
+    // readers of an evicted slot are done.
+    void install(const Plan& p, size_t half, int at, int end, int src = 0) {
         using namespace nemochonk;
-        const uint8_t* card = stage_half(half);
+        const uint8_t* card = stage_half(half) + size_t(src) * kExpertBytes;
         ScopedProfSink sink(prof, opt.xetile16 ? "moe_pack_xetile16" : "moe_copy_raw", double(end - at) * double(kExpertBytes));
         if (opt.xetile16) {
             half_read[half] = prof_emit(launch_pack_experts_xetile16(dev->q, card, d_cache, p.slots + at, end - at));
